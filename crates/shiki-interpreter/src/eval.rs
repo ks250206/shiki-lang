@@ -967,7 +967,7 @@ fn value_bytes(val: &Value, budget: &mut usize) -> bool {
         Value::Map(m, _) => {
             m.len() <= INVARIANT_COLLECTION_LIMIT
                 && charge(budget, m.len().saturating_mul(16))
-                && m.values().all(|v| value_bytes(v, budget))
+                && m.raw_values().all(|v| value_bytes(v, budget))
         }
         Value::Set(s) => {
             s.len() <= INVARIANT_COLLECTION_LIMIT && charge(budget, s.len().saturating_mul(16))
@@ -1690,27 +1690,42 @@ impl Vm<'_> {
     }
 
     fn method(&mut self, base: Value, name: &Name, mut args: Vec<Value>, span: Span) -> Eval {
+        self.method_slice(base, name, &mut args, span)
+    }
+
+    fn method_slice(&mut self, base: Value, name: &Name, args: &mut [Value], span: Span) -> Eval {
         let op = name.text.as_str();
         if op == "handle"
             && let Value::NamedFn(operation) = &base
             && self.globals.operations.contains_key(operation)
         {
-            self.handlers.push((operation.clone(), args.pop().unwrap()));
+            let handler = std::mem::replace(&mut args[1], Value::Lit(Literal::Unit));
+            self.handlers.push((operation.clone(), handler));
             let result = self.apply(&args[0], vec![], span);
             self.handlers.pop();
             return result;
         }
         if let Some(f) = self.user_method(&base, op) {
-            args.insert(0, base);
-            return Ok(self.invoke_at(f, args, span)?);
+            let mut call_args = Vec::with_capacity(args.len() + 1);
+            call_args.push(base);
+            call_args.extend(
+                args.iter_mut()
+                    .map(|v| std::mem::replace(v, Value::Lit(Literal::Unit))),
+            );
+            return Ok(self.invoke_at(f, call_args, span)?);
         }
         if !self.globals.identities.is_empty()
             && let Some(identity) = self.globals.identities.get(&name.span)
         {
-            args.push(Value::Lit(identity.clone()));
+            let mut with_id: Vec<Value> = args
+                .iter_mut()
+                .map(|v| std::mem::replace(v, Value::Lit(Literal::Unit)))
+                .collect();
+            with_id.push(Value::Lit(identity.clone()));
+            return self.builtin(base, op, with_id, span);
         }
         if self.fuel.is_some() {
-            match (op, &base, args.as_slice()) {
+            match (op, &base, &*args) {
                 ("concat" | "extend", Value::Array(a, _), [Value::Array(b, _)]) => {
                     if a.len().saturating_add(b.len()) > INVARIANT_COLLECTION_LIMIT {
                         return Err(comptime_oom(span));
@@ -1744,7 +1759,7 @@ impl Vm<'_> {
                 _ => {}
             }
         }
-        self.builtin(base, op, args, span)
+        self.builtin_slice(base, op, args, span)
     }
 
     fn block(&mut self, stmts: &[Statement], tail: Option<&Expr>, env: &mut Env) -> Eval {
@@ -2612,34 +2627,107 @@ impl Vm<'_> {
                         Some(Value::Lit(Literal::String(_)))
                     )
                 {
-                    let eval_args = args
-                        .iter()
-                        .map(|arg| self.expr(arg, env))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let Some(Value::Lit(Literal::String(s))) =
-                        env.iter().rev().find_map(|s| s.get(&v.text))
-                    else {
-                        unreachable!()
+                    let run_str = |env: &Env, eval_args: &[Value]| -> Eval {
+                        let Some(Value::Lit(Literal::String(s))) =
+                            env.iter().rev().find_map(|s| s.get(&v.text))
+                        else {
+                            unreachable!()
+                        };
+                        Ok(crate::operations::string_method(
+                            s, &name.text, eval_args, span,
+                        )?)
                     };
-                    crate::operations::string_method(s, &name.text, &eval_args, span)?
+                    match args.as_slice() {
+                        [] => run_str(env, &[])?,
+                        [a0] => {
+                            let v0 = self.expr(a0, env)?;
+                            run_str(env, &[v0])?
+                        }
+                        [a0, a1] => {
+                            let v0 = self.expr(a0, env)?;
+                            let v1 = self.expr(a1, env)?;
+                            run_str(env, &[v0, v1])?
+                        }
+                        [a0, a1, a2] => {
+                            let v0 = self.expr(a0, env)?;
+                            let v1 = self.expr(a1, env)?;
+                            let v2 = self.expr(a2, env)?;
+                            run_str(env, &[v0, v1, v2])?
+                        }
+                        _ => {
+                            let eval_args = args
+                                .iter()
+                                .map(|arg| self.expr(arg, env))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            run_str(env, &eval_args)?
+                        }
+                    }
                 } else if let Var(v) = &base.kind
                     && self.moves(v)
                     && crate::uniqueness::late_receiver(base, args)
                 {
                     // The receiver's last use follows the arguments (ADR 0105).
-                    let args = args
-                        .iter()
-                        .map(|arg| self.expr(arg, env))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let receiver = self.expr(base, env)?;
-                    self.method(receiver, name, args, span)?
+                    match args.as_slice() {
+                        [] => {
+                            let receiver = self.expr(base, env)?;
+                            self.method_slice(receiver, name, &mut [], span)?
+                        }
+                        [a0] => {
+                            let mut eval_args = [self.expr(a0, env)?];
+                            let receiver = self.expr(base, env)?;
+                            self.method_slice(receiver, name, &mut eval_args, span)?
+                        }
+                        [a0, a1] => {
+                            let mut eval_args = [self.expr(a0, env)?, self.expr(a1, env)?];
+                            let receiver = self.expr(base, env)?;
+                            self.method_slice(receiver, name, &mut eval_args, span)?
+                        }
+                        [a0, a1, a2] => {
+                            let mut eval_args = [
+                                self.expr(a0, env)?,
+                                self.expr(a1, env)?,
+                                self.expr(a2, env)?,
+                            ];
+                            let receiver = self.expr(base, env)?;
+                            self.method_slice(receiver, name, &mut eval_args, span)?
+                        }
+                        _ => {
+                            let args = args
+                                .iter()
+                                .map(|arg| self.expr(arg, env))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let receiver = self.expr(base, env)?;
+                            self.method(receiver, name, args, span)?
+                        }
+                    }
                 } else {
                     let receiver = self.expr(base, env)?;
-                    let args = args
-                        .iter()
-                        .map(|arg| self.expr(arg, env))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    self.method(receiver, name, args, span)?
+                    match args.as_slice() {
+                        [] => self.method_slice(receiver, name, &mut [], span)?,
+                        [a0] => {
+                            let mut eval_args = [self.expr(a0, env)?];
+                            self.method_slice(receiver, name, &mut eval_args, span)?
+                        }
+                        [a0, a1] => {
+                            let mut eval_args = [self.expr(a0, env)?, self.expr(a1, env)?];
+                            self.method_slice(receiver, name, &mut eval_args, span)?
+                        }
+                        [a0, a1, a2] => {
+                            let mut eval_args = [
+                                self.expr(a0, env)?,
+                                self.expr(a1, env)?,
+                                self.expr(a2, env)?,
+                            ];
+                            self.method_slice(receiver, name, &mut eval_args, span)?
+                        }
+                        _ => {
+                            let args = args
+                                .iter()
+                                .map(|arg| self.expr(arg, env))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            self.method(receiver, name, args, span)?
+                        }
+                    }
                 }
             }
             Closure(c) => {

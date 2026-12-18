@@ -86,7 +86,7 @@ macro_rules! fixed_widths {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Width { $($tag),+ }
 
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum Fixed { $($tag($repr)),+ }
 
         impl Width {
@@ -415,9 +415,17 @@ pub enum Literal {
 /// A text can also stand for a value that renders it on the first read
 /// ([`Text::lazy`], ADR 0245): `std.exact` keeps a `BigInt` in binary and
 /// writes its decimal digits only when something reads them.
+/// Maximum UTF-8 byte length stored inline in [`Text`] without heap allocation.
+/// 22 bytes + 1 byte length + 1 byte enum tag = 24 bytes total.
+const INLINE_CAP: usize = 22;
+
 pub struct Text {
-    /// `None` for the empty text, which needs no storage.
-    shared: Option<std::sync::Arc<TextStorage>>,
+    repr: TextRepr,
+}
+
+enum TextRepr {
+    Inline { len: u8, buf: [u8; INLINE_CAP] },
+    Shared(std::sync::Arc<TextStorage>),
 }
 
 struct TextStorage {
@@ -488,21 +496,60 @@ impl Clone for TextStorage {
     }
 }
 
-static EMPTY: String = String::new();
-
 impl Text {
     pub const fn new() -> Self {
-        Self { shared: None }
+        Self {
+            repr: TextRepr::Inline {
+                len: 0,
+                buf: [0; INLINE_CAP],
+            },
+        }
     }
 
+    #[inline]
     pub fn as_str(&self) -> &str {
-        self
+        match &self.repr {
+            TextRepr::Inline { len, buf } => {
+                let bytes = &buf[..usize::from(*len)];
+                debug_assert!(std::str::from_utf8(bytes).is_ok());
+                // SAFETY: Every constructor and mutator only copies valid UTF-8
+                // slices into `buf` and sets `len` to the exact UTF-8 byte length.
+                unsafe { std::str::from_utf8_unchecked(bytes) }
+            }
+            TextRepr::Shared(storage) => storage.text().as_str(),
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.repr {
+            TextRepr::Inline { len, buf } => &buf[..usize::from(*len)],
+            TextRepr::Shared(storage) => storage.text().as_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.repr {
+            TextRepr::Inline { len, .. } => usize::from(*len),
+            TextRepr::Shared(storage) => storage.text().len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn into_string(self) -> String {
-        match self.shared {
-            None => String::new(),
-            Some(shared) => match std::sync::Arc::try_unwrap(shared) {
+        match self.repr {
+            TextRepr::Inline { len, buf } => {
+                let bytes = &buf[..usize::from(len)];
+                debug_assert!(std::str::from_utf8(bytes).is_ok());
+                // SAFETY: `buf[..len]` is always valid UTF-8.
+                unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
+            }
+            TextRepr::Shared(shared) => match std::sync::Arc::try_unwrap(shared) {
                 Ok(TextStorage {
                     lazy: Some(lazy), ..
                 }) => lazy
@@ -515,11 +562,68 @@ impl Text {
         }
     }
 
+    /// Append `rhs` in place, promoting inline storage to heap storage only
+    /// when the combined length exceeds [`INLINE_CAP`], and copying shared
+    /// storage only when another value shares it.
+    pub fn push_str(&mut self, rhs: &str) {
+        if rhs.is_empty() {
+            return;
+        }
+        match &mut self.repr {
+            TextRepr::Inline { len, buf } => {
+                let n = usize::from(*len);
+                if n + rhs.len() <= INLINE_CAP {
+                    buf[n..n + rhs.len()].copy_from_slice(rhs.as_bytes());
+                    *len = (n + rhs.len()) as u8;
+                    return;
+                }
+                let mut s = String::with_capacity(n + rhs.len());
+                debug_assert!(std::str::from_utf8(&buf[..n]).is_ok());
+                // SAFETY: `buf[..n]` is always valid UTF-8.
+                s.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..n]) });
+                s.push_str(rhs);
+                self.repr = TextRepr::Shared(std::sync::Arc::new(TextStorage::new(s, None)));
+            }
+            TextRepr::Shared(shared) => {
+                let storage = Self::make_mut_storage(shared);
+                storage.text.push_str(rhs);
+            }
+        }
+    }
+
+    pub fn push(&mut self, ch: char) {
+        let mut tmp = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut tmp));
+    }
+
+    pub fn clear(&mut self) {
+        match &mut self.repr {
+            TextRepr::Inline { len, .. } => *len = 0,
+            TextRepr::Shared(shared) => {
+                let storage = Self::make_mut_storage(shared);
+                storage.text.clear();
+            }
+        }
+    }
+
+    fn make_mut_storage(shared: &mut std::sync::Arc<TextStorage>) -> &mut TextStorage {
+        let storage = std::sync::Arc::make_mut(shared);
+        if let Some(lazy) = storage.lazy.take() {
+            storage.text = lazy
+                .text
+                .into_inner()
+                .unwrap_or_else(|| lazy.value.render());
+        }
+        *storage.chars.get_mut() = 0;
+        *storage.cursor.get_mut() = 0;
+        storage
+    }
+
     /// The text that `value` renders, rendered on the first read: until
     /// then only [`Text::source`] reads it (ADR 0245).
     pub fn lazy(value: impl TextSource) -> Self {
         Self {
-            shared: Some(std::sync::Arc::new(TextStorage::new(
+            repr: TextRepr::Shared(std::sync::Arc::new(TextStorage::new(
                 String::new(),
                 Some(Box::new(Lazy {
                     value: Box::new(value),
@@ -532,7 +636,10 @@ impl Text {
     /// The value this text stands for, if it was made by [`Text::lazy`]
     /// and has not been changed since.
     pub fn source(&self) -> Option<&dyn TextSource> {
-        Some(&*self.shared.as_ref()?.lazy.as_ref()?.value)
+        let TextRepr::Shared(shared) = &self.repr else {
+            return None;
+        };
+        Some(&*shared.lazy.as_ref()?.value)
     }
 
     /// The value this text stands for, if it is a `T`.
@@ -543,17 +650,20 @@ impl Text {
     /// Whether the text has been written out, as every text not made by
     /// [`Text::lazy`] is.
     pub fn is_rendered(&self) -> bool {
-        match self.shared.as_ref().and_then(|s| s.lazy.as_ref()) {
-            Some(lazy) => lazy.text.get().is_some(),
-            None => true,
+        match &self.repr {
+            TextRepr::Inline { .. } => true,
+            TextRepr::Shared(shared) => match shared.lazy.as_ref() {
+                Some(lazy) => lazy.text.get().is_some(),
+                None => true,
+            },
         }
     }
 
-    /// Whether `self` and `other` share their storage, so that neither was
+    /// Whether `self` and `other` share their heap storage, so that neither was
     /// copied from the other.
     pub fn shares(&self, other: &Self) -> bool {
-        match (&self.shared, &other.shared) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        match (&self.repr, &other.repr) {
+            (TextRepr::Shared(a), TextRepr::Shared(b)) => std::sync::Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -561,21 +671,28 @@ impl Text {
     /// The number of Unicode scalar values, counted once.
     pub fn char_len(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(storage) = &self.shared else {
-            return 0;
-        };
-        match storage.chars.load(Relaxed) {
-            0 => {
-                let bytes = storage.text().as_bytes();
-                let n = if bytes.is_ascii() {
+        match &self.repr {
+            TextRepr::Inline { len, buf } => {
+                let bytes = &buf[..usize::from(*len)];
+                if bytes.is_ascii() {
                     bytes.len()
                 } else {
                     bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
-                };
-                storage.chars.store(n + 1, Relaxed);
-                n
+                }
             }
-            n => n - 1,
+            TextRepr::Shared(storage) => match storage.chars.load(Relaxed) {
+                0 => {
+                    let bytes = storage.text().as_bytes();
+                    let n = if bytes.is_ascii() {
+                        bytes.len()
+                    } else {
+                        bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+                    };
+                    storage.chars.store(n + 1, Relaxed);
+                    n
+                }
+                n => n - 1,
+            },
         }
     }
 
@@ -594,51 +711,68 @@ impl Text {
     /// the text for `i` equal to the number of chars.
     pub fn byte_offset(&self, i: usize) -> Option<usize> {
         use std::sync::atomic::Ordering::Relaxed;
-        let n = self.char_len();
-        if i > n {
-            return None;
-        }
-        let Some(storage) = &self.shared else {
-            return Some(0);
-        };
-        let text = storage.text();
-        let bytes = text.as_bytes();
-        if n == bytes.len() || i == 0 {
-            return Some(i);
-        }
-        if i == n {
-            return Some(bytes.len());
-        }
-        // Walk from the nearest of the start, the cached position and the
-        // end, then remember where the char was found.
-        let packed = storage.cursor.load(Relaxed);
-        let (mut at, mut byte) = ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize);
-        if at >= n || !text.is_char_boundary(byte) {
-            (at, byte) = (0, 0);
-        }
-        if i < at && at - i > i {
-            (at, byte) = (0, 0);
-        }
-        if i > at && i - at > n - i {
-            (at, byte) = (n, bytes.len());
-        }
-        while at < i {
-            byte += utf8_width(bytes[byte]);
-            at += 1;
-        }
-        while at > i {
-            byte -= 1;
-            while (bytes[byte] & 0xC0) == 0x80 {
-                byte -= 1;
+        match &self.repr {
+            TextRepr::Inline { len, buf } => {
+                let bytes = &buf[..usize::from(*len)];
+                if bytes.is_ascii() {
+                    return (i <= bytes.len()).then_some(i);
+                }
+                let mut at = 0usize;
+                let mut byte = 0usize;
+                while byte < bytes.len() {
+                    if at == i {
+                        return Some(byte);
+                    }
+                    byte += utf8_width(bytes[byte]);
+                    at += 1;
+                }
+                (at == i).then_some(bytes.len())
             }
-            at -= 1;
+            TextRepr::Shared(storage) => {
+                let n = self.char_len();
+                if i > n {
+                    return None;
+                }
+                let text = storage.text();
+                let bytes = text.as_bytes();
+                if n == bytes.len() || i == 0 {
+                    return Some(i);
+                }
+                if i == n {
+                    return Some(bytes.len());
+                }
+                // Walk from the nearest of the start, the cached position and the
+                // end, then remember where the char was found.
+                let packed = storage.cursor.load(Relaxed);
+                let (mut at, mut byte) = ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize);
+                if at >= n || !text.is_char_boundary(byte) {
+                    (at, byte) = (0, 0);
+                }
+                if i < at && at - i > i {
+                    (at, byte) = (0, 0);
+                }
+                if i > at && i - at > n - i {
+                    (at, byte) = (n, bytes.len());
+                }
+                while at < i {
+                    byte += utf8_width(bytes[byte]);
+                    at += 1;
+                }
+                while at > i {
+                    byte -= 1;
+                    while (bytes[byte] & 0xC0) == 0x80 {
+                        byte -= 1;
+                    }
+                    at -= 1;
+                }
+                if let (Ok(a), Ok(b)) = (u32::try_from(at), u32::try_from(byte)) {
+                    storage
+                        .cursor
+                        .store((u64::from(a) << 32) | u64::from(b), Relaxed);
+                }
+                Some(byte)
+            }
         }
-        if let (Ok(a), Ok(b)) = (u32::try_from(at), u32::try_from(byte)) {
-            storage
-                .cursor
-                .store((u64::from(a) << 32) | u64::from(b), Relaxed);
-        }
-        Some(byte)
     }
 
     /// The chars from scalar index `start` up to `end`, if both are within
@@ -646,6 +780,13 @@ impl Text {
     pub fn char_slice(&self, start: usize, end: usize) -> Option<&str> {
         if start > end {
             return None;
+        }
+        if let TextRepr::Shared(storage) = &self.repr {
+            let text = storage.text();
+            let cached = storage.chars.load(std::sync::atomic::Ordering::Relaxed);
+            if cached == text.len() + 1 {
+                return text.get(start..end);
+            }
         }
         let a = self.byte_offset(start)?;
         let b = self.byte_offset(end)?;
@@ -669,39 +810,66 @@ impl Default for Text {
 }
 
 impl Clone for Text {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
-            shared: self.shared.clone(),
+            repr: match &self.repr {
+                TextRepr::Inline { len, buf } => TextRepr::Inline {
+                    len: *len,
+                    buf: *buf,
+                },
+                TextRepr::Shared(shared) => TextRepr::Shared(shared.clone()),
+            },
         }
     }
 }
 
 impl From<String> for Text {
+    #[inline]
     fn from(text: String) -> Self {
-        if text.capacity() == 0 {
-            return Self::new();
+        if text.len() <= INLINE_CAP {
+            return Self::from(text.as_str());
         }
         Self {
-            shared: Some(std::sync::Arc::new(TextStorage::new(text, None))),
+            repr: TextRepr::Shared(std::sync::Arc::new(TextStorage::new(text, None))),
         }
     }
 }
 
 impl From<&str> for Text {
+    #[inline]
     fn from(text: &str) -> Self {
-        Self::from(text.to_owned())
+        if text.len() <= INLINE_CAP {
+            let mut buf = [0u8; INLINE_CAP];
+            buf[..text.len()].copy_from_slice(text.as_bytes());
+            return Self {
+                repr: TextRepr::Inline {
+                    len: text.len() as u8,
+                    buf,
+                },
+            };
+        }
+        Self {
+            repr: TextRepr::Shared(std::sync::Arc::new(TextStorage::new(text.to_owned(), None))),
+        }
     }
 }
 
 impl From<&String> for Text {
+    #[inline]
     fn from(text: &String) -> Self {
-        Self::from(text.clone())
+        Self::from(text.as_str())
     }
 }
 
 impl From<char> for Text {
+    #[inline]
     fn from(c: char) -> Self {
-        Self::from(c.to_string())
+        let mut buf = [0u8; INLINE_CAP];
+        let len = c.encode_utf8(&mut buf).len() as u8;
+        Self {
+            repr: TextRepr::Inline { len, buf },
+        }
     }
 }
 
@@ -712,33 +880,10 @@ impl From<Text> for String {
 }
 
 impl std::ops::Deref for Text {
-    type Target = String;
-    fn deref(&self) -> &String {
-        match &self.shared {
-            Some(storage) => storage.text(),
-            None => &EMPTY,
-        }
-    }
-}
-
-impl std::ops::DerefMut for Text {
-    /// The text to change: copied first if another value shares it, and
-    /// rendered first if a value stands for it, which it then no longer
-    /// does.
-    fn deref_mut(&mut self) -> &mut String {
-        let shared = self
-            .shared
-            .get_or_insert_with(|| std::sync::Arc::new(TextStorage::new(String::new(), None)));
-        let storage = std::sync::Arc::make_mut(shared);
-        if let Some(lazy) = storage.lazy.take() {
-            storage.text = lazy
-                .text
-                .into_inner()
-                .unwrap_or_else(|| lazy.value.render());
-        }
-        *storage.chars.get_mut() = 0;
-        *storage.cursor.get_mut() = 0;
-        &mut storage.text
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -755,16 +900,25 @@ impl std::borrow::Borrow<str> for Text {
 }
 
 impl PartialEq for Text {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        if self.shares(other) {
-            return true;
+        match (&self.repr, &other.repr) {
+            (TextRepr::Inline { len: a, buf: ab }, TextRepr::Inline { len: b, buf: bb }) => {
+                a == b && ab[..usize::from(*a)] == bb[..usize::from(*b)]
+            }
+            (TextRepr::Shared(a), TextRepr::Shared(b)) => {
+                if std::sync::Arc::ptr_eq(a, b) {
+                    return true;
+                }
+                if let (Some(la), Some(lb)) = (a.lazy.as_ref(), b.lazy.as_ref())
+                    && let Some(same) = la.value.same_text(&*lb.value)
+                {
+                    return same;
+                }
+                a.text().as_bytes() == b.text().as_bytes()
+            }
+            _ => self.as_bytes() == other.as_bytes(),
         }
-        if let (Some(a), Some(b)) = (self.source(), other.source())
-            && let Some(same) = a.same_text(b)
-        {
-            return same;
-        }
-        self.as_str() == other.as_str()
     }
 }
 
@@ -831,14 +985,17 @@ impl PartialOrd for Text {
 }
 
 impl Ord for Text {
+    #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_str().cmp(other.as_str())
+        self.as_bytes().cmp(other.as_bytes())
     }
 }
 
 impl std::hash::Hash for Text {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state)
+        state.write(self.as_bytes());
+        state.write_u8(0xff);
     }
 }
 

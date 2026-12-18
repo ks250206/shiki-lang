@@ -242,7 +242,7 @@ impl Vm<'_> {
         };
         let reply = match (tag.as_str(), &fields[0]) {
             ("Ok", value) => Ok(value),
-            (_, Value::Lit(Literal::String(message))) => Err(String::clone(message)),
+            (_, Value::Lit(Literal::String(message))) => Err(message.as_str().to_owned()),
             _ => unreachable!("checked handler error"),
         };
         crate::host::outcome(mock_reply(&callee.text, &args, reply, schema), span)

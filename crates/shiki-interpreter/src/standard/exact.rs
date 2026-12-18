@@ -4,7 +4,7 @@ use super::{Data, int, string, text};
 use crate::value::{Fields, Value as V, exact_kind};
 use num_bigint::{BigInt, BigUint};
 use num_rational::BigRational as Ratio;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{Euclid, One, Signed, ToPrimitive, Zero};
 use shiki_syntax::{Diagnostic, Fallible, Literal, Span, TUPLE, Text, TextSource};
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, sync::Arc, sync::OnceLock};
 
@@ -229,29 +229,312 @@ fn power_bounded(x: &BigInt, e: i64) -> Data<BigInt> {
     Ok(x.pow(e as u32))
 }
 
-/// gcd(|x|, |y|) by the binary method: each step removes at least one bit,
-/// where Euclid's quotients of 1 cost a division each. Operands whose
-/// lengths differ by more than a word take one division instead.
+/// Threshold in bits above which [`gcd`] switches from Lehmer steps to
+/// recursive half-GCD (ADR 0248).
+const HGCD_THRESHOLD: u64 = 4096;
+
+/// Unimodular 2×2 matrix of non-negative integers with determinant `+1`
+/// (`even == true`) or `-1` (`even == false`), mapping `[a_out, b_out]^T` to
+/// `[a, b]^T`.
+struct GcdMatrix {
+    u0: BigUint,
+    u1: BigUint,
+    v0: BigUint,
+    v1: BigUint,
+    even: bool,
+}
+
+impl GcdMatrix {
+    fn identity() -> Self {
+        Self {
+            u0: BigUint::one(),
+            u1: BigUint::zero(),
+            v0: BigUint::zero(),
+            v1: BigUint::one(),
+            even: true,
+        }
+    }
+
+    fn mul(&self, rhs: &Self) -> Self {
+        Self {
+            u0: &self.u0 * &rhs.u0 + &self.u1 * &rhs.v0,
+            u1: &self.u0 * &rhs.u1 + &self.u1 * &rhs.v1,
+            v0: &self.v0 * &rhs.u0 + &self.v1 * &rhs.v0,
+            v1: &self.v0 * &rhs.u1 + &self.v1 * &rhs.v1,
+            even: self.even == rhs.even,
+        }
+    }
+
+    /// Right-multiply by `[[q, 1], [1, 0]]` (one Euclidean quotient step).
+    fn mul_step(&mut self, q: &BigUint) {
+        let next_u0 = &self.u0 * q + &self.u1;
+        let next_v0 = &self.v0 * q + &self.v1;
+        self.u1 = std::mem::replace(&mut self.u0, next_u0);
+        self.v1 = std::mem::replace(&mut self.v0, next_v0);
+        self.even = !self.even;
+    }
+
+    /// Right-multiply by a Lehmer forward matrix `[[l00, l01], [l10, l11]]`.
+    fn mul_u64(&mut self, l00: u64, l01: u64, l10: u64, l11: u64, even: bool) {
+        let nu0 = &self.u0 * l00 + &self.u1 * l10;
+        let nu1 = &self.u0 * l01 + &self.u1 * l11;
+        let nv0 = &self.v0 * l00 + &self.v1 * l10;
+        let nv1 = &self.v0 * l01 + &self.v1 * l11;
+        self.u0 = nu0;
+        self.u1 = nu1;
+        self.v0 = nv0;
+        self.v1 = nv1;
+        self.even = self.even == even;
+    }
+
+    /// Apply `M^-1` to `[a, b]^T`, returning `Some((c, d))` when both results
+    /// are non-negative with `c >= d`.
+    fn apply_inv_exact(&self, a: &BigUint, b: &BigUint) -> Option<(BigUint, BigUint)> {
+        let (c, d) = if self.even {
+            let p1 = &self.v1 * a;
+            let p2 = &self.u1 * b;
+            let q1 = &self.u0 * b;
+            let q2 = &self.v0 * a;
+            if p1 < p2 || q1 < q2 {
+                return None;
+            }
+            (p1 - p2, q1 - q2)
+        } else {
+            let p1 = &self.u1 * b;
+            let p2 = &self.v1 * a;
+            let q1 = &self.v0 * a;
+            let q2 = &self.u0 * b;
+            if p1 < p2 || q1 < q2 {
+                return None;
+            }
+            (p1 - p2, q1 - q2)
+        };
+        (c >= d).then_some((c, d))
+    }
+}
+
+/// Return `(x >> shift) as u64` in O(1) without allocating, assuming
+/// `x >> shift < 2^64`.
+fn top_u64(x: &BigUint, shift: u64) -> u64 {
+    let mut digits = x.iter_u64_digits();
+    let word = (shift / 64) as usize;
+    let rem = (shift % 64) as u32;
+    let lo = digits.nth(word).unwrap_or(0);
+    if rem == 0 {
+        lo
+    } else {
+        let hi = digits.next().unwrap_or(0);
+        (lo >> rem) | (hi << (64 - rem))
+    }
+}
+
+fn to_u128(x: &BigUint) -> u128 {
+    let mut digits = x.iter_u64_digits();
+    let lo = u128::from(digits.next().unwrap_or(0));
+    let hi = u128::from(digits.next().unwrap_or(0));
+    lo | (hi << 64)
+}
+
+/// Compute a 64-bit Lehmer step matrix `L^-1 = [[a0, a1], [b0, b1]]` from the
+/// top 64 bits of `a >= b > 0`, stopping before `b` can drop to or below
+/// `2^limit_bits`. Every quotient taken is proven identical to the exact
+/// full-precision quotient.
+fn lehmer_step(a: &BigUint, b: &BigUint, limit_bits: u64) -> Option<(i128, i128, i128, i128)> {
+    let bits = a.bits();
+    if bits <= 64 || b.bits() <= limit_bits {
+        return None;
+    }
+    let shift = bits - 64;
+    let mut u = i128::from(top_u64(a, shift));
+    let mut v = i128::from(top_u64(b, shift));
+    let min_v = if limit_bits > shift {
+        1i128 << (limit_bits - shift)
+    } else {
+        0
+    };
+    let (mut a0, mut a1, mut b0, mut b1) = (1i128, 0i128, 0i128, 1i128);
+    const BOUND: i128 = 1i128 << 62;
+    loop {
+        let a_lo = u + a0.min(a1);
+        let a_hi = u + a0.max(a1);
+        let b_lo = v + b0.min(b1);
+        let b_hi = v + b0.max(b1);
+        if b_lo <= min_v || a_lo < 0 {
+            break;
+        }
+        let q_lo = a_lo / b_hi;
+        let q_hi = a_hi / b_lo;
+        if q_lo != q_hi || q_lo <= 0 {
+            break;
+        }
+        let q = q_lo;
+        let next_u = u - q * v;
+        let next_a0 = a0 - q * b0;
+        let next_a1 = a1 - q * b1;
+        if next_a0.abs() >= BOUND || next_a1.abs() >= BOUND {
+            break;
+        }
+        u = v;
+        v = next_u;
+        a0 = b0;
+        b0 = next_a0;
+        a1 = b1;
+        b1 = next_a1;
+    }
+    if a0 == 1 && a1 == 0 && b0 == 0 && b1 == 1 {
+        None
+    } else {
+        Some((a0, a1, b0, b1))
+    }
+}
+
+fn apply_lehmer(
+    a: &BigUint,
+    b: &BigUint,
+    (a0, a1, b0, b1): (i128, i128, i128, i128),
+) -> (BigUint, BigUint) {
+    let combine = |c0: i128, c1: i128| -> BigUint {
+        if c0 == 0 {
+            b * (c1 as u64)
+        } else if c1 == 0 {
+            a * (c0 as u64)
+        } else if c0 > 0 {
+            a * (c0 as u64) - b * ((-c1) as u64)
+        } else {
+            b * (c1 as u64) - a * ((-c0) as u64)
+        }
+    };
+    (combine(a0, a1), combine(b0, b1))
+}
+
+/// Base-case half-GCD using Lehmer steps until `b.bits() <= limit_bits`.
+fn hgcd_base(mut a: BigUint, mut b: BigUint, limit_bits: u64) -> GcdMatrix {
+    let mut m = GcdMatrix::identity();
+    while b.bits() > limit_bits {
+        if let Some(step @ (a0, a1, b0, b1)) = lehmer_step(&a, &b, limit_bits) {
+            let (na, nb) = apply_lehmer(&a, &b, step);
+            let even = a0 * b1 - a1 * b0 > 0;
+            m.mul_u64(
+                b1.unsigned_abs() as u64,
+                a1.unsigned_abs() as u64,
+                b0.unsigned_abs() as u64,
+                a0.unsigned_abs() as u64,
+                even,
+            );
+            a = na;
+            b = nb;
+        } else {
+            let (q, rem) = a.div_rem_euclid(&b);
+            m.mul_step(&q);
+            a = b;
+            b = rem;
+        }
+    }
+    m
+}
+
+/// Recursive Schönhage/Möller half-GCD (ADR 0248): returns a unimodular matrix
+/// `M` reducing `(a, b)` roughly halfway to `a.bits() / 2` in `O(M(n) log n)`.
+fn hgcd(a: &BigUint, b: &BigUint) -> GcdMatrix {
+    let n = a.bits();
+    let m = n / 2;
+    if b.bits() <= m {
+        return GcdMatrix::identity();
+    }
+    if n <= HGCD_THRESHOLD {
+        return hgcd_base(a.clone(), b.clone(), m);
+    }
+    let a1 = a >> m;
+    let b1 = b >> m;
+    let mut r = hgcd(&a1, &b1);
+    let Some((mut c, mut d)) = r.apply_inv_exact(a, b) else {
+        return GcdMatrix::identity();
+    };
+    if d.bits() <= m {
+        return r;
+    }
+    let (q, rem) = c.div_rem_euclid(&d);
+    r.mul_step(&q);
+    c = d;
+    d = rem;
+    if d.bits() <= m {
+        return r;
+    }
+    let l = c.bits();
+    let k = (2 * m).saturating_sub(l);
+    if k == 0 || l - k >= n || d.bits() <= k {
+        return r;
+    }
+    let c2 = &c >> k;
+    let d2 = &d >> k;
+    let s = hgcd(&c2, &d2);
+    r.mul(&s)
+}
+
+/// gcd(|x|, |y|) using subquadratic half-GCD for large operands, 64-bit Lehmer
+/// steps for medium operands, and a direct `u128` loop for small operands
+/// (ADR 0248).
 fn gcd(x: &BigInt, y: &BigInt) -> BigInt {
     let (mut a, mut b) = (x.magnitude().clone(), y.magnitude().clone());
     if a.is_zero() || b.is_zero() {
         return BigInt::from(a + b);
     }
-    let shift = a.trailing_zeros().unwrap().min(b.trailing_zeros().unwrap());
-    b >>= b.trailing_zeros().unwrap();
-    // b is odd, so dropping the factors of two of a keeps the gcd.
-    while !a.is_zero() {
-        a >>= a.trailing_zeros().unwrap();
-        if a < b {
-            std::mem::swap(&mut a, &mut b);
-        }
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    while b.bits() > HGCD_THRESHOLD {
         if a.bits() > b.bits() + 64 {
-            a %= &b;
-        } else {
-            a -= &b;
+            let rem = &a % &b;
+            a = b;
+            b = rem;
+            continue;
+        }
+        let m = hgcd(&a, &b);
+        if let Some((na, nb)) = m.apply_inv_exact(&a, &b)
+            && na < a
+        {
+            a = na;
+            b = nb;
+        }
+        if !b.is_zero() {
+            let rem = &a % &b;
+            a = b;
+            b = rem;
         }
     }
-    BigInt::from(b << shift)
+    while b.bits() > 128 {
+        if a.bits() > b.bits() + 64 {
+            let rem = &a % &b;
+            a = b;
+            b = rem;
+            continue;
+        }
+        if let Some(step) = lehmer_step(&a, &b, 0) {
+            let (na, nb) = apply_lehmer(&a, &b, step);
+            a = na;
+            b = nb;
+        } else {
+            let rem = &a % &b;
+            a = b;
+            b = rem;
+        }
+    }
+    if a.bits() <= 128 && b.bits() <= 128 {
+        let mut u = to_u128(&a);
+        let mut v = to_u128(&b);
+        while v != 0 {
+            let r = u % v;
+            u = v;
+            v = r;
+        }
+        return BigInt::from(u);
+    }
+    while !b.is_zero() {
+        let rem = &a % &b;
+        a = b;
+        b = rem;
+    }
+    BigInt::from(a)
 }
 
 /// Evaluate a binary operator. `std.exact` records take exact arithmetic

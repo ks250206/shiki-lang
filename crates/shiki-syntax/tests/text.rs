@@ -104,7 +104,7 @@ fn char_slices_match_chars_from_any_cached_position() {
 
 #[test]
 fn copies_share_their_storage_until_written() {
-    let original = Text::from("shared text");
+    let original = Text::from("shared text that lives on the heap");
     let copy = original.clone();
     assert!(copy.shares(&original));
     let mut written = copy.clone();
@@ -112,10 +112,21 @@ fn copies_share_their_storage_until_written() {
     assert!(!written.shares(&original));
     assert_eq!(
         (original.as_str(), written.as_str()),
-        ("shared text", "shared text!")
+        (
+            "shared text that lives on the heap",
+            "shared text that lives on the heap!"
+        )
     );
     assert_eq!(Text::new().as_str(), "");
     assert_eq!(Text::from(String::new()), Text::new());
+    // Inline texts stay compact and promote cleanly across the 22-byte boundary.
+    assert_eq!(std::mem::size_of::<Text>(), 24);
+    let mut short = Text::from("0123456789012345678901");
+    assert_eq!(short.len(), 22);
+    let short_copy = short.clone();
+    short.push('!');
+    assert_eq!(short.as_str(), "0123456789012345678901!");
+    assert_eq!(short_copy.as_str(), "0123456789012345678901");
 }
 
 /// A number that renders its digits on demand and counts the renders.

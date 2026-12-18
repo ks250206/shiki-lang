@@ -325,11 +325,15 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
                     return None;
                 }
                 let mut last: Option<&Key> = None;
-                for (k, v) in map.range((start.as_ref(), Unbounded)).take(CHUNK) {
+                for k in map
+                    .ordered_keys()
+                    .range((start.as_ref(), Unbounded))
+                    .take(CHUNK)
+                {
                     buf.push(match mode {
                         0 => k.value(),
-                        1 => v.clone(),
-                        _ => make_entry_tuple(k, v),
+                        1 => map.get(k).unwrap().clone(),
+                        _ => make_entry_tuple(k, map.get(k).unwrap()),
                     });
                     last = Some(k);
                 }
@@ -353,8 +357,12 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
                     return None;
                 }
                 let mut last: Option<&Key> = None;
-                for (k, v) in map.range((start.as_ref(), end.as_ref())).take(CHUNK) {
-                    buf.push(make_entry_tuple(k, v));
+                for k in map
+                    .ordered_keys()
+                    .range((start.as_ref(), end.as_ref()))
+                    .take(CHUNK)
+                {
+                    buf.push(make_entry_tuple(k, map.get(k).unwrap()));
                     last = Some(k);
                 }
                 if buf.len() < CHUNK || matches!((last, &end), (Some(k), Included(e)) if k == e) {

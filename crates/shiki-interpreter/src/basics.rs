@@ -966,8 +966,7 @@ pub fn static_builtin<M: crate::operations::Operations>(
             let V::Array(items, _) = &args[0] else {
                 unreachable!("checked Array argument")
             };
-            #[allow(clippy::mutable_key_type)] // see `unique`
-            let mut map = std::collections::BTreeMap::new();
+            let mut map = crate::value::ValueMap::with_capacity(items.len());
             for item in items.iter() {
                 let V::Variant(_, fields, _) = item else {
                     unreachable!("checked pair")
@@ -975,7 +974,7 @@ pub fn static_builtin<M: crate::operations::Operations>(
                 map.insert(crate::value::Key::from_value(&fields[0]), fields[1].clone());
                 vm.check_comptime_len(map.len(), span)?;
             }
-            let depth = V::depth(map.values(), span)?;
+            let depth = V::depth(map.raw_values(), span)?;
             Ok(V::Map(std::sync::Arc::new(map), depth))
         })(),
         "Set.from" | "SortedSet.from" => (|| {

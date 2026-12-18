@@ -1,8 +1,9 @@
-use shiki_syntax::{Closure, Diagnostic, Fallible, Literal, Span};
+use shiki_syntax::{Closure, Diagnostic, Fallible, Literal, Span, Text};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
-    sync::Arc,
+    hash::{BuildHasher, Hash, Hasher},
+    sync::{Arc, OnceLock},
 };
 
 // Values can share immutable subtrees. There are no back references to mutable
@@ -17,7 +18,7 @@ pub enum Value {
     Queue(Arc<crate::queue::Queue>, usize),
     /// A struct of arrays (ADR 0109): one column per field of a struct.
     Soa(Arc<crate::soa::Soa>, usize),
-    Map(Arc<BTreeMap<Key, Value>>, usize),
+    Map(Arc<ValueMap>, usize),
     Set(Arc<BTreeSet<Key>>),
     EnumSet(Arc<EnumSet>),
     EnumMap(Arc<EnumMap>, usize),
@@ -597,8 +598,378 @@ pub enum Key {
     Fixed(Box<shiki_syntax::Fixed>),
     Bool(bool),
     Char(char),
-    String(String),
+    String(Text),
     Data(Box<crate::hooks::Data>),
+}
+
+impl Hash for Key {
+    #[inline(always)]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::String(s) => {
+                state.write_u8(4);
+                state.write(s.as_bytes());
+            }
+            Self::Int(n) => {
+                state.write_u8(0);
+                state.write_i64(*n);
+            }
+            Self::Fixed(n) => {
+                state.write_u8(1);
+                n.hash(state);
+            }
+            Self::Bool(b) => {
+                state.write_u8(2);
+                state.write_u8(u8::from(*b));
+            }
+            Self::Char(c) => {
+                state.write_u8(3);
+                state.write_u32(*c as u32);
+            }
+            Self::Data(d) => {
+                state.write_u8(5);
+                d.hash(state);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn fold_mul(a: u64, b: u64) -> u64 {
+    let wide = u128::from(a).wrapping_mul(u128::from(b));
+    (wide as u64) ^ ((wide >> 64) as u64)
+}
+
+fn map_hash_secrets() -> [u64; 3] {
+    static SECRETS: OnceLock<[u64; 3]> = OnceLock::new();
+    *SECRETS.get_or_init(|| {
+        let state = std::collections::hash_map::RandomState::new();
+        [
+            state.hash_one(0x9e37_79b9_7f4a_7c15u64) | 1,
+            state.hash_one(0xa076_1d64_78bd_642fu64) | 1,
+            state.hash_one(0xe703_7ed1_a0b4_28dbu64) | 1,
+        ]
+    })
+}
+
+/// Fast per-process-seeded folded-multiply hasher for [`ValueMap`] (ADR 0249).
+/// Uses three random per-process secrets and a 128-bit folded multiply per word
+/// so both low bucket bits and SwissTable's top 7-bit H2 tag have full entropy.
+#[derive(Clone, Copy, Default)]
+pub struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        let [s0, s1, s2] = map_hash_secrets();
+        FastHasher { acc: s0, s1, s2 }
+    }
+}
+
+pub struct FastHasher {
+    acc: u64,
+    s1: u64,
+    s2: u64,
+}
+
+impl FastHasher {
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.acc = fold_mul(self.acc ^ self.s1, word ^ self.s2);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn write(&mut self, mut bytes: &[u8]) {
+        let len = bytes.len() as u64;
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.mix(u64::from_ne_bytes(*chunk));
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.mix(u64::from(u32::from_ne_bytes(*chunk)));
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+            self.mix(u64::from(u16::from_ne_bytes(*chunk)));
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix(u64::from(b));
+        }
+        self.mix(len);
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline(always)]
+    fn write_u128(&mut self, i: u128) {
+        self.mix(i as u64);
+        self.mix((i >> 64) as u64);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i8(&mut self, i: i8) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i16(&mut self, i: i16) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i128(&mut self, i: i128) {
+        self.mix(i as u64);
+        self.mix((i >> 64) as u64);
+    }
+
+    #[inline(always)]
+    fn write_isize(&mut self, i: isize) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.acc
+    }
+}
+
+/// Hash-indexed map with a lazily initialized, incrementally maintained ordered
+/// key index (ADR 0249).
+///
+/// Lookups and updates run in O(1) average time. Hash-only workloads never
+/// allocate the ordered index. Once an ordered query (`min`, `max`, `range`,
+/// `iter`, `keys`, `values`, `entries`, `Display`) initializes the `BTreeSet`,
+/// subsequent key additions and removals update it incrementally in O(log n)
+/// while value-only overwrites remain O(1).
+#[allow(clippy::mutable_key_type)]
+pub struct ValueMap {
+    entries: HashMap<Key, Value, FastBuildHasher>,
+    order: OnceLock<BTreeSet<Key>>,
+}
+
+#[allow(clippy::mutable_key_type)]
+impl Default for ValueMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(clippy::mutable_key_type)]
+impl Clone for ValueMap {
+    fn clone(&self) -> Self {
+        let order = OnceLock::new();
+        if let Some(tree) = self.order.get() {
+            let _ = order.set(tree.clone());
+        }
+        Self {
+            entries: self.entries.clone(),
+            order,
+        }
+    }
+}
+
+#[allow(clippy::mutable_key_type)]
+impl PartialEq for ValueMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+#[allow(clippy::mutable_key_type)]
+impl FromIterator<(Key, Value)> for ValueMap {
+    fn from_iter<T: IntoIterator<Item = (Key, Value)>>(iter: T) -> Self {
+        Self {
+            entries: iter.into_iter().collect(),
+            order: OnceLock::new(),
+        }
+    }
+}
+
+#[allow(clippy::mutable_key_type)]
+impl ValueMap {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::with_hasher(FastBuildHasher),
+            order: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity_and_hasher(capacity, FastBuildHasher),
+            order: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, key: &Key) -> Option<&Value> {
+        self.entries.get(key)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &Key) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, key: Key, val: Value) -> Option<Value> {
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => Some(slot.insert(val)),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                if let Some(tree) = self.order.get_mut() {
+                    tree.insert(slot.key().clone());
+                }
+                slot.insert(val);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &Key) -> Option<Value> {
+        let removed = self.entries.remove(key);
+        if removed.is_some()
+            && let Some(tree) = self.order.get_mut()
+        {
+            tree.remove(key);
+        }
+        removed
+    }
+
+    /// Increment an `Int` counter entry in one hash lookup (used by `counts`).
+    #[inline]
+    pub fn increment_int(&mut self, key: Key) {
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let n = slot.get().integer() + 1;
+                slot.insert(Value::Lit(Literal::Int(n)));
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                if let Some(tree) = self.order.get_mut() {
+                    tree.insert(slot.key().clone());
+                }
+                slot.insert(Value::Lit(Literal::Int(1)));
+            }
+        }
+    }
+
+    /// Single-lookup `update` / `upsert`: updates an existing value in place
+    /// (without touching the ordered index), or inserts `default` for a
+    /// missing key (updating the ordered index in O(log n) if materialized).
+    pub fn upsert_with<E>(
+        &mut self,
+        key: Key,
+        default: Option<Value>,
+        update: impl FnOnce(&Value) -> Result<Value, E>,
+    ) -> Result<Option<&Value>, E> {
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let value = update(slot.get())?;
+                slot.insert(value);
+                Ok(Some(&*slot.into_mut()))
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => match default {
+                Some(v) => {
+                    if let Some(tree) = self.order.get_mut() {
+                        tree.insert(slot.key().clone());
+                    }
+                    let r = slot.insert(v);
+                    Ok(Some(&*r))
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The lazily initialized `BTreeSet` of keys in ascending [`Key::cmp`] order.
+    pub fn ordered_keys(&self) -> &BTreeSet<Key> {
+        self.order
+            .get_or_init(|| self.entries.keys().cloned().collect())
+    }
+
+    pub fn first_key_value(&self) -> Option<(&Key, &Value)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.ordered_keys().first().map(|k| (k, &self.entries[k]))
+    }
+
+    pub fn last_key_value(&self) -> Option<(&Key, &Value)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.ordered_keys().last().map(|k| (k, &self.entries[k]))
+    }
+
+    /// Entries in deterministic ascending key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&Key, &Value)> {
+        self.ordered_keys().iter().map(|k| (k, &self.entries[k]))
+    }
+
+    /// Order-independent iteration over entries without building the ordered index.
+    pub fn raw_iter(&self) -> impl Iterator<Item = (&Key, &Value)> {
+        self.entries.iter()
+    }
+
+    /// Order-independent iteration over keys without building the ordered index.
+    pub fn raw_keys(&self) -> impl Iterator<Item = &Key> {
+        self.entries.keys()
+    }
+
+    /// Order-independent iteration over values without building the ordered index.
+    pub fn raw_values(&self) -> impl Iterator<Item = &Value> {
+        self.entries.values()
+    }
 }
 
 /// Keys of different kinds order by kind, in declaration order, and keys
@@ -694,7 +1065,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n.clone()),
             Value::Lit(Literal::Bool(b)) => Self::Bool(*b),
             Value::Lit(Literal::Char(c)) => Self::Char(*c),
-            Value::Lit(Literal::String(s)) => Self::String(String::clone(s)),
+            Value::Lit(Literal::String(s)) => Self::String(s.clone()),
             _ => Self::Data(Box::new(crate::hooks::Data(value.clone()))),
         }
     }
@@ -704,7 +1075,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n),
             Value::Lit(Literal::Bool(b)) => Self::Bool(b),
             Value::Lit(Literal::Char(c)) => Self::Char(c),
-            Value::Lit(Literal::String(s)) => Self::String(s.into_string()),
+            Value::Lit(Literal::String(s)) => Self::String(s),
             value => Self::Data(Box::new(crate::hooks::Data(value))),
         }
     }
@@ -714,7 +1085,7 @@ impl Key {
             Self::Fixed(n) => Literal::Fixed(n.clone()),
             Self::Bool(b) => Literal::Bool(*b),
             Self::Char(c) => Literal::Char(*c),
-            Self::String(s) => Literal::String(s.clone().into()),
+            Self::String(s) => Literal::String(s.clone()),
             Self::Data(d) => return d.0.clone(),
         })
     }
@@ -735,14 +1106,10 @@ pub enum Source {
     Array(crate::array::Buffer),
     Chars(Arc<str>),
     Heap(Arc<crate::queue::Queue>),
-    Keys(Arc<BTreeMap<Key, Value>>),
-    Values(Arc<BTreeMap<Key, Value>>),
-    Entries(Arc<BTreeMap<Key, Value>>),
-    MapRange(
-        Arc<BTreeMap<Key, Value>>,
-        std::ops::Bound<Key>,
-        std::ops::Bound<Key>,
-    ),
+    Keys(Arc<ValueMap>),
+    Values(Arc<ValueMap>),
+    Entries(Arc<ValueMap>),
+    MapRange(Arc<ValueMap>, std::ops::Bound<Key>, std::ops::Bound<Key>),
     Set(Arc<BTreeSet<Key>>),
     SetRange(
         Arc<BTreeSet<Key>>,
@@ -1318,9 +1685,19 @@ impl Value {
         let Self::Map(map, depth) = self else {
             unreachable!("checked map")
         };
-        let val_depth = Self::depth(std::iter::once(&val), span)?;
+        let sd = val.shallow_depth();
+        if sd > 0 {
+            let val_depth = sd + 1;
+            if val_depth > VALUE_DEPTH_LIMIT {
+                return Err(Diagnostic::new(
+                    "SHK-R005",
+                    span,
+                    "value depth limit exceeded",
+                ));
+            }
+            *depth = (*depth).max(val_depth);
+        }
         Arc::make_mut(map).insert(Key::into_key(key), val);
-        *depth = (*depth).max(val_depth);
         Ok(())
     }
 
@@ -2271,7 +2648,7 @@ mod tests {
         Value::Lit(Literal::Int(n))
     }
 
-    fn map_ptr(v: &Value) -> *const BTreeMap<Key, Value> {
+    fn map_ptr(v: &Value) -> *const ValueMap {
         let Value::Map(m, _) = v else { panic!("map") };
         Arc::as_ptr(m)
     }

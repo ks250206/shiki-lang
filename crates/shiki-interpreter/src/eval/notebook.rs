@@ -123,7 +123,7 @@ impl Widgets {
     /// valid binding the function body runs and returns its default.
     pub(super) fn bind(&mut self, function: &str, args: &[Value]) -> Option<Value> {
         let text = |v: &Value| match v {
-            Value::Lit(Literal::String(s)) => Some(String::clone(s)),
+            Value::Lit(Literal::String(s)) => Some(s.as_str().to_owned()),
             _ => None,
         };
         let int = |v: &Value| match v {

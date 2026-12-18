@@ -4,10 +4,10 @@
 //! static intrinsic (`@static`). A source implementation answers a hook
 //! first; the built-in behaviour below answers every other value.
 use crate::operations::{Operations, optional, order};
-use crate::value::Value;
+use crate::value::{Value, ValueMap};
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Span, TUPLE, Width};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 const UNIT: Value = Value::Lit(Literal::Unit);
@@ -406,7 +406,7 @@ pub fn static_call<M: Operations>(
             "Unit" => UNIT,
             "Array" => Value::array(vec![], span)?,
             "Option" => optional(None, span)?,
-            "Map" => Value::Map(Arc::new(BTreeMap::new()), 1),
+            "Map" => Value::Map(Arc::new(ValueMap::new()), 1),
             "Set" => Value::Set(Default::default()),
             TUPLE => {
                 let mut items = vec![];
@@ -616,6 +616,93 @@ impl PartialOrd for Data {
 impl Ord for Data {
     fn cmp(&self, other: &Self) -> Ordering {
         structural(&self.0, &other.0)
+    }
+}
+impl Hash for Data {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        structural_hash(&self.0, state);
+    }
+}
+
+/// Consistent with [`structural`]: equal values produce identical hashes.
+fn structural_hash<H: Hasher>(v: &Value, state: &mut H) {
+    match v {
+        Value::Lit(_) => structural_hash_inner(v, state),
+        _ => crate::grow_stack(|| structural_hash_inner(v, state)),
+    }
+}
+
+fn structural_hash_inner<H: Hasher>(v: &Value, state: &mut H) {
+    match v {
+        Value::Record(n, xs, _) => {
+            state.write_u8(0);
+            short(n).hash(state);
+            state.write_usize(xs.len());
+            for (k, x) in xs.iter() {
+                k.hash(state);
+                structural_hash(x, state);
+            }
+        }
+        Value::Variant(n, xs, _) => {
+            state.write_u8(1);
+            short(n).hash(state);
+            state.write_usize(xs.len());
+            for x in xs.iter() {
+                structural_hash(x, state);
+            }
+        }
+        Value::Array(xs, _) => {
+            state.write_u8(2);
+            state.write_usize(xs.len());
+            for i in 0..xs.len() {
+                structural_hash(&xs.item(i), state);
+            }
+        }
+        Value::Lit(l) => {
+            state.write_u8(3);
+            match l {
+                Literal::Unit => state.write_u8(0),
+                Literal::Int(n) => {
+                    state.write_u8(1);
+                    state.write_i64(*n);
+                }
+                Literal::Bool(b) => {
+                    state.write_u8(2);
+                    state.write_u8(u8::from(*b));
+                }
+                Literal::Char(c) => {
+                    state.write_u8(3);
+                    state.write_u32(*c as u32);
+                }
+                Literal::Fixed(n) => {
+                    state.write_u8(4);
+                    n.hash(state);
+                }
+                Literal::String(s) => {
+                    state.write_u8(5);
+                    s.as_str().hash(state);
+                }
+                Literal::Float(x) => {
+                    state.write_u8(6);
+                    let bits = if x.is_nan() {
+                        0x7ff8_0000_0000_0000u64
+                    } else {
+                        x.to_bits()
+                    };
+                    state.write_u64(bits);
+                }
+                Literal::Narrow(_, x) => {
+                    state.write_u8(7);
+                    let bits = if x.is_nan() {
+                        0x7ff8_0000_0000_0000u64
+                    } else {
+                        x.to_bits()
+                    };
+                    state.write_u64(bits);
+                }
+            }
+        }
+        _ => state.write_u8(4),
     }
 }
 

@@ -5757,7 +5757,16 @@ impl Lower<'_> {
                     | "todo" | "unreachable"
                         if !self.reference(id) =>
                     {
-                        format!("static_builtin({id:?},&{args},d,{s:?}).unwrap()?")
+                        let slice = match a.as_slice() {
+                            [] => "&[]".into(),
+                            [a0] => format!("&[{}]", self.expr(a0)),
+                            [a0, a1] => format!("&[{},{}]", self.expr(a0), self.expr(a1)),
+                            [a0, a1, a2] => {
+                                format!("&[{},{},{}]", self.expr(a0), self.expr(a1), self.expr(a2))
+                            }
+                            _ => format!("&{}", self.args(a)),
+                        };
+                        format!("static_builtin({id:?},{slice},d,{s:?}).unwrap()?")
                     }
                     "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),
@@ -5912,6 +5921,73 @@ impl Lower<'_> {
                 self.expr(i),
                 i.span
             ),
+            // `s.substring(a, b).unwrap()` without allocating `Some(Arc<[V]>)`
+            // or an argument `Vec` (#437).
+            Method(inner, unwrap_name, unwrap_args)
+                if unwrap_name.text == "unwrap"
+                    && unwrap_args.is_empty()
+                    && !self.method_names.contains("unwrap")
+                    && !self.method_names.contains("substring")
+                    && !self
+                        .checked
+                        .globals
+                        .identities
+                        .contains_key(&unwrap_name.span)
+                    && let Method(sv, sub_name, sub_args) = &inner.kind
+                    && sub_name.text == "substring"
+                    && sub_args.len() == 2
+                    && !self.checked.globals.identities.contains_key(&sub_name.span)
+                    && matches!(self.checked.type_at(sv.span), Some(crate::Ty::String)) =>
+            {
+                let a = self.native_val(&sub_args[0], &NativeTy::Scalar(Scalar::Int));
+                let b = self.native_val(&sub_args[1], &NativeTy::Scalar(Scalar::Int));
+                if let Var(x) = &sv.kind
+                    && self.locals.contains(&x.text)
+                    && !self.moved(sv)
+                    && sub_args.iter().all(crate::eval::cannot_assign)
+                {
+                    format!("substring_unwrap(&{},{a},{b},{s:?})?", local(&x.text))
+                } else if self.moved(sv) && crate::uniqueness::late_receiver(sv, sub_args) {
+                    // Moves analysis treats `sv` as the last use after `sub_args`
+                    // (ADR 0105), so arguments must evaluate before moving `sv`.
+                    let recv = self.expr(sv);
+                    format!(
+                        "{{let _a={a};let _b={b};let _s={recv};substring_unwrap(&_s,_a,_b,{s:?})?}}"
+                    )
+                } else {
+                    let recv = self.expr(sv);
+                    format!(
+                        "{{let _s={recv};let _a={a};let _b={b};substring_unwrap(&_s,_a,_b,{s:?})?}}"
+                    )
+                }
+            }
+            // Read-only lookups of a `Map` local borrow the map directly,
+            // avoiding `Arc` refcount traffic and `Vec` argument allocation (#437).
+            Method(v, n, a)
+                if let Var(x) = &v.kind
+                    && self.locals.contains(&x.text)
+                    && !self.moved(v)
+                    && matches!(n.text.as_str(), "get" | "get_or" | "contains_key")
+                    && (!self.method_names.contains(&n.text) || self.collection(v, &n.text))
+                    && a.iter().all(crate::eval::cannot_assign)
+                    && matches!(self.checked.type_at(v.span), Some(crate::Ty::Map(..)))
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                let id = local(&x.text);
+                match (n.text.as_str(), a.as_slice()) {
+                    ("get", [k]) => format!("map_get(&{id},{},{s:?})?", self.expr(k)),
+                    ("get_or", [k, d]) => {
+                        format!("map_get_or(&{id},{},{})", self.expr(k), self.expr(d))
+                    }
+                    ("contains_key", [k]) => {
+                        format!(
+                            "V::Lit(Literal::Bool(map_contains_key(&{id},{})))",
+                            self.expr(k)
+                        )
+                    }
+                    _ => unreachable!("checked Map lookup"),
+                }
+            }
             // A method of a String local reads its text in place rather than
             // copying it, as the interpreter does, so `s.get(i)` over
             // `0..<s.len()` stays linear.
@@ -5924,9 +6000,17 @@ impl Lower<'_> {
                     && matches!(self.checked.type_at(v.span), Some(crate::Ty::String))
                     && !self.checked.globals.identities.contains_key(&n.span) =>
             {
+                let args = match a.as_slice() {
+                    [] => "[]".into(),
+                    [a0] => format!("[{}]", self.expr(a0)),
+                    [a0, a1] => format!("[{},{}]", self.expr(a0), self.expr(a1)),
+                    [a0, a1, a2] => {
+                        format!("[{},{},{}]", self.expr(a0), self.expr(a1), self.expr(a2))
+                    }
+                    _ => self.args(a),
+                };
                 format!(
-                    "{{let args={};match &{} {{V::Lit(Literal::String(t))=>operations::string_method(t,{:?},&args,{s:?})?,_=>unreachable!()}}}}",
-                    self.args(a),
+                    "{{let args={args};match &{} {{V::Lit(Literal::String(t))=>operations::string_method(t,{:?},&args,{s:?})?,_=>unreachable!()}}}}",
                     local(&x.text),
                     n.text
                 )
@@ -6008,19 +6092,47 @@ impl Lower<'_> {
                     code.push_str(",d+1)?}");
                     return code;
                 }
-                let args = self.args(a);
-                let call = if !n.text.starts_with('@')
-                    && (!self.method_names.contains(&n.text) || self.collection(v, &n.text))
-                {
-                    "builtin"
+                let is_builtin = !n.text.starts_with('@')
+                    && (!self.method_names.contains(&n.text) || self.collection(v, &n.text));
+                if is_builtin {
+                    match a.as_slice() {
+                        [] => format!("builtin0({},{:?},d,{s:?})?", self.expr(v), n.text),
+                        [a0] => format!(
+                            "{{let a0={};builtin1({},{:?},a0,d,{s:?})?}}",
+                            self.expr(a0),
+                            self.expr(v),
+                            n.text
+                        ),
+                        [a0, a1] => format!(
+                            "{{let a0={};let a1={};builtin2({},{:?},a0,a1,d,{s:?})?}}",
+                            self.expr(a0),
+                            self.expr(a1),
+                            self.expr(v),
+                            n.text
+                        ),
+                        [a0, a1, a2] => format!(
+                            "{{let a0={};let a1={};let a2={};builtin3({},{:?},a0,a1,a2,d,{s:?})?}}",
+                            self.expr(a0),
+                            self.expr(a1),
+                            self.expr(a2),
+                            self.expr(v),
+                            n.text
+                        ),
+                        _ => format!(
+                            "{{let args={};builtin({},{:?},args,d,{s:?})?}}",
+                            self.args(a),
+                            self.expr(v),
+                            n.text
+                        ),
+                    }
                 } else {
-                    "method"
-                };
-                format!(
-                    "{{let args={args};{call}({},{:?},args,d,{s:?})?}}",
-                    self.expr(v),
-                    n.text
-                )
+                    format!(
+                        "{{let args={};method({},{:?},args,d,{s:?})?}}",
+                        self.args(a),
+                        self.expr(v),
+                        n.text
+                    )
+                }
             }
             // `Op.handle(body, handler)` for a user effect (ADR 0154).
             Method(v, n, a)
@@ -6056,12 +6168,25 @@ impl Lower<'_> {
                         code
                     }
                 } else if !self.method_names.contains(&n.text) || self.collection(v, &n.text) {
-                    format!(
-                        "builtin({},{:?},{},d,{s:?})?",
-                        self.expr(v),
-                        n.text,
-                        self.args(a)
-                    )
+                    let recv = self.expr(v);
+                    match a.as_slice() {
+                        [] => format!("builtin0({recv},{:?},d,{s:?})?", n.text),
+                        [a0] => format!("builtin1({recv},{:?},{},d,{s:?})?", n.text, self.expr(a0)),
+                        [a0, a1] => format!(
+                            "builtin2({recv},{:?},{},{},d,{s:?})?",
+                            n.text,
+                            self.expr(a0),
+                            self.expr(a1)
+                        ),
+                        [a0, a1, a2] => format!(
+                            "builtin3({recv},{:?},{},{},{},d,{s:?})?",
+                            n.text,
+                            self.expr(a0),
+                            self.expr(a1),
+                            self.expr(a2)
+                        ),
+                        _ => format!("builtin({recv},{:?},{},d,{s:?})?", n.text, self.args(a)),
+                    }
                 } else {
                     format!(
                         "method({},{:?},{},d,{s:?})?",

@@ -1,6 +1,6 @@
 //! Common operations for the reference evaluator and ahead-of-time runtime.
 use crate::array::{Buffer, Kind};
-use crate::value::{Key, Pipeline, Source, Stage, Value};
+use crate::value::{Key, Pipeline, Source, Stage, Value, ValueMap};
 use shiki_syntax::{Diagnostic, Dtype, Literal, Span, Width};
 use std::{
     cmp::Ordering,
@@ -11,6 +11,17 @@ use std::{
 const UNIT: Value = Value::Lit(Literal::Unit);
 const TUPLE_TAG: crate::value::Tag = crate::value::Tag::from_static(shiki_syntax::TUPLE);
 
+#[inline(always)]
+fn take_arg(args: &mut [Value], index: usize) -> Value {
+    std::mem::replace(&mut args[index], UNIT)
+}
+
+fn take_all(args: &mut [Value]) -> Vec<Value> {
+    args.iter_mut()
+        .map(|v| std::mem::replace(v, UNIT))
+        .collect()
+}
+
 /// The lookups and updates of a map: `get`, `get_or`, `contains_key`,
 /// `insert`, `remove`, `update` and `upsert`. An update changes the map in
 /// place unless another value shares it (ADR 0105), and `upsert` finds
@@ -19,43 +30,45 @@ fn map_access<M: Operations>(
     vm: &mut M,
     base: Value,
     op: &str,
-    mut args: Vec<Value>,
+    args: &mut [Value],
     span: Span,
 ) -> Result<Value, M::Error> {
     let Value::Map(m, _) = &base else {
         unreachable!("checked map")
     };
     Ok(match op {
-        "get" => match m.get(&Key::into_key(args.pop().unwrap())) {
+        "get" => match m.get(&Key::into_key(take_arg(args, 0))) {
             Some(v) => Value::wrap("Some", v.clone(), span)?,
             None => Value::none(),
         },
         "get_or" => {
-            let default = args.pop().unwrap();
-            m.get(&Key::into_key(args.pop().unwrap()))
-                .cloned()
-                .unwrap_or(default)
+            let key = Key::into_key(take_arg(args, 0));
+            let default = take_arg(args, 1);
+            m.get(&key).cloned().unwrap_or(default)
         }
         "contains_key" => {
-            let key = Key::into_key(args.pop().unwrap());
+            let key = Key::into_key(take_arg(args, 0));
             Value::Lit(Literal::Bool(m.contains_key(&key)))
         }
         "insert" => {
             let mut out = base;
-            let val = args.pop().unwrap();
-            let key = args.pop().unwrap();
+            let key = take_arg(args, 0);
+            let val = take_arg(args, 1);
             out.map_insert_in_place(key, val, span)?;
             out
         }
         "remove" => {
             let mut out = base;
-            out.map_remove_in_place(args.pop().unwrap(), span)?;
+            out.map_remove_in_place(take_arg(args, 0), span)?;
             out
         }
         _ => {
-            let f = args.pop().unwrap();
-            let default = (op == "upsert").then(|| args.pop().unwrap());
-            let key = Key::into_key(args.pop().unwrap());
+            let key = Key::into_key(take_arg(args, 0));
+            let (default, f) = if op == "upsert" {
+                (Some(take_arg(args, 1)), take_arg(args, 2))
+            } else {
+                (None, take_arg(args, 1))
+            };
             let mut out = base;
             let Value::Map(map, depth) = &mut out else {
                 unreachable!("checked map")
@@ -65,18 +78,11 @@ fn map_access<M: Operations>(
             if default.is_none() && !map.contains_key(&key) {
                 return Ok(out);
             }
-            let value = match Arc::make_mut(map).entry(key) {
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    let value = vm.apply(&f, vec![slot.get().clone()], span)?;
-                    *depth = (*depth).max(Value::depth(std::iter::once(&value), span)?);
-                    slot.insert(value);
-                    return Ok(out);
-                }
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(default.expect("upsert of a missing key"))
-                }
-            };
-            *depth = (*depth).max(Value::depth(std::iter::once(&*value), span)?);
+            if let Some(value) = Arc::make_mut(map)
+                .upsert_with(key, default, |old| vm.apply(&f, vec![old.clone()], span))?
+            {
+                *depth = (*depth).max(Value::depth(std::iter::once(value), span)?);
+            }
             out
         }
     })
@@ -257,7 +263,7 @@ fn array_update(
     mut xs: Buffer,
     depth: usize,
     op: &str,
-    mut args: Vec<Value>,
+    args: &mut [Value],
     span: Span,
 ) -> Result<Value, Diagnostic> {
     let len = xs.len();
@@ -283,17 +289,18 @@ fn array_update(
             Value::wrap("Some", pair, span)?
         }
         "insert" => {
-            let item = args.pop().unwrap();
             let i = index(&args[0], len + 1)?;
+            let item = take_arg(args, 1);
             let depth = depth.max(Value::depth(std::iter::once(&item), span)?);
             xs.insert(i, item);
             Value::Array(xs, depth)
         }
         // ADR 0143: `xs[i] = x` as an expression.
         "set" => {
-            let item = args.pop().unwrap();
+            let i = args[0].integer();
+            let item = take_arg(args, 1);
             let mut out = Value::Array(xs, depth);
-            out.replace_item(args[0].integer(), item, span)?;
+            out.replace_item(i, item, span)?;
             out
         }
         "remove_at" => {
@@ -1335,21 +1342,31 @@ pub trait Operations: Sized {
         mut args: Vec<Value>,
         span: Span,
     ) -> Result<Value, Self::Error> {
+        self.builtin_slice(base, op, &mut args, span)
+    }
+
+    fn builtin_slice(
+        &mut self,
+        base: Value,
+        op: &str,
+        args: &mut [Value],
+        span: Span,
+    ) -> Result<Value, Self::Error> {
         // The common Int methods skip the name comparisons of the arms below,
         // which reach them last (#225).
         if let Value::Lit(Literal::Int(x)) = base {
             match op {
                 "abs" | "min" | "max" | "pow" => {
-                    return Ok(crate::basics::integer(x, op, &args, span)?);
+                    return Ok(crate::basics::integer(x, op, args, span)?);
                 }
                 "rem_euclid" | "div_euclid" | "signum" => {
-                    return Ok(integer_method(&base, op, &args, span)?);
+                    return Ok(integer_method(&base, op, args, span)?);
                 }
                 _ => {}
             }
         }
         if crate::hooks::is_hook(op) {
-            return crate::hooks::builtin(self, base, op, args, span);
+            return crate::hooks::builtin(self, base, op, take_all(args), span);
         }
         // So do map lookups and updates, the string methods and the text of
         // a character or an integer, which collection and text loops call on
@@ -1360,7 +1377,7 @@ pub trait Operations: Sized {
                 "get" | "get_or" | "contains_key" | "insert" | "remove" | "update" | "upsert",
             ) => return map_access(self, base, op, args, span),
             (Value::Lit(Literal::String(s)), _) => {
-                return Ok(string_method(s, op, &args, span)?);
+                return Ok(string_method(s, op, args, span)?);
             }
             (Value::Lit(Literal::Char(c)), "to_string") => {
                 return Ok(Value::Lit(Literal::String((*c).into())));
@@ -1371,7 +1388,7 @@ pub trait Operations: Sized {
             // So do the character methods, the length and the updates of an
             // array, and the value of `Some` and `Ok`.
             (Value::Lit(Literal::Char(c)), _) => {
-                return Ok(crate::basics::char_method(*c, op, &args, span)?);
+                return Ok(crate::basics::char_method(*c, op, args, span)?);
             }
             (Value::Array(xs, _), "is_empty") => {
                 return Ok(Value::Lit(Literal::Bool(xs.is_empty())));
@@ -1400,10 +1417,10 @@ pub trait Operations: Sized {
         Ok(match (&base, op) {
             // A struct without a field of that name is a gradient input (ADR 0165).
             (Value::Record(_, fields, _), _) if fields.contains_key(op) => {
-                self.apply(&fields[op], args, span)?
+                self.apply(&fields[op], take_all(args), span)?
             }
             (_, "grad" | "value_and_grad" | "hvp" | "second_derivative") => {
-                crate::autodiff::differentiate(self, &base, &args, op, span)?
+                crate::autodiff::differentiate(self, &base, args, op, span)?
             }
             // Each element goes through the callback as an F64; inside grad
             // a tracked element records its own operations (ADR 0165).
@@ -1415,10 +1432,10 @@ pub trait Operations: Sized {
                 }
                 v.with_elements(out)
             }
-            (Value::Data(v), _) => v.method(op, &args, span)?,
+            (Value::Data(v), _) => v.method(op, args, span)?,
             (Value::Tracked(x, _), "to_fixed" | "to_string") => {
                 crate::autodiff::unsupported();
-                self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?
+                self.builtin_slice(Value::Lit(Literal::Float(*x)), op, args, span)?
             }
             (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string().into())),
             // Integer and float helpers (ADR 0115).
@@ -1452,7 +1469,7 @@ pub trait Operations: Sized {
                         )
                 ) =>
             {
-                integer_method(&base, op, &args, span)?
+                integer_method(&base, op, args, span)?
             }
             (Value::Lit(Literal::Int(x)), "to_char") => crate::basics::char_from_int(*x, span)?,
             (
@@ -1474,17 +1491,17 @@ pub trait Operations: Sized {
             (Value::Lit(Literal::Int(_) | Literal::Fixed(_)), op)
                 if shiki_syntax::BIT_METHODS.contains(&op) =>
             {
-                bit_method(&base, op, &args, span)?
+                bit_method(&base, op, args, span)?
             }
             (Value::Lit(Literal::Int(x)), "to_f64_round") => {
-                let mode = shiki_syntax::Rounding::parse(text_arg(&args), span)?;
+                let mode = shiki_syntax::Rounding::parse(text_arg(args), span)?;
                 Value::Lit(Literal::Float(mode.to_f64(*x)))
             }
             (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), "to_int_round") => {
                 if matches!(base, Value::Tracked(..)) {
                     crate::autodiff::unsupported();
                 }
-                let mode = shiki_syntax::Rounding::parse(text_arg(&args), span)?;
+                let mode = shiki_syntax::Rounding::parse(text_arg(args), span)?;
                 Value::Lit(Literal::Int(mode.to_int(*x, span)?))
             }
             (Value::Lit(Literal::Int(x)), "to_f64") => Value::Lit(Literal::Float(*x as f64)),
@@ -1599,13 +1616,13 @@ pub trait Operations: Sized {
                 optional(text, span)?
             }
             (Value::Lit(Literal::Int(_) | Literal::Float(_)) | Value::Tracked(..), "format") => {
-                crate::basics::numeric_format(&base, text_arg(&args), span)?
+                crate::basics::numeric_format(&base, text_arg(args), span)?
             }
             (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), op) => {
-                crate::basics::number(&base, *x, op, &args, span)?
+                crate::basics::number(&base, *x, op, args, span)?
             }
             (Value::Lit(Literal::Int(x)), "abs" | "min" | "max" | "pow") => {
-                crate::basics::integer(*x, op, &args, span)?
+                crate::basics::integer(*x, op, args, span)?
             }
             (Value::Lit(Literal::Int(x)), op) => {
                 let y = args[0].integer();
@@ -1621,8 +1638,8 @@ pub trait Operations: Sized {
                 };
                 optional(result.map(|v| Value::Lit(Literal::Int(v))), span)?
             }
-            (Value::Lit(Literal::String(s)), op) => string_method(s, op, &args, span)?,
-            (Value::Lit(Literal::Char(c)), op) => crate::basics::char_method(*c, op, &args, span)?,
+            (Value::Lit(Literal::String(s)), op) => string_method(s, op, args, span)?,
+            (Value::Lit(Literal::Char(c)), op) => crate::basics::char_method(*c, op, args, span)?,
             (Value::Variant(tag, fields, _), op) => {
                 let success = matches!(tag.as_str(), "Ok" | "Some");
                 match op {
@@ -1701,14 +1718,14 @@ pub trait Operations: Sized {
                     "or_else" | "unwrap_or_else" => self.apply(&args[0], fields.to_vec(), span)?,
                     "unwrap" | "expect" => {
                         let message = if op == "expect" {
-                            text_arg(&args).to_owned()
+                            text_arg(args).to_owned()
                         } else {
                             crate::value::unwrap_failed(&base)
                         };
                         return Err(Diagnostic::new("SHK-R003", span, message).into());
                     }
                     "ok_or" if success => Value::variant("Ok", vec![fields[0].clone()], span)?,
-                    "ok_or" => Value::variant("Err", args, span)?,
+                    "ok_or" => Value::variant("Err", vec![take_arg(args, 0)], span)?,
                     "map_err" if success => base,
                     "map_err" => {
                         let err = self.apply(&args[0], vec![fields[0].clone()], span)?;
@@ -1717,7 +1734,7 @@ pub trait Operations: Sized {
                     "is_some" | "is_ok" => Value::Lit(Literal::Bool(success)),
                     "is_none" | "is_err" => Value::Lit(Literal::Bool(!success)),
                     "unwrap_or" if success => fields[0].clone(),
-                    "unwrap_or" => args.pop().unwrap(),
+                    "unwrap_or" => take_arg(args, 0),
                     _ => unreachable!("checked variant method"),
                 }
             }
@@ -1727,7 +1744,7 @@ pub trait Operations: Sized {
             (Value::EnumSet(s), "is_empty") => Value::Lit(Literal::Bool(s.is_empty())),
             (Value::EnumMap(m, _), "is_empty") => Value::Lit(Literal::Bool(m.values.is_empty())),
             (Value::Array(xs, _), "join") => {
-                let sep = text_arg(&args);
+                let sep = text_arg(args);
                 let mut cap = if xs.len() > 1 {
                     sep.len().saturating_mul(xs.len() - 1)
                 } else {
@@ -1766,7 +1783,7 @@ pub trait Operations: Sized {
                 array_update(xs, depth, op, args, span)?
             }
             (Value::Array(xs, _), "fill") => {
-                let item = args.pop().unwrap();
+                let item = take_arg(args, 0);
                 Value::array(vec![item; xs.len()], span)?
             }
             (Value::Array(xs, _), "split_at") => {
@@ -1817,7 +1834,7 @@ pub trait Operations: Sized {
             }
             (Value::Array(..), "push" | "concat" | "extend") => {
                 let mut out = base;
-                out.grow_in_place(op, args.pop().unwrap(), span)?;
+                out.grow_in_place(op, take_arg(args, 0), span)?;
                 out
             }
             (Value::Array(xs, _), "slice") => {
@@ -1849,7 +1866,7 @@ pub trait Operations: Sized {
                     Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
                 }
             }
-            (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, &args, span)?,
+            (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, args, span)?,
             (Value::Array(xs, _), "zip") => {
                 let Value::Array(ys, _) = &args[0] else {
                     unreachable!()
@@ -2033,17 +2050,17 @@ pub trait Operations: Sized {
                 Value::Array(xs, _),
                 "add" | "sub" | "mul" | "div" | "scale" | "add_scaled" | "shift" | "shift2d"
                 | "roll2d" | "stencil2d" | "select",
-            ) => bulk(xs, op, &args, span)?,
+            ) => bulk(xs, op, args, span)?,
             // Vectors and matrices (ADR 0107).
             (Value::Array(..), "to_array") => base.clone(),
             (Value::Array(xs, _), "norm") => {
                 let squares = dot(xs, xs, span)?;
-                self.builtin(squares, "sqrt", vec![], span)?
+                self.builtin_slice(squares, "sqrt", &mut [], span)?
             }
             (
                 Value::Array(xs, _),
                 "rows" | "cols" | "dot" | "sum" | "transpose" | "mul_vec" | "matmul",
-            ) => sized(xs, op, &args, span)?,
+            ) => sized(xs, op, args, span)?,
             (Value::Array(xs, _), "is_permutation_of") => {
                 let Value::Array(ys, _) = &args[0] else {
                     unreachable!("checked array argument")
@@ -2217,15 +2234,17 @@ pub trait Operations: Sized {
             }
             (Value::Queue(..), "push" | "push_front" | "push_back") => {
                 let mut out = base;
-                out.queue_push_in_place(self, op, args.pop().unwrap(), span)?;
+                out.queue_push_in_place(self, op, take_arg(args, 0), span)?;
                 out
             }
-            (Value::Queue(queue, _), op) if op != "iter" => queue.method(self, op, args, span)?,
+            (Value::Queue(queue, _), op) if op != "iter" => {
+                queue.method(self, op, take_all(args), span)?
+            }
             (Value::Soa(..), op) if op != "iter" => {
                 let Value::Soa(soa, _) = base else {
                     unreachable!("checked Soa")
                 };
-                crate::soa::Soa::method(soa, op, args, span)?
+                crate::soa::Soa::method(soa, op, take_all(args), span)?
             }
             (Value::Map(m, _), "min" | "max" | "min_key" | "max_key") => {
                 let pair = if op.starts_with("min") {
@@ -2250,8 +2269,8 @@ pub trait Operations: Sized {
             )?,
             (Value::Map(..) | Value::Set(_), "range" | "range_inclusive") => {
                 use std::ops::Bound::*;
-                let end = Key::into_key(args.pop().unwrap());
-                let start = Key::into_key(args.pop().unwrap());
+                let start = Key::into_key(take_arg(args, 0));
+                let end = Key::into_key(take_arg(args, 1));
                 let non_empty = if op == "range" {
                     start < end
                 } else {
@@ -2286,14 +2305,14 @@ pub trait Operations: Sized {
             (Value::EnumSet(s), "len") => Value::Lit(Literal::Int(s.len() as i64)),
             (Value::EnumMap(m, _), "len") => Value::Lit(Literal::Int(m.values.len() as i64)),
             (Value::EnumSet(s), "contains") => {
-                let Value::Variant(tag, _, _) = args.pop().unwrap() else {
+                let Value::Variant(tag, _, _) = &args[0] else {
                     unreachable!("checked enum key")
                 };
-                Value::Lit(Literal::Bool(s.contains_tag(&tag)))
+                Value::Lit(Literal::Bool(s.contains_tag(tag)))
             }
             (Value::EnumSet(_), "insert" | "remove") => {
                 let mut out = base;
-                let key = args.pop().unwrap();
+                let key = take_arg(args, 0);
                 out.enum_set_mutate_in_place(op, key);
                 out
             }
@@ -2301,35 +2320,35 @@ pub trait Operations: Sized {
                 Value::EnumSet(a),
                 "union" | "intersection" | "difference" | "symmetric_difference",
             ) => {
-                let Value::EnumSet(b) = args.pop().unwrap() else {
+                let Value::EnumSet(b) = &args[0] else {
                     unreachable!("checked enum set")
                 };
                 let out = match op {
-                    "union" => a.union(&b),
-                    "intersection" => a.intersection(&b),
-                    "difference" => a.difference(&b),
-                    "symmetric_difference" => a.symmetric_difference(&b),
+                    "union" => a.union(b),
+                    "intersection" => a.intersection(b),
+                    "difference" => a.difference(b),
+                    "symmetric_difference" => a.symmetric_difference(b),
                     _ => unreachable!(),
                 };
                 Value::EnumSet(Arc::new(out))
             }
             (Value::EnumSet(a), "is_subset" | "is_superset") => {
-                let Value::EnumSet(b) = args.pop().unwrap() else {
+                let Value::EnumSet(b) = &args[0] else {
                     unreachable!("checked enum set")
                 };
                 let result = if op == "is_subset" {
-                    a.is_subset(&b)
+                    a.is_subset(b)
                 } else {
-                    a.is_superset(&b)
+                    a.is_superset(b)
                 };
                 Value::Lit(Literal::Bool(result))
             }
             (Value::EnumSet(s), "to_array") => Value::array(s.to_values(), span)?,
-            (Value::EnumMap(m, _), "get") => m.get_value(&args.pop().unwrap()),
+            (Value::EnumMap(m, _), "get") => m.get_value(&args[0]),
             (Value::EnumMap(..), "set" | "with") => {
                 let mut out = base;
-                let val = args.pop().unwrap();
-                let key = args.pop().unwrap();
+                let key = take_arg(args, 0);
+                let val = take_arg(args, 1);
                 out.enum_map_set_in_place(key, val, span)?;
                 out
             }
@@ -2341,7 +2360,7 @@ pub trait Operations: Sized {
             }
             // Set algebra (ADR 0115), on the receiver's storage when unique.
             (Value::Set(_), "union" | "intersection" | "difference" | "symmetric_difference") => {
-                let (Value::Set(mut a), Value::Set(b)) = (base, args.pop().unwrap()) else {
+                let (Value::Set(mut a), Value::Set(b)) = (base, take_arg(args, 0)) else {
                     unreachable!("checked set")
                 };
                 #[allow(clippy::mutable_key_type)] // see `unique`
@@ -2372,22 +2391,24 @@ pub trait Operations: Sized {
             }
             (Value::Set(a), "to_array") => Value::array(a.iter().map(Key::value).collect(), span)?,
             (Value::Map(..), "merge") => {
-                let Value::Map(other, other_depth) = args.pop().unwrap() else {
+                let Value::Map(other, other_depth) = take_arg(args, 0) else {
                     unreachable!("checked map")
                 };
                 let Value::Map(mut m, depth) = base else {
                     unreachable!("checked map")
                 };
-                #[allow(clippy::mutable_key_type)] // see `unique`
                 let entries = Arc::make_mut(&mut m);
-                for (k, v) in other.iter() {
+                for (k, v) in other.raw_iter() {
                     entries.insert(k.clone(), v.clone());
                 }
                 Value::Map(m, depth.max(other_depth))
             }
             (Value::Map(m, _), "filter" | "map_values") => {
-                #[allow(clippy::mutable_key_type)] // see `unique`
-                let mut out = std::collections::BTreeMap::new();
+                let mut out = if op == "map_values" {
+                    ValueMap::with_capacity(m.len())
+                } else {
+                    ValueMap::new()
+                };
                 for (k, v) in m.iter() {
                     if op == "filter" {
                         let keep = self.apply(&args[0], vec![k.value(), v.clone()], span)?;
@@ -2398,19 +2419,19 @@ pub trait Operations: Sized {
                         out.insert(k.clone(), self.apply(&args[0], vec![v.clone()], span)?);
                     }
                 }
-                let depth = Value::depth(out.values(), span)?;
+                let depth = Value::depth(out.raw_values(), span)?;
                 Value::Map(Arc::new(out), depth)
             }
             (Value::Map(m, _), "contains_value") => {
-                Value::Lit(Literal::Bool(m.values().any(|v| v == &args[0])))
+                Value::Lit(Literal::Bool(m.raw_values().any(|v| v == &args[0])))
             }
             (Value::Set(s), "contains") => {
-                let key = Key::into_key(args.pop().unwrap());
+                let key = Key::into_key(take_arg(args, 0));
                 Value::Lit(Literal::Bool(s.contains(&key)))
             }
             (Value::Set(_), "insert" | "remove") => {
                 let mut out = base;
-                let key = args.pop().unwrap();
+                let key = take_arg(args, 0);
                 out.set_mutate_in_place(op, key);
                 out
             }
@@ -2444,21 +2465,16 @@ pub trait Operations: Sized {
             }
             // Occurrences of each item, in key order (ADR 0143).
             (Value::Iterator(p, _), "counts") => {
-                #[allow(clippy::mutable_key_type)] // see `unique`
-                let mut map = std::collections::BTreeMap::new();
+                let mut map = ValueMap::new();
                 self.traverse(p, span, |vm, v| {
-                    let n = map
-                        .entry(Key::into_key(v))
-                        .or_insert(Value::Lit(Literal::Int(0)));
-                    *n = Value::Lit(Literal::Int(n.integer() + 1));
+                    map.increment_int(Key::into_key(v));
                     vm.check_comptime_len(map.len(), span)?;
                     Ok(false)
                 })?;
                 Value::Map(Arc::new(map), 1)
             }
             (Value::Iterator(p, _), "to_sorted_map") => {
-                #[allow(clippy::mutable_key_type)] // see `unique`
-                let mut map = std::collections::BTreeMap::new();
+                let mut map = ValueMap::new();
                 let mut depth = 1usize;
                 let mut overwritten = false;
                 self.traverse(p, span, |vm, v| {
@@ -2474,7 +2490,7 @@ pub trait Operations: Sized {
                     Ok(false)
                 })?;
                 if overwritten && depth > 1 {
-                    depth = Value::depth(map.values(), span)?;
+                    depth = Value::depth(map.raw_values(), span)?;
                 }
                 Value::Map(Arc::new(map), depth)
             }
@@ -2483,7 +2499,7 @@ pub trait Operations: Sized {
                 "to_deque" | "to_min_heap" | "to_max_heap" | "to_min_heap_by_key"
                 | "to_max_heap_by_key",
             ) => {
-                let mut queue = crate::queue::Queue::empty(op, &args, span)?;
+                let mut queue = crate::queue::Queue::empty(op, args, span)?;
                 self.traverse(p, span, |vm, v| {
                     queue.push_in_place(vm, v, false, span)?;
                     vm.check_comptime_len(queue.len(), span)?;
@@ -2522,7 +2538,7 @@ pub trait Operations: Sized {
                 Value::Array(buf, depth)
             }
             (Value::Iterator(p, _), "sum" | "product") => {
-                let mut acc = args.pop().expect("typed identity");
+                let mut acc = take_arg(args, 0);
                 let operator = if op == "sum" { "+" } else { "*" };
                 self.traverse(p, span, |_, value| {
                     let prev = std::mem::replace(&mut acc, UNIT);
@@ -2694,7 +2710,7 @@ pub trait Operations: Sized {
             // `collect()` into `Result[Array[T], E]` or `Option[Array[T]]`
             // (#215): stops at the first `Err` or `None`.
             (Value::Iterator(p, _), "@sequence") => {
-                let tag = args.pop().unwrap();
+                let tag = take_arg(args, 0);
                 let mut payloads = vec![];
                 let mut failed = None;
                 self.traverse(p, span, |_, v| match &v {
@@ -2718,8 +2734,8 @@ pub trait Operations: Sized {
                 }
             }
             (Value::Iterator(p, _), "try_fold") => {
-                let f = args.pop().unwrap();
-                let mut acc = args.pop().unwrap();
+                let mut acc = take_arg(args, 0);
+                let f = take_arg(args, 1);
                 let mut error = None;
                 self.traverse(p, span, |vm, v| {
                     let input = std::mem::replace(&mut acc, UNIT);
@@ -2740,8 +2756,8 @@ pub trait Operations: Sized {
                 }
             }
             (Value::Iterator(p, _), "fold") => {
-                let f = args.pop().unwrap();
-                let mut acc = args.pop().unwrap();
+                let mut acc = take_arg(args, 0);
+                let f = take_arg(args, 1);
                 self.traverse(p, span, |vm, v| {
                     acc = vm.apply(&f, vec![std::mem::replace(&mut acc, UNIT), v], span)?;
                     Ok(false)
@@ -2806,7 +2822,7 @@ pub trait Operations: Sized {
                 let source = match op {
                     "zip" => Source::Zip(p.clone(), args[0].pipeline().0),
                     "chain" => Source::Chain(p.clone(), args[0].pipeline().0),
-                    "flat_map" => Source::FlatMap(p.clone(), args.pop().unwrap()),
+                    "flat_map" => Source::FlatMap(p.clone(), take_arg(args, 0)),
                     "flatten" => Source::Flatten(p.clone()),
                     "cycle" => Source::Cycle(p.clone()),
                     _ => Source::Reverse(p.clone()),
@@ -2825,16 +2841,15 @@ pub trait Operations: Sized {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
                 let stage = match op {
                     "enumerate" => Stage::Enumerate(0),
-                    "scan" => {
-                        let f = args.pop().unwrap();
-                        Stage::Scan(args.pop().unwrap(), f)
+                    "scan" => Stage::Scan(take_arg(args, 0), take_arg(args, 1)),
+                    "map" => Stage::Map(take_arg(args, 0)),
+                    "filter" => Stage::Filter(take_arg(args, 0)),
+                    "filter_map" => Stage::FilterMap(take_arg(args, 0)),
+                    "skip_while" => {
+                        Stage::SkipWhile(args.first_mut().map(|v| std::mem::replace(v, UNIT)))
                     }
-                    "map" => Stage::Map(args.pop().unwrap()),
-                    "filter" => Stage::Filter(args.pop().unwrap()),
-                    "filter_map" => Stage::FilterMap(args.pop().unwrap()),
-                    "skip_while" => Stage::SkipWhile(args.pop()),
-                    "take_while" => Stage::TakeWhile(args.pop().unwrap()),
-                    "map_while" => Stage::MapWhile(args.pop().unwrap()),
+                    "take_while" => Stage::TakeWhile(take_arg(args, 0)),
+                    "map_while" => Stage::MapWhile(take_arg(args, 0)),
                     "step_by" => Stage::StepBy {
                         step: count_arg(&args[0], op, span, true)?,
                         remaining: 0,

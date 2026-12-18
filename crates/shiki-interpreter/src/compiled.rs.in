@@ -725,6 +725,62 @@ pub fn builtin(v: V, n: &str, a: Vec<V>, d: usize, s: Span) -> Eval {
     Engine(d).builtin(v, n, a, s)
 }
 #[inline(never)]
+pub fn builtin0(v: V, n: &str, d: usize, s: Span) -> Eval {
+    Engine(d).builtin_slice(v, n, &mut [], s)
+}
+#[inline(never)]
+pub fn builtin1(v: V, n: &str, a0: V, d: usize, s: Span) -> Eval {
+    Engine(d).builtin_slice(v, n, &mut [a0], s)
+}
+#[inline(never)]
+pub fn builtin2(v: V, n: &str, a0: V, a1: V, d: usize, s: Span) -> Eval {
+    Engine(d).builtin_slice(v, n, &mut [a0, a1], s)
+}
+#[inline(never)]
+pub fn builtin3(v: V, n: &str, a0: V, a1: V, a2: V, d: usize, s: Span) -> Eval {
+    Engine(d).builtin_slice(v, n, &mut [a0, a1, a2], s)
+}
+#[inline(never)]
+pub fn substring_unwrap(v: &V, start: i64, end: i64, s: Span) -> Eval {
+    let V::Lit(Literal::String(text)) = v else {
+        unreachable!("checked String")
+    };
+    let part = usize::try_from(start)
+        .ok()
+        .zip(usize::try_from(end).ok())
+        .and_then(|(a, b)| text.char_slice(a, b));
+    match part {
+        Some(slice) => Ok(V::Lit(Literal::String(slice.into()))),
+        None => Err(Flow::from(unwrap_none(s))),
+    }
+}
+#[inline(never)]
+pub fn map_get(v: &V, key: V, s: Span) -> Eval {
+    let V::Map(m, _) = v else {
+        unreachable!("checked Map")
+    };
+    Ok(match m.get(&value::Key::into_key(key)) {
+        Some(val) => V::wrap("Some", val.clone(), s)?,
+        None => V::none(),
+    })
+}
+#[inline(never)]
+pub fn map_get_or(v: &V, key: V, default: V) -> V {
+    let V::Map(m, _) = v else {
+        unreachable!("checked Map")
+    };
+    m.get(&value::Key::into_key(key))
+        .cloned()
+        .unwrap_or(default)
+}
+#[inline(never)]
+pub fn map_contains_key(v: &V, key: V) -> bool {
+    let V::Map(m, _) = v else {
+        unreachable!("checked Map")
+    };
+    m.contains_key(&value::Key::into_key(key))
+}
+#[inline(never)]
 pub fn static_builtin(name: &str, args: &[V], d: usize, s: Span) -> Option<Eval> {
     basics::static_builtin(&mut Engine(d), name, args, s)
 }
