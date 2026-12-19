@@ -10,6 +10,7 @@ module resolve
 // `path.Name`, one of the entry `Name`, which is how `Ty` displays them.
 
 import lexer
+import layout
 import ast
 import ast.{Name, Span, TypeExpr, TypeKind, Program, Visibility, Syntax, ExprKind, Pattern}
 import parser
@@ -61,9 +62,9 @@ pub struct FnSig {
 }
 
 pub struct FieldInfo { pub name: String, pub ty: Ty, pub decl: Loc, pub visibility: Visibility }
-pub struct Record { pub name: String, pub generics: Array[String], pub fields: Array[FieldInfo], pub home: Int }
+pub struct Record { pub source: ast.Struct, pub name: String, pub generics: Array[String], pub fields: Array[FieldInfo], pub home: Int }
 pub struct Variant { pub owner: String, pub tag: String, pub fields: Array[Ty] }
-pub struct EnumInfo { pub name: String, pub generics: Array[String], pub tags: Array[String], pub home: Int }
+pub struct EnumInfo { pub source: ast.Enum, pub name: String, pub generics: Array[String], pub tags: Array[String], pub home: Int }
 pub struct Alias { pub generics: Array[String], pub target: TypeExpr, pub home: Int }
 // A built-in method: the receiver pattern and the signature.
 pub struct Builtin { pub receiver: Ty, pub signature: Ty }
@@ -250,6 +251,11 @@ fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: Strin
     None => return Ok(()),
   }
   let dep = module_at(l, l.ids.get(path).unwrap())
+  check_member(dep, file, n, raw, kind)
+}
+
+pub fn check_member(dep: Module, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
+  let path = dep.path
   let table = if kind == "type" { dep.types } else { dep.values }
   match table.get(raw) {
     Some(Visibility.Public) => Ok(()),
@@ -366,7 +372,13 @@ fn type_receiver(l: Loader, file: Int, locals: Set[String], n: Name) -> Bool {
 fn linked_argument(l: Loader, file: Int, arena: Array[ast.Expr], id: Int) -> Result[Unit, Problem] {
   let e = arena[id]
   match e.kind {
-    Syntax.Expr(ExprKind.Var(n)) => return linked(l, file, n, "type"),
+    Syntax.Expr(ExprKind.Var(n)) => {
+      let kind = match n.text.split_once("::") {
+        Some((_, member)) if !member.chars().first().is_some_and(fn(c: Char) { c.is_ascii_uppercase() }) => "value",
+        _ => "type",
+      }
+      return linked(l, file, n, kind)
+    },
     Syntax.Annotation(t) => return linked_type(l, file, t),
     Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Tuple) => (),
     Syntax.Expr(ExprKind.Call(n)) if ["@dyn", "@type_list", "@type_arguments"].contains(n.text) => (),
@@ -884,6 +896,9 @@ fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr])
 // of type arguments; an undeclared name is unknown.
 fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: String, args: Array[TypeExpr]) -> Result[Ty, Problem] {
   let count = args.len()
+  if count == 0 && layout.endian(text) {
+    return Ok(types.named(text[0..<text.len() - 2], []))
+  }
   if text == "Channel" && count == 0 {
     return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
   }
@@ -944,7 +959,15 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
     }
     return checked_shape(Ty.TyNamed(text, items), site)
   }
-  if ["Soa", "Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
+  if text == "Soa" {
+    if count != 1 {
+      return Err(argument_count(site, text))
+    }
+    let row = lower(g, m, generics, args[0])?
+    soa_row(g, site, row)?
+    return Ok(Ty.TyNamed(text, [row]))
+  }
+  if ["Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
     return Ok(types.named(text, lower_all(g, m, generics, args)?))
   }
   if count > 0 {
@@ -1158,6 +1181,9 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
     let name = canonical(g, m, interface_name(i))
     let (home, raw) = origin(g, m, interface_name(i))
     let site = match i.interface { Some(t) => at(md.file, t.span), None => continue }
+    if name == "Codec" {
+      return Err(problem("SHK-T007", site, "Codec cannot be implemented: every type that Json, Toml and Yaml can convert implements it already (ADR 0204)"))
+    }
     if i.derived { continue }
     let blanket = generic_names(i.generics).contains(owner)
     if blanket && declared.contains(name) {
@@ -1310,31 +1336,10 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
       for f in s.fields {
         seen = unique(seen, f.name.text, at(file, f.name.span))?
         let ty = lower(g, m, generics, f.ty)?
-        for attr in f.attributes {
-          if attr.name.text != "serde" { continue }
-          let args = attr.arguments
-          for i in 0..<args.len() {
-            if args[i].text != "unit" || i + 2 >= args.len() || args[i + 1].text != "=" { continue }
-            let site = at(file, args[i].span)
-            let item = match ty { Ty.TyOption(t) | Ty.TyArray(t) => t, _ => ty }
-            let expected = units.canonical_name(units.dim(item))
-            if expected == "" {
-              return Err(problem("SHK-T011", site, "@serde(unit = ...) requires Quantity[F64, D], Option[Quantity[F64, D]], or Array[Quantity[F64, D]], found " + types.show(ty)))
-            }
-            let raw = args[i + 2].text
-            let actual = match parser.wire_dimension(raw.substring(1, raw.len() - 1).unwrap_or("")) {
-              Ok(d) => d,
-              Err(msg) => return Err(problem("SHK-T010", site, "invalid unit " + raw + ": " + msg)),
-            }
-            if actual != expected {
-              return Err(problem("SHK-T010", site, "unit " + raw + " has dimension " + actual + ", expected " + expected))
-            }
-          }
-        }
         fields = fields.push(FieldInfo { name: f.name.text, ty, decl: at(file, f.name.span), visibility: f.visibility })
       }
       let name = md.prefix + s.name.text
-      g.records = g.records.insert(name, Record { name, generics, fields, home: m })
+      g.records = g.records.insert(name, Record { source: s, name, generics, fields, home: m })
     }
   }
   let mut values: Set[String] = Set.new()
@@ -1352,7 +1357,7 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
         tags = tags.push(v.name.text)
         g.variants = g.variants.insert(name + "." + v.name.text, Variant { owner: name, tag: v.name.text, fields })
       }
-      g.enums = g.enums.insert(name, EnumInfo { name, generics, tags, home: m })
+      g.enums = g.enums.insert(name, EnumInfo { source: e, name, generics, tags, home: m })
     }
   }
   for m in 0..<count {
@@ -1409,4 +1414,23 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
     }
   }
   Ok(g)
+}
+
+pub fn soa_row(g: Globals, site: Loc, row: Ty) -> Result[Unit, Problem] {
+  match row {
+    Ty.TyNever | Ty.TyVar(_) => return Ok(()),
+    Ty.TyNamed(q, _) => {
+      for md in g.modules {
+        for r in md.program.structs { if md.prefix + r.name.text == q {
+          if r.affine {
+            return Err(problem("SHK-T013", site, "type argument must be copyable: " + types.show(row) + " is affine"))
+          }
+          return Ok(())
+        }
+        }
+      }
+    },
+    _ => (),
+  }
+  Err(problem("SHK-T001", site, "Soa[T] stores one column per struct field, so T must be a struct, found " + types.show(row)))
 }

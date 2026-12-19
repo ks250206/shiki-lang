@@ -982,9 +982,7 @@ fn main() {}
 }
 
 /// The programs of `examples/` and `tests/conformance/` that import no
-/// module. Those that use traits, effect handlers or contracts, which the
-/// next stages check (ADR 0294), are listed as known gaps: each must still
-/// differ, so that the list shrinks as the stages land.
+/// module. Compare definitions, typed spans and the first diagnostic.
 #[test]
 fn repository_corpus() {
     let mut paths = vec![];
@@ -1010,6 +1008,11 @@ fn repository_corpus() {
         .unzip();
     let failures = compare(&names, &packages);
     if std::env::var("SHIKI_SELFHOST_REPORT").is_ok() {
+        eprintln!(
+            "Corpus matched {} / {}",
+            names.len() - failures.len(),
+            names.len()
+        );
         for (name, f) in &failures {
             eprintln!("GAP {name}\n    {f}");
         }
@@ -1024,22 +1027,7 @@ fn repository_corpus() {
     assert_eq!(gaps, expected);
 }
 
-/// Programs whose checking needs a later stage (ADRs 0294 and 0295), by what they
-/// need. Each must still differ: remove a line when its program agrees.
-const KNOWN_GAPS: &[&str] = &[
-    // Binary layouts.
-    "examples/bitfields.shiki",
-    "examples/layouts/chain.shiki",
-    "examples/layouts/compact.shiki",
-    // Codecs and SoA.
-    "tests/conformance/codecs.shiki",
-    "tests/conformance/generic-codecs-only.shiki",
-    "tests/conformance/generic-codecs.shiki",
-    "tests/conformance/soa-direct.shiki",
-    "tests/conformance/std-toml-codecs.shiki",
-    "tests/conformance/std-yaml-codecs.shiki",
-    "tests/conformance/std-yaml-text.shiki",
-];
+const KNOWN_GAPS: &[&str] = &[];
 
 #[test]
 fn scientific_types() {
@@ -1980,6 +1968,40 @@ fn method_table_in_step() {
 }
 
 #[test]
+fn layouts_codecs_and_columns_reject_invalid_data() {
+    let cases = [
+        "@bitfield(U8, msb0) struct B { @bits(9) x: U8 }",
+        "@bitfield(U8, lsb0) struct B { @bits(0) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(4) x: U8, @bits(3, at = 2) y: U8 }",
+        "@bitfield(U8, lsb0) struct B { x: U8, y: Bool }",
+        "@bitfield(U16, msb0) struct B { x: Bool } @packet struct P { b: B }",
+        "@packet struct P { n: U32 }",
+        "@bitfield(U8, big) struct B { x: Bool }",
+        r#"@serde(rename_all = "camelCase") struct S { cb: fn(Int) -> Int }
+fn f(x: S) -> Result[String, String] { Json.encode(x) }"#,
+        "fn f(x: Set[Int]) -> Result[String, String] { Yaml.encode(x) }",
+        "fn f(x: Map[Int, Bool]) -> Result[String, String] { Toml.encode(x) }",
+        "fn f[T](x: T) -> Result[String, String] { Json.encode(x) }",
+        "fn g[T: Codec](x: T) {} fn f(x: Set[Int]) { g(x) }",
+        "struct S { @serde(flatten) x: Int }",
+        "struct S { @serde(skip_if_none) x: Int }",
+        "fn f(x: Int) -> Result[String, String] { Csv.encode(x) }",
+        "fn f(x: Option[Option[Int]]) -> Result[String, String] { Json.encode(x) }",
+        "struct P { x: Int, invariant x > 0 } fn f(s: String) -> Result[P, String] { Json.decode(s) }",
+        "fn f(x: Soa[Int]) {}",
+        "fn f() { let x = Soa.from_array([1]) }",
+        "struct P { x: Int } fn f() { let mut ps: Soa[P] = Soa.new(); ps.x = 1 }",
+        "struct P { x: Int, invariant x > 0 } fn f() { let mut ps: Soa[P] = Soa.new(); ps.x = [1] }",
+        "struct P { x: Int } fn f() { let xs = Soa.from_columns(P {}) }",
+    ];
+    for src in cases {
+        let report = reference(&vec![("@".into(), src.into())]);
+        assert!(report.starts_with("! "), "expected rejection of {src}");
+    }
+    assert_same(&cases);
+}
+
+#[test]
 fn probe() {
     let Ok(src) = std::env::var("PROBE") else {
         return;
@@ -2151,6 +2173,7 @@ fn testing_signatures() {
 #[test]
 fn associated_calls_and_collections() {
     assert_same(&[
+        "trait Show {} struct NoShow {} impl[T: Show] Show for Array[T] {} fn f(a: Array[NoShow]) -> dyn Show { a }",
         "fn f() -> Map[Int, String] { Map[Int, String].new() }",
         "fn f() -> Set[Int] { [1].iter().collect() }",
         r#"fn f() -> Map[Int, String] { [(1, "a")].iter().collect() }"#,
@@ -2238,12 +2261,13 @@ fn associated_bounds_and_dyn_invariance() {
 
 #[test]
 fn imported_generic_associated_calls() {
-    let lib = "module lib\npub struct Item {} pub struct Box[T] { pub v: T } impl[T] Box[T] { pub fn of(v: T) -> Box[T] { Box { v } } fn secret(v: T) -> T { v } }";
+    let lib = "module lib\npub fn val() -> Int { 1 } pub struct Item {} pub struct Box[T] { pub v: T } impl[T] Box[T] { pub fn of(v: T) -> Box[T] { Box { v } } fn secret(v: T) -> T { v } }";
     let entries = [
         "import lib\nstruct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() -> Box[lib.Item] { Box[lib.Item].of(lib.Item {}) }",
         "import lib\nfn f() -> lib.Box[lib.Item] { lib.Box[lib.Item].of(lib.Item {}) }",
         "import lib\nfn f() -> lib.Box[Array[lib.Item]] { lib.Box[Array[lib.Item]].of([lib.Item {}]) }",
         "import lib\nfn f() -> U8 { lib.Box[U8].of(200).v }",
+        "import lib\nstruct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() { let x = Box[lib.val].of(1) }",
         "import lib\nfn f() -> Int { lib.Box.secret(1) }",
     ];
     let packages = entries
@@ -2251,5 +2275,272 @@ fn imported_generic_associated_calls() {
         .map(|e| vec![("@".into(), (*e).into()), ("lib".into(), lib.into())])
         .collect::<Vec<_>>();
     let failures = compare(&entries.map(String::from), &packages);
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn review_526_layouts_and_bounds() {
+    assert_same(&[
+        "struct String { x: Int } @packet struct P { x: U8 }",
+        "@packet(1) struct P { x: U8 }",
+        "@packet struct P { x: Array[U8] }",
+        "@packet struct P { x: U8[Int] }",
+        "@bitfield(U8, msb0) struct B { x: U8[Int] }",
+        "@bitfield(U8, msb0) struct B { @bits(4, pos = 0) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(-1) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(4, at = -1) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(129) x: U8 }",
+        "@bitfield(U8) struct B { x: Bool }",
+        "@bitfield(U8, msb0, extra) struct B { x: Bool }",
+        "struct U8 { v: Int } @bitfield(U8, msb0) struct B { x: Bool }",
+        "struct U16 { v: Int } @packet struct P { x: U16Be }",
+        "fn g[T: Codec](x: T) {} fn f[U: Codec](u: U) { g(u) }",
+        "fn g[T: Codec](x: T) {} fn f[U](u: U) { g(u) }",
+        "struct Box[T: Codec] { v: T } fn f[U](u: U) -> Box[U] { Box { v: u } }",
+        "struct Box[T: Codec] { v: T } fn f[U: Codec](u: U) -> Box[U] { Box { v: u } }",
+        "struct Box[T: Codec] { v: T } fn f(x: Box[Set[Int]]) {}",
+        "struct S { x: Int } impl Codec for S {}",
+        "fn f() { let o = Some(Soa.from_array([1])) }",
+        "fn f() { let o = Some(Soa.new()); let x: Option[Soa[Int]] = o }",
+        "fn f() { let o = [Soa.from_array([1])] }",
+        "fn f() { let o = (1, Soa.from_array([1])) }",
+        "struct P { x: Int } impl P { fn try_from(x: Int) -> Int { x } } fn f(s: String) -> Result[P, String] { Json.decode(s) }",
+        "struct P { x: Int } impl P { fn try_from(x: Int) -> Int { x } } fn f() { let mut s = Soa.from_columns(P { x: [1] }); s.x = [2] }",
+    ]);
+    let packages = [
+        vec![
+            (
+                "@".into(),
+                "import m\nfn f(mut s: Soa[m.P]) { s.x = [1] }".into(),
+            ),
+            (
+                "m".into(),
+                "module m\npub struct P { pub x: Int, y: Int }".into(),
+            ),
+        ],
+        vec![
+            (
+                "@".into(),
+                "import m\nfn f() { let s = Soa.from_columns(m.Tok { id: [1] }) }".into(),
+            ),
+            (
+                "m".into(),
+                "module m\npub affine struct Tok { pub id: Int }".into(),
+            ),
+        ],
+    ];
+    for p in &packages {
+        assert!(reference(p).starts_with("! SHK-N004"), "{}", reference(p));
+    }
+    let failures = compare(&["private".into(), "affine".into()], &packages);
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn review_526_serde_declarations() {
+    let cases = [
+        r#"@serde(nope) struct S { x: Int }"#,
+        "struct S { @serde(bad) x: Int }",
+        "struct S { @json(skip) x: Int }",
+        "struct S { @json(default = None) x: Int }",
+        "struct S { @serde(default = [1]) x: Array[Int] }",
+        r#"struct S { @serde(with = "") x: Int }"#,
+        r#"struct S { @serde(with = "a::b") x: Int }"#,
+        r#"@serde(untagged) @serde(unit = "string") enum E { A }"#,
+        r#"struct S { @csv("b") a: Int, b: Int }"#,
+        "enum E { @serde(skip) A }",
+        r#"@serde(tag = "k") struct S { x: Int }"#,
+        r#"@serde(content = "k") struct S { x: Int }"#,
+        "@serde(untagged) struct S { x: Int }",
+        "@serde(deny_unknown_fields, allow_unknown_fields) struct S { x: Int }",
+        "@serde(deny_unknown_fields, deny_unknown_fields) struct S { x: Int }",
+        r#"@serde(rename_all = "bad") struct S { x: Int }"#,
+        r#"struct S { @serde(rename = "") x: Int }"#,
+        r#"struct S { a: Int, @serde(rename = "a") b: Int }"#,
+        r#"struct S { a: Int, @json(rename = "a") b: Int }"#,
+        r#"@serde(rename_all = "camelCase") struct S { my_key: Int, myKey: Int }"#,
+        r#"struct S { @serde(skip, rename = "a") x: Int }"#,
+        "struct S { @serde(skip, flatten) x: Int }",
+        "struct S { @serde(skip, serialize = enc) x: Int }",
+        "struct S { @serde(skip, deserialize = dec) x: Int }",
+        r#"struct S { @serde(skip, with = "my") x: Int }"#,
+        "struct S { @serde(skip) cb: fn(Int) -> Int }",
+        "struct R { x: Int } struct S { @serde(skip) r: R }",
+        r#"struct S { @serde(flatten, rename = "a") x: Int }"#,
+        "struct S { @serde(flatten) x: Map[Int, String] }",
+        "struct S { @serde(flatten) x: Map[String, Int], @serde(flatten) y: Map[String, Int] }",
+        "struct A { @serde(flatten) b: B } struct B { @serde(flatten) a: A }",
+        "struct A { x: Int } struct S { @serde(flatten) a: A, x: String }",
+        r#"struct A { @serde(rename = "key") x: Int } struct S { @serde(flatten) a: A, key: String }"#,
+        "struct S { @serde(default = 1) x: String }",
+        "struct S { @serde(default = true) x: Int }",
+        "struct S { @serde(default = []) x: Int }",
+        "struct S { @serde(default = None) x: Int }",
+        "struct S { @serde(default = Some(1)) x: Option[String] }",
+        "struct S { @serde(default = missing) x: Int }",
+        "struct S { @serde(default = val) x: Int } fn val() -> Bool { true }",
+        "struct S { @json(default = 1) x: String }",
+        "struct S { @serde(serialize = enc) x: Int }",
+        "struct S { @serde(deserialize = dec) x: Int }",
+        r#"struct S { @serde(with = "bogus") x: Int }"#,
+        r#"struct S { @serde(with = "my", serialize = enc) x: Int }"#,
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc() -> Int { 0 }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc[T](x: T) -> T { x }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc(x: String) -> Int { 1 }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc(x: Int) -> Int { x } fn dec(x: Bool) -> Int { 1 }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc(x: Int) -> Int { x } fn dec(x: Int) -> Bool { true }",
+        r#"@serde(content = "v") enum E { A }"#,
+        r#"@serde(tag = "v", content = "v") enum E { A }"#,
+        r#"@serde(tag = "k") enum E { A(Int) }"#,
+        r#"@serde(tag = "k") enum E { A(Int, Int) }"#,
+        r#"struct P { k: Int } @serde(tag = "k") enum E { A(P) }"#,
+        r#"enum E { A, @serde(rename = "A") B }"#,
+        r#"@serde(rename_all = "snake_case") enum E { MyKey, My_Key }"#,
+        r#"@serde(untagged, tag = "v") enum E { A }"#,
+        r#"@serde(unit = "other") enum E { A }"#,
+    ];
+    for src in cases {
+        let report = reference(&vec![("@".into(), src.into())]);
+        assert!(
+            report.starts_with("! SHK-T011") || report.starts_with("! SHK-P001"),
+            "{src} {report}"
+        );
+    }
+    assert_same(&cases);
+}
+
+#[test]
+fn review_526_wire_types_and_csv() {
+    assert_same(&[
+        r#"struct Holder { @serde(with = "my") items: Set[Int] }
+fn my_encode(x: Set[Int]) -> Int { 1 }
+fn my_decode(x: Int) -> Set[Int] { Set.new() }
+fn f(x: Holder) -> Result[String, String] { Json.encode(x) }"#,
+        r#"struct Holder { @serde(with = "my") items: Set[Int] }
+fn my_encode(x: Set[Int]) -> Result[Int, String] { Ok(1) }
+fn my_decode(x: Int) -> Result[Set[Int], String] { Ok(Set.new()) }
+fn f(x: String) -> Result[Holder, String] { Json.decode(x) }"#,
+        r#"struct S { @serde(serialize = enc, deserialize = dec) x: Int }
+fn enc(x: Int) -> Set[Int] { Set.new() }
+fn dec(x: Set[Int]) -> Int { 0 }
+fn f(x: S) -> Result[String, String] { Json.encode(x) }"#,
+        r#"struct S { @serde(with = "my") x: Int }
+fn my_encode(x: Int) -> Set[Int] { Set.new() }
+fn my_decode(x: Set[Int]) -> Int { 0 }
+fn f(x: String) -> Result[S, String] { Json.decode(x) }"#,
+        "fn f(s: String) { let cols = Csv.columns(s, ',') }",
+        "fn f[T: Codec](xs: Array[T]) -> Result[String, String] { Csv.encode(xs) }",
+        "struct Row { a: Int, @serde(skip, default = []) hidden: Array[Int] } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "struct A { x: Int } struct Row { a: A } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "struct A { x: Int } struct Row { @serde(flatten) a: A } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "enum E { A, B(Int) } struct Row { a: E } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "enum E { A, B } struct Row { a: E } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        r#"@serde(unit = "string") enum E { A, B } struct Row { a: Option[E] } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }"#,
+        "affine struct Tok { id: Int } fn f(x: Tok) -> Result[String, String] { Json.encode(x) }",
+        "newtype Id = Int\nfn f(x: Id) -> Result[String, String] { Json.encode(x) }",
+        "newtype Id = Int\nfn f(x: String) -> Result[Id, String] { Json.decode(x) }",
+        "struct S[T] { @serde(skip) x: T } struct R { x: Int } fn f(x: S[R]) -> Result[String, String] { Json.encode(x) }",
+        "fn f(x: U128) -> Result[String, String] { Json.encode(x) }",
+        "fn f(x: I128) -> Result[String, String] { Json.encode(x) }",
+        "fn f(x: Set[Int]) { let bad = Json.encode(x); let unresolved = [] }",
+    ]);
+}
+
+#[test]
+fn followup_526() {
+    assert_same(&[
+        r#"struct Inner { x: Int } struct S { @serde(flatten) a: Inner, @serde(rename = "a") b: Int }"#,
+        "fn g[T: Codec](x: T) {} fn f[U](u: Array[U]) { g(u) }",
+        "fn g[T: Codec](x: T) {} fn f[U: Default](u: U) { g(u) }",
+        "struct P { x: Int } struct S[T] { @serde(flatten) a: T, x: Int } fn f(s: S[P]) -> Result[String, String] { Json.encode(s) }",
+        "struct S[T] { @serde(flatten) a: T, @serde(flatten) b: Map[String, Int] } fn f(s: S[Map[String, Int]]) -> Result[String, String] { Json.encode(s) }",
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f(s: E[Int]) -> Result[String, String] { Json.encode(s) }"#,
+        r#"struct P { k: Int } @serde(tag = "k") enum E[T] { A(T) } fn f(s: String) -> Result[E[P], String] { Json.decode(s) }"#,
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f(s: E[Map[String, Int]]) -> Result[String, String] { Json.encode(s) }"#,
+        "@derive(Default) @packet struct P { x: U8 }",
+        "@bitfield(U8, msb0) @derive(Default) struct P { @bits(8) x: U8 }",
+        "affine struct Tok { id: Int } fn f(s: Soa[Tok]) {}",
+        "affine struct Tok { id: Int } fn f() { let s: Soa[Tok] = Soa.new() }",
+    ]);
+}
+
+#[test]
+fn followup_526_modules() {
+    let with = "import m\nstruct S { @serde(with = \"m\") x: Int }";
+    let packages = [
+        vec![
+            ("@".into(), with.into()),
+            (
+                "m".into(),
+                "module m\npub fn encode(x: Int) -> Int { x } pub fn decode(x: Int) -> Int { x }"
+                    .into(),
+            ),
+        ],
+        vec![
+            ("@".into(), with.into()),
+            (
+                "m".into(),
+                "module m\nfn encode(x: Int) -> Int { x } pub fn decode(x: Int) -> Int { x }"
+                    .into(),
+            ),
+        ],
+        vec![
+            (
+                "@".into(),
+                "import m\nfn f(mut t: m.Tok) { t.id = 1 }".into(),
+            ),
+            (
+                "m".into(),
+                "module m\npub affine struct Tok { pub id: Int }".into(),
+            ),
+        ],
+    ];
+    let failures = compare(
+        &["with".into(), "private".into(), "write".into()],
+        &packages,
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn instantiated_codec_shapes() {
+    assert_same(&[
+        "struct S[T] { @serde(flatten) a: T } fn f[U: Codec](s: S[U]) -> Result[String, String] { Json.encode(s) }",
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f[U: Codec](e: E[U]) -> Result[String, String] { Json.encode(e) }"#,
+        "struct Guarded { x: Int, invariant x > 0 } struct S[T] { @serde(flatten) a: T } fn f(s: S[Guarded]) -> Result[String, String] { Json.encode(s) }",
+        "struct Guarded { x: Int, invariant x > 0 } struct S[T] { @serde(flatten) a: T } fn f(s: String) -> Result[S[Guarded], String] { Json.decode(s) }",
+        r#"struct Guarded { x: Int, invariant x > 0 } @serde(tag = "k") enum E[T] { A(T) } fn f(e: E[Guarded]) -> Result[String, String] { Json.encode(e) }"#,
+        r#"struct Guarded { x: Int, invariant x > 0 } @serde(tag = "k") enum E[T] { A(T) } fn f(s: String) -> Result[E[Guarded], String] { Json.decode(s) }"#,
+        "struct A[T] { @serde(flatten) a: T } fn f(s: A[Map[Int, String]]) -> Result[String, String] { Json.encode(s) }",
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f(e: E[Map[Int, String]]) -> Result[String, String] { Json.encode(e) }"#,
+        r#"@serde(tag = "k") enum E[T, U] { A(T), B(U) } fn f(e: E[Int, Map[Int, String]]) -> Result[String, String] { Json.encode(e) }"#,
+    ]);
+}
+
+#[test]
+fn qualified_codec_diagnostics() {
+    let mut names = Vec::new();
+    let mut packages = Vec::new();
+    for path in ["m", "a.m"] {
+        for functions in [
+            "pub fn encode(x: String) -> String { x } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode() -> Int { 0 } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode[T](x: T) -> T { x } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode(x: Int) -> Int effects { Console } { println(x); x } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode(x: Int) -> Int { x } pub fn decode(x: String) -> String { x }",
+            "pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode(x: Int) -> Int { x }",
+        ] {
+            names.push(format!("{path}: {functions}"));
+            packages.push(vec![
+                (
+                    "@".into(),
+                    format!("import {path}\nstruct S {{ @serde(with = \"m\") x: Int }}"),
+                ),
+                (path.into(), format!("module {path}\n{functions}")),
+            ]);
+        }
+    }
+    let failures = compare(&names, &packages);
     assert!(failures.is_empty(), "{failures:?}");
 }

@@ -11,4 +11,4 @@
 
 ## 検証
 
-`cargo test --release --locked -p shiki-cli --test selfhost_check` で Rust と宣言参照、型付きスパン、最初の診断を比較する。`scientific_types` では単位・形状・微分の受理例と拒否例を検査する。基点 06832601 の import のない 193 件のうち一致は 157 件から 183 件に増えた。CSV 入力や列挙型コレクションを含む混在例も比較対象に含む。残る 10 件はバイナリレイアウト、コーデック、SoA（#526）であり、このブランチでは `KNOWN_GAPS` に残す。
+`cargo test --release --locked -p shiki-cli --test selfhost_check` で Rust と宣言参照、型付きスパン、最初の診断を比較する。`scientific_types` では単位・形状・微分の受理例と拒否例を検査する。ADR 0306〜0308 の統合後、`examples/` と `tests/conformance/` のうち import のない全 193 件が Rust 版と一致した（一致率 100%、`KNOWN_GAPS` は 0 件）。単位付きの量を含む CSV や JSON の変換も比較対象に含む。

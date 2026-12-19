@@ -9,6 +9,7 @@ module infer
 import lexer
 import ast
 import comptime
+import codec
 import ast.{Name, Span, Expr, ExprKind, Syntax, Statement, Pattern, TypeExpr, TypeKind, Visibility}
 import types
 import units
@@ -30,6 +31,8 @@ pub struct St {
   pub locals: Array[Local],
   pub closures: Array[Int],
   pub keys: Array[(Span, Ty, String)],
+  pub conversions: Array[(Name, Ty, Bool)],
+  pub codec_bounds: Array[(Name, Ty)],
   pub pending: Array[(Loc, Ty)],
   pub hint: Option[Ty],
   pub result: Ty,
@@ -246,8 +249,13 @@ fn instantiate(st: St, sig: FnSig) -> (St, Ty) { instantiate_with(st, sig, []) }
 // A signature with its type parameters bound to `explicit` (by position;
 // `None` takes a fresh variable), or all fresh when `explicit` is empty.
 fn instantiate_with(st: St, sig: FnSig, explicit: Array[Option[Ty]]) -> (St, Ty) {
+  let (st, t, _) = instance(st, sig, explicit)
+  (st, t)
+}
+
+fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]]) -> (St, Ty, Array[Ty]) {
   if sig.generics.is_empty() {
-    return (st, Ty.TyFn(sig.params, sig.result, sig.row))
+    return (st, Ty.TyFn(sig.params, sig.result, sig.row), [])
   }
   let mut st = st
   let mut values: Array[Ty] = []
@@ -266,7 +274,7 @@ fn instantiate_with(st: St, sig: FnSig, explicit: Array[Option[Ty]]) -> (St, Ty)
   let count = sig.function.signature.params.iter().filter(fn(p: ast.Param) { !p.name.text.starts_with("@") }).count()
   let params = sig.params[0..<count].iter().map(fn(p: Ty) { types.substitute(p, sig.generics, values) }).collect()
   let result = types.substitute(sig.result, sig.generics, values)
-  (st, Ty.TyFn(params, result, sig.row))
+  (st, Ty.TyFn(params, result, sig.row), values)
 }
 
 fn record_instance(st: St, name: String) -> (St, Ty) {
@@ -341,23 +349,27 @@ fn written_lowered(st: St, owner: String, written: Array[TypeExpr]) -> Result[Ar
 
 // `instantiate_call`: a declared function with its written type arguments.
 fn explicit_call(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) -> Result[(St, Ty), Problem] {
-  if written.is_empty() {
-    return Ok(instantiate(st, sig))
-  }
-  let owner = display(n.text)
   let count = sig.function.signature.generics.len()
-  if written.len() != count {
-    return Err(type_argument_count(st, n.span, owner, count, written.len()))
+  if !written.is_empty() && written.len() != count {
+    return Err(type_argument_count(st, n.span, display(n.text), count, written.len()))
   }
   let mut values: Array[Ty] = []
-  for i in 0..<count {
+  for i in 0..<written.len() {
     if sig.function.signature.generics[i].constant {
       values = values.push(resolve.axis(st.g, st.m, st.generics, written[i])?)
     } else {
-      values = values.concat(written_lowered(st, owner.replace("@", "."), [written[i]])?)
+      values = values.concat(written_lowered(st, display(n.text).replace("@", "."), [written[i]])?)
     }
   }
-  Ok(instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect()))
+  let (st, t, args) = instance(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect())
+  let mut pending = st.codec_bounds
+  for b in bounds_of(sig.function.signature) {
+    if resolve.head(b.bound) != "Codec" { continue }
+    for i in 0..<sig.generics.len() {
+      if sig.generics[i] == b.param.text { pending = pending.push((n, args[i])) }
+    }
+  }
+  Ok((St { codec_bounds: pending, ..st }, t))
 }
 
 // The type arguments written in brackets after a call's name, which the
@@ -633,6 +645,9 @@ fn field_decl(st: St, record: String, field: String) -> Option[resolve.FieldInfo
 fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
   match owner {
     Ty.TyNamed(record, args) => {
+      if record == "Soa" && args.len() == 1 {
+        return Ok(Ty.TyArray(field_type(st, args[0], field)?))
+      }
       if record == "ProcessOutput" {
         if field.text == "code" {
           return Ok(Ty.TyInt)
@@ -692,6 +707,7 @@ fn field_hint(st: St, record: String, field: String) -> String {
 
 fn field_reference(st: St, owner: Ty, field: Loc, name: String, t: Ty) -> St {
   match owner {
+    Ty.TyNamed("Soa", rows) if rows.len() == 1 => field_reference(st, rows[0], field, name, t),
     Ty.TyNamed(record, _) => match field_decl(st, record, name) {
       Some(f) => note(define(st, field, f.decl), field, t),
       None => st,
@@ -854,7 +870,7 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
     ExprKind.LabeledExit(op, label) => exit(st, e, label, c, op == "break"),
     ExprKind.Try => try_operator(st, c[0], e.span),
     ExprKind.Closure(names, annotations, result, row, asynchronous, from_use) => closure(st, e, names, annotations, result, row, asynchronous, from_use, c[c.len() - 1], hint),
-    ExprKind.Record(form, args, n, keys) => record(st, e, form, args, n, keys, c, hint),
+    ExprKind.Record(form, args, n, keys) => record(st, e, form, args, n, keys, c, hint, false),
     _ => Err(fail(st, e.span, "SHK-X000", "this construct is outside the self-hosted checker")),
   }
 }
@@ -1226,30 +1242,57 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let t = resolve.lower(st.g, st.m, st.generics, written[0])?
     return Ok((witness(st, t, e.span.end), t))
   }
-  if n.text == "Soa.with_capacity" || n.text == "Soa.from_array" {
+  if ["EnumSet.single", "EnumSet.from_array", "EnumMap.filled"].contains(n.text) {
+    let signature = match n.text {
+      "EnumSet.single" => "fn(E) -> EnumSet[E]",
+      "EnumSet.from_array" => "fn(Array[E]) -> EnumSet[E]",
+      _ => "fn(T) -> EnumMap[E, T]",
+    }
+    let (st, sig) = instantiate_builtin(st, types.parse(signature), [])
+    return apply(adopted(st, sig, hint), n, sig, args, true)
+  }
+  if n.text.starts_with("Soa.") && resolve.type_name(st.g, st.m, "Soa") == None {
     let (st, item) = fresh(st)
-    let ps = if n.text == "Soa.with_capacity" { [Ty.TyInt] } else { [Ty.TyArray(item)] }
-    return apply(st, n, types.function(ps, Ty.TyNamed("Soa", [item])), args, false)
+    let soa = Ty.TyNamed("Soa", [item])
+    let st = match hint { Some(Ty.TyNamed("Soa", rows)) => try_unify(st, soa, Ty.TyNamed("Soa", rows)).0, _ => st }
+    if n.text == "Soa.from_columns" {
+      arity(st, n, 1, args.len())?
+      let arg = st.arena[args[0]]
+      match kind_of(st, args[0]) {
+        Some(ExprKind.Record(ast.RecordKind.Struct, ts, key, keys)) => {
+          let (st, t) = record(st, arg, ast.RecordKind.Struct, ts, key, keys, arg.children, Some(item), true)?
+          return Ok((note(st, loc(st, arg.span), t), t))
+        },
+        _ => return Err(fail(st, arg.span, "SHK-T001", "Soa.from_columns expects a struct literal whose fields are columns, as in Soa.from_columns(P { x: xs, y: ys })")),
+      }
+    }
+    let ps = match n.text {
+      "Soa.new" => [],
+      "Soa.with_capacity" => [Ty.TyInt],
+      "Soa.from_array" => [Ty.TyArray(item)],
+      _ => return Err(unknown(st, n)),
+    }
+    return apply(st, n, types.function(ps, soa), args, false)
   }
   if !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
     return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
   }
-  if n.text == "Csv.decode" {
-    let (st, row) = fresh(st)
-    return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyArray(row), Ty.TyString)), args, false)
-  }
-  if n.text == "EnumSet.from_array" {
-    let (st, item) = fresh(st)
-    return apply(st, n, types.function([Ty.TyArray(item)], Ty.TyEnumSet(item)), args, false)
-  }
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
   }
-  if ["Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
+  if n.text == "Csv.columns" {
+    let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
+    let data = Ty.TyArray(Ty.TyNamed(types.TUPLE, [Ty.TyString, cells]))
+    return apply(st, n, types.function([Ty.TyString, Ty.TyChar], Ty.TyResult(data, Ty.TyString)), args, false)
+  }
+  if ["Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode", "Csv.encode", "Csv.decode", "Csv.encode_with", "Csv.decode_with", "Csv.encode_sorted", "Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
     let (st, data) = fresh(st)
-    let decode = n.text.starts_with("Json.decode")
-    let signature = types.function([if decode { Ty.TyString } else { data }], Ty.TyResult(if decode { data } else { Ty.TyString }, Ty.TyString))
-    return apply(st, n, signature, args, false)
+    let decode = n.text.contains(".decode")
+    let input = if decode { Ty.TyString } else { data }
+    let ps = if n.text.ends_with("_with") { [input, Ty.TyChar, Ty.TyChar] } else { [input] }
+    let signature = types.function(ps, Ty.TyResult(if decode { data } else { Ty.TyString }, Ty.TyString))
+    let (st, t) = apply(st, n, signature, args, false)?
+    return Ok((St { conversions: st.conversions.push((n, data, decode)), ..st }, t))
   }
   if host_signature(n.text) != None || ["Channel.close", "Channel.new", "Channel.recv", "Channel.select", "Channel.send", "Task.all", "Task.join", "Task.select", "Task.timeout", "Task.zip", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add", "Atomic.compare_exchange", "Mutex.new", "Mutex.with", "Semaphore.with"].contains(n.text) {
     let (raw, member) = n.text.split_once(".").unwrap()
@@ -1310,7 +1353,8 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let (st, item) = fresh(st)
     if n.text.ends_with("_by_key") {
       let (st, key) = fresh(st)
-      return apply(require_key(st, n, key), n, types.function([types.function([item], key)], Ty.TyHeap(item)), args, false)
+      let sig = types.function([types.function([item], key)], Ty.TyHeap(item))
+      return apply(require_key(adopted(st, sig, hint), n, key), n, sig, args, true)
     }
     arity(st, n, 0, args.len())?
     return Ok((require_key(st, n, item), Ty.TyHeap(item)))
@@ -1399,11 +1443,23 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       if st.erased_body && !erased(s.function) {
         return Err(fail(st, n.span, "SHK-T005", "ghost functions can only call ghost functions, not '" + n.text + "'"))
       }
+      let first_bound = st.codec_bounds.len()
       let (st, t) = explicit_call(st, n, s, written)?
+      let last_bound = st.codec_bounds.len()
       let st = adopted(st, t, hint)
       let (st, result) = apply(st, n, t, args, true)?
       let mut st = st
       let mut result = result
+      // Only this callee's obligations carry its zero-width witness.
+      for i in first_bound..<last_bound {
+        let actual = res(st, st.codec_bounds[i].1)
+        for key in params_of(actual) {
+          if find_local(st, "@" + key) == None {
+            return Err(fail(st, Span { start: e.span.end, end: e.span.end }, "SHK-T007", "a static trait call through " + key + " needs a bound on the function (Default, Parse, Codec or a trait that declares the associated function)"))
+          }
+          st = witness(st, Ty.TyParam(key), e.span.end)
+        }
+      }
       match t {
         Ty.TyFn(ps, _, _) => {
           for b in bounds_of(s.function.signature) {
@@ -1411,7 +1467,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
               if s.params[i] != Ty.TyParam(b.param.text) { continue }
               let actual = res(st, ps[i])
               let name = resolve.canonical(st.g, s.home, resolve.head(b.bound))
-              if s.function.signature.params.iter().any(fn(p: ast.Param) { p.name.text == "@" + b.param.text }) {
+              if name != "Codec" && s.function.signature.params.iter().any(fn(p: ast.Param) { p.name.text == "@" + b.param.text }) {
                 match actual {
                   Ty.TyParam(key) => match find_local(st, "@" + key) {
                     Some(index) => {
@@ -1433,7 +1489,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
                 Ty.TyFixed(w) => !s.asynchronous && (["Add", "Sub", "Mul", "Div", "Rem"].contains(name) || name == "Neg" && w.starts_with("I")),
                 _ => false,
               }
-              if !fixed && !types.has_var(actual) && !implemented(st, actual, name) {
+              if name != "Codec" && !fixed && !types.has_var(actual) && !implemented(st, actual, name) {
                 return Err(fail(st, n.span, "SHK-T007", types.show(actual) + " does not implement " + name))
               }
             }
@@ -1557,6 +1613,23 @@ fn builtin_method_with(st: St, receiver: Ty, name: String, explicit: Option[Arra
 }
 
 fn builtin_entry(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
+  match receiver {
+    Ty.TyNamed("Soa", rows) if rows.len() == 1 => {
+      let row = rows[0]
+      let sig = match name {
+        "len" => types.function([], Ty.TyInt),
+        "is_empty" => types.function([], Ty.TyBool),
+        "get" => types.function([Ty.TyInt], Ty.TyOption(row)),
+        "push" => types.function([row], receiver),
+        "pop" => types.function([], Ty.TyOption(types.tuple([row, receiver]))),
+        "iter" => types.function([], Ty.TyIter(row)),
+        "to_array" => types.function([], Ty.TyArray(row)),
+        _ => return None,
+      }
+      return Some((st, sig))
+    },
+    _ => (),
+  }
   match best_builtin(st, receiver, name) {
     Some((b, bound)) => Some(instantiate_builtin(st, b.signature, bound)),
     None => None,
@@ -2128,7 +2201,10 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
 
 fn implemented(st: St, t: Ty, name: String) -> Bool {
   if candidates(st, t).contains(name) {
-    if let Ty.TyNamed(q, args) = t {
+    let q = trait_owner(t)
+    let args = types.parts(t)
+    let nominal = match t { Ty.TyNamed(_, _) => true, _ => false }
+    if nominal || !args.is_empty() {
       for m in 0..<st.g.modules.len() {
         for i in st.g.modules[m].program.impls {
           if resolve.canonical(st.g, m, resolve.head(i.target)) != q || resolve.canonical(st.g, m, resolve.interface_name(i)) != name { continue }
@@ -2161,6 +2237,9 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
   }
   if name == "Send" || name == "Sync" {
     return transferable(st, t, name, [], false)
+  }
+  if name == "Codec" {
+    return codec.check(st.g, t, codec_params(st), true, [], fn(x: Ty) { implemented(st, x, "Default") }) == None
   }
   let structural = ["Eq", "Hash", "Ord", "Display", "Default"].contains(name)
   let comparable = name == "Eq" || name == "Display"
@@ -2277,7 +2356,29 @@ fn trait_method(st: St, n: Name, t: Ty, args: Array[Int], wanted: Option[String]
             return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: {} each declare it; call it as {}{} (ADR 0160)", n.text, types.show(t), labels.join(" and "), calls, annotate)))
           }
           let nominal = match t { Ty.TyNamed(q, _) => q != types.TUPLE, _ => false }
-          if wanted == None || nominal {
+          let copied = !tr.generics.is_empty() && variants.is_empty() && tr.defaults.iter().any(fn(d: ast.Function) { d.signature.name.text == n.text })
+          let site = resolve.at(md.file, req.name.span)
+          // Further copies of a default have synthetic declaration spans.
+          // A qualified call supplies its trait argument instead of a result hint.
+          let mut first = true
+          if copied && hint != None {
+            if wanted != None {
+              for i in md.program.impls {
+                if resolve.interface_name(i) != tr.name.text { continue }
+                let written = resolve.arguments(i.interface.unwrap())
+                if written.len() == 1 {
+                  first = hint == Some(resolve.lower(st.g, home, resolve.generic_names(i.generics), written[0])?)
+                }
+                break
+              }
+            } else {
+              match st.types.get(resolve.key(site)) {
+                Some((_, Ty.TyFn(_, result, _))) => { first = hint == Some(result) },
+                _ => (),
+              }
+            }
+          }
+          if (wanted == None || nominal) && (!copied || first) {
             let decl = if variants.is_empty() { resolve.at(md.file, req.name.span) } else { variants[0].1.decl }
             // The first inherited body retains its declaration. Later
             // specializations have synthetic spans in the linked program.
@@ -2605,7 +2706,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     return Ok((st, Ty.TyString))
   }
   match t {
-    Ty.TyNamed(record, _) => if record != types.TUPLE {
+    Ty.TyNamed(record, _) => if record != types.TUPLE && record != "Soa" {
       match st.g.methods.get(record) {
         Some(table) => match table.get(n.text) {
           Some(sig) => {
@@ -2749,6 +2850,10 @@ fn index(st: St, base: Int, at: Int) -> Out {
     v if tensor.sized(v) => {
       let (st, i) = expect(st, at, Ty.TyInt)?
       Ok((st, if i == Ty.TyNever { Ty.TyNever } else { tensor.row(v) }))
+    },
+    Ty.TyNamed("Soa", rows) if rows.len() == 1 => {
+      let (st, i) = expect(st, at, Ty.TyInt)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { rows[0] }))
     },
     Ty.TyArray(item) => {
       let (st, i) = expect(st, at, Ty.TyInt)?
@@ -3598,6 +3703,7 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
   let (st, source) = expr(st, c[1])?
   let element = match source {
     v if tensor.sized(v) => tensor.row(v),
+    Ty.TyNamed("Soa", rows) => rows[0],
     Ty.TyArray(t) => t,
     Ty.TyIter(t) => t,
     Ty.TyDeque(t) => t,
@@ -3810,7 +3916,7 @@ fn token_text(source: lexer.Source, t: lexer.Token) -> String {
   out
 }
 
-fn guarded(st: St, q: String) -> Bool { st.g.functions.contains_key(q + "@try_from") }
+fn guarded(st: St, q: String) -> Bool { match st.g.records.get(q) { Some(r) => !r.source.invariants.is_empty(), None => false } }
 
 fn violates(program: ast.Program, r: ast.Struct, values: Map[String, comptime.Constant]) -> Bool {
   for predicate in r.invariants {
@@ -3825,7 +3931,7 @@ fn violates(program: ast.Program, r: ast.Struct, values: Map[String, comptime.Co
   false
 }
 
-fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name, keys: Array[String], c: Array[Int], hint: Option[Ty]) -> Out {
+fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name, keys: Array[String], c: Array[Int], hint: Option[Ty], columns: Bool) -> Out {
   if n.text == "EnumMap" {
     if let Some(Ty.TyEnumMap(key, value)) = hint {
       let mut st = st
@@ -3837,7 +3943,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
     }
   }
   // `.Rect { w: 1.0, h: 2.0 }` (#447).
-  if n.text.starts_with(".") {
+  if !columns && n.text.starts_with(".") {
     let short = n.text.substring(1, n.text.len()).unwrap()
     let (st, owner, params) = implicit_variant(st, short, hint, n.span)?
     if !payload_record(params) {
@@ -3880,6 +3986,13 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   if !st.g.records.contains_key(q) {
     return Err(unknown(st, n))
   }
+  let rec = st.g.records.get(q).unwrap()
+  if rec.home != st.m && rec.source.affine {
+    return Err(fail(st, n.span, "SHK-N004", "only the defining module can construct an affine record"))
+  }
+  if columns && guarded(st, q) {
+    return Err(fail(st, n.span, "SHK-T012", format("columns cannot be checked by the invariant of {0}; use Soa.from_array with rows built by {0}.try_from", q)))
+  }
   let (st, owner) = if args.is_empty() {
     record_instance(st, q)
   } else {
@@ -3888,7 +4001,15 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
     (st, Ty.TyNamed(q, lowered))
   }
   let mut st = st
+  if let Ty.TyNamed(_, actual) = owner {
+    for i in 0..<actual.len().min(rec.source.generics.len()) {
+      for bound in rec.source.generics[i].bounds {
+        if resolve.head(bound) == "Codec" { st.codec_bounds = st.codec_bounds.push((n, actual[i])) }
+      }
+    }
+  }
   match hint {
+    Some(row) if columns => { st = unify_at(st, row, owner, n.span)? },
     Some(Ty.TyNamed(r, xs)) => if r == q {
       let (next, _) = try_unify(st, Ty.TyNamed(r, xs), owner)
       st = next
@@ -3909,7 +4030,8 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
       return Err(fail(st, field.span, "SHK-N002", "duplicate name '" + keys[i] + "'"))
     }
     seen = seen.insert(keys[i])
-    let expected = field_type(st, owner, field)?
+    let ft = field_type(st, owner, field)?
+    let expected = if columns { Ty.TyArray(ft) } else { ft }
     st = field_reference(st, owner, spans[i], keys[i], expected)
     let (next, t) = expect(st, c[i], expected)?
     st = next
@@ -3946,10 +4068,10 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
       if !seen.contains(f.name) { missing = missing.push(f.name) }
     }
     if !missing.is_empty() {
-      return Err(fail(st, e.span, "SHK-T002", "missing field '" + missing.sorted()[0] + "'"))
+      return Err(fail(st, e.span, "SHK-T002", (if columns { "missing column '" } else { "missing field '" }) + missing.sorted()[0] + "'"))
     }
   }
-  Ok((st, if diverges { Ty.TyNever } else { res(st, owner) }))
+  Ok((st, if diverges { Ty.TyNever } else if columns { Ty.TyNamed("Soa", [res(st, owner)]) } else { res(st, owner) }))
 }
 
 // ------------------------------------------------------------ patterns
@@ -4290,6 +4412,12 @@ fn assign(st: St, e: Expr, op: String) -> Out {
           diverges = diverges || i == Ty.TyNever
           tensor.row(v)
         },
+        Ty.TyNamed("Soa", rows) => {
+          let (next, i) = expect(st, st.arena[p].children[1], Ty.TyInt)?
+          st = next
+          diverges = diverges || i == Ty.TyNever
+          rows[0]
+        },
         Ty.TyArray(item) => {
           let (next, i) = expect(st, st.arena[p].children[1], Ty.TyInt)?
           st = next
@@ -4326,7 +4454,23 @@ fn assign(st: St, e: Expr, op: String) -> Out {
           _ => (),
         }
         let ft = field_type(st, current, f)?
-        st = field_reference(st, current, loc(st, f.span), f.text, ft)
+        let target = match current { Ty.TyNamed("Soa", rows) => rows[0], _ => current }
+        if let Ty.TyNamed(q, _) = target {
+          if let Some(r) = st.g.records.get(q) {
+            if r.home != st.m {
+              if r.source.affine {
+                return Err(fail(st, f.span, "SHK-N004", "only the defining module can construct an affine record"))
+              }
+              let mut hidden: Array[String] = []
+              for field in r.fields { if field.visibility == ast.Visibility.Private { hidden = hidden.push(field.name) } }
+              if !hidden.is_empty() {
+                return Err(fail(st, f.span, "SHK-N004", format("only the module of {} can assign its fields, because '{}' is private", q.replace("::", "."), hidden.sorted()[0])))
+              }
+            }
+          }
+        }
+        let stored = match (current, ft) { (Ty.TyNamed("Soa", _), Ty.TyArray(item)) => item, _ => ft }
+        st = field_reference(st, current, loc(st, f.span), f.text, stored)
         ft
       },
       _ => current,
@@ -4431,6 +4575,22 @@ fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
 
 // ---------------------------------------------------------- functions
 
+fn codec_params(st: St) -> Array[String] {
+  let mut allowed: Array[String] = []
+  for b in st.bounds {
+    if resolve.head(b.bound) == "Codec" { allowed = allowed.push(b.param.text) }
+  }
+  allowed
+}
+
+fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
+  if let Ty.TyNamed(q, args) = t {
+    if q == "Soa" && args.len() == 1 { resolve.soa_row(st.g, l, args[0])? }
+  }
+  for x in types.parts(t) { validate_type(st, l, x)? }
+  Ok(())
+}
+
 fn finish(st: St) -> Result[St, Problem] {
   for heap in [true, false] {
     for (site, key, kind) in st.keys {
@@ -4439,6 +4599,7 @@ fn finish(st: St) -> Result[St, Problem] {
       if !types.has_var(t) { check_key(st, site, t, kind)? }
     }
   }
+  let mut st = st
   let mut types_out = st.types
   let mut first: Option[Problem] = None
   for (l, t) in st.pending {
@@ -4451,19 +4612,41 @@ fn finish(st: St) -> Result[St, Problem] {
       }
       continue
     }
+    if let Err(p) = validate_type(st, l, t) {
+      if first.is_none() || l.start < first.unwrap().at.start { first = Some(p) }
+    }
     types_out = types_out.insert(resolve.key(l), (l, t))
   }
-  match first {
-    Some(p) => Err(p),
-    None => Ok(St { types: types_out, keys: [], pending: [], ..st }),
+  if let Some(p) = first {
+    return Err(p)
   }
+  let allowed = codec_params(st)
+  for (n, data) in st.codec_bounds {
+    let t = res(st, data)
+    if !types.has_var(t) && !implemented(st, t, "Codec") {
+      return Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement Codec: Json, Toml and Yaml cannot convert it, or a record in it has an invariant (ADR 0204)"))
+    }
+  }
+  for (n, data, decode) in st.conversions {
+    let t = res(st, data)
+    if types.has_var(t) { continue }
+    if let Some(message) = codec.check(st.g, t, if n.text.starts_with("Csv.") { [] } else { allowed }, decode, [], fn(x: Ty) { implemented(st, x, "Default") }) {
+      return Err(fail(st, n.span, "SHK-T011", message))
+    }
+    if n.text.starts_with("Csv.") && !codec.csv_table(st.g, t) {
+      return Err(fail(st, n.span, "SHK-T011", "CSV expects Array[Row] with nonempty flat scalar, optional, Quantity, unit-string enum, or flattened struct fields"))
+    }
+    if n.text.starts_with("Csv.") { continue }
+    for key in params_of(t) { st = witness(st, Ty.TyParam(key), n.span.end) }
+  }
+  Ok(St { types: types_out, keys: [], pending: [], ..st })
 }
 
 fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
   let f = sig.function
-  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], closures: [], keys: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.key(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -4521,7 +4704,8 @@ pub fn check(g: Globals) -> Result[Checked, Problem] {
 // first problem collected (a debugging aid for the differential test).
 pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  let mut st = St { g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
     for f in r.fields { st = define(st, f.decl, f.decl) }
