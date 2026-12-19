@@ -33,9 +33,16 @@ fn dimensions() -> Array[(String, Array[Int])] { [
 ]
 }
 
+pub fn shifted(d: String) -> Bool { d == "Celsius" || d == "Fahrenheit" }
+pub fn absolute(d: String) -> Bool { d == "Kelvin" || shifted(d) }
+pub fn canonical_name(d: String) -> String { if shifted(d) { "Kelvin" } else { d } }
+pub fn scaling_error(d: String) -> String {
+  "a " + d + " temperature cannot be multiplied, divided or raised to a power, because 0 " + d + " is not absolute zero; convert it to Kelvin first (let t: Quantity[F64, Kelvin] = ...), or use Delta" + d + " for a temperature difference"
+}
+
 fn powers(name: String) -> Array[Int] {
   for (key, v) in dimensions() {
-    if key == name || key == "DeltaKelvin" && name == "Kelvin" {
+    if key == name || key == "DeltaKelvin" && absolute(name) {
       return v
     }
   }
@@ -99,7 +106,7 @@ pub fn quantity(dim: String) -> Ty { Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyOthe
 pub fn complex(t: Ty) -> Ty { Ty.TyNamed("Complex", [t]) }
 pub fn dim(t: Ty) -> String {
   match t {
-    Ty.TyNamed("Quantity", args) if args.len() == 2 => types.show(args[1]),
+    Ty.TyNamed("Quantity", args) if args.len() == 2 => match args[1] { Ty.TyOther(d) => d, _ => "" },
     _ => "",
   }
 }
@@ -116,19 +123,19 @@ pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
   let ca = is_complex(a)
   let cb = is_complex(b)
   if !ca && !cb && x != "" && y != "" && (op == "+" || op == "-") {
-    if x == "Kelvin" && y == "Kelvin" {
+    if absolute(x) && absolute(y) {
       if op == "+" {
-        return Err("cannot add two temperatures (Kelvin + Kelvin); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit")
+        return Err("cannot add two temperatures (" + x + " + " + y + "); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit")
       }
       return Ok(Some(quantity("DeltaKelvin")))
     }
-    if x == "DeltaKelvin" && y == "Kelvin" && op == "-" {
-      return Err("cannot subtract a temperature from a temperature difference (DeltaKelvin - Kelvin); write temperature - difference")
+    if x == "DeltaKelvin" && absolute(y) && op == "-" {
+      return Err("cannot subtract a temperature from a temperature difference (DeltaKelvin - " + y + "); write temperature - difference")
     }
     if x != y && powers(x) != powers(y) {
       return Err("incompatible quantities: " + x + " " + op + " " + y)
     }
-    return Ok(Some(if y == "Kelvin" { b } else { a }))
+    return Ok(Some(if absolute(y) { b } else { a }))
   }
   if op == "*" || op == "/" {
     if b == Ty.TyF64 && (ca || x != "") {
@@ -163,13 +170,16 @@ pub fn method(t: Ty, name: String) -> Option[Ty] {
   }
   if let Ty.TyArray(item) = t {
     let result = Ty.TyResult(t, Ty.TyString)
-    if dim(item) != "" || item == Ty.TyF64 {
-      if name == "window" {
-        return Some(types.function([Ty.TyString], result))
-      }
-      if name == "rfft" {
-        return Some(types.function([], Ty.TyResult(Ty.TyArray(complex(item)), Ty.TyString)))
-      }
+    let real = dim(item) != "" || item == Ty.TyF64
+    if real && name == "coordinates" {
+      return Some(types.function([], types.tuple([Ty.TyString, Ty.TyArray(Ty.TyF64)])))
+    }
+    if (real || item == Ty.TyNarrow("F32") || is_complex(item)) && name == "window" {
+      return Some(types.function([Ty.TyString], result))
+    }
+    if (real || item == Ty.TyNarrow("F32")) && (name == "fft" || name == "rfft") {
+      let part = if real { item } else { Ty.TyF64 }
+      return Some(types.function([], Ty.TyResult(Ty.TyArray(complex(part)), Ty.TyString)))
     }
     if is_complex(item) && (name == "fft" || name == "ifft") {
       return Some(types.function([], result))
@@ -239,8 +249,8 @@ pub fn unit_name(name: String) -> (String, F64, String) {
     "Angstrom" | "Å" => ("Meter", 1e-10, "Å"),
     "Atmosphere" | "atm" => ("Pascal", 101325.0, "atm"),
     "Bar" | "bar" => ("Pascal", 1e5, "bar"),
-    "Celsius" => ("Kelvin", 1.0, "°C"),
-    "Fahrenheit" => ("Kelvin", 5.0 / 9.0, "°F"),
+    "Celsius" => ("Celsius", 1.0, "°C"),
+    "Fahrenheit" => ("Fahrenheit", 5.0 / 9.0, "°F"),
     "DeltaCelsius" => ("DeltaKelvin", 1.0, "Δ°C"),
     "DeltaFahrenheit" => ("DeltaKelvin", 5.0 / 9.0, "Δ°F"),
     "Hz" => ("Hertz", 1.0, "Hz"),
@@ -276,7 +286,7 @@ pub fn unit_name(name: String) -> (String, F64, String) {
 
 pub fn known(name: String) -> Bool {
   let (d, _, _) = unit_name(name)
-  if d == "Kelvin" {
+  if absolute(d) {
     return true
   }
   for (key, _) in dimensions() { if d == key {
@@ -284,4 +294,45 @@ pub fn known(name: String) -> Bool {
   }
   }
   false
+}
+
+// Wire units also accept SI symbols, including compact prefixes.
+fn symbol_name(key: String) -> String {
+  for (name, _) in dimensions() {
+    let (_, _, symbol) = unit_name(name)
+    if symbol == key {
+      return name
+    }
+  }
+  match key {
+    "K" => "Kelvin",
+    "°C" | "degC" => "Celsius",
+    "°F" | "degF" => "Fahrenheit",
+    "dK" => "DeltaKelvin",
+    "Δ°C" => "DeltaCelsius",
+    "Δ°F" => "DeltaFahrenheit",
+    "ohm" => "Ohm",
+    "Wh" => "(Watt * Hour)",
+    "Ah" => "(Ampere * Hour)",
+    "d" => "Day",
+    "l" => "Liter",
+    _ => if known(key) { key } else { "" },
+  }
+}
+
+pub fn wire_atom(key: String) -> Result[String, String] {
+  let exact = symbol_name(key)
+  if exact != "" {
+    return Ok(exact)
+  }
+  for name in ["deca", "quecto", "ronto", "yocto", "zepto", "atto", "femto", "pico", "nano", "micro", "milli", "centi", "deci", "hecto", "kilo", "mega", "giga", "tera", "peta", "exa", "zetta", "yotta", "ronna", "quetta"] {
+    let (_, sym) = prefix(name).unwrap()
+    let mark = if name == "micro" && key.starts_with("u") { "u" } else { sym }
+    if !key.starts_with(mark) { continue }
+    let base = key.substring(mark.len(), key.len()).unwrap()
+    if ["g", "m", "s", "A", "K", "mol", "cd", "Hz", "N", "J", "W", "V", "Ω", "Ohm", "ohm", "F", "S", "H", "C", "Pa", "L", "l", "eV", "bar", "Wh", "Ah"].contains(base) {
+      return Ok(name + "[" + symbol_name(base) + "]")
+    }
+  }
+  Err("unknown SI unit '" + key + "'")
 }

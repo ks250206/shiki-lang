@@ -4,6 +4,7 @@ import types
 import types.{Ty}
 import resolve
 import ast
+import units
 
 // Keep axes as ordinary type arguments so substitution also specializes
 // symbolic shapes in aliases and generic function signatures.
@@ -70,13 +71,25 @@ pub fn factor(t: Ty, name: String) -> Option[Ty] {
   }))
 }
 
+pub fn row(t: Ty) -> Ty {
+  let a = types.parts(t)
+  if a.len() == 2 { a[0] } else { Ty.TyNamed("Vector", [a[0], a[2]]) }
+}
+
+pub fn container(t: Ty) -> Bool { match t { Ty.TyArray(_) => true, _ => sized(t) } }
+
 pub fn method(t: Ty, name: String) -> Option[Ty] {
   if sized(t) {
     let a = types.parts(t)
     return match name {
-      "dot" if a.len() == 2 => Some(types.function([t], a[0])),
-      "sum" | "norm" => Some(types.function([], a[0])),
-      "mul_vec" if a.len() == 3 => Some(types.function([Ty.TyNamed("Vector", [a[0], a[2]])], Ty.TyNamed("Vector", [a[0], a[1]]))),
+      "len" if a.len() == 2 => Some(types.function([], Ty.TyInt)),
+      "rows" | "cols" if a.len() == 3 => Some(types.function([], Ty.TyInt)),
+      "get" => Some(types.function([Ty.TyInt], Ty.TyOption(row(t)))),
+      "iter" => Some(types.function([], Ty.TyIter(row(t)))),
+      "to_array" => Some(types.function([], Ty.TyArray(if a.len() == 2 { a[0] } else { Ty.TyArray(a[0]) }))),
+      "transpose" if a.len() == 3 => Some(types.function([], Ty.TyNamed("Matrix", [a[0], a[2], a[1]]))),
+      "sum" if a.len() == 2 => Some(types.function([], a[0])),
+      "norm" if a.len() == 2 && (a[0] == Ty.TyF64 || units.dim(a[0]) != "") => Some(types.function([], a[0])),
       _ => None,
     }
   }

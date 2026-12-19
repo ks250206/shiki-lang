@@ -86,7 +86,7 @@ pub fn show(t: Ty) -> String {
     Ty.TyStrView => "StrView",
     Ty.TyFixed(n) => n,
     Ty.TyNarrow(n) => n,
-    Ty.TyParam(n) => n,
+    Ty.TyParam(n) => n.replace("$", ""),
     Ty.TyNamed(n, args) => {
       if args.is_empty() {
         n
@@ -122,6 +122,7 @@ pub fn show(t: Ty) -> String {
     },
     Ty.TyVar(_) => "_",
     Ty.TyDyn(n) => "dyn " + n,
+    Ty.TyOther("Celsius") | Ty.TyOther("Fahrenheit") => "Kelvin",
     Ty.TyOther(text) => text,
   }
 }
@@ -360,7 +361,21 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
   // Rust unifies concrete scientific types as a single value. Keep
   // the full type in diagnostics, while symbolic axes still unify below.
   if let Ty.TyNamed(name, _) = left {
-    if name == "Quantity" || name == "Complex" || name == "Tensor" && !has_var(left) && !has_var(right) && !has_param(left) && !has_param(right) {
+    if name == "Tensor" && (has_param(left) || has_param(right) || has_var(left) || has_var(right)) {
+      if let Ty.TyNamed("Tensor", ys) = right {
+        let xs = parts(left)
+        if xs.len() != ys.len() || xs[0] != ys[0] {
+          return Err(Mismatch { code: "SHK-T009", ..fail })
+        }
+        let mut current = inf
+        for i in 1..<xs.len() { current = unify(current, xs[i], ys[i])? }
+        return Ok(current)
+      }
+    }
+    if name == "Quantity" || name == "Complex" || name == "Tensor" && !has_var(left) && !has_var(right) {
+      if show(left) == show(right) {
+        return Ok(inf)
+      }
       return Err(fail)
     }
   }
