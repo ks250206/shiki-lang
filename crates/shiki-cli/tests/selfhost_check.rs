@@ -270,6 +270,7 @@ fn compiler_modules() {
 #[test]
 fn inference_cases() {
     assert_same(&[
+        "fn channel(q: Channel) -> Channel[String] { q }",
         r#"fn main() effects { Console } {
   let x = 1
   let y = {
@@ -1018,7 +1019,6 @@ const KNOWN_GAPS: &[&str] = &[
     "examples/layouts/chain.shiki",
     "examples/layouts/compact.shiki",
     // Host and collection APIs outside the method table.
-    "examples/concurrency.shiki",
     "examples/dijkstra.shiki",
     "examples/exchange.shiki",
     "examples/gc.shiki",

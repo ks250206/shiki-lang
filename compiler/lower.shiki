@@ -114,6 +114,104 @@ fn emit(cx: Context, s: State, at: ir.Span, t: Ty, op: Op) -> Out {
   Ok(cfg.emit(ready, at, t, op))
 }
 
+fn binary_expr(cx: Context, s: State, at: ir.Span, t: Ty, op: String, c: Array[Int], vs: Array[Int]) -> Out {
+  let receiver = inferred(cx, c[0])?
+  if let types.Ty.TyNamed(_, _) = receiver {
+    let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "" }
+    if member != "" {
+      return dispatch(cx, s, receiver, member, vs, t, at)
+    }
+  }
+  let operand = mono.close(cx.p, receiver, at)?
+  if operand != Ty.Int && operand != Ty.Char && operand != Ty.F64 {
+    if (op == "==" || op == "!=") && operand != Ty.Unit && operand != Ty.Bool {
+      let (state, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", vs))?
+      if op == "==" {
+        return Ok((state, eq))
+      }
+      return emit(cx, state, at, Ty.Bool, Op.Not(eq))
+    }
+    if ["<", ">", "<=", ">="].contains(op) {
+      let (state, order) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))?
+      let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
+      return binary(cx, next, at, t, op, order, zero)
+    }
+  }
+  binary(cx, s, at, t, op, vs[0], vs[1])
+}
+
+// A synthetic let binding needs a distinct SSA value for a local read.
+fn temporary(cx: Context, s: State, id: Int, v: Int) -> Out {
+  if !s.locals.iter().any(fn(l: Binding) { l.value == v }) {
+    return Ok((s, v))
+  }
+  let dest = s.blocks.len()
+  let span = site(cx, id)
+  let t = mono.close(cx.p, inferred(cx, id)?, span)?
+  let next = cfg.finish(cfg.join(s, span, Some(t), []), span, Exit.Jump(cfg.edge(s, dest, [v], [])))
+  Ok((State { current: dest, ..next }, next.blocks[dest].params[0].id))
+}
+
+// Portable assertions retain both comparison operands across the branch.
+// Only the failing arm formats them and records the computed trap text.
+fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
+  let at = site(cx, id)
+  if hir.erased(cx.p, cx.file, id) {
+    return Ok(unit_value(initial, at)?.0)
+  }
+  let node = cx.arena[id]
+  let c = node.children
+  let op = match node.kind {
+    Syntax.Expr(ExprKind.Binary(o)) if ["==", "!=", "<", "<=", ">", ">="].contains(o) => o,
+    _ => "",
+  }
+  let (s, cond, values) = if op == "" {
+    let (next, v) = expr(cx, initial, id)?
+    (next, v, [])
+  } else {
+    let (left, a) = expr(cx, initial, c[0])?
+    if left.current < 0 {
+      return Ok(left)
+    }
+    let (left, a) = temporary(cx, left, c[0], a)?
+    let (right, b) = expr(cx, left, c[1])?
+    if right.current < 0 {
+      return Ok(right)
+    }
+    let (right, b) = temporary(cx, right, c[1], b)?
+    let (next, v) = binary_expr(cx, right, at, Ty.Bool, op, c, [a, b])?
+    (next, v, [a, b])
+  }
+  if s.current < 0 {
+    return Ok(s)
+  }
+  let ids = cfg.carried(s)
+  let yes = s.blocks.len()
+  let s = cfg.block(cfg.block(s, at, []), at, [])
+  let s = cfg.finish(s, at, Exit.Branch(cond, cfg.plain(yes), cfg.plain(yes + 1)))
+  let (success, unit) = unit_value(State { current: yes, ..s }, at)?
+  let dest = success.blocks.len()
+  let joined = cfg.join(success, at, Some(Ty.Unit), ids)
+  let done = cfg.finish(joined, at, Exit.Jump(cfg.edge(joined, dest, [unit], ids)))
+  let failure = State { current: yes + 1, ..done }
+  let (failed, text) = if op == "" {
+    cfg.emit(failure, at, Ty.String, Op.Text("SHK-R003 assertion failed"))
+  } else {
+    let (start, symbol) = cfg.emit(failure, at, Ty.String, Op.Text(op))
+    let args = [types.Ty.TyString, inferred(cx, c[0])?, inferred(cx, c[1])?]
+    let mut source = 0
+    while source < cx.p.roots && cx.p.functions[source].name != hir.PRELUDE + ".assertion_message" { source += 1 }
+    if source == cx.p.roots {
+      return Err(hir.reject(at, "assert"))
+    }
+    let (jobs, index) = mono.request(start.jobs, source, cx.p.functions[source], args, types.Ty.TyString, at)?
+    emit(cx, State { jobs, ..start }, at, Ty.String, Op.Call(ir.Callee.Direct(index), [symbol].concat(values), ir.pure()))?
+  }
+  let (recorded, _) = emit(cx, failed, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
+  let end = cfg.finish(recorded, at, Exit.Trap("SHK-R012", "computed"))
+  Ok(cfg.enter(end, dest, ids, 1))
+}
+
 fn contract(cx: Context, initial: State, id: Int, message: String) -> Result[State, Problem] {
   let at = site(cx, id)
   let (s, condition) = expr(cx, initial, id)?
@@ -426,12 +524,21 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       }
       let old = s.locals[i]
       let (s, v) = expr(cx, s, c[1])?
-      let (s, value) = if op == "=" { (s, v) } else { binary(cx, s, lhs, old.ty, op[0..<op.len() - 1], old.value, v)? }
+      let (s, value) = if op != "=" {
+        binary(cx, s, lhs, old.ty, op[0..<op.len() - 1], old.value, v)?
+      } else if s.current >= 0 && s.locals.iter().any(fn(l: Binding) { l.value == v }) {
+        // A read aliases another binding: give the target its own value.
+        let dest = s.blocks.len()
+        let s = cfg.join(s, at, Some(old.ty), [])
+        let s = cfg.finish(s, site(cx, c[1]), Exit.Jump(cfg.edge(s, dest, [v], [])))
+        (State { current: dest, ..s }, s.blocks[dest].params[0].id)
+      } else { (s, v) }
       let mut locals = s.locals
       locals[i] = Binding { value, ..old }
       Ok(State { locals, ..s })
     },
     Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
+    Statement.Assert if cx.p.g.modules.last().unwrap().path == hir.PRELUDE => assertion(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, _) = expr(cx, s, c[0])?
@@ -660,7 +767,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
     let (s, hi) = cfg.emit(s, extent, Ty.Int, Op.Length(seq))
     (s, lo, hi, seq, item)
   }
-  let ids = cfg.carried(s)
+  let ids = assigned(cx, s, [c[2]])
   let header = s.blocks.len()
   let s = cfg.join(s, at, Some(Ty.Int), ids)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [first], ids)))
@@ -719,8 +826,48 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
   unit_value(cfg.enter(state, done, ids, 0), at)
 }
 
+// The mutable bindings a loop assigns in `roots`, carried around it
+// (closures cannot assign outer bindings).
+fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
+  let mut keys: Map[String, Bool] = Map.new()
+  let mut todo = roots
+  let mut k = 0
+  while k < todo.len() {
+    let node = cx.arena[todo[k]]
+    k += 1
+    match node.kind {
+      Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) => continue,
+      Syntax.Stmt(Statement.Assign(_)) => {
+        let mut place = node.children[0]
+        while cx.arena[place].kind == Syntax.PlaceIndex || is_field_place(cx.arena[place].kind) {
+          place = cx.arena[place].children[0]
+        }
+        if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[place].kind {
+          keys = keys.insert(cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).unwrap_or(""), true)
+        }
+      },
+      _ => {},
+    }
+    todo = todo.concat(node.children)
+  }
+  let mut ids: Array[Int] = []
+  for i in cfg.carried(s) {
+    if keys.contains_key(s.locals[i].key) {
+      ids = ids.push(i)
+    }
+  }
+  ids
+}
+
+fn is_field_place(k: Syntax) -> Bool {
+  match k {
+    Syntax.PlaceField(_) => true,
+    _ => false,
+  }
+}
+
 fn repeat(cx: Context, s: State, at: ir.Span, c: Array[Int], label: String) -> Out {
-  let ids = cfg.carried(s)
+  let ids = assigned(cx, s, [c[1], c[0]])
   let header = s.blocks.len()
   let s = cfg.join(s, at, None, ids)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [], ids)))
@@ -732,8 +879,8 @@ fn repeat(cx: Context, s: State, at: ir.Span, c: Array[Int], label: String) -> O
   let s = cfg.finish(s, site(cx, c[0]), Exit.Branch(cond, cfg.plain(run), cfg.edge(s, done, [], ids)))
   let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label, header, done, carried: ids }
   let (next, _) = expr(cx, State { current: run, loops: s.loops.push(frame), ..s }, c[1])?
-  let end = if next.current < 0 { next } else { cfg.finish(next, b, Exit.Jump(cfg.edge(next, header, [], ids))) }
-  unit_value(cfg.enter(State { loops: end.loops[0..<s.loops.len()], ..end }, done, ids, 0), at)
+  let end = if next.current < 0 { next } else { cfg.finish(protect(cx, next, b)?, b, Exit.Jump(cfg.edge(next, header, [], ids))) }
+  unit_value(cfg.enter(State { loops: end.loops[0..<s.loops.len()], locals: s.locals, ..end }, done, ids, 0), at)
 }
 
 fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
@@ -986,6 +1133,17 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if cx.p.g.modules[cx.file].path == hir.PRELUDE {
+    let intrinsic = match n.text {
+      "intrinsic_value_text" => "value.text",
+      "intrinsic_str_byte" => "str.byte",
+      "intrinsic_str_bytes" => "str.bytes",
+      _ => "",
+    }
+    if intrinsic != "" {
+      return emit(cx, s, at, ty, Op.Intrinsic(intrinsic, vs))
+    }
+  }
   if let Some(tag) = variant(cx, ty, n.text) {
     return emit(cx, s, at, ty, Op.Variant(tag, vs))
   }
@@ -1617,6 +1775,14 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
           }
         }
       }
+      // Reach-order lowering (`reachable`) requests the item's instance here.
+      for i in 0..<cx.p.roots {
+        let f = cx.p.functions[i]
+        if target == Some(resolve.key(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
+          let job = mono.Job { declaration: None, lifted: None, source: i, args: [] }
+          return lift(cx, State { jobs: initial.jobs.push(job), ..initial }, id, initial.jobs.len())
+        }
+      }
       if let Some(t) = cx.p.types.get(hir.key(at)) {
         let ty = mono.close(cx.p, types.substitute(t, cx.names, cx.args), at)?
         if let Some(tag) = variant(cx, ty, n.text) {
@@ -1681,13 +1847,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     if next.current < 0 {
       return Ok((next, -1))
     }
-    let (next, v) = if validating && next.locals.iter().any(fn(l: Binding) { l.value == v }) {
-      let dest = next.blocks.len()
-      let span = site(cx, child)
-      let t = mono.close(cx.p, inferred(cx, child)?, span)?
-      let next = cfg.finish(cfg.join(next, span, Some(t), []), span, Exit.Jump(cfg.edge(next, dest, [v], [])))
-      (State { current: dest, ..next }, next.blocks[dest].params[0].id)
-    } else { (next, v) }
+    let (next, v) = if validating { temporary(cx, next, child, v)? } else { (next, v) }
     let target = if vs.len() < expected.len() {
       match expected[vs.len()] { types.Ty.TyDyn(_) => mono.close(cx.p, expected[vs.len()], at)?, _ => Ty.Unit }
     } else if vs.len() < fields.len() { fields[vs.len()] } else {
@@ -1773,10 +1933,18 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, t, names[i], at)?, vs[i])) }
       if let Ty.Adt(index, _) = t {
         let name = cx.p.table.items[index].item.name
+        let constructor = fn(f: resolve.FnSig) { f.decl.file == cx.p.table.items[index].item.span.file && f.function.signature.name.text == name.split("::").last().unwrap() + "@try_from" }
         for i in 0..<s.jobs.len() {
           let job = s.jobs[i]
-          if job.source >= 0 && job.lifted.is_none() && cx.p.functions[job.source].decl.file == cx.p.table.items[index].item.span.file && cx.p.functions[job.source].function.signature.name.text == name.split("::").last().unwrap() + "@try_from" {
+          if job.source >= 0 && job.lifted.is_none() && constructor(cx.p.functions[job.source]) {
             return validate(cx, s, at, t, fields, i, name)
+          }
+        }
+        // Reach-order lowering (`reachable`) requests the constructor here.
+        for i in 0..<cx.p.roots {
+          if constructor(cx.p.functions[i]) && cx.p.functions[i].generics.is_empty() {
+            let job = mono.Job { declaration: None, lifted: None, source: i, args: [] }
+            return validate(cx, State { jobs: s.jobs.push(job), ..s }, at, t, fields, s.jobs.len(), name)
           }
         }
       }
@@ -1820,7 +1988,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
 
 fn forever(cx: Context, initial: State, id: Int, body_id: Int, label: String) -> Out {
   let at = site(cx, id)
-  let ids = cfg.carried(initial)
+  let ids = assigned(cx, initial, [body_id])
   let header = initial.blocks.len()
   let result = match inferred(cx, id)? {
     types.Ty.TyUnit | types.Ty.TyNever => None,
@@ -1900,7 +2068,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
     locals = locals.push(Binding { key: hir.key(span), ty, mutable: a.mutable, value: i })
   }
   let module_id = if job.source >= p.roots { p.method_module } else { p.ids.get(file).unwrap() }
-  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if p.arenas.len() == 1 { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
+  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if shapes.single_file(p.g, file) { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, at)? }
   let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)
@@ -1923,6 +2091,16 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
 }
 
 pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
+  core_from(p, None)
+}
+
+// `ir::lower_reachable`: only what the free function `root` (`main`, or
+// `@::main` once the entry module imports) reaches, in reach order.
+pub fn reachable(p: hir.Package, root: String) -> Result[ir.Program, Problem] {
+  core_from(p, Some(root))
+}
+
+fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem] {
   for m in p.g.modules {
     if !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
@@ -1940,7 +2118,16 @@ pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
         continue
       }
     }
-    if p.g.modules[p.functions[i].home].path != "<prelude>" && p.functions[i].generics.is_empty() && !hir.is_ghost(p.functions[i].function) { jobs = jobs.push(mono.Job { declaration: None, lifted: None, source: i, args: [] }) }
+    let named = match root {
+      Some(n) => p.functions[i].name == n || p.functions[i].name == "@::" + n,
+      None => true,
+    }
+    if named && jobs.is_empty() || root.is_none() {
+      if p.g.modules[f.home].path != "<prelude>" && p.functions[i].generics.is_empty() && !hir.is_ghost(p.functions[i].function) { jobs = jobs.push(mono.Job { declaration: None, lifted: None, source: i, args: [] }) }
+    }
+  }
+  if root.is_some() && jobs.is_empty() {
+    return Err(hir.reject(ir.synthetic(), "missing root"))
   }
   if jobs.len() > 4096 {
     return Err(hir.reject(ir.synthetic(), "instance limit"))
@@ -1955,7 +2142,7 @@ pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
   if p.table.bootstrap {
     for (_, name) in shapes.host_operations() { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
   }
-  for home in 0..<p.g.modules.len() {
+  for home in p.order {
     let m = p.g.modules[home]
     for op in m.program.operations {
       let at = hir.span(m.file, op.name.span)

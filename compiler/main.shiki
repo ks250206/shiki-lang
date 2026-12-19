@@ -26,6 +26,13 @@ module main
 //   shiki run compiler/main.shiki --stdin -- lower < file.shiki
 //
 // ADR 0296: check, specialize and verify before printing Core.
+//
+//   shiki run compiler/main.shiki --stdin -- emit-js PATH OUT LINES [NAME=PATH ...] < file.shiki
+//   shiki run compiler/main.shiki --stdin -- emit-wasmgc [NAME=PATH ...] < file.shiki
+//
+// ADR 0298: emit-js prints the ESM after a LINES-line runtime prefix, a NUL
+// line and the Source Map v3 of OUT; emit-wasmgc prints the WasmGC module
+// in hex. Each NAME=PATH adds an imported module, in file id order.
 
 import cli
 import lexer
@@ -37,6 +44,8 @@ import format as fmt
 import comptime
 import check
 import lower
+import core_js
+import wasmgc
 
 async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsafe, Environment, FileSystem } {
   let args = await Cli.args()?
@@ -64,6 +73,29 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsaf
   let source = await Cli.stdin()?
   if stage == "lower" {
     print(lower.describe([("@", source)]))
+    return Ok(())
+  }
+  if stage == "emit-js" || stage == "emit-wasmgc" {
+    let first = if stage == "emit-js" { 4 } else { 1 }
+    let mut sources = [("@", source)]
+    let mut files = [(args.get(1).unwrap_or("main.shiki"), source)]
+    for i in first..<args.len() {
+      let spec = args[i]
+      let at = match spec.find("=") {
+        Some(at) => at,
+        None => return Err("expected NAME=PATH, found " + spec),
+      }
+      let path = spec.substring(at + 1, spec.len()).unwrap_or("")
+      let text = await Fs.read_text(path)?
+      sources = sources.push((spec.substring(0, at).unwrap_or(""), text))
+      files = files.push((path, text))
+    }
+    if stage == "emit-wasmgc" {
+      print(wasmgc.describe(sources))
+      return Ok(())
+    }
+    let lines = digits(args.get(3).unwrap_or("0"))
+    print(core_js.describe(sources, files, args.get(2).unwrap_or("main.mjs"), lines))
     return Ok(())
   }
   if stage == "fmt" {
@@ -96,10 +128,22 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsaf
   } else if stage == "check" {
     check.describe(check.check_package([("@", source)]))
   } else {
-    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt, lower or link)")
+    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt, lower, emit-js, emit-wasmgc or link)")
   }
   for line in lines {
     println(line)
   }
   Ok(())
+}
+
+// A decimal line count; any other character ends it.
+fn digits(text: String) -> Int {
+  let mut n = 0
+  for c in text.chars() {
+    if c < '0' || c > '9' {
+      break
+    }
+    n = n * 10 + (c.to_int() - '0'.to_int())
+  }
+  n
 }

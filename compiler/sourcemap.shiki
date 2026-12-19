@@ -1,0 +1,252 @@
+module sourcemap
+
+// Source Map v3 and the runtime source table of the JavaScript backend
+// (ADR 0298), a port of `Module::source_map`, `source_table`, `vlq` and
+// `line_starts` in `crates/shiki-cli/src/backend/javascript.rs`.
+//
+// Runtime diagnostics locate byte offsets, but Source Map v3 counts
+// columns in UTF-16 code units. Lines end at LF, CRLF or a lone CR, as
+// `crate::line_starts` splits them, so a BOM, CRLF, Japanese text and
+// astral characters all map to the column a browser shows.
+
+import ir
+
+const DIGITS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// The bytes of the UTF-8 encoding of `c`.
+pub fn utf8_len(c: Char) -> Int {
+  let n = c.to_int()
+  if n < 0x80 {
+    1
+  } else if n < 0x800 {
+    2
+  } else if n < 0x10000 {
+    3
+  } else {
+    4
+  }
+}
+
+// The UTF-16 code units of `c`.
+pub fn utf16_len(c: Char) -> Int {
+  if c.to_int() >= 0x10000 { 2 } else { 1 }
+}
+
+// One Base64 VLQ digit group of a signed delta.
+pub fn vlq(delta: Int) -> String {
+  let digits: Array[Char] = DIGITS.chars().collect()
+  let mut value = if delta < 0 { (0 - delta) * 2 + 1 } else { delta * 2 }
+  let mut out = ""
+  loop {
+    let digit = value % 32
+    value = value / 32
+    if value == 0 {
+      out += digits[digit].to_string()
+      break
+    }
+    out += digits[digit + 32].to_string()
+  }
+  out
+}
+
+// The byte offset of every line start: 0, after each LF, and after each
+// CR not followed by LF.
+pub fn line_starts(text: String) -> Array[Int] {
+  let cs: Array[Char] = text.chars().collect()
+  let mut out = [0]
+  let mut at = 0
+  for i in 0..<cs.len() {
+    at += utf8_len(cs[i])
+    if cs[i] == '\n' || cs[i] == '\r' && !(i + 1 < cs.len() && cs[i + 1] == '\n') {
+      out = out.push(at)
+    }
+  }
+  out
+}
+
+// A source file's text with the per-character tables the map needs.
+pub struct Source {
+  pub path: String,
+  pub text: String,
+  pub starts: Array[Int],
+  // The byte offset and UTF-16 width of each character, in order.
+  pub offsets: Array[Int],
+  pub widths: Array[Int],
+}
+
+pub fn source(path: String, text: String) -> Source {
+  let mut offsets: Array[Int] = []
+  let mut widths: Array[Int] = []
+  let mut at = 0
+  for c in text.chars() {
+    offsets = offsets.push(at)
+    widths = widths.push(utf16_len(c))
+    at += utf8_len(c)
+  }
+  Source { path, text, starts: line_starts(text), offsets, widths }
+}
+
+// The last index whose value is at most `x` (`partition_point(<= x) - 1`).
+fn last_at_most(xs: Array[Int], x: Int) -> Int {
+  let mut lo = 0
+  let mut hi = xs.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if xs[mid] <= x {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo - 1
+}
+
+// The UTF-16 units between byte offsets `from` and `to`.
+fn utf16_between(s: Source, from: Int, to: Int) -> Int {
+  let mut i = last_at_most(s.offsets, from - 1) + 1
+  let mut n = 0
+  while i < s.offsets.len() && s.offsets[i] < to {
+    n += s.widths[i]
+    i += 1
+  }
+  n
+}
+
+// The zero-based line and UTF-16 column of byte offset `start`.
+pub fn position(s: Source, start: Int) -> (Int, Int) {
+  let row = last_at_most(s.starts, start)
+  (row, utf16_between(s, s.starts[row], start))
+}
+
+// The last path component, as `Path::file_name`.
+fn file_name(path: String) -> String {
+  let parts = path.split("/")
+  let mut name = ""
+  for p in parts {
+    if !p.is_empty() {
+      name = p
+    }
+  }
+  name
+}
+
+// `serde_json` string quoting with U+2028 and U+2029 escaped for
+// JavaScript source.
+pub fn quote(s: String) -> String { quoted(s, true) }
+fn json(s: String) -> String { quoted(s, false) }
+fn quoted(s: String, inline_js: Bool) -> String {
+  let hex: Array[Char] = "0123456789abcdef".chars().collect()
+  let mut out = "\""
+  for c in s.chars() {
+    let n = c.to_int()
+    if c == '"' {
+      out += "\\\""
+    } else if c == '\\' {
+      out += "\\\\"
+    } else if c == '\n' {
+      out += "\\n"
+    } else if c == '\r' {
+      out += "\\r"
+    } else if c == '\t' {
+      out += "\\t"
+    } else if n == 8 {
+      out += "\\b"
+    } else if n == 12 {
+      out += "\\f"
+    } else if n < 0x20 {
+      out += "\\u00" + hex[n / 16].to_string() + hex[n % 16].to_string()
+    } else if inline_js && n == 0x2028 {
+      out += "\\u2028"
+    } else if inline_js && n == 0x2029 {
+      out += "\\u2029"
+    } else {
+      out += c.to_string()
+    }
+  }
+  out + "\""
+}
+
+fn ints(xs: Array[Int]) -> String {
+  let mut parts: Array[String] = []
+  for x in xs {
+    parts = parts.push(ir.index_text(x))
+  }
+  "[" + parts.join(",") + "]"
+}
+
+// `$sources`: each file's path, line starts, multi-byte characters as
+// `[offset, extra bytes]` and byte length, for `locate` (ADR 0128).
+pub fn table(files: Array[Source]) -> String {
+  let mut entries: Array[String] = []
+  for s in files {
+    let mut wide: Array[String] = []
+    let mut at = 0
+    for c in s.text.chars() {
+      let n = utf8_len(c)
+      if n > 1 {
+        wide = wide.push("[" + at.to_string() + "," + (n - 1).to_string() + "]")
+      }
+      at += n
+    }
+    entries = entries.push("[" + quote(s.path) + "," + ints(s.starts) + ",[" + wide.join(",") + "]," + at.to_string() + "]")
+  }
+  "[" + entries.join(",") + "]"
+}
+
+// The `mappings` of one generated line per span after `prefix` source-less
+// runtime lines: generated column zero and relative file, line and
+// UTF-16 column VLQs. Synthetic spans have no source.
+pub fn mappings(files: Array[Source], prefix: Int, positions: Array[ir.Span]) -> String {
+  let mut out = ";".repeat(prefix)
+  let mut last_file = 0
+  let mut last_row = 0
+  let mut last_column = 0
+  for span in positions {
+    if ir.is_synthetic(span) {
+      out += ";"
+      continue
+    }
+    let (row, column) = position(files[span.file], span.start)
+    out += "A" + vlq(span.file - last_file) + vlq(row - last_row) + vlq(column - last_column) + ";"
+    last_file = span.file
+    last_row = row
+    last_column = column
+  }
+  out
+}
+
+// The whole map, keys in `serde_json`'s sorted order.
+pub fn render(files: Array[Source], file: String, prefix: Int, positions: Array[ir.Span]) -> String {
+  let mut names: Array[String] = []
+  let mut contents: Array[String] = []
+  for (id, s) in files.iter().enumerate() {
+    names = names.push(json("shiki/" + id.to_string() + "/" + file_name(s.path)))
+    contents = contents.push(json(s.text))
+  }
+  "{\"file\":" + json(file) + ",\"mappings\":" + json(mappings(files, prefix, positions)) + ",\"names\":[],\"sources\":[" + names.join(",") + "],\"sourcesContent\":[" + contents.join(",") + "],\"version\":3}"
+}
+
+@test fn encodes_vlq_like_rust() {
+  assert vlq(0) == "A"
+  assert vlq(1) == "C"
+  assert vlq(-1) == "D"
+  assert vlq(15) == "e"
+  assert vlq(16) == "gB"
+  assert vlq(-17) == "jB"
+  assert vlq(1000) == "w+B"
+}
+
+@test fn counts_utf16_columns_after_crlf_bom_and_astral_text() {
+  let s = source("a.shiki", "\u{feff}ab\r\n日本🌍x\ry")
+  assert s.starts == [0, 7, 19]
+  assert position(s, 0) == (0, 0)
+  assert position(s, 5) == (0, 3)
+  assert position(s, 7) == (1, 0)
+  assert position(s, 17) == (1, 4)
+  assert position(s, 19) == (2, 0)
+  assert table([s]) == "[[\"a.shiki\",[0,7,19],[[0,2],[7,2],[10,2],[13,3]],20]]"
+}
+
+@test fn quotes_like_serde_json() {
+  assert quote("a\"\\\n\u{1}\u{7f}é\u{2028}") == "\"a\\\"\\\\\\n\\u0001\u{7f}é\\u2028\""
+}

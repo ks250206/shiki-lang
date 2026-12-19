@@ -1,0 +1,2270 @@
+module wasmgc
+
+// Verified Core to a standalone WasmGC module (ADRs 0279, 0283, 0288,
+// 0290 and 0298), a port of `crates/shiki-interpreter/src/wasmgc/`:
+// `types.rs` (the recursive type group), `emit.rs` (imports, liveness
+// colored locals, the `br_table` block dispatch, `try_table` cleanup
+// unwinding, trap sites and the main wrapper), `emit/sequence.rs` and
+// `emit/show.rs`. It writes the module bytes as `wasm_encoder` does, for
+// the portable UTF-8 host boundary (`SHIKI_WASMGC_JS_STRING=off`), so a
+// program it accepts is byte for byte what `shiki build --target wasm-gc`
+// writes and runs under the same `host.mjs`. Unsupported intrinsics (ADR 0288)
+// are reported at the instruction span.
+
+import ir
+import dump
+import verify
+import hir
+import lower
+import check
+import infer
+import ast
+import resolve
+import core_js
+import async_sm
+
+const FRAME: Int = 0
+const TRAP: Int = 1
+const PRINT: Int = 2
+const CALL_DEPTH_LIMIT: Int = 10000
+const VALUE_DEPTH_LIMIT: Int = 100000
+const MIN: Int = -9223372036854775808
+const PRELUDE: String = "std::wasmgc_prelude"
+const QUANTITY: String = "@quantity:"
+
+pub struct Unsupported {
+  pub span: ir.Span,
+  pub feature: String,
+}
+
+fn unsupported(span: ir.Span, feature: String) -> Unsupported {
+  Unsupported { span, feature }
+}
+
+// ---- binary encoding -------------------------------------------------------
+
+pub fn uleb(n: Int) -> Array[Int] {
+  let mut v = n
+  let mut out: Array[Int] = []
+  loop {
+    let byte = v % 128
+    v = v / 128
+    if v == 0 {
+      out = out.push(byte)
+      break
+    }
+    out = out.push(byte + 128)
+  }
+  out
+}
+
+pub fn sleb(n: Int) -> Array[Int] {
+  let mut v = n
+  let mut out: Array[Int] = []
+  loop {
+    let byte = (v % 128 + 128) % 128
+    v = (v - byte) / 128
+    let sign = byte >= 64
+    if v == 0 && !sign || v == -1 && sign {
+      out = out.push(byte)
+      break
+    }
+    out = out.push(byte + 128)
+  }
+  out
+}
+
+// The eight little-endian bytes of `bits`.
+fn le64(bits: Int) -> Array[Int] {
+  let mut v = bits
+  let mut out: Array[Int] = []
+  for _ in 0..<8 {
+    let byte = (v % 256 + 256) % 256
+    v = (v - byte) / 256
+    out = out.push(byte)
+  }
+  out
+}
+
+fn utf8(n: Int) -> Array[Int] {
+  if n < 0x80 {
+    [n]
+  } else if n < 0x800 {
+    [0xc0 + n / 64, 0x80 + n % 64]
+  } else if n < 0x10000 {
+    [0xe0 + n / 4096, 0x80 + n / 64 % 64, 0x80 + n % 64]
+  } else {
+    [0xf0 + n / 262144, 0x80 + n / 4096 % 64, 0x80 + n / 64 % 64, 0x80 + n % 64]
+  }
+}
+
+pub fn bytes(s: String) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for c in s.chars() {
+    out = out.concat(utf8(c.to_int()))
+  }
+  out
+}
+
+fn name(s: String) -> Array[Int] {
+  let b = bytes(s)
+  uleb(b.len()).concat(b)
+}
+
+fn vector(count: Int, body: Array[Int]) -> Array[Int] {
+  uleb(count).concat(body)
+}
+
+fn section(id: Int, body: Array[Int]) -> Array[Int] {
+  [id].concat(uleb(body.len())).concat(body)
+}
+
+// `serde_json` string quoting.
+fn json(s: String) -> String {
+  let digits: Array[Char] = "0123456789abcdef".chars().collect()
+  let mut out = "\""
+  for c in s.chars() {
+    let n = c.to_int()
+    if c == '"' {
+      out += "\\\""
+    } else if c == '\\' {
+      out += "\\\\"
+    } else if c == '\n' {
+      out += "\\n"
+    } else if c == '\r' {
+      out += "\\r"
+    } else if c == '\t' {
+      out += "\\t"
+    } else if n == 8 {
+      out += "\\b"
+    } else if n == 12 {
+      out += "\\f"
+    } else if n < 0x20 {
+      out += "\\u00" + digits[n / 16].to_string() + digits[n % 16].to_string()
+    } else {
+      out += c.to_string()
+    }
+  }
+  out + "\""
+}
+
+pub fn hex(bs: Array[Int]) -> String {
+  let digits: Array[Char] = "0123456789abcdef".chars().collect()
+  let mut out = ""
+  for b in bs {
+    out += digits[b / 16].to_string() + digits[b % 16].to_string()
+  }
+  out
+}
+
+// ---- value and composite types ----------------------------------------------
+
+pub enum Val {
+  I32,
+  I64,
+  F64,
+  // Nullable, concrete type index.
+  Ref(Bool, Int),
+  // `(ref null struct)`, the closure environment.
+  AnyStruct,
+}
+
+fn enc_val(v: Val) -> Array[Int] {
+  match v {
+    Val.I32 => [0x7f],
+    Val.I64 => [0x7e],
+    Val.F64 => [0x7c],
+    Val.Ref(n, i) => [if n { 0x63 } else { 0x64 }].concat(sleb(i)),
+    Val.AnyStruct => [0x6b],
+  }
+}
+
+fn val_key(v: Val) -> String {
+  hex(enc_val(v))
+}
+
+fn is_ref(v: Val) -> Bool {
+  match v {
+    Val.Ref(_, _) => true,
+    Val.AnyStruct => true,
+    _ => false,
+  }
+}
+
+pub fn nullable(v: Val) -> Val {
+  match v {
+    Val.Ref(_, i) => Val.Ref(true, i),
+    _ => v,
+  }
+}
+
+fn reference(i: Int) -> Val {
+  Val.Ref(false, i)
+}
+
+pub enum Storage {
+  S8,
+  S16,
+  SVal(Val),
+}
+
+pub struct FieldType {
+  pub storage: Storage,
+  pub mutable: Bool,
+}
+
+pub enum Composite {
+  CStruct(Array[FieldType]),
+  CArray(FieldType),
+  CFunc(Array[Val], Array[Val]),
+}
+
+pub struct SubType {
+  pub is_final: Bool,
+  pub supertype: Option[Int],
+  pub composite: Composite,
+}
+
+fn field(v: Val) -> FieldType {
+  FieldType { storage: Storage.SVal(v), mutable: false }
+}
+
+fn record(fields: Array[Val]) -> Composite {
+  let mut fs: Array[FieldType] = []
+  for v in fields {
+    fs = fs.push(field(v))
+  }
+  Composite.CStruct(fs)
+}
+
+fn subtype(c: Composite) -> SubType {
+  SubType { is_final: true, supertype: None, composite: c }
+}
+
+fn enc_field(f: FieldType) -> Array[Int] {
+  let s = match f.storage {
+    Storage.S8 => [0x78],
+    Storage.S16 => [0x77],
+    Storage.SVal(v) => enc_val(v),
+  }
+  s.push(if f.mutable { 1 } else { 0 })
+}
+
+fn enc_vals(vs: Array[Val]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for v in vs {
+    out = out.concat(enc_val(v))
+  }
+  vector(vs.len(), out)
+}
+
+fn enc_composite(c: Composite) -> Array[Int] {
+  match c {
+    Composite.CStruct(fs) => {
+      let mut out: Array[Int] = []
+      for f in fs {
+        out = out.concat(enc_field(f))
+      }
+      [0x5f].concat(vector(fs.len(), out))
+    },
+    Composite.CArray(f) => [0x5e].concat(enc_field(f)),
+    Composite.CFunc(ps, rs) => [0x60].concat(enc_vals(ps)).concat(enc_vals(rs)),
+  }
+}
+
+fn enc_subtype(s: SubType) -> Array[Int] {
+  let mut out: Array[Int] = []
+  if s.supertype.is_some() || !s.is_final {
+    out = out.push(if s.is_final { 0x4f } else { 0x50 })
+    out = match s.supertype {
+      Some(i) => out.concat([1]).concat(uleb(i)),
+      None => out.push(0),
+    }
+  }
+  out.concat(enc_composite(s.composite))
+}
+
+fn func_type(params: Array[Val], results: Array[Val]) -> Array[Int] {
+  enc_composite(Composite.CFunc(params, results))
+}
+
+// ---- the type table (`types.rs`) --------------------------------------------
+
+pub fn scalar(t: ir.Ty) -> Option[Val] {
+  match t {
+    ir.Ty.Unit => Some(Val.I32),
+    ir.Ty.Bool => Some(Val.I32),
+    ir.Ty.Char => Some(Val.I32),
+    ir.Ty.Int => Some(Val.I64),
+    ir.Ty.F64 => Some(Val.F64),
+    _ => None,
+  }
+}
+
+fn key(t: ir.Ty) -> String {
+  dump.ty(t)
+}
+
+// A deterministic prefix of the module type space. Reserve before
+// descending so a recursive field can refer to its enclosing type.
+pub struct Table {
+  pub indices: Map[String, Int],
+  pub definitions: Array[SubType],
+  pub variants: Map[String, Int],
+  pub closures: Map[String, Int],
+  pub vtables: Map[String, (Int, Array[Int])],
+}
+
+fn index(t: Table, ty: ir.Ty) -> Option[Int] {
+  t.indices.get(key(ty))
+}
+
+fn index_of(t: Table, ty: ir.Ty) -> Int {
+  t.indices.get(key(ty)).unwrap_or(-1)
+}
+
+fn value(t: Table, ty: ir.Ty) -> Option[Val] {
+  match scalar(ty) {
+    Some(v) => Some(v),
+    None => index(t, ty).map(reference),
+  }
+}
+
+fn value_of(t: Table, ty: ir.Ty) -> Val {
+  value(t, ty).unwrap_or(Val.I32)
+}
+
+fn variant_index(t: Table, ty: ir.Ty, k: Int) -> Int {
+  t.variants.get(key(ty) + "#" + k.to_string()).unwrap_or(-1)
+}
+
+fn vtable(t: Table, ty: ir.Ty) -> Int {
+  match t.vtables.get(key(ty)) {
+    Some((vt, _)) => vt,
+    None => -1,
+  }
+}
+
+fn dyn_method(t: Table, ty: ir.Ty, slot: Int) -> Int {
+  match t.vtables.get(key(ty)) {
+    Some((_, sigs)) => sigs[slot],
+    None => -1,
+  }
+}
+
+fn append(t: Table, s: SubType) -> (Table, Int) {
+  let i = t.definitions.len()
+  (Table { definitions: t.definitions.push(s), ..t }, i)
+}
+
+fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Table, Val), Unsupported] {
+  if let Some(x) = value(start, ty) {
+    return Ok((start, x))
+  }
+  if start.indices.len() >= 4096 {
+    return Err(unsupported(span, "WasmGC type expansion"))
+  }
+  let (reserved, i) = append(start, subtype(record([])))
+  let mut t = Table { indices: reserved.indices.insert(key(ty), i), ..reserved }
+  let env = Val.AnyStruct
+  let inner = match ty {
+    ir.Ty.Never => return Err(unsupported(span, "uninhabited or unresolved type")),
+    ir.Ty.Param(_) => return Err(unsupported(span, "uninhabited or unresolved type")),
+    // Array storage is physically mutable so `Concat`, `Update`, `Push`
+    // and `Own` can fill a fresh array; Core never mutates one after
+    // construction.
+    ir.Ty.String => Composite.CArray(FieldType { storage: Storage.S8, mutable: true }),
+    ir.Ty.Array(e) => {
+      let (t2, x) = intern(p, t, e, span)?
+      t = t2
+      Composite.CArray(FieldType { storage: Storage.SVal(nullable(x)), mutable: true })
+    },
+    ir.Ty.Slice(e) => {
+      let (t2, x) = intern(p, t, ir.Ty.Array(e), span)?
+      t = t2
+      record([x, Val.I32, Val.I32])
+    },
+    ir.Ty.StrView => {
+      let (t2, x) = intern(p, t, ir.Ty.String, span)?
+      t = t2
+      record([x, Val.I32, Val.I32])
+    },
+    ir.Ty.Environment(id) => {
+      let mut fs: Array[Val] = []
+      for c in p.functions[id].captures {
+        let (t2, x) = intern(p, t, c, span)?
+        t = t2
+        fs = fs.push(x)
+      }
+      record(fs)
+    },
+    ir.Ty.Function(args, r, _) => {
+      let mut params = [env]
+      for a in args {
+        let (t2, x) = intern(p, t, a, span)?
+        t = t2
+        params = params.push(x)
+      }
+      let (t3, result) = intern(p, t, r, span)?
+      let (t4, sig) = append(t3, subtype(Composite.CFunc(params, [result])))
+      t = Table { closures: t4.closures.insert(key(ty), sig), ..t4 }
+      record([reference(sig), env])
+    },
+    ir.Ty.Dyn(id, _) => {
+      let mut methods: Array[Val] = []
+      let mut sigs: Array[Int] = []
+      for f in p.functions {
+        let mine = match f.declaration {
+          Some((tr, _)) => tr == id,
+          None => false,
+        }
+        if !mine {
+          continue
+        }
+        // Dispatch thunks take a boxed receiver before the ordinary arguments.
+        let mut params = [env]
+        for (k, a) in f.signature.params.iter().enumerate() {
+          if k == 0 {
+            continue
+          }
+          let (t2, x) = intern(p, t, a.ty, a.item.span)?
+          t = t2
+          params = params.push(x)
+        }
+        let (t3, result) = intern(p, t, f.signature.result, f.signature.item.span)?
+        let (t4, sig) = append(t3, subtype(Composite.CFunc(params, [result])))
+        t = t4
+        sigs = sigs.push(sig)
+        methods = methods.push(reference(sig))
+      }
+      let (t5, vt) = append(t, subtype(record(methods)))
+      t = Table { vtables: t5.vtables.insert(key(ty), (vt, sigs)), ..t5 }
+      record([env, reference(vt)])
+    },
+    ir.Ty.Adt(id, args) => {
+      match p.adts[id].shape {
+        ir.Shape.Record(fs) => {
+          let mut vals = [Val.I32]
+          for f in fs {
+            let (t2, x) = intern(p, t, verify.subst(f.ty, args), span)?
+            t = t2
+            vals = vals.push(x)
+          }
+          record(vals)
+        },
+        ir.Shape.Enum(vs) => {
+          let base = SubType { is_final: false, supertype: None, composite: record([Val.I32, Val.I32]) }
+          t = Table { definitions: t.definitions.set(i, base), ..t }
+          for (k, v) in vs.iter().enumerate() {
+            let mut vals = [Val.I32, Val.I32]
+            for f in v.fields {
+              let (t2, x) = intern(p, t, verify.subst(f.ty, args), f.item.span)?
+              t = t2
+              vals = vals.push(x)
+            }
+            let (t3, idx) = append(t, SubType { is_final: true, supertype: Some(i), composite: record(vals) })
+            t = Table { variants: t3.variants.insert(key(ty) + "#" + k.to_string(), idx), ..t3 }
+          }
+          return Ok((t, reference(i)))
+        },
+      }
+    },
+    _ => return Err(unsupported(span, "uninhabited or unresolved type")),
+  }
+  Ok((Table { definitions: t.definitions.set(i, subtype(inner)), ..t }, reference(i)))
+}
+
+pub fn build(p: ir.Program) -> Result[Table, Unsupported] {
+  let mut t = Table { indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
+  for f in p.functions {
+    let sig = f.signature
+    for a in sig.params {
+      let (t2, _) = intern(p, t, a.ty, sig.item.span)?
+      t = t2
+    }
+    let (t3, _) = intern(p, t, sig.result, sig.item.span)?
+    t = t3
+    for b in f.blocks {
+      for d in b.params {
+        let (t2, _) = intern(p, t, d.ty, d.span)?
+        t = t2
+      }
+      for i in b.instructions {
+        let (t2, _) = intern(p, t, i.result.ty, i.result.span)?
+        t = t2
+      }
+    }
+  }
+  Ok(t)
+}
+
+// ---- instructions ------------------------------------------------------------
+
+fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
+
+// The operand count and instructions of an intrinsic that needs no host
+// import or helper; host-backed intrinsics stay outside the port.
+fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
+  let infinity = [0x44].concat(le64(0x7ff0000000000000))
+  let unary = [("f64.neg", 0x9a), ("f64.abs", 0x99), ("f64.sqrt", 0x9f), ("f64.floor", 0x9c), ("f64.ceil", 0x9b), ("f64.trunc", 0x9d), ("int.to_f64", 0xb9), ("char.code", 0xad), ("char.from", 0xa7)]
+  for (n, op) in unary {
+    if n == name {
+      return Some(([0], [op]))
+    }
+  }
+  let binary = [("f64.add", 0xa0), ("f64.sub", 0xa1), ("f64.mul", 0xa2), ("f64.div", 0xa3), ("int.bit_and", 0x83), ("int.bit_or", 0x84), ("int.bit_xor", 0x85), ("int.shl", 0x86), ("int.shr", 0x87)]
+  for (n, op) in binary {
+    if n == name {
+      return Some(([0, 1], [op]))
+    }
+  }
+  if name == "f64.is_nan" {
+    return Some(([0, 0], [0x62]))
+  }
+  if name == "f64.is_finite" {
+    return Some(([0], [0x99].concat(infinity).push(0x63)))
+  }
+  if name == "f64.to_int" {
+    return Some(([0], [0xfc, 0x06]))
+  }
+  None
+}
+fn i64c(n: Int) -> Array[Int] { [0x42].concat(sleb(n)) }
+fn call(f: Int) -> Array[Int] { [0x10].concat(uleb(f)) }
+fn return_call(f: Int) -> Array[Int] { [0x12].concat(uleb(f)) }
+fn call_ref(t: Int) -> Array[Int] { [0x14].concat(uleb(t)) }
+fn lset(i: Int) -> Array[Int] { [0x21].concat(uleb(i)) }
+fn ltee(i: Int) -> Array[Int] { [0x22].concat(uleb(i)) }
+fn raw_get(i: Int) -> Array[Int] { [0x20].concat(uleb(i)) }
+fn gget(i: Int) -> Array[Int] { [0x23].concat(uleb(i)) }
+fn gset(i: Int) -> Array[Int] { [0x24].concat(uleb(i)) }
+fn br(d: Int) -> Array[Int] { [0x0c].concat(uleb(d)) }
+fn br_if(d: Int) -> Array[Int] { [0x0d].concat(uleb(d)) }
+fn gc(op: Int) -> Array[Int] { [0xfb].concat(uleb(op)) }
+fn read(t: Int, k: Int) -> Array[Int] { gc(2).concat(uleb(t)).concat(uleb(k)) }
+fn struct_new(t: Int) -> Array[Int] { gc(0).concat(uleb(t)) }
+fn cast(t: Int) -> Array[Int] { gc(0x16).concat(sleb(t)) }
+fn array_get(t: Int) -> Array[Int] { gc(0x0b).concat(uleb(t)) }
+fn array_get_u(t: Int) -> Array[Int] { gc(0x0d).concat(uleb(t)) }
+fn array_set(t: Int) -> Array[Int] { gc(0x0e).concat(uleb(t)) }
+fn array_new_default(t: Int) -> Array[Int] { gc(0x07).concat(uleb(t)) }
+fn array_copy(t: Int) -> Array[Int] { gc(0x11).concat(uleb(t)).concat(uleb(t)) }
+fn ref_func(f: Int) -> Array[Int] { [0xd2].concat(uleb(f)) }
+
+const BLOCK: Array[Int] = [0x02, 0x40]
+const LOOP: Array[Int] = [0x03, 0x40]
+const IF: Array[Int] = [0x04, 0x40]
+const IF_I32: Array[Int] = [0x04, 0x7f]
+const ELSE: Array[Int] = [0x05]
+const END: Array[Int] = [0x0b]
+const UNREACHABLE: Array[Int] = [0x00]
+const RETURN: Array[Int] = [0x0f]
+const DROP: Array[Int] = [0x1a]
+const THROW0: Array[Int] = [0x08, 0x00]
+const AS_NON_NULL: Array[Int] = [0xd4]
+const ARRAY_LEN: Array[Int] = [0xfb, 0x0f]
+const I32_EQZ: Array[Int] = [0x45]
+const I32_EQ: Array[Int] = [0x46]
+const I32_NE: Array[Int] = [0x47]
+const I32_LT_U: Array[Int] = [0x49]
+const I32_GT_U: Array[Int] = [0x4b]
+const I32_GE_U: Array[Int] = [0x4f]
+const I32_ADD: Array[Int] = [0x6a]
+const I32_SUB: Array[Int] = [0x6b]
+const I32_AND: Array[Int] = [0x71]
+const I32_OR: Array[Int] = [0x72]
+const I64_EQZ: Array[Int] = [0x50]
+const I64_EQ: Array[Int] = [0x51]
+const I64_NE: Array[Int] = [0x52]
+const I64_LT_S: Array[Int] = [0x53]
+const I64_GT_S: Array[Int] = [0x55]
+const I64_GT_U: Array[Int] = [0x56]
+const I64_GE_U: Array[Int] = [0x5a]
+const I64_ADD: Array[Int] = [0x7c]
+const I64_SUB: Array[Int] = [0x7d]
+const I64_MUL: Array[Int] = [0x7e]
+const I64_DIV_S: Array[Int] = [0x7f]
+const I64_REM_S: Array[Int] = [0x81]
+const I32_WRAP: Array[Int] = [0xa7]
+const I64_EXTEND_U: Array[Int] = [0xad]
+const I64_REINTERPRET: Array[Int] = [0xbd]
+
+fn flat(ops: Array[Array[Int]]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for o in ops {
+    out = out.concat(o)
+  }
+  out
+}
+
+// ---- module-wide state (`Extra`) ---------------------------------------------
+
+pub struct Helper {
+  pub sig: Int,
+  pub locals: Array[(Int, Val)],
+  pub code: Array[Int],
+}
+
+pub struct Extra {
+  pub captures: Bool,
+  // Type entries after the recursive group, and how many.
+  pub types: Array[Int],
+  pub type_count: Int,
+  pub next: Int,
+  pub fn_base: Int,
+  pub first: Int,
+  pub helpers: Array[Helper],
+  pub declared: Array[Int],
+  pub sites: Array[String],
+  pub data: Array[Array[Int]],
+  pub depths: Map[String, Int],
+  pub named: Map[String, Int],
+  pub printers: Map[String, Int],
+}
+
+fn add_type(x: Extra, entry: Array[Int]) -> (Extra, Int) {
+  let id = x.next
+  (Extra { types: x.types.concat(entry), type_count: x.type_count + 1, next: x.next + 1, ..x }, id)
+}
+
+fn add_helper(x: Extra, sig: Int, locals: Array[(Int, Val)], code: Array[Int]) -> (Extra, Int) {
+  let id = x.first + x.helpers.len()
+  (Extra { helpers: x.helpers.push(Helper { sig, locals, code }), ..x }, id)
+}
+
+// ---- function bodies (`Body`) ------------------------------------------------
+
+struct Body {
+  p: ir.Program,
+  f: ir.Function,
+  t: Table,
+  x: Extra,
+  locals: Map[Int, (Int, ir.Ty)],
+  pc: Int,
+  refs: Array[Bool],
+  handler: Bool,
+  out: Array[Int],
+}
+
+// Append instructions. SSA dominance guarantees initialization despite the
+// dispatch loop, so every read of a reference local is non-null.
+fn put(b: Body, ops: Array[Array[Int]]) -> Body {
+  Body { out: b.out.concat(flat(ops)), ..b }
+}
+
+fn lget(b: Body, i: Int) -> Body {
+  let code = b.out.concat(raw_get(i))
+  if i < b.refs.len() && b.refs[i] {
+    Body { out: code.concat(AS_NON_NULL), ..b }
+  } else {
+    Body { out: code, ..b }
+  }
+}
+
+fn slot(b: Body, x: Int) -> Int {
+  match b.locals.get(x) {
+    Some((s, _)) => s,
+    None => 0,
+  }
+}
+
+fn local_ty(b: Body, x: Int) -> ir.Ty {
+  match b.locals.get(x) {
+    Some((_, t)) => t,
+    None => ir.Ty.Unit,
+  }
+}
+
+fn get(b: Body, x: Int) -> Body {
+  lget(b, slot(b, x))
+}
+
+fn idx(b: Body, x: Int) -> Int {
+  index_of(b.t, local_ty(b, x))
+}
+
+fn site(b: Body, span: ir.Span, code: String, msg: String) -> Body {
+  let id = b.x.sites.len()
+  let entry = "[" + json(core_js.display_name(b.f.signature.item.name)) + "," + ir.index_text(span.file) + "," + ir.index_text(span.start) + "," + ir.index_text(span.end) + "," + json(code) + "," + json(msg) + "]"
+  let x = Extra { sites: b.x.sites.push(entry), ..b.x }
+  put(Body { x, ..b }, [i32c(id)])
+}
+
+fn trap(b: Body, span: ir.Span, code: String, msg: String) -> Body {
+  put(site(b, span, code, msg), [i64c(0), i64c(0), i64c(0), call(TRAP), THROW0])
+}
+
+fn guard(b: Body, span: ir.Span) -> Body {
+  put(trap(put(b, [IF]), span, "SHK-R001", "integer overflow"), [END])
+}
+
+fn push_wide(b: Body, x: Int) -> Body {
+  let got = get(b, x)
+  match local_ty(b, x) {
+    ir.Ty.Int => got,
+    _ => put(got, [I64_EXTEND_U]),
+  }
+}
+
+fn edge(start: Body, e: ir.Edge, depth: Int) -> Body {
+  let mut b = start
+  // Keep every source on the operand stack until the last read.
+  for x in e.args {
+    b = get(b, x)
+  }
+  let params = b.f.blocks[e.target].params
+  let mut k = params.len()
+  while k > 0 {
+    k -= 1
+    b = put(b, [lset(slot(b, params[k].id))])
+  }
+  let extra = if b.handler { 2 } else { 0 }
+  put(b, [i32c(e.target), lset(b.pc), br(depth + extra)])
+}
+
+fn has_depth(t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Adt(_, _) => true,
+    ir.Ty.Array(_) => true,
+    ir.Ty.Slice(_) => true,
+    _ => false,
+  }
+}
+
+fn in_prelude(b: Body) -> Bool {
+  match b.p.modules.get(b.f.signature.module_id) {
+    Some(m) => m.name == PRELUDE,
+    None => false,
+  }
+}
+
+fn check_depth(b: Body, span: ir.Span) -> Body {
+  put(trap(put(b, [i32c(VALUE_DEPTH_LIMIT), I32_GT_U, IF]), span, "SHK-R005", "value depth limit exceeded"), [END])
+}
+
+// Recursive ADTs cache depth. Scanning an array stops at those cached fields.
+fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
+  if let Some(i) = start.x.depths.get(key(t)) {
+    return (start, i)
+  }
+  let (x1, sig) = add_type(start.x, func_type([value_of(start.t, t)], [Val.I32]))
+  let mut b = Body { x: x1, ..start }
+  let i = index_of(b.t, t)
+  let mut ops = raw_get(0)
+  match t {
+    ir.Ty.Adt(id, _) => {
+      let k = match b.p.adts[id].shape {
+        ir.Shape.Enum(_) => 1,
+        ir.Shape.Record(_) => 0,
+      }
+      ops = ops.concat(read(i, k))
+    },
+    ir.Ty.Slice(e) => {
+      ops = ops.concat(read(i, 0))
+      let (b2, inner) = depth_fn(b, ir.Ty.Array(e))
+      b = b2
+      ops = ops.concat(call(inner))
+    },
+    ir.Ty.Array(e) => {
+      ops = ops.concat(flat([DROP, i32c(1), lset(1)]))
+      if has_depth(e) {
+        ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i), AS_NON_NULL]))
+        let (b2, inner) = depth_fn(b, e)
+        b = b2
+        ops = ops.concat(flat([call(inner), i32c(1), I32_ADD, ltee(3), raw_get(1), I32_GT_U, IF, raw_get(3), lset(1), END, raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END]))
+      }
+      ops = ops.concat(raw_get(1))
+    },
+    _ => {},
+  }
+  let (x2, id) = add_helper(b.x, sig, [(3, Val.I32)], ops.concat(END))
+  (Body { x: Extra { depths: x2.depths.insert(key(t), id), ..x2 }, ..b }, id)
+}
+
+// How a record counts its depth: one above its deepest field (-1), the
+// depth of field k (k), or 1 (-2).
+fn nest(b: Body, ty: ir.Ty) -> Int {
+  let id = match ty {
+    ir.Ty.Adt(id, _) => id,
+    _ => return -1,
+  }
+  let a = b.p.adts[id]
+  let fields = match a.shape {
+    ir.Shape.Record(fs) => fs,
+    ir.Shape.Enum(_) => return -1,
+  }
+  let find = fn(n: String) {
+    let mut at = -1
+    for (k, f) in fields.iter().enumerate() {
+      if at < 0 && f.item.name == n {
+        at = k
+      }
+    }
+    at
+  }
+  let prefix = PRELUDE + "::Wg"
+  if !a.item.name.starts_with(prefix) {
+    return -1
+  }
+  let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
+  if rest == "Map" {
+    find("values")
+  } else if rest == "Deque" || rest == "Heap" {
+    find("items")
+  } else if rest == "Set" {
+    -2
+  } else {
+    -1
+  }
+}
+
+fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> Body {
+  let max = start.pc + 7
+  let mut b = put(start, [i32c(0), lset(max)])
+  for (i, x) in xs.iter().enumerate() {
+    let ty = local_ty(b, x)
+    if has_depth(ty) && mode == -1 || mode == i {
+      let (b2, depth) = depth_fn(b, ty)
+      b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
+      b = lget(b, max)
+      b = put(b, [I32_GT_U, IF])
+      b = lget(b, b.pc + 6)
+      b = put(b, [lset(max), END])
+    }
+  }
+  if mode == -1 {
+    b = lget(b, max)
+    b = put(b, [i32c(1), I32_ADD, lset(max)])
+  } else if mode == -2 {
+    b = put(b, [i32c(1), lset(max)])
+  }
+  if !in_prelude(b) {
+    b = check_depth(lget(b, max), span)
+  }
+  b = lget(b, max)
+  for x in xs {
+    b = get(b, x)
+  }
+  put(b, [struct_new(t)])
+}
+
+// Adapters use the exact recursive-group signature `call_ref` requires.
+// They never push a Shiki frame. A lifted function item forwards directly.
+fn adapter(b: Body, id: Int, boxed: Int, sig: Int, method: Bool) -> Body {
+  let f = b.p.functions[id]
+  let mut code: Array[Int] = []
+  let mut target = id
+  match core_js.item_target(f) {
+    Some(item) => {
+      target = item
+    },
+    None => {
+      code = flat([raw_get(0), cast(boxed)])
+      if method {
+        code = code.concat(read(boxed, 0))
+      }
+    },
+  }
+  for i in 1..<f.signature.params.len() {
+    code = code.concat(raw_get(i))
+  }
+  code = code.concat(return_call(b.x.fn_base + target)).concat(END)
+  let (x, helper) = add_helper(b.x, sig, [], code)
+  put(Body { x: Extra { declared: x.declared.push(helper), ..x }, ..b }, [ref_func(helper)])
+}
+
+fn compare_op(c: String, float: Bool) -> Array[Int] {
+  let base = if float { 0x61 } else { 0x51 }
+  if c == "eq" {
+    [base]
+  } else if c == "ne" {
+    [base + 1]
+  } else if c == "lt" {
+    [if float { 0x63 } else { 0x53 }]
+  } else if c == "le" {
+    [if float { 0x65 } else { 0x57 }]
+  } else if c == "gt" {
+    [if float { 0x64 } else { 0x55 }]
+  } else {
+    [if float { 0x66 } else { 0x59 }]
+  }
+}
+
+fn console_kind(name: String) -> Option[Int] {
+  if name == "Console.print" {
+    Some(0)
+  } else if name == "Console.println" {
+    Some(1)
+  } else if name == "Console.eprintln" {
+    Some(2)
+  } else {
+    None
+  }
+}
+
+// Shared UTF-8 helpers from emit/intrinsic.rs. The capture buffer is
+// filled by the ordinary printer and read through host.take (import 3).
+fn string_helper(b: Body, name: String) -> (Body, Int) {
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let t = index_of(b.t, ir.Ty.String)
+  let st = value_of(b.t, ir.Ty.String)
+  let (sig, locals, code) = if name == "take" {
+    let ops = flat([i32c(-1), call(3), ltee(1), array_new_default(t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), call(3), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
+    (func_type([], [st]), [(1, nullable(st)), (2, Val.I32)], ops)
+  } else if name == "str.bytes" {
+    let len = flat([raw_get(2), raw_get(1), I64_SUB, I32_WRAP])
+    let ops = flat([len, array_new_default(t), ltee(3), i32c(0), raw_get(0), raw_get(1), I32_WRAP, len, array_copy(t), raw_get(3), AS_NON_NULL, END])
+    (func_type([st, Val.I64, Val.I64], [st]), [(1, nullable(st))], ops)
+  } else {
+    let unequal = flat([I32_NE, IF, i32c(0), RETURN, END])
+    let ops = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), raw_get(3), raw_get(4), unequal, BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), raw_get(4), I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get_u(t), raw_get(1), raw_get(2), array_get_u(t), unequal, raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, i32c(1), END])
+    (func_type([st, st], [Val.I32]), [(5, Val.I32)], ops)
+  }
+  let (x, ty) = add_type(b.x, sig)
+  let (next, id) = add_helper(x, ty, locals, code)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
+}
+
+fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
+  let span = d.span
+  let ty = d.ty
+  let mut b = start
+  match o {
+    ir.Op.Literal(l) => {
+      b = put(b, [match l {
+        ir.Literal.Unit => i32c(0),
+        ir.Literal.Bool(x) => i32c(if x { 1 } else { 0 }),
+        ir.Literal.Int(n) => i64c(n),
+        ir.Literal.F64(bits) => [0x44].concat(le64(bits)),
+        ir.Literal.Char(c) => i32c(c),
+      }])
+    },
+    ir.Op.Not(x) => {
+      b = put(get(b, x), [I32_EQZ])
+    },
+    ir.Op.Compare(c, x, y) => {
+      match local_ty(b, x) {
+        ir.Ty.F64 => {
+          b = put(get(get(b, x), y), [compare_op(c, true)])
+        },
+        _ => {
+          b = put(push_wide(push_wide(b, x), y), [compare_op(c, false)])
+        },
+      }
+    },
+    ir.Op.CheckedNeg(x) => {
+      b = guard(put(get(b, x), [i64c(MIN), I64_EQ]), span)
+      b = put(get(put(b, [i64c(0)]), x), [I64_SUB])
+    },
+    ir.Op.CheckedAdd(x, y) => {
+      b = checked_add_sub(b, x, y, true, span)
+    },
+    ir.Op.CheckedSub(x, y) => {
+      b = checked_add_sub(b, x, y, false, span)
+    },
+    ir.Op.CheckedMul(x, y) => {
+      // Avoid a trapping division in the inverse check, even when the
+      // wrapped product is MIN and the divisor is -1.
+      b = put(get(b, y), [i64c(-1), I64_EQ, IF_I32])
+      b = put(get(b, x), [i64c(MIN), I64_EQ, ELSE])
+      b = put(get(b, y), [I64_EQZ, IF_I32, i32c(0), ELSE])
+      b = put(get(get(b, x), y), [I64_MUL])
+      b = put(get(b, y), [I64_DIV_S])
+      b = put(get(b, x), [I64_NE, END, END])
+      b = guard(b, span)
+      b = put(get(get(b, x), y), [I64_MUL])
+    },
+    ir.Op.CheckedDiv(x, y) => {
+      b = checked_div_rem(b, x, y, true, span)
+    },
+    ir.Op.CheckedRem(x, y) => {
+      b = checked_div_rem(b, x, y, false, span)
+    },
+    ir.Op.Record(fs) => {
+      let sorted = fs.sort_by_key(fn(e: (Int, Int)) { e.0 })
+      let mut xs: Array[Int] = []
+      for (_, x) in sorted {
+        xs = xs.push(x)
+      }
+      b = aggregate(b, xs, span, index_of(b.t, ty), nest(b, ty))
+    },
+    ir.Op.Variant(v, xs) => {
+      b = aggregate(put(b, [i32c(v)]), xs, span, variant_index(b.t, ty, v), -1)
+    },
+    ir.Op.Field(x, k) => {
+      b = put(get(b, x), [read(idx(b, x), k + 1)])
+    },
+    ir.Op.IsVariant(x, k) => {
+      b = put(get(b, x), [read(idx(b, x), 0), i32c(k), I32_EQ])
+    },
+    ir.Op.Environment(_, xs) => {
+      if !xs.is_empty() {
+        // Per-entry Core environment and capture budgets. Empty
+        // environments are free.
+        b = Body { x: Extra { captures: true, ..b.x }, ..b }
+        let n = xs.len()
+        b = put(b, [gget(0), I32_EQZ, gget(1), i32c(n), I32_LT_U, I32_OR, IF])
+        b = trap(b, span, "SHK-R005", "closure environment limit exceeded")
+        b = put(b, [END, gget(0), i32c(1), I32_SUB, gset(0), gget(1), i32c(n), I32_SUB, gset(1)])
+      }
+      for x in xs {
+        b = get(b, x)
+      }
+      b = put(b, [struct_new(index_of(b.t, ty))])
+    },
+    ir.Op.Capture(x, k) => {
+      b = put(get(b, x), [read(idx(b, x), k)])
+    },
+    ir.Op.Closure(id, env) => {
+      let sig = b.t.closures.get(key(ty)).unwrap_or(-1)
+      b = adapter(b, id, idx(b, env), sig, false)
+      b = put(get(b, env), [struct_new(index_of(b.t, ty))])
+    },
+    ir.Op.MakeDyn(x, methods) => {
+      let (x1, boxed) = add_type(b.x, enc_composite(record([value_of(b.t, local_ty(b, x))])))
+      b = put(get(Body { x: x1, ..b }, x), [struct_new(boxed)])
+      for (k, id) in methods.iter().enumerate() {
+        b = adapter(b, id, boxed, dyn_method(b.t, ty, k), true)
+      }
+      b = put(b, [struct_new(vtable(b.t, ty)), struct_new(index_of(b.t, ty))])
+    },
+    ir.Op.Call(target, args, _) => {
+      b = put(site(b, span, "", ""), [call(FRAME), DROP])
+      match target {
+        ir.Callee.Direct(id) => {
+          for a in args {
+            b = get(b, a)
+          }
+          b = put(b, [call(b.x.fn_base + id)])
+        },
+        ir.Callee.Closure(x) => {
+          let t = idx(b, x)
+          b = put(get(b, x), [read(t, 1)])
+          for a in args {
+            b = get(b, a)
+          }
+          let sig = b.t.closures.get(key(local_ty(b, x))).unwrap_or(-1)
+          b = put(get(b, x), [read(t, 0), call_ref(sig)])
+        },
+        ir.Callee.Dyn(x, method) => {
+          let k = match b.p.functions[method].declaration {
+            Some((_, s)) => s,
+            None => 0,
+          }
+          let t = idx(b, x)
+          let rty = local_ty(b, x)
+          b = put(get(b, x), [read(t, 0)])
+          for a in args {
+            b = get(b, a)
+          }
+          b = put(get(b, x), [read(t, 1), read(vtable(b.t, rty), k), call_ref(dyn_method(b.t, rty, k))])
+        },
+      }
+      b = put(b, [i32c(-1), call(FRAME), DROP])
+    },
+    ir.Op.Perform(id, args) => {
+      if args.len() != 1 {
+        return Err(unsupported(span, "effect"))
+      }
+      let kind = match console_kind(b.p.operations[id].item.name) {
+        Some(k) => k,
+        None => return Err(unsupported(span, "effect")),
+      }
+      let (b2, show) = printer(b, local_ty(b, args[0]), span)?
+      b = put(get(b2, args[0]), [i32c(0), call(show), i32c(kind), i32c(5), i64c(0), call(PRINT), i32c(0)])
+    },
+    ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
+    ir.Op.Intrinsic(name, xs) => {
+      if name == "trap.text" || name == "value.text" {
+        let capture = put(b, [i32c(0), i32c(9), i64c(0), call(PRINT)])
+        let (next, show) = printer(capture, local_ty(b, xs[0]), span)?
+        let printed = put(get(next, xs[0]), [i32c(0), call(show)])
+        if name == "trap.text" {
+          return Ok(put(printed, [i32c(0), i32c(11), i64c(0), call(PRINT), i32c(0)]))
+        }
+        let (ready, take) = string_helper(printed, "take")
+        return Ok(put(ready, [call(take)]))
+      }
+      if name == "str.byte" {
+        return Ok(put(get(get(b, xs[0]), xs[1]), [I32_WRAP, array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U]))
+      }
+      if name == "str.bytes" || name == "value.eq" && local_ty(b, xs[0]) == ir.Ty.String {
+        let (ready, helper) = string_helper(b, name)
+        b = ready
+        for x in xs { b = get(b, x) }
+        return Ok(put(b, [call(helper)]))
+      }
+      b = match plain_intrinsic(name) {
+        Some((operands, code)) => {
+          let mut c = b
+          for k in operands {
+            c = get(c, xs[k])
+          }
+          put(c, [code])
+        },
+        None => return Err(unsupported(span, "intrinsic " + name)),
+      }
+    },
+    _ => {
+      b = sequence(b, o, d)
+    },
+  }
+  Ok(b)
+}
+
+fn checked_add_sub(start: Body, x: Int, y: Int, add: Bool, span: ir.Span) -> Body {
+  // Signed overflow iff the result crossed x in the wrong direction.
+  let calc = if add { I64_ADD } else { I64_SUB }
+  let mut b = put(get(get(start, x), y), [calc])
+  b = put(get(b, x), [if add { I64_LT_S } else { I64_GT_S }])
+  b = put(get(b, y), [i64c(0), I64_LT_S, I32_NE])
+  b = guard(b, span)
+  put(get(get(b, x), y), [calc])
+}
+
+fn checked_div_rem(start: Body, x: Int, y: Int, div: Bool, span: ir.Span) -> Body {
+  let mut b = put(get(start, y), [I64_EQZ, IF])
+  b = trap(b, span, "SHK-R002", "division by zero")
+  b = put(get(put(b, [END]), x), [i64c(MIN), I64_EQ])
+  b = put(get(b, y), [i64c(-1), I64_EQ, I32_AND])
+  b = guard(b, span)
+  put(get(get(b, x), y), [if div { I64_DIV_S } else { I64_REM_S }])
+}
+
+// ---- sequences (`emit/sequence.rs`) ------------------------------------------
+
+fn is_view(b: Body, x: Int) -> Bool {
+  match local_ty(b, x) {
+    ir.Ty.Slice(_) => true,
+    ir.Ty.StrView => true,
+    _ => false,
+  }
+}
+
+fn is_text(b: Body, x: Int) -> Bool {
+  match local_ty(b, x) {
+    ir.Ty.String => true,
+    ir.Ty.StrView => true,
+    _ => false,
+  }
+}
+
+fn data_of(b: Body, x: Int) -> Body {
+  let got = get(b, x)
+  if is_view(b, x) { put(got, [read(idx(b, x), 0)]) } else { got }
+}
+
+fn start_of(b: Body, x: Int) -> Body {
+  if is_view(b, x) { put(get(b, x), [read(idx(b, x), 1)]) } else { put(b, [i32c(0)]) }
+}
+
+fn len_of(b: Body, x: Int) -> Body {
+  let got = get(b, x)
+  if is_view(b, x) { put(got, [read(idx(b, x), 2)]) } else { put(got, [ARRAY_LEN]) }
+}
+
+// Walk the byte span once. Both boundaries default to the end, so even the
+// empty view at char_len is represented without reading past the end.
+fn measure(start: Body, x: Int, range: Option[(Int, Int)]) -> Body {
+  let len = start.pc + 2
+  let lo = start.pc + 3
+  let hi = start.pc + 4
+  let pos = start.pc + 5
+  let end = start.pc + 6
+  let mut b = len_of(start, x)
+  if !is_text(b, x) {
+    b = put(b, [lset(len)])
+    if let Some((a, c)) = range {
+      for (v, dst) in [(a, lo), (c, hi)] {
+        b = start_of(b, x)
+        b = put(get(b, v), [I32_WRAP, I32_ADD, lset(dst)])
+      }
+    }
+    return b
+  }
+  b = start_of(b, x)
+  b = put(b, [ltee(pos), I32_ADD, ltee(end), ltee(lo), lset(hi), i32c(0), lset(len), BLOCK, LOOP])
+  b = lget(lget(b, pos), end)
+  b = put(b, [I32_GE_U, br_if(1)])
+  b = data_of(b, x)
+  b = lget(b, pos)
+  b = put(b, [array_get_u(index_of(b.t, ir.Ty.String)), i32c(192), I32_AND, i32c(128), I32_NE, IF])
+  if let Some((a, c)) = range {
+    for (v, dst) in [(a, lo), (c, hi)] {
+      b = lget(b, len)
+      b = put(get(put(b, [I64_EXTEND_U]), v), [I64_EQ, IF])
+      b = lget(b, pos)
+      b = put(b, [lset(dst), END])
+    }
+  }
+  b = lget(b, len)
+  b = put(b, [i32c(1), I32_ADD, lset(len), END])
+  b = lget(b, pos)
+  put(b, [i32c(1), I32_ADD, lset(pos), br(0), END, END])
+}
+
+fn bounds(start: Body, x: Int, a: Int, upper: Option[Int], span: ir.Span) -> Body {
+  let range = match upper {
+    Some(c) => Some((a, c)),
+    None => None,
+  }
+  let mut b = measure(start, x, range)
+  let len = b.pc + 2
+  let msg = match upper {
+    Some(c) => {
+      b = put(get(get(b, a), c), [I64_GT_U])
+      b = put(lget(get(b, c), len), [I64_EXTEND_U, I64_GT_U, I32_OR])
+      "view"
+    },
+    None => {
+      b = put(lget(get(b, a), len), [I64_EXTEND_U, I64_GE_U])
+      "index"
+    },
+  }
+  b = site(put(b, [IF]), span, "SHK-R007", msg)
+  b = get(b, a)
+  b = match upper {
+    Some(c) => get(b, c),
+    None => put(b, [i64c(0)]),
+  }
+  b = lget(b, len)
+  put(b, [I64_EXTEND_U, call(TRAP), THROW0, END])
+}
+
+fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
+  let dst = slot(start, d.id)
+  let span = d.span
+  let mut b = start
+  match o {
+    ir.Op.Text(s) => {
+      let segment = b.x.data.len()
+      let raw = bytes(s)
+      b = Body { x: Extra { data: b.x.data.push(raw), ..b.x }, ..b }
+      b = put(b, [i32c(0), i32c(raw.len()), gc(0x09), uleb(index_of(b.t, d.ty)), uleb(segment)])
+    },
+    ir.Op.Array(xs) => {
+      let t = index_of(b.t, d.ty)
+      if xs.len() <= 256 {
+        for x in xs {
+          b = get(b, x)
+        }
+        b = put(b, [gc(0x08), uleb(t), uleb(xs.len())])
+      } else {
+        b = put(b, [i32c(xs.len()), array_new_default(t), lset(dst)])
+        for (i, x) in xs.iter().enumerate() {
+          b = lget(b, dst)
+          b = put(get(put(b, [i32c(i)]), x), [array_set(t)])
+        }
+        b = lget(b, dst)
+      }
+    },
+    ir.Op.Length(x) => {
+      b = measure(b, x, None)
+      b = put(lget(b, b.pc + 2), [I64_EXTEND_U])
+    },
+    ir.Op.ByteLength(x) => {
+      b = put(len_of(b, x), [I64_EXTEND_U])
+    },
+    ir.Op.Index(x, i) => {
+      b = bounds(b, x, i, None, span)
+      b = start_of(data_of(b, x), x)
+      let t = index_of(b.t, ir.Ty.Array(d.ty))
+      b = put(get(b, i), [I32_WRAP, I32_ADD, array_get(t)])
+      if index(b.t, d.ty).is_some() {
+        b = put(b, [AS_NON_NULL])
+      }
+    },
+    ir.Op.View(source, lo, hi) => {
+      let t = index_of(b.t, d.ty)
+      b = data_of(bounds(b, source, lo, Some(hi), span), source)
+      b = lget(lget(lget(b, b.pc + 3), b.pc + 4), b.pc + 3)
+      b = put(b, [I32_SUB, struct_new(t)])
+    },
+    ir.Op.Update(x, i, v) => {
+      b = copy_op(bounds(b, x, i, None, span), o, x, dst, d)
+    },
+    ir.Op.Push(x, _) => {
+      b = copy_op(b, o, x, dst, d)
+    },
+    ir.Op.Concat(x, _) => {
+      b = copy_op(b, o, x, dst, d)
+    },
+    ir.Op.Own(x) => {
+      b = copy_op(b, o, x, dst, d)
+    },
+    _ => {},
+  }
+  let checked = match o {
+    ir.Op.Index(_, _) => false,
+    _ => match d.ty {
+      ir.Ty.Array(e) => has_depth(e) && !in_prelude(b),
+      _ => false,
+    },
+  }
+  if checked {
+    let (b2, depth) = depth_fn(b, d.ty)
+    b = lget(put(b2, [lset(dst)]), dst)
+    b = check_depth(put(b, [call(depth)]), span)
+    b = lget(b, dst)
+  }
+  b
+}
+
+fn copy_op(start: Body, o: ir.Op, x: Int, dst: Int, d: ir.Definition) -> Body {
+  let t = index_of(start.t, d.ty)
+  let mut b = len_of(start, x)
+  match o {
+    ir.Op.Push(_, _) => {
+      b = put(b, [i32c(1), I32_ADD])
+    },
+    ir.Op.Concat(_, y) => {
+      b = put(len_of(b, y), [I32_ADD])
+    },
+    _ => {},
+  }
+  b = put(b, [array_new_default(t), ltee(dst), i32c(0)])
+  b = len_of(start_of(data_of(b, x), x), x)
+  b = lget(put(b, [array_copy(t)]), dst)
+  match o {
+    ir.Op.Update(_, i, v) => {
+      b = put(get(put(get(b, i), [I32_WRAP]), v), [array_set(t)])
+      b = lget(b, dst)
+    },
+    ir.Op.Push(_, v) => {
+      b = put(get(len_of(b, x), v), [array_set(t)])
+      b = lget(b, dst)
+    },
+    ir.Op.Concat(_, y) => {
+      b = len_of(put(data_of(len_of(b, x), y), [i32c(0)]), y)
+      b = lget(put(b, [array_copy(t)]), dst)
+    },
+    _ => {},
+  }
+  b
+}
+
+// ---- printers (`emit/show.rs`) -----------------------------------------------
+
+fn text(s: String) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for byte in bytes(s) {
+    out = out.concat(flat([i32c(0), i32c(3), i64c(byte), call(PRINT)]))
+  }
+  out
+}
+
+fn last_segment(name: String, sep: String) -> String {
+  let parts = name.split(sep)
+  parts[parts.len() - 1]
+}
+
+pub fn variant_name(tag: String) -> String {
+  let local = last_segment(tag, "::")
+  let parts = local.split("@")
+  if parts.len() > 1 && !local.starts_with("@") {
+    local.substring(parts[0].len() + 1, local.len()).unwrap_or(local)
+  } else {
+    local
+  }
+}
+
+fn collection(b: Body, a: Int) -> Bool {
+  let n = b.p.adts[a].item.name
+  n.starts_with(QUANTITY) || n.starts_with(PRELUDE + "::Wg")
+}
+
+// One printer per reachable type. Reserve its index before descending
+// into fields so recursive values call the same printer.
+fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsupported] {
+  if let Some(i) = start.x.printers.get(key(t)) {
+    return Ok((start, i))
+  }
+  let (x1, sig) = add_type(start.x, func_type([value_of(start.t, t), Val.I32], []))
+  let slot_at = x1.helpers.len()
+  let (x2, id) = add_helper(x1, sig, [(2, Val.I32)], [])
+  let mut b = Body { x: Extra { printers: x2.printers.insert(key(t), id), ..x2 }, ..start }
+  let base = index_of(b.t, t)
+  let mut o: Array[Int] = []
+  match t {
+    ir.Ty.Int => {
+      o = flat([i32c(0), i32c(0), raw_get(0), call(PRINT)])
+    },
+    ir.Ty.Bool => {
+      o = flat([i32c(0), i32c(1), raw_get(0), I64_EXTEND_U, call(PRINT)])
+    },
+    ir.Ty.Unit => {
+      o = flat([i32c(0), i32c(2), raw_get(0), I64_EXTEND_U, call(PRINT)])
+    },
+    // ADR 0288: the host formats both, quoting a nested char.
+    ir.Ty.F64 => {
+      o = flat([i32c(0), i32c(7), raw_get(0), I64_REINTERPRET, call(PRINT)])
+    },
+    ir.Ty.Char => {
+      o = flat([raw_get(1), i32c(8), raw_get(0), I64_EXTEND_U, call(PRINT)])
+    },
+    ir.Ty.Function(_, _, _) => {
+      o = text("<function>")
+    },
+    ir.Ty.Adt(a, args) => {
+      if collection(b, a) {
+        return Err(unsupported(span, "Console value"))
+      }
+      let adt = b.p.adts[a]
+      match adt.shape {
+        ir.Shape.Record(fs) => {
+          let short = last_segment(last_segment(adt.item.name, "::"), "@")
+          let tuple = adt.item.name == "@tuple"
+          let positional = tuple || fs.len() > 0 && (fs[0].item.name == "0" || fs[0].item.name == "@inner")
+          if !tuple {
+            o = o.concat(text(short))
+          }
+          o = o.concat(text(if positional { "(" } else if fs.is_empty() { " {" } else { " { " }))
+          let mut order: Array[(Int, ir.Field)] = []
+          for (k, f) in fs.iter().enumerate() {
+            order = order.push((k, f))
+          }
+          if !positional {
+            order = order.sort_by_key(fn(e: (Int, ir.Field)) { e.1.item.name })
+          }
+          for (i, (k, f)) in order.iter().enumerate() {
+            if i > 0 {
+              o = o.concat(text(", "))
+            }
+            if !positional {
+              o = o.concat(text(f.item.name)).concat(text(": "))
+            }
+            let (b2, show) = printer(b, verify.subst(f.ty, args), span)?
+            b = b2
+            o = o.concat(flat([raw_get(0), read(base, k + 1), i32c(1), call(show)]))
+          }
+          o = o.concat(text(if positional { ")" } else if fs.is_empty() { "}" } else { " }" }))
+        },
+        ir.Shape.Enum(vs) => {
+          for (k, v) in vs.iter().enumerate() {
+            let variant = variant_index(b.t, t, k)
+            o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF]))
+            let hidden = v.fields.len() == 1 && match v.fields[0].ty {
+              ir.Ty.Adt(id, _) => last_segment(b.p.adts[id].item.name, "::").contains("@") && !b.p.adts[id].item.name.starts_with(QUANTITY),
+              _ => false,
+            }
+            if !hidden {
+              o = o.concat(text(variant_name(v.item.name)))
+              if !v.fields.is_empty() {
+                o = o.concat(text("("))
+              }
+            }
+            for (j, f) in v.fields.iter().enumerate() {
+              if j > 0 {
+                o = o.concat(text(", "))
+              }
+              let (b2, show) = printer(b, verify.subst(f.ty, args), span)?
+              b = b2
+              o = o.concat(flat([raw_get(0), cast(variant), read(variant, j + 2), i32c(1), call(show)]))
+            }
+            if !hidden && !v.fields.is_empty() {
+              o = o.concat(text(")"))
+            }
+            o = o.concat(END)
+          }
+        },
+      }
+    },
+    _ => {
+      let element = match t {
+        ir.Ty.Array(e) => Some(e),
+        ir.Ty.Slice(e) => Some(e),
+        _ => None,
+      }
+      let known = match t {
+        ir.Ty.String => true,
+        ir.Ty.StrView => true,
+        _ => element.is_some(),
+      }
+      if !known {
+        return Err(unsupported(span, "Console value"))
+      }
+      let view = match t {
+        ir.Ty.Slice(_) => true,
+        ir.Ty.StrView => true,
+        _ => false,
+      }
+      o = match element {
+        Some(_) => text("["),
+        None => flat([i32c(0), i32c(6), i64c(0), call(PRINT)]),
+      }
+      o = o.concat(flat([i32c(0), lset(2), raw_get(0), if view { read(base, 2) } else { ARRAY_LEN }, lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1)]))
+      o = match element {
+        Some(_) => o.concat(flat([raw_get(2), IF, text(", "), END])),
+        None => o.concat(flat([i32c(0), i32c(3)])),
+      }
+      o = o.concat(raw_get(0))
+      if view {
+        o = o.concat(flat([read(base, 0), raw_get(0), read(base, 1), raw_get(2), I32_ADD]))
+      } else {
+        o = o.concat(raw_get(2))
+      }
+      match element {
+        Some(e) => {
+          o = o.concat(array_get(index_of(b.t, ir.Ty.Array(e))))
+          if index(b.t, e).is_some() {
+            o = o.concat(AS_NON_NULL)
+          }
+          let (b2, show) = printer(b, e, span)?
+          b = b2
+          o = o.concat(flat([i32c(1), call(show)]))
+        },
+        None => {
+          o = o.concat(flat([array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U, call(PRINT)]))
+        },
+      }
+      o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END]))
+      o = match element {
+        Some(_) => o.concat(text("]")),
+        None => o.concat(flat([raw_get(1), i32c(4), i64c(0), call(PRINT)])),
+      }
+    },
+  }
+  let h = b.x.helpers[slot_at]
+  let filled = Helper { code: o.concat(END), ..h }
+  Ok((Body { x: Extra { helpers: b.x.helpers.set(slot_at, filled), ..b.x }, ..b }, id))
+}
+
+// ---- liveness-colored locals and the dispatch loop (`Body::compile`) ----------
+
+fn op_uses(o: ir.Op) -> Array[Int] {
+  match o {
+    ir.Op.Literal(_) => [],
+    ir.Op.Text(_) => [],
+    ir.Op.Not(x) => [x],
+    ir.Op.CheckedNeg(x) => [x],
+    ir.Op.Field(x, _) => [x],
+    ir.Op.IsVariant(x, _) => [x],
+    ir.Op.Capture(x, _) => [x],
+    ir.Op.Closure(_, x) => [x],
+    ir.Op.Length(x) => [x],
+    ir.Op.ByteLength(x) => [x],
+    ir.Op.Own(x) => [x],
+    ir.Op.CheckedAdd(x, y) => [x, y],
+    ir.Op.CheckedSub(x, y) => [x, y],
+    ir.Op.CheckedMul(x, y) => [x, y],
+    ir.Op.CheckedDiv(x, y) => [x, y],
+    ir.Op.CheckedRem(x, y) => [x, y],
+    ir.Op.Compare(_, x, y) => [x, y],
+    ir.Op.Index(x, y) => [x, y],
+    ir.Op.Push(x, y) => [x, y],
+    ir.Op.Handle(_, x, y) => [x, y],
+    ir.Op.Concat(x, y) => [x, y],
+    ir.Op.View(x, y, z) => [x, y, z],
+    ir.Op.Update(x, y, z) => [x, y, z],
+    ir.Op.Record(fs) => {
+      let mut out: Array[Int] = []
+      for (_, v) in fs {
+        out = out.push(v)
+      }
+      out
+    },
+    ir.Op.Variant(_, xs) => xs,
+    ir.Op.Array(xs) => xs,
+    ir.Op.Environment(_, xs) => xs,
+    ir.Op.Perform(_, xs) => xs,
+    ir.Op.Intrinsic(_, xs) => xs,
+    ir.Op.MakeDyn(x, _) => [x],
+    ir.Op.Call(target, args, _) => match target {
+      ir.Callee.Direct(_) => args,
+      ir.Callee.Closure(x) => [x].concat(args),
+      ir.Callee.Dyn(x, _) => [x].concat(args),
+    },
+  }
+}
+
+fn exit_uses(e: ir.Exit) -> Array[Int] {
+  match e {
+    ir.Exit.Return(x) => [x],
+    ir.Exit.TailJump(to) => to.args,
+    ir.Exit.Jump(to) => to.args,
+    ir.Exit.Branch(c, yes, no) => [c].concat(yes.args).concat(no.args),
+    ir.Exit.Switch(v, cases, default) => {
+      let mut out = [v]
+      for c in cases {
+        out = out.concat(c.edge.args)
+      }
+      match default {
+        Some(d) => out.concat(d.args),
+        None => out,
+      }
+    },
+    _ => [],
+  }
+}
+
+fn exit_succs(e: ir.Exit, unwind: Option[Int]) -> Array[Int] {
+  let mut out: Array[Int] = match e {
+    ir.Exit.TailJump(to) => [to.target],
+    ir.Exit.Jump(to) => [to.target],
+    ir.Exit.Branch(_, yes, no) => [yes.target, no.target],
+    ir.Exit.Switch(_, cases, default) => {
+      let mut xs: Array[Int] = []
+      for c in cases {
+        xs = xs.push(c.edge.target)
+      }
+      match default {
+        Some(d) => xs.push(d.target),
+        None => xs,
+      }
+    },
+    _ => [],
+  }
+  match unwind {
+    Some(h) => out.push(h),
+    None => out,
+  }
+}
+
+fn falses(n: Int) -> Array[Bool] {
+  let mut out: Array[Bool] = []
+  for _ in 0..<n {
+    out = out.push(false)
+  }
+  out
+}
+
+fn disjoint(a: Array[Bool], b: Array[Bool]) -> Bool {
+  for i in 0..<a.len() {
+    if a[i] && b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn merge(a: Array[Bool], b: Array[Bool]) -> Array[Bool] {
+  let mut out: Array[Bool] = []
+  for i in 0..<a.len() {
+    out = out.push(a[i] || b[i])
+  }
+  out
+}
+
+fn pop_free(free: Map[String, Array[Int]], k: String) -> (Map[String, Array[Int]], Option[Int]) {
+  match free.get(k) {
+    Some(xs) => {
+      if xs.is_empty() {
+        (free, None)
+      } else {
+        (free.insert(k, xs.slice(0, xs.len() - 1).unwrap_or([])), Some(xs[xs.len() - 1]))
+      }
+    },
+    None => (free, None),
+  }
+}
+
+fn push_free(free: Map[String, Array[Int]], k: String, s: Int) -> Map[String, Array[Int]] {
+  free.insert(k, free.get(k).unwrap_or([]).push(s))
+}
+
+struct Colored {
+  locals: Map[Int, (Int, ir.Ty)],
+  types: Array[Val],
+}
+
+fn color(f: ir.Function, t: Table) -> Colored {
+  let n_blocks = f.blocks.len()
+  let mut def_block: Map[Int, Int] = Map.new()
+  let mut cross: Set[Int] = Set.new()
+  for (bi, b) in f.blocks.iter().enumerate() {
+    for d in b.params {
+      def_block = def_block.insert(d.id, bi)
+      cross = cross.insert(d.id)
+    }
+    for i in b.instructions {
+      def_block = def_block.insert(i.result.id, bi)
+    }
+  }
+  for (bi, b) in f.blocks.iter().enumerate() {
+    for i in b.instructions {
+      for v in op_uses(i.op) {
+        if def_block.get(v) != Some(bi) {
+          cross = cross.insert(v)
+        }
+      }
+    }
+    if let Some(term) = b.terminator {
+      for v in exit_uses(term.kind) {
+        if def_block.get(v) != Some(bi) {
+          cross = cross.insert(v)
+        }
+      }
+    }
+  }
+  let mut locals: Map[Int, (Int, ir.Ty)] = Map.new()
+  let mut types: Array[Val] = []
+  // Function parameters occupy slots 0..params.len() in order.
+  if n_blocks > 0 {
+    for d in f.blocks[0].params {
+      locals = locals.insert(d.id, (types.len(), d.ty))
+      types = types.push(nullable(value_of(t, d.ty)))
+    }
+  }
+  // Index the non-parameter cross-block values for liveness and coloring.
+  let mut cb: Array[(Int, ir.Ty, Int)] = []
+  let mut cb_index: Map[Int, Int] = Map.new()
+  for (bi, b) in f.blocks.iter().enumerate() {
+    if bi > 0 {
+      for d in b.params {
+        cb_index = cb_index.insert(d.id, cb.len())
+        cb = cb.push((d.id, d.ty, bi))
+      }
+    }
+    for i in b.instructions {
+      if cross.contains(i.result.id) {
+        cb_index = cb_index.insert(i.result.id, cb.len())
+        cb = cb.push((i.result.id, i.result.ty, bi))
+      }
+    }
+  }
+  let m = cb.len()
+  if m > 0 {
+    let mut b_use: Array[Array[Bool]] = []
+    let mut b_def: Array[Array[Bool]] = []
+    let mut succs: Array[Array[Int]] = []
+    for b in f.blocks {
+      let mut u = falses(m)
+      let mut df = falses(m)
+      for d in b.params {
+        if let Some(k) = cb_index.get(d.id) {
+          df = df.set(k, true)
+        }
+      }
+      for i in b.instructions {
+        for v in op_uses(i.op) {
+          if let Some(k) = cb_index.get(v) {
+            if !df[k] {
+              u = u.set(k, true)
+            }
+          }
+        }
+        if let Some(k) = cb_index.get(i.result.id) {
+          df = df.set(k, true)
+        }
+      }
+      let mut ss: Array[Int] = []
+      if let Some(term) = b.terminator {
+        for v in exit_uses(term.kind) {
+          if let Some(k) = cb_index.get(v) {
+            if !df[k] {
+              u = u.set(k, true)
+            }
+          }
+        }
+        ss = exit_succs(term.kind, b.unwind)
+      }
+      b_use = b_use.push(u)
+      b_def = b_def.push(df)
+      succs = succs.push(ss)
+    }
+    let mut live_in: Array[Array[Bool]] = []
+    let mut live_out: Array[Array[Bool]] = []
+    for _ in 0..<n_blocks {
+      live_in = live_in.push(falses(m))
+      live_out = live_out.push(falses(m))
+    }
+    let mut changed = true
+    while changed {
+      changed = false
+      let mut bi = n_blocks
+      while bi > 0 {
+        bi -= 1
+        let mut out = live_out[bi]
+        for s in succs[bi] {
+          out = merge(out, live_in[s])
+        }
+        if out != live_out[bi] {
+          live_out = live_out.set(bi, out)
+          changed = true
+        }
+        let mut inn: Array[Bool] = []
+        for k in 0..<m {
+          inn = inn.push(b_use[bi][k] || out[k] && !b_def[bi][k])
+        }
+        if inn != live_in[bi] {
+          live_in = live_in.set(bi, inn)
+          changed = true
+        }
+      }
+    }
+    // Greedy coloring per value type over disjoint block sets.
+    let mut colors: Map[String, Array[(Int, Array[Bool])]] = Map.new()
+    for (k, (vid, ty, home)) in cb.iter().enumerate() {
+      let mut blocks = falses(n_blocks).set(home, true)
+      for bi in 0..<n_blocks {
+        if live_in[bi][k] || live_out[bi][k] {
+          blocks = blocks.set(bi, true)
+        }
+      }
+      let vt = nullable(value_of(t, ty))
+      let vk = val_key(vt)
+      let entry = colors.get(vk).unwrap_or([])
+      let mut chosen = -1
+      let mut next_entry = entry
+      for (j, (s, used)) in entry.iter().enumerate() {
+        if chosen < 0 && disjoint(used, blocks) {
+          chosen = s
+          next_entry = entry.set(j, (s, merge(used, blocks)))
+        }
+      }
+      if chosen < 0 {
+        chosen = types.len()
+        types = types.push(vt)
+        next_entry = entry.push((chosen, blocks))
+      }
+      colors = colors.insert(vk, next_entry)
+      locals = locals.insert(vid, (chosen, ty))
+    }
+  }
+  // Reusable scratch slots per value type for block-local temporaries.
+  let mut pool: Map[String, Array[Int]] = Map.new()
+  for b in f.blocks {
+    let mut last_use: Map[Int, Int] = Map.new()
+    for (ii, i) in b.instructions.iter().enumerate() {
+      for v in op_uses(i.op) {
+        if !cross.contains(v) {
+          last_use = last_use.insert(v, ii)
+        }
+      }
+    }
+    if let Some(term) = b.terminator {
+      for v in exit_uses(term.kind) {
+        if !cross.contains(v) {
+          last_use = last_use.insert(v, b.instructions.len())
+        }
+      }
+    }
+    let mut free = pool
+    let mut live: Array[(Int, String, Int)] = []
+    for (ii, i) in b.instructions.iter().enumerate() {
+      if !cross.contains(i.result.id) {
+        let vt = nullable(value_of(t, i.result.ty))
+        let vk = val_key(vt)
+        let (f2, popped) = pop_free(free, vk)
+        free = f2
+        let s = match popped {
+          Some(s) => s,
+          None => {
+            let s = types.len()
+            types = types.push(vt)
+            pool = push_free(pool, vk, s)
+            s
+          },
+        }
+        locals = locals.insert(i.result.id, (s, i.result.ty))
+        if last_use.contains_key(i.result.id) {
+          live = live.push((i.result.id, vk, s))
+        } else {
+          free = push_free(free, vk, s)
+        }
+      }
+      let mut k = 0
+      while k < live.len() {
+        let (v, vk, s) = live[k]
+        if last_use.get(v) == Some(ii) {
+          free = push_free(free, vk, s)
+          // `swap_remove`
+          let last = live[live.len() - 1]
+          live = live.set(k, last).slice(0, live.len() - 1).unwrap_or([])
+        } else {
+          k += 1
+        }
+      }
+    }
+  }
+  Colored { locals, types }
+}
+
+// Runs of equal local types, as `Function::new_with_locals_types`.
+fn runs(types: Array[Val]) -> Array[(Int, Val)] {
+  let mut out: Array[(Int, Val)] = []
+  for v in types {
+    if out.len() > 0 {
+      let (n, last) = out[out.len() - 1]
+      if val_key(last) == val_key(v) {
+        out = out.set(out.len() - 1, (n + 1, last))
+        continue
+      }
+    }
+    out = out.push((1, v))
+  }
+  out
+}
+
+fn body_bytes(locals: Array[(Int, Val)], code: Array[Int]) -> Array[Int] {
+  let mut out = uleb(locals.len())
+  for (n, v) in locals {
+    out = out.concat(uleb(n)).concat(enc_val(v))
+  }
+  let all = out.concat(code)
+  uleb(all.len()).concat(all)
+}
+
+fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra) -> Result[(Extra, Array[Int]), Unsupported] {
+  let c = color(f, t)
+  let pc = c.types.len()
+  let mut refs: Array[Bool] = []
+  for v in c.types {
+    refs = refs.push(is_ref(v))
+  }
+  let mut all = c.types
+  for _ in 0..<8 {
+    all = all.push(Val.I32)
+  }
+  let locals = runs(all.slice(f.signature.params.len(), all.len()).unwrap_or([]))
+  let mut b = Body { p, f, t, x, locals: c.locals, pc, refs, handler: false, out: [] }
+  if f.declaration.is_some() {
+    b = put(b, [UNREACHABLE, END])
+    return Ok((b.x, body_bytes(locals, b.out)))
+  }
+  // Check depth at the real callee, including indirect dispatch.
+  b = put(b, [i32c(-2), call(FRAME), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, IF])
+  match f.kind {
+    ir.FunctionKind.Plain => {
+      b = trap(b, f.signature.item.span, "SHK-R005", "call depth limit exceeded")
+    },
+    // Like `Vm::apply`, report the caller site before entering a lifted function.
+    _ => {
+      b = put(b, [i32c(-1), i64c(0), i64c(0), i64c(0), call(TRAP), THROW0])
+    },
+  }
+  b = put(b, [END])
+  // A `br_table` dispatch loop jumps directly to each basic block.
+  let n = f.blocks.len()
+  b = put(b, [LOOP])
+  for _ in 0..<n {
+    b = put(b, [BLOCK])
+  }
+  let mut labels: Array[Int] = []
+  for k in 0..<n {
+    labels = labels.concat(uleb(k))
+  }
+  b = lget(b, pc)
+  b = put(b, [[0x0e], vector(n, labels), uleb(n - 1)])
+  for (k, block) in f.blocks.iter().enumerate() {
+    let depth = n - 1 - k
+    b = put(b, [END])
+    b = Body { handler: block.unwind.is_some(), ..b }
+    if b.handler {
+      b = put(b, [BLOCK, [0x1f, 0x40, 1, 0, 0, 0]])
+    }
+    for i in block.instructions {
+      b = op(b, i.op, i.result)?
+      b = put(b, [lset(slot(b, i.result.id))])
+    }
+    let term = block.terminator.unwrap()
+    match term.kind {
+      ir.Exit.Return(v) => {
+        b = put(get(b, v), [RETURN])
+      },
+      ir.Exit.TailJump(e) => {
+        b = edge(b, e, depth)
+      },
+      ir.Exit.Jump(e) => {
+        b = edge(b, e, depth)
+      },
+      ir.Exit.Branch(cond, yes, no) => {
+        b = put(get(b, cond), [IF])
+        b = edge(b, yes, depth + 1)
+        b = edge(put(b, [ELSE]), no, depth + 1)
+        b = put(b, [END])
+      },
+      ir.Exit.Switch(v, cases, default) => {
+        let ty = local_ty(b, v)
+        for case in cases {
+          let variant = variant_index(b.t, ty, case.variant)
+          b = put(get(b, v), [read(idx(b, v), 0), i32c(case.variant), I32_EQ, IF])
+          let fields = f.blocks[case.edge.target].params.len() - case.edge.args.len()
+          for j in 0..<fields {
+            b = put(get(b, v), [cast(variant), read(variant, j + 2)])
+          }
+          b = put(edge(b, case.edge, depth + 1), [END])
+        }
+        match default {
+          Some(e) => {
+            b = edge(b, e, depth)
+          },
+          None => {
+            b = put(b, [UNREACHABLE])
+          },
+        }
+      },
+      ir.Exit.Trap(code, message) => {
+        b = trap(b, term.span, code, message)
+      },
+      ir.Exit.Unreachable => {
+        b = put(b, [UNREACHABLE])
+      },
+      ir.Exit.Resume => {
+        b = put(b, [THROW0])
+      },
+    }
+    if let Some(h) = block.unwind {
+      b = put(b, [END, UNREACHABLE, END, i32c(-3)])
+      b = lget(b, pc + 1)
+      b = put(b, [I32_SUB, call(FRAME), DROP, i32c(h), lset(pc), br(depth)])
+    }
+    b = put(b, [UNREACHABLE])
+  }
+  b = put(b, [END, UNREACHABLE, END])
+  Ok((b.x, body_bytes(locals, b.out)))
+}
+
+// ---- the module (`emit_with_options`) ----------------------------------------
+
+// The `main` export: `main` itself, or a `() -> ()` wrapper that traps with
+// `SHK-R011` when it returns `Err(e)` or `None` (ADR 0114, ADR 0290).
+fn main_wrapper(p: ir.Program, main: Int, t: Table, start: Extra, ty_void: Int) -> Result[(Extra, Int), Unsupported] {
+  let entry = p.functions[main].signature
+  let main_fn = start.fn_base + main
+  let (id, args) = match entry.result {
+    ir.Ty.Adt(id, args) => (id, args),
+    _ => return Ok((start, main_fn)),
+  }
+  let adt = p.adts[id]
+  let n = adt.item.name
+  if n != "Result" && n != "Option" {
+    return Ok((start, main_fn))
+  }
+  let variants = match adt.shape {
+    ir.Shape.Enum(vs) => vs,
+    ir.Shape.Record(_) => return Ok((start, main_fn)),
+  }
+  let base = index_of(t, entry.result)
+  let res = nullable(value_of(t, entry.result))
+  let span = entry.item.span
+  let site_id = start.sites.len()
+  let display = json(core_js.display_name(entry.item.name))
+  let at = "," + ir.index_text(span.file) + "," + ir.index_text(span.start) + "," + ir.index_text(span.end)
+  let mut wanted = "Err"
+  if n == "Option" {
+    wanted = "None"
+  }
+  let mut k = 0
+  for (i, v) in variants.iter().enumerate() {
+    if variant_name(v.item.name) == wanted {
+      k = i
+    }
+  }
+  if n == "Option" {
+    let x = Extra { sites: start.sites.push("[" + display + at + ",\"SHK-R011\",\"main returned None\"]"), ..start }
+    let code = flat([call(main_fn), ltee(0), AS_NON_NULL, read(base, 0), i32c(k), I32_EQ, IF, i32c(site_id), i64c(0), i64c(0), i64c(0), call(TRAP), THROW0, END, END])
+    return Ok(add_helper(x, ty_void, [(1, res)], code))
+  }
+  // `Result[T, E]`: render `Err(e)` with the unquoted printer for `E`.
+  let err_variant = variant_index(t, entry.result, k)
+  let b = Body { p, f: p.functions[main], t, x: start, locals: Map.new(), pc: 0, refs: [], handler: false, out: [] }
+  let (b2, err_printer) = printer(b, args[1], span)?
+  let x = Extra { sites: b2.x.sites.push("[" + display + at + ",\"SHK-R011\",\"computed\"]"), ..b2.x }
+  let mut code = flat([call(main_fn), ltee(0), AS_NON_NULL, read(base, 0), i32c(k), I32_EQ, IF, i32c(0), i32c(9), i64c(0), call(PRINT)])
+  for byte in bytes("SHK-R011 ") {
+    code = code.concat(flat([i32c(0), i32c(3), i64c(byte), call(PRINT)]))
+  }
+  code = code.concat(flat([raw_get(0), AS_NON_NULL, cast(err_variant), read(err_variant, 2), i32c(0), call(err_printer), i32c(0), i32c(11), i64c(0), call(PRINT), i32c(site_id), i64c(0), i64c(0), i64c(0), call(TRAP), THROW0, END, END]))
+  Ok(add_helper(x, ty_void, [(1, res)], code))
+}
+
+fn import_entry(module_name: String, field_name: String, ty: Int) -> Array[Int] {
+  name(module_name).concat(name(field_name)).push(0).concat(uleb(ty))
+}
+
+// The module bytes of a verified Core program with a `main`.
+pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
+  let mut main = -1
+  for (i, f) in p.functions.iter().enumerate() {
+    let n = f.signature.item.name
+    if main < 0 && (n == "main" || n == "@::main") {
+      main = i
+    }
+  }
+  if main < 0 {
+    return Err(unsupported(ir.Span { file: 0, start: 0, end: 0 }, "missing main"))
+  }
+  let entry = p.functions[main].signature
+  if !entry.params.is_empty() {
+    return Err(unsupported(entry.item.span, "main parameters"))
+  }
+  let t = build(p)?
+  let mut take = false
+  for f in p.functions {
+    for block in f.blocks {
+      for inst in block.instructions {
+        if let ir.Op.Intrinsic("value.text", _) = inst.op { take = true }
+      }
+    }
+  }
+  let fn_base = if take { 4 } else { 3 }
+  let mut x = Extra { captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new() }
+  // Host types: frame, trap, print and the exception tag `() -> ()`.
+  let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
+  let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
+  let (x3, ty_print) = add_type(x2, func_type([Val.I32, Val.I32, Val.I64], []))
+  let (x4, ty_exn) = add_type(x3, func_type([], []))
+  x = x4
+  let mut entries = import_entry("shiki:host", "frame", ty_frame).concat(import_entry("shiki:host", "trap", ty_trap)).concat(import_entry("shiki:host", "print", ty_print))
+  if take {
+    let (next, ty) = add_type(x, func_type([Val.I32], [Val.I32]))
+    x = next
+    entries = entries.concat(import_entry("shiki:host", "take", ty))
+  }
+  let imports = vector(fn_base, entries)
+  let mut funcs: Array[Int] = []
+  let mut nfuncs = 0
+  let mut code: Array[Int] = []
+  let mut ncode = 0
+  for f in p.functions {
+    let sig = f.signature
+    let mut params: Array[Val] = []
+    for a in sig.params {
+      params = params.push(value_of(t, a.ty))
+    }
+    let (x5, ty) = add_type(x, func_type(params, [value_of(t, sig.result)]))
+    funcs = funcs.concat(uleb(ty))
+    nfuncs += 1
+    let (x6, body) = compile(p, f, t, x5)?
+    x = x6
+    code = code.concat(body)
+    ncode += 1
+  }
+  let (x7, main_export) = main_wrapper(p, main, t, x, ty_exn)?
+  x = x7
+  let mut elements: Array[Int] = []
+  let mut nelements = 0
+  if !x.declared.is_empty() {
+    let mut fs: Array[Int] = []
+    for d in x.declared {
+      fs = fs.concat(uleb(d))
+    }
+    elements = [3, 0].concat(vector(x.declared.len(), fs))
+    nelements = 1
+  }
+  for h in x.helpers {
+    funcs = funcs.concat(uleb(h.sig))
+    nfuncs += 1
+    code = code.concat(body_bytes(h.locals, h.code))
+    ncode += 1
+  }
+  let mut globals: Array[Int] = []
+  let mut nglobals = 0
+  if x.captures {
+    for limit in [65536, 1048576] {
+      globals = globals.concat([0x7f, 1]).concat(i32c(limit)).concat(END)
+      nglobals += 1
+    }
+  }
+  let exports = vector(1, name("main").push(0).concat(uleb(main_export)))
+  let mut types: Array[Int] = []
+  let mut ntypes = x.type_count
+  if !t.definitions.is_empty() {
+    let mut rec: Array[Int] = []
+    for s in t.definitions {
+      rec = rec.concat(enc_subtype(s))
+    }
+    types = [0x4e].concat(vector(t.definitions.len(), rec))
+    ntypes += 1
+  }
+  types = types.concat(x.types)
+  let mut data: Array[Int] = []
+  for segment in x.data {
+    data = data.concat([1]).concat(vector(segment.len(), segment))
+  }
+  let tags = vector(1, [0].concat(uleb(ty_exn)))
+  let sites = bytes("[" + x.sites.join(",") + "]")
+  let mut out = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+  out = out.concat(section(1, vector(ntypes, types)))
+  out = out.concat(section(2, imports))
+  out = out.concat(section(3, vector(nfuncs, funcs)))
+  out = out.concat(section(13, tags))
+  out = out.concat(section(6, vector(nglobals, globals)))
+  out = out.concat(section(7, exports))
+  out = out.concat(section(9, vector(nelements, elements)))
+  out = out.concat(section(12, uleb(x.data.len())))
+  out = out.concat(section(10, vector(ncode, code)))
+  out = out.concat(section(11, vector(x.data.len(), data)))
+  out = out.concat(section(0, name("shiki.sites").concat(sites)))
+  Ok(out)
+}
+
+fn reject(u: Unsupported) -> resolve.Problem {
+  resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "wasm-gc does not support " + u.feature + " (core_unsupported)")
+}
+
+// The assertion slice of ir/prelude.shiki. Keep its UTF-8 offsets so
+// trap sites refer to the same virtual source as the Rust compiler.
+fn assertion_prelude() -> String {
+  let mut source = ""
+  source += " ".repeat(1497 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
+  source += " ".repeat(1606 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
+  source += " ".repeat(1664 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
+  source += " ".repeat(3058 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
+  source += " ".repeat(7974 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
+  source += " ".repeat(8481 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
+  source += " ".repeat(8998 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
+  source += " ".repeat(9827 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
+  source += " ".repeat(14602 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
+  source += " ".repeat(45467 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source
+}
+
+fn portable(c: infer.Checked) -> Result[hir.Package, resolve.Problem] {
+  for m in c.g.modules {
+    for node in m.program.arena {
+      if node.kind == ast.Syntax.Stmt(ast.Statement.Assert) {
+        let file = c.g.modules.len()
+        let prelude = resolve.load([("@", assertion_prelude())])?[0]
+        let lib = resolve.Module { file, path: hir.PRELUDE, prefix: hir.PRELUDE + ".", ..prelude }
+        return hir.package(infer.check(resolve.globals(c.g.modules.push(lib))?)?)
+      }
+    }
+  }
+  hir.package(c)
+}
+
+// Check, lower what `main` reaches (or the async state machine of an
+// `async fn main`) and emit the module.
+pub fn generate(sources: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
+  let checked = check.check_package(sources)?
+  let p = match async_sm.async_main(checked) {
+    Some(main) => async_sm.specialize(checked, main)?,
+    None => lower.reachable(portable(checked)?, "main")?,
+  }
+  match emit(p) {
+    Ok(bs) => Ok(bs),
+    Err(u) => Err(reject(u)),
+  }
+}
+
+// The module as lowercase hexadecimal, or the first problem as one `!` line.
+pub fn describe(sources: Array[(String, String)]) -> String {
+  match generate(sources) {
+    Ok(bs) => hex(bs) + "\n",
+    Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
+  }
+}
+
+@test fn encodes_leb128_like_wasm_encoder() {
+  assert uleb(0) == [0]
+  assert uleb(624485) == [0xe5, 0x8e, 0x26]
+  assert sleb(-1) == [0x7f]
+  assert sleb(63) == [0x3f]
+  assert sleb(64) == [0xc0, 0]
+  assert sleb(-64) == [0x40]
+  assert sleb(-65) == [0xbf, 0x7f]
+  assert sleb(-123456) == [0xc0, 0xbb, 0x78]
+  assert sleb(MIN) == [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f]
+  assert le64(-1) == [255, 255, 255, 255, 255, 255, 255, 255]
+}
+
+@test fn names_variants_like_shiki_syntax() {
+  assert variant_name("Option.None") == "Option.None"
+  assert variant_name("Light@Red") == "Red"
+  assert variant_name("m::Light@Red") == "Red"
+  assert variant_name("Some") == "Some"
+}

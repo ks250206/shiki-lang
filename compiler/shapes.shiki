@@ -129,8 +129,12 @@ fn fields(table: Table, g: resolve.Globals, m: Int, names: Array[String], fs: Ar
   Ok(out)
 }
 
+pub fn single_file(g: resolve.Globals, home: Int) -> Bool {
+  g.modules.len() == 1 || home == 0 && g.modules.len() == 2 && g.modules[1].path == "std::wasmgc_prelude"
+}
+
 pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
-  if g.modules.len() == 1 { name } else { g.modules[home].path + "::" + name }
+  if single_file(g, home) { name } else { g.modules[home].path + "::" + name }
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
@@ -182,23 +186,26 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, g: resolve.Globals, modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
-  for m in g.modules {
+  for home in order {
+    let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
   let mut operations: Map[String, Int] = Map.new()
   if bootstrap {
     for (_, name) in host_operations() { operations = operations.insert(name, operations.len() + 3) }
   }
-  for m in g.modules {
+  for home in order {
+    let m = g.modules[home]
     for op in m.program.operations { operations = operations.insert(op.name.text, operations.len() + 3) }
   }
   let mut table = Table { bootstrap, operations, traits, ids: Map.new(), items: [] }
   if resolve.module_by_path(g, "<prelude>").is_some() {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", 0), ..table }
   }
-  for m in g.modules {
+  for home in order {
+    let m = g.modules[home]
     for r in m.program.structs {
       if !r.invariants.is_empty() { table = reserve(table, Ty.TyNamed(m.prefix + r.name.text, [])) }
     }

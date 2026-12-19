@@ -126,7 +126,7 @@ shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
 
 出力は 2 種類の行です。名前の使用箇所ごとに `def 使用位置 宣言位置` を、式と束縛ごとに `type 位置 型` を、それぞれ位置の順に出します。位置は `ファイル:開始:終了` の形式で、UTF-8 バイト単位です。型検査に失敗した場合は、最初の診断を `! コード 位置 メッセージ` の形で表示します。診断のコード、位置、「did you mean」の候補を含むメッセージは Rust 版と同じです。
 
-対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、ハンドラの適用範囲、非同期タスク、トレイトの実装と境界、契約、ghost 式、レコード不変条件も検査します（[ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)）。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 143 ファイルが一致します。入れ子の動的型への変換、テンソル、単位など、残る 50 件の差分はテストの `KNOWN_GAPS` に列挙しています。
+対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、ハンドラの適用範囲、非同期タスク、トレイトの実装と境界、契約、ghost 式、レコード不変条件も検査します（[ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)）。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 144 ファイルが一致します。入れ子の動的型への変換、テンソル、単位など、残る 49 件の差分はテストの `KNOWN_GAPS` に列挙しています。
 
 この検査はソルバを起動しません。`check.obligations(sources)` は検査に成功すると検証対象の節を返します。`solver.encode` は各節を UTF-8 の `vc1 file owner kind expression start end` 形式で表し、expression は同じモジュール内の式の添字です。検証条件の生成は Rust の `shiki prove` が担当します。既定の Z3 経路は `z3 -smt2 <file>` を起動し、SMT-LIB の時間制限と複数の照会で共有する実時間の上限を設けます。標準出力の読み取りは最大 1 MiB です。タイムアウト、エラー、`unknown` は証明になりません。プロセスのメモリ使用量は隔離しません。通信形式と信頼の前提は ADR 0295 を参照してください。
 
@@ -140,6 +140,20 @@ cargo test --locked -p shiki-cli --test selfhost_lower
 ```
 
 複数ファイルはパスとソースの組の配列を `lower.package` に渡します。入口のパスは `@` です。失敗時は `! code file:start:end message` の 1 行を返し、未対応の変換は `SHK-B001` で示します。#497 のテストではダンプの完全一致と両 verifier を確認し、実行可能なケースは CoreVm の出力とトラップも比較します。 [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
+
+### 実験的な JS・WasmGC 出力
+
+セルフホスト版の `emit-js` と `emit-wasmgc` は、`lower` が作る Core IR から JS と WasmGC を出力します。JS は ESM と Source Map v3 です。WasmGC は `SHIKI_WASMGC_JS_STRING=off` の UTF-8 ブリッジ形式のバイナリで、16 進数で表示します。比較対象は `shiki build --target js --pipeline core` と `--target wasm-gc` で、どちらもバイト単位で同じ出力を目指します。非同期の `main` は状態機械に変換してから WasmGC にします。
+
+```sh
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-js main.shiki out.mjs 0 math=math.shiki < main.shiki
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-wasmgc math=math.shiki < main.shiki
+cargo test --locked -p shiki-cli --test selfhost_web
+```
+
+`emit-js` の 4 番目の引数は、先頭に共有するランタイムの行数です。出力は JS、NUL だけの行、マップの順に並びます。マップの列は UTF-16 単位で数え、BOM、CRLF、日本語、サロゲートペアの文字に対応します。`NAME=PATH` はインポートするモジュールをファイル番号の順に追加します。読み込みには `read_root` を持つポリシーが必要です。失敗時は `! code file:start:end message` の 1 行を返します。
+
+#499 では、推移的な import とダイヤモンド型の import で、JS、ソースマップ、WasmGC の各出力が Rust とバイト単位で一致することを確認します。#497 の Core ダンプ 68 件と CoreVm の対照実行 59 件に加え、配列更新、修飾付き列挙子、`Array[dyn Val]`、文字列の `match` を検証します。型引数を省略した `Channel` は `Channel[String]` になります。WasmGC の `assert` は失敗時に SHK-R003 を報告し、比較式では左右の値も表示します。Core JS は Rust と同じく `assert` を拒否します。[ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md)
 
 ### Core IR の dump と verifier
 
