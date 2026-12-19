@@ -15,6 +15,7 @@ import ast.{Name, Span, TypeExpr, TypeKind, Program, Visibility, Syntax, ExprKin
 import parser
 import comptime
 import types
+import units
 import types.{Ty, Row}
 import signatures
 import suggest
@@ -83,7 +84,7 @@ pub struct Globals {
   // literal of that type where it is used.
   pub consts: Map[String, Ty],
   // The count of type parameters of every declared struct, enum and alias.
-  pub arities: Map[String, Int],
+  pub parameters: Map[String, Array[String]],
 }
 
 // ------------------------------------------------------------- loading
@@ -213,7 +214,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
               if home.types.contains_key(raw) && visibility.is_some() {
                 let callee = Name { text: owner.text + "@" + method.text, span: Span { start: owner.span.start, end: method.span.end } }
                 if visibility == Some(Visibility.Private) || home.types.get(raw) == Some(Visibility.Private) {
-                  return Err(problem("SHK-N004", at(file, callee.span), "private associated function"))
+                  return Err(problem("SHK-N004", at(file, callee.span), "'" + owner.text.replace("::", ".") + "." + method.text + "' is private"))
                 }
                 arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[1..<node.children.len()], ..node }
               }
@@ -335,6 +336,46 @@ fn parameters(f: ast.Function) -> Set[String] {
   out
 }
 
+// A local binding keeps ordinary indexing even when its name is
+// also a type or a module alias.
+fn type_receiver(l: Loader, file: Int, locals: Set[String], n: Name) -> Bool {
+  let md = module_at(l, file)
+  let (dep, raw) = match n.text.split_once("::") {
+    Some((alias, raw)) => {
+      if locals.contains(alias) {
+        return false
+      }
+      (md.aliases.get(alias), raw)
+    },
+    None => {
+      if locals.contains(n.text) {
+        return false
+      }
+      if md.types.contains_key(n.text) {
+        return true
+      }
+      (md.selected.get(n.text), n.text)
+    },
+  }
+  let path = match dep { Some(p) => p, None => return false }
+  module_at(l, l.ids.get(path).unwrap()).types.contains_key(raw)
+}
+
+// Brackets on a type receiver contain type names. Leave invalid
+// expressions to inference so it can diagnose the offending argument.
+fn linked_argument(l: Loader, file: Int, arena: Array[ast.Expr], id: Int) -> Result[Unit, Problem] {
+  let e = arena[id]
+  match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) => return linked(l, file, n, "type"),
+    Syntax.Annotation(t) => return linked_type(l, file, t),
+    Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Tuple) => (),
+    Syntax.Expr(ExprKind.Call(n)) if ["@dyn", "@type_list", "@type_arguments"].contains(n.text) => (),
+    _ => return Ok(()),
+  }
+  for child in e.children { linked_argument(l, file, arena, child)? }
+  Ok(())
+}
+
 // Links one node in scope `locals` and returns the scope that follows
 // it: a pattern or a statement adds its bindings for the nodes after it,
 // and an expression keeps what it binds inside to itself.
@@ -367,6 +408,19 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
     _ => (),
   }
   let c = e.children
+  if let Syntax.Expr(ExprKind.Method(_)) = e.kind {
+    let base = arena[c[0]]
+    if let Syntax.Expr(ExprKind.Index) = base.kind {
+      if let Syntax.Expr(ExprKind.Var(n)) = arena[base.children[0]].kind {
+        if type_receiver(l, file, locals, n) {
+          linked(l, file, n, "type")?
+          linked_argument(l, file, arena, base.children[1])?
+          linked_children(l, file, arena, c[1..<c.len()], locals)?
+          return Ok(locals)
+        }
+      }
+    }
+  }
   match e.kind {
     // `let x = v`: `v` sees the scope before the binding.
     Syntax.Stmt(ast.Statement.Let(n, _, _)) => {
@@ -626,6 +680,54 @@ pub fn row_of(e: ast.Effects) -> Row {
   Row { labels: labels.sorted(), tail, callback: false }
 }
 
+fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Option[String] {
+  let q = canonical(g, m, text)
+  if seen.contains(q) {
+    return None
+  }
+  let (home, raw) = origin(g, m, text)
+  for t in g.modules[home].program.traits {
+    if t.name.text != raw { continue }
+    if !t.associated.is_empty() {
+      return Some("it declares the associated type '" + t.associated[0].text + "'")
+    }
+    for member in t.methods {
+      if member.params.is_empty() || member.params[0].name.text != "self" {
+        return Some("'" + member.name.text + "' is an associated function without self")
+      }
+      for p in member.params[1..<member.params.len()] {
+        if let Some(ty) = p.annotation {
+          if mentions_self(ty) {
+            return Some("method '" + member.name.text + "' takes Self in a parameter other than self")
+          }
+        }
+      }
+      match member.result {
+        Some(r) => if mentions_self(r) {
+          return Some("method '" + member.name.text + "' returns Self")
+        },
+        None => (),
+      }
+    }
+    for parent in t.supers {
+      if let Some(reason) = dyn_objection(g, home, parent.text, seen.push(q)) {
+        return Some("its supertrait " + canonical(g, home, parent.text).replace("::", ".") + " cannot: " + reason)
+      }
+    }
+  }
+  None
+}
+
+fn mentions_self(t: TypeExpr) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, args) => n.text == "Self" || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    TypeKind.Projection(n, _) => n.text == "Self",
+    TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    TypeKind.Function(args, result, _, _) => mentions_self(result) || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    _ => false,
+  }
+}
+
 // `Globals::ty`: a written type in module `m` with the type parameters
 // `generics` in scope.
 pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
@@ -646,27 +748,52 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       let n = bounds[0]
       let q = canonical(g, m, n.text)
       let (home, raw) = origin(g, m, n.text)
-      for t in g.modules[home].program.traits {
-        if t.name.text != raw { continue }
-        for member in t.methods {
-          let prefix = "trait '" + q + "' cannot be used as dyn " + q + ": "
-          if member.params.is_empty() || member.params[0].name.text != "self" {
-            return Err(problem("SHK-T007", at(file, n.span), prefix + "'" + member.name.text + "' is an associated function without self"))
-          }
-          match member.result {
-            Some(r) => if head(r) == "Self" {
-              return Err(problem("SHK-T007", at(file, n.span), prefix + "method '" + member.name.text + "' returns Self"))
-            },
-            None => (),
-          }
+      if let Some(reason) = dyn_objection(g, m, n.text, []) {
+        return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
+      }
+      let known = g.modules[home].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == raw })
+      if !known {
+        let reason = match q {
+          "Display" | "Error" => "",
+          "Eq" => "method 'eq' takes Self in a parameter other than self",
+          "Hash" => "Hash requires Eq, which is not object-safe",
+          "Ord" => "method 'cmp' takes Self in a parameter other than self",
+          "Default" => "method 'default' returns Self",
+          "From" => "method 'from' returns Self",
+          "TryFrom" | "Parse" => "it declares the associated type 'Error'",
+          "Iterator" | "IntoIterator" => "it declares the associated type 'Item'",
+          "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Index" => "it declares the associated type 'Output'",
+          "Send" | "Sync" => return Err(problem("SHK-T007", at(file, n.span), "dyn requires a declared trait; Send and Sync can only follow it")),
+          _ => {
+            if g.modules[home].types.contains_key(raw) {
+              return Err(problem("SHK-T007", at(file, n.span), "dyn requires a trait, found type '" + q + "'"))
+            }
+            return Err(problem("SHK-N001", at(file, n.span), "unknown trait '" + q + "'"))
+          },
+        }
+        if !reason.is_empty() {
+          return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
         }
       }
-      Ok(Ty.TyDyn(q))
+      let mut markers: Array[String] = []
+      for b in bounds[1..<bounds.len()] {
+        if !["Send", "Sync"].contains(b.text) || g.modules[m].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == b.text }) {
+          return Err(problem("SHK-T007", at(file, b.span), "a trait object names one trait; only Send and Sync may follow it"))
+        }
+        if markers.contains(b.text) {
+          return Err(problem("SHK-T007", at(file, b.span), "duplicate trait bound"))
+        }
+        markers = markers.push(b.text)
+      }
+      Ok(Ty.TyDyn(q + (if markers.contains("Send") { " + Send" } else { "" }) + (if markers.contains("Sync") { " + Sync" } else { "" })))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
     TypeKind.Projection(a, b) => Ok(Ty.TyOther(a.text + "." + b.text)),
     TypeKind.Named(n, args) => {
       let text = n.text
+      if generics.contains("$" + text) {
+        return Err(problem("SHK-T002", at(file, n.span), "const parameter is not a type"))
+      }
       if args.is_empty() && generics.contains(text) {
         return Ok(Ty.TyParam(text))
       }
@@ -679,18 +806,18 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         Some(q) => {
           // A declared type takes exactly its parameters, checked before
           // its arguments (`Globals::lower_type`).
-          match g.arities.get(q) {
-            Some(count) => if count != args.len() {
-              return Err(argument_count(at(file, n.span), text))
-            },
-            None => (),
+          let params = g.parameters.get(q).unwrap_or([])
+          if params.len() != args.len() {
+            return Err(argument_count(at(file, n.span), text))
           }
           let mut lowered: Array[Ty] = []
-          for a in args { lowered = lowered.push(lower(g, m, generics, a)?) }
+          for i in 0..<args.len() {
+            lowered = lowered.push(if params[i].starts_with("$") { axis(g, m, generics, args[i])? } else { lower(g, m, generics, args[i])? })
+          }
           match g.aliases.get(q) {
             Some(alias) => {
               let target = lower(g, alias.home, alias.generics, alias.target)?
-              return Ok(types.substitute(target, alias.generics, lowered))
+              return checked_shape(types.substitute(target, alias.generics, lowered), at(file, n.span))
             },
             None => (),
           }
@@ -710,6 +837,42 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
 
 fn argument_count(site: Loc, text: String) -> Problem { problem("SHK-T002", site, "wrong number of type arguments for " + text.replace("::", ".")) }
 
+fn checked_shape(t: Ty, site: Loc) -> Result[Ty, Problem] {
+  if let Ty.TyNamed(key, _) = t {
+    if ["Tensor", "Vector", "Matrix"].contains(key) && types.shape_size(t) == 0 {
+      return Err(problem("SHK-T009", site, "expected " + (if key == "Tensor" { "1–8 " } else { "" }) + "positive dimensions and at most 1048576 elements"))
+    }
+  }
+  Ok(t)
+}
+
+pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
+  let site = at(g.modules[m].file, t.span)
+  match t.kind {
+    TypeKind.Const(n) => return Ok(Ty.TyOther(n.text)),
+    TypeKind.Named(n, args) if args.is_empty() => {
+      if generics.contains("$" + n.text) {
+        return Ok(Ty.TyParam("$" + n.text))
+      }
+      let key = value_name(g, m, n.text)
+      for md in g.modules {
+        for c in md.program.consts {
+          if md.prefix + c.name.text != key { continue }
+          if let Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(v))) = md.program.arena[c.value].kind {
+            if v >= 0 && v <= 4294967295 {
+              return Ok(Ty.TyOther(v.to_string()))
+            }
+            return Err(problem("SHK-T002", site, format("const '{}' has value {}, expected a non-negative Nat up to 4294967295", n.text, v)))
+          }
+          return Err(problem("SHK-T002", site, "const '" + n.text + "' is not a non-negative integer Nat dimension"))
+        }
+      }
+    },
+    _ => (),
+  }
+  Err(problem("SHK-T002", site, "expected a decimal Nat or a const parameter"))
+}
+
 fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
   let mut out: Array[Ty] = []
   for a in args { out = out.push(lower(g, m, generics, a)?) }
@@ -724,7 +887,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if text == "Channel" && count == 0 {
     return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
   }
-  if count == 0 && ["WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
+  if count == 0 && ["Mutex", "Semaphore", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
     return Ok(Ty.TyNamed(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")
@@ -755,9 +918,33 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if text == "StrView" {
     return if count == 0 { Ok(Ty.TyStrView) } else { Err(problem("SHK-T002", site, "StrView takes no type arguments")) }
   }
-  // Types of later stages (tensors, quantities, shared cells, layouts),
-  // kept by their text.
-  if ["Tensor", "Quantity", "Vector", "Matrix", "Complex", "Soa", "Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
+  if text == "Quantity" && count == 2 {
+    return Ok(units.quantity(head(args[1])))
+  }
+  if text == "Vector" && count != 2 {
+    return Err(problem("SHK-T002", site, "Vector expects an element type and a length: Vector[T, N]"))
+  }
+  if text == "Matrix" && count != 3 {
+    return Err(problem("SHK-T002", site, "Matrix expects an element type, rows and columns: Matrix[T, M, N]"))
+  }
+  if text == "Complex" {
+    if count != 1 {
+      return Err(problem("SHK-T002", site, "Complex expects one component type"))
+    }
+    let item = lower(g, m, generics, args[0])?
+    if item != Ty.TyF64 && units.dim(item) == "" {
+      return Err(problem("SHK-T010", site, "Complex requires F64 or a quantity with F64 components"))
+    }
+    return Ok(units.complex(item))
+  }
+  if ["Tensor", "Vector", "Matrix"].contains(text) && count >= 2 {
+    let mut items = [lower(g, m, generics, args[0])?]
+    for i in 1..<count {
+      items = items.push(axis(g, m, generics, args[i])?)
+    }
+    return checked_shape(Ty.TyNamed(text, items), site)
+  }
+  if ["Soa", "Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
     return Ok(types.named(text, lower_all(g, m, generics, args)?))
   }
   if count > 0 {
@@ -770,9 +957,11 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   }
 }
 
+// An internal $ prefix keeps Nat parameters distinct through substitution.
+// The source grammar does not permit $ in identifiers.
 pub fn generic_names(params: Array[ast.TypeParam]) -> Array[String] {
   let mut out: Array[String] = []
-  for p in params { out = out.push(p.name.text) }
+  for p in params { out = out.push(if p.constant { "$" + p.name.text } else { p.name.text }) }
   out
 }
 
@@ -1074,7 +1263,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
 // targets, the struct fields, the variants, the impls and the functions.
 pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table()
-  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), arities: Map.new() }
+  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
   for m in 0..<count {
@@ -1091,15 +1280,15 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
     let p = md.program
     for s in p.structs {
       check_generics(g, m, names, s.generics)?
-      g.arities = g.arities.insert(md.prefix + s.name.text, s.generics.len())
+      g.parameters = g.parameters.insert(md.prefix + s.name.text, generic_names(s.generics))
     }
     for e in p.enums {
       check_generics(g, m, names, e.generics)?
-      g.arities = g.arities.insert(md.prefix + e.name.text, e.generics.len())
+      g.parameters = g.parameters.insert(md.prefix + e.name.text, generic_names(e.generics))
     }
     for a in p.aliases {
       check_generics(g, m, names, a.generics)?
-      g.arities = g.arities.insert(md.prefix + a.name.text, a.generics.len())
+      g.parameters = g.parameters.insert(md.prefix + a.name.text, generic_names(a.generics))
       g.aliases = g.aliases.insert(md.prefix + a.name.text, Alias { generics: generic_names(a.generics), target: a.target, home: m })
     }
   }
@@ -1120,7 +1309,29 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
       let mut seen: Set[String] = Set.new()
       for f in s.fields {
         seen = unique(seen, f.name.text, at(file, f.name.span))?
-        fields = fields.push(FieldInfo { name: f.name.text, ty: lower(g, m, generics, f.ty)?, decl: at(file, f.name.span), visibility: f.visibility })
+        let ty = lower(g, m, generics, f.ty)?
+        for attr in f.attributes {
+          if attr.name.text != "serde" { continue }
+          let args = attr.arguments
+          for i in 0..<args.len() {
+            if args[i].text != "unit" || i + 2 >= args.len() || args[i + 1].text != "=" { continue }
+            let site = at(file, args[i].span)
+            let item = match ty { Ty.TyOption(t) | Ty.TyArray(t) => t, _ => ty }
+            let expected = units.canonical_name(units.dim(item))
+            if expected == "" {
+              return Err(problem("SHK-T011", site, "@serde(unit = ...) requires Quantity[F64, D], Option[Quantity[F64, D]], or Array[Quantity[F64, D]], found " + types.show(ty)))
+            }
+            let raw = args[i + 2].text
+            let actual = match parser.wire_dimension(raw.substring(1, raw.len() - 1).unwrap_or("")) {
+              Ok(d) => d,
+              Err(msg) => return Err(problem("SHK-T010", site, "invalid unit " + raw + ": " + msg)),
+            }
+            if actual != expected {
+              return Err(problem("SHK-T010", site, "unit " + raw + " has dimension " + actual + ", expected " + expected))
+            }
+          }
+        }
+        fields = fields.push(FieldInfo { name: f.name.text, ty, decl: at(file, f.name.span), visibility: f.visibility })
       }
       let name = md.prefix + s.name.text
       g.records = g.records.insert(name, Record { name, generics, fields, home: m })
@@ -1168,7 +1379,9 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
         if field {
           return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + shown))
         }
-        table = table.insert(member_key(g, m, i, member), signature(g, m, owner + "." + member, outer, f)?)
+        let sig = signature(g, m, owner + "." + member, outer, f)?
+        let result = associated_type(g, m, i, sig.result)?
+        table = table.insert(member_key(g, m, i, member), FnSig { result, ..sig })
       }
       g.methods = g.methods.insert(owner, table)
     }

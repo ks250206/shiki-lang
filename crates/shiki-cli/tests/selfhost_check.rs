@@ -203,7 +203,16 @@ fn assert_same(cases: &[&str]) {
     let names = cases.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
     let packages = cases
         .iter()
-        .map(|c| vec![("@".to_owned(), (*c).to_owned())])
+        .map(|c| {
+            let mut package = vec![("@".to_owned(), (*c).to_owned())];
+            if c.contains("import std.constants") {
+                package.push((
+                    "std.constants".into(),
+                    include_str!("../../shiki-syntax/std/constants.shiki").into(),
+                ));
+            }
+            package
+        })
         .collect::<Vec<_>>();
     let failures = compare(&names, &packages);
     assert!(
@@ -1022,60 +1031,936 @@ const KNOWN_GAPS: &[&str] = &[
     "examples/bitfields.shiki",
     "examples/layouts/chain.shiki",
     "examples/layouts/compact.shiki",
-    // Host and collection APIs outside the method table.
-    "examples/dijkstra.shiki",
-    "examples/exchange.shiki",
-    "examples/gc.shiki",
-    "tests/conformance/array-constants.shiki",
+    // Codecs and SoA.
     "tests/conformance/codecs.shiki",
-    "tests/conformance/collection-numeric-additions.shiki",
     "tests/conformance/generic-codecs-only.shiki",
     "tests/conformance/generic-codecs.shiki",
-    "tests/conformance/local-views.shiki",
-    "tests/conformance/lock-scheduling.shiki",
-    "tests/conformance/map-set-from.shiki",
     "tests/conformance/soa-direct.shiki",
     "tests/conformance/std-toml-codecs.shiki",
     "tests/conformance/std-yaml-codecs.shiki",
     "tests/conformance/std-yaml-text.shiki",
-    "tests/conformance/trait-collect-compound.shiki",
-    // Tensor syntax and numeric operations.
-    "examples/autodiff/train.shiki",
-    "examples/curvature.shiki",
-    "examples/kernel.shiki",
-    "examples/power.shiki",
-    "examples/precision.shiki",
-    "tests/conformance/tensor-map.shiki",
-    "tests/conformance/tensor-scalar-ops.shiki",
-    // Optional chaining, derived and type-qualified associated functions
-    // (`Box[U8].of`, `Pair[U8].default()`) and built-in method forms.
-    "tests/conformance/explicit-type-argument-lists.shiki",
-    "tests/conformance/explicit-type-arguments.shiki",
-    "tests/conformance/iterator-collections.shiki",
-    "tests/conformance/phase0-ergonomics.shiki",
-    "tests/conformance/review-regressions.shiki",
-    // Tensors, autodiff and numeric towers.
-    "examples/calibration/fit.shiki",
-    "examples/interop/tensor.shiki",
-    "examples/tensor_grad.shiki",
-    "tests/conformance/autodiff-parity.shiki",
-    "tests/conformance/complex.shiki",
-    "tests/conformance/struct-grad.shiki",
-    "tests/conformance/tensor-factorizations.shiki",
-    "tests/conformance/tensor-scalar-grad.shiki",
-    // Remaining combinations of traits, containers and tensor operations.
-    "examples/type_system.shiki",
-    "tests/conformance/dyn-trait.shiki",
-    "tests/conformance/language-fixes.shiki",
-    // Units of measure.
-    "examples/complex.shiki",
-    "examples/fft/signal.shiki",
-    "examples/measurements.shiki",
-    "examples/resistance.shiki",
-    "examples/science.shiki",
-    "tests/conformance/direct-structs-quantities.shiki",
-    "tests/conformance/json-serde.shiki",
 ];
+
+#[test]
+fn scientific_types() {
+    let mut cases = vec![
+        "fn f(a: Array[Quantity[F64, Meter]]) { let x = 1.0 / a }",
+        "fn f(v: Vector[Quantity[F64, Meter], 2]) { let x = 1.0 / v }",
+        "fn f(m: Matrix[Quantity[F64, Meter], 2, 3]) { let x = 1.0 / m }",
+        "fn f(v: Vector[F64, 2]) -> Vector[F64, 3] { v }",
+        "fn f(m: Matrix[F64, 2, 3]) -> Matrix[F64, 3, 3] { m }",
+        "fn f[const N: Nat](m: Matrix[F64, N, 3]) -> Matrix[F64, N, 2] { m }",
+        "fn f() { let x = Quantity[F64, Meter].bogus(1.0) }",
+        "fn f() { let x = Quantity[F64, Meter].x(1.0) }",
+        "fn f() { let x = Tensor[F64, 2].bogus([1.0, 2.0]) }",
+        r#"struct S { @serde(unit = "μm") x: Quantity[F64, Meter] }"#,
+        r#"struct S { @serde(unit = "s⁻¹") x: Quantity[F64, Hertz] }"#,
+        r#"struct S { @serde(unit = "m⁻²") x: Quantity[F64, Meter ^ -2] }"#,
+        r#"struct S { @serde(unit = "m⁴") x: Quantity[F64, Meter ^ 4] }"#,
+        r#"struct S { @serde(unit = "m¹⁰") x: Quantity[F64, Meter ^ 10] }"#,
+        "struct R { h: Int, y: F64 } fn f(t: Quantity[F64, Second]) -> R { R { h: 1, y: t.to(h) } }",
+        "fn f(t: Quantity[F64, Second]) -> F64 { let h = t.to(h); h }",
+        r#"
+struct S { x: Int }
+impl S { fn to(self: S, n: Int) -> Int { self.x + n } }
+fn closure(s: S) -> Int { let g: fn(Int) -> Int = fn(h) { s.to(h) }; g(2) }
+fn tuple(s: S) -> Int { let (h, _) = (2, 3); s.to(h) }
+fn branch(s: S, o: Option[Int]) -> Int { if let Some(h) = o { s.to(h) } else { 0 } }
+fn arm(s: S, o: Option[Int]) -> Int { match o { Some(h) => s.to(h), None => 0 } }
+fn record(s: S) -> Int { let S { x: h } = s; s.to(h) }
+fn at_bind(s: S, n: Int) -> Int { match n { h @ _ => s.to(h) } }
+fn loops(s: S, o: Option[Int], t: Quantity[F64, Second]) -> F64 {
+  while let Some(h) = o { assert s.to(h) >= 0; break }
+  for h in [1, 2] { assert s.to(h) >= 0 }
+  t.to(h)
+}
+"#,
+        "fn f(a: Tensor[F64, 0]) {}",
+        "fn f(a: Tensor[F64, Int]) {}",
+        "fn f(a: Vector[F64, 0]) {}",
+        "fn f(a: Quantity[F64, Foo]) {}",
+        "fn f(a: Tensor[F64, 1]) { let b = -a }",
+        "fn f(a: Quantity[F64, Meter]) { let b = a.to(Second) }",
+        "fn f(a: Complex[Int]) {}",
+        "fn f() -> F64 { Quantity[F64, Micro[Meter]](2.0).to(Nano[Meter]) }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, Meter] { x.pow(2).sqrt() }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, Meter ^ -2] { x.powi(-2) }",
+        "fn f(x: Quantity[F64, Meter], y: Quantity[F64, Second]) -> F64 { (x + y).value() }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, Second] { x }",
+        "fn f(x: Quantity[F64, Meter]) -> F64 { x.sqrt().value() }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, CubicMeter] { x ** 3 }",
+        "fn f(x: Quantity[F64, Meter], n: Int) -> F64 { x.pow(n).value() }",
+        "fn f(x: Quantity[F64, Meter]) -> F64 { x.to(Milli[Second]) }",
+        "fn f(x: Quantity[F64, Meter]) -> F64 { x.to(Milli[Meter]) }",
+        "fn f(x: Quantity[F64, Meter], y: Quantity[F64, Second]) { let z = Complex(x, y) }",
+        "fn f(a: Tensor[F32, 2], b: Tensor[F64, 2]) { let z = a + b }",
+        "fn f(a: Tensor[F32, 2]) -> Tensor[F32, 3] { a }",
+        "fn f(a: Tensor[F32, 2]) { let z = 1.0 - a }",
+        "fn f(a: Tensor[F32, 2, 3]) { let z = a.matmul(a) }",
+        "fn f(a: Tensor[F32, 2, 3]) { let z = a.inverse() }",
+        "fn f(a: Tensor[F64, 3]) { let z = a.transpose() }",
+        "fn f() { let z = Tensor[F64, 2]([1.0]) }",
+        "fn f() { let z = Tensor[Int, 2]([1.0, 2.0]) }",
+        "fn f() { let z = Tensor[F64, 0]([]) }",
+        "struct P { x: Int } fn f(p: P) { let z = p.grad(fn(x: P) { 1.0 }) }",
+        "fn f(p: Tensor[F64, 2]) { let z = p.grad(fn(x: Tensor[F64, 2]) { x }) }",
+        "fn f(p: Tensor[F64, 2]) { let z = p.grad(fn(x: Int) { 1.0 }) }",
+        // Unit conversions and errors from shiki-interpreter/tests/units.rs.
+        include_str!("../../../examples/units.shiki"),
+        r#"
+fn main() effects { Console } {
+  println(Quantity[F64, Joule](1.0e-9))
+  println(Quantity[F64, Meter](1.0e10))
+  println(Quantity[F64, Meter](0.0).format_unit(Meter, 3))
+  println(Quantity[F64, Milli[Volt]](-12.5).format_unit(Milli[Volt], 2))
+  println(Quantity[F64, Volt](9.9999).format_unit(Volt, 3))
+  println(Quantity[F64, eV](1.0).format_unit(Joule, 5))
+}
+"#,
+        r#"
+fn voltage(v: Quantity[F64, Milli[Volt]]) -> Quantity[F64, Volt] { v }
+fn main() {
+  let v: Quantity[F64, Milli[Volt]] = voltage(Quantity[F64, Volt](1.25))
+  assert v.to(Milli[Volt]) == 1250.0
+  assert v == Quantity[F64, Milli[Volt]](1250.0)
+  assert v == Quantity[F64, Volt].from_milli(1250.0)
+  assert Quantity[F64, Milli[Ampere] * Hour / Gram](1.0).to(Coulomb / Kilogram) == 3600.0
+  let conductance = Quantity[F64, Milli[Siemens] / Centi[Meter]](12.5)
+  assert (conductance.to(SiemensPerMeter) - 1.25).abs() < 1e-14
+  assert (conductance.to(Milli[Siemens] / Centi[Meter]) - 12.5).abs() < 1e-14
+  let one = Quantity[F64, ElectronVolt](1.0)
+  assert one.to(Joule) == 1.602176634e-19
+  assert Quantity[F64, Joule](1.602176634e-19).to(eV) == 1.0
+  assert Quantity[F64, Minute](60.0).to(Hour) == 1.0
+  assert Quantity[F64, Milli[Liter]](1000.0).to(CubicMeter) == 0.001
+  assert Quantity[F64, Angstrom](1.0).to(Meter) == 1.0e-10
+  assert Quantity[F64, Å](1.0).to(Pico[Meter]) == 100.0
+  assert Quantity[F64, atm](1.0).to(bar) == 1.01325
+  let volume = Quantity[F64, Centi[Meter] ^ 3](10.0)
+  assert (volume.to(Milli[Liter]) - 10.0).abs() < 1e-12
+  assert Quantity[F64, Joule / (Ampere * Second)](1.0).to(Volt) == 1.0
+}
+"#,
+        r#"
+fn main() {
+  let ice: Quantity[F64, Kelvin] = Quantity[F64, Celsius](0.0)
+  assert ice.to(Kelvin) == 273.15
+  assert (ice.to(Fahrenheit) - 32.0).abs() < 1.0e-10
+  let steam = Quantity[F64, Fahrenheit](212.0)
+  assert (steam.to(Celsius) - 100.0).abs() < 1.0e-10
+  let difference: Quantity[F64, DeltaCelsius] = steam - ice
+  assert (difference.to(DeltaFahrenheit) - 180.0).abs() < 1.0e-10
+  let step = Quantity[F64, DeltaFahrenheit](18.0)
+  assert step.to(DeltaKelvin) == 10.0
+  assert (ice + step).to(Celsius) == 10.0
+  assert (step + ice).to(Celsius) == 10.0
+  assert (ice - step).to(Celsius) == -10.0
+}
+"#,
+        r#"
+import std.constants as c
+fn main() {
+  let v = Quantity[F64, Meter](-4.0)
+  assert (v ** 2).sqrt() == v.abs()
+  assert v.pow(0).to(One) == 1.0
+  assert v.powi(-2).to(One / SquareMeter) == 0.0625
+  assert v.min(Quantity[F64, Centi[Meter]](-500.0)).to(Meter) == -5.0
+  assert v.max(v.abs()).to(Meter) == 4.0
+  let speed = Quantity[F64, SquareMeter / Second ^ 2](25.0).sqrt()
+  assert speed.to(MeterPerSecond) == 5.0
+  assert (c.F().to(Coulomb / Mole) - 96485.33212331).abs() < 1e-7
+  assert (c.R().to(Joule / (Mole * Kelvin)) - 8.31446261815324).abs() < 1e-13
+  assert c.R() == c.k_B() * c.N_A()
+  assert c.e() * Quantity[F64, Volt](1.0) == Quantity[F64, eV](1.0)
+  assert c.h().to(Joule * Second) == 6.62607015e-34
+  assert c.c().to(MeterPerSecond) == 299792458.0
+}
+"#,
+        r#"
+struct Sample { x: Int }
+impl Sample { fn to(self: Sample, n: Int) -> Int { self.x + n } }
+fn main() {
+  let h = 4
+  let s = Sample { x: 5 }
+  assert s.to(h) == 9
+  assert s.to((h)) == 9
+  assert Quantity[F64, Watt](2.0).to((Joule / Second)) == 2.0
+}
+"#,
+        r#"
+fn main() effects { Console } {
+  let ratio = Quantity[F64, Meter](3.0) / Quantity[F64, Meter](2.0)
+  println(ratio)
+  println([ratio, Quantity[F64, One](2.0e10)])
+  println(Quantity[F64, Hertz](2.0) * Quantity[F64, Second](4.0))
+}
+"#,
+        "fn main() { let n = 2; let x = Quantity[F64, Volt](1.0).to(Milli[Ampere]) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Milli[Siemens]](1.0).format_unit(SiemensPerMeter, 4) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Celsius](1.0).to(DeltaKelvin) }",
+        "fn main() { let n = 2; let x = Quantity[F64, DeltaKelvin](1.0).to(Fahrenheit) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Kelvin](1.0) + Quantity[F64, Celsius](1.0) }",
+        "fn main() { let n = 2; let x = Quantity[F64, DeltaKelvin](1.0) - Quantity[F64, Kelvin](1.0) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Milli[Celsius]](1.0) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Joule / Fahrenheit](1.0) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Celsius ^ 2](1.0) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Volt](1.0).sqrt() }",
+        "fn main() { let n = 2; let x = Quantity[F64, Volt](1.0).min(Quantity[F64, Watt](1.0)) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Meter](1.0).powi(n) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Meter](1.0) ** n }",
+        "fn main() { let n = 2; let x = Quantity[F64, SquareMeter](1.0).powi(32767) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Milli[Meter] ^ 200](1.0) }",
+        "fn main() { let n = 2; let x = Quantity[F64, Hour ^ 200](1.0) }",
+        "fn main() { let s = Quantity[F64, Ohm](1.0).format_unit(Ohm, 0) }",
+        "fn main() { let s = Quantity[F64, Ohm](1.0).format_unit(Ohm, 18) }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a+a }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a-a }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a*2.0 }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = 2.0*a }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a/2.0 }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a ** 2 }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a.pow(2) }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a.sqrt() }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = (a+b)*2.0 }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = (a-b)*2.0 }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a.min(k)*2.0 }",
+        "fn f(a: Quantity[F64, Celsius], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = k.max(a)*2.0 }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a+a }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a-a }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a*2.0 }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = 2.0*a }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a/2.0 }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a ** 2 }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a.pow(2) }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a.sqrt() }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = (a+b)*2.0 }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = (a-b)*2.0 }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = a.min(k)*2.0 }",
+        "fn f(a: Quantity[F64, Fahrenheit], b: Quantity[F64, DeltaKelvin], k: Quantity[F64, Kelvin]) { let x = k.max(a)*2.0 }",
+        "fn f(x: Quantity[F64, Meter ^ 32767 * Meter]) {}",
+        "fn f(x: Quantity[F64, SquareMeter ^ 32767]) {}",
+        "fn f(x: Quantity[F64, Meter ^ -32768 / Meter]) {}",
+        "fn f(x: Quantity[F64, Milli[Meter] ^ 105]) {}",
+        "fn f(x: Quantity[F64, Hour ^ 200]) {}",
+        "fn f(x: Quantity[F64, Meter ^ 32768]) {}",
+        "fn f(a: Quantity[F64, Watt]) { let x = a.to(Milli[Foo]) }",
+        "fn f(a: Quantity[F64, Watt]) { let x = a.to(Meter, 1) }",
+        "fn f(a: Quantity[F64, Watt]) { let x = a.format_unit(Meter) }",
+        "fn f(a: Quantity[F64, Watt]) { let x = a.format_unit((Joule / Second), 3) }",
+        "fn f(a: Quantity[F64, Watt]) { let x = a.to((Joule / Second)) }",
+        "fn f() { let x = Tensor[F64, 2].from_milli(1.0) }",
+        "fn f() { let x = Quantity[F64, Meter].from_csv(1.0) }",
+        "fn f() { let x = Quantity[F64, Celsius].from_milli(1.0) }",
+        "fn f(a: Complex) {}",
+        "fn f(a: Complex[F64, F64]) {}",
+        "fn f(a: Matrix[F64, 2]) {}",
+        "fn f(a: Matrix[F64, 2, 3, 4]) {}",
+        "fn f(a: Vector[F64]) {}",
+        "fn f(a: Vector[F64, 2, 3]) {}",
+        r#"type Mat[const M: Nat, const N: Nat] = Tensor[F64, M, N]
+fn f(a: Mat[2, 0]) {}"#,
+        r#"type Mat[const M: Nat, const N: Nat] = Tensor[F64, M, N]
+fn f(a: Mat[2000, 2000]) {}"#,
+        r#"type Mat[const M: Nat, const N: Nat] = Tensor[F64, M, N]
+fn f(a: Mat[2, 3]) {}"#,
+        r#"const N: Int = 3
+fn f(a: Tensor[F64, N]) -> Tensor[F64, 3] { a }"#,
+        r#"const N: Int = -1
+fn f(a: Tensor[F64, N]) -> Tensor[F64, 3] { a }"#,
+        r#"const N: Int = 0
+fn f(a: Tensor[F64, N]) -> Tensor[F64, 3] { a }"#,
+        r#"const N: Bool = true
+fn f(a: Tensor[F64, N]) -> Tensor[F64, 3] { a }"#,
+        r#"const N: Int = comptime { 1 + 2 }
+fn f(a: Tensor[F64, N]) -> Tensor[F64, 3] { a }"#,
+        "struct P { x: Int } impl P { fn grad(self: P, n: Int) -> Int { self.x + n } } fn f(p: P) -> Int { p.grad(1) }",
+        "struct P { x: Int } impl P { fn value_and_grad(self: P, n: Int) -> Int { self.x + n } } fn f(p: P) -> Int { p.value_and_grad(1) }",
+        "struct P { x: Int } impl P { fn hvp(self: P, n: Int) -> Int { self.x + n } } fn f(p: P) -> Int { p.hvp(1) }",
+        "fn f[T](x: Tensor[F64, T]) {}",
+        "fn f[const N: Nat](x: N) {}",
+        "fn f[const N: Nat](x: Tensor[F32, N]) -> Tensor[F64, N] { x }",
+        "fn f[const N: Nat](x: Tensor[F64, N, N]) -> Tensor[F64, N] { x }",
+        "fn f(a: Vector[Int, 2]) { let z = a.norm() }",
+        "fn f(a: Vector[Quantity[F64, Kelvin], 2]) { let z = a.norm() }",
+        "fn f(a: Vector[Quantity[F64, DeltaKelvin], 2]) { let z = a.norm() }",
+        "fn f(a: Vector[Quantity[F64, Meter], 2]) -> Quantity[F64, SquareMeter] { a.dot(a) }",
+        "fn f(a: Matrix[F64, 2, 2]) { let z = a.sum() }",
+        "fn f(a: Matrix[F64, 2, 3]) { let z = a.matmul(a.transpose()); let b = a[0][1]; let c = a.rows() + a.cols(); let d = a.to_array() }",
+        "fn f(a: Vector[F64, 2]) { let z = a.get(0); let n = a.len(); let b = a.iter(); for x in a { assert x == 1.0 } }",
+        "fn f() { let v: Vector[F64, 3] = [1.0, 2.0] }",
+        "fn f(a: Vector[F64, 3]) { let b = a + [1.0, 2.0, 3.0]; let x = 2.0 * -a; let y = 10.0 - a; let z = a <= b }",
+        "fn f(a: Vector[F64, 3]) { let mut b = a; b += a; b -= a; b *= 2.0; b /= 2.0 }",
+        "fn f(a: Vector[F64, 3], b: Vector[F64, 4]) { let z = a + b }",
+        "fn f[const N: Nat](a: Vector[F64, N], b: Vector[F64, 3]) { let z = a + b }",
+        "fn f(d: Array[Quantity[F64, Meter]], t: Array[Quantity[F64, Second]]) -> Array[Quantity[F64, MeterPerSecond]] { d / t }",
+        "fn f(x: Array[Quantity[F64, Meter]]) { let y = x.fft(); let z = x.coordinates() }",
+        "fn f(x: Array[F32]) { let y = x.rfft() }",
+        "fn f(x: Array[Complex[F64]]) { let y = x.window(\"hann\") }",
+        "struct S { @serde(unit = \"m\") x: Quantity[F64, Second] }",
+        "struct S { @serde(unit = \"foo\") x: Quantity[F64, Second] }",
+        "struct S { @serde(unit = \"m\") x: Int }",
+        "struct S { @serde(unit = \"ms\") x: Quantity[F64, Second] }",
+        r#"fn main() effects { Console } {
+
+        let a = Tensor[F64, 3, 3]([0.0, 4.0, 1.0, 1.0, 0.0, 2.0, 1.0, 2.0, 0.0])
+        let x = Tensor[F64, 3, 2]([1.0, -2.0, 3.0, 4.0, 5.0, -6.0])
+        let b = a.matmul(x)
+        let answer: Result[Tensor[F64, 3, 2], String] = a.solve(b)
+        match answer {
+          Ok(y) => {
+            println(y.shape())
+            for r in (y - x).data() { assert r.abs() < 1.0e-13 }
+          },
+          Err(msg) => println(msg),
+        }
+        assert b == a.matmul(x)
+        let p = Tensor[F32, 2, 2]([0.0, 2.0, 1.0, 0.0])
+        let v = Tensor[F32, 2]([8.0, 3.0])
+        assert p.solve(v) == Ok(Tensor[F32, 2]([3.0, 4.0]))
+        assert p.solve(v) == p.least_squares(v)
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let a = Tensor[F64, 4, 2]([1.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0, 3.0])
+        let b = Tensor[F64, 4, 2]([0.0, 2.0, 1.0, 3.0, 3.0, 7.0, 4.0, -2.0])
+        let fit: Result[Tensor[F64, 2, 2], String] = a.least_squares(b)
+        match fit {
+          Ok(x) => {
+            let residual = a.matmul(x) - b
+            for v in a.transpose().matmul(residual).data() { assert v.abs() < 1.0e-12 }
+            println(x.shape())
+          },
+          Err(e) => println(e),
+        }
+        let y: Result[Tensor[F64, 2], String] = a.least_squares(Tensor[F64, 4]([0.0, 1.0, 3.0, 4.0]))
+        match y {
+          Ok(x) => {
+            assert (x.data()[0] + 0.1).abs() < 1.0e-12
+            assert (x.data()[1] - 1.4).abs() < 1.0e-12
+            println(x.shape())
+          },
+          Err(e) => println(e),
+        }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+            let s = 1.0e200
+            let same = Tensor[F64, 2, 2]([s, s, s, s])
+            assert same.solve(Tensor[F64, 2]([s, s])).is_err()
+            let a = Tensor[F64, 2, 2]([s, s, 0.0, s])
+            match a.solve(Tensor[F64, 2]([3.0 * s, s])) {
+              Ok(x) => {
+                assert (x.data()[0] - 2.0).abs() < 1.0e-12
+                assert (x.data()[1] - 1.0).abs() < 1.0e-12
+                println(true)
+              },
+              Err(e) => println(e),
+            }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+            let s = 1.0e-200
+            let same = Tensor[F64, 2, 2]([s, s, s, s])
+            assert same.solve(Tensor[F64, 2]([s, s])).is_err()
+            let a = Tensor[F64, 2, 2]([s, s, 0.0, s])
+            match a.solve(Tensor[F64, 2]([3.0 * s, s])) {
+              Ok(x) => {
+                assert (x.data()[0] - 2.0).abs() < 1.0e-12
+                assert (x.data()[1] - 1.0).abs() < 1.0e-12
+                println(true)
+              },
+              Err(e) => println(e),
+            }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+            let s = 5.0e-324
+            let same = Tensor[F64, 2, 2]([s, s, s, s])
+            assert same.solve(Tensor[F64, 2]([s, s])).is_err()
+            let a = Tensor[F64, 2, 2]([s, s, 0.0, s])
+            match a.solve(Tensor[F64, 2]([3.0 * s, s])) {
+              Ok(x) => {
+                assert (x.data()[0] - 2.0).abs() < 1.0e-12
+                assert (x.data()[1] - 1.0).abs() < 1.0e-12
+                println(true)
+              },
+              Err(e) => println(e),
+            }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+            let s = 5.0e307
+            let same = Tensor[F64, 2, 2]([s, s, s, s])
+            assert same.solve(Tensor[F64, 2]([s, s])).is_err()
+            let a = Tensor[F64, 2, 2]([s, s, 0.0, s])
+            match a.solve(Tensor[F64, 2]([3.0 * s, s])) {
+              Ok(x) => {
+                assert (x.data()[0] - 2.0).abs() < 1.0e-12
+                assert (x.data()[1] - 1.0).abs() < 1.0e-12
+                println(true)
+              },
+              Err(e) => println(e),
+            }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let a = [1.0, 0.0, 0.0, 1.0e-8]
+        println(Tensor[F32,2,2](a).solve(Tensor[F32,2]([1.0, 1.0])).is_err())
+        println(Tensor[F64,2,2](a).solve(Tensor[F64,2]([1.0, 1.0])).is_ok())
+        let large = Tensor[F64,1,1]([1.7e308])
+        println(large.solve(Tensor[F64,1]([1.7e308])) == Ok(Tensor[F64,1]([1.0])))
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let nan = (-1.0).sqrt()
+        let b = Tensor[F64, 2]([1.0, 2.0])
+        println(Tensor[F64,2,2]([1.0,2.0,2.0,4.0]).solve(b).is_err())
+        println(Tensor[F64,2,2]([0.0,0.0,0.0,0.0]).solve(b).is_err())
+        println(Tensor[F64,3,2]([1.0,2.0,2.0,4.0,3.0,6.0]).least_squares(Tensor[F64,3]([0.0,0.0,1.0])).is_err())
+        println(Tensor[F64,2,2]([1.0,0.0,0.0,nan]).solve(b).is_err())
+        println(Tensor[F64,1,1]([2.0]).solve(Tensor[F64,1]([nan])).is_err())
+        println(Tensor[F32,1,1]([1.0e-20]).solve(Tensor[F32,1]([1.0e30])).is_err())
+        println(Tensor[F64,1,1]([1.0e-200]).solve(Tensor[F64,1]([1.0e200])).is_err())
+
+}"#,
+        r#"fn main() effects { Console } {
+
+            let tol=1.0e-5
+            let a=Tensor[F32,3,3]([0.0,4.0,1.0,1.0,0.0,2.0,1.0,2.0,0.0])
+            let eye=Tensor[F32,3,3]([1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0])
+            assert (a.determinant().unwrap_or(0.0)-10.0).abs()<tol
+            let inv=a.inverse().unwrap_or(a)
+            for x in (a.matmul(inv)-eye).data() { assert x.abs()<tol }
+            match a.lu() {
+              Ok(t) => {
+                for x in (t.0.matmul(a)-t.1.matmul(t.2)).data() {assert x.abs()<tol}
+                assert t.0.matmul(t.0.transpose())==eye
+                assert t.1.data()[1]==0.0 && t.1.data()[4]==1.0 && t.2.data()[6]==0.0
+              },
+              Err(e)=>println(e),
+            }
+            let b=Tensor[F32,3,3]([2.0,1.0,1.0,1.0,2.0,1.0,1.0,1.0,2.0])
+            let l=b.cholesky().unwrap_or(b)
+            for x in (l.matmul(l.transpose())-b).data(){assert x.abs()<tol}
+            assert l.data()[1]==0.0 && l.data()[2]==0.0 && l.data()[5]==0.0
+            match b.eigh() {
+              Ok(pair)=>{
+                let values=pair.0
+                let q=pair.1
+                for x in (values-Tensor[F32,3]([1.0,1.0,4.0])).data(){assert x.abs()<tol}
+                let diag=Tensor[F32,3,3]([1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,4.0])
+                for x in (b.matmul(q)-q.matmul(diag)).data() {assert x.abs()<tol}
+                for x in (q.transpose().matmul(q)-eye).data() {assert x.abs()<tol}
+              },
+              Err(e)=>println(e),
+            }
+            let swap=Tensor[F32,2,2]([0.0,1.0,1.0,0.0])
+            assert swap.determinant()==Ok(-1.0)
+            match swap.eigh(){
+              Ok(p)=>{assert p.0.data()==[-1.0,1.0]},
+              Err(e)=>println(e),
+            }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+            let tol=1.0e-5
+            let a=Tensor[F64,3,3]([0.0,4.0,1.0,1.0,0.0,2.0,1.0,2.0,0.0])
+            let eye=Tensor[F64,3,3]([1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0])
+            assert (a.determinant().unwrap_or(0.0)-10.0).abs()<tol
+            let inv=a.inverse().unwrap_or(a)
+            for x in (a.matmul(inv)-eye).data() { assert x.abs()<tol }
+            match a.lu() {
+              Ok(t) => {
+                for x in (t.0.matmul(a)-t.1.matmul(t.2)).data() {assert x.abs()<tol}
+                assert t.0.matmul(t.0.transpose())==eye
+                assert t.1.data()[1]==0.0 && t.1.data()[4]==1.0 && t.2.data()[6]==0.0
+              },
+              Err(e)=>println(e),
+            }
+            let b=Tensor[F64,3,3]([2.0,1.0,1.0,1.0,2.0,1.0,1.0,1.0,2.0])
+            let l=b.cholesky().unwrap_or(b)
+            for x in (l.matmul(l.transpose())-b).data(){assert x.abs()<tol}
+            assert l.data()[1]==0.0 && l.data()[2]==0.0 && l.data()[5]==0.0
+            match b.eigh() {
+              Ok(pair)=>{
+                let values=pair.0
+                let q=pair.1
+                for x in (values-Tensor[F64,3]([1.0,1.0,4.0])).data(){assert x.abs()<tol}
+                let diag=Tensor[F64,3,3]([1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,4.0])
+                for x in (b.matmul(q)-q.matmul(diag)).data() {assert x.abs()<tol}
+                for x in (q.transpose().matmul(q)-eye).data() {assert x.abs()<tol}
+              },
+              Err(e)=>println(e),
+            }
+            let swap=Tensor[F64,2,2]([0.0,1.0,1.0,0.0])
+            assert swap.determinant()==Ok(-1.0)
+            match swap.eigh(){
+              Ok(p)=>{assert p.0.data()==[-1.0,1.0]},
+              Err(e)=>println(e),
+            }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let singular=Tensor[F64,2,2]([1.0,2.0,2.0,4.0])
+        assert singular.inverse().is_err() && singular.lu().is_err()
+        assert singular.cholesky().is_err()
+        assert singular.determinant()==Ok(0.0)
+        let scaled=Tensor[F64,2,2]([1.0e200,0.0,0.0,1.0e-200])
+        assert (scaled.determinant().unwrap_or(0.0)-1.0).abs()<1.0e-12
+        let uneven=Tensor[F64,2,2]([1.0e200,1.0e-200,1.0e200,0.0])
+        assert (uneven.determinant().unwrap_or(0.0)+1.0).abs()<1.0e-14
+        assert (uneven.transpose().determinant().unwrap_or(0.0)+1.0).abs()<1.0e-14
+        let tiny=Tensor[F64,3,3]([1.0e-200,0.0,0.0,0.0,1.0e-123,0.0,0.0,0.0,1.0e308])
+        assert (tiny.determinant().unwrap_or(0.0)-1.0e-15).abs()<1.0e-28
+        let large32=Tensor[F32,2,2]([1.0e20,0.0,0.0,1.0e20])
+        assert (large32.determinant().unwrap_or(0.0)/1.0e40-1.0).abs()<1.0e-6
+        let overflow=Tensor[F64,2,2]([1.0e200,0.0,0.0,1.0e200])
+        assert overflow.determinant().is_err()
+        let small=Tensor[F64,2,2]([2.0e-250,1.0e-250,1.0e-250,2.0e-250])
+        assert small.cholesky().is_ok() && small.lu().is_ok() && small.inverse().is_ok()
+        assert small.eigh().is_ok()
+        let other=Tensor[F64,2,2]([1.0,2.0,3.0,4.0])
+        assert other.cholesky().is_err() && other.eigh().is_err()
+        assert Tensor[F64,2,2]([1.0,0.0,0.0,-1.0]).cholesky().is_err()
+        let bad=Tensor[F64,1,1]([(-1.0).sqrt()])
+        assert bad.inverse().is_err() && bad.determinant().is_err()
+        assert bad.lu().is_err() && bad.cholesky().is_err()
+        assert bad.eigh().is_err() && bad.svd().is_err()
+        assert Tensor[F32,1,1]([1.0e-40]).inverse().is_err()
+        let big=Tensor[F32,2,2]([3.0e38,3.0e38,3.0e38,3.0e38])
+        assert big.eigh().is_err() && big.svd().is_err()
+        let r=Quantity[F64,Ohm](4.0)
+        let a=Tensor[F64,1,1]([r.value()])
+        let inv=a.inverse().unwrap_or(a).data()[0]
+        let volts=Quantity[F64,Volt](12.0)
+        let current:Quantity[F64,Ampere]=volts*Quantity[F64,One / Ohm](inv)
+        assert current.value()==3.0
+
+}"#,
+        r#"fn main() effects { Console } {
+
+      let a: BF16 = 1.00390625bf16
+      assert a == 1.0bf16 && a.to_f64() == 1.0
+      assert (a + 0.00390625bf16) == a
+      let b: F16 = 2049.0f16
+      assert b == 2048.0f16 && b == 2049.0.to_f16()
+      let c: F32 = 16777217.0f32
+      assert c == 16777216.0.to_f32()
+      assert !65520.0.to_f16().is_finite()
+      assert !(65504.0f16 * 2.0f16).is_finite()
+      let nan = 0.0bf16 / 0.0bf16
+      assert nan != nan && !(nan < a)
+      assert [b,-b].sorted() == [-b,b]
+      assert Tensor[BF16,1,1].from_csv("4e38").is_err()
+      assert Tensor[F16,1,1].from_csv("65520").is_err()
+      let x = Tensor[BF16,1,2]([1.00390625, 1.01171875])
+      assert x.data() == [1.0, 1.015625]
+      assert x.matmul(x.transpose()).data() == [2.03125]
+      assert (x * x).data() == [1.0, 1.03125]
+      let p = Tensor[F16,1,1]([3.0])
+      assert p.solve(p) == Ok(Tensor[F16,1,1]([1.0]))
+      assert p.grad(fn(t: Tensor[F16,1,1]) { (t * t).sum() }) == Ok(Tensor[F16,1,1]([6.0]))
+      assert 1.0.grad(fn(t: F64) { t.to_bf16().to_f64() }).is_err()
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        println(0.1f32)
+        println(1.0f32 / 3.0f32)
+        println((0.1f16, 1.0f16 / 3.0f16, 0.1bf16, 65504.0f16, 1.0e-7f32))
+        println([Some(0.2f32)])
+        println(Tensor[F16, 2]([0.1, 0.2]))
+        println(format("{} {:.10}", 0.1f32, 0.1f32))
+        println(0.3f32.to_string())
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let f = fn(p: Array[F64]) {
+          let a = Tensor[F64, 2, 3](p)
+          let z = a.matmul(a.transpose()).add_bias(Tensor[F64, 2]([p[2], p[4]]))
+          let h = z.tanh()
+          (h * h + z).mean()
+        }
+        let p = [0.1, 0.2, 0.8, -0.4, 0.5, 0.0]
+        let eps = 1.0e-6
+        match p.value_and_grad(f) {
+          Ok(pair) => {
+            assert pair.0 == f(p)
+            for i in 0..<6 {
+              let mut hi = p
+              let mut lo = p
+              hi[i] = hi[i] + eps
+              lo[i] = lo[i] - eps
+              assert ((f(hi) - f(lo)) / (2.0 * eps) - pair.1[i]).abs() < 1.0e-7
+            }
+          },
+          Err(e) => println(e),
+        }
+        let a = Tensor[F64, 3]([-2.0, 0.0, 3.0])
+        match a.grad(fn(t: Tensor[F64, 3]) { (t.relu() * t.stop_gradient()).sum() }) {
+          Ok(g) => println(g.data()),
+          Err(e) => println(e),
+        }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let p = [2.0,3.0]
+        let f = fn(x: Array[F64]) { x[0]*x[0]*x[1] + x[1]*x[1] }
+        assert p.hvp(f,[1.0,0.0]) == Ok([6.0,4.0])
+        assert p.hvp(f,[0.0,1.0]) == Ok([4.0,2.0])
+        assert p.hvp(f,[1.0]).is_err()
+        assert p.hvp(f,[1.0,(-1.0).sqrt()]).is_err()
+        assert 0.0.second_derivative(fn(x:F64){ x.abs() }).is_err()
+        assert 0.0.second_derivative(fn(x:F64){ let unused=x.sqrt(); x*x }) == Ok(2.0)
+        assert 3.0.second_derivative(fn(x:F64){ x*x.stop_gradient() }) == Ok(0.0)
+        assert 1.0.hvp(fn(x:F64){ x*x*x },2.0) == Ok(12.0)
+        let loss = fn(x:Array[F64]) {
+          let t=Tensor[F64,1,2](x)
+          let s=t.matmul(t.transpose()).sum()
+          s*s
+        }
+        assert p.hvp(loss,[1.0,-1.0]) == Ok([36.0,-76.0])
+        let empty:Array[F64]=[]
+        assert empty.hvp(fn(x:Array[F64]){1.0},empty) == Ok([])
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let f = fn(x: F64) {
+          let a = Tensor[F64,1,1]([x + 1.0])
+          let b = Tensor[F64,1,2]([x,x.sqrt()])
+          a.matmul(b).data()[0] + b.transpose().matmul(a).data()[0]
+        }
+        assert 0.0.grad(f) == Ok(2.0)
+        assert 0.0.second_derivative(f) == Ok(4.0)
+        let reachable = fn(x: F64) {
+          let b = Tensor[F64,1,2]([x,x.sqrt()])
+          let y = Tensor[F64,1,1]([x+1.0]).matmul(b).data()
+          y[0] + 0.0 * y[1]
+        }
+        assert 0.0.second_derivative(reachable).is_err()
+        let mixed = fn(x:F64) {
+          let y=Tensor[F64,2]([0.0,x]).sqrt().sum()
+          y*y
+        }
+        assert 1.0.second_derivative(mixed) == Ok(0.0)
+        assert 0.0.grad(mixed).is_err()
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let f = fn(x:F64){ x.sin().exp()/x.sqrt() - x.tanh() + x*x*x }
+        let g = fn(x:F64){ x.grad(f).unwrap_or(0.0) }
+        for x in [0.25, 0.75, 1.5] {
+          let h = 1.0e-5
+          let expected = (g(x+h)-g(x-h))/(2.0*h)
+          let nested = x.grad(g).unwrap_or(-9999.0)
+          assert (nested-expected).abs() < 1.0e-7
+          assert (nested-x.second_derivative(f).unwrap_or(0.0)).abs() < 1.0e-12
+        }
+        let p = [0.75,1.25]
+        let loss = fn(v:Array[F64]) {
+          let a = Tensor[F64,1,2](v)
+          let q = a.matmul(a.transpose()).sum()
+          q*q + v[0].sin()/v[1]
+        }
+        let dot = fn(x:Array[F64]) {
+          let v = x.grad(loss).unwrap_or([])
+          2.0*v[0]-3.0*v[1]
+        }
+        let nested = p.grad(dot).unwrap_or([])
+        let hv = p.hvp(loss,[2.0,-3.0]).unwrap_or([])
+        let hi = [0.750002,1.249997].grad(loss).unwrap_or([])
+        let lo = [0.749998,1.250003].grad(loss).unwrap_or([])
+        for i in 0..<2 {
+          assert (nested[i]-hv[i]).abs() < 1.0e-12
+          assert (nested[i]-(hi[i]-lo[i])/2.0e-6).abs() < 1.0e-7
+        }
+
+}"#,
+        r#"fn main() effects { Console } {
+
+        let f=fn(v:Tensor[F64,2,3]) {
+          let p=(v.exp()/v.sqrt()).softmax()
+          (p*v.tanh().relu()).row_sum().mean()+v.row_max().sum()+v.row_mean().max()
+        }
+        let x=Tensor[F64,2,3]([0.1,0.25,1.0,0.5,1.7,0.75])
+        let d=Tensor[F64,2,3]([1.0,-2.0,1.0,0.0,1.0,-1.0])
+        let e=Tensor[F64,2,3]([1.0e-6,-2.0e-6,1.0e-6,0.0,1.0e-6,-1.0e-6])
+        let g=fn(v:Tensor[F64,2,3]) { v.grad(f).unwrap_or(v) }
+        let nested=x.grad(fn(v:Tensor[F64,2,3]){(g(v)*d).sum()}).unwrap_or(x).data()
+        let hv=x.hvp(f,d).unwrap_or(d).data()
+        assert ((g(x)*d).sum()-(f(x+e)-f(x-e))/2.0e-6).abs()<1.0e-8
+        let diff=(g(x+e)-g(x-e)).data()
+        for i in 0..<6 {
+          assert (nested[i]-hv[i]).abs()<1.0e-12
+          assert (hv[i]-diff[i]/2.0e-6).abs()<1.0e-7
+        }
+        let a=Tensor[F64,3]([3.0,3.0,-1.0])
+        assert a.grad(fn(t:Tensor[F64,3]){t.max()}).unwrap_or(a).data()==[0.5,0.5,0.0]
+
+}"#,
+        r#"
+struct Layer { w: Tensor[F64, 2, 2], b: Tensor[F64, 2] }
+struct Model { layer: Layer, scale: F64, extra: Array[F64], pair: (F64, Tensor[F32, 1]) }
+
+fn loss(m: Model) -> F64 {
+  let x = Tensor[F64, 1, 2]([1.0, 2.0])
+  let h = x.matmul(m.layer.w).add_bias(m.layer.b).tanh()
+  let s = m.extra[0] * m.extra[1]
+  h.sum() * m.scale + s * s + m.pair.0 * m.pair.1.sum()
+}
+
+fn main() effects { Console } {
+  let m = Model {
+    layer: Layer { w: Tensor[F64, 2, 2]([0.1, -0.2, 0.3, 0.4]), b: Tensor[F64, 2]([0.0, 0.5]) },
+    scale: 2.0,
+    extra: [1.5, -1.0],
+    pair: (3.0, Tensor[F32, 1]([0.25])),
+  }
+  let (l, g) = m.value_and_grad(loss).unwrap()
+  assert l == loss(m)
+  let gw = m.layer.w.grad(fn(w: Tensor[F64, 2, 2]) { loss(Model { layer: Layer { w: w, ..m.layer }, ..m }) }).unwrap()
+  let gb = m.layer.b.grad(fn(b: Tensor[F64, 2]) { loss(Model { layer: Layer { b: b, ..m.layer }, ..m }) }).unwrap()
+  let gs = m.scale.grad(fn(s: F64) { loss(Model { scale: s, ..m }) }).unwrap()
+  let ge = m.extra.grad(fn(e: Array[F64]) { loss(Model { extra: e, ..m }) }).unwrap()
+  assert g.layer.w == gw && g.layer.b == gb && g.scale == gs && g.extra == ge
+  assert g.pair.0 == 0.25 && g.pair.1.data() == [3.0]
+  println(g.extra)
+  // H v with v = m: the Array block of the Hessian is [[2, -6], [-6, 4.5]].
+  let hv = m.hvp(loss, m).unwrap()
+  println((hv.extra, hv.pair.0, hv.pair.1.data()))
+  // An inner grad inside a struct grad records a nested derivative.
+  let pair = (2.0, 5.0)
+  println(pair.grad(fn(q: (F64, F64)) { q.0.grad(fn(x: F64) { x * x * q.1 }).unwrap_or(0.0) }))
+  // Non-finite inputs are rejected like any other gradient input.
+  println((1.0, [0.0 / 0.0]).grad(fn(q: (F64, Array[F64])) { q.0 }))
+}
+"#,
+        r#"
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([0.5, -1.0, 2.0, 0.0])
+  assert t.map(fn(x: F64) { x.tanh() }) == t.tanh()
+  let g1 = t.grad(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x.tanh() * 3.0 }).sum() }).unwrap()
+  let g2 = t.grad(fn(p: Tensor[F64, 2, 2]) { (p.tanh() * 3.0).sum() }).unwrap()
+  assert g1 == g2
+  let h1 = t.hvp(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x * x * x }).sum() }, t).unwrap()
+  println(h1.data())
+  println(Tensor[F32, 2]([1.0, 3.0]).map(fn(x: F64) { x / 3.0 }).data())
+  println(t.grad(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x.sqrt() }).sum() }))
+}
+"#,
+        r#"
+        type Mat[const M: Nat,const N: Nat] = Tensor[F32,M,N]
+        struct Frame[const R:Nat,const C:Nat] { values:Mat[R,C] }
+        impl[const M:Nat,const N:Nat] Frame[M,N] {
+            fn transpose(self:Self)->Frame[N,M] { Frame {values:self.values.transpose()} }
+        }
+        fn gram[const M:Nat,const N:Nat](x:Frame[M,N])->Mat[N,N] {
+            x.transpose().values.matmul(x.values)
+        }
+        fn double[const M:Nat,const N:Nat](x:Mat[M,N])->Mat[M,N] { x+x }
+        fn main() effects {Console} {
+            let f:Frame[2,1]=Frame {values:Tensor[F32,2,1]([3.0,4.0])}
+            println(gram(f).data())
+            println(double[2,1](f.values).data())
+        }
+    "#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F64,3,2]([0.0,0.0,0.0,0.0,0.0,0.0])
+let b = Tensor[F64,3]([0.0,1.0,2.0])
+let x = a.solve(b)
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F64,3,2]([0.0,0.0,0.0,0.0,0.0,0.0])
+let b = Tensor[F64,3]([0.0,1.0,2.0])
+let x = a.least_squares(Tensor[F64,2]([0.0,1.0]))
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F64,3,2]([0.0,0.0,0.0,0.0,0.0,0.0])
+let b = Tensor[F64,3]([0.0,1.0,2.0])
+let x = a.least_squares(Tensor[F32,3]([0.0,1.0,2.0]))
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F64,3,2]([0.0,0.0,0.0,0.0,0.0,0.0])
+let b = Tensor[F64,3]([0.0,1.0,2.0])
+let x = a.least_squares(Tensor[F64,3,1,1]([0.0,1.0,2.0]))
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F64,3,2]([0.0,0.0,0.0,0.0,0.0,0.0])
+let b = Tensor[F64,3]([0.0,1.0,2.0])
+let x = a.transpose().least_squares(Tensor[F64,2]([0.0,1.0]))
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F64,3,2]([0.0,0.0,0.0,0.0,0.0,0.0])
+let b = Tensor[F64,3]([0.0,1.0,2.0])
+let x = b.solve(b)
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F64,3,2]([0.0,0.0,0.0,0.0,0.0,0.0])
+let b = Tensor[F64,3]([0.0,1.0,2.0])
+let x = a.least_squares(1)
+}"#,
+        r#"fn main() effects { Console } {
+println(1.0.grad(fn(x: F64) { let a = Tensor[F64,1,1]([x]); let z = a.solve(Tensor[F64, 1]([1.0])); x }).is_err())
+}"#,
+        r#"fn main() effects { Console } {
+println(1.0.grad(fn(x: F64) { let a = Tensor[F64,1,1]([x]); let z = a.least_squares(Tensor[F64, 1]([1.0])); x }).is_err())
+}"#,
+        r#"fn main() effects { Console } {
+println(1.0.grad(fn(x: F64) { let a = Tensor[F64,1,1]([x]); let z = a.to_csv(); x }).is_err())
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F32,1,1]([1.0]); let z = a.add_bias(Tensor[F32, 2]([1.0, 2.0]))
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F32,1,1]([1.0]); let z = a.add_bias(Tensor[F64, 1]([1.0]))
+}"#,
+        r#"fn main() effects { Console } {
+let a = Tensor[F32,1,1]([1.0]); let z = a.grad(fn(t: Tensor[F64,1,1]) { t.sum() })
+}"#,
+        r#"fn main() effects { Console } {
+let t=Tensor[F64,1]([1.0]).row_sum()
+}"#,
+        r#"fn main() effects { Console } {
+let t=Tensor[F16,1]([1.0]) + Tensor[BF16,1]([1.0])
+}"#,
+        r#"fn f[const N:Nat](x:Tensor[F64,N,0]) {}"#,
+        r#"type A[const N:Nat]=Tensor[F64,N] fn f(x:A[0]) {}"#,
+        r#"trait G { fn grad(self: Self, n: Int) -> Int } struct P { x: Int } impl G for P { fn grad(self: P, n: Int) -> Int { self.x + n } } fn f(p: P) -> Int { p.grad(1) }"#,
+        "fn f(a: Quantity[F64, Meter]) { let s = a.format_unit(Meter,) }",
+        "fn f(a: Vector[F64, 2]) { let mut x = a; x[0] = 1.0 }",
+        "fn f(a: Vector[F64, 2]) { let x = [1.0, 2.0] + a; let b = a < x; let c = a > x; let d = a >= x }",
+        "fn f(a: Matrix[F64, 2, 2]) { let x = a.iter(); let b = a.get(0); for row in a { assert row[1] == 1.0 } }",
+        "fn f(x: Vector[Quantity[F64, Celsius], 2]) { let y = x.norm() }",
+        "fn f(x: Vector[Quantity[F64, Kelvin], 2]) { let y = x.sum() }",
+        "const N: Int = 3\nfn f(v: Vector[Int, N], m: Matrix[Int, N, N]) -> Vector[Int, 3] { m.mul_vec(v) }",
+        "struct S { @serde(unit = \"m/s\") speed: Array[Quantity[F64, MeterPerSecond]] }",
+        "struct S { @serde(unit = \"kJ\") energy: Option[Quantity[F64, Joule]] }",
+        "type A[T]=Array[T] fn f(x:A[2]) {}",
+        "fn f(a: Quantity[F64, Celsius]) { let t: Quantity[F64, Kelvin] = a; let z = t * 2.0 }",
+        "struct S { x: Int } impl S { fn to(self: S, n: Int) -> Int { n } } fn f(s: S) -> Int { let g = 4; s.to((g)) }",
+        "struct S { x: Int } impl S { fn to(self: S, n: Int) -> Int { n } } fn f(s: S) -> Int { let h = 4; s.to((h)) }",
+        "struct S { x: Int } impl S { fn to(self: S, n: Int) -> Int { n } } fn f(s: S) -> Int { let bar = 4; s.to((bar)) }",
+        "struct S { x: Int } impl S { fn to(self: S, n: Int) -> Int { n } } fn f(s: S) -> Int { let atm = 4; s.to((atm)) }",
+        "struct S { x: Int } impl S { fn to(self: S, n: Int) -> Int { n } } fn f(s: S) -> Int { let min = 4; s.to((min)) }",
+        "struct S { x: Int } impl S { fn to(self: S, n: Int) -> Int { n } } fn f(s: S) -> Int { let L = 4; s.to((L)) }",
+        r#"
+fn add[const N: Nat](a: Vector[F64, N], b: Vector[F64, N]) -> Vector[F64, N] { a + b }
+fn main() effects { Console } {
+  let v: Vector[F64, 3] = [1.0, 2.0, 2.0]
+  let w: Vector[F64, 3] = [0.0, 1.0, 0.0]
+  println(add(v, w))
+  println((v.dot(w), v.norm(), v.sum(), v.len(), v[2]))
+  println(v * [2.0, 2.0, 2.0] < 3.0)
+  let m: Matrix[F64, 2, 3] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  println(m.matmul(m.transpose()))
+  println(m.mul_vec(v))
+  println(m * 2.0 + m)
+  println((m[1][2], m.rows(), m.cols(), m[0].len()))
+  let mut q = v
+  q[0] = 5.0
+  q += w
+  println(q.to_array())
+  for row in m { println(row.sum()) }
+  let ints: Matrix[Int, 2, 2] = [[1, 2], [3, 4]]
+  println(ints.matmul(ints))
+}
+"#,
+        r#"fn main() effects { Console } {
+
+  let d = [Quantity[F64, Meter](1.0), Quantity[F64, Meter](3.0)]
+  let t = [Quantity[F64, Second](2.0), Quantity[F64, Second](4.0)]
+  let speed: Array[Quantity[F64, Meter / Second]] = d / t
+  println(speed)
+  println(d + d)
+  println(d * 3.0)
+  println(2.0 * d)
+  println(d / Quantity[F64, Second](2.0))
+  let r: Vector[Quantity[F64, Meter], 2] = [Quantity[F64, Meter](3.0), Quantity[F64, Meter](4.0)]
+  println(r.norm())
+  let area: Quantity[F64, Meter ^ 2] = r.dot(r)
+  println(area)
+  let mut x = d
+  x -= d
+  println(-x)
+}"#,
+        r#"fn main() effects { Console } {
+
+  let mut v: Vector[F64, 3] = [1.0, 2.0, 3.0]
+  v += [1.0, 0.0, -1.0]
+  println(v)
+  let mut m: Matrix[F64, 2, 2] = [[1.0, 2.0], [3.0, 4.0]]
+  m += [[10.0, 20.0], [30.0, 40.0]]
+  m[0] += [1.0, 1.0]
+  println(m)
+}"#,
+        r#"fn f(x: Vector[Quantity[F64, Meter ^ 20000], 2]) { let _ = x.norm() }"#,
+        r#"fn f(x: Vector[Bool, 2]) { let _ = -x }"#,
+        r#"fn f[const N: Nat](v: Vector[F64, N]) { let _ = v + [1.0, 2.0] }"#,
+        r#"fn f(a: Vector[F64, 3]) { let _ = a + [1.0, 2.0] }"#,
+    ];
+
+    // Exercise the generated shape and dtype cases from the interpreter's
+    // linear.rs alongside the static linear algebra and autodiff examples.
+    let mut generated = Vec::new();
+    for op in ["inverse", "determinant", "lu", "cholesky", "eigh", "svd"] {
+        generated.push(format!("fn main() {{ let x=Tensor[F64,1]([1.0]).{op}() }}"));
+        if op != "svd" {
+            generated.push(format!(
+                "fn main() {{ let x=Tensor[F64,1,2]([1.0,1.0]).{op}() }}"
+            ));
+        }
+        generated.push(format!("fn main() {{ assert 1.0.grad(fn(x:F64){{let y=Tensor[F64,1,1]([x]).{op}();x}}).is_err() }}"));
+    }
+    let mut svd = |dt: &str, m: usize, n: usize, data: &[f64]| {
+        let k = m.min(n);
+        generated.push(format!(r#"fn main() effects {{ Console }} {{
+            let a=Tensor[{dt},{m},{n}]({data:?})
+            let output:Result[(Tensor[{dt},{m},{k}],Tensor[{dt},{k}],Tensor[{dt},{k},{n}]),String]=a.svd()
+            match output {{
+                Ok(t)=>{{println(t.0.data());println(t.1.data());println(t.2.data())}},
+                Err(e)=>println(e),
+            }}
+        }}"#));
+    };
+    for dt in ["F32", "F64"] {
+        for (m, n) in [
+            (1, 1),
+            (1, 7),
+            (7, 1),
+            (5, 3),
+            (3, 5),
+            (7, 7),
+            (17, 13),
+            (11, 17),
+        ] {
+            let data: Vec<_> = (0..m * n)
+                .map(|i| ((37 * i + 17 * i * i) % 101) as f64 - 50.)
+                .collect();
+            svd(dt, m, n, &data);
+        }
+        svd(dt, 3, 2, &[1., 2., 2., 4., 3., 6.]);
+        svd(dt, 2, 3, &[1., 2., 3., 2., 4., 6.]);
+        svd(dt, 4, 4, &[0.; 16]);
+    }
+    for s in [1e-250, 1e250] {
+        svd("F64", 2, 2, &[s, s, 0., s]);
+    }
+    cases.extend(generated.iter().map(String::as_str));
+    assert_same(&cases);
+}
 
 /// `compiler/signatures.shiki` lists the built-in method table of
 /// `shiki_interpreter::prelude::signatures`, entry for entry and in order.
@@ -1261,4 +2146,110 @@ fn testing_signatures() {
         "effect Custom()
 @bench fn bad() effects { Custom } {}",
     ]);
+}
+
+#[test]
+fn associated_calls_and_collections() {
+    assert_same(&[
+        "fn f() -> Map[Int, String] { Map[Int, String].new() }",
+        "fn f() -> Set[Int] { [1].iter().collect() }",
+        r#"fn f() -> Map[Int, String] { [(1, "a")].iter().collect() }"#,
+        "fn f() -> Array[Int] { [1].iter().collect[Array[Int]]() }",
+        r#"fn f() -> Int { Some("abc")?.len() ?? 0 }"#,
+        "fn f() -> Option[Int] { Some(1) ?? Some(2) }",
+        "fn f() -> Result[Array[Int], String] { [Ok(1)].iter().collect() }",
+    ]);
+}
+
+#[test]
+fn dyn_associated_calls_and_collection_bounds() {
+    assert_same(&[
+        "fn f(x: dyn Missing) {}",
+        "struct Data {} fn f(x: dyn Data) {}",
+        "trait A { fn same(self: Self, other: Self) -> Bool } fn f(x: dyn A) {}",
+        "trait A {} struct D { n: Int } impl A for D {} fn f(x: D) -> dyn A + Sync + Send { x }",
+        "trait A {} fn f(x: dyn A + Send) -> dyn A + Sync { x }",
+        "fn f(x: dyn Send) {}",
+        "fn f(x: dyn Sync) {}",
+        "trait A {} trait B {} fn f(x: dyn A + B) {}",
+        "trait A {} fn f(x: dyn A + Send + Send) {}",
+        "trait Show {} fn f(x: dyn Show) -> dyn Show + Send { x }",
+        "trait Show {} fn f(x: dyn Show + Send) -> dyn Show { x }",
+        "trait Show {} struct S { g: GcRoot } impl Show for S {} fn f(x: S) -> dyn Show + Send { x }",
+        "trait Show {} struct S { g: GcRoot } impl Show for S {} fn f(x: S) -> dyn Show + Sync { x }",
+        "trait Show {} struct S {} fn f(x: S) -> dyn Show + Send { x }",
+        "trait A {} struct D {} impl A for D {} fn f(xs: Array[D]) -> Array[dyn A] { xs }",
+        "trait A {} struct D {} impl A for D {} fn f() -> Array[dyn A] { [D {}, D {}] }",
+        "trait Show {} struct NoShow {} struct Box[T] { v: T } impl[T: Show] Box[T] { fn of(v: T) -> Box[T] { Box { v } } } fn f() -> Box[NoShow] { Box[NoShow].of(NoShow {}) }",
+        "struct NoDef {} @derive(Default) struct Box[T] { v: T } fn f() -> Box[NoDef] { Box[NoDef].default() }",
+        "trait Mk { fn make() -> Self } struct Box[T] { v: T } impl[T: Default] Mk for Box[T] { fn make() -> Self { Box { v: T.default() } } } fn f() -> Box[Int] { Box[Int].make() }",
+        "struct NoDef {} trait Mk { fn make() -> Self } struct Box[T] { v: T } impl[T: Default] Mk for Box[T] { fn make() -> Self { Box { v: T.default() } } } fn f() -> Box[NoDef] { Box[NoDef].make() }",
+        "struct Box[T] { v: T } impl[T] Box[T] { async fn load(v: T) -> Box[T] effects { Async } { Box { v } } } fn f() -> Box[Int] { Box[Int].load(1) }",
+        "struct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Box[T] { Box { v } } } fn f() -> Box[Int] { Box[1].of(1) }",
+        "struct Box[T] { v: T } fn f() -> Int { Box[U8].nope(1) }",
+        "struct Pair[T,U] { v: T, w: U } impl[T,U] Pair[T,U] { fn of(v: T, w: U) -> Self { Pair { v, w } } } fn f() -> Int { Pair[U8, Int].nope(1) }",
+        "struct Box[T] { v: T } impl[T] Box[T] { fn get(self: Self) -> T { self.v } } fn f(b: Box[Int]) -> Int { Box[Int].get(b) }",
+        "struct A { n: Int } struct B {} impl B { fn take(self: Self, x: Int) -> Option[Int] { Some(x) } } fn f(a: Option[A], b: Option[B]) -> Option[Int] { b?.take(a?.n) ?? Some(0) }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.min() }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.max() }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.new() }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.from([K {}]) }",
+        "struct K {} fn f() -> BinaryHeap[Int] { BinaryHeap.min_by_key(fn(x: Int) { K {} }) }",
+        "struct K {} fn f() -> BinaryHeap[Int] { BinaryHeap.max_by_key(fn(x: Int) { K {} }) }",
+        "struct K {} fn f() -> Map[K, Int] { Map.from([(K {}, 1)]) }",
+        "struct K {} fn f() -> Set[K] { Set.from([K {}]) }",
+        "struct K {} fn f() -> Map[K, Int] { SortedMap.from([(K {}, 1)]) }",
+        "struct K {} fn f() -> Set[K] { SortedSet.from([K {}]) }",
+        "struct K {} fn f(k: K, m: Map[K, Int]) -> Bool { k in m }",
+        "struct K {} fn f(k: K, m: Set[K]) -> Bool { k in m }",
+        "struct K {} fn f(k: K) -> Bool { k in SortedSet.from([k]) }",
+        "struct K {} fn f(k: K) -> Bool { k in SortedMap.from([(k, 0)]) }",
+        "fn f() { Mutex.new(1) }",
+        "fn f() { Mutex.with() }",
+        "fn f() { Semaphore.with() }",
+        "fn f() { Atomic.new(1) }",
+        "fn f() { Task.join() }",
+        "fn f() { Task.timeout() }",
+        "fn f() { Semaphore.new(1) }",
+        "fn f(x: Int) -> Bool { x in 0..<10 }",
+    ]);
+}
+
+#[test]
+fn associated_bounds_and_dyn_invariance() {
+    assert_same(&[
+        "struct Box[T] { v: T } impl[T: Send] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() -> Box[Int] { Box[Int].of(1) }",
+        "trait Mk { fn make() -> Self } struct Box[T] {} impl[T: Sync] Mk for Box[T] { fn make() -> Self { Box {} } } fn f() -> Box[Int] { Box[Int].make() }",
+        "trait Send {} struct Box[T] { v: T } impl[T: Send] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() -> Box[Int] { Box[Int].of(1) }",
+        "trait Show {} struct NoShow {} struct Box[T] {} impl[T: Show] Default for Box[T] { fn default() -> Self { Box {} } } fn f() -> Box[NoShow] { Box[NoShow].default() }",
+        "trait Show {} struct NoShow {} struct Box[T] { v: T } impl[T: Show] Show for Box[T] {} fn f(b: Box[NoShow]) -> dyn Show { b }",
+        "trait Show {} struct Box[T] { v: T } impl[T: Send] Show for Box[T] {} fn f(b: Box[Int]) -> dyn Show { b }",
+        "trait Show {} struct Box[T] { v: T } impl[T: Sync] Show for Box[T] {} fn f(b: Box[Cell[Int]]) -> dyn Show { b }",
+        "trait A {} struct D {} impl A for D {} fn f(x: Option[D]) -> Option[dyn A] { x }",
+        "trait Show {} fn f(x: Option[dyn Show + Send]) -> Option[dyn Show] { x }",
+        "trait A {} struct D {} impl A for D {} fn f() { let x: Option[dyn A] = Some(D {}) }",
+        "trait A { fn f(self: Self) -> Self } trait B: A {} fn g(x: dyn B) {}",
+        "trait A { fn f(self: Self) -> Self } trait B: A {} trait C: B {} fn g(x: dyn C) {}",
+        "fn f() -> BinaryHeap[Int] { BinaryHeap.nope() }",
+        "struct Mutex {} impl Mutex { fn new(v: Int) -> Self { Mutex {} } } fn f() -> Mutex { Mutex.new(1) }",
+        "enum Channel { Closed } fn f() { Channel.recv() }",
+    ]);
+}
+
+#[test]
+fn imported_generic_associated_calls() {
+    let lib = "module lib\npub struct Item {} pub struct Box[T] { pub v: T } impl[T] Box[T] { pub fn of(v: T) -> Box[T] { Box { v } } fn secret(v: T) -> T { v } }";
+    let entries = [
+        "import lib\nstruct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() -> Box[lib.Item] { Box[lib.Item].of(lib.Item {}) }",
+        "import lib\nfn f() -> lib.Box[lib.Item] { lib.Box[lib.Item].of(lib.Item {}) }",
+        "import lib\nfn f() -> lib.Box[Array[lib.Item]] { lib.Box[Array[lib.Item]].of([lib.Item {}]) }",
+        "import lib\nfn f() -> U8 { lib.Box[U8].of(200).v }",
+        "import lib\nfn f() -> Int { lib.Box.secret(1) }",
+    ];
+    let packages = entries
+        .iter()
+        .map(|e| vec![("@".into(), (*e).into()), ("lib".into(), lib.into())])
+        .collect::<Vec<_>>();
+    let failures = compare(&entries.map(String::from), &packages);
+    assert!(failures.is_empty(), "{failures:?}");
 }

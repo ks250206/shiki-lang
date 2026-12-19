@@ -39,7 +39,7 @@ pub enum Ty {
   TyFn(Array[Ty], Ty, Row),
   TyVar(Int),
   TyDyn(String),
-  // A type outside this stage (tensors, quantities, ...), by its text.
+  // Atomic display text, including canonical SI dimensions and Nat literals.
   TyOther(String),
 }
 
@@ -86,7 +86,7 @@ pub fn show(t: Ty) -> String {
     Ty.TyStrView => "StrView",
     Ty.TyFixed(n) => n,
     Ty.TyNarrow(n) => n,
-    Ty.TyParam(n) => n,
+    Ty.TyParam(n) => n.replace("$", ""),
     Ty.TyNamed(n, args) => {
       if args.is_empty() {
         n
@@ -122,6 +122,7 @@ pub fn show(t: Ty) -> String {
     },
     Ty.TyVar(_) => "_",
     Ty.TyDyn(n) => "dyn " + n,
+    Ty.TyOther("Celsius") | Ty.TyOther("Fahrenheit") => "Kelvin",
     Ty.TyOther(text) => text,
   }
 }
@@ -357,6 +358,27 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
     _ => (),
   }
   let fail = Mismatch { code: "SHK-T001", message: "expected " + show(resolve(inf, left)) + ", found " + show(resolve(inf, right)) }
+  // Rust unifies concrete scientific types as a single value. Keep
+  // the full type in diagnostics, while symbolic axes still unify below.
+  if let Ty.TyNamed(name, _) = left {
+    if name == "Tensor" && (has_param(left) || has_param(right) || has_var(left) || has_var(right)) {
+      if let Ty.TyNamed("Tensor", ys) = right {
+        let xs = parts(left)
+        if xs.len() != ys.len() || xs[0] != ys[0] {
+          return Err(Mismatch { code: "SHK-T009", ..fail })
+        }
+        let mut current = inf
+        for i in 1..<xs.len() { current = unify(current, xs[i], ys[i])? }
+        return Ok(current)
+      }
+    }
+    if name == "Quantity" || name == "Complex" || name == "Tensor" && !has_var(left) && !has_var(right) {
+      if show(left) == show(right) {
+        return Ok(inf)
+      }
+      return Err(fail)
+    }
+  }
   match (left, right) {
     (Ty.TyFn(a, r, e), Ty.TyFn(b, s, f)) => {
       if a.len() != b.len() {
@@ -376,6 +398,17 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
       let ys = parts(right)
       if xs.is_empty() || head(left) != head(right) || xs.len() != ys.len() {
         return Err(fail)
+      }
+      if head(left) == "named Vector" || head(left) == "named Matrix" {
+        for i in 1..<xs.len() {
+          match (follow(inf, xs[i]), follow(inf, ys[i])) {
+            (Ty.TyOther(m), Ty.TyOther(n)) if m != n => return Err(Mismatch { code: "SHK-T009", ..fail }),
+            _ => (),
+          }
+        }
+        let mut current = inf
+        for i in 1..<xs.len() { current = unify(current, xs[i], ys[i])? }
+        return unify(current, xs[0], ys[0])
       }
       let mut current = inf
       for i in 0..<xs.len() { current = unify(current, xs[i], ys[i])? }
@@ -537,6 +570,23 @@ pub fn named(name: String, args: Array[Ty]) -> Ty {
 
 pub fn is_fixed(name: String) -> Bool {
   ["I8", "I16", "I32", "I128", "U8", "U16", "U32", "U64", "U128"].contains(name)
+}
+
+// Zero denotes an invalid shape. Symbolic axes have minimum size one.
+pub fn shape_size(t: Ty) -> Int {
+  let a = parts(t)
+  if a.len() < 2 || a.len() > 9 {
+    return 0
+  }
+  let mut count = 1
+  for i in 1..<a.len() {
+    let n = show(a[i]).to_int().unwrap_or(1)
+    if n <= 0 || n > 1048576 / count {
+      return 0
+    }
+    count *= n
+  }
+  count
 }
 
 @test

@@ -1194,8 +1194,14 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         }
       }
       let mut args: Array[types.Ty] = []
-      for child in cx.arena[id].children { args = args.push(inferred(cx, child)?) }
-      let (jobs, index) = mono.request(s.jobs, i, f, args, result, at)?
+      let mut written: Array[types.Ty] = []
+      for child in cx.arena[id].children {
+        if let Syntax.Annotation(a) = cx.arena[child].kind {
+          let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+          written = written.push(types.substitute(t, cx.names, cx.args))
+        } else { args = args.push(inferred(cx, child)?) }
+      }
+      let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_instance(s.jobs, i, written, at)? }
       return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, at)?))
     }
   }
@@ -1863,6 +1869,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     _ => false,
   }
   for child in c {
+    if let Syntax.Annotation(_) = cx.arena[child].kind { continue }
     let (next, v) = expr(cx, s, child)?
     if next.current < 0 {
       return Ok((next, -1))

@@ -1,6 +1,7 @@
 module parser
 
 import ast
+import units as si
 import derive
 import layout
 import ast.{Tree, Node, Span, Name, TypeExpr, TypeKind, Effects, Visibility, Attribute, TypeParam, Param, Prototype, Function, Expr, ExprKind, Syntax, Statement, Pattern, Program}
@@ -17,11 +18,13 @@ struct Input {
   ts: Array[Token],
   w: Array[String],
   close: Array[Int],
+  open: Array[Int],
   errors: Array[Diagnostic],
   payloads: Map[String, String],
   positional: Set[String],
   statics: Set[String],
   aliases: Set[String],
+  locals: Set[String],
   shared: Set[String],
   contextual_records: Set[String],
   operation_names: Set[String],
@@ -46,6 +49,7 @@ fn prepare(l: Lexed) -> Input {
   let mut ts: Array[Token] = []
   let mut w: Array[String] = []
   let mut close: Array[Int] = []
+  let mut open: Array[Int] = []
   let mut stack: Array[Int] = []
   let mut errors = l.diagnostics
   let mut mismatch = false
@@ -61,6 +65,7 @@ fn prepare(l: Lexed) -> Input {
     ts = ts.push(t)
     w = w.push(s)
     close = close.push(i)
+    open = open.push(i)
     if opening(s) {
       if n >= 97 && errors.is_empty() { errors = errors.push(error(t, "syntax nesting limit exceeded")) }
       stack = stack.push(i)
@@ -72,6 +77,7 @@ fn prepare(l: Lexed) -> Input {
       }
       let n = stack.len()
       if n > 0 && closer(w[stack[n - 1]]) == s {
+        open[i] = stack[n - 1]
         close[stack[n - 1]] = i
         stack = stack[0..<n - 1]
       } else {
@@ -157,7 +163,7 @@ fn prepare(l: Lexed) -> Input {
     if opening(word) { level += 1 }
     else if level > 0 && (word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  Input { concrete: true, source: l.source, ts, w, close, errors, payloads, positional, statics, aliases, shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
+  Input { concrete: true, source: l.source, ts, w, close, open, errors, payloads, positional, statics, aliases, locals: Set.new(), shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
 }
 
 fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
@@ -383,10 +389,11 @@ fn arms(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
       continue
     }
     let arm = read_pattern(p, i, b, depth)
+    let scope = bind_pattern(p, arm.nodes)
     nodes = nodes.concat(arm.nodes)
     i = arm.pos
     if i < b && p.w[i] == "if" {
-      let guard = expr(p, i + 1, b, 1, depth + 1)
+      let guard = expr(scope, i + 1, b, 1, depth + 1)
       nodes = nodes.concat(guard.nodes)
       i = guard.pos
     }
@@ -395,7 +402,7 @@ fn arms(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
     }
     let head = nl(p, i + 1)
     let yielding = head + 1 < b && p.w[head] == "yield" && p.w[head + 1] != "(" && !sep(p.w[head + 1])
-    let body = expr(p, if yielding { head + 1 } else { head }, b, 1, depth + 1)
+    let body = expr(scope, if yielding { head + 1 } else { head }, b, 1, depth + 1)
     nodes = nodes.concat(body.nodes)
     if yielding { nodes = nodes.push(tagged(p, "Shorthand", head, body.pos, "ArmYield")) }
     i = body.pos
@@ -612,6 +619,103 @@ fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] {
   nodes
 }
 
+fn unit_failure(p: Input, i: Int, message: String) -> Parsed {
+  let d = Diagnostic { code: "SHK-T010", ..error(p.ts[i], message) }
+  Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i) }], pos: i }
+}
+
+// Pattern nodes include nested payloads and shorthand fields. Each caller
+// extends its own copy of the scope, leaving siblings and initializers intact.
+fn bind_pattern(p: Input, nodes: Array[Node]) -> Input {
+  let mut locals = p.locals
+  for n in nodes {
+    if n.kind != "Pattern" { continue }
+    let a = index(p, n.start)
+    let w = p.w[a]
+    if w == "mut" || w == ".." {
+      if p.ts[a + 1].start < n.end { locals = locals.insert(p.w[a + 1]) }
+    } else if ident(p, a) && w != "_" && (p.w[a + 1] == "@" || p.ts[a].end == n.span_end && !w.get(0).unwrap().is_uppercase() && !p.units.contains(w)) {
+      locals = locals.insert(w)
+    }
+  }
+  Input { locals, ..p }
+}
+
+fn starts_unit(p: Input, start: Int) -> Bool {
+  let mut i = start
+  while i < p.w.len() && p.w[i] == "(" { i += 1 }
+  if i + 1 >= p.w.len() {
+    return false
+  }
+  let key = p.w[i]
+  let next = p.w[i + 1]
+  if p.locals.contains(key) {
+    return false
+  }
+  if next == "[" { si.prefix(key.to_lower()) != None } else { [")", "*", "/", "^", ","].contains(next) && si.known(key) }
+}
+
+// Translate wire symbols to source units, sharing the checked arithmetic.
+pub fn wire_dimension(raw: String) -> Result[String, String] {
+  let mut text = ""
+  let mut superscript = false
+  for c in raw.trim().chars() {
+    let digit = match c.to_string() {
+      "⁰" => "0", "¹" => "1", "²" => "2", "³" => "3", "⁴" => "4",
+      "⁵" => "5", "⁶" => "6", "⁷" => "7", "⁸" => "8", "⁹" => "9",
+      "⁻" => "-", _ => "",
+    }
+    if digit != "" {
+      if !superscript { text += "^" }
+      text += digit
+    } else {
+      if superscript { text += " " }
+      text += c.to_string()
+    }
+    superscript = digit != ""
+  }
+  if text == "" {
+    return Err("unit string must be nonempty")
+  }
+  let mut words: Array[String] = []
+  let mut token = ""
+  let mut exponent = false
+  for c in (text + " ").chars() {
+    let mark = c.to_string()
+    if c.is_whitespace() || ["*", "·", "/", "(", ")", "[", "]", "^"].contains(mark) {
+      if token != "" {
+        if mark == "[" {
+          if si.prefix(token.to_lower()) == None {
+            return Err("unknown SI prefix '" + token + "'")
+          }
+          words = words.push(token)
+        } else if exponent { words = words.push(token) }
+        else { words = words.push(si.wire_atom(token)?) }
+        token = ""
+        exponent = false
+      }
+      if !c.is_whitespace() {
+        words = words.push(match mark { "·" => "*", _ => mark })
+        exponent = mark == "^"
+      }
+    } else { token += mark }
+  }
+  let p = prepare(lexer.lex(words.join(" ")))
+  if !p.errors.is_empty() {
+    return Err("expected ')' in unit expression")
+  }
+  let parsed = unit_syntax(p, 0, 0)
+  for n in parsed.nodes {
+    if let Some(d) = n.issue {
+      return Err(d.message)
+    }
+  }
+  if parsed.pos != p.w.len() - 1 {
+    return Err("unexpected trailing unit text " + p.w[parsed.pos])
+  }
+  Ok(si.canonical_name(unit(p, 0, parsed.pos).dimension))
+}
+
 // A unit expression of Quantity[F64, ...] (`Parser::unit`).
 fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
   let mut i = a
@@ -632,6 +736,11 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
       if !ident(p, i) {
         return invalid(p, i, "expected identifier")
       }
+      let valid = if p.w[i + 1] == "[" { si.prefix(p.w[i].to_lower()) != None } else { si.known(p.w[i]) }
+      if !valid {
+        let d = Diagnostic { code: "SHK-T010", ..error(p.ts[i], "unknown SI unit or prefix") }
+        return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i + 1) }], pos: i }
+      }
       i += 1
       if p.w[i] == "[" {
         let inner = unit_syntax(p, i + 1, depth + 1)
@@ -647,7 +756,8 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
     if p.w[i] == "^" {
       i += 1
       if p.w[i] == "-" { i += 1 }
-      if p.ts[i].kind != Kind.Int {
+      let limit = if p.w[i - 1] == "-" { 32768 } else { 32767 }
+      if p.ts[i].kind != Kind.Int || p.w[i].to_int().unwrap_or(32769) > limit {
         let d = Diagnostic { code: "SHK-T010", ..error(p.ts[i], "expected a signed 16-bit exponent") }
         return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i) }], pos: i }
       }
@@ -655,6 +765,10 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
     }
     if p.w[i] != "*" && p.w[i] != "/" { break }
     i += 1
+  }
+  let u = unit(p, a, i)
+  if u.issue != "" {
+    return unit_failure(p, u.at, u.issue)
   }
   Parsed { nodes: [], pos: i }
 }
@@ -933,8 +1047,50 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       i = body.pos
       special = "Quantifier"
     }
-  } else if (w == "Quantity" || w == "Tensor") && i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && (p.w[p.close[i] + 1] == "(" || p.w[p.close[i] + 1] == "." && p.close[i] + 3 < b && p.w[p.close[i] + 2].starts_with("from_")) {
+  } else if (w == "Quantity" || w == "Tensor") && i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && (p.w[p.close[i] + 1] == "(" || p.w[p.close[i] + 1] == "." && p.close[i] + 3 < b && ident(p, p.close[i] + 2) && p.w[p.close[i] + 3] == "(") {
     let end = p.close[i]
+    if w == "Quantity" && i + 3 < end {
+      if p.w[i + 1] != "F64" {
+        return invalid(p, i + 3, "quantities require F64")
+      }
+      let u = unit_syntax(p, i + 3, depth + 1)
+      if has_failure(u.nodes) {
+        return u
+      }
+      if p.w[end + 1] == "." && p.w[end + 2] != "from_csv" {
+        let method = p.w[end + 2]
+        let value = unit(p, i + 3, end)
+        let prefix = if method.starts_with("from_") { si.prefix(method.substring(5, method.len()).unwrap()) } else { None }
+        if let Some((factor, _)) = prefix {
+          let scale = factor * value.scale
+          if value.offset != 0.0 || !scale.is_finite() || scale <= 0.0 {
+            return unit_failure(p, end + 2, "invalid SI input prefix")
+          }
+        } else {
+          let d = Diagnostic { code: "SHK-T010", ..error(p.ts[end + 2], "unknown SI input prefix") }
+          return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: end + 2 }
+        }
+      }
+    }
+    if w == "Tensor" && p.w[end + 1] == "." && p.w[end + 2] != "from_csv" {
+      return invalid(p, end + 3, "expected from_csv")
+    }
+    if w == "Tensor" && i + 3 < end {
+      if !["F16", "BF16", "F32", "F64"].contains(p.w[i + 1]) {
+        return invalid(p, i + 3, "tensor requires F16, BF16, F32 or F64")
+      }
+      let mut j = i + 3
+      let mut count = 1
+      while j < end {
+        let n = match p.w[j].to_int() { Some(n) => n, None => return invalid(p, j, "expected decimal tensor dimension") }
+        if n <= 0 || n > 1048576 / count || j >= i + 19 {
+          let d = Diagnostic { code: "SHK-T009", ..error(p.ts[a], "expected 1–8 positive dimensions and at most 1048576 elements") }
+          return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: a }
+        }
+        count *= n
+        j += 2
+      }
+    }
     let args = if p.w[end + 1] == "." { end + 3 } else { end + 1 }
     if p.w[args] == "(" && p.close[args] > args && p.close[args] < b {
       nodes = arguments(p, args + 1, p.close[args], depth)
@@ -961,13 +1117,14 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       return Parsed { nodes: nodes.push(failure(p, binding.pos, "expected 'in'")), pos: binding.pos }
     }
     let seq = pratt(p, binding.pos + 1, b, 1, depth + 1, false)
+    let scope = bind_pattern(p, binding.nodes)
     let spec = clauses(p, seq.pos, b, depth)
     nodes = binding.nodes.concat(seq.nodes).concat(spec.nodes)
     i = spec.pos
     if i >= b || p.w[i] != "{" {
       return Parsed { nodes: nodes.push(failure(p, i, "expected '{'")), pos: i }
     }
-    let body = block(p, i, p.close[i], depth + 1)
+    let body = block(scope, i, p.close[i], depth + 1)
     nodes = nodes.concat(body.nodes)
     i = body.pos
   } else if w == "fn" || params > i {
@@ -975,14 +1132,19 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       return Parsed { nodes: nodes.push(failure(p, params, "expected '('")), pos: params }
     }
     let stop = p.close[params]
+    let mut scope = p
     i = params + 1
     while i < stop {
-      if ident(p, i) && [",", ":", ")"].contains(p.w[i + 1]) { i += 1 }
+      if ident(p, i) && [",", ":", ")"].contains(p.w[i + 1]) {
+        scope = Input { locals: scope.locals.insert(p.w[i]), ..scope }
+        i += 1
+      }
       else {
         let binding = read_pattern(p, i, stop, depth + 1)
         if binding.pos == i {
           return binding
         }
+        scope = bind_pattern(scope, binding.nodes)
         if p.concrete { nodes = nodes.concat(binding.nodes) }
         i = binding.pos
       }
@@ -1022,7 +1184,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     if i >= b || p.w[i] != "{" {
       return Parsed { nodes: nodes.push(failure(p, i, "expected '{'")), pos: i }
     }
-    let body = block(p, i, p.close[i], depth + 1)
+    let body = block(scope, i, p.close[i], depth + 1)
     nodes = nodes.concat(body.nodes)
     i = body.pos
   } else if (w == "match" || w == "if" || w == "while") && i < b {
@@ -1042,10 +1204,11 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       }
     }
     let mut cond = pratt(p, i, first_end, if binding { 6 } else { 1 }, depth + 1, false)
+    let mut scope = bind_pattern(p, nodes)
     if binding && cond.pos < first_end && p.w[cond.pos] == "&&" {
       let mut aliases = p.aliases
       for n in nodes { if n.kind == "Pattern" { aliases = aliases.remove(p.w[index(p, n.start)]) } }
-      let scope = Input { aliases, ..p }
+      scope = Input { aliases, ..scope }
       while cond.pos < first_end && p.w[cond.pos] == "&&" {
         let guard = pratt(scope, cond.pos + 1, first_end, if p.concrete { 6 } else { 1 }, depth + 1, false)
         cond = Parsed { nodes: cond.nodes.concat(guard.nodes), pos: guard.pos }
@@ -1058,10 +1221,11 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
         let eq = until(p, start, b, ["="])
         if eq >= b { break }
         let pat = pattern(p, start, eq, depth + 1)
-        let val = pratt(p, eq + 1, b, 6, depth + 1, false)
+        let val = pratt(scope, eq + 1, b, 6, depth + 1, false)
+        scope = bind_pattern(scope, pat)
         cond = Parsed { nodes: cond.nodes.concat(pat).concat(val.nodes), pos: val.pos }
         if cond.pos + 1 < b && p.w[cond.pos] == "&&" && p.w[cond.pos + 1] != "let" {
-          let guard = pratt(p, cond.pos + 1, b, 6, depth + 1, false)
+          let guard = pratt(scope, cond.pos + 1, b, 6, depth + 1, false)
           cond = Parsed { nodes: cond.nodes.concat(guard.nodes), pos: guard.pos }
         }
       }
@@ -1075,7 +1239,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       let stop = p.close[open]
       nodes = nodes.concat(cond.nodes).concat(spec.nodes)
       if w == "match" { nodes = nodes.concat(arms(p, open + 1, stop, depth + 1)) }
-      else { nodes = nodes.concat(block(p, open, stop, depth + 1).nodes) }
+      else { nodes = nodes.concat(block(scope, open, stop, depth + 1).nodes) }
       i = stop + 1
       if w == "if" && nl(p, i) < b && p.w[nl(p, i)] == "else" {
         let other = nl(p, nl(p, i) + 1)
@@ -1277,8 +1441,28 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       } else if i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
         tag = "Method " + p.w[i - 1]
         let mut start = i + 1
-        if p.concrete && ["to", "format_unit"].contains(p.w[i - 1]) && start < p.close[i] && (p.w[start] == "eV" || p.w[start].get(0).unwrap().is_uppercase()) {
-          start = until(p, start, p.close[i], [","]) + 1
+        if ["to", "format_unit"].contains(p.w[i - 1]) && start < p.close[i] && starts_unit(p, start) {
+          tag = "Method @" + p.w[i - 1]
+          let u = unit_syntax(p, start, depth + 1)
+          if has_failure(u.nodes) {
+            return u
+          }
+          let end = p.close[i]
+          if p.w[i - 1] == "format_unit" {
+            if p.w[u.pos] != "," {
+              return invalid(p, u.pos, "expected ','")
+            }
+            if u.pos + 1 == end {
+              return invalid(p, end, "expected expression")
+            }
+            let stop = until(p, u.pos + 1, end, [","])
+            if stop + 1 < end {
+              return invalid(p, stop + 1, "expected ')'")
+            }
+          } else if u.pos != end && !(u.pos + 1 == end && p.w[u.pos] == ",") {
+            return invalid(p, if p.w[u.pos] == "," { u.pos + 1 } else { u.pos }, "expected ')'")
+          }
+          if p.concrete { start = u.pos + 1 }
         }
         nodes = nodes.concat(arguments(p, start, p.close[i], depth))
         i = p.close[i] + 1
@@ -1326,7 +1510,8 @@ fn assignment(w: String) -> Bool {
 
 struct Region { pos: Int, nodes: Array[Node], errors: Array[Diagnostic] }
 
-fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
+fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
+  let mut p = outer
   let mut nodes: Array[Node] = []
   let mut errors: Array[Diagnostic] = []
   let mut i = a + 1
@@ -1372,21 +1557,23 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
     if p.w[i] == "use" {
       let arrow = until(p, i + 1, b, ["<", "\n", ";"])
       if arrow + 2 < b && p.w[arrow] == "<" && p.w[arrow + 1] == "-" {
-        if p.concrete {
-          let mut at = i + 1
-          while at < arrow {
-            let binding = read_pattern(p, at, arrow, depth + 1)
-            nodes = nodes.concat(binding.nodes)
-            at = binding.pos + 1
-          }
+        let mut scope = p
+        let mut at = i + 1
+        while at < arrow {
+          let binding = read_pattern(p, at, arrow, depth + 1)
+          scope = bind_pattern(scope, binding.nodes)
+          if p.concrete { nodes = nodes.concat(binding.nodes) }
+          at = binding.pos + 1
         }
         let call = expr(p, arrow + 2, b, 1, depth + 1)
         nodes = nodes.concat(call.nodes).push(tagged(p, "Statement", i, call.pos, "Use"))
+        p = scope
         i = call.pos
         continue
       }
     }
     let mark = nodes.len()
+    let mut scope = p
     let mut stmt = false
     if p.w[i] == "let" {
       stmt = true
@@ -1394,9 +1581,13 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
       if p.w[i] == "mut" { i += 1 }
       if i >= b || p.w[i] == "=" || lexer.is_reserved(p.w[i]) { issue = Some(error(p.ts[i], "expected identifier")) }
       if p.w[i] == "local" && i + 1 < b && !["=", ":"].contains(p.w[i + 1]) { i += 1 }
-      if i < b && ident(p, i) && (i + 1 == b || ["=", ":", ";", "\n"].contains(p.w[i + 1])) { i += 1 }
+      if i < b && ident(p, i) && (i + 1 == b || ["=", ":", ";", "\n"].contains(p.w[i + 1])) {
+        scope = Input { locals: p.locals.insert(p.w[i]), ..p }
+        i += 1
+      }
       else if issue == None {
         let binding = read_pattern(p, i, b, depth)
+        scope = bind_pattern(p, binding.nodes)
         nodes = nodes.concat(binding.nodes)
         i = binding.pos
         for n in binding.nodes { if n.kind == "Failure" { issue = n.issue
@@ -1469,6 +1660,7 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
         }
       },
       None => {
+        p = scope
         if stmt || nl(p, i) < b {
           if !stmt { i = nl(p, i) }
           nodes = nodes.push(node(p, "Statement", start, i))
@@ -1792,6 +1984,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Pa
     return Parsed { nodes: nodes.push(failure(p, i, "expected '('")), pos: i }
   }
   let stop = if p.close[i] == i { b } else { p.close[i] }
+  let mut locals = p.locals
   let mut callbacks: Array[Int] = []
   let mut tails: Array[String] = []
   i += 1
@@ -1807,7 +2000,11 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Pa
     if colon == stop || p.w[colon] != ":" {
       return Parsed { nodes: nodes.push(failure(p, colon, "expected ':'")), pos: colon }
     }
-    if colon > i + 1 { nodes = nodes.concat(pattern(p, i, colon, 0)) }
+    if colon > i + 1 {
+      let pat = pattern(p, i, colon, 0)
+      nodes = nodes.concat(pat)
+      locals = bind_pattern(Input { locals, ..p }, pat).locals
+    } else { locals = locals.insert(p.w[i]) }
     if p.w[colon + 1] == "fn" || p.w[colon + 1] == "async" {
       let effects_at = until(p, colon + 1, stop, ["effects", ","])
       match row(p, effects_at).tail {
@@ -1873,7 +2070,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Pa
     }
     // The body follows the last clause, so a clause starts no record
     // literal (`ensures result > N { N + 1 }`), as in the Rust parser.
-    let clause = pratt(p, start, b, 1, depth, false)
+    let clause = pratt(Input { locals, ..p }, start, b, 1, depth, false)
     nodes = nodes.concat(clause.nodes)
     i = clause.pos
     if i == b {
@@ -1896,7 +2093,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Pa
     aliases = aliases.remove(p.w[j])
     j = until(p, j, stop, [","]) + 1
   }
-  let body = block(Input { aliases, ..p }, i, p.close[i], depth)
+  let body = block(Input { aliases, locals, ..p }, i, p.close[i], depth)
   if h.asynchronous && !asynchronous {
     let d = Diagnostic { code: "SHK-E001", ..error(p.ts[key], "async fn requires the Async effect") }
     return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", key, body.pos) }], pos: body.pos }
@@ -2735,50 +2932,79 @@ fn types(p: Input, open: Int) -> Array[TypeExpr] {
   out
 }
 
-struct UnitExpr { dimension: String, scale: F64, symbol: String, offset: F64 }
+const COMPOUND: String = "use Kelvin or a temperature difference in a compound unit"
+struct UnitExpr { issue: String, at: Int, dimension: String, scale: F64, symbol: String, offset: F64 }
 
 // Keep unit names in sync with numeric_type in crates/shiki-syntax/src/parser.rs.
 fn unit(p: Input, a: Int, b: Int) -> UnitExpr {
   let mut i = a
-  let mut left = UnitExpr { dimension: "One", scale: 1.0, symbol: "", offset: 0.0 }
+  let mut left = UnitExpr { issue: "", at: a, dimension: "One", scale: 1.0, symbol: "", offset: 0.0 }
   while i < b {
+    let operator = i
     let op = if i == a { "" } else { p.w[i] }
     if i != a { i += 1 }
     if i >= b { break }
     let w = p.w[i]
-    let mut dim = match w { "Celsius" => "Kelvin", "Hz" => "Hertz", "Hour" => "Second", "Gram" => "Kilogram", "eV" => "Joule", _ => w }
-    let mut scale = match w { "Hour" => 3600.0, "Gram" => 0.001, "eV" => 1.602176634e-19, _ => 1.0 }
-    let mut symbol = match w { "Hour" => "h", "Ampere" => "A", "Gram" => "g", "Meter" => "m", "Siemens" => "S", _ => w }
+    let (base, factor, label) = si.unit_name(w)
+    let mut dim = base
+    let mut scale = factor
+    let mut symbol = label
+    let mut offset = match w { "Celsius" => 273.15, "Fahrenheit" => 273.15 - 32.0 * scale, _ => 0.0 }
     if w == "(" || i + 1 < b && p.w[i + 1] == "[" {
       let j = if w == "(" { i } else { i + 1 }
       let inner = unit(p, j + 1, p.close[j])
+      if inner.issue != "" {
+        return inner
+      }
+      if w != "(" && inner.offset != 0.0 {
+        return UnitExpr { issue: COMPOUND, at: i, ..left }
+      }
       dim = inner.dimension
-      scale = inner.scale * match w { "Milli" => 0.001, "Centi" => 0.01, "Kilo" => 1000.0, _ => 1.0 }
-      symbol = match w { "Milli" => "m", "Centi" => "c", "Kilo" => "k", _ => "" } + inner.symbol
+      let (multiplier, prefix) = si.prefix(w.to_lower()).unwrap_or((1.0, ""))
+      scale = inner.scale * multiplier
+      if !scale.is_finite() || scale <= 0.0 {
+        return UnitExpr { issue: "unit scale outside F64 range", at: i, ..left }
+      }
+      offset = inner.offset
+      let wrapped = w == "(" || ["·", "/", "²", "³", "^"].iter().any(fn(mark: String) { inner.symbol.contains(mark) })
+      symbol = prefix + (if wrapped { "(" + inner.symbol + ")" } else { inner.symbol })
       i = p.close[j]
     }
     i += 1
     if i + 1 < b && p.w[i] == "^" {
-      if p.w[i + 1] == "2" {
-        scale *= scale
-        symbol += "²"
-        if dim == "Meter" { dim = "SquareMeter" }
-      } else if p.w[i + 1] == "-" && i + 2 < b {
-        if dim == "Second" { dim = "Hertz" }
-        i += 1
+      let negative = p.w[i + 1] == "-"
+      if negative { i += 1 }
+      let n = p.w[i + 1].to_int().unwrap_or(0) * (if negative { -1 } else { 1 })
+      if offset != 0.0 {
+        return UnitExpr { issue: COMPOUND, at: i + 1, ..left }
+      }
+      dim = si.power(dim, n)
+      if dim == "" {
+        return UnitExpr { issue: "expected a signed 16-bit exponent", at: i + 1, ..left }
+      }
+      if symbol.contains("/") || symbol.contains("²") || symbol.contains("³") { symbol = "(" + symbol + ")" }
+      symbol += match n { 2 => "²", 3 => "³", _ => "^" + n.to_string() }
+      scale = si.scale_power(scale, n)
+      if !scale.is_finite() || scale <= 0.0 {
+        return UnitExpr { issue: "unit scale outside F64 range", at: i + 1, ..left }
       }
       i += 2
     }
     if op != "" {
-      dim = match left.dimension + op + dim {
-        "SquareMeter/Meter" => "Meter", "Volt/Ampere" => "Ohm", "Siemens/Meter" => "SiemensPerMeter",
-        "Ampere*Second" => "Coulomb", "Coulomb/Kilogram" => "kg^-1 s^1 A^1", "Ampere/SquareMeter" => "m^-2 A^1",
-        _ => left.dimension + op + dim,
+      if offset != 0.0 || left.offset != 0.0 {
+        return UnitExpr { issue: COMPOUND, at: operator, ..left }
+      }
+      dim = si.combine(left.dimension, op, dim)
+      if dim == "" {
+        return UnitExpr { issue: "dimension exponent overflow", at: operator, ..left }
       }
       scale = if op == "/" { left.scale / scale } else { left.scale * scale }
       symbol = left.symbol + (if op == "/" { "/" } else if symbol == "h" && left.symbol.ends_with("A") { "" } else { "·" }) + symbol
     }
-    left = UnitExpr { dimension: dim, scale, symbol, offset: if w == "Celsius" { 273.15 } else { 0.0 } }
+    if !scale.is_finite() || scale <= 0.0 {
+      return UnitExpr { issue: "unit scale outside F64 range", at: operator, ..left }
+    }
+    left = UnitExpr { issue: "", at: operator, dimension: dim, scale, symbol, offset }
   }
   left
 }
@@ -3530,9 +3756,9 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         }
       }
     }
-    if (n.tag == "Method format_unit" || n.tag == "Method to") && children.len() >= 2 {
-      let start = index(p, arena[children[1]].span.start)
-      if ["Milli", "Centi", "Kilo", "eV", "Hour", "Gram", "Celsius"].contains(p.w[start]) {
+    if n.tag.starts_with("Method @") && children.len() >= 2 {
+      let start = p.open[b - 1] + 1
+      if start >= 2 {
         let stop = until(p, start, b - 1, [","])
         let u = unit(p, start, stop)
         let at = span(p, start, stop)
@@ -3541,7 +3767,7 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Construct("Quantity[F64, " + u.dimension + "]", false)), children: [first_arg] })
         arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Float(u.offset))), children: [] })
         let mut args = [children[0], first_arg + 1, first_arg + 2]
-        if n.tag == "Method format_unit" {
+        if n.tag == "Method @format_unit" {
           args = args.push(arena.len()).push(children[children.len() - 1])
           arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(u.symbol))), children: [] })
         }
@@ -3559,8 +3785,9 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         let u = unit(p, a + 4, end)
         scale = u.scale
         offset = u.offset
-        if method == "from_milli" { scale *= 0.001 }
-        if method == "from_kilo" { scale *= 1000.0 }
+        if method.starts_with("from_") {
+          if let Some((factor, _)) = si.prefix(method.substring(5, method.len()).unwrap()) { scale *= factor }
+        }
         args = ["F64", u.dimension]
       } else {
         for part in words(p, a + 2, end) { args = args.push(part.text) }
@@ -3842,6 +4069,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
   let params_start = until(p, key + 1, b, ["("])
   let mut params: Array[Param] = []
   let mut bindings: Array[Int] = []
+  let mut locals = p.locals
   let mut i = params_start + 1
   while i < p.close[params_start] {
     let end = until(p, i, p.close[params_start], [","])
@@ -3858,11 +4086,14 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
     }
     if i < end {
       let mut key = name(p, i)
+      if i + 1 == colon { locals = locals.insert(key.text) }
       if mutable || i + 1 < colon {
         let start = if mutable { i - 1 } else { i }
         let text = if mutable && p.w[i] == "self" { "self" } else { "param$" + params.len().to_string() }
         key = Name { text, span: span(p, start, colon) }
-        arena = lower(l, p, pattern(p, i, colon, 0), arena)?
+        let pat_nodes = pattern(p, i, colon, 0)
+        locals = bind_pattern(Input { locals, ..p }, pat_nodes).locals
+        arena = lower(l, p, pat_nodes, arena)?
         let pat = arena.len() - 1
         if mutable { arena[pat] = Expr { span: key.span, ..arena[pat] } }
         arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
@@ -3897,7 +4128,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       effect_row = row(p, i)
       i = p.close[i + 1] + 1
     } else if w == "requires" || w == "ensures" || w == "decreases" {
-      let clause = pratt(p, nl(p, i + 1), b, 1, 0, false)
+      let clause = pratt(Input { locals, ..p }, nl(p, i + 1), b, 1, 0, false)
       arena = lower(l, p, clause.nodes, arena)?
       if w == "requires" { preconditions = preconditions.push(arena.len() - 1) }
       else if w == "ensures" { postconditions = postconditions.push(arena.len() - 1) }
@@ -3915,7 +4146,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
   if i < b && p.w[i] == "{" {
     let mut aliases = p.aliases
     for param in params { aliases = aliases.remove(param.name.text) }
-    let scoped = Input { aliases, ..p }
+    let scoped = Input { aliases, locals, ..p }
     let body = block(scoped, i, p.close[i], 0)
     arena = lower(l, scoped, body.nodes, arena)?
     if !bindings.is_empty() {
