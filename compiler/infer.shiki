@@ -1218,6 +1218,11 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
   }
+  if n.text == "Csv.columns" {
+    let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
+    let data = Ty.TyArray(Ty.TyNamed(types.TUPLE, [Ty.TyString, cells]))
+    return apply(st, n, types.function([Ty.TyString, Ty.TyChar], Ty.TyResult(data, Ty.TyString)), args, false)
+  }
   if ["Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode", "Csv.encode", "Csv.decode", "Csv.encode_with", "Csv.decode_with", "Csv.encode_sorted", "Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
     let (st, data) = fresh(st)
     let decode = n.text.contains(".decode")
@@ -1332,14 +1337,22 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       if st.erased_body && !erased(s.function) {
         return Err(fail(st, n.span, "SHK-T005", "ghost functions can only call ghost functions, not '" + n.text + "'"))
       }
+      let first_bound = st.codec_bounds.len()
       let (st, t) = explicit_call(st, n, s, written)?
+      let last_bound = st.codec_bounds.len()
       let st = adopted(st, t, hint)
       let (st, result) = apply(st, n, t, args, true)?
       let mut st = st
       let mut result = result
-      for b in bounds_of(s.function.signature) {
-        if resolve.head(b.bound) != "Codec" { continue }
-        for key in params_of(res(st, t)) { st = witness(st, Ty.TyParam(key), e.span.end) }
+      // Only this callee's obligations carry its zero-width witness.
+      for i in first_bound..<last_bound {
+        let actual = res(st, st.codec_bounds[i].1)
+        if let Ty.TyParam(key) = actual {
+          if !codec_params(st).contains(key) {
+            return Err(fail(st, Span { start: e.span.end, end: e.span.end }, "SHK-T007", "a static trait call through " + key + " needs a bound on the function (Default, Parse, Codec or a trait that declares the associated function)"))
+          }
+        }
+        for key in params_of(actual) { st = witness(st, Ty.TyParam(key), e.span.end) }
       }
       match t {
         Ty.TyFn(ps, _, _) => {
@@ -1348,7 +1361,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
               if s.params[i] != Ty.TyParam(b.param.text) { continue }
               let actual = res(st, ps[i])
               let name = resolve.canonical(st.g, s.home, resolve.head(b.bound))
-              if s.function.signature.params.iter().any(fn(p: ast.Param) { p.name.text == "@" + b.param.text }) {
+              if name != "Codec" && s.function.signature.params.iter().any(fn(p: ast.Param) { p.name.text == "@" + b.param.text }) {
                 match actual {
                   Ty.TyParam(key) => match find_local(st, "@" + key) {
                     Some(index) => {
@@ -1912,7 +1925,7 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     }
   }
   if name == "Codec" {
-    return codec.check(st.g, t, st.generics, true, []) == None
+    return codec.check(st.g, t, codec_params(st), true, [], fn(x: Ty) { implemented(st, x, "Default") }) == None
   }
   let structural = ["Eq", "Hash", "Ord", "Display", "Default"].contains(name)
   let comparable = name == "Eq" || name == "Display"
@@ -3110,7 +3123,7 @@ fn token_text(source: lexer.Source, t: lexer.Token) -> String {
   out
 }
 
-fn guarded(st: St, q: String) -> Bool { st.g.functions.contains_key(q + "@try_from") }
+fn guarded(st: St, q: String) -> Bool { match st.g.records.get(q) { Some(r) => !r.source.invariants.is_empty(), None => false } }
 
 fn violates(program: ast.Program, r: ast.Struct, values: Map[String, comptime.Constant]) -> Bool {
   for predicate in r.invariants {
@@ -3170,6 +3183,10 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   if !st.g.records.contains_key(q) {
     return Err(unknown(st, n))
   }
+  let rec = st.g.records.get(q).unwrap()
+  if rec.home != st.m && rec.source.affine {
+    return Err(fail(st, n.span, "SHK-N004", "only the defining module can construct an affine record"))
+  }
   if columns && guarded(st, q) {
     return Err(fail(st, n.span, "SHK-T012", format("columns cannot be checked by the invariant of {0}; use Soa.from_array with rows built by {0}.try_from", q)))
   }
@@ -3181,6 +3198,13 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
     (st, Ty.TyNamed(q, lowered))
   }
   let mut st = st
+  if let Ty.TyNamed(_, actual) = owner {
+    for i in 0..<actual.len().min(rec.source.generics.len()) {
+      for bound in rec.source.generics[i].bounds {
+        if resolve.head(bound) == "Codec" { st.codec_bounds = st.codec_bounds.push((n, actual[i])) }
+      }
+    }
+  }
   match hint {
     Some(row) if columns => { st = unify_at(st, row, owner, n.span)? },
     Some(Ty.TyNamed(r, xs)) => if r == q {
@@ -3619,6 +3643,18 @@ fn assign(st: St, e: Expr, op: String) -> Out {
           _ => (),
         }
         let ft = field_type(st, current, f)?
+        let target = match current { Ty.TyNamed("Soa", rows) => rows[0], _ => current }
+        if let Ty.TyNamed(q, _) = target {
+          if let Some(r) = st.g.records.get(q) {
+            if r.home != st.m {
+              let mut hidden: Array[String] = []
+              for field in r.fields { if field.visibility == ast.Visibility.Private { hidden = hidden.push(field.name) } }
+              if !hidden.is_empty() {
+                return Err(fail(st, f.span, "SHK-N004", format("only the module of {} can assign its fields, because '{}' is private", q.replace("::", "."), hidden.sorted()[0])))
+              }
+            }
+          }
+        }
         let stored = match (current, ft) { (Ty.TyNamed("Soa", _), Ty.TyArray(item)) => item, _ => ft }
         st = field_reference(st, current, loc(st, f.span), f.text, stored)
         ft
@@ -3702,29 +3738,24 @@ fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
 
 // ---------------------------------------------------------- functions
 
-fn finish(st: St) -> Result[St, Problem] {
-  let mut st = st
+fn codec_params(st: St) -> Array[String] {
   let mut allowed: Array[String] = []
   for b in st.bounds {
     if resolve.head(b.bound) == "Codec" { allowed = allowed.push(b.param.text) }
   }
-  for (n, data) in st.codec_bounds {
-    let t = res(st, data)
-    if !types.has_var(t) && codec.check(st.g, t, allowed, true, []) != None {
-      return Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement Codec: Json, Toml and Yaml cannot convert it, or a record in it has an invariant (ADR 0204)"))
-    }
+  allowed
+}
+
+fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
+  if let Ty.TyNamed(q, args) = t {
+    if q == "Soa" && args.len() == 1 { resolve.soa_row(st.g, l, args[0])? }
   }
-  for (n, data, decode) in st.conversions {
-    let t = res(st, data)
-    if types.has_var(t) { continue }
-    if let Some(message) = codec.check(st.g, t, allowed, decode, []) {
-      return Err(fail(st, n.span, "SHK-T011", message))
-    }
-    if n.text.starts_with("Csv.") && !codec.csv_table(st.g, t) {
-      return Err(fail(st, n.span, "SHK-T011", "CSV expects Array[Row] with nonempty flat scalar, optional, Quantity, unit-string enum, or flattened struct fields"))
-    }
-    for key in params_of(t) { st = witness(st, Ty.TyParam(key), n.span.end) }
-  }
+  for x in types.parts(t) { validate_type(st, l, x)? }
+  Ok(())
+}
+
+fn finish(st: St) -> Result[St, Problem] {
+  let mut st = st
   let mut types_out = st.types
   let mut first: Option[Problem] = None
   for (l, t) in st.pending {
@@ -3737,19 +3768,34 @@ fn finish(st: St) -> Result[St, Problem] {
       }
       continue
     }
-    match t {
-      Ty.TyNamed("Soa", rows) if rows.len() == 1 => match resolve.soa_row(st.g, l, rows[0]) {
-        Err(p) => if first.is_none() || l.start < first.unwrap().at.start { first = Some(p) },
-        Ok(_) => (),
-      },
-      _ => (),
+    if let Err(p) = validate_type(st, l, t) {
+      if first.is_none() || l.start < first.unwrap().at.start { first = Some(p) }
     }
     types_out = types_out.insert(resolve.key(l), (l, t))
   }
-  match first {
-    Some(p) => Err(p),
-    None => Ok(St { types: types_out, pending: [], ..st }),
+  if let Some(p) = first {
+    return Err(p)
   }
+  let allowed = codec_params(st)
+  for (n, data) in st.codec_bounds {
+    let t = res(st, data)
+    if !types.has_var(t) && !implemented(st, t, "Codec") {
+      return Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement Codec: Json, Toml and Yaml cannot convert it, or a record in it has an invariant (ADR 0204)"))
+    }
+  }
+  for (n, data, decode) in st.conversions {
+    let t = res(st, data)
+    if types.has_var(t) { continue }
+    if let Some(message) = codec.check(st.g, t, if n.text.starts_with("Csv.") { [] } else { allowed }, decode, [], fn(x: Ty) { implemented(st, x, "Default") }) {
+      return Err(fail(st, n.span, "SHK-T011", message))
+    }
+    if n.text.starts_with("Csv.") && !codec.csv_table(st.g, t) {
+      return Err(fail(st, n.span, "SHK-T011", "CSV expects Array[Row] with nonempty flat scalar, optional, Quantity, unit-string enum, or flattened struct fields"))
+    }
+    if n.text.starts_with("Csv.") { continue }
+    for key in params_of(t) { st = witness(st, Ty.TyParam(key), n.span.end) }
+  }
+  Ok(St { types: types_out, pending: [], ..st })
 }
 
 fn function(st: St, sig: FnSig) -> Result[St, Problem] {
@@ -3813,9 +3859,9 @@ pub fn check(g: Globals) -> Result[Checked, Problem] {
 // `check`, or with `lenient` every function that fails is skipped and its
 // first problem collected (a debugging aid for the differential test).
 pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]), Problem] {
-  codec.declarations(g)?
   let mut problems: Array[Problem] = []
   let mut st = St { g, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
     for f in r.fields { st = define(st, f.decl, f.decl) }

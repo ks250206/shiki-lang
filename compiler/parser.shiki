@@ -1624,6 +1624,165 @@ fn member_error(p: Input, a: Int, next: Int) -> Option[Diagnostic] {
   visibility_error(p, a, next)
 }
 
+// Return the first token after a default expression or converter path.
+fn attribute_value_end(p: Input, start: Int, kind: String, key: String) -> Result[Int, Diagnostic] {
+  let mut i = start
+  if key == "default" {
+    if p.w[i] == "[" {
+      if p.w[i + 1] != "]" {
+        return Err(error(p.ts[i + 1], "expected ']'"))
+      }
+      return Ok(i + 2)
+    }
+    if kind == "serde" && p.w[i] == "Some" && p.w[i + 1] == "(" {
+      let next = attribute_value_end(p, i + 2, kind, key)?
+      if p.w[next] != ")" {
+        return Err(error(p.ts[next], "expected ')'"))
+      }
+      return Ok(next + 1)
+    }
+    if ["true", "false"].contains(p.w[i]) || p.ts[i].kind == Kind.Char {
+      return Ok(i + 1)
+    }
+    if p.w[i] == "-" { i += 1 }
+    if p.ts[i].kind == Kind.Int || p.ts[i].kind == Kind.Float {
+      return Ok(i + 1)
+    }
+    if kind == "json" && (i != start || p.ts[i].kind != Kind.String) {
+      return Err(error(p.ts[i], "expected a literal or [] JSON default"))
+    }
+    if i != start {
+      return Err(error(p.ts[i], "expected a numeric literal after '-' in @serde(default = ...)"))
+    }
+    if p.ts[i].kind != Kind.String && p.ts[i].kind != Kind.Ident {
+      return Err(error(p.ts[i], "expected a literal, [], None, Some(...), or function name for @serde(default = ...)"))
+    }
+  }
+  if p.ts[i].kind == Kind.String {
+    if ["with", "serialize", "deserialize"].contains(key) {
+      if let lexer.Literal.Text(raw) = lexer.decode(p.source, p.ts[i], false)? {
+        if raw == "" || raw.contains("::") {
+          let message = if raw == "" { "@serde function or module reference must be nonempty" } else { "invalid function path \"" + raw + "\" in @serde attribute; use '.' for module paths" }
+          return Err(Diagnostic { code: "SHK-T011", start: p.ts[i].start, end: p.ts[i].end, message })
+        }
+      }
+    }
+    return Ok(i + 1)
+  }
+  if !ident(p, i) {
+    return Err(error(p.ts[i], "expected identifier"))
+  }
+  if p.w[i + 1] != "." {
+    return Ok(i + 1)
+  }
+  if !ident(p, i + 2) {
+    return Err(error(p.ts[i + 2], "expected identifier"))
+  }
+  Ok(i + 3)
+}
+
+fn option_error(p: Input, at: Int, level: String) -> Option[Diagnostic] {
+  let kind = p.w[at]
+  let mut i = at + 1
+  if kind == "packet" {
+    if p.w[i] == "(" {
+      return Some(error(p.ts[i], "@packet takes no arguments"))
+    }
+    return None
+  }
+  if !["bits", "bitfield", "serde", "json"].contains(kind) {
+    return None
+  }
+  if p.w[i] != "(" {
+    return Some(error(p.ts[i], "expected '('"))
+  }
+  let end = p.close[i]
+  i += 1
+  if kind == "bitfield" {
+    if !ident(p, i) {
+      return Some(error(p.ts[i], "expected identifier"))
+    }
+    if p.w[i + 1] != "," {
+      return Some(error(p.ts[i + 1], "@bitfield expects a backing type and a bit order, e.g. @bitfield(U16Be, msb0)"))
+    }
+    if !ident(p, i + 2) {
+      return Some(error(p.ts[i + 2], "expected identifier"))
+    }
+    if !["msb0", "lsb0"].contains(p.w[i + 2]) {
+      return Some(error(p.ts[i + 2], "expected the bit order lsb0 (bit 0 is the least significant) or msb0 (bit 0 is the most significant)"))
+    }
+    if i + 3 != end {
+      return Some(error(p.ts[i + 3], "expected ')'"))
+    }
+    return None
+  }
+  if kind == "bits" {
+    for k in 0..<2 {
+      if p.ts[i].kind != Kind.Int {
+        return Some(error(p.ts[i], "expected a bit count"))
+      }
+      match lexer.decode(p.source, p.ts[i], false) {
+        Ok(lexer.Literal.Int(n)) if n >= 0 && n <= 128 => (),
+        Err(d) => return Some(d),
+        _ => return Some(error(p.ts[i], "a bit count is an integer from 0 to 64")),
+      }
+      i += 1
+      if k == 1 || p.w[i] != "," { break }
+      if p.w[i + 1] != "at" {
+        return Some(error(p.ts[i + 1], "expected 'at'"))
+      }
+      if p.w[i + 2] != "=" {
+        return Some(error(p.ts[i + 2], "expected '='"))
+      }
+      i += 3
+    }
+    if i != end {
+      return Some(error(p.ts[i], "expected ')'"))
+    }
+    return None
+  }
+  let valid = if kind == "json" { ["rename", "default"] } else if level == "type" { ["rename_all", "deny_unknown_fields", "allow_unknown_fields", "tag", "content", "untagged", "unit"] } else if level == "variant" { ["rename"] } else { ["rename", "default", "skip", "skip_if_none", "flatten", "unit", "with", "serialize", "deserialize"] }
+  let mut seen: Array[String] = []
+  while i < end {
+    i = nl(p, i)
+    if i == end { break }
+    let key = p.w[i]
+    i += 1
+    if seen.contains(key) {
+      return Some(error(p.ts[i], "duplicate attribute"))
+    }
+    if !valid.contains(key) {
+      return Some(error(p.ts[i], if kind == "json" { "unknown @json attribute" } else { "unknown " + level + "-level @serde attribute '" + key + "'" }))
+    }
+    seen = seen.push(key)
+    if ["rename", "rename_all", "tag", "content", "unit", "serialize", "deserialize", "with"].contains(key) || key == "default" && (kind == "json" || p.w[i] == "=") {
+      if p.w[i] != "=" {
+        return Some(error(p.ts[i], "expected '='"))
+      }
+      i += 1
+      if key != "default" && !["serialize", "deserialize", "with"].contains(key) && p.ts[i].kind != Kind.String {
+        return Some(error(p.ts[i], "expected an attribute string"))
+      }
+      match attribute_value_end(p, i, kind, key) {
+        Ok(next) => { i = next },
+        Err(d) => return Some(d),
+      }
+    }
+    i = nl(p, i)
+    if i < end && p.w[i] != "," {
+      return Some(error(p.ts[i], "expected ','"))
+    }
+    i += 1
+  }
+  if seen.is_empty() {
+    if kind == "json" {
+      return Some(error(p.ts[nl(p, end + 1)], "expected rename or default in @json"))
+    }
+    return Some(Diagnostic { code: "SHK-P001", start: p.ts[at - 1].start, end: p.ts[end].end, message: "expected at least one option in @serde(...)" })
+  }
+  None
+}
+
 // Field and variant attributes, in order (`serde_field_attrs`, `serde_variant_attrs`).
 fn field_attribute_error(p: Input, attrs: Array[Attribute], variants: Bool, layout: String) -> Option[Diagnostic] {
   let mut seen: Array[String] = []
@@ -1640,6 +1799,9 @@ fn field_attribute_error(p: Input, attrs: Array[Attribute], variants: Bool, layo
       return Some(error(p.ts[at - 1], "duplicate field attribute"))
     } else if text == "bits" && layout != "bitfield" {
       return Some(error(p.ts[at], "@bits belongs to a field of a @bitfield struct"))
+    }
+    if let Some(d) = option_error(p, at, if variants { "variant" } else { "field" }) {
+      return Some(d)
     }
     seen = seen.push(text)
     let wrong = attribute_literal_error(p, [attr])
@@ -2596,8 +2758,18 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
     let mut recovery = start
     let mut issue = attribute_literal_error(p, h.attrs)
     let valid = ["test", "bench", "before_each", "after_each", "describe", "derive", "serde", "command", "no_alloc", "bitfield", "packet"]
+    let mut serde_seen = false
     for attr in h.attrs {
       let at = index(p, attr.name.span.start)
+      if attr.name.text == "serde" {
+        if serde_seen { issue = Some(error(p.ts[at - 1], "duplicate @serde attribute"))
+          break
+        }
+        serde_seen = true
+      }
+      if let Some(d) = option_error(p, at, "type") { issue = Some(d)
+        break
+      }
       if ["bench", "test", "before_each", "after_each"].contains(attr.name.text) {
         let wrong = if at - 1 != start {
           Some(error(p.ts[at - 1], "expected a function, struct, enum, trait, impl or const declaration"))
@@ -2872,14 +3044,23 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
   let mut asynchronous = false
   while i < b {
     if p.w[i] == "@" && i + 1 < b {
+      let start = i
       let key = name(p, i + 1)
       i += 2
       let mut arguments: Array[Name] = []
       if i < b && p.w[i] == "(" {
         arguments = words(p, i + 1, p.close[i])
+        if key.text == "bits" {
+          for j in 0..<arguments.len() {
+            let token = p.ts[index(p, arguments[j].span.start)]
+            if token.kind == Kind.Int {
+              if let Ok(lexer.Literal.Int(n)) = lexer.decode(p.source, token, false) { arguments[j].text = n.to_string() }
+            }
+          }
+        }
         i = p.close[i] + 1
       }
-      attrs = attrs.push(Attribute { name: key, arguments })
+      attrs = attrs.push(Attribute { span: span(p, start, i), name: key, arguments })
     } else if p.w[i] == "pub" {
       visibility = Visibility.Public
       i += 1
@@ -2889,7 +3070,7 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
       }
     } else if modifier(p.w[i]) && p.w[i + 1] != ":" {
       if p.w[i] == "async" { asynchronous = true }
-      if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { name: name(p, i), arguments: [] }) }
+      if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { span: span(p, i, i + 1), name: name(p, i), arguments: [] }) }
       i += 1
     } else if sep(p.w[i]) { i += 1 } else { break }
   }
@@ -4327,7 +4508,11 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
       },
     }
   }
-  let layouts = layout.expand(structs, arena, p.ts)?
+  let mut declared: Array[String] = []
+  for s in structs { declared = declared.push(s.name.text) }
+  for e in enums { declared = declared.push(e.name.text) }
+  for a in aliases { declared = declared.push(a.name.text) }
+  let layouts = layout.expand(declared, structs, arena, p.ts)?
   arena = layouts.arena
   functions = functions.concat(layouts.functions)
   impls = layouts.impls.concat(impls)

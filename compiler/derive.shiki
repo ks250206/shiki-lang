@@ -211,7 +211,7 @@ pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array
     }
     if !found {
       let s = Span { start: r.name.span.end, end: r.name.span.end }
-      let attr = ast.Attribute { name: named("derive", s), arguments: [named("Default", s)] }
+      let attr = ast.Attribute { span: s, name: named("derive", s), arguments: [named("Default", s)] }
       generated = expand(generated, r.name, r.generics, [attr], r.fields, None, !r.invariants.is_empty())?
     }
   }
@@ -297,7 +297,7 @@ pub fn serde_flag(attrs: Array[ast.Attribute], key: String) -> Bool { serde_site
 
 pub fn serde_site(attrs: Array[ast.Attribute], key: String) -> Option[Span] {
   for a in attrs {
-    if a.name.text != "serde" && a.name.text != "json" { continue }
+    if a.name.text != "serde" { continue }
     for i in 0..<a.arguments.len() {
       if a.arguments[i].text == key && (i == 0 || a.arguments[i - 1].text != "=") {
         return Some(a.arguments[i].span)

@@ -1280,3 +1280,171 @@ fn testing_signatures() {
 @bench fn bad() effects { Custom } {}",
     ]);
 }
+
+#[test]
+fn review_526_layouts_and_bounds() {
+    assert_same(&[
+        "struct String { x: Int } @packet struct P { x: U8 }",
+        "@packet(1) struct P { x: U8 }",
+        "@packet struct P { x: Array[U8] }",
+        "@packet struct P { x: U8[Int] }",
+        "@bitfield(U8, msb0) struct B { x: U8[Int] }",
+        "@bitfield(U8, msb0) struct B { @bits(4, pos = 0) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(-1) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(4, at = -1) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(129) x: U8 }",
+        "@bitfield(U8) struct B { x: Bool }",
+        "@bitfield(U8, msb0, extra) struct B { x: Bool }",
+        "struct U8 { v: Int } @bitfield(U8, msb0) struct B { x: Bool }",
+        "struct U16 { v: Int } @packet struct P { x: U16Be }",
+        "fn g[T: Codec](x: T) {} fn f[U: Codec](u: U) { g(u) }",
+        "fn g[T: Codec](x: T) {} fn f[U](u: U) { g(u) }",
+        "struct Box[T: Codec] { v: T } fn f[U](u: U) -> Box[U] { Box { v: u } }",
+        "struct Box[T: Codec] { v: T } fn f[U: Codec](u: U) -> Box[U] { Box { v: u } }",
+        "struct Box[T: Codec] { v: T } fn f(x: Box[Set[Int]]) {}",
+        "struct S { x: Int } impl Codec for S {}",
+        "fn f() { let o = Some(Soa.from_array([1])) }",
+        "fn f() { let o = Some(Soa.new()); let x: Option[Soa[Int]] = o }",
+        "fn f() { let o = [Soa.from_array([1])] }",
+        "fn f() { let o = (1, Soa.from_array([1])) }",
+        "struct P { x: Int } impl P { fn try_from(x: Int) -> Int { x } } fn f(s: String) -> Result[P, String] { Json.decode(s) }",
+        "struct P { x: Int } impl P { fn try_from(x: Int) -> Int { x } } fn f() { let mut s = Soa.from_columns(P { x: [1] }); s.x = [2] }",
+    ]);
+    let packages = [
+        vec![
+            (
+                "@".into(),
+                "import m\nfn f(mut s: Soa[m.P]) { s.x = [1] }".into(),
+            ),
+            (
+                "m".into(),
+                "module m\npub struct P { pub x: Int, y: Int }".into(),
+            ),
+        ],
+        vec![
+            (
+                "@".into(),
+                "import m\nfn f() { let s = Soa.from_columns(m.Tok { id: [1] }) }".into(),
+            ),
+            (
+                "m".into(),
+                "module m\npub affine struct Tok { pub id: Int }".into(),
+            ),
+        ],
+    ];
+    for p in &packages {
+        assert!(reference(p).starts_with("! SHK-N004"), "{}", reference(p));
+    }
+    let failures = compare(&["private".into(), "affine".into()], &packages);
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn review_526_serde_declarations() {
+    let cases = [
+        r#"@serde(nope) struct S { x: Int }"#,
+        "struct S { @serde(bad) x: Int }",
+        "struct S { @json(skip) x: Int }",
+        "struct S { @json(default = None) x: Int }",
+        "struct S { @serde(default = [1]) x: Array[Int] }",
+        r#"struct S { @serde(with = "") x: Int }"#,
+        r#"struct S { @serde(with = "a::b") x: Int }"#,
+        r#"@serde(untagged) @serde(unit = "string") enum E { A }"#,
+        r#"struct S { @csv("b") a: Int, b: Int }"#,
+        "enum E { @serde(skip) A }",
+        r#"@serde(tag = "k") struct S { x: Int }"#,
+        r#"@serde(content = "k") struct S { x: Int }"#,
+        "@serde(untagged) struct S { x: Int }",
+        "@serde(deny_unknown_fields, allow_unknown_fields) struct S { x: Int }",
+        "@serde(deny_unknown_fields, deny_unknown_fields) struct S { x: Int }",
+        r#"@serde(rename_all = "bad") struct S { x: Int }"#,
+        r#"struct S { @serde(rename = "") x: Int }"#,
+        r#"struct S { a: Int, @serde(rename = "a") b: Int }"#,
+        r#"struct S { a: Int, @json(rename = "a") b: Int }"#,
+        r#"@serde(rename_all = "camelCase") struct S { my_key: Int, myKey: Int }"#,
+        r#"struct S { @serde(skip, rename = "a") x: Int }"#,
+        "struct S { @serde(skip, flatten) x: Int }",
+        "struct S { @serde(skip, serialize = enc) x: Int }",
+        "struct S { @serde(skip, deserialize = dec) x: Int }",
+        r#"struct S { @serde(skip, with = "my") x: Int }"#,
+        "struct S { @serde(skip) cb: fn(Int) -> Int }",
+        "struct R { x: Int } struct S { @serde(skip) r: R }",
+        r#"struct S { @serde(flatten, rename = "a") x: Int }"#,
+        "struct S { @serde(flatten) x: Map[Int, String] }",
+        "struct S { @serde(flatten) x: Map[String, Int], @serde(flatten) y: Map[String, Int] }",
+        "struct A { @serde(flatten) b: B } struct B { @serde(flatten) a: A }",
+        "struct A { x: Int } struct S { @serde(flatten) a: A, x: String }",
+        r#"struct A { @serde(rename = "key") x: Int } struct S { @serde(flatten) a: A, key: String }"#,
+        "struct S { @serde(default = 1) x: String }",
+        "struct S { @serde(default = true) x: Int }",
+        "struct S { @serde(default = []) x: Int }",
+        "struct S { @serde(default = None) x: Int }",
+        "struct S { @serde(default = Some(1)) x: Option[String] }",
+        "struct S { @serde(default = missing) x: Int }",
+        "struct S { @serde(default = val) x: Int } fn val() -> Bool { true }",
+        "struct S { @json(default = 1) x: String }",
+        "struct S { @serde(serialize = enc) x: Int }",
+        "struct S { @serde(deserialize = dec) x: Int }",
+        r#"struct S { @serde(with = "bogus") x: Int }"#,
+        r#"struct S { @serde(with = "my", serialize = enc) x: Int }"#,
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc() -> Int { 0 }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc[T](x: T) -> T { x }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc(x: String) -> Int { 1 }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc(x: Int) -> Int { x } fn dec(x: Bool) -> Int { 1 }",
+        "struct S { @serde(serialize = enc, deserialize = dec) x: Int } fn enc(x: Int) -> Int { x } fn dec(x: Int) -> Bool { true }",
+        r#"@serde(content = "v") enum E { A }"#,
+        r#"@serde(tag = "v", content = "v") enum E { A }"#,
+        r#"@serde(tag = "k") enum E { A(Int) }"#,
+        r#"@serde(tag = "k") enum E { A(Int, Int) }"#,
+        r#"struct P { k: Int } @serde(tag = "k") enum E { A(P) }"#,
+        r#"enum E { A, @serde(rename = "A") B }"#,
+        r#"@serde(rename_all = "snake_case") enum E { MyKey, My_Key }"#,
+        r#"@serde(untagged, tag = "v") enum E { A }"#,
+        r#"@serde(unit = "other") enum E { A }"#,
+    ];
+    for src in cases {
+        let report = reference(&vec![("@".into(), src.into())]);
+        assert!(
+            report.starts_with("! SHK-T011") || report.starts_with("! SHK-P001"),
+            "{src} {report}"
+        );
+    }
+    assert_same(&cases);
+}
+
+#[test]
+fn review_526_wire_types_and_csv() {
+    assert_same(&[
+        r#"struct Holder { @serde(with = "my") items: Set[Int] }
+fn my_encode(x: Set[Int]) -> Int { 1 }
+fn my_decode(x: Int) -> Set[Int] { Set.new() }
+fn f(x: Holder) -> Result[String, String] { Json.encode(x) }"#,
+        r#"struct Holder { @serde(with = "my") items: Set[Int] }
+fn my_encode(x: Set[Int]) -> Result[Int, String] { Ok(1) }
+fn my_decode(x: Int) -> Result[Set[Int], String] { Ok(Set.new()) }
+fn f(x: String) -> Result[Holder, String] { Json.decode(x) }"#,
+        r#"struct S { @serde(serialize = enc, deserialize = dec) x: Int }
+fn enc(x: Int) -> Set[Int] { Set.new() }
+fn dec(x: Set[Int]) -> Int { 0 }
+fn f(x: S) -> Result[String, String] { Json.encode(x) }"#,
+        r#"struct S { @serde(with = "my") x: Int }
+fn my_encode(x: Int) -> Set[Int] { Set.new() }
+fn my_decode(x: Set[Int]) -> Int { 0 }
+fn f(x: String) -> Result[S, String] { Json.decode(x) }"#,
+        "fn f(s: String) { let cols = Csv.columns(s, ',') }",
+        "fn f[T: Codec](xs: Array[T]) -> Result[String, String] { Csv.encode(xs) }",
+        "struct Row { a: Int, @serde(skip, default = []) hidden: Array[Int] } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "struct A { x: Int } struct Row { a: A } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "struct A { x: Int } struct Row { @serde(flatten) a: A } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "enum E { A, B(Int) } struct Row { a: E } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        "enum E { A, B } struct Row { a: E } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }",
+        r#"@serde(unit = "string") enum E { A, B } struct Row { a: Option[E] } fn f(xs: Array[Row]) -> Result[String, String] { Csv.encode(xs) }"#,
+        "affine struct Tok { id: Int } fn f(x: Tok) -> Result[String, String] { Json.encode(x) }",
+        "newtype Id = Int\nfn f(x: Id) -> Result[String, String] { Json.encode(x) }",
+        "newtype Id = Int\nfn f(x: String) -> Result[Id, String] { Json.decode(x) }",
+        "struct S[T] { @serde(skip) x: T } struct R { x: Int } fn f(x: S[R]) -> Result[String, String] { Json.encode(x) }",
+        "fn f(x: U128) -> Result[String, String] { Json.encode(x) }",
+        "fn f(x: I128) -> Result[String, String] { Json.encode(x) }",
+        "fn f(x: Set[Int]) { let bad = Json.encode(x); let unresolved = [] }",
+    ]);
+}

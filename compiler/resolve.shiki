@@ -61,9 +61,9 @@ pub struct FnSig {
 }
 
 pub struct FieldInfo { pub name: String, pub ty: Ty, pub decl: Loc, pub visibility: Visibility }
-pub struct Record { pub name: String, pub generics: Array[String], pub fields: Array[FieldInfo], pub home: Int }
+pub struct Record { pub source: ast.Struct, pub name: String, pub generics: Array[String], pub fields: Array[FieldInfo], pub home: Int }
 pub struct Variant { pub owner: String, pub tag: String, pub fields: Array[Ty] }
-pub struct EnumInfo { pub name: String, pub generics: Array[String], pub tags: Array[String], pub home: Int }
+pub struct EnumInfo { pub source: ast.Enum, pub name: String, pub generics: Array[String], pub tags: Array[String], pub home: Int }
 pub struct Alias { pub generics: Array[String], pub target: TypeExpr, pub home: Int }
 // A built-in method: the receiver pattern and the signature.
 pub struct Builtin { pub receiver: Ty, pub signature: Ty }
@@ -981,6 +981,9 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
     let name = canonical(g, m, interface_name(i))
     let (home, raw) = origin(g, m, interface_name(i))
     let site = match i.interface { Some(t) => at(md.file, t.span), None => continue }
+    if name == "Codec" {
+      return Err(problem("SHK-T007", site, "Codec cannot be implemented: every type that Json, Toml and Yaml can convert implements it already (ADR 0204)"))
+    }
     if i.derived { continue }
     let blanket = generic_names(i.generics).contains(owner)
     if blanket && declared.contains(name) {
@@ -1135,7 +1138,7 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
         fields = fields.push(FieldInfo { name: f.name.text, ty: lower(g, m, generics, f.ty)?, decl: at(file, f.name.span), visibility: f.visibility })
       }
       let name = md.prefix + s.name.text
-      g.records = g.records.insert(name, Record { name, generics, fields, home: m })
+      g.records = g.records.insert(name, Record { source: s, name, generics, fields, home: m })
     }
   }
   let mut values: Set[String] = Set.new()
@@ -1153,7 +1156,7 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
         tags = tags.push(v.name.text)
         g.variants = g.variants.insert(name + "." + v.name.text, Variant { owner: name, tag: v.name.text, fields })
       }
-      g.enums = g.enums.insert(name, EnumInfo { name, generics, tags, home: m })
+      g.enums = g.enums.insert(name, EnumInfo { source: e, name, generics, tags, home: m })
     }
   }
   for m in 0..<count {

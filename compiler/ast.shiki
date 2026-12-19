@@ -157,7 +157,7 @@ fn body(arena: Array[Expr], root: Int) -> Array[String] {
 pub struct Span { pub start: Int, pub end: Int }
 pub struct Name { pub text: String, pub span: Span }
 pub enum Visibility { Private, Package, Public }
-pub struct Attribute { pub name: Name, pub arguments: Array[Name] }
+pub struct Attribute { pub span: Span, pub name: Name, pub arguments: Array[Name] }
 pub struct Equation { pub interface: Name, pub item: Name, pub ty: TypeExpr }
 pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
 pub struct WhereBound { pub param: Name, pub bound: TypeExpr }

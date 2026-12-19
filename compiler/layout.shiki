@@ -154,7 +154,7 @@ fn width(text: String) -> Int {
   text[1..<text.len()].to_int().unwrap_or(0)
 }
 fn field_type(f: ast.Field) -> String {
-  match f.ty.kind { TypeKind.Named(n, _) => n.text, _ => "" }
+  match f.ty.kind { TypeKind.Named(n, args) if args.is_empty() => n.text, _ => "" }
 }
 fn shift(big: Bool, length: Int, k: Int) -> Int { 8 * if big { length - k - 1 } else { k } }
 fn pack(input: Gen, ty: String, big: Bool, offset: Int, length: Int) -> Gen {
@@ -430,7 +430,18 @@ fn bitfield(input: Gen, attr: ast.Attribute, tokens: Array[lexer.Token]) -> Resu
   Ok((g.checked(length), length))
 }
 
-pub fn expand(structs: Array[ast.Struct], arena: Array[Expr], tokens: Array[lexer.Token]) -> Result[Output, lexer.Diagnostic] {
+fn builtin(n: Name, declared: Array[String]) -> Result[Unit, lexer.Diagnostic] {
+  let t = base(n.text)
+  let scalar = ["Bool", "Int", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128"].contains(t)
+  for key in [n.text, if t == "I64" { "Int" } else { t }] {
+    if scalar && declared.contains(key) {
+      return Err(invalid(n.span, "this module declares its own type '" + key + "'; a layout field needs the built-in one"))
+    }
+  }
+  Ok(())
+}
+
+pub fn expand(declared: Array[String], structs: Array[ast.Struct], arena: Array[Expr], tokens: Array[lexer.Token]) -> Result[Output, lexer.Diagnostic] {
   let mut out = Output { bitfields: Map.new(), arena, functions: [], impls: [], origins: [] }
   let mut next = 2147483648
   let mut sizes: Map[String, Int] = Map.new()
@@ -439,8 +450,19 @@ pub fn expand(structs: Array[ast.Struct], arena: Array[Expr], tokens: Array[lexe
     for owner in structs {
       for attr in owner.attributes {
         if attr.name.text != kind { continue }
+        if kind == "bitfield" && !attr.arguments.is_empty() { builtin(attr.arguments[0], declared)? }
+        for field in owner.fields {
+          if let TypeKind.Named(n, args) = field.ty.kind { if args.is_empty() { builtin(n, declared)? } }
+        }
         let initial = Gen { owner, next, tags: Map.new(), methods: [], stack: [], out }
         let (g, count) = if attr.name.text == "packet" { packet(initial, sizes)? } else { bitfield(initial, attr, tokens)? }
+        // Generated signatures also mention built-ins not written by the author.
+        for key in ["Array", "Int", "Result", "String"] {
+          let needed = if key == "Result" || key == "String" { g.tags.contains_key("type " + g.result_type()) } else { g.tags.contains_key("type " + BYTES) || key == "Int" && g.tags.contains_key("type Int") }
+          if needed && declared.contains(key) {
+            return Err(invalid(owner.name.span, "this module declares its own type '" + key + "'; the code generated for " + owner.name.text + " needs the built-in one"))
+          }
+        }
         let target = plain(owner.name.text, owner.name.span, [])
         let item = ast.Impl { associated: [], target, interface: None, methods: g.methods, bounds: [], generics: [], derived: false }
         let origin = (Span { start: next, end: g.next }, owner.name.span)
