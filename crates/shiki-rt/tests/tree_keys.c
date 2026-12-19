@@ -4,6 +4,12 @@
 #include "../c/math.c"
 #include "../c/io.c"
 
+U shiki_rt_trap(Context *ctx, const Trap *t) {
+  (void)ctx;
+  (void)t;
+  return 1;
+}
+
 int main(void) {
   Slot keys[33] = {{.kind = INTEGER, .word = 1}};
   Header wrappers[32] = {0};
