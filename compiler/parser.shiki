@@ -655,6 +655,29 @@ fn starts_unit(p: Input, start: Int) -> Bool {
   if next == "[" { si.prefix(key.to_lower()) != None } else { [")", "*", "/", "^", ","].contains(next) && si.known(key) }
 }
 
+fn debug_quote(s: String) -> String {
+  let mut out = "\""
+  for c in s.chars() {
+    let n = c.to_int()
+    if c == '"' {
+      out += "\\\""
+    } else if c == '\\' {
+      out += "\\\\"
+    } else if c == '\n' {
+      out += "\\n"
+    } else if c == '\r' {
+      out += "\\r"
+    } else if c == '\t' {
+      out += "\\t"
+    } else if n < 0x20 || n == 0x7f {
+      out += "\\u{" + n.to_string_radix(16) + "}"
+    } else {
+      out += c.to_string()
+    }
+  }
+  out + "\""
+}
+
 // Translate wire symbols to source units, sharing the checked arithmetic.
 pub fn wire_dimension(raw: String) -> Result[String, String] {
   // Preserve source positions through superscript expansion and SI aliases.
@@ -728,7 +751,7 @@ pub fn wire_dimension(raw: String) -> Result[String, String] {
     for i in 0..<words.len() {
       byte += words[i].byte_len() + 1
       if p.ts[parsed.pos].start < byte {
-        return Err(format("unexpected trailing unit text {:?}", source.substring(starts[i], source.len()).unwrap()))
+        return Err("unexpected trailing unit text " + debug_quote(source.substring(starts[i], source.len()).unwrap()))
       }
     }
   }
