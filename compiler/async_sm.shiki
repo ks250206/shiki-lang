@@ -427,6 +427,27 @@ fn is_wrapper(name: String) -> Bool {
 
 fn expr(m: Machine, src: Source, f: Frame, e: Int) -> Option[(Machine, Frame, String)] {
   match kind(src, e) {
+    Some(ast.ExprKind.Block) => {
+      // A reordered await binds operands in source order. Slots survive
+      // suspension, but the block's bindings must not escape its scope.
+      let items = children(src, e)
+      let tail = items.last()?
+      let mut machine = m
+      let mut frame = f
+      for id in items[0..<items.len() - 1] {
+        let name = match src.arena[id].kind {
+          ast.Syntax.Stmt(ast.Statement.Let(n, false, false)) => n,
+          _ => return None,
+        }
+        let value = children(src, id).last()?
+        let (next, state, text) = expr(machine, src, frame, value)?
+        let (allocated, dst) = slot(next, type_at(src, value)?)?
+        machine = allocated
+        frame = Frame { env: state.env.insert(name.text, dst), body: state.body + dst + " = " + text + "; ", ..state }
+      }
+      let (next, state, text) = expr(machine, src, frame, tail)?
+      return Some((next, Frame { env: f.env, ..state }, text))
+    },
     Some(ast.ExprKind.Unary(op)) => {
       if op == "await" {
         let t = type_at(src, e)?

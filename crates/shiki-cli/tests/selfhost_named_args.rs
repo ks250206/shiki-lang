@@ -63,6 +63,94 @@ fn main() effects { Console } {
 }
 "#;
 
+const CRYPTO: &str = r#"import std.crypto
+fn size(extra: Int = 1) -> Int { extra }
+fn main() effects { Console } {
+  let key: Array[Int] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]
+  let nonce: Array[Int] = [1,2,3,4,5,6,7,8,9,10,11,12]
+  let aad: Array[Int] = [9,8]
+  let msg: Array[Int] = [65, 66, 67]
+  let ct = crypto.aes256gcm_seal(key:, nonce:, aad:, plaintext: msg).unwrap()
+  println(ct.len())
+  println(size())
+}
+"#;
+const FIXTURE: &str = r#"fn add(a: Int, b: Int = 10) -> Int { a + b }
+@before_each
+fn setup() {}
+@test
+fn t_named() { assert add(b: 5, a: 2) == 7
+assert add(2) == 12 }
+"#;
+const GROUP: &str = r#"fn sub(a: Int, b: Int) -> Int { a - b }
+fn main() effects { Console } {
+  println((sub(b: 1, a: 5)))
+  println(f"val={sub(b: 1, a: 5)}")
+}
+"#;
+const ASYNC: &str = r#"async fn af(a: Int = 10, b: Int = 1) -> Int effects { Async } { a - b }
+async fn main() effects { Async, Console } {
+  let n = await af(b: 2, a: 5)
+  println(n)
+}
+"#;
+const TRANSITIVE: &str = r#"import factory
+fn main() effects { Console } {
+  let c = factory.make()
+  println(c.bump())
+}
+"#;
+const FACTORY: &str = r#"module factory
+import nested.util
+pub fn make() -> util.Counter { util.Counter { n: 10 } }
+"#;
+const UTIL: &str = r#"module nested.util
+pub struct Counter { pub n: Int }
+impl Counter { pub fn bump(self: Self, by: Int = 1) -> Int { self.n + by } }
+pub struct Box[T] { pub v: T }
+impl[T] Box[T] { pub fn create(v: T) -> Box[T] { Box { v } } }
+"#;
+const ASSOC: &str = r#"import nested.util
+fn main() effects { Console } {
+  let b = util.Box[Int].create(v: 42)
+  println(b.v)
+}
+"#;
+const GENERIC: &str = r#"fn empty_arr[T](xs: Array[T] = []) -> Array[T] { xs }
+fn zero_len[T]() -> Int { empty_arr[T]().len() }
+fn f[T](n: Int = zero_len[T]()) -> Int { n }
+fn with_default[T: Default](x: T = T.default()) -> T { x }
+fn main() effects { Console } {
+  println(empty_arr[(Int, Int)]().len())
+  println(f[Int]())
+  println(with_default[Int]())
+}
+"#;
+const SELF: &str = r#"struct Point { x: Int }
+impl Point {
+  fn zero() -> Point { Point { x: 0 } }
+  fn other(self: Self, x: Self = Self.zero()) -> Int { x.x }
+}
+struct Box[T] { v: T }
+impl[T] Box[T] {
+  fn get(self: Self, other: Option[Self] = None) -> T { other.unwrap_or(self).v }
+}
+fn main() effects { Console } {
+  println(Point.zero().other())
+  let b = Box { v: 42 }
+  println(b.get())
+}
+"#;
+const TRAIT: &str = r#"trait Calc { fn sub(self: Self, a: Int, b: Int) -> Int }
+struct S { base: Int }
+impl Calc for S { fn sub(self: Self, a: Int, b: Int) -> Int { self.base + a - b } }
+fn via(d: dyn Calc) -> Int { d.sub(b: 3, a: 5) }
+fn main() effects { Console } {
+  println(S { base: 10 }.sub(b: 3, a: 5))
+  println(via(S { base: 10 }))
+}
+"#;
+
 fn success(output: Output) -> String {
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout)
@@ -134,12 +222,108 @@ fn named_and_default_arguments() {
         )
         .unwrap();
         let report = success(cli(&["prove", "main.shiki", "--format=json"]));
+        assert!(!report.contains("__shikiArgdefault"), "{report}");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&report).unwrap()["status"],
             "verified"
         );
     }
+    fs::create_dir(dir.path().join("nested")).unwrap();
+    fs::write(dir.path().join("nested/util.shiki"), UTIL).unwrap();
+    fs::write(dir.path().join("factory.shiki"), FACTORY).unwrap();
+    for (program, expected) in [
+        (CRYPTO, "19\n1\n"),
+        (GROUP, "4\nval=4\n"),
+        (ASYNC, "3\n"),
+        (TRANSITIVE, "11\n"),
+        (ASSOC, "42\n"),
+        (GENERIC, "0\n0\n0\n"),
+        (SELF, "0\n42\n"),
+        (TRAIT, "12\n12\n"),
+    ] {
+        fs::write(&src, program).unwrap();
+        success(cli(&["check", "main.shiki"]));
+        assert_eq!(success(cli(&["run", "main.shiki"])), expected);
+        for target in ["native", "jit", "js", "wasm-gc"] {
+            let output = cli(&["run", "main.shiki", "--target", target]);
+            if program == CRYPTO && target == "jit" && !output.status.success() {
+                // JIT currently refuses the positional crypto program too.
+                // Pin the backend diagnostic, so parser errors cannot pass.
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    error.contains("SHK-B001")
+                        && error.contains("core_unsupported: builtin method"),
+                    "{error}"
+                );
+                let positional = CRYPTO
+                    .replace("key:, nonce:, aad:, plaintext: msg", "key, nonce, aad, msg")
+                    .replace("extra: Int = 1", "extra: Int")
+                    .replace("size()", "size(1)");
+                fs::write(&src, positional).unwrap();
+                let baseline = cli(&["run", "main.shiki", "--target", target]);
+                assert_eq!(baseline.stderr, error.as_bytes());
+                fs::write(&src, program).unwrap();
+                continue;
+            }
+            assert_eq!(success(output), expected, "{target}: {program}");
+        }
+    }
+    fs::write(
+        &src,
+        ASYNC.replace("await af(b: 2, a: 5)", "await (af(b: 2, a: 5))"),
+    )
+    .unwrap();
+    assert_eq!(success(cli(&["run", "main.shiki"])), "3\n");
+    fs::write(
+        &src,
+        TRAIT.replace(
+            "S { base: 10 }.sub(b: 3, a: 5)",
+            "Calc.sub(S { base: 10 }, b: 3, a: 5)",
+        ),
+    )
+    .unwrap();
+    assert_eq!(success(cli(&["run", "main.shiki"])), "12\n12\n");
+    fs::write(&src, "fn add(a: Int,b: Int = 10) -> Int { a + b }\n@test(cases = [(2, 12), (3, 13)])\nfn example(a: Int, expected: Int) { assert add(a:) == expected }").unwrap();
+    success(cli(&["test", "main.shiki"]));
+    fs::write(&src, FIXTURE).unwrap();
+    success(cli(&["test", "main.shiki"]));
+    success(cli(&["test", "--timeout-ms", "3000", "main.shiki"]));
+    fs::write(&src, FIXTURE.replace("@before_each", "")).unwrap();
+    success(cli(&["test", "main.shiki", "--timeout-ms=3000"]));
+    for call in [
+        "print(x: 1)",
+        "println(x: 1)",
+        "eprintln(x: 1)",
+        "format(x: 1)",
+        r#""s".pad_start(x: 3, y: ' ')"#,
+        r#""s".pad_end(x: 3, y: ' ')"#,
+        r#""s".view(0, 1).contains(x: "s")"#,
+    ] {
+        fs::write(
+            &src,
+            format!("fn main() effects {{ Console }} {{ let value = {call} }}"),
+        )
+        .unwrap();
+        let out = cli(&["check", "main.shiki"]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("SHK-T002")
+                && err.contains("named arguments require a declaration with parameter names")
+                && !err.contains("@argument:"),
+            "{call}: {err}"
+        );
+    }
     for (input, code, span) in [
+        (
+            "trait T { fn f(self: Self, x: Int) } struct S {} impl T for S { fn f(self: Self, x: Int = 0) {} }",
+            "SHK-P001",
+            "=",
+        ),
+        (
+            "struct S {} impl S { fn f(mut self: Self = S {}) {} }",
+            "SHK-P001",
+            "=",
+        ),
         (r#"extern "C" fn f(a: Int = 0) -> Int"#, "SHK-P001", "="),
         (
             "trait Test { fn foo(self: Self, a: Int = 1) }",

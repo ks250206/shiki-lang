@@ -2213,7 +2213,7 @@ fn late(p: Input, code: String, at: Int, end: Int, message: String) -> Node {
   Node { issue: Some(d), ..node(p, "Failure", at, if end > at { end } else { at + 1 }) }
 }
 
-fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, member: Bool) -> Parsed {
+fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, member: Bool, interface: Bool) -> Parsed {
   let key = h.next + 1
   let mut i = key + 1
   let mut nodes: Array[Node] = []
@@ -2278,7 +2278,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
       return Parsed { nodes, pos: i }
     }
     if i < stop && p.w[i] == "=" {
-      if prototype || p.w[h.next] != "fn" || p.w[start] == "self" {
+      if prototype || interface || p.w[h.next] != "fn" || p.w[colon - 1] == "self" {
         return invalid(p, i, "defaults require a non-receiver parameter of a function with a body")
       }
       optional = true
@@ -2435,7 +2435,7 @@ fn read_members(p: Input, open: Int, prototype: Bool, outer: Array[String], inte
           }
         }
       }
-      let method = read_function(p, h, stop, prototype, 0, true)
+      let method = read_function(p, h, stop, prototype, 0, true, interface)
       nodes = nodes.concat(method.nodes)
       i = method.pos
       for n in method.nodes { if n.kind == "Failure" {
@@ -2694,7 +2694,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   let mut nodes: Array[Node] = []
   let mut i = h.next + 1
   if kind == "Function" || kind == "Macro" || kind == "Effect" {
-    return read_function(p, h, b, false, depth, false)
+    return read_function(p, h, b, false, depth, false, false)
   }
   if kind == "Impl" {
     let mut params: Array[TypeParam] = []
@@ -2841,7 +2841,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
     if p.w[i + 1] != "fn" {
       return Parsed { nodes: nodes.push(failure(p, i + 1, "expected 'fn'")), pos: i + 1 }
     }
-    let proto = read_function(p, Prefix { next: i + 1, ..h }, b, true, depth, false)
+    let proto = read_function(p, Prefix { next: i + 1, ..h }, b, true, depth, false, false)
     for n in proto.nodes { if n.kind == "Failure" {
       return proto
     }

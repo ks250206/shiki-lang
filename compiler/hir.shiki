@@ -61,14 +61,34 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
   let order = if [PRELUDE, "<prelude>"].contains(c.g.modules.last().unwrap().path) { deps.push(c.g.modules.len() - 1) } else { deps }
   for home in order {
     let m = c.g.modules[home]
-    arenas = arenas.insert(m.file, m.program.arena)
+    // Preserve Owner[T].member in source for the host. Only Core needs
+    // the resolved associated function as a direct call with annotations.
+    let mut arena = m.program.arena
+    if !c.associated.is_empty() {
+      for (id, e) in m.program.arena.iter().enumerate() {
+        let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Method(n)) => n, _ => continue }
+        let written = match c.associated.get(resolve.packed(resolve.at(m.file, n.span))) { Some(ts) => ts, None => continue }
+        let mut args: Array[Int] = []
+        for t in written {
+          args = args.push(arena.len())
+          arena = arena.push(ast.Expr { kind: ast.Syntax.Annotation(t), span: t.span, children: [] })
+        }
+        arena[id] = ast.Expr { kind: ast.Syntax.Expr(ast.ExprKind.Call(n)), children: args.concat(e.children[1..<e.children.len()]), ..e }
+      }
+    }
+    arenas = arenas.insert(m.file, arena)
     for f in m.program.functions {
       if !ids.contains_key(m.file) {
         ids = ids.insert(m.file, modules.len())
         let name = if shapes.single_file(c.g, home) { m.program.module_name.unwrap_or("main") } else { m.path }
         modules = modules.push(ir.Named { name, span: span(m.file, f.signature.name.span) })
       }
-      functions = functions.push(c.g.functions.get(m.prefix + f.signature.name.text).unwrap())
+      let sig = c.g.functions.get(m.prefix + f.signature.name.text).unwrap()
+      // The interpreter appends runtime type witnesses. Core specializes
+      // these functions and passes only their declared operands.
+      let mut count = sig.params.len()
+      while count > 0 && f.signature.params[count - 1].name.text.starts_with("@") { count -= 1 }
+      functions = functions.push(resolve.FnSig { params: sig.params[0..<count], ..sig })
     }
   }
   let roots = functions.len()

@@ -1265,6 +1265,14 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, at)?))
     }
   }
+  if target.is_none() && n.text.ends_with("@default") && vs.is_empty() {
+    match ty {
+      Ty.Int => return literal(s, at, lexer.Literal.Int(0)),
+      Ty.Bool => return literal(s, at, lexer.Literal.Bool(false)),
+      Ty.String => return literal(s, at, lexer.Literal.Text("")),
+      _ => (),
+    }
+  }
   if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
     return formatted(cx, s, id, vs)
   }

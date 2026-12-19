@@ -30,7 +30,7 @@ fn replace(input: Input, at: Span, text: String) -> Input {
   Input { edits: edits.push(Edit { at, text }).sort_by_key(fn(e: Edit) { e.at.start }), ..input }
 }
 
-fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, prefix: String) -> Input {
+fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Int, prefix: String) -> Input {
   let mut omitted = false
   let mut last = -1
   let mut reorder = false
@@ -43,34 +43,42 @@ fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, prefix: St
     last = slot
   }
   let mut before = ""
-  let mut callee = render(input, call.site.start, open)
-  // Core represents a type-qualified generic call as a direct call.
-  if let Some((owner, base)) = call.associated {
-    callee = render(input, call.site.start, owner.end) + render(input, base.end, open) + render(input, owner.end, base.end)
-  }
+  let mut callee = render(input, start, open)
+  let mut at = start
+  let mut end = close
+  let mut args: Array[String] = []
   if reorder {
-    before = "{\n"
-    if let Some(base) = call.receiver {
-      before += "let " + prefix + "receiver = " + render(input, base.start, base.end) + "\n"
-      callee = prefix + "receiver" + render(input, base.end, open)
+    // Parenthesize so an interpolation never starts with escaped "{{".
+    before = "({ "
+    if awaited >= 0 {
+      at = awaited
+      end = call.site.end
     }
+    if let Some(base) = call.receiver {
+      before += "let " + prefix + "receiver = " + render(input, base.start, base.end) + "; "
+      if base.start > open { args = args.push(prefix + "receiver") }
+      else { callee = prefix + "receiver" + render(input, base.end, open) }
+    }
+    if awaited >= 0 { callee = "await " + callee }
+  } else if let Some(base) = call.receiver {
+    // Trait.method(receiver, ...) spells the receiver inside the list.
+    if base.start > open { args = args.push(render(input, base.start, base.end)) }
   }
   let mut values: Array[String] = []
   for v in call.values {
     let value = render(input, v.start, v.end)
     if reorder {
       let name = prefix + values.len().to_string()
-      before += "let " + name + " = " + value + "\n"
+      before += "let " + name + " = " + value + "; "
       values = values.push(name)
     } else { values = values.push(value) }
   }
-  let mut args: Array[String] = []
   for i in 0..<call.slots.len() {
     let slot = call.slots[i]
     args = args.push(if slot < 0 { call.defaults[i].replace("$", prefix) } else { values[slot] })
   }
-  let result = before + callee + "(" + args.join(", ") + ")" + if reorder { "\n}" } else { "" }
-  replace(input, Span { start: call.site.start, end: close }, result)
+  let result = before + callee + "(" + args.join(", ") + ")" + if reorder { " })" } else { "" }
+  replace(input, Span { start: at, end }, result)
 }
 
 fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> String {
@@ -100,34 +108,53 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
       stack = stack[0..<stack.len() - 1]
     }
   }
+  let mut imports = ""
+  let mut imported: Set[Int] = Set.new()
   for call in calls.sort_by_key(fn(c: infer.Arguments) { (c.site.end, -c.site.start) }) {
-    // Parentheses enclosing the entire expression are part of its span.
-    for (open, close) in pairs {
-      if open < call.name_end || close > call.site.end { continue }
-      if !call.values.is_empty() && open >= call.values[0].start { continue }
-      if !call.values.is_empty() && close <= call.values.last().unwrap().end { continue }
-      input = expand(input, call, open, close, prefix)
-      break
-    }
-  }
-  // A selective import has no visible module alias. Import the matching
-  // generated helper alongside the user's selected name.
-  let mut imported: Set[String] = Set.new()
-  for imp in md.program.imports {
-    if imp.names.is_empty() { continue }
-    let mut extra = ""
-    for call in calls {
-      for fallback in call.defaults {
-        if !fallback.starts_with("$defaultArg") || imported.contains(fallback) { continue }
-        if call.path != imp.path { continue }
-        imported = imported.insert(fallback)
-        extra += prefix + fallback.substring(1, fallback.len() - 2).unwrap() + ", "
+    // The last closing pair after the name belongs to the call, even
+    // when explicit type arguments contain tuple or function types.
+    let mut open = -1
+    let mut close = -1
+    for (a, b) in pairs {
+      if a >= call.name_end && b <= call.site.end && b > close {
+        open = a
+        close = b
       }
     }
-    if extra != "" {
-      let at = imp.names[0].span.start
-      input = replace(input, Span { start: at, end: at }, extra)
+    if open < 0 { continue }
+    // Group nodes widen the AST span. Keep enclosing parentheses outside
+    // the edit, including when the receiver itself is parenthesized.
+    let mut start = call.site.start
+    let mut awaited = -1
+    for t in l.tokens {
+      if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
+      if t.start < start {
+        awaited = if lexer.text(l.source, t) == "await" { t.start } else { -1 }
+        continue
+      }
+      if pairs.iter().any(fn(pair: (Int, Int)) { pair.0 == t.start && pair.1 > close }) { continue }
+      start = t.start
+      break
     }
+    input = expand(input, call, open, close, start, awaited, prefix)
+    if !imported.contains(call.home) && call.defaults.iter().any(fn(v: String) { v.starts_with("$Mod") }) {
+      imports += "import " + call.path + " as " + prefix + "Mod" + call.home.to_string() + "\n"
+      imported = imported.insert(call.home)
+    }
+  }
+  if imports != "" {
+    let mut at = 0
+    if md.program.module_name != None {
+      let mut header = false
+      for t in l.tokens {
+        if lexer.text(l.source, t) == "module" { header = true }
+        if header && (t.kind == lexer.Kind.Newline || lexer.text(l.source, t) == ";") {
+          at = t.end
+          break
+        }
+      }
+    }
+    input = replace(input, Span { start: at, end: at }, imports)
   }
   let mut helpers = ""
   for f in functions {
@@ -138,13 +165,32 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
       }
       if let Some(id) = p.default_value {
         let value = md.program.arena[id].span
-        let annotation = render(input, ty.start, ty.end)
+        // Hoisted associated functions and retained methods both need
+        // their impl owner when moving Self outside the impl.
+        let mut body = input
+        for item in md.program.impls {
+          if !item.methods.contains(f) && !f.signature.name.text.starts_with(resolve.head(item.target) + "@") { continue }
+          let target = render(input, item.target.span.start, item.target.span.end)
+          for t in l.tokens {
+            if t.start >= ty.start && t.end <= value.end && lexer.text(l.source, t) == "Self" {
+              body = replace(body, Span { start: t.start, end: t.end }, target)
+            }
+          }
+          break
+        }
+        let annotation = render(body, ty.start, ty.end)
         let mut names: Array[String] = []
         for g in f.signature.generics {
-          if l.tokens.iter().any(fn(t: lexer.Token) { t.start >= ty.start && t.end <= ty.end && lexer.text(l.source, t) == g.name.text }) { names = names.push(g.name.text) }
+          let mut bounds: Array[String] = []
+          for bound in g.bounds { bounds = bounds.push(render(input, bound.span.start, bound.span.end)) }
+          for w in f.signature.bounds {
+            if w.param.text == g.name.text { bounds = bounds.push(render(input, w.bound.span.start, w.bound.span.end)) }
+          }
+          let label = if g.constant { "const " + g.name.text } else { g.name.text }
+          names = names.push(label + if bounds.is_empty() { "" } else { ": " + bounds.join(" + ") })
         }
         let params = if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }
-        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + " { " + render(input, value.start, value.end) + " }\n"
+        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + " { " + render(body, value.start, value.end) + " }\n"
         input = replace(input, Span { start: ty.end, end: value.end }, "")
       }
     }

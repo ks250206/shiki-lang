@@ -10,6 +10,8 @@ import testing
 import bench
 import ast
 import check
+import arguments
+import async_sm
 import core_json
 import dump
 import format as fmt
@@ -125,7 +127,17 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
       if name.starts_with("std.") { host = true }
     }
   }
-  host && (await Fs.read_text("\0host-backend")).is_ok()
+  if !host {
+    return false
+  }
+  // Host-only intrinsics can prevent checking a library body. Retain
+  // bindings from the other functions before delegating to the seed.
+  if let Ok((checked, _)) = check.check_lenient(pkg.sources) {
+    if (await prepare_host(pkg, arguments.normalize(pkg.sources, checked))).is_err() {
+      return false
+    }
+  }
+  (await Fs.read_text("\0host-backend")).is_ok()
 }
 
 fn needs_prelude(d: resolve.Problem) -> Bool {
@@ -196,13 +208,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut policy = ""
   let mut has_policy = false
   let mut locked = false
+  let mut extended = false
   let mut argv: Array[String] = []
   let mut k = 1
   while k < raw.len() {
     let flag = raw[k]
     k += 1
     if action == "test" && (flag == "--timeout-ms" || flag.starts_with("--timeout-ms=")) {
-      return await extended_test()
+      extended = true
+      if flag == "--timeout-ms" { k += 1 }
+      continue
     }
     if flag == "--" && action == "run" {
       argv = raw.iter().skip(k).collect()
@@ -293,7 +308,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if action == "test" {
       for (_, source) in package.sources {
         if testing.needs_host(source) {
-          return await extended_test()
+          extended = true
         }
       }
     }
@@ -307,6 +322,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
     }
     await prepare_host(package, normalized)?
+    if extended {
+      return await extended_test()
+    }
     let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
@@ -408,7 +426,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   } else { await gather(entry, Map.new(), graph.roots)? }
   if !bootstrap {
     match check.prepare(pkg.sources) {
-      Ok((_, normalized)) => { await prepare_host(pkg, normalized)? },
+      Ok((checked, normalized)) => {
+        await prepare_host(pkg, normalized)?
+        if backend == "jit" && action == "run" {
+          if let Some(main) = async_sm.async_main(checked) {
+            if let Ok(program) = async_sm.specialize(checked, main) {
+              return await service("\0jit", [core_json.request(program, pkg.files, false), json.to_string()])
+            }
+          }
+        }
+      },
       Err(d) => {
         if await handoff(d, pkg) {
           return Ok(())
