@@ -161,6 +161,10 @@ pub fn interpreter(
     if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
         return Ok(None);
     }
+    if requested == Requested::Auto && shiki_interpreter::ir::has_async_main(checked) {
+        let _ = FALLBACK.set(CORE_UNSUPPORTED);
+        return Ok(None);
+    }
     let opt_config = shiki_interpreter::ir::opt::OptConfig::from_env()
         .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
     prepare(command, "interpreter", || {
@@ -418,4 +422,60 @@ pub fn jit_unsupported(command: &str) {
 #[cfg(not(target_family = "wasm"))]
 pub fn enter_object() {
     record("build", "native", "core", None);
+}
+
+/// WasmGC has no fallback. Record the route before output or execution.
+#[cfg(not(target_family = "wasm"))]
+pub fn wasmgc(
+    command: &str,
+    checked: &shiki_interpreter::Checked<'_>,
+    bindings: bool,
+) -> Result<Vec<u8>, Diagnostic> {
+    use shiki_interpreter::{ir, wasmgc};
+    let prepare = || {
+        if requested() == Requested::Legacy
+            || (requested() == Requested::Core && forced_legacy())
+            || bindings
+        {
+            return Err(ir::Unsupported {
+                span: Span::default(),
+                feature: if bindings {
+                    "bindings"
+                } else {
+                    "legacy pipeline"
+                },
+            });
+        }
+        // Only what `main` reaches must be in the subset (ADR 0288).
+        let p = if ir::has_async_main(checked) {
+            ir::lower_checked_to_core(checked)?
+        } else {
+            ir::lower_reachable(checked, &["main"])?
+        };
+        let v = ir::verify(&p).map_err(|errors| ir::Unsupported {
+            span: errors[0].span,
+            feature: "unverified Core IR",
+        })?;
+        let js_string_builtins = std::env::var("SHIKI_WASMGC_JS_STRING")
+            .map(|v| v != "off")
+            .unwrap_or(true);
+        wasmgc::emit_with_options(&v, wasmgc::EmitOptions { js_string_builtins })
+    };
+    match prepare() {
+        Ok(bytes) => {
+            record(command, "wasm-gc", "core", None);
+            Ok(bytes)
+        }
+        Err(u) => {
+            record(command, "wasm-gc", "unsupported", Some(CORE_UNSUPPORTED));
+            Err(Diagnostic::new(
+                "SHK-B001",
+                u.span,
+                format!(
+                    "wasm-gc does not support {} ({CORE_UNSUPPORTED})",
+                    u.feature
+                ),
+            ))
+        }
+    }
 }

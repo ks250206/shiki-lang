@@ -221,3 +221,13 @@ impl CoreMain {
         self.executable.call_with(self.main, &[], out)
     }
 }
+
+/// Automatic interpreter routing retains the host scheduler and its
+/// wall-clock deadlines. Explicit Core and WasmGC use ADR 0289.
+pub fn has_async_main(checked: &Checked<'_>) -> bool {
+    checked
+        .program
+        .functions
+        .iter()
+        .any(|f| f.asynchronous && matches!(f.name.text.as_str(), "main" | "@::main"))
+}

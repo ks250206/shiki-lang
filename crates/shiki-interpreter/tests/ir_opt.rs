@@ -76,6 +76,8 @@ fn show_literal(lit: Literal) -> String {
         Literal::Unit => "()".into(),
         Literal::Int(i) => i.to_string(),
         Literal::Bool(b) => b.to_string(),
+        Literal::Char(c) => c.to_string(),
+        Literal::F64(bits) => f64::from_bits(bits).to_string(),
     }
 }
 
@@ -314,7 +316,10 @@ fn unused_semantic_traps_and_effects_are_preserved() {
         source_file_count: 1,
         modules: vec![named("main", at(0, 0))],
         traits: vec![],
-        operations: vec![named("Console.print", at(0, 0))],
+        operations: vec![shiki_interpreter::ir::Operation {
+            item: named("Console.print", at(0, 0)),
+            signature: None,
+        }],
         adts: vec![],
         functions: vec![eff_callee, eff_caller],
     };
@@ -1417,4 +1422,27 @@ fn opt_config_from_env_and_prepare_main_pipeline_integration() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn unused_handler_and_trap_text_survive_optimization() {
+    let program = lowered(
+        "effect Ask(x: Int) -> Int
+fn body() -> Int effects { Ask } { Ask(3) }
+fn main() { let unused = Ask.handle(body, fn(x: Int) { x + 1 }) }",
+    );
+    let (optimized, _) = optimize_program(&program, &OptConfig::default()).unwrap();
+    verify(&optimized).unwrap();
+    assert!(
+        optimized
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(i.op, Op::Handle(..)))
+    );
+    assert!(!is_deletable_when_unused(&Op::Intrinsic(
+        intrinsic::Intrinsic::TrapText,
+        vec![ValueId(0)]
+    )));
 }

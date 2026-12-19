@@ -5,14 +5,21 @@
 use shiki_syntax::Span;
 use std::collections::BTreeSet;
 
+mod asynchronous;
 mod cleanup;
 pub mod core;
 mod dump;
 pub mod hir;
+pub mod intrinsic;
 mod lower;
 mod mono;
 pub mod opt;
 mod pattern;
+pub mod prelude;
+
+/// The name prefix of the record ADT of a quantity, followed by the unit
+/// it prints (ADR 0288).
+pub const QUANTITY: &str = "@quantity:";
 mod run;
 pub mod seq;
 mod verify;
@@ -21,12 +28,15 @@ pub use lower::{
     CONSOLE, Extensions, lower_checked_to_core, lower_checked_to_core_with, lower_to_core,
     lower_to_hir, lower_to_hir_with, lower_to_hir_with_traits,
 };
+pub(crate) use mono::measure;
 pub use mono::{
     MAX_INSTANCES, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, lower_reachable, monomorphize, roots,
 };
 pub use run::{
-    CoreMain, Executable, compile, compile_with_config, prepare_main, prepare_main_with_config,
+    CoreMain, Executable, compile, compile_with_config, has_async_main, prepare_main,
+    prepare_main_with_config,
 };
+pub(crate) use verify::subst;
 pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
 
 /// Pure lowering or eligibility failure, before execution has begun.
@@ -73,9 +83,16 @@ pub struct Program<F> {
     pub source_file_count: usize,
     pub modules: Vec<Named>,
     pub traits: Vec<Named>,
-    pub operations: Vec<Named>,
+    pub operations: Vec<Operation>,
     pub adts: Vec<Adt>,
     pub functions: Vec<F>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Operation {
+    pub item: Named,
+    /// Polymorphic host operations have no fixed signature.
+    pub signature: Option<(Vec<IrTy>, IrTy)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -114,6 +131,9 @@ pub enum IrTy {
     Int,
     Bool,
     String,
+    /// IEEE 754 binary64 and Unicode scalar values (ADR 0288).
+    F64,
+    Char,
     Param(TypeParamId),
     Adt(AdtId, Vec<IrTy>),
     Dyn(TraitId, Vec<IrTy>),
@@ -158,4 +178,7 @@ pub enum Literal {
     Unit,
     Int(i64),
     Bool(bool),
+    /// The bits of an `F64`, so that literals compare and print exactly.
+    F64(u64),
+    Char(char),
 }

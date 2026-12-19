@@ -21,7 +21,24 @@ pub fn dump_core(program: &Program<core::Function>) -> String {
         line(&mut out, format_args!("trait tr{i} {}", named(t)));
     }
     for (i, e) in program.operations.iter().enumerate() {
-        line(&mut out, format_args!("effect e{i} {}", named(e)));
+        let sig = e
+            .signature
+            .as_ref()
+            .map_or_else(String::new, |(params, ret)| {
+                format!(
+                    "({}) -> {}",
+                    params.iter().map(ty).collect::<Vec<_>>().join(", "),
+                    ty(ret)
+                )
+            });
+        line(
+            &mut out,
+            format_args!(
+                "effect e{i} {}{sig} {}",
+                quote(&e.item.name),
+                span(e.item.span)
+            ),
+        );
     }
     for (i, adt) in program.adts.iter().enumerate() {
         dump_adt(&mut out, i, adt);
@@ -217,6 +234,10 @@ fn op(op: &Op) -> String {
         Op::Literal(Literal::Unit) => "const ()".into(),
         Op::Literal(Literal::Int(n)) => format!("const {n}"),
         Op::Literal(Literal::Bool(b)) => format!("const {b}"),
+        // Exact bits as a signed integer, and the scalar value (ADR 0288).
+        Op::Literal(Literal::F64(bits)) => format!("const f64 {}", *bits as i64),
+        Op::Literal(Literal::Char(c)) => format!("const char {}", *c as u32),
+        Op::Intrinsic(i, args) => format!("intrinsic {}({})", i.name(), values(args)),
         Op::CheckedAdd(a, b) => format!("checked_add v{}, v{}", a.0, b.0),
         Op::CheckedDiv(a, b) => format!("checked_div v{}, v{}", a.0, b.0),
         Op::CheckedSub(a, b) => format!("checked_sub v{}, v{}", a.0, b.0),
@@ -237,6 +258,7 @@ fn op(op: &Op) -> String {
             };
             format!("call {callee}({}) {}", values(args), effects(row))
         }
+        Op::Handle(e, b, h) => format!("handle e{}(v{}, v{})", e.0, b.0, h.0),
         Op::Perform(e, args) => format!("perform e{}({})", e.0, values(args)),
         Op::Record(fields) => {
             let fs: Vec<_> = fields
@@ -293,6 +315,8 @@ pub fn ty(t: &IrTy) -> String {
         IrTy::Int => "Int".into(),
         IrTy::Bool => "Bool".into(),
         IrTy::String => "String".into(),
+        IrTy::F64 => "F64".into(),
+        IrTy::Char => "Char".into(),
         IrTy::StrView => "StrView".into(),
         IrTy::Param(p) => format!("T{}", p.0),
         IrTy::Adt(id, ts) if ts.is_empty() => format!("a{}", id.0),

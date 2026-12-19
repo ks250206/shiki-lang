@@ -14,8 +14,8 @@
 //! subset (Unit, Int, Bool, String, `Array[T]`, `Slice[T]`, `StrView` and
 //! closed instances of declared ADTs; literals, checked Int arithmetic,
 //! comparisons, records, fields and variants, closure environments,
-//! direct, indirect and trait object calls whose effects are at most
-//! `Console`, the sequence operations of ADR 0268; jump, branch, switch,
+//! direct, indirect and trait object calls with closed rows, synchronous
+//! operation handlers (ADR 0280), `Console`, the sequence operations of ADR 0268; jump, branch, switch,
 //! return, trap, resume and unreachable; ADR 0265–0269) is rejected as
 //! [`Unsupported`] before a single instruction has run.
 //!
@@ -62,6 +62,7 @@ use std::sync::Arc;
 /// A whole verified Core program as Phase 0 VM code.
 pub(crate) struct CoreVm {
     functions: Vec<CoreFn>,
+    operation_names: Vec<String>,
     /// Interned `make_dyn` method tables: Core function indices per slot.
     vtables: Vec<Vec<usize>>,
     /// The records, fields, tags and sequence instructions of every
@@ -88,8 +89,9 @@ enum Host {
 }
 
 /// The runtime trap codes a Core `trap` exit may raise.
-const TRAP_CODES: [&str; 6] = [
-    "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006",
+/// `SHK-R011` is a failed async main result (ADR 0114, 0289).
+const TRAP_CODES: [&str; 7] = [
+    "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R011",
 ];
 
 /// Where `Console` text goes: `(to_stderr, text)`.
@@ -97,7 +99,11 @@ pub(crate) type Output<'o> = &'o mut dyn FnMut(bool, &str) -> std::io::Result<()
 
 /// The index in [`crate::ir::CONSOLE`] of operation `op` of `p`.
 fn console(p: &Program<c::Function>, op: crate::ir::EffectOpId) -> Option<usize> {
-    let name = &p.operations.get(op.0)?.name;
+    let operation = p.operations.get(op.0)?;
+    if operation.signature.is_some() {
+        return None;
+    }
+    let name = &operation.item.name;
     crate::ir::CONSOLE.iter().position(|c| c == name)
 }
 
@@ -107,7 +113,7 @@ fn hosted(p: &Program<c::Function>, effects: &crate::ir::Effects) -> bool {
         && effects
             .operations
             .iter()
-            .all(|op| console(p, *op).is_some())
+            .all(|op| p.operations.get(op.0).is_some())
 }
 
 struct CoreFn {
@@ -144,6 +150,8 @@ enum Action {
         slot: usize,
     },
     Indirect(usize),
+    Handle(usize, usize, usize),
+    Perform(usize),
     Environment(usize),
     Capture(usize, usize),
 }
@@ -267,7 +275,7 @@ fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Ki
         IrTy::Unit | IrTy::Int | IrTy::Environment(_) => Ok(Some(Kind::Int)),
         IrTy::Bool => Ok(Some(Kind::Bool)),
         IrTy::Dyn(_, args) if args.is_empty() => Ok(Some(Kind::Int)),
-        IrTy::Function(ps, r, e) if e.tail.is_none() && e.operations.is_empty() => {
+        IrTy::Function(ps, r, e) if hosted(p, e) => {
             for t in ps {
                 register(p, t, span)?;
             }
@@ -344,6 +352,9 @@ fn bits(l: Literal) -> u64 {
         Literal::Unit => 0,
         Literal::Int(i) => i as u64,
         Literal::Bool(b) => u64::from(b),
+        // Their types are rejected before any literal is placed.
+        Literal::F64(b) => b,
+        Literal::Char(c) => u64::from(c),
     }
 }
 
@@ -371,6 +382,7 @@ impl CoreVm {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             functions,
+            operation_names: p.operations.iter().map(|o| o.item.name.clone()).collect(),
             vtables,
             tables,
         })
@@ -394,6 +406,11 @@ impl CoreVm {
         out: Output<'_>,
     ) -> Fallible<Value> {
         struct Saved {
+            // Only Handle installs a binding. Perform masks exactly one binding
+            // until its handler returns or unwinds, including through cleanups.
+            binding: Option<(usize, u64)>,
+            mask_distance: Option<usize>,
+            active: bool,
             func: usize,
             pc: usize,
             ret: usize,
@@ -402,6 +419,14 @@ impl CoreVm {
             entered: Span,
             words: Vec<u64>,
             vals: Vec<Value>,
+        }
+        fn pop(stack: &mut Vec<Saved>) -> Option<Saved> {
+            let frame = stack.pop()?;
+            if let Some(distance) = frame.mask_distance {
+                let index = stack.len() - distance;
+                stack[index].active = true;
+            }
+            Some(frame)
         }
         let Some(f) = self.functions.get(entry.0) else {
             return Err(Diagnostic::new(
@@ -526,7 +551,7 @@ impl CoreVm {
                     } else {
                         std::mem::replace(&mut vals[reg], UNIT)
                     };
-                    let Some(caller) = stack.pop() else {
+                    let Some(caller) = pop(&mut stack) else {
                         return Ok(if word {
                             word_value(&f.result, value)
                         } else {
@@ -550,6 +575,8 @@ impl CoreVm {
                 }
                 Ok(StepExit::CallSelf(site, resume, span)) => 'call: {
                     let site = &f.calls[site as usize];
+                    let mut binding = None;
+                    let mut masked = None;
                     let (target, env) = match site.action {
                         Action::Environment(id) => {
                             if site.args.is_empty() {
@@ -597,8 +624,35 @@ impl CoreVm {
                         Action::Dyn { table, slot } => {
                             (self.vtables[words[table] as usize][slot], None)
                         }
-                        Action::Indirect(src) => {
-                            let handle = words[src];
+                        Action::Indirect(_) | Action::Handle(..) | Action::Perform(_) => {
+                            let handle = match site.action {
+                                Action::Indirect(src) => words[src],
+                                Action::Handle(op, body, h) => {
+                                    binding = Some((op, words[h]));
+                                    words[body]
+                                }
+                                Action::Perform(op) => {
+                                    let Some((index, handle)) =
+                                        stack.iter().enumerate().rev().find_map(|(i, s)| {
+                                            let (id, h) = s.binding?;
+                                            (s.active && id == op).then_some((i, h))
+                                        })
+                                    else {
+                                        let d = Diagnostic::new(
+                                            "SHK-E001",
+                                            span,
+                                            format!(
+                                                "unhandled operation {}",
+                                                self.operation_names[op]
+                                            ),
+                                        );
+                                        break 'call Some(trace(d, None, cur, entered, &stack));
+                                    };
+                                    masked = Some(index);
+                                    handle
+                                }
+                                _ => unreachable!(),
+                            };
                             let key = handle as usize;
                             let id = if key < base { key } else { envs[key - base].0 };
                             match self.functions[id].item_target {
@@ -651,7 +705,13 @@ impl CoreVm {
                             next_vals[dst] = vals[src].clone();
                         }
                     }
+                    if let Some(index) = masked {
+                        stack[index].active = false;
+                    }
                     stack.push(Saved {
+                        binding,
+                        mask_distance: masked.map(|index| stack.len() - index),
+                        active: true,
                         func: cur,
                         pc: resume,
                         ret: site.ret,
@@ -682,7 +742,7 @@ impl CoreVm {
                     pc = h;
                     break;
                 }
-                let Some(caller) = stack.pop() else {
+                let Some(caller) = pop(&mut stack) else {
                     return Err(pending.take().expect("trap in flight"));
                 };
                 let callee_words = std::mem::replace(&mut words, caller.words);
@@ -792,6 +852,8 @@ fn compile_fn(
             };
             let take = |v: ValueId| last[bi][k].contains(&v);
             match &i.op {
+                // F64, Char and string primitives stay on WasmGC (ADR 0288).
+                c::Op::Intrinsic(..) => return Err(unsupported(at, "intrinsic")),
                 c::Op::Literal(l) => init[d] = bits(*l),
                 c::Op::Text(t) => vinit[d] = Value::Lit(Lit::String(t.as_str().into())),
                 c::Op::CheckedAdd(x, y) => out.code.push(Op::AddI64(d, x.0, y.0, at)),
@@ -906,6 +968,26 @@ fn compile_fn(
                     out.site(action, vec![], d, is_word(&i.result.ty), None, at)?
                 }
                 c::Op::Closure(_, env) => out.code.push(Op::Copy(d, env.0)),
+                c::Op::Handle(op, body, h) => {
+                    out.site(
+                        Action::Handle(op.0, body.0, h.0),
+                        vec![],
+                        d,
+                        is_word(rty),
+                        pair[d],
+                        at,
+                    )?;
+                }
+                c::Op::Perform(op, args) if console(p, *op).is_none() => {
+                    out.site(
+                        Action::Perform(op.0),
+                        args.iter().flat_map(|a| regs(*a)).collect(),
+                        d,
+                        is_word(rty),
+                        pair[d],
+                        at,
+                    )?;
+                }
                 c::Op::Perform(op, args) => match (console(p, *op), args.as_slice()) {
                     // Functions, environments and trait objects have no
                     // printed form of their own here.
@@ -1383,6 +1465,48 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cancellation_inside_handler_unwinds_suspended_body() {
+        let ast = shiki_syntax::parse(
+            "effect Ask() -> Int
+fn body() -> Int effects { Ask, Console } {
+  defer { println(4) }
+  errdefer { println(3) }
+  Ask()
+}
+fn main() effects { Console } {
+  defer { println(5) }
+  println(Ask.handle(body, fn() effects { Console } {
+    defer { println(2) }
+    errdefer { println(1) }
+    let mut i = 0
+    while i < 1000000 { i += 1 }
+    i
+  }))
+}",
+        )
+        .unwrap();
+        let checked = crate::check(&ast).unwrap();
+        let main = crate::ir::prepare_main(&checked).unwrap();
+        let vm = CoreVm::compile(&crate::ir::verify(main.program()).unwrap(), false).unwrap();
+        let mut log = String::new();
+        let cancel = |span| Err(Diagnostic::new("SHK-R009", span, "task cancelled"));
+        let err = vm
+            .call(
+                main.executable().function("main").unwrap(),
+                &[],
+                Some(&cancel),
+                &mut |_, text| {
+                    log.push_str(text);
+                    Ok(())
+                },
+            )
+            .err()
+            .expect("cancelled");
+        assert_eq!(err.code, "SHK-R009");
+        assert_eq!(log, "1\n2\n3\n4\n5\n");
+    }
 
     /// Whether each `Update` and `Push` of the function named `name` takes
     /// its source out of the register, in instruction order.

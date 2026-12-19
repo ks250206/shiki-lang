@@ -147,3 +147,7 @@ crate-type = ["cdylib", "rlib"]
 [[test]]
 name = "selfhost_link"
 path = "tests/selfhost_link.rs"
+
+[[test]]
+name = "wasmgc"
+path = "tests/wasmgc.rs"

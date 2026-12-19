@@ -37,6 +37,8 @@ fn show(l: Literal) -> String {
         Literal::Unit => "()".into(),
         Literal::Int(i) => i.to_string(),
         Literal::Bool(b) => b.to_string(),
+        Literal::F64(bits) => f64::from_bits(bits).to_string(),
+        Literal::Char(c) => c.to_string(),
     }
 }
 

@@ -298,8 +298,15 @@ fn core_ir_dump_is_deterministic_and_refuses_what_core_cannot_lower() {
     assert_eq!(dump, stdout.stdout);
     assert!(dump.starts_with("shiki-core v1 sources 1\n"), "{dump}");
     assert!(dump.contains("checked_add v1, v2 [trap]"), "{dump}");
+    // `F64` lowers since ADR 0288; or-patterns still do not.
+    let refused = tempdir().unwrap();
+    fs::write(
+        refused.path().join("main.shiki"),
+        "fn main() effects { Console } {\n  println(match 1 { 1 | 2 => 0, _ => 1 })\n}\n",
+    )
+    .unwrap();
     let unsupported = shiki(
-        tempdir().unwrap().path(),
+        refused.path(),
         &["build", "@", "--target", "core-ir", "--format=json"],
         &[],
     );

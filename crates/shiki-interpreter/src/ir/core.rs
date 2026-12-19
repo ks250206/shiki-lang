@@ -146,6 +146,8 @@ pub enum Op {
         args: Vec<ValueId>,
         effects: Effects,
     },
+    /// Invoke body under a scoped operation binding (ADR 0280).
+    Handle(EffectOpId, ValueId, ValueId),
     Perform(EffectOpId, Vec<ValueId>),
     Record(Vec<(FieldId, ValueId)>),
     Field(ValueId, FieldId),
@@ -190,6 +192,9 @@ pub enum Op {
         value: ValueId,
         methods: Vec<FnId>,
     },
+    /// A primitive operation of `F64`, `Char` or strings, or a structural
+    /// comparison or text of a value (ADR 0288).
+    Intrinsic(super::intrinsic::Intrinsic, Vec<ValueId>),
 }
 
 /// The scalar comparisons of [`Op::Compare`].
@@ -255,7 +260,7 @@ impl Op {
     /// even with a closed empty row, so never speculate them.
     pub fn behavior(&self) -> Behavior {
         match self {
-            Self::Perform(..) => Behavior::Effectful,
+            Self::Handle(..) | Self::Perform(..) => Behavior::Effectful,
             Self::Call { effects, .. }
                 if effects.tail.is_some() || !effects.operations.is_empty() =>
             {
@@ -280,6 +285,11 @@ impl Op {
             | Self::Environment(..)
             | Self::Closure(..)
             | Self::MakeDyn { .. } => Behavior::MayTrap(TrapClass::Resource),
+            // `trap.text` records the text of the trap that follows it: its
+            // `Unit` result is never used, and it must never be deleted.
+            Self::Intrinsic(i, _) if i.records() => Behavior::Effectful,
+            Self::Intrinsic(i, _) if i.allocates() => Behavior::MayTrap(TrapClass::Resource),
+            Self::Intrinsic(..) => Behavior::Total,
             Self::Literal(_)
             | Self::Compare(..)
             | Self::Not(_)
@@ -387,6 +397,67 @@ impl Function {
         assert!(slot.is_none(), "closed block");
         *slot = Some(Terminator { span, kind });
     }
+}
+
+/// Check the shared JS, Rust and native subset before emitting any code.
+/// Check declarations too, since an unsupported type need not have a literal.
+pub fn check_portable_subset(p: &Program<Function>) -> Result<(), Unsupported> {
+    fn excluded(t: &IrTy) -> bool {
+        match t {
+            IrTy::F64 | IrTy::Char => true,
+            IrTy::Array(t) | IrTy::Slice(t) => excluded(t),
+            IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => ts.iter().any(excluded),
+            IrTy::Function(ts, r, _) => excluded(r) || ts.iter().any(excluded),
+            _ => false,
+        }
+    }
+    for a in &p.adts {
+        let bad = |f: &Field| excluded(&f.ty);
+        if match &a.shape {
+            Shape::Record(fs) => fs.iter().any(bad),
+            Shape::Enum(vs) => vs.iter().any(|(_, fs)| fs.iter().any(bad)),
+        } {
+            return Err(Unsupported {
+                span: a.item.span,
+                feature: "F64 or Char",
+            });
+        }
+    }
+    for f in &p.functions {
+        let s = &f.signature;
+        if excluded(&s.result)
+            || s.params.iter().any(|v| excluded(&v.ty))
+            || f.captures.iter().any(excluded)
+        {
+            return Err(Unsupported {
+                span: s.item.span,
+                feature: "F64 or Char",
+            });
+        }
+        for b in &f.blocks {
+            for i in &b.instructions {
+                if matches!(i.op, Op::Handle(..) | Op::Intrinsic(..)) {
+                    return Err(Unsupported {
+                        span: i.result.span,
+                        feature: "handler or intrinsic",
+                    });
+                }
+            }
+            for d in b
+                .params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+            {
+                if excluded(&d.ty) {
+                    return Err(Unsupported {
+                        span: d.span,
+                        feature: "F64 or Char",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

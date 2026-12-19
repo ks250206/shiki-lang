@@ -470,6 +470,14 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut data = vec![];
         let mut imm = 0;
         let op = match &i.op {
+            Op::Intrinsic(..)
+            | Op::Handle(..)
+            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+                return Err(crate::native_codegen::Error::Unsupported(ir::Unsupported {
+                    span: i.result.span,
+                    feature: "native operation",
+                }));
+            }
             Op::Literal(Literal::Unit) => 0,
             Op::Literal(Literal::Int(x)) => {
                 imm = *x;
@@ -583,7 +591,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Perform(k, _) => {
                 imm = ir::CONSOLE
                     .iter()
-                    .position(|s| *s == p.operations[k.0].name)
+                    .position(|s| *s == p.operations[k.0].item.name)
                     .unwrap() as i64;
                 19
             }

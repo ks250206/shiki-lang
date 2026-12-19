@@ -16,6 +16,7 @@ pub mod gc;
 #[cfg(not(target_family = "wasm"))]
 mod host;
 pub mod ir;
+pub mod wasmgc;
 pub use ir::Unsupported;
 pub mod kernel;
 pub mod native_abi;

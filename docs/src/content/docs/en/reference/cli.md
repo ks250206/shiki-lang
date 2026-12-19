@@ -9,8 +9,10 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | :--- | :--- |
 | `shiki new NAME [--lib]` / `shiki init [--name NAME]` | Create or initialize a Shiki package |
 | `shiki check [PATH] [--all] [--policy FILE] [--profile strict] [--watch]` | Static type, effect, contract, and SQL policy checking |
-| `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
-| `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, JS/TS, Browser, Component, WIT, MIR, or Python/Rust/C# FFI |
+| `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
+| `shiki run file.shiki --target wasm-gc` | Run in Node.js 24+ with `auto` or `core`. Unsupported programs and `legacy` produce `SHK-B001` |
+| `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|wasm-gc\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
+| `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, MIR, or Python/Rust/C# FFI |
 | `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |

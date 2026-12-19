@@ -90,7 +90,7 @@ fn read(input: &str) -> Result<String, Failure> {
         let mut sources = vec![(input.to_owned(), String::new())];
         let mut out = io::Cursor::new(&mut buf[..]);
         let project = super::Project::file(input);
-        super::load(&project, &mut sources)
+        super::load(&project, &mut sources, false)
             .and_then(|program| shiki_interpreter::check(&program)?.run(&mut out))
             .map_err(|e| {
                 // The same `file:line:column: error[CODE]: message` as check.

@@ -16,7 +16,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 純粋計算・組み込み純粋 Rust（線形代数・PRNG 等）は `rustc` 単体、Cargo ランタイム機能（`binary`/`pattern`/`calendar`/`exact`/`compress`/`plot`/`raster`/`safetensors`/`crypto`/`files`/`environment`/`entropy`）は `shiki runtime fetch` 利用 |
 | **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 線形メモリ `.wasm` | Node.js 24+, Wasmtime など WASI Preview 1 ホスト | 純粋計算・ポータブル標準モジュール（`crypto` 系除く）・`Task`/`Channel`/`Clock`/`Random` に対応（`Fs`/`Env`/`Network` なし） |
-| **Wasm-GC** | ❌ 未対応 | — | — | 現時点で未実装。WebAssembly 実行には線形メモリの `--target wasm` または `--target component` / `--target browser` を使用 |
+| **Wasm-GC** | `--target wasm-gc` | `.wasm` + ポータブル ES ホスト | Node.js 24+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console、`wasm:js-string`（ON / 自動ポリフィル / UTF-8 橋渡し OFF）、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。無変更の `std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown`・`std.schema`・`std.serde`・`std.regex`・`std.crypto` に対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | ES Modules (`.mjs` + `.d.ts`) | Node.js 24.2+, Deno, Bun, ブラウザ | 計算・`Json`/`Csv`/`Toml`/`Yaml`・`exact`・`regex`・`time`・`hash`・`crypto`・`Channel`/`Mutex`/`Semaphore`/`Atomic`・Node.js 基本 `Fs`/`Http.get`/`Cli.args` に対応 |
 | **Playground** | ブラウザ Wasm 処理系 | ブラウザ内インタプリタ | モダンブラウザ | 純粋計算・`Plot`/`Image`/`Compress`/`Regex`/`Time`/`Exact` 等に対応（ホスト I/O と `std.crypto` 系は非対応） |
 | **Browser / Component / FFI** | `--target browser` / `component` / `wit`・`--bindings python \| rust \| csharp` | ライブラリ単体出力（`.mjs`, `.component.wasm`, `.py`, `.rs`, `.cs`） | ブラウザ・Wasm Component・Python / Rust / .NET | Cargo ランタイム機能を含まない純粋・組み込み Rust モジュール（線形代数・PRNG・統計・JSON 等）を型付きエクスポート可能 |
@@ -58,6 +58,8 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 `--target jit`（ADR 0274）は明示指定の Core IR 経路で、`target: "jit"` として `core` か `unsupported` を記録し、`--pipeline auto` でも旧経路へは戻りません。
 
+実験的な `wasm-gc` ターゲットは `--pipeline auto`・`--pipeline core` の両方で `core` 経路を通り、`legacy` バックエンドは持ちません。
+
 `shiki build <file> --target core-ir [-o FILE]` は、変換・検証した Core IR の正規ダンプ（ADR 0261）を、プログラムを実行せずにファイルまたは標準出力へ書き出します。範囲外のプログラムと `--bindings` との組み合わせは `SHK-B001` で終了し、`-o` のファイルは書きません。
 
 `scripts/conformance.py` はすべての実行で記録を読み、`conformance.json` の `oracle.pipelineAccounting` にターゲット別の `coreSucceeded`・`autoCore`・`unsupported`・`legacySucceeded`・`legacyFallback` を出力します。`coreSucceeded` は `CORE_CONFORMANCE_CASES` に登録され `--pipeline core` で `core` 経路を通って期待値と一致した件数だけで、`unsupported` や `legacy_fallback` は含みません。登録済みケースが `core` 以外の経路で動いた場合（出力が正しくても）は失敗とし、最小入力の `.shiki` と再現情報を `--failure-artifacts`（既定 `target/conformance/fallback-repro`）へ残します。`SHIKI_TEST_FORCE_LEGACY_FALLBACK=1` で意図的に旧経路を通す負例は `scripts/test_conformance_fallback.py` と CI で毎回検証されます。登録済みのケース（インタプリタ・ネイティブ・WASI・JavaScript の 4 ターゲットで各 6 件）は、`--pipeline auto` でも `core` 経路を通り（`autoCore`）、`--pipeline legacy` と標準出力・標準エラーがバイト単位で一致し、`--target core-ir` のダンプが 2 回とも同一であることも検査します。ダンプは `<case>.core` として `--failure-artifacts` に保存され、その SHA-256 が `coreCases[].coreIrSha256` に記録されます。
@@ -66,16 +68,16 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 | ホスト機能 / エフェクト | インタプリタ | ネイティブ AOT | WASM (WASI P1) | Wasm-GC | JavaScript | Playground | Browser / Component |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 純粋計算・全 29 組み込み型・自動微分 | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
-| `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ⚠️ (ライブラリ純粋) |
+| 純粋計算・全 29 組み込み型・自動微分 | ✅ | ✅ | ✅ | ⚠️ (プレリュード13型) | ✅ | ✅ | ✅ |
+| `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (ライブラリ純粋) |
 | `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ⚠️ (同期エクスポート) |
 | `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
 | `Atomic` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
-| `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
+| `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ⚠️ (`shiki:json`, 動的 `Value`) | ✅ | ✅ | ✅ |
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`calendar`) |
-| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (Cargo 機能) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ❌ | ❌ | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo 機能) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ❌ | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
@@ -89,7 +91,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 ## 組み込み型（全 29 型）の対応
 
-`Array`、`Iterator`、`String`、`Char`、`Map`、`Set`、`Deque`、`BinaryHeap`、`EnumMap`、`EnumSet`、`Option`、`Result`、`Bool`、`Cell`、`Int`、`F64`、`F32`、`F16`、`BF16`、`Tensor`、固定幅整数（`I8`〜`I128`, `U8`〜`U128`）の全 29 組み込み型と 978 組み込みメソッドは、**`wasm-gc` を除くすべてのターゲットで対応**しています（`Tensor` の一部 CNN/FFT 操作のみ JS 未対応）。
+`Array`、`Iterator`、`String`、`Char`、`Map`、`Set`、`Deque`、`BinaryHeap`、`EnumMap`、`EnumSet`、`Option`、`Result`、`Bool`、`Cell`、`Int`、`F64`、`F32`、`F16`、`BF16`、`Tensor`、固定幅整数（`I8`〜`I128`, `U8`〜`U128`）の全 29 組み込み型と 978 組み込みメソッドは、**`wasm-gc` を除くすべてのターゲットで対応**しています（`Tensor` の一部 CNN/FFT 操作のみ JS 未対応）。`wasm-gc` では `Int`・`Bool`・`F64`・`Char`・`String`・`Array`・`Option`・`Result`・`Map`・`Set`・`Deque`・`BinaryHeap`・`Iterator` を組み込みプレリュードで扱い（イテレータはインタプリタと同じく遅延評価です）、`std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、機能別権限付きの `shiki:json`・`shiki:regex`・`shiki:crypto` ホスト境界と `wasm:js-string`（ON / 自動ポリフィル / UTF-8 橋渡し OFF）経由で無変更の `std.schema`・`std.serde`・`std.regex`・`std.crypto` を実行できます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。なお `wasm-gc` の `Regex` はホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。
 
 ## 全 109 標準モジュールのターゲット対応表
 

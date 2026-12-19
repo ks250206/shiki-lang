@@ -494,6 +494,7 @@ pub(crate) fn visit_op_values(op: &Op, mut f: impl FnMut(ValueId)) {
         | Op::Compare(_, a, b)
         | Op::Index(a, b)
         | Op::Push(a, b)
+        | Op::Handle(_, a, b)
         | Op::Concat(a, b) => {
             f(*a);
             f(*b);
@@ -515,7 +516,8 @@ pub(crate) fn visit_op_values(op: &Op, mut f: impl FnMut(ValueId)) {
                 f(arg);
             }
         }
-        Op::Perform(_, args)
+        Op::Intrinsic(_, args)
+        | Op::Perform(_, args)
         | Op::Variant(_, args)
         | Op::Array(args)
         | Op::Environment(_, args) => {
@@ -570,6 +572,7 @@ pub(crate) fn visit_op_values_mut(op: &mut Op, mut f: impl FnMut(&mut ValueId)) 
         | Op::Compare(_, a, b)
         | Op::Index(a, b)
         | Op::Push(a, b)
+        | Op::Handle(_, a, b)
         | Op::Concat(a, b) => {
             f(a);
             f(b);
@@ -591,7 +594,8 @@ pub(crate) fn visit_op_values_mut(op: &mut Op, mut f: impl FnMut(&mut ValueId)) 
                 f(arg);
             }
         }
-        Op::Perform(_, args)
+        Op::Intrinsic(_, args)
+        | Op::Perform(_, args)
         | Op::Variant(_, args)
         | Op::Array(args)
         | Op::Environment(_, args) => {
@@ -915,6 +919,8 @@ fn clone_op(op: &Op) -> Op {
             args: args.clone(),
             effects: effects.clone(),
         },
+        Op::Handle(e, a, b) => Op::Handle(*e, *a, *b),
+        Op::Intrinsic(i, args) => Op::Intrinsic(*i, args.clone()),
         Op::Perform(e, args) => Op::Perform(*e, args.clone()),
         Op::Record(fields) => Op::Record(fields.clone()),
         Op::Field(v, f) => Op::Field(*v, *f),

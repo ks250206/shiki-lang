@@ -1,0 +1,88 @@
+import std.bytes
+import std.crypto
+
+fn hex(bs: Array[Int]) -> String {
+  let digits = "0123456789abcdef"
+  let mut out = ""
+  for b in bs {
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    out = out + digits.substring(hi, hi + 1).unwrap() + digits.substring(lo, lo + 1).unwrap()
+  }
+  out
+}
+
+fn main() effects { Console } {
+  let key = bytes.utf8("super-secret-key").unwrap()
+  let msg = bytes.utf8("hello WasmGC edge!").unwrap()
+
+  // HMAC-SHA256 & HMAC-SHA512
+  let mac256 = crypto.hmac_sha256(key, msg).unwrap()
+  println(hex(mac256))
+  println(crypto.hmac_sha256_verify(key, msg, mac256))
+  let mut bad256 = mac256
+  bad256[0] = bad256[0] ^ 1
+  println(crypto.hmac_sha256_verify(key, msg, bad256))
+
+  let mac512 = crypto.hmac_sha512(key, msg).unwrap()
+  println(hex(mac512))
+  println(crypto.hmac_sha512_verify(key, msg, mac512))
+  let mut bad512 = mac512
+  bad512[63] = bad512[63] ^ 1
+  println(crypto.hmac_sha512_verify(key, msg, bad512))
+
+  // HKDF-SHA256 (RFC 5869)
+  let ikm = [11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11]
+  let salt = [0,1,2,3,4,5,6,7,8,9,10,11,12]
+  let info = [240,241,242,243,244,245,246,247,248,249]
+  let okm = crypto.hkdf_sha256_with(ikm, crypto.HkdfOptions { salt: salt, info: info, length: 42 }).unwrap()
+  println(hex(okm))
+
+  // AES-256-GCM seal / open / auth failure
+  let aes_key = crypto.hkdf_sha256(key, [1, 2, 3], [4, 5], 32).unwrap()
+  let nonce = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  let aad = bytes.utf8("header-v1").unwrap()
+  let aead = crypto.AeadKey { key: aes_key, aad: aad }
+  let ct = crypto.aes256gcm_seal_with(msg, aead, nonce).unwrap()
+  println(hex(ct))
+  let pt = crypto.aes256gcm_open_with(ct, aead, nonce).unwrap()
+  println(bytes.from_utf8(pt))
+  let mut bad_ct = ct
+  bad_ct[0] = bad_ct[0] ^ 1
+  println(crypto.aes256gcm_open_with(bad_ct, aead, nonce))
+
+  // Ed25519 (RFC 8032)
+  let seed = [
+    157, 97, 177, 157, 239, 253, 90, 96, 186, 132, 74, 244, 146, 236, 44, 196,
+    68, 73, 197, 105, 123, 50, 105, 25, 112, 59, 172, 3, 28, 174, 127, 96
+  ]
+  let pub_key = crypto.ed25519_public(seed).unwrap()
+  println(hex(pub_key))
+  let sig = crypto.ed25519_sign(seed, msg).unwrap()
+  println(hex(sig))
+  println(crypto.ed25519_verify(pub_key, msg, sig))
+  let mut bad_sig = sig
+  bad_sig[0] = bad_sig[0] ^ 1
+  println(crypto.ed25519_verify(pub_key, msg, bad_sig))
+  // Non-canonical public key (y = p = 2^255 - 19 -> ed ff .. ff 7f)
+  let non_canon = [
+    237, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127
+  ]
+  println(crypto.ed25519_verify(non_canon, msg, sig))
+
+  // PBKDF2-HMAC-SHA256 (600,000 rounds)
+  let pw = bytes.utf8("correct-horse-battery").unwrap()
+  let pw_salt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  let digest = crypto.password_hash(pw, pw_salt).unwrap()
+  println(hex(digest))
+  println(crypto.password_verify(pw, pw_salt, digest))
+  println(crypto.password_verify(bytes.utf8("wrong").unwrap(), pw_salt, digest))
+
+  // Error diagnostics parity
+  println(crypto.hmac_sha256([], msg))
+  println(crypto.hmac_sha256([256], msg))
+  println(crypto.hkdf_sha256(ikm, salt, info, 0))
+  println(crypto.aes256gcm_seal([1, 2], nonce, aad, msg))
+  println(crypto.password_hash(pw, [1, 2, 3]))
+}

@@ -9,6 +9,8 @@ autotests = false
 [dependencies]
 shiki-rt.workspace = true
 shiki-syntax = { workspace = true, features = ["span-serde"] }
+wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
+wasm-encoder = { version = "0.245.1", default-features = false, features = ["std"] }
 stacker.workspace = true
 regex = "1"
 encoding_rs = "0.8"
@@ -66,7 +68,6 @@ rusqlite = {version = "0.44", features = ["bundled", "hooks", "limits"]}
 wasmi = "0.46"
 libloading = "0.8"
 wit-parser = "0.245"
-wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
 
 [dev-dependencies]
 rcgen = {version="0.14", default-features=false, features=["aws_lc_rs"]}
@@ -195,3 +196,11 @@ path = "tests/native_rc_elision.rs"
 [[test]]
 name = "native_opt_repr_simd"
 path = "tests/native_opt_repr_simd.rs"
+
+[[test]]
+name = "wasmgc"
+path = "tests/wasmgc.rs"
+
+[[test]]
+name = "ir_effects"
+path = "tests/ir_effects.rs"

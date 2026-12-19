@@ -86,7 +86,10 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
         source_file_count: 3,
         modules: vec![named("main", at(0, 0))],
         traits: vec![],
-        operations: vec![named("Console.print", at(0, 0))],
+        operations: vec![Operation {
+            item: named("Console.print", at(0, 0)),
+            signature: None,
+        }],
         adts: vec![
             enum_(
                 "E",
@@ -784,6 +787,7 @@ fn bad_aggregates() -> core::Function {
             },
         },
     );
+    f.emit(b, span, IrTy::Unit, Op::Handle(EffectOpId(3), x, x));
     f.emit(b, span, IrTy::Unit, Op::Perform(EffectOpId(3), vec![x]));
     f.emit(
         b,
@@ -1314,6 +1318,132 @@ fn tail_jump_edge_and_local_escape() -> Program<core::Function> {
     program(vec![bad_edge, escape])
 }
 
+/// F64 and Char literals, their orderings and the intrinsics, fixed and
+/// generic (ADR 0288). `bad` breaks every rule once: operand and result
+/// types, arity, orderings, and a function inside a generic operand.
+fn primitives(bad: bool) -> core::Function {
+    use IrTy::{Char, F64};
+    use core::Compare::{Eq, Ge, Lt};
+    use intrinsic::Intrinsic as N;
+    let span = at(0, 30);
+    let func = IrTy::Function(vec![Int], Box::new(Int), Effects::default());
+    let boxed = IrTy::Adt(OPT, vec![func.clone()]);
+    let mut f = core::Function::new(signature(
+        "prims",
+        &[
+            ("x", F64),
+            ("c", Char),
+            ("g", func.clone()),
+            ("o", boxed.clone()),
+        ],
+        IrTy::String,
+    ));
+    let b = f.block(
+        span,
+        [
+            (at(7, 8), F64),
+            (at(8, 9), Char),
+            (at(9, 10), func),
+            (at(10, 11), boxed),
+        ],
+    );
+    let (x, c, g, o) = (f.param(b, 0), f.param(b, 1), f.param(b, 2), f.param(b, 3));
+    let nan = f.emit(b, span, F64, Op::Literal(Literal::F64(f64::NAN.to_bits())));
+    let half = f.emit(b, span, F64, Op::Literal(Literal::F64((-0.5f64).to_bits())));
+    let ch = f.emit(b, span, Char, Op::Literal(Literal::Char('式')));
+    let sum = f.emit(b, span, F64, Op::Intrinsic(N::F64Add, vec![x, half]));
+    f.emit(b, span, Bool, Op::Compare(Lt, sum, nan));
+    f.emit(b, span, Bool, Op::Compare(Ge, c, ch));
+    f.emit(b, span, Bool, Op::Compare(Eq, x, nan));
+    let code = f.emit(b, span, Int, Op::Intrinsic(N::CharCode, vec![ch]));
+    let bytes = f.emit(b, span, IrTy::Array(Box::new(Int)), Op::Array(vec![code]));
+    f.emit(b, span, Bool, Op::Intrinsic(N::ValueEq, vec![bytes, bytes]));
+    f.emit(b, span, Int, Op::Intrinsic(N::ValueCmp, vec![bytes, bytes]));
+    let s = f.emit(
+        b,
+        span,
+        IrTy::String,
+        Op::Intrinsic(N::StrFromBytes, vec![bytes]),
+    );
+    let t = f.emit(b, span, IrTy::String, Op::Intrinsic(N::F64Text, vec![sum]));
+    f.emit(b, span, IrTy::Unit, Op::Intrinsic(N::TrapText, vec![s]));
+    // `value.nests` takes any type, a function inside included.
+    f.emit(b, span, Bool, Op::Intrinsic(N::ValueNests, vec![o]));
+    if bad {
+        f.emit(b, span, F64, Op::Intrinsic(N::F64Add, vec![x, code]));
+        f.emit(b, span, F64, Op::Intrinsic(N::F64Sqrt, vec![x, x]));
+        f.emit(b, span, Int, Op::Intrinsic(N::F64Text, vec![x]));
+        f.emit(b, span, Bool, Op::Intrinsic(N::ValueEq, vec![g, g]));
+        f.emit(b, span, IrTy::String, Op::Intrinsic(N::ValueText, vec![o]));
+        f.emit(b, span, Bool, Op::Intrinsic(N::ValueEq, vec![bytes, code]));
+        f.emit(b, span, Bool, Op::Compare(Lt, x, code));
+        let yes = f.emit(b, span, Bool, Op::Literal(Literal::Bool(true)));
+        f.emit(b, span, Bool, Op::Compare(Lt, yes, yes));
+        f.emit(b, span, Int, Op::Literal(Literal::Char('a')));
+    }
+    f.finish(b, span, Exit::Return(t));
+    f
+}
+
+/// Bitwise `Int` and browser/edge host-boundary intrinsics (ADR 0290).
+fn host_intrinsics() -> core::Function {
+    use intrinsic::Intrinsic as N;
+    let span = at(0, 30);
+    let bytes_ty = IrTy::Array(Box::new(Int));
+    let mut f = core::Function::new(signature(
+        "host_ops",
+        &[("n", Int), ("s", IrTy::String), ("bs", bytes_ty.clone())],
+        IrTy::String,
+    ));
+    let b = f.block(
+        span,
+        [
+            (at(7, 8), Int),
+            (at(8, 9), IrTy::String),
+            (at(9, 10), bytes_ty.clone()),
+        ],
+    );
+    let (n, s, bs) = (f.param(b, 0), f.param(b, 1), f.param(b, 2));
+    let m = f.emit(b, span, Int, Op::Intrinsic(N::IntBitAnd, vec![n, n]));
+    let m = f.emit(b, span, Int, Op::Intrinsic(N::IntBitOr, vec![m, n]));
+    let m = f.emit(b, span, Int, Op::Intrinsic(N::IntBitXor, vec![m, n]));
+    let m = f.emit(b, span, Int, Op::Intrinsic(N::IntShl, vec![m, n]));
+    let m = f.emit(b, span, Int, Op::Intrinsic(N::IntShr, vec![m, n]));
+    f.emit(b, span, Int, Op::Intrinsic(N::JsonParse, vec![s]));
+    f.emit(b, span, IrTy::String, Op::Intrinsic(N::JsonError, vec![]));
+    f.emit(b, span, Int, Op::Intrinsic(N::JsonNextTag, vec![]));
+    f.emit(b, span, Int, Op::Intrinsic(N::JsonNextInt, vec![]));
+    f.emit(b, span, IrTy::F64, Op::Intrinsic(N::JsonNextF64, vec![]));
+    f.emit(b, span, IrTy::String, Op::Intrinsic(N::JsonNextStr, vec![]));
+    let q = f.emit(
+        b,
+        span,
+        IrTy::String,
+        Op::Intrinsic(N::JsonQuoteString, vec![s]),
+    );
+    f.emit(
+        b,
+        span,
+        Int,
+        Op::Intrinsic(N::RegexExec, vec![m, s, q, s, m]),
+    );
+    f.emit(b, span, Int, Op::Intrinsic(N::RegexInt, vec![]));
+    f.emit(b, span, IrTy::String, Op::Intrinsic(N::RegexStr, vec![]));
+    f.emit(
+        b,
+        span,
+        Int,
+        Op::Intrinsic(N::CryptoExec, vec![m, bs, bs, bs, bs, m]),
+    );
+    f.emit(b, span, bytes_ty, Op::Intrinsic(N::CryptoBytes, vec![]));
+    let err = f.emit(b, span, IrTy::String, Op::Intrinsic(N::CryptoError, vec![]));
+    f.finish(b, span, Exit::Return(err));
+    f
+}
+
+/// F64 and Char from source: arithmetic, comparisons and literals.
+const PRIMITIVES: &str = "fn near(x: F64, y: F64) -> Bool {\n  (x - y).abs() < 0.5 * y\n}\nfn main() {\n  let c = 'z'\n  let n = near(1.25, -2.0)\n  let k = c >= 'a'\n}\n";
+
 pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     let mut out = Vec::new();
     let mut add = |name, p| out.push((name, p));
@@ -1354,6 +1484,37 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
         "unreachable_cycle_is_checked_without_dominance",
         program(vec![unreachable_cycle()]),
     );
+    let scoped = || {
+        lowered(
+            "effect Ask(x: Int) -> Int
+fn body() -> Int effects { Ask } { Ask(3) }
+fn main() effects { Console } { println(Ask.handle(body, fn(x: Int) { x + 1 })) }",
+        )
+    };
+    add("scoped_effect", scoped());
+    for (name, signature) in [
+        ("host_operation_handled", None),
+        ("operation_arity", Some((vec![], Int))),
+        ("operation_types", Some((vec![Bool], Bool))),
+        (
+            "operation_open",
+            Some((
+                vec![IrTy::Param(TypeParamId(0))],
+                IrTy::Function(
+                    vec![],
+                    Box::new(Int),
+                    Effects {
+                        tail: Some(RowParamId(0)),
+                        ..Effects::default()
+                    },
+                ),
+            )),
+        ),
+    ] {
+        let mut p = scoped();
+        p.operations[3].signature = signature;
+        add(name, p);
+    }
     add("lowered_from_source", lowered_choose());
     add("sequences_lowered_from_source", lowered_sequences());
     add("lowered_operators_and_guarded_match", lowered(OPERATORS));
@@ -1363,6 +1524,9 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     p.source_file_count = 0;
     p.functions[1].blocks[1].instructions[0].result.span.file = 40;
     add("no_source_table_accepts_every_file", p);
+    add("f64_char_and_intrinsics", program(vec![primitives(false)]));
+    add("f64_char_lowered_from_source", lowered(PRIMITIVES));
+    add("host_boundary_intrinsics", program(vec![host_intrinsics()]));
 
     // ---- printable, rejected ---------------------------------------------
     add("every_op_open_block", program(vec![every_op()]));
@@ -1425,6 +1589,10 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
         program(vec![split_dominance()]),
     );
     add("orphan_resume", program(vec![orphan_resume()]));
+    add(
+        "bad_intrinsics_and_orderings",
+        program(vec![primitives(true)]),
+    );
 
     // An ordering of a Bool, and equality of an ADT with an Int.
     let mut p = lowered(OPERATORS);
@@ -1673,7 +1841,7 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     p.modules[0].span.file = 3;
     p.traits.push(named("Show", at(0, 1)));
     p.traits[0].span.file = 4;
-    p.operations[0].span.file = 5;
+    p.operations[0].item.span.file = 5;
     let opt = &mut p.adts[OPT.0];
     opt.item.span.file = 6;
     opt.params[0].span.file = 7;

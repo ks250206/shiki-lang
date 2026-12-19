@@ -1,0 +1,67 @@
+import std.units
+
+fn show(r: Result[units.UnitInfo, String]) effects { Console } {
+  match r {
+    Ok(u) => println([u.scale, u.offset]),
+    Err(e) => println(e),
+  }
+}
+
+fn main() effects { Console } {
+  show(units.parse("km"))
+  show(units.parse("m s-1"))
+  show(units.parse("W m^-2"))
+  show(units.parse("degC"))
+  show(units.parse("hPa"))
+  show(units.parse("kg m**2 / s2"))
+  show(units.parse("days since 1970-01-01"))
+  show(units.parse("m / "))
+  show(units.parse("degC m"))
+  show(units.parse("furlong"))
+  match units.parse("days since 1970-01-01") {
+    Ok(u) => {
+      println(u.epoch)
+      println(u.dims)
+      println(u.is_dimensionless())
+    }
+    Err(e) => println(e),
+  }
+  println(units.convert([1.0, 2.5], "km", "m"))
+  println(units.convert([0.0, 100.0], "degC", "K"))
+  println(units.convert([32.0, 212.0], "degF", "degC"))
+  println(units.convert([1.0], "m", "s"))
+  match units.parse("km") {
+    Ok(u) => {
+      println(units.meters(u, [1.0, 0.25]))
+      println(units.seconds(u, [1.0]))
+    }
+    Err(e) => println(e),
+  }
+  match units.parse("degC") {
+    Ok(u) => println(units.kelvins(u, [20.0])),
+    Err(e) => println(e),
+  }
+  match units.parse("bar") {
+    Ok(u) => {
+      let p = units.pascals(u, [1.0, 2.0])
+      println(p)
+      match p {
+        Ok(xs) => println(xs[0].format_unit(Kilo[Pascal], 4)),
+        Err(e) => println(e),
+      }
+    }
+    Err(e) => println(e),
+  }
+  let d = Quantity[F64, Kilo[Meter]](3.0)
+  let t = Quantity[F64, Minute](2.0)
+  let v = d / t
+  println(v)
+  println(v.to(Kilo[Meter] / Hour))
+  println([d.value(), (d * 2.0).value(), (d + d).in_kilo()])
+  println(v.format_unit(Meter / Second, 3))
+  println(d < Quantity[F64, Meter](5000.0))
+  println(Quantity[F64, Meter](1e10))
+  println(Quantity[F64, Meter](0.0))
+  println(Some(Quantity[F64, Second](-2.5)))
+  println(t.format_unit(Second, 0))
+}
