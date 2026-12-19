@@ -33,14 +33,17 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
                 }
                 "Fs.rename" => fs::rename(arg(0), arg(1))?,
                 "Fs.create_temp_dir" => {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static SERIAL: AtomicU64 = AtomicU64::new(0);
                     let dir = format!(
-                        "{}-{}-{}",
+                        "{}-{}-{}-{}",
                         arg(0),
                         std::process::id(),
                         std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap()
-                            .as_nanos()
+                            .as_nanos(),
+                        SERIAL.fetch_add(1, Ordering::Relaxed)
                     );
                     let mut builder = fs::DirBuilder::new();
                     #[cfg(unix)]

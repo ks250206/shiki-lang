@@ -103,6 +103,43 @@ fn bootstrap() {
             "--",
         ])
         .arg(&stage));
+    let fails = |args: &[&str], expected: &str| {
+        let output = Command::new(&stage)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.trim_end(), expected, "{args:?}");
+    };
+    fs::write(dir.join("b.shiki"), "module b\nimport a\n").unwrap();
+    for (entry, dependency, expected) in [
+        (
+            "import a",
+            "import b",
+            "SHK-I003 2:16:17 cyclic import of 'a'",
+        ),
+        (
+            "import a",
+            "import a",
+            "SHK-I003 1:16:17 cyclic import of 'a'",
+        ),
+        (
+            "module main\nimport a",
+            "import main",
+            "SHK-I003 1:16:20 cyclic import of 'main'",
+        ),
+        (
+            "import missing",
+            "",
+            "SHK-I002 0:7:14 cannot import 'missing': not found",
+        ),
+    ] {
+        fs::write(dir.join("main.shiki"), format!("{entry}\nfn main() {{}}\n")).unwrap();
+        fs::write(dir.join("a.shiki"), format!("module a\n{dependency}\n")).unwrap();
+        fails(&["check", "main.shiki"], expected);
+    }
     fs::create_dir(dir.join("math")).unwrap();
     fs::write(
         dir.join("main.shiki"),
@@ -116,6 +153,12 @@ fn bootstrap() {
     .unwrap();
     let invoke = |args: &[&str]| ok(Command::new(&stage).current_dir(dir).args(args)).stdout;
     invoke(&["check", "main.shiki"]);
+    for (emit, path) in [("core", "out."), ("core-json", "out ")] {
+        fails(
+            &["build", "main.shiki", "--emit", emit, "-o", path],
+            "SHK-B002 refusing source or ambiguous output path",
+        );
+    }
     compare(dir, &stage, "main.shiki", "25\n");
     assert_eq!(invoke(&["run", "main.shiki"]), b"25\n");
     fs::create_dir(dir.join("helper")).unwrap();

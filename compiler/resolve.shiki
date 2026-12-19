@@ -150,6 +150,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   }
   let program = evaluated.program
   let mut l = l
+  let ancestors = l.active
   match expected {
     Some((local, site)) => match program.module_name {
       Some(name) => if name != local {
@@ -157,7 +158,10 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       },
       None => (),
     },
-    None => (),
+    None => match program.module_name {
+      Some(name) => { l = Loader { active: l.active.insert(name), ..l } },
+      None => (),
+    },
   }
   // `parser::imports`: `import geo.{A}` and `import geo.{B}` share one
   // hidden alias; any other alias is written once.
@@ -175,10 +179,10 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut selected: Map[String, String] = Map.new()
   for imp in program.imports {
     let site = at(file, imp.alias.span)
+    if l.active.contains(imp.path) {
+      return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
+    }
     if !l.ids.contains_key(imp.path) {
-      if l.active.contains(imp.path) {
-        return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
-      }
       let dep = match source_of(l, imp.path) {
         Some(s) => s,
         None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
@@ -231,7 +235,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let l = Loader { modules, ..l }
   check_selected(l, file)?
   link(l, file)?
-  Ok(l)
+  Ok(Loader { active: ancestors, ..l })
 }
 
 // ------------------------------------------------------------- linking
