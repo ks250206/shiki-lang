@@ -60,6 +60,18 @@ The CLI runs both passes. The first expands macros, substitutes constants and fo
 
 Each deferred block gets 200,000 steps and a call depth of 64. Arrays may contain up to 4,096 elements, strings up to 65,536 UTF-8 bytes and a value up to 262,144 bytes in total. Limit errors point to the block. Arithmetic and assertion failures point to the failing expression. The evaluator supports a single-file subset and does not resolve generic traits or run host code. Run `cargo test -p shiki-cli --test selfhost_comptime` to compare the syntax pass and the checked results with Rust.
 
+### Experimental Name Resolution and Type Inference
+
+The `check` stage applies name resolution and type inference to the result of `comptime` ([ADR 0294](https://github.com/ks250206/shiki-lang/blob/main/specification/0294-self-hosted-name-resolution-and-type-inference.md)).
+
+```sh
+shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
+```
+
+The output has two kinds of lines, each sorted by span. A `def site declaration` line gives the declaration of each name use. A `type span Ty` line gives the type of each expression and binding. Spans are `file:start:end` in UTF-8 bytes. If type checking fails, the stage prints only the first diagnostic, as `! code span message`. The code, the span and the message, including any "did you mean" hint, are the same as in the Rust checker.
+
+The stage covers scopes and shadowing, imports and visibility, generics, closures, patterns, records, inherent methods and built-in methods. It does not check effect rows, traits or contracts. Pass a package of several files to `check.check_package` in `compiler/check.shiki`. Run `cargo test -p shiki-cli --test selfhost_check` to compare it with Rust on every module of `compiler/` and on the repository examples.
+
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.

@@ -113,6 +113,18 @@ CLI は 2 段階を実行します。まずマクロを展開し、定数を置�
 
 延期したブロックの上限は各 200,000 ステップ、呼び出し深さ 64、配列 4,096 要素、文字列 65,536 UTF-8 バイト、値全体 262,144 バイトです。上限超過はブロックの位置、演算や assert の失敗は原因の式の位置を示します。単一ファイル内の一部の式に対応し、ジェネリックトレイトの解決やホストコードの実行は行いません。`cargo test -p shiki-cli --test selfhost_comptime` で構文段階と検査後の結果をそれぞれ Rust と比較できます。
 
+### 実験版の名前解決と型推論
+
+`check` 段階は `comptime` の結果に名前解決と型推論を適用します（[ADR 0294](https://github.com/ks250206/shiki-lang/blob/main/specification/0294-self-hosted-name-resolution-and-type-inference.md)）。
+
+```sh
+shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
+```
+
+出力は 2 種類の行です。名前の使用箇所ごとに `def 使用位置 宣言位置` を、式と束縛ごとに `type 位置 型` を、それぞれ位置の順に出します。位置は `ファイル:開始:終了` の形式で、UTF-8 バイト単位です。型検査に失敗した場合は、最初の診断を `! コード 位置 メッセージ` の形で表示します。診断のコード、位置、「did you mean」の候補を含むメッセージは Rust 版と同じです。
+
+対象はスコープとシャドーイング、import と可視性、ジェネリクス、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、トレイト、契約は検査しません。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。
+
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。

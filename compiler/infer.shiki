@@ -1,0 +1,2215 @@
+module infer
+
+// Bidirectional type inference of function bodies (ADR 0294), a port of
+// the `Checker` of `shiki_interpreter::check`. Each function is checked
+// with its own inference variables. It records, like `Checked`, the
+// declaration that every resolved name refers to and the type of every
+// expression and binding, resolved when its function is done.
+
+import lexer
+import ast
+import ast.{Name, Span, Expr, ExprKind, Syntax, Statement, Pattern, TypeExpr, TypeKind, Visibility}
+import types
+import types.{Ty, Row, Inf}
+import resolve
+import suggest
+import resolve.{Loc, Problem, Globals, FnSig}
+
+pub struct Local { pub name: String, pub ty: Ty, pub mutable: Bool, pub decl: Loc }
+struct Frame { label: String, value: Option[Ty], unit: Bool }
+
+pub struct St {
+  pub g: Globals,
+  pub m: Int,
+  pub file: Int,
+  pub arena: Array[Expr],
+  pub inf: Inf,
+  pub locals: Array[Local],
+  pub closures: Array[Int],
+  pub pending: Array[(Loc, Ty)],
+  pub hint: Option[Ty],
+  pub result: Ty,
+  pub generics: Array[String],
+  pub loops: Array[Frame],
+  pub asynchronous: Bool,
+  // The item type of the generator being checked, which `yield` takes.
+  pub item: Option[Ty],
+  // Every function's resolved references and types, by span key.
+  pub defs: Map[String, (Loc, Loc)],
+  pub types: Map[String, (Loc, Ty)],
+}
+
+type Out = Result[(St, Ty), Problem]
+
+fn loc(st: St, s: Span) -> Loc { Loc { file: st.file, start: s.start, end: s.end } }
+
+fn fail(st: St, s: Span, code: String, message: String) -> Problem { resolve.problem(code, loc(st, s), message) }
+
+fn define(st: St, site: Loc, target: Loc) -> St { St { defs: st.defs.insert(resolve.key(site), (site, target)), ..st } }
+
+fn note(st: St, s: Loc, t: Ty) -> St { St { pending: st.pending.push((s, t)), ..st } }
+
+fn fresh(st: St) -> (St, Ty) {
+  let (inf, t) = types.fresh(st.inf)
+  (St { inf, ..st }, t)
+}
+
+fn res(st: St, t: Ty) -> Ty { types.resolve(st.inf, t) }
+
+fn unify_at(st: St, expected: Ty, actual: Ty, s: Span) -> Result[St, Problem] {
+  match types.unify(st.inf, expected, actual) {
+    Ok(inf) => Ok(St { inf, ..st }),
+    Err(m) => Err(fail(st, s, m.code, m.message)),
+  }
+}
+
+fn try_unify(st: St, expected: Ty, actual: Ty) -> (St, Bool) {
+  let (inf, ok) = types.try_unify(st.inf, expected, actual)
+  (St { inf, ..st }, ok)
+}
+
+fn kind_of(st: St, id: Int) -> Option[ExprKind] {
+  match st.arena[id].kind {
+    Syntax.Expr(k) => Some(k),
+    _ => None,
+  }
+}
+
+fn display(text: String) -> String { text.replace("::", ".") }
+
+// ------------------------------------------------------------- hints
+
+fn follow(st: St, t: Ty) -> Ty { types.follow(st.inf, t) }
+
+fn callback_target(st: St, t: Ty) -> Bool {
+  match follow(st, t) {
+    Ty.TyFn(_, _, _) => true,
+    Ty.TyArray(item) => callback_target(st, item),
+    _ => false,
+  }
+}
+
+fn enum_target(st: St, t: Ty) -> Bool {
+  match follow(st, t) {
+    Ty.TyOption(_) => true,
+    Ty.TyResult(_, _) => true,
+    Ty.TyNamed(n, args) => if n == types.TUPLE { args.iter().any(fn(a: Ty) { enum_target(st, a) }) } else { st.g.enums.contains_key(n) },
+    Ty.TyArray(item) => enum_target(st, item),
+    _ => false,
+  }
+}
+
+fn fixed_payload(st: St, t: Ty) -> Bool {
+  match follow(st, t) {
+    Ty.TyFixed(_) => true,
+    Ty.TyArray(item) => fixed_payload(st, item),
+    Ty.TyOption(item) => fixed_payload(st, item),
+    Ty.TyCell(item) => fixed_payload(st, item),
+    Ty.TyResult(a, b) => fixed_payload(st, a) || fixed_payload(st, b),
+    Ty.TyNamed(_, items) => items.iter().any(fn(i: Ty) { fixed_payload(st, i) }),
+    _ => false,
+  }
+}
+
+fn literal_target(st: St, t: Ty) -> Bool {
+  match follow(st, t) {
+    Ty.TyFixed(_) => true,
+    Ty.TyArray(item) => literal_target(st, item),
+    Ty.TyOption(item) => fixed_payload(st, item),
+    Ty.TyResult(a, b) => fixed_payload(st, a) || fixed_payload(st, b),
+    Ty.TyNamed(_, items) => items.iter().any(fn(i: Ty) { fixed_payload(st, i) }),
+    Ty.TyCell(item) => fixed_payload(st, item),
+    Ty.TyMap(k, v) => fixed_payload(st, k) || fixed_payload(st, v),
+    Ty.TySet(item) => fixed_payload(st, item),
+    Ty.TyDeque(item) => fixed_payload(st, item),
+    Ty.TyHeap(item) => fixed_payload(st, item),
+    _ => false,
+  }
+}
+
+fn mentions_dyn(st: St, t: Ty) -> Bool {
+  match follow(st, t) {
+    Ty.TyDyn(_) => true,
+    other => types.parts(other).iter().any(fn(p: Ty) { mentions_dyn(st, p) }),
+  }
+}
+
+fn enum_collection(st: St, t: Ty) -> Bool {
+  match follow(st, t) {
+    Ty.TyEnumSet(_) => true,
+    Ty.TyEnumMap(_, _) => true,
+    _ => false,
+  }
+}
+
+fn set_hint(st: St, expected: Ty) -> St {
+  let keep = mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected)
+  St { hint: if keep { Some(res(st, expected)) } else { None }, ..st }
+}
+
+fn with_hint(st: St, hint: Option[Ty]) -> St { St { hint, ..st } }
+
+// ------------------------------------------------------------ checking
+
+pub fn expect(st: St, id: Int, expected: Ty) -> Out {
+  let st = set_hint(st, expected)
+  let (st, actual) = expr(st, id)?
+  if actual != Ty.TyNever {
+    let st = unify_at(st, expected, actual, st.arena[id].span)?
+    return Ok((st, actual))
+  }
+  Ok((st, actual))
+}
+
+// Infer an argument, letting the parameter steer literals and closures.
+fn hinted(st: St, id: Int, expected: Ty) -> Out {
+  let st = set_hint(st, expected)
+  expr(st, id)
+}
+
+fn bind(st: St, n: Name, t: Ty, mutable: Bool) -> St {
+  if n.text == "_" {
+    return st
+  }
+  let decl = loc(st, n.span)
+  let st = note(st, decl, t)
+  let st = define(st, decl, decl)
+  St { locals: st.locals.push(Local { name: n.text, ty: t, mutable, decl }), ..st }
+}
+
+fn find_local(st: St, name: String) -> Option[Int] {
+  let mut i = st.locals.len()
+  while i > 0 {
+    i -= 1
+    if st.locals[i].name == name {
+      return Some(i)
+    }
+  }
+  None
+}
+
+// A local's type and whether it may be assigned here.
+fn lookup(st: St, n: Name) -> (St, Option[(Ty, Bool)]) {
+  match find_local(st, n.text) {
+    None => (st, None),
+    Some(level) => {
+      let local = st.locals[level]
+      let st = define(st, loc(st, n.span), local.decl)
+      let captured = st.closures.iter().any(fn(base: Int) { level < base })
+      let t = res(st, local.ty)
+      (st, Some((t, local.mutable && !captured)))
+    },
+  }
+}
+
+fn instantiate(st: St, sig: FnSig) -> (St, Ty) {
+  if sig.generics.is_empty() {
+    return (st, Ty.TyFn(sig.params, sig.result, sig.row))
+  }
+  let mut st = st
+  let mut values: Array[Ty] = []
+  for _ in sig.generics {
+    let (next, v) = fresh(st)
+    st = next
+    values = values.push(v)
+  }
+  let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, sig.generics, values) }).collect()
+  let result = types.substitute(sig.result, sig.generics, values)
+  (st, Ty.TyFn(params, result, sig.row))
+}
+
+fn record_instance(st: St, name: String) -> (St, Ty) {
+  let generics = match st.g.records.get(name) {
+    Some(r) => r.generics,
+    None => match st.g.enums.get(name) {
+      Some(e) => e.generics,
+      None => [],
+    },
+  }
+  let mut st = st
+  let mut args: Array[Ty] = []
+  for _ in generics {
+    let (next, v) = fresh(st)
+    st = next
+    args = args.push(v)
+  }
+  (st, Ty.TyNamed(name, args))
+}
+
+// The type of a declared field of a record type, specialized to `owner`.
+fn specialize(st: St, owner: Ty, t: Ty) -> Ty {
+  match owner {
+    Ty.TyNamed(name, args) => {
+      let generics = match st.g.records.get(name) {
+        Some(r) => r.generics,
+        None => match st.g.enums.get(name) {
+          Some(e) => e.generics,
+          None => [],
+        },
+      }
+      types.substitute(t, generics, args)
+    },
+    _ => t,
+  }
+}
+
+fn arity(st: St, n: Name, expected: Int, found: Int) -> Result[Unit, Problem] {
+  if expected != found {
+    return Err(fail(st, n.span, "SHK-T002", format("'{}' expects {} argument(s), found {}", display(n.text), expected, found)))
+  }
+  Ok(())
+}
+
+fn invalid(st: St, s: Span, op: String, t: Ty) -> Problem { fail(st, s, "SHK-T001", "operator '" + op + "' is not defined for " + types.show(t)) }
+
+fn unknown(st: St, n: Name) -> Problem { fail(st, n.span, "SHK-N001", "unknown name '" + display(n.text) + "'") }
+
+// `Globals::constructor`: the type that a variant builds and its fields.
+fn constructor(st: St, n: Name, count: Int) -> Result[(St, Ty, Array[Ty]), Problem] {
+  let text = n.text
+  let tag = match text.rfind(".") {
+    Some(i) => text.substring(i + 1, text.len()).unwrap(),
+    None => text,
+  }
+  if text == types.TUPLE {
+    let mut st = st
+    let mut items: Array[Ty] = []
+    for _ in 0..<count {
+      let (next, v) = fresh(st)
+      st = next
+      items = items.push(v)
+    }
+    return Ok((st, types.tuple(items), items))
+  }
+  if text == "Some" || text == "None" {
+    let (st, t) = fresh(st)
+    return Ok((st, Ty.TyOption(t), if text == "Some" { [t] } else { [] }))
+  }
+  if text == "Ok" || text == "Err" {
+    let (st, t) = fresh(st)
+    let (st, e) = fresh(st)
+    return Ok((st, Ty.TyResult(t, e), if text == "Ok" { [t] } else { [e] }))
+  }
+  let q = if text.contains(".") { resolve.value_name(st.g, st.m, text) } else { st.g.modules[st.m].prefix + "?." + tag }
+  let found = match st.g.variants.get(q) {
+    Some(v) => Some(v),
+    None => if text.contains(".") { None } else { bare_variant(st, tag) },
+  }
+  match found {
+    Some(v) => {
+      let (st, owner) = record_instance(st, v.owner)
+      let fields = v.fields.iter().map(fn(f: Ty) { specialize(st, owner, f) }).collect()
+      Ok((st, owner, fields))
+    },
+    None => Err(unknown(st, n)),
+  }
+}
+
+// `.Short` against the expected enum, `Option` or `Result` type (#447):
+// the type the variant builds and its fields.
+fn implicit_variant(st: St, short: String, hint: Option[Ty], s: Span) -> Result[(St, Ty, Array[Ty]), Problem] {
+  let expected = match hint {
+    Some(h) => res(st, h),
+    None => return Err(fail(st, s, "SHK-T003", "cannot infer enum type for '." + short + "'; add a type annotation or write the enum name")),
+  }
+  match expected {
+    Ty.TyOption(t) => {
+      if short == "Some" {
+        return Ok((st, Ty.TyOption(t), [t]))
+      }
+      if short == "None" {
+        return Ok((st, Ty.TyOption(t), []))
+      }
+      Err(fail(st, s, "SHK-N001", "enum Option has no variant '" + short + "'"))
+    },
+    Ty.TyResult(t, e) => {
+      if short == "Ok" {
+        return Ok((st, Ty.TyResult(t, e), [t]))
+      }
+      if short == "Err" {
+        return Ok((st, Ty.TyResult(t, e), [e]))
+      }
+      Err(fail(st, s, "SHK-N001", "enum Result has no variant '" + short + "'"))
+    },
+    Ty.TyNamed(name, _) => match st.g.enums.get(name) {
+      Some(info) => {
+        let mut found: Option[String] = None
+        for tag in info.tags {
+          let plain = match tag.rfind("@") {
+            Some(i) => tag.substring(i + 1, tag.len()).unwrap(),
+            None => tag,
+          }
+          if found == None && plain == short { found = Some(tag) }
+        }
+        let tag = match found {
+          Some(t) => t,
+          None => return Err(fail(st, s, "SHK-N001", "enum " + display(name) + " has no variant '" + short + "'")),
+        }
+        let (st, owner) = record_instance(st, name)
+        let (st, _) = try_unify(st, expected, owner)
+        let v = st.g.variants.get(name + "." + tag).unwrap()
+        let fields = v.fields.iter().map(fn(f: Ty) { specialize(st, owner, f) }).collect()
+        Ok((st, owner, fields))
+      },
+      None => Err(fail(st, s, "SHK-T003", "cannot infer enum type for '." + short + "'; expected " + types.show(expected) + ", which is not an enum")),
+    },
+    _ => Err(fail(st, s, "SHK-T003", "cannot infer enum type for '." + short + "'; expected " + types.show(expected) + ", which is not an enum")),
+  }
+}
+
+// `ergonomics::is_implicit_dot`: an expression whose value is a `.Short`
+// variant, which takes its type from the other operand or branch.
+fn is_implicit_dot(st: St, id: Int) -> Bool {
+  let e = st.arena[id]
+  match e.kind {
+    Syntax.Expr(k) => match k {
+      ExprKind.Var(n) => n.text.starts_with("."),
+      ExprKind.Call(n) => n.text.starts_with("."),
+      ExprKind.Record(_, _, n, _) => n.text.starts_with("."),
+      ExprKind.Block => {
+        let last = e.children.len() - 1
+        last >= 0 && match st.arena[e.children[last]].kind {
+          Syntax.Stmt(_) => false,
+          _ => is_implicit_dot(st, e.children[last]),
+        }
+      },
+      ExprKind.If => e.children.len() > 2 && (is_implicit_dot(st, e.children[1]) || is_implicit_dot(st, e.children[2])),
+      ExprKind.Match(arms) => arms.iter().any(fn(a: ast.Arm) { is_implicit_dot(st, a.body) }),
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
+// A variant written without its enum, if exactly one enum of the module
+// declares it.
+fn bare_variant(st: St, tag: String) -> Option[resolve.Variant] {
+  let mut found: Option[resolve.Variant] = None
+  for (name, info) in st.g.enums.iter() {
+    if info.home == st.m && info.tags.contains(tag) {
+      if found != None {
+        return None
+      }
+      found = st.g.variants.get(name + "." + tag)
+    }
+  }
+  found
+}
+
+fn field_decl(st: St, record: String, field: String) -> Option[resolve.FieldInfo] {
+  match st.g.records.get(record) {
+    Some(r) => {
+      for f in r.fields {
+        if f.name == field {
+          return Some(f)
+        }
+      }
+      None
+    },
+    None => None,
+  }
+}
+
+fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
+  match owner {
+    Ty.TyNamed(record, args) => {
+      if record == types.TUPLE {
+        return match field.text.to_int() {
+          Some(i) => if i >= 0 && i < args.len() { Ok(args[i]) } else { Err(tuple_field(st, owner, field, args)) },
+          None => Err(tuple_field(st, owner, field, args)),
+        }
+      }
+      match field_decl(st, record, field.text) {
+        Some(f) => Ok(specialize(st, owner, f.ty)),
+        None => {
+          let kind = if st.g.records.contains_key(record) { "struct" } else { "type" }
+          Err(fail(st, field.span, "SHK-N001", kind + " " + record + " has no field '" + field.text + "'" + field_hint(st, record, field.text)))
+        },
+      }
+    },
+    _ => Err(invalid(st, field.span, ".", owner)),
+  }
+}
+
+fn tuple_field(st: St, owner: Ty, field: Name, args: Array[Ty]) -> Problem {
+  let last = if args.is_empty() { 0 } else { args.len() - 1 }
+  fail(st, field.span, "SHK-N001", format("tuple {} has no element {}; its elements are .0 to .{}", types.show(owner), field.text, last))
+}
+
+fn field_hint(st: St, record: String, field: String) -> String {
+  let mut names: Array[String] = []
+  match st.g.records.get(record) {
+    Some(r) => {
+      for f in r.fields { names = names.push(f.name) }
+    },
+    None => (),
+  }
+  let names = names.sorted()
+  let hint = did_you_mean(field, names)
+  if hint.is_empty() && !names.is_empty() {
+    let shown = if names.len() > 10 { names[0..<10] } else { names }
+    let more = if names.len() > 10 { ", ..." } else { "" }
+    return "; available fields: " + shown.join(", ") + more
+  }
+  hint
+}
+
+fn field_reference(st: St, owner: Ty, field: Loc, name: String, t: Ty) -> St {
+  match owner {
+    Ty.TyNamed(record, _) => match field_decl(st, record, name) {
+      Some(f) => note(define(st, field, f.decl), field, t),
+      None => st,
+    },
+    _ => st,
+  }
+}
+
+// --------------------------------------------------------- suggestions
+
+fn did_you_mean(target: String, candidates: Array[String]) -> String { suggest.did_you_mean(target, candidates) }
+
+// `Checker::name_hint` for a plain name: a close local or global name.
+fn name_hint(st: St, target: String) -> String {
+  let mut candidates: Array[String] = []
+  for l in st.locals {
+    if l.name.chars().first().is_some_and(fn(c: Char) { c.is_alphabetic() || c == '_' }) { candidates = candidates.push(l.name) }
+  }
+  candidates = candidates.concat(["print", "println", "eprintln", "format"])
+  let prefix = st.g.modules[st.m].prefix
+  for (name, _) in st.g.functions.iter() {
+    if prefix.is_empty() && !name.contains(".") || !prefix.is_empty() && name.starts_with(prefix) { candidates = candidates.push(name.substring(prefix.len(), name.len()).unwrap()) }
+  }
+  did_you_mean(target, candidates)
+}
+
+fn unknown_name(st: St, n: Name) -> Problem {
+  let base = unknown(st, n)
+  if n.text.contains(".") || n.text.contains("::") {
+    return base
+  }
+  Problem { message: base.message + name_hint(st, display(n.text)), ..base }
+}
+
+// ------------------------------------------------------------ the core
+
+pub fn expr(st: St, id: Int) -> Out {
+  let e = st.arena[id]
+  let hint = st.hint
+  let st = St { hint: None, ..st }
+  let (st, t) = match e.kind {
+    Syntax.Expr(k) => infer_kind(st, id, e, k, hint)?,
+    _ => return Err(fail(st, e.span, "SHK-X000", "not an expression")),
+  }
+  let st = note(st, loc(st, e.span), t)
+  Ok((st, t))
+}
+
+fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
+  let c = e.children
+  match k {
+    ExprKind.Unit => Ok((st, Ty.TyUnit)),
+    ExprKind.Lit(v) => Ok((st, literal(v, hint))),
+    ExprKind.Var(n) => var(st, e, n, hint),
+    ExprKind.Call(n) => call(st, e, n, c, hint),
+    ExprKind.Method(n) => method(st, e, n, c[0], c[1..<c.len()], hint),
+    ExprKind.Apply => {
+      let (st, f) = expr(st, c[0])?
+      apply(st, Name { text: "function", span: st.arena[c[0]].span }, f, c[1..<c.len()], false)
+    },
+    ExprKind.Field(n) => {
+      let (st, owner) = expr(st, c[0])?
+      let t = field_type(st, owner, n)?
+      Ok((field_reference(st, owner, loc(st, n.span), n.text, t), t))
+    },
+    ExprKind.Index => index(st, c[0], c[1]),
+    ExprKind.Array => array(st, c, hint),
+    ExprKind.Tuple => call(st, e, Name { text: types.TUPLE, span: e.span }, c, hint),
+    ExprKind.Block => block(st, c, hint, e.span),
+    ExprKind.Comptime => block(st, c, hint, e.span),
+    ExprKind.Unary(op) => unary(st, e, op, c[0], hint),
+    ExprKind.Binary(op) => binary(st, op, c[0], c[1], hint),
+    ExprKind.If => if_expr(st, c, hint),
+    ExprKind.Match(arms) => match_expr(st, c[0], arms, hint, e.span),
+    ExprKind.While(spec) => while_loop(st, c, spec, false),
+    ExprKind.Loop(spec) => while_loop(st, c, spec, true),
+    ExprKind.For(spec) => for_loop(st, c, spec, e.span),
+    ExprKind.Return => {
+      let mut st = st
+      if c.is_empty() {
+        st = unify_at(st, st.result, Ty.TyUnit, e.span)?
+      } else {
+        let (next, _) = expect(st, c[0], st.result)?
+        st = next
+      }
+      Ok((st, Ty.TyNever))
+    },
+    ExprKind.Break => exit(st, e, "", c, true),
+    ExprKind.Continue => exit(st, e, "", c, false),
+    ExprKind.LabeledExit(op, label) => exit(st, e, label, c, op == "break"),
+    ExprKind.Try => try_operator(st, c[0], e.span),
+    ExprKind.Closure(names, annotations, result, row, asynchronous, from_use) => closure(st, e, names, annotations, result, row, asynchronous, c[c.len() - 1], hint),
+    ExprKind.Record(form, args, n, keys) => record(st, e, form, args, n, keys, c, hint),
+    _ => Err(fail(st, e.span, "SHK-X000", "this construct is outside the self-hosted checker")),
+  }
+}
+
+fn literal(v: lexer.Literal, hint: Option[Ty]) -> Ty {
+  match v {
+    lexer.Literal.Int(_) => match hint {
+      Some(Ty.TyFixed(w)) => Ty.TyFixed(w),
+      _ => Ty.TyInt,
+    },
+    lexer.Literal.Fixed(name, _) => if name == "I64" { Ty.TyInt } else { Ty.TyFixed(name) },
+    lexer.Literal.Float(_) => Ty.TyF64,
+    lexer.Literal.Narrow(name, _) => Ty.TyNarrow(name),
+    lexer.Literal.Text(_) => Ty.TyString,
+    lexer.Literal.Character(_) => Ty.TyChar,
+    lexer.Literal.Bool(_) => Ty.TyBool,
+  }
+}
+
+fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
+  // `.Pending` (#447).
+  if n.text.starts_with(".") {
+    let (st, owner, fields) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), hint, n.span)?
+    if fields.is_empty() {
+      return Ok((st, res(st, owner)))
+    }
+    if payload_record(fields) {
+      arity(st, n, fields.len(), 0)?
+      return Ok((st, res(st, owner)))
+    }
+    return Ok((st, types.function(fields, res(st, owner))))
+  }
+  let (st, local) = lookup(st, n)
+  match local {
+    Some((t, _)) => return Ok((st, t)),
+    None => (),
+  }
+  let q = resolve.value_name(st.g, st.m, n.text)
+  match st.g.functions.get(q) {
+    Some(sig) => {
+      let st = define(st, loc(st, n.span), sig.decl)
+      let (st, t) = instantiate(st, sig)
+      return Ok((st, t))
+    },
+    None => (),
+  }
+  // A `const` of another module, which comptime folds into a literal.
+  match st.g.consts.get(q) {
+    Some(t) => return Ok((st, t)),
+    None => (),
+  }
+  if ["Int.MIN", "Int.MAX", "I64.MIN", "I64.MAX"].contains(n.text) {
+    return Ok((st, Ty.TyInt))
+  }
+  // `U8.MAX`: the limits of a fixed-width integer type.
+  match n.text.split_once(".") {
+    Some((owner, limit)) => if types.is_fixed(owner) && (limit == "MAX" || limit == "MIN") {
+      return Ok((st, Ty.TyFixed(owner)))
+    },
+    None => (),
+  }
+  match st.g.statics.get(n.text) {
+    Some(t) => match t {
+      Ty.TyFn(_, _, _) => (),
+      _ => return Ok((st, t)),
+    },
+    None => (),
+  }
+  let (st, owner, fields) = match constructor(st, n, 0) {
+    Ok(found) => found,
+    Err(p) => return Err(unknown_name(st, n)),
+  }
+  if fields.is_empty() {
+    return Ok((st, owner))
+  }
+  if payload_record(fields) {
+    return Ok((st, owner))
+  }
+  Ok((st, types.function(fields, owner)))
+}
+
+// `is_struct_variant_payload`: the fields of a struct-like variant, its
+// one hidden payload record `Enum@Variant`.
+fn payload_record(fields: Array[Ty]) -> Bool {
+  fields.len() == 1 && match fields[0] {
+    Ty.TyNamed(r, _) => r != types.TUPLE && r.contains("@"),
+    _ => false,
+  }
+}
+
+// `apply_rows`: arguments against parameters, left to right.
+fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
+  let (params, result) = match f {
+    Ty.TyFn(params, result, _) => (params, result),
+    _ => return Err(fail(st, n.span, "SHK-T001", types.show(f) + " is not callable")),
+  }
+  arity(st, n, params.len(), args.len())?
+  let mut st = st
+  let mut diverges = false
+  for i in 0..<args.len() {
+    let param = params[i]
+    let (next, actual) = hinted(st, args[i], param)?
+    st = next
+    if actual == Ty.TyNever {
+      diverges = true
+      continue
+    }
+    // A callback argument takes the effects its parameter allows.
+    let actual = match (param, actual) {
+      (Ty.TyFn(_, _, limit), Ty.TyFn(ps, r, _)) => Ty.TyFn(ps, r, limit),
+      _ => actual,
+    }
+    st = unify_at(st, param, actual, st.arena[args[i]].span)?
+  }
+  let result = res(st, result)
+  Ok((st, if diverges { Ty.TyNever } else { result }))
+}
+
+// `adopted`: a fixed-width or enum payload takes the expected type first.
+fn adopted(st: St, signature: Ty, hint: Option[Ty]) -> St {
+  match hint {
+    Some(expected) => {
+      if !mentions_dyn(st, expected) && (fixed_payload(st, expected) || enum_target(st, expected)) {
+        match signature {
+          Ty.TyFn(_, result, _) => {
+            let (st, _) = try_unify(st, expected, result)
+            return st
+          },
+          _ => (),
+        }
+      }
+      st
+    },
+    None => st,
+  }
+}
+
+fn host_signature(name: String) -> Option[Ty] {
+  match name {
+    "Cli.args" => Some(types.function([], Ty.TyArray(Ty.TyString))),
+    "Cli.stdin" => Some(types.function([], Ty.TyString)),
+    _ => None,
+  }
+}
+
+fn call(st: St, e: Expr, n: Name, args: Array[Int], hint: Option[Ty]) -> Out {
+  // `.Running(n)` (#447).
+  if n.text.starts_with(".") {
+    let (st, owner, params) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), hint, n.span)?
+    arity(st, n, params.len(), args.len())?
+    let mut st = st
+    let mut diverges = false
+    for i in 0..<args.len() {
+      let (next, t) = expect(st, args[i], res(st, params[i]))?
+      st = next
+      diverges = diverges || t == Ty.TyNever
+    }
+    return Ok((st, if diverges { Ty.TyNever } else { res(st, owner) }))
+  }
+  let (st, local) = lookup(st, n)
+  match local {
+    Some((t, _)) => return apply(st, n, t, args, false),
+    None => (),
+  }
+  match st.g.statics.get(n.text) {
+    Some(t) => match t {
+      Ty.TyFn(_, _, _) => {
+        let (st, signature) = instantiate_builtin(st, t, [])
+        return apply(st, n, signature, args, true)
+      },
+      _ => (),
+    },
+    None => (),
+  }
+  if n.text == "Map.new" || n.text == "Set.new" || n.text == "SortedMap.new" || n.text == "SortedSet.new" {
+    arity(st, n, 0, args.len())?
+    let (st, key) = fresh(st)
+    if n.text.ends_with("Map.new") {
+      let (st, value) = fresh(st)
+      return Ok((st, Ty.TyMap(key, value)))
+    }
+    return Ok((st, Ty.TySet(key)))
+  }
+  if n.text == "Deque.new" {
+    arity(st, n, 0, args.len())?
+    let (st, item) = fresh(st)
+    return Ok((st, Ty.TyDeque(item)))
+  }
+  let q = resolve.value_name(st.g, st.m, n.text)
+  let sig = st.g.functions.get(q)
+  // `I128.from(v)`: the built-in `From` conversion of a scalar (the trait
+  // based conversions are checked with the traits, ADR 0294).
+  let fallible = n.text.ends_with("@try_from")
+  if sig == None && (fallible || n.text.ends_with("@from")) {
+    let owner = n.text.substring(0, n.text.len() - if fallible { 9 } else { 5 }).unwrap()
+    let target = types.named(owner, [])
+    let scalar = types.is_numeric(target) || target == Ty.TyBool || target == Ty.TyChar
+    if scalar {
+      arity(st, n, 1, args.len())?
+      let (st, _) = expr(st, args[0])?
+      return Ok((st, if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
+    }
+  }
+  if sig == None && n.text == "format" {
+    if args.is_empty() { arity(st, n, 1, 0)? }
+    let (st, first) = expect(st, args[0], Ty.TyString)?
+    let mut st = st
+    let mut diverges = first == Ty.TyNever
+    for a in args[1..<args.len()] {
+      let (next, t) = expr(st, a)?
+      st = next
+      let t = res(st, t)
+      match t {
+        Ty.TyVar(_) => return Err(fail(st, st.arena[a].span, "SHK-T003", "cannot infer the type of this format argument; annotate it")),
+        _ => (),
+      }
+      diverges = diverges || t == Ty.TyNever
+    }
+    return Ok((st, if diverges { Ty.TyNever } else { Ty.TyString }))
+  }
+  if sig == None && (n.text == "panic" || n.text == "todo" || n.text == "unreachable") {
+    let params = if n.text == "panic" { [Ty.TyString] } else { [] }
+    let (st, _) = apply(st, n, types.function(params, Ty.TyNever), args, false)?
+    return Ok((st, Ty.TyNever))
+  }
+  if n.text == "print" || n.text == "println" || n.text == "eprintln" && sig == None {
+    arity(st, n, 1, args.len())?
+    let (st, t) = expr(st, args[0])?
+    return Ok((st, if t == Ty.TyNever { Ty.TyNever } else { Ty.TyUnit }))
+  }
+  match sig {
+    Some(s) => {
+      let st = define(st, loc(st, n.span), s.decl)
+      let (st, t) = instantiate(st, s)
+      let st = adopted(st, t, hint)
+      return apply(st, n, t, args, true)
+    },
+    None => (),
+  }
+  let (st, owner, fields) = match constructor(st, n, args.len()) {
+    Ok(found) => found,
+    Err(_) => return Err(unknown_name(st, n)),
+  }
+  let signature = types.function(fields, owner)
+  let st = adopted(st, signature, hint)
+  apply(st, n, signature, args, true)
+}
+
+// A built-in signature with fresh variables for its parameters, and the
+// receiver's parameters bound to `bound`.
+fn instantiate_builtin(st: St, t: Ty, bound: Array[(String, Ty)]) -> (St, Ty) {
+  let mut names: Array[String] = []
+  let mut values: Array[Ty] = []
+  for (n, v) in bound {
+    names = names.push(n)
+    values = values.push(v)
+  }
+  let mut st = st
+  for p in params_of(t) {
+    if !names.contains(p) {
+      let (next, v) = fresh(st)
+      st = next
+      names = names.push(p)
+      values = values.push(v)
+    }
+  }
+  (st, types.substitute(t, names, values))
+}
+
+fn params_of(t: Ty) -> Array[String] {
+  match t {
+    Ty.TyParam(n) => [n],
+    _ => {
+      let mut out: Array[String] = []
+      for p in types.parts(t) {
+        for n in params_of(p) {
+          if !out.contains(n) { out = out.push(n) }
+        }
+      }
+      out
+    },
+  }
+}
+
+// Match a receiver pattern of the method table against a type.
+fn match_receiver(pattern: Ty, t: Ty, bound: Array[(String, Ty)]) -> Option[Array[(String, Ty)]] {
+  match pattern {
+    Ty.TyParam(n) => {
+      for (name, v) in bound {
+        if name == n {
+          return if v == t { Some(bound) } else { None }
+        }
+      }
+      Some(bound.push((n, t)))
+    },
+    _ => {
+      let ps = types.parts(pattern)
+      let ts = types.parts(t)
+      if ps.is_empty() {
+        return if pattern == t { Some(bound) } else { None }
+      }
+      if ps.len() != ts.len() || types.show(types.rebuild(pattern, ts.iter().map(fn(x: Ty) { Ty.TyUnit }).collect())) != types.show(types.rebuild(t, ts.iter().map(fn(x: Ty) { Ty.TyUnit }).collect())) {
+        return None
+      }
+      let mut current = bound
+      for i in 0..<ps.len() {
+        current = match match_receiver(ps[i], ts[i], current) {
+          Some(b) => b,
+          None => return None,
+        }
+      }
+      Some(current)
+    },
+  }
+}
+
+fn builtin_method(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
+  let entries = st.g.builtins.get(name).unwrap_or([])
+  let mut best: Option[(Int, resolve.Builtin, Array[(String, Ty)])] = None
+  for b in entries {
+    match match_receiver(b.receiver, receiver, []) {
+      Some(bound) => {
+        let generic = params_of(b.receiver).len()
+        best = match best {
+          Some((g, _, _)) => if generic < g { Some((generic, b, bound)) } else { best },
+          None => Some((generic, b, bound)),
+        }
+      },
+      None => (),
+    }
+  }
+  match best {
+    Some((_, b, bound)) => Some(instantiate_builtin(st, b.signature, bound)),
+    None => None,
+  }
+}
+
+// `types::Ty::ordered`: a type whose values sort.
+fn ordered(t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(name, args) => name == types.TUPLE && !args.is_empty() && args.iter().all(fn(a: Ty) { ordered(a) }),
+    Ty.TyArray(item) => ordered(item),
+    Ty.TyOption(item) => ordered(item),
+    _ => types.is_numeric(t) || t == Ty.TyChar || t == Ty.TyBool || t == Ty.TyString || t == Ty.TyStrView,
+  }
+}
+
+// The built-in methods that `prelude::signature` offers only when the
+// receiver's element type allows them, which the method table cannot say.
+fn guarded_method(t: Ty, name: String) -> Option[Ty] {
+  match t {
+    Ty.TyArray(item) => {
+      if name == "sorted" && ordered(item) {
+        return Some(types.function([], t))
+      }
+      if name == "is_sorted" && ordered(item) {
+        return Some(types.function([], Ty.TyBool))
+      }
+      let joinable = item == Ty.TyString || item == Ty.TyChar || item == Ty.TyInt || item == Ty.TyF64 || item == Ty.TyBool
+      if name == "join" && joinable {
+        return Some(types.function([Ty.TyString], Ty.TyString))
+      }
+      match item {
+        Ty.TyArray(_) => if name == "flatten" {
+          return Some(types.function([], item))
+        },
+        _ => (),
+      }
+      None
+    },
+    Ty.TyIter(item) => if (name == "min" || name == "max") && ordered(item) { Some(types.function([], Ty.TyOption(item))) } else { None },
+    Ty.TyOption(inner) => match inner {
+      Ty.TyOption(_) => if name == "flatten" { Some(types.function([], inner)) } else { None },
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
+// `missing_method`: Array and Iterator split eager, sized operations from
+// lazy, single-pass ones; a call on the wrong side names the conversion.
+fn missing_method(st: St, n: Name, t: Ty) -> Option[Problem] {
+  let m = n.text
+  let has = fn(receiver: Ty) { builtin_method(st, receiver, m) != None }
+  let hint = match t {
+    Ty.TyIter(item) => {
+      let on_array = has(Ty.TyArray(item))
+      if m == "iter" {
+        Some("the receiver is already an Iterator; remove .iter()")
+      } else if m == "len" {
+        Some("an Iterator has no stored length; use .count() to traverse it, or .collect() to materialize an Array")
+      } else if m == "is_empty" {
+        Some("use .first().is_none(), or .collect() to materialize an Array")
+      } else if m == "get" {
+        Some("use .nth(i), or .collect() to materialize an Array")
+      } else if m == "reverse" {
+        Some("use .rev() to reverse an Iterator lazily")
+      } else if m == "contains" || m == "index_of" {
+        Some("use ." + (if m == "contains" { "any" } else { "position" }) + "(fn(x: " + types.show(item) + ") { x == item }), or .collect() to materialize an Array")
+      } else if m == "concat" || m == "extend" {
+        Some("use .chain(other) to stay lazy, or .collect() to materialize an Array")
+      } else if ["sorted", "sort_by", "sort_by_key", "dedup", "unique"].contains(m) && on_array {
+        Some(m + " needs every element at once; call .collect() first to materialize a finite Array explicitly")
+      } else if m == "binary_search" || m == "binary_search_by_key" {
+        Some(m + " needs random access to a sorted Array; call .collect() first, then sort it")
+      } else if on_array {
+        Some(m + " is an Array method; call .collect() first to materialize an Array")
+      } else {
+        None
+      }
+    },
+    Ty.TyArray(item) => {
+      if m == "collect" {
+        Some("the receiver is already an Array; remove .collect()")
+      } else if m == "count" {
+        Some("use .len() for the length of an Array")
+      } else if m == "nth" {
+        Some("use .get(i) for an Array element")
+      } else if m == "rev" {
+        Some("use .reverse() for a reversed Array, or .iter().rev() to stay lazy")
+      } else {
+        match builtin_method(st, Ty.TyIter(item), m) {
+          Some((_, Ty.TyFn(_, Ty.TyIter(_), _))) => Some(m + " is a lazy Iterator method; call .iter() first, then .collect() for an Array"),
+          Some(_) => Some(m + " is an Iterator method; call .iter() first"),
+          None => None,
+        }
+      }
+    },
+    _ => None,
+  }
+  match hint {
+    Some(h) => Some(fail(st, n.span, "SHK-T001", "no method '" + m + "' on " + types.show(t) + "; " + h)),
+    None => None,
+  }
+}
+
+// `unknown_method`: an undefined method, with the closest method the
+// receiver has.
+fn unknown_method(st: St, n: Name, t: Ty) -> Problem {
+  let message = "no method '" + n.text + "' on " + types.show(t)
+  let ordering = ["sorted", "min", "max", "top_k", "bottom_k", "binary_search"].contains(n.text)
+  let element = match t {
+    Ty.TyArray(item) => Some(item),
+    Ty.TyIter(item) => Some(item),
+    _ => None,
+  }
+  match element {
+    Some(item) => if ordering && !types.has_var(item) {
+      return fail(st, n.span, "SHK-T001", types.show(item) + " does not implement Ord, which '" + n.text + "' needs to compare its elements")
+    },
+    None => (),
+  }
+  if types.has_var(t) {
+    return fail(st, n.span, "SHK-T001", message)
+  }
+  let mut names: Array[String] = []
+  for (m, _) in st.g.builtins.iter() {
+    if builtin_method(st, t, m) != None { names = names.push(m) }
+  }
+  match t {
+    Ty.TyNamed(record, _) => match st.g.methods.get(record) {
+      Some(table) => {
+        for (m, _) in table.iter() { names = names.push(m) }
+      },
+      None => (),
+    },
+    _ => (),
+  }
+  fail(st, n.span, "SHK-T001", message + did_you_mean(n.text, names))
+}
+
+fn method(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Option[Ty]) -> Out {
+  // `Owner.member(...)` of an associated function is a call.
+  let (st, t) = expr(st, base)?
+  let t = res(st, t)
+  match t {
+    Ty.TyNamed(record, _) => if record != types.TUPLE {
+      match st.g.methods.get(record) {
+        Some(table) => match table.get(n.text) {
+          Some(sig) => {
+            let st = define(st, loc(st, n.span), sig.decl)
+            let (st, signature) = instantiate(st, sig)
+            let (params, result, row) = match signature {
+              Ty.TyFn(ps, r, row) => (ps, r, row),
+              _ => ([], Ty.TyUnit, types.pure()),
+            }
+            let st = unify_at(st, params[0], t, st.arena[base].span)?
+            let rest = Ty.TyFn(params[1..<params.len()], result, row)
+            let st = adopted(st, rest, hint)
+            return apply(st, n, rest, args, true)
+          },
+          None => (),
+        },
+        None => (),
+      }
+      let field = match field_type(st, t, n) {
+        Ok(f) => f,
+        Err(p) => {
+          if p.code != "SHK-N001" {
+            return Err(p)
+          }
+          let mut names: Array[String] = []
+          match st.g.methods.get(record) {
+            Some(table) => {
+              for (m, _) in table.iter() { names = names.push(m) }
+            },
+            None => (),
+          }
+          return Err(Problem { message: "no method '" + n.text + "' on " + types.show(t) + did_you_mean(n.text, names), ..p })
+        },
+      }
+      return apply(st, n, field, args, false)
+    },
+    _ => (),
+  }
+  if n.text == "slice" && t == Ty.TyString {
+    if args.len() != 2 {
+      return Err(fail(st, n.span, "SHK-T002", format("'slice' expects 2 argument(s), found {}", args.len())))
+    }
+    let mut st = st
+    for a in args {
+      let (next, _) = expect(st, a, Ty.TyInt)?
+      st = next
+    }
+    return Ok((st, Ty.TyOption(Ty.TyString)))
+  }
+  if n.text == "to_string" && types.parts(t).len() > 0 {
+    arity(st, n, 0, args.len())?
+    return Ok((st, Ty.TyString))
+  }
+  match guarded_method(t, n.text) {
+    Some(signature) => {
+      let st = adopted(st, signature, hint)
+      return apply(st, n, signature, args, true)
+    },
+    None => (),
+  }
+  match builtin_method(st, t, n.text) {
+    Some((st, signature)) => {
+      let st = adopted(st, signature, hint)
+      apply(st, n, signature, args, true)
+    },
+    None => Err(match missing_method(st, n, t) {
+      Some(p) => p,
+      None => unknown_method(st, n, t),
+    }),
+  }
+}
+
+fn index(st: St, base: Int, at: Int) -> Out {
+  let (st, t) = expr(st, base)?
+  match res(st, t) {
+    Ty.TyArray(item) => {
+      let (st, i) = expect(st, at, Ty.TyInt)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { item }))
+    },
+    Ty.TySlice(item) => {
+      let (st, i) = expect(st, at, Ty.TyInt)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { item }))
+    },
+    Ty.TyStrView => {
+      let (st, i) = expect(st, at, Ty.TyInt)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { Ty.TyChar }))
+    },
+    Ty.TyEnumMap(k, v) => {
+      let (st, i) = expect(st, at, k)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { v }))
+    },
+    Ty.TyNever => {
+      let (st, _) = expect(st, at, Ty.TyInt)?
+      Ok((st, Ty.TyNever))
+    },
+    Ty.TyMap(k, v) => Err(fail(st, st.arena[base].span, "SHK-T001", types.show(Ty.TyMap(k, v)) + " does not support indexing; use .get(key), which returns an Option")),
+    Ty.TySet(k) => Err(fail(st, st.arena[base].span, "SHK-T001", types.show(Ty.TySet(k)) + " does not support indexing; use .contains(item)")),
+    Ty.TyString => Err(fail(st, st.arena[base].span, "SHK-T001", "String does not support indexing; use .get(i) for a character or .substring(start, end)")),
+    other => {
+      let (st, _) = expect(st, at, Ty.TyInt)?
+      Err(invalid(st, st.arena[base].span, "[]", other))
+    },
+  }
+}
+
+fn array(st: St, items: Array[Int], hint: Option[Ty]) -> Out {
+  let (st, element) = match hint {
+    Some(Ty.TyArray(item)) => (st, item),
+    _ => fresh(st),
+  }
+  let mut st = st
+  let mut diverges = false
+  for i in items {
+    let (next, t) = expect(st, i, element)?
+    st = next
+    diverges = diverges || t == Ty.TyNever
+  }
+  Ok((st, if diverges { Ty.TyNever } else { Ty.TyArray(res(st, element)) }))
+}
+
+fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
+  if op == "!" {
+    let (st, t) = expect(st, v, Ty.TyBool)?
+    return Ok((st, if t == Ty.TyNever { Ty.TyNever } else { Ty.TyBool }))
+  }
+  if op == "await" {
+    return task(st, v)
+  }
+  if op == "yield" {
+    let item = match st.item {
+      Some(t) => t,
+      None => return Err(fail(st, e.span, "SHK-T005", "yield requires a statement in a generator body")),
+    }
+    let (st, t) = expect(st, v, item)?
+    return Ok((st, if t == Ty.TyNever { Ty.TyNever } else { Ty.TyUnit }))
+  }
+  if op == "defer" || op == "errdefer" {
+    let loops = st.loops
+    let (st, _) = expect(St { loops: [], ..st }, v, Ty.TyUnit)?
+    return Ok((St { loops, ..st }, Ty.TyUnit))
+  }
+  if op == "~" {
+    let fixed = match hint {
+      Some(Ty.TyFixed(w)) => Some(Ty.TyFixed(w)),
+      _ => None,
+    }
+    let (st, t) = expr(with_hint(st, fixed), v)?
+    return match t {
+      Ty.TyInt => Ok((st, t)),
+      Ty.TyFixed(_) => Ok((st, t)),
+      Ty.TyNever => Ok((st, t)),
+      _ => Err(invalid(st, e.span, op, t)),
+    }
+  }
+  let (st, t) = expr(st, v)?
+  let negatable = match t {
+    Ty.TyInt => true,
+    Ty.TyF64 => true,
+    Ty.TyNarrow(_) => true,
+    Ty.TyFixed(w) => w.starts_with("I"),
+    Ty.TyNever => true,
+    Ty.TyVar(_) => op == "-",
+    _ => false,
+  }
+  if !negatable {
+    return Err(invalid(st, e.span, op, t))
+  }
+  Ok((st, t))
+}
+
+// `await f(...)`: an async call, whose value is the call's result.
+fn task(st: St, v: Int) -> Out {
+  let e = st.arena[v]
+  match kind_of(st, v) {
+    Some(ExprKind.Call(n)) => match host_signature(n.text) {
+      Some(Ty.TyFn(params, result, _)) => {
+        let signature = types.function(params, Ty.TyResult(result, Ty.TyString))
+        return apply(st, n, signature, e.children, true)
+      },
+      _ => {
+        let q = resolve.value_name(st.g, st.m, n.text)
+        match st.g.functions.get(q) {
+          Some(sig) => {
+            let st = define(st, loc(st, n.span), sig.decl)
+            let (st, t) = instantiate(st, sig)
+            return apply(st, n, t, e.children, true)
+          },
+          None => (),
+        }
+      },
+    },
+    _ => (),
+  }
+  Err(fail(st, e.span, "SHK-E002", "expected a direct async call"))
+}
+
+fn is_integer_literal(st: St, id: Int) -> Bool {
+  match kind_of(st, id) {
+    Some(ExprKind.Lit(lexer.Literal.Int(_))) => true,
+    Some(ExprKind.Unary(op)) => op == "-" && match kind_of(st, st.arena[id].children[0]) {
+      Some(ExprKind.Lit(lexer.Literal.Int(_))) => true,
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
+fn is_array_literal(st: St, id: Int) -> Bool {
+  match kind_of(st, id) {
+    Some(ExprKind.Array) => true,
+    _ => false,
+  }
+}
+
+fn join(st: St, a: Ty, b: Ty, s: Span) -> Out {
+  let is_var = match a {
+    Ty.TyVar(_) => true,
+    _ => false,
+  }
+  if a == b && !is_var {
+    return Ok((st, a))
+  }
+  if a == Ty.TyNever {
+    return Ok((st, b))
+  }
+  if b == Ty.TyNever {
+    return Ok((st, a))
+  }
+  let st = unify_at(st, a, b, s)?
+  Ok((st, res(st, a)))
+}
+
+fn comparable(t: Ty) -> Bool {
+  match t {
+    Ty.TyInt => true,
+    Ty.TyF64 => true,
+    Ty.TyFixed(_) => true,
+    Ty.TyNarrow(_) => true,
+    Ty.TyChar => true,
+    Ty.TyString => true,
+    Ty.TyBool => true,
+    _ => false,
+  }
+}
+
+fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
+  if op == "&&" || op == "||" {
+    let (st, lhs) = expect(st, left, Ty.TyBool)?
+    let (st, _) = expect(st, right, Ty.TyBool)?
+    return Ok((st, lhs))
+  }
+  if op == "??" {
+    let (st, a) = expr(st, left)?
+    return match res(st, a) {
+      Ty.TyOption(inner) => {
+        let (st, _) = expect(st, right, inner)?
+        Ok((st, res(st, inner)))
+      },
+      other => Err(fail(st, st.arena[left].span, "SHK-T001", "'??' requires an Option on its left, found " + types.show(other))),
+    }
+  }
+  if op == "in" {
+    let (st, item) = expr(st, left)?
+    let (st, container) = expr(st, right)?
+    return Ok((st, Ty.TyBool))
+  }
+  let (st, a, b) = if is_implicit_dot(st, left) && !is_implicit_dot(st, right) {
+    let (st, b) = expr(st, right)?
+    let (st, a) = expr(with_hint(st, Some(res(st, b))), left)?
+    (st, a, b)
+  } else if is_integer_literal(st, left) && !is_integer_literal(st, right) && !is_array_literal(st, right) {
+    let (st, b) = expr(st, right)?
+    let fixed = match res(st, b) {
+      Ty.TyFixed(w) => Some(Ty.TyFixed(w)),
+      _ => None,
+    }
+    let (st, a) = expr(with_hint(st, fixed), left)?
+    (st, a, b)
+  } else {
+    let (st, a) = expr(st, left)?
+    let fixed = if is_implicit_dot(st, right) {
+      Some(res(st, a))
+    } else if is_integer_literal(st, right) {
+      match res(st, a) {
+        Ty.TyFixed(w) => Some(Ty.TyFixed(w)),
+        _ => None,
+      }
+    } else {
+      None
+    }
+    let (st, b) = expr(with_hint(st, fixed), right)?
+    (st, a, b)
+  }
+  let diverges = a == Ty.TyNever || b == Ty.TyNever
+  let text = op == "+" && (a == Ty.TyString) != (b == Ty.TyString)
+  let (st, t) = match join(st, a, b, st.arena[right].span) {
+    Ok(r) => r,
+    Err(p) => return Err(if text && p.code == "SHK-T001" { Problem { message: p.message + "; convert the other operand with .to_string(), or use format(\"{}{}\", a, b)", ..p } } else { p }),
+  }
+  if t == Ty.TyNever {
+    return Ok((st, t))
+  }
+  let integer = match t {
+    Ty.TyInt => true,
+    Ty.TyFixed(_) => true,
+    _ => false,
+  }
+  let result = match op {
+    "==" => Ty.TyBool,
+    "!=" => Ty.TyBool,
+    "<" => if comparable(t) { Ty.TyBool } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "<=" => if comparable(t) { Ty.TyBool } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    ">" => if comparable(t) { Ty.TyBool } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    ">=" => if comparable(t) { Ty.TyBool } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "..<" => if integer || t == Ty.TyChar { Ty.TyIter(t) } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "..=" => if integer || t == Ty.TyChar { Ty.TyIter(t) } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "**" => if t == Ty.TyInt || t == Ty.TyF64 { t } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "+" => if t == Ty.TyString || types.is_numeric(t) { t } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "-" => if types.is_numeric(t) { t } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "*" => if types.is_numeric(t) { t } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "/" => if types.is_numeric(t) { t } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    "%" => if types.is_numeric(t) { t } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+    _ => if integer { t } else {
+      return Err(invalid(st, st.arena[left].span, op, t))
+    },
+  }
+  Ok((st, if diverges { Ty.TyNever } else { result }))
+}
+
+fn if_expr(st: St, c: Array[Int], hint: Option[Ty]) -> Out {
+  let (st, cond) = expect(st, c[0], Ty.TyBool)?
+  let complete = c.len() > 2
+  let (st, a) = expr(with_hint(st, if complete { hint } else { None }), c[1])?
+  let (st, b, site) = if complete {
+    let resolved = res(st, a)
+    let inferred = match resolved {
+      Ty.TyVar(_) => None,
+      _ => if resolved != Ty.TyNever && is_implicit_dot(st, c[2]) { Some(resolved) } else { None },
+    }
+    let (st, b) = expr(with_hint(st, if hint == None { inferred } else { hint }), c[2])?
+    (st, b, st.arena[c[2]].span)
+  } else {
+    (st, Ty.TyUnit, st.arena[c[1]].span)
+  }
+  let (st, t) = join(st, a, b, site)?
+  Ok((st, if cond == Ty.TyNever { Ty.TyNever } else { t }))
+}
+
+fn exit(st: St, e: Expr, label: String, c: Array[Int], breaking: Bool) -> Out {
+  if st.loops.is_empty() {
+    let message = if !st.closures.is_empty() { "break and continue cannot leave a closure; the loop around it is not visible inside. Return a value from the closure, or use a for loop instead of the callback" } else { "break and continue must be inside a loop body (for, while or loop)" }
+    return Err(fail(st, e.span, "SHK-T005", message))
+  }
+  let mut target = st.loops.len() - 1
+  if !label.is_empty() {
+    let mut found = -1
+    for i in 0..<st.loops.len() {
+      if st.loops[i].label == label { found = i }
+    }
+    if found < 0 {
+      return Err(fail(st, e.span, "SHK-T005", "unknown loop label '" + label))
+    }
+    target = found
+  }
+  if !breaking {
+    return Ok((st, Ty.TyNever))
+  }
+  let frame = st.loops[target]
+  if frame.unit && !c.is_empty() {
+    return Err(fail(st, e.span, "SHK-T005", "only loop accepts a break value"))
+  }
+  let (st, t) = if c.is_empty() {
+    (st, Ty.TyUnit)
+  } else {
+    expr(st, c[0])?
+  }
+  if frame.unit {
+    return Ok((st, Ty.TyNever))
+  }
+  let previous = frame.value.unwrap_or(Ty.TyNever)
+  let (st, joined) = join(st, previous, t, e.span)?
+  let mut loops = st.loops
+  loops[target] = Frame { value: Some(joined), ..frame }
+  Ok((St { loops, ..st }, Ty.TyNever))
+}
+
+fn while_loop(st: St, c: Array[Int], spec: ast.LoopSpec, forever: Bool) -> Out {
+  let (st, cond) = expect(st, c[0], Ty.TyBool)?
+  let frame = Frame { label: spec.label, value: if forever { Some(Ty.TyNever) } else { None }, unit: !forever }
+  let outer = st.loops
+  let st = St { loops: outer.push(frame), ..st }
+  let (st, _) = expect(st, c[c.len() - 1], Ty.TyUnit)?
+  let done = st.loops[st.loops.len() - 1]
+  let st = St { loops: st.loops[0..<outer.len()], ..st }
+  if cond == Ty.TyNever {
+    return Ok((st, Ty.TyNever))
+  }
+  Ok((st, if forever { done.value.unwrap_or(Ty.TyNever) } else { Ty.TyUnit }))
+}
+
+fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
+  let (st, source) = expr(st, c[1])?
+  let element = match source {
+    Ty.TyArray(t) => t,
+    Ty.TyIter(t) => t,
+    Ty.TyDeque(t) => t,
+    Ty.TyHeap(t) => t,
+    Ty.TySlice(t) => t,
+    Ty.TySet(t) => t,
+    Ty.TyEnumSet(t) => t,
+    Ty.TyMap(t, _) => t,
+    Ty.TyEnumMap(t, _) => t,
+    Ty.TyStrView => Ty.TyChar,
+    Ty.TyNever => Ty.TyNever,
+    _ => {
+      let hint = match source {
+        Ty.TyString => "; use .chars() for its characters, .lines() or .split(sep)",
+        Ty.TyOption(_) => "; use if let Some(x) = ... or match",
+        Ty.TyInt => "; use a range such as 0..<n",
+        _ => "",
+      }
+      return Err(fail(st, st.arena[c[1]].span, "SHK-T001", "cannot iterate over " + types.show(source) + hint))
+    },
+  }
+  let base = st.locals.len()
+  let st = bind_pattern(st, c[0], element)?
+  let outer = st.loops
+  let st = St { loops: outer.push(Frame { label: spec.label, value: None, unit: true }), ..st }
+  let (st, _) = expect(st, c[c.len() - 1], Ty.TyUnit)?
+  let st = St { loops: st.loops[0..<outer.len()], locals: st.locals[0..<base], ..st }
+  Ok((st, if source == Ty.TyNever { Ty.TyNever } else { Ty.TyUnit }))
+}
+
+fn try_operator(st: St, v: Int, s: Span) -> Out {
+  let (st, t) = expr(st, v)?
+  match (t, st.result) {
+    (Ty.TyOption(inner), Ty.TyOption(_)) => Ok((st, inner)),
+    (Ty.TyResult(inner, err), Ty.TyResult(_, outer)) => {
+      let st = unify_at(st, outer, err, s)?
+      Ok((st, inner))
+    },
+    _ => Err(fail(st, s, "SHK-T005", "'?' requires matching Option or Result types in a function body")),
+  }
+}
+
+fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeExpr]], result: Option[TypeExpr], row: ast.Effects, asynchronous: Bool, body: Int, hint: Option[Ty]) -> Out {
+  let base = st.locals.len()
+  let outer_closures = st.closures
+  let mut st = St { closures: outer_closures.push(base), ..st }
+  let context = match hint {
+    Some(h) => match res(st, h) {
+      Ty.TyFn(params, r, _) => Some((params, r)),
+      _ => None,
+    },
+    None => None,
+  }
+  let omitted = annotations.iter().any(fn(a: Option[TypeExpr]) { a == None })
+  match context {
+    Some((expected, r)) => if omitted && expected.len() != names.len() {
+      return Err(fail(st, e.span, "SHK-T002", format("this closure takes {} parameter(s), but the expected function type {} takes {}", names.len(), types.show(types.function(expected, r)), expected.len())))
+    },
+    None => (),
+  }
+  let context = match context {
+    Some((expected, r)) => if expected.len() == names.len() { Some((expected, r)) } else { None },
+    None => None,
+  }
+  let mut params: Array[Ty] = []
+  for i in 0..<names.len() {
+    let t = match annotations[i] {
+      Some(a) => resolve.lower(st.g, st.m, st.generics, a)?,
+      None => match context {
+        Some((expected, _)) => expected[i],
+        None => return Err(fail(st, names[i].span, "SHK-T003", format("cannot infer the type of closure parameter '{0}': nothing here expects a function type; annotate it, as in fn({0}: Int) {{ ... }}, or give the binding a function type, as in let f: fn(Int) -> Int = fn({0}) {{ ... }}", names[i].text))),
+      },
+    }
+    st = bind(st, names[i], t, false)
+    params = params.push(t)
+  }
+  let (st, expected) = match result {
+    Some(a) => (st, resolve.lower(st.g, st.m, st.generics, a)?),
+    None => match context {
+      Some((_, r)) => (st, r),
+      None => fresh(st),
+    },
+  }
+  let outer_result = st.result
+  let outer_loops = st.loops
+  let outer_item = st.item
+  let st = St { result: expected, loops: [], item: None, ..st }
+  let (st, _) = expect(st, body, expected)?
+  let row = resolve.row_of(row)
+  let st = St { result: outer_result, loops: outer_loops, locals: st.locals[0..<base], closures: outer_closures, item: outer_item, ..st }
+  Ok((st, Ty.TyFn(params, res(st, expected), Row { callback: asynchronous, ..row })))
+}
+
+// The spans of the field names of a record literal or pattern, in order,
+// read from the token tape (the AST keeps only their text).
+fn field_names(st: St, s: Span) -> Array[Loc] {
+  let lexed = st.g.modules[st.m].program.cst.input
+  let tokens = lexed.tokens
+  let mut out: Array[Loc] = []
+  let mut depth = 0
+  let mut expecting = false
+  let mut i = 0
+  let mut lo = 0
+  let mut hi = tokens.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if tokens[mid].start < s.start { lo = mid + 1 } else { hi = mid }
+  }
+  i = lo
+  while i < tokens.len() && tokens[i].start < s.end {
+    let t = tokens[i]
+    i += 1
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
+    let text = token_text(lexed.source, t)
+    if text == "{" || text == "(" || text == "[" {
+      depth += 1
+      expecting = depth == 1 && text == "{"
+      continue
+    }
+    if text == "}" || text == ")" || text == "]" {
+      depth -= 1
+      continue
+    }
+    if depth == 1 && text == "," {
+      expecting = true
+      continue
+    }
+    if expecting && depth == 1 && t.kind == lexer.Kind.Ident {
+      out = out.push(Loc { file: st.file, start: t.start, end: t.end })
+    }
+    expecting = false
+  }
+  out
+}
+
+fn token_text(source: lexer.Source, t: lexer.Token) -> String {
+  let mut out = ""
+  for i in t.first..<t.last { out += source.chars[i].to_string() }
+  out
+}
+
+fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name, keys: Array[String], c: Array[Int], hint: Option[Ty]) -> Out {
+  // `.Rect { w: 1.0, h: 2.0 }` (#447).
+  if n.text.starts_with(".") {
+    let short = n.text.substring(1, n.text.len()).unwrap()
+    let (st, owner, params) = implicit_variant(st, short, hint, n.span)?
+    if !payload_record(params) {
+      return Err(fail(st, n.span, "SHK-T001", "variant '." + short + "' does not have named fields"))
+    }
+    let payload = params[0]
+    let spans = field_names(st, e.span)
+    let mut st = st
+    let mut seen: Set[String] = Set.new()
+    let mut diverges = false
+    for i in 0..<keys.len() {
+      let field = Name { text: keys[i], span: Span { start: spans[i].start, end: spans[i].end } }
+      if seen.contains(keys[i]) {
+        return Err(fail(st, field.span, "SHK-N002", "field '" + keys[i] + "' is given twice"))
+      }
+      seen = seen.insert(keys[i])
+      let expected = field_type(st, payload, field)?
+      st = field_reference(st, payload, spans[i], keys[i], expected)
+      let (next, t) = expect(st, c[i], expected)?
+      st = next
+      diverges = diverges || t == Ty.TyNever
+    }
+    let record = match payload {
+      Ty.TyNamed(r, _) => r,
+      _ => "",
+    }
+    let mut missing: Array[String] = []
+    for f in st.g.records.get(record).unwrap().fields {
+      if !seen.contains(f.name) { missing = missing.push(f.name) }
+    }
+    if !missing.is_empty() {
+      return Err(fail(st, e.span, "SHK-T002", "missing field '" + missing.sorted()[0] + "'"))
+    }
+    return Ok((st, if diverges { Ty.TyNever } else { res(st, owner) }))
+  }
+  let q = match resolve.type_name(st.g, st.m, n.text) {
+    Some(q) => q,
+    None => return Err(unknown(st, n)),
+  }
+  if !st.g.records.contains_key(q) {
+    return Err(unknown(st, n))
+  }
+  let (st, owner) = if args.is_empty() {
+    record_instance(st, q)
+  } else {
+    let mut lowered: Array[Ty] = []
+    for a in args { lowered = lowered.push(resolve.lower(st.g, st.m, st.generics, a)?) }
+    (st, Ty.TyNamed(q, lowered))
+  }
+  let mut st = st
+  match hint {
+    Some(Ty.TyNamed(r, xs)) => if r == q {
+      let (next, _) = try_unify(st, Ty.TyNamed(r, xs), owner)
+      st = next
+    },
+    _ => (),
+  }
+  // A positional struct `P(a, b)` names its fields by the arguments; a
+  // generated record has no field names in the source.
+  let positional = keys.iter().all(fn(k: String) { k.to_int() != None })
+  let mut spans = if positional { c[0..<keys.len()].iter().map(fn(id: Int) { loc(st, st.arena[id].span) }).collect() } else { field_names(st, e.span) }
+  while spans.len() < keys.len() { spans = spans.push(loc(st, n.span)) }
+  let mut diverges = false
+  let mut seen: Set[String] = Set.new()
+  for i in 0..<keys.len() {
+    let field = Name { text: keys[i], span: Span { start: spans[i].start, end: spans[i].end } }
+    if seen.contains(keys[i]) {
+      return Err(fail(st, field.span, "SHK-N002", "field '" + keys[i] + "' is given twice"))
+    }
+    seen = seen.insert(keys[i])
+    let expected = field_type(st, owner, field)?
+    st = field_reference(st, owner, spans[i], keys[i], expected)
+    let (next, t) = expect(st, c[i], expected)?
+    st = next
+    diverges = diverges || t == Ty.TyNever
+  }
+  if form == ast.RecordKind.Update {
+    let (next, t) = expect(st, c[c.len() - 1], owner)?
+    st = next
+    diverges = diverges || t == Ty.TyNever
+  } else if form == ast.RecordKind.Struct {
+    let mut missing: Array[String] = []
+    for f in st.g.records.get(q).unwrap().fields {
+      if !seen.contains(f.name) { missing = missing.push(f.name) }
+    }
+    if !missing.is_empty() {
+      return Err(fail(st, e.span, "SHK-T002", "missing field '" + missing.sorted()[0] + "'"))
+    }
+  }
+  Ok((st, if diverges { Ty.TyNever } else { res(st, owner) }))
+}
+
+// ------------------------------------------------------------ patterns
+
+fn pattern_of(st: St, id: Int) -> Pattern {
+  match st.arena[id].kind {
+    Syntax.Pat(p) => p,
+    _ => Pattern.Wild,
+  }
+}
+
+fn literal_pattern(st: St, v: lexer.Literal, t: Ty, s: Span) -> Result[St, Problem] {
+  match v {
+    lexer.Literal.Int(_) => match res(st, t) {
+      Ty.TyFixed(_) => return Ok(st),
+      _ => (),
+    },
+    _ => (),
+  }
+  unify_at(st, t, literal(v, None), s)
+}
+
+fn bind_pattern(st: St, id: Int, t: Ty) -> Result[St, Problem] {
+  let (st, _) = pattern(st, id, t, Set.new())?
+  Ok(st)
+}
+
+fn pattern(st: St, id: Int, t: Ty, names: Set[String]) -> Result[(St, Set[String]), Problem] {
+  let e = st.arena[id]
+  let c = e.children
+  match pattern_of(st, id) {
+    Pattern.Wild => Ok((st, names)),
+    Pattern.Bind(n) => {
+      if n.text != "_" && names.contains(n.text) {
+        return Err(fail(st, n.span, "SHK-N002", "'" + n.text + "' is bound twice in this pattern"))
+      }
+      Ok((bind(st, n, t, false), names.insert(n.text)))
+    },
+    Pattern.At(n) => {
+      let st = bind(st, n, t, false)
+      pattern(st, c[0], t, names.insert(n.text))
+    },
+    Pattern.Lit(v) => Ok((literal_pattern(st, v, t, e.span)?, names)),
+    Pattern.Constant(n) => Ok((st, names)),
+    Pattern.Tuple => if c.is_empty() { Ok((unify_at(st, t, Ty.TyUnit, e.span)?, names)) } else { variant_pattern(st, Name { text: types.TUPLE, span: e.span }, c, t, names, e.span) },
+    Pattern.Variant(n) => if n.text.starts_with(".") { implicit_pattern(st, n, c, t, names, e.span) } else { variant_pattern(st, n, c, t, names, e.span) },
+    Pattern.Record(n, rest, keys) => struct_pattern(st, e, n, rest, keys, c, t, names),
+    Pattern.Range(_) => {
+      let (st, names) = pattern(st, c[0], t, names)?
+      pattern(st, c[1], t, names)
+    },
+    Pattern.Or => {
+      let (st, first) = pattern(st, c[0], t, names)?
+      let kept = st.locals
+      let mut st = st
+      for alt in c[1..<c.len()] {
+        let (next, _) = pattern(st, alt, t, names)?
+        st = St { locals: kept, ..next }
+      }
+      Ok((st, first))
+    },
+    Pattern.StrPrefix(_) => {
+      let (st, ok) = try_unify(st, t, Ty.TyString)
+      if !ok {
+        return Err(fail(st, e.span, "SHK-T001", "a string prefix pattern matches a String, but the value is " + types.show(res(st, t))))
+      }
+      pattern(st, c[0], Ty.TyString, names)
+    },
+    Pattern.Slice(before, rest, after) => {
+      let (st, item) = fresh(st)
+      let arr = Ty.TyArray(item)
+      let (st, ok) = try_unify(st, t, arr)
+      if !ok {
+        return Err(fail(st, e.span, "SHK-T001", "a slice pattern matches an Array, but the value is " + types.show(res(st, t))))
+      }
+      let mut st = st
+      let mut names = names
+      for p in before.concat(after) {
+        let (next, ns) = pattern(st, p, res(st, item), names)?
+        st = next
+        names = ns
+      }
+      match rest {
+        Some(r) => pattern(st, r, res(st, arr), names),
+        None => Ok((st, names)),
+      }
+    },
+  }
+}
+
+fn variant_pattern(st: St, n: Name, c: Array[Int], t: Ty, names: Set[String], s: Span) -> Result[(St, Set[String]), Problem] {
+  let (st, owner, params) = constructor(st, n, c.len())?
+  let st = unify_at(st, t, owner, s)?
+  arity(st, n, params.len(), c.len())?
+  let mut st = st
+  let mut names = names
+  for i in 0..<c.len() {
+    let (next, ns) = pattern(st, c[i], res(st, params[i]), names)?
+    st = next
+    names = ns
+  }
+  Ok((st, names))
+}
+
+// `.Pending` or `.Running(n)` in a pattern (#447).
+fn implicit_pattern(st: St, n: Name, c: Array[Int], t: Ty, names: Set[String], s: Span) -> Result[(St, Set[String]), Problem] {
+  let (st, owner, params) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), Some(res(st, t)), n.span)?
+  let st = unify_at(st, t, owner, s)?
+  arity(st, n, params.len(), c.len())?
+  let mut st = st
+  let mut names = names
+  for i in 0..<c.len() {
+    let (next, ns) = pattern(st, c[i], res(st, params[i]), names)?
+    st = next
+    names = ns
+  }
+  Ok((st, names))
+}
+
+fn struct_pattern(st: St, e: Expr, n: Name, rest: Bool, keys: Array[String], c: Array[Int], t: Ty, names: Set[String]) -> Result[(St, Set[String]), Problem] {
+  // `.Rect { w, h, .. }` (#447): the payload record of the variant.
+  if n.text.starts_with(".") {
+    let short = n.text.substring(1, n.text.len()).unwrap()
+    let (st, owner, params) = implicit_variant(st, short, Some(res(st, t)), n.span)?
+    if !payload_record(params) {
+      return Err(fail(st, n.span, "SHK-T001", "variant '." + short + "' does not have named fields"))
+    }
+    let st = unify_at(st, t, owner, e.span)?
+    let payload = match params[0] {
+      Ty.TyNamed(r, _) => r,
+      _ => "",
+    }
+    return record_pattern(st, e, Name { text: payload, span: n.span }, payload, rest, keys, c, params[0], names)
+  }
+  let q = match resolve.type_name(st.g, st.m, n.text) {
+    Some(q) => q,
+    None => return Err(fail(st, n.span, "SHK-T001", "'" + display(n.text) + "' is not a struct; a struct pattern names a struct, as in P { x, y: 0, .. }")),
+  }
+  if !st.g.records.contains_key(q) {
+    return Err(fail(st, n.span, "SHK-T001", "'" + display(n.text) + "' is not a struct; a struct pattern names a struct, as in P { x, y: 0, .. }"))
+  }
+  let (st, owner) = record_instance(st, q)
+  let st = unify_at(st, t, owner, n.span)?
+  record_pattern(st, e, n, q, rest, keys, c, res(st, owner), names)
+}
+
+// The fields of a struct pattern against the record `q` of type `owner`.
+fn record_pattern(st: St, e: Expr, n: Name, q: String, rest: Bool, keys: Array[String], c: Array[Int], owner: Ty, names: Set[String]) -> Result[(St, Set[String]), Problem] {
+  let owner = res(st, owner)
+  let spans = field_names(st, Span { start: n.span.end, end: e.span.end })
+  let mut st = st
+  let mut names = names
+  let mut seen: Set[String] = Set.new()
+  for i in 0..<keys.len() {
+    let field = Name { text: keys[i], span: Span { start: spans[i].start, end: spans[i].end } }
+    if seen.contains(keys[i]) {
+      return Err(fail(st, field.span, "SHK-N002", "field '" + keys[i] + "' appears twice in this pattern"))
+    }
+    seen = seen.insert(keys[i])
+    let ft = field_type(st, owner, field)?
+    st = field_reference(st, owner, spans[i], keys[i], ft)
+    let (next, ns) = pattern(st, c[i], res(st, ft), names)?
+    st = next
+    names = ns
+  }
+  if !rest {
+    for f in st.g.records.get(q).unwrap().fields {
+      if !keys.contains(f.name) {
+        return Err(fail(st, n.span, "SHK-T002", "this pattern does not list field '" + f.name + "' of " + display(n.text).replace("@", ".") + "; match it or end the pattern with '..'"))
+      }
+    }
+  }
+  Ok((st, names))
+}
+
+fn match_expr(st: St, value: Int, arms: Array[ast.Arm], hint: Option[Ty], s: Span) -> Out {
+  let (st, t) = expr(st, value)?
+  let mut st = st
+  let mut bodies: Array[(Ty, Span)] = []
+  let mut inferred: Option[Ty] = None
+  for arm in arms {
+    let base = st.locals.len()
+    st = bind_pattern(st, arm.pattern, t)?
+    match arm.guard {
+      Some(gid) => {
+        let (next, _) = expect(st, gid, Ty.TyBool)?
+        st = next
+      },
+      None => (),
+    }
+    let arm_hint = if hint != None { hint } else if is_implicit_dot(st, arm.body) { inferred } else { None }
+    let (next, body) = expr(with_hint(st, arm_hint), arm.body)?
+    st = next
+    if inferred == None && body != Ty.TyNever {
+      let resolved = res(st, body)
+      inferred = match resolved {
+        Ty.TyVar(_) => None,
+        _ => Some(resolved),
+      }
+    }
+    if arm.let_else && body != Ty.TyNever {
+      return Err(fail(st, st.arena[arm.body].span, "SHK-T005", "the else block of let-else must diverge, but it can finish with " + types.show(res(st, body)) + "; end it with return, break or continue (or a call that returns Never), or use match to supply a value"))
+    }
+    bodies = bodies.push((body, st.arena[arm.body].span))
+    st = St { locals: st.locals[0..<base], ..st }
+  }
+  let mut result = Ty.TyNever
+  for (b, span) in bodies {
+    if result == Ty.TyNever {
+      result = b
+    } else if b != Ty.TyNever {
+      st = unify_at(st, result, b, span)?
+      result = res(st, result)
+    }
+  }
+  Ok((st, if t == Ty.TyNever { Ty.TyNever } else { result }))
+}
+
+// ------------------------------------------------------------- blocks
+
+fn statement(st: St, id: Int, stmt: Statement) -> Out {
+  let e = st.arena[id]
+  let c = e.children
+  match stmt {
+    Statement.Let(n, _, mutable) => {
+      if ["Some", "None", "Ok", "Err"].contains(n.text) {
+        return Err(fail(st, n.span, "SHK-N002", format("'{}' is an enum variant; a let binding cannot reuse its name. To match a value against it, use `if let {0} = value` or match", n.text)))
+      }
+      if c.len() == 2 {
+        let annotation = match st.arena[c[0]].kind {
+          Syntax.Annotation(t) => t,
+          _ => return Err(fail(st, e.span, "SHK-X000", "unexpected let")),
+        }
+        let expected = resolve.lower(st.g, st.m, st.generics, annotation)?
+        let (st, actual) = expect(st, c[1], expected)?
+        return Ok((bind(st, n, expected, mutable), actual))
+      }
+      let (st, actual) = expr(st, c[0])?
+      Ok((bind(st, n, actual, mutable), actual))
+    },
+    Statement.Bind => {
+      let value = c[c.len() - 1]
+      let (st, t) = if c.len() == 3 {
+        let annotation = match st.arena[c[1]].kind {
+          Syntax.Annotation(t) => t,
+          _ => return Err(fail(st, e.span, "SHK-X000", "unexpected let")),
+        }
+        let expected = resolve.lower(st.g, st.m, st.generics, annotation)?
+        expect(st, value, expected)?
+      } else {
+        expr(st, value)?
+      }
+      let st = bind_pattern(st, c[0], t)?
+      Ok((st, t))
+    },
+    Statement.Assign(op) => assign(st, e, op),
+    Statement.Discard => expr(st, c[0]),
+    Statement.Assert => expect(st, c[0], Ty.TyBool),
+    Statement.Defer(_) => {
+      let loops = st.loops
+      let (st, _) = expect(St { loops: [], ..st }, c[0], Ty.TyUnit)?
+      Ok((St { loops, ..st }, Ty.TyUnit))
+    },
+    _ => Err(fail(st, e.span, "SHK-X000", "this statement is outside the self-hosted checker")),
+  }
+}
+
+fn assign(st: St, e: Expr, op: String) -> Out {
+  let c = e.children
+  // The target is a chain of places, `PlaceField`/`PlaceIndex` nodes whose
+  // first child is the place they extend, down to the assigned variable.
+  let mut chain: Array[Int] = []
+  let mut root = c[0]
+  loop {
+    let place = match st.arena[root].kind {
+      Syntax.PlaceField(_) => true,
+      Syntax.PlaceIndex => true,
+      _ => false,
+    }
+    if !place { break }
+    chain = chain.push(root)
+    root = st.arena[root].children[0]
+  }
+  let target = match kind_of(st, root) {
+    Some(ExprKind.Var(n)) => n,
+    _ => return Err(fail(st, e.span, "SHK-X000", "unexpected assignment")),
+  }
+  let (st, found) = lookup(st, target)
+  let (t, mutable) = match found {
+    Some(found) => found,
+    None => return Err(unknown_name(st, target)),
+  }
+  if !mutable {
+    let outer = !st.closures.is_empty() && {
+      let base = st.closures[st.closures.len() - 1]
+      let mut outside = false
+      let mut inside = false
+      for i in 0..<st.locals.len() {
+        if st.locals[i].name == target.text {
+          if i < base { outside = st.locals[i].mutable } else { inside = true }
+        }
+      }
+      outside && !inside
+    }
+    let message = if outer {
+      format("a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), use a for loop, or share the value through a Cell (`let {0} = Cell.new(...)`, effect State)", target.text)
+    } else {
+      format("'{0}' is immutable; declare it with `let mut {0} = ...` to assign to it (for a parameter, shadow it with `let mut {0} = {0}`)", target.text)
+    }
+    return Err(fail(st, target.span, "SHK-T004", message))
+  }
+  let mut places: Array[Int] = []
+  for i in 0..<chain.len() { places = places.push(chain[chain.len() - 1 - i]) }
+  let mut st = st
+  if !places.is_empty() { st = note(st, loc(st, target.span), t) }
+  let mut current = t
+  let mut diverges = false
+  for k in 0..<places.len() {
+    let p = places[k]
+    current = res(st, current)
+    let collection = match current {
+      Ty.TyMap(_, _) => st.arena[p].kind == Syntax.PlaceIndex,
+      Ty.TySet(_) => st.arena[p].kind == Syntax.PlaceIndex,
+      _ => false,
+    }
+    if collection {
+      return Err(collection_index_assignment(st, target, places[0..<k], current))
+    }
+    current = match st.arena[p].kind {
+      Syntax.PlaceIndex => match current {
+        Ty.TyArray(item) => {
+          let (next, i) = expect(st, st.arena[p].children[1], Ty.TyInt)?
+          st = next
+          diverges = diverges || i == Ty.TyNever
+          item
+        },
+        Ty.TyEnumMap(k, v) => {
+          let (next, i) = expect(st, st.arena[p].children[1], k)?
+          st = next
+          diverges = diverges || i == Ty.TyNever
+          v
+        },
+        _ => {
+          let (next, _) = expect(st, st.arena[p].children[1], Ty.TyInt)?
+          return Err(invalid(next, target.span, "[]", current))
+        },
+      },
+      Syntax.PlaceField(f) => {
+        let named = match current {
+          Ty.TyNamed(_, _) => true,
+          _ => false,
+        }
+        if !named {
+          return Err(invalid(st, f.span, ".", current))
+        }
+        let ft = field_type(st, current, f)?
+        st = field_reference(st, current, loc(st, f.span), f.text, ft)
+        ft
+      },
+      _ => current,
+    }
+  }
+  let resolved = res(st, current)
+  let (st, actual) = expect(st, c[c.len() - 1], current)?
+  if op != "=" {
+    let compound = op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
+    if !compound {
+      return Err(invalid(st, target.span, op, current))
+    }
+  }
+  Ok((st, if diverges { Ty.TyNever } else { actual }))
+}
+
+// `m["a"] = 1` on a Map or Set names the method that makes the updated
+// collection.
+fn collection_index_assignment(st: St, target: Name, path: Array[Int], t: Ty) -> Problem {
+  let mut place = target.text
+  for p in path {
+    match st.arena[p].kind {
+      Syntax.PlaceField(f) => {
+        place = place + "." + f.text
+      },
+      _ => {
+        let index = match kind_of(st, st.arena[p].children[1]) {
+          Some(ExprKind.Lit(lexer.Literal.Int(n))) => n.to_string(),
+          Some(ExprKind.Var(v)) => v.text,
+          _ => "i",
+        }
+        place = place + "[" + index + "]"
+      },
+    }
+  }
+  let fix = match t {
+    Ty.TyMap(_, _) => place + " = " + place + ".insert(key, value)",
+    _ => place + " = " + place + ".insert(item)",
+  }
+  fail(st, target.span, "SHK-T001", types.show(t) + " does not support index assignment; insert returns the updated collection: write `" + fix + "`")
+}
+
+fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
+  let base = st.locals.len()
+  let mut st = st
+  let mut diverges = false
+  let mut tail: Option[Int] = None
+  for id in c {
+    match st.arena[id].kind {
+      Syntax.Stmt(stmt) => {
+        let (next, t) = statement(st, id, stmt)?
+        st = next
+        diverges = diverges || t == Ty.TyNever
+      },
+      _ => {
+        tail = Some(id)
+      },
+    }
+  }
+  let (st, result) = match tail {
+    Some(t) => expr(with_hint(st, hint), t)?,
+    None => (st, Ty.TyUnit),
+  }
+  let st = St { locals: st.locals[0..<base], ..st }
+  Ok((st, if diverges { Ty.TyNever } else { result }))
+}
+
+// ---------------------------------------------------------- functions
+
+fn finish(st: St) -> Result[St, Problem] {
+  let mut types_out = st.types
+  let mut first: Option[Problem] = None
+  for (l, t) in st.pending {
+    let t = res(st, t)
+    if types.has_var(t) {
+      let p = resolve.problem("SHK-T003", l, "cannot infer " + types.show(t) + "; add a type annotation")
+      first = match first {
+        Some(f) => if l.start < f.at.start || l.start == f.at.start && l.end < f.at.end { Some(p) } else { Some(f) },
+        None => Some(p),
+      }
+      continue
+    }
+    types_out = types_out.insert(resolve.key(l), (l, t))
+  }
+  match first {
+    Some(p) => Err(p),
+    None => Ok(St { types: types_out, pending: [], ..st }),
+  }
+}
+
+fn function(st: St, sig: FnSig) -> Result[St, Problem] {
+  let m = sig.home
+  let md = st.g.modules[m]
+  let f = sig.function
+  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], closures: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, item: None, ..st }
+  let st = St { types: st.types.insert(resolve.key(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, sig.row))), ..st }
+  let st = define(st, sig.decl, sig.decl)
+  let mut st = st
+  let params = f.signature.params
+  for i in 0..<params.len() { st = bind(st, params[i].name, sig.params[i], params[i].mutable) }
+  // A generator body yields its items and finishes with Unit.
+  if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) {
+    let item = match sig.result {
+      Ty.TyIter(item) => item,
+      _ => return Err(fail(st, f.signature.name.span, "SHK-T001", "generator fn must declare an Iterator[T] result")),
+    }
+    let (st, _) = expect(St { result: Ty.TyUnit, item: Some(item), ..st }, f.body, Ty.TyUnit)?
+    return finish(st)
+  }
+  let (st, _) = expect(st, f.body, sig.result)?
+  finish(st)
+}
+
+pub struct Checked { pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+
+pub fn check(g: Globals) -> Result[Checked, Problem] {
+  let (c, problems) = check_all(g, false)?
+  let _ = problems
+  Ok(c)
+}
+
+// `check`, or with `lenient` every function that fails is skipped and its
+// first problem collected (a debugging aid for the differential test).
+pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]), Problem] {
+  let mut problems: Array[Problem] = []
+  let mut st = St { g, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, item: None, defs: Map.new(), types: Map.new() }
+  // Field declarations resolve to themselves.
+  for (_, r) in g.records.iter() {
+    for f in r.fields { st = define(st, f.decl, f.decl) }
+  }
+  for m in 0..<g.modules.len() {
+    let prefix = g.modules[m].prefix
+    for f in g.modules[m].program.functions {
+      match function(st, g.functions.get(prefix + f.signature.name.text).unwrap()) {
+        Ok(next) => { st = next },
+        Err(p) => {
+          if !lenient {
+            return Err(p)
+          }
+          problems = problems.push(p)
+        },
+      }
+    }
+  }
+  for m in 0..<g.modules.len() {
+    for i in g.modules[m].program.impls {
+      let owner = match i.target.kind {
+        TypeKind.Named(n, _) => resolve.type_name(g, m, n.text).unwrap_or(n.text),
+        _ => types.TUPLE,
+      }
+      for f in i.methods {
+        match function(st, g.methods.get(owner).unwrap().get(f.signature.name.text).unwrap()) {
+          Ok(next) => { st = next },
+          Err(p) => {
+            if !lenient {
+              return Err(p)
+            }
+            problems = problems.push(p)
+          },
+        }
+      }
+    }
+  }
+  let mut defs: Array[(Loc, Loc)] = []
+  for (_, d) in st.defs.iter() { defs = defs.push(d) }
+  let mut out: Array[(Loc, Ty)] = []
+  for (_, t) in st.types.iter() { out = out.push(t) }
+  Ok((Checked { defs, types: out }, problems))
+}

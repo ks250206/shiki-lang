@@ -1,0 +1,620 @@
+module resolve
+
+// Module loading and global name resolution of the self-hosted checker
+// (ADR 0294), after `shiki_syntax::link` and `types::Globals`.
+//
+// A package is the entry source and the sources it may import, by dotted
+// module path. Modules are numbered like the Rust loader numbers files:
+// the entry is file 0 and each imported module takes the next number when
+// an import first reaches it. A declaration of an imported module is named
+// `path.Name`, one of the entry `Name`, which is how `Ty` displays them.
+
+import lexer
+import ast
+import ast.{Name, Span, TypeExpr, TypeKind, Program, Visibility, Syntax, ExprKind, Pattern}
+import parser
+import comptime
+import types
+import types.{Ty, Row}
+import signatures
+import suggest
+
+// A span of one file.
+pub struct Loc { pub file: Int, pub start: Int, pub end: Int }
+
+// A diagnostic of a file.
+pub struct Problem { pub code: String, pub at: Loc, pub message: String }
+
+pub fn at(file: Int, s: Span) -> Loc { Loc { file, start: s.start, end: s.end } }
+
+pub fn key(l: Loc) -> String { format("{}:{}:{}", l.file, l.start, l.end) }
+
+pub fn problem(code: String, at: Loc, message: String) -> Problem { Problem { code, at, message } }
+
+pub struct Module {
+  pub file: Int,
+  // The dotted import path, `@` for the entry.
+  pub path: String,
+  // What precedes the names of its declarations: `path.`, or nothing.
+  pub prefix: String,
+  pub program: Program,
+  // Import aliases (`fmt`, and `%lexer` of `import lexer.{...}`) and the
+  // names imported one by one, each with its module path.
+  pub aliases: Map[String, String],
+  pub selected: Map[String, String],
+  pub types: Map[String, Visibility],
+  pub values: Map[String, Visibility],
+}
+
+pub struct FnSig {
+  pub name: String,
+  pub decl: Loc,
+  pub home: Int,
+  pub generics: Array[String],
+  pub params: Array[Ty],
+  pub result: Ty,
+  pub row: Row,
+  pub asynchronous: Bool,
+  pub visibility: Visibility,
+  pub function: ast.Function,
+}
+
+pub struct FieldInfo { pub name: String, pub ty: Ty, pub decl: Loc, pub visibility: Visibility }
+pub struct Record { pub name: String, pub generics: Array[String], pub fields: Array[FieldInfo], pub home: Int }
+pub struct Variant { pub owner: String, pub tag: String, pub fields: Array[Ty] }
+pub struct EnumInfo { pub name: String, pub generics: Array[String], pub tags: Array[String], pub home: Int }
+pub struct Alias { pub generics: Array[String], pub target: TypeExpr, pub home: Int }
+// A built-in method: the receiver pattern and the signature.
+pub struct Builtin { pub receiver: Ty, pub signature: Ty }
+
+pub struct Globals {
+  pub modules: Array[Module],
+  pub functions: Map[String, FnSig],
+  pub records: Map[String, Record],
+  pub enums: Map[String, EnumInfo],
+  pub variants: Map[String, Variant],
+  pub methods: Map[String, Map[String, FnSig]],
+  pub aliases: Map[String, Alias],
+  pub builtins: Map[String, Array[Builtin]],
+  pub statics: Map[String, Ty],
+  // The declared type of every `const`, which comptime folds into a
+  // literal of that type where it is used.
+  pub consts: Map[String, Ty],
+}
+
+// ------------------------------------------------------------- loading
+
+struct Loader {
+  sources: Array[(String, String)],
+  modules: Array[Option[Module]],
+  active: Set[String],
+  ids: Map[String, Int],
+}
+
+fn source_of(l: Loader, path: String) -> Option[String] {
+  for i in 1..<l.sources.len() {
+    let (p, s) = l.sources[i]
+    if p == path {
+      return Some(s)
+    }
+  }
+  None
+}
+
+fn located(file: Int, d: lexer.Diagnostic) -> Problem { Problem { code: d.code, at: Loc { file, start: d.start, end: d.end }, message: d.message } }
+
+fn visibility_of(v: Visibility) -> Visibility { v }
+
+// `Program::type_names` then `Program::value_names`.
+fn declared_names(p: Program) -> Array[Name] {
+  let mut out: Array[Name] = []
+  for s in p.structs { out = out.push(s.name) }
+  for e in p.enums { out = out.push(e.name) }
+  for t in p.traits { out = out.push(t.name) }
+  for a in p.aliases { out = out.push(a.name) }
+  for f in p.functions { out = out.push(f.signature.name) }
+  for e in p.enums {
+    for v in e.variants { out = out.push(v.name) }
+  }
+  for c in p.consts { out = out.push(c.name) }
+  out
+}
+
+fn declared(p: Program) -> (Map[String, Visibility], Map[String, Visibility]) {
+  let mut kinds: Map[String, Visibility] = Map.new()
+  let mut values: Map[String, Visibility] = Map.new()
+  for s in p.structs { kinds = kinds.insert(s.name.text, s.visibility) }
+  for e in p.enums {
+    kinds = kinds.insert(e.name.text, e.visibility)
+    for v in e.variants { values = values.insert(v.name.text, e.visibility) }
+  }
+  for a in p.aliases { kinds = kinds.insert(a.name.text, a.visibility) }
+  for t in p.traits { kinds = kinds.insert(t.name.text, t.visibility) }
+  for f in p.functions { values = values.insert(f.signature.name.text, f.visibility) }
+  for c in p.consts { values = values.insert(c.name.text, c.visibility) }
+  (kinds, values)
+}
+
+fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
+  let parsed = match parser.parse_syntax(source) {
+    Ok(p) => p,
+    Err(d) => return Err(located(file, d)),
+  }
+  let evaluated = match comptime.evaluate(parsed) {
+    Ok(e) => e,
+    Err(d) => return Err(located(file, d)),
+  }
+  let program = evaluated.program
+  let mut l = l
+  match expected {
+    Some((local, site)) => match program.module_name {
+      Some(name) => if name != local {
+        return Err(problem("SHK-I002", site, "module name does not match '" + local + "'"))
+      },
+      None => (),
+    },
+    None => (),
+  }
+  // `parser::imports`: `import geo.{A}` and `import geo.{B}` share one
+  // hidden alias; any other alias is written once.
+  let mut written: Set[String] = Set.new()
+  let mut hidden: Set[String] = Set.new()
+  for imp in program.imports {
+    if !imp.names.is_empty() && hidden.contains(imp.alias.text) { continue }
+    if written.contains(imp.alias.text) {
+      return Err(problem("SHK-N002", at(file, imp.alias.span), "duplicate import alias"))
+    }
+    written = written.insert(imp.alias.text)
+    if !imp.names.is_empty() { hidden = hidden.insert(imp.alias.text) }
+  }
+  let mut aliases: Map[String, String] = Map.new()
+  let mut selected: Map[String, String] = Map.new()
+  for imp in program.imports {
+    let site = at(file, imp.alias.span)
+    if !l.ids.contains_key(imp.path) {
+      if l.active.contains(imp.path) {
+        return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
+      }
+      let dep = match source_of(l, imp.path) {
+        Some(s) => s,
+        None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+      }
+      let id = l.modules.len()
+      l = Loader { modules: l.modules.push(None), active: l.active.insert(imp.path), ids: l.ids.insert(imp.path, id), ..l }
+      l = visit(l, dep, id, imp.path, Some((imp.path, site)))?
+      l = Loader { active: l.active.remove(imp.path), ..l }
+    }
+    aliases = aliases.insert(imp.alias.text, imp.path)
+    for n in imp.names { selected = selected.insert(n.text, imp.path) }
+  }
+  let (kinds, values) = declared(program)
+  let prefix = if file == 0 { "" } else { path + "." }
+  let md = Module { file, path, prefix, program, aliases, selected, types: kinds, values }
+  let mut modules = l.modules
+  modules[file] = Some(md)
+  let l = Loader { modules, ..l }
+  check_selected(l, file)?
+  link(l, file)?
+  Ok(l)
+}
+
+// ------------------------------------------------------------- linking
+
+// `link::Scope::resolve` for `alias::raw` written in module `file`: the
+// module must export `raw` as a `kind` (type or value) visible here.
+fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: String) -> Result[Unit, Problem] {
+  let m = module_at(l, file)
+  let path = match m.aliases.get(alias) {
+    Some(p) => p,
+    None => return Ok(()),
+  }
+  let dep = module_at(l, l.ids.get(path).unwrap())
+  let table = if kind == "type" { dep.types } else { dep.values }
+  match table.get(raw) {
+    Some(Visibility.Public) => Ok(()),
+    Some(Visibility.Package) => Ok(()),
+    Some(Visibility.Private) => Err(problem("SHK-N004", at(file, n.span), "'" + path + "." + raw + "' is private")),
+    None => {
+      let mut visible: Array[String] = []
+      for (k, v) in table.iter() {
+        if v != Visibility.Private { visible = visible.push(k) }
+      }
+      let hint = match suggest.closest(raw, visible) {
+        Some(c) => "; did you mean '" + path + "." + c + "'?",
+        None => "",
+      }
+      Err(problem("SHK-N001", at(file, n.span), "unknown " + kind + " '" + path + "." + raw + "'" + hint))
+    },
+  }
+}
+
+// A name written `alias::raw` in an expression or pattern (`kind` value)
+// or a type (`kind` type). `alias::Enum.Tag` names the enum as a type.
+fn linked(l: Loader, file: Int, n: Name, kind: String) -> Result[Unit, Problem] {
+  let (alias, raw) = match n.text.split_once("::") {
+    Some(parts) => parts,
+    None => return Ok(()),
+  }
+  if raw.contains("@") || raw.contains("::") {
+    return Ok(())
+  }
+  match raw.split_once(".") {
+    Some((owner, _)) => member(l, file, n, alias, owner, "type"),
+    None => member(l, file, n, alias, raw, kind),
+  }
+}
+
+fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      linked(l, file, n, "type")?
+      for a in args { linked_type(l, file, a)? }
+      Ok(())
+    },
+    TypeKind.Tuple(items) => {
+      for a in items { linked_type(l, file, a)? }
+      Ok(())
+    },
+    TypeKind.Function(params, result, _, _) => {
+      for a in params { linked_type(l, file, a)? }
+      linked_type(l, file, result)
+    },
+    _ => Ok(()),
+  }
+}
+
+fn linked_prototype(l: Loader, file: Int, f: ast.Prototype) -> Result[Unit, Problem] {
+  for p in f.params {
+    match p.annotation {
+      Some(t) => linked_type(l, file, t)?,
+      None => (),
+    }
+  }
+  match f.result {
+    Some(t) => linked_type(l, file, t),
+    None => Ok(()),
+  }
+}
+
+// Every node reachable from `root`, in source order.
+fn linked_body(l: Loader, file: Int, arena: Array[ast.Expr], root: Int) -> Result[Unit, Problem] {
+  let e = arena[root]
+  match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) => linked(l, file, n, "value")?,
+    Syntax.Expr(ExprKind.Call(n)) => linked(l, file, n, "value")?,
+    Syntax.Expr(ExprKind.Record(_, args, n, _)) => {
+      linked(l, file, n, "type")?
+      for a in args { linked_type(l, file, a)? }
+    },
+    Syntax.Expr(ExprKind.Closure(_, annotations, result, _, _, _)) => {
+      for a in annotations {
+        match a {
+          Some(t) => linked_type(l, file, t)?,
+          None => (),
+        }
+      }
+      match result {
+        Some(t) => linked_type(l, file, t)?,
+        None => (),
+      }
+    },
+    Syntax.Pat(Pattern.Variant(n)) => linked(l, file, n, "value")?,
+    Syntax.Pat(Pattern.Constant(n)) => linked(l, file, n, "value")?,
+    Syntax.Pat(Pattern.Record(n, _, _)) => linked(l, file, n, "type")?,
+    Syntax.Annotation(t) => linked_type(l, file, t)?,
+    _ => (),
+  }
+  for c in e.children { linked_body(l, file, arena, c)? }
+  Ok(())
+}
+
+// `link::Scope::link`: every name that a module writes through an import
+// alias names a declaration that the imported module exports.
+fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
+  let p = module_at(l, file).program
+  for s in p.structs {
+    for f in s.fields { linked_type(l, file, f.ty)? }
+  }
+  for e in p.enums {
+    for v in e.variants {
+      for f in v.fields { linked_type(l, file, f.ty)? }
+    }
+  }
+  for a in p.aliases { linked_type(l, file, a.target)? }
+  for f in p.functions {
+    linked_prototype(l, file, f.signature)?
+    linked_body(l, file, p.arena, f.body)?
+  }
+  for i in p.impls {
+    linked_type(l, file, i.target)?
+    for f in i.methods {
+      linked_prototype(l, file, f.signature)?
+      linked_body(l, file, p.arena, f.body)?
+    }
+  }
+  Ok(())
+}
+
+fn module_at(l: Loader, file: Int) -> Module { l.modules[file].unwrap() }
+
+// `import m.{Name}` names a declaration that `m` exports (ADR 0167).
+fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
+  let m = module_at(l, file)
+  let mut seen: Set[String] = Set.new()
+  for imp in m.program.imports {
+    let dep = module_at(l, l.ids.get(imp.path).unwrap())
+    for n in imp.names {
+      let site = at(file, n.span)
+      if m.types.contains_key(n.text) || m.values.contains_key(n.text) || seen.contains(n.text) {
+        return Err(problem("SHK-N002", site, "'" + n.text + "' is imported or declared twice"))
+      }
+      seen = seen.insert(n.text)
+      let visible = [dep.types.get(n.text), dep.values.get(n.text)]
+      if visible[0] == None && visible[1] == None {
+        return Err(problem("SHK-N001", site, "unknown name '" + imp.path + "." + n.text + "'"))
+      }
+      let open = visible.iter().any(fn(v: Option[Visibility]) { v == Some(Visibility.Public) || v == Some(Visibility.Package) })
+      if !open {
+        return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is private"))
+      }
+    }
+  }
+  let mut aliases: Set[String] = Set.new()
+  for imp in m.program.imports { aliases = aliases.insert(imp.alias.text) }
+  for n in declared_names(m.program) {
+    if aliases.contains(n.text) {
+      return Err(problem("SHK-N002", at(file, n.span), "declaration conflicts with import alias"))
+    }
+  }
+  Ok(())
+}
+
+pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] {
+  let (_, entry) = sources[0]
+  let l = Loader { sources, modules: [None], active: Set.new(), ids: Map.new() }
+  let l = visit(l, entry, 0, "@", None)?
+  let mut modules: Array[Module] = []
+  for m in l.modules { modules = modules.push(m.unwrap()) }
+  Ok(modules)
+}
+
+// ---------------------------------------------------------- qualifying
+
+// The module of an import alias written in `m`.
+pub fn alias_module(g: Globals, m: Int, alias: String) -> Option[Int] {
+  match g.modules[m].aliases.get(alias) {
+    Some(path) => module_by_path(g, path),
+    None => None,
+  }
+}
+
+pub fn module_by_path(g: Globals, path: String) -> Option[Int] {
+  for i in 0..<g.modules.len() {
+    if g.modules[i].path == path {
+      return Some(i)
+    }
+  }
+  None
+}
+
+// The module and raw name that `text`, written in module `m`, names:
+// `alias::raw`, a name imported one by one, or a name of `m` itself.
+pub fn origin(g: Globals, m: Int, text: String) -> (Int, String) {
+  match text.split_once("::") {
+    Some((alias, raw)) => match alias_module(g, m, alias) {
+      Some(dep) => (dep, raw),
+      None => (m, text),
+    },
+    None => {
+      let head = match text.split_once(".") {
+        Some((h, _)) => h,
+        None => text,
+      }
+      let head = match head.split_once("@") {
+        Some((h, _)) => h,
+        None => head,
+      }
+      match g.modules[m].selected.get(head) {
+        Some(path) => match module_by_path(g, path) {
+          Some(dep) => (dep, text),
+          None => (m, text),
+        },
+        None => (m, text),
+      }
+    },
+  }
+}
+
+// The checker's name of a type written in `m`, if a module declares it.
+pub fn type_name(g: Globals, m: Int, text: String) -> Option[String] {
+  let (owner, raw) = origin(g, m, text)
+  if g.modules[owner].types.contains_key(raw) { Some(g.modules[owner].prefix + raw) } else { None }
+}
+
+// The checker's name of a function or constructor written in `m`.
+pub fn value_name(g: Globals, m: Int, text: String) -> String {
+  let (owner, raw) = origin(g, m, text)
+  let prefix = g.modules[owner].prefix
+  match raw.split_once(".") {
+    Some((ty, tag)) => {
+      let owner_name = if g.modules[owner].types.contains_key(ty) { prefix + ty } else { ty }
+      // A variant that several enums of its module declare is keyed
+      // `Enum@Tag`; `geo.Light.Red` names `Light@Red`.
+      let values = g.modules[owner].values
+      let scoped = ty + "@" + tag
+      let tag = if !values.contains_key(tag) && values.contains_key(scoped) { scoped } else { tag }
+      owner_name + "." + tag
+    },
+    None => if g.functions.contains_key(prefix + raw) || g.consts.contains_key(prefix + raw) { prefix + raw } else { raw },
+  }
+}
+
+// ------------------------------------------------------------- lowering
+
+pub fn row_of(e: ast.Effects) -> Row {
+  let mut labels: Array[String] = []
+  for n in e.labels { labels = labels.push(n.text) }
+  let tail = match e.tail {
+    Some(n) => Some(n.text),
+    None => None,
+  }
+  Row { labels: labels.sorted(), tail, callback: false }
+}
+
+// `Globals::ty`: a written type in module `m` with the type parameters
+// `generics` in scope.
+pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
+  let file = g.modules[m].file
+  match t.kind {
+    TypeKind.Tuple(items) => {
+      let mut out: Array[Ty] = []
+      for i in items { out = out.push(lower(g, m, generics, i)?) }
+      Ok(types.tuple(out))
+    },
+    TypeKind.Function(params, result, eff, asynchronous) => {
+      let mut out: Array[Ty] = []
+      for i in params { out = out.push(lower(g, m, generics, i)?) }
+      let row = row_of(eff)
+      Ok(Ty.TyFn(out, lower(g, m, generics, result)?, Row { callback: asynchronous, ..row }))
+    },
+    TypeKind.Dyn(bounds) => Ok(Ty.TyDyn(bounds[0].text)),
+    TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
+    TypeKind.Projection(a, b) => Ok(Ty.TyOther(a.text + "." + b.text)),
+    TypeKind.Named(n, args) => {
+      let text = n.text
+      if args.is_empty() && generics.contains(text) {
+        return Ok(Ty.TyParam(text))
+      }
+      let mut lowered: Array[Ty] = []
+      for a in args { lowered = lowered.push(lower(g, m, generics, a)?) }
+      if text == types.TUPLE {
+        return Ok(types.tuple(lowered))
+      }
+      match type_name(g, m, text) {
+        Some(q) => {
+          match g.aliases.get(q) {
+            Some(alias) => {
+              let target = lower(g, alias.home, alias.generics, alias.target)?
+              return Ok(types.substitute(target, alias.generics, lowered))
+            },
+            None => (),
+          }
+          return Ok(Ty.TyNamed(q, lowered))
+        },
+        None => (),
+      }
+      if text.contains("::") {
+        let (alias, raw) = text.split_once("::").unwrap()
+        let path = g.modules[m].aliases.get(alias).unwrap_or(alias)
+        return Err(problem("SHK-N001", at(file, n.span), "unknown type '" + path + "." + raw + "'"))
+      }
+      let builtin = types.named(text, lowered)
+      match builtin {
+        Ty.TyParam(_) => Err(problem("SHK-N001", at(file, n.span), "unknown type '" + text + "'")),
+        Ty.TyNamed(_, _) => Err(problem("SHK-N001", at(file, n.span), "unknown type '" + text + "'")),
+        _ => Ok(builtin),
+      }
+    },
+  }
+}
+
+fn generic_names(params: Array[ast.TypeParam]) -> Array[String] {
+  let mut out: Array[String] = []
+  for p in params { out = out.push(p.name.text) }
+  out
+}
+
+fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.Function) -> Result[FnSig, Problem] {
+  let s = f.signature
+  let generics = outer.concat(generic_names(s.generics))
+  let mut params: Array[Ty] = []
+  for p in s.params {
+    params = match p.annotation {
+      Some(t) => params.push(lower(g, m, generics, t)?),
+      None => params.push(Ty.TyOther("_")),
+    }
+  }
+  let result = match s.result {
+    Some(t) => lower(g, m, generics, t)?,
+    None => Ty.TyUnit,
+  }
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, params, result, row: row_of(s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+}
+
+// The built-in method table, by method name, and the static functions.
+fn builtin_table() -> (Map[String, Array[Builtin]], Map[String, Ty]) {
+  let mut methods: Map[String, Array[Builtin]] = Map.new()
+  let mut statics: Map[String, Ty] = Map.new()
+  let fixed = ["Array.filled", "Array.from_fn", "Int.parse_radix", "F64.from_bits", "Char.from_int", "Cell.new"]
+  for entry in signatures.table() {
+    let (name, sig) = entry.split_once(" => ").unwrap()
+    let dot = match name.rfind(".") {
+      Some(i) => i,
+      None => continue,
+    }
+    let receiver = name.substring(0, dot).unwrap()
+    let method = name.substring(dot + 1, name.len()).unwrap()
+    let signature = types.parse(sig)
+    if fixed.contains(name) || !sig.starts_with("fn(") {
+      statics = statics.insert(name, signature)
+      continue
+    }
+    let entry = Builtin { receiver: types.parse(receiver), signature }
+    methods = methods.insert(method, methods.get(method).unwrap_or([]).push(entry))
+  }
+  (methods, statics)
+}
+
+pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
+  let (builtins, statics) = builtin_table()
+  let mut g = Globals { modules, functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new() }
+  // Names first, so that signatures can name every declaration.
+  for m in 0..<g.modules.len() {
+    let md = g.modules[m]
+    let p = md.program
+    for a in p.aliases { g.aliases = g.aliases.insert(md.prefix + a.name.text, Alias { generics: generic_names(a.generics), target: a.target, home: m }) }
+  }
+  for m in 0..<g.modules.len() {
+    let md = g.modules[m]
+    let p = md.program
+    let file = md.file
+    for c in p.consts { g.consts = g.consts.insert(md.prefix + c.name.text, lower(g, m, [], c.ty)?) }
+    for s in p.structs {
+      let generics = generic_names(s.generics)
+      let mut fields: Array[FieldInfo] = []
+      for f in s.fields { fields = fields.push(FieldInfo { name: f.name.text, ty: lower(g, m, generics, f.ty)?, decl: at(file, f.name.span), visibility: f.visibility }) }
+      let name = md.prefix + s.name.text
+      g.records = g.records.insert(name, Record { name, generics, fields, home: m })
+    }
+    for e in p.enums {
+      let generics = generic_names(e.generics)
+      let name = md.prefix + e.name.text
+      let mut tags: Array[String] = []
+      for v in e.variants {
+        let mut fields: Array[Ty] = []
+        for f in v.fields { fields = fields.push(lower(g, m, generics, f.ty)?) }
+        tags = tags.push(v.name.text)
+        g.variants = g.variants.insert(name + "." + v.name.text, Variant { owner: name, tag: v.name.text, fields })
+      }
+      g.enums = g.enums.insert(name, EnumInfo { name, generics, tags, home: m })
+    }
+  }
+  for m in 0..<g.modules.len() {
+    let md = g.modules[m]
+    for f in md.program.functions {
+      let name = md.prefix + f.signature.name.text
+      g.functions = g.functions.insert(name, signature(g, m, name, [], f)?)
+    }
+    for i in md.program.impls {
+      let outer = generic_names(i.generics)
+      let owner = match i.target.kind {
+        TypeKind.Named(n, _) => type_name(g, m, n.text).unwrap_or(n.text),
+        _ => types.TUPLE,
+      }
+      let mut table = g.methods.get(owner).unwrap_or(Map.new())
+      for f in i.methods { table = table.insert(f.signature.name.text, signature(g, m, owner + "." + f.signature.name.text, outer, f)?) }
+      g.methods = g.methods.insert(owner, table)
+    }
+  }
+  Ok(g)
+}

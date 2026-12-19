@@ -15,6 +15,9 @@ module main
 // ADR 0278: parse, recover and fmt read Shiki source.
 // ADR 0293: comptime prints the program after macro expansion, `const`
 // evaluation and `comptime` folding, or the first diagnostic.
+// ADR 0294: check prints the resolved definition of every name and the
+// inferred type of every expression and binding (`def`/`type` lines), or
+// the first name resolution or type diagnostic.
 
 import lexer
 import verify
@@ -22,6 +25,7 @@ import ast
 import parser
 import format as fmt
 import comptime
+import check
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
   let args = await Cli.args()?
@@ -57,8 +61,10 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
       Ok(e) => comptime.describe(e),
       Err(d) => [ast.diagnostic(d)],
     }
+  } else if stage == "check" {
+    check.describe(check.check_package([("@", source)]))
   } else {
-    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime or fmt)")
+    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check or fmt)")
   }
   for line in lines {
     println(line)

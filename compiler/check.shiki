@@ -1,0 +1,89 @@
+module check
+
+// The self-hosted name resolution and type inference stage (ADR 0294):
+// load a package, resolve its declarations and infer every function, as
+// `shiki_syntax::load` and `shiki_interpreter::check` do.
+//
+// describe prints one `def site target` line per resolved reference, then
+// one `type span Ty` line per typed span, both sorted by span, or the first
+// diagnostic. A span is `file:start:end` (UTF-8 byte offsets).
+
+import lexer
+import types
+import resolve
+import resolve.{Loc, Problem}
+import infer
+
+pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
+  let modules = resolve.load(sources)?
+  let g = resolve.globals(modules)?
+  infer.check(g)
+}
+
+// `check_package` that skips the functions that fail and lists their
+// problems first, as `! ...` lines (a debugging aid).
+pub fn check_lenient(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[Problem]), Problem] {
+  let modules = resolve.load(sources)?
+  let g = resolve.globals(modules)?
+  infer.check_all(g, true)
+}
+
+pub fn describe_lenient(result: Result[(infer.Checked, Array[Problem]), Problem]) -> Array[String] {
+  match result {
+    Err(p) => describe(Err(p)),
+    Ok((c, problems)) => {
+      let mut lines: Array[String] = []
+      for p in problems { lines = lines.push(format("! {} {} {}", p.code, span(p.at), lexer.escape(p.message))) }
+      lines.concat(describe(Ok(c)))
+    },
+  }
+}
+
+fn span(l: Loc) -> String { format("{}:{}:{}", l.file, l.start, l.end) }
+
+fn order(l: Loc) -> (Int, Int, Int) { (l.file, l.start, l.end) }
+
+pub fn describe(result: Result[infer.Checked, Problem]) -> Array[String] {
+  match result {
+    Err(p) => [format("! {} {} {}", p.code, span(p.at), lexer.escape(p.message))],
+    Ok(c) => {
+      let mut lines: Array[String] = []
+      let real = fn(l: Loc) { l.start < 2147483648 && l.end < 2147483648 }
+      for (site, target) in c.defs.sort_by_key(fn(d: (Loc, Loc)) { order(d.0) }) {
+        if real(site) && real(target) { lines = lines.push("def " + span(site) + " " + span(target)) }
+      }
+      for (site, t) in c.types.sort_by_key(fn(d: (Loc, types.Ty)) { order(d.0) }) {
+        if real(site) { lines = lines.push("type " + span(site) + " " + types.show(t)) }
+      }
+      lines
+    },
+  }
+}
+
+@test
+fn infers_and_resolves_shadowed_names() {
+  let lines = describe(check_package([("@", "fn f(x: Int) -> Int {\n  let x = x + 1\n  x\n}\n")]))
+  // The parameter, the shadowing binding and the use that names it.
+  assert lines.contains("def 0:5:6 0:5:6")
+  assert lines.contains("def 0:28:29 0:28:29")
+  assert lines.contains("def 0:32:33 0:5:6")
+  assert lines.contains("def 0:40:41 0:28:29")
+  assert lines.contains("type 0:3:4 fn(Int) -> Int")
+  assert lines.contains("type 0:32:37 Int")
+}
+
+@test
+fn reports_the_first_problem() {
+  assert describe(check_package([("@", "fn f() -> Int { totl }\nfn g(total: Int) -> Int { total }\n")])) == ["! SHK-N001 0:16:20 unknown name 'totl'"]
+  assert describe(check_package([("@", "fn f(total: Int) -> Int { totl }\n")])) == ["! SHK-N001 0:26:30 unknown name 'totl'; did you mean 'total'?"]
+  assert describe(check_package([("@", "fn f() {\n  let x: Int = \"a\"\n}\n")])) == ["! SHK-T001 0:24:27 expected Int, found String"]
+}
+
+@test
+fn checks_imports_and_visibility() {
+  let geo = ("geo", "module geo\npub fn origin() -> Int { 0 }\nfn hidden() -> Int { 1 }\n")
+  let ok = describe(check_package([("@", "import geo\nfn f() -> Int { geo.origin() }\n"), geo]))
+  assert ok.contains("def 0:27:37 1:18:24")
+  assert describe(check_package([("@", "import geo\nfn f() -> Int { geo.hidden() }\n"), geo])) == ["! SHK-N004 0:27:37 'geo.hidden' is private"]
+  assert describe(check_package([("@", "import geo\nfn f() -> Int { geo.orign() }\n"), geo])) == ["! SHK-N001 0:27:36 unknown value 'geo.orign'; did you mean 'geo.origin'?"]
+}

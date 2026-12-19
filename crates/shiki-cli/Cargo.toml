@@ -129,3 +129,7 @@ path = "tests/selfhost_parser.rs"
 [[test]]
 name = "selfhost_comptime"
 path = "tests/selfhost_comptime.rs"
+
+[[test]]
+name = "selfhost_check"
+path = "tests/selfhost_check.rs"
