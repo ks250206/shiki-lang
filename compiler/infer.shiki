@@ -330,8 +330,18 @@ fn type_argument_count(st: St, s: Span, owner: String, expected: Int, found: Int
 // `placeholder`: `_` stands for no type argument.
 fn placeholder(st: St, owner: String, t: TypeExpr) -> Result[Unit, Problem] {
   match t.kind {
-    TypeKind.Named(n, args) => if n.text == "_" && args.is_empty() {
-      return Err(fail(st, n.span, "SHK-T002", "`_` cannot stand for a type argument of " + owner + "; write every type argument, or none to infer them all"))
+    TypeKind.Named(n, args) => {
+      if n.text == "_" && args.is_empty() {
+        return Err(fail(st, n.span, "SHK-T002", "`_` cannot stand for a type argument of " + owner + "; write every type argument, or none to infer them all"))
+      }
+      for arg in args { placeholder(st, owner, arg)? }
+    },
+    TypeKind.Tuple(args) => {
+      for arg in args { placeholder(st, owner, arg)? }
+    },
+    TypeKind.Function(args, result, _, _) => {
+      for arg in args { placeholder(st, owner, arg)? }
+      placeholder(st, owner, result)?
     },
     _ => (),
   }
@@ -1261,7 +1271,13 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let (st, t) = apply(st, n, signature, args, false)?
     return Ok((St { conversions: st.conversions.push((n, data, decode)), ..st }, t))
   }
+  // A declared Soa owns its associated functions and their generic arity.
+  let builtin_soa = n.text.starts_with("Soa.") && resolve.type_name(st.g, st.m, "Soa") == None
   let count = ast.constructor_arity(n.text)
+  if count > 0 && n.text.starts_with("Soa.") && !builtin_soa {
+    let (_, member) = n.text.split_once(".").unwrap()
+    return call(st, e, Name { text: "Soa@" + member, ..n }, children, hint)
+  }
   if count > 0 && !written.is_empty() && written.len() != count {
     return Err(type_argument_count(st, n.span, n.text, count, written.len()))
   }
@@ -1283,7 +1299,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     }
     return apply(adopted(st, sig, hint), n, sig, args, true)
   }
-  if n.text.starts_with("Soa.") && resolve.type_name(st.g, st.m, "Soa") == None {
+  if builtin_soa {
     let (st, item) = builtin_arg(st, values, 0)
     let soa = Ty.TyNamed("Soa", [item])
     let st = match hint { Some(Ty.TyNamed("Soa", rows)) => try_unify(st, soa, Ty.TyNamed("Soa", rows)).0, _ => st }
@@ -1388,6 +1404,10 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let message = if n.text == "BinaryHeap@from" { "no associated function 'from' on BinaryHeap" } else { unknown(st, n).message }
     let site = if n.text == "BinaryHeap@from" { n.span } else { Span { start: n.span.start, end: n.span.start + "BinaryHeap".len() } }
     return Err(fail(st, site, "SHK-N001", message + "; expected one of 'BinaryHeap.new', 'BinaryHeap.min', 'BinaryHeap.max', 'BinaryHeap.min_by_key' or 'BinaryHeap.max_by_key'"))
+  }
+  if n.text == "Deque.from" && !values.is_empty() {
+    let item = values[0]
+    return apply(st, n, types.function([Ty.TyArray(item)], Ty.TyDeque(item)), args, false)
   }
   if n.text == "Deque.new" {
     arity(st, n, 0, args.len())?

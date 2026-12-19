@@ -506,7 +506,7 @@ pub fn describe(program: Program) -> Array[String] {
 pub fn constructor_arity(path: String) -> Int {
   match path {
     "Map.new" | "Map.from" | "SortedMap.new" | "SortedMap.from" | "EnumMap.filled" | "EnumMap.from_fn" => 2,
-    "Set.new" | "Set.from" | "SortedSet.new" | "SortedSet.from" | "Deque.new" => 1,
+    "Set.new" | "Set.from" | "SortedSet.new" | "SortedSet.from" | "Deque.new" | "Deque.from" => 1,
     "EnumSet.empty" | "EnumSet.all" | "EnumSet.single" | "EnumSet.from_array" => 1,
     "Array.filled" | "Array.from_fn" | "Cell.new" => 1,
     "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => 1,

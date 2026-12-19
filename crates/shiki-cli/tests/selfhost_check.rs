@@ -2603,6 +2603,12 @@ fn phase_6_2_scientific_trait_bounds() {
 #[test]
 fn builtin_type_arguments() {
     for (source, expected) in [
+        ("fn f() { let q = Deque.from[U8]([1]) }", "Deque[U8]"),
+        ("fn f() { let a = Array.filled[U8](2, 1) }", "Array[U8]"),
+        (
+            r#"struct Soa[A, B] { a: A, b: B } impl[A, B] Soa[A, B] { fn new(a: A, b: B) -> Self { Soa { a, b } } } fn f() { let s = Soa.new[Int, String](1, "hi") }"#,
+            "Soa[Int, String]",
+        ),
         (
             "fn f() -> Map[Int, String] { Map[Int, String].new() }",
             "Map[Int, String]",

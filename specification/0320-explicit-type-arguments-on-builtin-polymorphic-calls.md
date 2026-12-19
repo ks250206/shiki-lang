@@ -28,6 +28,7 @@ fn port(text: String) -> Result[Int, String] {
 | EnumSet | empty, all, single, from_array | E |
 | Array | filled, from_fn | T |
 | Deque, Cell | new | T |
+| Deque | from（型引数の指定が必要） | T |
 | BinaryHeap | new, min, max, min_by_key, max_by_key | T |
 | Soa | new, with_capacity, from_array, from_columns | Row |
 
@@ -39,7 +40,7 @@ fn port(text: String) -> Result[Int, String] {
 
 自己ホストコンパイラーは型引数を注釈ノードとして保持し、推論変数を生成する位置で明示した型を使う。Core の値引数には注釈を含めない。
 
-ADR 0310 の凍結対象は変更しない。ホスト実行への移行時は CLI の共通パッケージローダーで、エントリーと各モジュールのソースをメモリ上で変換してから Stage 0 に渡す。字句解析したトークンと対応する括弧を使い、コメントや文字列中の例を置換しない。デコードとコンストラクターは式の結果に、エンコードは最初の引数に、局所ブロック内の let で型を付ける。例えば次の2式は同じ意味を持つ。
+ADR 0310 の凍結対象は変更しない。ホスト実行への移行時は CLI の共通パッケージローダーで、エントリーと各モジュールのソースをメモリ上で変換してから Stage 0 に渡す。字句解析したトークンと対応する括弧を使い、コメントや文字列中の例を置換しない。デコードは式の結果に、エンコードは最初の引数に、局所ブロック内の let で型を付ける。コンストラクターでは結果に加えて、型引数で決まる入力にも型を付ける。BinaryHeap のキー選択関数では引数の型だけを指定し、キーの型は推論する。Deque.from[T](xs) は xs を Array[T] として一度だけ評価し、空の Deque に先頭から push_back する。例えば次の2式は同じ意味を持つ。
 
 ```shiki
 Json.decode[Config](s)?

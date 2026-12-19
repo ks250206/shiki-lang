@@ -123,8 +123,109 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn constructor_inputs_use_explicit_types_in_source_order() {
+    let dir = program(
+        r#"struct Row { x: Int }
+enum Color { Red, Blue }
+fn mark(i: Int) -> Int effects { Console } { print(i.to_string()); i }
+fn main() effects { Console, State } {
+  let h = BinaryHeap.min_by_key[Row](fn(r) { r.x }).push(Row { x: 11 })
+  let g = BinaryHeap[Row].max_by_key(fn(r) { r.x }).push(Row { x: 12 })
+  let a = Array.filled[U8](2, 1)
+  let b = Array.from_fn[U8](2, fn(i: Int) { 1 })
+  let m = Map.from[String, U8]([("k", 1)])
+  let sm = SortedMap.from[String, U8]([("k", 1)])
+  let s = Set.from[U8]([1])
+  let ss = SortedSet.from[U8]([1])
+  let c = Cell.new[U8](1)
+  let e = EnumMap.filled[Color, U8](1)
+  let f = EnumMap[Color, U8].from_fn(fn(color) { 1 })
+  let d = Deque.from[U8]([1, 2],)
+  let ds = Deque[U8].from(Array.filled[U8](1, 3))
+  let colors = EnumSet.from_array[Color]([Color.Red])
+  let rows = Soa.from_array[Row]([Row { x: 1 }])
+  let nested = Array.filled[Array[Int]](mark(1), Array.filled[Int](mark(2), mark(3)),)
+  print((h.len() + g.len() + d.len() + ds.len()).to_string())
+}
+"#,
+    );
+    success(cli(dir.path(), "check", &[]));
+    assert_eq!(success(cli(dir.path(), "run", &[])), "1235");
+}
+
+#[test]
+fn declared_constructor_takes_precedence_over_builtin() {
+    let dir = program(
+        r#"struct Soa[A, B] { a: A, b: B }
+impl[A, B] Soa[A, B] { fn new(a: A, b: B) -> Self { Soa { a, b } } }
+fn main() effects { Console } {
+  let s = Soa.new[Int, String](1, "hi")
+  print(s.a.to_string())
+}
+"#,
+    );
+    success(cli(dir.path(), "check", &[]));
+    assert_eq!(success(cli(dir.path(), "run", &[])), "1");
+}
+
+#[test]
+fn declared_and_async_constructors_keep_their_explicit_inputs() {
+    let dir = program(
+        r#"struct Box[T] { v: T }
+impl[T: Send + Sync] Box[T] { fn of(v: T) -> Self { Box { v } } }
+async fn setup() -> Result[Int, String] effects { Async } {
+  let c = (await Channel.new[Int](1))?
+  let l = (await Mutex.new[U8](1))?
+  let a = (await Atomic.new[Int](2))?
+  Ok(Box.of[U8](1).v.to_int().unwrap())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  print((await setup())?.to_string())
+  Ok(())
+}
+"#,
+    );
+    success(cli(dir.path(), "check", &[]));
+    assert_eq!(success(cli(dir.path(), "run", &[])), "1");
+}
+
+#[test]
+fn placeholders_are_rejected_by_the_host_test_runner() {
+    for call in [
+        r#"Json.decode[_]("1")"#,
+        "Map.new[_, Int]()",
+        "EnumMap[_, Int].filled(0)",
+        "EnumMap[].filled(0)",
+    ] {
+        let dir = program(&format!("@test fn t() {{ let x = {call} }}"));
+        for (command, args) in [
+            ("test", ["--timeout-ms", "5000"]),
+            ("check", ["--frontend", "stage0"]),
+        ] {
+            let out = cli(dir.path(), command, &args);
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SHK-T002"),
+                "{call} {command}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bound_and_argument_errors() {
     for (source, code) in [
+        (
+            r#"fn f() { let x = Json.decode[Array[_]]("[]") }"#,
+            "SHK-T002",
+        ),
+        (
+            "enum E { A } fn f() { let x: EnumMap[E, Int] = EnumMap[].filled(0) }",
+            "SHK-T002",
+        ),
+        (
+            "enum E { A } fn f() { let x: EnumMap[E, Int] = EnumMap.filled[](0) }",
+            "SHK-T002",
+        ),
         (
             "fn f() { let x = Json.decode[Int, String](\"\") }",
             "SHK-T002",
