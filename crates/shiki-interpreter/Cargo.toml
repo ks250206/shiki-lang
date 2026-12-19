@@ -8,7 +8,7 @@ autotests = false
 
 [dependencies]
 shiki-rt.workspace = true
-shiki-syntax.workspace = true
+shiki-syntax = { workspace = true, features = ["span-serde"] }
 stacker.workspace = true
 regex = "1"
 encoding_rs = "0.8"
