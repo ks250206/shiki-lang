@@ -1,51 +1,6 @@
-// Standalone equivalent of the CLI's located_json_in and attach_backtrace_json.
-// SHIKI_RUNTIME_SPANS takes priority when the CLI is decoding the envelope.
-fn json_string(s: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn json_position(site: &str) -> (&'static str, usize, usize, usize, usize, usize, usize) {
-    let mut parts = site.split(':').map(|s| s.parse::<usize>().unwrap());
-    let (id, start, end) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
-    let path = SHIKI_SOURCES[id].0;
-    let locate = |byte| {
-        let place = shiki_located(id, byte).unwrap();
-        let mut pieces = place.rsplit(':').map(|s| s.parse::<usize>().unwrap());
-        let column = pieces.next().unwrap();
-        (pieces.next().unwrap(), column)
-    };
-    let (line, column) = locate(start);
-    let (el, ec) = locate(end.max(start));
-    // shiki_located already relocates line and column. Match Program::origin
-    // for the byte range, keeping both endpoints in the same moved copy.
-    let (start, end) = SHIKI_SHIFTED
-        .iter()
-        .find(|&&(f, lo, hi, _)| f == id && lo <= start && end <= hi)
-        .map_or((start, end), |&(_, lo, _, source)| (start - lo + source, end - lo + source));
-    (path, start, end, line, column, el, ec)
-}
-
 fn report_fault(e: Box<Fault>) -> ! {
     use std::fmt::Write;
-    if std::env::var_os("SHIKI_RUNTIME_SPANS").is_some()
-        || !std::env::args_os().skip(1).any(|a| a == "--format=json")
-    {
+    if !standalone_json() {
         e.report()
     }
     let mut out = String::from("{");
@@ -61,11 +16,5 @@ fn report_fault(e: Box<Fault>) -> ! {
         out.push_str("],");
         if e.omitted > 0 { write!(out, "\"backtraceOmitted\":{},", e.omitted).unwrap(); }
     }
-    let (path, start, end, line, column, el, ec) = json_position(e.at);
-    write!(out, "\"code\":{},", json_string(e.code)).unwrap();
-    if start < 1 << 31 {
-        write!(out, "\"column\":{column},\"endColumn\":{ec},\"endLine\":{el},\"line\":{line},").unwrap();
-    }
-    eprintln!("{out}\"message\":{},\"schemaVersion\":1,\"severity\":\"error\",\"span\":{{\"endByte\":{end},\"file\":{},\"startByte\":{start}}},\"suggestedFixes\":[]}}", json_string(&e.message), json_string(path));
-    std::process::exit(1)
+    report_json(out, e.at, e.code, &e.message)
 }

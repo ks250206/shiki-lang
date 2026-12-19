@@ -65,6 +65,9 @@ fn dispatch_regressions(dir: &Path, stage: &Path) {
     let cli = |args: &[&str]| {
         let mut c = Command::new(RUST);
         c.current_dir(dir)
+            .env_remove("SHIKI_PIPELINE_TRACE")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env_remove("SHIKI_FRONTEND")
             .env("SHIKI_STAGE2_BIN", stage)
             .env("SHIKI_TEST_CACHE", dir.join("cache"))
             .args(args);
@@ -79,6 +82,100 @@ fn dispatch_regressions(dir: &Path, stage: &Path) {
     assert!(!missing.status.success());
     assert!(serde_json::from_slice::<Value>(&missing.stderr).unwrap()["code"].is_string());
     let source = dir.join("probe.shiki");
+    let build = || {
+        let out = success(
+            cli(&[
+                "build",
+                "probe.shiki",
+                "--target",
+                "native",
+                "-o",
+                "probe.exe",
+            ])
+            .output()
+            .unwrap(),
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line == "once"),
+            "{out:?}"
+        );
+        Command::new(dir.join("probe.exe"))
+    };
+    let run = || cli(&["run", "probe.shiki", "--target", "native"]);
+    for (ty, value) in [
+        ("Result[Unit, String]", "Err(\"boom\")"),
+        ("Option[Unit]", "None"),
+    ] {
+        fs::write(
+            &source,
+            format!("fn main() -> {ty} effects {{ Console }} {{ println(\"once\"); {value} }}"),
+        )
+        .unwrap();
+        let standalone = Command::new(stage)
+            .current_dir(dir)
+            .args(["run", "probe.shiki", "--target", "native"])
+            .output()
+            .unwrap();
+        assert!(
+            !standalone.status.success()
+                && standalone.stdout.is_empty()
+                && String::from_utf8_lossy(&standalone.stderr)
+                    .contains("SHK-B001 unsupported Core main result"),
+            "{standalone:?}"
+        );
+        for mut command in [run(), build()] {
+            command.env_remove("SHIKI_DIAGNOSTIC_FORMAT");
+            for json in [false, true] {
+                if json {
+                    command.arg("--format=json");
+                }
+                let out = command.output().unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert_eq!(out.stdout, b"once\n", "{out:?}");
+                if json {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+                        "SHK-R011"
+                    );
+                } else {
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("SHK-R011"),
+                        "{out:?}"
+                    );
+                }
+            }
+        }
+    }
+    fs::write(
+        &source,
+        "fn main() effects { Console } { println(1.5 + 2.5) }",
+    )
+    .unwrap();
+    for mut command in [run(), build()] {
+        assert_eq!(success(command.output().unwrap()).stdout, b"4\n");
+    }
+    fs::write(&source, "@test fn floats() { assert 1.5 + 2.5 == 4.0 }").unwrap();
+    let floats = success(cli(&["test", "probe.shiki"]).output().unwrap());
+    assert!(
+        String::from_utf8_lossy(&floats.stderr).contains("1 test(s) passed"),
+        "{floats:?}"
+    );
+    fs::write(
+        &source,
+        "fn f() { let a: Int = false }\nfn g() { assert 7 }",
+    )
+    .unwrap();
+    let all = cli(&["check", "probe.shiki", "--all"]).output().unwrap();
+    assert_eq!(all.status.code(), Some(1), "{all:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&all.stderr)
+            .matches("SHK-T001")
+            .count(),
+        2,
+        "{all:?}"
+    );
     for (body, code) in [
         (
             "async fn main() effects { Async, Console } { println(\"once\")\n await Cli.exit(7) }",

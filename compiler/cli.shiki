@@ -484,7 +484,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = match core_rust.emit(inputs) {
         Ok(code) => code,
         Err(message) => {
-          if message.starts_with("SHK-B001: unsupported") && (await Fs.read_text("\0host-backend")).is_ok() {
+          if (message.starts_with("SHK-B001: unsupported") || message.starts_with("SHK-B001: main result")) && (await Fs.read_text("\0host-backend")).is_ok() {
             return Ok(())
           }
           return Err(message)
@@ -512,7 +512,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     Ok(p) => p,
     Err(d) if bootstrap => return Err(problem(d)),
     Err(d) => {
-      // ADR 0310: only before emission or execution, never retry a user process.
+      // ADR 0310: only before execution, never retry a user process.
       if await handoff(d, pkg) {
         return Ok(())
       }
@@ -544,14 +544,26 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     return Ok(())
   }
-  let plan = if bootstrap && emit != "clif" { "" } else { native_clif.describe(program, bootstrap)? }
+  let plan = if bootstrap && emit != "clif" { "" } else {
+    match native_clif.describe(program, bootstrap) {
+      Ok(value) => value,
+      Err(message) => {
+        if !bootstrap && message.starts_with("SHK-B001") && (await Fs.read_text("\0host-backend")).is_ok() {
+          return Ok(())
+        }
+        return Err(message)
+      },
+    }
+  }
   if action == "run" {
     let dir = await Fs.create_temp_dir(prefix)?
     defer {
       let _ = await Fs.remove_temp(dir)
     }
     let exe = dir + "/app.exe"
-    (await link.build(request, ["link", exe, cc, target, prefix, emit, plan]))?
+    if await link.build_or_handoff(request, ["link", exe, cc, target, prefix, emit, plan], !bootstrap)? {
+      return Ok(())
+    }
     let mut flags: Array[String] = []
     if json { flags = flags.push("--format=json") }
     if has_policy { flags = flags.push("--policy").push(policy) }
@@ -574,5 +586,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if save == "" { options = options.push("").push("") }
     options = options.push(host)
   }
-  await link.build(request, options)
+  let _ = await link.build_or_handoff(request, options, !bootstrap)?
+  Ok(())
 }

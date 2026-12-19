@@ -166,9 +166,9 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms" | "--cc"
             | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix" | "--iterations"
             | "--warmup" | "--baseline" => (),
-            "--suite" => return None,
-            "--offline" | "--all" | "-u" | "--update-snapshots" | "--no-capture" | "--failed"
-            | "--watch" | "--release" | "--explain" | "--proof-terms" | "--emit-lean"
+            "--suite" | "--all" | "--watch" => return None,
+            "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed"
+            | "--release" | "--explain" | "--proof-terms" | "--emit-lean"
             | "--emit-certificate" => host = true,
             s if takes_value(s) => host = true,
             s if s.starts_with('-') => return None,
@@ -227,6 +227,10 @@ mod tests {
     fn host_without_preflight() {
         for line in [
             "lsp --stdio",
+            "check --all f.shiki",
+            "check --watch f.shiki",
+            "run --watch f.shiki",
+            "test --watch f.shiki",
             "test --timeout-ms 10 file.shiki",
             "test --timeout-ms=20 file.shiki",
             "run --bogus",

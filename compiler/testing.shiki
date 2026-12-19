@@ -66,7 +66,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
   let p = match hir.package(checked, false) {
     Ok(value) => value,
     Err(d) => {
-      if d.code == "SHK-B001" && d.message.starts_with("unsupported ") && (await Fs.read_text("\0host-backend")).is_ok() {
+      if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }
       return Err(problem(d))
@@ -76,7 +76,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
   let program = match lower.core(hir.Package { functions, ..p }) {
     Ok(value) => value,
     Err(d) => {
-      if d.code == "SHK-B001" && d.message.starts_with("unsupported ") && (await Fs.read_text("\0host-backend")).is_ok() {
+      if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }
       return Err(problem(d))
@@ -87,6 +87,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
     let _ = await Fs.remove_temp(dir)
   }
   let exe = dir + "/case.exe"
+  let mut started = false
   let mut passed = 0
   let mut skipped = 0
   let mut failures: Array[String] = []
@@ -104,7 +105,11 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
         let mut duration = ""
         if name.contains(pattern.unwrap_or("")) {
           let request = core_json.request(harness(program, m.file, id.span.start), files, false)
-          (await link.build(request, ["link", exe, "cc", "host", dir + "/link", action]))?
+          if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", action], !started)? {
+            return Ok(true)
+          }
+          // ADR 0310: handing off a later case would rerun earlier cases.
+          started = true
           if action == "bench" {
             rows = rows.push(await bench.measure(exe, name, json, iterations, warmup, baseline.get(name))?)
           } else {
