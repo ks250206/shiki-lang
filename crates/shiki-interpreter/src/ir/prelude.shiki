@@ -2194,3 +2194,19 @@ pub fn int_checked_div(a: Int, b: Int) -> Option[Int] {
 pub fn int_checked_rem(a: Int, b: Int) -> Option[Int] {
   if b == 0 || (a == Int.MIN && b == -1) { None } else { Some(a % b) }
 }
+
+pub fn crypto_rs256_sign(private_der: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(12, private_der, message, [], [], 0)
+}
+
+pub fn crypto_rs256_verify(n: Array[Int], e: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
+  crypto_bool_op(13, n, e, message, signature, 0)
+}
+
+pub fn crypto_es256_sign(scalar: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(14, scalar, message, [], [], 0)
+}
+
+pub fn crypto_es256_verify(public_key: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
+  crypto_bool_op(15, public_key, message, signature, [], 0)
+}

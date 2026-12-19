@@ -8,6 +8,14 @@ import std.serde
 pub enum Algorithm {
   Hs256,
   EdDsa,
+  Rs256,
+  Es256,
+}
+
+pub struct Header {
+  pub alg: Algorithm,
+  pub kid: Option[String],
+  pub typ: Option[String],
 }
 
 pub struct Claims {
@@ -25,10 +33,36 @@ pub struct VerifyOptions {
   pub leeway_secs: Int,
   pub expected_iss: Option[String],
   pub expected_aud: Option[String],
-  invariant leeway_secs >= 0
+  pub require_exp: Bool,
+  pub reject_future_iat: Bool,
+  pub max_age_secs: Option[Int],
+}
+
+// Keep the original four-argument checked constructor.
+impl VerifyOptions {
+  pub fn try_from(now: Int, leeway_secs: Int, expected_iss: Option[String], expected_aud: Option[String]) -> Result[VerifyOptions, String] {
+    if leeway_secs < 0 { return Err("negative JWT leeway") }
+    Ok(VerifyOptions {
+      now: now, leeway_secs: leeway_secs, expected_iss: expected_iss, expected_aud: expected_aud,
+      require_exp: false, reject_future_iat: false, max_age_secs: None,
+    })
+  }
+}
+
+pub fn with_require_exp(opts: VerifyOptions, enabled: Bool) -> VerifyOptions {
+  VerifyOptions { require_exp: enabled, ..opts }
+}
+
+pub fn with_reject_future_iat(opts: VerifyOptions, enabled: Bool) -> VerifyOptions {
+  VerifyOptions { reject_future_iat: enabled, ..opts }
+}
+
+pub fn with_max_age(opts: VerifyOptions, secs: Int) -> VerifyOptions {
+  VerifyOptions { max_age_secs: Some(secs), ..opts }
 }
 
 pub struct DecodedToken {
+  pub header: Header,
   pub alg: Algorithm,
   pub claims: Claims,
 }
@@ -44,11 +78,15 @@ pub fn verify_options(now: Int) -> Result[VerifyOptions, String] {
 fn alg_name(alg: Algorithm) -> String {
   match alg {
     Hs256 => "HS256",
+    Rs256 => "RS256",
+    Es256 => "ES256",
     EdDsa => "EdDSA",
   }
 }
 
 fn parse_alg(name: String) -> Result[Algorithm, String] {
+  if name == "RS256" { return Ok(Rs256) }
+  if name == "ES256" { return Ok(Es256) }
   if name == "HS256" {
     return Ok(Hs256)
   }
@@ -178,17 +216,28 @@ fn split_token(token: String) -> Result[(String, String, String), String] {
 // Inspect header and claims without verifying the signature (pure / portable).
 pub fn decode_unverified(token: String) -> Result[DecodedToken, String] {
   let (h64, p64, _) = split_token(token)?
-  let alg = header_alg(h64)?
-  Ok(DecodedToken { alg: alg, claims: payload_claims(p64)? })
+  let header = parse_header(h64)?
+  Ok(DecodedToken { header: header, alg: header.alg, claims: payload_claims(p64)? })
 }
 
-fn header_alg(h64: String) -> Result[Algorithm, String] {
-  let header_val = serde.parse_json(bytes.from_utf8(bytes.from_base64url(h64)?)?)?
-  let alg_str = match serde.get_field(header_val, "alg") {
-    Some(serde.Text(s)) => s,
-    _ => return Err("missing JWT alg header"),
+fn optional_text(obj: serde.Value, field: String) -> Result[Option[String], String] {
+  match serde.get_field(obj, field) {
+    Some(serde.Text(s)) => Ok(Some(s)),
+    None => Ok(None),
+    _ => Err(field + " must be a string"),
   }
-  parse_alg(alg_str)
+}
+
+fn parse_header(h64: String) -> Result[Header, String] {
+  let obj = serde.parse_json(bytes.from_utf8(bytes.from_base64url(h64)?)?)?
+  let name = optional_text(obj, "alg")?.ok_or("missing JWT alg header")?
+  Ok(Header { alg: parse_alg(name)?, kid: optional_text(obj, "kid")?, typ: optional_text(obj, "typ")? })
+}
+
+// Unauthenticated metadata for routing only.
+pub fn decode_header(token: String) -> Result[Header, String] {
+  let (h64, _, _) = split_token(token)?
+  parse_header(h64)
 }
 
 fn payload_claims(p64: String) -> Result[Claims, String] {
@@ -239,6 +288,23 @@ fn audience_matches(claims: Claims, want: String) -> Bool {
 }
 
 fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String] {
+  if opts.leeway_secs < 0 { return Err("negative JWT leeway") }
+  if opts.require_exp && claims.exp.is_none() { return Err("JWT missing required exp claim") }
+  match claims.iat {
+    Some(iat) if (opts.reject_future_iat || opts.max_age_secs.is_some()) && is_not_yet_valid(opts.now, opts.leeway_secs, iat) => return Err("JWT issued in the future"),
+    _ => (),
+  }
+  match opts.max_age_secs {
+    Some(age) => {
+      if age < 0 { return Err("negative JWT maximum age") }
+      let issued = claims.iat.ok_or("JWT missing required iat claim")?
+      // A deadline beyond Int.MAX cannot be exceeded.
+      if issued <= Int.MAX - age && is_not_yet_valid(issued + age, opts.leeway_secs, opts.now) {
+        return Err("JWT maximum age exceeded")
+      }
+    }
+    None => (),
+  }
   match claims.exp {
     Some(exp) if is_expired(opts.now, opts.leeway_secs, exp) => return Err("JWT token expired"),
     _ => (),
@@ -282,7 +348,7 @@ pub fn verify_hs256(key: Array[Int], token: String, opts: VerifyOptions) -> Resu
   }
   let (h64, p64, s64) = split_token(token)?
   // Check the algorithm and the signature before parsing the claims.
-  if header_alg(h64)? != Hs256 {
+  if parse_header(h64)?.alg != Hs256 {
     return Err("JWT algorithm mismatch: expected HS256")
   }
   let sig = bytes.from_base64url(s64)?
@@ -301,14 +367,118 @@ pub fn sign_ed25519(seed: Array[Int], claims: Claims) -> Result[String, String] 
 }
 
 pub fn verify_ed25519(public_key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
+  verify_asymmetric(EdDsa, public_key, [], token, opts)
+}
+
+pub fn sign_rs256(private_der: Array[Int], claims: Claims) -> Result[String, String] {
+  let input = signing_input(Rs256, claims)?
+  let sig = crypto.rs256_sign(private_der, bytes.utf8(input)?)?
+  Ok(input + "." + bytes.base64url(sig)?)
+}
+
+pub fn sign_es256(scalar: Array[Int], claims: Claims) -> Result[String, String] {
+  let input = signing_input(Es256, claims)?
+  let sig = crypto.es256_sign(scalar, bytes.utf8(input)?)?
+  Ok(input + "." + bytes.base64url(sig)?)
+}
+
+pub fn verify_rs256(n: Array[Int], e: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
+  verify_asymmetric(Rs256, n, e, token, opts)
+}
+
+pub fn verify_es256(public_key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
+  verify_asymmetric(Es256, public_key, [], token, opts)
+}
+
+fn verify_asymmetric(expected: Algorithm, key: Array[Int], e: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
   let (h64, p64, s64) = split_token(token)?
-  if header_alg(h64)? != EdDsa {
-    return Err("JWT algorithm mismatch: expected EdDSA")
+  if parse_header(h64)?.alg != expected || expected == Hs256 {
+    return Err("JWT algorithm mismatch: expected " + alg_name(expected))
   }
+  let msg = bytes.utf8(h64 + "." + p64)?
   let sig = bytes.from_base64url(s64)?
-  let ok = crypto.ed25519_verify(public_key, bytes.utf8(h64 + "." + p64)?, sig)?
-  if !ok {
-    return Err("invalid JWT signature")
+  let ok = match expected {
+    Rs256 => crypto.rs256_verify(key, e, msg, sig)?,
+    Es256 => crypto.es256_verify(key, msg, sig)?,
+    EdDsa => crypto.ed25519_verify(key, msg, sig)?,
+    Hs256 => false,
   }
+  if !ok { return Err("invalid JWT signature") }
   validate_claims(payload_claims(p64)?, opts)
+}
+
+pub struct Jwk {
+  pub kid: Option[String],
+  pub alg: Option[String],
+  pub key_use: Option[String],
+  algorithm: Algorithm,
+  key: Array[Int],
+  exponent: Array[Int],
+}
+
+pub struct Jwks {
+  pub keys: Array[Jwk],
+}
+
+fn component(obj: serde.Value, field: String) -> Result[Array[Int], String] {
+  let s = optional_text(obj, field)?.ok_or("missing JWK " + field)?
+  let data = bytes.from_base64url(s)?
+  if data.len() == 0 || bytes.base64url(data)? != s { return Err("invalid JWK " + field) }
+  Ok(data)
+}
+
+fn parse_key(obj: serde.Value) -> Result[Jwk, String] {
+  let kty = optional_text(obj, "kty")?.ok_or("missing JWK kty")?
+  let kid = optional_text(obj, "kid")?
+  let alg = optional_text(obj, "alg")?
+  let usage = optional_text(obj, "use")?
+  if kty == "RSA" {
+    return Ok(Jwk { kid: kid, alg: alg, key_use: usage, algorithm: Rs256, key: component(obj, "n")?, exponent: component(obj, "e")? })
+  }
+  let curve = optional_text(obj, "crv")?
+  let x = component(obj, "x")?
+  if x.len() != 32 { return Err("invalid JWK x length") }
+  if kty == "EC" && curve == Some("P-256") {
+    let y = component(obj, "y")?
+    if y.len() != 32 { return Err("invalid JWK y length") }
+    return Ok(Jwk { kid: kid, alg: alg, key_use: usage, algorithm: Es256, key: [4].concat(x).concat(y), exponent: [] })
+  }
+  if kty == "OKP" && curve == Some("Ed25519") {
+    return Ok(Jwk { kid: kid, alg: alg, key_use: usage, algorithm: EdDsa, key: x, exponent: [] })
+  }
+  Err("unsupported JWK type or curve")
+}
+
+pub fn parse_jwk(json: String) -> Result[Jwk, String] {
+  parse_key(serde.parse_json(json)?)
+}
+
+pub fn parse_jwks(json: String) -> Result[Jwks, String] {
+  let items = match serde.get_field(serde.parse_json(json)?, "keys") {
+    Some(serde.List(values)) => values,
+    _ => return Err("expected JWKS keys array"),
+  }
+  let mut keys: Array[Jwk] = []
+  for obj in items { keys = keys.push(parse_key(obj)?) }
+  Ok(Jwks { keys: keys })
+}
+
+pub fn verify_with_jwks(jwks: Jwks, token: String, opts: VerifyOptions) -> Result[Claims, String] {
+  let h = decode_header(token)?
+  if h.alg == Hs256 { return Err("JWT algorithm mismatch: expected asymmetric algorithm") }
+  let mut selected: Option[Jwk] = None
+  for k in jwks.keys {
+    if k.algorithm != h.alg || (h.kid.is_some() && k.kid != h.kid) { continue }
+    if k.key_use.is_some() && k.key_use != Some("sig") { continue }
+    if k.alg.is_some() && k.alg != Some(alg_name(h.alg)) { continue }
+    if selected.is_some() { return Err("ambiguous JWT signing key") }
+    selected = Some(k)
+  }
+  match selected {
+    Some(k) => verify_asymmetric(k.algorithm, k.key, k.exponent, token, opts),
+    None => match h.kid {
+      Some(id) => Err("no matching JWK for kid: " + id),
+      None => Err("no matching JWK"),
+    },
+  }
 }

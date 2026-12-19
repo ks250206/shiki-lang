@@ -77,7 +77,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo 機能) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ❌ | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
@@ -88,6 +88,19 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+## JWT の検証
+
+インタープリター、Native、WASI で `std.jwt` の RS256、ES256、EdDSA を検証できます。
+信頼する発行者から取得した JSON を `jwt.parse_jwks(json)?` に渡します。
+`jwt.decode_header(token)?.kid` は未検証です。署名鍵は鍵種別、曲線、`alg`、`use`、指定された `kid` で絞り込み、1 本に決まる場合だけ使います。
+下の例では有効期限と発行時刻を必須にし、発行から 600 秒まで許可します。
+
+```shiki
+let keys = jwt.parse_jwks(json)?
+let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
+let claims = jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))?
+```
 
 ## 組み込み型（全 29 型）の対応
 

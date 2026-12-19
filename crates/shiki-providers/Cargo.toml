@@ -10,7 +10,7 @@ crate-type = ["staticlib", "rlib", "cdylib"]
 
 [features]
 default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary"]
-crypto = ["dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
+crypto = ["dep:shiki-jose", "dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
 pattern = ["dep:regex", "dep:serde_json"]
 calendar = ["dep:jiff"]
 compress = ["dep:flate2", "dep:ruzstd"]
@@ -20,6 +20,7 @@ formats = ["dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 binary = ["dep:encoding_rs"]
 
 [dependencies]
+shiki-jose = { path = "../shiki-jose", optional = true }
 ruzstd = { version = "0.9.1", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 regex = { version = "1", optional = true }

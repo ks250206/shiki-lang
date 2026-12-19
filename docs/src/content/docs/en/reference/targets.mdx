@@ -77,7 +77,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo features) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ❌ | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
@@ -88,6 +88,20 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+## Verifying JWTs
+
+The interpreter, native and WASI targets support RS256, ES256 and EdDSA in `std.jwt`.
+Pass JSON from a trusted issuer to `jwt.parse_jwks(json)?`.
+Treat `jwt.decode_header(token)?.kid` as unverified. Exactly one signing key must match
+the key type, curve, optional `alg` and `use`, and any supplied `kid`.
+This example requires both expiration and issuance times and allows a maximum age of 600 seconds.
+
+```shiki
+let keys = jwt.parse_jwks(json)?
+let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
+let claims = jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))?
+```
 
 ## Built-in Types (All 29 Types)
 
