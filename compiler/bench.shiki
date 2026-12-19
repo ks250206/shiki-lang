@@ -7,14 +7,20 @@ import wire_json.{Value}
 pub fn read_baseline(text: String) -> Result[Map[String, F64], String] {
   let doc = serde.parse_json(text)?
   let invalid = "invalid benchmark baseline"
-  if doc.get("schemaVersion") != Some(Value.Raw("1")) { return Err(invalid) }
+  if doc.get("schemaVersion") != Some(Value.Raw("1")) {
+    return Err(invalid)
+  }
   let mut base: Map[String, F64] = Map.new()
   for row in doc.get("benchmarks").ok_or(invalid)?.as_array().ok_or(invalid)? {
-    let target = row.get("target").unwrap_or(doc.get("target").unwrap_or(Value.Null))
+    let mut target = row.get("target").unwrap_or(Value.Null)
+    if target == Value.Null { target = doc.get("target").unwrap_or(Value.Null) }
+    let engine = target.as_string().ok_or("missing baseline target")?
     let name = row.get("name").ok_or(invalid)?.as_string().ok_or(invalid)?
     let median = serde.stringify_json(row.get("medianNs").ok_or(invalid)?).to_f64().ok_or(invalid)?
-    if median <= 0.0 { return Err(invalid) }
-    if target == Value.Text("native") { base = base.insert(name, median) }
+    if !median.is_finite() || median <= 0.0 {
+      return Err(invalid)
+    }
+    if engine == "native" { base = base.insert(name, median) }
   }
   Ok(base)
 }
@@ -23,12 +29,18 @@ pub fn read_baseline(text: String) -> Result[Map[String, F64], String] {
 pub async fn measure(exe: String, name: String, json: Bool, fixed: Int, warmup: Int, previous: Option[F64]) -> Result[String, String] effects { Async, Process } {
   let args = [if json { "--format=json" } else { "--format=text" }, warmup.to_string(), fixed.to_string()]
   let output = await Process.spawn(exe, args, "", [], "")?
-  if output.code != 0 { return Err(output.stderr.trim()) }
+  if output.code != 0 {
+    return Err(output.stderr.trim())
+  }
   let fields = output.stdout.trim().split("\n").last().unwrap_or("").split(" ")
   let invalid = "invalid native benchmark samples"
-  if fields.len() != 11 { return Err(invalid) }
+  if fields.len() != 11 {
+    return Err(invalid)
+  }
   let n = fields[0].to_int().ok_or(invalid)?
-  if n <= 0 { return Err(invalid) }
+  if n <= 0 {
+    return Err(invalid)
+  }
   let mut samples: Array[Int] = []
   let mut total = 0
   for i in 1..<11 {
@@ -47,8 +59,9 @@ pub async fn measure(exe: String, name: String, json: Bool, fixed: Int, warmup: 
   let mut label = "-"
   if let Some(old) = previous {
     let delta = (median / old - 1.0) * 100.0
-    label = delta.to_string() + "%" + if median > old { " regression" } else { "" }
-    change = ",\"baselineMedianNs\":" + old.to_string() + ",\"deltaPercent\":" + delta.to_string() + ",\"regression\":" + if median > old { "true" } else { "false" }
+    let percent = if delta.is_finite() { delta.to_string() } else { "null" }
+    if delta.is_finite() { label = percent + "%" + if median > old { " regression" } else { "" } }
+    change = ",\"baselineMedianNs\":" + old.to_string() + ",\"deltaPercent\":" + percent + ",\"regression\":" + if median > old { "true" } else { "false" }
   }
   if !json {
     return Ok(format("native {} {} {} 10 {} {} {} {} {} {} {}", name, n, warmup, lo, mean, median, hi, hi, rate, label))

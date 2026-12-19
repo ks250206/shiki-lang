@@ -116,7 +116,9 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
           }
         } else if arg == "--warmup" {
           warmup = value.to_int().unwrap_or(-1)
-          if warmup < 0 || warmup > 10000 { return Err("expected 0..10000 warmup calls") }
+          if warmup < 0 || warmup > 10000 {
+            return Err("expected 0..10000 warmup calls")
+          }
         } else if arg == "--baseline" {
           baseline = bench.read_baseline(await Fs.read_text(value)?)?
         } else if arg == "--filter" { pattern = Some(value) } else if arg == "--iterations" {

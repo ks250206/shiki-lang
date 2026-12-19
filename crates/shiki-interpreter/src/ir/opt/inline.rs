@@ -4,6 +4,10 @@ use super::*;
 use crate::ir::core::{Behavior, Function, TrapClass};
 
 fn leaf(f: &Function) -> Option<BasicBlock> {
+    // Backends attach the optimization barrier to the identity function itself.
+    if f.signature.item.name == "std::bench::black_box" {
+        return None;
+    }
     let [b] = f.blocks.as_slice() else {
         return None;
     };

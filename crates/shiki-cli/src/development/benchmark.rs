@@ -90,7 +90,8 @@ pub(super) fn run(
             {
                 let prev = old["medianNs"].as_f64().unwrap();
                 row["baselineMedianNs"] = json!(prev);
-                row["deltaPercent"] = json!(100.0 * (median / prev - 1.0));
+                let delta = 100.0 * (median / prev - 1.0);
+                row["deltaPercent"] = json!(delta.is_finite().then_some(delta));
                 row["regression"] = json!(median > prev);
             }
             rows.push(row);

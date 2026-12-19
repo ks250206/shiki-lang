@@ -30,9 +30,20 @@ fn number(s: Option<String>, limit: usize) -> Option<usize> {
 }
 fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut o = Options::default();
+    let mut format = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--format" if !o.json && args.next()?.as_str() == "json" => o.json = true,
+            "--format" | "--format=json" | "--format=text" if format.is_none() => {
+                let value = arg
+                    .strip_prefix("--format=")
+                    .map(str::to_owned)
+                    .or_else(|| args.next())?;
+                format = Some(match value.as_str() {
+                    "json" => true,
+                    "text" if cmd == "bench" => false,
+                    _ => return None,
+                });
+            }
             "--filter" if cmd == "bench" && o.filter.is_none() => o.filter = Some(args.next()?),
             "--target" if cmd == "bench" && o.targets.is_none() => {
                 let targets = args.next()?;
@@ -59,7 +70,6 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
             {
                 o.arrays = true
             }
-            "--format=json" if !o.json => o.json = true,
             "--fix" if cmd == "lint" && !o.fix => o.fix = true,
             "--iterations" if matches!(cmd, "bench" | "fuzz") && o.iterations.is_none() => {
                 o.iterations = Some(number(args.next(), 10000)?)
@@ -78,6 +88,7 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
             _ => return None,
         }
     }
+    o.json = format.unwrap_or_default();
     ((!o.interactive || !o.json)
         && !(o.arrays
             && (o.filter.is_some()

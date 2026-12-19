@@ -409,3 +409,28 @@ fn environment_owner_is_marked_referenced_by_inliner() {
     let (_, report) = optimize_program(&p, &OptConfig::none().enable(OptPass::Inline)).unwrap();
     assert!(!report.passes[0].changed);
 }
+
+#[test]
+fn benchmark_barrier_preserves_scalar_and_heap_work() {
+    let source = r#"import std.bench
+fn main() {
+  let x = bench.black_box(41)
+  let _ = bench.black_box(x + 1)
+  let xs = bench.black_box([41])
+  let _ = bench.black_box([xs[0] + 1])
+}"#;
+    let ast = shiki_syntax::load(source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let base = lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+    let (after, _) = optimize_program(&base, &OptConfig::default()).unwrap();
+    assert_eq!(IrMetrics::collect(&after).call_ops, 4);
+    assert_eq!(
+        after
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i.op, Op::CheckedAdd(..)))
+            .count(),
+        2
+    );
+}

@@ -360,6 +360,28 @@ fn runners(stage: &Path, dir: &Path) {
     assert_eq!(row["iterations"], 7);
     assert_eq!(row["warmup"], 0);
     assert_eq!(row["regression"], true);
+    let compare = [
+        "bench",
+        "speed.shiki",
+        "--iterations",
+        "1",
+        "--format=json",
+        "--baseline",
+        "base.json",
+    ];
+    fs::write(
+        dir.join("base.json"),
+        r#"{"schemaVersion":1,"benchmarks":[{"name":"speed","medianNs":1}]}"#,
+    )
+    .unwrap();
+    let out = run(&compare, 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing baseline target"));
+    fs::write(dir.join("base.json"), r#"{"schemaVersion":1,"benchmarks":[{"target":"native","name":"speed","medianNs":1e-320}]}"#).unwrap();
+    let out = run(&compare, 0);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &doc["benchmarks"][0];
+    assert_eq!(row.get("deltaPercent"), Some(&Value::Null));
+    assert_eq!(row["regression"], true);
     let out = Command::new(stage)
         .current_dir(dir)
         .env("SHIKI_BENCH_DRIVER", RUST)

@@ -131,3 +131,88 @@ fn compiled_targets_run_selected_code() {
         assert!(r["iterations"].as_u64().unwrap() > 1);
     }
 }
+
+#[test]
+fn legacy_js_sinks_user_argument() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("main.shiki"),
+        "import std.bench\nfn main() { assert bench.black_box(1.5) == 1.5 }",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(d.path())
+        .args(["build", "main.shiki", "--target", "js", "-o", "bench.mjs"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let js = fs::read_to_string(d.path().join("bench.mjs")).unwrap();
+    assert!(js.contains("benchSink.set(benchSink, arguments[1]);"));
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24"]
+fn imported_benchmark_runs_on_all_targets() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("main.shiki"),
+        "import helper\nfn main() { assert false }",
+    )
+    .unwrap();
+    // JIT rejects F64 at Core verification. Exercise the same imported entry
+    // on all six engines, then force legacy lowering where F64 is supported.
+    for (targets, value) in [
+        ("interpreter,jit,native,wasm,wasm-gc,js", "41"),
+        ("interpreter,native,wasm,wasm-gc,js", "1.5"),
+    ] {
+        fs::write(d.path().join("helper.shiki"), format!("module helper\nimport std.bench\n@bench fn add() {{ assert bench.black_box({value}) == {value} }}")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(d.path())
+            .args([
+                "bench",
+                "main.shiki",
+                "--target",
+                targets,
+                "--iterations",
+                "1",
+                "--format=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = report["benchmarks"].as_array().unwrap();
+        assert_eq!(rows.len(), targets.split(',').count());
+        for (row, target) in rows.iter().zip(targets.split(',')) {
+            assert_eq!(row["target"], target);
+            assert_eq!(row["name"], "helper.add");
+        }
+    }
+}
+
+#[test]
+fn tiny_baseline_and_explicit_text_formats() {
+    let d = fixture();
+    fs::write(d.path().join("tiny.json"), r#"{"schemaVersion":1,"benchmarks":[{"target":"interpreter","name":"add","medianNs":1e-320}]}"#).unwrap();
+    let report = bench(d.path(), &["--baseline", "tiny.json", "--iterations", "1"]);
+    let row = &report["benchmarks"][0];
+    assert_eq!(row.get("deltaPercent"), Some(&Value::Null));
+    assert_eq!(row["regression"], true);
+    for format in [&["--format", "text"][..], &["--format=text"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(d.path())
+            .args([
+                "bench",
+                "main.shiki",
+                "--filter",
+                "add",
+                "--iterations",
+                "1",
+            ])
+            .args(format)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.starts_with(b"target name "));
+    }
+}

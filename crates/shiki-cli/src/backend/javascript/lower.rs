@@ -1806,7 +1806,7 @@ impl Lower<'_> {
             .line(span, format!("{prefix}function {id}({signature}) {{"));
         if f.name.text == "std::bench::black_box" {
             self.module
-                .line(span, "benchSink.set(benchSink, arguments[0]);");
+                .line(span, "benchSink.set(benchSink, arguments[1]);");
         }
         // A built-in written in Shiki takes no frame (ADR 0291).
         let parent = if shiki_syntax::frameless(&f.name.text) {
