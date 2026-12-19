@@ -4327,7 +4327,7 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
       },
     }
   }
-  let layouts = layout.expand(structs, arena)
+  let layouts = layout.expand(structs, arena, p.ts)?
   arena = layouts.arena
   functions = functions.concat(layouts.functions)
   impls = layouts.impls.concat(impls)

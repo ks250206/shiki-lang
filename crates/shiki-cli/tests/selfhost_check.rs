@@ -1018,27 +1018,10 @@ fn repository_corpus() {
 /// Programs whose checking needs a later stage (ADRs 0294 and 0295), by what they
 /// need. Each must still differ: remove a line when its program agrees.
 const KNOWN_GAPS: &[&str] = &[
-    // Binary layouts.
-    "examples/bitfields.shiki",
-    "examples/layouts/chain.shiki",
-    "examples/layouts/compact.shiki",
     // Host and collection APIs outside the method table.
-    "examples/dijkstra.shiki",
-    "examples/exchange.shiki",
-    "examples/gc.shiki",
-    "tests/conformance/array-constants.shiki",
-    "tests/conformance/codecs.shiki",
     "tests/conformance/collection-numeric-additions.shiki",
-    "tests/conformance/generic-codecs-only.shiki",
-    "tests/conformance/generic-codecs.shiki",
     "tests/conformance/local-views.shiki",
-    "tests/conformance/lock-scheduling.shiki",
     "tests/conformance/map-set-from.shiki",
-    "tests/conformance/soa-direct.shiki",
-    "tests/conformance/std-toml-codecs.shiki",
-    "tests/conformance/std-yaml-codecs.shiki",
-    "tests/conformance/std-yaml-text.shiki",
-    "tests/conformance/trait-collect-compound.shiki",
     // Tensor syntax and numeric operations.
     "examples/autodiff/train.shiki",
     "examples/curvature.shiki",
@@ -1068,6 +1051,7 @@ const KNOWN_GAPS: &[&str] = &[
     "tests/conformance/dyn-trait.shiki",
     "tests/conformance/language-fixes.shiki",
     // Units of measure.
+    "examples/exchange.shiki",
     "examples/complex.shiki",
     "examples/fft/signal.shiki",
     "examples/measurements.shiki",
@@ -1092,6 +1076,40 @@ fn method_table_in_step() {
         .map(|(name, signature)| format!("{name} => {signature}"))
         .collect::<Vec<_>>();
     assert_eq!(listed, expected);
+}
+
+#[test]
+fn layouts_codecs_and_columns_reject_invalid_data() {
+    let cases = [
+        "@bitfield(U8, msb0) struct B { @bits(9) x: U8 }",
+        "@bitfield(U8, lsb0) struct B { @bits(0) x: U8 }",
+        "@bitfield(U8, msb0) struct B { @bits(4) x: U8, @bits(3, at = 2) y: U8 }",
+        "@bitfield(U8, lsb0) struct B { x: U8, y: Bool }",
+        "@bitfield(U16, msb0) struct B { x: Bool } @packet struct P { b: B }",
+        "@packet struct P { n: U32 }",
+        "@bitfield(U8, big) struct B { x: Bool }",
+        r#"@serde(rename_all = "camelCase") struct S { cb: fn(Int) -> Int }
+fn f(x: S) -> Result[String, String] { Json.encode(x) }"#,
+        "fn f(x: Set[Int]) -> Result[String, String] { Yaml.encode(x) }",
+        "fn f(x: Map[Int, Bool]) -> Result[String, String] { Toml.encode(x) }",
+        "fn f[T](x: T) -> Result[String, String] { Json.encode(x) }",
+        "fn g[T: Codec](x: T) {} fn f(x: Set[Int]) { g(x) }",
+        "struct S { @serde(flatten) x: Int }",
+        "struct S { @serde(skip_if_none) x: Int }",
+        "fn f(x: Int) -> Result[String, String] { Csv.encode(x) }",
+        "fn f(x: Option[Option[Int]]) -> Result[String, String] { Json.encode(x) }",
+        "struct P { x: Int, invariant x > 0 } fn f(s: String) -> Result[P, String] { Json.decode(s) }",
+        "fn f(x: Soa[Int]) {}",
+        "fn f() { let x = Soa.from_array([1]) }",
+        "struct P { x: Int } fn f() { let mut ps: Soa[P] = Soa.new(); ps.x = 1 }",
+        "struct P { x: Int, invariant x > 0 } fn f() { let mut ps: Soa[P] = Soa.new(); ps.x = [1] }",
+        "struct P { x: Int } fn f() { let xs = Soa.from_columns(P {}) }",
+    ];
+    for src in cases {
+        let report = reference(&vec![("@".into(), src.into())]);
+        assert!(report.starts_with("! "), "expected rejection of {src}");
+    }
+    assert_same(&cases);
 }
 
 #[test]

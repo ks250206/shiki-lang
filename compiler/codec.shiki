@@ -1,0 +1,136 @@
+module codec
+
+import resolve
+import derive
+import types
+import types.{Ty}
+
+// Visit a recursive record once per path. Its type arguments are
+// substituted before checking each field.
+pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, seen: Array[String]) -> Option[String] {
+  if seen.len() >= 24 {
+    return Some("recursive or excessively large data schema")
+  }
+  let mut children: Array[Ty] = []
+  let mut path = seen
+  match t {
+    Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyNever | Ty.TyEnumSet(_) => return None,
+    Ty.TyFixed(_) | Ty.TyNarrow(_) => {
+      let float = match t { Ty.TyNarrow(_) => true, _ => false }
+      return Some(format("unsupported data type {}; declare the field as {} and convert with {} (data formats store 64-bit Int and F64)", types.show(t), if float { "F64" } else { "Int" }, if float { "to_f64()" } else { "to_int()" }))
+    },
+    Ty.TyParam(key) => {
+      if allowed.contains(key) {
+        return None
+      }
+      return Some(format("unsupported data type {0}; Json, Toml and Yaml convert a type parameter that has the bound {0}: Codec (ADR 0204)", key))
+    },
+    Ty.TyOption(Ty.TyOption(_)) => return Some("Option[Option[T]] is supported only as a struct field, where a missing key is None and null is Some(None)"),
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TyEnumMap(_, x) => { children = [x] },
+    Ty.TyMap(k, v) => {
+      if k != Ty.TyString {
+        return Some("Map serialization requires String keys, found Map[" + types.show(k) + ", _]")
+      }
+      children = [v]
+    },
+    Ty.TyNamed(q, args) if q == types.TUPLE => { children = args },
+    Ty.TyNamed(q, args) if g.records.contains_key(q) || g.enums.contains_key(q) => {
+      if seen.contains(types.show(t)) {
+        return None
+      }
+      path = path.push(types.show(t))
+      if let Some(r) = g.records.get(q) {
+        if decode && g.functions.contains_key(q + "@try_from") {
+          return Some("convert a plain record and use try_from to check its invariant")
+        }
+        let md = g.modules[r.home]
+        for record in md.program.structs {
+          if md.prefix + record.name.text != q { continue }
+          for i in 0..<r.fields.len() {
+            let f = r.fields[i]
+            let concrete = types.substitute(f.ty, r.generics, args)
+            let attrs = record.fields[i].attributes
+            if derive.serde_flag(attrs, "skip") || derive.serde_flag(attrs, if decode { "deserialize" } else { "serialize" }) { continue }
+            if derive.serde_flag(attrs, "flatten") {
+              let plain = match concrete { Ty.TyNamed(name, _) => g.records.contains_key(name), Ty.TyMap(Ty.TyString, _) => true, _ => false }
+              if !plain {
+                return Some(format("@serde(flatten) on '{}' requires a plain struct or Map[String, V], found {}", f.name, types.show(concrete)))
+              }
+            }
+            children = children.push(match concrete { Ty.TyOption(inner) => inner, _ => concrete })
+          }
+        }
+      } else {
+        let info = g.enums.get(q).unwrap()
+        for (_, v) in g.variants.iter() {
+          if v.owner != q { continue }
+          for f in v.fields { children = children.push(types.substitute(f, info.generics, args)) }
+        }
+      }
+    },
+    _ => return Some("unsupported data type " + types.show(t) + "; use Int, F64, Bool, String, Char, Option, arrays, tuples, Map[String, V], structs or enums"),
+  }
+  for child in children {
+    if let Some(message) = check(g, child, allowed, decode, path) {
+      return Some(message)
+    }
+  }
+  None
+}
+
+// Declaration errors point to the attribute even if no conversion is called.
+pub fn declarations(g: resolve.Globals) -> Result[Unit, resolve.Problem] {
+  for md in g.modules {
+    for r in md.program.structs {
+      let fields = g.records.get(md.prefix + r.name.text).unwrap().fields
+      for i in 0..<r.fields.len() {
+        let attrs = r.fields[i].attributes
+        if attrs.is_empty() { continue }
+        let t = fields[i].ty
+        if let Some(s) = derive.serde_site(attrs, "skip") {
+          for key in ["flatten", "skip_if_none", "unit"] {
+            if derive.serde_flag(attrs, key) {
+              return Err(resolve.problem("SHK-T011", resolve.at(md.file, s), "@serde(skip) cannot be combined with " + key))
+            }
+          }
+        }
+        if let Some(s) = derive.serde_site(attrs, "skip_if_none") {
+          match t {
+            Ty.TyOption(_) => (),
+            _ => return Err(resolve.problem("SHK-T011", resolve.at(md.file, s), "@serde(skip_if_none) requires an Option[T] field, found " + types.show(t))),
+          }
+        }
+        if let Some(s) = derive.serde_site(attrs, "flatten") {
+          let plain = match t {
+            Ty.TyParam(_) | Ty.TyMap(Ty.TyString, _) => true,
+            Ty.TyNamed(q, _) => g.records.contains_key(q) && !g.functions.contains_key(q + "@try_from"),
+            _ => false,
+          }
+          if !plain {
+            return Err(resolve.problem("SHK-T011", resolve.at(md.file, s), format("@serde(flatten) on '{}' requires a plain struct or Map[String, V], found {}", fields[i].name, types.show(t))))
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+pub fn csv_table(g: resolve.Globals, t: Ty) -> Bool {
+  match t {
+    Ty.TyArray(Ty.TyNamed(q, args)) if g.records.contains_key(q) => {
+      let r = g.records.get(q).unwrap()
+      for f in r.fields {
+        let value = types.substitute(f.ty, r.generics, args)
+        let inner = match value { Ty.TyOption(x) => x, _ => value }
+        match inner {
+          Ty.TyInt | Ty.TyBool | Ty.TyF64 | Ty.TyString | Ty.TyChar => (),
+          Ty.TyNamed(name, _) if g.enums.contains_key(name) || g.records.contains_key(name) => (),
+          _ => return false,
+        }
+      }
+      !r.fields.is_empty()
+    },
+    _ => false,
+  }
+}

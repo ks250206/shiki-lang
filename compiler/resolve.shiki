@@ -10,6 +10,7 @@ module resolve
 // `path.Name`, one of the entry `Name`, which is how `Ty` displays them.
 
 import lexer
+import layout
 import ast
 import ast.{Name, Span, TypeExpr, TypeKind, Program, Visibility, Syntax, ExprKind, Pattern}
 import parser
@@ -721,10 +722,13 @@ fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr])
 // of type arguments; an undeclared name is unknown.
 fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: String, args: Array[TypeExpr]) -> Result[Ty, Problem] {
   let count = args.len()
+  if count == 0 && layout.endian(text) {
+    return Ok(types.named(text[0..<text.len() - 2], []))
+  }
   if text == "Channel" && count == 0 {
     return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
   }
-  if count == 0 && ["WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
+  if count == 0 && ["Mutex", "Semaphore", "GcRoot", "GcWeak", "GcHeap", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
     return Ok(Ty.TyNamed(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")
@@ -755,9 +759,17 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if text == "StrView" {
     return if count == 0 { Ok(Ty.TyStrView) } else { Err(problem("SHK-T002", site, "StrView takes no type arguments")) }
   }
+  if text == "Soa" {
+    if count != 1 {
+      return Err(argument_count(site, text))
+    }
+    let row = lower(g, m, generics, args[0])?
+    soa_row(g, site, row)?
+    return Ok(Ty.TyNamed(text, [row]))
+  }
   // Types of later stages (tensors, quantities, shared cells, layouts),
   // kept by their text.
-  if ["Tensor", "Quantity", "Vector", "Matrix", "Complex", "Soa", "Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
+  if ["Tensor", "Quantity", "Vector", "Matrix", "Complex", "Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
     return Ok(types.named(text, lower_all(g, m, generics, args)?))
   }
   if count > 0 {
@@ -1196,4 +1208,20 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
     }
   }
   Ok(g)
+}
+
+pub fn soa_row(g: Globals, site: Loc, row: Ty) -> Result[Unit, Problem] {
+  match row {
+    Ty.TyNever | Ty.TyVar(_) => return Ok(()),
+    Ty.TyNamed(q, _) => {
+      for md in g.modules {
+        for r in md.program.structs { if md.prefix + r.name.text == q {
+          return Ok(())
+        }
+        }
+      }
+    },
+    _ => (),
+  }
+  Err(problem("SHK-T001", site, "Soa[T] stores one column per struct field, so T must be a struct, found " + types.show(row)))
 }

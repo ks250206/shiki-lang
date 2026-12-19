@@ -290,3 +290,19 @@ pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.Type
   let constructor = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 }
   Checked { constructor, arena }
 }
+
+// Field metadata is retained on the AST, including the tokens of
+// key = value pairs. Only keys select a conversion policy.
+pub fn serde_flag(attrs: Array[ast.Attribute], key: String) -> Bool { serde_site(attrs, key) != None }
+
+pub fn serde_site(attrs: Array[ast.Attribute], key: String) -> Option[Span] {
+  for a in attrs {
+    if a.name.text != "serde" && a.name.text != "json" { continue }
+    for i in 0..<a.arguments.len() {
+      if a.arguments[i].text == key && (i == 0 || a.arguments[i - 1].text != "=") {
+        return Some(a.arguments[i].span)
+      }
+    }
+  }
+  None
+}
