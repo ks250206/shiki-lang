@@ -412,7 +412,7 @@ pub fn read(text: &str) -> Program<Function> {
                         let (h, ts) = x.split_once(' ').unwrap();
                         f.instance = Some(Instance {
                             source: FnId(idx(h)),
-                            types: ts[1..ts.len() - 1].split(", ").map(ty).collect(),
+                            types: types(&ts[1..ts.len() - 1]),
                         })
                     }
                     "param" => {
