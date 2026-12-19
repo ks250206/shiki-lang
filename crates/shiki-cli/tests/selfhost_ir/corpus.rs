@@ -1187,6 +1187,133 @@ fn orphan_resume() -> core::Function {
     })
 }
 
+/// Countdown tail loop lowered and optimized to `tail_jump` (ADR 0281).
+fn optimized_tail_jump() -> Program<core::Function> {
+    let base = lowered(
+        "fn sum(n: Int, acc: Int) -> Int { if n <= 0 { acc } else { sum(n - 1, acc + n) } }\n\
+         fn main() { let r = sum(400, 0) }\n",
+    );
+    let (opt, _) = opt::optimize_program(&base, &opt::OptConfig::default()).unwrap();
+    assert!(opt.functions[0].blocks.iter().any(|b| {
+        matches!(
+            b.terminator.as_ref().map(|t| &t.kind),
+            Some(Exit::TailJump(_))
+        )
+    }));
+    opt
+}
+
+/// Every `InvalidTailLoop` condition (ADR 0281): two `tail_jump` exits, a
+/// cleanup handler (`unwind`), a nested `call`, and an effect `perform`.
+fn invalid_tail_loops() -> Vec<core::Function> {
+    let span = at(0, 4);
+    let mut two = core::Function::new(signature("two_tails", &[("c", Bool)], Int));
+    let b0 = two.block(span, [(span, Bool)]);
+    let b1 = two.block(span, []);
+    let b2 = two.block(span, []);
+    two.finish(
+        b0,
+        span,
+        Exit::Branch {
+            condition: two.param(b0, 0),
+            then_: edge(b1, vec![]),
+            else_: edge(b2, vec![]),
+        },
+    );
+    two.finish(b1, span, Exit::TailJump(edge(b1, vec![])));
+    two.finish(b2, span, Exit::TailJump(edge(b1, vec![])));
+
+    let unwind = handled_by(|f, b0, span| {
+        let b1 = f.block(span, [(span, Int)]);
+        let b2 = f.block(span, []);
+        f.finish(b0, span, Exit::Jump(edge(b1, vec![f.param(b0, 0)])));
+        f.set_unwind(b0, Some(b2));
+        let v = f.param(b1, 0);
+        f.finish(b1, span, Exit::TailJump(edge(b1, vec![v])));
+        f.finish(b2, span, Exit::Resume);
+    });
+
+    let call = handled_by(|f, b0, span| {
+        let b1 = f.block(span, [(span, Int)]);
+        f.finish(b0, span, Exit::Jump(edge(b1, vec![f.param(b0, 0)])));
+        let v = f.param(b1, 0);
+        let next = f.emit(
+            b1,
+            span,
+            Int,
+            Op::Call {
+                target: Callee::Direct(ID),
+                args: vec![v],
+                effects: Effects::default(),
+            },
+        );
+        f.finish(b1, span, Exit::TailJump(edge(b1, vec![next])));
+    });
+
+    let mut sig = signature("with_perform", &[("n", Int)], Int);
+    sig.effects.operations.insert(PRINT);
+    let mut perform = core::Function::new(sig);
+    let b0 = perform.block(span, [(span, Int)]);
+    let b1 = perform.block(span, [(span, Int)]);
+    perform.finish(b0, span, Exit::Jump(edge(b1, vec![perform.param(b0, 0)])));
+    let v = perform.param(b1, 0);
+    perform.emit(b1, span, IrTy::Unit, Op::Perform(PRINT, vec![v]));
+    perform.finish(b1, span, Exit::TailJump(edge(b1, vec![v])));
+
+    vec![two, unwind, call, perform]
+}
+
+/// `tail_jump` edge argument type checking and borrow flow across `tail_jump`.
+fn tail_jump_edge_and_local_escape() -> Program<core::Function> {
+    let span = at(0, 4);
+    let mut bad_edge = core::Function::new(signature("bad_tail_edge", &[("c", Bool)], Int));
+    let b0 = bad_edge.block(span, [(span, Bool)]);
+    let b1 = bad_edge.block(span, [(span, Int)]);
+    let zero = bad_edge.emit(b0, span, Int, Op::Literal(Literal::Int(0)));
+    bad_edge.finish(b0, span, Exit::Jump(edge(b1, vec![zero])));
+    bad_edge.finish(
+        b1,
+        span,
+        Exit::TailJump(edge(b1, vec![bad_edge.param(b0, 0)])),
+    );
+
+    let slice = IrTy::Slice(Box::new(Int));
+    let mut sig = signature(
+        "tail_escape",
+        &[("c", Bool), ("xs", slice.clone()), ("ys", slice.clone())],
+        slice.clone(),
+    );
+    sig.params[1].local = true;
+    let mut escape = core::Function::new(sig);
+    let b0 = escape.block(
+        span,
+        [(span, Bool), (span, slice.clone()), (span, slice.clone())],
+    );
+    let b1 = escape.block(span, [(span, slice.clone())]);
+    let b2 = escape.block(span, []);
+    let b3 = escape.block(span, []);
+    let (c, xs, ys) = (
+        escape.param(b0, 0),
+        escape.param(b0, 1),
+        escape.param(b0, 2),
+    );
+    escape.finish(b0, span, Exit::Jump(edge(b1, vec![ys])));
+    let cur = escape.param(b1, 0);
+    escape.finish(
+        b1,
+        span,
+        Exit::Branch {
+            condition: c,
+            then_: edge(b2, vec![]),
+            else_: edge(b3, vec![]),
+        },
+    );
+    escape.finish(b2, span, Exit::Return(cur));
+    escape.finish(b3, span, Exit::TailJump(edge(b1, vec![xs])));
+
+    program(vec![bad_edge, escape])
+}
+
 pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     let mut out = Vec::new();
     let mut add = |name, p| out.push((name, p));
@@ -1231,6 +1358,7 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     add("sequences_lowered_from_source", lowered_sequences());
     add("lowered_operators_and_guarded_match", lowered(OPERATORS));
     add("lowered_cleanup_loops_try_and_contracts", lowered(CLEANUP));
+    add("optimized_tail_jump", optimized_tail_jump());
     let mut p = program(vec![choose()]);
     p.source_file_count = 0;
     p.functions[1].blocks[1].instructions[0].result.span.file = 40;
@@ -1583,6 +1711,11 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     add(
         "local_views_escape_through_aggregates",
         escaping_aggregates(),
+    );
+    add("invalid_tail_loops", program(invalid_tail_loops()));
+    add(
+        "tail_jump_edge_and_local_escape",
+        tail_jump_edge_and_local_escape(),
     );
     out
 }

@@ -1,0 +1,15 @@
+fn append(a: Array[Int]) -> Array[Int] { a.push(9) }
+fn first(local s: Slice[Int]) -> Int { s[0] }
+fn main() effects { Console } {
+  let a = [1, 2]
+  let b = a
+  let c = append(a)
+  println(b)
+  println(c)
+  let d = [3, 4]
+  let v = d.view(0, 2)
+  let e = d.push(9)
+  println(first(v))
+  println(v)
+  println(e)
+}

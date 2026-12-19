@@ -111,6 +111,7 @@ fn hosted(p: &Program<c::Function>, effects: &crate::ir::Effects) -> bool {
 }
 
 struct CoreFn {
+    direct_lambda: bool,
     item_target: Option<usize>,
     /// The name a backtrace shows, as the evaluator shows it.
     name: String,
@@ -135,6 +136,7 @@ struct CoreFn {
 }
 
 enum Action {
+    TailEnter,
     Direct(usize),
     /// The register holding the receiver's table index, and the slot.
     Dyn {
@@ -173,6 +175,7 @@ pub(super) enum SeqInst {
     Length(u32, u32),
     ByteLength(u32, u32),
     /// `d` = element word `i` of `s`.
+    IndexProven(Slot, u32, u32, Span),
     Index(Slot, u32, u32, Span),
     /// `d` = `s.view(w[lo], w[hi])`.
     View(u32, u32, u32, u32, Span),
@@ -210,6 +213,16 @@ pub(super) fn seq(
                 Value::StrView(view) => view.as_str().len(),
                 _ => unreachable!("typed string"),
             } as u64;
+        }
+        SeqInst::IndexProven(d, s, i, span) => {
+            // Skip Shiki offset validation only. Storage indexing stays safe.
+            let k = w[*i as usize] as usize;
+            let item = match &v[*s as usize] {
+                Value::Array(xs, _) => xs.item(k),
+                Value::Slice(xs, _) => xs.item(k),
+                other => other.at(k as i64, *span)?,
+            };
+            put(w, a, v, *d, item);
         }
         SeqInst::Index(d, s, i, span) => {
             let item = v[*s as usize].at(w[*i as usize] as i64, *span)?;
@@ -346,7 +359,7 @@ fn word_value(ty: &IrTy, w: u64) -> Value {
 impl CoreVm {
     /// Compile every function or reject the program. Pure: no output, no
     /// global state, nothing executed.
-    pub(crate) fn compile(verified: &Verified<'_>) -> Result<Self, Unsupported> {
+    pub(crate) fn compile(verified: &Verified<'_>, bce: bool) -> Result<Self, Unsupported> {
         let p = verified.program();
         let mut vtables = Vec::new();
         let mut tables = Tables::default();
@@ -354,7 +367,7 @@ impl CoreVm {
         let functions = p
             .functions
             .iter()
-            .map(|f| compile_fn(p, f, &mut vtables, &mut tables, &mut layouts))
+            .map(|f| compile_fn(p, f, bce, &mut vtables, &mut tables, &mut layouts))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             functions,
@@ -427,6 +440,9 @@ impl CoreVm {
         let mut pool: Vec<(Vec<u64>, Vec<Value>)> = Vec::new();
         let (mut cur, mut pc, mut entered) = (entry.0, 0usize, Span::default());
         let mut call_polls = 0u8;
+        // A converted leaf has one recursive site and no nested calls.
+        // Keep its logical frames in constant space until a fault needs them.
+        let tail = std::cell::Cell::new((0usize, Span::default()));
         // The trap in flight: the first one raised wins (ADR 0269).
         let mut pending: Option<Diagnostic> = None;
         // As `Vm::attach_backtrace`: the innermost frame at the fault, each
@@ -442,6 +458,7 @@ impl CoreVm {
             let mut loc = d.span;
             let frames = inner
                 .into_iter()
+                .chain(std::iter::repeat_n((cur, tail.get().1), tail.get().0))
                 .chain(std::iter::once((cur, entered)))
                 .chain(stack.iter().rev().map(|s| (s.func, s.entered)));
             for (func, via) in frames {
@@ -527,6 +544,7 @@ impl CoreVm {
                     if let (Some(dst), Some(w)) = (caller.ret_pair, companion) {
                         words[dst] = w;
                     }
+                    tail.set((0, Span::default()));
                     (cur, pc, entered) = (caller.func, caller.pc, caller.entered);
                     continue;
                 }
@@ -560,6 +578,8 @@ impl CoreVm {
                                 })
                                 .collect();
                             words[site.ret] = (base + envs.len()) as u64;
+                            #[cfg(test)]
+                            ENV_ALLOCATIONS.with(|n| n.set(n.get() + 1));
                             envs.push((id, fields));
                             pc = resume;
                             continue 'run;
@@ -572,6 +592,7 @@ impl CoreVm {
                             pc = resume;
                             continue 'run;
                         }
+                        Action::TailEnter => (cur, None),
                         Action::Direct(id) => (id, None),
                         Action::Dyn { table, slot } => {
                             (self.vtables[words[table] as usize][slot], None)
@@ -596,15 +617,20 @@ impl CoreVm {
                     }
                     // As `Vm::invoke_body`: entering a frame while
                     // CALL_DEPTH_LIMIT frames are active traps at the callee.
-                    if stack.len() + 1 >= crate::CALL_DEPTH_LIMIT {
+                    if stack.len() + tail.get().0 + 1 >= crate::CALL_DEPTH_LIMIT {
                         // Vm::apply checks depth at the call before pushing a closure.
-                        if env.is_some() {
+                        if env.is_some() || callee.direct_lambda {
                             let d = Diagnostic::new("SHK-R005", span, "call depth limit exceeded");
                             break 'call Some(trace(d, None, cur, entered, &stack));
                         }
                         let d =
                             Diagnostic::new("SHK-R005", callee.span, "call depth limit exceeded");
                         break 'call Some(trace(d, Some((target, span)), cur, entered, &stack));
+                    }
+                    if matches!(site.action, Action::TailEnter) {
+                        tail.set((tail.get().0 + 1, span));
+                        pc = resume;
+                        continue 'run;
                     }
                     let (mut next, mut next_vals) = pool.pop().unwrap_or_default();
                     next.clear();
@@ -662,6 +688,7 @@ impl CoreVm {
                 let callee_words = std::mem::replace(&mut words, caller.words);
                 let callee_vals = std::mem::replace(&mut vals, caller.vals);
                 pool.push((callee_words, callee_vals));
+                tail.set((0, Span::default()));
                 (cur, pc, entered) = (caller.func, caller.pc, caller.entered);
             }
         }
@@ -673,10 +700,16 @@ use crate::ir::seq::last_uses;
 fn compile_fn(
     p: &Program<c::Function>,
     f: &c::Function,
+    bce: bool,
     vtables: &mut Vec<Vec<usize>>,
     tables: &mut Tables,
     layouts: &mut Layouts,
 ) -> Result<CoreFn, Unsupported> {
+    let proven = if bce {
+        crate::ir::opt::bounds::proven_in_bounds(f)
+    } else {
+        Default::default()
+    };
     let sig = &f.signature;
     let span = sig.item.span;
     if !hosted(p, &sig.effects) {
@@ -686,6 +719,7 @@ fn compile_fn(
     if f.blocks.is_empty() {
         // Verified: a bodiless function is a trait method declaration.
         return Ok(CoreFn {
+            direct_lambda: false,
             item_target: None,
             name: crate::types::display_name(&sig.item.name),
             span,
@@ -792,7 +826,11 @@ fn compile_fn(
                 c::Op::Length(s) => seq(SeqInst::Length(d as u32, r(*s)), &mut out)?,
                 c::Op::ByteLength(s) => seq(SeqInst::ByteLength(d as u32, r(*s)), &mut out)?,
                 c::Op::Index(s, k) => seq(
-                    SeqInst::Index(slot(&i.result.ty, i.result.id), r(*s), r(*k), at),
+                    (if proven.contains(&i.result.id) {
+                        SeqInst::IndexProven
+                    } else {
+                        SeqInst::Index
+                    })(slot(&i.result.ty, i.result.id), r(*s), r(*k), at),
                     &mut out,
                 )?,
                 c::Op::View { source, start, end } => seq(
@@ -968,7 +1006,12 @@ fn compile_fn(
             .ok_or(unsupported(b.span, "open block"))?;
         match &t.kind {
             Exit::Return(v) => out.code.push(Op::Return(v.0)),
-            Exit::Jump(e) => out.edge(f, &pair, e, &[], t.span),
+            Exit::Jump(e) | Exit::TailJump(e) => {
+                if matches!(t.kind, Exit::TailJump(_)) {
+                    out.site(Action::TailEnter, vec![], 0, false, None, t.span)?;
+                }
+                out.edge(f, &pair, e, &[], t.span)
+            }
             Exit::Branch {
                 condition,
                 then_,
@@ -1060,6 +1103,7 @@ fn compile_fn(
     let inputs = entry.params.iter().flat_map(|d| regs(d.id)).collect();
     pair.resize(out.scratch, None);
     Ok(CoreFn {
+        direct_lambda: f.direct_lambda,
         item_target: f.item_target().map(|id| id.0),
         name: crate::types::display_name(&sig.item.name),
         span,
@@ -1314,7 +1358,30 @@ impl FnBuilder {
 }
 
 #[cfg(test)]
+thread_local! {static ENV_ALLOCATIONS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn local_environment_allocations() {
+        use crate::ir::{
+            opt::{OptConfig, OptPass},
+            prepare_main_with_config,
+        };
+        let ast = shiki_syntax::parse(include_str!("../../../tests/escape/loop.shiki")).unwrap();
+        let checked = crate::check(&ast).unwrap();
+        for enabled in [false, true] {
+            let main = prepare_main_with_config(
+                &checked,
+                &OptConfig::all().set(OptPass::EscapeAnalysis, enabled),
+            )
+            .unwrap();
+            ENV_ALLOCATIONS.set(0);
+            main.run().unwrap();
+            assert_eq!(ENV_ALLOCATIONS.get(), usize::from(!enabled));
+        }
+    }
+
     use super::*;
 
     /// Whether each `Update` and `Push` of the function named `name` takes

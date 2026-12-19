@@ -518,6 +518,84 @@ impl<'a> Builder<'a> {
         self.emit(span, ty, op)
     }
 
+    // Header parameters hold the next offset and the collected prefix.
+    // A rejected element carries the unchanged prefix around the back edge.
+    fn collect_stage(
+        &mut self,
+        e: &'a Expr,
+        input: &Expr,
+        source: ValueId,
+        callback: ValueId,
+        filter: bool,
+    ) -> Result<Option<ValueId>> {
+        let s = e.span;
+        let ty = self.ty(&e.ty);
+        let (IrTy::Array(item) | IrTy::Slice(item)) = self.ty(&input.ty) else {
+            return Err(unsupported(s, "iterator source"));
+        };
+        let IrTy::Array(output) = &ty else {
+            return Err(unsupported(s, "collect result"));
+        };
+        let len = self.emit(s, IrTy::Int, Op::Length(source))?.unwrap();
+        let zero = self
+            .emit(s, IrTy::Int, Op::Literal(Literal::Int(0)))?
+            .unwrap();
+        let empty = self.emit(s, ty.clone(), Op::Array(vec![]))?.unwrap();
+        let header = self.out.block(s, [(s, IrTy::Int), (s, ty.clone())]);
+        let body = self.out.block(s, []);
+        let done = self.out.block(s, []);
+        self.finish(s, Exit::Jump(edge(header, vec![zero, empty])));
+        self.current = Some(header);
+        let i = self.out.param(header, 0);
+        let acc = self.out.param(header, 1);
+        let condition = self
+            .emit(s, IrTy::Bool, Op::Compare(core::Compare::Lt, i, len))?
+            .unwrap();
+        self.finish(
+            s,
+            Exit::Branch {
+                condition,
+                then_: edge(body, vec![]),
+                else_: edge(done, vec![]),
+            },
+        );
+        self.current = Some(body);
+        let x = self.emit(s, *item, Op::Index(source, i))?.unwrap();
+        let y = self
+            .emit(
+                s,
+                if filter { IrTy::Bool } else { *output.clone() },
+                Op::Call {
+                    target: Callee::Closure(callback),
+                    args: vec![x],
+                    effects: Effects::default(),
+                },
+            )?
+            .unwrap();
+        let one = self
+            .emit(s, IrTy::Int, Op::Literal(Literal::Int(1)))?
+            .unwrap();
+        let next = self.emit(s, IrTy::Int, Op::CheckedAdd(i, one))?.unwrap();
+        if filter {
+            let push = self.out.block(s, []);
+            self.finish(
+                s,
+                Exit::Branch {
+                    condition: y,
+                    then_: edge(push, vec![]),
+                    else_: edge(header, vec![next, acc]),
+                },
+            );
+            self.current = Some(push);
+        }
+        let updated = self
+            .emit(s, ty, Op::Push(acc, if filter { x } else { y }))?
+            .unwrap();
+        self.finish(s, Exit::Jump(edge(header, vec![next, updated])));
+        self.current = Some(done);
+        Ok(Some(acc))
+    }
+
     /// A sequence operation (ADR 0268). An instruction that can trap takes
     /// the span of the part that fails: the index of `xs[i]` and of an
     /// element assignment, the call of `view`.
@@ -532,6 +610,9 @@ impl<'a> Builder<'a> {
         }
         let ty = self.ty(&e.ty);
         let (span, op) = match (op, v.as_slice()) {
+            (S::CollectMap | S::CollectFilter, [x, f]) => {
+                return self.collect_stage(e, &parts[0], *x, *f, op == S::CollectFilter);
+            }
             (S::Length, [x]) => (e.span, Op::Length(*x)),
             (S::ByteLength, [x]) => (e.span, Op::ByteLength(*x)),
             (S::Index, [x, i]) => (parts[1].span, Op::Index(*x, *i)),

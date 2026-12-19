@@ -2404,6 +2404,22 @@ fn execute(
                     "--release, --explain or policy",
                 ));
             }
+            // A misspelled optimizer setting is the user's error, never a
+            // reason to fall back to Core Rust (ADR 0276, ADR 0285).
+            if let Some(why) = [
+                shiki_interpreter::ir::opt::OptConfig::from_env()
+                    .err()
+                    .map(|e| e.to_string()),
+                shiki_interpreter::native_abi::NativeOptConfig::from_env()
+                    .err()
+                    .map(|e| e.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            {
+                return Err(Diagnostic::new("SHK-B001", Span::default(), why));
+            }
             // Cranelift first (ADR 0275, ADR 0277); a program it cannot
             // compile goes on to the Core IR to Rust path below (ADR 0270),
             // except an object-only output, which only Cranelift writes.
@@ -2751,6 +2767,13 @@ fn dump_core_ir(
         );
         return Ok(report_with_sources(sources, d, json));
     }
+    let opt_config = match ir::opt::OptConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let d = Diagnostic::new("SHK-B001", Span::default(), e.to_string());
+            return Ok(report_with_sources(sources, d, json));
+        }
+    };
     let refuse = |span: Span, why: String| {
         let d = Diagnostic::new(
             "SHK-B001",
@@ -2759,14 +2782,24 @@ fn dump_core_ir(
         );
         Ok(report_with_sources(sources, located(d), json))
     };
-    let core = match ir::lower_checked_to_core(checked) {
+    let lowered = match ir::lower_checked_to_core(checked) {
         Ok(core) => core,
         Err(u) => return refuse(u.span, format!("unsupported {}", u.feature)),
     };
-    if let Err(violations) = ir::verify(&core) {
-        let v = &violations[0];
-        return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
-    }
+    let verified = match ir::verify(&lowered) {
+        Ok(v) => v,
+        Err(violations) => {
+            let v = &violations[0];
+            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+        }
+    };
+    let (core, _) = match ir::opt::optimize(&verified, &opt_config) {
+        Ok(out) => out,
+        Err(violations) => {
+            let v = &violations[0];
+            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+        }
+    };
     let text = ir::dump_core(&core);
     match output {
         Some(path) => fs::write(path, text)

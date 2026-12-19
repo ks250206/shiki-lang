@@ -11,6 +11,7 @@ mod dump;
 pub mod hir;
 mod lower;
 mod mono;
+pub mod opt;
 mod pattern;
 mod run;
 pub mod seq;
@@ -23,7 +24,9 @@ pub use lower::{
 pub use mono::{
     MAX_INSTANCES, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, lower_reachable, monomorphize, roots,
 };
-pub use run::{CoreMain, Executable, compile, prepare_main};
+pub use run::{
+    CoreMain, Executable, compile, compile_with_config, prepare_main, prepare_main_with_config,
+};
 pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
 
 /// Pure lowering or eligibility failure, before execution has begun.

@@ -384,7 +384,9 @@ fn indirect_self_application_pins_c_even_at_last_use() {
             p.functions[0].values.insert(c, Repr::Closure);
             p.functions[0].blocks[0].steps[0].kind = Kind::Closure;
         }
+        elide_rc(&mut p);
         verify_plan(&p).unwrap();
+        verify_paths(&p, FnId(0), 32).unwrap();
         let step = &mut p.functions[0].blocks[0].steps[0];
         assert_eq!(step.args, [Action::Borrow(c), Action::Retain(c)]);
         assert_eq!(step.failure, [Action::Release(c)]);
@@ -484,4 +486,28 @@ fn chained_diamonds_verify_without_enumerating_paths() {
     }
     f.finish(head, S, Exit::Return(f.param(B, 0)));
     planned(vec![f]);
+}
+
+#[test]
+fn repeated_edge_source_cannot_use_a_source_wide_move_mask() {
+    let mut f = function(vec![(heap(), false)], heap());
+    let x = f.param(B, 0);
+    let join = f.block(S, [(S, heap()), (S, heap())]);
+    f.finish(
+        B,
+        S,
+        Exit::Jump(Edge {
+            target: join,
+            args: vec![x, x],
+        }),
+    );
+    f.finish(join, S, Exit::Return(f.param(join, 1)));
+    let mut p = planned(vec![f]);
+    verify_paths(&p, FnId(0), 32).unwrap();
+    let edge = &mut p.functions[0].blocks[0].exits[0];
+    assert_eq!(edge.args, [Action::Retain(x), Action::Retain(x)]);
+    assert_eq!(edge.cleanup, [Action::Release(x)]);
+    edge.args[1] = Action::Move(x);
+    edge.cleanup.clear();
+    assert_eq!(verify_plan(&p), Err("repeated edge move"));
 }

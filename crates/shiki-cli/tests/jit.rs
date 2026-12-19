@@ -27,6 +27,8 @@ fn shiki(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_JIT_TIMINGS")
         .env_remove("SHIKI_JIT_ITERATIONS")
+        .env_remove("SHIKI_NATIVE_OPT_DISABLE")
+        .env_remove("SHIKI_NATIVE_OPT_ENABLE")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK");
     for (key, value) in env {
         command.env(key, value);

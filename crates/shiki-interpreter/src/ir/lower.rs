@@ -1136,6 +1136,36 @@ impl<'a> Builder<'a, '_> {
         args: &[ast::Expr],
         scope: ScopeId,
     ) -> Result<H> {
+        // Match the terminal before lowering its receiver: Iterator itself
+        // is lazy and has no Core representation. Never insert a collect.
+        // Guard on the checked source type before lowering `source` (which
+        // may lift closures) so user-defined iter/map/filter/collect methods
+        // fall through to ordinary inherent or trait dispatch.
+        if name.text == "collect"
+            && args.is_empty()
+            && let ast::ExprKind::Method(iter, stage, callbacks) = &receiver.kind
+            && let [callback] = callbacks.as_slice()
+            && let ast::ExprKind::Method(source, method, empty) = &iter.kind
+            && method.text == "iter"
+            && empty.is_empty()
+            && matches!(stage.text.as_str(), "map" | "filter")
+            && matches!(
+                self.checked.type_at(source.span),
+                Some(Ty::Array(_) | Ty::Slice(_))
+            )
+            && matches!(self.checked.type_at(receiver.span), Some(Ty::Iterator(_)))
+        {
+            let input = self.expr(source, scope)?;
+            if !matches!(input.ty, IrTy::Array(_) | IrTy::Slice(_)) {
+                return Err(unsupported(span, "iterator source"));
+            }
+            let op = if stage.text == "map" {
+                seq::SeqOp::CollectMap
+            } else {
+                seq::SeqOp::CollectFilter
+            };
+            return Ok(H::Seq(op, vec![input, self.expr(callback, scope)?]));
+        }
         let recv = self.expr(receiver, scope)?;
         // Arrays, strings and views have built-in methods (ADR 0268).
         if let Some(op) = seq::method(&recv.ty, &name.text, args.len()) {

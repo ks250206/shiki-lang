@@ -13,8 +13,13 @@ const VALUES: &str = include_str!("../../../shiki-interpreter/src/native_codegen
 fn table(sources: &[(String, String)], frames: &[Frame], sites: &[Span]) -> Result<Vec<u8>, Error> {
     let size_error = || Error::Plan("native source table exceeds 4 GiB");
     let word = |n: usize| u32::try_from(n).map_err(|_| size_error());
-    let mut words = vec![ABI_VERSION, word(frames.len())?, word(sites.len())?];
-    let base = word((3 + 11 * (frames.len() + sites.len())) * 4)?;
+    let mut words = vec![
+        ABI_VERSION,
+        native_codegen::SLOT_VERSION,
+        word(frames.len())?,
+        word(sites.len())?,
+    ];
+    let base = word((4 + 11 * (frames.len() + sites.len())) * 4)?;
     let mut strings = Vec::new();
     let mut string = |s: &str| {
         let offset = word(strings.len())?
@@ -75,7 +80,8 @@ fn driver(command: &mut Command) -> Fallible<()> {
 
 fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
     let source = format!(
-        "#define ABI_VERSION {ABI_VERSION}\n#define DEPTH {}\n#define LIMIT {}\n{RUNTIME}",
+        "#define ABI_VERSION {ABI_VERSION}\n#define SLOT_VERSION {}\n#define DEPTH {}\n#define LIMIT {}\n{RUNTIME}",
+        native_codegen::SLOT_VERSION,
         shiki_interpreter::CALL_DEPTH_LIMIT,
         shiki_syntax::MAX_BACKTRACE_FRAMES
     );

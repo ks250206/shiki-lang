@@ -1,0 +1,9 @@
+fn wrap(prev: fn() -> Int) -> fn() -> Int { fn() { prev() } }
+fn main() {
+  let mut f = fn() -> Int { 0 }
+  let mut i = 0
+  while i < 100001 {
+    f = wrap(f)
+    i = i + 1
+  }
+}

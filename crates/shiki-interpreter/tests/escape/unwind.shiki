@@ -1,0 +1,8 @@
+fn main() effects { Console } {
+  let mut a = 1
+  let f = fn(x: Int) { x + a }
+  a = 2
+  defer { println(f(9)) }
+  errdefer { println(f(4)) }
+  let v = 1 / (f(0) - 1)
+}

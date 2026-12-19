@@ -1,0 +1,9 @@
+fn main() effects { Console } {
+  let a = ["a"]
+  let b = ["b"]
+  defer { println(b) }
+  errdefer { println(b[0]) }
+  let c = a.push("c")
+  println(c[99])
+  println(b)
+}

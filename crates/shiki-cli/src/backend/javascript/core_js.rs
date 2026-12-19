@@ -177,6 +177,13 @@ impl Emitter<'_> {
                 ),
                 Exit::Unreachable => m.line(s, "throw Error('unreachable');"),
                 Exit::Resume => m.line(s, "throw pending;"),
+                // Core JS takes unoptimized Core, which has no tail edge (ADR 0281).
+                Exit::TailJump(_) => {
+                    return Err(Unsupported {
+                        span: s,
+                        feature: "tail jump",
+                    });
+                }
             }
         }
         m.line(s, "} } catch (e) {");

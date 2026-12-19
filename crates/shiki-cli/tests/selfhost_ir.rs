@@ -44,6 +44,7 @@ fn kind(k: &ViolationKind) -> String {
     match k {
         EntrySignatureMismatch => "EntrySignatureMismatch".into(),
         EdgeToEntry => "EdgeToEntry".into(),
+        InvalidTailLoop => "InvalidTailLoop".into(),
         MissingTerminator => "MissingTerminator".into(),
         UndefinedValue => "UndefinedValue".into(),
         MissingEntry => "MissingEntry".into(),
@@ -189,6 +190,7 @@ fn shiki_with_stdin(args: &[&str], dir: &Path, stdin: Option<&str>) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
         .args(args)
         .current_dir(dir)
+        .env_remove("SHIKI_OPT_DISABLE")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -251,6 +253,7 @@ fn corpus_covers_every_rejection() {
     for kind in [
         "EntrySignatureMismatch",
         "EdgeToEntry",
+        "InvalidTailLoop",
         "MissingTerminator",
         "UndefinedValue",
         "MissingEntry",
@@ -411,4 +414,37 @@ fn repository_driver_and_unit_tests() {
         Some("shiki-core v1 sources 1\nfn f0 m0 \"f\" @0:0..1 -> Int\n"),
     );
     assert!(actual.starts_with("! line 2: "), "{actual}");
+}
+
+/// End-to-end round-trip: `shiki build --target core-ir` on a tail-recursive
+/// countdown (`sum(400, 0)`) emits `tail_jump`, which `compiler/main.shiki
+/// --stdin -- core` parses, reprints identically, and verifies `ok`.
+#[test]
+fn core_ir_build_tail_jump_round_trips_through_selfhost() {
+    let root = root();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sum.shiki");
+    std::fs::write(
+        &src,
+        "fn sum(n: Int, acc: Int) -> Int {\n  \
+         if n <= 0 { acc } else { sum(n - 1, acc + n) }\n\
+         }\n\
+         fn main() effects { Console } {\n  \
+         println(sum(400, 0))\n\
+         }\n",
+    )
+    .unwrap();
+    let dump = shiki_with_stdin(
+        &["build", src.to_str().unwrap(), "--target", "core-ir"],
+        dir.path(),
+        None,
+    );
+    assert!(dump.contains("\n    tail_jump b1("), "{dump}");
+    assert!(!dump.contains("tail-jump"), "{dump}");
+    let actual = shiki_with_stdin(
+        &["run", "compiler/main.shiki", "--stdin", "--", "core"],
+        &root,
+        Some(&dump),
+    );
+    assert_eq!(actual, describe(&dump, &["ok".into()]));
 }

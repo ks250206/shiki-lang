@@ -1,0 +1,18 @@
+enum Arm { A, B, C }
+fn choose(flag: Bool, arm: Arm) -> Array[Int] {
+  let x = [1]
+  let y = [2]
+  let z = [3]
+  let a = if flag { x.push(4) } else { y.push(5) }
+  match arm {
+    Arm.A => z.push(6),
+    Arm.B => a,
+    Arm.C => [7],
+  }
+}
+fn main() effects { Console } {
+  println(choose(true, Arm.A))
+  println(choose(false, Arm.B))
+  println(choose(true, Arm.B))
+  println(choose(false, Arm.C))
+}

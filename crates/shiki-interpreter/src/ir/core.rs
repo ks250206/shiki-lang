@@ -11,6 +11,8 @@ pub enum LiftedKind {
 #[derive(Debug)]
 pub struct Function {
     pub signature: Signature,
+    /// Direct call retaining lambda depth diagnostics (ADR 0284).
+    pub(crate) direct_lambda: bool,
     pub lifted: Option<core::LiftedKind>,
     /// `Some((trait, slot))` marks the bodiless declaration of that trait's
     /// `slot`-th method: the only function without blocks, the only target
@@ -87,6 +89,8 @@ pub struct Terminator {
 pub enum Exit {
     Return(ValueId),
     Jump(Edge),
+    /// Logical self-call at the terminator span, reusing the physical frame (ADR 0281).
+    TailJump(Edge),
     Branch {
         condition: ValueId,
         then_: Edge,
@@ -331,6 +335,7 @@ impl Function {
             instance: None,
             declaration: None,
             next_value: 0,
+            direct_lambda: false,
             lifted: None,
             captures: vec![],
         }

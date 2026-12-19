@@ -33,6 +33,7 @@ fn shiki(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
         }))
         .env("SHIKI_PIPELINE_TRACE", &trace)
         .env_remove("SHIKI_PIPELINE")
+        .env_remove("SHIKI_OPT_DISABLE")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK");
     for (key, value) in env {
         command.env(key, value);
@@ -420,5 +421,53 @@ fn trait_object_overflow_traps_identically_on_core() {
         "  instance h0 [Int]\n",
     ] {
         assert!(dump.stdout.contains(needle), "{needle}: {}", dump.stdout);
+    }
+}
+
+#[test]
+fn shiki_opt_disable_controls_core_run_and_core_ir_dump() {
+    let dir = tempdir().unwrap();
+    let src = "fn main() effects { Console } {\n  let dead = [1, 2].push(3)\n  let ans = if false { Int.MAX + 1 } else { 20 + 22 }\n  println(ans)\n}\n";
+    fs::write(dir.path().join("main.shiki"), src).unwrap();
+
+    let opt_dump = shiki(dir.path(), &["build", "@", "--target", "core-ir"], &[]);
+    assert_eq!(opt_dump.status, 0, "{}", opt_dump.stderr);
+    assert!(
+        opt_dump.stdout.contains("const 42 [total]"),
+        "{}",
+        opt_dump.stdout
+    );
+    assert!(!opt_dump.stdout.contains("push "), "{}", opt_dump.stdout);
+
+    let unopt_dump = shiki(
+        dir.path(),
+        &["build", "@", "--target", "core-ir"],
+        &[("SHIKI_OPT_DISABLE", "all")],
+    );
+    assert_eq!(unopt_dump.status, 0, "{}", unopt_dump.stderr);
+    assert!(unopt_dump.stdout.contains("push "), "{}", unopt_dump.stdout);
+    assert!(opt_dump.stdout.len() < unopt_dump.stdout.len());
+
+    for env in [&[][..], &[("SHIKI_OPT_DISABLE", "all")][..]] {
+        let run = shiki(dir.path(), &["run", "@", "--pipeline", "core"], env);
+        assert_eq!(
+            (run.status, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "42\n", "")
+        );
+        assert_eq!(route(&run), ("core", "core", None));
+    }
+
+    for args in [
+        &["run", "@", "--pipeline", "core", "--format=json"][..],
+        &["build", "@", "--target", "core-ir", "--format=json"][..],
+    ] {
+        let bad = shiki(dir.path(), args, &[("SHIKI_OPT_DISABLE", "unknown-pass")]);
+        assert_eq!(bad.status, 1, "{args:?}: {}", bad.stderr);
+        let d: Value = serde_json::from_str(&bad.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{d}");
+        assert!(
+            d["message"].as_str().unwrap().contains("unknown-pass"),
+            "{d}"
+        );
     }
 }

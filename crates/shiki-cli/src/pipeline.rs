@@ -157,6 +157,12 @@ pub fn interpreter(
     checked: &shiki_interpreter::Checked<'_>,
     policy: bool,
 ) -> Result<Option<shiki_interpreter::ir::CoreMain>, Diagnostic> {
+    let requested = requested();
+    if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
+        return Ok(None);
+    }
+    let opt_config = shiki_interpreter::ir::opt::OptConfig::from_env()
+        .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
     prepare(command, "interpreter", || {
         // A policy grants effects; Core does not enforce one (it performs only
         // Console), so leave a policy's validation and use to the evaluator.
@@ -166,7 +172,7 @@ pub fn interpreter(
                 feature: "policy",
             })
         } else {
-            shiki_interpreter::ir::prepare_main(checked)
+            shiki_interpreter::ir::prepare_main_with_config(checked, &opt_config)
         }
     })
 }

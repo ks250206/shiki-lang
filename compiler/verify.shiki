@@ -30,6 +30,8 @@ pub enum Declaration {
 pub enum ViolationKind {
   EntrySignatureMismatch,
   EdgeToEntry,
+  // A logical tail loop needs one site, no nested calls or effects and no unwind.
+  InvalidTailLoop,
   MissingTerminator,
   UndefinedValue,
   MissingEntry,
@@ -370,6 +372,9 @@ fn check_function(p: ir.Program, id: Int, f: ir.Function, borrows: Array[Bool]) 
       }
     },
   }
+  if invalid_tail_loop(f.blocks) {
+    out = out.concat(located(c, None, None, sig.item.span, report(None, ViolationKind.InvalidTailLoop)))
+  }
   let (defs, registered) = register_definitions(c)
   c.defs = defs
   c.idom = split_dominators(f.blocks)
@@ -430,6 +435,43 @@ fn declaration_target(c: Check, value: Option[Int], f: Int) -> Array[Report] {
   } else {
     []
   }
+}
+
+fn is_tail_jump(t: Option[ir.Terminator]) -> Bool {
+  match t {
+    Some(term) => match term.kind {
+      ir.Exit.TailJump(_) => true,
+      _ => false,
+    },
+    None => false,
+  }
+}
+
+fn is_call_or_perform(op: ir.Op) -> Bool {
+  match op {
+    ir.Op.Call(_, _, _) => true,
+    ir.Op.Perform(_, _) => true,
+    _ => false,
+  }
+}
+
+fn invalid_tail_loop(blocks: Array[ir.Block]) -> Bool {
+  let mut tails = 0
+  let mut forbidden = false
+  for b in blocks {
+    if is_tail_jump(b.terminator) {
+      tails += 1
+    }
+    if b.unwind.is_some() {
+      forbidden = true
+    }
+    for inst in b.instructions {
+      if is_call_or_perform(inst.op) {
+        forbidden = true
+      }
+    }
+  }
+  tails > 1 || (tails == 1 && forbidden)
 }
 
 fn register_definitions(c: Check) -> (Map[Int, (Site, ir.Ty)], Array[Violation]) {
@@ -1229,6 +1271,7 @@ fn check_exit(c: Check, b: Int, position: Int, e: ir.Exit) -> Array[Report] {
     },
     ir.Exit.Resume => if c.normal[b] || !c.unwinding[b] { report(None, ViolationKind.ResumeOutsideHandler) } else { [] },
     ir.Exit.Jump(target) => check_edge(c, b, position, target, []),
+    ir.Exit.TailJump(target) => check_edge(c, b, position, target, []),
     ir.Exit.Branch(condition, yes, no) => expect(c, b, position, condition, ir.Ty.Bool).concat(check_edge(c, b, position, yes, [])).concat(check_edge(c, b, position, no, [])),
     ir.Exit.Switch(value, cases, default) => check_switch(c, b, position, value, cases, default),
     _ => [],
@@ -1379,6 +1422,7 @@ fn ordinary(block: ir.Block) -> Array[Int] {
     Some(t) => {
       match t.kind {
         ir.Exit.Jump(e) => [e.target],
+        ir.Exit.TailJump(e) => [e.target],
         ir.Exit.Branch(_, yes, no) => [yes.target, no.target],
         ir.Exit.Switch(_, cases, default) => {
           let mut out: Array[Int] = []
@@ -1892,6 +1936,7 @@ fn edge_flow(c: Check, set: Set[Int], e: ir.Edge, skip: Int, implicit: Option[In
 fn exit_flow(c: Check, set: Set[Int], e: ir.Exit) -> Set[Int] {
   match e {
     ir.Exit.Jump(edge) => edge_flow(c, set, edge, 0, None),
+    ir.Exit.TailJump(edge) => edge_flow(c, set, edge, 0, None),
     ir.Exit.Branch(_, yes, no) => edge_flow(c, edge_flow(c, set, yes, 0, None), no, 0, None),
     ir.Exit.Switch(v, cases, default) => {
       let mut out = set
@@ -2019,6 +2064,7 @@ pub fn kind_text(k: ViolationKind) -> String {
   match k {
     ViolationKind.EntrySignatureMismatch => "EntrySignatureMismatch",
     ViolationKind.EdgeToEntry => "EdgeToEntry",
+    ViolationKind.InvalidTailLoop => "InvalidTailLoop",
     ViolationKind.MissingTerminator => "MissingTerminator",
     ViolationKind.UndefinedValue => "UndefinedValue",
     ViolationKind.MissingEntry => "MissingEntry",

@@ -168,6 +168,14 @@ shiki profile count.shiki --format json > profile.json
 
 測定自体にも処理時間がかかります。修正前後の比較には同じ入力、同じ環境で通常の `run` も複数回実行してください。`profile` は手元の CLI のインタプリタ専用です。`--policy` で許可した外部操作は実際に行われます。
 
+## Core IR の最適化パスを比較する
+
+Core IR の最適化パイプライン（`inline`、`tail-rec`、`iterator-fusion`、`bounds-check-elim`、`const-fold`、`unreachable-blocks`、`escape-analysis`、`dead-value-elim`、[ADR 0276](https://github.com/ks250206/shiki-lang/blob/main/specification/0276-core-ir-pass-manager-const-fold-and-dce.md)、[ADR 0281](https://github.com/ks250206/shiki-lang/blob/main/specification/0281-core-ir-inlining-and-tail-recursion.md)、[ADR 0282](https://github.com/ks250206/shiki-lang/blob/main/specification/0282-core-ir-iterator-fusion-and-bounds-check-elimination.md)、[ADR 0284](https://github.com/ks250206/shiki-lang/blob/main/specification/0284-escape-analysis-and-closure-environment-elision.md)）は、各パスの実行前後に `ir::verify` を通し、変換前後の基本ブロック数、命令数、呼び出し命令数（`call_ops`）、`MayTrap(Resource)` の割り当て命令数、`dump_core` のバイト数、Phase 0 VM でのコンパイル・実行時間（`compile_and_exec_ns`）を集計します。
+
+先頭の `inline` と `tail-rec`（別名 `tco`）は、それぞれルート関数から呼び出す小さな直線状の葉関数を展開し、条件を満たすカウントダウンの末尾再帰で論理的な深さと呼び出し位置を保ったまま VM フレームを再利用します。定数畳み込みはオーバーフローや 0 除算を起こさない演算だけを畳み込み、選ばれない分岐の例外を先取りしません。エスケープ解析は関数外へ漏れないスカラー捕捉クロージャの環境割り当てを省き、捕捉値を直接引数として渡します。不要値削除は未使用の `Total` 命令と構造体・列挙型・配列・文字列連結・ビュー複製・クロージャ・トレイトオブジェクト構築（`MayTrap(Resource)`）だけを除き、後始末ハンドラ（`defer` / `errdefer`）、結果を使わない検査付き演算や添字・更新・関数呼び出し（`MayTrap(Semantic)`）、および効果操作（`Effectful`）の位置と順序を保ちます。`shiki run` や `shiki build --target core-ir`（および Native 開発ビルド）の実行時に環境変数 `SHIKI_OPT_DISABLE` に `inline`、`tail-rec`（または `tco`）、`iterator-fusion`（別名 `fusion`）、`bounds-check-elim`（別名 `bce`）、`const-fold`、`unreachable-blocks`、`escape-analysis`（別名 `escape`）、`dead-value-elim`（または `dce`、`all`）をカンマ区切りで指定すると、個別のパスを無効化して前後の時間・呼び出し命令数・割り当て命令数・生成サイズを比較できます。
+
+Cranelift のネイティブ経路（`shiki run --target jit`、`shiki test --target jit`、`shiki build --target native --pipeline core`）は、Core IR のパスのうち `escape-analysis` だけを実行し、`tail-rec` は使いません（論理的な呼び出しごとに物理フレームを持つため）。Core Rust と Core JS の経路は最適化前の Core IR を使います。ネイティブ経路ではさらに、参照カウントの増減を省く `rc-elision`（[ADR 0287](https://github.com/ks250206/shiki-lang/blob/main/specification/0287-reference-count-operation-elision.md)、`SHIKI_OPT_DISABLE=rc-elision` で無効化）、既定で有効な `Option` / `Result` の表現最適化 `option-repr`、既定で無効な `I64X2` のループ SIMD 化 `simd`（[ADR 0285](https://github.com/ks250206/shiki-lang/blob/main/specification/0285-native-option-result-representation-and-simd-evaluation.md)）が働きます。後の 2 つは `SHIKI_NATIVE_OPT_DISABLE`（例: `SHIKI_NATIVE_OPT_DISABLE=option-repr`）と `SHIKI_NATIVE_OPT_ENABLE`（例: `SHIKI_NATIVE_OPT_ENABLE=simd`）で切り替えます。AOT ではビルド時に指定し、実行時に `SHIKI_NATIVE_COUNTS=1` を指定すると割り当て・解放数と参照カウントの増減数を標準エラーに出力できます。
+
 ## ビルドしたファイルを照合する
 
 ABI は実行時にプログラムと呼び出し側が共有する取り決めです。[ビルド環境](../build/)を用意し、次のコマンドで成果物と記録を別々のファイルに保存します。
