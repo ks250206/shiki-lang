@@ -3347,10 +3347,17 @@ impl<'a> Parser<'a> {
             if self.at("(") {
                 return self.error(format!("@{hook} takes no arguments"));
             }
+        } else if groups.is_empty() && self.eat("bench") {
+            attrs.role = TestRole::Bench;
+            plain = false;
+            if self.at("(") {
+                return self.error("@bench takes no arguments");
+            }
         } else if !self.eat("test") {
             let found = self.text().to_owned();
             const TOP_ATTRS: &[&str] = &[
                 "test",
+                "bench",
                 "before_each",
                 "after_each",
                 "describe",

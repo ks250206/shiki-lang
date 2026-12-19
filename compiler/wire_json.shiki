@@ -1,0 +1,178 @@
+module wire_json
+
+// JSON-RPC and test diagnostics. Preserve number spellings (including IDs)
+// across the wire, and bound recursion independently of the frame limit.
+import core_json
+import lexer
+
+pub enum Value { Null, Raw(String), Text(String), Items(Array[Value]), Object(Array[(String, Value)]) }
+
+impl Value {
+  pub fn get(self: Self, key: String) -> Option[Value] {
+    if let Value.Object(fields) = self {
+      for (name, v) in fields { if name == key {
+        return Some(v)
+      }
+      }
+    }
+    None
+  }
+  pub fn as_array(self: Self) -> Option[Array[Value]] { match self { Value.Items(xs) => Some(xs), _ => None } }
+  pub fn as_object(self: Self) -> Option[Array[(String, Value)]] { match self { Value.Object(xs) => Some(xs), _ => None } }
+  pub fn as_string(self: Self) -> Option[String] { match self { Value.Text(s) => Some(s), _ => None } }
+  pub fn as_int(self: Self) -> Option[Int] { match self { Value.Raw(s) => s.to_int(), _ => None } }
+}
+
+pub fn stringify_json(v: Value) -> String {
+  let mut parts: Array[String] = []
+  match v {
+    Value.Null => "null",
+    Value.Raw(s) => s,
+    Value.Text(s) => core_json.quote(s),
+    Value.Items(xs) => {
+      for x in xs { parts = parts.push(stringify_json(x)) }
+      "[" + parts.join(",") + "]"
+    },
+    Value.Object(xs) => {
+      for (k, x) in xs { parts = parts.push(core_json.quote(k) + ":" + stringify_json(x)) }
+      "{" + parts.join(",") + "}"
+    },
+  }
+}
+
+fn space(a: Array[Char], start: Int) -> Int {
+  let mut i = start
+  while i < a.len() && [' ', '\r', '\n', '\t'].contains(a[i]) { i += 1 }
+  i
+}
+
+fn hex(a: Array[Char], start: Int) -> Option[Int] {
+  let mut n = 0
+  for i in start..<start + 4 {
+    let c = a.get(i)?.to_int()
+    n = n * 16 + if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else {
+      return None
+    }
+  }
+  Some(n)
+}
+
+fn quoted(a: Array[Char], start: Int) -> Option[(String, Int)] {
+  if a.get(start)? != '"' {
+    return None
+  }
+  let mut i = start + 1
+  let mut s = ""
+  while i < a.len() {
+    let c = a[i]
+    i += 1
+    if c == '"' {
+      return Some((s, i))
+    }
+    if c.to_int() < 32 {
+      return None
+    }
+    if c != '\\' { s += c.to_string();
+      continue
+    }
+    let e = a.get(i)?
+    i += 1
+    if e == 'u' {
+      let mut n = hex(a, i)?
+      i += 4
+      if n >= 55296 && n < 56320 {
+        if a.get(i)? != '\\' || a.get(i + 1)? != 'u' {
+          return None
+        }
+        let low = hex(a, i + 2)?
+        if low < 56320 || low > 57343 {
+          return None
+        }
+        n = 65536 + (n - 55296) * 1024 + low - 56320
+        i += 6
+      }
+      s += Char.from_int(n)?.to_string()
+    } else {
+      s += match e {
+        '"' | '\\' | '/' => e.to_string(),
+        'b' => Char.from_int(8)?.to_string(),
+        'f' => Char.from_int(12)?.to_string(),
+        'n' => "\n", 'r' => "\r", 't' => "\t",
+        _ => return None,
+      }
+    }
+  }
+  None
+}
+
+fn digits(a: Array[Char], start: Int) -> Option[Int] {
+  let mut i = start
+  while i < a.len() && a[i] >= '0' && a[i] <= '9' { i += 1 }
+  if i == start { None } else { Some(i) }
+}
+
+fn read(a: Array[Char], start: Int, depth: Int) -> Option[(Value, Int)] {
+  if depth > 128 {
+    return None
+  }
+  let first = space(a, start)
+  let c = a.get(first)?
+  if c == '"' {
+    let (s, end) = quoted(a, first)?
+    return Some((Value.Text(s), end))
+  }
+  if c == '[' || c == '{' {
+    let mut fields: Array[(String, Value)] = []
+    let mut items: Array[Value] = []
+    let close = if c == '[' { ']' } else { '}' }
+    let mut i = space(a, first + 1)
+    if a.get(i)? != close {
+      loop {
+        let mut key = ""
+        if c == '{' {
+          let (k, end) = quoted(a, i)?
+          key = k
+          i = space(a, end)
+          if a.get(i)? != ':' {
+            return None
+          }
+          i += 1
+        }
+        let (v, next) = read(a, i, depth + 1)?
+        if c == '{' { fields = fields.push((key, v)) } else { items = items.push(v) }
+        i = space(a, next)
+        if a.get(i)? == close { break }
+        if a[i] != ',' {
+          return None
+        }
+        i = space(a, i + 1)
+      }
+    }
+    return Some((if c == '{' { Value.Object(fields) } else { Value.Items(items) }, i + 1))
+  }
+  for word in ["true", "false", "null"] {
+    let end = first + word.len()
+    if end <= a.len() && lexer.slice(a, first, end) == word {
+      return Some((if word == "null" { Value.Null } else { Value.Raw(word) }, end))
+    }
+  }
+  let mut i = if c == '-' { first + 1 } else { first }
+  i = if a.get(i)? == '0' { i + 1 } else { digits(a, i)? }
+  if a.get(i) == Some('.') { i = digits(a, i + 1)? }
+  if a.get(i) == Some('E') || a.get(i) == Some('e') {
+    i += 1
+    if a.get(i)? == '+' || a[i] == '-' { i += 1 }
+    i = digits(a, i)?
+  }
+  Some((Value.Raw(lexer.slice(a, first, i)), i))
+}
+
+pub fn parse_json(text: String) -> Result[Value, String] {
+  let a: Array[Char] = text.chars().collect()
+  if let Some((v, end)) = read(a, 0, 0) {
+    if space(a, end) == a.len() {
+      return Ok(v)
+    }
+  }
+  Err("invalid JSON")
+}

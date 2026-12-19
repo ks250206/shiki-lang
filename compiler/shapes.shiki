@@ -6,10 +6,13 @@ import types
 import types.{Ty}
 import resolve
 
-pub struct Table { pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+pub struct Table { pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
 fn key(t: Ty) -> String {
   match t {
+    Ty.TyMap(_, _) => "<prelude>.WgMap",
+    Ty.TySet(_) => "<prelude>.WgSet",
+    Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyOption(_) => "Option",
     Ty.TyResult(_, _) => "Result",
     Ty.TyNamed(n, args) => if n == types.TUPLE { n + args.len().to_string() } else { n },
@@ -20,15 +23,30 @@ fn key(t: Ty) -> String {
 fn reserve(table: Table, t: Ty) -> Table {
   let name = key(t)
   let mut ids = table.ids
-  if name != "" && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
+  if name != "" && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
   let mut out = Table { ids, ..table }
   for a in types.parts(t) { out = reserve(out, a) }
   out
 }
 
+pub fn host_operations() -> Array[(String, String)] {
+  [("Console", "Cli.args"), ("Console", "Cli.stdin"), ("Console", "Cli.stderr"), ("Console", "Cli.exit"), ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.write_text"), ("FileSystem", "Fs.exists"), ("FileSystem", "Fs.metadata"), ("FileSystem", "Fs.rename"), ("FileSystem", "Fs.create_temp_dir"), ("FileSystem", "Fs.remove_temp"), ("Environment", "Env.list"), ("Process", "Process.spawn"), ("Unsafe", "shiki_emit_v1"), ("Console", "Cli.read_frame"), ("FileSystem", "Fs.list"), ("Clock", "Clock.monotonic_nanos")]
+}
+
 pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
   let mut ops: Set[Int] = Set.new()
   for label in r.labels {
+    if table.bootstrap {
+      if label == "Async" { continue }
+      let mut found = false
+      for (i, op) in host_operations().iter().enumerate() {
+        if op.0 == label {
+          found = true
+          ops = ops.insert(i + 3)
+        }
+      }
+      if found && label != "Console" { continue }
+    }
     if label == "Console" {
       for i in 0..<3 { ops = ops.insert(i) }
     } else if let Some(index) = table.operations.get(label) {
@@ -52,6 +70,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyString => return Ok(ir.Ty.String),
     Ty.TyChar => return Ok(ir.Ty.Char),
     Ty.TyStrView => return Ok(ir.Ty.StrView),
+    Ty.TyNarrow(_) if table.bootstrap => return Ok(ir.Ty.F64),
+    Ty.TyFixed("U64") if table.bootstrap => return Ok(ir.Ty.Int),
     Ty.TyF64 => return Ok(ir.Ty.F64),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
@@ -109,11 +129,25 @@ fn fields(table: Table, g: resolve.Globals, m: Int, names: Array[String], fs: Ar
   Ok(out)
 }
 
+pub fn single_file(g: resolve.Globals, home: Int) -> Bool {
+  g.modules.len() == 1 || home == 0 && g.modules.len() == 2 && g.modules[1].path == "std::wasmgc_prelude"
+}
+
 pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
-  if g.modules.len() == 1 { name } else { g.modules[home].path + "::" + name }
+  if single_file(g, home) { name } else { g.modules[home].path + "::" + name }
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
+  if table.bootstrap && (name == "FileMetadata" || name == "ProcessOutput") {
+    let metadata = name == "FileMetadata"
+    let names = if metadata { ["kind", "size", "modified_ms"] } else { ["code", "stdout", "stderr"] }
+    let mut fs: Array[ir.Field] = []
+    for i in 0..<3 {
+      let ty = if (i == 0) == metadata { ir.Ty.String } else { ir.Ty.Int }
+      fs = fs.push(ir.Field { item: generated(names[i]), ty })
+    }
+    return Ok(ir.Adt { module_id: 0, item: generated("@host::" + name), params: [], shape: ir.Shape.Record(fs) })
+  }
   if name == "Option" || name == "Result" {
     return Ok(builtin(name))
   }
@@ -152,17 +186,26 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(g: resolve.Globals, modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
-  for m in g.modules {
+  for home in order {
+    let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
   let mut operations: Map[String, Int] = Map.new()
-  for m in g.modules {
+  if bootstrap {
+    for (_, name) in host_operations() { operations = operations.insert(name, operations.len() + 3) }
+  }
+  for home in order {
+    let m = g.modules[home]
     for op in m.program.operations { operations = operations.insert(op.name.text, operations.len() + 3) }
   }
-  let mut table = Table { operations, traits, ids: Map.new(), items: [] }
-  for m in g.modules {
+  let mut table = Table { bootstrap, operations, traits, ids: Map.new(), items: [] }
+  if resolve.module_by_path(g, "<prelude>").is_some() {
+    table = Table { ids: table.ids.insert("<prelude>.WgOr", 0), ..table }
+  }
+  for home in order {
+    let m = g.modules[home]
     for r in m.program.structs {
       if !r.invariants.is_empty() { table = reserve(table, Ty.TyNamed(m.prefix + r.name.text, [])) }
     }

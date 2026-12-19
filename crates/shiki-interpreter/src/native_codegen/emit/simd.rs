@@ -718,7 +718,9 @@ fn main() effects { Console } { println(sum([1, 2, 3, 4])) }
         let checked = check(&ast).unwrap();
         let core = ir::lower_checked_to_core_with(&checked, Extensions::NATIVE).unwrap();
         let verified = ir::verify(&core).unwrap();
-        let plan = crate::native_codegen::check_with(&verified, NativeOptConfig::all()).unwrap();
+        let plan =
+            crate::native_codegen::check_with(&verified, NativeOptConfig::all(), true, false)
+                .unwrap();
         let n = verified
             .program()
             .functions

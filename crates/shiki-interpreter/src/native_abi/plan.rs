@@ -102,9 +102,58 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
     let mut defs: Set = inputs.iter().copied().collect();
     for i in &b.instructions {
         let (kind, args) = match &i.op {
-            Op::Intrinsic(..)
-            | Op::Handle(..)
-            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+            Op::Intrinsic(op, args)
+                if matches!(
+                    op.name(),
+                    "char.code"
+                        | "char.from"
+                        | "char.is_whitespace"
+                        | "int.shl"
+                        | "int.shr"
+                        | "str.byte"
+                        | "value.eq"
+                        | "value.cmp"
+                        | "value.text"
+                        | "str.upper"
+                        | "str.lower"
+                        | "value.nests"
+                        | "trap.text"
+                        | "str.bytes"
+                        | "str.from_bytes"
+                        | "int.bit_and"
+                        | "int.bit_or"
+                        | "int.bit_xor"
+                        | "char.is_alphabetic"
+                        | "char.is_numeric"
+                        | "char.is_alphanumeric"
+                        | "char.is_uppercase"
+                        | "char.is_lowercase"
+                        | "int.unsigned_text"
+                        | "f64.bits"
+                        | "f64.from_bits"
+                        | "f64.to_f32"
+                        | "f64.to_f16"
+                        | "f64.to_bf16"
+                        | "f64.is_infinite"
+                        | "f64.add"
+                        | "f64.sub"
+                        | "f64.mul"
+                        | "f64.div"
+                        | "f64.rem"
+                        | "f64.neg"
+                        | "f64.pow"
+                        | "f64.is_finite"
+                        | "f64.parse"
+                        | "f64.parses"
+                        | "int.to_f64"
+                        | "f64.to_int"
+                        | "f64.is_nan"
+                        | "f64.text"
+                ) =>
+            {
+                (Kind::Read, args.clone())
+            }
+            Op::Intrinsic(..) | Op::Handle(..) => {
                 return Err(Unsupported {
                     span: i.result.span,
                     feature: "native operation",
@@ -479,7 +528,15 @@ pub fn lower_staged(program: &Verified<'_>) -> Result<Plan, Unsupported> {
 }
 
 pub fn lower_staged_with(program: &Verified<'_>, option_repr: bool) -> Result<Plan, Unsupported> {
-    core::check_portable_subset(program.program())?;
+    lower_profile(program, option_repr, false)
+}
+
+pub(crate) fn lower_profile(
+    program: &Verified<'_>,
+    option_repr: bool,
+    bootstrap: bool,
+) -> Result<Plan, Unsupported> {
+    core::check_subset::<true>(program.program(), bootstrap)?;
     let repr = |ty: &IrTy, span| {
         Repr::of_with(program, ty, option_repr).ok_or(Unsupported {
             span,

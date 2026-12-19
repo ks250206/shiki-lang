@@ -12,7 +12,10 @@ import ast
 pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int }
 pub struct Package {
   pub g: resolve.Globals,
+  pub order: Array[Int],
   pub roots: Int,
+  pub by_decl: Map[String, Int],
+  pub by_name: Map[String, Int],
   pub method_module: Int,
   pub methods: Array[Method],
   pub traits: Array[ir.Named],
@@ -33,17 +36,36 @@ pub fn reject(s: ir.Span, feature: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: s.file, start: s.start, end: s.end }, "unsupported Core " + feature)
 }
 
-pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
+pub const PRELUDE: String = "std::wasmgc_prelude"
+
+// The linker appends dependencies after their imports. File IDs stay in
+// loader order, and a shared dependency contributes its declarations once.
+fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
+  let mut result = order
+  for imp in g.modules[home].program.imports {
+    for dep in g.modules {
+      if dep.path == imp.path && !result.contains(dep.file) {
+        result = linked(g, dep.file, result)
+      }
+    }
+  }
+  if home == 0 { result } else { result.push(home) }
+}
+
+pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
   let mut arenas: Map[Int, Array[ast.Expr]] = Map.new()
-  for m in c.g.modules {
+  let deps = linked(c.g, 0, [0])
+  let order = if [PRELUDE, "<prelude>"].contains(c.g.modules.last().unwrap().path) { deps.push(c.g.modules.len() - 1) } else { deps }
+  for home in order {
+    let m = c.g.modules[home]
     arenas = arenas.insert(m.file, m.program.arena)
     for f in m.program.functions {
       if !ids.contains_key(m.file) {
         ids = ids.insert(m.file, modules.len())
-        let name = if c.g.modules.len() > 1 { m.path } else { m.program.module_name.unwrap_or("main") }
+        let name = if shapes.single_file(c.g, home) { m.program.module_name.unwrap_or("main") } else { m.path }
         modules = modules.push(ir.Named { name, span: span(m.file, f.signature.name.span) })
       }
       functions = functions.push(c.g.functions.get(m.prefix + f.signature.name.text).unwrap())
@@ -53,7 +75,7 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
   let mut methods: Array[Method] = []
   let mut traits: Array[ir.Named] = []
   let mut slots: Array[Array[ast.Prototype]] = []
-  for home in 0..<c.g.modules.len() {
+  for home in order {
     let m = c.g.modules[home]
     for tr in m.program.traits {
       let name = shapes.qualified(c.g, home, tr.name.text)
@@ -71,7 +93,7 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
       }
     }
   }
-  for home in 0..<c.g.modules.len() {
+  for home in order {
     let m = c.g.modules[home]
     for tr in m.program.traits {
       let interface = m.prefix + tr.name.text
@@ -84,7 +106,7 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
   }
   // Rust groups methods and defaults under the package module, even
   // when the implementation is declared in an imported file.
-  let main_name = if c.g.modules.len() == 1 { c.g.modules[0].program.module_name.unwrap_or("main") } else { "main" }
+  let main_name = if shapes.single_file(c.g, 0) { c.g.modules[0].program.module_name.unwrap_or("main") } else { "main" }
   if !methods.is_empty() && !modules.iter().any(fn(x: ir.Named) { x.name == main_name }) {
     let at = functions[methods[0].source].decl
     modules = modules.push(ir.Named { name: main_name, span: ir.Span { file: at.file, start: at.start, end: at.end } })
@@ -94,7 +116,8 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
   for i in 0..<modules.len() {
     if modules[i].name == main_name { method_module = i }
     for m in c.g.modules {
-      if modules.len() == 1 && c.g.modules.len() == 1 || m.path == modules[i].name { ids = ids.insert(m.file, i) }
+      let name = if shapes.single_file(c.g, m.file) { main_name } else { m.path }
+      if name == modules[i].name { ids = ids.insert(m.file, i) }
     }
   }
   let mut ts: Map[String, types.Ty] = Map.new()
@@ -105,7 +128,15 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
     ds = ds.insert(resolve.key(l), resolve.key(d))
     spans = spans.insert(resolve.key(d), ir.Span { file: d.file, start: d.start, end: d.end })
   }
-  Ok(Package { g: c.g, roots, method_module, methods, traits, slots, spans, table: shapes.collect(c.g, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  let mut by_decl: Map[String, Int] = Map.new()
+  let mut by_name: Map[String, Int] = Map.new()
+  for i in 0..<functions.len() {
+    let f = functions[i]
+    let id = resolve.key(f.decl)
+    if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
+    if i < roots { by_name = by_name.insert(f.name, i) }
+  }
+  Ok(Package { by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

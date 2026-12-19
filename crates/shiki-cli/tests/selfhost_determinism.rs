@@ -1,0 +1,349 @@
+//! ADR 0301. Independent source roots, working directories and signed output names.
+#![cfg(not(target_family = "wasm"))]
+
+use object::{Object, ObjectSymbol};
+use serde_json::Value;
+#[path = "selfhost/stage1.rs"]
+mod stage1;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::OnceLock,
+    thread,
+    time::Duration,
+};
+
+#[path = "selfhost_link/library.rs"]
+mod library;
+use library::library;
+
+fn ok(cmd: &mut Command) -> Vec<u8> {
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{cmd:?}: {output:?}");
+    output.stdout
+}
+
+fn tool() -> Command {
+    let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    cmd.arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/selfhost_determinism.py"
+    ));
+    cmd
+}
+
+fn compare(root: &Path, success: bool) -> Value {
+    let result = tool()
+        .current_dir(root)
+        .args(["compare", "a", "b"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.success(), success, "{result:?}");
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn stage1(root: &Path) -> PathBuf {
+    static STAGE: OnceLock<(Vec<u8>, fs::Permissions)> = OnceLock::new();
+    let (bytes, permissions) = STAGE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage1.exe");
+        stage1::build(&stage);
+        (
+            fs::read(&stage).unwrap(),
+            fs::metadata(stage).unwrap().permissions(),
+        )
+    });
+    let path = root.join("stage1.exe");
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, permissions.clone()).unwrap();
+    path
+}
+
+#[test]
+fn independent_builds() {
+    double_build(false);
+}
+
+#[test]
+fn stage2_self_build() {
+    double_build(true);
+}
+
+fn double_build(compiler: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stage = stage1(root);
+    // IR capture must work before a new Core feature has native ABI support.
+    let patterns = root.join("patterns.shiki");
+    fs::write(
+        &patterns,
+        r#"fn classify(x: String) -> Int {
+  match x { "linux" => 1, "macos" => 2, _ => 0 }
+}
+enum Token { Empty, Code(Int) }
+fn digit(c: Char) -> Token { match c { '0' => Token.Empty, _ => Token.Code(c.to_int()) } }
+fn main() {}"#,
+    )
+    .unwrap();
+    let bytes = ok(Command::new(&stage)
+        .arg("build")
+        .arg(patterns)
+        .args(["--emit", "core-json"]));
+    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    let program: shiki_interpreter::ir::Program<shiki_interpreter::ir::core::Function> =
+        serde_json::from_value(request["core"].clone()).unwrap();
+    shiki_interpreter::ir::verify(&program).unwrap();
+    for name in ["a", "b"] {
+        if name == "b" {
+            thread::sleep(Duration::from_millis(1100));
+        }
+        let src = root.join(if name == "a" {
+            "a-src/x"
+        } else {
+            "very-long-nested-dir/sub/another-level"
+        });
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        fs::create_dir_all(&src).unwrap();
+        if compiler {
+            for entry in fs::read_dir(repo.join("compiler")).unwrap() {
+                let entry = entry.unwrap();
+                if entry.path().extension().is_some_and(|ext| ext == "shiki") {
+                    fs::copy(entry.path(), src.join(entry.file_name())).unwrap();
+                }
+            }
+        } else {
+            fs::create_dir(src.join("math")).unwrap();
+            for file in ["main.shiki", "math/geometry.shiki"] {
+                fs::copy(repo.join("examples/modules").join(file), src.join(file)).unwrap();
+            }
+        }
+        let app = if name == "a" {
+            "short.exe"
+        } else {
+            "much_longer_output_binary_name.exe"
+        };
+        let mut capture = tool();
+        capture
+            .current_dir(&src)
+            .env("SHIKI_NOISE", name)
+            .env("TMPDIR", &src)
+            .env("SHIKI_OPT_DISABLE", format!("unknown-{name}"))
+            .env("SHIKI_NATIVE_OPT_ENABLE", format!("unknown-{name}"))
+            .env("SHIKI_NATIVE_OPT_DISABLE", format!("unknown-{name}"))
+            .env("CCC_OVERRIDE_OPTIONS", "+-this-should-never-reach-clang")
+            .env("SOURCE_DATE_EPOCH", if name == "a" { "17" } else { "42" })
+            .arg("capture")
+            .arg(&stage)
+            .arg("main.shiki")
+            .arg(root.join(name))
+            .arg("--name")
+            .arg(app);
+        if compiler {
+            let mut host = library().to_owned();
+            if cfg!(target_env = "msvc") {
+                host.set_extension("dll.lib");
+            }
+            capture.arg("--compiler-host").arg(host);
+        }
+        ok(&mut capture);
+        let output = root.join(name);
+        let user = if compiler {
+            let stage2 = output.join(app);
+            let user = output.join("user");
+            ok(tool()
+                .arg("capture")
+                .arg(&stage2)
+                .arg(repo.join("examples/modules/main.shiki"))
+                .arg(&user)
+                .args(["--name", "modules.exe"]));
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(user.join("manifest.json")).unwrap()).unwrap();
+            let bridge = fs::read_to_string(user.join("artifacts/bridge.sha256")).unwrap();
+            assert_eq!(manifest["toolchain"]["bridge_sha256"], bridge);
+            use sha2::{Digest, Sha256};
+            let hash = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+            assert_eq!(bridge, hash(library()));
+            let bootstrap: Value =
+                serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(bootstrap["toolchain"]["bridge_sha256"], bridge);
+            assert_eq!(
+                bootstrap["toolchain"]["compiler_host_sha256"],
+                hash(&output.join("artifacts/compiler_host.c"))
+            );
+            if name == "a" {
+                let reference = output.join("reference");
+                ok(tool()
+                    .arg("capture")
+                    .arg(&stage)
+                    .arg(repo.join("examples/modules/main.shiki"))
+                    .arg(&reference)
+                    .args(["--name", "modules.exe"]));
+                ok(tool()
+                    .arg("compare")
+                    .arg(reference)
+                    .arg(&user)
+                    .arg("--ignore-producer"));
+                fs::write(output.join("fail.shiki"), "fn main() { let r = 1 / 0 }").unwrap();
+                let failed = Command::new(&stage2)
+                    .current_dir(&output)
+                    .args(["run", "fail.shiki"])
+                    .output()
+                    .unwrap();
+                assert!(!failed.status.success());
+                assert!(
+                    String::from_utf8_lossy(&failed.stderr).contains("SHK-R002"),
+                    "{failed:?}"
+                );
+            }
+            user
+        } else {
+            output.clone()
+        };
+        let executable = user.join(if compiler { "modules.exe" } else { app });
+        for file in [&executable, &user.join("artifacts/program.o")] {
+            let bytes = fs::read(file).unwrap();
+            let object = object::File::parse(bytes.as_slice()).unwrap();
+            for symbol in object.symbols().chain(object.dynamic_symbols()) {
+                let name = symbol.name().unwrap_or("");
+                assert!(
+                    !name.contains("shiki_host_") && !name.contains("shiki_emit_"),
+                    "{name}"
+                );
+            }
+        }
+        if compiler {
+            for entry in fs::read_dir(&output).unwrap() {
+                let path = entry.unwrap().path();
+                assert!(
+                    !path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".shiki"),
+                    "leaked staging directory {path:?}"
+                );
+            }
+        }
+        assert_eq!(ok(&mut Command::new(executable)), b"25\n");
+    }
+    let report = compare(root, true);
+    assert_eq!(report["ok"], true);
+    println!("{report}");
+    let manifest = root.join("b/manifest.json");
+    let original = fs::read(&manifest).unwrap();
+    let mut altered: Value = serde_json::from_slice(&original).unwrap();
+    altered["producer"]["compiler_sha256"] = "other".into();
+    fs::write(&manifest, serde_json::to_vec(&altered).unwrap()).unwrap();
+    assert_eq!(compare(root, false)["stage"], "producer");
+    ok(tool()
+        .current_dir(root)
+        .args(["compare", "a", "b", "--ignore-producer"]));
+    altered["toolchain"]["abi"] = 0.into();
+    fs::write(&manifest, serde_json::to_vec(&altered).unwrap()).unwrap();
+    assert_eq!(compare(root, false)["stage"], "toolchain");
+    fs::write(manifest, original).unwrap();
+    let exe = root.join("b/much_longer_output_binary_name.exe");
+    let bytes = fs::read(&exe).unwrap();
+    fs::write(&exe, &bytes[..bytes.len() - 1]).unwrap();
+    let eof = compare(root, false);
+    assert_eq!(eof["right"]["byte"], "EOF");
+    assert_eq!(eof["offset"], bytes.len() - 1);
+    fs::write(exe, bytes).unwrap();
+    // Leave later faults in place to verify precedence.
+    for (file, stage) in [
+        ("much_longer_output_binary_name.exe", "link"),
+        ("artifacts/runtime.o", "runtime-object"),
+        ("artifacts/program.o", "object"),
+        ("artifacts/core.json", "ir"),
+        ("artifacts/core.txt", "ir"),
+    ] {
+        let path = root.join("b").join(file);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[17] ^= 1;
+        fs::write(path, bytes).unwrap();
+        let diff = compare(root, false);
+        assert_eq!(diff["stage"], stage);
+        assert_eq!(diff["offset"], 17);
+        assert_ne!(diff["left"]["byte"], diff["right"]["byte"]);
+    }
+}
+
+#[test]
+fn runtime_has_no_ambient_macros() {
+    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../shiki-rt/c")).unwrap()
+    {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "c" || ext == "h") {
+            let source = fs::read_to_string(&path).unwrap();
+            for token in ["__DATE__", "__TIME__", "__FILE__", "__TIMESTAMP__"] {
+                assert!(
+                    !source.contains(token),
+                    "{} contains {token}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_collections_and_profile_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("main.shiki");
+    let exe = dir.path().join("main.exe");
+    let stage = stage1(dir.path());
+    fs::write(
+        &source,
+        r#"fn main() effects { Console } {
+      let mut map: Map[String, Int] = Map.new()
+      map = map.insert("z", 1).insert("a", 2)
+      let mut keys: Set[String] = Set.new()
+      keys = keys.insert("z").insert("a")
+      for key in keys { println(map.get(key).unwrap()) }
+      for (i, x) in [1, 2].iter().enumerate() { println(x + i) }
+      println('式'.to_int())
+    }"#,
+    )
+    .unwrap();
+    ok(Command::new(&stage)
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe));
+    assert_eq!(ok(&mut Command::new(&exe)), b"2\n1\n1\n3\n24335\n");
+    fs::write(
+        &source,
+        r#"async fn get() -> Int effects { Async } { 25 }
+async fn main() effects { Async, Console } { let pending = get()
+println(await pending) }"#,
+    )
+    .unwrap();
+    for flags in [
+        vec![],
+        vec!["--profile", "compiler-bootstrap"],
+        vec!["--compiler-host", "main.shiki"],
+        vec![
+            "--profile",
+            "compiler-bootstrap",
+            "--compiler-host",
+            "main.shiki",
+        ],
+    ] {
+        let output = Command::new(&stage)
+            .current_dir(dir.path())
+            .args(["build", "main.shiki", "--emit", "core"])
+            .args(&flags)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(if flags.is_empty() {
+                "SHK-E002"
+            } else {
+                "SHK-B001"
+            }),
+            "{output:?}"
+        );
+    }
+}

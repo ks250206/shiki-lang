@@ -22,12 +22,28 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
 | `shiki prove FILE` / `shiki kernel FILE` / `shiki model JSON` | SMT verification (Z3/cvc5), equality proof kernel, finite-state model checker |
 | `shiki debug FILE --interactive [--break LINE]` | Interactive step debugger |
-| `shiki bench FILE` / `shiki profile FILE` | Latency benchmarking & allocation profiling |
+| `shiki bench FILE` / `shiki profile FILE` | Measure mean, median, p95 and calls per second for each `@bench` function (the Rust CLI times main when none are present) / profile allocations |
 | `shiki add` / `remove` / `lock` / `update` / `publish` / `mirror` / `sbom` | Dependency, lockfile, registry, and CycloneDX SBOM management |
 | `shiki runtime fetch` | Pre-fetch locked portable runtime dependencies for AOT builds |
 | `shiki doctor [--format json]` | List enabled features and external toolchain availability |
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
+
+## Function benchmarks and Stage 1 tools
+
+Mark a zero-argument function returning Unit with `@bench`. Run `shiki bench main.shiki --filter lookup --iterations 20 --format json` to measure qualified names containing lookup after three warmup calls.
+
+```shiki
+@bench fn lookup() { assert 1 + 1 == 2 }
+```
+
+The `benchmarks` array on stdout contains `name`, `iterations`, `warmup`, `meanNs`, `medianNs`, `p95Ns` and `opsPerSec`. The default is 20 measured calls. Choose 1 through 10000 with `--iterations`.
+
+Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1 measurements include process startup. Only run trusted inputs.
+
+Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diagnostics, go-to-definition and hover. Unsaved buffers take precedence and incremental edits use UTF-16 positions. The interpreter needs read access for dependencies on disk. [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
+
+In the Stage 0 interpreter, `Cli.read_frame` has the `Console` effect and requires `cli_input` for live stdin unless input was supplied in advance. Headers are limited to 8 KiB and payloads to 16 MiB. Native Stages 1–3 expose it only under `compiler-bootstrap`. The `user` profile omits it from `shiki-rt`.
 
 ## Self-Hosted Lexer
 
@@ -73,7 +89,7 @@ shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
 
 The output has two kinds of lines, each sorted by span. A `def site declaration` line gives the declaration of each name use. A `type span Ty` line gives the type of each expression and binding. Spans are `file:start:end` in UTF-8 bytes. If type checking fails, the stage prints only the first diagnostic, as `! code span message`. The code, the span and the message, including any "did you mean" hint, are the same as in the Rust checker.
 
-The stage covers scopes and shadowing, imports and visibility, duplicate declarations, written types and type aliases, generics and explicit type arguments, closures, patterns, records, inherent methods and built-in methods. It also checks effect rows, scoped handlers, async tasks, trait implementations and bounds, contracts, ghost expressions and record invariants ([ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)). Units, tensors and binary layouts are left to later stages. Pass a package of several files to `check.check_package` in `compiler/check.shiki`. Run `cargo test -p shiki-cli --test selfhost_check` to compare it with Rust on every module of `compiler/` and on the repository examples. 143 of the 193 examples without imports match. See `KNOWN_GAPS` in the test for the 50 remaining differences, including nested dynamic conversions, tensors and units.
+The stage covers scopes and shadowing, imports and visibility, duplicate declarations, written types and type aliases, generics and explicit type arguments, closures, patterns, records, inherent methods and built-in methods. It also checks effect rows, scoped handlers, async tasks, trait implementations and bounds, contracts, ghost expressions and record invariants ([ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)). Units, tensors and binary layouts are left to later stages. Pass a package of several files to `check.check_package` in `compiler/check.shiki`. Run `cargo test -p shiki-cli --test selfhost_check` to compare it with Rust on every module of `compiler/` and on the repository examples. 144 of the 193 examples without imports match. See `KNOWN_GAPS` in the test for the 49 remaining differences, including nested dynamic conversions, tensors and units.
 
 The self-hosted checker runs without a solver. `check.obligations(sources)` returns source descriptors after successful checking. `solver.encode` writes one UTF-8 record per clause as `vc1 file owner kind expression start end`. The expression index refers to the same module arena. The Rust `shiki prove` command builds verification conditions separately. Its default Z3 path runs `z3 -smt2 <file>` with an SMT-LIB timeout and a shared wall-clock budget. It reads at most 1 MiB of stdout. A timeout, an error or `unknown` cannot prove a condition. This process boundary provides no memory sandbox. See ADR 0295 for the protocol and trust assumptions.
 
@@ -87,6 +103,34 @@ cargo test --locked -p shiki-cli --test selfhost_lower
 ```
 
 Use `lower.package` with an array of path and source pairs for imports. The entry path is `@`. A failure prints one `! code file:start:end message` line. Unsupported lowering reports `SHK-B001`. The #497 suite compares exact dumps, runs both verifiers and compares CoreVm output and traps for executable cases. [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
+
+### Experimental JS and WasmGC Output
+
+The self-hosted `emit-js` and `emit-wasmgc` stages generate output from the Core program that `lower` builds. `emit-js` prints ESM with a Source Map v3. `emit-wasmgc` prints the module in hex, in the portable UTF-8 bridge form that `SHIKI_WASMGC_JS_STRING=off` selects. Both stages aim for the same bytes as `shiki build --target js --pipeline core` and `--target wasm-gc`. An async `main` becomes a state machine before WasmGC emission.
+
+```sh
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-js main.shiki out.mjs 0 math=math.shiki < main.shiki
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-wasmgc math=math.shiki < main.shiki
+cargo test --locked -p shiki-cli --test selfhost_web
+```
+
+The fourth `emit-js` argument is the line count of the shared runtime prefix. The output is the JS, a line with only NUL, and then the map. Map columns count UTF-16 code units, including for a BOM, CRLF, Japanese text and astral characters. Each `NAME=PATH` adds an imported module in file id order. The policy must grant `read_root`. A failure prints one `! code file:start:end message` line.
+
+The #499 suite checks byte-for-byte agreement with Rust for JS, source maps and WasmGC across transitive and diamond imports. It exercises array updates, qualified enum variants, `Array[dyn Val]` and string `match` alongside the 68 exact Core dumps and 59 paired CoreVm runs from #497. Bare `Channel` means `Channel[String]`. WasmGC reports SHK-R003 for failed assertions and shows both operands for comparisons. Core JS rejects `assert` as Rust does. See [ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md).
+### Experimental standalone Rust and WASI output
+
+Both stages read the entry source from stdin and write the same standalone Rust 2024 program. The optional first argument names the entry in diagnostics. Additional pairs give a dotted import name and its file path, for example `emit-rust main.shiki math math.shiki`. Grant read access to those files in the host policy. The portable Core subset excludes F64, Char, handlers and intrinsics (`SHK-B001`).
+
+```sh
+shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
+./hello
+shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
+SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
+```
+
+Pass `--format=json` to the generated program for JSON diagnostics and set `SHIKI_BACKTRACE=1` for frames. The differential test needs Node.js 24 and the Rust WASI target. [ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
 
 ### Core IR Dump and Verifier
 
@@ -111,6 +155,59 @@ shiki run /path/to/compiler/main.shiki --stdin --policy policy.json -- link OUTP
 ```
 
 Run in the output directory with `files.root` set to that directory and `files.temp` set to `.`. The Shiki driver stages `core.json` and calls `shiki_emit_v1(Array[Int]) -> Int` with the directory as Unicode scalars. Grant the matching trusted library (`libshiki_compiler.dylib`, `libshiki_compiler.so` or `shiki_compiler.dll`), file read/create/modify and the exact linker argv and environment. Use an absolute CC and target `msvc` or `host`. For input above 4 MiB, omit `--stdin`, append a relative JSON path after PREFIX and raise `file_limit` (up to 64 MiB). The [policy example](https://github.com/ks250206/shiki-lang/tree/main/crates/shiki-cli/examples/link_core) accepts that path after OUTPUT.
+
+### Experimental Stage 1 native compiler
+
+Build the trusted Shiki compiler with the Stage 0 builder. The resulting executable reads imports relative to the entry directory and accepts a single file on standard input (`--stdin` or `-`).
+
+```sh
+cargo run --locked -p shiki-cli --example stage1 -- ./stage1
+./stage1 check examples/modules/main.shiki
+./stage1 build examples/modules/main.shiki -o ./points
+./points
+./stage1 run examples/modules/main.shiki
+printf 'fn main() effects { Console } { println(42) }\n' | ./stage1 build --stdin -o ./answer
+./stage1 build examples/modules/main.shiki --emit clif
+./stage1 fmt --check examples/modules/main.shiki
+```
+
+The module example prints 25. Choose `--emit core|core-json|clif|obj|exe` (default `exe`). CLIF includes the Shiki ABI plan followed by the host Cranelift listing. Executables and objects require `-o`. Use `--cc`, `--target-env host|msvc` and `--staging-prefix` to configure linking on the host. Keep staging on the output filesystem. This compiler runs with the caller’s privileges. Use trusted sources and linker commands. [ADR 0297](https://github.com/ks250206/shiki-lang/blob/main/specification/0297-self-hosted-native-codegen-and-cli.md)
+
+### Compare Stage 1 builds
+
+`stage1 build ENTRY -o OUT --save-temps DIR` retains Core JSON including source text, the Core dump, object, C runtime and target in a new directory on the output filesystem. From the repository root, use two fresh directories for the captures.
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki a --name out_a
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki b --name out_b
+python3 scripts/selfhost_determinism.py compare a b
+```
+
+The JSON report gives byte counts and SHA-256 hashes or the earliest differing stage and zero-based byte offset. A mismatch exits with status 1.
+
+For trusted compiler sources, pass both `--profile compiler-bootstrap` and `--compiler-host LIB` to `build`. Only this profile accepts immediately awaited host calls. The default user profile does not link the compiler library. Keep the matching shared library beside the resulting compiler. The capture tool does this automatically.
+
+On macOS, after building Stage 1, run the following commands. On Linux use `libshiki_compiler.so` instead.
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 compiler/main.shiki bootstrap-a --name stage2 --compiler-host target/debug/libshiki_compiler.dylib
+./bootstrap-a/stage2 build examples/modules/main.shiki -o ./example
+./example
+```
+
+Comparison checks the toolchain first, then Core, program object, runtime object and executable. For different producers, `compare A B --ignore-producer` skips only the producer identity check. [ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
+
+### Four-stage bootstrap
+
+From the workspace root, use stable Rust, a C toolchain, Python 3 and Node 24 or later. The Rust builder produces Stage 1. Each successive compiler rebuilds the same source tree in a fresh directory.
+
+```sh
+python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro
+```
+
+The CI selfhost job checks 16 cases per stage, including native trap spans and WasmGC execution. Inspect `stages` for counts, case digests, build times and sizes, and `parity.stage2EqualsStage3` for byte equality. A mismatch exits with status 1. Use `parity.firstDifference` to locate the first differing artifact and zero-based offset. Failure captures include source text. See [ADR 0302](https://github.com/ks250206/shiki-lang/blob/main/specification/0302-stage2-stage3-bootstrap-byte-parity.md) for measurements and scope.
+
+On an Apple M4 Max with macOS 27.2.1 and Apple clang 21.0.0, all four stages passed 16/16. Both Core files, both objects and the 27,824,568-byte executable matched. Stage 2 took 69.689 s and Stage 3 took 546.721 s including capture.
 
 ## Cranelift JIT
 

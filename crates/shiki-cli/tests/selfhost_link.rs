@@ -3,7 +3,7 @@ use object::{Object, ObjectSymbol};
 use serde_json::{Value, json};
 use shiki_interpreter::ir;
 use std::{
-    env, fs,
+    fs,
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
@@ -21,49 +21,9 @@ fn request(source: &str) -> Value {
 #[path = "../examples/link_core/policy.rs"]
 mod policy;
 
-fn library() -> &'static Path {
-    static LIB: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    LIB.get_or_init(|| {
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo.current_dir(env!("CARGO_MANIFEST_DIR")).args([
-            "build",
-            "--locked",
-            "--lib",
-            "-p",
-            "shiki-cli",
-            "--message-format=json",
-        ]);
-        if !cfg!(debug_assertions) {
-            cargo.arg("--release");
-        }
-        let output = cargo.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        for line in output.stdout.split(|&c| c == b'\n') {
-            let Ok(msg) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            if msg["reason"] == "compiler-artifact"
-                && msg["target"]["name"] == "shiki_compiler"
-                && msg["target"]["crate_types"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("cdylib"))
-            {
-                for file in msg["filenames"].as_array().unwrap() {
-                    let path = file.as_str().unwrap();
-                    if path.ends_with(env::consts::DLL_SUFFIX) {
-                        return path.into();
-                    }
-                }
-            }
-        }
-        panic!("missing shiki_compiler cdylib artifact")
-    })
-}
+#[path = "selfhost_link/library.rs"]
+mod library;
+use library::library;
 
 fn link(input: &Value, out: &Path, cc: Option<&Path>) -> Output {
     let cc = cc.unwrap_or_else(|| Path::new(if cfg!(windows) { "clang" } else { "cc" }));
@@ -170,6 +130,24 @@ fn failures_preserve_output() {
     bad["core"]["functions"][0]["blocks"][0]["terminator"] = Value::Null;
     fail(&bad, None, "SHK-B001", "MissingTerminator");
     fail(&request("fn other() {}"), None, "SHK-B001", "emission");
+    // This bootstrap operation has a plain String -> Bool signature.
+    let mut numeric = v.clone();
+    numeric["profile"] = json!("user");
+    let function = &mut numeric["core"]["functions"][0];
+    function["next_value"] = json!(3);
+    let instructions = function["blocks"][0]["instructions"]
+        .as_array_mut()
+        .unwrap();
+    let span = instructions[0]["result"]["span"].clone();
+    instructions.push(json!({
+        "result": {"id": 1, "ty": "String", "span": span},
+        "op": {"Text": "1.0"}
+    }));
+    instructions.push(json!({
+        "result": {"id": 2, "ty": "Bool", "span": span},
+        "op": {"Intrinsic": ["F64Parses", [1]]}
+    }));
+    fail(&numeric, None, "SHK-B001", "bootstrap numeric intrinsic");
     fail(
         &v,
         Some(&tmp.path().join("missing")),

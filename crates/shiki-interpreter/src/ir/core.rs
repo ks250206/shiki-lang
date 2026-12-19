@@ -402,17 +402,30 @@ impl Function {
 /// Check the shared JS, Rust and native subset before emitting any code.
 /// Check declarations too, since an unsupported type need not have a literal.
 pub fn check_portable_subset(p: &Program<Function>) -> Result<(), Unsupported> {
-    fn excluded(t: &IrTy) -> bool {
+    check_subset::<false>(p, false)
+}
+
+pub(crate) fn check_subset<const NATIVE: bool>(
+    p: &Program<Function>,
+    bootstrap: bool,
+) -> Result<(), Unsupported> {
+    fn excluded<const NATIVE: bool>(t: &IrTy, bootstrap: bool) -> bool {
         match t {
-            IrTy::F64 | IrTy::Char => true,
-            IrTy::Array(t) | IrTy::Slice(t) => excluded(t),
-            IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => ts.iter().any(excluded),
-            IrTy::Function(ts, r, _) => excluded(r) || ts.iter().any(excluded),
+            IrTy::F64 => !bootstrap,
+            IrTy::Char => !NATIVE,
+            IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE>(t, bootstrap),
+            IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => {
+                ts.iter().any(|t| excluded::<NATIVE>(t, bootstrap))
+            }
+            IrTy::Function(ts, r, _) => {
+                excluded::<NATIVE>(r, bootstrap)
+                    || ts.iter().any(|t| excluded::<NATIVE>(t, bootstrap))
+            }
             _ => false,
         }
     }
     for a in &p.adts {
-        let bad = |f: &Field| excluded(&f.ty);
+        let bad = |f: &Field| excluded::<NATIVE>(&f.ty, bootstrap);
         if match &a.shape {
             Shape::Record(fs) => fs.iter().any(bad),
             Shape::Enum(vs) => vs.iter().any(|(_, fs)| fs.iter().any(bad)),
@@ -425,9 +438,11 @@ pub fn check_portable_subset(p: &Program<Function>) -> Result<(), Unsupported> {
     }
     for f in &p.functions {
         let s = &f.signature;
-        if excluded(&s.result)
-            || s.params.iter().any(|v| excluded(&v.ty))
-            || f.captures.iter().any(excluded)
+        if excluded::<NATIVE>(&s.result, bootstrap)
+            || s.params
+                .iter()
+                .any(|v| excluded::<NATIVE>(&v.ty, bootstrap))
+            || f.captures.iter().any(|t| excluded::<NATIVE>(t, bootstrap))
         {
             return Err(Unsupported {
                 span: s.item.span,
@@ -436,7 +451,18 @@ pub fn check_portable_subset(p: &Program<Function>) -> Result<(), Unsupported> {
         }
         for b in &f.blocks {
             for i in &b.instructions {
-                if matches!(i.op, Op::Handle(..) | Op::Intrinsic(..)) {
+                // f64.parses has no F64 operand or result to catch below.
+                if !bootstrap
+                    && let Op::Intrinsic(op, _) = &i.op
+                    && (op.name().starts_with("f64.") || op.name() == "int.to_f64")
+                {
+                    return Err(Unsupported {
+                        span: i.result.span,
+                        feature: "bootstrap numeric intrinsic",
+                    });
+                }
+                if matches!(i.op, Op::Handle(..)) || (!NATIVE && matches!(i.op, Op::Intrinsic(..)))
+                {
                     return Err(Unsupported {
                         span: i.result.span,
                         feature: "handler or intrinsic",
@@ -448,7 +474,7 @@ pub fn check_portable_subset(p: &Program<Function>) -> Result<(), Unsupported> {
                 .iter()
                 .chain(b.instructions.iter().map(|i| &i.result))
             {
-                if excluded(&d.ty) {
+                if excluded::<NATIVE>(&d.ty, bootstrap) {
                     return Err(Unsupported {
                         span: d.span,
                         feature: "F64 or Char",

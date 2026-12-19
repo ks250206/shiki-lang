@@ -211,8 +211,9 @@ fn compile_verified_internal(
         builder.symbol(name, ptr);
     }
     let mut module = JITModule::new(builder);
-    let generated =
-        generate_internal(&mut module, verified, config, loop_mode).map_err(|e| match e {
+    let generated = super::ambient_rc()
+        .and_then(|rc| generate_internal(&mut module, verified, config, rc, false, loop_mode))
+        .map_err(|e| match e {
             Error::Unsupported(u) => Rejection::Unsupported(u),
             Error::Plan(why) => Rejection::Unsupported(Unsupported {
                 span: Span::default(),

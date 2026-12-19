@@ -150,6 +150,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   }
   let program = evaluated.program
   let mut l = l
+  let ancestors = l.active
   match expected {
     Some((local, site)) => match program.module_name {
       Some(name) => if name != local {
@@ -157,7 +158,10 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       },
       None => (),
     },
-    None => (),
+    None => match program.module_name {
+      Some(name) => { l = Loader { active: l.active.insert(name), ..l } },
+      None => (),
+    },
   }
   // `parser::imports`: `import geo.{A}` and `import geo.{B}` share one
   // hidden alias; any other alias is written once.
@@ -175,10 +179,10 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut selected: Map[String, String] = Map.new()
   for imp in program.imports {
     let site = at(file, imp.alias.span)
+    if l.active.contains(imp.path) {
+      return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
+    }
     if !l.ids.contains_key(imp.path) {
-      if l.active.contains(imp.path) {
-        return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
-      }
       let dep = match source_of(l, imp.path) {
         Some(s) => s,
         None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
@@ -191,6 +195,38 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     aliases = aliases.insert(imp.alias.text, imp.path)
     for n in imp.names { selected = selected.insert(n.text, imp.path) }
   }
+  // Resolve imported associated functions after their modules have been
+  // loaded (ADR 0119). The parser sees geo.P.new as a method on geo.P.
+  let mut arena = program.arena
+  for (index, node) in program.arena.iter().enumerate() {
+    match node.kind {
+      Syntax.Expr(ExprKind.Method(method)) => match arena[node.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(owner)) => {
+          let (dep, raw) = match owner.text.split_once("::") {
+            Some((alias, name)) => (aliases.get(alias), name),
+            None => (selected.get(owner.text), owner.text),
+          }
+          match dep {
+            Some(key) => {
+              let home = module_at(l, l.ids.get(key).unwrap())
+              let visibility = home.values.get(raw + "@" + method.text)
+              if home.types.contains_key(raw) && visibility.is_some() {
+                let callee = Name { text: owner.text + "@" + method.text, span: Span { start: owner.span.start, end: method.span.end } }
+                if visibility == Some(Visibility.Private) || home.types.get(raw) == Some(Visibility.Private) {
+                  return Err(problem("SHK-N004", at(file, callee.span), "private associated function"))
+                }
+                arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[1..<node.children.len()], ..node }
+              }
+            },
+            None => (),
+          }
+        },
+        _ => (),
+      },
+      _ => (),
+    }
+  }
+  let program = Program { arena, ..program }
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
   let md = Module { file, path, prefix, program, aliases, selected, types: kinds, values }
@@ -199,7 +235,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let l = Loader { modules, ..l }
   check_selected(l, file)?
   link(l, file)?
-  Ok(l)
+  Ok(Loader { active: ancestors, ..l })
 }
 
 // ------------------------------------------------------------- linking
@@ -497,7 +533,11 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
 pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] {
   let (_, entry) = sources[0]
   let l = Loader { sources, modules: [None], active: Set.new(), ids: Map.new() }
-  let l = visit(l, entry, 0, "@", None)?
+  let mut l = visit(l, entry, 0, "@", None)?
+  if let Some(prelude) = source_of(l, "<prelude>") {
+    let id = l.modules.len()
+    l = visit(Loader { modules: l.modules.push(None), ..l }, prelude, id, "<prelude>", None)?
+  }
   let mut modules: Array[Module] = []
   for m in l.modules { modules = modules.push(m.unwrap()) }
   Ok(modules)
@@ -681,6 +721,9 @@ fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr])
 // of type arguments; an undeclared name is unknown.
 fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: String, args: Array[TypeExpr]) -> Result[Ty, Problem] {
   let count = args.len()
+  if text == "Channel" && count == 0 {
+    return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
+  }
   if count == 0 && ["WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
     return Ok(Ty.TyNamed(text, []))
   }
@@ -1136,7 +1179,19 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
       let name = md.prefix + f.signature.name.text
       values = unique(values, name, at(md.file, f.signature.name.span))?
       let mut seen: Set[String] = Set.new()
-      for p in f.signature.generics { seen = unique(seen, p.name.text, at(md.file, p.name.span))? }
+      if f.test {
+        for label in f.signature.effect_row.labels {
+          if !parser.builtin_effect(label.text) {
+            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text + " at entry point"))
+          }
+        }
+      }
+      for p in f.signature.generics {
+        if f.test {
+          return Err(problem("SHK-T002", at(md.file, p.name.span), "invalid or shadowed type parameter"))
+        }
+        seen = unique(seen, p.name.text, at(md.file, p.name.span))?
+      }
       g.functions = g.functions.insert(name, signature(g, m, name, [], f)?)
     }
   }

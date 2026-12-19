@@ -1024,7 +1024,7 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "WebSocket.send_binary" => ("Network", "fn(WebSocket, Array[Int]) -> Unit"),
     "WebSocket.close" => ("Network", "fn(WebSocket) -> Unit"),
     "Cli.args" => ("Console", "fn() -> Array[String]"),
-    "Cli.stdin" => ("Console", "fn() -> String"),
+    "Cli.read_frame" | "Cli.stdin" => ("Console", "fn() -> String"),
     "Cli.stderr" => ("Console", "fn(String) -> Unit"),
     "Cli.read_line" => ("Console", "fn() -> Option[String]"),
     "Clock.now_millis" | "Clock.monotonic_nanos" => ("Clock", "fn() -> Int"),
@@ -1152,6 +1152,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
     return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
+  }
+  if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
+    return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
   }
   if ["Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
     let (st, data) = fresh(st)
@@ -3646,7 +3649,19 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
       for d in tr.defaults { st = function(st, resolve.signature(g, m, tr.name.text + "." + d.signature.name.text, [], d)?)? }
     }
     for f in g.modules[m].program.functions {
-      match function(st, g.functions.get(prefix + f.signature.name.text).unwrap()) {
+      let signature = g.functions.get(prefix + f.signature.name.text).unwrap()
+      if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" }) && (!signature.params.is_empty() || signature.result != Ty.TyUnit) {
+        return Err(resolve.problem("SHK-T002", signature.decl, "@bench requires a zero-argument function returning Unit"))
+      }
+      if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "test" && a.arguments.is_empty() }) {
+        let valid = match signature.result { Ty.TyUnit | Ty.TyOption(Ty.TyUnit) | Ty.TyResult(Ty.TyUnit, _) => true, _ => false }
+        let fixture = md.program.functions.iter().any(fn(h: ast.Function) { h.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "before_each" }) })
+        if !valid || (!fixture && !signature.params.is_empty()) {
+          let detail = if signature.params.is_empty() { "this one returns " + types.show(signature.result) } else { "parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each" }
+          return Err(resolve.problem("SHK-T002", signature.decl, "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; " + detail))
+        }
+      }
+      match function(st, signature) {
         Ok(next) => { st = next },
         Err(p) => {
           if !lenient {

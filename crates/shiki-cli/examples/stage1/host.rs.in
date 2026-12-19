@@ -1,0 +1,87 @@
+// Only included in the trusted Stage 1 executable. No interpreter or source loader.
+fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'static> {
+    use std::{fs, io, path::Path};
+    fn string(s: String) -> V {
+        V::Lit(Literal::String(s.into()))
+    }
+    fn text(v: &V) -> &str {
+        let V::Lit(Literal::String(s)) = v else {
+            unreachable!()
+        };
+        s
+    }
+    fn items(v: &V) -> Vec<V> {
+        let V::Array(b, _) = v else { unreachable!() };
+        (0..b.len()).map(|i| b.item(i)).collect()
+    }
+    fn int(n: i64) -> V {
+        V::Lit(Literal::Int(n))
+    }
+    Box::pin(async move {
+        let arg = |i: usize| text(&a[i]);
+        let result = (|| -> io::Result<V> {
+            if name == "link::shiki_emit_v1" {
+                let path: Vec<_> = items(&a[0]).iter().map(V::integer).collect();
+                let dir: String = path
+                    .iter()
+                    .map(|&c| char::from_u32(c as u32).unwrap())
+                    .collect();
+                fs::write(
+                    Path::new(&dir).join("bridge.sha256"),
+                    env!("SHIKI_BRIDGE_SHA256"),
+                )?;
+                // SAFETY: the scalar vector lives for the duration of the call.
+                return Ok(int(unsafe {
+                    shiki_compiler::shiki_emit_v1(path.as_ptr(), path.len())
+                }));
+            }
+            let flags = if name == "Process.spawn" {
+                items(&a[1])
+            } else {
+                vec![]
+            };
+            let mut args = Vec::new();
+            if name == "Process.spawn" {
+                args.extend([arg(0), arg(4)]);
+                args.extend(flags.iter().map(text));
+            } else {
+                args.extend(a.iter().map(text));
+            }
+            let fields = shiki_compiler::compiler_host::invoke(name, &args)?;
+            let number = |i: usize| int(fields[i].parse().unwrap());
+            let field = |i: usize| string(fields[i].clone());
+            Ok(match name {
+                "Cli.read_frame" | "Cli.stdin" | "Fs.read_text" | "Fs.create_temp_dir" => field(0),
+                "Fs.exists" => V::Lit(Literal::Bool(fields[0] == "true")),
+                "Fs.list" | "Env.list" => V::array(fields.into_iter().map(string).collect(), span).unwrap(),
+                "Fs.metadata" => V::record(
+                    "@host::FileMetadata",
+                    [
+                        ("kind".into(), field(0)),
+                        ("size".into(), number(1)),
+                        ("modified_ms".into(), number(2)),
+                    ]
+                    .into(),
+                    span,
+                )
+                .unwrap(),
+                "Process.spawn" => V::record(
+                    "@host::ProcessOutput",
+                    [
+                        ("code".into(), number(0)),
+                        ("stdout".into(), field(1)),
+                        ("stderr".into(), field(2)),
+                    ]
+                    .into(),
+                    span,
+                )
+                .unwrap(),
+                _ => UNIT,
+            })
+        })();
+        match result {
+            Ok(v) => V::variant("Ok", vec![v], span),
+            Err(e) => V::variant("Err", vec![string(e.to_string())], span),
+        }
+    })
+}

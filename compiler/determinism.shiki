@@ -1,0 +1,11 @@
+module determinism
+
+pub fn flags(target: String) -> Result[Array[String], String] {
+  match target {
+    "linux" => Ok(["-Wl,--build-id=none", "-Wl,-z,stack-size=16777216"]),
+    "macos" => Ok(["-Wl,-stack_size,0x1000000"]),
+    "msvc" => Ok(["-Wl,/BREPRO", "-Wl,/STACK:16777216"]),
+    "mingw" => Ok(["-Wl,--no-insert-timestamp", "-Wl,--stack,16777216"]),
+    _ => Err("SHK-B002 unsupported target " + target),
+  }
+}

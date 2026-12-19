@@ -2807,6 +2807,7 @@ impl Checker<'_> {
                 | "Cli.is_terminal"
                 | "Cli.parse"
                 | "Cli.progress"
+                | "Cli.read_frame"
                 | "Cli.read_line"
                 | "Cli.stderr"
                 | "Cli.stdin"
@@ -5093,7 +5094,7 @@ impl Checker<'_> {
                 self.expect(&args[0], &Int)?;
                 return Ok(Ty::Unit);
             }
-            "Cli.stdin" => ("Console", vec![], Str),
+            "Cli.read_frame" | "Cli.stdin" => ("Console", vec![], Str),
             "Cli.stderr" => ("Console", vec![Str], Ty::Unit),
             "Process.spawn" => (
                 "Process",

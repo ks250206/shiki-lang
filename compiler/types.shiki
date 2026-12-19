@@ -296,7 +296,7 @@ fn same_all(inf: Inf, xs: Array[Ty], ys: Array[Ty]) -> Bool {
 }
 
 // The constructor of a type with components, for structural comparison.
-fn head(t: Ty) -> String {
+pub fn head(t: Ty) -> String {
   match t {
     Ty.TyNamed(n, _) => "named " + n,
     Ty.TyArray(_) => "Array",

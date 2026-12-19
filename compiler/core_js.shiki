@@ -1,0 +1,722 @@
+module core_js
+
+// Verified Core to synchronous ESM (ADR 0271, ADR 0298), a line-by-line
+// port of `crates/shiki-cli/src/backend/javascript/core_js.rs` and the
+// export half of `bindings.rs`. Each emitted line keeps the span it came
+// from, so `sourcemap.render` maps it back to its file, line and UTF-16
+// column. The lines follow the shared runtime (`runtime.mjs` and its
+// siblings), which this module does not repeat: `module` returns only the
+// code after it, byte for byte what `shiki build --target js --pipeline
+// core` appends, and the map counts the runtime's lines as source-less.
+
+import ir
+import hir
+import infer
+import lower
+import check
+import resolve
+import types
+import ast
+import sourcemap
+
+// `core_trace.mjs`, shared by every frame.
+const TRACE: String = "function $trap(error, parent, name) {\n  const e = overflow(error);\n  if (e?.span && !e?.frames) {\n    e.frames = [[name, e.span.split(\":\").map(Number)]];\n    for (let c = parent; c.depth; c = c.parent)\n      e.frames.push([c.name, c.call.split(\":\").map(Number)]);\n  }\n  return e;\n}"
+
+pub struct Unsupported {
+  pub span: ir.Span,
+  pub feature: String,
+}
+
+// The generated lines with their spans, the exported names and the
+// statement that runs `main`.
+pub struct Module {
+  pub code: String,
+  pub positions: Array[ir.Span],
+  pub exports: Array[String],
+  pub main: Option[String],
+}
+
+fn line(m: Module, span: ir.Span, text: String) -> Module {
+  Module { code: m.code + text + "\n", positions: m.positions.push(span), ..m }
+}
+
+fn unsupported(span: ir.Span, feature: String) -> Unsupported {
+  Unsupported { span, feature }
+}
+
+pub fn site(s: ir.Span) -> String {
+  "'" + ir.index_text(s.file) + ":" + ir.index_text(s.start) + ":" + ir.index_text(s.end) + "'"
+}
+
+fn quote(text: String) -> String {
+  sourcemap.quote(text)
+}
+
+fn v(id: Int) -> String {
+  "r[" + ir.index_text(id) + "]"
+}
+
+fn list(ids: Array[Int]) -> String {
+  let mut parts: Array[String] = []
+  for id in ids {
+    parts = parts.push(v(id))
+  }
+  parts.join(",")
+}
+
+// `shiki_interpreter::display_name` for the names Core functions carry.
+pub fn display_name(name: String) -> String {
+  let mut n = name
+  if n.starts_with("@host::") {
+    n = n.substring(7, n.len()).unwrap_or(n)
+  }
+  if n.starts_with("@::") {
+    n = n.substring(3, n.len()).unwrap_or(n)
+  }
+  if n.contains("@@const#") {
+    let parts = n.split("@@const#")
+    return display_name(parts[0]) + "." + parts[1]
+  }
+  if n.starts_with("@const#") {
+    return n.substring(7, n.len()).unwrap_or(n)
+  }
+  for base in ["From", "TryFrom"] {
+    if n.starts_with(base + "#") {
+      return base + "[" + display_name(n.substring(base.len() + 1, n.len()).unwrap_or(n)) + "]"
+    }
+  }
+  if n.contains("[") {
+    return n.replace("@host::", "").replace("@::", "").replace("::", ".")
+  }
+  n.replace("::", ".")
+}
+
+// Whether `t` holds an F64 or a Char, which the portable subset excludes.
+fn excluded(t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.F64 => true,
+    ir.Ty.Char => true,
+    ir.Ty.Array(e) => excluded(e),
+    ir.Ty.Slice(e) => excluded(e),
+    ir.Ty.Adt(_, ts) => ts.iter().any(excluded),
+    ir.Ty.Dyn(_, ts) => ts.iter().any(excluded),
+    ir.Ty.Function(ts, r, _) => excluded(r) || ts.iter().any(excluded),
+    _ => false,
+  }
+}
+
+fn any_field_excluded(fs: Array[ir.Field]) -> Bool {
+  fs.iter().any(fn(f: ir.Field) { excluded(f.ty) })
+}
+
+// `ir::check_portable_subset`.
+pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
+  for a in p.adts {
+    let bad = match a.shape {
+      ir.Shape.Record(fs) => any_field_excluded(fs),
+      ir.Shape.Enum(vs) => vs.iter().any(fn(x: ir.Variant) { any_field_excluded(x.fields) }),
+    }
+    if bad {
+      return Err(unsupported(a.item.span, "F64 or Char"))
+    }
+  }
+  for f in p.functions {
+    let s = f.signature
+    if excluded(s.result) || s.params.iter().any(fn(x: ir.Param) { excluded(x.ty) }) || f.captures.iter().any(excluded) {
+      return Err(unsupported(s.item.span, "F64 or Char"))
+    }
+    for b in f.blocks {
+      for i in b.instructions {
+        let bad = match i.op {
+          ir.Op.Handle(_, _, _) => true,
+          ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
+          ir.Op.Intrinsic(_, _) => true,
+          _ => false,
+        }
+        if bad {
+          return Err(unsupported(i.result.span, "handler or intrinsic"))
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+struct Emitter {
+  p: ir.Program,
+  f: ir.Function,
+  types: Map[Int, ir.Ty],
+}
+
+fn adt(e: Emitter, t: ir.Ty) -> ir.Adt {
+  match t {
+    ir.Ty.Adt(id, _) => e.p.adts[id],
+    _ => e.p.adts[0],
+  }
+}
+
+fn tag(e: Emitter, t: ir.Ty, id: Int) -> String {
+  match adt(e, t).shape {
+    ir.Shape.Enum(vs) => quote(vs[id].item.name),
+    ir.Shape.Record(_) => quote(""),
+  }
+}
+
+fn field(e: Emitter, t: ir.Ty, id: Int) -> String {
+  match adt(e, t).shape {
+    ir.Shape.Record(fs) => quote(fs[id].item.name),
+    ir.Shape.Enum(_) => quote(""),
+  }
+}
+
+fn type_of(e: Emitter, id: Int) -> ir.Ty {
+  e.types.get(id).unwrap_or(ir.Ty.Unit)
+}
+
+// Evaluate the entire right-hand side before assigning the first parameter.
+fn copy(e: Emitter, m: Module, s: ir.Span, n: Int, args: String) -> Module {
+  let params = e.f.blocks[n].params
+  if params.is_empty() {
+    return m
+  }
+  let mut lhs: Array[String] = []
+  for d in params {
+    lhs = lhs.push(v(d.id))
+  }
+  line(m, s, "[" + lhs.join(",") + "]=[" + args + "];")
+}
+
+fn edge(e: Emitter, m: Module, s: ir.Span, to: ir.Edge, prefix: String) -> Module {
+  let copied = copy(e, m, s, to.target, prefix + list(to.args))
+  line(copied, s, "pc=" + ir.index_text(to.target) + "; continue;")
+}
+
+fn binary(a: Int, op: String, b: Int, s: String) -> String {
+  "binary(" + v(a) + ",'" + op + "'," + v(b) + ",-64," + s + ")"
+}
+
+fn compare(c: String) -> String {
+  if c == "eq" {
+    "=="
+  } else if c == "ne" {
+    "!="
+  } else if c == "lt" {
+    "<"
+  } else if c == "le" {
+    "<="
+  } else if c == "gt" {
+    ">"
+  } else {
+    ">="
+  }
+}
+
+// `ir::CONSOLE`: print, println, eprintln.
+fn console(name: String) -> Option[Int] {
+  if name == "Console.print" {
+    Some(0)
+  } else if name == "Console.println" {
+    Some(1)
+  } else if name == "Console.eprintln" {
+    Some(2)
+  } else {
+    None
+  }
+}
+
+// `Function::item_target`: the function a lifted function item forwards
+// to, when it is exactly one direct call of its own parameters.
+pub fn item_target(f: ir.Function) -> Option[Int] {
+  match f.kind {
+    ir.FunctionKind.FunctionItem => {},
+    _ => return None,
+  }
+  if f.blocks.len() != 1 {
+    return None
+  }
+  let block = f.blocks[0]
+  if block.instructions.len() != 1 {
+    return None
+  }
+  let call = block.instructions[0]
+  let (id, args) = match call.op {
+    ir.Op.Call(ir.Callee.Direct(id), args, _) => (id, args),
+    _ => return None,
+  }
+  let returned = match block.terminator {
+    Some(t) => match t.kind {
+      ir.Exit.Return(x) => x,
+      _ => return None,
+    },
+    None => return None,
+  }
+  let words = fn(t: ir.Ty) {
+    match t {
+      ir.Ty.Dyn(_, _) => false,
+      _ => true,
+    }
+  }
+  let mut ids: Array[Int] = []
+  for p in block.params {
+    ids = ids.push(p.id)
+  }
+  if returned == call.result.id && words(call.result.ty) && block.params.iter().all(fn(p: ir.Definition) { words(p.ty) }) && args == ids {
+    Some(id)
+  } else {
+    None
+  }
+}
+
+fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
+  let span = i.result.span
+  let s = site(span)
+  let t = i.result.ty
+  let text = match i.op {
+    ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Intrinsic(_, _) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Literal(ir.Literal.F64(_)) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Literal(ir.Literal.Char(_)) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Literal(ir.Literal.Unit) => "undefined",
+    ir.Op.Literal(ir.Literal.Int(n)) => n.to_string() + "n",
+    ir.Op.Literal(ir.Literal.Bool(b)) => b.to_string(),
+    ir.Op.CheckedAdd(a, b) => binary(a, "+", b, s),
+    ir.Op.CheckedSub(a, b) => binary(a, "-", b, s),
+    ir.Op.CheckedMul(a, b) => binary(a, "*", b, s),
+    ir.Op.CheckedDiv(a, b) => binary(a, "/", b, s),
+    ir.Op.CheckedRem(a, b) => binary(a, "%", b, s),
+    ir.Op.CheckedNeg(a) => "negate(" + v(a) + ",-64," + s + ")",
+    ir.Op.Compare(c, a, b) => binary(a, compare(c), b, s),
+    ir.Op.Not(a) => "!" + v(a),
+    ir.Op.Call(target, args, _) => {
+      let call = match target {
+        ir.Callee.Direct(f) => "$f" + ir.index_text(f) + "(ctx",
+        ir.Callee.Closure(x) => v(x) + "(ctx",
+        ir.Callee.Dyn(receiver, method) => {
+          let slot = match e.p.functions[method].declaration {
+            Some((_, k)) => k,
+            None => 0,
+          }
+          v(receiver) + ".methods[" + ir.index_text(slot) + "](ctx," + v(receiver) + ".value"
+        },
+      }
+      call + "," + list(args) + ")"
+    },
+    ir.Op.Perform(id, args) => {
+      let k = match console(e.p.operations[id].item.name) {
+        Some(k) => k,
+        None => return Err(unsupported(span, "non-Console operation")),
+      }
+      "echo(ctx," + list(args) + "," + (k != 0).to_string() + "," + s + "," + (k == 2).to_string() + ")"
+    },
+    ir.Op.Record(fields) => {
+      let a = adt(e, t)
+      let name = quote(a.item.name)
+      let sorted = fields.sort_by_key(fn(x: (Int, Int)) { x.0 })
+      if a.item.name == types.TUPLE {
+        let mut values: Array[String] = []
+        for (_, x) in sorted {
+          values = values.push(v(x))
+        }
+        "variant(" + name + ",[" + values.join(",") + "]," + s + ")"
+      } else {
+        let mut values: Array[String] = []
+        for (id, x) in sorted {
+          values = values.push("[" + field(e, t, id) + "]:" + v(x))
+        }
+        "record(" + name + ",{" + values.join(",") + "}," + s + ")"
+      }
+    },
+    ir.Op.Field(x, id) => v(x) + ".fields[" + field(e, type_of(e, x), id) + "]",
+    ir.Op.Variant(id, xs) => "variant(" + tag(e, t, id) + ",[" + list(xs) + "]," + s + ")",
+    ir.Op.IsVariant(x, id) => v(x) + ".tag===" + tag(e, type_of(e, x), id),
+    ir.Op.Array(xs) => "array([" + list(xs) + "]," + s + ")",
+    ir.Op.Length(x) => match type_of(e, x) {
+      ir.Ty.String => "BigInt((scalars(" + v(x) + ") ?? " + v(x) + ").length)",
+      ir.Ty.StrView => "BigInt((scalars(" + v(x) + ") ?? " + v(x) + ").length)",
+      _ => "BigInt(" + v(x) + ".length)",
+    },
+    ir.Op.Index(x, k) => {
+      let get = match type_of(e, x) {
+        ir.Ty.Slice(_) => "viewAt",
+        _ => "at",
+      }
+      get + "(" + v(x) + "," + v(k) + "," + s + ")"
+    },
+    ir.Op.View(source, start, end) => {
+      let get = match t {
+        ir.Ty.StrView => "textView(",
+        _ => "sliceMethod(ctx,",
+      }
+      get + v(source) + ",'view',[" + v(start) + "," + v(end) + "]," + s + ")"
+    },
+    ir.Op.Text(text) => quote(text),
+    ir.Op.ByteLength(x) => "BigInt(textSize(" + v(x) + "))",
+    ir.Op.Update(source, index, value) => "replace(" + v(source) + "," + v(index) + "," + v(value) + "," + s + ")",
+    ir.Op.Push(x, y) => "array([..." + v(x) + "," + v(y) + "]," + s + ")",
+    ir.Op.Concat(x, y) => v(x) + "+" + v(y),
+    ir.Op.Own(x) => match t {
+      ir.Ty.String => v(x),
+      _ => "array([..." + v(x) + "]," + s + ")",
+    },
+    ir.Op.Environment(_, xs) => "[" + list(xs) + "]",
+    ir.Op.Capture(x, id) => v(x) + "[" + ir.index_text(id) + "]",
+    // Bind a snapshot, not a register that the loop can overwrite. The
+    // environment is internal: count exactly one value layer.
+    ir.Op.Closure(f, x) => match item_target(e.p.functions[f]) {
+      Some(target) => "aggregate($f" + ir.index_text(target) + ",[]," + s + ")",
+      None => "((e)=>aggregate((c,...a)=>$f" + ir.index_text(f) + "(c,e,...a),e," + s + "))(" + v(x) + ")",
+    },
+    ir.Op.MakeDyn(value, methods) => {
+      let mut table: Array[String] = []
+      for f in methods {
+        table = table.push("$f" + ir.index_text(f))
+      }
+      "{[dynValue]:true,value:" + v(value) + ",methods:[" + table.join(",") + "],[depth]:" + v(value) + "?.[depth]}"
+    },
+  }
+  Ok(text)
+}
+
+fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
+  let item = e.f.signature.item
+  let s = item.span
+  let name = quote(display_name(item.name))
+  let mut m = line(start, s, "function $f" + ir.index_text(id) + "(parent,...args) {")
+  m = line(m, s, "let ctx, pc=0, handler, pending, trapped=false; const r=[];")
+  m = copy(e, m, s, 0, "...args")
+  m = line(m, s, "for (;;) { try {")
+  m = line(m, s, "if (!ctx) { ctx=enter(parent," + site(s) + "); ctx.name=" + name + "; }")
+  m = line(m, s, "switch (pc) {")
+  for (n, b) in e.f.blocks.iter().enumerate() {
+    let handler = match b.unwind {
+      Some(h) => ir.index_text(h),
+      None => "-1",
+    }
+    m = line(m, b.span, "case " + ir.index_text(n) + ": handler=" + handler + ";")
+    for i in b.instructions {
+      let span = i.result.span
+      match i.op {
+        ir.Op.Call(target, _, _) => {
+          m = line(m, span, "ctx.call=" + site(span) + ";")
+          // Indirect calls check depth before entering the closure.
+          match target {
+            ir.Callee.Closure(_) => {
+              m = line(m, span, "if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');")
+            },
+            _ => {},
+          }
+        },
+        _ => {},
+      }
+      m = line(m, span, v(i.result.id) + "=" + expr(e, i)? + ";")
+    }
+    let t = b.terminator.unwrap()
+    let ts = t.span
+    match t.kind {
+      ir.Exit.Return(x) => {
+        m = line(m, ts, "return leave(parent," + v(x) + ");")
+      },
+      ir.Exit.Jump(to) => {
+        m = edge(e, m, ts, to, "")
+      },
+      ir.Exit.Branch(condition, yes, no) => {
+        m = line(m, ts, "if (" + v(condition) + ") {")
+        m = edge(e, m, ts, yes, "")
+        m = line(m, ts, "}")
+        m = edge(e, m, ts, no, "")
+      },
+      ir.Exit.Switch(value, cases, default) => {
+        for c in cases {
+          m = line(m, ts, "if (" + v(value) + ".tag===" + tag(e, type_of(e, value), c.variant) + ") {")
+          m = edge(e, m, ts, c.edge, "..." + v(value) + ".fields,")
+          m = line(m, ts, "}")
+        }
+        match default {
+          Some(d) => {
+            m = edge(e, m, ts, d, "")
+          },
+          None => {
+            m = line(m, ts, "throw Error('unreachable switch');")
+          },
+        }
+      },
+      ir.Exit.Trap(code, message) => {
+        m = line(m, ts, "fail(" + site(ts) + "," + quote(code) + "," + quote(message) + ");")
+      },
+      ir.Exit.Unreachable => {
+        m = line(m, ts, "throw Error('unreachable');")
+      },
+      ir.Exit.Resume => {
+        m = line(m, ts, "throw pending;")
+      },
+      // Core JS takes unoptimized Core, which has no tail edge (ADR 0281).
+      ir.Exit.TailJump(_) => return Err(unsupported(ts, "tail jump")),
+    }
+  }
+  m = line(m, s, "} } catch (e) {")
+  m = line(m, s, "if (!trapped) { pending=$trap(e,parent," + name + "); trapped=true; }")
+  m = line(m, s, "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }")
+  m = line(m, s, "pc=handler;")
+  m = line(m, s, "} } }")
+  Ok(m)
+}
+
+// ---- exports (`bindings.rs`) -------------------------------------------------
+
+// The validator descriptor of a public binding: the JSON shape only, as the
+// generated module needs no TypeScript view.
+fn shape(t: types.Ty) -> Option[String] {
+  match t {
+    types.Ty.TyUnit => Some("\"Unit\""),
+    types.Ty.TyString => Some("\"String\""),
+    types.Ty.TyChar => Some("\"Char\""),
+    types.Ty.TyBool => Some("\"Bool\""),
+    types.Ty.TyF64 => Some("\"F64\""),
+    types.Ty.TyInt => Some("-64"),
+    types.Ty.TyIter(x) => shape(x).map(fn(s: String) { "[\"iterator\"," + s + "]" }),
+    types.Ty.TyArray(x) => shape(x).map(fn(s: String) { "[\"array\"," + s + "]" }),
+    types.Ty.TyOption(x) => shape(x).map(fn(s: String) { "[\"option\"," + s + "]" }),
+    types.Ty.TyResult(a, b) => match (shape(a), shape(b)) {
+      (Some(x), Some(y)) => Some("[\"result\"," + x + "," + y + "]"),
+      _ => None,
+    },
+    types.Ty.TyNamed(n, parts) => {
+      if n != types.TUPLE {
+        return None
+      }
+      let mut out: Array[String] = []
+      for p in parts {
+        out = out.push(shape(p)?)
+      }
+      Some("[\"tuple\",[" + out.join(",") + "]]")
+    },
+    types.Ty.TyFn(parts, result, row) => {
+      if !row.labels.is_empty() || row.tail.is_some() {
+        return None
+      }
+      let mut out: Array[String] = []
+      for p in parts {
+        out = out.push(shape(p)?)
+      }
+      Some("[\"function\",[" + out.join(",") + "]," + shape(result)? + "]")
+    },
+    _ => None,
+  }
+}
+
+fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Span) -> Result[Module, Unsupported] {
+  if name == "then" {
+    return Err(unsupported(span, "the ESM export 'then' would be a thenable"))
+  }
+  if !f.generics.is_empty() {
+    return Err(unsupported(span, "generic export (use a concrete pub fn wrapper)"))
+  }
+  let mut m = start
+  let mut shapes: Array[String] = []
+  for t in f.params {
+    match shape(t) {
+      Some(s) => {
+        shapes = shapes.push(s)
+      },
+      None => return Err(unsupported(span, "public binding")),
+    }
+  }
+  let result = shape(f.result)
+  if name == "main" {
+    // Execution runs main itself, so any `Err` or `None` it returns fails
+    // the process with the value as `println` renders it (ADR 0114).
+    let failure = match f.result {
+      types.Ty.TyResult(_, _) => " if (status?.tag === 'Err') fail(" + site(span) + ", 'SHK-R011', display(status.fields[0]));",
+      types.Ty.TyOption(_) => " if (status?.tag === 'None') fail(" + site(span) + ", 'SHK-R011', 'main returned None');",
+      _ => "",
+    }
+    m = Module { main: Some("const status = await " + id + "(root());" + failure), ..m }
+    // A result without a JavaScript view keeps main out of the exports.
+    if result.is_none() {
+      return Ok(m)
+    }
+  }
+  let r = match result {
+    Some(r) => r,
+    None => return Err(unsupported(span, "public binding")),
+  }
+  let api = "$api" + m.exports.len().to_string()
+  let signature = "[[" + shapes.join(",") + "]," + r + "]"
+  m = line(m, span, "const " + api + " = expose(" + id + ", " + signature + ", false, false);")
+  m = line(m, span, "export { " + api + " as " + quote(name) + " };")
+  Ok(Module { exports: m.exports.push(name), ..m })
+}
+
+// The first `async fn` in file and source order: checked before Core
+// types, which exclude the async-only `Channel` and `Task` shapes.
+fn is_async(c: infer.Checked) -> Option[ir.Span] {
+  let mut first: Option[ir.Span] = None
+  for name in c.g.functions {
+    let f = match c.g.functions.get(name) {
+      Some(f) => f,
+      None => continue,
+    }
+    let at = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }
+    let earlier = match first {
+      Some(s) => at.file < s.file || at.file == s.file && at.start < s.start,
+      None => true,
+    }
+    if f.asynchronous && earlier {
+      first = Some(at)
+    }
+  }
+  first
+}
+
+// Core JS rejects assertions at the condition, before checking intrinsics.
+fn check_assertions(p: ir.Program) -> Result[Unit, Unsupported] {
+  for f in p.functions {
+    for b in f.blocks {
+      if let Some(t) = b.terminator {
+        if let ir.Exit.Trap(code, message) = t.kind {
+          if code == "SHK-R003" && message == "assertion failed" {
+            return Err(unsupported(t.span, "assert"))
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+// The generated code of a checked package, its Core program and the module.
+pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
+  check_assertions(p)?
+  check_portable_subset(p)?
+  let mut m = Module { code: "", positions: [], exports: [], main: None }
+  // A single helper shared by all frames. Preserve the original stack even
+  // when a cleanup subsequently calls another function.
+  for text in TRACE.split("\n") {
+    m = line(m, ir.synthetic(), text)
+  }
+  for (id, f) in p.functions.iter().enumerate() {
+    if f.declaration.is_some() {
+      continue
+    }
+    let mut ts: Map[Int, ir.Ty] = Map.new()
+    for b in f.blocks {
+      for d in b.params {
+        ts = ts.insert(d.id, d.ty)
+      }
+      for i in b.instructions {
+        ts = ts.insert(i.result.id, i.result.ty)
+      }
+    }
+    m = function(Emitter { p, f, types: ts }, m, id)?
+  }
+  for k in 0..<pkg.roots {
+    let f = pkg.functions[k]
+    let full = f.name
+    let name = if full.starts_with("@::") { full.substring(3, full.len()).unwrap_or(full) } else { full }
+    let public = match f.visibility {
+      ast.Visibility.Public => true,
+      _ => false,
+    }
+    if hir.is_ghost(f.function) || f.decl.file != 0 || !(name == "main" || public && !name.contains("@")) {
+      continue
+    }
+    let span = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }
+    let mut found = -1
+    for (i, g) in p.functions.iter().enumerate() {
+      let plain = match g.kind {
+        ir.FunctionKind.Plain => true,
+        _ => false,
+      }
+      if found < 0 && (g.signature.item.name == full || g.signature.item.name == "@::" + full) && g.signature.module_id == 0 && g.declaration.is_none() && g.instance.is_none() && plain {
+        found = i
+      }
+    }
+    if found < 0 {
+      return Err(unsupported(span, "JavaScript export"))
+    }
+    m = export(m, f, "$f" + found.to_string(), name, span)?
+  }
+  Ok(m)
+}
+
+fn reject(u: Unsupported) -> resolve.Problem {
+  resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported on the js target: " + u.feature)
+}
+
+// The program ESM after the runtime: the generated lines, `$sources`, the
+// entry runner and the `sourceMappingURL` comment, and the Source Map v3
+// JSON for `runtime_lines` source-less runtime lines. `sources` are the
+// module names and texts `lower.package` takes, `files` the path and text
+// of each file id.
+pub fn generate(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int) -> Result[(String, String), resolve.Problem] {
+  let checked = check.check_package(sources)?
+  if let Some(at) = is_async(checked) {
+    return Err(reject(unsupported(at, "async function")))
+  }
+  let pkg = hir.package(checked, false)?
+  let p = lower.core(pkg)?
+  let m = match emit(pkg, p) {
+    Ok(m) => m,
+    Err(u) => return Err(reject(u)),
+  }
+  if m.exports.is_empty() && m.main.is_none() {
+    return Err(reject(unsupported(ir.Span { file: 0, start: 0, end: 0 }, "expected main or at least one pub fn")))
+  }
+  let mut table: Array[sourcemap.Source] = []
+  for (path, text) in files {
+    table = table.push(sourcemap.source(path, text))
+  }
+  let mut code = m.code
+  if let Some(main) = m.main {
+    code += "const $sources = " + sourcemap.table(table) + ";\nconst $shifted = [];\nif (import.meta.main) await asProgram(import.meta.url, async () => { try { " + main + " } catch (e) { reportFailure(e, $sources, $shifted); } });\n"
+  }
+  code += "//# sourceMappingURL=" + url_component(file + ".map") + "\n"
+  Ok((code, sourcemap.render(table, file, runtime_lines, m.positions)))
+}
+
+// `form_urlencoded::byte_serialize` with `+` spelled `%20`.
+fn url_component(text: String) -> String {
+  let hex: Array[Char] = "0123456789ABCDEF".chars().collect()
+  let mut out = ""
+  for c in text.chars() {
+    let n = c.to_int()
+    if n >= 0x61 && n <= 0x7a || n >= 0x41 && n <= 0x5a || n >= 0x30 && n <= 0x39 || c == '*' || c == '-' || c == '.' || c == '_' {
+      out += c.to_string()
+    } else if c == ' ' {
+      out += "%20"
+    } else {
+      for b in utf8(n) {
+        out += "%" + hex[b / 16].to_string() + hex[b % 16].to_string()
+      }
+    }
+  }
+  out
+}
+
+fn utf8(n: Int) -> Array[Int] {
+  if n < 0x80 {
+    [n]
+  } else if n < 0x800 {
+    [0xc0 + n / 64, 0x80 + n % 64]
+  } else if n < 0x10000 {
+    [0xe0 + n / 4096, 0x80 + n / 64 % 64, 0x80 + n % 64]
+  } else {
+    [0xf0 + n / 262144, 0x80 + n / 4096 % 64, 0x80 + n / 64 % 64, 0x80 + n % 64]
+  }
+}
+
+// `generate`'s code and map, or the first problem as one `!` line.
+pub fn describe(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int) -> String {
+  match generate(sources, files, file, runtime_lines) {
+    Ok((code, map)) => code + "\u{0}\n" + map + "\n",
+    Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
+  }
+}
+
+@test fn names_frames_like_rust() {
+  assert display_name("@::main") == "main"
+  assert display_name("math::inc") == "math.inc"
+  assert display_name("@const#N") == "N"
+  assert site(ir.Span { file: 1, start: 2, end: 3 }) == "'1:2:3'"
+  assert url_component("a b+日.mjs.map") == "a%20b%2B%E6%97%A5.mjs.map"
+}

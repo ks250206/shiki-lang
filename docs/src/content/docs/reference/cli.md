@@ -28,7 +28,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
 | `shiki lint file.shiki` / `--fix` | [未使用の引数・ローカル変数・`import`、再代入されない `let mut`、整形を検査し、指定時に整形](../../guide/development/)。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | `pub` の関数・型・トレイト・定数の API と契約を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
-| `shiki bench file.shiki --iterations 30` | 実行時間の最小値・中央値・最大値を計測 |
+| `shiki bench file.shiki --iterations 30` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
@@ -82,6 +82,22 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
 
+## 関数の計測と Stage 1 の開発ツール
+
+引数なしで Unit を返す関数に `@bench` を付けます。`shiki bench main.shiki --filter lookup --iterations 20 --format json` は修飾名に lookup を含む関数を 3 回ウォームアップしてから測ります。
+
+```shiki
+@bench fn lookup() { assert 1 + 1 == 2 }
+```
+
+標準出力の `benchmarks` 配列には `name`、`iterations`、`warmup`、`meanNs`、`medianNs`、`p95Ns`、`opsPerSec` が入ります。既定は 20 回で、1〜10000 回を指定できます。
+
+`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1 の計測にはプロセス起動も含まれます。信頼できる入力に限定してください。
+
+`./stage1 lsp` または `shiki run compiler/main.shiki -- lsp` は標準入出力で診断、定義ジャンプ、ホバーを提供します。編集中の内容を優先し、UTF-16 位置で差分編集を受け取ります。インタープリターからディスク上の依存ファイルを読むには読み取り権限が必要です。 [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
+
+Stage 0 のインタープリターでは `Cli.read_frame` を `Console` 効果で公開し、入力が事前に与えられていない場合は標準入力の読み取りに `cli_input` 権限を要求します。ヘッダーは 8 KiB、本文は 16 MiB を上限とします。Native では Stage 1〜3 の `compiler-bootstrap` プロファイルに限定し、`user` プロファイルの `shiki-rt` には含めません。
+
 ## Shiki で書いた字句解析器
 
 リポジトリの `compiler/` には、Shiki で書いたコンパイラの最初の段階として字句解析器があります（[ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)）。`shiki_syntax` の字句解析器と同じトークン、UTF-8 のバイト位置、`SHK-L001`・`SHK-L002` の診断を返します。
@@ -126,7 +142,7 @@ shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
 
 出力は 2 種類の行です。名前の使用箇所ごとに `def 使用位置 宣言位置` を、式と束縛ごとに `type 位置 型` を、それぞれ位置の順に出します。位置は `ファイル:開始:終了` の形式で、UTF-8 バイト単位です。型検査に失敗した場合は、最初の診断を `! コード 位置 メッセージ` の形で表示します。診断のコード、位置、「did you mean」の候補を含むメッセージは Rust 版と同じです。
 
-対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、ハンドラの適用範囲、非同期タスク、トレイトの実装と境界、契約、ghost 式、レコード不変条件も検査します（[ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)）。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 143 ファイルが一致します。入れ子の動的型への変換、テンソル、単位など、残る 50 件の差分はテストの `KNOWN_GAPS` に列挙しています。
+対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、ハンドラの適用範囲、非同期タスク、トレイトの実装と境界、契約、ghost 式、レコード不変条件も検査します（[ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)）。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 144 ファイルが一致します。入れ子の動的型への変換、テンソル、単位など、残る 49 件の差分はテストの `KNOWN_GAPS` に列挙しています。
 
 この検査はソルバを起動しません。`check.obligations(sources)` は検査に成功すると検証対象の節を返します。`solver.encode` は各節を UTF-8 の `vc1 file owner kind expression start end` 形式で表し、expression は同じモジュール内の式の添字です。検証条件の生成は Rust の `shiki prove` が担当します。既定の Z3 経路は `z3 -smt2 <file>` を起動し、SMT-LIB の時間制限と複数の照会で共有する実時間の上限を設けます。標準出力の読み取りは最大 1 MiB です。タイムアウト、エラー、`unknown` は証明になりません。プロセスのメモリ使用量は隔離しません。通信形式と信頼の前提は ADR 0295 を参照してください。
 
@@ -140,6 +156,34 @@ cargo test --locked -p shiki-cli --test selfhost_lower
 ```
 
 複数ファイルはパスとソースの組の配列を `lower.package` に渡します。入口のパスは `@` です。失敗時は `! code file:start:end message` の 1 行を返し、未対応の変換は `SHK-B001` で示します。#497 のテストではダンプの完全一致と両 verifier を確認し、実行可能なケースは CoreVm の出力とトラップも比較します。 [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
+
+### 実験的な JS・WasmGC 出力
+
+セルフホスト版の `emit-js` と `emit-wasmgc` は、`lower` が作る Core IR から JS と WasmGC を出力します。JS は ESM と Source Map v3 です。WasmGC は `SHIKI_WASMGC_JS_STRING=off` の UTF-8 ブリッジ形式のバイナリで、16 進数で表示します。比較対象は `shiki build --target js --pipeline core` と `--target wasm-gc` で、どちらもバイト単位で同じ出力を目指します。非同期の `main` は状態機械に変換してから WasmGC にします。
+
+```sh
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-js main.shiki out.mjs 0 math=math.shiki < main.shiki
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-wasmgc math=math.shiki < main.shiki
+cargo test --locked -p shiki-cli --test selfhost_web
+```
+
+`emit-js` の 4 番目の引数は、先頭に共有するランタイムの行数です。出力は JS、NUL だけの行、マップの順に並びます。マップの列は UTF-16 単位で数え、BOM、CRLF、日本語、サロゲートペアの文字に対応します。`NAME=PATH` はインポートするモジュールをファイル番号の順に追加します。読み込みには `read_root` を持つポリシーが必要です。失敗時は `! code file:start:end message` の 1 行を返します。
+
+#499 では、推移的な import とダイヤモンド型の import で、JS、ソースマップ、WasmGC の各出力が Rust とバイト単位で一致することを確認します。#497 の Core ダンプ 68 件と CoreVm の対照実行 59 件に加え、配列更新、修飾付き列挙子、`Array[dyn Val]`、文字列の `match` を検証します。型引数を省略した `Channel` は `Channel[String]` になります。WasmGC の `assert` は失敗時に SHK-R003 を報告し、比較式では左右の値も表示します。Core JS は Rust と同じく `assert` を拒否します。[ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md)
+### 実験的な Rust・WASI 出力
+
+両ステージは標準入力から入口のソースを読み、同じ単体ビルド用 Rust 2024 ソースを出力します。第 1 引数は診断に使う入口のファイル名です。依存モジュールは `emit-rust main.shiki math math.shiki` のようにドット区切りのモジュール名とパスの組で追加し、ホストのポリシーで読み取りを許可します。移植可能な Core の範囲外にある F64、Char、ハンドラ、組み込み命令は `SHK-B001` で拒否します。
+
+```sh
+shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
+./hello
+shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
+SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
+```
+
+生成したプログラムに `--format=json` を渡すと JSON 診断を出力し、`SHIKI_BACKTRACE=1` でフレームを追加します。両ターゲットの差分テストには Node.js 24 と Rust の WASI ターゲットが必要です。[ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
 
 ### Core IR の dump と verifier
 
@@ -164,6 +208,59 @@ shiki run /path/to/compiler/main.shiki --stdin --policy policy.json -- link OUTP
 ```
 
 出力先で実行し、`files.root` にそのディレクトリ、`files.temp` に `.` を指定します。Shiki が `core.json` を作り、作業ディレクトリの Unicode スカラー列を `shiki_emit_v1(Array[Int]) -> Int` に渡します。信頼するライブラリ（`libshiki_compiler.dylib`、`libshiki_compiler.so`、`shiki_compiler.dll`）、ファイルの read/create/modify、リンカーの正確な引数と環境を許可します。CC は絶対パス、TARGET は `msvc` または `host` です。4 MiB を超える入力では `--stdin` を外し、PREFIX の後に JSON の相対パスを追加して `file_limit` を引き上げます（最大 64 MiB）。[ポリシー生成例](https://github.com/ks250206/shiki-lang/tree/main/crates/shiki-cli/examples/link_core) では OUTPUT の後に相対パスを指定します。
+
+### 実験版の Stage 1 Native コンパイラ
+
+Stage 0 の専用ビルダーで Shiki 版コンパイラを作ります。生成した実行ファイルは入口のディレクトリを基準に import を解決します。標準入力（`--stdin` または `-`）は単一ファイル用です。
+
+```sh
+cargo run --locked -p shiki-cli --example stage1 -- ./stage1
+./stage1 check examples/modules/main.shiki
+./stage1 build examples/modules/main.shiki -o ./points
+./points
+./stage1 run examples/modules/main.shiki
+printf 'fn main() effects { Console } { println(42) }\n' | ./stage1 build --stdin -o ./answer
+./stage1 build examples/modules/main.shiki --emit clif
+./stage1 fmt --check examples/modules/main.shiki
+```
+
+モジュールの例は 25 を表示します。`--emit core|core-json|clif|obj|exe` で出力を選べます（既定は `exe`）。CLIF では Shiki の ABI 計画に続いてホストの Cranelift 命令列を表示します。実行ファイルとオブジェクトには `-o` が必要です。リンクには `--cc`、`--target-env host|msvc`、`--staging-prefix` を指定できます。作業場所は出力先と同じファイルシステムにしてください。呼び出し元の権限で実行するため、信頼できるソースとリンカーを使ってください。 [ADR 0297](https://github.com/ks250206/shiki-lang/blob/main/specification/0297-self-hosted-native-codegen-and-cli.md)
+
+### Stage 1 のビルドを比較する
+
+`stage1 build ENTRY -o OUT --save-temps DIR` は、未使用の DIR にソース全文を含む Core JSON、Core テキスト、オブジェクト、C ランタイムと対象 OS を残します。出力と同じファイルシステムを使ってください。リポジトリ直下から次のように比較できます。a と b は新規ディレクトリです。
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki a --name out_a
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki b --name out_b
+python3 scripts/selfhost_determinism.py compare a b
+```
+
+JSON にサイズと SHA-256、または最初に異なる段階と 0 起算のバイト位置を表示します。不一致の終了値は 1 です。
+
+信頼できるコンパイラのソースをビルドするときだけ、`build` に `--profile compiler-bootstrap` と `--compiler-host LIB` の両方を指定します。このプロファイルでは呼び出し直後に `await` するホスト操作を同期実行します。既定の user プロファイルはコンパイラライブラリをリンクしません。生成したコンパイラの隣に同じ共有ライブラリを置いてください。`capture` はこのコピーも行います。
+
+macOS では Stage 1 の生成後に次のように実行します。Linux ではライブラリ名を `libshiki_compiler.so` に変更してください。
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 compiler/main.shiki bootstrap-a --name stage2 --compiler-host target/debug/libshiki_compiler.dylib
+./bootstrap-a/stage2 build examples/modules/main.shiki -o ./example
+./example
+```
+
+比較ではツールチェーンを先に確認し、Core、プログラムのオブジェクト、ランタイムのオブジェクト、実行ファイルの順に検査します。生成に使ったコンパイラが異なる場合、`compare A B --ignore-producer` でその識別情報だけを比較から除外できます。[ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
+
+### 4 段階のセルフビルド
+
+Rust stable、C ツールチェーン、Python 3、Node 24 以上を用意し、ワークスペース直下で実行します。Rust のビルダーが Stage 1 を作り、以降は各世代のコンパイラが同じソースを別々のディレクトリにビルドします。
+
+```sh
+python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro
+```
+
+CI の selfhost ジョブは Native のトラップ位置や WasmGC の実行を含む 16 件を各段階で検証します。`stages` に件数、各ケースのハッシュ、ビルド時間とサイズを、`parity.stage2EqualsStage3` にバイト一致の判定を記録します。不一致時は終了値 1 となり、`parity.firstDifference` で最初に異なる成果物と 0 始まりの位置を確認できます。再現資料にはソース本文が含まれます。測定値と検証範囲は [ADR 0302](https://github.com/ks250206/shiki-lang/blob/main/specification/0302-stage2-stage3-bootstrap-byte-parity.md) を参照してください。
+
+Apple M4 Max、macOS 27.2.1、Apple clang 21.0.0 で全 4 段階が各 16 件中 16 件に合格しました。Core 2 ファイル、オブジェクト 2 ファイル、27,824,568 バイトの実行ファイルが一致しました。キャプチャを含むビルド時間は Stage 2 が 69.689 秒、Stage 3 が 546.721 秒でした。
 
 ## Cranelift JIT
 

@@ -913,6 +913,7 @@ pub struct Enum {
 pub enum TestRole {
     #[default]
     Test,
+    Bench,
     BeforeEach,
     AfterEach,
 }

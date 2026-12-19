@@ -167,3 +167,27 @@ path = "tests/wasmgc.rs"
 [[test]]
 name = "selfhost_lower"
 path = "tests/selfhost_lower.rs"
+
+[[test]]
+name = "selfhost_native"
+path = "tests/selfhost_native.rs"
+
+[[test]]
+name = "selfhost_determinism"
+path = "tests/selfhost_determinism.rs"
+
+[[test]]
+name = "selfhost_web"
+path = "tests/selfhost_web.rs"
+
+[[test]]
+name = "selfhost_rust_wasi"
+path = "tests/selfhost_rust_wasi.rs"
+
+[[test]]
+name = "selfhost_tooling"
+path = "tests/selfhost_tooling.rs"
+
+[[test]]
+name = "selfhost_bootstrap"
+path = "tests/selfhost_bootstrap.rs"
