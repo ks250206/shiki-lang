@@ -451,6 +451,16 @@ pub(crate) fn check_subset<const NATIVE: bool>(
         }
         for b in &f.blocks {
             for i in &b.instructions {
+                // f64.parses has no F64 operand or result to catch below.
+                if !bootstrap
+                    && let Op::Intrinsic(op, _) = &i.op
+                    && (op.name().starts_with("f64.") || op.name() == "int.to_f64")
+                {
+                    return Err(Unsupported {
+                        span: i.result.span,
+                        feature: "bootstrap numeric intrinsic",
+                    });
+                }
                 if matches!(i.op, Op::Handle(..)) || (!NATIVE && matches!(i.op, Op::Intrinsic(..)))
                 {
                     return Err(Unsupported {

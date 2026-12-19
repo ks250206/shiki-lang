@@ -69,6 +69,16 @@ def capture(args):
     )
     files = root / "artifacts"
     seconds = round(time.monotonic() - start, 4)
+    bridge = files / "bridge.sha256"
+    if args.compiler_host:
+        # On Windows the linker consumes the import library, the compiler loads the DLL.
+        bridge.write_text(digest(library.read_bytes()))
+    elif not bridge.exists():
+        # Native stages load the bridge shipped beside the compiler.
+        name = {"darwin": "libshiki_compiler.dylib", "win32": "shiki_compiler.dll"}.get(
+            sys.platform, "libshiki_compiler.so"
+        )
+        bridge.write_text(digest(compiler.resolve().with_name(name).read_bytes()))
     version = subprocess.check_output([driver, "--version"], text=True, env=env)
     # Record the default linker reported by the selected C driver.
     tool = "link.exe" if sys.platform == "win32" else "ld"
@@ -93,10 +103,7 @@ def capture(args):
         "producer": {"compiler_sha256": digest(compiler.read_bytes())},
         "toolchain": {
             "sdk_version": sdk,
-            "bridge_sha256": (
-                digest(host.read_bytes()) if args.compiler_host
-                else (files / "bridge.sha256").read_text()
-            ),
+            "bridge_sha256": bridge.read_text(),
             "optimization": request["optimization"],
             "profile": request["profile"],
             "host_abi": request["host_abi"],
@@ -116,6 +123,12 @@ def capture(args):
             ),
         },
     }
+    if args.compiler_host:
+        manifest["toolchain"]["compiler_host_sha256"] = digest(
+            (files / "compiler_host.c").read_bytes()
+        )
+        if host != library:
+            manifest["toolchain"]["import_library_sha256"] = digest(host.read_bytes())
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 

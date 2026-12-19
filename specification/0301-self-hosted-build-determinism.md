@@ -10,6 +10,8 @@
 
 `manifest.json` の `toolchain` は一致が必要な条件である。ターゲット、ABI、プロファイル、最適化設定、ブリッジまたはホストライブラリ、実際のランタイムとプレリュード、C ドライバーとその版、リンカー、Cargo.lock を記録する。macOS では xcrun で SDK の版とシステムのドライバー、リンカーを解決する。`producer.compiler_sha256` は生成した側の実行ファイルの識別情報である。#503 で異なる世代を比較するときは `--ignore-producer` を使える。ツールチェーンと成果物の検査は常に行う。
 
+`artifacts/bridge.sha256` と `toolchain.bridge_sha256` は共有ライブラリの SHA-256 を記録する。Stage 1 では静的リンクする rlib と同じ Cargo ビルドの cdylib を識別子に使い、Stage 2 以降ではコンパイラと同じディレクトリの共有ライブラリを参照する。`--compiler-host` 指定時は出力に同梱する共有ライブラリと、コンパイルに使った `compiler_host.c` のハッシュを記録する。Windows でインポートライブラリを指定した場合はそのハッシュも記録する。
+
 ## Core への変換
 
 - 通常のモジュールを import 順に深さ優先で読み、エントリーにはファイル名、他のモジュールにはキーと解決した形式から組み立てた `a/b.shiki` または `a/b/mod.shiki` を使う。Core JSON の sources と実行時のフレーム表に物理パスを渡さない。
@@ -39,9 +41,9 @@ python3 scripts/selfhost_determinism.py capture "$d/stage1" "$d/src/main.shiki" 
 sleep 1
 python3 scripts/selfhost_determinism.py capture "$d/stage1" "$d/longer/nested/src/main.shiki" "$d/b" --name much_longer_output_binary_name --compiler-host "$lib"
 python3 scripts/selfhost_determinism.py compare "$d/a" "$d/b"
-"$d/a/short" build examples/modules/main.shiki -o "$d/example"
-"$d/example"
-cargo test --locked -p shiki-cli --test selfhost_determinism -- --nocapture
+python3 scripts/selfhost_determinism.py capture "$d/a/short" examples/modules/main.shiki "$d/user" --name example
+"$d/user/example"
+cargo test --release --locked -p shiki-cli --test selfhost_determinism -- --nocapture
 ```
 
 compare は toolchain、ir（core.txt、core.json）、object（program.o）、runtime-object（runtime.o）、link、producer の順に確認する。成果物の不一致では終了値 1 と最初の相違位置、両側のバイト値または EOF、行番号、周辺のバイト列を返す。回帰試験ではファイルの末尾を切り詰めた場合と、後段から順にオフセット 17 のビットを反転した場合を検査する。
@@ -52,8 +54,8 @@ macOS arm64、Apple clang 21.0.0、SDK 27.2 で、`stage2_self_build` が生成�
 
 | 成果物 | バイト（各ビルド） | SHA-256（両ビルド共通） |
 |---|---:|---|
-| core.txt | 9882935 | 59aedf6ae7307fd4f405bb32250beeeed46ce95bdd14abce85f26ce64a422cf2 |
-| core.json | 23585153 | 6901096af572e664ffaf531bacd64dd067eb04237af1d41eb82d353516a5ca78 |
-| program.o | 27061008 | 50b58ec43be3987821c4d01803cca7f27fa75a46bbe0d3e6d557d6f4af13a95e |
+| core.txt | 9887264 | ab268ae0eba1af7c6b7b51b0be95891800cb15f0fd17326a8deef44dfbd7f5d2 |
+| core.json | 23594405 | b35938567e78a03d5c447b0c3930e9b3b8bfc7ad2b9783ea25a0c80489da3047 |
+| program.o | 27069832 | b38fbad2b38b5ef6629fb79e12892dd4342601bcc7018bd2deef547fea4d59c0 |
 | runtime.o | 291744 | ff40d6d9faa1af04f60b96dc0baf98e83844e9a709e6a76b107bba4c2c976122 |
-| Stage 2 | 22790808 | b99cffe195229d6869431c4b787e08251e50763ff77ec122e4503118183a0270 |
+| Stage 2 | 22791976 | 51decbd6b813404cf21e38240fa7b61dd913985d97e6779aabb9d286b60e2d40 |

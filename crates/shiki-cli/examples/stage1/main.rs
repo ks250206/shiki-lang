@@ -44,6 +44,7 @@ fn build() {
         String::from_utf8_lossy(&build.stderr)
     );
     let mut library = None;
+    let mut bridge = None;
     let mut dirs = std::collections::BTreeSet::new();
     for line in build.stdout.split(|&c| c == b'\n') {
         let Ok(msg) = serde_json::from_slice::<serde_json::Value>(line) else {
@@ -59,6 +60,12 @@ fn build() {
                 && path.extension().is_some_and(|ext| ext == "rlib")
             {
                 library = Some(path.to_owned());
+            } else if msg["target"]["name"] == "shiki_compiler"
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext == std::env::consts::DLL_EXTENSION)
+            {
+                bridge = Some(path.to_owned());
             }
         }
     }
@@ -69,9 +76,12 @@ fn build() {
     fs::copy(source_library, &library).unwrap();
     use sha2::{Digest, Sha256};
     let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    // Use the same bridge identity as native stages. The Stage 1 executable
+    // digest separately identifies the producer with its statically linked rlib.
+    let bridge = bridge.expect("shiki_compiler cdylib");
     rustc.env(
         "SHIKI_BRIDGE_SHA256",
-        format!("{:x}", Sha256::digest(fs::read(&library).unwrap())),
+        format!("{:x}", Sha256::digest(fs::read(bridge).unwrap())),
     );
     rustc.args([
         "--edition=2024",

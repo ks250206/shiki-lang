@@ -12,6 +12,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "selfhost_link/library.rs"]
+mod library;
+use library::library;
+
 fn ok(cmd: &mut Command) -> Vec<u8> {
     let output = cmd.output().unwrap();
     assert!(output.status.success(), "{cmd:?}: {output:?}");
@@ -42,17 +46,12 @@ fn stage1(root: &Path) -> PathBuf {
     let (bytes, permissions) = STAGE.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
         let stage = dir.path().join("stage1.exe");
-        ok(Command::new(env!("CARGO"))
-            .args([
-                "run",
-                "--locked",
-                "-p",
-                "shiki-cli",
-                "--example",
-                "stage1",
-                "--",
-            ])
-            .arg(&stage));
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.args(["run", "--locked", "-p", "shiki-cli", "--example", "stage1"]);
+        if !cfg!(debug_assertions) {
+            cargo.arg("--release");
+        }
+        ok(cargo.arg("--").arg(&stage));
         (
             fs::read(&stage).unwrap(),
             fs::metadata(stage).unwrap().permissions(),
@@ -144,43 +143,80 @@ fn main() {}"#,
             .arg("--name")
             .arg(app);
         if compiler {
-            let lib = if cfg!(windows) {
-                "shiki_compiler.dll.lib"
-            } else if cfg!(target_os = "macos") {
-                "libshiki_compiler.dylib"
-            } else {
-                "libshiki_compiler.so"
-            };
-            capture.arg("--compiler-host").arg(
-                Path::new(env!("CARGO_BIN_EXE_shiki"))
-                    .parent()
-                    .unwrap()
-                    .join(lib),
-            );
+            let mut host = library().to_owned();
+            if cfg!(target_env = "msvc") {
+                host.set_extension("dll.lib");
+            }
+            capture.arg("--compiler-host").arg(host);
         }
         ok(&mut capture);
-        let mut executable = root.join(name).join(app);
-        if !compiler {
-            for file in [&executable, &root.join(name).join("artifacts/program.o")] {
-                let bytes = fs::read(file).unwrap();
-                let object = object::File::parse(bytes.as_slice()).unwrap();
-                for symbol in object.symbols().chain(object.dynamic_symbols()) {
-                    let name = symbol.name().unwrap_or("");
-                    assert!(
-                        !name.contains("shiki_host_") && !name.contains("shiki_emit_"),
-                        "{name}"
-                    );
-                }
+        let output = root.join(name);
+        let user = if compiler {
+            let stage2 = output.join(app);
+            let user = output.join("user");
+            ok(tool()
+                .arg("capture")
+                .arg(&stage2)
+                .arg(repo.join("examples/modules/main.shiki"))
+                .arg(&user)
+                .args(["--name", "modules.exe"]));
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(user.join("manifest.json")).unwrap()).unwrap();
+            let bridge = fs::read_to_string(user.join("artifacts/bridge.sha256")).unwrap();
+            assert_eq!(manifest["toolchain"]["bridge_sha256"], bridge);
+            use sha2::{Digest, Sha256};
+            let hash = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+            assert_eq!(bridge, hash(library()));
+            let bootstrap: Value =
+                serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(bootstrap["toolchain"]["bridge_sha256"], bridge);
+            assert_eq!(
+                bootstrap["toolchain"]["compiler_host_sha256"],
+                hash(&output.join("artifacts/compiler_host.c"))
+            );
+            if name == "a" {
+                let reference = output.join("reference");
+                ok(tool()
+                    .arg("capture")
+                    .arg(&stage)
+                    .arg(repo.join("examples/modules/main.shiki"))
+                    .arg(&reference)
+                    .args(["--name", "modules.exe"]));
+                ok(tool()
+                    .arg("compare")
+                    .arg(reference)
+                    .arg(&user)
+                    .arg("--ignore-producer"));
+                fs::write(output.join("fail.shiki"), "fn main() { let r = 1 / 0 }").unwrap();
+                let failed = Command::new(&stage2)
+                    .current_dir(&output)
+                    .args(["run", "fail.shiki"])
+                    .output()
+                    .unwrap();
+                assert!(!failed.status.success());
+                assert!(
+                    String::from_utf8_lossy(&failed.stderr).contains("SHK-R002"),
+                    "{failed:?}"
+                );
+            }
+            user
+        } else {
+            output.clone()
+        };
+        let executable = user.join(if compiler { "modules.exe" } else { app });
+        for file in [&executable, &user.join("artifacts/program.o")] {
+            let bytes = fs::read(file).unwrap();
+            let object = object::File::parse(bytes.as_slice()).unwrap();
+            for symbol in object.symbols().chain(object.dynamic_symbols()) {
+                let name = symbol.name().unwrap_or("");
+                assert!(
+                    !name.contains("shiki_host_") && !name.contains("shiki_emit_"),
+                    "{name}"
+                );
             }
         }
         if compiler {
-            let program = root.join(name).join("modules.exe");
-            ok(Command::new(executable)
-                .arg("build")
-                .arg(repo.join("examples/modules/main.shiki"))
-                .arg("-o")
-                .arg(&program));
-            for entry in fs::read_dir(root.join(name)).unwrap() {
+            for entry in fs::read_dir(&output).unwrap() {
                 let path = entry.unwrap().path();
                 assert!(
                     !path
@@ -191,7 +227,6 @@ fn main() {}"#,
                     "leaked staging directory {path:?}"
                 );
             }
-            executable = program;
         }
         assert_eq!(ok(&mut Command::new(executable)), b"25\n");
     }
