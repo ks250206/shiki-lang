@@ -282,7 +282,7 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
         assert_eq!(text.status.code(), Some(1));
         assert_eq!(
             String::from_utf8_lossy(&text.stderr),
-            "alloc_count=0 free_count=0\n式.shiki:1:4: error[SHK-B002]: allocation failed\n"
+            "alloc_count=0 free_count=0\nretain_count=0 release_count=0\n式.shiki:1:4: error[SHK-B002]: allocation failed\n"
         );
 
         let json_out = Command::new(&exe)
@@ -293,8 +293,10 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
             .unwrap();
         assert_eq!(json_out.status.code(), Some(1));
         let stderr = String::from_utf8(json_out.stderr).unwrap();
-        let (counts_line, diag_line) = stderr.split_once('\n').unwrap();
+        let (counts_line, rest) = stderr.split_once('\n').unwrap();
+        let (rc_line, diag_line) = rest.split_once('\n').unwrap();
         assert_eq!(counts_line, "alloc_count=0 free_count=0");
+        assert_eq!(rc_line, "retain_count=0 release_count=0");
         let parsed: serde_json::Value = serde_json::from_str(diag_line.trim()).unwrap();
         assert_eq!(parsed["code"], "SHK-B002");
         assert_eq!(parsed["message"], "allocation failed");
