@@ -1,0 +1,161 @@
+module tensor
+
+import types
+import types.{Ty}
+import resolve
+import ast
+
+// Keep axes as ordinary type arguments so substitution also specializes
+// symbolic shapes in aliases and generic function signatures.
+pub fn is_tensor(t: Ty) -> Bool {
+  match t { Ty.TyNamed("Tensor", a) => a.len() >= 2, _ => false }
+}
+
+pub fn sized(t: Ty) -> Bool {
+  match t { Ty.TyNamed("Vector", a) => a.len() == 2, Ty.TyNamed("Matrix", a) => a.len() == 3, _ => false }
+}
+
+pub fn construct(text: String) -> Ty {
+  let parts = text.substring(7, text.len() - 1).unwrap().split(", ")
+  let mut args = [types.named(parts[0], [])]
+  for i in 1..<parts.len() { args = args.push(Ty.TyOther(parts[i])) }
+  Ty.TyNamed("Tensor", args)
+}
+
+fn result(t: Ty) -> Ty { Ty.TyResult(t, Ty.TyString) }
+
+pub fn matrix(a: Ty, name: String, b: Ty) -> Option[Ty] {
+  let x = types.parts(a)
+  let mut y = types.parts(b)
+  if !is_tensor(b) || x.len() != 3 || x[0] != y[0] {
+    return None
+  }
+  if name == "matmul" {
+    if y.len() != 3 || x[2] != y[1] {
+      return None
+    }
+    return Some(Ty.TyNamed("Tensor", [x[0], x[1], y[2]]))
+  }
+  if y.len() > 3 || y[1] != x[1] {
+    return None
+  }
+  if x[1] != x[2] && (name == "solve" || types.show(x[1]).to_int().unwrap_or(0) < types.show(x[2]).to_int().unwrap_or(1048577)) {
+    return None
+  }
+  y[1] = x[2]
+  Some(result(Ty.TyNamed("Tensor", y)))
+}
+
+pub fn factor(t: Ty, name: String) -> Option[Ty] {
+  let a = types.parts(t)
+  if a.len() != 3 {
+    return None
+  }
+  let mut k = a[1]
+  if a[1] != a[2] {
+    if name != "svd" {
+      return None
+    }
+    let m = types.show(a[1]).to_int()?
+    let n = types.show(a[2]).to_int()?
+    if m > n { k = a[2] }
+  }
+  let v = Ty.TyNamed("Tensor", [a[0], k])
+  Some(result(match name {
+    "svd" => types.tuple([Ty.TyNamed("Tensor", [a[0], a[1], k]), v, Ty.TyNamed("Tensor", [a[0], k, a[2]])]),
+    "lu" => types.tuple([t, t, t]),
+    "eigh" => types.tuple([v, t]),
+    "determinant" => Ty.TyF64,
+    _ => t,
+  }))
+}
+
+pub fn method(t: Ty, name: String) -> Option[Ty] {
+  if sized(t) {
+    let a = types.parts(t)
+    return match name {
+      "dot" if a.len() == 2 => Some(types.function([t], a[0])),
+      "sum" | "norm" => Some(types.function([], a[0])),
+      "mul_vec" if a.len() == 3 => Some(types.function([Ty.TyNamed("Vector", [a[0], a[2]])], Ty.TyNamed("Vector", [a[0], a[1]]))),
+      _ => None,
+    }
+  }
+  if !is_tensor(t) {
+    return None
+  }
+  let a = types.parts(t)
+  let out = match name {
+    "data" => Ty.TyArray(Ty.TyF64),
+    "shape" => Ty.TyArray(Ty.TyInt),
+    "sum" | "mean" | "max" => Ty.TyF64,
+    "exp" | "sqrt" | "softmax" | "relu" | "tanh" | "stop_gradient" => t,
+    "map" => return Some(types.function([types.function([Ty.TyF64], Ty.TyF64)], t)),
+    "add_bias" if a.len() == 3 => return Some(types.function([Ty.TyNamed("Tensor", [a[0], a[2]])], t)),
+    "transpose" if a.len() == 3 => Ty.TyNamed("Tensor", [a[0], a[2], a[1]]),
+    "row_sum" | "row_mean" | "row_max" if a.len() == 3 => Ty.TyNamed("Tensor", [a[0], a[1]]),
+    "to_csv" if a.len() == 3 => Ty.TyString,
+    _ => return None,
+  }
+  Some(types.function([], out))
+}
+
+fn differentiable(g: resolve.Globals, home: Int, whole: Ty, t: Ty, seen: Array[String]) -> Result[Unit, String] {
+  if t == Ty.TyF64 || t == Ty.TyArray(Ty.TyF64) || is_tensor(t) {
+    return Ok(())
+  }
+  if let Ty.TyNamed(key, args) = t {
+    if key == types.TUPLE {
+      for part in args { differentiable(g, home, whole, part, seen)? }
+      return Ok(())
+    }
+    if let Some(r) = g.records.get(key) {
+      if seen.contains(key) {
+        return Err(types.show(whole) + " contains " + types.show(t))
+      }
+      let md = g.modules[r.home]
+      for s in md.program.structs {
+        if md.prefix + s.name.text != key { continue }
+        if !s.invariants.is_empty() {
+          return Err(key + " has an invariant that a gradient need not satisfy")
+        }
+        if s.affine {
+          return Err(key + " is affine")
+        }
+      }
+      let names = r.fields.iter().map(fn(f: resolve.FieldInfo) { f.name }).collect().sorted()
+      for name in names {
+        for f in r.fields {
+          if f.name != name { continue }
+          if home != r.home && f.visibility == ast.Visibility.Private {
+            return Err("field '" + name + "' of " + key + " is private here")
+          }
+          differentiable(g, home, whole, types.substitute(f.ty, r.generics, args), seen.push(key))?
+        }
+      }
+      return Ok(())
+    }
+  }
+  Err(types.show(whole) + " contains " + types.show(t))
+}
+
+pub fn gradient(g: resolve.Globals, home: Int, t: Ty, name: String) -> Result[Option[Ty], String] {
+  if let Ty.TyNamed(key, _) = t {
+    if key != types.TUPLE && !is_tensor(t) {
+      match g.records.get(key) {
+        Some(r) => for f in r.fields { if f.name == name {
+          return Ok(None)
+        }
+        },
+        None => return Ok(None),
+      }
+    }
+  } else if t != Ty.TyF64 && t != Ty.TyArray(Ty.TyF64) {
+    return Ok(None)
+  }
+  if let Err(why) = differentiable(g, home, t, t, []) {
+    return Err("'" + name + "' needs a struct or tuple whose fields are F64, Array[F64], tensors or such structs and tuples; " + why)
+  }
+  let loss = types.function([t], Ty.TyF64)
+  let out = if name == "value_and_grad" { types.tuple([Ty.TyF64, t]) } else { t }
+  Ok(Some(types.function(if name == "hvp" { [loss, t] } else { [loss] }, result(out))))
+}

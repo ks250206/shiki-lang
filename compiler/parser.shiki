@@ -1,6 +1,7 @@
 module parser
 
 import ast
+import units as si
 import derive
 import layout
 import ast.{Tree, Node, Span, Name, TypeExpr, TypeKind, Effects, Visibility, Attribute, TypeParam, Param, Prototype, Function, Expr, ExprKind, Syntax, Statement, Pattern, Program}
@@ -632,6 +633,11 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
       if !ident(p, i) {
         return invalid(p, i, "expected identifier")
       }
+      let valid = if p.w[i + 1] == "[" { si.prefix(p.w[i].to_lower()) != None } else { si.known(p.w[i]) }
+      if !valid {
+        let d = Diagnostic { code: "SHK-T010", ..error(p.ts[i], "unknown SI unit or prefix") }
+        return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i + 1) }], pos: i }
+      }
       i += 1
       if p.w[i] == "[" {
         let inner = unit_syntax(p, i + 1, depth + 1)
@@ -647,7 +653,8 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
     if p.w[i] == "^" {
       i += 1
       if p.w[i] == "-" { i += 1 }
-      if p.ts[i].kind != Kind.Int {
+      let limit = if p.w[i - 1] == "-" { 32768 } else { 32767 }
+      if p.ts[i].kind != Kind.Int || p.w[i].to_int().unwrap_or(32769) > limit {
         let d = Diagnostic { code: "SHK-T010", ..error(p.ts[i], "expected a signed 16-bit exponent") }
         return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i) }], pos: i }
       }
@@ -935,6 +942,38 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     }
   } else if (w == "Quantity" || w == "Tensor") && i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && (p.w[p.close[i] + 1] == "(" || p.w[p.close[i] + 1] == "." && p.close[i] + 3 < b && p.w[p.close[i] + 2].starts_with("from_")) {
     let end = p.close[i]
+    if w == "Quantity" && i + 3 < end {
+      if p.w[i + 1] != "F64" {
+        return invalid(p, i + 3, "quantities require F64")
+      }
+      let u = unit_syntax(p, i + 3, depth + 1)
+      if has_failure(u.nodes) {
+        return u
+      }
+      if p.w[end + 1] == "." && p.w[end + 2] != "from_csv" {
+        let method = p.w[end + 2]
+        if si.prefix(method.substring(5, method.len()).unwrap()) == None {
+          let d = Diagnostic { code: "SHK-T010", ..error(p.ts[end + 2], "unknown SI input prefix") }
+          return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: end + 2 }
+        }
+      }
+    }
+    if w == "Tensor" && i + 3 < end {
+      if !["F16", "BF16", "F32", "F64"].contains(p.w[i + 1]) {
+        return invalid(p, i + 3, "tensor requires F16, BF16, F32 or F64")
+      }
+      let mut j = i + 3
+      let mut count = 1
+      while j < end {
+        let n = match p.w[j].to_int() { Some(n) => n, None => return invalid(p, j, "expected decimal tensor dimension") }
+        if n <= 0 || n > 1048576 / count || j >= i + 19 {
+          let d = Diagnostic { code: "SHK-T009", ..error(p.ts[a], "expected 1–8 positive dimensions and at most 1048576 elements") }
+          return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: a }
+        }
+        count *= n
+        j += 2
+      }
+    }
     let args = if p.w[end + 1] == "." { end + 3 } else { end + 1 }
     if p.w[args] == "(" && p.close[args] > args && p.close[args] < b {
       nodes = arguments(p, args + 1, p.close[args], depth)
@@ -2746,39 +2785,39 @@ fn unit(p: Input, a: Int, b: Int) -> UnitExpr {
     if i != a { i += 1 }
     if i >= b { break }
     let w = p.w[i]
-    let mut dim = match w { "Celsius" => "Kelvin", "Hz" => "Hertz", "Hour" => "Second", "Gram" => "Kilogram", "eV" => "Joule", _ => w }
-    let mut scale = match w { "Hour" => 3600.0, "Gram" => 0.001, "eV" => 1.602176634e-19, _ => 1.0 }
-    let mut symbol = match w { "Hour" => "h", "Ampere" => "A", "Gram" => "g", "Meter" => "m", "Siemens" => "S", _ => w }
+    let (base, factor, label) = si.unit_name(w)
+    let mut dim = base
+    let mut scale = factor
+    let mut symbol = label
+    let mut offset = match w { "Celsius" => 273.15, "Fahrenheit" => 273.15 - 32.0 * scale, _ => 0.0 }
     if w == "(" || i + 1 < b && p.w[i + 1] == "[" {
       let j = if w == "(" { i } else { i + 1 }
       let inner = unit(p, j + 1, p.close[j])
       dim = inner.dimension
-      scale = inner.scale * match w { "Milli" => 0.001, "Centi" => 0.01, "Kilo" => 1000.0, _ => 1.0 }
-      symbol = match w { "Milli" => "m", "Centi" => "c", "Kilo" => "k", _ => "" } + inner.symbol
+      let (multiplier, prefix) = si.prefix(w.to_lower()).unwrap_or((1.0, ""))
+      scale = inner.scale * multiplier
+      offset = inner.offset
+      let wrapped = w == "(" || ["·", "/", "²", "³", "^"].iter().any(fn(mark: String) { inner.symbol.contains(mark) })
+      symbol = prefix + (if wrapped { "(" + inner.symbol + ")" } else { inner.symbol })
       i = p.close[j]
     }
     i += 1
     if i + 1 < b && p.w[i] == "^" {
-      if p.w[i + 1] == "2" {
-        scale *= scale
-        symbol += "²"
-        if dim == "Meter" { dim = "SquareMeter" }
-      } else if p.w[i + 1] == "-" && i + 2 < b {
-        if dim == "Second" { dim = "Hertz" }
-        i += 1
-      }
+      let negative = p.w[i + 1] == "-"
+      if negative { i += 1 }
+      let n = p.w[i + 1].to_int().unwrap_or(0) * (if negative { -1 } else { 1 })
+      dim = si.power(dim, n)
+      if symbol.contains("/") || symbol.contains("²") || symbol.contains("³") { symbol = "(" + symbol + ")" }
+      symbol += match n { 2 => "²", 3 => "³", _ => "^" + n.to_string() }
+      scale = si.scale_power(scale, n)
       i += 2
     }
     if op != "" {
-      dim = match left.dimension + op + dim {
-        "SquareMeter/Meter" => "Meter", "Volt/Ampere" => "Ohm", "Siemens/Meter" => "SiemensPerMeter",
-        "Ampere*Second" => "Coulomb", "Coulomb/Kilogram" => "kg^-1 s^1 A^1", "Ampere/SquareMeter" => "m^-2 A^1",
-        _ => left.dimension + op + dim,
-      }
+      dim = si.combine(left.dimension, op, dim)
       scale = if op == "/" { left.scale / scale } else { left.scale * scale }
       symbol = left.symbol + (if op == "/" { "/" } else if symbol == "h" && left.symbol.ends_with("A") { "" } else { "·" }) + symbol
     }
-    left = UnitExpr { dimension: dim, scale, symbol, offset: if w == "Celsius" { 273.15 } else { 0.0 } }
+    left = UnitExpr { dimension: dim, scale, symbol, offset }
   }
   left
 }
@@ -3532,7 +3571,7 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     }
     if (n.tag == "Method format_unit" || n.tag == "Method to") && children.len() >= 2 {
       let start = index(p, arena[children[1]].span.start)
-      if ["Milli", "Centi", "Kilo", "eV", "Hour", "Gram", "Celsius"].contains(p.w[start]) {
+      if si.known(p.w[start]) || si.prefix(p.w[start].to_lower()) != None && p.w[start + 1] == "[" {
         let stop = until(p, start, b - 1, [","])
         let u = unit(p, start, stop)
         let at = span(p, start, stop)
@@ -3559,8 +3598,9 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         let u = unit(p, a + 4, end)
         scale = u.scale
         offset = u.offset
-        if method == "from_milli" { scale *= 0.001 }
-        if method == "from_kilo" { scale *= 1000.0 }
+        if method.starts_with("from_") {
+          if let Some((factor, _)) = si.prefix(method.substring(5, method.len()).unwrap()) { scale *= factor }
+        }
         args = ["F64", u.dimension]
       } else {
         for part in words(p, a + 2, end) { args = args.push(part.text) }

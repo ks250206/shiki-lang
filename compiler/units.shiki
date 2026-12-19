@@ -1,0 +1,287 @@
+module units
+
+import types
+import types.{Ty}
+
+// SI exponents in kg, m, s, A, K, mol, cd order (core_types::UNITS).
+const BASE: Array[String] = ["kg", "m", "s", "A", "K", "mol", "cd"]
+fn dimensions() -> Array[(String, Array[Int])] { [
+  ("One", [0, 0, 0, 0, 0, 0, 0]),
+  ("Kilogram", [1, 0, 0, 0, 0, 0, 0]),
+  ("Meter", [0, 1, 0, 0, 0, 0, 0]),
+  ("Second", [0, 0, 1, 0, 0, 0, 0]),
+  ("Ampere", [0, 0, 0, 1, 0, 0, 0]),
+  ("DeltaKelvin", [0, 0, 0, 0, 1, 0, 0]),
+  ("Mole", [0, 0, 0, 0, 0, 1, 0]),
+  ("Candela", [0, 0, 0, 0, 0, 0, 1]),
+  ("Hertz", [0, 0, -1, 0, 0, 0, 0]),
+  ("Newton", [1, 1, -2, 0, 0, 0, 0]),
+  ("Joule", [1, 2, -2, 0, 0, 0, 0]),
+  ("Watt", [1, 2, -3, 0, 0, 0, 0]),
+  ("Volt", [1, 2, -3, -1, 0, 0, 0]),
+  ("Ohm", [1, 2, -3, -2, 0, 0, 0]),
+  ("Hz", [0, 0, -1, 0, 0, 0, 0]),
+  ("Farad", [-1, -2, 4, 2, 0, 0, 0]),
+  ("Siemens", [-1, -2, 3, 2, 0, 0, 0]),
+  ("SiemensPerMeter", [-1, -3, 3, 2, 0, 0, 0]),
+  ("Henry", [1, 2, -2, -2, 0, 0, 0]),
+  ("Coulomb", [0, 0, 1, 1, 0, 0, 0]),
+  ("Pascal", [1, -1, -2, 0, 0, 0, 0]),
+  ("SquareMeter", [0, 2, 0, 0, 0, 0, 0]),
+  ("CubicMeter", [0, 3, 0, 0, 0, 0, 0]),
+  ("MeterPerSecond", [0, 1, -1, 0, 0, 0, 0]),
+]
+}
+
+fn powers(name: String) -> Array[Int] {
+  for (key, v) in dimensions() {
+    if key == name || key == "DeltaKelvin" && name == "Kelvin" {
+      return v
+    }
+  }
+  let mut out = [0, 0, 0, 0, 0, 0, 0]
+  for part in name.split(" ") {
+    if let Some((base, n)) = part.split_once("^") {
+      for i in 0..<BASE.len() {
+        if BASE[i] == base { out[i] = n.to_int().unwrap_or(0) }
+      }
+    }
+  }
+  out
+}
+
+fn canonical(v: Array[Int]) -> String {
+  for (key, d) in dimensions() {
+    if d == v {
+      return key
+    }
+  }
+  let mut terms: Array[String] = []
+  for i in 0..<7 {
+    if v[i] < -32768 || v[i] > 32767 {
+      return ""
+    }
+    if v[i] != 0 { terms = terms.push(BASE[i] + "^" + v[i].to_string()) }
+  }
+  terms.join(" ")
+}
+
+pub fn combine(a: String, op: String, b: String) -> String {
+  let mut x = powers(a)
+  let y = powers(b)
+  for i in 0..<7 { x[i] += if op == "*" { y[i] } else { -y[i] } }
+  canonical(x)
+}
+
+pub fn scale_power(scale: F64, n: Int) -> F64 {
+  let mut exponent = if n < 0 { -n } else { n }
+  let mut factor = scale
+  let mut out = 1.0
+  while exponent > 0 {
+    if exponent % 2 == 1 { out *= factor }
+    factor *= factor
+    exponent /= 2
+  }
+  if n < 0 { 1.0 / out } else { out }
+}
+
+pub fn power(a: String, n: Int) -> String {
+  if n == 1 {
+    return a
+  }
+  if n < -32768 || n > 32767 {
+    return ""
+  }
+  canonical(powers(a).iter().map(fn(x: Int) { x * n }).collect())
+}
+
+pub fn quantity(dim: String) -> Ty { Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyOther(dim)]) }
+pub fn complex(t: Ty) -> Ty { Ty.TyNamed("Complex", [t]) }
+pub fn dim(t: Ty) -> String {
+  match t {
+    Ty.TyNamed("Quantity", args) if args.len() == 2 => types.show(args[1]),
+    _ => "",
+  }
+}
+
+pub fn is_complex(t: Ty) -> Bool {
+  match t { Ty.TyNamed("Complex", args) => args.len() == 1, _ => false }
+}
+
+fn component(t: Ty) -> Ty { if is_complex(t) { types.parts(t)[0] } else { t } }
+
+pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
+  let x = dim(component(a))
+  let y = dim(component(b))
+  let ca = is_complex(a)
+  let cb = is_complex(b)
+  if !ca && !cb && x != "" && y != "" && (op == "+" || op == "-") {
+    if x == "Kelvin" && y == "Kelvin" {
+      if op == "+" {
+        return Err("cannot add two temperatures (Kelvin + Kelvin); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit")
+      }
+      return Ok(Some(quantity("DeltaKelvin")))
+    }
+    if x == "DeltaKelvin" && y == "Kelvin" && op == "-" {
+      return Err("cannot subtract a temperature from a temperature difference (DeltaKelvin - Kelvin); write temperature - difference")
+    }
+    if x != y && powers(x) != powers(y) {
+      return Err("incompatible quantities: " + x + " " + op + " " + y)
+    }
+    return Ok(Some(if y == "Kelvin" { b } else { a }))
+  }
+  if op == "*" || op == "/" {
+    if b == Ty.TyF64 && (ca || x != "") {
+      return Ok(Some(a))
+    }
+    if a == Ty.TyF64 && op == "*" && (cb || y != "") {
+      return Ok(Some(b))
+    }
+    if (ca || x != "" || a == Ty.TyF64 && !cb) && (cb || y != "") {
+      if x == "" && y == "" {
+        return Ok(Some(complex(Ty.TyF64)))
+      }
+      let d = combine(x, op, y)
+      if d == "" {
+        return Err("dimension exponent overflow")
+      }
+      return Ok(Some(if ca || cb { complex(quantity(d)) } else { quantity(d) }))
+    }
+  }
+  Ok(None)
+}
+
+pub fn method(t: Ty, name: String) -> Option[Ty] {
+  if is_complex(t) {
+    return match name {
+      "real" | "imag" | "abs" => Some(types.function([], component(t))),
+      "arg" => Some(types.function([], Ty.TyF64)),
+      "conj" => Some(types.function([], t)),
+      "is_finite" => Some(types.function([], Ty.TyBool)),
+      _ => None,
+    }
+  }
+  if let Ty.TyArray(item) = t {
+    let result = Ty.TyResult(t, Ty.TyString)
+    if dim(item) != "" || item == Ty.TyF64 {
+      if name == "window" {
+        return Some(types.function([Ty.TyString], result))
+      }
+      if name == "rfft" {
+        return Some(types.function([], Ty.TyResult(Ty.TyArray(complex(item)), Ty.TyString)))
+      }
+    }
+    if is_complex(item) && (name == "fft" || name == "ifft") {
+      return Some(types.function([], result))
+    }
+  }
+  if dim(t) == "" {
+    return None
+  }
+  match name {
+    "@to" => Some(types.function([t, Ty.TyF64], Ty.TyF64)),
+    "@format_unit" => Some(types.function([t, Ty.TyF64, Ty.TyString, Ty.TyInt], Ty.TyString)),
+    "abs" => Some(types.function([], t)),
+    "is_finite" => Some(types.function([], Ty.TyBool)),
+    "value" => Some(types.function([], Ty.TyF64)),
+    _ if name.starts_with("in_") && prefix(name.substring(3, name.len()).unwrap()) != None => Some(types.function([], Ty.TyF64)),
+    _ => None,
+  }
+}
+
+pub fn sqrt_dimension(d: String) -> String {
+  let v = powers(d)
+  if v.iter().any(fn(x: Int) { x % 2 != 0 }) {
+    return ""
+  }
+  canonical(v.iter().map(fn(x: Int) { x / 2 }).collect())
+}
+
+// Prefix factors and unit aliases mirror shiki_syntax::parser::units.
+pub fn prefix(name: String) -> Option[(F64, String)] {
+  match name {
+    "quecto" => Some((1e-30, "q")),
+    "ronto" => Some((1e-27, "r")),
+    "yocto" => Some((1e-24, "y")),
+    "zepto" => Some((1e-21, "z")),
+    "atto" => Some((1e-18, "a")),
+    "femto" => Some((1e-15, "f")),
+    "pico" => Some((1e-12, "p")),
+    "nano" => Some((1e-9, "n")),
+    "micro" => Some((1e-6, "µ")),
+    "milli" => Some((1e-3, "m")),
+    "centi" => Some((1e-2, "c")),
+    "deci" => Some((1e-1, "d")),
+    "deca" => Some((1e1, "da")),
+    "hecto" => Some((1e2, "h")),
+    "kilo" => Some((1e3, "k")),
+    "mega" => Some((1e6, "M")),
+    "giga" => Some((1e9, "G")),
+    "tera" => Some((1e12, "T")),
+    "peta" => Some((1e15, "P")),
+    "exa" => Some((1e18, "E")),
+    "zetta" => Some((1e21, "Z")),
+    "yotta" => Some((1e24, "Y")),
+    "ronna" => Some((1e27, "R")),
+    "quetta" => Some((1e30, "Q")),
+    _ => None,
+  }
+}
+
+pub fn unit_name(name: String) -> (String, F64, String) {
+  match name {
+    "Hour" | "h" => ("Second", 3600.0, "h"),
+    "Minute" | "min" => ("Second", 60.0, "min"),
+    "Day" => ("Second", 86400.0, "d"),
+    "Gram" | "g" => ("Kilogram", 1e-3, "g"),
+    "Liter" | "Litre" | "L" => ("CubicMeter", 1e-3, "L"),
+    "ElectronVolt" | "eV" => ("Joule", 1.602176634e-19, "eV"),
+    "Angstrom" | "Å" => ("Meter", 1e-10, "Å"),
+    "Atmosphere" | "atm" => ("Pascal", 101325.0, "atm"),
+    "Bar" | "bar" => ("Pascal", 1e5, "bar"),
+    "Celsius" => ("Kelvin", 1.0, "°C"),
+    "Fahrenheit" => ("Kelvin", 5.0 / 9.0, "°F"),
+    "DeltaCelsius" => ("DeltaKelvin", 1.0, "Δ°C"),
+    "DeltaFahrenheit" => ("DeltaKelvin", 5.0 / 9.0, "Δ°F"),
+    "Hz" => ("Hertz", 1.0, "Hz"),
+    _ => (name, 1.0, match name {
+      "One" => "1",
+      "Kilogram" => "kg",
+      "Meter" => "m",
+      "Second" => "s",
+      "Ampere" => "A",
+      "Kelvin" => "K",
+      "DeltaKelvin" => "ΔK",
+      "Mole" => "mol",
+      "Candela" => "cd",
+      "Hertz" => "Hz",
+      "Newton" => "N",
+      "Joule" => "J",
+      "Watt" => "W",
+      "Volt" => "V",
+      "Ohm" => "Ω",
+      "Farad" => "F",
+      "Siemens" => "S",
+      "SiemensPerMeter" => "S/m",
+      "Henry" => "H",
+      "Coulomb" => "C",
+      "Pascal" => "Pa",
+      "SquareMeter" => "m²",
+      "CubicMeter" => "m³",
+      "MeterPerSecond" => "m/s",
+      _ => name,
+    }),
+  }
+}
+
+pub fn known(name: String) -> Bool {
+  let (d, _, _) = unit_name(name)
+  if d == "Kelvin" {
+    return true
+  }
+  for (key, _) in dimensions() { if d == key {
+    return true
+  }
+  }
+  false
+}

@@ -1023,7 +1023,6 @@ const KNOWN_GAPS: &[&str] = &[
     "examples/layouts/chain.shiki",
     "examples/layouts/compact.shiki",
     // Codecs and SoA.
-    "examples/exchange.shiki",
     "tests/conformance/codecs.shiki",
     "tests/conformance/generic-codecs-only.shiki",
     "tests/conformance/generic-codecs.shiki",
@@ -1031,36 +1030,43 @@ const KNOWN_GAPS: &[&str] = &[
     "tests/conformance/std-toml-codecs.shiki",
     "tests/conformance/std-yaml-codecs.shiki",
     "tests/conformance/std-yaml-text.shiki",
-    // Tensor syntax and numeric operations.
-    "examples/autodiff/train.shiki",
-    "examples/curvature.shiki",
-    "examples/kernel.shiki",
-    "examples/power.shiki",
-    "examples/precision.shiki",
-    "tests/conformance/tensor-map.shiki",
-    "tests/conformance/tensor-scalar-ops.shiki",
-    // Tensors, autodiff and numeric towers.
-    "examples/calibration/fit.shiki",
-    "examples/interop/tensor.shiki",
-    "examples/tensor_grad.shiki",
-    "tests/conformance/autodiff-parity.shiki",
-    "tests/conformance/complex.shiki",
-    "tests/conformance/struct-grad.shiki",
-    "tests/conformance/tensor-factorizations.shiki",
-    "tests/conformance/tensor-scalar-grad.shiki",
-    // Tensor and quantity operations in mixed programs.
-    "examples/type_system.shiki",
-    "tests/conformance/collection-numeric-additions.shiki",
-    "tests/conformance/language-fixes.shiki",
-    // Units of measure.
-    "examples/complex.shiki",
-    "examples/fft/signal.shiki",
-    "examples/measurements.shiki",
-    "examples/resistance.shiki",
-    "examples/science.shiki",
-    "tests/conformance/direct-structs-quantities.shiki",
-    "tests/conformance/json-serde.shiki",
 ];
+
+#[test]
+fn scientific_types() {
+    assert_same(&[
+        "fn f(a: Tensor[F64, 0]) {}",
+        "fn f(a: Tensor[F64, Int]) {}",
+        "fn f(a: Vector[F64, 0]) {}",
+        "fn f(a: Quantity[F64, Foo]) {}",
+        "fn f(a: Tensor[F64, 1]) { let b = -a }",
+        "fn f(a: Quantity[F64, Meter]) { let b = a.to(Second) }",
+        "fn f(a: Complex[Int]) {}",
+        "fn f() -> F64 { Quantity[F64, Micro[Meter]](2.0).to(Nano[Meter]) }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, Meter] { x.pow(2).sqrt() }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, Meter ^ -2] { x.powi(-2) }",
+        "fn f(x: Quantity[F64, Meter], y: Quantity[F64, Second]) -> F64 { (x + y).value() }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, Second] { x }",
+        "fn f(x: Quantity[F64, Meter]) -> F64 { x.sqrt().value() }",
+        "fn f(x: Quantity[F64, Meter]) -> Quantity[F64, CubicMeter] { x ** 3 }",
+        "fn f(x: Quantity[F64, Meter], n: Int) -> F64 { x.pow(n).value() }",
+        "fn f(x: Quantity[F64, Meter]) -> F64 { x.to(Milli[Second]) }",
+        "fn f(x: Quantity[F64, Meter]) -> F64 { x.to(Milli[Meter]) }",
+        "fn f(x: Quantity[F64, Meter], y: Quantity[F64, Second]) { let z = Complex(x, y) }",
+        "fn f(a: Tensor[F32, 2], b: Tensor[F64, 2]) { let z = a + b }",
+        "fn f(a: Tensor[F32, 2]) -> Tensor[F32, 3] { a }",
+        "fn f(a: Tensor[F32, 2]) { let z = 1.0 - a }",
+        "fn f(a: Tensor[F32, 2, 3]) { let z = a.matmul(a) }",
+        "fn f(a: Tensor[F32, 2, 3]) { let z = a.inverse() }",
+        "fn f(a: Tensor[F64, 3]) { let z = a.transpose() }",
+        "fn f() { let z = Tensor[F64, 2]([1.0]) }",
+        "fn f() { let z = Tensor[Int, 2]([1.0, 2.0]) }",
+        "fn f() { let z = Tensor[F64, 0]([]) }",
+        "struct P { x: Int } fn f(p: P) { let z = p.grad(fn(x: P) { 1.0 }) }",
+        "fn f(p: Tensor[F64, 2]) { let z = p.grad(fn(x: Tensor[F64, 2]) { x }) }",
+        "fn f(p: Tensor[F64, 2]) { let z = p.grad(fn(x: Int) { 1.0 }) }",
+    ]);
+}
 
 /// `compiler/signatures.shiki` lists the built-in method table of
 /// `shiki_interpreter::prelude::signatures`, entry for entry and in order.

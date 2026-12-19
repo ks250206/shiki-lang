@@ -191,6 +191,9 @@ fn compare(names: &[String], cases: &[String]) -> Vec<String> {
                 .unwrap()
         });
         if syntax.trim_end() != parsed.trim_end() {
+            if std::env::var("SHIKI_SELFHOST_REPORT").is_ok() {
+                eprintln!("{}", mismatch(name, &parsed, syntax));
+            }
             gaps.push(name.clone());
             let (want, got) = (stage_lines(&want), stage_lines(got));
             if got != want {
@@ -244,12 +247,10 @@ fn repository_corpus() {
     // and Process.run as built-in calls. Keep it out of the gap list.
     let known = [
         "collections.shiki",
-        "constants.shiki",
         "exact.shiki",
         "http.shiki",
         "nanoid.shiki",
         "optimize.shiki",
-        "stats.shiki",
         "text.shiki",
         "time.shiki",
         "ulid.shiki",

@@ -15,6 +15,7 @@ import ast.{Name, Span, TypeExpr, TypeKind, Program, Visibility, Syntax, ExprKin
 import parser
 import comptime
 import types
+import units
 import types.{Ty, Row}
 import signatures
 import suggest
@@ -686,7 +687,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
             None => (),
           }
           let mut lowered: Array[Ty] = []
-          for a in args { lowered = lowered.push(lower(g, m, generics, a)?) }
+          for a in args { lowered = lowered.push(if g.aliases.contains_key(q) { axis(g, m, generics, a)? } else { lower(g, m, generics, a)? }) }
           match g.aliases.get(q) {
             Some(alias) => {
               let target = lower(g, alias.home, alias.generics, alias.target)?
@@ -709,6 +710,13 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
 }
 
 fn argument_count(site: Loc, text: String) -> Problem { problem("SHK-T002", site, "wrong number of type arguments for " + text.replace("::", ".")) }
+
+pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
+  match t.kind {
+    TypeKind.Const(n) => Ok(Ty.TyOther(n.text)),
+    _ => lower(g, m, generics, t),
+  }
+}
 
 fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
   let mut out: Array[Ty] = []
@@ -755,9 +763,33 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if text == "StrView" {
     return if count == 0 { Ok(Ty.TyStrView) } else { Err(problem("SHK-T002", site, "StrView takes no type arguments")) }
   }
-  // Types of later stages (tensors, quantities, shared cells, layouts),
-  // kept by their text.
-  if ["Tensor", "Quantity", "Vector", "Matrix", "Complex", "Soa", "Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
+  if text == "Quantity" && count == 2 {
+    return Ok(units.quantity(head(args[1])))
+  }
+  if text == "Complex" && count == 1 {
+    let item = lower(g, m, generics, args[0])?
+    if item != Ty.TyF64 && units.dim(item) == "" {
+      return Err(problem("SHK-T010", site, "Complex requires F64 or a quantity with F64 components"))
+    }
+    return Ok(units.complex(item))
+  }
+  if ["Tensor", "Vector", "Matrix"].contains(text) && count >= 2 {
+    let mut items = [lower(g, m, generics, args[0])?]
+    for i in 1..<count {
+      match args[i].kind {
+        TypeKind.Const(_) => (),
+        TypeKind.Named(n, _) if generics.contains(n.text) => (),
+        _ => return Err(problem("SHK-T002", at(site.file, args[i].span), "expected a decimal Nat or a const parameter")),
+      }
+      items = items.push(axis(g, m, generics, args[i])?)
+    }
+    let t = Ty.TyNamed(text, items)
+    if types.shape_size(t) == 0 {
+      return Err(problem("SHK-T009", site, "expected " + (if text == "Tensor" { "1–8 " } else { "" }) + "positive dimensions and at most 1048576 elements"))
+    }
+    return Ok(t)
+  }
+  if ["Soa", "Channel", "Mutex", "Atomic"].contains(text) && count > 0 {
     return Ok(types.named(text, lower_all(g, m, generics, args)?))
   }
   if count > 0 {
@@ -1168,7 +1200,9 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
         if field {
           return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + shown))
         }
-        table = table.insert(member_key(g, m, i, member), signature(g, m, owner + "." + member, outer, f)?)
+        let sig = signature(g, m, owner + "." + member, outer, f)?
+        let result = associated_type(g, m, i, sig.result)?
+        table = table.insert(member_key(g, m, i, member), FnSig { result, ..sig })
       }
       g.methods = g.methods.insert(owner, table)
     }

@@ -11,6 +11,8 @@ import ast
 import comptime
 import ast.{Name, Span, Expr, ExprKind, Syntax, Statement, Pattern, TypeExpr, TypeKind, Visibility}
 import types
+import units
+import tensor
 import types.{Ty, Row, Inf}
 import resolve
 import suggest
@@ -169,7 +171,7 @@ fn enum_collection(st: St, t: Ty) -> Bool {
 }
 
 fn set_hint(st: St, expected: Ty) -> St {
-  let keep = mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected)
+  let keep = tensor.sized(expected) || mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected)
   St { hint: if keep { Some(res(st, expected)) } else { None }, ..st }
 }
 
@@ -336,7 +338,14 @@ fn explicit_call(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) -> Resul
   if written.len() != count {
     return Err(type_argument_count(st, n.span, owner, count, written.len()))
   }
-  let values = written_lowered(st, owner.replace("@", "."), written)?
+  let mut values: Array[Ty] = []
+  for i in 0..<count {
+    if sig.function.signature.generics[i].constant {
+      values = values.push(resolve.axis(st.g, st.m, st.generics, written[i])?)
+    } else {
+      values = values.concat(written_lowered(st, owner.replace("@", "."), [written[i]])?)
+    }
+  }
   Ok(instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect()))
 }
 
@@ -456,7 +465,7 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
 
 fn invalid(st: St, s: Span, op: String, t: Ty) -> Problem {
   let hint = match t {
-    Ty.TyNamed(q, _) if q != types.TUPLE && operator_name(op) != "" => "; implement " + operator_name(op) + " for " + types.show(t),
+    Ty.TyNamed(q, _) if q != types.TUPLE && !scientific(t) && !tensor.sized(t) && operator_name(op) != "" => "; implement " + operator_name(op) + " for " + types.show(t),
     _ => "",
   }
   fail(st, s, "SHK-T001", "operator '" + op + "' is not defined for " + types.show(t) + hint)
@@ -760,6 +769,31 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
       let inner = bind(St { contract: true, ..st }, key, t, false)
       let (next, _) = expect(inner, c[c.len() - 1], Ty.TyBool)?
       Ok((St { contract: st.contract, locals: st.locals, ..next }, Ty.TyBool))
+    },
+    ExprKind.Construct(text, csv) => {
+      let input = c[0]
+      if text.starts_with("Quantity[") {
+        let (st, _) = expect(st, input, Ty.TyF64)?
+        return Ok((st, units.quantity(text.substring(14, text.len() - 1).unwrap())))
+      }
+      let t = tensor.construct(text)
+      let size = types.shape_size(t)
+      if size == 0 {
+        return Err(fail(st, e.span, "SHK-T009", "expected 1–8 positive dimensions and at most 1048576 elements"))
+      }
+      if csv {
+        if types.parts(t).len() != 3 {
+          return Err(fail(st, e.span, "SHK-T009", "CSV requires a rank-2 tensor"))
+        }
+        let (st, _) = expect(st, input, Ty.TyString)?
+        return Ok((st, Ty.TyResult(t, Ty.TyString)))
+      }
+      let actual = st.arena[input].children.len()
+      if is_array_literal(st, input) && actual != size {
+        return Err(fail(st, st.arena[input].span, "SHK-T009", format("expected {} elements, found {}", size, actual)))
+      }
+      let (st, _) = expect(st, input, Ty.TyArray(Ty.TyF64))?
+      Ok((st, t))
     },
     ExprKind.Unit => Ok((st, Ty.TyUnit)),
     ExprKind.Lit(v) => Ok((st, literal(v, hint))),
@@ -1130,6 +1164,22 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     },
     None => (),
   }
+  if n.text == "Complex" && !st.g.functions.contains_key(n.text) && !st.g.variants.contains_key(n.text) {
+    arity(st, n, 2, args.len())?
+    let (st, a) = expr(st, args[0])?
+    let (st, b) = expr(st, args[1])?
+    if a == Ty.TyNever || b == Ty.TyNever {
+      return Ok((st, Ty.TyNever))
+    }
+    if scientific(a) && scientific(b) && a != b {
+      return Err(fail(st, n.span, "SHK-T010", "Complex components require identical dimensions"))
+    }
+    let (st, t) = join(st, a, b, n.span)?
+    if t != Ty.TyF64 && units.dim(t) == "" {
+      return Err(fail(st, n.span, "SHK-T010", "Complex requires F64 or a quantity with F64 components"))
+    }
+    return Ok((st, units.complex(t)))
+  }
   // `.Running(n)` (#447).
   if n.text.starts_with(".") {
     let (st, owner, params) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), hint, n.span)?
@@ -1169,6 +1219,14 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
     return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
+  }
+  if n.text == "Csv.decode" {
+    let (st, row) = fresh(st)
+    return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyArray(row), Ty.TyString)), args, false)
+  }
+  if n.text == "EnumSet.from_array" {
+    let (st, item) = fresh(st)
+    return apply(st, n, types.function([Ty.TyArray(item)], Ty.TyEnumSet(item)), args, false)
   }
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
@@ -1326,6 +1384,11 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
                 }
               }
               if result == Ty.TyOther(b.param.text + ".Output") && types.is_numeric(actual) { result = actual }
+              if let Ty.TyOther(path) = result {
+                if let Some((owner, item)) = path.split_once(".") {
+                  if owner == b.param.text { result = projection(st, actual, name, item)? }
+                }
+              }
               let fixed = match actual {
                 Ty.TyFixed(w) => !s.asynchronous && (["Add", "Sub", "Mul", "Div", "Rem"].contains(name) || name == "Neg" && w.starts_with("I")),
                 _ => false,
@@ -2076,6 +2139,83 @@ fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
 }
 
 fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
+  if tensor.is_tensor(t) {
+    if ["matmul", "solve", "least_squares"].contains(n.text) {
+      arity(st, n, 1, args.len())?
+      let (st, b) = expr(st, args[0])?
+      if let Some(out) = tensor.matrix(t, n.text, b) {
+        if tensor.is_tensor(out) && types.shape_size(out) == 0 {
+          return Err(fail(st, n.span, "SHK-T009", "expected 1–8 positive dimensions and at most 1048576 elements"))
+        }
+        return Ok((st, out))
+      }
+      return Err(fail(st, n.span, "SHK-T009", n.text + " shape or dtype mismatch: " + types.show(t) + " and " + types.show(b)))
+    }
+    if ["inverse", "determinant", "lu", "cholesky", "eigh", "svd"].contains(n.text) {
+      arity(st, n, 0, args.len())?
+      if let Some(out) = tensor.factor(t, n.text) {
+        return Ok((st, out))
+      }
+      return Err(fail(st, n.span, "SHK-T009", n.text + " incompatible matrix shape: " + types.show(t)))
+    }
+  }
+  if ["grad", "value_and_grad", "hvp"].contains(n.text) {
+    match tensor.gradient(st.g, st.m, t, n.text) {
+      Ok(Some(sig)) => return apply(st, n, sig, args, true),
+      Err(message) => return Err(fail(st, n.span, "SHK-T009", message)),
+      _ => (),
+    }
+  }
+  if let Some(sig) = tensor.method(t, n.text) {
+    return apply(st, n, sig, args, true)
+  }
+  let dim = units.dim(t)
+  if dim != "" {
+    if n.text == "sqrt" {
+      let d = units.sqrt_dimension(dim)
+      if d == "" {
+        return Err(fail(st, n.span, "SHK-T010", "quantity sqrt requires even unit exponents"))
+      }
+      return apply(st, n, types.function([], units.quantity(d)), args, true)
+    }
+    if n.text == "pow" || n.text == "powi" {
+      arity(st, n, 1, args.len())?
+      return apply(st, n, types.function([Ty.TyInt], quantity_power(st, dim, args[0])?), args, true)
+    }
+    if n.text == "min" || n.text == "max" {
+      arity(st, n, 1, args.len())?
+      let (st, b) = expr(st, args[0])?
+      if b != t && b != Ty.TyNever {
+        return Err(fail(st, st.arena[args[0]].span, "SHK-T010", "expected " + types.show(t) + ", found " + types.show(b)))
+      }
+      return Ok((st, t))
+    }
+    if (n.text == "@to" || n.text == "@format_unit") && !args.is_empty() {
+      if let Some(ExprKind.Construct(text, _)) = kind_of(st, args[0]) {
+        let target = text.substring(14, text.len() - 1).unwrap()
+        if dim != target {
+          return Err(fail(st, st.arena[args[0]].span, "SHK-T010", "cannot convert " + dim + " to " + target))
+        }
+      }
+    }
+  }
+  if let Some(sig) = units.method(t, n.text) {
+    return apply(st, n, sig, args, true)
+  }
+  if let Ty.TyIter(item) = t {
+    if st.g.has_impls && args.len() == 1 && (n.text == "zip" || n.text == "chain") {
+      let (next, rhs) = expr(st, args[0])?
+      if let Ty.TyNamed(_, _) = rhs {
+        if implemented(next, rhs, "Iterator") {
+          let other = projection(next, rhs, "Iterator", "Item")?
+          if n.text == "zip" {
+            return Ok((next, Ty.TyIter(types.tuple([item, other]))))
+          }
+          return Ok((unify_at(next, item, other, st.arena[args[0]].span)?, t))
+        }
+      }
+    }
+  }
   // Sequence views retain their element type across a further subview.
   let view = match t {
     Ty.TyArray(a) => Some(Ty.TySlice(a)),
@@ -2243,6 +2383,9 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
         },
         None => (),
       }
+      if scientific(t) || tensor.sized(t) {
+        return Err(unknown_method(st, n, t))
+      }
       let field = match field_type(st, t, n) {
         Ok(f) => f,
         Err(p) => {
@@ -2389,6 +2532,20 @@ fn index(st: St, base: Int, at: Int) -> Out {
 }
 
 fn array(st: St, items: Array[Int], hint: Option[Ty]) -> Out {
+  if let Some(t) = hint {
+    if tensor.sized(t) {
+      let axes = types.parts(t)
+      let item = if axes.len() == 2 { axes[0] } else { Ty.TyNamed("Vector", [axes[0], axes[2]]) }
+      if types.show(axes[1]) == items.len().to_string() {
+        let mut st = st
+        for i in items {
+          let (next, _) = expect(st, i, item)?
+          st = next
+        }
+        return Ok((st, t))
+      }
+    }
+  }
   let (st, element) = match hint {
     Some(Ty.TyArray(item)) => (st, item),
     _ => fresh(st),
@@ -2449,6 +2606,8 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     Ty.TyFixed(w) => w.starts_with("I"),
     Ty.TyNever => true,
     Ty.TyVar(_) => op == "-",
+    Ty.TyArray(item) => types.is_numeric(item),
+    Ty.TyNamed(_, _) => units.dim(t) != "" || units.is_complex(t),
     _ => false,
   }
   if !negatable && candidates(st, t).contains("Neg") {
@@ -2749,6 +2908,12 @@ fn join(st: St, a: Ty, b: Ty, s: Span) -> Out {
 }
 
 fn comparable(t: Ty) -> Bool {
+  if let Ty.TyNamed("@tuple", _) = t {
+    return ordered(t)
+  }
+  if units.dim(t) != "" {
+    return true
+  }
   match t {
     Ty.TyInt => true,
     Ty.TyF64 => true,
@@ -2767,6 +2932,18 @@ fn operator_name(op: String) -> String {
     "&" => "BitAnd", "|" => "BitOr", "^" => "BitXor", "<<" => "Shl", ">>" => "Shr",
     _ => "",
   }
+}
+
+fn scientific(t: Ty) -> Bool { tensor.is_tensor(t) || units.dim(t) != "" || units.is_complex(t) }
+
+fn quantity_power(st: St, d: String, id: Int) -> Result[Ty, Problem] {
+  if let Some(ExprKind.Lit(lexer.Literal.Int(n))) = kind_of(st, id) {
+    let out = units.power(d, n)
+    if out != "" {
+      return Ok(units.quantity(out))
+    }
+  }
+  Err(fail(st, st.arena[id].span, "SHK-T010", "quantity power requires a literal integer and dimensions within the signed 16-bit range"))
 }
 
 fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
@@ -2898,6 +3075,46 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
           }
         }
       }
+    }
+  }
+  let x = res(st, a)
+  let y = res(st, b)
+  if ["+", "-", "*", "/"].contains(op) {
+    if tensor.sized(x) && (types.parts(x)[0] == y || x == y) {
+      return Ok((st, x))
+    }
+    if let Ty.TyArray(item) = x {
+      if types.is_numeric(item) && (item == y || x == y) {
+        return Ok((st, x))
+      }
+    }
+  }
+  if scientific(x) || scientific(y) {
+    if op == "**" && units.dim(x) != "" {
+      return Ok((st, quantity_power(st, units.dim(x), right)?))
+    }
+    let tensors = tensor.is_tensor(x) || tensor.is_tensor(y)
+    if tensors && ["+", "-", "*", "/"].contains(op) {
+      if y == Ty.TyF64 {
+        return Ok((st, x))
+      }
+      if x == Ty.TyF64 {
+        if op == "+" || op == "*" {
+          return Ok((st, y))
+        }
+        return Err(fail(st, st.arena[left].span, "SHK-T009", "cannot compute F64 " + op + " " + types.show(y) + "; write the tensor on the left, as in t * -1.0 + k"))
+      }
+    }
+    match units.arithmetic(x, op, y) {
+      Err(message) => return Err(fail(st, st.arena[right].span, "SHK-T010", message)),
+      Ok(Some(out)) => return Ok((st, out)),
+      _ => (),
+    }
+    if scientific(x) && scientific(y) && x != y {
+      return Err(fail(st, st.arena[right].span, if tensors { "SHK-T009" } else { "SHK-T010" }, "incompatible numeric types: " + types.show(x) + " and " + types.show(y)))
+    }
+    if x == y && (op == "+" || op == "-" || tensors && (op == "*" || op == "/")) {
+      return Ok((st, x))
     }
   }
   let diverges = a == Ty.TyNever || b == Ty.TyNever
@@ -3286,6 +3503,16 @@ fn violates(program: ast.Program, r: ast.Struct, values: Map[String, comptime.Co
 }
 
 fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name, keys: Array[String], c: Array[Int], hint: Option[Ty]) -> Out {
+  if n.text == "EnumMap" {
+    if let Some(Ty.TyEnumMap(key, value)) = hint {
+      let mut st = st
+      for id in c {
+        let (next, _) = expect(st, id, value)?
+        st = next
+      }
+      return Ok((st, Ty.TyEnumMap(key, value)))
+    }
+  }
   // `.Rect { w: 1.0, h: 2.0 }` (#447).
   if n.text.starts_with(".") {
     let short = n.text.substring(1, n.text.len()).unwrap()
@@ -3790,7 +4017,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   }
   let (st, actual) = expect(st, c[c.len() - 1], rhs)?
   if op != "=" {
-    let compound = op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
+    let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
     if !compound && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
       return Err(invalid(st, target.span, op, current))
     }
