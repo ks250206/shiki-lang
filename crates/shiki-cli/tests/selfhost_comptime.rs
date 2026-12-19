@@ -2,7 +2,8 @@
 //! `comptime.evaluate(parser.parse_syntax(s))` against
 //! `shiki_syntax::parse_file(s, 0)`, the Rust program after macro
 //! expansion, `const` evaluation and `comptime` folding but before generic
-//! trait instantiation.
+//! trait instantiation. The checked driver then compares evaluate_all against
+//! parse + check, including the interpreter's deferred rewrites.
 #[path = "selfhost/literal.rs"]
 mod literal;
 #[path = "selfhost/program.rs"]
@@ -97,6 +98,9 @@ print(syntax)
 let report = match parsed {
   Ok(p) => match comptime.evaluate(p) {
     Ok(e) => {
+      for i in 0..<e.program.arena.len() {
+        for child in e.program.arena[i].children { assert child >= 0 && child < i }
+      }
       let lines = comptime.describe(e)
       if lines.is_empty() { "" } else { lines.join("\n") + "\n" }
     },
@@ -492,4 +496,230 @@ fn runtime_like_failures() {
     .to_vec();
     let (names, cases) = named(cases);
     assert!(compare(&names, &cases).is_empty());
+}
+
+const CHECKED_DRIVER: &str = r#"
+let report = match parser.parse_syntax(s) {
+  Err(d) => ast.diagnostic(d),
+  Ok(parsed) => match comptime.evaluate_all(parsed) {
+    Err(d) => ast.diagnostic(d),
+    Ok(stage) => {
+      assert stage.deferred.is_empty()
+      let p = stage.program
+      for i in 0..<p.arena.len() {
+        for child in p.arena[i].children { assert child >= 0 && child < i }
+      }
+      let f = p.functions[p.functions.len() - 1]
+      ast.expressions(ast.Program { functions: [f], ..p }).join("\n")
+    },
+  },
+}
+println(report.len())
+print(report)"#;
+
+fn checked_reference(source: &str) -> String {
+    let program = shiki_syntax::parse(source).unwrap();
+    let checked = match shiki_interpreter::check(&program) {
+        Ok(c) => c,
+        Err(d) => return diagnostic(&d),
+    };
+    let body = &program.functions.last().unwrap().body;
+    let mut out = String::new();
+    if program.deferred_comptime.is_empty() {
+        expression(body, &mut out);
+    } else {
+        let shiki_syntax::ExprKind::Block(_, Some(tail)) = &body.kind else {
+            panic!("expected probe tail")
+        };
+        expression(
+            checked.rewrite(tail).expect("missing comptime rewrite"),
+            &mut out,
+        );
+        out.push_str(&format!("Block 1 {} {}\n", body.span.start, body.span.end));
+    }
+    out
+}
+
+fn post_check(cases: Vec<String>) {
+    let output = run(&cases, CHECKED_DRIVER);
+    let mut parts = output.as_str();
+    let mut errors = vec![];
+    for source in &cases {
+        let got = frame(&mut parts);
+        let want = checked_reference(source);
+        if want.trim_end() != got {
+            errors.push(mismatch(
+                &source.chars().take(135).collect::<String>(),
+                &want,
+                got,
+            ));
+        }
+    }
+    assert!(parts.is_empty());
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn checked_values_and_errors() {
+    let mut cases = vec![std::fs::read_to_string(root().join("examples/comptime.shiki")).unwrap()];
+    for (defs, ty, expr) in [
+        (
+            "fn fact(n: Int) -> Int { if n == 0 { 1 } else { n * fact(n - 1) } }",
+            "Int",
+            "fact(5)",
+        ),
+        (
+            "fn sum(n: Int) -> Int { let mut i = 0; let mut x = 0; while i < n { x += i; i += 1 }; x }",
+            "Int",
+            "sum(8)",
+        ),
+        (
+            "struct P { a: Int, b: Bool } fn point() -> P { P { b: true, a: 7 } }",
+            "P",
+            "point()",
+        ),
+        (
+            "enum E { A(Int), B } fn make() -> E { A(9) }",
+            "E",
+            "make()",
+        ),
+        (
+            "enum E { A(Int), B } fn get(e: E) -> Int { match e { A(x) => x, B => 0 } }",
+            "Int",
+            "get(A(5))",
+        ),
+        (
+            "fn pair() -> (Int, Bool) { (1, true) }",
+            "(Int, Bool)",
+            "pair()",
+        ),
+        (
+            "fn values() -> Array[Int] { [1, 2, 3] }",
+            "Array[Int]",
+            "values()",
+        ),
+        (
+            "fn greet(x: String) -> String { x + \"!\" }",
+            "String",
+            "greet(\"hi\")",
+        ),
+        ("", "Int", "if false { println(\"x\") } else { 1 }"),
+        ("", "Unit", "println(\"x\")"),
+        ("", "Int", "x + 1"),
+        ("", "String", "Fs.read_text(\"a\")"),
+        (
+            "fn say() effects { Console } { println(1) }",
+            "Unit",
+            "say()",
+        ),
+        ("fn id(n: Int) -> Int { n }", "Int", "id(true)"),
+        ("fn id(n: Int) -> Int { n }", "Int", "id(1) + true"),
+        ("fn bad(x: F64) -> F64 { 1.0 / x }", "F64", "bad(0.0)"),
+        ("fn bad(x: Int) -> Int { 1 / x }", "Int", "bad(0)"),
+        (
+            "fn bad(x: Int) -> Int { x + 1 }",
+            "Int",
+            "bad(9223372036854775807)",
+        ),
+        ("fn bad(x: Int) -> Int { [1, 2][x] }", "Int", "bad(2)"),
+        ("fn bad() -> Int { assert false; 1 }", "Int", "bad()"),
+        ("fn bad(n: Int) -> Int { assert n > 0; n }", "Int", "bad(0)"),
+        ("fn bad(n: Int) -> Int { 4 % n }", "Int", "bad(0)"),
+        ("fn id(x: Char) -> Char { x }", "Char", "id('a')"),
+        ("fn noop() { }", "Unit", "noop()"),
+        ("fn id(x: F64) -> F64 { x }", "F64", "id(1.25)"),
+        (
+            "const N: Int = 4\nfn inc(x: Int) -> Int { x + 1 }",
+            "Int",
+            "inc(N)",
+        ),
+        ("", "Int", "match true { true => 1, false => println(1) }"),
+        ("", "Int", "return 1"),
+        ("", "Int", "for i in 0..<3 { }; 1"),
+        ("", "Int", "break"),
+        ("", "Int", "let x = 1; x = 2; x"),
+        ("", "Int", "await g()"),
+        ("", "Int", "unknown_fn(1)"),
+        (
+            "fn flag() -> Bool { true }",
+            "Bool",
+            "if false { flag() + true } else { false }",
+        ),
+        (
+            "fn id(x: Int) -> Int { x }",
+            "Int",
+            "if false { id(true) } else { 1 }",
+        ),
+        (
+            "fn sum(n: Int) -> Int { let mut s = 0; for i in 0..<n { s += i }; s }",
+            "Int",
+            "sum(7)",
+        ),
+        (
+            "fn pair() -> (Int, Int) { (1, 2) }",
+            "Int",
+            "let (a, b) = pair(); a + b",
+        ),
+        ("fn bad() -> F64 { F64.NAN }", "F64", "bad()"),
+        (
+            "fn text(n: Int) -> String { \"abc\".repeat(n) }",
+            "String",
+            "text(3)",
+        ),
+        (
+            "extern \"C\" fn c(x: Int) -> Int effects { Unsafe }",
+            "Int",
+            "c(1)",
+        ),
+        (
+            "fn bad(n: Int) -> Int { if false { println(n) }; n }\nfn middle() -> Int { bad(1) }",
+            "Int",
+            "middle()",
+        ),
+        (
+            "fn f(n: Int) -> Int { if n == 0 { return 1 }; n * f(n - 1) }",
+            "Int",
+            "f(4)",
+        ),
+        ("", "Int", "let f = fn(x: Int) -> Int { x }; 1"),
+    ] {
+        cases.push(format!(
+            "{defs}\nfn probe(x: Int) -> {ty} {{ comptime {{ {expr} }} }}"
+        ));
+    }
+    cases.push("fn probe() -> Int { let local = 1; comptime { local + 1 } }".into());
+    post_check(cases);
+}
+
+#[test]
+fn checked_limits() {
+    let mut cases = vec![];
+    for (ty, body) in [
+        ("Int", "while true { }; 1"),
+        ("Int", "build()"),
+        ("String", "\"x\".repeat(65537)"),
+        (
+            "Array[Int]",
+            "let mut a: Array[Int] = []; while a.len() < 4097 { a = a.push(1) }; a",
+        ),
+        (
+            "String",
+            "let mut s = \"界\"; while s.len() < 32768 { s += s }; s",
+        ),
+        (
+            "Array[String]",
+            "let mut s = \"a\"; while s.len() < 65536 { s += s }; [s, s, s, s]",
+        ),
+    ] {
+        let src = format!(
+            "fn build() -> {ty} {{ {body} }}\nfn probe() -> {ty} {{ comptime {{ build() }} }}"
+        );
+        assert!(
+            checked_reference(&src).starts_with("! SHK-C002 "),
+            "{}",
+            checked_reference(&src)
+        );
+        cases.push(src);
+    }
+    post_check(cases);
 }

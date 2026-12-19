@@ -50,7 +50,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
     }
   } else if stage == "comptime" {
     let evaluated = match parser.parse_syntax(source) {
-      Ok(program) => comptime.evaluate(program),
+      Ok(program) => comptime.evaluate_all(program),
       Err(d) => Err(d),
     }
     match evaluated {

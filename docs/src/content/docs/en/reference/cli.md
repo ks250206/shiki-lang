@@ -56,7 +56,9 @@ The `comptime` stage applies macro expansion, `const` evaluation and `comptime` 
 shiki run compiler/main.shiki --stdin -- comptime < examples/comptime.shiki
 ```
 
-The output uses the format that `parse` prints after `--`. Each macro call becomes a block of `$m` bindings, and each use of a constant becomes its value. Then come `init NAME` lines with the values, `expansion` lines, the uses of array constants (`array`), and the `deferred` blocks that run after type checking, such as calls of pure functions. On failure the stage prints the first diagnostic as a single `! code start end message` line. Limits, messages and spans match `shiki_syntax::parse_file` in Rust. Run `cargo test -p shiki-cli --test selfhost_comptime` to compare both implementations on the repository and standard-module sources, on evaluation limits, on effects and on runtime-like failures.
+The CLI runs both passes. The first expands macros, substitutes constants and folds closed blocks in up to 16,384 steps. The second checks deferred blocks, including untaken branches, then evaluates pure local functions. A block cannot capture runtime locals or perform effects. Successful output contains the materialized expressions followed by constant initializers, macro expansions and array uses. The first diagnostic appears as `! code start end message`.
+
+Each deferred block gets 200,000 steps and a call depth of 64. Arrays may contain up to 4,096 elements, strings up to 65,536 UTF-8 bytes and a value up to 262,144 bytes in total. Limit errors point to the block. Arithmetic and assertion failures point to the failing expression. The evaluator supports a single-file subset and does not resolve generic traits or run host code. Run `cargo test -p shiki-cli --test selfhost_comptime` to compare the syntax pass and the checked results with Rust.
 
 ### Core IR Dump and Verifier
 
