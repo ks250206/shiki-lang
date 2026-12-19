@@ -2149,3 +2149,18 @@ pub fn crypto_password_hash(password: Array[Int], salt: Array[Int]) -> Result[Ar
 pub fn crypto_password_verify(password: Array[Int], salt: Array[Int], digest: Array[Int]) -> Result[Bool, String] {
   crypto_bool_op(11, password, salt, digest, [], 0)
 }
+
+// ADR 0304. Keep the cursor on a UTF-8 boundary without materializing chars.
+fn byte_indices_from(s: String, i: Int) -> WgIter[(Int, Char)] {
+  WgIter {
+    next: fn() {
+      if i < s.byte_len() {
+        Some(((i, decode(s, i)), byte_indices_from(s, next_boundary(s, i))))
+      } else { None }
+    },
+    bound: s.byte_len() - i,
+    back: None,
+  }
+}
+
+pub fn string_char_byte_indices(s: String) -> WgIter[(Int, Char)] { byte_indices_from(s, 0) }

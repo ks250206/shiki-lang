@@ -60,6 +60,23 @@ fn compare_on(src: &str, expected: &str, pipeline: &[&str]) {
 }
 
 #[test]
+fn xid_and_byte_indices() {
+    compare_default(
+        r#"fn main() effects { Console } {
+      let s = "aé式🍎"
+      assert s.char_byte_indices().collect() == [(0, 'a'), (1, 'é'), (3, '式'), (6, '🍎')]
+      assert s.char_indices().collect() == [(0, 'a'), (1, 'é'), (2, '式'), (3, '🍎')]
+      assert "".char_byte_indices().count() == 0
+      assert '式'.is_xid_start() && !'_'.is_xid_start() && '_'.is_xid_continue()
+      assert !'7'.is_xid_start() && '7'.is_xid_continue()
+      assert !'́'.is_xid_start() && '́'.is_xid_continue() && !'🍎'.is_xid_continue()
+      for (i, c) in s.char_byte_indices() { println(i); println(c) }
+    }"#,
+        "",
+    );
+}
+
+#[test]
 fn control_and_console() {
     compare(
         "fn fact(n: Int) -> Int { if n <= 1 { return 1 }; n * fact(n - 1) }

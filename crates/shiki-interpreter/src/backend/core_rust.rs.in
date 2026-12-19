@@ -110,7 +110,7 @@ trait Depth { fn depth(&self) -> usize; }
 macro_rules! scalar { ($($t:ty),*) => {$(impl Depth for $t {
     fn depth(&self) -> usize { 0 }
 })*} }
-scalar!(i64, bool, (), Rc<str>, Text);
+scalar!(i64, bool, char, (), Rc<str>, Text);
 impl<T:Depth> Depth for Option<T> {
     fn depth(&self) -> usize { 1 + self.as_ref().map_or(0, Depth::depth) }
 }

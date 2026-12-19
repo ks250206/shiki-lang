@@ -449,7 +449,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 51: z = x & y; break;
   case 52: z = x | y; break;
   case 53: z = x ^ y; break;
-  case 54: case 55: case 56: case 57: case 58: {
+  case 54: case 55: case 56: case 57: case 58: case 80: case 81: {
     size_t lo = 0, hi = sizeof properties / sizeof properties[0];
     while (lo + 1 < hi) {
       size_t mid = lo + (hi - lo) / 2;
@@ -458,7 +458,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     *out = zero;
     out->kind = BOOLEAN;
-    out->word = (properties[lo].mask >> (op - 54)) & 1;
+    out->word = (properties[lo].mask >> (op >= 80 ? op - 75 : op - 54)) & 1;
     return 0;
   }
   case 59: {

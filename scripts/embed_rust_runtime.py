@@ -7,7 +7,7 @@ backend = root / "crates/shiki-interpreter/src/backend"
 lookup = backend.with_suffix(".rs").read_text().split("fn locate(")[1].split('r#"')[1].split('"#,')[0]
 templates = {
     "DIRECT": (backend / "direct.rs.in").read_text(),
-    "CORE": (backend / "core_rust.rs.in").read_text(),
+    "CORE": (backend / "xid.rs.in").read_text() + (backend / "core_rust.rs.in").read_text(),
     "LOOKUP": lookup,
     "JSON": (root / "compiler/rust_diagnostic.rs.in").read_text(),
 }

@@ -65,7 +65,8 @@ impl Emitter<'_> {
     fn ty(&self, t: &IrTy) -> String {
         match t {
             IrTy::Unit | IrTy::Never => "()".into(),
-            IrTy::F64 | IrTy::Char => unreachable!("checked portable subset"),
+            IrTy::Char => "char".into(),
+            IrTy::F64 => unreachable!("checked portable subset"),
             IrTy::Int => "i64".into(),
             IrTy::Bool => "bool".into(),
             IrTy::String => "Rc<str>".into(),
@@ -100,6 +101,7 @@ impl Emitter<'_> {
     fn emit(&self, name: &str) -> Result<String, Unsupported> {
         let p = self.p();
         let mut out = String::from(include_str!("direct.rs.in"));
+        out.push_str(include_str!("xid.rs.in"));
         out.push_str(include_str!("core_rust.rs.in"));
         writeln!(
             out,
@@ -488,7 +490,11 @@ impl Emitter<'_> {
             format!("check({}.checked_{op}({}),{at})?", get(a), get(b))
         };
         Ok(match &instr.op {
-            Handle(..) | Intrinsic(..) | Literal(ir::Literal::F64(_) | ir::Literal::Char(_)) => {
+            Literal(ir::Literal::Char(c)) => format!("char::from_u32({}).unwrap()", u32::from(*c)),
+            Intrinsic(op, args) if op.xid_bit().is_some() => {
+                format!("xid({}, {})", get(&args[0]), op.xid_bit().unwrap())
+            }
+            Handle(..) | Intrinsic(..) | Literal(ir::Literal::F64(_)) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core Rust operation",

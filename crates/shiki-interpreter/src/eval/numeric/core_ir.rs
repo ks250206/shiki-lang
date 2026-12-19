@@ -273,6 +273,7 @@ fn unsupported(span: Span, feature: &'static str) -> Unsupported {
 fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Kind>, Unsupported> {
     match ty {
         IrTy::Unit | IrTy::Int | IrTy::Environment(_) => Ok(Some(Kind::Int)),
+        IrTy::Char => Ok(Some(Kind::Char)),
         IrTy::Bool => Ok(Some(Kind::Bool)),
         IrTy::Dyn(_, args) if args.is_empty() => Ok(Some(Kind::Int)),
         IrTy::Function(ps, r, e) if hosted(p, e) => {
@@ -298,7 +299,7 @@ fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Ki
 /// Bool, the sequences themselves and ADT values.
 fn element(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupported> {
     match ty {
-        IrTy::Int | IrTy::Bool | IrTy::String | IrTy::StrView => Ok(()),
+        IrTy::Int | IrTy::Bool | IrTy::Char | IrTy::String | IrTy::StrView => Ok(()),
         IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span),
         IrTy::Adt(..) => register(p, ty, span).map(|_| ()),
         _ => Err(unsupported(span, "type")),
@@ -341,6 +342,7 @@ fn slot(ty: &IrTy, v: ValueId) -> Slot {
     let i = v.0 as u32;
     match ty {
         IrTy::Unit => Slot::Val(i),
+        IrTy::Char => Slot::Word(Kind::Char, i),
         IrTy::Bool => Slot::Word(Kind::Bool, i),
         t if is_word(t) => Slot::Word(Kind::Int, i),
         _ => Slot::Val(i),
@@ -362,6 +364,7 @@ fn bits(l: Literal) -> u64 {
 fn word_value(ty: &IrTy, w: u64) -> Value {
     match ty {
         IrTy::Int => Value::Lit(Lit::Int(w as i64)),
+        IrTy::Char => Value::Lit(Lit::Char(char::from_u32(w as u32).unwrap())),
         IrTy::Bool => Value::Lit(Lit::Bool(w != 0)),
         _ => UNIT,
     }
@@ -435,7 +438,7 @@ impl CoreVm {
                 format!("Core call to unknown function f{}", entry.0),
             ));
         };
-        let literal_ty = |t: &IrTy| matches!(t, IrTy::Unit | IrTy::Int | IrTy::Bool);
+        let literal_ty = |t: &IrTy| matches!(t, IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::Char);
         if args.len() != f.params.len() || !f.params.iter().all(|(_, t)| literal_ty(t)) {
             return Err(Diagnostic::new(
                 "SHK-T001",
@@ -852,7 +855,10 @@ fn compile_fn(
             };
             let take = |v: ValueId| last[bi][k].contains(&v);
             match &i.op {
-                // F64, Char and string primitives stay on WasmGC (ADR 0288).
+                c::Op::Intrinsic(op, args) if op.xid_bit().is_some() => {
+                    out.code
+                        .push(Op::CoreXid(d, args[0].0, op.xid_bit() == Some(1)));
+                }
                 c::Op::Intrinsic(..) => return Err(unsupported(at, "intrinsic")),
                 c::Op::Literal(l) => init[d] = bits(*l),
                 c::Op::Text(t) => vinit[d] = Value::Lit(Lit::String(t.as_str().into())),
@@ -1362,6 +1368,7 @@ impl FnBuilder {
             Source::Part(v, k) => {
                 let i = d as u32;
                 let dst = match ty {
+                    IrTy::Char => Slot::Word(Kind::Char, i),
                     IrTy::Bool => Slot::Word(Kind::Bool, i),
                     t if is_word(t) => Slot::Word(Kind::Int, i),
                     _ => Slot::Val(i),

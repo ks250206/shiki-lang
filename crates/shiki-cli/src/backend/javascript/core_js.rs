@@ -256,9 +256,13 @@ impl Emitter<'_> {
         let t = &i.result.ty;
         let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
         Ok(match &i.op {
-            Op::Handle(..)
-            | Op::Intrinsic(..)
-            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+            Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
+            Op::Intrinsic(op, args) if op.xid_bit().is_some() => format!(
+                "xid({}.codePointAt(0),{})",
+                v(args[0]),
+                op.xid_bit().unwrap()
+            ),
+            Op::Handle(..) | Op::Intrinsic(..) | Op::Literal(Literal::F64(_)) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core JS operation",

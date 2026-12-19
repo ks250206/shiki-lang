@@ -110,6 +110,8 @@ fn intrinsic(name: String) -> String {
     "char.code" => "CharCode",
     "char.from" => "CharFrom",
     "char.is_whitespace" => "CharIsWhitespace",
+    "char.is_xid_start" => "CharIsXidStart",
+    "char.is_xid_continue" => "CharIsXidContinue",
     "char.is_alphabetic" => "CharIsAlphabetic",
     "char.is_numeric" => "CharIsNumeric",
     "char.is_alphanumeric" => "CharIsAlphanumeric",

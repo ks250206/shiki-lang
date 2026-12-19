@@ -3401,7 +3401,7 @@ impl Lower<'_> {
             | "mul_add" | "is_sign_negative" | "is_sign_positive"
             // More collection, text and Option/Result methods (ADR 0143, #446).
             | "or" | "map_while" | "counts" | "retain" | "last_index_of" | "chunks_exact"
-            | "dedup_by_key" | "unique_by_key" | "contains_value" | "char_indices" | "rsplit"
+            | "dedup_by_key" | "unique_by_key" | "contains_value" | "char_byte_indices" | "char_indices" | "rsplit"
             | "trim_start_matches" | "trim_end_matches" | "transpose" | "map_or_else" | "and"
             | "expect_err" | "try_for_each" | "rposition" | "intersperse" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",

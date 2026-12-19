@@ -1173,9 +1173,15 @@ pub fn string_method(
             parts.reverse();
             Value::array(parts, span)?
         }
-        "char_indices" => {
+        "char_indices" | "char_byte_indices" => {
             let mut p = Source::Chars(Arc::from(s)).pipeline();
-            Arc::make_mut(&mut p).stages.push(Stage::Enumerate(0));
+            Arc::make_mut(&mut p)
+                .stages
+                .push(if op == "char_byte_indices" {
+                    Stage::ByteIndices(0)
+                } else {
+                    Stage::Enumerate(0)
+                });
             Value::Iterator(p, 1)
         }
         "reverse" => Value::Lit(Literal::String(s.chars().rev().collect())),
@@ -1528,6 +1534,18 @@ pub trait Operations: Sized {
                         }
                     }
                     Stage::Take(n) => *n -= 1,
+                    Stage::ByteIndices(i) => {
+                        let Value::Lit(Literal::Char(c)) = v else {
+                            unreachable!()
+                        };
+                        let at = *i;
+                        *i += c.len_utf8() as i64;
+                        v = Value::variant(
+                            shiki_syntax::TUPLE,
+                            vec![Value::Lit(Literal::Int(at)), v],
+                            span,
+                        )?;
+                    }
                     Stage::Enumerate(i) => {
                         v = Value::variant(
                             shiki_syntax::TUPLE,

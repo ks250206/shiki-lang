@@ -903,6 +903,8 @@ fn radix(args: &[V], span: Span) -> Fallible<u32> {
 pub(super) fn char_method(c: char, op: &str, args: &[V], span: Span) -> Fallible<V> {
     let flag = |b: bool| Ok(V::Lit(L::Bool(b)));
     match op {
+        "is_xid_start" => flag(shiki_syntax::is_xid_start(c)),
+        "is_xid_continue" => flag(shiki_syntax::is_xid_continue(c)),
         "is_alphabetic" => flag(c.is_alphabetic()),
         "is_alphanumeric" => flag(c.is_alphanumeric()),
         "is_whitespace" => flag(c.is_whitespace()),

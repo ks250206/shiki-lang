@@ -4064,6 +4064,8 @@ fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
         (IrTy::F64, "hypot", 1) => N::F64Hypot,
         (IrTy::Int, "to_f64", 0) => N::IntToF64,
         (IrTy::Char, "is_whitespace", 0) => N::CharIsWhitespace,
+        (IrTy::Char, "is_xid_start", 0) => N::CharIsXidStart,
+        (IrTy::Char, "is_xid_continue", 0) => N::CharIsXidContinue,
         (IrTy::Char, "is_alphabetic", 0) => N::CharIsAlphabetic,
         (IrTy::Char, "is_numeric", 0) => N::CharIsNumeric,
         (IrTy::Char, "is_alphanumeric", 0) => N::CharIsAlphanumeric,

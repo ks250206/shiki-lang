@@ -123,6 +123,8 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "int.bit_and"
                         | "int.bit_or"
                         | "int.bit_xor"
+                        | "char.is_xid_start"
+                        | "char.is_xid_continue"
                         | "char.is_alphabetic"
                         | "char.is_numeric"
                         | "char.is_alphanumeric"

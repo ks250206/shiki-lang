@@ -904,7 +904,7 @@ fn console_kind(name: String) -> Option[Int] {
 }
 
 // Shared UTF-8 helpers from emit/intrinsic.rs. The capture buffer is
-// filled by the ordinary printer and read through host.take (import 3).
+// filled by the ordinary printer and read through host.take (last import).
 fn string_helper(b: Body, name: String) -> (Body, Int) {
   if let Some(id) = b.x.named.get(name) {
     return (b, id)
@@ -912,7 +912,7 @@ fn string_helper(b: Body, name: String) -> (Body, Int) {
   let t = index_of(b.t, ir.Ty.String)
   let st = value_of(b.t, ir.Ty.String)
   let (sig, locals, code) = if name == "take" {
-    let ops = flat([i32c(-1), call(3), ltee(1), array_new_default(t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), call(3), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
+    let ops = flat([i32c(-1), call(b.x.fn_base - 1), ltee(1), array_new_default(t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), call(b.x.fn_base - 1), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
     (func_type([], [st]), [(1, nullable(st)), (2, Val.I32)], ops)
   } else if name == "str.bytes" {
     let len = flat([raw_get(2), raw_get(1), I64_SUB, I32_WRAP])
@@ -1106,6 +1106,12 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         }
         let (ready, take) = string_helper(printed, "take")
         return Ok(put(ready, [call(take)]))
+      }
+      if name == "char.is_xid_start" || name == "char.is_xid_continue" {
+        let op = if name == "char.is_xid_start" { 70 } else { 71 }
+        let zero = [0x44].concat(le64(0))
+        let start = put(b, [i32c(op)])
+        return Ok(put(get(start, xs[0]), [[0xb8], zero, call(3), zero, [0x62]]))
       }
       if name == "str.byte" {
         return Ok(put(get(get(b, xs[0]), xs[1]), [I32_WRAP, array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U]))
@@ -2257,15 +2263,18 @@ pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
     return Err(unsupported(entry.item.span, "main parameters"))
   }
   let t = build(p)?
+  let mut math = false
   let mut take = false
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
+        if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
+        if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("value.text", _) = inst.op { take = true }
       }
     }
   }
-  let fn_base = if take { 4 } else { 3 }
+  let fn_base = (if take { 4 } else { 3 }) + (if math { 1 } else { 0 })
   let mut x = Extra { captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
@@ -2274,6 +2283,11 @@ pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
   let (x4, ty_exn) = add_type(x3, func_type([], []))
   x = x4
   let mut entries = import_entry("shiki:host", "frame", ty_frame).concat(import_entry("shiki:host", "trap", ty_trap)).concat(import_entry("shiki:host", "print", ty_print))
+  if math {
+    let (next, ty) = add_type(x, func_type([Val.I32, Val.F64, Val.F64], [Val.F64]))
+    x = next
+    entries = entries.concat(import_entry("shiki:host", "math", ty))
+  }
   if take {
     let (next, ty) = add_type(x, func_type([Val.I32], [Val.I32]))
     x = next
