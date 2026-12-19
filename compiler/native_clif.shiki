@@ -301,6 +301,14 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, String] {
       if !s.params.is_empty() {
         return Err("SHK-B001 main parameters")
       }
+      // The native entry shim cannot interpret ADR 0114 return variants.
+      if !bootstrap {
+        if let ir.Ty.Adt(id, _) = s.result {
+          if ["Result", "Option"].contains(p.adts[id].item.name) {
+            return Err("SHK-B001 unsupported Core main result")
+          }
+        }
+      }
       main_found = true
     }
     if s.row.tail.is_some() {

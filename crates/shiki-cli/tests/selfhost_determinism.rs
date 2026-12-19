@@ -87,7 +87,7 @@ fn main() {}"#,
     )
     .unwrap();
     let bytes = ok(Command::new(&stage)
-        .arg("build")
+        .args(["build", "--target", "native"])
         .arg(patterns)
         .args(["--emit", "core-json"]));
     let request: Value = serde_json::from_slice(&bytes).unwrap();
@@ -307,7 +307,7 @@ fn ordered_collections_and_profile_boundaries() {
     )
     .unwrap();
     ok(Command::new(&stage)
-        .arg("build")
+        .args(["build", "--target", "native"])
         .arg(&source)
         .arg("-o")
         .arg(&exe));
@@ -360,7 +360,7 @@ fn persistent_ordered_collections() {
             .arg("run")
             .arg(&source));
         ok(Command::new(&stage)
-            .arg("build")
+            .args(["build", "--target", "native"])
             .arg(&source)
             .arg("-o")
             .arg(&exe));
@@ -375,7 +375,7 @@ fn persistent_tree_depth() {
     let exe = dir.path().join("tree.exe");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasmgc/tree_depth.shiki");
     ok(Command::new(stage)
-        .arg("build")
+        .args(["build", "--target", "native"])
         .arg(source)
         .arg("-o")
         .arg(&exe));

@@ -1,0 +1,18 @@
+module prove
+
+import parser
+import solver
+import ast
+
+pub fn request(sources: Array[(String, String)], files: Array[(String, String)], entry: String, timeout: Int, json: Bool, pattern: String) -> Result[Array[String], String] {
+  let mut vc = ""
+  let mut snapshot: Array[String] = []
+  for i in 0..<sources.len() {
+    let (key, text) = sources[i]
+    let (path, _) = files[i]
+    let tree = parser.parse_syntax(text).map_err(fn(d) { ast.diagnostic(d) })?
+    for clause in solver.obligations(tree, i) { vc += solver.encode(clause) + "\n" }
+    snapshot = snapshot.push(key).push(if i == 0 { entry } else { path }).push(text)
+  }
+  Ok([timeout.to_string(), json.to_string(), pattern, vc].concat(snapshot))
+}

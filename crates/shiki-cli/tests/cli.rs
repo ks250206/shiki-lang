@@ -762,6 +762,11 @@ fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
         [
             "z3",
             "cvc5",
+            if cfg!(target_env = "msvc") {
+                "clang"
+            } else {
+                "cc"
+            },
             "node",
             "rustc",
             "wasm32-wasip1",

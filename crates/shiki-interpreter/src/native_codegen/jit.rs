@@ -183,12 +183,19 @@ fn compile_verified_internal(
         builder.symbol(*name, address);
     }
     unsafe extern "C" {
+        #[link_name = "shiki_jit_rt_version"]
         fn shiki_rt_version() -> u32;
+        #[link_name = "shiki_jit_rt_finish"]
         fn shiki_rt_finish();
+        #[link_name = "shiki_jit_rt_word"]
         fn shiki_rt_word();
+        #[link_name = "shiki_jit_rt_value"]
         fn shiki_rt_value();
+        #[link_name = "shiki_jit_rt_edge"]
         fn shiki_rt_edge();
+        #[link_name = "shiki_jit_rt_seq"]
         fn shiki_rt_seq();
+        #[link_name = "shiki_jit_rt_set_int"]
         fn shiki_rt_set_int();
     }
     // SAFETY: the linked C99 runtime exports this argument-free uint32_t query.
@@ -585,6 +592,7 @@ extern "C" fn shiki_jit_write_err(bytes: *const u8, len: usize) {
 }
 
 unsafe extern "C" {
+    #[link_name = "shiki_jit_rt_frame"]
     fn shiki_rt_frame(
         ctx: *mut RtContext,
         parent: *mut (),

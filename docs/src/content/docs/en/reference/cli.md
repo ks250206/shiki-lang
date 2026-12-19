@@ -58,6 +58,21 @@ Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diag
 
 In the Stage 0 interpreter, `Cli.read_frame` has the `Console` effect and requires `cli_input` for live stdin unless input was supplied in advance. Headers are limited to 8 KiB and payloads to 16 MiB. Native Stages 1–3 expose it only under `compiler-bootstrap`. The `user` profile omits it from `shiki-rt`.
 
+### Stage 2 Unified CLI (ADR 0309)
+
+Stage 2 accepts a source file, package directory or `shiki.toml`. Use `--locked` to require a current lockfile for local path dependencies. Native is the default. JIT runs in process and has no build artifact. JS emits a source map alongside the module. JS and WasmGC use Node.js, WASI uses Rust's `wasm32-wasip1` target and Wasmtime, and proofs use Z3. Run trusted inputs only.
+
+```sh
+./stage2 check . --locked --format json
+./stage2 build src/main.shiki --target js -o app.js
+./stage2 run . --target jit
+./stage2 run . --target wasm-gc
+./stage2 run . --target wasm
+./stage2 prove . --timeout-ms 5000 --filter inc
+```
+
+[ADR 0309](https://github.com/ks250206/shiki-lang/blob/main/specification/0309-stage2-unified-cli-packages-and-prove.md)
+
 ## Self-Hosted Lexer
 
 The `compiler/` directory of the repository holds the first stage of the compiler written in Shiki: a lexer ([ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)). It produces the same tokens, UTF-8 byte spans and `SHK-L001`/`SHK-L002` diagnostics as the `shiki_syntax` lexer.
@@ -267,3 +282,11 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 - `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.
 - `SHIKI_CACHE_DIR=/abs/path`: cache directory for Git dependencies and downloaded archives.
 - `SHIKI_LEAN=<path>`: path to the `lean` executable for Lean-assisted proofs.
+
+## Which compiler runs?
+
+The distributed `shiki` embeds Stage 2 in one executable. Check `primaryPipeline` with `shiki doctor --format=json` or `shiki abi`. A plain Cargo build starts with Stage 0. For recovery use `shiki --frontend stage0 check app.shiki` or set `SHIKI_FRONTEND=stage0`. Developers can select a trusted external Stage 2 with `SHIKI_STAGE2_BIN`.
+
+Stage 2 checks source before the Rust Host Bridge handles the default interpreter, explicit pipelines and tracing, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. Package editing, notebooks and environment commands run on the host. Standalone Stage 2 defaults to native execution.
+
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)

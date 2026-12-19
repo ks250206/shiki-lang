@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import tomllib
 import zipfile
@@ -199,10 +200,23 @@ def smoke(work, version, target):
         return run(work / EXE, *args, cwd=work)
 
     require(cli("--version").strip() == f"shiki {version}", "wrong CLI version")
-    require(json.loads(cli("doctor", "--format=json"))["version"] == version, "doctor mismatch")
+    doctor = json.loads(cli("doctor", "--format=json"))
+    require(doctor["version"] == version and doctor["primaryPipeline"] == "stage2", "doctor mismatch")
+    require(json.loads(cli("--frontend", "stage0", "abi"))["primaryPipeline"] == "stage0",
+            "bootstrap recovery unavailable")
     abi = json.loads(cli("abi"))
+    require(abi["primaryPipeline"] == "stage2", "missing embedded Stage 2")
     require(abi["targets"]["native"] == target and abi["compilerVersion"] == version, "wrong build")
     require(json.loads(cli("compat", "--against", BASELINE))["compatible"], "edition mismatch")
+    # Exercise the linked compiler and its separate JIT trap context. A binary
+    # that merely advertises Stage 2 cannot satisfy the --emit core probe.
+    probe = work / "probe.shiki"
+    probe.write_text("fn main() effects { Console } { println(1 / 0) }", encoding="utf-8")
+    require("shiki-core" in cli("build", probe.name, "--emit", "core"), "missing Stage 2 Core")
+    trap = subprocess.run([work / EXE, "run", probe.name, "--target", "jit", "--format=json"],
+                          cwd=work, capture_output=True, timeout=30)
+    require(trap.returncode == 1 and json.loads(trap.stderr)["code"] == "SHK-R002",
+            "JIT trap used the wrong runtime")
     cli("check", "examples/text.shiki")
     cli("check", "examples/eis/nonlinear.shiki")
     cli("check", "examples/interop/observations.shiki")
@@ -329,6 +343,27 @@ def smoke(work, version, target):
         require(output == "Some(42)\nNone\nNone\n", f"wrong {backend} result")
 
 
+def prepare_stage2(work):
+    """Use the parity gate's exact Stage 1 producer and verified object capture."""
+    from selfhost_determinism import capture, raise_stack_limit
+
+    raise_stack_limit()
+    cargo = ["cargo", "build", "--release", "--locked", "-p", "shiki-cli"]
+    subprocess.run([*cargo, "--bin", "shiki", "--example", "stage1"], cwd=ROOT, check=True)
+    subprocess.run([*cargo, "--lib"], cwd=ROOT, check=True)
+    base = Path(json.loads(run("cargo", "metadata", "--no-deps", "--locked",
+                               "--format-version", "1"))["target_directory"]) / "release"
+    suffix = Path(EXE).suffix
+    stage1 = work / ("stage1" + suffix)
+    subprocess.run([base / "examples" / stage1.name, stage1], cwd=ROOT, check=True)
+    library = {"darwin": "libshiki_compiler.dylib", "win32": "shiki_compiler.dll.lib"}.get(
+        sys.platform, "libshiki_compiler.so")
+    capture(argparse.Namespace(directory=work / "stage2", compiler=stage1,
+                               compiler_host=base / library, entry=ROOT / "compiler/main.shiki",
+                               cc="clang" if suffix else "cc", name="shiki" + suffix))
+    return work / "stage2/artifacts"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
@@ -341,7 +376,13 @@ def main():
                 if s.startswith("host: "))
     require(host == args.target, f"expected {args.target}, got {host}")
     files = {p: (ROOT / p).read_bytes() for p in (*SAMPLES, BASELINE, "LICENSE")}
-    cli, dependencies = build(host)
+    os.environ.pop("SHIKI_STAGE2_DIR", None)
+    with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:
+        os.environ["SHIKI_STAGE2_DIR"] = str(prepare_stage2(Path(tmp)))
+        try:
+            cli, dependencies = build(host)
+        finally:
+            del os.environ["SHIKI_STAGE2_DIR"]
     files[EXE] = cli.read_bytes()
     files.update(notices(dependencies))
     info = {"schemaVersion": 1, "version": version, "target": host, "revision": revision,

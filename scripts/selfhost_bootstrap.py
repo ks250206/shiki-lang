@@ -91,7 +91,7 @@ def case(name, compiler, cwd, rust):
             src = cwd / "main.shiki"
         else:
             src.write_text(source)
-        flags = ["--target", "native", "--pipeline", "core"] if rust else []
+        flags = ["--target", "native", "--pipeline", "core"] if rust else ["--target", "native"]
         trap = name.startswith("SHK-")
         if rust and name == "values":
             p = run(compiler, "run", src.name)
@@ -258,7 +258,15 @@ def bootstrap(work, release, report, keep_stage1):
         "win32": "shiki_compiler.dll.lib",
     }.get(sys.platform, "libshiki_compiler.so")
     roots = [work / "s2", work / "independent-longer-stage3"]
-    binaries = [base / ("shiki" + suffix), work / ("stage1" + suffix)]
+    # Candidate packaging can replace Cargo's unversioned CLI and bridge
+    # while Stage 3 is compiling. Pin the exact seed and host being compared.
+    seed = work / ("stage0" + suffix)
+    shutil.copy2(base / ("shiki" + suffix), seed)
+    shutil.copy2(lib, work / lib.name)
+    if suffix:
+        shutil.copy2(lib.with_suffix(""), work / lib.with_suffix("").name)
+    lib = work / lib.name
+    binaries = [seed, work / ("stage1" + suffix)]
     for i in range(4):
         if i == 1:
             start = time.monotonic()

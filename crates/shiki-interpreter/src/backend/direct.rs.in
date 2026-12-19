@@ -8,6 +8,9 @@ fn trap(at:&str, code:&str, message:impl Display)->! {
         (Some(file), Some(start)) => shiki_located(file, start),
         _ => None,
     };
+    if code == "SHK-R011" && place.is_some() && standalone_json() {
+        report_json(String::from("{"), at, code, &message.to_string())
+    }
     eprintln!("{}: error[{code}]: {message}", place.as_deref().unwrap_or(at));
     std::process::exit(1)
 }
@@ -181,4 +184,63 @@ fn bulk_ok<T>(result:Result<Vec<T>,String>, at:&str)->Rc<Vec<T>> {
         Ok(items) => Rc::new(items),
         Err(message) => trap(at,"SHK-R007",message),
     }
+}
+
+// Standalone equivalent of the CLI's located_json_in and attach_backtrace_json.
+// SHIKI_RUNTIME_SPANS takes priority when the CLI is decoding the envelope.
+fn json_string(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_position(site: &str) -> (&'static str, usize, usize, usize, usize, usize, usize) {
+    let mut parts = site.split(':').map(|s| s.parse::<usize>().unwrap());
+    let (id, start, end) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+    let path = SHIKI_SOURCES[id].0;
+    let locate = |byte| {
+        let place = shiki_located(id, byte).unwrap();
+        let mut pieces = place.rsplit(':').map(|s| s.parse::<usize>().unwrap());
+        let column = pieces.next().unwrap();
+        (pieces.next().unwrap(), column)
+    };
+    let (line, column) = locate(start);
+    let (el, ec) = locate(end.max(start));
+    // shiki_located already relocates line and column. Match Program::origin
+    // for the byte range, keeping both endpoints in the same moved copy.
+    let (start, end) = SHIKI_SHIFTED
+        .iter()
+        .find(|&&(f, lo, hi, _)| f == id && lo <= start && end <= hi)
+        .map_or((start, end), |&(_, lo, _, source)| (start - lo + source, end - lo + source));
+    (path, start, end, line, column, el, ec)
+}
+
+fn standalone_json() -> bool {
+    std::env::var_os("SHIKI_RUNTIME_SPANS").is_none()
+        && std::env::args_os().skip(1).take_while(|a| a != "--").any(|a| a == "--format=json")
+}
+
+fn report_json(mut out: String, at: &str, code: &str, message: &str) -> ! {
+    use std::fmt::Write;
+    let (path, start, end, line, column, el, ec) = json_position(at);
+    write!(out, "\"code\":{},", json_string(code)).unwrap();
+    if start < 1 << 31 {
+        write!(out, "\"column\":{column},\"endColumn\":{ec},\"endLine\":{el},\"line\":{line},").unwrap();
+    }
+    eprintln!("{out}\"message\":{},\"schemaVersion\":1,\"severity\":\"error\",\"span\":{{\"endByte\":{end},\"file\":{},\"startByte\":{start}}},\"suggestedFixes\":[]}}", json_string(message), json_string(path));
+    std::process::exit(1)
 }

@@ -112,14 +112,21 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
 }
 
 pub async fn build(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
+  let _ = await build_or_handoff(source, args, false)?
+  Ok(())
+}
+
+// True means the host will compile the program and no executable is available.
+pub async fn build_or_handoff(source: String, args: Array[String], allow_handoff: Bool) -> Result[Bool, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
   match await invoke(source, args) {
-    Ok(()) => Ok(()),
+    Ok(()) => Ok(false),
     Err(message) => {
       let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
+      if allow_handoff && code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
+        return Ok(true)
+      }
       let diagnostic = "{\"code\":" + core_json.quote(code) + ",\"message\":" + core_json.quote(message) + "}"
-      (await Cli.stderr(diagnostic + "\n"))?
-      await Cli.exit(1)
-      Ok(())
+      Err(diagnostic)
     },
   }
 }

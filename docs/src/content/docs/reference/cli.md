@@ -111,6 +111,21 @@ JSON は `schemaVersion` 1、`target`、`benchmarks` を返します。各行に
 
 Stage 0 のインタープリターでは `Cli.read_frame` を `Console` 効果で公開し、入力が事前に与えられていない場合は標準入力の読み取りに `cli_input` 権限を要求します。ヘッダーは 8 KiB、本文は 16 MiB を上限とします。Native では Stage 1〜3 の `compiler-bootstrap` プロファイルに限定し、`user` プロファイルの `shiki-rt` には含めません。
 
+### Stage 2 Unified CLI (ADR 0309)
+
+Stage 2 にはファイル、パッケージディレクトリ、または `shiki.toml` を渡します。ローカル path 依存のロックを必須にするには `--locked` を指定します。既定は native です。JIT は実行専用で、JS はソースマップも出力します。JS と WasmGC には Node.js、WASI には Rust の `wasm32-wasip1` と Wasmtime、証明には Z3 が必要です。信頼できる入力だけを実行してください。
+
+```sh
+./stage2 check . --locked --format json
+./stage2 build src/main.shiki --target js -o app.js
+./stage2 run . --target jit
+./stage2 run . --target wasm-gc
+./stage2 run . --target wasm
+./stage2 prove . --timeout-ms 5000 --filter inc
+```
+
+[ADR 0309](https://github.com/ks250206/shiki-lang/blob/main/specification/0309-stage2-unified-cli-packages-and-prove.md)
+
 ## Shiki で書いた字句解析器
 
 リポジトリの `compiler/` には、Shiki で書いたコンパイラの最初の段階として字句解析器があります（[ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)）。`shiki_syntax` の字句解析器と同じトークン、UTF-8 のバイト位置、`SHK-L001`・`SHK-L002` の診断を返します。
@@ -375,3 +390,11 @@ shiki doctor --format json
 `--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter・js・native ターゲットだけが受け付けます。`--policy` は interpreter と js ターゲットの `run`・`profile`、`run --target native`・`run --target wasm`、`check` が受け付けます。ネイティブではファイルの権限（`files`・`read_root`・`create_root`・`modify_root`・`file_limit`）、乱数の `random`、環境変数の `environment` だけを、WASM では `random` だけを読み、ほかのキーがあると `SHK-I005` で止まります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)、[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)、[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。`shiki check --policy FILE` は、データベース名と文の名前を文字列リテラルで書いた `Db.*` の呼び出しをポリシーの `databases` と照合し、合わなければ `SHK-I006` を報告します（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)）。
 
 `main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0114](https://github.com/ks250206/shiki-lang/blob/main/specification/0114-main-result-exit-status.md)）。
+
+## 使用中のコンパイラを確認する
+
+配布版の `shiki` は単一の実行ファイルに Stage 2 を組み込みます。`shiki doctor --format=json` または `shiki abi` の `primaryPipeline` で確認できます。通常の Cargo ビルドでは Stage 0 を使います。復旧時は `shiki --frontend stage0 check app.shiki` または `SHIKI_FRONTEND=stage0` を指定します。開発時は `SHIKI_STAGE2_BIN` で信頼できる外部 Stage 2 を選べます。
+
+Stage 2 がソースを検査した後、既定のインタープリター実行、パイプライン指定と記録、ポリシー、監視、厳密な証明、言語バインディング、拡張ランタイムは Rust の Host Bridge が担当します。この経路では Rust 側でも再検査することがあります。パッケージ編集、ノートブック、環境確認はホストが直接処理します。単体の Stage 2 は既定でネイティブ実行します。
+
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)

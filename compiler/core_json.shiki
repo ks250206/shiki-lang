@@ -43,7 +43,7 @@ fn default_edge(e: Option[ir.Edge]) -> String { match e { None => "null", Some(x
 fn cases(xs: Array[ir.SwitchCase]) -> String {
   list(xs.iter().map(fn(x: ir.SwitchCase) { "{\"edge\":" + edge(x.edge) + ",\"variant\":" + x.variant.to_string() + "}" }).collect())
 }
-fn source_list(xs: Array[(String, String)]) -> String {
+pub fn source_list(xs: Array[(String, String)]) -> String {
   list(xs.iter().map(fn(p: (String, String)) { list([quote(p.0), quote(p.1)]) }).collect())
 }
 

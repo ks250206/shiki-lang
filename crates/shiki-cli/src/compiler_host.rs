@@ -8,7 +8,9 @@ mod frame;
 /// Running the resulting user program retains the caller's environment.
 pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::Command> {
     if cwd.is_empty() {
-        return Ok(std::process::Command::new(program));
+        let mut child = std::process::Command::new(program);
+        child.env_remove("SHIKI_STAGE2_HANDOFF");
+        return Ok(child);
     }
     let path = Path::new(program);
     let mut command = if path.components().count() > 1 {
@@ -47,6 +49,20 @@ pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::C
 /// Virtual file shared by compiler hosts. NUL cannot name a physical file.
 pub const PRELUDE: &str = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
 
+// The embedded compiler runs once, on the CLI's large-stack worker.
+thread_local! {
+    static STAGE2_ARGS: std::cell::OnceCell<Vec<String>> = const { std::cell::OnceCell::new() };
+    static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_stage2_args(args: Vec<String>) {
+    STAGE2_ARGS.with(|slot| slot.set(args).unwrap());
+}
+
+pub fn host_required() -> bool {
+    HOST_REQUIRED.get()
+}
+
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
 /// Output fields follow the declaration order in compiler/shapes.shiki.
 pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
@@ -56,11 +72,74 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             .ok_or_else(|| io::Error::other("missing host argument"))
     };
     Ok(match name {
-        "Cli.args" => std::env::args().skip(1).collect(),
+        "Cli.args" => STAGE2_ARGS
+            .with(|slot| slot.get().cloned())
+            .unwrap_or_else(|| std::env::args().skip(1).collect()),
+        "Fs.read_text"
+            if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.get().is_some()) =>
+        {
+            HOST_REQUIRED.set(true);
+            vec!["ok".into()]
+        }
+        "Fs.read_text" if arg(0)? == "\0host-backend" => {
+            let marker = std::env::var_os("SHIKI_STAGE2_HANDOFF")
+                .ok_or_else(|| io::Error::other("no parent host"))?;
+            fs::File::create_new(marker)?;
+            vec!["ok".into()]
+        }
         "Cli.read_frame" => {
             io::Write::flush(&mut io::stdout())?;
             vec![frame::read(io::stdin().lock())?]
         }
+        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true)?,
+        "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
+        "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
+        "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
+        "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
+            shiki_syntax::standard_module(&arg(0)?[5..])
+                .unwrap_or_default()
+                .into(),
+        ],
+        "Fs.read_text" if arg(0)?.starts_with("\0target:") => {
+            let src = Path::new(&arg(0)?[8..]);
+            let root = src
+                .parent()
+                .ok_or_else(|| io::Error::other("missing package root"))?;
+            let target = root.join("target");
+            fs::create_dir_all(&target)?;
+            vec![target.join("main").display().to_string()]
+        }
+        "Process.spawn" if arg(0)? == "\0policy" => {
+            let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
+            let check = match target {
+                "native" | "wasm" => policy::native_policy(path, target),
+                _ => shiki_interpreter::Policy::load(path)
+                    .map(|_| ())
+                    .map_err(|e| {
+                        format!(
+                            "{}: {e}",
+                            if Path::new(path).is_file() {
+                                "invalid policy"
+                            } else {
+                                "cannot read policy"
+                            }
+                        )
+                    }),
+            };
+            let mut result = status(check.is_ok());
+            if let Err(e) = check {
+                result[2] = if json == "true" {
+                    diagnostic("SHK-I005", &e, path, "", 0, 0)
+                } else {
+                    format!("SHK-I005 {e}")
+                } + "\n";
+            }
+            result
+        }
+        "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
+        "Process.spawn" if arg(0)? == "\0artifact" => artifact(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0jit" => execute_jit(arg(2)?, arg(3)? == "true")?,
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
                 .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
@@ -98,9 +177,6 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 return Err(io::Error::other("recursive benchmark driver"));
             }
             vec![driver.to_string_lossy().into_owned()]
-        }
-        "Fs.read_text" if arg(0)? == "\0bench" => {
-            vec![include_str!("../../shiki-syntax/std/bench.shiki").into()]
         }
         "Fs.read_text" if arg(0)? == "\0prelude" => vec![PRELUDE.into()],
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
@@ -144,8 +220,20 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 "0".into(),
             ]
         }
+        "Process.spawn" if arg(0)? == "\0exec" => {
+            let mut command = host_command(arg(2)?, "")?;
+            live(command.args(&args[3..]))?
+        }
+        "Process.spawn" if arg(0)? == "\0test" => {
+            let mut command = host_command(arg(2)?, "")?;
+            test_process(command.args(&args[3..]))?
+        }
         "Process.spawn" => {
-            let mut command = host_command(arg(0)?, arg(1)?)?;
+            let driver = match arg(0)? {
+                "cc" if cfg!(target_env = "msvc") => "clang",
+                driver => driver,
+            };
+            let mut command = host_command(driver, arg(1)?)?;
             if !arg(1)?.is_empty() {
                 command
                     .env("SOURCE_DATE_EPOCH", "0")
@@ -312,4 +400,442 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
     }
     unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
     text.len()
+}
+
+// NUL-prefixed services are unreachable as filesystem paths or executable
+// names. They reuse the compiler-only vector ABI, including on Stage 1.
+fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
+    let embedded = STAGE2_ARGS.with(|slot| slot.get().is_some());
+    let mut options = crate::package::Options {
+        locked,
+        ..Default::default()
+    };
+    if embedded {
+        let mut args = std::env::args().skip(1).take_while(|a| a != "--");
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--offline" => options.offline = true,
+                "--registry" => options.registry = args.next().map(Into::into),
+                _ => (),
+            }
+        }
+        if options.registry.is_none() && !options.offline {
+            options.registry = std::env::var_os("SHIKI_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(Into::into);
+        }
+    }
+    let path = Path::new(root);
+    let project = if path.is_file() {
+        let file = path.canonicalize()?;
+        let Some(dir) = file
+            .ancestors()
+            .skip(1)
+            .find(|d| d.join("shiki.toml").is_file() && file.starts_with(d.join("src")))
+        else {
+            return Ok(vec![root.into()]);
+        };
+        crate::package::resolve_file(dir, &file, &options, "check")
+    } else {
+        crate::package::resolve(Some(path), &options, "check")
+    }
+    .map_err(|e| io::Error::other(format!("{}: {}", e.file.display(), e.message)))?;
+    let mut rows = vec![
+        project.entry.display().to_string(),
+        "src:".into(),
+        project.packages[0].src.display().to_string(),
+    ];
+    for package in &project.packages {
+        if package.registry && !(embedded && package.snapshot.is_some()) {
+            return Err(io::Error::other("Stage 2 requires local path dependencies"));
+        }
+        let base = package.src.display().to_string().replace('\\', "/");
+        if let Some(files) = &package.snapshot {
+            rows.extend([format!("pinned:{base}/"), String::new()]);
+            for (path, text) in files {
+                rows.extend([
+                    format!("snapshot:{}", package.src.join(path).display()).replace('\\', "/"),
+                    text.clone(),
+                ]);
+            }
+        }
+        for (name, id) in &package.deps {
+            rows.extend([
+                format!("{base}/{name}"),
+                project.packages[*id].src.display().to_string(),
+            ]);
+        }
+    }
+    Ok(rows)
+}
+
+fn verify(args: &[&str]) -> io::Result<bool> {
+    let [ms, json, filter, vc, rest @ ..] = args else {
+        return Err(io::Error::other("invalid proof request"));
+    };
+    let mut sources = Vec::new();
+    let mut keys = Vec::new();
+    let (chunks, tail) = rest.as_chunks::<3>();
+    if !tail.is_empty() {
+        return Err(io::Error::other("invalid proof snapshot"));
+    }
+    for chunk in chunks {
+        keys.push(chunk[0]);
+        sources.push((chunk[1].to_owned(), chunk[2].to_owned()));
+    }
+    let invalid = || io::Error::other("invalid vc1 source reference");
+    for line in vc.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let ["vc1", file, owner, kind, expr, start, end] = fields.as_slice() else {
+            return Err(invalid());
+        };
+        let index = |v: &str| v.parse::<usize>().map_err(|_| invalid());
+        let source = &sources.get(index(file)?).ok_or_else(invalid)?.1;
+        if !matches!(
+            *kind,
+            "assert" | "requires" | "ensures" | "record" | "invariant" | "decreases"
+        ) || !source.is_char_boundary(index(owner)?)
+            || source.get(index(start)?..index(end)?).is_none()
+        {
+            return Err(invalid());
+        }
+        index(expr)?;
+    }
+    // vc1 is an index, never executable SMT. Regenerate queries from the
+    // supplied snapshot, with no filesystem reload between check and solve.
+    let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
+    // Each qualified submodule keeps its package-local declaration.
+    // Use the snapshot index as its nonzero namespace in the Rust linker.
+    let program = shiki_syntax::load_package_with(
+        &sources[0].1,
+        &[],
+        |_, name| {
+            for (id, key) in keys.iter().enumerate().skip(1) {
+                if let Some((qualified, local)) = key.split_once('\0')
+                    && qualified == name
+                {
+                    return (id, local.into());
+                }
+            }
+            (0, name.into())
+        },
+        |namespace, name, _| {
+            let id = if namespace == 0 {
+                keys.iter().position(|k| *k == name).ok_or_else(invalid)?
+            } else {
+                namespace
+            };
+            ordered.push(sources[id].clone());
+            Ok(sources[id].1.clone())
+        },
+    )
+    .map_err(|d| io::Error::other(d.message))?;
+    let checked = shiki_interpreter::check(&program).map_err(|d| io::Error::other(d.message))?;
+    let ms = ms.parse().map_err(io::Error::other)?;
+    Ok(crate::prove::run(
+        &program,
+        &checked,
+        ms,
+        *json == "true",
+        &Default::default(),
+        &ordered,
+        Some(filter),
+    ))
+}
+
+#[path = "backend/policy.rs"]
+mod policy;
+
+fn diagnostic(
+    code: &str,
+    message: &str,
+    path: &str,
+    source: &str,
+    start: usize,
+    end: usize,
+) -> String {
+    use serde_json::json;
+    let mut value = json!({"schemaVersion":1,"severity":"error","code":code,"message":message,"span":{"file":path,"startByte":start,"endByte":end},"suggestedFixes":[]});
+    if !source.is_empty() {
+        let (line, column) = crate::lines::line_column(source, start);
+        let (el, ec) = crate::lines::line_column(source, end);
+        value["line"] = json!(line);
+        value["column"] = json!(column);
+        value["endLine"] = json!(el);
+        value["endColumn"] = json!(ec);
+    }
+    value.to_string()
+}
+
+fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
+    let input: crate::Input = serde_json::from_str(request)?;
+    if !shiki_rt::check_abi(input.abi)
+        || input.host_abi.is_some()
+        || !matches!(input.profile, crate::Profile::User)
+        || input.sources.len() != input.core.source_file_count
+    {
+        return Err(io::Error::other("invalid JIT request"));
+    }
+    let verified = shiki_interpreter::ir::verify(&input.core)
+        .map_err(|_| io::Error::other("invalid JIT Core"))?;
+    let jit = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
+        .map_err(|e| io::Error::other(format!("JIT: {e:?}")))?;
+    let main = jit
+        .function("main")
+        .or_else(|| jit.function("@::main"))
+        .ok_or_else(|| io::Error::other("missing main function"))?;
+    if let Err(d) = jit.call(main, None) {
+        let mut result = status(false);
+        let (path, text) = input.sources.get(d.span.file).cloned().unwrap_or_default();
+        result[2] = if json {
+            diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
+        } else {
+            format!("{} {}", d.code, d.message)
+        } + "\n";
+        return Ok(result);
+    }
+    Ok(status(true))
+}
+
+fn check_output(path: &Path) -> io::Result<()> {
+    if path.is_symlink()
+        || (path.exists() && !path.is_file())
+        || path.to_string_lossy().to_lowercase().ends_with(".shiki")
+    {
+        return Err(io::Error::other("refusing source or non-file output"));
+    }
+    Ok(())
+}
+fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    check_output(path)?;
+    let file = crate::output_file(path.parent().unwrap_or(Path::new(".")), 0o666)?;
+    fs::write(file.path(), bytes)?;
+    file.persist(path)?;
+    Ok(())
+}
+fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
+    use std::process::Command;
+    let [target, out, data, map, policy, json, sources, argv @ ..] = flags else {
+        return Err(io::Error::other("invalid artifact request"));
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let json = *json == "true";
+    let run = out.is_empty();
+    let output = if run {
+        root.join(if *target == "js" {
+            "program.mjs"
+        } else {
+            "program.wasm"
+        })
+    } else {
+        Path::new(out).to_owned()
+    };
+    let mut command = Command::new("node");
+    command.env_remove("SHIKI_STAGE2_HANDOFF");
+    match *target {
+        "js" => {
+            if json {
+                command.env("SHIKI_DIAGNOSTIC_FORMAT", "json");
+            }
+            let mut runtime = js_runtime();
+            runtime.push_str(data);
+            let map_path = output.with_added_extension("map");
+            check_output(&map_path)?;
+            publish(&output, runtime.as_bytes())?;
+            publish(&map_path, map.as_bytes())?;
+            command.arg(&output);
+            if !policy.is_empty() {
+                command.args(["--policy", policy]);
+            }
+            command.arg("--").args(argv);
+        }
+        "wasm-gc" => {
+            let bytes = data
+                .as_bytes()
+                .chunks(2)
+                .map(|b| match b {
+                    [a, b] => Ok(((digit(*a)? << 4) | digit(*b)?) as u8),
+                    _ => Err(io::Error::other("odd wasm hex length")),
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            publish(&output, &bytes)?;
+            if run {
+                fs::create_dir(root.join("wasmgc"))?;
+                fs::create_dir(root.join("javascript"))?;
+                macro_rules! asset {
+                    ($path:literal) => {
+                        fs::write(root.join($path), include_str!(concat!("backend/", $path)))?
+                    };
+                }
+                asset!("javascript/fmath.mjs");
+                asset!("javascript/regex.mjs");
+                asset!("wasmgc/host.mjs");
+                asset!("wasmgc/crypto.mjs");
+                asset!("wasmgc/json.mjs");
+                asset!("wasmgc/regex.mjs");
+                let runner = root.join("wasmgc/run.mjs");
+                fs::write(&runner, include_str!("backend/wasmgc.js"))?;
+                command
+                    .arg(runner)
+                    .arg(&output)
+                    .arg(root.join("trap.json"))
+                    .arg(std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_default());
+            }
+        }
+        "wasm" => {
+            fs::write(root.join("guest.rs"), data)?;
+            let result = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .current_dir(root)
+                .args([
+                    "--edition=2024",
+                    "--target",
+                    "wasm32-wasip1",
+                    "-Cpanic=abort",
+                    "-Copt-level=2",
+                    "-Cstrip=symbols",
+                    "-Clink-arg=-zstack-size=33554432",
+                    "-Clink-arg=--export=__stack_pointer",
+                    "guest.rs",
+                    "-o",
+                    "guest.wasm",
+                ])
+                .output()?;
+            if !result.status.success() {
+                return Ok(fields(result));
+            }
+
+            command = Command::new("wasmtime");
+            command.env_remove("SHIKI_STAGE2_HANDOFF");
+            command.arg("run");
+            if !policy.is_empty() {
+                // Stage 0 WASI only accepts random. Never preopen the user's
+                // policy directory or inherit the host environment.
+                let bytes = fs::read(policy)?;
+                let grants: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_slice(&bytes)?;
+                if let Some(key) = grants.keys().find(|key| *key != "random") {
+                    return Err(io::Error::other(format!(
+                        "SHK-I005 invalid policy: WASM programs take only random, not {key}"
+                    )));
+                }
+                let sandbox = root.join("policy");
+                fs::create_dir(&sandbox)?;
+                fs::write(sandbox.join("grants.json"), bytes)?;
+                command.arg(format!("--dir={}::/policy", sandbox.display()));
+            }
+            publish(&output, &fs::read(root.join("guest.wasm"))?)?;
+            command.arg(&output);
+            if json {
+                command.arg("--format=json");
+            }
+            if !policy.is_empty() {
+                command.args(["--policy", "/policy/grants.json", "--"]);
+            }
+            command.args(argv);
+        }
+        _ => return Err(io::Error::other("unknown target")),
+    }
+    if !run {
+        return Ok(status(true));
+    }
+    let mut result = live(&mut command)?;
+    if root.join("trap.json").exists() {
+        let sites: Vec<(String, usize, usize, usize, String, String)> =
+            serde_json::from_slice(&fs::read(root.join("trap.json"))?)?;
+        let (_, file, start, end, code, message) = sites
+            .first()
+            .ok_or_else(|| io::Error::other("invalid WasmGC trap report"))?;
+        result[0] = "1".into();
+        if json {
+            let files: Vec<(String, String)> = serde_json::from_str(sources)?;
+            let (path, text) = files.get(*file).cloned().unwrap_or_default();
+            result[2].push_str(&diagnostic(code, message, &path, &text, *start, *end));
+            result[2].push('\n');
+        } else {
+            result[2].push_str(&format!("{code} {file}:{start}:{end} {message}\n"));
+        }
+    }
+    Ok(result)
+}
+fn digit(b: u8) -> io::Result<u32> {
+    (b as char)
+        .to_digit(16)
+        .ok_or_else(|| io::Error::other("invalid wasm hex"))
+}
+fn live(command: &mut std::process::Command) -> io::Result<Vec<String>> {
+    let code = command.status()?.code().unwrap_or(1);
+    Ok(vec![code.to_string(), String::new(), String::new()])
+}
+
+fn test_process(command: &mut std::process::Command) -> io::Result<Vec<String>> {
+    use std::{
+        io::{Read, Seek},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    // A pipe can fill before try_wait observes exit. Only failures need stderr.
+    let mut errors = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            errors.rewind()?;
+            let mut bytes = Vec::new();
+            errors.read_to_end(&mut bytes)?;
+            return Ok(vec![
+                status.code().unwrap_or(1).to_string(),
+                String::new(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ]);
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            child.kill()?;
+            child.wait()?;
+            return Ok(vec![
+                "1".into(),
+                String::new(),
+                "test timed out after 10000 ms".into(),
+            ]);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn fields(output: std::process::Output) -> Vec<String> {
+    vec![
+        output.status.code().unwrap_or(1).to_string(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ]
+}
+fn status(ok: bool) -> Vec<String> {
+    vec![u8::from(!ok).to_string(), String::new(), String::new()]
+}
+
+pub(crate) fn strip_esm_export(src: &str) -> &str {
+    match src.find("\nexport {") {
+        Some(idx) => &src[..=src[..idx].trim_end_matches('\n').len()],
+        None => src,
+    }
+}
+
+fn js_runtime() -> String {
+    let mut s = concat!(
+        include_str!("backend/javascript/runtime.mjs"),
+        include_str!("backend/javascript/basics.mjs"),
+        include_str!("backend/javascript/queue.mjs"),
+        include_str!("backend/javascript/soa.mjs"),
+        include_str!("backend/javascript/views.mjs"),
+        include_str!("backend/javascript/science.mjs"),
+    )
+    .to_owned();
+    s.push_str(strip_esm_export(include_str!(
+        "backend/javascript/fmath.mjs"
+    )));
+    s
 }

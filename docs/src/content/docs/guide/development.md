@@ -112,3 +112,17 @@ shiki bench main.shiki --target native --warmup 5 --iterations 100
 ```
 
 Stage 1/2 は既定で native を同一プロセス内で反復します。他のターゲットや比較には Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。
+
+## 使用中のコンパイラを確認する
+
+配布版の `shiki` は単一の実行ファイルに Stage 2 を組み込みます。`shiki doctor --format=json` または `shiki abi` の `primaryPipeline` で確認できます。通常の Cargo ビルドでは Stage 0 を使います。復旧時は `shiki --frontend stage0 check app.shiki` または `SHIKI_FRONTEND=stage0` を指定します。開発時は `SHIKI_STAGE2_BIN` で信頼できる外部 Stage 2 を選べます。
+
+Stage 2 がソースを検査した後、既定のインタープリター実行、パイプライン指定と記録、ポリシー、監視、厳密な証明、言語バインディング、拡張ランタイムは Rust の Host Bridge が担当します。この経路では Rust 側でも再検査することがあります。パッケージ編集、ノートブック、環境確認はホストが直接処理します。単体の Stage 2 は既定でネイティブ実行します。
+
+### 凍結したブートストラップ種を更新する
+
+1. ブートストラップを阻む不具合、または明示的に種を更新する理由を記録します。新しい言語機能は `compiler/*.shiki` に実装します。
+2. Rust の変更を必要最小限に絞り、`python3 scripts/check_stage0_freeze.py --refresh` を実行して `specification/stage0-seed.json` の SHA-256 差分を確認します。
+3. `python3 -B scripts/test_stage0_freeze.py`、`python3 scripts/check_stage0_freeze.py`、`python3 scripts/selfhost_bootstrap.py --release` を実行します。全段の適合試験、バイト一致、配布候補の動作を確認し、コードとマニフェストを一緒にコミットします。
+
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)
