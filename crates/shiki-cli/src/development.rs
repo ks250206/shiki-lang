@@ -22,6 +22,7 @@ struct Options {
     targets: Option<String>,
     warmup: Option<usize>,
     baseline: Option<String>,
+    policy: Option<String>,
     filter: Option<String>,
     seed: Option<u64>,
 }
@@ -59,6 +60,7 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
                 }
                 o.targets = Some(targets);
             }
+            "--policy" if cmd == "bench" && o.policy.is_none() => o.policy = Some(args.next()?),
             "--baseline" if cmd == "bench" && o.baseline.is_none() => {
                 o.baseline = Some(args.next()?)
             }
@@ -103,6 +105,22 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(opts) = options(&cmd, args) else {
         return usage();
     };
+    if let Some(path) = &opts.policy {
+        if opts.targets.as_deref() != Some("wasm") || crate::frontend::primary() != "stage2" {
+            return usage();
+        }
+        if let Err(message) = shiki_compiler::compiler_host::wasi_policy::arguments(path) {
+            if opts.json {
+                eprintln!(
+                    "{}",
+                    diagnostic_json(path, &Diagnostic::new("SHK-I005", Span::default(), message))
+                );
+            } else {
+                eprintln!("SHK-I005 {message}");
+            }
+            return ExitCode::FAILURE;
+        }
+    }
     if opts.arrays {
         return bench_arrays(&opts);
     }

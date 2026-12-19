@@ -60,7 +60,18 @@ In the Stage 0 interpreter, `Cli.read_frame` has the `Console` effect and requir
 
 ### Stage 2 Unified CLI (ADR 0309)
 
-Stage 2 accepts a source file, package directory or `shiki.toml`. Use `--locked` to require a current lockfile for local path dependencies. Native is the default. JIT runs in process and has no build artifact. JS emits a source map alongside the module. JS and WasmGC use Node.js, WASI uses Rust's `wasm32-wasip1` target and Wasmtime, and proofs use Z3. Run trusted inputs only.
+Stage 2 accepts a source file, package directory or `shiki.toml`. Use `--locked` to require a current lockfile for local path dependencies. Native is the default. JIT runs in process and has no build artifact. JS emits a source map alongside the module. JS and WasmGC use Node.js, direct WASI uses Wasmtime 51 or later, and proofs use Z3. Run trusted inputs only.
+
+Stage 2 emits Preview 1 directly without rustc. Use `--policy FILE` with
+`run`, `build` or `bench --target wasm`. Build validates the policy and
+leaves grants out of the module. Supply the policy again at run time.
+Paths are relative to the policy. Only listed environment names are visible.
+Use `--` before guest arguments.
+
+```json
+{"files":{"root":"data","allow":["read","create"]},"environment":["LANG"],"clock":true,"random":true}
+```
+
 
 ```sh
 ./stage2 check . --locked --format json

@@ -183,7 +183,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       args = args.push(flag.substring(0, 8).unwrap()).push(flag.substring(9, flag.len()).unwrap())
     } else { args = args.push(flag) }
   }
-  if has_policy && action != "run" && action != "check" {
+  if has_policy && action != "run" && action != "check" && action != "build" {
     return Err("error: unsupported --policy")
   }
   if has_policy && policy == "" {
@@ -274,6 +274,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if !ok { await Cli.exit(1) }
     return Ok(())
   }
+  let mut sample: Array[String] = []
   let mut backend = "native"
   let mut json = false
   let mut timeout = 5000
@@ -296,6 +297,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if ["--cc", "--target-env", "--staging-prefix"].contains(arg) && action != "build" && action != "run" {
       return Err("error: unexpected argument " + arg)
+    }
+    if arg == "--wasi-bench" && action == "run" && i + 3 <= args.len() {
+      sample = [args[i], args[i + 1], args[i + 2]]
+      i += 3
+      continue
     }
     if arg == "--sourcemap" { continue }
     if ["--target", "--format", "--timeout-ms", "--filter", "-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit", "--profile", "--compiler-host"].contains(arg) {
@@ -353,7 +359,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("error: target does not accept arguments")
   }
   if has_policy {
-    if backend == "jit" || backend == "wasm-gc" {
+    if backend == "jit" || backend == "wasm-gc" || action == "build" && backend != "wasm" {
       return Err("error: unsupported --policy")
     }
   }
@@ -381,6 +387,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
   }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
+  if !sample.is_empty() && backend == "wasm" {
+    let checked = check.check_package(pkg.sources).map_err(fn(d: resolve.Problem) { d.message })?
+    let bytes = testing.wasi_bench(checked, pkg.files, sample[0], sample[1].to_int().ok_or("invalid warmup")?, sample[2].to_int().ok_or("invalid iterations")?)?
+    return await service("\0artifact", [backend, "", wasmgc.hex(bytes), "", policy, json.to_string(), ""])
+  }
   if action == "prove" {
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)
   }

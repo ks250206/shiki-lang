@@ -1123,7 +1123,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           return Ok(put(printed, [i32c(0), i32c(11), i64c(0), call(runtime_index(b.x, PRINT)), i32c(0)]))
         }
         let (ready, take) = string_helper(printed, "take")
-        return Ok(put(ready, [call(take)]))
+        return Ok(put(ready, [call(take), if b.x.wasi { assign_word(16, 128) } else { [] }]))
       }
       if name == "char.is_xid_start" || name == "char.is_xid_continue" {
         let op = if name == "char.is_xid_start" { 70 } else { 71 }
@@ -2294,10 +2294,10 @@ fn import_entry(module_name: String, field_name: String, ty: Int) -> Array[Int] 
 
 // The module bytes of a verified Core program with a `main`.
 pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
-  module_bytes(p, false, [])
+  module_bytes(p, false, [], [])
 }
 
-fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Result[Array[Int], Unsupported] {
+fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench: Array[Int]) -> Result[Array[Int], Unsupported] {
   let mut main = -1
   for (i, f) in p.functions.iter().enumerate() {
     let n = f.signature.item.name
@@ -2313,7 +2313,7 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
     return Err(unsupported(entry.item.span, "main parameters"))
   }
   let t = build(p)?
-  let mut syscalls: Array[String] = []
+  let mut syscalls: Array[String] = if bench.is_empty() { [] } else { ["clock_time_get"] }
   let mut math = false
   let mut take = false
   for f in p.functions {
@@ -2321,6 +2321,12 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
       for inst in block.instructions {
         if let ir.Op.Perform(id, _) = inst.op {
           let required = match p.operations[id].item.name {
+            "Fs.read_text" => ["path_open", "fd_read", "fd_close"],
+            "Fs.write_text" => ["path_open", "fd_close"],
+            "Fs.list" => ["path_open", "fd_readdir", "fd_close"],
+            "Fs.exists" | "Fs.metadata" => ["path_filestat_get"],
+            "Fs.rename" => ["path_rename"],
+            "Fs.create_dir" => ["path_create_directory"],
             "Cli.stdin" => ["fd_read"],
             "Cli.args" => ["args_sizes_get", "args_get"],
             "Clock.monotonic_nanos" | "Clock.now_millis" => ["clock_time_get"],
@@ -2414,10 +2420,10 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
   let mut exports = vector(1, name("main").push(0).concat(uleb(main_export)))
   if wasi {
     exports = vector(2, name("memory").concat([2, 0]).concat(name("_start")).push(0).concat(uleb(nfuncs + 4 + syscalls.len())))
-    let (next, start) = wasi_start(x, files, main_export, main_export == main + fn_base)
+    let (next, start) = wasi_start(x, files, main_export, main_export == main + fn_base, bench)
     x = next
     funcs = funcs.concat(uleb(ty_exn))
-    code = code.concat(body_bytes([], start))
+    code = code.concat(body_bytes(if bench.is_empty() { [] } else { [(3, Val.I32), (11, Val.I64)] }, start))
     ncode += 1
     nfuncs += 1
   }
@@ -2512,7 +2518,7 @@ fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(Str
     Some(main) => async_sm.specialize(checked, main)?,
     None => lower.reachable(portable(checked)?, "main")?,
   }
-  match module_bytes(p, wasi, files) {
+  match module_bytes(p, wasi, files, []) {
     Ok(bs) => Ok(bs),
     Err(u) if wasi => Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature)),
     Err(u) => Err(reject(u)),
@@ -2581,6 +2587,20 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int) -> (Extra
   let mut next = x
   for name in start.syscalls {
     let mut sig = if name == "fd_read" { write_ty } else { pair }
+    let params = match name {
+      "path_open" => [i, i, i, i, i, Val.I64, Val.I64, i, i],
+      "fd_close" => [i],
+      "path_filestat_get" => [i, i, i, i, i],
+      "path_create_directory" => [i, i, i],
+      "path_rename" => [i, i, i, i, i, i],
+      "fd_readdir" => [i, i, i, Val.I64, i],
+      _ => [],
+    }
+    if !params.is_empty() {
+      let (updated, ty) = add_type(next, func_type(params, [i]))
+      next = updated
+      sig = ty
+    }
     if name == "clock_time_get" {
       let (updated, ty) = add_type(next, func_type([i, Val.I64, i], [i]))
       next = updated
@@ -2605,12 +2625,16 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int) -> (Extra
   let flush = flat([i32c(0), word(36), STORE32, BLOCK, LOOP, word(0), word(16), I32_GE_U, br_if(1), i32c(4), word(16), word(0), I32_SUB, STORE32, a0, i32c(0), i32c(1), i32c(8), call(0), fail, word(8), I32_EQZ, fail, i32c(0), word(0), word(8), I32_ADD, STORE32, br(0), END, END, assign_word(16, 128), END])
   code = code.concat(body_bytes([], flush))
   let mut flags: Array[Int] = []
-  for (key, address) in [("SHIKI_DIAGNOSTIC_FORMAT=json", 28), ("SHIKI_WASI_RANDOM=1", 88)] {
+  let mut tokens = [("SHIKI_DIAGNOSTIC_FORMAT=json", 28, 1), ("SHIKI_WASI_RANDOM=1", 88, 1), ("SHIKI_WASI_CLOCK=1", 92, 1)]
+  for (name, address) in [("READ", 96), ("CREATE", 100), ("MODIFY", 104)] {
+    for fd in 3..<6 { tokens = tokens.push(("SHIKI_WASI_" + name + "=" + fd.to_string(), address, fd)) }
+  }
+  for (key, address, value) in tokens {
     let mut compare = i32c(1)
     for (j, byte) in bytes(key + "\0").iter().enumerate() {
       compare = compare.concat(flat([a1, i32c(j), I32_ADD, LOAD8, i32c(byte), I32_EQ, I32_AND]))
     }
-    flags = flags.concat(flat([compare, IF, assign_word(address, 1), END]))
+    flags = flags.concat(flat([compare, IF, assign_word(address, value), END]))
   }
   let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), i32c(128), a0, call(3), fail, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(2, i)], env))
@@ -2668,10 +2692,40 @@ fn wasi_float(offset: Int) -> Array[Int] {
   flat([special, normalize, rounded, reversed, prefix, emit])
 }
 
-fn wasi_start(start: Extra, files: Array[(String, String)], main: Int, drop_result: Bool) -> (Extra, Array[Int]) {
+pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int) -> Result[Array[Int], String] {
+  module_bytes(p, true, files, [warmup, iterations]).map_err(fn(u: Unsupported) { "SHK-B001 unsupported WASI benchmark " + u.feature })
+}
+
+// Time complete batches inside the instance. Startup, compilation and warmup
+// are outside the ten samples. The timer is private to this harness.
+fn wasi_samples(x: Extra, invoke: Array[Int], bench: Array[Int]) -> Array[Int] {
+  let offset = x.syscalls.len()
+  let clock = flat([i32c(1), i64c(1), i32c(40), syscall(x, "clock_time_get"), IF, i32c(1), call(1), UNREACHABLE, END, i32c(40), [0x29, 3, 0]])
+  let batch = flat([lset(0), BLOCK, LOOP, raw_get(0), I32_EQZ, br_if(1), invoke, raw_get(0), i32c(1), I32_SUB, lset(0), br(0), END, END])
+  let timed = flat([clock, lset(3), raw_get(1), batch, clock, raw_get(3), I64_SUB, lset(3)])
+  let mut out = flat([i32c(bench[0]), batch, i32c(if bench[1] == 0 { 1 } else { bench[1] }), lset(1)])
+  if bench[1] == 0 {
+    out = out.concat(flat([BLOCK, LOOP, timed, raw_get(3), i64c(500000), I64_GE_U, br_if(1), raw_get(1), i32c(524288), I32_GE_U, br_if(1), raw_get(1), i32c(1), [0x74], lset(1), br(0), END, END]))
+  }
+  let print = call(9 + offset)
+  let flush = flat([i32c(1), call(10 + offset)])
+  // Keep sample output separate from any console effects in the workload.
+  for k in 0..<10 {
+    out = out.concat(flat([timed, raw_get(3), i64c(1), raw_get(3), I64_EQZ, I32_EQZ, [0x1b], lset(4 + k)]))
+  }
+  out = out.concat(flat([literal_bytes(offset, "\n["), raw_get(1), I64_EXTEND_U, print, literal_bytes(offset, ",[")]))
+  for k in 0..<10 {
+    if k > 0 { out = out.concat(literal_bytes(offset, ",")) }
+    out = out.concat(flat([raw_get(4 + k), print]))
+  }
+  flat([out, literal_bytes(offset, "]]\n"), flush])
+}
+
+fn wasi_start(start: Extra, files: Array[(String, String)], main: Int, drop_result: Bool, bench: Array[Int]) -> (Extra, Array[Int]) {
   let offset = start.syscalls.len()
-  let mut out = flat([assign_word(16, 128), assign_word(36, 128), i32c(28), call(11 + offset), STORE32, BLOCK, [0x1f, 0x40, 1, 0, 0, 0], call(main)])
-  if drop_result { out = out.concat(DROP) }
+  let mut out = flat([assign_word(16, 128), assign_word(36, 128), i32c(28), call(11 + offset), STORE32, BLOCK, [0x1f, 0x40, 1, 0, 0, 0]])
+  let invoke = if drop_result { call(main).concat(DROP) } else { call(main) }
+  out = out.concat(if bench.is_empty() { invoke } else { wasi_samples(start, invoke, bench) })
   out = out.concat(flat([RETURN, END, END, i32c(36), word(16), STORE32, assign_word(32, 0)]))
   let mut data = start.data
   let mut sources: Array[sourcemap.Source] = []
@@ -2796,6 +2850,79 @@ fn wasi_string(b: Body) -> (Body, Int) {
   (Body { x: next, ..b }, id)
 }
 
+// ADR 0312. Each helper returns a Result, including on a denied operation.
+fn wasi_error(b: Body, ty: ir.Ty, message: String) -> (Body, Array[Int]) {
+  let data = b.x.data
+  let code = flat([i32c(1), i32c(1), i32c(0), i32c(message.byte_len()), gc(0x09), uleb(index_of(b.t, ir.Ty.String)), uleb(data.len()), struct_new(variant_index(b.t, ty, 1)), RETURN])
+  (Body { x: Extra { data: data.push(bytes(message)), ..b.x }, ..b }, code)
+}
+
+fn wasi_fs(start: Body, name: String, args: Array[Int], ty: ir.Ty, payload: ir.Ty) -> Body {
+  let (a, denied) = wasi_error(start, ty, "permission denied: " + name)
+  let (b, failed) = wasi_error(a, ty, "file operation failed: " + name)
+  let (c, string) = wasi_string(b)
+  let st = value_of(b.t, ir.Ty.String)
+  let t = index_of(b.t, ir.Ty.String)
+  let (x, sig) = add_type(c.x, func_type(if args.len() == 1 { [st] } else { [st, st] }, [value_of(b.t, ty)]))
+  let write = name == "Fs.write_text"
+  let rename = name == "Fs.rename"
+  let list = name == "Fs.list"
+  let root = word(if write || name == "Fs.create_dir" { 100 } else if rename { 104 } else { 96 })
+  let grow = call(runtime_index(x, 9))
+  let fail = flat([IF, failed, END])
+  let close = flat([word(12), syscall(x, "fd_close"), DROP])
+  let abort = flat([IF, close, failed, END])
+  let j = raw_get(args.len())
+  let set_j = lset(args.len())
+  let n = flat([raw_get(0), ARRAY_LEN])
+  let second = flat([i32c(128), n, I32_ADD])
+  let mut code = flat([root, I32_EQZ, IF, denied, END])
+  for k in 0..<args.len() {
+    let ptr = if k == 0 { i32c(128) } else { second }
+    let len = flat([raw_get(k), ARRAY_LEN])
+    let byte = flat([raw_get(k), j, array_get_u(t)])
+    let path = if k == 0 || rename { flat([len, I32_EQZ, fail, raw_get(k), i32c(0), array_get_u(t), i32c(47), I32_EQ, IF, denied, END]) } else { [] }
+    code = code.concat(flat([path, ptr, len, I32_ADD, grow, i32c(0), set_j, BLOCK, LOOP, j, len, I32_GE_U, br_if(1), ptr, j, I32_ADD, byte, STORE8, j, i32c(1), I32_ADD, set_j, br(0), END, END]))
+  }
+  let mut locals = [(1, Val.I32)]
+  if name == "Fs.exists" || name == "Fs.metadata" {
+    code = code.concat(flat([root, i32c(0), i32c(128), n, i32c(128), syscall(x, "path_filestat_get"), set_j]))
+    if name == "Fs.exists" {
+      code = code.concat(flat([j, i32c(44), I32_NE, j, I32_EQZ, I32_EQZ, I32_AND, fail, j, I32_EQZ]))
+    } else {
+      code = code.concat(flat([j, fail, i32c(1), i32c(144), LOAD8, i32c(3), I32_EQ, IF, assign_word(0, 0x65726964), assign_word(4, 0x726f7463), assign_word(8, 121), assign_word(12, 9), ELSE, assign_word(0, 0x656c6966), assign_word(12, 4), END, i32c(0), word(12), call(string), i32c(160), [0x29, 3, 0], i32c(176), [0x29, 3, 0], i64c(1000000), I64_DIV_S, struct_new(index_of(b.t, payload))]))
+    }
+  } else if rename {
+    code = code.concat(flat([root, i32c(128), n, root, second, raw_get(1), ARRAY_LEN, syscall(x, "path_rename"), fail, i32c(0)]))
+  } else if name == "Fs.create_dir" {
+    code = code.concat(flat([root, i32c(128), n, syscall(x, "path_create_directory"), fail, i32c(0)]))
+  } else {
+    let rights = if write { 64 } else if list { 16384 } else { 2 }
+    code = code.concat(flat([root, i32c(0), i32c(128), n, i32c(if write { 5 } else if list { 2 } else { 0 }), i64c(rights), i64c(0), i32c(0), i32c(12), syscall(x, "path_open"), fail]))
+    if write {
+      code = code.concat(flat([i32c(0), second, STORE32, i32c(4), raw_get(1), ARRAY_LEN, STORE32, BLOCK, LOOP, word(4), I32_EQZ, br_if(1), word(12), i32c(0), i32c(1), i32c(8), call(0), abort, word(8), I32_EQZ, abort, i32c(0), word(0), word(8), I32_ADD, STORE32, i32c(4), word(4), word(8), I32_SUB, STORE32, br(0), END, END, close, i32c(0)]))
+    } else if list {
+      let array = index_of(b.t, payload)
+      locals = locals.push((1, Val.I32)).push((1, nullable(value_of(b.t, payload))))
+      let len = flat([j, i32c(16), I32_ADD, LOAD32])
+      let ptr = flat([j, i32c(24), I32_ADD])
+      code = code.concat(flat([i32c(4194432), grow, word(12), i32c(128), i32c(4194304), i64c(0), i32c(8), syscall(x, "fd_readdir"), abort, close, word(8), i32c(4194304), I32_GE_U, fail]))
+      for pass in 0..<2 {
+        let fill = if pass == 0 { [] } else { flat([raw_get(3), raw_get(2), ptr, len, call(string), array_set(array)]) }
+        code = code.concat(flat([i32c(128), set_j, i32c(0), lset(2), BLOCK, LOOP, j, word(8), i32c(128), I32_ADD, I32_GE_U, br_if(1), ptr, LOAD8, i32c(46), I32_NE, len, i32c(2), I32_GT_U, I32_OR, len, i32c(2), I32_EQ, ptr, i32c(1), I32_ADD, LOAD8, i32c(46), I32_NE, I32_AND, I32_OR, IF, fill, raw_get(2), i32c(1), I32_ADD, lset(2), END, ptr, len, I32_ADD, set_j, br(0), END, END]))
+        if pass == 0 { code = code.concat(flat([raw_get(2), array_new_default(array), lset(3)])) }
+      }
+      code = code.concat(flat([raw_get(3), AS_NON_NULL]))
+    } else {
+      code = code.concat(flat([assign_word(0, 128), assign_word(4, 32768), LOOP, word(0), word(4), I32_ADD, grow, word(12), i32c(0), i32c(1), i32c(8), syscall(x, "fd_read"), abort, i32c(0), word(0), word(8), I32_ADD, STORE32, word(0), i32c(4194432), I32_GT_U, abort, word(8), br_if(0), END, close, i32c(128), word(0), i32c(128), I32_SUB, call(string)]))
+    }
+  }
+  let (ready, id) = add_helper(x, sig, locals, flat([i32c(0), i32c(2), code, struct_new(variant_index(b.t, ty, 0)), END]))
+  let mut result = Body { x: ready, ..start }
+  for arg in args { result = get(result, arg) }
+  put(result, [call(id)])
+}
+
 fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
   let payload = match ty {
     ir.Ty.Adt(id, ts) if start.p.adts[id].item.name == "Result" => ts[0],
@@ -2804,6 +2931,9 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
   let mut b = put(start, [i32c(0), i32c(2)])
   let fail = flat([IF, i32c(1), call(1), UNREACHABLE, END])
   let grow = call(runtime_index(b.x, 9))
+  if ["Fs.read_text", "Fs.write_text", "Fs.exists", "Fs.metadata", "Fs.rename", "Fs.create_dir", "Fs.list"].contains(name) {
+    return Ok(wasi_fs(start, name, args, ty, payload))
+  }
   if name == "Cli.stdin" {
     let (next, string) = wasi_string(b)
     b = put(next, [assign_word(0, 128), assign_word(4, 32768), LOOP, word(0), word(4), I32_ADD, grow, i32c(0), i32c(0), i32c(1), i32c(8), syscall(b.x, "fd_read"), fail, i32c(0), word(0), word(8), I32_ADD, STORE32, word(8), br_if(0), END, i32c(128), word(0), i32c(128), I32_SUB, call(string)])
@@ -2811,9 +2941,13 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
     let (next, show) = printer(b, ir.Ty.String, span)?
     b = put(get(next, args[0]), [i32c(0), call(show), i32c(2), call(runtime_index(b.x, 6)), i32c(0)])
   } else if name == "Clock.monotonic_nanos" || name == "Clock.now_millis" {
+    let (with_error, denied) = wasi_error(start, ty, "permission denied: " + name)
+    let (x, sig) = add_type(with_error.x, func_type([], [value_of(b.t, ty)]))
     let wall = name == "Clock.now_millis"
-    b = put(b, [i32c(if wall { 0 } else { 1 }), i64c(1), i32c(40), syscall(b.x, "clock_time_get"), fail, i32c(40), [0x29, 3, 0]])
-    if wall { b = put(b, [i64c(1000000), I64_DIV_S]) }
+    let read_clock = flat([i32c(if wall { 0 } else { 1 }), i64c(1), i32c(40), syscall(b.x, "clock_time_get"), fail, i32c(40), [0x29, 3, 0]])
+    let scale = if wall { i64c(1000000).concat(I64_DIV_S) } else { [] }
+    let (ready, id) = add_helper(x, sig, [], flat([word(92), I32_EQZ, IF, denied, END, i32c(0), i32c(2), read_clock, scale, struct_new(variant_index(b.t, ty, 0)), END]))
+    return Ok(put(Body { x: ready, ..start }, [call(id)]))
   } else if name == "Random.bytes" {
     let array = index_of(b.t, payload)
     let (x, sig) = add_type(start.x, func_type([Val.I64], [value_of(b.t, ty)]))
@@ -2831,18 +2965,23 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
     let (ready, id) = add_helper(Extra { data, ..x }, sig, [(2, Val.I32), (1, nullable(value_of(b.t, payload)))], setup.concat(body))
     return Ok(put(get(Body { x: ready, ..start }, args[0]), [call(id)]))
   } else if name == "Env.get" {
-    let (next, string) = wasi_string(b)
+    let (a, denied) = wasi_error(start, ty, "permission denied: Env.get")
+    let (next, string) = wasi_string(a)
     let st = value_of(b.t, ir.Ty.String)
-    let (x, sig) = add_type(next.x, func_type([st], [value_of(b.t, payload)]))
+    let (x, sig) = add_type(next.x, func_type([st], [value_of(b.t, ty)]))
     let key = raw_get(0)
     let cursor = raw_get(1)
     let ptr = raw_get(2)
     let j = raw_get(3)
-    let setup = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(1), word(4), I32_ADD, grow, i32c(128), cursor, call(3), fail])
-    let scan = flat([BLOCK, LOOP, cursor, i32c(128), I32_EQ, br_if(1), cursor, i32c(4), I32_SUB, ltee(1), LOAD32, lset(2), i32c(0), lset(3), BLOCK, LOOP, j, key, ARRAY_LEN, I32_GE_U, br_if(1), ptr, LOAD8, I32_EQZ, br_if(2), ptr, LOAD8, key, j, array_get_u(index_of(b.t, ir.Ty.String)), I32_NE, br_if(2), j, i32c(1), I32_ADD, lset(3), ptr, i32c(1), I32_ADD, lset(2), br(0), END, END, ptr, LOAD8, i32c(61), I32_NE, br_if(0)])
-    let found = flat([ptr, i32c(1), I32_ADD, lset(2), i32c(0), lset(3), BLOCK, LOOP, ptr, j, I32_ADD, LOAD8, I32_EQZ, br_if(1), j, i32c(1), I32_ADD, lset(3), br(0), END, END, i32c(1), i32c(1), ptr, j, call(string), struct_new(variant_index(b.t, payload, 1)), RETURN, END, END, i32c(0), i32c(1), struct_new(variant_index(b.t, payload, 0)), END])
+    let setup = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(1), word(4), I32_ADD, i32c(16), I32_ADD, grow, i32c(128), cursor, call(3), fail])
+    let mut prefix = i32c(1)
+    for (k, byte) in bytes("SHIKI_VALUE_").iter().enumerate() {
+      prefix = prefix.concat(flat([ptr, i32c(k), I32_ADD, LOAD8, i32c(byte), I32_EQ, I32_AND]))
+    }
+    let scan = flat([BLOCK, LOOP, cursor, i32c(128), I32_EQ, br_if(1), cursor, i32c(4), I32_SUB, ltee(1), LOAD32, lset(2), prefix, I32_EQZ, br_if(0), ptr, i32c(12), I32_ADD, lset(2), i32c(0), lset(3), BLOCK, LOOP, j, key, ARRAY_LEN, I32_GE_U, br_if(1), ptr, LOAD8, I32_EQZ, br_if(2), ptr, LOAD8, key, j, array_get_u(index_of(b.t, ir.Ty.String)), I32_NE, br_if(2), j, i32c(1), I32_ADD, lset(3), ptr, i32c(1), I32_ADD, lset(2), br(0), END, END, ptr, LOAD8, i32c(61), I32_NE, br_if(0)])
+    let found = flat([i32c(0), i32c(2), ptr, i32c(1), I32_ADD, LOAD8, i32c(48), I32_EQ, IF, i32c(0), i32c(2), i32c(0), i32c(1), struct_new(variant_index(b.t, payload, 0)), struct_new(variant_index(b.t, ty, 0)), RETURN, END, ptr, i32c(2), I32_ADD, lset(2), i32c(0), lset(3), BLOCK, LOOP, ptr, j, I32_ADD, LOAD8, I32_EQZ, br_if(1), j, i32c(1), I32_ADD, lset(3), br(0), END, END, i32c(1), i32c(1), ptr, j, call(string), struct_new(variant_index(b.t, payload, 1)), struct_new(variant_index(b.t, ty, 0)), RETURN, END, END, denied, END])
     let (ready, id) = add_helper(x, sig, [(3, Val.I32)], flat([setup, scan, found]))
-    b = put(get(Body { x: ready, ..next }, args[0]), [call(id)])
+    return Ok(put(get(Body { x: ready, ..next }, args[0]), [call(id)]))
   } else if name == "Cli.args" {
     let (next, string) = wasi_string(b)
     let array = index_of(b.t, payload)

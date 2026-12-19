@@ -128,7 +128,8 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
             let check = match target {
-                "native" | "wasm" => policy::native_policy(path, target),
+                "native" => policy::native_policy(path, target),
+                "wasm" => wasi_policy::arguments(path).map(drop),
                 _ => shiki_interpreter::Policy::load(path)
                     .map(|_| ())
                     .map_err(|e| {
@@ -552,6 +553,8 @@ fn verify(args: &[&str]) -> io::Result<bool> {
 
 #[path = "backend/policy.rs"]
 mod policy;
+#[path = "backend/wasi_policy.rs"]
+pub mod wasi_policy;
 
 fn diagnostic(
     code: &str,
@@ -674,19 +677,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
                 }
                 if !policy.is_empty() {
-                    // Stage 0 WASI only accepts random. Never preopen the user's
-                    // policy directory or inherit the host environment.
-                    let bytes = fs::read(policy)?;
-                    let grants: serde_json::Map<String, serde_json::Value> =
-                        serde_json::from_slice(&bytes)?;
-                    if let Some(key) = grants.keys().find(|key| *key != "random") {
-                        return Err(io::Error::other(format!(
-                            "SHK-I005 invalid policy: WASM programs take only random, not {key}"
-                        )));
-                    }
-                    if grants.get("random").and_then(serde_json::Value::as_bool) == Some(true) {
-                        command.arg("--env=SHIKI_WASI_RANDOM=1");
-                    }
+                    command.args(wasi_policy::arguments(policy).map_err(io::Error::other)?);
                 }
                 command
                     .arg(&output)

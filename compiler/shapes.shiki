@@ -35,7 +35,7 @@ pub fn host_operations() -> Array[(String, String)] {
 
 pub fn imports(table: Table) -> Array[(String, String)] {
   let ops = host_operations()
-  if table.wasi { ops.concat([("Clock", "Clock.now_millis"), ("Environment", "Env.get"), ("Random", "Random.bytes"), ("Process", "Process.exit")]) } else { ops }
+  if table.wasi { ops.concat([("FileSystem", "Fs.create_dir"), ("Clock", "Clock.now_millis"), ("Environment", "Env.get"), ("Random", "Random.bytes"), ("Process", "Process.exit")]) } else { ops }
 }
 
 pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {

@@ -75,7 +75,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
-| `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`、`--target wasm` が使う `wasm32-wasip1` と `--target component`・`browser` が使う `wasm32-unknown-unknown` の各ターゲット）の有無を表示 |
+| `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`、Stage 0 の `--target wasm` が使う `wasm32-wasip1` と `--target component`・`browser` が使う `wasm32-unknown-unknown` の各ターゲット）の有無を表示 |
 | `shiki --version` | 処理系のバージョンを表示 |
 | `shiki --help` / `shiki help` | すべてのコマンドの使い方を表示 |
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
@@ -113,7 +113,17 @@ Stage 0 のインタープリターでは `Cli.read_frame` を `Console` 効果�
 
 ### Stage 2 Unified CLI (ADR 0309)
 
-Stage 2 にはファイル、パッケージディレクトリ、または `shiki.toml` を渡します。ローカル path 依存のロックを必須にするには `--locked` を指定します。既定は native です。JIT は実行専用で、JS はソースマップも出力します。JS と WasmGC には Node.js、WASI には Rust の `wasm32-wasip1` と Wasmtime、証明には Z3 が必要です。信頼できる入力だけを実行してください。
+Stage 2 にはファイル、パッケージディレクトリ、または `shiki.toml` を渡します。ローカル path 依存のロックを必須にするには `--locked` を指定します。既定は native です。JIT は実行専用で、JS はソースマップも出力します。JS と WasmGC には Node.js、直接出力した WASI には Wasmtime 51 以降、証明には Z3 が必要です。信頼できる入力だけを実行してください。
+
+Stage 2 は rustc を使わず Preview 1 を直接生成します。`--target wasm` の
+`run`・`build`・`bench` で `--policy FILE` が使えます。ビルド時は検証だけを行い、
+実行時に改めて権限を指定します。ルートはポリシーからの相対パスで、環境変数は
+列挙した名前だけを渡します。プログラム引数は `--` の後に指定します。
+
+```json
+{"files":{"root":"data","allow":["read","create"]},"environment":["LANG"],"clock":true,"random":true}
+```
+
 
 ```sh
 ./stage2 check . --locked --format json
@@ -387,7 +397,7 @@ shiki doctor --format json
 
 `shiki build` と `shiki plot` の出力（`.js`・`.js.map`・TypeScript のパッケージ・`.wit`・Python のバインディングと共有ライブラリ・図など）は、一時ファイルに書いてから置き換えますが、権限は通常の新しいファイルと同じく umask に従います（umask `022` なら `0644`、実行ファイルと共有ライブラリは `0755`）。
 
-`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter・js・native ターゲットだけが受け付けます。`--policy` は interpreter と js ターゲットの `run`・`profile`、`run --target native`・`run --target wasm`、`check` が受け付けます。ネイティブではファイルの権限（`files`・`read_root`・`create_root`・`modify_root`・`file_limit`）、乱数の `random`、環境変数の `environment` だけを、WASM では `random` だけを読み、ほかのキーがあると `SHK-I005` で止まります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)、[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)、[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。`shiki check --policy FILE` は、データベース名と文の名前を文字列リテラルで書いた `Db.*` の呼び出しをポリシーの `databases` と照合し、合わなければ `SHK-I006` を報告します（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)）。
+`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter・js・native と Stage 2 の wasm ターゲットが受け付けます。`--policy` は interpreter と js ターゲットの `run`・`profile`、`run --target native`・`run --target wasm`、`check` が受け付けます。ネイティブではファイルの権限（`files`・`read_root`・`create_root`・`modify_root`・`file_limit`）、乱数の `random`、環境変数の `environment` だけを、Stage 2 の WASI ではファイルの権限（`file_limit` を除く）、`environment`、`clock`、`random`を読み、ほかのキーがあると `SHK-I005` で止まります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)、[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)、[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。`shiki check --policy FILE` は、データベース名と文の名前を文字列リテラルで書いた `Db.*` の呼び出しをポリシーの `databases` と照合し、合わなければ `SHK-I006` を報告します（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)）。
 
 `main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0114](https://github.com/ks250206/shiki-lang/blob/main/specification/0114-main-result-exit-status.md)）。
 

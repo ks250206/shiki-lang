@@ -22,20 +22,37 @@ async fn main() effects { Async, Environment, Console } {
         r#"{"environment":["SHIKI_MODE","SHIKI_MISSING"]}"#,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .current_dir(dir.path())
-        .env("SHIKI_MODE", "日本語")
-        .env("SHIKI_MODE_EXTRA", "ungranted")
-        .env_remove("SHIKI_MISSING")
-        .args(["run", "main.shiki", "--policy", "policy.json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        output.stdout,
-        "Ok(Some(\"日本語\"))\nOk(None)\nErr(\"permission denied: Env.get\")\n".as_bytes()
-    );
-    assert!(output.stderr.is_empty());
+    let mut targets = vec!["interpreter"];
+    if (cfg!(shiki_embedded_stage2) || std::env::var_os("SHIKI_STAGE2_BIN").is_some())
+        && Command::new("wasmtime").arg("--version").output().is_ok()
+    {
+        targets.push("wasm");
+    }
+    for target in targets {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .env("SHIKI_MODE", "日本語")
+            .env("SHIKI_MODE_EXTRA", "ungranted")
+            .env_remove("SHIKI_MISSING")
+            .env("RUSTC", "/nonexistent/rustc")
+            .env("CARGO", "/nonexistent/cargo")
+            .args([
+                "run",
+                "main.shiki",
+                "--target",
+                target,
+                "--policy",
+                "policy.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            "Ok(Some(\"日本語\"))\nOk(None)\nErr(\"permission denied: Env.get\")\n".as_bytes()
+        );
+        assert!(output.stderr.is_empty());
+    }
 }
 
 #[test]

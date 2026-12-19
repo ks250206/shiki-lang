@@ -82,6 +82,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             | "--target-env" | "--staging-prefix" | "--iterations" | "--warmup" | "--baseline" => {
                 iter.next()?;
             }
+            "--wasi-bench" if cmd == "run" => {
+                iter.next()?;
+                iter.next()?;
+                iter.next()?;
+            }
             "--policy" => {
                 policy = true;
                 iter.next()?;

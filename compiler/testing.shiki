@@ -2,6 +2,7 @@ module testing
 
 import ast
 import bench
+import wasmgc
 import infer
 import core_json
 import hir
@@ -45,6 +46,21 @@ fn handles_unstructured_test_failures() {
     assert d.get("test") == Some(Value.Text("bad"))
     assert d.get("message").unwrap().as_string().unwrap().contains("status 9")
   }
+}
+
+pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: String, warmup: Int, iterations: Int) -> Result[Array[Int], String] {
+  let p = hir.package(checked, false).map_err(problem)?
+  let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
+  let program = lower.core(hir.Package { functions, ..p }).map_err(problem)?
+  for m in checked.g.modules {
+    for f in m.program.functions {
+      let id = f.signature.name
+      if (name == "" && id.text == "main" && m.file == 0) || (name == m.prefix + id.text && f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" })) {
+        return wasmgc.benchmark(harness(program, m.file, id.span.start), files, warmup, iterations)
+      }
+    }
+  }
+  Err("SHK-B001 missing WASI benchmark " + name)
 }
 
 pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {

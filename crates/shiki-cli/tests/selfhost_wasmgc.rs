@@ -189,15 +189,92 @@ fn main() effects { Console } {
     check(
         r#"async fn main() -> Result[Unit, String] effects { Async, Console, Clock, Random, Environment } {
   println(await Random.bytes(8))
-  println(await Clock.now_millis()? > 0)
-  println(await Clock.monotonic_nanos()? >= 0)
-  println(await Env.get("SHIKI_WASI_UNSET")?)
+  println(await Clock.now_millis())
+  println(await Clock.monotonic_nanos())
+  println(await Env.get("SHIKI_WASI_UNSET"))
   Ok(())
 }"#,
-        "Err(\"permission denied: Random.bytes\")\ntrue\ntrue\nNone\n",
+        "Err(\"permission denied: Random.bytes\")\nErr(\"permission denied: Clock.now_millis\")\nErr(\"permission denied: Clock.monotonic_nanos\")\nErr(\"permission denied: Env.get\")\n",
         0,
         false,
     );
+    fs::create_dir(dir.join("data")).unwrap();
+    fs::write(dir.join("main.shiki"), r#"async fn main() -> Result[Unit, String] effects { Async, Console, Clock, FileSystem, Environment } {
+  println(await Clock.now_millis()? > 0)
+  println(await Clock.monotonic_nanos()? >= 0)
+  println(await Env.get("VISIBLE")?)
+  println(await Env.get("HIDDEN"))
+  println(await Env.get("UNSET_533")?)
+  await Fs.write_text("hello", "雪")?
+  println(await Fs.exists("hello")?)
+  println(await Fs.read_text("hello")?)
+  println((await Fs.metadata("hello")?).size)
+  println(await Fs.list(".")?)
+  println(await Fs.rename("hello", "other"))
+  println(await Fs.read_text("../main.shiki"))
+  Ok(())
+}"#).unwrap();
+    let policy = |action: &str, grants: &str| {
+        fs::write(dir.join("grants.json"), grants).unwrap();
+        Command::new(cli)
+            .current_dir(&dir)
+            .env("SHIKI_STAGE2_BIN", &stage)
+            .env("RUSTC", "/nonexistent/rustc")
+            .env("CARGO", "/nonexistent/cargo")
+            .env("VISIBLE", "yes")
+            .env("HIDDEN", "secret")
+            .env_remove("UNSET_533")
+            .args([
+                action,
+                "main.shiki",
+                "--target",
+                "wasm",
+                "--policy",
+                "grants.json",
+                "--format=json",
+            ])
+            .output()
+            .unwrap()
+    };
+    for grants in [
+        r#"{"net":true}"#,
+        r#"{"read_root":"missing"}"#,
+        r#"{"clock":1}"#,
+    ] {
+        let invalid = policy("build", grants);
+        assert!(!invalid.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&invalid.stderr).unwrap()["code"],
+            "SHK-I005"
+        );
+    }
+    let granted = policy(
+        "run",
+        r#"{"files":{"root":"data","allow":["read","create"]},"environment":["VISIBLE","UNSET_533"],"clock":true}"#,
+    );
+    assert!(granted.status.success(), "{granted:?}");
+    assert_eq!(
+        String::from_utf8(granted.stdout).unwrap(),
+        "true\ntrue\nSome(\"yes\")\nErr(\"permission denied: Env.get\")\nNone\ntrue\n雪\n3\n[\"hello\"]\nErr(\"permission denied: Fs.rename\")\nErr(\"file operation failed: Fs.read_text\")\n"
+    );
+    assert_eq!(fs::read_to_string(dir.join("data/hello")).unwrap(), "雪");
+    fs::write(
+        dir.join("main.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  println(await Fs.write_text("hello", "overwrite"))
+  println(await Fs.read_text("hello"))
+  await Fs.rename("hello", "renamed")?
+  Ok(())
+}"#,
+    )
+    .unwrap();
+    let modified = policy("run", r#"{"modify_root":"data"}"#);
+    assert!(modified.status.success(), "{modified:?}");
+    assert_eq!(
+        modified.stdout,
+        b"Err(\"permission denied: Fs.write_text\")\nErr(\"permission denied: Fs.read_text\")\n"
+    );
+    assert_eq!(fs::read_to_string(dir.join("data/renamed")).unwrap(), "雪");
     fs::write(dir.join("grants.json"), r#"{"random":true}"#).unwrap();
     fs::write(
         dir.join("main.shiki"),

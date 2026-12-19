@@ -492,7 +492,14 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       if s.current < 0 {
         return Ok(s)
       }
-      let ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      let mut ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      if c.len() == 2 {
+        if let Syntax.Annotation(a) = cx.arena[c[0]].kind {
+          let expected = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+          if let types.Ty.TyDyn(_) = expected { ty = mono.close(cx.p, expected, at)? }
+        }
+      }
+      let (s, value) = coerce(cx, s, rhs, value, ty)?
       let span = hir.span(cx.file, n.span)
       let key = hir.key(span)
       let (s, value) = if cx.arena[rhs].kind == Syntax.Expr(ExprKind.Try) || s.locals.iter().any(fn(l: Binding) { l.value == value }) {

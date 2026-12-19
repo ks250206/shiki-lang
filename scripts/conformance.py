@@ -25,9 +25,9 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def run(*args, status=0, env=None):
+def run(*args, status=0, env=None, cwd=None):
     full_env = None if env is None else {**os.environ, **env}
-    result = subprocess.run(args, capture_output=True, timeout=90, env=full_env)
+    result = subprocess.run(args, capture_output=True, timeout=90, env=full_env, cwd=cwd)
     require(result.returncode == status,
             f"{args} returned {result.returncode}, expected {status}\n{result.stderr.decode(errors='replace')}")
     return result
@@ -1077,9 +1077,53 @@ def migrate(cli, previous, work, expected):
     return {"previous": version, "lockSha256": digest(lock), "artifacts": artifacts}
 
 
+def direct_backends(cli, work):
+    """ADR 0312. No trace or --pipeline flags, which select the Stage 0 driver."""
+    source = work / "direct.shiki"
+    program, expected = oracle()
+    cases = [CoreCase(name="oracle", text=program.decode(), stdout=expected, targets=ALL_TARGETS),
+             *CORE_CONFORMANCE_CASES,
+             # Native user objects reject bootstrap-only F64 intrinsics (ADR 0297).
+             CoreCase(name="decimal", targets=["interpreter", "wasm", "js"], stdout=b"-0\n0.125\n3.5\nNaN\ninf\n",
+                      text="""fn main() effects { Console } {
+  println((-0.0).to_string())
+  println(0.125.to_string())
+  println(3.5.to_string())
+  println((-1.0).sqrt().to_string())
+  println((1.0 / 0.0).to_string())
+}
+""")]
+    results = {}
+    for case in cases:
+        source.write_bytes(case.text.encode())
+        for target in case.targets:
+            if target == "wasm":
+                module = work / (case.name + ".wasm")
+                run(cli, "build", source.name, "--target", target, "-o", module.name, cwd=work)
+                binary = module.read_bytes()
+                require(binary.startswith(b"\0asm") and b"wasi_snapshot_preview1" in binary
+                        and b"shiki_abi_version" not in binary, f"{case.name}: expected direct Preview 1")
+                out = run("wasmtime", "run", "-W", "gc=y,function-references=y,exceptions=y",
+                          "--env=SHIKI_DIAGNOSTIC_FORMAT=json", module.name, status=case.status, cwd=work)
+            else:
+                out = run(cli, "run", source.name, "--target", target, "--format=json",
+                          status=case.status, cwd=work)
+            require(out.stdout == case.stdout,
+                    f"{case.name} on {target}: {out.stdout[:256]!r} != {case.stdout[:256]!r}")
+            if case.code:
+                diagnostic = json.loads(out.stderr)
+                start, end = utf8_span(case.text, case.needle)
+                require(diagnostic["code"] == case.code and diagnostic["span"] == {
+                    "file": source.name, "startByte": start, "endByte": end}, diagnostic)
+            else:
+                require(not out.stderr, out.stderr)
+        results[case.name] = case.targets
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cli", type=Path, required=True)
+    parser.add_argument("--cli", type=Path, default=ROOT / "target/release/shiki")
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--development", type=Path)
     parser.add_argument("--backends-only", action="store_true",
@@ -1089,6 +1133,11 @@ def main():
     args = parser.parse_args()
     cli = args.cli.resolve()
     artifacts = args.failure_artifacts.resolve()
+    if not args.backends_only and args.previous is None and args.development is None:
+        with tempfile.TemporaryDirectory() as tmp:
+            results = direct_backends(cli, Path(tmp))
+        print(json.dumps({"schemaVersion": 1, "status": "passed", "direct": results}, indent=2))
+        return
     if args.backends_only:
         with tempfile.TemporaryDirectory() as tmp:
             checks = check_backends(cli, Path(tmp), artifacts)
