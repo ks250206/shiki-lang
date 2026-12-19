@@ -39,6 +39,55 @@ shiki run compiler/main.shiki --stdin < examples/hello.shiki
 
 Each token is printed as one `Kind start end` line, with byte offsets. A literal is followed by ` = value | negated value`. Diagnostics come last, as `! code start end message`. `compiler/` passes `shiki check`, `shiki fmt --check` and `shiki test compiler/lexer.shiki`. `cargo test -p shiki-cli --test selfhost_lexer` checks that it matches the Rust lexer. Add `-- --ignored` to also check the native, JavaScript and WASM targets.
 
+### Experimental parser and formatter
+
+The repository driver accepts three additional stages ([ADR 0278](https://github.com/ks250206/shiki-lang/blob/main/specification/0278-self-hosted-shiki-parser-and-formatter.md)). Each reads one source file from standard input.
+
+```sh
+shiki run compiler/main.shiki --stdin -- parse < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- recover < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
+```
+
+`parse` prints the CST in postorder, then `--` and the normalized program from `ast.describe_program`. Declarations precede bodies. Expressions follow their children. Source spans are half-open UTF-8 byte ranges. Macro calls, constant initializers and `comptime` blocks remain unevaluated. `recover` keeps error nodes and appends diagnostics. `fmt` writes formatted source or a diagnostic. The regular CLI uses the Rust parser. Run `cargo test -p shiki-cli --test selfhost_parser` to compare both implementations across the repository corpus.
+
+### Experimental Compile-Time Evaluation
+
+The `comptime` stage applies macro expansion, `const` evaluation and `comptime` block folding to the result of `parse` ([ADR 0293](https://github.com/ks250206/shiki-lang/blob/main/specification/0293-self-hosted-shiki-comptime-evaluation.md)).
+
+```sh
+shiki run compiler/main.shiki --stdin -- comptime < examples/comptime.shiki
+```
+
+The CLI runs both passes. The first expands macros, substitutes constants and folds closed blocks in up to 16,384 steps. The second checks deferred blocks, including untaken branches, then evaluates pure local functions. A block cannot capture runtime locals or perform effects. Successful output contains the materialized expressions followed by constant initializers, macro expansions and array uses. The first diagnostic appears as `! code start end message`.
+
+Each deferred block gets 200,000 steps and a call depth of 64. Arrays may contain up to 4,096 elements, strings up to 65,536 UTF-8 bytes and a value up to 262,144 bytes in total. Limit errors point to the block. Arithmetic and assertion failures point to the failing expression. The evaluator supports a single-file subset and does not resolve generic traits or run host code. Run `cargo test -p shiki-cli --test selfhost_comptime` to compare the syntax pass and the checked results with Rust.
+
+### Experimental Name Resolution and Type Inference
+
+The `check` stage applies name resolution and type inference to the result of `comptime` ([ADR 0294](https://github.com/ks250206/shiki-lang/blob/main/specification/0294-self-hosted-name-resolution-and-type-inference.md)).
+
+```sh
+shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
+```
+
+The output has two kinds of lines, each sorted by span. A `def site declaration` line gives the declaration of each name use. A `type span Ty` line gives the type of each expression and binding. Spans are `file:start:end` in UTF-8 bytes. If type checking fails, the stage prints only the first diagnostic, as `! code span message`. The code, the span and the message, including any "did you mean" hint, are the same as in the Rust checker.
+
+The stage covers scopes and shadowing, imports and visibility, duplicate declarations, written types and type aliases, generics and explicit type arguments, closures, patterns, records, inherent methods and built-in methods. It also checks effect rows, scoped handlers, async tasks, trait implementations and bounds, contracts, ghost expressions and record invariants ([ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)). Units, tensors and binary layouts are left to later stages. Pass a package of several files to `check.check_package` in `compiler/check.shiki`. Run `cargo test -p shiki-cli --test selfhost_check` to compare it with Rust on every module of `compiler/` and on the repository examples. 143 of the 193 examples without imports match. See `KNOWN_GAPS` in the test for the 50 remaining differences, including nested dynamic conversions, tensors and units.
+
+The self-hosted checker runs without a solver. `check.obligations(sources)` returns source descriptors after successful checking. `solver.encode` writes one UTF-8 record per clause as `vc1 file owner kind expression start end`. The expression index refers to the same module arena. The Rust `shiki prove` command builds verification conditions separately. Its default Z3 path runs `z3 -smt2 <file>` with an SMT-LIB timeout and a shared wall-clock budget. It reads at most 1 MiB of stdout. A timeout, an error or `unknown` cannot prove a condition. This process boundary provides no memory sandbox. See ADR 0295 for the protocol and trust assumptions.
+
+### Experimental HIR and Core lowering
+
+The self-hosted `lower` stage expands and checks one source file, specializes functions, and verifies the resulting Core program before printing its unoptimized `shiki-core v1` dump.
+
+```sh
+shiki run compiler/main.shiki --stdin -- lower < tests/conformance/option.shiki
+cargo test --locked -p shiki-cli --test selfhost_lower
+```
+
+Use `lower.package` with an array of path and source pairs for imports. The entry path is `@`. A failure prints one `! code file:start:end message` line. Unsupported lowering reports `SHK-B001`. The #497 suite compares exact dumps, runs both verifiers and compares CoreVm output and traps for executable cases. [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
+
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.

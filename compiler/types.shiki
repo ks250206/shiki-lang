@@ -1,0 +1,559 @@
+module types
+
+// The types of the self-hosted checker (ADR 0294), a port of
+// `shiki_interpreter::types::Ty` with its display, inference variables
+// and unification. Named types carry their display names: a declaration
+// of an imported module is `path.Name`, one of the entry module `Name`,
+// and a tuple is `@tuple`.
+
+// `shiki_syntax::EffectRow`: sorted labels, an optional row variable and
+// the async callback convention.
+pub struct Row { pub labels: Array[String], pub tail: Option[String], pub callback: Bool }
+
+pub enum Ty {
+  TyUnit,
+  TyNever,
+  TyInt,
+  TyF64,
+  TyBool,
+  TyChar,
+  TyString,
+  TyStrView,
+  // A fixed-width integer (`U8`) or a narrow float (`F32`), by name.
+  TyFixed(String),
+  TyNarrow(String),
+  TyNamed(String, Array[Ty]),
+  TyParam(String),
+  TyArray(Ty),
+  TySet(Ty),
+  TyDeque(Ty),
+  TyHeap(Ty),
+  TySlice(Ty),
+  TyIter(Ty),
+  TyOption(Ty),
+  TyEnumSet(Ty),
+  TyCell(Ty),
+  TyMap(Ty, Ty),
+  TyResult(Ty, Ty),
+  TyEnumMap(Ty, Ty),
+  TyFn(Array[Ty], Ty, Row),
+  TyVar(Int),
+  TyDyn(String),
+  // A type outside this stage (tensors, quantities, ...), by its text.
+  TyOther(String),
+}
+
+pub const TUPLE: String = "@tuple"
+
+pub fn pure() -> Row { Row { labels: [], tail: None, callback: false } }
+
+pub fn tuple(items: Array[Ty]) -> Ty { Ty.TyNamed(TUPLE, items) }
+
+pub fn function(params: Array[Ty], result: Ty) -> Ty { Ty.TyFn(params, result, pure()) }
+
+pub fn is_empty_row(row: Row) -> Bool { row.labels.is_empty() && row.tail == None }
+
+pub fn show_row(row: Row) -> String {
+  if is_empty_row(row) {
+    return ""
+  }
+  let mut out = " effects { " + row.labels.join(", ")
+  match row.tail {
+    Some(name) => {
+      if !row.labels.is_empty() { out += " " }
+      out += "| " + name
+    },
+    None => (),
+  }
+  out + " }"
+}
+
+fn show_list(items: Array[Ty]) -> String {
+  let mut parts: Array[String] = []
+  for t in items { parts = parts.push(show(t)) }
+  parts.join(", ")
+}
+
+pub fn show(t: Ty) -> String {
+  match t {
+    Ty.TyUnit => "Unit",
+    Ty.TyNever => "Never",
+    Ty.TyInt => "Int",
+    Ty.TyF64 => "F64",
+    Ty.TyBool => "Bool",
+    Ty.TyChar => "Char",
+    Ty.TyString => "String",
+    Ty.TyStrView => "StrView",
+    Ty.TyFixed(n) => n,
+    Ty.TyNarrow(n) => n,
+    Ty.TyParam(n) => n,
+    Ty.TyNamed(n, args) => {
+      if args.is_empty() {
+        n
+      } else if n == TUPLE {
+        "(" + show_list(args) + ")"
+      } else {
+        n + "[" + show_list(args) + "]"
+      }
+    },
+    Ty.TyArray(a) => "Array[" + show(a) + "]",
+    Ty.TySet(a) => "Set[" + show(a) + "]",
+    Ty.TyDeque(a) => "Deque[" + show(a) + "]",
+    Ty.TyHeap(a) => "BinaryHeap[" + show(a) + "]",
+    Ty.TySlice(a) => "Slice[" + show(a) + "]",
+    Ty.TyIter(a) => "Iterator[" + show(a) + "]",
+    Ty.TyOption(a) => "Option[" + show(a) + "]",
+    Ty.TyEnumSet(a) => "EnumSet[" + show(a) + "]",
+    Ty.TyCell(a) => "Cell[" + show(a) + "]",
+    Ty.TyMap(k, v) => "Map[" + show(k) + ", " + show(v) + "]",
+    Ty.TyResult(a, e) => "Result[" + show(a) + ", " + show(e) + "]",
+    Ty.TyEnumMap(k, v) => "EnumMap[" + show(k) + ", " + show(v) + "]",
+    Ty.TyFn(params, result, row) => {
+      let prefix = if row.callback { "async fn(" } else { "fn(" }
+      let inner = match result {
+        Ty.TyFn(_, _, r) => !is_empty_row(r),
+        _ => false,
+      }
+      if inner {
+        prefix + show_list(params) + ") -> (" + show(result) + ")" + show_row(row)
+      } else {
+        prefix + show_list(params) + ") -> " + show(result) + show_row(row)
+      }
+    },
+    Ty.TyVar(_) => "_",
+    Ty.TyDyn(n) => "dyn " + n,
+    Ty.TyOther(text) => text,
+  }
+}
+
+// The direct components of a type, in order.
+pub fn parts(t: Ty) -> Array[Ty] {
+  match t {
+    Ty.TyNamed(_, args) => args,
+    Ty.TyArray(a) => [a],
+    Ty.TySet(a) => [a],
+    Ty.TyDeque(a) => [a],
+    Ty.TyHeap(a) => [a],
+    Ty.TySlice(a) => [a],
+    Ty.TyIter(a) => [a],
+    Ty.TyOption(a) => [a],
+    Ty.TyEnumSet(a) => [a],
+    Ty.TyCell(a) => [a],
+    Ty.TyMap(k, v) => [k, v],
+    Ty.TyResult(a, e) => [a, e],
+    Ty.TyEnumMap(k, v) => [k, v],
+    Ty.TyFn(params, result, _) => params.push(result),
+    _ => [],
+  }
+}
+
+// `t` with its components replaced, in the order of `parts`.
+pub fn rebuild(t: Ty, items: Array[Ty]) -> Ty {
+  match t {
+    Ty.TyNamed(n, _) => Ty.TyNamed(n, items),
+    Ty.TyArray(_) => Ty.TyArray(items[0]),
+    Ty.TySet(_) => Ty.TySet(items[0]),
+    Ty.TyDeque(_) => Ty.TyDeque(items[0]),
+    Ty.TyHeap(_) => Ty.TyHeap(items[0]),
+    Ty.TySlice(_) => Ty.TySlice(items[0]),
+    Ty.TyIter(_) => Ty.TyIter(items[0]),
+    Ty.TyOption(_) => Ty.TyOption(items[0]),
+    Ty.TyEnumSet(_) => Ty.TyEnumSet(items[0]),
+    Ty.TyCell(_) => Ty.TyCell(items[0]),
+    Ty.TyMap(_, _) => Ty.TyMap(items[0], items[1]),
+    Ty.TyResult(_, _) => Ty.TyResult(items[0], items[1]),
+    Ty.TyEnumMap(_, _) => Ty.TyEnumMap(items[0], items[1]),
+    Ty.TyFn(_, _, row) => Ty.TyFn(items[0..<items.len() - 1], items[items.len() - 1], row),
+    _ => t,
+  }
+}
+
+pub fn has_var(t: Ty) -> Bool {
+  match t {
+    Ty.TyVar(_) => true,
+    _ => parts(t).iter().any(fn(p: Ty) { has_var(p) }),
+  }
+}
+
+pub fn has_param(t: Ty) -> Bool {
+  match t {
+    Ty.TyParam(_) => true,
+    _ => parts(t).iter().any(fn(p: Ty) { has_param(p) }),
+  }
+}
+
+// Replace type parameters by name.
+pub fn substitute(t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
+  match t {
+    Ty.TyParam(n) => {
+      for i in 0..<names.len() {
+        if names[i] == n {
+          return values[i]
+        }
+      }
+      t
+    },
+    Ty.TyVar(_) => t,
+    _ => {
+      let items = parts(t)
+      if items.is_empty() {
+        return t
+      }
+      let mut out: Array[Ty] = []
+      for p in items { out = out.push(substitute(p, names, values)) }
+      rebuild(t, out)
+    },
+  }
+}
+
+pub fn is_numeric(t: Ty) -> Bool {
+  match t {
+    Ty.TyInt => true,
+    Ty.TyF64 => true,
+    Ty.TyFixed(_) => true,
+    Ty.TyNarrow(_) => true,
+    _ => false,
+  }
+}
+
+// ------------------------------------------------------------ inference
+
+// The inference variables of one function (`types::Inference`).
+pub struct Inf { pub vars: Array[Option[Ty]] }
+
+pub fn new_inf() -> Inf { Inf { vars: [] } }
+
+pub fn fresh(inf: Inf) -> (Inf, Ty) {
+  let n = inf.vars.len()
+  (Inf { vars: inf.vars.push(None) }, Ty.TyVar(n))
+}
+
+pub fn follow(inf: Inf, t: Ty) -> Ty {
+  let mut current = t
+  loop {
+    match current {
+      Ty.TyVar(i) => match inf.vars[i] {
+        Some(v) => { current = v },
+        None => return current,
+      },
+      _ => return current,
+    }
+  }
+}
+
+pub fn resolve(inf: Inf, t: Ty) -> Ty {
+  match t {
+    Ty.TyVar(i) => match inf.vars[i] {
+      Some(v) => resolve(inf, v),
+      None => t,
+    },
+    _ => {
+      if !has_var(t) {
+        return t
+      }
+      let mut out: Array[Ty] = []
+      for p in parts(t) { out = out.push(resolve(inf, p)) }
+      rebuild(t, out)
+    },
+  }
+}
+
+fn occurs(inf: Inf, var: Int, t: Ty) -> Bool {
+  let f = follow(inf, t)
+  match f {
+    Ty.TyVar(i) => i == var,
+    Ty.TyFn(params, result, _) => params.iter().any(fn(p: Ty) { occurs(inf, var, p) }) || occurs(inf, var, result),
+    _ => parts(f).iter().any(fn(p: Ty) { occurs(inf, var, p) }),
+  }
+}
+
+fn same(inf: Inf, a: Ty, b: Ty) -> Bool {
+  let x = follow(inf, a)
+  let y = follow(inf, b)
+  match (x, y) {
+    (Ty.TyVar(i), Ty.TyVar(j)) => i == j,
+    (Ty.TyVar(_), _) => false,
+    (_, Ty.TyVar(_)) => false,
+    (Ty.TyFn(px, rx, ex), Ty.TyFn(py, ry, ey)) => ex == ey && px.len() == py.len() && same_all(inf, px, py) && same(inf, rx, ry),
+    _ => {
+      let xs = parts(x)
+      if xs.is_empty() {
+        return x == y
+      }
+      let ys = parts(y)
+      head(x) == head(y) && xs.len() == ys.len() && same_all(inf, xs, ys)
+    },
+  }
+}
+
+fn same_all(inf: Inf, xs: Array[Ty], ys: Array[Ty]) -> Bool {
+  for i in 0..<xs.len() {
+    if !same(inf, xs[i], ys[i]) {
+      return false
+    }
+  }
+  true
+}
+
+// The constructor of a type with components, for structural comparison.
+fn head(t: Ty) -> String {
+  match t {
+    Ty.TyNamed(n, _) => "named " + n,
+    Ty.TyArray(_) => "Array",
+    Ty.TySet(_) => "Set",
+    Ty.TyDeque(_) => "Deque",
+    Ty.TyHeap(_) => "BinaryHeap",
+    Ty.TySlice(_) => "Slice",
+    Ty.TyIter(_) => "Iterator",
+    Ty.TyOption(_) => "Option",
+    Ty.TyEnumSet(_) => "EnumSet",
+    Ty.TyCell(_) => "Cell",
+    Ty.TyMap(_, _) => "Map",
+    Ty.TyResult(_, _) => "Result",
+    Ty.TyEnumMap(_, _) => "EnumMap",
+    Ty.TyFn(_, _, _) => "fn",
+    _ => show(t),
+  }
+}
+
+// A unification failure: its code and message.
+pub struct Mismatch { pub code: String, pub message: String }
+
+pub fn unify(inf: Inf, expected: Ty, actual: Ty) -> Result[Inf, Mismatch] {
+  if same(inf, expected, actual) {
+    return Ok(inf)
+  }
+  let bound = match expected {
+    Ty.TyVar(_) => true,
+    _ => match actual {
+      Ty.TyVar(_) => true,
+      _ => false,
+    },
+  }
+  if bound {
+    return unify_resolved(inf, follow(inf, expected), follow(inf, actual))
+  }
+  unify_resolved(inf, expected, actual)
+}
+
+fn assign(inf: Inf, i: Int, t: Ty) -> Inf {
+  let value = resolve(inf, t)
+  let mut vars = inf.vars
+  vars[i] = Some(value)
+  Inf { vars }
+}
+
+fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
+  match left {
+    Ty.TyVar(i) => if !occurs(inf, i, right) {
+      return Ok(assign(inf, i, right))
+    },
+    _ => (),
+  }
+  match right {
+    Ty.TyVar(i) => if !occurs(inf, i, left) {
+      return Ok(assign(inf, i, left))
+    },
+    _ => (),
+  }
+  let fail = Mismatch { code: "SHK-T001", message: "expected " + show(resolve(inf, left)) + ", found " + show(resolve(inf, right)) }
+  match (left, right) {
+    (Ty.TyFn(a, r, e), Ty.TyFn(b, s, f)) => {
+      if a.len() != b.len() {
+        return Err(fail)
+      }
+      if e != f {
+        return Err(Mismatch { code: "SHK-E001", message: fail.message })
+      }
+      let mut current = inf
+      for i in 0..<a.len() { current = unify(current, a[i], b[i])? }
+      unify(current, r, s)
+    },
+    (Ty.TyFn(_, _, _), _) => Err(fail),
+    (_, Ty.TyFn(_, _, _)) => Err(fail),
+    _ => {
+      let xs = parts(left)
+      let ys = parts(right)
+      if xs.is_empty() || head(left) != head(right) || xs.len() != ys.len() {
+        return Err(fail)
+      }
+      let mut current = inf
+      for i in 0..<xs.len() { current = unify(current, xs[i], ys[i])? }
+      Ok(current)
+    },
+  }
+}
+
+// Unify completely or leave every variable unchanged.
+pub fn try_unify(inf: Inf, expected: Ty, actual: Ty) -> (Inf, Bool) {
+  match unify(inf, expected, actual) {
+    Ok(next) => (next, true),
+    Err(_) => (inf, false),
+  }
+}
+
+// ------------------------------------------------------------ type text
+
+// Read a type as `Ty` displays it (`fn(Int, fn(T) -> U) -> Array[(T, U)]`),
+// the format of the Edition 2026 method table. A single capital letter is
+// a type parameter.
+pub fn parse(text: String) -> Ty {
+  let chars: Array[Char] = text.chars().collect()
+  let (t, _) = parse_at(chars, 0)
+  t
+}
+
+fn skip(chars: Array[Char], at: Int) -> Int {
+  let mut i = at
+  while i < chars.len() && chars[i] == ' ' { i += 1 }
+  i
+}
+
+fn starts(chars: Array[Char], at: Int, word: String) -> Bool {
+  let w: Array[Char] = word.chars().collect()
+  if at + w.len() > chars.len() {
+    return false
+  }
+  for j in 0..<w.len() {
+    if chars[at + j] != w[j] {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_list(chars: Array[Char], at: Int, close: Char) -> (Array[Ty], Int) {
+  let mut items: Array[Ty] = []
+  let mut i = skip(chars, at)
+  if i < chars.len() && chars[i] == close {
+    return (items, i + 1)
+  }
+  loop {
+    let (t, next) = parse_at(chars, i)
+    items = items.push(t)
+    i = skip(chars, next)
+    if i < chars.len() && chars[i] == ',' {
+      i += 1
+      continue
+    }
+    return (items, i + 1)
+  }
+}
+
+fn parse_at(chars: Array[Char], at: Int) -> (Ty, Int) {
+  let mut i = skip(chars, at)
+  if starts(chars, i, "fn(") {
+    let (params, after) = parse_list(chars, i + 3, ')')
+    i = skip(chars, after)
+    // `->`
+    i = skip(chars, i + 2)
+    let (result, next) = parse_at(chars, i)
+    let mut j = skip(chars, next)
+    let mut labels: Array[String] = []
+    if starts(chars, j, "effects {") {
+      j += 9
+      loop {
+        j = skip(chars, j)
+        if chars[j] == '}' {
+          j += 1
+          break
+        }
+        let mut word = ""
+        while chars[j] != ',' && chars[j] != ' ' && chars[j] != '}' {
+          word += chars[j].to_string()
+          j += 1
+        }
+        labels = labels.push(word)
+        if chars[j] == ',' { j += 1 }
+      }
+      return (Ty.TyFn(params, result, Row { labels, tail: None, callback: false }), j)
+    }
+    return (function(params, result), next)
+  }
+  if chars[i] == '(' {
+    let (items, next) = parse_list(chars, i + 1, ')')
+    return (tuple(items), next)
+  }
+  let mut name = ""
+  while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+    name += chars[i].to_string()
+    i += 1
+  }
+  let mut args: Array[Ty] = []
+  if i < chars.len() && chars[i] == '[' {
+    let (items, next) = parse_list(chars, i + 1, ']')
+    args = items
+    i = next
+  }
+  (named(name, args), i)
+}
+
+// The built-in type of a name with its arguments.
+pub fn named(name: String, args: Array[Ty]) -> Ty {
+  let n = args.len()
+  if n == 0 {
+    return match name {
+      "Unit" => Ty.TyUnit,
+      "Never" => Ty.TyNever,
+      "Int" => Ty.TyInt,
+      "I64" => Ty.TyInt,
+      "F64" => Ty.TyF64,
+      "Bool" => Ty.TyBool,
+      "Char" => Ty.TyChar,
+      "String" => Ty.TyString,
+      "StrView" => Ty.TyStrView,
+      "F16" => Ty.TyNarrow(name),
+      "BF16" => Ty.TyNarrow(name),
+      "F32" => Ty.TyNarrow(name),
+      _ => if is_fixed(name) { Ty.TyFixed(name) } else if name.chars().count() == 1 { Ty.TyParam(name) } else { Ty.TyNamed(name, []) },
+    }
+  }
+  if n == 1 {
+    let a = args[0]
+    return match name {
+      "Array" => Ty.TyArray(a),
+      "Set" => Ty.TySet(a),
+      "Deque" => Ty.TyDeque(a),
+      "BinaryHeap" => Ty.TyHeap(a),
+      "Slice" => Ty.TySlice(a),
+      "Iterator" => Ty.TyIter(a),
+      "Option" => Ty.TyOption(a),
+      "EnumSet" => Ty.TyEnumSet(a),
+      "Cell" => Ty.TyCell(a),
+      "Channel" | "Mutex" | "Atomic" | "Soa" => Ty.TyNamed(name, args),
+      _ => Ty.TyOther(name + "[" + show_list(args) + "]"),
+    }
+  }
+  if n == 2 {
+    return match name {
+      "Map" => Ty.TyMap(args[0], args[1]),
+      "Result" => Ty.TyResult(args[0], args[1]),
+      "EnumMap" => Ty.TyEnumMap(args[0], args[1]),
+      _ => Ty.TyOther(name + "[" + show_list(args) + "]"),
+    }
+  }
+  Ty.TyOther(name + "[" + show_list(args) + "]")
+}
+
+pub fn is_fixed(name: String) -> Bool {
+  ["I8", "I16", "I32", "I128", "U8", "U16", "U32", "U64", "U128"].contains(name)
+}
+
+@test
+fn displays_like_rust() {
+  let t = parse("fn(Int, fn(T) -> U) -> Array[(T, U)]")
+  assert show(t) == "fn(Int, fn(T) -> U) -> Array[(T, U)]"
+  assert show(parse("fn(T) -> Cell[T] effects { State }")) == "fn(T) -> Cell[T] effects { State }"
+  assert show(parse("Result[Option[U8], String]")) == "Result[Option[U8], String]"
+}
+
+@test
+fn unifies_and_checks_occurrence() {
+  let (a, x) = fresh(new_inf())
+  let (b, y) = fresh(a)
+  let c = unify(b, Ty.TyArray(x), Ty.TyArray(Ty.TyInt)).unwrap()
+  assert show(resolve(c, x)) == "Int"
+  assert unify(c, y, Ty.TyArray(y)).is_err()
+  let e = unify(c, Ty.TyOption(x), Ty.TyOption(Ty.TyString)).unwrap_err()
+  assert e.message == "expected Int, found String"
+}

@@ -1,0 +1,60 @@
+module solver
+
+// ADR 0295. Source obligations identify expressions in the checked arena.
+// No solver process, solver output or clock enters inference.
+import ast
+import ast.{ExprKind, Syntax, Statement}
+
+pub struct Obligation {
+  pub file: Int,
+  pub owner: Int,
+  pub kind: String,
+  pub expression: Int,
+  pub span: ast.Span,
+}
+
+pub fn encode(o: Obligation) -> String {
+  format("vc1 {} {} {} {} {} {}", o.file, o.owner, o.kind, o.expression, o.span.start, o.span.end)
+}
+
+fn clause(p: ast.Program, file: Int, owner: Int, kind: String, id: Int) -> Obligation {
+  Obligation { file, owner, kind, expression: id, span: p.arena[id].span }
+}
+
+fn body(p: ast.Program, file: Int, owner: Int, id: Int, previous: Array[Obligation]) -> Array[Obligation] {
+  let node = p.arena[id]
+  let mut out = previous
+  match node.kind {
+    Syntax.Stmt(Statement.Assert) => { out = out.push(clause(p, file, owner, "assert", node.children[0])) },
+    Syntax.Expr(ExprKind.While(spec)) | Syntax.Expr(ExprKind.Loop(spec)) | Syntax.Expr(ExprKind.For(spec)) => {
+      let last = node.children.len() - 1
+      let stop = if spec.measure { last - 1 } else { last }
+      for i in stop - spec.invariants..<stop { out = out.push(clause(p, file, owner, "invariant", node.children[i])) }
+      if spec.measure { out = out.push(clause(p, file, owner, "decreases", node.children[stop])) }
+    },
+    _ => (),
+  }
+  for child in node.children { out = body(p, file, owner, child, out) }
+  out
+}
+
+pub fn obligations(p: ast.Program, file: Int) -> Array[Obligation] {
+  let mut out: Array[Obligation] = []
+  for r in p.structs {
+    for id in r.invariants { out = out.push(clause(p, file, r.name.span.start, "record", id)) }
+  }
+  let mut functions = p.functions
+  for tr in p.traits { functions = functions.concat(tr.defaults) }
+  for implementation in p.impls { functions = functions.concat(implementation.methods) }
+  for f in functions {
+    let owner = f.signature.name.span.start
+    for id in f.preconditions { out = out.push(clause(p, file, owner, "requires", id)) }
+    match f.measure {
+      Some(id) => { out = out.push(clause(p, file, owner, "decreases", id)) },
+      None => (),
+    }
+    for id in f.postconditions { out = out.push(clause(p, file, owner, "ensures", id)) }
+    if !f.extern_c { out = body(p, file, owner, f.body, out) }
+  }
+  out
+}

@@ -35,6 +35,7 @@ pub use parser::{
     IMPLICIT_MODULES, ModuleInfo, frameless, implicit_member, implicit_module, module_info,
     parse_expression_with_imports,
 };
+pub use parser::{parse_syntax, parse_syntax_recovering};
 
 mod core_types;
 pub mod suggest;
@@ -101,6 +102,9 @@ impl Drop for Cst {
 
 #[derive(Debug)]
 pub struct Program {
+    /// Unexpanded forms retained only by parse_syntax. Executable programs
+    /// use the evaluated constants and expansion records instead.
+    pub syntax: Option<Box<SyntaxInputs>>,
     pub cst: Cst,
     pub module: Option<String>,
     pub imports: Vec<Import>,
@@ -154,6 +158,14 @@ pub struct Program {
     /// The aliases of the implicit modules (ADR 0291) whose members this
     /// file spells as paths, such as `WebFormat` for `WebFormat.encode`.
     pub implicit: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SyntaxInputs {
+    pub macros: Vec<(Prototype, Expr)>,
+    pub macro_calls: Vec<Span>,
+    pub initializers: Vec<(Name, Expr)>,
+    pub comptime_blocks: Vec<Span>,
 }
 
 /// Effective visibility of a declaration across module and package boundaries.

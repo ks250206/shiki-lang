@@ -129,6 +129,18 @@ name = "webrtc"
 path = "tests/webrtc.rs"
 
 [[test]]
+name = "selfhost_parser"
+path = "tests/selfhost_parser.rs"
+
+[[test]]
+name = "selfhost_comptime"
+path = "tests/selfhost_comptime.rs"
+
+[[test]]
+name = "selfhost_check"
+path = "tests/selfhost_check.rs"
+
+[[test]]
 name = "core_rust_wasi"
 path = "tests/core_rust_wasi.rs"
 
@@ -151,3 +163,7 @@ path = "tests/selfhost_link.rs"
 [[test]]
 name = "wasmgc"
 path = "tests/wasmgc.rs"
+
+[[test]]
+name = "selfhost_lower"
+path = "tests/selfhost_lower.rs"

@@ -1,0 +1,502 @@
+module ast
+
+import lexer
+
+// Postorder intervals into the lossless token tape. Children precede their
+// parent and may cover the same interval (e.g. an expression statement).
+pub struct Node {
+  pub issue: Option[lexer.Diagnostic],
+  pub kind: String,
+  // The AST excludes trailing trivia. Empty tags mark CST-only wrappers.
+  pub tag: String,
+  pub span_end: Int,
+  pub start: Int,
+  pub end: Int,
+}
+
+pub struct Tree {
+  pub input: lexer.Lexed,
+  pub nodes: Array[Node],
+  pub diagnostics: Array[lexer.Diagnostic],
+}
+
+pub fn diagnostic(d: lexer.Diagnostic) -> String {
+  format("! {} {} {} {}", d.code, d.start, d.end, lexer.escape(d.message))
+}
+
+pub fn describe_tree(tree: Tree) -> Array[String] {
+  let mut lines: Array[String] = []
+  for node in tree.nodes {
+    lines = lines.push(format("{} {} {}", node.kind, node.start, node.end))
+  }
+  for d in tree.diagnostics { lines = lines.push(diagnostic(d)) }
+  lines
+}
+
+// Follow arena edges from a root, excluding obsolete nodes from desugaring.
+pub fn expressions(program: Program) -> Array[String] {
+  let mut lines: Array[String] = []
+  for f in program.functions { lines = lines.concat(body(program.arena, f.body)) }
+  lines
+}
+
+fn body(arena: Array[Expr], root: Int) -> Array[String] {
+  let mut lines: Array[String] = []
+  let mut stack = [root]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let id = stack[last]
+    stack = stack[0..<last]
+    if id >= 0 {
+      stack = stack.push(~id)
+      let e = arena[id]
+      if match e.kind { Syntax.Annotation(_) => true, _ => false } { continue }
+      let children = e.children
+      let mut j = children.len()
+      while j > 0 {
+        j -= 1
+        stack = stack.push(children[j])
+      }
+      continue
+    }
+    let e = arena[~id]
+    let arity = e.children.len()
+    let tag = match e.kind {
+      Syntax.PlaceField(n) => {
+        lines = lines.push("place field " + n.text)
+        continue
+      },
+      Syntax.PlaceIndex => {
+        lines = lines.push("place index")
+        continue
+      },
+      Syntax.Annotation(t) => {
+        lines = lines.push("annotation " + type_text(t))
+        continue
+      },
+      Syntax.Stmt(stmt) => {
+        let text = match stmt {
+          Statement.Let(n, borrowed, mutable) => named("Let", n) + format(" {} {}", borrowed, mutable),
+          Statement.Bind => "Bind",
+          Statement.Assign(op) => "Assign " + op,
+          Statement.Assert => "Assert",
+          Statement.Discard => "Discard",
+          Statement.Defer(err) => format("Defer {}", err),
+          Statement.Yield => "Yield",
+          Statement.LetElse => "LetElse",
+        }
+        lines = lines.push("Stmt " + text)
+        continue
+      },
+      Syntax.Pat(p) => "Pat " + match p {
+        Pattern.Wild => "Wild",
+        Pattern.Bind(n) => named("Bind", n),
+        Pattern.Constant(n) => "Constant " + n.text,
+        Pattern.Variant(n) => named("Variant", n) + " " + arity.to_string(),
+        Pattern.At(n) => named("At", n),
+        Pattern.Record(n, rest, keys) => named("Record", n) + format(" {} [{}]", rest, keys.join(",")),
+        Pattern.Lit(v) => "Lit " + lexer.describe_literal(v),
+        Pattern.Range(inclusive) => format("Range {}", inclusive),
+        Pattern.Or => "Or" + " " + arity.to_string(),
+        // `()` is the unit literal pattern.
+        Pattern.Tuple => if arity == 0 { "Lit unit" } else { "Variant @tuple " + arity.to_string() },
+        Pattern.Slice(before, rest, after) => format("Slice {} {} {}", before.len(), rest != None, after.len()),
+        Pattern.StrPrefix(s) => "StrPrefix " + lexer.escape(s),
+      },
+      Syntax.Expr(k) => match k {
+        ExprKind.Unit => "Lit unit",
+        ExprKind.Construct(ty, csv) => format("Construct {} {}", ty, csv),
+        ExprKind.Lit(v) => "Lit " + lexer.describe_literal(v),
+        ExprKind.Var(n) => "Var " + n.text,
+        ExprKind.Call(n) => named("Call", n) + " " + arity.to_string(),
+        ExprKind.Field(n) => named("Field", n),
+        ExprKind.Method(n) => named("Method", n) + " " + arity.to_string(),
+        ExprKind.Unary(op) => "Unary " + op,
+        ExprKind.Binary(op) => "Binary " + op,
+        ExprKind.Index => "Index",
+        ExprKind.Try => "Try",
+        ExprKind.Block => "Block" + " " + arity.to_string(),
+        ExprKind.Apply => "Apply" + " " + arity.to_string(),
+        ExprKind.Array => "Array" + " " + arity.to_string(),
+        ExprKind.Tuple => "Call @tuple" + " " + arity.to_string(),
+        ExprKind.If => "If" + " " + arity.to_string(),
+        ExprKind.Match(arms) => {
+          for arm in arms { lines = lines.push(format("arm {} {} {}", arm.guard != None, arm.implicit, arm.let_else)) }
+          "Match"
+        },
+        ExprKind.Closure(names, annotations, result, row, asynchronous, from_use) => {
+          for i in 0..<names.len() { lines = lines.push(named("closure-param", names[i]) + " " + optional_type(annotations[i])) }
+          lines = lines.push("closure-result " + optional_type(result))
+          format("Closure {} {} !{}", asynchronous, from_use, effect_text(row))
+        },
+        ExprKind.Return => "Return" + " " + arity.to_string(),
+        ExprKind.Break => "Break",
+        ExprKind.Continue => "Continue",
+        ExprKind.While(s) => loop_text("While", s),
+        ExprKind.For(s) => loop_text("For", s),
+        ExprKind.Loop(s) => loop_text("While", s),
+        ExprKind.Record(form, args, n, keys) => {
+          let label = match form { RecordKind.Struct => "Struct", RecordKind.DefaultStruct => "DefaultStruct", RecordKind.Validated => "Validated", RecordKind.Update => "Update" }
+          named(label, n) + type_list(args) + " [" + keys.join(",") + "]"
+        },
+        ExprKind.MacroCall(n) => named("Call", n) + " " + arity.to_string(),
+        ExprKind.Perform(n) => named("Call", n) + " " + arity.to_string(),
+        ExprKind.Handle(n) => named("Method", n) + " " + arity.to_string(),
+        ExprKind.Comptime => "Block" + " " + arity.to_string(),
+        ExprKind.Quantifier(all, key, ty) => format("Quantifier {} {} {}", all, key.text, type_text(ty)),
+        ExprKind.LabeledExit(op, label) => (if op == "break" { "Break " } else { "Continue " }) + label,
+      },
+    }
+    lines = lines.push(format("{} {} {}", tag, e.span.start, e.span.end))
+  }
+  lines
+}
+
+// A span is always a half-open byte interval in Program.cst.input.source.
+// Arena references are postorder indices. Children always have smaller indices.
+pub struct Span { pub start: Int, pub end: Int }
+pub struct Name { pub text: String, pub span: Span }
+pub enum Visibility { Private, Package, Public }
+pub struct Attribute { pub name: Name, pub arguments: Array[Name] }
+pub struct Equation { pub interface: Name, pub item: Name, pub ty: TypeExpr }
+pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
+pub struct WhereBound { pub param: Name, pub bound: TypeExpr }
+pub struct Effects { pub labels: Array[Name], pub tail: Option[Name] }
+pub struct TypeExpr { pub span: Span, pub kind: TypeKind }
+pub enum TypeKind {
+  Named(Name, Array[TypeExpr]),
+  Tuple(Array[TypeExpr]),
+  Function(Array[TypeExpr], TypeExpr, Effects, Bool),
+  Dyn(Array[Name]),
+  Const(Name),
+  Projection(Name, Name),
+}
+pub struct Param { pub name: Name, pub borrowed: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
+pub struct Prototype {
+  pub attributes: Array[Attribute],
+  pub no_alloc: Bool,
+  pub name: Name,
+  pub generics: Array[TypeParam],
+  pub params: Array[Param],
+  pub result: Option[TypeExpr],
+  pub effect_row: Effects,
+  pub bounds: Array[WhereBound],
+  pub asynchronous: Bool,
+}
+pub struct Function {
+  pub no_alloc: Bool,
+  pub is_lemma: Bool,
+  pub extern_c: Bool,
+  pub test: Bool,
+  pub signature: Prototype,
+  pub visibility: Visibility,
+  pub attributes: Array[Attribute],
+  pub preconditions: Array[Int],
+  pub postconditions: Array[Int],
+  pub measure: Option[Int],
+  pub body: Int,
+}
+pub struct Import { pub path: String, pub alias: Name, pub names: Array[Name], pub visibility: Visibility }
+pub struct TypeAlias { pub name: Name, pub generics: Array[TypeParam], pub target: TypeExpr, pub visibility: Visibility }
+pub struct Field { pub name: Name, pub ty: TypeExpr, pub visibility: Visibility, pub attributes: Array[Attribute], pub default_value: Option[Int] }
+pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
+pub struct Variant { pub name: Name, pub fields: Array[Field], pub attributes: Array[Attribute] }
+pub struct Enum { pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
+pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[Name], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
+pub struct Impl { pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool }
+pub struct Const { pub name: Name, pub ty: TypeExpr, pub value: Int, pub visibility: Visibility }
+pub struct Theorem { pub name: Name, pub proposition: Array[Name], pub tactics: Array[Name] }
+
+pub enum Pattern {
+  Wild, Constant(Name), Bind(Name), Lit(lexer.Literal), Variant(Name), Record(Name, Bool, Array[String]),
+  Tuple, Slice(Array[Int], Option[Int], Array[Int]), Or, At(Name), Range(Bool), StrPrefix(String),
+}
+pub struct Arm { pub pattern: Int, pub guard: Option[Int], pub body: Int, pub implicit: Bool, pub let_else: Bool }
+pub enum Statement { LetElse, Let(Name, Bool, Bool), Bind, Assign(String), Assert, Discard, Defer(Bool), Yield }
+pub struct LoopSpec { pub label: String, pub form: String, pub invariants: Int, pub measure: Bool }
+fn loop_text(kind: String, s: LoopSpec) -> String { format("{} {} [{}] {} {}", kind, s.form, s.label, s.invariants, s.measure) }
+pub enum RecordKind { Struct, DefaultStruct, Validated, Update }
+pub enum ExprKind {
+  Unit, Construct(String, Bool), Lit(lexer.Literal), Var(Name), Unary(String), Binary(String), Call(Name), Apply, Method(Name), Field(Name),
+  Perform(Name), Handle(Name), MacroCall(Name), Index, Try, Array, Tuple, Block, If, Match(Array[Arm]), Closure(Array[Name], Array[Option[TypeExpr]], Option[TypeExpr], Effects, Bool, Bool), Return, Break, Continue, While(LoopSpec), For(LoopSpec), Loop(LoopSpec),
+  Record(RecordKind, Array[TypeExpr], Name, Array[String]), Comptime, Quantifier(Bool, Name, TypeExpr), LabeledExit(String, String),
+}
+pub enum Syntax { PlaceField(Name), PlaceIndex, Expr(ExprKind), Stmt(Statement), Pat(Pattern), Annotation(TypeExpr) }
+pub struct Expr { pub span: Span, pub kind: Syntax, pub children: Array[Int] }
+pub struct BitSlot { pub name: String, pub width: Int, pub shift: Int }
+pub struct Bitfield { pub backing: String, pub msb0: Bool, pub slots: Array[BitSlot] }
+pub struct Program {
+  pub suffixed: Array[Span],
+  pub attributes: Array[Attribute],
+  pub bitfields: Map[String, Bitfield],
+  pub cst: Tree,
+  pub module_name: Option[String],
+  pub imports: Array[Import],
+  pub aliases: Array[TypeAlias],
+  pub traits: Array[Trait],
+  pub templates: Array[Trait],
+  pub impls: Array[Impl],
+  pub functions: Array[Function],
+  pub macros: Array[Function],
+  pub operations: Array[Prototype],
+  pub proofs: Array[Theorem],
+  pub structs: Array[Struct],
+  pub enums: Array[Enum],
+  pub consts: Array[Const],
+  pub synthetic: Array[(Span, Span)],
+  pub arena: Array[Expr],
+}
+
+fn named(kind: String, n: Name) -> String {
+  format("{} {} {} {}", kind, n.text, n.span.start, n.span.end)
+}
+
+fn effect_text(row: Effects) -> String {
+  let mut labels: Array[String] = []
+  for label in row.labels { labels = labels.push(label.text) }
+  let tail = match row.tail { Some(n) => n.text, None => "" }
+  labels.sorted().join(",") + "|" + tail
+}
+
+fn type_list(items: Array[TypeExpr]) -> String {
+  let mut out: Array[String] = []
+  for t in items { out = out.push(type_text(t)) }
+  "[" + out.join(",") + "]"
+}
+
+fn type_text(t: TypeExpr) -> String {
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      if n.text == "Quantity" && args.len() == 2 {
+        match args[1].kind {
+          TypeKind.Named(unit, _) => return "Quantity[F64, " + (if unit.text == "Hz" { "Hertz" } else { unit.text }) + "]",
+          _ => (),
+        }
+      }
+      if n.text == "Tensor" && !args.is_empty() {
+        match args[0].kind {
+          TypeKind.Named(dtype, _) => return named("Tensor " + dtype.text, n) + type_list(args[1..<args.len()]),
+          _ => (),
+        }
+      }
+      named("type", n) + type_list(args)
+    },
+    TypeKind.Tuple(args) => named("type", Name { text: "@tuple", span: t.span }) + type_list(args),
+    TypeKind.Const(n) => named("nat", n),
+    TypeKind.Projection(a, b) => named("projection", Name { text: a.text + "." + b.text, span: t.span }),
+    TypeKind.Function(params, result, row, asynchronous) => format("fn {}{}->{}!{}", asynchronous, type_list(params), type_text(result), effect_text(row)),
+    TypeKind.Dyn(bounds) => {
+      let mut names: Array[String] = []
+      for n in bounds { names = names.push(named("bound", n)) }
+      "dyn " + names.join("+")
+    },
+  }
+}
+
+fn optional_type(t: Option[TypeExpr]) -> String {
+  match t { Some(ty) => type_text(ty), None => "-" }
+}
+
+fn generic_lines(params: Array[TypeParam]) -> Array[String] {
+  let mut lines: Array[String] = []
+  for g in params { lines = lines.push(named(if g.constant { "const" } else { "generic" }, g.name)) }
+  lines
+}
+
+fn bound_lines(params: Array[TypeParam], extra: Array[WhereBound]) -> Array[String] {
+  let mut lines: Array[String] = []
+  let mut bounds: Array[WhereBound] = []
+  for g in params {
+    if !g.constant {
+      for t in g.bounds { bounds = bounds.push(WhereBound { param: g.name, bound: t }) }
+    }
+  }
+  for item in bounds.concat(extra) {
+    match item.bound.kind {
+      TypeKind.Named(n, _) => { lines = lines.push(named("bound", item.param) + " " + named("trait", n)) },
+      _ => (),
+    }
+  }
+  lines
+}
+
+fn signature_lines(s: Prototype) -> Array[String] {
+  let mut lines = generic_lines(s.generics)
+  let mut i = 0
+  for p in s.params {
+    lines = lines.push(named("param", p.name) + " " + optional_type(p.annotation))
+    if p.borrowed { lines = lines.push(format("local {}", i)) }
+    i += 1
+  }
+  lines = lines.push(format("params {} async {} -> {} !{}", i, s.asynchronous, optional_type(s.result), effect_text(s.effect_row)))
+  lines
+}
+
+// Normalized syntax before trait expansion, macro evaluation and comptime.
+pub fn describe_program(program: Program) -> Array[String] {
+  let mut lines: Array[String] = []
+  match program.module_name { Some(path) => { lines = lines.push("module " + path) }, None => () }
+  for (s, origin) in program.synthetic { lines = lines.push(format("synthetic {} {} {} {}", s.start, s.end, origin.start, origin.end)) }
+  for s in program.suffixed { lines = lines.push(format("i64 {} {}", s.start, s.end)) }
+  // Resolve each attachment through the owning AST node, independently
+  // of the flattened list used for source order.
+  let mut owners: Map[Int, Int] = Map.new()
+  for item in program.structs {
+    for attr in item.attributes { owners = owners.insert(attr.name.span.start, item.name.span.start) }
+    for field in item.fields {
+      for attr in field.attributes { owners = owners.insert(attr.name.span.start, field.name.span.start) }
+    }
+  }
+  for item in program.enums {
+    for attr in item.attributes { owners = owners.insert(attr.name.span.start, item.name.span.start) }
+    for variant in item.variants {
+      for attr in variant.attributes { owners = owners.insert(attr.name.span.start, variant.name.span.start) }
+    }
+  }
+  for item in program.traits {
+    for method in item.methods {
+      for attr in method.attributes { owners = owners.insert(attr.name.span.start, method.name.span.start) }
+    }
+  }
+  let mut declared = program.functions.concat(program.macros)
+  for item in program.impls { declared = declared.concat(item.methods) }
+  for f in declared {
+    for attr in f.attributes { owners = owners.insert(attr.name.span.start, f.signature.name.span.start) }
+  }
+  for attr in program.attributes {
+    lines = lines.push(format("owner {}", owners.get(attr.name.span.start).unwrap_or(-1)))
+    lines = lines.push(named("attribute", attr.name))
+    for arg in attr.arguments { lines = lines.push(named("argument", Name { text: lexer.escape(arg.text), ..arg })) }
+  }
+  for item in program.imports {
+    lines = lines.push(format("reexport {}", item.visibility == Visibility.Public))
+    lines = lines.push(named("import " + item.path, item.alias))
+    for n in item.names { lines = lines.push(named("symbol", n)) }
+  }
+  for item in program.aliases {
+    lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
+    lines = lines.push(named("alias " + type_text(item.target), item.name)).concat(generic_lines(item.generics))
+  }
+  for item in program.structs {
+    lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
+    lines = lines.push(named("struct", item.name)).concat(generic_lines(item.generics))
+    lines = lines.push(format("struct-flags {} {}", item.visibility == Visibility.Public, item.affine)).concat(bound_lines(item.generics, []))
+    match program.bitfields.get(item.name.text) {
+      Some(layout) => {
+        lines = lines.push(format("bitfield {} {}", layout.backing, layout.msb0))
+        for slot in layout.slots { lines = lines.push(format("slot {} {} {}", slot.name, slot.width, slot.shift)) }
+      },
+      None => (),
+    }
+    for field in item.fields { lines = lines.push(named(format("field {} {} {}", field.visibility == Visibility.Public, field.visibility == Visibility.Package, type_text(field.ty)), field.name)) }
+  }
+  for item in program.enums {
+    lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
+    lines = lines.push(named("enum", item.name)).concat(generic_lines(item.generics))
+    lines = lines.push(format("enum-public {}", item.visibility == Visibility.Public))
+    for v in item.variants {
+      let mut args: Array[TypeExpr] = []
+      for f in v.fields { args = args.push(f.ty) }
+      lines = lines.push(named("variant " + type_list(args), v.name))
+    }
+  }
+  for item in program.traits {
+    lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
+    lines = lines.push(named("trait", item.name)).concat(generic_lines(item.generics))
+    for n in item.supers { lines = lines.push(named("super", n)) }
+    for n in item.associated { lines = lines.push(named("associated", n)) }
+    for m in item.methods { lines = lines.push(named(format("prototype {}", m.no_alloc), m.name)).concat(signature_lines(m)) }
+    for m in item.defaults { lines = lines.push(named("default", m.signature.name)).concat(signature_lines(m.signature)) }
+  }
+  for item in program.operations { lines = lines.push(named("effect", item.name)).concat(signature_lines(item)) }
+  for item in program.consts {
+    lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
+    lines = lines.push(named("const " + type_text(item.ty), item.name))
+  }
+  for item in program.proofs {
+    let mut words: Array[String] = []
+    for token in item.proposition.concat(item.tactics) { if token.text != ";" { words = words.push(token.text) } }
+    lines = lines.push(named("proof " + words.join(" "), item.name))
+  }
+  for item in program.macros { lines = lines.push(named("macro", item.signature.name)).concat(signature_lines(item.signature)) }
+  for f in program.functions {
+    let s = f.signature
+    lines = lines.push(named("fn", s.name))
+    lines = lines.concat(signature_lines(s))
+  }
+  for item in program.impls {
+    lines = lines.concat(generic_lines(item.generics))
+    match item.target.kind {
+      TypeKind.Named(n, _) => { lines = lines.push(named("impl", n)) },
+      TypeKind.Tuple(_) => { lines = lines.push(named("impl", Name { text: "@tuple", span: item.target.span })) },
+      _ => (),
+    }
+    match item.interface {
+      Some(t) => {
+        match t.kind {
+          TypeKind.Named(n, _) => { lines = lines.push(named(if item.derived { "derive" } else { "interface" }, n)) },
+          _ => (),
+        }
+      },
+      None => (),
+    }
+    let mut args: Array[TypeExpr] = []
+    match item.interface { Some(t) => { match t.kind { TypeKind.Named(_, ts) => { args = ts }, _ => () } }, None => () }
+    lines = lines.push("interface-args " + type_list(args)).concat(bound_lines(item.generics, item.bounds))
+    for (key, t) in item.associated { lines = lines.push(named("associated " + type_text(t), key)) }
+    for m in item.methods { lines = lines.push(named("method", m.signature.name)).concat(signature_lines(m.signature)) }
+  }
+  let mut functions = program.functions
+  for item in program.impls { functions = functions.concat(item.methods) }
+  for item in program.traits { functions = functions.concat(item.defaults) }
+  for f in functions {
+    lines = lines.push(format("flags {} {} {} {} {}", f.visibility == Visibility.Package, f.no_alloc, f.is_lemma, f.extern_c, f.test))
+    let is_ghost = f.attributes.iter().any(fn(attr: Attribute) { attr.name.text == "ghost" || attr.name.text == "lemma" })
+    let is_generator = f.attributes.iter().any(fn(attr: Attribute) { attr.name.text == "generator" })
+    lines = lines.push(format("body {} public {} ghost {} generator {} requires {} ensures {} decreases {}", f.signature.name.text, f.visibility == Visibility.Public, is_ghost, is_generator, f.preconditions.len(), f.postconditions.len(), f.measure != None))
+    lines = lines.concat(bound_lines(f.signature.generics, f.signature.bounds))
+    for g in f.signature.generics {
+      for eq in g.equations {
+        lines = lines.push(named("equation", g.name) + " " + named("trait", eq.interface) + " " + named("item", eq.item) + " " + type_text(eq.ty))
+      }
+    }
+    for c in f.preconditions.concat(f.postconditions) { lines = lines.concat(body(program.arena, c)) }
+    match f.measure { Some(id) => { lines = lines.concat(body(program.arena, id)) }, None => () }
+    lines = lines.concat(body(program.arena, f.body))
+  }
+  let mut stack: Array[Int] = []
+  for f in functions.concat(program.macros) {
+    stack = stack.push(f.body).concat(f.preconditions).concat(f.postconditions)
+    match f.measure { Some(id) => { stack = stack.push(id) }, None => () }
+  }
+  for c in program.consts { stack = stack.push(c.value) }
+  let mut seen: Set[Int] = Set.new()
+  let mut hooks: Array[Expr] = []
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let id = stack[last]
+    stack = stack[0..<last]
+    if seen.contains(id) { continue }
+    seen = seen.insert(id)
+    let e = program.arena[id]
+    stack = stack.concat(e.children)
+    match e.kind {
+      Syntax.Expr(ExprKind.MacroCall(_)) | Syntax.Expr(ExprKind.Comptime) => { hooks = hooks.push(e) },
+      _ => (),
+    }
+  }
+  for node in hooks.sort_by_key(fn(e: Expr) { e.span.end }) {
+    match node.kind {
+      Syntax.Expr(ExprKind.MacroCall(_)) => { lines = lines.push(format("macro-call {} {}", node.span.start, node.span.end)) },
+      Syntax.Expr(ExprKind.Comptime) => { lines = lines.push(format("comptime {} {}", node.span.start, node.span.end)) },
+      _ => (),
+    }
+  }
+  for m in program.macros { lines = lines.push("macro-body " + m.signature.name.text).concat(body(program.arena, m.body)) }
+  for c in program.consts { lines = lines.push("init " + c.name.text).concat(body(program.arena, c.value)) }
+  lines
+}
+
+pub fn describe(program: Program) -> Array[String] {
+  describe_tree(program.cst).concat(["--"]).concat(describe_program(program))
+}

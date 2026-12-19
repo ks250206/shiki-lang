@@ -1,0 +1,409 @@
+module layout
+
+import ast
+import ast.{Name, Span, Expr, ExprKind, Syntax, Function, TypeExpr, TypeKind, Param}
+import derive
+import lexer
+
+// ADR 0108. Each record interns spans independently, starting at 2^31.
+// Expressions are emitted in construction order, which fixes the allocation
+// order of types, field references, calls and generated function names.
+pub struct Output {
+  pub bitfields: Map[String, ast.Bitfield],
+  pub arena: Array[Expr],
+  pub functions: Array[Function],
+  pub impls: Array[ast.Impl],
+  pub origins: Array[(Span, Span)],
+}
+struct Gen {
+  owner: ast.Struct,
+  next: Int,
+  tags: Map[String, Span],
+  methods: Array[Function],
+  out: Output,
+  stack: Array[Int],
+}
+const BYTES: String = "Array[Int]"
+fn site(i: Int) -> Span { Span { start: i, end: i } }
+fn name(text: String, span: Span) -> Name { Name { text, span } }
+fn plain(text: String, s: Span, args: Array[TypeExpr]) -> TypeExpr {
+  TypeExpr { span: s, kind: TypeKind.Named(name(text, s), args) }
+}
+
+impl Gen {
+  fn at(self: Gen, tag: String) -> Gen {
+    if self.tags.contains_key(tag) {
+      return self
+    }
+    Gen { next: self.next + 1, tags: self.tags.insert(tag, site(self.next)), ..self }
+  }
+  fn pos(self: Gen, tag: String) -> Span { self.tags.get(tag).unwrap() }
+  fn me(self: Gen) -> String { self.owner.name.text }
+  fn result_type(self: Gen) -> String { "Result[" + self.me() + "]" }
+  fn push(self: Gen, kind: ExprKind, ty: String, arity: Int) -> Gen {
+    let g = self.at(ty)
+    let n = g.stack.len()
+    let e = Expr { span: g.pos(ty), kind: Syntax.Expr(kind), children: g.stack[n - arity..<n] }
+    let out = Output { arena: g.out.arena.push(e), ..g.out }
+    Gen { stack: g.stack[0..<n - arity].push(out.arena.len() - 1), out, ..g }
+  }
+  fn var(self: Gen, text: String, ty: String) -> Gen {
+    let g = self.at(ty)
+    g.push(ExprKind.Var(name(text, g.pos(ty))), ty, 0)
+  }
+  fn num(self: Gen, n: Int, ty: String) -> Gen {
+    let lit = if ty == "Int" { lexer.Literal.Int(n) } else { lexer.Literal.Fixed(ty, n.to_string()) }
+    self.push(ExprKind.Lit(lit), ty, 0)
+  }
+  fn text(self: Gen, s: String) -> Gen { self.push(ExprKind.Lit(lexer.Literal.Text(s)), "String", 0) }
+  fn bin(self: Gen, op: String, ty: String) -> Gen { self.push(ExprKind.Binary(op), ty, 2) }
+  fn branch(self: Gen, ty: String) -> Gen { self.push(ExprKind.If, ty, 3) }
+  fn invoke(self: Gen, text: String, ty: String) -> Gen {
+    let tag = "call " + text + ":" + ty
+    let g = self.at(tag)
+    g.push(ExprKind.Call(name(text, g.pos(tag))), ty, 1)
+  }
+  fn method(self: Gen, text: String, recv: String, ty: String, count: Int) -> Gen {
+    let tag = "method " + recv + "." + text
+    let g = self.at(tag)
+    g.push(ExprKind.Method(name(text, g.pos(tag))), ty, count + 1)
+  }
+  fn field(self: Gen, text: String, ty: String) -> Gen {
+    let tag = "field " + text
+    let g = self.var("self", self.me()).at(tag)
+    g.push(ExprKind.Field(name(text, g.pos(tag))), ty, 1)
+  }
+  fn record(self: Gen, form: ast.RecordKind) -> Gen {
+    let g = self.at("constructor")
+    g.push(ExprKind.Record(form, [], name(g.me(), g.pos("constructor")), g.owner.fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), g.me(), g.owner.fields.len())
+  }
+  fn convert(self: Gen, source: String, target: String) -> Gen {
+    if source == target {
+      return self
+    }
+    let mut g = self
+    if source != "Int" {
+      g = g.method("to_int", source, "Option[Int]", 0).method("unwrap", "Option[Int]", "Int", 0)
+    }
+    if target != "Int" {
+      let opt = "Option[" + target + "]"
+      let suffix = if target.starts_with("U") { "u" } else { "i" }
+      g = g.method("to_" + suffix + target[1..<target.len()], "Int", opt, 0).method("unwrap", opt, target, 0)
+    }
+    g
+  }
+  fn ty(self: Gen, ty: String) -> TypeExpr {
+    let s = self.pos("type " + ty)
+    if ty == BYTES {
+      return plain("Array", s, [plain("Int", s, [])])
+    }
+    if ty == self.result_type() {
+      return plain("Result", s, [plain(self.me(), self.pos("type " + self.me()), []), plain("String", s, [])])
+    }
+    plain(ty, s, [])
+  }
+  fn finish(self: Gen, text: String, inputs: Array[(String, String)], result: String, visibility: ast.Visibility) -> Gen {
+    let key = name(text, site(self.next))
+    let mut g = Gen { next: self.next + 1, ..self }
+    let mut params: Array[Param] = []
+    for (label, ty) in inputs {
+      g = g.at(ty).at("type " + ty)
+      params = params.push(Param { name: name(label, g.pos(ty)), annotation: Some(g.ty(ty)), borrowed: false, mutable: false, default_value: None })
+    }
+    g = g.at("type " + result)
+    if result == g.result_type() { g = g.at("type " + g.me()) }
+    let signature = ast.Prototype { attributes: [], no_alloc: false, name: key, generics: [], bounds: [], params, result: Some(g.ty(result)), effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false }
+    let f = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: g.stack[0] }
+    if !inputs.is_empty() && inputs[0].0 == "self" {
+      return Gen { methods: g.methods.push(f), stack: [], ..g }
+    }
+    Gen { out: Output { functions: g.out.functions.push(f), ..g.out }, stack: [], ..g }
+  }
+  fn byte(self: Gen, k: Int) -> Gen {
+    self.var("%bytes", BYTES).num(k, "Int").push(ExprKind.Index, "Int", 2)
+  }
+  fn size(self: Gen) -> Gen { self.var("%bytes", BYTES).method("len", BYTES, "Int", 0) }
+  fn checked(self: Gen, length: Int) -> Gen {
+    let result = self.result_type()
+    let record = self.me()
+    let mut g = Gen { stack: [], ..self }
+    for k in 0..<length {
+      g = g.byte(k).num(0, "Int").bin("<", "Bool").byte(k).num(255, "Int").bin(">", "Bool").bin("||", "Bool")
+      if k > 0 { g = g.bin("||", "Bool") }
+    }
+    g = g.text(record + ": byte outside 0..255").invoke("Err", result)
+    g = Gen { stack: g.stack.concat(self.stack), ..g }
+    g = g.branch(result)
+    let body = g.stack
+    g = Gen { stack: [], ..g }
+    g = g.size().num(length, "Int").bin("!=", "Bool").text(format("{}: expected {} bytes, got ", record, length))
+    g = g.size().method("to_string", "Int", "String", 0).bin("+", "String").invoke("Err", result)
+    g = Gen { stack: g.stack.concat(body), ..g }
+    g = g.branch(result).finish(record + "@from_bytes", [("%bytes", BYTES)], result, g.owner.visibility)
+    g.num(length, "Int").finish(record + "@byte_len", [], "Int", g.owner.visibility)
+  }
+}
+
+fn base(text: String) -> String {
+  if text.ends_with("Be") || text.ends_with("Le") { text[0..<text.len() - 2] } else { text }
+}
+fn width(text: String) -> Int {
+  if text.len() < 2 {
+    return 0
+  }
+  text[1..<text.len()].to_int().unwrap_or(0)
+}
+fn field_type(f: ast.Field) -> String {
+  match f.ty.kind { TypeKind.Named(n, _) => n.text, _ => "" }
+}
+fn shift(big: Bool, length: Int, k: Int) -> Int { 8 * if big { length - k - 1 } else { k } }
+fn pack(input: Gen, ty: String, big: Bool, offset: Int, length: Int) -> Gen {
+  let mut g = input
+  for k in 0..<length {
+    g = g.byte(offset + k).convert("Int", ty)
+    let n = shift(big, length, k)
+    if n > 0 { g = g.num(n, ty).bin("<<", ty) }
+    if k > 0 { g = g.bin("|", ty) }
+  }
+  g
+}
+fn unpack(input: Gen, ty: String, n: Int, length: Int) -> Gen {
+  let mut g = input
+  if n > 0 { g = g.num(n, ty).bin(">>", ty) }
+  if length > 1 { g = g.num(255, ty).bin("&", ty) }
+  g.convert(ty, "Int")
+}
+
+struct Slot { key: String, ty: String, count: Int, big: Bool, nested: Bool }
+fn packet(input: Gen, sizes: Map[String, Int]) -> Option[(Gen, Int)] {
+  let mut g = input
+  let mut slots: Array[Slot] = []
+  let mut run = 0
+  let mut parts = 0
+  for f in g.owner.fields {
+    let key = f.name.text
+    let text = field_type(f)
+    let nested = sizes.contains_key(text)
+    let ty = if nested { text } else if base(text) == "I64" { "Int" } else { base(text) }
+    let count = sizes.get(text).unwrap_or(if ty == "Bool" { 1 } else if ty == "Int" { 8 } else { width(ty) / 8 })
+    if count < 1 || count > 8 && !nested {
+      return None
+    }
+    let big = text.ends_with("Be")
+    slots = slots.push(Slot { key, ty, count, big, nested })
+    if nested {
+      if run > 0 {
+        g = g.push(ExprKind.Array, BYTES, run)
+        run = 0
+        parts += 1
+      }
+      g = g.field(key, ty).method("to_bytes", ty, BYTES, 0)
+      parts += 1
+    } else {
+      for k in 0..<count {
+        g = g.field(key, ty)
+        if ty == "Bool" { g = g.num(1, "Int").num(0, "Int").branch("Int") }
+        else if ty == "I8" { g = g.convert(ty, "Int").num(256, "Int").bin("+", "Int").num(256, "Int").bin("%", "Int") }
+        else { g = unpack(g, ty, shift(big, count, k), count) }
+        run += 1
+      }
+    }
+  }
+  if run > 0 {
+    g = g.push(ExprKind.Array, BYTES, run)
+    parts += 1
+  }
+  if parts == 0 {
+    return None
+  }
+  if parts > 1 {
+    let ids = g.stack
+    g = Gen { stack: [ids[0]], ..g }
+    for j in 1..<parts {
+      g = Gen { stack: g.stack.push(ids[j]), ..g }
+      g = g.method("concat", BYTES, BYTES, 1)
+    }
+  }
+  g = g.finish("to_bytes", [("self", g.me())], BYTES, g.owner.visibility)
+  let mut offset = 0
+  let mut flags: Array[(String, Int)] = []
+  for slot in slots {
+    let ty = slot.ty
+    if slot.nested {
+      g = g.var("%bytes", BYTES).num(offset, "Int").num(offset + slot.count, "Int")
+      g = g.method("slice", BYTES, "Option[Array]", 2).method("unwrap", "Option[Array]", BYTES, 0)
+      g = g.invoke(ty + "@from_bytes", "Result[" + ty + "]").push(ExprKind.Try, ty, 1)
+    } else if ty == "Bool" {
+      flags = flags.push((slot.key, offset))
+      g = g.byte(offset).num(1, "Int").bin("==", "Bool")
+    } else if ty == "I8" {
+      g = g.byte(offset).num(128, "Int").bin(">=", "Bool").byte(offset).num(256, "Int").bin("-", "Int")
+      g = g.byte(offset).branch("Int").convert("Int", ty)
+    } else { g = pack(g, ty, slot.big, offset, slot.count) }
+    offset += slot.count
+  }
+  let result = g.result_type()
+  g = g.record(ast.RecordKind.Struct).invoke("Ok", result)
+  let mut j = flags.len()
+  while j > 0 {
+    j -= 1
+    let (key, k) = flags[j]
+    let body = g.stack
+    g = Gen { stack: [], ..g }
+    g = g.byte(k).num(1, "Int").bin(">", "Bool").text(g.me() + "." + key + ": expected byte 0 or 1").invoke("Err", result)
+    g = Gen { stack: g.stack.concat(body), ..g }
+    g = g.branch(result)
+  }
+  Some((g.checked(offset), offset))
+}
+
+struct Bits { key: String, ty: String, size: Int, offset: Int, visibility: ast.Visibility }
+fn mask(n: Int) -> Int { if n == 64 { -1 } else { ~(-1 << n) } }
+fn bitfield(input: Gen, attr: ast.Attribute) -> Option[(Gen, Int)] {
+  if attr.arguments.len() != 2 || input.owner.fields.is_empty() {
+    return None
+  }
+  let backing = attr.arguments[0].text
+  let ty = base(backing)
+  if !["U8", "U16", "U32", "U64"].contains(ty) {
+    return None
+  }
+  let n = width(ty)
+  let mut g = input
+  let mut slots: Array[Bits] = []
+  let mut cursor = 0
+  let mut unused = mask(n)
+  let mut ranges: Array[String] = []
+  for f in g.owner.fields {
+    let t = field_type(f)
+    let limit = if t == "Bool" { 1 } else { width(t) }
+    let mut size = limit
+    for a in f.attributes {
+      if a.name.text == "bits" && !a.arguments.is_empty() {
+        size = a.arguments[0].text.to_int().unwrap_or(0)
+        if a.arguments.len() >= 4 { cursor = a.arguments[3].text.to_int().unwrap_or(-1) }
+      }
+    }
+    if cursor < 0 || cursor > n || size <= 0 || size > limit || size > n - cursor {
+      return None
+    }
+    let offset = if attr.arguments[1].text == "msb0" { n - cursor - size } else { cursor }
+    cursor += size
+    let occupied = mask(size) << offset
+    if (occupied & unused) != occupied {
+      return None
+    }
+    unused = unused ^ occupied
+    let key = f.name.text
+    slots = slots.push(Bits { key, ty: t, size, offset, visibility: f.visibility })
+    if size < limit {
+      g = g.var(key, t).num(mask(size), t).bin("<=", "Bool")
+      if !ranges.is_empty() { g = g.bin("&&", "Bool") }
+      ranges = ranges.push(format("{}: {} bits", key, size))
+    }
+  }
+  let bits = slots.iter().map(fn(slot: Bits) { ast.BitSlot { name: slot.key, width: slot.size, shift: slot.offset } }).collect()
+  let descriptor = ast.Bitfield { backing: if backing == "U8" { "U8Be" } else { backing }, msb0: attr.arguments[1].text == "msb0", slots: bits }
+  g = Gen { out: Output { bitfields: g.out.bitfields.insert(g.me(), descriptor), ..g.out }, ..g }
+  if ranges.is_empty() { g = g.push(ExprKind.Lit(lexer.Literal.Bool(true)), "Bool", 0) }
+  let record = g.me()
+  let visibility = g.owner.visibility
+  let result = g.result_type()
+  let checked = derive.checked_record(g.out.arena, g.owner.name, [], g.owner.fields, g.stack[0], visibility)
+  let mut arena = checked.arena
+  if !ranges.is_empty() {
+    let msg = record + ": a field does not fit in its bits (" + ranges.join(", ") + ")"
+    let i = checked.constructor.body - 2
+    arena[i] = Expr { kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(msg))), ..arena[i] }
+  }
+  g = Gen { stack: [], out: Output { arena, functions: g.out.functions.push(checked.constructor), ..g.out }, ..g }
+  for slot in slots {
+    g = g.field(slot.key, slot.ty)
+    if slot.ty == "Bool" { g = g.num(1 << slot.offset, ty).num(0, ty).branch(ty) }
+    else {
+      g = g.convert(slot.ty, ty)
+      if slot.offset > 0 { g = g.num(slot.offset, ty).bin("<<", ty) }
+    }
+    if g.stack.len() == 2 { g = g.bin("|", ty) }
+  }
+  g = g.finish("to_bits", [("self", record)], ty, visibility)
+  for slot in slots {
+    g = g.var("%bits", ty)
+    if slot.ty == "Bool" { g = g.num(1 << slot.offset, ty).bin("&", ty).num(0, ty).bin("!=", "Bool") }
+    else {
+      if slot.offset > 0 { g = g.num(slot.offset, ty).bin(">>", ty) }
+      if slot.offset + slot.size != n { g = g.num(mask(slot.size), ty).bin("&", ty) }
+      g = g.convert(ty, slot.ty)
+    }
+  }
+  g = g.record(ast.RecordKind.Validated).invoke("Ok", result)
+  if unused != 0 {
+    let body = g.stack
+    g = Gen { stack: [], ..g }
+    g = g.var("%bits", ty).num(unused, ty).bin("&", ty).num(0, ty).bin("!=", "Bool")
+    g = g.text(record + ": unused bits must be zero (mask 0x" + unused.to_string_radix(16) + ")").invoke("Err", result)
+    g = Gen { stack: g.stack.concat(body), ..g }
+    g = g.branch(result)
+  }
+  g = g.finish(record + "@from_bits", [("%bits", ty)], result, visibility)
+  for slot in slots {
+    for other in slots {
+      if other.key == slot.key { g = g.var("%value", slot.ty) }
+      else { g = g.field(other.key, other.ty) }
+    }
+    g = g.record(ast.RecordKind.Validated).invoke("Ok", result)
+    if slot.size < width(slot.ty) {
+      let yes = g.stack
+      g = Gen { stack: [], ..g }
+      g = g.var("%value", slot.ty).num(mask(slot.size), slot.ty).bin("<=", "Bool")
+      g = Gen { stack: g.stack.concat(yes), ..g }
+      g = g.text(format("{}.{}: value does not fit in {} bits", record, slot.key, slot.size)).invoke("Err", result).branch(result)
+    }
+    let vis = if visibility == ast.Visibility.Public { slot.visibility } else { visibility }
+    g = g.finish("with_" + slot.key, [("self", record), ("%value", slot.ty)], result, vis)
+  }
+  if n != 8 && backing == ty {
+    return Some((g, 0))
+  }
+  let length = n / 8
+  let big = backing.ends_with("Be")
+  for k in 0..<length {
+    g = unpack(g.var("%bits", ty), ty, shift(big, length, k), length)
+  }
+  g = g.push(ExprKind.Array, BYTES, length).var("self", record).method("to_bits", record, ty, 0)
+  let s = g.pos(ty)
+  let binding = Expr { span: s, kind: Syntax.Stmt(ast.Statement.Let(name("%bits", s), false, false)), children: [g.stack[1]] }
+  g = Gen { stack: [g.out.arena.len(), g.stack[0]], out: Output { arena: g.out.arena.push(binding), ..g.out }, ..g }
+  g = g.push(ExprKind.Block, BYTES, 2).finish("to_bytes", [("self", record)], BYTES, visibility)
+  g = pack(g, ty, big, 0, length).invoke(record + "@from_bits", result)
+  Some((g.checked(length), length))
+}
+
+pub fn expand(structs: Array[ast.Struct], arena: Array[Expr]) -> Output {
+  let mut out = Output { bitfields: Map.new(), arena, functions: [], impls: [], origins: [] }
+  let mut next = 2147483648
+  let mut sizes: Map[String, Int] = Map.new()
+  // A packet can refer to a bitfield declared later in the module.
+  for kind in ["bitfield", "packet"] {
+    for owner in structs {
+      for attr in owner.attributes {
+        if attr.name.text != kind { continue }
+        let initial = Gen { owner, next, tags: Map.new(), methods: [], stack: [], out }
+        let generated = if attr.name.text == "packet" { packet(initial, sizes) } else { bitfield(initial, attr) }
+        match generated {
+          None => (),
+          Some(pair) => {
+            let (g, count) = pair
+            let target = plain(owner.name.text, owner.name.span, [])
+            let item = ast.Impl { associated: [], target, interface: None, methods: g.methods, bounds: [], generics: [], derived: false }
+            let origin = (Span { start: next, end: g.next }, owner.name.span)
+            out = Output { impls: g.out.impls.push(item), origins: g.out.origins.push(origin), ..g.out }
+            next = g.next
+            sizes = sizes.insert(owner.name.text, count)
+          },
+        }
+      }
+    }
+  }
+  out
+}

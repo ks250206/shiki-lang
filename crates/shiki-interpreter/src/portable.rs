@@ -207,6 +207,7 @@ pub fn parallel_cancelled() -> bool {
 
 /// Whether the current task has an active deadline or cancellation timeout.
 #[inline(always)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))] // Used by the native backend and its emitted runtime.
 pub fn has_limit() -> bool {
     HAS_LIMIT.get() || PARALLEL_CANCEL.load(Ordering::Relaxed) != 0
 }

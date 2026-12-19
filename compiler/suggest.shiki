@@ -1,0 +1,97 @@
+module suggest
+
+// Close-name suggestions for diagnostics (ADR 0294), as in
+// `shiki_syntax::suggest`. Ranking is deterministic: a smaller edit
+// distance wins, then a word-prefix relation, then the smaller candidate.
+
+// Optimal string alignment distance over characters, so a transposition
+// such as `lenght` -> `length` costs one edit.
+pub fn edit_distance(a: Array[Char], b: Array[Char]) -> Int {
+  let width = b.len() + 1
+  let mut before: Array[Int] = Array.filled(width, 0)
+  let mut previous: Array[Int] = Array.from_fn(width, fn(j: Int) { j })
+  let mut current: Array[Int] = Array.filled(width, 0)
+  for i in 1..=a.len() {
+    current[0] = i
+    for j in 1..=b.len() {
+      let cost = if a[i - 1] != b[j - 1] { 1 } else { 0 }
+      let mut best = (previous[j] + 1).min(current[j - 1] + 1).min(previous[j - 1] + cost)
+      if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { best = best.min(before[j - 2] + 1) }
+      current[j] = best
+    }
+    let spare = before
+    before = previous
+    previous = current
+    current = spare
+  }
+  previous[b.len()]
+}
+
+// One name of at least three characters starts the other, as in `now`
+// and `now_millis`.
+pub fn word_prefix(a: String, b: String) -> Bool {
+  let (short, long) = if a.byte_len() <= b.byte_len() { (a, b) } else { (b, a) }
+  short.len() >= 3 && long.starts_with(short)
+}
+
+// `shiki_syntax::suggest::closest`: the closest candidate. A name equal
+// but for case ranks first, then one within the edit limit, then a word
+// prefix; ties go to the smaller distance, then the smaller text.
+pub fn closest(target: String, candidates: Array[String]) -> Option[String] {
+  let chars: Array[Char] = target.chars().collect()
+  if chars.is_empty() || chars.len() > 128 {
+    return None
+  }
+  let limit = (chars.len() / 3).max(1)
+  let lower = target.to_lower()
+  let mut best: Option[(Int, Int, String)] = None
+  for c in candidates {
+    if c == target || c.is_empty() { continue }
+    let cs: Array[Char] = c.chars().collect()
+    if cs.len() > 128 { continue }
+    // `suggest::Target::rank`: the same name but for case, then a close
+    // name of a similar length, then a word prefix.
+    let mut rank: Option[(Int, Int)] = None
+    if c.to_lower() == lower {
+      rank = Some((0, 0))
+    } else {
+      let diff = (chars.len() - cs.len()).abs()
+      if diff <= limit {
+        let distance = edit_distance(chars, cs)
+        if distance <= limit && distance < cs.len() { rank = Some((0, distance)) }
+      }
+      if rank == None && word_prefix(target, c) { rank = Some((1, diff)) }
+    }
+    match rank {
+      Some((x, y)) => {
+        let candidate = (x, y, c)
+        best = match best {
+          None => Some(candidate),
+          Some(b) => if x < b.0 || x == b.0 && (y < b.1 || y == b.1 && c < b.2) { Some(candidate) } else { Some(b) },
+        }
+      },
+      None => (),
+    }
+  }
+  match best {
+    Some((_, _, c)) => Some(c),
+    None => None,
+  }
+}
+
+// "; did you mean 'x'?" for the closest candidate, or nothing.
+pub fn did_you_mean(target: String, candidates: Array[String]) -> String {
+  match closest(target, candidates) {
+    Some(c) => "; did you mean '" + c + "'?",
+    None => "",
+  }
+}
+
+@test
+fn ranks_close_names() {
+  assert closest("lenght", ["len", "length", "left"]) == Some("length")
+  assert closest("z", ["x", "y"]) == None
+  assert closest("now", ["now_millis"]) == Some("now_millis")
+  assert closest("Total", ["total"]) == Some("total")
+  assert did_you_mean("totl", ["total"]) == "; did you mean 'total'?"
+}

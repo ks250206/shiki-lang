@@ -79,7 +79,7 @@ pub fn ascending(s: Set[Int]) -> Array[Int] {
 }
 
 // Decimal digits as an unsigned index, or an error past U64.MAX.
-fn unsigned(text: String) -> Result[Int, String] {
+pub fn unsigned(text: String) -> Result[Int, String] {
   let mut acc: I128 = 0i128
   for c in text.chars() {
     acc = acc * 10i128 + I128.from(c.to_int() - '0'.to_int())

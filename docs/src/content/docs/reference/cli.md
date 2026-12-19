@@ -92,6 +92,55 @@ shiki run compiler/main.shiki --stdin < examples/hello.shiki
 
 トークンごとに `種類 開始 終了` を 1 行で表示します。位置はバイト単位です。リテラルには ` = 値 | 符号を反転した値` が続きます。診断は最後に `! コード 開始 終了 メッセージ` の形で表示します。`compiler/` は `shiki check`・`shiki fmt --check`・`shiki test compiler/lexer.shiki` で検査できます。Rust の字句解析器との一致は `cargo test -p shiki-cli --test selfhost_lexer` で確かめます。native・JavaScript・WASM でも確かめるには `-- --ignored` を付けます。
 
+### 実験版の構文解析と整形
+
+リポジトリのドライバーは次の3段階にも対応します（[ADR 0278](https://github.com/ks250206/shiki-lang/blob/main/specification/0278-self-hosted-shiki-parser-and-formatter.md)）。いずれも標準入力からソースを1ファイル読みます。
+
+```sh
+shiki run compiler/main.shiki --stdin -- parse < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- recover < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
+```
+
+`parse` は CST を子から親の順に出力し、`--` の後に `ast.describe_program` で正規化した宣言と本体を出力します。式は子が先に並びます。ソース位置は UTF-8 バイト単位の半開区間です。マクロ呼び出し、定数の初期化式、`comptime` ブロックは未評価のまま保持します。`recover` はエラーノードを残し、末尾に診断を付けます。`fmt` は整形結果または診断を出力します。通常の CLI は Rust 版を使います。`cargo test -p shiki-cli --test selfhost_parser` でリポジトリのソースを使って両実装を比較できます。
+
+### 実験版のコンパイル時評価
+
+`comptime` 段階は `parse` の結果にマクロ展開、`const` の評価、`comptime` ブロックの畳み込みを適用します（[ADR 0293](https://github.com/ks250206/shiki-lang/blob/main/specification/0293-self-hosted-shiki-comptime-evaluation.md)）。
+
+```sh
+shiki run compiler/main.shiki --stdin -- comptime < examples/comptime.shiki
+```
+
+CLI は 2 段階を実行します。まずマクロを展開し、定数を置換し、閉じたブロックを最大 16,384 ステップで畳み込みます。続いて延期したブロックを未選択の分岐も含めて検査し、同じファイルの純粋関数を評価します。外側の実行時変数の参照やエフェクトの実行はできません。出力は値に置換した式、定数の初期値、マクロ展開、配列定数の使用位置の順です。失敗時は最初の診断を `! コード 開始 終了 メッセージ` の形で表示します。
+
+延期したブロックの上限は各 200,000 ステップ、呼び出し深さ 64、配列 4,096 要素、文字列 65,536 UTF-8 バイト、値全体 262,144 バイトです。上限超過はブロックの位置、演算や assert の失敗は原因の式の位置を示します。単一ファイル内の一部の式に対応し、ジェネリックトレイトの解決やホストコードの実行は行いません。`cargo test -p shiki-cli --test selfhost_comptime` で構文段階と検査後の結果をそれぞれ Rust と比較できます。
+
+### 実験版の名前解決と型推論
+
+`check` 段階は `comptime` の結果に名前解決と型推論を適用します（[ADR 0294](https://github.com/ks250206/shiki-lang/blob/main/specification/0294-self-hosted-name-resolution-and-type-inference.md)）。
+
+```sh
+shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
+```
+
+出力は 2 種類の行です。名前の使用箇所ごとに `def 使用位置 宣言位置` を、式と束縛ごとに `type 位置 型` を、それぞれ位置の順に出します。位置は `ファイル:開始:終了` の形式で、UTF-8 バイト単位です。型検査に失敗した場合は、最初の診断を `! コード 位置 メッセージ` の形で表示します。診断のコード、位置、「did you mean」の候補を含むメッセージは Rust 版と同じです。
+
+対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、ハンドラの適用範囲、非同期タスク、トレイトの実装と境界、契約、ghost 式、レコード不変条件も検査します（[ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)）。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 143 ファイルが一致します。入れ子の動的型への変換、テンソル、単位など、残る 50 件の差分はテストの `KNOWN_GAPS` に列挙しています。
+
+この検査はソルバを起動しません。`check.obligations(sources)` は検査に成功すると検証対象の節を返します。`solver.encode` は各節を UTF-8 の `vc1 file owner kind expression start end` 形式で表し、expression は同じモジュール内の式の添字です。検証条件の生成は Rust の `shiki prove` が担当します。既定の Z3 経路は `z3 -smt2 <file>` を起動し、SMT-LIB の時間制限と複数の照会で共有する実時間の上限を設けます。標準出力の読み取りは最大 1 MiB です。タイムアウト、エラー、`unknown` は証明になりません。プロセスのメモリ使用量は隔離しません。通信形式と信頼の前提は ADR 0295 を参照してください。
+
+### 実験的な HIR・Core IR 変換
+
+セルフホスト版の `lower` は入力を展開・型検査し、関数を単相化して Core IR を検証します。成功時は最適化前の `shiki-core v1` を出力します。
+
+```sh
+shiki run compiler/main.shiki --stdin -- lower < tests/conformance/option.shiki
+cargo test --locked -p shiki-cli --test selfhost_lower
+```
+
+複数ファイルはパスとソースの組の配列を `lower.package` に渡します。入口のパスは `@` です。失敗時は `! code file:start:end message` の 1 行を返し、未対応の変換は `SHK-B001` で示します。#497 のテストではダンプの完全一致と両 verifier を確認し、実行可能なケースは CoreVm の出力とトラップも比較します。 [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
+
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。

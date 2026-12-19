@@ -1,0 +1,292 @@
+module derive
+
+import ast
+import ast.{Name, Span, TypeExpr, TypeKind, Expr, ExprKind, Syntax, Pattern, Arm, Function, Prototype, Param}
+import lexer
+
+// Generated bodies share the derive argument's span. References to source
+// fields and variants retain the span of their declaration.
+fn named(text: String, span: Span) -> Name { Name { text, span } }
+fn plain(n: Name) -> TypeExpr { TypeExpr { span: n.span, kind: TypeKind.Named(n, []) } }
+fn value(s: Span, k: ExprKind, children: Array[Int]) -> Expr { Expr { span: s, kind: Syntax.Expr(k), children } }
+fn variable(s: Span, text: String) -> Expr { value(s, ExprKind.Var(named(text, s)), []) }
+fn number(s: Span, n: Int) -> Expr { value(s, ExprKind.Lit(lexer.Literal.Int(n)), []) }
+fn binding(s: Span, text: String, rhs: Int) -> Expr {
+  Expr { span: s, kind: Syntax.Stmt(ast.Statement.Let(named(text, s), false, false)), children: [rhs] }
+}
+fn arg(s: Span, text: String, receiver: TypeExpr) -> Param {
+  Param { name: named(text, s), annotation: Some(receiver), borrowed: false, mutable: false, default_value: None }
+}
+
+// Construct the comparison from last field to first. Only evaluate the
+// suffix after a zero comparison. Enum payloads use the pattern bindings.
+fn compare(input: Array[Expr], s: Span, fields: Array[ast.Field], payload: Bool) -> Array[Expr] {
+  let mut arena = input.push(number(s, 0))
+  let mut i = fields.len()
+  while i > 0 {
+    i -= 1
+    let rest = arena.len() - 1
+    let mut pair: Array[Int] = []
+    for side in 0..<2 {
+      if payload {
+        arena = arena.push(variable(s, (if side == 0 { "%l" } else { "%r" }) + i.to_string()))
+      } else {
+        arena = arena.push(variable(s, if side == 0 { "self" } else { "%other" }))
+        arena = arena.push(value(s, ExprKind.Field(fields[i].name), [arena.len() - 1]))
+      }
+      pair = pair.push(arena.len() - 1)
+    }
+    let j = arena.len()
+    arena = arena.push(value(s, ExprKind.Method(named("@cmp", s)), pair))
+    arena = arena.push(binding(s, "%c", j))
+    arena = arena.push(variable(s, "%c")).push(number(s, 0))
+    arena = arena.push(value(s, ExprKind.Binary("!="), [j + 2, j + 3]))
+    arena = arena.push(variable(s, "%c"))
+    arena = arena.push(value(s, ExprKind.If, [j + 4, j + 5, rest]))
+    arena = arena.push(value(s, ExprKind.Block, [j + 1, j + 6]))
+  }
+  arena
+}
+
+fn variant(input: Array[Expr], s: Span, v: ast.Variant, prefix: String) -> Array[Expr] {
+  let mut arena = input
+  let mut children: Array[Int] = []
+  for i in 0..<v.fields.len() {
+    let k = if prefix == "" { Pattern.Wild } else { Pattern.Bind(named(prefix + i.to_string(), s)) }
+    children = children.push(arena.len())
+    arena = arena.push(Expr { span: s, kind: Syntax.Pat(k), children: [] })
+  }
+  arena.push(Expr { span: s, kind: Syntax.Pat(Pattern.Variant(v.name)), children })
+}
+
+fn arm(pattern: Int, body: Int) -> Arm {
+  Arm { pattern, body, guard: None, implicit: false, let_else: false }
+}
+
+fn choose(s: Span, subject: Int, arms: Array[Arm]) -> Expr {
+  let mut children = [subject]
+  for a in arms { children = children.push(a.pattern).push(a.body) }
+  value(s, ExprKind.Match(arms), children)
+}
+
+fn compare_enum(input: Array[Expr], s: Span, vs: Array[ast.Variant]) -> Array[Expr] {
+  if vs.is_empty() {
+    return input.push(number(s, 0))
+  }
+  let mut arena = input
+  let mut block: Array[Int] = []
+  for side in 0..<2 {
+    let subject = arena.len()
+    arena = arena.push(variable(s, if side == 0 { "self" } else { "%other" }))
+    let mut arms: Array[Arm] = []
+    for i in 0..<vs.len() {
+      arena = variant(arena, s, vs[i], "").push(number(s, i))
+      arms = arms.push(arm(arena.len() - 2, arena.len() - 1))
+    }
+    arena = arena.push(choose(s, subject, arms))
+    block = block.push(arena.len())
+    arena = arena.push(binding(s, if side == 0 { "%i" } else { "%j" }, arena.len() - 1))
+  }
+  let j = arena.len()
+  arena = arena.push(variable(s, "%i")).push(variable(s, "%j"))
+  arena = arena.push(value(s, ExprKind.Binary("!="), [j, j + 1]))
+  arena = arena.push(value(s, ExprKind.Method(named("@cmp", s)), [j, j + 1]))
+  arena = arena.push(variable(s, "self"))
+  let mut arms: Array[Arm] = []
+  for v in vs {
+    arena = variant(arena, s, v, "%l")
+    let left = arena.len() - 1
+    arena = arena.push(variable(s, "%other"))
+    arena = variant(arena, s, v, "%r")
+    let right = arena.len() - 1
+    arena = compare(arena, s, v.fields, true)
+    let mut inner = [arm(right, arena.len() - 1)]
+    if vs.len() > 1 {
+      arena = arena.push(Expr { span: s, kind: Syntax.Pat(Pattern.Wild), children: [] }).push(number(s, 0))
+      inner = inner.push(arm(arena.len() - 2, arena.len() - 1))
+    }
+    arena = arena.push(choose(s, left + 1, inner))
+    arms = arms.push(arm(left, arena.len() - 1))
+  }
+  arena = arena.push(choose(s, j + 4, arms))
+  arena = arena.push(value(s, ExprKind.If, [j + 2, j + 3, arena.len() - 1]))
+  arena.push(value(s, ExprKind.Block, block.push(arena.len() - 1)))
+}
+
+pub struct Generated { pub impls: Array[ast.Impl], pub arena: Array[Expr] }
+
+pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: Array[ast.Attribute], fields: Array[ast.Field], variants: Option[Array[ast.Variant]], validated: Bool) -> Result[Generated, lexer.Diagnostic] {
+  let mut arena = input.arena
+  let mut impls = input.impls
+  let mut args: Array[TypeExpr] = []
+  for g in params { args = args.push(plain(g.name)) }
+  let receiver = TypeExpr { span: key.span, kind: TypeKind.Named(key, args) }
+  for attr in attrs {
+    if attr.name.text != "derive" { continue }
+    for interface in attr.arguments {
+      let s = interface.span
+      let mut methods: Array[Function] = []
+      let mut bounds: Array[ast.WhereBound] = []
+      let mut all = !fields.is_empty()
+      for f in fields { if f.default_value == None { all = false } }
+      if interface.text != "Display" && !(interface.text == "Default" && all) {
+        for g in params {
+          if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface) }) }
+        }
+      }
+      if interface.text == "Ord" || interface.text == "Default" {
+        let order = interface.text == "Ord"
+        let mut inputs: Array[Param] = []
+        let mut result = receiver
+        if order {
+          inputs = [arg(s, "self", receiver), arg(s, "%other", receiver)]
+          result = plain(named("Int", s))
+          arena = match variants {
+            Some(vs) => compare_enum(arena, s, vs),
+            None => compare(arena, s, fields, false),
+          }
+        } else {
+          match variants {
+            Some(vs) => {
+              if vs.is_empty() || !vs[0].fields.is_empty() {
+                let message = if vs.is_empty() { "cannot derive Default for an enum without variants" } else { "cannot derive Default: the first variant '" + vs[0].name.text + "' carries a payload; declare a unit variant first or implement Default" }
+                return Err(lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message })
+              }
+              arena = arena.push(value(s, ExprKind.Var(vs[0].name), []))
+            },
+            None => {
+              let mut children: Array[Int] = []
+              for f in fields {
+                let helper = f.default_value != None
+                let text = if helper { key.text + "@default$" + f.name.text } else { "@default" }
+                let types = if helper { args } else { [f.ty] }
+                let mut ids: Array[Int] = []
+                for t in types {
+                  ids = ids.push(arena.len())
+                  arena = arena.push(Expr { span: s, kind: Syntax.Annotation(t), children: [] })
+                }
+                children = children.push(arena.len())
+                arena = arena.push(value(s, ExprKind.Call(named(text, s)), ids))
+              }
+              arena = arena.push(value(s, ExprKind.Record(if validated { ast.RecordKind.Validated } else { ast.RecordKind.Struct }, args, key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
+            },
+          }
+        }
+        let signature = Prototype { attributes: [], no_alloc: false,
+          name: named(if order { "cmp" } else { "default" }, s), generics: params, params: inputs,
+          result: Some(result), effect_row: ast.Effects { labels: [], tail: None }, bounds, asynchronous: false,
+        }
+        methods = methods.push(Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility: ast.Visibility.Private, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 })
+      } else if !["Eq", "Hash", "Display"].contains(interface.text) {
+        return Err(lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message: "cannot derive '" + interface.text + "'; @derive supports Eq, Hash, Ord, Default, Display" })
+      }
+      impls = impls.push(ast.Impl { associated: [], target: receiver, interface: Some(plain(interface)), generics: params, bounds, methods, derived: true })
+    }
+  }
+  Ok(Generated { arena, impls })
+}
+
+pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array[ast.Trait]) -> Result[Generated, lexer.Diagnostic] {
+  for t in traits { if t.name.text == "Default" {
+    return Ok(input)
+  }
+  }
+  let mut generated = input
+  for r in structs {
+    if r.fields.is_empty() || r.affine { continue }
+    let mut all = true
+    for f in r.fields { if f.default_value == None { all = false } }
+    if !all { continue }
+    let mut found = false
+    for item in generated.impls {
+      match (item.target.kind, item.interface) {
+        (TypeKind.Named(target, _), Some(interface)) if target.text == r.name.text => {
+          match interface.kind {
+            TypeKind.Named(n, _) if n.text == "Default" => { found = true },
+            _ => (),
+          }
+        },
+        _ => (),
+      }
+    }
+    if !found {
+      let s = Span { start: r.name.span.end, end: r.name.span.end }
+      let attr = ast.Attribute { name: named("derive", s), arguments: [named("Default", s)] }
+      generated = expand(generated, r.name, r.generics, [attr], r.fields, None, !r.invariants.is_empty())?
+    }
+  }
+  Ok(generated)
+}
+
+pub struct Wrapper { pub constructor: Function, pub getter: ast.Impl, pub arena: Array[Expr] }
+
+fn unary(key: Name, input: TypeExpr, output: TypeExpr, body: Int, visibility: ast.Visibility) -> Function {
+  let signature = Prototype { attributes: [], no_alloc: false,
+    name: key, generics: [], bounds: [], params: [arg(key.span, "self", input)], result: Some(output),
+    effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false,
+  }
+  Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body }
+}
+
+// The predicate retains its source span. Generated expressions use the
+// newtype's name so diagnostics lead back to the declaration.
+pub fn wrapper(previous: Array[Expr], key: Name, base: TypeExpr, predicate: Option[Int], visibility: ast.Visibility) -> Wrapper {
+  let s = key.span
+  let receiver = plain(key)
+  let mut arena = previous.push(variable(s, "self"))
+  arena = arena.push(value(s, ExprKind.Record(ast.RecordKind.Validated, [], key, ["@inner"]), [arena.len() - 1]))
+  let mut ctor = key
+  let mut result = receiver
+  match predicate {
+    Some(test) => {
+      ctor = named(key.text + "@try_from", s)
+      result = TypeExpr { span: s, kind: TypeKind.Named(named("Result", s), [receiver, plain(named("String", s))]) }
+      let yes = arena.len()
+      arena = arena.push(value(s, ExprKind.Call(named("Ok", s)), [yes - 1]))
+      arena = arena.push(value(s, ExprKind.Lit(lexer.Literal.Text(key.text + " refinement failed")), []))
+      arena = arena.push(value(s, ExprKind.Call(named("Err", s)), [yes + 1]))
+      arena = arena.push(value(s, ExprKind.If, [test, yes, yes + 2]))
+    },
+    None => (),
+  }
+  let constructor = unary(ctor, base, result, arena.len() - 1, visibility)
+  arena = arena.push(variable(s, "self"))
+  arena = arena.push(value(s, ExprKind.Field(named("@inner", s)), [arena.len() - 1]))
+  let get = unary(named("value", s), receiver, base, arena.len() - 1, visibility)
+  let getter = ast.Impl { associated: [], bounds: [], generics: [], target: receiver, interface: None, methods: [get], derived: false }
+  Wrapper { constructor, getter, arena }
+}
+
+pub struct Checked { pub constructor: Function, pub arena: Array[Expr] }
+
+pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.TypeParam], fields: Array[ast.Field], predicate: Int, visibility: ast.Visibility) -> Checked {
+  let s = key.span
+  let mut args: Array[TypeExpr] = []
+  let mut bounds: Array[ast.WhereBound] = []
+  for g in generics {
+    args = args.push(plain(g.name))
+    for bound in g.bounds { bounds = bounds.push(ast.WhereBound { param: g.name, bound }) }
+  }
+  let receiver = TypeExpr { span: s, kind: TypeKind.Named(key, args) }
+  let result = TypeExpr { span: s, kind: TypeKind.Named(named("Result", s), [receiver, plain(named("String", s))]) }
+  let mut arena = previous
+  let mut inputs: Array[Param] = []
+  let mut children: Array[Int] = []
+  for f in fields {
+    inputs = inputs.push(arg(f.name.span, f.name.text, f.ty))
+    children = children.push(arena.len())
+    arena = arena.push(variable(f.name.span, f.name.text))
+  }
+  let record = arena.len()
+  arena = arena.push(value(s, ExprKind.Record(ast.RecordKind.Validated, args, key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
+  arena = arena.push(value(s, ExprKind.Call(named("Ok", s)), [record]))
+  arena = arena.push(value(s, ExprKind.Lit(lexer.Literal.Text(key.text + " invariant failed")), []))
+  arena = arena.push(value(s, ExprKind.Call(named("Err", s)), [record + 2]))
+  arena = arena.push(value(s, ExprKind.If, [predicate, record + 1, record + 3]))
+  let signature = Prototype { attributes: [], no_alloc: false,
+    name: named(key.text + "@try_from", s), generics, bounds, params: inputs, result: Some(result),
+    effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false,
+  }
+  let constructor = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 }
+  Checked { constructor, arena }
+}

@@ -458,6 +458,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         meta: Default::default(),
         package_visible: Default::default(),
         inspect: recover,
+        syntax: None,
         deferred: false,
         macro_names: vec![],
         self_type: None,
@@ -552,7 +553,18 @@ pub fn parse_submission_in(
 /// Diagnostic-only parse. A recovered tree preserves all original bytes, but
 /// never exposes a partial AST to code generation, checking or execution.
 pub fn parse_recovering(source: &str, file: usize) -> (Cst, Vec<Diagnostic>) {
+    let p = parser(source, file, true).expect("recovering lexer records errors");
+    recover_tree(p)
+}
+
+/// Recover with exactly the same unexpanded forms as parse_syntax.
+pub fn parse_syntax_recovering(source: &str, file: usize) -> (Cst, Vec<Diagnostic>) {
     let mut p = parser(source, file, true).expect("recovering lexer records errors");
+    p.syntax = Some(Box::default());
+    recover_tree(p)
+}
+
+fn recover_tree(mut p: Parser<'_>) -> (Cst, Vec<Diagnostic>) {
     let tree = match file_body(&mut p) {
         Ok(program) => program.cst,
         Err(d) => {
@@ -567,6 +579,15 @@ pub fn parse_recovering(source: &str, file: usize) -> (Cst, Vec<Diagnostic>) {
     diagnostics.sort_by_key(|d| d.span);
     diagnostics.dedup_by_key(|d| d.span);
     (tree, diagnostics)
+}
+
+/// Parse in the formatter's inspection mode, retaining the lossless CST.
+/// Imported macros and constants can be unresolved. Never execute this tree.
+pub fn parse_syntax(source: &str) -> Fallible<Program> {
+    let mut p = parser(source, 0, false)?;
+    p.inspect = true;
+    p.syntax = Some(Box::default());
+    file_body(&mut p)
 }
 
 /// Metadata-only parsing for completion, package manifests and formatting.
@@ -1143,7 +1164,9 @@ fn declarations(
                 } else {
                     crate::Visibility::Private
                 };
-                if !p.deferred {
+                if let Some(inputs) = &mut p.syntax {
+                    inputs.macros.push((signature, body));
+                } else if !p.deferred {
                     p.meta.define(signature, visibility, &body)?;
                 }
                 p.finish(mark, "Macro")?;
@@ -2187,6 +2210,7 @@ fn declarations(
         &mut synthetic,
     )?;
     Ok(Program {
+        syntax: p.syntax.take(),
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
         imports,
@@ -2263,6 +2287,19 @@ fn resolve_constants(
     }
     // Metadata-only parses (completion, formatting, recovery) resolve no
     // imports and run no code; they only need the declared names.
+    if let Some(inputs) = &mut p.syntax {
+        return Ok(pending
+            .into_iter()
+            .map(|c| {
+                inputs.initializers.push((c.name.clone(), c.value));
+                Const {
+                    name: c.name,
+                    ty: c.ty,
+                    value: Constant::Literal(Literal::Unit),
+                }
+            })
+            .collect());
+    }
     if p.inspect {
         if let Some(diags) = p.diagnostics.as_mut()
             && !p.comptime_blocks.is_empty()
@@ -2588,6 +2625,7 @@ struct Parser<'a> {
     meta: comptime::Context,
     package_visible: std::collections::HashSet<Span>,
     inspect: bool,
+    syntax: Option<Box<SyntaxInputs>>,
     deferred: bool,
     macro_names: Vec<Name>,
     self_type: Option<(String, Vec<Type>)>,
@@ -5180,7 +5218,11 @@ impl<'a> Parser<'a> {
             {
                 self.bump();
                 let body = self.block()?;
-                if self.deferred || (self.inspect && self.diagnostics.is_none()) {
+                let span = self.span(start);
+                if let Some(inputs) = &mut self.syntax {
+                    inputs.comptime_blocks.push(span);
+                    body.kind
+                } else if self.deferred || (self.inspect && self.diagnostics.is_none()) {
                     body.kind
                 } else if self.in_macro {
                     comptime::evaluate(&body)?
@@ -5607,7 +5649,11 @@ impl<'a> Parser<'a> {
                     if self.inspect && name.text.contains("::") {
                         self.deferred = true;
                     }
-                    if self.deferred {
+                    let span = self.span(start);
+                    if let Some(inputs) = &mut self.syntax {
+                        inputs.macro_calls.push(span);
+                        Call(Callee { name, type_args }, args)
+                    } else if self.deferred {
                         // Discarded after collecting syntax/metadata. No
                         // assumption about the type of a missing template.
                         Call(Callee { name, type_args }, args)

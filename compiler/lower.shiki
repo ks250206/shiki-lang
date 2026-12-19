@@ -1,0 +1,1559 @@
+module lower
+
+import ast
+import ast.{Syntax, ExprKind, Statement}
+import ir
+import ir.{Op, Ty, Exit, Literal}
+import lexer
+import cfg
+import cfg.{State, Binding}
+import hir
+import mono
+import types
+import resolve
+import resolve.{Problem}
+import check
+import verify
+import dump
+
+struct Context {
+  source: Int,
+  posts: Array[Int],
+  result: Ty,
+  p: hir.Package,
+  arena: Array[ast.Expr],
+  file: Int,
+  names: Array[String],
+  args: Array[types.Ty],
+}
+
+type Out = Result[(State, Int), Problem]
+
+fn site(cx: Context, id: Int) -> ir.Span { hir.span(cx.file, cx.arena[id].span) }
+
+fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
+  let at = site(cx, id)
+  match cx.p.types.get(hir.key(at)) {
+    Some(t) => Ok(types.substitute(t, cx.names, cx.args)),
+    None => Err(hir.reject(at, "missing type")),
+  }
+}
+
+fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
+  let at = hir.span(cx.file, n.span)
+  let key = cx.p.defs.get(hir.key(at)).unwrap_or(if n.text == "result" { "$result" } else { "" })
+  for i in 0..<s.locals.len() {
+    if s.locals[i].key == key {
+      return Ok(i)
+    }
+  }
+  Err(hir.reject(at, "binding " + n.text))
+}
+
+fn unit_value(s: State, at: ir.Span) -> Out { Ok(cfg.emit(s, at, Ty.Unit, Op.Literal(Literal.Unit))) }
+
+fn literal(s: State, at: ir.Span, l: lexer.Literal) -> Out {
+  Ok(match l {
+    lexer.Literal.Int(x) => cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(x))),
+    lexer.Literal.Bool(x) => cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(x))),
+    lexer.Literal.Text(x) => cfg.emit(s, at, Ty.String, Op.Text(x)),
+    lexer.Literal.Character(x) => cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(x.to_int()))),
+    lexer.Literal.Float(x) => cfg.emit(s, at, Ty.F64, Op.Literal(Literal.F64(ir.unsigned(x.to_bits().to_string()).unwrap()))),
+    _ => return Err(hir.reject(at, "literal")),
+  })
+}
+
+// Pop before lowering a cleanup so faults in it see only outer handlers.
+fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State, Problem] {
+  let mut s = initial
+  while s.cleanups.len() > depth && s.current >= 0 {
+    let i = s.cleanups.len() - 1
+    let (id, err) = s.cleanups[i]
+    s = State { cleanups: s.cleanups[0..<i], ..s }
+    if fault || !err {
+      let (next, _) = expr(cx, s, id)?
+      s = next
+    }
+  }
+  Ok(s)
+}
+
+fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
+  let mut s = initial
+  let mut want: Option[Int] = None
+  if !s.cleanups.is_empty() {
+    let mut snapshot: Array[Int] = []
+    for i in cfg.carried(s) { snapshot = snapshot.push(s.locals[i].value) }
+    for (active, values, handler) in s.handlers {
+      if active == s.cleanups && values == snapshot { want = Some(handler) }
+    }
+    if want.is_none() {
+      let h = s.blocks.len()
+      let extent = site(cx, s.cleanups[s.cleanups.len() - 1].0)
+      let start = cfg.block(State { current: h, ..s }, extent, [])
+      let done = cfg.finish(unwind(cx, start, 0, true)?, extent, Exit.Resume)
+      s = State { current: s.current, locals: s.locals, cleanups: s.cleanups, handlers: done.handlers.push((s.cleanups, snapshot, h)), ..done }
+      want = Some(h)
+    }
+  }
+  let b = s.blocks[s.current]
+  if b.unwind == want {
+    return Ok(s)
+  }
+  if b.unwind.is_some() || !b.instructions.is_empty() {
+    let next = s.blocks.len()
+    s = cfg.finish(cfg.block(s, at, []), at, Exit.Jump(cfg.plain(next)))
+    s = State { current: next, ..s }
+  }
+  Ok(cfg.put(s, ir.Block { unwind: want, ..s.blocks[s.current] }))
+}
+
+fn emit(cx: Context, s: State, at: ir.Span, t: Ty, op: Op) -> Out {
+  let ready = if ir.behavior(op) == ir.Behavior.Total { s } else { protect(cx, s, at)? }
+  Ok(cfg.emit(ready, at, t, op))
+}
+
+fn contract(cx: Context, initial: State, id: Int, message: String) -> Result[State, Problem] {
+  let at = site(cx, id)
+  let (s, condition) = expr(cx, initial, id)?
+  let yes = s.blocks.len()
+  let no = yes + 1
+  let s = cfg.block(cfg.block(s, at, []), at, [])
+  let s = cfg.finish(s, at, Exit.Branch(condition, cfg.plain(yes), cfg.plain(no)))
+  let failed = protect(cx, State { current: no, ..s }, at)?
+  let code = if message == "assertion failed" { "SHK-R003" } else { "SHK-R004" }
+  let done = cfg.finish(failed, at, Exit.Trap(code, message))
+  Ok(State { current: yes, ..done })
+}
+
+fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
+  let tag = variant(cx, ty, "Err")
+  if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool)) { c.1 }) {
+    return unwind(cx, initial, depth, false)
+  }
+  let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
+  let mut s = start
+  while s.cleanups.len() > depth {
+    let i = s.cleanups.len() - 1
+    let (id, err) = s.cleanups[i]
+    s = State { cleanups: s.cleanups[0..<i], ..s }
+    if err {
+      let extent = site(cx, id)
+      let yes = s.blocks.len()
+      let ids = cfg.carried(s)
+      s = cfg.finish(cfg.block(cfg.block(s, extent, []), at, []), at, Exit.Branch(flag, cfg.plain(yes), cfg.plain(yes + 1)))
+      let (done, _) = expr(cx, State { current: yes, ..s }, id)?
+      let dest = done.blocks.len()
+      let next = cfg.finish(cfg.join(done, at, None, ids), extent, Exit.Jump(cfg.edge(done, dest, [], ids)))
+      let skip = State { current: yes + 1, locals: s.locals, ..next }
+      s = cfg.enter(cfg.finish(skip, at, Exit.Jump(cfg.edge(skip, dest, [], ids))), dest, ids, 0)
+    } else {
+      let (next, _) = expr(cx, s, id)?
+      s = next
+    }
+  }
+  Ok(s)
+}
+
+fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, Problem] {
+  if initial.current < 0 {
+    return Ok(initial)
+  }
+  let s = normal_exit(cx, initial, 0, at, value, cx.result)?
+  if cx.posts.is_empty() {
+    return Ok(cfg.finish(s, at, Exit.Return(value)))
+  }
+  let next = if s.ret < 0 { cfg.join(State { ret: s.blocks.len(), ..s }, at, Some(cx.result), []) } else { s }
+  Ok(cfg.finish(next, at, Exit.Jump(ir.Edge { target: next.ret, args: [value] })))
+}
+
+fn binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int) -> Out {
+  let kind = match op {
+    "+" if t == Ty.String => Op.Concat(a, b),
+    "+" if t == Ty.F64 => Op.Intrinsic("f64.add", [a, b]),
+    "-" if t == Ty.F64 => Op.Intrinsic("f64.sub", [a, b]),
+    "*" if t == Ty.F64 => Op.Intrinsic("f64.mul", [a, b]),
+    "/" if t == Ty.F64 => Op.Intrinsic("f64.div", [a, b]),
+    "%" if t == Ty.F64 => Op.Intrinsic("f64.rem", [a, b]),
+    "+" => Op.CheckedAdd(a, b),
+    "-" => Op.CheckedSub(a, b),
+    "*" => Op.CheckedMul(a, b),
+    "/" => Op.CheckedDiv(a, b),
+    "%" => Op.CheckedRem(a, b),
+    "==" => Op.Compare("eq", a, b),
+    "!=" => Op.Compare("ne", a, b),
+    "<" => Op.Compare("lt", a, b),
+    "<=" => Op.Compare("le", a, b),
+    ">" => Op.Compare("gt", a, b),
+    ">=" => Op.Compare("ge", a, b),
+    "&" => Op.Intrinsic("int.bit_and", [a, b]),
+    "|" => Op.Intrinsic("int.bit_or", [a, b]),
+    "^" => Op.Intrinsic("int.bit_xor", [a, b]),
+    "<<" => Op.Intrinsic("int.shl", [a, b]),
+    ">>" => Op.Intrinsic("int.shr", [a, b]),
+    _ => return Err(hir.reject(at, op)),
+  }
+  emit(cx, s, at, t, kind)
+}
+
+fn destructure(cx: Context, initial: State, id: Int, ty: Ty, value: Int) -> Result[State, Problem] {
+  let at = site(cx, id)
+  let pat = pattern(cx, id)
+  if pat == ast.Pattern.Wild {
+    return Ok(initial)
+  }
+  if let ast.Pattern.Bind(n) = pat {
+    let key = hir.key(hir.span(cx.file, n.span))
+    return Ok(State { locals: initial.locals.push(Binding { key, ty, value, mutable: false }), ..initial })
+  }
+  let (index, args) = match ty { Ty.Adt(i, ts) => (i, ts), _ => return Err(hir.reject(at, "binding")) }
+  let fields = match cx.p.table.items[index].shape { ir.Shape.Record(fs) => fs, _ => return Err(hir.reject(at, "binding")) }
+  let mut s = initial
+  let children = cx.arena[id].children
+  for i in 0..<children.len() {
+    let child = children[i]
+    if pattern(cx, child) == ast.Pattern.Wild { continue }
+    let f = match pat {
+      ast.Pattern.Tuple => i,
+      ast.Pattern.Record(_, _, keys) => field_index(cx, ty, keys[i], at)?,
+      _ => return Err(hir.reject(at, "binding")),
+    }
+    let t = verify.subst(fields[f].ty, args)
+    let (next, v) = cfg.emit(s, site(cx, child), t, Op.Field(value, f))
+    s = destructure(cx, next, child, t, v)?
+  }
+  Ok(s)
+}
+
+// Keep computed indices in SSA. Rust rematerializes integer constants at
+// each use, including the bounds checks before evaluating the RHS.
+struct IndexStep { span: ir.Span, item: Ty, value: Int, constant: Option[Int] }
+
+fn index_value(s: State, step: IndexStep) -> (State, Int) {
+  match step.constant {
+    Some(n) => cfg.emit(s, step.span, Ty.Int, Op.Literal(Literal.Int(n))),
+    None => (s, step.value),
+  }
+}
+
+fn read_path(cx: Context, initial: State, root: Int, steps: Array[IndexStep]) -> Out {
+  let mut s = initial
+  let mut value = root
+  for step in steps {
+    let (next, index) = index_value(s, step)
+    let (end, v) = emit(cx, next, step.span, step.item, Op.Index(value, index))?
+    s = end
+    value = v
+  }
+  Ok((s, value))
+}
+
+fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: String) -> Result[State, Problem] {
+  let mut root = c[0]
+  let mut path: Array[Int] = []
+  while cx.arena[root].kind == Syntax.PlaceIndex {
+    let place = cx.arena[root].children
+    path = [place[1]].concat(path)
+    root = place[0]
+  }
+  let i = match cx.arena[root].kind {
+    Syntax.Expr(ExprKind.Var(n)) => lookup(cx, initial, n)?,
+    _ => return Err(hir.reject(at, "place")),
+  }
+  let old = initial.locals[i]
+  let mut ty = old.ty
+  let mut s = initial
+  let mut steps: Array[IndexStep] = []
+  for id in path {
+    ty = match ty { Ty.Array(t) => t, _ => return Err(hir.reject(at, "update")) }
+    let constant = match cx.arena[id].kind { Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(n))) => Some(n), _ => None }
+    let (next, value) = if constant.is_some() { (s, -1) } else { expr(cx, s, id)? }
+    if next.current < 0 {
+      return Ok(next)
+    }
+    steps = steps.push(IndexStep { span: site(cx, id), item: ty, value, constant })
+    let (end, _) = read_path(cx, next, old.value, steps)?
+    s = end
+  }
+  // Update arguments are evaluated outside-in, then rebuilt inside-out.
+  let mut writes: Array[(Int, Int, Ty)] = []
+  for k in 0..<steps.len() {
+    let (next, base) = read_path(cx, s, old.value, steps[0..<k])?
+    let (end, index) = index_value(next, steps[k])
+    writes = writes.push((base, index, if k == 0 { old.ty } else { steps[k - 1].item }))
+    s = end
+  }
+  let (s, prior) = if op == "=" { (s, -1) } else { read_path(cx, s, old.value, steps)? }
+  let (s, rhs) = expr(cx, s, c[1])?
+  if s.current < 0 {
+    return Ok(s)
+  }
+  let (start, result) = if op == "=" { (s, rhs) } else { binary(cx, s, site(cx, root), ty, op[0..<op.len() - 1], prior, rhs)? }
+  let mut s = start
+  let mut value = result
+  for j in 0..<steps.len() {
+    let k = steps.len() - j - 1
+    let (base, index, container) = writes[k]
+    let (next, v) = emit(cx, s, steps[k].span, container, Op.Update(base, index, value))?
+    s = next
+    value = v
+  }
+  let mut locals = s.locals
+  locals[i] = Binding { value, ..old }
+  let (next, _) = unit_value(State { locals, ..s }, at)?
+  Ok(next)
+}
+
+fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, Problem] {
+  let c = cx.arena[id].children
+  let at = site(cx, id)
+  match stmt {
+    Statement.Let(n, _, mutable) => {
+      let rhs = c[c.len() - 1]
+      let (s, value) = expr(cx, s, rhs)?
+      if s.current < 0 {
+        return Ok(s)
+      }
+      let ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      let span = hir.span(cx.file, n.span)
+      let key = hir.key(span)
+      let (s, value) = if cx.arena[rhs].kind == Syntax.Expr(ExprKind.Try) || s.locals.iter().any(fn(l: Binding) { l.value == value }) {
+        let dest = s.blocks.len()
+        let s = cfg.join(s, span, Some(ty), [])
+        let s = cfg.finish(s, site(cx, rhs), Exit.Jump(cfg.edge(s, dest, [value], [])))
+        (State { current: dest, ..s }, s.blocks[dest].params[0].id)
+      } else { (s, value) }
+      Ok(State { locals: s.locals.push(Binding { key, ty, mutable, value }), ..s })
+    },
+    Statement.Bind => {
+      let rhs = c[c.len() - 1]
+      let (s, v) = expr(cx, s, rhs)?
+      destructure(cx, s, c[0], mono.close(cx.p, inferred(cx, rhs)?, at)?, v)
+    },
+    Statement.Assign(op) => {
+      if cx.arena[c[0]].kind == Syntax.PlaceIndex {
+        return update_array(cx, s, at, c, op)
+      }
+      let lhs = site(cx, c[0])
+      let i = match cx.arena[c[0]].kind {
+        Syntax.Expr(ExprKind.Var(n)) => lookup(cx, s, n)?,
+        _ => return Err(hir.reject(lhs, "place")),
+      }
+      let old = s.locals[i]
+      let (s, v) = expr(cx, s, c[1])?
+      let (s, value) = if op == "=" { (s, v) } else { binary(cx, s, lhs, old.ty, op[0..<op.len() - 1], old.value, v)? }
+      let mut locals = s.locals
+      locals[i] = Binding { value, ..old }
+      Ok(State { locals, ..s })
+    },
+    Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
+    Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
+    Statement.Discard => {
+      let (s, _) = expr(cx, s, c[0])?
+      Ok(s)
+    },
+    _ => Err(hir.reject(at, "statement")),
+  }
+}
+
+fn body(cx: Context, initial: State, at: ir.Span, c: Array[Int]) -> Out {
+  let mut s = initial
+  let mut tail = -1
+  for id in c {
+    if s.current < 0 { break }
+    match cx.arena[id].kind {
+      Syntax.Stmt(stmt) => { s = statement(cx, s, id, stmt)? },
+      _ => {
+        let (next, v) = expr(cx, s, id)?
+        s = next
+        tail = v
+      },
+    }
+  }
+  if tail < 0 && s.current >= 0 {
+    let (next, value) = unit_value(s, at)?
+    s = next
+    tail = value
+  }
+  if s.current >= 0 && s.cleanups.len() > initial.cleanups.len() && !c.is_empty() {
+    let last = c[c.len() - 1]
+    let ty = match cx.arena[last].kind {
+      Syntax.Expr(_) => mono.close(cx.p, inferred(cx, last)?, at)?,
+      _ => Ty.Unit,
+    }
+    s = normal_exit(cx, s, initial.cleanups.len(), site(cx, last), tail, ty)?
+  }
+  Ok((State { locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..s }, tail))
+}
+
+fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic: String) -> Out {
+  let ids = cfg.carried(s)
+  let yes = s.blocks.len()
+  let right = site(cx, rhs)
+  let s = cfg.block(s, right, [])
+  let dest = yes + 1
+  let s = cfg.join(s, at, Some(Ty.Bool), ids)
+  let decided = cfg.edge(s, dest, [cond], ids)
+  let run = cfg.plain(yes)
+  let exit = if logic == "&&" { Exit.Branch(cond, run, decided) } else { Exit.Branch(cond, decided, run) }
+  let s = cfg.finish(s, at, exit)
+  let (mut_state, v) = expr(cx, State { current: yes, ..s }, rhs)?
+  let next = if mut_state.current < 0 { mut_state } else { cfg.finish(mut_state, right, Exit.Jump(cfg.edge(mut_state, dest, [v], ids))) }
+  return Ok((cfg.enter(next, dest, ids, 1), next.blocks[dest].params[0].id))
+}
+
+fn branch(cx: Context, s: State, id: Int, c: Array[Int], logic: String) -> Out {
+  let at = site(cx, id)
+  let (s, cond) = expr(cx, s, c[0])?
+  if s.current < 0 {
+    return Ok((s, -1))
+  }
+  if logic != "" {
+    return short_circuit(cx, s, at, cond, c[1], logic)
+  }
+  let ids = cfg.carried(s)
+  let yes = s.blocks.len()
+  let right = site(cx, c[1])
+  let s = cfg.block(s, right, [])
+  let other = if c.len() == 3 { site(cx, c[2]) } else { at }
+  let s = cfg.block(s, other, [])
+  let mut state = cfg.finish(s, at, Exit.Branch(cond, cfg.plain(yes), cfg.plain(yes + 1)))
+  let mut dest = -1
+  for i in 0..<2 {
+    let arm = State { current: yes + i, locals: s.locals, ..state }
+    let (next, v) = if i + 1 < c.len() { expr(cx, arm, c[i + 1])? } else { unit_value(arm, other)? }
+    state = next
+    if state.current >= 0 {
+      if dest < 0 {
+        dest = state.blocks.len()
+        state = cfg.join(state, at, Some(mono.close(cx.p, inferred(cx, id)?, at)?), ids)
+      }
+      state = cfg.finish(state, if i == 0 { right } else { other }, Exit.Jump(cfg.edge(state, dest, [v], ids)))
+    }
+  }
+  if dest < 0 {
+    return Ok((state, -1))
+  }
+  Ok((cfg.enter(state, dest, ids, 1), state.blocks[dest].params[0].id))
+}
+
+// A range and a sequence share a counter header. The latch is allocated
+// only on the first continue or fallthrough, including a labelled exit.
+fn latch(s: State, i: Int) -> State {
+  let f = s.loops[i]
+  if f.header >= 0 {
+    return s
+  }
+  let mut loops = s.loops
+  loops[i] = cfg.LoopFrame { header: s.blocks.len(), ..f }
+  cfg.join(State { loops, ..s }, s.blocks[f.done].span, None, f.carried)
+}
+
+// String cursors are byte offsets. Every Shiki String is valid UTF-8, so
+// the lead byte determines how many continuation bytes are in bounds.
+// Join with both the decoded scalar and the next code point boundary.
+fn decode(cx: Context, initial: State, at: ir.Span, text: Int, offset: Int) -> Result[(State, Int, Int), Problem] {
+  let (start, lead) = cfg.emit(initial, at, Ty.Int, Op.Intrinsic("str.byte", [text, offset]))
+  let dest = start.blocks.len()
+  let mut s = cfg.block(start, at, [ir.Definition { id: start.next, ty: Ty.Char, span: at }, ir.Definition { id: start.next + 1, ty: Ty.Int, span: at }])
+  let (s0, one) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(1)))
+  let (s1, shift) = cfg.emit(s0, at, Ty.Int, Op.Literal(Literal.Int(6)))
+  let (s2, mask) = cfg.emit(s1, at, Ty.Int, Op.Literal(Literal.Int(63)))
+  s = s2
+  for width in 1..=4 {
+    let arm = s.blocks.len()
+    if width < 4 {
+      let (test, limit) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int([128, 224, 240][width - 1])))
+      let (test, fits) = cfg.emit(test, at, Ty.Bool, Op.Compare("lt", lead, limit))
+      let split = cfg.block(cfg.block(test, at, []), at, [])
+      s = State { current: arm, ..cfg.finish(split, at, Exit.Branch(fits, cfg.plain(arm), cfg.plain(arm + 1))) }
+    }
+    let (begin, bits) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int([127, 31, 15, 7][width - 1])))
+    let (begin, head) = cfg.emit(begin, at, Ty.Int, Op.Intrinsic("int.bit_and", [lead, bits]))
+    let mut point = head
+    let mut pos = offset
+    s = begin
+    for i in 0..<width {
+      let (next, index) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(pos, one))?
+      pos = index
+      s = next
+      if i + 1 < width {
+        let (next, byte) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("str.byte", [text, pos]))
+        let (next, data) = cfg.emit(next, at, Ty.Int, Op.Intrinsic("int.bit_and", [byte, mask]))
+        let (next, high) = cfg.emit(next, at, Ty.Int, Op.Intrinsic("int.shl", [point, shift]))
+        let (next, scalar) = cfg.emit(next, at, Ty.Int, Op.Intrinsic("int.bit_or", [high, data]))
+        point = scalar
+        s = next
+      }
+    }
+    let (next, ch) = cfg.emit(s, at, Ty.Char, Op.Intrinsic("char.from", [point]))
+    s = cfg.finish(next, at, Exit.Jump(ir.Edge { target: dest, args: [ch, pos] }))
+    if width < 4 { s = State { current: arm + 1, ..s } }
+  }
+  Ok((State { current: dest, ..s }, start.next, start.next + 1))
+}
+
+fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: String) -> Out {
+  let source = cx.arena[c[1]]
+  let extent = site(cx, c[1])
+  let bounds = source.children
+  let inclusive = source.kind == Syntax.Expr(ExprKind.Binary("..="))
+  let range = inclusive || source.kind == Syntax.Expr(ExprKind.Binary("..<"))
+  let chars = match source.kind {
+    Syntax.Expr(ExprKind.Method(n)) if n.text == "chars" && bounds.len() == 1 => inferred(cx, bounds[0])? == types.Ty.TyString,
+    _ => false,
+  }
+  let (s, first, last, seq, item) = if chars {
+    let (s, seq) = expr(cx, initial, bounds[0])?
+    let (s, lo) = cfg.emit(s, extent, Ty.Int, Op.Literal(Literal.Int(0)))
+    let (s, hi) = cfg.emit(s, extent, Ty.Int, Op.ByteLength(seq))
+    (s, lo, hi, seq, Ty.Char)
+  } else if range {
+    let (s, lo) = expr(cx, initial, bounds[0])?
+    let (s, hi) = expr(cx, s, bounds[1])?
+    (s, lo, hi, -1, Ty.Int)
+  } else {
+    let item = match mono.close(cx.p, inferred(cx, c[1])?, extent)? {
+      Ty.Array(t) => t,
+      Ty.Slice(t) => t,
+      _ => return Err(hir.reject(extent, "iterator")),
+    }
+    let (s, seq) = expr(cx, initial, c[1])?
+    let (s, lo) = cfg.emit(s, extent, Ty.Int, Op.Literal(Literal.Int(0)))
+    let (s, hi) = cfg.emit(s, extent, Ty.Int, Op.Length(seq))
+    (s, lo, hi, seq, item)
+  }
+  let ids = cfg.carried(s)
+  let header = s.blocks.len()
+  let s = cfg.join(s, at, Some(Ty.Int), ids)
+  let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [first], ids)))
+  let s = cfg.enter(s, header, ids, 1)
+  let counter = s.blocks[header].params[0].id
+  let (s, more) = cfg.emit(s, at, Ty.Bool, Op.Compare(if inclusive { "le" } else { "lt" }, counter, last))
+  let run = s.blocks.len()
+  let done = run + 1
+  let b = site(cx, c[2])
+  let s = cfg.join(cfg.block(s, b, []), at, None, ids)
+  let s = cfg.finish(s, at, Exit.Branch(more, cfg.plain(run), cfg.edge(s, done, [], ids)))
+  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label, header: -1, done, carried: ids }
+  let k = s.loops.len()
+  let mut state = State { current: run, loops: s.loops.push(frame), ..s }
+  let (decoded, scalar, following) = if chars { decode(cx, state, extent, seq, counter)? } else { (state, -1, -1) }
+  state = decoded
+  match cx.arena[c[0]].kind {
+    Syntax.Pat(ast.Pattern.Bind(n)) => {
+      let dest = state.blocks.len()
+      state = cfg.join(state, at, Some(Ty.Int), [])
+      state = cfg.finish(state, at, Exit.Jump(cfg.edge(state, dest, [counter], [])))
+      state = State { current: dest, ..state }
+      let index = state.blocks[dest].params[0].id
+      let (next, value) = if chars { (state, scalar) } else if range { (state, index) } else { emit(cx, state, extent, item, Op.Index(seq, index))? }
+      let key = hir.key(hir.span(cx.file, n.span))
+      state = State { locals: next.locals.push(Binding { key, value, mutable: false, ty: item }), ..next }
+    },
+    Syntax.Pat(ast.Pattern.Wild) => (),
+    _ => return Err(hir.reject(at, "loop pattern")),
+  }
+  let (next, _) = expr(cx, state, c[2])?
+  state = next
+  if state.current >= 0 {
+    state = latch(state, k)
+    state = cfg.finish(state, b, Exit.Jump(cfg.edge(state, state.loops[k].header, [], ids)))
+  }
+  let step = state.loops[k].header
+  state = State { loops: state.loops[0..<k], locals: s.locals, ..state }
+  if step >= 0 {
+    state = cfg.enter(state, step, ids, 0)
+    if inclusive {
+      let (next, stop) = cfg.emit(state, at, Ty.Bool, Op.Compare("eq", counter, last))
+      let advance = next.blocks.len()
+      state = cfg.finish(cfg.block(next, at, []), at, Exit.Branch(stop, cfg.edge(next, done, [], ids), cfg.plain(advance)))
+      state = State { current: advance, ..state }
+    }
+    let (next, v) = if chars { (state, following) } else {
+      let (next, one) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(1)))
+      emit(cx, next, at, Ty.Int, Op.CheckedAdd(counter, one))?
+    }
+    state = cfg.finish(next, at, Exit.Jump(cfg.edge(next, header, [v], ids)))
+  }
+  unit_value(cfg.enter(state, done, ids, 0), at)
+}
+
+fn repeat(cx: Context, s: State, at: ir.Span, c: Array[Int], label: String) -> Out {
+  let ids = cfg.carried(s)
+  let header = s.blocks.len()
+  let s = cfg.join(s, at, None, ids)
+  let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [], ids)))
+  let (s, cond) = expr(cx, cfg.enter(s, header, ids, 0), c[0])?
+  let run = s.blocks.len()
+  let done = run + 1
+  let b = site(cx, c[1])
+  let s = cfg.join(cfg.block(s, b, []), at, None, ids)
+  let s = cfg.finish(s, site(cx, c[0]), Exit.Branch(cond, cfg.plain(run), cfg.edge(s, done, [], ids)))
+  let frame = cfg.LoopFrame { at, result: None, depth: s.cleanups.len(), label, header, done, carried: ids }
+  let (next, _) = expr(cx, State { current: run, loops: s.loops.push(frame), ..s }, c[1])?
+  let end = if next.current < 0 { next } else { cfg.finish(next, b, Exit.Jump(cfg.edge(next, header, [], ids))) }
+  unit_value(cfg.enter(State { loops: end.loops[0..<s.loops.len()], ..end }, done, ids, 0), at)
+}
+
+fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
+  if let Ty.Adt(index, _) = ty {
+    if let ir.Shape.Enum(vs) = cx.p.table.items[index].shape {
+      let label = name.split(".").last().unwrap().split("@").last().unwrap()
+      for i in 0..<vs.len() {
+        if vs[i].item.name.split("::").last().unwrap().split("@").last().unwrap() == label {
+          return Some(i)
+        }
+      }
+    }
+  }
+  None
+}
+
+fn field_index(cx: Context, ty: Ty, name: String, at: ir.Span) -> Result[Int, Problem] {
+  if let Ty.Adt(index, _) = ty {
+    if let ir.Shape.Record(fs) = cx.p.table.items[index].shape {
+      for i in 0..<fs.len() {
+        if fs[i].item.name == name {
+          return Ok(i)
+        }
+      }
+    }
+  }
+  Err(hir.reject(at, "field " + name))
+}
+
+fn propagate(cx: Context, s: State, at: ir.Span, operand: Int, t: Ty, v: Int) -> Out {
+  let (ok, payload) = match inferred(cx, operand)? {
+    types.Ty.TyOption(_) => (1, None),
+    types.Ty.TyResult(_, e) => (0, Some(mono.close(cx.p, e, at)?)),
+    _ => return Err(hir.reject(at, "propagation")),
+  }
+  let cont = s.blocks.len()
+  let early = cont + 1
+  let s = cfg.join(cfg.join(s, at, Some(t), []), at, payload, [])
+  let cases = [ir.SwitchCase { variant: ok, edge: cfg.plain(cont) }, ir.SwitchCase { variant: 1 - ok, edge: cfg.plain(early) }]
+  let s = cfg.finish(s, at, Exit.Switch(v, cases, None))
+  let args = if payload.is_some() { [s.blocks[early].params[0].id] } else { [] }
+  let (next, returned) = emit(cx, State { current: early, ..s }, at, cx.result, Op.Variant(1 - ok, args))?
+  let end = leave(cx, unwind(cx, next, 0, payload.is_some())?, at, returned)?
+  Ok((State { current: cont, locals: s.locals, cleanups: s.cleanups, ..end }, s.blocks[cont].params[0].id))
+}
+
+fn method(cx: Context, s: State, receiver: types.Ty, name: String, wanted: String, at: ir.Span) -> Result[(State, Int), Problem] {
+  let owner = match receiver { types.Ty.TyNamed(n, _) => n, _ => types.show(receiver) }
+  for m in cx.p.methods {
+    if m.member != name || (wanted != "" && m.interface != wanted) { continue }
+    if m.owner != owner && !(m.owner == "" && resolve.interfaces(cx.p.g, owner).contains(m.interface)) { continue }
+    let f = cx.p.functions[m.source]
+    let args = if m.owner == "" { [receiver] } else { types.parts(receiver) }
+    if f.generics.len() != args.len() { continue }
+    let job = mono.Job { declaration: None, lifted: None, source: m.source, args }
+    for i in 0..<s.jobs.len() { if s.jobs[i] == job {
+      return Ok((s, i))
+    }
+    }
+    if s.jobs.len() >= 4096 {
+      return Err(hir.reject(at, "instance limit"))
+    }
+    return Ok((State { jobs: s.jobs.push(job), ..s }, s.jobs.len()))
+  }
+  Err(hir.reject(at, "method " + name))
+}
+
+// Both a coercion and a dynamic call reserve every slot before any
+// concrete implementation, in trait declaration order (Rust mono::table).
+fn declarations(cx: Context, s: State, tr: Int, at: ir.Span) -> Out {
+  for i in 0..<s.jobs.len() {
+    if s.jobs[i].declaration == Some((tr, 0)) {
+      return Ok((s, i))
+    }
+  }
+  let first = s.jobs.len()
+  let count = cx.p.slots[tr].len()
+  if first + count > 4096 {
+    return Err(hir.reject(at, "instance limit"))
+  }
+  let mut jobs = s.jobs
+  for slot in 0..<count {
+    jobs = jobs.push(mono.Job { declaration: Some((tr, slot)), source: -1, lifted: None, args: [] })
+  }
+  Ok((State { jobs, ..s }, first))
+}
+
+fn dispatch(cx: Context, s: State, receiver: types.Ty, name: String, vs: Array[Int], t: Ty, at: ir.Span) -> Out {
+  if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
+    let slots = cx.p.slots[tr]
+    for j in 0..<slots.len() {
+      if slots[j].name.text != name { continue }
+      let (next, first) = declarations(cx, s, tr, at)?
+      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], ir.pure()))
+    }
+    return Err(hir.reject(at, "dynamic method"))
+  }
+  let (next, index) = method(cx, s, receiver, name, "", at)?
+  let row = mono.row(cx.p, cx.p.functions[next.jobs[index].source], at)?
+  emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
+}
+
+fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
+  if let Ty.Dyn(tr, _) = ty {
+    let receiver = inferred(cx, id)?
+    let at = site(cx, id)
+    if mono.close(cx.p, receiver, at)? == ty {
+      return Ok((s, v))
+    }
+    for (name, index) in cx.p.table.traits.entries() {
+      if index != tr { continue }
+      let (start, _) = declarations(cx, s, tr, at)?
+      let mut next = start
+      let mut methods: Array[Int] = []
+      for slot in cx.p.slots[tr] {
+        let (state, i) = method(cx, next, receiver, slot.name.text, name, at)?
+        next = state
+        methods = methods.push(i)
+      }
+      return emit(cx, next, at, ty, Op.MakeDyn(v, methods))
+    }
+    return Err(hir.reject(at, "trait"))
+  }
+  Ok((s, v))
+}
+
+fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
+  let proto = p.slots[tr][slot]
+  let file = p.traits[tr].span.file
+  let at = hir.span(file, proto.name.span)
+  let item = ir.Named { name: proto.name.text, span: at }
+  if !proto.effect_row.labels.is_empty() {
+    return Err(hir.reject(at, "method effects"))
+  }
+  let mut params: Array[ir.Param] = []
+  for a in proto.params {
+    let param = ir.Named { name: a.name.text, span: hir.span(file, a.name.span) }
+    let ty = if params.is_empty() { Ty.Dyn(tr, []) } else { mono.close(p, resolve.lower(p.g, file, [], a.annotation.unwrap())?, at)? }
+    params = params.push(ir.Param { item: param, ty, is_local: a.borrowed })
+  }
+  let result = match proto.result { Some(r) => mono.close(p, resolve.lower(p.g, file, [], r)?, at)?, None => Ty.Unit }
+  let signature = ir.Signature { module_id: p.method_module, item, params, result, row: ir.pure() }
+  Ok(ir.Function { kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
+}
+
+fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
+  let at = site(cx, id)
+  let result = inferred(cx, id)?
+  let ty = mono.close(cx.p, result, at)?
+  if let Some(tag) = variant(cx, ty, n.text) {
+    return emit(cx, s, at, ty, Op.Variant(tag, vs))
+  }
+  if n.text == types.TUPLE {
+    let mut fields: Array[(Int, Int)] = []
+    for i in 0..<vs.len() { fields = fields.push((i, vs[i])) }
+    return emit(cx, s, at, ty, Op.Record(fields))
+  }
+  if let Ok(i) = lookup(cx, s, n) {
+    if let Ty.Function(_, _, row) = s.locals[i].ty {
+      return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
+    }
+  }
+  let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+  for i in 0..<cx.p.functions.len() {
+    let f = cx.p.functions[i]
+    if target == Some(resolve.key(f.decl)) {
+      let mut args: Array[types.Ty] = []
+      for child in cx.arena[id].children { args = args.push(inferred(cx, child)?) }
+      let (jobs, index) = mono.request(s.jobs, i, f, args, result, at)?
+      return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, at)?))
+    }
+  }
+  let names = ["print", "println", "eprintln"]
+  for i in 0..<names.len() {
+    if names[i] == n.text && target.is_none() {
+      return emit(cx, s, at, ty, Op.Perform(i, vs))
+    }
+  }
+  Err(hir.reject(at, "call " + n.text))
+}
+
+// Pending tests pair a pattern with the already evaluated SSA column.
+// A leaf passes bindings to one shared body block per source arm.
+struct Row { arm: Int, tests: Array[(Int, ir.Definition)], bindings: Array[(Int, ir.Definition)] }
+struct Tree { arms: Array[ast.Arm], bodies: Map[Int, Int], nodes: Int, at: ir.Span }
+type Decision = Result[(State, Tree), Problem]
+
+fn pattern(cx: Context, id: Int) -> ast.Pattern {
+  match cx.arena[id].kind { Syntax.Pat(p) => p, _ => ast.Pattern.Wild }
+}
+
+fn split_row(row: Row, value: Int) -> (Row, Int) {
+  let mut tests: Array[(Int, ir.Definition)] = []
+  let mut found = -1
+  for (id, col) in row.tests {
+    if col.id == value { found = id } else { tests = tests.push((id, col)) }
+  }
+  (Row { tests, ..row }, found)
+}
+
+fn bind_columns(cx: Context, s: State, bs: Array[(Int, ir.Definition)]) -> State {
+  let mut locals = s.locals
+  for (id, d) in bs {
+    let key = hir.key(site(cx, id))
+    locals = locals.push(Binding { key, value: d.id, ty: d.ty, mutable: false })
+  }
+  State { locals, ..s }
+}
+
+fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decision {
+  if tree.nodes >= 4096 {
+    return Err(hir.reject(tree.at, "match size"))
+  }
+  let mut tree = Tree { nodes: tree.nodes + 1, ..tree }
+  if rows.is_empty() {
+    return Ok((cfg.finish(initial, tree.at, Exit.Unreachable), tree))
+  }
+  let mut s = initial
+  let mut pending: Array[Row] = []
+  for row in rows {
+    let mut tests: Array[(Int, ir.Definition)] = []
+    let mut bindings = row.bindings
+    for (id, d) in row.tests {
+      match pattern(cx, id) {
+        ast.Pattern.Bind(_) => { bindings = bindings.push((id, d)) },
+        ast.Pattern.Wild => (),
+        _ => { tests = tests.push((id, d)) },
+      }
+    }
+    pending = pending.push(Row { bindings, tests, ..row })
+  }
+  let first = pending[0]
+  if first.tests.is_empty() {
+    let a = tree.arms[first.arm]
+    let bs = first.bindings.sort_by_key(fn(b: (Int, ir.Definition)) { cx.arena[b.0].span.start })
+    let mut args: Array[Int] = []
+    let mut ps: Array[ir.Definition] = []
+    for (id, d) in bs {
+      args = args.push(d.id)
+      ps = ps.push(ir.Definition { span: site(cx, id), ty: d.ty, id: s.next + ps.len() })
+    }
+    if !tree.bodies.contains_key(first.arm) {
+      tree = Tree { bodies: tree.bodies.insert(first.arm, s.blocks.len()), ..tree }
+      s = cfg.block(s, site(cx, a.body), ps)
+    }
+    let edge = ir.Edge { target: tree.bodies.get(first.arm).unwrap(), args }
+    if let Some(g) = a.guard {
+      let (next, cond) = expr(cx, bind_columns(cx, s, bs), g)?
+      let dest = next.blocks.len()
+      let span = site(cx, g)
+      let end = cfg.finish(cfg.block(next, span, []), span, Exit.Branch(cond, edge, cfg.plain(dest)))
+      return decision(cx, State { current: dest, locals: initial.locals, ..end }, tree, pending[1..<pending.len()])
+    }
+    let span = ir.Span { end: site(cx, a.body).end, ..site(cx, a.pattern) }
+    return Ok((cfg.finish(s, span, Exit.Jump(edge)), tree))
+  }
+  let (id, d) = first.tests[0]
+  let at = site(cx, id)
+  let head = pattern(cx, id)
+  if let ast.Pattern.Lit(l) = head {
+    let mut cond = d.id
+    if d.ty == Ty.Int {
+      let (next, v) = literal(s, at, l)?
+      let (end, eq) = cfg.emit(next, at, Ty.Bool, Op.Compare("eq", d.id, v))
+      s = end
+      cond = eq
+    } else if d.ty != Ty.Bool {
+      return Err(hir.reject(at, "literal pattern"))
+    }
+    let mut yes: Array[Row] = []
+    let mut no: Array[Row] = []
+    for row in pending {
+      let (rest, test) = split_row(row, d.id)
+      if test < 0 { yes = yes.push(rest);
+        no = no.push(rest)
+      }
+      else if d.ty == Ty.Bool {
+        if pattern(cx, test) == ast.Pattern.Lit(lexer.Literal.Bool(true)) { yes = yes.push(rest) } else { no = no.push(rest) }
+      } else if pattern(cx, test) == head { yes = yes.push(rest) } else { no = no.push(row) }
+    }
+    let dest = s.blocks.len()
+    s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(cond, cfg.plain(dest), cfg.plain(dest + 1)))
+    let (end, updated) = decision(cx, State { current: dest, ..s }, tree, yes)?
+    return decision(cx, State { current: dest + 1, ..end }, updated, no)
+  }
+  let (index, args) = match d.ty { Ty.Adt(i, ts) => (i, ts), _ => return Err(hir.reject(at, "pattern")) }
+  match cx.p.table.items[index].shape {
+    ir.Shape.Record(fields) => {
+      let mut parts: Map[Int, ir.Definition] = Map.new()
+      let mut rows: Array[Row] = []
+      for row in pending {
+        let (rest, test) = split_row(row, d.id)
+        let mut tests: Array[(Int, ir.Definition)] = []
+        if test >= 0 {
+          let children = cx.arena[test].children
+          for j in 0..<children.len() {
+            let child = children[j]
+            if pattern(cx, child) == ast.Pattern.Wild { continue }
+            let f = match pattern(cx, test) {
+              ast.Pattern.Tuple => j,
+              ast.Pattern.Record(_, _, keys) => field_index(cx, d.ty, keys[j], at)?,
+              _ => return Err(hir.reject(at, "record pattern")),
+            }
+            if !parts.contains_key(f) {
+              let span = site(cx, child)
+              let ty = verify.subst(fields[f].ty, args)
+              let (next, v) = cfg.emit(s, span, ty, Op.Field(d.id, f))
+              s = next
+              parts = parts.insert(f, ir.Definition { id: v, ty, span })
+            }
+            tests = tests.push((child, parts.get(f).unwrap()))
+          }
+        }
+        rows = rows.push(Row { tests: tests.concat(rest.tests), ..rest })
+      }
+      decision(cx, s, tree, rows)
+    },
+    ir.Shape.Enum(vs) => {
+      let mut targets: Array[(Int, Array[Row])] = []
+      let mut cases: Array[ir.SwitchCase] = []
+      let mut fallback: Option[ir.Edge] = None
+      for tag in 0..<vs.len() + 1 {
+        if tag == vs.len() && cases.len() == vs.len() { break }
+        let mut rows: Array[Row] = []
+        let mut ps: Array[ir.Definition] = []
+        let mut used = false
+        for row in pending {
+          let (rest, test) = split_row(row, d.id)
+          if test < 0 { rows = rows.push(rest);
+            continue
+          }
+          let name = match pattern(cx, test) {
+            ast.Pattern.Variant(n) => n.text,
+            ast.Pattern.Constant(n) => n.text,
+            _ => return Err(hir.reject(at, "variant pattern")),
+          }
+          if variant(cx, d.ty, name) != Some(tag) { continue }
+          let children = cx.arena[test].children
+          let mut tests: Array[(Int, ir.Definition)] = []
+          for i in 0..<children.len() {
+            if !used {
+              let ty = verify.subst(vs[tag].fields[i].ty, args)
+              ps = ps.push(ir.Definition { id: s.next + i, ty, span: site(cx, children[i]) })
+            }
+            tests = tests.push((children[i], ps[i]))
+          }
+          used = true
+          rows = rows.push(Row { tests: tests.concat(rest.tests), ..rest })
+        }
+        let edge = cfg.plain(s.blocks.len())
+        if tag == vs.len() { fallback = Some(edge) }
+        else if used { cases = cases.push(ir.SwitchCase { variant: tag, edge }) }
+        else { continue }
+        targets = targets.push((s.blocks.len(), rows))
+        s = cfg.block(s, at, ps)
+      }
+      s = cfg.finish(s, at, Exit.Switch(d.id, cases, fallback))
+      for (dest, rows) in targets {
+        let (next, updated) = decision(cx, State { current: dest, ..s }, tree, rows)?
+        s = next
+        tree = updated
+      }
+      Ok((s, tree))
+    },
+  }
+}
+
+fn arm_span(cx: Context, a: ast.Arm) -> ir.Span {
+  ir.Span { end: site(cx, a.body).end, ..site(cx, a.pattern) }
+}
+
+// String literals use sequential value equality. Nonliteral arms use the
+// usual match binding block, with a wildcard fallback for a failed guard.
+fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arms: Array[ast.Arm], i: Int) -> Out {
+  let a = arms[i]
+  let at = arm_span(cx, a)
+  let pat = site(cx, a.pattern)
+  let body_at = site(cx, a.body)
+  let more = i + 1 < arms.len()
+  let other = if more { arm_span(cx, arms[i + 1]) } else { at }
+  let ids = cfg.carried(initial)
+  let mut s = initial
+  let mut fallback = -1
+  match pattern(cx, a.pattern) {
+    ast.Pattern.Lit(lexer.Literal.Text(text)) => {
+      let (next, literal) = cfg.emit(s, pat, Ty.String, Op.Text(text))
+      let (next, eq) = emit(cx, next, pat, Ty.Bool, Op.Intrinsic("value.eq", [col.id, literal]))?
+      let (next, cond) = match a.guard {
+        Some(g) => short_circuit(cx, next, at, eq, g, "&&")?,
+        None => (next, eq),
+      }
+      if !more {
+        return Err(hir.reject(at, "nonexhaustive string match"))
+      }
+      let yes = next.blocks.len()
+      fallback = yes + 1
+      let blocks = cfg.block(cfg.block(next, body_at, []), other, [])
+      s = State { current: yes, ..cfg.finish(blocks, at, Exit.Branch(cond, cfg.plain(yes), cfg.plain(fallback))) }
+    },
+    ast.Pattern.Wild | ast.Pattern.Bind(_) => {
+      let bind = pattern(cx, a.pattern) != ast.Pattern.Wild
+      let yes = s.blocks.len()
+      let ps = if bind { [ir.Definition { span: pat, ty: Ty.String, id: s.next }] } else { [] }
+      let edge = ir.Edge { target: yes, args: if bind { [col.id] } else { [] } }
+      s = cfg.block(s, body_at, ps)
+      if let Some(g) = a.guard {
+        if !more {
+          return Err(hir.reject(at, "nonexhaustive string match"))
+        }
+        let scope = if bind { bind_columns(cx, s, [(a.pattern, col)]) } else { s }
+        let (next, cond) = expr(cx, scope, g)?
+        let no = next.blocks.len()
+        fallback = no + 1
+        let span = site(cx, g)
+        let end = cfg.finish(cfg.block(next, span, []), span, Exit.Branch(cond, edge, cfg.plain(no)))
+        s = cfg.finish(cfg.block(State { current: no, locals: initial.locals, ..end }, other, []), at, Exit.Jump(cfg.plain(fallback)))
+      } else { s = cfg.finish(s, at, Exit.Jump(edge)) }
+      s = State { current: yes, ..s }
+      if bind { s = bind_columns(cx, s, [(a.pattern, ps[0])]) }
+    },
+    _ => return Err(hir.reject(pat, "string pattern")),
+  }
+  let (next, v) = expr(cx, s, a.body)?
+  s = State { locals: next.locals[0..<initial.locals.len()], ..next }
+  let mut dest = -1
+  if s.current >= 0 {
+    dest = s.blocks.len()
+    s = cfg.finish(cfg.join(s, at, Some(result), ids), body_at, Exit.Jump(cfg.edge(s, dest, [v], ids)))
+  }
+  if fallback >= 0 {
+    let (end, value) = string_match(cx, State { current: fallback, locals: initial.locals, ..s }, col, result, arms, i + 1)?
+    s = end
+    if s.current >= 0 {
+      if dest < 0 {
+        dest = s.blocks.len()
+        s = cfg.join(s, at, Some(result), ids)
+      }
+      s = cfg.finish(s, other, Exit.Jump(cfg.edge(s, dest, [value], ids)))
+    }
+  }
+  if dest < 0 {
+    return Ok((s, -1))
+  }
+  Ok((cfg.enter(s, dest, ids, 1), s.blocks[dest].params[0].id))
+}
+
+fn choose(cx: Context, initial: State, id: Int, source: Int, arms: Array[ast.Arm]) -> Out {
+  let at = site(cx, id)
+  let (start, v) = expr(cx, initial, source)?
+  let ty = mono.close(cx.p, inferred(cx, source)?, at)?
+  let col = ir.Definition { id: v, ty, span: site(cx, source) }
+  if ty == Ty.String && arms.iter().any(fn(a: ast.Arm) { match pattern(cx, a.pattern) { ast.Pattern.Lit(lexer.Literal.Text(_)) => true, _ => false } }) {
+    let (s, value) = if start.locals.iter().any(fn(l: Binding) { l.value == v }) {
+      let dest = start.blocks.len()
+      let end = cfg.finish(cfg.join(start, col.span, Some(ty), []), col.span, Exit.Jump(cfg.edge(start, dest, [v], [])))
+      (State { current: dest, ..end }, end.blocks[dest].params[0].id)
+    } else { (start, v) }
+    return string_match(cx, s, ir.Definition { id: value, ..col }, mono.close(cx.p, inferred(cx, id)?, at)?, arms, 0)
+  }
+  let mut rows: Array[Row] = []
+  for i in 0..<arms.len() { rows = rows.push(Row { arm: i, tests: [(arms[i].pattern, col)], bindings: [] }) }
+  let (end, tree) = decision(cx, start, Tree { arms, bodies: Map.new(), nodes: 0, at }, rows)?
+  let ids = cfg.carried(start)
+  let mut s = end
+  let mut dest = -1
+  for i in 0..<arms.len() {
+    if let Some(block) = tree.bodies.get(i) {
+      let mut locals = start.locals
+      for d in s.blocks[block].params { locals = locals.push(Binding { key: hir.key(d.span), value: d.id, mutable: false, ty: d.ty }) }
+      let (next, value) = expr(cx, State { current: block, locals, ..s }, arms[i].body)?
+      s = State { locals: next.locals[0..<start.locals.len()], ..next }
+      if s.current >= 0 {
+        if dest < 0 {
+          dest = s.blocks.len()
+          s = cfg.join(s, at, Some(mono.close(cx.p, inferred(cx, id)?, at)?), ids)
+        }
+        s = cfg.finish(s, site(cx, arms[i].body), Exit.Jump(cfg.edge(s, dest, [value], ids)))
+      }
+    }
+  }
+  if dest < 0 {
+    return Ok((s, -1))
+  }
+  Ok((cfg.enter(s, dest, ids, 1), s.blocks[dest].params[0].id))
+}
+
+// Capture at the first resolved read, including reads in nested lambdas.
+// Resolution keys distinguish shadowed variables with identical spelling.
+fn free(cx: Context, s: State, id: Int, seen: Array[Int]) -> Array[Int] {
+  let e = cx.arena[id]
+  let mut out = seen
+  let name = match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) => Some(n),
+    Syntax.Expr(ExprKind.Call(n)) => Some(n),
+    _ => None,
+  }
+  if let Some(n) = name {
+    if let Ok(i) = lookup(cx, s, n) {
+      if !out.contains(i) { out = out.push(i) }
+    }
+  }
+  for child in e.children { out = free(cx, s, child, out) }
+  out
+}
+
+fn lift(cx: Context, s: State, id: Int, target: Int) -> Out {
+  let at = site(cx, id)
+  let t = mono.close(cx.p, inferred(cx, id)?, at)?
+  let mut captures: Array[(String, Ty, ir.Span)] = []
+  let mut values: Array[Int] = []
+  let mut index = s.jobs.len()
+  if target < 0 {
+    for i in free(cx, s, id, []) {
+      let l = s.locals[i]
+      let span = match cx.p.spans.get(l.key) { Some(span) => span, None => return Err(hir.reject(at, "capture")) }
+      captures = captures.push((l.key, l.ty, span))
+      values = values.push(l.value)
+    }
+  } else {
+    for i in 0..<s.jobs.len() {
+      if let Some(info) = s.jobs[i].lifted { if info.target == target { index = i;
+        break
+      }
+      }
+    }
+  }
+  let mut jobs = s.jobs
+  if index == jobs.len() {
+    if index >= 4096 {
+      return Err(hir.reject(at, "instance limit"))
+    }
+    let info = mono.Lift { id, target, captures }
+    jobs = jobs.push(mono.Job { declaration: None, source: cx.source, args: cx.args, lifted: Some(info) })
+  }
+  let (next, env) = emit(cx, State { jobs, ..s }, at, Ty.Environment(index), Op.Environment(index, values))?
+  emit(cx, next, at, t, Op.Closure(index, env))
+}
+
+fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Result[(ir.Function, Array[mono.Job]), Problem] {
+  let at = site(cx, info.id)
+  let e = cx.arena[info.id]
+  let (inputs, result, row) = match mono.close(cx.p, inferred(cx, info.id)?, at)? {
+    Ty.Function(ps, r, eff) => (ps, r, eff),
+    _ => return Err(hir.reject(at, "lambda")),
+  }
+  let lambda = info.target < 0
+  let names = match e.kind { Syntax.Expr(ExprKind.Closure(ns, _, _, _, _, _)) => ns, _ => [] }
+  let body_id = if lambda { e.children[e.children.len() - 1] } else { info.id }
+  let extent = site(cx, body_id)
+  let mut params = [ir.Param { item: ir.Named { name: "$env", span: at }, ty: Ty.Environment(index), is_local: false }]
+  let mut defs = [ir.Definition { id: 0, ty: Ty.Environment(index), span: at }]
+  let mut locals: Array[Binding] = []
+  let mut args: Array[Int] = []
+  for i in 0..<inputs.len() {
+    let span = if lambda { hir.span(cx.file, names[i].span) } else { at }
+    let name = if lambda { names[i].text } else { "$arg" + (i + 1).to_string() }
+    let ty = inputs[i]
+    params = params.push(ir.Param { item: ir.Named { name, span }, ty, is_local: false })
+    defs = defs.push(ir.Definition { id: i + 1, ty, span })
+    locals = locals.push(Binding { key: hir.key(span), ty, mutable: false, value: i + 1 })
+    args = args.push(i + 1)
+  }
+  let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
+  let mut s = cfg.block(start, extent, defs)
+  let mut captures: Array[Ty] = []
+  for (key, ty, span) in info.captures {
+    let (next, value) = cfg.emit(s, span, ty, Op.Capture(0, captures.len()))
+    s = State { locals: next.locals.push(Binding { key, ty, mutable: false, value }), ..next }
+    captures = captures.push(ty)
+  }
+  let child = Context { result, posts: [], ..cx }
+  let (next, v) = if lambda { expr(child, s, body_id)? } else { emit(child, s, at, result, Op.Call(ir.Callee.Direct(info.target), args, row))? }
+  let end = leave(child, next, extent, v)?
+  let name = if lambda { "<closure>" } else { "<function item>" }
+  let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name, span: at }, params, result, row }
+  let kind = if lambda { ir.FunctionKind.Lambda } else { ir.FunctionKind.FunctionItem }
+  Ok((ir.Function { kind, captures, signature, blocks: end.blocks, declaration: None, instance: None }, end.jobs))
+}
+
+// The generated constructor shares its declaration span with several
+// synthetic expressions. Recover their types from the result signature.
+fn validate(cx: Context, s: State, at: ir.Span, ty: Ty, fields: Array[(Int, Int)], index: Int, name: String) -> Out {
+  let mut args: Array[Int] = []
+  for i in 0..<fields.len() {
+    for (field, v) in fields { if field == i { args = args.push(v) } }
+  }
+  let result = Ty.Adt(cx.p.table.ids.get("Result").unwrap(), [ty, Ty.String])
+  let (s, value) = emit(cx, s, at, result, Op.Call(ir.Callee.Direct(index), args, ir.pure()))?
+  let ok = s.blocks.len()
+  let bad = ok + 1
+  let yes = bad + 1
+  let no = yes + 1
+  let dest = no + 1
+  let s = cfg.join(cfg.join(s, at, Some(ty), []), at, Some(Ty.String), [])
+  let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(ok) }, ir.SwitchCase { variant: 1, edge: cfg.plain(bad) }]
+  let s = cfg.finish(s, at, Exit.Switch(value, cases, None))
+  let s = cfg.block(cfg.join(s, at, Some(ty), []), at, [])
+  let s = cfg.finish(State { current: ok, ..s }, at, Exit.Jump(cfg.edge(s, yes, [s.blocks[ok].params[0].id], [])))
+  let s = cfg.finish(State { current: bad, ..s }, at, Exit.Jump(cfg.plain(no)))
+  let ids = cfg.carried(s)
+  let s = cfg.join(s, at, Some(ty), ids)
+  let s = cfg.finish(State { current: yes, ..s }, at, Exit.Jump(cfg.edge(s, dest, [s.blocks[yes].params[0].id], ids)))
+  let s = cfg.finish(protect(cx, State { current: no, ..s }, at)?, at, Exit.Trap("SHK-R004", name + " invariant failed"))
+  Ok((cfg.enter(s, dest, ids, 1), s.blocks[dest].params[0].id))
+}
+
+// Recover the checked field type in source evaluation order, including
+// type parameters instantiated by tuple and enum constructors.
+fn aggregate_fields(cx: Context, k: ExprKind, t: Ty, at: ir.Span) -> Result[Array[Ty], Problem] {
+  let mut expected: Array[Ty] = []
+  if let Ty.Adt(index, args) = t {
+    match (k, cx.p.table.items[index].shape) {
+      (ExprKind.Record(ast.RecordKind.Struct, _, _, names), ir.Shape.Record(fields)) => {
+        for name in names {
+          let i = field_index(cx, t, name, at)?
+          expected = expected.push(verify.subst(fields[i].ty, args))
+        }
+      },
+      (ExprKind.Tuple, _) => return Ok(args),
+      (ExprKind.Call(n), ir.Shape.Record(_)) if n.text == types.TUPLE => return Ok(args),
+      (ExprKind.Call(n), ir.Shape.Enum(vs)) => {
+        if let Some(tag) = variant(cx, t, n.text) {
+          for field in vs[tag].fields { expected = expected.push(verify.subst(field.ty, args)) }
+        }
+      },
+      _ => (),
+    }
+  }
+  Ok(expected)
+}
+
+fn expr(cx: Context, initial: State, id: Int) -> Out {
+  let e = cx.arena[id]
+  let c = e.children
+  let at = site(cx, id)
+  let k = match e.kind { Syntax.Expr(k) => k, _ => return Err(hir.reject(at, "expression")) }
+  match k {
+    ExprKind.Block => return body(cx, initial, at, c),
+    ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
+    ExprKind.Unit => return unit_value(initial, at),
+    ExprKind.Lit(l) => return literal(initial, at, l),
+    ExprKind.Closure(_, _, _, _, false, _) => return lift(cx, initial, id, -1),
+    ExprKind.Var(n) => {
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      for i in 0..<initial.jobs.len() {
+        let job = initial.jobs[i]
+        if job.declaration.is_none() && job.lifted.is_none() && job.args.is_empty() && target == Some(resolve.key(cx.p.functions[job.source].decl)) {
+          return lift(cx, initial, id, i)
+        }
+      }
+      if let Some(t) = cx.p.types.get(hir.key(at)) {
+        let ty = mono.close(cx.p, types.substitute(t, cx.names, cx.args), at)?
+        if let Some(tag) = variant(cx, ty, n.text) {
+          return emit(cx, initial, at, ty, Op.Variant(tag, []))
+        }
+      }
+      return Ok((initial, initial.locals[lookup(cx, initial, n)?].value))
+    },
+    ExprKind.Handle(_) if c.len() == 3 => {
+      let n = match cx.arena[c[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "handler")) }
+      let index = match cx.p.table.operations.get(n.text) { Some(i) => i, None => return Err(hir.reject(at, "operation")) }
+      let (s, a) = expr(cx, initial, c[1])?
+      let (s, b) = expr(cx, s, c[2])?
+      return emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Handle(index, a, b))
+    },
+    ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
+    ExprKind.If => return branch(cx, initial, id, c, ""),
+    ExprKind.Binary(op) if op == "&&" || op == "||" => return branch(cx, initial, id, c, op),
+    ExprKind.For(spec) if c.len() == 3 => return iterate(cx, initial, at, c, spec.label),
+    ExprKind.Loop(spec) if c.len() == 2 => return forever(cx, initial, id, c[1], spec.label),
+    ExprKind.While(spec) if c.len() == 2 => return repeat(cx, initial, at, c, spec.label),
+    ExprKind.Return => {
+      let (s, v) = if c.is_empty() { unit_value(initial, at)? } else { expr(cx, initial, c[0])? }
+      return Ok((leave(cx, s, at, v)?, -1))
+    },
+    ExprKind.Break => return transfer(cx, initial, at, "", true, c),
+    ExprKind.Continue => return transfer(cx, initial, at, "", false, c),
+    ExprKind.LabeledExit(op, label) => return transfer(cx, initial, at, label, op == "break", c),
+    _ => (),
+  }
+  let mut s = initial
+  let mut vs: Array[Int] = []
+  let mut expected: Array[types.Ty] = []
+  if let ExprKind.Call(n) = k {
+    let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+    for f in cx.p.functions { if target == Some(resolve.key(f.decl)) { expected = f.params;
+      break
+    }
+    }
+  }
+  let t = mono.close(cx.p, inferred(cx, id)?, at)?
+  let fields = if expected.is_empty() { aggregate_fields(cx, k, t, at)? } else { [] }
+  let validating = match k {
+    ExprKind.Record(ast.RecordKind.Struct, _, n, _) => cx.p.functions.iter().any(fn(f: resolve.FnSig) { f.function.signature.name.text == n.text + "@try_from" }),
+    _ => false,
+  }
+  for child in c {
+    let (next, v) = expr(cx, s, child)?
+    if next.current < 0 {
+      return Ok((next, -1))
+    }
+    let (next, v) = if validating && next.locals.iter().any(fn(l: Binding) { l.value == v }) {
+      let dest = next.blocks.len()
+      let span = site(cx, child)
+      let t = mono.close(cx.p, inferred(cx, child)?, span)?
+      let next = cfg.finish(cfg.join(next, span, Some(t), []), span, Exit.Jump(cfg.edge(next, dest, [v], [])))
+      (State { current: dest, ..next }, next.blocks[dest].params[0].id)
+    } else { (next, v) }
+    let target = if vs.len() < expected.len() {
+      match expected[vs.len()] { types.Ty.TyDyn(_) => mono.close(cx.p, expected[vs.len()], at)?, _ => Ty.Unit }
+    } else if vs.len() < fields.len() { fields[vs.len()] } else {
+      match (k, t) { (ExprKind.Array, Ty.Array(item)) => item, _ => Ty.Unit }
+    }
+    let (state, value) = coerce(cx, next, child, v, target)?
+    s = state
+    vs = vs.push(value)
+  }
+  let op = match k {
+    ExprKind.Binary(op) => {
+      let receiver = inferred(cx, c[0])?
+      if let types.Ty.TyNamed(_, _) = receiver {
+        let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "" }
+        if member != "" {
+          return dispatch(cx, s, receiver, member, vs, t, at)
+        }
+      }
+      let operand = mono.close(cx.p, receiver, at)?
+      if operand != Ty.Int && operand != Ty.Char && operand != Ty.F64 {
+        if (op == "==" || op == "!=") && operand != Ty.Unit && operand != Ty.Bool {
+          let (state, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", vs))?
+          if op == "==" {
+            return Ok((state, eq))
+          }
+          return emit(cx, state, at, Ty.Bool, Op.Not(eq))
+        }
+        if ["<", ">", "<=", ">="].contains(op) {
+          let (state, order) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))?
+          let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
+          return binary(cx, next, at, t, op, order, zero)
+        }
+      }
+      return binary(cx, s, at, t, op, vs[0], vs[1])
+    },
+    ExprKind.Unary("!") => Op.Not(vs[0]),
+    ExprKind.Unary("-") if t == Ty.F64 => Op.Intrinsic("f64.neg", vs),
+    ExprKind.Unary("-") => Op.CheckedNeg(vs[0]),
+    ExprKind.Perform(n) if cx.p.table.operations.contains_key(n.text) => Op.Perform(cx.p.table.operations.get(n.text).unwrap(), vs),
+    ExprKind.Call(n) => return invoke(cx, s, id, n, vs),
+    ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
+      Ty.Function(_, _, row) => Op.Call(ir.Callee.Closure(vs[0]), vs[1..<vs.len()], row),
+      _ => return Err(hir.reject(at, "application")),
+    },
+    ExprKind.Array => Op.Array(vs),
+    ExprKind.Try => return propagate(cx, s, at, c[0], t, vs[0]),
+    ExprKind.Tuple => {
+      let mut fields: Array[(Int, Int)] = []
+      for i in 0..<vs.len() { fields = fields.push((i, vs[i])) }
+      Op.Record(fields)
+    },
+    ExprKind.Record(ast.RecordKind.Validated, _, _, names) => {
+      let ty = match cx.result { Ty.Adt(_, args) if !args.is_empty() => args[0], _ => return Err(hir.reject(at, "constructor")) }
+      let mut fields: Array[(Int, Int)] = []
+      for i in 0..<vs.len() { fields = fields.push((field_index(cx, ty, names[i], at)?, vs[i])) }
+      return emit(cx, s, at, ty, Op.Record(fields))
+    },
+    ExprKind.Record(ast.RecordKind.Struct, _, _, names) if names.len() == vs.len() => {
+      let mut fields: Array[(Int, Int)] = []
+      for i in 0..<vs.len() { fields = fields.push((field_index(cx, t, names[i], at)?, vs[i])) }
+      if let Ty.Adt(index, _) = t {
+        let name = cx.p.table.items[index].item.name
+        for i in 0..<s.jobs.len() {
+          let job = s.jobs[i]
+          if job.source >= 0 && job.lifted.is_none() && cx.p.functions[job.source].decl.file == cx.p.table.items[index].item.span.file && cx.p.functions[job.source].function.signature.name.text == name.split("::").last().unwrap() + "@try_from" {
+            return validate(cx, s, at, t, fields, i, name)
+          }
+        }
+      }
+      Op.Record(fields)
+    },
+    ExprKind.Field(n) => Op.Field(vs[0], field_index(cx, mono.close(cx.p, inferred(cx, c[0])?, at)?, n.text, at)?),
+    ExprKind.Index => return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1])),
+    ExprKind.Method(n) => match n.text {
+      _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
+      "as_slice" | "as_view" => {
+        let (next, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+        let (end, length) = cfg.emit(next, at, Ty.Int, Op.Length(vs[0]))
+        return emit(cx, end, at, t, Op.View(vs[0], zero, length))
+      },
+      "len" => Op.Length(vs[0]),
+      "byte_len" => Op.ByteLength(vs[0]),
+      "push" if vs.len() == 2 => Op.Push(vs[0], vs[1]),
+      "view" if vs.len() == 3 => Op.View(vs[0], vs[1], vs[2]),
+      "to_array" => Op.Own(vs[0]),
+      "to_upper" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
+      "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
+      "to_f64" if inferred(cx, c[0])? == types.Ty.TyInt => Op.Intrinsic("int.to_f64", vs),
+      _ if inferred(cx, c[0])? == types.Ty.TyChar && ir.intrinsic("char." + n.text).is_some() => Op.Intrinsic("char." + n.text, vs),
+      _ if inferred(cx, c[0])? == types.Ty.TyF64 && ir.intrinsic("f64." + n.text).is_some() => Op.Intrinsic("f64." + n.text, vs),
+      "to_string" if inferred(cx, c[0])? == types.Ty.TyStrView => Op.Own(vs[0]),
+      "to_string" => Op.Intrinsic("value.text", vs),
+      _ => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
+    },
+    _ => return Err(hir.reject(at, "expression")),
+  }
+  emit(cx, s, at, t, op)
+}
+
+fn forever(cx: Context, initial: State, id: Int, body_id: Int, label: String) -> Out {
+  let at = site(cx, id)
+  let ids = cfg.carried(initial)
+  let header = initial.blocks.len()
+  let result = match inferred(cx, id)? {
+    types.Ty.TyUnit | types.Ty.TyNever => None,
+    t => Some(mono.close(cx.p, t, at)?),
+  }
+  let s = cfg.join(initial, at, None, ids)
+  let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [], ids)))
+  let frame = cfg.LoopFrame { at, result, depth: s.cleanups.len(), label, header, done: -1, carried: ids }
+  let start = cfg.enter(State { loops: s.loops.push(frame), ..s }, header, ids, 0)
+  let (next, _) = expr(cx, start, body_id)?
+  let extent = site(cx, body_id)
+  let end = if next.current < 0 { next } else { cfg.finish(protect(cx, next, extent)?, extent, Exit.Jump(cfg.edge(next, header, [], ids))) }
+  let done = end.loops[s.loops.len()].done
+  let state = State { loops: end.loops[0..<s.loops.len()], locals: start.locals, ..end }
+  if done < 0 {
+    return Ok((state, -1))
+  }
+  if result.is_some() {
+    return Ok((cfg.enter(state, done, ids, 1), state.blocks[done].params[0].id))
+  }
+  unit_value(cfg.enter(state, done, ids, 0), at)
+}
+
+fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool, c: Array[Int]) -> Out {
+  for i in 0..<initial.loops.len() {
+    let k = initial.loops.len() - 1 - i
+    let frame = initial.loops[k]
+    if label != "" && label != frame.label { continue }
+    let mut s = initial
+    let mut args: Array[Int] = []
+    if stop {
+      let (next, value) = if c.is_empty() { unit_value(s, at)? } else { expr(cx, s, c[0])? }
+      s = next
+      if frame.result.is_some() { args = [value] }
+    }
+    s = unwind(cx, s, frame.depth, false)?
+    if stop && frame.done < 0 {
+      let mut loops = s.loops
+      loops[k] = cfg.LoopFrame { done: s.blocks.len(), ..frame }
+      s = cfg.join(State { loops, ..s }, frame.at, frame.result, frame.carried)
+    }
+    if !stop { s = latch(s, k) }
+    let dest = if stop { s.loops[k].done } else { s.loops[k].header }
+    return Ok((cfg.finish(s, at, Exit.Jump(cfg.edge(s, dest, args, frame.carried))), -1))
+  }
+  Err(hir.reject(at, "loop exit"))
+}
+
+fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Function, Array[mono.Job]), Problem] {
+  let job = jobs[index]
+  if let Some((tr, slot)) = job.declaration {
+    return Ok((declaration(p, tr, slot)?, jobs))
+  }
+  let f = p.functions[job.source]
+  let file = f.decl.file
+  let src = f.function
+  let at = hir.span(file, src.signature.name.span)
+  if src.extern_c || src.test || src.is_lemma {
+    return Err(hir.reject(at, "function modifier"))
+  }
+  let result = mono.close(p, types.substitute(f.result, f.generics, job.args), at)?
+  let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
+  let cx = Context { source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names: f.generics, args: job.args }
+  if let Some(info) = job.lifted {
+    return lifted(cx, jobs, index, info)
+  }
+  let mut params: Array[ir.Param] = []
+  let mut defs: Array[ir.Definition] = []
+  let mut locals: Array[Binding] = []
+  for i in 0..<f.params.len() {
+    let a = src.signature.params[i]
+    let span = hir.span(file, a.name.span)
+    let item = ir.Named { name: a.name.text, span }
+    let ty = mono.close(cx.p, types.substitute(f.params[i], cx.names, cx.args), span)?
+    params = params.push(ir.Param { item, ty, is_local: a.borrowed })
+    defs = defs.push(ir.Definition { id: i, ty, span })
+    locals = locals.push(Binding { key: hir.key(span), ty, mutable: a.mutable, value: i })
+  }
+  let module_id = if job.source >= p.roots { p.method_module } else { p.ids.get(file).unwrap() }
+  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if p.arenas.len() == 1 { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
+  let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, at)? }
+  let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
+  let extent = site(cx, src.body)
+  let mut entry = cfg.block(start, extent, defs)
+  for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
+  let (s, value) = expr(cx, entry, src.body)?
+  let mut end = leave(cx, s, extent, value)?
+  if end.ret >= 0 {
+    let b = end.blocks[end.ret]
+    let v = b.params[0].id
+    let binding = Binding { key: "$result", ty: result, mutable: false, value: v }
+    end = State { current: end.ret, locals: locals.push(binding), ..end }
+    for id in posts { end = contract(cx, end, id, "postcondition failed")? }
+    end = cfg.finish(end, b.span, Exit.Return(v))
+  }
+  let mut args: Array[Ty] = []
+  for a in job.args { args = args.push(mono.close(cx.p, a, at)?) }
+  let instance = if args.is_empty() { None } else { Some(ir.Instance { source: job.source, types: args }) }
+  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs))
+}
+
+pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
+  for m in p.g.modules {
+    if !m.program.bitfields.is_empty() {
+      return Err(hir.reject(ir.synthetic(), "binary layout"))
+    }
+  }
+  let mut jobs: Array[mono.Job] = []
+  for i in 0..<p.roots {
+    if p.functions[i].generics.is_empty() && !hir.is_ghost(p.functions[i].function) { jobs = jobs.push(mono.Job { declaration: None, lifted: None, source: i, args: [] }) }
+  }
+  if jobs.len() > 4096 {
+    return Err(hir.reject(ir.synthetic(), "instance limit"))
+  }
+  let mut functions: Array[ir.Function] = []
+  let mut operations: Array[ir.Operation] = []
+  if !p.table.operations.is_empty() || p.functions.iter().any(fn(f: resolve.FnSig) { f.row.labels.contains("Console") }) {
+    for name in ["Console.print", "Console.println", "Console.eprintln"] {
+      operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
+    }
+  }
+  for home in 0..<p.g.modules.len() {
+    let m = p.g.modules[home]
+    for op in m.program.operations {
+      let at = hir.span(m.file, op.name.span)
+      let mut ps: Array[Ty] = []
+      for a in op.params { ps = ps.push(mono.close(p, resolve.lower(p.g, home, [], a.annotation.unwrap())?, at)?) }
+      let result = match op.result { Some(t) => mono.close(p, resolve.lower(p.g, home, [], t)?, at)?, None => Ty.Unit }
+      operations = operations.push(ir.Operation { item: ir.Named { name: op.name.text, span: at }, signature: Some((ps, result)) })
+    }
+  }
+  while functions.len() < jobs.len() {
+    let (f, next) = function(p, jobs, functions.len())?
+    functions = functions.push(f)
+    jobs = next
+  }
+  let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, adts: p.table.items }
+  if !verify.verify(program).is_empty() {
+    return Err(hir.reject(ir.synthetic(), "verification"))
+  }
+  Ok(program)
+}
+
+pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  core(hir.package(check.check_package(sources)?)?)
+}
+
+pub fn describe(sources: Array[(String, String)]) -> String {
+  match package(sources) {
+    Ok(p) => dump.core(p),
+    Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), lexer.escape(d.message)),
+  }
+}

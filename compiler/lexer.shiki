@@ -1005,3 +1005,14 @@ pub fn describe(text: String) -> Array[String] {
   assert decode(words.source, words.tokens[4], false).unwrap() == Literal.Bool(false)
   assert is_reserved("fn") && !is_reserved("local") && !is_reserved("comptime")
 }
+
+pub fn fixed_bound(name: String, member: String) -> Option[Literal] {
+  if member == "MIN" || member == "MAX" {
+    for width in widths() {
+      if width.name == name {
+        return Some(Literal.Fixed(name, if member == "MIN" { width.min } else { width.max }))
+      }
+    }
+  }
+  None
+}

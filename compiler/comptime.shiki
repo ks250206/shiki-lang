@@ -1,0 +1,3042 @@
+module comptime
+
+// The compile-time stage of `shiki_syntax::parse_file` (ADR 0293): macro
+// expansion, `const` evaluation and the syntax-level folding of `comptime`
+// blocks, applied to the `ast.Program` of `parser.parse_syntax`.
+//
+// Like the Rust stage this one runs no host code. A `comptime` block that
+// the closed evaluator rejects with SHK-C001 (a call of a pure function, a
+// rich value) stays a block and is recorded in `Evaluated.deferred`: the
+// second walk checks and evaluates these sites (#450). evaluate_all runs
+// both passes, while evaluate exposes the syntax boundary for comparison.
+
+import lexer
+import lexer.{Diagnostic, Literal}
+import ast
+import parser
+import ast.{Span, Name, Expr, ExprKind, Syntax, Statement, Pattern, Program, Function, Prototype, TypeExpr, TypeKind}
+
+const MAX_NODES: Int = 4096
+const MAX_DEPTH: Int = 64
+const MAX_GENERATED: Int = 65536
+const MAX_ARRAY: Int = 1024
+const MAX_BYTES: Int = 65536
+const MAX_STEPS: Int = 16384
+const MAX_WORK: Int = 4194304
+const MAX_STRING: Int = 1048576
+const MAX_TEXT: Int = 16777216
+const MAX_ELEMENTS: Int = 65536
+const MAX_USE_ELEMENTS: Int = 524288
+const MAX_USE_TEXT: Int = 67108864
+const MAX_CHAIN: Int = 64
+const SYNTAX_HEIGHT_LIMIT: Int = 12000
+const SYNTHETIC: Int = 2147483648
+
+// A constant value (`shiki_syntax::Constant`). Each array element keeps
+// the span of the expression that produced it.
+pub enum Constant { Single(Literal), Many(Array[(Span, Constant)]) }
+
+// `shiki_syntax::MacroExpansion`, with the definition's name.
+pub struct Expansion { pub call: Span, pub reference: Span, pub name: String }
+
+// The post-comptime program. Macros are gone, every macro call is the
+// block of its expansion, and every use of a constant is its value.
+// `Const.value` is the arena root of the constant's value.
+pub struct Evaluated {
+  pub program: Program,
+  pub values: Array[(String, Constant)],
+  // Blocks left for the post-check evaluator (#450), by start offset.
+  pub deferred: Array[Span],
+  // The uses of array constants, in replacement order (ADR 0168).
+  pub arrays: Array[Span],
+  pub expansions: Array[Expansion],
+}
+
+enum Element { IntItem, BoolItem, TextItem }
+enum Tag { ScalarTag(Element), ArrayTag(Option[Element]), UnitTag }
+enum Data { UnitData, IntData(Int), BoolData(Bool), TextData(String), ArrayData(Array[Data]) }
+enum Action { LetAction(Span, Int), SetAction(Int, Int), DiscardAction(Int) }
+enum Node {
+  ValueNode(Data),
+  SlotNode(Int, Span),
+  UnaryNode(String, Int),
+  BinaryNode(String, Int, Int),
+  IfNode(Int, Int, Int),
+  BlockNode(Array[Action], Int),
+  ListNode(Array[Int]),
+  IndexNode(Int, Int),
+  MethodNode(String, Int, Option[Int]),
+  WhileNode(Int, Int),
+}
+struct Tree { span: Span, ty: Tag, node: Node }
+struct Local { name: String, ty: Tag, mutable: Bool }
+struct Validator { locals: Array[Local], size: Int, extended: Bool }
+struct Template { signature: Prototype, root: Int, size: Int }
+struct Run { locals: Array[Data], steps: Int, work: Int }
+enum Mode { Closed, Initializer, Use }
+enum CType { ScalarType(String), ArrayType(String, Int) }
+
+struct St {
+  arena: Array[Expr],
+  trees: Array[Tree],
+  templates: Map[String, Template],
+  generated: Int,
+  expansions: Array[Expansion],
+  consts: Array[ast.Const],
+  index: Map[String, Int],
+  values: Array[Option[Constant]],
+  active: Array[Int],
+  elements: Int,
+  text: Int,
+  uses: Set[String],
+  aliases: Set[String],
+  table: Map[String, Constant],
+  mode: Mode,
+  next: Int,
+  arrays: Array[Span],
+  origins: Array[(Span, Span)],
+  copied_elements: Int,
+  copied_text: Int,
+  deferred: Array[Span],
+}
+
+fn diag(code: String, span: Span, message: String) -> Diagnostic {
+  Diagnostic { code, start: span.start, end: span.end, message }
+}
+
+fn unsupported(span: Span, message: String) -> Diagnostic { diag("SHK-C001", span, message) }
+
+fn limit(span: Span) -> Diagnostic {
+  diag("SHK-C002", span, "compile-time size, depth or evaluation limit exceeded")
+}
+
+fn key(s: Span) -> String { format("{}:{}", s.start, s.end) }
+
+fn kind_of(e: Expr) -> Option[ExprKind] {
+  match e.kind {
+    Syntax.Expr(k) => Some(k),
+    _ => None,
+  }
+}
+
+fn is_tail(e: Expr) -> Bool {
+  match e.kind {
+    Syntax.Expr(_) => true,
+    _ => false,
+  }
+}
+
+// ---------------------------------------------------------------- tags
+
+fn display(t: Tag) -> String {
+  match t {
+    Tag.ScalarTag(Element.IntItem) => "Int",
+    Tag.ScalarTag(Element.BoolItem) => "Bool",
+    Tag.ScalarTag(Element.TextItem) => "String",
+    Tag.ArrayTag(Some(Element.IntItem)) => "Array[Int]",
+    Tag.ArrayTag(Some(Element.BoolItem)) => "Array[Bool]",
+    Tag.ArrayTag(Some(Element.TextItem)) => "Array[String]",
+    Tag.ArrayTag(None) => "Array[_]",
+    Tag.UnitTag => "Unit",
+  }
+}
+
+fn is_array(t: Tag) -> Bool {
+  match t {
+    Tag.ArrayTag(_) => true,
+    _ => false,
+  }
+}
+
+fn expect(found: Tag, expected: Tag, span: Span) -> Result[Unit, Diagnostic] {
+  if found == expected || found == Tag.ArrayTag(None) && is_array(expected) || is_array(found) && expected == Tag.ArrayTag(None) {
+    return Ok(())
+  }
+  Err(diag("SHK-T001", span, "expected " + display(expected) + ", found " + display(found)))
+}
+
+fn element(t: Tag, span: Span) -> Result[Element, Diagnostic] {
+  match t {
+    Tag.ScalarTag(e) => Ok(e),
+    _ => Err(unsupported(span, "expected a scalar array element")),
+  }
+}
+
+// `Type::span` falls back to the given span for a function type.
+fn read(t: TypeExpr, span: Span, extended: Bool) -> Result[Tag, Diagnostic] {
+  let at = match t.kind {
+    TypeKind.Named(n, args) => {
+      if args.is_empty() && (n.text == "Int" || n.text == "I64") {
+        return Ok(Tag.ScalarTag(Element.IntItem))
+      }
+      if args.is_empty() && n.text == "Bool" {
+        return Ok(Tag.ScalarTag(Element.BoolItem))
+      }
+      if args.is_empty() && n.text == "String" && extended {
+        return Ok(Tag.ScalarTag(Element.TextItem))
+      }
+      if args.len() == 1 && n.text == "Array" && extended {
+        let inner = read(args[0], span, true)?
+        return Ok(Tag.ArrayTag(Some(element(inner, span)?)))
+      }
+      n.span
+    },
+    TypeKind.Function(_, _, _, _) => span,
+    _ => t.span,
+  }
+  Err(unsupported(at, "unsupported compile-time type"))
+}
+
+// ---------------------------------------------------------------- validation
+
+fn tree(st: St, v: Validator, span: Span, ty: Tag, node: Node) -> Result[(St, Validator, Int), Diagnostic] {
+  let mut st = st
+  st.trees = st.trees.push(Tree { span, ty, node })
+  let id = st.trees.len() - 1
+  Ok((st, v, id))
+}
+
+fn slot_of(v: Validator, name: String) -> Option[Int] {
+  if name == "_" {
+    return None
+  }
+  let mut i = v.locals.len()
+  while i > 0 {
+    i -= 1
+    if v.locals[i].name == name {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn data_of(c: Constant, span: Span) -> Result[(Tag, Data), Diagnostic] {
+  match c {
+    Constant.Single(Literal.Int(n)) => Ok((Tag.ScalarTag(Element.IntItem), Data.IntData(n))),
+    Constant.Single(Literal.Bool(b)) => Ok((Tag.ScalarTag(Element.BoolItem), Data.BoolData(b))),
+    Constant.Single(Literal.Text(s)) => {
+      if s.byte_len() > MAX_BYTES {
+        return Err(limit(span))
+      }
+      Ok((Tag.ScalarTag(Element.TextItem), Data.TextData(s)))
+    },
+    Constant.Single(_) => Err(unsupported(span, "unsupported const type in compile-time expression (only Int, Bool, String, and 1D Arrays of them are supported)")),
+    Constant.Many(items) => {
+      if items.len() > MAX_ARRAY {
+        return Err(limit(span))
+      }
+      let mut elem: Option[Element] = None
+      let mut data: Array[Data] = []
+      for (_, item) in items {
+        let (ty, value) = data_of(item, span)?
+        let e = element(ty, span)?
+        match elem {
+          Some(prev) => {
+            if prev != e {
+              return Err(unsupported(span, "mixed element types in compile-time const array"))
+            }
+          },
+          None => (),
+        }
+        elem = Some(e)
+        data = data.push(value)
+      }
+      Ok((Tag.ArrayTag(elem), Data.ArrayData(data)))
+    },
+  }
+}
+
+fn check(st: St, v: Validator, id: Int, depth: Int) -> Result[(St, Validator, Int), Diagnostic] {
+  let span = st.arena[id].span
+  check_at(st, v, id, depth, span)
+}
+
+// `Validator::check`. Both operands of && and || and both branches of an
+// if are checked even though only one may run.
+fn check_at(st: St, v: Validator, id: Int, depth: Int, span: Span) -> Result[(St, Validator, Int), Diagnostic] {
+  let mut st = st
+  let mut v = v
+  v.size += 1
+  if depth >= MAX_DEPTH || v.size > MAX_NODES {
+    return Err(limit(span))
+  }
+  let e = st.arena[id]
+  let pure = unsupported(span, "expected a pure compile-time expression")
+  let kind = match kind_of(e) {
+    Some(k) => k,
+    None => return Err(pure),
+  }
+  match kind {
+    ExprKind.Lit(Literal.Int(n)) => tree(st, v, span, Tag.ScalarTag(Element.IntItem), Node.ValueNode(Data.IntData(n))),
+    ExprKind.Lit(Literal.Bool(b)) => tree(st, v, span, Tag.ScalarTag(Element.BoolItem), Node.ValueNode(Data.BoolData(b))),
+    ExprKind.Lit(Literal.Text(s)) if v.extended => {
+      if s.byte_len() > MAX_BYTES {
+        return Err(limit(span))
+      }
+      tree(st, v, span, Tag.ScalarTag(Element.TextItem), Node.ValueNode(Data.TextData(s)))
+    },
+    ExprKind.Unit if v.extended => tree(st, v, span, Tag.UnitTag, Node.ValueNode(Data.UnitData)),
+    ExprKind.Var(n) => {
+      match slot_of(v, n.text) {
+        Some(slot) => return tree(st, v, span, v.locals[slot].ty, Node.SlotNode(slot, n.span)),
+        None => (),
+      }
+      if v.extended && (n.text == "Int.MAX" || n.text == "I64.MAX") {
+        return tree(st, v, span, Tag.ScalarTag(Element.IntItem), Node.ValueNode(Data.IntData(9223372036854775807)))
+      }
+      if v.extended && (n.text == "Int.MIN" || n.text == "I64.MIN") {
+        return tree(st, v, span, Tag.ScalarTag(Element.IntItem), Node.ValueNode(Data.IntData(-9223372036854775807 - 1)))
+      }
+      let (next, found) = lookup(st, n)?
+      match found {
+        Some(c) => {
+          let (ty, data) = data_of(c, n.span)?
+          tree(next, v, span, ty, Node.ValueNode(data))
+        },
+        None => Err(unsupported(n.span, "free variable in compile-time expression")),
+      }
+    },
+    ExprKind.Unary(op) if op == "!" || op == "-" || op == "~" => {
+      let (st, v, a) = check(st, v, e.children[0], depth + 1)?
+      let ty = if op == "!" { Tag.ScalarTag(Element.BoolItem) } else { Tag.ScalarTag(Element.IntItem) }
+      expect(st.trees[a].ty, ty, st.trees[a].span)?
+      tree(st, v, span, ty, Node.UnaryNode(op, a))
+    },
+    ExprKind.Binary(op) => {
+      let (st, v, a) = check(st, v, e.children[0], depth + 1)?
+      let (st, v, b) = check(st, v, e.children[1], depth + 1)?
+      let left = st.trees[a]
+      let right = st.trees[b]
+      let arithmetic = ["+", "-", "*", "**", "/", "%", "&", "|", "^", "<<", ">>"]
+      let (operand, result) = if op == "+" && left.ty == Tag.ScalarTag(Element.TextItem) {
+        (Tag.ScalarTag(Element.TextItem), Tag.ScalarTag(Element.TextItem))
+      } else if arithmetic.contains(op) {
+        (Tag.ScalarTag(Element.IntItem), Tag.ScalarTag(Element.IntItem))
+      } else if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        (Tag.ScalarTag(Element.IntItem), Tag.ScalarTag(Element.BoolItem))
+      } else if op == "==" || op == "!=" {
+        (left.ty, Tag.ScalarTag(Element.BoolItem))
+      } else if op == "&&" || op == "||" {
+        (Tag.ScalarTag(Element.BoolItem), Tag.ScalarTag(Element.BoolItem))
+      } else {
+        return Err(unsupported(span, "unsupported compile-time operator"))
+      }
+      expect(left.ty, operand, left.span)?
+      expect(right.ty, operand, right.span)?
+      tree(st, v, span, result, Node.BinaryNode(op, a, b))
+    },
+    ExprKind.If if v.extended || e.children.len() == 3 => {
+      let (st, v, c) = check(st, v, e.children[0], depth + 1)?
+      expect(st.trees[c].ty, Tag.ScalarTag(Element.BoolItem), st.trees[c].span)?
+      let (st, v, y) = check(st, v, e.children[1], depth + 1)?
+      let (st, v, n) = if e.children.len() == 3 {
+        check(st, v, e.children[2], depth + 1)?
+      } else {
+        tree(st, v, span, Tag.UnitTag, Node.ValueNode(Data.UnitData))?
+      }
+      let yes = st.trees[y].ty
+      expect(st.trees[n].ty, yes, st.trees[n].span)?
+      let ty = if yes == Tag.ArrayTag(None) { st.trees[n].ty } else { yes }
+      tree(st, v, span, ty, Node.IfNode(c, y, n))
+    },
+    ExprKind.Block | ExprKind.Comptime if v.extended || !e.children.is_empty() && is_tail(st.arena[e.children[e.children.len() - 1]]) => {
+      let base = v.locals.len()
+      let mut st = st
+      let mut v = v
+      let mut actions: Array[Action] = []
+      let count = e.children.len()
+      let has_tail = count > 0 && is_tail(st.arena[e.children[count - 1]])
+      let statements = if has_tail { count - 1 } else { count }
+      for i in 0..<statements {
+        let (next, after, action) = statement(st, v, e.children[i], span, depth + 1)?
+        st = next
+        v = after
+        actions = actions.push(action)
+      }
+      let (st, v, tail) = if has_tail {
+        check(st, v, e.children[count - 1], depth + 1)?
+      } else {
+        tree(st, v, span, Tag.UnitTag, Node.ValueNode(Data.UnitData))?
+      }
+      let mut v = v
+      v.locals = v.locals[0..<base]
+      let ty = st.trees[tail].ty
+      tree(st, v, span, ty, Node.BlockNode(actions, tail))
+    },
+    ExprKind.While(s) | ExprKind.Loop(s) if v.extended && s.invariants == 0 && !s.measure => {
+      let (st, v, c) = check(st, v, e.children[0], depth + 1)?
+      expect(st.trees[c].ty, Tag.ScalarTag(Element.BoolItem), st.trees[c].span)?
+      let (st, v, body) = check(st, v, e.children[e.children.len() - 1], depth + 1)?
+      expect(st.trees[body].ty, Tag.UnitTag, st.trees[body].span)?
+      tree(st, v, span, Tag.UnitTag, Node.WhileNode(c, body))
+    },
+    ExprKind.Array if v.extended => {
+      if e.children.len() > MAX_ARRAY {
+        return Err(limit(span))
+      }
+      let mut st = st
+      let mut v = v
+      let mut elem: Option[Element] = None
+      let mut items: Array[Int] = []
+      for item in e.children {
+        let at = st.arena[item].span
+        let (next, after, t) = check(st, v, item, depth + 1)?
+        st = next
+        v = after
+        let expected = match elem {
+          Some(x) => x,
+          None => element(st.trees[t].ty, at)?,
+        }
+        elem = Some(expected)
+        expect(st.trees[t].ty, Tag.ScalarTag(expected), at)?
+        items = items.push(t)
+      }
+      tree(st, v, span, Tag.ArrayTag(elem), Node.ListNode(items))
+    },
+    ExprKind.Index if v.extended => {
+      let (st, v, b) = check(st, v, e.children[0], depth + 1)?
+      let item = match st.trees[b].ty {
+        Tag.ArrayTag(Some(x)) => x,
+        _ => return Err(unsupported(st.trees[b].span, "expected a typed compile-time array")),
+      }
+      let (st, v, i) = check(st, v, e.children[1], depth + 1)?
+      expect(st.trees[i].ty, Tag.ScalarTag(Element.IntItem), st.trees[i].span)?
+      tree(st, v, span, Tag.ScalarTag(item), Node.IndexNode(b, i))
+    },
+    ExprKind.Method(n) if v.extended && e.children.len() <= 2 => {
+      let (st, v, b) = check(st, v, e.children[0], depth + 1)?
+      let (st, v, arg) = if e.children.len() == 2 {
+        let (st, v, a) = check(st, v, e.children[1], depth + 1)?
+        (st, v, Some(a))
+      } else {
+        (st, v, None)
+      }
+      let base = st.trees[b].ty
+      let m = n.text
+      let unknown = unsupported(span, "unsupported compile-time method")
+      let ty = match arg {
+        None => {
+          if (is_array(base) || base == Tag.ScalarTag(Element.TextItem)) && m == "len" || base == Tag.ScalarTag(Element.TextItem) && m == "byte_len" {
+            Tag.ScalarTag(Element.IntItem)
+          } else if (is_array(base) || base == Tag.ScalarTag(Element.TextItem)) && m == "is_empty" {
+            Tag.ScalarTag(Element.BoolItem)
+          } else if base == Tag.ScalarTag(Element.TextItem) && m == "trim" {
+            Tag.ScalarTag(Element.TextItem)
+          } else {
+            return Err(unknown)
+          }
+        },
+        Some(a) => {
+          let given = st.trees[a]
+          if base == Tag.ScalarTag(Element.TextItem) && (m == "starts_with" || m == "ends_with" || m == "contains") {
+            expect(given.ty, Tag.ScalarTag(Element.TextItem), given.span)?
+            Tag.ScalarTag(Element.BoolItem)
+          } else if is_array(base) && m == "push" {
+            let result = Tag.ArrayTag(Some(element(given.ty, given.span)?))
+            expect(base, result, st.trees[b].span)?
+            result
+          } else {
+            return Err(unknown)
+          }
+        },
+      }
+      tree(st, v, span, ty, Node.MethodNode(m, b, arg))
+    },
+    _ => Err(pure),
+  }
+}
+
+// `Validator::action`; `span` is the enclosing block's.
+fn statement(st: St, v: Validator, id: Int, span: Span, depth: Int) -> Result[(St, Validator, Action), Diagnostic] {
+  let e = st.arena[id]
+  let unknown = unsupported(span, "unsupported compile-time statement")
+  match e.kind {
+    Syntax.Stmt(Statement.Let(name, _, mutable)) if !mutable || v.extended => {
+      let value = e.children[e.children.len() - 1]
+      let (st, v, t) = check(st, v, value, depth)?
+      let mut st = st
+      let mut v = v
+      if e.children.len() == 2 {
+        match st.arena[e.children[0]].kind {
+          Syntax.Annotation(annotation) => {
+            let ty = read(annotation, name.span, v.extended)?
+            expect(st.trees[t].ty, ty, st.trees[t].span)?
+            st.trees[t] = Tree { ty, ..st.trees[t] }
+          },
+          _ => (),
+        }
+      }
+      let ty = st.trees[t].ty
+      if mutable && ty == Tag.ArrayTag(None) {
+        return Err(unsupported(name.span, "an empty mutable array requires an element type"))
+      }
+      v.locals = v.locals.push(Local { name: name.text, ty, mutable })
+      Ok((st, v, Action.LetAction(name.span, t)))
+    },
+    Syntax.Stmt(Statement.Assign(op)) if v.extended && e.children.len() == 2 => {
+      let target = match st.arena[e.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(n)) => n,
+        _ => return Err(unknown),
+      }
+      let slot = match slot_of(v, target.text) {
+        Some(s) => s,
+        None => return Err(unsupported(target.span, "free variable in compile-time expression")),
+      }
+      let local = v.locals[slot]
+      if !local.mutable {
+        return Err(unsupported(target.span, "assignment to immutable compile-time binding"))
+      }
+      let (st, v, value) = check(st, v, e.children[1], depth)?
+      expect(st.trees[value].ty, local.ty, st.trees[value].span)?
+      if op == "=" {
+        return Ok((st, v, Action.SetAction(slot, value)))
+      }
+      if local.ty != Tag.ScalarTag(Element.TextItem) || op != "+=" { expect(local.ty, Tag.ScalarTag(Element.IntItem), target.span)? }
+      let at = st.trees[value].span
+      let (st, v, old) = tree(st, v, target.span, local.ty, Node.SlotNode(slot, target.span))?
+      // As in Rust, the operator is the first character of the compound one.
+      let (st, v, combined) = tree(st, v, at, local.ty, Node.BinaryNode(op[0..<1], old, value))?
+      Ok((st, v, Action.SetAction(slot, combined)))
+    },
+    Syntax.Stmt(Statement.Discard) if v.extended => {
+      let (st, v, t) = check(st, v, e.children[0], depth)?
+      Ok((st, v, Action.DiscardAction(t)))
+    },
+    _ => Err(unknown),
+  }
+}
+
+// ---------------------------------------------------------------- evaluation
+
+fn cost(d: Data) -> Int {
+  match d {
+    Data.TextData(s) => s.byte_len(),
+    Data.ArrayData(items) => {
+      let mut n = 0
+      for x in items {
+        let c = cost(x)
+        n += if c > 1 { c } else { 1 }
+      }
+      n
+    },
+    _ => 1,
+  }
+}
+
+pub fn int_pow(base: Int, exponent: Int) -> Option[Int] {
+  if exponent < 0 {
+    return None
+  }
+  if exponent == 0 || base == 1 {
+    return Some(1)
+  }
+  if base == 0 {
+    return Some(0)
+  }
+  if base == -1 {
+    return Some(if exponent % 2 == 0 { 1 } else { -1 })
+  }
+  if exponent > 4294967295 {
+    return None
+  }
+  let mut result = 1
+  for _ in 0..<exponent { result = result.checked_mul(base)? }
+  Some(result)
+}
+
+// Checked `i64` arithmetic of both evaluators; None is an overflow.
+fn int_op(op: String, a: Int, b: Int) -> Option[Int] {
+  match op {
+    "+" => a.checked_add(b),
+    "-" => a.checked_sub(b),
+    "*" => a.checked_mul(b),
+    "**" => int_pow(a, b),
+    "/" => a.checked_div(b),
+    "%" => a.checked_rem(b),
+    "&" => Some(a & b),
+    "|" => Some(a | b),
+    "^" => Some(a ^ b),
+    "<<" => if b < 0 || b > 63 { None } else { Some(a << b) },
+    ">>" => if b < 0 || b > 63 { None } else { Some(a >> b) },
+    _ => None,
+  }
+}
+
+fn not(n: Int) -> Int { -1 - n }
+
+fn eval(trees: Array[Tree], run: Run, id: Int) -> Result[(Run, Data), Diagnostic] {
+  let t = trees[id]
+  let mut run = run
+  if run.steps == 0 {
+    return Err(limit(t.span))
+  }
+  run.steps -= 1
+  let overflow = diag("SHK-C003", t.span, "compile-time Int overflow or invalid shift")
+  let (run, result) = match t.node {
+    Node.ValueNode(d) => (run, d),
+    Node.SlotNode(slot, _) => {
+      let d = run.locals[slot]
+      (run, d)
+    },
+    Node.UnaryNode(op, a) => {
+      let (run, value) = eval(trees, run, a)?
+      let out = match value {
+        Data.IntData(n) if op == "-" => Data.IntData(n.checked_neg().ok_or(overflow)?),
+        Data.IntData(n) => Data.IntData(not(n)),
+        Data.BoolData(b) => Data.BoolData(!b),
+        other => other,
+      }
+      (run, out)
+    },
+    Node.BinaryNode(op, a, b) => {
+      let (run, left) = eval(trees, run, a)?
+      if op == "&&" && left == Data.BoolData(false) || op == "||" && left == Data.BoolData(true) {
+        return Ok((run, left))
+      }
+      let (run, right) = eval(trees, run, b)?
+      let out = if op == "&&" || op == "||" {
+        right
+      } else if op == "==" {
+        Data.BoolData(left == right)
+      } else if op == "!=" {
+        Data.BoolData(left != right)
+      } else {
+        match (left, right) {
+          (Data.TextData(x), Data.TextData(y)) => {
+            if x.byte_len() + y.byte_len() > MAX_BYTES {
+              return Err(limit(t.span))
+            }
+            Data.TextData(x + y)
+          },
+          (Data.IntData(x), Data.IntData(y)) => {
+            if op == "<" { Data.BoolData(x < y) }
+            else if op == "<=" { Data.BoolData(x <= y) }
+            else if op == ">" { Data.BoolData(x > y) }
+            else if op == ">=" { Data.BoolData(x >= y) }
+            else if op == "**" && y < 0 {
+              return Err(diag("SHK-C003", t.span, "negative integer exponent"))
+            }
+            else if (op == "/" || op == "%") && y == 0 {
+              return Err(diag("SHK-C003", t.span, "compile-time division by zero"))
+            }
+            else { Data.IntData(int_op(op, x, y).ok_or(overflow)?) }
+          },
+          (x, _) => x,
+        }
+      }
+      (run, out)
+    },
+    Node.IfNode(c, y, n) => {
+      let (run, cond) = eval(trees, run, c)?
+      if cond == Data.BoolData(true) { eval(trees, run, y)? } else { eval(trees, run, n)? }
+    },
+    Node.BlockNode(actions, tail) => {
+      let base = run.locals.len()
+      let mut run = run
+      for action in actions {
+        match action {
+          Action.LetAction(_, value) => {
+            let (next, d) = eval(trees, run, value)?
+            run = next
+            run.locals = run.locals.push(d)
+          },
+          Action.SetAction(slot, value) => {
+            let (next, d) = eval(trees, run, value)?
+            run = next
+            run.locals[slot] = d
+          },
+          Action.DiscardAction(value) => {
+            let (next, _) = eval(trees, run, value)?
+            run = next
+          },
+        }
+      }
+      let (run, result) = eval(trees, run, tail)?
+      let mut run = run
+      run.locals = run.locals[0..<base]
+      (run, result)
+    },
+    Node.WhileNode(c, body) => {
+      let mut run = run
+      loop {
+        let (next, cond) = eval(trees, run, c)?
+        run = next
+        if cond != Data.BoolData(true) { break }
+        let (after, _) = eval(trees, run, body)?
+        run = after
+      }
+      (run, Data.UnitData)
+    },
+    Node.ListNode(items) => {
+      let mut run = run
+      let mut values: Array[Data] = []
+      for item in items {
+        let (next, d) = eval(trees, run, item)?
+        run = next
+        values = values.push(d)
+      }
+      (run, Data.ArrayData(values))
+    },
+    Node.IndexNode(b, i) => {
+      let (run, base) = eval(trees, run, b)?
+      let (run, index) = eval(trees, run, i)?
+      let items = match base {
+        Data.ArrayData(xs) => xs,
+        _ => [],
+      }
+      let at = match index {
+        Data.IntData(n) => n,
+        _ => -1,
+      }
+      if at < 0 || at >= items.len() {
+        return Err(diag("SHK-C003", trees[i].span, "compile-time array index out of bounds"))
+      }
+      (run, items[at])
+    },
+    Node.MethodNode(m, b, arg) => {
+      let (run, base) = eval(trees, run, b)?
+      let (run, given) = match arg {
+        Some(a) => {
+          let (run, d) = eval(trees, run, a)?
+          (run, Some(d))
+        },
+        None => (run, None),
+      }
+      let out = match (base, given) {
+        (Data.TextData(s), None) => {
+          if m == "len" { Data.IntData(s.len()) }
+          else if m == "byte_len" { Data.IntData(s.byte_len()) }
+          else if m == "is_empty" { Data.BoolData(s.is_empty()) }
+          else { Data.TextData(s.trim()) }
+        },
+        (Data.TextData(s), Some(Data.TextData(x))) => {
+          if m == "starts_with" { Data.BoolData(s.starts_with(x)) }
+          else if m == "ends_with" { Data.BoolData(s.ends_with(x)) }
+          else { Data.BoolData(s.contains(x)) }
+        },
+        (Data.ArrayData(xs), None) => if m == "len" { Data.IntData(xs.len()) } else { Data.BoolData(xs.is_empty()) },
+        (Data.ArrayData(xs), Some(x)) => {
+          if xs.len() >= MAX_ARRAY {
+            return Err(limit(t.span))
+          }
+          Data.ArrayData(xs.push(x))
+        },
+        (other, _) => other,
+      }
+      (run, out)
+    },
+  }
+  // Charging the aggregate size on every read also bounds comparisons.
+  let size = cost(result)
+  if size > MAX_BYTES {
+    return Err(limit(t.span))
+  }
+  let mut run = run
+  if run.work < size {
+    return Err(limit(t.span))
+  }
+  run.work -= size
+  Ok((run, result))
+}
+
+// ---------------------------------------------------------------- arena
+
+fn push(st: St, span: Span, kind: Syntax, children: Array[Int]) -> (St, Int) {
+  let mut st = st
+  st.arena = st.arena.push(Expr { span, kind, children })
+  let id = st.arena.len() - 1
+  (st, id)
+}
+
+// Overwrite node `id`, keeping its span, so that every parent sees it.
+fn replace(st: St, id: Int, source: Int) -> St {
+  let mut st = st
+  let e = st.arena[source]
+  st.arena[id] = Expr { span: st.arena[id].span, kind: e.kind, children: e.children }
+  st
+}
+
+fn literal_node(st: St, span: Span, value: Literal) -> (St, Int) { push(st, span, Syntax.Expr(ExprKind.Lit(value)), []) }
+
+// `Data::emit`: every element takes the span of the folded expression.
+fn emit_data(st: St, d: Data, span: Span) -> (St, Int) {
+  match d {
+    Data.UnitData => push(st, span, Syntax.Expr(ExprKind.Unit), []),
+    Data.IntData(n) => literal_node(st, span, Literal.Int(n)),
+    Data.BoolData(b) => literal_node(st, span, Literal.Bool(b)),
+    Data.TextData(s) => literal_node(st, span, Literal.Text(s)),
+    Data.ArrayData(items) => {
+      let mut st = st
+      let mut children: Array[Int] = []
+      for item in items {
+        let (next, id) = emit_data(st, item, span)
+        st = next
+        children = children.push(id)
+      }
+      push(st, span, Syntax.Expr(ExprKind.Array), children)
+    },
+  }
+}
+
+// `evaluate_with_consts`: fold node `id`; `span` is the span the closed
+// tree reports for the root (the braces inside a macro, else the node).
+fn fold(st: St, id: Int, span: Span) -> Result[(St, Int), Diagnostic] {
+  let v = Validator { locals: [], size: 0, extended: true }
+  let (st, _, root) = check_at(st, v, id, 0, span)?
+  let (_, value) = eval(st.trees, Run { locals: [], steps: MAX_STEPS, work: MAX_WORK }, root)?
+  Ok(emit_data(st, value, span))
+}
+
+// ---------------------------------------------------------------- macros
+
+fn fresh(call: Span, slot: Int) -> String { format("$m0_{}_{}", call.start, slot) }
+
+fn define(st: St, m: Function) -> Result[St, Diagnostic] {
+  let s = m.signature
+  let name = s.name
+  if st.templates.contains_key(name.text) {
+    return Err(diag("SHK-N002", name.span, "duplicate macro"))
+  }
+  if !s.effect_row.labels.is_empty() || s.effect_row.tail != None {
+    return Err(unsupported(name.span, "a macro cannot declare effects"))
+  }
+  let result = match s.result {
+    Some(t) => t,
+    None => return Err(unsupported(name.span, "macro requires a result type")),
+  }
+  if s.params.len() >= MAX_NODES {
+    return Err(limit(name.span))
+  }
+  let mut v = Validator { locals: [], size: 0, extended: false }
+  for p in s.params {
+    if v.locals.iter().any(fn(l: Local) { l.name == p.name.text }) {
+      return Err(diag("SHK-N002", p.name.span, "duplicate macro parameter"))
+    }
+    let ty = match p.annotation {
+      Some(t) => read(t, p.name.span, false)?,
+      None => return Err(unsupported(p.name.span, "unsupported compile-time type")),
+    }
+    v.locals = v.locals.push(Local { name: p.name.text, ty, mutable: false })
+  }
+  v.size = v.locals.len()
+  let (st, v, root) = check(st, v, m.body, 0)?
+  expect(st.trees[root].ty, read(result, name.span, false)?, st.trees[root].span)?
+  let mut st = st
+  st.templates = st.templates.insert(name.text, Template { signature: s, root, size: v.size })
+  Ok(st)
+}
+
+// `Tree::emit`: slots become hygienic `$m` bindings of this call.
+fn emit(st: St, id: Int, call: Span, base: Int) -> (St, Int) {
+  let t = st.trees[id]
+  let mut st = st
+  let (kind, children) = match t.node {
+    Node.ValueNode(Data.IntData(n)) => (Syntax.Expr(ExprKind.Lit(Literal.Int(n))), []),
+    Node.ValueNode(Data.BoolData(b)) => (Syntax.Expr(ExprKind.Lit(Literal.Bool(b))), []),
+    Node.ValueNode(_) => (Syntax.Expr(ExprKind.Unit), []),
+    Node.SlotNode(slot, at) => (Syntax.Expr(ExprKind.Var(Name { text: fresh(call, slot), span: at })), []),
+    Node.UnaryNode(op, a) => {
+      let (next, x) = emit(st, a, call, base)
+      st = next
+      (Syntax.Expr(ExprKind.Unary(op)), [x])
+    },
+    Node.BinaryNode(op, a, b) => {
+      let (next, x) = emit(st, a, call, base)
+      let (next, y) = emit(next, b, call, base)
+      st = next
+      (Syntax.Expr(ExprKind.Binary(op)), [x, y])
+    },
+    Node.IfNode(c, y, n) => {
+      let (next, x) = emit(st, c, call, base)
+      let (next, yes) = emit(next, y, call, base)
+      let (next, no) = emit(next, n, call, base)
+      st = next
+      (Syntax.Expr(ExprKind.If), [x, yes, no])
+    },
+    Node.BlockNode(actions, tail) => {
+      let mut items: Array[Int] = []
+      let mut i = 0
+      for action in actions {
+        match action {
+          Action.LetAction(at, value) => {
+            let slot = base + i
+            let (next, x) = emit(st, value, call, slot)
+            let (next, s) = push(next, at, Syntax.Stmt(Statement.Let(Name { text: fresh(call, slot), span: at }, false, false)), [x])
+            st = next
+            items = items.push(s)
+          },
+          _ => (),
+        }
+        i += 1
+      }
+      let (next, x) = emit(st, tail, call, base + actions.len())
+      st = next
+      (Syntax.Expr(ExprKind.Block), items.push(x))
+    },
+    _ => (Syntax.Expr(ExprKind.Unit), []),
+  }
+  push(st, t.span, kind, children)
+}
+
+fn expand(st: St, id: Int) -> Result[St, Diagnostic] {
+  let e = st.arena[id]
+  let name = match e.kind {
+    Syntax.Expr(ExprKind.MacroCall(n)) => n,
+    _ => return Ok(st),
+  }
+  if name.text.contains("::") {
+    return Err(diag("SHK-I002", name.span, "use the module loader to expand imported macros"))
+  }
+  let template = match st.templates.get(name.text) {
+    Some(t) => t,
+    None => return Err(diag("SHK-N001", name.span, "expected a previously defined macro in this file")),
+  }
+  let mut args: Array[Int] = []
+  for c in e.children {
+    match st.arena[c].kind {
+      Syntax.Annotation(_) => (),
+      _ => { args = args.push(c) },
+    }
+  }
+  let params = template.signature.params
+  if params.len() != args.len() {
+    return Err(diag("SHK-T002", e.span, format("expected {} macro arguments, found {}", params.len(), args.len())))
+  }
+  let mut st = st
+  st.generated += template.size + 1
+  if st.generated > MAX_GENERATED {
+    return Err(limit(e.span))
+  }
+  st.expansions = st.expansions.push(Expansion { call: e.span, reference: name.span, name: template.signature.name.text })
+  let mut children: Array[Int] = []
+  for slot in 0..<params.len() {
+    let p = params[slot]
+    let mut parts: Array[Int] = []
+    match p.annotation {
+      Some(t) => {
+        let (next, a) = push(st, p.name.span, Syntax.Annotation(t), [])
+        st = next
+        parts = parts.push(a)
+      },
+      None => (),
+    }
+    let binding = Name { text: fresh(e.span, slot), span: p.name.span }
+    let (next, s) = push(st, p.name.span, Syntax.Stmt(Statement.Let(binding, false, false)), parts.push(args[slot]))
+    st = next
+    children = children.push(s)
+  }
+  let (st, body) = emit(st, template.root, e.span, params.len())
+  let mut st = st
+  st.arena[id] = Expr { span: e.span, kind: Syntax.Expr(ExprKind.Block), children: children.push(body) }
+  Ok(st)
+}
+
+// The braces of `comptime { ... }` start at its second token.
+fn braces(program: Program, span: Span) -> Span {
+  for t in program.cst.input.tokens {
+    if t.start > span.start && t.kind != lexer.Kind.Trivia && t.kind != lexer.Kind.Newline {
+      return Span { start: t.start, end: span.end }
+    }
+  }
+  span
+}
+
+// ---------------------------------------------------------------- constants
+
+fn width_range(name: String) -> Option[(Int, Int)] {
+  let max = 9223372036854775807
+  let min = -max - 1
+  match name {
+    "I8" => Some((-128, 127)),
+    "I16" => Some((-32768, 32767)),
+    "I32" => Some((-2147483648, 2147483647)),
+    "I128" => Some((min, max)),
+    "U8" => Some((0, 255)),
+    "U16" => Some((0, 65535)),
+    "U32" => Some((0, 4294967295)),
+    "U64" | "U128" => Some((0, max)),
+    _ => None,
+  }
+}
+
+fn literal_type(t: TypeExpr) -> Option[String] {
+  match t.kind {
+    TypeKind.Named(n, args) if args.is_empty() => {
+      match n.text {
+        "Int" | "I64" => Some("Int"),
+        "Nat" | "F64" | "Bool" | "Char" | "String" => Some(n.text),
+        other => if width_range(other) != None { Some(other) } else { None },
+      }
+    },
+    _ => None,
+  }
+}
+
+fn const_type(t: TypeExpr) -> Option[CType] {
+  match t.kind {
+    TypeKind.Named(n, args) if n.text == "Array" && args.len() == 1 => {
+      match const_type(args[0])? {
+        CType.ScalarType(e) => Some(CType.ArrayType(e, 1)),
+        CType.ArrayType(e, depth) => Some(CType.ArrayType(e, depth + 1)),
+      }
+    },
+    _ => match literal_type(t) {
+      Some(name) => Some(CType.ScalarType(name)),
+      None => None,
+    },
+  }
+}
+
+fn type_name(t: CType) -> String {
+  match t {
+    CType.ScalarType(name) => name,
+    CType.ArrayType(e, depth) => "Array[".repeat(depth) + e + "]".repeat(depth),
+  }
+}
+
+fn type_of(value: Literal) -> String {
+  match value {
+    Literal.Int(_) => "Int",
+    Literal.Float(_) => "F64",
+    Literal.Bool(_) => "Bool",
+    Literal.Character(_) => "Char",
+    Literal.Text(_) => "String",
+    _ => "a fixed-width number",
+  }
+}
+
+fn type_span(t: TypeExpr, fallback: Span) -> Span {
+  match t.kind {
+    TypeKind.Named(n, _) => n.span,
+    TypeKind.Function(_, _, _, _) => fallback,
+    _ => t.span,
+  }
+}
+
+fn not_constant(span: Span, what: String) -> Diagnostic {
+  unsupported(span, what + " is not a constant expression; a const initializer may only use literals, array literals, arithmetic, bitwise, comparison and boolean operators, if/else, Int.MIN/MAX, F64.PI/E and other consts (compute other values in a fn or a let binding)")
+}
+
+fn too_much_text(span: Span) -> Diagnostic {
+  diag("SHK-C002", span, "the constants of a program hold at most 16 MiB of text, counting each use of a String constant as a copy")
+}
+
+fn arithmetic(span: Span, message: String) -> Diagnostic { diag("SHK-C003", span, message) }
+
+fn scalar(value: Constant, span: Span) -> Result[Literal, Diagnostic] {
+  match value {
+    Constant.Single(l) => Ok(l),
+    Constant.Many(_) => Err(diag("SHK-T001", span, "an operator in a const initializer applies to a scalar, not an array")),
+  }
+}
+
+fn has_element(value: Constant) -> Bool {
+  match value {
+    Constant.Single(_) => true,
+    Constant.Many(items) => items.iter().any(fn(item: (Span, Constant)) { has_element(item.1) }),
+  }
+}
+
+fn convert(value: Constant, expected: CType, span: Span) -> Result[Constant, Diagnostic] {
+  match expected {
+    CType.ScalarType(name) => {
+      let l = match value {
+        Constant.Single(l) => l,
+        _ => return Err(diag("SHK-T001", span, "expected " + name + ", found an array")),
+      }
+      Ok(Constant.Single(convert_scalar(l, name, span)?))
+    },
+    CType.ArrayType(e, depth) => {
+      let items = match value {
+        Constant.Many(items) => items,
+        _ => return Err(diag("SHK-T001", span, "expected " + type_name(expected) + ", found a scalar")),
+      }
+      let inner = if depth == 1 { CType.ScalarType(e) } else { CType.ArrayType(e, depth - 1) }
+      let mut out: Array[(Span, Constant)] = []
+      for (at, item) in items { out = out.push((at, convert(item, inner, at)?)) }
+      Ok(Constant.Many(out))
+    },
+  }
+}
+
+fn convert_scalar(value: Literal, expected: String, span: Span) -> Result[Literal, Diagnostic] {
+  if expected == "Nat" {
+    return match value {
+      Literal.Int(n) if n >= 0 && n <= 4294967295 => Ok(value),
+      Literal.Int(n) => Err(diag("SHK-T001", span, format("{} is out of range for Nat (expected 0..=4294967295)", n))),
+      other => Err(diag("SHK-T001", span, "expected Nat, found " + type_of(other))),
+    }
+  }
+  let converted = match (width_range(expected), value) {
+    (Some((lo, hi)), Literal.Int(n)) => {
+      if n < lo || n > hi {
+        return Err(diag("SHK-T001", span, format("{} is out of range for {}", n, expected)))
+      }
+      Literal.Fixed(expected, n.to_string())
+    },
+    (_, other) => other,
+  }
+  let found = match converted {
+    Literal.Fixed(name, _) => name,
+    other => type_of(other),
+  }
+  if expected != found {
+    let hint = match converted {
+      Literal.Int(n) if expected == "F64" => format("; write {}.0", n),
+      _ => "",
+    }
+    return Err(diag("SHK-T001", span, "expected " + expected + ", found " + found + hint))
+  }
+  Ok(converted)
+}
+
+fn copy_charge(value: Constant, elements: Int, text: Int, max_elements: Int, max_text: Int) -> (Bool, Int, Int) {
+  match value {
+    Constant.Single(Literal.Text(s)) => {
+      let t = text + s.byte_len()
+      (t <= max_text, elements, t)
+    },
+    Constant.Single(_) => (true, elements, text),
+    Constant.Many(items) => {
+      let mut e = elements + items.len()
+      let mut t = text
+      if e > max_elements {
+        return (false, e, t)
+      }
+      for (_, item) in items {
+        let (ok, e2, t2) = copy_charge(item, e, t, max_elements, max_text)
+        e = e2
+        t = t2
+        if !ok {
+          return (false, e, t)
+        }
+      }
+      (true, e, t)
+    },
+  }
+}
+
+// `charge_copy`: each reference to a constant is a copy.
+fn charge(st: St, value: Constant, span: Span) -> Result[(St, Constant), Diagnostic] {
+  let mut st = st
+  let (ok, elements, text) = copy_charge(value, st.elements, st.text, MAX_ELEMENTS, MAX_TEXT)
+  st.elements = elements
+  st.text = text
+  if ok {
+    return Ok((st, value))
+  }
+  if elements > MAX_ELEMENTS {
+    return Err(diag("SHK-C002", span, "array constants hold at most 65536 elements"))
+  }
+  Err(too_much_text(span))
+}
+
+fn charge_text(st: St, len: Int, span: Span) -> Result[St, Diagnostic] {
+  let mut st = st
+  st.text += len
+  if st.text > MAX_TEXT {
+    return Err(too_much_text(span))
+  }
+  Ok(st)
+}
+
+fn imported(st: St, n: Name) -> Result[Option[Constant], Diagnostic] {
+  if !n.text.contains("::") {
+    return Ok(None)
+  }
+  let alias = n.text.split("::")[0]
+  if st.aliases.contains(alias) {
+    return Err(diag("SHK-I002", n.span, "use the module loader to evaluate imported constants"))
+  }
+  Ok(None)
+}
+
+// The const lookup of the closed evaluator in each context.
+fn lookup(st: St, n: Name) -> Result[(St, Option[Constant]), Diagnostic] {
+  match st.mode {
+    Mode.Closed => Ok((st, None)),
+    Mode.Use => {
+      if !st.uses.contains(key(n.span)) {
+        return Ok((st, None))
+      }
+      let found = st.table.get(n.text)
+      Ok((st, found))
+    },
+    Mode.Initializer => {
+      if !st.uses.contains(key(n.span)) {
+        return Ok((st, None))
+      }
+      if n.text.contains("::") {
+        let found = imported(st, n)?
+        return Ok((st, found))
+      }
+      match st.index.get(n.text) {
+        Some(i) => {
+          let (st, value) = constant(st, i, n.span)?
+          Ok((st, Some(value)))
+        },
+        None => {
+          let found = imported(st, n)?
+          Ok((st, found))
+        },
+      }
+    },
+  }
+}
+
+fn constant(st: St, i: Int, site: Span) -> Result[(St, Constant), Diagnostic] {
+  match st.values[i] {
+    Some(value) => return Ok((st, value)),
+    None => (),
+  }
+  for at in 0..<st.active.len() {
+    if st.active[at] == i {
+      let mut names: Array[String] = []
+      for a in st.active[at..<st.active.len()] { names = names.push(st.consts[a].name.text) }
+      names = names.push(st.consts[i].name.text)
+      return Err(diag("SHK-C004", site, "cyclic const initializer: " + names.join(" -> ") + "; give one of them a literal value"))
+    }
+  }
+  if st.active.len() >= MAX_CHAIN {
+    return Err(diag("SHK-C002", site, "const dependency chain is too deep"))
+  }
+  let mut st = st
+  st.active = st.active.push(i)
+  let c = st.consts[i]
+  let (st, value) = expr(st, c.value, 0)?
+  let mut st = st
+  st.active = st.active[0..<st.active.len() - 1]
+  let at = st.arena[c.value].span
+  let expected = match const_type(c.ty) {
+    Some(t) => t,
+    None => CType.ScalarType("Int"),
+  }
+  let value = convert(value, expected, at)?
+  if !has_element(value) {
+    return Err(unsupported(at, "array const '" + c.name.text + "' holds no element; an array const needs at least one, so write `[]` where the empty array is used"))
+  }
+  st.values[i] = Some(value)
+  Ok((st, value))
+}
+
+fn float_limit(name: String) -> Option[F64] {
+  match name {
+    "F64.MAX" => Some(1.7976931348623157e308),
+    "F64.MIN" => Some(-1.7976931348623157e308),
+    "F64.MIN_POSITIVE" => Some(2.2250738585072014e-308),
+    "F64.EPSILON" => Some(2.220446049250313e-16),
+    "F64.INFINITY" => Some(F64.from_bits(9218868437227405312)),
+    "F64.NEG_INFINITY" => Some(-F64.from_bits(9218868437227405312)),
+    "F64.NAN" => Some(F64.from_bits(9221120237041090560)),
+    _ => None,
+  }
+}
+
+// `Evaluator::expr`: a const initializer.
+fn expr(st: St, id: Int, depth: Int) -> Result[(St, Constant), Diagnostic] {
+  let e = st.arena[id]
+  if depth > SYNTAX_HEIGHT_LIMIT {
+    return Err(diag("SHK-C002", e.span, "const initializer is nested too deeply"))
+  }
+  let kind = match kind_of(e) {
+    Some(k) => k,
+    None => return Err(not_constant(e.span, "this expression")),
+  }
+  match kind {
+    ExprKind.Comptime => {
+      let (st, folded) = fold(st, id, e.span)?
+      expr(st, folded, depth + 1)
+    },
+    ExprKind.Lit(Literal.Text(x)) => {
+      let st = charge_text(st, x.byte_len(), e.span)?
+      Ok((st, Constant.Single(Literal.Text(x))))
+    },
+    ExprKind.Lit(Literal.Narrow(_, _)) | ExprKind.Unit => Err(not_constant(e.span, "this literal")),
+    ExprKind.Lit(l) => Ok((st, Constant.Single(l))),
+    ExprKind.Array => {
+      let mut st = st
+      st.elements += e.children.len()
+      if st.elements > MAX_ELEMENTS {
+        return Err(diag("SHK-C002", e.span, "array constants hold at most 65536 elements"))
+      }
+      let mut items: Array[(Span, Constant)] = []
+      for item in e.children {
+        let (next, value) = expr(st, item, depth + 1)?
+        st = next
+        items = items.push((st.arena[item].span, value))
+      }
+      Ok((st, Constant.Many(items)))
+    },
+    ExprKind.Var(n) => {
+      if st.mode == Mode.Use {
+        match st.table.get(n.text) { Some(v) => return Ok((st, v)), None => () }
+      }
+      let t = n.text
+      if t == "Int.MAX" || t == "I64.MAX" {
+        return Ok((st, Constant.Single(Literal.Int(9223372036854775807))))
+      }
+      if t == "Int.MIN" || t == "I64.MIN" {
+        return Ok((st, Constant.Single(Literal.Int(-9223372036854775807 - 1))))
+      }
+      if t == "F64.PI" {
+        return Ok((st, Constant.Single(Literal.Float(3.141592653589793))))
+      }
+      if t == "F64.E" {
+        return Ok((st, Constant.Single(Literal.Float(2.718281828459045))))
+      }
+      match float_limit(t) {
+        Some(x) => return Ok((st, Constant.Single(Literal.Float(x)))),
+        None => (),
+      }
+      if t.contains("::") {
+        return match imported(st, n)? {
+          Some(value) => charge(st, value, e.span),
+          None => Err(not_constant(n.span, "'" + t + "'")),
+        }
+      }
+      match st.index.get(t) {
+        Some(i) => {
+          let (st, value) = constant(st, i, n.span)?
+          charge(st, value, e.span)
+        },
+        None => Err(not_constant(n.span, "'" + t + "'")),
+      }
+    },
+    ExprKind.Block if e.children.len() == 1 && is_tail(st.arena[e.children[0]]) => expr(st, e.children[0], depth + 1),
+    ExprKind.If if e.children.len() == 3 => {
+      let c = e.children[0]
+      let (st, cond) = expr(st, c, depth + 1)?
+      let at = st.arena[c].span
+      match scalar(cond, at)? {
+        Literal.Bool(true) => expr(st, e.children[1], depth + 1),
+        Literal.Bool(false) => expr(st, e.children[2], depth + 1),
+        other => Err(diag("SHK-T001", at, "expected Bool, found " + type_of(other))),
+      }
+    },
+    ExprKind.Unary(op) => {
+      let a = e.children[0]
+      let (st, value) = expr(st, a, depth + 1)?
+      let value = scalar(value, st.arena[a].span)?
+      let out = match value {
+        Literal.Int(n) if op == "-" => Literal.Int(n.checked_neg().ok_or(arithmetic(e.span, "const Int overflow"))?),
+        Literal.Float(x) if op == "-" => Literal.Float(-x),
+        Literal.Bool(b) if op == "!" => Literal.Bool(!b),
+        Literal.Int(n) if op == "~" => Literal.Int(not(n)),
+        other => return Err(diag("SHK-T001", e.span, "operator '" + op + "' cannot be applied to " + type_of(other))),
+      }
+      Ok((st, Constant.Single(out)))
+    },
+    ExprKind.Binary(op) => {
+      let (l, r) = (e.children[0], e.children[1])
+      let (st, left) = expr(st, l, depth + 1)?
+      let a = scalar(left, st.arena[l].span)?
+      if op == "&&" && a == Literal.Bool(false) || op == "||" && a == Literal.Bool(true) {
+        return Ok((st, Constant.Single(a)))
+      }
+      let (st, right) = expr(st, r, depth + 1)?
+      let b = scalar(right, st.arena[r].span)?
+      let result = binary(op, a, b, e.span)?
+      let st = match result {
+        Literal.Text(x) => charge_text(st, x.byte_len(), e.span)?,
+        _ => st,
+      }
+      Ok((st, Constant.Single(result)))
+    },
+    ExprKind.Call(_) | ExprKind.Method(_) | ExprKind.Apply | ExprKind.Tuple | ExprKind.Perform(_) | ExprKind.Handle(_) => Err(not_constant(e.span, "a call")),
+    _ => Err(not_constant(e.span, "this expression")),
+  }
+}
+
+fn order(op: String, less: Bool, equal: Bool) -> Bool {
+  match op {
+    "<" => less,
+    "<=" => less || equal,
+    ">" => !less && !equal,
+    _ => !less,
+  }
+}
+
+fn binary(op: String, a: Literal, b: Literal, span: Span) -> Result[Literal, Diagnostic] {
+  scalar_binary(op, a, b, span, true)
+}
+
+fn scalar_binary(op: String, a: Literal, b: Literal, span: Span, finite: Bool) -> Result[Literal, Diagnostic] {
+  if type_of(a) != type_of(b) {
+    return Err(diag("SHK-T001", span, "operator '" + op + "' needs operands of one type, found " + type_of(a) + " and " + type_of(b)))
+  }
+  let invalid = fn(x: Literal) -> Diagnostic { diag("SHK-T001", span, "operator '" + op + "' cannot be applied to " + type_of(x)) }
+  if op == "==" {
+    return Ok(Literal.Bool(a == b))
+  }
+  if op == "!=" {
+    return Ok(Literal.Bool(a != b))
+  }
+  if op == "<" || op == "<=" || op == ">" || op == ">=" {
+    let ordered = match (a, b) {
+      (Literal.Int(x), Literal.Int(y)) => order(op, x < y, x == y),
+      (Literal.Float(x), Literal.Float(y)) => {
+        // NaN is unordered: every comparison is false.
+        if x != x || y != y { false } else { order(op, x < y, x == y) }
+      },
+      (Literal.Character(x), Literal.Character(y)) => order(op, x.to_int() < y.to_int(), x == y),
+      (Literal.Text(x), Literal.Text(y)) => order(op, x < y, x == y),
+      _ => return Err(invalid(a)),
+    }
+    return Ok(Literal.Bool(ordered))
+  }
+  if op == "&&" || op == "||" {
+    return match b {
+      Literal.Bool(_) => Ok(b),
+      _ => Err(invalid(b)),
+    }
+  }
+  match (a, b) {
+    (Literal.Text(x), Literal.Text(y)) if op == "+" => {
+      if x.byte_len() + y.byte_len() > MAX_STRING {
+        return Err(diag("SHK-C002", span, "const String exceeds 1 MiB"))
+      }
+      Ok(Literal.Text(x + y))
+    },
+    (Literal.Int(_), Literal.Int(0)) if op == "/" || op == "%" => Err(arithmetic(span, "const division by zero")),
+    (Literal.Int(_), Literal.Int(y)) if op == "**" && y < 0 => Err(arithmetic(span, "negative integer exponent")),
+    (Literal.Int(x), Literal.Int(y)) => {
+      let known = ["+", "-", "*", "**", "/", "%", "&", "|", "^", "<<", ">>"]
+      if !known.contains(op) {
+        return Err(invalid(a))
+      }
+      match int_op(op, x, y) {
+        Some(n) => Ok(Literal.Int(n)),
+        None => Err(arithmetic(span, "const Int overflow or invalid shift")),
+      }
+    },
+    (Literal.Float(x), Literal.Float(y)) => {
+      let value = match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" => x / y,
+        "%" => x % y,
+        "**" => x.pow(y),
+        _ => return Err(invalid(a)),
+      }
+      if finite && !value.is_finite() {
+        return Err(arithmetic(span, "const F64 result is not finite"))
+      }
+      Ok(Literal.Float(value))
+    },
+    _ => Err(invalid(a)),
+  }
+}
+
+// ---------------------------------------------------------------- uses
+
+fn bindings(arena: Array[Expr], id: Int, names: Set[String]) -> Set[String] {
+  let e = arena[id]
+  let mut names = names
+  match e.kind {
+    Syntax.Pat(Pattern.Bind(n)) | Syntax.Pat(Pattern.At(n)) => { names = names.insert(n.text) },
+    _ => (),
+  }
+  for c in e.children { names = bindings(arena, c, names) }
+  names
+}
+
+// The spans `Parser::const_use` records: a module constant that no local
+// hides, a renamed local constant (`X%0`) and an uppercase pattern.
+// Generated code spells its own bindings with a leading `%`.
+fn scan(arena: Array[Expr], id: Int, bound: Set[String], names: Set[String], uses: Set[String]) -> Set[String] {
+  let e = arena[id]
+  let mut uses = uses
+  match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) => {
+      if names.contains(n.text) && (n.text.contains("%") || !bound.contains(n.text)) { uses = uses.insert(key(n.span)) }
+    },
+    Syntax.Pat(Pattern.Variant(n)) if e.children.is_empty() => {
+      if names.contains(n.text) { uses = uses.insert(key(n.span)) }
+    },
+    Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.Comptime) => {
+      let mut scope = bound
+      for c in e.children {
+        uses = scan(arena, c, scope, names, uses)
+        match arena[c].kind {
+          Syntax.Stmt(Statement.Let(n, _, _)) => { scope = scope.insert(n.text) },
+          Syntax.Stmt(Statement.Bind) => { scope = bindings(arena, arena[c].children[0], scope) },
+          _ => (),
+        }
+      }
+      return uses
+    },
+    Syntax.Expr(ExprKind.Match(arms)) => {
+      uses = scan(arena, e.children[0], bound, names, uses)
+      for arm in arms {
+        uses = scan(arena, arm.pattern, bound, names, uses)
+        let scope = bindings(arena, arm.pattern, bound)
+        match arm.guard {
+          Some(g) => { uses = scan(arena, g, scope, names, uses) },
+          None => (),
+        }
+        uses = scan(arena, arm.body, scope, names, uses)
+      }
+      return uses
+    },
+    Syntax.Expr(ExprKind.For(_)) => {
+      let scope = bindings(arena, e.children[0], bound)
+      let last = e.children.len() - 1
+      for i in 0..<e.children.len() {
+        uses = scan(arena, e.children[i], if i == last { scope } else { bound }, names, uses)
+      }
+      return uses
+    },
+    Syntax.Expr(ExprKind.Closure(params, _, _, _, _, _)) => {
+      let mut scope = bound
+      for p in params { scope = scope.insert(p.text) }
+      for c in e.children { uses = scan(arena, c, scope, names, uses) }
+      return uses
+    },
+    _ => (),
+  }
+  for c in e.children { uses = scan(arena, c, bound, names, uses) }
+  uses
+}
+
+fn params_of(s: Prototype) -> Set[String] {
+  let mut names: Set[String] = Set.new()
+  for p in s.params { names = names.insert(p.name.text) }
+  names
+}
+
+fn bodies(program: Program) -> Array[Function] {
+  let mut all = program.functions
+  for item in program.impls { all = all.concat(item.methods) }
+  for item in program.traits { all = all.concat(item.defaults) }
+  all
+}
+
+// ---------------------------------------------------------------- substitution
+
+// `constant_expr`: an array element takes a fresh zero-width span.
+fn constant_expr(st: St, value: Constant, span: Span) -> (St, Int) {
+  match value {
+    Constant.Single(l) => literal_node(st, span, l),
+    Constant.Many(items) => {
+      let mut st = st
+      let mut children: Array[Int] = []
+      for (_, item) in items {
+        let at = Span { start: st.next, end: st.next }
+        st.next += 1
+        let (next, id) = constant_expr(st, item, at)
+        st = next
+        children = children.push(id)
+      }
+      push(st, span, Syntax.Expr(ExprKind.Array), children)
+    },
+  }
+}
+
+fn use_expr(st: St, value: Constant, span: Span) -> (St, Int) {
+  match value {
+    Constant.Single(l) => literal_node(st, span, l),
+    _ => {
+      let mut st = st
+      st.arrays = st.arrays.push(span)
+      let first = st.next
+      let (next, id) = constant_expr(st, value, span)
+      let mut st = next
+      st.origins = st.origins.push((Span { start: first, end: st.next }, span))
+      (st, id)
+    },
+  }
+}
+
+fn charge_use(st: St, value: Constant, span: Span) -> Result[St, Diagnostic] {
+  let mut st = st
+  let (ok, elements, text) = copy_charge(value, st.copied_elements, st.copied_text, MAX_USE_ELEMENTS, MAX_USE_TEXT)
+  st.copied_elements = elements
+  st.copied_text = text
+  if ok {
+    return Ok(st)
+  }
+  let message = if elements > MAX_USE_ELEMENTS {
+    "the uses of array constants in a program copy at most 524288 elements together; each use is a copy, so bind a large constant to a local once and use the local"
+  } else {
+    "the uses of String constants in a program copy at most 64 MiB of text together; each use is a copy, so bind a large constant to a local once and use the local"
+  }
+  Err(diag("SHK-C002", span, message))
+}
+
+fn use_value(st: St, n: Name) -> Result[Constant, Diagnostic] {
+  match st.table.get(n.text) {
+    Some(v) => Ok(v),
+    None => Err(diag("SHK-N001", n.span, "unknown const")),
+  }
+}
+
+// `constant::visit`.
+fn visit(st: St, id: Int) -> Result[St, Diagnostic] {
+  let e = st.arena[id]
+  let mut st = st
+  match e.kind {
+    Syntax.Expr(ExprKind.Comptime) => {
+      match fold(st, id, e.span) {
+        Ok((next, folded)) => return Ok(replace(next, id, folded)),
+        Err(d) => {
+          if d.code != "SHK-C001" {
+            return Err(d)
+          }
+          st.deferred = st.deferred.push(e.span)
+          st.arena[id] = Expr { kind: Syntax.Expr(ExprKind.Block), ..e }
+        },
+      }
+    },
+    Syntax.Expr(ExprKind.Var(n)) if st.uses.contains(key(n.span)) => {
+      let value = use_value(st, n)?
+      let st = charge_use(st, value, e.span)?
+      let (st, folded) = use_expr(st, value, e.span)
+      return Ok(replace(st, id, folded))
+    },
+    Syntax.Pat(Pattern.Variant(n)) if e.children.is_empty() && st.uses.contains(key(n.span)) => {
+      let value = use_value(st, n)?
+      let st = charge_use(st, value, n.span)?
+      let literal = match value {
+        Constant.Single(Literal.Float(_)) => return Err(diag("SHK-P001", n.span, format("F64 const '{}' cannot be a pattern; float patterns are unsupported, so compare in a guard: `x if x == {}`", n.text, n.text))),
+        Constant.Single(l) => l,
+        Constant.Many(_) => return Err(diag("SHK-P001", n.span, format("array const '{}' cannot be a pattern; compare in a guard: `xs if xs == {}`", n.text, n.text))),
+      }
+      let mut st = st
+      st.arena[id] = Expr { kind: Syntax.Pat(Pattern.Lit(literal)), ..e }
+      return Ok(st)
+    },
+    Syntax.Stmt(Statement.Assign(_)) if e.children.len() == 2 => {
+      let st = place(st, e.children[0])?
+      return visit(st, e.children[1])
+    },
+    Syntax.Annotation(_) => return Ok(st),
+    _ => (),
+  }
+  for c in e.children { st = visit(st, c)? }
+  Ok(st)
+}
+
+// An assignment's target names a binding, not a constant.
+fn place(st: St, id: Int) -> Result[St, Diagnostic] {
+  let e = st.arena[id]
+  match e.kind {
+    Syntax.PlaceIndex => {
+      let st = place(st, e.children[0])?
+      visit(st, e.children[1])
+    },
+    Syntax.PlaceField(_) => place(st, e.children[0]),
+    Syntax.Expr(ExprKind.Var(_)) => Ok(st),
+    _ => visit(st, id),
+  }
+}
+
+// ---------------------------------------------------------------- driver
+
+struct Hook { order: Int, id: Int, macro_index: Int, in_macro: Bool }
+
+fn roots(program: Program) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for f in bodies(program).concat(program.macros) {
+    out = out.push(f.body).concat(f.preconditions).concat(f.postconditions)
+    match f.measure {
+      Some(m) => { out = out.push(m) },
+      None => (),
+    }
+  }
+  for c in program.consts { out = out.push(c.value) }
+  out
+}
+
+fn reachable(arena: Array[Expr], starts: Array[Int], seen: Set[Int]) -> Set[Int] {
+  let mut seen = seen
+  let mut stack = starts
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let id = stack[last]
+    stack = stack[0..<last]
+    if seen.contains(id) { continue }
+    seen = seen.insert(id)
+    stack = stack.concat(arena[id].children)
+  }
+  seen
+}
+
+// Postorder of the parser: the inner of two nested forms ends first.
+fn position(end: Int, start: Int) -> Int { end * 2147483648 + (2147483647 - start) }
+
+// Macro calls, comptime blocks inside macros and macro definitions, in the
+// order the Rust parser reaches the end of each.
+fn hooks(program: Program) -> Array[Hook] {
+  let arena = program.arena
+  let mut bodies_of_macros: Array[Int] = []
+  for m in program.macros { bodies_of_macros = bodies_of_macros.push(m.body) }
+  let inside = reachable(arena, bodies_of_macros, Set.new())
+  let all = reachable(arena, roots(program), Set.new())
+  let mut out: Array[Hook] = []
+  for id in all {
+    let e = arena[id]
+    match e.kind {
+      Syntax.Expr(ExprKind.MacroCall(_)) => { out = out.push(Hook { order: position(e.span.end, e.span.start), id, macro_index: -1, in_macro: false }) },
+      Syntax.Expr(ExprKind.Comptime) if inside.contains(id) => { out = out.push(Hook { order: position(e.span.end, e.span.start), id, macro_index: -1, in_macro: true }) },
+      _ => (),
+    }
+  }
+  for i in 0..<program.macros.len() {
+    let end = arena[program.macros[i].body].span.end
+    out = out.push(Hook { order: position(end, -1), id: -1, macro_index: i, in_macro: false })
+  }
+  out.sort_by_key(fn(h: Hook) { h.order })
+}
+
+// Evaluate a closed predicate with known field values. An expression outside
+// the constant subset leaves the decision to the runtime constructor.
+pub fn known(program: Program, id: Int, fields: Map[String, Constant]) -> Option[Constant] {
+  let mut st = initial(program)
+  st.mode = Mode.Use
+  st.table = fields
+  match expr(st, id, 0) { Ok((_, v)) => Some(v), Err(_) => None }
+}
+
+fn initial(program: Program) -> St {
+  let mut aliases: Set[String] = Set.new()
+  for item in program.imports { aliases = aliases.insert(item.alias.text) }
+  let mut next = SYNTHETIC
+  let mut seen = false
+  for (range, _) in program.synthetic {
+    if !seen || range.end > next { next = range.end }
+    seen = true
+  }
+  St {
+    arena: program.arena,
+    trees: [],
+    templates: Map.new(),
+    generated: 0,
+    expansions: [],
+    consts: program.consts,
+    index: Map.new(),
+    values: [],
+    active: [],
+    elements: 0,
+    text: 0,
+    uses: Set.new(),
+    aliases,
+    table: Map.new(),
+    mode: Mode.Closed,
+    next,
+    arrays: [],
+    origins: [],
+    copied_elements: 0,
+    copied_text: 0,
+    deferred: [],
+  }
+}
+
+fn expand_all(program: Program, st: St) -> Result[St, Diagnostic] {
+  let mut st = st
+  for h in hooks(program) {
+    if h.macro_index >= 0 {
+      st = define(st, program.macros[h.macro_index])?
+    } else if h.in_macro {
+      st.mode = Mode.Closed
+      let span = st.arena[h.id].span
+      let (next, folded) = fold(st, h.id, braces(program, span))?
+      st = replace(next, h.id, folded)
+    } else {
+      st = expand(st, h.id)?
+    }
+  }
+  Ok(st)
+}
+
+fn record_uses(program: Program, st: St) -> St {
+  let mut names: Set[String] = Set.new()
+  for c in program.consts { names = names.insert(c.name.text) }
+  let mut st = st
+  let mut uses: Set[String] = Set.new()
+  for f in bodies(program) {
+    let params = params_of(f.signature)
+    for c in f.preconditions { uses = scan(st.arena, c, params, names, uses) }
+    let after = params.insert("result")
+    for c in f.postconditions { uses = scan(st.arena, c, after, names, uses) }
+    match f.measure {
+      Some(m) => { uses = scan(st.arena, m, params, names, uses) },
+      None => (),
+    }
+    uses = scan(st.arena, f.body, params, names, uses)
+  }
+  for c in program.consts { uses = scan(st.arena, c.value, Set.new(), names, uses) }
+  st.uses = uses
+  st
+}
+
+fn evaluate_consts(program: Program, st: St) -> Result[St, Diagnostic] {
+  let mut st = st
+  for i in 0..<st.consts.len() {
+    let c = st.consts[i]
+    if st.index.contains_key(c.name.text) {
+      return Err(diag("SHK-N002", c.name.span, "duplicate const '" + c.name.text + "'"))
+    }
+    st.index = st.index.insert(c.name.text, i)
+    if const_type(c.ty) == None {
+      return Err(diag("SHK-T001", type_span(c.ty, c.name.span), "a const has type Int, Nat, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them (for other values, declare a function or use a let binding)"))
+    }
+    st.values = st.values.push(None)
+  }
+  st.mode = Mode.Initializer
+  for i in 0..<st.consts.len() {
+    let (next, _) = constant(st, i, st.consts[i].name.span)?
+    st = next
+  }
+  let mut variants: Set[String] = Set.new()
+  for item in program.enums {
+    for v in item.variants { variants = variants.insert(v.name.text) }
+  }
+  let mut functions: Set[String] = Set.new()
+  for f in program.functions { functions = functions.insert(f.signature.name.text) }
+  for i in 0..<st.consts.len() {
+    let c = st.consts[i]
+    let n = c.name.text
+    let clash = if functions.contains(n) {
+      "a function"
+    } else if variants.contains(n) {
+      "an enum variant"
+    } else if n == "None" || n == "Some" || n == "Ok" || n == "Err" {
+      "a prelude constructor"
+    } else {
+      ""
+    }
+    if clash != "" {
+      return Err(diag("SHK-N002", c.name.span, "const '" + n + "' conflicts with " + clash))
+    }
+    match st.values[i] {
+      Some(v) => { st.table = st.table.insert(n, v) },
+      None => (),
+    }
+  }
+  Ok(st)
+}
+
+fn substitute(program: Program, st: St) -> Result[St, Diagnostic] {
+  let mut st = st
+  st.mode = Mode.Use
+  for f in bodies(program) {
+    let mut exprs = f.preconditions.concat(f.postconditions)
+    match f.measure {
+      Some(m) => { exprs = exprs.push(m) },
+      None => (),
+    }
+    for e in exprs.push(f.body) { st = visit(st, e)? }
+  }
+  Ok(st)
+}
+
+// The value of a constant as an expression: a literal at the initializer,
+// or an array whose elements keep their own spans.
+fn value_node(st: St, value: Constant, span: Span) -> (St, Int) {
+  match value {
+    Constant.Single(l) => literal_node(st, span, l),
+    Constant.Many(items) => {
+      let mut st = st
+      let mut children: Array[Int] = []
+      for (at, item) in items {
+        let (next, id) = value_node(st, item, at)
+        st = next
+        children = children.push(id)
+      }
+      push(st, span, Syntax.Expr(ExprKind.Array), children)
+    },
+  }
+}
+
+// `shiki_syntax::parse_file` after `parser.parse_syntax`.
+pub fn evaluate(program: Program) -> Result[Evaluated, Diagnostic] {
+  let st = initial(program)
+  let st = expand_all(program, st)?
+  let st = record_uses(program, st)
+  let has_consts = !st.consts.is_empty()
+  let has_blocks = reachable(st.arena, roots(program), Set.new()).iter().any(fn(id: Int) { st.arena[id].kind == Syntax.Expr(ExprKind.Comptime) })
+  let mut st = st
+  if has_consts || !st.uses.is_empty() || has_blocks {
+    st = evaluate_consts(program, st)?
+    st = substitute(program, st)?
+  }
+  // A block that no function reaches is not evaluated and stays a block.
+  for id in 0..<st.arena.len() {
+    if st.arena[id].kind == Syntax.Expr(ExprKind.Comptime) {
+      st.arena[id] = Expr { kind: Syntax.Expr(ExprKind.Block), ..st.arena[id] }
+    }
+  }
+  let mut values: Array[(String, Constant)] = []
+  let mut consts: Array[ast.Const] = []
+  for i in 0..<st.consts.len() {
+    let c = st.consts[i]
+    match st.values[i] {
+      Some(v) => {
+        let (next, root) = value_node(st, v, st.arena[c.value].span)
+        st = next
+        values = values.push((c.name.text, v))
+        consts = consts.push(ast.Const { value: root, ..c })
+      },
+      None => (),
+    }
+  }
+  let evaluated = Program { arena: st.arena, macros: [], consts, synthetic: program.synthetic.concat(st.origins), ..program }
+  Ok(Evaluated {
+    program: compact(evaluated),
+    values,
+    deferred: st.deferred.sort_by_key(fn(s: Span) { s.start }),
+    arrays: st.arrays.sort_by_key(fn(s: Span) { s.start }),
+    expansions: st.expansions,
+  })
+}
+
+// ---------------------------------------------------------------- compaction
+
+struct Packed { arena: Array[Expr], map: Map[Int, Int] }
+
+fn pack(old: Array[Expr], p: Packed, id: Int) -> Packed {
+  if p.map.contains_key(id) {
+    return p
+  }
+  let e = old[id]
+  let mut p = p
+  for c in e.children { p = pack(old, p, c) }
+  let mut children: Array[Int] = []
+  for c in e.children { children = children.push(p.map.get(c).unwrap()) }
+  let kind = match e.kind {
+    Syntax.Expr(ExprKind.Match(arms)) => {
+      let mut out: Array[ast.Arm] = []
+      for arm in arms {
+        p = pack(old, p, arm.pattern)
+        p = pack(old, p, arm.body)
+        let guard = match arm.guard {
+          Some(g) => {
+            p = pack(old, p, g)
+            Some(p.map.get(g).unwrap())
+          },
+          None => None,
+        }
+        out = out.push(ast.Arm { pattern: p.map.get(arm.pattern).unwrap(), guard, body: p.map.get(arm.body).unwrap(), ..arm })
+      }
+      Syntax.Expr(ExprKind.Match(out))
+    },
+    Syntax.Pat(Pattern.Slice(before, rest, after)) => {
+      let mut b: Array[Int] = []
+      for x in before {
+        p = pack(old, p, x)
+        b = b.push(p.map.get(x).unwrap())
+      }
+      let r = match rest {
+        Some(x) => {
+          p = pack(old, p, x)
+          Some(p.map.get(x).unwrap())
+        },
+        None => None,
+      }
+      let mut a: Array[Int] = []
+      for x in after {
+        p = pack(old, p, x)
+        a = a.push(p.map.get(x).unwrap())
+      }
+      Syntax.Pat(Pattern.Slice(b, r, a))
+    },
+    other => other,
+  }
+  p.arena = p.arena.push(Expr { span: e.span, kind, children })
+  p.map = p.map.insert(id, p.arena.len() - 1)
+  p
+}
+
+fn packed(old: Array[Expr], p: Packed, id: Int) -> (Packed, Int) {
+  let p = pack(old, p, id)
+  let n = p.map.get(id).unwrap()
+  (p, n)
+}
+
+fn pack_all(old: Array[Expr], p: Packed, ids: Array[Int]) -> (Packed, Array[Int]) {
+  let mut p = p
+  let mut out: Array[Int] = []
+  for id in ids {
+    let (next, n) = packed(old, p, id)
+    p = next
+    out = out.push(n)
+  }
+  (p, out)
+}
+
+fn pack_option(old: Array[Expr], p: Packed, id: Option[Int]) -> (Packed, Option[Int]) {
+  match id {
+    Some(x) => {
+      let (p, n) = packed(old, p, x)
+      (p, Some(n))
+    },
+    None => (p, None),
+  }
+}
+
+fn pack_prototype(old: Array[Expr], p: Packed, s: Prototype) -> (Packed, Prototype) {
+  let mut p = p
+  let mut params: Array[ast.Param] = []
+  for param in s.params {
+    let (next, d) = pack_option(old, p, param.default_value)
+    p = next
+    params = params.push(ast.Param { default_value: d, ..param })
+  }
+  (p, Prototype { params, ..s })
+}
+
+fn pack_function(old: Array[Expr], p: Packed, f: Function) -> (Packed, Function) {
+  let (p, signature) = pack_prototype(old, p, f.signature)
+  let (p, preconditions) = pack_all(old, p, f.preconditions)
+  let (p, postconditions) = pack_all(old, p, f.postconditions)
+  let (p, measure) = pack_option(old, p, f.measure)
+  let (p, body) = packed(old, p, f.body)
+  (p, Function { signature, preconditions, postconditions, measure, body, ..f })
+}
+
+fn pack_functions(old: Array[Expr], p: Packed, items: Array[Function]) -> (Packed, Array[Function]) {
+  let mut p = p
+  let mut out: Array[Function] = []
+  for f in items {
+    let (next, g) = pack_function(old, p, f)
+    p = next
+    out = out.push(g)
+  }
+  (p, out)
+}
+
+// Renumber the reachable nodes in postorder, so that children again
+// precede their parents, and drop the nodes the stage replaced.
+fn compact(program: Program) -> Program {
+  let old = program.arena
+  let p = Packed { arena: [], map: Map.new() }
+  let (p, functions) = pack_functions(old, p, program.functions)
+  let mut p = p
+  let mut impls: Array[ast.Impl] = []
+  for item in program.impls {
+    let (next, methods) = pack_functions(old, p, item.methods)
+    p = next
+    impls = impls.push(ast.Impl { methods, ..item })
+  }
+  let mut traits: Array[ast.Trait] = []
+  for item in program.traits {
+    let (next, defaults) = pack_functions(old, p, item.defaults)
+    let mut next = next
+    let mut methods: Array[Prototype] = []
+    for m in item.methods {
+      let (after, s) = pack_prototype(old, next, m)
+      next = after
+      methods = methods.push(s)
+    }
+    p = next
+    traits = traits.push(ast.Trait { defaults, methods, ..item })
+  }
+  let mut structs: Array[ast.Struct] = []
+  for item in program.structs {
+    let (next, invariants) = pack_all(old, p, item.invariants)
+    let mut next = next
+    let mut fields: Array[ast.Field] = []
+    for field in item.fields {
+      let (after, d) = pack_option(old, next, field.default_value)
+      next = after
+      fields = fields.push(ast.Field { default_value: d, ..field })
+    }
+    p = next
+    structs = structs.push(ast.Struct { invariants, fields, ..item })
+  }
+  let mut consts: Array[ast.Const] = []
+  for c in program.consts {
+    let (next, value) = packed(old, p, c.value)
+    p = next
+    consts = consts.push(ast.Const { value, ..c })
+  }
+  Program { arena: p.arena, functions, impls, traits, structs, consts, ..program }
+}
+
+// ---------------------------------------------------------------- output
+
+pub fn describe_constant(value: Constant) -> String {
+  match value {
+    Constant.Single(l) => lexer.describe_literal(l),
+    Constant.Many(items) => {
+      let mut parts: Array[String] = []
+      for (_, item) in items { parts = parts.push(describe_constant(item)) }
+      "[" + parts.join(",") + "]"
+    },
+  }
+}
+
+// `ast.describe_program` of the result, then the expansions, the uses of
+// array constants and the deferred blocks.
+pub fn describe(e: Evaluated) -> Array[String] {
+  let mut lines = ast.describe_program(e.program)
+  for x in e.expansions {
+    lines = lines.push(format("expansion {} {} {} {} {}", x.call.start, x.call.end, x.reference.start, x.reference.end, x.name))
+  }
+  for s in e.arrays { lines = lines.push(format("array {} {}", s.start, s.end)) }
+  for s in e.deferred { lines = lines.push(format("deferred {} {}", s.start, s.end)) }
+  lines
+}
+
+// ---------------------------------------------------------------- tests
+
+fn run(source: String) -> Result[Evaluated, Diagnostic] {
+  evaluate(parser.parse_syntax(source)?)
+}
+
+fn failure(source: String) -> String {
+  match run(source) {
+    Ok(_) => "ok",
+    Err(d) => format("{} {} {} {}", d.code, d.start, d.end, d.message),
+  }
+}
+
+@test
+fn folds_constants_and_blocks() {
+  let e = run("const A: Int = 2 * 3\nconst B: Array[Int] = [A, comptime { A + 1 }]\nfn f() -> Int { comptime { let mut i = 0; while i < A { i += 1 }; i } + B[1] }").unwrap()
+  assert describe_constant(e.values[0].1) == "int 6"
+  assert describe_constant(e.values[1].1) == "[int 6,int 7]"
+  assert e.arrays.len() == 1
+  assert e.deferred.is_empty()
+}
+
+@test
+fn expands_hygienic_macros() {
+  let e = run("macro sq(x: Int) -> Int { let y = x; y * y }\nfn f() -> Int { sq!(3) }").unwrap()
+  assert e.expansions.len() == 1
+  assert e.program.macros.is_empty()
+  let lines = describe(e)
+  assert lines.contains("Stmt Let $m0_61_0 9 10 false false")
+  assert lines.contains("Stmt Let $m0_61_1 30 31 false false")
+}
+
+@test
+fn defers_calls_and_reports_limits() {
+  let e = run("fn g() -> Int { 1 }\nfn f() -> Int { comptime { g() } }").unwrap()
+  assert e.deferred.len() == 1
+  assert failure("fn f() -> Int { comptime { 1 / 0 } }") == "SHK-C003 27 32 compile-time division by zero"
+  assert failure("fn f() { comptime { let mut i = 0; while true { i += 1 } } }") == "SHK-C002 46 56 compile-time size, depth or evaluation limit exceeded"
+  assert failure("const A: Int = B\nconst B: Int = A") == "SHK-C004 32 33 cyclic const initializer: A -> B -> A; give one of them a literal value"
+  assert failure("const A: Int = Int.MAX + 1") == "SHK-C003 15 26 const Int overflow or invalid shift"
+  assert failure("fn f() -> Int { comptime { [1, 2][5] } }") == "SHK-C003 34 35 compile-time array index out of bounds"
+  assert failure("macro m(x: Int) -> Int { x }\nfn f() -> Int { m!(1, 2) }") == "SHK-T002 45 53 expected 1 macro arguments, found 2"
+}
+
+@test
+fn reports_checked_arithmetic() {
+  assert int_pow(2, 62) == Some(4611686018427387904)
+  assert int_pow(2, 63) == None
+  assert int_pow(-1, 9999999999) == Some(-1)
+  assert int_op("<<", 1, 64) == None
+}
+
+// Stage 2. The checking walk carries types and visits both sides of branches.
+// Execution uses the same scopes but takes only the selected path.
+struct Value { bytes: Int, ty: String, form: ExprKind, items: Array[Value] }
+struct Binding { name: String, value: Value, mutable: Bool }
+struct Machine {
+  origin: Span,
+  owner: String,
+  checking: Bool,
+  stack: Array[Binding],
+  depth: Int,
+  fuel: Int,
+  loops: Int,
+  flow: String,
+}
+
+fn field_value(c: Constant) -> Value {
+  match c {
+    Constant.Single(l) => atom(l),
+    Constant.Many(items) => {
+      let mut xs: Array[Value] = []
+      for (_, v) in items { xs = xs.push(field_value(v)) }
+      Value { bytes: 8, ty: "Array", form: ExprKind.Array, items: xs }
+    },
+  }
+}
+
+// Unsupported or nonconstant predicates remain runtime checks.
+pub fn disproved(p: Program, id: Int, fields: Map[String, Constant]) -> Bool {
+  let mut stack: Array[Binding] = []
+  for (name, c) in fields.entries() { stack = stack.push(Binding { name, value: field_value(c), mutable: false }) }
+  let m = Machine { origin: p.arena[id].span, owner: "", checking: false, stack, depth: 0, fuel: 200000, loops: 0, flow: "" }
+  match execute(p, m, id) {
+    Ok((_, v)) => v.form == ExprKind.Lit(Literal.Bool(false)),
+    Err(_) => false,
+  }
+}
+
+fn abstract_value(ty: String) -> Value { Value { bytes: 8, ty, form: ExprKind.Unit, items: [] } }
+fn atom(l: Literal) -> Value { Value { bytes: match l { Literal.Text(s) => if s.byte_len() < 16 { 16 } else { s.byte_len() }, _ => 8 }, ty: type_of(l), form: ExprKind.Lit(l), items: [] } }
+fn unit_value() -> Value { abstract_value("Unit") }
+fn truth(v: Value) -> Bool { v.form == ExprKind.Lit(Literal.Bool(true)) }
+fn declared(t: TypeExpr) -> String {
+  match t.kind {
+    TypeKind.Named(n, _) => if n.text == "I64" { "Int" } else { n.text },
+    TypeKind.Tuple(_) => "@tuple",
+    _ => "",
+  }
+}
+fn require_type(v: Value, ty: String, span: Span) -> Result[Unit, Diagnostic] {
+  if ty != "" && v.ty != "" && v.ty != ty {
+    return Err(diag("SHK-T001", span, format("expected {}, found {}", ty, v.ty)))
+  }
+  Ok(())
+}
+fn lookup_slot(m: Machine, name: String) -> Option[Int] {
+  if name == "_" {
+    return None
+  }
+  let mut i = m.stack.len()
+  while i > 0 {
+    i -= 1
+    if m.stack[i].name == name {
+      return Some(i)
+    }
+  }
+  None
+}
+// Only the deferred block remaps name, mutability and effect errors.
+// Called functions retain the diagnostics of their declarations.
+fn declaration_error(m: Machine, code: String, at: Span, message: String) -> Diagnostic {
+  diag(if m.depth == 0 { "SHK-C001" } else { code }, at, message)
+}
+fn effect_error(m: Machine, at: Span, label: String) -> Diagnostic {
+  declaration_error(m, "SHK-E001", at, format("call requires the {} effect; add effects {{ {} }} to the signature of fn {}", label, label, m.owner))
+}
+fn operator(m: Machine, op: String, a: Value, b: Value, at: Span) -> Result[Value, Diagnostic] {
+  let compare = ["==", "!=", "<", ">", "<=", ">="].contains(op)
+  if m.checking {
+    if a.ty != "" && b.ty != "" && a.ty != b.ty {
+      return Err(diag("SHK-T001", at, format("operator '{}' needs operands of one type, found {} and {}", op, a.ty, b.ty)))
+    }
+    return Ok(abstract_value(if compare { "Bool" } else { a.ty }))
+  }
+  match (a.form, b.form) {
+    (ExprKind.Lit(x), ExprKind.Lit(y)) => {
+      match scalar_binary(op, x, y, at, false) {
+        Ok(l) => Ok(atom(l)),
+        Err(d) if d.code == "SHK-C002" => Err(limit(m.origin)),
+        Err(d) if d.message == "const division by zero" => Err(arithmetic(at, "division by zero")),
+        Err(d) if d.message == "const Int overflow or invalid shift" => Err(arithmetic(at, "integer overflow")),
+        Err(d) => Err(d),
+      }
+    },
+    _ if op == "==" || op == "!=" => Ok(atom(Literal.Bool((a == b) == (op == "==")))),
+    _ => Err(unsupported(at, "invalid operands")),
+  }
+}
+
+// Source locations belong to expressions, not to the identity of a value.
+fn value_name(text: String) -> Name { Name { text, span: Span { start: 0, end: 0 } } }
+
+fn invoke(p: Program, m: Machine, n: Name, args: Array[Value], ids: Array[Int]) -> Result[(Machine, Value), Diagnostic] {
+  let name = n.text
+  if ["print", "println", "eprintln"].contains(name) {
+    return Err(effect_error(m, n.span, "Console"))
+  }
+  if name.starts_with("Fs.") {
+    return Err(declaration_error(m, "SHK-E002", n.span, format("{} is an async host operation: call it as `await {}(...)` inside an async fn that declares the Async effect", name, name)))
+  }
+  for f in p.functions {
+    let sig = f.signature
+    if sig.name.text != name { continue }
+    if sig.asynchronous {
+      return Err(declaration_error(m, "SHK-E002", n.span, "consume async calls directly with await or a scoped task operation"))
+    }
+    for label in sig.effect_row.labels {
+      return Err(effect_error(m, n.span, label.text))
+    }
+    if f.extern_c || sig.effect_row.tail != None {
+      return Err(unsupported(n.span, "expected a pure function"))
+    }
+    if args.len() != sig.params.len() {
+      return Err(diag("SHK-T002", n.span, format("'{}' expects {} argument(s), found {}", name, sig.params.len(), args.len())))
+    }
+    let mut stack: Array[Binding] = []
+    for i in 0..<args.len() {
+      let param = sig.params[i]
+      match param.annotation {
+        Some(t) => require_type(args[i], declared(t), p.arena[ids[i]].span)?,
+        None => (),
+      }
+      stack = stack.push(Binding { name: param.name.text, value: args[i], mutable: param.mutable })
+    }
+    if m.checking {
+      let ty = match sig.result { Some(t) => declared(t), None => "Unit" }
+      return Ok((m, abstract_value(ty)))
+    }
+    if m.depth >= 64 {
+      return Err(limit(m.origin))
+    }
+    let frame = Machine { stack, depth: m.depth + 1, loops: 0, owner: name, ..m }
+    let (done, result) = execute(p, frame, f.body)?
+    return Ok((Machine { fuel: done.fuel, ..m }, result))
+  }
+  construct_variant(p, m, n, args)
+}
+
+fn construct_variant(p: Program, m: Machine, n: Name, args: Array[Value]) -> Result[(Machine, Value), Diagnostic] {
+  let name = n.text
+  for en in p.enums {
+    for variant in en.variants {
+      if name == variant.name.text || name == en.name.text + "." + variant.name.text {
+        let expected = variant.fields.len()
+        if args.len() != expected {
+          return Err(diag("SHK-T002", n.span, format("'{}' expects {} argument(s), found {}", name, expected, args.len())))
+        }
+        let tag = value_name(variant.name.text)
+        let form = if args.is_empty() { ExprKind.Var(tag) } else { ExprKind.Call(tag) }
+        return Ok((m, Value { bytes: item_bytes(args), ty: en.name.text, form, items: args }))
+      }
+    }
+  }
+  if ["Some", "None", "Ok", "Err"].contains(name) {
+    let expected = if name == "None" { 0 } else { 1 }
+    if args.len() != expected {
+      return Err(diag("SHK-T002", n.span, format("'{}' expects {} argument(s), found {}", name, expected, args.len())))
+    }
+    let tag = value_name(name)
+    let form = if args.is_empty() { ExprKind.Var(tag) } else { ExprKind.Call(tag) }
+    return Ok((m, Value { bytes: item_bytes(args), ty: if name == "Some" || name == "None" { "Option" } else { "Result" }, form, items: args }))
+  }
+  Err(declaration_error(m, "SHK-N001", n.span, format("unknown name '{}'", name)))
+}
+
+fn bind_pattern(p: Program, m: Machine, id: Int, v: Value) -> Option[Machine] {
+  let e = p.arena[id]
+  let mut m = m
+  match e.kind {
+    Syntax.Pat(Pattern.Wild) => return Some(m),
+    Syntax.Pat(Pattern.Bind(n)) => {
+      if n.text != "_" { m.stack = m.stack.push(Binding { name: n.text, value: v, mutable: false }) }
+      return Some(m)
+    },
+    Syntax.Pat(Pattern.Lit(l)) => return if m.checking || v.form == ExprKind.Lit(l) { Some(m) } else { None },
+    Syntax.Pat(Pattern.Variant(n)) => {
+      let tag = match v.form { ExprKind.Call(t) => t.text, ExprKind.Var(t) => t.text, _ => "" }
+      let parts = n.text.split(".")
+      if !m.checking && parts[parts.len() - 1] != tag {
+        return None
+      }
+    },
+    Syntax.Pat(Pattern.Tuple) => (),
+    _ => return None,
+  }
+  if !m.checking && v.items.len() != e.children.len() {
+    return None
+  }
+  for i in 0..<e.children.len() {
+    let item = if m.checking { abstract_value("") } else { v.items[i] }
+    m = match bind_pattern(p, m, e.children[i], item) { Some(next) => next, None => return None }
+  }
+  Some(m)
+}
+
+fn display_value(v: Value) -> String {
+  match v.form {
+    ExprKind.Lit(Literal.Int(x)) => x.to_string(),
+    ExprKind.Lit(Literal.Bool(x)) => x.to_string(),
+    ExprKind.Lit(Literal.Float(x)) => x.to_string(),
+    ExprKind.Lit(Literal.Text(x)) => x,
+    ExprKind.Lit(Literal.Character(x)) => x.to_string(),
+    _ => v.ty,
+  }
+}
+
+fn execute(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), Diagnostic] {
+  let (done, v) = execute_at(p, state, id)?
+  if !state.checking {
+    if v.bytes > 262144 || v.items.len() > 4096 {
+      return Err(limit(state.origin))
+    }
+    match v.form {
+      ExprKind.Lit(Literal.Text(_)) if v.bytes > 65536 => return Err(limit(state.origin)),
+      _ => (),
+    }
+  }
+  Ok((done, v))
+}
+
+fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), Diagnostic] {
+  let e = p.arena[id]
+  let at = e.span
+  let c = e.children
+  let mut m = state
+  if !m.checking && is_tail(e) {
+    if m.fuel == 0 {
+      return Err(limit(m.origin))
+    }
+    m.fuel -= 1
+  }
+  let forbidden = unsupported(at, "this construct is not allowed directly inside a comptime block; move it into a pure function and call that function from comptime")
+  let kind = match e.kind {
+    Syntax.Stmt(Statement.Bind) => {
+      let (next, v) = execute(p, m, c[c.len() - 1])?
+      if next.flow != "" {
+        return Ok((next, v))
+      }
+      return match bind_pattern(p, next, c[0], v) {
+        Some(bound) => Ok((bound, unit_value())),
+        None => Err(unsupported(at, "pattern does not match")),
+      }
+    },
+    Syntax.Stmt(Statement.Let(n, _, mutable)) => {
+      let (next, v) = execute(p, m, c[c.len() - 1])?
+      if next.flow != "" {
+        return Ok((next, v))
+      }
+      m = next
+      if c.len() == 2 {
+        match p.arena[c[0]].kind {
+          Syntax.Annotation(t) => require_type(v, declared(t), p.arena[c[1]].span)?,
+          _ => (),
+        }
+      }
+      if n.text != "_" { m.stack = m.stack.push(Binding { name: n.text, value: v, mutable }) }
+      return Ok((m, unit_value()))
+    },
+    Syntax.Stmt(Statement.Assign(op)) => {
+      let target = p.arena[c[0]]
+      let indexed = target.kind == Syntax.PlaceIndex
+      let root = if indexed { p.arena[target.children[0]] } else { target }
+      let n = match kind_of(root) { Some(ExprKind.Var(name)) => name, _ => return Err(forbidden) }
+      let slot = match lookup_slot(m, n.text) { Some(i) => i, None => return Err(declaration_error(m, "SHK-N001", n.span, format("unknown name '{}'", n.text))) }
+      let local = m.stack[slot]
+      if !local.mutable {
+        return Err(declaration_error(m, "SHK-T004", n.span, format("'{}' is immutable; declare it with `let mut {} = ...` to assign to it (for a parameter, shadow it with `let mut {} = {}`)", n.text, n.text, n.text, n.text)))
+      }
+      let mut index = 0
+      let mut old = local.value
+      if indexed {
+        require_type(old, "Array", root.span)?
+        let pos = target.children[1]
+        let (after, key) = execute(p, m, pos)?
+        if after.flow != "" {
+          return Ok((after, key))
+        }
+        m = after
+        require_type(key, "Int", p.arena[pos].span)?
+        if m.checking { old = if old.items.is_empty() { abstract_value("") } else { old.items[0] } }
+        else {
+          index = match key.form { ExprKind.Lit(Literal.Int(i)) => i, _ => return Err(forbidden) }
+          if index < 0 || index >= old.items.len() {
+            return Err(arithmetic(p.arena[pos].span, format("index {} out of bounds for length {}", index, old.items.len())))
+          }
+          old = old.items[index]
+        }
+      }
+      let (next, v) = execute(p, m, c[1])?
+      if next.flow != "" {
+        return Ok((next, v))
+      }
+      m = next
+      require_type(v, old.ty, p.arena[c[1]].span)?
+      let value = if op == "=" { v } else { operator(m, op[0..<(op.len() - 1)], old, v, n.span)? }
+      if !m.checking && value.ty == "String" && value.bytes > 65536 {
+        return Err(limit(m.origin))
+      }
+      if indexed {
+        if !m.checking {
+          let mut array = m.stack[slot].value
+          // The RHS may have reassigned the array.
+          if index >= array.items.len() {
+            return Err(arithmetic(p.arena[target.children[1]].span, format("index {} out of bounds for length {}", index, array.items.len())))
+          }
+          array.bytes += value.bytes - array.items[index].bytes
+          array.items[index] = value
+          if array.bytes > 262144 {
+            return Err(limit(m.origin))
+          }
+          m.stack[slot] = Binding { value: array, ..local }
+        }
+      } else { m.stack[slot] = Binding { value, ..local } }
+      return Ok((m, unit_value()))
+    },
+    Syntax.Stmt(Statement.Discard) => {
+      let (next, v) = execute(p, m, c[0])?
+      return Ok((next, if next.flow == "" { unit_value() } else { v }))
+    },
+    Syntax.Stmt(Statement.Assert) => {
+      let test_expr = p.arena[c[0]]
+      match kind_of(test_expr) {
+        Some(ExprKind.Binary(op)) if ["==", "!=", "<", ">", "<=", ">="].contains(op) => {
+          let (next, a) = execute(p, m, test_expr.children[0])?
+          if next.flow != "" {
+            return Ok((next, a))
+          }
+          let (done, b) = execute(p, next, test_expr.children[1])?
+          if done.flow != "" {
+            return Ok((done, b))
+          }
+          let result = operator(done, op, a, b, test_expr.span)?
+          if !m.checking && !truth(result) {
+            return Err(arithmetic(test_expr.span, format("assertion failed: left {} right; left: {}, right: {}", op, display_value(a), display_value(b))))
+          }
+          return Ok((done, unit_value()))
+        },
+        _ => (),
+      }
+      let (next, test) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, test))
+      }
+      require_type(test, "Bool", p.arena[c[0]].span)?
+      if !m.checking && !truth(test) {
+        return Err(arithmetic(p.arena[c[0]].span, "assertion failed"))
+      }
+      return Ok((next, unit_value()))
+    },
+    Syntax.Expr(k) => k,
+    _ => return Err(forbidden),
+  }
+  match kind {
+    ExprKind.Unit => return Ok((m, unit_value())),
+    ExprKind.Lit(l) => return Ok((m, atom(l))),
+    ExprKind.Var(n) => {
+      match float_limit(n.text) {
+        Some(x) => return Ok((m, atom(Literal.Float(x)))),
+        None => (),
+      }
+      if n.text == "Int.MAX" || n.text == "I64.MAX" {
+        return Ok((m, atom(Literal.Int(9223372036854775807))))
+      }
+      if n.text == "Int.MIN" || n.text == "I64.MIN" {
+        return Ok((m, atom(Literal.Int(-9223372036854775807 - 1))))
+      }
+      match lookup_slot(m, n.text) {
+        Some(i) => return Ok((m, m.stack[i].value)),
+        None => (),
+      }
+      for f in p.functions {
+        let sig = f.signature
+        if sig.name.text != n.text { continue }
+        if !m.checking {
+          return Err(unsupported(m.origin, "comptime block produced a value that cannot be materialized at compile time"))
+        }
+        let mut params: Array[String] = []
+        for param in sig.params { params = params.push(match param.annotation { Some(t) => declared(t), None => "_" }) }
+        let result = match sig.result { Some(t) => declared(t), None => "Unit" }
+        return Ok((m, abstract_value(format("fn({}) -> {}", params.join(", "), result))))
+      }
+      return construct_variant(p, m, n, [])
+    },
+    ExprKind.Block => {
+      let base = m.stack.len()
+      let mut result = unit_value()
+      for child in c {
+        let (next, v) = execute(p, m, child)?
+        m = next
+        result = v
+        if m.flow != "" { break }
+      }
+      m.stack = m.stack[0..<base]
+      return Ok((m, result))
+    },
+    ExprKind.If => {
+      let (next, cond) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, cond))
+      }
+      require_type(cond, "Bool", p.arena[c[0]].span)?
+      if m.checking {
+        let (_, a) = execute(p, next, c[1])?
+        if c.len() == 3 {
+          let (_, b) = execute(p, next, c[2])?
+          require_type(b, a.ty, p.arena[c[2]].span)?
+          return Ok((next, if a.ty == "" { b } else { a }))
+        }
+        return Ok((next, unit_value()))
+      }
+      if truth(cond) {
+        return execute(p, next, c[1])
+      }
+      if c.len() == 3 {
+        return execute(p, next, c[2])
+      }
+      return Ok((next, unit_value()))
+    },
+    ExprKind.Match(arms) => {
+      let (next, value) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, value))
+      }
+      m = next
+      let base = m.stack.len()
+      let mut result = abstract_value("")
+      for arm in arms {
+        let mut scope = match bind_pattern(p, m, arm.pattern, value) {
+          Some(s) => s,
+          None => if m.checking { m } else { continue },
+        }
+        match arm.guard {
+          Some(g) => {
+            let (after, cond) = execute(p, scope, g)?
+            if after.flow != "" {
+              return Ok((after, cond))
+            }
+            require_type(cond, "Bool", p.arena[g].span)?
+            scope = after
+            if !m.checking && !truth(cond) {
+              m.fuel = after.fuel
+              continue
+            }
+          },
+          None => (),
+        }
+        let (done, v) = execute(p, scope, arm.body)?
+        if !m.checking {
+          return Ok((Machine { stack: done.stack[0..<base], ..done }, v))
+        }
+        require_type(v, result.ty, p.arena[arm.body].span)?
+        result = v
+      }
+      if m.checking {
+        return Ok((m, result))
+      }
+      return Err(unsupported(at, "non-exhaustive match"))
+    },
+    ExprKind.For(_) if m.depth > 0 => {
+      let source = p.arena[c[1]]
+      let mut items: Array[Value] = []
+      let mut index = 0
+      let mut end = 0
+      let mut range = false
+      let mut inclusive = false
+      match kind_of(source) {
+        Some(ExprKind.Binary(op)) if op == "..<" || op == "..=" => {
+          inclusive = op == "..="
+          range = true
+          let (next, low) = execute(p, m, source.children[0])?
+          if next.flow != "" {
+            return Ok((next, low))
+          }
+          let (done, high) = execute(p, next, source.children[1])?
+          if done.flow != "" {
+            return Ok((done, high))
+          }
+          m = done
+          if !m.checking {
+            index = match low.form { ExprKind.Lit(Literal.Int(x)) => x, _ => return Err(forbidden) }
+            end = match high.form { ExprKind.Lit(Literal.Int(x)) => x, _ => return Err(forbidden) }
+          }
+        },
+        _ => {
+          let (next, seq) = execute(p, m, c[1])?
+          if next.flow != "" {
+            return Ok((next, seq))
+          }
+          m = next
+          require_type(seq, "Array", source.span)?
+          items = seq.items
+          end = items.len()
+        },
+      }
+      let base = m.stack.len()
+      m.loops += 1
+      while m.checking || index < end || (inclusive && index == end) {
+        let item = if range { atom(Literal.Int(index)) } else if m.checking { abstract_value("") } else { items[index] }
+        let scope = match bind_pattern(p, m, c[0], item) { Some(bound) => bound, None => return Err(forbidden) }
+        let (done, v) = execute(p, scope, c[c.len() - 1])?
+        if done.flow == "return" {
+          return Ok((done, v))
+        }
+        m = Machine { stack: done.stack[0..<base], flow: "", ..done }
+        if m.checking || done.flow == "break" || index == end { break }
+        index += 1
+      }
+      m.loops -= 1
+      return Ok((m, unit_value()))
+    },
+    ExprKind.While(_) | ExprKind.Loop(_) => {
+      m.loops += 1
+      while true {
+        if c.len() >= 2 {
+          let (next, cond) = execute(p, m, c[0])?
+          if next.flow != "" {
+            return Ok((next, cond))
+          }
+          m = next
+          require_type(cond, "Bool", p.arena[c[0]].span)?
+          if !m.checking && !truth(cond) { break }
+        }
+        let (next, v) = execute(p, m, c[c.len() - 1])?
+        m = next
+        if m.flow == "return" {
+          return Ok((m, v))
+        }
+        let stop = m.flow == "break"
+        m.flow = ""
+        if stop || m.checking { break }
+      }
+      m.loops -= 1
+      return Ok((m, unit_value()))
+    },
+    ExprKind.Break | ExprKind.Continue => {
+      if m.loops == 0 {
+        return Err(diag("SHK-T005", at, "break and continue must be inside a loop body (for, while or loop)"))
+      }
+      if m.checking {
+        return Ok((m, abstract_value("")))
+      }
+      m.flow = if kind == ExprKind.Break { "break" } else { "continue" }
+      return Ok((m, unit_value()))
+    },
+    ExprKind.Return if m.depth > 0 => {
+      let (next, v) = if c.is_empty() { (m, unit_value()) } else { execute(p, m, c[0])? }
+      if m.checking {
+        return Ok((next, abstract_value("")))
+      }
+      return Ok((Machine { flow: "return", ..next }, v))
+    },
+    ExprKind.Return | ExprKind.For(_) | ExprKind.Try | ExprKind.Closure(_, _, _, _, _, _) => return Err(forbidden),
+    ExprKind.Unary("await") if m.depth > 0 => return Err(diag("SHK-E002", at, "await requires an async fn")),
+    ExprKind.Unary(op) if ["await", "yield", "defer", "errdefer"].contains(op) => return Err(unsupported(at, format("'{}' is not allowed inside a comptime block", op))),
+    ExprKind.Binary(op) => {
+      let (next, a) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, a))
+      }
+      if op == "&&" || op == "||" { require_type(a, "Bool", p.arena[c[0]].span)? }
+      if m.checking && !["==", "!=", "&&", "||"].contains(op) {
+        if a.ty == "Bool" {
+          return Err(diag("SHK-T001", p.arena[c[0]].span, format("operator '{}' is not defined for Bool", op)))
+        }
+        if a.ty == "F64" && ["&", "|", "^", "<<", ">>"].contains(op) {
+          return Err(diag("SHK-T001", p.arena[c[0]].span, format("operator '{}' is not defined for F64", op)))
+        }
+      }
+      if !m.checking && ((op == "&&" && !truth(a)) || (op == "||" && truth(a))) {
+        return Ok((next, a))
+      }
+      let (done, b) = execute(p, next, c[1])?
+      if done.flow != "" {
+        return Ok((done, b))
+      }
+      if m.checking { require_type(b, a.ty, p.arena[c[1]].span)? }
+      return Ok((done, operator(done, op, a, b, at)?))
+    },
+    ExprKind.Method(n) => {
+      match kind_of(p.arena[c[0]]) {
+        Some(ExprKind.Var(ns)) if ns.text == "Fs" => {
+          let name = "Fs." + n.text
+          return Err(declaration_error(m, "SHK-E002", at, format("{} is an async host operation: call it as `await {}(...)` inside an async fn that declares the Async effect", name, name)))
+        },
+        _ => (),
+      }
+    },
+    _ => (),
+  }
+  let mut args: Array[Value] = []
+  let mut ids: Array[Int] = []
+  for child in c {
+    if !is_tail(p.arena[child]) { continue }
+    let (next, v) = execute(p, m, child)?
+    m = next
+    if m.flow != "" {
+      return Ok((m, v))
+    }
+    args = args.push(v)
+    ids = ids.push(child)
+  }
+  match kind {
+    ExprKind.Call(n) if n.text == "panic" && args.len() == 1 => {
+      require_type(args[0], "String", p.arena[ids[0]].span)?
+      if m.checking {
+        return Ok((m, abstract_value("")))
+      }
+      return Err(arithmetic(at, display_value(args[0])))
+    },
+    ExprKind.Call(n) => return invoke(p, m, n, args, ids),
+    ExprKind.Array | ExprKind.Tuple => {
+      if m.checking && kind == ExprKind.Array && !args.is_empty() {
+        for i in 1..<args.len() { require_type(args[i], args[0].ty, p.arena[ids[i]].span)? }
+      }
+      let ty = if kind == ExprKind.Array { "Array" } else { "@tuple" }
+      return Ok((m, Value { bytes: item_bytes(args), ty, form: kind, items: args }))
+    },
+    ExprKind.Record(record, _, n, keys) => {
+      let mut ordered: Array[String] = []
+      let mut fields: Array[Value] = []
+      for def in p.structs {
+        if def.name.text != n.text { continue }
+        if record == ast.RecordKind.Update { require_type(args[keys.len()], n.text, p.arena[ids[keys.len()]].span)? }
+        for field in def.fields {
+          let index = ordered.len()
+          ordered = ordered.push(field.name.text)
+          for i in 0..<keys.len() {
+            if keys[i] == field.name.text {
+              require_type(args[i], declared(field.ty), p.arena[ids[i]].span)?
+              fields = fields.push(args[i])
+            }
+          }
+          if fields.len() > index + 1 {
+            return Err(unsupported(at, "duplicate field " + field.name.text))
+          }
+          if fields.len() > index { continue }
+          if record == ast.RecordKind.Update {
+            let base = args[keys.len()]
+            if m.checking { fields = fields.push(abstract_value(declared(field.ty))) }
+            else { fields = fields.push(base.items[index]) }
+          } else {
+            let default_id = match field.default_value { Some(d) => d, None => return Err(unsupported(at, "missing field " + field.name.text)) }
+            let (next, v) = execute(p, m, default_id)?
+            if next.flow != "" {
+              return Ok((next, v))
+            }
+            m = next
+            fields = fields.push(v)
+          }
+        }
+        for key in keys {
+          if !ordered.contains(key) {
+            return Err(unsupported(at, "unknown field " + key))
+          }
+        }
+        let form = ExprKind.Record(ast.RecordKind.Struct, [], value_name(n.text), ordered)
+        return Ok((m, Value { bytes: item_bytes(fields), ty: n.text, form, items: fields }))
+      }
+    },
+    ExprKind.Field(n) => {
+      match args[0].form {
+        ExprKind.Tuple => {
+          for i in 0..<args[0].items.len() {
+            if i.to_string() == n.text {
+              return Ok((m, args[0].items[i]))
+            }
+          }
+        },
+        ExprKind.Record(_, _, _, keys) => {
+          for i in 0..<keys.len() { if keys[i] == n.text {
+            return Ok((m, args[0].items[i]))
+          }
+          }
+        },
+        _ => (),
+      }
+      if m.checking {
+        return Ok((m, abstract_value("")))
+      }
+    },
+    ExprKind.Index => {
+      require_type(args[1], "Int", p.arena[c[1]].span)?
+      if m.checking {
+        return Ok((m, abstract_value("")))
+      }
+      match args[1].form {
+        ExprKind.Lit(Literal.Int(i)) => {
+          let items = args[0].items
+          if i < 0 || i >= items.len() {
+            return Err(arithmetic(p.arena[c[1]].span, format("index {} out of bounds for length {}", i, items.len())))
+          }
+          return Ok((m, items[i]))
+        },
+        _ => (),
+      }
+    },
+    ExprKind.Unary(op) => {
+      if op == "!" { require_type(args[0], "Bool", p.arena[c[0]].span)? }
+      if m.checking {
+        return Ok((m, args[0]))
+      }
+      match args[0].form {
+        ExprKind.Lit(Literal.Bool(b)) if op == "!" => return Ok((m, atom(Literal.Bool(!b)))),
+        ExprKind.Lit(Literal.Int(i)) if op == "~" => return Ok((m, atom(Literal.Int(~i)))),
+        ExprKind.Lit(Literal.Int(_)) if op == "-" => return Ok((m, operator(m, "-", atom(Literal.Int(0)), args[0], at)?)),
+        ExprKind.Lit(Literal.Float(x)) if op == "-" => return Ok((m, atom(Literal.Float(-x)))),
+        _ => (),
+      }
+    },
+    ExprKind.Method(n) => {
+      let receiver = args[0]
+      if n.text == "repeat" && args.len() == 2 {
+        require_type(receiver, "String", p.arena[c[0]].span)?
+        require_type(args[1], "Int", p.arena[c[1]].span)?
+        if m.checking {
+          return Ok((m, abstract_value("String")))
+        }
+        match (receiver.form, args[1].form) {
+          (ExprKind.Lit(Literal.Text(s)), ExprKind.Lit(Literal.Int(count))) => {
+            if count < 0 {
+              return Err(arithmetic(at, "expected a non-negative count"))
+            }
+            if s.is_empty() {
+              return Ok((m, receiver))
+            }
+            if count > 65536 / s.byte_len() {
+              return Err(limit(m.origin))
+            }
+            return Ok((m, atom(Literal.Text(s.repeat(count)))))
+          },
+          _ => return Err(forbidden),
+        }
+      }
+      if n.text == "byte_len" || n.text == "is_empty" {
+        if m.checking {
+          return Ok((m, abstract_value(if n.text == "byte_len" { "Int" } else { "Bool" })))
+        }
+        let size = match receiver.form { ExprKind.Lit(Literal.Text(s)) => s.byte_len(), _ => receiver.items.len() }
+        return Ok((m, atom(if n.text == "is_empty" { Literal.Bool(size == 0) } else { Literal.Int(size) })))
+      }
+      if n.text == "len" {
+        let size = match receiver.form { ExprKind.Lit(Literal.Text(s)) => s.len(), _ => receiver.items.len() }
+        return Ok((m, atom(Literal.Int(size))))
+      }
+      if n.text == "push" && args.len() == 2 {
+        if receiver.items.len() >= 4096 {
+          return Err(limit(m.origin))
+        }
+        return Ok((m, Value { bytes: receiver.bytes + 8 + args[1].bytes, items: receiver.items.push(args[1]), ..receiver }))
+      }
+    },
+    _ => (),
+  }
+  Err(unsupported(at, "unsupported compile-time expression"))
+}
+
+// Cache the recursive charge so reading a local and pushing one element
+// do not rescan an entire collection on every iteration.
+fn item_bytes(items: Array[Value]) -> Int {
+  let mut total = 8 * items.len()
+  for item in items { total += item.bytes }
+  total
+}
+
+fn check_finite(v: Value, origin: Span) -> Result[Unit, Diagnostic] {
+  match v.form {
+    ExprKind.Lit(Literal.Float(x)) | ExprKind.Lit(Literal.Narrow(_, x)) if !x.is_finite() => return Err(arithmetic(origin, "comptime floating-point result must be finite")),
+    _ => (),
+  }
+  for item in v.items { check_finite(item, origin)? }
+  Ok(())
+}
+
+// Allocate spans preorder like the Rust rewrite, and nodes postorder.
+fn materialize(st: St, v: Value) -> (St, Int) {
+  let mut st = st
+  let span = Span { start: st.next, end: st.next + 1 }
+  st.next += 1
+  let mut children: Array[Int] = []
+  for item in v.items {
+    match v.form { ExprKind.Record(_, _, _, _) => { st.next += 1 }, _ => () }
+    let (next, id) = materialize(st, item)
+    st = next
+    children = children.push(id)
+  }
+  let name_at = Span { start: st.next, end: st.next + 1 }
+  let form = match v.form {
+    ExprKind.Record(record, _, n, keys) => {
+      st.next += 1
+      ExprKind.Record(ast.RecordKind.Validated, [], Name { span: name_at, ..n }, keys)
+    },
+    ExprKind.Call(n) => {
+      st.next += 1
+      ExprKind.Call(Name { span: name_at, ..n })
+    },
+    ExprKind.Tuple => {
+      st.next += 1
+      ExprKind.Tuple
+    },
+    ExprKind.Var(n) => ExprKind.Var(Name { span, ..n }),
+    other => other,
+  }
+  push(st, span, Syntax.Expr(form), children)
+}
+
+// Check reachable signatures once per program. This worklist is separate
+// from execution depth and fuel, including for mutually recursive functions.
+fn check_callees(p: Program, sites: Array[(Int, Machine)]) -> Result[Unit, Diagnostic] {
+  let mut checked: Set[String] = Set.new()
+  let mut pending = sites
+  while !pending.is_empty() {
+    let last = pending.len() - 1
+    let (root, m) = pending[last]
+    pending = pending[0..<last]
+    for id in reachable(p.arena, [root], Set.new()).iter() {
+      let name = match kind_of(p.arena[id]) { Some(ExprKind.Call(n)) => n.text, _ => continue }
+      if checked.contains(name) { continue }
+      checked = checked.insert(name)
+      for f in p.functions {
+        if f.signature.name.text != name { continue }
+        let mut stack: Array[Binding] = []
+        for param in f.signature.params {
+          let ty = match param.annotation { Some(t) => declared(t), None => "" }
+          stack = stack.push(Binding { name: param.name.text, value: abstract_value(ty), mutable: param.mutable })
+        }
+        let frame = Machine { stack, depth: 1, owner: name, ..m }
+        let (_, value) = execute(p, frame, f.body)?
+        match f.signature.result {
+          Some(t) => require_type(value, declared(t), p.arena[f.body].span)?,
+          None => (),
+        }
+        pending = pending.push((f.body, frame))
+      }
+    }
+  }
+  Ok(())
+}
+
+pub fn evaluate_deferred(stage: Evaluated) -> Result[Evaluated, Diagnostic] {
+  if stage.deferred.is_empty() {
+    return Ok(stage)
+  }
+  let p = stage.program
+  let mut sites: Array[(Int, Machine)] = []
+  let mut owners: Map[String, (Int, String)] = Map.new()
+  for f in bodies(p) {
+    let mut roots = f.preconditions.concat(f.postconditions).push(f.body)
+    match f.measure { Some(i) => { roots = roots.push(i) }, None => () }
+    let ids = reachable(p.arena, roots, Set.new())
+    for id in ids.iter() {
+      if kind_of(p.arena[id]) == Some(ExprKind.Block) {
+        owners = owners.insert(key(p.arena[id].span), (id, f.signature.name.text))
+      }
+    }
+  }
+  for origin in stage.deferred {
+    // Nested blocks execute in the enclosing block's lexical environment.
+    let mut nested = false
+    for outer in stage.deferred {
+      if outer != origin && outer.start <= origin.start && origin.end <= outer.end {
+        nested = true
+        break
+      }
+    }
+    if nested { continue }
+    let (id, owner) = match owners.get(key(origin)) {
+      Some(pair) => pair,
+      None => return Err(unsupported(origin, "internal error: deferred comptime expression not found in program")),
+    }
+    let m = Machine { origin, owner, checking: true, stack: [], depth: 0, fuel: 200000, loops: 0, flow: "" }
+    let (_, value) = execute(p, m, id)?
+    // A deferred tail must satisfy the enclosing function's return type.
+    for f in p.functions {
+      if f.signature.name.text != owner { continue }
+      let body = p.arena[f.body]
+      if !body.children.is_empty() && body.children[body.children.len() - 1] == id {
+        match f.signature.result { Some(t) => require_type(value, declared(t), body.span)?, None => () }
+      }
+    }
+    sites = sites.push((id, m))
+  }
+  check_callees(p, sites)?
+  let mut st = initial(p)
+  st.next += 16
+  for (id, m) in sites {
+    let (_, value) = execute(p, Machine { checking: false, ..m }, id)?
+    check_finite(value, m.origin)?
+    let first = st.next
+    let (next, root) = materialize(st, value)
+    st = next
+    st.arena[id] = st.arena[root]
+    st.origins = st.origins.push((Span { start: first, end: st.next }, m.origin))
+  }
+  let program = compact(Program { arena: st.arena, synthetic: p.synthetic.concat(st.origins), ..p })
+  Ok(Evaluated { program, deferred: [], ..stage })
+}
+
+pub fn evaluate_all(program: Program) -> Result[Evaluated, Diagnostic] {
+  evaluate_deferred(evaluate(program)?)
+}

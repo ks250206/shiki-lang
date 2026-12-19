@@ -1,0 +1,136 @@
+module hir
+
+// The checked expression arena is shared. Index the type and resolution
+// side tables once, before specializing any function.
+import shapes
+import infer
+import resolve
+import types
+import ir
+import ast
+
+pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int }
+pub struct Package {
+  pub g: resolve.Globals,
+  pub roots: Int,
+  pub method_module: Int,
+  pub methods: Array[Method],
+  pub traits: Array[ir.Named],
+  pub slots: Array[Array[ast.Prototype]],
+  pub spans: Map[String, ir.Span],
+  pub table: shapes.Table,
+  pub functions: Array[resolve.FnSig],
+  pub modules: Array[ir.Named],
+  pub ids: Map[Int, Int],
+  pub arenas: Map[Int, Array[ast.Expr]],
+  pub types: Map[String, types.Ty],
+  pub defs: Map[String, String],
+}
+
+pub fn span(file: Int, s: ast.Span) -> ir.Span { ir.Span { file, start: s.start, end: s.end } }
+pub fn key(s: ir.Span) -> String { format("{}:{}:{}", s.file, s.start, s.end) }
+pub fn reject(s: ir.Span, feature: String) -> resolve.Problem {
+  resolve.problem("SHK-B001", resolve.Loc { file: s.file, start: s.start, end: s.end }, "unsupported Core " + feature)
+}
+
+pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
+  let mut functions: Array[resolve.FnSig] = []
+  let mut modules: Array[ir.Named] = []
+  let mut ids: Map[Int, Int] = Map.new()
+  let mut arenas: Map[Int, Array[ast.Expr]] = Map.new()
+  for m in c.g.modules {
+    arenas = arenas.insert(m.file, m.program.arena)
+    for f in m.program.functions {
+      if !ids.contains_key(m.file) {
+        ids = ids.insert(m.file, modules.len())
+        let name = if c.g.modules.len() > 1 { m.path } else { m.program.module_name.unwrap_or("main") }
+        modules = modules.push(ir.Named { name, span: span(m.file, f.signature.name.span) })
+      }
+      functions = functions.push(c.g.functions.get(m.prefix + f.signature.name.text).unwrap())
+    }
+  }
+  let roots = functions.len()
+  let mut methods: Array[Method] = []
+  let mut traits: Array[ir.Named] = []
+  let mut slots: Array[Array[ast.Prototype]] = []
+  for home in 0..<c.g.modules.len() {
+    let m = c.g.modules[home]
+    for tr in m.program.traits {
+      let name = shapes.qualified(c.g, home, tr.name.text)
+      traits = traits.push(ir.Named { name, span: span(m.file, tr.name.span) })
+      slots = slots.push(tr.methods)
+    }
+    for imp in m.program.impls {
+      let owner = resolve.canonical(c.g, home, resolve.head(imp.target))
+      let interface = resolve.canonical(c.g, home, resolve.interface_name(imp))
+      for f in imp.methods {
+        let member = f.signature.name.text
+        let sig = c.g.methods.get(owner).unwrap().get(resolve.member_key(c.g, home, imp, member)).unwrap()
+        methods = methods.push(Method { owner, interface, member, source: functions.len() })
+        functions = functions.push(sig)
+      }
+    }
+  }
+  for home in 0..<c.g.modules.len() {
+    let m = c.g.modules[home]
+    for tr in m.program.traits {
+      let interface = m.prefix + tr.name.text
+      for d in tr.defaults {
+        let member = d.signature.name.text
+        methods = methods.push(Method { owner: "", interface, member, source: functions.len() })
+        functions = functions.push(resolve.signature(c.g, home, interface + "." + member, [], d)?)
+      }
+    }
+  }
+  // Rust groups methods and defaults under the package module, even
+  // when the implementation is declared in an imported file.
+  let main_name = if c.g.modules.len() == 1 { c.g.modules[0].program.module_name.unwrap_or("main") } else { "main" }
+  if !methods.is_empty() && !modules.iter().any(fn(x: ir.Named) { x.name == main_name }) {
+    let at = functions[methods[0].source].decl
+    modules = modules.push(ir.Named { name: main_name, span: ir.Span { file: at.file, start: at.start, end: at.end } })
+  }
+  modules = modules.sort_by_key(fn(x: ir.Named) { x.name })
+  let mut method_module = 0
+  for i in 0..<modules.len() {
+    if modules[i].name == main_name { method_module = i }
+    for m in c.g.modules {
+      if modules.len() == 1 && c.g.modules.len() == 1 || m.path == modules[i].name { ids = ids.insert(m.file, i) }
+    }
+  }
+  let mut ts: Map[String, types.Ty] = Map.new()
+  for (l, t) in c.types { ts = ts.insert(resolve.key(l), t) }
+  let mut ds: Map[String, String] = Map.new()
+  let mut spans: Map[String, ir.Span] = Map.new()
+  for (l, d) in c.defs {
+    ds = ds.insert(resolve.key(l), resolve.key(d))
+    spans = spans.insert(resolve.key(d), ir.Span { file: d.file, start: d.start, end: d.end })
+  }
+  Ok(Package { g: c.g, roots, method_module, methods, traits, slots, spans, table: shapes.collect(c.g, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+}
+// Resolve ghost references through declaration spans. A shadowing local
+// does not erase a runtime clause.
+pub fn is_ghost(f: ast.Function) -> Bool {
+  f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" || a.name.text == "lemma" })
+}
+
+pub fn erased(p: Package, file: Int, id: Int) -> Bool {
+  let e = p.arenas.get(file).unwrap()[id]
+  let name = match e.kind {
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, _, _)) => return true,
+    ast.Syntax.Expr(ast.ExprKind.Call(n)) => Some(n),
+    ast.Syntax.Expr(ast.ExprKind.Var(n)) => Some(n),
+    _ => None,
+  }
+  if let Some(n) = name {
+    let target = p.defs.get(key(span(file, n.span)))
+    for f in p.functions { if target == Some(resolve.key(f.decl)) && is_ghost(f.function) {
+      return true
+    }
+    }
+  }
+  for child in e.children { if erased(p, file, child) {
+    return true
+  }
+  }
+  false
+}
