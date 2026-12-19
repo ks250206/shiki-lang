@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.44.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **0.6.0** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -140,7 +140,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 - `experimental` identifies trial implementations whose APIs and behavior may change.
 - `partial` identifies implemented subsets with outstanding acceptance criteria.
 - `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
-- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.44.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.44.0-dev.json) identify the exact binaries tested.
+- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.44.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.44.0-dev.json) identify the exact binaries tested. The review retains its original label, `1.44.0-dev`, from before ADR 0317 adopted SemVer 0.x.
 
 <!-- capabilities:start -->
 | Feature | Status | Scope | Evidence or remaining work |

@@ -186,3 +186,18 @@ test('guide contains every feature and its status in doctor order', () => {
     features.map(row => row[1]))
   for (const [name] of features) assert.ok(enHtml.includes(name), name)
 })
+
+test('current CLI labels and historical review links survive the site build', () => {
+  const { version } = JSON.parse(readFileSync('../capabilities.json', 'utf8'))
+  for (const locale of ['', 'en/']) {
+    const guide = readFileSync('dist/' + locale + 'guide/rc/index.html', 'utf8')
+    const compatibility = readFileSync('dist/' + locale + 'reference/compatibility/index.html', 'utf8')
+    assert.ok(guide.includes(`shiki ${version}`))
+    assert.ok(compatibility.includes(`>${version}</code>`) ||
+      compatibility.includes(`>shiki ${version}</code>`))
+    for (const ext of ['md', 'json']) {
+      const path = 'specification/reviews/1.44.0-dev.' + ext
+      assert.ok(existsSync('../' + path) && compatibility.includes(`/${path}"`), path)
+    }
+  }
+})
