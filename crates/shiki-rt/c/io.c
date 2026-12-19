@@ -108,6 +108,34 @@ static void print_text(Sink *file, Slot v, int nested) {
   }
   put_byte((int)quote, file);
 }
+// Public sequence of a prelude collection, independent of AVL shape.
+// Map compares alternating keys and values, Set only keys.
+static int tree_width(Slot v) {
+  if (v.kind != RECORD || v.u.len != 1) return 0;
+  const char *name = v.owner->descriptor;
+  return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
+}
+static size_t tree_size(Slot t) {
+  return t.word ? (size_t)t.owner->fields[1].word : 0;
+}
+static size_t logical_len(Slot v) {
+  int width = tree_width(v);
+  return width ? width * tree_size(v.owner->fields[0]) : v.u.len;
+}
+static Slot logical_field(Slot v, size_t i) {
+  int width = tree_width(v);
+  if (!width) return ((const Slot *)v.ptr)[i];
+  Slot t = v.owner->fields[0];
+  size_t rank = i / width;
+  for (;;) {
+    Slot *fields = t.owner->fields;
+    size_t left = tree_size(fields[4]);
+    if (rank == left) return fields[2 + i % width];
+    t = fields[rank < left ? 4 : 5];
+    if (rank > left) rank -= left + 1;
+  }
+}
+
 // Iterative traversal also handles a value near the depth limit.
 static int show(Sink *file, Slot root) {
   typedef struct {
@@ -115,14 +143,38 @@ static int show(Sink *file, Slot root) {
     size_t i;
     const char *name;
   } Cursor;
-  Cursor *stack = calloc((size_t)depth(root) + 2, sizeof(Cursor));
+  size_t cap = (size_t)depth(root) + 2;
+  Cursor *stack = calloc(cap, sizeof(Cursor));
   if (!stack)
     return 0;
   size_t top = 0;
   stack[0].v = root;
   for (;;) {
+    // Logical collection depth excludes keys. Leave room for a child
+    // before taking any pointer into the possibly relocated stack.
+    if (top + 1 >= cap) {
+      Cursor *next = cap <= SIZE_MAX / sizeof(Cursor) / 2
+                         ? realloc(stack, 2 * cap * sizeof(Cursor)) : NULL;
+      if (!next) { free(stack); return 0; }
+      stack = next;
+      cap *= 2;
+    }
     Cursor *c = &stack[top];
     Slot v = c->v;
+    int width = tree_width(v);
+    if (width) {
+      if (!c->i) put_string(width == 2 ? "Map{" : "Set{", file);
+      if (c->i < logical_len(v)) {
+        if (c->i) put_string(c->i % width ? ": " : ", ", file);
+        Cursor child = {logical_field(v, c->i++), 0, NULL};
+        stack[++top] = child;
+        continue;
+      }
+      put_byte('}', file);
+      if (!top) break;
+      --top;
+      continue;
+    }
     if (!c->i)
       switch (v.kind) {
       case UNIT:

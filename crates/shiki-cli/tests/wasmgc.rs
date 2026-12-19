@@ -60,6 +60,23 @@ fn compare_on(src: &str, expected: &str, pipeline: &[&str]) {
 }
 
 #[test]
+fn xid_and_byte_indices() {
+    compare_default(
+        r#"fn main() effects { Console } {
+      let s = "aé式🍎"
+      assert s.char_byte_indices().collect() == [(0, 'a'), (1, 'é'), (3, '式'), (6, '🍎')]
+      assert s.char_indices().collect() == [(0, 'a'), (1, 'é'), (2, '式'), (3, '🍎')]
+      assert "".char_byte_indices().count() == 0
+      assert '式'.is_xid_start() && !'_'.is_xid_start() && '_'.is_xid_continue()
+      assert !'7'.is_xid_start() && '7'.is_xid_continue()
+      assert !'́'.is_xid_start() && '́'.is_xid_continue() && !'🍎'.is_xid_continue()
+      for (i, c) in s.char_byte_indices() { println(i); println(c) }
+    }"#,
+        "",
+    );
+}
+
+#[test]
 fn control_and_console() {
     compare(
         "fn fact(n: Int) -> Int { if n <= 1 { return 1 }; n * fact(n - 1) }
@@ -1711,4 +1728,30 @@ fn main() effects { Console } {
 }"#,
         "",
     );
+}
+
+#[test]
+fn persistent_ordered_collections() {
+    for name in ["ordered", "persistent"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
+        let reference = invoke(&path, "run", "interpreter", &[]);
+        assert!(reference.status.success(), "{reference:?}");
+        if name == "persistent" {
+            assert_eq!(String::from_utf8_lossy(&reference.stdout), "(true, 5000, 5000, 10000, 10000)\n(Some(1), Some(9999), Some((1, 12)), Some((9999, 10010)), Some(1), Some(9999))\n".repeat(3));
+        }
+        let gc = invoke(&path, "run", "wasm-gc", &[]);
+        assert!(gc.status.success(), "{gc:?}");
+        assert_eq!(gc.stdout, reference.stdout);
+    }
+}
+
+#[test]
+fn persistent_tree_depth() {
+    compare_default(include_str!("wasmgc/tree_depth.shiki"), "SHK-R005");
+}
+
+#[test]
+fn persistent_tree_keys_and_mapped_depth() {
+    compare_default(include_str!("wasmgc/tree_keys.shiki"), "");
+    compare_default(include_str!("wasmgc/tree_map_values.shiki"), "SHK-R005");
 }

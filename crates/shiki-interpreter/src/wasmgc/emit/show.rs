@@ -9,7 +9,7 @@ fn text(out: &mut Vec<Instruction<'static>>, s: &str) {
 impl Body<'_> {
     /// A prelude collection (ADR 0288) with its printed name, or a
     /// quantity record (`"Quantity"`).
-    fn collection(&self, a: ir::AdtId) -> Option<(&'static str, &'static str)> {
+    pub(super) fn collection(&self, a: ir::AdtId) -> Option<(&'static str, &'static str)> {
         let name = &self.p.adts[a.0].item.name;
         if name.starts_with(ir::QUANTITY) {
             return Some(("Quantity", ""));
@@ -204,23 +204,13 @@ impl Body<'_> {
                     o.extend([LocalGet(0), read(base, 1), I32Const(1), Call(show)]);
                 } else {
                     // `Map{k: v, ...}` and `Set{x, ...}` over the sorted keys.
-                    let keys = IrTy::Array(Box::new(args[0].clone()));
-                    let key = self.printer(&args[0], span)?;
-                    let value = match kind {
-                        "Map" => Some((
-                            IrTy::Array(Box::new(args[1].clone())),
-                            self.printer(&args[1], span)?,
-                        )),
-                        _ => None,
-                    };
+                    let (node, size, at) = self.tree_access(*a, args);
                     text(o, label);
                     text(o, "{");
                     o.extend([
-                        I32Const(0),
-                        LocalSet(2),
                         LocalGet(0),
                         read(base, 1),
-                        ArrayLen,
+                        Call(size),
                         LocalSet(3),
                         Block(Empty),
                         Loop(Empty),
@@ -233,22 +223,20 @@ impl Body<'_> {
                     ]);
                     text(o, ", ");
                     o.push(End);
-                    let element = |o: &mut Vec<Instruction<'static>>,
-                                   field: usize,
-                                   arr: &IrTy,
-                                   elem: &IrTy,
-                                   show: u32| {
-                        o.extend([LocalGet(0), read(base, field), LocalGet(2)]);
-                        o.push(ArrayGet(self.table.index(arr).unwrap()));
-                        if self.table.index(elem).is_some() {
-                            o.push(RefAsNonNull)
+                    for (j, part) in args.iter().enumerate() {
+                        if j == 1 {
+                            text(o, ": ");
                         }
-                        o.extend([I32Const(1), Call(show)]);
-                    };
-                    element(o, 1, &keys, &args[0], key);
-                    if let Some((values, show)) = &value {
-                        text(o, ": ");
-                        element(o, 2, values, &args[1], *show);
+                        o.extend([
+                            LocalGet(0),
+                            read(base, 1),
+                            LocalGet(2),
+                            Call(at),
+                            cast(node),
+                            read(node, 4 + j),
+                            I32Const(1),
+                            Call(self.printer(part, span)?),
+                        ]);
                     }
                     o.extend([
                         LocalGet(2),

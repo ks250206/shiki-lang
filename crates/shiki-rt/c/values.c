@@ -29,17 +29,17 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
         if (!next) { free(stack); return 0; }
         stack = next;
       }
-      stack[top++] = (Pair){a, b, 0, a.u.len < b.u.len ? a.u.len : b.u.len};
+      stack[top++] = (Pair){a, b, 0, logical_len(a) < logical_len(b) ? logical_len(a) : logical_len(b)};
     }
     while (top && stack[top-1].at == stack[top-1].count) {
       Pair p = stack[--top];
-      cmp = (p.a.u.len > p.b.u.len) - (p.a.u.len < p.b.u.len);
+      cmp = (logical_len(p.a) > logical_len(p.b)) - (logical_len(p.a) < logical_len(p.b));
       if (cmp) break;
     }
     if (!top || cmp) break;
     Pair *p = &stack[top-1];
-    a = ((const Slot *)p->a.ptr)[p->at];
-    b = ((const Slot *)p->b.ptr)[p->at++];
+    a = logical_field(p->a, p->at);
+    b = logical_field(p->b, p->at++);
   }
   free(stack);
   *answer = (cmp > 0) - (cmp < 0);

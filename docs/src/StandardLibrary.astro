@@ -33,7 +33,9 @@ const L = isEn
       builtinTypes: 'built-in types',
       builtinMethods: 'built-in methods',
       searchLabel: 'Search APIs across all modules (press / to focus)',
-      searchPlaceholder: 'e.g. time.parse, Array, image resize, std.exact.BigInt, JSON',
+      searchPlaceholder: 'Search APIs (e.g. time.parse, Array)',
+      filters: 'Filters',
+      reset: 'Reset',
       catAria: 'Filter by category',
       targetAria: 'Filter by target environment',
       all: 'All',
@@ -64,7 +66,9 @@ const L = isEn
       builtinTypes: '組み込み型',
       builtinMethods: '組み込みメソッド',
       searchLabel: 'API を横断検索（/ でフォーカス）',
-      searchPlaceholder: '例　time.parse、Array、画像 resize、std.exact.BigInt、JSON',
+      searchPlaceholder: 'API を検索（例　time.parse、Array）',
+      filters: '絞り込み',
+      reset: 'リセット',
       catAria: 'カテゴリで絞り込む',
       targetAria: '対応ターゲットで絞り込む',
       all: 'すべて',
@@ -132,47 +136,57 @@ const kindLabel = (kind: string) => {
 
   <div class="filters" hidden>
     <div class="search-row">
-      <label for="find-api">{L.searchLabel}</label>
+      <label class="sr-only" for="find-api">{L.searchLabel}</label>
       <div class="search-box">
         <input
           type="search"
           id="find-api"
+          aria-keyshortcuts="/"
           placeholder={L.searchPlaceholder}
           autocomplete="off"
         />
         <kbd class="search-kbd" aria-hidden="true">/</kbd>
       </div>
-    </div>
-
-    <div class="cat-pills" role="tablist" aria-label={L.catAria}>
-      <button type="button" class="cat-pill active" data-cat="all" aria-pressed="true">
-        {L.all} ({groups.length})
+      <button type="button" class="filter-toggle" aria-expanded="false" aria-controls="api-filters">
+        {L.filters}<span class="filter-count"></span>
       </button>
-      {modulesByCategory.map(cat => (
-        <button type="button" class="cat-pill" data-cat={cat.id} aria-pressed="false">
-          {cat.titleShown} ({cat.modules.length})
+      <button type="button" class="filter-reset" hidden>{L.reset}</button>
+      <div role="status" aria-live="polite">
+        <span class="result-count" aria-hidden="true"></span>
+        <span class="sr-only"></span>
+      </div>
+    </div>
+    <div id="api-filters" hidden>
+      <div class="cat-pills" role="group" aria-label={L.catAria}>
+        <button type="button" class="cat-pill active" data-cat="all" aria-pressed="true">
+          {L.all} ({groups.length})
         </button>
-      ))}
-    </div>
+        {modulesByCategory.map(cat => (
+          <button type="button" class="cat-pill" data-cat={cat.id} aria-pressed="false">
+            {cat.titleShown} ({cat.modules.length})
+          </button>
+        ))}
+      </div>
 
-    <div class="target-pills" role="tablist" aria-label={L.targetAria}>
-      <span class="target-pills-label">{L.targetLabel}</span>
-      <button type="button" class="cat-pill target-filter active" data-target-filter="all" aria-pressed="true">{L.allTargets}</button>
-      <button type="button" class="cat-pill target-filter" data-target-filter="native" aria-pressed="false">Native</button>
-      <button type="button" class="cat-pill target-filter" data-target-filter="wasm" aria-pressed="false">WASM (WASI P1)</button>
-      <button type="button" class="cat-pill target-filter" data-target-filter="js" aria-pressed="false">JS / TS</button>
-      <button type="button" class="cat-pill target-filter" data-target-filter="playground" aria-pressed="false">Playground</button>
-      <button type="button" class="cat-pill target-filter" data-target-filter="browser" aria-pressed="false">Browser / Component</button>
+      <div class="target-pills" role="group" aria-label={L.targetAria}>
+        <span class="target-pills-label">{L.targetLabel}</span>
+        <button type="button" class="cat-pill target-filter active" data-target-filter="all" aria-pressed="true">{L.allTargets}</button>
+        <button type="button" class="cat-pill target-filter" data-target-filter="native" aria-pressed="false">Native</button>
+        <button type="button" class="cat-pill target-filter" data-target-filter="wasm" aria-pressed="false">WASM (WASI P1)</button>
+        <button type="button" class="cat-pill target-filter" data-target-filter="js" aria-pressed="false">JS / TS</button>
+        <button type="button" class="cat-pill target-filter" data-target-filter="playground" aria-pressed="false">Playground</button>
+        <button type="button" class="cat-pill target-filter" data-target-filter="browser" aria-pressed="false">Browser / Component</button>
+      </div>
     </div>
-
-    <nav class="related-links" aria-label={L.relatedAria}>
-      <a hidden href="../http/" data-terms="http.get https.get http.serve_once http.connect http.listen http.accept http.respond http.send http.request http.protocol http.close http.disconnect https.connect https.listen https.request http2.connect http3.request httpclient httpserver httpexchange dns.resolve tcp.connect tcp.read tcp.write tcp.close tcp.exchange tcp.chunks tcp.next tcp.send tcp.recv websocket.next websocket.messages rpc.call_json rpc.call tls http/2 http/3 websocket.exchange websocket.connect_tls websocket.accept_tls websocket.send_text websocket.send_binary websocket.recv_text websocket.recv_binary websocket.close webrtc.loopback_bytes 通信 ネットワーク サーバー ミドルウェア">{L.httpRef}</a>
-      <a hidden href="../effects/" data-terms="effect async unsafe clock.handle random.handle random.bytes http.handle_request fs.handle_read_bytes serial.open serial.open_with serial.write serial.close serial.read fs.metadata fs.remove fs.append_text fs.rename fs.exists env.list process.spawn wit.call sql.query_params sql.transaction_params console.handle console.capture environment process network console database filesystem llm エフェクト 権限 crypto 暗号 乱数 uuid.v4">{L.effectsRef}</a>
-      <a href="../targets/" class="related-always">{L.targetsRef}</a>
-    </nav>
-    <div role="status" aria-live="polite"></div>
   </div>
 
+  <nav class="related-links" aria-label={L.relatedAria}>
+    <a hidden href="../http/" data-terms="http.get https.get http.serve_once http.connect http.listen http.accept http.respond http.send http.request http.protocol http.close http.disconnect https.connect https.listen https.request http2.connect http3.request httpclient httpserver httpexchange dns.resolve tcp.connect tcp.read tcp.write tcp.close tcp.exchange tcp.chunks tcp.next tcp.send tcp.recv websocket.next websocket.messages rpc.call_json rpc.call tls http/2 http/3 websocket.exchange websocket.connect_tls websocket.accept_tls websocket.send_text websocket.send_binary websocket.recv_text websocket.recv_binary websocket.close webrtc.loopback_bytes 通信 ネットワーク サーバー ミドルウェア">{L.httpRef}</a>
+    <a hidden href="../effects/" data-terms="effect async unsafe clock.handle random.handle random.bytes http.handle_request fs.handle_read_bytes serial.open serial.open_with serial.write serial.close serial.read fs.metadata fs.remove fs.append_text fs.rename fs.exists env.list process.spawn wit.call sql.query_params sql.transaction_params console.handle console.capture environment process network console database filesystem llm エフェクト 権限 crypto 暗号 乱数 uuid.v4">{L.effectsRef}</a>
+    <a href="../targets/" class="related-always">{L.targetsRef}</a>
+  </nav>
+
+  <p class="no-results" hidden>{L.matchNone}</p>
   <section id="modules" class="catalog-section">
     <h2 class="section-heading">{L.stdHeading}<span>{totalStdItems} {L.itemsUnit}</span></h2>
 
@@ -339,7 +353,14 @@ const kindLabel = (kind: string) => {
   const input = document.querySelector<HTMLInputElement>('#find-api')!
   const filters = input.closest<HTMLElement>('.filters')!
   const status = filters.querySelector('[role=status]')!
-  const related = filters.querySelectorAll<HTMLElement>('[data-terms]')
+  const count = status.querySelector('.result-count')!
+  const announcement = status.querySelector('.sr-only')!
+  const toggle = filters.querySelector<HTMLButtonElement>('.filter-toggle')!
+  const panel = filters.querySelector<HTMLElement>('#api-filters')!
+  const reset = filters.querySelector<HTMLButtonElement>('.filter-reset')!
+  const filterCount = toggle.querySelector('.filter-count')!
+  const noResults = catalogEl.querySelector<HTMLElement>('.no-results')!
+  const related = catalogEl.querySelectorAll<HTMLElement>('[data-terms]')
   const catButtons = Array.from(filters.querySelectorAll<HTMLButtonElement>('.cat-pill[data-cat]'))
   const targetButtons = Array.from(filters.querySelectorAll<HTMLButtonElement>('[data-target-filter]'))
   let activeCategory = 'all'
@@ -419,24 +440,23 @@ const kindLabel = (kind: string) => {
     }
 
     catalogEl.classList.toggle('is-searching', searching)
-    status.textContent = !searching
-      ? ''
-      : total
-        ? matchTpl.replace('{n}', String(total))
-        : matchNone
+    noResults.hidden = total > 0
+    count.textContent = String(total)
+    announcement.textContent = total ? matchTpl.replace('{n}', String(total)) : matchNone
+    // Text searches span categories, but retain the selection for when the query clears.
+    const active = Number(!searching && activeCategory !== 'all') + Number(activeTarget !== 'all')
+    filterCount.textContent = active ? ` (${active})` : ''
+    reset.hidden = !searching && !active
   }
 
-  function setCategory(cat: string) {
+  function setFilters(cat: string, t: string) {
     activeCategory = cat
     for (const btn of catButtons) {
       const active = btn.dataset.cat === cat
       btn.classList.toggle('active', active)
       btn.setAttribute('aria-pressed', String(active))
     }
-    filter()
-  }
 
-  function setTarget(t: string) {
     activeTarget = t
     for (const btn of targetButtons) {
       const active = btn.dataset.targetFilter === t
@@ -449,24 +469,43 @@ const kindLabel = (kind: string) => {
   for (const btn of catButtons) {
     btn.addEventListener('click', () => {
       if (input.value) input.value = ''
-      setCategory(btn.dataset.cat || 'all')
+      setFilters(btn.dataset.cat || 'all', activeTarget)
     })
   }
   for (const btn of targetButtons) {
     btn.addEventListener('click', () => {
-      setTarget(btn.dataset.targetFilter || 'all')
+      setFilters(activeCategory, btn.dataset.targetFilter || 'all')
     })
   }
+
+  function expand(open: boolean) {
+    panel.hidden = !open
+    toggle.setAttribute('aria-expanded', String(open))
+  }
+
+  toggle.addEventListener('click', () => expand(panel.hidden))
+  for (const event of ['click', 'focusin']) {
+    document.addEventListener(event, e => {
+      if (!panel.hidden && !filters.contains(e.target as Node)) expand(false)
+    })
+  }
+
+  function clearFilters() {
+    expand(false)
+    input.value = ''
+    setFilters('all', 'all')
+  }
+  reset.addEventListener('click', () => {
+    clearFilters()
+    input.focus()
+  })
 
   function reveal() {
     const id = location.hash.slice(1)
     if (!id) return
     const target = document.getElementById(id)
     if (!target?.closest('.catalog')) return
-    if (input.value) input.value = ''
-    if (activeCategory !== 'all') setCategory('all')
-    if (activeTarget !== 'all') setTarget('all')
-    filter()
+    clearFilters()
     const group = target.closest<HTMLDetailsElement>('details.mod-card')
     if (group) group.open = true
     target.scrollIntoView()
@@ -477,6 +516,11 @@ const kindLabel = (kind: string) => {
       e.preventDefault()
       input.focus()
       input.select()
+      expand(false)
+    } else if (e.key === 'Escape' && !panel.hidden) {
+      e.preventDefault()
+      expand(false)
+      toggle.focus()
     } else if (e.key === 'Escape' && document.activeElement === input) {
       input.value = ''
       filter()
@@ -485,6 +529,7 @@ const kindLabel = (kind: string) => {
   })
 
   filters.hidden = false
+  input.addEventListener('focus', () => expand(false))
   input.addEventListener('input', filter)
   window.addEventListener('hashchange', reveal)
   filter()
@@ -494,7 +539,7 @@ const kindLabel = (kind: string) => {
 <style>
   .catalog { margin-block: 1.5rem; overflow-wrap: anywhere; }
   .catalog [hidden] { display: none !important; }
-  .catalog :is(section, details, li, .cat-group) { scroll-margin-top: calc(var(--sl-nav-height) + 1rem); }
+  .catalog :is(section, details, li, .cat-group) { scroll-margin-top: calc(var(--sl-nav-height) + 4rem); }
 
   .catalog-stats {
     display: flex;
@@ -520,31 +565,58 @@ const kindLabel = (kind: string) => {
     position: sticky;
     top: calc(var(--sl-nav-height) + .4rem);
     z-index: 4;
+    margin-bottom: .5rem;
+  }
+  .search-row, #api-filters {
     background: var(--sl-color-bg);
     border: 1px solid var(--line);
     border-radius: .75rem;
-    padding: .9rem 1rem .8rem;
-    margin-bottom: 1.4rem;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, .12);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, .1);
   }
-  .search-row label {
-    display: block;
-    font-size: .88rem;
-    font-weight: 650;
-    color: var(--ink);
-    margin-bottom: .35rem;
+  .search-row {
+    display: flex;
+    align-items: center;
+    gap: .4rem;
+    padding: .3rem;
+    white-space: nowrap;
   }
-  .search-row label code {
-    font-size: .8rem;
-    padding: .05rem .35rem;
+  .search-row :is(button, input) {
+    height: 2.125rem;
+  }
+  .search-row button {
+    cursor: pointer;
     border: 1px solid var(--line);
-    border-radius: .25rem;
+    border-radius: .5rem;
+    padding: 0 .55rem;
+    font: inherit;
+    font-size: .85rem;
     background: var(--paper);
+    color: var(--ink);
   }
-  .search-box { position: relative; }
+  .search-row button:hover, .filter-toggle[aria-expanded=true] {
+    border-color: var(--red);
+    background: var(--sl-color-accent-low);
+  }
+  #api-filters {
+    position: absolute;
+    inset: calc(100% + .3rem) 0 auto;
+    max-height: min(60dvh, 100dvh - var(--sl-nav-height) - 5rem);
+    overflow-y: auto;
+    padding: .75rem;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    #api-filters {
+      transition: opacity .12s, display .12s allow-discrete;
+    }
+    #api-filters[hidden] { opacity: 0; pointer-events: none; }
+    @starting-style {
+      #api-filters { opacity: 0; }
+    }
+  }
+  .search-box { position: relative; flex: 1; min-width: 0; }
   .search-box input {
     width: 100%;
-    padding: .68rem 2.4rem .68rem .95rem;
+    padding: 0 2rem 0 .6rem;
     font: inherit;
     font-size: .95rem;
     color: var(--ink);
@@ -572,11 +644,15 @@ const kindLabel = (kind: string) => {
     pointer-events: none;
   }
 
+  #find-api:focus ~ .search-kbd,
+  #find-api:not(:placeholder-shown) ~ .search-kbd {
+    display: none;
+  }
+
   .cat-pills {
     display: flex;
     flex-wrap: wrap;
     gap: .4rem;
-    margin-top: .7rem;
   }
   .cat-pill {
     cursor: pointer;
@@ -611,8 +687,11 @@ const kindLabel = (kind: string) => {
   }
   [role=status] {
     font-size: .86rem;
-    color: var(--muted);
-    margin-top: .45rem;
+    border-radius: 1rem;
+    padding: 0 .5rem;
+    background: var(--sl-color-accent-low);
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
   }
 
   .section-heading {
@@ -818,7 +897,10 @@ const kindLabel = (kind: string) => {
   :is(details:target > summary, li:target) { background: var(--sl-color-accent-low); }
 
   @media (max-width: 40rem) {
-    .filters { position: static; padding: .75rem; }
+    .search-row { gap: .25rem; }
+    .search-row button, [role=status] { padding-inline: .3rem; }
+    .search-kbd { display: none; }
+    .search-box input { padding-inline: .3rem; font-size: 1rem; }
     .entry-list li { grid-template-columns: auto minmax(0, 1fr); }
     .entry-actions { grid-column: 2; }
   }

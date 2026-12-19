@@ -89,12 +89,47 @@ fn actions(list: &[native_abi::Action]) -> String {
         .collect()
 }
 
+fn persistent_trees(dir: &Path, stage: &Path) {
+    for (name, error) in [("tree_keys", ""), ("tree_map_values", "SHK-R005")] {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
+        let exe = dir.join("tree.exe");
+        ok(Command::new(stage)
+            .arg("build")
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe));
+        let out = Command::new(exe).output().unwrap();
+        assert_eq!(out.status.success(), error.is_empty(), "{out:?}");
+        if error.is_empty() {
+            let reference = ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .arg("run")
+                .arg(&source));
+            assert_eq!(out.stdout, reference.stdout);
+            let output = String::from_utf8(out.stdout).unwrap();
+            let lines = output.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), 8);
+            for pair in lines.as_chunks::<2>().0 {
+                assert_eq!(pair[0], pair[1]);
+            }
+        } else {
+            assert_eq!(out.stdout, b"1\n");
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("tree_map_values.shiki:9:13: error[SHK-R005]"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn bootstrap() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let stage = dir.join("stage1.exe");
     stage1::build(&stage);
+    persistent_trees(dir, &stage);
     let fails = |args: &[&str], expected: &str| {
         let output = Command::new(&stage)
             .current_dir(dir)

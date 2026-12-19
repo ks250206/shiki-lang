@@ -1,0 +1,268 @@
+---
+title: Text & Numbers
+description: Split Unicode strings, parse decimal integers, and use Option to handle invalid input and overflow.
+---
+
+Suppose each line lists amounts separated by commas. Return `Some(sum)` only if every field contains a valid integer and each running total fits in an `Int`. An empty field should fail the calculation too.
+
+[Try the sum in the Playground](../../playground/?example=text)
+
+```shiki title="text.shiki"
+fn total(line: String) -> Option[Int] {
+  let mut sum = 0
+  for part in line.split(",") {
+    let amount = part.trim().to_int()?
+    sum = sum.checked_add(amount)?
+  }
+  Some(sum)
+}
+
+fn main() effects { Console } {
+  println(total("12, 20, 10"))
+  println(total("12, ?, 10"))
+  println(total("9223372036854775807, 1"))
+}
+```
+
+```text title="Output"
+Some(42)
+None
+None
+```
+
+1. `split(",")` produces an `Array[String]`. It preserves empty fields between consecutive commas and after a trailing comma.
+2. `trim()` removes surrounding whitespace. `to_int()` reads a decimal integer with an optional leading `+` or `-`. Empty fields, digit separators and out-of-range values give `None`.
+3. `checked_add` returns the sum as an `Option[Int]`. At either [`?`](../errors/), a `None` immediately returns `None` from `total`.
+
+## Multiline and raw strings
+
+Enclose multiline text in `"""`. Shiki drops the newline immediately after the opening delimiter, omits the line containing only the closing delimiter and removes common indentation. Raw strings such as `r"..."` preserve backslashes. Add hashes around the quotes, as in `r#"..."#`, to include double quotes in the string.
+
+```shiki
+fn main() effects { Console } {
+  let usage = """
+    Usage: tool [options]
+      -h  Show help
+    """
+  println(usage)
+  println(r"C:\shiki\bin")
+  println(r#"{"name": "shiki"}"#)
+}
+```
+
+```text title="Output"
+Usage: tool [options]
+  -h  Show help
+C:\shiki\bin
+{"name": "shiki"}
+```
+
+If the closing delimiter is indented less than the text, each line keeps the extra indentation. Multiline raw strings (`r"""..."""`) follow the same indentation rules. Use `format` to insert values.
+
+## Count characters and bytes
+
+```shiki
+fn main() effects { Console } {
+  let name = "式🍎"
+  println(name.len())
+  println(name.byte_len())
+  println(name.get(1))
+  println(name.get(2))
+}
+```
+
+```text title="Output"
+2
+7
+Some('🍎')
+None
+```
+
+| Method | Result |
+| --- | --- |
+| `len()` / `byte_len()` | Number of Unicode scalar values / number of UTF-8 bytes |
+| `get(i)` | An `Option[Char]` at zero-based index `i`. Negative or out-of-range indices give `None` |
+| `is_empty()` | `true` for an empty string |
+| `starts_with(s)` / `ends_with(s)` / `contains(s)` | Whether the prefix, suffix or any substring matches `s` |
+
+The strings `"é"` and `"e\u{301}"` may look alike, but the first contains one scalar and the second contains two. Shiki does not normalize strings automatically.
+
+After the first count, `len()` uses a cached value and takes constant time. For ASCII strings, `get(i)` also takes constant time. For other strings, it counts from the nearest of the last position, the start and the end. A sequential loop such as `for i in 0..<s.len() { s.get(i) }` takes linear time overall. A jump costs time proportional to the distance scanned.
+
+`substring(i, j)` and `s[i..<j]` use the same starting points. On ASCII strings their cost is proportional to the length extracted. Assigning a string to another variable or passing it to a function shares the contents. See [ADR 0227](https://github.com/ks250206/shiki-lang/blob/main/specification/0227-shared-text-and-slices.md).
+
+## Scan a string
+
+Use `String.char_byte_indices() -> Iterator[(Int, Char)]` to read each Unicode
+scalar with the zero-based offset of its first UTF-8 byte.
+
+```shiki
+fn main() effects { Console } {
+  let s = "a式🍎"
+  for (offset, c) in s.char_byte_indices() {
+    println(offset)
+    println(c)
+  }
+  println(s.byte_len())
+}
+```
+
+The offsets are 0, 1 and 4. The end of the string is byte 8. The iterator is
+lazy and yields no items for an empty string. Use `char_indices()` for scalar
+indices 0, 1 and 2, which work with `get(i)`. Use `chars()` for the scalars
+alone. For a `StrView`, `view.to_string().char_byte_indices()` gives offsets
+relative to the start of the view.
+
+## Trim, split and search
+
+```shiki
+fn main() effects { Console } {
+  let line = "  key = 式🍎 = 値  "
+  println(line.trim_start().strip_prefix("key"))
+  println(line.trim().split_once(" = "))
+  println(line.trim().rsplit_once(" = "))
+  println(line.find("🍎"))
+  println("a,b,c,d".splitn(2, ","))
+  println("--==x==--".trim_matches("-="))
+  println("aaaa".replacen("a", "b", 2))
+  println("式🍎c".reverse())
+  println("Shiki".eq_ignore_case("SHIKI"))
+}
+```
+
+```text title="Output"
+Some(" = 式🍎 = 値  ")
+Some(("key", "式🍎 = 値"))
+Some(("key = 式🍎", "値"))
+Some(9)
+["a", "b,c,d"]
+x
+bbaa
+c🍎式
+true
+```
+
+| Method | Behavior |
+| --- | --- |
+| `trim()` / `trim_start()` / `trim_end()` | Remove Unicode `White_Space` from both ends, the start or the end |
+| `trim_matches(chars)` | Remove characters from either end while they belong to the set `chars`. Order within the set is irrelevant |
+| `trim_start_matches(chars)` / `trim_end_matches(chars)` | Apply the same character set at just the start or end |
+| `strip_prefix(s)` / `strip_suffix(s)` | Return the remainder in `Some` on a match, otherwise `None` |
+| `split_once(sep)` / `rsplit_once(sep)` | Split at the first or last occurrence and return `Option[(String, String)]` |
+| `rsplit(sep)` | Return the elements of `split(sep)` in reverse order |
+| `find(s)` / `rfind(s)` | Find the first or last match using the scalar indices expected by `get(i)` |
+| `splitn(n, sep)` | Produce at most `n` parts, keeping the remainder in the last part. Zero gives an empty array. A negative limit raises a runtime error |
+| `replacen(from, to, n)` | Replace up to `n` matches from the start. A negative limit raises a runtime error |
+| `reverse()` | Reverse the scalar values. Combining marks can separate from their base characters |
+| `is_ascii()` | Return `true` if all characters are ASCII |
+| `eq_ignore_case(s)` | Compare the two `to_lower()` results. For `"ß"` and `"SS"` this gives `false` |
+| `count(s)` | Count non-overlapping matches. `"aaaa".count("aa")` gives 2. The empty string matches at every boundary, including both ends, giving `len() + 1` |
+| `char_indices()` | Yield scalar indices and characters, like `chars().enumerate()` |
+| `char_byte_indices()` | Yield the UTF-8 offset of each character's first byte and the character |
+
+An empty separator matches at every scalar boundary. For example, `"abc".split_once("")` gives `Some(("", "abc"))` and `"式🍎".replacen("", "-", 2)` gives `-式-🍎`.
+
+## Classify and convert characters
+
+```shiki
+fn main() effects { Console } {
+  for c in ['A', 'ß', '7', '½', '式'] {
+    println(format("{} {} {} {} {}", c, c.to_int(), c.is_alphabetic(), c.is_numeric(), c.is_whitespace()))
+  }
+  println('\u{3000}'.is_whitespace())
+  println('f'.to_digit(16))
+  println('٣'.to_digit(10))
+  println('ß'.to_upper())
+  println(Char.from_int(127822))
+  println(Char.from_int(55296))
+}
+```
+
+```text title="Output"
+A 65 true false false
+ß 223 true false false
+7 55 false true false
+½ 189 false true false
+式 24335 true false false
+true
+Some(15)
+None
+SS
+Some('🍎')
+None
+```
+
+| Method | Meaning |
+| --- | --- |
+| `is_alphabetic()` / `is_numeric()` / `is_alphanumeric()` | Unicode `Alphabetic`, general category `N` (`Nd`, `Nl`, `No`), or either |
+| `is_whitespace()` / `is_uppercase()` / `is_lowercase()` | Unicode `White_Space`, `Uppercase` or `Lowercase` |
+| `is_ascii()` | Whether the scalar is in the ASCII range |
+| `is_ascii_alphabetic()`, `is_ascii_alphanumeric()`, `is_ascii_digit()`, `is_ascii_hexdigit()`, `is_ascii_uppercase()`, `is_ascii_lowercase()` | Test letters, letters or digits, decimal digits, hexadecimal digits, uppercase or lowercase within ASCII |
+| `is_ascii_whitespace()` | Space, `\t`, `\n`, `\u{0C}` or `\r` |
+| `is_ascii_control()` | `\u{0}` through `\u{1F}` or `\u{7F}` |
+| `is_ascii_graphic()` / `is_ascii_punctuation()` | Characters from `!` through `~` / the non-alphanumeric subset of that range |
+| `is_digit(radix)` / `to_digit(radix)` | Test or read a digit using `0`–`9` and `a`–`z` in either case. A radix outside 2–36 raises a runtime error |
+| `to_upper()` / `to_lower()` | Return a `String`. For example, `'ß'.to_upper()` gives `"SS"` |
+| `to_int()` | The Unicode scalar value |
+| `Char.from_int(n)` | Return an `Option[Char]`. Negative numbers, surrogates (`0xD800`–`0xDFFF`) and values above `0x10FFFF` give `None` |
+
+`to_digit` accepts only ASCII digits and letters. The Arabic-Indic digit `'٣'` passes `is_numeric()`, but its `to_digit(10)` result is `None`.
+
+## Check identifier characters
+
+`Char.is_xid_start() -> Bool` and `Char.is_xid_continue() -> Bool` test the
+Unicode UAX #31 properties XID_Start and XID_Continue without normalizing
+the input. A letter such as `λ` passes both tests. ASCII digits, underscore
+and the combining acute accent U+0301 pass only the second test.
+
+Shiki also permits a leading underscore. To apply that rule, use
+`c == '_' || c.is_xid_start()` for the first character and
+`c.is_xid_continue()` for the rest.
+
+## Build a string
+
+`+` joins two strings into a new string. For a variable declared with `let mut`, `line += part` means `line = line + part`. Use `collect_string()` to combine an iterator of characters or strings.
+
+```shiki
+fn main() effects { Console } {
+  let mut line = "id"
+  for n in 1..=3 {
+    line += "," + n.to_string()
+  }
+  println(line)
+  println("hello".chars().filter(fn(c: Char) { c != 'l' }).collect_string())
+  println(["a", "b", "c"].iter().collect_string())
+}
+```
+
+```text title="Output"
+id,1,2,3
+heo
+abc
+```
+
+Use `join(",")` on an array to insert a separator. For conversions between integers and strings in base `r`, use `to_string_radix(r)` and `Int.parse_radix(s, r)`. See [Values and types](../values/).
+
+## Choose a fallback value
+
+```shiki
+fn main() effects { Console } {
+  let xs: Array[Int] = []
+  let response: Result[Int, String] = Err("Missing input")
+  println(xs.first().unwrap_or(0))
+  println(response.is_err())
+  println(8.checked_div(0).is_none())
+}
+```
+
+```text title="Output"
+0
+true
+true
+```
+
+- On an empty array, `first()` and `last()` return `None`. Arrays, maps and sets all support `is_empty()`.
+- Inspect an `Option` with `is_some()` or `is_none()`, and a `Result` with `is_ok()` or `is_err()`. The argument to `unwrap_or(x)` is evaluated even on success. Use `match` to compute a fallback only on failure.
+- For `Int`, the methods `checked_add`, `checked_sub`, `checked_mul`, `checked_div` and `checked_rem` return `None` on signed 64-bit overflow. Division and remainder also return `None` for a zero divisor or for `Int.MIN` divided by `-1`. The ordinary operators raise a runtime error in these cases.
+
+For substring extraction, rounding, scientific notation and standard error output, see [Number and string formatting (Japanese)](../../../guide/basics-formatting/).

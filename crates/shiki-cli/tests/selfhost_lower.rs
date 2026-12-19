@@ -296,6 +296,10 @@ fn run() -> Int {
         (FLOAT, ""),
         (SQRT, ""),
         (ALPHA, ""),
+        (
+            "fn run() -> Bool { 'λ'.is_xid_start() && '_'.is_xid_continue() }",
+            "",
+        ),
         (UPPER, ""),
         (CHAR, ""),
         (
@@ -316,6 +320,10 @@ fn run() -> Int {
     // Require both verifiers and pin either the VM result or the exact
     // intrinsic unsupported by the phase-0 VM.
     let extensions = [
+        (
+            r#"fn run() -> Int { let mut n = 0; for (i, c) in "aλ雪🌍".char_byte_indices() { if c.is_xid_start() { n += i } }; n }"#,
+            "intrinsic char.from(",
+        ),
         (
             r#"fn run() -> Int { let mut n = 0; for ch in "aλ雪🌍".chars() { n += 1 }; n }"#,
             "intrinsic char.from(",
@@ -392,11 +400,7 @@ fn run() -> Int requires valid(0) { 1 }
         if want.starts_with("intrinsic ") {
             assert!(text.contains(want));
             let verified = ir::verify(&program).unwrap();
-            let feature = if want == "intrinsic char.from(" {
-                "type"
-            } else {
-                "intrinsic"
-            };
+            let feature = "intrinsic";
             assert_eq!(ir::compile(&verified).err().unwrap().feature, feature);
         } else {
             assert_eq!(run(&program, "run").1, want);
@@ -428,8 +432,8 @@ fn run() -> Int requires valid(0) { 1 }
         };
         // Phase 0 cannot compile aggregate dyn fields or value.eq on strings.
         let unsupported = match source {
-            FLOAT | CHAR | SQRT | ALPHA | DYN_FIELDS | DYN_ARRAY => Some("type"),
-            UPPER | STRING_MATCH | GUARDED_MATCH => Some("intrinsic"),
+            FLOAT | SQRT | DYN_FIELDS | DYN_ARRAY => Some("type"),
+            ALPHA | UPPER | STRING_MATCH | GUARDED_MATCH => Some("intrinsic"),
             _ => None,
         };
         if let Some(feature) = unsupported {

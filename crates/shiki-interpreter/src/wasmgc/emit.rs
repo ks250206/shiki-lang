@@ -318,7 +318,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         code.function(&body);
     }
     let mut globals = GlobalSection::new();
-    if extra.captures {
+    if extra.captures || !extra.bench_sinks.is_empty() {
         for limit in [65536, 1 << 20] {
             globals.global(
                 GlobalType {
@@ -329,6 +329,26 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
                 &ConstExpr::i32_const(limit),
             );
         }
+    }
+    // Slots 0 and 1 are reserved for capture limits. Each specialization
+    // gets a private typed sink so even an unused result escapes the call.
+    for ty in extra.bench_sinks {
+        let init = match ty {
+            I32 => ConstExpr::i32_const(0),
+            I64 => ConstExpr::i64_const(0),
+            ValType::F64 => ConstExpr::f64_const(0.0.into()),
+            ValType::F32 => ConstExpr::f32_const(0.0.into()),
+            ValType::Ref(r) => ConstExpr::ref_null(r.heap_type),
+            ValType::V128 => ConstExpr::v128_const(0),
+        };
+        globals.global(
+            GlobalType {
+                val_type: ty,
+                mutable: true,
+                shared: false,
+            },
+            &init,
+        );
     }
     let mut exports = ExportSection::new();
     exports.export("main", ExportKind::Func, main_export);
@@ -525,6 +545,7 @@ struct HostSlots {
 #[derive(Default)]
 struct Extra {
     captures: bool,
+    bench_sinks: Vec<ValType>,
     types: TypeSection,
     next: u32,
     fn_base: u32,
@@ -541,6 +562,7 @@ struct Extra {
     /// Structural `value.eq` and `value.cmp` helpers per type.
     equals: std::collections::BTreeMap<IrTy, u32>,
     orders: std::collections::BTreeMap<IrTy, u32>,
+    tree_access: std::collections::BTreeMap<u32, (u32, u32)>,
     /// The helper that turns the captured host text into a string.
     take: Option<u32>,
     /// UTF-8 <-> UTF-16 `wasm:js-string` conversion helpers.
@@ -577,6 +599,7 @@ fn cast(ty: u32) -> Instruction<'static> {
 enum Nest {
     Fields,
     Field(usize),
+    Tree,
     One,
 }
 struct Body<'a> {
@@ -959,6 +982,12 @@ impl<'a> Body<'a> {
             s.put([Unreachable, End]);
             return Ok(s.out);
         }
+        if f.signature.item.name == "std::bench::black_box" && f.signature.params.len() == 1 {
+            let ty = nullable(table.value(&f.signature.params[0].ty).unwrap());
+            let slot = 2 + s.extra.bench_sinks.len() as u32;
+            s.extra.bench_sinks.push(ty);
+            s.put([LocalGet(0), GlobalSet(slot)]);
+        }
         // Check depth at the real callee, including indirect dispatch.
         s.put([
             I32Const(-2),
@@ -1266,7 +1295,15 @@ impl<'a> Body<'a> {
             Op::Variant(v, ref xs) => {
                 self.put([I32Const(v.0 as i32)]);
                 let t = table.variant(ty, v.0).unwrap();
-                self.aggregate(xs.iter().copied(), span, t, Nest::Fields);
+                let nest = match ty {
+                    IrTy::Adt(id, _)
+                        if self.p.adts[id.0].item.name == ir::prelude::name("Tree") =>
+                    {
+                        Nest::Tree
+                    }
+                    _ => Nest::Fields,
+                };
+                self.aggregate(xs.iter().copied(), span, t, nest);
             }
             Op::Field(x, k) => self.put([self.get(x), read(self.idx(x), k.0 + 1)]),
             Op::IsVariant(x, k) => self.put([
@@ -1431,7 +1468,6 @@ impl<'a> Body<'a> {
                 .map_or(Nest::Fields, Nest::Field)
         };
         match adt.item.name.strip_prefix(&ir::prelude::name("")) {
-            Some("Map") => field("values"),
             Some("Deque" | "Heap") => field("items"),
             Some("Set") => Nest::One,
             _ => Nest::Fields,
@@ -1458,7 +1494,9 @@ impl<'a> Body<'a> {
         self.put([I32Const(0), LocalSet(max)]);
         for (i, x) in xs.clone().enumerate() {
             let ty = self.locals[&x].1;
-            if (self.has_depth(ty) && nest == Nest::Fields) || nest == Nest::Field(i) {
+            if (self.has_depth(ty) && (nest == Nest::Fields || nest == Nest::Tree && i >= 3))
+                || nest == Nest::Field(i)
+            {
                 let depth = self.depth_fn(ty);
                 self.put([
                     self.get(x),
@@ -1475,7 +1513,7 @@ impl<'a> Body<'a> {
         }
         match nest {
             Nest::Fields => self.put([LocalGet(max), I32Const(1), I32Add, LocalSet(max)]),
-            Nest::Field(_) => {}
+            Nest::Field(_) | Nest::Tree => {}
             Nest::One => self.put([I32Const(1), LocalSet(max)]),
         }
         if !self.in_prelude() {

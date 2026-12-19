@@ -233,6 +233,7 @@ enum Op {
     /// A sequence instruction of verified Core IR, by its index in the
     /// table (`core_ir`, ADR 0268).
     CoreSeq(u32),
+    CoreXid(usize, usize, bool),
     /// Control reached code that verified Core IR marks unreachable, such
     /// as the empty default of a checked exhaustive `match` (#465).
     Unreachable(Span),
@@ -817,6 +818,14 @@ fn value_op(
                 text.char_len() as u64
             };
         }
+        CoreXid(d, s, start) => {
+            let c = char::from_u32(w[s] as u32).unwrap();
+            w[d] = u64::from(if start {
+                shiki_syntax::is_xid_start(c)
+            } else {
+                shiki_syntax::is_xid_continue(c)
+            });
+        }
         CoreSeq(k) => core_ir::seq(&t.seqs[k as usize], w, a, v)?,
         _ => unreachable!("value instruction"),
     }
@@ -874,7 +883,7 @@ fn execute_ops_from(
             | CheckV(..) | StoreV(..) | PushV(..) | Field(..) | SetField(..) | CheckPlace(..)
             | ReadPlace(..) | WritePlace(..) | PushPlace(..) | Make(..) | TagIs(..)
             | Payload(..) | EqV(..) | StrAdd(..) | StrGetUnwrap(..) | CharToStr(..)
-            | StrLen(..) | CoreSeq(..) => value_op(op, w, a, v, t)?,
+            | StrLen(..) | CoreSeq(..) | CoreXid(..) => value_op(op, w, a, v, t)?,
             StrNextChar(c_reg, off_reg, s_reg, exit) => {
                 let Value::Lit(Literal::String(ref text)) = v[s_reg as usize] else {
                     unreachable!("typed String")

@@ -1202,6 +1202,7 @@ pub struct Pipeline {
 #[derive(Clone)]
 pub enum Stage {
     Enumerate(i64),
+    ByteIndices(i64),
     /// The running accumulator and the step function (ADR 0115).
     Scan(Value, Value),
     Map(Value),

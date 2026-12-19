@@ -74,7 +74,7 @@ fn emit(
     for f in &ast.functions {
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
         if f.ghost
-            || f.name.span.file != 0
+            || (f.name.span.file != 0 && name != "main")
             || !(name == "main" || f.name.public && !name.contains('@'))
         {
             continue;
@@ -124,6 +124,9 @@ impl Emitter<'_> {
             s,
             "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
         );
+        if item.name == "std::bench::black_box" {
+            m.line(s, "benchSink.set(benchSink, args[0]);");
+        }
         self.copy(m, s, 0, "...args");
         m.line(s, "for (;;) { try {");
         m.line(
@@ -256,9 +259,13 @@ impl Emitter<'_> {
         let t = &i.result.ty;
         let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
         Ok(match &i.op {
-            Op::Handle(..)
-            | Op::Intrinsic(..)
-            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+            Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
+            Op::Intrinsic(op, args) if op.xid_bit().is_some() => format!(
+                "xid({}.codePointAt(0),{})",
+                v(args[0]),
+                op.xid_bit().unwrap()
+            ),
+            Op::Handle(..) | Op::Intrinsic(..) | Op::Literal(Literal::F64(_)) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core JS operation",

@@ -19,6 +19,9 @@ struct Options {
     steps: Option<usize>,
     iterations: Option<usize>,
     arrays: bool,
+    targets: Option<String>,
+    warmup: Option<usize>,
+    baseline: Option<String>,
     filter: Option<String>,
     seed: Option<u64>,
 }
@@ -27,16 +30,46 @@ fn number(s: Option<String>, limit: usize) -> Option<usize> {
 }
 fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut o = Options::default();
+    let mut format = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--format" if !o.json && args.next()?.as_str() == "json" => o.json = true,
+            "--format" | "--format=json" | "--format=text" if format.is_none() => {
+                let value = arg
+                    .strip_prefix("--format=")
+                    .map(str::to_owned)
+                    .or_else(|| args.next())?;
+                format = Some(match value.as_str() {
+                    "json" => true,
+                    "text" if cmd == "bench" => false,
+                    _ => return None,
+                });
+            }
             "--filter" if cmd == "bench" && o.filter.is_none() => o.filter = Some(args.next()?),
+            "--target" if cmd == "bench" && o.targets.is_none() => {
+                let targets = args.next()?;
+                let mut seen = HashSet::new();
+                for t in targets.split(',') {
+                    if !matches!(
+                        t,
+                        "interpreter" | "jit" | "native" | "wasm" | "wasm-gc" | "js"
+                    ) || !seen.insert(t)
+                    {
+                        return None;
+                    }
+                }
+                o.targets = Some(targets);
+            }
+            "--baseline" if cmd == "bench" && o.baseline.is_none() => {
+                o.baseline = Some(args.next()?)
+            }
+            "--warmup" if cmd == "bench" && o.warmup.is_none() => {
+                o.warmup = Some(args.next()?.parse().ok().filter(|n| *n <= 10000)?)
+            }
             "--suite"
                 if cmd == "bench" && !o.arrays && o.file.is_none() && args.next()? == "arrays" =>
             {
                 o.arrays = true
             }
-            "--format=json" if !o.json => o.json = true,
             "--fix" if cmd == "lint" && !o.fix => o.fix = true,
             "--iterations" if matches!(cmd, "bench" | "fuzz") && o.iterations.is_none() => {
                 o.iterations = Some(number(args.next(), 10000)?)
@@ -55,7 +88,14 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
             _ => return None,
         }
     }
-    ((!o.interactive || !o.json) && !(o.arrays && o.filter.is_some())).then_some(o)
+    o.json = format.unwrap_or_default();
+    ((!o.interactive || !o.json)
+        && !(o.arrays
+            && (o.filter.is_some()
+                || o.targets.is_some()
+                || o.baseline.is_some()
+                || o.warmup.is_some())))
+    .then_some(o)
 }
 
 pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
@@ -136,7 +176,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                     Ok(true)
                 }
                 "fuzz" => fuzz(src, &opts),
-                "bench" => bench(&checked, &opts),
+                "bench" => bench(project, &checked, &opts),
                 "debug" => debug(&sources, &checked, &opts),
                 _ => unreachable!(),
             }
@@ -1746,60 +1786,17 @@ fn show_bench(name: &str, sample: &serde_json::Value) {
     );
 }
 
-fn bench_cases(
-    checked: &Checked,
-    plan: Vec<shiki_interpreter::TestCase>,
-    n: usize,
-    json: bool,
-    filter: Option<&str>,
-) -> Fallible<bool> {
-    const WARMUP: usize = 3;
-    let mut rows = vec![];
-    let options = shiki_interpreter::TestOptions {
-        timeout_ms: Some(testing::DEFAULT_TIMEOUT_MS),
-        ..Default::default()
-    };
-    if !json {
-        println!("name iterations warmup meanNs medianNs p95Ns opsPerSec");
-    }
-    for case in plan {
-        if filter.is_some_and(|f| !case.name.contains(f)) {
-            continue;
-        }
-        let mut samples = Vec::with_capacity(n);
-        for i in 0..WARMUP + n {
-            let start = Instant::now();
-            checked.run_test_case(&case, &mut io::sink(), &options)?;
-            if i >= WARMUP {
-                samples.push(start.elapsed().as_nanos().max(1));
-            }
-        }
-        samples.sort_unstable();
-        let mean = samples.iter().sum::<u128>() as f64 / n as f64;
-        let median = (samples[(n - 1) / 2] + samples[n / 2]) as f64 / 2.0;
-        let p95 = samples[(n * 95).div_ceil(100) - 1];
-        let rate = 1e9 / mean;
-        if !json {
-            println!("{} {n} {WARMUP} {mean} {median} {p95} {rate}", case.name);
-        }
-        rows.push(json!({"name":case.name,"iterations":n,"warmup":WARMUP,"meanNs":mean,"medianNs":median,"p95Ns":p95,"opsPerSec":rate}));
-    }
-    if json {
-        println!("{}", json!({"schemaVersion":1,"benchmarks":rows}));
-    }
-    Ok(true)
-}
+mod benchmark;
 
-fn bench(checked: &Checked<'_>, o: &Options) -> Fallible<bool> {
+fn bench(project: &Project, checked: &Checked<'_>, o: &Options) -> Fallible<bool> {
     let plan = checked.bench_plan()?;
-    if !plan.is_empty() || o.filter.is_some() {
-        return bench_cases(
-            checked,
-            plan,
-            o.iterations.unwrap_or(20),
-            o.json,
-            o.filter.as_deref(),
-        );
+    if !plan.is_empty()
+        || o.filter.is_some()
+        || o.targets.is_some()
+        || o.baseline.is_some()
+        || o.warmup.is_some()
+    {
+        return benchmark::run(project, checked, plan, o);
     }
     let sample = measure(checked, o.iterations.unwrap_or(10), &mut io::sink())?;
     if o.json {

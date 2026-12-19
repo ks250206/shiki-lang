@@ -31,6 +31,7 @@ pub const METHODS: &[&str] = &[
     "cbrt",
     "ceil",
     "chain",
+    "char_byte_indices",
     "char_indices",
     "chars",
     "checked_abs",
@@ -142,6 +143,8 @@ pub const METHODS: &[&str] = &[
     "is_superset",
     "is_uppercase",
     "is_whitespace",
+    "is_xid_continue",
+    "is_xid_start",
     "isqrt",
     "iter",
     "join",
@@ -1047,7 +1050,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             ty.clone(),
         ),
         (Map(_, v), "contains_value") => (vec![*v.clone()], Bool),
-        (Ty::String, "char_indices") => (
+        (Ty::String, "char_indices" | "char_byte_indices") => (
             vec![],
             Iterator(Box::new(Ty::Named(
                 shiki_syntax::TUPLE.into(),
@@ -1092,6 +1095,8 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             "is_alphabetic"
             | "is_alphanumeric"
             | "is_whitespace"
+            | "is_xid_continue"
+            | "is_xid_start"
             | "is_uppercase"
             | "is_lowercase"
             | "is_numeric"

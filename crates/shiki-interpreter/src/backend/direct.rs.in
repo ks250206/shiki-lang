@@ -111,6 +111,8 @@ pub extern "C" fn shiki_depth_site(i:u32)->u32 {
 }
 // Run `main` on a thread whose stack holds the deepest calls (ADR 0117).
 fn big_stack(main:fn()) {
+    #[cfg(shiki_bench)]
+    let main = move || crate::bench_run(main);
     if cfg!(target_family="wasm") { return main(); }
     let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(main);
     if let Err(panic) = thread.expect("main thread").join() { std::panic::resume_unwind(panic) }

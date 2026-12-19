@@ -12,8 +12,6 @@ module lexer
 // words `local`, `is`, `errdefer`, `use` and `comptime` are `Ident` tokens.
 // The parser consults `is_reserved`.
 
-import unicode
-
 pub enum Kind {
   Trivia,
   Newline,
@@ -169,30 +167,14 @@ pub fn operators() -> Array[(String, Int)] {
   ]
 }
 
-// The UTF-8 length of one scalar value.
-fn utf8_len(c: Char) -> Int {
-  let n = c.to_int()
-  if n < 0x80 {
-    1
-  } else if n < 0x800 {
-    2
-  } else if n < 0x10000 {
-    3
-  } else {
-    4
-  }
-}
-
 pub fn source_of(text: String) -> Source {
-  let chars: Array[Char] = text.chars().collect()
+  let mut chars: Array[Char] = []
   let mut offsets: Array[Int] = []
-  let mut at = 0
-  for c in chars {
+  for (at, c) in text.char_byte_indices() {
+    chars = chars.push(c)
     offsets = offsets.push(at)
-    at += utf8_len(c)
   }
-  offsets = offsets.push(at)
-  Source { chars, offsets }
+  Source { chars, offsets: offsets.push(text.byte_len()) }
 }
 
 // The text of the scalar values `from..<to`.
@@ -217,11 +199,11 @@ fn is_line_break(c: Char) -> Bool {
 }
 
 fn ident_start(c: Char) -> Bool {
-  c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && unicode.is_xid_start(c))
+  c == '_' || c.is_xid_start()
 }
 
 fn ident_continue(c: Char) -> Bool {
-  c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && unicode.is_xid_continue(c))
+  c.is_xid_continue()
 }
 
 // Whether `cs[i..]` starts with every scalar value of `word`.

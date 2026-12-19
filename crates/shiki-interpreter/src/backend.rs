@@ -718,6 +718,8 @@ fn runtime_source(modules: &Modules) -> String {
         "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
     );
     out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
+    out.push_str(include_str!("backend/xid.rs.in"));
+    out.push_str("pub fn is_xid_start(c:char)->bool{xid(c,1)}\npub fn is_xid_continue(c:char)->bool{xid(c,2)}\n");
     for (name, body) in [
         ("value", include_str!("value.rs")),
         ("array", include_str!("array.rs")),
@@ -1139,9 +1141,10 @@ impl Checked<'_> {
         // code first names it (ADR 0211). A library keeps every function of
         // its own source. Ghost fns are never executed (ADR 0074).
         let root = |f: &Function| {
-            f.name.span.file == 0
-                && !f.ghost
-                && main.is_none_or(|main| f.name.text == main || f.name.text.contains('@'))
+            // A selected benchmark can be the entry even in an imported file.
+            !f.ghost
+                && (main.is_some_and(|entry| f.name.text == entry)
+                    || (f.name.span.file == 0 && (main.is_none() || f.name.text.contains('@'))))
         };
         let mut lower = Lower {
             bootstrap,
@@ -3062,7 +3065,7 @@ impl Lower<'_> {
                     && !self.checked.globals.identities.contains_key(&n.span)
                     && matches!(
                         n.text.as_str(),
-                        "is_alphabetic"
+                        "is_xid_start" | "is_xid_continue" | "is_alphabetic"
                             | "is_alphanumeric"
                             | "is_whitespace"
                             | "is_uppercase"
@@ -3081,7 +3084,12 @@ impl Lower<'_> {
                             | "is_ascii_punctuation"
                     ) =>
             {
-                Some(format!("({}).{}()", self.native(x, Scalar::Char), n.text))
+                let c = self.native(x, Scalar::Char);
+                Some(match n.text.as_str() {
+                    "is_xid_start" => format!("xid({c}, 1)"),
+                    "is_xid_continue" => format!("xid({c}, 2)"),
+                    _ => format!("({c}).{}()", n.text),
+                })
             }
             _ => None,
         }
@@ -3869,6 +3877,10 @@ impl Lower<'_> {
                 fl = frameless(f),
             )
             .unwrap();
+        }
+        if f.name.text == "std::bench::black_box" && f.params.len() == 1 {
+            let name = self.bind(&f.params[0].0);
+            writeln!(out, "let {name}=std::hint::black_box({name});").unwrap();
         }
         for e in &f.requires {
             self.contract(out, e, "precondition")

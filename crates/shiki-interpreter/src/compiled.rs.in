@@ -439,6 +439,8 @@ fn init_stack_floors() {
     });
 }
 pub fn big_stack(main: fn(), trap: fn(Span) -> !) {
+    #[cfg(shiki_bench)]
+    let main = move || crate::bench_run(main);
     if cfg!(target_family = "wasm") {
         return main();
     }

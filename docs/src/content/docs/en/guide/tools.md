@@ -20,3 +20,26 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
       jump b3(v4) @2:66..67
   ```
   `[trap]` marks an instruction that may fail, and `@2:59..64` is a byte range in source file 2. The format is described in [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md). From the CLI, `shiki build app.shiki --target core-ir` prints the same dump for a program within the Core subset without running it ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)).
+
+## Compare a microbenchmark
+
+Mark a zero-argument function returning Unit with `@bench`. Use `--filter TEXT` to select qualified names by substring. Pass inputs and results through `bench.black_box` to discourage constant folding and removal of unused computations.
+
+Save this example as `main.shiki`. The first command records a baseline. After changing the function, repeat the comparison on the same machine. Check the median change for each target and repeat noisy results. The last command fixes the batch size for a reproducible call count.
+
+```shiki
+import std.bench
+
+@bench fn lookup() {
+  let x = bench.black_box(41)
+  let _ = bench.black_box(x + 1)
+}
+```
+
+```sh
+shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
+shiki bench main.shiki --target interpreter,jit --baseline base.json
+shiki bench main.shiki --target native --warmup 5 --iterations 100
+```
+
+Stage 1/2 time native calls in one process by default. Other targets and comparisons require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`.

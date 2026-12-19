@@ -990,14 +990,14 @@ fn bridge_uses_the_new_grant_without_retrying_nonzero_commands() {
     let source = r#"import std.process
 async fn main() effects { Async, Process, Console } {
     println(await process.checked("/bin/echo", ["ok"]))
-    println(await process.checked("/bin/false", []))
+    println(await process.checked("/bin/sh", ["-c", "exit 1"]))
 }"#;
     let program =
         shiki_syntax::load(source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
     let checked = check(&program).unwrap();
     for grant in [
-        json!({"processes":[["/bin/echo","ok"],["/bin/false"]]}),
-        json!({"spawns":[{"argv":["/bin/echo","ok"]},{"argv":["/bin/false"]}]}),
+        json!({"processes":[["/bin/echo","ok"],["/bin/sh","-c","exit 1"]]}),
+        json!({"spawns":[{"argv":["/bin/echo","ok"]},{"argv":["/bin/sh","-c","exit 1"]}]}),
     ] {
         let policy: Policy = serde_json::from_value(grant).unwrap();
         let mut out = vec![];

@@ -84,15 +84,28 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 ## 関数の計測と Stage 1 の開発ツール
 
-引数なしで Unit を返す関数に `@bench` を付けます。`shiki bench main.shiki --filter lookup --iterations 20 --format json` は修飾名に lookup を含む関数を 3 回ウォームアップしてから測ります。
+引数なしで Unit を返す関数に `@bench` を付けます。`--filter TEXT` は修飾名の部分一致です。入力と結果を `bench.black_box` に通して、定数畳み込みや未使用の計算の削除を抑えます。
 
 ```shiki
-@bench fn lookup() { assert 1 + 1 == 2 }
+import std.bench
+
+@bench fn lookup() {
+  let x = bench.black_box(41)
+  let _ = bench.black_box(x + 1)
+}
 ```
 
-標準出力の `benchmarks` 配列には `name`、`iterations`、`warmup`、`meanNs`、`medianNs`、`p95Ns`、`opsPerSec` が入ります。既定は 20 回で、1〜10000 回を指定できます。
+```sh
+shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
+shiki bench main.shiki --target interpreter,jit --baseline base.json
+shiki bench main.shiki --target native --warmup 5 --iterations 100
+```
 
-`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1 の計測にはプロセス起動も含まれます。信頼できる入力に限定してください。
+`--target` は `interpreter`（既定）、`jit`、`native`、`wasm`、`wasm-gc`、`js` から選び、カンマ区切りで比較できます。`--warmup N`（0〜10000、既定 3）の予備実行後、関数ごとに約 1 ms を目安に反復数を調整します。`--iterations N`（1〜10000）で 1 サンプルの回数を固定できます。10 サンプルの測定に調整、コンパイル、プロセス起動は含みません。
+
+JSON は `schemaVersion` 1、`target`、`benchmarks` を返します。各行に `target`、`name`、`warmup`、`iterations`、`samples`、1 回あたりの `minNs`、`meanNs`、`medianNs`、`p95Ns`、`maxNs` と `opsPerSec` が入ります。`--baseline FILE.json` とターゲット・関数名が一致すると `baselineMedianNs`、`deltaPercent`、`regression` を追加します。変化率が正なら低速化ですが、終了コードは変わりません。
+
+`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1/2 は既定で native を同一プロセス内で反復します。他のターゲットや比較には Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。信頼できる入力に限定してください。
 
 `./stage1 lsp` または `shiki run compiler/main.shiki -- lsp` は標準入出力で診断、定義ジャンプ、ホバーを提供します。編集中の内容を優先し、UTF-16 位置で差分編集を受け取ります。インタープリターからディスク上の依存ファイルを読むには読み取り権限が必要です。 [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
 
@@ -260,7 +273,7 @@ python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstr
 
 CI の selfhost ジョブは Native のトラップ位置や WasmGC の実行を含む 16 件を各段階で検証します。`stages` に件数、各ケースのハッシュ、ビルド時間とサイズを、`parity.stage2EqualsStage3` にバイト一致の判定を記録します。不一致時は終了値 1 となり、`parity.firstDifference` で最初に異なる成果物と 0 始まりの位置を確認できます。再現資料にはソース本文が含まれます。測定値と検証範囲は [ADR 0302](https://github.com/ks250206/shiki-lang/blob/main/specification/0302-stage2-stage3-bootstrap-byte-parity.md) を参照してください。
 
-Apple M4 Max、macOS 27.2.1、Apple clang 21.0.0 で全 4 段階が各 16 件中 16 件に合格しました。Core 2 ファイル、オブジェクト 2 ファイル、27,824,568 バイトの実行ファイルが一致しました。キャプチャを含むビルド時間は Stage 2 が 69.689 秒、Stage 3 が 546.721 秒でした。
+Map と Set を永続 AVL 木に変更し、挿入・削除を O(log N) にしました。Apple M4 Max（macOS 27.2.1）で Stage 2 は 115.450 秒、Stage 3 は 311.043 秒でした。ADR 0302 の Stage 3（468.711 秒）と比べて約 1.51 倍の速度です。全 4 段階が各 16 件中 16 件に合格し、Core 2 ファイル、オブジェクト 2 ファイル、28,361,704 バイトの実行ファイルが一致しました。[ADR 0303](https://github.com/ks250206/shiki-lang/blob/main/specification/0303-persistent-balanced-tree-map-set.md) に測定条件とハッシュを掲載しています。
 
 ## Cranelift JIT
 

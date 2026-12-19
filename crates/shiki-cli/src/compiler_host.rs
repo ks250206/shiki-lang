@@ -85,6 +85,23 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Cli.exit" => std::process::exit(arg(0)?.parse().unwrap_or(1)),
         "Env.list" => vec![],
+        "Fs.read_text" if arg(0)? == "\0bench-driver" => {
+            let driver = std::env::var_os("SHIKI_BENCH_DRIVER")
+                .map(std::path::PathBuf::from)
+                .unwrap_or(std::env::current_exe()?.with_file_name(if cfg!(windows) {
+                    "shiki.exe"
+                } else {
+                    "shiki"
+                }));
+            let driver = driver.canonicalize().map_err(|_|io::Error::other("non-native benchmarks require SHIKI_BENCH_DRIVER pointing to the Rust shiki executable"))?;
+            if driver == std::env::current_exe()?.canonicalize()? {
+                return Err(io::Error::other("recursive benchmark driver"));
+            }
+            vec![driver.to_string_lossy().into_owned()]
+        }
+        "Fs.read_text" if arg(0)? == "\0bench" => {
+            vec![include_str!("../../shiki-syntax/std/bench.shiki").into()]
+        }
         "Fs.read_text" if arg(0)? == "\0prelude" => vec![PRELUDE.into()],
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
         "Fs.write_text" => {

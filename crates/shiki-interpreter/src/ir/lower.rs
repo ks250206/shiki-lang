@@ -1852,6 +1852,20 @@ impl<'a> Builder<'a, '_> {
             Some(r) if matches!(r.kind, A::Lit(_)) || constructor(r) => r,
             // `x.m()` through a bound becomes `x.m#Trait()` (ADR 0251).
             Some(r) if matches!(&r.kind, A::Method(_, n, _) if n.text.contains('#')) => r,
+            // Structural collection display uses the same ordered printer as
+            // println. Lower the original receiver to preserve its rewrites.
+            Some(r)
+                if matches!(&r.kind, A::Method(_, n, _) if n.text == "@to_string")
+                    && let A::Method(base, _, _) = &e.kind
+                    && matches!(
+                        self.checked.type_at(base.span),
+                        Some(Ty::Map(..) | Ty::Set(_))
+                    )
+                    && !self.prelude.is_empty() =>
+            {
+                let x = self.expr(base, scope)?;
+                return Ok(self.made(span, checked_ty?, H::Intrinsic(N::ValueText, vec![x])));
+            }
             Some(_) => return Err(unsupported(span, "rewrite")),
             None => e,
         };
@@ -4050,6 +4064,8 @@ fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
         (IrTy::F64, "hypot", 1) => N::F64Hypot,
         (IrTy::Int, "to_f64", 0) => N::IntToF64,
         (IrTy::Char, "is_whitespace", 0) => N::CharIsWhitespace,
+        (IrTy::Char, "is_xid_start", 0) => N::CharIsXidStart,
+        (IrTy::Char, "is_xid_continue", 0) => N::CharIsXidContinue,
         (IrTy::Char, "is_alphabetic", 0) => N::CharIsAlphabetic,
         (IrTy::Char, "is_numeric", 0) => N::CharIsNumeric,
         (IrTy::Char, "is_alphanumeric", 0) => N::CharIsAlphanumeric,

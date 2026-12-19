@@ -477,6 +477,8 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitAnd, _) => 51,
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitOr, _) => 52,
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitXor, _) => 53,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidStart, _) => 80,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidContinue, _) => 81,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphabetic, _) => 54,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsNumeric, _) => 55,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphanumeric, _) => 56,
@@ -562,6 +564,13 @@ impl<M: Module> Slots<'_, '_, M> {
                     .rsplit('@')
                     .next()
                     .unwrap();
+                if matches!(name, "WgMap" | "WgSet")
+                    && names.len() == 1
+                    && (adt.item.name.starts_with("std::wasmgc_prelude::")
+                        || adt.item.name.starts_with("<prelude>::"))
+                {
+                    data.push(b'@');
+                }
                 if adt.item.name != shiki_syntax::TUPLE {
                     data.extend(name.as_bytes());
                 }
@@ -593,7 +602,18 @@ impl<M: Module> Slots<'_, '_, M> {
                 };
                 imm = tag.0 as i64;
                 let name = &cases[tag.0].0.name;
-                if name != shiki_syntax::TUPLE {
+                let owner = &p.adts[id.0].item.name;
+                if matches!(
+                    owner.as_str(),
+                    "std::wasmgc_prelude::WgTree" | "<prelude>::WgTree"
+                ) {
+                    data.extend(b"@tree");
+                } else if matches!(
+                    owner.as_str(),
+                    "std::wasmgc_prelude::WgOr" | "<prelude>::WgOr"
+                ) {
+                    data.extend(b"@result");
+                } else if name != shiki_syntax::TUPLE {
                     data.extend(shiki_syntax::variant_name(name).as_bytes());
                 }
                 if repr == Repr::EnumTag {

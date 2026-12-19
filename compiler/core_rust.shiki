@@ -29,7 +29,7 @@ fn scalar(t: Ty) -> Bool {
 fn excluded(t: Ty) -> Bool {
   match t {
     Ty.F64 => true,
-    Ty.Char => true,
+    Ty.Char => false,
     Ty.Array(x) => excluded(x),
     Ty.Slice(x) => excluded(x),
     Ty.Adt(_, xs) => xs.iter().any(excluded),
@@ -96,6 +96,8 @@ fn portable(p: ir.Program) -> Result[Unit, String] {
         }
         match i.op {
           Op.Handle(_, _, _) => return Err("handler"),
+          Op.Intrinsic("char.is_xid_start", _) => (),
+          Op.Intrinsic("char.is_xid_continue", _) => (),
           Op.Intrinsic(_, _) => return Err("intrinsic"),
           Op.Perform(j, _) => if console_op(p.operations[j].item.name) == None {
             return Err("host operation")
@@ -135,6 +137,7 @@ fn fun(p: ir.Program, xs: Array[Ty], r: Ty) -> String {
 fn rust_ty(p: ir.Program, t: Ty) -> String {
   match t {
     Ty.Int => "i64",
+    Ty.Char => "char",
     Ty.Bool => "bool",
     Ty.String => "Rc<str>",
     Ty.StrView => "Text",
@@ -326,7 +329,10 @@ fn expression(p: ir.Program, ts: Map[Int, Ty], ins: ir.Instruction, last: Bool) 
   match ins.op {
     Op.Literal(ir.Literal.Int(x)) => n(x) + "i64",
     Op.Literal(ir.Literal.Bool(x)) => if x { "true" } else { "false" },
+    Op.Literal(ir.Literal.Char(c)) => "char::from_u32(" + n(c) + ").unwrap()",
     Op.Literal(_) => "()",
+    Op.Intrinsic("char.is_xid_start", xs) => "xid(" + read(xs[0]) + ", 1)",
+    Op.Intrinsic("char.is_xid_continue", xs) => "xid(" + read(xs[0]) + ", 2)",
     Op.CheckedAdd(x, y) => binary(x, y, "add", site),
     Op.CheckedSub(x, y) => binary(x, y, "sub", site),
     Op.CheckedMul(x, y) => binary(x, y, "mul", site),

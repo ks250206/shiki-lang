@@ -191,6 +191,14 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 
 const CASES: &[Case] = &[
     Case {
+        name: "xid",
+        files: &[(
+            "main.shiki",
+            "fn main() effects { Console } { println('λ'.is_xid_start()); println('_'.is_xid_continue()); println('🍎'.is_xid_start()) }",
+        )],
+        expect: "true\ntrue\nfalse\n",
+    },
+    Case {
         name: "array",
         files: &[(
             "main.shiki",
@@ -406,10 +414,14 @@ fn module_name(path: &str) -> &str {
     path.strip_suffix(".shiki").unwrap()
 }
 
-/// The `compiler/*.shiki` modules (without the `main` driver) beside a
-/// driver that prints, per case, the self-hosted JS (code, NUL line, map,
-/// with no runtime lines) and the WasmGC hex.
-fn self_hosted(dir: &Path) -> Vec<(String, String)> {
+fn decode_wasm(ours: &str) -> Vec<u8> {
+    (0..ours.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&ours[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+}
+
+fn copy_compiler(dir: &Path) {
     let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler");
     for file in fs::read_dir(compiler).unwrap() {
         let path = file.unwrap().path();
@@ -417,6 +429,53 @@ fn self_hosted(dir: &Path) -> Vec<(String, String)> {
             fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
         }
     }
+}
+
+// Supply the full prelude just as the standalone compiler does. Map[Int, Bool]
+// and Set[Int] share one WgTree specialization, even across different printers.
+#[test]
+fn persistent_tree_wasm_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    copy_compiler(dir);
+    let prelude = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
+    for name in ["tree_shared", "tree_keys", "tree_map_values"] {
+        let entry =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
+        let source = fs::read_to_string(&entry).unwrap();
+        let driver = format!(
+            r#"module driver
+import wasmgc
+fn main() effects {{ Console }} {{
+  print(wasmgc.describe([("@", {source:?}), ("<prelude>", {prelude:?})]))
+}}"#
+        );
+        let path = dir.join("driver.shiki");
+        fs::write(&path, driver).unwrap();
+        let ours = shiki().arg("run").arg(path).output().unwrap();
+        assert!(ours.status.success(), "{name}: {ours:?}");
+        let wasm = dir.join("out.wasm");
+        let rust = shiki()
+            .arg("build")
+            .arg(entry)
+            .args(["--target", "wasm-gc", "-o"])
+            .arg(&wasm)
+            .env("SHIKI_WASMGC_JS_STRING", "off")
+            .output()
+            .unwrap();
+        assert!(rust.status.success(), "{name}: {rust:?}");
+        assert!(
+            decode_wasm(text(&ours.stdout).trim_end()) == fs::read(wasm).unwrap(),
+            "{name}: WasmGC bytes differ"
+        );
+    }
+}
+
+/// The `compiler/*.shiki` modules (without the `main` driver) beside a
+/// driver that prints, per case, the self-hosted JS (code, NUL line, map,
+/// with no runtime lines) and the WasmGC hex.
+fn self_hosted(dir: &Path) -> Vec<(String, String)> {
+    copy_compiler(dir);
     let mut driver = String::from(
         "module driver\nimport core_js\nimport wasmgc\nfn main() effects { Console } {\n",
     );
@@ -669,10 +728,7 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
         return "rejected";
     }
     assert!(built.status.success(), "{}/wasm-gc: {built:?}", case.name);
-    let bytes = (0..ours.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&ours[i..i + 2], 16).unwrap())
-        .collect::<Vec<_>>();
+    let bytes = decode_wasm(ours);
     let expected_bytes = fs::read(rust.join("out.wasm")).unwrap();
     assert!(
         bytes == expected_bytes,

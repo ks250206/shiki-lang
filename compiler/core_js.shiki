@@ -91,11 +91,11 @@ pub fn display_name(name: String) -> String {
   n.replace("::", ".")
 }
 
-// Whether `t` holds an F64 or a Char, which the portable subset excludes.
+// Whether `t` holds an F64, which the portable subset excludes.
 fn excluded(t: ir.Ty) -> Bool {
   match t {
     ir.Ty.F64 => true,
-    ir.Ty.Char => true,
+    ir.Ty.Char => false,
     ir.Ty.Array(e) => excluded(e),
     ir.Ty.Slice(e) => excluded(e),
     ir.Ty.Adt(_, ts) => ts.iter().any(excluded),
@@ -130,6 +130,8 @@ pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
         let bad = match i.op {
           ir.Op.Handle(_, _, _) => true,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
+          ir.Op.Intrinsic("char.is_xid_start", _) => false,
+          ir.Op.Intrinsic("char.is_xid_continue", _) => false,
           ir.Op.Intrinsic(_, _) => true,
           _ => false,
         }
@@ -273,9 +275,11 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let t = i.result.ty
   let text = match i.op {
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),1)",
+    ir.Op.Intrinsic("char.is_xid_continue", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),2)",
     ir.Op.Intrinsic(_, _) => return Err(unsupported(span, "Core JS operation")),
     ir.Op.Literal(ir.Literal.F64(_)) => return Err(unsupported(span, "Core JS operation")),
-    ir.Op.Literal(ir.Literal.Char(_)) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Literal(ir.Literal.Char(c)) => "String.fromCodePoint(" + c.to_string() + ")",
     ir.Op.Literal(ir.Literal.Unit) => "undefined",
     ir.Op.Literal(ir.Literal.Int(n)) => n.to_string() + "n",
     ir.Op.Literal(ir.Literal.Bool(b)) => b.to_string(),
@@ -383,6 +387,9 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   let name = quote(display_name(item.name))
   let mut m = line(start, s, "function $f" + ir.index_text(id) + "(parent,...args) {")
   m = line(m, s, "let ctx, pc=0, handler, pending, trapped=false; const r=[];")
+  if item.name == "std::bench::black_box" {
+    m = line(m, s, "benchSink.set(benchSink, args[0]);")
+  }
   m = copy(e, m, s, 0, "...args")
   m = line(m, s, "for (;;) { try {")
   m = line(m, s, "if (!ctx) { ctx=enter(parent," + site(s) + "); ctx.name=" + name + "; }")
@@ -530,7 +537,7 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
       types.Ty.TyOption(_) => " if (status?.tag === 'None') fail(" + site(span) + ", 'SHK-R011', 'main returned None');",
       _ => "",
     }
-    m = Module { main: Some("const status = await " + id + "(root());" + failure), ..m }
+    m = Module { main: Some("const status = " + id + "(root());" + failure), ..m }
     // A result without a JavaScript view keeps main out of the exports.
     if result.is_none() {
       return Ok(m)
@@ -617,7 +624,7 @@ pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
       ast.Visibility.Public => true,
       _ => false,
     }
-    if hir.is_ghost(f.function) || f.decl.file != 0 || !(name == "main" || public && !name.contains("@")) {
+    if hir.is_ghost(f.function) || (f.decl.file != 0 && name != "main") || !(name == "main" || public && !name.contains("@")) {
       continue
     }
     let span = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }

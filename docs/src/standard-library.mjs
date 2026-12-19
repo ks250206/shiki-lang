@@ -52,7 +52,7 @@ const MODULE_CATEGORY = {
   // system
   cli: 'system', cron: 'system', db: 'system', diag: 'system', env: 'system', eventstore: 'system',
   fs: 'system', i18n: 'system', log: 'system', path: 'system', process: 'system',
-  retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
+  bench: 'system', retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
   // crypto
   crypto: 'crypto', hash: 'crypto', ident: 'crypto', jwt: 'crypto', nanoid: 'crypto',
   otp: 'crypto', random: 'crypto', ulid: 'crypto', uuid: 'crypto',
@@ -119,6 +119,7 @@ const descriptions = {
   math: ['numerics', '逆双曲線・数値安定関数、特殊関数（erf、gamma、beta、不完全ガンマ・ベータ）、整数論（冪剰余・逆元・素因数分解・篩）と等間隔数列。'],
   path: ['files', 'POSIX 形式パスの結合・正規化・拡張子・親・相対パス計算とワイルドカード（*、?、**）照合。expand_braces と matches_glob_braces は {a,b} の展開を扱います。'],
   compress: ['standard', 'サイズ上限付きの gzip、zlib、raw deflate 圧縮と展開。展開爆弾を防ぐ上限検査を備えます。'],
+  bench: ['development', 'マイクロベンチマークで入力と結果を black_box に通し、定数畳み込みや未使用の計算の削除を抑えます。'],
   test: ['development', '等値・浮動小数点誤差・Option/Result 検証と、シード指定で再現できるプロパティテスト支援。'],
   log: ['effects', 'ログレベル、テキストと JSON の構造化書式化、エフェクト多相な出力先差し替え。'],
   graph: ['next/collections', '有向・無向グラフの BFS、DFS、最短路（Dijkstra）、トポロジカルソート、連結成分と最小全域木。'],

@@ -1,0 +1,31 @@
+fn exercise(order: Int) effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  let mut s: Set[Int] = Set.new()
+  for i in 0..<10000 {
+    let k = if order == 0 { i } else if order == 1 { 9999 - i } else { (7919 * i + 379) % 10000 }
+    m = m.insert(k, k + 11)
+    s = s.insert(k)
+  }
+  let original = m
+  let all = s
+  for i in 0..<5000 {
+    m = m.remove(2 * i)
+    s = s.remove(2 * i)
+  }
+  let entries = m.entries().collect()
+  let keys = s.to_array()
+  let mut correct = true
+  for i in 0..<5000 {
+    let k = 2 * i + 1
+    if entries[i] != (k, k + 11) || keys[i] != k { correct = false }
+  }
+  for k in 0..<10000 {
+    if original.get_or(k, -1) != k + 11 || !all.contains(k) { correct = false }
+  }
+  println((correct, m.len(), s.len(), original.len(), all.len()))
+  println((m.min_key(), m.max_key(), m.min(), m.max(), s.min(), s.max()))
+}
+
+fn main() effects { Console } {
+  for i in 0..<3 { exercise(i) }
+}

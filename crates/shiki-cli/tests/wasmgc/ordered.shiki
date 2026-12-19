@@ -1,0 +1,35 @@
+fn main() effects { Console } {
+  let empty: Map[Int, Int] = Map.new()
+  let none: Set[Int] = Set.new()
+  println((empty.is_empty(), none.is_empty(), empty.min(), none.max()))
+  let mut a = empty
+  let mut b = empty
+  let mut s = none
+  let mut t = none
+  for i in 0..<8 {
+    a = a.insert(i, i + 10)
+    b = b.insert(7 - i, 17 - i)
+    s = s.insert(i)
+    t = t.insert(7 - i)
+  }
+  println((a == b, s == t, a == b.remove(3), s == t.remove(3)))
+  println(a)
+  println(s)
+  println(a.to_string())
+  println(s.to_string())
+  println((a.get(2), a.get_or(9, -1), a.contains_key(4), s.contains(8)))
+  println(a.keys().collect())
+  println(a.values().collect())
+  println(a.iter().collect())
+  println(s.iter().collect())
+  for k in a { println(k) }
+  println(a.filter(fn(k: Int, v: Int) { k + v < 16 }))
+  println(a.map_values(fn(v: Int) { v * 2 }))
+  println(a.merge(empty.insert(2, 99)))
+  let u = none.insert(4).insert(9)
+  println(s.union(u))
+  println(s.intersection(u))
+  println(s.difference(u))
+  println(s.symmetric_difference(u))
+  println((s.is_subset(t), t.is_superset(s), s.is_disjoint(u)))
+}

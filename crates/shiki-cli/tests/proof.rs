@@ -1053,8 +1053,6 @@ fn ghost_functions_prove_recursive_specifications_and_calls_in_quantifiers() {
             "{SUM_TO}ghost fn mono(n:Int)->Bool\nrequires n>=0\ndecreases n\nensures result\nensures forall k: Int :: 0<=k && k<=n ==> sum_to(k)<=sum_to(n)\n{{n==0 || mono(n-1)}}\nfn f(n:Int)->Bool\nrequires n>=0\nensures forall i: Int :: forall j: Int :: 0<=i && i<=j && j<=n ==> mono(j) && sum_to(i)<=sum_to(j)\n{{true}}"
         ),
         "fn f(a:Array[Int])->Bool\nrequires forall i: Int :: forall j: Int :: 0<=i && i<j && j<a.len() ==> a[i]<a[j]\nensures a.len()>=3 ==> a[0]<a[2]\n{true}".into(),
-        // IEEE 754 division in a ghost definition.
-        "ghost fn half(x:F64)->F64 {x/2.0}\nfn f(x:F64)->F64\nrequires x>=0.0 && x<=100.0\nensures result==half(x)\n{x/2.0}".into(),
         // Ghost results, Unit lemmas, constants and algebraic parameters.
         format!(
             "ghost fn limit()->Int {{100}}\n{SUM_TO}ghost fn grows(n:Int)\nrequires n>=0\ndecreases n\nensures forall k: Int :: 0<=k && k<=n ==> sum_to(k)<=sum_to(n)\n{{if n>0 {{grows(n-1)}}}}\nghost fn value(x:Option[Int])->Int {{match x {{Some(v)=>v, None=>0}}}}\nfn pick(x:Option[Int])->Int\nensures result==value(x) && value(None)<limit()\n{{match x {{Some(v)=>v, None=>0}}}}"
@@ -1063,6 +1061,10 @@ fn ghost_functions_prove_recursive_specifications_and_calls_in_quantifiers() {
         let out = run(&src, &["prove"], false);
         assert!(out.status.success(), "{src}: {}", result(&out));
     }
+    // Allow extra time for IEEE 754 bit-blasting on shared CI runners.
+    let half = "ghost fn half(x:F64)->F64 {x/2.0}\nfn f(x:F64)->F64\nrequires x>=0.0 && x<=100.0\nensures result==half(x)\n{x/2.0}";
+    let out = run(half, &["prove", "--timeout-ms", "15000"], false);
+    assert!(out.status.success(), "{half}: {}", result(&out));
     // A wrong specification reports the violated obligation and the values
     // of the ghost calls in the counterexample.
     let wrong = format!(

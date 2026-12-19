@@ -419,6 +419,7 @@ fn compile_program(
     dir: &Path,
     target: &str,
     suffix: &str,
+    benchmark: bool,
 ) -> Fallible<PathBuf> {
     let source = dir.join("program.rs");
     let binary = dir.join("program").with_extension(suffix);
@@ -473,6 +474,9 @@ fn compile_program(
         }
         cargo
     };
+    if benchmark {
+        compiler.args(["--cfg", "shiki_bench"]);
+    }
     link_args(&mut compiler, dir, target);
     let result = compiler
         .output()
@@ -653,7 +657,15 @@ pub fn compile(
     let (binary, cache) = match linked {
         Some(binary) => (binary, cache),
         None => (
-            compile_program(&code, &features, optimization, dir.path(), target, suffix)?,
+            compile_program(
+                &code,
+                &features,
+                optimization,
+                dir.path(),
+                target,
+                suffix,
+                false,
+            )?,
             cache.filter(|_| !links),
         ),
     };
@@ -756,4 +768,103 @@ fn runtime_error_decodes_effect_and_cancellation_codes_278() {
             end: 20
         }
     );
+}
+
+pub fn benchmark(
+    program: &shiki_syntax::Program,
+    checked: &Checked,
+    sources: &[(String, String)],
+    target: &str,
+    warmup: usize,
+    fixed: usize,
+) -> Fallible<(usize, Vec<u64>)> {
+    let dir = tempfile::tempdir().map_err(io)?;
+    let root = dir.path();
+    let mut runner = if matches!(target, "js" | "wasm-gc") {
+        let setup = if target == "js" {
+            javascript::benchmark(program, checked)?
+        } else {
+            fs::write(
+                root.join("case.wasm"),
+                crate::pipeline::wasmgc("bench", checked, false)?,
+            )
+            .map_err(io)?;
+            fs::write(root.join("host.mjs"), wasmgc::portable_host()).map_err(io)?;
+            r#"import { instantiate } from "./host.mjs";
+import { readFileSync } from "node:fs";
+const loaded = await instantiate(readFileSync(new URL("./case.wasm", import.meta.url)), {stdout:()=>{}, stderr:()=>{}});
+const benchAsync = false;
+const benchCall = loaded.instance.exports.main;"#.into()
+        };
+        let path = root.join("bench.mjs");
+        fs::write(
+            &path,
+            format!(
+                "{setup}\nconst benchFixed={fixed},benchWarmup={warmup};\n{}",
+                include_str!("backend/benchmark.mjs")
+            ),
+        )
+        .map_err(io)?;
+        let mut node = Command::new("node");
+        node.arg(path);
+        node
+    } else {
+        let wasi = target == "wasm";
+        let table = source_table(sources);
+        let (mut code, features) = match crate::pipeline::prepare("bench", target, || {
+            checked.lower_core_rust(&table, wasi)
+        })? {
+            Some(unit) => (unit.code, vec![]),
+            None => (
+                checked.lower_linked(&table, wasi)?.code,
+                checked.runtime_features(),
+            ),
+        };
+        // The generated runtime invokes this inside its stack trampoline.
+        code.push_str(&format!(
+            r#"
+mod bench_sampler {{
+{}
+}}
+fn bench_run(f:fn()) {{
+    let (n,t) = bench_sampler::sample({warmup}, {fixed}, || {{
+        std::hint::black_box(f)();
+        Ok::<_,()>(())
+    }}).unwrap();
+    println!("\n[{{}},{{:?}}]",n,t);
+}}
+"#,
+            include_str!("development/sample.rs")
+        ));
+        let binary = compile_program(
+            &code,
+            &features,
+            "-Copt-level=2",
+            root,
+            target,
+            if wasi {
+                "wasm"
+            } else {
+                std::env::consts::EXE_EXTENSION
+            },
+            true,
+        )?;
+        if wasi {
+            let mut node = Command::new("node");
+            node.args(["--no-warnings", "--input-type=commonjs", "-e", RUNNER])
+                .arg(binary)
+                .arg("run")
+                .arg(ABI_VERSION.to_string());
+            node
+        } else {
+            Command::new(binary)
+        }
+    };
+    let output = runner.output().map_err(io)?;
+    if !output.status.success() {
+        return Err(err(String::from_utf8_lossy(&output.stderr)));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.lines().last().unwrap_or(""))
+        .map_err(|e| err(format!("invalid {target} sample: {e}")))
 }

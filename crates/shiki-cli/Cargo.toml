@@ -73,6 +73,10 @@ name = "backends"
 path = "tests/backends.rs"
 
 [[test]]
+name = "benchmark"
+path = "tests/benchmark.rs"
+
+[[test]]
 name = "csharp"
 path = "tests/csharp.rs"
 

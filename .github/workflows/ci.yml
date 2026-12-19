@@ -163,7 +163,7 @@ jobs:
             cp /var/cache/apt/archives/*.deb ~/.cache/z3-debs/
             sudo dpkg -i ~/.cache/z3-debs/*.deb
           fi
-      - run: cargo +stable test --locked --test proof -- --ignored
+      - run: cargo +stable test --locked --test proof -- --ignored --test-threads 2
       - run: cargo +stable test --locked --test lsp explicit_proof_query
       - name: Verify strict profile, proofs, and formatting with built CLI
         run: |

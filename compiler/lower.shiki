@@ -731,7 +731,13 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
   let bounds = source.children
   let inclusive = source.kind == Syntax.Expr(ExprKind.Binary("..="))
   let range = inclusive || source.kind == Syntax.Expr(ExprKind.Binary("..<"))
-  let chars = match source.kind {
+  // The cursor already carries the byte position. Pair it with the decoded
+  // scalar before advancing, including for destructuring loop patterns.
+  let indexed = match source.kind {
+    Syntax.Expr(ExprKind.Method(n)) if n.text == "char_byte_indices" && bounds.len() == 1 => inferred(cx, bounds[0])? == types.Ty.TyString,
+    _ => false,
+  }
+  let chars = indexed || match source.kind {
     Syntax.Expr(ExprKind.Method(n)) if n.text == "chars" && bounds.len() == 1 => inferred(cx, bounds[0])? == types.Ty.TyString,
     _ => false,
   }
@@ -739,7 +745,8 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
     let (s, seq) = expr(cx, initial, bounds[0])?
     let (s, lo) = cfg.emit(s, extent, Ty.Int, Op.Literal(Literal.Int(0)))
     let (s, hi) = cfg.emit(s, extent, Ty.Int, Op.ByteLength(seq))
-    (s, lo, hi, seq, Ty.Char)
+    let item = if indexed { mono.close(cx.p, types.tuple([types.Ty.TyInt, types.Ty.TyChar]), extent)? } else { Ty.Char }
+    (s, lo, hi, seq, item)
   } else if range {
     let (s, lo) = expr(cx, initial, bounds[0])?
     let (s, hi) = expr(cx, s, bounds[1])?
@@ -783,7 +790,10 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
   let k = s.loops.len()
   let mut state = State { current: run, loops: s.loops.push(frame), ..s }
   let (decoded, scalar, following) = if chars { decode(cx, state, extent, seq, counter)? } else { (state, -1, -1) }
-  state = decoded
+  let (ready, element) = if indexed {
+    emit(cx, decoded, extent, item, Op.Record([(0, counter), (1, scalar)]))?
+  } else { (decoded, scalar) }
+  state = ready
   match cx.arena[c[0]].kind {
     Syntax.Pat(ast.Pattern.Bind(n)) => {
       let dest = state.blocks.len()
@@ -791,13 +801,13 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
       state = cfg.finish(state, at, Exit.Jump(cfg.edge(state, dest, [counter], [])))
       state = State { current: dest, ..state }
       let index = state.blocks[dest].params[0].id
-      let (next, value) = if chars { (state, scalar) } else if range { (state, index) } else { emit(cx, state, extent, item, Op.Index(seq, index))? }
+      let (next, value) = if chars { (state, element) } else if range { (state, index) } else { emit(cx, state, extent, item, Op.Index(seq, index))? }
       let key = hir.key(hir.span(cx.file, n.span))
       state = State { locals: next.locals.push(Binding { key, value, mutable: false, ty: item }), ..next }
     },
     Syntax.Pat(ast.Pattern.Wild) => (),
     _ => {
-      let (next, value) = if chars { (state, scalar) } else if range { (state, counter) } else { emit(cx, state, extent, item, Op.Index(seq, counter))? }
+      let (next, value) = if chars { (state, element) } else if range { (state, counter) } else { emit(cx, state, extent, item, Op.Index(seq, counter))? }
       state = destructure(cx, next, c[0], item, value)?
     },
   }
@@ -1071,14 +1081,24 @@ fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[t
     if !fallible {
       return Ok((s, value))
     }
-    let cont = s.blocks.len()
-    let fail = cont + 1
+    // Mirror the two pattern bindings and result join of Rust's WgOr match.
+    let ok = s.blocks.len()
+    let bad = ok + 1
+    let yes = bad + 1
+    let no = yes + 1
+    let dest = no + 1
     let s = cfg.join(cfg.join(s, at, Some(ty), []), at, Some(Ty.String), [])
-    let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(cont) }, ir.SwitchCase { variant: 1, edge: cfg.plain(fail) }]
+    let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(ok) }, ir.SwitchCase { variant: 1, edge: cfg.plain(bad) }]
     let s = cfg.finish(s, at, Exit.Switch(value, cases, None))
-    let (s, _) = cfg.emit(State { current: fail, ..s }, at, Ty.Unit, Op.Intrinsic("trap.text", [s.blocks[fail].params[0].id]))
+    let s = cfg.join(cfg.join(s, at, Some(ty), []), at, Some(Ty.String), [])
+    let s = cfg.finish(State { current: ok, ..s }, at, Exit.Jump(cfg.edge(s, yes, [s.blocks[ok].params[0].id], [])))
+    let s = cfg.finish(State { current: bad, ..s }, at, Exit.Jump(cfg.edge(s, no, [s.blocks[bad].params[0].id], [])))
+    let ids = cfg.carried(s)
+    let s = cfg.join(s, at, Some(ty), ids)
+    let s = cfg.finish(State { current: yes, ..s }, at, Exit.Jump(cfg.edge(s, dest, [s.blocks[yes].params[0].id], ids)))
+    let (s, _) = emit(cx, State { current: no, ..s }, at, Ty.Unit, Op.Intrinsic("trap.text", [s.blocks[no].params[0].id]))?
     let end = cfg.finish(protect(cx, s, at)?, at, Exit.Trap("SHK-R003", "prelude failure"))
-    return Ok((State { current: cont, ..end }, end.blocks[cont].params[0].id))
+    return Ok((cfg.enter(end, dest, ids, 1), end.blocks[dest].params[0].id))
   }
   Err(hir.reject(at, "prelude " + name))
 }

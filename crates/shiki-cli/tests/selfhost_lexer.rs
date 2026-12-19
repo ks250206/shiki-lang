@@ -67,13 +67,11 @@ fn shiki_string(text: &str) -> String {
 /// A directory with the self-hosted lexer and a driver dumping `cases`.
 fn driver(cases: &[(String, String)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    for module in ["lexer.shiki", "unicode.shiki"] {
-        std::fs::copy(
-            root().join("compiler").join(module),
-            dir.path().join(module),
-        )
-        .unwrap();
-    }
+    std::fs::copy(
+        root().join("compiler/lexer.shiki"),
+        dir.path().join("lexer.shiki"),
+    )
+    .unwrap();
     let mut main = String::from(
         "module main\nimport lexer\n\nfn main() effects { Console } {\n  let cases: Array[String] = [\n",
     );
@@ -406,6 +404,21 @@ fn compiler_lexes_itself() {
 }
 
 #[test]
+fn remaining_repository_sources_match() {
+    let mut paths = Vec::new();
+    for dir in [
+        "benchmarks",
+        "crates",
+        "scripts",
+        "tests/compile-fail",
+        "tests/proof",
+    ] {
+        shiki_files(&root().join(dir), &mut paths);
+    }
+    check(&files(paths));
+}
+
+#[test]
 fn examples_match() {
     let mut paths = Vec::new();
     shiki_files(&root().join("examples"), &mut paths);
@@ -444,13 +457,11 @@ fn repository_driver_and_unit_tests() {
 #[test]
 fn reserved_words_and_operators_match() {
     let dir = tempfile::tempdir().unwrap();
-    for module in ["lexer.shiki", "unicode.shiki"] {
-        std::fs::copy(
-            root().join("compiler").join(module),
-            dir.path().join(module),
-        )
-        .unwrap();
-    }
+    std::fs::copy(
+        root().join("compiler/lexer.shiki"),
+        dir.path().join("lexer.shiki"),
+    )
+    .unwrap();
     let main = dir.path().join("main.shiki");
     std::fs::write(
         &main,

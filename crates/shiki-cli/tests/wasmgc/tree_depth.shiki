@@ -1,0 +1,10 @@
+enum L { Nil, Cons(L) }
+fn main() effects { Console } {
+  let mut l = L.Nil
+  for i in 0..<99998 { l = L.Cons(l) }
+  let mut m: Map[Int, L] = Map.new()
+  for i in 0..<1000 { m = m.insert(i, l) }
+  println(m.len())
+  let bad = m.insert(1000, L.Cons(l))
+  println(bad.len())
+}
