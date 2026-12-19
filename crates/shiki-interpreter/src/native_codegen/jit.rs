@@ -183,12 +183,21 @@ fn compile_verified_internal(
         builder.symbol(*name, address);
     }
     unsafe extern "C" {
+        fn shiki_rt_version() -> u32;
         fn shiki_rt_finish();
         fn shiki_rt_word();
         fn shiki_rt_value();
         fn shiki_rt_edge();
         fn shiki_rt_seq();
         fn shiki_rt_set_int();
+    }
+    // SAFETY: the linked C99 runtime exports this argument-free uint32_t query.
+    let found = unsafe { shiki_rt_version() };
+    if !shiki_rt::check_abi(found) {
+        return Err(Rejection::Backend(format!(
+            "native ABI mismatch: expected {}, found {found}",
+            crate::ABI_VERSION
+        )));
     }
     for (name, ptr) in [
         ("shiki_rt_frame", shiki_rt_frame as *const u8),

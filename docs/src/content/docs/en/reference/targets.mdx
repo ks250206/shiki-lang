@@ -1,12 +1,12 @@
 ---
 title: Target & Environment Support Matrix
-description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1), Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 107 stdlib modules and 29 built-in types.
+description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1), Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 109 stdlib modules and 29 built-in types.
 ---
 
 import { Aside } from '@astrojs/starlight/components'
 import TargetMatrix from '../../../../TargetMatrix.astro'
 
-Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **107-module compatibility matrix**.
+Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **109-module compatibility matrix**.
 
 ## Targets Overview
 
@@ -93,7 +93,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 
 All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are **supported on every Shiki target except `wasm-gc`** (only specialized CNN/FFT `Tensor` ops are unsupported on JS). On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with `wasm:js-string` (native ON, automatic polyfill, or UTF-8 bridge OFF) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
 
-## All 107 Standard Library Modules
+## All 109 Standard Library Modules
 
 Click any module name to open its full English API reference page with types, field tables, method signatures, code examples, and per-target notes.
 

@@ -87,7 +87,7 @@ function purePortable(extra = {}) {
   }
 }
 
-/** Bundled pure-Rust builtin (no Cargo feature: Linear/Cnn/Eis/Random/Digest/WebFormat/Ai). */
+/** Bundled pure-Rust builtin (no Cargo feature: Linear/Cnn/Eis/Random/Digest/Ai). */
 function bundledPortable(extra = {}) {
   return {
     interpreter: full('完全対応（組み込み純粋 Rust 実装）', 'Full support (bundled pure-Rust runtime)'),
@@ -156,10 +156,10 @@ function protocolModule(proto) {
   }
 }
 
-// Explicit per-module overrides for all 107 stdlib modules.
+// Explicit per-module overrides for all 109 stdlib modules.
 // Modules not listed in OVERRIDES fall back to purePortable() ONLY if verified pure.
 const MODULE_OVERRIDES = {
-  // ---- Bundled pure-Rust scientific / PRNG / WebFormat modules (NO Cargo features) ----
+  // ---- Bundled pure-Rust scientific / PRNG modules (NO Cargo features) ----
   random: bundledPortable({
     interpreter: full('完全対応（純粋 PRNG。暗号学的乱数 Random.bytes は別途 entropy 機能・--policy random:true 要）', 'Full support (pure PRNG; cryptographic Random.bytes separately uses entropy feature + policy random:true)'),
   }),
@@ -197,8 +197,14 @@ const MODULE_OVERRIDES = {
   ai: bundledPortable({
     js: partial('一部対応（quantize_i8 / logits / logits_i8 と純粋ヘルパーは動作。Ai.multi_head は JS 未実装）', 'Partial (quantize_i8 / logits / logits_i8 & pure helpers work; Ai.multi_head unsupported on JS)'),
   }),
-  url: bundledPortable({
-    js: partial('一部対応（url.parse 等の純粋操作は動作。WebFormat.encode/decode を使うクエリ構築は JS 未実装）', 'Partial (pure URL parsing works; WebFormat.encode/decode query builders unsupported on JS)'),
+  // WebFormat is std.webformat, one Shiki implementation for every target (ADR 0291).
+  url: purePortable(),
+  webformat: purePortable({
+    interpreter: full('完全対応（Shiki 実装。`WebFormat.*` は暗黙に import）', 'Full support (Shiki implementation; `WebFormat.*` imports it implicitly)'),
+  }),
+  // Ident is std.ident, Shiki with no Cargo feature; uuid_name hashes with Digest.
+  ident: purePortable({
+    interpreter: full('完全対応（Shiki 実装。`Ident.*` は暗黙に import）', 'Full support (Shiki implementation; `Ident.*` imports it implicitly)'),
   }),
 
   // ---- Pure modules with special notes ----
@@ -228,12 +234,9 @@ const MODULE_OVERRIDES = {
   audio: cargoFeatureModule('binary', {
     js: partial('一部対応（WAV / PCM エンコード・デコードは動作。rfft を使うスペクトル解析は JS 未実装）', 'Partial (WAV/PCM encode & decode work; rfft-based spectral analysis unsupported on JS)'),
   }),
-  http: cargoFeatureModule('binary', {
-    js: partial('一部対応（Request/Response・ルーティング・JSON 応答は動作。WebFormat 依存の query/form/cookie 解析は JS 未実装）', 'Partial (Request/Response, routing & JSON helpers work; WebFormat-backed query/form/cookie helpers unsupported on JS)'),
-  }),
-  otp: cargoFeatureModule('binary', {
-    js: partial('一部対応（TOTP/HOTP 生成・検証は動作。WebFormat 依存の otpauth URI エンコードは JS 未実装）', 'Partial (TOTP/HOTP generation & verification work; WebFormat-backed URI encoding unsupported on JS)'),
-  }),
+  // WebFormat is std.webformat, which JS runs like every target (ADR 0291).
+  http: cargoFeatureModule('binary'),
+  otp: cargoFeatureModule('binary'),
   uuid: cargoFeatureModule('binary', {
     js: no('未対応（Uuid.* 組み込みは JS ターゲット未実装）', 'Unsupported (Uuid.* builtins are not lowered to JS)'),
   }),
@@ -265,14 +268,14 @@ const MODULE_OVERRIDES = {
     interpreter: full('完全対応（Random.bytes を使う生成は --policy random:true 要）', 'Full support (Random.bytes generation requires policy random:true)'),
     native: full('完全対応（--policy random:true・初回のみ shiki runtime fetch 要: entropy）', 'Full support (policy random:true; one-time shiki runtime fetch: entropy)'),
     wasm: full('完全対応（WASI P1・--policy random:true・runtime fetch 要: entropy）', 'Full support (WASI P1; policy random:true; runtime fetch: entropy)'),
-    js: no('未対応（Ident.* / Random.bytes は JS ターゲット未実装）', 'Unsupported (Ident.* / Random.bytes not lowered to JS)'),
+    js: partial('一部対応（Ident は Shiki 実装の std.ident で、from_random と step は動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so from_random & step work; Random.bytes generation unsupported on JS)'),
     playground: partial('一部対応（決定論的ヘルパーのみ。OS 乱数生成は非対応）', 'Partial (deterministic helpers only; OS entropy unavailable)'),
   }),
   ulid: cargoFeatureModule('entropy', {
     interpreter: full('完全対応（生成は --policy random:true 要、parse/format は純粋）', 'Full support (generation requires policy random:true; parse/format are pure)'),
     native: full('完全対応（--policy random:true・初回のみ shiki runtime fetch 要: entropy）', 'Full support (policy random:true; one-time shiki runtime fetch: entropy)'),
     wasm: full('完全対応（WASI P1・--policy random:true・runtime fetch 要: entropy）', 'Full support (WASI P1; policy random:true; runtime fetch: entropy)'),
-    js: no('未対応（Ident.* / Random.bytes は JS ターゲット未実装）', 'Unsupported (Ident.* / Random.bytes not lowered to JS)'),
+    js: partial('一部対応（Ident は Shiki 実装の std.ident で、parse・format・単調増加ヘルパーは動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so parse, format & monotonic helpers work; Random.bytes generation unsupported on JS)'),
     playground: partial('一部対応（parse / 単調増加生成ヘルパーは動作）', 'Partial (parse & monotonic helpers work)'),
   }),
 

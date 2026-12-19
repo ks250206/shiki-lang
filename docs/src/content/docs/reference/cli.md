@@ -108,6 +108,14 @@ shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -
 
 検査に通れば `ok` を 1 行表示します。通らなければ違反ごとに `関数 宣言 ブロック 命令 値 Span 種類` を 1 行で表示します（例: `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`）。無い要素は `-` です。並び順と種類は `ir::verify` と同じです。入力が dump として読めないときは `! line N: 理由` を表示します。Rust 版との一致は `cargo test -p shiki-cli --test selfhost_ir` で確かめます。このテストは共有コーパス `compiler/ir_corpus.shiki` の全例で、dump がバイト単位で一致すること、拒否の理由が一致することを確かめます。コーパスは `SHIKI_BLESS=1` を付けて同じテストを実行すると再生成されます。`shiki test compiler` はコーパスの全例を Shiki だけで検査します。
 
+### Shiki からの Core リンク
+
+```sh
+shiki run /path/to/compiler/main.shiki --stdin --policy policy.json -- link OUTPUT CC TARGET PREFIX < core.json
+```
+
+出力先で実行し、`files.root` にそのディレクトリ、`files.temp` に `.` を指定します。Shiki が `core.json` を作り、作業ディレクトリの Unicode スカラー列を `shiki_emit_v1(Array[Int]) -> Int` に渡します。信頼するライブラリ（`libshiki_compiler.dylib`、`libshiki_compiler.so`、`shiki_compiler.dll`）、ファイルの read/create/modify、リンカーの正確な引数と環境を許可します。CC は絶対パス、TARGET は `msvc` または `host` です。4 MiB を超える入力では `--stdin` を外し、PREFIX の後に JSON の相対パスを追加して `file_limit` を引き上げます（最大 64 MiB）。[ポリシー生成例](https://github.com/ks250206/shiki-lang/tree/main/crates/shiki-cli/examples/link_core) では OUTPUT の後に相対パスを指定します。
+
 ## Cranelift JIT
 
 `shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。属性なしの `@test` は `--timeout-ms` で制限できます。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。

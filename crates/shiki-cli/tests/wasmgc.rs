@@ -1697,3 +1697,18 @@ fn main() effects { Console } {
         legacy_parity(src, expected, Some("SHK-R004"), true);
     }
 }
+
+#[test]
+fn implicit_standard_modules_with_url() {
+    compare_default(
+        r#"import std.url as url
+fn main() effects { Console } {
+  println(WebFormat.encode("a b").unwrap())
+  println(url.decode("a%20b").unwrap())
+  println(Ident.ulid_encode(Array.filled(16, 0)).unwrap())
+  println(Bytes.from_latin1([127, 128, 191, 192, 255]).unwrap())
+  println(Bytes.from_latin1([256]).unwrap_err())
+}"#,
+        "",
+    );
+}

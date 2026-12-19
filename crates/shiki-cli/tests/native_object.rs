@@ -714,3 +714,324 @@ fn main() effects { Console } {
         "SHK-B001"
     );
 }
+
+#[path = "../src/backend/object/validation.rs"]
+mod validation;
+
+fn c_driver() -> std::ffi::OsString {
+    env::var_os("CC")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into())
+}
+
+#[test]
+fn forged_abi_is_rejected_before_linking() {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), "fn main() { () }").unwrap();
+    success(build(dir, "app.o").output().unwrap());
+    let bytes = fs::read(dir.join("app.o")).unwrap();
+    validation::validate(&bytes).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let abi = shiki_rt::SHIKI_RT_ABI_VERSION;
+    for (name, offset, expected) in [
+        ("shiki_program_abi_version", 0, abi),
+        ("shiki_program_frames", 0, abi),
+        (
+            "shiki_program_frames",
+            4,
+            shiki_interpreter::native_codegen::SLOT_VERSION,
+        ),
+    ] {
+        let sym = file
+            .symbols()
+            .find(|s| {
+                s.is_definition()
+                    && s.name()
+                        .is_ok_and(|n| n.strip_prefix('_').unwrap_or(n) == name)
+            })
+            .unwrap();
+        let section = file.section_by_index(sym.section_index().unwrap()).unwrap();
+        let at =
+            (section.file_range().unwrap().0 + sym.address() - section.address()) as usize + offset;
+        let mut forged = bytes.clone();
+        forged[at..at + 4].copy_from_slice(&99u32.to_ne_bytes());
+        assert_eq!(
+            validation::validate(&forged).unwrap_err(),
+            format!("native ABI mismatch: expected {expected}, found 99 ({name})")
+        );
+    }
+}
+
+#[test]
+fn user_binary_has_no_compiler_symbols() {
+    use object::{Object, ObjectSymbol};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        "fn main() effects { Console } { println(42) }",
+    )
+    .unwrap();
+    success(build(dir, "app.o").output().unwrap());
+    success(build(dir, "app.exe").output().unwrap());
+    let run = Command::new(dir.join("app.exe")).output().unwrap();
+    success(run.clone());
+    assert_eq!(run.stdout, b"42\n");
+
+    let collect_names = |file: &object::File<'_>| {
+        let mut names = Vec::new();
+        for sym in file.symbols().chain(file.dynamic_symbols()) {
+            if let Ok(name) = sym.name()
+                && !name.is_empty()
+            {
+                names.push(name.to_lowercase());
+            }
+        }
+        if let Ok(imports) = file.imports() {
+            for imp in imports.flatten() {
+                if let object::NameOrOrdinal::Name(name) = imp.name() {
+                    names.push(String::from_utf8_lossy(name).to_lowercase());
+                }
+                if !imp.library().is_empty() {
+                    names.push(String::from_utf8_lossy(imp.library()).to_lowercase());
+                }
+            }
+        }
+        if let Ok(exports) = file.exports() {
+            for exp in exports.flatten() {
+                if let object::NameOrOrdinal::Name(name) = exp.name() {
+                    names.push(String::from_utf8_lossy(name).to_lowercase());
+                }
+            }
+        }
+        names
+    };
+    let has_entry = |file: &object::File<'_>| {
+        file.symbols().any(|s| {
+            s.is_definition()
+                && s.name()
+                    .is_ok_and(|n| n.strip_prefix('_').unwrap_or(n) == "shiki_program_main")
+        })
+    };
+    let forbidden = ["cranelift", "shiki_jit", "regex_automata", "aes_gcm"];
+
+    let obj_bytes = fs::read(dir.join("app.o")).unwrap();
+    let obj_file = object::File::parse(&*obj_bytes).unwrap();
+    assert!(has_entry(&obj_file));
+    let obj_names = collect_names(&obj_file);
+    for bad in forbidden {
+        assert!(
+            !obj_names.iter().any(|n| n.contains(bad)),
+            "app.o unexpectedly referenced {bad}: {obj_names:?}"
+        );
+    }
+
+    let exe_bytes = fs::read(dir.join("app.exe")).unwrap();
+    let exe_file = object::File::parse(&*exe_bytes).unwrap();
+    if exe_file.symbols().next().is_some() {
+        assert!(has_entry(&exe_file));
+    }
+    let exe_names = collect_names(&exe_file);
+    assert!(!exe_names.is_empty());
+    for bad in forbidden {
+        assert!(
+            !exe_names.iter().any(|n| n.contains(bad)),
+            "app.exe unexpectedly referenced {bad}: {exe_names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let out = Command::new("nm")
+            .arg(dir.join("app.exe"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let symbols = String::from_utf8(out.stdout).unwrap().to_lowercase();
+        assert!(symbols.contains("shiki_program_main"));
+        for bad in forbidden {
+            assert!(!symbols.contains(bad), "{bad}");
+        }
+    }
+}
+
+#[test]
+fn startup_rejects_incompatible_program_before_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    let cc = c_driver();
+    let expected = shiki_rt::SHIKI_RT_ABI_VERSION;
+    assert_eq!(expected, 3);
+    let slots = shiki_interpreter::native_codegen::SLOT_VERSION;
+    assert_eq!(slots, 2);
+    for (program_abi, frames_abi, slot_version, expected) in [
+        (99, expected, slots, expected),
+        (expected, 99, slots, expected),
+        (expected, expected, 99, slots),
+    ] {
+        fs::write(
+            dir.join("stub.c"),
+            format!(
+                r#"
+#include <stdint.h>
+#include <stdio.h>
+const uint32_t shiki_program_abi_version = {program_abi};
+const uint32_t shiki_program_frames[] = {{{frames_abi},{slot_version},0,0}};
+uint32_t shiki_program_main(void *ctx, int64_t *out) {{ puts("entered"); return 0; }}
+"#
+            ),
+        )
+        .unwrap();
+        success(
+            Command::new(&cc)
+                .current_dir(dir)
+                .args(["-std=c99", "-c", "stub.c", "-o", "stub.o"])
+                .output()
+                .unwrap(),
+        );
+        success(
+            Command::new(&cc)
+                .current_dir(dir)
+                .args(["-std=c99", "runtime.c", "stub.o", "-o", "app.exe"])
+                .output()
+                .unwrap(),
+        );
+        for json in [false, true] {
+            let mut cmd = Command::new(dir.join("app.exe"));
+            cmd.env_remove("SHIKI_DIAGNOSTIC_FORMAT");
+            if json {
+                cmd.arg("--format=json");
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8(out.stderr).unwrap();
+            if json {
+                let report: Value = serde_json::from_str(&err).unwrap();
+                assert_eq!(
+                    report,
+                    serde_json::json!({
+                        "schemaVersion": 1,
+                        "severity": "error",
+                        "code": "SHK-B002",
+                        "message": format!(
+                            "Shiki runtime ABI mismatch: expected {expected}, found 99"
+                        ),
+                        "span": {
+                            "file": "",
+                            "startByte": 0,
+                            "endByte": 0,
+                        },
+                        "suggestedFixes": [],
+                    })
+                );
+            } else {
+                assert_eq!(
+                    err,
+                    format!(
+                        "error[SHK-B002]: Shiki runtime ABI mismatch: expected {expected}, found 99\n"
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn frame_allocation_failure_reports_shk_b002_and_unwinds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        "fn fail_frame() -> Array[Int] { [1, 2] }\nfn main() { let keep = [99]\n let ys = fail_frame() }\n",
+    )
+    .unwrap();
+    success(build(dir, "app.o").output().unwrap());
+    let mut bytes = fs::read(dir.join("app.o")).unwrap();
+    let mut needle = Vec::with_capacity(20);
+    for word in [0u32, 3, 13, 0, 0] {
+        needle.extend_from_slice(&word.to_ne_bytes());
+    }
+    let matches: Vec<usize> = bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == needle.as_slice()).then_some(i))
+        .collect();
+    assert_eq!(matches.len(), 1, "expected unique frame spec Site");
+    let pos = matches[0];
+    let orig_slots = i64::from_ne_bytes(bytes[pos - 8..pos].try_into().unwrap());
+    assert!(
+        (1..64).contains(&orig_slots),
+        "unexpected slot count {orig_slots}"
+    );
+    bytes[pos - 8..pos].copy_from_slice(&(-1i64).to_ne_bytes());
+    fs::write(dir.join("patched.o"), &bytes).unwrap();
+    fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    let cc = c_driver();
+    success(
+        Command::new(&cc)
+            .current_dir(dir)
+            .args(["-std=c99", "-c", "runtime.c", "-o", "runtime.o"])
+            .output()
+            .unwrap(),
+    );
+    let mut link = Command::new(&cc);
+    link.current_dir(dir);
+    if cfg!(target_env = "msvc") {
+        link.arg("-Wl,/STACK:16777216");
+    }
+    success(
+        link.args(["patched.o", "runtime.o", "-o", "oom.exe"])
+            .output()
+            .unwrap(),
+    );
+
+    for json in [false, true] {
+        let mut cmd = Command::new(dir.join("oom.exe"));
+        cmd.current_dir(dir)
+            .env("SHIKI_BACKTRACE", "full")
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .env_remove("SHIKI_DIAGNOSTIC_FORMAT");
+        if json {
+            cmd.arg("--format=json");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("alloc_count=1 free_count=1"),
+            "caller frame slot was not freed on callee frame OOM: {stderr}"
+        );
+        if json {
+            let line = stderr.lines().find(|l| l.starts_with('{')).unwrap();
+            let report: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(report["schemaVersion"], 1);
+            assert_eq!(report["severity"], "error");
+            assert_eq!(report["code"], "SHK-B002");
+            assert_eq!(report["message"], "allocation failed");
+            assert_eq!(
+                report["span"],
+                serde_json::json!({"file": "式.shiki", "startByte": 3, "endByte": 13})
+            );
+            assert_eq!(report["suggestedFixes"], serde_json::json!([]));
+            let bt = report["backtrace"].as_array().unwrap();
+            assert_eq!(bt.len(), 2);
+            assert_eq!(bt[0]["function"], "fail_frame");
+            assert_eq!(bt[1]["function"], "main");
+        } else {
+            assert!(
+                stderr.contains("式.shiki:1:4: error[SHK-B002]: allocation failed\n"),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains("  0: fail_frame at 式.shiki:1:4\n"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("  1: main at 式.shiki:3:"), "{stderr}");
+        }
+    }
+}

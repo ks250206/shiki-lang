@@ -1,0 +1,81 @@
+//! Native ABI and C99 sources (ADR 0286). No target compiler or libc required.
+#![no_std]
+pub const SHIKI_RT_ABI_VERSION: u32 = 3;
+pub const HEADER: &str = include_str!("../c/shiki_rt.h");
+
+pub const fn check_abi(expected: u32) -> bool {
+    expected == SHIKI_RT_ABI_VERSION
+}
+
+#[cfg(feature = "memory")]
+pub mod memory;
+#[cfg(feature = "utf8")]
+pub mod utf8 {
+    pub fn scalar_length(text: &str) -> usize {
+        text.chars().count()
+    }
+    pub fn validate(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
+        core::str::from_utf8(bytes)
+    }
+    pub fn scalar_offset(text: &str, index: usize) -> Option<usize> {
+        text.char_indices()
+            .map(|(i, _)| i)
+            .chain(core::iter::once(text.len()))
+            .nth(index)
+    }
+}
+#[cfg(feature = "collections")]
+pub mod collections {
+    /// Views carry one strong reference to the owner (null for static data).
+    #[repr(C)]
+    pub struct View {
+        pub owner: *mut core::ffi::c_void,
+        pub ptr: *const u8,
+        pub len: usize,
+    }
+}
+#[cfg(feature = "math")]
+pub mod math {
+    pub const SOURCE: &str = include_str!("../c/math.c");
+}
+#[cfg(feature = "regex")]
+pub mod regex {
+    pub const MANIFEST_FEATURE: &str = "pattern";
+}
+#[cfg(feature = "crypto")]
+pub mod crypto {
+    pub const MANIFEST_FEATURE: &str = "crypto";
+}
+/// Enabled capabilities. Optional providers are selected by the program manifest.
+pub const CAPABILITIES: u32 = cfg!(feature = "memory") as u32
+    | (cfg!(feature = "utf8") as u32) << 1
+    | (cfg!(feature = "collections") as u32) << 2
+    | (cfg!(feature = "math") as u32) << 3
+    | (cfg!(feature = "io") as u32) << 4
+    | (cfg!(feature = "regex") as u32) << 5
+    | (cfg!(feature = "crypto") as u32) << 6;
+
+#[cfg(feature = "io")]
+pub mod io {
+    pub const MANIFEST_FEATURES: &[&str] = &["files", "environment", "entropy"];
+    macro_rules! values {
+        () => {
+            concat!(
+                include_str!("../c/shiki_rt.h"),
+                include_str!("../c/memory.c"),
+                include_str!("../c/utf8.c"),
+                include_str!("../c/math.c"),
+                include_str!("../c/io.c"),
+                include_str!("../c/collections.c")
+            )
+        };
+    }
+    pub const fn jit_source() -> &'static str {
+        concat!("#define SHIKI_JIT\n", values!())
+    }
+    pub const fn c_runtime_source() -> &'static str {
+        concat!(values!(), include_str!("../c/startup.c"))
+    }
+}
+#[cfg(feature = "io")]
+pub use io::{c_runtime_source, jit_source};

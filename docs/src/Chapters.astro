@@ -9,7 +9,7 @@ const prefix = import.meta.env.BASE_URL.replace(/\/?$/, '/') + (isEn ? 'en/' : '
 const chaptersJa = [
   ['プロジェクトの始め方とツールチェーン', '導入、shiki new、shiki.toml、全サブコマンド、環境変数', 'guide/getting-started', 'M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83'],
   ['実行環境・ターゲット対応表', 'インタプリタ・ネイティブ・WASM・Wasm-GC・JS・ブラウザの対応一覧', 'reference/targets', 'M4 5h16M4 12h16M4 19h16M9 5v14M15 5v14'],
-  ['標準ライブラリ API リファレンス', '全 107 モジュール・29 組み込み型・978 メソッドのシグネチャと実行例', 'reference/std', 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'],
+  ['標準ライブラリ API リファレンス', '全 109 モジュール・29 組み込み型・978 メソッドのシグネチャと実行例', 'reference/std', 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'],
   ['基本文法', '値と型、式、演算子、関数の書き方', 'guide/values', 'M7 6 2 12l5 6m10-12 5 6-5 6M14 3l-4 18'],
   ['文字列と数値', 'Unicode、数値変換、失敗を扱う', 'guide/text', 'M3 5h12M9 5v14M5 19h8M14 19l4-10 4 10M16 16h4'],
   ['データと分岐', '構造体と列挙型、パターンマッチ', 'guide/data', 'M12 3 2 8l10 5 10-5-10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5'],
@@ -35,7 +35,7 @@ const chaptersJa = [
 const chaptersEn = [
   ['Project Setup & Toolchain', 'Installation, shiki new, shiki.toml, every CLI tool & env vars', 'guide/getting-started', 'M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83'],
   ['Target & Environment Matrix', 'Interpreter, Native, WASM (WASI P1), Wasm-GC, JS/TS, Playground & Browser', 'reference/targets', 'M4 5h16M4 12h16M4 19h16M9 5v14M15 5v14'],
-  ['Standard Library API Reference', 'All 107 std modules, 29 built-in types & 978 methods with live examples', 'reference/std', 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'],
+  ['Standard Library API Reference', 'All 109 std modules, 29 built-in types & 978 methods with live examples', 'reference/std', 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'],
   ['Values, Types & Functions', 'Primitives, fixed-width ints/floats, expressions, functions & closures', 'guide/values', 'M7 6 2 12l5 6m10-12 5 6-5 6M14 3l-4 18'],
   ['Data Types & Pattern Matching', 'Structs, defaults, invariants, enums & exhaustive match', 'guide/data', 'M12 3 2 8l10 5 10-5-10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5'],
   ['Traits, Generics & Blanket Impls', 'Associated constants, From/TryFrom bounds, dyn Trait & generic impls', 'next/traits', 'M9 4H6v16h3M15 4h3v16h-3M10 12h4'],
@@ -63,6 +63,6 @@ const chapters = isEn ? chaptersEn : chaptersJa
     ))}
   </div>
   <a class="next" href={prefix + 'reference/std/'}>
-    {isEn ? 'Browse all 107 Standard Library modules →' : '全 107 標準モジュール・29 組み込み型の API リファレンスを見る →'}
+    {isEn ? 'Browse all 109 Standard Library modules →' : '全 109 標準モジュール・29 組み込み型の API リファレンスを見る →'}
   </a>
 </section>

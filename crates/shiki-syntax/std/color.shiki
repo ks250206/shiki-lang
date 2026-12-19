@@ -36,13 +36,27 @@ pub fn from_u8(r: Int, g: Int, b: Int) -> Result[Rgb, String] {
 }
 
 fn hex_nibble(c: Char) -> Result[Int, String] {
-  if c >= '0' && c <= '9' { return Ok(c.to_string().to_int().unwrap_or(0)) }
-  if c == 'a' || c == 'A' { return Ok(10) }
-  if c == 'b' || c == 'B' { return Ok(11) }
-  if c == 'c' || c == 'C' { return Ok(12) }
-  if c == 'd' || c == 'D' { return Ok(13) }
-  if c == 'e' || c == 'E' { return Ok(14) }
-  if c == 'f' || c == 'F' { return Ok(15) }
+  if c >= '0' && c <= '9' {
+    return Ok(c.to_string().to_int().unwrap_or(0))
+  }
+  if c == 'a' || c == 'A' {
+    return Ok(10)
+  }
+  if c == 'b' || c == 'B' {
+    return Ok(11)
+  }
+  if c == 'c' || c == 'C' {
+    return Ok(12)
+  }
+  if c == 'd' || c == 'D' {
+    return Ok(13)
+  }
+  if c == 'e' || c == 'E' {
+    return Ok(14)
+  }
+  if c == 'f' || c == 'F' {
+    return Ok(15)
+  }
   Err("invalid hex digit in color")
 }
 
@@ -147,7 +161,9 @@ impl Rgb {
     let min_c = self.r.min(self.g).min(self.b)
     let l = 0.5 * (max_c + min_c)
     let d = max_c - min_c
-    if d == 0.0 { return Hsl.try_from(0.0, 0.0, l).unwrap() }
+    if d == 0.0 {
+      return Hsl.try_from(0.0, 0.0, l).unwrap()
+    }
     let s = d / (1.0 - (2.0 * l - 1.0).abs())
     let raw_h = if max_c == self.r {
       60.0 * ((self.g - self.b) / d)
@@ -189,7 +205,9 @@ impl Rgb {
   }
 
   pub fn mix(self: Self, other: Self, t: F64) -> Result[Self, String] {
-    if !(t >= 0.0 && t <= 1.0) { return Err("mix factor t must be in 0..=1") }
+    if !(t >= 0.0 && t <= 1.0) {
+      return Err("mix factor t must be in 0..=1")
+    }
     Rgb.try_from(
       self.r + (other.r - self.r) * t,
       self.g + (other.g - self.g) * t,
@@ -198,7 +216,9 @@ impl Rgb {
   }
 
   pub fn mix_oklab(self: Self, other: Self, t: F64) -> Result[Self, String] {
-    if !(t >= 0.0 && t <= 1.0) { return Err("mix factor t must be in 0..=1") }
+    if !(t >= 0.0 && t <= 1.0) {
+      return Err("mix factor t must be in 0..=1")
+    }
     let a = self.to_oklab()
     let b = other.to_oklab()
     from_oklab(Oklab.try_from(
@@ -213,7 +233,9 @@ impl Rgb {
 // Stops are matplotlib's values at t = 0, 1/8, ..., 1, rounded to 4 digits.
 
 fn sample_stops(stops: Array[(F64, F64, F64)], t: F64) -> Result[Rgb, String] {
-  if !(t >= 0.0 && t <= 1.0) { return Err("colormap parameter t must be in 0..=1") }
+  if !(t >= 0.0 && t <= 1.0) {
+    return Err("colormap parameter t must be in 0..=1")
+  }
   let last = stops.len() - 1
   let scaled = t * last.to_f64()
   let lo = scaled.floor().to_int().unwrap_or(0).min(last)

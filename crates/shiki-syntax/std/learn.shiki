@@ -505,14 +505,14 @@ pub fn kmeans(rows: Array[Array[F64]], options: KMeansOptions) -> Result[KMeans,
   }
   let original: Array[F64] = centers.iter().map(fn(v: F64) { v * s }).collect()
   Ok(KMeans {
-      centroids: rows_of(original, k, d),
-      labels: labels,
-      inertia: inertia,
-      iterations: best_iter,
-      converged: best_conv,
-      scale: s,
-      centers: centers,
-    })
+    centroids: rows_of(original, k, d),
+    labels: labels,
+    inertia: inertia,
+    iterations: best_iter,
+    converged: best_conv,
+    scale: s,
+    centers: centers,
+  })
 }
 
 impl KMeans {
@@ -723,14 +723,14 @@ pub fn pca(rows: Array[Array[F64]], components: Int) -> Result[Pca, String] {
   }
   let fixed = center
   Ok(Pca {
-      mean: fixed.iter().map(fn(v: F64) { v * s }).collect(),
-      components: comps,
-      explained_variance: variance,
-      explained_variance_ratio: ratio,
-      total_variance: tv,
-      scale: s,
-      center: center,
-    })
+    mean: fixed.iter().map(fn(v: F64) { v * s }).collect(),
+    components: comps,
+    explained_variance: variance,
+    explained_variance_ratio: ratio,
+    total_variance: tv,
+    scale: s,
+    center: center,
+  })
 }
 
 impl Pca {
@@ -827,12 +827,12 @@ fn check_tree_options(o: TreeOptions, d: Int) -> Result[Unit, String] {
 fn presort(x: Array[F64], n: Int, d: Int) -> Array[Array[Int]] {
   let rows = all_rows(n)
   (0..<d).map(fn(f: Int) {
-      rows.sort_by(fn(a: Int, b: Int) {
-          let va = x[a * d + f]
-          let vb = x[b * d + f]
-          if va < vb { -1 } else if va > vb { 1 } else if a < b { -1 } else if a > b { 1 } else { 0 }
-        })
-    }).collect()
+    rows.sort_by(fn(a: Int, b: Int) {
+      let va = x[a * d + f]
+      let vb = x[b * d + f]
+      if va < vb { -1 } else if va > vb { 1 } else if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+  }).collect()
 }
 
 fn midpoint(a: F64, b: F64) -> F64 {
@@ -979,12 +979,12 @@ fn grow(x: Array[F64], d: Int, y: Array[F64], labels: Array[Int], classes: Int, 
   } else {
     let mult = copies
     sorted.iter().map(fn(order: Array[Int]) {
-        let mut out: Array[Int] = []
-        for i in order {
-          for _ in 0..<mult[i] { out = out.push(i) }
-        }
-        out
-      }).collect()
+      let mut out: Array[Int] = []
+      for i in order {
+        for _ in 0..<mult[i] { out = out.push(i) }
+      }
+      out
+    }).collect()
   }
   let mut rng = r
   let mut feature = [-1]
@@ -1493,7 +1493,9 @@ pub fn fit_boosting_classifier(rows: Array[Array[F64]], labels: Array[Int], clas
       }
       let mut ok = true
       for node in 0..<n_nodes {
-        if !value[node].is_finite() { ok = false; break }
+        if !value[node].is_finite() { ok = false;
+          break
+        }
       }
       if !ok {
         return Err("non-finite boosting leaf value")
@@ -1632,7 +1634,9 @@ pub fn fit_boosting_classifier(rows: Array[Array[F64]], labels: Array[Int], clas
     }
     let mut f_ok = true
     for i in 0..<(n * k) {
-      if !f[i].is_finite() { f_ok = false; break }
+      if !f[i].is_finite() { f_ok = false;
+        break
+      }
     }
     if !f_ok {
       return Err("non-finite boosting score")
@@ -2018,7 +2022,9 @@ fn descending(scores: Array[F64]) -> Array[Int] {
 // by its increase in recall. Tied scores enter together.
 pub fn average_precision(truth: Array[Int], scores: Array[F64]) -> Result[F64, String] {
   let (pos, _) = check_binary_scores(truth, scores)?
-  if pos == 0 { return Err("average precision requires a positive label") }
+  if pos == 0 {
+    return Err("average precision requires a positive label")
+  }
   let order = descending(scores)
   let mut tp = 0
   let mut total = 0.0

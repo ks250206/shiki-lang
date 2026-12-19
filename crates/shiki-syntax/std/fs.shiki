@@ -11,14 +11,18 @@ pub async fn metadata(p: String) -> Result[FileMetadata, String] effects { Async
 }
 
 pub async fn is_file(p: String) -> Result[Bool, String] effects { Async, FileSystem } {
-  if !(await Fs.exists(p))? { return Ok(false) }
-  let meta = (await Fs.metadata(p))?
+  if !await Fs.exists(p)? {
+    return Ok(false)
+  }
+  let meta = await Fs.metadata(p)?
   Ok(meta.kind == "file")
 }
 
 pub async fn is_dir(p: String) -> Result[Bool, String] effects { Async, FileSystem } {
-  if !(await Fs.exists(p))? { return Ok(false) }
-  let meta = (await Fs.metadata(p))?
+  if !await Fs.exists(p)? {
+    return Ok(false)
+  }
+  let meta = await Fs.metadata(p)?
   Ok(meta.kind == "directory")
 }
 
@@ -68,7 +72,7 @@ pub async fn create_dir_all(dir: String) -> Result[Unit, String] effects { Async
     match await Fs.create_dir(current) {
       Ok(_) => (),
       Err(_) => {
-        if !(await is_dir(current))? {
+        if !await is_dir(current)? {
           return Err("failed to create directory: " + current)
         }
       }
@@ -102,8 +106,10 @@ pub async fn close_lines(stream: FileLines) -> Result[Unit, String] effects { As
 }
 
 pub async fn read_all_lines(p: String, limit: Int) -> Result[Array[String], String] effects { Async, FileSystem } {
-  if limit < 0 { return Err("negative line limit") }
-  let stream = (await Fs.lines(p))?
+  if limit < 0 {
+    return Err("negative line limit")
+  }
+  let stream = await Fs.lines(p)?
   let mut out: Array[String] = []
   loop {
     match await Fs.next(stream) {
@@ -127,32 +133,34 @@ pub async fn read_all_lines(p: String, limit: Int) -> Result[Array[String], Stri
 }
 
 pub async fn copy_bytes(src: String, dst: String) -> Result[Unit, String] effects { Async, FileSystem } {
-  let data = (await Fs.read_bytes(src))?
+  let data = await Fs.read_bytes(src)?
   await Fs.write_bytes(dst, data)
 }
 
 pub async fn copy_text(src: String, dst: String) -> Result[Unit, String] effects { Async, FileSystem } {
-  let text = (await Fs.read_text(src))?
+  let text = await Fs.read_text(src)?
   await Fs.write_text(dst, text)
 }
 
 // Breadth-first recursive walk starting from `root` (relative to read_root).
 pub async fn walk(root: String, max_entries: Int) -> Result[Array[String], String] effects { Async, FileSystem } {
-  if max_entries <= 0 { return Err("max_entries must be positive") }
+  if max_entries <= 0 {
+    return Err("max_entries must be positive")
+  }
   let mut queue: Array[String] = [root]
   let mut results: Array[String] = []
   let mut head = 0
   while head < queue.len() {
     let dir = queue[head]
     head += 1
-    let entries = (await Fs.list(dir))?
+    let entries = await Fs.list(dir)?
     for name in entries {
       let full = if dir == "." || dir.is_empty() { name } else { path.join(dir, name) }
       if results.len() >= max_entries {
         return Err("walk entry limit exceeded")
       }
       results = results.push(full)
-      let meta = (await Fs.metadata(full))?
+      let meta = await Fs.metadata(full)?
       if meta.kind == "directory" {
         queue = queue.push(full)
       }
@@ -162,7 +170,7 @@ pub async fn walk(root: String, max_entries: Int) -> Result[Array[String], Strin
 }
 
 pub async fn find_glob(root: String, pattern: String, max_entries: Int) -> Result[Array[String], String] effects { Async, FileSystem } {
-  let entries = (await walk(root, max_entries))?
+  let entries = await walk(root, max_entries)?
   let mut matched: Array[String] = []
   for item in entries {
     if path.matches_glob(pattern, item) {
@@ -236,7 +244,9 @@ fn glob_patterns(pattern: String) -> Result[Array[Array[String]], String] {
 }
 
 pub async fn glob_limit(pattern: String, max_entries: Int) -> Result[Array[String], String] effects { Async, FileSystem } {
-  if max_entries <= 0 { return Err("max_entries must be positive") }
+  if max_entries <= 0 {
+    return Err("max_entries must be positive")
+  }
   let patterns = glob_patterns(pattern)?
   let mut width = 1
   for p in patterns {
@@ -279,17 +289,21 @@ pub async fn glob_limit(pattern: String, max_entries: Int) -> Result[Array[Strin
         if !probed.contains(name) {
           probed = probed.insert(name)
           examined += 1
-          if examined > max_entries { return Err("glob entry limit exceeded") }
+          if examined > max_entries {
+            return Err("glob entry limit exceeded")
+          }
           let probe = if dir.is_empty() { name } else { path.join(dir, name) }
-          if (await Fs.exists(probe))? {
+          if await Fs.exists(probe)? {
             names = names.push(name)
           }
         }
       }
     } else {
-      names = (await Fs.list(if dir.is_empty() { "." } else { dir }))?
+      names = await Fs.list(if dir.is_empty() { "." } else { dir })?
       examined += names.len()
-      if examined > max_entries { return Err("glob entry limit exceeded") }
+      if examined > max_entries {
+        return Err("glob entry limit exceeded")
+      }
     }
     for name in names {
       let full = if dir.is_empty() { name } else { path.join(dir, name) }
@@ -298,7 +312,7 @@ pub async fn glob_limit(pattern: String, max_entries: Int) -> Result[Array[Strin
         found = found.push(full)
       }
       if next.iter().any(fn(s: (Int, Int)) { s.1 < patterns[s.0].len() }) {
-        let meta = (await Fs.metadata(full))?
+        let meta = await Fs.metadata(full)?
         if meta.kind == "directory" {
           queue = queue.push((full, next))
         }

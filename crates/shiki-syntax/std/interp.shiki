@@ -4,23 +4,33 @@ import std.linalg
 import std.math
 
 fn is_strictly_increasing(xs: Array[F64]) -> Bool {
-  if xs.len() < 2 { return false }
-  if !xs[0].is_finite() { return false }
+  if xs.len() < 2 {
+    return false
+  }
+  if !xs[0].is_finite() {
+    return false
+  }
   for i in 1..<xs.len() {
-    if !xs[i].is_finite() || !(xs[i] > xs[i - 1]) { return false }
+    if !xs[i].is_finite() || !(xs[i] > xs[i - 1]) {
+      return false
+    }
   }
   true
 }
 
 fn all_finite(vs: Array[F64]) -> Bool {
   for v in vs {
-    if !v.is_finite() { return false }
+    if !v.is_finite() {
+      return false
+    }
   }
   true
 }
 
 fn check_strictly_increasing(xs: Array[F64]) -> Result[Unit, String] {
-  if xs.len() < 2 { return Err("expected at least 2 grid points") }
+  if xs.len() < 2 {
+    return Err("expected at least 2 grid points")
+  }
   if !is_strictly_increasing(xs) {
     return Err("grid coordinates must be finite and strictly increasing")
   }
@@ -29,8 +39,12 @@ fn check_strictly_increasing(xs: Array[F64]) -> Result[Unit, String] {
 
 fn find_interval(xs: Array[F64], x: F64) -> Result[Int, String] {
   let n = xs.len()
-  if !(x >= xs[0] && x <= xs[n - 1]) { return Err("query point outside interpolation domain") }
-  if x == xs[n - 1] { return Ok(n - 2) }
+  if !(x >= xs[0] && x <= xs[n - 1]) {
+    return Err("query point outside interpolation domain")
+  }
+  if x == xs[n - 1] {
+    return Ok(n - 2)
+  }
   let mut lo = 0
   let mut hi = n - 1
   while lo + 1 < hi {
@@ -51,8 +65,12 @@ pub struct Pchip {
 
 pub fn pchip(xs: Array[F64], ys: Array[F64]) -> Result[Pchip, String] {
   check_strictly_increasing(xs)?
-  if xs.len() != ys.len() { return Err("x and y length mismatch") }
-  if !all_finite(ys) { return Err("y values must be finite") }
+  if xs.len() != ys.len() {
+    return Err("x and y length mismatch")
+  }
+  if !all_finite(ys) {
+    return Err("y values must be finite")
+  }
   let n = xs.len()
   let mut h: Array[F64] = []
   let mut delta: Array[F64] = []
@@ -123,7 +141,9 @@ pub fn akima(xs: Array[F64], ys: Array[F64]) -> Result[Akima, String] {
   if xs.len() != ys.len() || xs.len() < 5 {
     return Err("Akima interpolation requires at least 5 paired points")
   }
-  if !all_finite(ys) { return Err("y values must be finite") }
+  if !all_finite(ys) {
+    return Err("y values must be finite")
+  }
   let n = xs.len()
   let mut m: Array[F64] = []
   for i in 0..<(n - 1) {
@@ -181,8 +201,12 @@ pub struct Grid2D {
 pub fn grid2d(xs: Array[F64], ys: Array[F64], zs: Array[F64]) -> Result[Grid2D, String] {
   check_strictly_increasing(xs)?
   check_strictly_increasing(ys)?
-  if zs.len() != xs.len() * ys.len() { return Err("z array length must equal xs.len() * ys.len()") }
-  if !all_finite(zs) { return Err("grid z values must be finite") }
+  if zs.len() != xs.len() * ys.len() {
+    return Err("z array length must equal xs.len() * ys.len()")
+  }
+  if !all_finite(zs) {
+    return Err("grid z values must be finite")
+  }
   Grid2D.try_from(xs, ys, zs)
 }
 
@@ -263,7 +287,9 @@ pub fn chebyshev_fit(f: fn(F64) -> F64, a: F64, b: F64, degree: Int) -> Result[C
   for k in 0..<n {
     let ct = (pi_over_n * (k.to_f64() + 0.5)).cos()
     let fx = f(half_span * ct + mid)
-    if !fx.is_finite() { return Err("Chebyshev target function returned non-finite value") }
+    if !fx.is_finite() {
+      return Err("Chebyshev target function returned non-finite value")
+    }
     cos_t = cos_t.push(ct)
     vals = vals.push(fx)
   }
@@ -301,7 +327,9 @@ pub fn chebyshev_fit(f: fn(F64) -> F64, a: F64, b: F64, degree: Int) -> Result[C
 impl Chebyshev {
   // Clenshaw recurrence on [a, b].
   pub fn eval(self: Self, x: F64) -> Result[F64, String] {
-    if !(x >= self.a && x <= self.b) { return Err("x outside Chebyshev domain [a, b]") }
+    if !(x >= self.a && x <= self.b) {
+      return Err("x outside Chebyshev domain [a, b]")
+    }
     let u = (2.0 * x - self.a - self.b) / (self.b - self.a)
     let mut b1 = 0.0
     let mut b2 = 0.0
@@ -320,7 +348,9 @@ impl Chebyshev {
 
 fn all_points_finite(pts: Array[(F64, F64)]) -> Bool {
   for pt in pts {
-    if !pt.0.is_finite() || !pt.1.is_finite() { return false }
+    if !pt.0.is_finite() || !pt.1.is_finite() {
+      return false
+    }
   }
   true
 }
@@ -379,7 +409,9 @@ pub fn rbf_thin_plate(points: Array[(F64, F64)], values: Array[F64]) -> Result[R
 
 impl Rbf2D {
   pub fn eval(self: Self, x: F64, y: F64) -> Result[F64, String] {
-    if !x.is_finite() || !y.is_finite() { return Err("RBF query point must be finite") }
+    if !x.is_finite() || !y.is_finite() {
+      return Err("RBF query point must be finite")
+    }
     let n = self.points.len()
     let mut acc = self.weights[n] + self.weights[n + 1] * x + self.weights[n + 2] * y
     for i in 0..<n {

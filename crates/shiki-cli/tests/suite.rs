@@ -63,6 +63,8 @@ mod stdlib_science_batch;
 mod test_runner;
 #[path = "tooling.rs"]
 mod tooling;
+#[path = "webformat_shiki.rs"]
+mod webformat_shiki;
 #[path = "wit_bindings.rs"]
 mod wit_bindings;
 

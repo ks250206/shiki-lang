@@ -566,6 +566,13 @@ pub fn function(
     }
 }
 
+/// A function of a built-in namespace written in Shiki (ADR 0291), such as
+/// `std::webformat::encode`. The program did not write it, and a built-in
+/// is no proof obligation of its caller, as before the move.
+pub(crate) fn implicit(f: &shiki_syntax::Function) -> bool {
+    shiki_syntax::implicit_member(&f.name.text).is_some()
+}
+
 fn selected(
     f: &shiki_syntax::Function,
     checked: &shiki_interpreter::Checked<'_>,
@@ -617,7 +624,7 @@ pub fn run(
     for f in p
         .functions
         .iter()
-        .filter(|f| !f.name.text.contains("@default$"))
+        .filter(|f| !f.name.text.contains("@default$") && !crate::prove::implicit(f))
         .chain(
             p.impls
                 .iter()

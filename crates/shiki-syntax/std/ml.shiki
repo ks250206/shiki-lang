@@ -433,7 +433,9 @@ fn fit_classifier(rows: Array[Array[F64]], labels: Array[Int], classes: Int, rat
     seen[k] = true
   }
   for present in seen {
-    if !present { return Err("missing training class") }
+    if !present {
+      return Err("missing training class")
+    }
   }
   let (scales, constants) = fit_columns(rows, limit, true)?
   let d = scales.len() + 1

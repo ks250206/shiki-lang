@@ -61,7 +61,7 @@ pub async fn remove_temp(path: String) -> Result[Unit, String] effects { Async, 
 // Run body with a fresh temporary directory and remove the directory
 // afterwards, also when body fails or its task is cancelled.
 pub async fn with_temp_dir[T](prefix: String, body: async fn(String) -> Result[T, String] effects { Async | e }) -> Result[T, String] effects { Async, FileSystem | e } {
-  let dir = (await Fs.create_temp_dir(prefix))?
+  let dir = await Fs.create_temp_dir(prefix)?
   defer {
     let _ = await Fs.remove_temp(dir)
   }
@@ -83,7 +83,7 @@ pub async fn next_signal() -> Result[String, String] effects { Async, Process } 
 // configuration, is consumed and waiting continues.
 pub async fn wait_for_shutdown() -> Result[String, String] effects { Async, Process } {
   loop {
-    let name = (await Signal.next())?
+    let name = await Signal.next()?
     if name != "hangup" {
       return Ok(name)
     }

@@ -1,10 +1,11 @@
-//! Dependency-free digests and identifiers shared by every target.
+//! Dependency-free digests shared by every target. The identifiers of
+//! `Ident` (ULID, UUID stamping, nanoid) are the Shiki module std.ident
+//! (ADR 0291).
 //!
 //! Each algorithm follows its published reference: RFC 1321 (MD5),
 //! FIPS 180-4 (SHA-1, SHA-256, SHA-512), FIPS 202 (SHA3-256, SHA3-512),
 //! the BLAKE3 reference implementation, xxHash 0.8 (XXH64, XXH3-128),
-//! SipHash-2-4, RFC 2104 (HMAC), RFC 9562 (UUID), the ULID specification
-//! and nanoid's `customRandom`. Only `std` arithmetic is used, so the
+//! SipHash-2-4 and RFC 2104 (HMAC). Only `std` arithmetic is used, so the
 //! interpreter, native and WebAssembly builds produce identical bytes.
 //!
 //! Streaming hashers are plain byte arrays owned by the guest. Every update
@@ -1616,108 +1617,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
-// ---------------------------------------------------------------------------
-// Identifiers: ULID, UUID stamping and name-based UUIDs, nanoid.
-
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const CROCKFORD_DECODE: [u8; 256] = {
-    let mut table = [0xffu8; 256];
-    let mut i = 0usize;
-    while i < 32 {
-        let b = CROCKFORD[i];
-        table[b as usize] = i as u8;
-        if b >= b'A' && b <= b'Z' {
-            table[(b + 32) as usize] = i as u8;
-        }
-        i += 1;
-    }
-    table
-};
-
-fn ulid_encode(value: u128) -> String {
-    (0..26)
-        .rev()
-        .map(|i| CROCKFORD[((value >> (5 * i)) & 31) as usize] as char)
-        .collect()
-}
-
-fn ulid_decode(s: &str) -> Data<u128> {
-    if s.len() != 26 || !s.is_ascii() {
-        return Err("expected a 26-character ULID".into());
-    }
-    let mut value = 0u128;
-    for (i, b) in s.bytes().enumerate() {
-        let digit = CROCKFORD_DECODE[b as usize];
-        if digit == 0xff {
-            return Err("ULID contains a character outside Crockford Base32".into());
-        }
-        if i == 0 && digit > 7 {
-            return Err("ULID exceeds 128 bits".into());
-        }
-        value = (value << 5) | u128::from(digit);
-    }
-    Ok(value)
-}
-
-fn ulid_millis(millis: i64) -> Data<u128> {
-    if !(0..1 << 48).contains(&millis) {
-        return Err("expected unsigned 48-bit Unix milliseconds".into());
-    }
-    Ok((millis as u128) << 80)
-}
-
-fn ulid_random(v: &V) -> Data<u128> {
-    let random = bytes(v)?;
-    if random.len() != 10 {
-        return Err("expected 10 ULID random bytes".into());
-    }
-    Ok(random
-        .iter()
-        .fold(0u128, |acc, &b| (acc << 8) | u128::from(b)))
-}
-
-const RANDOM_MASK: u128 = (1 << 80) - 1;
-
-fn nanoid_params(alphabet: &str, size: i64) -> Data<(Vec<char>, usize, usize, usize)> {
-    let chars: Vec<char> = alphabet.chars().collect();
-    if !(2..=256).contains(&chars.len()) {
-        return Err("expected a nanoid alphabet of 2..256 characters".into());
-    }
-    let mut sorted = chars.clone();
-    sorted.sort_unstable();
-    if sorted.windows(2).any(|w| w[0] == w[1]) {
-        return Err("nanoid alphabet characters must be unique".into());
-    }
-    let size = usize::try_from(size)
-        .ok()
-        .filter(|n| (1..=1024).contains(n))
-        .ok_or("expected a nanoid length of 1..1024")?;
-    // Smallest 2^k - 1 covering every index, as in nanoid's customRandom.
-    let mask = (2usize << (31 - ((chars.len() as u32 - 1) | 1).leading_zeros())) - 1;
-    // Same IEEE expression as `Math.ceil((1.6 * mask * size) / length)`.
-    let step = ((1.6 * mask as f64 * size as f64) / chars.len() as f64).ceil() as usize;
-    Ok((chars, size, mask, step))
-}
-
-fn uuid_stamp(mut raw: [u8; 16], version: u8) -> [u8; 16] {
-    raw[6] = (raw[6] & 0x0f) | (version << 4);
-    raw[8] = (raw[8] & 0x3f) | 0x80;
-    raw
-}
-
 fn fixed<const N: usize>(v: &V, what: &str) -> Data<[u8; N]> {
     let data = bytes(v)?;
     data.as_slice()
         .try_into()
         .map_err(|_| format!("expected {N} {what} bytes"))
-}
-
-fn option(value: Option<V>) -> Data<V> {
-    match value {
-        Some(v) => V::variant("Some", vec![v], Span::default()),
-        None => V::variant("None", vec![], Span::default()),
-    }
-    .map_err(|d| d.message)
 }
 
 fn compute(name: &str, a: &[V]) -> Data<V> {
@@ -1801,72 +1705,6 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
             let mut h = Blake3::new(B3_IV, 0);
             h.feed(&bytes(&a[0])?);
             array_slice(&h.finish(length))
-        }
-        "Ident.ulid_encode" => {
-            let raw = fixed::<16>(&a[0], "ULID")?;
-            Ok(string(ulid_encode(u128::from_be_bytes(raw))))
-        }
-        "Ident.ulid_decode" => array_slice(&ulid_decode(text(&a[0]))?.to_be_bytes()),
-        "Ident.ulid_new" => {
-            let value = ulid_millis(a[0].integer())? | ulid_random(&a[1])?;
-            Ok(string(ulid_encode(value)))
-        }
-        "Ident.ulid_next" => {
-            // Monotonic: a timestamp at or before the previous one reuses the
-            // previous timestamp and increments its 80 random bits.
-            let previous = ulid_decode(text(&a[0]))?;
-            let now = ulid_millis(a[1].integer())?;
-            let random = ulid_random(&a[2])?;
-            let value = if now > (previous & !RANDOM_MASK) {
-                now | random
-            } else if previous & RANDOM_MASK == RANDOM_MASK {
-                return Err("ULID random component overflowed within one millisecond".into());
-            } else {
-                previous + 1
-            };
-            Ok(string(ulid_encode(value)))
-        }
-        "Ident.uuid_stamp" => {
-            let raw = fixed::<16>(&a[0], "UUID")?;
-            let version = u8::try_from(a[1].integer())
-                .ok()
-                .filter(|v| (1..=8).contains(v))
-                .ok_or("expected a UUID version of 1..8")?;
-            array_slice(&uuid_stamp(raw, version))
-        }
-        "Ident.uuid_name" => {
-            let alg = match a[0].integer() {
-                3 => Alg::Md5,
-                5 => Alg::Sha1,
-                _ => return Err("expected name-based UUID version 3 or 5".into()),
-            };
-            let namespace = fixed::<16>(&a[1], "UUID namespace")?;
-            let mut h = Hasher::new(alg, 0);
-            h.update(&namespace)?;
-            h.update(&bytes(&a[2])?)?;
-            let full = h.finish();
-            let raw: [u8; 16] = full[..16].try_into().unwrap();
-            array_slice(&uuid_stamp(raw, a[0].integer() as u8))
-        }
-        "Ident.nanoid_step" => Ok(int(nanoid_params(text(&a[0]), a[1].integer())?.3 as i64)),
-        "Ident.nanoid" => {
-            let (chars, size, mask, step) = nanoid_params(text(&a[0]), a[1].integer())?;
-            let random = bytes(&a[2])?;
-            let mut id = String::with_capacity(size);
-            let mut produced = 0;
-            for block in random.chunks_exact(step) {
-                // nanoid reads each block from its last byte to its first.
-                for &b in block.iter().rev() {
-                    if let Some(&c) = chars.get(usize::from(b) & mask) {
-                        id.push(c);
-                        produced += 1;
-                        if produced == size {
-                            return option(Some(string(id)));
-                        }
-                    }
-                }
-            }
-            option(None)
         }
         _ => unreachable!(),
     }

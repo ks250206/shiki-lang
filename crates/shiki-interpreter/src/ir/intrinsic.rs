@@ -11,7 +11,7 @@ use super::IrTy;
 macro_rules! intrinsics {
     ($($variant:ident = $name:literal ($($p:ident),*) -> $r:ident $(, $b:ident)?;)*) => {
         /// The intrinsic operations, in their canonical (dump) order.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum Intrinsic {
             $($variant,)*
         }

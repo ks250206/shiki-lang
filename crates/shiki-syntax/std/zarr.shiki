@@ -57,9 +57,13 @@ fn product(xs: Array[Int]) -> Result[Int, String] {
   let mut n = 1
   for x in xs {
     // Checked per dimension too: a zero elsewhere must not hide a huge one.
-    if x > max_elements() { return Err("Zarr array exceeds element limit") }
+    if x > max_elements() {
+      return Err("Zarr array exceeds element limit")
+    }
     n = n.checked_mul(x).ok_or("Zarr array too large")?
-    if n > max_elements() { return Err("Zarr array exceeds element limit") }
+    if n > max_elements() {
+      return Err("Zarr array exceeds element limit")
+    }
   }
   Ok(n)
 }
@@ -68,10 +72,18 @@ fn product(xs: Array[Int]) -> Result[Int, String] {
 // only allow "." and "/" as separators and the fixed "c" prefix of the v3
 // default encoding, so nothing else may reach a key.
 fn check_keys(m: ArrayMeta) -> Result[Unit, String] {
-  if m.separator != "." && m.separator != "/" { return Err("Zarr chunk key separator must be \".\" or \"/\"") }
-  if m.prefix != "" && m.prefix != "c" { return Err("Zarr chunk key prefix must be empty or \"c\"") }
-  if m.zarr_format == 2 && !m.prefix.is_empty() { return Err("Zarr v2 chunk keys have no prefix") }
-  if m.zarr_format != 2 && m.zarr_format != 3 { return Err("unsupported zarr_format") }
+  if m.separator != "." && m.separator != "/" {
+    return Err("Zarr chunk key separator must be \".\" or \"/\"")
+  }
+  if m.prefix != "" && m.prefix != "c" {
+    return Err("Zarr chunk key prefix must be empty or \"c\"")
+  }
+  if m.zarr_format == 2 && !m.prefix.is_empty() {
+    return Err("Zarr v2 chunk keys have no prefix")
+  }
+  if m.zarr_format != 2 && m.zarr_format != 3 {
+    return Err("unsupported zarr_format")
+  }
   Ok(())
 }
 
@@ -82,11 +94,19 @@ fn checked(m: ArrayMeta) -> Result[ArrayMeta, String] {
 }
 
 fn check_layout(shape: Array[Int], chunks: Array[Int]) -> Result[Unit, String] {
-  if shape.len() != chunks.len() { return Err("Zarr chunk rank does not match shape") }
-  if shape.len() > 32 { return Err("Zarr rank exceeds 32") }
+  if shape.len() != chunks.len() {
+    return Err("Zarr chunk rank does not match shape")
+  }
+  if shape.len() > 32 {
+    return Err("Zarr rank exceeds 32")
+  }
   for i in 0..<shape.len() {
-    if shape[i] < 0 { return Err("negative Zarr dimension") }
-    if chunks[i] < 1 { return Err("Zarr chunk sizes must be positive") }
+    if shape[i] < 0 {
+      return Err("negative Zarr dimension")
+    }
+    if chunks[i] < 1 {
+      return Err("Zarr chunk sizes must be positive")
+    }
   }
   product(shape)?
   product(chunks)?
@@ -98,7 +118,9 @@ fn v3_name(dtype: String) -> Result[(String, Bool), String] {
   let body = if dtype.starts_with(">") || dtype.starts_with("<") || dtype.starts_with("|") { dtype.substring(1, dtype.len()).unwrap_or("") } else { dtype }
   let table = [("b1", "bool"), ("i1", "int8"), ("i2", "int16"), ("i4", "int32"), ("i8", "int64"), ("u1", "uint8"), ("u2", "uint16"), ("u4", "uint32"), ("u8", "uint64"), ("f2", "float16"), ("f4", "float32"), ("f8", "float64")]
   for pair in table {
-    if pair.0 == body || pair.1 == body { return Ok((pair.1, big)) }
+    if pair.0 == body || pair.1 == body {
+      return Ok((pair.1, big))
+    }
   }
   Err("unsupported Zarr data type: " + dtype)
 }
@@ -130,7 +152,9 @@ pub fn array_v2(shape: Array[Int], chunks: Array[Int], dtype: String, codec: Zar
 pub fn array_v3(shape: Array[Int], chunks: Array[Int], data_type: String, codec: ZarrCodec) -> Result[ArrayMeta, String] {
   check_layout(shape, chunks)?
   let (name, _) = v3_name(data_type)?
-  if codec == ZlibCodec { return Err("Zarr v3 supports the gzip codec, not zlib") }
+  if codec == ZlibCodec {
+    return Err("Zarr v3 supports the gzip codec, not zlib")
+  }
   Ok(ArrayMeta {
     zarr_format: 3, shape: shape, chunks: chunks, dtype: name, big_endian: false, codec: codec, level: 5,
     fill_value: 0.0, separator: "/", prefix: "c", attributes: [], dimension_names: [],
@@ -226,9 +250,15 @@ impl ArrayMeta {
 // ----- metadata JSON
 
 fn number_json(x: F64, float: Bool) -> serde.Value {
-  if x != x { return serde.Text("NaN") }
-  if x == 1.0 / 0.0 { return serde.Text("Infinity") }
-  if x == -1.0 / 0.0 { return serde.Text("-Infinity") }
+  if x != x {
+    return serde.Text("NaN")
+  }
+  if x == 1.0 / 0.0 {
+    return serde.Text("Infinity")
+  }
+  if x == -1.0 / 0.0 {
+    return serde.Text("-Infinity")
+  }
   if !float {
     match x.to_int() {
       Some(n) => return serde.Int(n),
@@ -333,8 +363,12 @@ fn codec_of(name: String, level: Option[serde.Value]) -> Result[(ZarrCodec, Int)
     Some(serde.Int(n)) => n,
     _ => 5,
   }
-  if name == "zlib" { return Ok((ZlibCodec, lv)) }
-  if name == "gzip" { return Ok((GzipCodec, lv)) }
+  if name == "zlib" {
+    return Ok((ZlibCodec, lv))
+  }
+  if name == "gzip" {
+    return Ok((GzipCodec, lv))
+  }
   Err("unsupported Zarr compressor: " + name)
 }
 
@@ -349,7 +383,9 @@ fn attributes_of(v: Option[serde.Value]) -> Result[Array[(String, serde.Value)],
 
 // Parse `.zarray` (with optional `.zattrs` text, "" if absent) or `zarr.json`.
 pub fn parse_metadata(text: String, attrs: String) -> Result[ArrayMeta, String] {
-  if text.byte_len() > 65536 || attrs.byte_len() > 65536 { return Err("Zarr metadata exceeds 64 KiB") }
+  if text.byte_len() > 65536 || attrs.byte_len() > 65536 {
+    return Err("Zarr metadata exceeds 64 KiB")
+  }
   let root = serde.parse_json(text)?
   match serde.get_field(root, "zarr_format") {
     Some(serde.Int(2)) => {
@@ -358,7 +394,9 @@ pub fn parse_metadata(text: String, attrs: String) -> Result[ArrayMeta, String] 
       check_layout(shape, chunks)?
       let dtype = text_of(serde.get_field(root, "dtype")).ok_or("missing Zarr dtype")?
       let (name, big) = v3_name(dtype)?
-      if text_of(serde.get_field(root, "order")).unwrap_or("C") != "C" { return Err("Fortran-order Zarr arrays are unsupported") }
+      if text_of(serde.get_field(root, "order")).unwrap_or("C") != "C" {
+        return Err("Fortran-order Zarr arrays are unsupported")
+      }
       match serde.get_field(root, "filters") {
         Some(serde.List(xs)) if !xs.is_empty() => return Err("Zarr filters are unsupported"),
         _ => (),
@@ -377,10 +415,14 @@ pub fn parse_metadata(text: String, attrs: String) -> Result[ArrayMeta, String] 
       })
     }
     Some(serde.Int(3)) => {
-      if text_of(serde.get_field(root, "node_type")) != Some("array") { return Err("Zarr node is not an array") }
+      if text_of(serde.get_field(root, "node_type")) != Some("array") {
+        return Err("Zarr node is not an array")
+      }
       let shape = ints_of(serde.get_field(root, "shape"), "shape")?
       let grid = serde.get_field(root, "chunk_grid").ok_or("missing Zarr chunk_grid")?
-      if text_of(serde.get_field(grid, "name")) != Some("regular") { return Err("only regular Zarr chunk grids are supported") }
+      if text_of(serde.get_field(grid, "name")) != Some("regular") {
+        return Err("only regular Zarr chunk grids are supported")
+      }
       let chunks = ints_of(serde.get_path(grid, "/configuration/chunk_shape")?, "chunk_shape")?
       check_layout(shape, chunks)?
       let data_type = text_of(serde.get_field(root, "data_type")).ok_or("missing Zarr data_type")?
@@ -395,21 +437,29 @@ pub fn parse_metadata(text: String, attrs: String) -> Result[ArrayMeta, String] 
           for c in cs {
             let cname = text_of(serde.get_field(c, "name")).unwrap_or("?")
             if cname == "bytes" {
-              if seen_bytes || seen_compressor { return Err("Zarr v3 needs exactly one bytes codec before compression") }
+              if seen_bytes || seen_compressor {
+                return Err("Zarr v3 needs exactly one bytes codec before compression")
+              }
               seen_bytes = true
               big = text_of(serde.get_path(c, "/configuration/endian")?) == Some("big")
             } else if cname == "zlib" {
               return Err("Zarr v3 supports the gzip codec, not zlib")
             } else {
               let (k, l) = codec_of(cname, serde.get_path(c, "/configuration/level")?)?
-              if seen_compressor { return Err("Zarr v3 arrays with more than one compression codec are unsupported") }
-              if !seen_bytes { return Err("Zarr v3 needs exactly one bytes codec before compression") }
+              if seen_compressor {
+                return Err("Zarr v3 arrays with more than one compression codec are unsupported")
+              }
+              if !seen_bytes {
+                return Err("Zarr v3 needs exactly one bytes codec before compression")
+              }
               seen_compressor = true
               codec = k
               level = l
             }
           }
-          if !seen_bytes { return Err("Zarr v3 needs exactly one bytes codec before compression") }
+          if !seen_bytes {
+            return Err("Zarr v3 needs exactly one bytes codec before compression")
+          }
         }
         _ => return Err("missing Zarr codecs"),
       }
@@ -419,7 +469,9 @@ pub fn parse_metadata(text: String, attrs: String) -> Result[ArrayMeta, String] 
           let ename = text_of(serde.get_field(e, "name")).unwrap_or("default")
           let default_sep = if ename == "v2" { "." } else { "/" }
           let sep = text_of(serde.get_path(e, "/configuration/separator")?).unwrap_or(default_sep)
-          if ename == "v2" { ("", sep) } else if ename == "default" { ("c", sep) } else { return Err("unsupported Zarr chunk key encoding: " + ename) }
+          if ename == "v2" { ("", sep) } else if ename == "default" { ("c", sep) } else {
+            return Err("unsupported Zarr chunk key encoding: " + ename)
+          }
         }
         None => ("c", "/"),
       }
@@ -498,7 +550,9 @@ fn decompress(m: ArrayMeta, data: Array[Int], size: Int) -> Result[Array[Int], S
     ZlibCodec => Compress.zlib_decompress(data, size.max(1))?,
     GzipCodec => Compress.gzip_decompress(data, size.max(1))?,
   }
-  if raw.len() != size { return Err("Zarr chunk has the wrong decoded size") }
+  if raw.len() != size {
+    return Err("Zarr chunk has the wrong decoded size")
+  }
   Ok(raw)
 }
 
@@ -512,7 +566,9 @@ fn meta_key(m: ArrayMeta) -> String { if m.zarr_format == 3 { "zarr.json" } else
 pub fn encode_entries(m: ArrayMeta, values: Array[F64]) -> Result[Array[(String, Array[Int])], String] {
   check_keys(m)?
   check_layout(m.shape, m.chunks)?
-  if values.len() != product(m.shape)? { return Err("Zarr values do not match the shape") }
+  if values.len() != product(m.shape)? {
+    return Err("Zarr values do not match the shape")
+  }
   let dtype = native_dtype(m)?
   let grid = m.grid()
   let total = product(grid)?
@@ -587,21 +643,23 @@ pub fn read(s: Store, path: String) -> Result[ZArray, String] {
 
 pub async fn read_dir(dir: String) -> Result[ZArray, String] effects { Async, FileSystem } {
   let v3 = dir + "/zarr.json"
-  let meta = if (await Fs.exists(v3))? {
-    parse_metadata((await Fs.read_text(v3))?, "")?
+  let meta = if await Fs.exists(v3)? {
+    parse_metadata(await Fs.read_text(v3)?, "")?
   } else {
     let attrs_path = dir + "/.zattrs"
-    let attrs = if (await Fs.exists(attrs_path))? { (await Fs.read_text(attrs_path))? } else { "" }
-    parse_metadata((await Fs.read_text(dir + "/.zarray"))?, attrs)?
+    let attrs = if await Fs.exists(attrs_path)? { await Fs.read_text(attrs_path)? } else { "" }
+    parse_metadata(await Fs.read_text(dir + "/.zarray")?, attrs)?
   }
   let mut chunks: Map[String, Array[Int]] = Map.new()
   let grid = meta.grid()
   for id in 0..<product(grid)? {
     let key = meta.chunk_key(chunk_index(id, grid))
-    if !safe_key(key) { return Err("unsafe Zarr key: " + key) }
+    if !safe_key(key) {
+      return Err("unsafe Zarr key: " + key)
+    }
     let file = dir + "/" + key
-    if (await Fs.exists(file))? {
-      chunks = chunks.insert(key, (await Fs.read_bytes(file))?)
+    if await Fs.exists(file)? {
+      chunks = chunks.insert(key, await Fs.read_bytes(file)?)
     }
   }
   let found = chunks
@@ -611,7 +669,9 @@ pub async fn read_dir(dir: String) -> Result[ZArray, String] effects { Async, Fi
 
 fn safe_key(key: String) -> Bool {
   for part in key.split("/") {
-    if part.is_empty() || part == "." || part == ".." || part.contains("\\") || part.contains(":") || part.contains("\u{0}") { return false }
+    if part.is_empty() || part == "." || part == ".." || part.contains("\\") || part.contains(":") || part.contains("\u{0}") {
+      return false
+    }
   }
   true
 }
@@ -619,10 +679,12 @@ fn safe_key(key: String) -> Bool {
 pub async fn write_dir(dir: String, m: ArrayMeta, values: Array[F64]) -> Result[Unit, String] effects { Async, FileSystem } {
   check_keys(m)?
   for entry in encode_entries(m, values)? {
-    if !safe_key(entry.0) { return Err("unsafe Zarr key: " + entry.0) }
+    if !safe_key(entry.0) {
+      return Err("unsafe Zarr key: " + entry.0)
+    }
     let file = dir + "/" + entry.0
     match file.parent() {
-      Some(parent) => (await fs.create_dir_all(parent))?,
+      Some(parent) => await fs.create_dir_all(parent)?,
       None => (),
     }
     (await Fs.write_bytes(file, entry.1))?
@@ -634,10 +696,14 @@ impl ZArray {
   pub fn shape(self: Self) -> Array[Int] { self.meta.shape }
 
   pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] {
-    if index.len() != self.meta.shape.len() { return Err("index rank mismatch") }
+    if index.len() != self.meta.shape.len() {
+      return Err("index rank mismatch")
+    }
     let mut pos = 0
     for i in 0..<index.len() {
-      if index[i] < 0 || index[i] >= self.meta.shape[i] { return Err("index out of bounds") }
+      if index[i] < 0 || index[i] >= self.meta.shape[i] {
+        return Err("index out of bounds")
+      }
       pos = pos * self.meta.shape[i] + index[i]
     }
     Ok(self.values[pos])

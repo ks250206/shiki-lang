@@ -1,4 +1,4 @@
-// Complete English descriptions for all 107 stdlib modules, 8 categories,
+// Complete English descriptions for all 109 stdlib modules, 8 categories,
 // 4 built-in categories, 29 built-in types, and bilingual (JA + EN) docs
 // for every built-in receiver method in Edition 2026.
 
@@ -58,6 +58,7 @@ export const BUILTIN_CATEGORIES_EN = {
 
 export const MODULE_DESCRIPTIONS_EN = {
   url: 'UTF-8 percent-encoding/decoding and order-preserving query string parsing and serialization.',
+  webformat: 'The WebFormat built-ins written in Shiki: percent-encoding, query and form decoding, multipart/form-data and cookie values, identical on every target.',
   html: 'HTML special-character escaping and safe text-interpolating templates.',
   session: 'Issue and verify expiration-checked, HMAC-SHA256-signed cookie values.',
   http: 'Pure HTTP request/response builders, JSON/binary bodies, flat async routing, and fallible middleware.',
@@ -95,6 +96,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   signal: 'Timestamped series with missing values, peak detection, Savitzky–Golay smoothing/derivatives, and baseline correction.',
   time: 'Calendar dates, wall-clock times, durations, and IANA timezone conversions handling DST gaps and folds.',
   uuid: 'UUID parsing, byte conversion, v3/v5 name-based, v4/v4_from, time-ordered v7, nil/max, and version inspection.',
+  ident: 'The Ident built-ins written in Shiki: ULID Crockford Base32 and monotonic increments, UUID version stamping and name-based UUIDs, and nanoid rejection sampling, identical on every target; callers pass the random bytes.',
   ulid: '26-character lexicographically sortable Crockford Base32 ULIDs with monotonic same-millisecond generation.',
   nanoid: 'Short random IDs with customizable alphabets and rejection sampling free of modulo bias.',
   math: 'Inverse hyperbolic and numerically stable functions, special functions (erf, gamma, beta), number theory (modpow, primes), and linspaces.',

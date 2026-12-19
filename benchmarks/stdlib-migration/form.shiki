@@ -1,0 +1,18 @@
+// WebFormat.form: a 1 KiB urlencoded body and a 3-part multipart body (ADR 0291).
+fn main() {
+  let mut body = ""
+  for i in 0..<40 { body = body + "field" + i.to_string() + "=v%C3%A9" + i.to_string() + "&" }
+  let enc = Bytes.utf8(body).unwrap()
+  let mut mp = ""
+  for i in 0..<3 {
+    mp = mp + "--BoUnDaRy\r\nContent-Disposition: form-data; name=\"f" + i.to_string() + "\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n" + "x".repeat(1200) + "\r\n"
+  }
+  mp = mp + "--BoUnDaRy--\r\n"
+  let multi = Bytes.utf8(mp).unwrap()
+  let mut n = 0
+  for _ in 0..<10 {
+    n += WebFormat.form("application/x-www-form-urlencoded", enc, 65536).unwrap().len()
+    n += WebFormat.form("multipart/form-data; boundary=BoUnDaRy", multi, 65536).unwrap().len()
+  }
+  assert n == 430
+}

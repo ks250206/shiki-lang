@@ -524,35 +524,7 @@ pub enum TrapCode {
     Explicit = 9,
     Contract = 10,
 }
-#[repr(C)]
-pub struct RtSpan {
-    pub file: u32,
-    pub start: u32,
-    pub end: u32,
-}
-#[repr(C)]
-pub struct Trap {
-    pub code: u32,
-    pub span: RtSpan,
-    pub message: *const u8,
-    pub len: usize,
-    pub frame: u32,
-}
-#[repr(C)]
-pub struct RtContext {
-    pub depth: u32,
-    pub cancel: *const std::sync::atomic::AtomicU32,
-    pub frame: u32,
-    pub trap: Trap,
-    pub callbacks: *const Callbacks,
-    pub user: *mut std::ffi::c_void,
-}
-pub type HostCall = extern "C" fn(*mut RtContext, u32, *const u8, *mut u8) -> u32;
-#[repr(C)]
-pub struct Callbacks {
-    pub version: u32,
-    pub host: HostCall,
-}
+pub use shiki_rt::memory::{Callbacks, HostCall, RtContext, RtSpan, Trap};
 pub const VERSION: u32 = crate::ABI_VERSION;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Symbol {
@@ -566,6 +538,11 @@ pub const SYMBOLS: &[Symbol] = &[
     Symbol {
         name: "shiki_rt_version",
         args: &[],
+        result: Some(U32),
+    },
+    Symbol {
+        name: "shiki_rt_check_abi",
+        args: &[U32],
         result: Some(U32),
     },
     Symbol {

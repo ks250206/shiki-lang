@@ -58,13 +58,17 @@ pub fn parse_flags(argv: Array[String], value_keys: Array[String]) -> Result[Par
         Some(eq) => {
           let key = body.substring(0, eq).unwrap_or("")
           let val = body.substring(eq + 1, body.len()).unwrap_or("")
-          if key.is_empty() { return Err("empty option name") }
+          if key.is_empty() {
+            return Err("empty option name")
+          }
           options = options.push((key, val))
           i += 1
         }
         None => {
           if value_keys.contains(body) {
-            if i + 1 >= argv.len() { return Err("missing value for --" + body) }
+            if i + 1 >= argv.len() {
+              return Err("missing value for --" + body)
+            }
             options = options.push((body, argv[i + 1]))
             i += 2
           } else {
@@ -76,7 +80,9 @@ pub fn parse_flags(argv: Array[String], value_keys: Array[String]) -> Result[Par
     } else if token.starts_with("-") && token.len() > 1 {
       let key = token.substring(1, token.len()).unwrap_or("")
       if value_keys.contains(key) {
-        if i + 1 >= argv.len() { return Err("missing value for -" + key) }
+        if i + 1 >= argv.len() {
+          return Err("missing value for -" + key)
+        }
         options = options.push((key, argv[i + 1]))
         i += 2
       } else {
@@ -106,14 +112,18 @@ pub fn option_value(parsed: ParsedFlags, name: String) -> Option[String] {
 }
 
 pub fn format_table(headers: Array[String], rows: Array[Array[String]]) -> Result[String, String] {
-  if headers.is_empty() { return Err("expected at least one column header") }
+  if headers.is_empty() {
+    return Err("expected at least one column header")
+  }
   let cols = headers.len()
   let mut widths: Array[Int] = []
   for h in headers {
     widths = widths.push(display_width(h))
   }
   for row in rows {
-    if row.len() != cols { return Err("row column count does not match headers") }
+    if row.len() != cols {
+      return Err("row column count does not match headers")
+    }
     for j in 0..<cols {
       let w = display_width(row[j])
       if w > widths[j] {

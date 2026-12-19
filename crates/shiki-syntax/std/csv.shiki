@@ -91,7 +91,7 @@ pub async fn open(path: String, opts: Options) -> Result[Reader, String] effects
   if opts.quote == opts.decimal {
     return Err("CSV quote must differ from the decimal separator")
   }
-  let records = (await Fs.csv(path, opts.delimiter, opts.quote))?
+  let records = await Fs.csv(path, opts.delimiter, opts.quote)?
   if !opts.header {
     return Ok(Reader { records: records, header: [], options: opts })
   }
@@ -175,7 +175,7 @@ pub async fn read_all(path: String, opts: Options, limit: Int) -> Result[Array[A
   if limit < 0 {
     return Err("negative record limit")
   }
-  let reader = (await open(path, opts))?
+  let reader = await open(path, opts)?
   let mut out: Array[Array[Option[String]]] = []
   loop {
     match await Fs.next_record(reader.records) {

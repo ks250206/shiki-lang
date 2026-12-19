@@ -10,7 +10,9 @@ import std.serde
 
 fn resolve_path(ctx: serde.Value, path: String) -> Option[serde.Value] {
   let trimmed = path.trim()
-  if trimmed.is_empty() { return None }
+  if trimmed.is_empty() {
+    return None
+  }
   let mut cur = ctx
   for seg in trimmed.split(".") {
     match serde.get_field(cur, seg.trim()) {
@@ -72,15 +74,21 @@ enum Token {
 }
 
 fn slice_text(src: String, is_ascii: Bool, cs: Array[Char], start: Int, end: Int) -> String {
-  if start >= end { return "" }
-  if is_ascii { return src.substring(start, end).unwrap_or("") }
+  if start >= end {
+    return ""
+  }
+  if is_ascii {
+    return src.substring(start, end).unwrap_or("")
+  }
   let mut out = ""
   for k in start..<end { out = out + cs[k].to_string() }
   out
 }
 
 fn tokenize(src: String) -> Result[Array[Token], String] {
-  if src.byte_len() > 65536 { return Err("template exceeds 64 KiB") }
+  if src.byte_len() > 65536 {
+    return Err("template exceeds 64 KiB")
+  }
   let is_ascii = src.len() == src.byte_len()
   let cs = src.chars().collect()
   let n = cs.len()
@@ -104,12 +112,16 @@ fn tokenize(src: String) -> Result[Array[Token], String] {
         }
         j += 1
       }
-      if found_end < 0 { return Err("unterminated template tag") }
+      if found_end < 0 {
+        return Err("unterminated template tag")
+      }
       let inner = slice_text(src, is_ascii, cs, inner_start, found_end).trim()
       pos = found_end + 2
       lit_start = pos
       if is_var {
-        if inner.is_empty() { return Err("empty template expression") }
+        if inner.is_empty() {
+          return Err("empty template expression")
+        }
         out = out.push(Var(inner))
       } else if inner.starts_with("if ") {
         out = out.push(IfStart(inner.substring(3, inner.len()).unwrap_or("").trim()))
@@ -148,11 +160,15 @@ fn find_matching_if(tokens: Array[Token], start: Int) -> Result[(Option[Int], In
     match tokens[i] {
       IfStart(_) => { depth += 1 },
       ElseTag if depth == 0 => {
-        if else_pos.is_some() { return Err("duplicate else in template") }
+        if else_pos.is_some() {
+          return Err("duplicate else in template")
+        }
         else_pos = Some(i)
       }
       EndIf => {
-        if depth == 0 { return Ok((else_pos, i)) }
+        if depth == 0 {
+          return Ok((else_pos, i))
+        }
         depth -= 1
       }
       _ => (),
@@ -167,7 +183,9 @@ fn find_matching_for(tokens: Array[Token], start: Int) -> Result[Int, String] {
     match tokens[i] {
       ForStart(_, _) => { depth += 1 },
       EndFor => {
-        if depth == 0 { return Ok(i) }
+        if depth == 0 {
+          return Ok(i)
+        }
         depth -= 1
       }
       _ => (),
@@ -179,18 +197,24 @@ fn find_matching_for(tokens: Array[Token], start: Int) -> Result[Int, String] {
 // Every token visit spends one step. Nested loops with empty bodies would
 // otherwise run 1024^depth times without ever hitting the output limit.
 fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, escape_html: Bool, depth: Int, budget: Int, acc: Deque[String], acc_bytes: Int) -> Result[(Deque[String], Int, Int), String] {
-  if depth > 32 { return Err("template nesting depth exceeded") }
+  if depth > 32 {
+    return Err("template nesting depth exceeded")
+  }
   let mut out = acc
   let mut out_bytes = acc_bytes
   let mut left = budget
   let mut i = start
   while i < end {
-    if left <= 0 { return Err("template evaluation exceeds 100000 steps") }
+    if left <= 0 {
+      return Err("template evaluation exceeds 100000 steps")
+    }
     left -= 1
     match tokens[i] {
       Lit(s) => {
         out_bytes += s.byte_len()
-        if out_bytes > 524288 { return Err("template output exceeds 512 KiB") }
+        if out_bytes > 524288 {
+          return Err("template output exceeds 512 KiB")
+        }
         out = out.push_back(s)
         i += 1
       }
@@ -201,13 +225,17 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
         }
         let piece = if escape_html { html.escape(raw) } else { raw }
         out_bytes += piece.byte_len()
-        if out_bytes > 524288 { return Err("template output exceeds 512 KiB") }
+        if out_bytes > 524288 {
+          return Err("template output exceeds 512 KiB")
+        }
         out = out.push_back(piece)
         i += 1
       }
       IfStart(cond) => {
         let (else_idx, endif_idx) = find_matching_if(tokens, i + 1)?
-        if endif_idx >= end { return Err("mismatched {% endif %}") }
+        if endif_idx >= end {
+          return Err("mismatched {% endif %}")
+        }
         if is_truthy(resolve_path(ctx, cond)) {
           let branch_end = else_idx.unwrap_or(endif_idx)
           let (next_out, next_bytes, rest) = eval_tokens(tokens, i + 1, branch_end, ctx, escape_html, depth + 1, left, out, out_bytes)?
@@ -229,15 +257,21 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
       }
       ForStart(var_name, iter_path) => {
         let endfor_idx = find_matching_for(tokens, i + 1)?
-        if endfor_idx >= end { return Err("mismatched {% endfor %}") }
+        if endfor_idx >= end {
+          return Err("mismatched {% endfor %}")
+        }
         let items = match resolve_path(ctx, iter_path) {
           Some(serde.List(xs)) => xs,
           None => return Err("missing template list: " + iter_path),
           _ => return Err("template for-loop target must be an array"),
         }
-        if items.len() > 1024 { return Err("template loop exceeds 1024 iterations") }
+        if items.len() > 1024 {
+          return Err("template loop exceeds 1024 iterations")
+        }
         for item in items {
-          if left <= 0 { return Err("template evaluation exceeds 100000 steps") }
+          if left <= 0 {
+            return Err("template evaluation exceeds 100000 steps")
+          }
           left -= 1
           let child_ctx = extend_context(ctx, var_name, item)
           let (next_out, next_bytes, rest) = eval_tokens(tokens, i + 1, endfor_idx, child_ctx, escape_html, depth + 1, left, out, out_bytes)?
@@ -283,7 +317,9 @@ fn validate_tokens(tokens: Array[Token]) -> Result[Unit, String] {
   }
   if !stack.is_empty() {
     let top = stack[stack.len() - 1]
-    if top == "for" { return Err("missing {% endfor %} in template") }
+    if top == "for" {
+      return Err("missing {% endfor %} in template")
+    }
     return Err("missing {% endif %} in template")
   }
   Ok(())

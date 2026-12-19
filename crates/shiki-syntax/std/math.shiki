@@ -16,14 +16,20 @@ pub fn rad_to_deg(rad: F64) -> F64 {
 }
 
 pub fn clamp(x: F64, low: F64, high: F64) -> Result[F64, String] {
-  if x.is_nan() || low.is_nan() || high.is_nan() { return Err("clamp requires non-NaN arguments") }
-  if low > high { return Err("clamp bounds out of order") }
+  if x.is_nan() || low.is_nan() || high.is_nan() {
+    return Err("clamp requires non-NaN arguments")
+  }
+  if low > high {
+    return Err("clamp bounds out of order")
+  }
   if x < low { Ok(low) } else if x > high { Ok(high) } else { Ok(x) }
 }
 
 pub fn lerp(a: F64, b: F64, t: F64) -> F64 {
   // Opposite signs can overflow the difference even for a finite midpoint.
-  if (a < 0.0) != (b < 0.0) { return (1.0 - t) * a + t * b }
+  if (a < 0.0) != (b < 0.0) {
+    return (1.0 - t) * a + t * b
+  }
   a + (b - a) * t
 }
 
@@ -32,19 +38,33 @@ pub fn approx_eq(a: F64, b: F64, tol: F64) -> Result[Bool, String] {
 }
 
 pub fn is_close(a: F64, b: F64, rel_tol: F64, abs_tol: F64) -> Result[Bool, String] {
-  if rel_tol < 0.0 || abs_tol < 0.0 { return Err("negative tolerance") }
-  if !rel_tol.is_finite() || !abs_tol.is_finite() { return Err("non-finite tolerance") }
-  if a == b { return Ok(true) }
-  if !a.is_finite() || !b.is_finite() { return Ok(false) }
+  if rel_tol < 0.0 || abs_tol < 0.0 {
+    return Err("negative tolerance")
+  }
+  if !rel_tol.is_finite() || !abs_tol.is_finite() {
+    return Err("non-finite tolerance")
+  }
+  if a == b {
+    return Ok(true)
+  }
+  if !a.is_finite() || !b.is_finite() {
+    return Ok(false)
+  }
   let scale = a.abs().max(b.abs())
   let delta = (a - b).abs()
-  if delta <= abs_tol { return Ok(true) }
-  if delta.is_finite() { return Ok(delta <= rel_tol * scale) }
+  if delta <= abs_tol {
+    return Ok(true)
+  }
+  if delta.is_finite() {
+    return Ok(delta <= rel_tol * scale)
+  }
   Ok((a / scale - b / scale).abs() <= rel_tol)
 }
 
 pub fn cbrt(x: F64) -> F64 {
-  if x == 0.0 || !x.is_finite() { return x }
+  if x == 0.0 || !x.is_finite() {
+    return x
+  }
   let sign = if x < 0.0 { -1.0 } else { 1.0 }
   let a = x.abs()
   let mut y = a.pow(1.0 / 3.0)
@@ -61,13 +81,19 @@ pub fn expm1(x: F64) -> Result[F64, String] {
   if x.abs() < 1e-5 {
     return Ok(x + 0.5 * x * x + (x * x * x) / 6.0 + (x * x * x * x) / 24.0)
   }
-  if x > 709.0 { return Err("expm1 overflow") }
+  if x > 709.0 {
+    return Err("expm1 overflow")
+  }
   Ok(x.exp() - 1.0)
 }
 
 pub fn ln_1p(x: F64) -> Result[F64, String] {
-  if !(x > -1.0) { return Err("ln_1p domain error") }
-  if !x.is_finite() { return Ok(x) }
+  if !(x > -1.0) {
+    return Err("ln_1p domain error")
+  }
+  if !x.is_finite() {
+    return Ok(x)
+  }
   if x.abs() < 1e-5 {
     let x2 = x * x
     return Ok(x - 0.5 * x2 + (x2 * x) / 3.0 - (x2 * x2) / 4.0)
@@ -92,8 +118,12 @@ pub fn asinh(x: F64) -> F64 {
 }
 
 pub fn acosh(x: F64) -> Result[F64, String] {
-  if !(x >= 1.0) { return Err("acosh domain error") }
-  if !x.is_finite() { return Ok(x) }
+  if !(x >= 1.0) {
+    return Err("acosh domain error")
+  }
+  if !x.is_finite() {
+    return Ok(x)
+  }
   if x > 1e8 {
     return Ok(x.ln() + ln2())
   }
@@ -101,7 +131,9 @@ pub fn acosh(x: F64) -> Result[F64, String] {
 }
 
 pub fn atanh(x: F64) -> Result[F64, String] {
-  if !(x > -1.0 && x < 1.0) { return Err("atanh domain error") }
+  if !(x > -1.0 && x < 1.0) {
+    return Err("atanh domain error")
+  }
   if x.abs() < 1e-4 {
     let x2 = x * x
     return Ok(x + (x * x2) / 3.0 + (x * x2 * x2) / 5.0)
@@ -111,20 +143,28 @@ pub fn atanh(x: F64) -> Result[F64, String] {
 
 pub fn sigmoid(x: F64) -> F64 {
   if x >= 0.0 {
-    if x > 500.0 { return 1.0 }
+    if x > 500.0 {
+      return 1.0
+    }
     1.0 / (1.0 + (-x).exp())
   } else {
-    if x < -500.0 { return 0.0 }
+    if x < -500.0 {
+      return 0.0
+    }
     let ex = x.exp()
     ex / (1.0 + ex)
   }
 }
 
 pub fn log_sum_exp(values: Array[F64]) -> Result[F64, String] {
-  if values.is_empty() { return Err("expected nonempty array") }
+  if values.is_empty() {
+    return Err("expected nonempty array")
+  }
   let mut m = values[0]
   for x in values {
-    if !x.is_finite() { return Err("non-finite log_sum_exp input") }
+    if !x.is_finite() {
+      return Err("non-finite log_sum_exp input")
+    }
     if x > m { m = x }
   }
   let mut total = 0.0
@@ -162,10 +202,18 @@ fn is_pole(x: F64) -> Bool { x <= 0.0 && x == x.floor() }
 // ln |Γ(x)|. Defined for every x except the poles 0, -1, -2, ...;
 // negative non-integers use the reflection formula.
 pub fn lgamma(x: F64) -> Result[F64, String] {
-  if x.is_nan() { return Err("lgamma of NaN") }
-  if is_pole(x) { return Err("lgamma pole at a non-positive integer") }
-  if !x.is_finite() { return Ok(x) }
-  if x == 1.0 || x == 2.0 { return Ok(0.0) }
+  if x.is_nan() {
+    return Err("lgamma of NaN")
+  }
+  if is_pole(x) {
+    return Err("lgamma pole at a non-positive integer")
+  }
+  if !x.is_finite() {
+    return Ok(x)
+  }
+  if x == 1.0 || x == 2.0 {
+    return Ok(0.0)
+  }
   if x < 0.5 {
     // Reflection formula: Gamma(x) * Gamma(1-x) = pi / sin(pi*x)
     let sin_px = sin_pi(x).abs()
@@ -183,8 +231,12 @@ pub fn lgamma(x: F64) -> Result[F64, String] {
 fn sin_pi(x: F64) -> F64 {
   let r = x - 2.0 * (x / 2.0).round()
   let a = r.abs()
-  if a == 0.0 || a == 1.0 { return 0.0 }
-  if a == 0.5 { return r * 2.0 }
+  if a == 0.0 || a == 1.0 {
+    return 0.0
+  }
+  if a == 0.5 {
+    return r * 2.0
+  }
   let s = if a > 0.5 { (pi() * (1.0 - a)).sin() } else { (pi() * a).sin() }
   if r < 0.0 { -s } else { s }
 }
@@ -197,9 +249,15 @@ fn sin_pi(x: F64) -> F64 {
 // |x| below about 5.6e-309) are Err("gamma overflow"). For negative x the
 // result reaches subnormal values and then a signed zero below about -177.
 pub fn gamma(x: F64) -> Result[F64, String] {
-  if x.is_nan() { return Err("gamma of NaN") }
-  if is_pole(x) { return Err("gamma pole at a non-positive integer") }
-  if x > 171.61447887182298 { return Err("gamma overflow") }
+  if x.is_nan() {
+    return Err("gamma of NaN")
+  }
+  if is_pole(x) {
+    return Err("gamma pole at a non-positive integer")
+  }
+  if x > 171.61447887182298 {
+    return Err("gamma overflow")
+  }
   if x == x.floor() {
     let mut acc = 1.0
     let mut k = 2.0
@@ -214,7 +272,9 @@ pub fn gamma(x: F64) -> Result[F64, String] {
     // Below about -177 every value underflows. Between there and -170.6,
     // Γ(1 - x) overflows although Γ(x) does not, so Γ(1 - x) is split as
     // Γ(w) · d with w ≤ 171 and the two divisions keep subnormal results.
-    if 1.0 - x > 200.0 { return Ok(0.0 * s) }
+    if 1.0 - x > 200.0 {
+      return Ok(0.0 * s)
+    }
     let mut w = 1.0 - x
     let mut d = 1.0
     while w > 171.0 {
@@ -222,7 +282,9 @@ pub fn gamma(x: F64) -> Result[F64, String] {
       d *= w
     }
     let y = pi() / (s * gamma(w)?) / d
-    if y.is_infinite() { return Err("gamma overflow") }
+    if y.is_infinite() {
+      return Err("gamma overflow")
+    }
     return Ok(y)
   }
   let z = x - 1.0
@@ -233,13 +295,17 @@ pub fn gamma(x: F64) -> Result[F64, String] {
 }
 
 pub fn lbeta(a: F64, b: F64) -> Result[F64, String] {
-  if a <= 0.0 || b <= 0.0 { return Err("lbeta requires positive arguments") }
+  if a <= 0.0 || b <= 0.0 {
+    return Err("lbeta requires positive arguments")
+  }
   Ok(lgamma(a)? + lgamma(b)? - lgamma(a + b)?)
 }
 
 pub fn beta(a: F64, b: F64) -> Result[F64, String] {
   let lb = lbeta(a, b)?
-  if lb > 709.0 { return Err("beta overflow") }
+  if lb > 709.0 {
+    return Err("beta overflow")
+  }
   Ok(lb.exp())
 }
 
@@ -259,7 +325,9 @@ fn erf_series(a: F64) -> F64 {
 
 // Laplace continued fraction for erfc(a) with a >= 2 (no 1 - erf cancellation).
 fn erfc_cf(a: F64) -> F64 {
-  if a > 27.3 { return 0.0 }
+  if a > 27.3 {
+    return 0.0
+  }
   let mut f = 0.0
   let mut k = 60
   while k >= 1 {
@@ -270,19 +338,29 @@ fn erfc_cf(a: F64) -> F64 {
 }
 
 pub fn erf(x: F64) -> F64 {
-  if x.is_nan() || x == 0.0 { return x }
+  if x.is_nan() || x == 0.0 {
+    return x
+  }
   let sign = if x < 0.0 { -1.0 } else { 1.0 }
   let a = x.abs()
-  if a >= 26.0 || !a.is_finite() { return sign }
+  if a >= 26.0 || !a.is_finite() {
+    return sign
+  }
   let y = if a < 2.0 { erf_series(a) } else { 1.0 - erfc_cf(a) }
   sign * y
 }
 
 pub fn erfc(x: F64) -> F64 {
-  if x.is_nan() { return x }
-  if x == 0.0 { return 1.0 }
+  if x.is_nan() {
+    return x
+  }
+  if x == 0.0 {
+    return 1.0
+  }
   let a = x.abs()
-  if !a.is_finite() { return if x > 0.0 { 0.0 } else { 2.0 } }
+  if !a.is_finite() {
+    return if x > 0.0 { 0.0 } else { 2.0 }
+  }
   let c = if a < 2.0 { 1.0 - erf_series(a) } else { erfc_cf(a) }
   if x < 0.0 { 2.0 - c } else { c }
 }
@@ -292,8 +370,12 @@ pub fn regularized_incomplete_gamma_p(a: F64, x: F64) -> Result[F64, String] {
   if !a.is_finite() || x.is_nan() || a <= 0.0 || x < 0.0 {
     return Err("incomplete gamma domain error")
   }
-  if x == 0.0 { return Ok(0.0) }
-  if !x.is_finite() { return Ok(1.0) }
+  if x == 0.0 {
+    return Ok(0.0)
+  }
+  if !x.is_finite() {
+    return Ok(1.0)
+  }
   let gln = lgamma(a)?
   if x < a + 1.0 {
     // Series representation
@@ -306,7 +388,9 @@ pub fn regularized_incomplete_gamma_p(a: F64, x: F64) -> Result[F64, String] {
       sum += term
       if term.abs() < sum.abs() * 1e-15 {
         let log_pref = a * x.ln() - x - gln
-        if log_pref < -745.0 { return Ok(0.0) }
+        if log_pref < -745.0 {
+          return Ok(0.0)
+        }
         return Ok((sum * log_pref.exp()).max(0.0).min(1.0))
       }
     }
@@ -379,8 +463,12 @@ pub fn regularized_incomplete_beta(a: F64, b: F64, x: F64) -> Result[F64, String
   if !a.is_finite() || !b.is_finite() || !x.is_finite() || a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 {
     return Err("incomplete beta domain error")
   }
-  if x == 0.0 { return Ok(0.0) }
-  if x == 1.0 { return Ok(1.0) }
+  if x == 0.0 {
+    return Ok(0.0)
+  }
+  if x == 1.0 {
+    return Ok(1.0)
+  }
   let log_bt = a * x.ln() + b * (1.0 - x).ln() - lbeta(a, b)?
   let bt = if log_bt < -745.0 { 0.0 } else { log_bt.exp() }
   if x < (a + 1.0) / (a + b + 2.0) {
@@ -406,7 +494,9 @@ pub fn gcd(a: Int, b: Int) -> Result[Int, String]
     invariant (x == 0 && y == 0) == (a == 0 && b == 0)
     invariant (x == Int.MIN ==> a == Int.MIN || b == Int.MIN) && (y == Int.MIN ==> b == Int.MIN)
   {
-    if y == -1 { return Ok(1) }
+    if y == -1 {
+      return Ok(1)
+    }
     let t = x % y
     x = y
     y = t
@@ -415,7 +505,9 @@ pub fn gcd(a: Int, b: Int) -> Result[Int, String]
 }
 
 pub fn lcm(a: Int, b: Int) -> Result[Int, String] {
-  if a == 0 || b == 0 { return Ok(0) }
+  if a == 0 || b == 0 {
+    return Ok(0)
+  }
   let g = gcd(a, b)?
   let abs_a = 0.checked_sub(if a > 0 { -a } else { a }).ok_or("lcm overflow")?
   let abs_b = 0.checked_sub(if b > 0 { -b } else { b }).ok_or("lcm overflow")?
@@ -423,8 +515,12 @@ pub fn lcm(a: Int, b: Int) -> Result[Int, String] {
 }
 
 pub fn factorial(n: Int) -> Result[Int, String] {
-  if n < 0 { return Err("factorial requires non-negative integer") }
-  if n > 20 { return Err("factorial overflow") }
+  if n < 0 {
+    return Err("factorial requires non-negative integer")
+  }
+  if n > 20 {
+    return Err("factorial overflow")
+  }
   let mut acc = 1
   for i in 2..=n {
     acc = acc.checked_mul(i).ok_or("factorial overflow")?
@@ -433,9 +529,13 @@ pub fn factorial(n: Int) -> Result[Int, String] {
 }
 
 pub fn binomial(n: Int, k: Int) -> Result[Int, String] {
-  if n < 0 || k < 0 { return Err("invalid binomial arguments") }
+  if n < 0 || k < 0 {
+    return Err("invalid binomial arguments")
+  }
   // Choosing more items than there are has no ways.
-  if k > n { return Ok(0) }
+  if k > n {
+    return Ok(0)
+  }
   let r = if k > n - k { n - k } else { k }
   let mut acc = 1
   for i in 1..=r {
@@ -452,12 +552,20 @@ pub fn binomial(n: Int, k: Int) -> Result[Int, String] {
 // strong probable-prime tests to the first twelve prime bases, which have no
 // common pseudoprime below 3.3e24 (ADR 0086).
 pub fn is_prime(n: Int) -> Bool {
-  if n < 2 { return false }
-  for p in small_primes() {
-    if n == p { return true }
-    if n % p == 0 { return false }
+  if n < 2 {
+    return false
   }
-  if n < 1681 { return true }
+  for p in small_primes() {
+    if n == p {
+      return true
+    }
+    if n % p == 0 {
+      return false
+    }
+  }
+  if n < 1681 {
+    return true
+  }
   miller_rabin(n)
 }
 
@@ -471,7 +579,9 @@ fn small_primes() -> Array[Int]
 // 0 <= a, b < m. Below 3037000500 the Int product cannot overflow; above it
 // the I128 product stays below 2^126 and the remainder fits an Int.
 fn mul_mod(a: Int, b: Int, m: Int) -> Int {
-  if m <= 3037000500 { return a * b % m }
+  if m <= 3037000500 {
+    return a * b % m
+  }
   (a.to_i128().unwrap() * b.to_i128().unwrap() % m.to_i128().unwrap()).to_int().unwrap()
 }
 
@@ -520,7 +630,9 @@ fn miller_rabin(n: Int) -> Bool {
           break
         }
       }
-      if witness { return false }
+      if witness {
+        return false
+      }
     }
   }
   true
@@ -530,10 +642,16 @@ fn miller_rabin(n: Int) -> Bool {
 // I128, so every Int input is exact. A negative exponent raises the modular
 // inverse and fails when base and modulus are not coprime.
 pub fn mod_pow(base: Int, exponent: Int, modulus: Int) -> Result[Int, String] {
-  if modulus <= 0 { return Err("modulus must be positive") }
-  if modulus == 1 { return Ok(0) }
+  if modulus <= 0 {
+    return Err("modulus must be positive")
+  }
+  if modulus == 1 {
+    return Ok(0)
+  }
   let b = reduce(base, modulus)
-  if exponent >= 0 { return Ok(pow_mod(b, exponent, modulus)) }
+  if exponent >= 0 {
+    return Ok(pow_mod(b, exponent, modulus))
+  }
   let inverse = mod_inverse(b, modulus)?
   // -(exponent + 1) cannot overflow, even for Int.MIN.
   Ok(mul_mod(pow_mod(inverse, -(exponent + 1), modulus), inverse, modulus))
@@ -542,8 +660,12 @@ pub fn mod_pow(base: Int, exponent: Int, modulus: Int) -> Result[Int, String] {
 // The x in 0..<modulus with a * x = 1 (mod modulus). Extended Euclid keeps
 // every coefficient within the modulus, so no step overflows.
 pub fn mod_inverse(a: Int, modulus: Int) -> Result[Int, String] {
-  if modulus <= 0 { return Err("modulus must be positive") }
-  if modulus == 1 { return Ok(0) }
+  if modulus <= 0 {
+    return Err("modulus must be positive")
+  }
+  if modulus == 1 {
+    return Ok(0)
+  }
   let mut r0 = modulus
   let mut r1 = reduce(a, modulus)
   let mut t0 = 0
@@ -557,7 +679,9 @@ pub fn mod_inverse(a: Int, modulus: Int) -> Result[Int, String] {
     t0 = t1
     t1 = t2
   }
-  if r0 != 1 { return Err("no modular inverse: value and modulus are not coprime") }
+  if r0 != 1 {
+    return Err("no modular inverse: value and modulus are not coprime")
+  }
   Ok(reduce(t0, modulus))
 }
 
@@ -607,7 +731,9 @@ fn rho(n: Int, c: Int) -> Int {
       k += 128
     }
     r *= 2
-    if g == 1 && r > 1048576 { return n }
+    if g == 1 && r > 1048576 {
+      return n
+    }
   }
   if g == n {
     // The batch overshot: replay it one difference at a time.
@@ -625,7 +751,9 @@ fn rho(n: Int, c: Int) -> Int {
 fn proper_divisor(n: Int) -> Result[Int, String] {
   for c in 1..=32 {
     let d = rho(n, c)
-    if d != 1 && d != n { return Ok(d) }
+    if d != 1 && d != n {
+      return Ok(d)
+    }
   }
   Err("factorize: no divisor found within the step budget")
 }
@@ -635,7 +763,9 @@ fn proper_divisor(n: Int) -> Result[Int, String] {
 // Miller-Rabin and Pollard-Brent rho split the rest, so every Int, including
 // 63-bit primes and semiprimes, finishes in bounded time.
 pub fn factorize(n: Int) -> Result[Array[Int], String] {
-  if n < 1 { return Err("factorize requires a positive integer") }
+  if n < 1 {
+    return Err("factorize requires a positive integer")
+  }
   let mut factors: Array[Int] = []
   let mut m = n
   let mut d = 2
@@ -646,8 +776,12 @@ pub fn factorize(n: Int) -> Result[Array[Int], String] {
     }
     d += if d == 2 { 1 } else { 2 }
   }
-  if m == 1 { return Ok(factors) }
-  if d * d > m { return Ok(factors.push(m)) }
+  if m == 1 {
+    return Ok(factors)
+  }
+  if d * d > m {
+    return Ok(factors.push(m))
+  }
   let mut work = [m]
   let mut i = 0
   while i < work.len() {
@@ -666,8 +800,12 @@ pub fn factorize(n: Int) -> Result[Array[Int], String] {
 // The primes p <= n in ascending order, by an odd-only sieve of Eratosthenes.
 // n is capped at 10_000_000 to bound memory; n < 2 gives [].
 pub fn primes_up_to(n: Int) -> Result[Array[Int], String] {
-  if n > 10000000 { return Err("primes_up_to supports n <= 10000000") }
-  if n < 2 { return Ok([]) }
+  if n > 10000000 {
+    return Err("primes_up_to supports n <= 10000000")
+  }
+  if n < 2 {
+    return Ok([])
+  }
   // composite[i] describes the odd number 2 * i + 3.
   let size = (n - 1) / 2
   let mut composite: Array[Bool] = []
@@ -692,10 +830,18 @@ pub fn primes_up_to(n: Int) -> Result[Array[Int], String] {
 }
 
 pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String] {
-  if !start.is_finite() || !stop.is_finite() { return Err("non-finite linspace endpoint") }
-  if count < 0 || count > 65536 { return Err("invalid linspace count") }
-  if count == 0 { return Ok([]) }
-  if count == 1 { return Ok([start]) }
+  if !start.is_finite() || !stop.is_finite() {
+    return Err("non-finite linspace endpoint")
+  }
+  if count < 0 || count > 65536 {
+    return Err("invalid linspace count")
+  }
+  if count == 0 {
+    return Ok([])
+  }
+  if count == 1 {
+    return Ok([start])
+  }
   let denom = (count - 1).to_f64()
   let opposite = (start < 0.0) != (stop < 0.0)
   let span = if opposite { 0.0 } else { stop - start }
@@ -714,10 +860,18 @@ pub fn logspace(start_exp: F64, stop_exp: F64, count: Int) -> Result[Array[F64],
   if start_exp < -300.0 || start_exp > 300.0 || stop_exp < -300.0 || stop_exp > 300.0 {
     return Err("logspace exponent out of range")
   }
-  if !start_exp.is_finite() || !stop_exp.is_finite() { return Err("non-finite linspace endpoint") }
-  if count < 0 || count > 65536 { return Err("invalid linspace count") }
-  if count == 0 { return Ok([]) }
-  if count == 1 { return Ok([(10.0).pow(start_exp)]) }
+  if !start_exp.is_finite() || !stop_exp.is_finite() {
+    return Err("non-finite linspace endpoint")
+  }
+  if count < 0 || count > 65536 {
+    return Err("invalid linspace count")
+  }
+  if count == 0 {
+    return Ok([])
+  }
+  if count == 1 {
+    return Ok([(10.0).pow(start_exp)])
+  }
   let denom = (count - 1).to_f64()
   let opposite = (start_exp < 0.0) != (stop_exp < 0.0)
   let span = if opposite { 0.0 } else { stop_exp - start_exp }

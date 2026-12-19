@@ -34,12 +34,12 @@ pub fn R() -> Quantity[F64, Joule / (Mole * Kelvin)] {
 }
 
 // CODATA 2022 standard physical constants.
-pub fn g_0() -> Quantity[F64, Meter / Second^2] {
-  Quantity[F64, Meter / Second^2](9.80665)
+pub fn g_0() -> Quantity[F64, Meter / Second ^ 2] {
+  Quantity[F64, Meter / Second ^ 2](9.80665)
 }
 
-pub fn G() -> Quantity[F64, CubicMeter / (Kilogram * Second^2)] {
-  Quantity[F64, CubicMeter / (Kilogram * Second^2)](6.67430e-11)
+pub fn G() -> Quantity[F64, CubicMeter / (Kilogram * Second ^ 2)] {
+  Quantity[F64, CubicMeter / (Kilogram * Second ^ 2)](6.67430e-11)
 }
 
 pub fn m_e() -> Quantity[F64, Kilogram] {
@@ -58,8 +58,8 @@ pub fn mu_0() -> Quantity[F64, Henry / Meter] {
   Quantity[F64, Henry / Meter](1.25663706127e-6)
 }
 
-pub fn sigma_SB() -> Quantity[F64, Watt / (SquareMeter * Kelvin^4)] {
-  Quantity[F64, Watt / (SquareMeter * Kelvin^4)](5.670374419e-8)
+pub fn sigma_SB() -> Quantity[F64, Watt / (SquareMeter * Kelvin ^ 4)] {
+  Quantity[F64, Watt / (SquareMeter * Kelvin ^ 4)](5.670374419e-8)
 }
 
 pub fn atm() -> Quantity[F64, Pascal] {

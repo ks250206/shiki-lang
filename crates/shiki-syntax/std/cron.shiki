@@ -24,17 +24,23 @@ fn empty_flags(len: Int) -> Array[Bool] {
 }
 
 fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -> Result[Array[Bool], String] {
-  if field.is_empty() { return Err("empty cron field") }
+  if field.is_empty() {
+    return Err("empty cron field")
+  }
   let mut flags = empty_flags(size)
   let mut any = false
   for item in field.split(",") {
-    if item.is_empty() { return Err("empty cron list item") }
+    if item.is_empty() {
+      return Err("empty cron list item")
+    }
     let (range_part, step) = match item.find("/") {
       Some(idx) => {
         let base = item.substring(0, idx).unwrap_or("")
         let step_str = item.substring(idx + 1, item.len()).unwrap_or("")
         let s = step_str.to_int().ok_or("invalid cron step")?
-        if s <= 0 { return Err("cron step must be positive") }
+        if s <= 0 {
+          return Err("cron step must be positive")
+        }
         (base, s)
       }
       None => (item, 1),
@@ -47,7 +53,9 @@ fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -
         Some(dash) => {
           let a = range_part.substring(0, dash).unwrap_or("").to_int().ok_or("invalid cron range start")?
           let b = range_part.substring(dash + 1, range_part.len()).unwrap_or("").to_int().ok_or("invalid cron range end")?
-          if a > b { return Err("cron range start exceeds end") }
+          if a > b {
+            return Err("cron range start exceeds end")
+          }
           (a, b)
         }
         None => {
@@ -60,7 +68,9 @@ fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -
       }
     }
     let max_allowed = if is_dow { 7 } else { max_v }
-    if lo < min_v || lo > max_allowed || hi > max_allowed { return Err("cron value out of range") }
+    if lo < min_v || lo > max_allowed || hi > max_allowed {
+      return Err("cron value out of range")
+    }
     let mut v = lo
     while v <= hi {
       let idx = if is_dow && v == 7 { 0 } else { v }
@@ -70,24 +80,38 @@ fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -
       v += step
     }
   }
-  if !any { return Err("cron field matches no values") }
+  if !any {
+    return Err("cron field matches no values")
+  }
   Ok(flags)
 }
 
 fn expand_alias(raw: String) -> String {
   let s = raw.trim()
-  if s == "@hourly" { return "0 * * * *" }
-  if s == "@daily" || s == "@midnight" { return "0 0 * * *" }
-  if s == "@weekly" { return "0 0 * * 0" }
-  if s == "@monthly" { return "0 0 1 * *" }
-  if s == "@yearly" || s == "@annually" { return "0 0 1 1 *" }
+  if s == "@hourly" {
+    return "0 * * * *"
+  }
+  if s == "@daily" || s == "@midnight" {
+    return "0 0 * * *"
+  }
+  if s == "@weekly" {
+    return "0 0 * * 0"
+  }
+  if s == "@monthly" {
+    return "0 0 1 * *"
+  }
+  if s == "@yearly" || s == "@annually" {
+    return "0 0 1 1 *"
+  }
   s
 }
 
 pub fn parse(expr: String) -> Result[CronExpr, String] {
   let normalized = expand_alias(expr)
   let fields = normalized.split_whitespace()
-  if fields.len() != 5 { return Err("expected 5-field cron expression") }
+  if fields.len() != 5 {
+    return Err("expected 5-field cron expression")
+  }
   let minutes = parse_field(fields[0], 0, 59, 60, false)?
   let hours = parse_field(fields[1], 0, 23, 24, false)?
   let days = parse_field(fields[2], 1, 31, 32, false)?
@@ -114,7 +138,9 @@ impl CronExpr {
 
   // Find the earliest matching minute strictly after `ts` within `max_days` (up to 366 days).
   pub fn next_after(self: Self, ts: time.Timestamp, zone: String, max_days: Int) -> Result[Option[time.Timestamp], String] {
-    if max_days < 1 || max_days > 366 { return Err("max_days must be in 1..=366") }
+    if max_days < 1 || max_days > 366 {
+      return Err("max_days must be in 1..=366")
+    }
     // Align to the start of the next UTC minute using floor division so
     // pre-epoch timestamps (negative millis) do not skip 1970-01-01T00:00:00Z.
     let mut floor_min = ts.millis / 60000

@@ -21,12 +21,12 @@ pub struct Bridge {
 }
 
 pub async fn read(bridge: Bridge, source: String) -> Result[data.DataFrame, String] effects { Async, Process } {
-  let text = (await process.checked(bridge.python, ["-I", bridge.script, "read", source]))?
+  let text = await process.checked(bridge.python, ["-I", bridge.script, "read", source])?
   data.from_json(text)
 }
 
 pub async fn write(bridge: Bridge, table: data.DataFrame, staging: String, target: String) -> Result[Unit, String] effects { Async, Process, FileSystem } {
-  (await Fs.write_text(staging, data.to_json(table)?))?
-  let status = (await process.checked(bridge.python, ["-I", bridge.script, "write", staging, target]))?
+  await Fs.write_text(staging, data.to_json(table)?)?
+  let status = await process.checked(bridge.python, ["-I", bridge.script, "write", staging, target])?
   Ok(())
 }

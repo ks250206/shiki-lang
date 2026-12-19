@@ -256,7 +256,9 @@ pub fn with_header(response: Response, name: String, value: String) -> Response 
 }
 
 fn ascii_lower(text: String) -> String {
-  if text.is_ascii() && text.byte_len() <= 524288 { return text.to_lower() }
+  if text.is_ascii() && text.byte_len() <= 524288 {
+    return text.to_lower()
+  }
   let mut raw = bytes.utf8(text).unwrap_or([])
   let mut changed = false
   for i in 0..<raw.len() {
@@ -265,7 +267,9 @@ fn ascii_lower(text: String) -> String {
       changed = true
     }
   }
-  if !changed { return text }
+  if !changed {
+    return text
+  }
   bytes.from_utf8(raw).unwrap_or(text)
 }
 
@@ -307,7 +311,9 @@ pub fn wrap(next: fn(Request) -> Response, layer: fn(Request, fn(Request) -> Res
 }
 
 pub fn query(req: Request) -> Result[Array[(String, String)], String] {
-  if req.path.byte_len() > 8192 || req.path.contains("#") { return Err("invalid request target") }
+  if req.path.byte_len() > 8192 || req.path.contains("#") {
+    return Err("invalid request target")
+  }
   match req.path.split_once("?") {
     None => Ok([]),
     Some(parts) => WebFormat.query(parts.1),
@@ -318,7 +324,9 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
   if !pattern.starts_with("/") || pattern.byte_len() > 8192 || pattern.contains("?") || pattern.contains("#") {
     return Err("invalid route pattern")
   }
-  if !req.path.starts_with("/") || req.path.byte_len() > 8192 || req.path.contains("#") { return Err("invalid request target") }
+  if !req.path.starts_with("/") || req.path.byte_len() > 8192 || req.path.contains("#") {
+    return Err("invalid request target")
+  }
   let keys = pattern.split("/")
   let req_path = match req.path.split_once("?") {
     Some(p) => p.0,
@@ -331,19 +339,29 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
     let key = keys[i]
     let raw_val = values.get(i).unwrap_or("")
     if key.contains("{") || key.contains("}") {
-      if !key.starts_with("{") || !key.ends_with("}") || key.byte_len() < 3 { return Err("invalid path parameter") }
+      if !key.starts_with("{") || !key.ends_with("}") || key.byte_len() < 3 {
+        return Err("invalid path parameter")
+      }
       let name = key.substring(1, key.len() - 1).unwrap_or("")
-      if name.contains("{") || name.contains("}") || name.trim() != name { return Err("invalid path parameter") }
-      if param_names.len() >= 256 { return Err("too many path parameters") }
+      if name.contains("{") || name.contains("}") || name.trim() != name {
+        return Err("invalid path parameter")
+      }
+      if param_names.len() >= 256 {
+        return Err("too many path parameters")
+      }
       for existing in param_names {
-        if existing == name { return Err("duplicate path parameter") }
+        if existing == name {
+          return Err("duplicate path parameter")
+        }
       }
       param_names = param_names.push(name)
     } else if !raw_val.contains("%") && key != raw_val {
       matched = false
     }
   }
-  if !matched { return Ok(None) }
+  if !matched {
+    return Ok(None)
+  }
   let mut fields: Array[(String, String)] = []
   for i in 0..<keys.len() {
     let key = keys[i]
@@ -357,7 +375,9 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
       matched = false
     }
   }
-  if !matched { return Ok(None) }
+  if !matched {
+    return Ok(None)
+  }
   Ok(Some(fields))
 }
 
@@ -407,7 +427,7 @@ pub async fn route_params_async(req: Request, method: String, pattern: String, h
 pub async fn wrap_async(req: Request, before: async fn(Request) -> Result[Request, Response] effects { Async | e }, handle: async fn(Request) -> Result[Response, String] effects { Async | e }, after: async fn(Request, Response) -> Response effects { Async | e }) -> Result[Response, String] effects { Async | e } {
   match await before(req) {
     Ok(next) => {
-      let res = (await handle(next))?
+      let res = await handle(next)?
       Ok(await after(next, res))
     }
     Err(early) => Ok(await after(req, early)),
@@ -444,7 +464,7 @@ pub fn matches(req: Request, method: String, path: String) -> Bool {
 
 pub async fn try_route_async(req: Request, method: String, path: String, handle: async fn(Request) -> Result[Response, String] effects { Async | e }) -> Result[Option[Response], String] effects { Async | e } {
   if matches(req, method, path) {
-    Ok(Some((await handle(req))?))
+    Ok(Some(await handle(req)?))
   } else {
     Ok(None)
   }
@@ -455,16 +475,16 @@ pub async fn try_route_params_async(req: Request, method: String, pattern: Strin
     return Ok(None)
   }
   match path_params(pattern, req) {
-    Ok(Some(fields)) => Ok(Some((await handle(req, fields))?)),
+    Ok(Some(fields)) => Ok(Some(await handle(req, fields)?)),
     Ok(None) => Ok(None),
     Err(_) => Ok(Some(empty(400))),
   }
 }
 
 pub async fn try_wrap_async(req: Request, before: async fn(Request) -> Result[Middleware, String] effects { Async | e }, handle: async fn(Request) -> Result[Response, String] effects { Async | e }, after: async fn(Request, Response) -> Result[Response, String] effects { Async | e }) -> Result[Response, String] effects { Async | e } {
-  match (await before(req))? {
+  match await before(req)? {
     Continue(next) => {
-      let res = (await handle(next))?
+      let res = await handle(next)?
       await after(next, res)
     }
     Respond(early) => await after(req, early),
@@ -485,19 +505,25 @@ pub fn html(status: Int, value: String) -> Result[Response, String] {
 }
 
 pub fn redirect(status: Int, location: String) -> Result[Response, String] {
-  if ![301, 302, 303, 307, 308].contains(status) { return Err("invalid redirect status") }
+  if ![301, 302, 303, 307, 308].contains(status) {
+    return Err("invalid redirect status")
+  }
   if !location.starts_with("/") || location.starts_with("//") || location.contains("\\") || location.byte_len() > 8192 {
     return Err("expected local redirect")
   }
   for c in bytes.utf8(location)? {
-    if c <= 32 || c >= 127 { return Err("invalid redirect target") }
+    if c <= 32 || c >= 127 {
+      return Err("invalid redirect target")
+    }
   }
   Ok(with_header(empty(status), "location", location))
 }
 
 fn content_type(req: Request) -> Result[String, String] {
   let headers = header_values(req.headers, "content-type")
-  if headers.len() != 1 { return Err("expected one Content-Type") }
+  if headers.len() != 1 {
+    return Err("expected one Content-Type")
+  }
   Ok(headers[0])
 }
 
@@ -532,7 +558,9 @@ pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
   let mut size = 0
   for field in header_values(req.headers, "cookie") {
     size += field.byte_len()
-    if size > 8192 { return Err("cookie headers too large") }
+    if size > 8192 {
+      return Err("cookie headers too large")
+    }
     let parts = field.split(";")
     for i in 0..<parts.len() {
       let trimmed = parts[i].trim()
@@ -543,7 +571,9 @@ pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
       match trimmed.split_once("=") {
         None => return Err("invalid cookie header"),
         Some(pair) => {
-          if out.len() >= 128 { return Err("invalid cookie header") }
+          if out.len() >= 128 {
+            return Err("invalid cookie header")
+          }
           let _ = WebFormat.cookie(pair.0, pair.1)?
           out = out.push(pair)
         }
@@ -554,7 +584,9 @@ pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
 }
 
 pub fn set_cookie(response: Response, name: String, value: String, max_age: Int) -> Result[Response, String] {
-  if max_age < 0 { return Err("invalid cookie lifetime") }
+  if max_age < 0 {
+    return Err("invalid cookie lifetime")
+  }
   let pair = WebFormat.cookie(name, value)?
   Ok(with_header(response, "set-cookie", pair + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=" + max_age.to_string()))
 }
@@ -587,7 +619,9 @@ pub fn set_cookie_with(response: Response, name: String, value: String, opts: Co
   if opts.http_only { header = header + "; HttpOnly" }
   match opts.max_age {
     Some(age) => {
-      if age < 0 { return Err("invalid cookie lifetime") }
+      if age < 0 {
+        return Err("invalid cookie lifetime")
+      }
       header = header + "; Max-Age=" + age.to_string()
     }
     None => (),

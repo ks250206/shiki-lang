@@ -103,14 +103,18 @@ fn prefix_table() -> Array[(Array[String], F64)] {
 
 fn named(name: String) -> Option[(F64, F64, Array[Int])] {
   for row in unit_table() {
-    if row.0.contains(name) { return Some((row.1, row.2, row.3)) }
+    if row.0.contains(name) {
+      return Some((row.1, row.2, row.3))
+    }
   }
   None
 }
 
 fn prefix(p: String) -> Option[F64] {
   for row in prefix_table() {
-    if row.0.contains(p) { return Some(row.1) }
+    if row.0.contains(p) {
+      return Some(row.1)
+    }
   }
   None
 }
@@ -128,7 +132,9 @@ fn lookup(name: String) -> Result[(F64, F64, Array[Int]), String] {
       let rest = name.substring(k, n).unwrap_or("")
       match (prefix(head), named(rest)) {
         (Some(p), Some(u)) => {
-          if u.1 != 0.0 { return Err("prefixed offset unit: " + name) }
+          if u.1 != 0.0 {
+            return Err("prefixed offset unit: " + name)
+          }
           return Ok((p * u.0, 0.0, u.2))
         }
         _ => (),
@@ -152,7 +158,9 @@ fn split_power(token: String) -> Result[(String, Int), String] {
   let cs = t.chars().collect()
   let mut i = cs.len()
   while i > 0 && digit_or_sign(cs[i - 1]) { i -= 1 }
-  if i == cs.len() || i == 0 { return Ok((t, 1)) }
+  if i == cs.len() || i == 0 {
+    return Ok((t, 1))
+  }
   let name = t.substring(0, i).unwrap_or(t)
   let power = t.substring(i, cs.len()).unwrap_or("1")
   Ok((name, exponent(power, token)?))
@@ -160,7 +168,9 @@ fn split_power(token: String) -> Result[(String, Int), String] {
 
 fn exponent(power: String, token: String) -> Result[Int, String] {
   let p = power.to_int().ok_or("invalid unit exponent: " + token)?
-  if p < -16 || p > 16 { return Err("unit exponent outside -16..16: " + token) }
+  if p < -16 || p > 16 {
+    return Err("unit exponent outside -16..16: " + token)
+  }
   Ok(p)
 }
 
@@ -170,7 +180,9 @@ fn exponent(power: String, token: String) -> Result[Int, String] {
 // valid alone. "<unit> since <time>" keeps the reference time in `epoch`.
 pub fn parse(text: String) -> Result[UnitInfo, String] {
   let trimmed = text.trim()
-  if trimmed.byte_len() > 256 { return Err("unit string exceeds 256 bytes") }
+  if trimmed.byte_len() > 256 {
+    return Err("unit string exceeds 256 bytes")
+  }
   let (unit_text, epoch) = match trimmed.split_once(" since ") {
     Some((u, e)) => (u.trim(), Some(e.trim())),
     None => (trimmed, None),
@@ -188,7 +200,9 @@ pub fn parse(text: String) -> Result[UnitInfo, String] {
   let mut divide = false
   let mut factors = 0
   for raw in spaced.split_whitespace() {
-    if raw == "/" { divide = true; continue }
+    if raw == "/" { divide = true;
+      continue
+    }
     if raw == "*" { continue }
     let pieces = match raw.to_f64() {
       Some(_) => [raw],
@@ -206,7 +220,9 @@ pub fn parse(text: String) -> Result[UnitInfo, String] {
       }
       let sign = if divide { -1 } else { 1 }
       if shift != 0.0 {
-        if factors > 0 || power != 1 || divide { return Err("offset unit must stand alone: " + text) }
+        if factors > 0 || power != 1 || divide {
+          return Err("offset unit must stand alone: " + text)
+        }
         offset = shift
       }
       scale *= factor.powi(power * sign)
@@ -215,9 +231,15 @@ pub fn parse(text: String) -> Result[UnitInfo, String] {
       factors += 1
     }
   }
-  if divide { return Err("trailing '/' in unit: " + text) }
-  if offset != 0.0 && factors != 1 { return Err("offset unit must stand alone: " + text) }
-  if !scale.is_finite() || scale <= 0.0 { return Err("invalid unit scale: " + text) }
+  if divide {
+    return Err("trailing '/' in unit: " + text)
+  }
+  if offset != 0.0 && factors != 1 {
+    return Err("offset unit must stand alone: " + text)
+  }
+  if !scale.is_finite() || scale <= 0.0 {
+    return Err("invalid unit scale: " + text)
+  }
   Ok(UnitInfo { text: trimmed, scale: scale, offset: offset, dims: dims, epoch: epoch })
 }
 
@@ -233,13 +255,19 @@ impl UnitInfo {
 pub fn convert(values: Array[F64], from: String, to: String) -> Result[Array[F64], String] {
   let a = parse(from)?
   let b = parse(to)?
-  if a.dims != b.dims { return Err("incompatible units: " + from + " and " + to) }
-  if a.epoch != b.epoch { return Err("units have different reference times: " + from + " and " + to) }
+  if a.dims != b.dims {
+    return Err("incompatible units: " + from + " and " + to)
+  }
+  if a.epoch != b.epoch {
+    return Err("units have different reference times: " + from + " and " + to)
+  }
   Ok(values.iter().map(fn(x: F64) { b.from_si(a.to_si(x)) }).collect())
 }
 
 fn require(u: UnitInfo, dims: Array[Int], what: String) -> Result[Unit, String] {
-  if u.dims != dims { return Err("expected " + what + " units, got " + u.text) }
+  if u.dims != dims {
+    return Err("expected " + what + " units, got " + u.text)
+  }
   Ok(())
 }
 

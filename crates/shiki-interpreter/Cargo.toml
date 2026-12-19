@@ -7,9 +7,10 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+shiki-rt.workspace = true
+shiki-syntax = { workspace = true, features = ["span-serde"] }
 wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
 wasm-encoder = { version = "0.245.1", default-features = false, features = ["std"] }
-shiki-syntax.workspace = true
 stacker.workspace = true
 regex = "1"
 encoding_rs = "0.8"
@@ -153,6 +154,7 @@ name = "native_abi"
 path = "tests/native_abi.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
 object = { version = "0.40", default-features = false, features = ["read"] }
 
 [[test]]
@@ -164,6 +166,7 @@ name = "native_jit"
 path = "tests/native_jit.rs"
 
 [build-dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
 cc = "1"
 
 [[test]]

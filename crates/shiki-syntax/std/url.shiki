@@ -26,28 +26,38 @@ pub fn parse_query(query: String) -> Result[Array[(String, String)], String] {
 }
 
 pub fn build_query(fields: Array[(String, String)]) -> Result[String, String] {
-  if fields.len() > 256 { return Err("too many query parameters") }
+  if fields.len() > 256 {
+    return Err("too many query parameters")
+  }
   let mut parts: Deque[String] = Deque.new()
   let mut size = 0
   for field in fields {
     let part = encode(field.0)? + "=" + encode(field.1)?
     size += part.byte_len()
-    if size + parts.len() > 8192 { return Err("query too large") }
+    if size + parts.len() > 8192 {
+      return Err("query too large")
+    }
     parts = parts.push_back(part)
   }
   Ok(parts.iter().collect().join("&"))
 }
 
 fn valid_scheme(s: String) -> Bool {
-  if s.is_empty() || s.len() > 32 { return false }
+  if s.is_empty() || s.len() > 32 {
+    return false
+  }
   let mut first = true
   for c in s.chars() {
     if first {
       first = false
-      if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false }
+      if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        return false
+      }
     } else {
       let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
-      if !ok { return false }
+      if !ok {
+        return false
+      }
     }
   }
   true
@@ -56,7 +66,9 @@ fn valid_scheme(s: String) -> Bool {
 fn has_control_char(s: String) -> Bool {
   for c in s.chars() {
     let code = c.to_int()
-    if code < 32 || code == 127 { return true }
+    if code < 32 || code == 127 {
+      return true
+    }
   }
   false
 }
@@ -64,19 +76,29 @@ fn has_control_char(s: String) -> Bool {
 fn has_control_or_space(s: String) -> Bool {
   for c in s.chars() {
     let code = c.to_int()
-    if code <= 32 || code == 127 { return true }
+    if code <= 32 || code == 127 {
+      return true
+    }
   }
   false
 }
 
 fn valid_ipv4_tail(s: String) -> Bool {
   let parts = s.split(".")
-  if parts.len() != 4 { return false }
+  if parts.len() != 4 {
+    return false
+  }
   for part in parts {
-    if part.is_empty() || part.len() > 3 { return false }
-    if part.len() > 1 && part.starts_with("0") { return false }
+    if part.is_empty() || part.len() > 3 {
+      return false
+    }
+    if part.len() > 1 && part.starts_with("0") {
+      return false
+    }
     for c in part.chars() {
-      if !(c >= '0' && c <= '9') { return false }
+      if !(c >= '0' && c <= '9') {
+        return false
+      }
     }
     match part.to_int() {
       Some(n) if n >= 0 && n <= 255 => (),
@@ -87,25 +109,35 @@ fn valid_ipv4_tail(s: String) -> Bool {
 }
 
 fn valid_ipv6_group(g: String) -> Bool {
-  if g.is_empty() || g.len() > 4 { return false }
+  if g.is_empty() || g.len() > 4 {
+    return false
+  }
   for c in g.chars() {
     let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-    if !hex { return false }
+    if !hex {
+      return false
+    }
   }
   true
 }
 
 fn count_ipv6_groups(part: String, allow_ipv4: Bool) -> Option[Int] {
-  if part.is_empty() { return Some(0) }
+  if part.is_empty() {
+    return Some(0)
+  }
   let groups = part.split(":")
   let mut count = 0
   for i in 0..<groups.len() {
     let g = groups[i]
     if allow_ipv4 && i == groups.len() - 1 && g.contains(".") {
-      if !valid_ipv4_tail(g) { return None }
+      if !valid_ipv4_tail(g) {
+        return None
+      }
       count += 2
     } else {
-      if !valid_ipv6_group(g) { return None }
+      if !valid_ipv6_group(g) {
+        return None
+      }
       count += 1
     }
   }
@@ -113,10 +145,14 @@ fn count_ipv6_groups(part: String, allow_ipv4: Bool) -> Option[Int] {
 }
 
 fn valid_ipv6(addr: String) -> Bool {
-  if addr.is_empty() || addr.len() > 45 { return false }
+  if addr.is_empty() || addr.len() > 45 {
+    return false
+  }
   match addr.split_once("::") {
     Some((left, right)) => {
-      if right.contains("::") { return false }
+      if right.contains("::") {
+        return false
+      }
       let lc = match count_ipv6_groups(left, false) { Some(n) => n, None => return false }
       let rc = match count_ipv6_groups(right, true) { Some(n) => n, None => return false }
       lc + rc < 8
@@ -129,12 +165,18 @@ fn valid_ipv6(addr: String) -> Bool {
 }
 
 fn parse_port_str(port_str: String) -> Result[Option[Int], String] {
-  if port_str.is_empty() { return Ok(None) }
+  if port_str.is_empty() {
+    return Ok(None)
+  }
   for c in port_str.chars() {
-    if !(c >= '0' && c <= '9') { return Err("invalid port") }
+    if !(c >= '0' && c <= '9') {
+      return Err("invalid port")
+    }
   }
   let p = port_str.to_int().ok_or("invalid port")?
-  if p < 1 || p > 65535 { return Err("port out of range") }
+  if p < 1 || p > 65535 {
+    return Err("port out of range")
+  }
   Ok(Some(p))
 }
 
@@ -151,13 +193,17 @@ fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
       None => return Err("unterminated IPv6 host"),
       Some(parts) => {
         let inner = parts.0.substring(1, parts.0.len()).unwrap_or("")
-        if !valid_ipv6(inner) { return Err("invalid IPv6 host") }
+        if !valid_ipv6(inner) {
+          return Err("invalid IPv6 host")
+        }
         let host = "[" + inner.to_lower() + "]"
         let tail = parts.1
         if tail.is_empty() {
           return Ok((host, None))
         }
-        if !tail.starts_with(":") { return Err("invalid IPv6 port") }
+        if !tail.starts_with(":") {
+          return Err("invalid IPv6 port")
+        }
         let p = parse_port_str(tail.substring(1, tail.len()).unwrap_or(""))?
         return Ok((host, p))
       }
@@ -171,7 +217,9 @@ fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
     Some(parts) => {
       let host = parts.0.to_lower()
       let port_str = parts.1
-      if host.is_empty() || port_str.contains(":") { return Err("invalid URL authority") }
+      if host.is_empty() || port_str.contains(":") {
+        return Err("invalid URL authority")
+      }
       let p = parse_port_str(port_str)?
       Ok((host, p))
     }
@@ -191,7 +239,9 @@ fn scheme_of(raw: String) -> Option[String] {
 // RFC 3986 section 5.2.4: "." and ".." segments are removed; empty
 // segments and a final slash are kept.
 fn remove_dot_segments(path: String) -> String {
-  if !path.contains(".") { return path }
+  if !path.contains(".") {
+    return path
+  }
   resolve_path("/", path)
 }
 
@@ -221,8 +271,12 @@ fn parse_opaque(scheme: String, rest: String) -> Result[Url, String] {
 }
 
 pub fn parse(raw: String) -> Result[Url, String] {
-  if raw.byte_len() > 8192 { return Err("URL too large") }
-  if has_control_char(raw) { return Err("URL contains control character") }
+  if raw.byte_len() > 8192 {
+    return Err("URL too large")
+  }
+  if has_control_char(raw) {
+    return Err("URL contains control character")
+  }
   let scheme = scheme_of(raw).ok_or("expected scheme: in URL")?
   let after_colon = raw.substring(scheme.len() + 1, raw.len()).unwrap_or("")
   let after_scheme = match after_colon.strip_prefix("//") {
@@ -252,7 +306,9 @@ pub fn parse(raw: String) -> Result[Url, String] {
   }
   let (userinfo, hostport) = match authority.split_once("@") {
     Some(parts) => {
-      if has_control_or_space(parts.0) || parts.1.contains("@") { return Err("invalid URL userinfo") }
+      if has_control_or_space(parts.0) || parts.1.contains("@") {
+        return Err("invalid URL userinfo")
+      }
       (Some(parts.0), parts.1)
     }
     None => (None, authority),
@@ -279,9 +335,15 @@ fn is_opaque(u: Url) -> Bool {
 }
 
 fn default_port(scheme: String) -> Option[Int] {
-  if scheme == "http" || scheme == "ws" { return Some(80) }
-  if scheme == "https" || scheme == "wss" { return Some(443) }
-  if scheme == "ftp" { return Some(21) }
+  if scheme == "http" || scheme == "ws" {
+    return Some(80)
+  }
+  if scheme == "https" || scheme == "wss" {
+    return Some(443)
+  }
+  if scheme == "ftp" {
+    return Some(21)
+  }
   None
 }
 
@@ -289,7 +351,9 @@ fn default_port(scheme: String) -> Option[Int] {
 // URLs such as mailto:... and file URLs have no tuple origin and give
 // "null", as WHATWG serialises them. Default ports are omitted (#333).
 pub fn origin(u: Url) -> String {
-  if is_opaque(u) || u.scheme == "file" { return "null" }
+  if is_opaque(u) || u.scheme == "file" {
+    return "null"
+  }
   let port_part = match u.port {
     Some(p) if default_port(u.scheme) != Some(p) => ":" + p.to_string(),
     _ => "",
@@ -306,7 +370,9 @@ pub fn format(u: Url) -> String {
     Some(v) => "#" + v,
     None => "",
   }
-  if is_opaque(u) { return u.scheme + ":" + u.path + q + f }
+  if is_opaque(u) {
+    return u.scheme + ":" + u.path + q + f
+  }
   let p = if u.path.is_empty() { "/" } else if u.path.starts_with("/") { u.path } else { "/" + u.path }
   let user = match u.userinfo {
     Some(v) => v + "@",
@@ -361,16 +427,24 @@ fn resolve_path(base: String, reference: String) -> String {
 }
 
 pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
-  if relative.byte_len() > 8192 { return Err("URL too large") }
-  if relative.starts_with("//") { return parse(base.scheme + ":" + relative) }
-  if scheme_of(relative).is_some() { return parse(relative) }
+  if relative.byte_len() > 8192 {
+    return Err("URL too large")
+  }
+  if relative.starts_with("//") {
+    return parse(base.scheme + ":" + relative)
+  }
+  if scheme_of(relative).is_some() {
+    return parse(relative)
+  }
   if relative.is_empty() {
     return Ok(Url { fragment: None, ..base })
   }
   if relative.starts_with("#") {
     return Ok(Url { fragment: Some(relative.substring(1, relative.len()).unwrap_or("")), ..base })
   }
-  if is_opaque(base) { return Err("cannot resolve a relative reference against an opaque URL") }
+  if is_opaque(base) {
+    return Err("cannot resolve a relative reference against an opaque URL")
+  }
   let mut rest = relative
   let mut fragment: Option[String] = None
   match rest.find("#") {

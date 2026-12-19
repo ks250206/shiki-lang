@@ -20,7 +20,9 @@ fn is_ordered_item(line: String) -> Option[String] {
   let cs = line.chars().collect()
   let mut i = 1
   while i < cs.len() && cs[i] >= '0' && cs[i] <= '9' { i += 1 }
-  if i + 1 >= cs.len() { return None }
+  if i + 1 >= cs.len() {
+    return None
+  }
   if cs[i] == '.' && cs[i + 1] == ' ' {
     Some(line.substring(i + 2, line.len()).unwrap_or("").trim())
   } else {
@@ -29,7 +31,9 @@ fn is_ordered_item(line: String) -> Option[String] {
 }
 
 pub fn parse(source: String) -> Result[Array[Block], String] {
-  if source.byte_len() > 262144 { return Err("Markdown input exceeds 256 KiB") }
+  if source.byte_len() > 262144 {
+    return Err("Markdown input exceeds 256 KiB")
+  }
   let lines = source.lines()
   let mut blocks: Array[Block] = []
   let mut i = 0
@@ -121,14 +125,20 @@ fn safe_url(raw: String) -> Bool {
   let u = raw.trim()
   for c in u.chars().collect() {
     let code = c.to_int()
-    if code < 32 || code == 127 { return false }
+    if code < 32 || code == 127 {
+      return false
+    }
   }
   u.starts_with("https://") || u.starts_with("http://") || (u.starts_with("/") && !u.starts_with("//") && !u.contains("\\"))
 }
 
 fn slice_text(src: String, is_ascii: Bool, cs: Array[Char], start: Int, end: Int) -> String {
-  if start >= end { return "" }
-  if is_ascii { return src.substring(start, end).unwrap_or("") }
+  if start >= end {
+    return ""
+  }
+  if is_ascii {
+    return src.substring(start, end).unwrap_or("")
+  }
   let mut out = ""
   for k in start..<end { out = out + cs[k].to_string() }
   out
@@ -235,7 +245,9 @@ fn find_star_close(cs: Array[Char], from: Int, width: Int) -> Int {
           break
         }
       }
-      if ok { return i }
+      if ok {
+        return i
+      }
     }
     i += 1
   }
@@ -260,7 +272,9 @@ fn find_link_label_end(cs: Array[Char], from: Int, last_tick: Int) -> Int {
         continue
       }
     }
-    if c == '[' { return -1 }
+    if c == '[' {
+      return -1
+    }
     if c == ']' {
       return if i + 1 < n && cs[i + 1] == '(' { i } else { -1 }
     }
@@ -433,7 +447,9 @@ fn find_char(cs: Array[Char], from: Int, c: Char) -> Int {
   let n = cs.len()
   let mut i = from
   while i < n {
-    if cs[i] == c { return i }
+    if cs[i] == c {
+      return i
+    }
     i += 1
   }
   -1
@@ -476,8 +492,12 @@ pub fn to_plain_text(source: String) -> Result[String, String] {
       Paragraph(t) => { parts = parts.push_back(plain_inline(t)) },
       CodeBlock(_, c) => { parts = parts.push_back(c) },
       Quote(t) => { parts = parts.push_back(plain_inline(t)) },
-      BulletList(items) => { for x in items { parts = parts.push_back(plain_inline(x)) } },
-      OrderedList(items) => { for x in items { parts = parts.push_back(plain_inline(x)) } },
+      BulletList(items) => {
+        for x in items { parts = parts.push_back(plain_inline(x)) }
+      },
+      OrderedList(items) => {
+        for x in items { parts = parts.push_back(plain_inline(x)) }
+      },
       ThematicBreak => (),
     }
   }

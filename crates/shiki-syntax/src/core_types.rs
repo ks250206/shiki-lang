@@ -1,3 +1,5 @@
+// Generated Rust programs also embed this file, without compiler dependencies.
+#[cfg_attr(feature = "span-serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Span {
     pub file: usize,

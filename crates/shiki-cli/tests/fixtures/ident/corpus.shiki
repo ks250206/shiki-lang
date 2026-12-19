@@ -1,0 +1,83 @@
+// Edge cases of Ident (ADR 0291). corpus.stdout is the output of the Rust
+// implementation this module replaced; every target must match it.
+fn ulids() effects { Console } {
+  let zero = Array.filled(16, 0)
+  let ones = Array.filled(16, 255)
+  let mixed = [1, 141, 228, 61, 159, 94, 16, 8, 127, 128, 0, 255, 33, 66, 99, 7]
+  for raw in [zero, ones, mixed, [], Array.filled(15, 1), Array.filled(17, 1), [256], [-1], Array.filled(16, 300)] {
+    println(Ident.ulid_encode(raw))
+  }
+  for s in ["00000000000000000000000000", "7ZZZZZZZZZZZZZZZZZZZZZZZZZ", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", "01arz3ndektsv4rrffq69g5fav", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAI", "01ARZ3NDEKTSV4RRFFQ69G5FAL", "01ARZ3NDEKTSV4RRFFQ69G5FAO", "01ARZ3NDEKTSV4RRFFQ69G5FAU", "U1ARZ3NDEKTSV4RRFFQ69G5FAV", "", "0", "01ARZ3NDEKTSV4RRFFQ69G5FAVX", "01ARZ3NDEKTSV4RRFFQ69G5FÅ", "01ARZ3NDEKTSV4RRFFQ69G5F-V"] {
+    println(Ident.ulid_decode(s))
+  }
+  let r = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  for ms in [0, 1, 1469918176385, 281474976710655, 281474976710656, -1] {
+    println(Ident.ulid_new(ms, r))
+  }
+  println(Ident.ulid_new(5, [1, 2, 3]))
+  println(Ident.ulid_new(5, Array.filled(10, 256)))
+  println(Ident.ulid_new(-1, [1]))
+  let prev = Ident.ulid_new(1000, r).unwrap()
+  let top = Ident.ulid_new(1000, Array.filled(10, 255)).unwrap()
+  let carry = Ident.ulid_new(1000, [0, 0, 0, 0, 0, 0, 0, 0, 0, 255]).unwrap()
+  for ms in [999, 1000, 1001] {
+    println(Ident.ulid_next(prev, ms, Array.filled(10, 9)))
+    println(Ident.ulid_next(top, ms, Array.filled(10, 9)))
+    println(Ident.ulid_next(carry, ms, Array.filled(10, 9)))
+  }
+  println(Ident.ulid_next("bad", 1, r))
+  println(Ident.ulid_next(prev, -5, r))
+  println(Ident.ulid_next(prev, 5, [1]))
+  println(Ident.ulid_next(prev, 5, [999]))
+  println(Ident.ulid_next("ZZZZZZZZZZZZZZZZZZZZZZZZZZ", -1, [1]))
+}
+
+fn uuids() effects { Console } {
+  let raw = [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255]
+  for v in [0, 1, 4, 7, 8, 9, -3] {
+    println(Ident.uuid_stamp(raw, v))
+  }
+  println(Ident.uuid_stamp([1, 2], 4))
+  println(Ident.uuid_stamp([1, 2, 300], 4))
+  println(Ident.uuid_stamp(Array.filled(16, 255), 4))
+  let dns = [107, 167, 184, 16, 157, 173, 17, 209, 128, 180, 0, 192, 79, 212, 48, 200]
+  let name = Bytes.utf8("www.example.com").unwrap()
+  for v in [3, 5, 4, 0] {
+    println(Ident.uuid_name(v, dns, name))
+  }
+  println(Ident.uuid_name(5, dns, []))
+  println(Ident.uuid_name(3, [1], name))
+  println(Ident.uuid_name(5, dns, [256]))
+  println(Ident.uuid_name(5, [256], [256]))
+  println(Ident.uuid_name(7, [256], [256]))
+  println(Uuid.from_bytes(Ident.uuid_name(5, dns, name).unwrap()))
+}
+
+fn nanoids() effects { Console } {
+  let url = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+  for p in [(url, 21), ("ab", 1), ("abc", 10), ("0123456789", 1024), ("a", 5), ("aa", 5), ("abcda", 3), ("ab", 0), ("ab", 1025), ("", 3), ("日本語🙂", 4)] {
+    println(Ident.nanoid_step(p.0, p.1))
+  }
+  let mut big = ""
+  for i in 0..<256 { big = big + Char.from_int(256 + i).unwrap().to_string() }
+  println(Ident.nanoid_step(big, 7))
+  println(Ident.nanoid_step(big + "x", 7))
+  let mut random: Array[Int] = []
+  for i in 0..<200 { random = random.push((i * 37 + 11) % 256) }
+  println(Ident.nanoid(url, 21, random))
+  println(Ident.nanoid(url, 10, [1, 2, 3]))
+  println(Ident.nanoid("abc", 5, random))
+  println(Ident.nanoid("日本語🙂", 6, random))
+  println(Ident.nanoid("01", 30, random))
+  println(Ident.nanoid(url, 21, [300]))
+  println(Ident.nanoid("a", 21, [300]))
+  println(Ident.nanoid(url, 0, [300]))
+  println(Ident.nanoid(big, 9, random))
+  println(Ident.nanoid("abcdefghij", 4, [255, 255, 255, 255, 255, 255, 255, 3, 2, 1, 0]))
+}
+
+fn main() effects { Console } {
+  ulids()
+  uuids()
+  nanoids()
+}

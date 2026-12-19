@@ -9,7 +9,7 @@ pub struct Bridge {
 }
 
 pub async fn read(bridge: Bridge, source: String) -> Result[signal.Signal[F64], String] effects { Async, Process } {
-  let text = (await process.checked(bridge.python, ["-I", bridge.script, "read", source]))?
+  let text = await process.checked(bridge.python, ["-I", bridge.script, "read", source])?
   let result: Result[signal.Signal[F64], String] = Json.decode(text)
   let x = result?
   signal.regular(x.series, x.period)
@@ -21,6 +21,6 @@ pub async fn write(bridge: Bridge, x: signal.Signal[F64], staging: String, targe
     return Err("signal JSON exceeds 64 KiB")
   }
   (await Fs.write_text(staging, text))?
-  let status = (await process.checked(bridge.python, ["-I", bridge.script, "write", staging, target]))?
+  let status = await process.checked(bridge.python, ["-I", bridge.script, "write", staging, target])?
   Ok(())
 }

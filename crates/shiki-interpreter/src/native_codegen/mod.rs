@@ -149,7 +149,7 @@ fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi
     Ok(plan)
 }
 
-/// Private slot-helper convention shared by generated code and `values.c`
+/// Private slot-helper convention shared by generated code and `shiki-rt`
 /// (site move/borrow masks, entry-borrow flags, `shiki_rt_finish` arity).
 /// The AOT frame table carries it next to the ABI version (ADR 0287).
 pub const SLOT_VERSION: u32 = 2;
@@ -409,12 +409,36 @@ fn object_internal(
     loop_mode: emit::slots::LoopMode,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
-    use cranelift_codegen::ir::InstBuilder;
-    use cranelift_module::{DataDescription, default_libcall_names};
-    use cranelift_object::{ObjectBuilder, ObjectModule};
     let mut core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
         .map_err(Error::Unsupported)?;
     let verified = optimize_native(&mut core).map_err(Error::Unsupported)?;
+    emit_verified_object(&verified, config, loop_mode, metadata)
+}
+
+/// Emit an already verified Core module, including both ABI markers.
+pub fn verified_object(
+    verified: &ir::Verified<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let config = NativeOptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+    let mode = if config.simd {
+        emit::slots::LoopMode::SimdI64x2
+    } else {
+        emit::slots::LoopMode::SlotBaseline
+    };
+    emit_verified_object(verified, config, mode, metadata)
+}
+
+fn emit_verified_object(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    use cranelift_codegen::ir::InstBuilder;
+    use cranelift_module::{DataDescription, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
     let core = verified.program();
     let main = ["main", "@::main"]
         .iter()
@@ -430,7 +454,7 @@ fn object_internal(
     }
     let isa = object_isa().map_err(Error::Verification)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
-    let generated = generate_internal(&mut m, &verified, config, loop_mode)?;
+    let generated = generate_internal(&mut m, verified, config, loop_mode)?;
     let sites = core
         .functions
         .iter()
@@ -444,6 +468,12 @@ fn object_internal(
             )
         })
         .collect::<Vec<_>>();
+    // Inspectable without executing or disassembling the version function.
+    let version = m.declare_data("shiki_program_abi_version", Linkage::Export, false, false)?;
+    let mut word = DataDescription::new();
+    word.define(Box::new(abi::VERSION.to_ne_bytes()));
+    word.set_align(4);
+    m.define_data(version, &word)?;
     let data = m.declare_data("shiki_program_frames", Linkage::Export, false, false)?;
     let mut desc = DataDescription::new();
     desc.define(metadata(&generated.frames, &sites)?.into_boxed_slice());

@@ -1,68 +1,11 @@
 //! Host-only development linker (ADR 0275).
 use super::*;
-use crate::{Lines, pipeline};
-use shiki_interpreter::native_codegen::{self, Error, Frame};
+use crate::pipeline;
+use shiki_interpreter::native_codegen::{self, Error};
 
-const RUNTIME: &str = include_str!("dev_runtime.c");
-// Workspace-internal C runtime shared with JIT; formalized into `shiki-rt` in #488.
-const VALUES: &str = include_str!("../../../shiki-interpreter/src/native_codegen/values.c");
-
-// Native-endian words and byte offsets, no pointer relocations. Store the
-// display and JSON forms so the runtime needs neither source files nor a
-// Unicode/JSON library. Keep this layout in sync with dev_runtime.c.
-fn table(sources: &[(String, String)], frames: &[Frame], sites: &[Span]) -> Result<Vec<u8>, Error> {
-    let size_error = || Error::Plan("native source table exceeds 4 GiB");
-    let word = |n: usize| u32::try_from(n).map_err(|_| size_error());
-    let mut words = vec![
-        ABI_VERSION,
-        native_codegen::SLOT_VERSION,
-        word(frames.len())?,
-        word(sites.len())?,
-    ];
-    let base = word((4 + 11 * (frames.len() + sites.len())) * 4)?;
-    let mut strings = Vec::new();
-    let mut string = |s: &str| {
-        let offset = word(strings.len())?
-            .checked_add(base)
-            .ok_or_else(size_error)?;
-        strings.extend_from_slice(s.as_bytes());
-        strings.push(0);
-        Ok::<_, Error>(offset)
-    };
-    let lines = sources
-        .iter()
-        .map(|(_, s)| Lines::new(s))
-        .collect::<Vec<_>>();
-    for (name, span) in frames
-        .iter()
-        .map(|f| (f.name.as_str(), f.span))
-        .chain(sites.iter().map(|&s| ("", s)))
-    {
-        let path = &sources[span.file].0;
-        let (l, c) = lines[span.file].line_column(span.start);
-        let (el, ec) = lines[span.file].line_column(span.end);
-        words.extend([
-            word(span.file)?,
-            word(span.start)?,
-            word(span.end)?,
-            word(l)?,
-            word(c)?,
-            word(el)?,
-            word(ec)?,
-            string(path)?,
-            string(&json!(path).to_string())?,
-            string(name)?,
-            string(&json!(name).to_string())?,
-        ]);
-    }
-    let mut bytes = words
-        .into_iter()
-        .flat_map(u32::to_ne_bytes)
-        .collect::<Vec<_>>();
-    bytes.extend(strings);
-    word(bytes.len())?;
-    Ok(bytes)
-}
+mod table;
+mod validation;
+use table::table;
 
 fn driver(command: &mut Command) -> Fallible<()> {
     let result = command
@@ -79,14 +22,9 @@ fn driver(command: &mut Command) -> Fallible<()> {
 }
 
 fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
-    let source = format!(
-        "#define ABI_VERSION {ABI_VERSION}\n#define SLOT_VERSION {}\n#define DEPTH {}\n#define LIMIT {}\n{RUNTIME}",
-        native_codegen::SLOT_VERSION,
-        shiki_interpreter::CALL_DEPTH_LIMIT,
-        shiki_syntax::MAX_BACKTRACE_FRAMES
-    );
-    let source = source.replace("/* SHIKI_VALUES */", VALUES);
+    let source = shiki_rt::c_runtime_source();
     let mut hash = Sha256::new();
+    hash.update(shiki_rt::SHIKI_RT_ABI_VERSION.to_le_bytes());
     hash.update(source.as_bytes());
     hash.update(HOST);
     hash.update(cc.as_encoded_bytes());
@@ -114,6 +52,7 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
     driver(
         Command::new(cc)
             .args(["-std=c99", "-c"])
+            .arg(format!("-DSHIKI_EXPECTED_ABI={ABI_VERSION}"))
             .arg(src)
             .arg("-o")
             .arg(&obj),
@@ -148,6 +87,7 @@ pub fn build(
         Err(Error::Unsupported(u)) => return Ok(Err(u)),
         Err(e) => return Err(err(format!("native object: {e:?}"))),
     };
+    validation::validate(&bytes).map_err(err)?;
     pipeline::enter_object();
     let input = output_name()?;
     let path = output.map_or_else(
@@ -195,7 +135,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let sources = vec![("式.shiki".into(), "fn main() {}".into())];
-        let frames = vec![Frame {
+        let frames = vec![native_codegen::Frame {
             function: shiki_interpreter::ir::FnId(0),
             name: "main".into(),
             span: Span {
@@ -241,7 +181,7 @@ extern U shiki_rt_enter(Context *, U);
 extern void shiki_rt_leave(Context *, U);
 extern void *shiki_rt_frame(Context *, void *, const Site *, void *, const Site *);
 const U shiki_program_frames[] = {{ {words} }};
-U shiki_abi_version(void) {{ return {ABI_VERSION}u; }}
+const U shiki_program_abi_version = {ABI_VERSION}u;
 U shiki_program_main(Context *ctx, int64_t *out) {{
     static const Site params = {{ -1, {{ 0, 3, 7 }}, 0, 0 }};
     U prev = ctx->frame;

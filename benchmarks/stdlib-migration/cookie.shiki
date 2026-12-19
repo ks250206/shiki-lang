@@ -1,0 +1,8 @@
+// WebFormat.cookie validation (ADR 0291).
+fn main() {
+  let mut n = 0
+  for i in 0..<200 {
+    n += WebFormat.cookie("session" + i.to_string(), "abcDEF0123456789-token.value").unwrap().len()
+  }
+  assert n > 0
+}

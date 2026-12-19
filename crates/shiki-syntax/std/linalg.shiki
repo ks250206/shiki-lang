@@ -35,13 +35,19 @@ pub fn from_flat(rows: Int, cols: Int, data: Array[F64]) -> Result[Matrix, Strin
 }
 
 pub fn from_rows(rows: Array[Array[F64]]) -> Result[Matrix, String] {
-  if rows.is_empty() || rows[0].is_empty() { return Err("expected nonempty matrix") }
+  if rows.is_empty() || rows[0].is_empty() {
+    return Err("expected nonempty matrix")
+  }
   let r = rows.len()
   let c = rows[0].len()
-  if r * c > 65536 { return Err("matrix exceeds 65536 elements") }
+  if r * c > 65536 {
+    return Err("matrix exceeds 65536 elements")
+  }
   let mut flat: Array[F64] = []
   for row in rows {
-    if row.len() != c { return Err("ragged matrix rows") }
+    if row.len() != c {
+      return Err("ragged matrix rows")
+    }
     for x in row { flat = flat.push(x) }
   }
   Matrix.try_from(r, c, flat)
@@ -57,7 +63,9 @@ pub fn zeros(rows: Int, cols: Int) -> Result[Matrix, String] {
 }
 
 pub fn identity(n: Int) -> Result[Matrix, String] {
-  if n <= 0 || n * n > 65536 { return Err("invalid identity size") }
+  if n <= 0 || n * n > 65536 {
+    return Err("invalid identity size")
+  }
   let mut data: Array[F64] = []
   for _ in 0..<(n * n) { data = data.push(0.0) }
   for i in 0..<n { data[i * n + i] = 1.0 }
@@ -66,7 +74,9 @@ pub fn identity(n: Int) -> Result[Matrix, String] {
 
 pub fn diagonal(diag: Array[F64]) -> Result[Matrix, String] {
   let n = diag.len()
-  if n == 0 || n * n > 65536 { return Err("invalid diagonal size") }
+  if n == 0 || n * n > 65536 {
+    return Err("invalid diagonal size")
+  }
   let mut data: Array[F64] = []
   for _ in 0..<(n * n) { data = data.push(0.0) }
   for i in 0..<n { data[i * n + i] = diag[i] }
@@ -96,7 +106,9 @@ impl Matrix {
   pub fn to_flat(self: Self) -> Array[F64] { self.data }
 
   pub fn row(self: Self, r: Int) -> Option[Array[F64]] {
-    if r < 0 || r >= self.rows { return None }
+    if r < 0 || r >= self.rows {
+      return None
+    }
     let start = r * self.cols
     let mut out: Array[F64] = []
     for j in 0..<self.cols { out = out.push(self.data[start + j]) }
@@ -104,7 +116,9 @@ impl Matrix {
   }
 
   pub fn col(self: Self, c: Int) -> Option[Array[F64]] {
-    if c < 0 || c >= self.cols { return None }
+    if c < 0 || c >= self.cols {
+      return None
+    }
     let mut out: Array[F64] = []
     for i in 0..<self.rows { out = out.push(self.data[i * self.cols + c]) }
     Some(out)
@@ -165,7 +179,9 @@ impl Matrix {
   }
 
   pub fn matmul(self: Self, other: Self) -> Result[Self, String] {
-    if self.cols != other.rows { return Err("inner matrix dimensions must match") }
+    if self.cols != other.rows {
+      return Err("inner matrix dimensions must match")
+    }
     let m = self.rows
     let p = self.cols
     let q = other.cols
@@ -188,7 +204,9 @@ impl Matrix {
   }
 
   pub fn mul_vec(self: Self, v: Array[F64]) -> Result[Array[F64], String] {
-    if self.cols != v.len() { return Err("matrix-vector dimension mismatch") }
+    if self.cols != v.len() {
+      return Err("matrix-vector dimension mismatch")
+    }
     let r = self.rows
     let c = self.cols
     let ad = self.data
@@ -203,7 +221,9 @@ impl Matrix {
   }
 
   pub fn trace(self: Self) -> Result[F64, String] {
-    if self.rows != self.cols { return Err("trace requires a square matrix") }
+    if self.rows != self.cols {
+      return Err("trace requires a square matrix")
+    }
     let mut s = 0.0
     for i in 0..<self.rows { s += self.data[i * self.cols + i] }
     Ok(s)
@@ -219,15 +239,21 @@ impl Matrix {
 
 fn all_finite(xs: Array[F64]) -> Bool {
   for x in xs {
-    if !x.is_finite() { return false }
+    if !x.is_finite() {
+      return false
+    }
   }
   true
 }
 
 // Partial-pivoting LU factorization (P * A = L * U).
 pub fn lu(a: Matrix) -> Result[LuFactor, String] {
-  if a.rows != a.cols { return Err("LU requires a square matrix") }
-  if !all_finite(a.data) { return Err("matrix contains non-finite value") }
+  if a.rows != a.cols {
+    return Err("LU requires a square matrix")
+  }
+  if !all_finite(a.data) {
+    return Err("matrix contains non-finite value")
+  }
   let n = a.rows
   let mut u = a.data
   // Singularity is judged relative to the matrix scale, so the result does
@@ -283,7 +309,9 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
       }
     }
   }
-  if singular { return Err("matrix is singular") }
+  if singular {
+    return Err("matrix is singular")
+  }
   Ok(LuFactor {
     l: Matrix.try_from(n, n, l)?,
     u: Matrix.try_from(n, n, u)?,
@@ -300,10 +328,16 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
   let piv = f.pivots
   for i in 0..<n {
     let p = piv[i]
-    if p < 0 || p >= n { return Err("LU pivot out of range") }
+    if p < 0 || p >= n {
+      return Err("LU pivot out of range")
+    }
   }
-  if b.len() != n { return Err("RHS length mismatch") }
-  if !all_finite(b) { return Err("RHS contains non-finite value") }
+  if b.len() != n {
+    return Err("RHS length mismatch")
+  }
+  if !all_finite(b) {
+    return Err("RHS contains non-finite value")
+  }
   let ld = f.l.data
   let ud = f.u.data
   let mut y: Array[F64] = []
@@ -332,7 +366,9 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
     x[i] = sum / diag
     i -= 1
   }
-  if singular { return Err("matrix is singular") }
+  if singular {
+    return Err("matrix is singular")
+  }
   Ok(x)
 }
 
@@ -342,11 +378,15 @@ pub fn solve(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
 
 // The determinant of a singular square matrix is 0.0, not an error.
 pub fn det(a: Matrix) -> Result[F64, String] {
-  if a.rows != a.cols { return Err("det requires a square matrix") }
+  if a.rows != a.cols {
+    return Err("det requires a square matrix")
+  }
   let f = match lu(a) {
     Ok(f) => f,
     Err(message) => {
-      if message == "matrix is singular" { return Ok(0.0) }
+      if message == "matrix is singular" {
+        return Ok(0.0)
+      }
       return Err(message)
     },
   }
@@ -394,13 +434,17 @@ pub fn inv(a: Matrix) -> Result[Matrix, String] {
     if singular { break }
     for i in 0..<n { data[i * n + col] = x[i] }
   }
-  if singular { return Err("matrix is singular") }
+  if singular {
+    return Err("matrix is singular")
+  }
   Matrix.try_from(n, n, data)
 }
 
 // Cholesky factorization A = L * L^T for symmetric positive-definite matrices.
 pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
-  if a.rows != a.cols { return Err("Cholesky requires a square matrix") }
+  if a.rows != a.cols {
+    return Err("Cholesky requires a square matrix")
+  }
   let n = a.rows
   let ad = a.data
   let mut l: Array[F64] = []
@@ -430,8 +474,12 @@ pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
     }
     if err != 0 { break }
   }
-  if err == 1 { return Err("Cholesky requires a symmetric matrix") }
-  if err == 2 { return Err("matrix is not positive definite") }
+  if err == 1 {
+    return Err("Cholesky requires a symmetric matrix")
+  }
+  if err == 2 {
+    return Err("matrix is not positive definite")
+  }
   Matrix.try_from(n, n, l)
 }
 
@@ -441,7 +489,9 @@ pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
 // The triangular solvers below require a finite `b` and return Err on a zero
 // or non-finite diagonal entry, or when the solution overflows.
 pub fn solve_lower(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
-  if l.rows != l.cols { return Err("solve_lower requires a square matrix") }
+  if l.rows != l.cols {
+    return Err("solve_lower requires a square matrix")
+  }
   let n = l.rows
   check_rhs(b, n)?
   forward_substitute(l.data, n, b)
@@ -450,7 +500,9 @@ pub fn solve_lower(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
 // Back substitution for U * x = b. Only the upper triangle of `u` (diagonal
 // included) is read, so `lu(a).u` or `qr(a).r` can be passed directly. O(n^2).
 pub fn solve_upper(u: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
-  if u.rows != u.cols { return Err("solve_upper requires a square matrix") }
+  if u.rows != u.cols {
+    return Err("solve_upper requires a square matrix")
+  }
   let n = u.rows
   check_rhs(b, n)?
   let ud = u.data
@@ -479,9 +531,15 @@ pub fn solve_upper(u: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     x[i] = v
     i -= 1
   }
-  if err == 1 { return Err("matrix entries must be finite") }
-  if err == 2 { return Err("matrix is singular") }
-  if err == 3 { return Err("triangular solve produced a non-finite value") }
+  if err == 1 {
+    return Err("matrix entries must be finite")
+  }
+  if err == 2 {
+    return Err("matrix is singular")
+  }
+  if err == 3 {
+    return Err("triangular solve produced a non-finite value")
+  }
   Ok(x)
 }
 
@@ -489,7 +547,9 @@ pub fn solve_upper(u: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
 // `cholesky(a)`, so one O(n^3) factorization serves many O(n^2) solves of
 // A * x = b. Only the lower triangle of `l` is read.
 pub fn cholesky_solve(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
-  if l.rows != l.cols { return Err("cholesky_solve requires a square factor") }
+  if l.rows != l.cols {
+    return Err("cholesky_solve requires a square factor")
+  }
   let n = l.rows
   check_rhs(b, n)?
   let ld = l.data
@@ -519,14 +579,22 @@ pub fn cholesky_solve(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     x[i] = v
     i -= 1
   }
-  if err == 1 { return Err("matrix entries must be finite") }
-  if err == 2 { return Err("matrix is singular") }
-  if err == 3 { return Err("triangular solve produced a non-finite value") }
+  if err == 1 {
+    return Err("matrix entries must be finite")
+  }
+  if err == 2 {
+    return Err("matrix is singular")
+  }
+  if err == 3 {
+    return Err("triangular solve produced a non-finite value")
+  }
   Ok(x)
 }
 
 fn check_rhs(b: Array[F64], n: Int) -> Result[Unit, String] {
-  if b.len() != n { return Err("RHS length mismatch") }
+  if b.len() != n {
+    return Err("RHS length mismatch")
+  }
   let mut ok = true
   for i in 0..<n {
     if !b[i].is_finite() {
@@ -534,7 +602,9 @@ fn check_rhs(b: Array[F64], n: Int) -> Result[Unit, String] {
       break
     }
   }
-  if !ok { return Err("RHS must be finite") }
+  if !ok {
+    return Err("RHS must be finite")
+  }
   Ok(())
 }
 
@@ -562,9 +632,15 @@ fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64
     }
     y[i] = v
   }
-  if err == 1 { return Err("matrix entries must be finite") }
-  if err == 2 { return Err("matrix is singular") }
-  if err == 3 { return Err("triangular solve produced a non-finite value") }
+  if err == 1 {
+    return Err("matrix entries must be finite")
+  }
+  if err == 2 {
+    return Err("matrix is singular")
+  }
+  if err == 3 {
+    return Err("triangular solve produced a non-finite value")
+  }
   Ok(y)
 }
 
@@ -572,7 +648,9 @@ fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64
 pub fn qr(a: Matrix) -> Result[QrFactor, String] {
   let m = a.rows
   let n = a.cols
-  if m < n { return Err("QR requires rows >= cols") }
+  if m < n {
+    return Err("QR requires rows >= cols")
+  }
   let mut r = a.data
   let mut q_mat = identity(m)?.data
   let mut v: Array[F64] = []
@@ -631,9 +709,15 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
 }
 
 pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
-  if a.rows != b.len() { return Err("RHS length mismatch") }
-  if !all_finite(a.data) { return Err("matrix contains non-finite value") }
-  if !all_finite(b) { return Err("RHS contains non-finite value") }
+  if a.rows != b.len() {
+    return Err("RHS length mismatch")
+  }
+  if !all_finite(a.data) {
+    return Err("matrix contains non-finite value")
+  }
+  if !all_finite(b) {
+    return Err("RHS contains non-finite value")
+  }
   let f = qr(a)?
   let m = a.rows
   let n = a.cols
@@ -663,16 +747,24 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     x[i] = sum / diag
     i -= 1
   }
-  if rank_def { return Err("rank-deficient matrix in least_squares") }
+  if rank_def {
+    return Err("rank-deficient matrix in least_squares")
+  }
   Ok(x)
 }
 
 // Cyclic Jacobi eigenvalue decomposition for real symmetric matrices.
 // Eigenvalues are returned in descending order with matching eigenvector columns.
 pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String] {
-  if a.rows != a.cols { return Err("jacobi_eigen requires a square matrix") }
-  if max_iter < 1 || !(tol > 0.0 && tol.is_finite()) { return Err("invalid Jacobi parameters") }
-  if !all_finite(a.data) { return Err("matrix contains non-finite value") }
+  if a.rows != a.cols {
+    return Err("jacobi_eigen requires a square matrix")
+  }
+  if max_iter < 1 || !(tol > 0.0 && tol.is_finite()) {
+    return Err("invalid Jacobi parameters")
+  }
+  if !all_finite(a.data) {
+    return Err("matrix contains non-finite value")
+  }
   let n = a.rows
   let ad = a.data
   for i in 0..<n {
@@ -874,7 +966,9 @@ impl ComplexEigen {
 // diagonal balancing, Householder upper Hessenberg reduction, and Francis
 // implicit double-shift QR iteration.
 pub fn eigvals(a: Matrix) -> Result[Array[Complex[F64]], String] {
-  if a.rows != a.cols { return Err("eigvals requires a square matrix") }
+  if a.rows != a.cols {
+    return Err("eigvals requires a square matrix")
+  }
   let n = a.rows
   let (re, im, _vr, _vi) = Linear.eig(n, a.data, false)?
   let mut vals: Array[Complex[F64]] = []
@@ -886,7 +980,9 @@ pub fn eigvals(a: Matrix) -> Result[Array[Complex[F64]], String] {
 
 // Eigenvalues and right eigenvectors of a general real square matrix.
 pub fn eig(a: Matrix) -> Result[ComplexEigen, String] {
-  if a.rows != a.cols { return Err("eig requires a square matrix") }
+  if a.rows != a.cols {
+    return Err("eig requires a square matrix")
+  }
   let n = a.rows
   let (re, im, vr, vi) = Linear.eig(n, a.data, true)?
   let mut vals: Array[Complex[F64]] = []
@@ -1014,7 +1110,9 @@ fn rank_core(a: Matrix, cutoff_override: Option[SvdTolerance]) -> Result[Int, St
       tol.atol.max(tol.rcond * s_max)
     },
   }
-  if s_max == 0.0 { return Ok(0) }
+  if s_max == 0.0 {
+    return Ok(0)
+  }
   let mut count = 0
   for sv in s {
     if sv > cutoff { count += 1 }

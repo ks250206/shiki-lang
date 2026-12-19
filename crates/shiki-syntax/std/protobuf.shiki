@@ -83,12 +83,20 @@ pub fn varint_bytes(n: Int) -> Array[Int] {
 pub fn read_varint(data: Array[Int], pos: Int) -> Result[(Int, Int), String] {
   let mut v = 0
   for i in 0..<10 {
-    if pos + i >= data.len() { return Err("truncated varint") }
+    if pos + i >= data.len() {
+      return Err("truncated varint")
+    }
     let b = data[pos + i]
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
-    if i == 9 && b > 1 { return Err("varint exceeds 64 bits") }
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
+    if i == 9 && b > 1 {
+      return Err("varint exceeds 64 bits")
+    }
     v = v | ((b & 127) << (7 * i))
-    if b < 128 { return Ok((v, pos + i + 1)) }
+    if b < 128 {
+      return Ok((v, pos + i + 1))
+    }
   }
   Err("varint exceeds 64 bits")
 }
@@ -108,11 +116,15 @@ fn le(n: Int, width: Int) -> Array[Int] {
 }
 
 fn le_value(data: Array[Int], pos: Int, width: Int) -> Result[Int, String] {
-  if pos + width > data.len() { return Err("truncated fixed-width field") }
+  if pos + width > data.len() {
+    return Err("truncated fixed-width field")
+  }
   let mut n = 0
   for j in 0..<width {
     let b = data[pos + width - 1 - j]
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
     n = (n << 8) | b
   }
   Ok(n)
@@ -121,16 +133,24 @@ fn le_value(data: Array[Int], pos: Int, width: Int) -> Result[Int, String] {
 // ----- wire layer
 
 pub fn decode_fields(data: Array[Int]) -> Result[Array[Field], String] {
-  if data.len() > 524288 { return Err("protobuf message exceeds 512 KiB") }
+  if data.len() > 524288 {
+    return Err("protobuf message exceeds 512 KiB")
+  }
   let mut out: Array[Field] = []
   let mut p = 0
   while p < data.len() {
-    if out.len() >= max_fields() { return Err("too many protobuf fields") }
+    if out.len() >= max_fields() {
+      return Err("too many protobuf fields")
+    }
     let (key, after) = read_varint(data, p)?
-    if key < 0 || key > 4294967295 { return Err("invalid protobuf field key") }
+    if key < 0 || key > 4294967295 {
+      return Err("invalid protobuf field key")
+    }
     let number = key >> 3
     let wt = key & 7
-    if number < 1 || number > max_number() { return Err("invalid protobuf field number") }
+    if number < 1 || number > max_number() {
+      return Err("invalid protobuf field number")
+    }
     if wt == 0 {
       let (v, next) = read_varint(data, after)?
       out = out.push(Field { number: number, wire: Varint(v) })
@@ -140,7 +160,9 @@ pub fn decode_fields(data: Array[Int]) -> Result[Array[Field], String] {
       p = after + 8
     } else if wt == 2 {
       let (n, start) = read_varint(data, after)?
-      if n < 0 || n > data.len() - start { return Err("protobuf length exceeds the message") }
+      if n < 0 || n > data.len() - start {
+        return Err("protobuf length exceeds the message")
+      }
       out = out.push(Field { number: number, wire: Len(data.slice(start, start + n).ok_or("truncated length-delimited field")?) })
       p = start + n
     } else if wt == 5 {
@@ -158,19 +180,25 @@ pub fn decode_fields(data: Array[Int]) -> Result[Array[Field], String] {
 pub fn encode_fields(fields: Array[Field]) -> Result[Array[Int], String] {
   let mut out: Array[Int] = []
   for f in fields {
-    if f.number < 1 || f.number > max_number() { return Err("invalid protobuf field number") }
+    if f.number < 1 || f.number > max_number() {
+      return Err("invalid protobuf field number")
+    }
     match f.wire {
       Varint(v) => { out = out.extend(varint_bytes(f.number << 3)).extend(varint_bytes(v)) },
       Fixed64(v) => { out = out.extend(varint_bytes((f.number << 3) | 1)).extend(le(v, 8)) },
       Len(b) => {
         for byte in b {
-          if byte < 0 || byte > 255 { return Err("byte outside 0..255") }
+          if byte < 0 || byte > 255 {
+            return Err("byte outside 0..255")
+          }
         }
         out = out.extend(varint_bytes((f.number << 3) | 2)).extend(varint_bytes(b.len())).extend(b)
       },
       Fixed32(v) => { out = out.extend(varint_bytes((f.number << 3) | 5)).extend(le(v, 4)) },
     }
-    if out.len() > 524288 { return Err("protobuf message exceeds 512 KiB") }
+    if out.len() > 524288 {
+      return Err("protobuf message exceeds 512 KiB")
+    }
   }
   Ok(out)
 }
@@ -332,7 +360,9 @@ fn unpack(k: FieldType, data: Array[Int], name: String) -> Result[Array[Value], 
     for v in unpack_varints(data)? { out = out.push(scalar(k, Varint(v), name)?) }
     return Ok(out)
   }
-  if data.len() % w != 0 { return Err("packed field length is not a multiple of the element size: " + name) }
+  if data.len() % w != 0 {
+    return Err("packed field length is not a multiple of the element size: " + name)
+  }
   let mut p = 0
   while p < data.len() {
     let v = le_value(data, p, w)?
@@ -352,7 +382,9 @@ fn oneof_winners(def: MessageDef, wire: Array[Field]) -> (Map[Int, String], Map[
     }
   }
   let mut winners: Map[String, (Int, Int)] = Map.new()
-  if field_group.is_empty() { return (field_group, winners) }
+  if field_group.is_empty() {
+    return (field_group, winners)
+  }
   for idx in 0..<wire.len() {
     let num = wire[idx].number
     match field_group.get(num) {
@@ -372,7 +404,9 @@ fn oneof_winners(def: MessageDef, wire: Array[Field]) -> (Map[Int, String], Map[
 }
 
 fn decode_def(s: Schema, def: MessageDef, data: Array[Int], depth: Int) -> Result[Value, String] {
-  if depth > 64 { return Err("protobuf nesting limit exceeded") }
+  if depth > 64 {
+    return Err("protobuf nesting limit exceeded")
+  }
   let wire = decode_fields(data)?
   let (field_group, winners) = oneof_winners(def, wire)
   let mut values: Array[(String, Value)] = []
@@ -407,7 +441,9 @@ fn decode_def(s: Schema, def: MessageDef, data: Array[Int], depth: Int) -> Resul
           },
           (TMessage(_), _) => return Err("wire type mismatch for field " + f.name),
           (k, Len(b)) if packable(k) => {
-            if !f.repeated { return Err("packed encoding for singular field " + f.name) }
+            if !f.repeated {
+              return Err("packed encoding for singular field " + f.name)
+            }
             items = items.concat(unpack(k, b, f.name)?)
           },
           (k, x) => { items = items.push(scalar(k, x, f.name)?) },
@@ -464,7 +500,9 @@ fn encode_value(s: Schema, f: FieldDef, v: Value, depth: Int) -> Result[Field, S
 }
 
 fn encode_def(s: Schema, def: MessageDef, v: Value, depth: Int) -> Result[Array[Int], String] {
-  if depth > 64 { return Err("protobuf nesting limit exceeded") }
+  if depth > 64 {
+    return Err("protobuf nesting limit exceeded")
+  }
   let given = match v {
     VMessage(_, fields) => fields,
     _ => return Err("expected a message value"),
@@ -550,7 +588,9 @@ fn is_ident_char(c: Char) -> Bool { c.is_ascii_alphanumeric() || c == '_' || c =
 
 // Tokens: (kind, text) with kind 0 = word or number, 1 = string, 2 = symbol.
 fn tokenize(text: String) -> Result[Array[(Int, String)], String] {
-  if text.byte_len() > 262144 { return Err(".proto text exceeds 256 KiB") }
+  if text.byte_len() > 262144 {
+    return Err(".proto text exceeds 256 KiB")
+  }
   let cs = text.chars().collect()
   let n = cs.len()
   let mut out: Array[(Int, String)] = []
@@ -564,7 +604,9 @@ fn tokenize(text: String) -> Result[Array[(Int, String)], String] {
     } else if c == '/' && i + 1 < n && cs[i + 1] == '*' {
       i += 2
       while i + 1 < n && !(cs[i] == '*' && cs[i + 1] == '/') { i += 1 }
-      if i + 1 >= n { return Err("unterminated block comment in .proto text") }
+      if i + 1 >= n {
+        return Err("unterminated block comment in .proto text")
+      }
       i += 2
     } else if c == '"' || c == '\'' {
       let mut j = i + 1
@@ -574,7 +616,9 @@ fn tokenize(text: String) -> Result[Array[(Int, String)], String] {
         s = s + cs[j].to_string()
         j += 1
       }
-      if j >= n { return Err("unterminated string in .proto text") }
+      if j >= n {
+        return Err("unterminated string in .proto text")
+      }
       out = out.push((1, s))
       i = j + 1
     } else if is_ident_char(c) || c == '-' || c == '+' {
@@ -604,7 +648,9 @@ fn tok(ts: Array[(Int, String)], p: Int) -> String {
 }
 
 fn expect(ts: Array[(Int, String)], p: Int, want: String) -> Result[Int, String] {
-  if tok(ts, p) != want { return Err("expected '" + want + "' in .proto text, found '" + tok(ts, p) + "'") }
+  if tok(ts, p) != want {
+    return Err("expected '" + want + "' in .proto text, found '" + tok(ts, p) + "'")
+  }
   Ok(p + 1)
 }
 
@@ -623,7 +669,9 @@ fn skip_block(ts: Array[(Int, String)], p: Int) -> Int {
     if t == "{" { depth += 1 }
     if t == "}" {
       depth -= 1
-      if depth == 0 { return q + 1 }
+      if depth == 0 {
+        return q + 1
+      }
     }
     q += 1
   }
@@ -675,7 +723,9 @@ fn parse_number(t: String) -> Result[Int, String] {
 
 // Field options: [packed = true, deprecated = true, json_name = "x"].
 fn parse_options(ts: Array[(Int, String)], p: Int) -> Result[(Option[Bool], Int), String] {
-  if tok(ts, p) != "[" { return Ok((None, p)) }
+  if tok(ts, p) != "[" {
+    return Ok((None, p))
+  }
   let mut q = p + 1
   let mut packed = None
   while q < ts.len() && tok(ts, q) != "]" {
@@ -698,7 +748,9 @@ fn parse_enum(ts: Array[(Int, String)], p: Int, scope: String) -> Result[(EnumDe
   let mut q = expect(ts, p + 2, "{")?
   let mut values: Array[(String, Int)] = []
   while tok(ts, q) != "}" {
-    if q >= ts.len() { return Err("unterminated enum " + name) }
+    if q >= ts.len() {
+      return Err("unterminated enum " + name)
+    }
     let t = tok(ts, q)
     if t == "option" || t == "reserved" {
       q = skip_statement(ts, q)
@@ -717,7 +769,9 @@ fn parse_enum(ts: Array[(Int, String)], p: Int, scope: String) -> Result[(EnumDe
 
 // raw field: (message, field name, number, type text, repeated, packed option, oneof group)
 fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, depth: Int) -> Result[(Parsed, Int), String] {
-  if depth > 64 { return Err("protobuf message nesting exceeds 64 levels") }
+  if depth > 64 {
+    return Err("protobuf message nesting exceeds 64 levels")
+  }
   let name = qualify(scope, tok(ts, p + 1))
   let mut q = expect(ts, p + 2, "{")?
   let mut out = acc
@@ -734,19 +788,27 @@ fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, d
       return Ok((out, q + 1))
     }
     if t == "message" {
-      if oneof_name.is_some() { return Err("nested message is not allowed in oneof") }
+      if oneof_name.is_some() {
+        return Err("nested message is not allowed in oneof")
+      }
       let (next, after) = parse_message(ts, q, name, out, depth + 1)?
       out = next
       q = after
     } else if t == "enum" {
-      if oneof_name.is_some() { return Err("nested enum is not allowed in oneof") }
+      if oneof_name.is_some() {
+        return Err("nested enum is not allowed in oneof")
+      }
       let (e, after) = parse_enum(ts, q, name)?
       out.enums = out.enums.push(e)
       q = after
     } else if t == "oneof" {
-      if oneof_name.is_some() { return Err("nested oneof is not allowed") }
+      if oneof_name.is_some() {
+        return Err("nested oneof is not allowed")
+      }
       let oname = tok(ts, q + 1)
-      if oname.is_empty() || oname == "{" { return Err("expected oneof name") }
+      if oname.is_empty() || oname == "{" {
+        return Err("expected oneof name")
+      }
       q = expect(ts, q + 2, "{")?
       oneof_name = Some(oname)
     } else if t == "option" || t == "reserved" || t == "extensions" {
@@ -756,7 +818,9 @@ fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, d
     } else if t == ";" {
       q += 1
     } else if t == "map" {
-      if oneof_name.is_some() { return Err("map field is not allowed in oneof") }
+      if oneof_name.is_some() {
+        return Err("map field is not allowed in oneof")
+      }
       q = expect(ts, q + 1, "<")?
       let key = tok(ts, q)
       q = expect(ts, q + 1, ",")?
@@ -765,7 +829,9 @@ fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, d
       let field_name = tok(ts, q)
       q = expect(ts, q + 1, "=")?
       let number = parse_number(tok(ts, q))?
-      if !valid_field_number(number) { return Err("invalid field number for " + field_name) }
+      if !valid_field_number(number) {
+        return Err("invalid field number for " + field_name)
+      }
       let (_, after) = parse_options(ts, q + 1)?
       q = expect(ts, after, ";")?
       let entry = qualify(name, camel(field_name) + "Entry")
@@ -782,7 +848,9 @@ fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, d
       let field_name = tok(ts, start + 1)
       let mut r = expect(ts, start + 2, "=")?
       let number = parse_number(tok(ts, r))?
-      if !valid_field_number(number) { return Err("invalid field number for " + field_name) }
+      if !valid_field_number(number) {
+        return Err("invalid field number for " + field_name)
+      }
       let (packed, after) = parse_options(ts, r + 1)?
       r = expect(ts, after, ";")?
       out.raw = out.raw.push((name, field_name, number, kind, label == "repeated", packed, oneof_name))
@@ -811,8 +879,12 @@ fn resolve(scope: String, raw: String, package: String, messages: Array[MessageD
   }
   candidates = candidates.push(target)
   for c in candidates {
-    if messages.iter().any(fn(m: MessageDef) { m.name == c }) { return Ok(TMessage(c)) }
-    if enums.iter().any(fn(e: EnumDef) { e.name == c }) { return Ok(TEnum(c)) }
+    if messages.iter().any(fn(m: MessageDef) { m.name == c }) {
+      return Ok(TMessage(c))
+    }
+    if enums.iter().any(fn(e: EnumDef) { e.name == c }) {
+      return Ok(TEnum(c))
+    }
   }
   Err("unknown protobuf type " + raw + " in " + scope)
 }
@@ -854,7 +926,9 @@ pub fn parse_proto(text: String) -> Result[Schema, String] {
       return Err("unexpected '" + t + "' in .proto text")
     }
   }
-  if syntax != "proto2" && syntax != "proto3" { return Err("unsupported protobuf syntax: " + syntax) }
+  if syntax != "proto2" && syntax != "proto3" {
+    return Err("unsupported protobuf syntax: " + syntax)
+  }
   let mut messages: Array[MessageDef] = []
   for m in acc.messages {
     let mut fields: Array[FieldDef] = []

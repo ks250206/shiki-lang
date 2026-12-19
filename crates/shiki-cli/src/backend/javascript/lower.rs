@@ -319,7 +319,6 @@ fn generate_mode(
         ("digestOp(", include_str!("digest.mjs")),
         ("tensorFactor(", include_str!("linalg.mjs")),
         ("linearOp(", include_str!("linalg.mjs")),
-        ("webFormatOp(", include_str!("webform.mjs")),
         ("compressOp(", include_str!("compress.mjs")),
     ] {
         if lower.module.code.contains(call) && !lower.module.code.contains(file) {
@@ -1805,9 +1804,15 @@ impl Lower<'_> {
         let prefix = if asynchronous { "async " } else { "" };
         self.module
             .line(span, format!("{prefix}function {id}({signature}) {{"));
+        // A built-in written in Shiki takes no frame (ADR 0291).
+        let parent = if shiki_syntax::frameless(&f.name.text) {
+            "{ __proto__: $parent, depth: $parent.depth - 1 }"
+        } else {
+            "$parent"
+        };
         self.module.line(
             span,
-            format!("const $ctx = enter($parent, {});", site(span)),
+            format!("const $ctx = enter({parent}, {});", site(span)),
         );
         self.unbox_params(f.params.iter().map(|(n, t)| (n, Some(t))));
         self.guards(&f.requires, "precondition")?;
@@ -3735,7 +3740,6 @@ impl Lower<'_> {
                         }
                         _ if name.starts_with("Hash.")
                             || name.starts_with("Digest.")
-                            || name.starts_with("Ident.")
                             || matches!(
                                 name,
                                 "Uuid.parse" | "Uuid.bytes" | "Uuid.from_bytes" | "Uuid.v7"
@@ -3743,9 +3747,6 @@ impl Lower<'_> {
                         {
                             self.bytes = true;
                             format!("digestOp({}, [{a}], {pos})", quote(name))
-                        }
-                        _ if name.starts_with("WebFormat.") => {
-                            format!("webFormatOp({}, [{a}], {pos})", quote(name))
                         }
                         _ if name.starts_with("Compress.") => {
                             format!("compressOp({}, [{a}], {pos})", quote(name))

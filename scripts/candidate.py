@@ -120,7 +120,20 @@ Software.
 """
 
 
+def target_dependencies(target):
+    """Preview CLI notices without cross-compiling. Releases use build artifacts."""
+    tree = run("cargo", "tree", "--locked", "-p", "shiki-cli", "--target", target,
+               "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
+    # Include host build dependencies even when previewing a different target.
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1"))
+    packages = {(p["name"], "v" + p["version"]): p for p in metadata["packages"]}
+    keys = {tuple(line.split()[:2]) for line in tree.splitlines()}
+    return [packages[key] for key in sorted(keys) if packages[key]["source"]]
+
+
 def notices(dependencies):
+    if isinstance(dependencies, str):
+        dependencies = target_dependencies(dependencies)
     rust = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     checksums = {(p["name"], p["version"], p["source"]): p["checksum"]

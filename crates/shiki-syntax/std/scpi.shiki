@@ -341,7 +341,9 @@ pub fn usbtmc_encode_request_dev_dep_msg_in(btag: Int, max_size: Int, term_char:
   let size_le = bytes.u32_to_le(max_size)?
   let (attrs, tc) = match term_char {
     Some(c) => {
-      if c < 0 || c > 255 { return Err("USBTMC term_char must be in 0..=255") }
+      if c < 0 || c > 255 {
+        return Err("USBTMC term_char must be in 0..=255")
+      }
       (2, c)
     }
     None => (0, 0),
@@ -591,11 +593,13 @@ pub async fn tcp_connect(address: String) -> Result[TcpStream, String] effects {
 }
 
 async fn read_exact[R: Reader](r: R, n: Int) -> Result[Array[Int], String] effects { Async } {
-  if n == 0 { return Ok([]) }
+  if n == 0 {
+    return Ok([])
+  }
   let mut out: Array[Int] = []
   while out.len() < n {
     let want = n - out.len()
-    match (await Io.read(r, want))? {
+    match await Io.read(r, want)? {
       Some(chunk) => {
         if chunk.is_empty() {
           return Err("unexpected end of SCPI stream")
@@ -609,7 +613,7 @@ async fn read_exact[R: Reader](r: R, n: Int) -> Result[Array[Int], String] effec
 }
 
 async fn stream_write_inner[W: Writer](w: W, cmd: String, o: Options) -> Result[Unit, String] effects { Async } {
-  (await Io.write(w, cmd + o.terminator))?
+  await Io.write(w, cmd + o.terminator)?
   await Io.flush(w)
 }
 
@@ -623,10 +627,10 @@ pub async fn stream_write[W: Writer](w: W, command: String, opts: Options) -> Re
 }
 
 async fn stream_query_inner[R: Reader, W: Writer](r: R, w: W, cmd: String, o: Options) -> Result[String, String] effects { Async } {
-  (await Io.write(w, cmd + o.terminator))?
+  await Io.write(w, cmd + o.terminator)?
   (await Io.flush(w))?
   let delim = if o.terminator == "\r" { 13 } else { 10 }
-  let raw = match (await Io.read_until(r, delim, o.max_response_bytes))? {
+  let raw = match await Io.read_until(r, delim, o.max_response_bytes)? {
     Some(data) => data,
     None => return Err("SCPI stream closed before response"),
   }
@@ -646,9 +650,9 @@ pub async fn stream_query[R: Reader, W: Writer](r: R, w: W, command: String, opt
 }
 
 async fn stream_query_binary_payload[R: Reader, W: Writer](r: R, w: W, cmd: String, o: Options) -> Result[Array[Int], String] effects { Async } {
-  (await Io.write(w, cmd + o.terminator))?
+  await Io.write(w, cmd + o.terminator)?
   (await Io.flush(w))?
-  let prefix = (await read_exact(r, 2))?
+  let prefix = await read_exact(r, 2)?
   if prefix[0] != 35 {
     return Err("IEEE 488.2 binary block must start with '#'")
   }
@@ -660,7 +664,7 @@ async fn stream_query_binary_payload[R: Reader, W: Writer](r: R, w: W, cmd: Stri
     return Err("invalid IEEE 488.2 header length digit")
   }
   let d = digit_byte - 48
-  let len_bytes = (await read_exact(r, d))?
+  let len_bytes = await read_exact(r, d)?
   let payload_len = parse_ascii_digits(len_bytes, 0, d)?
   if payload_len > o.max_response_bytes {
     return Err("SCPI binary block exceeds max_response_bytes")
@@ -669,18 +673,18 @@ async fn stream_query_binary_payload[R: Reader, W: Writer](r: R, w: W, cmd: Stri
 }
 
 async fn stream_query_binary_inner[R: Reader, W: Writer](r: R, w: W, cmd: String, o: Options, expect_terminator: Bool) -> Result[Array[Int], String] effects { Async } {
-  let payload = (await stream_query_binary_payload(r, w, cmd, o))?
+  let payload = await stream_query_binary_payload(r, w, cmd, o)?
   if !expect_terminator {
     return Ok(payload)
   }
   // Consume the IEEE 488.2 trailing response terminator (or clean EOF) so
   // subsequent text commands on the same connection stay synchronized.
-  match (await Io.read(r, 1))? {
+  match await Io.read(r, 1)? {
     Some(b) => {
       if b.len() == 1 {
         if b[0] == 13 {
           if o.terminator == "\r\n" || o.terminator == "\n" {
-            let lf = (await read_exact(r, 1))?
+            let lf = await read_exact(r, 1)?
             if lf[0] != 10 {
               return Err("expected LF after CR terminator after IEEE 488.2 binary block")
             }
@@ -726,7 +730,7 @@ pub async fn stream_query_binary_raw[R: Reader, W: Writer](r: R, w: W, command: 
 }
 
 pub async fn stream_idn[R: Reader, W: Writer](r: R, w: W, opts: Options) -> Result[Identity, String] effects { Async } {
-  parse_identity((await stream_query(r, w, "*IDN?", opts))?)
+  parse_identity(await stream_query(r, w, "*IDN?", opts)?)
 }
 
 pub async fn stream_reset[W: Writer](w: W, opts: Options) -> Result[Unit, String] effects { Async } {
@@ -734,11 +738,11 @@ pub async fn stream_reset[W: Writer](w: W, opts: Options) -> Result[Unit, String
 }
 
 pub async fn stream_opc[R: Reader, W: Writer](r: R, w: W, opts: Options) -> Result[Bool, String] effects { Async } {
-  parse_opc((await stream_query(r, w, "*OPC?", opts))?)
+  parse_opc(await stream_query(r, w, "*OPC?", opts)?)
 }
 
 pub async fn stream_next_error[R: Reader, W: Writer](r: R, w: W, opts: Options) -> Result[ScpiError, String] effects { Async } {
-  parse_error((await stream_query(r, w, "SYST:ERR?", opts))?)
+  parse_error(await stream_query(r, w, "SYST:ERR?", opts)?)
 }
 
 pub async fn stream_drain_errors[R: Reader, W: Writer](r: R, w: W, opts: Options, max_count: Int) -> Result[Array[ScpiError], String] effects { Async } {
@@ -747,7 +751,7 @@ pub async fn stream_drain_errors[R: Reader, W: Writer](r: R, w: W, opts: Options
   }
   let mut errors: Array[ScpiError] = []
   for _ in 0..<max_count {
-    let e = (await stream_next_error(r, w, opts))?
+    let e = await stream_next_error(r, w, opts)?
     if e.is_ok() {
       return Ok(errors)
     }
@@ -757,35 +761,35 @@ pub async fn stream_drain_errors[R: Reader, W: Writer](r: R, w: W, opts: Options
 }
 
 pub async fn stream_query_f64[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[F64, String] effects { Async } {
-  parse_f64((await stream_query(r, w, command, opts))?)
+  parse_f64(await stream_query(r, w, command, opts)?)
 }
 
 pub async fn stream_query_array[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Array[F64], String] effects { Async } {
-  parse_array((await stream_query(r, w, command, opts))?)
+  parse_array(await stream_query(r, w, command, opts)?)
 }
 
 pub async fn stream_query_quantity[R: Reader, W: Writer, Q](r: R, w: W, command: String, opts: Options, convert: fn(F64) -> Q) -> Result[Q, String] effects { Async } {
-  Ok(convert((await stream_query_f64(r, w, command, opts))?))
+  Ok(convert(await stream_query_f64(r, w, command, opts)?))
 }
 
 pub async fn stream_query_voltage[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Volt], String] effects { Async } {
-  parse_voltage((await stream_query(r, w, command, opts))?)
+  parse_voltage(await stream_query(r, w, command, opts)?)
 }
 
 pub async fn stream_query_current[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Ampere], String] effects { Async } {
-  parse_current((await stream_query(r, w, command, opts))?)
+  parse_current(await stream_query(r, w, command, opts)?)
 }
 
 pub async fn stream_query_resistance[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Ohm], String] effects { Async } {
-  parse_resistance((await stream_query(r, w, command, opts))?)
+  parse_resistance(await stream_query(r, w, command, opts)?)
 }
 
 pub async fn stream_query_frequency[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Hz], String] effects { Async } {
-  parse_frequency((await stream_query(r, w, command, opts))?)
+  parse_frequency(await stream_query(r, w, command, opts)?)
 }
 
 pub async fn stream_query_temperature_c[R: Reader, W: Writer](r: R, w: W, command: String, opts: Options) -> Result[Quantity[F64, Celsius], String] effects { Async } {
-  parse_temperature_c((await stream_query(r, w, command, opts))?)
+  parse_temperature_c(await stream_query(r, w, command, opts)?)
 }
 
 // ---------------------------------------------------------------- async Serial transport (policy-enforced)
@@ -815,7 +819,7 @@ pub async fn serial_query(port: SerialPort, command: String, opts: Options) -> R
   let delim = if o.terminator == "\r" { 13 } else { 10 }
   let mut buf: Array[Int] = []
   while buf.len() < o.max_response_bytes {
-    let chunk = (await Serial.read(port, 1))?
+    let chunk = await Serial.read(port, 1)?
     if chunk.is_empty() {
       return Err("serial port closed before SCPI response terminator")
     }

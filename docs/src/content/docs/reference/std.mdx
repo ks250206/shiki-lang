@@ -1,6 +1,6 @@
 ---
 title: 標準ライブラリ
-description: 全 107 の std モジュールと 29 の組み込み型（978 メソッド）の公式 API リファレンス。カテゴリ別・ターゲット別フィルタ、横断検索、型ごとのフィールド/バリアント表、実行可能なコード例と Playground リンクを備えます。
+description: 全 109 の std モジュールと 29 の組み込み型（978 メソッド）の公式 API リファレンス。カテゴリ別・ターゲット別フィルタ、横断検索、型ごとのフィールド/バリアント表、実行可能なコード例と Playground リンクを備えます。
 tableOfContents: false
 ---
 
@@ -63,6 +63,10 @@ fn main() -> Result[Unit, String] effects { Console } {
 ```
 
 自分の型でメソッドを定義する場合は[トレイトとメソッド](../../next/traits/)を、標準ライブラリに API を追加する場合は[標準 API の設計規約](https://github.com/ks250206/shiki-lang/blob/main/specification/0067-stdlib-api.md)を参照してください。
+
+## Shiki で書かれた組み込み
+
+`WebFormat` の `encode`、`decode`、`query`、`form`、`cookie` は `std.webformat` に、`Ident` の `ulid_encode`、`ulid_decode`、`ulid_new`、`ulid_next`、`uuid_stamp`、`uuid_name`、`nanoid_step`、`nanoid` は `std.ident` に Shiki で書かれています。`WebFormat.encode(s)` と書いたファイルはこのモジュールを暗黙に import するため、`import` は不要です。インタプリタ、ネイティブ、WASI、JavaScript が同じ実装を実行するので、結果とエラーの文言はターゲットによらず同じです。どちらも Cargo の機能を使わないため、`shiki runtime fetch` なしにオフラインでネイティブと WASI にビルドできます。バイト数の上限は `Bytes.utf8` と同じで、WASI では 1 MiB、その他は 16 MiB です。REPL でも同じです。同じ名前の型・関数・定数を宣言したファイル、`import a.{WebFormat}` で同じ名前を選んだファイル、前の REPL 入力で同じ名前を定義したセッションでは暗黙の import は起きません。ローカル変数 `WebFormat` はその変数を指し、どこでも変数として使うならモジュールはリンクされません。`shiki prove` と `--profile strict` はこれらのモジュールの関数を検証対象に含めません。どの組み込みを Rust に残すかは [ADR 0291](https://github.com/ks250206/shiki-lang/blob/main/specification/0291-pure-stdlib-and-higher-order-methods-in-shiki.md) にあります。
 
 ## 入出力と実行環境
 

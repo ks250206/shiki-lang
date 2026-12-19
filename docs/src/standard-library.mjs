@@ -48,13 +48,13 @@ const MODULE_CATEGORY = {
   serde: 'formats', xml: 'formats',
   // web
   cache: 'web', email: 'web', html: 'web', http: 'web', ip: 'web',
-  mime: 'web', net: 'web', session: 'web', template: 'web', url: 'web', web: 'web',
+  mime: 'web', net: 'web', session: 'web', template: 'web', url: 'web', web: 'web', webformat: 'web',
   // system
   cli: 'system', cron: 'system', db: 'system', diag: 'system', env: 'system', eventstore: 'system',
   fs: 'system', i18n: 'system', log: 'system', path: 'system', process: 'system',
   retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
   // crypto
-  crypto: 'crypto', hash: 'crypto', jwt: 'crypto', nanoid: 'crypto',
+  crypto: 'crypto', hash: 'crypto', ident: 'crypto', jwt: 'crypto', nanoid: 'crypto',
   otp: 'crypto', random: 'crypto', ulid: 'crypto', uuid: 'crypto',
   // math
   control: 'math', expr: 'math', geometry: 'math', interp: 'math', linalg: 'math',
@@ -75,6 +75,7 @@ const MODULE_CATEGORY = {
 
 const descriptions = {
   url: ['web-apps', 'UTF-8 のパーセント符号化と、キーの重複や順序を保つクエリ文字列の解析・組み立て。'],
+  webformat: ['web-apps', 'Shiki で書いた WebFormat 組み込み。パーセント符号化、クエリとフォームの復号、multipart/form-data、Cookie の値をすべてのターゲットで同じ結果にします。'],
   html: ['web-apps', 'HTML の特殊文字のエスケープと、テキストを挿入するテンプレート。'],
   session: ['web-apps', '有効期限と HMAC-SHA256 署名の付いた Cookie の値を発行・検証します。'],
   http: ['http-server', 'HTTP の要求・応答、JSON、バイナリ本文、ルーティングとミドルウェアを純粋な関数で扱います。'],
@@ -112,6 +113,7 @@ const descriptions = {
   signal: ['timeseries', '時刻と欠損値を扱う時系列、ピーク検出、Savitzky–Golay 平滑化・微分、ベースライン補正。'],
   time: ['daylight', '暦日、時刻と期間を扱います。地域の時刻は夏時間の切り替え時に候補が 0 件や 2 件になることがあります。'],
   uuid: ['crypto', 'UUID と文字列・バイト列の変換、v3・v5 の名前ベース UUID、nil・max と版の取得。v4 はホストの乱数を使い、v4_from と v7 では乱数を呼び出し側が渡します。'],
+  ident: ['crypto', 'Shiki で書いた Ident 組み込み。ULID の Crockford Base32 と単調増加、UUID の版の刻印と名前ベース UUID、nanoid の棄却法をすべてのターゲットで同じ結果にします。乱数は呼び出し側が渡します。'],
   ulid: ['crypto', '時刻順に並ぶ 26 文字の ULID。Crockford Base32 の解析・変換と、同じミリ秒でも単調に増える生成器を備えます。'],
   nanoid: ['crypto', '文字の種類と長さを指定できる短い乱数 ID。剰余による偏りのない棄却法で文字を選びます。'],
   math: ['numerics', '逆双曲線・数値安定関数、特殊関数（erf、gamma、beta、不完全ガンマ・ベータ）、整数論（冪剰余・逆元・素因数分解・篩）と等間隔数列。'],

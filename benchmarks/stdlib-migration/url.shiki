@@ -1,0 +1,12 @@
+// std.url component encode/decode round trips (ADR 0291).
+import std.url
+fn main() {
+  let parts = ["plain-ascii_component.~", "a b&c=d/e?f#g", "日本語のパス", "100% sure + more"]
+  let mut n = 0
+  for i in 0..<100 {
+    let s = parts[i % 4]
+    let e = url.encode(s).unwrap()
+    n += url.decode(e).unwrap().len()
+  }
+  assert n > 0
+}

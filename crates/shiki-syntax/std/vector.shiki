@@ -419,12 +419,12 @@ impl Index {
       rows = rows.insert(ids[r], r)
     }
     Ok(Index {
-        dim: dim,
-        metric: self.metric,
-        labels: ids.slice(0, last).unwrap_or([]),
-        vectors: values.slice(0, last * dim).unwrap_or([]),
-        rows: rows,
-      })
+      dim: dim,
+      metric: self.metric,
+      labels: ids.slice(0, last).unwrap_or([]),
+      vectors: values.slice(0, last * dim).unwrap_or([]),
+      rows: rows,
+    })
   }
 
   // Exact top-k. Returns fewer than k hits only when the index is smaller.
@@ -434,14 +434,14 @@ impl Index {
 
   pub fn to_json(self: Self) -> Result[String, String] {
     Json.encode(FlatDoc {
-        format: format_name(),
-        version: format_version(),
-        kind: "flat",
-        metric: metric_name(self.metric),
-        dim: self.dim,
-        ids: self.labels,
-        vectors: self.vectors,
-      })
+      format: format_name(),
+      version: format_version(),
+      kind: "flat",
+      metric: metric_name(self.metric),
+      dim: self.dim,
+      ids: self.labels,
+      vectors: self.vectors,
+    })
   }
 }
 
@@ -527,21 +527,21 @@ pub fn hnsw(dim: Int, metric: Metric, config: HnswConfig) -> Result[HnswIndex, S
   check_dim(dim)?
   check_config(config)?
   Ok(HnswIndex {
-      dim: dim,
-      metric: metric,
-      config: config,
-      labels: [],
-      vectors: [],
-      levels: [],
-      base: [],
-      links: [],
-      deleted: [],
-      rows: Map.new(),
-      entry: -1,
-      top: 0,
-      state: pm_seed(config.seed),
-      live: 0,
-    })
+    dim: dim,
+    metric: metric,
+    config: config,
+    labels: [],
+    vectors: [],
+    levels: [],
+    base: [],
+    links: [],
+    deleted: [],
+    rows: Map.new(),
+    entry: -1,
+    top: 0,
+    state: pm_seed(config.seed),
+    live: 0,
+  })
 }
 
 // Lower is closer: the Euclidean distance for L2 (not its square, so that
@@ -757,21 +757,21 @@ fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) ->
     }
   }
   Ok(HnswIndex {
-      dim: h.dim,
-      metric: h.metric,
-      config: h.config,
-      labels: labels,
-      vectors: flat_vecs,
-      levels: levels,
-      base: base,
-      links: links,
-      deleted: deleted,
-      rows: rows,
-      entry: entry,
-      top: top,
-      state: state,
-      live: live,
-    })
+    dim: h.dim,
+    metric: h.metric,
+    config: h.config,
+    labels: labels,
+    vectors: flat_vecs,
+    levels: levels,
+    base: base,
+    links: links,
+    deleted: deleted,
+    rows: rows,
+    entry: entry,
+    top: top,
+    state: state,
+    live: live,
+  })
 }
 
 fn graph_of(h: HnswIndex) -> Graph {
@@ -864,11 +864,11 @@ impl HnswIndex {
     let mut deleted = self.deleted
     deleted[r] = true
     Ok(HnswIndex {
-        dim: self.dim, metric: self.metric, config: self.config,
-        labels: self.labels, vectors: self.vectors, levels: self.levels, base: self.base,
-        links: self.links, deleted: deleted, rows: self.rows.remove(id),
-        entry: self.entry, top: self.top, state: self.state, live: self.live - 1,
-      })
+      dim: self.dim, metric: self.metric, config: self.config,
+      labels: self.labels, vectors: self.vectors, levels: self.levels, base: self.base,
+      links: self.links, deleted: deleted, rows: self.rows.remove(id),
+      entry: self.entry, top: self.top, state: self.state, live: self.live - 1,
+    })
   }
 
   // Rebuild from the live vectors in insertion order with the original seed.
@@ -899,24 +899,24 @@ impl HnswIndex {
 
   pub fn to_json(self: Self) -> Result[String, String] {
     Json.encode(HnswDoc {
-        format: format_name(),
-        version: format_version(),
-        kind: "hnsw",
-        metric: metric_name(self.metric),
-        dim: self.dim,
-        m: self.config.m,
-        ef_construction: self.config.ef_construction,
-        ef_search: self.config.ef_search,
-        seed: self.config.seed,
-        state: self.state,
-        entry: self.entry,
-        top: self.top,
-        ids: self.labels,
-        vectors: self.vectors,
-        levels: self.levels,
-        links: self.links,
-        deleted: self.deleted,
-      })
+      format: format_name(),
+      version: format_version(),
+      kind: "hnsw",
+      metric: metric_name(self.metric),
+      dim: self.dim,
+      m: self.config.m,
+      ef_construction: self.config.ef_construction,
+      ef_search: self.config.ef_search,
+      seed: self.config.seed,
+      state: self.state,
+      entry: self.entry,
+      top: self.top,
+      ids: self.labels,
+      vectors: self.vectors,
+      levels: self.levels,
+      links: self.links,
+      deleted: self.deleted,
+    })
   }
 }
 
@@ -1079,10 +1079,10 @@ pub fn hnsw_from_json(text: String) -> Result[HnswIndex, String] {
     }
   }
   Ok(HnswIndex {
-      dim: doc.dim, metric: metric, config: config,
-      labels: doc.ids, vectors: doc.vectors, levels: doc.levels, base: base, links: doc.links,
-      deleted: doc.deleted, rows: rows, entry: doc.entry, top: doc.top, state: doc.state, live: live,
-    })
+    dim: doc.dim, metric: metric, config: config,
+    labels: doc.ids, vectors: doc.vectors, levels: doc.levels, base: base, links: doc.links,
+    deleted: doc.deleted, rows: rows, entry: doc.entry, top: doc.top, state: doc.state, live: live,
+  })
 }
 
 // --- Text chunking ----------------------------------------------------------------
@@ -1126,7 +1126,7 @@ fn make_chunk(strs: Array[String], start: Int, end: Int) -> Chunk {
 
 fn is_space(c: Char) -> Bool {
   c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\u{3000}' || c == '\u{000B}' ||
-  c == '\u{000C}' || c == '\u{00A0}'
+    c == '\u{000C}' || c == '\u{00A0}'
 }
 
 // Fixed windows of `size` characters; consecutive chunks share `overlap`.
@@ -1288,7 +1288,7 @@ fn is_opener(c: Char) -> Bool {
 
 fn is_closer(c: Char) -> Bool {
   c == '」' || c == '』' || c == '）' || c == ')' || c == '"' || c == '\'' || c == '”' ||
-  c == '’' || c == '】' || c == '〕' || c == ']'
+    c == '’' || c == '】' || c == '〕' || c == ']'
 }
 
 fn sentence_spans(cs: Array[Char]) -> Array[(Int, Int)] {
@@ -1364,28 +1364,28 @@ pub enum Analyzer { Whitespace, Bigram, Unigram }
 
 fn is_cjk(c: Char) -> Bool {
   (c >= '\u{3040}' && c <= '\u{30FF}' && c != '\u{30FB}') ||
-  (c >= '\u{3400}' && c <= '\u{4DBF}') ||
-  (c >= '\u{4E00}' && c <= '\u{9FFF}') ||
-  (c >= '\u{F900}' && c <= '\u{FAFF}') ||
-  (c >= '\u{AC00}' && c <= '\u{D7AF}') ||
-  (c >= '\u{1100}' && c <= '\u{11FF}') ||
-  (c >= '\u{FF66}' && c <= '\u{FF9F}') ||
-  (c >= '\u{20000}' && c <= '\u{3FFFF}')
+    (c >= '\u{3400}' && c <= '\u{4DBF}') ||
+    (c >= '\u{4E00}' && c <= '\u{9FFF}') ||
+    (c >= '\u{F900}' && c <= '\u{FAFF}') ||
+    (c >= '\u{AC00}' && c <= '\u{D7AF}') ||
+    (c >= '\u{1100}' && c <= '\u{11FF}') ||
+    (c >= '\u{FF66}' && c <= '\u{FF9F}') ||
+    (c >= '\u{20000}' && c <= '\u{3FFFF}')
 }
 
 fn is_separator(c: Char) -> Bool {
   c <= ' ' ||
-  (c >= '!' && c <= '/') ||
-  (c >= ':' && c <= '@') ||
-  (c >= '[' && c <= '`') ||
-  (c >= '{' && c <= '\u{BF}') ||
-  (c >= '\u{2000}' && c <= '\u{206F}') ||
-  (c >= '\u{3000}' && c <= '\u{303F}') ||
-  c == '\u{30FB}' ||
-  (c >= '\u{FF01}' && c <= '\u{FF0F}') ||
-  (c >= '\u{FF1A}' && c <= '\u{FF20}') ||
-  (c >= '\u{FF3B}' && c <= '\u{FF40}') ||
-  (c >= '\u{FF5B}' && c <= '\u{FF65}')
+    (c >= '!' && c <= '/') ||
+    (c >= ':' && c <= '@') ||
+    (c >= '[' && c <= '`') ||
+    (c >= '{' && c <= '\u{BF}') ||
+    (c >= '\u{2000}' && c <= '\u{206F}') ||
+    (c >= '\u{3000}' && c <= '\u{303F}') ||
+    c == '\u{30FB}' ||
+    (c >= '\u{FF01}' && c <= '\u{FF0F}') ||
+    (c >= '\u{FF1A}' && c <= '\u{FF20}') ||
+    (c >= '\u{FF3B}' && c <= '\u{FF40}') ||
+    (c >= '\u{FF5B}' && c <= '\u{FF65}')
 }
 
 fn emit_cjk(out: Array[String], run: Array[String], bigram: Bool) -> Array[String] {
@@ -1487,17 +1487,17 @@ pub fn bm25(options: Bm25Options) -> Result[Bm25Index, String] {
     return Err("bm25 b must be in 0..=1")
   }
   Ok(Bm25Index {
-      options: options,
-      labels: [],
-      lengths: [],
-      terms: [],
-      live: [],
-      rows: Map.new(),
-      postings: Map.new(),
-      total_length: 0,
-      total_postings: 0,
-      count: 0,
-    })
+    options: options,
+    labels: [],
+    lengths: [],
+    terms: [],
+    live: [],
+    rows: Map.new(),
+    postings: Map.new(),
+    total_length: 0,
+    total_postings: 0,
+    count: 0,
+  })
 }
 
 fn bm25_add_all(ix: Bm25Index, ids: Array[String], texts: Array[String]) -> Result[Bm25Index, String] {
@@ -1550,17 +1550,17 @@ fn bm25_add_all(ix: Bm25Index, ids: Array[String], texts: Array[String]) -> Resu
     total_length += tokens.len()
   }
   Ok(Bm25Index {
-      options: ix.options,
-      labels: all_ids,
-      lengths: lengths,
-      terms: terms,
-      live: live,
-      rows: rows,
-      postings: postings,
-      total_length: total_length,
-      total_postings: total_postings,
-      count: ix.count + ids.len(),
-    })
+    options: ix.options,
+    labels: all_ids,
+    lengths: lengths,
+    terms: terms,
+    live: live,
+    rows: rows,
+    postings: postings,
+    total_length: total_length,
+    total_postings: total_postings,
+    count: ix.count + ids.len(),
+  })
 }
 
 fn bm25_search(ix: Bm25Index, query: String, k: Int) -> Result[Array[SearchHit], String] {
@@ -1642,17 +1642,17 @@ impl Bm25Index {
     terms[slot] = []
     live[slot] = false
     Ok(Bm25Index {
-        options: self.options,
-        labels: self.labels,
-        lengths: self.lengths,
-        terms: terms,
-        live: live,
-        rows: self.rows.remove(id),
-        postings: postings,
-        total_length: self.total_length - self.lengths[slot],
-        total_postings: self.total_postings - removed,
-        count: self.count - 1,
-      })
+      options: self.options,
+      labels: self.labels,
+      lengths: self.lengths,
+      terms: terms,
+      live: live,
+      rows: self.rows.remove(id),
+      postings: postings,
+      total_length: self.total_length - self.lengths[slot],
+      total_postings: self.total_postings - removed,
+      count: self.count - 1,
+    })
   }
 
   // Okapi BM25 with idf = ln(1 + (N - df + 0.5) / (df + 0.5)). Only

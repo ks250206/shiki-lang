@@ -39,11 +39,15 @@ fn char_reference(body: Array[Char]) -> Option[Char] {
   let hex = body.len() > 0 && (body[0] == 'x' || body[0] == 'X')
   let radix = if hex { 16 } else { 10 }
   let mut first = if hex { 1 } else { 0 }
-  if first >= body.len() { return None }
+  if first >= body.len() {
+    return None
+  }
   // Leading zeros are allowed (`&#000065;`); they do not count toward
   // the eight digits that bound the value.
   while first + 1 < body.len() && body[first] == '0' { first += 1 }
-  if body.len() - first > 8 { return None }
+  if body.len() - first > 8 {
+    return None
+  }
   let mut code = 0
   for k in first..<body.len() {
     code = code * radix + body[k].to_digit(radix)?
@@ -51,12 +55,16 @@ fn char_reference(body: Array[Char]) -> Option[Char] {
   // XML 1.0 Char: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
   let allowed = code == 9 || code == 10 || code == 13 || (code >= 32 && code <= 55295) ||
     (code >= 57344 && code <= 65533) || (code >= 65536 && code <= 1114111)
-  if !allowed { return None }
+  if !allowed {
+    return None
+  }
   code.to_char()
 }
 
 fn decode_references(s: String, strict: Bool) -> Result[String, String] {
-  if !s.contains("&") { return Ok(s) }
+  if !s.contains("&") {
+    return Ok(s)
+  }
   let cs = s.chars().collect()
   let n = cs.len()
   let mut parts: Array[String] = []
@@ -74,7 +82,9 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
     // for at most one `&`, so decoding stays linear.
     while j < n && cs[j] != ';' && cs[j] != '&' && cs[j] != '<' && !cs[j].is_whitespace() { j += 1 }
     if j >= n || cs[j] != ';' {
-      if strict { return Err("unescaped '&' in XML text; write &amp;") }
+      if strict {
+        return Err("unescaped '&' in XML text; write &amp;")
+      }
       run = run.push(c)
       i += 1
       continue
@@ -96,7 +106,9 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
       },
       None => {
         if strict {
-          if name.starts_with("#") { return Err("invalid XML character reference: &" + name + ";") }
+          if name.starts_with("#") {
+            return Err("invalid XML character reference: &" + name + ";")
+          }
           return Err("unknown XML entity: &" + name + ";")
         }
         run = run.push(c)
@@ -115,7 +127,9 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
 impl Element {
   pub fn attr(self: Self, name: String) -> Option[String] {
     for pair in self.attrs {
-      if pair.0 == name { return Some(pair.1) }
+      if pair.0 == name {
+        return Some(pair.1)
+      }
     }
     None
   }
@@ -163,7 +177,9 @@ fn collect_text(el: Element, acc: Deque[String]) -> Deque[String] {
 
 fn sanitize_xml_name(name: String) -> String {
   let cs = name.chars().collect()
-  if cs.is_empty() { return "_" }
+  if cs.is_empty() {
+    return "_"
+  }
   let mut valid = is_name_start_char(cs[0])
   if valid {
     for k in 1..<cs.len() {
@@ -173,7 +189,9 @@ fn sanitize_xml_name(name: String) -> String {
       }
     }
   }
-  if valid { return name }
+  if valid {
+    return name
+  }
   let mut out: Array[Char] = []
   if !is_name_start_char(cs[0]) {
     out = out.push('_')
@@ -221,9 +239,13 @@ fn is_ws(c: Char) -> Bool {
 
 // XML 1.0 (5th ed.) NameStartChar.
 fn is_name_start_char(c: Char) -> Bool {
-  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' { return true }
+  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' {
+    return true
+  }
   let code = c.to_int()
-  if code < 192 { return false }
+  if code < 192 {
+    return false
+  }
   (code >= 0xC0 && code <= 0xD6) || (code >= 0xD8 && code <= 0xF6) ||
     (code >= 0xF8 && code <= 0x2FF) || (code >= 0x370 && code <= 0x37D) ||
     (code >= 0x37F && code <= 0x1FFF) || (code >= 0x200C && code <= 0x200D) ||
@@ -234,8 +256,12 @@ fn is_name_start_char(c: Char) -> Bool {
 
 // XML 1.0 (5th ed.) NameChar.
 fn is_name_char(c: Char) -> Bool {
-  if is_name_start_char(c) { return true }
-  if (c >= '0' && c <= '9') || c == '-' || c == '.' { return true }
+  if is_name_start_char(c) {
+    return true
+  }
+  if (c >= '0' && c <= '9') || c == '-' || c == '.' {
+    return true
+  }
   let code = c.to_int()
   code == 0xB7 || (code >= 0x0300 && code <= 0x036F) || (code >= 0x203F && code <= 0x2040)
 }
@@ -272,7 +298,9 @@ fn skip_comment_or_pi(cs: Array[Char], pos: Int) -> Result[Int, String] {
     let mut j = pos + 4
     while j + 2 < n {
       if cs[j] == '-' && cs[j + 1] == '-' {
-        if cs[j + 2] == '>' { return Ok(j + 3) }
+        if cs[j + 2] == '>' {
+          return Ok(j + 3)
+        }
         return Err("XML comment cannot contain '--'")
       }
       j += 1
@@ -282,7 +310,9 @@ fn skip_comment_or_pi(cs: Array[Char], pos: Int) -> Result[Int, String] {
   if is_pi_start(cs, pos) {
     let mut j = pos + 2
     while j + 1 < n {
-      if cs[j] == '?' && cs[j + 1] == '>' { return Ok(j + 2) }
+      if cs[j] == '?' && cs[j + 1] == '>' {
+        return Ok(j + 2)
+      }
       j += 1
     }
     return Err("unterminated XML processing instruction")
@@ -303,16 +333,22 @@ fn skip_misc(cs: Array[Char], pos: Int) -> Result[Int, String] {
 
 fn parse_name(slice: fn(Int, Int) -> String, cs: Array[Char], pos: Int) -> Result[(String, Int), String] {
   let n = cs.len()
-  if pos >= n || !is_name_start_char(cs[pos]) { return Err("expected XML identifier") }
+  if pos >= n || !is_name_start_char(cs[pos]) {
+    return Err("expected XML identifier")
+  }
   let mut end = pos + 1
   while end < n && is_name_char(cs[end]) { end += 1 }
   Ok((slice(pos, end), end))
 }
 
 fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, depth: Int) -> Result[(Element, Int), String] {
-  if depth > 64 { return Err("XML nesting depth exceeded") }
+  if depth > 64 {
+    return Err("XML nesting depth exceeded")
+  }
   let n = cs.len()
-  if start >= n || cs[start] != '<' { return Err("expected '<'") }
+  if start >= n || cs[start] != '<' {
+    return Err("expected '<'")
+  }
   let (name, i0) = parse_name(slice, cs, start + 1)?
   let mut i = i0
   let mut attrs: Array[(String, String)] = []
@@ -321,21 +357,29 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
     let before_ws = i
     i = skip_ws(cs, i)
     let had_ws = i > before_ws
-    if i >= n { return Err("unterminated XML start tag") }
+    if i >= n {
+      return Err("unterminated XML start tag")
+    }
     if cs[i] == '>' {
       i += 1
       break
     }
     if cs[i] == '/' {
-      if i + 1 >= n || cs[i + 1] != '>' { return Err("expected '/>'") }
+      if i + 1 >= n || cs[i + 1] != '>' {
+        return Err("expected '/>'")
+      }
       self_closing = true
       i += 2
       break
     }
-    if !had_ws { return Err("expected whitespace before XML attribute") }
+    if !had_ws {
+      return Err("expected whitespace before XML attribute")
+    }
     let (aname, after_name) = parse_name(slice, cs, i)?
     i = skip_ws(cs, after_name)
-    if i >= n || cs[i] != '=' { return Err("expected '=' after XML attribute") }
+    if i >= n || cs[i] != '=' {
+      return Err("expected '=' after XML attribute")
+    }
     i = skip_ws(cs, i + 1)
     if i >= n || (cs[i] != '"' && cs[i] != '\'') {
       return Err("expected quoted XML attribute value")
@@ -344,10 +388,14 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
     i += 1
     let val_start = i
     while i < n && cs[i] != quote {
-      if cs[i] == '<' { return Err("'<' is not allowed in XML attribute value") }
+      if cs[i] == '<' {
+        return Err("'<' is not allowed in XML attribute value")
+      }
       i += 1
     }
-    if i >= n { return Err("unterminated XML attribute value") }
+    if i >= n {
+      return Err("unterminated XML attribute value")
+    }
     let val = decode_references(slice(val_start, i), true)?
     attrs = attrs.push((aname, val))
     i += 1
@@ -358,13 +406,17 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
       for b in 1..<na {
         let kb = attrs[b].0
         for a in 0..<b {
-          if attrs[a].0 == kb { return Err("duplicate XML attribute: " + kb) }
+          if attrs[a].0 == kb {
+            return Err("duplicate XML attribute: " + kb)
+          }
         }
       }
     } else {
       let mut seen: Set[String] = Set.new()
       for p in attrs {
-        if seen.contains(p.0) { return Err("duplicate XML attribute: " + p.0) }
+        if seen.contains(p.0) {
+          return Err("duplicate XML attribute: " + p.0)
+        }
         seen = seen.insert(p.0)
       }
     }
@@ -374,12 +426,18 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
   }
   let mut children: Array[Node] = []
   loop {
-    if i >= n { return Err("unclosed XML element: " + name) }
+    if i >= n {
+      return Err("unclosed XML element: " + name)
+    }
     if is_close_tag(cs, i) {
       let (close_name, after_close) = parse_name(slice, cs, i + 2)?
-      if close_name != name { return Err("mismatched XML closing tag: expected </" + name + ">") }
+      if close_name != name {
+        return Err("mismatched XML closing tag: expected </" + name + ">")
+      }
       let end = skip_ws(cs, after_close)
-      if end >= n || cs[end] != '>' { return Err("expected '>' in closing tag") }
+      if end >= n || cs[end] != '>' {
+        return Err("expected '>' in closing tag")
+      }
       return Ok((Element { name: name, attrs: attrs, children: children }, end + 1))
     }
     if is_comment_start(cs, i) || is_pi_start(cs, i) {
@@ -388,7 +446,9 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
       let body = i + 9
       let mut j = body
       while j + 2 < n && !(cs[j] == ']' && cs[j + 1] == ']' && cs[j + 2] == '>') { j += 1 }
-      if j + 2 >= n { return Err("unterminated XML CDATA section") }
+      if j + 2 >= n {
+        return Err("unterminated XML CDATA section")
+      }
       // CDATA content is literal: no entity decoding.
       children = children.push(Text(slice(body, j)))
       i = j + 3
@@ -400,14 +460,18 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
       let text_start = i
       while i < n && cs[i] != '<' { i += 1 }
       let raw = slice(text_start, i)
-      if raw.contains("]]>") { return Err("']]>' is not allowed in XML character data") }
+      if raw.contains("]]>") {
+        return Err("']]>' is not allowed in XML character data")
+      }
       children = children.push(Text(decode_references(raw, true)?))
     }
   }
 }
 
 fn split_blocks(s: String, len: Int, block: Int, out: Array[String]) -> Array[String] {
-  if len <= block { return out.push(s) }
+  if len <= block {
+    return out.push(s)
+  }
   let half_blocks = (len + block - 1) / block / 2
   let mid = half_blocks * block
   let left = s.substring(0, mid).unwrap_or("")
@@ -417,7 +481,9 @@ fn split_blocks(s: String, len: Int, block: Int, out: Array[String]) -> Array[St
 }
 
 pub fn parse(text: String) -> Result[Element, String] {
-  if text.byte_len() > 262144 { return Err("XML input exceeds 256 KiB") }
+  if text.byte_len() > 262144 {
+    return Err("XML input exceeds 256 KiB")
+  }
   let is_ascii = text.len() == text.byte_len()
   let cs = text.chars().collect()
   let n = cs.len()
@@ -427,7 +493,9 @@ pub fn parse(text: String) -> Result[Element, String] {
     let block = if is_ascii { 8192 } else { 512 }
     let chunks = split_blocks(text, n, block, [])
     fn(a: Int, b: Int) {
-      if a >= b { return "" }
+      if a >= b {
+        return ""
+      }
       let bi = a / block
       let bj = (b - 1) / block
       let off_a = a - bi * block
@@ -444,6 +512,8 @@ pub fn parse(text: String) -> Result[Element, String] {
   let start = skip_misc(cs, 0)?
   let (root, after) = parse_element(slice, cs, start, 0)?
   let end = skip_misc(cs, after)?
-  if end != cs.len() { return Err("trailing content after root XML element") }
+  if end != cs.len() {
+    return Err("trailing content after root XML element")
+  }
   Ok(root)
 }

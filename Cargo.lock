@@ -2941,6 +2941,7 @@ dependencies = [
  "jiff-tzdb",
  "libc",
  "lsp-server",
+ "object 0.40.0",
  "pathdiff",
  "pbkdf2",
  "semver",
@@ -2948,6 +2949,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shiki-interpreter",
+ "shiki-rt",
  "shiki-syntax",
  "tempfile",
  "toml_edit",
@@ -3003,6 +3005,7 @@ dependencies = [
  "serde_json",
  "serial2",
  "sha2 0.10.9",
+ "shiki-rt",
  "shiki-syntax",
  "stacker",
  "str0m",
@@ -3022,9 +3025,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "shiki-rt"
+version = "1.44.0-dev"
+
+[[package]]
 name = "shiki-syntax"
 version = "1.44.0-dev"
 dependencies = [
+ "serde",
  "serde_json",
  "stacker",
  "unicode-ident",

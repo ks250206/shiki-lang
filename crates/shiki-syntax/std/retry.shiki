@@ -21,11 +21,15 @@ pub fn backoff_options(max_attempts: Int, base_ms: Int, max_ms: Int, seed: Int) 
 
 // Compute delay (in milliseconds) before retry `attempt` (0-indexed: 0 = before 2nd try).
 pub fn delay_ms(opts: BackoffOptions, attempt: Int) -> Result[Int, String] {
-  if attempt < 0 || attempt >= opts.max_attempts { return Err("attempt out of range") }
+  if attempt < 0 || attempt >= opts.max_attempts {
+    return Err("attempt out of range")
+  }
   let shift = if attempt > 20 { 20 } else { attempt }
   let raw = opts.base_ms.checked_mul(1 << shift).unwrap_or(opts.max_ms)
   let cap = if raw > opts.max_ms { opts.max_ms } else { raw }
-  if cap == 0 { return Ok(0) }
+  if cap == 0 {
+    return Ok(0)
+  }
   let u = random.uniform(opts.seed ^ (attempt * 2654435761 + 1), 1)?[0]
   // Full jitter in [cap / 2, cap].
   let half = cap / 2
@@ -52,7 +56,7 @@ pub async fn run_async[T](opts: BackoffOptions, op: async fn(Int) -> Result[T, S
         if attempt + 1 < opts.max_attempts {
           let wait = delay_ms(opts, attempt)?
           if wait > 0 {
-            let _ = (await Task.sleep(wait))?
+            let _ = await Task.sleep(wait)?
           }
         }
       }
@@ -83,7 +87,9 @@ impl TokenBucket {
   }
 
   pub fn allow(self: Self, cost: F64, now_ms: Int) -> Result[(Bool, Self), String] {
-    if !cost.is_finite() || cost < 0.0 { return Err("token cost must be finite and non-negative") }
+    if !cost.is_finite() || cost < 0.0 {
+      return Err("token cost must be finite and non-negative")
+    }
     let avail = self.available(now_ms)
     let next_time = if now_ms > self.last_ms { now_ms } else { self.last_ms }
     if avail >= cost {

@@ -1,388 +1,3 @@
-// Shared C99 value primitives. CLIF owns control flow and selects the
-// live registers on each edge. No process-global JIT state.
-#include <assert.h>
-#include <inttypes.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#ifdef SHIKI_JIT
-typedef uint32_t U;
-typedef struct {
-  U file, start, end;
-} Span;
-typedef struct {
-  U code;
-  Span span;
-  const char *message;
-  size_t len;
-  U frame;
-} Trap;
-typedef struct {
-  U depth;
-  const void *cancel;
-  U frame;
-} Context;
-#define shiki_rt_trap shiki_jit_trap
-extern U shiki_rt_trap(Context *, const Trap *);
-#endif
-typedef struct Header Header;
-typedef struct Slot Slot;
-struct Slot {
-  int64_t word;
-  U kind, borrowed, inner;
-  Header *owner;
-  const void *ptr;
-  union {
-    size_t len;
-    int64_t payload;
-  } u;
-};
-enum {
-  UNIT,
-  INTEGER,
-  BOOLEAN,
-  TEXT,
-  ARRAY,
-  RECORD,
-  VARIANT,
-  ENV,
-  CLOSURE,
-  DYN,
-  TAG,
-  INLINE,
-  /* Null-pointer niche `Option[T]` (T: String/Array/non-Option boxed ADT).
-     No discriminant is stored: `owner == NULL` is `None` and
-     `owner != NULL` is `Some(x)`, with x's own fields kept in place. */
-  NICHE_OPT,
-  NICHE_OK,
-  NICHE_ERR
-};
-struct Header {
-  size_t strong;
-  U tag, depth;
-  size_t len, capacity;
-  const char *descriptor;
-  Header *pending;
-  Slot *fields;
-};
-typedef struct {
-  size_t alloc_count, free_count, retain_count, release_count;
-} Counts;
-typedef struct {
-  Counts *counts;
-  size_t n;
-  Slot slots[];
-} Frame;
-// A constant site record in the module. Operand ids precede literal bytes.
-typedef struct {
-  int64_t imm;
-  Span span;
-  U dst, n;
-  U ids[];
-} Site;
-
-static Slot take(Slot *src) {
-  Slot v = *src;
-  memset(src, 0, sizeof(*src));
-  return v;
-}
-static Slot retain(Frame *f, Slot v) {
-  v.borrowed = 0;
-  if (v.owner) {
-    ++v.owner->strong;
-    if (f->counts)
-      ++f->counts->retain_count;
-  }
-  return v;
-}
-static void release(Frame *f, Slot *v) {
-  Header *h = v->borrowed ? NULL : v->owner;
-  if (h && f->counts)
-    ++f->counts->release_count;
-  memset(v, 0, sizeof(*v));
-  if (!h || --h->strong)
-    return;
-  while (h) {
-    Header *next = h->pending;
-    for (size_t i = h->len; i; --i) {
-      Header *child = h->fields[i - 1].owner;
-      if (child && f->counts)
-        ++f->counts->release_count;
-      if (child && !--child->strong) {
-        child->pending = next;
-        next = child;
-      }
-    }
-    free(h->fields);
-    free(h);
-    if (f->counts)
-      ++f->counts->free_count;
-    h = next;
-  }
-}
-static Header *allocate(Frame *f, size_t n, size_t stride) {
-  Header *h = calloc(1, sizeof(*h));
-  if (!h)
-    return NULL;
-  h->fields = calloc(n ? n : 1, stride);
-  if (!h->fields) {
-    free(h);
-    return NULL;
-  }
-  if (f->counts)
-    ++f->counts->alloc_count;
-  h->strong = 1;
-  h->capacity = n;
-  return h;
-}
-static int is_niche(U kind) {
-  return kind == NICHE_OK || kind == NICHE_ERR;
-}
-/* `Some(x)` of a null-pointer niche option: decided by the owner alone. */
-static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
-static U depth(Slot v) {
-  if (v.kind == NICHE_OPT)
-    return v.owner ? v.owner->depth + 1 : 1;
-  if (is_niche(v.kind))
-    return v.owner->depth + 1;
-  if (v.owner)
-    return v.owner->depth;
-  return v.kind == TAG || v.kind == INLINE;
-}
-static Slot project(Slot v, size_t i) {
-  Slot out = {0};
-  if (v.kind == INLINE) {
-    out.kind = v.inner;
-    out.word = v.u.payload;
-    return out;
-  }
-  if (v.kind == NICHE_OPT) {
-    /* The payload's own word is untouched by `Some`, so it is moved back. */
-    out = v;
-    out.kind = v.inner;
-    out.inner = 0;
-    return out;
-  }
-  if (is_niche(v.kind)) {
-    out.kind = v.inner;
-    out.word = (int64_t)v.owner->tag;
-    out.owner = v.owner;
-    out.ptr = v.ptr;
-    out.u.len = v.u.len;
-    return out;
-  }
-  return v.owner->fields[i];
-}
-static U report(Context *ctx, const Site *s, U code, const char *msg) {
-  Trap t = {code, s->span, msg, strlen(msg), ctx->frame};
-  return shiki_rt_trap(ctx, &t);
-}
-static size_t offset(Slot v, size_t i) {
-  if (v.kind != TEXT)
-    return i;
-  const unsigned char *p = v.ptr;
-  size_t k = 0;
-  while (k < v.u.len && i) {
-    do {
-      ++k;
-    } while (k < v.u.len && (p[k] & 192) == 128);
-    --i;
-  }
-  return k;
-}
-static size_t length(Slot v) {
-  if (v.kind != TEXT)
-    return v.u.len;
-  const unsigned char *p = v.ptr;
-  size_t n = 0;
-  for (size_t i = 0; i < v.u.len; i++)
-    n += (p[i] & 192) != 128;
-  return n;
-}
-typedef struct {
-  Context *ctx;
-  FILE *stream;
-} Sink;
-#ifdef SHIKI_JIT
-extern void shiki_jit_write(Context *, const void *, size_t);
-extern void shiki_jit_write_err(const void *, size_t);
-#endif
-static void write_bytes(Sink *sink, const void *p, size_t len) {
-#ifdef SHIKI_JIT
-  if (sink->stream == stdout) {
-    shiki_jit_write(sink->ctx, p, len);
-    return;
-  }
-  // Rust's stderr, like its stdout, writes raw bytes: the CRT's text-mode
-  // stream would turn "\n" into "\r\n" on Windows.
-  if (sink->stream == stderr) {
-    shiki_jit_write_err(p, len);
-    return;
-  }
-#endif
-  fwrite(p, 1, len, sink->stream);
-}
-static void put_byte(int c, Sink *sink) {
-  unsigned char b = (unsigned char)c;
-  write_bytes(sink, &b, 1);
-}
-static void put_string(const char *s, Sink *sink) {
-  write_bytes(sink, s, strlen(s));
-}
-static void put_control(Sink *sink, unsigned c) {
-  char text[16];
-  snprintf(text, sizeof text, "\\u{%x}", c);
-  put_string(text, sink);
-}
-static void put_int(Sink *sink, int64_t i) {
-  char text[32];
-  snprintf(text, sizeof text, "%" PRId64, i);
-  put_string(text, sink);
-}
-static void print_text(Sink *file, Slot v, int nested) {
-  const unsigned char *p = v.ptr;
-  if (!nested) {
-    write_bytes(file, p, v.u.len);
-    return;
-  }
-  put_byte('"', file);
-  for (size_t i = 0; i < v.u.len; i++) {
-    unsigned c = p[i];
-    switch (c) {
-    case '\\':
-    case '"':
-      put_byte('\\', file);
-      put_byte((int)c, file);
-      break;
-    case '\n':
-      put_string("\\n", file);
-      break;
-    case '\r':
-      put_string("\\r", file);
-      break;
-    case '\t':
-      put_string("\\t", file);
-      break;
-    case 0:
-      put_string("\\0", file);
-      break;
-    default:
-      if (c == 194 && i + 1 < v.u.len && p[i + 1] < 160)
-        c = p[++i];
-      if (c < 32 || c == 127 || (c >= 128 && c < 160 && i && p[i - 1] == 194))
-        put_control(file, c);
-      else
-        put_byte((int)c, file);
-    }
-  }
-  put_byte('"', file);
-}
-// Iterative traversal also handles a value near the depth limit.
-static int show(Sink *file, Slot root) {
-  typedef struct {
-    Slot v;
-    size_t i;
-    const char *name;
-  } Cursor;
-  Cursor *stack = calloc((size_t)depth(root) + 2, sizeof(Cursor));
-  if (!stack)
-    return 0;
-  size_t top = 0;
-  stack[0].v = root;
-  for (;;) {
-    Cursor *c = &stack[top];
-    Slot v = c->v;
-    if (!c->i)
-      switch (v.kind) {
-      case UNIT:
-        put_string("()", file);
-        break;
-      case INTEGER:
-        put_int(file, v.word);
-        break;
-      case BOOLEAN:
-        put_string(v.word ? "true" : "false", file);
-        break;
-      case TEXT:
-        print_text(file, v, top != 0);
-        break;
-      case CLOSURE:
-        put_string("<function>", file);
-        break;
-      case TAG:
-        put_string(v.ptr, file);
-        break;
-      case INLINE:
-        put_string(v.ptr, file);
-        put_byte('(', file);
-        break;
-      case NICHE_OPT:
-        put_string(v.owner ? "Some(" : "None", file);
-        break;
-      case NICHE_OK:
-        put_string("Ok(", file);
-        break;
-      case NICHE_ERR:
-        put_string("Err(", file);
-        break;
-      case ARRAY:
-        put_byte('[', file);
-        break;
-      case VARIANT:
-      case RECORD:
-        c->name = v.owner->descriptor;
-        put_string(c->name, file);
-        c->name += strlen(c->name) + 1;
-        if (v.kind == RECORD)
-          put_string(v.u.len ? " { " : " {}", file);
-        else if (v.u.len)
-          put_byte('(', file);
-        break;
-      default:
-        break;
-      }
-    if (v.kind == DYN) {
-      c->v = v.owner->fields[0];
-      continue;
-    }
-    if ((v.kind == INLINE || is_niche(v.kind) || niche_some(v)) && !c->i) {
-      c->i = 1;
-      Cursor child = {project(v, 0), 0, NULL};
-      stack[++top] = child;
-      continue;
-    }
-    if ((v.kind == ARRAY || v.kind == RECORD || v.kind == VARIANT) &&
-        c->i < v.u.len) {
-      size_t k = c->i++;
-      if (k)
-        put_string(", ", file);
-      if (v.kind == RECORD) {
-        k = strtoul(c->name, NULL, 10);
-        c->name += strlen(c->name) + 1;
-        put_string(c->name, file);
-        put_string(": ", file);
-        c->name += strlen(c->name) + 1;
-      }
-      Cursor child = {((const Slot *)v.ptr)[k], 0, NULL};
-      stack[++top] = child;
-      continue;
-    }
-    if (v.kind == ARRAY)
-      put_byte(']', file);
-    if ((v.kind == VARIANT && v.u.len) || v.kind == INLINE || is_niche(v.kind) ||
-        niche_some(v))
-      put_byte(')', file);
-    if (v.kind == RECORD && v.u.len)
-      put_string(" }", file);
-    if (!top)
-      break;
-    --top;
-  }
-  free(stack);
-  return 1;
-}
-
 Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
                       Counts *counts, const Site *params) {
   size_t n = (size_t)params->imm;
@@ -492,6 +107,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   size_t n = s->n;
   Header *h;
   char msg[160];
+  if (op >= 22 && op <= 29) {
+    *out = zero;
+    return scalar(ctx, s, out, op, x, y);
+  }
   switch (op) {
   case UNIT:
   case INTEGER:
@@ -546,7 +165,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     if (op != DYN)
       ++d;
-    if (d > 100000)
+    if (d > SHIKI_VALUE_DEPTH)
       goto deep;
     h = allocate(f, n, sizeof(Slot));
     if (!h)
@@ -612,7 +231,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     size_t at = push ? a.u.len : (size_t)y;
     Slot item = push ? b : c;
     U d = depth(item) + 1;
-    if (d > 100000)
+    if (d > SHIKI_VALUE_DEPTH)
       goto deep;
     n = a.u.len + (size_t)push;
     h = a.owner;
@@ -673,56 +292,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     fflush(file);
     return 0;
   }
-  case 22:
-  case 23:
-  case 24: {
-    uint64_t u = (uint64_t)x, v = (uint64_t)y;
-    if (op == 22) {
-      z = (int64_t)(u + v);
-      if (((x ^ z) & (y ^ z)) < 0)
-        goto overflow;
-    }
-    if (op == 23) {
-      z = (int64_t)(u - v);
-      if (((x ^ y) & (x ^ z)) < 0)
-        goto overflow;
-    }
-    if (op == 24) {
-      uint64_t ax = x < 0 ? 0 - u : u, ay = y < 0 ? 0 - v : v;
-      if (ay && ax > ((uint64_t)INT64_MAX + ((x < 0) != (y < 0))) / ay)
-        goto overflow;
-      z = (int64_t)(u * v);
-    }
-    break;
-  }
-  case 25:
-  case 26:
-    if (!y)
-      return report(ctx, s, 2, "division by zero");
-    if (x == INT64_MIN && y == -1)
-      goto overflow;
-    z = op == 25 ? x / y : x % y;
-    break;
-  case 27:
-    if (x == INT64_MIN)
-      goto overflow;
-    z = -x;
-    break;
-  case 28:
-    *out = zero;
-    out->kind = BOOLEAN;
-    out->word = !x;
-    return 0;
-  case 29:
-    *out = zero;
-    out->kind = BOOLEAN;
-    out->word = s->imm == 0   ? x == y
-                : s->imm == 1 ? x != y
-                : s->imm == 2 ? x < y
-                : s->imm == 3 ? x <= y
-                : s->imm == 4 ? x > y
-                              : x >= y;
-    return 0;
   case 31: {
     const char *ops[] = {"==", "!=", "<", "<=", ">", ">="};
     char lhs[32], rhs[32];
@@ -757,7 +326,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return 0;
     }
     U d = depth(a) + 1;
-    if (d > 100000)
+    if (d > SHIKI_VALUE_DEPTH)
       goto deep;
     *out = retain(f, a);
     out->kind = s->imm == 0 ? NICHE_OK : NICHE_ERR;
@@ -775,7 +344,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return 0;
     } else {
       U d = depth(a) + 1;
-      if (d > 100000)
+      if (d > SHIKI_VALUE_DEPTH)
         goto deep;
       *out = retain(f, a);
       out->inner = a.kind;
@@ -799,8 +368,6 @@ bounds:
   snprintf(msg, sizeof msg, "index %" PRId64 " out of bounds for length %zu", y,
            a.u.len);
   return report(ctx, s, 3, msg);
-overflow:
-  return report(ctx, s, 1, "integer overflow");
 deep:
   return report(ctx, s, 4, "value depth limit exceeded");
 oom:

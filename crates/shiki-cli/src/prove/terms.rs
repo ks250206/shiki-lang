@@ -227,7 +227,7 @@ fn verify(
     for f in p
         .functions
         .iter()
-        .filter(|f| !f.name.text.contains("@default$"))
+        .filter(|f| !f.name.text.contains("@default$") && !crate::prove::implicit(f))
         .chain(
             p.impls
                 .iter()

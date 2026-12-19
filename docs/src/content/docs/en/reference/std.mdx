@@ -1,6 +1,6 @@
 ---
 title: Standard Library
-description: Complete API reference for all 107 std modules and 29 built-in types (978 methods), with category & target filters, structured field/variant tables, verified code examples, and Playground links.
+description: Complete API reference for all 109 std modules and 29 built-in types (978 methods), with category & target filters, structured field/variant tables, verified code examples, and Playground links.
 tableOfContents: false
 ---
 
@@ -19,3 +19,7 @@ Import standard modules with `import std.<name>`. Built-in types (`Array`, `Iter
 - `…` inside a struct signature indicates private fields; construct the value using the module's factory function or `Type.try_from(...)`.
 - `async fn` requires `await`, and `effects { ... }` declares every observable side effect required by the caller.
 - All runnable code examples are verified against the Shiki interpreter during CI.
+
+## Built-ins Written in Shiki
+
+`WebFormat.encode`, `decode`, `query`, `form` and `cookie` are implemented in Shiki by `std.webformat`, and `Ident.ulid_encode`, `ulid_decode`, `ulid_new`, `ulid_next`, `uuid_stamp`, `uuid_name`, `nanoid_step` and `nanoid` by `std.ident`. A file that writes `WebFormat.encode(s)` imports that module implicitly, so no `import` is needed. The interpreter, native, WASI and JavaScript targets run the same implementation, so results and error messages are identical on every target. Neither needs a Cargo feature, so programs using them build for native and WASI offline, without `shiki runtime fetch`. Byte limits follow `Bytes.utf8`: 1 MiB on WASI and 16 MiB elsewhere. The REPL behaves the same way. There is no implicit import in a file that declares a type, function or constant of the same name or selects it with `import a.{WebFormat}`, nor in a REPL session where an earlier input defined it. A local variable named `WebFormat` is that variable, and when every use is the variable the module is not linked at all. `shiki prove` and `--profile strict` do not verify the functions of these modules. [ADR 0291](https://github.com/ks250206/shiki-lang/blob/main/specification/0291-pure-stdlib-and-higher-order-methods-in-shiki.md) records which built-ins stay in Rust and why.

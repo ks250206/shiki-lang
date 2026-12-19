@@ -31,7 +31,9 @@ pub fn locale(tag: String) -> Result[Locale, String] {
 
 pub fn plural_category(loc: Locale, count: Int) -> Result[String, String] {
   let data = locale_data(loc.tag)?
-  if count != 0 && count % 1000000 == 0 { return Ok(data[8]) }
+  if count != 0 && count % 1000000 == 0 {
+    return Ok(data[8])
+  }
   let tail = count % 100
   let n = if tail < 0 { -tail } else { tail }
   let index = if n <= 2 && (count > 2 || count < -2) { n + 100 } else { n }

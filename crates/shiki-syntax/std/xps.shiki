@@ -26,11 +26,17 @@ fn all_finite(xs: Array[F64]) -> Bool {
 
 fn monotonic(xs: Array[F64]) -> Bool {
   let n = xs.len()
-  if n < 2 { return false }
+  if n < 2 {
+    return false
+  }
   let rising = xs[1] > xs[0]
   for i in 1..<n {
-    if rising && !(xs[i] > xs[i - 1]) { return false }
-    if !rising && !(xs[i] < xs[i - 1]) { return false }
+    if rising && !(xs[i] > xs[i - 1]) {
+      return false
+    }
+    if !rising && !(xs[i] < xs[i - 1]) {
+      return false
+    }
   }
   true
 }
@@ -44,7 +50,9 @@ impl Spectrum {
 
   // Charge correction: every binding energy moves by delta eV.
   pub fn shift(self: Self, delta: F64) -> Result[Spectrum, String] {
-    if !delta.is_finite() { return Err("shift must be finite") }
+    if !delta.is_finite() {
+      return Err("shift must be finite")
+    }
     let moved = self.energy.iter().map(fn(e: F64) { e + delta }).collect()
     Spectrum.try_from(moved, self.counts, self.label)
   }
@@ -56,7 +64,9 @@ impl Spectrum {
     }
     let energy = self.energy
     let keep = (0..<energy.len()).filter(fn(i: Int) { energy[i] >= low && energy[i] <= high }).collect()
-    if keep.len() < 2 { return Err("crop leaves fewer than 2 points") }
+    if keep.len() < 2 {
+      return Err("crop leaves fewer than 2 points")
+    }
     let counts = self.counts
     Spectrum.try_from(keep.iter().map(fn(i: Int) { energy[i] }).collect(), keep.iter().map(fn(i: Int) { counts[i] }).collect(), self.label)
   }
@@ -65,7 +75,9 @@ impl Spectrum {
 // The first spectrum with this label, if any.
 pub fn find(spectra: Array[Spectrum], label: String) -> Option[Spectrum] {
   for s in spectra {
-    if s.label == label { return Some(s) }
+    if s.label == label {
+      return Some(s)
+    }
   }
   None
 }
@@ -76,7 +88,9 @@ pub fn find(spectra: Array[Spectrum], label: String) -> Option[Spectrum] {
 // semicolons or spaces (the first of these found on each line). Blank lines and lines starting with # are skipped; one header
 // line before the data is allowed and its second column becomes the label.
 pub fn from_csv(text: String) -> Result[Spectrum, String] {
-  if text.len() > 16777216 { return Err("CSV text exceeds 16 MiB") }
+  if text.len() > 16777216 {
+    return Err("CSV text exceeds 16 MiB")
+  }
   let mut label = ""
   let mut energy: Array[F64] = []
   let mut counts: Array[F64] = []
@@ -87,10 +101,14 @@ pub fn from_csv(text: String) -> Result[Spectrum, String] {
     if line.is_empty() || line.starts_with("#") { continue }
     let parts = if line.contains(",") { line.split(",") } else if line.contains("\t") { line.split("\t") } else if line.contains(";") { line.split(";") } else { line.split_whitespace() }
     let fields = parts.iter().map(fn(f: String) { f.trim() }).collect()
-    if fields.len() < 2 { return Err("line " + row.to_string() + ": expected two columns") }
+    if fields.len() < 2 {
+      return Err("line " + row.to_string() + ": expected two columns")
+    }
     match (fields[0].to_f64(), fields[1].to_f64()) {
       (Some(e), Some(c)) => {
-        if energy.len() >= 65536 { return Err("CSV has more than 65536 points") }
+        if energy.len() >= 65536 {
+          return Err("CSV has more than 65536 points")
+        }
         energy = energy.push(e)
         counts = counts.push(c)
       },
@@ -107,7 +125,9 @@ pub fn from_csv(text: String) -> Result[Spectrum, String] {
 }
 
 fn line_at(lines: Array[String], i: Int) -> Result[String, String] {
-  if i >= lines.len() { return Err("VAMAS text ends early at line " + (i + 1).to_string()) }
+  if i >= lines.len() {
+    return Err("VAMAS text ends early at line " + (i + 1).to_string())
+  }
   Ok(lines[i].trim())
 }
 
@@ -137,9 +157,13 @@ fn sputter_technique(technique: String) -> Bool {
 // the block identifier). Blocks recorded in kinetic energy are converted to
 // binding energy as source energy - kinetic energy - analyser work function.
 pub fn from_vamas(text: String) -> Result[Array[Spectrum], String] {
-  if text.len() > 67108864 { return Err("VAMAS text exceeds 64 MiB") }
+  if text.len() > 67108864 {
+    return Err("VAMAS text exceeds 64 MiB")
+  }
   let lines = text.lines()
-  if !line_at(lines, 0)?.contains("VAMAS") { return Err("not a VAMAS file") }
+  if !line_at(lines, 0)?.contains("VAMAS") {
+    return Err("not a VAMAS file")
+  }
   let mut i = 5
   i += int_at(lines, i)? + 1
   let mode = line_at(lines, i)?
@@ -148,12 +172,16 @@ pub fn from_vamas(text: String) -> Result[Array[Spectrum], String] {
   if mode != "NORM" && mode != "SDP" {
     return Err("unsupported VAMAS experiment mode " + mode)
   }
-  if scan != "REGULAR" { return Err("unsupported VAMAS scan mode " + scan) }
+  if scan != "REGULAR" {
+    return Err("unsupported VAMAS scan mode " + scan)
+  }
   i += 1
   let variables = int_at(lines, i)?
   i += 1 + 2 * variables
   // Entries of the inclusion list say which block parameters are omitted.
-  if line_at(lines, i)? != "0" { return Err("VAMAS parameter inclusion lists are not supported") }
+  if line_at(lines, i)? != "0" {
+    return Err("VAMAS parameter inclusion lists are not supported")
+  }
   i += 1
   i += int_at(lines, i)? + 1
   let future_experiment = int_at(lines, i)?
@@ -161,7 +189,9 @@ pub fn from_vamas(text: String) -> Result[Array[Spectrum], String] {
   i += 2 + future_experiment
   let blocks = int_at(lines, i)?
   i += 1
-  if blocks > 4096 { return Err("VAMAS has more than 4096 blocks") }
+  if blocks > 4096 {
+    return Err("VAMAS has more than 4096 blocks")
+  }
   let mut spectra: Array[Spectrum] = []
   for _ in 0..<blocks {
     let block = line_at(lines, i)?
@@ -184,7 +214,9 @@ pub fn from_vamas(text: String) -> Result[Array[Spectrum], String] {
     let step = f64_at(lines, i + 3)?
     i += 4
     let columns = int_at(lines, i)?
-    if columns < 1 { return Err("VAMAS block " + block + " has no corresponding variables") }
+    if columns < 1 {
+      return Err("VAMAS block " + block + " has no corresponding variables")
+    }
     i += 1 + 2 * columns + 4
     if mode == "SDP" && ["AES diff", "AES dir", "EDX", "ELS", "UPS", "XPS", "XRF"].contains(technique) { i += 7 }
     i += 3
@@ -195,7 +227,9 @@ pub fn from_vamas(text: String) -> Result[Array[Spectrum], String] {
     if total % columns != 0 || total / columns < 2 || total / columns > 65536 {
       return Err("VAMAS block " + block + " has an invalid number of ordinate values")
     }
-    if i + total > lines.len() { return Err("VAMAS block " + block + " is truncated") }
+    if i + total > lines.len() {
+      return Err("VAMAS block " + block + " is truncated")
+    }
     let first = i
     let points = total / columns
     let kinetic = abscissa.starts_with("kinetic")
@@ -255,7 +289,9 @@ pub fn tougaard_options() -> TougaardOptions {
 // by the trapezoid rule. Up to 4096 points (the cost grows as n^2).
 pub fn tougaard(s: Spectrum, options: TougaardOptions) -> Result[Array[F64], String] {
   let n = s.len()
-  if n > 4096 { return Err("tougaard supports up to 4096 points") }
+  if n > 4096 {
+    return Err("tougaard supports up to 4096 points")
+  }
   if !(options.b > 0.0) || !(options.c > 0.0) || !options.b.is_finite() || !options.c.is_finite() {
     return Err("tougaard requires finite b > 0 and c > 0")
   }
@@ -371,13 +407,21 @@ fn unit_area(shape: Shape) -> Result[F64, String] {
   let gauss = (math.pi() / (4.0 * math.ln2())).sqrt()
   match shape {
     Sum(eta) => {
-      if !(eta >= 0.0 && eta <= 1.0) { return Err("pseudo-Voigt eta must be in 0..=1") }
+      if !(eta >= 0.0 && eta <= 1.0) {
+        return Err("pseudo-Voigt eta must be in 0..=1")
+      }
       Ok(eta * math.pi() / 2.0 + (1.0 - eta) * gauss)
     },
     Product(m) => {
-      if !(m >= 0.0 && m <= 1.0) { return Err("GL product mix must be in 0..=1") }
-      if m == 0.0 { return Ok(gauss) }
-      if m == 1.0 { return Ok(math.pi() / 2.0) }
+      if !(m >= 0.0 && m <= 1.0) {
+        return Err("GL product mix must be in 0..=1")
+      }
+      if m == 0.0 {
+        return Ok(gauss)
+      }
+      if m == 1.0 {
+        return Ok(math.pi() / 2.0)
+      }
       // The Gaussian/Lorentzian integral is pi/(2 sqrt(m)) * erfcx(b/sqrt(m)).
       let b = (math.ln2() * (1.0 - m)).sqrt()
       let two_b = 2.0 * b
@@ -391,7 +435,9 @@ fn unit_area(shape: Shape) -> Result[F64, String] {
       Ok(math.pi().sqrt() * (sum * h / 3.0))
     },
     Tail(alpha) => {
-      if !(alpha >= 0.0 && alpha < 1.0) { return Err("Doniach-Sunjic alpha must be in 0..<1") }
+      if !(alpha >= 0.0 && alpha < 1.0) {
+        return Err("Doniach-Sunjic alpha must be in 0..<1")
+      }
       let one_m = 1.0 - alpha
       let half_pi_a = 0.5 * math.pi() * alpha
       let half_one_m = 0.5 * one_m
@@ -520,19 +566,25 @@ pub fn fit(s: Spectrum, background: Array[F64], peaks: Array[Peak], options: Fit
   if background.len() != s.len() || !all_finite(background) {
     return Err("background must be finite and match the spectrum length")
   }
-  if peaks.is_empty() || peaks.len() > 12 { return Err("expected 1 to 12 peaks") }
+  if peaks.is_empty() || peaks.len() > 12 {
+    return Err("expected 1 to 12 peaks")
+  }
   if options.max_iterations < 1 || options.max_iterations > 100000 {
     return Err("max_iterations must be in 1..=100000")
   }
   let all = s.energy
   let picked = match options.range {
     Some((low, high)) => {
-      if !(low < high) { return Err("fit range requires low < high") }
+      if !(low < high) {
+        return Err("fit range requires low < high")
+      }
       (0..<all.len()).filter(fn(i: Int) { all[i] >= low && all[i] <= high }).collect()
     },
     None => (0..<all.len()).collect(),
   }
-  if picked.len() < 3 { return Err("fit range holds fewer than 3 points") }
+  if picked.len() < 3 {
+    return Err("fit range holds fewer than 3 points")
+  }
   let energy = picked.iter().map(fn(i: Int) { s.energy[i] }).collect()
   let counts = picked.iter().map(fn(i: Int) { s.counts[i] }).collect()
   let base = picked.iter().map(fn(i: Int) { background[i] }).collect()
@@ -651,7 +703,9 @@ pub struct Intensity {
 
 // Atomic fractions (area / sensitivity, normalised to sum 1), in input order.
 pub fn quantify(lines: Array[Intensity]) -> Result[Array[F64], String] {
-  if lines.is_empty() { return Err("expected at least one line") }
+  if lines.is_empty() {
+    return Err("expected at least one line")
+  }
   for l in lines {
     if !(l.area >= 0.0) || !l.area.is_finite() || !(l.sensitivity > 0.0) || !l.sensitivity.is_finite() {
       return Err("areas must be finite and >= 0, sensitivities finite and > 0")
@@ -660,8 +714,12 @@ pub fn quantify(lines: Array[Intensity]) -> Result[Array[F64], String] {
   let scaled = lines.iter().map(fn(l: Intensity) { l.area / l.sensitivity }).collect()
   let mut sum = 0.0
   for v in scaled { sum += v }
-  if !sum.is_finite() { return Err("non-finite corrected area") }
-  if !(sum > 0.0) { return Err("total area is zero") }
+  if !sum.is_finite() {
+    return Err("non-finite corrected area")
+  }
+  if !(sum > 0.0) {
+    return Err("total area is zero")
+  }
   let total = sum
   Ok(scaled.iter().map(fn(v: F64) { v / total }).collect())
 }
@@ -691,7 +749,9 @@ fn bounds(series: Array[Array[F64]]) -> (F64, F64) {
 // points.
 pub fn plot_fit(s: Spectrum, result: XpsFit) -> Result[String, String] {
   let n = result.energy.len()
-  if n < 2 { return Err("fit has fewer than 2 points") }
+  if n < 2 {
+    return Err("fit has fewer than 2 points")
+  }
   let stride = (n + 1023) / 1024
   let x = thin(result.energy, stride)
   let unit = "eV"

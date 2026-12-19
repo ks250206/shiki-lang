@@ -34,7 +34,9 @@ pub fn crc32(data: Array[Int]) -> Result[Int, String] {
 pub fn fnv1a_32(data: Array[Int]) -> Result[Int, String] {
   let mut h = 2166136261
   for b in data {
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
     h = ((h ^ b) * 16777619) & 4294967295
   }
   Ok(h)

@@ -59,20 +59,30 @@ fn b32_byte_alphabet() -> Array[Int] {
 
 // Strict ASCII-only RFC 4648 Base32 lookup (no Unicode case-folding).
 fn b32_byte_val(b: Int) -> Int {
-  if b >= 65 && b <= 90 { return b - 65 }
-  if b >= 97 && b <= 122 { return b - 97 }
-  if b >= 50 && b <= 55 { return b - 24 }
+  if b >= 65 && b <= 90 {
+    return b - 65
+  }
+  if b >= 97 && b <= 122 {
+    return b - 97
+  }
+  if b >= 50 && b <= 55 {
+    return b - 24
+  }
   -1
 }
 
 pub fn to_base32_unpadded(data: Array[Int]) -> Result[String, String] {
-  if data.len() > 65536 { return Err("Base32 input exceeds 64 KiB") }
+  if data.len() > 65536 {
+    return Err("Base32 input exceeds 64 KiB")
+  }
   let alpha = b32_byte_alphabet()
   let mut out: Array[Int] = []
   let mut buf = 0
   let mut bits = 0
   for b in data {
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
     buf = ((buf << 8) | b) & 65535
     bits += 8
     while bits >= 5 {
@@ -90,12 +100,16 @@ pub fn to_base32_unpadded(data: Array[Int]) -> Result[String, String] {
 pub fn to_base32(data: Array[Int]) -> Result[String, String] {
   let raw = to_base32_unpadded(data)?
   let rem = raw.len() % 8
-  if rem == 0 { return Ok(raw) }
+  if rem == 0 {
+    return Ok(raw)
+  }
   Ok(raw + "=".repeat(8 - rem))
 }
 
 pub fn from_base32(text: String) -> Result[Array[Int], String] {
-  if text.byte_len() > 131072 { return Err("Base32 input too large") }
+  if text.byte_len() > 131072 {
+    return Err("Base32 input too large")
+  }
   let bs = Bytes.utf8(text)?
   let mut vals: Array[Int] = []
   let mut pad_count = 0
@@ -176,7 +190,9 @@ fn rotl32(x: Int, n: Int) -> Int {
 fn sha1_bytes(msg: Array[Int]) -> Result[Array[Int], String] {
   let mut padded: Array[Int] = []
   for b in msg {
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
     padded = padded.push(b)
   }
   let bit_len = msg.len() * 8
@@ -255,7 +271,10 @@ fn digest_with(alg: Algorithm, msg: Array[Int]) -> Result[Array[Int], String] {
 }
 
 fn hmac_bytes(alg: Algorithm, key: Array[Int], msg: Array[Int]) -> Result[Array[Int], String] {
-  for b in key { if b < 0 || b > 255 { return Err("key byte outside 0..255") } }
+  for b in key { if b < 0 || b > 255 {
+    return Err("key byte outside 0..255")
+  }
+  }
   let block_size = match alg {
     Sha512 => 128,
     _ => 64,
@@ -282,9 +301,15 @@ fn pow10(n: Int) -> Int {
 
 // RFC 4226 HOTP code generation (enforces >= 128-bit secret per RFC 4226 R6).
 pub fn hotp(secret: Array[Int], counter: Int, digits: Int, algorithm: Algorithm) -> Result[String, String] {
-  if secret.len() < 16 { return Err("OTP secret must be at least 16 bytes (128 bits) per RFC 4226") }
-  if counter < 0 { return Err("HOTP counter must be non-negative") }
-  if digits < 6 || digits > 8 { return Err("OTP digits must be in 6..=8") }
+  if secret.len() < 16 {
+    return Err("OTP secret must be at least 16 bytes (128 bits) per RFC 4226")
+  }
+  if counter < 0 {
+    return Err("HOTP counter must be non-negative")
+  }
+  if digits < 6 || digits > 8 {
+    return Err("OTP digits must be in 6..=8")
+  }
   let mut msg: Array[Int] = []
   for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
     msg = msg.push((counter >> shift) & 255)
@@ -298,7 +323,9 @@ pub fn hotp(secret: Array[Int], counter: Int, digits: Int, algorithm: Algorithm)
 
 // RFC 6238 TOTP code generation for an explicit Unix timestamp in seconds.
 pub fn totp(secret: Array[Int], unix_secs: Int, opts: TotpOptions) -> Result[String, String] {
-  if unix_secs < 0 { return Err("unix_secs must be non-negative") }
+  if unix_secs < 0 {
+    return Err("unix_secs must be non-negative")
+  }
   let step = unix_secs / opts.period_secs
   hotp(secret, step, opts.digits, opts.algorithm)
 }
@@ -306,9 +333,15 @@ pub fn totp(secret: Array[Int], unix_secs: Int, opts: TotpOptions) -> Result[Str
 // Constant-time TOTP verification across [-skew_steps, +skew_steps].
 // Returns Ok(Some(matched_step)) on match so callers can reject replayed steps (RFC 6238 §5.2).
 pub fn verify_totp(secret: Array[Int], code: String, unix_secs: Int, opts: TotpOptions) -> Result[Option[Int], String] {
-  if unix_secs < 0 { return Err("unix_secs must be non-negative") }
-  if secret.len() < 16 { return Err("OTP secret must be at least 16 bytes (128 bits) per RFC 4226") }
-  if code.len() != opts.digits { return Ok(None) }
+  if unix_secs < 0 {
+    return Err("unix_secs must be non-negative")
+  }
+  if secret.len() < 16 {
+    return Err("OTP secret must be at least 16 bytes (128 bits) per RFC 4226")
+  }
+  if code.len() != opts.digits {
+    return Ok(None)
+  }
   let code_bytes = bytes.utf8(code)?
   let base_step = unix_secs / opts.period_secs
   let mut matched_step: Option[Int] = None
@@ -335,9 +368,15 @@ fn alg_to_str(alg: Algorithm) -> String {
 }
 
 fn alg_from_str(s: String) -> Result[Algorithm, String] {
-  if s == "SHA1" || s == "sha1" { return Ok(Sha1) }
-  if s == "SHA256" || s == "sha256" { return Ok(Sha256) }
-  if s == "SHA512" || s == "sha512" { return Ok(Sha512) }
+  if s == "SHA1" || s == "sha1" {
+    return Ok(Sha1)
+  }
+  if s == "SHA256" || s == "sha256" {
+    return Ok(Sha256)
+  }
+  if s == "SHA512" || s == "sha512" {
+    return Ok(Sha512)
+  }
   Err("unsupported OTP algorithm: " + s)
 }
 
@@ -369,12 +408,18 @@ pub fn to_otpauth_uri(label: String, secret: Array[Int], issuer: Option[String],
 
 pub fn from_otpauth_uri(uri: String) -> Result[OtpAuthUri, String] {
   let parsed = url.parse(uri)?
-  if parsed.scheme != "otpauth" { return Err("expected otpauth:// scheme") }
+  if parsed.scheme != "otpauth" {
+    return Err("expected otpauth:// scheme")
+  }
   let kind = parsed.host
-  if kind != "totp" && kind != "hotp" { return Err("unsupported otpauth type: " + kind) }
+  if kind != "totp" && kind != "hotp" {
+    return Err("unsupported otpauth type: " + kind)
+  }
   let raw_label = if parsed.path.starts_with("/") { parsed.path.substring(1, parsed.path.len()).unwrap_or("") } else { parsed.path }
   let label = url.decode(raw_label)?
-  if label.is_empty() { return Err("missing otpauth label") }
+  if label.is_empty() {
+    return Err("missing otpauth label")
+  }
   let params = url.query_params(parsed)?
   let mut secret_str: Option[String] = None
   let mut issuer: Option[String] = None
@@ -389,15 +434,21 @@ pub fn from_otpauth_uri(uri: String) -> Result[OtpAuthUri, String] {
     else if k == "algorithm" { alg = alg_from_str(pair.1)? }
     else if k == "digits" {
       digits = pair.1.to_int().ok_or("invalid digits parameter")?
-      if digits < 6 || digits > 8 { return Err("digits must be in 6..=8") }
+      if digits < 6 || digits > 8 {
+        return Err("digits must be in 6..=8")
+      }
     }
     else if k == "period" {
       period_secs = pair.1.to_int().ok_or("invalid period parameter")?
-      if period_secs <= 0 { return Err("period must be positive") }
+      if period_secs <= 0 {
+        return Err("period must be positive")
+      }
     }
     else if k == "counter" {
       let c = pair.1.to_int().ok_or("invalid counter parameter")?
-      if c < 0 { return Err("counter must be non-negative") }
+      if c < 0 {
+        return Err("counter must be non-negative")
+      }
       counter = Some(c)
     }
   }
