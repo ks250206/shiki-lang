@@ -102,6 +102,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   math: 'Inverse hyperbolic and numerically stable functions, special functions (erf, gamma, beta), number theory (modpow, primes), and linspaces.',
   path: 'POSIX path joining, normalization, extensions, parents, relative paths, glob matching (`*`, `?`, `**`), and `{a,b}` brace expansion.',
   compress: 'Bounded gzip, zlib, and raw deflate compression/decompression with bomb-safe output size limits.',
+  bench: 'Pass inputs and results through black_box to discourage constant folding and removal of unused computations in microbenchmarks.',
   test: 'Equality, floating-point tolerance, Option/Result assertions, and seeded property-based testing helpers.',
   log: 'Log levels, structured text/JSON formatting, and effect-polymorphic log sinks.',
   graph: 'Directed/undirected BFS, DFS, Dijkstra shortest paths, topological sort, connected components, and minimum spanning trees.',
