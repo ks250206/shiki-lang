@@ -171,3 +171,7 @@ path = "tests/selfhost_lower.rs"
 [[test]]
 name = "selfhost_native"
 path = "tests/selfhost_native.rs"
+
+[[test]]
+name = "selfhost_tooling"
+path = "tests/selfhost_tooling.rs"

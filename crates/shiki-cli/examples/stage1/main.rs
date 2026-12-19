@@ -19,6 +19,9 @@ fn build() {
     .unwrap();
     let checked = shiki_interpreter::check(&program).unwrap();
     let mut code = checked.lower_bootstrap().unwrap();
+    code.push_str("mod frame {");
+    code.push_str(include_str!("../../../shiki-interpreter/src/frame.rs"));
+    code.push_str("}\n");
     code.push_str(include_str!("host.rs.in"));
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("stage1.rs");

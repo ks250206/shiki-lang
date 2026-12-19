@@ -21,9 +21,20 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
         let arg = |i: usize| text(&a[i]);
         let result = (|| -> io::Result<V> {
             match name {
+                "Cli.read_frame" => {
+                    io::Write::flush(&mut io::stdout())?;
+                    return frame::read(io::stdin().lock()).map(string);
+                }
                 "Cli.stdin" => return io::read_to_string(io::stdin()).map(string),
                 "Cli.stderr" => eprint!("{}", arg(0)),
                 "Env.list" => return Ok(V::array(vec![], span).unwrap()),
+                "Fs.list" => {
+                    let mut names = fs::read_dir(arg(0))?
+                        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    names.sort();
+                    return Ok(V::array(names.into_iter().map(string).collect(), span).unwrap());
+                }
                 "Fs.read_text" => return fs::read_to_string(arg(0)).map(string),
                 "Fs.write_text" => fs::write(arg(0), arg(1))?,
                 "Fs.exists" => {
@@ -59,7 +70,7 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
                         [
                             (
                                 "kind".into(),
-                                string(if m.is_file() { "file" } else { "other" }.into()),
+                                string(if m.is_file() { "file" } else if m.is_dir() { "directory" } else { "other" }.into()),
                             ),
                             ("size".into(), int(m.len() as i64)),
                             ("modified_ms".into(), int(0)),

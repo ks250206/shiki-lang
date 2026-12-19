@@ -1,0 +1,130 @@
+module testing
+
+import ast
+import bench
+import check
+import core_json
+import hir
+import ir
+import lexer
+import link
+import lower
+import parser
+import resolve
+import std.process
+import std.serde as serde
+
+// Preserve function indices and source spans. Only change the executable entry.
+fn harness(program: ir.Program, file: Int, start: Int) -> ir.Program {
+  let mut functions: Array[ir.Function] = []
+  for f in program.functions {
+    let s = f.signature
+    let item = s.item
+    let name = if item.span.file == file && item.span.start == start { "main" } else if item.name == "main" || item.name == "@::main" { "#original" } else { item.name }
+    functions = functions.push(ir.Function { signature: ir.Signature { item: ir.Named { name, ..item }, ..s }, ..f })
+  }
+  ir.Program { functions, ..program }
+}
+
+fn problem(d: resolve.Problem) -> String { d.code + " " + resolve.key(d.at) + " " + d.message }
+
+pub async fn run(sources: Array[(String, String)], files: Array[(String, String)], action: String, pattern: String, json: Bool, iterations: Int) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+  let checked = check.check_package(sources).map_err(problem)?
+  let p = hir.package(checked).map_err(problem)?
+  let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
+  let program = lower.core(hir.Package { functions, ..p }).map_err(problem)?
+  let dir = await Fs.create_temp_dir(".shiki")?
+  defer {
+    let _ = await Fs.remove_temp(dir)
+  }
+  let exe = dir + "/case.exe"
+  let mut passed = 0
+  let mut skipped = 0
+  let mut failures: Array[String] = []
+  let mut rows: Array[String] = []
+  for m in checked.g.modules {
+    let (path, source) = files[m.file]
+    let input = lexer.source_of(source)
+    for f in m.program.functions {
+      if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == action }) {
+        let id = f.signature.name
+        let name = m.prefix + id.text
+        let mut line = 1
+        for i in 0..<input.chars.len() { if input.offsets[i] < id.span.start && input.chars[i] == '\n' { line += 1 } }
+        let mut status = "skipped"
+        let mut duration = ""
+        if name.contains(pattern) {
+          let request = core_json.request(harness(program, m.file, id.span.start), files)
+          (await link.build(request, ["link", exe, "cc", "host", dir + "/link"]))?
+          if action == "bench" {
+            rows = rows.push(await bench.measure(exe, name, json, iterations)?)
+          } else {
+            let start = await Clock.monotonic_nanos()?
+            let result = await process.run(process.arg(process.command(exe), "--format=json"))?
+            let elapsed = await Clock.monotonic_nanos()? - start
+            duration = ",\"durationMs\":" + (elapsed.to_f64() / 1000000.0).to_string()
+            if result.code == 0 {
+              passed += 1
+              status = "passed"
+            } else {
+              failures = failures.push(name)
+              status = "failed"
+              if json {
+                let diagnostic = serde.parse_json(result.stderr)?
+                let fields = diagnostic.as_object().unwrap().iter().filter(fn(pair: (String, serde.Value)) { pair.0 != "frames" && pair.0 != "backtrace" }).collect()
+                await Cli.stderr(serde.stringify_json(serde.Value.Object(fields.push(("test", serde.Value.Text(name))))) + "\n")?
+              } else { await Cli.stderr(name + ": " + result.stderr)? }
+            }
+          }
+        } else { skipped += 1 }
+        if action == "test" {
+          rows = rows.push("{\"name\":" + Json.encode(name)? + ",\"file\":" + Json.encode(path)? + ",\"line\":" + line.to_string() + ",\"status\":\"" + status + "\"" + duration + "}")
+        }
+      }
+    }
+  }
+  if action == "bench" {
+    if json { println("{\"schemaVersion\":1,\"benchmarks\":[" + rows.join(",") + "]}") } else {
+      println("name iterations warmup meanNs medianNs p95Ns opsPerSec")
+      for row in rows { println(row) }
+    }
+  } else if json {
+    let extra = if failures.is_empty() { "" } else { ",\"failed\":" + failures.len().to_string() + ",\"failures\":" + Json.encode(failures)? }
+    await Cli.stderr("{\"schemaVersion\":1,\"passed\":" + passed.to_string() + ",\"skipped\":" + skipped.to_string() + ",\"tests\":[" + rows.join(",") + "]" + extra + "}\n")?
+  } else { await Cli.stderr(format("{} passed, {} failed, {} skipped\n", passed, failures.len(), skipped))? }
+  Ok(failures.is_empty())
+}
+
+// Loose directories use the same synthetic entry and sorted paths as Stage 0.
+pub async fn directory(root: String) -> Result[String, String] effects { Async, FileSystem } {
+  let mut pending = [""]
+  let mut files: Array[String] = []
+  while !pending.is_empty() {
+    let prefix = pending.last().unwrap()
+    pending = pending.iter().take(pending.len() - 1).collect()
+    let names = await Fs.list(root + "/" + prefix)?
+    for name in names {
+      let relative = prefix + name
+      let meta = await Fs.metadata(root + "/" + relative)?
+      if meta.kind == "directory" && !name.starts_with(".") && name != "__snapshots__" {
+        pending = pending.push(relative + "/")
+      } else if meta.kind == "file" && name.ends_with(".shiki") { files = files.push(relative) }
+    }
+  }
+  if files.is_empty() {
+    return Err("directory has no .shiki files")
+  }
+  let mut source = ""
+  let sorted = files.sort_by_key(fn(x: String) { x })
+  for i in 0..<sorted.len() {
+    let cs = lexer.source_of(sorted[i]).chars
+    let key = lexer.slice(cs, 0, cs.len() - 6).replace("/", ".")
+    let line = "import " + key + " as module" + i.to_string() + "\n"
+    let tree = parser.parse_syntax(line).map_err(fn(d) { ast.diagnostic(d) })?
+    if tree.imports.len() != 1 || tree.imports[0].path != key {
+      return Err("invalid module filename")
+    }
+    source += line
+  }
+  Ok(source)
+}

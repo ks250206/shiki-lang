@@ -31,6 +31,7 @@ fn compare_corpus() {
         [
             "",
             "\u{feff}// 日本語\r\nfn 足す(x:Int)->Int{x+1}\r\n",
+            "@bench fn latency() {}",
             "fn f(){let x=1; x**2+3*4}",
             "fn f() -> Int { const X: Int = comptime { 2 }; comptime { 1 } + X }",
             "macro m(x: Int) -> Int {x}\nfn f(){fn g(){m!(1)};g()}",

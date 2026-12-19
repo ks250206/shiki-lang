@@ -88,7 +88,7 @@ impl Project {
             file: file.to_owned(),
             message: message.to_owned(),
         };
-        if !matches!(cmd, "check" | "test" | "prove") {
+        if !matches!(cmd, "check" | "test" | "bench" | "prove") {
             return Err(error(dir, "directory has no shiki.toml; pass a file"));
         }
         let mut source = String::new();
@@ -303,7 +303,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory] [--format json]
-       shiki bench [file.shiki|directory|--suite arrays] [--iterations N] [--format json]
+       shiki bench [file.shiki|directory|--suite arrays] [--filter TEXT] [--iterations N] [--format json]
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
        shiki explain CODE [--format json]
@@ -2123,7 +2123,7 @@ fn open_project(
     // check and test cover every module under src/, also those that no
     // import of the entry reaches (ADR 0131). A file whose name is not a
     // module name cannot be imported and is left out.
-    if matches!(cmd, "check" | "test") {
+    if matches!(cmd, "check" | "test" | "bench") {
         let src = project.packages[0].src.clone();
         project.extra = shiki_files(&src)
             .iter()

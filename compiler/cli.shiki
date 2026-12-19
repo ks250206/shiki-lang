@@ -1,5 +1,6 @@
 module cli
 
+import testing
 import ast
 import check
 import core_json
@@ -19,14 +20,18 @@ fn parent(path: String) -> String {
   root
 }
 
-struct Package {
-  sources: Array[(String, String)],
-  files: Array[(String, String)],
+pub struct Package {
+  pub sources: Array[(String, String)],
+  pub files: Array[(String, String)],
 }
 
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 async fn load(entry: String) -> Result[Package, String] effects { Async, FileSystem, Console } {
+  await overlay(entry, Map.new())
+}
+
+pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console } {
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
   let mut pending = ["@"]
@@ -39,12 +44,17 @@ async fn load(entry: String) -> Result[Package, String] effects { Async, FileSys
       let mut path = entry
       if key != "@" {
         let base = parent(entry) + key.replace(".", "/")
-        path = if await Fs.exists(base + ".shiki")? { base + ".shiki" } else { base + "/mod.shiki" }
+        path = if docs.contains_key(base + ".shiki") || await Fs.exists(base + ".shiki")? { base + ".shiki" } else { base + "/mod.shiki" }
       }
-      let source = if entry == "-" { await Cli.stdin()? } else { await Fs.read_text(path)? }
+      let source = if entry == "-" { await Cli.stdin()? } else { match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, } }
       sources = sources.push((key, source))
       files = files.push((path, source))
-      let tree = parser.parse_syntax(source).map_err(fn(d) { ast.diagnostic(d) })?
+      let tree = match parser.parse_syntax(source) {
+        Ok(t) => t,
+        Err(d) => if docs.is_empty() {
+          return Err(ast.diagnostic(d))
+        } else { continue },
+      }
       if entry != "-" {
         for imp in tree.imports.iter().rev() { pending = pending.push(imp.path) }
       }
@@ -72,10 +82,49 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
   Ok(())
 }
 
-pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Async, Console, FileSystem, Process, Environment, Unsafe } {
+pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = args[0]
   if action == "fmt" {
     return await format_files(args)
+  }
+  if action == "test" || action == "bench" {
+    let mut path = ""
+    let mut iterations = 20
+    let mut pattern = ""
+    let mut json = false
+    let mut index = 1
+    while index < args.len() {
+      let arg = args[index]
+      index += 1
+      if arg == "--filter" || arg == "--format" || (arg == "--iterations" && action == "bench") {
+        let value = args.get(index).ok_or("missing value for " + arg)?
+        index += 1
+        if arg == "--filter" { pattern = value } else if arg == "--iterations" {
+          iterations = value.to_int().unwrap_or(0)
+          if iterations < 1 || iterations > 10000 {
+            return Err("expected 1..10000 iterations")
+          }
+        } else if value == "json" { json = true } else {
+          return Err("expected json")
+        }
+      } else if path == "" && !arg.starts_with("-") { path = arg } else {
+        return Err("unexpected argument " + arg)
+      }
+    }
+    if path == "" { path = "main.shiki" }
+    let meta = await Fs.metadata(path)?
+    let package = if meta.kind == "directory" {
+      if await Fs.exists(path + "/shiki.toml")? {
+        await load(path + "/src/main.shiki")?
+      } else {
+        let source = await testing.directory(path)?
+        let entry = path + "/(directory)"
+        await overlay(entry, Map.new().insert(entry, source))?
+      }
+    } else { await load(path)? }
+    let ok = await testing.run(package.sources, package.files, action, pattern, json, iterations)?
+    if !ok { await Cli.exit(1) }
+    return Ok(())
   }
   let mut entry = ""
   let mut out = ""

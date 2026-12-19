@@ -233,6 +233,10 @@ fn compiler_package(entry: &str) -> Package {
         }
     }
     package.push((
+        "std.serde".into(),
+        include_str!("../../shiki-syntax/std/serde.shiki").into(),
+    ));
+    package.push((
         "std.process".into(),
         include_str!("../../shiki-syntax/std/process.shiki").into(),
     ));

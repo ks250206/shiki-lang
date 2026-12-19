@@ -82,6 +82,20 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
 
+## 関数の計測と Stage 1 の開発ツール
+
+引数なしで Unit を返す関数に `@bench` を付けます。`shiki bench main.shiki --filter lookup --iterations 20 --format json` は修飾名に lookup を含む関数を 3 回ウォームアップしてから測ります。
+
+```shiki
+@bench fn lookup() { assert 1 + 1 == 2 }
+```
+
+標準出力の `benchmarks` 配列には `name`、`iterations`、`warmup`、`meanNs`、`medianNs`、`p95Ns`、`opsPerSec` が入ります。既定は 20 回で、1〜10000 回を指定できます。
+
+`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1 の計測にはプロセス起動も含まれます。信頼できる入力に限定してください。
+
+`./stage1 lsp` または `shiki run compiler/main.shiki -- lsp` は標準入出力で診断、定義ジャンプ、ホバーを提供します。編集中の内容を優先し、UTF-16 位置で差分編集を受け取ります。インタープリターからディスク上の依存ファイルを読むには読み取り権限が必要です。
+
 ## Shiki で書いた字句解析器
 
 リポジトリの `compiler/` には、Shiki で書いたコンパイラの最初の段階として字句解析器があります（[ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)）。`shiki_syntax` の字句解析器と同じトークン、UTF-8 のバイト位置、`SHK-L001`・`SHK-L002` の診断を返します。

@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "../frame.rs"]
+mod frame;
+
 impl Command {
     fn parser(&self, root: bool, completions: bool) -> Parser {
         let mut cmd = Parser::new(self.name.clone()).disable_help_subcommand(true);
@@ -390,6 +393,21 @@ impl Policy {
         let stdout = self.cli_input.enabled && io::stdout().is_terminal();
         let stderr = self.stderr && io::stderr().is_terminal();
         match name {
+            "Cli.read_frame" => {
+                let body = if let Some(input) = &self.input {
+                    let mut offset = self.cli_input.offset.lock().unwrap();
+                    let mut bytes = &input.as_bytes()[*offset..];
+                    let body = frame::read(&mut bytes)?;
+                    *offset = input.len() - bytes.len();
+                    body
+                } else if self.cli_input.enabled {
+                    io::stdout().flush()?;
+                    frame::read(io::stdin().lock())?
+                } else {
+                    return Err("permission denied: Cli.read_frame".into());
+                };
+                Ok(string(body))
+            }
             "Cli.read_line" => {
                 let pending = std::mem::take(&mut *self.cli_input.pending.lock().unwrap());
                 let next = if pending.is_empty() {

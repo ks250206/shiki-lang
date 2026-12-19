@@ -1,0 +1,203 @@
+module lsp
+
+import check
+import cli
+import lexer
+import parser
+import resolve
+import types
+import std.serde as serde
+import std.serde.{Value}
+
+fn field(v: Value, key: String) -> Value { v.get(key).unwrap_or(Value.Null) }
+fn text(v: Value, key: String) -> String { field(v, key).as_string().unwrap_or("") }
+fn number(v: Value, key: String) -> Int { field(v, key).as_int().unwrap_or(-1) }
+fn quote(s: String) -> String { Json.encode(s).unwrap() }
+
+// Editor coordinates count UTF-16 code units. Slices use scalar indices,
+// while the checker and the wire format use UTF-8 bytes.
+fn units(c: Char) -> Int { if c.to_int() > 65535 { 2 } else { 1 } }
+
+fn index(s: lexer.Source, pos: Value) -> Option[Int] {
+  let row = number(pos, "line")
+  let col = number(pos, "character")
+  let mut line = 0
+  let mut ch = 0
+  for i in 0..<s.chars.len() {
+    if line == row && ch == col {
+      return Some(i)
+    }
+    if s.chars[i] == '\n' { line += 1;
+      ch = 0
+    } else { ch += units(s.chars[i]) }
+  }
+  if line == row && ch == col { Some(s.chars.len()) } else { None }
+}
+
+fn position(s: lexer.Source, byte: Int) -> String {
+  let mut line = 0
+  let mut ch = 0
+  for i in 0..<s.chars.len() {
+    if s.offsets[i] >= byte { break }
+    if s.chars[i] == '\n' { line += 1;
+      ch = 0
+    } else { ch += units(s.chars[i]) }
+  }
+  "{\"line\":" + line.to_string() + ",\"character\":" + ch.to_string() + "}"
+}
+
+fn bounds(s: lexer.Source, a: Int, b: Int) -> String {
+  "{\"start\":" + position(s, a) + ",\"end\":" + position(s, b) + "}"
+}
+
+fn edit(old: String, changes: Value) -> Option[String] {
+  let mut current = old
+  for change in changes.as_array()? {
+    let replacement = field(change, "text").as_string()?
+    if let Some(r) = change.get("range") {
+      let s = lexer.source_of(current)
+      let a = index(s, field(r, "start"))?
+      let b = index(s, field(r, "end"))?
+      if a > b {
+        return None
+      }
+      current = lexer.slice(s.chars, 0, a) + replacement + lexer.slice(s.chars, b, s.chars.len())
+    } else { current = replacement }
+  }
+  Some(current)
+}
+
+fn send(body: String) effects { Console } {
+  let size = lexer.source_of(body).offsets.last().unwrap()
+  print("Content-Length: " + size.to_string() + "\r\n\r\n" + body)
+}
+
+fn diagnostic(s: lexer.Source, code: String, message: String, a: Int, b: Int) -> String {
+  "{\"source\":\"Shiki\",\"severity\":1,\"code\":" + quote(code) + ",\"message\":" + quote(message) + ",\"range\":" + bounds(s, a, b) + "}"
+}
+
+fn uri(path: String) -> String { "file://" + path.replace(" ", "%20") }
+
+fn query(pkg: cli.Package, method: String, pos: Value) -> Option[String] {
+  let s = lexer.source_of(pkg.files[0].1)
+  let cursor = s.offsets[index(s, pos)?]
+  let c = match check.check_package(pkg.sources) { Ok(v) => v, Err(_) => return None }
+  let mut best = 2147483648
+  let mut answer: Option[String] = None
+  for (site, target) in c.defs {
+    if site.file == 0 && site.start <= cursor && cursor < site.end && site.end - site.start < best && target.file < pkg.files.len() {
+      let (path, source) = pkg.files[target.file]
+      let dest = lexer.source_of(source)
+      if method == "textDocument/definition" {
+        return Some("{\"uri\":" + quote(uri(path)) + ",\"range\":" + bounds(dest, target.start, target.end) + "}")
+      }
+      for (at, ty) in c.types {
+        if at == target {
+          let chars = dest.chars
+          let mut name = ""
+          for i in 0..<chars.len() { if target.start <= dest.offsets[i] && dest.offsets[i] < target.end { name += chars[i].to_string() } }
+          best = site.end - site.start
+          // A qualified reference spans the module too. Hover only the name.
+          let mut selection = site
+          for token in lexer.lex(pkg.files[0].1).tokens {
+            if token.start >= site.start && token.end == site.end { selection = resolve.Loc { start: token.start, ..site } }
+          }
+          answer = Some(hover(s, selection, name + ": " + types.show(ty)))
+        }
+      }
+    }
+  }
+  if method == "textDocument/hover" {
+    for (at, ty) in c.types {
+      if at.file == 0 && at.start <= cursor && cursor < at.end && at.end - at.start < best {
+        best = at.end - at.start
+        answer = Some(hover(s, at, types.show(ty)))
+      }
+    }
+  }
+  answer
+}
+
+fn hover(s: lexer.Source, at: resolve.Loc, label: String) -> String {
+  "{\"contents\":{\"kind\":\"plaintext\",\"value\":" + quote(label) + "},\"range\":" + bounds(s, at.start, at.end) + "}"
+}
+
+async fn publish(docs: Map[String, String], versions: Map[String, Int], previous: Array[String]) -> Result[Array[String], String] effects { Console, FileSystem, Async } {
+  let mut messages: Map[String, Array[String]] = Map.new()
+  for (path, source) in docs.iter() {
+    if !messages.contains_key(path) { messages = messages.insert(path, []) }
+    let pkg = match await cli.overlay(path, docs) {
+      Ok(p) => p,
+      Err(_) => cli.Package { files: [(path, source)], sources: [("@", source)] },
+    }
+    let mut broken = false
+    for (file, body) in pkg.files {
+      let tree = parser.parse_recovering(body)
+      for d in tree.input.diagnostics.concat(tree.diagnostics) {
+        broken = true
+        let item = diagnostic(lexer.source_of(body), d.code, d.message, d.start, d.end)
+        let list = messages.get(file).unwrap_or([])
+        if !list.contains(item) { messages = messages.insert(file, list.push(item)) }
+      }
+    }
+    if !broken {
+      if let Err(d) = check.check_package(pkg.sources) {
+        let (file, body) = pkg.files[d.at.file]
+        let item = diagnostic(lexer.source_of(body), d.code, d.message, d.at.start, d.at.end)
+        let list = messages.get(file).unwrap_or([])
+        if !list.contains(item) { messages = messages.insert(file, list.push(item)) }
+      }
+    }
+  }
+  let mut paths: Array[String] = []
+  for (file, _) in messages.iter() { paths = paths.push(file) }
+  let mut all = paths
+  for old in previous { if !paths.contains(old) { all = all.push(old) } }
+  for file in all.sort_by_key(fn(x: String) { x }) {
+    let version = match versions.get(file) { Some(v) => ",\"version\":" + v.to_string(), None => "" }
+    send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + quote(uri(file)) + version + ",\"diagnostics\":[" + messages.get(file).unwrap_or([]).join(",") + "]}}")
+  }
+  Ok(paths)
+}
+
+pub async fn serve() -> Result[Unit, String] effects { Console, FileSystem, Async } {
+  let mut docs: Map[String, String] = Map.new()
+  let mut versions: Map[String, Int] = Map.new()
+  let mut previous: Array[String] = []
+  let mut stopped = false
+  loop {
+    let body = await Cli.read_frame()?
+    if body == "" { break }
+    let msg = serde.parse_json(body)?
+    let method = text(msg, "method")
+    if method == "exit" { break }
+    let params = field(msg, "params")
+    let doc = field(params, "textDocument")
+    let path = text(doc, "uri").replace("file://", "").replace("%20", " ")
+    if let Some(id) = msg.get("id") {
+      let mut result = "null"
+      if method == "initialize" {
+        result = "{\"capabilities\":{\"textDocumentSync\":2,\"definitionProvider\":true,\"hoverProvider\":true}}"
+      } else if method == "shutdown" { stopped = true } else if !stopped && docs.contains_key(path) && (method == "textDocument/definition" || method == "textDocument/hover") {
+        if let Ok(pkg) = await cli.overlay(path, docs) { result = query(pkg, method, field(params, "position")).unwrap_or("null") }
+      }
+      send("{\"jsonrpc\":\"2.0\",\"id\":" + serde.stringify_json(id) + ",\"result\":" + result + "}")
+    } else if !stopped && path != "" {
+      let version = number(doc, "version")
+      if method == "textDocument/didOpen" {
+        docs = docs.insert(path, text(doc, "text"))
+        versions = versions.insert(path, version)
+      } else if method == "textDocument/didChange" {
+        if version <= versions.get(path).unwrap_or(-1) || !docs.contains_key(path) { continue }
+        let updated = match edit(docs.get(path).unwrap(), field(params, "contentChanges")) { Some(t) => t, None => continue }
+        docs = docs.insert(path, updated)
+        versions = versions.insert(path, version)
+      } else if method == "textDocument/didClose" {
+        docs = docs.remove(path)
+        versions = versions.remove(path)
+      } else if method != "textDocument/didSave" { continue }
+      previous = await publish(docs, versions, previous)?
+    }
+  }
+  Ok(())
+}

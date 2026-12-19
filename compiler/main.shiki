@@ -27,6 +27,7 @@ module main
 //
 // ADR 0296: check, specialize and verify before printing Core.
 
+import lsp
 import cli
 import lexer
 import link
@@ -38,13 +39,16 @@ import comptime
 import check
 import lower
 
-async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsafe, Environment, FileSystem } {
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process, Unsafe, Environment, FileSystem } {
   let args = await Cli.args()?
   let stage = match args.get(0) {
     Some(s) => s,
     None => "lex",
   }
-  if stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && args.len() > 1) {
+  if stage == "lsp" {
+    return await lsp.serve()
+  }
+  if stage == "test" || stage == "bench" || stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && args.len() > 1) {
     match await cli.command(args) {
       Ok(()) => return Ok(()),
       Err(message) => {

@@ -2562,9 +2562,13 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
     let h = prefix(p, i, end)
     let kind = declaration(p.w[h.next])
     let mut issue = attribute_literal_error(p, h.attrs)
-    let valid = ["test", "before_each", "after_each", "describe", "derive", "serde", "command", "no_alloc", "bitfield", "packet"]
+    let valid = ["test", "bench", "before_each", "after_each", "describe", "derive", "serde", "command", "no_alloc", "bitfield", "packet"]
     for attr in h.attrs {
       let at = index(p, attr.name.span.start)
+      if attr.name.text == "bench" && p.w[at + 1] == "(" {
+        issue = Some(error(p.ts[at + 1], "@bench takes no arguments"))
+        break
+      }
       if attr.name.text == "no_alloc" && p.w[at - 1] == "@" {
         let wrong = no_alloc_error(p, at - 1)
         if wrong != None {
@@ -2572,7 +2576,7 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
           break
         }
       } else if !valid.concat(["ghost", "generator", "lemma"]).contains(attr.name.text) {
-        issue = Some(error(p.ts[at], "unknown attribute '@" + attr.name.text + "'" + did_you_mean(attr.name.text, valid) + "; valid attributes: @test, @before_each, @after_each, @describe, @derive, @serde, @command, @no_alloc, @bitfield, @packet"))
+        issue = Some(error(p.ts[at], "unknown attribute '@" + attr.name.text + "'" + did_you_mean(attr.name.text, valid) + "; valid attributes: @test, @bench, @before_each, @after_each, @describe, @derive, @serde, @command, @no_alloc, @bitfield, @packet"))
         break
       }
     }
@@ -3879,7 +3883,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       let tail = arena.len() - 1
       arena = arena.push(Expr { span: arena[tail].span, kind: Syntax.Expr(ExprKind.Block), children: bindings.push(tail) })
     }
-    implementation = Some(Function { no_alloc: signature.no_alloc, is_lemma: head.attrs.iter().any(fn(attr: Attribute) { attr.name.text == "lemma" }), extern_c: false, test: head.attrs.iter().any(fn(attr: Attribute) { ["test", "before_each", "after_each"].contains(attr.name.text) }), signature, visibility: head.visibility, attributes: head.attrs, preconditions, postconditions, measure, body: arena.len() - 1 })
+    implementation = Some(Function { no_alloc: signature.no_alloc, is_lemma: head.attrs.iter().any(fn(attr: Attribute) { attr.name.text == "lemma" }), extern_c: false, test: head.attrs.iter().any(fn(attr: Attribute) { ["test", "bench", "before_each", "after_each"].contains(attr.name.text) }), signature, visibility: head.visibility, attributes: head.attrs, preconditions, postconditions, measure, body: arena.len() - 1 })
     i = body.pos
   }
   Ok(Method { signature, implementation, next: i, arena })

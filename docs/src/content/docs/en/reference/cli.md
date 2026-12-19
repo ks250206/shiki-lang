@@ -29,6 +29,20 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
+## Function benchmarks and Stage 1 tools
+
+Mark a zero-argument function returning Unit with `@bench`. Run `shiki bench main.shiki --filter lookup --iterations 20 --format json` to measure qualified names containing lookup after three warmup calls.
+
+```shiki
+@bench fn lookup() { assert 1 + 1 == 2 }
+```
+
+The `benchmarks` array on stdout contains `name`, `iterations`, `warmup`, `meanNs`, `medianNs`, `p95Ns` and `opsPerSec`. The default is 20 measured calls. Choose 1 through 10000 with `--iterations`.
+
+Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1 measurements include process startup. Only run trusted inputs.
+
+Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diagnostics, go-to-definition and hover. Unsaved buffers take precedence and incremental edits use UTF-16 positions. The interpreter needs read access for dependencies on disk.
+
 ## Self-Hosted Lexer
 
 The `compiler/` directory of the repository holds the first stage of the compiler written in Shiki: a lexer ([ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)). It produces the same tokens, UTF-8 byte spans and `SHK-L001`/`SHK-L002` diagnostics as the `shiki_syntax` lexer.
