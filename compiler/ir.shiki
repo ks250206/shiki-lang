@@ -441,6 +441,8 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("char.code", ["Char"], "Int", false),
     ("char.from", ["Int"], "Char", false),
     ("char.is_whitespace", ["Char"], "Bool", false),
+    ("char.is_xid_start", ["Char"], "Bool", false),
+    ("char.is_xid_continue", ["Char"], "Bool", false),
     ("char.is_alphabetic", ["Char"], "Bool", false),
     ("char.is_numeric", ["Char"], "Bool", false),
     ("char.is_alphanumeric", ["Char"], "Bool", false),

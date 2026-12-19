@@ -2267,6 +2267,17 @@ function method(ctx, v, op, args, bits, span) {
         return n;
       }
       case "rsplit": return array((a === "" ? ["", ...v, ""] : v.split(a)).reverse(), span);
+      case "char_byte_indices": return {
+        [depth]: 1,
+        *iterate() {
+          let offset = 0n;
+          for (const c of v) {
+            yield variant("@tuple", [offset, c], span);
+            const n = c.codePointAt(0);
+            offset += n < 128 ? 1n : n < 2048 ? 2n : n < 65536 ? 3n : 4n;
+          }
+        },
+      };
       case "char_indices": return method(ctx, method(ctx, v, "chars", [], bits, span), "enumerate", [], bits, span);
     }
   }

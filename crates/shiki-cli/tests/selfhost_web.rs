@@ -191,6 +191,14 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 
 const CASES: &[Case] = &[
     Case {
+        name: "xid",
+        files: &[(
+            "main.shiki",
+            "fn main() effects { Console } { println('λ'.is_xid_start()); println('_'.is_xid_continue()); println('🍎'.is_xid_start()) }",
+        )],
+        expect: "true\ntrue\nfalse\n",
+    },
+    Case {
         name: "array",
         files: &[(
             "main.shiki",

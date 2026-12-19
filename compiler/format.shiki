@@ -2,7 +2,6 @@ module format
 
 import lexer
 import lexer.{Kind, Token, Diagnostic}
-import unicode
 import parser
 import ast
 
@@ -28,7 +27,7 @@ fn continues(s: String, before: String, infix: Bool) -> Bool {
 }
 
 fn xid(s: String) -> Bool {
-  !s.is_empty() && unicode.is_xid_continue(s.get(s.len() - 1).unwrap())
+  !s.is_empty() && s.get(s.len() - 1).unwrap().is_xid_continue()
 }
 
 fn string_end(s: String) -> Bool {

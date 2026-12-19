@@ -131,6 +131,7 @@ true
 | `trim_start_matches(chars)` / `trim_end_matches(chars)` | `chars` に含まれる文字を先頭・末尾だけから除く。`trim_matches` と同じく文字の集合 |
 | `rsplit(sep)` | `split(sep)` の結果を後ろから並べた配列 |
 | `count(s)` | 重ならない `s` の出現回数。`"aaaa".count("aa")` は 2。空文字列は文字の間と両端に一致し、`len() + 1` |
+| `char_byte_indices()` | `Iterator[(Int, Char)]`。各文字の UTF-8 先頭バイト位置と文字を返す。`"a式🍎"` の位置は 0、1、4。末尾は `byte_len()` で 8 |
 | `char_indices()` | `(位置, 文字)` の組のイテレータ。位置は `len()` や `get(i)` と同じスカラー値の番号で、`chars().enumerate()` と同じ |
 
 空の区切りは各スカラー値の境界に一致します。`"abc".split_once("")` は `Some((, abc))`、`"式🍎".replacen("", "-", 2)` は `-式-🍎` です。
@@ -167,6 +168,7 @@ None
 
 | メソッド | 意味 |
 | --- | --- |
+| `is_xid_start()` / `is_xid_continue()` | Unicode UAX #31 の XID_Start / XID_Continue。識別子の先頭 / 後続に使えるかを判定する。`_` と数字は後続のみ。Shiki の識別子では先頭の `_` も別途許可する |
 | `is_alphabetic()` / `is_numeric()` / `is_alphanumeric()` | Unicode の `Alphabetic`、一般カテゴリ `N`（`Nd`・`Nl`・`No`）、そのどちらか |
 | `is_whitespace()` / `is_uppercase()` / `is_lowercase()` | Unicode の `White_Space`・`Uppercase`・`Lowercase` |
 | `is_ascii()` と `is_ascii_alphabetic()`、`is_ascii_alphanumeric()`、`is_ascii_digit()`、`is_ascii_hexdigit()`、`is_ascii_uppercase()`、`is_ascii_lowercase()`、`is_ascii_whitespace()`、`is_ascii_control()`、`is_ascii_graphic()`、`is_ascii_punctuation()` | ASCII の範囲だけで判定する。`is_ascii_whitespace` は空白・`\t`・`\n`・`\u{0C}`・`\r`、`is_ascii_control` は `\u{0}`〜`\u{1F}` と `\u{7F}`、`is_ascii_graphic` は `!`〜`~`、`is_ascii_punctuation` はそのうち英数字以外 |

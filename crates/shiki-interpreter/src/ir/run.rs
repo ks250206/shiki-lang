@@ -74,6 +74,7 @@ impl Executable {
     ) -> Fallible<Literal> {
         Ok(match self.run(f, args, out)? {
             crate::value::Value::Lit(shiki_syntax::Literal::Int(i)) => Literal::Int(i),
+            crate::value::Value::Lit(shiki_syntax::Literal::Char(c)) => Literal::Char(c),
             crate::value::Value::Lit(shiki_syntax::Literal::Bool(b)) => Literal::Bool(b),
             _ => Literal::Unit,
         })
@@ -105,6 +106,7 @@ impl Executable {
                     (IrTy::Unit, Literal::Unit)
                         | (IrTy::Int, Literal::Int(_))
                         | (IrTy::Bool, Literal::Bool(_))
+                        | (IrTy::Char, Literal::Char(_))
                 )
             });
         if !fits {

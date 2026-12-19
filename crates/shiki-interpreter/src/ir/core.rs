@@ -412,7 +412,7 @@ pub(crate) fn check_subset<const NATIVE: bool>(
     fn excluded<const NATIVE: bool>(t: &IrTy, bootstrap: bool) -> bool {
         match t {
             IrTy::F64 => !bootstrap,
-            IrTy::Char => !NATIVE,
+            IrTy::Char => false,
             IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE>(t, bootstrap),
             IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => {
                 ts.iter().any(|t| excluded::<NATIVE>(t, bootstrap))
@@ -461,7 +461,8 @@ pub(crate) fn check_subset<const NATIVE: bool>(
                         feature: "bootstrap numeric intrinsic",
                     });
                 }
-                if matches!(i.op, Op::Handle(..)) || (!NATIVE && matches!(i.op, Op::Intrinsic(..)))
+                if matches!(i.op, Op::Handle(..))
+                    || (!NATIVE && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none()))
                 {
                     return Err(Unsupported {
                         span: i.result.span,

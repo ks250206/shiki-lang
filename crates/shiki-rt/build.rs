@@ -24,9 +24,16 @@ fn main() {
     table.push_str("};\n");
     // Compress consecutive equal property masks to keep runtime.c small.
     table.push_str("static const struct { unsigned start, mask; } properties[] = {\n");
+    println!("cargo:rerun-if-changed=xid.in");
+    let xid: &[u32] = &include!("xid.in");
+    let mut range = 0;
     let mut previous = None;
     for c in char::MIN..=char::MAX {
-        let mask = u32::from(c.is_alphabetic())
+        while range + 1 < xid.len() && xid[range + 1] >> 2 <= u32::from(c) {
+            range += 1;
+        }
+        let mask = ((xid[range] & 3) << 5)
+            | u32::from(c.is_alphabetic())
             | (u32::from(c.is_numeric()) << 1)
             | (u32::from(c.is_alphanumeric()) << 2)
             | (u32::from(c.is_uppercase()) << 3)

@@ -12,6 +12,10 @@ pub fn zero() -> Meter { Meter { v: 0 } }";
 const CASES: &[(&str, &str)] = &[
     (include_str!("../../../examples/hello.shiki"), ""),
     (
+        "fn main() effects { Console } { println('λ'.is_xid_start()); println('_'.is_xid_continue()); println('🍎'.is_xid_start()) }",
+        "",
+    ),
+    (
         r#"import math
 trait Val { fn val(self: Self) -> Int }
 impl Val for Int { fn val(self: Self) -> Int { self } }
@@ -140,7 +144,10 @@ fn stages_share_abi() {
         ),
         (
             "CORE",
-            include_str!("../../shiki-interpreter/src/backend/core_rust.rs.in"),
+            concat!(
+                include_str!("../../shiki-interpreter/src/backend/xid.rs.in"),
+                include_str!("../../shiki-interpreter/src/backend/core_rust.rs.in")
+            ),
         ),
         ("LOOKUP", lookup),
         (
@@ -171,7 +178,10 @@ fn stages_share_abi() {
     let text = String::from_utf8(code).unwrap();
     assert!(text.starts_with(concat!(
         include_str!("../../shiki-interpreter/src/backend/direct.rs.in"),
-        include_str!("../../shiki-interpreter/src/backend/core_rust.rs.in")
+        concat!(
+            include_str!("../../shiki-interpreter/src/backend/xid.rs.in"),
+            include_str!("../../shiki-interpreter/src/backend/core_rust.rs.in")
+        )
     )));
     assert!(text.ends_with(include_str!("../../../compiler/rust_diagnostic.rs.in")));
 }
@@ -190,7 +200,7 @@ fn generate(dir: &Path) -> Vec<String> {
         driver.push_str(&format!("  print(core_rust.emit([(\"@\", \"main.shiki\", {source:?}), (\"math\", \"math.shiki\", {DEP:?})]).unwrap())\n  println(\"--END--\")\n"));
     }
     for source in [
-        "fn main() { let x = 'λ' }",
+        "fn main() { let x = 'λ'.is_alphabetic() }",
         "fn main() { let x = 1.0 }",
         "fn main() { let x = 1 << 2 }",
         "effect Ask(x: Int) -> Int\nfn body() -> Int effects { Ask } { Ask(3) }\nfn main() { let x = Ask.handle(body, fn(x: Int) { x + 1 }) }",

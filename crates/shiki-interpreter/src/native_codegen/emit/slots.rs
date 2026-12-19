@@ -477,6 +477,8 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitAnd, _) => 51,
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitOr, _) => 52,
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitXor, _) => 53,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidStart, _) => 80,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidContinue, _) => 81,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphabetic, _) => 54,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsNumeric, _) => 55,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphanumeric, _) => 56,

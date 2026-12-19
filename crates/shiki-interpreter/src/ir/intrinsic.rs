@@ -133,6 +133,8 @@ intrinsics! {
     // The scalar value `n`; callers check that it is one.
     CharFrom = "char.from"(Int) -> Char;
     CharIsWhitespace = "char.is_whitespace"(Char) -> Bool;
+    CharIsXidStart = "char.is_xid_start"(Char) -> Bool;
+    CharIsXidContinue = "char.is_xid_continue"(Char) -> Bool;
     CharIsAlphabetic = "char.is_alphabetic"(Char) -> Bool;
     CharIsNumeric = "char.is_numeric"(Char) -> Bool;
     CharIsAlphanumeric = "char.is_alphanumeric"(Char) -> Bool;
@@ -244,6 +246,17 @@ pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
         }
     }
     go(adts, t, &mut vec![])
+}
+
+impl Intrinsic {
+    /// Property bit in the generated Unicode change points (ADR 0304).
+    pub fn xid_bit(self) -> Option<u32> {
+        match self {
+            Self::CharIsXidStart => Some(1),
+            Self::CharIsXidContinue => Some(2),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

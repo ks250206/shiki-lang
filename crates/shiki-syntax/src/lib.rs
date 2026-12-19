@@ -1424,3 +1424,4 @@ pub fn expand_supertraits(traits: &mut [Trait], functions: &mut [Function], impl
         }
     }
 }
+pub use unicode_ident::{is_xid_continue, is_xid_start};

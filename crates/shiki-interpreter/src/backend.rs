@@ -718,6 +718,8 @@ fn runtime_source(modules: &Modules) -> String {
         "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
     );
     out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
+    out.push_str(include_str!("backend/xid.rs.in"));
+    out.push_str("pub fn is_xid_start(c:char)->bool{xid(c,1)}\npub fn is_xid_continue(c:char)->bool{xid(c,2)}\n");
     for (name, body) in [
         ("value", include_str!("value.rs")),
         ("array", include_str!("array.rs")),
@@ -3062,7 +3064,7 @@ impl Lower<'_> {
                     && !self.checked.globals.identities.contains_key(&n.span)
                     && matches!(
                         n.text.as_str(),
-                        "is_alphabetic"
+                        "is_xid_start" | "is_xid_continue" | "is_alphabetic"
                             | "is_alphanumeric"
                             | "is_whitespace"
                             | "is_uppercase"
@@ -3081,7 +3083,12 @@ impl Lower<'_> {
                             | "is_ascii_punctuation"
                     ) =>
             {
-                Some(format!("({}).{}()", self.native(x, Scalar::Char), n.text))
+                let c = self.native(x, Scalar::Char);
+                Some(match n.text.as_str() {
+                    "is_xid_start" => format!("xid({c}, 1)"),
+                    "is_xid_continue" => format!("xid({c}, 2)"),
+                    _ => format!("({c}).{}()", n.text),
+                })
             }
             _ => None,
         }

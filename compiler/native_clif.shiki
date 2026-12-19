@@ -113,6 +113,8 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Intrinsic("int.bit_and", _) => 51,
     ir.Op.Intrinsic("int.bit_or", _) => 52,
     ir.Op.Intrinsic("int.bit_xor", _) => 53,
+    ir.Op.Intrinsic("char.is_xid_start", _) => 80,
+    ir.Op.Intrinsic("char.is_xid_continue", _) => 81,
     ir.Op.Intrinsic("char.is_alphabetic", _) => 54,
     ir.Op.Intrinsic("char.is_numeric", _) => 55,
     ir.Op.Intrinsic("char.is_alphanumeric", _) => 56,
@@ -332,7 +334,7 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, String] {
       }
       for inst in b.instructions {
         match inst.op {
-          ir.Op.Intrinsic(name, _) if ["char.code", "char.from", "char.is_whitespace", "int.shl", "int.shr", "str.byte", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.from_bytes", "value.text", "str.upper", "str.lower", "int.bit_and", "int.bit_or", "int.bit_xor", "char.is_alphabetic", "char.is_numeric", "char.is_alphanumeric", "char.is_uppercase", "char.is_lowercase", "int.unsigned_text", "f64.bits", "f64.from_bits", "f64.to_f32", "f64.to_f16", "f64.to_bf16", "f64.is_infinite", "f64.add", "f64.sub", "f64.mul", "f64.div", "f64.rem", "f64.neg", "f64.pow", "f64.is_finite", "f64.parse", "f64.parses", "int.to_f64", "f64.to_int", "f64.is_nan", "f64.text"].contains(name) => (),
+          ir.Op.Intrinsic(name, _) if ["char.code", "char.from", "char.is_whitespace", "int.shl", "int.shr", "str.byte", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.from_bytes", "value.text", "str.upper", "str.lower", "int.bit_and", "int.bit_or", "int.bit_xor", "char.is_xid_start", "char.is_xid_continue", "char.is_alphabetic", "char.is_numeric", "char.is_alphanumeric", "char.is_uppercase", "char.is_lowercase", "int.unsigned_text", "f64.bits", "f64.from_bits", "f64.to_f32", "f64.to_f16", "f64.to_bf16", "f64.is_infinite", "f64.add", "f64.sub", "f64.mul", "f64.div", "f64.rem", "f64.neg", "f64.pow", "f64.is_finite", "f64.parse", "f64.parses", "int.to_f64", "f64.to_int", "f64.is_nan", "f64.text"].contains(name) => (),
           ir.Op.Handle(_, _, _) | ir.Op.Intrinsic(_, _) => return Err("SHK-B001 handler or intrinsic"),
           ir.Op.Perform(_, args) if !bootstrap && (args.len() != 1 || inst.result.ty != ir.Ty.Unit) => return Err("SHK-B001 native perform"),
           _ => (),

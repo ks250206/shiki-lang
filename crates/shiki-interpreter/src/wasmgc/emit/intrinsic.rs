@@ -31,6 +31,8 @@ pub(super) mod host {
     pub const PARSES: i32 = 33;
     /// Unicode properties of the scalar value `a`: 1 or 0.
     pub const WHITESPACE: i32 = 64;
+    pub const XID_START: i32 = 70;
+    pub const XID_CONTINUE: i32 = 71;
     pub const ALPHABETIC: i32 = 65;
     pub const NUMERIC: i32 = 66;
     pub const ALPHANUMERIC: i32 = 67;
@@ -75,6 +77,8 @@ fn char_host(i: N) -> Option<i32> {
     use host::*;
     Some(match i {
         N::CharIsWhitespace => WHITESPACE,
+        N::CharIsXidStart => XID_START,
+        N::CharIsXidContinue => XID_CONTINUE,
         N::CharIsAlphabetic => ALPHABETIC,
         N::CharIsNumeric => NUMERIC,
         N::CharIsAlphanumeric => ALPHANUMERIC,
