@@ -4,9 +4,281 @@ mod simulate;
 mod verify;
 pub use plan::*;
 pub use simulate::*;
-pub use verify::verify_plan;
+pub use verify::{verify_plan, verify_repr_plan};
 
-use crate::ir::{IrTy, Shape, Verified};
+use crate::ir::{Adt, IrTy, Shape, TypeParamId, Verified};
+use std::fmt;
+use std::str::FromStr;
+
+/// Environment variable accepting a comma-separated list of Native optimization
+/// passes to disable (e.g. `SHIKI_NATIVE_OPT_DISABLE=option-repr,simd`).
+pub const NATIVE_OPT_DISABLE_ENV: &str = "SHIKI_NATIVE_OPT_DISABLE";
+
+/// Environment variable accepting a comma-separated list of Native optimization
+/// passes to explicitly enable (e.g. `SHIKI_NATIVE_OPT_ENABLE=simd`).
+pub const NATIVE_OPT_ENABLE_ENV: &str = "SHIKI_NATIVE_OPT_ENABLE";
+
+/// Individual Native backend optimization passes (ADR 0285, #481).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NativeOptPass {
+    OptionRepr,
+    Simd,
+}
+
+impl NativeOptPass {
+    pub const ALL: [Self; 2] = [Self::OptionRepr, Self::Simd];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::OptionRepr => "option-repr",
+            Self::Simd => "simd",
+        }
+    }
+}
+
+impl fmt::Display for NativeOptPass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Error returned when parsing an unrecognized pass name in a Native opt list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownNativeOptPass {
+    pub token: String,
+}
+
+impl fmt::Display for UnknownNativeOptPass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unknown Native optimization pass {:?} (expected option-repr, simd, all, or none)",
+            self.token
+        )
+    }
+}
+
+impl std::error::Error for UnknownNativeOptPass {}
+
+impl FromStr for NativeOptPass {
+    type Err = UnknownNativeOptPass;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "option-repr" | "option_repr" | "optionrepr" => Ok(Self::OptionRepr),
+            "simd" | "i64x2" => Ok(Self::Simd),
+            _ => Err(UnknownNativeOptPass {
+                token: trimmed.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Per-pass enable/disable configuration for Native ABI and Cranelift codegen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeOptConfig {
+    pub option_repr: bool,
+    pub simd: bool,
+}
+
+impl Default for NativeOptConfig {
+    fn default() -> Self {
+        Self {
+            option_repr: true,
+            simd: false,
+        }
+    }
+}
+
+impl NativeOptConfig {
+    pub const fn all() -> Self {
+        Self {
+            option_repr: true,
+            simd: true,
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            option_repr: false,
+            simd: false,
+        }
+    }
+
+    pub const fn is_enabled(&self, pass: NativeOptPass) -> bool {
+        match pass {
+            NativeOptPass::OptionRepr => self.option_repr,
+            NativeOptPass::Simd => self.simd,
+        }
+    }
+
+    pub const fn set(mut self, pass: NativeOptPass, enabled: bool) -> Self {
+        match pass {
+            NativeOptPass::OptionRepr => self.option_repr = enabled,
+            NativeOptPass::Simd => self.simd = enabled,
+        }
+        self
+    }
+
+    pub const fn enable(self, pass: NativeOptPass) -> Self {
+        self.set(pass, true)
+    }
+
+    pub const fn disable(self, pass: NativeOptPass) -> Self {
+        self.set(pass, false)
+    }
+
+    pub fn enable_token(&mut self, token: &str) -> Result<(), UnknownNativeOptPass> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "none" => Ok(()),
+            "all" | "*" => {
+                *self = Self::all();
+                Ok(())
+            }
+            _ => {
+                let pass = NativeOptPass::from_str(trimmed)?;
+                *self = self.enable(pass);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn disable_token(&mut self, token: &str) -> Result<(), UnknownNativeOptPass> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "none" => Ok(()),
+            "all" | "*" => {
+                *self = Self::none();
+                Ok(())
+            }
+            _ => {
+                let pass = NativeOptPass::from_str(trimmed)?;
+                *self = self.disable(pass);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn from_disable_list(list: &str) -> Result<Self, UnknownNativeOptPass> {
+        Self::from_lists(None, Some(list))
+    }
+
+    pub fn from_lists(
+        enable_list: Option<&str>,
+        disable_list: Option<&str>,
+    ) -> Result<Self, UnknownNativeOptPass> {
+        let mut config = Self::default();
+        if let Some(list) = enable_list {
+            for item in list.split(',') {
+                config.enable_token(item)?;
+            }
+        }
+        if let Some(list) = disable_list {
+            for item in list.split(',') {
+                config.disable_token(item)?;
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn from_env() -> Result<Self, UnknownNativeOptPass> {
+        let enable = match std::env::var(NATIVE_OPT_ENABLE_ENV) {
+            Ok(spec) => Some(spec),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(UnknownNativeOptPass {
+                    token: "<non-utf8 SHIKI_NATIVE_OPT_ENABLE>".into(),
+                });
+            }
+        };
+        let disable = match std::env::var(NATIVE_OPT_DISABLE_ENV) {
+            Ok(spec) => Some(spec),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(UnknownNativeOptPass {
+                    token: "<non-utf8 SHIKI_NATIVE_OPT_DISABLE>".into(),
+                });
+            }
+        };
+        Self::from_lists(enable.as_deref(), disable.as_deref())
+    }
+}
+
+pub fn is_builtin_option_adt(adt: &Adt) -> bool {
+    if adt.item.name != "Option" || adt.params.len() != 1 {
+        return false;
+    }
+    let Shape::Enum(variants) = &adt.shape else {
+        return false;
+    };
+    variants.len() == 2
+        && variants[0].0.name == "None"
+        && variants[0].1.is_empty()
+        && variants[1].0.name == "Some"
+        && variants[1].1.len() == 1
+        && variants[1].1[0].ty == IrTy::Param(TypeParamId(0))
+}
+
+pub fn is_builtin_result_adt(adt: &Adt) -> bool {
+    if adt.item.name != "Result" || adt.params.len() != 2 {
+        return false;
+    }
+    let Shape::Enum(variants) = &adt.shape else {
+        return false;
+    };
+    variants.len() == 2
+        && variants[0].0.name == "Ok"
+        && variants[0].1.len() == 1
+        && variants[0].1[0].ty == IrTy::Param(TypeParamId(0))
+        && variants[1].0.name == "Err"
+        && variants[1].1.len() == 1
+        && variants[1].1[0].ty == IrTy::Param(TypeParamId(1))
+}
+
+fn inline_scalar(ty: &IrTy) -> Option<Option<Scalar>> {
+    match ty {
+        IrTy::Unit => Some(None),
+        IrTy::Bool => Some(Some(Scalar::U8)),
+        IrTy::Int => Some(Some(Scalar::I64)),
+        _ => None,
+    }
+}
+
+fn wider_scalar(a: Option<Scalar>, b: Option<Scalar>) -> Option<Scalar> {
+    match (a, b) {
+        (Some(Scalar::I64), _) | (_, Some(Scalar::I64)) => Some(Scalar::I64),
+        (Some(Scalar::U8), _) | (_, Some(Scalar::U8)) => Some(Scalar::U8),
+        (None, None) => None,
+        _ => unreachable!(),
+    }
+}
+
+pub fn is_non_null_heap_payload(program: &Verified<'_>, ty: &IrTy) -> bool {
+    match ty {
+        IrTy::String | IrTy::Array(_) => true,
+        IrTy::Adt(id, _) => {
+            let Some(adt) = program.program().adts.get(id.0) else {
+                return false;
+            };
+            if is_builtin_option_adt(adt) || is_builtin_result_adt(adt) {
+                return false;
+            }
+            match &adt.shape {
+                Shape::Record(_) => true,
+                Shape::Enum(v) => !v.iter().all(|(_, fields)| fields.is_empty()),
+            }
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerWidth {
@@ -35,6 +307,19 @@ pub enum Repr {
     Array,
     BoxedAdt,
     EnumTag,
+    /// Single-level `Option[T]` where `T` is a non-null 1-pointer heap object
+    /// (`String`, `Array`, or non-Option/Result `BoxedAdt`): `None` uses null
+    /// pointer (`0`) and `Some(x)` uses `x`'s heap pointer directly.
+    NicheOption,
+    /// Unboxed immediate `Option[T]` for scalar `T` (`Unit`, `Bool`, `Int`).
+    InlineOption(Option<Scalar>),
+    /// Unboxed immediate `Result[T, E]` when both `T` and `E` are immediate
+    /// scalars (`Unit`, `Bool`, `Int`).
+    InlineResult(Option<Scalar>),
+    /// Inline-slot `Result[T, E]` mixing immediate scalars and/or non-null
+    /// 1-pointer heap objects (e.g. `Result[Int, String]`): 0 outer `Result`
+    /// heap allocation, with `PassMode::Own` for inner heap tracking.
+    UnboxedResult,
     Environment,
     Closure,
     Dyn,
@@ -50,6 +335,10 @@ pub enum PassMode {
 
 impl Repr {
     pub fn of(program: &Verified<'_>, ty: &IrTy) -> Option<Self> {
+        Self::of_with(program, ty, NativeOptConfig::default().option_repr)
+    }
+
+    pub fn of_with(program: &Verified<'_>, ty: &IrTy, option_repr: bool) -> Option<Self> {
         Some(match ty {
             IrTy::Unit => Self::Unit,
             IrTy::Bool => Self::Number(Scalar::U8),
@@ -61,26 +350,70 @@ impl Repr {
             IrTy::Environment(_) => Self::Environment,
             IrTy::Function(..) => Self::Closure,
             IrTy::Dyn(..) => Self::Dyn,
-            IrTy::Adt(id, _) => match &program.program().adts.get(id.0)?.shape {
-                Shape::Enum(v) if v.iter().all(|(_, fields)| fields.is_empty()) => Self::EnumTag,
-                _ => Self::BoxedAdt,
-            },
+            IrTy::Adt(id, args) => {
+                let adt = program.program().adts.get(id.0)?;
+                if option_repr && is_builtin_option_adt(adt) && args.len() == 1 {
+                    if let Some(s) = inline_scalar(&args[0]) {
+                        return Some(Self::InlineOption(s));
+                    }
+                    if is_non_null_heap_payload(program, &args[0]) {
+                        return Some(Self::NicheOption);
+                    }
+                }
+                if option_repr && is_builtin_result_adt(adt) && args.len() == 2 {
+                    match (inline_scalar(&args[0]), inline_scalar(&args[1])) {
+                        (Some(a), Some(b)) => {
+                            return Some(Self::InlineResult(wider_scalar(a, b)));
+                        }
+                        (a, b)
+                            if (a.is_some() || is_non_null_heap_payload(program, &args[0]))
+                                && (b.is_some() || is_non_null_heap_payload(program, &args[1])) =>
+                        {
+                            return Some(Self::UnboxedResult);
+                        }
+                        _ => {}
+                    }
+                }
+                match &adt.shape {
+                    Shape::Enum(v) if v.iter().all(|(_, fields)| fields.is_empty()) => {
+                        Self::EnumTag
+                    }
+                    _ => Self::BoxedAdt,
+                }
+            }
             IrTy::Never | IrTy::Param(_) => return None,
         })
     }
+
+    pub const fn is_unboxed_option_or_result(self) -> bool {
+        matches!(
+            self,
+            Self::NicheOption | Self::InlineOption(_) | Self::InlineResult(_) | Self::UnboxedResult
+        )
+    }
+
     pub fn mode(self, local: bool) -> PassMode {
         match self {
-            Self::Unit | Self::Number(_) | Self::EnumTag => PassMode::Immediate,
+            Self::Unit
+            | Self::Number(_)
+            | Self::EnumTag
+            | Self::InlineOption(_)
+            | Self::InlineResult(_) => PassMode::Immediate,
             _ if local => PassMode::Borrow,
             _ => PassMode::Own,
         }
     }
+
     pub fn words(self) -> Vec<Scalar> {
         use Scalar::*;
         match self {
             Self::Unit => vec![],
             Self::Number(s) => vec![s],
             Self::EnumTag => vec![U32],
+            Self::NicheOption => vec![Ptr],
+            Self::InlineOption(None) | Self::InlineResult(None) => vec![U8],
+            Self::InlineOption(Some(s)) | Self::InlineResult(Some(s)) => vec![U8, s],
+            Self::UnboxedResult => vec![U32, Ptr, I64],
             Self::Closure | Self::Dyn => vec![Ptr, Ptr],
             // One strong owner (null for static data), interior address, length.
             Self::Slice | Self::StrView => vec![Ptr, Ptr, Ptr],
@@ -286,7 +619,7 @@ pub const SYMBOLS: &[Symbol] = &[
     },
     Symbol {
         name: "shiki_rt_finish",
-        args: &[Ptr, Ptr, Ptr, Ptr, U32],
+        args: &[Ptr, Ptr, Ptr, Ptr, U32, U32],
         result: None,
     },
     Symbol {
@@ -303,6 +636,16 @@ pub const SYMBOLS: &[Symbol] = &[
         name: "shiki_rt_edge",
         args: &[Ptr, Ptr],
         result: Some(U32),
+    },
+    Symbol {
+        name: "shiki_rt_seq",
+        args: &[Ptr, U32, Ptr, Ptr],
+        result: Some(Ptr),
+    },
+    Symbol {
+        name: "shiki_rt_set_int",
+        args: &[Ptr, U32, Scalar::I64],
+        result: None,
     },
 ];
 

@@ -125,6 +125,7 @@ fn function(index: Int, f: ir.Function) -> String {
 fn exit(e: ir.Exit, at: String) -> String {
   match e {
     ir.Exit.Return(v) => "    return v" + ir.index_text(v) + " " + at + "\n",
+    ir.Exit.TailJump(target) => "    tail_jump " + edge(target) + " " + at + "\n",
     ir.Exit.Jump(target) => "    jump " + edge(target) + " " + at + "\n",
     ir.Exit.Branch(c, yes, no) => "    branch v" + ir.index_text(c) + " " + edge(yes) + " " + edge(no) + " " + at + "\n",
     ir.Exit.Switch(v, cases, default) => {

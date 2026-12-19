@@ -21,6 +21,9 @@ use std::collections::BTreeSet;
 /// the operation runs, except as noted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeqOp {
+    /// One iterator stage ending in an explicit collect (ADR 0282).
+    CollectMap,
+    CollectFilter,
     /// `xs.len()`: elements of an array or slice, chars of a string or view.
     Length,
     /// `s.byte_len()` of a string or view.
@@ -251,7 +254,7 @@ pub(super) fn local_escapes(
             // (target, first explicit parameter, args, implicit source)
             let mut edges = vec![];
             match &t.kind {
-                Exit::Jump(e) => edges.push((e, 0, None)),
+                Exit::Jump(e) | Exit::TailJump(e) => edges.push((e, 0, None)),
                 Exit::Branch { then_, else_, .. } => {
                     edges.push((then_, 0, None));
                     edges.push((else_, 0, None));
@@ -344,7 +347,7 @@ pub(super) fn local_escapes(
 fn exit_uses(kind: &Exit) -> Vec<ValueId> {
     match kind {
         Exit::Return(v) => vec![*v],
-        Exit::Jump(e) => e.args.clone(),
+        Exit::Jump(e) | Exit::TailJump(e) => e.args.clone(),
         Exit::Branch {
             condition,
             then_,
@@ -373,7 +376,7 @@ fn exit_uses(kind: &Exit) -> Vec<ValueId> {
 /// The blocks an exit may continue in.
 fn successors(kind: &Exit) -> Vec<usize> {
     match kind {
-        Exit::Jump(e) => vec![e.target.0],
+        Exit::Jump(e) | Exit::TailJump(e) => vec![e.target.0],
         Exit::Branch { then_, else_, .. } => vec![then_.target.0, else_.target.0],
         Exit::Switch { cases, default, .. } => cases
             .iter()

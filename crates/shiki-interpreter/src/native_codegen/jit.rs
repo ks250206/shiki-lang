@@ -8,7 +8,9 @@
 //! unsupported construct, and never runs partly. [`Jit::call`] then runs one
 //! zero-argument function against an in-process runtime that reports traps
 //! with the evaluator's codes, messages, spans and backtraces.
-use super::{EXPLICIT_TRAP, Error, Frame, Generated, IMPORTS, generate};
+use super::{
+    EXPLICIT_TRAP, Error, Frame, Generated, IMPORTS, NativeOptConfig, emit, generate_internal,
+};
 use crate::{
     CALL_DEPTH_LIMIT, Checked,
     ir::{self, Extensions, FnId, IrTy, Literal, Unsupported},
@@ -79,23 +81,95 @@ impl Deadline {
 
 /// Lower, verify and compile `checked` for this process. Nothing runs.
 pub fn compile(checked: &Checked<'_>) -> Result<Jit, Rejection> {
-    let started = Instant::now();
-    let core = ir::lower_checked_to_core_with(checked, Extensions::NATIVE)
-        .map_err(Rejection::Unsupported)?;
-    let verified = ir::verify(&core).map_err(|violations| {
+    let config = NativeOptConfig::from_env().map_err(|_| {
         Rejection::Unsupported(Unsupported {
-            span: violations[0].span,
-            feature: "unverified Core IR",
+            span: Span::default(),
+            feature: "invalid SHIKI_NATIVE_OPT_DISABLE",
         })
     })?;
+    compile_with_config(checked, config)
+}
+
+/// [`compile`] with an explicit [`NativeOptConfig`].
+pub fn compile_with_config(
+    checked: &Checked<'_>,
+    config: NativeOptConfig,
+) -> Result<Jit, Rejection> {
+    compile_checked_internal(
+        checked,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+    )
+}
+
+/// Scalar-CLIF loop baseline compiler for isolated `I64X2` vs. scalar CLIF
+/// evaluation (ADR 0285).
+#[doc(hidden)]
+pub fn compile_with_scalar_clif_loop(
+    checked: &Checked<'_>,
+    option_repr: bool,
+) -> Result<Jit, Rejection> {
+    compile_checked_internal(
+        checked,
+        NativeOptConfig {
+            option_repr,
+            simd: false,
+        },
+        emit::slots::LoopMode::ScalarClif,
+    )
+}
+
+fn compile_checked_internal(
+    checked: &Checked<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+) -> Result<Jit, Rejection> {
+    let started = Instant::now();
+    let mut core = ir::lower_checked_to_core_with(checked, Extensions::NATIVE)
+        .map_err(Rejection::Unsupported)?;
+    let verified = super::optimize_native(&mut core).map_err(Rejection::Unsupported)?;
     let lower = started.elapsed();
-    let mut jit = compile_verified(&verified)?;
+    let mut jit = compile_verified_internal(&verified, config, loop_mode)?;
     jit.timings.lower = lower;
     Ok(jit)
 }
 
 /// Compile already verified Core IR, such as a program built in a test.
 pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
+    let config = NativeOptConfig::from_env().map_err(|_| {
+        Rejection::Unsupported(Unsupported {
+            span: Span::default(),
+            feature: "invalid SHIKI_NATIVE_OPT_DISABLE",
+        })
+    })?;
+    compile_verified_with_config(verified, config)
+}
+
+/// [`compile_verified`] with an explicit [`NativeOptConfig`].
+pub fn compile_verified_with_config(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+) -> Result<Jit, Rejection> {
+    compile_verified_internal(
+        verified,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+    )
+}
+
+fn compile_verified_internal(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+) -> Result<Jit, Rejection> {
     let lowered = Instant::now();
     let mut builder =
         JITBuilder::new(default_libcall_names()).map_err(|e| Rejection::Backend(e.to_string()))?;
@@ -113,6 +187,8 @@ pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
         fn shiki_rt_word();
         fn shiki_rt_value();
         fn shiki_rt_edge();
+        fn shiki_rt_seq();
+        fn shiki_rt_set_int();
     }
     for (name, ptr) in [
         ("shiki_rt_frame", shiki_rt_frame as *const u8),
@@ -120,19 +196,22 @@ pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
         ("shiki_rt_word", shiki_rt_word as *const u8),
         ("shiki_rt_value", shiki_rt_value as *const u8),
         ("shiki_rt_edge", shiki_rt_edge as *const u8),
+        ("shiki_rt_seq", shiki_rt_seq as *const u8),
+        ("shiki_rt_set_int", shiki_rt_set_int as *const u8),
     ] {
         builder.symbol(name, ptr);
     }
     let mut module = JITModule::new(builder);
-    let generated = generate(&mut module, verified).map_err(|e| match e {
-        Error::Unsupported(u) => Rejection::Unsupported(u),
-        Error::Plan(why) => Rejection::Unsupported(Unsupported {
-            span: Span::default(),
-            feature: why,
-        }),
-        Error::Verification(text) => Rejection::Backend(text),
-        Error::Module(e) => Rejection::Backend(e.to_string()),
-    })?;
+    let generated =
+        generate_internal(&mut module, verified, config, loop_mode).map_err(|e| match e {
+            Error::Unsupported(u) => Rejection::Unsupported(u),
+            Error::Plan(why) => Rejection::Unsupported(Unsupported {
+                span: Span::default(),
+                feature: why,
+            }),
+            Error::Verification(text) => Rejection::Backend(text),
+            Error::Module(e) => Rejection::Backend(e.to_string()),
+        })?;
     module
         .finalize_definitions()
         .map_err(|e| Rejection::Backend(e.to_string()))?;
@@ -184,9 +263,19 @@ impl Jit {
         self.results.get(f.0) == Some(&IrTy::Unit)
     }
 
+    /// Machine code bytes across all emitted function bodies.
+    pub fn code_bytes(&self) -> usize {
+        self.generated.code_bytes
+    }
+
     /// Generated CLIF text of every function, for diagnostics and tests.
     pub fn clif(&self) -> &str {
         &self.generated.clif
+    }
+
+    /// Number of sequence loops lowered via `I64X2` SIMD vectorization.
+    pub fn simd_loops(&self) -> usize {
+        self.generated.simd_loops
     }
 
     /// Run the zero-argument function `f`. A trap carries the evaluator's
@@ -197,8 +286,8 @@ impl Jit {
         let result = self.call_counted(f, deadline, &mut counts);
         if std::env::var_os("SHIKI_NATIVE_COUNTS").is_some() {
             eprintln!(
-                "alloc_count={} free_count={}",
-                counts.alloc_count, counts.free_count
+                "alloc_count={} free_count={}\nretain_count={} release_count={}",
+                counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count
             );
         }
         result
@@ -334,6 +423,8 @@ impl Jit {
 pub struct Counts {
     pub alloc_count: usize,
     pub free_count: usize,
+    pub retain_count: usize,
+    pub release_count: usize,
 }
 
 /// Per-call state behind `RtContext::user`.
@@ -385,6 +476,13 @@ unsafe fn runtime<'a>(ctx: &RtContext) -> &'a mut Runtime<'a> {
 
 extern "C" fn enter(ctx: &mut RtContext, id: u32) -> u32 {
     let rt = unsafe { runtime(ctx) };
+    if ctx.depth as usize == CALL_DEPTH_LIMIT && rt.frames[id as usize].name == "<closure>" {
+        let span = rt.frames[ctx.frame as usize].span;
+        return rt.fail(
+            ctx.frame,
+            Diagnostic::new("SHK-R005", span, "call depth limit exceeded"),
+        );
+    }
     if ctx.depth > 0 {
         rt.callers.push(ctx.frame);
     }

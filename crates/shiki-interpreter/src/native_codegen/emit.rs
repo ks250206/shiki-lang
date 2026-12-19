@@ -376,4 +376,5 @@ pub(super) fn translate<M: Module>(
     b.finalize(m.target_config());
     Ok(())
 }
+pub(super) mod simd;
 pub(super) mod slots;

@@ -93,6 +93,38 @@ pub fn verify_plan(plan: &Plan) -> Check {
         if entry.inputs.len() != signatures[index].len() || frame.result == Borrow {
             return Err("frame signature");
         }
+        for boundary in &frame.boundaries {
+            // Either mode may differ from the callee's: the frame retains or
+            // takes the incoming reference unless it is an entry borrow, and
+            // releases every non-borrowed slot at exit. A scalar receiver is
+            // unboxed from the dyn pair, so even Immediate may differ.
+            if boundary.len() != frame.params.len() {
+                return Err("indirect boundary");
+            }
+        }
+        // Entry borrows hold no reference of their own: only a caller Borrow
+        // pin keeps them alive. They must never be moved (the entry block
+        // treats them as borrowed slots), never reach another block, and never
+        // be entered with an Own transfer from any indirect boundary.
+        let heap_params: Vec<usize> = (0..frame.params.len())
+            .filter(|&j| frame.params[j] != Immediate)
+            .collect();
+        let mut borrows = HashSet::new();
+        for v in &frame.entry_borrows {
+            let k = entry
+                .inputs
+                .iter()
+                .position(|w| w == v)
+                .ok_or("entry borrow is not a parameter")?;
+            let j = heap_params[k];
+            if frame.params[j] != Borrow
+                || !borrows.insert(v.0)
+                || frame.blocks[1..].iter().any(|b| b.inputs.contains(v))
+                || frame.boundaries.iter().any(|b| b[j] != Borrow)
+            {
+                return Err("unsound entry borrow");
+            }
+        }
         for (i, b) in frame.blocks.iter().enumerate() {
             let mut slots = Slots::default();
             for (j, &v) in b.inputs.iter().enumerate() {
@@ -203,9 +235,124 @@ pub fn verify_plan(plan: &Plan) -> Check {
                 if count != e.operands.len() {
                     return Err("edge arity");
                 }
+                // The edge mask is keyed by source slot. Even a Retain
+                // followed by a Move would mark *both* occurrences as moves.
+                let mut seen = HashSet::new();
+                for &action in &e.args {
+                    match action {
+                        Action::Retain(v) => {
+                            seen.insert(v);
+                        }
+                        Action::Move(v) if !seen.insert(v) => return Err("repeated edge move"),
+                        _ => (),
+                    }
+                }
                 let mut edge = slots.clone();
                 edge.transfer(&e.operands, &e.args, &vec![Own; count])?;
                 edge.drops(&e.cleanup)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Certify both ownership/transfer invariants ([`verify_plan`]) and
+/// `Option`/`Result` representation invariants for `option_repr` (ADR 0285).
+pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) -> Check {
+    verify_plan(plan)?;
+    let adts = &program.program().adts;
+    let funcs = &program.program().functions;
+    if plan.functions.len() != funcs.len() {
+        return Err("function count");
+    }
+    for (frame, func) in plan.functions.iter().zip(funcs) {
+        if frame.declaration {
+            continue;
+        }
+        for block in &func.blocks {
+            for def in block
+                .params
+                .iter()
+                .chain(block.instructions.iter().map(|i| &i.result))
+            {
+                let Some(&repr) = frame.values.get(&def.id) else {
+                    return Err("missing value representation");
+                };
+                if Repr::of_with(program, &def.ty, option_repr) != Some(repr) {
+                    return Err("value representation mismatch");
+                }
+                if !option_repr && repr.is_unboxed_option_or_result() {
+                    return Err("unboxed representation when option-repr is disabled");
+                }
+                match repr {
+                    Repr::NicheOption => {
+                        let IrTy::Adt(id, args) = &def.ty else {
+                            return Err("niche option on non-adt");
+                        };
+                        let Some(adt) = adts.get(id.0) else {
+                            return Err("unknown adt");
+                        };
+                        if !is_builtin_option_adt(adt)
+                            || args.len() != 1
+                            || !is_non_null_heap_payload(program, &args[0])
+                            || repr.mode(false) != PassMode::Own
+                        {
+                            return Err("invalid niche option payload");
+                        }
+                    }
+                    Repr::InlineOption(_) => {
+                        let IrTy::Adt(id, args) = &def.ty else {
+                            return Err("inline option on non-adt");
+                        };
+                        let Some(adt) = adts.get(id.0) else {
+                            return Err("unknown adt");
+                        };
+                        if !is_builtin_option_adt(adt)
+                            || args.len() != 1
+                            || !matches!(args[0], IrTy::Unit | IrTy::Bool | IrTy::Int)
+                            || repr.mode(false) != PassMode::Immediate
+                        {
+                            return Err("invalid inline option payload");
+                        }
+                    }
+                    Repr::InlineResult(_) => {
+                        let IrTy::Adt(id, args) = &def.ty else {
+                            return Err("inline result on non-adt");
+                        };
+                        let Some(adt) = adts.get(id.0) else {
+                            return Err("unknown adt");
+                        };
+                        if !is_builtin_result_adt(adt)
+                            || args.len() != 2
+                            || !matches!(args[0], IrTy::Unit | IrTy::Bool | IrTy::Int)
+                            || !matches!(args[1], IrTy::Unit | IrTy::Bool | IrTy::Int)
+                            || repr.mode(false) != PassMode::Immediate
+                        {
+                            return Err("invalid inline result payload");
+                        }
+                    }
+                    Repr::UnboxedResult => {
+                        let IrTy::Adt(id, args) = &def.ty else {
+                            return Err("unboxed result on non-adt");
+                        };
+                        let Some(adt) = adts.get(id.0) else {
+                            return Err("unknown adt");
+                        };
+                        let ok_valid = matches!(args[0], IrTy::Unit | IrTy::Bool | IrTy::Int)
+                            || is_non_null_heap_payload(program, &args[0]);
+                        let err_valid = matches!(args[1], IrTy::Unit | IrTy::Bool | IrTy::Int)
+                            || is_non_null_heap_payload(program, &args[1]);
+                        if !is_builtin_result_adt(adt)
+                            || args.len() != 2
+                            || !ok_valid
+                            || !err_valid
+                            || repr.mode(false) != PassMode::Own
+                        {
+                            return Err("invalid unboxed result payload");
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }

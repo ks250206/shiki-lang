@@ -13,8 +13,13 @@ const VALUES: &str = include_str!("../../../shiki-interpreter/src/native_codegen
 fn table(sources: &[(String, String)], frames: &[Frame], sites: &[Span]) -> Result<Vec<u8>, Error> {
     let size_error = || Error::Plan("native source table exceeds 4 GiB");
     let word = |n: usize| u32::try_from(n).map_err(|_| size_error());
-    let mut words = vec![ABI_VERSION, word(frames.len())?, word(sites.len())?];
-    let base = word((3 + 11 * (frames.len() + sites.len())) * 4)?;
+    let mut words = vec![
+        ABI_VERSION,
+        native_codegen::SLOT_VERSION,
+        word(frames.len())?,
+        word(sites.len())?,
+    ];
+    let base = word((4 + 11 * (frames.len() + sites.len())) * 4)?;
     let mut strings = Vec::new();
     let mut string = |s: &str| {
         let offset = word(strings.len())?
@@ -75,7 +80,8 @@ fn driver(command: &mut Command) -> Fallible<()> {
 
 fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
     let source = format!(
-        "#define ABI_VERSION {ABI_VERSION}\n#define DEPTH {}\n#define LIMIT {}\n{RUNTIME}",
+        "#define ABI_VERSION {ABI_VERSION}\n#define SLOT_VERSION {}\n#define DEPTH {}\n#define LIMIT {}\n{RUNTIME}",
+        native_codegen::SLOT_VERSION,
         shiki_interpreter::CALL_DEPTH_LIMIT,
         shiki_syntax::MAX_BACKTRACE_FRAMES
     );
@@ -276,7 +282,7 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
         assert_eq!(text.status.code(), Some(1));
         assert_eq!(
             String::from_utf8_lossy(&text.stderr),
-            "alloc_count=0 free_count=0\n式.shiki:1:4: error[SHK-B002]: allocation failed\n"
+            "alloc_count=0 free_count=0\nretain_count=0 release_count=0\n式.shiki:1:4: error[SHK-B002]: allocation failed\n"
         );
 
         let json_out = Command::new(&exe)
@@ -287,8 +293,10 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
             .unwrap();
         assert_eq!(json_out.status.code(), Some(1));
         let stderr = String::from_utf8(json_out.stderr).unwrap();
-        let (counts_line, diag_line) = stderr.split_once('\n').unwrap();
+        let (counts_line, rest) = stderr.split_once('\n').unwrap();
+        let (rc_line, diag_line) = rest.split_once('\n').unwrap();
         assert_eq!(counts_line, "alloc_count=0 free_count=0");
+        assert_eq!(rc_line, "retain_count=0 release_count=0");
         let parsed: serde_json::Value = serde_json::from_str(diag_line.trim()).unwrap();
         assert_eq!(parsed["code"], "SHK-B002");
         assert_eq!(parsed["message"], "allocation failed");

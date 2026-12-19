@@ -16,8 +16,18 @@ pub struct Executable {
 
 /// Compile verified Core IR to Phase 0 VM instructions. Pure: nothing runs.
 pub fn compile(verified: &Verified<'_>) -> Result<Executable, Unsupported> {
+    compile_with_config(verified, &super::opt::OptConfig::default())
+}
+
+pub fn compile_with_config(
+    verified: &Verified<'_>,
+    config: &super::opt::OptConfig,
+) -> Result<Executable, Unsupported> {
     Ok(Executable {
-        vm: crate::eval::CoreVm::compile(verified)?,
+        vm: crate::eval::CoreVm::compile(
+            verified,
+            config.is_enabled(super::opt::OptPass::BoundsCheckElim),
+        )?,
         names: verified
             .program()
             .functions
@@ -116,13 +126,44 @@ pub struct CoreMain {
     main: FnId,
 }
 
-/// Lower, verify and compile a checked program for `shiki run`. Every
-/// failure is reported before the program has had a single side effect, so
-/// a caller can still choose the legacy evaluator instead.
+/// Lower, verify, optimize (honoring `SHIKI_OPT_DISABLE` via
+/// [`super::opt::OptConfig::from_env`]), and compile a checked program for
+/// `shiki run`. Every failure is reported before the program has had a single
+/// side effect, so a caller can still choose the legacy evaluator instead.
 pub fn prepare_main(checked: &Checked<'_>) -> Result<CoreMain, Unsupported> {
-    let core = super::lower_checked_to_core(checked)?;
+    let config = super::opt::OptConfig::from_env().map_err(|_| Unsupported {
+        span: Span::default(),
+        feature: "invalid SHIKI_OPT_DISABLE",
+    })?;
+    prepare_main_with_config(checked, &config)
+}
+
+/// Lower, verify, optimize with an explicit [`super::opt::OptConfig`], and
+/// compile a checked program for `shiki run`.
+pub fn prepare_main_with_config(
+    checked: &Checked<'_>,
+    config: &super::opt::OptConfig,
+) -> Result<CoreMain, Unsupported> {
+    let lowered = super::lower_checked_to_core(checked)?;
+    let core = match verify(&lowered) {
+        Ok(verified) => match super::opt::optimize(&verified, config) {
+            Ok((optimized, _)) => optimized,
+            Err(violations) => {
+                return Err(Unsupported {
+                    span: violations[0].span,
+                    feature: "unverified Core IR",
+                });
+            }
+        },
+        Err(violations) => {
+            return Err(Unsupported {
+                span: violations[0].span,
+                feature: "unverified Core IR",
+            });
+        }
+    };
     let executable = match verify(&core) {
-        Ok(verified) => compile(&verified)?,
+        Ok(verified) => compile_with_config(&verified, config)?,
         Err(violations) => {
             return Err(Unsupported {
                 span: violations[0].span,

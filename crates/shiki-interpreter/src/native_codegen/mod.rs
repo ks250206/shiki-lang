@@ -6,11 +6,31 @@ use crate::{
     },
     native_abi::{self as abi, PointerWidth, Repr, Scalar},
 };
+pub use abi::{
+    NATIVE_OPT_DISABLE_ENV, NATIVE_OPT_ENABLE_ENV, NativeOptConfig, NativeOptPass,
+    UnknownNativeOptPass,
+};
 use cranelift_codegen::ir::{AbiParam, Type, types::*};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use shiki_syntax::Span;
 use std::collections::BTreeMap;
+
+// Native opts into environment elimination independently of the VM's
+// folding and DCE policy. compile_verified/generate still accept exact IR.
+fn optimize_native(
+    core: &mut ir::Program<ir::core::Function>,
+) -> Result<ir::Verified<'_>, Unsupported> {
+    let config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
+        span: Span::default(),
+        feature: "invalid SHIKI_OPT_DISABLE",
+    })?;
+    ir::opt::verify_native(core, &config).map_err(|e| Unsupported {
+        span: e[0].span,
+        feature: "unverified Core IR",
+    })
+}
+
 mod emit;
 pub mod jit;
 
@@ -51,6 +71,10 @@ pub struct Generated {
     /// Function entries first, followed by caller locations.
     pub frames: Vec<Frame>,
     pub clif: String,
+    /// Sum of emitted function bodies, excluding alignment and runtime code.
+    pub code_bytes: usize,
+    /// Number of loops lowered via Cranelift `I64X2` SIMD vectorization.
+    pub simd_loops: usize,
     pub(crate) slots: bool,
 }
 
@@ -64,7 +88,7 @@ fn narrow(span: Span) -> bool {
         .all(|&n| u32::try_from(n).is_ok())
 }
 
-fn check(program: &ir::Verified<'_>) -> Result<abi::Plan, Error> {
+fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi::Plan, Error> {
     let mut count = program.program().functions.len();
     for f in &program.program().functions {
         let s = &f.signature;
@@ -96,6 +120,11 @@ fn check(program: &ir::Verified<'_>) -> Result<abi::Plan, Error> {
                 }
             }
             let t = b.terminator.as_ref().unwrap();
+            // Native code keeps one physical frame per logical call, so it
+            // never selects `tail-rec` (ADR 0281); refuse hand-built tail edges.
+            if matches!(t.kind, Exit::TailJump(_)) {
+                return Err(reject(t.span, "native tail jump"));
+            }
             if matches!(&t.kind, Exit::Trap{code,..} if code!=EXPLICIT_TRAP && code!="SHK-R004") {
                 return Err(reject(t.span, "native exit"));
             }
@@ -107,10 +136,23 @@ fn check(program: &ir::Verified<'_>) -> Result<abi::Plan, Error> {
     if u32::try_from(count).is_err() {
         return Err(reject(Span::default(), "native frame count"));
     }
-    let plan = abi::lower(program).map_err(Error::Unsupported)?;
+    let mut plan =
+        abi::lower_staged_with(program, config.option_repr).map_err(Error::Unsupported)?;
     abi::verify_plan(&plan).map_err(Error::Plan)?;
+    if ir::opt::OptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_OPT_DISABLE"))?
+        .rc_elision
+    {
+        abi::elide_rc(&mut plan);
+    }
+    abi::verify_repr_plan(program, &plan, config.option_repr).map_err(Error::Plan)?;
     Ok(plan)
 }
+
+/// Private slot-helper convention shared by generated code and `values.c`
+/// (site move/borrow masks, entry-borrow flags, `shiki_rt_finish` arity).
+/// The AOT frame table carries it next to the ABI version (ADR 0287).
+pub const SLOT_VERSION: u32 = 2;
 
 /// Diagnostic code for a failed assertion.
 pub const EXPLICIT_TRAP: &str = "SHK-R003";
@@ -141,6 +183,9 @@ struct Runtime {
     trap: FuncId,
     /// Imported on the first edge that can close a cycle.
     poll: Option<FuncId>,
+    /// Imported lazily on the first SIMD-lowered sequence loop.
+    seq: Option<FuncId>,
+    set_int: Option<FuncId>,
 }
 
 fn import(m: &mut impl Module, name: &str) -> Result<FuncId, Error> {
@@ -155,7 +200,36 @@ fn import(m: &mut impl Module, name: &str) -> Result<FuncId, Error> {
 /// Use a fresh module. Unsupported input leaves it untouched. Discard the
 /// module on a backend error. The caller owns finalization and runtime binding.
 pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Generated, Error> {
-    let plan = check(program)?;
+    let config = NativeOptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+    generate_with_config(m, program, config)
+}
+
+/// [`generate`] with an explicit [`NativeOptConfig`].
+pub fn generate_with_config<M: Module>(
+    m: &mut M,
+    program: &ir::Verified<'_>,
+    config: NativeOptConfig,
+) -> Result<Generated, Error> {
+    generate_internal(
+        m,
+        program,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+    )
+}
+
+fn generate_internal<M: Module>(
+    m: &mut M,
+    program: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+) -> Result<Generated, Error> {
+    let plan = check_with(program, config)?;
     let ptr = m.isa().pointer_type();
     let width = if ptr == I64 {
         PointerWidth::Bits64
@@ -169,6 +243,8 @@ pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Gene
         leave: import(m, "shiki_rt_leave")?,
         trap: import(m, "shiki_rt_trap")?,
         poll: None,
+        seq: None,
+        set_int: None,
     };
     let mut out = Generated::default();
     let funcs = &program.program().functions;
@@ -217,7 +293,11 @@ pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Gene
                 .map(|d| plan.functions[n].values[&d.id])
                 .collect::<Vec<_>>();
             let layout = width
-                .call(&args, Repr::of(program, &s.result).unwrap(), false)
+                .call(
+                    &args,
+                    Repr::of_with(program, &s.result, config.option_repr).unwrap(),
+                    false,
+                )
                 .unwrap();
 
             sig.params
@@ -239,6 +319,7 @@ pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Gene
         ctx.func.signature = m.declarations().get_function_decl(id).signature.clone();
         ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, id.as_u32());
         let b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+        let simd_before = out.simd_loops;
         if out.slots {
             emit::slots::translate(
                 m,
@@ -248,14 +329,27 @@ pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Gene
                 n,
                 program.program(),
                 &plan.functions[n],
+                loop_mode,
             )?;
         } else {
             emit::translate(m, b, &mut rt, &mut out, n, f)?;
         }
         cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
             .map_err(|e| Error::Verification(e.to_string()))?;
-        out.clif.push_str(&ctx.func.display().to_string());
+        let fn_clif = ctx.func.display().to_string();
+        if loop_mode != emit::slots::LoopMode::SimdI64x2 && fn_clif.contains("i64x2") {
+            return Err(Error::Verification(
+                "unexpected i64x2 vector instruction while simd pass is disabled".into(),
+            ));
+        }
+        if out.simd_loops > simd_before && !fn_clif.contains("i64x2") {
+            return Err(Error::Verification(
+                "missing i64x2 vector instruction in SIMD-lowered function".into(),
+            ));
+        }
+        out.clif.push_str(&fn_clif);
         m.define_function(id, &mut ctx)?;
+        out.code_bytes += ctx.compiled_code().unwrap().code_buffer().len();
         m.clear_context(&mut ctx);
     }
     Ok(out)
@@ -267,12 +361,61 @@ pub fn object(
     checked: &crate::Checked<'_>,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
+    let config = NativeOptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+    object_with_config(checked, config, metadata)
+}
+
+/// [`object`] with an explicit [`NativeOptConfig`].
+pub fn object_with_config(
+    checked: &crate::Checked<'_>,
+    config: NativeOptConfig,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    object_internal(
+        checked,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+        metadata,
+    )
+}
+
+/// Scalar-CLIF loop baseline object emitter for isolated `I64X2` vs. scalar
+/// CLIF evaluation (ADR 0285).
+#[doc(hidden)]
+pub fn object_with_scalar_clif_loop(
+    checked: &crate::Checked<'_>,
+    option_repr: bool,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    object_internal(
+        checked,
+        NativeOptConfig {
+            option_repr,
+            simd: false,
+        },
+        emit::slots::LoopMode::ScalarClif,
+        metadata,
+    )
+}
+
+fn object_internal(
+    checked: &crate::Checked<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
     use cranelift_codegen::ir::InstBuilder;
     use cranelift_module::{DataDescription, default_libcall_names};
     use cranelift_object::{ObjectBuilder, ObjectModule};
-    let core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
+    let mut core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
         .map_err(Error::Unsupported)?;
-    let verified = ir::verify(&core).map_err(|e| reject(e[0].span, "unverified Core IR"))?;
+    let verified = optimize_native(&mut core).map_err(Error::Unsupported)?;
+    let core = verified.program();
     let main = ["main", "@::main"]
         .iter()
         .find_map(|name| {
@@ -287,7 +430,7 @@ pub fn object(
     }
     let isa = object_isa().map_err(Error::Verification)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
-    let generated = generate(&mut m, &verified)?;
+    let generated = generate_internal(&mut m, &verified, config, loop_mode)?;
     let sites = core
         .functions
         .iter()

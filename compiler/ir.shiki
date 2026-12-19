@@ -243,6 +243,8 @@ pub struct Instruction {
 pub enum Exit {
   Return(Int),
   Jump(Edge),
+  // Logical self-call at the terminator span, reusing the physical frame (ADR 0281).
+  TailJump(Edge),
   // Condition, then and else.
   Branch(Int, Edge, Edge),
   // Scrutinee, cases and the optional default.
@@ -907,9 +909,9 @@ fn exit(ts: Array[Tok], w: String, i: Int) -> Result[(Exit, Int), String] {
   if w == "return" {
     let (v, i) = indexed(ts, i, "v")?
     Ok((Exit.Return(v), i))
-  } else if w == "jump" {
+  } else if w == "jump" || w == "tail_jump" {
     let (e, i) = edge(ts, i)?
-    Ok((Exit.Jump(e), i))
+    Ok((if w == "jump" { Exit.Jump(e) } else { Exit.TailJump(e) }, i))
   } else if w == "branch" {
     let (c, i) = indexed(ts, i, "v")?
     let (yes, i) = edge(ts, i)?
@@ -1309,6 +1311,8 @@ pub fn read(text: String) -> Result[Program, String] {
   assert f.signature.params[0].is_local
   assert f.blocks[0].instructions[0].op == Op.CheckedAdd(0, 0)
   assert f.blocks[0].terminator.unwrap().kind == Exit.Return(1)
+  let tail = read("shiki-core v1 sources 1\nfn f0 m0 \"loop\" @0:0..4 -> Int !{}\n  param 0 \"n\" @0:1..2: Int\n  b0 @0:0..4\n    v0: Int = param @0:1..2\n    jump b1(v0) @0:0..4\n  b1 @0:0..4\n    v1: Int = param @0:1..2\n    tail_jump b1(v1) @0:2..4\nend f0\n").unwrap()
+  assert tail.functions[0].blocks[1].terminator.unwrap().kind == Exit.TailJump(Edge { target: 1, args: [1] })
 }
 
 @test fn rejects_malformed_text() {

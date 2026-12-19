@@ -23,6 +23,8 @@ fn build(dir: &Path, out: &str) -> Command {
         ])
         .env("SHIKI_CACHE_DIR", dir.join("cache"))
         .env("SHIKI_PIPELINE_TRACE", dir.join("trace"))
+        .env_remove("SHIKI_NATIVE_OPT_DISABLE")
+        .env_remove("SHIKI_NATIVE_OPT_ENABLE")
         .env_remove("CC");
     c
 }
@@ -295,7 +297,9 @@ fn phase_1c_diagnostics_and_release_counts() {
                         assert_eq!(alloc, free, "{path:?} {target}");
                         counts.push(free.parse::<usize>().unwrap());
                     } else {
-                        diagnostic.push_str(line);
+                        if !line.starts_with("retain_count=") {
+                            diagnostic.push_str(line);
+                        }
                     }
                 }
                 assert_eq!(
@@ -341,4 +345,372 @@ fn cancelled_frames_run_cleanup() {
         reports.push(report);
     }
     assert_eq!(reports[0], reports[1]);
+}
+
+#[test]
+fn local_closure_counts_and_trap_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (src, trap) in [
+        (
+            include_str!("../../shiki-interpreter/tests/escape/loop.shiki"),
+            false,
+        ),
+        (
+            include_str!("../../shiki-interpreter/tests/escape/trap.shiki"),
+            true,
+        ),
+    ] {
+        fs::write(dir.join("式.shiki"), src).unwrap();
+        let run = |mut cmd: Command, disable: &str, count: bool| {
+            cmd.current_dir(dir)
+                .env("SHIKI_BACKTRACE", "full")
+                .env("SHIKI_EXCERPT", "0")
+                .env("SHIKI_OPT_DISABLE", disable)
+                .env_remove("SHIKI_NATIVE_COUNTS");
+            if count {
+                cmd.env("SHIKI_NATIVE_COUNTS", "1");
+            }
+            cmd.output().unwrap()
+        };
+        let cli = |target: &str, pipeline: &str| {
+            let mut c = Command::new(CLI);
+            c.args([
+                "run",
+                "式.shiki",
+                "--target",
+                target,
+                "--pipeline",
+                pipeline,
+            ]);
+            c
+        };
+        let legacy = run(cli("interpreter", "legacy"), "none", false);
+        assert_eq!(legacy.status.success(), !trap);
+        for (disable, n) in [("escape-analysis", 1), ("none", 0)] {
+            success(
+                build(dir, "local")
+                    .env("SHIKI_OPT_DISABLE", disable)
+                    .output()
+                    .unwrap(),
+            );
+            for (cmd, native) in [
+                (cli("interpreter", "core"), false),
+                (cli("jit", "core"), true),
+                (Command::new(dir.join("local")), true),
+            ] {
+                let output = run(cmd, disable, native);
+                assert_eq!(output.status.code(), legacy.status.code(), "{output:?}");
+                assert_eq!(output.stdout, legacy.stdout);
+                let mut stderr = String::from_utf8(output.stderr).unwrap();
+                if native {
+                    let counts = format!("alloc_count={n} free_count={n}\n");
+                    assert!(stderr.contains(&counts), "{stderr}");
+                    stderr = stderr
+                        .replacen(&counts, "", 1)
+                        .split_inclusive('\n')
+                        .filter(|line| !line.starts_with("retain_count="))
+                        .collect();
+                }
+                assert_eq!(stderr.as_bytes(), legacy.stderr);
+            }
+        }
+    }
+}
+
+#[test]
+fn escaping_closures_retain_heap_environments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (src, expected_stdout) in [
+        (
+            "fn make_adder(a: Int) -> fn(Int) -> Int { fn(x: Int) { x + a } }\n\
+             fn keep(f: fn(Int) -> Int) -> fn(Int) -> Int { f }\n\
+             fn choose(b: Bool, a: Int) -> Int {\n\
+               let g = if b { fn(x: Int) { x + a } } else { fn(x: Int) { x - a } }\n\
+               g(40)\n\
+             }\n\
+             fn main() effects { Console } {\n\
+               let add2 = make_adder(2)\n\
+               let kept = keep(fn(x: Int) { x + 5 })\n\
+               println(add2(40) + kept(37) + choose(true, 2))\n\
+             }\n",
+            b"126\n".as_slice(),
+        ),
+        (
+            "fn main() effects { Console } {\n\
+               let a = 2\n\
+               let fs = [fn(x: Int) { x + a }]\n\
+               let g = fs[0]\n\
+               println(g(40))\n\
+             }\n",
+            b"42\n".as_slice(),
+        ),
+    ] {
+        fs::write(dir.join("式.shiki"), src).unwrap();
+        let legacy = Command::new(CLI)
+            .current_dir(dir)
+            .args([
+                "run",
+                "式.shiki",
+                "--target",
+                "interpreter",
+                "--pipeline",
+                "legacy",
+            ])
+            .output()
+            .unwrap();
+        assert!(legacy.status.success(), "{legacy:?}");
+        assert_eq!(legacy.stdout, expected_stdout);
+
+        for disable in ["none", "escape-analysis"] {
+            success(
+                build(dir, "escaping")
+                    .env("SHIKI_OPT_DISABLE", disable)
+                    .output()
+                    .unwrap(),
+            );
+            let output = Command::new(dir.join("escaping"))
+                .current_dir(dir)
+                .env("SHIKI_NATIVE_COUNTS", "1")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(output.stdout, expected_stdout);
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let row = stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("alloc_count="))
+                .unwrap_or_else(|| panic!("missing counts in stderr: {stderr:?}"));
+            let (alloc, free) = row.split_once(" free_count=").unwrap();
+            let alloc: usize = alloc.parse().unwrap();
+            let free: usize = free.parse().unwrap();
+            assert!(alloc > 0, "disable={disable}: expected alloc > 0, got 0");
+            assert_eq!(alloc, free, "disable={disable}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn rc_elision_matches_legacy_on_both_backends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for name in [
+        "rc/branch",
+        "rc/aliases",
+        "rc/loop",
+        "rc/trap",
+        "rc/cleanup",
+        "rc/dyn_local",
+        "rc/defer_loop",
+        "rc/defer_trap",
+        "rc/switch_move",
+        "rc/borrow_trap",
+        "native_cases/dyn",
+        "native_cases/swaps",
+        "native_cases/recursion",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../shiki-interpreter/tests/{name}.shiki"));
+        fs::copy(path, dir.join("式.shiki")).unwrap();
+        let cli = |target, pipeline| {
+            let mut c = Command::new(CLI);
+            c.args([
+                "run",
+                "式.shiki",
+                "--target",
+                target,
+                "--pipeline",
+                pipeline,
+            ]);
+            c
+        };
+        let run = |mut c: Command, disable: &str, native: bool| {
+            c.current_dir(dir)
+                .env("SHIKI_OPT_DISABLE", disable)
+                .env("SHIKI_EXCERPT", "0")
+                .env("SHIKI_BACKTRACE", "full")
+                .env_remove("SHIKI_NATIVE_COUNTS");
+            if native {
+                c.env("SHIKI_NATIVE_COUNTS", "1");
+            }
+            c.output().unwrap()
+        };
+        let expected = run(cli("interpreter", "legacy"), "none", false);
+        if name == "rc/dyn_local" {
+            // The aliasing `dyn` argument read after an in-place push.
+            assert_eq!(expected.stdout, b"102\n");
+        }
+        assert_eq!(
+            expected.status.success(),
+            !matches!(
+                name,
+                "rc/trap"
+                    | "rc/cleanup"
+                    | "rc/defer_trap"
+                    | "rc/borrow_trap"
+                    | "native_cases/recursion"
+            ),
+            "{expected:?}"
+        );
+        let mut baseline = None;
+        for disable in ["rc-elision", "none"] {
+            success(
+                build(dir, "rc.exe")
+                    .env("SHIKI_OPT_DISABLE", disable)
+                    .output()
+                    .unwrap(),
+            );
+            let mut jit_counts = None;
+            for cmd in [cli("jit", "core"), Command::new(dir.join("rc.exe"))] {
+                let output = run(cmd, disable, true);
+                assert_eq!(
+                    output.status.code(),
+                    expected.status.code(),
+                    "{name}: {output:?}"
+                );
+                assert_eq!(output.stdout, expected.stdout, "{name}");
+                let mut counts = vec![];
+                let mut diagnostic = String::new();
+                for line in std::str::from_utf8(&output.stderr)
+                    .unwrap()
+                    .split_inclusive('\n')
+                {
+                    if line.starts_with("alloc_count=") || line.starts_with("retain_count=") {
+                        counts.extend(
+                            line.split_whitespace()
+                                .map(|s| s.split_once('=').unwrap().1.parse::<usize>().unwrap()),
+                        );
+                    } else {
+                        diagnostic.push_str(line);
+                    }
+                }
+                assert_eq!(
+                    diagnostic.as_bytes(),
+                    expected.stderr,
+                    "{name}: {diagnostic}"
+                );
+                assert_eq!(counts.len(), 4);
+                assert_eq!(counts[0], counts[1]);
+                assert_eq!(counts[0] + counts[2], counts[3]);
+                assert_eq!(jit_counts.get_or_insert_with(|| counts.clone()), &counts);
+                if disable == "rc-elision" {
+                    baseline = Some((counts[2], counts[3]));
+                } else {
+                    let (r, d) = baseline.unwrap();
+                    assert!(
+                        counts[2] < r && counts[3] < d,
+                        "{name}: {counts:?} vs {baseline:?}"
+                    );
+                }
+            }
+            println!("{name} {disable} {jit_counts:?}");
+        }
+    }
+}
+
+#[test]
+fn native_opt_toggles_control_option_repr_and_simd_across_jit_and_object() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        r#"fn step(i: Int) -> Result[Int, Int] {
+  if i > 3 { Err(i) } else { Ok(i * 10) }
+}
+fn sum(xs: Array[Int]) -> Int {
+  let mut acc = 0
+  for i in 0..<xs.len() { acc = acc + xs[i] }
+  acc
+}
+fn main() effects { Console } {
+  let mut total = 0
+  let mut i = 0
+  while i < 6 {
+    match step(i) {
+      Ok(v) => { total = total + v },
+      Err(e) => { total = total - e },
+    }
+    i = i + 1
+  }
+  let opt: Option[Int] = Some(total)
+  match opt {
+    Some(v) => println(v + sum([1, 2, 3])),
+    None => println(0),
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Default (`option-repr` enabled, `simd` disabled): only `[1, 2, 3]` allocates (1 alloc).
+    success(build(dir, "app_default.exe").output().unwrap());
+    let obj_default = Command::new(dir.join("app_default.exe"))
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    success(obj_default.clone());
+    assert_eq!(obj_default.stdout, b"57\n");
+    assert!(
+        String::from_utf8_lossy(&obj_default.stderr).contains("alloc_count=1 free_count=1"),
+        "{:?}",
+        String::from_utf8_lossy(&obj_default.stderr)
+    );
+
+    // Disable `option-repr`: every `Ok`/`Err` and `Some` allocates on heap (8 allocs).
+    success(
+        build(dir, "app_boxed.exe")
+            .env("SHIKI_NATIVE_OPT_DISABLE", "option-repr")
+            .output()
+            .unwrap(),
+    );
+    let obj_boxed = Command::new(dir.join("app_boxed.exe"))
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    success(obj_boxed.clone());
+    assert_eq!(obj_boxed.stdout, b"57\n");
+    assert!(
+        String::from_utf8_lossy(&obj_boxed.stderr).contains("alloc_count=8 free_count=8"),
+        "{:?}",
+        String::from_utf8_lossy(&obj_boxed.stderr)
+    );
+
+    // Opt in to `simd` on both JIT and AOT Object: output and counts match default.
+    success(
+        build(dir, "app_simd.exe")
+            .env("SHIKI_NATIVE_OPT_ENABLE", "simd")
+            .output()
+            .unwrap(),
+    );
+    let obj_simd = Command::new(dir.join("app_simd.exe"))
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    success(obj_simd.clone());
+    assert_eq!(obj_simd.stdout, b"57\n");
+    assert!(String::from_utf8_lossy(&obj_simd.stderr).contains("alloc_count=1 free_count=1"));
+
+    let jit_simd = Command::new(CLI)
+        .current_dir(dir)
+        .args(["run", "式.shiki", "--target", "jit"])
+        .env("SHIKI_NATIVE_OPT_ENABLE", "simd")
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    success(jit_simd.clone());
+    assert_eq!(jit_simd.stdout, b"57\n");
+    assert!(String::from_utf8_lossy(&jit_simd.stderr).contains("alloc_count=1 free_count=1"));
+
+    // Invalid pass token is rejected before execution with SHK-B001.
+    let bad = build(dir, "bad.exe")
+        .env("SHIKI_NATIVE_OPT_DISABLE", "unknown-pass")
+        .arg("--format=json")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bad.stderr).unwrap()["code"],
+        "SHK-B001"
+    );
 }

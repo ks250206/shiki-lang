@@ -70,6 +70,8 @@ pub enum ViolationKind {
     /// Entry parameters differ from signature.params in count or type.
     EntrySignatureMismatch,
     EdgeToEntry,
+    /// A logical tail loop needs one site, no nested calls or effects and no unwind.
+    InvalidTailLoop,
     MissingTerminator,
     /// A use names a value no block parameter or instruction defines.
     UndefinedValue,
@@ -424,6 +426,27 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             (Some(_), false) => self.report(None, ViolationKind::InvalidDeclaration),
             (None, true) => return self.report(None, ViolationKind::MissingEntry),
             (None, false) => {}
+        }
+        let tails = f
+            .blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.terminator.as_ref().map(|t| &t.kind),
+                    Some(Exit::TailJump(_))
+                )
+            })
+            .count();
+        if tails > 1
+            || (tails == 1
+                && f.blocks.iter().any(|b| {
+                    b.unwind.is_some()
+                        || b.instructions
+                            .iter()
+                            .any(|i| matches!(i.op, Op::Call { .. } | Op::Perform(..)))
+                }))
+        {
+            self.report(None, ViolationKind::InvalidTailLoop);
         }
         self.register_definitions();
         self.idom = split_dominators(&f.blocks);
@@ -1030,7 +1053,7 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     self.report(None, ViolationKind::ResumeOutsideHandler);
                 }
             }
-            Exit::Jump(edge) => self.check_edge(b, position, edge, &[]),
+            Exit::Jump(edge) | Exit::TailJump(edge) => self.check_edge(b, position, edge, &[]),
             Exit::Branch {
                 condition,
                 then_,
@@ -1370,7 +1393,7 @@ fn regions(blocks: &[BasicBlock]) -> (Vec<bool>, Vec<bool>) {
 
 fn ordinary(block: &BasicBlock) -> Vec<BlockId> {
     match block.terminator.as_ref().map(|t| &t.kind) {
-        Some(Exit::Jump(e)) => vec![e.target],
+        Some(Exit::Jump(e) | Exit::TailJump(e)) => vec![e.target],
         Some(Exit::Branch { then_, else_, .. }) => vec![then_.target, else_.target],
         Some(Exit::Switch { cases, default, .. }) => cases
             .iter()

@@ -1,0 +1,20 @@
+enum Slot { Full(Array[Int]), Empty }
+fn size(s: Slot) -> Int {
+  match s {
+    Slot.Full(xs) => xs.len(),
+    Slot.Empty => 0,
+  }
+}
+fn pick(s: Slot) -> Array[Int] {
+  match s {
+    Slot.Full(xs) => xs.push(size(s)),
+    Slot.Empty => [size(s)],
+  }
+}
+fn main() effects { Console } {
+  println(pick(Slot.Full([1, 2])))
+  println(pick(Slot.Empty))
+  let held = Slot.Full([3])
+  let out = pick(held)
+  println(out)
+}

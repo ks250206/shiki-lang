@@ -31,7 +31,7 @@ typedef struct {
     U path, json_path, name, json_name;
 } Location;
 extern const struct {
-    U version, frames, sites;
+    U version, slots, frames, sites;
     Location rows[];
 } shiki_program_frames;
 extern U shiki_abi_version(void);
@@ -155,6 +155,8 @@ static void emit_failure(void) {
 U shiki_rt_enter(Context *ctx, U id) {
     if (!ctx->depth) entry = id;
     if (shiki_rt_poll(ctx)) return 1;
+    if (ctx->depth == DEPTH && !strcmp(str(table.rows[id].name), "<closure>"))
+        return fail(DEPTH, ctx->frame, &table.rows[ctx->frame], "SHK-R005", "call depth limit exceeded", 25);
     if (ctx->depth) callers[ctx->depth - 1] = ctx->frame;
     if (ctx->depth == DEPTH)
         return fail(DEPTH + 1, id, &table.rows[id], "SHK-R005", "call depth limit exceeded", 25);
@@ -200,7 +202,8 @@ int main(int argc, char **argv) {
     _setmode(1, _O_BINARY);
     _setmode(2, _O_BINARY);
 #endif
-    if (shiki_abi_version() != ABI_VERSION || table.version != ABI_VERSION) {
+    if (shiki_abi_version() != ABI_VERSION || table.version != ABI_VERSION ||
+        table.slots != SLOT_VERSION) {
         fputs("Shiki runtime ABI mismatch\n", stderr);
         return 1;
     }
@@ -217,7 +220,7 @@ int main(int argc, char **argv) {
     ctx.user = &counts;
     U status = shiki_program_main(&ctx, &scratch);
     if (getenv("SHIKI_NATIVE_COUNTS"))
-        fprintf(stderr, "alloc_count=%zu free_count=%zu\n", counts.alloc_count, counts.free_count);
+        fprintf(stderr, "alloc_count=%zu free_count=%zu\nretain_count=%zu release_count=%zu\n", counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);
     if (failed) emit_failure();
     return status != 0;
 }

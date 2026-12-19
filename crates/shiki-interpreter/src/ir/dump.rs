@@ -163,6 +163,7 @@ fn dump_exit(out: &mut String, exit: &Exit, at: Span) {
     let at = span(at);
     match exit {
         Exit::Return(v) => line(out, format_args!("    return v{} {at}", v.0)),
+        Exit::TailJump(e) => line(out, format_args!("    tail_jump {} {at}", edge(e))),
         Exit::Jump(e) => line(out, format_args!("    jump {} {at}", edge(e))),
         Exit::Branch {
             condition,

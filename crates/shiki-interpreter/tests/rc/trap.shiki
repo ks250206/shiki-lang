@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  let a = ["a"]
+  let b = ["b"]
+  let c = a.push("c")
+  println(c[99])
+  println(b)
+}

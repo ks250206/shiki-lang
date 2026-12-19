@@ -331,6 +331,13 @@ impl Emitter<'_> {
             let exit = match &term.kind {
                 Exit::Return(v) => format!("Ok(Some({}))", read(*v)),
                 Exit::Jump(e) => edge(e, 0),
+                // Core Rust takes unoptimized Core, which has no tail edge (ADR 0281).
+                Exit::TailJump(_) => {
+                    return Err(Unsupported {
+                        span: term.span,
+                        feature: "tail jump",
+                    });
+                }
                 Exit::Branch {
                     condition,
                     then_,

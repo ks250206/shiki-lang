@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  let label = ["done"]
+  defer { println(label) }
+  let mut a = [1, 2]
+  for i in 0..<100 { a = a.push(i) }
+  println(a.len())
+}
