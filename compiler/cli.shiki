@@ -44,7 +44,7 @@ pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package
       let mut path = entry
       if key != "@" {
         let base = parent(entry) + key.replace(".", "/")
-        path = if docs.contains_key(base + ".shiki") || await Fs.exists(base + ".shiki")? { base + ".shiki" } else { base + "/mod.shiki" }
+        path = if docs.contains_key(base + ".shiki") || await Fs.exists(base + ".shiki")? { base + ".shiki" } else if docs.contains_key(base + "/mod.shiki") || await Fs.exists(base + "/mod.shiki")? { base + "/mod.shiki" } else { continue }
       }
       let source = if entry == "-" { await Cli.stdin()? } else { match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, } }
       sources = sources.push((key, source))
@@ -165,8 +165,8 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   }
   let program = lower.package(pkg.sources).map_err(problem)?
   let plan = native_clif.describe(program)?
-  if out.to_lower().ends_with(".shiki") || out == entry {
-    return Err("SHK-B002 refusing source output")
+  if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
+    return Err("SHK-B002 refusing source or ambiguous output path")
   }
   if prefix == "" { prefix = parent(out) + ".shiki" }
   let request = core_json.request(program, pkg.files)

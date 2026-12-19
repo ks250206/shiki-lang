@@ -66,7 +66,7 @@ fn build() {
         }
     }
     let library = library.expect("shiki_compiler rlib");
-    let mut rustc = Command::new("rustc");
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
     rustc.args(["--edition=2024", "-Awarnings"]);
     for dir in dirs {
         rustc.arg("-L").arg(dir);

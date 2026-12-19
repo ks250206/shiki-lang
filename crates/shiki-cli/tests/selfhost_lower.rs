@@ -33,7 +33,49 @@ fn differential() {
     const SQRT: &str = "fn run() -> F64 { 4.0.sqrt() }";
     const ALPHA: &str = "fn run() -> Bool { 'λ'.is_alphabetic() }";
     const UPPER: &str = r#"fn run() -> String { "hello".to_upper() }"#;
+    const DYN_FIELDS: &str = r#"trait Val { fn val(self: Self) -> Int }
+impl Val for Int { fn val(self: Self) -> Int { self } }
+struct Holder { x: dyn Val }
+enum E { V(dyn Val) }
+fn run() -> Int { let h = Holder { x: 4 }; let e = E.V(2); match e { V(v) => v.val() + h.x.val() } }"#;
+    const DYN_ARRAY: &str = r#"trait Val { fn val(self: Self) -> Int }
+struct A { n: Int }
+impl Val for A { fn val(self: Self) -> Int { self.n } }
+impl Val for Int { fn val(self: Self) -> Int { self } }
+fn sum(xs: Array[dyn Val]) -> Int { xs[0].val() + xs[1].val() }
+fn run() -> Int { sum([A { n: 2 }, 5]) }"#;
+    const STRING_MATCH: &str = r#"fn classify(s: String) -> Int { match s { "a" => 1, _ => 0 } }
+fn run() -> Int { classify("a") }"#;
+    const GUARDED_MATCH: &str = r#"fn run() -> Int effects { Console } { match { println("s"); "b" } { "a" => 1, "b" if false => 2, other => other.len() } }"#;
     let cases = [
+        (DYN_FIELDS, ""),
+        (
+            r#"fn run() -> Int effects { Console } { let mut a = [1]; a[{ println("i"); 0 }] = { println("r"); 9 }; a[0] }"#,
+            "",
+        ),
+        (
+            r#"fn run() -> Int effects { Console } { let mut a = [1]; a[{ println("i"); 0 }] += { println("r"); 5 }; a[0] }"#,
+            "",
+        ),
+        (
+            "fn run() -> Int { let mut a = [[4]]; a[0][0] -= 1; a[0][0] *= 4; a[0][0] /= 2; a[0][0] %= 5; a[0][0] }",
+            "",
+        ),
+        (
+            "enum E { A(Int), B }\nfn run() -> E { if true { E.A(3) } else { E.B } }",
+            "",
+        ),
+        (
+            "import math\nfn run() -> math.E { if true { math.E.A(3) } else { math.E.B } }",
+            "module math\npub enum E { A(Int), B }",
+        ),
+        (DYN_ARRAY, ""),
+        (STRING_MATCH, ""),
+        (GUARDED_MATCH, ""),
+        (
+            "fn g[T](x: T) -> T { x }\nfn f[T](x: T) -> (T, Int) { g((x, 1)) }\nfn run() -> Int { f(3).0 }",
+            "",
+        ),
         (
             "import math\nfn run() -> Int { math.make().val() }",
             "module math\npub struct V { pub x: Int }\npub trait Val { fn val(self: Self) -> Int }\nimpl Val for V { fn val(self: Self) -> Int { self.x } }\npub fn make() -> V { V { x: 1 } }",
@@ -380,13 +422,16 @@ fn run() -> Int requires valid(0) { 1 }
         } else {
             "@::run"
         };
-        if matches!(source, FLOAT | CHAR | SQRT | ALPHA | UPPER) {
+        // Phase 0 cannot compile aggregate dyn fields or value.eq on strings.
+        let unsupported = match source {
+            FLOAT | CHAR | SQRT | ALPHA | DYN_FIELDS | DYN_ARRAY => Some("type"),
+            UPPER | STRING_MATCH | GUARDED_MATCH => Some("intrinsic"),
+            _ => None,
+        };
+        if let Some(feature) = unsupported {
             for p in [&rust, &shiki] {
                 let verified = ir::verify(p).unwrap();
-                assert_eq!(
-                    ir::compile(&verified).err().unwrap().feature,
-                    if source == UPPER { "intrinsic" } else { "type" }
-                );
+                assert_eq!(ir::compile(&verified).err().unwrap().feature, feature);
             }
             continue;
         }
