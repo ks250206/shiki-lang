@@ -1,0 +1,666 @@
+module codec
+
+import lexer
+import parser
+import units
+import ast
+import ast.{Attribute, Name, Span}
+import resolve.{Problem}
+import resolve
+import derive
+import types
+import types.{Ty}
+
+// Visit a recursive record once per path. Its type arguments are
+// substituted before checking each field.
+pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, seen: Array[String], has_default: fn(Ty) -> Bool) -> Option[String] {
+  if seen.len() >= 24 {
+    return Some("recursive or excessively large data schema")
+  }
+  let mut children: Array[Ty] = []
+  let mut path = seen
+  if units.dim(t) != "" {
+    return None
+  }
+  match t {
+    Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyNever | Ty.TyEnumSet(_) => return None,
+    Ty.TyFixed(_) | Ty.TyNarrow(_) if !["U128", "I128"].contains(types.show(t)) => {
+      let float = match t { Ty.TyNarrow(_) => true, _ => false }
+      return Some(format("unsupported data type {}; declare the field as {} and convert with {} (data formats store 64-bit Int and F64)", types.show(t), if float { "F64" } else { "Int" }, if float { "to_f64()" } else { "to_int()" }))
+    },
+    Ty.TyParam(key) => {
+      if allowed.contains(key) {
+        return None
+      }
+      return Some(format("unsupported data type {0}; Json, Toml and Yaml convert a type parameter that has the bound {0}: Codec (ADR 0204)", key))
+    },
+    Ty.TyOption(Ty.TyOption(_)) => return Some("Option[Option[T]] is supported only as a struct field, where a missing key is None and null is Some(None)"),
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TyEnumMap(_, x) => { children = [x] },
+    Ty.TyMap(k, v) => {
+      if k != Ty.TyString {
+        return Some("Map serialization requires String keys, found Map[" + types.show(k) + ", _]")
+      }
+      children = [v]
+    },
+    Ty.TyNamed(q, args) if q == types.TUPLE => { children = args },
+    Ty.TyNamed(q, args) if g.records.contains_key(q) || g.enums.contains_key(q) => {
+      if seen.contains(types.show(t)) {
+        return None
+      }
+      path = path.push(types.show(t))
+      if let Some(r) = g.records.get(q) {
+        if r.source.affine {
+          return Some("affine values cannot be serialized or decoded")
+        }
+        if r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "@inner" }) {
+          return Some(if decode { "decode the base value and call the newtype constructor" } else { "a newtype cannot be encoded directly; encode its base value with .value()" })
+        }
+        if decode && !r.source.invariants.is_empty() {
+          return Some("convert a plain record and use try_from to check its invariant")
+        }
+        let record = r.source
+        let mut flattened = false
+        for i in 0..<r.fields.len() {
+          let f = r.fields[i]
+          let concrete = types.substitute(f.ty, r.generics, args)
+          let attrs = record.fields[i].attributes
+          let skip = derive.serde_flag(attrs, "skip")
+          if types.has_param(f.ty) && (derive.serde_flag(attrs, "default") || skip && value(attrs, "json", "default") == None) && value(attrs, "serde", "default") == None && !has_default(concrete) {
+            return Some(format("@serde(default) on field '{}': {} does not implement Default", f.name, types.show(concrete)))
+          }
+          if skip { continue }
+          let child = match custom(g, r, i).unwrap() {
+            Some(wire) => wire,
+            None => match concrete { Ty.TyOption(inner) => inner, _ => concrete },
+          }
+          if let Some(message) = check(g, child, allowed, decode, path, has_default) {
+            return Some(message)
+          }
+          if derive.serde_flag(attrs, "flatten") {
+            flattened = true
+            if !record_or_map(g, concrete, decode) {
+              return Some(format("@serde(flatten) on '{}' requires a plain struct or Map[String, V], found {}", f.name, types.show(concrete)))
+            }
+          }
+        }
+        if flattened {
+          let site = resolve.at(g.modules[r.home].file, record.name.span)
+          for kind in ["serde", "json", "csv"] {
+            match walk(g, q, Some(args), site, kind, [], Keys { names: Set.new(), maps: 0 }) {
+              Err(p) => return Some(p.message),
+              Ok(keys) => if keys.maps > 1 {
+                return Some("at most one @serde(flatten) Map field is allowed per struct")
+              },
+            }
+          }
+        }
+      } else {
+        let info = g.enums.get(q).unwrap()
+        let tag = option(info.source.attributes, "tag")
+        let internal = tag != "" && !derive.serde_flag(info.source.attributes, "content")
+        let mut payloads: Array[Array[Ty]] = []
+        for variant in info.source.variants {
+          let name = variant.name.text
+          let v = g.variants.get(q + "." + name).unwrap()
+          let fields = v.fields.iter().map(fn(f: Ty) { types.substitute(f, info.generics, args) }).collect()
+          for field in fields {
+            if let Some(message) = check(g, field, allowed, decode, path, has_default) {
+              return Some(message)
+            }
+          }
+          if internal { payloads = payloads.push(fields) }
+        }
+        for i in 0..<payloads.len() {
+          let fields = payloads[i]
+          if fields.is_empty() { continue }
+          let variant = info.source.variants[i]
+          let name = variant.name.text
+          if fields.len() != 1 || !record_or_map(g, fields[0], decode) {
+            return Some("internally tagged variant '" + name + "' must be a unit variant or wrap a single plain struct or Map[String, V]")
+          }
+          if let Ty.TyNamed(inner, xs) = fields[0] {
+            let site = resolve.at(g.modules[info.home].file, variant.name.span)
+            for kind in ["serde", "json"] {
+              match walk(g, inner, Some(xs), site, kind, [], Keys { names: Set.new(), maps: 0 }) {
+                Err(p) => return Some(p.message),
+                Ok(keys) => if keys.names.contains(tag) {
+                  return Some(format("internally tagged enum tag \"{}\" collides with field in variant '{}'", tag, name))
+                },
+              }
+            }
+          }
+        }
+      }
+    },
+    _ => return Some("unsupported data type " + types.show(t) + "; use Int, F64, Bool, String, Char, Option, arrays, tuples, Map[String, V], structs or enums"),
+  }
+  for child in children {
+    if let Some(message) = check(g, child, allowed, decode, path, has_default) {
+      return Some(message)
+    }
+  }
+  None
+}
+
+// Attribute values preserve their own spans for signature and default errors.
+fn value(attrs: Array[Attribute], kind: String, key: String) -> Option[Name] {
+  for a in attrs {
+    if a.name.text != kind { continue }
+    let xs = a.arguments
+    for i in 0..<xs.len() {
+      if xs[i].text != key || i + 2 >= xs.len() || xs[i + 1].text != "=" { continue }
+      let mut j = i + 2
+      let mut text = xs[j].text
+      while j + 1 < xs.len() && (xs[j + 1].text == "." || ["-", ".", "[", "Some", "("].contains(xs[j].text) || xs[j + 1].text == ")") {
+        j += 1
+        text += xs[j].text
+      }
+      return Some(Name { text, span: Span { start: xs[i + 2].span.start, end: xs[j].span.end } })
+    }
+  }
+  None
+}
+
+fn unquote(s: String) -> String {
+  if s.starts_with("\"") {
+    let l = lexer.lex(s)
+    if let Ok(lexer.Literal.Text(text)) = lexer.decode(l.source, l.tokens[0], false) {
+      return text
+    }
+  }
+  s
+}
+
+fn option(attrs: Array[Attribute], key: String) -> String {
+  match value(attrs, "serde", key) { Some(n) => unquote(n.text), None => "" }
+}
+
+fn bad(file: Int, span: Span, message: String) -> Problem {
+  resolve.problem("SHK-T011", resolve.at(file, span), message)
+}
+
+fn pure(sig: resolve.FnSig) -> Bool {
+  sig.row.labels.is_empty() && sig.row.tail == None && !sig.asynchronous && !sig.function.attributes.iter().any(fn(a: Attribute) { ["generator", "ghost"].contains(a.name.text) })
+}
+
+fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], Problem] {
+  let attrs = r.source.fields[i].attributes
+  let f = r.fields[i]
+  let file = f.decl.file
+  let prefix = value(attrs, "serde", "with")
+  let mut enc = value(attrs, "serde", "serialize")
+  let mut dec = value(attrs, "serde", "deserialize")
+  if let Some(n) = prefix {
+    if enc != None || dec != None {
+      return Err(bad(file, n.span, "@serde(with = ...) cannot be combined with serialize or deserialize"))
+    }
+    let raw = unquote(n.text)
+    let mut base = raw + "_"
+    if let Some(dep) = resolve.alias_module(g, r.home, raw) {
+      for role in ["encode", "decode"] {
+        resolve.check_member(g.modules[dep], file, n, role, "value")?
+      }
+      base = raw + "::"
+    }
+    enc = Some(Name { text: base + "encode", ..n })
+    dec = Some(Name { text: base + "decode", ..n })
+  }
+  if enc == None && dec == None {
+    return Ok(None)
+  }
+  if enc == None || dec == None {
+    for a in attrs {
+      if a.name.text == "serde" {
+        return Err(bad(file, a.span, "@serde on field '" + f.name + "': specify both serialize and deserialize, or use with = ..."))
+      }
+    }
+  }
+  let mut wire = f.ty
+  for role in ["serialize", "deserialize"] {
+    let n = if role == "serialize" { enc.unwrap() } else { dec.unwrap() }
+    let name = unquote(n.text)
+    let resolved = resolve.value_name(g, r.home, name)
+    let display = if g.functions.contains_key(resolved) { resolved } else { name }
+    let label = "@serde " + role + " function '" + display.replace("::", ".") + "'"
+    let sig = match g.functions.get(resolved) {
+      Some(s) => s,
+      None => return Err(bad(file, n.span, label + " not found for field '" + f.name + "'")),
+    }
+    if !sig.generics.is_empty() || !pure(sig) {
+      return Err(bad(file, n.span, label + " must be a pure non-generic synchronous function"))
+    }
+    if sig.params.len() != 1 {
+      return Err(bad(file, n.span, label + " must take 1 argument, found " + sig.params.len().to_string()))
+    }
+    if sig.params[0] != wire {
+      let reason = if role == "serialize" { "but field '" + f.name + "' has type " } else { "but serialize produces " }
+      return Err(bad(file, n.span, label + " expects " + types.show(sig.params[0]) + ", " + reason + types.show(wire)))
+    }
+    if role == "serialize" {
+      wire = match sig.result { Ty.TyResult(t, Ty.TyString) => t, _ => sig.result }
+    } else if sig.result != f.ty && sig.result != Ty.TyResult(f.ty, Ty.TyString) {
+      return Err(bad(file, n.span, label + format(" returns {0}, expected {1} or Result[{1}, String]", types.show(sig.result), types.show(f.ty))))
+    }
+  }
+  Ok(Some(wire))
+}
+
+fn external(attrs: Array[Attribute], name: String, style: String, kind: String) -> String {
+  if kind == "csv" {
+    for a in attrs { if a.name.text == "csv" && !a.arguments.is_empty() {
+      return unquote(a.arguments[0].text)
+    }
+    }
+  }
+  if let Some(v) = value(attrs, kind, "rename") {
+    return unquote(v.text)
+  }
+  if derive.serde_flag(attrs, "rename") {
+    return option(attrs, "rename")
+  }
+  if style == "" {
+    return name
+  }
+  let mut words: Array[String] = []
+  for part in name.replace("-", "_").split("_") {
+    let cs: Array[Char] = part.chars().collect()
+    let mut word = ""
+    for i in 0..<cs.len() {
+      if i > 0 && cs[i].is_uppercase() && (!cs[i - 1].is_uppercase() || i + 1 < cs.len() && cs[i + 1].is_lowercase()) {
+        words = words.push(word.to_lower())
+        word = ""
+      }
+      word += cs[i].to_string()
+    }
+    if word != "" { words = words.push(word.to_lower()) }
+  }
+  if words.is_empty() {
+    return name
+  }
+  if style == "snake_case" {
+    return words.join("_")
+  }
+  if style == "SCREAMING_SNAKE_CASE" {
+    return words.join("_").to_upper()
+  }
+  if style == "kebab-case" {
+    return words.join("-")
+  }
+  let mut out = ""
+  for word in words {
+    let mut first = style == "PascalCase" || out != ""
+    for c in word.chars() {
+      out += if first { c.to_upper() } else { c.to_string() }
+      first = false
+    }
+  }
+  out
+}
+
+fn header(file: Int, attrs: Array[Attribute], variants: Bool) -> Result[Unit, Problem] {
+  for a in attrs {
+    if a.name.text != "serde" { continue }
+    if !variants {
+      for key in ["tag", "content", "untagged", "unit"] {
+        if let Some(s) = derive.serde_site(attrs, key) {
+          let suffix = if key == "untagged" { ")" } else if key == "unit" { " = ...) at type level" } else { " = ...)" }
+          return Err(bad(file, s, "@serde(" + key + suffix + " is only valid on an enum"))
+        }
+      }
+    }
+    if derive.serde_flag(attrs, "deny_unknown_fields") && derive.serde_flag(attrs, "allow_unknown_fields") {
+      return Err(bad(file, a.span, "cannot combine @serde(deny_unknown_fields) and @serde(allow_unknown_fields)"))
+    }
+    let style = option(attrs, "rename_all")
+    if let Some(s) = derive.serde_site(attrs, "rename_all") {
+      if !["snake_case", "camelCase", "PascalCase", "kebab-case", "SCREAMING_SNAKE_CASE"].contains(style) {
+        return Err(bad(file, s, "unknown @serde(rename_all = \"" + style + "\"); expected one of snake_case, camelCase, PascalCase, kebab-case, SCREAMING_SNAKE_CASE"))
+      }
+    }
+    let unit = option(attrs, "unit")
+    if let Some(s) = derive.serde_site(attrs, "unit") {
+      if !["string", "external"].contains(unit) {
+        return Err(bad(file, s, "unknown @serde(unit = \"" + unit + "\"); expected \"string\" or \"external\""))
+      }
+    }
+    let tag = derive.serde_site(attrs, "tag")
+    let content = derive.serde_site(attrs, "content")
+    if let Some(s) = derive.serde_site(attrs, "untagged") {
+      if tag != None || content != None {
+        return Err(bad(file, s, "@serde(untagged) cannot be combined with tag or content"))
+      }
+    }
+    if let Some(s) = tag {
+      if option(attrs, "tag") == "" {
+        return Err(bad(file, s, "@serde(tag = ...) must be nonempty"))
+      }
+      if unit == "string" {
+        return Err(bad(file, s, "@serde(unit = \"string\") cannot be combined with tag"))
+      }
+    }
+    if let Some(s) = content {
+      if tag == None {
+        return Err(bad(file, s, "@serde(content = ...) requires @serde(tag = ...)"))
+      }
+      if option(attrs, "content") == "" {
+        return Err(bad(file, s, "@serde(content = ...) must be nonempty"))
+      }
+      if option(attrs, "tag") == option(attrs, "content") {
+        return Err(bad(file, s, "@serde(tag) and @serde(content) must differ"))
+      }
+    }
+  }
+  Ok(())
+}
+
+fn plain(g: resolve.Globals, t: Ty) -> Bool {
+  // Only declarations can defer the shape check to instantiation.
+  match t { Ty.TyParam(_) => true, _ => record_or_map(g, t, true) }
+}
+
+fn record_or_map(g: resolve.Globals, t: Ty, decode: Bool) -> Bool {
+  match t {
+    Ty.TyMap(Ty.TyString, _) => true,
+    Ty.TyNamed(q, _) => match g.records.get(q) {
+      Some(r) => !r.source.affine && (!decode || r.source.invariants.is_empty()) && !r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "@inner" }),
+      None => false,
+    },
+    _ => false,
+  }
+}
+
+struct Keys { names: Set[String], maps: Int }
+// Declarations follow only known fields. Schema checks follow each
+// specialization, including generic children of non-generic records.
+fn walk(g: resolve.Globals, q: String, args: Option[Array[Ty]], site: resolve.Loc, kind: String, path: Array[String], keys: Keys) -> Result[Keys, Problem] {
+  let node = types.show(Ty.TyNamed(q, args.unwrap_or([])))
+  if path.len() >= 24 {
+    return Err(resolve.problem("SHK-T011", site, "recursive or excessively large data schema"))
+  }
+  if path.contains(node) {
+    return Err(resolve.problem("SHK-T011", site, "cyclic @serde(flatten) involving '" + q.replace("::", ".") + "'"))
+  }
+  let r = g.records.get(q).unwrap()
+  let mut out = keys
+  for i in 0..<r.fields.len() {
+    let f = r.fields[i]
+    let attrs = r.source.fields[i].attributes
+    if derive.serde_flag(attrs, "skip") { continue }
+    if derive.serde_flag(attrs, "flatten") {
+      let field = match args { None => f.ty, Some(xs) => types.substitute(f.ty, r.generics, xs) }
+      match field {
+        Ty.TyNamed(inner, xs) if g.records.contains_key(inner) => { out = walk(g, inner, if args == None { None } else { Some(xs) }, site, kind, path.push(node), out)? },
+        Ty.TyMap(_, _) => { out.maps += 1 },
+        _ => (),
+      }
+    } else {
+      let k = external(attrs, f.name, option(r.source.attributes, "rename_all"), kind)
+      if out.names.contains(k) {
+        return Err(resolve.problem("SHK-T011", site, "@serde(flatten) key collision on \"" + k + "\""))
+      }
+      out.names = out.names.insert(k)
+    }
+  }
+  Ok(out)
+}
+
+fn literal_type(v: String) -> Ty {
+  if ["true", "false"].contains(v) {
+    return Ty.TyBool
+  }
+  let l = lexer.lex(v)
+  let negative = v.starts_with("-")
+  let token = l.tokens[if negative { 1 } else { 0 }]
+  if !lexer.is_literal(token.kind) {
+    return Ty.TyNever
+  }
+  match lexer.decode(l.source, token, negative) {
+    Ok(lexer.Literal.Int(_)) => Ty.TyInt,
+    Ok(lexer.Literal.Float(_)) => Ty.TyF64,
+    Ok(lexer.Literal.Text(_)) => Ty.TyString,
+    Ok(lexer.Literal.Character(_)) => Ty.TyChar,
+    _ => Ty.TyUnit,
+  }
+}
+
+fn default_value(g: resolve.Globals, home: Int, field: resolve.FieldInfo, t: Ty, n: Name, json: Bool) -> Result[Unit, Problem] {
+  let v = n.text
+  let file = field.decl.file
+  let inner = match t { Ty.TyOption(x) => x, _ => t }
+  let optional = inner != t
+  let shown = types.show(t)
+  let array = match inner { Ty.TyArray(_) => true, _ => false }
+  let literal = literal_type(v)
+  if json {
+    if optional {
+      return Err(resolve.problem("SHK-T011", field.decl, "an absent Option field is already None; remove the JSON default"))
+    }
+    if literal != t && !(array && v == "[]") {
+      return Err(resolve.problem("SHK-T011", field.decl, "JSON default for " + shown + " must be a literal of that type, or [] for an Array"))
+    }
+  } else if v == "[]" {
+    if !array {
+      return Err(bad(file, n.span, "@serde(default = []) requires Array[T] or Option[Array[T]], found " + shown))
+    }
+  } else if v == "None" || v.starts_with("Some(") {
+    if !optional {
+      return Err(bad(file, n.span, "@serde(default = " + (if v == "None" { v } else { "Some(...)" }) + ") requires an Option[T] field, found " + shown))
+    }
+    if v != "None" {
+      let nested = Name { text: v[5..<v.len() - 1], span: Span { start: n.span.start + 5, end: n.span.end - 1 } }
+      return default_value(g, home, field, inner, nested, false)
+    }
+  } else if literal == Ty.TyNever || literal == Ty.TyString && inner != Ty.TyString {
+    let name = unquote(v)
+    let label = "@serde(default) function '" + name + "'"
+    let sig = match g.functions.get(resolve.value_name(g, home, name)) {
+      Some(s) => s,
+      None => return Err(bad(file, n.span, "@serde(default) on field '" + field.name + "': unknown function '" + name + "'")),
+    }
+    if !sig.generics.is_empty() {
+      return Err(bad(file, n.span, label + " cannot be generic"))
+    }
+    if !pure(sig) {
+      return Err(bad(file, n.span, label + " must be a pure synchronous function"))
+    }
+    if !sig.params.is_empty() {
+      return Err(bad(file, n.span, label + " must take 0 arguments, found " + sig.params.len().to_string()))
+    }
+    if sig.result != t {
+      return Err(bad(file, n.span, label + " returns " + types.show(sig.result) + ", expected " + shown))
+    }
+  } else if literal != inner {
+    return Err(bad(file, n.span, "@serde(default) literal does not match field type " + types.show(inner)))
+  }
+  Ok(())
+}
+
+fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Bool) -> Result[Unit, Problem] {
+  let file = g.modules[r.home].file
+  header(file, r.source.attributes, false)?
+  let style = option(r.source.attributes, "rename_all")
+  let mut keys: Set[String] = Set.new()
+  for i in 0..<r.fields.len() {
+    let f = r.fields[i]
+    let attrs = r.source.fields[i].attributes
+    let t = f.ty
+    let converter = ["with", "serialize", "deserialize"].iter().any(fn(k: String) { derive.serde_flag(attrs, k) })
+    let skip = derive.serde_site(attrs, "skip")
+    let alias = derive.serde_flag(attrs, "rename") || value(attrs, "json", "rename") != None || attrs.iter().any(fn(a: Attribute) { a.name.text == "csv" })
+    if let Some(s) = skip {
+      for key in ["flatten", "skip_if_none"] {
+        if derive.serde_flag(attrs, key) {
+          return Err(bad(file, s, "@serde(skip) cannot be combined with " + key))
+        }
+      }
+      if alias {
+        return Err(bad(file, s, "@serde(skip) field cannot have a rename or @csv alias"))
+      }
+      if derive.serde_flag(attrs, "unit") {
+        return Err(bad(file, s, "@serde(skip) cannot be combined with unit"))
+      }
+      if converter {
+        return Err(bad(file, s, "@serde(skip) cannot be combined with with/serialize/deserialize"))
+      }
+    }
+    if let Some(s) = derive.serde_site(attrs, "flatten") {
+      if alias || converter || derive.serde_flag(attrs, "skip_if_none") || derive.serde_flag(attrs, "default") || derive.serde_flag(attrs, "unit") || value(attrs, "json", "default") != None {
+        return Err(bad(file, s, "@serde(flatten) cannot be combined with other field serialization options"))
+      }
+      if !plain(g, t) {
+        return Err(bad(file, s, format("@serde(flatten) on '{}' requires a plain struct or Map[String, V], found {}", f.name, types.show(t))))
+      }
+      continue
+    }
+    if let Some(s) = derive.serde_site(attrs, "skip_if_none") {
+      match t {
+        Ty.TyOption(_) => (),
+        _ => return Err(bad(file, s, "@serde(skip_if_none) requires an Option[T] field, found " + types.show(t))),
+      }
+    }
+    if let Some(s) = derive.serde_site(attrs, "unit") {
+      if converter {
+        return Err(bad(file, s, "@serde(unit = ...) cannot be combined with with/serialize/deserialize"))
+      }
+      let item = match t { Ty.TyArray(x) | Ty.TyOption(x) => x, _ => t }
+      let expected = units.canonical_name(units.dim(item))
+      if expected == "" {
+        return Err(bad(file, s, "@serde(unit = ...) requires Quantity[F64, D], Option[Quantity[F64, D]], or Array[Quantity[F64, D]], found " + types.show(t)))
+      }
+      if let Some(n) = value(attrs, "serde", "unit") {
+        let site = resolve.at(file, s)
+        let actual = match parser.wire_dimension(unquote(n.text)) {
+          Ok(d) => d,
+          Err(msg) => return Err(resolve.problem("SHK-T010", site, "invalid unit " + n.text + ": " + msg)),
+        }
+        if actual != expected {
+          return Err(resolve.problem("SHK-T010", site, "unit " + n.text + " has dimension " + actual + ", expected " + expected))
+        }
+      }
+    }
+    if converter {
+      let _ = custom(g, r, i)?
+    }
+    if skip == None {
+      for kind in ["serde", "json", "csv"] {
+        let key = external(attrs, f.name, style, kind)
+        if key == "" || keys.contains(kind + key) {
+          if kind == "serde" && key == "" {
+            return Err(bad(file, derive.serde_site(attrs, "rename").unwrap(), "@serde(rename = ...) must be nonempty"))
+          }
+          let message = if kind == "serde" { "duplicate serialized field key \"" + key + "\"" } else if kind == "json" { "JSON keys must be nonempty and unique" } else { "CSV headers must be nonempty and unique" }
+          return Err(resolve.problem("SHK-T011", f.decl, message))
+        }
+        keys = keys.insert(kind + key)
+      }
+    }
+    let json = value(attrs, "json", "default")
+    if let Some(n) = value(attrs, "serde", "default") {
+      default_value(g, r.home, f, t, n, false)?
+    } else if !types.has_param(t) && (derive.serde_flag(attrs, "default") || skip != None && json == None) && !has_default(t) {
+      if let Some(s) = derive.serde_site(attrs, "default") {
+        return Err(bad(file, s, format("@serde(default) on field '{}': {} does not implement Default", f.name, types.show(t))))
+      }
+      return Err(bad(file, skip.unwrap(), format("skipped field '{}' of type {} needs Default or @serde(default = ...)", f.name, types.show(t))))
+    }
+    if let Some(n) = json { default_value(g, r.home, f, t, n, true)? }
+  }
+  Ok(())
+}
+
+pub fn declarations(g: resolve.Globals, has_default: fn(Ty) -> Bool) -> Result[Unit, Problem] {
+  for md in g.modules {
+    for s in md.program.structs {
+      if s.attributes.is_empty() && s.fields.iter().all(fn(f: ast.Field) { f.attributes.is_empty() }) { continue }
+      record_wire(g, g.records.get(md.prefix + s.name.text).unwrap(), has_default)?
+    }
+  }
+  for md in g.modules {
+    for s in md.program.structs {
+      if !s.fields.iter().any(fn(f: ast.Field) { derive.serde_flag(f.attributes, "flatten") }) { continue }
+      for kind in ["serde", "json", "csv"] {
+        let keys = walk(g, md.prefix + s.name.text, None, resolve.at(md.file, s.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
+        if keys.maps > 1 {
+          return Err(bad(md.file, s.name.span, "struct '" + md.prefix + s.name.text + "' has multiple @serde(flatten) Map fields; at most one is allowed"))
+        }
+      }
+    }
+  }
+  for md in g.modules {
+    for e in md.program.enums {
+      header(md.file, e.attributes, true)?
+      let tag = option(e.attributes, "tag")
+      let mut seen: Set[String] = Set.new()
+      for v in e.variants {
+        let name = v.name.text
+        let key = external(v.attributes, name, option(e.attributes, "rename_all"), "serde")
+        if key == "" {
+          return Err(bad(md.file, derive.serde_site(v.attributes, "rename").unwrap(), "@serde(rename = ...) must be nonempty"))
+        }
+        if seen.contains(key) {
+          return Err(bad(md.file, v.name.span, "duplicate serialized variant name \"" + key + "\""))
+        }
+        seen = seen.insert(key)
+        if tag == "" || derive.serde_flag(e.attributes, "content") || v.fields.is_empty() { continue }
+        let fields = g.variants.get(md.prefix + e.name.text + "." + name).unwrap().fields
+        if fields.len() != 1 || !plain(g, fields[0]) {
+          return Err(bad(md.file, v.name.span, "internally tagged variant '" + name + "' must be a unit variant or wrap a single plain struct or Map[String, V]"))
+        }
+        if let Ty.TyNamed(q, _) = fields[0] {
+          for kind in ["serde", "json"] {
+            let keys = walk(g, q, None, resolve.at(md.file, v.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
+            if keys.names.contains(tag) {
+              return Err(bad(md.file, v.name.span, format("internally tagged enum tag \"{0}\" collides with field \"{0}\" in variant '{1}'", tag, name)))
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+// A flattened record contributes its columns to the outer table.
+fn columns(g: resolve.Globals, t: Ty, depth: Int) -> Int {
+  if depth >= 24 {
+    return -1
+  }
+  match t {
+    Ty.TyNamed(q, args) if g.records.contains_key(q) => {
+      let r = g.records.get(q).unwrap()
+      let mut count = 0
+      for i in 0..<r.fields.len() {
+        let attrs = r.source.fields[i].attributes
+        if derive.serde_flag(attrs, "skip") { continue }
+        let concrete = types.substitute(r.fields[i].ty, r.generics, args)
+        if derive.serde_flag(attrs, "flatten") {
+          let n = columns(g, concrete, depth + 1)
+          if n < 0 {
+            return -1
+          }
+          count += n
+          continue
+        }
+        let cell = custom(g, r, i).unwrap().unwrap_or(concrete)
+        let inner = match cell { Ty.TyOption(x) => x, _ => cell }
+        match inner {
+          v if units.dim(v) != "" => (),
+          Ty.TyInt | Ty.TyBool | Ty.TyF64 | Ty.TyString | Ty.TyChar => (),
+          Ty.TyNamed(name, _) if g.enums.contains_key(name) => {
+            let e = g.enums.get(name).unwrap().source
+            if option(e.attributes, "unit") != "string" || e.variants.is_empty() || e.variants.iter().any(fn(v: ast.Variant) { !v.fields.is_empty() }) {
+              return -1
+            }
+          },
+          _ => return -1,
+        }
+        count += 1
+      }
+      count
+    },
+    _ => -1,
+  }
+}
+pub fn csv_table(g: resolve.Globals, t: Ty) -> Bool {
+  match t { Ty.TyArray(row) => columns(g, row, 0) > 0, _ => false }
+}

@@ -1,6 +1,7 @@
 module ast
 
 import lexer
+import units
 
 // Postorder intervals into the lossless token tape. Children precede their
 // parent and may cover the same interval (e.g. an expression statement).
@@ -105,7 +106,7 @@ fn body(arena: Array[Expr], root: Int) -> Array[String] {
       },
       Syntax.Expr(k) => match k {
         ExprKind.Unit => "Lit unit",
-        ExprKind.Construct(ty, csv) => format("Construct {} {}", ty, csv),
+        ExprKind.Construct(ty, csv) => format("Construct {} {}", if ty.starts_with("Quantity[") { ty.replace("Celsius]", "Kelvin]").replace("Fahrenheit]", "Kelvin]") } else { ty }, csv),
         ExprKind.Lit(v) => "Lit " + lexer.describe_literal(v),
         ExprKind.Var(n) => "Var " + n.text,
         ExprKind.Call(n) => named("Call", n) + " " + arity.to_string(),
@@ -157,7 +158,7 @@ fn body(arena: Array[Expr], root: Int) -> Array[String] {
 pub struct Span { pub start: Int, pub end: Int }
 pub struct Name { pub text: String, pub span: Span }
 pub enum Visibility { Private, Package, Public }
-pub struct Attribute { pub name: Name, pub arguments: Array[Name] }
+pub struct Attribute { pub span: Span, pub name: Name, pub arguments: Array[Name] }
 pub struct Equation { pub interface: Name, pub item: Name, pub ty: TypeExpr }
 pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
 pub struct WhereBound { pub param: Name, pub bound: TypeExpr }
@@ -269,7 +270,7 @@ fn type_text(t: TypeExpr) -> String {
     TypeKind.Named(n, args) => {
       if n.text == "Quantity" && args.len() == 2 {
         match args[1].kind {
-          TypeKind.Named(unit, _) => return "Quantity[F64, " + (if unit.text == "Hz" { "Hertz" } else { unit.text }) + "]",
+          TypeKind.Named(unit, _) => return "Quantity[F64, " + (if unit.text == "Hz" { "Hertz" } else { units.canonical_name(unit.text) }) + "]",
           _ => (),
         }
       }
