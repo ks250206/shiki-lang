@@ -69,6 +69,8 @@ pub struct Builtin { pub receiver: Ty, pub signature: Ty }
 
 pub struct Globals {
   pub modules: Array[Module],
+  pub has_traits: Bool,
+  pub has_impls: Bool,
   pub functions: Map[String, FnSig],
   pub records: Map[String, Record],
   pub enums: Map[String, EnumInfo],
@@ -602,10 +604,12 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
     },
     TypeKind.Dyn(bounds) => {
       let n = bounds[0]
-      for t in g.modules[m].program.traits {
-        if t.name.text != n.text { continue }
+      let q = canonical(g, m, n.text)
+      let (home, raw) = origin(g, m, n.text)
+      for t in g.modules[home].program.traits {
+        if t.name.text != raw { continue }
         for member in t.methods {
-          let prefix = "trait '" + n.text + "' cannot be used as dyn " + n.text + ": "
+          let prefix = "trait '" + q + "' cannot be used as dyn " + q + ": "
           if member.params.is_empty() || member.params[0].name.text != "self" {
             return Err(problem("SHK-T007", at(file, n.span), prefix + "'" + member.name.text + "' is an associated function without self"))
           }
@@ -617,7 +621,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
           }
         }
       }
-      Ok(Ty.TyDyn(n.text))
+      Ok(Ty.TyDyn(q))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
     TypeKind.Projection(a, b) => Ok(Ty.TyOther(a.text + "." + b.text)),
@@ -723,7 +727,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   }
 }
 
-fn generic_names(params: Array[ast.TypeParam]) -> Array[String] {
+pub fn generic_names(params: Array[ast.TypeParam]) -> Array[String] {
   let mut out: Array[String] = []
   for p in params { out = out.push(p.name.text) }
   out
@@ -856,8 +860,8 @@ pub fn interface_name(i: ast.Impl) -> String {
   match i.interface { Some(t) => head(t), None => "" }
 }
 
-fn implementation_key(i: ast.Impl) -> String {
-  let mut key = interface_name(i)
+fn implementation_key(g: Globals, m: Int, i: ast.Impl) -> String {
+  let mut key = canonical(g, m, interface_name(i))
   match i.interface {
     Some(t) => match t.kind {
       TypeKind.Named(_, args) => {
@@ -871,16 +875,40 @@ fn implementation_key(i: ast.Impl) -> String {
   key
 }
 
-pub fn member_key(i: ast.Impl, member: String) -> String {
-  if i.interface == None { member } else { implementation_key(i) + "@" + member }
+pub fn member_key(g: Globals, m: Int, i: ast.Impl, member: String) -> String {
+  if i.interface == None { member } else { implementation_key(g, m, i) + "@" + member }
 }
 
-pub fn interfaces(p: Program, owner: String) -> Array[String] {
+pub fn canonical(g: Globals, m: Int, raw: String) -> String {
+  type_name(g, m, raw).unwrap_or(raw)
+}
+
+pub fn interfaces(g: Globals, owner: String) -> Array[String] {
+  if !g.has_impls {
+    return []
+  }
   let mut out: Array[String] = []
-  for i in p.impls {
-    if i.interface != None && head(i.target) == owner { out = out.push(interface_name(i)) }
+  for m in 0..<g.modules.len() {
+    for i in g.modules[m].program.impls {
+      if i.interface != None && canonical(g, m, head(i.target)) == owner { out = out.push(canonical(g, m, interface_name(i))) }
+    }
   }
   out
+}
+
+pub fn arguments(t: TypeExpr) -> Array[TypeExpr] {
+  match t.kind { TypeKind.Named(_, args) => args, _ => [] }
+}
+
+fn associated_type(g: Globals, m: Int, i: ast.Impl, t: Ty) -> Result[Ty, Problem] {
+  for (key, ty) in i.associated {
+    if t == Ty.TyOther("Self." + key.text) {
+      return lower(g, m, generic_names(i.generics), ty)
+    }
+  }
+  let mut children: Array[Ty] = []
+  for part in types.parts(t) { children = children.push(associated_type(g, m, i, part)?) }
+  Ok(if children.is_empty() { t } else { types.rebuild(t, children) })
 }
 
 fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
@@ -894,8 +922,9 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
   }
   let mut declared: Set[String] = Set.new()
   for i in md.program.impls {
-    let owner = head(i.target)
-    let name = interface_name(i)
+    let owner = canonical(g, m, head(i.target))
+    let name = canonical(g, m, interface_name(i))
+    let (home, raw) = origin(g, m, interface_name(i))
     let site = match i.interface { Some(t) => at(md.file, t.span), None => continue }
     if i.derived { continue }
     let blanket = generic_names(i.generics).contains(owner)
@@ -907,16 +936,16 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
     }
     if blanket { blankets = blankets.insert(name) }
     declared = declared.insert(name)
-    let key = owner + "@" + implementation_key(i)
+    let key = owner + "@" + implementation_key(g, m, i)
     if seen.contains(key) {
       return Err(problem("SHK-T007", site, "duplicate trait implementation"))
     }
     seen = seen.insert(key)
-    for t in md.program.traits {
-      if t.name.text != name { continue }
+    for t in g.modules[home].program.traits {
+      if t.name.text != raw { continue }
       for parent in t.supers {
-        if !interfaces(md.program, owner).contains(parent.text) {
-          return Err(problem("SHK-T007", site, "implementing " + name + " for " + owner + " requires an implementation of its supertrait " + parent.text))
+        if !interfaces(g, owner).contains(canonical(g, home, parent.text)) {
+          return Err(problem("SHK-T007", site, "implementing " + name + " for " + owner + " requires an implementation of its supertrait " + canonical(g, home, parent.text)))
         }
       }
       for item in t.associated {
@@ -937,26 +966,53 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
         for f in i.methods {
           if f.signature.name.text != member { continue }
           found = true
-          if blanket || !t.generics.is_empty() || !t.associated.is_empty() || !req.generics.is_empty() || !i.generics.is_empty() { continue }
-          let receiver = lower(g, m, [], i.target)?
-          let actual = signature(g, m, member, [], f)?
+          let outer = generic_names(i.generics)
+          let receiver = lower(g, m, outer, i.target)?
+          let actual = signature(g, m, member, outer, f)?
           let prefix = "method '" + member + "'"
+          let own = generic_names(req.generics)
+          if outer.concat(own) != generic_names(f.signature.generics) {
+            return Err(problem("SHK-T007", actual.decl, prefix + " must declare the type parameters the trait declares: [" + own.join(", ") + "] (ADR 0162)"))
+          }
+          if actual.asynchronous != req.asynchronous {
+            return Err(problem("SHK-T007", actual.decl, prefix + if req.asynchronous { " must be an async fn, as the trait declares" } else { " must not be async: the trait declares a synchronous fn" }))
+          }
+          let names = ["Self"].concat(generic_names(t.generics))
+          let mut values = [receiver]
+          for arg in arguments(i.interface.unwrap()) { values = values.push(lower(g, m, outer, arg)?) }
+          if values.len() != names.len() {
+            return Err(problem("SHK-T007", site, "wrong number of trait arguments"))
+          }
           let mut params: Array[Ty] = []
           for param in req.params {
-            let ty = lower(g, m, ["Self"], param.annotation.unwrap())?
-            params = params.push(types.substitute(ty, ["Self"], [receiver]))
+            let ty = lower(g, home, names.concat(own), param.annotation.unwrap())?
+            params = params.push(associated_type(g, m, i, types.substitute(ty, names, values))?)
           }
-          if actual.params != params {
+          let mut actual_params: Array[Ty] = []
+          for k in 0..<actual.params.len() {
+            if !f.signature.params[k].name.text.starts_with("@") { actual_params = actual_params.push(associated_type(g, m, i, actual.params[k])?) }
+          }
+          if actual_params != params {
             let start = if !req.params.is_empty() && req.params[0].name.text == "self" { 1 } else { 0 }
             let list = params[start..<params.len()].iter().map(fn(t: Ty) { types.show(t) }).collect().join(", ")
             return Err(problem("SHK-T007", actual.decl, prefix + " must take the parameters the trait declares: (" + list + ")"))
           }
-          let expected = match req.result { Some(r) => types.substitute(lower(g, m, ["Self"], r)?, ["Self"], [receiver]), None => Ty.TyUnit }
-          if expected != actual.result {
-            return Err(problem("SHK-T007", actual.decl, prefix + " must return " + types.show(expected) + " as the trait declares, not " + types.show(actual.result)))
+          let expected = match req.result { Some(r) => associated_type(g, m, i, types.substitute(lower(g, home, names.concat(own), r)?, names, values))?, None => Ty.TyUnit }
+          let result = associated_type(g, m, i, actual.result)?
+          if expected != result {
+            return Err(problem("SHK-T007", actual.decl, prefix + " must return " + types.show(expected) + " as the trait declares, not " + types.show(result)))
+          }
+          for k in 0..<req.params.len() {
+            let arg = f.signature.params[k]
+            if req.params[k].borrowed && !arg.borrowed {
+              return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
+            }
           }
           let row = row_of(req.effect_row)
           let extra = actual.row.labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
+          if actual.row.tail != None && row.tail == None && extra.is_empty() {
+            return Err(problem("SHK-T007", actual.decl, prefix + " must keep the effects of the trait declaration" + types.show_row(row)))
+          }
           if !extra.is_empty() {
             return Err(problem("SHK-T007", actual.decl, prefix + " performs effects { " + extra.join(", ") + " } that the trait does not declare; an implementation may perform fewer effects than the trait, not more"))
           }
@@ -975,7 +1031,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
 // targets, the struct fields, the variants, the impls and the functions.
 pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table()
-  let mut g = Globals { modules, functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), arities: Map.new() }
+  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), arities: Map.new() }
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
   for m in 0..<count {
@@ -1059,7 +1115,7 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
         let member = f.signature.name.text
         let site = at(md.file, f.signature.name.span)
         let shown = owner.replace("::", ".")
-        if table.contains_key(member_key(i, member)) {
+        if table.contains_key(member_key(g, m, i, member)) {
           return Err(problem("SHK-T007", site, "duplicate member '" + member + "' of " + shown))
         }
         let field = match g.records.get(owner) {
@@ -1069,7 +1125,7 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
         if field {
           return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + shown))
         }
-        table = table.insert(member_key(i, member), signature(g, m, owner + "." + member, outer, f)?)
+        table = table.insert(member_key(g, m, i, member), signature(g, m, owner + "." + member, outer, f)?)
       }
       g.methods = g.methods.insert(owner, table)
     }

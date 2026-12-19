@@ -2146,6 +2146,28 @@ struct Machine {
   flow: String,
 }
 
+fn field_value(c: Constant) -> Value {
+  match c {
+    Constant.Single(l) => atom(l),
+    Constant.Many(items) => {
+      let mut xs: Array[Value] = []
+      for (_, v) in items { xs = xs.push(field_value(v)) }
+      Value { bytes: 8, ty: "Array", form: ExprKind.Array, items: xs }
+    },
+  }
+}
+
+// Unsupported or nonconstant predicates remain runtime checks.
+pub fn disproved(p: Program, id: Int, fields: Map[String, Constant]) -> Bool {
+  let mut stack: Array[Binding] = []
+  for (name, c) in fields.entries() { stack = stack.push(Binding { name, value: field_value(c), mutable: false }) }
+  let m = Machine { origin: p.arena[id].span, owner: "", checking: false, stack, depth: 0, fuel: 200000, loops: 0, flow: "" }
+  match execute(p, m, id) {
+    Ok((_, v)) => v.form == ExprKind.Lit(Literal.Bool(false)),
+    Err(_) => false,
+  }
+}
+
 fn abstract_value(ty: String) -> Value { Value { bytes: 8, ty, form: ExprKind.Unit, items: [] } }
 fn atom(l: Literal) -> Value { Value { bytes: match l { Literal.Text(s) => if s.byte_len() < 16 { 16 } else { s.byte_len() }, _ => 8 }, ty: type_of(l), form: ExprKind.Lit(l), items: [] } }
 fn unit_value() -> Value { abstract_value("Unit") }

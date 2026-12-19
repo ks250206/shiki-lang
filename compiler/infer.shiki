@@ -177,7 +177,7 @@ fn with_hint(st: St, hint: Option[Ty]) -> St { St { hint, ..st } }
 // ------------------------------------------------------------ checking
 
 pub fn expect(st: St, id: Int, expected: Ty) -> Out {
-  let st = set_hint(st, expected)
+  let st = match kind_of(st, id) { Some(ExprKind.Method(_)) if st.g.has_traits => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
   let (st, actual) = expr(st, id)?
   if actual != Ty.TyNever {
     let st = unify_at(st, expected, actual, st.arena[id].span)?
@@ -188,7 +188,7 @@ pub fn expect(st: St, id: Int, expected: Ty) -> Out {
 
 // Infer an argument, letting the parameter steer literals and closures.
 fn hinted(st: St, id: Int, expected: Ty) -> Out {
-  let st = set_hint(st, expected)
+  let st = match kind_of(st, id) { Some(ExprKind.Method(_)) if st.g.has_traits => with_hint(st, Some(res(st, expected))), _ => set_hint(st, expected) }
   expr(st, id)
 }
 
@@ -453,7 +453,13 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
   Ok(Some((st, t)))
 }
 
-fn invalid(st: St, s: Span, op: String, t: Ty) -> Problem { fail(st, s, "SHK-T001", "operator '" + op + "' is not defined for " + types.show(t)) }
+fn invalid(st: St, s: Span, op: String, t: Ty) -> Problem {
+  let hint = match t {
+    Ty.TyNamed(q, _) if q != types.TUPLE && operator_name(op) != "" => "; implement " + operator_name(op) + " for " + types.show(t),
+    _ => "",
+  }
+  fail(st, s, "SHK-T001", "operator '" + op + "' is not defined for " + types.show(t) + hint)
+}
 
 fn unknown(st: St, n: Name) -> Problem { fail(st, n.span, "SHK-N001", "unknown name '" + display(n.text) + "'") }
 
@@ -1247,7 +1253,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
             for i in 0..<s.params.len() {
               if s.params[i] != Ty.TyParam(b.param.text) { continue }
               let actual = res(st, ps[i])
-              let name = resolve.head(b.bound)
+              let name = resolve.canonical(st.g, s.home, resolve.head(b.bound))
               if s.function.signature.params.iter().any(fn(p: ast.Param) { p.name.text == "@" + b.param.text }) {
                 match actual {
                   Ty.TyParam(key) => match find_local(st, "@" + key) {
@@ -1261,7 +1267,11 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
                 }
               }
               if result == Ty.TyOther(b.param.text + ".Output") && types.is_numeric(actual) { result = actual }
-              if !types.has_var(actual) && !implemented(st, actual, name) {
+              let fixed = match actual {
+                Ty.TyFixed(w) => !s.asynchronous && (["Add", "Sub", "Mul", "Div", "Rem"].contains(name) || name == "Neg" && w.starts_with("I")),
+                _ => false,
+              }
+              if !fixed && !types.has_var(actual) && !implemented(st, actual, name) {
                 return Err(fail(st, n.span, "SHK-T007", types.show(actual) + " does not implement " + name))
               }
             }
@@ -1585,7 +1595,7 @@ fn witness(st: St, t: Ty, end: Int) -> St {
   }
 }
 
-fn projection(st: St, t: Ty, item: String) -> Result[Ty, Problem] {
+fn projection(st: St, t: Ty, interface: String, item: String) -> Result[Ty, Problem] {
   match t {
     Ty.TyParam(key) => {
       for p in st.parameters {
@@ -1596,50 +1606,68 @@ fn projection(st: St, t: Ty, item: String) -> Result[Ty, Problem] {
         }
       }
     },
-    Ty.TyNamed(q, args) => {
-      for i in st.g.modules[st.m].program.impls {
-        if resolve.head(i.target) != q { continue }
-        for (name, ty) in i.associated {
-          if name.text != item { continue }
-          let names = i.generics.iter().map(fn(p: ast.TypeParam) { p.name.text }).collect()
-          if names.len() == args.len() {
-            return Ok(types.substitute(resolve.lower(st.g, st.m, names, ty)?, names, args))
+    _ => {
+      let args = types.parts(t)
+      for home in 0..<st.g.modules.len() {
+        for i in st.g.modules[home].program.impls {
+          if resolve.canonical(st.g, home, resolve.interface_name(i)) != interface || resolve.canonical(st.g, home, resolve.head(i.target)) != trait_owner(t) { continue }
+          for (name, ty) in i.associated {
+            if name.text != item { continue }
+            let names = i.generics.iter().map(fn(p: ast.TypeParam) { p.name.text }).collect()
+            if names.len() == args.len() {
+              return Ok(types.substitute(resolve.lower(st.g, home, names, ty)?, names, args))
+            }
           }
         }
       }
     },
-    _ => (),
   }
   Ok(Ty.TyOther(types.show(t) + "." + item))
 }
 
 fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
   match kind_of(st, base) {
+    Some(ExprKind.Index) if !args.is_empty() => {
+      let parts = st.arena[base].children
+      match (kind_of(st, parts[0]), written_types(st, parts[1])) {
+        (Some(ExprKind.Var(owner)), Some(written)) if find_local(st, owner.text) == None && written.len() == 1 => {
+          let (home, raw) = resolve.origin(st.g, st.m, owner.text)
+          for tr in st.g.modules[home].program.traits {
+            if tr.name.text != raw { continue }
+            let arg = resolve.lower(st.g, st.m, st.generics, written[0])?
+            let (next, t) = expr(st, args[0])?
+            match trait_method(next, n, t, args[1..<args.len()], Some(st.g.modules[home].prefix + raw), Some(arg))? { Some(found) => return Ok(found), None => () }
+          }
+        },
+        _ => (),
+      }
+    },
     Some(ExprKind.Var(owner)) if find_local(st, owner.text) == None => {
-      let p = st.g.modules[st.m].program
       if st.generics.contains(owner.text) {
         let t = Ty.TyParam(owner.text)
-        for tr in p.traits {
-          if !candidates(st, t).contains(tr.name.text) { continue }
-          for req in tr.methods {
-            if req.name.text != n.text { continue }
-            let mut ps: Array[Ty] = []
-            for param in req.params { ps = ps.push(types.substitute(resolve.lower(st.g, st.m, ["Self"], param.annotation.unwrap())?, ["Self"], [t])) }
-            let r = match req.result { Some(a) => types.substitute(resolve.lower(st.g, st.m, ["Self"], a)?, ["Self"], [t]), None => Ty.TyUnit }
-            return apply(witness(st, t, e.span.end), n, Ty.TyFn(ps, r, resolve.row_of(req.effect_row)), args, true)
+        for home in 0..<st.g.modules.len() {
+          let md = st.g.modules[home]
+          for tr in md.program.traits {
+            if !candidates(st, t).contains(md.prefix + tr.name.text) { continue }
+            for req in tr.methods {
+              if req.name.text != n.text { continue }
+              let (next, sig) = method_signature(st, home, tr, req, t, 0)?
+              return apply(witness(next, t, e.span.end), n, sig, args, true)
+            }
           }
         }
       }
-      for tr in p.traits {
-        if tr.name.text == owner.text && !args.is_empty() {
+      let (home, raw) = resolve.origin(st.g, st.m, owner.text)
+      for tr in st.g.modules[home].program.traits {
+        if tr.name.text == raw && !args.is_empty() {
           let (st, t) = expr(st, args[0])?
-          match trait_method(st, n, t, args[1..<args.len()], Some(owner.text))? { Some(found) => return Ok(found), None => () }
+          match trait_method(st, n, t, args[1..<args.len()], Some(st.g.modules[home].prefix + raw), hint)? { Some(found) => return Ok(found), None => () }
         }
       }
       let q = resolve.type_name(st.g, st.m, owner.text).unwrap_or(owner.text)
       match st.g.methods.get(q) {
         Some(table) => {
-          for name in resolve.interfaces(p, owner.text) {
+          for name in resolve.interfaces(st.g, q) {
             match table.get(name + "@" + n.text) {
               Some(sig) => {
                 let (st, ty) = instantiate(define(st, loc(st, n.span), sig.decl), sig)
@@ -1713,65 +1741,136 @@ fn shadowed_member(st: St, e: Expr, owner: Name, member: Name, args: Option[Arra
 }
 
 fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
-  let mut out = proto.bounds
+  let mut out: Array[ast.WhereBound] = []
   for g in proto.generics {
     for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b }) }
   }
-  out
+  out.concat(proto.bounds)
+}
+
+fn trait_owner(t: Ty) -> String {
+  match t {
+    Ty.TyNamed(q, _) => q, Ty.TyArray(_) => "Array", Ty.TyOption(_) => "Option", Ty.TyResult(_, _) => "Result", Ty.TyMap(_, _) => "Map", Ty.TySet(_) => "Set", _ => types.show(t),
+  }
 }
 
 fn candidates(st: St, t: Ty) -> Array[String] {
-  let p = st.g.modules[st.m].program
   let mut names: Array[String] = []
   match t {
     Ty.TyDyn(n) => { names = [n] },
     Ty.TyParam(n) => {
-      for b in st.bounds { if b.param.text == n { names = names.push(resolve.head(b.bound)) } }
+      for b in st.bounds { if b.param.text == n { names = names.push(resolve.canonical(st.g, st.m, resolve.head(b.bound))) } }
     },
-    Ty.TyNamed(q, _) => return resolve.interfaces(p, q),
-    Ty.TyArray(_) => return resolve.interfaces(p, "Array"),
-    Ty.TyOption(_) => return resolve.interfaces(p, "Option"),
-    Ty.TyResult(_, _) => return resolve.interfaces(p, "Result"),
-    Ty.TyMap(_, _) => return resolve.interfaces(p, "Map"),
-    Ty.TySet(_) => return resolve.interfaces(p, "Set"),
-    _ => return resolve.interfaces(p, types.show(t)),
+    _ => return resolve.interfaces(st.g, trait_owner(t)),
   }
   let mut index = 0
   while index < names.len() {
-    for tr in p.traits {
-      if tr.name.text != names[index] { continue }
-      for parent in tr.supers { if !names.contains(parent.text) { names = names.push(parent.text) } }
+    if ["Ord", "Hash"].contains(names[index]) && !names.contains("Eq") { names = names.push("Eq") }
+    for home in 0..<st.g.modules.len() {
+      let md = st.g.modules[home]
+      for tr in md.program.traits {
+        if md.prefix + tr.name.text != names[index] { continue }
+        for parent in tr.supers {
+          let q = resolve.canonical(st.g, home, parent.text)
+          if !names.contains(q) { names = names.push(q) }
+        }
+      }
     }
     index += 1
   }
   names
 }
 
+fn collection_key(st: St, t: Ty) -> Bool {
+  match t {
+    Ty.TyInt | Ty.TyFixed(_) | Ty.TyBool | Ty.TyChar | Ty.TyString => true,
+    Ty.TyNamed(q, args) if q == types.TUPLE => !args.is_empty() && args.iter().all(fn(x: Ty) { collection_key(st, x) }),
+    Ty.TyNamed(_, _) | Ty.TyParam(_) => implemented(st, t, "Hash"),
+    _ => false,
+  }
+}
+
 fn implemented(st: St, t: Ty, name: String) -> Bool {
   if candidates(st, t).contains(name) {
     return true
   }
-  if st.g.modules[st.m].program.traits.iter().any(fn(tr: ast.Trait) { tr.name.text == name }) {
-    return false
+  for md in st.g.modules {
+    for tr in md.program.traits { if md.prefix + tr.name.text == name {
+      return false
+    }
+    }
   }
-  if name == "Add" && t == Ty.TyString {
-    return true
+  let structural = ["Eq", "Hash", "Ord", "Display", "Default"].contains(name)
+  let comparable = name == "Eq" || name == "Display"
+  let sequence = comparable || name == "Hash"
+  let scalar = comparable || name == "Default" || name == "Parse"
+  match t {
+    Ty.TyNever => true,
+    Ty.TyInt => structural || ["Parse", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "FromJson", "ToJson"].contains(name),
+    Ty.TyF64 => scalar || ["Add", "Sub", "Mul", "Div", "Rem", "Neg"].contains(name),
+    Ty.TyNarrow(_) => scalar,
+    Ty.TyFixed(_) | Ty.TyBool | Ty.TyChar => structural || name == "Parse",
+    Ty.TyString => structural || name == "Parse" || name == "Add",
+    Ty.TyUnit => structural,
+    Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
+    Ty.TyNamed(q, _) if ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q) => comparable,
+    Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, name),
+    Ty.TyResult(x, y) => sequence && implemented(st, x, name) && implemented(st, y, name),
+    Ty.TySet(x) => if name == "Default" { collection_key(st, x) } else { comparable && implemented(st, x, name) },
+    Ty.TyMap(x, y) => if name == "Default" { collection_key(st, x) } else { comparable && implemented(st, x, name) && implemented(st, y, name) },
+    Ty.TyDeque(x) | Ty.TySlice(x) | Ty.TyEnumMap(_, x) => comparable && implemented(st, x, name),
+    Ty.TyEnumSet(_) => comparable,
+    Ty.TyStrView => comparable || name == "Ord",
+    _ => false,
   }
-  if types.is_numeric(t) && ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "FromJson", "ToJson", "Parse"].contains(name) {
-    return true
-  }
-  if ["Eq", "Ord", "Hash", "Show", "Display", "Default", "Clone"].contains(name) {
-    match t { Ty.TyNamed(_, _) => return false, _ => return true }
-  }
-  false
 }
 
-fn trait_method(st: St, n: Name, t: Ty, args: Array[Int], wanted: Option[String]) -> Result[Option[(St, Ty)], Problem] {
-  let p = st.g.modules[st.m].program
+fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty, skip: Int) -> Out {
+  let mut st = st
+  let names = ["Self"].concat(resolve.generic_names(tr.generics)).concat(resolve.generic_names(req.generics))
+  let mut values = [t]
+  for b in st.bounds {
+    if t != Ty.TyParam(b.param.text) || resolve.canonical(st.g, st.m, resolve.head(b.bound)) != st.g.modules[home].prefix + tr.name.text { continue }
+    for arg in resolve.arguments(b.bound) {
+      if values.len() > tr.generics.len() { break }
+      values = values.push(resolve.lower(st.g, st.m, st.generics, arg)?)
+    }
+    break
+  }
+  while values.len() < names.len() {
+    let (next, v) = fresh(st)
+    st = next
+    values = values.push(v)
+  }
+  let mut ps: Array[Ty] = []
+  for param in req.params[skip..<req.params.len()] {
+    let annotation = param.annotation.unwrap()
+    let a = match annotation.kind {
+      TypeKind.Projection(_, item) => projection(st, t, st.g.modules[home].prefix + tr.name.text, item.text)?,
+      _ => types.substitute(resolve.lower(st.g, home, names, annotation)?, names, values),
+    }
+    ps = ps.push(a)
+  }
+  let result = match req.result {
+    Some(r) => match r.kind {
+      TypeKind.Projection(_, item) => projection(st, t, st.g.modules[home].prefix + tr.name.text, item.text)?,
+      _ => types.substitute(resolve.lower(st.g, home, names, r)?, names, values),
+    },
+    None => Ty.TyUnit,
+  }
+  Ok((st, Ty.TyFn(ps, result, resolve.row_of(req.effect_row))))
+}
+
+fn matches_generic(t: Ty) -> Bool { match t { Ty.TyParam(_) | Ty.TyDyn(_) => true, _ => false } }
+
+fn trait_method(st: St, n: Name, t: Ty, args: Array[Int], wanted: Option[String], hint: Option[Ty]) -> Result[Option[(St, Ty)], Problem] {
   let available = candidates(st, t)
   let mut matches: Array[String] = []
-  for tr in p.traits {
-    if (wanted == None || wanted == Some(tr.name.text)) && available.contains(tr.name.text) && tr.methods.iter().any(fn(req: ast.Prototype) { req.name.text == n.text }) { matches = matches.push(tr.name.text) }
+  for md in st.g.modules {
+    for tr in md.program.traits {
+      let q = md.prefix + tr.name.text
+      if (wanted == None || wanted == Some(q)) && available.contains(q) && tr.methods.iter().any(fn(req: ast.Prototype) { req.name.text == n.text }) { matches = matches.push(q) }
+    }
   }
   if matches.is_empty() {
     return Ok(None)
@@ -1781,37 +1880,60 @@ fn trait_method(st: St, n: Name, t: Ty, args: Array[Int], wanted: Option[String]
     return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{0}' on {1}: {2} and {3} each declare it; call it as {2}.{0}(x) or {3}.{0}(x) (ADR 0160)", n.text, types.show(t), matches[0], matches[1])))
   }
   let name = matches[0]
-  for tr in p.traits {
-    if tr.name.text != name { continue }
-    for req in tr.methods {
-      if req.name.text != n.text || req.params.is_empty() { continue }
-      let mut st = st
-      match t {
-        Ty.TyNamed(q, _) => {
-          let table = st.g.methods.get(q).unwrap_or(Map.new())
-          let decl = match table.get(name + "@" + n.text) { Some(sig) => sig.decl, None => loc(st, req.name.span) }
-          st = define(st, loc(st, n.span), decl)
-        },
-        Ty.TyParam(_) | Ty.TyDyn(_) => (),
-        other => match st.g.methods.get(types.show(other)) {
-          Some(table) => match table.get(name + "@" + n.text) { Some(sig) => { st = define(st, loc(st, n.span), sig.decl) }, None => () },
-          None => (),
-        },
-
+  for home in 0..<st.g.modules.len() {
+    let md = st.g.modules[home]
+    for tr in md.program.traits {
+      if md.prefix + tr.name.text != name { continue }
+      for req in tr.methods {
+        if req.name.text != n.text || req.params.is_empty() { continue }
+        let mut st = st
+        if !matches_generic(t) {
+          let owner = trait_owner(t)
+          let table = st.g.methods.get(owner).unwrap_or(Map.new())
+          let mut variants: Array[(String, FnSig)] = []
+          let mut fitting: Array[(String, FnSig)] = []
+          let mut results: Set[String] = Set.new()
+          for m in 0..<st.g.modules.len() {
+            for i in st.g.modules[m].program.impls {
+              if resolve.canonical(st.g, m, resolve.head(i.target)) != owner || resolve.canonical(st.g, m, resolve.interface_name(i)) != name { continue }
+              if owner == types.TUPLE && i.generics.len() != types.parts(t).len() { continue }
+              let key = resolve.member_key(st.g, m, i, n.text)
+              let candidate = match table.get(key) { Some(sig) => sig, None => continue }
+              let mut labels: Array[String] = []
+              for a in resolve.arguments(i.interface.unwrap()) { labels = labels.push(types.show(resolve.lower(st.g, m, resolve.generic_names(i.generics), a)?)) }
+              let label = if labels.is_empty() { name } else { name + "[" + labels.join(", ") + "]" }
+              variants = variants.push((label, candidate))
+              results = results.insert(types.show(candidate.result))
+              if hint == Some(candidate.result) { fitting = fitting.push((label, candidate)) }
+            }
+          }
+          if fitting.len() == 1 { variants = fitting }
+          if variants.len() > 1 {
+            let labels = variants.iter().map(fn(v: (String, FnSig)) { v.0 }).collect().sorted()
+            let calls = labels.iter().map(fn(label: String) { label + "." + n.text + "(x)" }).collect().join(" or ")
+            let annotate = if results.len() == variants.len() { " or annotate the expected result type" } else { "" }
+            return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: {} each declare it; call it as {}{} (ADR 0160)", n.text, types.show(t), labels.join(" and "), calls, annotate)))
+          }
+          let nominal = match t { Ty.TyNamed(q, _) => q != types.TUPLE, _ => false }
+          if wanted == None || nominal {
+            let decl = if variants.is_empty() { resolve.at(md.file, req.name.span) } else { variants[0].1.decl }
+            st = define(st, loc(st, n.span), decl)
+          }
+          if !variants.is_empty() && !tr.generics.is_empty() {
+            let candidate = variants[0].1
+            let (next, signature) = instantiate(st, candidate)
+            match signature {
+              Ty.TyFn(ps, result, row) if !ps.is_empty() => {
+                let next = unify_at(next, ps[0], t, n.span)?
+                return Ok(Some(apply(next, n, Ty.TyFn(ps[1..<ps.len()], result, row), args, true)?))
+              },
+              _ => (),
+            }
+          }
+        }
+        let (next, sig) = method_signature(st, home, tr, req, t, 1)?
+        return Ok(Some(apply(next, n, sig, args, true)?))
       }
-      let mut ps: Array[Ty] = []
-      for param in req.params[1..<req.params.len()] {
-        let a = resolve.lower(st.g, st.m, ["Self"], param.annotation.unwrap())?
-        ps = ps.push(types.substitute(a, ["Self"], [t]))
-      }
-      let result = match req.result {
-        Some(r) => match r.kind {
-          TypeKind.Projection(_, item) => projection(st, t, item.text)?,
-          _ => types.substitute(resolve.lower(st.g, st.m, ["Self"], r)?, ["Self"], [t]),
-        },
-        None => Ty.TyUnit,
-      }
-      return Ok(Some(apply(st, n, Ty.TyFn(ps, result, resolve.row_of(req.effect_row)), args, true)?))
     }
   }
   Ok(None)
@@ -1879,8 +2001,8 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   }
 
   let inherent = match t { Ty.TyNamed(q, _) => st.g.methods.get(q).unwrap_or(Map.new()).contains_key(n.text), _ => false }
-  if !inherent && !st.g.modules[st.m].program.traits.is_empty() {
-    match trait_method(st, n, t, args, None)? { Some(found) => return Ok(found), None => () }
+  if !inherent && st.g.has_traits && best_builtin(st, t, n.text) == None && guarded_method(st, t, n.text) == None && !(n.text == "slice" && t == Ty.TyString) {
+    match trait_method(st, n, t, args, None, hint)? { Some(found) => return Ok(found), None => () }
   }
   if !inherent && n.text == "to_string" && args.is_empty() && t != Ty.TyNever && !types.has_var(t) {
     return Ok((st, Ty.TyString))
@@ -2112,7 +2234,9 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     _ => false,
   }
   if !negatable && candidates(st, t).contains("Neg") {
-    return Ok((witness(st, t, e.span.end), t))
+    let result = projection(st, t, "Neg", "Output")?
+    let derived = !matches_generic(t) && result == Ty.TyOther(types.show(t) + ".Output")
+    return Ok((witness(st, t, e.span.end), if derived { t } else { result }))
   }
   if !negatable {
     return Err(invalid(st, e.span, op, t))
@@ -2452,6 +2576,27 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     let (st, b) = expr(with_hint(st, fixed), right)?
     (st, a, b)
   }
+  let interface = operator_name(op)
+  if st.g.has_impls && interface != "" {
+    let lhs = res(st, a)
+    for home in 0..<st.g.modules.len() {
+      for i in st.g.modules[home].program.impls {
+        if resolve.interface_name(i) != interface || resolve.canonical(st.g, home, resolve.head(i.target)) != trait_owner(lhs) { continue }
+        let names = resolve.generic_names(i.generics)
+        let values = types.parts(lhs)
+        if names.len() != values.len() { continue }
+        let args = resolve.arguments(i.interface.unwrap())
+        let rhs = if args.is_empty() { lhs } else { types.substitute(resolve.lower(st.g, home, names, args[0])?, names, values) }
+        if res(st, b) != rhs && !types.has_var(b) { continue }
+        let next = unify_at(st, rhs, b, st.arena[right].span)?
+        for (key, ty) in i.associated {
+          if key.text == "Output" {
+            return Ok((next, types.substitute(resolve.lower(st.g, home, names, ty)?, names, values)))
+          }
+        }
+      }
+    }
+  }
   let diverges = a == Ty.TyNever || b == Ty.TyNever
   let text = op == "+" && (a == Ty.TyString) != (b == Ty.TyString)
   let (st, t) = match join(st, a, b, st.arena[right].span) {
@@ -2467,7 +2612,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     _ => false,
   }
   if operator_name(op) != "" && candidates(st, t).contains(operator_name(op)) {
-    let result = match t { Ty.TyParam(_) => projection(st, t, "Output")?, _ => t }
+    let result = match t { Ty.TyParam(_) => projection(st, t, interface, "Output")?, _ => t }
     return Ok((witness(st, t, st.arena[right].span.end), result))
   }
   let result = match op {
@@ -2643,16 +2788,18 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
 
 fn conversion(st: St, target: Ty, source: Ty, fallible: Bool) -> Bool {
   let name = if fallible { "TryFrom" } else { "From" }
-  for i in st.g.modules[st.m].program.impls {
-    if resolve.interface_name(i) != name || resolve.head(i.target) != types.show(res(st, target)) { continue }
-    match i.interface {
-      Some(t) => match t.kind {
-        TypeKind.Named(_, args) if args.len() == 1 => if resolve.head(args[0]) == types.show(res(st, source)) {
-          return true
+  for home in 0..<st.g.modules.len() {
+    for i in st.g.modules[home].program.impls {
+      if resolve.interface_name(i) != name || resolve.canonical(st.g, home, resolve.head(i.target)) != types.show(res(st, target)) { continue }
+      match i.interface {
+        Some(t) => match t.kind {
+          TypeKind.Named(_, args) if args.len() == 1 => if resolve.canonical(st.g, home, resolve.head(args[0])) == types.show(res(st, source)) {
+            return true
+          },
+          _ => (),
         },
-        _ => (),
-      },
-      None => (),
+        None => (),
+      }
     }
   }
   false
@@ -2718,9 +2865,9 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
   let outer_item = st.item
   let outer = st
   let row = resolve.row_of(row)
-  let st = St { allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
+  let st = St { contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
   let (st, _) = expect(st, body, expected)?
-  let st = St { allowed: outer.allowed, asynchronous: outer.asynchronous, result: outer_result, loops: outer_loops, locals: st.locals[0..<base], closures: outer_closures, item: outer_item, ..st }
+  let st = St { contract: outer.contract, allowed: outer.allowed, asynchronous: outer.asynchronous, result: outer_result, loops: outer_loops, locals: st.locals[0..<base], closures: outer_closures, item: outer_item, ..st }
   Ok((st, Ty.TyFn(params, res(st, expected), Row { callback: asynchronous, ..row })))
 }
 
@@ -2778,6 +2925,9 @@ fn violates(program: ast.Program, r: ast.Struct, values: Map[String, comptime.Co
   for predicate in r.invariants {
     match comptime.known(program, predicate, values) {
       Some(comptime.Constant.Single(lexer.Literal.Bool(false))) => return true,
+      None => if comptime.disproved(program, predicate, values) {
+        return true
+      },
       _ => (),
     }
   }
@@ -2871,15 +3021,21 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
     if guarded(st, q) {
       let md = st.g.modules[st.g.records.get(q).unwrap().home]
       for r in md.program.structs {
-        if md.prefix + r.name.text != q { continue }
+        if md.prefix + r.name.text != q || !r.generics.is_empty() { continue }
         let mut values: Map[String, comptime.Constant] = Map.new()
         for i in 0..<keys.len() {
+          // Rust's literal pass accepts only literals and their unary negation.
+          match kind_of(st, c[i]) {
+            Some(ExprKind.Lit(_)) => (),
+            Some(ExprKind.Unary("-")) => match kind_of(st, st.arena[c[i]].children[0]) { Some(ExprKind.Lit(_)) => (), _ => continue },
+            _ => continue,
+          }
           match comptime.known(st.g.modules[st.m].program, c[i], Map.new()) {
             Some(v) => { values = values.insert(keys[i], v) }, None => (),
           }
         }
         if values.len() == r.fields.len() && violates(md.program, r, values) {
-          return Err(fail(st, e.span, "SHK-T012", "this literal violates the invariant of " + r.name.text))
+          return Err(fail(st, e.span, "SHK-T012", "this literal violates the invariant of " + q))
         }
       }
     }
@@ -3459,7 +3615,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
         _ => types.TUPLE,
       }
       for f in i.methods {
-        match function(st, g.methods.get(owner).unwrap().get(resolve.member_key(i, f.signature.name.text)).unwrap()) {
+        match function(st, g.methods.get(owner).unwrap().get(resolve.member_key(g, m, i, f.signature.name.text)).unwrap()) {
           Ok(next) => { st = next },
           Err(p) => {
             if !lenient {
@@ -3484,7 +3640,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
         }
       }
       if values.len() == r.fields.len() && violates(md.program, r, values) {
-        return Err(resolve.problem("SHK-T012", resolve.at(md.file, r.name.span), "default field values for " + r.name.text + " violate its invariant"))
+        return Err(resolve.problem("SHK-T012", resolve.at(md.file, r.name.span), "default field values for " + md.prefix + r.name.text + " violate its invariant"))
       }
     }
   }

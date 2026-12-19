@@ -1057,7 +1057,6 @@ const KNOWN_GAPS: &[&str] = &[
     "tests/conformance/tensor-scalar-grad.shiki",
     // Remaining combinations of traits, containers and tensor operations.
     "examples/type_system.shiki",
-    "tests/conformance/builtin-trait-impls.shiki",
     "tests/conformance/dyn-trait.shiki",
     "tests/conformance/language-fixes.shiki",
     // Units of measure.
@@ -1167,5 +1166,67 @@ fn trait_resolution() {
         "trait A { fn f(self: Self) -> Int }\ntrait B { fn f(self: Self) -> Int }\nstruct S { x: Int }\nimpl A for S { fn f(self: Self) -> Int { 1 } }\nimpl B for S { fn f(self: Self) -> Int { 2 } }\nfn g(s: S) -> Int { s.f() }",
         "trait A {}\nfn f[T: A](x: T) {}\nfn g() { f(1) }",
         "trait A { fn f(self: Self) -> Int }\nstruct S { x: Int }\nimpl A for S { fn f(self: Self) -> Int { self.x } }\nfn g(s: S) -> Int { s.f() }",
+    ]);
+}
+
+#[test]
+fn imported_traits_and_invariants() {
+    let geo = "module geo\npub struct Sq { pub x:Int }\npub fn sq()->Sq { Sq { x:1 } }\npub trait Area { fn area(self:Self)->Int }\nimpl Area for Sq { fn area(self:Self)->Int { self.x } }\npub trait Mk { fn make()->Self }\npub trait Surface: Area {}\npub struct Pos { pub x:Int, invariant x > 0 }";
+    let entries = [
+        "import geo\nfn f()->Int { geo.sq().area() }",
+        "import geo\nfn f[T: geo.Area](x:T)->Int { x.area() }",
+        "import geo.{Area}\nfn f[T: Area](x:T)->Int { x.area() }",
+        "import geo.{Sq}\ntrait Area { fn area(self:Self)->Int }\nimpl Area for Sq { fn area(self:Self)->Int { 1 } }\nfn f(x:Sq)->Int { x.area() }",
+        "import geo\ntrait Size { fn size(self:Self)->Int }\nimpl Size for geo.Sq { fn size(self:Self)->Int { 1 } }\nfn f(x:geo.Sq)->Int { x.size() }",
+        "import geo.{Area}\nfn h(x:dyn Area)->Int { x.area() }",
+        "import geo.{Area}\nstruct S { x:Int }\nimpl Area for S { fn area(self:Self)->Bool { true } }",
+        "import geo.{Mk}\nfn h(x:dyn Mk) {}",
+        "import geo\nfn f()->geo.Pos { geo.Pos { x:0 } }",
+        "import geo.{Sq}\ntrait Length { fn length(self:Self)->Int }\nimpl Length for Sq { fn length(self:Self)->Int { 1 } }\nfn f(x:Sq)->Int { x.length() }",
+        "import geo.{Area}\nstruct S { x:Int }\nimpl Area for S { fn area(self:Self, x:Bool)->Int { 1 } }",
+        "import geo.{Surface}\nstruct S { x:Int }\nimpl Surface for S {}",
+        "import geo.{Surface}\nfn f[T:Surface](x:T)->Int { x.area() }",
+    ];
+    let names = entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    let packages = names
+        .iter()
+        .map(|e| vec![("@".into(), e.clone()), ("geo".into(), geo.into())])
+        .collect::<Vec<_>>();
+    let failures = compare(&names, &packages);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn adversarial_traits_and_contracts() {
+    assert_same(&[
+        "trait Conv[T] { fn conv(self:Self)->T }\nimpl Conv[String] for Int { fn conv(self:Self)->String { \"a\" } }\nfn f()->String { 1.conv() }",
+        "trait Conv[T] { fn conv(self:Self)->T }\nfn f[X:Conv[Int]](x:X)->Int { x.conv() }",
+        "fn f[T:Ord](x:T) {}\nfn g[U](x:U) { f(x) }",
+        "fn f[T:Eq](x:T) {}\nfn g[U](x:U) { f(x) }",
+        "fn f[T:Eq](x:T) {}\nfn g() { f(fn()->Int { 1 }) }",
+        "fn f[T:Hash](x:T) {}\nfn g() { f(1.0) }",
+        "fn f[T:Ord](x:T) {}\nfn g() { f(1.0) }",
+        "fn f[T:Eq](x:T) {}\nfn g() { f((1,2))\n f(Some([1.0])) }",
+        "trait A[T] { fn f(self:Self,x:T) }\nstruct S {x:Int}\nimpl A[Int] for S { fn f(self:Self,x:Bool) {} }",
+        "trait A { fn f(self:Self)->Int }\nstruct B[T] {x:T}\nimpl[T] A for B[T] { fn f(self:Self)->Bool { true } }",
+        "trait A { type Item\n fn f(self:Self)->Self.Item }\nstruct S {x:Int}\nimpl A for S { type Item = Int\n fn f(self:Self)->Bool { true } }",
+        "trait A { fn f[T](self:Self,x:T) }\nstruct S {x:Int}\nimpl A for S { fn f(self:Self,x:Int) {} }",
+        "trait A { fn f(self:Self,local x:StrView) }\nstruct S {x:Int}\nimpl A for S { fn f(self:Self,x:StrView) {} }",
+        "struct V {x:Int}\nimpl Add for V { type Output = Int\n fn add(self:Self,rhs:Self)->Int { 1 } }\nfn f(x:V)->Int { x+x }",
+        "struct V {x:Int}\nimpl Add[Int] for V { type Output = V\n fn add(self:Self,rhs:Int)->V { self } }\nfn f(x:V)->V { x+1 }",
+        "struct V {x:Int}\nfn f(x:V)->V { x+x }",
+        "trait A {}\ntrait B:A {}\nfn f[T:B](x:T) {}\nfn g() { f(1) }",
+        "fn f() requires (fn() effects { Console } { println(1)\n true })() {}",
+        "fn lim()->Int { 2 }\nstruct R { x:Int, invariant x > lim() }\nfn f()->R { R { x:1 } }",
+        "fn lim()->Int { 2 }\nstruct R { x:Int = 1, invariant x > lim() }",
+        "struct R { s:String, invariant s.len() > 0 }\nfn f()->R { R { s:\"\" } }",
+        "struct R { xs:Array[Int], invariant xs.len() > 0 }\nfn f()->R { R { xs:[] } }",
+        "struct R { xs:Array[Int] = [1], invariant xs.len() > 1 }",
+        "fn f[T:Eq](x:T) {}\nfn g[U:Ord](x:U) { f(x) }",
+        "trait A { async fn f(self:Self) effects { Async } }\nstruct S {x:Int}\nimpl A for S { fn f(self:Self) {} }",
+        "trait A { fn f[T:Eq](self:Self,x:T) }\nstruct S {x:Int}\nimpl A for S { fn f[T](self:Self,x:T) {} }",
+        "struct V {x:Int}\nimpl Neg for V { type Output = Int\n fn neg(self:Self)->Int { 1 } }\nfn f(x:V)->Int { -x }",
+        "trait Conv[T] { fn conv(self:Self)->T }\nimpl Conv[String] for Int { fn conv(self:Self)->String { \"a\" } }\nimpl Conv[F64] for Int { fn conv(self:Self)->F64 { 1.0 } }\nfn f() { let x = 1.conv() }",
+        "trait Conv[T] { fn conv(self:Self)->T }\nimpl Conv[String] for Int { fn conv(self:Self)->String { \"a\" } }\nfn f()->Bool { 1.conv() }",
     ]);
 }
