@@ -7,7 +7,7 @@ import types
 import types.{Ty}
 import resolve
 
-pub struct Lift { pub id: Int, pub target: Int, pub captures: Array[(String, ir.Ty, ir.Span)] }
+pub struct Lift { pub id: Int, pub target: Int, pub captures: Array[(Int, ir.Ty, ir.Span)] }
 pub struct Job { pub declaration: Option[(Int, Int)], pub lifted: Option[Lift], pub source: Int, pub args: Array[Ty] }
 
 pub fn close(p: hir.Package, t: Ty, at: ir.Span) -> Result[ir.Ty, resolve.Problem] {

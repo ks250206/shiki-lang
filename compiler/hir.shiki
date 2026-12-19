@@ -14,24 +14,24 @@ pub struct Package {
   pub g: resolve.Globals,
   pub order: Array[Int],
   pub roots: Int,
-  pub by_decl: Map[String, Int],
+  pub by_decl: Map[Int, Int],
   pub by_name: Map[String, Int],
   pub method_module: Int,
   pub methods: Array[Method],
   pub traits: Array[ir.Named],
   pub slots: Array[Array[ast.Prototype]],
-  pub spans: Map[String, ir.Span],
+  pub spans: Map[Int, ir.Span],
   pub table: shapes.Table,
   pub functions: Array[resolve.FnSig],
   pub modules: Array[ir.Named],
   pub ids: Map[Int, Int],
   pub arenas: Map[Int, Array[ast.Expr]],
-  pub types: Map[String, types.Ty],
-  pub defs: Map[String, String],
+  pub types: Map[Int, types.Ty],
+  pub defs: Map[Int, Int],
 }
 
 pub fn span(file: Int, s: ast.Span) -> ir.Span { ir.Span { file, start: s.start, end: s.end } }
-pub fn key(s: ir.Span) -> String { format("{}:{}:{}", s.file, s.start, s.end) }
+pub fn key(s: ir.Span) -> Int { resolve.span_key(s.file, s.start, s.end) }
 pub fn reject(s: ir.Span, feature: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: s.file, start: s.start, end: s.end }, "unsupported Core " + feature)
 }
@@ -120,19 +120,19 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
       if name == modules[i].name { ids = ids.insert(m.file, i) }
     }
   }
-  let mut ts: Map[String, types.Ty] = Map.new()
-  for (l, t) in c.types { ts = ts.insert(resolve.key(l), t) }
-  let mut ds: Map[String, String] = Map.new()
-  let mut spans: Map[String, ir.Span] = Map.new()
+  let mut ts: Map[Int, types.Ty] = Map.new()
+  for (l, t) in c.types { ts = ts.insert(resolve.packed(l), t) }
+  let mut ds: Map[Int, Int] = Map.new()
+  let mut spans: Map[Int, ir.Span] = Map.new()
   for (l, d) in c.defs {
-    ds = ds.insert(resolve.key(l), resolve.key(d))
-    spans = spans.insert(resolve.key(d), ir.Span { file: d.file, start: d.start, end: d.end })
+    ds = ds.insert(resolve.packed(l), resolve.packed(d))
+    spans = spans.insert(resolve.packed(d), ir.Span { file: d.file, start: d.start, end: d.end })
   }
-  let mut by_decl: Map[String, Int] = Map.new()
+  let mut by_decl: Map[Int, Int] = Map.new()
   let mut by_name: Map[String, Int] = Map.new()
   for i in 0..<functions.len() {
     let f = functions[i]
-    let id = resolve.key(f.decl)
+    let id = resolve.packed(f.decl)
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
@@ -154,7 +154,7 @@ pub fn erased(p: Package, file: Int, id: Int) -> Bool {
   }
   if let Some(n) = name {
     let target = p.defs.get(key(span(file, n.span)))
-    for f in p.functions { if target == Some(resolve.key(f.decl)) && is_ghost(f.function) {
+    for f in p.functions { if target == Some(resolve.packed(f.decl)) && is_ghost(f.function) {
       return true
     }
     }

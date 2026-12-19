@@ -51,8 +51,8 @@ pub struct St {
   // The item type of the generator being checked, which `yield` takes.
   pub item: Option[Ty],
   // Every function's resolved references and types, by span key.
-  pub defs: Map[String, (Loc, Loc)],
-  pub types: Map[String, (Loc, Ty)],
+  pub defs: Map[Int, (Loc, Loc)],
+  pub types: Map[Int, (Loc, Ty)],
 }
 
 type Out = Result[(St, Ty), Problem]
@@ -61,7 +61,7 @@ fn loc(st: St, s: Span) -> Loc { Loc { file: st.file, start: s.start, end: s.end
 
 fn fail(st: St, s: Span, code: String, message: String) -> Problem { resolve.problem(code, loc(st, s), message) }
 
-fn define(st: St, site: Loc, target: Loc) -> St { St { defs: st.defs.insert(resolve.key(site), (site, target)), ..st } }
+fn define(st: St, site: Loc, target: Loc) -> St { St { defs: st.defs.insert(resolve.packed(site), (site, target)), ..st } }
 
 fn note(st: St, s: Loc, t: Ty) -> St { St { pending: st.pending.push((s, t)), ..st } }
 
@@ -3425,7 +3425,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
             Some(ExprKind.Var(n)) => {
               let at = loc(st, Span { start: st.arena[left].span.start, end: st.arena[left].span.start })
               let st = note(st, at, element)
-              match st.defs.get(resolve.key(loc(st, n.span))) { Some((_, decl)) => define(st, at, decl), None => st }
+              match st.defs.get(resolve.packed(loc(st, n.span))) { Some((_, decl)) => define(st, at, decl), None => st }
             },
             _ => st,
           }
@@ -4618,7 +4618,7 @@ fn finish(st: St) -> Result[St, Problem] {
     if let Err(p) = validate_type(st, l, t) {
       if first.is_none() || l.start < first.unwrap().at.start { first = Some(p) }
     }
-    types_out = types_out.insert(resolve.key(l), (l, t))
+    types_out = types_out.insert(resolve.packed(l), (l, t))
   }
   if let Some(p) = first {
     return Err(p)
@@ -4651,7 +4651,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let f = sig.function
   let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
-  let st = St { types: st.types.insert(resolve.key(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
+  let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
   let mut st = st
   let params = f.signature.params
@@ -4720,7 +4720,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
     for op in md.program.operations {
       let site = loc(st, op.name.span)
       st = define(st, site, site)
-      st.types = st.types.insert(resolve.key(site), (site, op_type(st, op)?))
+      st.types = st.types.insert(resolve.packed(site), (site, op_type(st, op)?))
     }
     for tr in md.program.traits {
       for d in tr.defaults {

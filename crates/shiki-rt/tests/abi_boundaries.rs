@@ -98,3 +98,24 @@ fn formatting_tree_keys_can_exceed_collection_depth() {
     std::fs::remove_file(exe).unwrap();
     assert!(result.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn string_growth_and_segmented_frames() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("hotpaths");
+    let built = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/hotpaths.c",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    assert!(Command::new(exe).status().unwrap().success());
+}

@@ -684,7 +684,11 @@ impl<M: Module> Slots<'_, '_, M> {
                     .unwrap() as i64;
                 19
             }
-            Op::Concat(..) => 20,
+            Op::Concat(left, _) => {
+                // A duplicate operand moves on its last occurrence.
+                imm = i64::from(step.args.contains(&Action::Move(*left)));
+                20
+            }
             Op::Own(..) => 21,
             Op::CheckedAdd(..) => 22,
             Op::CheckedSub(..) => 23,

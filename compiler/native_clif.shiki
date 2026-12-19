@@ -33,36 +33,91 @@ fn definitions(b: ir.Block) -> Array[ir.Definition] {
   b.params.concat(b.instructions.iter().map(fn(i: ir.Instruction) { i.result }).collect())
 }
 
-fn live_in(f: ir.Function, heap: Set[Int]) -> Array[Set[Int]] {
-  let mut live: Array[Set[Int]] = []
-  let mut defs: Array[Set[Int]] = []
-  for b in f.blocks {
-    let mut defined: Set[Int] = Set.new()
-    for d in definitions(b) { defined = defined.insert(d.id) }
+// ADR 0316. Values are numbered within a function. Only heap values
+// participate, and word/bit order gives the ABI's ascending input order.
+fn live_in(blocks: Array[ir.Block], heap: Set[Int]) -> Array[Array[Int]] {
+  // Dense positions also bound storage for sparse, unsigned Core ids.
+  let values = ir.ascending(heap)
+  let mut positions: Map[Int, Int] = Map.new()
+  let mut empty: Array[Int] = []
+  for (i, v) in values.iter().enumerate() {
+    positions = positions.insert(v, i)
+    if i % 64 == 0 { empty = empty.push(0) }
+  }
+  let mut live: Array[Array[Int]] = []
+  let mut defs: Array[Array[Int]] = []
+  let mut successors: Array[Array[Int]] = []
+  for b in blocks {
+    successors = successors.push(verify.successors(b))
+    let mut defined = empty
+    for d in definitions(b) {
+      if let Some(pos) = positions.get(d.id) {
+        let k = pos / 64
+        defined[k] = defined[k] | (1 << (pos % 64))
+      }
+    }
     defs = defs.push(defined)
     let exit = b.terminator.unwrap().kind
     let mut uses = match exit { ir.Exit.Switch(v, _, _) => [v], _ => [], }
     for edge in edges(exit) { uses = uses.concat(edge.args) }
     for inst in b.instructions { uses = uses.concat(arguments(inst.op)) }
-    let mut needed: Set[Int] = Set.new()
-    for v in uses { if heap.contains(v) && !defined.contains(v) { needed = needed.insert(v) } }
+    let mut needed = empty
+    for v in uses {
+      if let Some(pos) = positions.get(v) {
+        let k = pos / 64
+        needed[k] = needed[k] | ((1 << (pos % 64)) & ~defined[k])
+      }
+    }
     live = live.push(needed)
   }
   let mut changed = true
   while changed {
     changed = false
-    for (i, b) in f.blocks.iter().enumerate() {
-      for next in verify.successors(b) {
-        for v in live[next] {
-          if !defs[i].contains(v) && !live[i].contains(v) {
-            live[i] = live[i].insert(v)
-            changed = true
+    let mut i = blocks.len()
+    while i > 0 {
+      i -= 1
+      let mut row = live[i]
+      let mut dirty = false
+      for next in successors[i] {
+        for k in 0..<empty.len() {
+          let word = row[k] | (live[next][k] & ~defs[i][k])
+          if word != row[k] {
+            row[k] = word
+            dirty = true
           }
         }
       }
+      if dirty {
+        live[i] = row
+        changed = true
+      }
     }
   }
-  live
+  let mut inputs: Array[Array[Int]] = []
+  for row in live {
+    let mut ids: Array[Int] = []
+    for (k, word) in row.iter().enumerate() {
+      if word == 0 { continue }
+      for bit in 0..<64 {
+        if (word & (1 << bit)) != 0 { ids = ids.push(values[k * 64 + bit]) }
+      }
+    }
+    inputs = inputs.push(ids)
+  }
+  inputs
+}
+
+@test
+fn liveness_crosses_words_and_back_edges() {
+  let span = ir.synthetic()
+  let mut heap: Set[Int] = Set.new()
+  for v in 0..<65 { heap = heap.insert(v) }
+  heap = heap.insert(-1)
+  let jump = ir.Exit.Jump(ir.Edge { target: 1, args: [] })
+  let entry = ir.Block { span, params: [ir.Definition { id: 63, ty: ir.Ty.String, span }], instructions: [], terminator: Some(ir.Terminator { span, kind: jump }), unwind: None }
+  let back = ir.Exit.Jump(ir.Edge { target: 0, args: [-1, 64, 63] })
+  let body = ir.Block { params: [], terminator: Some(ir.Terminator { span, kind: back }), ..entry }
+  assert live_in([entry, body], heap) == [[64, -1], [63, 64, -1]]
 }
 
 fn borrow(p: ir.Program, op: ir.Op, j: Int) -> Bool {
@@ -81,10 +136,10 @@ fn cleanup(owned: Array[Int]) -> String {
   out
 }
 
-fn inputs(b: ir.Block, heap: Set[Int], live: Set[Int]) -> Array[Int] {
+fn inputs(b: ir.Block, heap: Set[Int], live: Array[Int]) -> Array[Int] {
   let mut ids: Array[Int] = []
   for d in b.params { if heap.contains(d.id) { ids = ids.push(d.id) } }
-  ids.concat(ir.ascending(live))
+  ids.concat(live)
 }
 
 fn transfer(owners: Array[Int], args: Array[Int], borrows: Array[Bool], later: Set[Int]) -> (Array[Int], String) {
@@ -208,7 +263,7 @@ fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> 
   }
 }
 
-fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[Set[Int]], kinds: Map[Int, String]) -> String {
+fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[Array[Int]], kinds: Map[Int, String]) -> String {
   let b = f.blocks[index]
   let mut owned = inputs(b, heap, live[index])
   if index == 0 {
@@ -271,7 +326,7 @@ fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[
         staged = staged.insert(v)
       }
     }
-    if e.target >= 0 { vs = vs.concat(ir.ascending(live[e.target])) }
+    if e.target >= 0 { vs = vs.concat(live[e.target]) }
     let (rest, actions) = transfer(owned, vs, vs.iter().map(fn(_: Int) { false }).collect(), staged)
     out += "; edge " + e.target.to_string() + actions + " cleanup" + cleanup(rest) + "\n"
   }
@@ -347,7 +402,7 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, String] {
         _ => (),
       }
     }
-    let live = live_in(f, heap)
+    let live = live_in(f.blocks, heap)
     for index in 0..<f.blocks.len() { out += block(p, f, index, heap, live, kinds) }
   }
   if !main_found {

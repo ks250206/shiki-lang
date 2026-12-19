@@ -71,7 +71,7 @@ fn unwind(f: Frame, error: String) -> String {
 struct Source {
   arena: Array[ast.Expr],
   file: Int,
-  types: Map[String, types.Ty],
+  types: Map[Int, types.Ty],
   functions: Map[String, resolve.FnSig],
 }
 
@@ -100,7 +100,7 @@ struct Machine {
 
 fn type_at(src: Source, id: Int) -> Option[types.Ty] {
   let s = src.arena[id].span
-  src.types.get(format("{}:{}:{}", src.file, s.start, s.end))
+  src.types.get(resolve.span_key(src.file, s.start, s.end))
 }
 
 fn kind(src: Source, id: Int) -> Option[ast.ExprKind] {
@@ -804,9 +804,9 @@ pub fn async_main(c: infer.Checked) -> Option[resolve.FnSig] {
 // nonzero exit code, or None outside the subset.
 pub fn machine(c: infer.Checked, main: resolve.FnSig) -> Option[(String, Array[String])] {
   let entry = c.g.modules[main.home]
-  let mut ts: Map[String, types.Ty] = Map.new()
+  let mut ts: Map[Int, types.Ty] = Map.new()
   for (l, t) in c.types {
-    ts = ts.insert(resolve.key(l), t)
+    ts = ts.insert(resolve.packed(l), t)
   }
   let src = Source { arena: entry.program.arena, file: entry.file, types: ts, functions: c.g.functions }
   let (m, _) = function(new_machine(), src, main.function, [])?

@@ -31,6 +31,36 @@ pub fn at(file: Int, s: Span) -> Loc { Loc { file, start: s.start, end: s.end } 
 
 pub fn key(l: Loc) -> String { format("{}:{}:{}", l.file, l.start, l.end) }
 
+// ADR 0316. Keep the diagnostic spelling above separate from table keys.
+// 14 file bits, one generated flag and 48 payload bits. Source offsets
+// are checked at load. Generated nodes use high virtual positions and
+// short ranges. Postcondition results have a sentinel start of -1.
+pub fn span_key(file: Int, start: Int, end: Int) -> Int {
+  assert file >= 0 && file < 16384
+  let base = file << 49
+  if start >= 0 && start < 16777216 && end >= 0 && end < 16777216 {
+    return base | (start << 24) | end
+  }
+  let generated = base | (1 << 48)
+  if start == -1 {
+    assert end >= 0 && end < 4294967296
+    return generated | end
+  }
+  assert start >= 2147483648 && start < 4294967296 && end >= start && end - start < 65536
+  generated | (start << 16) | (end - start)
+}
+
+@test
+fn packed_spans_keep_generated_positions_distinct() {
+  assert span_key(0, 16777215, 16777215) < span_key(0, -1, 0)
+  assert span_key(0, -1, 4294967295) < span_key(0, 2147483648, 2147483648)
+  assert span_key(0, 2147483648, 2147483649) < span_key(0, 3221225472, 3221225472)
+  assert span_key(0, 3221225472, 3221225472) < span_key(1, 0, 0)
+  assert span_key(16383, 4294967295, 4294967295) > 0
+}
+
+pub fn packed(l: Loc) -> Int { span_key(l.file, l.start, l.end) }
+
 pub fn problem(code: String, at: Loc, message: String) -> Problem { Problem { code, at, message } }
 
 pub struct Module {
@@ -142,6 +172,9 @@ fn declared(p: Program) -> (Map[String, Visibility], Map[String, Visibility]) {
 }
 
 fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
+  if file >= 16384 || source.byte_len() >= 16777216 {
+    return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
+  }
   let parsed = match parser.parse_syntax(source) {
     Ok(p) => p,
     Err(d) => return Err(located(file, d)),
