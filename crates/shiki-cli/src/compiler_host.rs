@@ -605,6 +605,14 @@ fn fold_float_text(program: &mut crate::ir::Program<crate::ir::core::Function>) 
                 Op::Literal(literal) => {
                     constants.insert(inst.result.id, *literal);
                 }
+                Op::Intrinsic(Intrinsic::F64Neg, args) => {
+                    if let Some(&Literal::F64(bits)) = constants.get(&args[0]) {
+                        constants.insert(
+                            inst.result.id,
+                            Literal::F64((-f64::from_bits(bits)).to_bits()),
+                        );
+                    }
+                }
                 Op::Intrinsic(op, args)
                     if matches!(op, Intrinsic::F64Fixed | Intrinsic::ValueText) =>
                 {

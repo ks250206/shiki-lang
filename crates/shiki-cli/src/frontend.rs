@@ -169,7 +169,6 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         match flag.as_str() {
             "--target" => target = Some(value),
             "--format" => json = value == "json",
-            "--timeout-ms" if cmd == "test" => return None,
             "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms" | "--cc"
             | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix" | "--iterations"
             | "--warmup" | "--baseline" => (),
@@ -238,8 +237,6 @@ mod tests {
             "check --watch f.shiki",
             "run --watch f.shiki",
             "test --watch f.shiki",
-            "test --timeout-ms 10 file.shiki",
-            "test --timeout-ms=20 file.shiki",
             "run --bogus",
             "run --policy",
             "prove --trust",

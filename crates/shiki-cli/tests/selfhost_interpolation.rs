@@ -57,20 +57,89 @@ fn interpolation() {
             .unwrap()
     };
     let src = dir.path().join("main.shiki");
-    fs::write(&src, PROGRAM).unwrap();
-    success(cli(&["check", "main.shiki"]));
-    success(cli(&["fmt", "main.shiki"]));
+    let check_all = |source: &str, expected: &str| {
+        fs::write(&src, source).unwrap();
+        success(cli(&["check", "main.shiki"]));
+        success(cli(&["fmt", "main.shiki"]));
+        success(cli(&["fmt", "--check", "main.shiki"]));
+        assert_eq!(success(cli(&["run", "main.shiki"])), expected);
+        for target in ["native", "jit", "js", "wasm-gc"] {
+            eprintln!("checking {target}");
+            assert_eq!(
+                success(cli(&["run", "main.shiki", "--target", target])),
+                expected,
+                "{target}"
+            );
+        }
+    };
+    check_all(PROGRAM, EXPECTED);
     assert!(fs::read_to_string(&src).unwrap().contains("{a + b * 2}"));
-    success(cli(&["fmt", "--check", "main.shiki"]));
-    assert_eq!(success(cli(&["run", "main.shiki"])), EXPECTED);
-    for target in ["native", "jit", "js", "wasm-gc"] {
-        eprintln!("checking {target}");
-        assert_eq!(
-            success(cli(&["run", "main.shiki", "--target", target])),
-            EXPECTED,
-            "{target}"
-        );
-    }
+
+    // Exercise global and local shadowing independently, including real calls
+    // to the user's function. Each program runs through both host and Core.
+    check_all(
+        r#"fn format(s: String) -> Int { 99 }
+fn main() effects { Console } {
+  println(format("user"))
+  println(f"plain")
+  println(f"x={7} [{7:04}]")
+}"#,
+        "99\nplain\nx=7 [0007]\n",
+    );
+    check_all(
+        r#"fn unused() -> Int effects { Console } {
+  println("fallback evaluated")
+  0
+}
+fn main() effects { Console } {
+  let format = 42
+  let a = f"x={format}"
+  println(a)
+  let x = 7
+  let opt: Option[String] = None
+  println(opt ?? f"fallback={x}")
+  println(opt ?? f"plain")
+  println(Some(f"a={x}") ?? f"unused={unused()}")
+  println(f"lbl={'a: loop { break 'a 42 }}")
+  println(f"lbl={'a: loop { break 'a 42 }:04}")
+  println(f"[{7:>04}][{7:<04}][{7:04}][{7:>4}][{7:<4}]")
+  println(f"[{3.5:>04}][{3.5:<04}][{3.5:04}][{3.5:>4}][{3.5:<4}][{-3.5:06}]")
+  let s = "hi"
+  println(f"[{s:>04}][{s:<04}][{s:>4}][{s:<4}]")
+}"#,
+        "x=42\nfallback=7\nplain\na=7\nlbl=42\nlbl=0042\n[   7][7   ][0007][   7][7   ]\n[ 3.5][3.5 ][03.5][ 3.5][3.5 ][-003.5]\n[  hi][hi  ][  hi][hi  ]\n",
+    );
+    let formatted = fs::read_to_string(&src).unwrap();
+    assert!(formatted.contains(r#"opt ?? f"fallback={x}""#));
+    assert!(formatted.contains(r#"opt ?? f"plain""#));
+
+    fs::write(
+        dir.path().join("helper.shiki"),
+        r#"pub fn line(x: Int) -> String { f"value={x}" }"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"import std.math
+import helper
+fn main() effects { Console } {
+  let x = math.pi()
+  println(f"pi={x:.2f} {helper.line(7)}")
+}"#,
+    )
+    .unwrap();
+    success(cli(&["check", "main.shiki"]));
+    assert_eq!(success(cli(&["run", "main.shiki"])), "pi=3.14 value=7\n");
+    fs::write(
+        &src,
+        r#"@before_each
+fn setup() -> Int { 42 }
+@test
+fn answer(x: Int) { assert f"x={x}" == "x=42" }"#,
+    )
+    .unwrap();
+    success(cli(&["test", "main.shiki"]));
+    success(cli(&["test", "main.shiki", "--timeout-ms=5000"]));
     fs::write(&src, r#"@test fn example() { assert f"{7:04}" == "0007" }"#).unwrap();
     success(cli(&["test", "main.shiki"]));
     fs::write(&src, r#"@bench fn speed() { let x = f"value={42}" }"#).unwrap();
@@ -84,6 +153,12 @@ fn interpolation() {
     ]));
     assert!(report.contains("speed"));
     for (field, code) in [
+        (r#"foo f"a={1}""#, "SHK-P001"),
+        (r#"(g) f"a={1}""#, "SHK-P001"),
+        (r#"obj.method f"a={1}""#, "SHK-P001"),
+        (r#"Type.assoc f"a={1}""#, "SHK-P001"),
+        (r#"Variant f"a={1}""#, "SHK-P001"),
+        (r#"f"{"hi":04}""#, "SHK-T001"),
         (r#"f"{}""#, "SHK-P001"),
         (r#"f"{1""#, "SHK-P001"),
         (r#"f"}""#, "SHK-P001"),
@@ -101,6 +176,15 @@ fn interpolation() {
         assert!(!out.status.success(), "{field}");
         let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(error["code"], code, "{field}: {error}");
+        if field == r#"f"{"hi":04}""# {
+            for target in ["native", "jit", "js", "wasm-gc"] {
+                let out = cli(&["run", "main.shiki", "--target", target]);
+                assert!(
+                    !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(code),
+                    "{target}: {out:?}"
+                );
+            }
+        }
         if code == "SHK-N001" {
             let start = error["span"]["startByte"].as_u64().unwrap() as usize;
             let end = error["span"]["endByte"].as_u64().unwrap() as usize;

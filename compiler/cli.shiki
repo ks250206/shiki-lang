@@ -105,11 +105,12 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
   Ok(())
 }
 
-// Supply translations only after Stage 2 checking. The host uses these
+// Register all modules before any backend handoff. The host uses these
 // only when it must reparse a program, never to rewrite a file on disk.
 async fn prepare_host(pkg: Package) -> Result[Unit, String] effects { Async, FileSystem } {
   for (_, source) in pkg.sources {
-    let translated = lexer.host_source(source).map_err(fn(d) { ast.diagnostic(d) })?
+    // Leave malformed input to check_package for original byte spans and JSON.
+    let translated = match lexer.host_source(source) { Ok(s) => s, Err(_) => continue }
     if translated != source && (await Fs.read_text("\0version")).is_ok() { await Fs.write_text("\0interpolation:" + source, translated)? }
   }
   Ok(())
@@ -197,12 +198,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut has_policy = false
   let mut locked = false
   let mut argv: Array[String] = []
+  let mut extended = false
   let mut k = 1
   while k < raw.len() {
     let flag = raw[k]
     k += 1
     if action == "test" && (flag == "--timeout-ms" || flag.starts_with("--timeout-ms=")) {
-      return await extended_test()
+      extended = true
+      if flag == "--timeout-ms" { k += 1 }
+      continue
     }
     if flag == "--" && action == "run" {
       argv = raw.iter().skip(k).collect()
@@ -290,9 +294,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots)?
     }
+    await prepare_host(package)?
     if action == "test" {
       for (_, source) in package.sources {
-        if testing.needs_host(source) {
+        if extended || testing.needs_host(source) {
           return await extended_test()
         }
       }
@@ -306,7 +311,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(diagnostic(d, package.files, path, json))
       },
     }
-    await prepare_host(package)?
     let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
@@ -407,6 +411,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots)?
   } else { await gather(entry, Map.new(), graph.roots)? }
   if !bootstrap {
+    await prepare_host(pkg)?
     match check.check_package(pkg.sources) {
       Ok(_) => {},
       Err(d) => {
@@ -417,7 +422,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
     }
   }
-  if !bootstrap { await prepare_host(pkg)? }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
   if action == "prove" {
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)

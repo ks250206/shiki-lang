@@ -578,16 +578,22 @@ fn body(cx: Context, initial: State, at: ir.Span, c: Array[Int]) -> Out {
   Ok((State { locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..s }, tail))
 }
 
-fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic: String) -> Out {
+fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic: String, result: Ty) -> Out {
   let ids = cfg.carried(s)
   let yes = s.blocks.len()
   let right = site(cx, rhs)
   let s = cfg.block(s, right, [])
   let dest = yes + 1
-  let s = cfg.join(s, at, Some(Ty.Bool), ids)
-  let decided = cfg.edge(s, dest, [cond], ids)
+  let s = cfg.join(s, at, Some(result), ids)
   let run = cfg.plain(yes)
-  let exit = if logic == "&&" { Exit.Branch(cond, run, decided) } else { Exit.Branch(cond, decided, run) }
+  let exit = if logic == "??" {
+    // Switch supplies the Some payload as the first join parameter.
+    let some = cfg.edge(s, dest, [], ids)
+    Exit.Switch(cond, [ir.SwitchCase { variant: 0, edge: run }, ir.SwitchCase { variant: 1, edge: some }], None)
+  } else {
+    let decided = cfg.edge(s, dest, [cond], ids)
+    if logic == "&&" { Exit.Branch(cond, run, decided) } else { Exit.Branch(cond, decided, run) }
+  }
   let s = cfg.finish(s, at, exit)
   let (mut_state, v) = expr(cx, State { current: yes, ..s }, rhs)?
   let next = if mut_state.current < 0 { mut_state } else { cfg.finish(mut_state, right, Exit.Jump(cfg.edge(mut_state, dest, [v], ids))) }
@@ -600,8 +606,15 @@ fn branch(cx: Context, s: State, id: Int, c: Array[Int], logic: String) -> Out {
   if s.current < 0 {
     return Ok((s, -1))
   }
+  if logic == "??" {
+    let result = inferred(cx, id)?
+    if inferred(cx, c[0])? != types.Ty.TyOption(result) {
+      return Err(hir.reject(at, "option-preserving ??"))
+    }
+    return short_circuit(cx, s, at, cond, c[1], logic, mono.close(cx.p, result, at)?)
+  }
   if logic != "" {
-    return short_circuit(cx, s, at, cond, c[1], logic)
+    return short_circuit(cx, s, at, cond, c[1], logic, Ty.Bool)
   }
   let ids = cfg.carried(s)
   let yes = s.blocks.len()
@@ -1533,7 +1546,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
       let (next, literal) = cfg.emit(s, pat, Ty.String, Op.Text(text))
       let (next, eq) = emit(cx, next, pat, Ty.Bool, Op.Intrinsic("value.eq", [col.id, literal]))?
       let (next, cond) = match a.guard {
-        Some(g) => short_circuit(cx, next, at, eq, g, "&&")?,
+        Some(g) => short_circuit(cx, next, at, eq, g, "&&", Ty.Bool)?,
         None => (next, eq),
       }
       if !more {
@@ -1902,7 +1915,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
-    ExprKind.Binary(op) if op == "&&" || op == "||" => return branch(cx, initial, id, c, op),
+    ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => return branch(cx, initial, id, c, op),
     ExprKind.For(spec) if c.len() == 3 => return iterate(cx, initial, at, c, spec.label),
     ExprKind.Loop(spec) if c.len() == 2 => return forever(cx, initial, id, c[1], spec.label),
     ExprKind.While(spec) if c.len() == 2 => return repeat(cx, initial, at, c, spec.label),

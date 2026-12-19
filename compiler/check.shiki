@@ -114,6 +114,19 @@ fn extracts_checked_obligations() {
 fn interpolation_types() {
   let valid = r#"fn f(x: Int) -> String { f"{{x}}={x:04} {f"{x + 1}"}" }"#
   assert check_package([("@", valid)]).is_ok()
+  for src in [
+    "fn format(s: String) -> Int { 99 }\n" + r#"fn f() -> String { f"plain" }"#,
+    r#"fn f(format: Int) -> String { f"{format:04}" }"#,
+    r#"fn f(a: Option[String]) -> String { a ?? f"{-3.5:06}" }"#,
+    r#"fn f() -> String { f"{'a: loop { break 'a 42 }:04}" }"#,
+    r#"fn f() -> String { f"{"hi":>04} {"hi":<04}" }"#,
+  ] {
+    assert check_package([("@", src)]).is_ok()
+  }
+  for prefix in ["foo", "(g)", "obj.method", "Type.assoc", "Variant"] {
+    let src = "fn f() { let y = " + prefix + r#" f"a={1}" }"#
+    assert describe(check_package([("@", src)]))[0].starts_with("! SHK-P001")
+  }
   for (field, code) in [(r#"f"{}""#, "SHK-P001"), (r#"f"{1""#, "SHK-P001"), (r#"f"}""#, "SHK-P001"), (r#"f"{1:q}""#, "SHK-P001"), (r#"f"{NoShow {}}""#, "SHK-T007"), (r#"f"{"str":.2f}""#, "SHK-T001"), (r#"f"{missing}""#, "SHK-N001")] {
     let src = "struct NoShow {}\nfn f() -> String { " + field + " }"
     assert describe(check_package([("@", src)]))[0].starts_with("! " + code)

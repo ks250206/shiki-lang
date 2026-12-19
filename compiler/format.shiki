@@ -100,7 +100,7 @@ fn binary(ts: Array[Token], ws: Array[String], i: Int, end: Int) -> Bool {
       "else" | "as" | "is" | "in" | "where" | "requires" | "ensures" | "invariant" | "decreases" => false,
       _ => true,
     },
-    Kind.Int | Kind.Float | Kind.String | Kind.Char => true,
+    Kind.Int | Kind.Float | Kind.String | Kind.Char | Kind.FStart | Kind.FPlain => true,
     Kind.Symbol => match ws[j] {
       "!" | "~" => true,
       "(" | "[" => spaced || ts[j].start > ts[i + 1].end,
@@ -332,4 +332,8 @@ fn interpolation_spacing() {
   let formatted = format_source(src).unwrap()
   assert formatted.trim() == r#"fn f() { f"{{x}} {a + b * 2:04} {f"inner={x - 1}"}" }"#
   assert format_source(formatted).unwrap() == formatted
+  for rhs in [r#"f"fallback={x}""#, r#"f"plain""#] {
+    let line = "fn f() { a ?? " + rhs + " }\n"
+    assert format_source(line).unwrap() == line
+  }
 }

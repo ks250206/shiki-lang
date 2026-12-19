@@ -399,6 +399,7 @@ pub fn lex(text: String) -> Lexed {
   let mut after_dot = false
   let mut fields: Array[(Int, Int)] = []
   let mut nesting = 0
+  let mut after_label = false
   while pos < n {
     let start = pos
     let c = cs[start]
@@ -445,7 +446,7 @@ pub fn lex(text: String) -> Lexed {
         }
       }
       kind = Kind.Trivia
-    } else if c == 'f' && is(cs, pos, '"') || !fields.is_empty() && fields.last().unwrap().1 == nesting && (c == '}' || c == ':' && !is(cs, pos, ':')) {
+    } else if c == 'f' && is(cs, pos, '"') || !fields.is_empty() && fields.last().unwrap().1 == nesting && (c == '}' || c == ':' && !after_label && !is(cs, pos, ':')) {
       match segment(source, start) {
         Err(d) => {
           diagnostics = diagnostics.push(d)
@@ -615,6 +616,7 @@ pub fn lex(text: String) -> Lexed {
       }
     }
     if kind != Kind.Trivia && kind != Kind.Newline {
+      after_label = kind == Kind.Label
       after_dot = pos == start + 1 && c == '.'
     }
     tokens = tokens.push(Token { kind, start: off[start], end: off[pos], first: start, last: pos })
@@ -790,9 +792,20 @@ pub fn template_part(spec: String, part: String, first: Bool) -> String {
   field + part.replace("{", "{{").replace("}", "}}")
 }
 
-// The interpreter and legacy backends consume ordinary format calls.
-// Backpatch each template as its fields close, keeping expression tokens
-// (including comments and nested interpolations) in their original order.
+// A bare format call can resolve to a user function or local. Render each
+// field through the receiver instead, evaluating it once in the caller.
+fn host_field(spec: String) -> String {
+  if spec == "" {
+    return ".to_string()"
+  }
+  if spec.starts_with("0") || spec.starts_with(".") || ["x", "X", "b", "o"].contains(spec) {
+    return ".format(\"" + spec + "\").unwrap()"
+  }
+  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
+  let pad = if spec.starts_with("<") { "pad_end" } else { "pad_start" }
+  ".to_string()." + pad + "(" + width.to_string() + ", ' ')"
+}
+
 pub fn host_source(source: String) -> Result[String, Diagnostic] {
   if !source.contains("f\"") {
     return Ok(source)
@@ -805,26 +818,21 @@ pub fn host_source(source: String) -> Result[String, Diagnostic] {
     return Ok(source)
   }
   let mut parts: Array[String] = []
-  let mut stack: Array[Int] = []
   for t in l.tokens {
-    let first = t.kind == Kind.FStart || t.kind == Kind.FPlain
-    if !first && t.kind != Kind.FMiddle && t.kind != Kind.FEnd {
+    if t.kind != Kind.FStart && t.kind != Kind.FPlain && t.kind != Kind.FMiddle && t.kind != Kind.FEnd {
       parts = parts.push(text(l.source, t))
       continue
     }
     let (spec, part) = interpolation_part(l.source, t)?
-    if first {
-      stack = stack.push(parts.len())
-      parts = parts.push("")
+    let literal = "\"" + escape(part).replace("\"", "\\\"") + "\""
+    if t.kind == Kind.FPlain {
+      parts = parts.push(literal)
+    } else if t.kind == Kind.FStart {
+      parts = parts.push("(" + literal + " + (")
+    } else {
+      let suffix = if t.kind == Kind.FEnd { ")" } else { " + (" }
+      parts = parts.push(")" + host_field(spec) + " + " + literal + suffix)
     }
-    let slot = stack.last().unwrap()
-    parts[slot] = parts[slot] + template_part(spec, part, first)
-    if t.kind == Kind.FPlain || t.kind == Kind.FEnd {
-      let template = parts[slot]
-      parts[slot] = "format(\"" + escape(template).replace("\"", "\\\"") + "\""
-      parts = parts.push(")")
-      stack = stack[0..<stack.len() - 1]
-    } else { parts = parts.push(", ") }
   }
   Ok(parts.join(""))
 }
@@ -1184,6 +1192,6 @@ pub fn fixed_bound(name: String, member: String) -> Option[Literal] {
 @test
 fn interpolation_host_translation() {
   let s = r#"f"{{x}}=\x41\u{7b} {f"{x:04}"}""#
-  assert host_source(s).unwrap() == r#"format("{{x}}=A{{ {}", format("{:04}", x))"#
+  assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).format("04").unwrap() + "")).to_string() + "")"#
   assert host_source(r#""f\"{x}""#).unwrap() == r#""f\"{x}""#
 }
