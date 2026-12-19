@@ -390,3 +390,11 @@ shiki doctor --format json
 `--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter・js・native ターゲットだけが受け付けます。`--policy` は interpreter と js ターゲットの `run`・`profile`、`run --target native`・`run --target wasm`、`check` が受け付けます。ネイティブではファイルの権限（`files`・`read_root`・`create_root`・`modify_root`・`file_limit`）、乱数の `random`、環境変数の `environment` だけを、WASM では `random` だけを読み、ほかのキーがあると `SHK-I005` で止まります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)、[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)、[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。`shiki check --policy FILE` は、データベース名と文の名前を文字列リテラルで書いた `Db.*` の呼び出しをポリシーの `databases` と照合し、合わなければ `SHK-I006` を報告します（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)）。
 
 `main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0114](https://github.com/ks250206/shiki-lang/blob/main/specification/0114-main-result-exit-status.md)）。
+
+## 使用中のコンパイラを確認する
+
+配布版の `shiki` は単一の実行ファイルに Stage 2 を組み込みます。`shiki doctor --format=json` または `shiki abi` の `primaryPipeline` で確認できます。通常の Cargo ビルドでは Stage 0 を使います。復旧時は `shiki --frontend stage0 check app.shiki` または `SHIKI_FRONTEND=stage0` を指定します。開発時は `SHIKI_STAGE2_BIN` で信頼できる外部 Stage 2 を選べます。
+
+Stage 2 がソースを検査した後、既定のインタープリター実行、パイプライン指定と記録、ポリシー、監視、厳密な証明、言語バインディング、拡張ランタイムは Rust の Host Bridge が担当します。この経路では Rust 側でも再検査することがあります。パッケージ編集、ノートブック、環境確認はホストが直接処理します。単体の Stage 2 は既定でネイティブ実行します。
+
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)

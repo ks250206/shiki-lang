@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "adr": "0310",
+  "files": {
+    "crates/shiki-interpreter/src/check/cell.rs": "da34c08b1a24f0066cf795e75bdde75857ab472c892598d505497d8515926bda",
+    "crates/shiki-interpreter/src/check/csv.rs": "31b16d8501d5d0ca65532dfaf742c13ba609f6d514ddea366119b7c8146dedf2",
+    "crates/shiki-interpreter/src/check/discard.rs": "6908a7959ff038767d7bcedc1ce0ce2bfc8ead5006960dfd2c352c57e9a12d2f",
+    "crates/shiki-interpreter/src/check/effects.rs": "45153af7ac704f78d70226cca567d307f29c2e1e45f1d6fd04108cc5de50ea1a",
+    "crates/shiki-interpreter/src/check/elementwise.rs": "c566048a844fa197647f3cad31aa4bea2b94321010f72cd8013349e0c3cbb460",
+    "crates/shiki-interpreter/src/check/ergonomics.rs": "6360bd49399bb8bca04ecff17ccec8e15bcfda1a2b0574943ca9af7481cdba3c",
+    "crates/shiki-interpreter/src/check/ghost.rs": "067e015214d33473d06c962edde148df9b187b3951dbba2ec539eb450374aaee",
+    "crates/shiki-interpreter/src/check/gradient.rs": "71b961550926b26960fe06304291120a6a3f92184939fdfa300f7c1ce24af314",
+    "crates/shiki-interpreter/src/check/local.rs": "15de4153ec3afe649cd10d4ddc77bc2ea946a00c619c1d39e42108d888876ffe",
+    "crates/shiki-interpreter/src/check/no_alloc.rs": "4c56fe26059cf6e4e5b54da66593d3416e0aa682ef94fd9f2a7070c3736e33f2",
+    "crates/shiki-interpreter/src/check/shared.rs": "491d9bb39b3220e9f3a013bfdd2589a0bb2b19e92ecdb56cd6519cd61594ca00",
+    "crates/shiki-interpreter/src/check/streams.rs": "01d0368532abc08f9e0381ebfa7a0e36e5c7d3db8adf72d40c436ab03d6c0f82",
+    "crates/shiki-interpreter/src/check/traits.rs": "7a217dad4fd0e0a18e18f82d128f812774a864364e632abfdb52da4d67dfbccb",
+    "crates/shiki-interpreter/src/check.rs": "9a5163a06460e3535162d3eeb6edda57441b2a4d4d6c85b05d28b0fc9c41e435",
+    "crates/shiki-syntax/src/comptime.rs": "4c622daa60bccc445348abc65ed547cf33c09badd62414a3f7f57f841b79f7b6",
+    "crates/shiki-syntax/src/format.rs": "86a59a32a6ab6c6d9601c01107fc5799de0b0fd8a608eba774d8055f8ad5f5a6",
+    "crates/shiki-syntax/src/lexer.rs": "f6049fc2d57df5ee4376696fcbfb3f8ab03ec3b95769e1ca03a4dc61780e597e",
+    "crates/shiki-syntax/src/link.rs": "58af090081d808d8c57c5e755afaeccae6b42cd9e4d130dac5bd7356c4b00bd4",
+    "crates/shiki-syntax/src/parser/derive.rs": "e82794394ffecd60b98658460d2cb431e5b159f15709da13d398d5361b705ee1",
+    "crates/shiki-syntax/src/parser/layout.rs": "8fddf7aca0a17f1aaa7f63f1c5ca51171d816a0b32f70d7b6043281dbe9ce4f2",
+    "crates/shiki-syntax/src/parser/units.rs": "e4b011b5721f35e39bf1a0499172fd7c958c01ffadcae49b8e312a0ff36b8df2",
+    "crates/shiki-syntax/src/parser.rs": "d29af70077aae5aebfcad260937e75f7a490e88bf9ed0a55d6c58b0c8f90dda0"
+  }
+}

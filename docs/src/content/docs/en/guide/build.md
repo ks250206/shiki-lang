@@ -132,3 +132,17 @@ shiki run examples/units.shiki --target wasm-gc
 ```
 
 Only what `main` reaches must be supported. When strings cross the host boundary, builds default to `wasm:js-string` builtins (with an automatic JS polyfill fallback on runtimes without `{ builtins: ["js-string"] }`), and `SHIKI_WASMGC_JS_STRING=off` emits a pure UTF-8 byte bridge with zero `wasm:js-string` imports. `shiki:host.math`, `shiki:json`, `shiki:regex`, and `shiki:crypto` are imported only when reached, and denying a required capability fails deterministically with `SHK-B002` before `main` runs. Note that `Regex` on `wasm-gc` delegates to host JS `RegExp` for fast-path patterns, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns. Unsupported features such as typed `@serde` codecs or OS I/O are rejected before execution with `SHK-B001`. There is no legacy route. Choose distinct output names when building both WASI and WasmGC because both default to `.wasm`.
+
+## Which compiler runs?
+
+The distributed `shiki` embeds Stage 2 in one executable. Check `primaryPipeline` with `shiki doctor --format=json` or `shiki abi`. A plain Cargo build starts with Stage 0. For recovery use `shiki --frontend stage0 check app.shiki` or set `SHIKI_FRONTEND=stage0`. Developers can select a trusted external Stage 2 with `SHIKI_STAGE2_BIN`.
+
+Stage 2 checks source before the Rust Host Bridge handles the default interpreter, explicit pipelines and tracing, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. Package editing, notebooks and environment commands run on the host. Standalone Stage 2 defaults to native execution.
+
+### Updating the frozen bootstrap seed
+
+1. Document a bootstrap blocker or an explicit seed promotion. Implement new language features in `compiler/*.shiki`.
+2. Review the minimal Rust fix, run `python3 scripts/check_stage0_freeze.py --refresh` and review the SHA-256 changes in `specification/stage0-seed.json`.
+3. Run `python3 -B scripts/test_stage0_freeze.py`, `python3 scripts/check_stage0_freeze.py` and `python3 scripts/selfhost_bootstrap.py --release`. Verify all stages, byte parity and candidate conformance. Commit the manifest with the reviewed code.
+
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)

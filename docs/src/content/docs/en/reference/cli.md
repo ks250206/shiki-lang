@@ -282,3 +282,11 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 - `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.
 - `SHIKI_CACHE_DIR=/abs/path`: cache directory for Git dependencies and downloaded archives.
 - `SHIKI_LEAN=<path>`: path to the `lean` executable for Lean-assisted proofs.
+
+## Which compiler runs?
+
+The distributed `shiki` embeds Stage 2 in one executable. Check `primaryPipeline` with `shiki doctor --format=json` or `shiki abi`. A plain Cargo build starts with Stage 0. For recovery use `shiki --frontend stage0 check app.shiki` or set `SHIKI_FRONTEND=stage0`. Developers can select a trusted external Stage 2 with `SHIKI_STAGE2_BIN`.
+
+Stage 2 checks source before the Rust Host Bridge handles the default interpreter, explicit pipelines and tracing, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. Package editing, notebooks and environment commands run on the host. Standalone Stage 2 defaults to native execution.
+
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)
