@@ -23,7 +23,7 @@ def capture(args):
     output = root / args.name
     if output.parent != root or output.name in ("artifacts", "manifest.json", ".."):
         raise ValueError("expected a plain executable filename")
-    # Exclude ambient Shiki optimization switches and driver overrides.
+    # Probe the toolchain separately. The build itself inherits all noise.
     keys = {
         "PATH",
         "TEMP",
@@ -45,12 +45,19 @@ def capture(args):
     }
     env = {k: v for k, v in os.environ.items() if k.upper() in keys}
     env.update(LC_ALL="C", TZ="UTC")
+    profile = []
+    if args.compiler_host:
+        host = args.compiler_host.resolve(strict=True)
+        profile = ["--profile", "compiler-bootstrap", "--compiler-host", host]
+        library = host.with_suffix("") if host.name.endswith(".dll.lib") else host
+        shutil.copyfile(library, root / library.name)
     start = time.monotonic()
     subprocess.run(
         [
             compiler,
             "build",
             args.entry.absolute(),
+            *profile,
             "--cc",
             driver,
             "--save-temps",
@@ -59,7 +66,6 @@ def capture(args):
             output,
         ],
         check=True,
-        env=env,
     )
     files = root / "artifacts"
     seconds = round(time.monotonic() - start, 4)
@@ -70,18 +76,41 @@ def capture(args):
         [driver, "-print-prog-name=" + tool], text=True, env=env
     ).strip()
     linker = Path(shutil.which(reported) or reported)
+    sdk = None
+    if sys.platform == "darwin":
+        def xcrun(*args):
+            return subprocess.check_output(["xcrun", *args], env=env, text=True).strip()
+
+        sdk = xcrun("--show-sdk-version")
+        if driver.parent == Path("/usr/bin"):
+            driver = Path(xcrun("--find", driver.name))
+        if linker == Path("/usr/bin/ld"):
+            linker = Path(xcrun("--find", "ld"))
+    request = json.loads((files / "core.json").read_bytes())
     manifest = {
         "output": output.name,
         "seconds": seconds,
-        "inputs": {
-            "compiler_sha256": digest(compiler.read_bytes()),
+        "producer": {"compiler_sha256": digest(compiler.read_bytes())},
+        "toolchain": {
+            "sdk_version": sdk,
+            "bridge_sha256": (
+                digest(host.read_bytes()) if args.compiler_host
+                else (files / "bridge.sha256").read_text()
+            ),
+            "optimization": request["optimization"],
+            "profile": request["profile"],
+            "host_abi": request["host_abi"],
+            "prelude_sha256": next(
+                (digest(text.encode()) for path, text in request["sources"] if path == "<prelude>"),
+                None,
+            ),
             "bridge": "shiki_emit_v1",
-            "abi": json.loads((files / "core.json").read_bytes())["abi"],
+            "abi": request["abi"],
             "runtime_sha256": digest((files / "runtime.c").read_bytes()),
             "target": (files / "target").read_text(),
             "driver_sha256": digest(driver.read_bytes()),
             "driver_version": version,
-            "linker_sha256": digest(linker.read_bytes()) if linker.is_file() else None,
+            "linker_sha256": digest(linker.read_bytes()),
             "cargo_lock_sha256": digest(
                 (Path(__file__).resolve().parents[1] / "Cargo.lock").read_bytes()
             ),
@@ -99,16 +128,19 @@ def context(data, offset):
     }
 
 
-def compare(roots):
+def compare(roots, ignore_producer=False):
     manifests = [json.loads((root / "manifest.json").read_text()) for root in roots]
     for meta in manifests:
         if Path(meta["output"]).name != meta["output"] or meta["output"] in ("", ".."):
             raise ValueError("invalid executable filename in manifest")
     report = {"ok": False, "artifacts": {}, "builds": manifests}
+    if manifests[0]["toolchain"] != manifests[1]["toolchain"]:
+        return dict(report, stage="toolchain")
     for stage, name in (
         ("ir", "core.txt"),
         ("ir", "core.json"),
         ("object", "program.o"),
+        ("runtime-object", "runtime.o"),
         ("link", "executable"),
     ):
         a, b = [
@@ -132,8 +164,8 @@ def compare(roots):
                 left=context(a, offset),
                 right=context(b, offset),
             )
-    if manifests[0]["inputs"] != manifests[1]["inputs"]:
-        return dict(report, stage="inputs")
+    if not ignore_producer and manifests[0]["producer"] != manifests[1]["producer"]:
+        return dict(report, stage="producer")
     return dict(report, ok=True)
 
 
@@ -142,14 +174,16 @@ def main():
     commands = parser.add_subparsers(required=True)
     build = commands.add_parser("capture")
     build.add_argument("compiler", type=Path)
+    build.add_argument("--compiler-host", type=Path)
     build.add_argument("entry", type=Path)
     build.add_argument("directory", type=Path)
     build.add_argument("--name", default="app.exe")
     build.add_argument("--cc", default="clang" if sys.platform == "win32" else "cc")
     diff = commands.add_parser("compare")
     diff.add_argument("roots", nargs=2, type=Path)
+    diff.add_argument("--ignore-producer", action="store_true")
     args = parser.parse_args()
-    result = compare(args.roots) if hasattr(args, "roots") else capture(args)
+    result = compare(args.roots, args.ignore_producer) if hasattr(args, "roots") else capture(args)
     print(json.dumps(result, indent=2))
     return int(result.get("ok") is False)
 

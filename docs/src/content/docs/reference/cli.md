@@ -192,7 +192,19 @@ python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.s
 python3 scripts/selfhost_determinism.py compare a b
 ```
 
-JSON にサイズと SHA-256、または最初に異なる段階と 0 起算のバイト位置を表示します。不一致の終了値は 1 です。コンパイラ自身はまだ Core への変換で停止します。[ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
+JSON にサイズと SHA-256、または最初に異なる段階と 0 起算のバイト位置を表示します。不一致の終了値は 1 です。
+
+信頼できるコンパイラのソースをビルドするときだけ、`build` に `--profile compiler-bootstrap` と `--compiler-host LIB` の両方を指定します。このプロファイルでは呼び出し直後に `await` するホスト操作を同期実行します。既定の user プロファイルはコンパイラライブラリをリンクしません。生成したコンパイラの隣に同じ共有ライブラリを置いてください。`capture` はこのコピーも行います。
+
+macOS では Stage 1 の生成後に次のように実行します。Linux ではライブラリ名を `libshiki_compiler.so` に変更してください。
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 compiler/main.shiki bootstrap-a --name stage2 --compiler-host target/debug/libshiki_compiler.dylib
+./bootstrap-a/stage2 build examples/modules/main.shiki -o ./example
+./example
+```
+
+比較ではツールチェーンを先に確認し、Core、プログラムのオブジェクト、ランタイムのオブジェクト、実行ファイルの順に検査します。生成に使ったコンパイラが異なる場合、`compare A B --ignore-producer` でその識別情報だけを比較から除外できます。[ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
 
 ## Cranelift JIT
 

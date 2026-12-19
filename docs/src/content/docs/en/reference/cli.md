@@ -139,7 +139,19 @@ python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.s
 python3 scripts/selfhost_determinism.py compare a b
 ```
 
-The JSON report gives byte counts and SHA-256 hashes or the earliest differing stage and zero-based byte offset. A mismatch exits with status 1. The compiler itself still fails Core lowering. [ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
+The JSON report gives byte counts and SHA-256 hashes or the earliest differing stage and zero-based byte offset. A mismatch exits with status 1.
+
+For trusted compiler sources, pass both `--profile compiler-bootstrap` and `--compiler-host LIB` to `build`. Only this profile accepts immediately awaited host calls. The default user profile does not link the compiler library. Keep the matching shared library beside the resulting compiler. The capture tool does this automatically.
+
+On macOS, after building Stage 1, run the following commands. On Linux use `libshiki_compiler.so` instead.
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 compiler/main.shiki bootstrap-a --name stage2 --compiler-host target/debug/libshiki_compiler.dylib
+./bootstrap-a/stage2 build examples/modules/main.shiki -o ./example
+./example
+```
+
+Comparison checks the toolchain first, then Core, program object, runtime object and executable. For different producers, `compare A B --ignore-producer` skips only the producer identity check. [ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
 
 ## Cranelift JIT
 
