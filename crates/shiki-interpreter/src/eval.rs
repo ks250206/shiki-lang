@@ -1694,6 +1694,10 @@ impl<'a> Vm<'a> {
     ) -> Fallible<Value> {
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
+        // A built-in written in Shiki takes no frame (ADR 0291).
+        if shiki_syntax::frameless(&f.name.text) {
+            self.depth = depth.saturating_sub(1);
+        }
         let measures = self.measures.len();
         self.call_stack.push((Some(f), call_span));
         let result = match self.try_invoke_compiled(f, &mut args) {
@@ -3938,6 +3942,8 @@ impl Session {
         let mut statements = vec![];
         let mut start = 0;
         let mut tail_span = None;
+        let mut defined: Vec<String> = vec![];
+        let mut implicit: Vec<String> = vec![];
         for (index, text) in self
             .inputs
             .iter()
@@ -3948,7 +3954,8 @@ impl Session {
             let id = index + 1;
             start = statements.len();
             tail_span = None;
-            if let Ok(items) = parse_submission(text, id, &program.operations) {
+            let names: Vec<&str> = defined.iter().map(String::as_str).collect();
+            if let Ok(items) = parse_submission_in(text, id, &program.operations, &names) {
                 if items.module.is_some() || !items.imports.is_empty() {
                     return Err(Diagnostic::new(
                         "SHK-I002",
@@ -3956,6 +3963,13 @@ impl Session {
                         "module loading is unavailable in the REPL",
                     ));
                 }
+                defined.extend(
+                    items
+                        .type_names()
+                        .chain(items.value_names())
+                        .map(|n| n.text.clone()),
+                );
+                implicit.extend(items.implicit);
                 program.functions.extend(items.functions);
                 program.operations.extend(items.operations);
                 program.proofs.extend(items.proofs);
@@ -3966,14 +3980,27 @@ impl Session {
                 program.traits.extend(items.traits);
                 continue;
             }
-            let mut wrapper = parse_submission(
+            let mut wrapper = parse_submission_in(
                 &format!("fn session() {{\n{text}\n}}"),
                 id,
                 &program.operations,
+                &names,
             )?;
+            implicit.extend(wrapper.implicit);
             let ExprKind::Block(body, tail) = wrapper.functions.remove(0).body.kind else {
                 unreachable!()
             };
+            // A binding of an earlier submission shadows an implicit module
+            // in later ones (ADR 0291).
+            for statement in &body {
+                match statement {
+                    Statement::Let { name, .. } => defined.push(name.text.clone()),
+                    Statement::Bind(pattern, ..) => {
+                        defined.extend(pattern.bindings().into_iter().map(|n| n.text.clone()))
+                    }
+                    _ => {}
+                }
+            }
             statements.extend(body);
             if let Some(expr) = tail {
                 tail_span = Some(expr.span);
@@ -3981,6 +4008,10 @@ impl Session {
             }
         }
         program.functions[0].body.kind = ExprKind::Block(statements, None);
+        // `WebFormat.encode` names a module written in Shiki (ADR 0291); its
+        // files follow the submissions' IDs.
+        let first_file = self.inputs.len() + 2;
+        let mut program = shiki_syntax::link_implicit(program, &implicit, first_file)?;
         // The session is assembled from submissions, so generic traits are
         // expanded here as `parse` does for a file (ADR 0161).
         expand_generic_traits(&mut program)?;

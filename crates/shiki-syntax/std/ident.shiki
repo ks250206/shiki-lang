@@ -1,0 +1,279 @@
+module std.ident
+
+// The Ident built-in namespace (ADR 0291): ULID Crockford Base32 and
+// monotonic increments, UUID version stamping and name-based UUIDs, and
+// nanoid rejection sampling. Every target runs this one implementation;
+// `Ident.ulid_new(...)` in any file imports it implicitly. It takes no
+// entropy: std.ulid, std.uuid and std.nanoid pass the random bytes in.
+// Byte strings are Array[Int] in 0..=255. `uuid_name` hashes with the
+// Digest built-in; nothing here needs a Cargo dependency.
+
+// Whether a byte array is over the target's byte limit (16 MiB, 1 MiB on
+// wasm). Every target accepts 1 MiB; above that Bytes.from_latin1 probes
+// the limit, checking the length before the values.
+fn over_limit(data: Array[Int]) -> Bool {
+  let n = data.len()
+  if n <= 1048576 {
+    return false
+  }
+  if n > 16777216 {
+    return true
+  }
+  match Bytes.from_latin1(data) {
+    Ok(_) => false,
+    Err(e) => e == "byte limit exceeded",
+  }
+}
+
+// The checks of a byte string argument, in the built-in's order.
+fn check_bytes(data: Array[Int]) -> Result[Unit, String] {
+  if over_limit(data) {
+    return Err("byte limit exceeded")
+  }
+  for x in data {
+    if x < 0 || x > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  Ok(())
+}
+
+fn check_fixed(data: Array[Int], n: Int, what: String) -> Result[Unit, String] {
+  check_bytes(data)?
+  if data.len() != n {
+    return Err("expected " + n.to_string() + " " + what + " bytes")
+  }
+  Ok(())
+}
+
+// Crockford Base32 without I, L, O and U.
+fn crockford_digit(v: Int) -> Int {
+  if v < 10 {
+    return 48 + v
+  }
+  let mut c = 55 + v
+  if c >= 73 { c += 1 }
+  if c >= 76 { c += 1 }
+  if c >= 79 { c += 1 }
+  if c >= 85 { c += 1 }
+  c
+}
+
+// The value of a Crockford digit in either case, or -1.
+fn crockford_value(code: Int) -> Int {
+  let c = if code >= 97 && code <= 122 { code - 32 } else { code }
+  if c >= 48 && c <= 57 {
+    return c - 48
+  }
+  if c < 65 || c > 90 || c == 73 || c == 76 || c == 79 || c == 85 {
+    return -1
+  }
+  let mut v = c - 55
+  if c > 73 { v -= 1 }
+  if c > 76 { v -= 1 }
+  if c > 79 { v -= 1 }
+  if c > 85 { v -= 1 }
+  v
+}
+
+// 26 digits of 16 big-endian bytes: two zero bits, then the 128 bits.
+fn encode_bits(data: Array[Int]) -> String {
+  let mut out: Array[Int] = []
+  let mut acc = 0
+  let mut bits = 2
+  for b in data {
+    acc = (acc << 8) | b
+    bits += 8
+    while bits >= 5 {
+      bits -= 5
+      out = out.push(crockford_digit((acc >> bits) & 31))
+    }
+    acc = acc & ((1 << bits) - 1)
+  }
+  Bytes.from_latin1(out).unwrap_or("")
+}
+
+fn decode_bits(text: String) -> Result[Array[Int], String] {
+  if text.byte_len() != 26 || !text.is_ascii() {
+    return Err("expected a 26-character ULID")
+  }
+  let mut out: Array[Int] = []
+  let mut acc = 0
+  let mut bits = 0
+  let mut first = true
+  for ch in text.chars() {
+    let digit = crockford_value(ch.to_int())
+    if digit < 0 {
+      return Err("ULID contains a character outside Crockford Base32")
+    }
+    if first {
+      if digit > 7 {
+        return Err("ULID exceeds 128 bits")
+      }
+      first = false
+      acc = digit
+      bits = 3
+    } else {
+      acc = (acc << 5) | digit
+      bits += 5
+      if bits >= 8 {
+        bits -= 8
+        out = out.push((acc >> bits) & 255)
+        acc = acc & ((1 << bits) - 1)
+      }
+    }
+  }
+  Ok(out)
+}
+
+fn check_millis(millis: Int) -> Result[Unit, String] {
+  if millis < 0 || millis >= 281474976710656 {
+    return Err("expected unsigned 48-bit Unix milliseconds")
+  }
+  Ok(())
+}
+
+// A ULID's 48-bit timestamp followed by its 80 random bits.
+fn ulid_bytes(millis: Int, random: Array[Int]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for k in 0..<6 {
+    out = out.push((millis >> (40 - 8 * k)) & 255)
+  }
+  out.concat(random)
+}
+
+pub fn ulid_encode(data: Array[Int]) -> Result[String, String] {
+  check_fixed(data, 16, "ULID")?
+  Ok(encode_bits(data))
+}
+
+pub fn ulid_decode(text: String) -> Result[Array[Int], String] {
+  decode_bits(text)
+}
+
+pub fn ulid_new(millis: Int, random: Array[Int]) -> Result[String, String] {
+  check_millis(millis)?
+  check_fixed(random, 10, "ULID random")?
+  Ok(encode_bits(ulid_bytes(millis, random)))
+}
+
+// Monotonic: a timestamp at or before the previous one reuses the previous
+// timestamp and increments its 80 random bits.
+pub fn ulid_next(previous: String, millis: Int, random: Array[Int]) -> Result[String, String] {
+  let mut value = decode_bits(previous)?
+  check_millis(millis)?
+  check_fixed(random, 10, "ULID random")?
+  let mut stamp = 0
+  for k in 0..<6 {
+    stamp = (stamp << 8) | value[k]
+  }
+  if millis > stamp {
+    return Ok(encode_bits(ulid_bytes(millis, random)))
+  }
+  let mut i = 15
+  while i >= 6 && value[i] == 255 {
+    i -= 1
+  }
+  if i < 6 {
+    return Err("ULID random component overflowed within one millisecond")
+  }
+  value[i] = value[i] + 1
+  for k in (i + 1)..<16 {
+    value[k] = 0
+  }
+  Ok(encode_bits(value))
+}
+
+fn stamp(raw: Array[Int], version: Int) -> Array[Int] {
+  let mut out = raw
+  out[6] = (out[6] & 15) | (version << 4)
+  out[8] = (out[8] & 63) | 128
+  out
+}
+
+pub fn uuid_stamp(raw: Array[Int], version: Int) -> Result[Array[Int], String] {
+  check_fixed(raw, 16, "UUID")?
+  if version < 1 || version > 8 {
+    return Err("expected a UUID version of 1..8")
+  }
+  Ok(stamp(raw, version))
+}
+
+// RFC 9562 name-based UUIDs: version 3 hashes with MD5, version 5 with SHA-1.
+pub fn uuid_name(version: Int, namespace: Array[Int], name: Array[Int]) -> Result[Array[Int], String] {
+  if version != 3 && version != 5 {
+    return Err("expected name-based UUID version 3 or 5")
+  }
+  let algorithm = if version == 3 { "md5" } else { "sha1" }
+  check_fixed(namespace, 16, "UUID namespace")?
+  check_bytes(name)?
+  let mut state = Digest.init(algorithm, 0)?
+  state = Digest.update(state, namespace)?
+  state = Digest.update(state, name)?
+  let full = Digest.finish(state)?
+  let raw = match full.slice(0, 16) {
+    Some(s) => s,
+    None => full,
+  }
+  Ok(stamp(raw, version))
+}
+
+// The alphabet's characters, the smallest 2^k - 1 covering every index (as
+// nanoid's customRandom) and the random bytes per round.
+fn nanoid_params(alphabet: String, size: Int) -> Result[(Array[Char], Int, Int), String] {
+  let chars: Array[Char] = alphabet.chars().collect()
+  let n = chars.len()
+  if n < 2 || n > 256 {
+    return Err("expected a nanoid alphabet of 2..256 characters")
+  }
+  let sorted = chars.sorted()
+  for k in 1..<n {
+    if sorted[k] == sorted[k - 1] {
+      return Err("nanoid alphabet characters must be unique")
+    }
+  }
+  if size < 1 || size > 1024 {
+    return Err("expected a nanoid length of 1..1024")
+  }
+  let mut mask = 1
+  while mask < n {
+    mask = mask << 1
+  }
+  mask -= 1
+  // The IEEE expression `Math.ceil((1.6 * mask * size) / length)`.
+  let step = (1.6 * mask.to_f64() * size.to_f64() / n.to_f64()).ceil().to_int().unwrap_or(0)
+  Ok((chars, mask, step))
+}
+
+pub fn nanoid_step(alphabet: String, size: Int) -> Result[Int, String] {
+  let params = nanoid_params(alphabet, size)?
+  Ok(params.2)
+}
+
+// Each full round of `step` bytes is read from its last byte to its first;
+// a masked byte past the alphabet is discarded. None when the bytes run out
+// before `size` characters.
+pub fn nanoid(alphabet: String, size: Int, random: Array[Int]) -> Result[Option[String], String] {
+  let params = nanoid_params(alphabet, size)?
+  check_bytes(random)?
+  let chars = params.0
+  let mask = params.1
+  let step = params.2
+  let mut id: Array[Char] = []
+  let mut start = 0
+  while start + step <= random.len() {
+    let mut k = start + step - 1
+    while k >= start {
+      let index = random[k] & mask
+      if index < chars.len() {
+        id = id.push(chars[index])
+        if id.len() == size {
+          return Ok(Some(id.iter().collect_string()))
+        }
+      }
+      k -= 1
+    }
+    start += step
+  }
+  Ok(None)
+}

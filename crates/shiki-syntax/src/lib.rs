@@ -21,15 +21,20 @@ pub const SYNTAX_HEIGHT_LIMIT: usize = 12_000;
 #[cfg(target_family = "wasm")]
 pub const SYNTAX_HEIGHT_LIMIT: usize = 256;
 pub use link::{
-    STANDARD_MODULES, load, load_package, load_package_with, standard_module, with_standard_module,
+    STANDARD_MODULES, link_implicit, load, load_package, load_package_with, standard_module,
+    with_standard_module,
 };
 
 pub use lexer::{Kind, Token, decode_literal, lex, lex_recovering};
 pub use parser::{
     DERIVABLE, EDITION, EFFECTS, OPERATOR_BOUNDS, OPERATORS, RESERVED, STATIC_BOUNDS, parse,
     parse_expression, parse_file, parse_imports, parse_recovering, parse_submission,
+    parse_submission_in,
 };
-pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
+pub use parser::{
+    IMPLICIT_MODULES, ModuleInfo, frameless, implicit_member, implicit_module, module_info,
+    parse_expression_with_imports,
+};
 
 mod core_types;
 pub mod suggest;
@@ -146,6 +151,9 @@ pub struct Program {
     pub package_visible: std::collections::HashSet<Span>,
     /// Package ID that each source file belongs to (0 = entry package).
     pub file_packages: std::collections::HashMap<usize, usize>,
+    /// The aliases of the implicit modules (ADR 0291) whose members this
+    /// file spells as paths, such as `WebFormat` for `WebFormat.encode`.
+    pub implicit: Vec<String>,
 }
 
 /// Effective visibility of a declaration across module and package boundaries.

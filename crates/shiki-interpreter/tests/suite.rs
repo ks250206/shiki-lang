@@ -112,6 +112,8 @@ mod packages;
 mod postgres;
 #[path = "precision.rs"]
 mod precision;
+#[path = "pure_shiki_and_zero_dep.rs"]
+mod pure_shiki_and_zero_dep;
 #[path = "quantifiers.rs"]
 mod quantifiers;
 #[path = "queues.rs"]

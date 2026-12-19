@@ -1,12 +1,12 @@
 ---
 title: 実行環境・ターゲット対応マトリクス
-description: Shiki の全実行環境（インタプリタ・ネイティブ AOT・WASM WASI P1・Wasm-GC・JavaScript/TS・ブラウザ/Component・FFI）の対応範囲、ホスト権限、スタック上限、全 107 標準モジュールの対応表。
+description: Shiki の全実行環境（インタプリタ・ネイティブ AOT・WASM WASI P1・Wasm-GC・JavaScript/TS・ブラウザ/Component・FFI）の対応範囲、ホスト権限、スタック上限、全 109 標準モジュールの対応表。
 ---
 
 import { Aside } from '@astrojs/starlight/components'
 import TargetMatrix from '../../../TargetMatrix.astro'
 
-Shiki は単一のソースコードから複数の実行環境へ出力できます。このページでは各ターゲットの仕様・制限、ホスト機能の対応状況、および **全 107 標準モジュール** の詳細な対応マトリクスをまとめています。
+Shiki は単一のソースコードから複数の実行環境へ出力できます。このページでは各ターゲットの仕様・制限、ホスト機能の対応状況、および **全 109 標準モジュール** の詳細な対応マトリクスをまとめています。
 
 ## ターゲット概要
 
@@ -91,7 +91,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 `Array`、`Iterator`、`String`、`Char`、`Map`、`Set`、`Deque`、`BinaryHeap`、`EnumMap`、`EnumSet`、`Option`、`Result`、`Bool`、`Cell`、`Int`、`F64`、`F32`、`F16`、`BF16`、`Tensor`、固定幅整数（`I8`〜`I128`, `U8`〜`U128`）の全 29 組み込み型と 978 組み込みメソッドは、**`wasm-gc` を除くすべてのターゲットで対応**しています（`Tensor` の一部 CNN/FFT 操作のみ JS 未対応）。
 
-## 全 107 標準モジュールのターゲット対応表
+## 全 109 標準モジュールのターゲット対応表
 
 各モジュール名をクリックすると、型定義・フィールド表・メソッドシグネチャ・コード例・ターゲット詳細を含む個別リファレンスページが開きます。
 

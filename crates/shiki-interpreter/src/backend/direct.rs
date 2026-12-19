@@ -691,7 +691,12 @@ impl<'a> Direct<'a> {
         };
         writeln!(
             code,
-            ")->{result}{{enter(d,{}); {body} }}",
+            ")->{result}{{{}enter(d,{}); {body} }}",
+            if shiki_syntax::frameless(&f.name.text) {
+                "let d=d.saturating_sub(1);"
+            } else {
+                ""
+            },
             location(f.name.span),
         )
         .unwrap();

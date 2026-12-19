@@ -1,0 +1,11 @@
+// Ident UUID version stamping and name-based v5 UUIDs (ADR 0291).
+fn main() {
+  let dns = [107, 167, 184, 16, 157, 173, 17, 209, 128, 180, 0, 192, 79, 212, 48, 200]
+  let mut n = 0
+  for i in 0..<100 {
+    let name = Bytes.utf8("host" + i.to_string() + ".example.com").unwrap()
+    n += Ident.uuid_name(5, dns, name).unwrap()[6]
+    n += Ident.uuid_stamp(dns, 4).unwrap()[6]
+  }
+  assert n > 0
+}

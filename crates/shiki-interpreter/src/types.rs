@@ -1171,6 +1171,10 @@ pub fn qualified_method(interface: &str, method: &str) -> String {
 }
 
 pub fn display_name(name: &str) -> String {
+    // A built-in namespace implemented in Shiki (ADR 0291) keeps its name.
+    if let Some((alias, rest)) = shiki_syntax::implicit_member(name) {
+        return format!("{alias}.{}", display_name(rest));
+    }
     let name = name.strip_prefix("@host::").unwrap_or(name);
     let name = name.strip_prefix("@::").unwrap_or(name);
     if let Some((owner, cname)) = name.split_once("@@const#") {
