@@ -98,9 +98,13 @@ the key type, curve, optional `alg` and `use`, and any supplied `kid`.
 This example requires both expiration and issuance times and allows a maximum age of 600 seconds.
 
 ```shiki
-let keys = jwt.parse_jwks(json)?
-let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
-let claims = jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))?
+import std.jwt
+
+fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, String] {
+  let keys = jwt.parse_jwks(json)?
+  let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
+  jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))
+}
 ```
 
 ## Built-in Types (All 29 Types)

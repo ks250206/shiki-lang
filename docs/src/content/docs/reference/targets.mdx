@@ -97,9 +97,13 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 下の例では有効期限と発行時刻を必須にし、発行から 600 秒まで許可します。
 
 ```shiki
-let keys = jwt.parse_jwks(json)?
-let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
-let claims = jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))?
+import std.jwt
+
+fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, String] {
+  let keys = jwt.parse_jwks(json)?
+  let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
+  jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))
+}
 ```
 
 ## 組み込み型（全 29 型）の対応

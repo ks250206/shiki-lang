@@ -289,6 +289,10 @@ fn audience_matches(claims: Claims, want: String) -> Bool {
 
 fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String] {
   if opts.leeway_secs < 0 { return Err("negative JWT leeway") }
+  match opts.max_age_secs {
+    Some(age) if age < 0 => return Err("negative JWT maximum age"),
+    _ => (),
+  }
   if opts.require_exp && claims.exp.is_none() { return Err("JWT missing required exp claim") }
   match claims.iat {
     Some(iat) if (opts.reject_future_iat || opts.max_age_secs.is_some()) && is_not_yet_valid(opts.now, opts.leeway_secs, iat) => return Err("JWT issued in the future"),
@@ -296,7 +300,6 @@ fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String
   }
   match opts.max_age_secs {
     Some(age) => {
-      if age < 0 { return Err("negative JWT maximum age") }
       let issued = claims.iat.ok_or("JWT missing required iat claim")?
       // A deadline beyond Int.MAX cannot be exceeded.
       if issued <= Int.MAX - age && is_not_yet_valid(issued + age, opts.leeway_secs, opts.now) {
