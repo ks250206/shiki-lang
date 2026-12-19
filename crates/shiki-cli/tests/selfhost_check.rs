@@ -2544,3 +2544,54 @@ fn qualified_codec_diagnostics() {
     let failures = compare(&names, &packages);
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn phase_6_2_specialization_and_diagnostics() {
+    assert_same(&[
+        r#"trait Conv[T] { fn make(self: Self, v: T) -> T { v } }
+struct S {}
+impl Conv[Int] for S {}
+impl Conv[String] for S {}
+fn f(s: S) { let x = Conv[String].make(s, 42) }"#,
+        "struct P { pos: Vector[F64, 3] }\nfn f(v: Vector[F64, 2]) {\n   let s = Soa.from_columns(P { pos: [v] })\n}",
+        r#"struct Bad { @serde(unit = "m s^-1") v: Quantity[F64, MeterPerSecond] }"#,
+        r#"struct Bad { @serde(unit = "km²  μs⁻¹") v: Quantity[F64, Meter] }"#,
+    ]);
+}
+
+#[test]
+fn phase_6_2_scientific_trait_bounds() {
+    let mut cases = Vec::new();
+    for (decl, ty) in [
+        ("", "Quantity[F64, Meter]"),
+        ("", "Complex[F64]"),
+        ("", "Vector[F64, 3]"),
+        ("", "Matrix[F64, 2, 2]"),
+        ("", "Tensor[F64, 2, 2]"),
+        ("@derive(Eq, Display) struct P { x: Int }", "Soa[P]"),
+        ("struct P { x: Int }", "Soa[P]"),
+        ("struct P { root: GcRoot }", "Soa[P]"),
+        ("struct P { root: GcRoot }", "Vector[P, 3]"),
+        ("struct P { root: GcRoot }", "Matrix[P, 2, 2]"),
+    ] {
+        for (name, bound) in [
+            ("show_it", "Display"),
+            ("send_it", "Send"),
+            ("sync_it", "Sync"),
+            ("ordered", "Ord"),
+            ("hashable", "Hash"),
+            ("has_default", "Default"),
+        ] {
+            cases.push(format!(
+                "{decl}\nfn {name}[T: {bound}](x: T) {{}} fn f(x: {ty}) {{ {name}(x) }}"
+            ));
+        }
+        cases.push(format!(
+            "{decl}\nfn same[T: Eq](a: T, b: T) {{}} fn f(x: {ty}) {{ same(x, x) }}"
+        ));
+        cases.push(format!(
+            "{decl}\nfn f(x: {ty}) -> dyn Display + Send {{ x }}"
+        ));
+    }
+    assert_same(&cases.iter().map(String::as_str).collect::<Vec<_>>());
+}

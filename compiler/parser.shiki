@@ -657,14 +657,21 @@ fn starts_unit(p: Input, start: Int) -> Bool {
 
 // Translate wire symbols to source units, sharing the checked arithmetic.
 pub fn wire_dimension(raw: String) -> Result[String, String] {
+  // Preserve source positions through superscript expansion and SI aliases.
+  let source = raw.trim()
+  let mut offsets: Array[Int] = []
+  let mut pos = 0
   let mut text = ""
   let mut superscript = false
-  for c in raw.trim().chars() {
+  for c in source.chars() {
     let digit = match c.to_string() {
       "⁰" => "0", "¹" => "1", "²" => "2", "³" => "3", "⁴" => "4",
       "⁵" => "5", "⁶" => "6", "⁷" => "7", "⁸" => "8", "⁹" => "9",
       "⁻" => "-", _ => "",
     }
+    offsets = offsets.push(pos)
+    if (digit != "") != superscript { offsets = offsets.push(pos) }
+    pos += 1
     if digit != "" {
       if !superscript { text += "^" }
       text += digit
@@ -677,6 +684,8 @@ pub fn wire_dimension(raw: String) -> Result[String, String] {
   if text == "" {
     return Err("unit string must be nonempty")
   }
+  let mut starts: Array[Int] = []
+  let mut index = 0
   let mut words: Array[String] = []
   let mut token = ""
   let mut exponent = false
@@ -684,6 +693,7 @@ pub fn wire_dimension(raw: String) -> Result[String, String] {
     let mark = c.to_string()
     if c.is_whitespace() || ["*", "·", "/", "(", ")", "[", "]", "^"].contains(mark) {
       if token != "" {
+        starts = starts.push(offsets[index - token.len()])
         if mark == "[" {
           if si.prefix(token.to_lower()) == None {
             return Err("unknown SI prefix '" + token + "'")
@@ -695,10 +705,12 @@ pub fn wire_dimension(raw: String) -> Result[String, String] {
         exponent = false
       }
       if !c.is_whitespace() {
+        starts = starts.push(offsets[index])
         words = words.push(match mark { "·" => "*", _ => mark })
         exponent = mark == "^"
       }
     } else { token += mark }
+    index += 1
   }
   let p = prepare(lexer.lex(words.join(" ")))
   if !p.errors.is_empty() {
@@ -711,7 +723,14 @@ pub fn wire_dimension(raw: String) -> Result[String, String] {
     }
   }
   if parsed.pos != p.w.len() - 1 {
-    return Err("unexpected trailing unit text " + p.w[parsed.pos])
+    // A word such as kilo[Meter] may produce several lexer tokens.
+    let mut byte = 0
+    for i in 0..<words.len() {
+      byte += words[i].byte_len() + 1
+      if p.ts[parsed.pos].start < byte {
+        return Err(format("unexpected trailing unit text {:?}", source.substring(starts[i], source.len()).unwrap()))
+      }
+    }
   }
   Ok(si.canonical_name(unit(p, 0, parsed.pos).dimension))
 }

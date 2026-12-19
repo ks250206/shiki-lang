@@ -27,3 +27,5 @@
 | tests/conformance/language-fixes.shiki | Quantity[F64, Meter] | #527 |
 
 最初の診断で検査が止まるため、それ以降の式の一致は未確認。個別の Rust 側の記録は `PROBE="$PWD/examples/type_system.shiki" cargo test --release -p shiki-cli --test selfhost_check probe -- --nocapture` で取得できる。
+
+Phase 6.2 で ADR 0308 と統合した結果、リポジトリ内の import のない全 193 件が Rust 版と一致した（193/193、`KNOWN_GAPS = 0`）。

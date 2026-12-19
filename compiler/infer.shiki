@@ -156,7 +156,7 @@ fn fixed_payload(st: St, t: Ty) -> Bool {
 fn literal_target(st: St, t: Ty) -> Bool {
   match follow(st, t) {
     Ty.TyFixed(_) => true,
-    Ty.TyArray(item) => literal_target(st, item),
+    Ty.TyArray(item) => tensor.sized(follow(st, item)) || literal_target(st, item),
     Ty.TyOption(item) => fixed_payload(st, item),
     Ty.TyResult(a, b) => fixed_payload(st, a) || fixed_payload(st, b),
     Ty.TyNamed(_, items) => items.iter().any(fn(i: Ty) { fixed_payload(st, i) }),
@@ -1469,6 +1469,10 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
               let name = resolve.canonical(st.g, s.home, resolve.head(b.bound))
               if name != "Codec" && s.function.signature.params.iter().any(fn(p: ast.Param) { p.name.text == "@" + b.param.text }) {
                 match actual {
+                  // Rust cannot build a static witness descriptor for scientific types.
+                  Ty.TyNamed(q, _) if ["Quantity", "Complex", "Tensor", "Vector", "Matrix"].contains(q) => {
+                    return Err(fail(st, Span { start: e.span.end, end: e.span.end }, "SHK-T003", "cannot infer " + types.show(actual) + " for a static trait call; add a type annotation"))
+                  },
                   Ty.TyParam(key) => match find_local(st, "@" + key) {
                     Some(index) => {
                       st = define(st, loc(st, e.span), st.locals[index].decl)
@@ -2162,6 +2166,14 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
     Ty.TyDyn(name) => return name.split(" + ").contains(marker),
     Ty.TyVar(_) | Ty.TyDeque(_) | Ty.TyHeap(_) | Ty.TyIter(_) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyFn(_, _, _) | Ty.TyCell(_) | Ty.TyOther(_) => return false,
     Ty.TyNamed(q, args) => {
+      // Numeric and tensor metadata are static. Sized collections and
+      // Soa transfer only their elements, never their dimension arguments.
+      if ["Quantity", "Complex", "Tensor"].contains(q) {
+        return true
+      }
+      if tensor.sized(t) || q == "Soa" && args.len() == 1 {
+        return transferable(st, args[0], marker, seen, template)
+      }
       if ["Mutex", "Channel", "Atomic"].contains(q) {
         return args.iter().all(fn(x: Ty) { transferable(st, x, "Send", seen, template) })
       }
@@ -2253,6 +2265,9 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyFixed(_) | Ty.TyBool | Ty.TyChar => structural || name == "Parse",
     Ty.TyString => structural || name == "Parse" || name == "Add",
     Ty.TyUnit => structural,
+    Ty.TyNamed("Quantity", _) | Ty.TyNamed("Complex", _) => comparable,
+    Ty.TyNamed("Tensor", _) => name == "Display",
+    Ty.TyNamed(q, args) if tensor.sized(t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
     Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
     Ty.TyNamed(q, _) if ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q) => comparable,
     Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, name),
@@ -2356,29 +2371,7 @@ fn trait_method(st: St, n: Name, t: Ty, args: Array[Int], wanted: Option[String]
             return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: {} each declare it; call it as {}{} (ADR 0160)", n.text, types.show(t), labels.join(" and "), calls, annotate)))
           }
           let nominal = match t { Ty.TyNamed(q, _) => q != types.TUPLE, _ => false }
-          let copied = !tr.generics.is_empty() && variants.is_empty() && tr.defaults.iter().any(fn(d: ast.Function) { d.signature.name.text == n.text })
-          let site = resolve.at(md.file, req.name.span)
-          // Further copies of a default have synthetic declaration spans.
-          // A qualified call supplies its trait argument instead of a result hint.
-          let mut first = true
-          if copied && hint != None {
-            if wanted != None {
-              for i in md.program.impls {
-                if resolve.interface_name(i) != tr.name.text { continue }
-                let written = resolve.arguments(i.interface.unwrap())
-                if written.len() == 1 {
-                  first = hint == Some(resolve.lower(st.g, home, resolve.generic_names(i.generics), written[0])?)
-                }
-                break
-              }
-            } else {
-              match st.types.get(resolve.key(site)) {
-                Some((_, Ty.TyFn(_, result, _))) => { first = hint == Some(result) },
-                _ => (),
-              }
-            }
-          }
-          if (wanted == None || nominal) && (!copied || first) {
+          if wanted == None || nominal {
             let decl = if variants.is_empty() { resolve.at(md.file, req.name.span) } else { variants[0].1.decl }
             // The first inherited body retains its declaration. Later
             // specializations have synthetic spans in the linked program.
