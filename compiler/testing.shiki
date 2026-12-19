@@ -47,7 +47,7 @@ fn handles_unstructured_test_failures() {
   }
 }
 
-pub async fn run(sources: Array[(String, String)], files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+pub async fn run(sources: Array[(String, String)], files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
   let checked = check.check_package(sources).map_err(problem)?
   let p = hir.package(checked, false).map_err(problem)?
   let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
@@ -74,9 +74,9 @@ pub async fn run(sources: Array[(String, String)], files: Array[(String, String)
         let mut duration = ""
         if name.contains(pattern.unwrap_or("")) {
           let request = core_json.request(harness(program, m.file, id.span.start), files, false)
-          (await link.build(request, ["link", exe, "cc", "host", dir + "/link"]))?
+          (await link.build(request, ["link", exe, "cc", "host", dir + "/link", action]))?
           if action == "bench" {
-            rows = rows.push(await bench.measure(exe, name, json, iterations)?)
+            rows = rows.push(await bench.measure(exe, name, json, iterations, warmup, baseline.get(name))?)
           } else {
             let start = await Clock.monotonic_nanos()?
             let result = await Process.spawn(exe, if json { ["--format=json"] } else { [] }, "", [], "")?
@@ -109,8 +109,8 @@ pub async fn run(sources: Array[(String, String)], files: Array[(String, String)
     return Err(path + ":1:1: error[SHK-I001]: " + message)
   }
   if action == "bench" {
-    if json { println("{\"schemaVersion\":1,\"benchmarks\":[" + rows.join(",") + "]}") } else {
-      println("name iterations warmup meanNs medianNs p95Ns opsPerSec")
+    if json { println("{\"schemaVersion\":1,\"target\":\"native\",\"benchmarks\":[" + rows.join(",") + "]}") } else {
+      println("target name iterations warmup samples minNs meanNs medianNs p95Ns maxNs opsPerSec delta")
       for row in rows { println(row) }
     }
   } else if json {

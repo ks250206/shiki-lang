@@ -1,4 +1,7 @@
 // Shiki ESM runtime. No ambient host imports or dynamic evaluation.
+// A module-private escape for std.bench.black_box. Retain only the last
+// value and never publish user data on the host global object.
+const benchSink = new WeakMap();
 function fail(span, code, message) {
   throw Object.assign(new Error(span + ": error[" + code + "]: " + message), { code, span });
 }

@@ -1,0 +1,174 @@
+use super::*;
+use serde_json::Value;
+use shiki_interpreter::TestCase;
+#[path = "sample.rs"]
+mod sampler;
+
+fn error(msg: impl ToString) -> Diagnostic {
+    Diagnostic::new("SHK-I001", Span::default(), msg.to_string())
+}
+
+fn baseline(path: &str) -> Fallible<Vec<Value>> {
+    let doc: Value = serde_json::from_slice(&fs::read(path).map_err(error)?).map_err(error)?;
+    let rows = doc["benchmarks"]
+        .as_array()
+        .filter(|_| doc["schemaVersion"] == 1)
+        .ok_or_else(|| error("invalid benchmark baseline"))?;
+    rows.iter()
+        .map(|row| {
+            let mut r = row.clone();
+            if !r.is_object()
+                || !r["name"].is_string()
+                || !r["medianNs"].as_f64().is_some_and(|v| v > 0.0)
+            {
+                return Err(error("invalid benchmark baseline row"));
+            }
+            if r["target"].is_null() {
+                r["target"] = doc["target"].clone();
+            }
+            if !r["target"].is_string() {
+                return Err(error("missing baseline target"));
+            }
+            Ok(r)
+        })
+        .collect()
+}
+
+pub(super) fn run(
+    project: &Project,
+    checked: &Checked,
+    plan: Vec<TestCase>,
+    o: &Options,
+) -> Fallible<bool> {
+    let targets = o.targets.as_deref().unwrap_or("interpreter");
+    let warmup = o.warmup.unwrap_or(3);
+    let fixed = o.iterations.unwrap_or_default();
+    let base = o
+        .baseline
+        .as_deref()
+        .map(baseline)
+        .transpose()?
+        .unwrap_or_default();
+    let mut rows = vec![];
+    let options = shiki_interpreter::TestOptions {
+        timeout_ms: Some(testing::DEFAULT_TIMEOUT_MS),
+        ..Default::default()
+    };
+    let cases = if plan.is_empty() {
+        vec![None]
+    } else {
+        plan.iter().map(Some).collect()
+    };
+    for target in targets.split(',') {
+        for &case in &cases {
+            let name = case.map_or("main", |c| c.name.as_str());
+            if o.filter.as_ref().is_some_and(|f| !name.contains(f)) {
+                continue;
+            }
+            let (n, times) = if target == "interpreter" {
+                sampler::sample(warmup, fixed, || {
+                    if let Some(c) = case {
+                        checked.run_test_case(c, &mut io::sink(), &options)?;
+                    } else {
+                        checked.run(&mut io::sink())?;
+                    }
+                    Ok::<_, Diagnostic>(())
+                })?
+            } else {
+                compiled(project, case, target, warmup, fixed)?
+            };
+            let mut ns: Vec<_> = times.iter().map(|&t| t as f64 / n as f64).collect();
+            ns.sort_by(f64::total_cmp);
+            let count = ns.len();
+            let mean = ns.iter().sum::<f64>() / count as f64;
+            let median = ns[(count - 1) / 2].midpoint(ns[count / 2]);
+            let p95 = ns[(count * 95).div_ceil(100) - 1];
+            let mut row = json!({"name":name,"target":target,"warmup":warmup,"iterations":n,"samples":count,"minNs":ns[0],"meanNs":mean,"medianNs":median,"p95Ns":p95,"maxNs":ns[count-1],"opsPerSec":1e9/mean});
+            if let Some(old) = base
+                .iter()
+                .find(|r| r["name"] == name && r["target"] == target)
+            {
+                let prev = old["medianNs"].as_f64().unwrap();
+                row["baselineMedianNs"] = json!(prev);
+                row["deltaPercent"] = json!(100.0 * (median / prev - 1.0));
+                row["regression"] = json!(median > prev);
+            }
+            rows.push(row);
+        }
+    }
+    if o.json {
+        println!(
+            "{}",
+            json!({"schemaVersion":1,"target":targets,"benchmarks":rows})
+        );
+    } else {
+        println!(
+            "target name iterations warmup samples minNs meanNs medianNs p95Ns maxNs opsPerSec delta"
+        );
+        for row in rows {
+            let delta = row["deltaPercent"].as_f64().map_or_else(
+                || "-".into(),
+                |d| format!("{d:+.2}%{}", if d > 0.0 { " regression" } else { "" }),
+            );
+            println!(
+                "{} {} {} {} {} {} {} {} {} {} {} {delta}",
+                row["target"].as_str().unwrap(),
+                row["name"].as_str().unwrap(),
+                row["iterations"],
+                row["warmup"],
+                row["samples"],
+                row["minNs"],
+                row["meanNs"],
+                row["medianNs"],
+                row["p95Ns"],
+                row["maxNs"],
+                row["opsPerSec"]
+            );
+        }
+    }
+    Ok(true)
+}
+
+fn compiled(
+    project: &Project,
+    case: Option<&TestCase>,
+    target: &str,
+    warmup: usize,
+    fixed: usize,
+) -> Fallible<(usize, Vec<u64>)> {
+    let mut sources = vec![(project.entry.display().to_string(), String::new())];
+    let mut program = load(project, &mut sources, target == "wasm-gc")?;
+    if let Some(case) = case {
+        if case.has_hooks() {
+            return Err(error("compiled benchmarks do not support hooks"));
+        }
+        program
+            .functions
+            .retain(|f| !f.test || f.name.span == case.span);
+        for f in &mut program.functions {
+            if f.name.span == case.span {
+                f.name.text = "main".into();
+                f.test = false;
+                f.testing = None;
+            } else if matches!(f.name.text.as_str(), "main" | "@::main") {
+                f.name.text = "#original".into();
+            }
+        }
+    }
+    let checked = shiki_interpreter::check(&program)?;
+    if target == "jit" {
+        let jit = pipeline::jit("bench", &checked)?.ok_or_else(|| error("JIT unavailable"))?;
+        let main = jit
+            .function("main")
+            .or_else(|| jit.function("@::main"))
+            .ok_or_else(|| error("missing JIT entry"))?;
+        let mut output = Vec::new();
+        let mut counts = Default::default();
+        return sampler::sample(warmup, fixed, || {
+            output.clear();
+            jit.call_with_output(main, None, &mut counts, Some(&mut output))
+                .map(|_| ())
+        });
+    }
+    backend::benchmark(&program, &checked, &sources, target, warmup, fixed)
+}

@@ -1,32 +1,57 @@
 module bench
 
 import core_json
+import wire_json as serde
+import wire_json.{Value}
 
-// Measure isolated invocations. Linking and warmup are outside the samples.
-pub async fn measure(exe: String, name: String, json: Bool, n: Int) -> Result[String, String] effects { Async, Clock, Process } {
-  let warmup = 3
+pub fn read_baseline(text: String) -> Result[Map[String, F64], String] {
+  let doc = serde.parse_json(text)?
+  let invalid = "invalid benchmark baseline"
+  if doc.get("schemaVersion") != Some(Value.Raw("1")) { return Err(invalid) }
+  let mut base: Map[String, F64] = Map.new()
+  for row in doc.get("benchmarks").ok_or(invalid)?.as_array().ok_or(invalid)? {
+    let target = row.get("target").unwrap_or(doc.get("target").unwrap_or(Value.Null))
+    let name = row.get("name").ok_or(invalid)?.as_string().ok_or(invalid)?
+    let median = serde.stringify_json(row.get("medianNs").ok_or(invalid)?).to_f64().ok_or(invalid)?
+    if median <= 0.0 { return Err(invalid) }
+    if target == Value.Text("native") { base = base.insert(name, median) }
+  }
+  Ok(base)
+}
+
+// The native driver returns the batch size followed by ten elapsed times.
+pub async fn measure(exe: String, name: String, json: Bool, fixed: Int, warmup: Int, previous: Option[F64]) -> Result[String, String] effects { Async, Process } {
+  let args = [if json { "--format=json" } else { "--format=text" }, warmup.to_string(), fixed.to_string()]
+  let output = await Process.spawn(exe, args, "", [], "")?
+  if output.code != 0 { return Err(output.stderr.trim()) }
+  let fields = output.stdout.trim().split("\n").last().unwrap_or("").split(" ")
+  let invalid = "invalid native benchmark samples"
+  if fields.len() != 11 { return Err(invalid) }
+  let n = fields[0].to_int().ok_or(invalid)?
+  if n <= 0 { return Err(invalid) }
   let mut samples: Array[Int] = []
   let mut total = 0
-  let args: Array[String] = if json { ["--format=json"] } else { [] }
-  for i in 0..<warmup + n {
-    let start = await Clock.monotonic_nanos()?
-    let output = await Process.spawn(exe, args, "", [], "")?
-    let elapsed = (await Clock.monotonic_nanos()? - start).max(1)
-    if output.code != 0 {
-      return Err(output.stderr.trim())
-    }
-    if i >= warmup {
-      samples = samples.push(elapsed)
-      total += elapsed
-    }
+  for i in 1..<11 {
+    let ns = fields[i].to_int().ok_or(invalid)?
+    samples = samples.push(ns)
+    total += ns
   }
   let sorted = samples.sort_by_key(fn(x: Int) { x })
-  let mean = total.to_f64() / n.to_f64()
-  let median = (sorted[(n - 1) / 2] + sorted[n / 2]).to_f64() / 2.0
-  let p95 = sorted[(95 * n + 99) / 100 - 1]
+  let size = n.to_f64()
+  let mean = total.to_f64() / size / 10.0
+  let median = (sorted[4] + sorted[5]).to_f64() / size / 2.0
+  let lo = sorted[0].to_f64() / size
+  let hi = sorted[9].to_f64() / size
   let rate = 1000000000.0 / mean
-  if !json {
-    return Ok(format("{} {} {} {} {} {} {}", name, n, warmup, mean, median, p95, rate))
+  let mut change = ""
+  let mut label = "-"
+  if let Some(old) = previous {
+    let delta = (median / old - 1.0) * 100.0
+    label = delta.to_string() + "%" + if median > old { " regression" } else { "" }
+    change = ",\"baselineMedianNs\":" + old.to_string() + ",\"deltaPercent\":" + delta.to_string() + ",\"regression\":" + if median > old { "true" } else { "false" }
   }
-  Ok("{\"name\":" + core_json.quote(name) + ",\"iterations\":" + n.to_string() + ",\"warmup\":" + warmup.to_string() + ",\"meanNs\":" + mean.to_string() + ",\"medianNs\":" + median.to_string() + ",\"p95Ns\":" + p95.to_string() + ",\"opsPerSec\":" + rate.to_string() + "}")
+  if !json {
+    return Ok(format("native {} {} {} 10 {} {} {} {} {} {} {}", name, n, warmup, lo, mean, median, hi, hi, rate, label))
+  }
+  Ok("{\"name\":" + core_json.quote(name) + ",\"target\":\"native\",\"iterations\":" + n.to_string() + ",\"warmup\":" + warmup.to_string() + ",\"samples\":10,\"minNs\":" + lo.to_string() + ",\"meanNs\":" + mean.to_string() + ",\"medianNs\":" + median.to_string() + ",\"p95Ns\":" + hi.to_string() + ",\"maxNs\":" + hi.to_string() + ",\"opsPerSec\":" + rate.to_string() + change + "}")
 }

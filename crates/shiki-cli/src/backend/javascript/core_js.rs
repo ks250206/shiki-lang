@@ -74,7 +74,7 @@ fn emit(
     for f in &ast.functions {
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
         if f.ghost
-            || f.name.span.file != 0
+            || (f.name.span.file != 0 && name != "main")
             || !(name == "main" || f.name.public && !name.contains('@'))
         {
             continue;
@@ -124,6 +124,9 @@ impl Emitter<'_> {
             s,
             "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
         );
+        if item.name == "std::bench::black_box" {
+            m.line(s, "benchSink.set(benchSink, args[0]);");
+        }
         self.copy(m, s, 0, "...args");
         m.line(s, "for (;;) { try {");
         m.line(

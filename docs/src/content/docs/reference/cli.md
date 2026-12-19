@@ -84,15 +84,28 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 ## 関数の計測と Stage 1 の開発ツール
 
-引数なしで Unit を返す関数に `@bench` を付けます。`shiki bench main.shiki --filter lookup --iterations 20 --format json` は修飾名に lookup を含む関数を 3 回ウォームアップしてから測ります。
+引数なしで Unit を返す関数に `@bench` を付けます。`--filter TEXT` は修飾名の部分一致です。入力と結果を `bench.black_box` に通して、定数畳み込みや未使用の計算の削除を抑えます。
 
 ```shiki
-@bench fn lookup() { assert 1 + 1 == 2 }
+import std.bench
+
+@bench fn lookup() {
+  let x = bench.black_box(41)
+  let _ = bench.black_box(x + 1)
+}
 ```
 
-標準出力の `benchmarks` 配列には `name`、`iterations`、`warmup`、`meanNs`、`medianNs`、`p95Ns`、`opsPerSec` が入ります。既定は 20 回で、1〜10000 回を指定できます。
+```sh
+shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
+shiki bench main.shiki --target interpreter,jit --baseline base.json
+shiki bench main.shiki --target native --warmup 5 --iterations 100
+```
 
-`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1 の計測にはプロセス起動も含まれます。信頼できる入力に限定してください。
+`--target` は `interpreter`（既定）、`jit`、`native`、`wasm`、`wasm-gc`、`js` から選び、カンマ区切りで比較できます。`--warmup N`（0〜10000、既定 3）の予備実行後、関数ごとに約 1 ms を目安に反復数を調整します。`--iterations N`（1〜10000）で 1 サンプルの回数を固定できます。10 サンプルの測定に調整、コンパイル、プロセス起動は含みません。
+
+JSON は `schemaVersion` 1、`target`、`benchmarks` を返します。各行に `target`、`name`、`warmup`、`iterations`、`samples`、1 回あたりの `minNs`、`meanNs`、`medianNs`、`p95Ns`、`maxNs` と `opsPerSec` が入ります。`--baseline FILE.json` とターゲット・関数名が一致すると `baselineMedianNs`、`deltaPercent`、`regression` を追加します。変化率が正なら低速化ですが、終了コードは変わりません。
+
+`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1/2 は既定で native を同一プロセス内で反復します。他のターゲットや比較には Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。信頼できる入力に限定してください。
 
 `./stage1 lsp` または `shiki run compiler/main.shiki -- lsp` は標準入出力で診断、定義ジャンプ、ホバーを提供します。編集中の内容を優先し、UTF-16 位置で差分編集を受け取ります。インタープリターからディスク上の依存ファイルを読むには読み取り権限が必要です。 [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
 

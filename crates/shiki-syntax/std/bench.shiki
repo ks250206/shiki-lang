@@ -1,0 +1,4 @@
+module std.bench
+
+/// Consume a benchmark input or result and return it unchanged.
+pub fn black_box[T](x: T) -> T { x }

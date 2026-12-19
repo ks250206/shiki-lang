@@ -3870,6 +3870,10 @@ impl Lower<'_> {
             )
             .unwrap();
         }
+        if f.name.text == "std::bench::black_box" && f.params.len() == 1 {
+            let name = self.bind(&f.params[0].0);
+            writeln!(out, "let {name}=std::hint::black_box({name});").unwrap();
+        }
         for e in &f.requires {
             self.contract(out, e, "precondition")
         }

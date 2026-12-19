@@ -303,7 +303,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory] [--format json]
-       shiki bench [file.shiki|directory|--suite arrays] [--filter TEXT] [--iterations N] [--format json]
+       shiki bench [file.shiki|directory|--suite arrays] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
+                   [--target interpreter|jit|native|wasm|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
        shiki explain CODE [--format json]
@@ -1842,6 +1843,9 @@ const OPTIONS: &[&str] = &[
     "--timeout-ms",
     "--all",
     "--filter",
+    "--warmup",
+    "--iterations",
+    "--baseline",
     "--no-capture",
     "--failed",
     "--update-snapshots",

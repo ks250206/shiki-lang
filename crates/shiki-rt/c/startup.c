@@ -178,6 +178,24 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
     return 1;
 }
 
+#ifdef SHIKI_BENCH
+#ifdef _WIN32
+#include <windows.h>
+static int64_t bench_now(void) {
+    LARGE_INTEGER t, hz;
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&t);
+    return (int64_t)((double)t.QuadPart * 1e9 / hz.QuadPart);
+}
+#else
+static int64_t bench_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+#endif
+#endif
+
 int main(int argc, char **argv) {
     Context ctx = {0};
     int64_t scratch;
@@ -214,7 +232,38 @@ int main(int argc, char **argv) {
     }
     Counts counts = {0};
     ctx.user = &counts;
+#ifdef SHIKI_BENCH
+    if (argc != 4) return 1;
+    int warmup = atoi(argv[2]), n = atoi(argv[3]);
+    int automatic = n == 0;
+    if (automatic) n = 1;
+    U status = 0;
+    for (int i = 0; i < warmup && !status; ++i)
+        status = shiki_program_main(&ctx, &scratch);
+    int64_t samples[10];
+    for (int i = 0; i < 10 && !status;) {
+        int64_t start = bench_now();
+        for (int j = 0; j < n && !status; ++j)
+            status = shiki_program_main(&ctx, &scratch);
+        int64_t ns = bench_now() - start;
+        if (ns < 1) ns = 1;
+        if (automatic && n < 1000000) {
+            if (ns >= 500000) automatic = 0;
+            else {
+                int factor = (int)(1000000 / ns);
+                n *= factor > 16 ? 16 : factor;
+                if (n > 1000000) n = 1000000;
+            }
+        } else samples[i++] = ns;
+    }
+    if (!status) {
+        printf("\n%d", n);
+        for (int i = 0; i < 10; ++i) printf(" %lld", (long long)samples[i]);
+        printf("\n");
+    }
+#else
     U status = shiki_program_main(&ctx, &scratch);
+#endif
     if (getenv("SHIKI_NATIVE_COUNTS"))
         fprintf(stderr, "alloc_count=%zu free_count=%zu\nretain_count=%zu release_count=%zu\n", counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);
     if (failed) emit_failure();

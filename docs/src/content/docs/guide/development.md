@@ -89,3 +89,26 @@ shiki fuzz calibrate.shiki --seed 42 --iterations 500 --format json
 CLI からは `shiki build app.shiki --target core-ir` で、Core の範囲に収まるプログラムの同じダンプを実行せずに出力できます（[ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)）。
 
 エディターから呼び出す機能は [言語サーバー](../lsp/)、依存関係の更新は [パッケージ配布](../distribution/) を参照してください。
+
+## 関数ごとの実行時間を比較する
+
+引数なしで Unit を返す関数に `@bench` を付けます。`--filter TEXT` は修飾名の部分一致です。入力と結果を `bench.black_box` に通して、定数畳み込みや未使用の計算の削除を抑えます。
+
+例を `main.shiki` に保存し、最初のコマンドで基準値を記録します。関数を変更したら同じマシンで比較し、ターゲットごとに中央値の変化を確認します。ばらつきが大きい場合は再計測します。最後のコマンドは反復回数を固定する例です。
+
+```shiki
+import std.bench
+
+@bench fn lookup() {
+  let x = bench.black_box(41)
+  let _ = bench.black_box(x + 1)
+}
+```
+
+```sh
+shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
+shiki bench main.shiki --target interpreter,jit --baseline base.json
+shiki bench main.shiki --target native --warmup 5 --iterations 100
+```
+
+Stage 1/2 は既定で native を同一プロセス内で反復します。他のターゲットや比較には Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。

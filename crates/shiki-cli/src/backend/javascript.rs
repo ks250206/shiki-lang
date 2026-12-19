@@ -70,6 +70,7 @@ struct Module {
     /// The name of each exported function, for its `///` documentation.
     export_spans: Vec<Span>,
     main: Option<String>,
+    main_async: bool,
     /// The JavaScript blocks open after the lines so far, innermost last,
     /// each with a number of its own: a `const` or `let` declared in one is
     /// visible only while it stays open (see `Lower::statement_temps`).
@@ -86,6 +87,7 @@ impl Module {
             exports: vec![],
             export_spans: vec![],
             main: None,
+            main_async: false,
             blocks: vec![],
             opened: 0,
         }
@@ -444,4 +446,18 @@ pub fn compile(
         println!("{}", path.display());
     }
     Ok(())
+}
+
+pub(super) fn benchmark(program: &Program, checked: &Checked) -> Fallible<String> {
+    let module =
+        match crate::pipeline::prepare("bench", "js", || core_js::generate(program, checked))? {
+            Some(module) => module?,
+            None => lower::generate(program, checked)?,
+        };
+    let main = module.main.ok_or_else(|| err("missing benchmark entry"))?;
+    let prefix = if module.main_async { "async " } else { "" };
+    Ok(format!(
+        "{}\nwriteOutput=writeError=()=>{{}};\nconst benchAsync={};\n{prefix}function benchCall(){{{main}}}",
+        module.code, module.main_async
+    ))
 }

@@ -64,6 +64,9 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     return await Fs.rename(dir + "/listing", out)
   }
   let mut flags = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
+  if args.get(5) == Some("bench") {
+    flags = flags.push("-DSHIKI_BENCH").push("-D_POSIX_C_SOURCE=200809L")
+  }
   let mut cwd = ""
   let mut vars = await Env.list()?
   if args.len() >= 7 {
