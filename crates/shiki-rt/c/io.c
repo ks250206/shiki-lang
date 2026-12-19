@@ -1,12 +1,29 @@
 typedef struct {
   Context *ctx;
   FILE *stream;
+  unsigned char *buffer;
+  size_t used, capacity;
+  int failed;
 } Sink;
 #ifdef SHIKI_JIT
 extern void shiki_jit_write(Context *, const void *, size_t);
 extern void shiki_jit_write_err(const void *, size_t);
 #endif
 static void write_bytes(Sink *sink, const void *p, size_t len) {
+  if (!sink->stream) {
+    if (!len || sink->failed) return;
+    if (len > SIZE_MAX - sink->used) { sink->failed = 1; return; }
+    size_t n = sink->used + len;
+    if (n > sink->capacity) {
+      sink->capacity = n < SIZE_MAX / 2 ? 2 * n : n;
+      unsigned char *bytes = realloc(sink->buffer, sink->capacity);
+      if (!bytes) { sink->failed = 1; return; }
+      sink->buffer = bytes;
+    }
+    memcpy(sink->buffer + sink->used, p, len);
+    sink->used = n;
+    return;
+  }
 #ifdef SHIKI_JIT
   if (sink->stream == stdout) {
     shiki_jit_write(sink->ctx, p, len);
@@ -39,18 +56,33 @@ static void put_int(Sink *sink, int64_t i) {
   put_string(text, sink);
 }
 static void print_text(Sink *file, Slot v, int nested) {
+  unsigned quote = v.kind == CHARACTER ? 39 : 34;
+  unsigned char bytes[4];
+  if (v.kind == CHARACTER) {
+    U x = (U)v.word;
+    size_t n = x < 128 ? 1 : x < 2048 ? 2 : x < 65536 ? 3 : 4;
+    for (size_t j = n - 1; j; --j) {
+      bytes[j] = 128 | (x & 63);
+      x >>= 6;
+    }
+    bytes[0] = (unsigned char)(x | (n == 1 ? 0 : n == 2 ? 192 : n == 3 ? 224 : 240));
+    v.ptr = bytes;
+    v.u.len = n;
+  }
   const unsigned char *p = v.ptr;
   if (!nested) {
     write_bytes(file, p, v.u.len);
     return;
   }
-  put_byte('"', file);
+  put_byte((int)quote, file);
   for (size_t i = 0; i < v.u.len; i++) {
     unsigned c = p[i];
     switch (c) {
     case '\\':
     case '"':
-      put_byte('\\', file);
+    case 39:
+      if (c == quote || c == '\\')
+        put_byte('\\', file);
       put_byte((int)c, file);
       break;
     case '\n':
@@ -74,7 +106,7 @@ static void print_text(Sink *file, Slot v, int nested) {
         put_byte((int)c, file);
     }
   }
-  put_byte('"', file);
+  put_byte((int)quote, file);
 }
 // Iterative traversal also handles a value near the depth limit.
 static int show(Sink *file, Slot root) {
@@ -96,12 +128,21 @@ static int show(Sink *file, Slot root) {
       case UNIT:
         put_string("()", file);
         break;
+#ifdef SHIKI_BOOTSTRAP_TEXT
+      case FLOAT64: {
+        unsigned char text[384];
+        size_t n = SHIKI_BOOTSTRAP_TEXT(v.word, text, sizeof text);
+        write_bytes(file, text, n);
+        break;
+      }
+#endif
       case INTEGER:
         put_int(file, v.word);
         break;
       case BOOLEAN:
         put_string(v.word ? "true" : "false", file);
         break;
+      case CHARACTER:
       case TEXT:
         print_text(file, v, top != 0);
         break;

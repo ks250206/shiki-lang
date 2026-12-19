@@ -1,16 +1,11 @@
 module determinism
 
-// ADR 0301. The object emitter identifies the native target, independent
-// of the spelling of the C driver.
-pub fn flags(dir: String, target: String) -> Array[String] {
-  let common = ["-g0", "-fno-ident", "-ffile-prefix-map=" + dir + "=."]
+pub fn flags(target: String) -> Result[Array[String], String] {
   match target {
-    "linux" => common.push("-Wl,--build-id=none"),
-    "msvc" => common.push("-Wl,/BREPRO"),
-    _ => common,
+    "linux" => Ok(["-Wl,--build-id=none", "-Wl,-z,stack-size=16777216"]),
+    "macos" => Ok(["-Wl,-stack_size,0x1000000"]),
+    "msvc" => Ok(["-Wl,/BREPRO", "-Wl,/STACK:16777216"]),
+    "mingw" => Ok(["-Wl,--no-insert-timestamp", "-Wl,--stack,16777216"]),
+    _ => Err("SHK-B002 unsupported target " + target),
   }
-}
-
-pub fn relative(path: String, root: String) -> String {
-  path.replace("\\", "/").split("/").iter().skip(root.split("/").len() - 1).collect().join("/")
 }

@@ -68,6 +68,13 @@ enum Kind {
 
 intrinsics! {
     // Arithmetic of IEEE 754 binary64, as the evaluator computes it.
+    F64Bits = "f64.bits"(F64) -> Int;
+    F64FromBits = "f64.from_bits"(Int) -> F64;
+    IntUnsignedText = "int.unsigned_text"(Int) -> String, alloc;
+    F64ToF32 = "f64.to_f32"(F64) -> F64;
+    F64ToF16 = "f64.to_f16"(F64) -> F64;
+    F64ToBF16 = "f64.to_bf16"(F64) -> F64;
+    F64IsInfinite = "f64.is_infinite"(F64) -> Bool;
     F64Add = "f64.add"(F64, F64) -> F64;
     F64Sub = "f64.sub"(F64, F64) -> F64;
     F64Mul = "f64.mul"(F64, F64) -> F64;

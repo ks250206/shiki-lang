@@ -535,7 +535,23 @@ pub fn string_is_ascii(s: String) -> Bool {
 }
 
 // `str::parse::<i64>`: an optional sign, then at least one ASCII digit.
-pub fn string_to_int(s: String) -> Option[Int] {
+pub fn string_to_int(s: String) -> Option[Int] { int_parse_radix(s, 10) }
+
+pub fn int_to_string_radix(n: Int, radix: Int) -> WgOr[String] {
+  if radix < 2 || radix > 36 { return WgFail("SHK-R007 invalid radix " + int_to_string(radix)) }
+  let mut rest = if n > 0 { 0 - n } else { n }
+  let mut out = ""
+  loop {
+    let digit = 0 - rest % radix
+    out = char_to_string(intrinsic_char_from(if digit < 10 { digit + 48 } else { digit + 87 })) + out
+    rest = rest / radix
+    if rest == 0 { break }
+  }
+  WgOk(if n < 0 { "-" + out } else { out })
+}
+
+pub fn int_parse_radix(s: String, radix: Int) -> Option[Int] {
+  if radix < 2 || radix > 36 { return None }
   let n = s.byte_len()
   if n == 0 { return None }
   let first = intrinsic_str_byte(s, 0)
@@ -544,11 +560,11 @@ pub fn string_to_int(s: String) -> Option[Int] {
   if start == n { return None }
   let mut value = 0
   for i in start..<n {
-    let d = intrinsic_str_byte(s, i) - 48
-    if d < 0 || d > 9 { return None }
+    let d = radix_digit(intrinsic_char_from(intrinsic_str_byte(s, i)))
+    if d >= radix { return None }
     // Accumulate negatively so that Int.MIN fits.
-    if value < (-9223372036854775807 - 1 + d) / 10 { return None }
-    value = value * 10 - d
+    if value < (-9223372036854775807 - 1 + d) / radix { return None }
+    value = value * radix - d
   }
   if negative {
     Some(value)

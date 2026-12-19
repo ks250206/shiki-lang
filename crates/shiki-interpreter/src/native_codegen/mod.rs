@@ -89,13 +89,44 @@ fn narrow(span: Span) -> bool {
         .all(|&n| u32::try_from(n).is_ok())
 }
 
-fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi::Plan, Error> {
+fn ambient_rc() -> Result<bool, Error> {
+    Ok(ir::opt::OptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_OPT_DISABLE"))?
+        .rc_elision)
+}
+
+/// Closed compiler-only import table. Only the explicit compiler bridge
+/// may request these imports. Indices are shared with the slot marshaller.
+pub const COMPILER_HOST: &[&str] = &[
+    "Cli.args",
+    "Cli.stdin",
+    "Cli.stderr",
+    "Cli.exit",
+    "Fs.read_text",
+    "Fs.write_text",
+    "Fs.exists",
+    "Fs.metadata",
+    "Fs.rename",
+    "Fs.create_temp_dir",
+    "Fs.remove_temp",
+    "Env.list",
+    "Process.spawn",
+    "shiki_emit_v1",
+];
+
+fn check_with(
+    program: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    rc_elision: bool,
+    bootstrap: bool,
+) -> Result<abi::Plan, Error> {
     let mut count = program.program().functions.len();
     for f in &program.program().functions {
         let s = &f.signature;
         if s.effects.tail.is_some()
             || s.effects.operations.iter().any(|op| {
-                !ir::CONSOLE.contains(&program.program().operations[op.0].item.name.as_str())
+                let name = program.program().operations[op.0].item.name.as_str();
+                !(ir::CONSOLE.contains(&name) || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
             return Err(reject(s.item.span, "native effect"));
@@ -113,6 +144,11 @@ fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi
             for i in &b.instructions {
                 match &i.op {
                     Op::Call { .. } => count += 1,
+                    Op::Perform(op, _)
+                        if bootstrap
+                            && COMPILER_HOST.contains(
+                                &program.program().operations[op.0].item.name.as_str(),
+                            ) => {}
                     Op::Perform(_, args) if args.len() != 1 || i.result.ty != IrTy::Unit => {
                         return Err(reject(i.result.span, "native perform"));
                     }
@@ -137,12 +173,9 @@ fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi
         return Err(reject(Span::default(), "native frame count"));
     }
     let mut plan =
-        abi::lower_staged_with(program, config.option_repr).map_err(Error::Unsupported)?;
+        abi::lower_profile(program, config.option_repr, bootstrap).map_err(Error::Unsupported)?;
     abi::verify_plan(&plan).map_err(Error::Plan)?;
-    if ir::opt::OptConfig::from_env()
-        .map_err(|_| reject(Span::default(), "invalid SHIKI_OPT_DISABLE"))?
-        .rc_elision
-    {
+    if rc_elision {
         abi::elide_rc(&mut plan);
     }
     abi::verify_repr_plan(program, &plan, config.option_repr).map_err(Error::Plan)?;
@@ -215,6 +248,8 @@ pub fn generate_with_config<M: Module>(
         m,
         program,
         config,
+        ambient_rc()?,
+        false,
         if config.simd {
             emit::slots::LoopMode::SimdI64x2
         } else {
@@ -227,9 +262,19 @@ fn generate_internal<M: Module>(
     m: &mut M,
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
+    rc_elision: bool,
+    bootstrap: bool,
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Generated, Error> {
-    let plan = check_with(program, config)?;
+    let plan = check_with(program, config, rc_elision, bootstrap)?;
+    if bootstrap {
+        let mut sig = m.make_signature();
+        sig.params
+            .extend([AbiParam::new(m.isa().pointer_type()); 3]);
+        sig.params.push(AbiParam::new(I32));
+        sig.returns.push(AbiParam::new(I32));
+        m.declare_function("shiki_host_v1_perform", Linkage::Import, &sig)?;
+    }
     let ptr = m.isa().pointer_type();
     let width = if ptr == I64 {
         PointerWidth::Bits64
@@ -375,6 +420,7 @@ pub fn object_with_config(
     object_internal(
         checked,
         config,
+        ambient_rc()?,
         if config.simd {
             emit::slots::LoopMode::SimdI64x2
         } else {
@@ -398,6 +444,7 @@ pub fn object_with_scalar_clif_loop(
             option_repr,
             simd: false,
         },
+        ambient_rc()?,
         emit::slots::LoopMode::ScalarClif,
         metadata,
     )
@@ -406,13 +453,16 @@ pub fn object_with_scalar_clif_loop(
 fn object_internal(
     checked: &crate::Checked<'_>,
     config: NativeOptConfig,
+    rc_elision: bool,
     loop_mode: emit::slots::LoopMode,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
     let mut core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
         .map_err(Error::Unsupported)?;
     let verified = optimize_native(&mut core).map_err(Error::Unsupported)?;
-    emit_verified_object(&verified, config, loop_mode, metadata, None)
+    emit_verified_object(
+        &verified, config, rc_elision, loop_mode, metadata, None, false,
+    )
 }
 
 /// Emit an already verified Core module, including both ABI markers.
@@ -429,22 +479,37 @@ pub fn verified_object_with_clif(
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
     clif: Option<&mut String>,
 ) -> Result<Vec<u8>, Error> {
-    let config = NativeOptConfig::from_env()
-        .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+    bridge_object(verified, metadata, clif, false)
+}
+
+/// Explicit host selection by the compiler bridge, after ABI validation.
+pub fn bridge_object(
+    verified: &ir::Verified<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+    clif: Option<&mut String>,
+    bootstrap: bool,
+) -> Result<Vec<u8>, Error> {
+    // The verified Core bridge has a fixed policy independent of the producer.
+    let config = NativeOptConfig::default();
+    let rc_elision = ir::opt::OptConfig::default().rc_elision;
     let mode = if config.simd {
         emit::slots::LoopMode::SimdI64x2
     } else {
         emit::slots::LoopMode::SlotBaseline
     };
-    emit_verified_object(verified, config, mode, metadata, clif)
+    emit_verified_object(
+        verified, config, rc_elision, mode, metadata, clif, bootstrap,
+    )
 }
 
 fn emit_verified_object(
     verified: &ir::Verified<'_>,
     config: NativeOptConfig,
+    rc_elision: bool,
     loop_mode: emit::slots::LoopMode,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
     clif: Option<&mut String>,
+    bootstrap: bool,
 ) -> Result<Vec<u8>, Error> {
     use cranelift_codegen::ir::InstBuilder;
     use cranelift_module::{DataDescription, default_libcall_names};
@@ -464,7 +529,7 @@ fn emit_verified_object(
     }
     let isa = object_isa().map_err(Error::Verification)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
-    let generated = generate_internal(&mut m, verified, config, loop_mode)?;
+    let generated = generate_internal(&mut m, verified, config, rc_elision, bootstrap, loop_mode)?;
     if let Some(text) = clif {
         text.push_str(&generated.clif);
     }

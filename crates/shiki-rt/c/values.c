@@ -1,0 +1,72 @@
+// These operations see only values of the same verified, closed Core type.
+// Traverse aggregates iteratively, including the optimized Option/Result slots.
+static int value_compare(Slot a, Slot b, int64_t *answer) {
+  typedef struct { Slot a, b; size_t at, count; } Pair;
+  size_t top = 0, cap = 0;
+  Pair *stack = NULL;
+  int cmp = 0;
+  for (;;) {
+    int wrapped = a.kind == INLINE || is_niche(a.kind) || a.kind == NICHE_OPT;
+    if (a.kind == NICHE_OPT || b.kind == NICHE_OPT) {
+      cmp = (a.owner != NULL) - (b.owner != NULL);
+    } else if (a.kind == TEXT) {
+      size_t n = a.u.len < b.u.len ? a.u.len : b.u.len;
+      cmp = n ? memcmp(a.ptr, b.ptr, n) : 0;
+      if (!cmp) cmp = (a.u.len > b.u.len) - (a.u.len < b.u.len);
+    } else {
+      cmp = (a.word > b.word) - (a.word < b.word);
+    }
+    if (cmp) break;
+    if (wrapped && (a.kind != NICHE_OPT || a.owner)) {
+      a = project(a, 0);
+      b = project(b, 0);
+      continue;
+    }
+    if (a.kind == ARRAY || a.kind == RECORD || a.kind == VARIANT) {
+      if (top == cap) {
+        cap = cap ? 2 * cap : 8;
+        Pair *next = realloc(stack, cap * sizeof(Pair));
+        if (!next) { free(stack); return 0; }
+        stack = next;
+      }
+      stack[top++] = (Pair){a, b, 0, a.u.len < b.u.len ? a.u.len : b.u.len};
+    }
+    while (top && stack[top-1].at == stack[top-1].count) {
+      Pair p = stack[--top];
+      cmp = (p.a.u.len > p.b.u.len) - (p.a.u.len < p.b.u.len);
+      if (cmp) break;
+    }
+    if (!top || cmp) break;
+    Pair *p = &stack[top-1];
+    a = ((const Slot *)p->a.ptr)[p->at];
+    b = ((const Slot *)p->b.ptr)[p->at++];
+  }
+  free(stack);
+  *answer = (cmp > 0) - (cmp < 0);
+  return 1;
+}
+
+static int change_case(Sink *sink, Slot a, int upper) {
+  const unsigned char *p = a.ptr;
+  for (size_t i = 0; i < a.u.len;) {
+    size_t start = i;
+    U c = p[i++];
+    if (c >= 128) {
+      size_t rest = c < 224 ? 1 : c < 240 ? 2 : 3;
+      c &= 63u >> rest;
+      if (rest > a.u.len - i) return 0;
+      while (rest--) c = (c << 6) | (p[i++] & 63);
+    }
+    size_t lo = 0, hi = sizeof case_map / sizeof *case_map;
+    while (lo < hi) {
+      size_t m = lo + (hi-lo)/2;
+      if (case_map[m].code < c) lo = m+1;
+      else hi = m;
+    }
+    if (lo < sizeof case_map / sizeof *case_map && case_map[lo].code == c)
+      put_string(upper ? case_map[lo].upper : case_map[lo].lower, sink);
+    else
+      write_bytes(sink, p + start, i - start);
+  }
+  return 1;
+}

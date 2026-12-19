@@ -1,16 +1,12 @@
 module link
 
 import determinism
+import core_json
 
 extern "C" fn shiki_emit_v1(directory: Array[Int]) -> Int effects { Unsafe }
 
 fn scalars(text: String) -> Array[Int] {
   text.chars().map(fn(c: Char) { c.to_int() }).collect()
-}
-
-struct Diagnostic {
-  code: String,
-  message: String,
 }
 
 fn failure(status: Int) -> String {
@@ -68,16 +64,29 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     return await Fs.rename(dir + "/listing", out)
   }
   let mut flags = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
-  if args.get(3) == Some("msvc") {
-    flags = flags.push("-Wl,/STACK:16777216")
-  }
+  let mut cwd = ""
   let mut vars = await Env.list()?
   if args.len() >= 7 {
+    cwd = dir
     let target = await Fs.read_text(dir + "/target")?
-    flags = flags.concat(determinism.flags(dir, target))
+    flags = ["program.o", "runtime.o", "-o", "program.exe"].concat(determinism.flags(target)?)
     vars = vars.push(("ZERO_AR_DATE", "1")).push(("SOURCE_DATE_EPOCH", "0"))
+    let mut compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
+    if args.len() == 10 {
+      compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
+      if target == "linux" { flags = flags.push("-Wl,-rpath,$ORIGIN") }
+      flags = flags.push("--compiler-host=" + args[9])
+    }
+    match await Process.spawn(cc, compile, "", vars, cwd) {
+      Err(message) => return Err("SHK-B002 cannot run " + cc + ": " + message),
+      Ok(output) => if output.code != 0 {
+        return Err("SHK-B002 runtime-object exit " + output.code.to_string() + ": " + output.stderr)
+      },
+    }
+  } else if args.get(3) == Some("msvc") {
+    flags = flags.push("-Wl,/STACK:16777216")
   }
-  match await Process.spawn(cc, flags, "", vars, "") {
+  match await Process.spawn(cc, flags, "", vars, cwd) {
     Err(message) => return Err("SHK-B002 cannot run " + cc + ": " + message),
     Ok(output) => if output.code != 0 {
       return Err("SHK-B002 linker exit " + output.code.to_string() + ": " + output.stderr)
@@ -88,7 +97,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   if meta.kind != "file" || meta.size == 0 {
     return Err("SHK-B002 invalid linker output")
   }
-  if args.len() == 9 {
+  if args.len() >= 9 && args[7] != "" {
     if await Fs.exists(args[7])? {
       return Err("SHK-B002 capture directory already exists")
     }
@@ -104,7 +113,7 @@ pub async fn build(source: String, args: Array[String]) -> Result[Unit, String] 
     Ok(()) => Ok(()),
     Err(message) => {
       let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
-      let diagnostic = Json.encode(Diagnostic { code: code, message: message })?
+      let diagnostic = "{\"code\":" + core_json.quote(code) + ",\"message\":" + core_json.quote(message) + "}"
       (await Cli.stderr(diagnostic + "\n"))?
       await Cli.exit(1)
       Ok(())

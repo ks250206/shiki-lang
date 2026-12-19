@@ -9,7 +9,8 @@ module suggest
 pub fn edit_distance(a: Array[Char], b: Array[Char]) -> Int {
   let width = b.len() + 1
   let mut before: Array[Int] = Array.filled(width, 0)
-  let mut previous: Array[Int] = Array.from_fn(width, fn(j: Int) { j })
+  let mut previous: Array[Int] = []
+  for j in 0..<width { previous = previous.push(j) }
   let mut current: Array[Int] = Array.filled(width, 0)
   for i in 1..=a.len() {
     current[0] = i

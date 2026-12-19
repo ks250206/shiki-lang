@@ -10,7 +10,6 @@ import lower
 import native_clif
 import parser
 import resolve
-import determinism
 
 fn parent(path: String) -> String {
   let parts = path.replace("\\", "/").split("/")
@@ -37,13 +36,15 @@ async fn load(entry: String) -> Result[Package, String] effects { Async, FileSys
     if !seen.contains(key) {
       seen = seen.insert(key)
       let mut path = entry
+      let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
       if key != "@" {
-        let base = parent(entry) + key.replace(".", "/")
-        path = if await Fs.exists(base + ".shiki")? { base + ".shiki" } else { base + "/mod.shiki" }
+        let base = key.replace(".", "/")
+        logical = if await Fs.exists(parent(entry) + base + ".shiki")? { base + ".shiki" } else { base + "/mod.shiki" }
+        path = parent(entry) + logical
       }
       let source = if entry == "-" { await Cli.stdin()? } else { await Fs.read_text(path)? }
       sources = sources.push((key, source))
-      files = files.push((determinism.relative(path, parent(entry)), source))
+      files = files.push((logical, source))
       let tree = parser.parse_syntax(source).map_err(fn(d) { ast.diagnostic(d) })?
       if entry != "-" {
         for imp in tree.imports.iter().rev() { pending = pending.push(imp.path) }
@@ -84,14 +85,18 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   let mut prefix = ""
   let mut save = ""
   let mut emit = "exe"
+  let mut profile = "user"
+  let mut host = ""
   let mut i = 1
   while i < args.len() {
     let arg = args[i]
     i += 1
-    if ["-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit"].contains(arg) {
+    if ["-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit", "--profile", "--compiler-host"].contains(arg) {
       let value = args.get(i).ok_or("missing value for " + arg)?
       i += 1
       match arg {
+        "--profile" => { profile = value },
+        "--compiler-host" => { host = value },
         "-o" => { out = value },
         "--cc" => { cc = value },
         "--target-env" => { target = value },
@@ -114,17 +119,38 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   if save != "" && (action != "build" || emit != "exe" || save == out) {
     return Err("--save-temps requires build and a separate new directory")
   }
+  let bootstrap = profile == "compiler-bootstrap"
+  if (!bootstrap && (profile != "user" || host != "")) || (bootstrap && (action != "build" || host == "")) {
+    return Err("SHK-B001 compiler-bootstrap requires build --profile compiler-bootstrap --compiler-host LIB")
+  }
+  if bootstrap && !(await Fs.exists(host)?) {
+    return Err("SHK-B002 missing compiler host")
+  }
   let pkg = await load(entry)?
   if action == "check" {
     let _ = check.check_package(pkg.sources).map_err(problem)?
     return Ok(())
   }
-  let program = lower.package(pkg.sources).map_err(problem)?
+  let mut files = pkg.files
+  let program = if bootstrap {
+    let prelude = await Fs.read_text("\0prelude")?
+    files = files.push(("<prelude>", prelude))
+    lower.package_with(pkg.sources.push(("<prelude>", prelude)), true).map_err(problem)?
+  } else { match lower.package(pkg.sources) {
+    Ok(p) => p,
+    Err(d) if d.code == "SHK-B001" && (d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array.")) => {
+      let prelude = await Fs.read_text("\0prelude")?
+      files = files.push(("<prelude>", prelude))
+      lower.package(pkg.sources.push(("<prelude>", prelude))).map_err(problem)?
+    },
+    Err(d) => return Err(problem(d)),
+  }
+  }
   if out.to_lower().ends_with(".shiki") || out == entry {
     return Err("SHK-B002 refusing source output")
   }
   if prefix == "" { prefix = parent(out) + ".shiki" }
-  let request = core_json.request(program, pkg.files)
+  let request = if emit == "core" { "" } else { core_json.request(program, files, bootstrap) }
   if emit == "core" || emit == "core-json" {
     let text = if emit == "core" { dump.core(program) } else { request }
     if out == "" {
@@ -145,7 +171,7 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
     }
     return Ok(())
   }
-  let plan = native_clif.describe(program)?
+  let plan = if bootstrap && emit != "clif" { "" } else { native_clif.describe(program, bootstrap)? }
   if action == "run" {
     let dir = await Fs.create_temp_dir(prefix)?
     defer {
@@ -164,5 +190,9 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   }
   let mut options = ["link", out, cc, target, prefix, emit, plan]
   if save != "" { options = options.push(save).push(dump.core(program)) }
+  if bootstrap {
+    if save == "" { options = options.push("").push("") }
+    options = options.push(host)
+  }
   await link.build(request, options)
 }

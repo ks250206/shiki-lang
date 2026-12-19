@@ -713,83 +713,94 @@ struct Width {
   name: String,
   min: String,
   max: String,
-  positive: U128,
-  negative: U128,
+  positive: String,
+  negative: String,
 }
 
 fn widths() -> Array[Width] {
   [
-    Width { suffix: "i8", name: "I8", min: "-128", max: "127", positive: 127u128, negative: 128u128 },
+    Width { suffix: "i8", name: "I8", min: "-128", max: "127", positive: "127", negative: "128" },
     Width {
       suffix: "i16",
       name: "I16",
       min: "-32768",
       max: "32767",
-      positive: 32767u128,
-      negative: 32768u128,
+      positive: "32767",
+      negative: "32768",
     },
     Width {
       suffix: "i32",
       name: "I32",
       min: "-2147483648",
       max: "2147483647",
-      positive: 2147483647u128,
-      negative: 2147483648u128,
+      positive: "2147483647",
+      negative: "2147483648",
     },
     Width {
       suffix: "i128",
       name: "I128",
       min: "-170141183460469231731687303715884105728",
       max: "170141183460469231731687303715884105727",
-      positive: 170141183460469231731687303715884105727u128,
-      negative: 170141183460469231731687303715884105728u128,
+      positive: "170141183460469231731687303715884105727",
+      negative: "170141183460469231731687303715884105728",
     },
-    Width { suffix: "u8", name: "U8", min: "0", max: "255", positive: 255u128, negative: 0u128 },
-    Width { suffix: "u16", name: "U16", min: "0", max: "65535", positive: 65535u128, negative: 0u128 },
+    Width { suffix: "u8", name: "U8", min: "0", max: "255", positive: "255", negative: "0" },
+    Width { suffix: "u16", name: "U16", min: "0", max: "65535", positive: "65535", negative: "0" },
     Width {
       suffix: "u32",
       name: "U32",
       min: "0",
       max: "4294967295",
-      positive: 4294967295u128,
-      negative: 0u128,
+      positive: "4294967295",
+      negative: "0",
     },
     Width {
       suffix: "u64",
       name: "U64",
       min: "0",
       max: "18446744073709551615",
-      positive: 18446744073709551615u128,
-      negative: 0u128,
+      positive: "18446744073709551615",
+      negative: "0",
     },
     Width {
       suffix: "u128",
       name: "U128",
       min: "0",
       max: "340282366920938463463374607431768211455",
-      positive: 340282366920938463463374607431768211455u128,
-      negative: 0u128,
+      positive: "340282366920938463463374607431768211455",
+      negative: "0",
     },
   ]
 }
 
 // `from_str_radix` of `digits` (no sign, no `_`) as a magnitude no larger
 // than `limit`.
-fn magnitude(digits: String, base: Int, limit: U128) -> Option[U128] {
+// Keep canonical decimal digits. Even the largest literal needs at most
+// 39 digits, and a carry is always smaller than the input radix.
+fn magnitude(digits: String, base: Int, limit: String) -> Option[String] {
   if digits.is_empty() {
     return None
   }
-  let radix = base.to_u128()?
-  let mut value = 0u128
+  let mut value = "0"
   for c in digits.chars() {
-    let d = c.to_digit(base)?
-    value = value.checked_mul(radix)?.checked_add(d.to_u128()?)?
+    let mut carry = c.to_digit(base)?
+    let mut next = ""
+    for digit in value.chars().rev() {
+      let n = (digit.to_int() - 48) * base + carry
+      next = (n % 10).to_string() + next
+      carry = n / 10
+    }
+    if carry > 0 { next = carry.to_string() + next }
+    if next.len() > limit.len() || (next.len() == limit.len() && next > limit) {
+      return None
+    }
+    value = next
   }
-  if value > limit { None } else { Some(value) }
+  Some(value)
 }
 
-fn signed(negative: Bool, value: U128) -> String {
-  if negative && value != 0u128 { "-" + value.to_string() } else { value.to_string() }
+fn signed(negative: Bool, value: String) -> String {
+  if negative && value != "0" { "-" + value } else { value }
 }
 
 fn decode_number(token: Token, s: String, negative: Bool) -> Result[Literal, String] {
@@ -857,7 +868,7 @@ fn decode_number(token: Token, s: String, negative: Bool) -> Result[Literal, Str
   }
   match width {
     None => {
-      let limit = if negative { 9223372036854775808u128 } else { 9223372036854775807u128 }
+      let limit = if negative { "9223372036854775808" } else { "9223372036854775807" }
       let range = " is out of range for Int (-9223372036854775808..=9223372036854775807)"
       let value = magnitude(plain, base, limit).ok_or(sign + s + range)?
       let text = signed(negative, value)

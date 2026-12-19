@@ -20,92 +20,64 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
     Box::pin(async move {
         let arg = |i: usize| text(&a[i]);
         let result = (|| -> io::Result<V> {
-            match name {
-                "Cli.stdin" => return io::read_to_string(io::stdin()).map(string),
-                "Cli.stderr" => eprint!("{}", arg(0)),
-                "Env.list" => return Ok(V::array(vec![], span).unwrap()),
-                "Fs.read_text" => return fs::read_to_string(arg(0)).map(string),
-                "Fs.write_text" => fs::write(arg(0), arg(1))?,
-                "Fs.exists" => {
-                    return Ok(V::Lit(Literal::Bool(
-                        Path::new(arg(0)).symlink_metadata().is_ok(),
-                    )));
-                }
-                "Fs.rename" => fs::rename(arg(0), arg(1))?,
-                "Fs.create_temp_dir" => {
-                    let dir = format!(
-                        "{}-{}-{}",
-                        arg(0),
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_nanos()
-                    );
-                    let mut builder = fs::DirBuilder::new();
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::DirBuilderExt;
-                        builder.mode(0o700);
-                    }
-                    builder.create(&dir)?;
-                    return Ok(string(dir));
-                }
-                "Fs.remove_temp" => fs::remove_dir_all(arg(0))?,
-                "Fs.metadata" => {
-                    let m = fs::symlink_metadata(arg(0))?;
-                    return Ok(V::record(
-                        "@host::FileMetadata",
-                        [
-                            (
-                                "kind".into(),
-                                string(if m.is_file() { "file" } else { "other" }.into()),
-                            ),
-                            ("size".into(), int(m.len() as i64)),
-                            ("modified_ms".into(), int(0)),
-                        ]
-                        .into(),
-                        span,
-                    )
-                    .unwrap());
-                }
-                "Process.spawn" => {
-                    let mut command = std::process::Command::new(arg(0));
-                    for pair in items(&a[3]) {
-                        let V::Variant(_, fields, _) = pair else { unreachable!() };
-                        command.env(text(&fields[0]), text(&fields[1]));
-                    }
-                    let output = command
-                        .args(items(&a[1]).iter().map(text))
-                        .output()?;
-                    return Ok(V::record(
-                        "@host::ProcessOutput",
-                        [
-                            ("code".into(), int(output.status.code().unwrap_or(1).into())),
-                            (
-                                "stdout".into(),
-                                string(String::from_utf8_lossy(&output.stdout).into_owned()),
-                            ),
-                            (
-                                "stderr".into(),
-                                string(String::from_utf8_lossy(&output.stderr).into_owned()),
-                            ),
-                        ]
-                        .into(),
-                        span,
-                    )
-                    .unwrap());
-                }
-                "link::shiki_emit_v1" => {
-                    let path: Vec<_> = items(&a[0]).iter().map(V::integer).collect();
-                    // SAFETY: the scalar vector lives for the duration of the call.
-                    return Ok(int(unsafe {
-                        shiki_compiler::shiki_emit_v1(path.as_ptr(), path.len())
-                    }));
-                }
-                _ => unreachable!(),
+            if name == "link::shiki_emit_v1" {
+                let path: Vec<_> = items(&a[0]).iter().map(V::integer).collect();
+                let dir: String = path
+                    .iter()
+                    .map(|&c| char::from_u32(c as u32).unwrap())
+                    .collect();
+                fs::write(
+                    Path::new(&dir).join("bridge.sha256"),
+                    env!("SHIKI_BRIDGE_SHA256"),
+                )?;
+                // SAFETY: the scalar vector lives for the duration of the call.
+                return Ok(int(unsafe {
+                    shiki_compiler::shiki_emit_v1(path.as_ptr(), path.len())
+                }));
             }
-            Ok(UNIT)
+            let flags = if name == "Process.spawn" {
+                items(&a[1])
+            } else {
+                vec![]
+            };
+            let mut args = Vec::new();
+            if name == "Process.spawn" {
+                args.extend([arg(0), arg(4)]);
+                args.extend(flags.iter().map(text));
+            } else {
+                args.extend(a.iter().map(text));
+            }
+            let fields = shiki_compiler::compiler_host::invoke(name, &args)?;
+            let number = |i: usize| int(fields[i].parse().unwrap());
+            let field = |i: usize| string(fields[i].clone());
+            Ok(match name {
+                "Cli.stdin" | "Fs.read_text" | "Fs.create_temp_dir" => field(0),
+                "Fs.exists" => V::Lit(Literal::Bool(fields[0] == "true")),
+                "Env.list" => V::array(vec![], span).unwrap(),
+                "Fs.metadata" => V::record(
+                    "@host::FileMetadata",
+                    [
+                        ("kind".into(), field(0)),
+                        ("size".into(), number(1)),
+                        ("modified_ms".into(), number(2)),
+                    ]
+                    .into(),
+                    span,
+                )
+                .unwrap(),
+                "Process.spawn" => V::record(
+                    "@host::ProcessOutput",
+                    [
+                        ("code".into(), number(0)),
+                        ("stdout".into(), field(1)),
+                        ("stderr".into(), field(2)),
+                    ]
+                    .into(),
+                    span,
+                )
+                .unwrap(),
+                _ => UNIT,
+            })
         })();
         match result {
             Ok(v) => V::variant("Ok", vec![v], span),

@@ -529,7 +529,11 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
 pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] {
   let (_, entry) = sources[0]
   let l = Loader { sources, modules: [None], active: Set.new(), ids: Map.new() }
-  let l = visit(l, entry, 0, "@", None)?
+  let mut l = visit(l, entry, 0, "@", None)?
+  if let Some(prelude) = source_of(l, "<prelude>") {
+    let id = l.modules.len()
+    l = visit(Loader { modules: l.modules.push(None), ..l }, prelude, id, "<prelude>", None)?
+  }
   let mut modules: Array[Module] = []
   for m in l.modules { modules = modules.push(m.unwrap()) }
   Ok(modules)

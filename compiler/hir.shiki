@@ -13,6 +13,8 @@ pub struct Method { pub owner: String, pub interface: String, pub member: String
 pub struct Package {
   pub g: resolve.Globals,
   pub roots: Int,
+  pub by_decl: Map[String, Int],
+  pub by_name: Map[String, Int],
   pub method_module: Int,
   pub methods: Array[Method],
   pub traits: Array[ir.Named],
@@ -33,7 +35,7 @@ pub fn reject(s: ir.Span, feature: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: s.file, start: s.start, end: s.end }, "unsupported Core " + feature)
 }
 
-pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
+pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
@@ -105,7 +107,15 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
     ds = ds.insert(resolve.key(l), resolve.key(d))
     spans = spans.insert(resolve.key(d), ir.Span { file: d.file, start: d.start, end: d.end })
   }
-  Ok(Package { g: c.g, roots, method_module, methods, traits, slots, spans, table: shapes.collect(c.g, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  let mut by_decl: Map[String, Int] = Map.new()
+  let mut by_name: Map[String, Int] = Map.new()
+  for i in 0..<functions.len() {
+    let f = functions[i]
+    let id = resolve.key(f.decl)
+    if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
+    if i < roots { by_name = by_name.insert(f.name, i) }
+  }
+  Ok(Package { by_decl, by_name, g: c.g, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, c.g, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

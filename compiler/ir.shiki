@@ -38,14 +38,15 @@ pub fn is_synthetic(span: Span) -> Bool {
 // Compare them with `below` and `before` and print them with `index_text`,
 // never with `<` or `to_string`, so the order and the digits stay Rust's.
 
-const TWO_64: I128 = 18446744073709551616i128
-
 // The decimal digits of the unsigned index `n`.
 pub fn index_text(n: Int) -> String {
   if n >= 0 {
     n.to_string()
   } else {
-    (I128.from(n) + TWO_64).to_string()
+    // Add 2^63 to the low 63 bits, one decimal limb at a time.
+    let low = n - Int.MIN
+    let digit = low % 10 + 8
+    (922337203685477580 + low / 10 + digit / 10).to_string() + (digit % 10).to_string()
   }
 }
 
@@ -80,16 +81,21 @@ pub fn ascending(s: Set[Int]) -> Array[Int] {
 
 // Decimal digits as an unsigned index, or an error past U64.MAX.
 pub fn unsigned(text: String) -> Result[Int, String] {
-  let mut acc: I128 = 0i128
+  let mut acc = 0
   for c in text.chars() {
-    acc = acc * 10i128 + I128.from(c.to_int() - '0'.to_int())
-    if acc >= TWO_64 {
+    let d = c.to_int() - 48
+    if d < 0 || d > 9 || acc < 0 || acc > 1844674407370955161 || (acc == 1844674407370955161 && d > 5) {
       return Err("number out of range: " + text)
     }
+    if acc > 922337203685477580 {
+      acc = Int.MIN + (acc - 922337203685477581) * 10 + 2 + d
+    } else if acc == 922337203685477580 && d >= 8 {
+      acc = Int.MIN + (d - 8)
+    } else {
+      acc = acc * 10 + d
+    }
   }
-  let held = if acc > I128.from(Int.MAX) { acc - TWO_64 } else { acc }
-  let n: Result[Int, String] = Int.try_from(held)
-  n.map_err(fn(_) { "number out of range: " + text })
+  Ok(acc)
 }
 
 pub struct Named {
@@ -378,6 +384,13 @@ pub fn behavior(op: Op) -> Behavior {
 // one type `T` that operand 0 fixes.
 pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
   [
+    ("f64.bits", ["F64"], "Int", false),
+    ("f64.from_bits", ["Int"], "F64", false),
+    ("int.unsigned_text", ["Int"], "String", true),
+    ("f64.to_f32", ["F64"], "F64", false),
+    ("f64.to_f16", ["F64"], "F64", false),
+    ("f64.to_bf16", ["F64"], "F64", false),
+    ("f64.is_infinite", ["F64"], "Bool", false),
     ("f64.add", ["F64", "F64"], "F64", false),
     ("f64.sub", ["F64", "F64"], "F64", false),
     ("f64.mul", ["F64", "F64"], "F64", false),

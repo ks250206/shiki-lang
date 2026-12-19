@@ -38,7 +38,8 @@ enum {
      `owner != NULL` is `Some(x)`, with x's own fields kept in place. */
   NICHE_OPT,
   NICHE_OK,
-  NICHE_ERR
+  NICHE_ERR,
+  CHARACTER = 35, FLOAT64 = 79
 };
 struct Header {
   size_t strong;

@@ -470,9 +470,61 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut data = vec![];
         let mut imm = 0;
         let op = match &i.op {
-            Op::Intrinsic(..)
-            | Op::Handle(..)
-            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+            Op::Literal(Literal::F64(bits)) => {
+                imm = *bits as i64;
+                79
+            }
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitAnd, _) => 51,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitOr, _) => 52,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitXor, _) => 53,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphabetic, _) => 54,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsNumeric, _) => 55,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphanumeric, _) => 56,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsUppercase, _) => 57,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsLowercase, _) => 58,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntUnsignedText, _) => 59,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Bits, _) => 60,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64FromBits, _) => 61,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF32, _) => 62,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF16, _) => 63,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToBF16, _) => 64,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsInfinite, _) => 65,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Add, _) => 66,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sub, _) => 67,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Mul, _) => 68,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Div, _) => 69,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Rem, _) => 70,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Neg, _) => 71,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Pow, _) => 72,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsFinite, _) => 73,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Parse, _) => 74,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Parses, _) => 75,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntToF64, _) => 76,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToInt, _) => 77,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsNan, _) => 78,
+            Op::Literal(Literal::Char(c)) => {
+                imm = i64::from(u32::from(*c));
+                35
+            }
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharCode, _) => 36,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharFrom, _) => 37,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsWhitespace, _) => 38,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntShl, _) => 39,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntShr, _) => 40,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::StrByte, _) => 41,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ValueEq, _) => 42,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ValueCmp, _) => 43,
+            Op::Intrinsic(
+                ir::intrinsic::Intrinsic::ValueText | ir::intrinsic::Intrinsic::F64Text,
+                _,
+            ) => 48,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::StrUpper, _) => 49,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::StrLower, _) => 50,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ValueNests, _) => 44,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::TrapText, _) => 45,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::StrBytes, _) => 46,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::StrFromBytes, _) => 47,
+            Op::Intrinsic(..) | Op::Handle(..) => {
                 return Err(crate::native_codegen::Error::Unsupported(ir::Unsupported {
                     span: i.result.span,
                     feature: "native operation",
@@ -589,6 +641,23 @@ impl<M: Module> Slots<'_, '_, M> {
                 if matches!(i.op, Op::Push(..)) { 18 } else { 17 }
             }
             Op::Perform(k, _) => {
+                let name = &p.operations[k.0].item.name;
+                if let Some(index) = crate::native_codegen::COMPILER_HOST
+                    .iter()
+                    .position(|x| x == name)
+                {
+                    let site = self
+                        .body
+                        .site(i.result.span, i.result.id.0, 0, &args, &[])?;
+                    let op = self.body.number(index);
+                    return Ok(self
+                        .body
+                        .helper(
+                            "shiki_host_v1_perform",
+                            &[self.body.ctx, self.frame, site, op],
+                        )
+                        .unwrap());
+                }
                 imm = ir::CONSOLE
                     .iter()
                     .position(|s| *s == p.operations[k.0].item.name)

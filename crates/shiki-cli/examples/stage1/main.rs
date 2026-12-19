@@ -62,9 +62,23 @@ fn build() {
             }
         }
     }
-    let library = library.expect("shiki_compiler rlib");
+    // A concurrent cargo build may replace the unversioned library while
+    // rustc is compiling the generated source. Pin the bytes it will link.
+    let source_library = library.expect("shiki_compiler rlib");
+    let library = dir.path().join("libshiki_compiler.rlib");
+    fs::copy(source_library, &library).unwrap();
+    use sha2::{Digest, Sha256};
     let mut rustc = Command::new("rustc");
-    rustc.args(["--edition=2024", "-Awarnings"]);
+    rustc.env(
+        "SHIKI_BRIDGE_SHA256",
+        format!("{:x}", Sha256::digest(fs::read(&library).unwrap())),
+    );
+    rustc.args([
+        "--edition=2024",
+        "-Awarnings",
+        "-Copt-level=1",
+        "-Ccodegen-units=64",
+    ]);
     for dir in dirs {
         rustc.arg("-L").arg(dir);
     }

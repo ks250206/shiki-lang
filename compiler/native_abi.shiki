@@ -14,7 +14,7 @@ fn owned(kind: String, words: String) -> Slot { Slot { kind, words, heap: true }
 
 pub fn excluded(t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.F64 | ir.Ty.Char => true,
+    ir.Ty.F64 => true,
     ir.Ty.Array(a) => excluded(a),
     ir.Ty.Slice(a) => excluded(a),
     ir.Ty.Adt(_, ts) => ts.iter().any(excluded),
@@ -57,13 +57,15 @@ fn payload(p: ir.Program, t: ir.Ty) -> String {
   }
 }
 
-pub fn slot(p: ir.Program, t: ir.Ty) -> Result[Slot, String] {
-  if excluded(t) {
-    return Err("SHK-B001 F64 or Char")
+pub fn slot(p: ir.Program, t: ir.Ty, bootstrap: Bool) -> Result[Slot, String] {
+  if !bootstrap && excluded(t) {
+    return Err("SHK-B001 F64")
   }
   match t {
     ir.Ty.Unit => Ok(immediate("Unit", "")),
     ir.Ty.Bool => Ok(immediate("Number", "i8")),
+    ir.Ty.F64 => Ok(immediate("Number", "f64")),
+    ir.Ty.Char => Ok(immediate("Number", "i32")),
     ir.Ty.Int => Ok(immediate("Number", "i64")),
     ir.Ty.String => Ok(owned("String", "ptr")),
     ir.Ty.Array(_) => Ok(owned("Array", "ptr")),

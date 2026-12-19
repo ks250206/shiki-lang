@@ -540,19 +540,29 @@ pub fn int_pow(base: Int, exponent: Int) -> Option[Int] {
     return None
   }
   let mut result = 1
-  for _ in 0..<exponent { result = result.checked_mul(base)? }
+  for _ in 0..<exponent { result = int_op("*", result, base)? }
   Some(result)
 }
 
 // Checked `i64` arithmetic of both evaluators; None is an overflow.
 fn int_op(op: String, a: Int, b: Int) -> Option[Int] {
   match op {
-    "+" => a.checked_add(b),
-    "-" => a.checked_sub(b),
-    "*" => a.checked_mul(b),
+    "+" => if (b > 0 && a > Int.MAX - b) || (b < 0 && a < Int.MIN - b) { None } else { Some(a + b) },
+    "-" => if (b > 0 && a < Int.MIN + b) || (b < 0 && a > Int.MAX + b) { None } else { Some(a - b) },
+    "*" => {
+      if a == 0 || b == 0 {
+        return Some(0)
+      }
+      let overflow = if a > 0 {
+        if b > 0 { a > Int.MAX / b } else { b < Int.MIN / a }
+      } else {
+        if b > 0 { a < Int.MIN / b } else { a < Int.MAX / b }
+      }
+      if overflow { None } else { Some(a * b) }
+    },
     "**" => int_pow(a, b),
-    "/" => a.checked_div(b),
-    "%" => a.checked_rem(b),
+    "/" => if b == 0 || (a == Int.MIN && b == -1) { None } else { Some(a / b) },
+    "%" => if b == 0 || (a == Int.MIN && b == -1) { None } else { Some(a % b) },
     "&" => Some(a & b),
     "|" => Some(a | b),
     "^" => Some(a ^ b),
@@ -581,7 +591,7 @@ fn eval(trees: Array[Tree], run: Run, id: Int) -> Result[(Run, Data), Diagnostic
     Node.UnaryNode(op, a) => {
       let (run, value) = eval(trees, run, a)?
       let out = match value {
-        Data.IntData(n) if op == "-" => Data.IntData(n.checked_neg().ok_or(overflow)?),
+        Data.IntData(n) if op == "-" => Data.IntData(int_op("-", 0, n).ok_or(overflow)?),
         Data.IntData(n) => Data.IntData(not(n)),
         Data.BoolData(b) => Data.BoolData(!b),
         other => other,
@@ -1318,7 +1328,7 @@ fn expr(st: St, id: Int, depth: Int) -> Result[(St, Constant), Diagnostic] {
       let (st, value) = expr(st, a, depth + 1)?
       let value = scalar(value, st.arena[a].span)?
       let out = match value {
-        Literal.Int(n) if op == "-" => Literal.Int(n.checked_neg().ok_or(arithmetic(e.span, "const Int overflow"))?),
+        Literal.Int(n) if op == "-" => Literal.Int(int_op("-", 0, n).ok_or(arithmetic(e.span, "const Int overflow"))?),
         Literal.Float(x) if op == "-" => Literal.Float(-x),
         Literal.Bool(b) if op == "!" => Literal.Bool(!b),
         Literal.Int(n) if op == "~" => Literal.Int(not(n)),
@@ -2906,7 +2916,8 @@ fn item_bytes(items: Array[Value]) -> Int {
 
 fn check_finite(v: Value, origin: Span) -> Result[Unit, Diagnostic] {
   match v.form {
-    ExprKind.Lit(Literal.Float(x)) | ExprKind.Lit(Literal.Narrow(_, x)) if !x.is_finite() => return Err(arithmetic(origin, "comptime floating-point result must be finite")),
+    ExprKind.Lit(Literal.Float(x)) if !x.is_finite() => return Err(arithmetic(origin, "comptime floating-point result must be finite")),
+    ExprKind.Lit(Literal.Narrow(_, x)) if !x.is_finite() => return Err(arithmetic(origin, "comptime floating-point result must be finite")),
     _ => (),
   }
   for item in v.items { check_finite(item, origin)? }

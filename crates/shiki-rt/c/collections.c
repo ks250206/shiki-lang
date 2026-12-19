@@ -107,11 +107,22 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   size_t n = s->n;
   Header *h;
   char msg[160];
+#ifdef SHIKI_BOOTSTRAP_NUMBERS
+  if ((op >= 60 && op <= 78) || (op == 29 && a.kind == FLOAT64)) {
+    *out = zero;
+    out->kind = op == 60 || op == 77 ? INTEGER :
+        op == 29 || op == 65 || op == 73 || op == 75 || op == 78 ? BOOLEAN : FLOAT64;
+    out->word = SHIKI_BOOTSTRAP_NUMBERS(op, x, y, s->imm, a.ptr, a.u.len);
+    return 0;
+  }
+#endif
   if (op >= 22 && op <= 29) {
     *out = zero;
     return scalar(ctx, s, out, op, x, y);
   }
   switch (op) {
+  case FLOAT64:
+  case CHARACTER:
   case UNIT:
   case INTEGER:
   case BOOLEAN:
@@ -284,7 +295,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   }
   case 19: {
     FILE *file = s->imm == 2 ? stderr : stdout;
-    Sink sink = {ctx, file};
+    Sink sink = {.ctx = ctx, .stream = file};
     if (!show(&sink, a))
       goto oom;
     if (s->imm)
@@ -351,6 +362,128 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       out->kind = NICHE_OPT;
       return 0;
     }
+  case 36: // char.code
+    z = x;
+    break;
+  case 37: // char.from
+    if (x < 0 || x > 0x10ffff || (x >= 0xd800 && x <= 0xdfff))
+      return report(ctx, s, 3, "invalid Unicode scalar");
+    *out = zero;
+    out->kind = CHARACTER;
+    out->word = x;
+    return 0;
+  case 38: // Unicode White_Space
+    *out = zero;
+    out->kind = BOOLEAN;
+    out->word = (x >= 9 && x <= 13) || x == 32 || x == 0x85 || x == 0xa0 ||
+                x == 0x1680 || (x >= 0x2000 && x <= 0x200a) ||
+                x == 0x2028 || x == 0x2029 || x == 0x202f ||
+                x == 0x205f || x == 0x3000;
+    return 0;
+  case 39:
+    z = (int64_t)((uint64_t)x << ((uint64_t)y & 63));
+    break;
+  case 40:
+    z = x >> ((uint64_t)y & 63);
+    break;
+  case 41:
+    if (y < 0 || (uint64_t)y >= a.u.len)
+      goto bounds;
+    z = ((const unsigned char *)a.ptr)[y];
+    break;
+  case 42:
+  case 43: {
+    if (!value_compare(a, b, &z)) goto oom;
+    if (op == 43)
+      break;
+    *out = zero;
+    out->kind = BOOLEAN;
+    out->word = z == 0;
+    return 0;
+  }
+  case 44:
+    *out = zero;
+    out->kind = BOOLEAN;
+    out->word = depth(a) < SHIKI_VALUE_DEPTH;
+    return 0;
+  case 45: {
+    // WgFail carries the diagnostic code and the complete message.
+    const char *text = a.ptr;
+    U code = 9;
+    if (a.u.len >= 9 && !memcmp(text, "SHK-R005 ", 9))
+      code = 4;
+    size_t skip = code == 4 ? 9 : 0;
+    Trap trap = {code, s->span, text + skip, a.u.len - skip, ctx->frame};
+    return shiki_rt_trap(ctx, &trap);
+  }
+  case 46:
+  case 47: {
+    size_t len = a.u.len;
+    if (op == 46) {
+      if (y < 0 || c.word < y || (uint64_t)c.word > len)
+        goto bounds;
+      len = (size_t)(c.word - y);
+    }
+    h = allocate(f, len, 1);
+    if (!h)
+      goto oom;
+    unsigned char *bytes = (unsigned char *)h->fields;
+    if (op == 46) {
+      memcpy(bytes, (const unsigned char *)a.ptr + y, len);
+    } else {
+      for (size_t i = 0; i < len; ++i)
+        bytes[i] = (unsigned char)((const Slot *)a.ptr)[i].word;
+    }
+    *out = zero;
+    out->kind = TEXT;
+    out->owner = h;
+    out->ptr = bytes;
+    out->u.len = len;
+    return 0;
+  }
+  case 51: z = x & y; break;
+  case 52: z = x | y; break;
+  case 53: z = x ^ y; break;
+  case 54: case 55: case 56: case 57: case 58: {
+    size_t lo = 0, hi = sizeof properties / sizeof properties[0];
+    while (lo + 1 < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      if (properties[mid].start <= (uint32_t)x) lo = mid;
+      else hi = mid;
+    }
+    *out = zero;
+    out->kind = BOOLEAN;
+    out->word = (properties[lo].mask >> (op - 54)) & 1;
+    return 0;
+  }
+  case 59: {
+    size_t len = (size_t)snprintf(msg, sizeof msg, "%" PRIu64, (uint64_t)x);
+    h = allocate(f, len, 1);
+    if (!h) goto oom;
+    memcpy(h->fields, msg, len);
+    *out = zero;
+    out->kind = TEXT;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = len;
+    return 0;
+  }
+  case 48:
+  case 49:
+  case 50: {
+    Sink sink = {.ctx = ctx};
+    int ok = op == 48 ? show(&sink, a) : change_case(&sink, a, op == 49);
+    h = ok && !sink.failed ? allocate(f, sink.used, 1) : NULL;
+    if (h && sink.used) memcpy(h->fields, sink.buffer, sink.used);
+    free(sink.buffer);
+    if (!h) goto oom;
+    *out = zero;
+    out->kind = TEXT;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = sink.used;
+    return 0;
+  }
   case 34:
     /* IsVariant on a niche option: imm is 1 for `Some`, 0 for `None`. */
     *out = zero;

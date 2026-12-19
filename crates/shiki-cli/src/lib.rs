@@ -15,9 +15,32 @@ use std::{fs, path::Path};
 #[serde(deny_unknown_fields)]
 struct Input {
     abi: u32,
+    #[serde(default)]
+    profile: Profile,
+    #[serde(default)]
+    host_abi: Option<u32>,
+    #[serde(default, rename = "optimization")]
+    _optimization: Optimization,
     sources: Vec<(String, String)>,
     core: ir::Program<ir::core::Function>,
 }
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Profile {
+    #[default]
+    User,
+    CompilerBootstrap,
+}
+
+#[derive(Default, serde::Deserialize)]
+enum Optimization {
+    #[default]
+    #[serde(rename = "default-v1")]
+    DefaultV1,
+}
+
+pub mod compiler_host;
 
 type Failure = (i64, String);
 
@@ -41,6 +64,24 @@ fn emit(dir: &Path) -> Result<(), Failure> {
             ),
         ));
     }
+    let host = match input.profile {
+        Profile::User => None,
+        Profile::CompilerBootstrap => Some(1),
+    };
+    if input.host_abi != host {
+        return Err((4, "compiler host ABI mismatch".into()));
+    }
+    for op in &input.core.operations {
+        let name = op.item.name.as_str();
+        let console = matches!(
+            name,
+            "Console.print" | "Console.println" | "Console.eprintln"
+        );
+        let allowed = native_codegen::COMPILER_HOST.contains(&name);
+        if !(console || host.is_some() && allowed) {
+            return Err((3, format!("unsupported operation: {name}")));
+        }
+    }
     if input.sources.len() != input.core.source_file_count {
         return Err((2, "sources length differs from source_file_count".into()));
     }
@@ -57,10 +98,11 @@ fn emit(dir: &Path) -> Result<(), Failure> {
         (2, reason)
     })?;
     let mut clif = dir.join("emit-clif").is_file().then(String::new);
-    let bytes = native_codegen::verified_object_with_clif(
+    let bytes = native_codegen::bridge_object(
         &verified,
         |frames, sites| table::table(&input.sources, frames, sites),
         clif.as_mut(),
+        host.is_some(),
     )
     .map_err(|e| {
         let reason = match e {
@@ -77,9 +119,14 @@ fn emit(dir: &Path) -> Result<(), Failure> {
     }
     let target = if cfg!(target_env = "msvc") {
         "msvc"
+    } else if cfg!(all(windows, target_env = "gnu")) {
+        "mingw"
     } else {
         std::env::consts::OS
     };
+    if host.is_some() {
+        write(dir, "compiler_host.c", include_bytes!("compiler_host.c"))?;
+    }
     write(dir, "target", target.as_bytes())?;
     write(dir, "program.o", &bytes)?;
     write(dir, "runtime.c", shiki_rt::c_runtime_source().as_bytes())

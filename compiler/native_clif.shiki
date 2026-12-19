@@ -3,6 +3,7 @@ module native_clif
 // The staged ABI plan precedes the final Cranelift listing as comments.
 // Block arguments include dominating owners needed by successors or unwind.
 import ir
+import core_json
 import native_abi as abi
 import verify
 import dump
@@ -108,6 +109,51 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Literal(ir.Literal.Unit) => 0,
     ir.Op.Literal(ir.Literal.Int(_)) => 1,
     ir.Op.Literal(ir.Literal.Bool(_)) => 2,
+    ir.Op.Literal(ir.Literal.F64(_)) => 79,
+    ir.Op.Intrinsic("int.bit_and", _) => 51,
+    ir.Op.Intrinsic("int.bit_or", _) => 52,
+    ir.Op.Intrinsic("int.bit_xor", _) => 53,
+    ir.Op.Intrinsic("char.is_alphabetic", _) => 54,
+    ir.Op.Intrinsic("char.is_numeric", _) => 55,
+    ir.Op.Intrinsic("char.is_alphanumeric", _) => 56,
+    ir.Op.Intrinsic("char.is_uppercase", _) => 57,
+    ir.Op.Intrinsic("char.is_lowercase", _) => 58,
+    ir.Op.Intrinsic("int.unsigned_text", _) => 59,
+    ir.Op.Intrinsic("f64.bits", _) => 60,
+    ir.Op.Intrinsic("f64.from_bits", _) => 61,
+    ir.Op.Intrinsic("f64.to_f32", _) => 62,
+    ir.Op.Intrinsic("f64.to_f16", _) => 63,
+    ir.Op.Intrinsic("f64.to_bf16", _) => 64,
+    ir.Op.Intrinsic("f64.is_infinite", _) => 65,
+    ir.Op.Intrinsic("f64.add", _) => 66,
+    ir.Op.Intrinsic("f64.sub", _) => 67,
+    ir.Op.Intrinsic("f64.mul", _) => 68,
+    ir.Op.Intrinsic("f64.div", _) => 69,
+    ir.Op.Intrinsic("f64.rem", _) => 70,
+    ir.Op.Intrinsic("f64.neg", _) => 71,
+    ir.Op.Intrinsic("f64.pow", _) => 72,
+    ir.Op.Intrinsic("f64.is_finite", _) => 73,
+    ir.Op.Intrinsic("f64.parse", _) => 74,
+    ir.Op.Intrinsic("f64.parses", _) => 75,
+    ir.Op.Intrinsic("int.to_f64", _) => 76,
+    ir.Op.Intrinsic("f64.to_int", _) => 77,
+    ir.Op.Intrinsic("f64.is_nan", _) => 78,
+    ir.Op.Literal(ir.Literal.Char(_)) => 35,
+    ir.Op.Intrinsic("char.code", _) => 36,
+    ir.Op.Intrinsic("char.from", _) => 37,
+    ir.Op.Intrinsic("char.is_whitespace", _) => 38,
+    ir.Op.Intrinsic("int.shl", _) => 39,
+    ir.Op.Intrinsic("int.shr", _) => 40,
+    ir.Op.Intrinsic("str.byte", _) => 41,
+    ir.Op.Intrinsic("value.eq", _) => 42,
+    ir.Op.Intrinsic("value.cmp", _) => 43,
+    ir.Op.Intrinsic("value.nests", _) => 44,
+    ir.Op.Intrinsic("trap.text", _) => 45,
+    ir.Op.Intrinsic("str.bytes", _) => 46,
+    ir.Op.Intrinsic("str.from_bytes", _) => 47,
+    ir.Op.Intrinsic("value.text", _) | ir.Op.Intrinsic("f64.text", _) => 48,
+    ir.Op.Intrinsic("str.upper", _) => 49,
+    ir.Op.Intrinsic("str.lower", _) => 50,
     ir.Op.Text(_) => 3,
     ir.Op.Array(_) => 4,
     ir.Op.Record(_) => match inst.result.ty {
@@ -169,7 +215,7 @@ fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[
       if heap.contains(d.id) && !f.signature.params[i].is_local { owned = owned.push(d.id) }
     }
   }
-  let mut out = "; block" + index.to_string() + " inputs " + Json.encode(owned).unwrap() + "\n"
+  let mut out = "; block" + index.to_string() + " inputs " + core_json.ints(owned) + "\n"
   let exit = b.terminator.unwrap().kind
   let mut later: Set[Int] = Set.new()
   match b.unwind {
@@ -230,7 +276,7 @@ fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[
   out
 }
 
-pub fn describe(p: ir.Program) -> Result[String, String] {
+pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, String] {
   let mut out = "; shiki ABI 3 slots 2 (before RC elision)\n"
   let mut main_found = false
   for a in p.adts {
@@ -242,8 +288,8 @@ pub fn describe(p: ir.Program) -> Result[String, String] {
         fs
       },
     }
-    for field in fields { if abi.excluded(field.ty) {
-      return Err("SHK-B001 F64 or Char")
+    for field in fields { if !bootstrap && abi.excluded(field.ty) {
+      return Err("SHK-B001 F64")
     }
     }
   }
@@ -259,19 +305,19 @@ pub fn describe(p: ir.Program) -> Result[String, String] {
       return Err("SHK-B001 native effect")
     }
     for id in s.row.operations {
-      if !["Console.print", "Console.println", "Console.eprintln"].contains(p.operations[id].item.name) {
+      if !bootstrap && !["Console.print", "Console.println", "Console.eprintln"].contains(p.operations[id].item.name) {
         return Err("SHK-B001 native effect")
       }
     }
-    if f.captures.iter().any(abi.excluded) {
-      return Err("SHK-B001 F64 or Char")
+    if !bootstrap && f.captures.iter().any(abi.excluded) {
+      return Err("SHK-B001 F64")
     }
     out += "; f" + i.to_string() + " " + s.item.name
     for param in s.params {
-      let slot = abi.slot(p, param.ty)?
+      let slot = abi.slot(p, param.ty, bootstrap)?
       out += " " + abi.mode(slot, param.is_local) + "(" + slot.words + ")"
     }
-    out += " -> " + abi.mode(abi.slot(p, s.result)?, false) + "\n"
+    out += " -> " + abi.mode(abi.slot(p, s.result, bootstrap)?, false) + "\n"
     let mut kinds: Map[Int, String] = Map.new()
     let mut heap: Set[Int] = Set.new()
     for b in f.blocks {
@@ -279,15 +325,16 @@ pub fn describe(p: ir.Program) -> Result[String, String] {
         if !narrow(d.span) {
           return Err("SHK-B001 native span width")
         }
-        let slot = abi.slot(p, d.ty)?
+        let slot = abi.slot(p, d.ty, bootstrap)?
         kinds = kinds.insert(d.id, slot.kind)
         if slot.heap { heap = heap.insert(d.id) }
         out += "; slot v" + d.id.to_string() + " " + slot.kind + "(" + slot.words + ")\n"
       }
       for inst in b.instructions {
         match inst.op {
+          ir.Op.Intrinsic(name, _) if ["char.code", "char.from", "char.is_whitespace", "int.shl", "int.shr", "str.byte", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.from_bytes", "value.text", "str.upper", "str.lower", "int.bit_and", "int.bit_or", "int.bit_xor", "char.is_alphabetic", "char.is_numeric", "char.is_alphanumeric", "char.is_uppercase", "char.is_lowercase", "int.unsigned_text", "f64.bits", "f64.from_bits", "f64.to_f32", "f64.to_f16", "f64.to_bf16", "f64.is_infinite", "f64.add", "f64.sub", "f64.mul", "f64.div", "f64.rem", "f64.neg", "f64.pow", "f64.is_finite", "f64.parse", "f64.parses", "int.to_f64", "f64.to_int", "f64.is_nan", "f64.text"].contains(name) => (),
           ir.Op.Handle(_, _, _) | ir.Op.Intrinsic(_, _) => return Err("SHK-B001 handler or intrinsic"),
-          ir.Op.Perform(_, args) if args.len() != 1 || inst.result.ty != ir.Ty.Unit => return Err("SHK-B001 native perform"),
+          ir.Op.Perform(_, args) if !bootstrap && (args.len() != 1 || inst.result.ty != ir.Ty.Unit) => return Err("SHK-B001 native perform"),
           _ => (),
         }
       }
