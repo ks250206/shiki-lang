@@ -1076,10 +1076,23 @@ pub fn map_filter[K, V](m: WgMap[K, V], f: fn(K, V) -> Bool) -> WgMap[K, V] {
   out
 }
 
-pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U) -> WgMap[K, U] {
-  let mut out: WgMap[K, U] = map_new()
-  for (k, v) in map_items(m) { out = map_put(out, k, f(v)) }
-  out
+// Preserve shape and callback order without adding temporary tuple/array
+// levels to values that may already be at the collection depth limit.
+fn tree_map_values[K, V, U](t: WgTree[K, V], f: fn(V) -> U) -> WgTree[K, U] {
+  match t {
+    WgEmpty => WgEmpty,
+    WgNode(h, n, k, v, l, r) => {
+      let left = tree_map_values(l, f)
+      let x = f(v)
+      let right = tree_map_values(r, f)
+      WgNode(h, n, k, x, left, right)
+    },
+  }
+}
+
+pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U) -> WgOr[WgMap[K, U]] {
+  let root = tree_map_values(m.root, f)
+  if intrinsic_value_nests(root) { WgOk(WgMap { root }) } else { WgFail("SHK-R005 value depth limit exceeded") }
 }
 
 pub fn map_min_key[K, V](m: WgMap[K, V]) -> Option[K] { extreme_key(m.root, true) }

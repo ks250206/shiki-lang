@@ -541,6 +541,7 @@ struct Extra {
     /// Structural `value.eq` and `value.cmp` helpers per type.
     equals: std::collections::BTreeMap<IrTy, u32>,
     orders: std::collections::BTreeMap<IrTy, u32>,
+    tree_access: std::collections::BTreeMap<u32, (u32, u32)>,
     /// The helper that turns the captured host text into a string.
     take: Option<u32>,
     /// UTF-8 <-> UTF-16 `wasm:js-string` conversion helpers.

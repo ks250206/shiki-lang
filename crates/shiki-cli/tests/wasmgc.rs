@@ -1732,3 +1732,9 @@ fn persistent_ordered_collections() {
 fn persistent_tree_depth() {
     compare_default(include_str!("wasmgc/tree_depth.shiki"), "SHK-R005");
 }
+
+#[test]
+fn persistent_tree_keys_and_mapped_depth() {
+    compare_default(include_str!("wasmgc/tree_keys.shiki"), "");
+    compare_default(include_str!("wasmgc/tree_map_values.shiki"), "SHK-R005");
+}

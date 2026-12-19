@@ -143,12 +143,22 @@ static int show(Sink *file, Slot root) {
     size_t i;
     const char *name;
   } Cursor;
-  Cursor *stack = calloc((size_t)depth(root) + 2, sizeof(Cursor));
+  size_t cap = (size_t)depth(root) + 2;
+  Cursor *stack = calloc(cap, sizeof(Cursor));
   if (!stack)
     return 0;
   size_t top = 0;
   stack[0].v = root;
   for (;;) {
+    // Logical collection depth excludes keys. Leave room for a child
+    // before taking any pointer into the possibly relocated stack.
+    if (top + 1 >= cap) {
+      Cursor *next = cap <= SIZE_MAX / sizeof(Cursor) / 2
+                         ? realloc(stack, 2 * cap * sizeof(Cursor)) : NULL;
+      if (!next) { free(stack); return 0; }
+      stack = next;
+      cap *= 2;
+    }
     Cursor *c = &stack[top];
     Slot v = c->v;
     int width = tree_width(v);

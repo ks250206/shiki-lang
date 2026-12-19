@@ -1659,6 +1659,9 @@ impl Body<'_> {
         let vt = self.table.value(&tree).unwrap();
         let base = self.table.index(&tree).unwrap();
         let node = self.table.variant(&tree, 1).unwrap();
+        if let Some(&(size, at)) = self.extra.tree_access.get(&base) {
+            return (node, size, at);
+        }
         let (size, slot) = self.reserve_helper(vec![vt], vec![I32], vec![]);
         self.fill(
             slot,
@@ -1716,6 +1719,7 @@ impl Body<'_> {
                 Unreachable,
             ],
         );
+        self.extra.tree_access.insert(base, (size, at));
         (node, size, at)
     }
 
@@ -1878,6 +1882,17 @@ impl Body<'_> {
                 let (node, size, at) = self.tree_access(*id, args);
                 for i in 0..2 {
                     o.extend([LocalGet(i), read(base, 1), Call(size), LocalSet(3 + i)]);
+                }
+                if eq {
+                    o.extend([
+                        LocalGet(3),
+                        LocalGet(4),
+                        I32Ne,
+                        If(Empty),
+                        I32Const(0),
+                        Return,
+                        End,
+                    ]);
                 }
                 o.extend([
                     Block(Empty),
