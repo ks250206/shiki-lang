@@ -107,9 +107,9 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
 
 // Supply translations only after Stage 2 checking. The host uses these
 // only when it must reparse a program, never to rewrite a file on disk.
-async fn prepare_host(pkg: Package) -> Result[Unit, String] effects { Async, FileSystem } {
-  for (_, source) in pkg.sources {
-    let translated = lexer.host_source(source).map_err(fn(d) { ast.diagnostic(d) })?
+async fn prepare_host(pkg: Package, normalized: Array[(String, String)]) -> Result[Unit, String] effects { Async, FileSystem } {
+  for (i, (_, source)) in pkg.sources.iter().enumerate() {
+    let translated = lexer.host_source(normalized[i].1).map_err(fn(d) { ast.diagnostic(d) })?
     if translated != source && (await Fs.read_text("\0version")).is_ok() { await Fs.write_text("\0interpolation:" + source, translated)? }
   }
   Ok(())
@@ -297,7 +297,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
       }
     }
-    let checked = match check.check_package(package.sources) {
+    let (checked, normalized) = match check.prepare(package.sources) {
       Ok(c) => c,
       Err(d) => {
         if await handoff(d, package) {
@@ -306,7 +306,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(diagnostic(d, package.files, path, json))
       },
     }
-    await prepare_host(package)?
+    await prepare_host(package, normalized)?
     let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
@@ -407,8 +407,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots)?
   } else { await gather(entry, Map.new(), graph.roots)? }
   if !bootstrap {
-    match check.check_package(pkg.sources) {
-      Ok(_) => {},
+    match check.prepare(pkg.sources) {
+      Ok((_, normalized)) => { await prepare_host(pkg, normalized)? },
       Err(d) => {
         if await handoff(d, pkg) {
           return Ok(())
@@ -417,7 +417,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
     }
   }
-  if !bootstrap { await prepare_host(pkg)? }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
   if action == "prove" {
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)

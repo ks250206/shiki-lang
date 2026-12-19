@@ -1,0 +1,170 @@
+module arguments
+
+// ADR 0319. Elaborate resolved calls once, before either Core lowering or
+// host interpretation. Edits use original UTF-8 byte offsets. Process inner
+// calls first so a containing argument can reuse their translations.
+import ast.{Span}
+import infer
+import lexer
+import resolve
+
+struct Edit { at: Span, text: String }
+struct Input { source: lexer.Source, offsets: Map[Int, Int], edits: Array[Edit] }
+
+fn render(input: Input, start: Int, end: Int) -> String {
+  let mut out = ""
+  let mut pos = start
+  for edit in input.edits {
+    if edit.at.start < pos || edit.at.end > end { continue }
+    out += lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(edit.at.start).unwrap()) + edit.text
+    pos = edit.at.end
+  }
+  out + lexer.slice(input.source.chars, input.offsets.get(pos).unwrap(), input.offsets.get(end).unwrap())
+}
+
+fn replace(input: Input, at: Span, text: String) -> Input {
+  let mut edits: Array[Edit] = []
+  for edit in input.edits {
+    if edit.at.end <= at.start || edit.at.start >= at.end { edits = edits.push(edit) }
+  }
+  Input { edits: edits.push(Edit { at, text }).sort_by_key(fn(e: Edit) { e.at.start }), ..input }
+}
+
+fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, prefix: String) -> Input {
+  let mut omitted = false
+  let mut last = -1
+  let mut reorder = false
+  for slot in call.slots {
+    if slot < 0 {
+      omitted = true
+      continue
+    }
+    if omitted || slot < last { reorder = true }
+    last = slot
+  }
+  let mut before = ""
+  let mut callee = render(input, call.site.start, open)
+  // Core represents a type-qualified generic call as a direct call.
+  if let Some((owner, base)) = call.associated {
+    callee = render(input, call.site.start, owner.end) + render(input, base.end, open) + render(input, owner.end, base.end)
+  }
+  if reorder {
+    before = "{\n"
+    if let Some(base) = call.receiver {
+      before += "let " + prefix + "receiver = " + render(input, base.start, base.end) + "\n"
+      callee = prefix + "receiver" + render(input, base.end, open)
+    }
+  }
+  let mut values: Array[String] = []
+  for v in call.values {
+    let value = render(input, v.start, v.end)
+    if reorder {
+      let name = prefix + values.len().to_string()
+      before += "let " + name + " = " + value + "\n"
+      values = values.push(name)
+    } else { values = values.push(value) }
+  }
+  let mut args: Array[String] = []
+  for i in 0..<call.slots.len() {
+    let slot = call.slots[i]
+    args = args.push(if slot < 0 { call.defaults[i].replace("$", prefix) } else { values[slot] })
+  }
+  let result = before + callee + "(" + args.join(", ") + ")" + if reorder { "\n}" } else { "" }
+  replace(input, Span { start: call.site.start, end: close }, result)
+}
+
+fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String) -> String {
+  let mut functions = md.program.functions
+  for item in md.program.impls { functions = functions.concat(item.methods) }
+  let mut changed = !calls.is_empty()
+  for f in functions {
+    for p in f.signature.params {
+      if p.default_value != None || p.name.text == "self" && p.annotation != None && p.annotation.unwrap().span.start == p.name.span.end { changed = true }
+    }
+  }
+  if !changed {
+    return text
+  }
+  let l = lexer.lex(text)
+  let mut offsets: Map[Int, Int] = Map.new()
+  for (i, byte) in l.source.offsets.iter().enumerate() { offsets = offsets.insert(byte, i) }
+  let mut input = Input { source: l.source, offsets, edits: [] }
+  let mut stack: Array[Int] = []
+  let mut pairs: Array[(Int, Int)] = []
+  for t in l.tokens {
+    if t.kind != lexer.Kind.Symbol { continue }
+    let w = lexer.text(l.source, t)
+    if w == "(" { stack = stack.push(t.start) }
+    if w == ")" && !stack.is_empty() {
+      pairs = pairs.push((stack.last().unwrap(), t.end))
+      stack = stack[0..<stack.len() - 1]
+    }
+  }
+  for call in calls.sort_by_key(fn(c: infer.Arguments) { (c.site.end, -c.site.start) }) {
+    // Parentheses enclosing the entire expression are part of its span.
+    for (open, close) in pairs {
+      if open < call.name_end || close > call.site.end { continue }
+      if !call.values.is_empty() && open >= call.values[0].start { continue }
+      if !call.values.is_empty() && close <= call.values.last().unwrap().end { continue }
+      input = expand(input, call, open, close, prefix)
+      break
+    }
+  }
+  // A selective import has no visible module alias. Import the matching
+  // generated helper alongside the user's selected name.
+  let mut imported: Set[String] = Set.new()
+  for imp in md.program.imports {
+    if imp.names.is_empty() { continue }
+    let mut extra = ""
+    for call in calls {
+      for fallback in call.defaults {
+        if !fallback.starts_with("$defaultArg") || imported.contains(fallback) { continue }
+        if call.path != imp.path { continue }
+        imported = imported.insert(fallback)
+        extra += prefix + fallback.substring(1, fallback.len() - 2).unwrap() + ", "
+      }
+    }
+    if extra != "" {
+      let at = imp.names[0].span.start
+      input = replace(input, Span { start: at, end: at }, extra)
+    }
+  }
+  let mut helpers = ""
+  for f in functions {
+    for p in f.signature.params {
+      let ty = match p.annotation { Some(t) => t.span, None => continue }
+      if p.name.text == "self" && ty.start == p.name.span.end {
+        input = replace(input, Span { start: ty.end, end: ty.end }, ": Self")
+      }
+      if let Some(id) = p.default_value {
+        let value = md.program.arena[id].span
+        let annotation = render(input, ty.start, ty.end)
+        let mut names: Array[String] = []
+        for g in f.signature.generics {
+          if l.tokens.iter().any(fn(t: lexer.Token) { t.start >= ty.start && t.end <= ty.end && lexer.text(l.source, t) == g.name.text }) { names = names.push(g.name.text) }
+        }
+        let params = if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }
+        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + " { " + render(input, value.start, value.end) + " }\n"
+        input = replace(input, Span { start: ty.end, end: value.end }, "")
+      }
+    }
+  }
+  render(input, 0, text.byte_len()) + helpers
+}
+
+pub fn normalize(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+  let mut out = sources
+  let mut prefix = "__shikiArg"
+  while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
+  for md in checked.g.modules {
+    let calls = checked.calls.iter().filter(fn(c: infer.Arguments) { c.site.file == md.file }).collect()
+    for i in 0..<sources.len() {
+      let (key, text) = sources[i]
+      if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
+        out[i] = (key, translate(text, md, calls, prefix))
+        break
+      }
+    }
+  }
+  out
+}

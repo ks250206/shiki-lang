@@ -204,5 +204,9 @@ path = "tests/selfhost_cli.rs"
 name = "selfhost_interpolation"
 path = "tests/selfhost_interpolation.rs"
 
+[[test]]
+name = "selfhost_named_args"
+path = "tests/selfhost_named_args.rs"
+
 [build-dependencies]
 cc = "1"

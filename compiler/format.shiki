@@ -333,3 +333,11 @@ fn interpolation_spacing() {
   assert formatted.trim() == r#"fn f() { f"{{x}} {a + b * 2:04} {f"inner={x - 1}"}" }"#
   assert format_source(formatted).unwrap() == formatted
 }
+
+@test
+fn argument_spacing() {
+  let src = "fn f(x:Int,y:Int=2)->Int{x+y}\nfn g(x:Int)->Int{f(y:3,x:)}"
+  let formatted = format_source(src).unwrap()
+  assert formatted == "fn f(x: Int, y: Int = 2) -> Int { x + y }\nfn g(x: Int) -> Int { f(y: 3, x:) }\n"
+  assert format_source(formatted).unwrap() == formatted
+}

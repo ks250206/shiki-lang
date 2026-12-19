@@ -23,6 +23,7 @@ pub struct Local { pub name: String, pub ty: Ty, pub mutable: Bool, pub decl: Lo
 struct Frame { label: String, value: Option[Ty], unit: Bool }
 
 pub struct St {
+  pub calls: Array[Arguments],
   pub g: Globals,
   pub m: Int,
   pub file: Int,
@@ -977,6 +978,108 @@ fn payload_record(fields: Array[Ty]) -> Bool {
 }
 
 // `apply_rows`: arguments against parameters, left to right.
+// ADR 0319. Keep source order separately from the parameter permutation.
+// A negative slot denotes an omitted parameter, checked at its declaration.
+pub struct Arguments {
+  pub name_end: Int,
+  pub path: String,
+  pub associated: Option[(Span, Span)],
+  pub site: Loc,
+  pub receiver: Option[Span],
+  pub values: Array[Span],
+  pub slots: Array[Int],
+  pub defaults: Array[String],
+}
+
+fn argument(st: St, id: Int) -> Option[Name] {
+  match kind_of(st, id) {
+    Some(ExprKind.Call(key)) if key.text.starts_with("@argument:") => Some(Name { text: key.text.substring(10, key.text.len()).unwrap(), ..key }),
+    _ => None,
+  }
+}
+
+pub fn helper(file: Int, p: ast.Param) -> String {
+  format("defaultArg{}_{}", file, p.name.span.start)
+}
+
+fn declared_call(st: St, e: Expr, n: Name, sig: FnSig, receiver: Option[Span], ty: Ty, args: Array[Int]) -> Out {
+  bind_arguments(st, e, n, sig.home, sig.function.signature.params, receiver, ty, args)
+}
+
+fn bind_arguments(st: St, e: Expr, n: Name, home: Int, ps: Array[ast.Param], receiver: Option[Span], ty: Ty, args: Array[Int]) -> Out {
+  let offset = if receiver == None { 0 } else { 1 }
+  let count = match ty { Ty.TyFn(params, _, _) => params.len(), _ => 0 }
+  if args.len() >= count && !args.iter().any(fn(i: Int) { argument(st, i) != None }) {
+    return apply(st, n, ty, args, true)
+  }
+  if count + offset > ps.len() {
+    return apply(st, n, ty, args, true)
+  }
+  let mut slots: Array[Int] = []
+  let mut values: Array[Span] = []
+  let mut ids: Array[Int] = []
+  let mut defaults: Array[String] = []
+  for i in 0..<count { slots = slots.push(-1) }
+  let mut named = false
+  for j in 0..<args.len() {
+    let id = args[j]
+    let mut slot = j
+    let mut value = id
+    match argument(st, id) {
+      Some(key) => {
+        named = true
+        slot = 0
+        while slot < count && ps[slot + offset].name.text != key.text { slot += 1 }
+        if slot == count {
+          return Err(fail(st, key.span, "SHK-T002", "unknown parameter '" + key.text + "'"))
+        }
+        if slots[slot] >= 0 {
+          return Err(fail(st, key.span, "SHK-T002", "duplicate argument '" + key.text + "'"))
+        }
+        value = st.arena[id].children[0]
+      },
+      None => if j >= count {
+        return Err(fail(st, st.arena[id].span, "SHK-T002", "too many positional arguments"))
+      },
+    }
+    slots[slot] = j
+    ids = ids.push(value)
+    values = values.push(st.arena[value].span)
+  }
+  let mut ordered: Array[Int] = []
+  for i in 0..<count {
+    let p = ps[i + offset]
+    let mut fallback = ""
+    if slots[i] < 0 {
+      if p.default_value == None {
+        if !named && ps.iter().all(fn(x: ast.Param) { x.default_value == None }) {
+          return apply(st, n, ty, args, true)
+        }
+        return Err(fail(st, n.span, "SHK-T002", "missing required argument '" + p.name.text + "'"))
+      }
+      if home != st.m {
+        for (alias, path) in st.g.modules[st.m].aliases.iter() {
+          if path == st.g.modules[home].path && !alias.starts_with("%") { fallback = alias + "." }
+        }
+      }
+      fallback += "$" + helper(home, p) + "()"
+      ordered = ordered.push(-1)
+    } else { ordered = ordered.push(ids[slots[i]]) }
+    defaults = defaults.push(fallback)
+  }
+  let mut associated: Option[(Span, Span)] = None
+  if receiver == None {
+    if let Syntax.Expr(ExprKind.Method(_)) = e.kind {
+      let base = st.arena[e.children[0]]
+      if let Syntax.Expr(ExprKind.Index) = base.kind {
+        associated = Some((st.arena[base.children[0]].span, base.span))
+      }
+    }
+  }
+  let plan = Arguments { path: st.g.modules[home].path, associated, name_end: n.span.end, site: loc(st, e.span), receiver, values, slots, defaults }
+  apply(St { calls: st.calls.push(plan), ..st }, n, ty, ordered, true)
+}
+
 fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
   let (params, result, row) = match f {
     Ty.TyFn(params, result, row) => (params, result, row),
@@ -992,6 +1095,10 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
   let mut st = st
   let mut diverges = false
   for i in 0..<args.len() {
+    if args[i] < 0 { continue }
+    if let Some(key) = argument(st, args[i]) {
+      return Err(fail(st, key.span, "SHK-T002", "named arguments require a declaration with parameter names"))
+    }
     let param = params[i]
     let (next, actual) = hinted(st, args[i], param)?
     st = next
@@ -1469,7 +1576,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       let (st, t) = explicit_call(st, n, s, written)?
       let last_bound = st.codec_bounds.len()
       let st = adopted(st, t, hint)
-      let (st, result) = apply(st, n, t, args, true)?
+      let (st, result) = declared_call(st, e, n, s, None, t, args)?
       let mut st = st
       let mut result = result
       // Only this callee's obligations carry its zero-width witness.
@@ -1919,7 +2026,7 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
   }
   let st = define(st, loc(st, n.span), sig.decl)
   let (st, ty) = explicit_call(st, Name { text: key, ..n }, sig, written)?
-  let (st, result) = apply(adopted(st, ty, hint), n, ty, args, true)?
+  let (st, result) = declared_call(adopted(st, ty, hint), e, n, sig, None, ty, args)?
   let proto = sig.function.signature
   for b in bounds_of(proto) {
     for i in 0..<proto.generics.len() {
@@ -2465,6 +2572,16 @@ fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
 }
 
 fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
+  // The primitive slice signatures have no source prototype.
+  if n.text == "slice" && args.iter().any(fn(i: Int) { argument(st, i) != None }) {
+    let builtin = match t { Ty.TyString | Ty.TyArray(_) | Ty.TySlice(_) | Ty.TyStrView => true, _ => false }
+    if builtin {
+      let ps = ["self", "start", "end"].iter().map(fn(text: String) {
+        ast.Param { name: Name { text, ..n }, annotation: None, default_value: None, borrowed: false, mutable: false }
+      }).collect()
+      return bind_arguments(st, e, n, st.m, ps, Some(base_span), types.function([Ty.TyInt, Ty.TyInt], Ty.TyOption(t)), args)
+    }
+  }
   if t == Ty.TyString && (n.text == "pad_start" || n.text == "pad_end") {
     arity(st, n, 2, args.len())?
     let (st, width) = expect(st, args[0], Ty.TyInt)?
@@ -2748,7 +2865,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
             let st = unify_at(st, params[0], t, base_span)?
             let rest = Ty.TyFn(params[1..<params.len()], result, row)
             let st = adopted(st, rest, hint)
-            return apply(st, n, rest, args, true)
+            return declared_call(st, e, n, sig, Some(base_span), rest, args)
           },
           None => (),
         },
@@ -3245,7 +3362,7 @@ fn task(st: St, v: Int) -> Out {
         Some(sig) if sig.asynchronous => {
           let st = define(st, loc(st, n.span), sig.decl)
           let (st, t) = explicit_call(st, n, sig, written)?
-          return apply(st, n, t, args, true)
+          return declared_call(st, e, n, sig, None, t, args)
         },
         _ => (),
       }
@@ -4677,6 +4794,14 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let st = define(st, sig.decl, sig.decl)
   let mut st = st
   let params = f.signature.params
+  // Check defaults before introducing any parameter bindings.
+  for i in 0..<params.len() {
+    if let Some(id) = params[i].default_value {
+      let pure = St { allowed: types.pure(), asynchronous: false, result: sig.params[i], contract: false, ..st }
+      let (next, _) = expect(pure, id, sig.params[i])?
+      st = St { allowed: sig.row, asynchronous: sig.asynchronous, result: sig.result, contract: true, ..next }
+    }
+  }
   for i in 0..<params.len() { st = bind(st, params[i].name, sig.params[i], params[i].mutable) }
   if f.extern_c {
     return finish(st)
@@ -4717,7 +4842,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   finish(st)
 }
 
-pub struct Checked { pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+pub struct Checked { pub calls: Array[Arguments], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -4729,7 +4854,7 @@ pub fn check(g: Globals) -> Result[Checked, Problem] {
 // first problem collected (a debugging aid for the differential test).
 pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  let mut st = St { calls: [], g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -4831,5 +4956,5 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
   for (_, d) in st.defs.iter() { defs = defs.push(d) }
   let mut out: Array[(Loc, Ty)] = []
   for (_, t) in st.types.iter() { out = out.push(t) }
-  Ok((Checked { g, defs, types: out }, problems))
+  Ok((Checked { calls: st.calls, g, defs, types: out }, problems))
 }

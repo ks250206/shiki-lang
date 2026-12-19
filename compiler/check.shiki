@@ -8,6 +8,7 @@ module check
 // one `type span Ty` line per typed span, both sorted by span, or the first
 // diagnostic. A span is `file:start:end` (UTF-8 byte offsets).
 
+import arguments
 import lexer
 import types
 import resolve
@@ -16,9 +17,17 @@ import infer
 import solver
 
 pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
-  let modules = resolve.load(sources)?
-  let g = resolve.globals(modules)?
-  infer.check(g)
+  let (checked, _) = prepare(sources)?
+  Ok(checked)
+}
+
+pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+  let checked = infer.check(resolve.globals(resolve.load(sources)?)?)?
+  let normalized = arguments.normalize(sources, checked)
+  if normalized == sources {
+    return Ok((checked, sources))
+  }
+  Ok((infer.check(resolve.globals(resolve.load(normalized)?)?)?, normalized))
 }
 
 // `check_package` that skips the functions that fail and lists their
@@ -91,8 +100,7 @@ fn checks_imports_and_visibility() {
 
 // Explicit proof tooling entry point. Never invoked by check_package.
 pub fn obligations(sources: Array[(String, String)]) -> Result[Array[solver.Obligation], Problem] {
-  let modules = resolve.load(sources)?
-  let _ = infer.check(resolve.globals(modules)?)?
+  let modules = check_package(sources)?.g.modules
   let mut out: Array[solver.Obligation] = []
   for md in modules { out = out.concat(solver.obligations(md.program, md.file)) }
   Ok(out)
@@ -117,5 +125,37 @@ fn interpolation_types() {
   for (field, code) in [(r#"f"{}""#, "SHK-P001"), (r#"f"{1""#, "SHK-P001"), (r#"f"}""#, "SHK-P001"), (r#"f"{1:q}""#, "SHK-P001"), (r#"f"{NoShow {}}""#, "SHK-T007"), (r#"f"{"str":.2f}""#, "SHK-T001"), (r#"f"{missing}""#, "SHK-N001")] {
     let src = "struct NoShow {}\nfn f() -> String { " + field + " }"
     assert describe(check_package([("@", src)]))[0].starts_with("! " + code)
+  }
+}
+
+@test
+fn argument_binding() {
+  let lib = ("lib", "module lib\nfn port() -> Int { 42 }\npub fn connect(a: Int, b: Int = port()) -> Int { a - b }")
+  let src = "import lib\nfn f(a: Int) -> Int { lib.connect(b: lib.connect(a:), a:) }"
+  let (_, sources) = prepare([("@", src), lib]).unwrap()
+  assert sources[0].1.contains("let __shikiArg0 = lib.connect(a, lib.__shikiArgdefaultArg")
+  assert sources[0].1.contains("lib.connect(__shikiArg1, __shikiArg0)")
+  assert check_package([("@", "import lib.{connect}\nfn f() -> Int { connect(3) }"), lib]).is_ok()
+  assert check_package([("@", "fn pad[T](xs: Array[T], extra: Array[T] = []) -> Int { xs.len() + extra.len() }\nfn f() -> Int { pad[Int](xs: [1]) }")]).is_ok()
+}
+
+@test
+fn argument_errors() {
+  for src in [
+    "fn f(x: Int = false) {}",
+    "fn f(x: Int, y: Int = x) {}",
+    "fn f(x: Int = y, y: Int = 1) {}",
+    "fn f(x: Int = 1, y: Int) {}",
+    "fn f(x: Unit = println(1)) effects { Console } {}",
+    "fn f(x: Int) { f(x: 1, 2) }",
+    "fn f(x: Int) { f(y: 1) }",
+    "fn f(x: Int) { f(1, x: 1) }",
+    "fn f(x: Int) { f(x: 1, x: 1) }",
+    "fn f(x: Int, y: Int) { f(y: 1) }",
+    "fn f(g: fn(Int) -> Int) { let a = g(x: 1) }",
+    "trait T { fn f(self: Self, x: Int = 1) }",
+    "fn f() { let g = fn(x: Int = 1) { x } }",
+  ] {
+    assert check_package([("@", src)]).is_err()
   }
 }

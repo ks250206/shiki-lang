@@ -102,3 +102,24 @@ fn main() effects { Console } {
 
 同じ名前の `a` をもう一度束縛しても、`first` が使う値は 10 のままです。
 `make_adder(10)(1)` と書くと、返された関数をその場で呼び出せます。
+
+## 名前付き引数とデフォルト引数
+
+末尾の引数には既定値を指定できます。位置で渡す引数を先に書けば、
+残りは名前を指定して好きな順に渡せます。変数名と引数名が同じなら
+`host: host` を `host:` と省略できます。
+
+```shiki
+fn address(host: String, port: Int = 80) -> String {
+  f"{host}:{port}"
+}
+
+fn main() effects { Console } {
+  let host = "localhost"
+  println(address(host:))             // localhost:80
+  println(address(host, port: 8080))  // localhost:8080
+}
+```
+
+明示した引数は書いた順に左から評価します。省略した引数の既定式は
+呼び出しのたびに評価されます。既定式には他の引数を参照しない純粋な式を使います。

@@ -62,3 +62,24 @@ fn main() effects { Console } {
 
 Binding the name `a` again leaves the value captured by `first` unchanged.
 You can also call the returned function immediately with `make_adder(10)(1)`.
+
+## Named arguments and defaults
+
+A trailing parameter can have a default. Supply positional arguments first,
+then name the remaining arguments in any order. When a variable has the same
+name as its parameter, `host:` is short for `host: host`.
+
+```shiki
+fn address(host: String, port: Int = 80) -> String {
+  f"{host}:{port}"
+}
+
+fn main() effects { Console } {
+  let host = "localhost"
+  println(address(host:))             // localhost:80
+  println(address(host, port: 8080))  // localhost:8080
+}
+```
+
+Each omitted default is evaluated afresh. Defaults must be pure and cannot
+refer to other parameters. Explicit arguments run from left to right as written.

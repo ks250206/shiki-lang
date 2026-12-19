@@ -1036,7 +1036,8 @@ pub fn generic_names(params: Array[ast.TypeParam]) -> Array[String] {
 
 pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.Function) -> Result[FnSig, Problem] {
   let s = f.signature
-  let generics = outer.concat(generic_names(s.generics))
+  // Inherent methods already carry the impl parameters on the prototype.
+  let generics = outer.concat(generic_names(s.generics).iter().filter(fn(key: String) { !outer.contains(key) }).collect())
   let mut params: Array[Ty] = []
   let mut seen: Set[String] = Set.new()
   for p in s.params {

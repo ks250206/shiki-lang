@@ -216,13 +216,24 @@ struct Parsed { nodes: Array[Node], pos: Int }
 fn arguments(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
   let mut nodes: Array[Node] = []
   let mut i = a
+  let calls = a > 0 && p.w[a - 1] == "(" && a > 1 && (p.ts[a - 2].kind == Kind.Ident || [")", "]"].contains(p.w[a - 2]))
+  let mut named = false
   while i < b {
     if p.w[i] == "," {
       return nodes.push(failure(p, i, "expected expression"))
     }
-    let r = expr(p, i, b, 1, depth + 1)
+    let start = i
+    if calls && i + 1 < b && ident(p, i) && p.w[i + 1] == ":" {
+      named = true
+      i = nl(p, i + 2)
+    } else if named {
+      return nodes.push(failure(p, i, "positional argument after a named argument"))
+    }
+    let pun = i > start && (i >= b || p.w[i] == ",")
+    let r = if pun { Parsed { nodes: [tagged(p, "Shorthand", start, start + 1, "Var " + p.w[start])], pos: i } } else { expr(p, i, b, 1, depth + 1) }
     nodes = nodes.concat(r.nodes)
     i = r.pos
+    if named && !p.concrete { nodes = nodes.push(tagged(p, "Argument", start, i, "Argument")) }
     if i < b {
       if p.w[i] != "," {
         return nodes.push(failure(p, i, "expected ','"))
@@ -1225,6 +1236,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
         nodes = nodes.concat(t.nodes)
         i = t.pos
       }
+      if i < stop && p.w[i] == "=" {
+        return invalid(p, i, "closure parameters cannot have defaults")
+      }
       if i < stop && p.w[i] != "," {
         return Parsed { nodes: nodes.push(failure(p, i, "expected ','")), pos: i }
       }
@@ -2199,7 +2213,7 @@ fn late(p: Input, code: String, at: Int, end: Int, message: String) -> Node {
   Node { issue: Some(d), ..node(p, "Failure", at, if end > at { end } else { at + 1 }) }
 }
 
-fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Parsed {
+fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, member: Bool) -> Parsed {
   let key = h.next + 1
   let mut i = key + 1
   let mut nodes: Array[Node] = []
@@ -2221,8 +2235,16 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Pa
   let mut locals = p.locals
   let mut callbacks: Array[Int] = []
   let mut tails: Array[String] = []
+  let mut optional = false
+  let first = i + 1
   i += 1
   while i < stop {
+    if member && i == first && p.w[i] == "self" && [",", ")"].contains(p.w[i + 1]) {
+      locals = locals.insert("self")
+      i += 2
+      continue
+    }
+    let start = i
     if p.w[i] == "local" && p.w[i + 1] != ":" { i += 1 }
     let colon = until(p, i, stop, [":", ","])
     if colon == i {
@@ -2254,6 +2276,20 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Pa
     i = t.pos
     if has_failure(nodes) {
       return Parsed { nodes, pos: i }
+    }
+    if i < stop && p.w[i] == "=" {
+      if prototype || p.w[h.next] != "fn" || p.w[start] == "self" {
+        return invalid(p, i, "defaults require a non-receiver parameter of a function with a body")
+      }
+      optional = true
+      let value = expr(p, nl(p, i + 1), stop, 1, depth + 1)
+      nodes = nodes.concat(value.nodes)
+      i = value.pos
+      if has_failure(nodes) {
+        return Parsed { nodes, pos: i }
+      }
+    } else if optional {
+      return invalid(p, start, "required parameter after a default parameter")
     }
     if i < stop && p.w[i] != "," {
       return Parsed { nodes: nodes.push(failure(p, i, "expected ','")), pos: i }
@@ -2399,7 +2435,7 @@ fn read_members(p: Input, open: Int, prototype: Bool, outer: Array[String], inte
           }
         }
       }
-      let method = read_function(p, h, stop, prototype, 0)
+      let method = read_function(p, h, stop, prototype, 0, true)
       nodes = nodes.concat(method.nodes)
       i = method.pos
       for n in method.nodes { if n.kind == "Failure" {
@@ -2658,7 +2694,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   let mut nodes: Array[Node] = []
   let mut i = h.next + 1
   if kind == "Function" || kind == "Macro" || kind == "Effect" {
-    return read_function(p, h, b, false, depth)
+    return read_function(p, h, b, false, depth, false)
   }
   if kind == "Impl" {
     let mut params: Array[TypeParam] = []
@@ -2805,7 +2841,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
     if p.w[i + 1] != "fn" {
       return Parsed { nodes: nodes.push(failure(p, i + 1, "expected 'fn'")), pos: i + 1 }
     }
-    let proto = read_function(p, Prefix { next: i + 1, ..h }, b, true, depth)
+    let proto = read_function(p, Prefix { next: i + 1, ..h }, b, true, depth, false)
     for n in proto.nodes { if n.kind == "Failure" {
       return proto
     }
@@ -3518,6 +3554,7 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
     "Implicit" | "Qualified" => ExprKind.Var(qualified(p, a, b)),
     "Unit" => ExprKind.Unit,
     "Try" => ExprKind.Try,
+    "Argument" => ExprKind.Call(Name { text: "@argument:" + w, ..name(p, a) }),
     "Apply" => ExprKind.Apply,
     "Closure" => ExprKind.Closure([], [], None, Effects { labels: [], tail: None }, false, false),
     "Index" => ExprKind.Index,
@@ -4353,7 +4390,12 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
     if borrowed || mutable { i += 1 }
     let colon = until(p, i, end, [":"])
     let eq = until(p, i, end, ["="])
-    let annotation = if colon < eq { Some(ty(p, colon + 1, eq)) } else { None }
+    let annotation = if colon < eq { Some(ty(p, colon + 1, eq)) } else if p.w[i] == "self" {
+      // An empty annotation marks the insertion point. Derived receivers
+      // may share the nonempty span of their owner's declaration.
+      let key = Name { text: "Self", ..name(p, i) }
+      Some(TypeExpr { span: Span { start: key.span.end, end: key.span.end }, kind: TypeKind.Named(key, []) })
+    } else { None }
     let mut default_value: Option[Int] = None
     if eq + 1 < end {
       arena = lower(l, p, expr(p, eq + 1, end, 1, 0).nodes, arena)?

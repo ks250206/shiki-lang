@@ -193,9 +193,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
         "Fs.write_text" if arg(0)?.starts_with("\0interpolation:") => {
             let source = arg(0)?.strip_prefix("\0interpolation:").unwrap();
-            if STAGE2_ARGS.with(|slot| slot.get().is_some()) {
-                register_source(source.into(), arg(1)?.into());
-            } else if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF") {
+            // Proof verification runs inside this host even when the
+            // interpreter receives its copy through the handoff file.
+            register_source(source.into(), arg(1)?.into());
+            if STAGE2_ARGS.with(|slot| slot.get().is_none())
+                && let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF")
+            {
                 use std::io::Write;
                 let mut file = fs::OpenOptions::new()
                     .create(true)
@@ -528,6 +531,11 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     }
     // vc1 is an index, never executable SMT. Regenerate queries from the
     // supplied snapshot, with no filesystem reload between check and solve.
+    // Validate vc1 against the original offsets above, then reparse the
+    // same Stage 2 translations as the interpreter, including imports.
+    for (_, source) in &mut sources {
+        *source = host_source(std::mem::take(source));
+    }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
     // Each qualified submodule keeps its package-local declaration.
     // Use the snapshot index as its nonzero namespace in the Rust linker.
