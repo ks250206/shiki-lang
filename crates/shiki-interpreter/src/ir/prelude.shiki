@@ -11,12 +11,11 @@ module std.wasmgc_prelude
 // evaluator's: a reusable recipe that computes each item when it is pulled.
 
 pub struct WgMap[K, V] {
-  keys: Array[K],
-  values: Array[V],
+  root: WgTree[K, V],
 }
 
 pub struct WgSet[T] {
-  items: Array[T],
+  root: WgTree[T, Bool],
 }
 
 pub struct WgDeque[T] {
@@ -860,7 +859,7 @@ pub fn array_zip[T, U](xs: Array[T], ys: Array[U]) -> Array[(T, U)] {
 }
 
 pub fn array_unique[T](xs: Array[T]) -> Array[T] {
-  let mut seen: WgSet[T] = WgSet { items: [] }
+  let mut seen: WgSet[T] = WgSet { root: WgEmpty }
   let mut out: Array[T] = []
   for x in xs {
     if !set_contains(seen, x) {
@@ -891,31 +890,127 @@ pub fn array_filled[T](n: Int, x: T) -> WgOr[Array[T]] {
 
 // ---- Map: keys sorted under value.cmp --------------------------------------
 
-// The index of `k`, or -(insertion point) - 1.
-fn search[K](keys: Array[K], k: K) -> Int {
-  let mut lo = 0
-  let mut hi = keys.len()
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2
-    let o = intrinsic_value_cmp(keys[mid], k)
-    if o == 0 { return mid }
-    if o < 0 { lo = mid + 1 } else { hi = mid }
-  }
-  0 - lo - 1
+// AVL nodes cache height and subtree cardinality. The backends use the
+// same field order for logical depth, comparison and display.
+pub enum WgTree[K, V] {
+  WgEmpty,
+  WgNode(Int, Int, K, V, WgTree[K, V], WgTree[K, V]),
 }
 
-fn put[T](xs: Array[T], i: Int, x: T) -> Array[T] {
-  let mut out = xs
-  out[i] = x
-  out
+fn height[K, V](t: WgTree[K, V]) -> Int {
+  match t { WgEmpty => 0, WgNode(h, _, _, _, _, _) => h }
+}
+
+fn size[K, V](t: WgTree[K, V]) -> Int {
+  match t { WgEmpty => 0, WgNode(_, n, _, _, _, _) => n }
+}
+
+fn node[K, V](k: K, v: V, l: WgTree[K, V], r: WgTree[K, V]) -> WgTree[K, V] {
+  let a = height(l)
+  let b = height(r)
+  let h = if a > b { a } else { b }
+  WgNode(h + 1, size(l) + size(r) + 1, k, v, l, r)
+}
+
+// After one edit only the search path can change height. Rotate toward
+// the shorter side, pivoting on the inner grandchild if it is taller.
+fn balance[K, V](k: K, v: V, l: WgTree[K, V], r: WgTree[K, V]) -> WgTree[K, V] {
+  let d = height(l) - height(r)
+  if d > 1 {
+    if let WgNode(_, _, x, y, a, b) = l {
+      if height(b) > height(a) {
+        if let WgNode(_, _, p, q, c, e) = b {
+          return node(p, q, node(x, y, a, c), node(k, v, e, r))
+        }
+      }
+      return node(x, y, a, node(k, v, b, r))
+    }
+  }
+  if d < -1 {
+    if let WgNode(_, _, x, y, a, b) = r {
+      if height(a) > height(b) {
+        if let WgNode(_, _, p, q, c, e) = a {
+          return node(p, q, node(k, v, l, c), node(x, y, e, b))
+        }
+      }
+      return node(x, y, node(k, v, l, a), b)
+    }
+  }
+  node(k, v, l, r)
+}
+
+fn tree_put[K, V](t: WgTree[K, V], k: K, v: V) -> WgTree[K, V] {
+  match t {
+    WgEmpty => node(k, v, t, t),
+    WgNode(_, _, x, y, l, r) => {
+      let d = intrinsic_value_cmp(k, x)
+      if d < 0 { balance(x, y, tree_put(l, k, v), r) }
+      else if d > 0 { balance(x, y, l, tree_put(r, k, v)) }
+      else { node(x, v, l, r) }
+    },
+  }
+}
+
+fn tree_get[K, V](t: WgTree[K, V], k: K) -> Option[V] {
+  match t {
+    WgEmpty => None,
+    WgNode(_, _, x, y, l, r) => {
+      let d = intrinsic_value_cmp(k, x)
+      if d < 0 { tree_get(l, k) } else if d > 0 { tree_get(r, k) } else { Some(y) }
+    },
+  }
+}
+
+fn extreme[K, V](t: WgTree[K, V], first: Bool) -> WgTree[K, V] {
+  match t {
+    WgEmpty => t,
+    WgNode(_, _, _, _, l, r) => {
+      let next = if first { l } else { r }
+      if size(next) == 0 { t } else { extreme(next, first) }
+    },
+  }
+}
+
+fn tree_remove[K, V](t: WgTree[K, V], k: K) -> WgTree[K, V] {
+  match t {
+    WgEmpty => t,
+    WgNode(_, _, x, y, l, r) => {
+      let d = intrinsic_value_cmp(k, x)
+      if d < 0 { return balance(x, y, tree_remove(l, k), r) }
+      if d > 0 { return balance(x, y, l, tree_remove(r, k)) }
+      if size(l) == 0 { return r }
+      match extreme(r, true) {
+        WgEmpty => l,
+        WgNode(_, _, p, q, _, _) => balance(p, q, l, tree_remove(r, p)),
+      }
+    },
+  }
+}
+
+fn tree_keys[K, V](t: WgTree[K, V], acc: Array[K]) -> Array[K] {
+  match t {
+    WgEmpty => acc,
+    WgNode(_, _, k, _, l, r) => tree_keys(r, tree_keys(l, acc).push(k)),
+  }
+}
+
+fn tree_items[K, V](t: WgTree[K, V], acc: Array[(K, V)]) -> Array[(K, V)] {
+  match t {
+    WgEmpty => acc,
+    WgNode(_, _, k, v, l, r) => tree_items(r, tree_items(l, acc).push((k, v))),
+  }
+}
+
+fn extreme_key[K, V](t: WgTree[K, V], first: Bool) -> Option[K] {
+  match extreme(t, first) { WgEmpty => None, WgNode(_, _, k, _, _, _) => Some(k) }
+}
+
+fn extreme_item[K, V](t: WgTree[K, V], first: Bool) -> Option[(K, V)] {
+  match extreme(t, first) { WgEmpty => None, WgNode(_, _, k, v, _, _) => Some((k, v)) }
 }
 
 fn insert_at[T](xs: Array[T], i: Int, x: T) -> Array[T] {
   array_concat(range_of(xs, 0, i).push(x), range_of(xs, i, xs.len()))
-}
-
-fn remove_index[T](xs: Array[T], i: Int) -> Array[T] {
-  array_concat(range_of(xs, 0, i), range_of(xs, i + 1, xs.len()))
 }
 
 // The items of a `Map` or `Set`, which the evaluator reverses by buffering.
@@ -924,178 +1019,150 @@ fn keyed[T](xs: Array[T]) -> WgIter[T] {
   WgIter { next: it.next, bound: it.bound, back: None }
 }
 
-pub fn map_new[K, V]() -> WgMap[K, V] { WgMap { keys: [], values: [] } }
+pub fn map_new[K, V]() -> WgMap[K, V] { WgMap { root: WgEmpty } }
 
-pub fn map_len[K, V](m: WgMap[K, V]) -> Int { m.keys.len() }
+pub fn map_len[K, V](m: WgMap[K, V]) -> Int { size(m.root) }
 
-pub fn map_is_empty[K, V](m: WgMap[K, V]) -> Bool { m.keys.len() == 0 }
+pub fn map_is_empty[K, V](m: WgMap[K, V]) -> Bool { map_len(m) == 0 }
 
 pub fn map_insert[K, V](m: WgMap[K, V], k: K, v: V) -> WgOr[WgMap[K, V]] {
   if intrinsic_value_nests(v) { WgOk(map_put(m, k, v)) } else { nested(v, m) }
 }
 
-fn map_put[K, V](m: WgMap[K, V], k: K, v: V) -> WgMap[K, V] {
-  let i = search(m.keys, k)
-  if i >= 0 {
-    WgMap { keys: m.keys, values: put(m.values, i, v) }
-  } else {
-    let at = 0 - i - 1
-    WgMap { keys: insert_at(m.keys, at, k), values: insert_at(m.values, at, v) }
-  }
-}
+fn map_put[K, V](m: WgMap[K, V], k: K, v: V) -> WgMap[K, V] { WgMap { root: tree_put(m.root, k, v) } }
 
-pub fn map_get[K, V](m: WgMap[K, V], k: K) -> Option[V] {
-  let i = search(m.keys, k)
-  if i >= 0 { Some(m.values[i]) } else { None }
-}
+pub fn map_get[K, V](m: WgMap[K, V], k: K) -> Option[V] { tree_get(m.root, k) }
 
-pub fn map_get_or[K, V](m: WgMap[K, V], k: K, d: V) -> V {
-  let i = search(m.keys, k)
-  if i >= 0 { m.values[i] } else { d }
-}
+pub fn map_get_or[K, V](m: WgMap[K, V], k: K, d: V) -> V { option_unwrap_or(map_get(m, k), d) }
 
-pub fn map_contains_key[K, V](m: WgMap[K, V], k: K) -> Bool { search(m.keys, k) >= 0 }
+pub fn map_contains_key[K, V](m: WgMap[K, V], k: K) -> Bool { option_is_some(map_get(m, k)) }
 
-pub fn map_remove[K, V](m: WgMap[K, V], k: K) -> WgMap[K, V] {
-  let i = search(m.keys, k)
-  if i >= 0 { WgMap { keys: remove_index(m.keys, i), values: remove_index(m.values, i) } } else { m }
-}
+pub fn map_remove[K, V](m: WgMap[K, V], k: K) -> WgMap[K, V] { WgMap { root: tree_remove(m.root, k) } }
 
-pub fn map_update[K, V](m: WgMap[K, V], k: K, f: fn(V) -> V) -> WgOr[WgMap[K, V]] {
-  let i = search(m.keys, k)
-  if i >= 0 {
-    let v = f(m.values[i])
-    nested(v, WgMap { keys: m.keys, values: put(m.values, i, v) })
-  } else {
-    WgOk(m)
-  }
-}
+pub fn map_update[K, V](m: WgMap[K, V], k: K, f: fn(V) -> V) -> WgOr[WgMap[K, V]] { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => WgOk(m) } }
 
-pub fn map_upsert[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V) -> WgOr[WgMap[K, V]] {
-  let i = search(m.keys, k)
-  if i >= 0 {
-    let w = f(m.values[i])
-    nested(w, WgMap { keys: m.keys, values: put(m.values, i, w) })
-  } else {
-    map_insert(m, k, v)
-  }
-}
+pub fn map_upsert[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V) -> WgOr[WgMap[K, V]] { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, v) } }
 
 pub fn map_merge[K, V](m: WgMap[K, V], other: WgMap[K, V]) -> WgMap[K, V] {
   let mut out = m
-  for i in 0..<other.keys.len() { out = map_put(out, other.keys[i], other.values[i]) }
+  for (k, v) in map_items(other) { out = map_put(out, k, v) }
   out
 }
 
-pub fn map_items[K, V](m: WgMap[K, V]) -> Array[(K, V)] {
-  let mut out: Array[(K, V)] = []
-  for i in 0..<m.keys.len() { out = out.push((m.keys[i], m.values[i])) }
-  out
-}
+pub fn map_items[K, V](m: WgMap[K, V]) -> Array[(K, V)] { tree_items(m.root, []) }
 
-pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { m.keys }
+pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { tree_keys(m.root, []) }
 
 pub fn map_iter[K, V](m: WgMap[K, V]) -> WgIter[(K, V)] { keyed(map_items(m)) }
 
 pub fn map_entries[K, V](m: WgMap[K, V]) -> WgIter[(K, V)] { keyed(map_items(m)) }
 
-pub fn map_keys[K, V](m: WgMap[K, V]) -> WgIter[K] { keyed(m.keys) }
+pub fn map_keys[K, V](m: WgMap[K, V]) -> WgIter[K] { keyed(map_for_items(m)) }
 
-pub fn map_values[K, V](m: WgMap[K, V]) -> WgIter[V] { keyed(m.values) }
+pub fn map_values[K, V](m: WgMap[K, V]) -> WgIter[V] {
+  let mut out: Array[V] = []
+  for (_, v) in map_items(m) { out = out.push(v) }
+  keyed(out)
+}
 
-pub fn map_contains_value[K, V](m: WgMap[K, V], v: V) -> Bool { array_contains(m.values, v) }
+pub fn map_contains_value[K, V](m: WgMap[K, V], v: V) -> Bool {
+  for (_, x) in map_items(m) { if intrinsic_value_eq(x, v) { return true } }
+  false
+}
 
 pub fn map_filter[K, V](m: WgMap[K, V], f: fn(K, V) -> Bool) -> WgMap[K, V] {
-  let mut keys: Array[K] = []
-  let mut values: Array[V] = []
-  for i in 0..<m.keys.len() {
-    if f(m.keys[i], m.values[i]) {
-      keys = keys.push(m.keys[i])
-      values = values.push(m.values[i])
-    }
+  let mut out: WgMap[K, V] = map_new()
+  for (k, v) in map_items(m) { if f(k, v) { out = map_put(out, k, v) } }
+  out
+}
+
+// Preserve shape and callback order without adding temporary tuple/array
+// levels to values that may already be at the collection depth limit.
+fn tree_map_values[K, V, U](t: WgTree[K, V], f: fn(V) -> U) -> WgTree[K, U] {
+  match t {
+    WgEmpty => WgEmpty,
+    WgNode(h, n, k, v, l, r) => {
+      let left = tree_map_values(l, f)
+      let x = f(v)
+      let right = tree_map_values(r, f)
+      WgNode(h, n, k, x, left, right)
+    },
   }
-  WgMap { keys: keys, values: values }
 }
 
-pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U) -> WgMap[K, U] {
-  let mut values: Array[U] = []
-  for v in m.values { values = values.push(f(v)) }
-  WgMap { keys: m.keys, values: values }
+pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U) -> WgOr[WgMap[K, U]] {
+  let root = tree_map_values(m.root, f)
+  if intrinsic_value_nests(root) { WgOk(WgMap { root }) } else { WgFail("SHK-R005 value depth limit exceeded") }
 }
 
-pub fn map_min_key[K, V](m: WgMap[K, V]) -> Option[K] { array_first(m.keys) }
+pub fn map_min_key[K, V](m: WgMap[K, V]) -> Option[K] { extreme_key(m.root, true) }
 
-pub fn map_max_key[K, V](m: WgMap[K, V]) -> Option[K] { array_last(m.keys) }
+pub fn map_max_key[K, V](m: WgMap[K, V]) -> Option[K] { extreme_key(m.root, false) }
 
-pub fn map_min[K, V](m: WgMap[K, V]) -> Option[(K, V)] { array_first(map_items(m)) }
+pub fn map_min[K, V](m: WgMap[K, V]) -> Option[(K, V)] { extreme_item(m.root, true) }
 
-pub fn map_max[K, V](m: WgMap[K, V]) -> Option[(K, V)] { array_last(map_items(m)) }
+pub fn map_max[K, V](m: WgMap[K, V]) -> Option[(K, V)] { extreme_item(m.root, false) }
 
 // ---- Set -------------------------------------------------------------------
 
-pub fn set_new[T]() -> WgSet[T] { WgSet { items: [] } }
+pub fn set_new[T]() -> WgSet[T] { WgSet { root: WgEmpty } }
 
-pub fn set_len[T](s: WgSet[T]) -> Int { s.items.len() }
+pub fn set_len[T](s: WgSet[T]) -> Int { size(s.root) }
 
-pub fn set_is_empty[T](s: WgSet[T]) -> Bool { s.items.len() == 0 }
+pub fn set_is_empty[T](s: WgSet[T]) -> Bool { set_len(s) == 0 }
 
-pub fn set_contains[T](s: WgSet[T], x: T) -> Bool { search(s.items, x) >= 0 }
+pub fn set_contains[T](s: WgSet[T], x: T) -> Bool { option_is_some(tree_get(s.root, x)) }
 
-pub fn set_insert[T](s: WgSet[T], x: T) -> WgSet[T] {
-  let i = search(s.items, x)
-  if i >= 0 { s } else { WgSet { items: insert_at(s.items, 0 - i - 1, x) } }
-}
+pub fn set_insert[T](s: WgSet[T], x: T) -> WgSet[T] { WgSet { root: tree_put(s.root, x, true) } }
 
-pub fn set_remove[T](s: WgSet[T], x: T) -> WgSet[T] {
-  let i = search(s.items, x)
-  if i >= 0 { WgSet { items: remove_index(s.items, i) } } else { s }
-}
+pub fn set_remove[T](s: WgSet[T], x: T) -> WgSet[T] { WgSet { root: tree_remove(s.root, x) } }
 
-pub fn set_items[T](s: WgSet[T]) -> Array[T] { s.items }
+pub fn set_items[T](s: WgSet[T]) -> Array[T] { tree_keys(s.root, []) }
 
 // The items of `for x in s`: the keys of a `Map`, the items of the rest.
-pub fn set_for_items[T](s: WgSet[T]) -> Array[T] { s.items }
+pub fn set_for_items[T](s: WgSet[T]) -> Array[T] { set_items(s) }
 
-pub fn set_iter[T](s: WgSet[T]) -> WgIter[T] { keyed(s.items) }
+pub fn set_iter[T](s: WgSet[T]) -> WgIter[T] { keyed(set_items(s)) }
 
-pub fn set_to_array[T](s: WgSet[T]) -> Array[T] { s.items }
+pub fn set_to_array[T](s: WgSet[T]) -> Array[T] { set_items(s) }
 
-pub fn set_min[T](s: WgSet[T]) -> Option[T] { array_first(s.items) }
+pub fn set_min[T](s: WgSet[T]) -> Option[T] { extreme_key(s.root, true) }
 
-pub fn set_max[T](s: WgSet[T]) -> Option[T] { array_last(s.items) }
+pub fn set_max[T](s: WgSet[T]) -> Option[T] { extreme_key(s.root, false) }
 
 pub fn set_union[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
   let mut out = s
-  for x in t.items { out = set_insert(out, x) }
+  for x in set_items(t) { out = set_insert(out, x) }
   out
 }
 
 pub fn set_intersection[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
-  let mut out: Array[T] = []
-  for x in s.items {
-    if set_contains(t, x) { out = out.push(x) }
-  }
-  WgSet { items: out }
+  let mut out: WgSet[T] = set_new()
+  for x in set_items(s) { if set_contains(t, x) { out = set_insert(out, x) } }
+  out
 }
 
 pub fn set_difference[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
-  let mut out: Array[T] = []
-  for x in s.items {
-    if !set_contains(t, x) { out = out.push(x) }
-  }
-  WgSet { items: out }
+  let mut out: WgSet[T] = set_new()
+  for x in set_items(s) { if !set_contains(t, x) { out = set_insert(out, x) } }
+  out
 }
 
 pub fn set_is_subset[T](s: WgSet[T], t: WgSet[T]) -> Bool {
-  for x in s.items {
-    if !set_contains(t, x) { return false }
-  }
+  for x in set_items(s) { if !set_contains(t, x) { return false } }
   true
 }
 
 pub fn set_is_superset[T](s: WgSet[T], t: WgSet[T]) -> Bool { set_is_subset(t, s) }
 
-pub fn set_is_disjoint[T](s: WgSet[T], t: WgSet[T]) -> Bool { set_intersection(s, t).items.len() == 0 }
+pub fn set_is_disjoint[T](s: WgSet[T], t: WgSet[T]) -> Bool {
+  for x in set_items(s) { if set_contains(t, x) { return false } }
+  true
+}
+
+pub fn set_symmetric_difference[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
+  set_union(set_difference(s, t), set_difference(t, s))
+}
 
 // ---- Deque -----------------------------------------------------------------
 
@@ -1599,7 +1666,7 @@ pub fn iter_max_by_key[T, K](it: WgIter[T], f: fn(T) -> K) -> Option[T] {
 }
 
 pub fn iter_to_sorted_set[T](it: WgIter[T]) -> WgSet[T] {
-  let mut out: WgSet[T] = WgSet { items: [] }
+  let mut out: WgSet[T] = WgSet { root: WgEmpty }
   for x in iter_collect(it) { out = set_insert(out, x) }
   out
 }
@@ -1607,7 +1674,7 @@ pub fn iter_to_sorted_set[T](it: WgIter[T]) -> WgSet[T] {
 pub fn iter_to_deque[T](it: WgIter[T]) -> WgDeque[T] { WgDeque { items: iter_collect(it) } }
 
 pub fn iter_counts[T](it: WgIter[T]) -> WgMap[T, Int] {
-  let mut out: WgMap[T, Int] = WgMap { keys: [], values: [] }
+  let mut out: WgMap[T, Int] = WgMap { root: WgEmpty }
   for x in iter_collect(it) { out = map_put(out, x, map_get_or(out, x, 0) + 1) }
   out
 }

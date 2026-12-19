@@ -541,6 +541,7 @@ struct Extra {
     /// Structural `value.eq` and `value.cmp` helpers per type.
     equals: std::collections::BTreeMap<IrTy, u32>,
     orders: std::collections::BTreeMap<IrTy, u32>,
+    tree_access: std::collections::BTreeMap<u32, (u32, u32)>,
     /// The helper that turns the captured host text into a string.
     take: Option<u32>,
     /// UTF-8 <-> UTF-16 `wasm:js-string` conversion helpers.
@@ -577,6 +578,7 @@ fn cast(ty: u32) -> Instruction<'static> {
 enum Nest {
     Fields,
     Field(usize),
+    Tree,
     One,
 }
 struct Body<'a> {
@@ -1266,7 +1268,15 @@ impl<'a> Body<'a> {
             Op::Variant(v, ref xs) => {
                 self.put([I32Const(v.0 as i32)]);
                 let t = table.variant(ty, v.0).unwrap();
-                self.aggregate(xs.iter().copied(), span, t, Nest::Fields);
+                let nest = match ty {
+                    IrTy::Adt(id, _)
+                        if self.p.adts[id.0].item.name == ir::prelude::name("Tree") =>
+                    {
+                        Nest::Tree
+                    }
+                    _ => Nest::Fields,
+                };
+                self.aggregate(xs.iter().copied(), span, t, nest);
             }
             Op::Field(x, k) => self.put([self.get(x), read(self.idx(x), k.0 + 1)]),
             Op::IsVariant(x, k) => self.put([
@@ -1431,7 +1441,6 @@ impl<'a> Body<'a> {
                 .map_or(Nest::Fields, Nest::Field)
         };
         match adt.item.name.strip_prefix(&ir::prelude::name("")) {
-            Some("Map") => field("values"),
             Some("Deque" | "Heap") => field("items"),
             Some("Set") => Nest::One,
             _ => Nest::Fields,
@@ -1458,7 +1467,9 @@ impl<'a> Body<'a> {
         self.put([I32Const(0), LocalSet(max)]);
         for (i, x) in xs.clone().enumerate() {
             let ty = self.locals[&x].1;
-            if (self.has_depth(ty) && nest == Nest::Fields) || nest == Nest::Field(i) {
+            if (self.has_depth(ty) && (nest == Nest::Fields || nest == Nest::Tree && i >= 3))
+                || nest == Nest::Field(i)
+            {
                 let depth = self.depth_fn(ty);
                 self.put([
                     self.get(x),
@@ -1475,7 +1486,7 @@ impl<'a> Body<'a> {
         }
         match nest {
             Nest::Fields => self.put([LocalGet(max), I32Const(1), I32Add, LocalSet(max)]),
-            Nest::Field(_) => {}
+            Nest::Field(_) | Nest::Tree => {}
             Nest::One => self.put([I32Const(1), LocalSet(max)]),
         }
         if !self.in_prelude() {

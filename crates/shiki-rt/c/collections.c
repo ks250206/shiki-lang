@@ -168,13 +168,18 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case VARIANT:
   case ENV:
   case DYN: {
+    // WgTree caches only the maximum payload depth. WgMap adds
+    // the collection level once, and prelude results are transparent.
+    int tree = op == VARIANT && !strcmp(data, "@tree");
     U d = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = tree ? 3 : 0; i < n; i++) {
       U k = depth(r[s->ids[i]]);
       if (k > d)
         d = k;
     }
-    if (op != DYN)
+    if (op == RECORD && !strcmp(data, "@WgSet"))
+      d = 1;
+    else if (op != DYN && !tree && !(op == VARIANT && !strcmp(data, "@result")))
       ++d;
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;

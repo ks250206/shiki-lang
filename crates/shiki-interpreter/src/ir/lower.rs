@@ -1852,6 +1852,20 @@ impl<'a> Builder<'a, '_> {
             Some(r) if matches!(r.kind, A::Lit(_)) || constructor(r) => r,
             // `x.m()` through a bound becomes `x.m#Trait()` (ADR 0251).
             Some(r) if matches!(&r.kind, A::Method(_, n, _) if n.text.contains('#')) => r,
+            // Structural collection display uses the same ordered printer as
+            // println. Lower the original receiver to preserve its rewrites.
+            Some(r)
+                if matches!(&r.kind, A::Method(_, n, _) if n.text == "@to_string")
+                    && let A::Method(base, _, _) = &e.kind
+                    && matches!(
+                        self.checked.type_at(base.span),
+                        Some(Ty::Map(..) | Ty::Set(_))
+                    )
+                    && !self.prelude.is_empty() =>
+            {
+                let x = self.expr(base, scope)?;
+                return Ok(self.made(span, checked_ty?, H::Intrinsic(N::ValueText, vec![x])));
+            }
             Some(_) => return Err(unsupported(span, "rewrite")),
             None => e,
         };

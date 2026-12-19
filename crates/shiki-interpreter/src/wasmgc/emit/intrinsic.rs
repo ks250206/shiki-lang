@@ -1649,6 +1649,80 @@ impl Body<'_> {
         self.structural(t, span, false)
     }
 
+    // Return the WgNode type and helpers for size and zero-based selection.
+    // Enum fields follow tag and depth: height, count, key, value, left, right.
+    pub(super) fn tree_access(&mut self, id: ir::AdtId, args: &[IrTy]) -> (u32, u32, u32) {
+        let ir::Shape::Record(fields) = &self.p.adts[id.0].shape else {
+            unreachable!()
+        };
+        let tree = ir::subst(&fields[0].ty, args);
+        let vt = self.table.value(&tree).unwrap();
+        let base = self.table.index(&tree).unwrap();
+        let node = self.table.variant(&tree, 1).unwrap();
+        if let Some(&(size, at)) = self.extra.tree_access.get(&base) {
+            return (node, size, at);
+        }
+        let (size, slot) = self.reserve_helper(vec![vt], vec![I32], vec![]);
+        self.fill(
+            slot,
+            vec![
+                LocalGet(0),
+                read(base, 0),
+                If(BlockType::Result(I32)),
+                LocalGet(0),
+                cast(node),
+                read(node, 3),
+                I32WrapI64,
+                Else,
+                I32Const(0),
+                End,
+            ],
+        );
+        let (at, slot) = self.reserve_helper(vec![vt, I32], vec![vt], vec![(1, I32)]);
+        self.fill(
+            slot,
+            vec![
+                Loop(Empty),
+                LocalGet(0),
+                cast(node),
+                read(node, 6),
+                Call(size),
+                LocalTee(2),
+                LocalGet(1),
+                I32Eq,
+                If(Empty),
+                LocalGet(0),
+                Return,
+                End,
+                LocalGet(1),
+                LocalGet(2),
+                I32LtU,
+                If(Empty),
+                LocalGet(0),
+                cast(node),
+                read(node, 6),
+                LocalSet(0),
+                Else,
+                LocalGet(1),
+                LocalGet(2),
+                I32Sub,
+                I32Const(1),
+                I32Sub,
+                LocalSet(1),
+                LocalGet(0),
+                cast(node),
+                read(node, 7),
+                LocalSet(0),
+                End,
+                Br(0),
+                End,
+                Unreachable,
+            ],
+        );
+        self.extra.tree_access.insert(base, (size, at));
+        (node, size, at)
+    }
+
     fn structural(&mut self, t: &IrTy, span: Span, eq: bool) -> Result<u32, Unsupported> {
         let cache = if eq {
             &self.extra.equals
@@ -1792,6 +1866,86 @@ impl Body<'_> {
                     o.extend([
                         LocalGet(3),
                         LocalGet(4),
+                        I32LtU,
+                        If(BlockType::Result(I32)),
+                        I32Const(-1),
+                        Else,
+                        LocalGet(3),
+                        LocalGet(4),
+                        I32GtU,
+                        End,
+                    ]);
+                }
+            }
+            IrTy::Adt(id, args) if matches!(self.collection(*id), Some(("Map" | "Set", _))) => {
+                let base = self.table.index(t).unwrap();
+                let (node, size, at) = self.tree_access(*id, args);
+                for i in 0..2 {
+                    o.extend([LocalGet(i), read(base, 1), Call(size), LocalSet(3 + i)]);
+                }
+                if eq {
+                    o.extend([
+                        LocalGet(3),
+                        LocalGet(4),
+                        I32Ne,
+                        If(Empty),
+                        I32Const(0),
+                        Return,
+                        End,
+                    ]);
+                }
+                o.extend([
+                    Block(Empty),
+                    Loop(Empty),
+                    LocalGet(2),
+                    LocalGet(3),
+                    I32GeU,
+                    BrIf(1),
+                    LocalGet(2),
+                    LocalGet(4),
+                    I32GeU,
+                    BrIf(1),
+                ]);
+                for (j, part) in args.iter().enumerate() {
+                    for i in 0..2 {
+                        o.extend([
+                            LocalGet(i),
+                            read(base, 1),
+                            LocalGet(2),
+                            Call(at),
+                            cast(node),
+                            read(node, 4 + j),
+                        ]);
+                    }
+                    if eq {
+                        o.extend(self.compare_parts(part, span, true)?);
+                        o.extend([I32Eqz, If(Empty), I32Const(0), Return, End]);
+                    } else {
+                        o.extend([
+                            Call(self.order(part, span)?),
+                            LocalTee(5),
+                            If(Empty),
+                            LocalGet(5),
+                            Return,
+                            End,
+                        ]);
+                    }
+                }
+                o.extend([
+                    LocalGet(2),
+                    I32Const(1),
+                    I32Add,
+                    LocalSet(2),
+                    Br(0),
+                    End,
+                    End,
+                    LocalGet(3),
+                    LocalGet(4),
+                ]);
+                if eq {
+                    o.push(I32Eq);
+                } else {
+                    o.extend([
                         I32LtU,
                         If(BlockType::Result(I32)),
                         I32Const(-1),

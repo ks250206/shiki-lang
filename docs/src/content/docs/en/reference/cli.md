@@ -207,7 +207,7 @@ python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstr
 
 The CI selfhost job checks 16 cases per stage, including native trap spans and WasmGC execution. Inspect `stages` for counts, case digests, build times and sizes, and `parity.stage2EqualsStage3` for byte equality. A mismatch exits with status 1. Use `parity.firstDifference` to locate the first differing artifact and zero-based offset. Failure captures include source text. See [ADR 0302](https://github.com/ks250206/shiki-lang/blob/main/specification/0302-stage2-stage3-bootstrap-byte-parity.md) for measurements and scope.
 
-On an Apple M4 Max with macOS 27.2.1 and Apple clang 21.0.0, all four stages passed 16/16. Both Core files, both objects and the 27,824,568-byte executable matched. Stage 2 took 69.689 s and Stage 3 took 546.721 s including capture.
+Map and Set now use persistent AVL trees for O(log N) insertion and removal. On an Apple M4 Max running macOS 27.2.1, Stage 2 took 115.450 s and Stage 3 took 311.043 s including capture. Stage 3 was about 1.51× as fast as the 468.711 s run in ADR 0302. All four stages passed 16/16 cases. Both Core files, both objects and the 28,361,704-byte executable matched byte for byte. See [ADR 0303](https://github.com/ks250206/shiki-lang/blob/main/specification/0303-persistent-balanced-tree-map-set.md) for measurement conditions and hashes.
 
 ## Cranelift JIT
 

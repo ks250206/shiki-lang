@@ -1,0 +1,24 @@
+@derive(Eq, Hash)
+enum Key { End, Wrap(Key) }
+
+fn main() effects { Console } {
+  let pair = (1, (2, (3, (4, (5, 6)))))
+  let mut key = Key.End
+  for i in 0..<32 { key = Key.Wrap(key) }
+  let sa: Set[(Int, (Int, (Int, (Int, (Int, Int)))))] = Set.new()
+  let mb: Map[(Int, (Int, (Int, (Int, (Int, Int))))), Int] = Map.new()
+  let sc: Set[Key] = Set.new()
+  let md: Map[Key, Int] = Map.new()
+  let a = sa.insert(pair)
+  let b = mb.insert(pair, 7)
+  let c = sc.insert(key)
+  let d = md.insert(key, 8)
+  println(a)
+  println(a.to_string())
+  println(b)
+  println(b.to_string())
+  println(c)
+  println(c.to_string())
+  println(d)
+  println(d.to_string())
+}

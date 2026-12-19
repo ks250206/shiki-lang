@@ -1071,14 +1071,24 @@ fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[t
     if !fallible {
       return Ok((s, value))
     }
-    let cont = s.blocks.len()
-    let fail = cont + 1
+    // Mirror the two pattern bindings and result join of Rust's WgOr match.
+    let ok = s.blocks.len()
+    let bad = ok + 1
+    let yes = bad + 1
+    let no = yes + 1
+    let dest = no + 1
     let s = cfg.join(cfg.join(s, at, Some(ty), []), at, Some(Ty.String), [])
-    let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(cont) }, ir.SwitchCase { variant: 1, edge: cfg.plain(fail) }]
+    let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(ok) }, ir.SwitchCase { variant: 1, edge: cfg.plain(bad) }]
     let s = cfg.finish(s, at, Exit.Switch(value, cases, None))
-    let (s, _) = cfg.emit(State { current: fail, ..s }, at, Ty.Unit, Op.Intrinsic("trap.text", [s.blocks[fail].params[0].id]))
+    let s = cfg.join(cfg.join(s, at, Some(ty), []), at, Some(Ty.String), [])
+    let s = cfg.finish(State { current: ok, ..s }, at, Exit.Jump(cfg.edge(s, yes, [s.blocks[ok].params[0].id], [])))
+    let s = cfg.finish(State { current: bad, ..s }, at, Exit.Jump(cfg.edge(s, no, [s.blocks[bad].params[0].id], [])))
+    let ids = cfg.carried(s)
+    let s = cfg.join(s, at, Some(ty), ids)
+    let s = cfg.finish(State { current: yes, ..s }, at, Exit.Jump(cfg.edge(s, dest, [s.blocks[yes].params[0].id], ids)))
+    let (s, _) = emit(cx, State { current: no, ..s }, at, Ty.Unit, Op.Intrinsic("trap.text", [s.blocks[no].params[0].id]))?
     let end = cfg.finish(protect(cx, s, at)?, at, Exit.Trap("SHK-R003", "prelude failure"))
-    return Ok((State { current: cont, ..end }, end.blocks[cont].params[0].id))
+    return Ok((cfg.enter(end, dest, ids, 1), end.blocks[dest].params[0].id))
   }
   Err(hir.reject(at, "prelude " + name))
 }

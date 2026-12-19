@@ -347,3 +347,43 @@ println(await pending) }"#,
         );
     }
 }
+
+#[test]
+fn persistent_ordered_collections() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = stage1(dir.path());
+    let exe = dir.path().join("tree.exe");
+    for name in ["ordered", "persistent"] {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
+        let reference = ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .arg("run")
+            .arg(&source));
+        ok(Command::new(&stage)
+            .arg("build")
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe));
+        assert_eq!(ok(&mut Command::new(&exe)), reference);
+    }
+}
+
+#[test]
+fn persistent_tree_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = stage1(dir.path());
+    let exe = dir.path().join("tree.exe");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasmgc/tree_depth.shiki");
+    ok(Command::new(stage)
+        .arg("build")
+        .arg(source)
+        .arg("-o")
+        .arg(&exe));
+    let out = Command::new(exe).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.stdout, b"1000\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("tree_depth.shiki:8:13: error[SHK-R005]"),
+        "{out:?}"
+    );
+}

@@ -1,0 +1,12 @@
+fn main() effects { Console } {
+  let empty: Map[Int, Bool] = Map.new()
+  let none: Set[Int] = Set.new()
+  let m = empty.insert(1, true)
+  let s = none.insert(1)
+  println(m == empty)
+  println(s == none)
+  println(m)
+  println(s)
+  println(m.to_string())
+  println(s.to_string())
+}

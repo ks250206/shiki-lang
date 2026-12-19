@@ -82,3 +82,19 @@ fn program_manifest_providers() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn formatting_tree_keys_can_exceed_collection_depth() {
+    use std::process::Command;
+    let exe = std::env::temp_dir().join(format!("shiki-tree-keys-{}", std::process::id()));
+    let built = Command::new("cc")
+        .args(["-std=c99", "tests/tree_keys.c", "-lm", "-o"])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let result = Command::new(&exe).status().unwrap();
+    std::fs::remove_file(exe).unwrap();
+    assert!(result.success());
+}
