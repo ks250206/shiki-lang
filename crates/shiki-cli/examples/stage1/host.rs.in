@@ -51,9 +51,9 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
             let number = |i: usize| int(fields[i].parse().unwrap());
             let field = |i: usize| string(fields[i].clone());
             Ok(match name {
-                "Cli.stdin" | "Fs.read_text" | "Fs.create_temp_dir" => field(0),
+                "Cli.read_frame" | "Cli.stdin" | "Fs.read_text" | "Fs.create_temp_dir" => field(0),
                 "Fs.exists" => V::Lit(Literal::Bool(fields[0] == "true")),
-                "Env.list" => V::array(vec![], span).unwrap(),
+                "Fs.list" | "Env.list" => V::array(fields.into_iter().map(string).collect(), span).unwrap(),
                 "Fs.metadata" => V::record(
                     "@host::FileMetadata",
                     [

@@ -652,7 +652,7 @@ pub fn generate(sources: Array[(String, String)], files: Array[(String, String)]
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
   }
-  let pkg = hir.package(checked)?
+  let pkg = hir.package(checked, false)?
   let p = lower.core(pkg)?
   let m = match emit(pkg, p) {
     Ok(m) => m,

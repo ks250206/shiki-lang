@@ -60,10 +60,10 @@ fn builtin(a: ir.Adt) -> Bool { a.item.name == "Option" || a.item.name == "Resul
 fn boxed(a: ir.Adt) -> Bool { !builtin(a) && a.item.name != "@tuple" && !small(a) }
 
 fn console_op(name: String) -> Option[Int] {
-  match name.strip_prefix("Console.").unwrap_or(name) {
-    "print" => Some(0),
-    "println" => Some(1),
-    "eprintln" => Some(2),
+  match name {
+    "Console.print" => Some(0),
+    "Console.println" => Some(1),
+    "Console.eprintln" => Some(2),
     _ => None,
   }
 }
@@ -558,7 +558,7 @@ pub fn emit_shifted(files: Array[(String, String, String)], shifted: Array[(ir.S
   let mut sources: Array[(String, String)] = []
   for (key, _, text) in files { sources = sources.push((key, text)) }
   let checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { d.code + ": " + d.message })?
-  let h = hir.package(checked).map_err(fn(d: resolve.Problem) { d.code + ": " + d.message })?
+  let h = hir.package(checked, false).map_err(fn(d: resolve.Problem) { d.code + ": " + d.message })?
   let mut root = -1
   for j in 0..<h.roots {
     if h.functions[j].decl.file == 0 && h.functions[j].name == "main" { root = j }
@@ -566,7 +566,7 @@ pub fn emit_shifted(files: Array[(String, String, String)], shifted: Array[(ir.S
   if root < 0 {
     return Err("SHK-B001: missing main")
   }
-  let p = lower.core_from(h, Some(root)).map_err(fn(d: resolve.Problem) { d.code + ": " + d.message })?
+  let p = lower.reachable(h, h.functions[root].name).map_err(fn(d: resolve.Problem) { d.code + ": " + d.message })?
   portable(p).map_err(fn(s: String) { "SHK-B001: " + s })?
   if p.functions.is_empty() {
     return Err("SHK-B001: main signature")

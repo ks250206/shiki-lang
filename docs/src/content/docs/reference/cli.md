@@ -28,7 +28,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
 | `shiki lint file.shiki` / `--fix` | [未使用の引数・ローカル変数・`import`、再代入されない `let mut`、整形を検査し、指定時に整形](../../guide/development/)。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | `pub` の関数・型・トレイト・定数の API と契約を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
-| `shiki bench file.shiki --iterations 30` | 実行時間の最小値・中央値・最大値を計測 |
+| `shiki bench file.shiki --iterations 30` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
@@ -81,6 +81,20 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
+
+## 関数の計測と Stage 1 の開発ツール
+
+引数なしで Unit を返す関数に `@bench` を付けます。`shiki bench main.shiki --filter lookup --iterations 20 --format json` は修飾名に lookup を含む関数を 3 回ウォームアップしてから測ります。
+
+```shiki
+@bench fn lookup() { assert 1 + 1 == 2 }
+```
+
+標準出力の `benchmarks` 配列には `name`、`iterations`、`warmup`、`meanNs`、`medianNs`、`p95Ns`、`opsPerSec` が入ります。既定は 20 回で、1〜10000 回を指定できます。
+
+`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1 の計測にはプロセス起動も含まれます。信頼できる入力に限定してください。
+
+`./stage1 lsp` または `shiki run compiler/main.shiki -- lsp` は標準入出力で診断、定義ジャンプ、ホバーを提供します。編集中の内容を優先し、UTF-16 位置で差分編集を受け取ります。インタープリターからディスク上の依存ファイルを読むには読み取り権限が必要です。
 
 ## Shiki で書いた字句解析器
 

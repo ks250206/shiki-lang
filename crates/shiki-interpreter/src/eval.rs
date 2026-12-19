@@ -558,7 +558,12 @@ impl Checked<'_> {
 
     /// Every test and parameterized case in declaration order (ADR 0087).
     pub fn test_plan(&self) -> Fallible<Vec<crate::TestCase>> {
-        crate::testing::plan(&self.globals, self.program)
+        crate::testing::plan(&self.globals, self.program, shiki_syntax::TestRole::Test)
+    }
+
+    /// Benchmarks in declaration order, without test fixtures.
+    pub fn bench_plan(&self) -> Fallible<Vec<crate::TestCase>> {
+        crate::testing::plan(&self.globals, self.program, shiki_syntax::TestRole::Bench)
     }
 
     /// Run one test with the hooks of its scopes, like nested blocks with

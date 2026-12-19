@@ -30,7 +30,7 @@ fn reserve(table: Table, t: Ty) -> Table {
 }
 
 pub fn host_operations() -> Array[(String, String)] {
-  [("Console", "Cli.args"), ("Console", "Cli.stdin"), ("Console", "Cli.stderr"), ("Console", "Cli.exit"), ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.write_text"), ("FileSystem", "Fs.exists"), ("FileSystem", "Fs.metadata"), ("FileSystem", "Fs.rename"), ("FileSystem", "Fs.create_temp_dir"), ("FileSystem", "Fs.remove_temp"), ("Environment", "Env.list"), ("Process", "Process.spawn"), ("Unsafe", "shiki_emit_v1")]
+  [("Console", "Cli.args"), ("Console", "Cli.stdin"), ("Console", "Cli.stderr"), ("Console", "Cli.exit"), ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.write_text"), ("FileSystem", "Fs.exists"), ("FileSystem", "Fs.metadata"), ("FileSystem", "Fs.rename"), ("FileSystem", "Fs.create_temp_dir"), ("FileSystem", "Fs.remove_temp"), ("Environment", "Env.list"), ("Process", "Process.spawn"), ("Unsafe", "shiki_emit_v1"), ("Console", "Cli.read_frame"), ("FileSystem", "Fs.list"), ("Clock", "Clock.monotonic_nanos")]
 }
 
 pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {

@@ -1,0 +1,32 @@
+module bench
+
+import std.process
+
+// Measure isolated invocations. Linking and warmup are outside the samples.
+pub async fn measure(exe: String, name: String, json: Bool, n: Int) -> Result[String, String] effects { Async, Clock, Process } {
+  let warmup = 3
+  let mut samples: Array[Int] = []
+  let mut total = 0
+  let cmd = if json { process.arg(process.command(exe), "--format=json") } else { process.command(exe) }
+  for i in 0..<warmup + n {
+    let start = await Clock.monotonic_nanos()?
+    let output = await process.run(cmd)?
+    let elapsed = (await Clock.monotonic_nanos()? - start).max(1)
+    if output.code != 0 {
+      return Err(output.stderr.trim())
+    }
+    if i >= warmup {
+      samples = samples.push(elapsed)
+      total += elapsed
+    }
+  }
+  let sorted = samples.sort_by_key(fn(x: Int) { x })
+  let mean = total.to_f64() / n.to_f64()
+  let median = (sorted[(n - 1) / 2] + sorted[n / 2]).to_f64() / 2.0
+  let p95 = sorted[(95 * n + 99) / 100 - 1]
+  let rate = 1000000000.0 / mean
+  if !json {
+    return Ok(format("{} {} {} {} {} {} {}", name, n, warmup, mean, median, p95, rate))
+  }
+  Ok("{\"name\":" + Json.encode(name)? + ",\"iterations\":" + n.to_string() + ",\"warmup\":" + warmup.to_string() + ",\"meanNs\":" + mean.to_string() + ",\"medianNs\":" + median.to_string() + ",\"p95Ns\":" + p95.to_string() + ",\"opsPerSec\":" + rate.to_string() + "}")
+}

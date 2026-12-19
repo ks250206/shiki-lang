@@ -1,6 +1,9 @@
 //! The trusted compiler host. The two producers share all I/O policy.
 use std::{fs, io, path::Path};
 
+#[path = "../../shiki-interpreter/src/frame.rs"]
+mod frame;
+
 /// A nonempty working directory selects a staged compiler invocation.
 /// Running the resulting user program retains the caller's environment.
 pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::Command> {
@@ -54,6 +57,27 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
     };
     Ok(match name {
         "Cli.args" => std::env::args().skip(1).collect(),
+        "Cli.read_frame" => {
+            io::Write::flush(&mut io::stdout())?;
+            vec![frame::read(io::stdin().lock())?]
+        }
+        "Fs.list" => {
+            let mut names = fs::read_dir(arg(0)?)?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<io::Result<Vec<_>>>()?;
+            names.sort();
+            names
+        }
+        "Clock.monotonic_nanos" => {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            vec![
+                START
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_nanos()
+                    .to_string(),
+            ]
+        }
         "Cli.stdin" => vec![io::read_to_string(io::stdin())?],
         "Cli.stderr" => {
             eprint!("{}", arg(0)?);

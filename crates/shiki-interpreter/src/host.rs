@@ -703,7 +703,8 @@ impl Policy {
                 )
                 .map_err(|d| d.message.into());
             }
-            "Cli.read_line" | "Cli.is_terminal" | "Cli.color" | "Cli.progress" => {
+            "Cli.read_frame" | "Cli.read_line" | "Cli.is_terminal" | "Cli.color"
+            | "Cli.progress" => {
                 return self.cli_io(ctrl, name, a);
             }
             "Random.bytes" => {

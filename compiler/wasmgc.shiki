@@ -2220,11 +2220,11 @@ fn portable(c: infer.Checked) -> Result[hir.Package, resolve.Problem] {
         let file = c.g.modules.len()
         let prelude = resolve.load([("@", assertion_prelude())])?[0]
         let lib = resolve.Module { file, path: hir.PRELUDE, prefix: hir.PRELUDE + ".", ..prelude }
-        return hir.package(infer.check(resolve.globals(c.g.modules.push(lib))?)?)
+        return hir.package(infer.check(resolve.globals(c.g.modules.push(lib))?)?, false)
       }
     }
   }
-  hir.package(c)
+  hir.package(c, false)
 }
 
 // Check, lower what `main` reaches (or the async state machine of an

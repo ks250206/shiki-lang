@@ -233,6 +233,10 @@ fn compiler_package(entry: &str) -> Package {
         }
     }
     package.push((
+        "std.serde".into(),
+        include_str!("../../shiki-syntax/std/serde.shiki").into(),
+    ));
+    package.push((
         "std.process".into(),
         include_str!("../../shiki-syntax/std/process.shiki").into(),
     ));
@@ -1239,4 +1243,22 @@ fn adversarial_traits_and_contracts() {
 fn link_module() {
     let failures = compare(&["link".into()], &[compiler_package("link.shiki")]);
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn testing_signatures() {
+    assert_same(&[
+        "@bench fn bad[T]() {}",
+        "@bench fn bad(x: Int) {}",
+        "@bench fn bad() -> Int { 1 }",
+        "@test fn bad[T]() {}",
+        "@test fn bad(x: Int) {}",
+        "@test fn bad() -> Int { 1 }",
+        "@bench async fn ok() effects { Async } {}",
+        "@bench pub fn ok() {}",
+        "@bench generator fn bad() {}",
+        "@bench generator fn bad() -> Iterator[Int] { yield 1 }",
+        "effect Custom()
+@bench fn bad() effects { Custom } {}",
+    ]);
 }

@@ -49,12 +49,17 @@ static U host_write(void *state, U failed, const HostText *fields, size_t n) {
   Frame *f = call->frame;
   Slot value = {0};
   U op = call->op;
-  if (failed || op == 1 || op == 4 || op == 9) {
+  if (failed || op == 1 || op == 4 || op == 9 || op == 14) {
     if (n != 1 || !host_text(f, &value, fields[0])) return 1;
+  } else if (op == 16) {
+    char number[32] = {0};
+    if (n != 1 || fields[0].len >= sizeof number) return 1;
+    memcpy(number, fields[0].ptr, fields[0].len);
+    value = host_number(INTEGER, strtoll(number, NULL, 10));
   } else if (op == 6) {
     if (n != 1) return 1;
     value = host_number(BOOLEAN, fields[0].len == 4);
-  } else if (op == 0 || op == 11 || op == 7 || op == 12) {
+  } else if (op == 0 || op == 11 || op == 15 || op == 7 || op == 12) {
     int record = op == 7 || op == 12;
     if (record && n != 3) return 1;
     Header *h = allocate(f, n, sizeof(Slot));
@@ -88,9 +93,9 @@ U shiki_host_v1_perform(Context *ctx, Frame *f, const Site *s, U op) {
     "Cli.args", "Cli.stdin", "Cli.stderr", "Cli.exit", "Fs.read_text",
     "Fs.write_text", "Fs.exists", "Fs.metadata", "Fs.rename",
     "Fs.create_temp_dir", "Fs.remove_temp", "Env.list", "Process.spawn",
-    "shiki_emit_v1"
+    "shiki_emit_v1", "Cli.read_frame", "Fs.list", "Clock.monotonic_nanos"
   };
-  static const U arity[] = {0,0,1,1,1,2,1,1,2,1,1,0,5,1};
+  static const U arity[] = {0,0,1,1,1,2,1,1,2,1,1,0,5,1,0,1,0};
   if (op >= sizeof arity / sizeof *arity || s->n != arity[op]) goto invalid;
   HostCall call = {f, &f->slots[s->dst], op};
   Slot *r = f->slots;

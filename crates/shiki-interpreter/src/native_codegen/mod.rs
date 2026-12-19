@@ -112,6 +112,9 @@ pub const COMPILER_HOST: &[&str] = &[
     "Env.list",
     "Process.spawn",
     "shiki_emit_v1",
+    "Cli.read_frame",
+    "Fs.list",
+    "Clock.monotonic_nanos",
 ];
 
 fn check_with(

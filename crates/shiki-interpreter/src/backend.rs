@@ -4116,10 +4116,12 @@ impl Lower<'_> {
         if let ExprKind::Call(n, args) = &e.kind {
             let name = n.text.as_str();
             return match name {
-                "Cli.stdin"
+                "Cli.read_frame"
+                | "Cli.stdin"
                 | "Cli.stderr"
                 | "Process.spawn"
                 | "Env.list"
+                | "Fs.list"
                 | "Fs.read_text"
                 | "Fs.write_text"
                 | "Fs.rename"

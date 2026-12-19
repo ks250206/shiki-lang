@@ -153,6 +153,11 @@ pub(crate) fn validate(g: &Globals, program: &Program) -> Fallible<()> {
                     )?;
                 }
             }
+            TestRole::Bench => {
+                if !f.params.is_empty() || sig.result != Ty::Unit {
+                    return error("@bench requires a zero-argument function returning Unit".into());
+                }
+            }
             TestRole::Test => {
                 let attrs = f.testing.as_deref();
                 let snapshot = attrs.is_some_and(|t| t.snapshot);
@@ -290,16 +295,17 @@ impl TestCase {
 }
 
 /// Every test in declaration order, each case expanded in written order.
-pub(crate) fn plan(g: &Globals, program: &Program) -> Fallible<Vec<TestCase>> {
+pub(crate) fn plan(g: &Globals, program: &Program, role: TestRole) -> Fallible<Vec<TestCase>> {
     let scopes = hooks(program)?;
     let mut plan = vec![];
     for (index, f) in program.functions.iter().enumerate() {
-        if f.test_role() != Some(TestRole::Test) {
+        if f.test_role() != Some(role) {
             continue;
         }
         let path = groups(f);
         let file = f.name.span.file;
         let levels = (0..=path.len())
+            .filter(|_| role == TestRole::Test)
             .map(|d| {
                 let h = scopes.get(&(file, &path[..d])).copied().unwrap_or_default();
                 (h.before, h.after)
