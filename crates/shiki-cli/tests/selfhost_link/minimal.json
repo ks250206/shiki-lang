@@ -1,0 +1,88 @@
+{
+  "abi": 3,
+  "sources": [
+    [
+      "main.shiki",
+      "fn main() {}"
+    ]
+  ],
+  "core": {
+    "source_file_count": 1,
+    "modules": [
+      {
+        "name": "main",
+        "span": {
+          "file": 0,
+          "start": 0,
+          "end": 12
+        }
+      }
+    ],
+    "traits": [],
+    "operations": [],
+    "adts": [],
+    "functions": [
+      {
+        "signature": {
+          "module": 0,
+          "item": {
+            "name": "main",
+            "span": {
+              "file": 0,
+              "start": 0,
+              "end": 12
+            }
+          },
+          "params": [],
+          "result": "Unit",
+          "effects": {
+            "operations": [],
+            "tail": null
+          }
+        },
+        "lifted": null,
+        "declaration": null,
+        "blocks": [
+          {
+            "span": {
+              "file": 0,
+              "start": 0,
+              "end": 12
+            },
+            "params": [],
+            "instructions": [
+              {
+                "result": {
+                  "id": 0,
+                  "ty": "Unit",
+                  "span": {
+                    "file": 0,
+                    "start": 0,
+                    "end": 12
+                  }
+                },
+                "op": {
+                  "Literal": "Unit"
+                }
+              }
+            ],
+            "terminator": {
+              "span": {
+                "file": 0,
+                "start": 0,
+                "end": 12
+              },
+              "kind": {
+                "Return": 0
+              }
+            },
+            "unwind": null
+          }
+        ],
+        "instance": null,
+        "captures": [],
+        "next_value": 1
+      }
+    ]
+  }
+}

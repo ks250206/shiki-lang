@@ -41,11 +41,23 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) A program outside that range is built through the Core IR to Rust path below instead, and stops with SHK-B001 only when that path cannot take it either. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
 
+Development executables link the C99 runtime from `shiki-rt`. Only the compiler uses Cranelift. Console output requires no Regex or crypto libraries. The linker wrapper and executable startup both check the ABI version. If you see `SHK-B002` reporting an ABI mismatch, rebuild older objects with the same compiler. Pass `--format=json` to the executable for a JSON startup diagnostic. ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))
+
 The first build compiles the bundled C99 runtime. Subsequent builds reuse its object. Neither needs rustc or Cargo. Linux requires cc (GCC or Clang), a linker and libc development files. Install Xcode Command Line Tools on macOS. Windows requires clang.exe, MSVC link.exe, the CRT and Windows SDK. Set `CC` to the driver executable and `SHIKI_CACHE_DIR` to an absolute cache path to override the defaults.
 
 On an Apple M4 Max running macOS 27.2.1, 25 builds per condition of a small example took a median of 99.5 ms (p95 163.0 ms) with an empty runtime cache and 64.1 ms (p95 123.3 ms) with reuse, including CLI startup and linking. See [ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) for reproduction steps.
 
 Default native builds and `--target native --release` retain the Rust/LLVM path. Combining `--release` with `--pipeline core` is unsupported. WASI builds are unchanged.
+
+### Link Core from Shiki
+
+The developer example prepares a one-use policy and launches the Shiki `link` stage. Shiki writes `core.json`, passes only the staging directory to `shiki_emit_v1`, runs the C99 linker driver, then atomically replaces the output on success. Python is unnecessary. Use a trusted checkout, output directory and compiler library (`libshiki_compiler.dylib` on macOS, `libshiki_compiler.so` on Linux, `shiki_compiler.dll` on Windows). Set `CC` to a single executable, defaulting to `cc` or Windows `clang`. Use `demo.exe` on Windows. Core failures report `SHK-B001`, ABI, linker and filesystem failures report `SHK-B002`. ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
+
+```sh
+cargo build -p shiki-cli
+cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
+./demo
+```
 
 ## Portable Standard Library Dependencies (`shiki runtime fetch`)
 

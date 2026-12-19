@@ -70,16 +70,18 @@ mod backend;
 #[cfg(not(target_family = "wasm"))]
 pub use backend::{Lowered, runtime_library, source_table};
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = shiki_rt::SHIKI_RT_ABI_VERSION;
 
 /// Calls that may be active at once before `SHK-R005` (ADR 0117). The
 /// evaluator grows its stack on the heap; the browser build keeps the
 /// smaller limit its fixed WebAssembly stack allows.
 #[cfg(not(target_family = "wasm"))]
-pub const CALL_DEPTH_LIMIT: usize = 10_000;
+pub const CALL_DEPTH_LIMIT: usize = shiki_rt::memory::CALL_DEPTH_LIMIT;
 #[cfg(target_family = "wasm")]
 pub const CALL_DEPTH_LIMIT: usize = 512;
 pub use value::VALUE_DEPTH_LIMIT;
+#[cfg(not(target_family = "wasm"))]
+const _: () = assert!(VALUE_DEPTH_LIMIT == shiki_rt::memory::VALUE_DEPTH_LIMIT);
 
 /// Stack that the evaluator keeps free below every step (ADR 0159). A
 /// step that finds less starts a fresh heap segment of twice this size.

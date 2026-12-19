@@ -62,6 +62,8 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。範囲外のプログラムは次の節の Core IR から Rust への経路でビルドし、そこでも未対応なら SHK-B001 で停止します。`.o` と `.obj` の出力は Cranelift だけが扱います。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
 
+開発用の実行ファイルには `shiki-rt` の C99 ランタイムをリンクします。Cranelift はコンパイラだけが使用します。Console 出力には Regex や暗号のライブラリは不要です。リンク前と起動時に ABI の版を照合し、不一致なら `SHK-B002` で停止します。古いオブジェクトは同じコンパイラで再生成してください。起動時の診断も `--format=json` で取得できます。 ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))
+
 初回は同梱の C99 ランタイムをコンパイルし、次回からそのオブジェクトを再利用します。どちらも rustc と Cargo は不要です。Linux は cc（GCC または Clang）、リンカと libc 開発ファイル、macOS は Xcode Command Line Tools、Windows は clang.exe、MSVC の link.exe、CRT と Windows SDK が必要です。`CC` でドライバ、`SHIKI_CACHE_DIR` でキャッシュの絶対パスを指定できます。
 
 Apple M4 Max、macOS 27.2.1 で小規模例を各 25 回測定しました。CLI 起動からリンク完了までの中央値（p95）は空キャッシュで 99.5 ms（163.0 ms）、再利用時で 64.1 ms（123.3 ms）でした。[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) に再現手順があります。
@@ -82,6 +84,17 @@ shiki build square.shiki --target wasm --pipeline legacy -o square.wasm
 ## 従来の経路での最適化を確認する
 
 以下の `--explain` は従来の出力器の判定を示します。実際にその経路で比較するには `--pipeline legacy` を指定します。
+### Shiki から Core をリンクする
+
+開発用の例は今回の実行に必要なポリシーを作り、Shiki の `link` を起動します。Shiki が `core.json` を書き、作業ディレクトリだけを `shiki_emit_v1` に渡して C99 ドライバーを実行し、成功時に出力をアトミックに置き換えます。Python は不要です。信頼できるチェックアウト、出力先、コンパイラライブラリ（macOS は `libshiki_compiler.dylib`、Linux は `libshiki_compiler.so`、Windows は `shiki_compiler.dll`）を使ってください。`CC` は単一の実行ファイルで、既定は `cc`、Windows は `clang` です。Windows では出力名を `demo.exe` にします。Core のエラーは `SHK-B001`、ABI・リンク・ファイル操作のエラーは `SHK-B002` です。 ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
+
+```sh
+cargo build -p shiki-cli
+cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
+./demo
+```
+
+## ネイティブコードが速い経路に入ったかを確かめる
 
 スカラー、単位付きの量（`Quantity[F64, Meter]` など。温度の目盛りを除く）、平らな配列、タプル、フィールドがこれらの値か別の構造体である構造体、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。
 

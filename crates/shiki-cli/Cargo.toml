@@ -16,6 +16,8 @@ name = "shiki"
 path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
+object = { version = "0.40", default-features = false, features = ["read"] }
 lsp-server = "0.7"
 pathdiff = "0.2.3"
 semver = "1.0.28"
@@ -137,3 +139,11 @@ path = "tests/core_js.rs"
 [[test]]
 name = "native_object"
 path = "tests/native_object.rs"
+
+[lib]
+name = "shiki_compiler"
+crate-type = ["cdylib", "rlib"]
+
+[[test]]
+name = "selfhost_link"
+path = "tests/selfhost_link.rs"

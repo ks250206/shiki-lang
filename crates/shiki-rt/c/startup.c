@@ -13,18 +13,6 @@
 #define terminal() isatty(2)
 #endif
 
-typedef uint32_t U;
-typedef struct { U file, start, end; } Span;
-typedef struct { U code; Span span; const char *message; size_t len; U frame; } Trap;
-typedef struct {
-    U depth;
-    const U *cancel;
-    U frame;
-    Trap trap;
-    const void *callbacks;
-    void *user;
-} Context;
-
 typedef struct {
     Span span;
     U line, column, end_line, end_column;
@@ -34,9 +22,7 @@ extern const struct {
     U version, slots, frames, sites;
     Location rows[];
 } shiki_program_frames;
-extern U shiki_abi_version(void);
-U shiki_rt_trap(Context *, const Trap *);
-/* SHIKI_VALUES */
+
 extern U shiki_program_main(Context *, int64_t *);
 
 #define table shiki_program_frames
@@ -72,12 +58,11 @@ static const char *diagnostic_code(U trap_code) {
     case 1: return "SHK-R001"; // Overflow
     case 2: return "SHK-R002"; // DivideByZero
     case 3: return "SHK-R007"; // Bounds
-    case 4: case 5: return "SHK-R005"; // ValueDepth / CallDepth
+    case 4: case 5: return "SHK-R005"; // ValueDepth, CallDepth
     case 6: return "SHK-R009"; // Cancelled
-    case 7: return "SHK-B002"; // Allocation
     case 9: return "SHK-R003"; // Explicit
     case 10: return "SHK-R004"; // Contract
-    default: return "SHK-B002";
+    default: return "SHK-B002"; // Allocation (7), Host (8), unknown
     }
 }
 
@@ -202,12 +187,23 @@ int main(int argc, char **argv) {
     _setmode(1, _O_BINARY);
     _setmode(2, _O_BINARY);
 #endif
-    if (shiki_abi_version() != ABI_VERSION || table.version != ABI_VERSION ||
-        table.slots != SLOT_VERSION) {
-        fputs("Shiki runtime ABI mismatch\n", stderr);
+    json = (format && !strcmp(format, "json")) || (argc > 1 && !strcmp(argv[1], "--format=json"));
+    U found = shiki_program_abi_version;
+    if (shiki_rt_check_abi(found)) found = table.version;
+    U expected = SHIKI_RT_ABI_VERSION;
+    if (shiki_rt_check_abi(found)) {
+        expected = SHIKI_SLOT_VERSION;
+        found = table.slots;
+    }
+    if (found != expected) {
+        fprintf(stderr, json
+            ? "{\"code\":\"SHK-B002\",\"message\":\"Shiki runtime ABI mismatch: expected %u, found %u\","
+              "\"schemaVersion\":1,\"severity\":\"error\","
+              "\"span\":{\"endByte\":0,\"file\":\"\",\"startByte\":0},\"suggestedFixes\":[]}\n"
+            : "error[SHK-B002]: Shiki runtime ABI mismatch: expected %u, found %u\n",
+            expected, found);
         return 1;
     }
-    json = (format && !strcmp(format, "json")) || (argc > 1 && !strcmp(argv[1], "--format=json"));
     full = bt && !strcmp(bt, "full");
     trace = full || (bt && (!strcmp(bt, "1") || !strcmp(bt, "always"))) ||
             (!json && terminal() && (!bt || (strcmp(bt, "0") && strcmp(bt, "never"))));
