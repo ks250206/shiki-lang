@@ -318,7 +318,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         code.function(&body);
     }
     let mut globals = GlobalSection::new();
-    if extra.captures {
+    if extra.captures || !extra.bench_sinks.is_empty() {
         for limit in [65536, 1 << 20] {
             globals.global(
                 GlobalType {
@@ -329,6 +329,26 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
                 &ConstExpr::i32_const(limit),
             );
         }
+    }
+    // Slots 0 and 1 are reserved for capture limits. Each specialization
+    // gets a private typed sink so even an unused result escapes the call.
+    for ty in extra.bench_sinks {
+        let init = match ty {
+            I32 => ConstExpr::i32_const(0),
+            I64 => ConstExpr::i64_const(0),
+            ValType::F64 => ConstExpr::f64_const(0.0.into()),
+            ValType::F32 => ConstExpr::f32_const(0.0.into()),
+            ValType::Ref(r) => ConstExpr::ref_null(r.heap_type),
+            ValType::V128 => ConstExpr::v128_const(0),
+        };
+        globals.global(
+            GlobalType {
+                val_type: ty,
+                mutable: true,
+                shared: false,
+            },
+            &init,
+        );
     }
     let mut exports = ExportSection::new();
     exports.export("main", ExportKind::Func, main_export);
@@ -525,6 +545,7 @@ struct HostSlots {
 #[derive(Default)]
 struct Extra {
     captures: bool,
+    bench_sinks: Vec<ValType>,
     types: TypeSection,
     next: u32,
     fn_base: u32,
@@ -960,6 +981,12 @@ impl<'a> Body<'a> {
         if f.declaration.is_some() {
             s.put([Unreachable, End]);
             return Ok(s.out);
+        }
+        if f.signature.item.name == "std::bench::black_box" && f.signature.params.len() == 1 {
+            let ty = nullable(table.value(&f.signature.params[0].ty).unwrap());
+            let slot = 2 + s.extra.bench_sinks.len() as u32;
+            s.extra.bench_sinks.push(ty);
+            s.put([LocalGet(0), GlobalSet(slot)]);
         }
         // Check depth at the real callee, including indirect dispatch.
         s.put([

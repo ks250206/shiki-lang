@@ -1141,9 +1141,10 @@ impl Checked<'_> {
         // code first names it (ADR 0211). A library keeps every function of
         // its own source. Ghost fns are never executed (ADR 0074).
         let root = |f: &Function| {
-            f.name.span.file == 0
-                && !f.ghost
-                && main.is_none_or(|main| f.name.text == main || f.name.text.contains('@'))
+            // A selected benchmark can be the entry even in an imported file.
+            !f.ghost
+                && (main.is_some_and(|entry| f.name.text == entry)
+                    || (f.name.span.file == 0 && (main.is_none() || f.name.text.contains('@'))))
         };
         let mut lower = Lower {
             bootstrap,
@@ -3876,6 +3877,10 @@ impl Lower<'_> {
                 fl = frameless(f),
             )
             .unwrap();
+        }
+        if f.name.text == "std::bench::black_box" && f.params.len() == 1 {
+            let name = self.bind(&f.params[0].0);
+            writeln!(out, "let {name}=std::hint::black_box({name});").unwrap();
         }
         for e in &f.requires {
             self.contract(out, e, "precondition")

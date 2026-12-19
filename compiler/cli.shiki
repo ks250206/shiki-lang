@@ -1,6 +1,7 @@
 module cli
 
 import testing
+import bench
 import ast
 import check
 import core_json
@@ -42,12 +43,12 @@ pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package
       seen = seen.insert(key)
       let mut path = entry
       let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
-      if key != "@" {
+      if key == "std.bench" { logical = "std/bench.shiki" } else if key != "@" {
         let base = key.replace(".", "/")
         logical = if docs.contains_key(parent(entry) + base + ".shiki") || await Fs.exists(parent(entry) + base + ".shiki")? { base + ".shiki" } else if docs.contains_key(parent(entry) + base + "/mod.shiki") || await Fs.exists(parent(entry) + base + "/mod.shiki")? { base + "/mod.shiki" } else { continue }
         path = parent(entry) + logical
       }
-      let source = if entry == "-" { await Cli.stdin()? } else { match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, } }
+      let source = if key == "std.bench" { await Fs.read_text("\0bench")? } else if entry == "-" { await Cli.stdin()? } else { match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, } }
       sources = sources.push((key, source))
       files = files.push((if docs.is_empty() { logical } else { path }, source))
       let tree = match parser.parse_syntax(source) {
@@ -90,17 +91,37 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   }
   if action == "test" || action == "bench" {
     let mut path = ""
-    let mut iterations = 20
+    let mut iterations = 0
+    let mut warmup = 3
+    let mut baseline: Map[String, F64] = Map.new()
     let mut pattern: Option[String] = None
     let mut json = false
     let mut index = 1
     while index < args.len() {
       let arg = args[index]
       index += 1
-      if arg == "--format=json" || arg == "--format=text" { json = arg == "--format=json" } else if arg == "--filter" || arg == "--format" || (arg == "--iterations" && action == "bench") {
+      if arg == "--format=json" || arg == "--format=text" { json = arg == "--format=json" } else if arg == "--filter" || arg == "--format" || (["--iterations", "--warmup", "--baseline", "--target"].contains(arg) && action == "bench") {
         let value = args.get(index).ok_or("missing value for " + arg)?
         index += 1
-        if arg == "--filter" { pattern = Some(value) } else if arg == "--iterations" {
+        if arg == "--target" {
+          if value != "native" {
+            // Stage 1/2 emit native objects only. Use the companion CLI for
+            // other engines, including a single ordered multi-target report.
+            let driver = await Fs.read_text("\0bench-driver")?
+            let result = await Process.spawn(driver, args, "", [], "")?
+            print(result.stdout)
+            if result.stderr != "" { await Cli.stderr(result.stderr)? }
+            if result.code != 0 { await Cli.exit(result.code) }
+            return Ok(())
+          }
+        } else if arg == "--warmup" {
+          warmup = value.to_int().unwrap_or(-1)
+          if warmup < 0 || warmup > 10000 {
+            return Err("expected 0..10000 warmup calls")
+          }
+        } else if arg == "--baseline" {
+          baseline = bench.read_baseline(await Fs.read_text(value)?)?
+        } else if arg == "--filter" { pattern = Some(value) } else if arg == "--iterations" {
           iterations = value.to_int().unwrap_or(0)
           if iterations < 1 || iterations > 10000 {
             return Err("expected 1..10000 iterations")
@@ -125,7 +146,7 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
       let entry = root + "/(directory)"
       await overlay(entry, Map.new().insert(entry, source))?
     } else { await load(path)? }
-    let ok = await testing.run(package.sources, package.files, action, pattern, json, iterations, primary)?
+    let ok = await testing.run(package.sources, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
   }

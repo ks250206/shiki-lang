@@ -55,12 +55,34 @@ fn report(exe: &Path, dir: &Path, action: &str, filter: Option<&str>) -> Vec<Val
         }
         assert_eq!(summary["passed"], if filter.is_some() { 1 } else { 2 });
     } else {
+        let target = if exe == Path::new(RUST) {
+            "interpreter"
+        } else {
+            "native"
+        };
+        assert_eq!(
+            summary.as_object_mut().unwrap().remove("target").unwrap(),
+            target
+        );
         let rows = summary["benchmarks"].as_array_mut().unwrap();
         assert_eq!(rows.len(), if filter.is_some() { 1 } else { 2 });
         for row in rows {
-            assert_eq!(row["iterations"], 20);
+            assert_eq!(
+                row.as_object_mut().unwrap().remove("target").unwrap(),
+                target
+            );
+            assert!(
+                row.as_object_mut()
+                    .unwrap()
+                    .remove("iterations")
+                    .unwrap()
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+            assert_eq!(row["samples"], 10);
             assert_eq!(row["warmup"], 3);
-            for key in ["meanNs", "medianNs", "p95Ns", "opsPerSec"] {
+            for key in ["minNs", "meanNs", "medianNs", "p95Ns", "maxNs", "opsPerSec"] {
                 assert!(
                     row.as_object_mut()
                         .unwrap()
@@ -311,6 +333,70 @@ fn runners(stage: &Path, dir: &Path) {
         }
         assert!(String::from_utf8_lossy(&out.stderr).contains("no test name contains 'absent'"));
     }
+    fs::write(
+        dir.join("speed.shiki"),
+        "import std.bench\n@bench fn speed() { assert bench.black_box(7) == 7 }",
+    )
+    .unwrap();
+    fs::write(dir.join("base.json"), r#"{"schemaVersion":1,"target":"native","benchmarks":[{"name":"speed","medianNs":0.00001}]}"#).unwrap();
+    let out = run(
+        &[
+            "bench",
+            "speed.shiki",
+            "--target",
+            "native",
+            "--iterations",
+            "7",
+            "--warmup",
+            "0",
+            "--format=json",
+            "--baseline",
+            "base.json",
+        ],
+        0,
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &doc["benchmarks"][0];
+    assert_eq!(row["iterations"], 7);
+    assert_eq!(row["warmup"], 0);
+    assert_eq!(row["regression"], true);
+    let compare = [
+        "bench",
+        "speed.shiki",
+        "--iterations",
+        "1",
+        "--format=json",
+        "--baseline",
+        "base.json",
+    ];
+    fs::write(
+        dir.join("base.json"),
+        r#"{"schemaVersion":1,"benchmarks":[{"name":"speed","medianNs":1}]}"#,
+    )
+    .unwrap();
+    let out = run(&compare, 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing baseline target"));
+    fs::write(dir.join("base.json"), r#"{"schemaVersion":1,"benchmarks":[{"target":"native","name":"speed","medianNs":1e-320}]}"#).unwrap();
+    let out = run(&compare, 0);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &doc["benchmarks"][0];
+    assert_eq!(row.get("deltaPercent"), Some(&Value::Null));
+    assert_eq!(row["regression"], true);
+    let out = Command::new(stage)
+        .current_dir(dir)
+        .env("SHIKI_BENCH_DRIVER", RUST)
+        .args([
+            "bench",
+            "speed.shiki",
+            "--target",
+            "interpreter,jit",
+            "--format=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["benchmarks"].as_array().unwrap().len(), 2);
     fs::write(dir.join("trap.shiki"), "@bench fn trap() { assert false }").unwrap();
     assert_eq!(
         run(&["test", "trap.shiki"], 0).stderr,

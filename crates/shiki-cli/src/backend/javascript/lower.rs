@@ -194,7 +194,7 @@ fn generate_mode(
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.name.span.file == 0 && root(f))
+        .filter(|(_, f)| (f.name.span.file == 0 || f.name.text == "main") && root(f))
     {
         let id = format!("f{i}");
         lower.function(f, &id)?;
@@ -1804,6 +1804,10 @@ impl Lower<'_> {
         let prefix = if asynchronous { "async " } else { "" };
         self.module
             .line(span, format!("{prefix}function {id}({signature}) {{"));
+        if f.name.text == "std::bench::black_box" {
+            self.module
+                .line(span, "benchSink.set(benchSink, arguments[1]);");
+        }
         // A built-in written in Shiki takes no frame (ADR 0291).
         let parent = if shiki_syntax::frameless(&f.name.text) {
             "{ __proto__: $parent, depth: $parent.depth - 1 }"

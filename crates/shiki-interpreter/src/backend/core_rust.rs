@@ -287,6 +287,10 @@ impl Emitter<'_> {
         let ret = self.ty(&sig.result);
         let site = location(sig.item.span);
         writeln!(out,"fn f{i}(d:usize,{args})->Run<{ret}>{{let name={:?};if d>={limit}{{return Err(fault({site},\"SHK-R005\",\"call depth limit exceeded\").frame(name))}}enter(d,{site});",crate::types::display_name(&sig.item.name),limit=crate::CALL_DEPTH_LIMIT).unwrap();
+        if sig.item.name == "std::bench::black_box" && f.blocks[0].params.len() == 1 {
+            let id = f.blocks[0].params[0].id.0;
+            writeln!(out, "let a{id}=std::hint::black_box(a{id});").unwrap();
+        }
         // A typed slot starts empty unless it is an entry parameter. The
         // verifier proves dominance, including exceptional predecessors.
         let mut types = HashMap::new();

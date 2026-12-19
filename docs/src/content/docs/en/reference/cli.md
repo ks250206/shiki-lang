@@ -31,15 +31,28 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 
 ## Function benchmarks and Stage 1 tools
 
-Mark a zero-argument function returning Unit with `@bench`. Run `shiki bench main.shiki --filter lookup --iterations 20 --format json` to measure qualified names containing lookup after three warmup calls.
+Mark a zero-argument function returning Unit with `@bench`. Use `--filter TEXT` to select qualified names by substring. Pass inputs and results through `bench.black_box` to discourage constant folding and removal of unused computations.
 
 ```shiki
-@bench fn lookup() { assert 1 + 1 == 2 }
+import std.bench
+
+@bench fn lookup() {
+  let x = bench.black_box(41)
+  let _ = bench.black_box(x + 1)
+}
 ```
 
-The `benchmarks` array on stdout contains `name`, `iterations`, `warmup`, `meanNs`, `medianNs`, `p95Ns` and `opsPerSec`. The default is 20 measured calls. Choose 1 through 10000 with `--iterations`.
+```sh
+shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
+shiki bench main.shiki --target interpreter,jit --baseline base.json
+shiki bench main.shiki --target native --warmup 5 --iterations 100
+```
 
-Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1 measurements include process startup. Only run trusted inputs.
+Choose one or more comma-separated targets from `interpreter` (default), `jit`, `native`, `wasm`, `wasm-gc` and `js`. After `--warmup N` calls (0–10000, default 3), each case calibrates its own batch size toward 1 ms. Set `--iterations N` (1–10000) to fix calls per sample. The ten timed samples exclude calibration, compilation and process startup.
+
+JSON contains `schemaVersion` 1, `target` and `benchmarks`. Each row gives `target`, `name`, `warmup`, `iterations`, `samples`, per-call `minNs`, `meanNs`, `medianNs`, `p95Ns`, `maxNs` and `opsPerSec`. A matching target and name in `--baseline FILE.json` adds `baselineMedianNs`, `deltaPercent` and `regression`. A positive delta means slower execution and does not fail the command.
+
+Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1/2 time native calls in one process by default. Other targets and comparisons require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`. Only run trusted inputs.
 
 Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diagnostics, go-to-definition and hover. Unsaved buffers take precedence and incremental edits use UTF-16 positions. The interpreter needs read access for dependencies on disk. [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
 

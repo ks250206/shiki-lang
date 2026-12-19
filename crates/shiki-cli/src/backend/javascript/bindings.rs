@@ -297,7 +297,9 @@ pub(super) fn export(
             ),
             _ => String::new(),
         };
-        module.main = Some(format!("const status = await {call};{failure}"));
+        module.main_async = host || f.asynchronous;
+        let wait = if module.main_async { "await " } else { "" };
+        module.main = Some(format!("const status = {wait}{call};{failure}"));
         // A result without a JavaScript view keeps main out of the exports.
         if binding(result, span).is_err() {
             return Ok(());
