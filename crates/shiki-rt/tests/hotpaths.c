@@ -1,0 +1,97 @@
+#include "../c/shiki_rt.h"
+#include "../c/memory.c"
+#include "../c/utf8.c"
+#include "../c/math.c"
+#include "../c/io.c"
+typedef struct { U code; const char *upper, *lower; } CaseMapping;
+#include "case.inc"
+#include "../c/values.c"
+#include "../c/collections.c"
+
+U shiki_rt_trap(Context *ctx, const Trap *t) {
+  (void)ctx;
+  (void)t;
+  abort();
+}
+
+static Slot text(Frame *f, const char *s) {
+  size_t n = strlen(s);
+  Header *h = allocate(f, n, 1);
+  assert(h);
+  memcpy(h->fields, s, n);
+  return (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
+}
+
+int main(void) {
+  Context ctx = {0};
+  Counts counts = {0};
+  Site params = {.imm = 4};
+  Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  Slot *r = root->slots;
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  s->n = 2;
+  s->dst = 2;
+  s->imm = 1;
+  r[0] = text(root, "a式");
+  Header *h = r[0].owner;
+  // Both ids refer to the same dying register.
+  assert(!shiki_rt_value(&ctx, root, s, 20));
+  assert(!r[0].owner && r[2].owner == h && length(r[2]) == 4);
+  assert(!memcmp(r[2].ptr, "a式a式", 8) && offset(r[2], 3) == 5);
+  r[0] = take(&r[2]);
+  r[1] = r[0];
+  r[1].borrowed = 1;
+  r[1].ptr = (const char *)r[0].ptr + 1;
+  r[1].u.len = 3;
+  s->ids[1] = 1;
+  s->imm = 0;
+  *(unsigned char *)(s->ids + 2) = 1;
+  assert(!shiki_rt_value(&ctx, root, s, 128 | 20));
+  assert(r[2].owner == h && length(r[2]) == 5);
+  assert(!memcmp(r[2].ptr, "a式a式式", 11));
+  r[0] = take(&r[2]);
+  r[1] = text(root, "🙂");
+  s->imm = 1;
+  for (int i = 0; i < 4096; i++) {
+    assert(!shiki_rt_value(&ctx, root, s, 20));
+    assert(r[2].owner == h && h->capacity >= r[2].u.len);
+    r[0] = take(&r[2]);
+  }
+  assert(length(r[0]) == 4101 && offset(r[0], 6) == 15);
+  r[3] = retain(root, r[0]);
+  assert(!shiki_rt_value(&ctx, root, s, 20));
+  assert(r[2].owner != h && length(r[3]) == 4101);
+  release(root, &r[2]);
+  release(root, &r[3]);
+  r[0].borrowed = 1;
+  assert(!shiki_rt_value(&ctx, root, s, 20));
+  assert(r[2].owner != h);
+  release(root, &r[2]);
+  r[0].borrowed = 0;
+  r[0].u.len = 4; // Unique prefix view must not grow the backing string.
+  assert(!shiki_rt_value(&ctx, root, s, 20));
+  assert(r[2].owner != h && length(r[2]) == 3);
+  free(s);
+
+  Frame *frames[2049] = {root};
+  Chunk *cached = NULL;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 1; i <= 2048; i++) {
+      params.imm = i == 1024 ? 20000 : 17;
+      Frame *f = shiki_rt_frame(&ctx, frames[i - 1], NULL, &counts, &params);
+      assert(f && !f->slots[0].word && !f->slots[f->n - 1].owner);
+      shiki_rt_set_int(f, 0, i);
+      f->slots[f->n - 1] = text(f, "live");
+      frames[i] = f;
+    }
+    assert(root->chunk->next && (!cached || cached == root->chunk->next));
+    cached = root->chunk->next;
+    for (int i = 2048; i; i--) {
+      assert(frames[i]->slots[0].word == i);
+      shiki_rt_finish(frames[i], frames[i - 1], NULL, NULL, UINT32_MAX, 0);
+    }
+  }
+  shiki_rt_finish(root, NULL, NULL, NULL, UINT32_MAX, 0);
+  assert(counts.alloc_count == counts.free_count);
+}

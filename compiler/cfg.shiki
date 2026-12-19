@@ -3,7 +3,7 @@ module cfg
 import ir
 import mono
 
-pub struct Binding { pub key: String, pub ty: ir.Ty, pub mutable: Bool, pub value: Int }
+pub struct Binding { pub key: Int, pub ty: ir.Ty, pub mutable: Bool, pub value: Int }
 pub struct LoopFrame { pub at: ir.Span, pub result: Option[ir.Ty], pub depth: Int, pub label: String, pub header: Int, pub done: Int, pub carried: Array[Int] }
 pub struct State {
   pub ret: Int,
