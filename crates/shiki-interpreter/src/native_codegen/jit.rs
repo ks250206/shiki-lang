@@ -1,0 +1,659 @@
+//! The Cranelift JIT behind `shiki run --target jit` and `shiki test
+//! --target jit` (ADR 0274).
+//!
+//! [`compile`] lowers the checked program with [`Extensions::NATIVE`],
+//! verifies it, plans and verifies its native ABI and generates and
+//! finalizes machine code for every function before anything runs: a
+//! program outside the native subset is rejected as a whole, with the first
+//! unsupported construct, and never runs partly. [`Jit::call`] then runs one
+//! zero-argument function against an in-process runtime that reports traps
+//! with the evaluator's codes, messages, spans and backtraces.
+use super::{
+    EXPLICIT_TRAP, Error, Frame, Generated, IMPORTS, NativeOptConfig, emit, generate_internal,
+};
+use crate::{
+    CALL_DEPTH_LIMIT, Checked,
+    ir::{self, Extensions, FnId, IrTy, Literal, Unsupported},
+    native_abi::{RtContext, Trap, TrapCode},
+};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::default_libcall_names;
+use shiki_syntax::{Diagnostic, Fallible, Span};
+use std::time::{Duration, Instant};
+
+/// Why [`compile`] produced no code.
+#[derive(Debug)]
+pub enum Rejection {
+    /// Outside the native subset: reported as `SHK-B001` before execution.
+    Unsupported(Unsupported),
+    /// A Cranelift or module failure on supported input: a compiler bug.
+    Backend(String),
+}
+
+/// Where the time of [`compile`] went.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timings {
+    /// Lowering to Core IR and verifying it.
+    pub lower: Duration,
+    /// ABI planning, CLIF generation, Cranelift compilation and finalization.
+    pub codegen: Duration,
+}
+
+/// Finalized machine code for a whole program.
+pub struct Jit {
+    // Owns the executable memory every entry points into.
+    module: Option<JITModule>,
+    generated: Generated,
+    entries: Vec<*const u8>,
+    params: Vec<usize>,
+    results: Vec<IrTy>,
+    names: Vec<String>,
+    spans: Vec<Span>,
+    pub timings: Timings,
+}
+
+impl Drop for Jit {
+    fn drop(&mut self) {
+        if let Some(module) = self.module.take() {
+            // SAFETY: `entries` and finalized data pointers stay private to `self`
+            // and never outlive a synchronous `Jit::call`.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
+/// A test deadline: [`Jit::call`] reports `SHK-R009` once it passed, the
+/// way the evaluator reports a test that timed out.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline {
+    pub at: Instant,
+    pub ms: u32,
+}
+
+impl Deadline {
+    pub fn after(ms: u32) -> Self {
+        Self {
+            at: Instant::now() + Duration::from_millis(u64::from(ms)),
+            ms,
+        }
+    }
+}
+
+/// Lower, verify and compile `checked` for this process. Nothing runs.
+pub fn compile(checked: &Checked<'_>) -> Result<Jit, Rejection> {
+    let config = NativeOptConfig::from_env().map_err(|_| {
+        Rejection::Unsupported(Unsupported {
+            span: Span::default(),
+            feature: "invalid SHIKI_NATIVE_OPT_DISABLE",
+        })
+    })?;
+    compile_with_config(checked, config)
+}
+
+/// [`compile`] with an explicit [`NativeOptConfig`].
+pub fn compile_with_config(
+    checked: &Checked<'_>,
+    config: NativeOptConfig,
+) -> Result<Jit, Rejection> {
+    compile_checked_internal(
+        checked,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+    )
+}
+
+/// Scalar-CLIF loop baseline compiler for isolated `I64X2` vs. scalar CLIF
+/// evaluation (ADR 0285).
+#[doc(hidden)]
+pub fn compile_with_scalar_clif_loop(
+    checked: &Checked<'_>,
+    option_repr: bool,
+) -> Result<Jit, Rejection> {
+    compile_checked_internal(
+        checked,
+        NativeOptConfig {
+            option_repr,
+            simd: false,
+        },
+        emit::slots::LoopMode::ScalarClif,
+    )
+}
+
+fn compile_checked_internal(
+    checked: &Checked<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+) -> Result<Jit, Rejection> {
+    let started = Instant::now();
+    let mut core = ir::lower_checked_to_core_with(checked, Extensions::NATIVE)
+        .map_err(Rejection::Unsupported)?;
+    let verified = super::optimize_native(&mut core).map_err(Rejection::Unsupported)?;
+    let lower = started.elapsed();
+    let mut jit = compile_verified_internal(&verified, config, loop_mode)?;
+    jit.timings.lower = lower;
+    Ok(jit)
+}
+
+/// Compile already verified Core IR, such as a program built in a test.
+pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
+    let config = NativeOptConfig::from_env().map_err(|_| {
+        Rejection::Unsupported(Unsupported {
+            span: Span::default(),
+            feature: "invalid SHIKI_NATIVE_OPT_DISABLE",
+        })
+    })?;
+    compile_verified_with_config(verified, config)
+}
+
+/// [`compile_verified`] with an explicit [`NativeOptConfig`].
+pub fn compile_verified_with_config(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+) -> Result<Jit, Rejection> {
+    compile_verified_internal(
+        verified,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+    )
+}
+
+fn compile_verified_internal(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+) -> Result<Jit, Rejection> {
+    let lowered = Instant::now();
+    let mut builder =
+        JITBuilder::new(default_libcall_names()).map_err(|e| Rejection::Backend(e.to_string()))?;
+    let callbacks: [*const u8; 4] = [
+        enter as *const u8,
+        leave as *const u8,
+        trap as *const u8,
+        poll as *const u8,
+    ];
+    for (name, address) in IMPORTS.iter().zip(callbacks) {
+        builder.symbol(*name, address);
+    }
+    unsafe extern "C" {
+        fn shiki_rt_version() -> u32;
+        fn shiki_rt_finish();
+        fn shiki_rt_word();
+        fn shiki_rt_value();
+        fn shiki_rt_edge();
+        fn shiki_rt_seq();
+        fn shiki_rt_set_int();
+    }
+    // SAFETY: the linked C99 runtime exports this argument-free uint32_t query.
+    let found = unsafe { shiki_rt_version() };
+    if !shiki_rt::check_abi(found) {
+        return Err(Rejection::Backend(format!(
+            "native ABI mismatch: expected {}, found {found}",
+            crate::ABI_VERSION
+        )));
+    }
+    for (name, ptr) in [
+        ("shiki_rt_frame", shiki_rt_frame as *const u8),
+        ("shiki_rt_finish", shiki_rt_finish as *const u8),
+        ("shiki_rt_word", shiki_rt_word as *const u8),
+        ("shiki_rt_value", shiki_rt_value as *const u8),
+        ("shiki_rt_edge", shiki_rt_edge as *const u8),
+        ("shiki_rt_seq", shiki_rt_seq as *const u8),
+        ("shiki_rt_set_int", shiki_rt_set_int as *const u8),
+    ] {
+        builder.symbol(name, ptr);
+    }
+    let mut module = JITModule::new(builder);
+    let generated =
+        generate_internal(&mut module, verified, config, loop_mode).map_err(|e| match e {
+            Error::Unsupported(u) => Rejection::Unsupported(u),
+            Error::Plan(why) => Rejection::Unsupported(Unsupported {
+                span: Span::default(),
+                feature: why,
+            }),
+            Error::Verification(text) => Rejection::Backend(text),
+            Error::Module(e) => Rejection::Backend(e.to_string()),
+        })?;
+    module
+        .finalize_definitions()
+        .map_err(|e| Rejection::Backend(e.to_string()))?;
+    let entries = generated
+        .functions
+        .iter()
+        .map(|&id| module.get_finalized_function(id))
+        .collect();
+    let functions = &verified.program().functions;
+    Ok(Jit {
+        entries,
+        params: functions.iter().map(|f| f.signature.params.len()).collect(),
+        results: functions
+            .iter()
+            .map(|f| f.signature.result.clone())
+            .collect(),
+        names: functions
+            .iter()
+            .map(|f| f.signature.item.name.clone())
+            .collect(),
+        spans: functions.iter().map(|f| f.signature.item.span).collect(),
+        timings: Timings {
+            lower: Duration::ZERO,
+            codegen: lowered.elapsed(),
+        },
+        module: Some(module),
+        generated,
+    })
+}
+
+impl Jit {
+    /// The first function declared with this source name.
+    pub fn function(&self, name: &str) -> Option<FnId> {
+        self.names.iter().position(|n| n == name).map(FnId)
+    }
+
+    /// The function whose name is declared at `span`.
+    pub fn function_at(&self, span: Span) -> Option<FnId> {
+        self.spans.iter().position(|s| *s == span).map(FnId)
+    }
+
+    /// The parameter count of `f`.
+    pub fn arity(&self, f: FnId) -> Option<usize> {
+        self.params.get(f.0).copied()
+    }
+
+    /// Whether `f` returns `Unit`.
+    pub fn returns_unit(&self, f: FnId) -> bool {
+        self.results.get(f.0) == Some(&IrTy::Unit)
+    }
+
+    /// Machine code bytes across all emitted function bodies.
+    pub fn code_bytes(&self) -> usize {
+        self.generated.code_bytes
+    }
+
+    /// Generated CLIF text of every function, for diagnostics and tests.
+    pub fn clif(&self) -> &str {
+        &self.generated.clif
+    }
+
+    /// Number of sequence loops lowered via `I64X2` SIMD vectorization.
+    pub fn simd_loops(&self) -> usize {
+        self.generated.simd_loops
+    }
+
+    /// Run the zero-argument function `f`. A trap carries the evaluator's
+    /// code, span, message and backtrace; past `deadline` the call stops at
+    /// its next function entry or cycle edge and reports `SHK-R009`.
+    pub fn call(&self, f: FnId, deadline: Option<Deadline>) -> Fallible<Literal> {
+        let mut counts = Counts::default();
+        let result = self.call_counted(f, deadline, &mut counts);
+        if std::env::var_os("SHIKI_NATIVE_COUNTS").is_some() {
+            eprintln!(
+                "alloc_count={} free_count={}\nretain_count={} release_count={}",
+                counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count
+            );
+        }
+        result
+    }
+    pub fn call_counted(
+        &self,
+        f: FnId,
+        deadline: Option<Deadline>,
+        counts: &mut Counts,
+    ) -> Fallible<Literal> {
+        self.call_with_output(f, deadline, counts, None)
+    }
+    pub fn call_with_output(
+        &self,
+        f: FnId,
+        deadline: Option<Deadline>,
+        counts: &mut Counts,
+        output: Option<&mut Vec<u8>>,
+    ) -> Fallible<Literal> {
+        *counts = Counts::default();
+        if self.params.get(f.0) != Some(&0) {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                Span::default(),
+                format!("native call to f{} needs zero arguments", f.0),
+            ));
+        }
+        let mut rt = Runtime {
+            frames: &self.generated.frames,
+            callers: vec![],
+            error: None,
+            deadline: deadline.map(|d| d.at),
+            ticks: 0,
+            output,
+        };
+        // Every field is an integer or a raw pointer; no host callbacks or
+        // cancellation word are offered to the subset.
+        let mut ctx: RtContext = unsafe { std::mem::zeroed() };
+        ctx.frame = u32::MAX;
+        ctx.user = std::ptr::from_mut(&mut rt).cast();
+        let entry = self.entries[f.0];
+        let ctx_ptr = std::ptr::from_mut(&mut ctx);
+        // SAFETY: entry is finalized code of this module with the layout
+        // native_abi::PointerWidth::call gives a zero-argument function of
+        // this result type; rt and ctx outlive the synchronous call.
+        let (status, value) = if self.generated.slots {
+            let mut out = 0i64;
+            // SAFETY: slot functions all use this internal ABI. The two nulls
+            // denote an entry with no parent and no incoming argument record.
+            let code: unsafe extern "C" fn(
+                *mut RtContext,
+                *mut (),
+                *const (),
+                *mut i64,
+                *mut Counts,
+            ) -> u32 = unsafe { std::mem::transmute(entry) };
+            let status = unsafe {
+                code(
+                    ctx_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut out,
+                    counts,
+                )
+            };
+            (
+                status,
+                match self.results[f.0] {
+                    IrTy::Int => Literal::Int(out),
+                    IrTy::Bool => Literal::Bool(out != 0),
+                    _ => Literal::Unit,
+                },
+            )
+        } else {
+            unsafe {
+                match self.results[f.0] {
+                    IrTy::Int => {
+                        let mut out = 0i64;
+                        let code: unsafe extern "C" fn(*mut RtContext, *mut i64) -> u32 =
+                            std::mem::transmute(entry);
+                        (code(ctx_ptr, &mut out), Literal::Int(out))
+                    }
+                    IrTy::Bool => {
+                        let mut out = 0u8;
+                        let code: unsafe extern "C" fn(*mut RtContext, *mut u8) -> u32 =
+                            std::mem::transmute(entry);
+                        (code(ctx_ptr, &mut out), Literal::Bool(out != 0))
+                    }
+                    IrTy::Unit => {
+                        let code: unsafe extern "C" fn(*mut RtContext) -> u32 =
+                            std::mem::transmute(entry);
+                        (code(ctx_ptr), Literal::Unit)
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            Span::default(),
+                            format!("native call to f{} has non-scalar result", f.0),
+                        ));
+                    }
+                }
+            }
+        };
+        let result = match (status, rt.error.take()) {
+            (0, None) => Ok(value),
+            (_, Some(d)) => Err(d),
+            (_, None) => Err(Diagnostic::new(
+                "SHK-B002",
+                self.spans[f.0],
+                "native code failed without reporting a trap",
+            )),
+        };
+        // Like the evaluator: where cancellation was noticed depends on
+        // timing, so a call that ran past its deadline reports the function.
+        if let Some(d) = deadline
+            && result
+                .as_ref()
+                .map_or_else(|e| e.code == "SHK-R009", |_| true)
+            && Instant::now() >= d.at
+        {
+            return Err(Diagnostic::new(
+                "SHK-R009",
+                self.spans[f.0],
+                format!("test timed out after {} ms", d.ms),
+            ));
+        }
+        result
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Counts {
+    pub alloc_count: usize,
+    pub free_count: usize,
+    pub retain_count: usize,
+    pub release_count: usize,
+}
+
+/// Per-call state behind `RtContext::user`.
+struct Runtime<'a> {
+    frames: &'a [Frame],
+    output: Option<&'a mut Vec<u8>>,
+    /// Caller locations of the active frames below the current one.
+    callers: Vec<u32>,
+    error: Option<Diagnostic>,
+    deadline: Option<Instant>,
+    ticks: u32,
+}
+
+/// How many entries and cycle edges pass between two deadline checks.
+const TICKS_PER_CHECK: u32 = 1024;
+
+impl Runtime<'_> {
+    /// Record `d` with the evaluator's backtrace: the trapping function at
+    /// the trap, then every caller at its call site, innermost first.
+    fn fail(&mut self, id: u32, mut d: Diagnostic) -> u32 {
+        d.push_frame(&self.frames[id as usize].name, d.span);
+        for &caller in self.callers.iter().rev() {
+            let f = &self.frames[caller as usize];
+            d.push_frame(&f.name, f.span);
+        }
+        self.error.get_or_insert(d);
+        1
+    }
+
+    fn expired(&mut self) -> bool {
+        let Some(at) = self.deadline else {
+            return false;
+        };
+        self.ticks = self.ticks.wrapping_add(1);
+        self.ticks.is_multiple_of(TICKS_PER_CHECK) && Instant::now() >= at
+    }
+
+    fn cancel(&mut self, id: u32) -> u32 {
+        let span = self.frames[id as usize].span;
+        self.fail(id, Diagnostic::new("SHK-R009", span, "test timed out"))
+    }
+}
+
+/// # Safety
+/// `ctx.user` points to the [`Runtime`] of the running [`Jit::call`].
+unsafe fn runtime<'a>(ctx: &RtContext) -> &'a mut Runtime<'a> {
+    unsafe { &mut *ctx.user.cast::<Runtime>() }
+}
+
+extern "C" fn enter(ctx: &mut RtContext, id: u32) -> u32 {
+    let rt = unsafe { runtime(ctx) };
+    if ctx.depth as usize == CALL_DEPTH_LIMIT && rt.frames[id as usize].name == "<closure>" {
+        let span = rt.frames[ctx.frame as usize].span;
+        return rt.fail(
+            ctx.frame,
+            Diagnostic::new("SHK-R005", span, "call depth limit exceeded"),
+        );
+    }
+    if ctx.depth > 0 {
+        rt.callers.push(ctx.frame);
+    }
+    let status = if ctx.depth as usize == CALL_DEPTH_LIMIT {
+        let span = rt.frames[id as usize].span;
+        rt.fail(
+            id,
+            Diagnostic::new("SHK-R005", span, "call depth limit exceeded"),
+        )
+    } else if rt.expired() {
+        rt.cancel(id)
+    } else {
+        0
+    };
+    if status != 0 {
+        // A function that never entered also never leaves.
+        if ctx.depth > 0 {
+            rt.callers.pop();
+        }
+        return status;
+    }
+    ctx.depth += 1;
+    ctx.frame = id;
+    0
+}
+
+extern "C" fn leave(ctx: &mut RtContext, previous: u32) {
+    let rt = unsafe { runtime(ctx) };
+    ctx.depth -= 1;
+    if ctx.depth > 0 {
+        rt.callers.pop();
+    }
+    ctx.frame = previous;
+}
+
+extern "C" fn poll(ctx: &mut RtContext) -> u32 {
+    let rt = unsafe { runtime(ctx) };
+    if rt.expired() {
+        rt.cancel(ctx.frame)
+    } else {
+        0
+    }
+}
+
+#[unsafe(export_name = "shiki_jit_trap")]
+extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
+    let rt = unsafe { runtime(ctx) };
+    let code = match t.code {
+        n if n == TrapCode::Overflow as u32 => "SHK-R001",
+        n if n == TrapCode::DivideByZero as u32 => "SHK-R002",
+        n if n == TrapCode::Explicit as u32 => EXPLICIT_TRAP,
+        n if n == TrapCode::Bounds as u32 => "SHK-R007",
+        n if n == TrapCode::ValueDepth as u32 => "SHK-R005",
+        n if n == TrapCode::Contract as u32 => "SHK-R004",
+        _ => "SHK-B002",
+    };
+    let span = Span {
+        file: t.span.file as usize,
+        start: t.span.start as usize,
+        end: t.span.end as usize,
+    };
+    // Copy the message before a dynamic bounds buffer goes out of scope.
+    let message = unsafe { std::slice::from_raw_parts(t.message, t.len) };
+    rt.fail(
+        t.frame,
+        Diagnostic::new(code, span, String::from_utf8_lossy(message)),
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn shiki_jit_write(ctx: &mut RtContext, bytes: *const u8, len: usize) {
+    use std::io::Write;
+    // SAFETY: synchronous host call from the value printer, which keeps
+    // its bytes and context alive until this callback returns.
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let rt = unsafe { runtime(ctx) };
+    if let Some(out) = &mut rt.output {
+        out.extend_from_slice(bytes);
+    } else {
+        let _ = std::io::stdout().lock().write_all(bytes);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn shiki_jit_write_err(bytes: *const u8, len: usize) {
+    use std::io::Write;
+    // SAFETY: as for `shiki_jit_write`.
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let _ = std::io::stderr().lock().write_all(bytes);
+}
+
+unsafe extern "C" {
+    fn shiki_rt_frame(
+        ctx: *mut RtContext,
+        parent: *mut (),
+        call: *const (),
+        counts: *mut Counts,
+        params: *const (),
+    ) -> *mut ();
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::native_abi::RtSpan;
+
+    #[repr(C)]
+    struct Site {
+        imm: i64,
+        span: RtSpan,
+        dst: u32,
+        n: u32,
+    }
+
+    #[test]
+    fn frame_oom_reports_b002() {
+        let span = Span {
+            file: 0,
+            start: 3,
+            end: 7,
+        };
+        let frames = [Frame {
+            function: FnId(0),
+            name: "main".into(),
+            span,
+        }];
+        let mut rt = Runtime {
+            frames: &frames,
+            output: None,
+            callers: vec![],
+            error: None,
+            deadline: None,
+            ticks: 0,
+        };
+        let mut ctx: RtContext = unsafe { std::mem::zeroed() };
+        ctx.depth = 1;
+        ctx.frame = 0;
+        ctx.user = std::ptr::from_mut(&mut rt).cast();
+        let mut counts = Counts::default();
+        let params = Site {
+            imm: -1,
+            span: RtSpan {
+                file: 0,
+                start: 3,
+                end: 7,
+            },
+            dst: 0,
+            n: 0,
+        };
+        let ptr = unsafe {
+            shiki_rt_frame(
+                &mut ctx,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut counts,
+                std::ptr::from_ref(&params).cast(),
+            )
+        };
+        assert!(ptr.is_null());
+        let d = rt.error.expect("expected OOM diagnostic");
+        assert_eq!(d.code, "SHK-B002");
+        assert_eq!(d.message, "allocation failed");
+        assert_eq!(d.span, span);
+    }
+}

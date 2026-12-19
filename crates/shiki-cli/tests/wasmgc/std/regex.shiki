@@ -1,0 +1,34 @@
+import std.regex
+
+fn main() effects { Console } {
+  println(regex.escape("a.b+c*(d)?[e]{1}$^|\\"))
+  println(regex.is_match("^[a-z]+\\d+$", "abc123"))
+  println(regex.is_match("^[a-z]+\\d+$", "abc"))
+  println(regex.find("\\p{Script=Han}+", "hi 式言語 😀!"))
+  println(regex.find_all("\\d+", "a1b22c333"))
+  // Verify Unicode scalar offsets vs UTF-8 byte offsets across CJK + 4-byte emoji + ZWJ
+  let sample = "\u{feff}a式😀👨‍👩‍👧‍👦end"
+  println(regex.find_span("😀", sample))
+  println(regex.find_span("end", sample))
+  println(regex.find_all_spans("[a-z]+", sample))
+  println(regex.replace("\\d+", "x1y2", "$0"))
+  println(regex.replace_all("\\d+", "x1y2", "#"))
+  println(regex.replace_expand("(?P<k>[a-z]+)=(\\d+)", "a=1 b=2", "${k}:$2"))
+  println(regex.replace_all_expand("(?P<k>[a-z]+)=(\\d+)", "a=1 b=2", "${k}:$2"))
+  println(regex.replace_all_with("(\\w+)=(\\d+)", "x=10,y=20", fn(gs: Array[Option[String]]) -> String {
+    gs[1].unwrap_or("") + "->" + gs[2].unwrap_or("")
+  }))
+  println(regex.capture("(a)(b)?(c)", "ac", 1))
+  println(regex.capture("(a)(b)?(c)", "ac", 2))
+  println(regex.capture_named("(?P<word>\\w+)", "hello world", "word"))
+  println(regex.captures("(a)(b)?(c)", "ac"))
+  println(regex.captures_all("(\\w)(\\d)", "a1b2"))
+  println(regex.split("[,;]\\s*", "one, two;  three"))
+  // Literal `{` brace compatibility (ADR 0222)
+  println(regex.capture("{{(.*?)}}", "hi {{name}}!", 1))
+  // Error diagnostics parity
+  println(regex.is_match("(unclosed", "abc"))
+  println(regex.capture("(a)", "a", 5))
+  println(regex.capture_named("(a)", "a", "nope"))
+  println(regex.replace_expand("(a)", "a", "$2"))
+}

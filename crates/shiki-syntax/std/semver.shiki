@@ -35,20 +35,30 @@ fn parse_nonneg_part(s: String) -> Result[Int, String] {
     return Err("invalid SemVer numeric identifier")
   }
   for c in s.chars().collect() {
-    if !(c >= '0' && c <= '9') { return Err("invalid SemVer numeric identifier") }
+    if !(c >= '0' && c <= '9') {
+      return Err("invalid SemVer numeric identifier")
+    }
   }
   let n = s.to_int().ok_or("SemVer number overflow")?
-  if n < 0 { return Err("negative SemVer number") }
+  if n < 0 {
+    return Err("negative SemVer number")
+  }
   Ok(n)
 }
 
 fn valid_ident_list(s: String) -> Bool {
-  if s.is_empty() { return false }
+  if s.is_empty() {
+    return false
+  }
   for part in s.split(".") {
-    if part.is_empty() { return false }
+    if part.is_empty() {
+      return false
+    }
     for c in part.chars().collect() {
       let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'
-      if !ok { return false }
+      if !ok {
+        return false
+      }
     }
   }
   true
@@ -56,29 +66,41 @@ fn valid_ident_list(s: String) -> Bool {
 
 // SemVer 2.0.0 §9: numeric prerelease identifiers must not include leading zeroes.
 fn valid_prerelease_list(s: String) -> Bool {
-  if s.is_empty() { return false }
+  if s.is_empty() {
+    return false
+  }
   for part in s.split(".") {
-    if part.is_empty() { return false }
+    if part.is_empty() {
+      return false
+    }
     let mut all_digits = true
     for c in part.chars().collect() {
       let digit = c >= '0' && c <= '9'
       let ok = digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'
-      if !ok { return false }
+      if !ok {
+        return false
+      }
       if !digit { all_digits = false }
     }
-    if all_digits && part.len() > 1 && part.starts_with("0") { return false }
+    if all_digits && part.len() > 1 && part.starts_with("0") {
+      return false
+    }
   }
   true
 }
 
 pub fn parse(raw: String) -> Result[Version, String] {
-  if raw.byte_len() > 256 { return Err("version string too long") }
+  if raw.byte_len() > 256 {
+    return Err("version string too long")
+  }
   let mut rest = raw
   let mut build: Option[String] = None
   match rest.find("+") {
     Some(idx) => {
       let b = rest.substring(idx + 1, rest.len()).unwrap_or("")
-      if !valid_ident_list(b) { return Err("invalid SemVer build metadata") }
+      if !valid_ident_list(b) {
+        return Err("invalid SemVer build metadata")
+      }
       build = Some(b)
       rest = rest.substring(0, idx).unwrap_or("")
     }
@@ -88,14 +110,18 @@ pub fn parse(raw: String) -> Result[Version, String] {
   match rest.find("-") {
     Some(idx) => {
       let p = rest.substring(idx + 1, rest.len()).unwrap_or("")
-      if !valid_prerelease_list(p) { return Err("invalid SemVer prerelease") }
+      if !valid_prerelease_list(p) {
+        return Err("invalid SemVer prerelease")
+      }
       pre = Some(p)
       rest = rest.substring(0, idx).unwrap_or("")
     }
     None => (),
   }
   let parts = rest.split(".")
-  if parts.len() != 3 { return Err("expected MAJOR.MINOR.PATCH") }
+  if parts.len() != 3 {
+    return Err("expected MAJOR.MINOR.PATCH")
+  }
   let major = parse_nonneg_part(parts[0])?
   let minor = parse_nonneg_part(parts[1])?
   let patch = parse_nonneg_part(parts[2])?
@@ -104,9 +130,13 @@ pub fn parse(raw: String) -> Result[Version, String] {
 
 // Only non-empty identifiers made solely of ASCII digits compare numerically.
 fn is_numeric_ident(s: String) -> Bool {
-  if s.is_empty() { return false }
+  if s.is_empty() {
+    return false
+  }
   for c in s.chars().collect() {
-    if !(c >= '0' && c <= '9') { return false }
+    if !(c >= '0' && c <= '9') {
+      return false
+    }
   }
   true
 }
@@ -122,11 +152,19 @@ fn compare_numeric_idents(a: String, b: String) -> Int {
   while j0 < bc.len() && bc[j0] == '0' { j0 += 1 }
   let la = ac.len() - i0
   let lb = bc.len() - j0
-  if la < lb { return -1 }
-  if la > lb { return 1 }
+  if la < lb {
+    return -1
+  }
+  if la > lb {
+    return 1
+  }
   for k in 0..<la {
-    if ac[i0 + k] < bc[j0 + k] { return -1 }
-    if ac[i0 + k] > bc[j0 + k] { return 1 }
+    if ac[i0 + k] < bc[j0 + k] {
+      return -1
+    }
+    if ac[i0 + k] > bc[j0 + k] {
+      return 1
+    }
   }
   if a < b { -1 } else if a > b { 1 } else { 0 }
 }
@@ -146,9 +184,15 @@ fn compare_pre(a: Option[String], b: Option[String]) -> Int {
         if ia != ib {
           let na = is_numeric_ident(ia)
           let nb = is_numeric_ident(ib)
-          if na && nb { return compare_numeric_idents(ia, ib) }
-          if na && !nb { return -1 }
-          if !na && nb { return 1 }
+          if na && nb {
+            return compare_numeric_idents(ia, ib)
+          }
+          if na && !nb {
+            return -1
+          }
+          if !na && nb {
+            return 1
+          }
           return if ia < ib { -1 } else { 1 }
         }
       }
@@ -162,7 +206,9 @@ fn compare_pre(a: Option[String], b: Option[String]) -> Int {
 impl Ord for Version {
   fn cmp(self: Self, other: Self) -> Int {
     let c = self.compare(other)
-    if c != 0 { return c }
+    if c != 0 {
+      return c
+    }
     match (self.build, other.build) {
       (None, None) => 0,
       (None, Some(_)) => -1,
@@ -191,24 +237,36 @@ impl Version {
   }
 
   pub fn compare(self: Self, other: Self) -> Int {
-    if self.major != other.major { return if self.major < other.major { -1 } else { 1 } }
-    if self.minor != other.minor { return if self.minor < other.minor { -1 } else { 1 } }
-    if self.patch != other.patch { return if self.patch < other.patch { -1 } else { 1 } }
+    if self.major != other.major {
+      return if self.major < other.major { -1 } else { 1 }
+    }
+    if self.minor != other.minor {
+      return if self.minor < other.minor { -1 } else { 1 }
+    }
+    if self.patch != other.patch {
+      return if self.patch < other.patch { -1 } else { 1 }
+    }
     compare_pre(self.pre, other.pre)
   }
 
   pub fn bump_major(self: Self) -> Result[Self, String] {
-    if self.major == Int.MAX { return Err("SemVer major version overflow") }
+    if self.major == Int.MAX {
+      return Err("SemVer major version overflow")
+    }
     Version.try_from(self.major + 1, 0, 0, None, None)
   }
 
   pub fn bump_minor(self: Self) -> Result[Self, String] {
-    if self.minor == Int.MAX { return Err("SemVer minor version overflow") }
+    if self.minor == Int.MAX {
+      return Err("SemVer minor version overflow")
+    }
     Version.try_from(self.major, self.minor + 1, 0, None, None)
   }
 
   pub fn bump_patch(self: Self) -> Result[Self, String] {
-    if self.patch == Int.MAX { return Err("SemVer patch version overflow") }
+    if self.patch == Int.MAX {
+      return Err("SemVer patch version overflow")
+    }
     Version.try_from(self.major, self.minor, self.patch + 1, None, None)
   }
 
@@ -219,7 +277,9 @@ impl Version {
 
 fn parse_comparator(raw: String) -> Result[Comparator, String] {
   let s = raw.trim()
-  if s.is_empty() { return Err("empty version comparator") }
+  if s.is_empty() {
+    return Err("empty version comparator")
+  }
   if s.starts_with(">=") {
     Ok(Comparator { op: GreaterEq, version: parse(s.substring(2, s.len()).unwrap_or("").trim())? })
   } else if s.starts_with("<=") {
@@ -241,7 +301,9 @@ fn parse_comparator(raw: String) -> Result[Comparator, String] {
 
 pub fn parse_req(raw: String) -> Result[Requirement, String] {
   let parts = raw.split(",")
-  if parts.is_empty() || parts.len() > 16 { return Err("invalid version requirement") }
+  if parts.is_empty() || parts.len() > 16 {
+    return Err("invalid version requirement")
+  }
   let mut comps: Array[Comparator] = []
   for part in parts {
     comps = comps.push(parse_comparator(part)?)
@@ -258,11 +320,15 @@ fn matches_comparator(v: Version, c: Comparator) -> Bool {
     Less => cmp < 0,
     LessEq => cmp <= 0,
     Tilde => {
-      if cmp < 0 { return false }
+      if cmp < 0 {
+        return false
+      }
       v.major == c.version.major && v.minor == c.version.minor
     }
     Caret => {
-      if cmp < 0 { return false }
+      if cmp < 0 {
+        return false
+      }
       if c.version.major > 0 {
         v.major == c.version.major
       } else if c.version.minor > 0 {
@@ -280,7 +346,9 @@ fn matches_comparator(v: Version, c: Comparator) -> Bool {
 pub fn matches_req(v: Version, req: Requirement) -> Bool {
   let mut allowed = !v.is_prerelease()
   for comp in req.comparators {
-    if !matches_comparator(v, comp) { return false }
+    if !matches_comparator(v, comp) {
+      return false
+    }
     let c = comp.version
     if c.pre.is_some() && c.major == v.major && c.minor == v.minor && c.patch == v.patch {
       allowed = true

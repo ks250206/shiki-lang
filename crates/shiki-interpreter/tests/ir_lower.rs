@@ -180,16 +180,19 @@ fn unsupported_is_located_before_execution() {
             "fn f() { Console.handle(fn() effects { Console } { print(1) }, fn(s: String) {}) }",
             "Console.handle(fn() effects { Console } { print(1) }, fn(s: String) {})",
         ),
-        ("struct Point { x: Int }\nfn f() {}", "Point"),
-        ("fn f() { defer {} }", "defer {}"),
-        ("fn f() { errdefer {} }", "errdefer {}"),
-        ("fn f() { let g = fn(x: Int) { x } }", "fn(x: Int) { x }"),
-        ("fn id[T](x: T) -> T { x }", "T"),
-        ("fn f() { let a = [1, 2] }", "[1, 2]"),
-        ("fn f(x: String) {}", "String"),
-        ("fn log() effects { Console } { print(\"hi\") }", "log"),
-        ("fn f(x: Int) -> Int requires x >= 0 { x }", "x >= 0"),
-        ("fn f() -> Int { if false { 2 * 3 } else { 0 } }", "2 * 3"),
+        // Generics and closures are lowered since ADR 0265/0267, arrays,
+        // strings and views since ADR 0268, ADTs, `match`, operators,
+        // contracts, cleanups and `Console` since #465/#468, `F64`, `Char`
+        // and array iteration since ADR 0288; other types, builtin
+        // collections without the WasmGC prelude, or-patterns and shifts
+        // are not.
+        ("fn f(x: F32) {}", "F32"),
+        ("fn f(xs: Set[Int]) -> Int { xs.len() }", "Set"),
+        (
+            "fn f(x: Int) -> Int { match x { 1 | 2 => 0, _ => 1 } }",
+            "1 | 2",
+        ),
+        ("fn f() -> Int { if false { 2 << 3 } else { 0 } }", "2 << 3"),
     ] {
         let p = parse(src).unwrap();
         let checked = check(&p).unwrap();
@@ -212,7 +215,7 @@ fn alias_shadowing_gets_a_fresh_definition() {
 }
 
 #[test]
-fn public_hir_rejects_defer_even_after_return() {
+fn public_hir_checks_a_defer_body_even_after_return() {
     let (mut h, _) = lower("fn f() { return }");
     let body = &mut h.functions[0].body;
     let H::Block(_, ss, tail) = &mut body.kind else {
@@ -225,9 +228,12 @@ fn public_hir_rejects_defer_even_after_return() {
         span,
         kind: hir::StatementKind::Eval(ret),
     });
+    // Dead cleanups run nowhere, but their bodies are still checked (#468):
+    // here an expression of an open type in a function without parameters.
+    let open = hir::Expr::new(span, IrTy::Param(TypeParamId(0)), H::Literal(Literal::Unit));
     ss.push(hir::Statement {
         span,
-        kind: hir::StatementKind::Defer(unit()),
+        kind: hir::StatementKind::Defer(open),
     });
     assert_eq!(lower_to_core(&h).unwrap_err().span, span);
 }

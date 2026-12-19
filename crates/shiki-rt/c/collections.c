@@ -1,0 +1,375 @@
+Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
+                      Counts *counts, const Site *params) {
+  size_t n = (size_t)params->imm;
+  Frame *f = n <= (SIZE_MAX - sizeof(Frame)) / sizeof(Slot)
+                 ? calloc(1, sizeof(Frame) + n * sizeof(Slot))
+                 : NULL;
+  if (!f) {
+    report(ctx, params, 7, "allocation failed");
+    return NULL;
+  }
+  f->counts = counts;
+  f->n = n;
+  for (U i = 0; i < params->n; i++) {
+    Slot v = parent->slots[call->ids[i]];
+    if (!i && v.kind == DYN && call->imm == 2)
+      v = v.owner->fields[0];
+    // Caller: 0 retain, 1 move, 2 pinned Borrow. Callee: 1 entry borrow.
+    // Alias without a reference only when both sides agree (ADR 0287).
+    const unsigned char *moves = (const unsigned char *)(call->ids + call->n);
+    const unsigned char *borrows = (const unsigned char *)(params->ids + params->n);
+    if (moves[i] == 1) {
+      f->slots[params->ids[i]] = v;
+      memset(&parent->slots[call->ids[i]], 0, sizeof(Slot));
+    } else if (moves[i] == 2 && borrows[i]) {
+      v.borrowed = 1;
+      f->slots[params->ids[i]] = v;
+    } else
+      f->slots[params->ids[i]] = retain(f, v);
+  }
+  return f;
+}
+void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
+                     U id, U move_result) {
+  if (id != UINT32_MAX) {
+    Slot v = f->slots[id];
+    if (parent)
+      parent->slots[call->dst] = move_result ? take(&f->slots[id]) : retain(f, v);
+    else if (out)
+      *out = v.word;
+  }
+  for (size_t i = f->n; i; --i)
+    release(f, &f->slots[i - 1]);
+  free(f);
+}
+// Stage all parameters before dropping anything, including switch payloads.
+// ids = [sources..., destinations..., dead registers...].
+U shiki_rt_edge(Frame *f, const Site *s) {
+  size_t n = (size_t)s->imm, payload = s->dst;
+  Slot *tmp = f->slots + f->n - n;
+  const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
+  for (size_t i = 0; i < n; i++) {
+    Slot v = f->slots[s->ids[i]];
+    tmp[i] = moves[i] ? v : retain(f, i < payload ? project(v, i) : v);
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (moves[i])
+      memset(&f->slots[s->ids[i]], 0, sizeof(Slot));
+  }
+  for (size_t i = n * 2; i < s->n; i++)
+    release(f, &f->slots[s->ids[i]]);
+  for (size_t i = 0; i < n; i++) {
+    Slot *dest = &f->slots[s->ids[n + i]];
+    release(f, dest);
+    *dest = tmp[i];
+    memset(tmp + i, 0, sizeof(Slot));
+  }
+  return 0;
+}
+int64_t shiki_rt_word(Frame *f, U id, U method) {
+  Slot v = f->slots[id];
+  /* Niche option discriminant: derived from the owner, never a stored tag. */
+  if (method == UINT32_MAX - 1)
+    return v.owner != NULL;
+  if (method != UINT32_MAX)
+    return ((const U *)v.owner->descriptor)[method];
+  return v.word;
+}
+const int64_t *shiki_rt_seq(Frame *f, U id, size_t *len, size_t *stride) {
+  Slot v = f->slots[id];
+  *len = v.u.len;
+  *stride = sizeof(Slot);
+  return (const int64_t *)v.ptr;
+}
+void shiki_rt_set_int(Frame *f, U id, int64_t word) {
+  Slot zero = {0};
+  f->slots[id] = zero;
+  f->slots[id].kind = INTEGER;
+  f->slots[id].word = word;
+}
+
+U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
+  Slot *r = f->slots, *out = &r[s->dst];
+  // Value operations (op < 30) write to an unowned SSA destination slot;
+  // explicit trap operations (op >= 30) pass dst = 0 without touching *out.
+  assert(op >= 30 || !out->owner);
+  const char *data = (const char *)(s->ids + s->n);
+  // Only consuming operations carry a mask. Commit moves after all checks.
+  const unsigned char *moves = NULL;
+  if (op & 128) {
+    op &= ~128u;
+    moves = (const unsigned char *)data;
+    data += ((size_t)s->n + 3) & ~(size_t)3;
+  }
+  Slot zero = {0}, a = s->n ? r[s->ids[0]] : zero,
+       b = s->n > 1 ? r[s->ids[1]] : zero, c = s->n > 2 ? r[s->ids[2]] : zero;
+  int64_t x = a.word, y = b.word, z = 0;
+  size_t n = s->n;
+  Header *h;
+  char msg[160];
+  if (op >= 22 && op <= 29) {
+    *out = zero;
+    return scalar(ctx, s, out, op, x, y);
+  }
+  switch (op) {
+  case UNIT:
+  case INTEGER:
+  case BOOLEAN:
+  case TAG:
+    *out = zero;
+    out->kind = op;
+    out->word = s->imm;
+    out->ptr = data;
+    return 0;
+  case TEXT:
+  case 20:
+  case 21: {
+    size_t left = op == TEXT ? (size_t)s->imm : a.u.len,
+           right = op == 20 ? b.u.len : 0;
+    *out = zero;
+    if (op == 21 && a.kind == ARRAY) {
+      h = allocate(f, left, sizeof(Slot));
+      if (!h)
+        goto oom;
+      for (size_t i = 0; i < left; i++)
+        h->fields[i] = retain(f, ((const Slot *)a.ptr)[i]);
+      h->depth = depth(a);
+      h->len = left;
+      out->kind = ARRAY;
+    } else {
+      if (right > SIZE_MAX - left)
+        goto oom;
+      h = allocate(f, left + right, 1);
+      if (!h)
+        goto oom;
+      memcpy(h->fields, op == TEXT ? data : a.ptr, left);
+      if (right)
+        memcpy((char *)h->fields + left, b.ptr, right);
+      out->kind = TEXT;
+    }
+    out->ptr = h->fields;
+    out->u.len = left + right;
+    out->owner = h;
+    return 0;
+  }
+  case ARRAY:
+  case RECORD:
+  case VARIANT:
+  case ENV:
+  case DYN: {
+    U d = 0;
+    for (size_t i = 0; i < n; i++) {
+      U k = depth(r[s->ids[i]]);
+      if (k > d)
+        d = k;
+    }
+    if (op != DYN)
+      ++d;
+    if (d > SHIKI_VALUE_DEPTH)
+      goto deep;
+    h = allocate(f, n, sizeof(Slot));
+    if (!h)
+      goto oom;
+    h->depth = d;
+    h->len = n;
+    h->descriptor = data;
+    h->tag = (U)s->imm;
+    for (size_t i = 0; i < n; i++)
+      h->fields[i] = moves && moves[i] ? take(&r[s->ids[i]])
+                                      : retain(f, r[s->ids[i]]);
+    *out = zero;
+    out->kind = op;
+    out->word = s->imm;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = n;
+    return 0;
+  }
+  case CLOSURE:
+    *out = moves && moves[0] ? take(&r[s->ids[0]]) : retain(f, a);
+    out->kind = CLOSURE;
+    out->word = s->imm;
+    return 0;
+  case 11:
+    *out = retain(f, a.owner->fields[s->imm]);
+    return 0;
+  case 12:
+    *out = zero;
+    out->kind = BOOLEAN;
+    out->word = x == s->imm;
+    return 0;
+  case 13:
+    z = (int64_t)length(a);
+    break;
+  case 14:
+    z = (int64_t)a.u.len;
+    break;
+  case 15:
+    if ((uint64_t)y >= a.u.len)
+      goto bounds;
+    *out = retain(f, ((const Slot *)a.ptr)[y]);
+    return 0;
+  case 16: {
+    size_t len = length(a);
+    if (y < 0 || c.word < y || (uint64_t)c.word > len) {
+      snprintf(msg, sizeof msg,
+               "view %" PRId64 "..<%" PRId64 " out of bounds for length %zu", y,
+               c.word, len);
+      return report(ctx, s, 3, msg);
+    }
+    size_t lo = offset(a, (size_t)y), hi = offset(a, (size_t)c.word);
+    *out = retain(f, a);
+    out->ptr = (const char *)a.ptr + lo * (a.kind == TEXT ? 1 : sizeof(Slot));
+    out->u.len = hi - lo;
+    return 0;
+  }
+  case 17:
+  case 18: {
+    int push = op == 18;
+    if (!push && (uint64_t)y >= a.u.len)
+      goto bounds;
+    size_t at = push ? a.u.len : (size_t)y;
+    Slot item = push ? b : c;
+    U d = depth(item) + 1;
+    if (d > SHIKI_VALUE_DEPTH)
+      goto deep;
+    n = a.u.len + (size_t)push;
+    h = a.owner;
+    int rescan = !push && d < h->depth && depth(h->fields[at]) + 1 == h->depth;
+    if (s->imm && h->strong == 1) {
+      if (n > h->capacity) {
+        size_t cap = n + n / 2;
+        if (cap < n || cap > SIZE_MAX / sizeof(Slot))
+          goto oom;
+        Slot *p = realloc(h->fields, cap * sizeof(Slot));
+        if (!p)
+          goto oom;
+        h->fields = p;
+        h->capacity = cap;
+      }
+      if (!push)
+        release(f, &h->fields[at]);
+      if (moves && moves[0])
+        (void)take(&r[s->ids[0]]);
+      else
+        (void)retain(f, a);
+    } else {
+      h = allocate(f, n, sizeof(Slot));
+      if (!h)
+        goto oom;
+      for (size_t i = 0; i < a.u.len; i++)
+        if (i != at)
+          h->fields[i] = retain(f, a.owner->fields[i]);
+      h->depth = depth(a);
+    }
+    h->fields[at] = moves && moves[s->n - 1] ? take(&r[s->ids[s->n - 1]])
+                                            : retain(f, item);
+    h->len = n;
+    if (rescan) {
+      h->depth = 1;
+      for (size_t i = 0; i < n; i++) {
+        U child = depth(h->fields[i]) + 1;
+        if (child > h->depth)
+          h->depth = child;
+      }
+    }
+    if (d > h->depth)
+      h->depth = d;
+    *out = zero;
+    out->kind = ARRAY;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = n;
+    return 0;
+  }
+  case 19: {
+    FILE *file = s->imm == 2 ? stderr : stdout;
+    Sink sink = {ctx, file};
+    if (!show(&sink, a))
+      goto oom;
+    if (s->imm)
+      put_byte('\n', &sink);
+    fflush(file);
+    return 0;
+  }
+  case 31: {
+    const char *ops[] = {"==", "!=", "<", "<=", ">", ">="};
+    char lhs[32], rhs[32];
+    snprintf(lhs, sizeof lhs, "%" PRId64, x);
+    snprintf(rhs, sizeof rhs, "%" PRId64, y);
+    snprintf(msg, sizeof msg,
+             "assertion failed: left %s right; left: %s, right: %s",
+             ops[s->imm],
+             a.kind == UNIT      ? "()"
+             : a.kind == BOOLEAN ? (x ? "true" : "false")
+                                 : lhs,
+             b.kind == UNIT      ? "()"
+             : b.kind == BOOLEAN ? (y ? "true" : "false")
+                                 : rhs);
+    return report(ctx, s, 9, msg);
+  }
+  case 32: {
+    if (!n) {
+      *out = zero;
+      out->kind = TAG;
+      out->word = s->imm;
+      out->ptr = data;
+      return 0;
+    }
+    if (!a.owner) {
+      *out = zero;
+      out->kind = INLINE;
+      out->inner = a.kind;
+      out->word = s->imm;
+      out->ptr = data;
+      out->u.payload = a.word;
+      return 0;
+    }
+    U d = depth(a) + 1;
+    if (d > SHIKI_VALUE_DEPTH)
+      goto deep;
+    *out = retain(f, a);
+    out->kind = s->imm == 0 ? NICHE_OK : NICHE_ERR;
+    out->inner = a.kind;
+    out->word = s->imm;
+    return 0;
+  }
+  case 33:
+    /* Null-pointer niche option: `None` is just a null owner and `Some(x)`
+       moves x's slot unchanged (owner verified non-null by the ABI plan);
+       neither writes a discriminant. */
+    if (!n) {
+      *out = zero;
+      out->kind = NICHE_OPT;
+      return 0;
+    } else {
+      U d = depth(a) + 1;
+      if (d > SHIKI_VALUE_DEPTH)
+        goto deep;
+      *out = retain(f, a);
+      out->inner = a.kind;
+      out->kind = NICHE_OPT;
+      return 0;
+    }
+  case 34:
+    /* IsVariant on a niche option: imm is 1 for `Some`, 0 for `None`. */
+    *out = zero;
+    out->kind = BOOLEAN;
+    out->word = (a.owner != NULL) == (s->imm != 0);
+    return 0;
+  default:
+    return report(ctx, s, (U)s->imm, data);
+  }
+  *out = zero;
+  out->kind = INTEGER;
+  out->word = z;
+  return 0;
+bounds:
+  snprintf(msg, sizeof msg, "index %" PRId64 " out of bounds for length %zu", y,
+           a.u.len);
+  return report(ctx, s, 3, msg);
+deep:
+  return report(ctx, s, 4, "value depth limit exceeded");
+oom:
+  return report(ctx, s, 7, "allocation failed");
+}

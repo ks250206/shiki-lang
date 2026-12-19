@@ -1,0 +1,15 @@
+trait Mix { fn mix(self: Self, a: Array[Int], b: Array[Int]) -> Int }
+struct M { k: Int }
+impl Mix for M {
+  fn mix(self: Self, local a: Array[Int], b: Array[Int]) -> Int {
+    let mut c = b.push(7).push(8).push(9).push(10).push(11)
+    c[0] = 99
+    a[0] + c[0] + a.len()
+  }
+}
+fn make() -> Array[Int] { [1, 2] }
+fn main() effects { Console } {
+  let m: dyn Mix = M { k: 1 }
+  let x = make()
+  println(m.mix(x, x))
+}

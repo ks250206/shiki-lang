@@ -102,7 +102,9 @@ pub fn fit(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) -> R
 // Posterior (mean, variance) of the latent function at x_star. The variance
 // excludes observation noise; add `model.noise()` for a new noisy observation.
 pub fn predict(model: GpModel, x_star: Array[F64]) -> Result[(F64, F64), String] {
-  if x_star.len() != model.x[0].len() { return Err("x_star dimension mismatch") }
+  if x_star.len() != model.x[0].len() {
+    return Err("x_star dimension mismatch")
+  }
   check_point(x_star)?
   predict_checked(model, x_star)
 }
@@ -159,7 +161,9 @@ pub fn optimize_hyperparameters(x: Array[Array[F64]], y: Array[F64], kernel: Ker
   let mut centered: Array[F64] = []
   for v in y {
     let c = v - mean
-    if !c.is_finite() { return Err("log marginal likelihood is not finite") }
+    if !c.is_finite() {
+      return Err("log marginal likelihood is not finite")
+    }
     centered = centered.push(c)
   }
   let centered_snap = centered
@@ -178,7 +182,9 @@ pub fn optimize_hyperparameters(x: Array[Array[F64]], y: Array[F64], kernel: Ker
       best_value = value
     }
   }
-  if !(best_value > -1.0e300) { return Err("log marginal likelihood is not finite") }
+  if !(best_value > -1.0e300) {
+    return Err("log marginal likelihood is not finite")
+  }
   let tuned = Kernel.try_from(kind, best[0].exp(), best[1].exp())?
   let tuned_noise = if tune_noise { best[2].exp() } else { 0.0 }
   Hyperparameters.try_from(tuned, tuned_noise, best_value, evaluations)
@@ -199,13 +205,21 @@ pub fn fit_tuned(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64
 pub fn expected_improvement(mean: F64, variance: F64, best: F64, xi: F64) -> Result[F64, String] {
   check_acquisition(mean, variance, best, xi)?
   let improvement = best - mean - xi
-  if !improvement.is_finite() { return Err("best - mean - xi overflows") }
+  if !improvement.is_finite() {
+    return Err("best - mean - xi overflows")
+  }
   let s = variance.sqrt()
-  if s == 0.0 { return Ok(improvement.max(0.0)) }
+  if s == 0.0 {
+    return Ok(improvement.max(0.0))
+  }
   let z = improvement / s
   // Phi(z) rounds to 1 and s * phi(z) is negligible above 40; EI underflows below -39.
-  if z > 40.0 { return Ok(improvement) }
-  if z < -39.0 { return Ok(0.0) }
+  if z > 40.0 {
+    return Ok(improvement)
+  }
+  if z < -39.0 {
+    return Ok(0.0)
+  }
   Ok(s * ei_core(z))
 }
 
@@ -215,7 +229,9 @@ pub fn probability_of_improvement(mean: F64, variance: F64, best: F64, xi: F64) 
   check_acquisition(mean, variance, best, xi)?
   let improvement = best - mean - xi
   let s = variance.sqrt()
-  if s == 0.0 { return Ok(if improvement > 0.0 { 1.0 } else { 0.0 }) }
+  if s == 0.0 {
+    return Ok(if improvement > 0.0 { 1.0 } else { 0.0 })
+  }
   Ok(normal_cdf(improvement / s))
 }
 
@@ -223,7 +239,9 @@ pub fn probability_of_improvement(mean: F64, variance: F64, best: F64, xi: F64) 
 pub fn upper_confidence_bound(mean: F64, variance: F64, kappa: F64) -> Result[F64, String] {
   check_acquisition(mean, variance, 0.0, kappa)?
   let value = kappa * variance.sqrt() - mean
-  if !value.is_finite() { return Err("kappa * sd - mean overflows") }
+  if !value.is_finite() {
+    return Err("kappa * sd - mean overflows")
+  }
   Ok(value)
 }
 
@@ -285,7 +303,9 @@ pub struct BayesResult {
 // axis, inside `bounds` (lower < upper, finite, 1..=32 dimensions, n <= 65536).
 pub fn latin_hypercube(n: Int, bounds: Array[(F64, F64)], seed: Int) -> Result[Array[Array[F64]], String] {
   check_bounds(bounds)?
-  if n < 1 || n > 65536 { return Err("sample count must be in 1..=65536") }
+  if n < 1 || n > 65536 {
+    return Err("sample count must be in 1..=65536")
+  }
   let d = bounds.len()
   // One stream per axis keeps every draw within std.random's count limit.
   let mut offsets: Array[Array[F64]] = []
@@ -327,7 +347,9 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
   for u in design {
     let x = from_unit(u, bounds)
     let y = f(x)
-    if !y.is_finite() { return Err("objective returned a non-finite value") }
+    if !y.is_finite() {
+      return Err("objective returned a non-finite value")
+    }
     hist_u = hist_u.push(u)
     for j in 0..<d { hist_u_flat = hist_u_flat.push(u[j]) }
     hist_x = hist_x.push(x)
@@ -352,7 +374,9 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
     let mut centered_y: Array[F64] = []
     for v in ys {
       let c = v - mean_y
-      if !c.is_finite() { return Err("targets are too widely spread to fit") }
+      if !c.is_finite() {
+        return Err("targets are too widely spread to fit")
+      }
       centered_y = centered_y.push(c)
     }
     let centered_snap = centered_y
@@ -453,7 +477,9 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
     }
     let x = from_unit(chosen, bounds)
     let y = f(x)
-    if !y.is_finite() { return Err("objective returned a non-finite value") }
+    if !y.is_finite() {
+      return Err("objective returned a non-finite value")
+    }
     if step + 1 < opts.evaluations {
       dists = append_pairwise_dists(n_step, dists, hist_u, chosen)
     }
@@ -474,18 +500,24 @@ pub fn minimize(f: fn(Array[F64]) -> F64, bounds: Array[(F64, F64)], opts: Bayes
 // Covariance at Euclidean distance r >= 0 (possibly +inf). Never NaN: r = 0
 // gives the variance exactly, and far distances give 0 instead of inf * 0.
 fn kernel_value(k: Kernel, r: F64) -> F64 {
-  if r == 0.0 { return k.variance }
+  if r == 0.0 {
+    return k.variance
+  }
   let u = r / k.length_scale
   match k.kind {
     Rbf => k.variance * (-0.5 * u * u).exp(),
     Matern32 => {
       let s = 1.7320508075688772 * u
-      if !(s <= 1000.0) { return 0.0 }
+      if !(s <= 1000.0) {
+        return 0.0
+      }
       k.variance * ((1.0 + s) * (-s).exp())
     },
     Matern52 => {
       let s = 2.23606797749979 * u
-      if !(s <= 1000.0) { return 0.0 }
+      if !(s <= 1000.0) {
+        return 0.0
+      }
       k.variance * ((1.0 + s + s * s / 3.0) * (-s).exp())
     },
   }
@@ -500,14 +532,20 @@ fn dist(a: Array[F64], b: Array[F64]) -> F64 {
     let t = a[i] - b[i]
     s += t * t
   }
-  if s.is_finite() && s >= 1e-280 { return s.sqrt() }
+  if s.is_finite() && s >= 1e-280 {
+    return s.sqrt()
+  }
   let mut peak = 0.0
   for i in 0..<a.len() {
     let t = (a[i] - b[i]).abs()
-    if !t.is_finite() { return t }
+    if !t.is_finite() {
+      return t
+    }
     peak = peak.max(t)
   }
-  if peak == 0.0 { return 0.0 }
+  if peak == 0.0 {
+    return 0.0
+  }
   let mut q = 0.0
   for i in 0..<a.len() {
     let t = (a[i] - b[i]) / peak
@@ -521,7 +559,9 @@ fn safe_mean(ys: Array[F64]) -> F64 {
   let n = ys.len().to_f64()
   let mut sum = 0.0
   for v in ys { sum += v }
-  if sum.is_finite() { return sum / n }
+  if sum.is_finite() {
+    return sum / n
+  }
   let mut peak = 0.0
   for v in ys { peak = peak.max(v.abs()) }
   let mut scaled = 0.0
@@ -531,34 +571,50 @@ fn safe_mean(ys: Array[F64]) -> F64 {
 
 fn check_point(p: Array[F64]) -> Result[Unit, String] {
   for v in p {
-    if !v.is_finite() { return Err("inputs must be finite") }
+    if !v.is_finite() {
+      return Err("inputs must be finite")
+    }
   }
   Ok(())
 }
 
 fn check_data(x: Array[Array[F64]], y: Array[F64]) -> Result[Unit, String] {
   let n = x.len()
-  if n == 0 || n > 256 { return Err("expected 1..=256 training points") }
-  if y.len() != n { return Err("x and y length mismatch") }
+  if n == 0 || n > 256 {
+    return Err("expected 1..=256 training points")
+  }
+  if y.len() != n {
+    return Err("x and y length mismatch")
+  }
   let d = x[0].len()
-  if d == 0 { return Err("training points must have nonzero dimension") }
+  if d == 0 {
+    return Err("training points must have nonzero dimension")
+  }
   for p in x {
-    if p.len() != d { return Err("training points must share one dimension") }
+    if p.len() != d {
+      return Err("training points must share one dimension")
+    }
     check_point(p)?
   }
   for v in y {
-    if !v.is_finite() { return Err("targets must be finite") }
+    if !v.is_finite() {
+      return Err("targets must be finite")
+    }
   }
   Ok(())
 }
 
 fn check_noise(noise: F64) -> Result[Unit, String] {
-  if !(noise >= 0.0) || !noise.is_finite() { return Err("noise must be finite and >= 0") }
+  if !(noise >= 0.0) || !noise.is_finite() {
+    return Err("noise must be finite and >= 0")
+  }
   Ok(())
 }
 
 fn check_bounds(bounds: Array[(F64, F64)]) -> Result[Unit, String] {
-  if bounds.is_empty() || bounds.len() > 32 { return Err("bounds must have 1..=32 dimensions") }
+  if bounds.is_empty() || bounds.len() > 32 {
+    return Err("bounds must have 1..=32 dimensions")
+  }
   for b in bounds {
     let (lo, hi) = b
     if !lo.is_finite() || !hi.is_finite() || !(lo < hi) {
@@ -569,9 +625,15 @@ fn check_bounds(bounds: Array[(F64, F64)]) -> Result[Unit, String] {
 }
 
 fn check_acquisition(mean: F64, variance: F64, best: F64, param: F64) -> Result[Unit, String] {
-  if !mean.is_finite() || !best.is_finite() { return Err("mean and best must be finite") }
-  if !(variance >= 0.0) || !variance.is_finite() { return Err("variance must be finite and >= 0") }
-  if !(param >= 0.0) || !param.is_finite() { return Err("exploration parameter must be finite and >= 0") }
+  if !mean.is_finite() || !best.is_finite() {
+    return Err("mean and best must be finite")
+  }
+  if !(variance >= 0.0) || !variance.is_finite() {
+    return Err("variance must be finite and >= 0")
+  }
+  if !(param >= 0.0) || !param.is_finite() {
+    return Err("exploration parameter must be finite and >= 0")
+  }
   Ok(())
 }
 
@@ -663,7 +725,9 @@ fn fit_checked(x: Array[Array[F64]], y: Array[F64], kernel: Kernel, noise: F64) 
   let mut centered: Array[F64] = []
   for v in y {
     let c = v - mean
-    if !c.is_finite() { return Err("targets are too widely spread to fit") }
+    if !c.is_finite() {
+      return Err("targets are too widely spread to fit")
+    }
     centered = centered.push(c)
   }
   let dists = pairwise_dists(x)
@@ -842,7 +906,9 @@ fn predict_checked(model: GpModel, x_star: Array[F64]) -> Result[(F64, F64), Str
     mean += k * alpha[i]
     ks[i] = k
   }
-  if !mean.is_finite() { return Err("posterior mean overflows") }
+  if !mean.is_finite() {
+    return Err("posterior mean overflows")
+  }
   let mut explained = 0.0
   let mut err = 0
   for i in 0..<n {
@@ -866,9 +932,15 @@ fn predict_checked(model: GpModel, x_star: Array[F64]) -> Result[(F64, F64), Str
     ks[i] = v
     explained += v * v
   }
-  if err == 1 { return Err("matrix entries must be finite") }
-  if err == 2 { return Err("matrix is singular") }
-  if err == 3 { return Err("triangular solve produced a non-finite value") }
+  if err == 1 {
+    return Err("matrix entries must be finite")
+  }
+  if err == 2 {
+    return Err("matrix is singular")
+  }
+  if err == 3 {
+    return Err("triangular solve produced a non-finite value")
+  }
   Ok((mean, (variance - explained).max(0.0)))
 }
 
@@ -1093,7 +1165,9 @@ fn lml_from_dists(n: Int, dists: Array[F64], centered: Array[F64], kind_code: In
     return -1.0e300
   }
   let nz = if p.len() > 2 { p[2].exp() } else { noise }
-  if !(nz >= 0.0) || !nz.is_finite() { return -1.0e300 }
+  if !(nz >= 0.0) || !nz.is_finite() {
+    return -1.0e300
+  }
   let base = build_kernel_matrix(n, dists, kind_code, ls, variance)
   let mut l_flat: Array[F64] = []
   for _ in 0..<(n * n) { l_flat = l_flat.push(0.0) }
@@ -1189,7 +1263,9 @@ fn lml_from_dists(n: Int, dists: Array[F64], centered: Array[F64], kind_code: In
 fn acquisition_value(model: GpModel, u: Array[F64], best: F64, acq: Acquisition, xi: F64, kappa: F64) -> F64 {
   let (mean, variance) = match predict_checked(model, u) {
     Ok(p) => p,
-    Err(_) => { return -1.0e300 },
+    Err(_) => {
+      return -1.0e300
+    },
   }
   let value = match acq {
     ExpectedImprovement => expected_improvement(mean, variance, best, xi),
@@ -1313,7 +1389,9 @@ fn erfc_pos(x: F64) -> F64 {
     }
     return 1.0 - 1.1283791670955126 * (-x2).exp() * sum
   }
-  if x > 27.0 { return 0.0 }
+  if x > 27.0 {
+    return 0.0
+  }
   0.5641895835477563 * (-(x * x)).exp() / erfc_fraction(x)
 }
 
@@ -1340,7 +1418,9 @@ fn erfc_fraction(x: F64) -> F64 {
 // z * Phi(z) + phi(z), using the Mills ratio Phi(z) = phi(z) / (sqrt 2 f(-z / sqrt 2))
 // in the far lower tail to avoid cancellation.
 fn ei_core(z: F64) -> F64 {
-  if z < -39.0 { return 0.0 }
+  if z < -39.0 {
+    return 0.0
+  }
   if z < -6.0 {
     let t = -z
     let mills = 1.0 / (1.4142135623730951 * erfc_fraction(t * 0.7071067811865476))

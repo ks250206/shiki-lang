@@ -6,6 +6,8 @@
 `crates/shiki-interpreter/tests/ir_verify_dump.rs`。実行経路、CLI、診断は変わらない。
 #493 はこの文書と golden を基準に Shiki へ移植する。
 
+Environment・Capture・Closure の暫定検証規約と環境の dump 形式は ADR 0267 で更新した。
+
 ## verify
 
 `verify(&Program<core::Function>) -> Result<Verified<'_>, Vec<Violation>>`。

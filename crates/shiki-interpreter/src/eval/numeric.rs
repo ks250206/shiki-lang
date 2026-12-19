@@ -100,6 +100,8 @@ struct Tables {
     makes: Vec<Make>,
     tags: Vec<String>,
     calls: Vec<CallSite>,
+    /// Sequence instructions of verified Core IR (ADR 0268).
+    seqs: Vec<core_ir::SeqInst>,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +230,15 @@ enum Op {
     /// inside a compiled `FnTemplate` (#268), or any direct call between
     /// functions of verified Core IR (`core_ir`, ADR 0263).
     CallSelf(u32, Span),
+    /// A sequence instruction of verified Core IR, by its index in the
+    /// table (`core_ir`, ADR 0268).
+    CoreSeq(u32),
+    /// Control reached code that verified Core IR marks unreachable, such
+    /// as the empty default of a checked exhaustive `match` (#465).
+    Unreachable(Span),
+    /// An action of the running Core code's host table: a `Console` write,
+    /// a contract trap or a `resume` (`core_ir`, #468).
+    Host(u32),
 }
 
 /// The Int methods of [`Op::IntUn`]. Each gives what the evaluator gives
@@ -806,6 +817,7 @@ fn value_op(
                 text.char_len() as u64
             };
         }
+        CoreSeq(k) => core_ir::seq(&t.seqs[k as usize], w, a, v)?,
         _ => unreachable!("value instruction"),
     }
     Ok(())
@@ -815,6 +827,8 @@ enum StepExit {
     Done,
     Return(usize),
     CallSelf(u32, usize, Span),
+    /// The host action to run.
+    Host(u32),
 }
 
 /// Runs the code to its end, or to a `return`: then the index of its site.
@@ -833,6 +847,7 @@ fn execute_ops(
         StepExit::Done => Ok(None),
         StepExit::Return(site) => Ok(Some(site)),
         StepExit::CallSelf(..) => unreachable!("recursive call requires execute_ops_recursive"),
+        StepExit::Host(..) => unreachable!("host actions only run in Core code"),
     }
 }
 
@@ -859,7 +874,7 @@ fn execute_ops_from(
             | CheckV(..) | StoreV(..) | PushV(..) | Field(..) | SetField(..) | CheckPlace(..)
             | ReadPlace(..) | WritePlace(..) | PushPlace(..) | Make(..) | TagIs(..)
             | Payload(..) | EqV(..) | StrAdd(..) | StrGetUnwrap(..) | CharToStr(..)
-            | StrLen(..) => value_op(op, w, a, v, t)?,
+            | StrLen(..) | CoreSeq(..) => value_op(op, w, a, v, t)?,
             StrNextChar(c_reg, off_reg, s_reg, exit) => {
                 let Value::Lit(Literal::String(ref text)) = v[s_reg as usize] else {
                     unreachable!("typed String")
@@ -878,6 +893,14 @@ fn execute_ops_from(
                 }
             }
             CallSelf(site, span) => return Ok(StepExit::CallSelf(site, *pc, span)),
+            Host(action) => return Ok(StepExit::Host(action)),
+            Unreachable(span) => {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    span,
+                    "unreachable Core code was reached",
+                ));
+            }
             Copy(d, s) => w[d] = w[s],
             Alias(d, s) => a[d] = a[s].clone(),
             TakeArr(d, s) => a[d] = a[s].take(),
@@ -5306,6 +5329,7 @@ fn execute_ops_recursive(
             }
         };
         match step {
+            StepExit::Host(..) => unreachable!("host actions only run in Core code"),
             StepExit::Done => {
                 let result = get(&words, &mut arrays, &mut vals, tmpl.ret_slot, true);
                 let Some(caller) = stack.pop() else {

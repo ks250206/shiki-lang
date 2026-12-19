@@ -1,0 +1,559 @@
+//! `shiki run --target jit` and `shiki test --target jit` (ADR 0274, #473):
+//! the same exit status, output and diagnostics (code, message, UTF-8 byte
+//! span, backtrace) as the interpreter, unsupported programs refused before
+//! anything runs, and separated timings.
+
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+use tempfile::tempdir;
+
+struct Run {
+    status: i32,
+    stdout: String,
+    stderr: String,
+    trace: Vec<Value>,
+}
+
+fn shiki(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let trace = dir.join("trace.jsonl");
+    let _ = fs::remove_file(&trace);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    command
+        .current_dir(dir)
+        .args(args)
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .env("SHIKI_BACKTRACE", "1")
+        .env("SHIKI_TEST_CACHE", dir.join("cache"))
+        .env_remove("SHIKI_PIPELINE")
+        .env_remove("SHIKI_JIT_TIMINGS")
+        .env_remove("SHIKI_JIT_ITERATIONS")
+        .env_remove("SHIKI_NATIVE_OPT_DISABLE")
+        .env_remove("SHIKI_NATIVE_OPT_ENABLE")
+        .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let out = command.output().unwrap();
+    let trace = fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    Run {
+        status: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+        trace,
+    }
+}
+
+/// Test durations are the only part of a report that may differ.
+fn steady(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("\"durationMs\":") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.find([',', '}']).unwrap();
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+fn route(run: &Run) -> (&str, &str, &str, Option<&str>) {
+    assert_eq!(run.trace.len(), 1, "one route record: {:?}", run.trace);
+    let r = &run.trace[0];
+    (
+        r["command"].as_str().unwrap(),
+        r["target"].as_str().unwrap(),
+        r["actualRoute"].as_str().unwrap(),
+        r["reason"].as_str(),
+    )
+}
+
+/// Run `args` on the interpreter and with `--target jit`; both must agree
+/// byte for byte. Returns the JIT run.
+fn agree(dir: &Path, args: &[&str]) -> Run {
+    let interpreter = shiki(dir, args, &[]);
+    let jit = shiki(dir, &[args, &["--target", "jit"]].concat(), &[]);
+    assert_eq!(
+        (
+            interpreter.status,
+            &interpreter.stdout,
+            steady(&interpreter.stderr)
+        ),
+        (jit.status, &jit.stdout, steady(&jit.stderr)),
+        "{args:?}"
+    );
+    assert_eq!(route(&jit).1..route(&jit).2, "jit".."core", "{args:?}");
+    jit
+}
+
+const CHOOSE: &str = "\u{feff}// 分岐で選ばれた加算だけが溢れる\r\nfn choose(flag: Bool, a: Int, b: Int) -> Int {\r\n  if flag { a + b } else { a }\r\n}\r\n";
+
+const PASSING: &str = "fn flip(b: Bool) -> Bool { if b { false } else { true } }
+fn shadow(x: Int) -> Int { let y = { let x = x + 1; x + x }; let x = y + x; x }
+fn count(more: Bool, x: Int) -> Int { if more { count(false, x + 1) } else { x } }
+fn half(x: Int) -> Int { x / 2 }
+fn early(b: Bool, x: Int) -> Int { if b { return x + 1 } else { () }; x + 2 }
+@test fn branches() { assert flip(false); assert flip(flip(true)) }
+@test fn locals() { let r = shadow(5) + count(true, 1) }
+@test fn division() { let q = half(-7) + early(flip(true), Int.MAX + -2) }
+fn main() { let r = shadow(count(true, half(9))) }
+";
+
+#[test]
+fn passing_programs_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("pass.shiki"), PASSING).unwrap();
+    for format in [&[][..], &["--format", "json"]] {
+        let run = agree(dir.path(), &[&["run", "pass.shiki"][..], format].concat());
+        assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+        let run = agree(dir.path(), &[&["test", "pass.shiki"][..], format].concat());
+        assert_eq!(run.status, 0);
+        assert_eq!(route(&run).0, "test");
+    }
+    let run = shiki(dir.path(), &["test", "pass.shiki", "--target", "jit"], &[]);
+    assert_eq!(run.stderr, "3 test(s) passed\n");
+    let run = agree(
+        dir.path(),
+        &["test", "pass.shiki", "--filter", "loc", "--format", "json"],
+    );
+    assert!(run.stderr.contains("\"skipped\":2"), "{}", run.stderr);
+}
+
+#[test]
+fn failures_agree_on_code_message_span_and_backtrace() {
+    let dir = tempdir().unwrap();
+    let failing = format!(
+        "{CHOOSE}fn flip(b: Bool) -> Bool {{ if b {{ false }} else {{ true }} }}\r\n\
+         fn spin(x: Int) -> Int {{ spin(x + 1) }}\r\n\
+         fn div(a: Int, b: Int) -> Int {{ a / b }}\r\n\
+         @test fn holds() {{ assert flip(false) }}\r\n\
+         @test fn asserts() {{ assert flip(true) }}\r\n\
+         @test fn overflows() {{ let r = choose(false, 1, 2); let s = choose(true, Int.MAX, 1) }}\r\n\
+         @test fn divides() {{ let r = div(1, 0) }}\r\n\
+         @test fn negates() {{ let r = div(Int.MIN, -1) }}\r\n\
+         @test fn deep() {{ let r = spin(0) }}\r\n"
+    );
+    fs::write(dir.path().join("fail.shiki"), &failing).unwrap();
+    let run = agree(dir.path(), &["test", "fail.shiki"]);
+    assert_eq!(run.status, 1);
+    assert!(
+        run.stderr
+            .ends_with("1 test(s) passed, 5 failed: asserts, overflows, divides, negates, deep\n"),
+        "{}",
+        run.stderr
+    );
+    let run = agree(dir.path(), &["test", "fail.shiki", "--format", "json"]);
+    let lines = run
+        .stderr
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    let byte = |s: &str| failing.find(s).unwrap();
+    let expect = [
+        ("asserts", "SHK-R003", "assertion failed", "flip(true)"),
+        ("overflows", "SHK-R001", "integer overflow", "a + b"),
+        ("divides", "SHK-R002", "division by zero", "a / b"),
+        ("negates", "SHK-R001", "integer overflow", "a / b"),
+        ("deep", "SHK-R005", "call depth limit exceeded", "spin"),
+    ];
+    for (line, (test, code, message, at)) in lines.iter().zip(expect) {
+        assert_eq!(
+            (
+                line["test"].as_str(),
+                line["code"].as_str(),
+                line["message"].as_str()
+            ),
+            (Some(test), Some(code), Some(message))
+        );
+        assert_eq!(line["span"]["startByte"], byte(at), "{test}");
+        assert_eq!(line["span"]["endByte"], byte(at) + at.len(), "{test}");
+    }
+    // Byte offsets count the BOM, CRLF and the Japanese comment.
+    assert!(byte("a + b") > "// 分岐で選ばれた加算だけが溢れる".chars().count());
+    let frames = |i: usize| {
+        lines[i]["backtrace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["function"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(frames(1), ["choose", "overflows"]);
+    assert_eq!(frames(2), ["div", "divides"]);
+    assert_eq!(lines.last().unwrap()["failed"], 5);
+
+    for (body, code) in [
+        ("let r = choose(true, Int.MAX, 1)", "SHK-R001"),
+        ("let r = div(7, 0)", "SHK-R002"),
+        ("let r = spin(0)", "SHK-R005"),
+    ] {
+        fs::write(
+            dir.path().join("main.shiki"),
+            format!("{failing}fn main() {{ {body} }}\r\n"),
+        )
+        .unwrap();
+        for format in [&[][..], &["--format=json"]] {
+            let run = agree(dir.path(), &[&["run", "main.shiki"][..], format].concat());
+            assert_eq!(run.status, 1);
+            assert!(run.stderr.contains(code), "{}", run.stderr);
+        }
+    }
+}
+
+#[test]
+fn unsupported_programs_are_refused_before_anything_runs() {
+    let dir = tempdir().unwrap();
+    // Floating point literals are outside Core.
+    let src = "fn noisy() -> Bool { true }\n@test fn first() { assert noisy() }\n@test fn second() { assert 1.5 == 1.5 }\n";
+    fs::write(dir.path().join("cmp.shiki"), src).unwrap();
+    for format in [&[][..], &["--format", "json"]] {
+        let run = shiki(
+            dir.path(),
+            &[&["test", "cmp.shiki", "--target", "jit"][..], format].concat(),
+            &[],
+        );
+        assert_eq!(run.status, 1);
+        assert!(run.stderr.contains("SHK-B001"), "{}", run.stderr);
+        // No test ran, so no summary counts one as passed.
+        assert!(!run.stderr.contains("passed"), "{}", run.stderr);
+        assert_eq!(
+            route(&run),
+            ("test", "jit", "unsupported", Some("core_unsupported"))
+        );
+        if !format.is_empty() {
+            let d: Value = serde_json::from_str(run.stderr.trim()).unwrap();
+            let start = src.find("1.5").unwrap();
+            assert_eq!(d["span"]["startByte"], start);
+            assert_eq!(d["span"]["endByte"], start + "1.5".len());
+        }
+    }
+    // The interpreter still runs both tests.
+    let run = shiki(dir.path(), &["test", "cmp.shiki"], &[]);
+    assert_eq!((run.status, run.stderr.as_str()), (0, "2 test(s) passed\n"));
+
+    fs::write(
+        dir.path().join("text.shiki"),
+        "fn main() effects { Console } { println(1.5) }\n",
+    )
+    .unwrap();
+    for pipeline in [&[][..], &["--pipeline", "core"], &["--pipeline", "auto"]] {
+        let run = shiki(
+            dir.path(),
+            &[&["run", "text.shiki", "--target", "jit"][..], pipeline].concat(),
+            &[],
+        );
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""));
+        assert!(run.stderr.contains("SHK-B001"), "{}", run.stderr);
+        assert_eq!(route(&run).2, "unsupported");
+    }
+    let run = shiki(
+        dir.path(),
+        &[
+            "run",
+            "text.shiki",
+            "--target",
+            "jit",
+            "--pipeline",
+            "legacy",
+        ],
+        &[],
+    );
+    assert_eq!((run.status, run.stdout.as_str()), (1, ""));
+    assert!(run.stderr.contains("SHK-B001"), "{}", run.stderr);
+    assert!(run.stderr.contains("--pipeline legacy"), "{}", run.stderr);
+    assert_eq!(
+        route(&run),
+        (
+            "run",
+            "jit",
+            "unsupported",
+            Some("legacy_pipeline_unsupported")
+        )
+    );
+
+    // Entry-point validation records unsupported rather than core.
+    for (name, src) in [
+        ("no_main.shiki", "fn helper() -> Int { 1 }\n"),
+        ("cli_main.shiki", "fn main(x: Int) { let y = x + 1 }\n"),
+    ] {
+        fs::write(dir.path().join(name), src).unwrap();
+        let run = shiki(dir.path(), &["run", name, "--target", "jit"], &[]);
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{name}");
+        assert!(run.stderr.contains("SHK-B001"), "{name}: {}", run.stderr);
+        assert_eq!(
+            route(&run),
+            ("run", "jit", "unsupported", Some("core_unsupported")),
+            "{name}"
+        );
+    }
+
+    // Test attributes and non-Unit test results are refused and recorded as unsupported.
+    for (name, src) in [
+        (
+            "attrs.shiki",
+            "@test fn plain() { () }\n@test(timeout_ms = 50) fn timed() { () }\n",
+        ),
+        ("opt.shiki", "@test fn maybe() -> Option[Unit] { None }\n"),
+    ] {
+        fs::write(dir.path().join(name), src).unwrap();
+        let run = shiki(dir.path(), &["test", name, "--target", "jit"], &[]);
+        assert_eq!(run.status, 1, "{name}");
+        assert!(run.stderr.contains("SHK-B001"), "{name}: {}", run.stderr);
+        assert!(!run.stderr.contains("passed"), "{name}: {}", run.stderr);
+        assert_eq!(
+            route(&run),
+            ("test", "jit", "unsupported", Some("core_unsupported")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn routes_and_the_forced_fallback_hook() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("pass.shiki"), PASSING).unwrap();
+    let run = shiki(
+        dir.path(),
+        &["run", "pass.shiki", "--target", "jit", "--pipeline", "core"],
+        &[],
+    );
+    assert_eq!(route(&run), ("run", "jit", "core", None));
+    let run = shiki(
+        dir.path(),
+        &["run", "pass.shiki", "--target", "jit", "--pipeline", "core"],
+        &[("SHIKI_TEST_FORCE_LEGACY_FALLBACK", "1")],
+    );
+    assert_eq!(run.status, 0);
+    assert_eq!(
+        route(&run),
+        (
+            "run",
+            "jit",
+            "legacy_fallback",
+            Some("forced_legacy_fallback")
+        )
+    );
+    // shiki test --target jit accepts --pipeline and SHIKI_PIPELINE, and its
+    // forced fallback runs the interpreter test runner rather than main().
+    let run = shiki(
+        dir.path(),
+        &[
+            "test",
+            "pass.shiki",
+            "--target",
+            "jit",
+            "--pipeline",
+            "core",
+        ],
+        &[],
+    );
+    assert_eq!((run.status, run.stderr.as_str()), (0, "3 test(s) passed\n"));
+    assert_eq!(route(&run), ("test", "jit", "core", None));
+
+    let run = shiki(
+        dir.path(),
+        &["test", "pass.shiki", "--target", "jit"],
+        &[("SHIKI_PIPELINE", "core")],
+    );
+    assert_eq!((run.status, run.stderr.as_str()), (0, "3 test(s) passed\n"));
+    assert_eq!(route(&run), ("test", "jit", "core", None));
+
+    let run = shiki(
+        dir.path(),
+        &[
+            "test",
+            "pass.shiki",
+            "--target",
+            "jit",
+            "--pipeline",
+            "core",
+        ],
+        &[("SHIKI_TEST_FORCE_LEGACY_FALLBACK", "1")],
+    );
+    assert_eq!((run.status, run.stderr.as_str()), (0, "3 test(s) passed\n"));
+    assert_eq!(
+        route(&run),
+        (
+            "test",
+            "jit",
+            "legacy_fallback",
+            Some("forced_legacy_fallback")
+        )
+    );
+
+    for (args, env) in [
+        (
+            &[
+                "test",
+                "pass.shiki",
+                "--target",
+                "jit",
+                "--pipeline",
+                "legacy",
+            ][..],
+            &[][..],
+        ),
+        (
+            &["test", "pass.shiki", "--target", "jit"][..],
+            &[("SHIKI_PIPELINE", "legacy")][..],
+        ),
+    ] {
+        let run = shiki(dir.path(), args, env);
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""));
+        assert!(run.stderr.contains("SHK-B001"), "{}", run.stderr);
+        assert_eq!(
+            route(&run),
+            (
+                "test",
+                "jit",
+                "unsupported",
+                Some("legacy_pipeline_unsupported")
+            )
+        );
+    }
+
+    // Plain shiki test without --target jit still ignores SHIKI_PIPELINE.
+    let plain = shiki(
+        dir.path(),
+        &["test", "pass.shiki"],
+        &[("SHIKI_PIPELINE", "fast")],
+    );
+    assert_eq!(
+        (plain.status, plain.stderr.as_str()),
+        (0, "3 test(s) passed\n")
+    );
+
+    // The default run of a program with assert still falls back to the
+    // evaluator: the Phase 0 VM subset leaves assert out.
+    fs::write(dir.path().join("vm.shiki"), "fn main() { assert true }\n").unwrap();
+    let run = shiki(dir.path(), &["run", "vm.shiki"], &[]);
+    assert_eq!(
+        route(&run),
+        (
+            "run",
+            "interpreter",
+            "legacy_fallback",
+            Some("core_unsupported")
+        )
+    );
+}
+
+#[test]
+fn usage_errors() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("pass.shiki"), PASSING).unwrap();
+    for args in [
+        &["build", "pass.shiki", "--target", "jit"][..],
+        &[
+            "test",
+            "pass.shiki",
+            "--target",
+            "jit",
+            "--coverage-lcov",
+            "x.info",
+        ],
+        &["test", "pass.shiki", "--target", "wasm"],
+        &["test", "pass.shiki", "--target", "jit", "--watch"],
+        &["test", "pass.shiki", "--pipeline", "core"],
+        &["run", "pass.shiki", "--target", "jit", "--", "arg"],
+    ] {
+        let run = shiki(dir.path(), args, &[]);
+        assert_eq!(run.status, 2, "{args:?}: {}", run.stderr);
+        assert!(run.trace.is_empty());
+    }
+}
+
+#[test]
+fn timings_are_separated() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("pass.shiki"), PASSING).unwrap();
+    let file = dir.path().join("timings.jsonl");
+    let env = [
+        ("SHIKI_JIT_TIMINGS", file.to_str().unwrap()),
+        ("SHIKI_JIT_ITERATIONS", "7"),
+    ];
+    for command in ["run", "test"] {
+        let run = shiki(
+            dir.path(),
+            &[command, "pass.shiki", "--target", "jit"],
+            &env,
+        );
+        assert_eq!(run.status, 0, "{}", run.stderr);
+    }
+    let lines = fs::read_to_string(&file).unwrap();
+    let records = lines
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 2);
+    for (record, command) in records.iter().zip(["run", "test"]) {
+        assert_eq!(record["command"], command);
+        assert_eq!(record["target"], "jit");
+        for field in [
+            "frontendUs",
+            "lowerUs",
+            "codegenUs",
+            "executionUs",
+            "processUs",
+        ] {
+            let v = record[field].as_f64().unwrap();
+            assert!(v.is_finite() && v >= 0.0, "{field}: {record}");
+        }
+        assert!(record["codegenUs"].as_f64().unwrap() > 0.0);
+        assert!(
+            record["processUs"].as_f64().unwrap()
+                >= record["frontendUs"].as_f64().unwrap() + record["codegenUs"].as_f64().unwrap()
+        );
+    }
+    assert_eq!(records[0]["iterations"], 7);
+    let median = records[0]["iterationMedianUs"].as_f64().unwrap();
+    let p95 = records[0]["iterationP95Us"].as_f64().unwrap();
+    assert!(median.is_finite() && 0.0 <= median && median <= p95);
+    // Only run repeats main; tests run once each.
+    assert_eq!(records[1]["iterations"], 0);
+    assert!(records[1]["iterationMedianUs"].is_null());
+}
+
+#[test]
+fn comparison_assertions_and_cancellation() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("check.shiki"),"@test fn sum() { assert 1 + 1 == 2 }\n@test fn bad() { let a = [1, 2]\n assert a[0] + a[1] == 4 }").unwrap();
+    for format in [&[][..], &["--format", "json"]] {
+        let result = agree(dir.path(), &[&["test", "check.shiki"][..], format].concat());
+        assert!(
+            result.stderr.contains("left: 3, right: 4"),
+            "{}",
+            result.stderr
+        );
+    }
+    fs::write(
+        dir.path().join("loop.shiki"),
+        "@test fn spins() { let a = [1]\n defer { let v = a[0] }\n loop {} }",
+    )
+    .unwrap();
+    let result = agree(dir.path(), &["test", "loop.shiki", "--timeout-ms", "10"]);
+    assert!(result.stderr.contains("SHK-R009"), "{}", result.stderr);
+}
+
+#[test]
+fn phase_1c_programs_as_tests() {
+    let dir = tempdir().unwrap();
+    let cases =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shiki-interpreter/tests/native_cases");
+    for case in fs::read_dir(cases).unwrap() {
+        let path = case.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("shiki") {
+            continue;
+        }
+        let source = fs::read_to_string(&path)
+            .unwrap()
+            .replace("fn main()", "@test fn main()");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        fs::write(dir.path().join(name), source).unwrap();
+        agree(dir.path(), &["test", name]);
+        agree(dir.path(), &["test", name, "--format", "json"]);
+    }
+}

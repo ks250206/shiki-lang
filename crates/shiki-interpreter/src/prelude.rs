@@ -1544,6 +1544,14 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
 /// Members of the built-in type and effect namespaces, for completion and
 /// for close-name suggestions on an unknown `Namespace.member`.
 pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
+    // A namespace written in Shiki (ADR 0291) lists its module's public
+    // functions; `IMPLICIT_MODULES` is the one list of them.
+    if let Some(&(_, _, members)) = shiki_syntax::IMPLICIT_MODULES
+        .iter()
+        .find(|(alias, _, _)| *alias == receiver)
+    {
+        return members;
+    }
     match receiver {
         "F64" => &[
             "PI",
@@ -1775,16 +1783,6 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "blake3_derive_key",
             "blake3_xof",
         ],
-        "Ident" => &[
-            "ulid_encode",
-            "ulid_decode",
-            "ulid_new",
-            "ulid_next",
-            "uuid_stamp",
-            "uuid_name",
-            "nanoid_step",
-            "nanoid",
-        ],
         "Regex" => &[
             "is_match",
             "find",
@@ -1803,7 +1801,6 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "replace_all_expand",
             "segments",
         ],
-        "WebFormat" => &["encode", "decode", "query", "form", "cookie"],
         "Bytes" => &[
             "utf8",
             "from_utf8",

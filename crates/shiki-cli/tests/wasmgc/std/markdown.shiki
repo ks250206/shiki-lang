@@ -1,0 +1,23 @@
+import std.markdown as md
+import std.html
+
+fn main() effects { Console } {
+  let doc = "# Title & <tags>\n\nSome **bold**, *em* and `code` with [a link](https://example.com?a=1&b=2).\n\n- one\n- two *x*\n\n1. first\n2. second\n\n> quoted text\n\n```\nfn main() { <ok> }\n```\n\n---\n\nTrailing line  \nwith break. 日本語テキスト"
+  println(md.parse(doc))
+  println(md.to_html(doc))
+  println(md.to_plain_text(doc))
+  println(md.to_html("**hi**"))
+  println(md.to_html("## Sub\n\nPara one\nstill one\n\n### Third ###"))
+  println(md.to_html("[bad](javascript:alert(1))"))
+  println(md.to_html("plain"))
+  println(md.to_html(""))
+  println(html.escape("<a href=\"x\">'&'</a>"))
+  println(html.unescape("&lt;p&gt;&amp;&quot;&#39;&lt;/p&gt;"))
+  println(html.render("<p>{}</p><b>{}</b>", ["<x>", "y & z"]))
+  println(html.render("{} {}", ["only"]))
+  println(html.render_named("<p>{name}</p>", [("name", "<Ann>")]))
+  println(html.tag("a", [("href", "/x?a=1&b=\"2\"")], "body <i>"))
+  println(html.tag("bad name", [], ""))
+  println(html.void_tag("br", []))
+  println(html.raw_tag("script", [], "let x = 1 < 2"))
+}

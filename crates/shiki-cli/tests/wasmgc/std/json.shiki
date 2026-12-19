@@ -1,0 +1,32 @@
+import std.serde
+
+fn show_parse(text: String) effects { Console } {
+  match serde.parse_json(text) {
+    Ok(v) => {
+      println(serde.stringify_json(v))
+    }
+    Err(e) => println("err: " + e),
+  }
+}
+
+fn main() effects { Console } {
+  show_parse("{\"null\":null,\"t\":true,\"f\":false,\"i\":-9223372036854775808,\"max\":9223372036854775807,\"big\":9223372036854775808,\"flt\":1.5e2,\"str\":\"a\\nb\\t\\u0000\\uD83D\\uDE00式\",\"arr\":[1,2,3]}")
+  match serde.parse_json("{\"users\":[{\"name\":\"Ann\",\"a/b\":\"x~y\"}]}") {
+    Ok(doc) => {
+      println(serde.pretty_json(doc, 2))
+      println(serde.get_path(doc, "/users/0/name"))
+      println(serde.get_path(doc, "/users/0/a~1b"))
+    }
+    Err(e) => println("unexpected: " + e),
+  }
+  println(serde.parse_jsonl("1\n\"式😀\"\n{\"k\":true}"))
+  // Error diagnostics must match Interpreter byte-for-byte
+  show_parse("{\"a\":1,\"a\":2}")
+  show_parse("\"\\uD800\"")
+  show_parse("\"\\uDC00\"")
+  show_parse("\"\\uD800\\u0041\"")
+  show_parse("\"式\n\"")
+  show_parse("01")
+  show_parse("1 2")
+  show_parse("\"unterminated")
+}

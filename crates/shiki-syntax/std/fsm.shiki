@@ -14,20 +14,28 @@ fn valid_label(s: String) -> Bool {
 }
 
 fn valid_machine(initial: String, states: Array[String], transitions: Array[Transition]) -> Bool {
-  if states.is_empty() || states.len() > 1024 || transitions.len() > 8192 { return false }
+  if states.is_empty() || states.len() > 1024 || transitions.len() > 8192 {
+    return false
+  }
   let mut state_set: Set[String] = Set.new()
   for s in states {
-    if !valid_label(s) || state_set.contains(s) { return false }
+    if !valid_label(s) || state_set.contains(s) {
+      return false
+    }
     state_set = state_set.insert(s)
   }
-  if !state_set.contains(initial) { return false }
+  if !state_set.contains(initial) {
+    return false
+  }
   let mut seen_edges: Set[String] = Set.new()
   for t in transitions {
     if !state_set.contains(t.from) || !state_set.contains(t.to) || !valid_label(t.event) {
       return false
     }
     let edge_key = t.from.len().to_string() + ":" + t.from + ":" + t.event
-    if seen_edges.contains(edge_key) { return false }
+    if seen_edges.contains(edge_key) {
+      return false
+    }
     seen_edges = seen_edges.insert(edge_key)
   }
   true
@@ -45,13 +53,23 @@ pub fn transition(from: String, event: String, to: String) -> Transition {
 }
 
 pub fn machine(initial: String, states: Array[String], transitions: Array[Transition]) -> Result[Machine, String] {
-  if states.is_empty() { return Err("FSM must have at least one state") }
-  if states.len() > 1024 { return Err("FSM exceeds max 1024 states") }
-  if transitions.len() > 8192 { return Err("FSM exceeds max 8192 transitions") }
+  if states.is_empty() {
+    return Err("FSM must have at least one state")
+  }
+  if states.len() > 1024 {
+    return Err("FSM exceeds max 1024 states")
+  }
+  if transitions.len() > 8192 {
+    return Err("FSM exceeds max 8192 transitions")
+  }
   let mut state_set: Set[String] = Set.new()
   for s in states {
-    if !valid_label(s) { return Err("FSM state name must be non-empty and single-line") }
-    if state_set.contains(s) { return Err("duplicate FSM state: " + s) }
+    if !valid_label(s) {
+      return Err("FSM state name must be non-empty and single-line")
+    }
+    if state_set.contains(s) {
+      return Err("duplicate FSM state: " + s)
+    }
     state_set = state_set.insert(s)
   }
   if !state_set.contains(initial) {
@@ -77,10 +95,11 @@ pub fn machine(initial: String, states: Array[String], transitions: Array[Transi
   Machine.try_from(initial, states, transitions)
 }
 
-
 fn state_index(states: Array[String], name: String) -> Int {
   for i in 0..<states.len() {
-    if states[i] == name { return i }
+    if states[i] == name {
+      return i
+    }
   }
   0
 }
@@ -106,7 +125,9 @@ impl Machine {
 
   pub fn can_trigger(self: Self, state: String, event: String) -> Bool {
     for t in self.transitions {
-      if t.from == state && t.event == event { return true }
+      if t.from == state && t.event == event {
+        return true
+      }
     }
     false
   }

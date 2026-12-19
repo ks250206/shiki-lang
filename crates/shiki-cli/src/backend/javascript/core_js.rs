@@ -1,0 +1,403 @@
+//! Verified Core to synchronous ESM (ADR 0271).
+use super::*;
+use shiki_interpreter::ir::{self, IrTy, Literal, Shape, Unsupported, ValueId, core::*};
+use std::collections::HashMap;
+
+pub(super) fn generate(
+    ast: &Program,
+    checked: &Checked<'_>,
+) -> Result<Fallible<Module>, Unsupported> {
+    // Async entry points need the Promise and host bindings of the JS lowerer.
+    let asynchronous = ast
+        .functions
+        .iter()
+        .chain(ast.impls.iter().flat_map(|i| &i.methods))
+        .find(|f| f.asynchronous)
+        .map(|f| f.name.span)
+        .or_else(|| {
+            ast.traits
+                .iter()
+                .flat_map(|t| &t.methods)
+                .find(|m| m.asynchronous)
+                .map(|m| m.name.span)
+        });
+    if let Some(span) = asynchronous {
+        return Err(Unsupported {
+            span,
+            feature: "async function",
+        });
+    }
+    let program = ir::lower_checked_to_core(checked)?;
+    check_portable_subset(&program)?;
+    let verified = ir::verify(&program).map_err(|v| Unsupported {
+        span: v[0].span,
+        feature: "unverified Core IR",
+    })?;
+    emit(&verified, ast, checked)
+}
+
+fn emit(
+    verified: &ir::Verified<'_>,
+    ast: &Program,
+    checked: &Checked<'_>,
+) -> Result<Fallible<Module>, Unsupported> {
+    let p = verified.program();
+    let mut m = Module::new();
+    // A single helper shared by all frames. Preserve the original stack
+    // even when a cleanup subsequently calls another function.
+    for line in include_str!("core_trace.mjs").lines() {
+        m.line(
+            Span {
+                start: Span::SYNTHETIC,
+                end: Span::SYNTHETIC,
+                file: 0,
+            },
+            line,
+        );
+    }
+    for (id, f) in p.functions.iter().enumerate() {
+        if f.declaration.is_some() {
+            continue;
+        }
+        let types = f
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                b.params
+                    .iter()
+                    .chain(b.instructions.iter().map(|i| &i.result))
+            })
+            .map(|d| (d.id, &d.ty))
+            .collect();
+        Emitter { p, f, types }.function(&mut m, id)?;
+    }
+    for f in &ast.functions {
+        let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
+        if f.ghost
+            || f.name.span.file != 0
+            || !(name == "main" || f.name.public && !name.contains('@'))
+        {
+            continue;
+        }
+        let unsupported = Unsupported {
+            span: f.name.span,
+            feature: "JavaScript export",
+        };
+        let id = p
+            .functions
+            .iter()
+            .position(|g| {
+                g.signature.item.name == f.name.text
+                    && g.signature.module == ir::ModuleId(0)
+                    && g.declaration.is_none()
+                    && g.instance.is_none()
+                    && g.lifted.is_none()
+            })
+            .ok_or_else(|| unsupported.clone())?;
+        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name) {
+            if d.code == "SHK-B001" {
+                return Err(unsupported);
+            }
+            return Ok(Err(d));
+        }
+    }
+    Ok(Ok(m))
+}
+struct Emitter<'a> {
+    p: &'a ir::Program<Function>,
+    f: &'a Function,
+    types: HashMap<ValueId, &'a IrTy>,
+}
+fn v(id: ValueId) -> String {
+    format!("r[{}]", id.0)
+}
+fn list(ids: &[ValueId]) -> String {
+    ids.iter().copied().map(v).collect::<Vec<_>>().join(",")
+}
+impl Emitter<'_> {
+    fn function(&self, m: &mut Module, id: usize) -> Result<(), Unsupported> {
+        let item = &self.f.signature.item;
+        let s = item.span;
+        let name = quote(&shiki_interpreter::display_name(&item.name));
+        m.line(s, format!("function $f{id}(parent,...args) {{"));
+        m.line(
+            s,
+            "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
+        );
+        self.copy(m, s, 0, "...args");
+        m.line(s, "for (;;) { try {");
+        m.line(
+            s,
+            format!(
+                "if (!ctx) {{ ctx=enter(parent,{}); ctx.name={name}; }}",
+                site(s)
+            ),
+        );
+        m.line(s, "switch (pc) {");
+        for (n, b) in self.f.blocks.iter().enumerate() {
+            let handler = b.unwind.map_or(-1, |h| h.0 as isize);
+            m.line(b.span, format!("case {n}: handler={handler};"));
+            for i in &b.instructions {
+                let span = i.result.span;
+                if matches!(i.op, Op::Call { .. }) {
+                    m.line(span, format!("ctx.call={};", site(span)));
+                    // Indirect calls check depth before entering the closure.
+                    if matches!(
+                        i.op,
+                        Op::Call {
+                            target: Callee::Closure(_),
+                            ..
+                        }
+                    ) {
+                        m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');");
+                    }
+                }
+                m.line(span, format!("{}={};", v(i.result.id), self.expr(i)?));
+            }
+            let t = b.terminator.as_ref().unwrap();
+            let s = t.span;
+            match &t.kind {
+                Exit::Return(x) => m.line(s, format!("return leave(parent,{});", v(*x))),
+                Exit::Jump(e) => self.edge(m, s, e, ""),
+                Exit::Branch {
+                    condition,
+                    then_,
+                    else_,
+                } => {
+                    m.line(s, format!("if ({}) {{", v(*condition)));
+                    self.edge(m, s, then_, "");
+                    m.line(s, "}");
+                    self.edge(m, s, else_, "");
+                }
+                Exit::Switch {
+                    value,
+                    cases,
+                    default,
+                } => {
+                    for case in cases {
+                        m.line(
+                            s,
+                            format!(
+                                "if ({}.tag==={}) {{",
+                                v(*value),
+                                self.tag(self.types[value], case.variant)
+                            ),
+                        );
+                        self.edge(m, s, &case.edge, &format!("...{}.fields,", v(*value)));
+                        m.line(s, "}");
+                    }
+                    if let Some(e) = default {
+                        self.edge(m, s, e, "")
+                    } else {
+                        m.line(s, "throw Error('unreachable switch');")
+                    }
+                }
+                Exit::Trap { code, message } => m.line(
+                    s,
+                    format!("fail({},{},{});", site(s), quote(code), quote(message)),
+                ),
+                Exit::Unreachable => m.line(s, "throw Error('unreachable');"),
+                Exit::Resume => m.line(s, "throw pending;"),
+                // Core JS takes unoptimized Core, which has no tail edge (ADR 0281).
+                Exit::TailJump(_) => {
+                    return Err(Unsupported {
+                        span: s,
+                        feature: "tail jump",
+                    });
+                }
+            }
+        }
+        m.line(s, "} } catch (e) {");
+        m.line(
+            s,
+            format!("if (!trapped) {{ pending=$trap(e,parent,{name}); trapped=true; }}"),
+        );
+        m.line(
+            s,
+            "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }",
+        );
+        m.line(s, "pc=handler;");
+        m.line(s, "} } }");
+        Ok(())
+    }
+    // Evaluate the entire RHS before assigning even the first parameter.
+    fn copy(&self, m: &mut Module, s: Span, n: usize, args: &str) {
+        let params = &self.f.blocks[n].params;
+        if !params.is_empty() {
+            let lhs = params.iter().map(|d| v(d.id)).collect::<Vec<_>>().join(",");
+            m.line(s, format!("[{lhs}]=[{args}];"));
+        }
+    }
+    fn edge(&self, m: &mut Module, s: Span, e: &Edge, prefix: &str) {
+        self.copy(m, s, e.target.0, &format!("{prefix}{}", list(&e.args)));
+        m.line(s, format!("pc={}; continue;", e.target.0));
+    }
+    fn adt(&self, t: &IrTy) -> &ir::Adt {
+        let IrTy::Adt(id, _) = t else {
+            unreachable!("verified ADT")
+        };
+        &self.p.adts[id.0]
+    }
+    fn tag(&self, t: &IrTy, id: ir::VariantId) -> String {
+        let Shape::Enum(tags) = &self.adt(t).shape else {
+            unreachable!("verified enum")
+        };
+        quote(&tags[id.0].0.name)
+    }
+    fn field(&self, t: &IrTy, id: ir::FieldId) -> String {
+        let Shape::Record(fields) = &self.adt(t).shape else {
+            unreachable!("verified record")
+        };
+        quote(&fields[id.0].item.name)
+    }
+    fn expr(&self, i: &Instruction) -> Result<String, Unsupported> {
+        let span = i.result.span;
+        let s = site(span);
+        let t = &i.result.ty;
+        let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
+        Ok(match &i.op {
+            Op::Handle(..)
+            | Op::Intrinsic(..)
+            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+                return Err(Unsupported {
+                    span,
+                    feature: "Core JS operation",
+                });
+            }
+            Op::Literal(Literal::Unit) => "undefined".into(),
+            Op::Literal(Literal::Int(n)) => format!("{n}n"),
+            Op::Literal(Literal::Bool(b)) => b.to_string(),
+            Op::CheckedAdd(a, b) => binary(*a, "+", *b),
+            Op::CheckedSub(a, b) => binary(*a, "-", *b),
+            Op::CheckedMul(a, b) => binary(*a, "*", *b),
+            Op::CheckedDiv(a, b) => binary(*a, "/", *b),
+            Op::CheckedRem(a, b) => binary(*a, "%", *b),
+            Op::CheckedNeg(a) => format!("negate({},-64,{s})", v(*a)),
+            Op::Compare(op, a, b) => binary(
+                *a,
+                match op {
+                    Compare::Eq => "==",
+                    Compare::Ne => "!=",
+                    Compare::Lt => "<",
+                    Compare::Le => "<=",
+                    Compare::Gt => ">",
+                    Compare::Ge => ">=",
+                },
+                *b,
+            ),
+            Op::Not(a) => format!("!{}", v(*a)),
+            Op::Call { target, args, .. } => {
+                let call = match target {
+                    Callee::Direct(f) => format!("$f{}(ctx", f.0),
+                    Callee::Closure(x) => format!("{}(ctx", v(*x)),
+                    Callee::Dyn { receiver, method } => {
+                        let slot = self.p.functions[method.0].declaration.unwrap().1;
+                        format!(
+                            "{}.methods[{slot}](ctx,{}.value",
+                            v(*receiver),
+                            v(*receiver)
+                        )
+                    }
+                };
+                format!("{call},{})", list(args))
+            }
+            Op::Perform(id, args) => {
+                let Some(k) = ir::CONSOLE
+                    .iter()
+                    .position(|n| *n == self.p.operations[id.0].item.name)
+                else {
+                    return Err(Unsupported {
+                        span,
+                        feature: "non-Console operation",
+                    });
+                };
+                format!("echo(ctx,{},{},{s},{})", list(args), k != 0, k == 2)
+            }
+            Op::Record(fields) => {
+                let name = quote(&self.adt(t).item.name);
+                let mut fields = fields.clone();
+                fields.sort_by_key(|(id, _)| *id);
+                if self.adt(t).item.name == shiki_syntax::TUPLE {
+                    let values = fields
+                        .iter()
+                        .map(|(_, x)| v(*x))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("variant({name},[{values}],{s})")
+                } else {
+                    let values = fields
+                        .iter()
+                        .map(|(id, x)| format!("[{}]:{}", self.field(t, *id), v(*x)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("record({name},{{{values}}},{s})")
+                }
+            }
+            Op::Field(x, id) => format!("{}.fields[{}]", v(*x), self.field(self.types[x], *id)),
+            Op::Variant(id, xs) => format!("variant({},[{}],{s})", self.tag(t, *id), list(xs)),
+            Op::IsVariant(x, id) => format!("{}.tag==={}", v(*x), self.tag(self.types[x], *id)),
+            Op::Array(xs) => format!("array([{}],{s})", list(xs)),
+            Op::Length(x) => match self.types[x] {
+                IrTy::String | IrTy::StrView => {
+                    format!("BigInt((scalars({}) ?? {}).length)", v(*x), v(*x))
+                }
+                _ => format!("BigInt({}.length)", v(*x)),
+            },
+            Op::Index(x, k) => {
+                let get = if matches!(self.types[x], IrTy::Slice(_)) {
+                    "viewAt"
+                } else {
+                    "at"
+                };
+                format!("{get}({},{},{s})", v(*x), v(*k))
+            }
+            Op::View { source, start, end } => {
+                let get = if matches!(t, IrTy::StrView) {
+                    "textView("
+                } else {
+                    "sliceMethod(ctx,"
+                };
+                format!(
+                    "{get}{},'view',[{},{}],{s})",
+                    v(*source),
+                    v(*start),
+                    v(*end)
+                )
+            }
+            Op::Text(text) => quote(text),
+            Op::ByteLength(x) => format!("BigInt(textSize({}))", v(*x)),
+            Op::Update {
+                source,
+                index,
+                value,
+            } => format!("replace({},{},{},{s})", v(*source), v(*index), v(*value)),
+            Op::Push(x, y) => format!("array([...{},{}],{s})", v(*x), v(*y)),
+            Op::Concat(x, y) => format!("{}+{}", v(*x), v(*y)),
+            Op::Own(x) if matches!(t, IrTy::String) => v(*x),
+            Op::Own(x) => format!("array([...{}],{s})", v(*x)),
+            Op::Environment(_, xs) => format!("[{}]", list(xs)),
+            Op::Capture(x, id) => format!("{}[{}]", v(*x), id.0),
+            // Bind a snapshot, not a register that the loop can overwrite.
+            // The environment is internal: count exactly one value layer.
+            Op::Closure(f, x) => match self.p.functions[f.0].item_target() {
+                Some(target) => format!("aggregate($f{},[],{s})", target.0),
+                None => format!(
+                    "((e)=>aggregate((c,...a)=>$f{}(c,e,...a),e,{s}))({})",
+                    f.0,
+                    v(*x)
+                ),
+            },
+            Op::MakeDyn { value, methods } => {
+                let table = methods
+                    .iter()
+                    .map(|f| format!("$f{}", f.0))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{{[dynValue]:true,value:{0},methods:[{table}],[depth]:{0}?.[depth]}}",
+                    v(*value)
+                )
+            }
+        })
+    }
+}

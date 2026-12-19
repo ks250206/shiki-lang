@@ -10,7 +10,9 @@ pub struct UnionFind {
 }
 
 pub fn union_find(size: Int) -> Result[UnionFind, String] {
-  if size < 0 || size > 1048576 { return Err("union_find size must be in 0..=1048576") }
+  if size < 0 || size > 1048576 {
+    return Err("union_find size must be in 0..=1048576")
+  }
   let mut parent: Array[Int] = []
   let mut rank: Array[Int] = []
   for i in 0..<size {
@@ -25,7 +27,9 @@ impl UnionFind {
   pub fn component_count(self: Self) -> Int { self.components }
 
   pub fn find(self: Self, x: Int) -> Result[Int, String] {
-    if x < 0 || x >= self.parent.len() { return Err("index out of bounds") }
+    if x < 0 || x >= self.parent.len() {
+      return Err("index out of bounds")
+    }
     // A parent chain longer than the set can only come from a malformed
     // UnionFind.try_from (a cycle or an out-of-range parent).
     let mut cur = x
@@ -48,7 +52,9 @@ impl UnionFind {
   pub fn union(self: Self, a: Int, b: Int) -> Result[Self, String] {
     let ra = self.find(a)?
     let rb = self.find(b)?
-    if ra == rb { return Ok(self) }
+    if ra == rb {
+      return Ok(self)
+    }
     // Read before the arrays change: a later read of `self` would keep
     // them shared, and every union would copy both arrays.
     let components = self.components - 1
@@ -75,7 +81,9 @@ pub struct BitSet {
 }
 
 pub fn bit_set(size: Int) -> Result[BitSet, String] {
-  if size < 0 || size > 1048576 { return Err("bit_set size must be in 0..=1048576") }
+  if size < 0 || size > 1048576 {
+    return Err("bit_set size must be in 0..=1048576")
+  }
   let word_count = (size + 59) / 60
   let mut words: Array[Int] = []
   for _ in 0..<word_count { words = words.push(0) }
@@ -86,14 +94,18 @@ impl BitSet {
   pub fn len(self: Self) -> Int { self.size }
 
   pub fn contains(self: Self, index: Int) -> Result[Bool, String] {
-    if index < 0 || index >= self.size { return Err("bit index out of bounds") }
+    if index < 0 || index >= self.size {
+      return Err("bit index out of bounds")
+    }
     let w = index / 60
     let b = index % 60
     Ok(((self.words[w] >> b) & 1) == 1)
   }
 
   pub fn insert(self: Self, index: Int) -> Result[Self, String] {
-    if index < 0 || index >= self.size { return Err("bit index out of bounds") }
+    if index < 0 || index >= self.size {
+      return Err("bit index out of bounds")
+    }
     let w = index / 60
     let b = index % 60
     // Read before the words change, so they are updated in place.
@@ -104,7 +116,9 @@ impl BitSet {
   }
 
   pub fn remove(self: Self, index: Int) -> Result[Self, String] {
-    if index < 0 || index >= self.size { return Err("bit index out of bounds") }
+    if index < 0 || index >= self.size {
+      return Err("bit index out of bounds")
+    }
     let w = index / 60
     let b = index % 60
     let size = self.size
@@ -131,7 +145,9 @@ impl BitSet {
   }
 
   pub fn union(self: Self, other: Self) -> Result[Self, String] {
-    if self.size != other.size { return Err("bit_set size mismatch") }
+    if self.size != other.size {
+      return Err("bit_set size mismatch")
+    }
     let a = self.words
     let b = other.words
     let n = a.len()
@@ -141,7 +157,9 @@ impl BitSet {
   }
 
   pub fn intersect(self: Self, other: Self) -> Result[Self, String] {
-    if self.size != other.size { return Err("bit_set size mismatch") }
+    if self.size != other.size {
+      return Err("bit_set size mismatch")
+    }
     let a = self.words
     let b = other.words
     let n = a.len()
@@ -169,7 +187,9 @@ pub struct LruCache[K: Hash, V] {
 }
 
 pub fn lru_cache[K: Hash, V](capacity: Int) -> Result[LruCache[K, V], String] {
-  if capacity < 1 { return Err("lru_cache capacity must be at least 1") }
+  if capacity < 1 {
+    return Err("lru_cache capacity must be at least 1")
+  }
   LruCache.try_from[K, V](capacity, Map.new(), Map.new(), 0)
 }
 
@@ -261,7 +281,9 @@ pub struct RingBuffer[T] {
 }
 
 pub fn ring_buffer[T](capacity: Int) -> Result[RingBuffer[T], String] {
-  if capacity < 1 || capacity > 1048576 { return Err("ring_buffer capacity must be in 1..=1048576") }
+  if capacity < 1 || capacity > 1048576 {
+    return Err("ring_buffer capacity must be in 1..=1048576")
+  }
   RingBuffer.try_from[T](capacity, Deque.new())
 }
 
@@ -315,7 +337,9 @@ impl PrefixSet {
     let mut hi = n
     while lo < hi {
       let mid = lo + (hi - lo) / 2
-      if self.words[mid] == word { return self }
+      if self.words[mid] == word {
+        return self
+      }
       if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
     }
     let before = self.words.slice(0, lo).unwrap_or([])
@@ -328,7 +352,9 @@ impl PrefixSet {
     let mut hi = self.words.len()
     while lo < hi {
       let mid = lo + (hi - lo) / 2
-      if self.words[mid] == word { return true }
+      if self.words[mid] == word {
+        return true
+      }
       if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
     }
     false

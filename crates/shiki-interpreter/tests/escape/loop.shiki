@@ -1,0 +1,11 @@
+fn work(factor: Int, bias: Int) -> Int {
+  let scale = fn(x: Int) -> Int { x * factor + bias }
+  let mut sum = 0
+  let mut i = 0
+  while i < 10000 {
+    sum = sum + scale(i)
+    i = i + 1
+  }
+  sum
+}
+fn main() { if work(2, 1) != 100000000 { let fail = 1 / 0 } }

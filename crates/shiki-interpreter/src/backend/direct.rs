@@ -523,7 +523,7 @@ fn argument(ty: &Ty) -> Option<String> {
     callable(ty).or_else(|| repr(ty))
 }
 
-fn location(s: Span) -> String {
+pub(super) fn location(s: Span) -> String {
     format!("\"{}:{}:{}\"", s.file, s.start, s.end)
 }
 
@@ -691,7 +691,12 @@ impl<'a> Direct<'a> {
         };
         writeln!(
             code,
-            ")->{result}{{enter(d,{}); {body} }}",
+            ")->{result}{{{}enter(d,{}); {body} }}",
+            if shiki_syntax::frameless(&f.name.text) {
+                "let d=d.saturating_sub(1);"
+            } else {
+                ""
+            },
             location(f.name.span),
         )
         .unwrap();

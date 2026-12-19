@@ -74,8 +74,12 @@ pub fn validate_topic_name(topic: String) -> Result[String, String] {
     return Err("MQTT topic name exceeds 65535 bytes")
   }
   for b in raw {
-    if b == 0 { return Err("MQTT topic name must not contain NUL") }
-    if b == 35 || b == 43 { return Err("MQTT topic name must not contain wildcards '+' or '#'") }
+    if b == 0 {
+      return Err("MQTT topic name must not contain NUL")
+    }
+    if b == 35 || b == 43 {
+      return Err("MQTT topic name must not contain wildcards '+' or '#'")
+    }
   }
   Ok(topic)
 }
@@ -90,7 +94,9 @@ pub fn validate_topic_filter(filter: String) -> Result[String, String] {
     return Err("MQTT topic filter exceeds 65535 bytes")
   }
   for b in raw {
-    if b == 0 { return Err("MQTT topic filter must not contain NUL") }
+    if b == 0 {
+      return Err("MQTT topic filter must not contain NUL")
+    }
   }
   let levels = filter.split("/")
   for i in 0..<levels.len() {
@@ -230,12 +236,24 @@ pub enum ConnAckCode {
 }
 
 pub fn decode_connack_code(raw: Int) -> ConnAckCode {
-  if raw == 0 { return Accepted }
-  if raw == 1 { return UnacceptableProtocol }
-  if raw == 2 { return IdentifierRejected }
-  if raw == 3 { return ServerUnavailable }
-  if raw == 4 { return BadCredentials }
-  if raw == 5 { return NotAuthorized }
+  if raw == 0 {
+    return Accepted
+  }
+  if raw == 1 {
+    return UnacceptableProtocol
+  }
+  if raw == 2 {
+    return IdentifierRejected
+  }
+  if raw == 3 {
+    return ServerUnavailable
+  }
+  if raw == 4 {
+    return BadCredentials
+  }
+  if raw == 5 {
+    return NotAuthorized
+  }
   UnknownCode(raw)
 }
 
@@ -333,8 +351,12 @@ pub fn encode_packet(pkt: Packet) -> Result[Array[Int], String] {
       }
       match opts.password {
         Some(pw) => {
-          if pw.len() > 65535 { return Err("MQTT password exceeds 65535 bytes") }
-          for b in pw { let _ = check_byte(b)? }
+          if pw.len() > 65535 {
+            return Err("MQTT password exceeds 65535 bytes")
+          }
+          for b in pw {
+            let _ = check_byte(b)?
+          }
           body = body.concat(bytes.u16_to_be(pw.len())?).concat(pw)
         }
         None => {}
@@ -347,7 +369,9 @@ pub fn encode_packet(pkt: Packet) -> Result[Array[Int], String] {
     }
     Publish(msg) => {
       let _ = validate_topic_name(msg.topic)?
-      for b in msg.payload { let _ = check_byte(b)? }
+      for b in msg.payload {
+        let _ = check_byte(b)?
+      }
       let q = qos_level(msg.qos)
       let dup_flag = if msg.dup && q > 0 { 8 } else { 0 }
       let ret_flag = if msg.retain { 1 } else { 0 }
@@ -436,14 +460,24 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
   }
   let body = bytes.slice(data, body_start, total)?
   if pkt_type == 1 {
-    if flags != 0 { return Err("invalid MQTT CONNECT fixed header flags") }
+    if flags != 0 {
+      return Err("invalid MQTT CONNECT fixed header flags")
+    }
     let (proto, pos1) = decode_utf8_string(body, 0)?
-    if proto != "MQTT" { return Err("unsupported MQTT protocol name: " + proto) }
-    if pos1 + 4 > body.len() { return Err("truncated MQTT CONNECT variable header") }
+    if proto != "MQTT" {
+      return Err("unsupported MQTT protocol name: " + proto)
+    }
+    if pos1 + 4 > body.len() {
+      return Err("truncated MQTT CONNECT variable header")
+    }
     let level = check_byte(body[pos1])?
-    if level != 4 { return Err("unsupported MQTT protocol level (expected 4 for 3.1.1)") }
+    if level != 4 {
+      return Err("unsupported MQTT protocol level (expected 4 for 3.1.1)")
+    }
     let cflags = check_byte(body[pos1 + 1])?
-    if (cflags & 1) != 0 { return Err("MQTT CONNECT reserved flag bit must be 0") }
+    if (cflags & 1) != 0 {
+      return Err("MQTT CONNECT reserved flag bit must be 0")
+    }
     let will_flag = (cflags & 4) != 0
     let will_qos = (cflags >> 3) & 3
     let will_retain = (cflags & 32) != 0
@@ -462,9 +496,13 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
     if (cflags & 4) != 0 {
       // Skip Will Topic & Will Message if present in decoded CONNECT.
       let (_, p2) = decode_utf8_string(body, pos)?
-      if p2 + 2 > body.len() { return Err("truncated MQTT will payload") }
+      if p2 + 2 > body.len() {
+        return Err("truncated MQTT will payload")
+      }
       let wl = bytes.u16_from_be(bytes.slice(body, p2, p2 + 2)?)?
-      if p2 + 2 + wl > body.len() { return Err("truncated MQTT will payload") }
+      if p2 + 2 + wl > body.len() {
+        return Err("truncated MQTT will payload")
+      }
       pos = p2 + 2 + wl
     }
     let username = if (cflags & 128) != 0 {
@@ -475,16 +513,22 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
       None
     }
     let password = if (cflags & 64) != 0 {
-      if pos + 2 > body.len() { return Err("truncated MQTT password") }
+      if pos + 2 > body.len() {
+        return Err("truncated MQTT password")
+      }
       let pl = bytes.u16_from_be(bytes.slice(body, pos, pos + 2)?)?
-      if pos + 2 + pl > body.len() { return Err("truncated MQTT password") }
+      if pos + 2 + pl > body.len() {
+        return Err("truncated MQTT password")
+      }
       let pw = bytes.slice(body, pos + 2, pos + 2 + pl)?
       pos = pos + 2 + pl
       Some(pw)
     } else {
       None
     }
-    if pos != body.len() { return Err("trailing bytes in MQTT CONNECT packet") }
+    if pos != body.len() {
+      return Err("trailing bytes in MQTT CONNECT packet")
+    }
     let opts = ConnectOptions {
       client_id: client_id,
       clean_session: (cflags & 2) != 0,
@@ -496,9 +540,13 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
     return Ok((Connect(opts), total))
   }
   if pkt_type == 2 {
-    if flags != 0 || body.len() != 2 { return Err("invalid MQTT CONNACK packet") }
+    if flags != 0 || body.len() != 2 {
+      return Err("invalid MQTT CONNACK packet")
+    }
     let ack_flags = check_byte(body[0])?
-    if (ack_flags & 254) != 0 { return Err("invalid MQTT CONNACK acknowledge flags") }
+    if (ack_flags & 254) != 0 {
+      return Err("invalid MQTT CONNACK acknowledge flags")
+    }
     let rc = check_byte(body[1])?
     let session_present = (ack_flags & 1) != 0
     if rc != 0 && session_present {
@@ -511,15 +559,23 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
     let dup = (flags & 8) != 0
     let qos_bits = (flags >> 1) & 3
     let retain = (flags & 1) != 0
-    if qos_bits == 3 { return Err("malformed MQTT PUBLISH QoS=3") }
-    if qos_bits == 2 { return Err("MQTT QoS 2 is not supported in this client") }
-    if qos_bits == 0 && dup { return Err("MQTT PUBLISH DUP flag must be 0 for QoS 0") }
+    if qos_bits == 3 {
+      return Err("malformed MQTT PUBLISH QoS=3")
+    }
+    if qos_bits == 2 {
+      return Err("MQTT QoS 2 is not supported in this client")
+    }
+    if qos_bits == 0 && dup {
+      return Err("MQTT PUBLISH DUP flag must be 0 for QoS 0")
+    }
     let qos = if qos_bits == 0 { AtMostOnce } else { AtLeastOnce }
     let (topic, p0) = decode_utf8_string(body, 0)?
     let mut pos = p0
     let _ = validate_topic_name(topic)?
     let packet_id = if qos_bits > 0 {
-      if pos + 2 > body.len() { return Err("truncated MQTT PUBLISH packet_id") }
+      if pos + 2 > body.len() {
+        return Err("truncated MQTT PUBLISH packet_id")
+      }
       let pid = bytes.u16_from_be(bytes.slice(body, pos, pos + 2)?)?
       let _ = check_packet_id(pid)?
       pos += 2
@@ -532,29 +588,41 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
     return Ok((Publish(msg), total))
   }
   if pkt_type == 4 {
-    if flags != 0 || body.len() != 2 { return Err("invalid MQTT PUBACK packet") }
+    if flags != 0 || body.len() != 2 {
+      return Err("invalid MQTT PUBACK packet")
+    }
     let pid = check_packet_id(bytes.u16_from_be(body)?)?
     return Ok((PubAck(pid), total))
   }
   if pkt_type == 8 {
-    if flags != 2 || body.len() < 5 { return Err("invalid MQTT SUBSCRIBE packet") }
+    if flags != 2 || body.len() < 5 {
+      return Err("invalid MQTT SUBSCRIBE packet")
+    }
     let pid = check_packet_id(bytes.u16_from_be(bytes.slice(body, 0, 2)?)?)?
     let mut pos = 2
     let mut filters: Array[TopicFilter] = []
     while pos < body.len() {
       let (f, next_pos) = decode_utf8_string(body, pos)?
       let _ = validate_topic_filter(f)?
-      if next_pos >= body.len() { return Err("truncated MQTT SUBSCRIBE QoS byte") }
+      if next_pos >= body.len() {
+        return Err("truncated MQTT SUBSCRIBE QoS byte")
+      }
       let q = check_byte(body[next_pos])?
-      if q != 0 && q != 1 { return Err("unsupported MQTT SUBSCRIBE QoS: " + q.to_string()) }
+      if q != 0 && q != 1 {
+        return Err("unsupported MQTT SUBSCRIBE QoS: " + q.to_string())
+      }
       filters = filters.push(TopicFilter { filter: f, qos: if q == 0 { AtMostOnce } else { AtLeastOnce } })
       pos = next_pos + 1
     }
-    if filters.is_empty() { return Err("MQTT SUBSCRIBE has no topic filters") }
+    if filters.is_empty() {
+      return Err("MQTT SUBSCRIBE has no topic filters")
+    }
     return Ok((Subscribe(pid, filters), total))
   }
   if pkt_type == 9 {
-    if flags != 0 || body.len() < 3 { return Err("invalid MQTT SUBACK packet") }
+    if flags != 0 || body.len() < 3 {
+      return Err("invalid MQTT SUBACK packet")
+    }
     let pid = check_packet_id(bytes.u16_from_be(bytes.slice(body, 0, 2)?)?)?
     let mut codes: Array[SubAckCode] = []
     for i in 2..<body.len() {
@@ -563,12 +631,16 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
       else if b == 1 { codes = codes.push(GrantedQoS1) }
       else if b == 2 { codes = codes.push(GrantedQoS2) }
       else if b == 128 { codes = codes.push(Failure) }
-      else { return Err("invalid MQTT SUBACK return code: " + b.to_string()) }
+      else {
+        return Err("invalid MQTT SUBACK return code: " + b.to_string())
+      }
     }
     return Ok((SubAck(pid, codes), total))
   }
   if pkt_type == 10 {
-    if flags != 2 || body.len() < 4 { return Err("invalid MQTT UNSUBSCRIBE packet") }
+    if flags != 2 || body.len() < 4 {
+      return Err("invalid MQTT UNSUBSCRIBE packet")
+    }
     let pid = check_packet_id(bytes.u16_from_be(bytes.slice(body, 0, 2)?)?)?
     let mut pos = 2
     let mut filters: Array[String] = []
@@ -578,24 +650,34 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
       filters = filters.push(f)
       pos = next_pos
     }
-    if filters.is_empty() { return Err("MQTT UNSUBSCRIBE has no topic filters") }
+    if filters.is_empty() {
+      return Err("MQTT UNSUBSCRIBE has no topic filters")
+    }
     return Ok((Unsubscribe(pid, filters), total))
   }
   if pkt_type == 11 {
-    if flags != 0 || body.len() != 2 { return Err("invalid MQTT UNSUBACK packet") }
+    if flags != 0 || body.len() != 2 {
+      return Err("invalid MQTT UNSUBACK packet")
+    }
     let pid = check_packet_id(bytes.u16_from_be(body)?)?
     return Ok((UnsubAck(pid), total))
   }
   if pkt_type == 12 {
-    if flags != 0 || !body.is_empty() { return Err("invalid MQTT PINGREQ packet") }
+    if flags != 0 || !body.is_empty() {
+      return Err("invalid MQTT PINGREQ packet")
+    }
     return Ok((PingReq, total))
   }
   if pkt_type == 13 {
-    if flags != 0 || !body.is_empty() { return Err("invalid MQTT PINGRESP packet") }
+    if flags != 0 || !body.is_empty() {
+      return Err("invalid MQTT PINGRESP packet")
+    }
     return Ok((PingResp, total))
   }
   if pkt_type == 14 {
-    if flags != 0 || !body.is_empty() { return Err("invalid MQTT DISCONNECT packet") }
+    if flags != 0 || !body.is_empty() {
+      return Err("invalid MQTT DISCONNECT packet")
+    }
     return Ok((Disconnect, total))
   }
   Err("unsupported MQTT packet type: " + pkt_type.to_string())
@@ -621,12 +703,16 @@ pub async fn tls_connect(name: String, address: String) -> Result[TcpStream, Str
 }
 
 async fn read_exact[R: Reader](r: R, n: Int) -> Result[Array[Int], String] effects { Async } {
-  if n == 0 { return Ok([]) }
+  if n == 0 {
+    return Ok([])
+  }
   let mut out: Array[Int] = []
   while out.len() < n {
-    match (await Io.read(r, n - out.len()))? {
+    match await Io.read(r, n - out.len())? {
       Some(chunk) => {
-        if chunk.is_empty() { return Err("unexpected EOF on MQTT stream") }
+        if chunk.is_empty() {
+          return Err("unexpected EOF on MQTT stream")
+        }
         out = out.concat(chunk)
       }
       None => return Err("unexpected EOF on MQTT stream"),
@@ -673,9 +759,11 @@ async fn write_packet_bounded[W: Writer](w: W, pkt: Packet, limit: Int) -> Resul
 // Reads one complete MQTT 3.1.1 packet from a Reader stream, returning Ok(None) on clean EOF.
 pub async fn read_packet[R: Reader](r: R, max_packet_bytes: Int) -> Result[Option[Packet], String] effects { Async } {
   let limit = check_packet_limit(max_packet_bytes)?
-  let first = match (await Io.read(r, 1))? {
+  let first = match await Io.read(r, 1)? {
     Some(b) => {
-      if b.is_empty() { return Ok(None) }
+      if b.is_empty() {
+        return Ok(None)
+      }
       b[0]
     }
     None => return Ok(None),
@@ -685,7 +773,7 @@ pub async fn read_packet[R: Reader](r: R, max_packet_bytes: Int) -> Result[Optio
   let mut rem_len = 0
   let mut done = false
   for step in 0..<4 {
-    let b_arr = (await read_exact(r, 1))?
+    let b_arr = await read_exact(r, 1)?
     let byte = b_arr[0]
     if step > 0 && byte == 0 {
       return Err("non-canonical overlong MQTT remaining length")
@@ -701,11 +789,13 @@ pub async fn read_packet[R: Reader](r: R, max_packet_bytes: Int) -> Result[Optio
     }
     multiplier *= 128
   }
-  if !done { return Err("malformed MQTT remaining length") }
+  if !done {
+    return Err("malformed MQTT remaining length")
+  }
   if raw.len() + rem_len > limit {
     return Err("MQTT packet exceeds max_packet_bytes")
   }
-  let body = (await read_exact(r, rem_len))?
+  let body = await read_exact(r, rem_len)?
   let (pkt, _) = decode_packet(raw.concat(body), limit)?
   Ok(Some(pkt))
 }
@@ -713,7 +803,7 @@ pub async fn read_packet[R: Reader](r: R, max_packet_bytes: Int) -> Result[Optio
 pub async fn connect[R: Reader, W: Writer](r: R, w: W, opts: ConnectOptions) -> Result[ConnAckCode, String] effects { Async } {
   let limit = check_packet_limit(opts.max_packet_bytes)?
   (await write_packet_bounded(w, Connect(opts), limit))?
-  match (await read_packet(r, limit))? {
+  match await read_packet(r, limit)? {
     Some(ConnAck(_, code)) => Ok(code),
     Some(_) => Err("expected MQTT CONNACK after CONNECT"),
     None => Err("broker closed connection before CONNACK"),
@@ -752,9 +842,11 @@ pub async fn publish[R: Reader, W: Writer](
     AtMostOnce => Ok(buffered),
     AtLeastOnce => {
       for _ in 0..<(msg_cap + 16) {
-        match (await read_packet(r, limit))? {
+        match await read_packet(r, limit)? {
           Some(PubAck(ack_id)) => {
-            if ack_id == packet_id { return Ok(buffered) }
+            if ack_id == packet_id {
+              return Ok(buffered)
+            }
             return Err("MQTT PUBACK packet_id mismatch")
           }
           Some(Publish(incoming)) => {
@@ -763,7 +855,7 @@ pub async fn publish[R: Reader, W: Writer](
               return Err("interleaved MQTT PUBLISH buffer limit exceeded")
             }
             match incoming.packet_id {
-              Some(in_pid) => { (await write_packet(w, PubAck(in_pid)))? }
+              Some(in_pid) => { await write_packet(w, PubAck(in_pid))? }
               None => {}
             }
             buffered_bytes += sz
@@ -808,10 +900,14 @@ pub async fn subscribe[R: Reader, W: Writer](
   let mut buffered: Array[Message] = []
   let mut buffered_bytes = 0
   for _ in 0..<(msg_cap + 16) {
-    match (await read_packet(r, limit))? {
+    match await read_packet(r, limit)? {
       Some(SubAck(ack_id, codes)) => {
-        if ack_id != pid { return Err("MQTT SUBACK packet_id mismatch") }
-        if codes.len() != filters.len() { return Err("MQTT SUBACK code count mismatch") }
+        if ack_id != pid {
+          return Err("MQTT SUBACK packet_id mismatch")
+        }
+        if codes.len() != filters.len() {
+          return Err("MQTT SUBACK code count mismatch")
+        }
         return Ok((codes, buffered))
       }
       Some(Publish(incoming)) => {
@@ -820,7 +916,7 @@ pub async fn subscribe[R: Reader, W: Writer](
           return Err("interleaved MQTT PUBLISH buffer limit exceeded")
         }
         match incoming.packet_id {
-          Some(in_pid) => { (await write_packet(w, PubAck(in_pid)))? }
+          Some(in_pid) => { await write_packet(w, PubAck(in_pid))? }
           None => {}
         }
         buffered_bytes += sz
@@ -849,9 +945,11 @@ pub async fn unsubscribe[R: Reader, W: Writer](
   let mut buffered: Array[Message] = []
   let mut buffered_bytes = 0
   for _ in 0..<(msg_cap + 16) {
-    match (await read_packet(r, limit))? {
+    match await read_packet(r, limit)? {
       Some(UnsubAck(ack_id)) => {
-        if ack_id != pid { return Err("MQTT UNSUBACK packet_id mismatch") }
+        if ack_id != pid {
+          return Err("MQTT UNSUBACK packet_id mismatch")
+        }
         return Ok(buffered)
       }
       Some(Publish(incoming)) => {
@@ -860,7 +958,7 @@ pub async fn unsubscribe[R: Reader, W: Writer](
           return Err("interleaved MQTT PUBLISH buffer limit exceeded")
         }
         match incoming.packet_id {
-          Some(in_pid) => { (await write_packet(w, PubAck(in_pid)))? }
+          Some(in_pid) => { await write_packet(w, PubAck(in_pid))? }
           None => {}
         }
         buffered_bytes += sz
@@ -882,7 +980,7 @@ pub async fn ping[R: Reader, W: Writer](r: R, w: W, max_packet_bytes: Int) -> Re
   let mut buffered: Array[Message] = []
   let mut buffered_bytes = 0
   for _ in 0..<(msg_cap + 16) {
-    match (await read_packet(r, limit))? {
+    match await read_packet(r, limit)? {
       Some(PingResp) => return Ok(buffered),
       Some(Publish(incoming)) => {
         let sz = message_buffered_bytes(incoming)
@@ -890,7 +988,7 @@ pub async fn ping[R: Reader, W: Writer](r: R, w: W, max_packet_bytes: Int) -> Re
           return Err("interleaved MQTT PUBLISH buffer limit exceeded")
         }
         match incoming.packet_id {
-          Some(in_pid) => { (await write_packet(w, PubAck(in_pid)))? }
+          Some(in_pid) => { await write_packet(w, PubAck(in_pid))? }
           None => {}
         }
         buffered_bytes += sz
@@ -911,16 +1009,16 @@ pub async fn disconnect[W: Writer](w: W) -> Result[Unit, String] effects { Async
 pub async fn next_message[R: Reader, W: Writer](r: R, w: W, max_packet_bytes: Int) -> Result[Option[Message], String] effects { Async } {
   let limit = check_packet_limit(max_packet_bytes)?
   for _ in 0..<1024 {
-    match (await read_packet(r, limit))? {
+    match await read_packet(r, limit)? {
       Some(Publish(msg)) => {
         match msg.packet_id {
-          Some(pid) => { (await write_packet(w, PubAck(pid)))? }
+          Some(pid) => { await write_packet(w, PubAck(pid))? }
           None => {}
         }
         return Ok(Some(msg))
       }
       Some(PingResp) => {}
-      Some(PingReq) => { (await write_packet(w, PingResp))? }
+      Some(PingReq) => { await write_packet(w, PingResp)? }
       Some(_) => return Err("unexpected non-PUBLISH MQTT packet"),
       None => return Ok(None),
     }
@@ -936,12 +1034,14 @@ pub async fn pump_to_channel[R: Reader, W: Writer](
   max_messages: Int,
   max_packet_bytes: Int,
 ) -> Result[Int, String] effects { Async } {
-  if max_messages < 0 { return Err("negative max_messages") }
+  if max_messages < 0 {
+    return Err("negative max_messages")
+  }
   let mut count = 0
   while count < max_messages {
-    match (await next_message(r, w, max_packet_bytes))? {
+    match await next_message(r, w, max_packet_bytes)? {
       Some(msg) => {
-        (await sync.send(ch, msg))?
+        await sync.send(ch, msg)?
         count += 1
       }
       None => break,

@@ -124,3 +124,7 @@ fn main() effects { Console } {
 ```
 
 Methods that return an `Option` or an array (`get`, `find`, `split`, ...) still count as allocations. The interpreter, Native AOT, WASI and JavaScript targets print the same results; on Native and WASI, view methods and indexes on local variables run on borrowed values without reference-count traffic. See [ADR 0252](https://github.com/ks250206/shiki-lang/blob/main/specification/0252-local-borrows-and-zero-copy-views.md) for the full rules.
+
+## Views on the Core Pipeline
+
+`shiki run --pipeline core` lowers arrays, strings and views of programs without output to Core IR, verifies them and then runs them. An escaping `local` view is stopped by the type checker (`SHK-T016`) first, so every pipeline reports the same diagnostic. The Core verifier also rejects IR that returns a value borrowed from a `local` parameter, or passes one to a parameter that is not `local`. Out of range, `view(lo, hi)` stops with `SHK-R007` "view lo..<hi out of bounds for length n" at the whole call. Positions count chars, so `"🍎式ABC".view(1, 3)` is `"式A"` (4 bytes). An element assignment `a[i] = v` defines an updated copy, so an alias or a view taken earlier keeps the old elements. Storage is copied only when it is shared. See [ADR 0268](https://github.com/ks250206/shiki-lang/blob/main/specification/0268-core-arrays-strings-and-views.md).

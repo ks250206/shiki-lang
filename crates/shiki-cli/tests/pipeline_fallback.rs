@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 use tempfile::tempdir;
 
-const PROGRAM: &str = "fn add_one(x: Int) -> Int {\n  x + 1\n}\nfn main() effects { Console } {\n  println(if add_one(1) == 2 { \"式\" } else { \"no\" })\n}\n";
+const PROGRAM: &str = "fn add_one(x: Int) -> Int {\n  x + 1\n}\nfn main() effects { Console } {\n  println(if add_one(1) == 2 && 0.5 < 1.0 { \"式\" } else { \"no\" })\n}\n";
 
 struct Run {
     status: i32,
@@ -33,6 +33,7 @@ fn shiki(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
         }))
         .env("SHIKI_PIPELINE_TRACE", &trace)
         .env_remove("SHIKI_PIPELINE")
+        .env_remove("SHIKI_OPT_DISABLE")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK");
     for (key, value) in env {
         command.env(key, value);
@@ -70,8 +71,8 @@ fn auto_and_legacy_record_the_legacy_routes_without_touching_output() {
         (auto.status, auto.stdout.as_str(), auto.stderr.as_str()),
         (0, "式\n", "")
     );
-    // The interpreter's Core path is wired (ADR 0263), but println is outside
-    // its subset: auto falls back before the program has printed anything.
+    // The interpreter's Core path is wired (ADR 0263), but the F64 comparison is
+    // outside its subset: auto falls back before the program has printed anything.
     assert_eq!(
         route(&auto),
         ("auto", "legacy_fallback", Some("core_unsupported"))
@@ -113,12 +114,10 @@ fn core_refuses_every_target_before_any_side_effect() {
         let d: Value = serde_json::from_str(&run.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001", "{target}: {d}");
         assert!(d["message"].as_str().unwrap().contains("--pipeline core"));
-        let reason = if target == "interpreter" {
-            "core_unsupported"
-        } else {
-            "core_pipeline_not_wired"
-        };
-        assert_eq!(route(&run), ("core", "unsupported", Some(reason)));
+        assert_eq!(
+            route(&run),
+            ("core", "unsupported", Some("core_unsupported"))
+        );
         assert_eq!(run.trace[0]["target"], target);
     }
     // The build command is gated the same way, and writes nothing.
@@ -139,7 +138,10 @@ fn core_refuses_every_target_before_any_side_effect() {
     );
     assert_eq!(build.status, 1);
     assert!(!out.exists());
-    assert_eq!(route(&build).1, "unsupported");
+    assert_eq!(
+        route(&build),
+        ("core", "unsupported", Some("core_unsupported"))
+    );
 }
 
 /// The completion criterion's hook: a `core` run deliberately pushed onto the
@@ -296,8 +298,15 @@ fn core_ir_dump_is_deterministic_and_refuses_what_core_cannot_lower() {
     assert_eq!(dump, stdout.stdout);
     assert!(dump.starts_with("shiki-core v1 sources 1\n"), "{dump}");
     assert!(dump.contains("checked_add v1, v2 [trap]"), "{dump}");
+    // `F64` lowers since ADR 0288; or-patterns still do not.
+    let refused = tempdir().unwrap();
+    fs::write(
+        refused.path().join("main.shiki"),
+        "fn main() effects { Console } {\n  println(match 1 { 1 | 2 => 0, _ => 1 })\n}\n",
+    )
+    .unwrap();
     let unsupported = shiki(
-        tempdir().unwrap().path(),
+        refused.path(),
         &["build", "@", "--target", "core-ir", "--format=json"],
         &[],
     );
@@ -375,5 +384,97 @@ fn core_ir_target_refuses_bindings_without_writing_output() {
             "{d}"
         );
         assert!(build.trace.is_empty(), "{:?}", build.trace);
+    }
+}
+
+/// Monomorphized generics and trait objects (ADR 0265): the overflow inside
+/// `Int.score`, reached through `dyn Score`, is the same on every pipeline,
+/// and the dump keeps the dynamic call and the instance provenance.
+const DYN: &str = "trait Score {\n  fn score(self: Self) -> Int\n  fn twice(self: Self) -> Int { self.score() + self.score() }\n}\nimpl Score for Int {\n  fn score(self: Self) -> Int { self + 1 }\n}\nimpl Score for Bool {\n  fn score(self: Self) -> Int { if self { 10 } else { 20 } }\n}\nfn id[T](x: T) -> T { x }\nfn first(s: dyn Score) -> Int { s.score() }\nfn main() {\n  let b: dyn Score = id(true)\n  let ok = first(b) + id(1)\n  let s: dyn Score = Int.MAX\n  let r = first(s)\n}\n";
+
+#[test]
+fn trait_object_overflow_traps_identically_on_core() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), DYN).unwrap();
+    let start = DYN.find("self + 1").unwrap();
+    let mut seen = vec![];
+    for (pipeline, expected) in [("core", "core"), ("auto", "core"), ("legacy", "legacy")] {
+        for format in ["--format=json", ""] {
+            let mut args = vec!["run", "@", "--pipeline", pipeline];
+            if !format.is_empty() {
+                args.push(format);
+            }
+            let run = shiki(dir.path(), &args, &[]);
+            assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{pipeline}");
+            assert_eq!(route(&run).1, expected, "{pipeline}");
+            if format == "--format=json" {
+                let d: Value = serde_json::from_str(&run.stderr).unwrap();
+                assert_eq!(d["code"], "SHK-R001");
+                assert_eq!(d["span"]["startByte"], start);
+            }
+            seen.push((format, run.stderr));
+        }
+    }
+    for format in ["--format=json", ""] {
+        let runs: Vec<_> = seen.iter().filter(|(f, _)| *f == format).collect();
+        assert!(runs.windows(2).all(|w| w[0].1 == w[1].1), "{runs:?}");
+    }
+    let dump = shiki(dir.path(), &["build", "@", "--target", "core-ir"], &[]);
+    assert_eq!(dump.status, 0, "{}", dump.stderr);
+    for needle in [
+        "call dyn v0.f",
+        "make_dyn v",
+        "  instance h0 [dyn tr0]\n",
+        "  instance h0 [Int]\n",
+    ] {
+        assert!(dump.stdout.contains(needle), "{needle}: {}", dump.stdout);
+    }
+}
+
+#[test]
+fn shiki_opt_disable_controls_core_run_and_core_ir_dump() {
+    let dir = tempdir().unwrap();
+    let src = "fn main() effects { Console } {\n  let dead = [1, 2].push(3)\n  let ans = if false { Int.MAX + 1 } else { 20 + 22 }\n  println(ans)\n}\n";
+    fs::write(dir.path().join("main.shiki"), src).unwrap();
+
+    let opt_dump = shiki(dir.path(), &["build", "@", "--target", "core-ir"], &[]);
+    assert_eq!(opt_dump.status, 0, "{}", opt_dump.stderr);
+    assert!(
+        opt_dump.stdout.contains("const 42 [total]"),
+        "{}",
+        opt_dump.stdout
+    );
+    assert!(!opt_dump.stdout.contains("push "), "{}", opt_dump.stdout);
+
+    let unopt_dump = shiki(
+        dir.path(),
+        &["build", "@", "--target", "core-ir"],
+        &[("SHIKI_OPT_DISABLE", "all")],
+    );
+    assert_eq!(unopt_dump.status, 0, "{}", unopt_dump.stderr);
+    assert!(unopt_dump.stdout.contains("push "), "{}", unopt_dump.stdout);
+    assert!(opt_dump.stdout.len() < unopt_dump.stdout.len());
+
+    for env in [&[][..], &[("SHIKI_OPT_DISABLE", "all")][..]] {
+        let run = shiki(dir.path(), &["run", "@", "--pipeline", "core"], env);
+        assert_eq!(
+            (run.status, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "42\n", "")
+        );
+        assert_eq!(route(&run), ("core", "core", None));
+    }
+
+    for args in [
+        &["run", "@", "--pipeline", "core", "--format=json"][..],
+        &["build", "@", "--target", "core-ir", "--format=json"][..],
+    ] {
+        let bad = shiki(dir.path(), args, &[("SHIKI_OPT_DISABLE", "unknown-pass")]);
+        assert_eq!(bad.status, 1, "{args:?}: {}", bad.stderr);
+        let d: Value = serde_json::from_str(&bad.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{d}");
+        assert!(
+            d["message"].as_str().unwrap().contains("unknown-pass"),
+            "{d}"
+        );
     }
 }

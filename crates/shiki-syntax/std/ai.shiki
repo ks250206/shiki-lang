@@ -207,13 +207,13 @@ pub fn quantize(m: Model) -> Result[QuantizedModel, String] {
   let (e, es) = Ai.quantize_i8(m.embeddings)?
   let (p, ps) = Ai.quantize_i8(m.projection)?
   Ok(QuantizedModel {
-      tokens: m.tokens,
-      embeddings: e,
-      projection: p,
-      width: m.width,
-      embedding_scale: es,
-      projection_scale: ps,
-    })
+    tokens: m.tokens,
+    embeddings: e,
+    projection: p,
+    width: m.width,
+    embedding_scale: es,
+    projection_scale: ps,
+  })
 }
 
 pub fn packed_bytes(m: QuantizedModel) -> Int {
@@ -318,7 +318,9 @@ fn draw(scores: Array[F64], temperature: F64, top_k: Int, u: F64) -> Result[Int,
   if scores.len() > 1024 || top_k < 1 || top_k > scores.len() || !temperature.is_finite() || temperature <= 0.0 || !finite(scores) {
     return Err("invalid top-k sampling input")
   }
-  if top_k == 1 { return Ok(argmax(scores)) }
+  if top_k == 1 {
+    return Ok(argmax(scores))
+  }
   // Stable ties retain the smaller token ID, including -0.0 versus +0.0.
   let order = (0..<scores.len()).top_k_by_key(top_k, fn(i: Int) { scores[i] + 0.0 })
   let peak = scores[order[0]]

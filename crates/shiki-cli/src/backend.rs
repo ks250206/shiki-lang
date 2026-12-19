@@ -1,6 +1,8 @@
 pub mod javascript;
 mod native_cache;
+pub mod object;
 mod runtime_library;
+pub mod wasmgc;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -62,13 +64,32 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
     ]
     .into_iter()
     .find(|x| *x == code)?;
-    let mut fields = position.split(':');
+    // Core appends bounded frames to the raw position field. Names may
+    // contain module separators, so split only the three numeric fields.
+    let mut parts = position.split('|');
+    let mut fields = parts.next()?.split(':');
     let span = Span {
         file: fields.next()?.parse().ok()?,
         start: fields.next()?.parse().ok()?,
         end: fields.next()?.parse().ok()?,
     };
-    Some(Diagnostic::new(code, span, msg))
+    let mut d = Diagnostic::new(code, span, msg);
+    if let Some(omitted) = parts.next() {
+        let omitted = omitted.parse().ok()?;
+        for frame in parts {
+            let mut fields = frame.splitn(4, ':');
+            let span = Span {
+                file: fields.next()?.parse().ok()?,
+                start: fields.next()?.parse().ok()?,
+                end: fields.next()?.parse().ok()?,
+            };
+            d.push_frame(fields.next()?, span);
+        }
+        if let Some(bt) = &mut d.backtrace {
+            bt.omitted = omitted;
+        }
+    }
+    Some(d)
 }
 
 const HOST: &str = env!("SHIKI_TARGET");
@@ -559,21 +580,32 @@ pub fn compile(
             ));
         }
     };
-    // The legacy Rust/WASI lowerer and native code generator (ADR 0262),
-    // entered only once the target is one it builds.
-    crate::pipeline::enter_legacy(if run { "run" } else { "build" }, target);
-    // MIR shows the code a native build compiles: the direct path when the
-    // program fits it, with the same optimization level. A WASM module uses
-    // the same direct path (ADR 0155).
+    let command = if run { "run" } else { "build" };
     let table = source_table(sources);
-    let lowered = checked.lower_linked(&table, target == "wasm")?;
+    let core = if target == "mir" {
+        None
+    } else {
+        crate::pipeline::prepare(command, target, || {
+            checked.lower_core_rust(&table, target == "wasm")
+        })?
+    };
+    let mut features = if core.is_some() {
+        Vec::new()
+    } else {
+        checked.runtime_features()
+    };
+    let lowered = if let Some(core) = core {
+        core
+    } else {
+        crate::pipeline::enter_legacy(command, target);
+        checked.lower_linked(&table, target == "wasm")?
+    };
     let (code, optimize) = (lowered.code, lowered.optimize);
     let optimization = if optimize {
         "-Copt-level=2"
     } else {
         "-Copt-level=0"
     };
-    let mut features = checked.runtime_features();
     if target == "wasm" {
         // WASI modules have no file host (ADR 0183).
         features.retain(|&f| f != "files");

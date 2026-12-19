@@ -44,17 +44,22 @@ fn kind(k: &ViolationKind) -> String {
     match k {
         EntrySignatureMismatch => "EntrySignatureMismatch".into(),
         EdgeToEntry => "EdgeToEntry".into(),
+        InvalidTailLoop => "InvalidTailLoop".into(),
         MissingTerminator => "MissingTerminator".into(),
         UndefinedValue => "UndefinedValue".into(),
         MissingEntry => "MissingEntry".into(),
+        InvalidDeclaration => "InvalidDeclaration".into(),
+        DeclarationTarget(f) => format!("DeclarationTarget(f{})", f.0),
         DuplicateDefinition => "DuplicateDefinition".into(),
         ValueOutOfRange => "ValueOutOfRange".into(),
         DominanceViolation => "DominanceViolation".into(),
         UnknownBlock(b) => format!("UnknownBlock(b{})", b.0),
         UnknownModule(m) => format!("UnknownModule(m{})", m.0),
+        InvalidEnvironment(f) => format!("InvalidEnvironment(f{})", f.0),
         UnknownFunction(f) => format!("UnknownFunction(f{})", f.0),
         UnknownAdt(a) => format!("UnknownAdt(a{})", a.0),
         UnknownTrait(t) => format!("UnknownTrait(tr{})", t.0),
+        HostOperationHandled(e) => format!("HostOperationHandled(e{})", e.0),
         UnknownEffect(e) => format!("UnknownEffect(e{})", e.0),
         UnknownVariant(v) => format!("UnknownVariant(#{})", v.0),
         UnknownField(f) => format!("UnknownField(.{})", f.0),
@@ -74,6 +79,11 @@ fn kind(k: &ViolationKind) -> String {
         DuplicateCase(v) => format!("DuplicateCase(#{})", v.0),
         NonExhaustiveSwitch(v) => format!("NonExhaustiveSwitch(#{})", v.0),
         UndeclaredEffect(e) => format!("UndeclaredEffect(e{})", e.0),
+        LocalEscape => "LocalEscape".into(),
+        HandlerParams => "HandlerParams".into(),
+        ResumeOutsideHandler => "ResumeOutsideHandler".into(),
+        ReturnInHandler => "ReturnInHandler".into(),
+        UnwindCycle => "UnwindCycle".into(),
         other => panic!("no report spelling for {other:?}"),
     }
 }
@@ -181,6 +191,7 @@ fn shiki_with_stdin(args: &[&str], dir: &Path, stdin: Option<&str>) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
         .args(args)
         .current_dir(dir)
+        .env_remove("SHIKI_OPT_DISABLE")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -243,6 +254,7 @@ fn corpus_covers_every_rejection() {
     for kind in [
         "EntrySignatureMismatch",
         "EdgeToEntry",
+        "InvalidTailLoop",
         "MissingTerminator",
         "UndefinedValue",
         "MissingEntry",
@@ -251,9 +263,11 @@ fn corpus_covers_every_rejection() {
         "DominanceViolation",
         "UnknownBlock(",
         "UnknownModule(",
+        "InvalidEnvironment(",
         "UnknownFunction(",
         "UnknownAdt(",
         "UnknownTrait(",
+        "HostOperationHandled(",
         "UnknownEffect(",
         "UnknownVariant(",
         "UnknownField(",
@@ -269,6 +283,7 @@ fn corpus_covers_every_rejection() {
         "DuplicateCase(",
         "NonExhaustiveSwitch(",
         "UndeclaredEffect(",
+        "LocalEscape",
     ] {
         assert!(
             reports
@@ -401,4 +416,37 @@ fn repository_driver_and_unit_tests() {
         Some("shiki-core v1 sources 1\nfn f0 m0 \"f\" @0:0..1 -> Int\n"),
     );
     assert!(actual.starts_with("! line 2: "), "{actual}");
+}
+
+/// End-to-end round-trip: `shiki build --target core-ir` on a tail-recursive
+/// countdown (`sum(400, 0)`) emits `tail_jump`, which `compiler/main.shiki
+/// --stdin -- core` parses, reprints identically, and verifies `ok`.
+#[test]
+fn core_ir_build_tail_jump_round_trips_through_selfhost() {
+    let root = root();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sum.shiki");
+    std::fs::write(
+        &src,
+        "fn sum(n: Int, acc: Int) -> Int {\n  \
+         if n <= 0 { acc } else { sum(n - 1, acc + n) }\n\
+         }\n\
+         fn main() effects { Console } {\n  \
+         println(sum(400, 0))\n\
+         }\n",
+    )
+    .unwrap();
+    let dump = shiki_with_stdin(
+        &["build", src.to_str().unwrap(), "--target", "core-ir"],
+        dir.path(),
+        None,
+    );
+    assert!(dump.contains("\n    tail_jump b1("), "{dump}");
+    assert!(!dump.contains("tail-jump"), "{dump}");
+    let actual = shiki_with_stdin(
+        &["run", "compiler/main.shiki", "--stdin", "--", "core"],
+        &root,
+        Some(&dump),
+    );
+    assert_eq!(actual, describe(&dump, &["ok".into()]));
 }

@@ -1,0 +1,530 @@
+//! Shared Core → CLIF translation (ADRs 0273 and 0277).
+use crate::{
+    ir::{
+        self, IrTy, Unsupported,
+        core::{Callee, Exit, Op},
+    },
+    native_abi::{self as abi, PointerWidth, Repr, Scalar},
+};
+pub use abi::{
+    NATIVE_OPT_DISABLE_ENV, NATIVE_OPT_ENABLE_ENV, NativeOptConfig, NativeOptPass,
+    UnknownNativeOptPass,
+};
+use cranelift_codegen::ir::{AbiParam, Type, types::*};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{FuncId, Linkage, Module, ModuleError};
+use shiki_syntax::Span;
+use std::collections::BTreeMap;
+
+// Native opts into environment elimination independently of the VM's
+// folding and DCE policy. compile_verified/generate still accept exact IR.
+fn optimize_native(
+    core: &mut ir::Program<ir::core::Function>,
+) -> Result<ir::Verified<'_>, Unsupported> {
+    ir::core::check_portable_subset(core)?;
+    let config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
+        span: Span::default(),
+        feature: "invalid SHIKI_OPT_DISABLE",
+    })?;
+    ir::opt::verify_native(core, &config).map_err(|e| Unsupported {
+        span: e[0].span,
+        feature: "unverified Core IR",
+    })
+}
+
+mod emit;
+pub mod jit;
+
+/// Host ISA for position-independent object files. JITBuilder selects its own flags.
+pub fn object_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut flags = settings::builder();
+    flags.set("is_pic", "true").map_err(|e| e.to_string())?;
+    cranelift_native::builder()?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Unsupported(Unsupported),
+    Plan(&'static str),
+    Verification(String),
+    Module(Box<ModuleError>),
+}
+impl From<ModuleError> for Error {
+    fn from(e: ModuleError) -> Self {
+        Self::Module(Box::new(e))
+    }
+}
+
+#[derive(Debug)]
+pub struct Frame {
+    pub function: ir::FnId,
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Default)]
+pub struct Generated {
+    /// Core FnId order. Local symbols shiki_fn_<index>.
+    pub functions: Vec<FuncId>,
+    /// Function entries first, followed by caller locations.
+    pub frames: Vec<Frame>,
+    pub clif: String,
+    /// Sum of emitted function bodies, excluding alignment and runtime code.
+    pub code_bytes: usize,
+    /// Number of loops lowered via Cranelift `I64X2` SIMD vectorization.
+    pub simd_loops: usize,
+    pub(crate) slots: bool,
+}
+
+fn reject(span: Span, feature: &'static str) -> Error {
+    Error::Unsupported(Unsupported { span, feature })
+}
+
+fn narrow(span: Span) -> bool {
+    [span.file, span.start, span.end]
+        .iter()
+        .all(|&n| u32::try_from(n).is_ok())
+}
+
+fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi::Plan, Error> {
+    let mut count = program.program().functions.len();
+    for f in &program.program().functions {
+        let s = &f.signature;
+        if s.effects.tail.is_some()
+            || s.effects.operations.iter().any(|op| {
+                !ir::CONSOLE.contains(&program.program().operations[op.0].item.name.as_str())
+            })
+        {
+            return Err(reject(s.item.span, "native effect"));
+        }
+        for b in &f.blocks {
+            for d in b
+                .params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+            {
+                if !narrow(d.span) {
+                    return Err(reject(d.span, "native span width"));
+                }
+            }
+            for i in &b.instructions {
+                match &i.op {
+                    Op::Call { .. } => count += 1,
+                    Op::Perform(_, args) if args.len() != 1 || i.result.ty != IrTy::Unit => {
+                        return Err(reject(i.result.span, "native perform"));
+                    }
+                    _ => {}
+                }
+            }
+            let t = b.terminator.as_ref().unwrap();
+            // Native code keeps one physical frame per logical call, so it
+            // never selects `tail-rec` (ADR 0281); refuse hand-built tail edges.
+            if matches!(t.kind, Exit::TailJump(_)) {
+                return Err(reject(t.span, "native tail jump"));
+            }
+            if matches!(&t.kind, Exit::Trap{code,..} if code!=EXPLICIT_TRAP && code!="SHK-R004") {
+                return Err(reject(t.span, "native exit"));
+            }
+            if matches!(t.kind, Exit::Trap { .. }) && !narrow(t.span) {
+                return Err(reject(t.span, "native span width"));
+            }
+        }
+    }
+    if u32::try_from(count).is_err() {
+        return Err(reject(Span::default(), "native frame count"));
+    }
+    let mut plan =
+        abi::lower_staged_with(program, config.option_repr).map_err(Error::Unsupported)?;
+    abi::verify_plan(&plan).map_err(Error::Plan)?;
+    if ir::opt::OptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_OPT_DISABLE"))?
+        .rc_elision
+    {
+        abi::elide_rc(&mut plan);
+    }
+    abi::verify_repr_plan(program, &plan, config.option_repr).map_err(Error::Plan)?;
+    Ok(plan)
+}
+
+/// Private slot-helper convention shared by generated code and `shiki-rt`
+/// (site move/borrow masks, entry-borrow flags, `shiki_rt_finish` arity).
+/// The AOT frame table carries it next to the ABI version (ADR 0287).
+pub const SLOT_VERSION: u32 = 2;
+
+/// Diagnostic code for a failed assertion.
+pub const EXPLICIT_TRAP: &str = "SHK-R003";
+
+/// Common scalar runtime entry points, by [`abi::SYMBOLS`]
+/// name: the JIT must bind each of these before finalizing.
+pub const IMPORTS: &[&str] = &[
+    "shiki_rt_enter",
+    "shiki_rt_leave",
+    "shiki_rt_trap",
+    "shiki_rt_poll",
+];
+
+fn param(ptr: Type, s: Scalar) -> AbiParam {
+    AbiParam::new(match s {
+        Scalar::Ptr => ptr,
+        Scalar::U32 => I32,
+        Scalar::I64 => I64,
+        _ => unreachable!(),
+    })
+}
+
+struct Runtime {
+    messages: BTreeMap<String, cranelift_module::DataId>,
+    layout: emit::RuntimeLayout,
+    enter: FuncId,
+    leave: FuncId,
+    trap: FuncId,
+    /// Imported on the first edge that can close a cycle.
+    poll: Option<FuncId>,
+    /// Imported lazily on the first SIMD-lowered sequence loop.
+    seq: Option<FuncId>,
+    set_int: Option<FuncId>,
+}
+
+fn import(m: &mut impl Module, name: &str) -> Result<FuncId, Error> {
+    let sym = abi::SYMBOLS.iter().find(|s| s.name == name).unwrap();
+    let ptr = m.isa().pointer_type();
+    let mut sig = m.make_signature();
+    sig.params.extend(sym.args.iter().map(|&s| param(ptr, s)));
+    sig.returns.extend(sym.result.map(|s| param(ptr, s)));
+    Ok(m.declare_function(name, Linkage::Import, &sig)?)
+}
+
+/// Use a fresh module. Unsupported input leaves it untouched. Discard the
+/// module on a backend error. The caller owns finalization and runtime binding.
+pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Generated, Error> {
+    let config = NativeOptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+    generate_with_config(m, program, config)
+}
+
+/// [`generate`] with an explicit [`NativeOptConfig`].
+pub fn generate_with_config<M: Module>(
+    m: &mut M,
+    program: &ir::Verified<'_>,
+    config: NativeOptConfig,
+) -> Result<Generated, Error> {
+    generate_internal(
+        m,
+        program,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+    )
+}
+
+fn generate_internal<M: Module>(
+    m: &mut M,
+    program: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+) -> Result<Generated, Error> {
+    let plan = check_with(program, config)?;
+    let ptr = m.isa().pointer_type();
+    let width = if ptr == I64 {
+        PointerWidth::Bits64
+    } else {
+        PointerWidth::Bits32
+    };
+    let mut rt = Runtime {
+        messages: BTreeMap::new(),
+        layout: emit::RuntimeLayout::new(width),
+        enter: import(m, "shiki_rt_enter")?,
+        leave: import(m, "shiki_rt_leave")?,
+        trap: import(m, "shiki_rt_trap")?,
+        poll: None,
+        seq: None,
+        set_int: None,
+    };
+    let mut out = Generated::default();
+    let funcs = &program.program().functions;
+    // Keep the unboxed fast path of ADR 0273 for scalar-only modules.
+    out.slots = funcs.iter().any(|f| {
+        if f.declaration.is_some() || f.lifted.is_some() {
+            return true;
+        }
+        f.blocks.iter().any(|b| {
+            let scalar = |ty: &IrTy| matches!(ty, IrTy::Bool | IrTy::Unit | IrTy::Int);
+            let simple_exit = match &b.terminator.as_ref().unwrap().kind {
+                Exit::Jump(_) | Exit::Branch { .. } | Exit::Return(_) => true,
+                Exit::Trap { code, .. } => code == EXPLICIT_TRAP,
+                _ => false,
+            };
+            !simple_exit
+                || b.unwind.is_some()
+                || b.params.iter().any(|p| !scalar(&p.ty))
+                || b.instructions.iter().any(|i| {
+                    !matches!(
+                        i.op,
+                        Op::Literal(_)
+                            | Op::CheckedAdd(..)
+                            | Op::CheckedDiv(..)
+                            | Op::Call {
+                                target: Callee::Direct(_),
+                                ..
+                            }
+                    )
+                })
+        })
+    });
+    if out.slots {
+        emit::slots::imports(m)?;
+    }
+
+    for (n, f) in funcs.iter().enumerate() {
+        let s = &f.signature;
+        let mut sig = m.make_signature();
+        if out.slots {
+            sig.params.extend([AbiParam::new(ptr); 5]);
+        } else {
+            let args = f.blocks[0]
+                .params
+                .iter()
+                .map(|d| plan.functions[n].values[&d.id])
+                .collect::<Vec<_>>();
+            let layout = width
+                .call(
+                    &args,
+                    Repr::of_with(program, &s.result, config.option_repr).unwrap(),
+                    false,
+                )
+                .unwrap();
+
+            sig.params
+                .extend(layout.args.into_iter().map(|s| param(ptr, s)));
+        }
+        sig.returns.push(AbiParam::new(I32));
+        out.functions
+            .push(m.declare_function(&format!("shiki_fn_{n}"), Linkage::Local, &sig)?);
+        out.frames.push(Frame {
+            function: ir::FnId(n),
+            name: crate::types::display_name(&s.item.name),
+            span: s.item.span,
+        });
+    }
+    let mut ctx = m.make_context();
+    let mut fb = FunctionBuilderContext::new();
+    for (n, f) in funcs.iter().enumerate() {
+        let id = out.functions[n];
+        ctx.func.signature = m.declarations().get_function_decl(id).signature.clone();
+        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, id.as_u32());
+        let b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+        let simd_before = out.simd_loops;
+        if out.slots {
+            emit::slots::translate(
+                m,
+                b,
+                &mut rt,
+                &mut out,
+                n,
+                program.program(),
+                &plan.functions[n],
+                loop_mode,
+            )?;
+        } else {
+            emit::translate(m, b, &mut rt, &mut out, n, f)?;
+        }
+        cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
+            .map_err(|e| Error::Verification(e.to_string()))?;
+        let fn_clif = ctx.func.display().to_string();
+        if loop_mode != emit::slots::LoopMode::SimdI64x2 && fn_clif.contains("i64x2") {
+            return Err(Error::Verification(
+                "unexpected i64x2 vector instruction while simd pass is disabled".into(),
+            ));
+        }
+        if out.simd_loops > simd_before && !fn_clif.contains("i64x2") {
+            return Err(Error::Verification(
+                "missing i64x2 vector instruction in SIMD-lowered function".into(),
+            ));
+        }
+        out.clif.push_str(&fn_clif);
+        m.define_function(id, &mut ctx)?;
+        out.code_bytes += ctx.compiled_code().unwrap().code_buffer().len();
+        m.clear_context(&mut ctx);
+    }
+    Ok(out)
+}
+
+/// A host object with a uniform status(ctx, scratch) entry point. The runtime
+/// supplies eight writable bytes for a discarded scalar return value.
+pub fn object(
+    checked: &crate::Checked<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let config = NativeOptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+    object_with_config(checked, config, metadata)
+}
+
+/// [`object`] with an explicit [`NativeOptConfig`].
+pub fn object_with_config(
+    checked: &crate::Checked<'_>,
+    config: NativeOptConfig,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    object_internal(
+        checked,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+        metadata,
+    )
+}
+
+/// Scalar-CLIF loop baseline object emitter for isolated `I64X2` vs. scalar
+/// CLIF evaluation (ADR 0285).
+#[doc(hidden)]
+pub fn object_with_scalar_clif_loop(
+    checked: &crate::Checked<'_>,
+    option_repr: bool,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    object_internal(
+        checked,
+        NativeOptConfig {
+            option_repr,
+            simd: false,
+        },
+        emit::slots::LoopMode::ScalarClif,
+        metadata,
+    )
+}
+
+fn object_internal(
+    checked: &crate::Checked<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let mut core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
+        .map_err(Error::Unsupported)?;
+    let verified = optimize_native(&mut core).map_err(Error::Unsupported)?;
+    emit_verified_object(&verified, config, loop_mode, metadata)
+}
+
+/// Emit an already verified Core module, including both ABI markers.
+pub fn verified_object(
+    verified: &ir::Verified<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let config = NativeOptConfig::from_env()
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
+    let mode = if config.simd {
+        emit::slots::LoopMode::SimdI64x2
+    } else {
+        emit::slots::LoopMode::SlotBaseline
+    };
+    emit_verified_object(verified, config, mode, metadata)
+}
+
+fn emit_verified_object(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    loop_mode: emit::slots::LoopMode,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    use cranelift_codegen::ir::InstBuilder;
+    use cranelift_module::{DataDescription, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    let core = verified.program();
+    let main = ["main", "@::main"]
+        .iter()
+        .find_map(|name| {
+            core.functions
+                .iter()
+                .position(|f| f.signature.item.name == *name)
+        })
+        .ok_or_else(|| reject(Span::default(), "missing main"))?;
+    let sig = &core.functions[main].signature;
+    if !sig.params.is_empty() {
+        return Err(reject(sig.item.span, "main parameters"));
+    }
+    let isa = object_isa().map_err(Error::Verification)?;
+    let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
+    let generated = generate_internal(&mut m, verified, config, loop_mode)?;
+    let sites = core
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| {
+            b.instructions.iter().map(|i| i.result.span).chain(
+                b.terminator
+                    .iter()
+                    .filter(|t| matches!(t.kind, Exit::Trap { .. }))
+                    .map(|t| t.span),
+            )
+        })
+        .collect::<Vec<_>>();
+    // Inspectable without executing or disassembling the version function.
+    let version = m.declare_data("shiki_program_abi_version", Linkage::Export, false, false)?;
+    let mut word = DataDescription::new();
+    word.define(Box::new(abi::VERSION.to_ne_bytes()));
+    word.set_align(4);
+    m.define_data(version, &word)?;
+    let data = m.declare_data("shiki_program_frames", Linkage::Export, false, false)?;
+    let mut desc = DataDescription::new();
+    desc.define(metadata(&generated.frames, &sites)?.into_boxed_slice());
+    desc.set_align(4);
+    m.define_data(data, &desc)?;
+
+    let mut ctx = m.make_context();
+    let ptr = AbiParam::new(m.isa().pointer_type());
+    ctx.func.signature.params.extend([ptr, ptr]);
+    ctx.func.signature.returns.push(AbiParam::new(I32));
+    let entry = m.declare_function("shiki_program_main", Linkage::Export, &ctx.func.signature)?;
+    let mut fb = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let args = b.block_params(block).to_vec();
+    let callee = m.declare_func_in_func(generated.functions[main], b.func);
+    let count = if sig.result == IrTy::Unit { 1 } else { 2 };
+    let call = if generated.slots {
+        let null = b.ins().iconst(m.isa().pointer_type(), 0);
+        // The host runtime owns the counters. Keep the exported ADR 0275
+        // entry point at (ctx, scratch) for both internal conventions.
+        let counts = b.ins().load(
+            m.isa().pointer_type(),
+            cranelift_codegen::ir::MemFlagsData::new(),
+            args[0],
+            std::mem::offset_of!(abi::RtContext, user) as i32,
+        );
+        b.ins()
+            .call(callee, &[args[0], null, null, args[1], counts])
+    } else {
+        b.ins().call(callee, &args[..count])
+    };
+    let status = b.inst_results(call)[0];
+    b.ins().return_(&[status]);
+    b.seal_all_blocks();
+    b.finalize(m.target_config());
+    m.define_function(entry, &mut ctx)?;
+    m.clear_context(&mut ctx);
+    ctx.func.signature.returns.push(AbiParam::new(I32));
+    let version = m.declare_function("shiki_abi_version", Linkage::Export, &ctx.func.signature)?;
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+    let block = b.create_block();
+    b.switch_to_block(block);
+    let value = b.ins().iconst(I32, i64::from(abi::VERSION));
+    b.ins().return_(&[value]);
+    b.seal_all_blocks();
+    b.finalize(m.target_config());
+    m.define_function(version, &mut ctx)?;
+    m.finish()
+        .emit()
+        .map_err(|e| Error::Verification(e.to_string()))
+}

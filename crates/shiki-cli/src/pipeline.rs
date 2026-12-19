@@ -17,6 +17,14 @@
 //! by mistake is reported as `legacy_fallback`, never as `core`. Records go
 //! only to the file named by `SHIKI_PIPELINE_TRACE`, one JSON line per
 //! process, so standard output and standard error stay exactly as they were.
+//!
+//! `shiki run --target jit` and `shiki test --target jit` (ADR 0274) are an
+//! explicit choice of the Core path compiled by Cranelift: [`jit`] compiles
+//! the whole program before anything runs and refuses what it cannot
+//! compile under every pipeline, so `auto` never falls back there. With
+//! `SHIKI_JIT_TIMINGS` naming a file, [`timings`] appends one JSON line with
+//! the time spent in the frontend, in lowering, in code generation and in
+//! execution, each measured separately.
 
 use serde_json::json;
 use shiki_syntax::{Diagnostic, Span};
@@ -53,11 +61,11 @@ impl Requested {
     }
 }
 
-/// Why the Core IR path did not run: the target has none yet.
-/// #469/#470/#473/#482 (native, wasm, js) replace this per target.
+/// Why the Core IR path did not run: the target or mode has none yet.
+/// Non-JS bindings, Component/Browser/WIT and MIR still use the legacy generator.
 pub const CORE_NOT_WIRED: &str = "core_pipeline_not_wired";
 /// Why the Core IR path did not run a program on a wired target: lowering,
-/// verification or VM compilation rejected it before execution (ADR 0263).
+/// verification or code generation rejected it before execution.
 pub const CORE_UNSUPPORTED: &str = "core_unsupported";
 /// The reason recorded when the test-only hook pushed a `core` run onto a
 /// legacy backend (see [`FORCE_LEGACY_ENV`]).
@@ -69,7 +77,7 @@ pub const FORCE_LEGACY_ENV: &str = "SHIKI_TEST_FORCE_LEGACY_FALLBACK";
 
 static REQUESTED: OnceLock<Requested> = OnceLock::new();
 static RECORDED: AtomicBool = AtomicBool::new(false);
-/// The reason `auto` falls back on a wired target, set by [`interpreter`].
+/// The reason `auto` falls back on a wired target, set by [`prepare`].
 static FALLBACK: OnceLock<&'static str> = OnceLock::new();
 
 /// Choose the pipeline from the flag, else `SHIKI_PIPELINE`, else `auto`.
@@ -92,10 +100,15 @@ pub fn requested() -> Requested {
     *REQUESTED.get().unwrap_or(&Requested::Auto)
 }
 
-/// Whether the Core IR path can run `command` on `target`. Only
-/// `run --target interpreter` is wired, decided per program by [`interpreter`].
+/// Whether the Core IR path can run `command` on `target`: `run --target
+/// interpreter`, `run|build` on native, WASM and JS, and `run|test --target
+/// jit` are wired. Each backend still checks the program with [`prepare`] or
+/// [`jit`].
 fn core_support(command: &str, target: &str) -> Result<(), &'static str> {
-    if command == "run" && target == "interpreter" {
+    if command == "run" && target == "interpreter"
+        || matches!(command, "run" | "build") && matches!(target, "native" | "wasm" | "js")
+        || target == "jit"
+    {
         Ok(())
     } else {
         Err(CORE_NOT_WIRED)
@@ -108,11 +121,15 @@ fn forced_legacy() -> bool {
 
 /// Before any side effect of the program: under `core`, refuse a target
 /// whose Core path is not wired, recording `unsupported`.
-pub fn gate(command: &str, target: &str) -> Result<(), Diagnostic> {
+pub fn gate(command: &str, target: &str, bindings: bool) -> Result<(), Diagnostic> {
     if requested() != Requested::Core {
         return Ok(());
     }
-    let Err(reason) = core_support(command, target) else {
+    let Err(reason) = (if bindings {
+        Err(CORE_NOT_WIRED)
+    } else {
+        core_support(command, target)
+    }) else {
         return Ok(());
     };
     if forced_legacy() {
@@ -144,42 +161,187 @@ pub fn interpreter(
     if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
         return Ok(None);
     }
-    // A policy only grants effects, which the Core subset has none of; leave
-    // its validation and use to the evaluator.
-    let prepared = if policy {
-        Err(shiki_interpreter::Unsupported {
-            span: Span::default(),
-            feature: "policy",
-        })
-    } else {
-        shiki_interpreter::ir::prepare_main(checked)
-    };
-    match prepared {
-        Ok(main) => {
-            record(command, "interpreter", "core", None);
-            Ok(Some(main))
+    if requested == Requested::Auto && shiki_interpreter::ir::has_async_main(checked) {
+        let _ = FALLBACK.set(CORE_UNSUPPORTED);
+        return Ok(None);
+    }
+    let opt_config = shiki_interpreter::ir::opt::OptConfig::from_env()
+        .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
+    prepare(command, "interpreter", || {
+        // A policy grants effects; Core does not enforce one (it performs only
+        // Console), so leave a policy's validation and use to the evaluator.
+        if policy {
+            Err(shiki_interpreter::Unsupported {
+                span: Span::default(),
+                feature: "policy",
+            })
+        } else {
+            shiki_interpreter::ir::prepare_main_with_config(checked, &opt_config)
+        }
+    })
+}
+
+/// Choose the route once, before the backend starts executing or writing.
+pub fn prepare<T>(
+    command: &str,
+    target: &str,
+    lower: impl FnOnce() -> Result<T, shiki_interpreter::Unsupported>,
+) -> Result<Option<T>, Diagnostic> {
+    let requested = requested();
+    if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
+        return Ok(None);
+    }
+    match lower() {
+        Ok(prepared) => {
+            record(command, target, "core", None);
+            Ok(Some(prepared))
         }
         Err(_) if requested == Requested::Auto => {
             let _ = FALLBACK.set(CORE_UNSUPPORTED);
             Ok(None)
         }
         Err(u) => {
-            record(
-                command,
-                "interpreter",
-                "unsupported",
-                Some(CORE_UNSUPPORTED),
-            );
+            record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
             Err(Diagnostic::new(
                 "SHK-B001",
                 u.span,
                 format!(
-                    "--pipeline core does not support this program on the interpreter target yet \
+                    "--pipeline core does not support this program on the {target} target yet \
                      ({CORE_UNSUPPORTED}: {}); use --pipeline auto or --pipeline legacy",
                     u.feature
                 ),
             ))
         }
+    }
+}
+
+/// The JIT target's reason for refusing a program: lowering, verification,
+/// ABI planning or code generation rejected it before execution.
+#[cfg(not(target_family = "wasm"))]
+pub const JIT_UNSUPPORTED: &str = CORE_UNSUPPORTED;
+/// Why a Core-only target refused `--pipeline legacy`.
+#[cfg(not(target_family = "wasm"))]
+pub const LEGACY_UNSUPPORTED: &str = "legacy_pipeline_unsupported";
+/// Cranelift failed on a program it accepted: a compiler bug, never a
+/// reason to fall back.
+#[cfg(not(target_family = "wasm"))]
+pub const JIT_BACKEND: &str = "jit_backend_error";
+
+/// `shiki run|test --target jit` (ADR 0274), after type checking and before
+/// any side effect: the whole program lowered, verified and compiled to
+/// machine code. The caller records [`enter_jit`] once entry-point or test
+/// selection checks pass (or [`jit_unsupported`] if they refuse). `None` only
+/// under the test hook of `--pipeline core` (see [`FORCE_LEGACY_ENV`]): the
+/// caller then runs the evaluator, which records the fallback.
+#[cfg(not(target_family = "wasm"))]
+pub fn jit(
+    command: &str,
+    checked: &shiki_interpreter::Checked<'_>,
+) -> Result<Option<shiki_interpreter::native_codegen::jit::Jit>, Diagnostic> {
+    use shiki_interpreter::native_codegen::jit::{self, Rejection};
+    match requested() {
+        Requested::Legacy => {
+            record(command, "jit", "unsupported", Some(LEGACY_UNSUPPORTED));
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "--target jit is the Core pipeline compiled by Cranelift; \
+                 it cannot use --pipeline legacy",
+            ));
+        }
+        Requested::Core if forced_legacy() => return Ok(None),
+        _ => {}
+    }
+    match jit::compile(checked) {
+        Ok(compiled) => Ok(Some(compiled)),
+        Err(Rejection::Unsupported(u)) => {
+            record(command, "jit", "unsupported", Some(JIT_UNSUPPORTED));
+            Err(Diagnostic::new(
+                "SHK-B001",
+                u.span,
+                format!(
+                    "--target jit does not support this program yet ({JIT_UNSUPPORTED}: {}); \
+                     nothing was run; use the default target",
+                    u.feature
+                ),
+            ))
+        }
+        Err(Rejection::Backend(why)) => {
+            record(command, "jit", "unsupported", Some(JIT_BACKEND));
+            Err(Diagnostic::new(
+                "SHK-B002",
+                Span::default(),
+                format!("Cranelift could not compile this program: {why}"),
+            ))
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// At the top of `main`: the reference point of `processUs`.
+#[cfg(not(target_family = "wasm"))]
+pub fn process_started() {
+    let _ = STARTED.set(std::time::Instant::now());
+}
+
+/// The separated JIT timings of one run (ADR 0274).
+#[cfg(not(target_family = "wasm"))]
+pub struct Timings {
+    /// Loading, parsing and type checking.
+    pub frontend: std::time::Duration,
+    pub jit: shiki_interpreter::native_codegen::jit::Timings,
+    /// The first execution: `main`, or every selected test.
+    pub execution: std::time::Duration,
+    /// Further executions of the same compiled `main`, without recompiling.
+    pub iterations: Vec<std::time::Duration>,
+}
+
+/// `SHIKI_JIT_ITERATIONS`: how often `shiki run --target jit` calls the
+/// compiled `main` again after the first run, for warm timings. The native
+/// subset has no effects, so the repetitions are not observable.
+#[cfg(not(target_family = "wasm"))]
+pub fn iterations() -> usize {
+    std::env::var("SHIKI_JIT_ITERATIONS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Append the timings to `SHIKI_JIT_TIMINGS`, if set. Like the route trace,
+/// a file that cannot be written is skipped.
+#[cfg(not(target_family = "wasm"))]
+pub fn timings(command: &str, t: &Timings) {
+    let Some(path) = std::env::var_os("SHIKI_JIT_TIMINGS").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+    let mut warm: Vec<f64> = t.iterations.iter().map(|d| us(*d)).collect();
+    warm.sort_by(f64::total_cmp);
+    let rank = |q: f64| {
+        (!warm.is_empty())
+            .then(|| warm[((warm.len() as f64 * q).ceil() as usize).clamp(1, warm.len()) - 1])
+    };
+    let line = json!({
+        "schemaVersion": 1,
+        "command": command,
+        "target": "jit",
+        "frontendUs": us(t.frontend),
+        "lowerUs": us(t.jit.lower),
+        "codegenUs": us(t.jit.codegen),
+        "executionUs": us(t.execution),
+        "processUs": STARTED.get().map(|s| us(s.elapsed())),
+        "iterations": warm.len(),
+        "iterationMedianUs": rank(0.5),
+        "iterationP95Us": rank(0.95),
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -227,5 +389,93 @@ fn record(command: &str, target: &str, route: &str, reason: Option<&str>) {
         .open(path)
     {
         let _ = writeln!(file, "{line}");
+    }
+}
+
+// Explicit opt-in only. Handle this before the generic gate so bindings,
+// release and run cannot accidentally enter the development linker.
+#[cfg(not(target_family = "wasm"))]
+pub fn native_core() -> bool {
+    requested() == Requested::Core && !forced_legacy()
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn native_unsupported(span: Span, feature: &str) -> Diagnostic {
+    record("build", "native", "unsupported", Some(CORE_UNSUPPORTED));
+    Diagnostic::new(
+        "SHK-B001",
+        span,
+        format!("--pipeline core does not support {feature} on the native target"),
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn enter_jit(command: &str) {
+    record(command, "jit", "core", None);
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn jit_unsupported(command: &str) {
+    record(command, "jit", "unsupported", Some(JIT_UNSUPPORTED));
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn enter_object() {
+    record("build", "native", "core", None);
+}
+
+/// WasmGC has no fallback. Record the route before output or execution.
+#[cfg(not(target_family = "wasm"))]
+pub fn wasmgc(
+    command: &str,
+    checked: &shiki_interpreter::Checked<'_>,
+    bindings: bool,
+) -> Result<Vec<u8>, Diagnostic> {
+    use shiki_interpreter::{ir, wasmgc};
+    let prepare = || {
+        if requested() == Requested::Legacy
+            || (requested() == Requested::Core && forced_legacy())
+            || bindings
+        {
+            return Err(ir::Unsupported {
+                span: Span::default(),
+                feature: if bindings {
+                    "bindings"
+                } else {
+                    "legacy pipeline"
+                },
+            });
+        }
+        // Only what `main` reaches must be in the subset (ADR 0288).
+        let p = if ir::has_async_main(checked) {
+            ir::lower_checked_to_core(checked)?
+        } else {
+            ir::lower_reachable(checked, &["main"])?
+        };
+        let v = ir::verify(&p).map_err(|errors| ir::Unsupported {
+            span: errors[0].span,
+            feature: "unverified Core IR",
+        })?;
+        let js_string_builtins = std::env::var("SHIKI_WASMGC_JS_STRING")
+            .map(|v| v != "off")
+            .unwrap_or(true);
+        wasmgc::emit_with_options(&v, wasmgc::EmitOptions { js_string_builtins })
+    };
+    match prepare() {
+        Ok(bytes) => {
+            record(command, "wasm-gc", "core", None);
+            Ok(bytes)
+        }
+        Err(u) => {
+            record(command, "wasm-gc", "unsupported", Some(CORE_UNSUPPORTED));
+            Err(Diagnostic::new(
+                "SHK-B001",
+                u.span,
+                format!(
+                    "wasm-gc does not support {} ({CORE_UNSUPPORTED})",
+                    u.feature
+                ),
+            ))
+        }
     }
 }

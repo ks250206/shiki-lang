@@ -57,14 +57,18 @@ fn validate_dir_path(name: String, max_bytes: Int) -> Result[Unit, String] {
 }
 
 fn octal_bytes(value: Int, width: Int) -> Result[Array[Int], String] {
-  if value < 0 { return Err("negative tar header field") }
+  if value < 0 {
+    return Err("negative tar header field")
+  }
   let mut digits: Array[Int] = []
   let mut v = value
   for _ in 0..<(width - 1) {
     digits = digits.push(48 + (v & 7))
     v = v >> 3
   }
-  if v != 0 { return Err("value exceeds tar octal field width") }
+  if v != 0 {
+    return Err("value exceeds tar octal field width")
+  }
   let mut out = digits.reverse()
   out = out.push(0)
   Ok(out)
@@ -96,7 +100,9 @@ fn write_at(buf: Array[Int], offset: Int, src: Array[Int]) -> Array[Int] {
 }
 
 fn tar_header_raw(name_bytes: Array[Int], size: Int, mode: Int, mtime: Int, typeflag: Int) -> Result[Array[Int], String] {
-  if name_bytes.len() > 100 { return Err("tar name exceeds 100 bytes") }
+  if name_bytes.len() > 100 {
+    return Err("tar name exceeds 100 bytes")
+  }
   let mut hdr = zeros(512)
   hdr = write_at(hdr, 0, name_bytes)
   hdr = write_at(hdr, 100, octal_bytes(mode, 8)?)
@@ -142,7 +148,9 @@ fn parse_pax_records(payload: Array[Int]) -> Result[(Option[String], Option[Int]
       }
       sp += 1
     }
-    if sp == pos || sp >= n { return Err("malformed PAX extended header") }
+    if sp == pos || sp >= n {
+      return Err("malformed PAX extended header")
+    }
     let len_str = bytes.from_utf8(payload.slice(pos, sp).ok_or("malformed PAX header")?)?
     let rec_len = len_str.to_int().ok_or("invalid PAX record length")?
     if rec_len <= (sp - pos) + 1 || pos + rec_len > n {
@@ -158,7 +166,9 @@ fn parse_pax_records(payload: Array[Int]) -> Result[(Option[String], Option[Int]
           pax_path = Some(v)
         } else if k == "size" {
           let sz = v.to_int().ok_or("invalid PAX size attribute")?
-          if sz < 0 { return Err("negative PAX size attribute") }
+          if sz < 0 {
+            return Err("negative PAX size attribute")
+          }
           pax_size = Some(sz)
         }
       }
@@ -171,8 +181,12 @@ fn parse_pax_records(payload: Array[Int]) -> Result[(Option[String], Option[Int]
 
 fn concat_range(chunks: Array[Array[Int]], lo: Int, hi: Int) -> Array[Int] {
   let count = hi - lo
-  if count <= 0 { return [] }
-  if count == 1 { return chunks[lo] }
+  if count <= 0 {
+    return []
+  }
+  if count == 1 {
+    return chunks[lo]
+  }
   let mid = lo + count / 2
   concat_range(chunks, lo, mid).concat(concat_range(chunks, mid, hi))
 }
@@ -180,7 +194,9 @@ fn concat_range(chunks: Array[Array[Int]], lo: Int, hi: Int) -> Array[Int] {
 // Encode entries into a POSIX ustar/PAX TAR byte array.
 // Entries with UTF-8 names longer than 100 bytes automatically emit a POSIX PAX ('x') header.
 pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
-  if entries.len() > 4096 { return Err("too many archive entries") }
+  if entries.len() > 4096 {
+    return Err("too many archive entries")
+  }
   let zero512 = zeros(512)
   let mut parts: Deque[Array[Int]] = Deque.new()
   let mut total_size = 0
@@ -188,7 +204,9 @@ pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
     validate_entry_name(e.name)?
     let name_bytes = bytes.utf8(e.name)?
     for b in e.data {
-      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      if b < 0 || b > 255 {
+        return Err("byte outside 0..255")
+      }
     }
     if name_bytes.len() > 100 {
       let pax_payload = pax_record("path", e.name)?
@@ -234,13 +252,17 @@ fn field_text(hdr: Array[Int], start: Int, len: Int) -> Result[String, String] {
 }
 
 fn zeros(n: Int) -> Array[Int] {
-  if n <= 0 { return [] }
+  if n <= 0 {
+    return []
+  }
   bytes.utf8("\0".repeat(n)).unwrap()
 }
 
 fn is_zero_block(data: Array[Int], offset: Int) -> Bool {
   for i in 0..<512 {
-    if data[offset + i] != 0 { return false }
+    if data[offset + i] != 0 {
+      return false
+    }
   }
   true
 }
@@ -268,10 +290,14 @@ pub fn from_tar(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     let mut calc_sum = 0
     for i in 0..<512 {
       let b = if i >= 148 && i < 156 { 32 } else { hdr[i] }
-      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      if b < 0 || b > 255 {
+        return Err("byte outside 0..255")
+      }
       calc_sum += b
     }
-    if stored_sum != calc_sum { return Err("tar header checksum mismatch") }
+    if stored_sum != calc_sum {
+      return Err("tar header checksum mismatch")
+    }
     let typeflag = hdr[156]
     let hdr_size = parse_octal(hdr, 124, 12)?
     let mode = parse_octal(hdr, 100, 8)?
@@ -283,9 +309,13 @@ pub fn from_tar(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
       if meta_headers > opts.max_entries * 4 + 16 {
         return Err("too many tar metadata headers")
       }
-      if hdr_size > 16384 { return Err("PAX extended header exceeds 16 KiB limit") }
+      if hdr_size > 16384 {
+        return Err("PAX extended header exceeds 16 KiB limit")
+      }
       pos += 512
-      if pos + hdr_size > data.len() { return Err("truncated PAX extended header") }
+      if pos + hdr_size > data.len() {
+        return Err("truncated PAX extended header")
+      }
       let pax_data = data.slice(pos, pos + hdr_size).ok_or("truncated PAX extended header")?
       let parsed = parse_pax_records(pax_data)?
       if typeflag == 120 {
@@ -325,7 +355,9 @@ pub fn from_tar(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
         return Err("too many tar directory/metadata headers")
       }
       validate_dir_path(name, 4096)?
-      if size != 0 { return Err("tar directory entry must have zero size") }
+      if size != 0 {
+        return Err("tar directory entry must have zero size")
+      }
       pos += 512
       continue
     }
@@ -334,11 +366,17 @@ pub fn from_tar(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
       return Err("unsupported tar entry type (only regular files, directories, and PAX headers are allowed)")
     }
     validate_path(name, 4096)?
-    if entries.len() >= opts.max_entries { return Err("archive entry limit exceeded") }
+    if entries.len() >= opts.max_entries {
+      return Err("archive entry limit exceeded")
+    }
     total_bytes = total_bytes.checked_add(size).ok_or("archive size overflow")?
-    if total_bytes > opts.max_total_bytes { return Err("archive total size limit exceeded") }
+    if total_bytes > opts.max_total_bytes {
+      return Err("archive total size limit exceeded")
+    }
     pos += 512
-    if pos + size > data.len() { return Err("truncated tar entry payload") }
+    if pos + size > data.len() {
+      return Err("truncated tar entry payload")
+    }
     let payload = data.slice(pos, pos + size).ok_or("truncated tar entry payload")?
     entries = entries.push_back(Entry { name: name, data: payload, mode: mode, mtime: mtime })
     let padded = ((size + 511) / 512) * 512
@@ -391,7 +429,9 @@ fn read_u32_le(data: Array[Int], off: Int) -> Int {
 }
 
 fn unix_to_dos_datetime(mtime: Int) -> (Int, Int) {
-  if mtime < 315532800 { return (0, 33) }
+  if mtime < 315532800 {
+    return (0, 33)
+  }
   let days = mtime / 86400
   let rem = mtime % 86400
   let hh = rem / 3600
@@ -407,14 +447,18 @@ fn unix_to_dos_datetime(mtime: Int) -> (Int, Int) {
   let d = doy - (153 * mp + 2) / 5 + 1
   let m = if mp < 10 { mp + 3 } else { mp - 9 }
   if m <= 2 { y += 1 }
-  if y > 2107 { return (49117, 65439) }
+  if y > 2107 {
+    return (49117, 65439)
+  }
   let dos_time = (hh << 11) | (mm << 5) | ss
   let dos_date = ((y - 1980) << 9) | (m << 5) | d
   (dos_time, dos_date)
 }
 
 fn dos_to_unix_datetime(dos_time: Int, dos_date: Int) -> Int {
-  if dos_time == 0 && (dos_date == 0 || dos_date == 33) { return 0 }
+  if dos_time == 0 && (dos_date == 0 || dos_date == 33) {
+    return 0
+  }
   let y0 = ((dos_date >> 9) & 127) + 1980
   let m = (dos_date >> 5) & 15
   let d = dos_date & 31
@@ -436,7 +480,9 @@ fn dos_to_unix_datetime(dos_time: Int, dos_date: Int) -> Int {
 
 // Encode entries into a standard PKZIP 2.0 archive (Deflate when smaller, else Stored).
 pub fn to_zip(entries: Array[Entry]) -> Result[Array[Int], String] {
-  if entries.len() > 4096 { return Err("too many archive entries") }
+  if entries.len() > 4096 {
+    return Err("too many archive entries")
+  }
   let mut parts: Deque[Array[Int]] = Deque.new()
   let mut central_parts: Deque[Array[Int]] = Deque.new()
   let mut offset = 0
@@ -445,7 +491,9 @@ pub fn to_zip(entries: Array[Entry]) -> Result[Array[Int], String] {
     validate_entry_name(e.name)?
     let name_bytes = bytes.utf8(e.name)?
     for b in e.data {
-      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      if b < 0 || b > 255 {
+        return Err("byte outside 0..255")
+      }
     }
     let crc = hash.crc32(e.data)?
     let uncomp_len = e.data.len()
@@ -464,16 +512,16 @@ pub fn to_zip(entries: Array[Entry]) -> Result[Array[Int], String] {
     let (dos_time, dos_date) = unix_to_dos_datetime(e.mtime)
     // Local file header (PK\x03\x04)
     let mut lh: Array[Int] = [80, 75, 3, 4]
-    lh = push_u16_le(lh, 20)           // version needed: 2.0
-    lh = push_u16_le(lh, 2048)         // flags: UTF-8 filename (bit 11)
-    lh = push_u16_le(lh, method)       // compression method
-    lh = push_u16_le(lh, dos_time)     // mod time
-    lh = push_u16_le(lh, dos_date)     // mod date
-    lh = push_u32_le(lh, crc)          // CRC-32
-    lh = push_u32_le(lh, comp_len)     // compressed size
-    lh = push_u32_le(lh, uncomp_len)   // uncompressed size
+    lh = push_u16_le(lh, 20) // version needed: 2.0
+    lh = push_u16_le(lh, 2048) // flags: UTF-8 filename (bit 11)
+    lh = push_u16_le(lh, method) // compression method
+    lh = push_u16_le(lh, dos_time) // mod time
+    lh = push_u16_le(lh, dos_date) // mod date
+    lh = push_u32_le(lh, crc) // CRC-32
+    lh = push_u32_le(lh, comp_len) // compressed size
+    lh = push_u32_le(lh, uncomp_len) // uncompressed size
     lh = push_u16_le(lh, name_bytes.len())
-    lh = push_u16_le(lh, 0)            // extra length
+    lh = push_u16_le(lh, 0) // extra length
     parts = parts.push_back(lh).push_back(name_bytes)
     if !payload.is_empty() {
       parts = parts.push_back(payload)
@@ -482,8 +530,8 @@ pub fn to_zip(entries: Array[Entry]) -> Result[Array[Int], String] {
     // Central directory header (PK\x01\x02)
     let mut cd: Array[Int] = [80, 75, 1, 2]
     cd = push_u16_le(cd, (3 << 8) | 20) // version made by: Unix, 2.0
-    cd = push_u16_le(cd, 20)            // version needed: 2.0
-    cd = push_u16_le(cd, 2048)          // flags: UTF-8 filename
+    cd = push_u16_le(cd, 20) // version needed: 2.0
+    cd = push_u16_le(cd, 2048) // flags: UTF-8 filename
     cd = push_u16_le(cd, method)
     cd = push_u16_le(cd, dos_time)
     cd = push_u16_le(cd, dos_date)
@@ -491,12 +539,12 @@ pub fn to_zip(entries: Array[Entry]) -> Result[Array[Int], String] {
     cd = push_u32_le(cd, comp_len)
     cd = push_u32_le(cd, uncomp_len)
     cd = push_u16_le(cd, name_bytes.len())
-    cd = push_u16_le(cd, 0)             // extra length
-    cd = push_u16_le(cd, 0)             // comment length
-    cd = push_u16_le(cd, 0)             // disk number start
-    cd = push_u16_le(cd, 0)             // internal file attrs
+    cd = push_u16_le(cd, 0) // extra length
+    cd = push_u16_le(cd, 0) // comment length
+    cd = push_u16_le(cd, 0) // disk number start
+    cd = push_u16_le(cd, 0) // internal file attrs
     cd = push_u32_le(cd, (32768 | (e.mode & 511)) << 16) // external attrs: regular file + 0o777 mode
-    cd = push_u32_le(cd, offset)        // relative offset of local header
+    cd = push_u32_le(cd, offset) // relative offset of local header
     central_parts = central_parts.push_back(cd).push_back(name_bytes)
 
     offset += local_len
@@ -523,9 +571,13 @@ pub fn to_zip(entries: Array[Entry]) -> Result[Array[Int], String] {
 // Decode a PKZIP 2.0 archive (Stored and Deflate) with CRC-32, zip-slip, and zip-bomb guards.
 pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], String] {
   let n = data.len()
-  if n < 22 { return Err("invalid zip archive length") }
+  if n < 22 {
+    return Err("invalid zip archive length")
+  }
   for b in data {
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
   }
   // Locate End of Central Directory (PK\x05\x06) scanning backwards from the end.
   let min_eocd = if n > 65557 { n - 65557 } else { 0 }
@@ -541,7 +593,9 @@ pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     }
     scan -= 1
   }
-  if eocd_pos < 0 { return Err("missing zip end-of-central-directory record") }
+  if eocd_pos < 0 {
+    return Err("missing zip end-of-central-directory record")
+  }
 
   let disk_num = read_u16_le(data, eocd_pos + 4)
   let cd_disk = read_u16_le(data, eocd_pos + 6)
@@ -582,7 +636,9 @@ pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     let comment_len = read_u16_le(data, cd_pos + 32)
     let ext_attrs = read_u32_le(data, cd_pos + 38)
     let lh_offset = read_u32_le(data, cd_pos + 42)
-    if (flags & 1) != 0 { return Err("encrypted zip entries are unsupported") }
+    if (flags & 1) != 0 {
+      return Err("encrypted zip entries are unsupported")
+    }
     if comp_size == 4294967295 || uncomp_size == 4294967295 || lh_offset == 4294967295 {
       return Err("ZIP64 entries are unsupported")
     }
@@ -597,7 +653,9 @@ pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     // Directory entry: validate path safety and skip.
     if name.ends_with("/") {
       validate_dir_path(name, 4096)?
-      if uncomp_size != 0 { return Err("zip directory entry must have zero size") }
+      if uncomp_size != 0 {
+        return Err("zip directory entry must have zero size")
+      }
       continue
     }
 
@@ -610,11 +668,17 @@ pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     }
 
     validate_path(name, 4096)?
-    if entries.len() >= opts.max_entries { return Err("archive entry limit exceeded") }
+    if entries.len() >= opts.max_entries {
+      return Err("archive entry limit exceeded")
+    }
     total_bytes = total_bytes.checked_add(uncomp_size).ok_or("archive size overflow")?
-    if total_bytes > opts.max_total_bytes { return Err("archive total size limit exceeded") }
+    if total_bytes > opts.max_total_bytes {
+      return Err("archive total size limit exceeded")
+    }
 
-    if lh_offset + 30 > cd_offset { return Err("truncated zip local file header") }
+    if lh_offset + 30 > cd_offset {
+      return Err("truncated zip local file header")
+    }
     if data[lh_offset] != 80 || data[lh_offset + 1] != 75 || data[lh_offset + 2] != 3 || data[lh_offset + 3] != 4 {
       return Err("invalid zip local file header signature")
     }
@@ -626,10 +690,16 @@ pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     let lh_name_len = read_u16_le(data, lh_offset + 26)
     let lh_extra_len = read_u16_le(data, lh_offset + 28)
     let lh_name_end = lh_offset + 30 + lh_name_len
-    if lh_name_end > cd_offset { return Err("truncated zip local file header name") }
+    if lh_name_end > cd_offset {
+      return Err("truncated zip local file header name")
+    }
     let lh_name = bytes.from_utf8(data.slice(lh_offset + 30, lh_name_end).ok_or("invalid zip local entry name")?)?
-    if lh_name != name { return Err("zip local/central filename mismatch") }
-    if lh_method != method { return Err("zip local/central compression method mismatch") }
+    if lh_name != name {
+      return Err("zip local/central filename mismatch")
+    }
+    if lh_method != method {
+      return Err("zip local/central compression method mismatch")
+    }
     if (lh_flags & 8) == 0 {
       if lh_crc != expected_crc || lh_comp_size != comp_size || lh_uncomp_size != uncomp_size {
         return Err("zip local/central header metadata mismatch")
@@ -637,11 +707,15 @@ pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     }
     let data_start = lh_name_end + lh_extra_len
     let data_end = data_start + comp_size
-    if data_end > cd_offset { return Err("truncated zip entry payload") }
+    if data_end > cd_offset {
+      return Err("truncated zip entry payload")
+    }
     let comp_bytes = data.slice(data_start, data_end).ok_or("truncated zip entry payload")?
 
     let payload = if method == 0 {
-      if comp_size != uncomp_size { return Err("stored zip entry size mismatch") }
+      if comp_size != uncomp_size {
+        return Err("stored zip entry size mismatch")
+      }
       comp_bytes
     } else if method == 8 {
       let limit = if uncomp_size > 0 { uncomp_size } else { 1 }
@@ -649,9 +723,13 @@ pub fn from_zip(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], 
     } else {
       return Err("unsupported zip compression method: " + method.to_string())
     }
-    if payload.len() != uncomp_size { return Err("zip entry uncompressed size mismatch") }
+    if payload.len() != uncomp_size {
+      return Err("zip entry uncompressed size mismatch")
+    }
     let actual_crc = hash.crc32(payload)?
-    if actual_crc != expected_crc { return Err("zip entry CRC-32 mismatch") }
+    if actual_crc != expected_crc {
+      return Err("zip entry CRC-32 mismatch")
+    }
 
     let mode = if is_unix && (unix_mode & 511) != 0 {
       unix_mode & 511

@@ -29,7 +29,7 @@ pub async fn generate(alphabet: String, size: Int) -> Result[String, String] eff
   let round = step(alphabet, size)?
   let mut pool: Array[Int] = []
   for attempt in 0..<64 {
-    pool = pool.concat((await Random.bytes(round))?)
+    pool = pool.concat(await Random.bytes(round)?)
     match from_random(alphabet, size, pool)? {
       Some(id) => return Ok(id),
       None => {},

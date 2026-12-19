@@ -139,7 +139,9 @@ pub fn point(row: Row) -> Result[Point, String] {
 pub fn analyze(text: String, estimate: Bool) -> Result[Spectrum, String] {
   let rows: Array[Row] = Csv.decode(text)?
   validate(rows)?
-  if estimate && rows.len() < 3 { return Err("RC fit requires at least three frequencies") }
+  if estimate && rows.len() < 3 {
+    return Err("RC fit requires at least three frequencies")
+  }
   let fit = if estimate { Some(fit_validated(rows)?) } else { None }
   Ok(Spectrum { points: rows.iter().map(plot_point).collect(), fit: fit })
 }
@@ -238,9 +240,9 @@ pub fn fit(initial: Circuit, rows: Array[Row], weighting: Weighting) -> Result[E
   let weights = match weighting {
     Uniform => rows.iter().map(fn(r: Row) { 1.0 }).collect(),
     Modulus => rows.iter().map(fn(r: Row) {
-        let m = measured(r).abs().value()
-        1.0 / (m * m)
-      }).collect(),
+      let m = measured(r).abs().value()
+      1.0 / (m * m)
+    }).collect(),
     Coefficients(w) => w,
   }
   let f = rows.iter().map(fn(r: Row) { r.frequency_hz }).collect()
@@ -248,15 +250,15 @@ pub fn fit(initial: Circuit, rows: Array[Row], weighting: Weighting) -> Result[E
   let y = rows.iter().map(fn(r: Row) { r.imag_ohm }).collect()
   let (values, errors, re, im, rms, count) = Eis.fit(p.ops, p.values, f, x, y, weights)?
   let residuals = (0..<rows.len()).map(fn(i: Int) {
-      Complex(Quantity[F64, Ohm](re[i]), Quantity[F64, Ohm](im[i]))
-    }).collect()
+    Complex(Quantity[F64, Ohm](re[i]), Quantity[F64, Ohm](im[i]))
+  }).collect()
   Ok(Estimate {
-      parameters: restore(initial, values, 0).0,
-      standard_errors: restore(initial, errors, 0).0,
-      residuals: residuals,
-      rms: Quantity[F64, Ohm](rms),
-      iterations: count,
-    })
+    parameters: restore(initial, values, 0).0,
+    standard_errors: restore(initial, errors, 0).0,
+    residuals: residuals,
+    rms: Quantity[F64, Ohm](rms),
+    iterations: count,
+  })
 }
 
 impl Circuit {

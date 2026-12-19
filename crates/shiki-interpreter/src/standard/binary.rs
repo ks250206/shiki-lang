@@ -22,7 +22,10 @@ fn parse_uuid(s: &str) -> Data<Uuid> {
 
 // Both std.bytes and Fs.lines decode strictly. In particular, ISO-8859-1
 // must retain the C1 controls, unlike the WHATWG label "latin1".
+// `Bytes` converts UTF-8 and Latin-1 in bytetext.rs; here they serve
+// `Fs.lines`, which wasm does not have.
 #[derive(Clone, Copy)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) enum TextEncoding {
     Utf8,
     Latin1,
@@ -79,26 +82,10 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         Ok(if y.is_nan() { f32::NAN } else { y })
     };
     let s = match name {
-        "Bytes.utf8" => return array_slice(input(BYTE_LIMIT)?.as_bytes()),
-        "Bytes.from_utf8" => TextEncoding::Utf8.decode(bytes(&a[0])?)?,
-        "Bytes.from_latin1" => TextEncoding::Latin1.decode(bytes(&a[0])?)?,
+        // Bytes.utf8, from_utf8, from_latin1 and to_latin1 live in
+        // bytetext.rs, which needs no Cargo dependency (ADR 0291).
         "Bytes.from_windows1252" => TextEncoding::Windows1252.decode(bytes(&a[0])?)?,
         "Bytes.from_shift_jis" => TextEncoding::ShiftJis.decode(bytes(&a[0])?)?,
-        "Bytes.to_latin1" => {
-            let s = input(BYTE_LIMIT)?;
-            if s.is_ascii() {
-                return array_slice(s.as_bytes());
-            }
-            let mut out = Vec::with_capacity(s.len());
-            for ch in s.chars() {
-                let code = ch as u32;
-                if code > 0xFF {
-                    return Err("character outside Latin-1".into());
-                }
-                out.push(code as u8);
-            }
-            return array_slice(&out);
-        }
         "Bytes.to_windows1252" => {
             let s = input(BYTE_LIMIT)?;
             let (out, _, unmappable) = encoding_rs::WINDOWS_1252.encode(s);

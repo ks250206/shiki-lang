@@ -30,18 +30,26 @@ pub enum Declaration {
 pub enum ViolationKind {
   EntrySignatureMismatch,
   EdgeToEntry,
+  // A logical tail loop needs one site, no nested calls or effects and no unwind.
+  InvalidTailLoop,
   MissingTerminator,
   UndefinedValue,
   MissingEntry,
+  // A trait method declaration marker that does not fit its function.
+  InvalidDeclaration,
+  // A direct call, closure or environment names a declaration.
+  DeclarationTarget(Int),
   DuplicateDefinition,
   ValueOutOfRange,
   DominanceViolation,
   UnknownBlock(Int),
   UnknownModule(Int),
   UnknownFunction(Int),
+  InvalidEnvironment(Int),
   UnknownAdt(Int),
   UnknownTrait(Int),
   UnknownEffect(Int),
+  HostOperationHandled(Int),
   UnknownVariant(Int),
   UnknownField(Int),
   SpanOutOfRange,
@@ -57,6 +65,18 @@ pub enum ViolationKind {
   DuplicateCase(Int),
   NonExhaustiveSwitch(Int),
   UndeclaredEffect(Int),
+  // A value borrowed from a `local` parameter leaves the call (ADR 0268).
+  LocalEscape,
+  // A cleanup handler declares parameters (ADR 0269, #468).
+  HandlerParams,
+  // `resume` where ordinary control flow reaches from entry, or that no
+  // cleanup handler reaches.
+  ResumeOutsideHandler,
+  // `return` in a block reached through a cleanup handler.
+  ReturnInHandler,
+  // The block's handler leads back to a handler whose region contains it,
+  // or an ordinary edge re-enters a handler from inside its region.
+  UnwindCycle,
 }
 
 // `function` is None for a top-level declaration (`declaration`); `index`
@@ -136,7 +156,13 @@ fn ty_violations(p: ir.Program, t: ir.Ty, scope: Option[Int]) -> Array[Violation
       out = out.concat(ty_violations(p, result, scope))
       out.concat(effects_violations(p, r))
     },
-    ir.Ty.Environment(f) => if !ir.below(f, p.functions.len()) { [ViolationKind.UnknownFunction(f)] } else { [] },
+    ir.Ty.Environment(f) => {
+      if !ir.below(f, p.functions.len()) {
+        return [ViolationKind.UnknownFunction(f)]
+      }
+      let params = p.functions[f].signature.params
+      if params.is_empty() || params[0].ty != t { [ViolationKind.InvalidEnvironment(f)] } else { [] }
+    },
     _ => [],
   }
 }
@@ -205,7 +231,18 @@ fn check_declarations(p: ir.Program) -> Array[Violation] {
     out = out.concat(span_check(p, Declaration.Trait(i), t.span))
   }
   for (i, e) in p.operations.iter().enumerate() {
-    out = out.concat(span_check(p, Declaration.Operation(i), e.span))
+    let d = Declaration.Operation(i)
+    out = out.concat(span_check(p, d, e.item.span))
+    match e.signature {
+      Some((params, ret)) => {
+        for t in params.push(ret) {
+          for k in ty_violations(p, t, None) {
+            out = out.push(at_declaration(d, e.item.span, k))
+          }
+        }
+      },
+      None => {},
+    }
   }
   for (i, adt) in p.adts.iter().enumerate() {
     out = out.concat(check_adt(p, Declaration.Adt(i), adt))
@@ -253,13 +290,22 @@ struct Site {
 }
 
 // One function under check: the definitions of the first pass and the
-// immediate dominator of each block (None when unreachable from entry).
+// immediate dominator of each node of the split graph (see
+// `split_dominators`; None when unreachable from entry).
 struct Check {
   program: ir.Program,
   id: Int,
   function: ir.Function,
   defs: Map[Int, (Site, ir.Ty)],
   idom: Array[Option[Int]],
+  // `borrow_summary` of the program, shared by every function.
+  borrows: Array[Bool],
+  // Blocks ordinary edges reach from entry, and blocks reached through a
+  // cleanup handler (ADR 0269).
+  normal: Array[Bool],
+  unwinding: Array[Bool],
+  // Blocks whose handler or ordinary edges close an unwind cycle.
+  cyclic: Array[Bool],
 }
 
 fn located(c: Check, block: Option[Int], index: Option[Int], s: ir.Span, reports: Array[Report]) -> Array[Violation] {
@@ -295,10 +341,10 @@ fn span_in_range(c: Check, s: ir.Span) -> Array[Report] {
   }
 }
 
-fn check_function(p: ir.Program, id: Int, f: ir.Function) -> Array[Violation] {
+fn check_function(p: ir.Program, id: Int, f: ir.Function, borrows: Array[Bool]) -> Array[Violation] {
   let sig = f.signature
   let empty: Map[Int, (Site, ir.Ty)] = Map.new()
-  let mut c = Check { program: p, id, function: f, defs: empty, idom: [] }
+  let mut c = Check { program: p, id, function: f, defs: empty, idom: [], borrows, normal: [], unwinding: [], cyclic: [] }
   let mut head = span_in_range(c, sig.item.span)
   if !ir.below(sig.module_id, p.modules.len()) {
     head = head.concat(report(None, ViolationKind.UnknownModule(sig.module_id)))
@@ -308,19 +354,136 @@ fn check_function(p: ir.Program, id: Int, f: ir.Function) -> Array[Violation] {
     let rs = span_in_range(c, param.item.span).concat(closed_ty(c, param.ty))
     out = out.concat(located(c, None, None, param.item.span, rs))
   }
+  for t in f.captures {
+    out = out.concat(located(c, None, None, sig.item.span, closed_ty(c, t)))
+  }
+  match f.instance {
+    Some(inst) => {
+      for t in inst.types {
+        out = out.concat(located(c, None, None, sig.item.span, closed_ty(c, t)))
+      }
+    },
+    None => {},
+  }
+  if f.kind != ir.FunctionKind.Plain || !f.captures.is_empty() {
+    out = out.concat(located(c, None, None, sig.item.span, closed_ty(c, ir.Ty.Environment(id))))
+  }
   let tail = closed_ty(c, sig.result).concat(closed_effects(c, sig.row))
   out = out.concat(located(c, None, None, sig.item.span, tail))
-  if f.blocks.is_empty() {
-    return out.concat(located(c, None, None, sig.item.span, report(None, ViolationKind.MissingEntry)))
+  match f.declaration {
+    Some((t, slot)) => {
+      // A trait method declaration has no body by design (ADR 0265).
+      if f.blocks.is_empty() {
+        return out.concat(located(c, None, None, sig.item.span, check_declaration(c, t, slot)))
+      }
+      out = out.concat(located(c, None, None, sig.item.span, report(None, ViolationKind.InvalidDeclaration)))
+    },
+    None => {
+      if f.blocks.is_empty() {
+        return out.concat(located(c, None, None, sig.item.span, report(None, ViolationKind.MissingEntry)))
+      }
+    },
+  }
+  if invalid_tail_loop(f.blocks) {
+    out = out.concat(located(c, None, None, sig.item.span, report(None, ViolationKind.InvalidTailLoop)))
   }
   let (defs, registered) = register_definitions(c)
   c.defs = defs
-  c.idom = dominators(f.blocks)
+  c.idom = split_dominators(f.blocks)
+  c.cyclic = unwind_cycles(f.blocks)
+  c.normal = reach(f.blocks, [0], false)
+  let mut handlers: Array[Int] = []
+  for block in f.blocks {
+    match block.unwind {
+      Some(h) => {
+        handlers = handlers.push(h)
+      },
+      None => {},
+    }
+  }
+  c.unwinding = reach(f.blocks, handlers, true)
   out = out.concat(registered)
   for (b, block) in f.blocks.iter().enumerate() {
     out = out.concat(check_block(c, b, block))
   }
+  // Borrows are traced only through otherwise well-formed functions.
+  if out.is_empty() {
+    out = local_escapes(c)
+  }
   out
+}
+
+// The receiver is the trait's object and the slot is the position among
+// that trait's declarations in function order.
+fn check_declaration(c: Check, t: Int, slot: Int) -> Array[Report] {
+  if !ir.below(t, c.program.traits.len()) {
+    return report(None, ViolationKind.UnknownTrait(t))
+  }
+  let params = c.function.signature.params
+  let mut position = 0
+  for i in 0..<c.id {
+    if declares(c.program.functions[i], t) {
+      position += 1
+    }
+  }
+  if params.is_empty() || params[0].ty != ir.Ty.Dyn(t, []) || slot != position {
+    report(None, ViolationKind.InvalidDeclaration)
+  } else {
+    []
+  }
+}
+
+fn declares(f: ir.Function, t: Int) -> Bool {
+  match f.declaration {
+    Some((d, _)) => d == t,
+    None => false,
+  }
+}
+
+// Reports a direct use of a declaration, which only `Callee.Dyn` may target.
+fn declaration_target(c: Check, value: Option[Int], f: Int) -> Array[Report] {
+  if c.program.functions[f].declaration.is_some() {
+    report(value, ViolationKind.DeclarationTarget(f))
+  } else {
+    []
+  }
+}
+
+fn is_tail_jump(t: Option[ir.Terminator]) -> Bool {
+  match t {
+    Some(term) => match term.kind {
+      ir.Exit.TailJump(_) => true,
+      _ => false,
+    },
+    None => false,
+  }
+}
+
+fn is_call_or_perform(op: ir.Op) -> Bool {
+  match op {
+    ir.Op.Call(_, _, _) => true,
+    ir.Op.Perform(_, _) => true,
+    _ => false,
+  }
+}
+
+fn invalid_tail_loop(blocks: Array[ir.Block]) -> Bool {
+  let mut tails = 0
+  let mut forbidden = false
+  for b in blocks {
+    if is_tail_jump(b.terminator) {
+      tails += 1
+    }
+    if b.unwind.is_some() {
+      forbidden = true
+    }
+    for inst in b.instructions {
+      if is_call_or_perform(inst.op) {
+        forbidden = true
+      }
+    }
+  }
+  tails > 1 || (tails == 1 && forbidden)
 }
 
 fn register_definitions(c: Check) -> (Map[Int, (Site, ir.Ty)], Array[Violation]) {
@@ -380,6 +543,23 @@ fn check_block(c: Check, b: Int, block: ir.Block) -> Array[Violation] {
     let rs = span_in_range(c, d.span).concat(closed_ty(c, d.ty))
     out = out.concat(located(c, Some(b), None, d.span, rs))
   }
+  match block.unwind {
+    Some(h) => {
+      let rs = if h == 0 {
+        report(None, ViolationKind.EdgeToEntry)
+      } else {
+        match c.function.blocks.get(h) {
+          None => report(None, ViolationKind.UnknownBlock(h)),
+          Some(t) => if t.params.is_empty() { [] } else { report(None, ViolationKind.HandlerParams) },
+        }
+      }
+      out = out.concat(located(c, Some(b), None, block.span, rs))
+    },
+    None => {},
+  }
+  if c.cyclic[b] {
+    out = out.concat(located(c, Some(b), None, block.span, report(None, ViolationKind.UnwindCycle)))
+  }
   for (i, inst) in block.instructions.iter().enumerate() {
     let r = inst.result
     let rs = span_in_range(c, r.span).concat(closed_ty(c, r.ty)).concat(check_op(c, b, i + 1, inst.op, r.ty, r.id))
@@ -405,12 +585,17 @@ fn use_value(c: Check, b: Int, position: Int, v: Int) -> (Option[ir.Ty], Array[R
     Some((site, t)) => {
       let available = if site.block == b {
         site.position < position
-      } else if c.idom[b].is_none() {
+      } else if c.idom[entry_node(b)].is_none() {
         // Unreachable users: any definition elsewhere is vacuously
         // dominating; see ADR 0261.
         true
+      } else if site.position == 0 {
+        // A parameter is defined on entering its block.
+        dominates(c.idom, entry_node(site.block), entry_node(b))
       } else {
-        strictly_dominates(c.idom, site.block, b)
+        // An instruction result exists only once its block's body ran; a
+        // trap enters the handler from the block's entry.
+        dominates(c.idom, body_node(site.block), entry_node(b))
       }
       if available {
         (Some(t), [])
@@ -430,18 +615,19 @@ fn uses(c: Check, b: Int, position: Int, vs: Array[Int]) -> Array[Report] {
   out
 }
 
-fn strictly_dominates(idom: Array[Option[Int]], d: Int, b: Int) -> Bool {
+// Whether split node `d` dominates split node `b` (both reachable).
+fn dominates(idom: Array[Option[Int]], d: Int, b: Int) -> Bool {
   let mut b = b
   loop {
+    if b == d {
+      return true
+    }
     match idom[b] {
       None => return false,
       Some(parent) => {
         if parent == b {
           // Entry.
           return false
-        }
-        if parent == d {
-          return true
         }
         b = parent
       },
@@ -639,7 +825,122 @@ fn literal_ty(l: ir.Literal) -> ir.Ty {
     ir.Literal.Unit => ir.Ty.Unit,
     ir.Literal.Int(_) => ir.Ty.Int,
     ir.Literal.Bool(_) => ir.Ty.Bool,
+    ir.Literal.F64(_) => ir.Ty.F64,
+    ir.Literal.Char(_) => ir.Ty.Char,
   }
+}
+
+// The type of a definition, without using it.
+fn peek(c: Check, v: Int) -> Option[ir.Ty] {
+  match c.defs.get(v) {
+    Some((_, t)) => Some(t),
+    None => None,
+  }
+}
+
+fn is_ordered(t: Option[ir.Ty]) -> Bool {
+  match t {
+    Some(ir.Ty.F64) => true,
+    Some(ir.Ty.Char) => true,
+    _ => false,
+  }
+}
+
+// One kind of the intrinsic table as a type, with `any` for `Any`.
+fn kind_ty(k: String, any: ir.Ty) -> ir.Ty {
+  if k == "Unit" {
+    ir.Ty.Unit
+  } else if k == "Int" {
+    ir.Ty.Int
+  } else if k == "Bool" {
+    ir.Ty.Bool
+  } else if k == "F64" {
+    ir.Ty.F64
+  } else if k == "Char" {
+    ir.Ty.Char
+  } else if k == "String" {
+    ir.Ty.String
+  } else if k == "Bytes" {
+    ir.Ty.Array(ir.Ty.Int)
+  } else {
+    any
+  }
+}
+
+// `intrinsic::opaque`: whether `t` holds a function, environment, trait
+// object, open parameter or Never, which the structural intrinsics refuse.
+fn opaque(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty]) -> (Bool, Array[ir.Ty]) {
+  match t {
+    ir.Ty.Function(_, _, _) => (true, seen),
+    ir.Ty.Environment(_) => (true, seen),
+    ir.Ty.Dyn(_, _) => (true, seen),
+    ir.Ty.Param(_) => (true, seen),
+    ir.Ty.Never => (true, seen),
+    ir.Ty.Array(e) => opaque(p, e, seen),
+    ir.Ty.Slice(e) => opaque(p, e, seen),
+    ir.Ty.Adt(id, args) => {
+      if seen.contains(t) {
+        return (false, seen)
+      }
+      let mut seen = seen.push(t)
+      let adt = match p.adts.get(id) {
+        Some(a) => a,
+        None => return (true, seen),
+      }
+      let mut fields: Array[ir.Field] = []
+      match adt.shape {
+        ir.Shape.Record(fs) => {
+          fields = fs
+        },
+        ir.Shape.Enum(vs) => {
+          for variant in vs {
+            fields = fields.concat(variant.fields)
+          }
+        },
+      }
+      for f in fields {
+        let (found, more) = opaque(p, subst(f.ty, args), seen)
+        seen = more
+        if found {
+          return (true, seen)
+        }
+      }
+      (false, seen)
+    },
+    _ => (false, seen),
+  }
+}
+
+// Fixed operand types, or one shared type `T` without functions for the
+// structural intrinsics (ADR 0288).
+fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[Int], t: ir.Ty, result: Int) -> Array[Report] {
+  let r = Some(result)
+  let (kinds, out_kind, _) = match ir.intrinsic(name) {
+    Some(k) => k,
+    None => return uses(c, b, position, args),
+  }
+  let generic = kinds.get(0) == Some("Any")
+  let first = match args.get(0) {
+    Some(v) => peek(c, v),
+    None => None,
+  }
+  let any = match first {
+    Some(ft) => if generic { ft } else { ir.Ty.Unit },
+    None => ir.Ty.Unit,
+  }
+  let mut out: Array[Report] = []
+  // `value.nests` takes any type.
+  if generic && name != "value.nests" {
+    let (found, _) = opaque(c.program, any, [])
+    if found {
+      out = out.concat(shape(args.get(0), "value without functions", any))
+    }
+  }
+  let mut params: Array[ir.Ty] = []
+  for k in kinds {
+    params = params.push(kind_ty(k, any))
+  }
+  out.concat(args_against(c, b, position, args, params, r)).concat(same(r, kind_ty(out_kind, any), t))
 }
 
 fn is_sequence(t: ir.Ty) -> Bool {
@@ -658,8 +959,83 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
     ir.Op.Literal(l) => same(r, literal_ty(l), t),
     ir.Op.CheckedAdd(x, y) => expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int)).concat(same(r, ir.Ty.Int, t)),
     ir.Op.CheckedDiv(x, y) => expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int)).concat(same(r, ir.Ty.Int, t)),
+    ir.Op.CheckedSub(x, y) => expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int)).concat(same(r, ir.Ty.Int, t)),
+    ir.Op.CheckedMul(x, y) => expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int)).concat(same(r, ir.Ty.Int, t)),
+    ir.Op.CheckedRem(x, y) => expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int)).concat(same(r, ir.Ty.Int, t)),
+    ir.Op.CheckedNeg(x) => expect(c, b, position, x, ir.Ty.Int).concat(same(r, ir.Ty.Int, t)),
+    ir.Op.Not(x) => expect(c, b, position, x, ir.Ty.Bool).concat(same(r, ir.Ty.Bool, t)),
+    ir.Op.Compare(cmp, x, y) => {
+      // Orderings take Ints; equality takes two scalars of one type.
+      // `F64` and `Char` order too (ADR 0288).
+      let rs = if ir.is_ordering(cmp) && !is_ordered(peek(c, x)) {
+        expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int))
+      } else {
+        let (left, us) = use_value(c, b, position, x)
+        match left {
+          Some(lt) => {
+            let scalar = lt == ir.Ty.Unit || lt == ir.Ty.Int || lt == ir.Ty.Bool || lt == ir.Ty.F64 || lt == ir.Ty.Char
+            let bad = if scalar { [] } else { shape(Some(x), "scalar", lt) }
+            us.concat(bad).concat(expect(c, b, position, y, lt))
+          },
+          None => {
+            let (_, vs) = use_value(c, b, position, y)
+            us.concat(vs)
+          },
+        }
+      }
+      rs.concat(same(r, ir.Ty.Bool, t))
+    },
     ir.Op.Call(target, args, row) => check_call(c, b, position, target, args, row, t, result),
-    ir.Op.Perform(e, args) => uses(c, b, position, args).concat(performed(c, e)),
+    ir.Op.Handle(e, body, handler) => {
+      let (known, reports) = effect_known(c, e)
+      let mut out = reports
+      let sig = if known { c.program.operations[e].signature } else { None }
+      if known && sig.is_none() {
+        out = out.concat(report(None, ViolationKind.HostOperationHandled(e)))
+      }
+      for (v, is_body) in [(body, true), (handler, false)] {
+        let (found, rs) = use_value(c, b, position, v)
+        out = out.concat(rs)
+        match found {
+          Some(ir.Ty.Function(params, res, row)) => {
+            if is_body {
+              out = out.concat(arity(r, 0, params.len())).concat(same(r, res, t))
+            } else {
+              match sig {
+                Some((expected, ret)) => {
+                  out = out.concat(arity(Some(v), expected.len(), params.len()))
+                  if expected.len() == params.len() {
+                    for (i, a) in expected.iter().enumerate() {
+                      out = out.concat(same(Some(v), a, params[i]))
+                    }
+                  }
+                  out = out.concat(same(Some(v), ret, res))
+                },
+                None => {},
+              }
+            }
+            for op in ir.ascending(row.operations) {
+              if !is_body || op != e {
+                out = out.concat(declared_by_caller(c, op))
+              }
+            }
+          },
+          Some(other) => {
+            out = out.concat(shape(Some(v), "function", other))
+          },
+          None => {},
+        }
+      }
+      out
+    },
+    ir.Op.Perform(e, args) => {
+      let sig = if ir.below(e, c.program.operations.len()) { c.program.operations[e].signature } else { None }
+      let rs = match sig {
+        Some((params, ret)) => args_against(c, b, position, args, params, r).concat(same(r, ret, t)),
+        None => uses(c, b, position, args),
+      }
+      rs.concat(performed(c, e))
+    },
     ir.Op.Record(fields) => check_record(c, b, position, fields, t, result),
     ir.Op.Field(v, field) => {
       let (found, rs) = use_value(c, b, position, v)
@@ -746,24 +1122,147 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
         None => out,
       }
     },
-    ir.Op.Environment(f, captures) => {
-      let out = uses(c, b, position, captures)
-      let (known, rs) = function_known(c, f)
-      if known {
-        out.concat(rs).concat(same(r, ir.Ty.Environment(f), t))
-      } else {
-        out.concat(rs)
+    ir.Op.Text(_) => same(r, ir.Ty.String, t),
+    ir.Op.ByteLength(v) => {
+      let (found, rs) = use_value(c, b, position, v)
+      let mut out = rs
+      match found {
+        Some(ir.Ty.String) => {},
+        Some(ir.Ty.StrView) => {},
+        Some(other) => {
+          out = out.concat(shape(Some(v), "string", other))
+        },
+        None => {},
+      }
+      out.concat(same(r, ir.Ty.Int, t))
+    },
+    ir.Op.Update(source, index, value) => {
+      let (source_ty, rs) = use_value(c, b, position, source)
+      let out = rs.concat(expect(c, b, position, index, ir.Ty.Int))
+      out.concat(array_with(c, b, position, source, source_ty, value, t, result))
+    },
+    ir.Op.Push(source, value) => {
+      let (source_ty, rs) = use_value(c, b, position, source)
+      rs.concat(array_with(c, b, position, source, source_ty, value, t, result))
+    },
+    ir.Op.Concat(x, y) => expect(c, b, position, x, ir.Ty.String).concat(expect(c, b, position, y, ir.Ty.String)).concat(same(r, ir.Ty.String, t)),
+    ir.Op.Own(v) => {
+      let (found, rs) = use_value(c, b, position, v)
+      match found {
+        Some(ir.Ty.Slice(e)) => rs.concat(same(r, ir.Ty.Array(e), t)),
+        Some(ir.Ty.StrView) => rs.concat(same(r, ir.Ty.String, t)),
+        Some(other) => rs.concat(shape(Some(v), "view", other)),
+        None => rs,
       }
     },
-    ir.Op.Capture(env, _) => {
+    ir.Op.Environment(f, captures) => {
+      let (found, more) = function_known(c, f)
+      let target = if found { declaration_target(c, r, f) } else { [] }
+      let known = found && target.is_empty()
+      let rs = more.concat(target)
+      if known && t == ir.Ty.Environment(f) {
+        rs.concat(args_against(c, b, position, captures, c.program.functions[f].captures, r))
+      } else {
+        let out = rs.concat(uses(c, b, position, captures))
+        if known { out.concat(same(r, ir.Ty.Environment(f), t)) } else { out }
+      }
+    },
+    ir.Op.Capture(env, field) => {
       let (found, rs) = use_value(c, b, position, env)
       match found {
-        Some(ir.Ty.Environment(_)) => rs,
+        Some(ir.Ty.Environment(f)) => {
+          if !ir.below(f, c.program.functions.len()) {
+            return rs
+          }
+          let fields = c.program.functions[f].captures
+          if ir.below(field, fields.len()) {
+            rs.concat(same(r, fields[field], t))
+          } else {
+            rs.concat(report(r, ViolationKind.UnknownField(field)))
+          }
+        },
         Some(other) => rs.concat(shape(Some(env), "environment", other)),
         None => rs,
       }
     },
     ir.Op.Closure(f, env) => check_closure(c, b, position, f, env, t, r),
+    ir.Op.MakeDyn(value, methods) => check_make_dyn(c, b, position, value, methods, t, result),
+    ir.Op.Intrinsic(name, args) => check_intrinsic(c, b, position, name, args, t, result),
+  }
+}
+
+fn rest_ty(sig: ir.Signature) -> ir.Ty {
+  let mut params: Array[ir.Ty] = []
+  for i in 1..<sig.params.len() {
+    params = params.push(sig.params[i].ty)
+  }
+  ir.Ty.Function(params, sig.result, sig.row)
+}
+
+// `methods` implements, in order, every declaration of the result's trait
+// for the value's type. The value is concrete: a trait object is two
+// words, `make_dyn` wraps one (ADR 0265).
+fn check_make_dyn(c: Check, b: Int, position: Int, value: Int, methods: Array[Int], t: ir.Ty, result: Int) -> Array[Report] {
+  let r = Some(result)
+  let (found, rs) = use_value(c, b, position, value)
+  let mut out = rs
+  let trait_id = match t {
+    ir.Ty.Dyn(id, _) => id,
+    _ => return out.concat(shape(r, "dyn", t)),
+  }
+  match found {
+    Some(ir.Ty.Dyn(id, args)) => return out.concat(shape(Some(value), "concrete value", ir.Ty.Dyn(id, args))),
+    _ => {},
+  }
+  let mut declarations: Array[ir.Function] = []
+  for g in c.program.functions {
+    if declares(g, trait_id) {
+      declarations = declarations.push(g)
+    }
+  }
+  if declarations.len() != methods.len() {
+    return out.concat(arity(r, declarations.len(), methods.len()))
+  }
+  for (k, m) in methods.iter().enumerate() {
+    let (known, more) = function_known(c, m)
+    out = out.concat(more)
+    if !known {
+      continue
+    }
+    let decl = declarations[k]
+    let imp = c.program.functions[m]
+    if imp.blocks.is_empty() || imp.declaration.is_some() {
+      out = out.concat(shape(r, "method implementation", t))
+      continue
+    }
+    if imp.signature.params.is_empty() {
+      out = out.concat(arity(r, decl.signature.params.len(), 0))
+      continue
+    }
+    match found {
+      Some(ft) => {
+        out = out.concat(same(Some(value), imp.signature.params[0].ty, ft))
+      },
+      None => {},
+    }
+    out = out.concat(same(r, rest_ty(decl.signature), rest_ty(imp.signature)))
+  }
+  out
+}
+
+// `Update` and `Push`: an array source, an element of its element type,
+// and a result of the source's type.
+fn array_with(c: Check, b: Int, position: Int, source: Int, source_ty: Option[ir.Ty], value: Int, t: ir.Ty, result: Int) -> Array[Report] {
+  match source_ty {
+    Some(ir.Ty.Array(e)) => expect(c, b, position, value, e).concat(same(Some(result), ir.Ty.Array(e), t)),
+    Some(other) => {
+      let (_, rs) = use_value(c, b, position, value)
+      shape(Some(source), "array", other).concat(rs)
+    },
+    None => {
+      let (_, rs) = use_value(c, b, position, value)
+      rs
+    },
   }
 }
 
@@ -773,6 +1272,10 @@ fn check_closure(c: Check, b: Int, position: Int, f: Int, env: Int, t: ir.Ty, r:
   let mut out = rs.concat(more)
   if !known {
     return out
+  }
+  let target = declaration_target(c, r, f)
+  if !target.is_empty() {
+    return out.concat(target)
   }
   let expected_env = ir.Ty.Environment(f)
   match env_ty {
@@ -817,9 +1320,11 @@ fn check_call(c: Check, b: Int, position: Int, target: ir.Callee, args: Array[In
   let mut callee: Option[Callee] = None
   match target {
     ir.Callee.Direct(f) => {
-      let (known, rs) = function_known(c, f)
+      let (found, rs) = function_known(c, f)
       out = out.concat(rs)
-      if known {
+      let target = if found { declaration_target(c, r, f) } else { [] }
+      out = out.concat(target)
+      if found && target.is_empty() {
         callee = Some(callee_of(c.program.functions[f].signature, 0))
       }
     },
@@ -840,7 +1345,19 @@ fn check_call(c: Check, b: Int, position: Int, target: ir.Callee, args: Array[In
       let (found, rs) = use_value(c, b, position, receiver)
       out = out.concat(rs)
       match found {
-        Some(ir.Ty.Dyn(_, _)) => {},
+        Some(ir.Ty.Dyn(id, args)) => {
+          // An object call targets the declaration of its trait's method,
+          // never a body (ADR 0265).
+          if ir.below(method, c.program.functions.len()) {
+            let m = c.program.functions[method]
+            let object = ir.Ty.Dyn(id, args)
+            if m.declaration.is_none() {
+              out = out.concat(shape(r, "trait method declaration", object))
+            } else if !m.signature.params.is_empty() {
+              out = out.concat(same(Some(receiver), m.signature.params[0].ty, object))
+            }
+          }
+        },
         Some(other) => {
           out = out.concat(shape(Some(receiver), "dyn", other))
         },
@@ -926,8 +1443,13 @@ fn check_record(c: Check, b: Int, position: Int, fields: Array[(Int, Int)], t: i
 
 fn check_exit(c: Check, b: Int, position: Int, e: ir.Exit) -> Array[Report] {
   match e {
-    ir.Exit.Return(v) => expect(c, b, position, v, c.function.signature.result),
+    ir.Exit.Return(v) => {
+      let rs = expect(c, b, position, v, c.function.signature.result)
+      if c.unwinding[b] { rs.concat(report(Some(v), ViolationKind.ReturnInHandler)) } else { rs }
+    },
+    ir.Exit.Resume => if c.normal[b] || !c.unwinding[b] { report(None, ViolationKind.ResumeOutsideHandler) } else { [] },
     ir.Exit.Jump(target) => check_edge(c, b, position, target, []),
+    ir.Exit.TailJump(target) => check_edge(c, b, position, target, []),
     ir.Exit.Branch(condition, yes, no) => expect(c, b, position, condition, ir.Ty.Bool).concat(check_edge(c, b, position, yes, [])).concat(check_edge(c, b, position, no, [])),
     ir.Exit.Switch(value, cases, default) => check_switch(c, b, position, value, cases, default),
     _ => [],
@@ -1040,13 +1562,45 @@ fn check_edge(c: Check, b: Int, position: Int, e: ir.Edge, implicit: Array[ir.Ty
 
 // ---- dominators -----------------------------------------------------------
 
-// Successor blocks in exit order, including out-of-range targets.
+// Successor blocks in exit order, then the cleanup handler, including
+// out-of-range targets.
 fn successors(block: ir.Block) -> Array[Int] {
+  let out = ordinary(block)
+  match block.unwind {
+    Some(h) => out.push(h),
+    None => out,
+  }
+}
+
+// The blocks reached from `starts` in any number of steps: along ordinary
+// edges only, or along handlers too when `all`.
+fn reach(blocks: Array[ir.Block], starts: Array[Int], all: Bool) -> Array[Bool] {
+  let n = blocks.len()
+  let mut seen: Array[Bool] = []
+  for _ in 0..<n {
+    seen = seen.push(false)
+  }
+  let mut stack = starts
+  while !stack.is_empty() {
+    let b = stack[stack.len() - 1]
+    stack = stack.slice(0, stack.len() - 1).unwrap()
+    if !ir.below(b, n) || seen[b] {
+      continue
+    }
+    seen[b] = true
+    let next = if all { successors(blocks[b]) } else { ordinary(blocks[b]) }
+    stack = stack.concat(next)
+  }
+  seen
+}
+
+fn ordinary(block: ir.Block) -> Array[Int] {
   match block.terminator {
     None => [],
     Some(t) => {
       match t.kind {
         ir.Exit.Jump(e) => [e.target],
+        ir.Exit.TailJump(e) => [e.target],
         ir.Exit.Branch(_, yes, no) => [yes.target, no.target],
         ir.Exit.Switch(_, cases, default) => {
           let mut out: Array[Int] = []
@@ -1064,22 +1618,159 @@ fn successors(block: ir.Block) -> Array[Int] {
   }
 }
 
-// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm". Entry
-// is its own immediate dominator; unreachable blocks get None.
-pub fn dominators(blocks: Array[ir.Block]) -> Array[Option[Int]] {
-  let n = blocks.len()
-  if n == 0 {
-    return []
+// The in-range targets among `ts`.
+fn in_range(ts: Array[Int], n: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for t in ts {
+    if ir.below(t, n) {
+      out = out.push(t)
+    }
   }
-  let mut succ: Array[Array[Int]] = []
+  out
+}
+
+// The in-range cleanup handler of `block`, if any.
+fn handler_of(block: ir.Block, n: Int) -> Option[Int] {
+  match block.unwind {
+    Some(h) => if ir.below(h, n) { Some(h) } else { None },
+    None => None,
+  }
+}
+
+// The blocks reached from `start` along ordinary edges.
+fn ordinary_region(blocks: Array[ir.Block], start: Int) -> Array[Bool] {
+  reach(blocks, [start], false)
+}
+
+// Per block, whether it closes an unwind cycle: its handler leads back,
+// through the handler graph, to a handler whose ordinary region contains
+// the block, or one of its ordinary edges enters a handler whose region
+// contains it. The handler graph has an edge `h -> h'` when a block of
+// `h`'s region names `h'` as its handler.
+fn unwind_cycles(blocks: Array[ir.Block]) -> Array[Bool] {
+  let n = blocks.len()
+  let mut no: Array[Bool] = []
+  for _ in 0..<n {
+    no = no.push(false)
+  }
+  let mut is_handler = no
   for block in blocks {
-    let mut ss: Array[Int] = []
-    for s in successors(block) {
-      if ir.below(s, n) {
-        ss = ss.push(s)
+    match handler_of(block, n) {
+      Some(h) => {
+        is_handler[h] = true
+      },
+      None => {},
+    }
+  }
+  let mut region: Array[Array[Bool]] = []
+  for h in 0..<n {
+    region = region.push(if is_handler[h] { ordinary_region(blocks, h) } else { no })
+  }
+  // The handler graph.
+  let mut inner: Array[Array[Int]] = []
+  for h in 0..<n {
+    let mut hs: Array[Int] = []
+    for x in 0..<n {
+      if region[h][x] {
+        match handler_of(blocks[x], n) {
+          Some(h2) => {
+            hs = hs.push(h2)
+          },
+          None => {},
+        }
       }
     }
-    succ = succ.push(ss)
+    inner = inner.push(hs)
+  }
+  // `reaches[a][h]`: handler `h` is `a` or reached from it.
+  let mut reaches: Array[Array[Bool]] = []
+  for a in 0..<n {
+    let mut seen = no
+    if is_handler[a] {
+      let mut stack = [a]
+      while !stack.is_empty() {
+        let h = stack[stack.len() - 1]
+        stack = stack.slice(0, stack.len() - 1).unwrap()
+        if !seen[h] {
+          seen[h] = true
+          stack = stack.concat(inner[h])
+        }
+      }
+    }
+    reaches = reaches.push(seen)
+  }
+  let mut out: Array[Bool] = []
+  for x in 0..<n {
+    let mut cyclic = false
+    match handler_of(blocks[x], n) {
+      Some(h2) => {
+        for h in 0..<n {
+          if region[h][x] && reaches[h2][h] {
+            cyclic = true
+          }
+        }
+      },
+      None => {},
+    }
+    for t in in_range(ordinary(blocks[x]), n) {
+      if is_handler[t] && region[t][x] {
+        cyclic = true
+      }
+    }
+    out = out.push(cyclic)
+  }
+  out
+}
+
+// The entry and body nodes of block `b` in the split graph.
+fn entry_node(b: Int) -> Int {
+  2 * b
+}
+
+fn body_node(b: Int) -> Int {
+  2 * b + 1
+}
+
+// Dominators of the split graph: block `b` becomes `entry_node(b)`, where
+// its parameters are defined, and `body_node(b)`, past its instructions.
+// The entry node leads to the body node and, when `b` has a handler `h`,
+// to the entry node of `h`: a trap anywhere in `b` enters `h` before any of
+// `b`'s results exist. The body node leads to the entry node of each
+// ordinary successor.
+pub fn split_dominators(blocks: Array[ir.Block]) -> Array[Option[Int]] {
+  let n = blocks.len()
+  let mut succ: Array[Array[Int]] = []
+  for block in blocks {
+    let head = match handler_of(block, n) {
+      Some(h) => [succ.len() + 1, entry_node(h)],
+      None => [succ.len() + 1],
+    }
+    let mut tail: Array[Int] = []
+    for t in in_range(ordinary(block), n) {
+      tail = tail.push(entry_node(t))
+    }
+    succ = succ.push(head).push(tail)
+  }
+  dominators_of(succ)
+}
+
+// Dominators of the block graph, handlers included.
+pub fn dominators(blocks: Array[ir.Block]) -> Array[Option[Int]] {
+  let n = blocks.len()
+  let mut succ: Array[Array[Int]] = []
+  for block in blocks {
+    succ = succ.push(in_range(successors(block), n))
+  }
+  dominators_of(succ)
+}
+
+// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm", over a
+// graph whose node 0 is the entry and whose successors are in range. Entry
+// is its own immediate dominator; unreachable nodes get None.
+fn dominators_of(succ: Array[Array[Int]]) -> Array[Option[Int]] {
+  let n = succ.len()
+  if n == 0 {
+    return []
   }
   // Iterative depth-first postorder from entry.
   let mut order: Array[Int] = []
@@ -1216,10 +1907,328 @@ fn sorted(vs: Array[Violation]) -> Array[Violation] {
 // verified.
 pub fn verify(p: ir.Program) -> Array[Violation] {
   let mut out = check_declarations(p)
+  let borrows = borrow_summary(p)
   for (i, f) in p.functions.iter().enumerate() {
-    out = out.concat(check_function(p, i, f))
+    out = out.concat(check_function(p, i, f, borrows))
   }
   sorted(out)
+}
+
+// ---- local borrows (ADR 0268) ----------------------------------------------
+
+// `seq::Borrows`: per ADT, whether its own fields can hold a borrow
+// whatever its type arguments: a view, a function value or a trait object
+// at any depth, directly or through another ADT. The least fixed point over
+// the ADT reference graph, built once per program in time linear in the
+// declarations, so no query walks a declaration twice (a DAG of `n` levels
+// of two fields costs one visit per field, not `2^n`). A cycle without a
+// borrow-capable leaf holds none.
+fn borrow_summary(p: ir.Program) -> Array[Bool] {
+  let n = p.adts.len()
+  let mut intrinsic: Array[Bool] = []
+  let mut users: Array[Array[Int]] = []
+  for _ in 0..<n {
+    intrinsic = intrinsic.push(false)
+    users = users.push([])
+  }
+  let mut work: Array[Int] = []
+  for (a, adt) in p.adts.iter().enumerate() {
+    let mut fields: Array[ir.Field] = []
+    match adt.shape {
+      ir.Shape.Record(fs) => {
+        fields = fs
+      },
+      ir.Shape.Enum(vs) => {
+        for v in vs {
+          fields = fields.concat(v.fields)
+        }
+      },
+    }
+    let mut direct = false
+    let mut names: Array[Int] = []
+    for f in fields {
+      let (found, more) = leaves(p, f.ty, names)
+      names = more
+      if found {
+        direct = true
+      }
+    }
+    let mut noted: Set[Int] = Set.new()
+    for b in names {
+      if ir.below(b, n) && !noted.contains(b) {
+        noted = noted.insert(b)
+        users[b] = users[b].push(a)
+      }
+    }
+    if direct {
+      intrinsic[a] = true
+      work = work.push(a)
+    }
+  }
+  let mut k = 0
+  while k < work.len() {
+    let b = work[k]
+    k += 1
+    for a in users[b] {
+      if !intrinsic[a] {
+        intrinsic[a] = true
+        work = work.push(a)
+      }
+    }
+  }
+  intrinsic
+}
+
+// Leaves of `t` without entering any ADT declaration: whether it holds a
+// borrow-capable type directly (or an unknown ADT), and every ADT it names
+// appended to `names`.
+fn leaves(p: ir.Program, t: ir.Ty, names: Array[Int]) -> (Bool, Array[Int]) {
+  match t {
+    ir.Ty.Slice(_) => (true, names),
+    ir.Ty.StrView => (true, names),
+    ir.Ty.Function(_, _, _) => (true, names),
+    ir.Ty.Environment(_) => (true, names),
+    ir.Ty.Dyn(_, _) => (true, names),
+    ir.Ty.Array(e) => leaves(p, e, names),
+    ir.Ty.Adt(id, args) => {
+      let mut found = !ir.below(id, p.adts.len())
+      let mut out = names.push(id)
+      for a in args {
+        let (more_found, more) = leaves(p, a, out)
+        out = more
+        if more_found {
+          found = true
+        }
+      }
+      (found, out)
+    },
+    _ => (false, names),
+  }
+}
+
+// `Borrows::may_borrow`: a view, a function value or a type containing one.
+fn may_borrow(c: Check, t: ir.Ty) -> Bool {
+  let (found, names) = leaves(c.program, t, [])
+  if found {
+    return true
+  }
+  for id in names {
+    match c.borrows.get(id) {
+      Some(b) => {
+        if b {
+          return true
+        }
+      },
+      None => return true,
+    }
+  }
+  false
+}
+
+// `seq::operands`, in operand order.
+fn operands(op: ir.Op) -> Array[Int] {
+  match op {
+    ir.Op.Literal(_) => [],
+    ir.Op.Text(_) => [],
+    ir.Op.CheckedAdd(x, y) => [x, y],
+    ir.Op.CheckedDiv(x, y) => [x, y],
+    ir.Op.CheckedSub(x, y) => [x, y],
+    ir.Op.CheckedMul(x, y) => [x, y],
+    ir.Op.CheckedRem(x, y) => [x, y],
+    ir.Op.Compare(_, x, y) => [x, y],
+    ir.Op.CheckedNeg(v) => [v],
+    ir.Op.Not(v) => [v],
+    ir.Op.Index(x, y) => [x, y],
+    ir.Op.Push(x, y) => [x, y],
+    ir.Op.Concat(x, y) => [x, y],
+    ir.Op.Call(target, args, _) => {
+      match target {
+        ir.Callee.Direct(_) => args,
+        ir.Callee.Closure(v) => [v].concat(args),
+        ir.Callee.Dyn(v, _) => [v].concat(args),
+      }
+    },
+    ir.Op.Handle(_, body, handler) => [body, handler],
+    ir.Op.Perform(_, vs) => vs,
+    ir.Op.Variant(_, vs) => vs,
+    ir.Op.Array(vs) => vs,
+    ir.Op.Environment(_, vs) => vs,
+    ir.Op.Record(fields) => {
+      let mut out: Array[Int] = []
+      for (_, v) in fields {
+        out = out.push(v)
+      }
+      out
+    },
+    ir.Op.Field(v, _) => [v],
+    ir.Op.IsVariant(v, _) => [v],
+    ir.Op.Length(v) => [v],
+    ir.Op.ByteLength(v) => [v],
+    ir.Op.Own(v) => [v],
+    ir.Op.Closure(_, v) => [v],
+    ir.Op.Capture(v, _) => [v],
+    ir.Op.MakeDyn(v, _) => [v],
+    ir.Op.Intrinsic(_, vs) => vs,
+    ir.Op.View(x, y, z) => [x, y, z],
+    ir.Op.Update(x, y, z) => [x, y, z],
+  }
+}
+
+fn is_call(op: ir.Op) -> Bool {
+  match op {
+    ir.Op.Call(_, _, _) => true,
+    _ => false,
+  }
+}
+
+// Parameters of the edge's target that receive a borrowing value: the
+// first `skip` from the switch value `implicit`, the rest from the args.
+fn edge_flow(c: Check, set: Set[Int], e: ir.Edge, skip: Int, implicit: Option[Int]) -> Set[Int] {
+  let mut out = set
+  match c.function.blocks.get(e.target) {
+    None => {},
+    Some(block) => {
+      let payload = match implicit {
+        Some(v) => set.contains(v),
+        None => false,
+      }
+      for (k, d) in block.params.iter().enumerate() {
+        if k < skip {
+          if payload && may_borrow(c, d.ty) {
+            out = out.insert(d.id)
+          }
+        } else {
+          match e.args.get(k - skip) {
+            Some(arg) => {
+              if out.contains(arg) && may_borrow(c, d.ty) {
+                out = out.insert(d.id)
+              }
+            },
+            None => {},
+          }
+        }
+      }
+    },
+  }
+  out
+}
+
+fn exit_flow(c: Check, set: Set[Int], e: ir.Exit) -> Set[Int] {
+  match e {
+    ir.Exit.Jump(edge) => edge_flow(c, set, edge, 0, None),
+    ir.Exit.TailJump(edge) => edge_flow(c, set, edge, 0, None),
+    ir.Exit.Branch(_, yes, no) => edge_flow(c, edge_flow(c, set, yes, 0, None), no, 0, None),
+    ir.Exit.Switch(v, cases, default) => {
+      let mut out = set
+      for case in cases {
+        let n = match c.function.blocks.get(case.edge.target) {
+          Some(block) => block.params.len(),
+          None => 0,
+        }
+        let skip = if n > case.edge.args.len() { n - case.edge.args.len() } else { 0 }
+        out = edge_flow(c, out, case.edge, skip, Some(v))
+      }
+      match default {
+        Some(edge) => edge_flow(c, out, edge, 0, None),
+        None => out,
+      }
+    },
+    _ => set,
+  }
+}
+
+fn escape(c: Check, b: Int, index: Int, v: Int, s: ir.Span) -> Violation {
+  Violation { function: Some(c.id), declaration: None, block: Some(b), index: Some(index), value: Some(v), span: s, kind: ViolationKind.LocalEscape }
+}
+
+// `seq::local_escapes`: every place a value that may borrow from a `local`
+// parameter leaves the call, through a return, a parameter that is not
+// `local`, a function value, a dynamic method or an operation.
+fn local_escapes(c: Check) -> Array[Violation] {
+  let f = c.function
+  let p = c.program
+  let mut set: Set[Int] = Set.new()
+  for (k, d) in f.blocks[0].params.iter().enumerate() {
+    match f.signature.params.get(k) {
+      Some(param) => {
+        if param.is_local && may_borrow(c, d.ty) {
+          set = set.insert(d.id)
+        }
+      },
+      None => {},
+    }
+  }
+  if set.is_empty() {
+    return []
+  }
+  let mut changed = true
+  while changed {
+    let before = set.len()
+    for block in f.blocks {
+      for inst in block.instructions {
+        if !is_call(inst.op) && may_borrow(c, inst.result.ty) {
+          for v in operands(inst.op) {
+            if set.contains(v) {
+              set = set.insert(inst.result.id)
+            }
+          }
+        }
+      }
+      match block.terminator {
+        Some(t) => {
+          set = exit_flow(c, set, t.kind)
+        },
+        None => {},
+      }
+    }
+    changed = set.len() != before
+  }
+  let mut out: Array[Violation] = []
+  for (b, block) in f.blocks.iter().enumerate() {
+    for (index, inst) in block.instructions.iter().enumerate() {
+      let mut leaving: Array[Int] = []
+      match inst.op {
+        ir.Op.Call(ir.Callee.Direct(callee), args, _) => {
+          for (k, arg) in args.iter().enumerate() {
+            let local = match p.functions.get(callee) {
+              Some(g) => match g.signature.params.get(k) {
+                Some(q) => q.is_local,
+                None => false,
+              },
+              None => false,
+            }
+            if !local {
+              leaving = leaving.push(arg)
+            }
+          }
+        },
+        ir.Op.Call(_, _, _) => {
+          leaving = operands(inst.op)
+        },
+        ir.Op.Perform(_, _) => {
+          leaving = operands(inst.op)
+        },
+        _ => {},
+      }
+      for v in leaving {
+        if set.contains(v) {
+          out = out.push(escape(c, b, index, v, inst.result.span))
+        }
+      }
+    }
+    match block.terminator {
+      Some(t) => match t.kind {
+        ir.Exit.Return(v) => {
+          if set.contains(v) {
+            out = out.push(escape(c, b, block.instructions.len(), v, t.span))
+          }
+        },
+        _ => {},
+      },
+      None => {},
+    }
+  }
+  out
 }
 
 // ---- reports --------------------------------------------------------------
@@ -1235,17 +2244,22 @@ pub fn kind_text(k: ViolationKind) -> String {
   match k {
     ViolationKind.EntrySignatureMismatch => "EntrySignatureMismatch",
     ViolationKind.EdgeToEntry => "EdgeToEntry",
+    ViolationKind.InvalidTailLoop => "InvalidTailLoop",
     ViolationKind.MissingTerminator => "MissingTerminator",
     ViolationKind.UndefinedValue => "UndefinedValue",
     ViolationKind.MissingEntry => "MissingEntry",
+    ViolationKind.InvalidDeclaration => "InvalidDeclaration",
+    ViolationKind.DeclarationTarget(f) => "DeclarationTarget(f" + ir.index_text(f) + ")",
     ViolationKind.DuplicateDefinition => "DuplicateDefinition",
     ViolationKind.ValueOutOfRange => "ValueOutOfRange",
     ViolationKind.DominanceViolation => "DominanceViolation",
     ViolationKind.UnknownBlock(b) => "UnknownBlock(b" + ir.index_text(b) + ")",
     ViolationKind.UnknownModule(m) => "UnknownModule(m" + ir.index_text(m) + ")",
+    ViolationKind.InvalidEnvironment(f) => "InvalidEnvironment(f" + ir.index_text(f) + ")",
     ViolationKind.UnknownFunction(f) => "UnknownFunction(f" + ir.index_text(f) + ")",
     ViolationKind.UnknownAdt(a) => "UnknownAdt(a" + ir.index_text(a) + ")",
     ViolationKind.UnknownTrait(t) => "UnknownTrait(tr" + ir.index_text(t) + ")",
+    ViolationKind.HostOperationHandled(e) => "HostOperationHandled(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownEffect(e) => "UnknownEffect(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownVariant(v) => "UnknownVariant(#" + ir.index_text(v) + ")",
     ViolationKind.UnknownField(f) => "UnknownField(." + ir.index_text(f) + ")",
@@ -1261,6 +2275,11 @@ pub fn kind_text(k: ViolationKind) -> String {
     ViolationKind.DuplicateCase(v) => "DuplicateCase(#" + ir.index_text(v) + ")",
     ViolationKind.NonExhaustiveSwitch(v) => "NonExhaustiveSwitch(#" + ir.index_text(v) + ")",
     ViolationKind.UndeclaredEffect(e) => "UndeclaredEffect(e" + ir.index_text(e) + ")",
+    ViolationKind.LocalEscape => "LocalEscape",
+    ViolationKind.HandlerParams => "HandlerParams",
+    ViolationKind.ResumeOutsideHandler => "ResumeOutsideHandler",
+    ViolationKind.ReturnInHandler => "ReturnInHandler",
+    ViolationKind.UnwindCycle => "UnwindCycle",
   }
 }
 
@@ -1317,7 +2336,7 @@ pub fn describe(text: String) -> Array[String] {
     } else {
       ir.Exit.Branch(0, ir.Edge { target: targets[0], args: [] }, ir.Edge { target: targets[1], args: [] })
     }
-    ir.Block { span: s, params: [], instructions: [], terminator: Some(ir.Terminator { span: s, kind }) }
+    ir.Block { span: s, params: [], instructions: [], terminator: Some(ir.Terminator { span: s, kind }), unwind: None }
   }
   // Diamond 0 -> {1, 2} -> 3, a loop 3 <-> 4, 5 unreachable, and an
   // out-of-range target that must be ignored.

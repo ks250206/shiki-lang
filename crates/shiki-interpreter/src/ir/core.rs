@@ -2,37 +2,71 @@
 //! are the function arguments. All definitions share one function-wide space.
 use super::*;
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiftedKind {
+    Lambda,
+    FunctionItem,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Function {
     pub signature: Signature,
+    /// Direct call retaining lambda depth diagnostics (ADR 0284).
+    #[serde(default)] // Core emitted before ADR 0284 has no direct lambdas.
+    pub(crate) direct_lambda: bool,
+    pub lifted: Option<core::LiftedKind>,
+    /// `Some((trait, slot))` marks the bodiless declaration of that trait's
+    /// `slot`-th method: the only function without blocks, the only target
+    /// of `Callee::Dyn`, and one row of the table `Op::MakeDyn` supplies.
+    /// Its first parameter is the trait object (ADR 0265).
+    pub declaration: Option<(TraitId, usize)>,
     pub blocks: Vec<BasicBlock>,
+    /// The generic template and closed type arguments this specialization
+    /// came from; `None` for functions without type parameters.
+    pub instance: Option<Instance>,
+    /// Field types of this lifted function’s environment, in capture order.
+    pub captures: Vec<IrTy>,
     next_value: usize,
 }
 
-#[derive(Debug)]
+/// Provenance of a monomorphized function: the HIR function (an index into
+/// the HIR program, not into Core) and its type arguments in parameter order.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Instance {
+    pub source: FnId,
+    pub types: Vec<IrTy>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct BasicBlock {
     pub span: Span,
     pub params: Vec<Definition>,
     pub instructions: Vec<Instruction>,
     /// None only during construction. Verification must reject open blocks.
     pub terminator: Option<Terminator>,
+    /// The cleanup handler (ADR 0269, #468). A trap raised by any
+    /// instruction or exit of this block, including inside a callee, enters
+    /// the handler without arguments. The first trap stays in flight, and
+    /// later traps are dropped, until an [`Exit::Resume`] raises it again.
+    /// The handler may use only values available at entry to this block.
+    pub unwind: Option<BlockId>,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Definition {
     pub id: ValueId,
     pub ty: IrTy,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Instruction {
     pub result: Definition,
     pub op: Op,
 }
 
 /// Arguments are transferred simultaneously to the destination parameters.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Edge {
     pub target: BlockId,
     pub args: Vec<ValueId>,
@@ -40,22 +74,24 @@ pub struct Edge {
 
 /// A match implicitly prepends all payload fields in declaration order
 /// to edge.args. Only the destination parameters name those fields.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct SwitchCase {
     pub variant: VariantId,
     pub edge: Edge,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Terminator {
     pub span: Span,
     pub kind: Exit,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub enum Exit {
     Return(ValueId),
     Jump(Edge),
+    /// Logical self-call at the terminator span, reusing the physical frame (ADR 0281).
+    TailJump(Edge),
     Branch {
         condition: ValueId,
         then_: Edge,
@@ -67,14 +103,20 @@ pub enum Exit {
         /// No implicit arguments. May be absent only for exhaustive cases.
         default: Option<Edge>,
     },
+    /// Raise a runtime trap at the terminator span, as a contract check
+    /// does (`SHK-R004`, #468). It enters the block's handler, if any.
     Trap {
         code: String,
         message: String,
     },
     Unreachable,
+    /// Raise the trap in flight again: enter this block's handler, or leave
+    /// the function with it. Only blocks reached through a handler may
+    /// resume, and they may not return (ADR 0269, #468).
+    Resume,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub enum Callee {
     Direct(FnId),
     Closure(ValueId),
@@ -83,35 +125,121 @@ pub enum Callee {
 
 /// Members are declaration indices relative to the aggregate or variant.
 /// Captures use the lifted function's logical environment field order.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub enum Op {
     Literal(Literal),
     CheckedAdd(ValueId, ValueId),
     CheckedDiv(ValueId, ValueId),
+    /// Int `-`, `*` and `%` with the evaluator's overflow and zero-divisor
+    /// traps (#465).
+    CheckedSub(ValueId, ValueId),
+    CheckedMul(ValueId, ValueId),
+    CheckedRem(ValueId, ValueId),
+    /// Int unary `-`: traps on `Int.MIN` (#465).
+    CheckedNeg(ValueId),
+    /// Ordering on Int; `Eq`/`Ne` on two scalars of one type (#465).
+    Compare(Compare, ValueId, ValueId),
+    /// Bool `!` (#465).
+    Not(ValueId),
     Call {
         target: Callee,
         args: Vec<ValueId>,
         effects: Effects,
     },
+    /// Invoke body under a scoped operation binding (ADR 0280).
+    Handle(EffectOpId, ValueId, ValueId),
     Perform(EffectOpId, Vec<ValueId>),
     Record(Vec<(FieldId, ValueId)>),
     Field(ValueId, FieldId),
     Variant(VariantId, Vec<ValueId>),
     IsVariant(ValueId, VariantId),
     Array(Vec<ValueId>),
+    /// Elements of an array or slice, chars of a string or view.
     Length(ValueId),
     Index(ValueId, ValueId),
+    /// Elements or chars `start..<end` of the source, sharing its storage.
     View {
         source: ValueId,
         start: ValueId,
         end: ValueId,
     },
+    /// A string constant (ADR 0268).
+    Text(String),
+    /// UTF-8 bytes of a string or view.
+    ByteLength(ValueId),
+    /// A logically new array equal to `source` but at `index`. Values are
+    /// never changed in place: an alias of `source` keeps the old elements
+    /// (ADR 0268). A target reuses the storage only when it owns it alone.
+    Update {
+        source: ValueId,
+        index: ValueId,
+        value: ValueId,
+    },
+    /// A logically new array with `value` appended.
+    Push(ValueId, ValueId),
+    /// A new string, the left text followed by the right.
+    Concat(ValueId, ValueId),
+    /// An owned copy of a view: `to_array` of a slice, `to_string` of a
+    /// string view.
+    Own(ValueId),
     Environment(FnId, Vec<ValueId>),
     Capture(ValueId, FieldId),
     Closure(FnId, ValueId),
+    /// Pair a value with the implementation of the result's trait for its
+    /// type: `methods[i]` implements the trait's i-th declaration, in
+    /// declaration (FnId) order. A logical table, not an address.
+    MakeDyn {
+        value: ValueId,
+        methods: Vec<FnId>,
+    },
+    /// A primitive operation of `F64`, `Char` or strings, or a structural
+    /// comparison or text of a value (ADR 0288).
+    Intrinsic(super::intrinsic::Intrinsic, Vec<ValueId>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The scalar comparisons of [`Op::Compare`].
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Compare {
+    /// The source operator, as `==` or `<=`.
+    pub fn of(op: &str) -> Option<Self> {
+        Some(match op {
+            "==" => Self::Eq,
+            "!=" => Self::Ne,
+            "<" => Self::Lt,
+            "<=" => Self::Le,
+            ">" => Self::Gt,
+            ">=" => Self::Ge,
+            _ => return None,
+        })
+    }
+
+    /// Whether only Int operands are allowed (orderings).
+    pub fn ordering(self) -> bool {
+        !matches!(self, Self::Eq | Self::Ne)
+    }
+
+    pub fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Ne => "ne",
+            Self::Lt => "lt",
+            Self::Le => "le",
+            Self::Gt => "gt",
+            Self::Ge => "ge",
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrapClass {
     /// Preserve occurrence, order and span, including potential divergence.
     Semantic,
@@ -119,7 +247,7 @@ pub enum TrapClass {
     Resource,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
     Total,
     MayTrap(TrapClass),
@@ -132,7 +260,7 @@ impl Op {
     /// even with a closed empty row, so never speculate them.
     pub fn behavior(&self) -> Behavior {
         match self {
-            Self::Perform(..) => Behavior::Effectful,
+            Self::Handle(..) | Self::Perform(..) => Behavior::Effectful,
             Self::Call { effects, .. }
                 if effects.tail.is_some() || !effects.operations.is_empty() =>
             {
@@ -141,28 +269,86 @@ impl Op {
             Self::Call { .. }
             | Self::CheckedAdd(..)
             | Self::CheckedDiv(..)
+            | Self::CheckedSub(..)
+            | Self::CheckedMul(..)
+            | Self::CheckedRem(..)
+            | Self::CheckedNeg(..)
             | Self::Index(..)
-            | Self::View { .. } => Behavior::MayTrap(TrapClass::Semantic),
+            | Self::View { .. }
+            | Self::Update { .. } => Behavior::MayTrap(TrapClass::Semantic),
             Self::Record(_)
             | Self::Variant(..)
             | Self::Array(_)
+            | Self::Push(..)
+            | Self::Concat(..)
+            | Self::Own(_)
             | Self::Environment(..)
-            | Self::Closure(..) => Behavior::MayTrap(TrapClass::Resource),
+            | Self::Closure(..)
+            | Self::MakeDyn { .. } => Behavior::MayTrap(TrapClass::Resource),
+            // `trap.text` records the text of the trap that follows it: its
+            // `Unit` result is never used, and it must never be deleted.
+            Self::Intrinsic(i, _) if i.records() => Behavior::Effectful,
+            Self::Intrinsic(i, _) if i.allocates() => Behavior::MayTrap(TrapClass::Resource),
+            Self::Intrinsic(..) => Behavior::Total,
             Self::Literal(_)
+            | Self::Compare(..)
+            | Self::Not(_)
             | Self::Field(..)
             | Self::IsVariant(..)
             | Self::Length(_)
+            | Self::ByteLength(_)
+            | Self::Text(_)
             | Self::Capture(..) => Behavior::Total,
         }
     }
 }
 
 impl Function {
+    /// Elide the synthetic forwarding frame for named function values. Check
+    /// the complete adapter shape, since callers can also construct Core by hand.
+    pub fn item_target(&self) -> Option<FnId> {
+        if self.lifted != Some(LiftedKind::FunctionItem) {
+            return None;
+        }
+        let [block] = self.blocks.as_slice() else {
+            return None;
+        };
+        let [call] = block.instructions.as_slice() else {
+            return None;
+        };
+        let Op::Call {
+            target: Callee::Direct(id),
+            args,
+            ..
+        } = &call.op
+        else {
+            return None;
+        };
+        let Exit::Return(v) = block.terminator.as_ref()?.kind else {
+            return None;
+        };
+        // A trait object argument is two words, which the shortcut cannot see.
+        let words = |t: &IrTy| !matches!(t, IrTy::Dyn(..));
+        (v == call.result.id
+            && words(&call.result.ty)
+            && block.params.iter().all(|p| words(&p.ty))
+            && args
+                .iter()
+                .copied()
+                .eq(block.params.iter().skip(1).map(|p| p.id)))
+        .then_some(*id)
+    }
+
     pub fn new(signature: Signature) -> Self {
         Self {
             signature,
             blocks: Vec::new(),
+            instance: None,
+            declaration: None,
             next_value: 0,
+            direct_lambda: false,
+            lifted: None,
+            captures: vec![],
         }
     }
 
@@ -181,8 +367,14 @@ impl Function {
             params,
             instructions: Vec::new(),
             terminator: None,
+            unwind: None,
         });
         id
+    }
+
+    /// Protect `block` with the cleanup handler `handler` (#468).
+    pub fn set_unwind(&mut self, block: BlockId, handler: Option<BlockId>) {
+        self.blocks[block.0].unwind = handler;
     }
 
     pub fn param(&self, block: BlockId, index: usize) -> ValueId {
@@ -205,6 +397,67 @@ impl Function {
         assert!(slot.is_none(), "closed block");
         *slot = Some(Terminator { span, kind });
     }
+}
+
+/// Check the shared JS, Rust and native subset before emitting any code.
+/// Check declarations too, since an unsupported type need not have a literal.
+pub fn check_portable_subset(p: &Program<Function>) -> Result<(), Unsupported> {
+    fn excluded(t: &IrTy) -> bool {
+        match t {
+            IrTy::F64 | IrTy::Char => true,
+            IrTy::Array(t) | IrTy::Slice(t) => excluded(t),
+            IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => ts.iter().any(excluded),
+            IrTy::Function(ts, r, _) => excluded(r) || ts.iter().any(excluded),
+            _ => false,
+        }
+    }
+    for a in &p.adts {
+        let bad = |f: &Field| excluded(&f.ty);
+        if match &a.shape {
+            Shape::Record(fs) => fs.iter().any(bad),
+            Shape::Enum(vs) => vs.iter().any(|(_, fs)| fs.iter().any(bad)),
+        } {
+            return Err(Unsupported {
+                span: a.item.span,
+                feature: "F64 or Char",
+            });
+        }
+    }
+    for f in &p.functions {
+        let s = &f.signature;
+        if excluded(&s.result)
+            || s.params.iter().any(|v| excluded(&v.ty))
+            || f.captures.iter().any(excluded)
+        {
+            return Err(Unsupported {
+                span: s.item.span,
+                feature: "F64 or Char",
+            });
+        }
+        for b in &f.blocks {
+            for i in &b.instructions {
+                if matches!(i.op, Op::Handle(..) | Op::Intrinsic(..)) {
+                    return Err(Unsupported {
+                        span: i.result.span,
+                        feature: "handler or intrinsic",
+                    });
+                }
+            }
+            for d in b
+                .params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+            {
+                if excluded(&d.ty) {
+                    return Err(Unsupported {
+                        span: d.span,
+                        feature: "F64 or Char",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

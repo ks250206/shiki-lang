@@ -21,7 +21,24 @@ pub fn dump_core(program: &Program<core::Function>) -> String {
         line(&mut out, format_args!("trait tr{i} {}", named(t)));
     }
     for (i, e) in program.operations.iter().enumerate() {
-        line(&mut out, format_args!("effect e{i} {}", named(e)));
+        let sig = e
+            .signature
+            .as_ref()
+            .map_or_else(String::new, |(params, ret)| {
+                format!(
+                    "({}) -> {}",
+                    params.iter().map(ty).collect::<Vec<_>>().join(", "),
+                    ty(ret)
+                )
+            });
+        line(
+            &mut out,
+            format_args!(
+                "effect e{i} {}{sig} {}",
+                quote(&e.item.name),
+                span(e.item.span)
+            ),
+        );
     }
     for (i, adt) in program.adts.iter().enumerate() {
         dump_adt(&mut out, i, adt);
@@ -92,6 +109,26 @@ fn dump_function(out: &mut String, index: usize, f: &core::Function) {
             effects(&sig.effects)
         ),
     );
+    if let Some(kind) = f.lifted {
+        let tag = match kind {
+            core::LiftedKind::Lambda => "lambda",
+            core::LiftedKind::FunctionItem => "item",
+        };
+        line(out, format_args!("  lifted {tag}"));
+    }
+    // Only specializations print this line, so v1 dumps of programs
+    // without generics are unchanged (ADR 0265).
+    if let Some(inst) = &f.instance {
+        let ts: Vec<_> = inst.types.iter().map(ty).collect();
+        line(
+            out,
+            format_args!("  instance h{} [{}]", inst.source.0, ts.join(", ")),
+        );
+    }
+    // A bodiless trait method declaration names its trait and slot.
+    if let Some((t, slot)) = f.declaration {
+        line(out, format_args!("  declares tr{}.{slot}", t.0));
+    }
     for (i, p) in sig.params.iter().enumerate() {
         let local = if p.local { " local" } else { "" };
         line(
@@ -99,8 +136,18 @@ fn dump_function(out: &mut String, index: usize, f: &core::Function) {
             format_args!("  param {i} {}: {}{local}", named(&p.item), ty(&p.ty)),
         );
     }
+    for (i, t) in f.captures.iter().enumerate() {
+        line(out, format_args!("  capture {i}: {}", ty(t)));
+    }
     for (b, block) in f.blocks.iter().enumerate() {
-        line(out, format_args!("  b{b} {}", span(block.span)));
+        // A protected block names its cleanup handler (ADR 0269).
+        match block.unwind {
+            Some(h) => line(
+                out,
+                format_args!("  b{b} {} unwind b{}", span(block.span), h.0),
+            ),
+            None => line(out, format_args!("  b{b} {}", span(block.span))),
+        }
         for p in &block.params {
             line(
                 out,
@@ -133,6 +180,7 @@ fn dump_exit(out: &mut String, exit: &Exit, at: Span) {
     let at = span(at);
     match exit {
         Exit::Return(v) => line(out, format_args!("    return v{} {at}", v.0)),
+        Exit::TailJump(e) => line(out, format_args!("    tail_jump {} {at}", edge(e))),
         Exit::Jump(e) => line(out, format_args!("    jump {} {at}", edge(e))),
         Exit::Branch {
             condition,
@@ -168,6 +216,7 @@ fn dump_exit(out: &mut String, exit: &Exit, at: Span) {
             format_args!("    trap {} {} {at}", quote(code), quote(message)),
         ),
         Exit::Unreachable => line(out, format_args!("    unreachable {at}")),
+        Exit::Resume => line(out, format_args!("    resume {at}")),
     }
 }
 
@@ -185,8 +234,18 @@ fn op(op: &Op) -> String {
         Op::Literal(Literal::Unit) => "const ()".into(),
         Op::Literal(Literal::Int(n)) => format!("const {n}"),
         Op::Literal(Literal::Bool(b)) => format!("const {b}"),
+        // Exact bits as a signed integer, and the scalar value (ADR 0288).
+        Op::Literal(Literal::F64(bits)) => format!("const f64 {}", *bits as i64),
+        Op::Literal(Literal::Char(c)) => format!("const char {}", *c as u32),
+        Op::Intrinsic(i, args) => format!("intrinsic {}({})", i.name(), values(args)),
         Op::CheckedAdd(a, b) => format!("checked_add v{}, v{}", a.0, b.0),
         Op::CheckedDiv(a, b) => format!("checked_div v{}, v{}", a.0, b.0),
+        Op::CheckedSub(a, b) => format!("checked_sub v{}, v{}", a.0, b.0),
+        Op::CheckedMul(a, b) => format!("checked_mul v{}, v{}", a.0, b.0),
+        Op::CheckedRem(a, b) => format!("checked_rem v{}, v{}", a.0, b.0),
+        Op::CheckedNeg(a) => format!("checked_neg v{}", a.0),
+        Op::Compare(c, a, b) => format!("{} v{}, v{}", c.mnemonic(), a.0, b.0),
+        Op::Not(a) => format!("not v{}", a.0),
         Op::Call {
             target,
             args,
@@ -199,6 +258,7 @@ fn op(op: &Op) -> String {
             };
             format!("call {callee}({}) {}", values(args), effects(row))
         }
+        Op::Handle(e, b, h) => format!("handle e{}(v{}, v{})", e.0, b.0, h.0),
         Op::Perform(e, args) => format!("perform e{}({})", e.0, values(args)),
         Op::Record(fields) => {
             let fs: Vec<_> = fields
@@ -216,9 +276,23 @@ fn op(op: &Op) -> String {
         Op::View { source, start, end } => {
             format!("view v{}, v{}, v{}", source.0, start.0, end.0)
         }
+        Op::Text(t) => format!("text {}", quote(t)),
+        Op::ByteLength(v) => format!("byte_length v{}", v.0),
+        Op::Update {
+            source,
+            index,
+            value,
+        } => format!("update v{}, v{}, v{}", source.0, index.0, value.0),
+        Op::Push(a, x) => format!("push v{}, v{}", a.0, x.0),
+        Op::Concat(a, b) => format!("concat v{}, v{}", a.0, b.0),
+        Op::Own(v) => format!("own v{}", v.0),
         Op::Environment(f, vs) => format!("environment f{}({})", f.0, values(vs)),
         Op::Capture(v, f) => format!("capture v{}.{}", v.0, f.0),
         Op::Closure(f, env) => format!("closure f{}, v{}", f.0, env.0),
+        Op::MakeDyn { value, methods } => {
+            let fs: Vec<_> = methods.iter().map(|f| format!("f{}", f.0)).collect();
+            format!("make_dyn v{} [{}]", value.0, fs.join(", "))
+        }
     }
 }
 
@@ -241,6 +315,8 @@ pub fn ty(t: &IrTy) -> String {
         IrTy::Int => "Int".into(),
         IrTy::Bool => "Bool".into(),
         IrTy::String => "String".into(),
+        IrTy::F64 => "F64".into(),
+        IrTy::Char => "Char".into(),
         IrTy::StrView => "StrView".into(),
         IrTy::Param(p) => format!("T{}", p.0),
         IrTy::Adt(id, ts) if ts.is_empty() => format!("a{}", id.0),

@@ -9,9 +9,13 @@ fn is_tchar(c: Char) -> Bool {
 }
 
 fn valid_token(s: String) -> Bool {
-  if s.is_empty() || s.len() > 128 { return false }
+  if s.is_empty() || s.len() > 128 {
+    return false
+  }
   for c in s.chars().collect() {
-    if !is_tchar(c) { return false }
+    if !is_tchar(c) {
+      return false
+    }
   }
   true
 }
@@ -33,7 +37,9 @@ fn split_unquoted(s: String, sep: Char) -> Result[Array[String], String] {
     let c = cs[i]
     if in_quotes {
       if c == '\\' {
-        if i + 1 >= cs.len() { return Err("unterminated escape in quoted string") }
+        if i + 1 >= cs.len() {
+          return Err("unterminated escape in quoted string")
+        }
         cur = cur + c.to_string() + cs[i + 1].to_string()
         i += 2
         continue
@@ -53,14 +59,18 @@ fn split_unquoted(s: String, sep: Char) -> Result[Array[String], String] {
     }
     i += 1
   }
-  if in_quotes { return Err("unterminated quoted string in media type") }
+  if in_quotes {
+    return Err("unterminated quoted string in media type")
+  }
   Ok(parts.push(cur))
 }
 
 fn unquote_param(raw: String) -> Result[String, String] {
   let t = raw.trim()
   if !t.starts_with("\"") {
-    if !valid_token(t) { return Err("invalid media type parameter value") }
+    if !valid_token(t) {
+      return Err("invalid media type parameter value")
+    }
     return Ok(t)
   }
   let cs = t.chars().collect()
@@ -75,7 +85,9 @@ fn unquote_param(raw: String) -> Result[String, String] {
       return Err("unexpected characters after closing quote in media type parameter")
     }
     if c == '\\' {
-      if i + 1 >= cs.len() { return Err("unterminated escape in quoted parameter") }
+      if i + 1 >= cs.len() {
+        return Err("unterminated escape in quoted parameter")
+      }
       out = out + cs[i + 1].to_string()
       i += 2
     } else {
@@ -87,12 +99,16 @@ fn unquote_param(raw: String) -> Result[String, String] {
 }
 
 fn format_param_value(v: String) -> String {
-  if valid_token(v) { return v }
+  if valid_token(v) {
+    return v
+  }
   "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 }
 
 pub fn parse(header: String) -> Result[MediaType, String] {
-  if header.byte_len() > 4096 { return Err("MediaType header too large") }
+  if header.byte_len() > 4096 {
+    return Err("MediaType header too large")
+  }
   let parts = split_unquoted(header, ';')?
   let main = parts[0].trim()
   let slash = main.find("/").ok_or("expected type/subtype in media type")?
@@ -111,7 +127,9 @@ pub fn parse(header: String) -> Result[MediaType, String] {
     let eq = seg.find("=").ok_or("expected key=value parameter in media type")?
     let k = seg.substring(0, eq).unwrap_or("").trim().to_lower()
     let v = unquote_param(seg.substring(eq + 1, seg.len()).unwrap_or(""))?
-    if !valid_token(k) { return Err("invalid media type parameter name: " + k) }
+    if !valid_token(k) {
+      return Err("invalid media type parameter name: " + k)
+    }
     params = params.push((k, v))
   }
   MediaType.try_from(kind, subtype, params)
@@ -125,7 +143,9 @@ impl MediaType {
   pub fn param(self: Self, name: String) -> Option[String] {
     let target = name.to_lower()
     for pair in self.params {
-      if pair.0 == target { return Some(pair.1) }
+      if pair.0 == target {
+        return Some(pair.1)
+      }
     }
     None
   }
@@ -144,8 +164,12 @@ impl MediaType {
 
   // Returns true if `self` matches `pattern` (supporting `*/*` and `type/*`).
   pub fn matches(self: Self, pattern: MediaType) -> Bool {
-    if pattern.kind == "*" && pattern.subtype == "*" { return true }
-    if pattern.kind == self.kind && pattern.subtype == "*" { return true }
+    if pattern.kind == "*" && pattern.subtype == "*" {
+      return true
+    }
+    if pattern.kind == self.kind && pattern.subtype == "*" {
+      return true
+    }
     pattern.kind == self.kind && pattern.subtype == self.subtype
   }
 }
@@ -153,41 +177,111 @@ impl MediaType {
 pub fn from_extension(ext: String) -> Option[String] {
   let mut e = ext.trim().to_lower()
   if e.starts_with(".") { e = e.substring(1, e.len()).unwrap_or("") }
-  if e == "html" || e == "htm" { return Some("text/html; charset=utf-8") }
-  if e == "css" { return Some("text/css; charset=utf-8") }
-  if e == "js" || e == "mjs" { return Some("text/javascript; charset=utf-8") }
-  if e == "json" { return Some("application/json") }
-  if e == "jsonl" || e == "ndjson" { return Some("application/x-ndjson") }
-  if e == "xml" { return Some("application/xml") }
-  if e == "svg" { return Some("image/svg+xml") }
-  if e == "txt" || e == "log" || e == "shiki" { return Some("text/plain; charset=utf-8") }
-  if e == "csv" { return Some("text/csv; charset=utf-8") }
-  if e == "tsv" { return Some("text/tab-separated-values; charset=utf-8") }
-  if e == "md" || e == "markdown" { return Some("text/markdown; charset=utf-8") }
-  if e == "toml" { return Some("application/toml") }
-  if e == "yaml" || e == "yml" { return Some("application/yaml") }
-  if e == "ini" || e == "cfg" { return Some("text/plain; charset=utf-8") }
-  if e == "wasm" { return Some("application/wasm") }
-  if e == "pdf" { return Some("application/pdf") }
-  if e == "png" { return Some("image/png") }
-  if e == "jpg" || e == "jpeg" { return Some("image/jpeg") }
-  if e == "gif" { return Some("image/gif") }
-  if e == "webp" { return Some("image/webp") }
-  if e == "avif" { return Some("image/avif") }
-  if e == "ico" { return Some("image/x-icon") }
-  if e == "zip" { return Some("application/zip") }
-  if e == "gz" || e == "gzip" { return Some("application/gzip") }
-  if e == "tar" { return Some("application/x-tar") }
-  if e == "mp3" { return Some("audio/mpeg") }
-  if e == "wav" { return Some("audio/wav") }
-  if e == "ogg" { return Some("audio/ogg") }
-  if e == "mp4" { return Some("video/mp4") }
-  if e == "webm" { return Some("video/webm") }
-  if e == "woff" { return Some("font/woff") }
-  if e == "woff2" { return Some("font/woff2") }
-  if e == "ttf" { return Some("font/ttf") }
-  if e == "otf" { return Some("font/otf") }
-  if e == "bin" || e == "octet-stream" { return Some("application/octet-stream") }
+  if e == "html" || e == "htm" {
+    return Some("text/html; charset=utf-8")
+  }
+  if e == "css" {
+    return Some("text/css; charset=utf-8")
+  }
+  if e == "js" || e == "mjs" {
+    return Some("text/javascript; charset=utf-8")
+  }
+  if e == "json" {
+    return Some("application/json")
+  }
+  if e == "jsonl" || e == "ndjson" {
+    return Some("application/x-ndjson")
+  }
+  if e == "xml" {
+    return Some("application/xml")
+  }
+  if e == "svg" {
+    return Some("image/svg+xml")
+  }
+  if e == "txt" || e == "log" || e == "shiki" {
+    return Some("text/plain; charset=utf-8")
+  }
+  if e == "csv" {
+    return Some("text/csv; charset=utf-8")
+  }
+  if e == "tsv" {
+    return Some("text/tab-separated-values; charset=utf-8")
+  }
+  if e == "md" || e == "markdown" {
+    return Some("text/markdown; charset=utf-8")
+  }
+  if e == "toml" {
+    return Some("application/toml")
+  }
+  if e == "yaml" || e == "yml" {
+    return Some("application/yaml")
+  }
+  if e == "ini" || e == "cfg" {
+    return Some("text/plain; charset=utf-8")
+  }
+  if e == "wasm" {
+    return Some("application/wasm")
+  }
+  if e == "pdf" {
+    return Some("application/pdf")
+  }
+  if e == "png" {
+    return Some("image/png")
+  }
+  if e == "jpg" || e == "jpeg" {
+    return Some("image/jpeg")
+  }
+  if e == "gif" {
+    return Some("image/gif")
+  }
+  if e == "webp" {
+    return Some("image/webp")
+  }
+  if e == "avif" {
+    return Some("image/avif")
+  }
+  if e == "ico" {
+    return Some("image/x-icon")
+  }
+  if e == "zip" {
+    return Some("application/zip")
+  }
+  if e == "gz" || e == "gzip" {
+    return Some("application/gzip")
+  }
+  if e == "tar" {
+    return Some("application/x-tar")
+  }
+  if e == "mp3" {
+    return Some("audio/mpeg")
+  }
+  if e == "wav" {
+    return Some("audio/wav")
+  }
+  if e == "ogg" {
+    return Some("audio/ogg")
+  }
+  if e == "mp4" {
+    return Some("video/mp4")
+  }
+  if e == "webm" {
+    return Some("video/webm")
+  }
+  if e == "woff" {
+    return Some("font/woff")
+  }
+  if e == "woff2" {
+    return Some("font/woff2")
+  }
+  if e == "ttf" {
+    return Some("font/ttf")
+  }
+  if e == "otf" {
+    return Some("font/otf")
+  }
+  if e == "bin" || e == "octet-stream" {
+    return Some("application/octet-stream")
+  }
   None
 }
 
@@ -214,10 +308,15 @@ fn param_values_equal(name: String, a: String, b: String) -> Bool {
 }
 
 fn range_matches(cand: MediaType, pattern: MediaType) -> Bool {
-  if !cand.matches(pattern) { return false }
+  if !cand.matches(pattern) {
+    return false
+  }
   for pair in range_params(pattern) {
     match cand.param(pair.0) {
-      Some(v) => { if !param_values_equal(pair.0, v, pair.1) { return false } },
+      Some(v) => { if !param_values_equal(pair.0, v, pair.1) {
+        return false
+      }
+      },
       None => return false,
     }
   }
@@ -225,8 +324,12 @@ fn range_matches(cand: MediaType, pattern: MediaType) -> Bool {
 }
 
 fn specificity(pattern: MediaType) -> Int {
-  if pattern.kind == "*" { return 0 }
-  if pattern.subtype == "*" { return 1 }
+  if pattern.kind == "*" {
+    return 0
+  }
+  if pattern.subtype == "*" {
+    return 1
+  }
   if range_params(pattern).is_empty() { 2 } else { 3 }
 }
 
@@ -241,13 +344,17 @@ fn parse_q_value(qs: String) -> Option[F64] {
 // Negotiate the best supported media type against an RFC 9110 Accept header.
 // Malformed ranges in the Accept header (such as legacy `*`) are safely ignored.
 pub fn negotiate(accept_header: String, supported: Array[String]) -> Result[Option[String], String] {
-  if supported.is_empty() { return Ok(None) }
+  if supported.is_empty() {
+    return Ok(None)
+  }
   let mut parsed_supported: Array[(String, MediaType)] = []
   for s in supported {
     parsed_supported = parsed_supported.push((s, parse(s)?))
   }
   let raw = accept_header.trim()
-  if raw.is_empty() { return Ok(Some(supported[0])) }
+  if raw.is_empty() {
+    return Ok(Some(supported[0]))
+  }
 
   let items = match split_unquoted(raw, ',') {
     Ok(xs) => xs,

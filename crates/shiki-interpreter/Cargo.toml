@@ -7,7 +7,10 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
-shiki-syntax.workspace = true
+shiki-rt.workspace = true
+shiki-syntax = { workspace = true, features = ["span-serde"] }
+wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
+wasm-encoder = { version = "0.245.1", default-features = false, features = ["std"] }
 stacker.workspace = true
 regex = "1"
 encoding_rs = "0.8"
@@ -33,6 +36,12 @@ webrtc = ["dep:str0m"]
 gpu = ["dep:wgpu", "dep:pollster"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+cranelift-codegen = { version = "0.138.2", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = "0.138.2"
+cranelift-jit = "0.138.2"
+cranelift-module = "0.138.2"
+cranelift-object = "0.138.2"
+cranelift-native = "0.138.2"
 clap = { version = "4.6", default-features = false, features = ["std", "string", "help", "usage", "error-context", "suggestions"] }
 clap_complete = "4.6"
 getrandom = "0.4"
@@ -59,7 +68,6 @@ rusqlite = {version = "0.44", features = ["bundled", "hooks", "limits"]}
 wasmi = "0.46"
 libloading = "0.8"
 wit-parser = "0.245"
-wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
 
 [dev-dependencies]
 rcgen = {version="0.14", default-features=false, features=["aws_lc_rs"]}
@@ -116,3 +124,83 @@ path = "tests/ir_lower.rs"
 [[test]]
 name = "ir_vm"
 path = "tests/ir_vm.rs"
+
+[[test]]
+name = "ir_mono"
+path = "tests/ir_mono.rs"
+
+[[test]]
+name = "ir_closure"
+path = "tests/ir_closure.rs"
+
+[[test]]
+name = "ir_seq"
+path = "tests/ir_seq.rs"
+
+[[test]]
+name = "ir_match"
+path = "tests/ir_match.rs"
+
+[[test]]
+name = "ir_cleanup"
+path = "tests/ir_cleanup.rs"
+
+[[test]]
+name = "ir_phase1c"
+path = "tests/ir_phase1c.rs"
+
+[[test]]
+name = "native_abi"
+path = "tests/native_abi.rs"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
+object = { version = "0.40", default-features = false, features = ["read"] }
+
+[[test]]
+name = "native_clif"
+path = "tests/native_clif.rs"
+
+[[test]]
+name = "native_jit"
+path = "tests/native_jit.rs"
+
+[build-dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
+cc = "1"
+
+[[test]]
+name = "native_composites"
+path = "tests/native_composites.rs"
+
+[[test]]
+name = "ir_opt_inline_tco"
+path = "tests/ir_opt_inline_tco.rs"
+
+[[test]]
+name = "ir_opt"
+path = "tests/ir_opt.rs"
+
+[[test]]
+name = "ir_opt_fusion_bounds"
+path = "tests/ir_opt_fusion_bounds.rs"
+
+[[test]]
+name = "ir_opt_escape"
+path = "tests/ir_opt_escape.rs"
+
+[[test]]
+name = "native_rc_elision"
+path = "tests/native_rc_elision.rs"
+
+[[test]]
+name = "native_opt_repr_simd"
+path = "tests/native_opt_repr_simd.rs"
+
+[[test]]
+name = "wasmgc"
+path = "tests/wasmgc.rs"
+
+[[test]]
+name = "ir_effects"
+path = "tests/ir_effects.rs"

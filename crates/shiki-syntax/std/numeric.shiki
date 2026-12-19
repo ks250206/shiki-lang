@@ -64,21 +64,21 @@ pub fn inf() -> F64
 // nodes 1, 3, 5 and the centre (QUADPACK qk15).
 fn kronrod_nodes() -> Array[F64] {
   [0.991455371120812639206854697526329, 0.949107912342758524526189684047851,
-   0.864864423359769072789712788640926, 0.741531185599394439863864773280788,
-   0.586087235467691130294144845693013, 0.405845151377397166906606412076961,
-   0.207784955007898467600689403773245, 0.0]
+    0.864864423359769072789712788640926, 0.741531185599394439863864773280788,
+    0.586087235467691130294144845693013, 0.405845151377397166906606412076961,
+    0.207784955007898467600689403773245, 0.0]
 }
 
 fn kronrod_weights() -> Array[F64] {
   [0.022935322010529224963732008058970, 0.063092092629978553290700663189204,
-   0.104790010322250183839876322541518, 0.140653259715525918745189590510238,
-   0.169004726639267902826583426598550, 0.190350578064785409913256402421014,
-   0.204432940075298892414161999234649, 0.209482141084727828012999174891714]
+    0.104790010322250183839876322541518, 0.140653259715525918745189590510238,
+    0.169004726639267902826583426598550, 0.190350578064785409913256402421014,
+    0.204432940075298892414161999234649, 0.209482141084727828012999174891714]
 }
 
 fn gauss_weights() -> Array[F64] {
   [0.129484966168869693270611432679082, 0.279705391489276667901467771423780,
-   0.381830050505118944950369775488975, 0.417959183673469387755102040816327]
+    0.381830050505118944950369775488975, 0.417959183673469387755102040816327]
 }
 
 // The integrand after the change of variables for `kind`:
@@ -140,9 +140,15 @@ fn quad_limit() -> Int { 2000 }
 // subintervals (60000 evaluations) bound the work, and running out is an
 // Err rather than an inaccurate value. A non-finite integrand value is an Err.
 pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F64), String] {
-  if a != a || b != b { return Err("quad endpoints must not be NaN") }
-  if !tol.is_finite() || tol <= 0.0 { return Err("quad tolerance must be finite and positive") }
-  if a == b { return Ok((0.0, 0.0)) }
+  if a != a || b != b {
+    return Err("quad endpoints must not be NaN")
+  }
+  if !tol.is_finite() || tol <= 0.0 {
+    return Err("quad tolerance must be finite and positive")
+  }
+  if a == b {
+    return Ok((0.0, 0.0))
+  }
   if a > b {
     let (value, error) = quad_error(f, b, a, tol)?
     return Ok((-value, error))
@@ -186,7 +192,9 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
       if !total.is_finite() || !error.is_finite() {
         return Err("quad integral overflows")
       }
-      if error <= tol.max(tol * total.abs()) { return Ok((total, error)) }
+      if error <= tol.max(tol * total.abs()) {
+        return Ok((total, error))
+      }
       if values.len() >= quad_limit() {
         return Err("quad did not converge in 2000 subintervals; error estimate " + error.to_string())
       }
@@ -418,8 +426,8 @@ pub fn rk45(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array
     return Err("invalid RK45 input")
   }
   for value in initial { if !value.is_finite() {
-      return Err("invalid initial value")
-    }
+    return Err("invalid initial value")
+  }
   }
   let times = [0.0, 0.2, 0.3, 0.8, 8.0 / 9.0, 1.0, 1.0]
   let weights = [
@@ -458,7 +466,9 @@ pub fn rk45(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array
             }
             for v in slope {
               if !v.is_finite() {
-                if j == 0 { return Err("non-finite derivative") }
+                if j == 0 {
+                  return Err("non-finite derivative")
+                }
                 finite = false
               }
             }
@@ -500,8 +510,8 @@ pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64
   }
   let mut x = initial
   for v in x { if !v.is_finite() {
-      return Err("invalid coordinate")
-    }
+    return Err("invalid coordinate")
+  }
   }
   let mut has_prev = false
   let mut prev_x = x
@@ -1075,15 +1085,15 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
     plain += residuals[i] * residuals[i]
   }
   Ok(CurveFit {
-      params: p,
-      errors: errors,
-      covariance: covariance,
-      residuals: residuals,
-      chi_square: ssr,
-      reduced_chi_square: scale,
-      r_squared: if total > 0.0 { 1.0 - plain / total } else if plain == 0.0 { 1.0 } else { 0.0 },
-      iterations: iterations,
-    })
+    params: p,
+    errors: errors,
+    covariance: covariance,
+    residuals: residuals,
+    chi_square: ssr,
+    reduced_chi_square: scale,
+    r_squared: if total > 0.0 { 1.0 - plain / total } else if plain == 0.0 { 1.0 } else { 0.0 },
+    iterations: iterations,
+  })
 }
 
 // Stiff initial value problems y' = f(t, y) with the two-stage, L-stable
@@ -1094,7 +1104,9 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
 fn augmented(f: fn(F64, Array[F64]) -> Array[F64], z: Array[F64]) -> Result[Array[F64], String] {
   let n = z.len() - 1
   let slope = f(z[n], z.slice(0, n).unwrap_or([]))
-  if slope.len() != n { return Err("derivative dimension mismatch") }
+  if slope.len() != n {
+    return Err("derivative dimension mismatch")
+  }
   Ok(slope.push(1.0))
 }
 
@@ -1117,8 +1129,8 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
     return Err("invalid stiff solver input")
   }
   for value in initial { if !value.is_finite() {
-      return Err("invalid initial value")
-    }
+    return Err("invalid initial value")
+  }
   }
   if a == b {
     return Ok(initial)
@@ -1131,7 +1143,9 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
   // Start from a step that changes each component by about its tolerance.
   let mut rate = 0.0
   for i in 0..<n {
-    if !first[i].is_finite() { return Err("non-finite derivative") }
+    if !first[i].is_finite() {
+      return Err("non-finite derivative")
+    }
     let scale = number(atol + rtol * initial[i].abs())?
     rate = rate.max(first[i].abs() / scale)
   }
@@ -1221,7 +1235,9 @@ pub fn stiff(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Arra
     }
     if !accepted {
       h *= shrink
-      if t + h == target { return Err("stiff solver step underflow") }
+      if t + h == target {
+        return Err("stiff solver step underflow")
+      }
     }
   }
   Err("stiff solver step limit exceeded")
@@ -1340,8 +1356,8 @@ fn check_ode_input(n: Int, a: F64, b: F64, initial: Array[F64], opts: OdeOptions
     return Err("expected at most 64 event functions")
   }
   for value in initial { if !value.is_finite() {
-      return Err("invalid initial value")
-    }
+    return Err("invalid initial value")
+  }
   }
   Ok(())
 }
@@ -1352,8 +1368,8 @@ fn ode_slope(f: fn(F64, Array[F64]) -> Array[F64], t: F64, y: Array[F64]) -> Res
     return Err("derivative dimension mismatch")
   }
   for v in slope { if !v.is_finite() {
-      return Err("non-finite derivative")
-    }
+    return Err("non-finite derivative")
+  }
   }
   Ok(slope)
 }
@@ -1436,8 +1452,12 @@ fn dense_coefficients(k: Array[Array[F64]]) -> Array[Array[F64]] {
 
 fn dense_state(t0: F64, h: F64, y0: Array[F64], y1: Array[F64], q: Array[Array[F64]], at: F64) -> Array[F64] {
   let x = (at - t0) / h
-  if x <= 0.0 { return y0 }
-  if x >= 1.0 { return y1 }
+  if x <= 0.0 {
+    return y0
+  }
+  if x >= 1.0 {
+    return y1
+  }
   let mut out = y0
   for i in 0..<y0.len() {
     out[i] = y0[i] + h * x * (q[0][i] + x * (q[1][i] + x * (q[2][i] + x * q[3][i])))
@@ -1448,7 +1468,9 @@ fn dense_state(t0: F64, h: F64, y0: Array[F64], y1: Array[F64], q: Array[Array[F
 // Brent's method on g(t, dense(t)) over a bracketing step [t0, t1] whose end
 // values g0 and g1 have opposite signs (or g1 = 0).
 fn event_root(g: fn(F64, Array[F64]) -> F64, t0: F64, t1: F64, h: F64, y0: Array[F64], y1: Array[F64], q: Array[Array[F64]], g0: F64, g1: F64) -> Result[F64, String] {
-  if g1 == 0.0 { return Ok(t1) }
+  if g1 == 0.0 {
+    return Ok(t1)
+  }
   let eps = 2.220446049250313e-16
   let mut a = t0
   let mut b = t1
@@ -1779,8 +1801,8 @@ fn acceleration(accel: fn(F64, Array[F64]) -> Array[F64], t: F64, q: Array[F64])
     return Err("acceleration dimension mismatch")
   }
   for v in out { if !v.is_finite() {
-      return Err("non-finite acceleration")
-    }
+    return Err("non-finite acceleration")
+  }
   }
   Ok(out)
 }

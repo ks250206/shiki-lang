@@ -45,7 +45,9 @@ pub fn estimate_tokens(text: String) -> Int {
 }
 
 pub fn tool_spec(name: String, description: String, parameters: serde.Value) -> Result[ToolSpec, String] {
-  if name.is_empty() || name.contains(" ") { return Err("invalid tool name") }
+  if name.is_empty() || name.contains(" ") {
+    return Err("invalid tool name")
+  }
   Ok(ToolSpec { name: name, description: description, parameters: parameters })
 }
 
@@ -111,7 +113,9 @@ impl PromptBuilder {
   // Keep every System message (moved to the front, in order) and the newest
   // non-system messages that fit within `max_tokens`.
   pub fn fit_budget(self: Self, max_tokens: Int) -> Result[Self, String] {
-    if max_tokens <= 0 { return Err("max_tokens must be positive") }
+    if max_tokens <= 0 {
+      return Err("max_tokens must be positive")
+    }
     let mut system_msgs: Array[Message] = []
     let mut history: Array[Message] = []
     let mut budget = max_tokens
@@ -127,7 +131,9 @@ impl PromptBuilder {
         _ => { history = history.push(m) },
       }
     }
-    if budget < 0 { return Err("system prompt and tools exceed token budget") }
+    if budget < 0 {
+      return Err("system prompt and tools exceed token budget")
+    }
     let mut kept_rev: Array[Message] = []
     let mut i = history.len() - 1
     while i >= 0 {

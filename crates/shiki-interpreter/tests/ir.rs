@@ -55,6 +55,7 @@ fn structured_shadowing() {
             scope: ScopeId(scope),
             local: false,
             affine: false,
+            mutable: false,
         })
     };
     let cond = bind("cond", at(7, 11), Bool, 0);
@@ -103,6 +104,8 @@ fn structured_shadowing() {
         },
     );
     let f = hir::Function {
+        lifted: None,
+        captures: vec![],
         signature: signature(),
         type_params: vec![],
         row_params: vec![],

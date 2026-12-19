@@ -1,0 +1,1050 @@
+//! Internal slot convention for programs requiring aggregate values.
+//! Each site describes operands only. CLIF performs calls, selects edges,
+//! polls loops and dispatches failures directly to the lexical handler.
+use super::*;
+use crate::ir::{
+    Program, Shape,
+    core::{Instruction, LiftedKind},
+};
+use abi::Action;
+use cranelift_module::FuncOrDataId;
+pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Error> {
+    for name in [
+        "shiki_rt_frame",
+        "shiki_rt_finish",
+        "shiki_rt_word",
+        "shiki_rt_value",
+        "shiki_rt_edge",
+    ] {
+        import(m, name)?;
+    }
+    Ok(())
+}
+/// `shiki_rt_word` method selector returning `owner != NULL` for a slot.
+const NICHE_PRESENT: u32 = u32::MAX - 1;
+/// Variant index of `Some` in the builtin `Option` (`None` is 0).
+const NICHE_SOME_VARIANT: usize = 1;
+struct Slots<'a, 'b, M> {
+    body: Body<'a, 'b, M>,
+    frame: Value,
+    rc: bool,
+}
+impl<M: Module> Body<'_, '_, M> {
+    fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
+        let Some(FuncOrDataId::Func(id)) = self.m.get_name(name) else {
+            unreachable!()
+        };
+        let r = self.m.declare_func_in_func(id, self.b.func);
+        let call = self.b.ins().call(r, args);
+        self.b.inst_results(call).first().copied()
+    }
+    fn data(&mut self, bytes: Vec<u8>) -> Result<Value, Error> {
+        let id = self.m.declare_anonymous_data(false, false)?;
+        let mut d = DataDescription::new();
+        d.define(bytes.into());
+        d.set_align(8);
+        self.m.define_data(id, &d)?;
+        let g = self.m.declare_data_in_func(id, self.b.func);
+        Ok(self.b.ins().symbol_value(self.ptr, g))
+    }
+    fn site(
+        &mut self,
+        span: Span,
+        dst: usize,
+        imm: i64,
+        ids: &[ValueId],
+        extra: &[u8],
+    ) -> Result<Value, Error> {
+        let mut bytes = imm.to_ne_bytes().to_vec();
+        for n in [span.file, span.start, span.end, dst, ids.len()]
+            .into_iter()
+            .chain(ids.iter().map(|id| id.0))
+        {
+            bytes.extend(
+                u32::try_from(n)
+                    .map_err(|_| reject(span, "native slot width"))?
+                    .to_ne_bytes(),
+            );
+        }
+        bytes.extend(extra);
+        bytes.push(0);
+        self.data(bytes)
+    }
+    fn number(&mut self, n: usize) -> Value {
+        self.b.ins().iconst(I32, n as u32 as i64)
+    }
+}
+impl<M: Module> Slots<'_, '_, M> {
+    fn word(&mut self, v: ValueId, method: u32) -> Value {
+        let id = self.body.number(v.0);
+        let k = self.body.number(method as usize);
+        self.body
+            .helper("shiki_rt_word", &[self.frame, id, k])
+            .unwrap()
+    }
+    fn write_int_slot(&mut self, set_int_fn: FuncId, v: ValueId, word: Value) {
+        let id = self.body.number(v.0);
+        let r = self
+            .body
+            .m
+            .declare_func_in_func(set_int_fn, self.body.b.func);
+        self.body.b.ins().call(r, &[self.frame, id, word]);
+    }
+    fn emit_simd_sum_prologue(
+        &mut self,
+        cand: &simd::SimdSumLoop,
+        failure: Block,
+    ) -> Result<(), Error> {
+        let normal_header = self.body.b.create_block();
+        let i0 = self.word(cand.param_i, u32::MAX);
+        let acc0 = self.word(cand.param_acc, u32::MAX);
+        let seq_fn = match self.body.rt.seq {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .seq
+                .insert(import(self.body.m, "shiki_rt_seq")?),
+        };
+        let set_int_fn = match self.body.rt.set_int {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .set_int
+                .insert(import(self.body.m, "shiki_rt_set_int")?),
+        };
+        let poll_fn = match self.body.rt.poll {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .poll
+                .insert(import(self.body.m, "shiki_rt_poll")?),
+        };
+        let ptr = self.body.ptr;
+        let align = ptr.bytes().ilog2() as u8;
+        let len_slot = self.body.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            ptr.bytes(),
+            align,
+        ));
+        let stride_slot = self.body.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            ptr.bytes(),
+            align,
+        ));
+        let len_addr = self.body.b.ins().stack_addr(ptr, len_slot, 0);
+        let stride_addr = self.body.b.ins().stack_addr(ptr, stride_slot, 0);
+        let seq_arg = self.body.number(cand.seq_id.0);
+        let seq_ref = self.body.m.declare_func_in_func(seq_fn, self.body.b.func);
+        let seq_call = self
+            .body
+            .b
+            .ins()
+            .call(seq_ref, &[self.frame, seq_arg, len_addr, stride_addr]);
+        let base_ptr = self.body.b.inst_results(seq_call)[0];
+        let raw_len = self.body.b.ins().stack_load(ptr, ptr, len_slot, 0);
+        let stride = self.body.b.ins().stack_load(ptr, ptr, stride_slot, 0);
+        let len64 = if ptr == I64 {
+            raw_len
+        } else {
+            self.body.b.ins().uextend(I64, raw_len)
+        };
+
+        let vec_loop = self.body.b.create_block();
+        let cur_i = self.body.b.append_block_param(vec_loop, I64);
+        let cur_acc = self.body.b.append_block_param(vec_loop, I64);
+        let vec_done = self.body.b.create_block();
+        let out_i = self.body.b.append_block_param(vec_done, I64);
+        let out_acc = self.body.b.append_block_param(vec_done, I64);
+
+        let non_neg = self
+            .body
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, i0, 0);
+        let len_minus_1 = self.body.b.ins().iadd_imm_s(len64, -1);
+        let has_pair = self
+            .body
+            .b
+            .ins()
+            .icmp(IntCC::SignedLessThan, i0, len_minus_1);
+        let can_vec = self.body.b.ins().band(non_neg, has_pair);
+        self.body.b.ins().brif(
+            can_vec,
+            vec_loop,
+            &[i0.into(), acc0.into()],
+            normal_header,
+            &[],
+        );
+
+        let poll_check = self.body.b.create_block();
+        let do_poll = self.body.b.create_block();
+        let vec_abort = self.body.b.create_block();
+        let vec_body = self.body.b.create_block();
+        let vec_step = self.body.b.create_block();
+        let vec_ovf = self.body.b.create_block();
+
+        self.body.b.switch_to_block(vec_loop);
+        let more_pairs = self
+            .body
+            .b
+            .ins()
+            .icmp(IntCC::SignedLessThan, cur_i, len_minus_1);
+        self.body.b.ins().brif(
+            more_pairs,
+            poll_check,
+            &[],
+            vec_done,
+            &[cur_i.into(), cur_acc.into()],
+        );
+
+        self.body.b.switch_to_block(poll_check);
+        let low_bits = self.body.b.ins().band_imm_u(cur_i, 1022);
+        let need_poll = self.body.b.ins().icmp_imm_s(IntCC::Equal, low_bits, 0);
+        self.body
+            .b
+            .ins()
+            .brif(need_poll, do_poll, &[], vec_body, &[]);
+
+        self.body.b.switch_to_block(do_poll);
+        let ctx = self.body.ctx;
+        let poll_status = self.body.status(poll_fn, &[ctx]);
+        self.body
+            .b
+            .ins()
+            .brif(poll_status, vec_abort, &[], vec_body, &[]);
+
+        self.body.b.switch_to_block(vec_abort);
+        self.write_int_slot(set_int_fn, cand.param_i, cur_i);
+        self.write_int_slot(set_int_fn, cand.param_acc, cur_acc);
+        self.body.b.ins().jump(failure, &[]);
+
+        self.body.b.switch_to_block(vec_body);
+        let idx_ptr = if ptr == I64 {
+            cur_i
+        } else {
+            self.body.b.ins().ireduce(ptr, cur_i)
+        };
+        let byte_off = self.body.b.ins().imul(idx_ptr, stride);
+        let p0 = self.body.b.ins().iadd(base_ptr, byte_off);
+        let p1 = self.body.b.ins().iadd(p0, stride);
+        let x0 = self.body.b.ins().load(I64, MemFlagsData::new(), p0, 0);
+        let x1 = self.body.b.ins().load(I64, MemFlagsData::new(), p1, 0);
+
+        let v_x0 = self.body.b.ins().scalar_to_vector(I64X2, x0);
+        let rhs_vec = self.body.b.ins().insertlane(v_x0, x1, 1);
+        let x01 = self.body.b.ins().iadd(x0, x1);
+        let prefix_rhs = self.body.b.ins().insertlane(v_x0, x01, 1);
+        let acc_splat = self.body.b.ins().splat(I64X2, cur_acc);
+        let sum_vec = self.body.b.ins().iadd(acc_splat, prefix_rhs);
+        let s0 = self.body.b.ins().extractlane(sum_vec, 0);
+        let lhs_vec = self.body.b.ins().insertlane(acc_splat, s0, 1);
+        let xor1 = self.body.b.ins().bxor(lhs_vec, sum_vec);
+        let xor2 = self.body.b.ins().bxor(rhs_vec, sum_vec);
+        let ovf_vec = self.body.b.ins().band(xor1, xor2);
+        let ovf_mask = self.body.b.ins().vhigh_bits(I32, ovf_vec);
+        self.body
+            .b
+            .ins()
+            .brif(ovf_mask, vec_ovf, &[], vec_step, &[]);
+
+        self.body.b.switch_to_block(vec_step);
+        let s1 = self.body.b.ins().extractlane(sum_vec, 1);
+        let next_i = self.body.b.ins().iadd_imm_s(cur_i, 2);
+        self.body
+            .b
+            .ins()
+            .jump(vec_loop, &[next_i.into(), s1.into()]);
+
+        self.body.b.switch_to_block(vec_ovf);
+        let lane0_bit = self.body.b.ins().band_imm_u(ovf_mask, 1);
+        let lane0_bad = self.body.b.ins().icmp_imm_s(IntCC::NotEqual, lane0_bit, 0);
+        let cur_i_plus_1 = self.body.b.ins().iadd_imm_s(cur_i, 1);
+        let fail_i = self.body.b.ins().select(lane0_bad, cur_i, cur_i_plus_1);
+        let fail_acc = self.body.b.ins().select(lane0_bad, cur_acc, s0);
+        self.body
+            .b
+            .ins()
+            .jump(vec_done, &[fail_i.into(), fail_acc.into()]);
+
+        self.body.b.switch_to_block(vec_done);
+        self.write_int_slot(set_int_fn, cand.param_i, out_i);
+        self.write_int_slot(set_int_fn, cand.param_acc, out_acc);
+        self.body.b.ins().jump(normal_header, &[]);
+
+        self.body.b.switch_to_block(normal_header);
+        Ok(())
+    }
+    fn emit_scalar_sum_prologue(
+        &mut self,
+        cand: &simd::SimdSumLoop,
+        failure: Block,
+    ) -> Result<(), Error> {
+        let normal_header = self.body.b.create_block();
+        let i0 = self.word(cand.param_i, u32::MAX);
+        let acc0 = self.word(cand.param_acc, u32::MAX);
+        let seq_fn = match self.body.rt.seq {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .seq
+                .insert(import(self.body.m, "shiki_rt_seq")?),
+        };
+        let set_int_fn = match self.body.rt.set_int {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .set_int
+                .insert(import(self.body.m, "shiki_rt_set_int")?),
+        };
+        let poll_fn = match self.body.rt.poll {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .poll
+                .insert(import(self.body.m, "shiki_rt_poll")?),
+        };
+        let ptr = self.body.ptr;
+        let align = ptr.bytes().ilog2() as u8;
+        let len_slot = self.body.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            ptr.bytes(),
+            align,
+        ));
+        let stride_slot = self.body.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            ptr.bytes(),
+            align,
+        ));
+        let len_addr = self.body.b.ins().stack_addr(ptr, len_slot, 0);
+        let stride_addr = self.body.b.ins().stack_addr(ptr, stride_slot, 0);
+        let seq_arg = self.body.number(cand.seq_id.0);
+        let seq_ref = self.body.m.declare_func_in_func(seq_fn, self.body.b.func);
+        let seq_call = self
+            .body
+            .b
+            .ins()
+            .call(seq_ref, &[self.frame, seq_arg, len_addr, stride_addr]);
+        let base_ptr = self.body.b.inst_results(seq_call)[0];
+        let raw_len = self.body.b.ins().stack_load(ptr, ptr, len_slot, 0);
+        let stride = self.body.b.ins().stack_load(ptr, ptr, stride_slot, 0);
+        let len64 = if ptr == I64 {
+            raw_len
+        } else {
+            self.body.b.ins().uextend(I64, raw_len)
+        };
+
+        let sc_loop = self.body.b.create_block();
+        let cur_i = self.body.b.append_block_param(sc_loop, I64);
+        let cur_acc = self.body.b.append_block_param(sc_loop, I64);
+        let sc_done = self.body.b.create_block();
+        let out_i = self.body.b.append_block_param(sc_done, I64);
+        let out_acc = self.body.b.append_block_param(sc_done, I64);
+
+        let non_neg = self
+            .body
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, i0, 0);
+        let has_elem = self.body.b.ins().icmp(IntCC::SignedLessThan, i0, len64);
+        let can_fast = self.body.b.ins().band(non_neg, has_elem);
+        self.body.b.ins().brif(
+            can_fast,
+            sc_loop,
+            &[i0.into(), acc0.into()],
+            normal_header,
+            &[],
+        );
+
+        let poll_check = self.body.b.create_block();
+        let do_poll = self.body.b.create_block();
+        let sc_abort = self.body.b.create_block();
+        let sc_body = self.body.b.create_block();
+        let sc_step = self.body.b.create_block();
+
+        self.body.b.switch_to_block(sc_loop);
+        let more = self.body.b.ins().icmp(IntCC::SignedLessThan, cur_i, len64);
+        self.body.b.ins().brif(
+            more,
+            poll_check,
+            &[],
+            sc_done,
+            &[cur_i.into(), cur_acc.into()],
+        );
+
+        self.body.b.switch_to_block(poll_check);
+        let low_bits = self.body.b.ins().band_imm_u(cur_i, 1023);
+        let need_poll = self.body.b.ins().icmp_imm_s(IntCC::Equal, low_bits, 0);
+        self.body
+            .b
+            .ins()
+            .brif(need_poll, do_poll, &[], sc_body, &[]);
+
+        self.body.b.switch_to_block(do_poll);
+        let ctx = self.body.ctx;
+        let poll_status = self.body.status(poll_fn, &[ctx]);
+        self.body
+            .b
+            .ins()
+            .brif(poll_status, sc_abort, &[], sc_body, &[]);
+
+        self.body.b.switch_to_block(sc_abort);
+        self.write_int_slot(set_int_fn, cand.param_i, cur_i);
+        self.write_int_slot(set_int_fn, cand.param_acc, cur_acc);
+        self.body.b.ins().jump(failure, &[]);
+
+        self.body.b.switch_to_block(sc_body);
+        let idx_ptr = if ptr == I64 {
+            cur_i
+        } else {
+            self.body.b.ins().ireduce(ptr, cur_i)
+        };
+        let byte_off = self.body.b.ins().imul(idx_ptr, stride);
+        let p0 = self.body.b.ins().iadd(base_ptr, byte_off);
+        let x0 = self.body.b.ins().load(I64, MemFlagsData::new(), p0, 0);
+        let (sum, bad) = self.body.b.ins().sadd_overflow(cur_acc, x0);
+        self.body
+            .b
+            .ins()
+            .brif(bad, sc_done, &[cur_i.into(), cur_acc.into()], sc_step, &[]);
+
+        self.body.b.switch_to_block(sc_step);
+        let next_i = self.body.b.ins().iadd_imm_s(cur_i, 1);
+        self.body
+            .b
+            .ins()
+            .jump(sc_loop, &[next_i.into(), sum.into()]);
+
+        self.body.b.switch_to_block(sc_done);
+        self.write_int_slot(set_int_fn, cand.param_i, out_i);
+        self.write_int_slot(set_int_fn, cand.param_acc, out_acc);
+        self.body.b.ins().jump(normal_header, &[]);
+
+        self.body.b.switch_to_block(normal_header);
+        Ok(())
+    }
+    fn check(&mut self, status: Value, fail: Block) {
+        let b = &mut self.body.b;
+        let ok = b.create_block();
+        b.ins().brif(status, fail, &[], ok, &[]);
+        b.switch_to_block(ok);
+    }
+    fn transfer(
+        &mut self,
+        src: &[ValueId],
+        dst: &[ValueId],
+        payload: usize,
+        dead: &[ValueId],
+        moves: &[u8],
+    ) -> Result<(), Error> {
+        if src.is_empty() && dead.is_empty() {
+            return Ok(());
+        }
+        let ids = [src, dst, dead].concat();
+        let site = self
+            .body
+            .site(Span::default(), payload, src.len() as i64, &ids, moves)?;
+        self.body.helper("shiki_rt_edge", &[self.frame, site]);
+        Ok(())
+    }
+    fn operation(&mut self, site: Value, op: usize) -> Value {
+        let code = self.body.number(op);
+        self.body
+            .helper("shiki_rt_value", &[self.body.ctx, self.frame, site, code])
+            .unwrap()
+    }
+    fn value(
+        &mut self,
+        p: &Program<Function>,
+        i: &Instruction,
+        step: &abi::Step,
+        repr: Repr,
+        operand_repr: Option<Repr>,
+    ) -> Result<Value, Error> {
+        let mut args = ir::seq::operands(&i.op);
+        let mut data = vec![];
+        let mut imm = 0;
+        let op = match &i.op {
+            Op::Intrinsic(..)
+            | Op::Handle(..)
+            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+                return Err(crate::native_codegen::Error::Unsupported(ir::Unsupported {
+                    span: i.result.span,
+                    feature: "native operation",
+                }));
+            }
+            Op::Literal(Literal::Unit) => 0,
+            Op::Literal(Literal::Int(x)) => {
+                imm = *x;
+                1
+            }
+            Op::Literal(Literal::Bool(x)) => {
+                imm = i64::from(*x);
+                2
+            }
+            Op::Text(x) => {
+                data.extend(x.as_bytes());
+                imm = data.len() as i64;
+                3
+            }
+            Op::Array(_) => 4,
+            Op::Record(fields) => {
+                let IrTy::Adt(id, _) = i.result.ty else {
+                    unreachable!()
+                };
+                let adt = &p.adts[id.0];
+                let Shape::Record(names) = &adt.shape else {
+                    unreachable!()
+                };
+                let name = adt
+                    .item
+                    .name
+                    .rsplit("::")
+                    .next()
+                    .unwrap()
+                    .rsplit('@')
+                    .next()
+                    .unwrap();
+                if adt.item.name != shiki_syntax::TUPLE {
+                    data.extend(name.as_bytes());
+                }
+                data.push(0);
+                for (field, v) in fields {
+                    args[field.0] = *v;
+                }
+                let mut names: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(j, f)| (f.item.name.as_str(), j))
+                    .collect();
+                names.sort();
+                for (name, j) in &names {
+                    data.extend(format!("{j}\0{name}\0").as_bytes());
+                }
+                if matches!(names.first(), Some(("0" | "@inner", _))) {
+                    6
+                } else {
+                    5
+                }
+            }
+            Op::Variant(tag, _) => {
+                let IrTy::Adt(id, _) = i.result.ty else {
+                    unreachable!()
+                };
+                let ir::Shape::Enum(cases) = &p.adts[id.0].shape else {
+                    unreachable!()
+                };
+                imm = tag.0 as i64;
+                let name = &cases[tag.0].0.name;
+                if name != shiki_syntax::TUPLE {
+                    data.extend(shiki_syntax::variant_name(name).as_bytes());
+                }
+                if repr == Repr::EnumTag {
+                    10
+                } else if repr == Repr::NicheOption {
+                    // Null-pointer niche: no discriminant word is written.
+                    data.clear();
+                    33
+                } else if repr.is_unboxed_option_or_result() {
+                    32
+                } else {
+                    6
+                }
+            }
+            Op::Environment(..) => 7,
+            Op::Closure(id, _) => {
+                imm = id.0 as i64;
+                8
+            }
+            Op::MakeDyn { methods, .. } => {
+                for id in methods {
+                    data.extend((id.0 as u32).to_ne_bytes());
+                }
+                9
+            }
+            Op::Field(_, k) | Op::Capture(_, k) => {
+                imm = k.0 as i64;
+                11
+            }
+            Op::IsVariant(_, k) if operand_repr == Some(Repr::NicheOption) => {
+                // `Some` is variant 1 of the builtin `Option` (ABI-verified).
+                imm = i64::from(k.0 == NICHE_SOME_VARIANT);
+                34
+            }
+            Op::IsVariant(_, k) => {
+                imm = k.0 as i64;
+                12
+            }
+            Op::Length(_) => 13,
+            Op::ByteLength(_) => 14,
+            Op::Index(..) => 15,
+            Op::View { .. } => 16,
+            Op::Update { source, .. } | Op::Push(source, _) => {
+                imm = i64::from(step.args.first() == Some(&Action::Move(*source)));
+                if matches!(i.op, Op::Push(..)) { 18 } else { 17 }
+            }
+            Op::Perform(k, _) => {
+                imm = ir::CONSOLE
+                    .iter()
+                    .position(|s| *s == p.operations[k.0].item.name)
+                    .unwrap() as i64;
+                19
+            }
+            Op::Concat(..) => 20,
+            Op::Own(..) => 21,
+            Op::CheckedAdd(..) => 22,
+            Op::CheckedSub(..) => 23,
+            Op::CheckedMul(..) => 24,
+            Op::CheckedDiv(..) => 25,
+            Op::CheckedRem(..) => 26,
+            Op::CheckedNeg(..) => 27,
+            Op::Not(..) => 28,
+            Op::Compare(k, ..) => {
+                imm = *k as i64;
+                29
+            }
+            Op::Call { .. } => unreachable!(),
+        };
+        // Move flags precede descriptor bytes. Pad for the Dyn method table.
+        // Use physical field order (record fields can be reordered).
+        let op = if self.rc
+            && matches!(op, 4..=9 | 17 | 18)
+            && step.args.iter().any(|a| matches!(a, Action::Move(_)))
+        {
+            let mut flags: Vec<_> = args
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    u8::from(step.args.contains(&Action::Move(*v)) && !args[i + 1..].contains(v))
+                })
+                .collect();
+            flags.resize(flags.len().next_multiple_of(4), 0);
+            flags.append(&mut data);
+            data = flags;
+            op | 128
+        } else {
+            op
+        };
+        let site = self
+            .body
+            .site(i.result.span, i.result.id.0, imm, &args, &data)?;
+        Ok(self.operation(site, op))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native_codegen) enum LoopMode {
+    SlotBaseline,
+    ScalarClif,
+    SimdI64x2,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::native_codegen) fn translate<M: Module>(
+    m: &mut M,
+    mut b: FunctionBuilder<'_>,
+    rt: &mut Runtime,
+    out: &mut Generated,
+    n: usize,
+    p: &Program<Function>,
+    plan: &abi::Frame,
+    loop_mode: LoopMode,
+) -> Result<(), Error> {
+    let f = &p.functions[n];
+    let ptr = m.isa().pointer_type();
+    let offset = rt.layout.frame_offset;
+    let start = b.create_block();
+    b.append_block_params_for_function_params(start);
+    b.switch_to_block(start);
+    let [ctx, parent, call, result, counts] = b.block_params(start) else {
+        unreachable!()
+    };
+    let (ctx, parent, call, result, counts) = (*ctx, *parent, *call, *result, *counts);
+    if f.declaration.is_some() {
+        let one = b.ins().iconst(I32, 1);
+        b.ins().return_(&[one]);
+        b.seal_all_blocks();
+        b.finalize(m.target_config());
+        return Ok(());
+    }
+    let wrapper = f.lifted == Some(LiftedKind::FunctionItem);
+    let previous = b.ins().load(I32, MemFlagsData::new(), ctx, offset);
+    let frame = b.ins().iconst(I32, n as i64);
+    let blocks: Vec<_> = f.blocks.iter().map(|_| b.create_block()).collect();
+    let exit = b.create_block();
+    let status = b.append_block_param(exit, I32);
+    let ret = b.append_block_param(exit, I32);
+    let move_ret = b.append_block_param(exit, I32);
+    let mut body = Body {
+        m,
+        b,
+        ctx,
+        ptr,
+        frame,
+        exit,
+        rt,
+    };
+    let one = body.number(1);
+    let none = body.number(u32::MAX as usize);
+    if !wrapper {
+        let entered = body.status(body.rt.enter, &[ctx, frame]);
+        let bad = body.b.create_block();
+        let ok = body.b.create_block();
+        body.b.ins().brif(entered, bad, &[], ok, &[]);
+        body.b.switch_to_block(bad);
+        body.b.ins().return_(&[entered]);
+        body.b.switch_to_block(ok);
+    }
+    let size = plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1)
+        + f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0);
+    let params: Vec<_> = f.blocks[0].params.iter().map(|d| d.id).collect();
+    // Verified entry borrows (ADR 0287). The frame elides the retain only
+    // when the call site also passes that argument as a caller-pinned Borrow.
+    let borrows: Vec<_> = params
+        .iter()
+        .map(|v| u8::from(plan.entry_borrows.contains(v)))
+        .collect();
+    let spec = body.site(f.signature.item.span, 0, size as i64, &params, &borrows)?;
+    let local = body
+        .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
+        .unwrap();
+    let oom = body.b.create_block();
+    body.b.ins().brif(local, blocks[0], &[], oom, &[]);
+    body.b.switch_to_block(oom);
+    if !wrapper {
+        let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
+        body.b.ins().call(leave, &[ctx, previous]);
+    }
+    body.b.ins().return_(&[one]);
+    let simd_candidates = if loop_mode != LoopMode::SlotBaseline {
+        simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut s = Slots {
+        body,
+        frame: local,
+        rc: plan.rc_elision,
+    };
+    for (bi, block) in f.blocks.iter().enumerate() {
+        s.body.b.switch_to_block(blocks[bi]);
+        let failure = s.body.b.create_block();
+        if let Some(cand) = simd_candidates.get(&bi) {
+            match loop_mode {
+                LoopMode::SimdI64x2 => {
+                    s.emit_simd_sum_prologue(cand, failure)?;
+                    out.simd_loops += 1;
+                }
+                LoopMode::ScalarClif => {
+                    s.emit_scalar_sum_prologue(cand, failure)?;
+                }
+                LoopMode::SlotBaseline => unreachable!(),
+            }
+        }
+        let bp = &plan.blocks[bi];
+        for (inst, step) in block.instructions.iter().zip(&bp.steps) {
+            let d = &inst.result;
+            let code = if let Op::Call { target, .. } = &inst.op {
+                let args = ir::seq::operands(&inst.op);
+                // Per-argument caller transfer: 0 retains, 1 moves the slot
+                // (only its last occurrence), 2 is a Borrow pinned by the
+                // caller for the whole call. The dispatch pin precedes the
+                // receiver in the plan, and immediates have no plan action.
+                let mut actions = step
+                    .args
+                    .iter()
+                    .skip(usize::from(matches!(target, Callee::Dyn { .. })));
+                let moves: Vec<u8> = args
+                    .iter()
+                    .map(|v| {
+                        if plan.values[v].mode(false) != abi::PassMode::Own {
+                            return 0;
+                        }
+                        match actions.next() {
+                            Some(Action::Move(w)) if w == v => 1,
+                            Some(Action::Borrow(w)) if w == v => 2,
+                            Some(Action::Retain(w)) if w == v => 0,
+                            _ => unreachable!("verified call transfer"),
+                        }
+                    })
+                    .collect();
+                let spec = s.body.site(
+                    d.span,
+                    d.id.0,
+                    if matches!(target, Callee::Dyn { .. }) {
+                        2
+                    } else {
+                        0
+                    },
+                    &args,
+                    &moves,
+                )?;
+                if !wrapper {
+                    let caller = s.body.number(out.frames.len());
+                    out.frames.push(Frame {
+                        function: ir::FnId(n),
+                        name: out.frames[n].name.clone(),
+                        span: d.span,
+                    });
+                    s.body
+                        .b
+                        .ins()
+                        .store(MemFlagsData::new(), caller, ctx, offset);
+                }
+                let argv = [ctx, local, spec, result, counts];
+                let code = match target {
+                    Callee::Direct(id) => s.body.status(out.functions[id.0], &argv),
+                    _ => {
+                        let slot = match target {
+                            Callee::Dyn { method, .. } => {
+                                p.functions[method.0].declaration.unwrap().1 as u32
+                            }
+                            _ => u32::MAX,
+                        };
+                        let index = s.word(args[0], slot);
+                        // Keep function relocations in text. In particular Mach-O
+                        // linkers cannot patch absolute addresses in read-only data.
+                        let b = &mut s.body.b;
+                        let signature = b.func.signature.clone();
+                        let sig = b.func.import_signature(signature);
+                        let mut callee = b.ins().iconst(ptr, 0);
+                        for (j, &id) in out.functions.iter().enumerate() {
+                            let candidate = &p.functions[j];
+                            if candidate.declaration.is_some()
+                                || candidate.lifted.is_some()
+                                    != matches!(target, Callee::Closure(_))
+                                || candidate.signature.params.len() != args.len()
+                            {
+                                continue;
+                            }
+                            let r = s.body.m.declare_func_in_func(id, b.func);
+                            let address = b.ins().func_addr(ptr, r);
+                            let hit = b.ins().icmp_imm_s(IntCC::Equal, index, j as i64);
+                            callee = b.ins().select(hit, address, callee);
+                        }
+                        let ready = b.create_block();
+                        b.ins().brif(callee, ready, &[], failure, &[]);
+                        b.switch_to_block(ready);
+                        let call = b.ins().call_indirect(sig, callee, &argv);
+                        b.inst_results(call)[0]
+                    }
+                };
+                if !wrapper {
+                    s.body
+                        .b
+                        .ins()
+                        .store(MemFlagsData::new(), frame, ctx, offset);
+                }
+                code
+            } else {
+                let operand_repr = ir::seq::operands(&inst.op)
+                    .first()
+                    .and_then(|v| plan.values.get(v).copied());
+                s.value(p, inst, step, plan.values[&d.id], operand_repr)?
+            };
+            s.check(code, failure);
+            // Calls and masked aggregates already cleared every moved slot.
+            // Push and Update keep the drop: their copy fallback leaves the
+            // consumed source in place.
+            let taken = matches!(inst.op, Op::Call { .. })
+                || (s.rc
+                    && matches!(
+                        inst.op,
+                        Op::Array(_)
+                            | Op::Record(_)
+                            | Op::Variant(..)
+                            | Op::Environment(..)
+                            | Op::Closure(..)
+                            | Op::MakeDyn { .. }
+                    ));
+            if taken {
+                continue;
+            }
+            let moved: Vec<_> = step
+                .args
+                .iter()
+                .filter_map(|a| {
+                    if let Action::Move(v) = a {
+                        Some(*v)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            s.transfer(&[], &[], 0, &moved, &[])?;
+        }
+        let t = block.terminator.as_ref().unwrap();
+        let dead = |target: ir::BlockId| {
+            let live = &plan.blocks[target.0].inputs;
+            bp.inputs
+                .iter()
+                .copied()
+                .chain(block.instructions.iter().map(|i| i.result.id))
+                .filter(|v| plan.values[v].mode(false) == abi::PassMode::Own && !live.contains(v))
+                .collect::<Vec<_>>()
+        };
+        let mut edges = vec![];
+        match &t.kind {
+            Exit::Return(v) => {
+                let zero = s.body.number(0);
+                let id = s.body.number(v.0);
+                let take = s
+                    .body
+                    .number(usize::from(bp.exits[0].args.contains(&Action::Move(*v))));
+                s.body
+                    .b
+                    .ins()
+                    .jump(exit, &[zero.into(), id.into(), take.into()]);
+            }
+            Exit::Trap { code, message } => {
+                // A comparison assertion displays the two already evaluated
+                // scalar operands. A plain assertion still uses its static message.
+                let comparison = f.blocks.iter().find_map(|pred| {
+                    let Exit::Branch {
+                        condition, else_, ..
+                    } = &pred.terminator.as_ref()?.kind
+                    else {
+                        return None;
+                    };
+                    if else_.target.0 != bi || code != EXPLICIT_TRAP {
+                        return None;
+                    }
+                    pred.instructions.iter().find_map(|i| match i.op {
+                        Op::Compare(k, x, y)
+                            if i.result.id == *condition && i.result.span == t.span =>
+                        {
+                            Some((k, x, y))
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some((k, x, y)) = comparison {
+                    let site = s.body.site(t.span, 0, k as i64, &[x, y], &[])?;
+                    s.operation(site, 31);
+                } else {
+                    let site = s.body.site(
+                        t.span,
+                        0,
+                        if code == EXPLICIT_TRAP { 9 } else { 10 },
+                        &[],
+                        message.as_bytes(),
+                    )?;
+                    s.operation(site, 30);
+                }
+                s.body.b.ins().jump(failure, &[]);
+            }
+            Exit::Resume | Exit::Unreachable => {
+                s.body.b.ins().jump(failure, &[]);
+            }
+            Exit::TailJump(_) => unreachable!("native_codegen::check refuses tail edges"),
+            Exit::Jump(e) => {
+                let dest = s.body.b.create_block();
+                edges.push((dest, e, None));
+                s.body.b.ins().jump(dest, &[]);
+            }
+            Exit::Branch {
+                condition,
+                then_,
+                else_,
+            } => {
+                let cond = s.word(*condition, u32::MAX);
+                let a = s.body.b.create_block();
+                let b = s.body.b.create_block();
+                edges.extend([(a, then_, None), (b, else_, None)]);
+                s.body.b.ins().brif(cond, a, &[], b, &[]);
+            }
+            Exit::Switch {
+                value,
+                cases,
+                default,
+            } => {
+                let tag = if plan.values.get(value) == Some(&Repr::NicheOption) {
+                    // Discriminant of a null-pointer niche option comes from
+                    // `owner != NULL` alone: there is no tag to read.
+                    let present = s.word(*value, NICHE_PRESENT);
+                    let b = &mut s.body.b;
+                    let some = b.ins().iconst(I64, NICHE_SOME_VARIANT as i64);
+                    let none = b.ins().iconst(I64, 0);
+                    b.ins().select(present, some, none)
+                } else {
+                    s.word(*value, u32::MAX)
+                };
+                for case in cases {
+                    let yes = s.body.b.create_block();
+                    let no = s.body.b.create_block();
+                    edges.push((yes, &case.edge, Some(*value)));
+                    let test = s
+                        .body
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, case.variant.0 as i64);
+                    s.body.b.ins().brif(test, yes, &[], no, &[]);
+                    s.body.b.switch_to_block(no);
+                }
+                if let Some(e) = default {
+                    let dest = s.body.b.create_block();
+                    edges.push((dest, e, None));
+                    s.body.b.ins().jump(dest, &[]);
+                } else {
+                    s.body.b.ins().jump(failure, &[]);
+                }
+            }
+        }
+        for ((start, e, selector), transfer) in edges.into_iter().zip(&bp.exits) {
+            s.body.b.switch_to_block(start);
+            if e.target.0 <= bi {
+                let id = match s.body.rt.poll {
+                    Some(id) => id,
+                    None => *s.body.rt.poll.insert(import(s.body.m, "shiki_rt_poll")?),
+                };
+                let code = s.body.status(id, &[ctx]);
+                s.check(code, failure);
+            }
+            let dst: Vec<_> = f.blocks[e.target.0].params.iter().map(|p| p.id).collect();
+            let payload = dst.len() - e.args.len();
+            let mut src = vec![selector.unwrap_or(ValueId(0)); payload];
+            src.extend(&e.args);
+            let moves: Vec<_> = src
+                .iter()
+                .enumerate()
+                .map(|(i, v)| u8::from(i >= payload && transfer.args.contains(&Action::Move(*v))))
+                .collect();
+            s.transfer(&src, &dst, payload, &dead(e.target), &moves)?;
+            s.body.b.ins().jump(blocks[e.target.0], &[]);
+        }
+        s.body.b.switch_to_block(failure);
+        let unwind_handler = block.unwind.or_else(|| {
+            simd_candidates
+                .get(&bi)
+                .and_then(|c| f.blocks[c.first_body].unwind)
+        });
+        if let Some(h) = unwind_handler {
+            s.transfer(&[], &[], 0, &dead(h), &[])?;
+            s.body.b.ins().jump(blocks[h.0], &[]);
+        } else {
+            s.body
+                .b
+                .ins()
+                .jump(exit, &[one.into(), none.into(), none.into()]);
+        }
+    }
+    let mut body = s.body;
+    body.b.switch_to_block(exit);
+    body.helper(
+        "shiki_rt_finish",
+        &[local, parent, call, result, ret, move_ret],
+    );
+    if !wrapper {
+        let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
+        body.b.ins().call(leave, &[ctx, previous]);
+    }
+    body.b.ins().return_(&[status]);
+    body.b.seal_all_blocks();
+    body.b.finalize(body.m.target_config());
+    Ok(())
+}

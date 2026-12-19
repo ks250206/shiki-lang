@@ -127,3 +127,7 @@ fn main() effects { Console } {
 ```
 
 `Option` や配列を返す `get`・`find`・`split` などは、従来どおり割り当てとみなします。インタプリタ・ネイティブ・WASI・JavaScript のどのターゲットでも結果は同じです。規則の詳細は [ADR 0252](https://github.com/ks250206/shiki-lang/blob/main/specification/0252-local-borrows-and-zero-copy-views.md) を参照してください。
+
+## Core の経路でのビュー
+
+`shiki run --pipeline core` は、出力を伴わないプログラムの配列・文字列・ビューを Core の中間表現に変換し、検証したうえで実行します。`local` の脱出は型検査（`SHK-T016`）で先に止まるため、どの経路を選んでも同じ診断になります。Core の検証器も、`local` の引数から借りた値を返したり、`local` でない引数に渡したりする中間表現を拒否します。`view(lo, hi)` は範囲外のとき `SHK-R007`「view lo..<hi out of bounds for length n」で止まり、位置は呼び出し全体です。位置は文字単位で数えるので、`"🍎式ABC".view(1, 3)` は `"式A"`（4 バイト）になります。詳しくは [ADR 0268](https://github.com/ks250206/shiki-lang/blob/main/specification/0268-core-arrays-strings-and-views.md) を参照してください。

@@ -70,11 +70,21 @@ pub enum ViolationKind {
     /// Entry parameters differ from signature.params in count or type.
     EntrySignatureMismatch,
     EdgeToEntry,
+    /// A logical tail loop needs one site, no nested calls or effects and no unwind.
+    InvalidTailLoop,
     MissingTerminator,
     /// A use names a value no block parameter or instruction defines.
     UndefinedValue,
-    /// The function has no blocks, so no entry.
+    /// The function has no blocks, so no entry, and is no trait method
+    /// declaration.
     MissingEntry,
+    /// A trait method declaration marker that does not fit: the function
+    /// has blocks, its first parameter is not that trait's object, or its
+    /// slot is not its position among the trait's declarations (ADR 0265).
+    InvalidDeclaration,
+    /// A direct call, closure or environment names a bodiless trait method
+    /// declaration, which only `Callee::Dyn` may target.
+    DeclarationTarget(FnId),
     /// A second definition of the same ValueId; the first one wins.
     DuplicateDefinition,
     /// Definitions must number 0..n densely, n the count of definitions.
@@ -85,9 +95,11 @@ pub enum ViolationKind {
     UnknownBlock(BlockId),
     UnknownModule(ModuleId),
     UnknownFunction(FnId),
+    InvalidEnvironment(FnId),
     UnknownAdt(AdtId),
     UnknownTrait(TraitId),
     UnknownEffect(EffectOpId),
+    HostOperationHandled(EffectOpId),
     UnknownVariant(VariantId),
     UnknownField(FieldId),
     /// Span.file is not below Program.source_file_count.
@@ -119,6 +131,23 @@ pub enum ViolationKind {
     NonExhaustiveSwitch(VariantId),
     /// The call site row or the caller's declared row lacks this operation.
     UndeclaredEffect(EffectOpId),
+    /// A value that may borrow from a `local` parameter is returned or
+    /// passed where it may outlive the call (ADR 0252, ADR 0268).
+    LocalEscape,
+    /// A cleanup handler (`BasicBlock::unwind`) declares parameters; it is
+    /// entered without arguments (ADR 0269).
+    HandlerParams,
+    /// `resume` in a block that ordinary control flow reaches from entry,
+    /// or that no cleanup handler reaches: no trap is in flight there.
+    ResumeOutsideHandler,
+    /// `return` in a block reached through a cleanup handler: a trap in
+    /// flight cannot be turned into a result.
+    ReturnInHandler,
+    /// The block's `unwind` handler leads back, through handlers and the
+    /// blocks they reach, to a handler whose region contains the block, or
+    /// an ordinary edge re-enters a handler from inside its own region: a
+    /// trap there could unwind forever (ADR 0269).
+    UnwindCycle,
 }
 
 /// Certify a whole Core program. Violations come back sorted by sort_key,
@@ -126,8 +155,10 @@ pub enum ViolationKind {
 pub fn verify(program: &Program<core::Function>) -> Result<Verified<'_>, Vec<Violation>> {
     let mut out = Vec::new();
     check_declarations(program, &mut out);
+    // One borrow summary of the ADTs for every function (ADR 0268).
+    let borrows = super::seq::Borrows::new(&program.adts);
     for (index, function) in program.functions.iter().enumerate() {
-        FunctionCheck::new(program, FnId(index), function, &mut out).run();
+        FunctionCheck::new(program, FnId(index), function, &mut out).run(&borrows);
     }
     if out.is_empty() {
         Ok(Verified(program))
@@ -162,7 +193,18 @@ fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation
         named(Declaration::Trait(TraitId(i)), t);
     }
     for (i, e) in program.operations.iter().enumerate() {
-        named(Declaration::Operation(EffectOpId(i)), e);
+        named(Declaration::Operation(EffectOpId(i)), &e.item);
+    }
+    for (i, e) in program.operations.iter().enumerate() {
+        if let Some((params, ret)) = &e.signature {
+            let mut errors = vec![];
+            for t in params.iter().chain([ret]) {
+                ty_violations(program, t, None, &mut errors);
+            }
+            for kind in errors {
+                report(Declaration::Operation(EffectOpId(i)), e.item.span, kind);
+            }
+        }
     }
     for (i, adt) in program.adts.iter().enumerate() {
         check_adt(program, Declaration::Adt(AdtId(i)), adt, &mut report);
@@ -225,7 +267,14 @@ fn ty_violations(
     out: &mut Vec<ViolationKind>,
 ) {
     match ty {
-        IrTy::Unit | IrTy::Never | IrTy::Int | IrTy::Bool | IrTy::String | IrTy::StrView => {}
+        IrTy::Unit
+        | IrTy::Never
+        | IrTy::Int
+        | IrTy::Bool
+        | IrTy::F64
+        | IrTy::Char
+        | IrTy::String
+        | IrTy::StrView => {}
         IrTy::Param(p) => match scope {
             None => out.push(ViolationKind::OpenType),
             Some(n) if p.0 >= n => out.push(ViolationKind::UnknownTypeParam(*p)),
@@ -263,6 +312,14 @@ fn ty_violations(
         IrTy::Environment(f) => {
             if f.0 >= program.functions.len() {
                 out.push(ViolationKind::UnknownFunction(*f));
+            } else if program.functions[f.0]
+                .signature
+                .params
+                .first()
+                .map(|p| &p.ty)
+                != Some(ty)
+            {
+                out.push(ViolationKind::InvalidEnvironment(*f));
             }
         }
     }
@@ -298,8 +355,15 @@ struct FunctionCheck<'p, 'o> {
     function: &'p core::Function,
     out: &'o mut Vec<Violation>,
     defs: BTreeMap<ValueId, (Site, &'p IrTy)>,
-    /// Immediate dominator per block; None when unreachable from entry.
+    /// Immediate dominator per node of the split graph (see
+    /// [`split_dominators`]); None when unreachable from entry.
     idom: Vec<Option<usize>>,
+    /// Blocks ordinary edges reach from entry, and blocks reached through
+    /// a cleanup handler (ADR 0269).
+    normal: Vec<bool>,
+    unwinding: Vec<bool>,
+    /// Blocks whose handler or ordinary edges close an unwind cycle.
+    cyclic: Vec<bool>,
     /// Current location for reporting.
     block: Option<BlockId>,
     index: Option<usize>,
@@ -320,6 +384,9 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             out,
             defs: BTreeMap::new(),
             idom: Vec::new(),
+            normal: Vec::new(),
+            unwinding: Vec::new(),
+            cyclic: Vec::new(),
             block: None,
             index: None,
             span: function.signature.item.span,
@@ -344,7 +411,8 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         self.span = span;
     }
 
-    fn run(mut self) {
+    fn run(mut self, borrows: &super::seq::Borrows<'_>) {
+        let before = self.out.len();
         let f = self.function;
         let sig = &f.signature;
         self.at(None, None, sig.item.span);
@@ -358,16 +426,61 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             self.closed_ty(&param.ty);
         }
         self.span = sig.item.span;
+        for t in &f.captures {
+            self.closed_ty(t);
+        }
+        if let Some(instance) = &f.instance {
+            for t in &instance.types {
+                self.closed_ty(t);
+            }
+        }
+        if f.lifted.is_some() || !f.captures.is_empty() {
+            self.closed_ty(&IrTy::Environment(self.id));
+        }
         self.closed_ty(&sig.result);
         self.closed_effects(&sig.effects);
-        if f.blocks.is_empty() {
-            self.report(None, ViolationKind::MissingEntry);
-            return;
+        match (f.declaration, f.blocks.is_empty()) {
+            // A trait method declaration has no body by design (ADR 0265).
+            (Some((trait_id, slot)), true) => return self.check_declaration(trait_id, slot),
+            (Some(_), false) => self.report(None, ViolationKind::InvalidDeclaration),
+            (None, true) => return self.report(None, ViolationKind::MissingEntry),
+            (None, false) => {}
+        }
+        let tails = f
+            .blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.terminator.as_ref().map(|t| &t.kind),
+                    Some(Exit::TailJump(_))
+                )
+            })
+            .count();
+        if tails > 1
+            || (tails == 1
+                && f.blocks.iter().any(|b| {
+                    b.unwind.is_some()
+                        || b.instructions
+                            .iter()
+                            .any(|i| matches!(i.op, Op::Call { .. } | Op::Perform(..)))
+                }))
+        {
+            self.report(None, ViolationKind::InvalidTailLoop);
         }
         self.register_definitions();
-        self.idom = dominators(&f.blocks);
+        self.idom = split_dominators(&f.blocks);
+        (self.normal, self.unwinding) = regions(&f.blocks);
+        self.cyclic = unwind_cycles(&f.blocks);
         for (b, block) in f.blocks.iter().enumerate() {
             self.check_block(b, block);
+        }
+        // Borrows are traced only through functions without any other
+        // violation.
+        if self.out.len() == before {
+            for e in super::seq::local_escapes(self.program, borrows, f) {
+                self.at(Some(e.block), Some(e.index), e.span);
+                self.report(Some(e.value), ViolationKind::LocalEscape);
+            }
         }
     }
 
@@ -422,6 +535,24 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             self.span_in_range(def.span);
             self.closed_ty(&def.ty);
         }
+        if let Some(h) = block.unwind {
+            self.at(Some(b), None, block.span);
+            if h.0 == 0 {
+                self.report(None, ViolationKind::EdgeToEntry);
+            } else {
+                match self.function.blocks.get(h.0) {
+                    None => self.report(None, ViolationKind::UnknownBlock(h)),
+                    Some(t) if !t.params.is_empty() => {
+                        self.report(None, ViolationKind::HandlerParams)
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if self.cyclic[b] {
+            self.at(Some(b), None, block.span);
+            self.report(None, ViolationKind::UnwindCycle);
+        }
         for (i, inst) in block.instructions.iter().enumerate() {
             self.at(Some(b), Some(i), inst.result.span);
             self.span_in_range(inst.result.span);
@@ -453,12 +584,17 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         };
         let available = if site.block == b {
             site.position < position
-        } else if self.idom[b].is_none() {
+        } else if self.idom[entry(b)].is_none() {
             // Unreachable users: any definition elsewhere is vacuously
             // dominating; see ADR 0261.
             true
+        } else if site.position == 0 {
+            // A parameter is defined on entering its block.
+            self.dominates(entry(site.block), entry(b))
         } else {
-            self.strictly_dominates(site.block, b)
+            // An instruction result exists only once its block's body ran;
+            // a trap enters the handler from the block's entry.
+            self.dominates(body(site.block), entry(b))
         };
         if !available {
             self.report(Some(v), ViolationKind::DominanceViolation);
@@ -466,17 +602,46 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         Some(ty)
     }
 
-    fn strictly_dominates(&self, d: usize, mut b: usize) -> bool {
-        while let Some(parent) = self.idom[b] {
-            if parent == b {
-                return false; // entry
-            }
-            if parent == d {
+    /// Whether split node `d` dominates split node `b` (both reachable).
+    fn dominates(&self, d: usize, mut b: usize) -> bool {
+        loop {
+            if b == d {
                 return true;
             }
-            b = parent;
+            match self.idom[b] {
+                Some(parent) if parent != b => b = parent,
+                _ => return false,
+            }
         }
-        false
+    }
+
+    /// The type of a definition, without using it.
+    fn peek(&self, v: ValueId) -> Option<&'p IrTy> {
+        self.defs.get(&v).map(|&(_, t)| t)
+    }
+
+    /// Fixed operand types, or one shared type `T` without functions for
+    /// the structural intrinsics (ADR 0288).
+    fn check_intrinsic(
+        &mut self,
+        b: usize,
+        position: usize,
+        i: super::intrinsic::Intrinsic,
+        args: &[ValueId],
+        ty: &IrTy,
+        result: ValueId,
+    ) {
+        let r = Some(result);
+        let any = match args.first().and_then(|v| self.peek(*v)) {
+            Some(t) if i.generic() => t.clone(),
+            _ => IrTy::Unit,
+        };
+        if i.structural() && super::intrinsic::opaque(&self.program.adts, &any) {
+            self.shape(args.first().copied(), "value without functions", &any);
+        }
+        let (params, out) = i.signature(&any);
+        self.args_against(b, position, args, &params, r);
+        self.same(r, &out, ty);
     }
 
     /// Use and require an exact type.
@@ -547,22 +712,102 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     Literal::Unit => IrTy::Unit,
                     Literal::Int(_) => IrTy::Int,
                     Literal::Bool(_) => IrTy::Bool,
+                    Literal::F64(_) => IrTy::F64,
+                    Literal::Char(_) => IrTy::Char,
                 };
                 self.same(r, &expected, ty);
             }
-            Op::CheckedAdd(x, y) | Op::CheckedDiv(x, y) => {
+            Op::CheckedAdd(x, y)
+            | Op::CheckedDiv(x, y)
+            | Op::CheckedSub(x, y)
+            | Op::CheckedMul(x, y)
+            | Op::CheckedRem(x, y) => {
                 self.expect(b, position, *x, &IrTy::Int);
                 self.expect(b, position, *y, &IrTy::Int);
                 self.same(r, &IrTy::Int, ty);
+            }
+            Op::CheckedNeg(x) => {
+                self.expect(b, position, *x, &IrTy::Int);
+                self.same(r, &IrTy::Int, ty);
+            }
+            Op::Not(x) => {
+                self.expect(b, position, *x, &IrTy::Bool);
+                self.same(r, &IrTy::Bool, ty);
+            }
+            Op::Compare(c, x, y) => {
+                // Orderings take Ints; equality takes two scalars of one type.
+                // `F64` and `Char` order too (ADR 0288).
+                let ordered = |t: &IrTy| matches!(t, IrTy::F64 | IrTy::Char);
+                if c.ordering() && !self.peek(*x).is_some_and(ordered) {
+                    self.expect(b, position, *x, &IrTy::Int);
+                    self.expect(b, position, *y, &IrTy::Int);
+                } else if let Some(left) = self.use_value(b, position, *x) {
+                    if !matches!(
+                        left,
+                        IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::Char
+                    ) {
+                        self.shape(Some(*x), "scalar", left);
+                    }
+                    let left = left.clone();
+                    self.expect(b, position, *y, &left);
+                } else {
+                    self.use_value(b, position, *y);
+                }
+                self.same(r, &IrTy::Bool, ty);
             }
             Op::Call {
                 target,
                 args,
                 effects,
             } => self.check_call(b, position, target, args, effects, ty, result),
+            Op::Intrinsic(i, args) => self.check_intrinsic(b, position, *i, args, ty, result),
+            Op::Handle(op, body, handler) => {
+                if self.effect_known(*op) && self.program.operations[op.0].signature.is_none() {
+                    self.report(None, ViolationKind::HostOperationHandled(*op));
+                }
+                for (v, is_body) in [(*body, true), (*handler, false)] {
+                    match self.use_value(b, position, v) {
+                        Some(IrTy::Function(params, res, row)) => {
+                            if is_body {
+                                self.arity(r, 0, params.len());
+                                self.same(r, res, ty);
+                            } else if let Some((expected, ret)) = self
+                                .program
+                                .operations
+                                .get(op.0)
+                                .and_then(|o| o.signature.as_ref())
+                            {
+                                if self.arity(Some(v), expected.len(), params.len()) {
+                                    for (a, b) in expected.iter().zip(params) {
+                                        self.same(Some(v), a, b);
+                                    }
+                                }
+                                self.same(Some(v), ret, res);
+                            }
+                            for &e in &row.operations {
+                                if !is_body || e != *op {
+                                    self.declared_by_caller(e);
+                                }
+                            }
+                        }
+                        Some(other) => self.shape(Some(v), "function", other),
+                        None => {}
+                    }
+                }
+            }
             Op::Perform(op, args) => {
-                for &v in args {
-                    self.use_value(b, position, v);
+                if let Some((params, ret)) = self
+                    .program
+                    .operations
+                    .get(op.0)
+                    .and_then(|o| o.signature.as_ref())
+                {
+                    self.args_against(b, position, args, params, r);
+                    self.same(r, ret, ty);
+                } else {
+                    for &v in args {
+                        self.use_value(b, position, v);
+                    }
                 }
                 if self.effect_known(*op) {
                     self.declared_by_caller(*op);
@@ -647,24 +892,74 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     self.same(r, &expected, ty);
                 }
             }
-            Op::Environment(f, captures) => {
-                for &v in captures {
-                    self.use_value(b, position, v);
+            Op::Text(_) => self.same(r, &IrTy::String, ty),
+            Op::ByteLength(v) => {
+                if let Some(found) = self.use_value(b, position, *v)
+                    && !matches!(found, IrTy::String | IrTy::StrView)
+                {
+                    self.shape(Some(*v), "string", found);
                 }
-                if self.function_known(*f) {
-                    self.same(r, &IrTy::Environment(*f), ty);
+                self.same(r, &IrTy::Int, ty);
+            }
+            Op::Update {
+                source,
+                index,
+                value,
+            } => {
+                let source_ty = self.use_value(b, position, *source);
+                self.expect(b, position, *index, &IrTy::Int);
+                self.array_with(b, position, *source, source_ty, *value, ty, result);
+            }
+            Op::Push(source, value) => {
+                let source_ty = self.use_value(b, position, *source);
+                self.array_with(b, position, *source, source_ty, *value, ty, result);
+            }
+            Op::Concat(x, y) => {
+                self.expect(b, position, *x, &IrTy::String);
+                self.expect(b, position, *y, &IrTy::String);
+                self.same(r, &IrTy::String, ty);
+            }
+            Op::Own(v) => match self.use_value(b, position, *v) {
+                Some(IrTy::Slice(t)) => self.same(r, &IrTy::Array(t.clone()), ty),
+                Some(IrTy::StrView) => self.same(r, &IrTy::String, ty),
+                Some(other) => self.shape(Some(*v), "view", other),
+                None => {}
+            },
+            Op::Environment(f, captures) => {
+                let known = self.function_known(*f) && self.not_declaration(r, *f);
+                let expected = IrTy::Environment(*f);
+                if known && ty == &expected {
+                    let fields = &self.program.functions[f.0].captures;
+                    self.args_against(b, position, captures, fields, r);
+                } else {
+                    // No matching environment type. Check uses without
+                    // cascading layout errors from an unrelated function.
+                    for &v in captures {
+                        self.use_value(b, position, v);
+                    }
+                    if known {
+                        self.same(r, &expected, ty);
+                    }
                 }
             }
-            Op::Capture(env, _) => {
-                if let Some(found) = self.use_value(b, position, *env)
-                    && !matches!(found, IrTy::Environment(_))
-                {
-                    self.shape(Some(*env), "environment", found);
+            Op::Capture(env, field) => match self.use_value(b, position, *env) {
+                Some(IrTy::Environment(f)) => {
+                    if let Some(owner) = self.program.functions.get(f.0) {
+                        match owner.captures.get(field.0) {
+                            Some(expected) => self.same(r, expected, ty),
+                            None => self.report(r, ViolationKind::UnknownField(*field)),
+                        }
+                    }
                 }
+                Some(found) => self.shape(Some(*env), "environment", found),
+                None => {}
+            },
+            Op::MakeDyn { value, methods } => {
+                self.check_make_dyn(b, position, *value, methods, ty, result);
             }
             Op::Closure(f, env) => {
                 let env_ty = self.use_value(b, position, *env);
-                if !self.function_known(*f) {
+                if !self.function_known(*f) || !self.not_declaration(r, *f) {
                     return;
                 }
                 let expected_env = IrTy::Environment(*f);
@@ -690,6 +985,34 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         }
     }
 
+    /// `Update` and `Push`: an array source, an element of its element
+    /// type, and a result of the source's type.
+    #[allow(clippy::too_many_arguments)]
+    fn array_with(
+        &mut self,
+        b: usize,
+        position: usize,
+        source: ValueId,
+        source_ty: Option<&'p IrTy>,
+        value: ValueId,
+        ty: &IrTy,
+        result: ValueId,
+    ) {
+        match source_ty {
+            Some(array @ IrTy::Array(t)) => {
+                self.expect(b, position, value, t);
+                self.same(Some(result), array, ty);
+            }
+            Some(other) => {
+                self.shape(Some(source), "array", other);
+                self.use_value(b, position, value);
+            }
+            None => {
+                self.use_value(b, position, value);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_call(
         &mut self,
@@ -705,14 +1028,16 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         self.closed_effects(effects);
         // (parameter types, result type, callee row)
         let callee: Option<(Vec<IrTy>, IrTy, Effects)> = match target {
-            Callee::Direct(f) => self.function_known(*f).then(|| {
-                let sig = &self.program.functions[f.0].signature;
-                (
-                    sig.params.iter().map(|p| p.ty.clone()).collect(),
-                    sig.result.clone(),
-                    sig.effects.clone(),
-                )
-            }),
+            Callee::Direct(f) => {
+                (self.function_known(*f) && self.not_declaration(r, *f)).then(|| {
+                    let sig = &self.program.functions[f.0].signature;
+                    (
+                        sig.params.iter().map(|p| p.ty.clone()).collect(),
+                        sig.result.clone(),
+                        sig.effects.clone(),
+                    )
+                })
+            }
             Callee::Closure(v) => match self.use_value(b, position, *v) {
                 Some(IrTy::Function(params, result, row)) => {
                     Some((params.clone(), (**result).clone(), row.clone()))
@@ -725,7 +1050,18 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             },
             Callee::Dyn { receiver, method } => {
                 match self.use_value(b, position, *receiver) {
-                    Some(IrTy::Dyn(..)) | None => {}
+                    Some(object @ IrTy::Dyn(..)) => {
+                        // An object call targets the declaration of its
+                        // trait's method, never a body (ADR 0265).
+                        if let Some(m) = self.program.functions.get(method.0) {
+                            if m.declaration.is_none() {
+                                self.shape(r, "trait method declaration", object);
+                            } else if let Some(first) = m.signature.params.first() {
+                                self.same(Some(*receiver), &first.ty, object);
+                            }
+                        }
+                    }
+                    None => {}
                     Some(other) => self.shape(Some(*receiver), "dyn", other),
                 }
                 // The method's first parameter is the receiver (ADR 0258).
@@ -808,8 +1144,16 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             Exit::Return(v) => {
                 let expected = &self.function.signature.result;
                 self.expect(b, position, *v, expected);
+                if self.unwinding[b] {
+                    self.report(Some(*v), ViolationKind::ReturnInHandler);
+                }
             }
-            Exit::Jump(edge) => self.check_edge(b, position, edge, &[]),
+            Exit::Resume => {
+                if self.normal[b] || !self.unwinding[b] {
+                    self.report(None, ViolationKind::ResumeOutsideHandler);
+                }
+            }
+            Exit::Jump(edge) | Exit::TailJump(edge) => self.check_edge(b, position, edge, &[]),
             Exit::Branch {
                 condition,
                 then_,
@@ -914,6 +1258,90 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         }
     }
 
+    /// A declaration's receiver is its trait's object, and its slot is its
+    /// position among that trait's declarations in FnId order.
+    fn check_declaration(&mut self, trait_id: TraitId, slot: usize) {
+        if trait_id.0 >= self.program.traits.len() {
+            return self.report(None, ViolationKind::UnknownTrait(trait_id));
+        }
+        let object = IrTy::Dyn(trait_id, vec![]);
+        let receiver = self.function.signature.params.first().map(|p| &p.ty);
+        let position = self.program.functions[..self.id.0]
+            .iter()
+            .filter(|g| g.declaration.is_some_and(|(t, _)| t == trait_id))
+            .count();
+        if receiver != Some(&object) || slot != position {
+            self.report(None, ViolationKind::InvalidDeclaration);
+        }
+    }
+
+    /// Whether `f` is a bodiless declaration; reports the misuse if so.
+    fn not_declaration(&mut self, value: Option<ValueId>, f: FnId) -> bool {
+        let declared = self.program.functions[f.0].declaration.is_some();
+        if declared {
+            self.report(value, ViolationKind::DeclarationTarget(f));
+        }
+        !declared
+    }
+
+    /// `methods` must implement, in order, every declaration of the
+    /// result's trait for the value's type (ADR 0265). The value is
+    /// concrete: a trait object is two words, `make_dyn` wraps one.
+    fn check_make_dyn(
+        &mut self,
+        b: usize,
+        position: usize,
+        value: ValueId,
+        methods: &[FnId],
+        ty: &IrTy,
+        result: ValueId,
+    ) {
+        let r = Some(result);
+        let found = self.use_value(b, position, value);
+        let IrTy::Dyn(trait_id, _) = ty else {
+            self.shape(r, "dyn", ty);
+            return;
+        };
+        if let Some(object @ IrTy::Dyn(..)) = found {
+            self.shape(Some(value), "concrete value", object);
+            return;
+        }
+        let declarations: Vec<&'p core::Function> = self
+            .program
+            .functions
+            .iter()
+            .filter(|f| f.declaration.is_some_and(|(t, _)| t == *trait_id))
+            .collect();
+        if !self.arity(r, declarations.len(), methods.len()) {
+            return;
+        }
+        let rest = |sig: &super::Signature| {
+            IrTy::Function(
+                sig.params.iter().skip(1).map(|p| p.ty.clone()).collect(),
+                Box::new(sig.result.clone()),
+                sig.effects.clone(),
+            )
+        };
+        for (decl, &m) in declarations.into_iter().zip(methods) {
+            if !self.function_known(m) {
+                continue;
+            }
+            let imp = &self.program.functions[m.0];
+            if imp.blocks.is_empty() || imp.declaration.is_some() {
+                self.shape(r, "method implementation", ty);
+                continue;
+            }
+            let Some(first) = imp.signature.params.first() else {
+                self.arity(r, decl.signature.params.len(), 0);
+                continue;
+            };
+            if let Some(found) = found {
+                self.same(Some(value), &first.ty, found);
+            }
+            self.same(r, &rest(&decl.signature), &rest(&imp.signature));
+        }
+    }
+
     // ---- declarations ---------------------------------------------------
 
     fn function_known(&mut self, f: FnId) -> bool {
@@ -1014,7 +1442,7 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
 }
 
 /// Replace declaration parameters by the instance's arguments.
-fn subst(ty: &IrTy, args: &[IrTy]) -> IrTy {
+pub(crate) fn subst(ty: &IrTy, args: &[IrTy]) -> IrTy {
     let all = |ts: &[IrTy]| ts.iter().map(|t| subst(t, args)).collect();
     match ty {
         IrTy::Param(p) => args.get(p.0).cloned().unwrap_or_else(|| ty.clone()),
@@ -1028,9 +1456,44 @@ fn subst(ty: &IrTy, args: &[IrTy]) -> IrTy {
 }
 
 /// Successor blocks in exit order, including out-of-range targets.
+/// The ordinary successors and then the cleanup handler, if any.
 pub(super) fn successors(block: &BasicBlock) -> Vec<BlockId> {
+    let mut out = ordinary(block);
+    out.extend(block.unwind);
+    out
+}
+
+/// Which blocks ordinary edges reach from entry, and which are reached
+/// through a cleanup handler, in any number of steps.
+fn regions(blocks: &[BasicBlock]) -> (Vec<bool>, Vec<bool>) {
+    let n = blocks.len();
+    let walk = |starts: Vec<usize>, all: bool| {
+        let mut seen = vec![false; n];
+        let mut stack = starts;
+        while let Some(b) = stack.pop() {
+            if b >= n || seen[b] {
+                continue;
+            }
+            seen[b] = true;
+            let next = if all {
+                successors(&blocks[b])
+            } else {
+                ordinary(&blocks[b])
+            };
+            stack.extend(next.into_iter().map(|t| t.0));
+        }
+        seen
+    };
+    let handlers = blocks
+        .iter()
+        .filter_map(|b| b.unwind.map(|h| h.0))
+        .collect();
+    (walk(vec![0], false), walk(handlers, true))
+}
+
+fn ordinary(block: &BasicBlock) -> Vec<BlockId> {
     match block.terminator.as_ref().map(|t| &t.kind) {
-        Some(Exit::Jump(e)) => vec![e.target],
+        Some(Exit::Jump(e) | Exit::TailJump(e)) => vec![e.target],
         Some(Exit::Branch { then_, else_, .. }) => vec![then_.target, else_.target],
         Some(Exit::Switch { cases, default, .. }) => cases
             .iter()
@@ -1041,8 +1504,105 @@ pub(super) fn successors(block: &BasicBlock) -> Vec<BlockId> {
     }
 }
 
-/// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm".
-/// Entry is its own immediate dominator; unreachable blocks get None.
+/// Per block, whether it closes an unwind cycle: true when its `unwind` handler
+/// leads back through the handler graph to a handler whose ordinary region
+/// contains the block, or one of its ordinary edges enters a handler whose
+/// region contains it. The handler graph has an edge `h -> h'` when a block
+/// of `h`'s region names `h'` as its handler.
+fn unwind_cycles(blocks: &[BasicBlock]) -> Vec<bool> {
+    let n = blocks.len();
+    let targets = |ts: Vec<BlockId>| -> Vec<usize> {
+        ts.into_iter().map(|t| t.0).filter(|&t| t < n).collect()
+    };
+    let handler = |b: usize| blocks[b].unwind.map(|h| h.0).filter(|&h| h < n);
+    let walk = |starts: Vec<usize>, next: &dyn Fn(usize) -> Vec<usize>| {
+        let mut seen = vec![false; n];
+        let mut stack = starts;
+        while let Some(b) = stack.pop() {
+            if !seen[b] {
+                seen[b] = true;
+                stack.extend(next(b));
+            }
+        }
+        seen
+    };
+    let mut is_handler = vec![false; n];
+    for b in 0..n {
+        if let Some(h) = handler(b) {
+            is_handler[h] = true;
+        }
+    }
+    // The ordinary region of each handler.
+    let region: Vec<Vec<bool>> = (0..n)
+        .map(|h| {
+            if is_handler[h] {
+                walk(vec![h], &|b| targets(ordinary(&blocks[b])))
+            } else {
+                vec![false; n]
+            }
+        })
+        .collect();
+    let inner = |h: usize| -> Vec<usize> {
+        (0..n)
+            .filter(|&x| region[h][x])
+            .filter_map(handler)
+            .collect()
+    };
+    // `reaches[a][h]`: handler `h` is `a` or reached from it.
+    let reaches: Vec<Vec<bool>> = (0..n)
+        .map(|a| {
+            if is_handler[a] {
+                walk(vec![a], &inner)
+            } else {
+                vec![false; n]
+            }
+        })
+        .collect();
+    (0..n)
+        .map(|x| {
+            let closes =
+                handler(x).is_some_and(|h2| (0..n).any(|h| region[h][x] && reaches[h2][h]));
+            let reenters = targets(ordinary(&blocks[x]))
+                .into_iter()
+                .any(|t| is_handler[t] && region[t][x]);
+            closes || reenters
+        })
+        .collect()
+}
+
+/// The entry and body nodes of block `b` in the split graph.
+fn entry(b: usize) -> usize {
+    2 * b
+}
+
+fn body(b: usize) -> usize {
+    2 * b + 1
+}
+
+/// Dominators of the split graph: block `b` becomes `entry(b)`, where its
+/// parameters are defined, and `body(b)`, past its instructions. `entry(b)`
+/// leads to `body(b)` and, when `b` has a handler `h`, to `entry(h)`: a
+/// trap anywhere in `b` enters `h` before any of `b`'s results exist.
+/// `body(b)` leads to `entry(s)` for each ordinary successor `s`.
+fn split_dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
+    let n = blocks.len();
+    let mut succ = vec![Vec::new(); 2 * n];
+    for (b, block) in blocks.iter().enumerate() {
+        succ[entry(b)].push(body(b));
+        if let Some(h) = block.unwind.filter(|h| h.0 < n) {
+            succ[entry(b)].push(entry(h.0));
+        }
+        succ[body(b)] = ordinary(block)
+            .into_iter()
+            .filter(|t| t.0 < n)
+            .map(|t| entry(t.0))
+            .collect();
+    }
+    dominators_of(&succ)
+}
+
+/// Dominators of the block graph, handlers included.
+#[cfg(test)]
 fn dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
     let n = blocks.len();
     let succ: Vec<Vec<usize>> = blocks
@@ -1055,6 +1615,17 @@ fn dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
                 .collect()
         })
         .collect();
+    dominators_of(&succ)
+}
+
+/// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm", over
+/// a graph whose node 0 is the entry and whose successors are in range.
+/// Entry is its own immediate dominator; unreachable nodes get None.
+fn dominators_of(succ: &[Vec<usize>]) -> Vec<Option<usize>> {
+    let n = succ.len();
+    if n == 0 {
+        return Vec::new();
+    }
     // Iterative depth-first postorder from entry.
     let mut order = Vec::with_capacity(n);
     let mut visited = vec![false; n];
@@ -1140,6 +1711,7 @@ mod tests {
                 span,
                 params: vec![],
                 instructions: vec![],
+                unwind: None,
                 terminator: Some(Terminator {
                     span,
                     kind: match succ {

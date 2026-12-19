@@ -1,0 +1,12 @@
+fn main() effects { Console } {
+  let keep = ["keep"]
+  let a = ["a"]
+  defer { println(keep) }
+  errdefer { println(keep[0]) }
+  let mut b = a.push("b")
+  for i in 0..<5 { b = b.push("x") }
+  let c = b.push("c")
+  println(c.len())
+  println(c[99])
+  println(c)
+}

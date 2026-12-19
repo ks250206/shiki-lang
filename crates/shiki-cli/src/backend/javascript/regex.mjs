@@ -1605,3 +1605,8 @@ function regexOp(name, args, span) {
     throw e;
   }
 }
+
+export {
+  RegexError, RX_LIMIT, RX_MATCHES, rxIsMeta, rxCompile, RegexCursor,
+  rxCheckTemplate, rxExpand,
+};

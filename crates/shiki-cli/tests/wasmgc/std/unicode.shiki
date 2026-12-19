@@ -1,0 +1,54 @@
+import std.bytes
+import std.regex
+import std.serde
+
+fn main() effects { Console } {
+  // BOM + ASCII + NUL + 2-byte + 3-byte CJK + 4-byte emoji + ZWJ family sequence
+  let bom = "\u{feff}"
+  let nul = "a\0b"
+  let emoji = "😀"
+  let zwj = "👨\u{200d}👩\u{200d}👧\u{200d}👦"
+  let mix = bom + "é式" + emoji + "\0" + zwj + "Z"
+
+  println((bom.len(), bom.byte_len()))
+  println((nul.len(), nul.byte_len()))
+  println((emoji.len(), emoji.byte_len()))
+  println((zwj.len(), zwj.byte_len()))
+  println((mix.len(), mix.byte_len()))
+
+  // Character-indexed views and substrings across surrogate pairs, BOM, and NUL
+  println(mix.view(0, 1).byte_len())
+  println(mix.view(1, 4).to_string())
+  println(mix.substring(3, 4))
+  println(mix.find(emoji))
+  println(mix.find("Z"))
+  println(mix.to_upper().byte_len())
+  println(mix.to_lower().byte_len())
+
+  // Round-trip BOM, NUL, 4-byte emoji, and ZWJ through Json and Regex host boundaries
+  let encoded = serde.stringify_json(serde.Text(mix))
+  println(encoded)
+  let decoded = serde.parse_json(encoded).unwrap()
+  match decoded {
+    serde.Text(s) => {
+      println((s == mix, s.len(), s.byte_len()))
+      println(bytes.utf8(s).unwrap() == bytes.utf8(mix).unwrap())
+    }
+    _ => println("wrong variant"),
+  }
+
+  // Regex scalar vs UTF-8 byte offsets on BOM + NUL + emoji + ZWJ
+  println(regex.find_span("😀", mix))
+  println(regex.find_span("Z", mix))
+  println(regex.find_span("\0", mix))
+
+  // Strict UTF-8 validation: reject lone surrogates, overlong encodings, truncated sequences, >U+10FFFF
+  println(bytes.from_utf8([237, 160, 128]))       // U+D800 lone high surrogate
+  println(bytes.from_utf8([237, 191, 191]))       // U+DFFF lone low surrogate
+  println(bytes.from_utf8([192, 175]))            // overlong '/'
+  println(bytes.from_utf8([240, 159, 152]))       // truncated 4-byte emoji
+  println(bytes.from_utf8([244, 144, 128, 128]))  // U+110000 > U+10FFFF
+  println(bytes.from_utf8([256]))                 // byte outside 0..255
+  println(bytes.from_utf8([-1]))                  // negative byte
+  println(bytes.from_utf8([239, 187, 191, 0, 240, 159, 152, 128]).map(fn(s: String) { (s.len(), s.byte_len()) }))
+}

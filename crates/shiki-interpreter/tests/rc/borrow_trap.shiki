@@ -1,0 +1,7 @@
+fn at(local a: Array[Int], i: Int) -> Int { a[i] }
+fn main() effects { Console } {
+  let x = [1, 2]
+  defer { println(x) }
+  println(at(x, 1))
+  println(at(x, 5))
+}

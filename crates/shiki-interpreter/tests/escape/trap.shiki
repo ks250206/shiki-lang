@@ -1,0 +1,2 @@
+// 式
+fn main() effects { Console } { defer { println(1) }; errdefer { println(2) }; let a = 0; let f = fn(x: Int) { x / a }; let v = f(42) }

@@ -1,5 +1,6 @@
 //! Lower checked Shiki to structured Rust, then use rustc's MIR and LLVM.
 //! Only compiler-generated identifiers and escaped literal tokens enter the output.
+mod core_rust;
 mod direct;
 use crate::{Checked, types::tag};
 use shiki_syntax::*;
@@ -813,9 +814,9 @@ fn runtime_source(modules: &Modules) -> String {
                 "cnn" => include_str!("standard/cnn.rs"),
                 "formats" => include_str!("standard/formats.rs"),
                 "calendar" => include_str!("standard/calendar.rs"),
-                "webform" => include_str!("standard/webform.rs"),
                 "plot" => include_str!("standard/plot.rs"),
                 "binary" => include_str!("standard/binary.rs"),
+                "bytetext" => include_str!("standard/bytetext.rs"),
                 "compress" => include_str!("standard/compress.rs"),
                 "pattern" => include_str!("standard/pattern.rs"),
                 "exact" => include_str!("standard/exact.rs"),
@@ -850,6 +851,7 @@ fn runtime_source(modules: &Modules) -> String {
 /// The standard modules of the runtime library: those that need no Cargo
 /// dependency (ADR 0220).
 const LIBRARY: [&str; 8] = [
+    "bytetext",
     "cnn",
     "digest",
     "discrete",
@@ -857,7 +859,6 @@ const LIBRARY: [&str; 8] = [
     "inference",
     "random",
     "serde",
-    "webform",
 ];
 
 /// The start of a program's own part, which names the runtime library as
@@ -949,13 +950,13 @@ impl Checked<'_> {
             .filter(|&name| {
                 !matches!(
                     name,
-                    "discrete"
+                    "bytetext"
+                        | "discrete"
                         | "cnn"
                         | "eis"
                         | "inference"
                         | "random"
                         | "digest"
-                        | "webform"
                         | "serde"
                 )
             })
@@ -3750,8 +3751,9 @@ impl Lower<'_> {
             let entry = if sig.leaf { "enter_leaf" } else { "enter" };
             writeln!(
                 out,
-                "pub(crate) fn {id}_n({n_params}d:usize)->Fallible<{ret_ty}>{{{entry}(d,{:?})?;{binds}",
+                "pub(crate) fn {id}_n({n_params}d:usize)->Fallible<{ret_ty}>{{{fl}{entry}(d,{:?})?;{binds}",
                 f.name.span,
+                fl = frameless(f),
             )
             .unwrap();
             if sig.direct_return {
@@ -3787,9 +3789,10 @@ impl Lower<'_> {
             let body = self.expr(&f.body);
             writeln!(
                 out,
-                "pub(crate) fn {id}_sync(args:Vec<V>,d:usize)->Fallible<V>{{enter(d,{:?})?;{params}finish({})}}",
+                "pub(crate) fn {id}_sync(args:Vec<V>,d:usize)->Fallible<V>{{{fl}enter(d,{:?})?;{params}finish({})}}",
                 f.name.span,
-                self.region(&body)
+                self.region(&body),
+                fl = frameless(f),
             )
             .unwrap();
             // Keep cooperative `Mode::Task` lowering for `async fn {id}` so
@@ -3803,9 +3806,10 @@ impl Lower<'_> {
         if f.asynchronous {
             writeln!(
                 out,
-                "pub(crate) async fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{enter(d,{:?})?;{}",
+                "pub(crate) async fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{{fl}enter(d,{:?})?;{}",
                 f.name.span,
-                self.params(f.params.iter().map(|(n, _)| n))
+                self.params(f.params.iter().map(|(n, _)| n)),
+                fl = frameless(f),
             )
             .unwrap();
         } else {
@@ -3835,8 +3839,9 @@ impl Lower<'_> {
             }
             writeln!(
                 out,
-                "pub(crate) fn {id}_p({params}d:usize)->Fallible<V>{{enter(d,{:?})?;{binds}",
+                "pub(crate) fn {id}_p({params}d:usize)->Fallible<V>{{{fl}enter(d,{:?})?;{binds}",
                 f.name.span,
+                fl = frameless(f),
             )
             .unwrap();
         }
@@ -3912,8 +3917,9 @@ impl Lower<'_> {
         }
         writeln!(
             out,
-            "pub(crate) async fn {id}_a({params}d:usize)->Fallible<V>{{enter(d,{:?})?;{binds}",
+            "pub(crate) async fn {id}_a({params}d:usize)->Fallible<V>{{{fl}enter(d,{:?})?;{binds}",
             f.name.span,
+            fl = frameless(f),
         )
         .unwrap();
         for e in &f.requires {
@@ -7366,4 +7372,14 @@ fn compute_coop_sync(
         .into_iter()
         .filter(|i| may_loop.contains(i))
         .collect()
+}
+
+/// The prologue of a built-in written in Shiki, which takes no frame
+/// (ADR 0291): its callers pass `d+1`, its callees see the caller's depth.
+fn frameless(f: &Function) -> &'static str {
+    if shiki_syntax::frameless(&f.name.text) {
+        "let d=d.saturating_sub(1);"
+    } else {
+        ""
+    }
 }

@@ -1,0 +1,27 @@
+trait Score { fn score(self: Self) -> Int }
+impl Score for Int { fn score(self: Self) -> Int { self * 2 } }
+fn via(x: dyn Score) -> Int { x.score() }
+fn add[T: Score](x: T, y: Int) -> Int { x.score() + y }
+fn log(x: Int) -> Int effects { Console } { println(x); x }
+fn run(n: Int) -> Result[Int, Int] effects { Console }
+  ensures match result { Ok(v) => v > 0, Err(e) => e == 0 }
+{
+  defer { println(7) }
+  errdefer { println(8) }
+  let step: Result[Int, Int] = if n == 0 { Err(n) } else { Ok(n) }
+  let k = step?
+  let f = fn(x: Int) { x + k }
+  let mut a = [1, 2]
+  let old = a
+  a[0] = f(a[0])
+  println(old.as_slice()[0])
+  println("式🌏".as_view().len())
+  match Some(a[0]) {
+    Some(v) if v > 0 => return Ok(via(v)),
+    _ => Err(0),
+  }
+}
+fn main() effects { Console } {
+  println(run(add(log(1), log(2))))
+  println(run(0))
+}

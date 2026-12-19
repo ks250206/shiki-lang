@@ -37,6 +37,8 @@ fn show(l: Literal) -> String {
         Literal::Unit => "()".into(),
         Literal::Int(i) => i.to_string(),
         Literal::Bool(b) => b.to_string(),
+        Literal::F64(bits) => f64::from_bits(bits).to_string(),
+        Literal::Char(c) => c.to_string(),
     }
 }
 
@@ -228,8 +230,9 @@ fn re_execution_repeats_results_and_traps_exactly() {
 
 #[test]
 fn unsupported_programs_are_rejected_before_execution() {
-    // Lowering refuses effects before anything runs.
-    let src = "fn main() effects { Console } { println(Int.MAX + 1) }";
+    // Lowering refuses what Core cannot hold (an F64) before anything
+    // runs, even after a supported `Console` write (#468).
+    let src = "fn main() effects { Console } { println(1)\n println(1.5) }";
     let ast = parse(src).unwrap();
     assert!(prepare_main(&check(&ast).unwrap()).is_err());
     let missing = parse("fn f() -> Int { 1 }").unwrap();
@@ -241,22 +244,23 @@ fn unsupported_programs_are_rejected_before_execution() {
         "missing main"
     );
 
-    // The VM checks the whole verified program itself: an instruction it
+    // The VM checks the whole verified program itself: an exit it
     // cannot run anywhere rejects the program even though `main` would
     // trap first.
     let src = "fn main() { let r = Int.MAX + 1 }\nfn later(a: Int, b: Int) -> Int { a + b }\n";
     let mut core = lowered(src);
-    let later = &mut core.functions[1].blocks[0].instructions[0];
-    let Op::CheckedAdd(a, b) = later.op else {
-        panic!()
+    let later = core.functions[1].blocks[0].terminator.as_mut().unwrap();
+    // A contract trap runs (#468), but only with a runtime trap code.
+    later.kind = Exit::Trap {
+        code: "SHK-X999".into(),
+        message: "explicit".into(),
     };
-    later.op = Op::CheckedDiv(a, b);
-    let span = later.result.span;
-    let verified = verify(&core).expect("division is valid Core IR");
+    let span = later.span;
+    let verified = verify(&core).expect("a trap is valid Core IR");
     let Err(e) = compile(&verified) else {
         panic!("compiled")
     };
-    assert_eq!((e.feature, e.span), ("division", span));
+    assert_eq!((e.feature, e.span), ("trap code", span));
 }
 
 /// Block arguments move simultaneously: a loop header that swaps its two
@@ -345,6 +349,112 @@ fn block_arguments_are_parallel_copies() {
         Literal::Int(11)
     );
     assert!(exe.call(FnId(0), &[Literal::Bool(true)]).is_err());
+}
+
+/// A cyclic swap of two Unit block parameters next to two Int ones across
+/// a backedge (#465 review): the Int registers must survive, since a Unit
+/// carries no state to copy.
+#[test]
+fn unit_block_arguments_in_a_cyclic_swap_leave_int_registers_alone() {
+    let span = Span {
+        file: 0,
+        start: 0,
+        end: 1,
+    };
+    let named = |n: &str| Named {
+        name: n.into(),
+        span,
+    };
+    let param = |n: &str| Param {
+        item: named(n),
+        ty: IrTy::Int,
+        local: false,
+    };
+    let mut f = core::Function::new(Signature {
+        module: ModuleId(0),
+        item: named("swap"),
+        params: vec![param("x"), param("y")],
+        result: IrTy::Int,
+        effects: Effects::default(),
+    });
+    let entry = f.block(span, [(span, IrTy::Int), (span, IrTy::Int)]);
+    let header = f.block(
+        span,
+        [
+            (span, IrTy::Int),
+            (span, IrTy::Int),
+            (span, IrTy::Unit),
+            (span, IrTy::Unit),
+            (span, IrTy::Int),
+        ],
+    );
+    let body = f.block(span, []);
+    let done = f.block(span, []);
+    let (x, y) = (f.param(entry, 0), f.param(entry, 1));
+    let u = f.emit(entry, span, IrTy::Unit, Op::Literal(Literal::Unit));
+    let w = f.emit(entry, span, IrTy::Unit, Op::Literal(Literal::Unit));
+    let zero = f.emit(entry, span, IrTy::Int, Op::Literal(Literal::Int(0)));
+    f.finish(
+        entry,
+        span,
+        Exit::Jump(Edge {
+            target: header,
+            args: vec![x, y, u, w, zero],
+        }),
+    );
+    let (a, b) = (f.param(header, 0), f.param(header, 1));
+    let (pu, pw, k) = (f.param(header, 2), f.param(header, 3), f.param(header, 4));
+    let three = f.emit(header, span, IrTy::Int, Op::Literal(Literal::Int(3)));
+    let go = f.emit(
+        header,
+        span,
+        IrTy::Bool,
+        Op::Compare(core::Compare::Lt, k, three),
+    );
+    f.finish(
+        header,
+        span,
+        Exit::Branch {
+            condition: go,
+            then_: Edge {
+                target: body,
+                args: vec![],
+            },
+            else_: Edge {
+                target: done,
+                args: vec![],
+            },
+        },
+    );
+    let one = f.emit(body, span, IrTy::Int, Op::Literal(Literal::Int(1)));
+    let next = f.emit(body, span, IrTy::Int, Op::CheckedAdd(k, one));
+    f.finish(
+        body,
+        span,
+        Exit::Jump(Edge {
+            target: header,
+            args: vec![b, a, pw, pu, next],
+        }),
+    );
+    let hundred = f.emit(done, span, IrTy::Int, Op::Literal(Literal::Int(100)));
+    let scaled = f.emit(done, span, IrTy::Int, Op::CheckedMul(a, hundred));
+    let r = f.emit(done, span, IrTy::Int, Op::CheckedAdd(scaled, b));
+    f.finish(done, span, Exit::Return(r));
+    let p = Program {
+        source_file_count: 1,
+        modules: vec![named("main")],
+        traits: vec![],
+        operations: vec![],
+        adts: vec![],
+        functions: vec![f],
+    };
+    let exe = compile(&verify(&p).unwrap()).unwrap();
+    // Three swaps: (a, b) = (y, x), so 100 * y + x.
+    assert_eq!(
+        exe.call(FnId(0), &[Literal::Int(1), Literal::Int(2)])
+            .unwrap(),
+        Literal::Int(201)
+    );
 }
 
 /// Inner calls in argument position must not clobber the caller's live

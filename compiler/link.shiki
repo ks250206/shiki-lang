@@ -1,0 +1,89 @@
+module link
+
+import std.process
+
+extern "C" fn shiki_emit_v1(directory: Array[Int]) -> Int effects { Unsafe }
+
+fn scalars(text: String) -> Array[Int] {
+  text.chars().map(fn(c: Char) { c.to_int() }).collect()
+}
+
+struct Diagnostic {
+  code: String,
+  message: String,
+}
+
+fn failure(status: Int) -> String {
+  match status {
+    1 => "SHK-B001 invalid Core JSON",
+    2 => "SHK-B001 Core verification failed",
+    3 => "SHK-B001 native object emission failed",
+    4 => "SHK-B002 native ABI mismatch",
+    5 => "SHK-B002 cannot stage native object",
+    _ => "SHK-B002 internal compiler failure",
+  }
+}
+
+async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem } {
+  let out = args.get(1).ok_or("SHK-B002 missing output")?
+  if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
+    return Err("SHK-B002 refusing source or ambiguous output path")
+  }
+  if await Fs.exists(out)? {
+    let meta = await Fs.metadata(out)?
+    if meta.kind != "file" {
+      return Err("SHK-B002 refusing symlink or non-file output")
+    }
+  }
+  let prefix = args.get(4).ok_or("SHK-B002 missing staging prefix")?
+  let dir = await Fs.create_temp_dir(prefix)?
+  defer {
+    let _ = await Fs.remove_temp(dir)
+  }
+  (await Fs.write_text(dir + "/core.json", source))?
+  let cc = args.get(2).ok_or("SHK-B002 missing linker")?
+  match await shiki_emit_v1(scalars(dir)) {
+    Err(message) => return Err("SHK-B002 compiler FFI: " + message),
+    Ok(status) => if status != 0 {
+      let reason = match await Fs.read_text(dir + "/error.txt") {
+        Ok(detail) => ": " + detail,
+        Err(_) => "",
+      }
+      return Err(failure(status) + reason)
+    },
+  }
+  let mut flags = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
+  if args.get(3) == Some("msvc") {
+    flags = flags.push("-Wl,/STACK:16777216")
+  }
+  let mut cmd = process.args(process.command(cc), flags)
+  let vars = await Env.list()?
+  for pair in vars {
+    cmd = process.with_env(cmd, pair.0, pair.1)
+  }
+  match await process.run(cmd) {
+    Err(message) => return Err("SHK-B002 cannot run " + cc + ": " + message),
+    Ok(output) => if output.code != 0 {
+      return Err("SHK-B002 linker exit " + output.code.to_string() + ": " + output.stderr)
+    },
+  }
+  let exe = dir + "/program.exe"
+  let meta = await Fs.metadata(exe)?
+  if meta.kind != "file" || meta.size == 0 {
+    return Err("SHK-B002 invalid linker output")
+  }
+  await Fs.rename(exe, out)
+}
+
+pub async fn build(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
+  match await invoke(source, args) {
+    Ok(()) => Ok(()),
+    Err(message) => {
+      let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
+      let diagnostic = Json.encode(Diagnostic { code: code, message: message })?
+      (await Cli.stderr(diagnostic + "\n"))?
+      await Cli.exit(1)
+      Ok(())
+    },
+  }
+}

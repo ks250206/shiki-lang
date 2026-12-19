@@ -40,4 +40,38 @@ fn main() effects { Console } {
 (42, 43, "positive")
 ```
 
+## Pattern Matching and Guard Order
+
+`match` evaluates its scrutinee exactly once, then tries the arms from top to bottom. A guard (`pattern if condition`) runs only after its pattern matched and bound its names; when it is false, matching continues with the arms below on the values already taken apart. A guard below the chosen arm never runs, so it cannot trap; a guard that is reached and traps reports its own span.
+
+```shiki
+struct Point { x: Int, y: Int }
+enum Shape { Dot, Circle(Int), Rect { w: Int, h: Int } }
+
+fn size(s: Shape, k: Int) -> Int {
+  match s {
+    .Dot => 0,
+    .Circle(r) if r > 100 => -1,
+    .Circle(r) if r / k > 2 => r,
+    Shape.Circle(r) => 2 * r,
+    Rect { w, h: 0 } => w,
+    Rect { w, h } => w * h,
+  }
+}
+
+fn main() effects { Console } {
+  let Point { x, y } = Point { x: 2, y: 3 }
+  println((size(.Circle(200), 0), size(.Circle(9), 1), size(Shape.Rect { w: x, h: y }, 0)))
+  let o: Option[Int] = Some(1)
+  println(o is Some(1))
+}
+```
+
+```text title="Output"
+(-1, 9, 6)
+true
+```
+
+Effect-free programs within the Core-supported subset run on the Core pipeline (`shiki run --pipeline core`, ADR 0266): each `match`, `is` and `let ... else` becomes a decision tree in Core IR. An enum is tested by one `switch` whose case blocks receive the payload as block parameters, structs and tuples are only read field by field, and `Bool` and integer literals are branches. `shiki build <file> --target core-ir` prints the tree. Or-patterns, ranges, `name @ pattern`, slices and string patterns are not lowered yet; on `--pipeline auto` such programs keep running on the evaluator.
+
 For full operator precedence and grammar details, see [Syntax Quick Reference](../../reference/syntax/).

@@ -49,8 +49,12 @@ fn alg_name(alg: Algorithm) -> String {
 }
 
 fn parse_alg(name: String) -> Result[Algorithm, String] {
-  if name == "HS256" { return Ok(Hs256) }
-  if name == "EdDSA" { return Ok(EdDsa) }
+  if name == "HS256" {
+    return Ok(Hs256)
+  }
+  if name == "EdDSA" {
+    return Ok(EdDsa)
+  }
   Err("unsupported or disallowed JWT algorithm: " + name)
 }
 
@@ -92,7 +96,9 @@ fn parse_numeric_date(v: serde.Value, field: String, round_up: Bool) -> Result[I
   match v {
     serde.Int(n) => Ok(n),
     serde.Float(f) => {
-      if !f.is_finite() { return Err("JWT " + field + " must be a finite number") }
+      if !f.is_finite() {
+        return Err("JWT " + field + " must be a finite number")
+      }
       let rounded = if round_up { f.ceil() } else { f.floor() }
       rounded.to_int().ok_or("JWT " + field + " out of range")
     }
@@ -159,9 +165,13 @@ fn signing_input(alg: Algorithm, claims: Claims) -> Result[String, String] {
 }
 
 fn split_token(token: String) -> Result[(String, String, String), String] {
-  if token.byte_len() > 16384 { return Err("JWT token too large") }
+  if token.byte_len() > 16384 {
+    return Err("JWT token too large")
+  }
   let parts = token.split(".")
-  if parts.len() != 3 { return Err("expected 3 JWT segments") }
+  if parts.len() != 3 {
+    return Err("expected 3 JWT segments")
+  }
   Ok((parts[0], parts[1], parts[2]))
 }
 
@@ -187,26 +197,38 @@ fn payload_claims(p64: String) -> Result[Claims, String] {
 
 // Overflow-free `now - leeway >= exp` for leeway >= 0 (#338).
 fn is_expired(now: Int, leeway: Int, exp: Int) -> Bool {
-  if now < exp { return false }
-  if exp >= 0 || now < 0 { return now - exp >= leeway }
+  if now < exp {
+    return false
+  }
+  if exp >= 0 || now < 0 {
+    return now - exp >= leeway
+  }
   now >= exp + leeway
 }
 
 // Overflow-free `now + leeway < nbf` for leeway >= 0 (#338).
 fn is_not_yet_valid(now: Int, leeway: Int, nbf: Int) -> Bool {
-  if now >= nbf { return false }
-  if now >= 0 || nbf < 0 { return leeway < nbf - now }
+  if now >= nbf {
+    return false
+  }
+  if now >= 0 || nbf < 0 {
+    return leeway < nbf - now
+  }
   now + leeway < nbf
 }
 
 fn audience_matches(claims: Claims, want: String) -> Bool {
-  if claims.aud == Some(want) { return true }
+  if claims.aud == Some(want) {
+    return true
+  }
   for pair in claims.extra {
     if pair.0 == "aud" {
       match pair.1 {
         serde.List(items) => {
           for item in items {
-            if item == serde.Text(want) { return true }
+            if item == serde.Text(want) {
+              return true
+            }
           }
         }
         _ => (),
@@ -227,13 +249,17 @@ fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String
   }
   match opts.expected_iss {
     Some(want) => {
-      if claims.iss != Some(want) { return Err("JWT issuer mismatch") }
+      if claims.iss != Some(want) {
+        return Err("JWT issuer mismatch")
+      }
     }
     None => (),
   }
   match opts.expected_aud {
     Some(want) => {
-      if !audience_matches(claims, want) { return Err("JWT audience mismatch") }
+      if !audience_matches(claims, want) {
+        return Err("JWT audience mismatch")
+      }
     }
     None => (),
   }
@@ -242,20 +268,28 @@ fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String
 
 // HS256 signing and verification (std.crypto: interpreter, native and WASI builds).
 pub fn sign_hs256(key: Array[Int], claims: Claims) -> Result[String, String] {
-  if key.len() < 32 { return Err("HS256 key must be at least 32 bytes") }
+  if key.len() < 32 {
+    return Err("HS256 key must be at least 32 bytes")
+  }
   let input = signing_input(Hs256, claims)?
   let sig = crypto.hmac_sha256(key, bytes.utf8(input)?)?
   Ok(input + "." + bytes.base64url(sig)?)
 }
 
 pub fn verify_hs256(key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
-  if key.len() < 32 { return Err("HS256 key must be at least 32 bytes") }
+  if key.len() < 32 {
+    return Err("HS256 key must be at least 32 bytes")
+  }
   let (h64, p64, s64) = split_token(token)?
   // Check the algorithm and the signature before parsing the claims.
-  if header_alg(h64)? != Hs256 { return Err("JWT algorithm mismatch: expected HS256") }
+  if header_alg(h64)? != Hs256 {
+    return Err("JWT algorithm mismatch: expected HS256")
+  }
   let sig = bytes.from_base64url(s64)?
   let ok = crypto.hmac_sha256_verify(key, bytes.utf8(h64 + "." + p64)?, sig)?
-  if !ok { return Err("invalid JWT signature") }
+  if !ok {
+    return Err("invalid JWT signature")
+  }
   validate_claims(payload_claims(p64)?, opts)
 }
 
@@ -268,9 +302,13 @@ pub fn sign_ed25519(seed: Array[Int], claims: Claims) -> Result[String, String] 
 
 pub fn verify_ed25519(public_key: Array[Int], token: String, opts: VerifyOptions) -> Result[Claims, String] {
   let (h64, p64, s64) = split_token(token)?
-  if header_alg(h64)? != EdDsa { return Err("JWT algorithm mismatch: expected EdDSA") }
+  if header_alg(h64)? != EdDsa {
+    return Err("JWT algorithm mismatch: expected EdDSA")
+  }
   let sig = bytes.from_base64url(s64)?
   let ok = crypto.ed25519_verify(public_key, bytes.utf8(h64 + "." + p64)?, sig)?
-  if !ok { return Err("invalid JWT signature") }
+  if !ok {
+    return Err("invalid JWT signature")
+  }
   validate_claims(payload_claims(p64)?, opts)
 }

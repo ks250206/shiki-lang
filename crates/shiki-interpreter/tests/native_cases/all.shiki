@@ -1,0 +1,73 @@
+trait Score {
+  fn score(self: Self) -> Int
+}
+impl Score for Int { fn score(self: Self) -> Int { self * 2 } }
+
+fn weigh[T: Score](x: T, k: Int) -> Int { x.score() + k }
+
+fn sum(local xs: Slice[Int]) -> Int {
+  let mut i = 0
+  let mut t = 0
+  while i < xs.len() {
+    t = t + xs[i]
+    i = i + 1
+  }
+  t
+}
+
+fn find(xs: Array[Int], want: Int) -> Option[Int] {
+  for i in 0..<xs.len() {
+    if xs[i] == want { return Some(i) }
+  }
+  None
+}
+
+fn step(n: Int) -> Result[Int, Int] {
+  if n > 3 { Err(n) } else { Ok(n * 10) }
+}
+
+fn run(limit: Int) -> Result[Int, Int] effects { Console }
+  ensures match result { Ok(v) => v >= 0, Err(e) => e > 0 }
+{
+  let mut a = [1, 2, 3]
+  let mut b = [7, 8]
+  let mut s = "x"
+  let mut t = "y"
+  defer { println(a.len()) }
+  errdefer { println(s) }
+  let add = fn(x: Int) -> Int { x + limit }
+  let mut n = 0
+  while n < limit {
+    // Swap two arrays and two strings across the loop backedge.
+    let tmp = a
+    a = b
+    b = tmp
+    let u = s
+    s = t
+    t = u
+    n = n + 1
+  }
+  a[0] = add(a[0])
+  let k = weigh(a[0], n)
+  let got = step(n)?
+  match find(a, 2) {
+    Some(i) if i > 0 => println(i),
+    Some(_) => println("first"),
+    None => println(s + t),
+  }
+  println(find(b, 8))
+  println(t.as_view())
+  println(sum(a.as_slice()))
+  Ok(got + k)
+}
+
+fn main() effects { Console } {
+  match run(2) {
+    Ok(v) => println(v),
+    Err(e) => println(e),
+  }
+  match run(5) {
+    Ok(v) => println(v),
+    Err(e) => println(e),
+  }
+}

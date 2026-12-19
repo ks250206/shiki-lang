@@ -1,0 +1,10 @@
+// Ident ULID encode, decode and monotonic increments (ADR 0291).
+fn main() {
+  let mut id = Ident.ulid_new(1469918176385, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap()
+  let mut n = 0
+  for i in 0..<100 {
+    id = Ident.ulid_next(id, 1469918176385, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap()
+    n += Ident.ulid_decode(id).unwrap()[15]
+  }
+  assert n > 0
+}

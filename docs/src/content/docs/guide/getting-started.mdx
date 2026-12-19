@@ -171,7 +171,7 @@ Shiki のファイルはディレクトリ階層とドット区切りモジュ�
 Shiki は同一ソースコードを **6 つの実行・配布形態** と **他言語 FFI バインディング** に出力できます。各標準モジュールの対応表は [実行環境・ターゲット対応マトリクス](../../reference/targets/) を参照してください。
 
 <Aside type="note" title="Wasm-GC について">
-  Shiki の WebAssembly 出力は **線形メモリベースの WASI Preview 1（`--target wasm`）** および **Wasm Component Model（`--target component`）**・**ブラウザ向け Wasm（`--target browser`）** です。現時点で **`wasm-gc` ターゲットには対応していません**。
+  Shiki の WebAssembly 出力は **線形メモリベースの WASI Preview 1（`--target wasm`）**・**Wasm Component Model（`--target component`）**・**ブラウザ向け Wasm（`--target browser`）** に加え、実験的な Core 向けの **WasmGC ターゲット（`--target wasm-gc`）** に対応しています（Node.js 24+ の `shiki:host` で実行し、`Int`・`Bool`・`Unit`・ADT・配列・文字列・ビュー・クロージャ・`dyn` 呼び出し・契約・後始末・`Console` をサポート。`legacy` 経路はありません）。
 </Aside>
 
 <Tabs>

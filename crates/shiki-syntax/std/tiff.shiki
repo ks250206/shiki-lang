@@ -104,7 +104,7 @@ pub fn encode(pages: Array[Page], compression: Compression, order: ByteOrder) ->
 }
 
 pub async fn read(path: String) -> Result[Array[Page], String] effects { Async, FileSystem } {
-  decode((await Fs.read_bytes(path))?)
+  decode(await Fs.read_bytes(path)?)
 }
 
 pub async fn write(path: String, pages: Array[Page], compression: Compression) -> Result[Unit, String] effects { Async, FileSystem } {
@@ -151,8 +151,12 @@ impl Page {
 
   // One channel in row-major order.
   pub fn channel(self: Self, sample: Int) -> Result[Array[F64], String] {
-    if sample < 0 || sample >= self.samples { return Err("channel out of range") }
-    if self.samples == 1 { return Ok(self.data) }
+    if sample < 0 || sample >= self.samples {
+      return Err("channel out of range")
+    }
+    if self.samples == 1 {
+      return Ok(self.data)
+    }
     let mut out: Array[F64] = []
     let mut i = sample
     while i < self.data.len() {

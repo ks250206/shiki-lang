@@ -1,0 +1,14 @@
+fn poke(i: Int) -> Int effects { Console } {
+  let mut a = [1, 2, 3]
+  let label = "a"
+  defer { println(label) }
+  defer { println(a) }
+  a[i] = 9
+  a = a.push(4)
+  a.len()
+}
+
+fn main() effects { Console } {
+  println(poke(1))
+  println(poke(7))
+}

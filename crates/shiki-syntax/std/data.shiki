@@ -408,14 +408,18 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
     Ints(_) => true,
     _ => false,
   }
-  if !left_ok { return Err("expected String or Int key") }
+  if !left_ok {
+    return Err("expected String or Int key")
+  }
   let rc = column(right, key)?
   let right_ok = match rc {
     Strings(_) => true,
     Ints(_) => true,
     _ => false,
   }
-  if !right_ok { return Err("expected String or Int key") }
+  if !right_ok {
+    return Err("expected String or Int key")
+  }
   let width = left.schema.len() + right.schema.len() - 1
   let mut li: Array[Int] = []
   let mut ri: Array[Int] = []
@@ -423,7 +427,9 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
   let mut aligned = true
   match (lc, rc) {
     (Strings(ls), Strings(rs)) => {
-      if width > 64 { return Err("too many joined columns") }
+      if width > 64 {
+        return Err("too many joined columns")
+      }
       for f in right.schema {
         if f.name != key && column(left, f.name).is_ok() {
           return Err("duplicate column: " + f.name)
@@ -453,7 +459,9 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
           None => 0,
         }
         n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap { return Err("join exceeds " + cap.to_string() + " rows") }
+        if n > cap {
+          return Err("join exceeds " + cap.to_string() + " rows")
+        }
       }
       for i in 0..<a.len() {
         let before = li.len()
@@ -476,7 +484,9 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
       }
     },
     (Ints(ls), Ints(rs)) => {
-      if width > 64 { return Err("too many joined columns") }
+      if width > 64 {
+        return Err("too many joined columns")
+      }
       for f in right.schema {
         if f.name != key && column(left, f.name).is_ok() {
           return Err("duplicate column: " + f.name)
@@ -506,7 +516,9 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
           None => 0,
         }
         n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap { return Err("join exceeds " + cap.to_string() + " rows") }
+        if n > cap {
+          return Err("join exceeds " + cap.to_string() + " rows")
+        }
       }
       for i in 0..<a.len() {
         let before = li.len()
@@ -566,13 +578,13 @@ pub fn row(df: DataFrame, index: Int) -> Result[Array[Cell], String] {
     return Err("row out of bounds")
   }
   Ok(df.columns.iter().map(fn(c: Column) {
-        match c {
-          Strings(s) => TextCell(s.values[index]),
-          Ints(s) => IntCell(s.values[index]),
-          Floats(s) => FloatCell(s.values[index]),
-          Bools(s) => BoolCell(s.values[index]),
-        }
-      }).collect())
+    match c {
+      Strings(s) => TextCell(s.values[index]),
+      Ints(s) => IntCell(s.values[index]),
+      Floats(s) => FloatCell(s.values[index]),
+      Bools(s) => BoolCell(s.values[index]),
+    }
+  }).collect())
 }
 
 fn ordered(df: DataFrame, indices: Array[Int]) -> Result[DataFrame, String] {
@@ -792,7 +804,9 @@ fn aggregate_label(op: Aggregate) -> String {
 
 // Array.filled stops at 2^24 elements (ADR 0221); a table can have more groups.
 fn zeros(n: Int) -> Array[Int] {
-  if n <= 16777216 { return Array.filled(n, 0) }
+  if n <= 16777216 {
+    return Array.filled(n, 0)
+  }
   let mut out = Array.filled(16777216, 0)
   for _ in 16777216..<n { out = out.push(0) }
   out
@@ -803,7 +817,9 @@ fn aggregate(g: Groups, name: String, op: Aggregate) -> Result[DataFrame, String
 }
 
 fn count_present[T](g: Groups, s: Series[T], name: String) -> Column {
-  if !s.nullable { return row_counts(g, name) }
+  if !s.nullable {
+    return row_counts(g, name)
+  }
   let mut counts = zeros(g.size)
   let vals = s.values
   let buckets = g.buckets
@@ -821,7 +837,9 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
   let buckets = g.buckets
   match c {
     Ints(s) => {
-      if op == Count { return Ok(count_present(g, s, output_name)) }
+      if op == Count {
+        return Ok(count_present(g, s, output_name))
+      }
       let vals = s.values
       if op == Mean {
         let mut counts = zeros(sz)
@@ -865,7 +883,9 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
       Ok(Ints(nullable(output_name, whole)))
     },
     Floats(s) => {
-      if op == Count { return Ok(count_present(g, s, output_name)) }
+      if op == Count {
+        return Ok(count_present(g, s, output_name))
+      }
       let vals = s.values
       let mut real: Array[Option[F64]] = []
       for _ in 0..<sz { real = real.push(None) }
@@ -972,7 +992,9 @@ fn cell_texts(c: Column, decimal: Char, n: Int) -> Array[Option[String]] {
   let mut out: Array[Option[String]] = []
   match c {
     Strings(s) => {
-      if n == s.values.len() { return s.values }
+      if n == s.values.len() {
+        return s.values
+      }
       for i in 0..<n { out = out.push(s.values[i]) }
     },
     Ints(s) => {
@@ -1224,7 +1246,9 @@ fn int_division(a: Series[Int], b: Series[Int], name: String) -> Result[Column, 
         if y > 9007199254740992 || y < -9007199254740992 {
           return Err("Int value is not exact as F64: " + b.name)
         }
-        if y == 0 { return Err("division by zero: " + name) }
+        if y == 0 {
+          return Err("division by zero: " + name)
+        }
         values = values.push(Some(x.to_f64() / y.to_f64()))
       },
       _ => { values = values.push(None) },

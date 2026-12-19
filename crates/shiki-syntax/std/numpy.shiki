@@ -91,7 +91,9 @@ pub fn contiguous(a: NDArray) -> Bool {
 }
 
 pub fn values(a: NDArray) -> Array[F64] {
-  if a.size == 0 { return [] }
+  if a.size == 0 {
+    return []
+  }
   if contiguous(a) {
     if a.offset == 0 && a.size == a.storage.len() {
       return a.storage
@@ -310,9 +312,13 @@ pub fn exp(a: NDArray) -> Result[NDArray, String] {
   let n = output.len()
   for i in 0..<n {
     let v = output[i]
-    if !v.is_finite() { return Err("non-finite element") }
+    if !v.is_finite() {
+      return Err("non-finite element")
+    }
     let r = v.exp()
-    if !r.is_finite() { return Err("non-finite element") }
+    if !r.is_finite() {
+      return Err("non-finite element")
+    }
     output[i] = r
   }
   array(output, a.shape)
@@ -323,9 +329,13 @@ pub fn sqrt(a: NDArray) -> Result[NDArray, String] {
   let n = output.len()
   for i in 0..<n {
     let v = output[i]
-    if !v.is_finite() { return Err("non-finite element") }
+    if !v.is_finite() {
+      return Err("non-finite element")
+    }
     let r = v.sqrt()
-    if !r.is_finite() { return Err("non-finite element") }
+    if !r.is_finite() {
+      return Err("non-finite element")
+    }
     output[i] = r
   }
   array(output, a.shape)
@@ -336,7 +346,9 @@ pub fn abs(a: NDArray) -> Result[NDArray, String] {
   let n = output.len()
   for i in 0..<n {
     let v = output[i]
-    if !v.is_finite() { return Err("non-finite element") }
+    if !v.is_finite() {
+      return Err("non-finite element")
+    }
     output[i] = v.abs()
   }
   array(output, a.shape)
@@ -351,10 +363,16 @@ pub fn divide(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   let n = x.size
   for i in 0..<n {
     let d = yv[i]
-    if !d.is_finite() { return Err("non-finite element") }
-    if d == 0.0 { return Err("division by zero") }
+    if !d.is_finite() {
+      return Err("non-finite element")
+    }
+    if d == 0.0 {
+      return Err("division by zero")
+    }
     let q = output[i] / d
-    if !q.is_finite() { return Err("non-finite element") }
+    if !q.is_finite() {
+      return Err("non-finite element")
+    }
     output[i] = q
   }
   array(output, shape)
@@ -397,7 +415,9 @@ pub fn matmul(a: NDArray, b: NDArray) -> Result[NDArray, String] {
       output = output.push(v)
     }
   }
-  if bad { return Err("non-finite element") }
+  if bad {
+    return Err("non-finite element")
+  }
   array(output, shape)
 }
 

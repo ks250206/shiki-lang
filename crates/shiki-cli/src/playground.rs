@@ -12,7 +12,7 @@ async fn run() -> bool {
     let file = "main.shiki";
     let mut sources = vec![(file.into(), String::new())];
     let result = async {
-        let program = load(&Project::file(file), &mut sources)?;
+        let program = load(&Project::file(file), &mut sources, false)?;
         let checked = shiki_interpreter::check(&program)?;
         checked.run_playground().await
     }

@@ -78,7 +78,9 @@ impl BigInt {
   // None when the value is outside Int.MIN..=Int.MAX. Compared first, so
   // a long value is never written out in decimal for this.
   pub fn to_int(self: Self) -> Option[Int] {
-    if self < bigint_from_int(Int.MIN) || self > bigint_from_int(Int.MAX) { return None }
+    if self < bigint_from_int(Int.MIN) || self > bigint_from_int(Int.MAX) {
+      return None
+    }
     self.canonical.to_int()
   }
 
@@ -321,7 +323,9 @@ impl Interval {
 
   pub fn width(self: Self) -> Result[F64, String] {
     let w = self.high - self.low
-    if !w.is_finite() { return Err("interval width overflow") }
+    if !w.is_finite() {
+      return Err("interval width overflow")
+    }
     Ok(w)
   }
 

@@ -25,7 +25,9 @@ pub fn dropout(x: Array[F64], probability: F64, training: Option[Int]) -> Result
   match training {
     None => Ok(x),
     Some(seed) => {
-      if x.is_empty() { return Ok(x) }
+      if x.is_empty() {
+        return Ok(x)
+      }
       let r = uniform(seed, x.len())?
       let keep = 1.0 - probability
       let n = x.len()
@@ -88,7 +90,9 @@ pub fn mse(y: Array[F64], target: Array[F64]) -> Result[F64, String] {
     }
     s += (d / n) * d
   }
-  if !s.is_finite() { return Err("non-finite squared error") }
+  if !s.is_finite() {
+    return Err("non-finite squared error")
+  }
   Ok(if scaled { s } else { s / n })
 }
 

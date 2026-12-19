@@ -1,0 +1,12 @@
+// Ident nanoid rejection sampling for 21-character URL-safe IDs (ADR 0291).
+fn main() {
+  let alphabet = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"
+  let step = Ident.nanoid_step(alphabet, 21).unwrap()
+  let mut random: Array[Int] = []
+  for i in 0..<step { random = random.push((i * 37 + 11) % 256) }
+  let mut n = 0
+  for _ in 0..<100 {
+    n += Ident.nanoid(alphabet, 21, random).unwrap().unwrap().len()
+  }
+  assert n == 2100
+}

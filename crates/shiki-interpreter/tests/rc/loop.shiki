@@ -1,0 +1,6 @@
+fn main() {
+  let mut a = [1, 2]
+  for i in 0..<100 { a = a.push(i) }
+  assert a.len() == 102
+  assert a[101] == 99
+}

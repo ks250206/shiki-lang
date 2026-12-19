@@ -9,27 +9,27 @@ pub struct Incoming {
 }
 
 pub async fn request(address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
-  let (status, headers, body) = (await Http.request(address, req.method, req.path, req.headers, req.body))?
+  let (status, headers, body) = await Http.request(address, req.method, req.path, req.headers, req.body)?
   Ok(http.Response { status: status, headers: headers, body: body })
 }
 
 pub async fn https(name: String, address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
-  let (status, headers, body) = (await Https.request(name, address, req.method, req.path, req.headers, req.body))?
+  let (status, headers, body) = await Https.request(name, address, req.method, req.path, req.headers, req.body)?
   Ok(http.Response { status: status, headers: headers, body: body })
 }
 
 pub async fn http3(name: String, address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
-  let (status, headers, body) = (await Http3.request(name, address, req.method, req.path, req.headers, req.body))?
+  let (status, headers, body) = await Http3.request(name, address, req.method, req.path, req.headers, req.body)?
   Ok(http.Response { status: status, headers: headers, body: body })
 }
 
 pub async fn send(client: HttpClient, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
-  let (status, headers, body) = (await Http.send(client, req.method, req.path, req.headers, req.body))?
+  let (status, headers, body) = await Http.send(client, req.method, req.path, req.headers, req.body)?
   Ok(http.Response { status: status, headers: headers, body: body })
 }
 
 pub async fn accept(server: HttpServer) -> Result[Option[Incoming], String] effects { Async, Network } {
-  let value = (await Http.accept(server))?
+  let value = await Http.accept(server)?
   match value {
     None => Ok(None),
     Some(parts) => {
@@ -68,7 +68,7 @@ pub async fn serve(server: HttpServer, handle: fn(http.Request) -> http.Response
   let mut left = count
   let mut first: Option[String] = None
   while count == 0 || left > 0 {
-    let incoming = (await accept(server))?
+    let incoming = await accept(server)?
     match incoming {
       Some(item) => {
         let failure = await deliver(item, handle(item.request))
@@ -91,7 +91,7 @@ pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> R
   let mut left = count
   let mut first: Option[String] = None
   while count == 0 || left > 0 {
-    let incoming = (await accept(server))?
+    let incoming = await accept(server)?
     match incoming {
       Some(item) => {
         let failure = match await handle(item.request) {
@@ -133,8 +133,10 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
   let mut first: Option[String] = None
   while true {
     if count > 0 {
-      let slot = (await Atomic.fetch_add(claimed, 1))?
-      if slot >= count { return Ok(first) }
+      let slot = await Atomic.fetch_add(claimed, 1)?
+      if slot >= count {
+        return Ok(first)
+      }
     }
     let mut served = false
     while !served {
@@ -152,7 +154,9 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
         },
         Ok(None) => (),
         Err(message) => {
-          if (await Atomic.load(stopped))? != 0 { return Ok(first) }
+          if await Atomic.load(stopped)? != 0 {
+            return Ok(first)
+          }
           return Err(message)
         },
       }
@@ -163,7 +167,7 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
 
 // Split only while the enclosing task groups leave room for both children.
 async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
-  if n <= 1 || (await Http.worker_limit(server))? < 2 {
+  if n <= 1 || await Http.worker_limit(server)? < 2 {
     return await lane(server, handle, count, claimed, stopped)
   }
   let half = n / 2
@@ -184,10 +188,10 @@ pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request)
   if options.count < 0 || options.limit < 1 || options.limit > 32 {
     return Err("invalid serve options: count must be >= 0 and limit in 1..32")
   }
-  let claimed = (await Atomic.new(0))?
-  let stopped = (await Atomic.new(0))?
+  let claimed = await Atomic.new(0)?
+  let stopped = await Atomic.new(0)?
   let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
-  let result = (await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n)))?
+  let result = await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n))?
   match result? {
     Some(message) => Err(message),
     None => Ok(()),
@@ -198,7 +202,7 @@ pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request)
 // request count or because a stopped server has drained. Ok carries the first
 // handler failure, so a handler's message never reads as a server state.
 async fn serving(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
-  let claimed = (await Atomic.new(0))?
+  let claimed = await Atomic.new(0)?
   let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
   (await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n)))?
 }
@@ -209,24 +213,24 @@ async fn serving(server: HttpServer, handle: async fn(http.Request) -> Result[ht
 // which then wins the select with its own result; returning first means the
 // grace period ran out (or the signal wait failed).
 async fn stopping(server: HttpServer, grace_ms: Int, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Clock, Network, Process } {
-  let mut name = (await Signal.next())?
+  let mut name = await Signal.next()?
   while name == "hangup" {
-    name = (await Signal.next())?
+    name = await Signal.next()?
   }
   (await Atomic.store(stopped, if name == "interrupt" { 2 } else { 15 }))?
   (await Http.shutdown(server))?
-  let start = (await Clock.monotonic_nanos())?
+  let start = await Clock.monotonic_nanos()?
   let mut drained = false
   while !drained {
-    let left = grace_ms - ((await Clock.monotonic_nanos())? - start) / 1000000
+    let left = grace_ms - (await Clock.monotonic_nanos()? - start) / 1000000
     let step = if left > 10000 { 10000 } else if left < 0 { 0 } else { left }
-    drained = (await Http.drain(server, step))?
+    drained = await Http.drain(server, step)?
     if !drained && left <= 10000 {
       return Err("graceful shutdown after " + name + " exceeded " + grace_ms.to_string() + " ms")
     }
   }
   loop {
-    (await Task.sleep(10000))?
+    await Task.sleep(10000)?
   }
 }
 
@@ -247,11 +251,11 @@ pub async fn serve_until_signal(server: HttpServer, handle: async fn(http.Reques
   if options.count < 0 || options.limit < 1 || options.limit > 32 {
     return Err("invalid serve options: count must be >= 0 and limit in 1..32")
   }
-  let stopped = (await Atomic.new(0))?
+  let stopped = await Atomic.new(0)?
   (await Signal.listen())?
   let (_, outcome) = await Task.select(serving(server, handle, options, stopped), stopping(server, grace_ms, stopped))
   let closed = await Http.close(server)
-  let number = (await Atomic.load(stopped))?
+  let number = await Atomic.load(stopped)?
   let failure = outcome?
   closed?
   match failure {
@@ -262,16 +266,36 @@ pub async fn serve_until_signal(server: HttpServer, handle: async fn(http.Reques
 
 pub fn media_type(path: String) -> String {
   let name = path.to_lower()
-  if name.ends_with(".html") { return "text/html; charset=utf-8" }
-  if name.ends_with(".css") { return "text/css; charset=utf-8" }
-  if name.ends_with(".js") || name.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
-  if name.ends_with(".json") { return "application/json" }
-  if name.ends_with(".txt") { return "text/plain; charset=utf-8" }
-  if name.ends_with(".svg") { return "image/svg+xml" }
-  if name.ends_with(".jpeg") || name.ends_with(".jpg") { return "image/jpeg" }
-  if name.ends_with(".png") { return "image/png" }
-  if name.ends_with(".webp") { return "image/webp" }
-  if name.ends_with(".wasm") { return "application/wasm" }
+  if name.ends_with(".html") {
+    return "text/html; charset=utf-8"
+  }
+  if name.ends_with(".css") {
+    return "text/css; charset=utf-8"
+  }
+  if name.ends_with(".js") || name.ends_with(".mjs") {
+    return "text/javascript; charset=utf-8"
+  }
+  if name.ends_with(".json") {
+    return "application/json"
+  }
+  if name.ends_with(".txt") {
+    return "text/plain; charset=utf-8"
+  }
+  if name.ends_with(".svg") {
+    return "image/svg+xml"
+  }
+  if name.ends_with(".jpeg") || name.ends_with(".jpg") {
+    return "image/jpeg"
+  }
+  if name.ends_with(".png") {
+    return "image/png"
+  }
+  if name.ends_with(".webp") {
+    return "image/webp"
+  }
+  if name.ends_with(".wasm") {
+    return "application/wasm"
+  }
   "application/octet-stream"
 }
 
@@ -282,9 +306,15 @@ pub async fn static_file(req: http.Request) -> Result[http.Response, String] eff
 // Like static_file, with files up to max_bytes (1..1048576). Use the server's
 // body_limit: a larger reply could not be sent and becomes a 500.
 pub async fn static_file_limit(req: http.Request, max_bytes: Int) -> Result[http.Response, String] effects { Async, FileSystem } {
-  if max_bytes < 1 || max_bytes > 1048576 { return Err("max_bytes must be in 1..1048576") }
-  if req.method != "GET" && req.method != "HEAD" { return Ok(http.StatusMethodNotAllowed.empty()) }
-  if req.path.byte_len() > 8192 || !req.path.starts_with("/") || req.path.contains("#") { return Err("invalid file target") }
+  if max_bytes < 1 || max_bytes > 1048576 {
+    return Err("max_bytes must be in 1..1048576")
+  }
+  if req.method != "GET" && req.method != "HEAD" {
+    return Ok(http.StatusMethodNotAllowed.empty())
+  }
+  if req.path.byte_len() > 8192 || !req.path.starts_with("/") || req.path.contains("#") {
+    return Err("invalid file target")
+  }
   let mut names: Array[String] = []
   for part in req.path.split("?")[0].split("/").iter().skip(1) {
     let name = url.decode(part)?
@@ -294,8 +324,10 @@ pub async fn static_file_limit(req: http.Request, max_bytes: Int) -> Result[http
     names = names.push(name)
   }
   let path = names.join("/")
-  let data = (await Fs.read_bytes(path))?
-  if data.len() > max_bytes { return Ok(http.StatusPayloadTooLarge.empty()) }
+  let data = await Fs.read_bytes(path)?
+  if data.len() > max_bytes {
+    return Ok(http.StatusPayloadTooLarge.empty())
+  }
   let headers = [("content-type", media_type(path)), ("x-content-type-options", "nosniff")]
   Ok(http.Response { status: http.StatusOk.code(), headers: headers, body: if req.method == "HEAD" { [] } else { data } })
 }

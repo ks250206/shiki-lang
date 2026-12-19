@@ -131,7 +131,9 @@ pub fn shirley_background(x: Array[F64], y: Array[F64], max_iter: Int, tol: F64)
       cum[i] = cum[i - 1] + ((y[i - 1] - bg[i - 1]) + (y[i] - bg[i])) * half_dx[i]
     }
     let total = cum[n - 1]
-    if total.abs() <= 1e-15 { return Ok(bg) }
+    if total.abs() <= 1e-15 {
+      return Ok(bg)
+    }
     let mut max_diff = 0.0
     for i in 0..<n {
       let p = right + span * ((total - cum[i]) / total)
@@ -139,7 +141,9 @@ pub fn shirley_background(x: Array[F64], y: Array[F64], max_iter: Int, tol: F64)
       if diff > max_diff { max_diff = diff }
       bg[i] = p
     }
-    if max_diff <= tol { return Ok(bg) }
+    if max_diff <= tol {
+      return Ok(bg)
+    }
   }
   Ok(bg)
 }
@@ -148,7 +152,9 @@ pub fn shirley_background(x: Array[F64], y: Array[F64], max_iter: Int, tol: F64)
 
 // General triclinic d-spacing formula (in Angstrom).
 pub fn d_spacing(lat: Lattice, h: Int, k: Int, l: Int) -> Result[F64, String] {
-  if h == 0 && k == 0 && l == 0 { return Err("Miller indices (0, 0, 0) are invalid") }
+  if h == 0 && k == 0 && l == 0 {
+    return Err("Miller indices (0, 0, 0) are invalid")
+  }
   let ca = math.deg_to_rad(lat.alpha_deg).cos()
   let cb = math.deg_to_rad(lat.beta_deg).cos()
   let cg = math.deg_to_rad(lat.gamma_deg).cos()
@@ -156,7 +162,9 @@ pub fn d_spacing(lat: Lattice, h: Int, k: Int, l: Int) -> Result[F64, String] {
   let sb = math.deg_to_rad(lat.beta_deg).sin()
   let sg = math.deg_to_rad(lat.gamma_deg).sin()
   let vol_factor = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
-  if vol_factor <= 0.0 { return Err("degenerate crystal lattice angles") }
+  if vol_factor <= 0.0 {
+    return Err("degenerate crystal lattice angles")
+  }
   let fh = h.to_f64() / lat.a
   let fk = k.to_f64() / lat.b
   let fl = l.to_f64() / lat.c
@@ -167,7 +175,9 @@ pub fn d_spacing(lat: Lattice, h: Int, k: Int, l: Int) -> Result[F64, String] {
   let s23 = cb * cg - ca
   let s13 = cg * ca - cb
   let inv_d2 = (s11 * fh * fh + s22 * fk * fk + s33 * fl * fl + 2.0 * s12 * fh * fk + 2.0 * s23 * fk * fl + 2.0 * s13 * fl * fh) / vol_factor
-  if inv_d2 <= 0.0 { return Err("non-positive reciprocal spacing") }
+  if inv_d2 <= 0.0 {
+    return Err("non-positive reciprocal spacing")
+  }
   Ok(1.0 / inv_d2.sqrt())
 }
 
@@ -177,7 +187,9 @@ pub fn bragg_two_theta(d_angstrom: F64, wavelength_angstrom: F64) -> Result[Opti
     return Err("d_spacing and wavelength must be positive")
   }
   let s = wavelength_angstrom / (2.0 * d_angstrom)
-  if s > 1.0 { return Ok(None) }
+  if s > 1.0 {
+    return Ok(None)
+  }
   Ok(Some(2.0 * math.rad_to_deg(s.asin())))
 }
 
@@ -192,7 +204,9 @@ pub fn generate_hkl(lat: Lattice, wavelength_angstrom: F64, max_two_theta_deg: F
   let sb = math.deg_to_rad(lat.beta_deg).sin()
   let sg = math.deg_to_rad(lat.gamma_deg).sin()
   let vol_factor = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
-  if vol_factor <= 0.0 { return Err("degenerate crystal lattice angles") }
+  if vol_factor <= 0.0 {
+    return Err("degenerate crystal lattice angles")
+  }
   let s11 = sa * sa
   let s22 = sb * sb
   let s33 = sg * sg
@@ -209,7 +223,9 @@ pub fn generate_hkl(lat: Lattice, wavelength_angstrom: F64, max_two_theta_deg: F
         if canonical {
           let fl = l.to_f64() / lat.c
           let inv_d2 = (s11 * fh * fh + s22 * fk * fk + s33 * fl * fl + 2.0 * s12 * fh * fk + 2.0 * s23 * fk * fl + 2.0 * s13 * fl * fh) / vol_factor
-          if inv_d2 <= 0.0 { return Err("non-positive reciprocal spacing") }
+          if inv_d2 <= 0.0 {
+            return Err("non-positive reciprocal spacing")
+          }
           let d = 1.0 / inv_d2.sqrt()
           let s = wavelength_angstrom / (2.0 * d)
           if s <= 1.0 {
@@ -227,43 +243,105 @@ pub fn generate_hkl(lat: Lattice, wavelength_angstrom: F64, max_two_theta_deg: F
 
 // Standard atomic weights (IUPAC) for common elements in materials science and chemistry.
 pub fn atomic_mass(symbol: String) -> Option[F64] {
-  if symbol == "H" { return Some(1.008) }
-  if symbol == "He" { return Some(4.0026) }
-  if symbol == "Li" { return Some(6.94) }
-  if symbol == "Be" { return Some(9.0122) }
-  if symbol == "B" { return Some(10.81) }
-  if symbol == "C" { return Some(12.011) }
-  if symbol == "N" { return Some(14.007) }
-  if symbol == "O" { return Some(15.999) }
-  if symbol == "F" { return Some(18.998) }
-  if symbol == "Na" { return Some(22.990) }
-  if symbol == "Mg" { return Some(24.305) }
-  if symbol == "Al" { return Some(26.982) }
-  if symbol == "Si" { return Some(28.085) }
-  if symbol == "P" { return Some(30.974) }
-  if symbol == "S" { return Some(32.06) }
-  if symbol == "Cl" { return Some(35.45) }
-  if symbol == "K" { return Some(39.098) }
-  if symbol == "Ca" { return Some(40.078) }
-  if symbol == "Ti" { return Some(47.867) }
-  if symbol == "Cr" { return Some(51.996) }
-  if symbol == "Mn" { return Some(54.938) }
-  if symbol == "Fe" { return Some(55.845) }
-  if symbol == "Co" { return Some(58.933) }
-  if symbol == "Ni" { return Some(58.693) }
-  if symbol == "Cu" { return Some(63.546) }
-  if symbol == "Zn" { return Some(65.38) }
-  if symbol == "Ge" { return Some(72.630) }
-  if symbol == "Ag" { return Some(107.87) }
-  if symbol == "Pt" { return Some(195.08) }
-  if symbol == "Au" { return Some(196.97) }
+  if symbol == "H" {
+    return Some(1.008)
+  }
+  if symbol == "He" {
+    return Some(4.0026)
+  }
+  if symbol == "Li" {
+    return Some(6.94)
+  }
+  if symbol == "Be" {
+    return Some(9.0122)
+  }
+  if symbol == "B" {
+    return Some(10.81)
+  }
+  if symbol == "C" {
+    return Some(12.011)
+  }
+  if symbol == "N" {
+    return Some(14.007)
+  }
+  if symbol == "O" {
+    return Some(15.999)
+  }
+  if symbol == "F" {
+    return Some(18.998)
+  }
+  if symbol == "Na" {
+    return Some(22.990)
+  }
+  if symbol == "Mg" {
+    return Some(24.305)
+  }
+  if symbol == "Al" {
+    return Some(26.982)
+  }
+  if symbol == "Si" {
+    return Some(28.085)
+  }
+  if symbol == "P" {
+    return Some(30.974)
+  }
+  if symbol == "S" {
+    return Some(32.06)
+  }
+  if symbol == "Cl" {
+    return Some(35.45)
+  }
+  if symbol == "K" {
+    return Some(39.098)
+  }
+  if symbol == "Ca" {
+    return Some(40.078)
+  }
+  if symbol == "Ti" {
+    return Some(47.867)
+  }
+  if symbol == "Cr" {
+    return Some(51.996)
+  }
+  if symbol == "Mn" {
+    return Some(54.938)
+  }
+  if symbol == "Fe" {
+    return Some(55.845)
+  }
+  if symbol == "Co" {
+    return Some(58.933)
+  }
+  if symbol == "Ni" {
+    return Some(58.693)
+  }
+  if symbol == "Cu" {
+    return Some(63.546)
+  }
+  if symbol == "Zn" {
+    return Some(65.38)
+  }
+  if symbol == "Ge" {
+    return Some(72.630)
+  }
+  if symbol == "Ag" {
+    return Some(107.87)
+  }
+  if symbol == "Pt" {
+    return Some(195.08)
+  }
+  if symbol == "Au" {
+    return Some(196.97)
+  }
   None
 }
 
 // Parse standard XYZ molecular coordinate text.
 pub fn parse_xyz(text: String) -> Result[Array[Atom], String] {
   let lines = text.lines()
-  if lines.len() < 2 { return Err("XYZ requires at least count and comment lines") }
+  if lines.len() < 2 {
+    return Err("XYZ requires at least count and comment lines")
+  }
   let count = lines[0].trim().to_int().ok_or("invalid XYZ atom count")?
   if count < 0 || count > 16384 || lines.len() < count + 2 {
     return Err("XYZ atom count out of range or truncated")
@@ -271,7 +349,9 @@ pub fn parse_xyz(text: String) -> Result[Array[Atom], String] {
   let mut atoms: Array[Atom] = []
   for i in 0..<count {
     let parts = lines[i + 2].split_whitespace()
-    if parts.len() < 4 { return Err("invalid XYZ atom line") }
+    if parts.len() < 4 {
+      return Err("invalid XYZ atom line")
+    }
     let x = parts[1].to_f64().ok_or("invalid XYZ x coordinate")?
     let y = parts[2].to_f64().ok_or("invalid XYZ y coordinate")?
     let z = parts[3].to_f64().ok_or("invalid XYZ z coordinate")?

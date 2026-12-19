@@ -290,13 +290,15 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|mir|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
-       shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu|js]
+       shiki run [file.shiki|directory] [--target interpreter|jit|wasm|wasm-gc|native|gpu|js]
+       shiki test [file.shiki|directory] --target jit
        shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
@@ -343,6 +345,8 @@ const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 #[derive(Default)]
 struct RunInput {
     #[cfg(not(target_family = "wasm"))]
+    release: bool,
+    #[cfg(not(target_family = "wasm"))]
     args: Vec<String>,
     #[cfg(not(target_family = "wasm"))]
     stdin: bool,
@@ -380,6 +384,8 @@ fn broken_pipe(message: &str) -> bool {
 }
 
 fn main() -> ExitCode {
+    #[cfg(not(target_family = "wasm"))]
+    pipeline::process_started();
     // Like other filters, stop quietly with status 0 once the reader of
     // stdout goes away: `println!` panics on EPIPE because Rust ignores
     // SIGPIPE, and every command prints through it.
@@ -604,6 +610,8 @@ fn command() -> ExitCode {
                 };
                 tests.lcov = Some(PathBuf::from(path));
             }
+            #[cfg(not(target_family = "wasm"))]
+            "--release" if !input.release => input.release = true,
             "--explain" if !explain => explain = true,
             "--profile" if profile.is_none() => {
                 const PROFILES: &[&str] = &["typed", "checked", "verified", "strict"];
@@ -718,11 +726,13 @@ fn command() -> ExitCode {
         return usage_error("--stdin is only supported by shiki run on the interpreter target");
     }
     let routed_command = matches!(
-        positional.first().map(String::as_str),
-        Some("run" | "build")
+        (positional.first().map(String::as_str), target.as_deref()),
+        (Some("run" | "build"), _) | (Some("test"), Some("jit"))
     );
     if pipeline_flag.is_some() && !routed_command {
-        return usage_error("--pipeline is only supported by shiki run and shiki build");
+        return usage_error(
+            "--pipeline is only supported by shiki run, shiki build and shiki test --target jit",
+        );
     }
     // ADR 0262: the flag wins over SHIKI_PIPELINE; both default to auto.
     if routed_command && let Err((option, value)) = pipeline::select(pipeline_flag.as_deref()) {
@@ -730,6 +740,14 @@ fn command() -> ExitCode {
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if input.release
+        && (positional.first().is_none_or(|c| c != "build")
+            || target.as_deref() != Some("native")
+            || bindings.is_some())
+    {
+        return usage_error("--release requires shiki build --target native");
     }
     // --explain reports how native code is generated, so it needs that build.
     // A WASM module is generated the same way (ADR 0155).
@@ -858,12 +876,25 @@ fn command() -> ExitCode {
     }
     if target.is_some()
         && !matches!(
-            positional.first().map(String::as_str),
-            Some("build" | "run")
+            (positional.first().map(String::as_str), target.as_deref()),
+            (Some("build" | "run"), _) | (Some("test"), Some("jit"))
         )
         || output.is_some() && positional.first().is_none_or(|c| c != "build")
     {
         return usage();
+    }
+    // The JIT runs machine code in this process (ADR 0274); it writes no
+    // artifact and does not count coverage.
+    if target.as_deref() == Some("jit") {
+        if positional.first().is_some_and(|c| c == "build") {
+            return usage_error(
+                "--target jit runs in-process; use shiki run or shiki test --target jit, or build --target native",
+            );
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if tests.lcov.is_some() {
+            return usage_error("--coverage-lcov is not supported with --target jit");
+        }
     }
     #[cfg(not(target_family = "wasm"))]
     if positional == ["lsp"] {
@@ -1249,99 +1280,8 @@ fn package_error(e: package::Error, json: bool) -> ExitCode {
     )
 }
 
-// Byte offsets survive every accepted line ending. The CLI displays
-// one-based Unicode scalar columns, while LSP counts UTF-16 code units.
-fn line_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
-    std::iter::once(0).chain(text.bytes().enumerate().filter_map(move |(i, byte)| {
-        let newline = byte == b'\n' || byte == b'\r' && text.as_bytes().get(i + 1) != Some(&b'\n');
-        newline.then_some(i + 1)
-    }))
-}
-
-fn line_prefix(text: &str, byte: usize) -> (usize, &str) {
-    // A synthetic span of generated code (ADR 0108) lies past the end, and
-    // a stale offset may split a character: use the nearest earlier one.
-    let mut byte = byte.min(text.len());
-    while !text.is_char_boundary(byte) {
-        byte -= 1;
-    }
-    let (line, offset) = line_starts(text)
-        .take_while(|&i| i <= byte)
-        .enumerate()
-        .last()
-        .unwrap();
-    (line, &text[offset..byte])
-}
-
-fn line_column(source: &str, byte: usize) -> (usize, usize) {
-    let (row, prefix) = line_prefix(source, byte);
-    (row + 1, prefix.chars().count() + 1)
-}
-
-/// The line starts of one source text, computed on the first lookup, for
-/// many positions in it: each lookup is then a binary search rather than a
-/// scan from the start, so reporting every error of a large file stays
-/// linear (ADR 0212). The answers are those of [`line_prefix`].
-pub(crate) struct Lines<'a> {
-    text: &'a str,
-    /// The line starts, and whether every line ends with a line feed (no
-    /// lone carriage return starts a line).
-    starts: std::cell::OnceCell<(Vec<usize>, bool)>,
-}
-
-impl<'a> Lines<'a> {
-    pub(crate) fn new(text: &'a str) -> Self {
-        Self {
-            text,
-            starts: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn starts(&self) -> &[usize] {
-        &self.index().0
-    }
-
-    fn index(&self) -> &(Vec<usize>, bool) {
-        self.starts.get_or_init(|| {
-            let starts: Vec<usize> = line_starts(self.text).collect();
-            let newlines = self.text.bytes().filter(|&b| b == b'\n').count();
-            let plain = newlines + 1 == starts.len();
-            (starts, plain)
-        })
-    }
-
-    pub(crate) fn prefix(&self, byte: usize) -> (usize, &'a str) {
-        let text = self.text;
-        let mut byte = byte.min(text.len());
-        while !text.is_char_boundary(byte) {
-            byte -= 1;
-        }
-        let starts = self.starts();
-        let line = starts.partition_point(|&start| start <= byte) - 1;
-        (line, &text[starts[line]..byte])
-    }
-
-    pub(crate) fn line_column(&self, byte: usize) -> (usize, usize) {
-        let (row, prefix) = self.prefix(byte);
-        (row + 1, prefix.chars().count() + 1)
-    }
-
-    /// The zero-based `row`-th item of `str::lines`.
-    fn row(&self, row: usize) -> Option<&'a str> {
-        let (text, (starts, plain)) = (self.text, self.index());
-        // A lone carriage return starts a line here but not in `str::lines`.
-        if !plain {
-            return text.lines().nth(row);
-        }
-        let start = *starts.get(row)?;
-        if start == text.len() {
-            return None;
-        }
-        let end = starts.get(row + 1).map_or(text.len(), |&next| next - 1);
-        let line = &text[start..end];
-        Some(line.strip_suffix('\r').unwrap_or(line))
-    }
-}
+mod lines;
+use lines::*;
 
 fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
     json!({
@@ -1909,6 +1849,7 @@ const OPTIONS: &[&str] = &[
     "--coverage-lcov",
     "--junit",
     "--explain",
+    "--release",
     "--profile",
     "--proof-terms",
     "--emit-lean",
@@ -1970,13 +1911,17 @@ fn collect_diagnostics(
     }
 }
 
-fn load(project: &Project, sources: &mut Vec<(String, String)>) -> Fallible<shiki_syntax::Program> {
+fn load(
+    project: &Project,
+    sources: &mut Vec<(String, String)>,
+    prelude: bool,
+) -> Fallible<shiki_syntax::Program> {
     let source = match &project.source {
         Some(source) => source.clone(),
         None => fs::read_to_string(&project.entry)
             .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?,
     };
-    let result = load_source(project, sources, source);
+    let result = load_source(project, sources, source, prelude);
     #[cfg(not(target_family = "wasm"))]
     if project.loose {
         return result.map_err(|mut d| {
@@ -2082,14 +2027,18 @@ fn shiki_files(dir: &Path) -> Vec<PathBuf> {
 /// or shared like one written directly.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn output_file(dir: &Path, mode: u32) -> io::Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::PermissionsExt;
+        let mut builder = tempfile::Builder::new();
         builder.permissions(fs::Permissions::from_mode(mode));
-    }
+        builder
+    };
     #[cfg(not(unix))]
-    let _ = mode;
+    let builder = {
+        let _ = mode;
+        tempfile::Builder::new()
+    };
     builder.tempfile_in(dir)
 }
 
@@ -2190,12 +2139,29 @@ fn load_source(
     project: &Project,
     sources: &mut Vec<(String, String)>,
     source: String,
+    prelude: bool,
 ) -> Fallible<shiki_syntax::Program> {
+    use shiki_interpreter::ir::prelude;
+    // `--target wasm-gc` links its prelude as a hidden module (ADR 0288).
+    let mut extra = project.extra.clone();
+    if prelude {
+        extra.push(prelude::MODULE.into());
+    }
     let result = shiki_syntax::load_package_with(
         &source,
-        &project.extra,
-        |from, name| project.resolve(from, name),
+        &extra,
+        |from, name| {
+            if prelude && name == prelude::MODULE {
+                return (0, name.into());
+            }
+            project.resolve(from, name)
+        },
         |package, module, id| {
+            if prelude && package == 0 && module == prelude::MODULE {
+                debug_assert_eq!(id, sources.len());
+                sources.push((format!("<{module}>"), prelude::SOURCE.into()));
+                return Ok(prelude::SOURCE.into());
+            }
             let path = project.module_file(package, module);
             let content = project
                 .read_module(package, module, || fs::read_to_string(&path))
@@ -2229,7 +2195,8 @@ fn execute(
     let _recording = (cmd == "profile").then(allocations::start);
     #[cfg(not(target_family = "wasm"))]
     let start = allocations::Sample::now();
-    let result = load(project, sources);
+    let wasmgc = matches!(cmd, "run" | "build") && target == Some("wasm-gc");
+    let result = load(project, sources, wasmgc);
     if all {
         let mut status = ExitCode::SUCCESS;
         let mut diags = Vec::new();
@@ -2329,6 +2296,48 @@ fn execute(
         }
         return dump_core_ir(&checked, sources, output, json, located);
     }
+    // A package build without -o writes to target/ beside shiki.toml, not
+    // into src/ (ADR 0131): outputs are named as if the entry were there.
+    #[cfg(not(target_family = "wasm"))]
+    let root = project.package_root();
+    #[cfg(not(target_family = "wasm"))]
+    let output_name = || -> Fallible<PathBuf> {
+        Ok(match (&root, cmd, output) {
+            (Some(root), "build", None) => {
+                let dir = root.join("target");
+                fs::create_dir_all(&dir).map_err(|e| {
+                    Diagnostic::new(
+                        "SHK-I001",
+                        Span::default(),
+                        format!("{}: {e}", dir.display()),
+                    )
+                })?;
+                dir.join(project.entry.file_name().unwrap_or_default())
+            }
+            _ => project.entry.clone(),
+        })
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
+        let bytes = pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?;
+        if cmd == "run" {
+            backend::wasmgc::run(&bytes).map_err(located)?;
+        } else {
+            let dest = if let Some(path) = output {
+                PathBuf::from(path)
+            } else if let Some(root) = project.package_root() {
+                let dir = root.join("target");
+                fs::create_dir_all(&dir)
+                    .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+                dir.join(project.entry.file_name().unwrap_or_default())
+                    .with_extension("wasm")
+            } else {
+                project.entry.with_extension("wasm")
+            };
+            backend::wasmgc::build(&project.entry, &dest, &bytes, json)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {
@@ -2339,10 +2348,130 @@ fn execute(
             _ if bindings.is_some() => "native",
             _ => "wasm",
         });
-        if let Err(d) = pipeline::gate(cmd, routed) {
+        #[cfg(not(target_family = "wasm"))]
+        if cmd == "build" && routed == "native" && bindings.is_none() && pipeline::native_core() {
+            if input.release || explain || policy_file.is_some() {
+                return Err(pipeline::native_unsupported(
+                    Span::default(),
+                    "--release, --explain or policy",
+                ));
+            }
+            // A misspelled optimizer setting is the user's error, never a
+            // reason to fall back to Core Rust (ADR 0276, ADR 0285).
+            if let Some(why) = [
+                shiki_interpreter::ir::opt::OptConfig::from_env()
+                    .err()
+                    .map(|e| e.to_string()),
+                shiki_interpreter::native_abi::NativeOptConfig::from_env()
+                    .err()
+                    .map(|e| e.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            {
+                return Err(Diagnostic::new("SHK-B001", Span::default(), why));
+            }
+            // Cranelift first (ADR 0275, ADR 0277); a program it cannot
+            // compile goes on to the Core IR to Rust path below (ADR 0270),
+            // except an object-only output, which only Cranelift writes.
+            match backend::object::build(&checked, sources, output_name, output, json)
+                .map_err(located)?
+            {
+                Ok(()) => return Ok(ExitCode::SUCCESS),
+                Err(u)
+                    if output.is_some_and(|o| {
+                        Path::new(o)
+                            .extension()
+                            .is_some_and(|e| e == "o" || e == "obj")
+                    }) =>
+                {
+                    return Err(pipeline::native_unsupported(u.span, u.feature));
+                }
+                Err(_) => {}
+            }
+        }
+        let legacy_bindings = bindings
+            .is_some_and(|b| !(cmd == "build" && target == Some("js") && b == "typescript"));
+        if let Err(d) = pipeline::gate(cmd, routed, legacy_bindings) {
             let (path, source) = &sources[0];
             return Ok(report(path, source, d, json));
         }
+    }
+    // The Cranelift JIT (ADR 0274): the whole program compiled before any
+    // of it runs, then run there alone, with no fallback.
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(cmd, "run" | "test") && target == Some("jit") {
+        let frontend = checked_at.time - start.time;
+        let compiled = match pipeline::jit(cmd, &checked) {
+            Ok(Some(compiled)) => compiled,
+            // The test hook of --pipeline core: the evaluator, recorded as
+            // the fallback it is.
+            Ok(None) => {
+                pipeline::enter_legacy(cmd, "jit");
+                if cmd == "test" {
+                    return testing::run(&checked, sources, &project.entry, json, tests, &|name| {
+                        project.user_names(name)
+                    });
+                }
+                checked.run(&mut io::stdout().lock()).map_err(located)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(d) => return Ok(report_with_sources(sources, located(d), json)),
+        };
+        let mut timings = pipeline::Timings {
+            frontend,
+            jit: compiled.timings,
+            execution: Default::default(),
+            iterations: vec![],
+        };
+        if cmd == "test" {
+            let code = testing::run_jit(
+                &checked,
+                &compiled,
+                sources,
+                &project.entry,
+                json,
+                tests,
+                &|name| project.user_names(name),
+                &mut timings.execution,
+            )
+            .map_err(located)?;
+            pipeline::timings(cmd, &timings);
+            return Ok(code);
+        }
+        let Some(main) = ["main", "@::main"]
+            .iter()
+            .find_map(|n| compiled.function(n))
+            .filter(|&f| compiled.arity(f) == Some(0) && input.args.is_empty())
+        else {
+            pipeline::jit_unsupported(cmd);
+            let d = Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "--target jit needs a main function without parameters",
+            );
+            return Ok(report_with_sources(sources, d, json));
+        };
+        pipeline::enter_jit(cmd);
+        let began = std::time::Instant::now();
+        let deadline = std::env::var("SHIKI_NATIVE_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n != 0)
+            .map(shiki_interpreter::native_codegen::jit::Deadline::after);
+        let result = compiled.call(main, deadline);
+        timings.execution = began.elapsed();
+        if result.is_ok() {
+            for _ in 0..pipeline::iterations() {
+                let began = std::time::Instant::now();
+                let _ = compiled.call(main, deadline);
+                timings.iterations.push(began.elapsed());
+            }
+        }
+        pipeline::timings(cmd, &timings);
+        result.map_err(located)?;
+        return Ok(ExitCode::SUCCESS);
     }
     // The interpreter's Core path (ADR 0263): lowered, verified and compiled
     // for the Phase 0 VM before anything runs, then run there alone. `auto`
@@ -2373,25 +2502,8 @@ fn execute(
             "GPU support requires the gpu feature",
         ));
     }
-    // A package build without -o writes to target/ beside shiki.toml, not
-    // into src/ (ADR 0131): outputs are named as if the entry were there.
     #[cfg(not(target_family = "wasm"))]
-    let root = project.package_root();
-    #[cfg(not(target_family = "wasm"))]
-    let named = match (&root, cmd, output) {
-        (Some(root), "build", None) => {
-            let dir = root.join("target");
-            fs::create_dir_all(&dir).map_err(|e| {
-                Diagnostic::new(
-                    "SHK-I001",
-                    Span::default(),
-                    format!("{}: {e}", dir.display()),
-                )
-            })?;
-            dir.join(project.entry.file_name().unwrap_or_default())
-        }
-        _ => project.entry.clone(),
-    };
+    let named = output_name()?;
     if cmd == "build" || target.is_some_and(|t| t != "interpreter") {
         #[cfg(not(target_family = "wasm"))]
         if target == Some("js") {
@@ -2607,6 +2719,13 @@ fn dump_core_ir(
         );
         return Ok(report_with_sources(sources, d, json));
     }
+    let opt_config = match ir::opt::OptConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let d = Diagnostic::new("SHK-B001", Span::default(), e.to_string());
+            return Ok(report_with_sources(sources, d, json));
+        }
+    };
     let refuse = |span: Span, why: String| {
         let d = Diagnostic::new(
             "SHK-B001",
@@ -2615,14 +2734,24 @@ fn dump_core_ir(
         );
         Ok(report_with_sources(sources, located(d), json))
     };
-    let core = match ir::lower_checked_to_core(checked) {
+    let lowered = match ir::lower_checked_to_core(checked) {
         Ok(core) => core,
         Err(u) => return refuse(u.span, format!("unsupported {}", u.feature)),
     };
-    if let Err(violations) = ir::verify(&core) {
-        let v = &violations[0];
-        return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
-    }
+    let verified = match ir::verify(&lowered) {
+        Ok(v) => v,
+        Err(violations) => {
+            let v = &violations[0];
+            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+        }
+    };
+    let (core, _) = match ir::opt::optimize(&verified, &opt_config) {
+        Ok(out) => out,
+        Err(violations) => {
+            let v = &violations[0];
+            return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+        }
+    };
     let text = ir::dump_core(&core);
     match output {
         Some(path) => fs::write(path, text)

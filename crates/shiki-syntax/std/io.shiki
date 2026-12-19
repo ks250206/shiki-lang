@@ -27,13 +27,13 @@ pub async fn buffer() -> Result[ByteBuffer, String] effects { Async } {
 }
 
 pub async fn from_text(text: String) -> Result[ByteBuffer, String] effects { Async } {
-  let buf = (await Io.buffer())?
+  let buf = await Io.buffer()?
   (await Io.write(buf, text))?
   Ok(buf)
 }
 
 pub async fn from_bytes(data: Array[Int]) -> Result[ByteBuffer, String] effects { Async } {
-  let buf = (await Io.buffer())?
+  let buf = await Io.buffer()?
   (await Io.write(buf, data))?
   Ok(buf)
 }
@@ -44,7 +44,7 @@ pub async fn contents(buf: ByteBuffer) -> Result[Array[Int], String] effects { A
 }
 
 pub async fn contents_text(buf: ByteBuffer) -> Result[String, String] effects { Async } {
-  let data = (await Io.contents(buf))?
+  let data = await Io.contents(buf)?
   Bytes.from_utf8(data)
 }
 
@@ -76,10 +76,12 @@ pub async fn read_line[R: Reader](r: R) -> Result[Option[String], String] effect
 
 // Every remaining byte, or Err once more than `limit` bytes arrive.
 pub async fn read_to_end[R: Reader](r: R, limit: Int) -> Result[Array[Int], String] effects { Async } {
-  if limit < 0 { return Err("negative read limit") }
+  if limit < 0 {
+    return Err("negative read limit")
+  }
   let mut out: Array[Int] = []
   loop {
-    match (await Io.read(r, chunk()))? {
+    match await Io.read(r, chunk())? {
       Some(data) => {
         if out.len() + data.len() > limit {
           return Err("read limit exceeded")
@@ -93,10 +95,12 @@ pub async fn read_to_end[R: Reader](r: R, limit: Int) -> Result[Array[Int], Stri
 
 // Every remaining line, or Err once more than `limit` lines arrive.
 pub async fn read_lines[R: Reader](r: R, limit: Int) -> Result[Array[String], String] effects { Async } {
-  if limit < 0 { return Err("negative line limit") }
+  if limit < 0 {
+    return Err("negative line limit")
+  }
   let mut out: Array[String] = []
   loop {
-    match (await Io.read_line(r))? {
+    match await Io.read_line(r)? {
       Some(line) => {
         if out.len() >= limit {
           return Err("line limit exceeded")
@@ -122,7 +126,7 @@ pub async fn write_line[W: Writer](w: W, text: String) -> Result[Unit, String] e
 
 pub async fn write_lines[W: Writer](w: W, lines: Array[String]) -> Result[Unit, String] effects { Async } {
   for line in lines {
-    (await Io.write(w, line + "\n"))?
+    await Io.write(w, line + "\n")?
   }
   Ok(())
 }
@@ -142,10 +146,12 @@ pub async fn close_writer[W: Writer](w: W) -> Result[Unit, String] effects { Asy
 // Copy until the end of `r`, returning the byte count. Err once more than
 // `limit` bytes would be copied; the bytes before it are already written.
 pub async fn copy[R: Reader, W: Writer](r: R, w: W, limit: Int) -> Result[Int, String] effects { Async } {
-  if limit < 0 { return Err("negative copy limit") }
+  if limit < 0 {
+    return Err("negative copy limit")
+  }
   let mut total = 0
   loop {
-    match (await Io.read(r, chunk()))? {
+    match await Io.read(r, chunk())? {
       Some(data) => {
         if total + data.len() > limit {
           return Err("copy limit exceeded")

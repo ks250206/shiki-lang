@@ -64,12 +64,18 @@ pub fn concat(chunks: Array[Array[Int]]) -> Result[Array[Int], String] {
   let mut total = 0
   for chunk in chunks {
     for b in chunk {
-      if total >= 16777216 { return Err("byte limit exceeded") }
-      if b < 0 || b > 255 { return Err("byte outside 0..255") }
+      if total >= 16777216 {
+        return Err("byte limit exceeded")
+      }
+      if b < 0 || b > 255 {
+        return Err("byte outside 0..255")
+      }
       total += 1
     }
   }
-  if total == 0 { return Ok([]) }
+  if total == 0 {
+    return Ok([])
+  }
   let mut out: Array[Int] = []
   for chunk in chunks {
     if !chunk.is_empty() {
@@ -89,11 +95,15 @@ pub fn starts_with(data: Array[Int], prefix: Array[Int]) -> Bool
   ensures result ==> prefix.len() <= data.len() && forall i: Int :: 0 <= i && i < prefix.len() ==> data[i] == prefix[i]
   ensures !result ==> prefix.len() > data.len() || exists i: Int :: 0 <= i && i < prefix.len() && data[i] != prefix[i]
 {
-  if prefix.len() > data.len() { return false }
+  if prefix.len() > data.len() {
+    return false
+  }
   for i in 0..<prefix.len()
     invariant forall k: Int :: 0 <= k && k < i ==> data[k] == prefix[k]
   {
-    if data[i] != prefix[i] { return false }
+    if data[i] != prefix[i] {
+      return false
+    }
   }
   true
 }
@@ -102,21 +112,29 @@ pub fn ends_with(data: Array[Int], suffix: Array[Int]) -> Bool
   ensures result ==> suffix.len() <= data.len() && forall i: Int :: 0 <= i && i < suffix.len() ==> data[data.len() - suffix.len() + i] == suffix[i]
   ensures !result ==> suffix.len() > data.len() || exists i: Int :: 0 <= i && i < suffix.len() && data[data.len() - suffix.len() + i] != suffix[i]
 {
-  if suffix.len() > data.len() { return false }
+  if suffix.len() > data.len() {
+    return false
+  }
   let offset = data.len() - suffix.len()
   for i in 0..<suffix.len()
     invariant forall k: Int :: 0 <= k && k < i ==> data[offset + k] == suffix[k]
   {
-    if data[offset + i] != suffix[i] { return false }
+    if data[offset + i] != suffix[i] {
+      return false
+    }
   }
   true
 }
 
 pub fn index_of(data: Array[Int], needle: Array[Int]) -> Option[Int] {
   let m = needle.len()
-  if m == 0 { return Some(0) }
+  if m == 0 {
+    return Some(0)
+  }
   let n = data.len()
-  if m > n { return None }
+  if m > n {
+    return None
+  }
   if m <= 4 {
     let limit = n - m
     let first = needle[0]
@@ -129,7 +147,9 @@ pub fn index_of(data: Array[Int], needle: Array[Int]) -> Option[Int] {
           break
         }
       }
-      if matched { return Some(i) }
+      if matched {
+        return Some(i)
+      }
     }
     return None
   }
@@ -152,14 +172,18 @@ pub fn index_of(data: Array[Int], needle: Array[Int]) -> Option[Int] {
     }
     if data[i] == needle[j] {
       j += 1
-      if j == m { return Some(i - m + 1) }
+      if j == m {
+        return Some(i - m + 1)
+      }
     }
   }
   None
 }
 
 pub fn equal_constant_time(a: Array[Int], b: Array[Int]) -> Bool {
-  if a.len() != b.len() { return false }
+  if a.len() != b.len() {
+    return false
+  }
   let mut diff = 0
   for i in 0..<a.len() {
     diff = diff | (a[i] ^ b[i])
@@ -170,37 +194,51 @@ pub fn equal_constant_time(a: Array[Int], b: Array[Int]) -> Bool {
 // --- Endianness conversions (Big-Endian and Little-Endian) ---
 
 pub fn u16_to_be(value: Int) -> Result[Array[Int], String] {
-  if value < 0 || value > 65535 { return Err("u16 out of range") }
+  if value < 0 || value > 65535 {
+    return Err("u16 out of range")
+  }
   Ok([(value >> 8) & 255, value & 255])
 }
 
 pub fn u16_to_le(value: Int) -> Result[Array[Int], String] {
-  if value < 0 || value > 65535 { return Err("u16 out of range") }
+  if value < 0 || value > 65535 {
+    return Err("u16 out of range")
+  }
   Ok([value & 255, (value >> 8) & 255])
 }
 
 pub fn u16_from_be(data: Array[Int]) -> Result[Int, String] {
-  if data.len() != 2 { return Err("expected 2 bytes for u16") }
+  if data.len() != 2 {
+    return Err("expected 2 bytes for u16")
+  }
   Ok((check_byte(data[0])? << 8) | check_byte(data[1])?)
 }
 
 pub fn u16_from_le(data: Array[Int]) -> Result[Int, String] {
-  if data.len() != 2 { return Err("expected 2 bytes for u16") }
+  if data.len() != 2 {
+    return Err("expected 2 bytes for u16")
+  }
   Ok(check_byte(data[0])? | (check_byte(data[1])? << 8))
 }
 
 pub fn u32_to_be(value: Int) -> Result[Array[Int], String] {
-  if value < 0 || value > 4294967295 { return Err("u32 out of range") }
+  if value < 0 || value > 4294967295 {
+    return Err("u32 out of range")
+  }
   Ok([(value >> 24) & 255, (value >> 16) & 255, (value >> 8) & 255, value & 255])
 }
 
 pub fn u32_to_le(value: Int) -> Result[Array[Int], String] {
-  if value < 0 || value > 4294967295 { return Err("u32 out of range") }
+  if value < 0 || value > 4294967295 {
+    return Err("u32 out of range")
+  }
   Ok([value & 255, (value >> 8) & 255, (value >> 16) & 255, (value >> 24) & 255])
 }
 
 pub fn u32_from_be(data: Array[Int]) -> Result[Int, String] {
-  if data.len() != 4 { return Err("expected 4 bytes for u32") }
+  if data.len() != 4 {
+    return Err("expected 4 bytes for u32")
+  }
   let b0 = check_byte(data[0])?
   let b1 = check_byte(data[1])?
   let b2 = check_byte(data[2])?
@@ -209,7 +247,9 @@ pub fn u32_from_be(data: Array[Int]) -> Result[Int, String] {
 }
 
 pub fn u32_from_le(data: Array[Int]) -> Result[Int, String] {
-  if data.len() != 4 { return Err("expected 4 bytes for u32") }
+  if data.len() != 4 {
+    return Err("expected 4 bytes for u32")
+  }
   let b0 = check_byte(data[0])?
   let b1 = check_byte(data[1])?
   let b2 = check_byte(data[2])?
@@ -218,13 +258,17 @@ pub fn u32_from_le(data: Array[Int]) -> Result[Int, String] {
 }
 
 pub fn i32_to_be(value: Int) -> Result[Array[Int], String] {
-  if value < -2147483648 || value > 2147483647 { return Err("i32 out of range") }
+  if value < -2147483648 || value > 2147483647 {
+    return Err("i32 out of range")
+  }
   let u = if value < 0 { value + 4294967296 } else { value }
   u32_to_be(u)
 }
 
 pub fn i32_to_le(value: Int) -> Result[Array[Int], String] {
-  if value < -2147483648 || value > 2147483647 { return Err("i32 out of range") }
+  if value < -2147483648 || value > 2147483647 {
+    return Err("i32 out of range")
+  }
   let u = if value < 0 { value + 4294967296 } else { value }
   u32_to_le(u)
 }
@@ -266,7 +310,9 @@ pub fn i64_to_le(value: Int) -> Array[Int] {
 }
 
 pub fn i64_from_be(data: Array[Int]) -> Result[Int, String] {
-  if data.len() != 8 { return Err("expected 8 bytes for i64") }
+  if data.len() != 8 {
+    return Err("expected 8 bytes for i64")
+  }
   let mut acc = 0
   for i in 0..<8 {
     let b = check_byte(data[i])?
@@ -276,7 +322,9 @@ pub fn i64_from_be(data: Array[Int]) -> Result[Int, String] {
 }
 
 pub fn i64_from_le(data: Array[Int]) -> Result[Int, String] {
-  if data.len() != 8 { return Err("expected 8 bytes for i64") }
+  if data.len() != 8 {
+    return Err("expected 8 bytes for i64")
+  }
   let mut acc = 0
   let mut i = 7
   while i >= 0 {
@@ -326,7 +374,9 @@ pub fn to_u8(data: Array[Int]) -> Result[Array[U8], String] {
   for b in data {
     match U8.try_from(b) {
       Ok(v) => { out = out.push(v) }
-      Err(_) => { return Err("byte outside 0..255") }
+      Err(_) => {
+        return Err("byte outside 0..255")
+      }
     }
   }
   Ok(out)

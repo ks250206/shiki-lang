@@ -14,7 +14,7 @@ pub struct Snapshot[T] {
 
 pub async fn append[T](stream: String, expected: Int, event: T, encode: fn(T) -> Result[String, String]) -> Result[Entry[T], String] effects { Async, Database } {
   let body = encode(event)?
-  let (version, position) = (await EventStore.append(stream, expected, body))?
+  let (version, position) = await EventStore.append(stream, expected, body)?
   Ok(Entry { position: position, stream: stream, version: version, event: event })
 }
 
@@ -28,12 +28,12 @@ fn page[T](rows: Array[(Int, String, Int, String)], decode: fn(String) -> Result
 }
 
 pub async fn read[T](stream: String, after_version: Int, limit: Int, decode: fn(String) -> Result[T, String]) -> Result[Array[Entry[T]], String] effects { Async, Database } {
-  let rows = (await EventStore.read(stream, after_version, limit))?
+  let rows = await EventStore.read(stream, after_version, limit)?
   page(rows, decode)
 }
 
 pub async fn subscribe[T](after_position: Int, limit: Int, decode: fn(String) -> Result[T, String]) -> Result[Array[Entry[T]], String] effects { Async, Database } {
-  let rows = (await EventStore.subscribe(after_position, limit))?
+  let rows = await EventStore.subscribe(after_position, limit)?
   page(rows, decode)
 }
 
@@ -51,7 +51,7 @@ pub async fn save[T](stream: String, version: Int, state: T, encode: fn(T) -> Re
 }
 
 pub async fn load[T](stream: String, decode: fn(String) -> Result[T, String]) -> Result[Option[Snapshot[T]], String] effects { Async, Database } {
-  let row = (await EventStore.load(stream))?
+  let row = await EventStore.load(stream)?
   match row {
     Some(pair) => Ok(Some(Snapshot { version: pair.0, state: decode(pair.1)? })),
     None => Ok(None),
@@ -64,7 +64,7 @@ pub async fn put[T](collection: String, key: String, value: T, encode: fn(T) -> 
 }
 
 pub async fn get[T](collection: String, key: String, decode: fn(String) -> Result[T, String]) -> Result[Option[T], String] effects { Async, Database } {
-  let row = (await EventStore.get(collection, key))?
+  let row = await EventStore.get(collection, key)?
   match row {
     Some(body) => Ok(Some(decode(body)?)),
     None => Ok(None),

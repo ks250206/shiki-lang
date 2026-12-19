@@ -1,0 +1,45 @@
+import std.graph
+
+fn run() -> Result[String, String] effects { Console } {
+  let g = graph.from_edges(5, true, [
+    graph.Edge { from: 0, to: 1, weight: 1.0 },
+    graph.Edge { from: 1, to: 2, weight: 2.0 },
+    graph.Edge { from: 0, to: 2, weight: 4.5 },
+    graph.Edge { from: 2, to: 3, weight: 1.25 },
+  ])?
+  println(g.node_count())
+  println(g.neighbors(0)?)
+  println(g.bfs(0)?)
+  println(g.dfs(0)?)
+  println(g.shortest_path(0, 3)?)
+  println(g.shortest_path(3, 0)?)
+  let d = g.dijkstra(0)?
+  println([d.distance(3)?, d.distance(4)?])
+  println(d.reconstruct_path(0, 3)?)
+  println(g.topological_sort()?)
+  println(g.has_cycle())
+  println(g.weakly_connected_components())
+  println(g.strongly_connected_components())
+  let b = g.bellman_ford(0)?
+  println(b.distance(2)?)
+  println(g.floyd_warshall()?)
+  let u = graph.from_edges(4, false, [
+    graph.Edge { from: 0, to: 1, weight: 3.0 },
+    graph.Edge { from: 1, to: 2, weight: 1.0 },
+    graph.Edge { from: 0, to: 2, weight: 2.0 },
+  ])?
+  println(u.connected_components())
+  println(u.mst_kruskal()?)
+  let c = graph.directed(2)?.add_edge(0, 1, 1.0)?.add_edge(1, 0, 1.0)?
+  println(c.has_cycle())
+  println(c.topological_sort())
+  assert g.bfs(0)? == [0, 1, 2, 3]
+  println(graph.directed(2)?.add_edge(0, 7, 1.0))
+  Ok("done")
+}
+
+fn main() effects { Console } {
+  println(run())
+  let g = graph.undirected(2).unwrap()
+  assert g.node_count() == 3
+}

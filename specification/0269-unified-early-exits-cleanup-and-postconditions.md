@@ -1,0 +1,96 @@
+# 0269 — Unified Early Exits, Cleanup and Postconditions in Core IR
+
+- **Status:** Accepted
+- **Date:** 2026-12-19
+- **Tracks:** [#468](https://github.com/ks250206/shiki-lang/issues/468), [#455](https://github.com/ks250206/shiki-lang/issues/455) (Phase 1c)
+- **Builds on:** [ADR 0255](0255-errdefer-and-use-expressions.md), [ADR 0258](0258-two-stage-typed-ir.md), [ADR 0260](0260-checked-to-hir-and-core-basic-lowering.md), [ADR 0261](0261-core-ir-verifier-and-deterministic-dump.md), [ADR 0263](0263-executing-verified-core-ir-on-phase0-vm.md), [ADR 0264](0264-selfhost-core-ir-dump-and-verifier.md), [ADR 0266](0266-adt-and-guarded-match-decision-trees.md)
+
+## Context
+
+The evaluator runs a block's cleanups dynamically (`Vm::deferring_region`). Each block has one LIFO stack shared by `defer` and `errdefer`. `errdefer` runs when the block's result is an `Err(...)`: either the value falling out of the block or the value of a `return`. It also runs when a trap occurs. It never runs on `break` or `continue`. Every registered cleanup runs. A trap already in flight wins; otherwise a cleanup's trap replaces the result, so the `errdefer`s registered below it run too. `requires` runs before the body. `ensures` runs after the body's cleanups and sees only the parameters and `result`. Both fail with `SHK-R004`.
+
+After ADR 0266, Core rejected every one of these constructs, as well as loops, `let mut` and printing. As a result, no program whose observable behaviour depends on cleanup order could run on Core. A second backend would also have to re-derive the order from scratch. Phase 1c needs one lowering that makes every exit explicit, so later backends only follow edges.
+
+## Decision
+
+1. **Exits are expanded at lowering time** (`ir/cleanup.rs`).
+   - The builder keeps one frame of registered cleanups per open block, in registration order. Each cleanup has a unique id and an `err` flag.
+   - Every way out of a region (falling out of a block, `return`, `?`, `break`, `continue`) calls `unwind(depth, mode)`. This emits the bodies of the frames being left, innermost frame first and each frame in reverse order, directly on the exit path.
+   - `mode` decides the `errdefer`s:
+     - `Never` for `break`, `continue` and `?` on `None`.
+     - `Always` for `?` on `Err`.
+     - `When(flag)` for a fallthrough or `return v` whose type has an `Err` variant. The flag is one `IsVariant` test of `v`, and each `errdefer` becomes a branch on it.
+   - The body of each cleanup is lowered again at every exit that runs it. This duplicates code, but it adds no runtime state and means a cleanup always reads the values current at that exit.
+   - A cleanup body cannot leave by `return`, `?`, or `break`/`continue` to a loop outside it. The checker accepts these exits, but lowering rejects them as unsupported (`exit from cleanup`). The evaluator's behaviour for them is not part of this ADR.
+
+2. **Traps unwind through explicit handlers.**
+   - `BasicBlock.unwind: Option<BlockId>` names a block's cleanup handler. A trap from any instruction, exit or callee in the block enters the handler with no arguments, and the trap becomes pending.
+   - The handler runs the flattened active cleanups, innermost first, all of them including `errdefer`s. It ends in the new `Exit::Resume`, which re-raises the pending trap.
+   - A trap raised inside a handler is dropped, and the handler continues with the enclosing handler. This keeps the first trap, its span and its backtrace.
+   - A block that contains nothing fallible is never given a handler. `protect` splits a block where the set of active cleanups changes, so every block has exactly one handler.
+   - Handlers are shared by key, made of the active cleanup ids and the SSA values of the `let mut` locals they read. A handler may read only values that are available at the entry of the block it protects.
+   - `Exit::Trap` is now executable: contracts use it, and it enters the block's handler like any other trap.
+
+3. **Loops, `let mut` and `?`.**
+   - `while`, `loop` and `for i in a..<b` / `a..=b` over Int lower to a header block. Its parameters are the counter and the mutable locals assigned anywhere in the loop, found by a pre-scan.
+   - `continue` goes to the header (or, in a `for`, to the step). `break` goes to the exit block, which carries the break value for `loop`.
+   - An inclusive range tests `counter == last` before stepping, so `..=Int.max` ends without overflowing.
+   - `let mut` scalars are SSA values: an assignment rebinds the local, and joins (branches, `&&`/`||`, `match` arms, loop headers) pass the mutable locals in scope as block parameters.
+   - `x op= v` reads `x` first and reports the operator at the name, as the evaluator does.
+   - `?` on `Option`/`Result` switches on the operand. The early edge rebuilds `None`/`Err(e)` in the function's result type and leaves through the cleanups. A conversion through `From` is unsupported (`` `?` conversion ``).
+
+4. **Contracts.**
+   - `requires` clauses lower before the body, so a failing one runs no cleanup.
+   - Every normal exit (tail value, `return`, `?`) jumps to one return block, after its cleanups. That block takes `result` as a parameter, evaluates the `ensures` clauses in order, and returns.
+   - The `ensures` clauses see only the parameters and `result`, not the body's mutated locals.
+   - A false clause is a branch to `Exit::Trap { SHK-R004 }` with the message `precondition failed` or `postcondition failed`, located at the clause.
+   - Ghost clauses and `decreases` are not lowered. A function with `decreases` stays unsupported.
+
+5. **Console is the observable effect.**
+   - `print`, `println` and `eprintln` of one Int, Bool or Unit value lower to `Op::Perform` on the effect operations `Console.print`, `Console.println` and `Console.eprintln`. These operations are declared on first use.
+   - A function declaring `effects { Console }` may be called. Any other effect set is unsupported.
+   - The Phase 0 VM runs Perform, Trap and Resume as host operations, and a write error is `SHK-R006`. `CoreMain::run_with` lets tests capture the output.
+
+6. **Verifier, dump and self-hosted mirror.**
+   - `successors()` includes the handler, so dominance accounts for trap edges.
+   - The verifier adds three violation kinds:
+     - `HandlerParams`: a handler block declares parameters.
+     - `ResumeOutsideHandler`: a block ends in `resume` and is reachable from the entry along ordinary edges, or no handler reaches it.
+     - `ReturnInHandler`: a block reachable from a handler returns.
+     - `UnwindCycle`: unwinding could loop. The handler graph has an edge `h -> h'` when a block reached from handler `h` along ordinary edges names `h'` as its handler. A block is rejected when its handler leads back, in that graph, to a handler whose region contains the block (this includes a block that is its own handler), or when one of its ordinary edges re-enters a handler whose region contains it.
+   - A handler target follows the same `EdgeToEntry` and `UnknownBlock` rules as any other edge.
+   - Dominance is computed on a split graph with two nodes per block: `entry(b)`, where the parameters of `b` are defined, and `body(b)`, past its instructions. `entry(b)` leads to `body(b)` and, when `b` has a handler `h`, to `entry(h)`; `body(b)` leads to `entry(s)` for each ordinary successor `s`. A parameter of `d` is available in another block `u` when `entry(d)` dominates `entry(u)`, and an instruction result of `d` when `body(d)` dominates `entry(u)`. So a handler, and every block reached through it, cannot use a value that an instruction of a protected block defines, even when another path to the use passes the definition.
+   - The dump prints `  bN @span unwind bH` and `    resume @span`. The `shiki-core v1` header is unchanged.
+   - `compiler/{ir,dump,verify}.shiki` mirror this, together with the ADR 0266 operations. The shared corpus `compiler/ir_corpus.shiki` covers both (`lowered_cleanup_loops_try_and_contracts`, `misused_cleanup_handlers`, `handler_reads_a_protected_definition`).
+
+## Consequences
+
+- `--pipeline auto` now runs effect-free and Console-only programs with loops, `let mut`, `defer`/`errdefer`, `?` and contracts on Core. Printing a String still falls back to the evaluator.
+- A backend that implements `unwind` plus `resume` reproduces every cleanup order without its own cleanup stack. Native code can map handlers to landing pads.
+- Code size grows with the number of exits times the size of the cleanups they run. Cleanups are usually small; a shared out-of-line cleanup block with a continuation parameter is a possible later optimization and needs no change to the semantics.
+- Still unsupported: labelled loop control, `while let`, loop invariants and `decreases`, `for` over anything but an Int range, assignments in a `match` guard, non-scalar mutable locals, and the other effects.
+
+## Verification
+
+```sh
+cargo test -p shiki-interpreter --test ir_cleanup --test ir_vm --test ir_lower --test ir_match
+cargo test -p shiki-cli --test selfhost_ir
+./target/debug/shiki test compiler
+# Reproduce by hand (prints 10 11 2 1 -1 10 11 12 1 5 on both pipelines):
+target/debug/shiki run --pipeline core cleanup.shiki
+target/debug/shiki run --pipeline legacy cleanup.shiki
+target/debug/shiki build cleanup.shiki --target core-ir
+```
+
+`tests/ir_cleanup.rs` runs each program on the evaluator and on Core and compares stdout, the trap's code, span, message and backtrace. It verifies every program and checks that its dump is deterministic. The cases cover:
+
+- `Err` tails, `return` and `?` with nested blocks;
+- overflow traps unwinding nested blocks and frames, including a trap inside a loop body;
+- a cleanup trap while another trap is in flight (the first one wins);
+- a trapping cleanup replacing an `Ok` result;
+- `break`/`continue` through nested loops with per-iteration `defer`s;
+- `let mut` across joins;
+- `0..=Int.max`;
+- failing `requires`, and `ensures` on every exit, seeing only parameters and `result`;
+- the handler dump, the verifier rejecting misused handlers and handler reads of protected definitions;
+- exits from cleanup bodies, which remain unsupported.
