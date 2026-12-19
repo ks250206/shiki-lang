@@ -197,6 +197,15 @@ test('standard library keeps one compact search row above the API cards', async 
       assert.equal(await panel.locator('[data-cat=all]').getAttribute('aria-pressed'), 'true')
       assert.equal(await panel.locator('[data-target-filter=all]').getAttribute('aria-pressed'), 'true')
       await toggle.click()
+      assert.ok(await panel.isVisible())
+      if (width === 1280) assert.ok(await row.locator('.search-kbd').isVisible())
+      await input.click()
+      assert.ok(await panel.isHidden())
+      assert.ok(await row.locator('.search-kbd').isHidden())
+      await input.fill('BigInt')
+      await toggle.click()
+      assert.ok(await panel.isVisible())
+      assert.ok(await row.locator('.search-kbd').isHidden())
       await page.mouse.click(2, 800)
       assert.ok(await panel.isHidden())
       await page.close()
@@ -281,10 +290,12 @@ test('per-module and built-in API pages render examples, type links and launch P
 
     // Portal category filter pill & link into dedicated std module page.
     await page.goto(base + 'reference/std/')
+    await page.locator('.filter-toggle').click()
     await page.locator('.cat-pill[data-cat="math"]').click()
     assert.ok(await page.locator('#std-linalg').isVisible())
     assert.equal(await page.locator('#std-image').isVisible(), false)
     await page.locator('.cat-pill[data-cat="all"]').click()
+    await page.keyboard.press('Escape')
     assert.ok(await page.locator('#std-exact').isVisible())
 
     // Dedicated std module page (rustdoc / pkg.go.dev layout).

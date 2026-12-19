@@ -529,6 +529,7 @@ const kindLabel = (kind: string) => {
   })
 
   filters.hidden = false
+  input.addEventListener('focus', () => expand(false))
   input.addEventListener('input', filter)
   window.addEventListener('hashchange', reveal)
   filter()
@@ -641,6 +642,11 @@ const kindLabel = (kind: string) => {
     border-radius: .28rem;
     padding: .08rem .38rem;
     pointer-events: none;
+  }
+
+  #find-api:focus ~ .search-kbd,
+  #find-api:not(:placeholder-shown) ~ .search-kbd {
+    display: none;
   }
 
   .cat-pills {
