@@ -21,12 +21,12 @@ fn key(t: Ty) -> String {
 }
 
 fn reserve(table: Table, t: Ty) -> Table {
+  let mut table = table
+  for a in types.parts(t) { table = reserve(table, a) }
   let name = key(t)
   let mut ids = table.ids
   if name != "" && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
-  let mut out = Table { ids, ..table }
-  for a in types.parts(t) { out = reserve(out, a) }
-  out
+  Table { ids, ..table }
 }
 
 pub fn host_operations() -> Array[(String, String)] {

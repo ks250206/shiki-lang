@@ -293,6 +293,18 @@ fn run() -> Int {
         ("fn run() effects { Console } { println(\"hi\") }", ""),
         ("fn run() -> Int { [1, 2].push(3)[1] }", ""),
         ("fn run() -> Int { (\"a\" + \"b\").byte_len() }", ""),
+        (
+            "fn id[T](x: T) -> T { x }\nfn run() -> Int { id[Int](42) }",
+            "",
+        ),
+        (
+            "struct P { n: Int }\nimpl P { fn of(n: Int) -> P { P { n: n } } }\nfn run() -> Int { P.of(3).n }",
+            "",
+        ),
+        (
+            "struct P { n: Int }\nfn read(p: Option[P]) -> Option[Int] { Some(p?.n) }\nfn run() -> Int { match read(Some(P { n: 4 })) { Some(n) => n, None => 0 } }",
+            "",
+        ),
         (FLOAT, ""),
         (SQRT, ""),
         (ALPHA, ""),
@@ -448,4 +460,23 @@ fn run() -> Int requires valid(0) { 1 }
         cases.len(),
         extensions.len() - additional
     );
+}
+
+#[test]
+fn checked_forms_outside_rust_core() {
+    for (source, feature) in [
+        (
+            "struct Box[T] { v: T }\nimpl[T] Box[T] { fn of(v: T) -> Box[T] { Box { v: v } } }\nfn run() -> Int { Box[Int].of(3).v }",
+            "generic inherent impl",
+        ),
+        (
+            "struct P { n: Int }\nfn run() -> Int { let p = Some(P { n: 4 }); p?.n ?? 0 }",
+            "rewrite",
+        ),
+    ] {
+        let ast = shiki_syntax::parse(source).unwrap();
+        let checked = shiki_interpreter::check(&ast).unwrap();
+        let unsupported = ir::lower_checked_to_core(&checked).err().unwrap();
+        assert_eq!(unsupported.feature, feature);
+    }
 }

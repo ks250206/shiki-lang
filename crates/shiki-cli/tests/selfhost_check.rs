@@ -1022,23 +1022,15 @@ const KNOWN_GAPS: &[&str] = &[
     "examples/bitfields.shiki",
     "examples/layouts/chain.shiki",
     "examples/layouts/compact.shiki",
-    // Host and collection APIs outside the method table.
-    "examples/dijkstra.shiki",
+    // Codecs and SoA.
     "examples/exchange.shiki",
-    "examples/gc.shiki",
-    "tests/conformance/array-constants.shiki",
     "tests/conformance/codecs.shiki",
-    "tests/conformance/collection-numeric-additions.shiki",
     "tests/conformance/generic-codecs-only.shiki",
     "tests/conformance/generic-codecs.shiki",
-    "tests/conformance/local-views.shiki",
-    "tests/conformance/lock-scheduling.shiki",
-    "tests/conformance/map-set-from.shiki",
     "tests/conformance/soa-direct.shiki",
     "tests/conformance/std-toml-codecs.shiki",
     "tests/conformance/std-yaml-codecs.shiki",
     "tests/conformance/std-yaml-text.shiki",
-    "tests/conformance/trait-collect-compound.shiki",
     // Tensor syntax and numeric operations.
     "examples/autodiff/train.shiki",
     "examples/curvature.shiki",
@@ -1047,13 +1039,6 @@ const KNOWN_GAPS: &[&str] = &[
     "examples/precision.shiki",
     "tests/conformance/tensor-map.shiki",
     "tests/conformance/tensor-scalar-ops.shiki",
-    // Optional chaining, derived and type-qualified associated functions
-    // (`Box[U8].of`, `Pair[U8].default()`) and built-in method forms.
-    "tests/conformance/explicit-type-argument-lists.shiki",
-    "tests/conformance/explicit-type-arguments.shiki",
-    "tests/conformance/iterator-collections.shiki",
-    "tests/conformance/phase0-ergonomics.shiki",
-    "tests/conformance/review-regressions.shiki",
     // Tensors, autodiff and numeric towers.
     "examples/calibration/fit.shiki",
     "examples/interop/tensor.shiki",
@@ -1063,9 +1048,9 @@ const KNOWN_GAPS: &[&str] = &[
     "tests/conformance/struct-grad.shiki",
     "tests/conformance/tensor-factorizations.shiki",
     "tests/conformance/tensor-scalar-grad.shiki",
-    // Remaining combinations of traits, containers and tensor operations.
+    // Tensor and quantity operations in mixed programs.
     "examples/type_system.shiki",
-    "tests/conformance/dyn-trait.shiki",
+    "tests/conformance/collection-numeric-additions.shiki",
     "tests/conformance/language-fixes.shiki",
     // Units of measure.
     "examples/complex.shiki",
@@ -1260,5 +1245,18 @@ fn testing_signatures() {
         "@bench generator fn bad() -> Iterator[Int] { yield 1 }",
         "effect Custom()
 @bench fn bad() effects { Custom } {}",
+    ]);
+}
+
+#[test]
+fn associated_calls_and_collections() {
+    assert_same(&[
+        "fn f() -> Map[Int, String] { Map[Int, String].new() }",
+        "fn f() -> Set[Int] { [1].iter().collect() }",
+        r#"fn f() -> Map[Int, String] { [(1, "a")].iter().collect() }"#,
+        "fn f() -> Array[Int] { [1].iter().collect[Array[Int]]() }",
+        r#"fn f() -> Int { Some("abc")?.len() ?? 0 }"#,
+        "fn f() -> Option[Int] { Some(1) ?? Some(2) }",
+        "fn f() -> Result[Array[Int], String] { [Ok(1)].iter().collect() }",
     ]);
 }
