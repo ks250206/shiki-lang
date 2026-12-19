@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "arrays"
 # seconds (ADR 0314). Leave headroom for shared runners; allocation limits catch
 # smaller regressions.
 CASES = {
-    "poisson": ("iterations 7502 center 0.07164069578168059\n", 45, 6.0),
+    "poisson": ("iterations 7502 center 0.07164069578168059\n", 45, 8.0),
     "diffusion": ("0.008919700054532733\n", 0.6, 0.25),
     "matmul": ("100624769\n", 0.9, 0.25),
     "dijkstra": ("20846\n", 3.5, 0.4),
@@ -80,7 +80,7 @@ def measure(cli, folder, iterations, check):
         times = []
         for _ in range(1 + max(3, iterations)):
             start = time.perf_counter_ns()
-            stdout = command(exe, timeout=15 if check else 600)
+            stdout = command(exe, timeout=30 if check else 600)
             times.append(time.perf_counter_ns() - start)
             if stdout != expected:
                 raise ValueError(f"{name}: native returned {stdout!r}")

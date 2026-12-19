@@ -407,11 +407,20 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 19: {
     FILE *file = s->imm == 2 ? stderr : stdout;
     Sink sink = {.ctx = ctx, .stream = file};
+    errno = 0;
     if (!show(&sink, a))
       goto oom;
     if (s->imm)
       put_byte('\n', &sink);
-    fflush(file);
+#ifndef SHIKI_JIT
+    if (fflush(file) || ferror(file))
+      sink.failed = 1;
+#endif
+    if (sink.failed) {
+      int e = errno;
+      clearerr(file);
+      return report(ctx, s, 8, e ? strerror(e) : "console write failed");
+    }
     return 0;
   }
   case 31: {

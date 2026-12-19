@@ -51,16 +51,18 @@ pub const PRELUDE: &str = include_str!("../../shiki-interpreter/src/ir/prelude.s
 
 // The embedded compiler runs once, on the CLI's large-stack worker.
 thread_local! {
-    static STAGE2_ARGS: std::cell::OnceCell<Vec<String>> = const { std::cell::OnceCell::new() };
+    static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn set_stage2_args(args: Vec<String>) {
-    STAGE2_ARGS.with(|slot| slot.set(args).unwrap());
+    HOST_REQUIRED.set(false);
+    STAGE2_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
 }
 
-pub fn host_required() -> bool {
-    HOST_REQUIRED.get()
+pub fn finish_stage2() -> bool {
+    STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
+    HOST_REQUIRED.replace(false)
 }
 
 pub fn provider_source(key: &str) -> Option<&'static str> {
@@ -88,10 +90,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
     };
     Ok(match name {
         "Cli.args" => STAGE2_ARGS
-            .with(|slot| slot.get().cloned())
+            .with(|slot| slot.borrow().clone())
             .unwrap_or_else(|| std::env::args().skip(1).collect()),
         "Fs.read_text"
-            if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.get().is_some()) =>
+            if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.borrow().is_some()) =>
         {
             HOST_REQUIRED.set(true);
             vec!["ok".into()]
@@ -444,7 +446,7 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
 fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
-    let embedded = STAGE2_ARGS.with(|slot| slot.get().is_some());
+    let embedded = STAGE2_ARGS.with(|slot| slot.borrow().is_some());
     let mut options = crate::package::Options {
         locked,
         ..Default::default()
@@ -720,6 +722,8 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                 command.env_remove("SHIKI_STAGE2_HANDOFF");
                 command.args([
                     "run",
+                    "-C",
+                    "cache=n",
                     "-W",
                     "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
                 ]);

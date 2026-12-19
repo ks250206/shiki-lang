@@ -1,6 +1,7 @@
 #include <assert.h>
 // Shared C99 value primitives. CLIF owns control flow and selects the
 // live registers on each edge. No process-global JIT state.
+#include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>

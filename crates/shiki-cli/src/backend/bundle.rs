@@ -91,7 +91,7 @@ pub(crate) fn run_wasi(data: &[u8], json: bool) -> Fallible<u8> {
     let guest = dir.path().join("program.wasm");
     fs::write(&guest, wasi(data)?).map_err(io)?;
     let mut command = Command::new("wasmtime");
-    command.arg("run");
+    command.args(["run", "-C", "cache=n"]);
     if json {
         command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
     }

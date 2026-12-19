@@ -379,7 +379,7 @@ jobs:
         run: |
           curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
           echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
-      - run: python scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu
       - name: Test the ZIP in an empty network namespace
         run: |
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \

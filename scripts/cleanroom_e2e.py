@@ -244,7 +244,7 @@ def exercise(work, cli, version):
                 expect(expected, out)
             elif target == "wasm":
                 expect(expected, node, "-e", WASI, out)
-                expect(expected, wasmtime, "run", "-W",
+                expect(expected, wasmtime, "run", "-C", "cache=n", "-W",
                        "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608", out)
             elif target == "js":
                 expect(expected, node, out)

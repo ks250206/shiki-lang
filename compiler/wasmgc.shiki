@@ -1094,7 +1094,11 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         None => return Err(unsupported(span, "effect")),
       }
       let (b2, show) = printer(b, local_ty(b, args[0]), span)?
-      b = put(get(b2, args[0]), [i32c(0), call(show), i32c(kind), i32c(5), i64c(0), call(runtime_index(b.x, PRINT)), i32c(0)])
+      b = put(get(b2, args[0]), [i32c(0), call(show), i32c(kind), i32c(5), i64c(0), call(runtime_index(b.x, PRINT))])
+      if b.x.wasi {
+        b = put(trap(put(b, [word(108), IF, assign_word(108, 0)]), span, "SHK-R006", "console write failed"), [END])
+      }
+      b = put(b, [i32c(0)])
     },
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
     ir.Op.Intrinsic(name, xs) => {
@@ -2678,7 +2682,8 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   // Divide the unsigned magnitude, including abs(i64.min).
   code = code.concat(body_bytes([], flat([a0, i64c(0), I64_LT_S, IF, literal_bytes(offset, "-"), i64c(0), a0, I64_SUB, lset(0), END, a0, i64c(10), I64_GE_U, IF, a0, i64c(10), [0x80], call(9 + offset), END, a0, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, call(8 + offset), END])))
   let fail = flat([IF, i32c(1), call(1), UNREACHABLE, END])
-  let flush = flat([i32c(0), word(36), STORE32, BLOCK, LOOP, word(0), word(16), I32_GE_U, br_if(1), i32c(4), word(16), word(0), I32_SUB, STORE32, a0, i32c(0), i32c(1), i32c(8), call(0), fail, word(8), I32_EQZ, fail, i32c(0), word(0), word(8), I32_ADD, STORE32, br(0), END, END, assign_word(16, 128), END])
+  let write_fail = flat([IF, word(124), IF, i32c(1), call(1), UNREACHABLE, END, assign_word(108, 1), assign_word(16, 128), RETURN, END])
+  let flush = flat([i32c(0), word(36), STORE32, BLOCK, LOOP, word(0), word(16), I32_GE_U, br_if(1), i32c(4), word(16), word(0), I32_SUB, STORE32, a0, i32c(0), i32c(1), i32c(8), call(0), write_fail, word(8), I32_EQZ, write_fail, i32c(0), word(0), word(8), I32_ADD, STORE32, br(0), END, END, assign_word(16, 128), END])
   code = code.concat(body_bytes([], flush))
   let mut flags: Array[Int] = []
   let mut tokens = [("SHIKI_DIAGNOSTIC_FORMAT=json", 28, 1), ("SHIKI_WASI_RANDOM=1", 88, 1), ("SHIKI_WASI_CLOCK=1", 92, 1)]
@@ -3110,7 +3115,7 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
     b = put(next, [assign_word(0, 128), assign_word(4, 32768), LOOP, word(0), word(4), I32_ADD, grow, i32c(0), i32c(0), i32c(1), i32c(8), syscall(b.x, "fd_read"), fail, i32c(0), word(0), word(8), I32_ADD, STORE32, word(8), br_if(0), END, i32c(128), word(0), i32c(128), I32_SUB, call(string)])
   } else if name == "Cli.stderr" {
     let (next, show) = printer(b, ir.Ty.String, span)?
-    b = put(get(next, args[0]), [i32c(0), call(show), i32c(2), call(runtime_index(b.x, 6)), i32c(0)])
+    b = put(get(next, args[0]), [i32c(0), call(show), i32c(2), call(runtime_index(b.x, 6)), word(108), fail, i32c(0)])
   } else if name == "Clock.monotonic_nanos" || name == "Clock.now_millis" {
     let (with_error, denied) = wasi_error(start, ty, "permission denied: " + name)
     let (x, sig) = add_type(with_error.x, func_type([], [value_of(b.t, ty)]))

@@ -54,7 +54,8 @@ fn embedded(args: Vec<String>) -> Option<u8> {
     // SAFETY: the linked compiler and its runtime come from the same capture.
     // The CLI invokes this non-reentrant startup exactly once per process.
     let status = unsafe { shiki_stage2_entry() };
-    if status == 0 && host_required() {
+    let handoff = finish_stage2();
+    if status == 0 && handoff {
         None
     } else {
         Some(status as u8)

@@ -60,9 +60,10 @@ static const char *diagnostic_code(U trap_code) {
     case 3: return "SHK-R007"; // Bounds
     case 4: case 5: return "SHK-R005"; // ValueDepth, CallDepth
     case 6: return "SHK-R009"; // Cancelled
+    case 8: return "SHK-R006"; // Host
     case 9: return "SHK-R003"; // Explicit
     case 10: return "SHK-R004"; // Contract
-    default: return "SHK-B002"; // Allocation (7), Host (8), unknown
+    default: return "SHK-B002"; // Allocation (7), unknown
     }
 }
 

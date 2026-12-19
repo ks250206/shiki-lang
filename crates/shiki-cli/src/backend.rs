@@ -529,6 +529,8 @@ pub fn wasi_benchmark(
     let output = Command::new("wasmtime")
         .args([
             "run",
+            "-C",
+            "cache=n",
             "-W",
             "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
         ])
