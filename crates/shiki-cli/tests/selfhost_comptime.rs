@@ -564,6 +564,80 @@ fn checked_values_and_errors() {
     let mut cases = vec![std::fs::read_to_string(root().join("examples/comptime.shiki")).unwrap()];
     for (defs, ty, expr) in [
         (
+            "struct P { a: Int, b: Bool }",
+            "Bool",
+            "P { a: 1, b: true } == P { b: true, a: 1 }",
+        ),
+        (
+            "enum E { A(Int), B }",
+            "Bool",
+            "A(1) == A(1) && B == B && A(1) != A(2)",
+        ),
+        ("", "Bool", "Some(1) == Some(1)"),
+        (
+            "fn f(n: Int) -> Int { let x = if n == 0 { return 42 } else { 10 }; x + 1 }",
+            "Int",
+            "f(0)",
+        ),
+        (
+            "fn f(n: Int) -> Int { 1 + if n == 0 { return 42 } else { 10 } }",
+            "Int",
+            "f(0)",
+        ),
+        (
+            "fn f() -> Int { let mut s = 0; loop { let x = if s == 2 { break } else { 1 }; s += x }; s }",
+            "Int",
+            "f()",
+        ),
+        (
+            "fn f() -> Int { let mut s = 0; for i in 0..<3 { let x = if i == 1 { continue } else { 1 }; s += x }; s }",
+            "Int",
+            "f()",
+        ),
+        ("", "Int", "let _ = 2; _"),
+        ("fn g() -> Int { 1 }", "fn() -> Int", "g"),
+        ("fn f() -> String { Fs.read_text(\"a\") }", "String", "f()"),
+        ("", "Int", "let mut xs = [1]; xs[2] = 2; xs[0]"),
+        ("", "Option[Int]", "None(1)"),
+        ("", "Result[Int, Int]", "Ok()"),
+        ("", "Result[Int, Int]", "Err(1, 2)"),
+        ("fn g() -> Int { 1 }", "Int", "g"),
+        (
+            "struct P { a: Int, b: Bool }",
+            "P",
+            "let p = P { a: 1, b: true }; P { a: 7, ..p }",
+        ),
+        ("struct P { a: Int, b: Int = 3 }", "P", "P { a: 7, .. }"),
+        (
+            "enum E { A(Int), B } fn get(e: E) -> Int { match e { E.A(x) => x, E.B => 0 } }",
+            "Int",
+            "get(A(5)) + get(B)",
+        ),
+        (
+            "fn g(a: Int) -> Int { a }",
+            "Int",
+            "let a = 1; comptime { g(a) }",
+        ),
+        ("fn f() -> Int { let y = 1; y = 2; y }", "Int", "f()"),
+        ("fn f() -> Int { y = 2; 1 }", "Int", "f()"),
+        ("fn f() -> Int { await g() }", "Int", "f()"),
+        (
+            "fn f() -> Int { let mut y = Int.MAX; y += 1; y }",
+            "Int",
+            "f()",
+        ),
+        ("", "Int", "let mut xs = [1]; xs[0] = 2; xs[0]"),
+        ("", "Int", "let t = (1, true); t.0"),
+        (
+            "fn f() -> Int { let mut s = 0; for i in 0..=3 { s += i }; s }",
+            "Int",
+            "f()",
+        ),
+        ("", "Int", "panic(\"boom\")"),
+        ("enum E { A(Int), B }", "E", "A()"),
+        ("", "Option[Int]", "Some(1, 2)"),
+        ("fn f() { if true { } }", "Unit", "f()"),
+        (
             "fn fact(n: Int) -> Int { if n == 0 { 1 } else { n * fact(n - 1) } }",
             "Int",
             "fact(5)",
@@ -685,6 +759,20 @@ fn checked_values_and_errors() {
     ] {
         cases.push(format!(
             "{defs}\nfn probe(x: Int) -> {ty} {{ comptime {{ {expr} }} }}"
+        ));
+    }
+    for body in [
+        "let (a, b) = if n == 0 { return 42 } else { (1, 2) }; a + b",
+        "let mut a = 0; a = if n == 0 { return 42 } else { 1 }; a + 1",
+        "assert if n == 0 { return 42 } else { true }; 1",
+        "assert 1 == if n == 0 { return 42 } else { 1 }; 1",
+        "if (if n == 0 { return 42 } else { true }) { 1 } else { 2 }",
+        "match (if n == 0 { return 42 } else { true }) { true => 1, false => 2 }",
+        "match n { _ if (if n == 0 { return 42 } else { true }) => 1, _ => 2 }",
+        "while (if n == 0 { return 42 } else { false }) { }; 1",
+    ] {
+        cases.push(format!(
+            "fn f(n: Int) -> Int {{ {body} }}\nfn probe() -> Int {{ comptime {{ f(0) }} }}"
         ));
     }
     cases.push("fn probe() -> Int { let local = 1; comptime { local + 1 } }".into());
