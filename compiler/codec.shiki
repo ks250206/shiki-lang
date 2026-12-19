@@ -64,17 +64,19 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
             return Some(format("@serde(default) on field '{}': {} does not implement Default", f.name, types.show(concrete)))
           }
           if skip { continue }
-          if let Some(wire) = custom(g, r, i).unwrap() {
-            children = children.push(wire)
-            continue
+          let child = match custom(g, r, i).unwrap() {
+            Some(wire) => wire,
+            None => match concrete { Ty.TyOption(inner) => inner, _ => concrete },
+          }
+          if let Some(message) = check(g, child, allowed, decode, path, has_default) {
+            return Some(message)
           }
           if derive.serde_flag(attrs, "flatten") {
             flattened = true
-            if !plain(g, concrete) {
+            if !record_or_map(g, concrete, decode) {
               return Some(format("@serde(flatten) on '{}' requires a plain struct or Map[String, V], found {}", f.name, types.show(concrete)))
             }
           }
-          children = children.push(match concrete { Ty.TyOption(inner) => inner, _ => concrete })
         }
         if flattened {
           let site = resolve.at(g.modules[r.home].file, record.name.span)
@@ -91,13 +93,24 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
         let info = g.enums.get(q).unwrap()
         let tag = option(info.source.attributes, "tag")
         let internal = tag != "" && !derive.serde_flag(info.source.attributes, "content")
+        let mut payloads: Array[Array[Ty]] = []
         for variant in info.source.variants {
           let name = variant.name.text
           let v = g.variants.get(q + "." + name).unwrap()
           let fields = v.fields.iter().map(fn(f: Ty) { types.substitute(f, info.generics, args) }).collect()
-          children = children.concat(fields)
-          if !internal || fields.is_empty() { continue }
-          if fields.len() != 1 || !plain(g, fields[0]) {
+          for field in fields {
+            if let Some(message) = check(g, field, allowed, decode, path, has_default) {
+              return Some(message)
+            }
+          }
+          if internal { payloads = payloads.push(fields) }
+        }
+        for i in 0..<payloads.len() {
+          let fields = payloads[i]
+          if fields.is_empty() { continue }
+          let variant = info.source.variants[i]
+          let name = variant.name.text
+          if fields.len() != 1 || !record_or_map(g, fields[0], decode) {
             return Some("internally tagged variant '" + name + "' must be a unit variant or wrap a single plain struct or Map[String, V]")
           }
           if let Ty.TyNamed(inner, xs) = fields[0] {
@@ -201,8 +214,10 @@ fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], P
   for role in ["serialize", "deserialize"] {
     let n = if role == "serialize" { enc.unwrap() } else { dec.unwrap() }
     let name = unquote(n.text)
-    let label = "@serde " + role + " function '" + name + "'"
-    let sig = match g.functions.get(resolve.value_name(g, r.home, name)) {
+    let resolved = resolve.value_name(g, r.home, name)
+    let display = if g.functions.contains_key(resolved) { resolved } else { name }
+    let label = "@serde " + role + " function '" + display.replace("::", ".") + "'"
+    let sig = match g.functions.get(resolved) {
       Some(s) => s,
       None => return Err(bad(file, n.span, label + " not found for field '" + f.name + "'")),
     }
@@ -334,10 +349,15 @@ fn header(file: Int, attrs: Array[Attribute], variants: Bool) -> Result[Unit, Pr
 }
 
 fn plain(g: resolve.Globals, t: Ty) -> Bool {
+  // Only declarations can defer the shape check to instantiation.
+  match t { Ty.TyParam(_) => true, _ => record_or_map(g, t, true) }
+}
+
+fn record_or_map(g: resolve.Globals, t: Ty, decode: Bool) -> Bool {
   match t {
-    Ty.TyParam(_) | Ty.TyMap(Ty.TyString, _) => true,
+    Ty.TyMap(Ty.TyString, _) => true,
     Ty.TyNamed(q, _) => match g.records.get(q) {
-      Some(r) => !r.source.affine && r.source.invariants.is_empty() && !r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "@inner" }),
+      Some(r) => !r.source.affine && (!decode || r.source.invariants.is_empty()) && !r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "@inner" }),
       None => false,
     },
     _ => false,

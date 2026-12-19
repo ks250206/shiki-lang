@@ -1504,3 +1504,46 @@ fn followup_526_modules() {
     );
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn instantiated_codec_shapes() {
+    assert_same(&[
+        "struct S[T] { @serde(flatten) a: T } fn f[U: Codec](s: S[U]) -> Result[String, String] { Json.encode(s) }",
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f[U: Codec](e: E[U]) -> Result[String, String] { Json.encode(e) }"#,
+        "struct Guarded { x: Int, invariant x > 0 } struct S[T] { @serde(flatten) a: T } fn f(s: S[Guarded]) -> Result[String, String] { Json.encode(s) }",
+        "struct Guarded { x: Int, invariant x > 0 } struct S[T] { @serde(flatten) a: T } fn f(s: String) -> Result[S[Guarded], String] { Json.decode(s) }",
+        r#"struct Guarded { x: Int, invariant x > 0 } @serde(tag = "k") enum E[T] { A(T) } fn f(e: E[Guarded]) -> Result[String, String] { Json.encode(e) }"#,
+        r#"struct Guarded { x: Int, invariant x > 0 } @serde(tag = "k") enum E[T] { A(T) } fn f(s: String) -> Result[E[Guarded], String] { Json.decode(s) }"#,
+        "struct A[T] { @serde(flatten) a: T } fn f(s: A[Map[Int, String]]) -> Result[String, String] { Json.encode(s) }",
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f(e: E[Map[Int, String]]) -> Result[String, String] { Json.encode(e) }"#,
+        r#"@serde(tag = "k") enum E[T, U] { A(T), B(U) } fn f(e: E[Int, Map[Int, String]]) -> Result[String, String] { Json.encode(e) }"#,
+    ]);
+}
+
+#[test]
+fn qualified_codec_diagnostics() {
+    let mut names = Vec::new();
+    let mut packages = Vec::new();
+    for path in ["m", "a.m"] {
+        for functions in [
+            "pub fn encode(x: String) -> String { x } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode() -> Int { 0 } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode[T](x: T) -> T { x } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode(x: Int) -> Int effects { Console } { println(x); x } pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode(x: Int) -> Int { x } pub fn decode(x: String) -> String { x }",
+            "pub fn decode(x: Int) -> Int { x }",
+            "pub fn encode(x: Int) -> Int { x }",
+        ] {
+            names.push(format!("{path}: {functions}"));
+            packages.push(vec![
+                (
+                    "@".into(),
+                    format!("import {path}\nstruct S {{ @serde(with = \"m\") x: Int }}"),
+                ),
+                (path.into(), format!("module {path}\n{functions}")),
+            ]);
+        }
+    }
+    let failures = compare(&names, &packages);
+    assert!(failures.is_empty(), "{failures:?}");
+}
