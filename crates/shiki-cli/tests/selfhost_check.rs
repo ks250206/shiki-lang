@@ -1448,3 +1448,59 @@ fn f(x: String) -> Result[S, String] { Json.decode(x) }"#,
         "fn f(x: Set[Int]) { let bad = Json.encode(x); let unresolved = [] }",
     ]);
 }
+
+#[test]
+fn followup_526() {
+    assert_same(&[
+        r#"struct Inner { x: Int } struct S { @serde(flatten) a: Inner, @serde(rename = "a") b: Int }"#,
+        "fn g[T: Codec](x: T) {} fn f[U](u: Array[U]) { g(u) }",
+        "fn g[T: Codec](x: T) {} fn f[U: Default](u: U) { g(u) }",
+        "struct P { x: Int } struct S[T] { @serde(flatten) a: T, x: Int } fn f(s: S[P]) -> Result[String, String] { Json.encode(s) }",
+        "struct S[T] { @serde(flatten) a: T, @serde(flatten) b: Map[String, Int] } fn f(s: S[Map[String, Int]]) -> Result[String, String] { Json.encode(s) }",
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f(s: E[Int]) -> Result[String, String] { Json.encode(s) }"#,
+        r#"struct P { k: Int } @serde(tag = "k") enum E[T] { A(T) } fn f(s: String) -> Result[E[P], String] { Json.decode(s) }"#,
+        r#"@serde(tag = "k") enum E[T] { A(T) } fn f(s: E[Map[String, Int]]) -> Result[String, String] { Json.encode(s) }"#,
+        "@derive(Default) @packet struct P { x: U8 }",
+        "@bitfield(U8, msb0) @derive(Default) struct P { @bits(8) x: U8 }",
+        "affine struct Tok { id: Int } fn f(s: Soa[Tok]) {}",
+        "affine struct Tok { id: Int } fn f() { let s: Soa[Tok] = Soa.new() }",
+    ]);
+}
+
+#[test]
+fn followup_526_modules() {
+    let with = "import m\nstruct S { @serde(with = \"m\") x: Int }";
+    let packages = [
+        vec![
+            ("@".into(), with.into()),
+            (
+                "m".into(),
+                "module m\npub fn encode(x: Int) -> Int { x } pub fn decode(x: Int) -> Int { x }"
+                    .into(),
+            ),
+        ],
+        vec![
+            ("@".into(), with.into()),
+            (
+                "m".into(),
+                "module m\nfn encode(x: Int) -> Int { x } pub fn decode(x: Int) -> Int { x }"
+                    .into(),
+            ),
+        ],
+        vec![
+            (
+                "@".into(),
+                "import m\nfn f(mut t: m.Tok) { t.id = 1 }".into(),
+            ),
+            (
+                "m".into(),
+                "module m\npub affine struct Tok { pub id: Int }".into(),
+            ),
+        ],
+    ];
+    let failures = compare(
+        &["with".into(), "private".into(), "write".into()],
+        &packages,
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+}

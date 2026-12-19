@@ -54,6 +54,7 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
           return Some("convert a plain record and use try_from to check its invariant")
         }
         let record = r.source
+        let mut flattened = false
         for i in 0..<r.fields.len() {
           let f = r.fields[i]
           let concrete = types.substitute(f.ty, r.generics, args)
@@ -68,17 +69,48 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
             continue
           }
           if derive.serde_flag(attrs, "flatten") {
+            flattened = true
             if !plain(g, concrete) {
               return Some(format("@serde(flatten) on '{}' requires a plain struct or Map[String, V], found {}", f.name, types.show(concrete)))
             }
           }
           children = children.push(match concrete { Ty.TyOption(inner) => inner, _ => concrete })
         }
+        if flattened {
+          let site = resolve.at(g.modules[r.home].file, record.name.span)
+          for kind in ["serde", "json", "csv"] {
+            match walk(g, q, Some(args), site, kind, [], Keys { names: Set.new(), maps: 0 }) {
+              Err(p) => return Some(p.message),
+              Ok(keys) => if keys.maps > 1 {
+                return Some("at most one @serde(flatten) Map field is allowed per struct")
+              },
+            }
+          }
+        }
       } else {
         let info = g.enums.get(q).unwrap()
-        for (_, v) in g.variants.iter() {
-          if v.owner != q { continue }
-          for f in v.fields { children = children.push(types.substitute(f, info.generics, args)) }
+        let tag = option(info.source.attributes, "tag")
+        let internal = tag != "" && !derive.serde_flag(info.source.attributes, "content")
+        for variant in info.source.variants {
+          let name = variant.name.text
+          let v = g.variants.get(q + "." + name).unwrap()
+          let fields = v.fields.iter().map(fn(f: Ty) { types.substitute(f, info.generics, args) }).collect()
+          children = children.concat(fields)
+          if !internal || fields.is_empty() { continue }
+          if fields.len() != 1 || !plain(g, fields[0]) {
+            return Some("internally tagged variant '" + name + "' must be a unit variant or wrap a single plain struct or Map[String, V]")
+          }
+          if let Ty.TyNamed(inner, xs) = fields[0] {
+            let site = resolve.at(g.modules[info.home].file, variant.name.span)
+            for kind in ["serde", "json"] {
+              match walk(g, inner, Some(xs), site, kind, [], Keys { names: Set.new(), maps: 0 }) {
+                Err(p) => return Some(p.message),
+                Ok(keys) => if keys.names.contains(tag) {
+                  return Some(format("internally tagged enum tag \"{}\" collides with field in variant '{}'", tag, name))
+                },
+              }
+            }
+          }
         }
       }
     },
@@ -144,8 +176,16 @@ fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], P
     if enc != None || dec != None {
       return Err(bad(file, n.span, "@serde(with = ...) cannot be combined with serialize or deserialize"))
     }
-    enc = Some(Name { text: unquote(n.text) + "_encode", ..n })
-    dec = Some(Name { text: unquote(n.text) + "_decode", ..n })
+    let raw = unquote(n.text)
+    let mut base = raw + "_"
+    if let Some(dep) = resolve.alias_module(g, r.home, raw) {
+      for role in ["encode", "decode"] {
+        resolve.check_member(g.modules[dep], file, n, role, "value")?
+      }
+      base = raw + "::"
+    }
+    enc = Some(Name { text: base + "encode", ..n })
+    dec = Some(Name { text: base + "decode", ..n })
   }
   if enc == None && dec == None {
     return Ok(None)
@@ -305,8 +345,14 @@ fn plain(g: resolve.Globals, t: Ty) -> Bool {
 }
 
 struct Keys { names: Set[String], maps: Int }
-fn walk(g: resolve.Globals, q: String, site: resolve.Loc, kind: String, path: Array[String], keys: Keys) -> Result[Keys, Problem] {
-  if path.contains(q) {
+// Declarations follow only known fields. Schema checks follow each
+// specialization, including generic children of non-generic records.
+fn walk(g: resolve.Globals, q: String, args: Option[Array[Ty]], site: resolve.Loc, kind: String, path: Array[String], keys: Keys) -> Result[Keys, Problem] {
+  let node = types.show(Ty.TyNamed(q, args.unwrap_or([])))
+  if path.len() >= 24 {
+    return Err(resolve.problem("SHK-T011", site, "recursive or excessively large data schema"))
+  }
+  if path.contains(node) {
     return Err(resolve.problem("SHK-T011", site, "cyclic @serde(flatten) involving '" + q.replace("::", ".") + "'"))
   }
   let r = g.records.get(q).unwrap()
@@ -316,8 +362,9 @@ fn walk(g: resolve.Globals, q: String, site: resolve.Loc, kind: String, path: Ar
     let attrs = r.source.fields[i].attributes
     if derive.serde_flag(attrs, "skip") { continue }
     if derive.serde_flag(attrs, "flatten") {
-      match f.ty {
-        Ty.TyNamed(inner, _) => { out = walk(g, inner, site, kind, path.push(q), out)? },
+      let field = match args { None => f.ty, Some(xs) => types.substitute(f.ty, r.generics, xs) }
+      match field {
+        Ty.TyNamed(inner, xs) if g.records.contains_key(inner) => { out = walk(g, inner, if args == None { None } else { Some(xs) }, site, kind, path.push(node), out)? },
         Ty.TyMap(_, _) => { out.maps += 1 },
         _ => (),
       }
@@ -438,6 +485,7 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
       if !plain(g, t) {
         return Err(bad(file, s, format("@serde(flatten) on '{}' requires a plain struct or Map[String, V], found {}", f.name, types.show(t))))
       }
+      continue
     }
     if let Some(s) = derive.serde_site(attrs, "skip_if_none") {
       match t {
@@ -494,7 +542,7 @@ pub fn declarations(g: resolve.Globals, has_default: fn(Ty) -> Bool) -> Result[U
     for s in md.program.structs {
       if !s.fields.iter().any(fn(f: ast.Field) { derive.serde_flag(f.attributes, "flatten") }) { continue }
       for kind in ["serde", "json", "csv"] {
-        let keys = walk(g, md.prefix + s.name.text, resolve.at(md.file, s.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
+        let keys = walk(g, md.prefix + s.name.text, None, resolve.at(md.file, s.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
         if keys.maps > 1 {
           return Err(bad(md.file, s.name.span, "struct '" + md.prefix + s.name.text + "' has multiple @serde(flatten) Map fields; at most one is allowed"))
         }
@@ -523,7 +571,7 @@ pub fn declarations(g: resolve.Globals, has_default: fn(Ty) -> Bool) -> Result[U
         }
         if let Ty.TyNamed(q, _) = fields[0] {
           for kind in ["serde", "json"] {
-            let keys = walk(g, q, resolve.at(md.file, v.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
+            let keys = walk(g, q, None, resolve.at(md.file, v.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
             if keys.names.contains(tag) {
               return Err(bad(md.file, v.name.span, format("internally tagged enum tag \"{0}\" collides with field \"{0}\" in variant '{1}'", tag, name)))
             }

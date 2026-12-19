@@ -250,6 +250,11 @@ fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: Strin
     None => return Ok(()),
   }
   let dep = module_at(l, l.ids.get(path).unwrap())
+  check_member(dep, file, n, raw, kind)
+}
+
+pub fn check_member(dep: Module, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
+  let path = dep.path
   let table = if kind == "type" { dep.types } else { dep.values }
   match table.get(raw) {
     Some(Visibility.Public) => Ok(()),
@@ -1219,6 +1224,9 @@ pub fn soa_row(g: Globals, site: Loc, row: Ty) -> Result[Unit, Problem] {
     Ty.TyNamed(q, _) => {
       for md in g.modules {
         for r in md.program.structs { if md.prefix + r.name.text == q {
+          if r.affine {
+            return Err(problem("SHK-T013", site, "type argument must be copyable: " + types.show(row) + " is affine"))
+          }
           return Ok(())
         }
         }

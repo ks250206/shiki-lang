@@ -1347,12 +1347,12 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       // Only this callee's obligations carry its zero-width witness.
       for i in first_bound..<last_bound {
         let actual = res(st, st.codec_bounds[i].1)
-        if let Ty.TyParam(key) = actual {
-          if !codec_params(st).contains(key) {
+        for key in params_of(actual) {
+          if find_local(st, "@" + key) == None {
             return Err(fail(st, Span { start: e.span.end, end: e.span.end }, "SHK-T007", "a static trait call through " + key + " needs a bound on the function (Default, Parse, Codec or a trait that declares the associated function)"))
           }
+          st = witness(st, Ty.TyParam(key), e.span.end)
         }
-        for key in params_of(actual) { st = witness(st, Ty.TyParam(key), e.span.end) }
       }
       match t {
         Ty.TyFn(ps, _, _) => {
@@ -3647,6 +3647,9 @@ fn assign(st: St, e: Expr, op: String) -> Out {
         if let Ty.TyNamed(q, _) = target {
           if let Some(r) = st.g.records.get(q) {
             if r.home != st.m {
+              if r.source.affine {
+                return Err(fail(st, f.span, "SHK-N004", "only the defining module can construct an affine record"))
+              }
               let mut hidden: Array[String] = []
               for field in r.fields { if field.visibility == ast.Visibility.Private { hidden = hidden.push(field.name) } }
               if !hidden.is_empty() {

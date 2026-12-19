@@ -2759,8 +2759,16 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
     let mut issue = attribute_literal_error(p, h.attrs)
     let valid = ["test", "bench", "before_each", "after_each", "describe", "derive", "serde", "command", "no_alloc", "bitfield", "packet"]
     let mut serde_seen = false
+    let mut derive_seen = false
+    let mut layout_seen = false
     for attr in h.attrs {
       let at = index(p, attr.name.span.start)
+      if attr.name.text == "derive" { derive_seen = true }
+      if ["bitfield", "packet"].contains(attr.name.text) { layout_seen = true }
+      if derive_seen && layout_seen {
+        issue = Some(error(p.ts[at - 1], "@derive cannot be combined with @bitfield or @packet"))
+        break
+      }
       if attr.name.text == "serde" {
         if serde_seen { issue = Some(error(p.ts[at - 1], "duplicate @serde attribute"))
           break
