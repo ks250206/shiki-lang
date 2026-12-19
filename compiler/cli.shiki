@@ -209,7 +209,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       args = args.push(flag.substring(0, 8).unwrap()).push(flag.substring(9, flag.len()).unwrap())
     } else { args = args.push(flag) }
   }
-  if has_policy && action != "run" && action != "check" {
+  if has_policy && action != "run" && action != "check" && action != "build" && action != "bench" {
     return Err("error: unsupported --policy")
   }
   if has_policy && policy == "" {
@@ -261,6 +261,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err("unexpected argument " + arg)
       }
     }
+    if has_policy {
+      return Err("error: unsupported --policy")
+    }
     if path == "" { path = if await Fs.exists("shiki.toml")? { "." } else { "main.shiki" } }
     let meta = await Fs.metadata(path)?
     let manifest = path.replace("\\", "/").split("/").last().unwrap() == "shiki.toml"
@@ -295,10 +298,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(diagnostic(d, package.files, path, json))
       },
     }
-    let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
+    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary) {
+      Ok(value) => value,
+      Err(message) => {
+        if message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
+          return Ok(())
+        }
+        return Err(message)
+      },
+    }
     if !ok { await Cli.exit(1) }
     return Ok(())
   }
+  let mut sample: Array[String] = []
   let mut backend = if action == "build" && !args.contains("--emit") && !args.contains("--save-temps") && !args.contains("--compiler-host") { "wasm" } else { "native" }
   let mut json = false
   let mut timeout = 5000
@@ -321,6 +333,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if ["--cc", "--target-env", "--staging-prefix"].contains(arg) && action != "build" && action != "run" {
       return Err("error: unexpected argument " + arg)
+    }
+    if arg == "--wasi-bench" && action == "run" && i + 3 <= args.len() {
+      sample = [args[i], args[i + 1], args[i + 2]]
+      i += 3
+      continue
     }
     if arg == "--sourcemap" { continue }
     if ["--target", "--format", "--timeout-ms", "--filter", "-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit", "--profile", "--compiler-host"].contains(arg) {
@@ -374,11 +391,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !["native", "jit", "js", "wasm-gc", "wasm"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
     return Err("error: invalid target, timeout or output options")
   }
-  if !["native", "js"].contains(backend) && !argv.is_empty() {
+  if !["native", "js", "wasm"].contains(backend) && !argv.is_empty() {
     return Err("error: target does not accept arguments")
   }
   if has_policy {
-    if backend == "jit" || backend == "wasm-gc" {
+    if backend == "jit" || backend == "wasm-gc" || action == "build" && backend != "wasm" {
       return Err("error: unsupported --policy")
     }
   }
@@ -406,6 +423,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
   }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
+  if !sample.is_empty() && backend == "wasm" {
+    let warmup = sample[1].to_int().ok_or("invalid warmup")?
+    let iterations = sample[2].to_int().ok_or("invalid iterations")?
+    let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations) {
+      Ok(bs) => bs,
+      Err(d) if needs_prelude(d) => {
+        let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
+        testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
+      },
+      Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
+    }
+    return await service("\0artifact", [backend, "", wasmgc.hex(bytes), "", policy, json.to_string(), ""])
+  }
   if action == "prove" {
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)
   }
@@ -451,12 +481,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       data = code
       map = mapping
-    } else if backend == "wasm-gc" {
-      let bytes = match wasmgc.generate(pkg.sources) {
+    } else {
+      let generated = if backend == "wasm" { wasmgc.generate_wasi(pkg.sources, pkg.files) } else { wasmgc.generate(pkg.sources) }
+      let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          match wasmgc.generate(pkg.sources.push(prelude)) {
+          let retry = if backend == "wasm" { wasmgc.generate_wasi(pkg.sources.push(prelude), pkg.files.push(prelude)) } else { wasmgc.generate(pkg.sources.push(prelude)) }
+          match retry {
             Ok(value) => value,
             Err(e) => {
               if await handoff(e, pkg) {
@@ -474,22 +506,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         },
       }
       data = wasmgc.hex(bytes)
-    } else {
-      let mut inputs: Array[(String, String, String)] = []
-      for j in 0..<pkg.sources.len() {
-        let (key, text) = pkg.sources[j]
-        let (path, _) = pkg.files[j]
-        inputs = inputs.push((key, path, text))
-      }
-      data = match core_rust.emit(inputs) {
-        Ok(code) => code,
-        Err(message) => {
-          if (message.starts_with("SHK-B001: unsupported") || message.starts_with("SHK-B001: main result")) && (await Fs.read_text("\0host-backend")).is_ok() {
-            return Ok(())
-          }
-          return Err(message)
-        },
-      }
     }
     return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if json && backend == "wasm-gc" { core_json.source_list(pkg.files) } else { "" }].concat(argv))
   }

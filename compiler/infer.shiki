@@ -3203,8 +3203,8 @@ fn task(st: St, v: Int) -> Out {
         let out = if n.text == "Wit.call_unit" { Ty.TyUnit } else { data }
         return apply(st, n, types.function(ps, Ty.TyResult(out, Ty.TyString)), args, false)
       }
-      if n.text == "Cli.exit" {
-        require_label(st, "Console", n.span)?
+      if n.text == "Cli.exit" || n.text == "Process.exit" {
+        require_label(st, if n.text == "Cli.exit" { "Console" } else { "Process" }, n.span)?
         return apply(st, n, types.function([Ty.TyInt], Ty.TyUnit), args, true)
       }
       match host_signature(n.text) {

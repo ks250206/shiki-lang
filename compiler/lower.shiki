@@ -492,7 +492,14 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       if s.current < 0 {
         return Ok(s)
       }
-      let ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      let mut ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      if c.len() == 2 {
+        if let Syntax.Annotation(a) = cx.arena[c[0]].kind {
+          let expected = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+          if let types.Ty.TyDyn(_) = expected { ty = mono.close(cx.p, expected, at)? }
+        }
+      }
+      let (s, value) = coerce(cx, s, rhs, value, ty)?
       let span = hir.span(cx.file, n.span)
       let key = hir.key(span)
       let (s, value) = if cx.arena[rhs].kind == Syntax.Expr(ExprKind.Try) || s.locals.iter().any(fn(l: Binding) { l.value == value }) {
@@ -1747,7 +1754,7 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
     let (jobs, index) = mono.request(s.jobs, i, f, ts, result, at)?
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), args, mono.row(cx.p, f, at)?))
   }
-  for (i, op) in shapes.host_operations().iter().enumerate() {
+  for (i, op) in shapes.imports(cx.p.table).iter().enumerate() {
     if op.1 == n.text {
       return emit(cx, s, at, ty, Op.Perform(i + 3, args))
     }
@@ -2173,13 +2180,13 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
   }
   let mut functions: Array[ir.Function] = []
   let mut operations: Array[ir.Operation] = []
-  if !p.table.operations.is_empty() || p.functions.iter().any(fn(f: resolve.FnSig) { f.row.labels.contains("Console") }) {
+  if p.table.bootstrap || !p.table.operations.is_empty() || p.functions.iter().any(fn(f: resolve.FnSig) { f.row.labels.contains("Console") }) {
     for name in ["Console.print", "Console.println", "Console.eprintln"] {
       operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
     }
   }
   if p.table.bootstrap {
-    for (_, name) in shapes.host_operations() { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
+    for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
   }
   for home in p.order {
     let m = p.g.modules[home]

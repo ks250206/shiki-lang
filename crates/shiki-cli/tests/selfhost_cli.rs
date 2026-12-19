@@ -378,8 +378,8 @@ fn unified_cli() {
     fs::write(&main, "fn main() effects { Console } { println(42) }\n").unwrap();
     fs::write(dir.join("net.json"), r#"{"network":["127.0.0.1:80"]}"#).unwrap();
     fs::write(dir.join("env.json"), r#"{"environment":["HOME"]}"#).unwrap();
-    for (target, path) in [("native", "net.json"), ("wasm", "env.json")] {
-        same(
+    for (target, path) in [("native", "net.json"), ("wasm", "net.json")] {
+        let (a, b) = pair(
             &[
                 "run",
                 "main.shiki",
@@ -391,6 +391,12 @@ fn unified_cli() {
             ],
             1,
         );
+        for output in [a, b] {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr).unwrap()["code"],
+                "SHK-I005"
+            );
+        }
     }
     for args in [
         &["test", "main.shiki", "--format"][..],
@@ -416,6 +422,11 @@ fn unified_cli() {
             "net.json",
         ],
         &["test", "main.shiki", "--policy", "net.json"],
+    ] {
+        pair(args, 2);
+    }
+    success(run(
+        &stage,
         &[
             "build",
             "main.shiki",
@@ -424,12 +435,10 @@ fn unified_cli() {
             "--policy",
             "env.json",
             "-o",
-            "bad.wasm",
+            "env.wasm",
         ],
-    ] {
-        pair(args, 2);
-    }
-    assert!(!dir.join("bad.wasm").exists());
+    ));
+    assert!(dir.join("env.wasm").is_file());
     for action in ["check", "build", "test", "run", "bench", "prove"] {
         for help in ["-h", "--help"] {
             assert!(!pair(&[action, help], 0).1.stdout.is_empty());

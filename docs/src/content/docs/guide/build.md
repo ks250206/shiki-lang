@@ -19,10 +19,10 @@ fn main() effects { Console } {
 
 ## 4つの方法で実行する
 
-`shiki run` は標準でインタプリタを使用します。ネイティブ実行には安定版の Rust とリンカー、Wasm 実行にはさらに Node.js 24 と Rust の WASI ターゲットが必要です。
+`shiki run` は標準でインタプリタを使用します。Stage 2 の直接出力ではネイティブ実行にリンカー、Wasm 実行に Wasmtime 51 以降を使います。Stage 0 の Wasm 経路には Rust の WASI ターゲットと Node.js が必要です。
 
 ```sh
-rustup target add wasm32-wasip1
+wasmtime --version
 shiki run square.shiki
 shiki run square.shiki --target native
 shiki run square.shiki --target wasm
