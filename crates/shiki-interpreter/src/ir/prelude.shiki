@@ -2164,3 +2164,33 @@ fn byte_indices_from(s: String, i: Int) -> WgIter[(Int, Char)] {
 }
 
 pub fn string_char_byte_indices(s: String) -> WgIter[(Int, Char)] { byte_indices_from(s, 0) }
+
+// Checked arithmetic returns None before evaluating a trapping instruction.
+// Keep these guards in sync with compiler/comptime.shiki.
+pub fn int_checked_add(a: Int, b: Int) -> Option[Int] {
+  if (b > 0 && a > Int.MAX - b) || (b < 0 && a < Int.MIN - b) { None } else { Some(a + b) }
+}
+
+pub fn int_checked_sub(a: Int, b: Int) -> Option[Int] {
+  if (b > 0 && a < Int.MIN + b) || (b < 0 && a > Int.MAX + b) { None } else { Some(a - b) }
+}
+
+pub fn int_checked_mul(a: Int, b: Int) -> Option[Int] {
+  if a == 0 || b == 0 {
+    return Some(0)
+  }
+  let overflow = if a > 0 {
+    if b > 0 { a > Int.MAX / b } else { b < Int.MIN / a }
+  } else {
+    if b > 0 { a < Int.MIN / b } else { a < Int.MAX / b }
+  }
+  if overflow { None } else { Some(a * b) }
+}
+
+pub fn int_checked_div(a: Int, b: Int) -> Option[Int] {
+  if b == 0 || (a == Int.MIN && b == -1) { None } else { Some(a / b) }
+}
+
+pub fn int_checked_rem(a: Int, b: Int) -> Option[Int] {
+  if b == 0 || (a == Int.MIN && b == -1) { None } else { Some(a % b) }
+}

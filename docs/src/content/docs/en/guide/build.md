@@ -3,7 +3,15 @@ title: Build & Multi-Target Execution
 description: Compile and run Shiki programs on Interpreter, Native AOT, WASI Preview 1 WebAssembly, JavaScript/TypeScript, Browser, Component Model, and FFI targets.
 ---
 
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC. The CLI embeds the host archive, WASI reactor and WASI runner at release time. CI extracts the ZIP outside the checkout and checks the resulting binaries against fixed outputs.
+
 Shiki compiles the same checked source code to multiple targets with identical overflow checks, contract checks, and structured error reporting (`file:line:column: error[CODE]: message`).
+
+## Standalone native and WASI programs
+
+The distributed CLI builds both targets offline without Cargo or rustc. For Core programs, Cranelift links native objects with `shiki-rt` and any required providers. Stage 2 emits WASI Preview 1 modules directly. Use Wasmtime 51 or later with GC, function references and exceptions enabled.
+
+For checked programs outside Core, such as automatic differentiation or typed JSON, TOML and YAML decoding, the default pipeline can package a prebuilt runner. The executable or module contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. Explicit library bindings and component builds have separate tool requirements.
 
 ## Running Across Four Core Targets
 
@@ -29,7 +37,7 @@ shiki build app.shiki --target js -o app.mjs
 shiki build lib.shiki --target js --bindings typescript -o pkg
 shiki build lib.shiki --target browser -o web.mjs
 shiki build lib.shiki --target component -o comp.component.wasm
-shiki build app.shiki --target mir -o app.mir
+shiki build app.shiki --target core-ir
 ```
 
 ## Build a development executable with Cranelift
@@ -39,15 +47,13 @@ shiki build app.shiki --target native --pipeline core -o app
 shiki build app.shiki --target native --pipeline core -o app.o
 ```
 
-The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) A program outside that range is built through the Core IR to Rust path below instead, and stops with SHK-B001 only when that path cannot take it either. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
+The JIT and development object generator support checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) Unsupported programs report SHK-B001. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
 
 Development executables link the C99 runtime from `shiki-rt`. Only the compiler uses Cranelift. Console output requires no Regex or crypto libraries. The linker wrapper and executable startup both check the ABI version. If you see `SHK-B002` reporting an ABI mismatch, rebuild older objects with the same compiler. Pass `--format=json` to the executable for a JSON startup diagnostic. ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))
 
 The first build compiles the bundled C99 runtime. Subsequent builds reuse its object. Neither needs rustc or Cargo. Linux requires cc (GCC or Clang), a linker and libc development files. Install Xcode Command Line Tools on macOS. Windows requires clang.exe, MSVC link.exe, the CRT and Windows SDK. Set `CC` to the driver executable and `SHIKI_CACHE_DIR` to an absolute cache path to override the defaults.
 
 On an Apple M4 Max running macOS 27.2.1, 25 builds per condition of a small example took a median of 99.5 ms (p95 163.0 ms) with an empty runtime cache and 64.1 ms (p95 123.3 ms) with reuse, including CLI startup and linking. See [ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) for reproduction steps.
-
-Default native builds and `--target native --release` retain the Rust/LLVM path. Combining `--release` with `--pipeline core` is unsupported. WASI builds are unchanged.
 
 ### Link Core from Shiki
 
@@ -59,55 +65,16 @@ cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/se
 ./demo
 ```
 
-## Portable Standard Library Dependencies (`shiki runtime fetch`)
+## Native and WASI tool requirements
 
-Pure core Shiki compiles with `rustc` alone. Programs using portable runtime crates (images, `std.time`, TOML/YAML, `std.regex`, `std.crypto`, `std.compress`, `std.plot`, `std.parquet`, or native `Fs`/`Env`) fetch locked build dependencies once:
+Use the distributed Stage 2 CLI. Native builds emit a Cranelift object and link the bundled C99 runtime with the system C driver. WASI builds emit a single Preview 1 module. Run it with Wasmtime using GC, function references and exceptions.
 
-```sh
-shiki runtime fetch
-```
+~~~sh
+shiki build hello.shiki --target wasm -o hello.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
+~~~
 
-## Choosing a Rust or WASI pipeline
-
-For `run` and `build` with `--target native` or `--target wasm`, the default `--pipeline auto` generates Rust from verified Core IR for functions reachable from `main`. Views retain the original array across updates. Contract failures and bounds errors run `defer` and `errdefer` in reverse order.
-
-```sh
-shiki run app.shiki --target native --pipeline core
-shiki build app.shiki --target wasm --pipeline legacy -o app.wasm
-```
-
-For unsupported features such as `F64`, `auto` selects the legacy pipeline for the entire program before execution. Strict `core` stops with `SHK-B001` without writing an artifact. Runtime traps never cause a retry. Bindings and MIR still use the legacy pipeline. Set `SHIKI_PIPELINE_TRACE=route.jsonl` to record the actual route.
-
-## Inspecting legacy optimizations (`--explain`)
-
-The following `--explain` output describes the legacy generator. Use `--pipeline legacy` to build with the path it describes.
-
-Native and WASM AOT use an unboxed **direct path** whenever the program stays within scalars, `Quantity`, flat arrays, tuples, value structs, range `for` loops, and non-escaping closures, falling back to the full runtime otherwise. The direct path also covers methods and associated functions in a struct's `impl`, iterator chains over ranges, arrays, `Map` and `Set` (`map`, `filter`, `take`, `enumerate`, ... ending in `collect`, `count`, `sum`, `fold`, `any` or `all`), `Option`, `Result`, `?`, `match`, `return`, `break` and `continue`, `Map`/`Set` keyed by `Int`, `Bool`, `Char` or `String`, `Array.filled`, the shifts `<<` and `>>`, and printing compound values. It also covers enums whose payloads are such values (struct-like variants included): building them, `match`, `==`, printing and `impl` methods; the `Option` and `Result` methods `map`, `map_err`, `and_then`, `ok_or`, `unwrap_or_else` and the like; `String.to_int`, `to_f64` and `lines`; and assertions comparing structs or enums. A function returning `Result[Struct, String]` and propagating errors with `?` stays on the direct path ([ADR 0252](https://github.com/ks250206/shiki-lang/blob/main/specification/0252-direct-enums-and-result-methods.md)). Generic enums, enums that contain themselves, generic functions, contracts, generators, async functions and `String.len` keep the full runtime. Inspect optimization decisions with `--explain`:
-
-```sh
-shiki build app.shiki --target native --explain -o app
-```
-
-- `SHK-B004`: shows why a program took the full runtime path instead of the direct path.
-- `SHK-B005`: shows where a collection/struct update had to copy instead of mutating in place (with exact reason: `used-later`, `shared`, `argument`, `iterated`, etc.). A reason in another file than the update is shown with its path, such as `src/helper.shiki:29`. Values with nothing an update writes in place, such as `Int`, `F64`, `Bool`, `String` and enums without payloads, share no storage and are never a reason ([ADR 0232](https://github.com/ks250206/shiki-lang/blob/main/specification/0232-explain-copies-without-storage.md)). A shared value is a reason only when the update writes the shared part: `c = c.push(a[i])` writes only the outer array of `c`, so a row it shares with `a` is not copied ([ADR 0239](https://github.com/ks250206/shiki-lang/blob/main/specification/0239-explain-copies-by-written-type.md)).
-- A call of a function of the program reads its plain variable arguments after the others. In `nn = connect(nn, nn.ins, k)` the call is the last use of `nn`, so `nn` moves into `connect` and its updates there do not copy ([ADR 0240](https://github.com/ks250206/shiki-lang/blob/main/specification/0240-late-variable-arguments.md)). Reading a variable has no effect, so the order does not change the result.
-- To read parts of an array or string, use the views `Slice[T]` and `StrView`, which share the original storage instead of copying like `substring` or `slice`. `local` parameters and bindings are checked never to escape, and on Native and WASI view methods and indexes on local variables run without reference-count traffic ([Zero-Copy Views & local](../local-views/)). Updating the original array while a view is alive copies it, since its storage is shared.
-
-## Native Build Cache
-
-`shiki build --target native` caches unchanged builds under `~/.cache/shiki/native-v1`. Override with `SHIKI_BUILD_CACHE=/abs/path` or force a clean rebuild with `SHIKI_BUILD_CACHE=off`.
-
-## Optimized Runtime Library
-
-A program on the full runtime path links a runtime library that is compiled once with optimizations and kept in the same cache directory, under `runtime-v1` (usually `~/.cache/shiki/runtime-v1` on Linux). Later builds compile only the program's own part, at optimization level 1, so a small program builds in about a second and runs faster. Locals and arithmetic of `Int`, `F64`, `Bool` and `Char`, `for` loops over ranges and scalar arrays, and element reads and writes of scalar arrays run unboxed. Struct literals and enum variants share their field names and tags across the program, reads of a local's places (such as `w.bodies[i].vel.x`) borrow the values on the way instead of copying them, and assignments to places that hold a scalar write the field without looking it up by name. This applies to `shiki run` and `shiki build` with `--target native` and `--target wasm`; output, runtime errors and depth limits stay the same ([ADR 0220](https://github.com/ks250206/shiki-lang/blob/main/specification/0220-optimized-runtime-library.md), [ADR 0231](https://github.com/ks250206/shiki-lang/blob/main/specification/0231-full-runtime-scalar-code.md), [ADR 0233](https://github.com/ks250206/shiki-lang/blob/main/specification/0233-full-runtime-records-and-places.md)).
-
-- There is one library per target and set of Cargo dependencies the program uses (files, OS randomness, environment variables, TOML, YAML, regular expressions, ...). A library without Cargo dependencies is about 16 MB and takes about 20 seconds to build the first time. Cargo builds a library with dependencies from those of `shiki runtime fetch` and keeps their libraries too (about 30 seconds and 64 MB for files, binary data and regular expressions) ([ADR 0230](https://github.com/ks250206/shiki-lang/blob/main/specification/0230-runtime-libraries-for-cargo-features.md)). Libraries are rebuilt when Shiki, `rustc` or `cargo` changes, and the 8 most recent are kept. Builds running at the same time do not wait for one and build the usual way.
-- A native program that links a library skips an unchanged build like one built by `rustc` alone. `--target mir` and foreign-language bindings build the usual way.
-- Builds that link no library (programs on the direct path, `--target mir`, or before a library can be used) and use Cargo dependencies reuse a shared Cargo target directory under `cargo-v1` in the same cache directory (keeping up to 4 entries, which can be several hundred MB each), so third-party dependencies are compiled once per toolchain and target.
-- `runtime-v1`, `cargo-v1`, and `dev-rt-v1` (which stores the C99 development runtime object for Cranelift builds) are the only compiled artifacts read from the cache. On Unix they are used only when their directory chain is owned by the current user and not writable by others (created `0700`); on Windows the per-user permissions of `%LOCALAPPDATA%` apply. `runtime-v1` also verifies the SHA-256 of the library, and that of each Cargo dependency's library, saved when it was built, and links verified copies; `dev-rt-v1` likewise verifies the saved SHA-256 of `runtime.o` and links a verified copy; `cargo-v1` builds under an exclusive lock and copies the finished binary out before releasing the lock (without per-rlib hashing).
-- When a check fails, the build still succeeds in an isolated temporary directory, and damaged `runtime-v1` or `dev-rt-v1` entries are rebuilt. The hash detects damaged files; none of these caches protects against another process running as the same user. Do not point `SHIKI_BUILD_CACHE` or `SHIKI_CACHE_DIR` at a shared directory, and set `SHIKI_BUILD_CACHE=off` to disable `runtime-v1` and `cargo-v1`.
-
-See the full [Target & Environment Support Matrix](../../reference/targets/) for all 109 standard modules.
+Neither target installs dependencies during a user build. The direct backends support a subset of the standard library. Typed JSON, TOML and YAML codecs and some asynchronous operations still produce a compiler diagnostic.
 
 ## Native ABI under development
 

@@ -1,7 +1,9 @@
 ---
 title: 最初のプログラム
-description: Rust と Cargo で Shiki をビルドし、最初のファイルを実行します。
+description: 配布 CLI またはソースから Shiki を用意し、最初のファイルを実行します。
 ---
+
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。
 
 ## Shiki とは
 

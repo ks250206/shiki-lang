@@ -4034,6 +4034,7 @@ fn assigns(e: &ast::Expr) -> bool {
 /// Builtin methods that are one intrinsic of the receiver and arguments.
 fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
     Some(match (receiver, name, arity) {
+        (IrTy::F64, "to_string", 0) => N::F64Text,
         (IrTy::F64, "abs", 0) => N::F64Abs,
         (IrTy::F64, "sqrt", 0) => N::F64Sqrt,
         (IrTy::F64, "floor", 0) => N::F64Floor,

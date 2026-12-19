@@ -1,0 +1,20 @@
+import std.regex
+import std.time
+
+struct Reading { @serde(rename = "sample") value: Int }
+
+fn main() effects { Console } {
+  let row = Reading { value: 42 }
+  let json: Result[Reading, String] = Json.decode(Json.encode(row).unwrap())
+  let toml: Result[Reading, String] = Toml.decode(Toml.encode(row).unwrap())
+  let yaml: Result[Reading, String] = Yaml.decode(Yaml.encode(row).unwrap())
+  println(Json.encode(row).unwrap())
+  println(json.unwrap().value)
+  println(toml.unwrap().value)
+  println(yaml.unwrap().value)
+  println(regex.captures("x([0-9]+)", "x42").unwrap().unwrap()[1].unwrap())
+  let t = time.parse("2024-02-28T14:59:59Z").unwrap()
+  let next = time.add(t, time.Duration { millis: 1000 }).unwrap()
+  println(time.format_with(next, "%Y-%m-%d %H:%M", "Asia/Tokyo").unwrap())
+  println(time.add_days(time.date("2024-02-28").unwrap(), 1).unwrap() == time.date("2024-02-29").unwrap())
+}

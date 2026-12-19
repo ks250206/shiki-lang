@@ -7,6 +7,7 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+ruzstd = "0.9.1"
 shiki-rt.workspace = true
 shiki-syntax = { workspace = true, features = ["span-serde"] }
 wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
@@ -34,6 +35,14 @@ serde-saphyr = { version = "3", default-features = false, features = ["serialize
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn"]
 webrtc = ["dep:str0m"]
 gpu = ["dep:wgpu", "dep:pollster"]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hmac = { version = "0.12" }
+hkdf = { version = "0.12" }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize", "fast", "signature"] }
+zeroize = { version = "1" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 cranelift-codegen = { version = "0.138.2", default-features = false, features = ["std", "host-arch"] }

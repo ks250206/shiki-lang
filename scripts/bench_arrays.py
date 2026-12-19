@@ -17,15 +17,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "arrays"
-# Expected stdout, interpreter and native median limits in seconds. Leave
-# headroom for shared runners; allocation limits catch smaller regressions.
+# Expected stdout, interpreter and Cranelift/shiki-rt native median limits in
+# seconds (ADR 0314). Leave headroom for shared runners; allocation limits catch
+# smaller regressions.
 CASES = {
-    "poisson": ("iterations 7502 center 0.07164069578168059\n", 45, 2.5),
+    "poisson": ("iterations 7502 center 0.07164069578168059\n", 45, 6.0),
     "diffusion": ("0.008919700054532733\n", 0.6, 0.25),
     "matmul": ("100624769\n", 0.9, 0.25),
     "dijkstra": ("20846\n", 3.5, 0.4),
     # ADR 0072: small temporary arrays, a tuple return and short inner loops.
-    "md": ("U/N -3.875693 K/N 0.107106\n", 12, 0.25),
+    "md": ("U/N -3.875693 K/N 0.107106\n", 12, 2.0),
 }
 
 

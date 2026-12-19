@@ -516,6 +516,29 @@ impl Vm<'_> {
         if width > self.control.worker_limit() {
             return Err(Diagnostic::new("SHK-R005", span, WORKER_LIMIT));
         }
+        // A bounded, immediately ready first branch wins before siblings
+        // are started. Never serialize a loop, await or user function call.
+        if select
+            && let Some(Task {
+                job: Job::Call { callee, .. },
+                ..
+            }) = tasks.first()
+            && let Some(sig) = self.globals.functions.get(&callee.text)
+            && !sig.function.body.any(&mut |e| match &e.kind {
+                ExprKind::Block(..) | ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Return(_) => {
+                    false
+                }
+                ExprKind::Unary(op, _) => op != "defer",
+                ExprKind::Call(c, _) => {
+                    !matches!(c.name.text.as_str(), "print" | "println")
+                        || self.globals.functions.contains_key(&c.name.text)
+                }
+                _ => true,
+            })
+        {
+            let value = self.start(tasks.into_iter().next().unwrap())?;
+            return Value::variant(TUPLE, vec![Value::Lit(Literal::Int(0)), value], span);
+        }
         let signals: Vec<bool> = tasks.iter().map(Task::waits_for_signal).collect();
         let stop = Arc::new(OnceLock::new());
         let mut control = self.control.clone();

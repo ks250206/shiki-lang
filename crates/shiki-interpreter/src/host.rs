@@ -62,6 +62,8 @@ pub struct Policy {
     /// Signals the program may intercept with Signal.listen/next (ADR 0081).
     signals: system::Signals,
     random: bool,
+    // Omitted policies retain the interpreter’s historical clock access.
+    clock: Option<bool>,
     #[serde(skip)]
     input: Option<String>,
     #[serde(skip)]
@@ -486,6 +488,12 @@ fn with_closest(message: String) -> String {
 }
 
 impl Policy {
+    /// The host interpreter may run a WASI fallback without starting Wasmtime.
+    pub fn wasi_defaults(mut self) -> Self {
+        self.clock.get_or_insert(false);
+        self
+    }
+
     pub fn load(path: &str) -> std::result::Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let mut policy: Self =
@@ -658,6 +666,9 @@ impl Policy {
                 return self.tcp_tls_op(ctrl, name, a);
             }
             "Ai.stream" | "Ai.next" | "Ai.cancel" => return self.stream_op(ctrl, name, a),
+            "Clock.now_millis" | "Clock.monotonic_nanos" if self.clock == Some(false) => {
+                return Err(denied());
+            }
             "Clock.now_millis" => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
                 return Ok(int(now.as_millis().try_into()?));

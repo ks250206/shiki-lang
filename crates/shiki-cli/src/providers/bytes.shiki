@@ -1,0 +1,47 @@
+module std.bytes
+import std.wire
+
+pub fn utf8(text: String) -> Result[Array[Int], String] { Ok(wire.utf8(text)) }
+pub fn from_utf8(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("utf-8"), data]) }
+pub fn hex(data: Array[Int]) -> Result[String, String] {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+  let mut s = ""
+  for x in data {
+    if x < 0 || x > 255 {
+      return Err("invalid byte")
+    }
+    s += digits[x / 16] + digits[x % 16]
+  }
+  Ok(s)
+}
+pub fn from_shift_jis(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("shift_jis"), data]) }
+pub fn to_shift_jis(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("shift_jis"), wire.utf8(text)]) }
+pub fn from_windows1252(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("windows-1252"), data]) }
+pub fn to_windows1252(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("windows-1252"), wire.utf8(text)]) }
+
+fn nibble(x: Int) -> Result[Int, String] {
+  if x >= 48 && x <= 57 {
+    return Ok(x - 48)
+  }
+  if x >= 65 && x <= 70 {
+    return Ok(x - 55)
+  }
+  if x >= 97 && x <= 102 {
+    return Ok(x - 87)
+  }
+  Err("invalid hexadecimal digit")
+}
+
+pub fn from_hex(text: String) -> Result[Array[Int], String] {
+  let data = wire.utf8(text)
+  if data.len() % 2 != 0 {
+    return Err("odd hex length")
+  }
+  let mut result: Array[Int] = []
+  for i in 0..<(data.len() / 2) {
+    let a = nibble(data[i * 2])?
+    let b = nibble(data[i * 2 + 1])?
+    result = result.push(16 * a + b)
+  }
+  Ok(result)
+}

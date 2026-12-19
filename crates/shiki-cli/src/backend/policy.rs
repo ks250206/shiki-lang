@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 /// variables (ADR 0209, native only).
 pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
     let fields: &[&str] = if target == "wasm" {
-        &["random"]
+        &["random", "clock"]
     } else {
         &[
             "files",
@@ -29,7 +29,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
         serde_json::from_slice(&bytes).map_err(|e| format!("{what}: {e}"))?;
     match policy.keys().find(|key| !fields.contains(&key.as_str())) {
         Some(key) if target == "wasm" => Err(format!(
-            "invalid policy: WASM programs take only random, not {key}"
+            "invalid policy: WASM programs take only random and clock, not {key}"
         )),
         Some(key) => Err(format!(
             "invalid policy: native programs take only files, read_root, create_root, modify_root, file_limit, random, environment and timeout_ms, not {key}"

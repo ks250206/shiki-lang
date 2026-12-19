@@ -471,6 +471,7 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("crypto.exec", ["Int", "Bytes", "Bytes", "Bytes", "Bytes", "Int"], "Int", true),
     ("crypto.bytes", [], "Bytes", true),
     ("crypto.error", [], "String", true),
+    ("provider.call", ["Bytes"], "Bytes", true),
   ]
 }
 

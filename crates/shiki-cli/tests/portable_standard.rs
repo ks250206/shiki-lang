@@ -22,24 +22,42 @@ async fn main() effects { Async, Environment, Console } {
         r#"{"environment":["SHIKI_MODE","SHIKI_MISSING"]}"#,
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .current_dir(dir.path())
-        .env("SHIKI_MODE", "日本語")
-        .env("SHIKI_MODE_EXTRA", "ungranted")
-        .env_remove("SHIKI_MISSING")
-        .args(["run", "main.shiki", "--policy", "policy.json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        output.stdout,
-        "Ok(Some(\"日本語\"))\nOk(None)\nErr(\"permission denied: Env.get\")\n".as_bytes()
-    );
-    assert!(output.stderr.is_empty());
+    let mut targets = vec!["interpreter"];
+    if (cfg!(shiki_embedded_stage2)
+        || std::env::var_os("SHIKI_TEST_CLI").is_some()
+        || std::env::var_os("SHIKI_STAGE2_BIN").is_some())
+        && Command::new("wasmtime").arg("--version").output().is_ok()
+    {
+        targets.push("wasm");
+    }
+    for target in targets {
+        let output = shiki_command()
+            .current_dir(dir.path())
+            .env("SHIKI_MODE", "日本語")
+            .env("SHIKI_MODE_EXTRA", "ungranted")
+            .env_remove("SHIKI_MISSING")
+            .env("RUSTC", "/nonexistent/rustc")
+            .env("CARGO", "/nonexistent/cargo")
+            .args([
+                "run",
+                "main.shiki",
+                "--target",
+                target,
+                "--policy",
+                "policy.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            "Ok(Some(\"日本語\"))\nOk(None)\nErr(\"permission denied: Env.get\")\n".as_bytes()
+        );
+        assert!(output.stderr.is_empty());
+    }
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_hash_regex_and_exact_arithmetic_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -78,7 +96,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -93,7 +111,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_exact_operators_number_theory_and_quad_agree() {
     // ADR 0086. The integrands use only +, -, *, / and sqrt, which IEEE 754
     // rounds identically everywhere, so values and error estimates match.
@@ -157,7 +174,7 @@ fn main() effects { Console } { println(run()) }
     .unwrap();
     let mut outputs = vec![];
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -202,7 +219,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_expanded_stdlib_modules_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -245,7 +261,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -260,7 +276,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_tier2_stdlib_modules_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -317,7 +332,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -332,7 +347,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_tier3_stdlib_modules_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -429,7 +443,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -444,7 +458,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_gp_and_linalg_factor_reuse_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -481,7 +494,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -496,7 +509,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_adr0067_conformance_agrees() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -579,7 +591,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -594,7 +606,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_data_frame_csv_tables_and_aggregations_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -649,7 +660,7 @@ fn main() effects { Console } { println(run()) }
 | 東  |   5.5 |   2.75 |       2 |
 | 西  |   2.0 |    2.0 |       1 |") + "\n";
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -668,7 +679,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_random_streams_agree_bit_for_bit() {
     // Issue #119: one SplitMix64 kernel and one fdlibm log/exp/cos on every
     // target, so 200,000-sample streams match exactly, not within tolerance.
@@ -728,7 +738,7 @@ fn main() effects { Console } { println(run()) }
     .unwrap();
     let mut reference = None;
     for target in ["interpreter", "js", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -763,7 +773,6 @@ Ok(\"done\")
 }
 
 #[test]
-#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_audio_wav_and_dsp_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -810,7 +819,7 @@ fn main() effects { Console } { println(run()) }
     .unwrap();
     let mut first: Option<Vec<u8>> = None;
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -832,7 +841,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_ode_trajectories_events_and_symplectic_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -869,7 +877,7 @@ fn main() effects { Console } { println(run()) }
     .unwrap();
     let mut first: Option<Vec<u8>> = None;
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -892,7 +900,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_vector_search_chunking_and_bm25_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -940,7 +947,7 @@ fn main() effects { Console } { println(run()) }
     .unwrap();
     let mut outputs = vec![];
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -986,7 +993,7 @@ async fn main() effects { Console, Async, Network } {
         &["run", "main.shiki", "--target", "wasm", "--format=json"],
         &["build", "main.shiki", "--target", "js", "--format=json"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(args)
             .output()
@@ -1006,7 +1013,6 @@ async fn main() effects { Console, Async, Network } {
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_email_formatting_and_parsing_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -1051,7 +1057,7 @@ fn main() effects { Console } { println(run()) }
     .unwrap();
     let mut outputs = vec![];
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -1073,7 +1079,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js"]
 fn portable_hashes_and_identifiers_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -1136,7 +1141,7 @@ fn main() effects { Console } { println(run()) }
         "adca",
     )) + "\n";
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -1155,7 +1160,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_classical_ml_agrees_bit_for_bit() {
     // Issue #133: std.learn draws from std.random (SplitMix64) and computes its
     // own exp/log, so clustering, PCA, trees, forests, boosting, k-NN and the
@@ -1223,7 +1227,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "js", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -1268,7 +1272,7 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
             if op == "Fs.create_writer" && args[3] == "native" {
                 continue;
             }
-            let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            let output = shiki_command()
                 .current_dir(dir.path())
                 .args(args)
                 .output()
@@ -1286,7 +1290,6 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc and wasm32-wasip1"]
 fn portable_nn_regression_agrees_bit_for_bit() {
     // Issue #133: MSE training shares the CNN runtime, so a ReLU network trains
     // to the same weights in the interpreter, native and Wasm builds.
@@ -1324,7 +1327,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -1343,7 +1346,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_brace_globs_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -1372,7 +1374,7 @@ fn main() effects { Console } {
     )
     .unwrap();
     for target in ["interpreter", "js", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -1395,7 +1397,6 @@ fn main() effects { Console } {
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_scientific_formats_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -1431,7 +1432,7 @@ fn main() effects { Console } { println(run()) }
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
             .output()
@@ -1464,4 +1465,37 @@ fn shiki_ok(text: &str) -> String {
     }
     out.push_str("\")");
     out
+}
+
+fn shiki_command() -> Command {
+    let mut command = Command::new(
+        std::env::var_os("SHIKI_TEST_CLI").unwrap_or_else(|| env!("CARGO_BIN_EXE_shiki").into()),
+    );
+    command
+        .env("RUSTC", "/nonexistent/rustc")
+        .env("CARGO", "/nonexistent/cargo");
+    command
+}
+
+#[test]
+fn prebuilt_provider_calls_match_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("providers.shiki");
+    fs::write(&path, include_str!("fixtures/providers.shiki")).unwrap();
+    let run = |target: &str| {
+        shiki_command()
+            .arg("run")
+            .arg(&path)
+            .args(["--target", target])
+            .output()
+            .unwrap()
+    };
+    let expected = run("interpreter");
+    assert!(expected.status.success(), "{expected:?}");
+    for target in ["native", "wasm"] {
+        let result = run(target);
+        assert!(result.status.success(), "{target}: {result:?}");
+        assert_eq!(result.stdout, expected.stdout, "{target}");
+        assert!(result.stderr.is_empty(), "{target}: {result:?}");
+    }
 }

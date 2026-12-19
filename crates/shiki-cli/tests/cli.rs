@@ -768,8 +768,7 @@ fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
                 "cc"
             },
             "node",
-            "rustc",
-            "wasm32-wasip1",
+            "wasmtime",
             "wasm32-unknown-unknown"
         ]
     );
@@ -787,7 +786,7 @@ fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
 fn build_errors_name_the_requested_output_not_a_staging_file() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("nodir");
-    for (target, name) in [("js", "x.js"), ("wasm", "x.wasm"), ("mir", "x.mir")] {
+    for (target, name) in [("js", "x.js"), ("wasm", "x.wasm"), ("native", "x.bin")] {
         let output = missing.join(name);
         let result = shiki(&[
             "build",

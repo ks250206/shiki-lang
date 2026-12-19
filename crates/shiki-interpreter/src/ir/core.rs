@@ -411,7 +411,7 @@ pub(crate) fn check_subset<const NATIVE: bool>(
 ) -> Result<(), Unsupported> {
     fn excluded<const NATIVE: bool>(t: &IrTy, bootstrap: bool) -> bool {
         match t {
-            IrTy::F64 => !bootstrap,
+            IrTy::F64 => !NATIVE && !bootstrap,
             IrTy::Char => false,
             IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE>(t, bootstrap),
             IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => {
@@ -452,7 +452,8 @@ pub(crate) fn check_subset<const NATIVE: bool>(
         for b in &f.blocks {
             for i in &b.instructions {
                 // f64.parses has no F64 operand or result to catch below.
-                if !bootstrap
+                if !NATIVE
+                    && !bootstrap
                     && let Op::Intrinsic(op, _) = &i.op
                     && (op.name().starts_with("f64.") || op.name() == "int.to_f64")
                 {

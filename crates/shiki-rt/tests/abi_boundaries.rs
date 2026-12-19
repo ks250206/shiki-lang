@@ -57,32 +57,6 @@ fn scalar_boundaries() {
     );
 }
 
-#[cfg(all(feature = "regex", feature = "crypto", feature = "io"))]
-#[test]
-fn program_manifest_providers() {
-    let manifest = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../shiki-cli/runtime/Cargo.toml"),
-    )
-    .unwrap();
-    for (feature, provider) in [
-        (shiki_rt::regex::MANIFEST_FEATURE, "dep:regex"),
-        (shiki_rt::crypto::MANIFEST_FEATURE, "dep:aes-gcm"),
-    ] {
-        assert!(
-            manifest
-                .lines()
-                .any(|line| line.starts_with(&format!("{feature} = [")) && line.contains(provider))
-        );
-    }
-    for feature in shiki_rt::io::MANIFEST_FEATURES {
-        assert!(
-            manifest
-                .lines()
-                .any(|line| line.starts_with(&format!("{feature} = [")))
-        );
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn formatting_tree_keys_can_exceed_collection_depth() {
@@ -97,4 +71,25 @@ fn formatting_tree_keys_can_exceed_collection_depth() {
     let result = Command::new(&exe).status().unwrap();
     std::fs::remove_file(exe).unwrap();
     assert!(result.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn string_growth_and_segmented_frames() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("hotpaths");
+    let built = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/hotpaths.c",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    assert!(Command::new(exe).status().unwrap().success());
 }

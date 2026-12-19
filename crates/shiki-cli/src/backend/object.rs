@@ -5,7 +5,51 @@ use shiki_interpreter::native_codegen::{self, Error};
 
 mod table;
 mod validation;
+use std::env;
 use table::table;
+/// The build cache directory: `SHIKI_BUILD_CACHE`, or `shiki` in the user's
+/// cache directory. A relative value such as "off" disables caching.
+pub(super) fn base_directory() -> Option<PathBuf> {
+    let base = match env::var_os("SHIKI_BUILD_CACHE") {
+        Some(value) => PathBuf::from(value), // "off" and other relative paths disable caching
+        None => env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "XDG_CACHE_HOME"
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|p| p.join(".cache")))?
+        .join("shiki"),
+    };
+    base.is_absolute().then_some(base)
+}
+
+pub(super) fn create_private(path: &Path) -> Option<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).ok()
+}
+
+/// A directory, not a link, that only the user can write. On Windows the
+/// user's local application data has a per-user ACL.
+pub(super) fn private(path: &Path) -> bool {
+    let Ok(info) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        if info.uid() != user || info.mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    info.is_dir()
+}
 
 fn driver(command: &mut Command) -> Fallible<()> {
     let result = command
@@ -21,25 +65,26 @@ fn driver(command: &mut Command) -> Fallible<()> {
     Ok(())
 }
 
-fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
-    let source = shiki_rt::c_runtime_source();
+fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str) -> Fallible<PathBuf> {
+    let source = format!("{prefix}{}", shiki_rt::c_runtime_source());
     let mut hash = Sha256::new();
     hash.update(shiki_rt::SHIKI_RT_ABI_VERSION.to_le_bytes());
+    hash.update(b"-O2 -DNDEBUG");
     hash.update(source.as_bytes());
     hash.update(HOST);
     hash.update(cc.as_encoded_bytes());
     let cache = std::env::var_os("SHIKI_CACHE_DIR")
         .map(PathBuf::from)
-        .or_else(native_cache::base_directory)
+        .or_else(base_directory)
         .filter(|p| p.is_absolute())
         .and_then(|p| {
             let root = p.join("dev-rt-v1");
-            runtime_library::create_private(&root)?;
-            runtime_library::private(&root).then(|| root.join(format!("{:x}", hash.finalize())))
+            create_private(&root)?;
+            private(&root).then(|| root.join(format!("{:x}", hash.finalize())))
         });
     let obj = dir.join("runtime.o");
     if let Some(entry) = &cache
-        && runtime_library::private(entry)
+        && private(entry)
         && let Ok(bytes) = fs::read(entry.join("runtime.o"))
         && let Ok(digest) = fs::read(entry.join("sha256"))
         && digest[..] == Sha256::digest(&bytes)[..]
@@ -51,7 +96,7 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
     fs::write(&src, source).map_err(io)?;
     driver(
         Command::new(cc)
-            .args(["-std=c99", "-c"])
+            .args(["-std=c99", "-O2", "-DNDEBUG", "-c"])
             .arg(format!("-DSHIKI_EXPECTED_ABI={ABI_VERSION}"))
             .arg(src)
             .arg("-o")
@@ -79,8 +124,24 @@ pub fn build(
     output: Option<&str>,
     json: bool,
 ) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
-    // A program Cranelift cannot compile is returned to the caller before
-    // anything is recorded or written, so the Core IR to Rust path can take it.
+    emit(checked, sources, output_name, output, json, false, false)
+}
+
+pub(super) fn emit(
+    checked: &Checked<'_>,
+    sources: &[(String, String)],
+    output_name: impl FnOnce() -> Fallible<PathBuf>,
+    output: Option<&str>,
+    json: bool,
+    quiet: bool,
+    bench: bool,
+) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
+    if !bench
+        && !pipeline::native_core()
+        && let Some(reason) = checked.native_runner_requirement()
+    {
+        return Ok(Err(reason));
+    }
     let bytes = match native_codegen::object(checked, |frames, sites| table(sources, frames, sites))
     {
         Ok(bytes) => bytes,
@@ -88,7 +149,7 @@ pub fn build(
         Err(e) => return Err(err(format!("native object: {e:?}"))),
     };
     validation::validate(&bytes).map_err(err)?;
-    pipeline::enter_object();
+    pipeline::enter_direct(if quiet { "run" } else { "build" }, "native");
     let input = output_name()?;
     let path = output.map_or_else(
         || input.with_extension(std::env::consts::EXE_EXTENSION),
@@ -107,17 +168,39 @@ pub fn build(
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
-        let rt = runtime(dir.path(), &cc)?;
+        let rt = if bench {
+            let src = dir.path().join("runtime.c");
+            fs::write(&src, shiki_rt::c_runtime_source()).map_err(io)?;
+            src
+        } else {
+            runtime(dir.path(), &cc, checked.main_runtime_prefix())?
+        };
         let exe = dir.path().join("program.exe");
         let mut cmd = Command::new(cc);
         if cfg!(target_env = "msvc") {
             cmd.arg("-Wl,/STACK:16777216");
         }
-        driver(cmd.arg(obj).arg(rt).arg("-o").arg(&exe))?;
+        if bench {
+            cmd.args([
+                "-std=c99",
+                "-O2",
+                "-DNDEBUG",
+                "-DSHIKI_BENCH",
+                "-D_POSIX_C_SOURCE=200809L",
+            ]);
+        }
+        cmd.arg(obj).arg(rt);
+        if cfg!(unix) {
+            cmd.arg("-lm");
+        }
+        driver(cmd.arg("-o").arg(&exe))?;
         exe
     };
     let record = json.then(|| metadata(&artifact, "native")).transpose()?;
     fs::rename(artifact, &path).map_err(|e| output_error(&path, e))?;
+    if quiet {
+        return Ok(Ok(()));
+    }
     if let Some(v) = record {
         println!("{v}");
     } else {
@@ -201,13 +284,14 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
-        let rt = runtime(dir, &cc).unwrap();
+        let rt = runtime(dir, &cc, "").unwrap();
         let exe = dir.join("oom.exe");
         driver(
             Command::new(&cc)
                 .arg("-std=c99")
                 .arg(&stub)
                 .arg(&rt)
+                .args(cfg!(unix).then_some("-lm"))
                 .arg("-o")
                 .arg(&exe),
         )

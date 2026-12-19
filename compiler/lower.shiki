@@ -42,7 +42,7 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
 
 fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
   let at = hir.span(cx.file, n.span)
-  let key = cx.p.defs.get(hir.key(at)).unwrap_or(if n.text == "result" { "$result" } else { "" })
+  let key = cx.p.defs.get(hir.key(at)).unwrap_or(if n.text == "result" { -2 } else { -1 })
   for i in 0..<s.locals.len() {
     if s.locals[i].key == key {
       return Ok(i)
@@ -443,7 +443,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
         let (next, j) = expr(cx, state, node.children[1])?
         parents = parents.push((ty, base, j))
         ty = match ty { Ty.Array(item) => item, _ => return Err(hir.reject(at, "array place")) }
-        let (end, v) = emit(cx, next, site(cx, id), ty, Op.Index(base, j))?
+        let (end, v) = emit(cx, next, site(cx, node.children[1]), ty, Op.Index(base, j))?
         state = end
         base = v
       },
@@ -454,7 +454,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
   if next.current < 0 {
     return Ok(next)
   }
-  let (next, result) = if op == "=" { (next, rhs) } else { binary(cx, next, at, ty, op[0..<op.len() - 1], base, rhs)? }
+  let (next, result) = if op == "=" { (next, rhs) } else { binary(cx, next, site(cx, root), ty, op[0..<op.len() - 1], base, rhs)? }
   state = next
   let mut value = result
   for (container, parent, j) in parents.iter().rev() {
@@ -492,7 +492,14 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       if s.current < 0 {
         return Ok(s)
       }
-      let ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      let mut ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      if c.len() == 2 {
+        if let Syntax.Annotation(a) = cx.arena[c[0]].kind {
+          let expected = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+          if let types.Ty.TyDyn(_) = expected { ty = mono.close(cx.p, expected, at)? }
+        }
+      }
+      let (s, value) = coerce(cx, s, rhs, value, ty)?
       let span = hir.span(cx.file, n.span)
       let key = hir.key(span)
       let (s, value) = if cx.arena[rhs].kind == Syntax.Expr(ExprKind.Try) || s.locals.iter().any(fn(l: Binding) { l.value == value }) {
@@ -839,7 +846,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
 // The mutable bindings a loop assigns in `roots`, carried around it
 // (closures cannot assign outer bindings).
 fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
-  let mut keys: Map[String, Bool] = Map.new()
+  let mut keys: Map[Int, Bool] = Map.new()
   let mut todo = roots
   let mut k = 0
   while k < todo.len() {
@@ -853,7 +860,7 @@ fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
           place = cx.arena[place].children[0]
         }
         if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[place].kind {
-          keys = keys.insert(cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).unwrap_or(""), true)
+          keys = keys.insert(cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).unwrap_or(-1), true)
         }
       },
       _ => {},
@@ -1153,6 +1160,17 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if cx.p.g.modules[cx.file].path == "std.wire" {
+    let intrinsic = match n.text {
+      "exchange" => "provider.call",
+      "byte" => "str.byte",
+      "string" => "str.from_bytes",
+      _ => "",
+    }
+    if intrinsic != "" {
+      return emit(cx, s, at, ty, Op.Intrinsic(intrinsic, vs))
+    }
+  }
   if cx.p.g.modules[cx.file].path == hir.PRELUDE {
     let intrinsic = match n.text {
       "intrinsic_value_text" => "value.text",
@@ -1167,7 +1185,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   if let Some(tag) = variant(cx, ty, n.text) {
     return emit(cx, s, at, ty, Op.Variant(tag, vs))
   }
-  if cx.p.table.bootstrap && n.text == "F64.from_bits" {
+  if (cx.p.table.bootstrap || cx.p.table.native_user) && n.text == "F64.from_bits" {
     return emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", vs))
   }
   if n.text == types.TUPLE {
@@ -1181,9 +1199,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     }
   }
   let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-  if let Some(i) = cx.p.by_decl.get(target.unwrap_or("")) {
+  if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
     let f = cx.p.functions[i]
-    if target == Some(resolve.key(f.decl)) {
+    if target == Some(resolve.packed(f.decl)) {
       if f.asynchronous || f.function.extern_c {
         return Err(hir.reject(at, "call requires immediate await"))
       }
@@ -1593,7 +1611,7 @@ fn free(cx: Context, s: State, id: Int, seen: Array[Int]) -> Array[Int] {
 fn lift(cx: Context, s: State, id: Int, target: Int) -> Out {
   let at = site(cx, id)
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
-  let mut captures: Array[(String, Ty, ir.Span)] = []
+  let mut captures: Array[(Int, Ty, ir.Span)] = []
   let mut values: Array[Int] = []
   let mut index = s.jobs.len()
   if target < 0 {
@@ -1739,7 +1757,7 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
   let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
   for i in 0..<cx.p.roots {
     let f = cx.p.functions[i]
-    if target != Some(resolve.key(f.decl)) { continue }
+    if target != Some(resolve.packed(f.decl)) { continue }
     if f.function.extern_c { break }
     if !f.asynchronous {
       return Err(hir.reject(at, "synchronous await"))
@@ -1747,7 +1765,7 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
     let (jobs, index) = mono.request(s.jobs, i, f, ts, result, at)?
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), args, mono.row(cx.p, f, at)?))
   }
-  for (i, op) in shapes.host_operations().iter().enumerate() {
+  for (i, op) in shapes.imports(cx.p.table).iter().enumerate() {
     if op.1 == n.text {
       return emit(cx, s, at, ty, Op.Perform(i + 3, args))
     }
@@ -1785,7 +1803,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
   let at = site(cx, id)
   let k = match e.kind { Syntax.Expr(k) => k, _ => return Err(hir.reject(at, "expression")) }
   match k {
-    ExprKind.Unary("await") if cx.p.table.bootstrap => return awaited(cx, initial, id, c[0]),
+    ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.native_user) => return awaited(cx, initial, id, c[0]),
     ExprKind.Block => return body(cx, initial, at, c),
     ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
@@ -1793,7 +1811,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Closure(_, _, _, _, false, _) => return lift(cx, initial, id, -1),
     ExprKind.Var(n) => {
       let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-      if let Some(source) = cx.p.by_decl.get(target.unwrap_or("")) {
+      if let Some(source) = cx.p.by_decl.get(target.unwrap_or(-1)) {
         for i in 0..<initial.jobs.len() {
           let job = initial.jobs[i]
           if job.declaration.is_none() && job.lifted.is_none() && job.args.is_empty() && source == job.source {
@@ -1804,7 +1822,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       // Reach-order lowering (`reachable`) requests the item's instance here.
       for i in 0..<cx.p.roots {
         let f = cx.p.functions[i]
-        if target == Some(resolve.key(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
+        if target == Some(resolve.packed(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
           let job = mono.Job { declaration: None, lifted: None, source: i, args: [] }
           return lift(cx, State { jobs: initial.jobs.push(job), ..initial }, id, initial.jobs.len())
         }
@@ -1860,7 +1878,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
   let mut expected: Array[types.Ty] = []
   if let ExprKind.Call(n) = k {
     let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-    if let Some(i) = cx.p.by_decl.get(target.unwrap_or("")) { expected = cx.p.functions[i].params }
+    if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) { expected = cx.p.functions[i].params }
   }
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
   let fields = if expected.is_empty() { aggregate_fields(cx, k, t, at)? } else { [] }
@@ -1996,11 +2014,11 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       "to_upper" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
-      "to_bits" if cx.p.table.bootstrap && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
-      "to_string" if cx.p.table.bootstrap && inferred(cx, c[0])? == types.Ty.TyFixed("U64") => Op.Intrinsic("int.unsigned_text", vs),
-      "to_f32" | "to_f16" | "to_bf16" if cx.p.table.bootstrap => Op.Intrinsic("f64." + n.text, vs),
-      "is_infinite" if cx.p.table.bootstrap => Op.Intrinsic("f64.is_infinite", vs),
-      "to_f64" if cx.p.table.bootstrap && inferred(cx, c[0])? != types.Ty.TyInt => return Ok((s, vs[0])),
+      "to_bits" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
+      "to_string" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? == types.Ty.TyFixed("U64") => Op.Intrinsic("int.unsigned_text", vs),
+      "to_f32" | "to_f16" | "to_bf16" if (cx.p.table.bootstrap || cx.p.table.native_user) => Op.Intrinsic("f64." + n.text, vs),
+      "is_infinite" if (cx.p.table.bootstrap || cx.p.table.native_user) => Op.Intrinsic("f64.is_infinite", vs),
+      "to_f64" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? != types.Ty.TyInt => return Ok((s, vs[0])),
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyInt => Op.Intrinsic("int.to_f64", vs),
       _ if inferred(cx, c[0])? == types.Ty.TyChar && ir.intrinsic("char." + n.text).is_some() => Op.Intrinsic("char." + n.text, vs),
       _ if inferred(cx, c[0])? == types.Ty.TyF64 && ir.intrinsic("f64." + n.text).is_some() => Op.Intrinsic("f64." + n.text, vs),
@@ -2115,7 +2133,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
   if end.ret >= 0 {
     let b = end.blocks[end.ret]
     let v = b.params[0].id
-    let binding = Binding { key: "$result", ty: result, mutable: false, value: v }
+    let binding = Binding { key: -2, ty: result, mutable: false, value: v }
     end = State { current: end.ret, locals: locals.push(binding), ..end }
     for id in posts { end = contract(cx, end, id, "postcondition failed")? }
     end = cfg.finish(end, b.span, Exit.Return(v))
@@ -2173,13 +2191,13 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
   }
   let mut functions: Array[ir.Function] = []
   let mut operations: Array[ir.Operation] = []
-  if !p.table.operations.is_empty() || p.functions.iter().any(fn(f: resolve.FnSig) { f.row.labels.contains("Console") }) {
+  if p.table.bootstrap || !p.table.operations.is_empty() || p.functions.iter().any(fn(f: resolve.FnSig) { f.row.labels.contains("Console") }) {
     for name in ["Console.print", "Console.println", "Console.eprintln"] {
       operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
     }
   }
-  if p.table.bootstrap {
-    for (_, name) in shapes.host_operations() { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
+  if p.table.bootstrap || p.table.native_user {
+    for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
   }
   for home in p.order {
     let m = p.g.modules[home]
@@ -2231,6 +2249,22 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
     return Err(hir.reject(ir.synthetic(), "verification " + verify.violation_text(violations[0])))
   }
   Ok(program)
+}
+
+// Native user programs can sequence direct awaits, but must never import
+// compiler services. Build a fresh operation table for the user ABI.
+pub fn native_user(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  let c = check.check_package(sources)?
+  let p = hir.package(c, true)?
+  let mut operations: Map[String, Int] = Map.new()
+  operations = operations.insert("Cli.exit", 3)
+  for home in p.order {
+    for op in p.g.modules[home].program.operations {
+      operations = operations.insert(op.name.text, operations.len() + 3)
+    }
+  }
+  let table = shapes.Table { bootstrap: false, native_user: true, operations, ..p.table }
+  reachable(hir.Package { table, ..p }, "main")
 }
 
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {

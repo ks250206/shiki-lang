@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 fn optimize_native(
     core: &mut ir::Program<ir::core::Function>,
 ) -> Result<ir::Verified<'_>, Unsupported> {
-    ir::core::check_portable_subset(core)?;
+    ir::core::check_subset::<true>(core, false)?;
     let config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
         span: Span::default(),
         feature: "invalid SHIKI_OPT_DISABLE",
@@ -138,7 +138,9 @@ fn check_with(
         if s.effects.tail.is_some()
             || s.effects.operations.iter().any(|op| {
                 let name = program.program().operations[op.0].item.name.as_str();
-                !(ir::CONSOLE.contains(&name) || bootstrap && COMPILER_HOST.contains(&name))
+                !(ir::CONSOLE.contains(&name)
+                    || name == "Cli.exit"
+                    || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
             return Err(reject(s.item.span, "native effect"));
@@ -161,6 +163,9 @@ fn check_with(
                             && COMPILER_HOST.contains(
                                 &program.program().operations[op.0].item.name.as_str(),
                             ) => {}
+                    Op::Perform(op, args)
+                        if program.program().operations[op.0].item.name == "Cli.exit"
+                            && args.len() == 1 => {}
                     Op::Perform(_, args) if args.len() != 1 || i.result.ty != IrTy::Unit => {
                         return Err(reject(i.result.span, "native perform"));
                     }
@@ -329,16 +334,17 @@ fn generate_internal<M: Module>(
                 || b.unwind.is_some()
                 || b.params.iter().any(|p| !scalar(&p.ty))
                 || b.instructions.iter().any(|i| {
-                    !matches!(
-                        i.op,
-                        Op::Literal(_)
-                            | Op::CheckedAdd(..)
-                            | Op::CheckedDiv(..)
-                            | Op::Call {
-                                target: Callee::Direct(_),
-                                ..
-                            }
-                    )
+                    !scalar(&i.result.ty)
+                        || !matches!(
+                            i.op,
+                            Op::Literal(_)
+                                | Op::CheckedAdd(..)
+                                | Op::CheckedDiv(..)
+                                | Op::Call {
+                                    target: Callee::Direct(_),
+                                    ..
+                                }
+                        )
                 })
         })
     });

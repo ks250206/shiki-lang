@@ -4,6 +4,7 @@ mod allocations;
 mod assist;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
+mod bundle;
 #[cfg(not(target_family = "wasm"))]
 mod compat;
 #[cfg(not(target_family = "wasm"))]
@@ -292,7 +293,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|mir|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|js|wit|component|browser|core-ir] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
@@ -322,7 +323,6 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki lock [directory] [--registry DIR]
        shiki sbom [directory] [--offline]
        shiki profile [file.shiki|directory] [--policy FILE]
-       shiki runtime fetch
        shiki abi [artifact --metadata FILE [--compatible]]
        shiki compat [--against FILE] [--format json]
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
@@ -464,6 +464,10 @@ fn help(args: &[String]) -> Option<ExitCode> {
 }
 
 fn command() -> ExitCode {
+    #[cfg(any(target_os = "wasi", not(target_family = "wasm")))]
+    if let Some(code) = bundle::start() {
+        return code;
+    }
     let mut argv = env::args().skip(1).collect::<Vec<_>>();
     if let Some(i) = argv
         .iter()
@@ -973,12 +977,6 @@ fn command() -> ExitCode {
                 Err(d) => report(baseline.unwrap_or("compat"), "", d, json),
             };
         }
-        if args == ["runtime", "fetch"] {
-            return match backend::fetch_runtime() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(d) => report("runtime", "", d, json),
-            };
-        }
         if let ["abi", rest @ ..] = args.as_slice() {
             return match backend::abi(rest) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -1245,29 +1243,31 @@ fn environment() -> Vec<serde_json::Value> {
     });
     rows.push(match (node, recent) {
         (Some(v), Some(false)) => json!({"name":"node","status":"outdated",
-            "detail":format!("{v}; --target js needs Node.js 24.2 or later")}),
-        (node, _) => row("node", node, "--target js needs Node.js 24.2 or later"),
+            "detail":format!("{v}; --target js and wasm-gc need Node.js 24.2 or later")}),
+        (node, _) => row(
+            "node",
+            node,
+            "--target js and wasm-gc need Node.js 24.2 or later",
+        ),
     });
-    let rustc = tool_version("rustc", &["--version"]);
-    // A Rust target is installed when its standard library directory exists.
-    let installed = |triple: &str| {
-        rustc.as_ref().and_then(|_| {
-            let dir = tool_version("rustc", &["--print", "target-libdir", "--target", triple])?;
-            let installed = fs::read_dir(&dir).ok()?.next().is_some();
-            installed.then(|| "installed".to_owned())
+    // This optional interop target is managed by rustup. Doctor must not
+    // launch a compiler just to report the installed targets.
+    let unknown = std::process::Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .filter(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|t| t == "wasm32-unknown-unknown")
         })
-    };
-    let wasi = installed("wasm32-wasip1");
-    let unknown = installed("wasm32-unknown-unknown");
+        .map(|_| "installed".to_owned());
     rows.push(row(
-        "rustc",
-        rustc.clone(),
-        "--target wasm needs a Rust toolchain; install rustup",
-    ));
-    rows.push(row(
-        "wasm32-wasip1",
-        wasi,
-        "--target wasm needs it; run rustup target add wasm32-wasip1",
+        "wasmtime",
+        tool_version("wasmtime", &["--version"]),
+        "install Wasmtime for shiki run --target wasm",
     ));
     rows.push(row(
         "wasm32-unknown-unknown",
@@ -1693,46 +1693,28 @@ fn report_check_errors(
     status
 }
 
-/// `shiki build --target native|wasm --explain`: say whether the program uses
-/// the direct path and, if not, the first construct that left it.
+/// Report the selected direct emitter and copy decisions.
 #[cfg(not(target_family = "wasm"))]
 fn explain_native(
     checked: &shiki_interpreter::Checked<'_>,
     sources: &[(String, String)],
     target: &str,
     json: bool,
-) -> Fallible<()> {
-    let code = "SHK-B004";
-    let output = if target == "wasm" {
-        "WASM"
+) {
+    let message = if target == "wasm" {
+        "WasmGC and WASI Preview 1 direct emission"
     } else {
-        "native code"
+        "Cranelift object emission and C99 runtime"
     };
-    let direct = format!("{output} uses the direct path");
-    match checked.explain_native()? {
-        None if json => eprintln!(
+    if json {
+        eprintln!(
             "{}",
-            json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note",
-                "message":direct,"suggestedFixes":[]})
-        ),
-        None => eprintln!("note[{code}]: {direct}"),
-        Some((span, why)) => {
-            let (path, source) = &sources[span.file];
-            let message = format!("{output} uses the full runtime because of {why}");
-            if json {
-                eprintln!(
-                    "{}",
-                    json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note","message":message,
-                        "span":{"file":path,"startByte":span.start,"endByte":span.end},"suggestedFixes":[]})
-                );
-            } else {
-                let (line, column) = line_column(source, span.start);
-                eprintln!("{path}:{line}:{column}: note[{code}]: {message}");
-            }
-        }
+            json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":"SHK-B004","severity":"note","message":message,"suggestedFixes":[]})
+        );
+    } else {
+        eprintln!("note[SHK-B004]: {message}");
     }
     explain_copies(checked, sources, json);
-    Ok(())
 }
 
 /// One SHK-B005 note per update that copies its operand instead of writing
@@ -1853,7 +1835,6 @@ const COMMANDS: &[&str] = &[
     "lock",
     "sbom",
     "profile",
-    "runtime",
     "abi",
     "compat",
     "fmt",
@@ -2590,7 +2571,7 @@ fn execute(
         }
         #[cfg(not(target_family = "wasm"))]
         if explain {
-            explain_native(&checked, sources, target.unwrap_or("native"), json)?;
+            explain_native(&checked, sources, target.unwrap_or("native"), json);
         }
         // The interpreter's checks of the policy, and only the grants a
         // native or WASI program takes (ADR 0183, ADR 0188).
@@ -2602,7 +2583,31 @@ fn execute(
             return Ok(report(p, "", d, json));
         }
         #[cfg(not(target_family = "wasm"))]
-        return backend::compile(
+        if target == Some("wasm")
+            && policy_file.is_none()
+            && input.args.is_empty()
+            && !pipeline::native_core()
+            && frontend::large_wasi_body(&program)
+        {
+            let reason = Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "function exceeds direct WASI expression budget",
+            );
+            pipeline::enter_runner(cmd, "wasm", &reason).map_err(located)?;
+            checked
+                .check_bundle(true)
+                .map_err(|d| standard_caller(&program, sources, located(d)))?;
+            let data = bundle::encode(project, sources);
+            return if cmd == "build" {
+                backend::publish_bundle(&data, "wasm", &named, output, json)
+            } else {
+                backend::run_wasi(&data, json)
+            }
+            .map(ExitCode::from);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let result = backend::compile(
             &checked,
             sources,
             cmd == "run",
@@ -2612,9 +2617,37 @@ fn execute(
             json,
             policy_file,
             &input.args,
-        )
-        .map(ExitCode::from)
-        .map_err(|d| standard_caller(&program, sources, located(d)));
+        );
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let backend = target.unwrap_or("wasm");
+            if !matches!(backend, "native" | "wasm")
+                || !matches!(&result, Err(d) if d.code == "SHK-B001")
+                || output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj"))
+            {
+                return result
+                    .map(ExitCode::from)
+                    .map_err(|d| standard_caller(&program, sources, located(d)));
+            }
+            pipeline::enter_runner(cmd, backend, &result.unwrap_err()).map_err(located)?;
+            // Preserve target-specific host restrictions, including handled effects.
+            if cmd == "build" {
+                checked.check_bundle(backend == "wasm")
+            } else {
+                checked.check_runner(backend == "wasm", false)
+            }
+            .map_err(|d| standard_caller(&program, sources, located(d)))?;
+            if cmd == "build" {
+                return backend::publish_bundle(
+                    &bundle::encode(project, sources),
+                    backend,
+                    &named,
+                    output,
+                    json,
+                )
+                .map(ExitCode::from);
+            }
+        }
         #[cfg(target_family = "wasm")]
         {
             let _ = (bindings, output);
@@ -2681,6 +2714,12 @@ fn execute(
                 );
                 return Ok(ExitCode::SUCCESS);
             }
+            #[cfg(not(target_family = "wasm"))]
+            let policy = if target == Some("wasm") {
+                policy.wasi_defaults()
+            } else {
+                policy
+            };
             #[cfg(not(target_family = "wasm"))]
             let policy = policy
                 .with_cli(input.args, input.stdin, !json)

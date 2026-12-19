@@ -74,6 +74,8 @@ pub(super) fn run(
                     }
                     Ok::<_, Diagnostic>(())
                 })?
+            } else if target == "wasm" && crate::frontend::primary() == "stage2" {
+                wasi(project, case, o)?
             } else {
                 compiled(project, case, target, warmup, fixed)?
             };
@@ -139,6 +141,17 @@ fn compiled(
 ) -> Fallible<(usize, Vec<u64>)> {
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
     let mut program = load(project, &mut sources, target == "wasm-gc")?;
+    if target == "wasm" {
+        if case.is_some_and(TestCase::has_hooks) {
+            return Err(error("compiled benchmarks do not support hooks"));
+        }
+        return backend::wasi_benchmark(
+            &sources,
+            case.map_or("", |c| c.name.as_str()),
+            warmup,
+            fixed,
+        );
+    }
     if let Some(case) = case {
         if case.has_hooks() {
             return Err(error("compiled benchmarks do not support hooks"));
@@ -172,4 +185,38 @@ fn compiled(
         });
     }
     backend::benchmark(&program, &checked, &sources, target, warmup, fixed)
+}
+
+// Run the compiler in a fresh process for each case. Embedded Stage 2
+// consumes its argv once, and its stdout belongs to the samples protocol.
+fn wasi(project: &Project, case: Option<&TestCase>, o: &Options) -> Fallible<(usize, Vec<u64>)> {
+    if case.is_some_and(TestCase::has_hooks) {
+        return Err(error("compiled benchmarks do not support hooks"));
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
+    command
+        .arg("run")
+        .arg(&project.entry)
+        .args([
+            "--target",
+            "wasm",
+            "--wasi-bench",
+            case.map_or("", |c| c.name.as_str()),
+        ])
+        .arg(o.warmup.unwrap_or(3).to_string())
+        .arg(o.iterations.unwrap_or_default().to_string());
+    if let Some(path) = &o.policy {
+        command.arg("--policy").arg(path);
+    }
+    let output = command.output().map_err(error)?;
+    if !output.status.success() {
+        return Err(error(String::from_utf8_lossy(&output.stderr)));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (n, samples): (usize, Vec<u64>) =
+        serde_json::from_str(stdout.lines().last().unwrap_or("")).map_err(error)?;
+    if n == 0 || samples.len() != 10 {
+        return Err(error("invalid WASI benchmark samples"));
+    }
+    Ok((n, samples))
 }

@@ -177,6 +177,7 @@ intrinsics! {
     CryptoExec = "crypto.exec"(Int, Bytes, Bytes, Bytes, Bytes, Int) -> Int, alloc;
     CryptoBytes = "crypto.bytes"() -> Bytes, alloc;
     CryptoError = "crypto.error"() -> String, alloc;
+    ProviderCall = "provider.call"(Bytes) -> Bytes, alloc;
 }
 
 impl Intrinsic {

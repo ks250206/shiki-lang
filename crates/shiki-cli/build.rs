@@ -1,4 +1,26 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=SHIKI_PROVIDERS_DIR");
+    println!("cargo:rustc-check-cfg=cfg(shiki_providers)");
+    if let Some(dir) = std::env::var_os("SHIKI_PROVIDERS_DIR") {
+        let dir = std::path::absolute(dir).unwrap();
+        let archive = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            "shiki_providers.lib"
+        } else {
+            "libshiki_providers.a"
+        };
+        for (key, file) in [
+            ("RUNNER", dir.join("wasm32-wasip1/release/shiki.wasm")),
+            ("NATIVE", dir.join("release").join(archive)),
+            (
+                "WASI",
+                dir.join("wasm32-wasip1/release/shiki_providers.wasm"),
+            ),
+        ] {
+            println!("cargo:rerun-if-changed={}", file.display());
+            println!("cargo:rustc-env=SHIKI_PROVIDER_{key}={}", file.display());
+        }
+        println!("cargo:rustc-cfg=shiki_providers");
+    }
     println!("cargo:rustc-check-cfg=cfg(shiki_embedded_stage2)");
     println!("cargo:rerun-if-env-changed=SHIKI_STAGE2_DIR");
     if let Some(dir) = std::env::var_os("SHIKI_STAGE2_DIR") {

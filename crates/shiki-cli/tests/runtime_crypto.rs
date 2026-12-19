@@ -1,8 +1,4 @@
-//! The generated program runtime implements std.crypto with RustCrypto
-//! (ADR 0182) and the interpreter with aws-lc. These crates are
-//! dev-dependencies here so that the workspace lockfile, which
-//! scripts/audit.py scans, pins every crate of crates/shiki-cli/runtime
-//! (ADR 0030). This test checks that both implementations agree.
+//! Compare the RustCrypto provider algorithms with the aws-lc interpreter.
 #![cfg(not(target_family = "wasm"))]
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};

@@ -65,6 +65,7 @@ pub mod io {
                 include_str!("../c/memory.c"),
                 include_str!("../c/utf8.c"),
                 include_str!("../c/math.c"),
+                include_str!("../c/numbers.c"),
                 include_str!("../c/io.c"),
                 "typedef struct { U code; const char *upper, *lower; } CaseMapping;\n",
                 include_str!(concat!(env!("OUT_DIR"), "/case.inc")),

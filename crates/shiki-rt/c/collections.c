@@ -1,13 +1,39 @@
+#ifdef SHIKI_PROVIDERS
+typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
+static U shiki_provider_v1_packet(const unsigned char *, size_t, ProviderBuffer *);
+#endif
+
 Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
                       Counts *counts, const Site *params) {
   size_t n = (size_t)params->imm;
-  Frame *f = n <= (SIZE_MAX - sizeof(Frame)) / sizeof(Slot)
-                 ? calloc(1, sizeof(Frame) + n * sizeof(Slot))
-                 : NULL;
-  if (!f) {
-    report(ctx, params, 7, "allocation failed");
-    return NULL;
+  if (n > (SIZE_MAX - sizeof(Chunk) - sizeof(Frame)) / sizeof(Slot))
+    goto oom;
+  size_t bytes = sizeof(Frame) + n * sizeof(Slot);
+  Chunk *chunk = parent ? parent->chunk : NULL;
+  if (!chunk || bytes > chunk->capacity - chunk->used) {
+    Chunk *next = chunk ? chunk->next : NULL;
+    if (!next || next->capacity < bytes) {
+      size_t cap = bytes < 256 * 1024 ? 256 * 1024 : bytes;
+      Chunk *fresh = malloc(sizeof(Chunk) + cap);
+      if (!fresh)
+        goto oom;
+      // Only a popped successor may be replaced by a wider segment.
+      assert(!next || !next->used);
+      fresh->next = next ? next->next : NULL;
+      fresh->capacity = cap;
+      fresh->used = 0;
+      free(next);
+      if (chunk)
+        chunk->next = fresh;
+      next = fresh;
+    }
+    chunk = next;
   }
+  Frame *f = (Frame *)((char *)chunk->data + chunk->used);
+  chunk->used += bytes;
+  memset(f->slots, 0, n * sizeof(Slot));
+  f->parent = parent;
+  f->chunk = chunk;
   f->counts = counts;
   f->n = n;
   for (U i = 0; i < params->n; i++) {
@@ -28,19 +54,40 @@ Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
       f->slots[params->ids[i]] = retain(f, v);
   }
   return f;
+oom:
+  report(ctx, params, 7, "allocation failed");
+  return NULL;
 }
+#if defined(SHIKI_MAIN_RESULT) || defined(SHIKI_MAIN_OPTION)
+static void check_main_result(Slot v);
+#endif
 void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
                      U id, U move_result) {
+  Chunk *chunk = f->chunk;
+  size_t bytes = sizeof(Frame) + f->n * sizeof(Slot);
+  assert(parent == f->parent && (!chunk->next || !chunk->next->used));
+  assert((char *)f + bytes == (char *)chunk->data + chunk->used);
   if (id != UINT32_MAX) {
     Slot v = f->slots[id];
     if (parent)
       parent->slots[call->dst] = move_result ? take(&f->slots[id]) : retain(f, v);
-    else if (out)
+    else if (out) {
       *out = v.word;
+#if defined(SHIKI_MAIN_RESULT) || defined(SHIKI_MAIN_OPTION)
+      check_main_result(v);
+#endif
+    }
   }
   for (size_t i = f->n; i; --i)
     release(f, &f->slots[i - 1]);
-  free(f);
+  chunk->used -= bytes;
+  if (!parent) {
+    while (chunk) {
+      Chunk *next = chunk->next;
+      free(chunk);
+      chunk = next;
+    }
+  }
 }
 // Stage all parameters before dropping anything, including switch payloads.
 // ids = [sources..., destinations..., dead registers...].
@@ -106,21 +153,55 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   int64_t x = a.word, y = b.word, z = 0;
   size_t n = s->n;
   Header *h;
-  char msg[160];
-#ifdef SHIKI_BOOTSTRAP_NUMBERS
-  if ((op >= 60 && op <= 78) || (op == 29 && a.kind == FLOAT64)) {
+  char msg[864];
+  if ((op >= 82 && op <= 106) || (op >= 60 && op <= 78) || (op == 29 && a.kind == FLOAT64)) {
     *out = zero;
     out->kind = op == 60 || op == 77 ? INTEGER :
         op == 29 || op == 65 || op == 73 || op == 75 || op == 78 ? BOOLEAN : FLOAT64;
     out->word = SHIKI_BOOTSTRAP_NUMBERS(op, x, y, s->imm, a.ptr, a.u.len);
     return 0;
   }
-#endif
   if (op >= 22 && op <= 29) {
     *out = zero;
     return scalar(ctx, s, out, op, x, y);
   }
   switch (op) {
+  case 108: exit(x >= 0 && x <= 255 ? (int)x : 1);
+#ifdef SHIKI_PROVIDERS
+  case 107: {
+    extern void shiki_provider_v1_free(ProviderBuffer *);
+    unsigned char *input = malloc(a.u.len ? a.u.len : 1);
+    if (!input) goto oom;
+    U status = 0;
+    for (size_t i = 0; i < a.u.len; ++i) {
+      int64_t byte = ((const Slot *)a.ptr)[i].word;
+      if ((uint64_t)byte > 255) status = 1;
+      input[i] = (unsigned char)byte;
+    }
+    ProviderBuffer reply = {0};
+    if (!status) status = shiki_provider_v1_packet(input, a.u.len, &reply);
+    for (size_t i = 0; i < a.u.len; ++i) ((volatile unsigned char *)input)[i] = 0;
+    free(input);
+    h = reply.len < SIZE_MAX ? allocate(f, reply.len + 1, sizeof(Slot)) : NULL;
+    if (h) {
+      h->len = reply.len + 1;
+      h->depth = 1;
+      for (size_t i = 0; i < h->len; ++i) {
+        h->fields[i] = zero;
+        h->fields[i].kind = INTEGER;
+        h->fields[i].word = i ? reply.data[i-1] : status;
+      }
+    }
+    shiki_provider_v1_free(&reply);
+    if (!h) goto oom;
+    *out = zero;
+    out->kind = ARRAY;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = h->len;
+    return 0;
+  }
+#endif
   case FLOAT64:
   case CHARACTER:
   case UNIT:
@@ -150,12 +231,37 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     } else {
       if (right > SIZE_MAX - left)
         goto oom;
-      h = allocate(f, left + right, 1);
-      if (!h)
-        goto oom;
-      memcpy(h->fields, op == TEXT ? data : a.ptr, left);
-      if (right)
-        memcpy((char *)h->fields + left, b.ptr, right);
+      h = a.owner;
+      size_t total = left + right;
+      if (op == 20 && (s->imm || (moves && moves[0])) && !a.borrowed &&
+          h && h->strong == 1 && a.ptr == h->fields && left == h->text_len) {
+        // Save a self/view offset before realloc invalidates either pointer.
+        int alias = right && b.owner == h;
+        size_t off = alias ? (size_t)((const char *)b.ptr - (char *)h->fields) : 0;
+        if (total > h->capacity) {
+          size_t cap = h->capacity <= SIZE_MAX / 2 ? 2 * h->capacity : total;
+          if (cap < total)
+            cap = total;
+          void *p = realloc(h->fields, cap);
+          if (!p)
+            goto oom;
+          h->fields = p;
+          h->capacity = cap;
+        }
+        if (right)
+          memcpy((char *)h->fields + left,
+                 alias ? (char *)h->fields + off : b.ptr, right);
+        h->text_len = total;
+        memset(&r[s->ids[0]], 0, sizeof(Slot));
+      } else {
+        h = allocate(f, total, 1);
+        if (!h)
+          goto oom;
+        if (left)
+          memcpy(h->fields, op == TEXT ? data : a.ptr, left);
+        if (right)
+          memcpy((char *)h->fields + left, b.ptr, right);
+      }
       out->kind = TEXT;
     }
     out->ptr = h->fields;
@@ -310,9 +416,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   }
   case 31: {
     const char *ops[] = {"==", "!=", "<", "<=", ">", ">="};
-    char lhs[32], rhs[32];
+    char lhs[385], rhs[385];
     snprintf(lhs, sizeof lhs, "%" PRId64, x);
     snprintf(rhs, sizeof rhs, "%" PRId64, y);
+#ifdef SHIKI_BOOTSTRAP_TEXT
+    if (a.kind == FLOAT64)
+      lhs[SHIKI_BOOTSTRAP_TEXT(x, (unsigned char *)lhs, sizeof lhs - 1)] = 0;
+    if (b.kind == FLOAT64)
+      rhs[SHIKI_BOOTSTRAP_TEXT(y, (unsigned char *)rhs, sizeof rhs - 1)] = 0;
+#endif
     snprintf(msg, sizeof msg,
              "assertion failed: left %s right; left: %s, right: %s",
              ops[s->imm],

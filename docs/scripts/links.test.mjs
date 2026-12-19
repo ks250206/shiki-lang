@@ -75,7 +75,7 @@ function checkBackendOracle(report) {
     assert.equal(row.unsupported, 1, target)
     assert.equal(row.coreSucceeded, coreRuns(target), target)
     // Ordinary oracle runs and builds can also select Core automatically.
-    const otherAutoCore = { interpreter: 10, native: 10, wasm: 10, js: 11 }
+    const otherAutoCore = { interpreter: 10, native: 10, wasm: 11, js: 11 }
     assert.equal(row.autoCore, coreRuns(target) + otherAutoCore[target], target)
     assert.equal(row.legacySucceeded, 1 + coreRuns(target), target)
   }
@@ -148,7 +148,7 @@ test('published archives and lockfiles match the tested revision', () => {
   const report = read('dist/conformance.json')
   const page = readFileSync('dist/guide/rc/index.html', 'utf8')
   if (revision) assert.equal(audit.revision, revision)
-  for (const file of ['Cargo.lock', 'crates/shiki-cli/runtime/Cargo.lock', 'docs/package-lock.json', 'editors/vscode/package-lock.json']) {
+  for (const file of ['Cargo.lock', 'docs/package-lock.json', 'editors/vscode/package-lock.json']) {
     const lock = audit.lockfiles[file]
     assert.equal(lock.sha256, hash('../' + file))
     assert.equal(lock.vulnerabilities, 0)
@@ -185,4 +185,19 @@ test('guide contains every feature and its status in doctor order', () => {
   assert.deepEqual(Array.from(enHtml.matchAll(/data-status="(\w+)"/g), m => m[1]),
     features.map(row => row[1]))
   for (const [name] of features) assert.ok(enHtml.includes(name), name)
+})
+
+test('current CLI labels and historical review links survive the site build', () => {
+  const { version } = JSON.parse(readFileSync('../capabilities.json', 'utf8'))
+  for (const locale of ['', 'en/']) {
+    const guide = readFileSync('dist/' + locale + 'guide/rc/index.html', 'utf8')
+    const compatibility = readFileSync('dist/' + locale + 'reference/compatibility/index.html', 'utf8')
+    assert.ok(guide.includes(`shiki ${version}`))
+    assert.ok(compatibility.includes(`>${version}</code>`) ||
+      compatibility.includes(`>shiki ${version}</code>`))
+    for (const ext of ['md', 'json']) {
+      const path = 'specification/reviews/1.44.0-dev.' + ext
+      assert.ok(existsSync('../' + path) && compatibility.includes(`/${path}"`), path)
+    }
+  }
 })

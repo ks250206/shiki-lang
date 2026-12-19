@@ -130,24 +130,15 @@ fn failures_preserve_output() {
     bad["core"]["functions"][0]["blocks"][0]["terminator"] = Value::Null;
     fail(&bad, None, "SHK-B001", "MissingTerminator");
     fail(&request("fn other() {}"), None, "SHK-B001", "emission");
-    // This bootstrap operation has a plain String -> Bool signature.
-    let mut numeric = v.clone();
-    numeric["profile"] = json!("user");
-    let function = &mut numeric["core"]["functions"][0];
-    function["next_value"] = json!(3);
-    let instructions = function["blocks"][0]["instructions"]
-        .as_array_mut()
-        .unwrap();
-    let span = instructions[0]["result"]["span"].clone();
-    instructions.push(json!({
-        "result": {"id": 1, "ty": "String", "span": span},
-        "op": {"Text": "1.0"}
-    }));
-    instructions.push(json!({
-        "result": {"id": 2, "ty": "Bool", "span": span},
-        "op": {"Intrinsic": ["F64Parses", [1]]}
-    }));
-    fail(&numeric, None, "SHK-B001", "bootstrap numeric intrinsic");
+    let mut host = request("fn main() effects { Console } { println(1) }");
+    host["profile"] = json!("user");
+    host["core"]["operations"][0]["item"]["name"] = json!("Process.spawn");
+    fail(
+        &host,
+        None,
+        "SHK-B001",
+        "unsupported operation: Process.spawn",
+    );
     fail(
         &v,
         Some(&tmp.path().join("missing")),

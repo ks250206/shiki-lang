@@ -63,6 +63,21 @@ pub fn host_required() -> bool {
     HOST_REQUIRED.get()
 }
 
+pub fn provider_source(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "std.bytes" => include_str!("providers/bytes.shiki"),
+        "std.compress" => include_str!("providers/compress.shiki"),
+        "std.crypto" => include_str!("providers/crypto.shiki"),
+        "std.exact" => include_str!("providers/exact.shiki"),
+        "std.hash" => include_str!("providers/hash.shiki"),
+        "std.image" => include_str!("providers/image.shiki"),
+        "std.regex" => include_str!("providers/regex.shiki"),
+        "std.time" => include_str!("providers/time.shiki"),
+        "std.wire" => include_str!("providers/wire.shiki"),
+        _ => return None,
+    })
+}
+
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
 /// Output fields follow the declaration order in compiler/shapes.shiki.
 pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
@@ -96,6 +111,15 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
+        "Fs.read_text" if arg(0)?.starts_with("\0provider:") => {
+            let key = &arg(0)?[10..];
+            vec![
+                provider_source(key)
+                    .or_else(|| shiki_syntax::standard_module(key))
+                    .unwrap_or_default()
+                    .into(),
+            ]
+        }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
             shiki_syntax::standard_module(&arg(0)?[5..])
                 .unwrap_or_default()
@@ -113,7 +137,8 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
             let check = match target {
-                "native" | "wasm" => policy::native_policy(path, target),
+                "native" => policy::native_policy(path, target),
+                "wasm" => wasi_policy::arguments(path).map(drop),
                 _ => shiki_interpreter::Policy::load(path)
                     .map(|_| ())
                     .map_err(|e| {
@@ -240,6 +265,20 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     .env("ZERO_AR_DATE", "1");
             }
             let flags = &args[2..];
+            // The companion CLI must route each WASI sample back to this compiler.
+            if arg(1)?.is_empty()
+                && flags.first() == Some(&"bench")
+                && flags.iter().enumerate().any(|(i, flag)| {
+                    let targets = if *flag == "--target" {
+                        flags.get(i + 1).copied()
+                    } else {
+                        flag.strip_prefix("--target=")
+                    };
+                    targets.is_some_and(|list| list.split(',').any(|t| t == "wasm"))
+                })
+            {
+                command.env("SHIKI_STAGE2_BIN", std::env::current_exe()?);
+            }
             if let Some(host) = flags
                 .last()
                 .and_then(|s| s.strip_prefix("--compiler-host="))
@@ -545,6 +584,8 @@ fn verify(args: &[&str]) -> io::Result<bool> {
 
 #[path = "backend/policy.rs"]
 mod policy;
+#[path = "backend/wasi_policy.rs"]
+pub mod wasi_policy;
 
 fn diagnostic(
     code: &str,
@@ -613,7 +654,7 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.persist(path)?;
     Ok(())
 }
-fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
+pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
     use std::process::Command;
     let [target, out, data, map, policy, json, sources, argv @ ..] = flags else {
         return Err(io::Error::other("invalid artifact request"));
@@ -650,7 +691,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             }
             command.arg("--").args(argv);
         }
-        "wasm-gc" => {
+        "wasm-gc" | "wasm" => {
             let bytes = data
                 .as_bytes()
                 .chunks(2)
@@ -659,8 +700,41 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     _ => Err(io::Error::other("odd wasm hex length")),
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            publish(&output, &bytes)?;
-            if run {
+            let bytes = if *target == "wasm" {
+                // A rejected direct module must never reach Wasmtime or be
+                // published. Request host lowering before any guest executes.
+                if !crate::provider_link::imports_providers(&bytes)?
+                    && let Err(e) = wasmparser::Validator::new().validate_all(&bytes)
+                {
+                    if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
+                        return Ok(status(true));
+                    }
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                }
+                crate::provider_link::link(bytes, crate::provider_link::reactor)?
+            } else {
+                bytes
+            };
+            if *target == "wasm" {
+                command = Command::new("wasmtime");
+                command.env_remove("SHIKI_STAGE2_HANDOFF");
+                command.args([
+                    "run",
+                    "-W",
+                    "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+                ]);
+                if json {
+                    command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
+                }
+                if !policy.is_empty() {
+                    let (args, env) = wasi_policy::arguments(policy).map_err(io::Error::other)?;
+                    command.args(args).envs(env);
+                }
+                command
+                    .arg(&output)
+                    .args(argv)
+                    .stdin(std::process::Stdio::inherit());
+            } else if run {
                 fs::create_dir(root.join("wasmgc"))?;
                 fs::create_dir(root.join("javascript"))?;
                 macro_rules! asset {
@@ -682,57 +756,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     .arg(root.join("trap.json"))
                     .arg(std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_default());
             }
-        }
-        "wasm" => {
-            fs::write(root.join("guest.rs"), data)?;
-            let result = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-                .current_dir(root)
-                .args([
-                    "--edition=2024",
-                    "--target",
-                    "wasm32-wasip1",
-                    "-Cpanic=abort",
-                    "-Copt-level=2",
-                    "-Cstrip=symbols",
-                    "-Clink-arg=-zstack-size=33554432",
-                    "-Clink-arg=--export=__stack_pointer",
-                    "guest.rs",
-                    "-o",
-                    "guest.wasm",
-                ])
-                .output()?;
-            if !result.status.success() {
-                return Ok(fields(result));
-            }
-
-            command = Command::new("wasmtime");
-            command.env_remove("SHIKI_STAGE2_HANDOFF");
-            command.arg("run");
-            if !policy.is_empty() {
-                // Stage 0 WASI only accepts random. Never preopen the user's
-                // policy directory or inherit the host environment.
-                let bytes = fs::read(policy)?;
-                let grants: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_slice(&bytes)?;
-                if let Some(key) = grants.keys().find(|key| *key != "random") {
-                    return Err(io::Error::other(format!(
-                        "SHK-I005 invalid policy: WASM programs take only random, not {key}"
-                    )));
-                }
-                let sandbox = root.join("policy");
-                fs::create_dir(&sandbox)?;
-                fs::write(sandbox.join("grants.json"), bytes)?;
-                command.arg(format!("--dir={}::/policy", sandbox.display()));
-            }
-            publish(&output, &fs::read(root.join("guest.wasm"))?)?;
-            command.arg(&output);
-            if json {
-                command.arg("--format=json");
-            }
-            if !policy.is_empty() {
-                command.args(["--policy", "/policy/grants.json", "--"]);
-            }
-            command.args(argv);
+            publish(&output, &bytes)?;
         }
         _ => return Err(io::Error::other("unknown target")),
     }
@@ -806,13 +830,6 @@ fn test_process(command: &mut std::process::Command) -> io::Result<Vec<String>> 
     }
 }
 
-fn fields(output: std::process::Output) -> Vec<String> {
-    vec![
-        output.status.code().unwrap_or(1).to_string(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    ]
-}
 fn status(ok: bool) -> Vec<String> {
     vec![u8::from(!ok).to_string(), String::new(), String::new()]
 }

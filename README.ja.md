@@ -8,7 +8,9 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.44.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[0.6.0 のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
 
 ~~~shiki
 fn main() effects { Console } {
@@ -76,7 +78,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 - `experimental` は試験実装です。API と挙動は変更されることがあります。
 - `partial` は要件の一部を満たし、未達の条件を表に記載した機能です。
 - `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
-- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.44.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.44.0-dev.json) に対象のハッシュを記録しています。
+- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.44.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.44.0-dev.json) に対象のハッシュを記録しています。 旧版名 `1.44.0-dev` は ADR 0317 で SemVer 0.x に移行する前のレビュー記録に残しています。
 
 <!-- capabilities:start -->
 | 機能 | 状態 | 対象範囲 | 検証内容または残る課題 |
@@ -164,16 +166,12 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 
 `shiki check FILE` でインポートを含めて型検査し、`shiki run FILE` で引数なしの main を呼び出します。`shiki test FILE` はテストを実行し、最初の失敗で停止します。`shiki doctor --format json` で[対応表の元データ](capabilities.json)を読めます。[診断](specification/diagnostic.schema.json)には元の UTF-8 のバイト位置が入ります。終了コードは成功が 0、診断が 1、使い方の誤りが 2 です。
 
-標準の実行先はインタプリタです。[単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/)では型検査済み関数を Rust に変換し、rustc と LLVM を使います。Wasm には Node.js 24 も用意します。
+標準の実行先はインタプリタです。配布版の [単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/) は Native で Cranelift と C99 コンパイラを使い、WASI Preview 1 を直接出力します。WASI の実行には Wasmtime を使います。
 
 ~~~sh
-rustup target add wasm32-wasip1
 shiki run examples/hello.shiki --target wasm
 shiki build examples/hello.shiki --target native -o hello
-shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
-
-TOML・YAML、暦、国際化、画像処理を単体ビルドするときは、先に `shiki runtime fetch` で固定された依存を取得してください。以降のビルドはオフラインで行います。`shiki run examples/portable.shiki --target wasm` で試せます。非同期関数、ファイル操作、時計の読み取りにはホストのインタプリタを使います。
 
 GPU 版は `cargo run --locked --features gpu -- run examples/curvature.shiki --target gpu` で試せます。F64 にはネイティブの wgpu で `SHADER_F64` に対応する機器が必要です。
 
