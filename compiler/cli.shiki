@@ -183,7 +183,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       args = args.push(flag.substring(0, 8).unwrap()).push(flag.substring(9, flag.len()).unwrap())
     } else { args = args.push(flag) }
   }
-  if has_policy && action != "run" && action != "check" && action != "build" {
+  if has_policy && action != "run" && action != "check" && action != "build" && action != "bench" {
     return Err("error: unsupported --policy")
   }
   if has_policy && policy == "" {
@@ -234,6 +234,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       } else if path == "" && !arg.starts_with("-") { path = arg } else {
         return Err("unexpected argument " + arg)
       }
+    }
+    if has_policy {
+      return Err("error: unsupported --policy")
     }
     if path == "" { path = if await Fs.exists("shiki.toml")? { "." } else { "main.shiki" } }
     let meta = await Fs.metadata(path)?
@@ -388,8 +391,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
   if !sample.is_empty() && backend == "wasm" {
-    let checked = check.check_package(pkg.sources).map_err(fn(d: resolve.Problem) { d.message })?
-    let bytes = testing.wasi_bench(checked, pkg.files, sample[0], sample[1].to_int().ok_or("invalid warmup")?, sample[2].to_int().ok_or("invalid iterations")?)?
+    let warmup = sample[1].to_int().ok_or("invalid warmup")?
+    let iterations = sample[2].to_int().ok_or("invalid iterations")?
+    let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations) {
+      Ok(bs) => bs,
+      Err(d) if needs_prelude(d) => {
+        let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
+        testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
+      },
+      Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
+    }
     return await service("\0artifact", [backend, "", wasmgc.hex(bytes), "", policy, json.to_string(), ""])
   }
   if action == "prove" {

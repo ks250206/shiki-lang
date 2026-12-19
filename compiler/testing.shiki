@@ -2,6 +2,8 @@ module testing
 
 import ast
 import bench
+import check
+import async_sm
 import wasmgc
 import infer
 import core_json
@@ -48,19 +50,23 @@ fn handles_unstructured_test_failures() {
   }
 }
 
-pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: String, warmup: Int, iterations: Int) -> Result[Array[Int], String] {
-  let p = hir.package(checked, false).map_err(problem)?
-  let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
-  let program = lower.core(hir.Package { functions, ..p }).map_err(problem)?
-  for m in checked.g.modules {
-    for f in m.program.functions {
-      let id = f.signature.name
-      if (name == "" && id.text == "main" && m.file == 0) || (name == m.prefix + id.text && f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" })) {
-        return wasmgc.benchmark(harness(program, m.file, id.span.start), files, warmup, iterations)
+pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String)], name: String, warmup: Int, iterations: Int) -> Result[Array[Int], resolve.Problem] {
+  let checked = check.check_package(sources)?
+  let p = wasmgc.wasi_package(checked)?
+  for f in p.functions {
+    let id = f.function.signature.name
+    if (name == "" && id.text == "main" && f.home == 0) || (name == f.name && f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" })) {
+      let functions = p.functions.iter().map(fn(g: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..g.function }, ..g } }).collect()
+      let program = match lower.reachable(hir.Package { functions, ..p }, f.name) {
+        Ok(core) => harness(core, f.decl.file, id.span.start),
+        // Preserve the direct lowering diagnostic for the CLI's prelude retry.
+        Err(d) if f.asynchronous => async_sm.specialize(checked, f).map_err(fn(ignored: resolve.Problem) { d })?,
+        Err(d) => return Err(d),
       }
+      return wasmgc.benchmark(program, files, warmup, iterations).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
     }
   }
-  Err("SHK-B001 missing WASI benchmark " + name)
+  Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "missing WASI benchmark " + name))
 }
 
 pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {

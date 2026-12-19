@@ -248,6 +248,20 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     .env("ZERO_AR_DATE", "1");
             }
             let flags = &args[2..];
+            // The companion CLI must route each WASI sample back to this compiler.
+            if arg(1)?.is_empty()
+                && flags.first() == Some(&"bench")
+                && flags.iter().enumerate().any(|(i, flag)| {
+                    let targets = if *flag == "--target" {
+                        flags.get(i + 1).copied()
+                    } else {
+                        flag.strip_prefix("--target=")
+                    };
+                    targets.is_some_and(|list| list.split(',').any(|t| t == "wasm"))
+                })
+            {
+                command.env("SHIKI_STAGE2_BIN", std::env::current_exe()?);
+            }
             if let Some(host) = flags
                 .last()
                 .and_then(|s| s.strip_prefix("--compiler-host="))

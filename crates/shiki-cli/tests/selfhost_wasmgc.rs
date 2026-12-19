@@ -390,6 +390,101 @@ fn main() effects { Console } {
         b"Err(\"permission denied: Fs.write_text\")\nErr(\"permission denied: Fs.read_text\")\n"
     );
     assert_eq!(fs::read_to_string(dir.join("data/renamed")).unwrap(), "雪");
+    #[cfg(unix)]
+    {
+        fs::create_dir(dir.join("root:")).unwrap();
+        let rejected = policy("build", r#"{"read_root":"root:"}"#);
+        assert!(!rejected.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rejected.stderr).unwrap()["code"],
+            "SHK-I005"
+        );
+    }
+    fs::write(
+        dir.join("main.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async, Clock } {
+  assert await Clock.now_millis()? > 0
+  Ok(())
+}"#,
+    )
+    .unwrap();
+    let clock = policy("run", r#"{"clock":true}"#);
+    assert!(clock.status.success(), "{clock:?}");
+    for args in [
+        vec!["check", "main.shiki"],
+        vec!["run", "main.shiki", "--target", "interpreter"],
+    ] {
+        let output = Command::new(cli)
+            .current_dir(&dir)
+            .env("SHIKI_STAGE2_BIN", &stage)
+            .args(args)
+            .args(["--policy", "grants.json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let read = r#"{"read_root":"data"}"#;
+    let names = dir.join("data/names");
+    fs::create_dir(&names).unwrap();
+    for name in [".hidden", "alpha.txt", ".a", "zeta.txt", "mid.txt", "b"] {
+        fs::write(names.join(name), "").unwrap();
+    }
+    let mut link = "";
+    if cfg!(unix) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("renamed", dir.join("data/link")).unwrap();
+        link = r#"println((await Fs.metadata("link")?).kind)"#;
+    }
+    fs::write(
+        dir.join("main.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  println(await Fs.list("names")?)
+  println((await Fs.metadata("renamed")?).kind)
+  println((await Fs.metadata("names")?).kind)
+  LINK
+  Ok(())
+}"#
+        .replace("LINK", link),
+    )
+    .unwrap();
+    let listing = policy("run", read);
+    assert!(listing.status.success(), "{listing:?}");
+    let expected =
+        "[\".a\", \".hidden\", \"alpha.txt\", \"b\", \"mid.txt\", \"zeta.txt\"]\nfile\ndirectory\n";
+    assert_eq!(
+        String::from_utf8(listing.stdout).unwrap(),
+        expected.to_owned() + if cfg!(unix) { "symlink\n" } else { "" }
+    );
+    fs::write(
+        dir.join("main.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  println(await Fs.read_text("bytes")?)
+  Ok(())
+}"#,
+    )
+    .unwrap();
+    for bytes in [
+        b"A\xff\xfeB".as_slice(),
+        b"\xc0\x80",
+        b"\xe0\x9f\xbf",
+        b"\xed\xa0\x80",
+        b"\xf0\x8f\xbf\xbf",
+        b"\xf4\x90\x80\x80",
+        b"\xf0\x9f\x92",
+        b"\xc2A",
+    ] {
+        fs::write(dir.join("data/bytes"), bytes).unwrap();
+        let invalid = policy("run", read);
+        assert!(!invalid.status.success(), "{invalid:?}");
+        let d: serde_json::Value = serde_json::from_slice(&invalid.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R011");
+        assert_eq!(d["message"], "bytes: stream did not contain valid UTF-8");
+    }
+    let valid = "a".repeat(32767) + "🦀雪λ";
+    fs::write(dir.join("data/bytes"), &valid).unwrap();
+    let text = policy("run", read);
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(text.stdout, (valid + "\n").as_bytes());
     fs::write(dir.join("grants.json"), r#"{"random":true}"#).unwrap();
     fs::write(
         dir.join("main.shiki"),

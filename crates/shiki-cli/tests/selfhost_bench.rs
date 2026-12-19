@@ -52,6 +52,51 @@ fn main() { assert false }
         assert!(row["medianNs"].as_f64().unwrap() > 0.0);
     }
 
+    fs::write(
+        dir.path().join("cases.shiki"),
+        r#"@bench fn checked() { assert 41.checked_add(1) == Some(42) }
+@bench async fn uses_clock() effects { Async, Clock } {
+  assert (await Clock.now_millis()).unwrap() > 0
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("clock.json"), r#"{"clock":true}"#).unwrap();
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_shiki"));
+    for program in [cli, seed.as_path()] {
+        let mut command = Command::new(program);
+        if program == cli {
+            command.env("SHIKI_STAGE2_BIN", &seed);
+        }
+        let output = command
+            .current_dir(dir.path())
+            .env("SHIKI_BENCH_DRIVER", cli)
+            .env("RUSTC", "/nonexistent/rustc")
+            .env("CARGO", "/nonexistent/cargo")
+            .args([
+                "bench",
+                "cases.shiki",
+                "--target",
+                "wasm",
+                "--policy",
+                "clock.json",
+                "--iterations",
+                "2",
+                "--format=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{program:?} {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = report["benchmarks"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for name in ["checked", "uses_clock"] {
+            assert!(
+                rows.iter()
+                    .any(|r| r["name"] == name && r["samples"] == 10 && r["target"] == "wasm")
+            );
+        }
+    }
     fs::write(dir.path().join("bad.json"), r#"{"ffi":true}"#).unwrap();
     let denied = Command::new(env!("CARGO_BIN_EXE_shiki"))
         .current_dir(dir.path())

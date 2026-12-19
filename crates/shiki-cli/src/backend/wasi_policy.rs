@@ -59,7 +59,7 @@ pub fn arguments(path: &str) -> Result<Vec<String>, String> {
                 .map_err(|e| format!("invalid policy: {name} root: {e}"))?;
             let host = dir
                 .to_str()
-                .filter(|s| dir.is_dir() && !s.contains("::"))
+                .filter(|s| dir.is_dir() && !s.contains("::") && !s.ends_with(':'))
                 .ok_or_else(|| format!("invalid policy: invalid {name} directory"))?;
             args.push(format!("--dir={host}::/{name}"));
             args.push(format!("--env=SHIKI_WASI_{}={fd}", name.to_uppercase()));
