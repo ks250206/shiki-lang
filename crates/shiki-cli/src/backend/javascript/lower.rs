@@ -3218,6 +3218,7 @@ impl Lower<'_> {
             | "is_empty"
             | "get"
             | "first"
+            | "next"
             | "last"
             | "join"
             | "push"

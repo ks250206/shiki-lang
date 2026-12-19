@@ -325,3 +325,9 @@ fn rejects_invalid_literals() {
     assert match format_source(s) { Err(d) => d.code == "SHK-L002", Ok(_) => false }
   }
 }
+
+@test
+fn async_generator_spacing() {
+  let source = "async generator fn items() -> AsyncStream[Int] effects { Async } {\n  yield 1\n}\n"
+  assert format_source(source).unwrap() == source
+}

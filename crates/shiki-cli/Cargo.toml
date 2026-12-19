@@ -202,3 +202,7 @@ path = "tests/selfhost_cli.rs"
 
 [build-dependencies]
 cc = "1"
+
+[[test]]
+name = "streams_and_iter_next"
+path = "tests/streams_and_iter_next.rs"

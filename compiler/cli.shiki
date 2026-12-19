@@ -27,6 +27,7 @@ fn parent(path: String) -> String {
 }
 
 pub struct Package {
+  pub generators: Bool,
   pub sources: Array[(String, String)],
   pub files: Array[(String, String)],
 }
@@ -42,6 +43,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   let mut files: Array[(String, String)] = []
   let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
   let mut seen: Map[String, String] = Map.new()
+  let mut generators = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
     let bundled = key.starts_with("std.")
@@ -71,12 +73,15 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
           break
         } else { continue },
       }
+      for f in tree.functions {
+        if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) { generators = true }
+      }
       if entry != "-" {
         for imp in tree.imports.iter().rev() { pending = pending.push((imp.path, dir)) }
       }
     }
   }
-  Ok(Package { sources, files })
+  Ok(Package { generators, sources, files })
 }
 
 fn problem(d: resolve.Problem) -> String { d.code + " " + resolve.key(d.at) + " " + d.message }
@@ -279,6 +284,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots)?
     }
+    if package.generators && (await Fs.read_text("\0host-backend")).is_ok() {
+      return Ok(())
+    }
     if action == "test" {
       for (_, source) in package.sources {
         if testing.needs_host(source) {
@@ -394,6 +402,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots)?
   } else { await gather(entry, Map.new(), graph.roots)? }
+  if !bootstrap && pkg.generators && (await Fs.read_text("\0host-backend")).is_ok() {
+    return Ok(())
+  }
   if !bootstrap {
     match check.check_package(pkg.sources) {
       Ok(_) => {},

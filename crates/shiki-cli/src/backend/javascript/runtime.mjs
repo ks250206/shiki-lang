@@ -2578,6 +2578,26 @@ function method(ctx, v, op, args, bits, span) {
       for (const item of iterable(v, ctx)) if (i++ === a) return some(item);
       return none();
     }
+    case "next": {
+      if (v.snapshotArray) {
+        const xs = v.snapshotArray, i = v.snapshotIndex;
+        if (i === xs.length) return variant("@tuple", [none(), v], span);
+        const tail = {
+          [depth]: v[depth], limit: BigInt(xs.length - i - 1),
+          snapshotArray: xs, snapshotIndex: i + 1,
+          *iterate() { for (let j = i + 1; j < xs.length; j++) yield xs[j]; },
+          *backward() { for (let j = xs.length; j > i + 1;) yield xs[--j]; }
+        };
+        return variant("@tuple", [some(xs[i]), tail], span);
+      }
+      const head = method(ctx, v, "first", [], bits, span);
+      if (head.tag === "None") return variant("@tuple", [head, v], span);
+      const source = v.snapshotSource ?? v, offset = (v.snapshotOffset ?? 0n) + 1n;
+      const tail = method(ctx, source, "skip", [offset], bits, span);
+      tail.snapshotSource = source;
+      tail.snapshotOffset = offset;
+      return variant("@tuple", [head, tail], span);
+    }
     case "first": case "last": case "reduce": {
       let result, found = false;
       for (const x of iterable(v, ctx)) {
@@ -2589,6 +2609,7 @@ function method(ctx, v, op, args, bits, span) {
       return found ? some(result) : none();
     }
     case "entries": case "iter": case "keys": case "values": return {
+      snapshotArray: op === "iter" && Array.isArray(v) ? v : undefined, snapshotIndex: 0,
       [depth]: v[depth], limit: op === "entries" ? undefined : BigInt(v.length ?? v.size),
       backward: Array.isArray(v) ? function*() {
         for (let i = v.length; i > 0;) yield v[--i];

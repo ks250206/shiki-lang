@@ -27,6 +27,7 @@ mod plot_export;
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
+mod streams;
 mod testing;
 #[cfg(not(target_family = "wasm"))]
 mod wit_bindings;
@@ -1960,7 +1961,7 @@ fn load(
         None => fs::read_to_string(&project.entry)
             .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?,
     };
-    let result = load_source(project, sources, source, prelude);
+    let result = load_source(project, sources, streams::lower(source)?, prelude);
     #[cfg(not(target_family = "wasm"))]
     if project.loose {
         return result.map_err(|mut d| {

@@ -690,6 +690,7 @@
     "Iterator[T].max_by_key": "fn(fn(T) -> K) -> Option[T]",
     "Iterator[T].min_by": "fn(fn(T, T) -> Int) -> Option[T]",
     "Iterator[T].min_by_key": "fn(fn(T) -> K) -> Option[T]",
+    "Iterator[T].next": "fn() -> (Option[T], Iterator[T])",
     "Iterator[T].nth": "fn(Int) -> Option[T]",
     "Iterator[T].partition": "fn(fn(T) -> Bool) -> (Array[T], Array[T])",
     "Iterator[T].position": "fn(fn(T) -> Bool) -> Option[Int]",

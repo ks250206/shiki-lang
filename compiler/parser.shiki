@@ -2970,6 +2970,7 @@ fn test_prefix_error(p: Input, at: Int) -> Option[Diagnostic] {
     return Some(error(p.ts[i + 1], p.w[i] + " must be followed by fn and cannot be a test"))
   }
   if p.w[i] == "async" || p.w[i] == "generator" {
+    if p.w[i] == "async" && p.w[i + 1] == "generator" { i += 1 }
     i += 1
     if p.w[i] != "fn" {
       return Some(error(p.ts[i], "expected 'fn'"))

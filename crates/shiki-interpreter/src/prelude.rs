@@ -84,6 +84,7 @@ pub const METHODS: &[&str] = &[
     "find",
     "find_map",
     "first",
+    "next",
     "flat_map",
     "flatten",
     "floor",
@@ -1502,6 +1503,13 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             };
             (vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))], result)
         }
+        (Iterator(t), "next") => (
+            vec![],
+            Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![Ty::Option(t.clone()), ty.clone()],
+            ),
+        ),
         (Iterator(t), "first" | "last") => (vec![], Ty::Option(t.clone())),
         (Iterator(_), "count") => (vec![], Int),
         (Iterator(t), "reduce") => (
