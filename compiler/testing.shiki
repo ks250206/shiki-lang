@@ -2,7 +2,7 @@ module testing
 
 import ast
 import bench
-import check
+import infer
 import core_json
 import hir
 import ir
@@ -47,8 +47,7 @@ fn handles_unstructured_test_failures() {
   }
 }
 
-pub async fn run(sources: Array[(String, String)], files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
-  let checked = check.check_package(sources).map_err(problem)?
+pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
   let p = hir.package(checked, false).map_err(problem)?
   let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
   let program = lower.core(hir.Package { functions, ..p }).map_err(problem)?

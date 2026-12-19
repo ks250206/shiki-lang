@@ -33,10 +33,6 @@ pub struct Package {
 
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
-async fn load(entry: String) -> Result[Package, String] effects { Async, FileSystem, Console } {
-  await overlay(entry, Map.new())
-}
-
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console } {
   await gather(entry, docs, Map.new())
 }
@@ -44,11 +40,12 @@ pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package
 async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console } {
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
-  let mut pending = [("@", parent(entry))]
+  let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
   let mut seen: Map[String, String] = Map.new()
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
-    let (dir, base) = packages.module_base(roots, key, owner)
+    let bundled = key.starts_with("std.")
+    let (dir, base) = packages.module_base(roots, key, if bundled { "" } else { owner })
     pending = pending.iter().take(pending.len() - 1).collect()
     if seen.get(key).unwrap_or(dir) != dir {
       return Err("ambiguous module " + key)
@@ -57,12 +54,16 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       seen = seen.insert(key, dir)
       let mut path = entry
       let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
-      if key == "std.bench" { logical = "std/bench.shiki" } else if key != "@" {
-        logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
+      if bundled { logical = base + ".shiki";
+        path = logical
+      } else if key != "@" {
+        logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
       }
-      let source = if key == "std.bench" { await Fs.read_text("\0bench")? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
-      sources = sources.push((key, source))
+      let source = if bundled { await Fs.read_text("\0std:" + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      if bundled && source == "" { continue }
+      let qualified = if !bundled && dir != owner && key.contains(".") { key + "\0" + base.replace("/", ".") } else { key }
+      sources = sources.push((qualified, source))
       files = files.push((if docs.is_empty() && roots.is_empty() { logical } else { path }, source))
       let tree = match parser.parse_syntax(source) {
         Ok(t) => t,
@@ -105,12 +106,14 @@ fn position(text: String, offset: Int) -> (Int, Int) {
   let mut line = 1
   let mut column = 1
   let mut byte = 0
+  let mut cr = false
   for c in text.chars() {
     if byte >= offset { break }
     byte += sourcemap.utf8_len(c)
-    if c == '\n' { line += 1;
+    if c == '\n' || c == '\r' { if !cr || c != '\n' { line += 1 }
       column = 1
     } else { column += 1 }
+    cr = c == '\r'
   }
   (line, column)
 }
@@ -149,20 +152,23 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       argv = raw.iter().skip(k).collect()
       break
     } else if flag == "--locked" { locked = true } else if flag == "--policy" {
+      if has_policy {
+        return Err("error: duplicate --policy")
+      }
       has_policy = true
       policy = raw.get(k).ok_or("error: missing policy")?
       k += 1
-    } else if flag.starts_with("--policy=") { has_policy = true;
-      policy = flag.substring(9, flag.len()).unwrap()
+    } else if flag.starts_with("--policy=") {
+      return Err("error: expected --policy FILE")
     } else if flag.starts_with("--target=") || flag.starts_with("--format=") {
       args = args.push(flag.substring(0, 8).unwrap()).push(flag.substring(9, flag.len()).unwrap())
     } else { args = args.push(flag) }
   }
-  if has_policy {
-    if policy == "" {
-      return Err("error: missing policy")
-    }
-    let _ = await Fs.read_text("\0policy:" + policy)?
+  if has_policy && action != "run" && action != "check" {
+    return Err("error: unsupported --policy")
+  }
+  if has_policy && policy == "" {
+    return Err("error: missing policy")
   }
   if action == "fmt" {
     return await format_files(args)
@@ -179,13 +185,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let arg = args[index]
       index += 1
       if arg == "--format=json" || arg == "--format=text" { json = arg == "--format=json" } else if arg == "--filter" || arg == "--format" || (["--iterations", "--warmup", "--baseline", "--target"].contains(arg) && action == "bench") {
-        let value = args.get(index).ok_or("missing value for " + arg)?
+        let value = args.get(index).ok_or("error: missing value for " + arg)?
         index += 1
         if arg == "--target" {
           if value != "native" {
             // Multi-engine benchmark reports use the companion CLI.
             let driver = await Fs.read_text("\0bench-driver")?
-            let result = await Process.spawn(driver, args, "", [], "")?
+            let result = await Process.spawn(driver, raw, "", [], "")?
             print(result.stdout)
             if result.stderr != "" { await Cli.stderr(result.stderr)? }
             if result.code != 0 { await Cli.exit(result.code) }
@@ -194,23 +200,23 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         } else if arg == "--warmup" {
           warmup = value.to_int().unwrap_or(-1)
           if warmup < 0 || warmup > 10000 {
-            return Err("expected 0..10000 warmup calls")
+            return Err("error: expected 0..10000 warmup calls")
           }
         } else if arg == "--baseline" {
           baseline = bench.read_baseline(await Fs.read_text(value)?)?
         } else if arg == "--filter" { pattern = Some(value) } else if arg == "--iterations" {
           iterations = value.to_int().unwrap_or(0)
           if iterations < 1 || iterations > 10000 {
-            return Err("expected 1..10000 iterations")
+            return Err("error: expected 1..10000 iterations")
           }
         } else if value == "json" || value == "text" { json = value == "json" } else {
-          return Err("expected json or text")
+          return Err("error: expected json or text")
         }
       } else if path == "" && !arg.starts_with("-") { path = arg } else {
         return Err("unexpected argument " + arg)
       }
     }
-    if path == "" { path = "main.shiki" }
+    if path == "" { path = if await Fs.exists("shiki.toml")? { "." } else { "main.shiki" } }
     let meta = await Fs.metadata(path)?
     let manifest = path.replace("\\", "/").split("/").last().unwrap() == "shiki.toml"
     let mut primary = ""
@@ -224,8 +230,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let source = await testing.directory(root, primary)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
       await gather(entry, Map.new().insert(entry, source), graph.roots)?
-    } else { await load(path)? }
-    let ok = await testing.run(package.sources, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
+    } else {
+      let graph = await packages.open(path, locked)?
+      await gather(graph.entry, Map.new(), graph.roots)?
+    }
+    let checked = check.check_package(package.sources).map_err(fn(d) { diagnostic(d, package.files, path, json) })?
+    let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
   }
@@ -246,6 +256,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   while i < args.len() {
     let arg = args[i]
     i += 1
+    if (arg == "--target" && action != "build" && action != "run") || (["-o", "--emit", "--save-temps", "--sourcemap", "--profile", "--compiler-host"].contains(arg) && action != "build") || (["--filter", "--timeout-ms"].contains(arg) && action != "prove") {
+      return Err("error: unexpected argument " + arg)
+    }
+    if ["--cc", "--target-env", "--staging-prefix"].contains(arg) && action != "build" && action != "run" {
+      return Err("error: unexpected argument " + arg)
+    }
     if arg == "--sourcemap" { continue }
     if ["--target", "--format", "--timeout-ms", "--filter", "-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit", "--profile", "--compiler-host"].contains(arg) {
       let value = args.get(i).ok_or("error: missing value for " + arg)?
@@ -277,17 +293,17 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if entry == "" && await Fs.exists("shiki.toml")? { entry = "." }
   if entry == "" || !["host", "msvc"].contains(target) || !["core", "core-json", "clif", "obj", "exe"].contains(emit) {
-    return Err("expected entry and valid --emit / --target-env")
+    return Err("error: expected entry and valid --emit / --target-env")
   }
   if action == "run" && (emit != "exe" || out != "") {
-    return Err("run requires executable output in a temporary directory")
+    return Err("error: run requires executable output in a temporary directory")
   }
   if save != "" && (action != "build" || emit != "exe" || save == out) {
-    return Err("--save-temps requires build and a separate new directory")
+    return Err("error: --save-temps requires build and a separate new directory")
   }
   let bootstrap = profile == "compiler-bootstrap"
   if (!bootstrap && (profile != "user" || host != "")) || (bootstrap && (action != "build" || host == "")) {
-    return Err("SHK-B001 compiler-bootstrap requires build --profile compiler-bootstrap --compiler-host LIB")
+    return Err("error: SHK-B001 compiler-bootstrap requires build --profile compiler-bootstrap --compiler-host LIB")
   }
   if bootstrap && !(await Fs.exists(host)?) {
     return Err("SHK-B002 missing compiler host")
@@ -298,15 +314,30 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !["native", "jit", "js", "wasm-gc", "wasm"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
     return Err("error: invalid target, timeout or output options")
   }
+  if !["native", "js"].contains(backend) && !argv.is_empty() {
+    return Err("error: target does not accept arguments")
+  }
+  if has_policy {
+    if backend == "jit" || backend == "wasm-gc" {
+      return Err("error: unsupported --policy")
+    }
+  }
+  let project = entry != "-" && !entry.ends_with(".shiki")
   let graph = await packages.open(entry, locked)?
-  if entry != graph.entry && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
+  if project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
     return Err("expected src/main.shiki")
   }
   entry = graph.entry
-  let pkg = await gather(entry, Map.new(), graph.roots)?
+  let pkg = if project && action == "check" {
+    let root = parent(entry)
+    let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
+    let synthetic = root + "(directory)"
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots)?
+  } else { await gather(entry, Map.new(), graph.roots)? }
   if !bootstrap {
     let _ = check.check_package(pkg.sources).map_err(fn(d) { diagnostic(d, pkg.files, entry, json) })?
   }
+  if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
   if action == "prove" {
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)
   }
@@ -314,7 +345,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Ok(())
   }
   if action == "build" && out == "" && emit == "exe" && !bootstrap {
-    let stem = if entry.ends_with(".shiki") { entry.substring(0, entry.len() - 6).unwrap() } else { "main" }
+    let stem = if project { await Fs.read_text("\0target:" + graph.roots.get("src:").unwrap())? } else if entry.ends_with(".shiki") { entry.substring(0, entry.len() - 6).unwrap() } else { "main" }
     out = stem + if backend == "js" { ".js" } else if backend == "native" { "" } else { ".wasm" }
   }
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
@@ -325,7 +356,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let mut map = ""
     if backend == "js" {
       if out != "" && !out.ends_with(".js") && !out.ends_with(".mjs") {
-        return Err("expected a .js or .mjs output file")
+        return Err("error: expected a .js or .mjs output file")
       }
       let file = if out == "" { "program.mjs" } else { out.replace("\\", "/").split("/").last().unwrap() }
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
@@ -358,7 +389,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       data = core_rust.emit(inputs)?
     }
-    return await service("\0artifact", [backend, out, data, map, policy].concat(argv))
+    return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if json && backend == "wasm-gc" { core_json.source_list(pkg.files) } else { "" }].concat(argv))
   }
   let mut files = pkg.files
   let program = if bootstrap {
@@ -378,7 +409,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if prefix == "" { prefix = parent(out) + ".shiki" }
   let request = if emit == "core" { "" } else { core_json.request(program, files, bootstrap) }
   if backend == "jit" {
-    return await service("\0jit", [request])
+    return await service("\0jit", [request, json.to_string()])
   }
   if emit == "core" || emit == "core-json" {
     let text = if emit == "core" { dump.core(program) } else { request }
@@ -408,7 +439,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     let exe = dir + "/app.exe"
     (await link.build(request, ["link", exe, cc, target, prefix, emit, plan]))?
-    let result = await Process.spawn(exe, argv, "", [], "")?
+    let mut flags: Array[String] = []
+    if json { flags = flags.push("--format=json") }
+    if has_policy { flags = flags.push("--policy").push(policy) }
+    if !argv.is_empty() { flags = flags.push("--").concat(argv) }
+    let result = await Process.spawn(exe, flags, "", [], "")?
     print(result.stdout)
     if result.stderr != "" { await Cli.stderr(result.stderr)? }
     if result.code != 0 {
@@ -418,7 +453,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Ok(())
   }
   if out == "" && emit != "clif" {
-    return Err("missing -o output")
+    return Err("error: missing -o output")
   }
   let mut options = ["link", out, cc, target, prefix, emit, plan]
   if save != "" { options = options.push(save).push(dump.core(program)) }

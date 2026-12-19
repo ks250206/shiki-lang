@@ -55,7 +55,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     Some(s) => s,
     None => "lex",
   }
-  if ["help", "--help", "-h"].contains(stage) || args.get(1).unwrap_or("") == "--help" {
+  if ["help", "--help", "-h"].contains(stage) || ["-h", "--help"].contains(args.get(1).unwrap_or("")) {
     println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target native|jit|js|wasm-gc|wasm  -o FILE  --locked\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
     return Ok(())
   }
@@ -66,7 +66,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
   if stage == "lsp" {
     return await lsp.serve()
   }
-  if stage == "prove" || stage == "test" || stage == "bench" || stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && args.len() > 1) {
+  if stage == "prove" || stage == "test" || stage == "bench" || stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && (args.len() > 1 || (stage == "check" && await Fs.exists("shiki.toml")?))) {
     match await cli.command(args) {
       Ok(()) => return Ok(()),
       Err(message) => {

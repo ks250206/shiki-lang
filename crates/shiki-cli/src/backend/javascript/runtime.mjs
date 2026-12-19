@@ -15,7 +15,18 @@ function reportFailure(e, sources, shifted = []) {
   // A moved copy of source text (ADR 0161) reports where the text is.
   const moved = shifted.find(([f, lo, hi]) => f === file && lo <= start && start <= hi);
   if (moved) start = start - moved[1] + moved[3];
-  writeError(locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n");
+  if (globalThis.process?.env?.SHIKI_DIAGNOSTIC_FORMAT === "json" && sources[file]) {
+    const end = start + Number(e.span.split(":")[2]) - Number(e.span.split(":")[1]);
+    const position = byte => locate(sources, file, byte, "").split(":").slice(-2).map(Number);
+    const [line, column] = position(start);
+    const [endLine, endColumn] = position(end);
+    const message = e.message.slice((e.span + ": error[" + e.code + "]: ").length);
+    writeError(JSON.stringify({code: e.code, column, endColumn, endLine, line, message,
+      schemaVersion: 1, severity: "error", span: {endByte: end, file: sources[file][0], startByte: start},
+      suggestedFixes: []}) + "\n");
+  } else {
+    writeError(locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n");
+  }
   if (globalThis.process) globalThis.process.exitCode = 1;
 }
 // The stack of the thread that runs a program, in MiB: the interpreter's

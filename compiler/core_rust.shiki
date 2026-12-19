@@ -586,7 +586,7 @@ pub fn emit_shifted(files: Array[(String, String, String)], shifted: Array[(ir.S
   }
   out += main_code + "static SHIKI_SOURCES:&[(&str,&[u32],&[(u32,u8)],u32)]=&["
   for m in h.g.modules {
-    for (key, path, text) in files { if key == m.path { out += source_row(path, text) } }
+    for (key, path, text) in files { if key.split("\0")[0] == m.path { out += source_row(path, text) } }
   }
   out += "];\nstatic SHIKI_SHIFTED:&[(usize,usize,usize,usize)]=&["
   for (r, offset) in shifted {

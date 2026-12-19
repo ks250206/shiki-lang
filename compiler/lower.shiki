@@ -2147,6 +2147,9 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
         continue
       }
     }
+    // Imported standard modules can contain contracts or host operations
+    // unrelated to the target. Queue their callees on demand like the prelude.
+    if root.is_none() && p.g.modules[f.home].path.starts_with("std.") { continue }
     let named = match root {
       Some(n) => p.functions[i].name == n || p.functions[i].name == "@::" + n,
       None => true,
@@ -2205,6 +2208,17 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
     return Err(Problem { message, ..errors[0] })
   }
   let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, adts: p.table.items }
+  // Standard modules can introduce trailing record types used only by
+  // unrequested functions. Drop that suffix only if all Core references
+  // remain valid, without renumbering any retained type.
+  let mut count = program.adts.len()
+  while count > 0 && program.adts[count - 1].item.name.starts_with("std.") { count -= 1 }
+  if count < program.adts.len() {
+    let trimmed = ir.Program { adts: program.adts[0..<count], ..program }
+    if verify.verify(trimmed).is_empty() {
+      return Ok(trimmed)
+    }
+  }
   let violations = verify.verify(program)
   if !violations.is_empty() {
     return Err(hir.reject(ir.synthetic(), "verification " + verify.violation_text(violations[0])))

@@ -9,7 +9,7 @@ pub struct Graph {
 
 pub async fn open(path: String, locked: Bool) -> Result[Graph, String] effects { Async, FileSystem } {
   let mut roots: Map[String, String] = Map.new()
-  if path == "-" || path.ends_with(".shiki") {
+  if path == "-" {
     return Ok(Graph { entry: path, roots })
   }
   let normal = path.replace("\\", "/")
