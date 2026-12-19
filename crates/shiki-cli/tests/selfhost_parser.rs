@@ -8,6 +8,16 @@ use shiki_syntax::{format_source, parse_syntax};
 
 #[test]
 fn program_and_formatting_corpus() {
+    // The Rust reference recursively visits deeply nested compiler sources.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(compare_corpus)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn compare_corpus() {
     let mut paths = vec![];
     for folder in ["examples", "tests/conformance", "compiler"] {
         shiki_files(&root().join(folder), &mut paths);

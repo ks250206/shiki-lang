@@ -1,0 +1,176 @@
+module shapes
+
+import ir
+import ast
+import types
+import types.{Ty}
+import resolve
+
+pub struct Table { pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+
+fn key(t: Ty) -> String {
+  match t {
+    Ty.TyOption(_) => "Option",
+    Ty.TyResult(_, _) => "Result",
+    Ty.TyNamed(n, args) => if n == types.TUPLE { n + args.len().to_string() } else { n },
+    _ => "",
+  }
+}
+
+fn reserve(table: Table, t: Ty) -> Table {
+  let name = key(t)
+  let mut ids = table.ids
+  if name != "" && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
+  let mut out = Table { ids, ..table }
+  for a in types.parts(t) { out = reserve(out, a) }
+  out
+}
+
+pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
+  let mut ops: Set[Int] = Set.new()
+  for label in r.labels {
+    if label == "Console" {
+      for i in 0..<3 { ops = ops.insert(i) }
+    } else if let Some(index) = table.operations.get(label) {
+      ops = ops.insert(index)
+    } else {
+      return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core effect " + label))
+    }
+  }
+  if r.tail.is_some() {
+    return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "open effect row"))
+  }
+  Ok(ir.Effects { operations: ops, tail: None })
+}
+
+pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
+  match t {
+    Ty.TyDyn(n) if table.traits.contains_key(n) => return Ok(ir.Ty.Dyn(table.traits.get(n).unwrap(), [])),
+    Ty.TyInt => return Ok(ir.Ty.Int),
+    Ty.TyUnit => return Ok(ir.Ty.Unit),
+    Ty.TyBool => return Ok(ir.Ty.Bool),
+    Ty.TyString => return Ok(ir.Ty.String),
+    Ty.TyChar => return Ok(ir.Ty.Char),
+    Ty.TyStrView => return Ok(ir.Ty.StrView),
+    Ty.TyF64 => return Ok(ir.Ty.F64),
+    Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
+    Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
+    Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
+      let mut inputs: Array[ir.Ty] = []
+      for a in ps { inputs = inputs.push(lower(table, a, generics, at)?) }
+      return Ok(ir.Ty.Function(inputs, lower(table, r, generics, at)?, row(table, eff, at)?))
+    },
+    Ty.TyParam(n) => {
+      for i in 0..<generics.len() { if generics[i] == n {
+        return Ok(ir.Ty.Param(i))
+      }
+      }
+    },
+    _ => (),
+  }
+  if let Some(id) = table.ids.get(key(t)) {
+    let mut args: Array[ir.Ty] = []
+    for a in types.parts(t) { args = args.push(lower(table, a, generics, at)?) }
+    return Ok(ir.Ty.Adt(id, args))
+  }
+  Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t)))
+}
+
+fn generated(name: String) -> ir.Named { ir.Named { name, span: ir.synthetic() } }
+
+fn field(name: String, i: Int) -> ir.Field { ir.Field { item: generated(name), ty: ir.Ty.Param(i) } }
+
+fn builtin(name: String) -> ir.Adt {
+  let mut params = [generated("T")]
+  let mut variants: Array[ir.Variant] = []
+  if name == "Option" {
+    variants = [ir.Variant { item: generated("None"), fields: [] }, ir.Variant { item: generated("Some"), fields: [field("0", 0)] }]
+  } else {
+    params = params.push(generated("E"))
+    variants = [ir.Variant { item: generated("Ok"), fields: [field("0", 0)] }, ir.Variant { item: generated("Err"), fields: [field("0", 1)] }]
+  }
+  ir.Adt { module_id: 0, item: generated(name), params, shape: ir.Shape.Enum(variants) }
+}
+
+fn named(file: Int, n: ast.Name) -> ir.Named {
+  ir.Named { name: n.text, span: ir.Span { file, start: n.span.start, end: n.span.end } }
+}
+
+fn fields(table: Table, g: resolve.Globals, m: Int, names: Array[String], fs: Array[ast.Field]) -> Result[Array[ir.Field], resolve.Problem] {
+  let mut out: Array[ir.Field] = []
+  for f in fs {
+    let item = named(g.modules[m].file, f.name)
+    let ty = lower(table, resolve.lower(g, m, names, f.ty)?, names, item.span)?
+    out = out.push(ir.Field { item, ty })
+  }
+  Ok(out)
+}
+
+pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
+  if g.modules.len() == 1 { name } else { g.modules[home].path + "::" + name }
+}
+
+fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
+  if name == "Option" || name == "Result" {
+    return Ok(builtin(name))
+  }
+  let mut params: Array[ir.Named] = []
+  if name.starts_with(types.TUPLE) {
+    let mut fs: Array[ir.Field] = []
+    for i in 0..<name[types.TUPLE.len()..<name.len()].to_int().unwrap() {
+      params = params.push(generated("T" + i.to_string()))
+      fs = fs.push(field(i.to_string(), i))
+    }
+    return Ok(ir.Adt { module_id: 0, item: generated(types.TUPLE), params, shape: ir.Shape.Record(fs) })
+  }
+  for i in 0..<g.modules.len() {
+    let m = g.modules[i]
+    let module_id = modules.get(m.file).unwrap_or(0)
+    for r in m.program.structs {
+      if m.prefix + r.name.text != name { continue }
+      if r.affine {
+        return Err(resolve.problem("SHK-B001", resolve.Loc { file: m.file, start: r.name.span.start, end: r.name.span.end }, "unsupported Core record"))
+      }
+      for a in r.generics { params = params.push(named(m.file, a.name)) }
+      let fs = fields(table, g, i, resolve.generic_names(r.generics), r.fields)?
+      return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, r.name.text), ..named(m.file, r.name) }, params, shape: ir.Shape.Record(fs) })
+    }
+    for e in m.program.enums {
+      if m.prefix + e.name.text != name { continue }
+      for a in e.generics { params = params.push(named(m.file, a.name)) }
+      let mut vs: Array[ir.Variant] = []
+      for v in e.variants {
+        let fs = fields(table, g, i, resolve.generic_names(e.generics), v.fields)?
+        vs = vs.push(ir.Variant { item: named(m.file, v.name), fields: fs })
+      }
+      return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, e.name.text), ..named(m.file, e.name) }, params, shape: ir.Shape.Enum(vs) })
+    }
+  }
+  Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
+}
+
+pub fn collect(g: resolve.Globals, modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+  let mut traits: Map[String, Int] = Map.new()
+  for m in g.modules {
+    for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
+  }
+  let mut operations: Map[String, Int] = Map.new()
+  for m in g.modules {
+    for op in m.program.operations { operations = operations.insert(op.name.text, operations.len() + 3) }
+  }
+  let mut table = Table { operations, traits, ids: Map.new(), items: [] }
+  for m in g.modules {
+    for r in m.program.structs {
+      if !r.invariants.is_empty() { table = reserve(table, Ty.TyNamed(m.prefix + r.name.text, [])) }
+    }
+  }
+  for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
+    table = reserve(table, t)
+  }
+  let mut names: Array[(String, Int)] = []
+  for pair in table.ids.iter() { names = names.push(pair) }
+  for (name, _) in names.sort_by_key(fn(x: (String, Int)) { x.1 }) {
+    table = Table { items: table.items.push(declaration(table, g, modules, name)?), ..table }
+  }
+  Ok(table)
+}

@@ -681,7 +681,7 @@ fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr])
 // of type arguments; an undeclared name is unknown.
 fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: String, args: Array[TypeExpr]) -> Result[Ty, Problem] {
   let count = args.len()
-  if count == 0 && ["WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort"].contains(text) {
+  if count == 0 && ["WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
     return Ok(Ty.TyNamed(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")

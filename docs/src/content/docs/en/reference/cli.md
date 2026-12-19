@@ -77,6 +77,17 @@ The stage covers scopes and shadowing, imports and visibility, duplicate declara
 
 The self-hosted checker runs without a solver. `check.obligations(sources)` returns source descriptors after successful checking. `solver.encode` writes one UTF-8 record per clause as `vc1 file owner kind expression start end`. The expression index refers to the same module arena. The Rust `shiki prove` command builds verification conditions separately. Its default Z3 path runs `z3 -smt2 <file>` with an SMT-LIB timeout and a shared wall-clock budget. It reads at most 1 MiB of stdout. A timeout, an error or `unknown` cannot prove a condition. This process boundary provides no memory sandbox. See ADR 0295 for the protocol and trust assumptions.
 
+### Experimental HIR and Core lowering
+
+The self-hosted `lower` stage expands and checks one source file, specializes functions, and verifies the resulting Core program before printing its unoptimized `shiki-core v1` dump.
+
+```sh
+shiki run compiler/main.shiki --stdin -- lower < tests/conformance/option.shiki
+cargo test --locked -p shiki-cli --test selfhost_lower
+```
+
+Use `lower.package` with an array of path and source pairs for imports. The entry path is `@`. A failure prints one `! code file:start:end message` line. Unsupported lowering reports `SHK-B001`. The #497 suite compares exact dumps, runs both verifiers and compares CoreVm output and traps for executable cases. [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
+
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.

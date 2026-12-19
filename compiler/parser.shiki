@@ -2875,7 +2875,7 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
     let member = p.w[i + 1]
     let scoped = owner + "@" + member
     let label = if p.shared.contains(member) && !n.text.contains("::") { scoped } else { member }
-    let builtin = ["Map", "Set", "SortedMap", "SortedSet", "Deque", "EnumMap", "EnumSet", "Array", "Char", "Int", "F64", "Soa", "BinaryHeap", "Csv", "Json", "Toml", "Yaml", "Io", "Udp", "Task", "Serial", "Tcp", "Http", "WebSocket", "Rpc", "EventStore", "Sql", "Cli", "Fs", "Clock", "Calendar", "Raster", "C", "Wit", "Ai", "Channel", "Gc", "Mutex", "Semaphore", "Atomic", "Cell", "Dns", "Smtp", "Sys", "Signal", "Https", "Http2", "Http3", "Env", "Uuid", "Random", "Crypto", "Bytes", "Compress", "WebFormat", "Hash", "Digest", "Ident", "Regex", "Safetensors", "SciFormat", "Linear", "Cnn", "Eis", "BigInt", "BigFloat", "Decimal", "Rational", "Interval", "Plot", "WebRtc", "Console"].contains(owner)
+    let builtin = ["Map", "Set", "SortedMap", "SortedSet", "Deque", "EnumMap", "EnumSet", "Array", "Char", "Int", "F64", "Soa", "BinaryHeap", "Csv", "Json", "Toml", "Yaml", "Io", "Udp", "Task", "Serial", "Tcp", "Http", "WebSocket", "Rpc", "EventStore", "Sql", "Cli", "Process", "Fs", "Clock", "Calendar", "Raster", "C", "Wit", "Ai", "Channel", "Gc", "Mutex", "Semaphore", "Atomic", "Cell", "Dns", "Smtp", "Sys", "Signal", "Https", "Http2", "Http3", "Env", "Uuid", "Random", "Crypto", "Bytes", "Compress", "WebFormat", "Hash", "Digest", "Ident", "Regex", "Safetensors", "SciFormat", "Linear", "Cnn", "Eis", "BigInt", "BigFloat", "Decimal", "Rational", "Interval", "Plot", "WebRtc", "Console"].contains(owner)
     if p.const_names.contains(owner) || member == "zero" && (owner == "Int" || owner == "F64") {
       return n
     }

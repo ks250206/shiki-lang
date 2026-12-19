@@ -1,0 +1,73 @@
+module mono
+
+import shapes
+import hir
+import ir
+import types
+import types.{Ty}
+import resolve
+
+pub struct Lift { pub id: Int, pub target: Int, pub captures: Array[(String, ir.Ty, ir.Span)] }
+pub struct Job { pub declaration: Option[(Int, Int)], pub lifted: Option[Lift], pub source: Int, pub args: Array[Ty] }
+
+pub fn close(p: hir.Package, t: Ty, at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
+  shapes.lower(p.table, t, [], at)
+}
+
+fn bind(t: Ty, actual: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
+  if let Ty.TyParam(n) = t {
+    return env.insert(n, actual)
+  }
+  let ps = types.parts(t)
+  let xs = types.parts(actual)
+  let mut out = env
+  if ps.len() == xs.len() {
+    for i in 0..<ps.len() { out = bind(ps[i], xs[i], out) }
+  }
+  out
+}
+
+fn measure(t: Ty, depth: Int) -> Int {
+  if depth > 32 {
+    return 257
+  }
+  let mut size = 1
+  for a in types.parts(t) {
+    size += measure(a, depth + 1)
+    if size > 256 { break }
+  }
+  size
+}
+
+pub fn request(jobs: Array[Job], source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, at: ir.Span) -> Result[(Array[Job], Int), resolve.Problem] {
+  if args.len() != f.params.len() {
+    return Err(hir.reject(at, "arity"))
+  }
+  let mut env: Map[String, Ty] = Map.new()
+  for i in 0..<args.len() { env = bind(f.params[i], args[i], env) }
+  env = bind(f.result, result, env)
+  let mut values: Array[Ty] = []
+  for name in f.generics {
+    let t = match env.get(name) { Some(t) => t, None => return Err(hir.reject(at, "open instance")) }
+    if measure(t, 1) > 256 {
+      return Err(hir.reject(at, "type limit"))
+    }
+    values = values.push(t)
+  }
+  let job = Job { declaration: None, lifted: None, source, args: values }
+  for i in 0..<jobs.len() { if jobs[i] == job {
+    return Ok((jobs, i))
+  }
+  }
+  if jobs.len() >= 4096 {
+    return Err(hir.reject(at, "instance limit"))
+  }
+  Ok((jobs.push(job), jobs.len()))
+}
+
+pub fn row(p: hir.Package, f: resolve.FnSig, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
+  if f.asynchronous || f.row.tail.is_some() {
+    return Err(hir.reject(at, "effects"))
+  }
+  shapes.row(p.table, f.row, at)
+}

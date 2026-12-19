@@ -232,6 +232,10 @@ fn compiler_package(entry: &str) -> Package {
             package.push((stem, std::fs::read_to_string(&path).unwrap()));
         }
     }
+    package.push((
+        "std.process".into(),
+        include_str!("../../shiki-syntax/std/process.shiki").into(),
+    ));
     package
 }
 
@@ -1229,4 +1233,10 @@ fn adversarial_traits_and_contracts() {
         "trait Conv[T] { fn conv(self:Self)->T }\nimpl Conv[String] for Int { fn conv(self:Self)->String { \"a\" } }\nimpl Conv[F64] for Int { fn conv(self:Self)->F64 { 1.0 } }\nfn f() { let x = 1.conv() }",
         "trait Conv[T] { fn conv(self:Self)->T }\nimpl Conv[String] for Int { fn conv(self:Self)->String { \"a\" } }\nfn f()->Bool { 1.conv() }",
     ]);
+}
+
+#[test]
+fn link_module() {
+    let failures = compare(&["link".into()], &[compiler_package("link.shiki")]);
+    assert!(failures.is_empty(), "{failures:?}");
 }

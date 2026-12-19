@@ -182,7 +182,7 @@ fn effects_violations(p: ir.Program, r: ir.Effects) -> Array[ViolationKind] {
 }
 
 // Replace declaration parameters by the instance's arguments.
-fn subst(t: ir.Ty, args: Array[ir.Ty]) -> ir.Ty {
+pub fn subst(t: ir.Ty, args: Array[ir.Ty]) -> ir.Ty {
   match t {
     ir.Ty.Param(n) => {
       match args.get(n) {

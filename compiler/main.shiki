@@ -22,7 +22,10 @@ module main
 //   shiki run compiler/main.shiki --stdin --policy policy.json -- link OUTPUT CC TARGET PREFIX < core.json
 //
 // runs the link stage with a private staging directory and exact host grants.
-// The parser (#492) extends this driver.
+//
+//   shiki run compiler/main.shiki --stdin -- lower < file.shiki
+//
+// ADR 0296: check, specialize and verify before printing Core.
 
 import lexer
 import link
@@ -32,6 +35,7 @@ import parser
 import format as fmt
 import comptime
 import check
+import lower
 
 async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsafe, Environment, FileSystem } {
   let args = await Cli.args()?
@@ -47,6 +51,10 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsaf
     return await link.build(source, args)
   }
   let source = await Cli.stdin()?
+  if stage == "lower" {
+    print(lower.describe([("@", source)]))
+    return Ok(())
+  }
   if stage == "fmt" {
     match fmt.format_source(source) {
       Ok(output) => print(output),
@@ -77,7 +85,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsaf
   } else if stage == "check" {
     check.describe(check.check_package([("@", source)]))
   } else {
-    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt or link)")
+    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt, lower or link)")
   }
   for line in lines {
     println(line)

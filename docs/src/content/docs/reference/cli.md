@@ -130,6 +130,17 @@ shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
 
 この検査はソルバを起動しません。`check.obligations(sources)` は検査に成功すると検証対象の節を返します。`solver.encode` は各節を UTF-8 の `vc1 file owner kind expression start end` 形式で表し、expression は同じモジュール内の式の添字です。検証条件の生成は Rust の `shiki prove` が担当します。既定の Z3 経路は `z3 -smt2 <file>` を起動し、SMT-LIB の時間制限と複数の照会で共有する実時間の上限を設けます。標準出力の読み取りは最大 1 MiB です。タイムアウト、エラー、`unknown` は証明になりません。プロセスのメモリ使用量は隔離しません。通信形式と信頼の前提は ADR 0295 を参照してください。
 
+### 実験的な HIR・Core IR 変換
+
+セルフホスト版の `lower` は入力を展開・型検査し、関数を単相化して Core IR を検証します。成功時は最適化前の `shiki-core v1` を出力します。
+
+```sh
+shiki run compiler/main.shiki --stdin -- lower < tests/conformance/option.shiki
+cargo test --locked -p shiki-cli --test selfhost_lower
+```
+
+複数ファイルはパスとソースの組の配列を `lower.package` に渡します。入口のパスは `@` です。失敗時は `! code file:start:end message` の 1 行を返し、未対応の変換は `SHK-B001` で示します。#497 のテストではダンプの完全一致と両 verifier を確認し、実行可能なケースは CoreVm の出力とトラップも比較します。 [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
+
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。

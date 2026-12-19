@@ -244,11 +244,14 @@ fn repository_corpus() {
         "collections.shiki",
         "constants.shiki",
         "exact.shiki",
+        "http.shiki",
+        "nanoid.shiki",
         "optimize.shiki",
-        "process.shiki",
         "stats.shiki",
         "text.shiki",
         "time.shiki",
+        "ulid.shiki",
+        "url.shiki",
         "uuid.shiki",
     ];
     let expected = names

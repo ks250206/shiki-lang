@@ -612,6 +612,22 @@ fn field_decl(st: St, record: String, field: String) -> Option[resolve.FieldInfo
 fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
   match owner {
     Ty.TyNamed(record, args) => {
+      if record == "ProcessOutput" {
+        if field.text == "code" {
+          return Ok(Ty.TyInt)
+        }
+        if ["stdout", "stderr"].contains(field.text) {
+          return Ok(Ty.TyString)
+        }
+      }
+      if record == "FileMetadata" {
+        if field.text == "kind" {
+          return Ok(Ty.TyString)
+        }
+        if ["size", "modified_ms"].contains(field.text) {
+          return Ok(Ty.TyInt)
+        }
+      }
       if record == types.TUPLE {
         return match field.text.to_int() {
           Some(i) => if i >= 0 && i < args.len() { Ok(args[i]) } else { Err(tuple_field(st, owner, field, args)) },
@@ -1024,6 +1040,12 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Env.get" => ("Environment", "fn(String) -> Option[String]"),
     "Sys.hostname" | "Sys.cwd" | "Sys.temp_dir" => ("Environment", "fn() -> String"),
     "Sys.pid" => ("Environment", "fn() -> Int"),
+    "Fs.exists" => ("FileSystem", "fn(String) -> Bool"),
+    "Fs.metadata" => ("FileSystem", "fn(String) -> FileMetadata"),
+    "Fs.rename" => ("FileSystem", "fn(String, String) -> Unit"),
+    "Env.list" => ("Environment", "fn() -> Array[(String, String)]"),
+    "Cli.exit" => ("Console", "fn(Int) -> Unit"),
+    "Process.spawn" => ("Process", "fn(String, Array[String], String, Array[(String, String)], String) -> ProcessOutput"),
     "Process.run" => ("Process", "fn(String, Array[String]) -> String"),
     "Sql.query_int" => ("Database", "fn(String, Array[Int]) -> Int"),
     "Http.get" | "Tcp.exchange" => ("Network", "fn(String, String) -> String"),
@@ -1962,6 +1984,26 @@ fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
 }
 
 fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
+  // Sequence views retain their element type across a further subview.
+  let view = match t {
+    Ty.TyArray(a) => Some(Ty.TySlice(a)),
+    Ty.TySlice(_) => Some(t),
+    Ty.TyString | Ty.TyStrView => Some(Ty.TyStrView),
+    _ => None,
+  }
+  if let Some(v) = view {
+    let signature = match (t, n.text) {
+      (_, "view") => Some(types.function([Ty.TyInt, Ty.TyInt], v)),
+      (Ty.TyArray(_), "as_slice") | (Ty.TyString, "as_view") => Some(types.function([], v)),
+      (Ty.TySlice(_), "len") | (Ty.TyStrView, "len") | (Ty.TyStrView, "byte_len") => Some(types.function([], Ty.TyInt)),
+      (Ty.TySlice(a), "to_array") => Some(types.function([], Ty.TyArray(a))),
+      (Ty.TyStrView, "to_string") => Some(types.function([], Ty.TyString)),
+      _ => None,
+    }
+    if let Some(sig) = signature {
+      return apply(st, n, sig, args, true)
+    }
+  }
   // `Owner.member(...)` of an associated function is a call.
   if n.text == "parse" && t == Ty.TyString {
     match explicit {
@@ -2444,6 +2486,10 @@ fn task(st: St, v: Int) -> Out {
         }
         let out = if n.text == "Wit.call_unit" { Ty.TyUnit } else { data }
         return apply(st, n, types.function(ps, Ty.TyResult(out, Ty.TyString)), args, false)
+      }
+      if n.text == "Cli.exit" {
+        require_label(st, "Console", n.span)?
+        return apply(st, n, types.function([Ty.TyInt], Ty.TyUnit), args, true)
       }
       match host_signature(n.text) {
         Some((label, Ty.TyFn(params, result, _))) => {
@@ -3525,12 +3571,15 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let md = st.g.modules[m]
   let f = sig.function
   let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], closures: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
-  let decl_row = Row { callback: sig.asynchronous && sig.name.contains("."), ..sig.row }
+  let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.key(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
   let mut st = st
   let params = f.signature.params
   for i in 0..<params.len() { st = bind(st, params[i].name, sig.params[i], params[i].mutable) }
+  if f.extern_c {
+    return finish(st)
+  }
   if st.erased_body && !types.is_empty_row(sig.row) {
     return Err(fail(st, f.signature.name.span, "SHK-E001", if f.is_lemma { "lemmas must be pure" } else { "ghost functions must be pure" }))
   }
@@ -3567,7 +3616,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   finish(st)
 }
 
-pub struct Checked { pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+pub struct Checked { pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -3648,5 +3697,5 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
   for (_, d) in st.defs.iter() { defs = defs.push(d) }
   let mut out: Array[(Loc, Ty)] = []
   for (_, t) in st.types.iter() { out = out.push(t) }
-  Ok((Checked { defs, types: out }, problems))
+  Ok((Checked { g, defs, types: out }, problems))
 }

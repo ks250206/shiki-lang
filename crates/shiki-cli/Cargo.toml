@@ -163,3 +163,7 @@ path = "tests/selfhost_link.rs"
 [[test]]
 name = "wasmgc"
 path = "tests/wasmgc.rs"
+
+[[test]]
+name = "selfhost_lower"
+path = "tests/selfhost_lower.rs"
