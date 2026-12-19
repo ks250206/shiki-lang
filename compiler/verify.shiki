@@ -1564,7 +1564,7 @@ fn check_edge(c: Check, b: Int, position: Int, e: ir.Edge, implicit: Array[ir.Ty
 
 // Successor blocks in exit order, then the cleanup handler, including
 // out-of-range targets.
-fn successors(block: ir.Block) -> Array[Int] {
+pub fn successors(block: ir.Block) -> Array[Int] {
   let out = ordinary(block)
   match block.unwind {
     Some(h) => out.push(h),
@@ -2026,7 +2026,7 @@ fn may_borrow(c: Check, t: ir.Ty) -> Bool {
 }
 
 // `seq::operands`, in operand order.
-fn operands(op: ir.Op) -> Array[Int] {
+pub fn operands(op: ir.Op) -> Array[Int] {
   match op {
     ir.Op.Literal(_) => [],
     ir.Op.Text(_) => [],

@@ -412,6 +412,7 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
 }
 
 struct Lower<'a> {
+    bootstrap: bool,
     checked: &'a Checked<'a>,
     locals: HashSet<String>,
     mode: Mode,
@@ -1097,7 +1098,30 @@ impl Checked<'_> {
     /// The generated code and the length of its leading runtime part, which
     /// depends only on the runtime modules (ADR 0220).
     fn lower_parts(&self, main: Option<&str>, wasm: bool) -> Fallible<(String, usize)> {
-        let modules = self.runtime_modules(wasm);
+        self.program_parts(main, wasm, false)
+    }
+
+    /// Trusted compiler bootstrap only. The caller supplies bootstrap_host.
+    pub fn lower_bootstrap(&self) -> Fallible<String> {
+        let (mut code, _) = self.program_parts(Some(self.entry()?), false, true)?;
+        code.push_str("fn link(){}\n");
+        locate(&mut code, "", &self.program.shifted);
+        Ok(code)
+    }
+
+    fn program_parts(
+        &self,
+        main: Option<&str>,
+        wasm: bool,
+        bootstrap: bool,
+    ) -> Fallible<(String, usize)> {
+        let mut modules = self.runtime_modules(wasm);
+        if bootstrap {
+            modules.files = false;
+            modules.environment = false;
+            modules.standard.remove("files");
+            modules.standard.remove("environment");
+        }
         let (files, entropy, environment) = (modules.files, modules.entropy, modules.environment);
         let mut out = runtime_source(&modules);
         let runtime = out.len();
@@ -1120,6 +1144,7 @@ impl Checked<'_> {
                 && main.is_none_or(|main| f.name.text == main || f.name.text.contains('@'))
         };
         let mut lower = Lower {
+            bootstrap,
             checked: self,
             locals: HashSet::new(),
             natives: HashMap::new(),
@@ -4091,6 +4116,22 @@ impl Lower<'_> {
         if let ExprKind::Call(n, args) = &e.kind {
             let name = n.text.as_str();
             return match name {
+                "Cli.stdin"
+                | "Cli.stderr"
+                | "Process.spawn"
+                | "Env.list"
+                | "Fs.read_text"
+                | "Fs.write_text"
+                | "Fs.rename"
+                | "Fs.exists"
+                | "Fs.metadata"
+                | "Fs.create_temp_dir"
+                | "Fs.remove_temp"
+                | "link::shiki_emit_v1"
+                    if self.bootstrap =>
+                {
+                    format!("bootstrap_host({name:?},{},{span:?})", self.args(args))
+                }
                 "Task.join" | "Task.select" | "Task.zip" => {
                     if name != "Task.select"
                         && !self.wasm

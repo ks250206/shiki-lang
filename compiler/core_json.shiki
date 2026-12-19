@@ -1,0 +1,237 @@
+module core_json
+
+// ADR 0297. Rust serde uses externally tagged variants and positional
+// tuples. Json.encode handles escaping and the plain data leaves.
+import ir
+
+fn list(xs: Array[String]) -> String { "[" + xs.join(",") + "]" }
+fn tag(name: String, body: String) -> String { "{" + Json.encode(name).unwrap() + ":" + body + "}" }
+fn comparison(name: String) -> String {
+  match name { "eq" => "Eq", "ne" => "Ne", "lt" => "Lt", "le" => "Le", "gt" => "Gt", _ => "Ge", }
+}
+fn intrinsic(name: String) -> String {
+  match name {
+    "f64.add" => "F64Add",
+    "f64.sub" => "F64Sub",
+    "f64.mul" => "F64Mul",
+    "f64.div" => "F64Div",
+    "f64.rem" => "F64Rem",
+    "f64.neg" => "F64Neg",
+    "f64.abs" => "F64Abs",
+    "f64.sqrt" => "F64Sqrt",
+    "f64.floor" => "F64Floor",
+    "f64.ceil" => "F64Ceil",
+    "f64.round" => "F64Round",
+    "f64.trunc" => "F64Trunc",
+    "f64.min" => "F64Min",
+    "f64.max" => "F64Max",
+    "f64.pow" => "F64Pow",
+    "f64.powi" => "F64Powi",
+    "f64.atan2" => "F64Atan2",
+    "f64.hypot" => "F64Hypot",
+    "f64.sin" => "F64Sin",
+    "f64.cos" => "F64Cos",
+    "f64.tan" => "F64Tan",
+    "f64.asin" => "F64Asin",
+    "f64.acos" => "F64Acos",
+    "f64.atan" => "F64Atan",
+    "f64.exp" => "F64Exp",
+    "f64.ln" => "F64Ln",
+    "f64.log10" => "F64Log10",
+    "f64.log2" => "F64Log2",
+    "f64.sinh" => "F64Sinh",
+    "f64.cosh" => "F64Cosh",
+    "f64.tanh" => "F64Tanh",
+    "f64.cbrt" => "F64Cbrt",
+    "f64.is_nan" => "F64IsNan",
+    "f64.is_finite" => "F64IsFinite",
+    "int.to_f64" => "IntToF64",
+    "f64.to_int" => "F64ToInt",
+    "int.bit_and" => "IntBitAnd",
+    "int.bit_or" => "IntBitOr",
+    "int.bit_xor" => "IntBitXor",
+    "int.shl" => "IntShl",
+    "int.shr" => "IntShr",
+    "f64.text" => "F64Text",
+    "f64.exp_text" => "F64ExpText",
+    "f64.fixed" => "F64Fixed",
+    "f64.exp_fixed" => "F64ExpFixed",
+    "f64.parse" => "F64Parse",
+    "f64.parses" => "F64Parses",
+    "char.code" => "CharCode",
+    "char.from" => "CharFrom",
+    "char.is_whitespace" => "CharIsWhitespace",
+    "char.is_alphabetic" => "CharIsAlphabetic",
+    "char.is_numeric" => "CharIsNumeric",
+    "char.is_alphanumeric" => "CharIsAlphanumeric",
+    "char.is_uppercase" => "CharIsUppercase",
+    "char.is_lowercase" => "CharIsLowercase",
+    "str.byte" => "StrByte",
+    "str.from_bytes" => "StrFromBytes",
+    "str.bytes" => "StrBytes",
+    "str.upper" => "StrUpper",
+    "str.lower" => "StrLower",
+    "value.eq" => "ValueEq",
+    "value.cmp" => "ValueCmp",
+    "value.text" => "ValueText",
+    "value.nests" => "ValueNests",
+    "trap.text" => "TrapText",
+    "json.parse" => "JsonParse",
+    "json.error" => "JsonError",
+    "json.next_tag" => "JsonNextTag",
+    "json.next_int" => "JsonNextInt",
+    "json.next_f64" => "JsonNextF64",
+    "json.next_str" => "JsonNextStr",
+    "json.quote_string" => "JsonQuoteString",
+    "regex.exec" => "RegexExec",
+    "regex.int" => "RegexInt",
+    "regex.str" => "RegexStr",
+    "crypto.exec" => "CryptoExec",
+    "crypto.bytes" => "CryptoBytes",
+    "crypto.error" => "CryptoError",
+    _ => name,
+  }
+}
+fn write_effects(x: ir.Effects) -> String {
+  "{" + "\"operations\":" + (Json.encode(ir.ascending(x.operations)).unwrap()) + "," + "\"tail\":" + (Json.encode(x.tail).unwrap()) + "}"
+}
+fn write_ty(x: ir.Ty) -> String {
+  match x {
+    ir.Ty.Unit => "\"Unit\"",
+    ir.Ty.Never => "\"Never\"",
+    ir.Ty.Int => "\"Int\"",
+    ir.Ty.Bool => "\"Bool\"",
+    ir.Ty.String => "\"String\"",
+    ir.Ty.F64 => "\"F64\"",
+    ir.Ty.Char => "\"Char\"",
+    ir.Ty.Param(a) => tag("Param", Json.encode(a).unwrap()),
+    ir.Ty.Adt(a, b) => tag("Adt", list([Json.encode(a).unwrap(), list(b.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect())])),
+    ir.Ty.Dyn(a, b) => tag("Dyn", list([Json.encode(a).unwrap(), list(b.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect())])),
+    ir.Ty.Array(a) => tag("Array", write_ty(a)),
+    ir.Ty.Slice(a) => tag("Slice", write_ty(a)),
+    ir.Ty.StrView => "\"StrView\"",
+    ir.Ty.Function(a, b, c) => tag("Function", list([list(a.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect()), write_ty(b), write_effects(c)])),
+    ir.Ty.Environment(a) => tag("Environment", Json.encode(a).unwrap()),
+  }
+}
+fn write_field(x: ir.Field) -> String {
+  "{" + "\"item\":" + (Json.encode(x.item).unwrap()) + "," + "\"ty\":" + (write_ty(x.ty)) + "}"
+}
+fn write_variant(x: ir.Variant) -> String {
+  list([Json.encode(x.item).unwrap(), list(x.fields.iter().map(fn(z: ir.Field) { write_field(z) }).collect())])
+}
+fn write_shape(x: ir.Shape) -> String {
+  match x {
+    ir.Shape.Record(a) => tag("Record", list(a.iter().map(fn(z: ir.Field) { write_field(z) }).collect())),
+    ir.Shape.Enum(a) => tag("Enum", list(a.iter().map(fn(z: ir.Variant) { write_variant(z) }).collect())),
+  }
+}
+fn write_adt(x: ir.Adt) -> String {
+  "{" + "\"module\":" + (Json.encode(x.module_id).unwrap()) + "," + "\"item\":" + (Json.encode(x.item).unwrap()) + "," + "\"params\":" + (Json.encode(x.params).unwrap()) + "," + "\"shape\":" + (write_shape(x.shape)) + "}"
+}
+fn write_param(x: ir.Param) -> String {
+  "{" + "\"item\":" + (Json.encode(x.item).unwrap()) + "," + "\"ty\":" + (write_ty(x.ty)) + "," + "\"local\":" + (Json.encode(x.is_local).unwrap()) + "}"
+}
+fn write_signature(x: ir.Signature) -> String {
+  "{" + "\"module\":" + (Json.encode(x.module_id).unwrap()) + "," + "\"item\":" + (Json.encode(x.item).unwrap()) + "," + "\"params\":" + (list(x.params.iter().map(fn(z: ir.Param) { write_param(z) }).collect())) + "," + "\"result\":" + (write_ty(x.result)) + "," + "\"effects\":" + (write_effects(x.row)) + "}"
+}
+fn write_literal(x: ir.Literal) -> String {
+  match x {
+    ir.Literal.Unit => "\"Unit\"",
+    ir.Literal.Int(a) => tag("Int", Json.encode(a).unwrap()),
+    ir.Literal.Bool(a) => tag("Bool", Json.encode(a).unwrap()),
+    ir.Literal.F64(a) => tag("F64", ir.index_text(a)),
+    ir.Literal.Char(a) => tag("Char", Json.encode(Char.from_int(a).unwrap().to_string()).unwrap()),
+  }
+}
+fn write_definition(x: ir.Definition) -> String {
+  "{" + "\"id\":" + (Json.encode(x.id).unwrap()) + "," + "\"ty\":" + (write_ty(x.ty)) + "," + "\"span\":" + (Json.encode(x.span).unwrap()) + "}"
+}
+fn write_callee(x: ir.Callee) -> String {
+  match x {
+    ir.Callee.Direct(a) => tag("Direct", Json.encode(a).unwrap()),
+    ir.Callee.Closure(a) => tag("Closure", Json.encode(a).unwrap()),
+    ir.Callee.Dyn(a, b) => tag("Dyn", "{" + "\"receiver\":" + (Json.encode(a).unwrap()) + "," + "\"method\":" + (Json.encode(b).unwrap()) + "}"),
+  }
+}
+fn write_op(x: ir.Op) -> String {
+  match x {
+    ir.Op.Literal(a) => tag("Literal", write_literal(a)),
+    ir.Op.CheckedAdd(a, b) => tag("CheckedAdd", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.CheckedDiv(a, b) => tag("CheckedDiv", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.CheckedSub(a, b) => tag("CheckedSub", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.CheckedMul(a, b) => tag("CheckedMul", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.CheckedRem(a, b) => tag("CheckedRem", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.CheckedNeg(a) => tag("CheckedNeg", Json.encode(a).unwrap()),
+    ir.Op.Compare(a, b, c) => tag("Compare", list([Json.encode(comparison(a)).unwrap(), Json.encode(b).unwrap(), Json.encode(c).unwrap()])),
+    ir.Op.Not(a) => tag("Not", Json.encode(a).unwrap()),
+    ir.Op.Call(a, b, c) => tag("Call", "{" + "\"target\":" + (write_callee(a)) + "," + "\"args\":" + (Json.encode(b).unwrap()) + "," + "\"effects\":" + (write_effects(c)) + "}"),
+    ir.Op.Handle(a, b, c) => tag("Handle", list([Json.encode(a).unwrap(), Json.encode(b).unwrap(), Json.encode(c).unwrap()])),
+    ir.Op.Perform(a, b) => tag("Perform", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.Record(a) => tag("Record", Json.encode(a).unwrap()),
+    ir.Op.Field(a, b) => tag("Field", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.Variant(a, b) => tag("Variant", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.IsVariant(a, b) => tag("IsVariant", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.Array(a) => tag("Array", Json.encode(a).unwrap()),
+    ir.Op.Length(a) => tag("Length", Json.encode(a).unwrap()),
+    ir.Op.Index(a, b) => tag("Index", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.View(a, b, c) => tag("View", "{" + "\"source\":" + (Json.encode(a).unwrap()) + "," + "\"start\":" + (Json.encode(b).unwrap()) + "," + "\"end\":" + (Json.encode(c).unwrap()) + "}"),
+    ir.Op.Text(a) => tag("Text", Json.encode(a).unwrap()),
+    ir.Op.ByteLength(a) => tag("ByteLength", Json.encode(a).unwrap()),
+    ir.Op.Update(a, b, c) => tag("Update", "{" + "\"source\":" + (Json.encode(a).unwrap()) + "," + "\"index\":" + (Json.encode(b).unwrap()) + "," + "\"value\":" + (Json.encode(c).unwrap()) + "}"),
+    ir.Op.Push(a, b) => tag("Push", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.Concat(a, b) => tag("Concat", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.Own(a) => tag("Own", Json.encode(a).unwrap()),
+    ir.Op.Environment(a, b) => tag("Environment", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.Capture(a, b) => tag("Capture", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.Closure(a, b) => tag("Closure", list([Json.encode(a).unwrap(), Json.encode(b).unwrap()])),
+    ir.Op.MakeDyn(a, b) => tag("MakeDyn", "{" + "\"value\":" + (Json.encode(a).unwrap()) + "," + "\"methods\":" + (Json.encode(b).unwrap()) + "}"),
+    ir.Op.Intrinsic(a, b) => tag("Intrinsic", list([Json.encode(intrinsic(a)).unwrap(), Json.encode(b).unwrap()])),
+  }
+}
+fn write_instruction(x: ir.Instruction) -> String {
+  "{" + "\"result\":" + (write_definition(x.result)) + "," + "\"op\":" + (write_op(x.op)) + "}"
+}
+fn write_exit(x: ir.Exit) -> String {
+  match x {
+    ir.Exit.Return(a) => tag("Return", Json.encode(a).unwrap()),
+    ir.Exit.Jump(a) => tag("Jump", Json.encode(a).unwrap()),
+    ir.Exit.TailJump(a) => tag("TailJump", Json.encode(a).unwrap()),
+    ir.Exit.Branch(a, b, c) => tag("Branch", "{" + "\"condition\":" + (Json.encode(a).unwrap()) + "," + "\"then_\":" + (Json.encode(b).unwrap()) + "," + "\"else_\":" + (Json.encode(c).unwrap()) + "}"),
+    ir.Exit.Switch(a, b, c) => tag("Switch", "{" + "\"value\":" + (Json.encode(a).unwrap()) + "," + "\"cases\":" + (Json.encode(b).unwrap()) + "," + "\"default\":" + (Json.encode(c).unwrap()) + "}"),
+    ir.Exit.Trap(a, b) => tag("Trap", "{" + "\"code\":" + (Json.encode(a).unwrap()) + "," + "\"message\":" + (Json.encode(b).unwrap()) + "}"),
+    ir.Exit.Unreachable => "\"Unreachable\"",
+    ir.Exit.Resume => "\"Resume\"",
+  }
+}
+fn write_terminator(x: ir.Terminator) -> String {
+  "{" + "\"span\":" + (Json.encode(x.span).unwrap()) + "," + "\"kind\":" + (write_exit(x.kind)) + "}"
+}
+fn write_block(x: ir.Block) -> String {
+  "{" + "\"span\":" + (Json.encode(x.span).unwrap()) + "," + "\"params\":" + (list(x.params.iter().map(fn(z: ir.Definition) { write_definition(z) }).collect())) + "," + "\"instructions\":" + (list(x.instructions.iter().map(fn(z: ir.Instruction) { write_instruction(z) }).collect())) + "," + "\"terminator\":" + (match x.terminator { None => "null", Some(y) => write_terminator(y), }) + "," + "\"unwind\":" + (Json.encode(x.unwind).unwrap()) + "}"
+}
+fn write_functionkind(x: ir.FunctionKind) -> String {
+  match x {
+    ir.FunctionKind.Plain => "null",
+    ir.FunctionKind.Lambda => "\"Lambda\"",
+    ir.FunctionKind.FunctionItem => "\"FunctionItem\"",
+  }
+}
+fn write_instance(x: ir.Instance) -> String {
+  "{" + "\"source\":" + (Json.encode(x.source).unwrap()) + "," + "\"types\":" + (list(x.types.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect())) + "}"
+}
+fn write_function(x: ir.Function) -> String {
+  let mut next = 0
+  for b in x.blocks {
+    for d in b.params { if d.id >= next { next = d.id + 1 } }
+    for inst in b.instructions { if inst.result.id >= next { next = inst.result.id + 1 } }
+  }
+  "{\"direct_lambda\":false,\"next_value\":" + next.to_string() + "," + "\"lifted\":" + (write_functionkind(x.kind)) + "," + "\"instance\":" + (match x.instance { None => "null", Some(y) => write_instance(y), }) + "," + "\"declaration\":" + (Json.encode(x.declaration).unwrap()) + "," + "\"captures\":" + (list(x.captures.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect())) + "," + "\"signature\":" + (write_signature(x.signature)) + "," + "\"blocks\":" + (list(x.blocks.iter().map(fn(z: ir.Block) { write_block(z) }).collect())) + "}"
+}
+fn write_operation(x: ir.Operation) -> String {
+  "{" + "\"item\":" + (Json.encode(x.item).unwrap()) + "," + "\"signature\":" + (match x.signature { None => "null", Some(y) => list([list(y.0.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect()), write_ty(y.1)]), }) + "}"
+}
+fn write_program(x: ir.Program) -> String {
+  "{" + "\"source_file_count\":" + (Json.encode(x.source_file_count).unwrap()) + "," + "\"modules\":" + (Json.encode(x.modules).unwrap()) + "," + "\"traits\":" + (Json.encode(x.traits).unwrap()) + "," + "\"operations\":" + (list(x.operations.iter().map(fn(z: ir.Operation) { write_operation(z) }).collect())) + "," + "\"adts\":" + (list(x.adts.iter().map(fn(z: ir.Adt) { write_adt(z) }).collect())) + "," + "\"functions\":" + (list(x.functions.iter().map(fn(z: ir.Function) { write_function(z) }).collect())) + "}"
+}
+pub fn request(p: ir.Program, sources: Array[(String, String)]) -> String { "{" + "\"abi\":" + ("3") + "," + "\"sources\":" + (Json.encode(sources).unwrap()) + "," + "\"core\":" + (write_program(p)) + "}" }

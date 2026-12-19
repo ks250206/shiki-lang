@@ -167,7 +167,7 @@ fn v(id: Int) -> String {
   "v" + ir.index_text(id)
 }
 
-fn op(o: ir.Op) -> String {
+pub fn op(o: ir.Op) -> String {
   match o {
     ir.Op.Literal(ir.Literal.Unit) => "const ()",
     ir.Op.Literal(ir.Literal.Int(n)) => "const " + n.to_string(),

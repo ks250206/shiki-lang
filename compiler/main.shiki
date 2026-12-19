@@ -27,6 +27,7 @@ module main
 //
 // ADR 0296: check, specialize and verify before printing Core.
 
+import cli
 import lexer
 import link
 import verify
@@ -42,6 +43,16 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsaf
   let stage = match args.get(0) {
     Some(s) => s,
     None => "lex",
+  }
+  if stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && args.len() > 1) {
+    match await cli.command(args) {
+      Ok(()) => return Ok(()),
+      Err(message) => {
+        await Cli.stderr(message + "\n")?
+        await Cli.exit(1)
+        return Ok(())
+      },
+    }
   }
   if stage == "link" {
     let source = match args.get(5) {

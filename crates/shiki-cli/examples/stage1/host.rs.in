@@ -1,0 +1,110 @@
+// Only included in the trusted Stage 1 executable. No interpreter or source loader.
+fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'static> {
+    use std::{fs, io, path::Path};
+    fn string(s: String) -> V {
+        V::Lit(Literal::String(s.into()))
+    }
+    fn text(v: &V) -> &str {
+        let V::Lit(Literal::String(s)) = v else {
+            unreachable!()
+        };
+        s
+    }
+    fn items(v: &V) -> Vec<V> {
+        let V::Array(b, _) = v else { unreachable!() };
+        (0..b.len()).map(|i| b.item(i)).collect()
+    }
+    fn int(n: i64) -> V {
+        V::Lit(Literal::Int(n))
+    }
+    Box::pin(async move {
+        let arg = |i: usize| text(&a[i]);
+        let result = (|| -> io::Result<V> {
+            match name {
+                "Cli.stdin" => return io::read_to_string(io::stdin()).map(string),
+                "Cli.stderr" => eprint!("{}", arg(0)),
+                "Env.list" => return Ok(V::array(vec![], span).unwrap()),
+                "Fs.read_text" => return fs::read_to_string(arg(0)).map(string),
+                "Fs.write_text" => fs::write(arg(0), arg(1))?,
+                "Fs.exists" => {
+                    return Ok(V::Lit(Literal::Bool(
+                        Path::new(arg(0)).symlink_metadata().is_ok(),
+                    )));
+                }
+                "Fs.rename" => fs::rename(arg(0), arg(1))?,
+                "Fs.create_temp_dir" => {
+                    let dir = format!(
+                        "{}-{}-{}",
+                        arg(0),
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    );
+                    let mut builder = fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    builder.create(&dir)?;
+                    return Ok(string(dir));
+                }
+                "Fs.remove_temp" => fs::remove_dir_all(arg(0))?,
+                "Fs.metadata" => {
+                    let m = fs::symlink_metadata(arg(0))?;
+                    return Ok(V::record(
+                        "@host::FileMetadata",
+                        [
+                            (
+                                "kind".into(),
+                                string(if m.is_file() { "file" } else { "other" }.into()),
+                            ),
+                            ("size".into(), int(m.len() as i64)),
+                            ("modified_ms".into(), int(0)),
+                        ]
+                        .into(),
+                        span,
+                    )
+                    .unwrap());
+                }
+                "Process.spawn" => {
+                    let output = std::process::Command::new(arg(0))
+                        .args(items(&a[1]).iter().map(text))
+                        .output()?;
+                    return Ok(V::record(
+                        "@host::ProcessOutput",
+                        [
+                            ("code".into(), int(output.status.code().unwrap_or(1).into())),
+                            (
+                                "stdout".into(),
+                                string(String::from_utf8_lossy(&output.stdout).into_owned()),
+                            ),
+                            (
+                                "stderr".into(),
+                                string(String::from_utf8_lossy(&output.stderr).into_owned()),
+                            ),
+                        ]
+                        .into(),
+                        span,
+                    )
+                    .unwrap());
+                }
+                "link::shiki_emit_v1" => {
+                    let path: Vec<_> = items(&a[0]).iter().map(V::integer).collect();
+                    // SAFETY: the scalar vector lives for the duration of the call.
+                    return Ok(int(unsafe {
+                        shiki_compiler::shiki_emit_v1(path.as_ptr(), path.len())
+                    }));
+                }
+                _ => unreachable!(),
+            }
+            Ok(UNIT)
+        })();
+        match result {
+            Ok(v) => V::variant("Ok", vec![v], span),
+            Err(e) => V::variant("Err", vec![string(e.to_string())], span),
+        }
+    })
+}

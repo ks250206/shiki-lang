@@ -1,0 +1,106 @@
+module native_abi
+
+import ir
+
+// Default option-repr layout, before RC elision (ADR 0287).
+pub struct Slot {
+  pub kind: String,
+  pub words: String,
+  pub heap: Bool,
+}
+
+fn immediate(kind: String, words: String) -> Slot { Slot { kind, words, heap: false } }
+fn owned(kind: String, words: String) -> Slot { Slot { kind, words, heap: true } }
+
+pub fn excluded(t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.F64 | ir.Ty.Char => true,
+    ir.Ty.Array(a) => excluded(a),
+    ir.Ty.Slice(a) => excluded(a),
+    ir.Ty.Adt(_, ts) => ts.iter().any(excluded),
+    ir.Ty.Dyn(_, ts) => ts.iter().any(excluded),
+    ir.Ty.Function(ts, r, _) => excluded(r) || ts.iter().any(excluded),
+    _ => false,
+  }
+}
+
+fn tags(a: ir.Adt) -> Bool {
+  match a.shape {
+    ir.Shape.Record(_) => false,
+    ir.Shape.Enum(vs) => vs.iter().all(fn(v: ir.Variant) { v.fields.is_empty() }),
+  }
+}
+
+fn builtin(a: ir.Adt) -> String {
+  match a.shape {
+    ir.Shape.Enum(vs) => if vs.len() == 2 && vs[1].fields.len() == 1 {
+      if a.item.name == "Option" && a.params.len() == 1 && vs[0].item.name == "None" && vs[0].fields.is_empty() && vs[1].item.name == "Some" && vs[1].fields[0].ty == ir.Ty.Param(0) {
+        return "Option"
+      }
+      if a.item.name == "Result" && a.params.len() == 2 && vs[0].item.name == "Ok" && vs[0].fields.len() == 1 && vs[0].fields[0].ty == ir.Ty.Param(0) && vs[1].item.name == "Err" && vs[1].fields[0].ty == ir.Ty.Param(1) {
+        return "Result"
+      }
+    },
+    _ => {},
+  }
+  ""
+}
+
+fn payload(p: ir.Program, t: ir.Ty) -> String {
+  match t {
+    ir.Ty.Unit => "",
+    ir.Ty.Bool => ",i8",
+    ir.Ty.Int => ",i64",
+    ir.Ty.String | ir.Ty.Array(_) => "ptr",
+    ir.Ty.Adt(i, _) => if !tags(p.adts[i]) && builtin(p.adts[i]) == "" { "ptr" } else { "-" },
+    _ => "-",
+  }
+}
+
+pub fn slot(p: ir.Program, t: ir.Ty) -> Result[Slot, String] {
+  if excluded(t) {
+    return Err("SHK-B001 F64 or Char")
+  }
+  match t {
+    ir.Ty.Unit => Ok(immediate("Unit", "")),
+    ir.Ty.Bool => Ok(immediate("Number", "i8")),
+    ir.Ty.Int => Ok(immediate("Number", "i64")),
+    ir.Ty.String => Ok(owned("String", "ptr")),
+    ir.Ty.Array(_) => Ok(owned("Array", "ptr")),
+    ir.Ty.Slice(_) => Ok(owned("Slice", "ptr,ptr,ptr")),
+    ir.Ty.StrView => Ok(owned("StrView", "ptr,ptr,ptr")),
+    ir.Ty.Dyn(_, _) => Ok(owned("Dyn", "ptr,ptr")),
+    ir.Ty.Function(_, _, _) => Ok(owned("Closure", "ptr,ptr")),
+    ir.Ty.Environment(_) => Ok(owned("Environment", "ptr")),
+    ir.Ty.Adt(i, ts) => {
+      let a = p.adts[i]
+      let name = builtin(a)
+      if name == "Option" {
+        let x = payload(p, ts[0])
+        if x == "ptr" {
+          return Ok(owned("NicheOption", "ptr"))
+        }
+        if x != "-" {
+          return Ok(immediate("InlineOption", "i8" + x))
+        }
+      }
+      if name == "Result" {
+        let x = payload(p, ts[0])
+        let y = payload(p, ts[1])
+        if x != "-" && y != "-" {
+          if x == "ptr" || y == "ptr" {
+            return Ok(owned("UnboxedResult", "i32,ptr,i64"))
+          }
+          let wide = if x == ",i64" || y == "" { x } else { y }
+          return Ok(immediate("InlineResult", "i8" + wide))
+        }
+      }
+      if tags(a) { Ok(immediate("EnumTag", "i32")) } else { Ok(owned("BoxedAdt", "ptr")) }
+    },
+    _ => Err("SHK-B001 native representation"),
+  }
+}
+
+pub fn mode(s: Slot, local: Bool) -> String {
+  if !s.heap { "Immediate" } else if local { "Borrow" } else { "Own" }
+}

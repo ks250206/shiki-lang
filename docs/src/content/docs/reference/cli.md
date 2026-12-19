@@ -165,6 +165,23 @@ shiki run /path/to/compiler/main.shiki --stdin --policy policy.json -- link OUTP
 
 出力先で実行し、`files.root` にそのディレクトリ、`files.temp` に `.` を指定します。Shiki が `core.json` を作り、作業ディレクトリの Unicode スカラー列を `shiki_emit_v1(Array[Int]) -> Int` に渡します。信頼するライブラリ（`libshiki_compiler.dylib`、`libshiki_compiler.so`、`shiki_compiler.dll`）、ファイルの read/create/modify、リンカーの正確な引数と環境を許可します。CC は絶対パス、TARGET は `msvc` または `host` です。4 MiB を超える入力では `--stdin` を外し、PREFIX の後に JSON の相対パスを追加して `file_limit` を引き上げます（最大 64 MiB）。[ポリシー生成例](https://github.com/ks250206/shiki-lang/tree/main/crates/shiki-cli/examples/link_core) では OUTPUT の後に相対パスを指定します。
 
+### 実験版の Stage 1 Native コンパイラ
+
+Stage 0 の専用ビルダーで Shiki 版コンパイラを作ります。生成した実行ファイルは入口のディレクトリを基準に import を解決します。標準入力（`--stdin` または `-`）は単一ファイル用です。
+
+```sh
+cargo run --locked -p shiki-cli --example stage1 -- ./stage1
+./stage1 check examples/modules/main.shiki
+./stage1 build examples/modules/main.shiki -o ./points
+./points
+./stage1 run examples/modules/main.shiki
+printf 'fn main() effects { Console } { println(42) }\n' | ./stage1 build --stdin -o ./answer
+./stage1 build examples/modules/main.shiki --emit clif
+./stage1 fmt --check examples/modules/main.shiki
+```
+
+モジュールの例は 25 を表示します。`--emit core|core-json|clif|obj|exe` で出力を選べます（既定は `exe`）。CLIF では Shiki の ABI 計画に続いてホストの Cranelift 命令列を表示します。実行ファイルとオブジェクトには `-o` が必要です。リンクには `--cc`、`--target-env host|msvc`、`--staging-prefix` を指定できます。作業場所は出力先と同じファイルシステムにしてください。呼び出し元の権限で実行するため、信頼できるソースとリンカーを使ってください。 [ADR 0297](https://github.com/ks250206/shiki-lang/blob/main/specification/0297-self-hosted-native-codegen-and-cli.md)
+
 ## Cranelift JIT
 
 `shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。属性なしの `@test` は `--timeout-ms` で制限できます。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。

@@ -1,0 +1,312 @@
+module native_clif
+
+// The staged ABI plan precedes the final Cranelift listing as comments.
+// Block arguments include dominating owners needed by successors or unwind.
+import ir
+import native_abi as abi
+import verify
+import dump
+
+fn edges(exit: ir.Exit) -> Array[ir.Edge] {
+  match exit {
+    ir.Exit.Jump(e) => [e],
+    ir.Exit.Branch(_, a, b) => [a, b],
+    ir.Exit.Switch(_, cases, d) => {
+      let es = cases.iter().map(fn(c: ir.SwitchCase) { c.edge }).collect()
+      match d { Some(e) => es.push(e), None => es, }
+    },
+    ir.Exit.Return(v) => [ir.Edge { target: -1, args: [v] }],
+    _ => [ir.Edge { target: -1, args: [] }],
+  }
+}
+
+fn arguments(op: ir.Op) -> Array[Int] {
+  match op {
+    ir.Op.Call(ir.Callee.Dyn(v, _), args, _) => [v, v].concat(args),
+    ir.Op.Compare(_, _, _) => [],
+    _ => verify.operands(op),
+  }
+}
+
+fn definitions(b: ir.Block) -> Array[ir.Definition] {
+  b.params.concat(b.instructions.iter().map(fn(i: ir.Instruction) { i.result }).collect())
+}
+
+fn live_in(f: ir.Function, heap: Set[Int]) -> Array[Set[Int]] {
+  let mut live: Array[Set[Int]] = []
+  let mut defs: Array[Set[Int]] = []
+  for b in f.blocks {
+    let mut defined: Set[Int] = Set.new()
+    for d in definitions(b) { defined = defined.insert(d.id) }
+    defs = defs.push(defined)
+    let exit = b.terminator.unwrap().kind
+    let mut uses = match exit { ir.Exit.Switch(v, _, _) => [v], _ => [], }
+    for edge in edges(exit) { uses = uses.concat(edge.args) }
+    for inst in b.instructions { uses = uses.concat(arguments(inst.op)) }
+    let mut needed: Set[Int] = Set.new()
+    for v in uses { if heap.contains(v) && !defined.contains(v) { needed = needed.insert(v) } }
+    live = live.push(needed)
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (i, b) in f.blocks.iter().enumerate() {
+      for next in verify.successors(b) {
+        for v in live[next] {
+          if !defs[i].contains(v) && !live[i].contains(v) {
+            live[i] = live[i].insert(v)
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  live
+}
+
+fn borrow(p: ir.Program, op: ir.Op, j: Int) -> Bool {
+  match op {
+    ir.Op.Call(ir.Callee.Direct(id), _, _) => p.functions[id].signature.params[j].is_local,
+    ir.Op.Call(ir.Callee.Closure(_), _, _) => j == 0,
+    ir.Op.Call(ir.Callee.Dyn(_, id), _, _) => j == 0 || p.functions[id].signature.params[j - 1].is_local,
+    ir.Op.IsVariant(_, _) | ir.Op.Length(_) | ir.Op.ByteLength(_) | ir.Op.Perform(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Index(_, _) | ir.Op.View(_, _, _) => true,
+    _ => false,
+  }
+}
+
+fn cleanup(owned: Array[Int]) -> String {
+  let mut out = ""
+  for v in owned.iter().rev() { out += " Release(v" + v.to_string() + ")" }
+  out
+}
+
+fn inputs(b: ir.Block, heap: Set[Int], live: Set[Int]) -> Array[Int] {
+  let mut ids: Array[Int] = []
+  for d in b.params { if heap.contains(d.id) { ids = ids.push(d.id) } }
+  ids.concat(ir.ascending(live))
+}
+
+fn transfer(owners: Array[Int], args: Array[Int], borrows: Array[Bool], later: Set[Int]) -> (Array[Int], String) {
+  let mut owned = owners
+  let mut out = ""
+  for (i, v) in args.iter().enumerate() {
+    if borrows[i] { out += " Borrow" }
+    else if !later.contains(v) && !args[i + 1..<args.len()].contains(v) && owned.contains(v) {
+      owned = owned.iter().filter(fn(x: Int) { x != v }).collect()
+      out += " Move"
+    } else { out += " Retain" }
+    out += "(v" + v.to_string() + ")"
+  }
+  (owned, out)
+}
+
+// Lower the slot-helper calls before Cranelift numbers values and imports.
+// Here %ctx, %frame and @siteN are symbolic. The object listing below
+// the comments resolves them for the host ISA and applies RC elision.
+fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
+  match inst.op {
+    ir.Op.Literal(ir.Literal.Unit) => 0,
+    ir.Op.Literal(ir.Literal.Int(_)) => 1,
+    ir.Op.Literal(ir.Literal.Bool(_)) => 2,
+    ir.Op.Text(_) => 3,
+    ir.Op.Array(_) => 4,
+    ir.Op.Record(_) => match inst.result.ty {
+      ir.Ty.Adt(id, _) => match p.adts[id].shape {
+        ir.Shape.Record(fs) => if fs.iter().any(fn(field: ir.Field) { field.item.name == "0" || field.item.name == "@inner" }) { 6 } else { 5 },
+        _ => 5,
+      },
+      _ => 5,
+    },
+    ir.Op.Variant(_, _) => match kinds.get(inst.result.id).unwrap() {
+      "EnumTag" => 10,
+      "NicheOption" => 33,
+      "InlineOption" | "InlineResult" | "UnboxedResult" => 32,
+      _ => 6,
+    },
+    ir.Op.Environment(_, _) => 7,
+    ir.Op.Closure(_, _) => 8,
+    ir.Op.MakeDyn(_, _) => 9,
+    ir.Op.Field(_, _) | ir.Op.Capture(_, _) => 11,
+    ir.Op.IsVariant(v, _) => if kinds.get(v) == Some("NicheOption") { 34 } else { 12 },
+    ir.Op.Length(_) => 13,
+    ir.Op.ByteLength(_) => 14,
+    ir.Op.Index(_, _) => 15,
+    ir.Op.View(_, _, _) => 16,
+    ir.Op.Update(_, _, _) => 17,
+    ir.Op.Push(_, _) => 18,
+    ir.Op.Perform(_, _) => 19,
+    ir.Op.Concat(_, _) => 20,
+    ir.Op.Own(_) => 21,
+    ir.Op.CheckedAdd(_, _) => 22,
+    ir.Op.CheckedSub(_, _) => 23,
+    ir.Op.CheckedMul(_, _) => 24,
+    ir.Op.CheckedDiv(_, _) => 25,
+    ir.Op.CheckedRem(_, _) => 26,
+    ir.Op.CheckedNeg(_) => 27,
+    ir.Op.Not(_) => 28,
+    ir.Op.Compare(_, _, _) => 29,
+    _ => -1,
+  }
+}
+
+fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> String {
+  let n = inst.result.id.to_string()
+  let args = "%ctx, %frame, @site" + n
+  match inst.op {
+    ir.Op.Call(ir.Callee.Direct(id), _, _) => "; call %f" + id.to_string() + "(" + args + ")\n",
+    ir.Op.Call(ir.Callee.Closure(v), _, _) => "; call_indirect v" + v.to_string() + "(" + args + ")\n",
+    ir.Op.Call(ir.Callee.Dyn(v, id), _, _) => "; call_indirect v" + v.to_string() + ".method" + id.to_string() + "(" + args + ")\n",
+    _ => "; %op" + n + " = iconst.i32 " + opcode(p, inst, kinds).to_string() + "\n; %status" + n + " = call %shiki_rt_value(" + args + ", %op" + n + ")\n",
+  }
+}
+
+fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[Set[Int]], kinds: Map[Int, String]) -> String {
+  let b = f.blocks[index]
+  let mut owned = inputs(b, heap, live[index])
+  if index == 0 {
+    owned = []
+    for (i, d) in b.params.iter().enumerate() {
+      if heap.contains(d.id) && !f.signature.params[i].is_local { owned = owned.push(d.id) }
+    }
+  }
+  let mut out = "; block" + index.to_string() + " inputs " + Json.encode(owned).unwrap() + "\n"
+  let exit = b.terminator.unwrap().kind
+  let mut later: Set[Int] = Set.new()
+  match b.unwind {
+    Some(h) => {
+      for v in inputs(f.blocks[h], heap, live[h]) { later = later.insert(v) }
+    },
+    None => (),
+  }
+  match exit { ir.Exit.Switch(v, _, _) => { later = later.insert(v) }, _ => (), }
+  for e in edges(exit) {
+    for v in e.args { later = later.insert(v) }
+    if e.target >= 0 {
+      for v in live[e.target] { later = later.insert(v) }
+    }
+  }
+  let mut after: Array[Set[Int]] = []
+  for inst in b.instructions.iter().rev() {
+    after = after.push(later)
+    for v in arguments(inst.op) { later = later.insert(v) }
+  }
+  for (i, inst) in b.instructions.iter().enumerate() {
+    let mut pins = after[after.len() - 1 - i]
+    let mut vs: Array[Int] = []
+    let mut bs: Array[Bool] = []
+    for (j, v) in arguments(inst.op).iter().enumerate() {
+      if heap.contains(v) {
+        let pin = borrow(p, inst.op, j)
+        vs = vs.push(v)
+        bs = bs.push(pin)
+        if pin { pins = pins.insert(v) }
+      }
+    }
+    let (rest, actions) = transfer(owned, vs, bs, pins)
+    let fail = match inst.op {
+      ir.Op.Call(_, _, _) => cleanup(rest),
+      ir.Op.Literal(_) | ir.Op.Compare(_, _, _) | ir.Op.Not(_) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) => "",
+      _ => cleanup(owned),
+    }
+    owned = rest
+    let id = inst.result.id
+    if heap.contains(id) { owned = owned.push(id) }
+    out += instruction(p, inst, kinds)
+    out += "; v" + id.to_string() + " = " + dump.op(inst.op) + actions + " failure" + fail + "\n"
+  }
+  for e in edges(exit) {
+    let mut vs: Array[Int] = []
+    let mut staged: Set[Int] = Set.new()
+    for v in e.args {
+      if heap.contains(v) {
+        vs = vs.push(v)
+        staged = staged.insert(v)
+      }
+    }
+    if e.target >= 0 { vs = vs.concat(ir.ascending(live[e.target])) }
+    let (rest, actions) = transfer(owned, vs, vs.iter().map(fn(_: Int) { false }).collect(), staged)
+    out += "; edge " + e.target.to_string() + actions + " cleanup" + cleanup(rest) + "\n"
+  }
+  out
+}
+
+pub fn describe(p: ir.Program) -> Result[String, String] {
+  let mut out = "; shiki ABI 3 slots 2 (before RC elision)\n"
+  let mut main_found = false
+  for a in p.adts {
+    let fields = match a.shape {
+      ir.Shape.Record(fs) => fs,
+      ir.Shape.Enum(vs) => {
+        let mut fs: Array[ir.Field] = []
+        for v in vs { fs = fs.concat(v.fields) }
+        fs
+      },
+    }
+    for field in fields { if abi.excluded(field.ty) {
+      return Err("SHK-B001 F64 or Char")
+    }
+    }
+  }
+  for (i, f) in p.functions.iter().enumerate() {
+    let s = f.signature
+    if s.item.name == "main" || s.item.name == "@::main" {
+      if !s.params.is_empty() {
+        return Err("SHK-B001 main parameters")
+      }
+      main_found = true
+    }
+    if s.row.tail.is_some() {
+      return Err("SHK-B001 native effect")
+    }
+    for id in s.row.operations {
+      if !["Console.print", "Console.println", "Console.eprintln"].contains(p.operations[id].item.name) {
+        return Err("SHK-B001 native effect")
+      }
+    }
+    if f.captures.iter().any(abi.excluded) {
+      return Err("SHK-B001 F64 or Char")
+    }
+    out += "; f" + i.to_string() + " " + s.item.name
+    for param in s.params {
+      let slot = abi.slot(p, param.ty)?
+      out += " " + abi.mode(slot, param.is_local) + "(" + slot.words + ")"
+    }
+    out += " -> " + abi.mode(abi.slot(p, s.result)?, false) + "\n"
+    let mut kinds: Map[Int, String] = Map.new()
+    let mut heap: Set[Int] = Set.new()
+    for b in f.blocks {
+      for d in definitions(b) {
+        if !narrow(d.span) {
+          return Err("SHK-B001 native span width")
+        }
+        let slot = abi.slot(p, d.ty)?
+        kinds = kinds.insert(d.id, slot.kind)
+        if slot.heap { heap = heap.insert(d.id) }
+        out += "; slot v" + d.id.to_string() + " " + slot.kind + "(" + slot.words + ")\n"
+      }
+      for inst in b.instructions {
+        match inst.op {
+          ir.Op.Handle(_, _, _) | ir.Op.Intrinsic(_, _) => return Err("SHK-B001 handler or intrinsic"),
+          ir.Op.Perform(_, args) if args.len() != 1 || inst.result.ty != ir.Ty.Unit => return Err("SHK-B001 native perform"),
+          _ => (),
+        }
+      }
+      match b.terminator.unwrap().kind {
+        ir.Exit.Trap(_, _) if !narrow(b.terminator.unwrap().span) => return Err("SHK-B001 native span width"),
+        ir.Exit.TailJump(_) => return Err("SHK-B001 native tail jump"),
+        ir.Exit.Trap(code, _) if code != "SHK-R003" && code != "SHK-R004" => return Err("SHK-B001 native exit"),
+        _ => (),
+      }
+    }
+    let live = live_in(f, heap)
+    for index in 0..<f.blocks.len() { out += block(p, f, index, heap, live, kinds) }
+  }
+  if !main_found {
+    return Err("SHK-B001 missing main")
+  }
+  Ok(out)
+}
+
+fn narrow(s: ir.Span) -> Bool {
+  ir.below(s.file, 4294967296) && ir.below(s.start, 4294967296) && ir.below(s.end, 4294967296)
+}

@@ -112,6 +112,23 @@ shiki run /path/to/compiler/main.shiki --stdin --policy policy.json -- link OUTP
 
 Run in the output directory with `files.root` set to that directory and `files.temp` set to `.`. The Shiki driver stages `core.json` and calls `shiki_emit_v1(Array[Int]) -> Int` with the directory as Unicode scalars. Grant the matching trusted library (`libshiki_compiler.dylib`, `libshiki_compiler.so` or `shiki_compiler.dll`), file read/create/modify and the exact linker argv and environment. Use an absolute CC and target `msvc` or `host`. For input above 4 MiB, omit `--stdin`, append a relative JSON path after PREFIX and raise `file_limit` (up to 64 MiB). The [policy example](https://github.com/ks250206/shiki-lang/tree/main/crates/shiki-cli/examples/link_core) accepts that path after OUTPUT.
 
+### Experimental Stage 1 native compiler
+
+Build the trusted Shiki compiler with the Stage 0 builder. The resulting executable reads imports relative to the entry directory and accepts a single file on standard input (`--stdin` or `-`).
+
+```sh
+cargo run --locked -p shiki-cli --example stage1 -- ./stage1
+./stage1 check examples/modules/main.shiki
+./stage1 build examples/modules/main.shiki -o ./points
+./points
+./stage1 run examples/modules/main.shiki
+printf 'fn main() effects { Console } { println(42) }\n' | ./stage1 build --stdin -o ./answer
+./stage1 build examples/modules/main.shiki --emit clif
+./stage1 fmt --check examples/modules/main.shiki
+```
+
+The module example prints 25. Choose `--emit core|core-json|clif|obj|exe` (default `exe`). CLIF includes the Shiki ABI plan followed by the host Cranelift listing. Executables and objects require `-o`. Use `--cc`, `--target-env host|msvc` and `--staging-prefix` to configure linking on the host. Keep staging on the output filesystem. This compiler runs with the caller’s privileges. Use trusted sources and linker commands. [ADR 0297](https://github.com/ks250206/shiki-lang/blob/main/specification/0297-self-hosted-native-codegen-and-cli.md)
+
 ## Cranelift JIT
 
 `shiki run --target jit` and `shiki test --target jit` lower the whole checked program to Core IR, verify it, compile it to machine code with Cranelift and only then run it ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)). The default `shiki run` and `shiki test` are unchanged. The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Plain `@test` functions accept `--timeout-ms`. Exit codes, text and `--format json` diagnostics (code, message, UTF-8 byte span, and the `SHIKI_BACKTRACE` backtrace) and `shiki test` reports match the interpreter.

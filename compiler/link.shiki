@@ -24,7 +24,7 @@ fn failure(status: Int) -> String {
   }
 }
 
-async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem } {
+async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
   let out = args.get(1).ok_or("SHK-B002 missing output")?
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
     return Err("SHK-B002 refusing source or ambiguous output path")
@@ -42,6 +42,8 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   }
   (await Fs.write_text(dir + "/core.json", source))?
   let cc = args.get(2).ok_or("SHK-B002 missing linker")?
+  let mode = if args.len() == 7 { args[5] } else { "exe" }
+  if mode == "clif" { await Fs.write_text(dir + "/emit-clif", "")? }
   match await shiki_emit_v1(scalars(dir)) {
     Err(message) => return Err("SHK-B002 compiler FFI: " + message),
     Ok(status) => if status != 0 {
@@ -51,6 +53,19 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
       }
       return Err(failure(status) + reason)
     },
+  }
+  if mode == "obj" {
+    return await Fs.rename(dir + "/program.o", out)
+  }
+  if mode == "clif" {
+    let body = await Fs.read_text(dir + "/program.clif")?
+    let text = args[6] + body
+    if out == "" {
+      print(text)
+      return Ok(())
+    }
+    (await Fs.write_text(dir + "/listing", text))?
+    return await Fs.rename(dir + "/listing", out)
   }
   let mut flags = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
   if args.get(3) == Some("msvc") {

@@ -1,0 +1,263 @@
+//! Stage 0 -> independently executable compiler -> standalone native user program.
+#![cfg(not(target_family = "wasm"))]
+use object::{Object, ObjectSymbol};
+use shiki_interpreter::{ir, native_abi, native_codegen};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+fn ok(cmd: &mut Command) -> Output {
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "{cmd:?}: {o:?}");
+    o
+}
+
+fn compare(dir: &Path, stage: &Path, entry: &str, expected: &str) {
+    let app = dir.join("app.exe");
+    ok(Command::new(stage)
+        .current_dir(dir)
+        .args(["build", entry, "-o", "app.exe"]));
+    let bytes = fs::read(&app).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    for sym in file.symbols().chain(file.dynamic_symbols()) {
+        let name = sym.name().unwrap_or("").to_lowercase();
+        assert!(
+            ![
+                "cranelift",
+                "regalloc2",
+                "shiki_emit",
+                "shiki_compiler",
+                "shiki_jit"
+            ]
+            .iter()
+            .any(|s| name.contains(s)),
+            "{name}"
+        );
+    }
+    ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir)
+        .args([
+            "build",
+            entry,
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "-o",
+            "reference.exe",
+        ])
+        .env_remove("CC"));
+    let run = |p: &Path| {
+        Command::new(p)
+            .arg("--format=json")
+            .env("SHIKI_BACKTRACE", "full")
+            .output()
+            .unwrap()
+    };
+    let actual = run(&app);
+    let reference = run(&dir.join("reference.exe"));
+    assert_eq!(actual.status.code(), reference.status.code());
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.stderr, reference.stderr);
+    assert_eq!(actual.stdout, expected.as_bytes());
+    if !actual.status.success() {
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&actual.stderr).unwrap()["code"],
+            "SHK-R002"
+        );
+    }
+}
+
+fn actions(list: &[native_abi::Action]) -> String {
+    use native_abi::Action::*;
+    list.iter()
+        .map(|action| {
+            let (name, id) = match action {
+                Borrow(id) => ("Borrow", id),
+                Move(id) => ("Move", id),
+                Release(id) => ("Release", id),
+                Retain(id) => ("Retain", id),
+                EnsureUnique(id) => ("EnsureUnique", id),
+            };
+            format!(" {name}(v{})", id.0)
+        })
+        .collect()
+}
+
+#[test]
+fn bootstrap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = dir.join("stage1.exe");
+    ok(Command::new(env!("CARGO"))
+        .args([
+            "run",
+            "--locked",
+            "-p",
+            "shiki-cli",
+            "--example",
+            "stage1",
+            "--",
+        ])
+        .arg(&stage));
+    fs::create_dir(dir.join("math")).unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        include_str!("../../../examples/modules/main.shiki"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("math/geometry.shiki"),
+        include_str!("../../../examples/modules/math/geometry.shiki"),
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| ok(Command::new(&stage).current_dir(dir).args(args)).stdout;
+    invoke(&["check", "main.shiki"]);
+    compare(dir, &stage, "main.shiki", "25\n");
+    assert_eq!(invoke(&["run", "main.shiki"]), b"25\n");
+    fs::create_dir(dir.join("helper")).unwrap();
+    fs::write(
+        dir.join("helper/mod.shiki"),
+        "module helper\npub fn id[T](x:T) -> T { x }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import helper
+trait Val { fn val(self: Self) -> Int }
+struct V { x: Int }
+impl Val for V { fn val(self: Self) -> Int { self.x } }
+fn work() -> Result[Int, String] effects { Console } {
+  defer { println(1) }
+  errdefer { println(2) }
+  let r: Result[Int, String] = Err("bad")
+  let x = r?
+  Ok(x)
+}
+fn answer(x: Int) -> Int requires x > 0 ensures result > 0 { x + 1 }
+fn main() effects { Console } {
+  let a = [41,2]
+  let add = fn(x:Int) { answer(x) }
+  let v = V { x: add(helper.id(a[0])) }
+  println(v.val())
+  let r = work()
+}"#,
+    )
+    .unwrap();
+    // The Rust CLI uses the flat module spelling. Confirm the directory
+    // fallback separately before comparing the two pipelines.
+    assert_eq!(invoke(&["run", "main.shiki"]), b"42\n2\n1\n");
+    fs::rename(dir.join("helper/mod.shiki"), dir.join("helper.shiki")).unwrap();
+    compare(dir, &stage, "main.shiki", "42\n2\n1\n");
+    let request: serde_json::Value =
+        serde_json::from_slice(&invoke(&["build", "main.shiki", "--emit", "core-json"])).unwrap();
+    assert_eq!(request["abi"], shiki_rt::SHIKI_RT_ABI_VERSION);
+    assert_eq!(request["sources"][1][0], "helper.shiki");
+    let core: ir::Program<ir::core::Function> =
+        serde_json::from_value(request["core"].clone()).unwrap();
+    let verified = ir::verify(&core).unwrap();
+    let plan = native_abi::lower_staged(&verified).unwrap();
+    let text = String::from_utf8(invoke(&["build", "main.shiki", "--emit", "clif"])).unwrap();
+    let mut clif = String::new();
+    native_codegen::verified_object_with_clif(&verified, |_, _| Ok(vec![0]), Some(&mut clif))
+        .unwrap();
+    assert!(!clif.is_empty() && text.ends_with(&clif));
+    assert!(text.contains(" = call %shiki_rt_value("));
+    assert_eq!(
+        text.as_bytes(),
+        invoke(&["build", "main.shiki", "--emit", "clif"])
+    );
+    for (i, frame) in plan.functions.iter().enumerate() {
+        let section = text.split("; f").nth(i + 1).unwrap();
+        let mut blocks = section.split("; block").skip(1);
+        for b in &frame.blocks {
+            let listing = blocks.next().unwrap();
+            let mut lines = listing.lines().filter(|line| line.starts_with("; v"));
+            for step in &b.steps {
+                let line = lines.next().unwrap();
+                assert!(line.starts_with(&format!("; v{} = ", step.result.0)));
+                let suffix = format!("{} failure{}", actions(&step.args), actions(&step.failure));
+                assert!(line.ends_with(&suffix), "{line} expected {suffix}");
+            }
+            assert!(lines.next().is_none());
+            let mut exits = listing.lines().filter(|line| line.starts_with("; edge "));
+            for edge in &b.exits {
+                let line = exits.next().unwrap();
+                let suffix = format!("{} cleanup{}", actions(&edge.args), actions(&edge.cleanup));
+                assert!(line.ends_with(&suffix), "{line} expected {suffix}");
+            }
+            assert!(exits.next().is_none());
+        }
+        for (id, repr) in &frame.values {
+            let words = repr
+                .words()
+                .iter()
+                .map(|s| match s {
+                    native_abi::Scalar::U8 => "i8",
+                    native_abi::Scalar::U32 => "i32",
+                    native_abi::Scalar::I64 => "i64",
+                    native_abi::Scalar::Ptr => "ptr",
+                    _ => panic!("unexpected native word {s:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let kind = format!("{repr:?}");
+            let name = kind.split('(').next().unwrap();
+            assert!(
+                section.contains(&format!("; slot v{} {name}({words})", id.0)),
+                "{section}"
+            );
+        }
+    }
+    invoke(&["build", "main.shiki", "--emit", "obj", "-o", "program.o"]);
+    assert_eq!(
+        object::File::parse(fs::read(dir.join("program.o")).unwrap().as_slice())
+            .unwrap()
+            .kind(),
+        object::ObjectKind::Relocatable
+    );
+    fs::write(
+        dir.join("helper.shiki"),
+        "module helper\npub fn bad(n:Int) -> Int { 42 / n }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        "import helper\nfn main() { let x = helper.bad(0) }",
+    )
+    .unwrap();
+    compare(dir, &stage, "main.shiki", "");
+    fs::write(dir.join("format.shiki"), "fn main(){ }").unwrap();
+    invoke(&["fmt", "format.shiki"]);
+    invoke(&["fmt", "--check", "format.shiki"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("format.shiki")).unwrap(),
+        "fn main() {}\n"
+    );
+    let stdin = |source: &str| {
+        let mut child = Command::new(&stage)
+            .current_dir(dir)
+            .args(["build", "--stdin", "-o", "stdin.exe"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let result = stdin("fn main() effects { Console } { println(42) }");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(ok(&mut Command::new(dir.join("stdin.exe"))).stdout, b"42\n");
+    let original = fs::read(dir.join("stdin.exe")).unwrap();
+    let bad = stdin("fn main() effects { Console } { println(1.5) }");
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("SHK-B001"));
+    assert_eq!(fs::read(dir.join("stdin.exe")).unwrap(), original);
+}

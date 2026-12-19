@@ -191,6 +191,38 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     aliases = aliases.insert(imp.alias.text, imp.path)
     for n in imp.names { selected = selected.insert(n.text, imp.path) }
   }
+  // Resolve imported associated functions after their modules have been
+  // loaded (ADR 0119). The parser sees geo.P.new as a method on geo.P.
+  let mut arena = program.arena
+  for (index, node) in program.arena.iter().enumerate() {
+    match node.kind {
+      Syntax.Expr(ExprKind.Method(method)) => match arena[node.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(owner)) => {
+          let (dep, raw) = match owner.text.split_once("::") {
+            Some((alias, name)) => (aliases.get(alias), name),
+            None => (selected.get(owner.text), owner.text),
+          }
+          match dep {
+            Some(key) => {
+              let home = module_at(l, l.ids.get(key).unwrap())
+              let visibility = home.values.get(raw + "@" + method.text)
+              if home.types.contains_key(raw) && visibility.is_some() {
+                let callee = Name { text: owner.text + "@" + method.text, span: Span { start: owner.span.start, end: method.span.end } }
+                if visibility == Some(Visibility.Private) || home.types.get(raw) == Some(Visibility.Private) {
+                  return Err(problem("SHK-N004", at(file, callee.span), "private associated function"))
+                }
+                arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[1..<node.children.len()], ..node }
+              }
+            },
+            None => (),
+          }
+        },
+        _ => (),
+      },
+      _ => (),
+    }
+  }
+  let program = Program { arena, ..program }
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
   let md = Module { file, path, prefix, program, aliases, selected, types: kinds, values }

@@ -56,9 +56,12 @@ fn emit(dir: &Path) -> Result<(), Failure> {
         );
         (2, reason)
     })?;
-    let bytes = native_codegen::verified_object(&verified, |frames, sites| {
-        table::table(&input.sources, frames, sites)
-    })
+    let mut clif = dir.join("emit-clif").is_file().then(String::new);
+    let bytes = native_codegen::verified_object_with_clif(
+        &verified,
+        |frames, sites| table::table(&input.sources, frames, sites),
+        clif.as_mut(),
+    )
     .map_err(|e| {
         let reason = match e {
             native_codegen::Error::Unsupported(u) => format!("unsupported feature: {}", u.feature),
@@ -69,6 +72,9 @@ fn emit(dir: &Path) -> Result<(), Failure> {
         (3, reason)
     })?;
     validation::validate(&bytes).map_err(|e| (4, e))?;
+    if let Some(text) = clif {
+        write(dir, "program.clif", text.as_bytes())?;
+    }
     write(dir, "program.o", &bytes)?;
     write(dir, "runtime.c", shiki_rt::c_runtime_source().as_bytes())
 }

@@ -1,0 +1,161 @@
+module cli
+
+import ast
+import check
+import core_json
+import dump
+import format as fmt
+import link
+import lower
+import native_clif
+import parser
+import resolve
+import std.process
+
+fn parent(path: String) -> String {
+  let parts = path.replace("\\", "/").split("/")
+  let mut root = ""
+  for i in 0..<parts.len() - 1 { root += parts[i] + "/" }
+  root
+}
+
+struct Package {
+  sources: Array[(String, String)],
+  files: Array[(String, String)],
+}
+
+// Preorder DFS, just like resolve.visit. Keep module keys separate from
+// filenames: diagnostics and runtime frames need the latter.
+async fn load(entry: String) -> Result[Package, String] effects { Async, FileSystem, Console } {
+  let mut sources: Array[(String, String)] = []
+  let mut files: Array[(String, String)] = []
+  let mut pending = ["@"]
+  let mut seen: Set[String] = Set.new()
+  while !pending.is_empty() {
+    let key = pending.last().unwrap()
+    pending = pending.iter().take(pending.len() - 1).collect()
+    if !seen.contains(key) {
+      seen = seen.insert(key)
+      let mut path = entry
+      if key != "@" {
+        let base = parent(entry) + key.replace(".", "/")
+        path = if await Fs.exists(base + ".shiki")? { base + ".shiki" } else { base + "/mod.shiki" }
+      }
+      let source = if entry == "-" { await Cli.stdin()? } else { await Fs.read_text(path)? }
+      sources = sources.push((key, source))
+      files = files.push((path, source))
+      let tree = parser.parse_syntax(source).map_err(fn(d) { ast.diagnostic(d) })?
+      if entry != "-" {
+        for imp in tree.imports.iter().rev() { pending = pending.push(imp.path) }
+      }
+    }
+  }
+  Ok(Package { sources, files })
+}
+
+fn problem(d: resolve.Problem) -> String { d.code + " " + resolve.key(d.at) + " " + d.message }
+
+async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Async, FileSystem } {
+  let dry = args.contains("--check")
+  for path in args.iter().skip(1) {
+    if path != "--check" {
+      let text = await Fs.read_text(path)?
+      let result = fmt.format_source(text).map_err(fn(d) { ast.diagnostic(d) })?
+      if result != text {
+        if dry {
+          return Err("unformatted: " + path)
+        }
+        (await Fs.write_text(path, result))?
+      }
+    }
+  }
+  Ok(())
+}
+
+pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Async, Console, FileSystem, Process, Environment, Unsafe } {
+  let action = args[0]
+  if action == "fmt" {
+    return await format_files(args)
+  }
+  let mut entry = ""
+  let mut out = ""
+  let mut cc = "cc"
+  let mut target = "host"
+  let mut prefix = ""
+  let mut emit = "exe"
+  let mut i = 1
+  while i < args.len() {
+    let arg = args[i]
+    i += 1
+    if ["-o", "--cc", "--target-env", "--staging-prefix", "--emit"].contains(arg) {
+      let value = args.get(i).ok_or("missing value for " + arg)?
+      i += 1
+      match arg {
+        "-o" => { out = value },
+        "--cc" => { cc = value },
+        "--target-env" => { target = value },
+        "--staging-prefix" => { prefix = value },
+        _ => { emit = value },
+      }
+    } else if entry == "" && (!arg.starts_with("-") || arg == "-" || arg == "--stdin") {
+      entry = if arg == "--stdin" { "-" } else { arg }
+    } else {
+      return Err("unexpected argument " + arg)
+    }
+  }
+  if entry == "" || !["host", "msvc"].contains(target) || !["core", "core-json", "clif", "obj", "exe"].contains(emit) {
+    return Err("expected entry and valid --emit / --target-env")
+  }
+  if action == "run" && (emit != "exe" || out != "") {
+    return Err("run requires executable output in a temporary directory")
+  }
+  let pkg = await load(entry)?
+  if action == "check" {
+    let _ = check.check_package(pkg.sources).map_err(problem)?
+    return Ok(())
+  }
+  let program = lower.package(pkg.sources).map_err(problem)?
+  let plan = native_clif.describe(program)?
+  if out.to_lower().ends_with(".shiki") || out == entry {
+    return Err("SHK-B002 refusing source output")
+  }
+  if prefix == "" { prefix = parent(out) + ".shiki" }
+  let request = core_json.request(program, pkg.files)
+  if emit == "core" || emit == "core-json" {
+    let text = if emit == "core" { dump.core(program) } else { request }
+    if out == "" {
+      print(text)
+    } else {
+      if await Fs.exists(out)? {
+        let meta = await Fs.metadata(out)?
+        if meta.kind != "file" {
+          return Err("SHK-B002 refusing symlink or non-file output")
+        }
+      }
+      let dir = await Fs.create_temp_dir(prefix)?
+      defer {
+        let _ = await Fs.remove_temp(dir)
+      }
+      (await Fs.write_text(dir + "/listing", text))?
+      (await Fs.rename(dir + "/listing", out))?
+    }
+    return Ok(())
+  }
+  if action == "run" {
+    let dir = await Fs.create_temp_dir(prefix)?
+    defer {
+      let _ = await Fs.remove_temp(dir)
+    }
+    let exe = dir + "/app.exe"
+    (await link.build(request, ["link", exe, cc, target, prefix]))?
+    let result = await process.run(process.command(exe))?
+    print(result.stdout)
+    if result.stderr != "" { await Cli.stderr(result.stderr)? }
+    if result.code != 0 { await Cli.exit(result.code) }
+    return Ok(())
+  }
+  if out == "" && emit != "clif" {
+    return Err("missing -o output")
+  }
+  await link.build(request, ["link", out, cc, target, prefix, emit, plan])
+}

@@ -412,13 +412,22 @@ fn object_internal(
     let mut core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
         .map_err(Error::Unsupported)?;
     let verified = optimize_native(&mut core).map_err(Error::Unsupported)?;
-    emit_verified_object(&verified, config, loop_mode, metadata)
+    emit_verified_object(&verified, config, loop_mode, metadata, None)
 }
 
 /// Emit an already verified Core module, including both ABI markers.
 pub fn verified_object(
     verified: &ir::Verified<'_>,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    verified_object_with_clif(verified, metadata, None)
+}
+
+/// Capture the exact pre-machine-lowering CLIF of this object, when requested.
+pub fn verified_object_with_clif(
+    verified: &ir::Verified<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+    clif: Option<&mut String>,
 ) -> Result<Vec<u8>, Error> {
     let config = NativeOptConfig::from_env()
         .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
@@ -427,7 +436,7 @@ pub fn verified_object(
     } else {
         emit::slots::LoopMode::SlotBaseline
     };
-    emit_verified_object(verified, config, mode, metadata)
+    emit_verified_object(verified, config, mode, metadata, clif)
 }
 
 fn emit_verified_object(
@@ -435,6 +444,7 @@ fn emit_verified_object(
     config: NativeOptConfig,
     loop_mode: emit::slots::LoopMode,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+    clif: Option<&mut String>,
 ) -> Result<Vec<u8>, Error> {
     use cranelift_codegen::ir::InstBuilder;
     use cranelift_module::{DataDescription, default_libcall_names};
@@ -455,6 +465,9 @@ fn emit_verified_object(
     let isa = object_isa().map_err(Error::Verification)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
     let generated = generate_internal(&mut m, verified, config, loop_mode)?;
+    if let Some(text) = clif {
+        text.push_str(&generated.clif);
+    }
     let sites = core
         .functions
         .iter()
