@@ -2068,7 +2068,16 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
     locals = locals.push(Binding { key: hir.key(span), ty, mutable: a.mutable, value: i })
   }
   let module_id = if job.source >= p.roots { p.method_module } else { p.ids.get(file).unwrap() }
-  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if shapes.single_file(p.g, file) { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
+  let name = if job.source >= p.roots {
+    let method = p.methods[job.source - p.roots]
+    if method.interface == "" {
+      let home = p.g.modules[f.home]
+      let local = f.name.strip_prefix(home.prefix).unwrap_or(f.name)
+      shapes.qualified(p.g, f.home, local)
+    } else if !params.is_empty() {
+      dump.ty(params[0].ty) + "." + method.member
+    } else { f.name }
+  } else if shapes.single_file(p.g, file) { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, at)? }
   let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)

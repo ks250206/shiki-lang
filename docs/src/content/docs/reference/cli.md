@@ -154,6 +154,20 @@ cargo test --locked -p shiki-cli --test selfhost_web
 `emit-js` の 4 番目の引数は、先頭に共有するランタイムの行数です。出力は JS、NUL だけの行、マップの順に並びます。マップの列は UTF-16 単位で数え、BOM、CRLF、日本語、サロゲートペアの文字に対応します。`NAME=PATH` はインポートするモジュールをファイル番号の順に追加します。読み込みには `read_root` を持つポリシーが必要です。失敗時は `! code file:start:end message` の 1 行を返します。
 
 #499 では、推移的な import とダイヤモンド型の import で、JS、ソースマップ、WasmGC の各出力が Rust とバイト単位で一致することを確認します。#497 の Core ダンプ 68 件と CoreVm の対照実行 59 件に加え、配列更新、修飾付き列挙子、`Array[dyn Val]`、文字列の `match` を検証します。型引数を省略した `Channel` は `Channel[String]` になります。WasmGC の `assert` は失敗時に SHK-R003 を報告し、比較式では左右の値も表示します。Core JS は Rust と同じく `assert` を拒否します。[ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md)
+### 実験的な Rust・WASI 出力
+
+両ステージは標準入力から入口のソースを読み、同じ単体ビルド用 Rust 2024 ソースを出力します。第 1 引数は診断に使う入口のファイル名です。依存モジュールは `emit-rust main.shiki math math.shiki` のようにドット区切りのモジュール名とパスの組で追加し、ホストのポリシーで読み取りを許可します。移植可能な Core の範囲外にある F64、Char、ハンドラ、組み込み命令は `SHK-B001` で拒否します。
+
+```sh
+shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
+./hello
+shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
+SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
+```
+
+生成したプログラムに `--format=json` を渡すと JSON 診断を出力し、`SHIKI_BACKTRACE=1` でフレームを追加します。両ターゲットの差分テストには Node.js 24 と Rust の WASI ターゲットが必要です。[ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
 
 ### Core IR の dump と verifier
 

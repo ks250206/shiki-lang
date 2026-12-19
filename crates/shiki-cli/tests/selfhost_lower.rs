@@ -69,6 +69,10 @@ fn run() -> Int { classify("a") }"#;
             "import math\nfn run() -> math.E { if true { math.E.A(3) } else { math.E.B } }",
             "module math\npub enum E { A(Int), B }",
         ),
+        (
+            "import math\nfn run() -> Int { math.zero().value() }",
+            "module math\npub struct Meter { pub v: Int }\nimpl Meter { pub fn value(self: Self) -> Int { self.v } }\npub fn zero() -> Meter { Meter { v: 0 } }",
+        ),
         (DYN_ARRAY, ""),
         (STRING_MATCH, ""),
         (GUARDED_MATCH, ""),

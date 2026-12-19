@@ -179,3 +179,7 @@ path = "tests/selfhost_determinism.rs"
 [[test]]
 name = "selfhost_web"
 path = "tests/selfhost_web.rs"
+
+[[test]]
+name = "selfhost_rust_wasi"
+path = "tests/selfhost_rust_wasi.rs"

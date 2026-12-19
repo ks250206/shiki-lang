@@ -101,6 +101,20 @@ cargo test --locked -p shiki-cli --test selfhost_web
 The fourth `emit-js` argument is the line count of the shared runtime prefix. The output is the JS, a line with only NUL, and then the map. Map columns count UTF-16 code units, including for a BOM, CRLF, Japanese text and astral characters. Each `NAME=PATH` adds an imported module in file id order. The policy must grant `read_root`. A failure prints one `! code file:start:end message` line.
 
 The #499 suite checks byte-for-byte agreement with Rust for JS, source maps and WasmGC across transitive and diamond imports. It exercises array updates, qualified enum variants, `Array[dyn Val]` and string `match` alongside the 68 exact Core dumps and 59 paired CoreVm runs from #497. Bare `Channel` means `Channel[String]`. WasmGC reports SHK-R003 for failed assertions and shows both operands for comparisons. Core JS rejects `assert` as Rust does. See [ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md).
+### Experimental standalone Rust and WASI output
+
+Both stages read the entry source from stdin and write the same standalone Rust 2024 program. The optional first argument names the entry in diagnostics. Additional pairs give a dotted import name and its file path, for example `emit-rust main.shiki math math.shiki`. Grant read access to those files in the host policy. The portable Core subset excludes F64, Char, handlers and intrinsics (`SHK-B001`).
+
+```sh
+shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
+./hello
+shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
+SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
+```
+
+Pass `--format=json` to the generated program for JSON diagnostics and set `SHIKI_BACKTRACE=1` for frames. The differential test needs Node.js 24 and the Rust WASI target. [ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
 
 ### Core IR Dump and Verifier
 
