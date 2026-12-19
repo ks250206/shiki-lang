@@ -66,8 +66,10 @@ static U host_write(void *state, U failed, const HostText *fields, size_t n) {
     if (!h) return 1;
     h->len = n;
     h->depth = 1;
-    h->descriptor = op == 7 ? "FileMetadata\0000\0kind\0002\0modified_ms\0001\0size\0"
-                            : "ProcessOutput\0000\0code\0002\0stderr\0001\0stdout\0";
+    if (record) {
+      h->descriptor = op == 7 ? "FileMetadata\0000\0kind\0002\0modified_ms\0001\0size\0"
+                              : "ProcessOutput\0000\0code\0002\0stderr\0001\0stdout\0";
+    }
     value.kind = record ? RECORD : ARRAY;
     value.ptr = h->fields;
     value.owner = h;

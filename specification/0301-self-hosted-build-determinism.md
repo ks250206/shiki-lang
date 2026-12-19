@@ -24,7 +24,7 @@
 
 ビルドごとに非公開の作業ディレクトリを作り、そこで C ランタイムを runtime.o にコンパイルする。ブートストラップ時の翻訳単位は runtime.c を取り込む compiler_host.c とする。次に program.o と runtime.o を相対名で渡して program.exe を作り、指定の出力名へ移す。コンパイラ自身がプロセス環境を許可リストに限定し、ZERO_AR_DATE=1 と SOURCE_DATE_EPOCH=0 を設定する。
 
-macOS では dyld が必要とする LC_UUID を保持し、固定出力名で ad-hoc 署名の識別子をそろえる。Linux は --build-id=none、MSVC は /BREPRO、MinGW は --no-insert-timestamp を使う。スタックサイズには 16 MiB を指定し、未知のターゲットは拒否する。バイナリからの事後削除は行わない。
+macOS では dyld が必要とする LC_UUID を保持し、固定出力名で ad-hoc 署名の識別子をそろえる。Linux は --build-id=none、MSVC は /BREPRO、MinGW は --no-insert-timestamp を使う。リンク時のスタック指定は 16 MiB とする。Linux の `-Wl,-z,stack-size=16777216` は `PT_GNU_STACK` を設定するが、glibc のメインスレッドのスタックは `RLIMIT_STACK` で決まる。両 Python ドライバーは POSIX でハード上限の範囲内でソフト上限を 64 MiB まで引き上げ、子プロセスに継承させる。CI の selfhost ジョブでも `ulimit -s 65536` を試みる。未知のターゲットは拒否する。バイナリからの事後削除は行わない。
 
 ## 再現
 
@@ -54,8 +54,8 @@ macOS arm64、Apple clang 21.0.0、SDK 27.2 で、`stage2_self_build` が生成�
 
 | 成果物 | バイト（各ビルド） | SHA-256（両ビルド共通） |
 |---|---:|---|
-| core.txt | 9887264 | ab268ae0eba1af7c6b7b51b0be95891800cb15f0fd17326a8deef44dfbd7f5d2 |
-| core.json | 23594405 | b35938567e78a03d5c447b0c3930e9b3b8bfc7ad2b9783ea25a0c80489da3047 |
-| program.o | 27069832 | b38fbad2b38b5ef6629fb79e12892dd4342601bcc7018bd2deef547fea4d59c0 |
-| runtime.o | 291744 | ff40d6d9faa1af04f60b96dc0baf98e83844e9a709e6a76b107bba4c2c976122 |
-| Stage 2 | 22791976 | 51decbd6b813404cf21e38240fa7b61dd913985d97e6779aabb9d286b60e2d40 |
+| core.txt | 11604802 | d29dc08cd7b6fbfa5225ed04124d9c8eca5c2dee4c7524c7b08e16cbccc7c781 |
+| core.json | 27994496 | 3ce4c38e39e8a7c7b521df46b12d53364f4774d71ce39ba4a5b12c94cadb7cbd |
+| program.o | 33200872 | b1071d0981de1ada0b53f7e029737f35048f5a6faab1d7b567ba4214b734d079 |
+| runtime.o | 286952 | dfa7503397a46d23a71cb2b7aa583602634885f32d5efc1812577e22a7c4b6ba |
+| Stage 2 | 27824568 | 301847705a6184c1263e0d7cfb06724b3a1bd39a1206ade2d59ddd4275094558 |

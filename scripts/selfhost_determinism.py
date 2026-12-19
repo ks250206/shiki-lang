@@ -182,7 +182,27 @@ def compare(roots, ignore_producer=False):
     return dict(report, ok=True)
 
 
+def raise_stack_limit():
+    """Give child compilers more main-thread stack where the hard limit permits."""
+    if os.name != "posix":
+        return
+    import resource
+
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        if soft == resource.RLIM_INFINITY:
+            return
+        target = 64 * 1024 * 1024
+        if hard != resource.RLIM_INFINITY:
+            target = min(target, hard)
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
+    except (ValueError, OSError):
+        pass
+
+
 def main():
+    raise_stack_limit()
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     build = commands.add_parser("capture")

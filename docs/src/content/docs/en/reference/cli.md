@@ -41,7 +41,9 @@ The `benchmarks` array on stdout contains `name`, `iterations`, `warmup`, `meanN
 
 Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1 measurements include process startup. Only run trusted inputs.
 
-Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diagnostics, go-to-definition and hover. Unsaved buffers take precedence and incremental edits use UTF-16 positions. The interpreter needs read access for dependencies on disk.
+Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diagnostics, go-to-definition and hover. Unsaved buffers take precedence and incremental edits use UTF-16 positions. The interpreter needs read access for dependencies on disk. [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
+
+In the Stage 0 interpreter, `Cli.read_frame` has the `Console` effect and requires `cli_input` for live stdin unless input was supplied in advance. Headers are limited to 8 KiB and payloads to 16 MiB. Native Stages 1–3 expose it only under `compiler-bootstrap`. The `user` profile omits it from `shiki-rt`.
 
 ## Self-Hosted Lexer
 

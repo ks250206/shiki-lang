@@ -1,12 +1,38 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from selfhost_bootstrap import parity
+from selfhost_determinism import raise_stack_limit
 
 
 class Bootstrap(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX stack limits")
+    def test_stack_limit(self):
+        import resource
+
+        mib = 1024 * 1024
+        unlimited = resource.RLIM_INFINITY
+        for soft, hard, expected in [
+            (8 * mib, unlimited, 64 * mib),
+            (8 * mib, 32 * mib, 32 * mib),
+            (128 * mib, unlimited, None),
+            (unlimited, unlimited, None),
+        ]:
+            with (
+                self.subTest(soft=soft, hard=hard),
+                patch("resource.getrlimit", return_value=(soft, hard)),
+                patch("resource.setrlimit") as setter,
+            ):
+                raise_stack_limit()
+                if expected is None:
+                    setter.assert_not_called()
+                else:
+                    setter.assert_called_once_with(resource.RLIMIT_STACK, (expected, hard))
+
     def test_first_difference(self):
         files = [
             ("ir", "core.txt"),

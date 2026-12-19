@@ -823,10 +823,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .helper("shiki_host_v1_insert", &[ctx, local, spec])
                 .unwrap();
             let dst = s.body.number(size);
-            s.body
-                .b
-                .ins()
-                .jump(exit, &[code.into(), dst.into(), one.into()]);
+            let zero = s.body.number(0);
+            s.body.b.ins().brif(
+                code,
+                exit,
+                &[code.into(), none.into(), zero.into()],
+                exit,
+                &[code.into(), dst.into(), one.into()],
+            );
             continue;
         }
         let failure = s.body.b.create_block();

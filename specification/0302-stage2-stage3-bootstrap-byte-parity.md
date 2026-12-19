@@ -17,7 +17,7 @@ Rust stable、C コンパイラ、Python 3、Node 24 以上を使う。ADR 0301 
 
 ## コンパイラ専用の処理
 
-通常プロファイルの Core にはコンパイラ用の外部関数を追加しない。コンパイラ用の操作表、Rust の検証、専用リンクの三段階でホスト操作を制限する。Cli.read_frame は既存の長さ制限付き読み取りを使い、Fs.list は名前を整列し、Clock.monotonic_nanos は単調時計から経過時間を得る。LSP とテスト結果の JSON は wire_json で読み書きする。
+通常プロファイルの Core にはコンパイラ用の外部関数を追加しない。コンパイラ用の操作表、Rust の検証、専用リンクの三段階でホスト操作を制限する。Stage 0 のインタープリターでは `Cli.read_frame` を `Console` 効果で公開し、入力が事前に与えられていない場合は標準入力の読み取りに `cli_input` 権限を要求する。ヘッダーは 8 KiB、本文は 16 MiB を上限とする。Native では Stage 1〜3 の `compiler-bootstrap` プロファイルに限定し、`user` プロファイルの `shiki-rt` には含めない。Fs.list は名前を整列し、Clock.monotonic_nanos は単調時計から経過時間を得る。LSP とテスト結果の JSON は wire_json で読み書きする。
 
 Stage 2 のサンプリングでは、型情報を蓄積する Map と到達性を調べる Set の挿入で、配列の前半と後半をループで複製して連結していた。コンパイラ専用ビルドでは、検証済みのプレリュードの単一ブロック関数 `<prelude>::insert_at(Array[T], Int, T) -> Array[T]` に限り、C アダプターで一度の割り当てにまとめる。入力の共有を保ち、各要素の参照を保持する。コンパイラ用 C オブジェクトは -O2 で生成する。挿入コストは依然として配列長に比例する。
 
@@ -38,7 +38,7 @@ Stage 0 の emit は Rust CLI で Shiki ドライバーを解釈実行する。�
 
 ## CI
 
-scope の後で rust、release、selfhost を並行実行する。rust の Clippy は全ターゲットを検査する。通常のデバッグ・リリース試験では nextest の binary フィルタで selfhost_ を除外し、doc test を別に実行する。selfhost は release で 4 段階を検証し、同じジョブ内の Stage 1 を WASI 必須の差分テストに再利用する。独立した二重ビルド試験 stage2_self_build はローカルで別途実行できる。CI は shiki-selfhost-bootstrap にレポートを保存し、失敗時は shiki-selfhost-bootstrap-repro に再現資料を保存する。deploy は selfhost の成功も必要とする。
+scope の後で rust、release、selfhost を並行実行する。rust の Clippy は全ターゲットを検査する。通常のデバッグ・リリース試験では nextest で `shiki-cli` の `selfhost_*` だけを除外し、`shiki-syntax` の `selfhost_unicode` も実行する。doc test は別に実行する。rust ジョブで未最適化の構文木の逐次評価に 30 分以上かかるのを避けるため、`shiki-cli` の `selfhost_*` 差分試験は selfhost ジョブで `--release` で実行する。selfhost は release で 4 段階を検証し、同じジョブ内の Stage 1 を WASI 必須の差分テストに再利用する。独立した二重ビルド試験 stage2_self_build はローカルで別途実行できる。CI は shiki-selfhost-bootstrap にレポートを保存し、失敗時は shiki-selfhost-bootstrap-repro に再現資料を保存する。deploy は selfhost の成功も必要とする。
 
 ## Epic #455 の測定環境
 
@@ -72,14 +72,14 @@ JIT は 11 プロセス、反復は各 100 回の中央値と p95 をそれぞ�
 
 ## 4 段階の実測結果
 
-同一ソースからの連続 1 回の測定。Stage 0 は依存関係をキャッシュ済みの Cargo ビルドで、サイズ欄は CLI のみ。共有ライブラリは 5,578,464 バイト。Stage 1 は生成と rustc、Stage 2・3 は生成、リンクとキャプチャを含む。適合試験を含むドライバーの経過時間は 879.63 秒。GitHub Actions 上の時間は未測定。
+同一ソースからの連続 1 回の測定。Stage 0 は依存関係のコンパイルを含む Cargo ビルドで、サイズ欄は CLI のみ。共有ライブラリは 5,578,512 バイト。Stage 1 は生成と rustc、Stage 2・3 は生成、リンクとキャプチャを含む。適合試験を除く 4 段階のビルド時間の合計は 906.65 秒。GitHub Actions 上の時間は未測定。
 
 | コンパイラ | ビルド ms | 実行ファイルのバイト数 | 適合 | 失敗 |
 |---|---:|---:|---:|---:|
-| Stage 0 | 4062 | 57078064 | 16/16 | 0 |
-| Stage 1 | 239323 | 49852952 | 16/16 | 0 |
-| Stage 2 | 69689 | 27824568 | 16/16 | 0 |
-| Stage 3 | 546721 | 27824568 | 16/16 | 0 |
+| Stage 0 | 168580 | 57077392 | 16/16 | 0 |
+| Stage 1 | 215934 | 49852952 | 16/16 | 0 |
+| Stage 2 | 53425 | 27824568 | 16/16 | 0 |
+| Stage 3 | 468711 | 27824568 | 16/16 | 0 |
 
 SDK 27.2 でツールチェーンの記録と次の全成果物が一致した。`stage2EqualsStage3` は true、`firstDifference` は null。
 
@@ -87,6 +87,6 @@ SDK 27.2 でツールチェーンの記録と次の全成果物が一致した�
 |---|---:|---|
 | core.txt | 11604802 | `d29dc08cd7b6fbfa5225ed04124d9c8eca5c2dee4c7524c7b08e16cbccc7c781` |
 | core.json | 27994496 | `3ce4c38e39e8a7c7b521df46b12d53364f4774d71ce39ba4a5b12c94cadb7cbd` |
-| program.o | 33199336 | `30a7dd50b333424149a954e2ff4024c8493be02b04bae456f4ce2fd01a7f2d5c` |
-| runtime.o | 286936 | `58dd27d2f2f3b417bbc32fcfffcf57433a4e698e2893ed3395fa7157c7d696a1` |
-| executable | 27824568 | `5ce334b130932e3fccccc569af51bd4b1d41bc7acc87d28f8d5016dc6ba858bb` |
+| program.o | 33200872 | `b1071d0981de1ada0b53f7e029737f35048f5a6faab1d7b567ba4214b734d079` |
+| runtime.o | 286952 | `dfa7503397a46d23a71cb2b7aa583602634885f32d5efc1812577e22a7c4b6ba` |
+| executable | 27824568 | `301847705a6184c1263e0d7cfb06724b3a1bd39a1206ade2d59ddd4275094558` |

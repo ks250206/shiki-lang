@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from selfhost_determinism import capture, compare, digest
+from selfhost_determinism import capture, compare, digest, raise_stack_limit
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "compiler/main.shiki"
@@ -308,10 +308,12 @@ def bootstrap(work, release, report, keep_stage1):
         "compiler sources changed during bootstrap",
     )
     if keep_stage1:
+        keep_stage1.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binaries[1], keep_stage1)
 
 
 def main():
+    raise_stack_limit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--keep-stage1", type=Path, help="copy verified compiler for differential tests"
@@ -328,6 +330,8 @@ def main():
     args = parser.parse_args()
     args.report = args.report.absolute()
     args.failure_artifacts = args.failure_artifacts.absolute()
+    if args.keep_stage1:
+        args.keep_stage1 = args.keep_stage1.resolve()
     os.chdir(ROOT)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     report = {
