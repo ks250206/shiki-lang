@@ -60,8 +60,7 @@ fn interpolation() {
     let check_all = |source: &str, expected: &str| {
         fs::write(&src, source).unwrap();
         success(cli(&["check", "main.shiki"]));
-        success(cli(&["fmt", "main.shiki"]));
-        success(cli(&["fmt", "--check", "main.shiki"]));
+        // Run the original source before fmt inserts spaces around ??.
         assert_eq!(success(cli(&["run", "main.shiki"])), expected);
         for target in ["native", "jit", "js", "wasm-gc"] {
             eprintln!("checking {target}");
@@ -71,9 +70,22 @@ fn interpolation() {
                 "{target}"
             );
         }
+        success(cli(&["fmt", "main.shiki"]));
+        success(cli(&["fmt", "--check", "main.shiki"]));
     };
     check_all(PROGRAM, EXPECTED);
     assert!(fs::read_to_string(&src).unwrap().contains("{a + b * 2}"));
+
+    check_all(
+        r#"fn main() effects { Console } {
+  let a: Option[String] = None
+  let x = 7
+  println(a??f"fallback={x}")
+  println(a??f"plain")
+  println((Some("ok"))??f"fallback={x}")
+}"#,
+        "fallback=7\nplain\nok\n",
+    );
 
     // Exercise global and local shadowing independently, including real calls
     // to the user's function. Each program runs through both host and Core.

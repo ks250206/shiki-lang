@@ -828,7 +828,9 @@ pub fn host_source(source: String) -> Result[String, Diagnostic] {
     if t.kind == Kind.FPlain {
       parts = parts.push(literal)
     } else if t.kind == Kind.FStart {
-      parts = parts.push("(" + literal + " + (")
+      // Stage 0 reads adjacent ??( as postfix operators followed by a call.
+      let open = if t.first > 0 && l.source.chars[t.first - 1] == '?' { " (" } else { "(" }
+      parts = parts.push(open + literal + " + (")
     } else {
       let suffix = if t.kind == Kind.FEnd { ")" } else { " + (" }
       parts = parts.push(")" + host_field(spec) + " + " + literal + suffix)
@@ -1194,4 +1196,12 @@ fn interpolation_host_translation() {
   let s = r#"f"{{x}}=\x41\u{7b} {f"{x:04}"}""#
   assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).format("04").unwrap() + "")).to_string() + "")"#
   assert host_source(r#""f\"{x}""#).unwrap() == r#""f\"{x}""#
+}
+
+@test
+fn interpolation_host_coalesce() {
+  let fallback = r#"("fallback=" + (x).to_string() + "")"#
+  assert host_source(r#"a??f"fallback={x}""#).unwrap() == "a?? " + fallback
+  assert host_source(r#"a??f"plain""#).unwrap() == r#"a??"plain""#
+  assert host_source(r#"(Some("ok"))??f"fallback={x}""#).unwrap() == r#"(Some("ok"))?? "# + fallback
 }
