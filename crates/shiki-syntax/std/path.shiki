@@ -43,9 +43,15 @@ pub fn normalize(path: String) -> String {
 }
 
 pub fn join(base: String, segment: String) -> String {
-  if segment.is_empty() { return base }
-  if is_absolute(segment) { return segment }
-  if base.is_empty() { return segment }
+  if segment.is_empty() {
+    return base
+  }
+  if is_absolute(segment) {
+    return segment
+  }
+  if base.is_empty() {
+    return segment
+  }
   if base.ends_with("/") { base + segment } else { base + "/" + segment }
 }
 
@@ -71,7 +77,9 @@ pub fn join_all(parts: Array[String]) -> String {
 }
 
 fn trim_trailing_slashes(path: String) -> String {
-  if path.len() <= 1 || !path.ends_with("/") { return path }
+  if path.len() <= 1 || !path.ends_with("/") {
+    return path
+  }
   let cs = path.chars().collect()
   let mut end = cs.len()
   while end > 1 && cs[end - 1] == '/' {
@@ -82,7 +90,9 @@ fn trim_trailing_slashes(path: String) -> String {
 
 pub fn file_name(path: String) -> Option[String] {
   let trimmed = trim_trailing_slashes(path)
-  if trimmed.is_empty() || trimmed == "/" { return None }
+  if trimmed.is_empty() || trimmed == "/" {
+    return None
+  }
   let parts = trimmed.split("/")
   let last = parts[parts.len() - 1]
   if last.is_empty() || last == "." || last == ".." {
@@ -94,7 +104,9 @@ pub fn file_name(path: String) -> Option[String] {
 
 pub fn parent(path: String) -> Option[String] {
   let trimmed = trim_trailing_slashes(path)
-  if trimmed.is_empty() || trimmed == "/" { return None }
+  if trimmed.is_empty() || trimmed == "/" {
+    return None
+  }
   let parts = trimmed.split("/")
   if parts.len() <= 1 {
     return Some("")
@@ -161,7 +173,9 @@ pub fn with_file_name(path: String, name: String) -> Result[String, String] {
 }
 
 pub fn with_extension(path: String, ext: String) -> Result[String, String] {
-  if ext.contains("/") { return Err("invalid extension") }
+  if ext.contains("/") {
+    return Err("invalid extension")
+  }
   let clean = if ext.starts_with(".") { ext.substring(1, ext.len()).unwrap_or("") } else { ext }
   match stem(path) {
     None => Err("path has no file name"),
@@ -175,12 +189,18 @@ pub fn with_extension(path: String, ext: String) -> Result[String, String] {
 pub fn strip_prefix(path: String, prefix: String) -> Option[String] {
   let p = normalize(path)
   let base = normalize(prefix)
-  if is_absolute(p) != is_absolute(base) { return None }
+  if is_absolute(p) != is_absolute(base) {
+    return None
+  }
   let pc = components(p)
   let bc = components(base)
-  if bc.len() > pc.len() { return None }
+  if bc.len() > pc.len() {
+    return None
+  }
   for i in 0..<bc.len() {
-    if pc[i] != bc[i] { return None }
+    if pc[i] != bc[i] {
+      return None
+    }
   }
   let rest = pc.slice(bc.len(), pc.len()).unwrap_or([]).join("/")
   Some(if rest.is_empty() { "." } else { rest })
@@ -266,7 +286,9 @@ fn match_parts(pats: Array[String], segs: Array[String]) -> Bool {
 }
 
 pub fn matches_glob(pattern: String, path: String) -> Bool {
-  if is_absolute(pattern) != is_absolute(path) { return false }
+  if is_absolute(pattern) != is_absolute(path) {
+    return false
+  }
   let pats = components(pattern)
   let segs = components(normalize(path))
   match_parts(pats, segs)
@@ -275,7 +297,9 @@ pub fn matches_glob(pattern: String, path: String) -> Bool {
 // Whether one path segment matches a `*` / `?` wildcard (no `/`, no braces).
 pub fn matches_segment(pattern: String, name: String) -> Bool {
   // Without `*` or `?` a segment matches only itself.
-  if !has_wildcard(pattern) { return pattern == name }
+  if !has_wildcard(pattern) {
+    return pattern == name
+  }
   match_segment(pattern.chars().collect(), name.chars().collect())
 }
 
@@ -306,7 +330,9 @@ fn total_len(items: Array[String]) -> Int {
 
 // Append the literal `run` to every pattern built so far.
 fn append_run(current: Array[String], run: String) -> Result[Array[String], String] {
-  if run == "" { return Ok(current) }
+  if run == "" {
+    return Ok(current)
+  }
   if total_len(current) + run.len() * current.len() > brace_chars() {
     return Err(too_many_chars())
   }
@@ -322,7 +348,9 @@ fn append_run(current: Array[String], run: String) -> Result[Array[String], Stri
 // groups nested at most 16 deep, producing at most 1,024 patterns and 65,536
 // characters.
 pub fn expand_braces(pattern: String) -> Result[Array[String], String] {
-  if pattern.len() > 4096 { return Err("glob pattern exceeds 4096 characters") }
+  if pattern.len() > 4096 {
+    return Err("glob pattern exceeds 4096 characters")
+  }
   let cs: Array[Char] = pattern.chars().collect()
   let mut depth = 0
   let mut groups = 0
@@ -330,14 +358,22 @@ pub fn expand_braces(pattern: String) -> Result[Array[String], String] {
     if c == '{' {
       depth += 1
       groups += 1
-      if depth > brace_depth() { return Err("glob braces nest deeper than 16 levels") }
-      if groups > brace_groups() { return Err("glob pattern has more than 64 brace groups") }
+      if depth > brace_depth() {
+        return Err("glob braces nest deeper than 16 levels")
+      }
+      if groups > brace_groups() {
+        return Err("glob pattern has more than 64 brace groups")
+      }
     } else if c == '}' {
-      if depth == 0 { return Err("unbalanced '}' in glob pattern") }
+      if depth == 0 {
+        return Err("unbalanced '}' in glob pattern")
+      }
       depth -= 1
     }
   }
-  if depth != 0 { return Err("unbalanced '{' in glob pattern") }
+  if depth != 0 {
+    return Err("unbalanced '{' in glob pattern")
+  }
   // `current` holds the expansions of the innermost open alternative. Each
   // open group keeps the expansions before it and its finished alternatives.
   let mut current: Array[String] = [""]
@@ -358,7 +394,9 @@ pub fn expand_braces(pattern: String) -> Result[Array[String], String] {
     } else if separator {
       let top = dones.len() - 1
       let done = dones[top].concat(current)
-      if done.len() > brace_patterns() { return Err(too_many_patterns()) }
+      if done.len() > brace_patterns() {
+        return Err(too_many_patterns())
+      }
       dones[top] = done
       current = [""]
     } else if c == '}' {
@@ -369,7 +407,9 @@ pub fn expand_braces(pattern: String) -> Result[Array[String], String] {
         return Err(too_many_patterns())
       }
       let size = alternatives.len() * total_len(before) + before.len() * total_len(alternatives)
-      if size > brace_chars() { return Err(too_many_chars()) }
+      if size > brace_chars() {
+        return Err(too_many_chars())
+      }
       let mut next: Array[String] = []
       for b in before {
         for a in alternatives { next = next.push(b + a) }

@@ -8,9 +8,13 @@ pub fn approx_eq(actual: F64, expected: F64, tol: F64) -> Bool {
 }
 
 pub fn array_approx_eq(actual: Array[F64], expected: Array[F64], tol: F64) -> Bool {
-  if !tol.is_finite() || tol < 0.0 || actual.len() != expected.len() { return false }
+  if !tol.is_finite() || tol < 0.0 || actual.len() != expected.len() {
+    return false
+  }
   for i in 0..<actual.len() {
-    if !approx_eq(actual[i], expected[i], tol) { return false }
+    if !approx_eq(actual[i], expected[i], tol) {
+      return false
+    }
   }
   true
 }
@@ -81,8 +85,12 @@ pub fn assert_rel_approx(actual: F64, expected: F64, rel_tol: F64, abs_tol: F64)
 }
 
 pub fn assert_array_approx(actual: Array[F64], expected: Array[F64], tol: F64) -> Result[Unit, String] {
-  if !tol.is_finite() { return Err("non-finite tolerance") }
-  if tol < 0.0 { return Err("negative tolerance") }
+  if !tol.is_finite() {
+    return Err("non-finite tolerance")
+  }
+  if tol < 0.0 {
+    return Err("negative tolerance")
+  }
   if actual.len() != expected.len() {
     return Err("array length mismatch: expected " + expected.len().to_string() + ", got " + actual.len().to_string())
   }
@@ -142,7 +150,9 @@ pub fn for_all_ints(seed: Int, cases: Int, low: Int, high: Int, prop: fn(Int) ->
 }
 
 pub fn for_all_floats(seed: Int, cases: Int, low: F64, high: F64, prop: fn(F64) -> Bool) -> Result[Unit, String] {
-  if !low.is_finite() || !high.is_finite() || low >= high { return Err("invalid float range") }
+  if !low.is_finite() || !high.is_finite() || low >= high {
+    return Err("invalid float range")
+  }
   let samples = random.uniform(seed, cases)?
   for i in 0..<samples.len() {
     let x = math.lerp(low, high, samples[i])

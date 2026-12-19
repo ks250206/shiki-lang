@@ -35,10 +35,18 @@ pub fn level_rank(level: Level) -> Int {
 
 pub fn parse_level(text: String) -> Result[Level, String] {
   let key = text.trim().to_lower()
-  if key == "debug" { return Ok(Debug) }
-  if key == "info" { return Ok(Info) }
-  if key == "warn" || key == "warning" { return Ok(Warn) }
-  if key == "error" { return Ok(Error) }
+  if key == "debug" {
+    return Ok(Debug)
+  }
+  if key == "info" {
+    return Ok(Info)
+  }
+  if key == "warn" || key == "warning" {
+    return Ok(Warn)
+  }
+  if key == "error" {
+    return Ok(Error)
+  }
   Err("unknown log level: " + text)
 }
 

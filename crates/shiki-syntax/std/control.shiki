@@ -34,7 +34,9 @@ impl PidState {
 
   // Advance by `dt > 0` seconds and return `(control_output, next_state)`.
   pub fn step(self: Self, setpoint: F64, measurement: F64, dt: F64) -> Result[(F64, Self), String] {
-    if !(dt > 0.0 && dt.is_finite()) { return Err("PID dt must be positive and finite") }
+    if !(dt > 0.0 && dt.is_finite()) {
+      return Err("PID dt must be positive and finite")
+    }
     if !setpoint.is_finite() || !measurement.is_finite() {
       return Err("PID setpoint and measurement must be finite")
     }
@@ -46,7 +48,9 @@ impl PidState {
     }
     let cand_integral = self.integral + err * dt
     let raw = p_term + self.config.ki * cand_integral + d_term
-    if !raw.is_finite() { return Err("PID computation overflowed to non-finite value") }
+    if !raw.is_finite() {
+      return Err("PID computation overflowed to non-finite value")
+    }
     // Conditional integration anti-windup: freeze integral when saturated in same direction as ki*err.
     let ki_err = self.config.ki * err
     let saturated_hi = raw > self.config.out_max && ki_err > 0.0
@@ -74,16 +78,24 @@ pub struct StateSpace {
 
 fn check_finite_vec(v: Array[F64], label: String) -> Result[Unit, String] {
   for x in v {
-    if !x.is_finite() { return Err(label + " must contain only finite values") }
+    if !x.is_finite() {
+      return Err(label + " must contain only finite values")
+    }
   }
   Ok(())
 }
 
 pub fn state_space(a: linalg.Matrix, b: linalg.Matrix, c: linalg.Matrix, d: linalg.Matrix) -> Result[StateSpace, String] {
   let nx = a.row_count()
-  if a.col_count() != nx { return Err("A matrix must be square") }
-  if b.row_count() != nx { return Err("B rows must match state dimension") }
-  if c.col_count() != nx { return Err("C cols must match state dimension") }
+  if a.col_count() != nx {
+    return Err("A matrix must be square")
+  }
+  if b.row_count() != nx {
+    return Err("B rows must match state dimension")
+  }
+  if c.col_count() != nx {
+    return Err("C cols must match state dimension")
+  }
   if d.row_count() != c.row_count() || d.col_count() != b.col_count() {
     return Err("D matrix dimensions mismatch")
   }
@@ -133,12 +145,16 @@ pub fn kalman_1d(initial_state: F64, initial_variance: F64, process_noise: F64, 
 
 impl Kalman1D {
   pub fn predict(self: Self, delta: F64) -> Result[Self, String] {
-    if !delta.is_finite() { return Err("Kalman1D predict delta must be finite") }
+    if !delta.is_finite() {
+      return Err("Kalman1D predict delta must be finite")
+    }
     Kalman1D.try_from(self.state + delta, self.variance + self.process_noise, self.process_noise, self.measurement_noise)
   }
 
   pub fn update(self: Self, measurement: F64) -> Result[Self, String] {
-    if !measurement.is_finite() { return Err("Kalman1D measurement must be finite") }
+    if !measurement.is_finite() {
+      return Err("Kalman1D measurement must be finite")
+    }
     let gain = self.variance / (self.variance + self.measurement_noise)
     let next_state = self.state + gain * (measurement - self.state)
     let omk = 1.0 - gain
@@ -163,11 +179,21 @@ pub fn kalman_filter(x0: Array[F64], p0: linalg.Matrix, f: linalg.Matrix, h: lin
   check_finite_vec(x0, "initial state x0")?
   let nx = x0.len()
   let nz = h.row_count()
-  if nx == 0 || f.row_count() != nx || f.col_count() != nx { return Err("F matrix dimension mismatch") }
-  if p0.row_count() != nx || p0.col_count() != nx { return Err("P matrix dimension mismatch") }
-  if q.row_count() != nx || q.col_count() != nx { return Err("Q matrix dimension mismatch") }
-  if h.col_count() != nx { return Err("H matrix dimension mismatch") }
-  if r.row_count() != nz || r.col_count() != nz { return Err("R matrix dimension mismatch") }
+  if nx == 0 || f.row_count() != nx || f.col_count() != nx {
+    return Err("F matrix dimension mismatch")
+  }
+  if p0.row_count() != nx || p0.col_count() != nx {
+    return Err("P matrix dimension mismatch")
+  }
+  if q.row_count() != nx || q.col_count() != nx {
+    return Err("Q matrix dimension mismatch")
+  }
+  if h.col_count() != nx {
+    return Err("H matrix dimension mismatch")
+  }
+  if r.row_count() != nz || r.col_count() != nz {
+    return Err("R matrix dimension mismatch")
+  }
   Ok(KalmanFilter { x: x0, p: p0, f: f, h: h, q: q, r: r })
 }
 
@@ -181,7 +207,9 @@ impl KalmanFilter {
 
   pub fn update(self: Self, z: Array[F64]) -> Result[Self, String] {
     check_finite_vec(z, "measurement vector")?
-    if z.len() != self.h.row_count() { return Err("measurement vector length mismatch") }
+    if z.len() != self.h.row_count() {
+      return Err("measurement vector length mismatch")
+    }
     let hx = self.h.mul_vec(self.x)?
     let mut innov: Array[F64] = []
     for i in 0..<z.len() { innov = innov.push(z[i] - hx[i]) }

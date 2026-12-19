@@ -10,50 +10,68 @@ pub fn decode[T, W](text: String, read: fn(String) -> Result[W, String], adapt: 
 }
 
 pub fn rename[T](fields: Array[(String, T)], from: String, to: String) -> Result[Array[(String, T)], String] {
-  if from.is_empty() || to.is_empty() { return Err("expected nonempty field names") }
+  if from.is_empty() || to.is_empty() {
+    return Err("expected nonempty field names")
+  }
   let mut found_idx = -1
   for i in 0..<fields.len() {
     let k = fields[i].0
     if k == from {
-      if found_idx >= 0 { return Err("duplicate source field") }
+      if found_idx >= 0 {
+        return Err("duplicate source field")
+      }
       found_idx = i
     } else if k == to {
       return Err("field name collision")
     }
   }
-  if found_idx < 0 { return Err("missing source field") }
+  if found_idx < 0 {
+    return Err("missing source field")
+  }
   let mut renamed = fields
   renamed[found_idx] = (to, fields[found_idx].1)
   Ok(renamed)
 }
 
 pub fn with_default[T](fields: Array[(String, T)], key: String, value: T) -> Result[Array[(String, T)], String] {
-  if key.is_empty() { return Err("expected nonempty field name") }
+  if key.is_empty() {
+    return Err("expected nonempty field name")
+  }
   let mut found = false
   for pair in fields {
     if pair.0 == key {
-      if found { return Err("duplicate field") }
+      if found {
+        return Err("duplicate field")
+      }
       found = true
     }
   }
-  if found { return Ok(fields) }
+  if found {
+    return Ok(fields)
+  }
   Ok(fields.push((key, value)))
 }
 
 pub fn omit[T](fields: Array[(String, T)], keys: Array[String]) -> Array[(String, T)] {
-  if keys.is_empty() { return fields }
+  if keys.is_empty() {
+    return fields
+  }
   let drop = keys.iter().to_sorted_set()
   fields.iter().filter(fn(pair: (String, T)) { !drop.contains(pair.0) }).collect()
 }
 
 pub fn pick[T](fields: Array[(String, T)], keys: Array[String]) -> Array[(String, T)] {
-  if keys.is_empty() { return [] }
+  if keys.is_empty() {
+    return []
+  }
   let keep = keys.iter().to_sorted_set()
   fields.iter().filter(fn(pair: (String, T)) { keep.contains(pair.0) }).collect()
 }
 
 pub fn merge[T](base: Array[(String, T)], overrides: Array[(String, T)]) -> Array[(String, T)] {
-  if overrides.is_empty() { return base }
+  if overrides.is_empty() {
+    return base
+  }
   let drop = overrides.iter().map(fn(pair: (String, T)) { pair.0 }).to_sorted_set()
   let kept = base.iter().filter(fn(pair: (String, T)) { !drop.contains(pair.0) }).collect()
   kept.concat(overrides)
@@ -102,7 +120,9 @@ fn escape_json_string(s: String) -> String {
 // non-finite Float is written as `null`. An integral Float keeps a
 // fraction (`2.0`) so that parse_json reads it back as a Float.
 fn float_json(x: F64) -> String {
-  if !x.is_finite() { return "null" }
+  if !x.is_finite() {
+    return "null"
+  }
   let s = x.to_string()
   if s.contains(".") || s.contains("e") || s.contains("E") { s } else { s + ".0" }
 }
@@ -115,7 +135,9 @@ fn render_json(v: Value, indent: Int, level: Int) -> String {
     Float(x) => float_json(x),
     Text(s) => quote_json_string(s),
     List(items) => {
-      if items.is_empty() { return "[]" }
+      if items.is_empty() {
+        return "[]"
+      }
       if indent <= 0 {
         let mut parts: Array[String] = []
         for item in items {
@@ -132,7 +154,9 @@ fn render_json(v: Value, indent: Int, level: Int) -> String {
       "[\n" + parts.join(",\n") + "\n" + close_pad + "]"
     }
     Object(entries) => {
-      if entries.is_empty() { return "{}" }
+      if entries.is_empty() {
+        return "{}"
+      }
       if indent <= 0 {
         let mut parts: Array[String] = []
         for pair in entries {
@@ -156,7 +180,9 @@ pub fn stringify_json(v: Value) -> String {
 }
 
 pub fn pretty_json(v: Value, indent: Int) -> Result[String, String] {
-  if indent < 0 || indent > 16 { return Err("indent must be in 0..=16") }
+  if indent < 0 || indent > 16 {
+    return Err("indent must be in 0..=16")
+  }
   Ok(render_json(v, indent, 0))
 }
 
@@ -164,7 +190,9 @@ pub fn get_field(v: Value, key: String) -> Option[Value] {
   match v {
     Object(entries) => {
       for pair in entries {
-        if pair.0 == key { return Some(pair.1) }
+        if pair.0 == key {
+          return Some(pair.1)
+        }
       }
       None
     }
@@ -174,8 +202,12 @@ pub fn get_field(v: Value, key: String) -> Option[Value] {
 
 // Lookup a value using RFC 6901 JSON Pointer syntax (e.g. "/users/0/name").
 pub fn get_path(root: Value, pointer: String) -> Result[Option[Value], String] {
-  if pointer.is_empty() { return Ok(Some(root)) }
-  if !pointer.starts_with("/") { return Err("JSON Pointer must start with '/'") }
+  if pointer.is_empty() {
+    return Ok(Some(root))
+  }
+  if !pointer.starts_with("/") {
+    return Err("JSON Pointer must start with '/'")
+  }
   let segments = pointer.substring(1, pointer.len()).unwrap_or("").split("/")
   let mut cur = root
   for raw in segments {
@@ -219,7 +251,9 @@ pub fn get_path(root: Value, pointer: String) -> Result[Option[Value], String] {
         }
       }
       List(items) => {
-        if seg.starts_with("+") || seg.starts_with("-") || (seg.len() > 1 && seg.starts_with("0")) { return Ok(None) }
+        if seg.starts_with("+") || seg.starts_with("-") || (seg.len() > 1 && seg.starts_with("0")) {
+          return Ok(None)
+        }
         match seg.to_int() {
           Some(idx) if idx >= 0 && idx < items.len() => { cur = items[idx] },
           _ => return Ok(None),

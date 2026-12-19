@@ -61,7 +61,9 @@ fn running_mean(xs: Array[F64], least: Int) -> Result[F64, String] {
     }
     m += (x - m) / (i + 1).to_f64()
   }
-  if !ok { return Err("non-finite sample") }
+  if !ok {
+    return Err("non-finite sample")
+  }
   finite(m, "mean")
 }
 
@@ -86,7 +88,9 @@ fn mean_and_variance(xs: Array[F64], ddof: Int) -> Result[(F64, F64), String] {
     m += d / (i + 1).to_f64()
     m2 += d * (x - m)
   }
-  if !ok { return Err("non-finite sample") }
+  if !ok {
+    return Err("non-finite sample")
+  }
   let v = finite(m2 / (xs.len() - ddof).to_f64(), "variance")?
   Ok((finite(m, "mean")?, v))
 }
@@ -286,8 +290,12 @@ pub fn gamma_inc(a: F64, x: F64) -> Result[F64, String] {
 // Standard normal cumulative distribution Φ(z).
 pub fn normal_cdf(z: F64) -> Result[F64, String] {
   let x = finite(z, "argument")?
-  if x > 40.0 { return Ok(1.0) }
-  if x < -40.0 { return Ok(0.0) }
+  if x > 40.0 {
+    return Ok(1.0)
+  }
+  if x < -40.0 {
+    return Ok(0.0)
+  }
   // Φ(z) = P(1/2, z²/2)/2 + 1/2 for z ≥ 0, and symmetric below zero.
   let half = 0.5 * gamma_inc(0.5, 0.5 * x * x)?
   Ok(if x >= 0.0 { 0.5 + half } else { 0.5 - half })
@@ -425,14 +433,14 @@ pub fn linregress(x: Array[F64], y: Array[F64]) -> Result[Regression, String] {
   let slope_error = sigma / sxx.sqrt()
   let p = correlation(r, x.len())?.p_value
   Ok(Regression {
-      slope: finite(slope, "slope")?,
-      intercept: finite(intercept, "intercept")?,
-      slope_error: finite(slope_error, "slope error")?,
-      intercept_error: finite((sigma / n.sqrt()).hypot(slope_error * mx), "intercept error")?,
-      r: r,
-      r_squared: r * r,
-      p_value: p,
-    })
+    slope: finite(slope, "slope")?,
+    intercept: finite(intercept, "intercept")?,
+    slope_error: finite(slope_error, "slope error")?,
+    intercept_error: finite((sigma / n.sqrt()).hypot(slope_error * mx), "intercept error")?,
+    r: r,
+    r_squared: r * r,
+    p_value: p,
+  })
 }
 
 impl Test {
@@ -446,9 +454,13 @@ impl Test {
 
 impl Regression {
   pub fn predict(self: Self, x: F64) -> Result[F64, String] {
-    if !x.is_finite() { return Err("non-finite x") }
+    if !x.is_finite() {
+      return Err("non-finite x")
+    }
     let y = self.slope * x + self.intercept
-    if !y.is_finite() { return Err("non-finite prediction") }
+    if !y.is_finite() {
+      return Err("non-finite prediction")
+    }
     Ok(y)
   }
 }
@@ -459,7 +471,9 @@ impl Regression {
 
 fn finite_all(xs: Array[F64]) -> Bool {
   for x in xs {
-    if !x.is_finite() { return false }
+    if !x.is_finite() {
+      return false
+    }
   }
   true
 }
@@ -470,8 +484,12 @@ fn expm1_f64(x: F64) -> F64 {
     return x + 0.5 * x2 + (x2 * x) / 6.0 + (x2 * x2) / 24.0
   }
   let u = x.exp()
-  if u == 1.0 { return x }
-  if x.abs() >= 1.0 || u == 0.0 || !u.is_finite() { return u - 1.0 }
+  if u == 1.0 {
+    return x
+  }
+  if x.abs() >= 1.0 || u == 0.0 || !u.is_finite() {
+    return u - 1.0
+  }
   (u - 1.0) * x / u.ln()
 }
 
@@ -481,7 +499,9 @@ fn ln_1p_f64(x: F64) -> F64 {
     return x - 0.5 * x2 + (x2 * x) / 3.0 - (x2 * x2) / 4.0
   }
   let u = 1.0 + x
-  if u == 1.0 { return x }
+  if u == 1.0 {
+    return x
+  }
   u.ln() * (x / (u - 1.0))
 }
 
@@ -554,8 +574,12 @@ fn gamma_inc_q(a: F64, x: F64) -> Result[F64, String] {
 // Standard normal (CDF, SF) pair preserving tail accuracy.
 fn normal_cdf_sf(z: F64) -> Result[(F64, F64), String] {
   let x = finite(z, "argument")?
-  if x > 40.0 { return Ok((1.0, 0.0)) }
-  if x < -40.0 { return Ok((0.0, 1.0)) }
+  if x > 40.0 {
+    return Ok((1.0, 0.0))
+  }
+  if x < -40.0 {
+    return Ok((0.0, 1.0))
+  }
   let (p_g, q_g) = gamma_inc_pq(0.5, 0.5 * x * x)?
   if x >= 0.0 {
     Ok(((0.5 + 0.5 * p_g).clamp(0.0, 1.0), (0.5 * q_g).clamp(0.0, 1.0)))
@@ -968,9 +992,13 @@ impl ContinuousDistribution for Normal {
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
     let z = (xv - self.mu) / self.sigma
-    if !z.is_finite() { return Ok(0.0) }
+    if !z.is_finite() {
+      return Ok(0.0)
+    }
     let lp = -0.5 * (2.0 * F64.PI).ln() - self.sigma.ln() - 0.5 * z * z
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "pdf")
   }
 
@@ -1048,7 +1076,9 @@ impl ContinuousDistribution for StudentT {
       2.0 * xv.abs().ln() - v.ln()
     }
     let lp = ln_gamma(0.5 * (v + 1.0))? - ln_gamma(0.5 * v)? - 0.5 * (v * F64.PI).ln() - 0.5 * (v + 1.0) * log_term
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "pdf")
   }
 
@@ -1060,7 +1090,9 @@ impl ContinuousDistribution for StudentT {
     if !p.is_finite() || !(p > 0.0 && p < 1.0) {
       return Err("StudentT ppf expects 0 < p < 1")
     }
-    if p == 0.5 { return Ok(0.0) }
+    if p == 0.5 {
+      return Ok(0.0)
+    }
     if self.df == 1.0 {
       return finite(((p - 0.5) * F64.PI).tan(), "ppf")
     }
@@ -1115,7 +1147,9 @@ impl ContinuousDistribution for Chi2 {
       return Err("x outside Chi2 support")
     }
     if xv == 0.0 {
-      if self.df == 2.0 { return Ok((0.5).ln()) }
+      if self.df == 2.0 {
+        return Ok((0.5).ln())
+      }
       return Err("Chi2 log_pdf undefined at x = 0 for df != 2")
     }
     let lp = (k - 1.0) * xv.ln() - 0.5 * xv - k * (2.0).ln() - ln_gamma(k)?
@@ -1124,21 +1158,31 @@ impl ContinuousDistribution for Chi2 {
 
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 { return Ok(0.0) }
+    if xv < 0.0 {
+      return Ok(0.0)
+    }
     if xv == 0.0 {
-      if self.df > 2.0 { return Ok(0.0) }
-      if self.df == 2.0 { return Ok(0.5) }
+      if self.df > 2.0 {
+        return Ok(0.0)
+      }
+      if self.df == 2.0 {
+        return Ok(0.5)
+      }
       return Err("Chi2 pdf diverges at x = 0 for df < 2")
     }
     let k = 0.5 * self.df
     let lp = (k - 1.0) * xv.ln() - 0.5 * xv - k * (2.0).ln() - ln_gamma(k)?
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "pdf")
   }
 
   pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Ok(0.0) }
+    if xv <= 0.0 {
+      return Ok(0.0)
+    }
     Ok(gamma_inc_pq(0.5 * self.df, 0.5 * xv)?.0)
   }
 
@@ -1146,8 +1190,12 @@ impl ContinuousDistribution for Chi2 {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("Chi2 ppf expects 0 <= p < 1")
     }
-    if p == 0.0 { return Ok(0.0) }
-    if p == 1.0 { return Err("Chi2 ppf(1.0) is infinite") }
+    if p == 0.0 {
+      return Ok(0.0)
+    }
+    if p == 1.0 {
+      return Err("Chi2 ppf(1.0) is infinite")
+    }
     finite(2.0 * gamma_inc_inv(0.5 * self.df, p)?, "ppf")
   }
 
@@ -1194,9 +1242,13 @@ impl Distribution for FDist {
 impl ContinuousDistribution for FDist {
   pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 { return Err("x outside FDist support") }
+    if xv < 0.0 {
+      return Err("x outside FDist support")
+    }
     if xv == 0.0 {
-      if self.dfn == 2.0 { return Ok(0.0) }
+      if self.dfn == 2.0 {
+        return Ok(0.0)
+      }
       return Err("FDist log_pdf undefined at x = 0 for dfn != 2")
     }
     let d1 = self.dfn
@@ -1213,10 +1265,16 @@ impl ContinuousDistribution for FDist {
 
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 { return Ok(0.0) }
+    if xv < 0.0 {
+      return Ok(0.0)
+    }
     if xv == 0.0 {
-      if self.dfn > 2.0 { return Ok(0.0) }
-      if self.dfn == 2.0 { return Ok(1.0) }
+      if self.dfn > 2.0 {
+        return Ok(0.0)
+      }
+      if self.dfn == 2.0 {
+        return Ok(1.0)
+      }
       return Err("FDist pdf diverges at x = 0 for dfn < 2")
     }
     let d1 = self.dfn
@@ -1228,13 +1286,17 @@ impl ContinuousDistribution for FDist {
       d1.ln() + xv.ln() + ln_1p_f64((d2 / xv) / d1)
     }
     let lp = 0.5 * (d1 * d1.ln() + d2 * d2.ln()) + (0.5 * d1 - 1.0) * xv.ln() - 0.5 * (d1 + d2) * log_sum - ln_beta(0.5 * d1, 0.5 * d2)?
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "pdf")
   }
 
   pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Ok(0.0) }
+    if xv <= 0.0 {
+      return Ok(0.0)
+    }
     let prod = self.dfn * xv
     let z = if prod.is_finite() && (prod + self.dfd).is_finite() {
       prod / (prod + self.dfd)
@@ -1242,8 +1304,12 @@ impl ContinuousDistribution for FDist {
       let r = (self.dfd / xv) / self.dfn
       if !r.is_finite() { 0.0 } else { 1.0 / (1.0 + r) }
     }
-    if z <= 0.0 { return Ok(0.0) }
-    if z >= 1.0 { return Ok(1.0) }
+    if z <= 0.0 {
+      return Ok(0.0)
+    }
+    if z >= 1.0 {
+      return Ok(1.0)
+    }
     beta_inc(0.5 * self.dfn, 0.5 * self.dfd, z)
   }
 
@@ -1251,8 +1317,12 @@ impl ContinuousDistribution for FDist {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("FDist ppf expects 0 <= p < 1")
     }
-    if p == 0.0 { return Ok(0.0) }
-    if p == 1.0 { return Err("FDist ppf(1.0) is infinite") }
+    if p == 0.0 {
+      return Ok(0.0)
+    }
+    if p == 1.0 {
+      return Err("FDist ppf(1.0) is infinite")
+    }
     let w = beta_inc_inv(0.5 * self.dfn, 0.5 * self.dfd, p)?
     finite((self.dfd * w) / (self.dfn * (1.0 - w)), "ppf")
   }
@@ -1260,7 +1330,9 @@ impl ContinuousDistribution for FDist {
   pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {
     let (g1, r1) = sample_gamma_unit(0.5 * self.dfn, rng)?
     let (g2, r2) = sample_gamma_unit(0.5 * self.dfd, r1)?
-    if g2 <= 0.0 { return Err("FDist sample underflow") }
+    if g2 <= 0.0 {
+      return Err("FDist sample underflow")
+    }
     Ok((finite((g1 / self.dfn) / (g2 / self.dfd), "sample")?, r2))
   }
 }
@@ -1300,9 +1372,13 @@ impl Distribution for Gamma {
 impl ContinuousDistribution for Gamma {
   pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 { return Err("x outside Gamma support") }
+    if xv < 0.0 {
+      return Err("x outside Gamma support")
+    }
     if xv == 0.0 {
-      if self.shape == 1.0 { return Ok(self.rate.ln()) }
+      if self.shape == 1.0 {
+        return Ok(self.rate.ln())
+      }
       return Err("Gamma log_pdf undefined at x = 0 for shape != 1")
     }
     let lp = self.shape * self.rate.ln() - ln_gamma(self.shape)? + (self.shape - 1.0) * xv.ln() - self.rate * xv
@@ -1311,24 +1387,38 @@ impl ContinuousDistribution for Gamma {
 
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 { return Ok(0.0) }
+    if xv < 0.0 {
+      return Ok(0.0)
+    }
     if xv == 0.0 {
-      if self.shape > 1.0 { return Ok(0.0) }
-      if self.shape == 1.0 { return Ok(self.rate) }
+      if self.shape > 1.0 {
+        return Ok(0.0)
+      }
+      if self.shape == 1.0 {
+        return Ok(self.rate)
+      }
       return Err("Gamma pdf diverges at x = 0 for shape < 1")
     }
     let rx = self.rate * xv
-    if !rx.is_finite() { return Ok(0.0) }
+    if !rx.is_finite() {
+      return Ok(0.0)
+    }
     let lp = self.shape * self.rate.ln() - ln_gamma(self.shape)? + (self.shape - 1.0) * xv.ln() - rx
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "pdf")
   }
 
   pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Ok(0.0) }
+    if xv <= 0.0 {
+      return Ok(0.0)
+    }
     let rx = self.rate * xv
-    if !rx.is_finite() { return Ok(1.0) }
+    if !rx.is_finite() {
+      return Ok(1.0)
+    }
     Ok(gamma_inc_pq(self.shape, rx)?.0)
   }
 
@@ -1336,8 +1426,12 @@ impl ContinuousDistribution for Gamma {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("Gamma ppf expects 0 <= p < 1")
     }
-    if p == 0.0 { return Ok(0.0) }
-    if p == 1.0 { return Err("Gamma ppf(1.0) is infinite") }
+    if p == 0.0 {
+      return Ok(0.0)
+    }
+    if p == 1.0 {
+      return Err("Gamma ppf(1.0) is infinite")
+    }
     finite(gamma_inc_inv(self.shape, p)? / self.rate, "ppf")
   }
 
@@ -1375,13 +1469,19 @@ impl Distribution for Beta {
 impl ContinuousDistribution for Beta {
   pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 || xv > 1.0 { return Err("x outside Beta support [0, 1]") }
+    if xv < 0.0 || xv > 1.0 {
+      return Err("x outside Beta support [0, 1]")
+    }
     if xv == 0.0 {
-      if self.alpha == 1.0 { return Ok(self.beta.ln()) }
+      if self.alpha == 1.0 {
+        return Ok(self.beta.ln())
+      }
       return Err("Beta log_pdf undefined at x = 0 for alpha != 1")
     }
     if xv == 1.0 {
-      if self.beta == 1.0 { return Ok(self.alpha.ln()) }
+      if self.beta == 1.0 {
+        return Ok(self.alpha.ln())
+      }
       return Err("Beta log_pdf undefined at x = 1 for beta != 1")
     }
     let lp = (self.alpha - 1.0) * xv.ln() + (self.beta - 1.0) * ln_1p_f64(-xv) - ln_beta(self.alpha, self.beta)?
@@ -1390,26 +1490,42 @@ impl ContinuousDistribution for Beta {
 
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 || xv > 1.0 { return Ok(0.0) }
+    if xv < 0.0 || xv > 1.0 {
+      return Ok(0.0)
+    }
     if xv == 0.0 {
-      if self.alpha > 1.0 { return Ok(0.0) }
-      if self.alpha == 1.0 { return Ok(self.beta) }
+      if self.alpha > 1.0 {
+        return Ok(0.0)
+      }
+      if self.alpha == 1.0 {
+        return Ok(self.beta)
+      }
       return Err("Beta pdf diverges at x = 0 for alpha < 1")
     }
     if xv == 1.0 {
-      if self.beta > 1.0 { return Ok(0.0) }
-      if self.beta == 1.0 { return Ok(self.alpha) }
+      if self.beta > 1.0 {
+        return Ok(0.0)
+      }
+      if self.beta == 1.0 {
+        return Ok(self.alpha)
+      }
       return Err("Beta pdf diverges at x = 1 for beta < 1")
     }
     let lp = (self.alpha - 1.0) * xv.ln() + (self.beta - 1.0) * ln_1p_f64(-xv) - ln_beta(self.alpha, self.beta)?
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "pdf")
   }
 
   pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Ok(0.0) }
-    if xv >= 1.0 { return Ok(1.0) }
+    if xv <= 0.0 {
+      return Ok(0.0)
+    }
+    if xv >= 1.0 {
+      return Ok(1.0)
+    }
     beta_inc(self.alpha, self.beta, xv)
   }
 
@@ -1417,8 +1533,12 @@ impl ContinuousDistribution for Beta {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("Beta ppf expects 0 <= p <= 1")
     }
-    if p == 0.0 { return Ok(0.0) }
-    if p == 1.0 { return Ok(1.0) }
+    if p == 0.0 {
+      return Ok(0.0)
+    }
+    if p == 1.0 {
+      return Ok(1.0)
+    }
     beta_inc_inv(self.alpha, self.beta, p)
   }
 
@@ -1462,19 +1582,25 @@ impl Distribution for Exponential {
 impl ContinuousDistribution for Exponential {
   pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 { return Err("x outside Exponential support") }
+    if xv < 0.0 {
+      return Err("x outside Exponential support")
+    }
     finite(self.rate.ln() - self.rate * xv, "log_pdf")
   }
 
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < 0.0 { return Ok(0.0) }
+    if xv < 0.0 {
+      return Ok(0.0)
+    }
     Ok(self.rate * (-self.rate * xv).exp())
   }
 
   pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Ok(0.0) }
+    if xv <= 0.0 {
+      return Ok(0.0)
+    }
     Ok((-expm1_f64(-self.rate * xv)).clamp(0.0, 1.0))
   }
 
@@ -1482,8 +1608,12 @@ impl ContinuousDistribution for Exponential {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("Exponential ppf expects 0 <= p < 1")
     }
-    if p == 0.0 { return Ok(0.0) }
-    if p == 1.0 { return Err("Exponential ppf(1.0) is infinite") }
+    if p == 0.0 {
+      return Ok(0.0)
+    }
+    if p == 1.0 {
+      return Err("Exponential ppf(1.0) is infinite")
+    }
     finite(-ln_1p_f64(-p) / self.rate, "ppf")
   }
 
@@ -1520,7 +1650,9 @@ impl Distribution for LogNormal {
 impl ContinuousDistribution for LogNormal {
   pub fn log_pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Err("x outside LogNormal support (x > 0)") }
+    if xv <= 0.0 {
+      return Err("x outside LogNormal support (x > 0)")
+    }
     let lnx = xv.ln()
     let z = (lnx - self.mu) / self.sigma
     finite(-lnx - self.sigma.ln() - 0.5 * (2.0 * F64.PI).ln() - 0.5 * z * z, "log_pdf")
@@ -1528,18 +1660,26 @@ impl ContinuousDistribution for LogNormal {
 
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Ok(0.0) }
+    if xv <= 0.0 {
+      return Ok(0.0)
+    }
     let lnx = xv.ln()
     let z = (lnx - self.mu) / self.sigma
-    if !z.is_finite() { return Ok(0.0) }
+    if !z.is_finite() {
+      return Ok(0.0)
+    }
     let lp = -lnx - self.sigma.ln() - 0.5 * (2.0 * F64.PI).ln() - 0.5 * z * z
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "pdf")
   }
 
   pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= 0.0 { return Ok(0.0) }
+    if xv <= 0.0 {
+      return Ok(0.0)
+    }
     let lnx = xv.ln()
     let z = (lnx - self.mu) / self.sigma
     if !z.is_finite() {
@@ -1552,8 +1692,12 @@ impl ContinuousDistribution for LogNormal {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("LogNormal ppf expects 0 <= p < 1")
     }
-    if p == 0.0 { return Ok(0.0) }
-    if p == 1.0 { return Err("LogNormal ppf(1.0) is infinite") }
+    if p == 0.0 {
+      return Ok(0.0)
+    }
+    if p == 1.0 {
+      return Err("LogNormal ppf(1.0) is infinite")
+    }
     finite((self.mu + self.sigma * normal_ppf_std(p)?).exp(), "ppf")
   }
 
@@ -1599,14 +1743,20 @@ impl ContinuousDistribution for Uniform {
 
   pub fn pdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv < self.low || xv > self.high { return Ok(0.0) }
+    if xv < self.low || xv > self.high {
+      return Ok(0.0)
+    }
     finite(1.0 / (self.high - self.low), "pdf")
   }
 
   pub fn cdf(self: Self, x: F64) -> Result[F64, String] {
     let xv = finite(x, "x")?
-    if xv <= self.low { return Ok(0.0) }
-    if xv >= self.high { return Ok(1.0) }
+    if xv <= self.low {
+      return Ok(0.0)
+    }
+    if xv >= self.high {
+      return Ok(1.0)
+    }
     let span = self.high - self.low
     if span.is_finite() {
       Ok((xv - self.low) / span)
@@ -1619,8 +1769,12 @@ impl ContinuousDistribution for Uniform {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("Uniform ppf expects 0 <= p <= 1")
     }
-    if p == 0.0 { return Ok(self.low) }
-    if p == 1.0 { return Ok(self.high) }
+    if p == 0.0 {
+      return Ok(self.low)
+    }
+    if p == 1.0 {
+      return Ok(self.high)
+    }
     let v = if (self.low < 0.0) != (self.high < 0.0) {
       (1.0 - p) * self.low + p * self.high
     } else {
@@ -1680,17 +1834,31 @@ impl DiscreteDistribution for Binomial {
   }
 
   pub fn pmf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 0 || k > self.n { return Ok(0.0) }
-    if self.p == 0.0 { return Ok(if k == 0 { 1.0 } else { 0.0 }) }
-    if self.p == 1.0 { return Ok(if k == self.n { 1.0 } else { 0.0 }) }
+    if k < 0 || k > self.n {
+      return Ok(0.0)
+    }
+    if self.p == 0.0 {
+      return Ok(if k == 0 { 1.0 } else { 0.0 })
+    }
+    if self.p == 1.0 {
+      return Ok(if k == self.n { 1.0 } else { 0.0 })
+    }
     Ok(self.log_pmf(k)?.exp())
   }
 
   pub fn cdf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 0 { return Ok(0.0) }
-    if k >= self.n { return Ok(1.0) }
-    if self.p == 0.0 { return Ok(1.0) }
-    if self.p == 1.0 { return Ok(0.0) }
+    if k < 0 {
+      return Ok(0.0)
+    }
+    if k >= self.n {
+      return Ok(1.0)
+    }
+    if self.p == 0.0 {
+      return Ok(1.0)
+    }
+    if self.p == 1.0 {
+      return Ok(0.0)
+    }
     beta_inc((self.n - k).to_f64(), (k + 1).to_f64(), 1.0 - self.p)
   }
 
@@ -1698,10 +1866,18 @@ impl DiscreteDistribution for Binomial {
     if !q.is_finite() || !(q >= 0.0 && q <= 1.0) {
       return Err("Binomial ppf expects 0 <= p <= 1")
     }
-    if self.n == 0 || self.p == 0.0 { return Ok(0) }
-    if self.p == 1.0 { return Ok(self.n) }
-    if q == 0.0 { return Ok(0) }
-    if q == 1.0 { return Ok(self.n) }
+    if self.n == 0 || self.p == 0.0 {
+      return Ok(0)
+    }
+    if self.p == 1.0 {
+      return Ok(self.n)
+    }
+    if q == 0.0 {
+      return Ok(0)
+    }
+    if q == 1.0 {
+      return Ok(self.n)
+    }
     let mut lo = 0
     let mut hi = self.n
     while lo < hi {
@@ -1716,8 +1892,12 @@ impl DiscreteDistribution for Binomial {
   }
 
   pub fn sample(self: Self, rng: random.Rng) -> Result[(Int, random.Rng), String] {
-    if self.n == 0 || self.p == 0.0 { return Ok((0, rng)) }
-    if self.p == 1.0 { return Ok((self.n, rng)) }
+    if self.n == 0 || self.p == 0.0 {
+      return Ok((0, rng))
+    }
+    if self.p == 1.0 {
+      return Ok((self.n, rng))
+    }
     let (u, next) = rng.next_f64()
     // Exact inverse CDF search for smallest k with F(k) > u.
     let mut lo = 0
@@ -1759,18 +1939,24 @@ impl Distribution for Poisson {
 
 impl DiscreteDistribution for Poisson {
   pub fn log_pmf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 0 { return Err("k outside Poisson support (k >= 0)") }
+    if k < 0 {
+      return Err("k outside Poisson support (k >= 0)")
+    }
     let kf = k.to_f64()
     finite(kf * self.lambda.ln() - self.lambda - ln_gamma(kf + 1.0)?, "log_pmf")
   }
 
   pub fn pmf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 0 { return Ok(0.0) }
+    if k < 0 {
+      return Ok(0.0)
+    }
     Ok(self.log_pmf(k)?.exp())
   }
 
   pub fn cdf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 0 { return Ok(0.0) }
+    if k < 0 {
+      return Ok(0.0)
+    }
     gamma_inc_q(k.to_f64() + 1.0, self.lambda)
   }
 
@@ -1778,14 +1964,20 @@ impl DiscreteDistribution for Poisson {
     if !p.is_finite() || !(p >= 0.0 && p <= 1.0) {
       return Err("Poisson ppf expects 0 <= p < 1")
     }
-    if p == 0.0 { return Ok(0) }
-    if p == 1.0 { return Err("Poisson ppf(1.0) is infinite") }
+    if p == 0.0 {
+      return Ok(0)
+    }
+    if p == 1.0 {
+      return Err("Poisson ppf(1.0) is infinite")
+    }
     let mut lo = 0
     let mut hi = (self.lambda + 6.0 * self.lambda.sqrt()).ceil().to_int().unwrap_or(1)
     if hi < 1 { hi = 1 }
     while self.cdf(hi)? < p {
       lo = hi
-      if hi > 1073741824 { return Err("Poisson ppf overflow") }
+      if hi > 1073741824 {
+        return Err("Poisson ppf overflow")
+      }
       hi *= 2
     }
     while lo < hi {
@@ -1829,7 +2021,9 @@ impl Distribution for Geometric {
 
 impl DiscreteDistribution for Geometric {
   pub fn log_pmf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 1 { return Err("k outside Geometric support (k >= 1)") }
+    if k < 1 {
+      return Err("k outside Geometric support (k >= 1)")
+    }
     if self.p == 1.0 {
       return if k == 1 { Ok(0.0) } else { Err("zero probability for k > 1 when p = 1") }
     }
@@ -1837,14 +2031,22 @@ impl DiscreteDistribution for Geometric {
   }
 
   pub fn pmf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 1 { return Ok(0.0) }
-    if self.p == 1.0 { return Ok(if k == 1 { 1.0 } else { 0.0 }) }
+    if k < 1 {
+      return Ok(0.0)
+    }
+    if self.p == 1.0 {
+      return Ok(if k == 1 { 1.0 } else { 0.0 })
+    }
     Ok(self.log_pmf(k)?.exp())
   }
 
   pub fn cdf(self: Self, k: Int) -> Result[F64, String] {
-    if k < 1 { return Ok(0.0) }
-    if self.p == 1.0 { return Ok(1.0) }
+    if k < 1 {
+      return Ok(0.0)
+    }
+    if self.p == 1.0 {
+      return Ok(1.0)
+    }
     Ok((-expm1_f64(k.to_f64() * ln_1p_f64(-self.p))).clamp(0.0, 1.0))
   }
 
@@ -1852,8 +2054,12 @@ impl DiscreteDistribution for Geometric {
     if !q.is_finite() || !(q >= 0.0 && q <= 1.0) {
       return Err("Geometric ppf expects 0 <= p < 1")
     }
-    if q == 0.0 || self.p == 1.0 { return Ok(1) }
-    if q == 1.0 { return Err("Geometric ppf(1.0) is infinite for p < 1") }
+    if q == 0.0 || self.p == 1.0 {
+      return Ok(1)
+    }
+    if q == 1.0 {
+      return Err("Geometric ppf(1.0) is infinite for p < 1")
+    }
     let raw = (ln_1p_f64(-q) / ln_1p_f64(-self.p)).ceil()
     let mut k = raw.to_int().ok_or("Geometric ppf overflow")?
     if k < 1 { k = 1 }
@@ -1867,7 +2073,9 @@ impl DiscreteDistribution for Geometric {
   }
 
   pub fn sample(self: Self, rng: random.Rng) -> Result[(Int, random.Rng), String] {
-    if self.p == 1.0 { return Ok((1, rng)) }
+    if self.p == 1.0 {
+      return Ok((1, rng))
+    }
     let (u, next) = rng.next_f64()
     let u_pos = 1.0 - u
     let raw = (u_pos.ln() / ln_1p_f64(-self.p)).floor()
@@ -2248,8 +2456,12 @@ pub fn kruskal_wallis(groups: Array[Array[F64]]) -> Result[Test, String] {
 
 // Asymptotic Kolmogorov distribution survival function P(K >= x).
 fn ks_asymp_sf(x: F64) -> F64 {
-  if x <= 0.0 { return 1.0 }
-  if x >= 6.0 { return 0.0 }
+  if x <= 0.0 {
+    return 1.0
+  }
+  if x >= 6.0 {
+    return 0.0
+  }
   if x < 0.27 {
     let c = (2.0 * F64.PI).sqrt() / x
     let base = -(F64.PI * F64.PI) / (8.0 * x * x)
@@ -2310,8 +2522,12 @@ fn ks_rescale(mat: Array[F64], m: Int, pivot: Int, exp10: Int) -> (Array[F64], I
 
 // Exact two-sided one-sample KS p-value via Marsaglia, Tsang & Wang (2003).
 fn ks_1samp_exact_sf(n: Int, d: F64) -> F64 {
-  if d <= 0.0 { return 1.0 }
-  if d >= 1.0 { return 0.0 }
+  if d <= 0.0 {
+    return 1.0
+  }
+  if d >= 1.0 {
+    return 0.0
+  }
   let nf = n.to_f64()
   let k = (nf * d).floor().to_int().unwrap_or(0) + 1
   let m = 2 * k - 1
@@ -2379,8 +2595,12 @@ fn ks_1samp_exact_sf(n: Int, d: F64) -> F64 {
 
 // Exact two-sided two-sample KS p-value via Hodges (1958) lattice path counting (n1, n2 <= 50).
 fn ks_2samp_exact_sf(n1: Int, n2: Int, d: F64) -> F64 {
-  if d <= 0.0 { return 1.0 }
-  if d > 1.0 { return 0.0 }
+  if d <= 0.0 {
+    return 1.0
+  }
+  if d > 1.0 {
+    return 0.0
+  }
   let thresh = d * (n1 * n2).to_f64() - 1.0e-9
   let mut dp: Array[F64] = []
   for _ in 0..=n2 { dp = dp.push(0.0) }
@@ -2568,12 +2788,16 @@ pub fn kde(xs: Array[F64], rule: BandwidthRule) -> Result[Kde, String] {
   let h = match rule {
     Scott => {
       let s = std(xs, 1)?
-      if s == 0.0 { return Err("zero variance for automatic bandwidth") }
+      if s == 0.0 {
+        return Err("zero variance for automatic bandwidth")
+      }
       s * nf.pow(-0.2)
     },
     Silverman => {
       let s = std(xs, 1)?
-      if s == 0.0 { return Err("zero variance for automatic bandwidth") }
+      if s == 0.0 {
+        return Err("zero variance for automatic bandwidth")
+      }
       s * (0.75 * nf).pow(-0.2)
     },
     Fixed(bw) => {
@@ -2631,7 +2855,9 @@ impl Kde {
     }
     let norm = n.to_f64().ln() + self.bandwidth.ln() + 0.5 * (2.0 * F64.PI).ln()
     let lp = max_q + sum_exp.ln() - norm
-    if lp < -745.0 { return Ok(0.0) }
+    if lp < -745.0 {
+      return Ok(0.0)
+    }
     finite(lp.exp(), "evaluate")
   }
 

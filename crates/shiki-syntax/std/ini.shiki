@@ -13,13 +13,19 @@ pub fn empty() -> IniDoc {
 }
 
 fn valid_ini_section(name: String) -> Bool {
-  if name.is_empty() { return true }
-  if name != name.trim() { return false }
+  if name.is_empty() {
+    return true
+  }
+  if name != name.trim() {
+    return false
+  }
   !name.contains("]") && !name.contains("\n") && !name.contains("\r")
 }
 
 fn valid_ini_key(key: String) -> Bool {
-  if key.is_empty() || key != key.trim() { return false }
+  if key.is_empty() || key != key.trim() {
+    return false
+  }
   if key.contains("=") || key.contains(":") || key.contains("\n") || key.contains("\r") {
     return false
   }
@@ -45,7 +51,9 @@ fn unquote_value(raw: String) -> Result[String, String] {
         return Err("unexpected characters after closing quote in INI value")
       }
       if c == '\\' {
-        if i + 1 >= cs.len() { return Err("unterminated escape sequence in INI value") }
+        if i + 1 >= cs.len() {
+          return Err("unterminated escape sequence in INI value")
+        }
         let esc = cs[i + 1]
         if esc == '\\' { out = out + "\\" }
         else if esc == '"' { out = out + "\"" }
@@ -137,9 +145,13 @@ fn upsert_entry(entries: Array[(String, Array[(String, String)])], section: Stri
 // Deduplicate keys (last wins) while preserving first-seen key order in O(K log K).
 fn dedup_kvs(combined: Array[(String, String)]) -> Array[(String, String)] {
   let n = combined.len()
-  if n <= 1 { return combined }
+  if n <= 1 {
+    return combined
+  }
   let final_vals = combined.iter().to_sorted_map()
-  if final_vals.len() == n { return combined }
+  if final_vals.len() == n {
+    return combined
+  }
   let first_pos = (0..<n).map(fn(i: Int) {
     let idx = n - 1 - i
     (combined[idx].0, idx)
@@ -149,7 +161,9 @@ fn dedup_kvs(combined: Array[(String, String)]) -> Array[(String, String)] {
 }
 
 fn merge_section_batch(entries: Array[(String, Array[(String, String)])], section: String, batch: Array[(String, String)], create_if_empty: Bool) -> Array[(String, Array[(String, String)])] {
-  if batch.is_empty() && !create_if_empty { return entries }
+  if batch.is_empty() && !create_if_empty {
+    return entries
+  }
   for i in 0..<entries.len() {
     if entries[i].0 == section {
       let mut out = entries
@@ -161,7 +175,9 @@ fn merge_section_batch(entries: Array[(String, Array[(String, String)])], sectio
 }
 
 pub fn parse(text: String) -> Result[IniDoc, String] {
-  if text.byte_len() > 262144 { return Err("INI input exceeds 256 KiB") }
+  if text.byte_len() > 262144 {
+    return Err("INI input exceeds 256 KiB")
+  }
   let src = if text.starts_with("\u{FEFF}") { text.substring(1, text.len()).unwrap_or("") } else { text }
   let mut entries: Array[(String, Array[(String, String)])] = []
   let mut current_section = ""
@@ -177,9 +193,13 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
     if line.starts_with("[") {
       let close = line.find("]").ok_or("unterminated section header at line " + line_no.to_string())?
       let name = line.substring(1, close).unwrap_or("").trim()
-      if name.is_empty() { return Err("empty section name at line " + line_no.to_string()) }
+      if name.is_empty() {
+        return Err("empty section name at line " + line_no.to_string())
+      }
       let tail = strip_inline_comment(line.substring(close + 1, line.len()).unwrap_or(""))
-      if !tail.is_empty() { return Err("unexpected trailing text after section header at line " + line_no.to_string()) }
+      if !tail.is_empty() {
+        return Err("unexpected trailing text after section header at line " + line_no.to_string())
+      }
       entries = merge_section_batch(entries, current_section, current_kvs.iter().collect(), current_explicit)
       current_section = name
       current_explicit = true
@@ -195,7 +215,9 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
       (None, None) => return Err("expected key=value at line " + line_no.to_string()),
     }
     let key = line.substring(0, sep).unwrap_or("").trim()
-    if key.is_empty() { return Err("empty key at line " + line_no.to_string()) }
+    if key.is_empty() {
+      return Err("empty key at line " + line_no.to_string())
+    }
     let raw_val = strip_inline_comment(line.substring(sep + 1, line.len()).unwrap_or(""))
     let val = unquote_value(raw_val)?
     current_kvs = current_kvs.push_back((key, val))
@@ -220,7 +242,9 @@ impl IniDoc {
 
   pub fn section(self: Self, name: String) -> Option[Array[(String, String)]] {
     for sec in self.entries {
-      if sec.0 == name { return Some(sec.1) }
+      if sec.0 == name {
+        return Some(sec.1)
+      }
     }
     None
   }
@@ -229,7 +253,9 @@ impl IniDoc {
     match self.section(section) {
       Some(kvs) => {
         for pair in kvs {
-          if pair.0 == key { return Some(pair.1) }
+          if pair.0 == key {
+            return Some(pair.1)
+          }
         }
         None
       }
@@ -249,8 +275,12 @@ impl IniDoc {
       None => Ok(None),
       Some(s) => {
         let low = s.to_lower()
-        if low == "true" || low == "yes" || low == "1" || low == "on" { return Ok(Some(true)) }
-        if low == "false" || low == "no" || low == "0" || low == "off" { return Ok(Some(false)) }
+        if low == "true" || low == "yes" || low == "1" || low == "on" {
+          return Ok(Some(true))
+        }
+        if low == "false" || low == "no" || low == "0" || low == "off" {
+          return Ok(Some(false))
+        }
         Err("INI value for '" + key + "' is not a boolean")
       }
     }

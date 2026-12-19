@@ -122,7 +122,9 @@ impl Span {
   }
 
   pub fn slice(self: Self, source: String) -> Option[String] {
-    if self.end > source.len() { return None }
+    if self.end > source.len() {
+      return None
+    }
     source.substring(self.start, self.end)
   }
 }
@@ -156,7 +158,9 @@ fn severity_name(sev: Severity) -> String {
 
 fn line_text(source: String, target_line: Int) -> String {
   let lines = source.split("\n")
-  if target_line < 1 || target_line > lines.len() { return "" }
+  if target_line < 1 || target_line > lines.len() {
+    return ""
+  }
   let raw = lines[target_line - 1]
   if raw.ends_with("\r") { raw.substring(0, raw.len() - 1).unwrap_or("") } else { raw }
 }
@@ -190,7 +194,9 @@ fn build_underline_prefix(src_line: String, start_col_0: Int) -> String {
 
 fn build_caret_width(src_line: String, start_col_0: Int, end_col_0: Int) -> Int {
   let cs = src_line.chars().collect()
-  if end_col_0 <= start_col_0 || start_col_0 >= cs.len() { return 1 }
+  if end_col_0 <= start_col_0 || start_col_0 >= cs.len() {
+    return 1
+  }
   let hi = end_col_0.min(cs.len())
   let mut w = 0
   let mut seg = ""

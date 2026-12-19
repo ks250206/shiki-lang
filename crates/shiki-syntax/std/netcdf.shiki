@@ -107,7 +107,7 @@ pub fn encode(ds: Dataset) -> Result[Array[Int], String] {
 }
 
 pub async fn read(path: String) -> Result[Dataset, String] effects { Async, FileSystem } {
-  decode((await Fs.read_bytes(path))?)
+  decode(await Fs.read_bytes(path)?)
 }
 
 pub async fn write(path: String, ds: Dataset) -> Result[Unit, String] effects { Async, FileSystem } {
@@ -209,7 +209,9 @@ impl Variable {
   pub fn unpacked(self: Self) -> Array[F64] {
     let scale = self.number("scale_factor").unwrap_or(1.0)
     let offset = self.number("add_offset").unwrap_or(0.0)
-    if scale == 1.0 && offset == 0.0 { return self.values }
+    if scale == 1.0 && offset == 0.0 {
+      return self.values
+    }
     self.values.iter().map(fn(x: F64) { x * scale + offset }).collect()
   }
 
@@ -233,10 +235,14 @@ impl Variable {
   }
 
   pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] {
-    if index.len() != self.shape.len() { return Err("index rank mismatch") }
+    if index.len() != self.shape.len() {
+      return Err("index rank mismatch")
+    }
     let mut pos = 0
     for i in 0..<index.len() {
-      if index[i] < 0 || index[i] >= self.shape[i] { return Err("index out of bounds") }
+      if index[i] < 0 || index[i] >= self.shape[i] {
+        return Err("index out of bounds")
+      }
       pos = pos * self.shape[i] + index[i]
     }
     self.values.get(pos).ok_or("index out of bounds")

@@ -84,7 +84,9 @@ impl Vec2 {
       return Err("cannot normalize non-finite vector")
     }
     let scale = self.x.abs().max(self.y.abs())
-    if scale == 0.0 { return Err("cannot normalize zero vector") }
+    if scale == 0.0 {
+      return Err("cannot normalize zero vector")
+    }
     let sx = self.x / scale
     let sy = self.y / scale
     let sn = (sx * sx + sy * sy).sqrt()
@@ -128,9 +130,13 @@ impl Vec3 {
   }
 
   pub fn norm(self: Self) -> F64 {
-    if self.x.is_nan() || self.y.is_nan() || self.z.is_nan() { return 0.0 / 0.0 }
+    if self.x.is_nan() || self.y.is_nan() || self.z.is_nan() {
+      return 0.0 / 0.0
+    }
     let scale = self.x.abs().max(self.y.abs()).max(self.z.abs())
-    if scale == 0.0 || !scale.is_finite() { return scale }
+    if scale == 0.0 || !scale.is_finite() {
+      return scale
+    }
     let sx = self.x / scale
     let sy = self.y / scale
     let sz = self.z / scale
@@ -146,7 +152,9 @@ impl Vec3 {
       return Err("cannot normalize non-finite vector")
     }
     let scale = self.x.abs().max(self.y.abs()).max(self.z.abs())
-    if scale == 0.0 { return Err("cannot normalize zero vector") }
+    if scale == 0.0 {
+      return Err("cannot normalize zero vector")
+    }
     let sx = self.x / scale
     let sy = self.y / scale
     let sz = self.z / scale
@@ -164,9 +172,13 @@ pub fn quaternion_from_axis_angle(axis: Vec3, radians: F64) -> Result[Quaternion
 
 impl Quaternion {
   pub fn norm(self: Self) -> F64 {
-    if self.w.is_nan() || self.x.is_nan() || self.y.is_nan() || self.z.is_nan() { return 0.0 / 0.0 }
+    if self.w.is_nan() || self.x.is_nan() || self.y.is_nan() || self.z.is_nan() {
+      return 0.0 / 0.0
+    }
     let scale = self.w.abs().max(self.x.abs()).max(self.y.abs()).max(self.z.abs())
-    if scale == 0.0 || !scale.is_finite() { return scale }
+    if scale == 0.0 || !scale.is_finite() {
+      return scale
+    }
     let sw = self.w / scale
     let sx = self.x / scale
     let sy = self.y / scale
@@ -179,7 +191,9 @@ impl Quaternion {
       return Err("cannot normalize non-finite quaternion")
     }
     let scale = self.w.abs().max(self.x.abs()).max(self.y.abs()).max(self.z.abs())
-    if scale == 0.0 { return Err("cannot normalize zero quaternion") }
+    if scale == 0.0 {
+      return Err("cannot normalize zero quaternion")
+    }
     let sw = self.w / scale
     let sx = self.x / scale
     let sy = self.y / scale
@@ -232,7 +246,9 @@ impl BBox3 {
 // --- 2D Computational geometry ---
 
 pub fn polygon_area(points: Array[Vec2]) -> Result[F64, String] {
-  if points.len() < 3 { return Err("polygon requires at least 3 vertices") }
+  if points.len() < 3 {
+    return Err("polygon requires at least 3 vertices")
+  }
   let mut sum = 0.0
   let n = points.len()
   for i in 0..<n {
@@ -244,7 +260,9 @@ pub fn polygon_area(points: Array[Vec2]) -> Result[F64, String] {
 }
 
 pub fn point_in_polygon(p: Vec2, polygon: Array[Vec2]) -> Result[Bool, String] {
-  if polygon.len() < 3 { return Err("polygon requires at least 3 vertices") }
+  if polygon.len() < 3 {
+    return Err("polygon requires at least 3 vertices")
+  }
   let mut inside = false
   let n = polygon.len()
   for i in 0..<n {
@@ -274,17 +292,27 @@ pub fn segments_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Bool {
   if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
     return true
   }
-  if o1 == 0.0 && on_segment(a1, a2, b1) { return true }
-  if o2 == 0.0 && on_segment(a1, a2, b2) { return true }
-  if o3 == 0.0 && on_segment(b1, b2, a1) { return true }
-  if o4 == 0.0 && on_segment(b1, b2, a2) { return true }
+  if o1 == 0.0 && on_segment(a1, a2, b1) {
+    return true
+  }
+  if o2 == 0.0 && on_segment(a1, a2, b2) {
+    return true
+  }
+  if o3 == 0.0 && on_segment(b1, b2, a1) {
+    return true
+  }
+  if o4 == 0.0 && on_segment(b1, b2, a2) {
+    return true
+  }
   false
 }
 
 // Andrew's monotone chain convex hull (returns vertices in counter-clockwise order).
 pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
   let n = points.len()
-  if n <= 1 { return points }
+  if n <= 1 {
+    return points
+  }
   let sorted_all = points.sort_by_key(fn(p: Vec2) { p.y + 0.0 }).sort_by_key(fn(p: Vec2) { p.x + 0.0 })
   let mut sorted: Array[Vec2] = [sorted_all[0]]
   for i in 1..<sorted_all.len() {
@@ -295,7 +323,9 @@ pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
     }
   }
   let m = sorted.len()
-  if m <= 1 { return sorted }
+  if m <= 1 {
+    return sorted
+  }
   let mut lower: Array[Vec2] = []
   let mut lk = 0
   for p in sorted {
@@ -349,7 +379,9 @@ fn cell_coord(x: F64, cell_size: F64) -> Result[Int, String] {
 }
 
 pub fn spatial_grid3d(points: Array[Vec3], cell_size: F64) -> Result[SpatialGrid3D, String] {
-  if cell_size <= 0.0 { return Err("cell_size must be positive") }
+  if cell_size <= 0.0 {
+    return Err("cell_size must be positive")
+  }
   let n = points.len()
   let mut keyed: Array[(String, Int)] = []
   for i in 0..<n {
@@ -379,9 +411,13 @@ impl SpatialGrid3D {
   }
 
   pub fn neighbors_within(self: Self, query: Vec3, radius: F64) -> Result[Array[Int], String] {
-    if radius < 0.0 { return Err("radius must be non-negative") }
+    if radius < 0.0 {
+      return Err("radius must be non-negative")
+    }
     let span = (radius / self.cell_size).ceil().to_int().ok_or("search radius too large")?
-    if span > 16 { return Err("radius spans too many grid cells; increase cell_size") }
+    if span > 16 {
+      return Err("radius spans too many grid cells; increase cell_size")
+    }
     let cx = cell_coord(query.x, self.cell_size)?
     let cy = cell_coord(query.y, self.cell_size)?
     let cz = cell_coord(query.z, self.cell_size)?
@@ -409,7 +445,9 @@ impl SpatialGrid3D {
 }
 
 pub fn nearest_point(points: Array[Vec3], query: Vec3) -> Option[Int] {
-  if points.is_empty() { return None }
+  if points.is_empty() {
+    return None
+  }
   let mut best_i = 0
   let mut best_d2 = points[0].sub(query).norm_sq()
   for i in 1..<points.len() {

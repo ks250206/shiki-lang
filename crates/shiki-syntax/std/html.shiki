@@ -11,7 +11,9 @@ pub fn escape(text: String) -> String {
 }
 
 pub fn unescape(text: String) -> String {
-  if !text.contains("&") { return text }
+  if !text.contains("&") {
+    return text
+  }
   let mut out = text
   if out.contains("&#39;") { out = out.replace("&#39;", "'") }
   if out.contains("&apos;") { out = out.replace("&apos;", "'") }
@@ -23,17 +25,25 @@ pub fn unescape(text: String) -> String {
 }
 
 pub fn render(template: String, values: Array[String]) -> Result[String, String] {
-  if template.byte_len() > 65536 || values.len() > 256 { return Err("template too large") }
+  if template.byte_len() > 65536 || values.len() > 256 {
+    return Err("template too large")
+  }
   let parts = template.split("{}")
-  if parts.len() != values.len() + 1 { return Err("template argument count") }
+  if parts.len() != values.len() + 1 {
+    return Err("template argument count")
+  }
   let mut chunks = Deque.new().push_back(parts[0])
   let mut total_bytes = parts[0].byte_len()
   for i in 0..<values.len() {
-    if values[i].byte_len() > 131072 { return Err("template argument too large") }
+    if values[i].byte_len() > 131072 {
+      return Err("template argument too large")
+    }
     let esc = escape(values[i])
     let next_part = parts[i + 1]
     total_bytes = total_bytes + esc.byte_len() + next_part.byte_len()
-    if total_bytes > 524288 { return Err("template output too large") }
+    if total_bytes > 524288 {
+      return Err("template output too large")
+    }
     chunks = chunks.push_back(esc).push_back(next_part)
   }
   Ok(chunks.iter().collect().join(""))
@@ -41,7 +51,9 @@ pub fn render(template: String, values: Array[String]) -> Result[String, String]
 
 // Render a template using `{{name}}` placeholders with HTML-escaped values.
 pub fn render_named(template: String, fields: Array[(String, String)]) -> Result[String, String] {
-  if template.byte_len() > 65536 || fields.len() > 256 { return Err("template too large") }
+  if template.byte_len() > 65536 || fields.len() > 256 {
+    return Err("template too large")
+  }
   // First-seen field wins if duplicate keys are passed.
   let mut lookup: Map[String, String] = Map.new()
   let mut fi = fields.len() - 1
@@ -58,7 +70,9 @@ pub fn render_named(template: String, fields: Array[(String, String)]) -> Result
       None => {
         if !rest.is_empty() {
           total_bytes += rest.byte_len()
-          if total_bytes > 524288 { return Err("template output too large") }
+          if total_bytes > 524288 {
+            return Err("template output too large")
+          }
           chunks = chunks.push(rest)
         }
         break
@@ -67,18 +81,24 @@ pub fn render_named(template: String, fields: Array[(String, String)]) -> Result
         let lit = before_after.0
         if !lit.is_empty() {
           total_bytes += lit.byte_len()
-          if total_bytes > 524288 { return Err("template output too large") }
+          if total_bytes > 524288 {
+            return Err("template output too large")
+          }
           chunks = chunks.push(lit)
         }
         match before_after.1.split_once("}}") {
           None => return Err("unterminated template placeholder"),
           Some(key_tail) => {
             let key = key_tail.0.trim()
-            if key.is_empty() { return Err("empty template placeholder") }
+            if key.is_empty() {
+              return Err("empty template placeholder")
+            }
             let value = lookup.get(key).ok_or("missing template field: " + key)?
             let esc = escape(value)
             total_bytes += esc.byte_len()
-            if total_bytes > 524288 { return Err("template output too large") }
+            if total_bytes > 524288 {
+              return Err("template output too large")
+            }
             chunks = chunks.push(esc)
             rest = key_tail.1
           }
@@ -90,18 +110,26 @@ pub fn render_named(template: String, fields: Array[(String, String)]) -> Result
 }
 
 fn valid_tag_name(name: String) -> Bool {
-  if name.is_empty() || name.len() > 64 { return false }
+  if name.is_empty() || name.len() > 64 {
+    return false
+  }
   for c in name.chars() {
     let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
-    if !ok { return false }
+    if !ok {
+      return false
+    }
   }
   true
 }
 
 fn format_attrs(attrs: Array[(String, String)]) -> Result[String, String] {
-  if attrs.is_empty() { return Ok("") }
+  if attrs.is_empty() {
+    return Ok("")
+  }
   for pair in attrs {
-    if !valid_tag_name(pair.0) { return Err("invalid HTML attribute name") }
+    if !valid_tag_name(pair.0) {
+      return Err("invalid HTML attribute name")
+    }
   }
   Ok(attrs.iter().map(fn(pair: (String, String)) {
     " " + pair.0 + "=\"" + escape(pair.1) + "\""
@@ -109,19 +137,25 @@ fn format_attrs(attrs: Array[(String, String)]) -> Result[String, String] {
 }
 
 pub fn tag(name: String, attrs: Array[(String, String)], body: String) -> Result[String, String] {
-  if !valid_tag_name(name) { return Err("invalid HTML tag name") }
+  if !valid_tag_name(name) {
+    return Err("invalid HTML tag name")
+  }
   let a = format_attrs(attrs)?
   Ok("<" + name + a + ">" + escape(body) + "</" + name + ">")
 }
 
 pub fn raw_tag(name: String, attrs: Array[(String, String)], raw_inner: String) -> Result[String, String] {
-  if !valid_tag_name(name) { return Err("invalid HTML tag name") }
+  if !valid_tag_name(name) {
+    return Err("invalid HTML tag name")
+  }
   let a = format_attrs(attrs)?
   Ok("<" + name + a + ">" + raw_inner + "</" + name + ">")
 }
 
 pub fn void_tag(name: String, attrs: Array[(String, String)]) -> Result[String, String] {
-  if !valid_tag_name(name) { return Err("invalid HTML tag name") }
+  if !valid_tag_name(name) {
+    return Err("invalid HTML tag name")
+  }
   let a = format_attrs(attrs)?
   Ok("<" + name + a + ">")
 }

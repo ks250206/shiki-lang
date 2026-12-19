@@ -27,21 +27,27 @@ pub struct ShortestPaths {
 }
 
 pub fn directed(nodes: Int) -> Result[Graph, String] {
-  if nodes < 0 || nodes > 65536 { return Err("invalid graph node count") }
+  if nodes < 0 || nodes > 65536 {
+    return Err("invalid graph node count")
+  }
   let mut adj: Array[Array[(Int, F64)]] = []
   for _ in 0..<nodes { adj = adj.push([]) }
   Graph.try_from(nodes, true, adj)
 }
 
 pub fn undirected(nodes: Int) -> Result[Graph, String] {
-  if nodes < 0 || nodes > 65536 { return Err("invalid graph node count") }
+  if nodes < 0 || nodes > 65536 {
+    return Err("invalid graph node count")
+  }
   let mut adj: Array[Array[(Int, F64)]] = []
   for _ in 0..<nodes { adj = adj.push([]) }
   Graph.try_from(nodes, false, adj)
 }
 
 pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, String] {
-  if !weight.is_finite() { return Err("non-finite edge weight") }
+  if !weight.is_finite() {
+    return Err("non-finite edge weight")
+  }
   if from < 0 || from >= g.nodes || to < 0 || to >= g.nodes {
     return Err("graph node index out of bounds")
   }
@@ -60,12 +66,16 @@ pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, Stri
 }
 
 pub fn from_edges(nodes: Int, is_directed: Bool, edges: Array[Edge]) -> Result[Graph, String] {
-  if nodes < 0 || nodes > 65536 { return Err("invalid graph node count") }
+  if nodes < 0 || nodes > 65536 {
+    return Err("invalid graph node count")
+  }
   let mut srcs: Array[Int] = []
   let mut dsts: Array[Int] = []
   let mut weights: Array[F64] = []
   for e in edges {
-    if !e.weight.is_finite() { return Err("non-finite edge weight") }
+    if !e.weight.is_finite() {
+      return Err("non-finite edge weight")
+    }
     if e.from < 0 || e.from >= nodes || e.to < 0 || e.to >= nodes {
       return Err("graph node index out of bounds")
     }
@@ -104,13 +114,17 @@ pub fn from_edges(nodes: Int, is_directed: Bool, edges: Array[Edge]) -> Result[G
 }
 
 pub fn neighbors(g: Graph, node: Int) -> Result[Array[(Int, F64)], String] {
-  if node < 0 || node >= g.nodes { return Err("graph node index out of bounds") }
+  if node < 0 || node >= g.nodes {
+    return Err("graph node index out of bounds")
+  }
   Ok(g.adjacency[node])
 }
 
 pub fn bfs(g: Graph, start: Int) -> Result[Array[Int], String] {
   let n = g.nodes
-  if start < 0 || start >= n { return Err("graph node index out of bounds") }
+  if start < 0 || start >= n {
+    return Err("graph node index out of bounds")
+  }
   let adj = g.adjacency
   let mut visited: Array[Bool] = []
   for _ in 0..<n { visited = visited.push(false) }
@@ -133,7 +147,9 @@ pub fn bfs(g: Graph, start: Int) -> Result[Array[Int], String] {
 
 pub fn dfs(g: Graph, start: Int) -> Result[Array[Int], String] {
   let n = g.nodes
-  if start < 0 || start >= n { return Err("graph node index out of bounds") }
+  if start < 0 || start >= n {
+    return Err("graph node index out of bounds")
+  }
   let adj = g.adjacency
   let mut visited: Array[Bool] = []
   for _ in 0..<n { visited = visited.push(false) }
@@ -166,7 +182,9 @@ pub fn shortest_path(g: Graph, start: Int, goal: Int) -> Result[Option[Array[Int
   if start < 0 || start >= n || goal < 0 || goal >= n {
     return Err("graph node index out of bounds")
   }
-  if start == goal { return Ok(Some([start])) }
+  if start == goal {
+    return Ok(Some([start]))
+  }
   let adj = g.adjacency
   let mut visited: Array[Bool] = []
   let mut parent: Array[Int] = []
@@ -194,12 +212,16 @@ pub fn shortest_path(g: Graph, start: Int, goal: Int) -> Result[Option[Array[Int
       }
     }
   }
-  if !found { return Ok(None) }
+  if !found {
+    return Ok(None)
+  }
   let mut rev: Array[Int] = [goal]
   let mut cur = goal
   while cur != start {
     let p = parent[cur]
-    if p < 0 { return Ok(None) }
+    if p < 0 {
+      return Ok(None)
+    }
     rev = rev.push(p)
     cur = p
   }
@@ -211,11 +233,15 @@ pub fn shortest_path(g: Graph, start: Int, goal: Int) -> Result[Option[Array[Int
 // node index.
 pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
   let n = g.nodes
-  if start < 0 || start >= n { return Err("graph node index out of bounds") }
+  if start < 0 || start >= n {
+    return Err("graph node index out of bounds")
+  }
   let adj = g.adjacency
   for u in 0..<n {
     for edge in adj[u] {
-      if edge.1 < 0.0 { return Err("dijkstra requires non-negative edge weights") }
+      if edge.1 < 0.0 {
+        return Err("dijkstra requires non-negative edge weights")
+      }
     }
   }
   let mut dist_val: Array[F64] = []
@@ -236,7 +262,9 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
       for edge in adj[u] {
         let v = edge.0
         let cand = d + edge.1
-        if !cand.is_finite() { return Err("non-finite path distance") }
+        if !cand.is_finite() {
+          return Err("non-finite path distance")
+        }
         if !has_dist[v] || cand < dist_val[v] {
           has_dist[v] = true
           dist_val[v] = cand
@@ -263,7 +291,9 @@ pub fn reconstruct_path(paths: ShortestPaths, start: Int, goal: Int) -> Result[O
   if start < 0 || start >= n || goal < 0 || goal >= n {
     return Err("graph node index out of bounds")
   }
-  if paths.distances[goal].is_none() { return Ok(None) }
+  if paths.distances[goal].is_none() {
+    return Ok(None)
+  }
   let mut rev: Array[Int] = [goal]
   let mut cur = goal
   while cur != start {
@@ -282,7 +312,9 @@ pub fn reconstruct_path(paths: ShortestPaths, start: Int, goal: Int) -> Result[O
 }
 
 pub fn topological_sort(g: Graph) -> Result[Array[Int], String] {
-  if !g.directed { return Err("topological sort requires a directed graph") }
+  if !g.directed {
+    return Err("topological sort requires a directed graph")
+  }
   let n = g.nodes
   let adj = g.adjacency
   let mut indegree: Array[Int] = []
@@ -348,9 +380,13 @@ pub fn has_cycle(g: Graph) -> Bool {
           visited[u] = true
           for edge in adj[u] {
             let v = edge.0
-            if v == u { return true }
+            if v == u {
+              return true
+            }
             if v != par {
-              if visited[v] { return true }
+              if visited[v] {
+                return true
+              }
               if top == stack_u.len() {
                 stack_u = stack_u.push(v)
                 stack_p = stack_p.push(u)
@@ -514,7 +550,9 @@ pub fn strongly_connected_components(g: Graph) -> Array[Array[Int]] {
 // Returns Err if a negative-weight cycle is reachable from `start`.
 pub fn bellman_ford(g: Graph, start: Int) -> Result[ShortestPaths, String] {
   let n = g.nodes
-  if start < 0 || start >= n { return Err("graph node index out of bounds") }
+  if start < 0 || start >= n {
+    return Err("graph node index out of bounds")
+  }
   let adj = g.adjacency
   let mut dist_val: Array[F64] = []
   let mut has_dist: Array[Bool] = []
@@ -534,7 +572,9 @@ pub fn bellman_ford(g: Graph, start: Int) -> Result[ShortestPaths, String] {
       for edge in adj[u] {
         let v = edge.0
         let cand = du + edge.1
-        if !cand.is_finite() { return Err("non-finite path distance") }
+        if !cand.is_finite() {
+          return Err("non-finite path distance")
+        }
         if !has_dist[v] || cand < dist_val[v] {
           has_dist[v] = true
           dist_val[v] = cand
@@ -552,7 +592,9 @@ pub fn bellman_ford(g: Graph, start: Int) -> Result[ShortestPaths, String] {
     for edge in adj[u] {
       let v = edge.0
       let cand = du + edge.1
-      if !cand.is_finite() { return Err("non-finite path distance") }
+      if !cand.is_finite() {
+        return Err("non-finite path distance")
+      }
       if !has_dist[v] || cand < dist_val[v] {
         return Err("graph contains a negative-weight cycle")
       }
@@ -572,7 +614,9 @@ pub fn bellman_ford(g: Graph, start: Int) -> Result[ShortestPaths, String] {
 // returns Err if any negative-weight cycle exists).
 pub fn floyd_warshall(g: Graph) -> Result[Array[Array[Option[F64]]], String] {
   let n = g.nodes
-  if n > 512 { return Err("floyd_warshall supports at most 512 nodes") }
+  if n > 512 {
+    return Err("floyd_warshall supports at most 512 nodes")
+  }
   let total = n * n
   let mut dist: Array[F64] = []
   let mut has: Array[Bool] = []
@@ -604,7 +648,9 @@ pub fn floyd_warshall(g: Graph) -> Result[Array[Array[Option[F64]]], String] {
         let kj = k_row + j
         if !has[kj] { continue }
         let cand = dik + dist[kj]
-        if !cand.is_finite() { return Err("non-finite path distance") }
+        if !cand.is_finite() {
+          return Err("non-finite path distance")
+        }
         let ij = i_row + j
         if !has[ij] || cand < dist[ij] {
           has[ij] = true
@@ -635,7 +681,9 @@ pub fn floyd_warshall(g: Graph) -> Result[Array[Array[Option[F64]]], String] {
 }
 
 pub fn mst_kruskal(g: Graph) -> Result[Array[Edge], String] {
-  if g.directed { return Err("minimum spanning tree requires an undirected graph") }
+  if g.directed {
+    return Err("minimum spanning tree requires an undirected graph")
+  }
   let n = g.nodes
   let adj = g.adjacency
   let mut edges: Array[Edge] = []
@@ -703,7 +751,9 @@ impl Graph {
 
 impl ShortestPaths {
   pub fn distance(self: Self, goal: Int) -> Result[Option[F64], String] {
-    if goal < 0 || goal >= self.distances.len() { return Err("graph node index out of bounds") }
+    if goal < 0 || goal >= self.distances.len() {
+      return Err("graph node index out of bounds")
+    }
     Ok(self.distances[goal])
   }
 

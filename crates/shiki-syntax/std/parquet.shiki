@@ -150,11 +150,11 @@ pub fn encode_frame(df: data.DataFrame, options: WriteOptions) -> Result[Array[I
 }
 
 pub async fn read(path: String) -> Result[Table, String] effects { Async, FileSystem } {
-  decode((await Fs.read_bytes(path))?)
+  decode(await Fs.read_bytes(path)?)
 }
 
 pub async fn read_frame(path: String) -> Result[data.DataFrame, String] effects { Async, FileSystem } {
-  decode_frame((await Fs.read_bytes(path))?)
+  decode_frame(await Fs.read_bytes(path)?)
 }
 
 pub async fn write(path: String, t: Table, options: WriteOptions) -> Result[Unit, String] effects { Async, FileSystem } {
@@ -168,7 +168,9 @@ pub async fn write_frame(path: String, df: data.DataFrame, options: WriteOptions
 impl Table {
   pub fn column(self: Self, name: String) -> Result[data.Column, String] {
     for c in self.columns {
-      if c.name() == name { return Ok(c) }
+      if c.name() == name {
+        return Ok(c)
+      }
     }
     Err("unknown Parquet column: " + name)
   }

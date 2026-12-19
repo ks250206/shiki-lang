@@ -52,8 +52,8 @@ pub fn random_bytes(id: ULID) -> Array[Int] {
 
 // A new ULID from the current time and 10 bytes of OS entropy.
 pub async fn new() -> Result[ULID, String] effects { Async, Clock, Random } {
-  let millis = (await Clock.now_millis())?
-  let random = (await Random.bytes(10))?
+  let millis = await Clock.now_millis()?
+  let random = await Random.bytes(10)?
   from_parts(millis, random)
 }
 
@@ -86,8 +86,8 @@ impl Monotonic {
 
 // Reads the clock and OS entropy, then advances `generator`.
 pub async fn next_monotonic(generator: Monotonic) -> Result[(ULID, Monotonic), String] effects { Async, Clock, Random } {
-  let millis = (await Clock.now_millis())?
-  let random = (await Random.bytes(10))?
+  let millis = await Clock.now_millis()?
+  let random = await Random.bytes(10)?
   generator.next(millis, random)
 }
 

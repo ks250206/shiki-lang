@@ -95,8 +95,8 @@ pub fn sampled(start: time.Timestamp, period: time.Duration, values: Array[Optio
   let span = (values.len() - 1).checked_mul(period.millis).ok_or("sample span overflow")?
   time.add(start, time.Duration { millis: span })?
   let timestamps = (0..<values.len()).map(fn(i: Int) {
-      time.Timestamp { millis: start.millis + i * period.millis }
-    }).collect()
+    time.Timestamp { millis: start.millis + i * period.millis }
+  }).collect()
   regular(TimeSeries { timestamps: timestamps, values: values, unit: unit, calibration: calibration }, period)
 }
 
@@ -104,11 +104,11 @@ pub fn calibrated(x: Signal[F64]) -> Result[Array[Option[F64]], String] {
   let s = regular(x.series, x.period)?.series
   let c = s.calibration
   Ok(s.values.iter().map(fn(v: Option[F64]) {
-        match v {
-          None => None,
-          Some(raw) => Some(raw * c.gain + c.offset),
-        }
-      }).collect())
+    match v {
+      None => None,
+      Some(raw) => Some(raw * c.gain + c.offset),
+    }
+  }).collect())
 }
 
 // Subtract in physical units. Distinct grids must be aligned explicitly first.

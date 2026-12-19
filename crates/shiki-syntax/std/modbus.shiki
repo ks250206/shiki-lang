@@ -89,15 +89,33 @@ pub enum Response {
 }
 
 pub fn decode_exception_code(raw: Int) -> ExceptionCode {
-  if raw == 1 { return IllegalFunction }
-  if raw == 2 { return IllegalDataAddress }
-  if raw == 3 { return IllegalDataValue }
-  if raw == 4 { return ServerDeviceFailure }
-  if raw == 5 { return Acknowledge }
-  if raw == 6 { return ServerDeviceBusy }
-  if raw == 8 { return MemoryParityError }
-  if raw == 10 { return GatewayPathUnavailable }
-  if raw == 11 { return GatewayTargetFailed }
+  if raw == 1 {
+    return IllegalFunction
+  }
+  if raw == 2 {
+    return IllegalDataAddress
+  }
+  if raw == 3 {
+    return IllegalDataValue
+  }
+  if raw == 4 {
+    return ServerDeviceFailure
+  }
+  if raw == 5 {
+    return Acknowledge
+  }
+  if raw == 6 {
+    return ServerDeviceBusy
+  }
+  if raw == 8 {
+    return MemoryParityError
+  }
+  if raw == 10 {
+    return GatewayPathUnavailable
+  }
+  if raw == 11 {
+    return GatewayTargetFailed
+  }
   OtherException(raw)
 }
 
@@ -188,13 +206,17 @@ pub fn u16_to_registers(regs: Array[U16]) -> Array[Int] {
 
 pub fn reg_bit(reg: Int, bit: Int) -> Result[Bool, String] {
   let r = check_u16(reg, "register")?
-  if bit < 0 || bit >= 16 { return Err("register bit index must be in 0..16") }
+  if bit < 0 || bit >= 16 {
+    return Err("register bit index must be in 0..16")
+  }
   Ok(((r >> bit) & 1) != 0)
 }
 
 pub fn reg_with_bit(reg: Int, bit: Int, on: Bool) -> Result[Int, String] {
   let r = check_u16(reg, "register")?
-  if bit < 0 || bit >= 16 { return Err("register bit index must be in 0..16") }
+  if bit < 0 || bit >= 16 {
+    return Err("register bit index must be in 0..16")
+  }
   let mask = 1 << bit
   if on { Ok(r | mask) } else { Ok(r & (65535 ^ mask)) }
 }
@@ -278,25 +300,33 @@ pub fn f32_to_regs_le(value: F64) -> Result[(Int, Int), String] {
 
 pub fn encode_read_coils(start: Int, count: Int) -> Result[Array[Int], String] {
   let s = check_u16(start, "start address")?
-  if count < 1 || count > 2000 { return Err("FC01 coil count must be in 1..=2000") }
+  if count < 1 || count > 2000 {
+    return Err("FC01 coil count must be in 1..=2000")
+  }
   Ok([1].concat(bytes.u16_to_be(s)?).concat(bytes.u16_to_be(count)?))
 }
 
 pub fn encode_read_discrete_inputs(start: Int, count: Int) -> Result[Array[Int], String] {
   let s = check_u16(start, "start address")?
-  if count < 1 || count > 2000 { return Err("FC02 discrete input count must be in 1..=2000") }
+  if count < 1 || count > 2000 {
+    return Err("FC02 discrete input count must be in 1..=2000")
+  }
   Ok([2].concat(bytes.u16_to_be(s)?).concat(bytes.u16_to_be(count)?))
 }
 
 pub fn encode_read_holding_registers(start: Int, count: Int) -> Result[Array[Int], String] {
   let s = check_u16(start, "start address")?
-  if count < 1 || count > 125 { return Err("FC03 register count must be in 1..=125") }
+  if count < 1 || count > 125 {
+    return Err("FC03 register count must be in 1..=125")
+  }
   Ok([3].concat(bytes.u16_to_be(s)?).concat(bytes.u16_to_be(count)?))
 }
 
 pub fn encode_read_input_registers(start: Int, count: Int) -> Result[Array[Int], String] {
   let s = check_u16(start, "start address")?
-  if count < 1 || count > 125 { return Err("FC04 register count must be in 1..=125") }
+  if count < 1 || count > 125 {
+    return Err("FC04 register count must be in 1..=125")
+  }
   Ok([4].concat(bytes.u16_to_be(s)?).concat(bytes.u16_to_be(count)?))
 }
 
@@ -370,7 +400,9 @@ pub fn decode_pdu(request_fc: Int, expected_count: Int, pdu: Array[Int]) -> Resu
     return Ok(Registers(regs))
   }
   if fc == 5 {
-    if pdu.len() != 5 { return Err("invalid FC05 response length") }
+    if pdu.len() != 5 {
+      return Err("invalid FC05 response length")
+    }
     let addr = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
     let raw_val = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
     if raw_val != 0 && raw_val != 65280 {
@@ -379,13 +411,17 @@ pub fn decode_pdu(request_fc: Int, expected_count: Int, pdu: Array[Int]) -> Resu
     return Ok(SingleCoil(addr, raw_val == 65280))
   }
   if fc == 6 {
-    if pdu.len() != 5 { return Err("invalid FC06 response length") }
+    if pdu.len() != 5 {
+      return Err("invalid FC06 response length")
+    }
     let addr = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
     let val = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
     return Ok(SingleRegister(addr, val))
   }
   if fc == 15 || fc == 16 {
-    if pdu.len() != 5 { return Err("invalid FC15/FC16 response length") }
+    if pdu.len() != 5 {
+      return Err("invalid FC15/FC16 response length")
+    }
     let addr = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
     let qty = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
     return Ok(MultipleWrite(addr, qty))
@@ -408,7 +444,9 @@ pub fn encode_tcp_frame(transaction_id: Int, unit_id: Int, pdu: Array[Int]) -> R
   if pdu.is_empty() || pdu.len() > max_pdu_bytes() {
     return Err("Modbus PDU length must be in 1..=253")
   }
-  for b in pdu { let _ = check_byte(b)? }
+  for b in pdu {
+    let _ = check_byte(b)?
+  }
   let length = 1 + pdu.len()
   let header = bytes.u16_to_be(tid)?.concat([0, 0]).concat(bytes.u16_to_be(length)?).push(uid)
   Ok(header.concat(pdu))
@@ -441,7 +479,9 @@ pub fn encode_rtu_frame(unit_id: Int, pdu: Array[Int]) -> Result[Array[Int], Str
   if pdu.is_empty() || pdu.len() > max_pdu_bytes() {
     return Err("Modbus RTU PDU length must be in 1..=253")
   }
-  for b in pdu { let _ = check_byte(b)? }
+  for b in pdu {
+    let _ = check_byte(b)?
+  }
   let body = [uid].concat(pdu)
   let c = crc16(body)?
   Ok(body.push(c & 255).push((c >> 8) & 255))
@@ -500,24 +540,36 @@ impl MockSlave {
     }
     let fc = check_byte(pdu[0])?
     if fc == 1 || fc == 2 {
-      if pdu.len() != 5 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if pdu.len() != 5 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let start = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
       let count = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
-      if count < 1 || count > 2000 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if count < 1 || count > 2000 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let src = if fc == 1 { self.coils } else { self.discrete_inputs }
-      if start + count > src.len() { return Ok((ex_pdu(fc, IllegalDataAddress), self)) }
+      if start + count > src.len() {
+        return Ok((ex_pdu(fc, IllegalDataAddress), self))
+      }
       let mut bits: Array[Bool] = []
       for i in start..<(start + count) { bits = bits.push(src[i]) }
       let packed = pack_coils(bits)
       return Ok(([fc, packed.len()].concat(packed), self))
     }
     if fc == 3 || fc == 4 {
-      if pdu.len() != 5 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if pdu.len() != 5 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let start = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
       let count = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
-      if count < 1 || count > 125 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if count < 1 || count > 125 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let src = if fc == 3 { self.holding_registers } else { self.input_registers }
-      if start + count > src.len() { return Ok((ex_pdu(fc, IllegalDataAddress), self)) }
+      if start + count > src.len() {
+        return Ok((ex_pdu(fc, IllegalDataAddress), self))
+      }
       let mut out = [fc, count * 2]
       for i in start..<(start + count) {
         out = out.concat(bytes.u16_to_be(src[i] & 65535)?)
@@ -525,28 +577,40 @@ impl MockSlave {
       return Ok((out, self))
     }
     if fc == 5 {
-      if pdu.len() != 5 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if pdu.len() != 5 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let addr = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
       let raw = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
-      if raw != 0 && raw != 65280 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
-      if addr >= self.coils.len() { return Ok((ex_pdu(fc, IllegalDataAddress), self)) }
+      if raw != 0 && raw != 65280 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
+      if addr >= self.coils.len() {
+        return Ok((ex_pdu(fc, IllegalDataAddress), self))
+      }
       let mut next_coils = self.coils
       next_coils[addr] = raw == 65280
       let next = MockSlave { coils: next_coils, ..self }
       return Ok((pdu, next))
     }
     if fc == 6 {
-      if pdu.len() != 5 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if pdu.len() != 5 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let addr = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
       let val = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
-      if addr >= self.holding_registers.len() { return Ok((ex_pdu(fc, IllegalDataAddress), self)) }
+      if addr >= self.holding_registers.len() {
+        return Ok((ex_pdu(fc, IllegalDataAddress), self))
+      }
       let mut next_regs = self.holding_registers
       next_regs[addr] = val
       let next = MockSlave { holding_registers: next_regs, ..self }
       return Ok((pdu, next))
     }
     if fc == 15 {
-      if pdu.len() < 6 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if pdu.len() < 6 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let start = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
       let count = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
       let bc = check_byte(pdu[5])?
@@ -554,7 +618,9 @@ impl MockSlave {
       if count < 1 || count > 1968 || bc != expected_bc || pdu.len() != 6 + bc {
         return Ok((ex_pdu(fc, IllegalDataValue), self))
       }
-      if start + count > self.coils.len() { return Ok((ex_pdu(fc, IllegalDataAddress), self)) }
+      if start + count > self.coils.len() {
+        return Ok((ex_pdu(fc, IllegalDataAddress), self))
+      }
       let vals = unpack_coils(bytes.slice(pdu, 6, pdu.len())?, count)?
       let mut next_coils = self.coils
       for i in 0..<count { next_coils[start + i] = vals[i] }
@@ -563,14 +629,18 @@ impl MockSlave {
       return Ok((resp, next))
     }
     if fc == 16 {
-      if pdu.len() < 6 { return Ok((ex_pdu(fc, IllegalDataValue), self)) }
+      if pdu.len() < 6 {
+        return Ok((ex_pdu(fc, IllegalDataValue), self))
+      }
       let start = bytes.u16_from_be(bytes.slice(pdu, 1, 3)?)?
       let count = bytes.u16_from_be(bytes.slice(pdu, 3, 5)?)?
       let bc = check_byte(pdu[5])?
       if count < 1 || count > 123 || bc != count * 2 || pdu.len() != 6 + bc {
         return Ok((ex_pdu(fc, IllegalDataValue), self))
       }
-      if start + count > self.holding_registers.len() { return Ok((ex_pdu(fc, IllegalDataAddress), self)) }
+      if start + count > self.holding_registers.len() {
+        return Ok((ex_pdu(fc, IllegalDataAddress), self))
+      }
       let mut next_regs = self.holding_registers
       for i in 0..<count {
         next_regs[start + i] = bytes.u16_from_be(bytes.slice(pdu, 6 + i * 2, 8 + i * 2)?)?
@@ -704,12 +774,16 @@ pub async fn tcp_connect(address: String) -> Result[TcpStream, String] effects {
 }
 
 async fn read_exact[R: Reader](r: R, n: Int) -> Result[Array[Int], String] effects { Async } {
-  if n == 0 { return Ok([]) }
+  if n == 0 {
+    return Ok([])
+  }
   let mut out: Array[Int] = []
   while out.len() < n {
-    match (await Io.read(r, n - out.len()))? {
+    match await Io.read(r, n - out.len())? {
       Some(chunk) => {
-        if chunk.is_empty() { return Err("unexpected EOF on Modbus stream") }
+        if chunk.is_empty() {
+          return Err("unexpected EOF on Modbus stream")
+        }
         out = out.concat(chunk)
       }
       None => return Err("unexpected EOF on Modbus stream"),
@@ -722,14 +796,20 @@ pub async fn tcp_exchange[R: Reader, W: Writer](r: R, w: W, transaction_id: Int,
   let frame = encode_tcp_frame(transaction_id, unit_id, pdu)?
   (await Io.write(w, frame))?
   (await Io.flush(w))?
-  let header = (await read_exact(r, 7))?
+  let header = await read_exact(r, 7)?
   let rx_tid = bytes.u16_from_be(bytes.slice(header, 0, 2)?)?
   let rx_pid = bytes.u16_from_be(bytes.slice(header, 2, 4)?)?
   let rx_len = bytes.u16_from_be(bytes.slice(header, 4, 6)?)?
   let rx_uid = check_byte(header[6])?
-  if rx_pid != 0 { return Err("non-zero Modbus TCP protocol identifier") }
-  if rx_tid != transaction_id { return Err("Modbus TCP transaction_id mismatch") }
-  if rx_uid != unit_id { return Err("Modbus TCP unit_id mismatch") }
+  if rx_pid != 0 {
+    return Err("non-zero Modbus TCP protocol identifier")
+  }
+  if rx_tid != transaction_id {
+    return Err("Modbus TCP transaction_id mismatch")
+  }
+  if rx_uid != unit_id {
+    return Err("Modbus TCP unit_id mismatch")
+  }
   if rx_len < 2 || rx_len > 1 + max_pdu_bytes() {
     return Err("invalid Modbus TCP MBAP length")
   }
@@ -738,53 +818,53 @@ pub async fn tcp_exchange[R: Reader, W: Writer](r: R, w: W, transaction_id: Int,
 
 pub async fn tcp_read_coils[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, start: Int, count: Int) -> Result[Array[Bool], String] effects { Async } {
   let req = encode_read_coils(start, count)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_coils(decode_pdu(1, count, resp)?)
 }
 
 pub async fn tcp_read_discrete_inputs[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, start: Int, count: Int) -> Result[Array[Bool], String] effects { Async } {
   let req = encode_read_discrete_inputs(start, count)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_coils(decode_pdu(2, count, resp)?)
 }
 
 pub async fn tcp_read_holding_registers[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, start: Int, count: Int) -> Result[Array[Int], String] effects { Async } {
   let req = encode_read_holding_registers(start, count)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_registers(decode_pdu(3, count, resp)?)
 }
 
 pub async fn tcp_read_holding_registers_u16[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, start: Int, count: Int) -> Result[Array[U16], String] effects { Async } {
-  registers_to_u16((await tcp_read_holding_registers(r, w, tid, unit_id, start, count))?)
+  registers_to_u16(await tcp_read_holding_registers(r, w, tid, unit_id, start, count)?)
 }
 
 pub async fn tcp_read_input_registers[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, start: Int, count: Int) -> Result[Array[Int], String] effects { Async } {
   let req = encode_read_input_registers(start, count)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_registers(decode_pdu(4, count, resp)?)
 }
 
 pub async fn tcp_write_single_coil[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, address: Int, on: Bool) -> Result[Unit, String] effects { Async } {
   let req = encode_write_single_coil(address, on)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_single_coil(decode_pdu(5, 1, resp)?, address, on)
 }
 
 pub async fn tcp_write_single_register[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, address: Int, value: Int) -> Result[Unit, String] effects { Async } {
   let req = encode_write_single_register(address, value)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_single_register(decode_pdu(6, 1, resp)?, address, value)
 }
 
 pub async fn tcp_write_multiple_coils[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, start: Int, values: Array[Bool]) -> Result[Unit, String] effects { Async } {
   let req = encode_write_multiple_coils(start, values)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_multiple_write(decode_pdu(15, values.len(), resp)?, start, values.len())
 }
 
 pub async fn tcp_write_multiple_registers[R: Reader, W: Writer](r: R, w: W, tid: Int, unit_id: Int, start: Int, values: Array[Int]) -> Result[Unit, String] effects { Async } {
   let req = encode_write_multiple_registers(start, values)?
-  let resp = (await tcp_exchange(r, w, tid, unit_id, req))?
+  let resp = await tcp_exchange(r, w, tid, unit_id, req)?
   expect_multiple_write(decode_pdu(16, values.len(), resp)?, start, values.len())
 }
 
@@ -801,8 +881,10 @@ pub async fn rtu_serial_close(port: SerialPort) -> Result[Unit, String] effects 
 async fn serial_read_exact(port: SerialPort, n: Int) -> Result[Array[Int], String] effects { Async, Serial } {
   let mut out: Array[Int] = []
   while out.len() < n {
-    let chunk = (await Serial.read(port, n - out.len()))?
-    if chunk.is_empty() { return Err("serial port disconnected during Modbus RTU read") }
+    let chunk = await Serial.read(port, n - out.len())?
+    if chunk.is_empty() {
+      return Err("serial port disconnected during Modbus RTU read")
+    }
     out = out.concat(chunk)
   }
   Ok(out)
@@ -833,19 +915,21 @@ pub async fn rtu_stream_exchange[R: Reader, W: Writer](r: R, w: W, unit_id: Int,
   let (req_fc, frame) = check_rtu_exchange_args(unit_id, pdu)?
   (await Io.write(w, frame))?
   (await Io.flush(w))?
-  let head = (await read_exact(r, 2))?
+  let head = await read_exact(r, 2)?
   let rx_uid = head[0]
   let rx_fc = head[1]
   check_rtu_response_head(unit_id, req_fc, rx_uid, rx_fc)?
   let rest = if (rx_fc & 128) != 0 {
-    (await read_exact(r, 3))?
+    await read_exact(r, 3)?
   } else if rx_fc == 1 || rx_fc == 2 || rx_fc == 3 || rx_fc == 4 {
-    let bc_arr = (await read_exact(r, 1))?
+    let bc_arr = await read_exact(r, 1)?
     let bc = bc_arr[0]
-    if bc < 1 || bc > 250 { return Err("Modbus RTU byte count must be in 1..=250") }
-    bc_arr.concat((await read_exact(r, bc + 2))?)
+    if bc < 1 || bc > 250 {
+      return Err("Modbus RTU byte count must be in 1..=250")
+    }
+    bc_arr.concat(await read_exact(r, bc + 2)?)
   } else if rx_fc == 5 || rx_fc == 6 || rx_fc == 15 || rx_fc == 16 {
-    (await read_exact(r, 6))?
+    await read_exact(r, 6)?
   } else {
     return Err("unsupported Modbus RTU response function code")
   }
@@ -858,20 +942,22 @@ pub async fn rtu_stream_exchange[R: Reader, W: Writer](r: R, w: W, unit_id: Int,
 pub async fn rtu_serial_exchange(port: SerialPort, unit_id: Int, pdu: Array[Int]) -> Result[Array[Int], String] effects { Async, Serial } {
   let (req_fc, frame) = check_rtu_exchange_args(unit_id, pdu)?
   (await Serial.write(port, frame))?
-  let head = (await serial_read_exact(port, 2))?
+  let head = await serial_read_exact(port, 2)?
   let rx_uid = head[0]
   let rx_fc = head[1]
   check_rtu_response_head(unit_id, req_fc, rx_uid, rx_fc)?
   let rest = if (rx_fc & 128) != 0 {
     // Exception frame: [uid, fc|0x80, ex_code, crc_lo, crc_hi]
-    (await serial_read_exact(port, 3))?
+    await serial_read_exact(port, 3)?
   } else if rx_fc == 1 || rx_fc == 2 || rx_fc == 3 || rx_fc == 4 {
-    let bc_arr = (await serial_read_exact(port, 1))?
+    let bc_arr = await serial_read_exact(port, 1)?
     let bc = bc_arr[0]
-    if bc < 1 || bc > 250 { return Err("Modbus RTU byte count must be in 1..=250") }
-    bc_arr.concat((await serial_read_exact(port, bc + 2))?)
+    if bc < 1 || bc > 250 {
+      return Err("Modbus RTU byte count must be in 1..=250")
+    }
+    bc_arr.concat(await serial_read_exact(port, bc + 2)?)
   } else if rx_fc == 5 || rx_fc == 6 || rx_fc == 15 || rx_fc == 16 {
-    (await serial_read_exact(port, 6))?
+    await serial_read_exact(port, 6)?
   } else {
     return Err("unsupported Modbus RTU response function code")
   }

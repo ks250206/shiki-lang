@@ -20,26 +20,26 @@ fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
 // blocks): it takes no column and belongs to the preceding character.
 fn is_combining(c: Char) -> Bool {
   (c >= '\u{0300}' && c <= '\u{036F}') ||
-  (c >= '\u{0483}' && c <= '\u{0489}') ||
-  (c >= '\u{0591}' && c <= '\u{05BD}') ||
-  c == '\u{05BF}' || c == '\u{05C1}' || c == '\u{05C2}' || c == '\u{05C4}' || c == '\u{05C5}' || c == '\u{05C7}' ||
-  (c >= '\u{0610}' && c <= '\u{061A}') ||
-  (c >= '\u{064B}' && c <= '\u{065F}') ||
-  c == '\u{0670}' || (c >= '\u{06D6}' && c <= '\u{06DC}') || (c >= '\u{06DF}' && c <= '\u{06E4}') ||
-  c == '\u{06E7}' || c == '\u{06E8}' || (c >= '\u{06EA}' && c <= '\u{06ED}') ||
-  (c >= '\u{0900}' && c <= '\u{0902}') || c == '\u{093A}' || c == '\u{093C}' ||
-  (c >= '\u{0941}' && c <= '\u{0948}') || c == '\u{094D}' || (c >= '\u{0951}' && c <= '\u{0957}') ||
-  c == '\u{0962}' || c == '\u{0963}' ||
-  (c >= '\u{0980}' && c <= '\u{0D7F}' && (indic_offset(c) == 0x3C || indic_offset(c) == 0x4D)) ||
-  c == '\u{0DCA}' ||
-  (c >= '\u{0E31}' && c <= '\u{0E3A}' && c != '\u{0E32}' && c != '\u{0E33}') ||
-  (c >= '\u{0E47}' && c <= '\u{0E4E}') ||
-  (c >= '\u{1AB0}' && c <= '\u{1AFF}') ||
-  (c >= '\u{1DC0}' && c <= '\u{1DFF}') ||
-  (c >= '\u{20D0}' && c <= '\u{20FF}') ||
-  (c >= '\u{302A}' && c <= '\u{302F}') ||
-  (c >= '\u{3099}' && c <= '\u{309A}') ||
-  (c >= '\u{FE20}' && c <= '\u{FE2F}')
+    (c >= '\u{0483}' && c <= '\u{0489}') ||
+    (c >= '\u{0591}' && c <= '\u{05BD}') ||
+    c == '\u{05BF}' || c == '\u{05C1}' || c == '\u{05C2}' || c == '\u{05C4}' || c == '\u{05C5}' || c == '\u{05C7}' ||
+    (c >= '\u{0610}' && c <= '\u{061A}') ||
+    (c >= '\u{064B}' && c <= '\u{065F}') ||
+    c == '\u{0670}' || (c >= '\u{06D6}' && c <= '\u{06DC}') || (c >= '\u{06DF}' && c <= '\u{06E4}') ||
+    c == '\u{06E7}' || c == '\u{06E8}' || (c >= '\u{06EA}' && c <= '\u{06ED}') ||
+    (c >= '\u{0900}' && c <= '\u{0902}') || c == '\u{093A}' || c == '\u{093C}' ||
+    (c >= '\u{0941}' && c <= '\u{0948}') || c == '\u{094D}' || (c >= '\u{0951}' && c <= '\u{0957}') ||
+    c == '\u{0962}' || c == '\u{0963}' ||
+    (c >= '\u{0980}' && c <= '\u{0D7F}' && (indic_offset(c) == 0x3C || indic_offset(c) == 0x4D)) ||
+    c == '\u{0DCA}' ||
+    (c >= '\u{0E31}' && c <= '\u{0E3A}' && c != '\u{0E32}' && c != '\u{0E33}') ||
+    (c >= '\u{0E47}' && c <= '\u{0E4E}') ||
+    (c >= '\u{1AB0}' && c <= '\u{1AFF}') ||
+    (c >= '\u{1DC0}' && c <= '\u{1DFF}') ||
+    (c >= '\u{20D0}' && c <= '\u{20FF}') ||
+    (c >= '\u{302A}' && c <= '\u{302F}') ||
+    (c >= '\u{3099}' && c <= '\u{309A}') ||
+    (c >= '\u{FE20}' && c <= '\u{FE2F}')
 }
 
 // Offset of a character in its 128-character Indic block (Devanagari to
@@ -50,7 +50,9 @@ fn indic_offset(c: Char) -> Int { c.to_int() % 128 }
 // viramas and nuktas of Indic and Southeast Asian scripts, or a zero
 // width (non-)joiner: part of the word around it, never the start of one.
 fn is_mark(c: Char) -> Bool {
-  if is_combining(c) || c == '\u{200C}' || c == '\u{200D}' { return true }
+  if is_combining(c) || c == '\u{200C}' || c == '\u{200D}' {
+    return true
+  }
   if c >= '\u{0900}' && c <= '\u{0D7F}' {
     let o = indic_offset(c)
     return o <= 0x03 || (o >= 0x3A && o <= 0x3C) || (o >= 0x3E && o <= 0x4F) ||
@@ -58,25 +60,25 @@ fn is_mark(c: Char) -> Bool {
       (c >= '\u{0A70}' && c <= '\u{0A71}') || c == '\u{0A75}'
   }
   (c >= '\u{0D81}' && c <= '\u{0D83}') || (c >= '\u{0DCF}' && c <= '\u{0DDF}') ||
-  c == '\u{0DF2}' || c == '\u{0DF3}' ||
-  c == '\u{0EB1}' || (c >= '\u{0EB4}' && c <= '\u{0EBC}') || (c >= '\u{0EC8}' && c <= '\u{0ECE}') ||
-  (c >= '\u{0F71}' && c <= '\u{0F84}') || c == '\u{0F86}' || c == '\u{0F87}' ||
-  (c >= '\u{0F8D}' && c <= '\u{0FBC}') ||
-  (c >= '\u{102B}' && c <= '\u{103E}') || (c >= '\u{1056}' && c <= '\u{1059}') ||
-  (c >= '\u{105E}' && c <= '\u{1060}') || (c >= '\u{1062}' && c <= '\u{1064}') ||
-  (c >= '\u{1067}' && c <= '\u{106D}') || (c >= '\u{1071}' && c <= '\u{1074}') ||
-  (c >= '\u{1082}' && c <= '\u{108D}') || c == '\u{108F}' || (c >= '\u{109A}' && c <= '\u{109D}') ||
-  (c >= '\u{17B4}' && c <= '\u{17D3}')
+    c == '\u{0DF2}' || c == '\u{0DF3}' ||
+    c == '\u{0EB1}' || (c >= '\u{0EB4}' && c <= '\u{0EBC}') || (c >= '\u{0EC8}' && c <= '\u{0ECE}') ||
+    (c >= '\u{0F71}' && c <= '\u{0F84}') || c == '\u{0F86}' || c == '\u{0F87}' ||
+    (c >= '\u{0F8D}' && c <= '\u{0FBC}') ||
+    (c >= '\u{102B}' && c <= '\u{103E}') || (c >= '\u{1056}' && c <= '\u{1059}') ||
+    (c >= '\u{105E}' && c <= '\u{1060}') || (c >= '\u{1062}' && c <= '\u{1064}') ||
+    (c >= '\u{1067}' && c <= '\u{106D}') || (c >= '\u{1071}' && c <= '\u{1074}') ||
+    (c >= '\u{1082}' && c <= '\u{108D}') || c == '\u{108F}' || (c >= '\u{109A}' && c <= '\u{109D}') ||
+    (c >= '\u{17B4}' && c <= '\u{17D3}')
 }
 
 // Accents on Latin, Greek and Cyrillic letters (the generic combining
 // diacritic blocks). Kana voicing marks are not accents.
 fn is_accent(c: Char) -> Bool {
   (c >= '\u{0300}' && c <= '\u{036F}') ||
-  (c >= '\u{1AB0}' && c <= '\u{1AFF}') ||
-  (c >= '\u{1DC0}' && c <= '\u{1DFF}') ||
-  (c >= '\u{20D0}' && c <= '\u{20FF}') ||
-  (c >= '\u{FE20}' && c <= '\u{FE2F}')
+    (c >= '\u{1AB0}' && c <= '\u{1AFF}') ||
+    (c >= '\u{1DC0}' && c <= '\u{1DFF}') ||
+    (c >= '\u{20D0}' && c <= '\u{20FF}') ||
+    (c >= '\u{FE20}' && c <= '\u{FE2F}')
 }
 
 fn is_word_char(c: Char) -> Bool { c.is_alphanumeric() || is_mark(c) }
@@ -102,7 +104,7 @@ fn words_of(s: String, strict: Bool) -> Array[String] {
       // run (`wORLD`, `iPHONE`) keeps it in the word.
       let split_camel = start >= 0 && c.is_uppercase() && i > 0 && (
         (cs[i - 1].is_lowercase() && (!strict || i - start > 1 || next_lower || i + 1 == cs.len() || !is_word_char(cs[i + 1]))) ||
-        (cs[i - 1].is_uppercase() && next_lower)
+          (cs[i - 1].is_uppercase() && next_lower)
       )
       if split_camel {
         words = words.push(slice_chars(cs, start, i))
@@ -121,7 +123,9 @@ fn words_of(s: String, strict: Bool) -> Array[String] {
 fn split_words(s: String) -> Array[String] { words_of(s, false) }
 
 fn capitalize(word: String) -> String {
-  if word.is_empty() { return "" }
+  if word.is_empty() {
+    return ""
+  }
   let lower = word.to_lower()
   let first = lower.substring(0, 1).unwrap_or("").to_upper()
   let rest = lower.substring(1, lower.len()).unwrap_or("")
@@ -157,7 +161,9 @@ const ACCENTED: String = "ÀÁÂÃÄÅĀĂĄǍǞǠǺȀȂȦẠẢẤẦẨẪẬ�
 const UNACCENTED: String = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaCCCCCcccccDDddEEEEEEEEEEEEEEEEEEEEeeeeeeeeeeeeeeeeeeeeGGGGGGggggggHHHhhhIIIIIIIIIIIIIIiiiiiiiiiiiiiiJjjKKkkLLLLLlllllNNNNNnnnnnOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOoooooooooooooooooooooooooooooooRRRRRrrrrrSSSSSsssssTTTTttttUUUUUUUUUUUUUUUUUUUUUUUUUuuuuuuuuuuuuuuuuuuuuuuuuuWwYYYYYYYYyyyyyyyyZZZzzz"
 
 fn fold_accent(c: Char, accented: Array[Char], plain: Array[Char]) -> String {
-  if c < '\u{C0}' { return c.to_string() }
+  if c < '\u{C0}' {
+    return c.to_string()
+  }
   match c {
     'ß' => return "ss",
     'Æ' => return "Ae",
@@ -207,7 +213,9 @@ pub fn dedent(s: String) -> String {
       if min_indent < 0 || spaces < min_indent { min_indent = spaces }
     }
   }
-  if min_indent <= 0 { return s }
+  if min_indent <= 0 {
+    return s
+  }
   let cut = min_indent
   lines.iter().map(fn(line: String) {
     if line.trim().is_empty() { "" } else { line.substring(cut, line.len()).unwrap_or("") }
@@ -220,35 +228,91 @@ pub fn dedent(s: String) -> String {
 // zero-width characters, variation selectors and control characters take
 // none.
 fn char_display_width(c: Char) -> Int {
-  if c < ' ' || (c >= '\u{7F}' && c < '\u{A0}') || c == '\u{AD}' { return 0 }
-  if c < '\u{300}' { return 1 }
-  if is_combining(c) { return 0 }
-  if (c >= '\u{200B}' && c <= '\u{200F}') || (c >= '\u{2060}' && c <= '\u{2064}') { return 0 }
+  if c < ' ' || (c >= '\u{7F}' && c < '\u{A0}') || c == '\u{AD}' {
+    return 0
+  }
+  if c < '\u{300}' {
+    return 1
+  }
+  if is_combining(c) {
+    return 0
+  }
+  if (c >= '\u{200B}' && c <= '\u{200F}') || (c >= '\u{2060}' && c <= '\u{2064}') {
+    return 0
+  }
   // Hangul medial vowels and final consonants join the preceding syllable.
-  if (c >= '\u{1160}' && c <= '\u{11FF}') || (c >= '\u{D7B0}' && c <= '\u{D7FF}') { return 0 }
-  if (c >= '\u{FE00}' && c <= '\u{FE0F}') || (c >= '\u{E0100}' && c <= '\u{E01EF}') || c == '\u{FEFF}' { return 0 }
-  if c >= '\u{1F3FB}' && c <= '\u{1F3FF}' { return 0 }
-  if c >= '\u{1100}' && c <= '\u{115F}' { return 2 }
-  if c >= '\u{2E80}' && c <= '\u{303E}' { return 2 }
-  if c >= '\u{3041}' && c <= '\u{A4CF}' { return 2 }
-  if c >= '\u{A960}' && c <= '\u{A97F}' { return 2 }
-  if c >= '\u{AC00}' && c <= '\u{D7A3}' { return 2 }
-  if c >= '\u{F900}' && c <= '\u{FAFF}' { return 2 }
-  if c >= '\u{FE10}' && c <= '\u{FE19}' { return 2 }
-  if c >= '\u{FE30}' && c <= '\u{FE6F}' { return 2 }
-  if c >= '\u{FF00}' && c <= '\u{FF60}' { return 2 }
-  if c >= '\u{FFE0}' && c <= '\u{FFE6}' { return 2 }
-  if c >= '\u{2300}' && c <= '\u{2BFF}' { return emoji_symbol_width(c) }
-  if c >= '\u{16FE0}' && c <= '\u{18CFF}' { return 2 }
-  if c >= '\u{1B000}' && c <= '\u{1B2FF}' { return 2 }
-  if c == '\u{1F004}' || c == '\u{1F0CF}' || c == '\u{1F18E}' { return 2 }
-  if c >= '\u{1F191}' && c <= '\u{1F19A}' { return 2 }
-  if c >= '\u{1F200}' && c <= '\u{1F64F}' { return 2 }
-  if c >= '\u{1F680}' && c <= '\u{1F6FF}' { return 2 }
-  if c >= '\u{1F7E0}' && c <= '\u{1F7EB}' { return 2 }
-  if c >= '\u{1F90C}' && c <= '\u{1F9FF}' { return 2 }
-  if c >= '\u{1FA70}' && c <= '\u{1FAFF}' { return 2 }
-  if c >= '\u{20000}' && c <= '\u{3FFFD}' { return 2 }
+  if (c >= '\u{1160}' && c <= '\u{11FF}') || (c >= '\u{D7B0}' && c <= '\u{D7FF}') {
+    return 0
+  }
+  if (c >= '\u{FE00}' && c <= '\u{FE0F}') || (c >= '\u{E0100}' && c <= '\u{E01EF}') || c == '\u{FEFF}' {
+    return 0
+  }
+  if c >= '\u{1F3FB}' && c <= '\u{1F3FF}' {
+    return 0
+  }
+  if c >= '\u{1100}' && c <= '\u{115F}' {
+    return 2
+  }
+  if c >= '\u{2E80}' && c <= '\u{303E}' {
+    return 2
+  }
+  if c >= '\u{3041}' && c <= '\u{A4CF}' {
+    return 2
+  }
+  if c >= '\u{A960}' && c <= '\u{A97F}' {
+    return 2
+  }
+  if c >= '\u{AC00}' && c <= '\u{D7A3}' {
+    return 2
+  }
+  if c >= '\u{F900}' && c <= '\u{FAFF}' {
+    return 2
+  }
+  if c >= '\u{FE10}' && c <= '\u{FE19}' {
+    return 2
+  }
+  if c >= '\u{FE30}' && c <= '\u{FE6F}' {
+    return 2
+  }
+  if c >= '\u{FF00}' && c <= '\u{FF60}' {
+    return 2
+  }
+  if c >= '\u{FFE0}' && c <= '\u{FFE6}' {
+    return 2
+  }
+  if c >= '\u{2300}' && c <= '\u{2BFF}' {
+    return emoji_symbol_width(c)
+  }
+  if c >= '\u{16FE0}' && c <= '\u{18CFF}' {
+    return 2
+  }
+  if c >= '\u{1B000}' && c <= '\u{1B2FF}' {
+    return 2
+  }
+  if c == '\u{1F004}' || c == '\u{1F0CF}' || c == '\u{1F18E}' {
+    return 2
+  }
+  if c >= '\u{1F191}' && c <= '\u{1F19A}' {
+    return 2
+  }
+  if c >= '\u{1F200}' && c <= '\u{1F64F}' {
+    return 2
+  }
+  if c >= '\u{1F680}' && c <= '\u{1F6FF}' {
+    return 2
+  }
+  if c >= '\u{1F7E0}' && c <= '\u{1F7EB}' {
+    return 2
+  }
+  if c >= '\u{1F90C}' && c <= '\u{1F9FF}' {
+    return 2
+  }
+  if c >= '\u{1FA70}' && c <= '\u{1FAFF}' {
+    return 2
+  }
+  if c >= '\u{20000}' && c <= '\u{3FFFD}' {
+    return 2
+  }
   1
 }
 
@@ -300,9 +364,13 @@ pub fn display_width(s: String) -> Int {
 
 pub fn pad_display_end(s: String, target_width: Int, fill: String) -> String {
   let w = display_width(s)
-  if w >= target_width || fill.is_empty() { return s }
+  if w >= target_width || fill.is_empty() {
+    return s
+  }
   let fw = display_width(fill)
-  if fw <= 0 { return s }
+  if fw <= 0 {
+    return s
+  }
   let need = target_width - w
   let full = need / fw
   let mut out = s + fill.repeat(full)
@@ -323,8 +391,12 @@ pub fn pad_display_end(s: String, target_width: Int, fill: String) -> String {
 }
 
 pub fn truncate(s: String, max_chars: Int, suffix: String) -> Result[String, String] {
-  if max_chars < 0 { return Err("max_chars must be non-negative") }
-  if s.len() <= max_chars { return Ok(s) }
+  if max_chars < 0 {
+    return Err("max_chars must be non-negative")
+  }
+  if s.len() <= max_chars {
+    return Ok(s)
+  }
   if suffix.len() >= max_chars {
     return Ok(suffix.substring(0, max_chars).unwrap_or(""))
   }
@@ -332,9 +404,13 @@ pub fn truncate(s: String, max_chars: Int, suffix: String) -> Result[String, Str
 }
 
 pub fn wrap_lines(s: String, max_width: Int) -> Result[Array[String], String] {
-  if max_width < 1 { return Err("max_width must be positive") }
+  if max_width < 1 {
+    return Err("max_width must be positive")
+  }
   let words = s.split_whitespace()
-  if words.is_empty() { return Ok([]) }
+  if words.is_empty() {
+    return Ok([])
+  }
   let mut lines: Deque[String] = Deque.new()
   let mut cur_words = Deque.new().push_back(words[0])
   let mut cur_w = display_width(words[0])
@@ -358,7 +434,9 @@ pub fn wrap_lines(s: String, max_width: Int) -> Result[Array[String], String] {
 pub fn levenshtein(a: String, b: String) -> Result[Int, String] {
   let ac0 = a.chars().collect()
   let bc0 = b.chars().collect()
-  if ac0.len() * bc0.len() > 262144 { return Err("levenshtein input too large") }
+  if ac0.len() * bc0.len() > 262144 {
+    return Err("levenshtein input too large")
+  }
   let (ac, bc) = if ac0.len() >= bc0.len() { (ac0, bc0) } else { (bc0, ac0) }
   let m = ac.len()
   let n = bc.len()
@@ -384,7 +462,9 @@ pub fn levenshtein(a: String, b: String) -> Result[Int, String] {
 
 pub fn similarity(a: String, b: String) -> Result[F64, String] {
   let max_len = a.len().max(b.len())
-  if max_len == 0 { return Ok(1.0) }
+  if max_len == 0 {
+    return Ok(1.0)
+  }
   let dist = levenshtein(a, b)?
   Ok(1.0 - dist.to_f64() / max_len.to_f64())
 }
@@ -393,7 +473,9 @@ pub fn similarity(a: String, b: String) -> Result[F64, String] {
 pub fn diff_lines(old_lines: Array[String], new_lines: Array[String]) -> Result[Array[DiffOp], String] {
   let m = old_lines.len()
   let n = new_lines.len()
-  if m > 512 || n > 512 { return Err("diff_lines input exceeds 512 lines per side") }
+  if m > 512 || n > 512 {
+    return Err("diff_lines input exceeds 512 lines per side")
+  }
   let mut dp: Array[Array[Int]] = (0..=m).map(fn(idx: Int) {
     (0..=n).map(fn(idx: Int) { 0 }).collect()
   }).collect()
@@ -443,7 +525,9 @@ pub fn diff_lines(old_lines: Array[String], new_lines: Array[String]) -> Result[
 
 // Natural sort comparator: compares embedded non-negative integers numerically (e.g. "file2" < "file10").
 pub fn natural_compare(a: String, b: String) -> Int {
-  if a == b { return 0 }
+  if a == b {
+    return 0
+  }
   let ac = a.chars().collect()
   let bc = b.chars().collect()
   let mut i = 0
@@ -460,17 +544,29 @@ pub fn natural_compare(a: String, b: String) -> Int {
       while j0 < nj && bc[j0] == '0' { j0 += 1 }
       let la = ni - i0
       let lb = nj - j0
-      if la < lb { return -1 }
-      if la > lb { return 1 }
+      if la < lb {
+        return -1
+      }
+      if la > lb {
+        return 1
+      }
       for k in 0..<la {
-        if ac[i0 + k] < bc[j0 + k] { return -1 }
-        if ac[i0 + k] > bc[j0 + k] { return 1 }
+        if ac[i0 + k] < bc[j0 + k] {
+          return -1
+        }
+        if ac[i0 + k] > bc[j0 + k] {
+          return 1
+        }
       }
       i = ni
       j = nj
     } else {
-      if ac[i] < bc[j] { return -1 }
-      if ac[i] > bc[j] { return 1 }
+      if ac[i] < bc[j] {
+        return -1
+      }
+      if ac[i] > bc[j] {
+        return 1
+      }
       i += 1
       j += 1
     }

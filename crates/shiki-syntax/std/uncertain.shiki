@@ -22,7 +22,9 @@ pub fn exact(value: F64) -> Result[Uncertain, String] {
 }
 
 pub fn from_samples(xs: Array[F64]) -> Result[Uncertain, String] {
-  if xs.len() < 2 { return Err("from_samples requires at least 2 observations") }
+  if xs.len() < 2 {
+    return Err("from_samples requires at least 2 observations")
+  }
   let n = xs.len().to_f64()
   let mut sum = 0.0
   for x in xs { sum += x }
@@ -38,7 +40,9 @@ pub fn from_samples(xs: Array[F64]) -> Result[Uncertain, String] {
 
 impl Uncertain {
   pub fn relative(self: Self) -> Result[F64, String] {
-    if self.value == 0.0 { return Err("relative uncertainty undefined for zero value") }
+    if self.value == 0.0 {
+      return Err("relative uncertainty undefined for zero value")
+    }
     Ok(self.sigma / self.value.abs())
   }
 
@@ -56,10 +60,16 @@ impl Uncertain {
   }
 
   pub fn z_score(self: Self, reference: F64) -> Result[F64, String] {
-    if !reference.is_finite() { return Err("reference must be finite") }
-    if self.sigma == 0.0 { return Err("z_score undefined for zero uncertainty") }
+    if !reference.is_finite() {
+      return Err("reference must be finite")
+    }
+    if self.sigma == 0.0 {
+      return Err("z_score undefined for zero uncertainty")
+    }
     let z = (self.value - reference) / self.sigma
-    if !z.is_finite() { return Err("z_score overflow") }
+    if !z.is_finite() {
+      return Err("z_score overflow")
+    }
     Ok(z)
   }
 
@@ -95,7 +105,9 @@ impl Uncertain {
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
-    if other.value == 0.0 { return Err("division by zero") }
+    if other.value == 0.0 {
+      return Err("division by zero")
+    }
     let val = self.value / other.value
     let da = 1.0 / other.value
     let db = -self.value / (other.value * other.value)
@@ -104,7 +116,9 @@ impl Uncertain {
   }
 
   pub fn pow(self: Self, exponent: F64) -> Result[Self, String] {
-    if !exponent.is_finite() { return Err("exponent must be finite") }
+    if !exponent.is_finite() {
+      return Err("exponent must be finite")
+    }
     if self.value < 0.0 && exponent.floor() != exponent {
       return Err("fractional power of negative value")
     }
@@ -124,7 +138,9 @@ impl Uncertain {
   }
 
   pub fn sqrt(self: Self) -> Result[Self, String] {
-    if self.value < 0.0 { return Err("sqrt of negative value") }
+    if self.value < 0.0 {
+      return Err("sqrt of negative value")
+    }
     if self.value == 0.0 && self.sigma > 0.0 {
       return Err("derivative of sqrt is singular at zero")
     }
@@ -134,13 +150,17 @@ impl Uncertain {
   }
 
   pub fn exp(self: Self) -> Result[Self, String] {
-    if self.value > 709.0 { return Err("exp overflow") }
+    if self.value > 709.0 {
+      return Err("exp overflow")
+    }
     let val = self.value.exp()
     Uncertain.try_from(val, (val * self.sigma).abs())
   }
 
   pub fn ln(self: Self) -> Result[Self, String] {
-    if self.value <= 0.0 { return Err("ln requires positive value") }
+    if self.value <= 0.0 {
+      return Err("ln requires positive value")
+    }
     Uncertain.try_from(self.value.ln(), self.sigma / self.value)
   }
 
@@ -185,7 +205,9 @@ pub fn mul_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain,
 }
 
 pub fn div_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain, String] {
-  if b.value == 0.0 { return Err("division by zero") }
+  if b.value == 0.0 {
+    return Err("division by zero")
+  }
   let r = check_rho(rho)?
   let da = 1.0 / b.value
   let db = -a.value / (b.value * b.value)
@@ -195,7 +217,9 @@ pub fn div_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain,
 
 // Inverse-variance weighted mean for independent measurements.
 pub fn weighted_mean(items: Array[Uncertain]) -> Result[Uncertain, String] {
-  if items.is_empty() { return Err("expected nonempty measurements") }
+  if items.is_empty() {
+    return Err("expected nonempty measurements")
+  }
   let mut min_sigma = items[0].sigma
   for item in items {
     if !item.sigma.is_finite() || item.sigma <= 0.0 {
@@ -216,7 +240,9 @@ pub fn weighted_mean(items: Array[Uncertain]) -> Result[Uncertain, String] {
 
 // First-order independent error propagation using automatic differentiation.
 pub fn propagate(f: fn(Array[F64]) -> F64, inputs: Array[Uncertain]) -> Result[Uncertain, String] {
-  if inputs.is_empty() { return Err("expected nonempty inputs") }
+  if inputs.is_empty() {
+    return Err("expected nonempty inputs")
+  }
   let mut xs: Array[F64] = []
   for item in inputs {
     xs = xs.push(item.value)
@@ -232,8 +258,12 @@ pub fn propagate(f: fn(Array[F64]) -> F64, inputs: Array[Uncertain]) -> Result[U
 
 // Reproducible Monte Carlo propagation using SplitMix64 (std.random.normal).
 pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Array[Uncertain]) -> Result[Uncertain, String] {
-  if inputs.is_empty() { return Err("expected nonempty inputs") }
-  if samples < 2 || samples > 65536 { return Err("samples must be in 2..=65536") }
+  if inputs.is_empty() {
+    return Err("expected nonempty inputs")
+  }
+  if samples < 2 || samples > 65536 {
+    return Err("samples must be in 2..=65536")
+  }
   let mut draws: Array[Array[F64]] = []
   for i in 0..<inputs.len() {
     let item = inputs[i]

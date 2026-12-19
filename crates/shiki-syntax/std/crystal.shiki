@@ -54,7 +54,9 @@ fn row(r: Array[Int], i: Int, p: Vec3) -> F64 {
 fn rotate(r: Array[Int], p: Vec3) -> Vec3 { Vec3 { x: row(r, 0, p), y: row(r, 1, p), z: row(r, 2, p) } }
 
 fn fraction(t: F64) -> String {
-  if t == 0.0 { return "0" }
+  if t == 0.0 {
+    return "0"
+  }
   for d in 1..=48 {
     let n = (t * d.to_f64()).round()
     if (t * d.to_f64() - n).abs() < 1.0e-6 {
@@ -103,7 +105,9 @@ impl Operation {
 }
 
 fn same_operation(a: Operation, b: Operation) -> Bool {
-  if a.rotation != b.rotation { return false }
+  if a.rotation != b.rotation {
+    return false
+  }
   let d = sub(a.translation, b.translation)
   let near = fn(v: F64) { (v - v.round()).abs() < 1.0e-6 }
   near(d.x) && near(d.y) && near(d.z)
@@ -127,7 +131,9 @@ fn parse_number(text: String) -> Option[F64] {
 // One coordinate expression such as "x-y", "-z+1/2" or "1/4+x".
 fn parse_component(text: String) -> Result[(Array[Int], F64), String] {
   let cs = text.to_lower().replace(" ", "").chars().collect()
-  if cs.is_empty() { return Err("empty coordinate in symmetry operation") }
+  if cs.is_empty() {
+    return Err("empty coordinate in symmetry operation")
+  }
   let mut coeffs = [0, 0, 0]
   let mut shift = 0.0
   let mut i = 0
@@ -137,20 +143,28 @@ fn parse_component(text: String) -> Result[(Array[Int], F64), String] {
       if cs[i] == '-' { sign = -1 }
       i += 1
     }
-    if i >= cs.len() { return Err("dangling sign in symmetry operation " + text) }
+    if i >= cs.len() {
+      return Err("dangling sign in symmetry operation " + text)
+    }
     let start = i
     while i < cs.len() && ((cs[i] >= '0' && cs[i] <= '9') || cs[i] == '.' || cs[i] == '/') { i += 1 }
     let mut digits = ""
     for k in start..<i { digits = digits + cs[k].to_string() }
     if i < cs.len() && (cs[i] == 'x' || cs[i] == 'y' || cs[i] == 'z') {
       let j = if cs[i] == 'x' { 0 } else if cs[i] == 'y' { 1 } else { 2 }
-      if coeffs[j] != 0 { return Err("repeated coordinate in symmetry operation " + text) }
+      if coeffs[j] != 0 {
+        return Err("repeated coordinate in symmetry operation " + text)
+      }
       let factor = if digits.is_empty() { 1 } else { digits.to_int().unwrap_or(0) }
-      if factor < 1 || factor > 4 { return Err("invalid rotation coefficient in " + text) }
+      if factor < 1 || factor > 4 {
+        return Err("invalid rotation coefficient in " + text)
+      }
       coeffs[j] = sign * factor
       i += 1
     } else {
-      if i == start { return Err("unexpected character in symmetry operation " + text) }
+      if i == start {
+        return Err("unexpected character in symmetry operation " + text)
+      }
       shift += sign.to_f64() * parse_number(digits).ok_or("invalid number in symmetry operation " + text)?
     }
     if i < cs.len() && cs[i] != '+' && cs[i] != '-' {
@@ -165,7 +179,9 @@ fn parse_component(text: String) -> Result[(Array[Int], F64), String] {
 pub fn parse_operation(text: String) -> Result[Operation, String] {
   let cleaned = text.trim().replace("'", "").replace("\"", "")
   let parts = cleaned.split(",")
-  if parts.len() != 3 { return Err("symmetry operation needs three comma-separated parts: " + text) }
+  if parts.len() != 3 {
+    return Err("symmetry operation needs three comma-separated parts: " + text)
+  }
   let mut r: Array[Int] = []
   let mut t: Array[F64] = []
   for p in parts {
@@ -190,7 +206,9 @@ fn close_group(generators: Array[Operation]) -> Result[Array[Operation], String]
         if !known.iter().any(fn(o: Operation) { same_operation(o, h) }) {
           group = group.push(h)
           next = next.push(h)
-          if group.len() > 192 { return Err("symmetry operations generate more than 192 operations") }
+          if group.len() > 192 {
+            return Err("symmetry operations generate more than 192 operations")
+          }
         }
       }
     }
@@ -213,7 +231,9 @@ fn normalize_symbol(symbol: String) -> String {
 // symbol ("P 1 21/c 1"). None for an unknown symbol.
 pub fn space_group(symbol: String) -> Option[Array[Operation]] {
   let wanted = normalize_symbol(symbol)
-  if wanted.is_empty() { return None }
+  if wanted.is_empty() {
+    return None
+  }
   for entry in group_table() {
     let (number, short, full, generators) = entry
     if wanted == number.to_string() || wanted == normalize_symbol(short) || wanted == normalize_symbol(full) {
@@ -222,7 +242,9 @@ pub fn space_group(symbol: String) -> Option[Array[Operation]] {
       for o in ops {
         match o {
           Ok(op) => { parsed = parsed.push(op) },
-          Err(_) => { return None },
+          Err(_) => {
+            return None
+          },
         }
       }
       return close_group(parsed).ok()
@@ -400,7 +422,9 @@ fn expand_with(s: Structure, tolerance: F64) -> Array[Atom] {
 // Every atom of the unit cell: each site under every operation, without
 // duplicates within options.tolerance.
 pub fn expand(s: Structure, options: ExpandOptions) -> Result[Array[Atom], String] {
-  if !(options.tolerance > 0.0) || options.tolerance > 1.0 { return Err("tolerance must be in (0, 1] Angstrom") }
+  if !(options.tolerance > 0.0) || options.tolerance > 1.0 {
+    return Err("tolerance must be in (0, 1] Angstrom")
+  }
   Ok(expand_with(s, options.tolerance))
 }
 
@@ -415,7 +439,9 @@ pub struct Neighbor {
 // Atoms within cutoff (Angstrom, up to 12) of the site with this label, over
 // periodic images, nearest first.
 pub fn neighbors(s: Structure, label: String, cutoff: F64) -> Result[Array[Neighbor], String] {
-  if !(cutoff > 0.0) || cutoff > 12.0 { return Err("cutoff must be in (0, 12] Angstrom") }
+  if !(cutoff > 0.0) || cutoff > 12.0 {
+    return Err("cutoff must be in (0, 12] Angstrom")
+  }
   let mut center: Option[Vec3] = None
   for site in s.sites {
     if center.is_none() && site.label == label { center = Some(site.position) }
@@ -436,7 +462,9 @@ pub fn neighbors(s: Structure, label: String, cutoff: F64) -> Result[Array[Neigh
           let p = Vec3 { x: a.position.x + i.to_f64(), y: a.position.y + j.to_f64(), z: a.position.z + k.to_f64() }
           let d = norm(cartesian(m, sub(p, origin)))
           if d > 1.0e-6 && d <= cutoff {
-            if found.len() >= 10000 { return Err("more than 10000 neighbors within the cutoff") }
+            if found.len() >= 10000 {
+              return Err("more than 10000 neighbors within the cutoff")
+            }
             found = found.push(Neighbor { label: a.label, element: a.element, distance: d, position: add(p, offset) })
           }
         }
@@ -481,7 +509,9 @@ fn absent(h: Array[Int], ops: Array[Operation]) -> Bool {
   for op in ops {
     if turn(h, op.rotation) == h {
       let phase = h[0].to_f64() * op.translation.x + h[1].to_f64() * op.translation.y + h[2].to_f64() * op.translation.z
-      if (phase - phase.round()).abs() > 1.0e-6 { return true }
+      if (phase - phase.round()).abs() > 1.0e-6 {
+        return true
+      }
     }
   }
   false
@@ -517,7 +547,9 @@ pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Re
   let sb = math.deg_to_rad(lat.beta_deg).sin()
   let sg = math.deg_to_rad(lat.gamma_deg).sin()
   let vol_factor = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
-  if vol_factor <= 0.0 { return Err("degenerate crystal lattice angles") }
+  if vol_factor <= 0.0 {
+    return Err("degenerate crystal lattice angles")
+  }
   let s11 = sa * sa
   let s22 = sb * sb
   let s33 = sg * sg
@@ -567,7 +599,9 @@ pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Re
         if !canonical { continue }
         let fl = l.to_f64() / lat.c
         let inv_d2 = (s11 * fh * fh + s22 * fk * fk + s33 * fl * fl + 2.0 * s12 * fh * fk + 2.0 * s23 * fk * fl + 2.0 * s13 * fl * fh) / vol_factor
-        if inv_d2 <= 0.0 { return Err("non-positive reciprocal spacing") }
+        if inv_d2 <= 0.0 {
+          return Err("non-positive reciprocal spacing")
+        }
         let d = 1.0 / inv_d2.sqrt()
         if d < d_thresh { continue }
 
@@ -618,7 +652,9 @@ pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Re
           let ul = h * uniq_r[b + 2] + k * uniq_r[b + 5] + l * uniq_r[b + 8]
           let mut seen_u = false
           for idx in 0..<oh.len() {
-            if oh[idx] == uh && ok[idx] == uk && ol[idx] == ul { seen_u = true; break }
+            if oh[idx] == uh && ok[idx] == uk && ol[idx] == ul { seen_u = true;
+              break
+            }
           }
           if !seen_u {
             oh = oh.push(uh)
@@ -630,7 +666,9 @@ pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Re
           let wl = -ul
           let mut seen_w = false
           for idx in 0..<oh.len() {
-            if oh[idx] == wh && ok[idx] == wk && ol[idx] == wl { seen_w = true; break }
+            if oh[idx] == wh && ok[idx] == wk && ol[idx] == wl { seen_w = true;
+              break
+            }
           }
           if !seen_w {
             oh = oh.push(wh)
@@ -651,7 +689,9 @@ pub fn reflections(s: Structure, options: DiffractionOptions) -> Result[Array[Re
 // Neutral-atom X-ray scattering factor f0 (electrons) at s = sin(theta) /
 // lambda (1/Angstrom, 0 to 6).
 pub fn scattering_factor(element: String, s: F64) -> Result[F64, String] {
-  if !(s >= 0.0) || s > 6.0 { return Err("s = sin(theta)/lambda must be in [0, 6]") }
+  if !(s >= 0.0) || s > 6.0 {
+    return Err("s = sin(theta)/lambda must be in [0, 6]")
+  }
   for entry in scattering_table() {
     let (symbol, c) = entry
     if symbol == element {
@@ -705,7 +745,9 @@ fn factors_at(atoms: Array[Atom], s: F64) -> Result[Array[(String, F64)], String
 pub fn structure_factor(s: Structure, h: Int, k: Int, l: Int) -> Result[Amplitude, String] {
   let atoms = expand_with(s, 0.01)
   let q = if h == 0 && k == 0 && l == 0 { 0.0 } else { 0.5 / spec.d_spacing(s.lattice, h, k, l)? }
-  if q > 6.0 { return Err("reflection beyond s = 6 1/Angstrom") }
+  if q > 6.0 {
+    return Err("reflection beyond s = 6 1/Angstrom")
+  }
   Ok(amplitude(atoms, factors_at(atoms, q)?, h, k, l, q))
 }
 
@@ -723,7 +765,9 @@ pub struct PatternPeak {
 pub fn pattern(s: Structure, options: DiffractionOptions) -> Result[Array[PatternPeak], String] {
   let atoms = expand_with(s, 0.01)
   let refs = reflections(s, options)?
-  if refs.is_empty() { return Ok([]) }
+  if refs.is_empty() {
+    return Ok([])
+  }
   // Resolve Waasmaier-Kirfel coefficients once per unique element instead of per reflection.
   let table = scattering_table()
   let mut elem_names: Array[String] = []
@@ -732,12 +776,16 @@ pub fn pattern(s: Structure, options: DiffractionOptions) -> Result[Array[Patter
   for a in atoms {
     let mut found = -1
     for idx in 0..<elem_names.len() {
-      if elem_names[idx] == a.element { found = idx; break }
+      if elem_names[idx] == a.element { found = idx;
+        break
+      }
     }
     if found < 0 {
       let mut coeff: Option[Array[F64]] = None
       for entry in table {
-        if entry.0 == a.element { coeff = Some(entry.1); break }
+        if entry.0 == a.element { coeff = Some(entry.1);
+          break
+        }
       }
       let c = coeff.ok_or("no scattering factor for element " + a.element)?
       found = elem_names.len()
@@ -752,7 +800,9 @@ pub fn pattern(s: Structure, options: DiffractionOptions) -> Result[Array[Patter
   let mut raw: Array[PatternPeak] = []
   for r in refs {
     let q = 0.5 / r.d
-    if q > 6.0 { return Err("reflection beyond s = 6 1/Angstrom; lower max_two_theta") }
+    if q > 6.0 {
+      return Err("reflection beyond s = 6 1/Angstrom; lower max_two_theta")
+    }
     let s2 = q * q
     let mut f_vals: Array[F64] = []
     for e_idx in 0..<num_elems {
@@ -782,7 +832,9 @@ pub fn pattern(s: Structure, options: DiffractionOptions) -> Result[Array[Patter
   }
   let mut top = 0.0
   for p in raw { top = top.max(p.intensity) }
-  if !(top > 0.0) { return Ok([]) }
+  if !(top > 0.0) {
+    return Ok([])
+  }
   let strongest = top
   let cutoff = 1.0e-6 * strongest
   let mut out: Array[PatternPeak] = []
@@ -807,12 +859,16 @@ pub fn parse_measurement(text: String) -> Option[Measurement] {
   match t.find("(") {
     None => t.to_f64().map(fn(v: F64) { Measurement { value: v, uncertainty: 0.0 } }),
     Some(i) => {
-      if !t.ends_with(")") { return None }
+      if !t.ends_with(")") {
+        return None
+      }
       let number = t.substring(0, i)?
       let digits = t.substring(i + 1, t.len() - 1)?
       let value = number.to_f64()?
       let u = digits.to_int()?
-      if u < 0 || number.contains("e") || number.contains("E") { return None }
+      if u < 0 || number.contains("e") || number.contains("E") {
+        return None
+      }
       let decimals = match number.find(".") {
         Some(p) => number.len() - p - 1,
         None => 0,
@@ -836,7 +892,9 @@ fn tokenize(text: String) -> Result[Array[(String, Bool)], String] {
         parts = parts.push(lines[i])
         i += 1
       }
-      if i >= lines.len() { return Err("unterminated CIF text field") }
+      if i >= lines.len() {
+        return Err("unterminated CIF text field")
+      }
       tokens = tokens.push((parts.join("\n").trim(), true))
       i += 1
     } else {
@@ -854,7 +912,9 @@ fn tokenize(text: String) -> Result[Array[(String, Bool)], String] {
           let q = ch
           let mut e = p + 1
           while e < n && !(cs[e] == q && (e + 1 == n || cs[e + 1] == ' ' || cs[e + 1] == '\t' || cs[e + 1] == '\r')) { e += 1 }
-          if e >= n { return Err("unterminated quoted CIF value on line " + (i + 1).to_string()) }
+          if e >= n {
+            return Err("unterminated quoted CIF value on line " + (i + 1).to_string())
+          }
           let word = if p + 1 >= e {
             ""
           } else if is_ascii {
@@ -884,7 +944,9 @@ fn tokenize(text: String) -> Result[Array[(String, Bool)], String] {
       }
       i += 1
     }
-    if tokens.len() > 1000000 { return Err("CIF has more than 1000000 values") }
+    if tokens.len() > 1000000 {
+      return Err("CIF has more than 1000000 values")
+    }
   }
   Ok(tokens)
 }
@@ -901,7 +963,9 @@ fn is_keyword(t: (String, Bool)) -> Bool {
 
 fn item(items: Array[(String, String)], tag: String) -> Option[String] {
   for pair in items {
-    if pair.0 == tag { return Some(pair.1) }
+    if pair.0 == tag {
+      return Some(pair.1)
+    }
   }
   None
 }
@@ -913,14 +977,18 @@ fn column(lp: Loop, tag: String) -> Option[Array[String]] {
 
 fn find_loop(loops: Array[Loop], tag: String) -> Option[Loop] {
   for lp in loops {
-    if lp.tags.contains(tag) { return Some(lp) }
+    if lp.tags.contains(tag) {
+      return Some(lp)
+    }
   }
   None
 }
 
 fn element_of(text: String) -> String {
   let cs = text.trim().chars().collect()
-  if cs.is_empty() || !((cs[0] >= 'A' && cs[0] <= 'Z') || (cs[0] >= 'a' && cs[0] <= 'z')) { return "" }
+  if cs.is_empty() || !((cs[0] >= 'A' && cs[0] <= 'Z') || (cs[0] >= 'a' && cs[0] <= 'z')) {
+    return ""
+  }
   let first = cs[0].to_string().to_upper()
   if cs.len() > 1 && cs[1] >= 'a' && cs[1] <= 'z' { first + cs[1].to_string() } else { first }
 }
@@ -937,11 +1005,15 @@ fn number_of(text: String, what: String) -> Result[F64, String] {
 // _symmetry_equiv_pos_as_xyz). Without operations the space group is looked
 // up from its H-M symbol or IT number in the standard setting.
 pub fn from_cif(text: String) -> Result[Structure, String] {
-  if text.len() > 16777216 { return Err("CIF text exceeds 16 MiB") }
+  if text.len() > 16777216 {
+    return Err("CIF text exceeds 16 MiB")
+  }
   let tokens = tokenize(text)?
   let mut start = 0
   while start < tokens.len() && !(!tokens[start].1 && tokens[start].0.to_lower().starts_with("data_")) { start += 1 }
-  if start >= tokens.len() { return Err("CIF has no data block") }
+  if start >= tokens.len() {
+    return Err("CIF has no data block")
+  }
   let mut items: Array[(String, String)] = []
   let mut loops: Array[Loop] = []
   let mut i = start + 1
@@ -955,19 +1027,25 @@ pub fn from_cif(text: String) -> Result[Structure, String] {
         tags = tags.push(tokens[i].0.to_lower())
         i += 1
       }
-      if tags.is_empty() { return Err("CIF loop_ without tags") }
+      if tags.is_empty() {
+        return Err("CIF loop_ without tags")
+      }
       let mut values: Array[String] = []
       while i < tokens.len() && !is_keyword(tokens[i]) {
         values = values.push(tokens[i].0)
         i += 1
       }
-      if values.len() % tags.len() != 0 { return Err("CIF loop of " + tags[0] + " has an incomplete row") }
+      if values.len() % tags.len() != 0 {
+        return Err("CIF loop of " + tags[0] + " has an incomplete row")
+      }
       let width = tags.len()
       let all = values
       let rows = (0..<(all.len() / width)).map(fn(r: Int) { all.slice(r * width, r * width + width).unwrap_or([]) }).collect()
       loops = loops.push(Loop { tags: tags, rows: rows })
     } else if !t.1 && word.starts_with("_") {
-      if i + 1 >= tokens.len() || is_keyword(tokens[i + 1]) { return Err("CIF tag " + t.0 + " has no value") }
+      if i + 1 >= tokens.len() || is_keyword(tokens[i + 1]) {
+        return Err("CIF tag " + t.0 + " has no value")
+      }
       items = items.push((word, tokens[i + 1].0))
       i += 2
     } else {
@@ -1030,7 +1108,9 @@ pub fn from_cif(text: String) -> Result[Structure, String] {
     Some(texts) => {
       let mut ops: Array[Operation] = []
       for t in texts { ops = ops.push(parse_operation(t)?) }
-      if ops.is_empty() || ops.len() > 192 { return Err("CIF lists 0 or more than 192 symmetry operations") }
+      if ops.is_empty() || ops.len() > 192 {
+        return Err("CIF lists 0 or more than 192 symmetry operations")
+      }
       ops
     },
     None => space_group(symbol).ok_or("CIF has no symmetry operations and an unknown space group " + symbol)?,

@@ -59,21 +59,31 @@ pub struct SimplexSolution {
 // --- 1D Root finding ---
 
 pub fn bisect(f: fn(F64) -> F64, a: F64, b: F64, opts: RootOptions) -> Result[RootResult, String] {
-  if !a.is_finite() || !b.is_finite() || !(a < b) { return Err("expected bracket a < b") }
+  if !a.is_finite() || !b.is_finite() || !(a < b) {
+    return Err("expected bracket a < b")
+  }
   let mut lo = a
   let mut hi = b
   let mut flo = f(lo)
   let fhi = f(hi)
-  if !flo.is_finite() || !fhi.is_finite() { return Err("objective returned non-finite value") }
-  if flo == 0.0 { return RootResult.try_from(lo, flo, 0) }
-  if fhi == 0.0 { return RootResult.try_from(hi, fhi, 0) }
+  if !flo.is_finite() || !fhi.is_finite() {
+    return Err("objective returned non-finite value")
+  }
+  if flo == 0.0 {
+    return RootResult.try_from(lo, flo, 0)
+  }
+  if fhi == 0.0 {
+    return RootResult.try_from(hi, fhi, 0)
+  }
   if (flo > 0.0 && fhi > 0.0) || (flo < 0.0 && fhi < 0.0) {
     return Err("root is not bracketed")
   }
   for iter in 1..=opts.max_iter {
     let mid = 0.5 * (lo + hi)
     let fmid = f(mid)
-    if !fmid.is_finite() { return Err("objective returned non-finite value") }
+    if !fmid.is_finite() {
+      return Err("objective returned non-finite value")
+    }
     if fmid == 0.0 || 0.5 * (hi - lo) <= opts.tol {
       return RootResult.try_from(mid, fmid, iter)
     }
@@ -90,14 +100,22 @@ pub fn bisect(f: fn(F64) -> F64, a: F64, b: F64, opts: RootOptions) -> Result[Ro
 
 // Brent's method combining bisection, secant, and inverse quadratic interpolation.
 pub fn brent(f: fn(F64) -> F64, a0: F64, b0: F64, opts: RootOptions) -> Result[RootResult, String] {
-  if !a0.is_finite() || !b0.is_finite() || !(a0 < b0) { return Err("expected bracket a < b") }
+  if !a0.is_finite() || !b0.is_finite() || !(a0 < b0) {
+    return Err("expected bracket a < b")
+  }
   let mut a = a0
   let mut b = b0
   let mut fa = f(a)
   let mut fb = f(b)
-  if !fa.is_finite() || !fb.is_finite() { return Err("objective returned non-finite value") }
-  if fa == 0.0 { return RootResult.try_from(a, fa, 0) }
-  if fb == 0.0 { return RootResult.try_from(b, fb, 0) }
+  if !fa.is_finite() || !fb.is_finite() {
+    return Err("objective returned non-finite value")
+  }
+  if fa == 0.0 {
+    return RootResult.try_from(a, fa, 0)
+  }
+  if fb == 0.0 {
+    return RootResult.try_from(b, fb, 0)
+  }
   if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) {
     return Err("root is not bracketed")
   }
@@ -164,7 +182,9 @@ pub fn brent(f: fn(F64) -> F64, a0: F64, b0: F64, opts: RootOptions) -> Result[R
       b -= tol1
     }
     fb = f(b)
-    if !fb.is_finite() { return Err("objective returned non-finite value") }
+    if !fb.is_finite() {
+      return Err("objective returned non-finite value")
+    }
   }
   Err("brent did not converge")
 }
@@ -177,7 +197,9 @@ pub fn newton(f: fn(F64) -> F64, df: fn(F64) -> F64, x0: F64, opts: RootOptions)
       return RootResult.try_from(x, fx, iter - 1)
     }
     let dfx = df(x)
-    if dfx == 0.0 { return Err("zero derivative in newton") }
+    if dfx == 0.0 {
+      return Err("zero derivative in newton")
+    }
     let next = x - fx / dfx
     if (next - x).abs() <= opts.tol {
       return RootResult.try_from(next, f(next), iter)
@@ -208,7 +230,9 @@ fn vec_add_scaled(a: Array[F64], b: Array[F64], alpha: F64) -> Array[F64] {
 // BFGS quasi-Newton minimization using Shiki's reverse-mode automatic differentiation.
 pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> Result[OptResult, String] {
   let n = x0.len()
-  if n == 0 || n > 128 { return Err("BFGS dimension must be in 1..=128") }
+  if n == 0 || n > 128 {
+    return Err("BFGS dimension must be in 1..=128")
+  }
   let mut x = x0
   let (fx0, g0) = x.value_and_grad(f)?
   let mut fx = fx0
@@ -297,7 +321,9 @@ pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> 
 // Derivative-free Nelder-Mead simplex minimization.
 pub fn nelder_mead(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> Result[OptResult, String] {
   let n = x0.len()
-  if n == 0 || n > 32 { return Err("Nelder-Mead dimension must be in 1..=32") }
+  if n == 0 || n > 32 {
+    return Err("Nelder-Mead dimension must be in 1..=32")
+  }
   let mut simplex: Array[Array[F64]] = [x0]
   let mut values: Array[F64] = [f(x0)]
   for i in 0..<n {
@@ -502,7 +528,9 @@ fn simplex_run_phase(
         }
       }
     }
-    if leave < 0 { return Err("linear program is unbounded") }
+    if leave < 0 {
+      return Err("linear program is unbounded")
+    }
     tab = simplex_pivot(tab, m, cols, leave, enter)
     basis[leave] = enter
   }
@@ -528,21 +556,35 @@ pub fn simplex_eq(
     return Err("invalid linear program dimensions")
   }
   for j in 0..<n {
-    if !c[j].is_finite() { return Err("simplex requires finite objective coefficients") }
+    if !c[j].is_finite() {
+      return Err("simplex requires finite objective coefficients")
+    }
   }
   for i in 0..<m_ub {
-    if a_ub[i].len() != n { return Err("constraint row length mismatch") }
-    for j in 0..<n {
-      if !a_ub[i][j].is_finite() { return Err("simplex requires finite constraint coefficients") }
+    if a_ub[i].len() != n {
+      return Err("constraint row length mismatch")
     }
-    if !b_ub[i].is_finite() { return Err("simplex requires finite RHS values") }
+    for j in 0..<n {
+      if !a_ub[i][j].is_finite() {
+        return Err("simplex requires finite constraint coefficients")
+      }
+    }
+    if !b_ub[i].is_finite() {
+      return Err("simplex requires finite RHS values")
+    }
   }
   for i in 0..<m_eq {
-    if a_eq[i].len() != n { return Err("constraint row length mismatch") }
-    for j in 0..<n {
-      if !a_eq[i][j].is_finite() { return Err("simplex requires finite constraint coefficients") }
+    if a_eq[i].len() != n {
+      return Err("constraint row length mismatch")
     }
-    if !b_eq[i].is_finite() { return Err("simplex requires finite RHS values") }
+    for j in 0..<n {
+      if !a_eq[i][j].is_finite() {
+        return Err("simplex requires finite constraint coefficients")
+      }
+    }
+    if !b_eq[i].is_finite() {
+      return Err("simplex requires finite RHS values")
+    }
   }
 
   // Count artificial variables needed for rows with negative b_ub or equality constraints.
@@ -803,7 +845,9 @@ fn lbfgsb_core(
     return Err("non-finite objective or gradient dimension mismatch")
   }
   for gv in g0 {
-    if !gv.is_finite() { return Err("non-finite gradient") }
+    if !gv.is_finite() {
+      return Err("non-finite gradient")
+    }
   }
   let mut fx = fx0
   let mut g = g0
@@ -964,7 +1008,9 @@ fn lbfgsb_core(
     let mut fn_val = fn_val0
     let mut g_next = g_next0
     for gv in g_next {
-      if !gv.is_finite() { return Err("non-finite gradient") }
+      if !gv.is_finite() {
+        return Err("non-finite gradient")
+      }
     }
 
     // Wolfe curvature expansion: if alpha == 1.0 stayed strictly interior and the
@@ -1118,7 +1164,9 @@ pub fn lbfgsb_with_grad(
   let eval_vg = fn(x: Array[F64]) -> Result[(F64, Array[F64]), String] {
     let v = f(x)
     let g = grad_f(x)
-    if g.len() != x.len() { return Err("gradient dimension mismatch") }
+    if g.len() != x.len() {
+      return Err("gradient dimension mismatch")
+    }
     Ok((v, g))
   }
   let (x, fx, _pg, iters, converged) = lbfgsb_core(
@@ -1164,15 +1212,21 @@ fn constrained_core(
     let cur_rho = rho
     let aug_f = fn(pt: Array[F64]) -> Result[F64, String] {
       let mut val = f(pt)
-      if !val.is_finite() { return Err("non-finite objective") }
+      if !val.is_finite() {
+        return Err("non-finite objective")
+      }
       for j in 0..<m_eq {
         let hj = eq[j](pt)
-        if !hj.is_finite() { return Err("non-finite equality constraint") }
+        if !hj.is_finite() {
+          return Err("non-finite equality constraint")
+        }
         val += cur_lam[j] * hj + 0.5 * cur_rho * hj * hj
       }
       for k in 0..<m_ineq {
         let gk = ineq[k](pt)
-        if !gk.is_finite() { return Err("non-finite inequality constraint") }
+        if !gk.is_finite() {
+          return Err("non-finite inequality constraint")
+        }
         let shifted = cur_mu[k] + cur_rho * gk
         let pos = if shifted > 0.0 { shifted } else { 0.0 }
         val += (pos * pos - cur_mu[k] * cur_mu[k]) / (2.0 * cur_rho)
@@ -1197,11 +1251,15 @@ fn constrained_core(
       }
       for k in 0..<m_ineq {
         let gk = ineq[k](pt)
-        if !gk.is_finite() { return Err("non-finite inequality constraint") }
+        if !gk.is_finite() {
+          return Err("non-finite inequality constraint")
+        }
         let shifted = cur_mu[k] + cur_rho * gk
         if shifted > 0.0 {
           let (_gk2, gg) = ineq_vg[k](pt)?
-          if gg.len() != n { return Err("inequality constraint gradient dimension mismatch") }
+          if gg.len() != n {
+            return Err("inequality constraint gradient dimension mismatch")
+          }
           val += (shifted * shifted - cur_mu[k] * cur_mu[k]) / (2.0 * cur_rho)
           for i in 0..<n { grad[i] += shifted * gg[i] }
         } else {
@@ -1226,7 +1284,9 @@ fn constrained_core(
     let mut viol = 0.0
     for j in 0..<m_eq {
       let hj = eq[j](x)
-      if !hj.is_finite() { return Err("non-finite equality constraint") }
+      if !hj.is_finite() {
+        return Err("non-finite equality constraint")
+      }
       if hj.abs() > viol { viol = hj.abs() }
       lam[j] = (lam[j] + cur_rho * hj).clamp(-1e12, 1e12)
     }
@@ -1234,7 +1294,9 @@ fn constrained_core(
     let mut max_mu = 0.0
     for k in 0..<m_ineq {
       let gk = ineq[k](x)
-      if !gk.is_finite() { return Err("non-finite inequality constraint") }
+      if !gk.is_finite() {
+        return Err("non-finite inequality constraint")
+      }
       if gk > viol { viol = gk }
       let next_mu = (mu[k] + cur_rho * gk).max(0.0).min(1e12)
       mu[k] = next_mu
@@ -1245,7 +1307,9 @@ fn constrained_core(
 
     if viol <= opts.constraint_tol && compl <= opts.constraint_tol * (1.0 + max_mu) && pg_inf <= opts.tol * 10.0 {
       let obj_val = f(x)
-      if !obj_val.is_finite() { return Err("non-finite objective at solution") }
+      if !obj_val.is_finite() {
+        return Err("non-finite objective at solution")
+      }
       return ConstrainedResult.try_from(x, obj_val, lam, mu, viol, total_iters)
     }
 

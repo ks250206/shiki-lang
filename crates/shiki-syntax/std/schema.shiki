@@ -53,11 +53,21 @@ fn value_type_name(v: serde.Value) -> String {
 }
 
 fn matches_type(v: serde.Value, expected: String) -> Result[Bool, String] {
-  if expected == "null" { return Ok(match v { serde.Null => true, _ => false }) }
-  if expected == "boolean" { return Ok(match v { serde.Bool(_) => true, _ => false }) }
-  if expected == "string" { return Ok(match v { serde.Text(_) => true, _ => false }) }
-  if expected == "array" { return Ok(match v { serde.List(_) => true, _ => false }) }
-  if expected == "object" { return Ok(match v { serde.Object(_) => true, _ => false }) }
+  if expected == "null" {
+    return Ok(match v { serde.Null => true, _ => false })
+  }
+  if expected == "boolean" {
+    return Ok(match v { serde.Bool(_) => true, _ => false })
+  }
+  if expected == "string" {
+    return Ok(match v { serde.Text(_) => true, _ => false })
+  }
+  if expected == "array" {
+    return Ok(match v { serde.List(_) => true, _ => false })
+  }
+  if expected == "object" {
+    return Ok(match v { serde.Object(_) => true, _ => false })
+  }
   if expected == "integer" {
     return Ok(match v {
       serde.Int(_) => true,
@@ -85,13 +95,23 @@ fn as_number(v: serde.Value) -> Option[F64] {
 
 // Exact comparison between Int (i64) and F64 without 2^53 rounding loss (#340).
 fn compare_int_float(i: Int, f: F64) -> Int {
-  if f.is_nan() { return 0 }
-  if f < -9223372036854775808.0 { return 1 }
-  if f >= 9223372036854775808.0 { return -1 }
+  if f.is_nan() {
+    return 0
+  }
+  if f < -9223372036854775808.0 {
+    return 1
+  }
+  if f >= 9223372036854775808.0 {
+    return -1
+  }
   let fl = f.floor()
   let fi = fl.to_int().unwrap()
-  if i < fi { return -1 }
-  if i > fi { return 1 }
+  if i < fi {
+    return -1
+  }
+  if i > fi {
+    return 1
+  }
   if f == fl { 0 } else { -1 }
 }
 
@@ -114,7 +134,9 @@ fn as_nonneg_int(v: serde.Value, keyword: String) -> Result[Int, String] {
 }
 
 fn values_equal(a: serde.Value, b: serde.Value, depth: Int) -> Result[Bool, String] {
-  if depth > 32 { return Err("value comparison depth exceeded (max 32)") }
+  if depth > 32 {
+    return Err("value comparison depth exceeded (max 32)")
+  }
   match (a, b) {
     (serde.Null, serde.Null) => Ok(true),
     (serde.Bool(x), serde.Bool(y)) => Ok(x == y),
@@ -124,21 +146,29 @@ fn values_equal(a: serde.Value, b: serde.Value, depth: Int) -> Result[Bool, Stri
     (serde.Float(x), serde.Int(y)) => Ok(!x.is_nan() && compare_int_float(y, x) == 0),
     (serde.Text(x), serde.Text(y)) => Ok(x == y),
     (serde.List(xs), serde.List(ys)) => {
-      if xs.len() != ys.len() { return Ok(false) }
+      if xs.len() != ys.len() {
+        return Ok(false)
+      }
       for i in 0..<xs.len() {
-        if !values_equal(xs[i], ys[i], depth + 1)? { return Ok(false) }
+        if !values_equal(xs[i], ys[i], depth + 1)? {
+          return Ok(false)
+        }
       }
       Ok(true)
     }
     (serde.Object(xs), serde.Object(ys)) => {
-      if xs.len() != ys.len() { return Ok(false) }
+      if xs.len() != ys.len() {
+        return Ok(false)
+      }
       if ys.len() > 8 {
         let mut ymap: Map[String, serde.Value] = Map.new()
         for pair in ys { ymap = ymap.insert(pair.0, pair.1) }
         for pair in xs {
           match ymap.get(pair.0) {
             Some(other) => {
-              if !values_equal(pair.1, other, depth + 1)? { return Ok(false) }
+              if !values_equal(pair.1, other, depth + 1)? {
+                return Ok(false)
+              }
             }
             None => return Ok(false),
           }
@@ -148,7 +178,9 @@ fn values_equal(a: serde.Value, b: serde.Value, depth: Int) -> Result[Bool, Stri
       for pair in xs {
         match serde.get_field(serde.Object(ys), pair.0) {
           Some(other) => {
-            if !values_equal(pair.1, other, depth + 1)? { return Ok(false) }
+            if !values_equal(pair.1, other, depth + 1)? {
+              return Ok(false)
+            }
           }
           None => return Ok(false),
         }
@@ -168,7 +200,9 @@ fn join_path(base: String, seg: String) -> String {
 }
 
 fn push_err(errs: Array[ValidationError], path: String, message: String) -> Array[ValidationError] {
-  if errs.len() >= 128 { return errs }
+  if errs.len() >= 128 {
+    return errs
+  }
   // RFC 6901: root document pointer is "".
   errs.push(ValidationError { path: path, message: message })
 }
@@ -176,7 +210,9 @@ fn push_err(errs: Array[ValidationError], path: String, message: String) -> Arra
 fn merge_errs(dst: Array[ValidationError], src: Array[ValidationError]) -> Array[ValidationError] {
   let mut out = dst
   for e in src {
-    if out.len() >= 128 { return out }
+    if out.len() >= 128 {
+      return out
+    }
     out = out.push(e)
   }
   out
@@ -184,7 +220,9 @@ fn merge_errs(dst: Array[ValidationError], src: Array[ValidationError]) -> Array
 
 fn has_duplicate_items(items: Array[serde.Value]) -> Result[Bool, String] {
   let n = items.len()
-  if n <= 1 { return Ok(false) }
+  if n <= 1 {
+    return Ok(false)
+  }
   if n > 8 {
     let mut all_text = true
     let mut all_int = true
@@ -204,7 +242,9 @@ fn has_duplicate_items(items: Array[serde.Value]) -> Result[Bool, String] {
       for item in items {
         match item {
           serde.Text(s) => {
-            if seen.contains(s) { return Ok(true) }
+            if seen.contains(s) {
+              return Ok(true)
+            }
             seen = seen.insert(s)
           },
           _ => (),
@@ -217,7 +257,9 @@ fn has_duplicate_items(items: Array[serde.Value]) -> Result[Bool, String] {
       for item in items {
         match item {
           serde.Int(x) => {
-            if seen.contains(x) { return Ok(true) }
+            if seen.contains(x) {
+              return Ok(true)
+            }
             seen = seen.insert(x)
           },
           _ => (),
@@ -228,31 +270,45 @@ fn has_duplicate_items(items: Array[serde.Value]) -> Result[Bool, String] {
   }
   for i in 0..<n {
     for j in (i + 1)..<n {
-      if values_equal(items[i], items[j], 0)? { return Ok(true) }
+      if values_equal(items[i], items[j], 0)? {
+        return Ok(true)
+      }
     }
   }
   Ok(false)
 }
 
 fn hex_nibble(b: Int) -> Int {
-  if b >= 48 && b <= 57 { return b - 48 }
-  if b >= 65 && b <= 70 { return b - 55 }
-  if b >= 97 && b <= 102 { return b - 87 }
+  if b >= 48 && b <= 57 {
+    return b - 48
+  }
+  if b >= 65 && b <= 70 {
+    return b - 55
+  }
+  if b >= 97 && b <= 102 {
+    return b - 87
+  }
   -1
 }
 
 fn percent_decode(s: String) -> Result[String, String] {
-  if !s.contains("%") { return Ok(s) }
+  if !s.contains("%") {
+    return Ok(s)
+  }
   let raw = bytes.utf8(s)?
   let n = raw.len()
   let mut out: Array[Int] = []
   let mut i = 0
   while i < n {
     if raw[i] == 37 {
-      if i + 2 >= n { return Err("invalid percent-encoding in $ref: " + s) }
+      if i + 2 >= n {
+        return Err("invalid percent-encoding in $ref: " + s)
+      }
       let hi = hex_nibble(raw[i + 1])
       let lo = hex_nibble(raw[i + 2])
-      if hi < 0 || lo < 0 { return Err("invalid percent-encoding in $ref: " + s) }
+      if hi < 0 || lo < 0 {
+        return Err("invalid percent-encoding in $ref: " + s)
+      }
       out = out.push((hi << 4) | lo)
       i += 3
     } else {
@@ -316,10 +372,16 @@ fn validate_at(
   is_root: Bool,
   budget: Int,
 ) -> Result[(Array[ValidationError], Int), String] {
-  if budget <= 0 { return Err("schema evaluation budget exceeded") }
+  if budget <= 0 {
+    return Err("schema evaluation budget exceeded")
+  }
   let mut rem = budget - 1
-  if inst_depth > 128 { return Err("schema nesting depth exceeded (max 128)") }
-  if ref_hops > 32 { return Err("schema $ref or applicator recursion depth exceeded (max 32)") }
+  if inst_depth > 128 {
+    return Err("schema nesting depth exceeded (max 128)")
+  }
+  if ref_hops > 32 {
+    return Err("schema $ref or applicator recursion depth exceeded (max 32)")
+  }
   let schema_entries = match schema {
     serde.Bool(true) => return Ok(([], rem)),
     serde.Bool(false) => return Ok((push_err([], path, "value disallowed by false schema"), rem)),
@@ -472,50 +534,74 @@ fn validate_at(
   }
 
   // Validate schema keyword types upfront regardless of instance type (#340).
-  match kw_min_length { Some(v) => { let _ = as_nonneg_int(v, "minLength")? }, None => () }
-  match kw_max_length { Some(v) => { let _ = as_nonneg_int(v, "maxLength")? }, None => () }
+  match kw_min_length { Some(v) => {
+    let _ = as_nonneg_int(v, "minLength")?
+  }, None => ()
+  }
+  match kw_max_length { Some(v) => {
+    let _ = as_nonneg_int(v, "maxLength")?
+  }, None => ()
+  }
   match kw_pattern {
-    Some(serde.Text(pat)) => { let _ = regex.is_match(pat, "")? },
+    Some(serde.Text(pat)) => {
+      let _ = regex.is_match(pat, "")?
+    },
     Some(_) => return Err("pattern must be a string"),
     None => (),
   }
   match kw_minimum {
     Some(v) => {
       let n = as_number(v).ok_or("minimum must be a number")?
-      if n.is_nan() { return Err("minimum must be a finite number") }
+      if n.is_nan() {
+        return Err("minimum must be a finite number")
+      }
     }
     None => (),
   }
   match kw_maximum {
     Some(v) => {
       let n = as_number(v).ok_or("maximum must be a number")?
-      if n.is_nan() { return Err("maximum must be a finite number") }
+      if n.is_nan() {
+        return Err("maximum must be a finite number")
+      }
     }
     None => (),
   }
   match kw_excl_min {
     Some(v) => {
       let n = as_number(v).ok_or("exclusiveMinimum must be a number")?
-      if n.is_nan() { return Err("exclusiveMinimum must be a finite number") }
+      if n.is_nan() {
+        return Err("exclusiveMinimum must be a finite number")
+      }
     }
     None => (),
   }
   match kw_excl_max {
     Some(v) => {
       let n = as_number(v).ok_or("exclusiveMaximum must be a number")?
-      if n.is_nan() { return Err("exclusiveMaximum must be a finite number") }
+      if n.is_nan() {
+        return Err("exclusiveMaximum must be a finite number")
+      }
     }
     None => (),
   }
   match kw_multiple_of {
     Some(v) => {
       let d = as_number(v).ok_or("multipleOf must be a number")?
-      if !(d > 0.0 && d.is_finite()) { return Err("multipleOf must be a finite positive number") }
+      if !(d > 0.0 && d.is_finite()) {
+        return Err("multipleOf must be a finite positive number")
+      }
     }
     None => (),
   }
-  match kw_min_items { Some(v) => { let _ = as_nonneg_int(v, "minItems")? }, None => () }
-  match kw_max_items { Some(v) => { let _ = as_nonneg_int(v, "maxItems")? }, None => () }
+  match kw_min_items { Some(v) => {
+    let _ = as_nonneg_int(v, "minItems")?
+  }, None => ()
+  }
+  match kw_max_items { Some(v) => {
+    let _ = as_nonneg_int(v, "maxItems")?
+  }, None => ()
+  }
   match kw_unique_items {
     Some(serde.Bool(_)) => (),
     Some(_) => return Err("uniqueItems must be a boolean"),
@@ -550,8 +636,14 @@ fn validate_at(
     Some(v) if !is_schema_value(v) => return Err("else must be a JSON Schema object or boolean"),
     _ => (),
   }
-  match kw_min_props { Some(v) => { let _ = as_nonneg_int(v, "minProperties")? }, None => () }
-  match kw_max_props { Some(v) => { let _ = as_nonneg_int(v, "maxProperties")? }, None => () }
+  match kw_min_props { Some(v) => {
+    let _ = as_nonneg_int(v, "minProperties")?
+  }, None => ()
+  }
+  match kw_max_props { Some(v) => {
+    let _ = as_nonneg_int(v, "maxProperties")?
+  }, None => ()
+  }
   match kw_required {
     Some(serde.List(reqs)) => {
       for r in reqs {
@@ -647,7 +739,9 @@ fn validate_at(
       match kw_multiple_of {
         Some(v) => {
           let d = as_number(v).ok_or("multipleOf must be a number")?
-          if !(d > 0.0 && d.is_finite()) { return Err("multipleOf must be a finite positive number") }
+          if !(d > 0.0 && d.is_finite()) {
+            return Err("multipleOf must be a finite positive number")
+          }
           let is_mult = match (instance, v) {
             (serde.Int(ni), serde.Int(di)) => (ni % di) == 0,
             _ => {
@@ -690,7 +784,9 @@ fn validate_at(
       }
       match kw_unique_items {
         Some(serde.Bool(true)) => {
-          if items.len() > 2048 { return Err("uniqueItems array exceeds max 2048 items") }
+          if items.len() > 2048 {
+            return Err("uniqueItems array exceeds max 2048 items")
+          }
           if has_duplicate_items(items)? {
             errs = push_err(errs, path, "array contains duplicate items")
           }

@@ -46,7 +46,9 @@ fn field(values: Array[F64]) -> Result[Array[F64], String] {
   for i in 0..<values.len() {
     finite = finite && values[i].is_finite()
   }
-  if !finite { return Err("non-finite field value") }
+  if !finite {
+    return Err("non-finite field value")
+  }
   Ok(values)
 }
 

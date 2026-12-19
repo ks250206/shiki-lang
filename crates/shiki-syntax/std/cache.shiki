@@ -94,13 +94,19 @@ impl[V] TtlCache[V] {
 
   pub fn prune(self: Self, now_ms: Int) -> Self {
     let (items, order, expiries, changed) = prune_maps(self.items, self.order, self.expiries, now_ms)
-    if !changed { return self }
+    if !changed {
+      return self
+    }
     TtlCache.try_from[V](items, order, expiries, self.next_seq, self.max_entries).unwrap()
   }
 
   pub fn put(self: Self, key: String, value: V, ttl_ms: Int, now_ms: Int) -> Result[Self, String] {
-    if now_ms < 0 { return Err("now_ms must be non-negative") }
-    if ttl_ms <= 0 { return Err("ttl_ms must be positive") }
+    if now_ms < 0 {
+      return Err("now_ms must be non-negative")
+    }
+    if ttl_ms <= 0 {
+      return Err("ttl_ms must be positive")
+    }
     let max_i64 = 9223372036854775807
     if ttl_ms > max_i64 - now_ms {
       return Err("cache expiration timestamp overflow")
@@ -160,7 +166,9 @@ impl[V] TtlCache[V] {
         (Some(v), TtlCache.try_from[V](items, order, expiries, seq + 1, self.max_entries).unwrap())
       }
       None => {
-        if !changed { return (None, self) }
+        if !changed {
+          return (None, self)
+        }
         (None, TtlCache.try_from[V](items0, order0, expiries, self.next_seq, self.max_entries).unwrap())
       }
     }
@@ -204,7 +212,9 @@ pub struct CacheControl {
 }
 
 fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
-  if start >= end { return "" }
+  if start >= end {
+    return ""
+  }
   cs.slice(start, end).unwrap().iter().map(fn(c: Char) { c.to_string() }).collect().join("")
 }
 
@@ -218,7 +228,9 @@ fn split_header_list(header: String) -> Result[Array[String], String] {
     let c = cs[i]
     if in_quotes {
       if c == '\\' {
-        if i + 1 >= cs.len() { return Err("unterminated escape in header value") }
+        if i + 1 >= cs.len() {
+          return Err("unterminated escape in header value")
+        }
         i += 2
         continue
       }
@@ -233,7 +245,9 @@ fn split_header_list(header: String) -> Result[Array[String], String] {
     }
     i += 1
   }
-  if in_quotes { return Err("unterminated quoted string in header") }
+  if in_quotes {
+    return Err("unterminated quoted string in header")
+  }
   parts = parts.push_back(slice_chars(cs, start, cs.len()))
   Ok(parts.iter().collect())
 }
@@ -249,9 +263,13 @@ fn parse_delta_seconds(raw: String, name: String) -> Result[Int, String] {
   } else {
     trimmed
   }
-  if s.is_empty() { return Err("invalid " + name + " directive") }
+  if s.is_empty() {
+    return Err("invalid " + name + " directive")
+  }
   for c in s.chars().collect() {
-    if !(c >= '0' && c <= '9') { return Err("invalid " + name + " directive") }
+    if !(c >= '0' && c <= '9') {
+      return Err("invalid " + name + " directive")
+    }
   }
   let cap = 2147483648
   match s.to_int() {
@@ -342,9 +360,13 @@ pub fn etag(body: String, weak: Bool) -> Result[String, String] {
 fn unquote_etag(tag: String) -> Option[String] {
   let mut t = tag.trim()
   if t.starts_with("W/") { t = t.substring(2, t.len()).unwrap_or("") }
-  if t.len() < 2 || !t.starts_with("\"") || !t.ends_with("\"") { return None }
+  if t.len() < 2 || !t.starts_with("\"") || !t.ends_with("\"") {
+    return None
+  }
   let inner = t.substring(1, t.len() - 1).unwrap_or("")
-  if inner.contains("\"") { return None }
+  if inner.contains("\"") {
+    return None
+  }
   Some(inner)
 }
 
@@ -355,8 +377,12 @@ pub fn etag_matches(if_none_match: String, current_etag: String) -> Bool {
     Some(t) => t,
     None => return false,
   }
-  if raw.is_empty() { return false }
-  if raw == "*" { return true }
+  if raw.is_empty() {
+    return false
+  }
+  if raw == "*" {
+    return true
+  }
   match split_header_list(raw) {
     Ok(parts) => {
       for part in parts {
