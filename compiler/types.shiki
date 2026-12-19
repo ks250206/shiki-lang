@@ -520,6 +520,7 @@ pub fn named(name: String, args: Array[Ty]) -> Ty {
       "Option" => Ty.TyOption(a),
       "EnumSet" => Ty.TyEnumSet(a),
       "Cell" => Ty.TyCell(a),
+      "Channel" | "Mutex" | "Atomic" | "Soa" => Ty.TyNamed(name, args),
       _ => Ty.TyOther(name + "[" + show_list(args) + "]"),
     }
   }

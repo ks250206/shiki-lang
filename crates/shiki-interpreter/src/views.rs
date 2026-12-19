@@ -292,6 +292,7 @@ const METHODS: &[&str] = &[
 ];
 
 /// Whether `op` is a method of `Slice[T]` or `StrView`.
+#[cfg_attr(target_family = "wasm", allow(dead_code))] // Used by the native backend and its emitted runtime.
 pub fn is_method(op: &str) -> bool {
     METHODS.contains(&op)
 }

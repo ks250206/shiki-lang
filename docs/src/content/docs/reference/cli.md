@@ -123,7 +123,9 @@ shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
 
 出力は 2 種類の行です。名前の使用箇所ごとに `def 使用位置 宣言位置` を、式と束縛ごとに `type 位置 型` を、それぞれ位置の順に出します。位置は `ファイル:開始:終了` の形式で、UTF-8 バイト単位です。型検査に失敗した場合は、最初の診断を `! コード 位置 メッセージ` の形で表示します。診断のコード、位置、「did you mean」の候補を含むメッセージは Rust 版と同じです。
 
-対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、トレイト、契約（#496）は検査しません。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 73 ファイルが一致します。
+対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、ハンドラの適用範囲、非同期タスク、トレイトの実装と境界、契約、ghost 式、レコード不変条件も検査します（[ADR 0295](https://github.com/ks250206/shiki-lang/blob/main/specification/0295-self-hosted-effects-traits-and-contracts.md)）。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 142 ファイルが一致します。ジェネリックなトレイトや動的ディスパッチの組み合わせなど、残る差分はテストの `KNOWN_GAPS` に列挙しています。
+
+この検査はソルバを起動しません。`check.obligations(sources)` は検査に成功すると検証対象の節を返します。`solver.encode` は各節を UTF-8 の `vc1 file owner kind expression start end` 形式で表し、expression は同じモジュール内の式の添字です。検証条件の生成は Rust の `shiki prove` が担当します。既定の Z3 経路は `z3 -smt2 <file>` を起動し、SMT-LIB の時間制限と複数の照会で共有する実時間の上限を設けます。標準出力の読み取りは最大 1 MiB です。タイムアウト、エラー、`unknown` は証明になりません。プロセスのメモリ使用量は隔離しません。通信形式と信頼の前提は ADR 0295 を参照してください。
 
 ### Core IR の dump と verifier
 

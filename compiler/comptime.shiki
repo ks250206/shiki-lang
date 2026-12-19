@@ -1268,6 +1268,9 @@ fn expr(st: St, id: Int, depth: Int) -> Result[(St, Constant), Diagnostic] {
       Ok((st, Constant.Many(items)))
     },
     ExprKind.Var(n) => {
+      if st.mode == Mode.Use {
+        match st.table.get(n.text) { Some(v) => return Ok((st, v)), None => () }
+      }
       let t = n.text
       if t == "Int.MAX" || t == "I64.MAX" {
         return Ok((st, Constant.Single(Literal.Int(9223372036854775807))))
@@ -1684,6 +1687,15 @@ fn hooks(program: Program) -> Array[Hook] {
     out = out.push(Hook { order: position(end, -1), id: -1, macro_index: i, in_macro: false })
   }
   out.sort_by_key(fn(h: Hook) { h.order })
+}
+
+// Evaluate a closed predicate with known field values. An expression outside
+// the constant subset leaves the decision to the runtime constructor.
+pub fn known(program: Program, id: Int, fields: Map[String, Constant]) -> Option[Constant] {
+  let mut st = initial(program)
+  st.mode = Mode.Use
+  st.table = fields
+  match expr(st, id, 0) { Ok((_, v)) => Some(v), Err(_) => None }
 }
 
 fn initial(program: Program) -> St {

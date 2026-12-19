@@ -1,5 +1,5 @@
 //! Differential checks of the self-hosted name resolution and type
-//! inference stage (ADR 0294): `check.describe(check.check_package(m))`
+//! inference stage (ADRs 0294 and 0295): `check.describe(check.check_package(m))`
 //! against `shiki_interpreter::check` on the program that
 //! `shiki_syntax::load` links from the same modules.
 //!
@@ -1006,73 +1006,23 @@ fn repository_corpus() {
     assert_eq!(gaps, expected);
 }
 
-/// Programs whose checking needs a later stage (ADR 0294), by what they
+/// Programs whose checking needs a later stage (ADRs 0294 and 0295), by what they
 /// need. Each must still differ: remove a line when its program agrees.
 const KNOWN_GAPS: &[&str] = &[
-    // Async effects and tasks (#496).
-    "examples/ai-services.shiki",
-    "examples/async.shiki",
-    "examples/database/main.shiki",
-    "examples/files.shiki",
-    "examples/http-server.shiki",
-    "examples/http3.shiki",
-    "examples/javascript/readings.shiki",
-    "examples/portable_async.shiki",
-    "examples/serial.shiki",
-    "examples/tcp-chunks.shiki",
-    "examples/transfer.shiki",
-    "examples/typed-channels.shiki",
-    "examples/webrtc.shiki",
-    "examples/websocket/client.shiki",
-    "examples/wit/labels.shiki",
-    "tests/conformance/async-closures.shiki",
-    "tests/conformance/async-methods.shiki",
-    "tests/conformance/channel-scheduling.shiki",
-    "tests/conformance/sleep-limit.shiki",
-    "tests/conformance/task-all-closures.shiki",
-    "tests/conformance/task-all-patterns.shiki",
-    "tests/conformance/task-cancellation.shiki",
-    "tests/conformance/task-handlers.shiki",
-    "tests/conformance/task-zip.shiki",
     // Binary layouts.
     "examples/bitfields.shiki",
     "examples/layouts/chain.shiki",
     "examples/layouts/compact.shiki",
-    // Contracts, refinements and proofs (#496).
-    "examples/bounds.shiki",
-    "examples/contracts.shiki",
-    "examples/ghost-functions.shiki",
-    "examples/ieee-rounding.shiki",
-    "examples/induction.shiki",
-    "examples/interop/calibration.shiki",
-    "examples/interop/observations.shiki",
-    "examples/mutual-contracts.shiki",
-    "examples/neutrality.shiki",
-    "examples/proof-terms.shiki",
-    "examples/prove-arrays.shiki",
-    "examples/prove-bitfields.shiki",
-    "examples/prove-rich-types.shiki",
-    "examples/quantifiers.shiki",
-    "examples/recursive-adt.shiki",
-    "examples/strict.shiki",
-    "examples/verified.shiki",
-    "tests/conformance/contracts.shiki",
-    "tests/conformance/lemmas.shiki",
-    "tests/conformance/refinements.shiki",
-    "tests/conformance/tuples.shiki",
     // Host and collection APIs outside the method table.
     "examples/concurrency.shiki",
     "examples/dijkstra.shiki",
-    "examples/effects.shiki",
     "examples/exchange.shiki",
     "examples/gc.shiki",
-    "examples/websocket/server.shiki",
     "tests/conformance/array-constants.shiki",
     "tests/conformance/codecs.shiki",
     "tests/conformance/collection-numeric-additions.shiki",
     "tests/conformance/generic-codecs-only.shiki",
     "tests/conformance/generic-codecs.shiki",
-    "tests/conformance/json-codec.shiki",
     "tests/conformance/local-views.shiki",
     "tests/conformance/lock-scheduling.shiki",
     "tests/conformance/map-set-from.shiki",
@@ -1081,17 +1031,14 @@ const KNOWN_GAPS: &[&str] = &[
     "tests/conformance/std-yaml-codecs.shiki",
     "tests/conformance/std-yaml-text.shiki",
     "tests/conformance/trait-collect-compound.shiki",
-    // Host effects, handlers and tensor syntax (later stages).
+    // Tensor syntax and numeric operations.
     "examples/autodiff/train.shiki",
     "examples/curvature.shiki",
-    "examples/host-effects.shiki",
     "examples/kernel.shiki",
     "examples/power.shiki",
     "examples/precision.shiki",
-    "examples/price.shiki",
     "tests/conformance/tensor-map.shiki",
     "tests/conformance/tensor-scalar-ops.shiki",
-    "tests/conformance/user-effects.shiki",
     // Optional chaining, derived and type-qualified associated functions
     // (`Box[U8].of`, `Pair[U8].default()`) and built-in method forms.
     "tests/conformance/explicit-type-argument-lists.shiki",
@@ -1108,29 +1055,11 @@ const KNOWN_GAPS: &[&str] = &[
     "tests/conformance/struct-grad.shiki",
     "tests/conformance/tensor-factorizations.shiki",
     "tests/conformance/tensor-scalar-grad.shiki",
-    // Traits, operator traits, conversions and dyn (#496).
-    "examples/dyn_shapes.shiki",
-    "examples/traits.shiki",
+    // Remaining combinations of traits, containers and tensor operations.
     "examples/type_system.shiki",
-    "tests/conformance/bound-equalities.shiki",
     "tests/conformance/builtin-trait-impls.shiki",
-    "tests/conformance/combinators.shiki",
     "tests/conformance/dyn-trait.shiki",
-    "tests/conformance/error-conversion.shiki",
-    "tests/conformance/fixed-width-operator-bounds.shiki",
-    "tests/conformance/format-regressions.shiki",
-    "tests/conformance/generic-contracts.shiki",
-    "tests/conformance/in-place-updates.shiki",
     "tests/conformance/language-fixes.shiki",
-    "tests/conformance/lossless-conversions.shiki",
-    "tests/conformance/nested-display.shiki",
-    "tests/conformance/newtype-derives.shiki",
-    "tests/conformance/no_alloc.shiki",
-    "tests/conformance/record-variants.shiki",
-    "tests/conformance/scoped-variants.shiki",
-    "tests/conformance/supertraits.shiki",
-    "tests/conformance/trait-associated-functions.shiki",
-    "tests/conformance/trait-method-names.shiki",
     // Units of measure.
     "examples/complex.shiki",
     "examples/fft/signal.shiki",
@@ -1177,4 +1106,66 @@ fn probe() {
         Ok(out) => std::fs::write(out, report).unwrap(),
         Err(_) => print!("{report}"),
     }
+}
+
+#[test]
+fn contract_clauses() {
+    assert_same(&[
+        "struct R { x: Int, invariant x > 0 }\nfn f() { let mut rows: Soa[R] = Soa.with_capacity(1)\n rows.x = [0] }",
+        "struct R { x: Int, invariant forall i: Int :: i > x }",
+        "struct R { x: Int, invariant x > 0 }\nfn f(x: Int) -> Result[R, String] { R.try_from(x) }",
+        "lemma fn proof() {}\nfn f() requires proof() {}",
+        "fn f() { assert exists i: Int :: i }",
+        "fn f() { while false invariant 1\n {} }",
+        "fn f(x: Int) -> Int requires x > 0 ensures result == x { x }",
+        "fn f(x: Int) requires x { }",
+        "fn f() requires println(1) { }",
+        "ghost fn g() -> Int { 1 }\nfn f() -> Int { g() }",
+        "fn f() -> Bool { forall i: Int :: i == i }",
+        "fn f() { assert forall i: Int :: i == i }",
+        "struct R { x: Int, invariant x > 0 }\nfn f() -> R { R { x: 0 } }",
+        "struct R { x: Int = 0, invariant x > 0 }",
+        "struct R { x: Int, invariant x > 0 }\nfn f() { let mut r = R { x: 1 }\n r.x = 2 }",
+    ]);
+}
+
+#[test]
+fn effect_rows() {
+    assert_same(&[
+        "async fn f() effects { Async } {}\nfn g() { f() }",
+        "async fn f() effects { Async } { let _ = await Task.sleep(1) }",
+        "async fn f() effects { Async } { let _ = await Channel.new[Int](1) }",
+        "effect R() -> Int\nfn f() -> Int { R.handle(fn() effects { R } { R() }, fn() { true }) }",
+        "fn f[E](cb: fn() -> Unit effects { | E }) effects { | E } { cb() }\nfn g() effects { Console } { f(fn() effects { Console } { println(1) }) }",
+        "fn f() { println(1) }",
+        "fn f() { let _ = fn() { println(1) } }",
+        "fn f() { await g() }",
+        "async fn f() {}",
+        "effect Read() -> Int\nfn f() -> Int { Read() }",
+        "effect Read() -> Int\nfn f() -> Int effects { Read } { Read() }\nfn g() -> Int { Read.handle(f, fn() { 1 }) }",
+        "fn run[E](f: fn() -> Unit effects { | E }) effects { | E } { f() }\nfn g() { run(fn() effects { Console } { println(1) }) }",
+    ]);
+}
+
+#[test]
+fn trait_resolution() {
+    assert_same(&[
+        "trait A { fn f(self: Self, x:Int) }\nstruct S { x:Int }\nimpl A for S { fn f(self: Self, x:Bool) {} }",
+        "trait A { fn f(self: Self) }\nstruct S { x:Int }\nimpl A for S { fn f(self: Self) effects { Console } {} }",
+        "trait A { type Item }\nstruct S {x:Int}\nimpl A for S {}",
+        "trait A { fn f(self:Self)\n fn f(self:Self) }",
+        "trait A {}\ntrait B: A {}\nstruct S { x: Int }\nimpl B for S {}",
+        "trait A { fn f(self: Self) -> Self }\nfn f(x: dyn A) {}",
+        "trait A { fn f(self: Self) -> Int }\nfn f(x: dyn A) -> Int { x.f() }",
+        "trait A { fn f(self: Self) -> Int { 1 } }\nstruct S { x: Int }\nimpl A for S {}\nfn g(x: S) -> Int { x.f() }",
+        "trait A { fn zero() -> Self }\nstruct S { x: Int }\nimpl A for S { fn zero() -> Self { S { x: 0 } } }\nfn g[T: A]() -> T { T.zero() }\nfn f() -> S { S.zero() }",
+        "trait A { fn f(self: Self) -> Int }\nimpl[T] A for T { fn f(self: Self) -> Int { 1 } }\nstruct S { x: Int }\nimpl A for S { fn f(self: Self) -> Int { 2 } }",
+        "fn add[T: Add[Output = T]](a:T,b:T)->T { a+b }\nfn f()->Int { add(1,2) }",
+        "trait A { fn f(self: Self) -> Int }\nstruct S { x: Int }\nimpl A for S {}",
+        "trait A {}\nstruct S { x: Int }\nimpl A for S {}\nimpl A for S {}",
+        "trait A { fn f(self: Self) -> Int }\nstruct S { x: Int }\nimpl A for S { fn f(self: Self) -> Bool { true } }",
+        "trait A { fn f(self: Self) -> Int }\ntrait B { fn f(self: Self) -> Int }\nstruct S { x: Int }\nimpl A for S { fn f(self: Self) -> Int { 1 } }\nimpl B for S { fn f(self: Self) -> Int { 2 } }\nfn g(s: S) -> Int { s.f() }",
+        "trait A {}\nfn f[T: A](x: T) {}\nfn g() { f(1) }",
+        "trait A { fn f(self: Self) -> Int }\nstruct S { x: Int }\nimpl A for S { fn f(self: Self) -> Int { self.x } }\nfn g(s: S) -> Int { s.f() }",
+    ]);
 }

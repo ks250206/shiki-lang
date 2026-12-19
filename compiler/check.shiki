@@ -13,6 +13,7 @@ import types
 import resolve
 import resolve.{Loc, Problem}
 import infer
+import solver
 
 pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
   let modules = resolve.load(sources)?
@@ -86,4 +87,25 @@ fn checks_imports_and_visibility() {
   assert ok.contains("def 0:27:37 1:18:24")
   assert describe(check_package([("@", "import geo\nfn f() -> Int { geo.hidden() }\n"), geo])) == ["! SHK-N004 0:27:37 'geo.hidden' is private"]
   assert describe(check_package([("@", "import geo\nfn f() -> Int { geo.orign() }\n"), geo])) == ["! SHK-N001 0:27:36 unknown value 'geo.orign'; did you mean 'geo.origin'?"]
+}
+
+// Explicit proof tooling entry point. Never invoked by check_package.
+pub fn obligations(sources: Array[(String, String)]) -> Result[Array[solver.Obligation], Problem] {
+  let modules = resolve.load(sources)?
+  let _ = infer.check(resolve.globals(modules)?)?
+  let mut out: Array[solver.Obligation] = []
+  for md in modules { out = out.concat(solver.obligations(md.program, md.file)) }
+  Ok(out)
+}
+
+@test
+fn extracts_checked_obligations() {
+  let src = "fn f(x: Int) -> Int requires x > 0 ensures result > 0 { assert x > 0; x }"
+  let items = obligations([("@", src)]).unwrap()
+  assert items.len() == 3
+  assert items[0].kind == "requires"
+  assert items[1].kind == "ensures"
+  assert items[2].kind == "assert"
+  assert solver.encode(items[0]).starts_with("vc1 0 3 requires ")
+  assert obligations([("@", "fn f() requires 1 {}")]).is_err()
 }

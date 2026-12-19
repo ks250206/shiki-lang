@@ -1336,6 +1336,7 @@ impl Console {
         }
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))] // Used by the native backend and its emitted runtime.
     pub(crate) fn write_text<M: Operations>(
         &mut self,
         machine: &mut M,
