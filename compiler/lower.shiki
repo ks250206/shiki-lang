@@ -8,6 +8,7 @@ import lexer
 import cfg
 import cfg.{State, Binding}
 import hir
+import shapes
 import mono
 import types
 import resolve
@@ -1627,7 +1628,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
     locals = locals.push(Binding { key: hir.key(span), ty, mutable: a.mutable, value: i })
   }
   let module_id = if job.source >= p.roots { p.method_module } else { p.ids.get(file).unwrap() }
-  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if p.arenas.len() == 1 || file == 0 && p.arenas.len() == 2 && p.g.modules[1].path == hir.PRELUDE { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
+  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if shapes.single_file(p.g, file) { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, at)? }
   let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)
@@ -1688,7 +1689,7 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
       operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
     }
   }
-  for home in 0..<p.g.modules.len() {
+  for home in p.order {
     let m = p.g.modules[home]
     for op in m.program.operations {
       let at = hir.span(m.file, op.name.span)

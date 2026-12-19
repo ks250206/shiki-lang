@@ -246,6 +246,33 @@ fn main() effects { Console } { println(sum([Item { n: 2 }, 5])) }"#,
         expect: "3\n",
     },
     Case {
+        name: "chain_dyn",
+        files: &[
+            (
+                "main.shiki",
+                "import a\nfn main() effects { Console } { println(a.g()) }",
+            ),
+            (
+                "a.shiki",
+                "module a
+import b
+trait TA { fn fa(self: Self) -> Int }
+impl TA for Int { fn fa(self: Self) -> Int { self + 1 } }
+fn call_a(x: dyn TA) -> Int { x.fa() }
+pub fn g() -> Int { call_a(7) + b.f() }",
+            ),
+            (
+                "b.shiki",
+                "module b
+trait TB { fn fb(self: Self) -> Int }
+impl TB for Int { fn fb(self: Self) -> Int { self * 2 } }
+fn call_b(x: dyn TB) -> Int { x.fb() }
+pub fn f() -> Int { call_b(5) }",
+            ),
+        ],
+        expect: "18\n",
+    },
+    Case {
         name: "diamond",
         files: &[
             (
@@ -324,6 +351,14 @@ fn main() effects { Console } { println(sum([Item { n: 2 }, 5])) }"#,
         name: "invariant",
         files: &[("invariant.shiki", INVARIANT)],
         expect: "SHK-R004",
+    },
+    Case {
+        name: "invariant_assert",
+        files: &[(
+            "main.shiki",
+            "struct Box { x: Int, invariant x > 0 }\nfn main() { let b = Box { x: 2 }; assert b.x == 1 }",
+        )],
+        expect: "SHK-R003",
     },
     Case {
         name: "depth",
@@ -744,6 +779,12 @@ fn differential() {
         }
         let js = js(case, &root, &js_out);
         let wasm = wasm(case, &root, &runner, &wasm_out);
+        if case.name == "chain_dyn" {
+            assert_eq!(js, "identical");
+        }
+        if matches!(case.name, "chain_dyn" | "invariant_assert") {
+            assert_eq!(wasm, "identical", "{}", case.name);
+        }
         report.push(format!("{}: js {js}, wasm-gc {wasm}", case.name));
     }
     eprintln!("{}", report.join("\n"));
