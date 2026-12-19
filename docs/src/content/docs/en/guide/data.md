@@ -39,6 +39,14 @@ fn main() effects { Console } {
 (12.56, 12)
 ```
 
+## Choosing a decode type
+
+Use `Json.decode[Config](text)?` inside a function returning a compatible
+`Result`, or match directly on `Json.decode[Config](text)`. You can omit
+`[Config]` when the surrounding code supplies the type. TOML and YAML follow
+the same rule. For CSV, specify the row type. `Csv.decode[Row](text)` returns
+`Result[Array[Row], String]`, and `Csv.encode[Row](rows)` accepts an array.
+
 ## Checked Records (`newtype ... where` & `invariant`)
 
 Attach predicates directly to types so invalid states cannot be constructed without passing `Type.try_from(...)`:

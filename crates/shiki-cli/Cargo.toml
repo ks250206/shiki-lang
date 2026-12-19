@@ -145,6 +145,10 @@ name = "selfhost_check"
 path = "tests/selfhost_check.rs"
 
 [[test]]
+name = "selfhost_builtin_type_args"
+path = "tests/selfhost_builtin_type_args.rs"
+
+[[test]]
 name = "core_rust_wasi"
 path = "tests/core_rust_wasi.rs"
 

@@ -244,6 +244,8 @@ Err("CSV record 3: unexpected end of input")
 
 `Json.encode(value)` は `Result[String, String]` を返します。`Json.decode(text)` は戻り値や変数の型から読み込む形を決めます。失敗の説明は `String` です。
 
+型を直接指定すると、`let report = Json.decode[Report](json)?` や `match Json.decode[Report](json) { ... }` と書けます。Toml と Yaml も同様です。CSV では行の型を指定します。`Csv.decode[Row](text)` の戻り値は `Result[Array[Row], String]` です。エンコードにも `Json.encode[Report](report)` や `Csv.encode[Row](rows)` と書けます。
+
 ```shiki
 enum Status[T] { Pending, Ready(T) }
 struct Report { label: String, state: Status[Int], note: Option[String] }

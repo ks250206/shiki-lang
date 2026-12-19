@@ -1186,6 +1186,10 @@ fn require_label(st: St, label: String, site: Span) -> Result[Unit, Problem] {
   Err(fail(st, site, "SHK-E001", "call requires the " + label + " effect" + fix))
 }
 
+fn builtin_arg(st: St, values: Array[Ty], i: Int) -> (St, Ty) {
+  if values.is_empty() { fresh(st) } else { (st, values[i]) }
+}
+
 fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out {
   let (written, args) = split_type_arguments(st, children)
   match shadowing_local(st, n) {
@@ -1242,17 +1246,45 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let t = resolve.lower(st.g, st.m, st.generics, written[0])?
     return Ok((witness(st, t, e.span.end), t))
   }
-  if ["EnumSet.single", "EnumSet.from_array", "EnumMap.filled"].contains(n.text) {
-    let signature = match n.text {
-      "EnumSet.single" => "fn(E) -> EnumSet[E]",
-      "EnumSet.from_array" => "fn(Array[E]) -> EnumSet[E]",
-      _ => "fn(T) -> EnumMap[E, T]",
+  if ["Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode", "Csv.encode", "Csv.decode", "Csv.encode_with", "Csv.decode_with", "Csv.encode_sorted", "Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
+    if written.len() > 1 {
+      return Err(type_argument_count(st, n.span, n.text, 1, written.len()))
     }
-    let (st, sig) = instantiate_builtin(st, types.parse(signature), [])
+    let (st, data) = if written.is_empty() { fresh(st) } else {
+      let t = written_lowered(st, n.text, written)?[0]
+      (st, if n.text.starts_with("Csv.") { Ty.TyArray(t) } else { t })
+    }
+    let decode = n.text.contains(".decode")
+    let input = if decode { Ty.TyString } else { data }
+    let ps = if n.text.ends_with("_with") { [input, Ty.TyChar, Ty.TyChar] } else { [input] }
+    let signature = types.function(ps, Ty.TyResult(if decode { data } else { Ty.TyString }, Ty.TyString))
+    let (st, t) = apply(st, n, signature, args, false)?
+    return Ok((St { conversions: st.conversions.push((n, data, decode)), ..st }, t))
+  }
+  let count = ast.constructor_arity(n.text)
+  if count > 0 && !written.is_empty() && written.len() != count {
+    return Err(type_argument_count(st, n.span, n.text, count, written.len()))
+  }
+  let values = if count > 0 { written_lowered(st, n.text, written)? } else { [] }
+  if count > 0 && (n.text.starts_with("EnumSet.") || n.text.starts_with("EnumMap.")) {
+    let (st, key) = builtin_arg(st, values, 0)
+    let st = St { keys: st.keys.push((n.span, key, "Enum")), ..st }
+    let (st, sig) = if count == 2 {
+      let (st, value) = builtin_arg(st, values, 1)
+      let arg = if n.text == "EnumMap.filled" { value } else { types.function([key], value) }
+      (st, types.function([arg], Ty.TyEnumMap(key, value)))
+    } else {
+      let ps = match n.text {
+        "EnumSet.single" => [key],
+        "EnumSet.from_array" => [Ty.TyArray(key)],
+        _ => [],
+      }
+      (st, types.function(ps, Ty.TyEnumSet(key)))
+    }
     return apply(adopted(st, sig, hint), n, sig, args, true)
   }
   if n.text.starts_with("Soa.") && resolve.type_name(st.g, st.m, "Soa") == None {
-    let (st, item) = fresh(st)
+    let (st, item) = builtin_arg(st, values, 0)
     let soa = Ty.TyNamed("Soa", [item])
     let st = match hint { Some(Ty.TyNamed("Soa", rows)) => try_unify(st, soa, Ty.TyNamed("Soa", rows)).0, _ => st }
     if n.text == "Soa.from_columns" {
@@ -1274,7 +1306,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     }
     return apply(st, n, types.function(ps, soa), args, false)
   }
-  if !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
+  if count == 0 && !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
     return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
   }
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
@@ -1284,15 +1316,6 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
     let data = Ty.TyArray(Ty.TyNamed(types.TUPLE, [Ty.TyString, cells]))
     return apply(st, n, types.function([Ty.TyString, Ty.TyChar], Ty.TyResult(data, Ty.TyString)), args, false)
-  }
-  if ["Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode", "Csv.encode", "Csv.decode", "Csv.encode_with", "Csv.decode_with", "Csv.encode_sorted", "Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
-    let (st, data) = fresh(st)
-    let decode = n.text.contains(".decode")
-    let input = if decode { Ty.TyString } else { data }
-    let ps = if n.text.ends_with("_with") { [input, Ty.TyChar, Ty.TyChar] } else { [input] }
-    let signature = types.function(ps, Ty.TyResult(if decode { data } else { Ty.TyString }, Ty.TyString))
-    let (st, t) = apply(st, n, signature, args, false)?
-    return Ok((St { conversions: st.conversions.push((n, data, decode)), ..st }, t))
   }
   if host_signature(n.text) != None || ["Channel.close", "Channel.new", "Channel.recv", "Channel.select", "Channel.send", "Task.all", "Task.join", "Task.select", "Task.timeout", "Task.zip", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add", "Atomic.compare_exchange", "Mutex.new", "Mutex.with", "Semaphore.with"].contains(n.text) {
     let (raw, member) = n.text.split_once(".").unwrap()
@@ -1321,7 +1344,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   match st.g.statics.get(n.text) {
     Some(t) => match t {
       Ty.TyFn(_, _, _) => {
-        let (st, signature) = instantiate_builtin(st, t, [])
+        let (st, signature) = instantiate_builtin(st, t, if values.is_empty() { [] } else { [("T", values[0])] })
         // `let c: Cell[U8] = Cell.new(1)`: the expected type reads the
         // literal arguments at its widths.
         let st = adopted(st, signature, hint)
@@ -1332,25 +1355,25 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     None => (),
   }
   if ["Map.from", "SortedMap.from", "Set.from", "SortedSet.from"].contains(n.text) {
-    let (st, key) = fresh(st)
+    let (st, key) = builtin_arg(st, values, 0)
     let (st, item, result) = if n.text.ends_with("Map.from") {
-      let (st, value) = fresh(st)
+      let (st, value) = builtin_arg(st, values, 1)
       (st, types.tuple([key, value]), Ty.TyMap(key, value))
     } else { (st, key, Ty.TySet(key)) }
     return apply(require_key(st, n, key), n, types.function([Ty.TyArray(item)], result), args, false)
   }
   if n.text == "Map.new" || n.text == "Set.new" || n.text == "SortedMap.new" || n.text == "SortedSet.new" {
     arity(st, n, 0, args.len())?
-    let (st, key) = fresh(st)
+    let (st, key) = builtin_arg(st, values, 0)
     let st = require_key(st, n, key)
     if n.text.ends_with("Map.new") {
-      let (st, value) = fresh(st)
+      let (st, value) = builtin_arg(st, values, 1)
       return Ok((st, Ty.TyMap(key, value)))
     }
     return Ok((st, Ty.TySet(key)))
   }
   if ["BinaryHeap.new", "BinaryHeap.min", "BinaryHeap.max", "BinaryHeap.min_by_key", "BinaryHeap.max_by_key"].contains(n.text) {
-    let (st, item) = fresh(st)
+    let (st, item) = builtin_arg(st, values, 0)
     if n.text.ends_with("_by_key") {
       let (st, key) = fresh(st)
       let sig = types.function([types.function([item], key)], Ty.TyHeap(item))
@@ -1368,7 +1391,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if n.text == "Deque.new" {
     arity(st, n, 0, args.len())?
-    let (st, item) = fresh(st)
+    let (st, item) = builtin_arg(st, values, 0)
     return Ok((st, Ty.TyDeque(item)))
   }
   let q = resolve.value_name(st.g, st.m, n.text)
@@ -2122,6 +2145,16 @@ fn ordered_key(st: St, t: Ty) -> Bool {
 }
 
 fn check_key(st: St, site: Span, t: Ty, kind: String) -> Result[Unit, Problem] {
+  if kind == "Enum" {
+    if let Ty.TyNamed(q, _) = t {
+      if let Some(info) = st.g.enums.get(q) {
+        if info.source.variants.iter().all(fn(v: ast.Variant) { v.fields.is_empty() }) {
+          return Ok(())
+        }
+      }
+    }
+    return Err(fail(st, site, "SHK-T002", "expected a unit-only enum, found " + types.show(t)))
+  }
   if kind == "Heap" {
     if ordered_key(st, t) {
       return Ok(())

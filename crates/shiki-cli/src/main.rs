@@ -4,6 +4,7 @@ mod allocations;
 mod assist;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
+mod builtin_args;
 #[cfg(not(target_family = "wasm"))]
 mod compat;
 #[cfg(not(target_family = "wasm"))]
@@ -2177,10 +2178,15 @@ fn open_project(
 fn load_source(
     project: &Project,
     sources: &mut Vec<(String, String)>,
-    source: String,
+    mut source: String,
     prelude: bool,
 ) -> Fallible<shiki_syntax::Program> {
     use shiki_interpreter::ir::prelude;
+    if let Err(d) = builtin_args::translate(&mut source) {
+        sources[0].1 = source;
+        return Err(d);
+    }
+    let mut translation_error = None;
     // `--target wasm-gc` links its prelude as a hidden module (ADR 0288).
     let mut extra = project.extra.clone();
     if prelude {
@@ -2202,16 +2208,20 @@ fn load_source(
                 return Ok(prelude::SOURCE.into());
             }
             let path = project.module_file(package, module);
-            let content = project
+            let mut content = project
                 .read_module(package, module, || fs::read_to_string(&path))
                 .map_err(|e| project.not_found(package, module, &path, e))?;
             debug_assert_eq!(id, sources.len());
+            if let Err(mut d) = builtin_args::translate(&mut content) {
+                d.span.file = id;
+                translation_error.get_or_insert(d);
+            }
             sources.push((path.display().to_string(), content.clone()));
             Ok(content)
         },
     );
     sources[0].1 = source;
-    result
+    translation_error.map_or(result, Err)
 }
 
 fn execute(

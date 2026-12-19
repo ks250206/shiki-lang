@@ -1329,6 +1329,15 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   if (i == a + 1 && p.ts[a].kind == Kind.Ident && !lexer.is_reserved(w) || special == "Implicit") && i < b {
     let path = qualified(p, a, b)
     let after = index(p, path.span.end)
+    // Keep receiver arguments as the same annotation children as method arguments.
+    if after > i && p.w[i] == "[" && after < b {
+      if p.w[after] == "[" {
+        return Parsed { nodes: [late(p, "SHK-T002", after, b, "write type arguments on the receiver or the method, only once")], pos: b }
+      }
+      nodes = nodes.concat(type_list_nodes(p, i, depth))
+      special = "Call " + path.text
+      i = after
+    }
     if p.concrete && after > i && after <= b && (after == b || !["{", "[", "!"].contains(p.w[after]) || !records && p.w[after] == "{") {
       i = after
       special = if i < b && p.w[i] == "(" { "Call " + path.text } else { "Qualified" }
@@ -1344,6 +1353,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       i += 1
     } else if p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "(" && (p.ts[i + 1].kind != Kind.Int || until(p, i + 1, p.close[i], [","]) < p.close[i]) {
       let stop = p.close[i]
+      if stop == i + 1 && path.text.contains(".") {
+        return Parsed { nodes: [late(p, "SHK-T002", i, stop, "expected type argument")], pos: b }
+      }
       special = "Call " + path.text
       i += 1
       while i < stop {
@@ -3366,6 +3378,15 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
   }
   if n.text == "Self" && p.owner != "" { n = Name { text: p.owner, ..n } }
   let mut i = a + 1
+  if i < b && p.w[i] == "[" && p.close[i] > i {
+    let dot = p.close[i] + 1
+    if dot + 2 < b && p.w[dot] == "." && ["(", "["].contains(p.w[dot + 2]) {
+      let path = n.text + "." + p.w[dot + 1]
+      if ast.constructor_arity(path) > 0 {
+        return Name { text: path, span: span(p, a, dot + 2) }
+      }
+    }
+  }
   if i + 1 < b && p.w[i] == "." && p.aliases.contains(n.text) {
     n = Name { text: n.text + "::" + p.w[i + 1], span: span(p, a, i + 2) }
     i += 2

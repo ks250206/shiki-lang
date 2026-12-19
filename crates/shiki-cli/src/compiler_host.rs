@@ -469,6 +469,9 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
     Ok(rows)
 }
 
+#[path = "builtin_args.rs"]
+mod builtin_args;
+
 fn verify(args: &[&str]) -> io::Result<bool> {
     let [ms, json, filter, vc, rest @ ..] = args else {
         return Err(io::Error::other("invalid proof request"));
@@ -500,6 +503,11 @@ fn verify(args: &[&str]) -> io::Result<bool> {
             return Err(invalid());
         }
         index(expr)?;
+    }
+    // Validate vc1 against the original byte offsets before adapting the
+    // in-memory snapshot for the frozen parser and checker (ADR 0320).
+    for (_, text) in &mut sources {
+        builtin_args::translate(text).map_err(|d| io::Error::other(d.message))?;
     }
     // vc1 is an index, never executable SMT. Regenerate queries from the
     // supplied snapshot, with no filesystem reload between check and solve.
