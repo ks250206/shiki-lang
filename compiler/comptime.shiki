@@ -2152,6 +2152,9 @@ fn require_type(v: Value, ty: String, span: Span) -> Result[Unit, Diagnostic] {
   Ok(())
 }
 fn lookup_slot(m: Machine, name: String) -> Option[Int] {
+  if name == "_" {
+    return None
+  }
   let mut i = m.stack.len()
   while i > 0 {
     i -= 1
@@ -2161,8 +2164,13 @@ fn lookup_slot(m: Machine, name: String) -> Option[Int] {
   }
   None
 }
+// Only the deferred block remaps name, mutability and effect errors.
+// Called functions retain the diagnostics of their declarations.
+fn declaration_error(m: Machine, code: String, at: Span, message: String) -> Diagnostic {
+  diag(if m.depth == 0 { "SHK-C001" } else { code }, at, message)
+}
 fn effect_error(m: Machine, at: Span, label: String) -> Diagnostic {
-  diag(if m.depth == 0 { "SHK-C001" } else { "SHK-E001" }, at, format("call requires the {} effect; add effects {{ {} }} to the signature of fn {}", label, label, m.owner))
+  declaration_error(m, "SHK-E001", at, format("call requires the {} effect; add effects {{ {} }} to the signature of fn {}", label, label, m.owner))
 }
 fn operator(m: Machine, op: String, a: Value, b: Value, at: Span) -> Result[Value, Diagnostic] {
   let compare = ["==", "!=", "<", ">", "<=", ">="].contains(op)
@@ -2187,19 +2195,22 @@ fn operator(m: Machine, op: String, a: Value, b: Value, at: Span) -> Result[Valu
   }
 }
 
+// Source locations belong to expressions, not to the identity of a value.
+fn value_name(text: String) -> Name { Name { text, span: Span { start: 0, end: 0 } } }
+
 fn invoke(p: Program, m: Machine, n: Name, args: Array[Value], ids: Array[Int]) -> Result[(Machine, Value), Diagnostic] {
   let name = n.text
   if ["print", "println", "eprintln"].contains(name) {
     return Err(effect_error(m, n.span, "Console"))
   }
   if name.starts_with("Fs.") {
-    return Err(unsupported(n.span, format("{} is an async host operation: call it as `await {}(...)` inside an async fn that declares the Async effect", name, name)))
+    return Err(declaration_error(m, "SHK-E002", n.span, format("{} is an async host operation: call it as `await {}(...)` inside an async fn that declares the Async effect", name, name)))
   }
   for f in p.functions {
     let sig = f.signature
     if sig.name.text != name { continue }
     if sig.asynchronous {
-      return Err(unsupported(n.span, "consume async calls directly with await or a scoped task operation"))
+      return Err(declaration_error(m, "SHK-E002", n.span, "consume async calls directly with await or a scoped task operation"))
     }
     for label in sig.effect_row.labels {
       return Err(effect_error(m, n.span, label.text))
@@ -2230,20 +2241,34 @@ fn invoke(p: Program, m: Machine, n: Name, args: Array[Value], ids: Array[Int]) 
     let (done, result) = execute(p, frame, f.body)?
     return Ok((Machine { fuel: done.fuel, ..m }, result))
   }
+  construct_variant(p, m, n, args)
+}
+
+fn construct_variant(p: Program, m: Machine, n: Name, args: Array[Value]) -> Result[(Machine, Value), Diagnostic] {
+  let name = n.text
   for en in p.enums {
     for variant in en.variants {
       if name == variant.name.text || name == en.name.text + "." + variant.name.text {
-        let tag = Name { text: variant.name.text, ..n }
+        let expected = variant.fields.len()
+        if args.len() != expected {
+          return Err(diag("SHK-T002", n.span, format("'{}' expects {} argument(s), found {}", name, expected, args.len())))
+        }
+        let tag = value_name(variant.name.text)
         let form = if args.is_empty() { ExprKind.Var(tag) } else { ExprKind.Call(tag) }
         return Ok((m, Value { bytes: item_bytes(args), ty: en.name.text, form, items: args }))
       }
     }
   }
   if ["Some", "None", "Ok", "Err"].contains(name) {
-    let form = if args.is_empty() { ExprKind.Var(n) } else { ExprKind.Call(n) }
+    let expected = if name == "None" { 0 } else { 1 }
+    if args.len() != expected {
+      return Err(diag("SHK-T002", n.span, format("'{}' expects {} argument(s), found {}", name, expected, args.len())))
+    }
+    let tag = value_name(name)
+    let form = if args.is_empty() { ExprKind.Var(tag) } else { ExprKind.Call(tag) }
     return Ok((m, Value { bytes: item_bytes(args), ty: if name == "Some" || name == "None" { "Option" } else { "Result" }, form, items: args }))
   }
-  Err(diag(if m.depth == 0 { "SHK-C001" } else { "SHK-N001" }, n.span, format("unknown name '{}'", name)))
+  Err(declaration_error(m, "SHK-N001", n.span, format("unknown name '{}'", name)))
 }
 
 fn bind_pattern(p: Program, m: Machine, id: Int, v: Value) -> Option[Machine] {
@@ -2252,13 +2277,14 @@ fn bind_pattern(p: Program, m: Machine, id: Int, v: Value) -> Option[Machine] {
   match e.kind {
     Syntax.Pat(Pattern.Wild) => return Some(m),
     Syntax.Pat(Pattern.Bind(n)) => {
-      m.stack = m.stack.push(Binding { name: n.text, value: v, mutable: false })
+      if n.text != "_" { m.stack = m.stack.push(Binding { name: n.text, value: v, mutable: false }) }
       return Some(m)
     },
     Syntax.Pat(Pattern.Lit(l)) => return if m.checking || v.form == ExprKind.Lit(l) { Some(m) } else { None },
     Syntax.Pat(Pattern.Variant(n)) => {
       let tag = match v.form { ExprKind.Call(t) => t.text, ExprKind.Var(t) => t.text, _ => "" }
-      if !m.checking && n.text != tag {
+      let parts = n.text.split(".")
+      if !m.checking && parts[parts.len() - 1] != tag {
         return None
       }
     },
@@ -2315,6 +2341,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
   let kind = match e.kind {
     Syntax.Stmt(Statement.Bind) => {
       let (next, v) = execute(p, m, c[c.len() - 1])?
+      if next.flow != "" {
+        return Ok((next, v))
+      }
       return match bind_pattern(p, next, c[0], v) {
         Some(bound) => Ok((bound, unit_value())),
         None => Err(unsupported(at, "pattern does not match")),
@@ -2322,6 +2351,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
     },
     Syntax.Stmt(Statement.Let(n, _, mutable)) => {
       let (next, v) = execute(p, m, c[c.len() - 1])?
+      if next.flow != "" {
+        return Ok((next, v))
+      }
       m = next
       if c.len() == 2 {
         match p.arena[c[0]].kind {
@@ -2329,24 +2361,64 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
           _ => (),
         }
       }
-      m.stack = m.stack.push(Binding { name: n.text, value: v, mutable })
+      if n.text != "_" { m.stack = m.stack.push(Binding { name: n.text, value: v, mutable }) }
       return Ok((m, unit_value()))
     },
     Syntax.Stmt(Statement.Assign(op)) => {
-      let n = match kind_of(p.arena[c[0]]) { Some(ExprKind.Var(name)) => name, _ => return Err(forbidden) }
-      let slot = match lookup_slot(m, n.text) { Some(i) => i, None => return Err(unsupported(n.span, format("unknown name '{}'", n.text))) }
+      let target = p.arena[c[0]]
+      let indexed = target.kind == Syntax.PlaceIndex
+      let root = if indexed { p.arena[target.children[0]] } else { target }
+      let n = match kind_of(root) { Some(ExprKind.Var(name)) => name, _ => return Err(forbidden) }
+      let slot = match lookup_slot(m, n.text) { Some(i) => i, None => return Err(declaration_error(m, "SHK-N001", n.span, format("unknown name '{}'", n.text))) }
       let local = m.stack[slot]
       if !local.mutable {
-        return Err(unsupported(n.span, format("'{}' is immutable; declare it with `let mut {} = ...` to assign to it (for a parameter, shadow it with `let mut {} = {}`)", n.text, n.text, n.text, n.text)))
+        return Err(declaration_error(m, "SHK-T004", n.span, format("'{}' is immutable; declare it with `let mut {} = ...` to assign to it (for a parameter, shadow it with `let mut {} = {}`)", n.text, n.text, n.text, n.text)))
+      }
+      let mut index = 0
+      let mut old = local.value
+      if indexed {
+        require_type(old, "Array", root.span)?
+        let pos = target.children[1]
+        let (after, key) = execute(p, m, pos)?
+        if after.flow != "" {
+          return Ok((after, key))
+        }
+        m = after
+        require_type(key, "Int", p.arena[pos].span)?
+        if m.checking { old = if old.items.is_empty() { abstract_value("") } else { old.items[0] } }
+        else {
+          index = match key.form { ExprKind.Lit(Literal.Int(i)) => i, _ => return Err(forbidden) }
+          if index < 0 || index >= old.items.len() {
+            return Err(arithmetic(p.arena[pos].span, format("index {} out of bounds for length {}", index, old.items.len())))
+          }
+          old = old.items[index]
+        }
       }
       let (next, v) = execute(p, m, c[1])?
+      if next.flow != "" {
+        return Ok((next, v))
+      }
       m = next
-      require_type(v, local.value.ty, p.arena[c[1]].span)?
-      let value = if op == "=" { v } else { operator(m, op[0..<(op.len() - 1)], local.value, v, p.arena[c[1]].span)? }
+      require_type(v, old.ty, p.arena[c[1]].span)?
+      let value = if op == "=" { v } else { operator(m, op[0..<(op.len() - 1)], old, v, n.span)? }
       if !m.checking && value.ty == "String" && value.bytes > 65536 {
         return Err(limit(m.origin))
       }
-      m.stack[slot] = Binding { value, ..local }
+      if indexed {
+        if !m.checking {
+          let mut array = m.stack[slot].value
+          // The RHS may have reassigned the array.
+          if index >= array.items.len() {
+            return Err(arithmetic(p.arena[target.children[1]].span, format("index {} out of bounds for length {}", index, array.items.len())))
+          }
+          array.bytes += value.bytes - array.items[index].bytes
+          array.items[index] = value
+          if array.bytes > 262144 {
+            return Err(limit(m.origin))
+          }
+          m.stack[slot] = Binding { value: array, ..local }
+        }
+      } else { m.stack[slot] = Binding { value, ..local } }
       return Ok((m, unit_value()))
     },
     Syntax.Stmt(Statement.Discard) => {
@@ -2358,7 +2430,13 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       match kind_of(test_expr) {
         Some(ExprKind.Binary(op)) if ["==", "!=", "<", ">", "<=", ">="].contains(op) => {
           let (next, a) = execute(p, m, test_expr.children[0])?
+          if next.flow != "" {
+            return Ok((next, a))
+          }
           let (done, b) = execute(p, next, test_expr.children[1])?
+          if done.flow != "" {
+            return Ok((done, b))
+          }
           let result = operator(done, op, a, b, test_expr.span)?
           if !m.checking && !truth(result) {
             return Err(arithmetic(test_expr.span, format("assertion failed: left {} right; left: {}, right: {}", op, display_value(a), display_value(b))))
@@ -2368,6 +2446,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
         _ => (),
       }
       let (next, test) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, test))
+      }
       require_type(test, "Bool", p.arena[c[0]].span)?
       if !m.checking && !truth(test) {
         return Err(arithmetic(p.arena[c[0]].span, "assertion failed"))
@@ -2393,8 +2474,20 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       }
       match lookup_slot(m, n.text) {
         Some(i) => return Ok((m, m.stack[i].value)),
-        None => return invoke(p, m, n, [], []),
+        None => (),
       }
+      for f in p.functions {
+        let sig = f.signature
+        if sig.name.text != n.text { continue }
+        if !m.checking {
+          return Err(unsupported(m.origin, "comptime block produced a value that cannot be materialized at compile time"))
+        }
+        let mut params: Array[String] = []
+        for param in sig.params { params = params.push(match param.annotation { Some(t) => declared(t), None => "_" }) }
+        let result = match sig.result { Some(t) => declared(t), None => "Unit" }
+        return Ok((m, abstract_value(format("fn({}) -> {}", params.join(", "), result))))
+      }
+      return construct_variant(p, m, n, [])
     },
     ExprKind.Block => {
       let base = m.stack.len()
@@ -2410,14 +2503,18 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
     },
     ExprKind.If => {
       let (next, cond) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, cond))
+      }
       require_type(cond, "Bool", p.arena[c[0]].span)?
       if m.checking {
         let (_, a) = execute(p, next, c[1])?
         if c.len() == 3 {
           let (_, b) = execute(p, next, c[2])?
           require_type(b, a.ty, p.arena[c[2]].span)?
+          return Ok((next, if a.ty == "" { b } else { a }))
         }
-        return Ok((next, a))
+        return Ok((next, unit_value()))
       }
       if truth(cond) {
         return execute(p, next, c[1])
@@ -2429,6 +2526,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
     },
     ExprKind.Match(arms) => {
       let (next, value) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, value))
+      }
       m = next
       let base = m.stack.len()
       let mut result = abstract_value("")
@@ -2440,6 +2540,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
         match arm.guard {
           Some(g) => {
             let (after, cond) = execute(p, scope, g)?
+            if after.flow != "" {
+              return Ok((after, cond))
+            }
             require_type(cond, "Bool", p.arena[g].span)?
             scope = after
             if !m.checking && !truth(cond) {
@@ -2467,11 +2570,19 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       let mut index = 0
       let mut end = 0
       let mut range = false
+      let mut inclusive = false
       match kind_of(source) {
-        Some(ExprKind.Binary("..<")) => {
+        Some(ExprKind.Binary(op)) if op == "..<" || op == "..=" => {
+          inclusive = op == "..="
           range = true
           let (next, low) = execute(p, m, source.children[0])?
+          if next.flow != "" {
+            return Ok((next, low))
+          }
           let (done, high) = execute(p, next, source.children[1])?
+          if done.flow != "" {
+            return Ok((done, high))
+          }
           m = done
           if !m.checking {
             index = match low.form { ExprKind.Lit(Literal.Int(x)) => x, _ => return Err(forbidden) }
@@ -2480,6 +2591,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
         },
         _ => {
           let (next, seq) = execute(p, m, c[1])?
+          if next.flow != "" {
+            return Ok((next, seq))
+          }
           m = next
           require_type(seq, "Array", source.span)?
           items = seq.items
@@ -2488,7 +2602,7 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       }
       let base = m.stack.len()
       m.loops += 1
-      while m.checking || index < end {
+      while m.checking || index < end || (inclusive && index == end) {
         let item = if range { atom(Literal.Int(index)) } else if m.checking { abstract_value("") } else { items[index] }
         let scope = match bind_pattern(p, m, c[0], item) { Some(bound) => bound, None => return Err(forbidden) }
         let (done, v) = execute(p, scope, c[c.len() - 1])?
@@ -2496,7 +2610,7 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
           return Ok((done, v))
         }
         m = Machine { stack: done.stack[0..<base], flow: "", ..done }
-        if m.checking || done.flow == "break" { break }
+        if m.checking || done.flow == "break" || index == end { break }
         index += 1
       }
       m.loops -= 1
@@ -2507,6 +2621,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       while true {
         if c.len() >= 2 {
           let (next, cond) = execute(p, m, c[0])?
+          if next.flow != "" {
+            return Ok((next, cond))
+          }
           m = next
           require_type(cond, "Bool", p.arena[c[0]].span)?
           if !m.checking && !truth(cond) { break }
@@ -2527,7 +2644,10 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       if m.loops == 0 {
         return Err(diag("SHK-T005", at, "break and continue must be inside a loop body (for, while or loop)"))
       }
-      if !m.checking { m.flow = if kind == ExprKind.Break { "break" } else { "continue" } }
+      if m.checking {
+        return Ok((m, abstract_value("")))
+      }
+      m.flow = if kind == ExprKind.Break { "break" } else { "continue" }
       return Ok((m, unit_value()))
     },
     ExprKind.Return if m.depth > 0 => {
@@ -2538,9 +2658,13 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       return Ok((Machine { flow: "return", ..next }, v))
     },
     ExprKind.Return | ExprKind.For(_) | ExprKind.Try | ExprKind.Closure(_, _, _, _, _, _) => return Err(forbidden),
+    ExprKind.Unary("await") if m.depth > 0 => return Err(diag("SHK-E002", at, "await requires an async fn")),
     ExprKind.Unary(op) if ["await", "yield", "defer", "errdefer"].contains(op) => return Err(unsupported(at, format("'{}' is not allowed inside a comptime block", op))),
     ExprKind.Binary(op) => {
       let (next, a) = execute(p, m, c[0])?
+      if next.flow != "" {
+        return Ok((next, a))
+      }
       if op == "&&" || op == "||" { require_type(a, "Bool", p.arena[c[0]].span)? }
       if m.checking && !["==", "!=", "&&", "||"].contains(op) {
         if a.ty == "Bool" {
@@ -2554,6 +2678,9 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
         return Ok((next, a))
       }
       let (done, b) = execute(p, next, c[1])?
+      if done.flow != "" {
+        return Ok((done, b))
+      }
       if m.checking { require_type(b, a.ty, p.arena[c[1]].span)? }
       return Ok((done, operator(done, op, a, b, at)?))
     },
@@ -2561,7 +2688,7 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       match kind_of(p.arena[c[0]]) {
         Some(ExprKind.Var(ns)) if ns.text == "Fs" => {
           let name = "Fs." + n.text
-          return Err(unsupported(at, format("{} is an async host operation: call it as `await {}(...)` inside an async fn that declares the Async effect", name, name)))
+          return Err(declaration_error(m, "SHK-E002", at, format("{} is an async host operation: call it as `await {}(...)` inside an async fn that declares the Async effect", name, name)))
         },
         _ => (),
       }
@@ -2581,6 +2708,13 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
     ids = ids.push(child)
   }
   match kind {
+    ExprKind.Call(n) if n.text == "panic" && args.len() == 1 => {
+      require_type(args[0], "String", p.arena[ids[0]].span)?
+      if m.checking {
+        return Ok((m, abstract_value("")))
+      }
+      return Err(arithmetic(at, display_value(args[0])))
+    },
     ExprKind.Call(n) => return invoke(p, m, n, args, ids),
     ExprKind.Array | ExprKind.Tuple => {
       if m.checking && kind == ExprKind.Array && !args.is_empty() {
@@ -2589,25 +2723,57 @@ fn execute_at(p: Program, state: Machine, id: Int) -> Result[(Machine, Value), D
       let ty = if kind == ExprKind.Array { "Array" } else { "@tuple" }
       return Ok((m, Value { bytes: item_bytes(args), ty, form: kind, items: args }))
     },
-    ExprKind.Record(_, _, n, keys) => {
+    ExprKind.Record(record, _, n, keys) => {
       let mut ordered: Array[String] = []
       let mut fields: Array[Value] = []
       for def in p.structs {
         if def.name.text != n.text { continue }
+        if record == ast.RecordKind.Update { require_type(args[keys.len()], n.text, p.arena[ids[keys.len()]].span)? }
         for field in def.fields {
+          let index = ordered.len()
+          ordered = ordered.push(field.name.text)
           for i in 0..<keys.len() {
             if keys[i] == field.name.text {
-              ordered = ordered.push(keys[i])
+              require_type(args[i], declared(field.ty), p.arena[ids[i]].span)?
               fields = fields.push(args[i])
             }
           }
+          if fields.len() > index + 1 {
+            return Err(unsupported(at, "duplicate field " + field.name.text))
+          }
+          if fields.len() > index { continue }
+          if record == ast.RecordKind.Update {
+            let base = args[keys.len()]
+            if m.checking { fields = fields.push(abstract_value(declared(field.ty))) }
+            else { fields = fields.push(base.items[index]) }
+          } else {
+            let default_id = match field.default_value { Some(d) => d, None => return Err(unsupported(at, "missing field " + field.name.text)) }
+            let (next, v) = execute(p, m, default_id)?
+            if next.flow != "" {
+              return Ok((next, v))
+            }
+            m = next
+            fields = fields.push(v)
+          }
         }
-        let form = ExprKind.Record(ast.RecordKind.Struct, [], n, ordered)
+        for key in keys {
+          if !ordered.contains(key) {
+            return Err(unsupported(at, "unknown field " + key))
+          }
+        }
+        let form = ExprKind.Record(ast.RecordKind.Struct, [], value_name(n.text), ordered)
         return Ok((m, Value { bytes: item_bytes(fields), ty: n.text, form, items: fields }))
       }
     },
     ExprKind.Field(n) => {
       match args[0].form {
+        ExprKind.Tuple => {
+          for i in 0..<args[0].items.len() {
+            if i.to_string() == n.text {
+              return Ok((m, args[0].items[i]))
+            }
+          }
+        },
         ExprKind.Record(_, _, _, keys) => {
           for i in 0..<keys.len() { if keys[i] == n.text {
             return Ok((m, args[0].items[i]))
@@ -2727,7 +2893,7 @@ fn materialize(st: St, v: Value) -> (St, Int) {
   }
   let name_at = Span { start: st.next, end: st.next + 1 }
   let form = match v.form {
-    ExprKind.Record(_, _, n, keys) => {
+    ExprKind.Record(record, _, n, keys) => {
       st.next += 1
       ExprKind.Record(ast.RecordKind.Validated, [], Name { span: name_at, ..n }, keys)
     },
@@ -2796,12 +2962,29 @@ pub fn evaluate_deferred(stage: Evaluated) -> Result[Evaluated, Diagnostic] {
     }
   }
   for origin in stage.deferred {
+    // Nested blocks execute in the enclosing block's lexical environment.
+    let mut nested = false
+    for outer in stage.deferred {
+      if outer != origin && outer.start <= origin.start && origin.end <= outer.end {
+        nested = true
+        break
+      }
+    }
+    if nested { continue }
     let (id, owner) = match owners.get(key(origin)) {
       Some(pair) => pair,
       None => return Err(unsupported(origin, "internal error: deferred comptime expression not found in program")),
     }
     let m = Machine { origin, owner, checking: true, stack: [], depth: 0, fuel: 200000, loops: 0, flow: "" }
-    let _ = execute(p, m, id)?
+    let (_, value) = execute(p, m, id)?
+    // A deferred tail must satisfy the enclosing function's return type.
+    for f in p.functions {
+      if f.signature.name.text != owner { continue }
+      let body = p.arena[f.body]
+      if !body.children.is_empty() && body.children[body.children.len() - 1] == id {
+        match f.signature.result { Some(t) => require_type(value, declared(t), body.span)?, None => () }
+      }
+    }
     sites = sites.push((id, m))
   }
   check_callees(p, sites)?
