@@ -217,10 +217,13 @@ fn emit(dir: &Path) -> Result<(), Failure> {
         });
     let mut dispatch = String::new();
     if providers {
-        // Only provider wrappers carry wire domain literals. Ignore strings in
-        // user code, including names of providers the program never calls.
+        // std.wire dispatches multiple domains internally. Only count callers.
         let mut domains = std::collections::BTreeSet::new();
         for f in &input.core.functions {
+            let module = &input.core.modules[f.signature.module.0].name;
+            if !module.starts_with("std.") || module == "std.wire" {
+                continue;
+            }
             for i in f.blocks.iter().flat_map(|b| &b.instructions) {
                 if let ir::core::Op::Text(domain) = &i.op
                     && matches!(
@@ -234,9 +237,6 @@ fn emit(dir: &Path) -> Result<(), Failure> {
                             | "raster"
                             | "exact"
                     )
-                    && input.core.modules[f.signature.module.0]
-                        .name
-                        .starts_with("std.")
                 {
                     domains.insert(domain);
                 }

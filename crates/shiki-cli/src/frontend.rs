@@ -205,6 +205,9 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             _ => return None,
         }
     }
+    if cmd == "build" && target.is_none() {
+        target = Some("wasm");
+    }
     host |= policy && !(target == Some("wasm") || cmd == "run" && target == Some("native"));
     // The distributed run command defaults to the interpreter.
     host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
@@ -227,7 +230,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     // Cranelift and the embedded WASI emitter directly. Package builds,
     // provider substitution and compiler-specific output still need the
     // Stage 2 package driver. Never preflight a host-only command twice.
-    #[cfg(shiki_embedded_stage2)]
+    #[cfg(any(shiki_embedded_stage2, test))]
     if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
         if host {
             return None;
@@ -296,6 +299,23 @@ mod tests {
         let mut args = line.split_whitespace().map(String::from).collect();
         normalize(&mut args);
         request(&args, false)
+    }
+
+    #[test]
+    fn build_defaults_to_wasi_with_policy() {
+        let line = "build guest.shiki --policy policy.json -o out.wasm";
+        let (args, preflight) = route(line).unwrap();
+        assert!(!preflight);
+        assert_eq!(args, line.split_whitespace().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn build_defaults_to_wasi_for_plain_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indirect.shiki");
+        std::fs::write(&path, "fn main() {}").unwrap();
+        let args = vec!["build".into(), path.to_string_lossy().into_owned()];
+        assert_eq!(request(&args, false), Some((args, false)));
     }
 
     #[test]

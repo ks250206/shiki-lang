@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -142,6 +143,19 @@ def verify_lsp(data):
     require(results[2] is None, "shutdown failed")
 
 
+def verify_calendar_dispatch(work, cli, run):
+    source = work / "calendar.shiki"
+    source.write_text(
+        'import std.time\nfn main() effects { Console } { println(time.parse("2020-01-01T00:00:00Z").unwrap().millis) }\n',
+        encoding="utf-8")
+    artifacts = work / "calendar-artifacts"
+    run(cli, "build", source, "--target", "native", "--save-temps", artifacts,
+        "-o", work / "calendar.exe")
+    runtime = (artifacts / "runtime.c").read_text(encoding="utf-8")
+    domains = set(re.findall(r"shiki_provider_v1_packet_(\w+)", runtime))
+    require(domains == {"calendar"}, f"unexpected std.time provider dispatch: {sorted(domains)}")
+
+
 def exercise(work, cli, version):
     env = environment(work)
 
@@ -214,6 +228,7 @@ def exercise(work, cli, version):
     indirect.write_text("import helper\nfn main() effects { Console } { println(helper.matches()) }\n",
                         encoding="utf-8")
     expect("true\n", cli, "run", indirect, "--target", "wasm")
+    verify_calendar_dispatch(work, cli, run)
     outputs = {"native": "app.exe" if WINDOWS else "app", "wasm": "app.wasm",
                "wasm-gc": "app_gc.wasm", "js": "app.mjs"}
     for name, expected in [("main", "42\n"), ("providers", PROVIDERS), ("typed", TYPED)]:
