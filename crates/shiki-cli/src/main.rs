@@ -290,14 +290,14 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|mir|js|wit|component|browser|core-ir] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
-       shiki run [file.shiki|directory] [--target interpreter|jit|wasm|native|gpu|js]
+       shiki run [file.shiki|directory] [--target interpreter|jit|wasm|wasm-gc|native|gpu|js]
        shiki test [file.shiki|directory] --target jit
        shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
@@ -2002,13 +2002,17 @@ fn collect_diagnostics(
     }
 }
 
-fn load(project: &Project, sources: &mut Vec<(String, String)>) -> Fallible<shiki_syntax::Program> {
+fn load(
+    project: &Project,
+    sources: &mut Vec<(String, String)>,
+    prelude: bool,
+) -> Fallible<shiki_syntax::Program> {
     let source = match &project.source {
         Some(source) => source.clone(),
         None => fs::read_to_string(&project.entry)
             .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?,
     };
-    let result = load_source(project, sources, source);
+    let result = load_source(project, sources, source, prelude);
     #[cfg(not(target_family = "wasm"))]
     if project.loose {
         return result.map_err(|mut d| {
@@ -2226,12 +2230,29 @@ fn load_source(
     project: &Project,
     sources: &mut Vec<(String, String)>,
     source: String,
+    prelude: bool,
 ) -> Fallible<shiki_syntax::Program> {
+    use shiki_interpreter::ir::prelude;
+    // `--target wasm-gc` links its prelude as a hidden module (ADR 0288).
+    let mut extra = project.extra.clone();
+    if prelude {
+        extra.push(prelude::MODULE.into());
+    }
     let result = shiki_syntax::load_package_with(
         &source,
-        &project.extra,
-        |from, name| project.resolve(from, name),
+        &extra,
+        |from, name| {
+            if prelude && name == prelude::MODULE {
+                return (0, name.into());
+            }
+            project.resolve(from, name)
+        },
         |package, module, id| {
+            if prelude && package == 0 && module == prelude::MODULE {
+                debug_assert_eq!(id, sources.len());
+                sources.push((format!("<{module}>"), prelude::SOURCE.into()));
+                return Ok(prelude::SOURCE.into());
+            }
             let path = project.module_file(package, module);
             let content = project
                 .read_module(package, module, || fs::read_to_string(&path))
@@ -2265,7 +2286,8 @@ fn execute(
     let _recording = (cmd == "profile").then(allocations::start);
     #[cfg(not(target_family = "wasm"))]
     let start = allocations::Sample::now();
-    let result = load(project, sources);
+    let wasmgc = matches!(cmd, "run" | "build") && target == Some("wasm-gc");
+    let result = load(project, sources, wasmgc);
     if all {
         let mut status = ExitCode::SUCCESS;
         let mut diags = Vec::new();
@@ -2386,6 +2408,27 @@ fn execute(
             _ => project.entry.clone(),
         })
     };
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
+        let bytes = pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?;
+        if cmd == "run" {
+            backend::wasmgc::run(&bytes).map_err(located)?;
+        } else {
+            let dest = if let Some(path) = output {
+                PathBuf::from(path)
+            } else if let Some(root) = project.package_root() {
+                let dir = root.join("target");
+                fs::create_dir_all(&dir)
+                    .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+                dir.join(project.entry.file_name().unwrap_or_default())
+                    .with_extension("wasm")
+            } else {
+                project.entry.with_extension("wasm")
+            };
+            backend::wasmgc::build(&project.entry, &dest, &bytes, json)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {

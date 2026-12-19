@@ -91,3 +91,29 @@ fn main() effects { Console } {
 [独自の操作とタスクのハンドラー](../host-effects/)では、価格の問い合わせを自分で定義し、時刻や通信をテスト時だけ差し替えます。
 
 [2 つのハンドラーを組み合わせた例](https://github.com/ks250206/shiki-lang/blob/main/examples/effects.shiki)は `shiki run examples/effects.shiki` で実行できます。
+
+## 操作の後でどこから再開するか
+
+`Ask.handle(body, handler)` の本体が `Ask(10)` を呼ぶと、その位置で本体が止まります。ハンドラーが 12 を返すと、呼び出しの結果が 12 になり、本体が一度だけ続きます。
+
+```shiki
+effect Ask(x: Int) -> Int
+
+fn body() -> Int effects { Ask, Console } {
+  defer { println("body done") }
+  Ask(10) + 1
+}
+
+fn main() effects { Console } {
+  println(Ask.handle(body, fn(x: Int) effects { Console } {
+    defer { println("handler done") }
+    x + 2
+  }))
+}
+```
+
+出力は `handler done`、`body done`、`13` の順です。ハンドラーの実行中はその対応だけが外れ、同じ操作は外側へ転送されます。本体の `defer` からも操作を呼べます。継続を保存したり、明示的に再開したりはできません。
+
+ハンドラーが `return` で代替値を返しても本体は続きます。`Err` を返した場合、本体側で `?` を使うと早期終了します。ハンドラーがトラップすると本体は再開せず、ハンドラーから本体、呼び出し元へと登録の逆順に後始末します。`errdefer` はそのスコープが `Err` またはトラップで終わるときだけ実行します。
+
+中断と再開の規則は [ADR 0280](https://github.com/ks250206/shiki-lang/blob/main/specification/0280-effect-handler-suspension-cleanup-and-stack-switching.md) を参照してください。

@@ -18,6 +18,34 @@ pub struct Function {
     pub body: Expr,
 }
 
+impl Function {
+    /// A body that lazy lowering could not lower: its failure is reported
+    /// if monomorphization reaches it (ADR 0288).
+    pub(crate) fn stub(item: Named, module: ModuleId) -> Self {
+        let span = item.span;
+        Self {
+            signature: Signature {
+                module,
+                item,
+                params: vec![],
+                result: IrTy::Unit,
+                effects: Effects::default(),
+            },
+            lifted: None,
+            captures: vec![],
+            type_params: vec![],
+            row_params: vec![],
+            obligations: vec![],
+            scopes: vec![Scope { span, parent: None }],
+            locals: Locals::default(),
+            params: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::new(span, IrTy::Unit, ExprKind::Literal(Literal::Unit)),
+        }
+    }
+}
+
 /// Collect bindings while building the body, before a Function exists.
 #[derive(Debug, Default)]
 pub struct Locals(Vec<Local>);
@@ -119,6 +147,7 @@ pub enum ExprKind {
     },
     Match(Box<Expr>, Vec<Arm>),
     Closure(FnId, Vec<LocalId>),
+    Handle(EffectOpId, Box<Expr>, Box<Expr>),
     Perform(EffectOpId, Vec<Expr>),
     /// Coerce a value of a type implementing the trait to the trait object
     /// `expr.ty` (`IrTy::Dyn`). The implementation is chosen when the
@@ -130,6 +159,9 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     /// A sequence operation of arrays, strings and views (ADR 0268).
     Seq(super::seq::SeqOp, Vec<Expr>),
+    /// A primitive of `F64`, `Char` or strings, operands left to right
+    /// (ADR 0288).
+    Intrinsic(super::intrinsic::Intrinsic, Vec<Expr>),
     /// `while condition { body }`, or `loop { body }` without a condition
     /// (#468). The value is Unit unless a `break` gives one.
     Loop {
@@ -154,6 +186,9 @@ pub enum ExprKind {
     /// `operand?` on an `Option` or a `Result`: the payload of `Some`/`Ok`,
     /// otherwise an early return of the `None`/`Err` value itself (#468).
     Try(Box<Expr>),
+    /// A runtime trap whose text is computed: the code (`SHK-R003`), one
+    /// space, then the message (ADR 0288). `unwrap`, `expect` and `panic`.
+    Trap(Box<Expr>),
 }
 
 /// A loop of the function, in source order of the loop keyword (#468).

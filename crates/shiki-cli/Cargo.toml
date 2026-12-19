@@ -137,3 +137,7 @@ path = "tests/core_js.rs"
 [[test]]
 name = "native_object"
 path = "tests/native_object.rs"
+
+[[test]]
+name = "wasmgc"
+path = "tests/wasmgc.rs"

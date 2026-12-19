@@ -102,6 +102,14 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
     let mut defs: Set = inputs.iter().copied().collect();
     for i in &b.instructions {
         let (kind, args) = match &i.op {
+            Op::Intrinsic(..)
+            | Op::Handle(..)
+            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+                return Err(Unsupported {
+                    span: i.result.span,
+                    feature: "native operation",
+                });
+            }
             Op::Literal(_) => (Kind::Total, vec![]),
             Op::CheckedAdd(a, b)
             | Op::CheckedSub(a, b)
@@ -471,6 +479,7 @@ pub fn lower_staged(program: &Verified<'_>) -> Result<Plan, Unsupported> {
 }
 
 pub fn lower_staged_with(program: &Verified<'_>, option_repr: bool) -> Result<Plan, Unsupported> {
+    core::check_portable_subset(program.program())?;
     let repr = |ty: &IrTy, span| {
         Repr::of_with(program, ty, option_repr).ok_or(Unsupported {
             span,

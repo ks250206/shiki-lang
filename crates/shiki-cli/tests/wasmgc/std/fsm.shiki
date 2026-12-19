@@ -1,0 +1,40 @@
+import std.fsm
+
+fn main() effects { Console } {
+  let ts = [
+    fsm.transition("idle", "start", "running"),
+    fsm.transition("running", "pause", "paused"),
+    fsm.transition("paused", "resume", "running"),
+    fsm.transition("running", "stop", "done"),
+  ]
+  match fsm.machine("idle", ["idle", "running", "paused", "done", "orphan"], ts) {
+    Ok(m) => {
+      println(m.step("idle", "start"))
+      println(m.step("idle", "stop"))
+      println(m.can_trigger("running", "pause"))
+      println(m.available_events("running"))
+      println(m.run(["start", "pause", "resume", "stop"]))
+      println(m.run(["start", "explode"]))
+      println(m.reachable_states())
+      println(m.unreachable_states())
+      println(m.terminal_states())
+      println(m.deadlock_states())
+      println(m.to_mermaid())
+    }
+    Err(e) => println(e),
+  }
+  println(fsm.machine("a", [], []))
+  println(fsm.machine("a", ["a", "a"], []))
+  println(fsm.machine("z", ["a"], []))
+  println(fsm.machine("a", ["a", "b"], [fsm.transition("a", "go", "b"), fsm.transition("a", "go", "a")]))
+  println(fsm.machine("a", ["a"], [fsm.transition("a", "go", "q")]))
+  println(fsm.machine("a", ["a\nb"], []))
+  let m = fsm.machine("a", ["a", "b"], [fsm.transition("a", "go", "b")])
+  match m {
+    Ok(m) => {
+      assert m.step("a", "go") == Ok("b")
+      println(m)
+    }
+    Err(e) => println(e),
+  }
+}

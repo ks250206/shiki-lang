@@ -1,0 +1,17 @@
+fn text() -> String { "a式🌙é" }
+fn main() effects { Console } {
+  let mut a = [text(), "b", "c"]
+  let alias = a
+  let s = a.view(0, 2)
+  a[0] = "new"
+  a = a.push(text())
+  println(alias)
+  println(s)
+  println(s.to_array())
+  println(a)
+  let v = (text() + text()).view(1, 7).view(1, 5)
+  println(v.len())
+  println(v.byte_len())
+  eprintln(v.to_string())
+  println(s[0])
+}

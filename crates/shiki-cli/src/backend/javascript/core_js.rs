@@ -8,6 +8,7 @@ pub(super) fn generate(
     checked: &Checked<'_>,
 ) -> Result<Fallible<Module>, Unsupported> {
     let program = ir::lower_checked_to_core(checked)?;
+    check_portable_subset(&program)?;
     let verified = ir::verify(&program).map_err(|v| Unsupported {
         span: v[0].span,
         feature: "unverified Core IR",
@@ -235,6 +236,14 @@ impl Emitter<'_> {
         let t = &i.result.ty;
         let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
         Ok(match &i.op {
+            Op::Handle(..)
+            | Op::Intrinsic(..)
+            | Op::Literal(Literal::F64(_) | Literal::Char(_)) => {
+                return Err(Unsupported {
+                    span,
+                    feature: "Core JS operation",
+                });
+            }
             Op::Literal(Literal::Unit) => "undefined".into(),
             Op::Literal(Literal::Int(n)) => format!("{n}n"),
             Op::Literal(Literal::Bool(b)) => b.to_string(),
@@ -275,7 +284,7 @@ impl Emitter<'_> {
             Op::Perform(id, args) => {
                 let Some(k) = ir::CONSOLE
                     .iter()
-                    .position(|n| *n == self.p.operations[id.0].name)
+                    .position(|n| *n == self.p.operations[id.0].item.name)
                 else {
                     return Err(Unsupported {
                         span,

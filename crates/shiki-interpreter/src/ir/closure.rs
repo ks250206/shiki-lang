@@ -62,9 +62,9 @@ impl Builder<'_, '_> {
         args: &[ast::Expr],
         scope: ScopeId,
     ) -> Result<H> {
-        let params = match &target {
+        let (params, effects) = match &target {
             hir::Dispatch::Closure(c) => match &c.ty {
-                IrTy::Function(ps, ..) if ps.len() == args.len() => ps.clone(),
+                IrTy::Function(ps, _, row) if ps.len() == args.len() => (ps.clone(), row.clone()),
                 _ => return Err(unsupported(c.span, "closure call")),
             },
             _ => return Err(unsupported(Span::default(), "dispatch")),
@@ -73,7 +73,7 @@ impl Builder<'_, '_> {
             target,
             args: self.args(args, &params, scope)?,
             types: vec![],
-            effects: Effects::default(),
+            effects,
         })
     }
 
@@ -86,6 +86,11 @@ impl Builder<'_, '_> {
             return Err(unsupported(span, "closure signature"));
         };
         // A generic function value would need its own type arguments.
+        if let Source::Item(target) = source
+            && let Some(e) = &self.headers[target.0].error
+        {
+            return Err(e.clone());
+        }
         if let Source::Item(target) = source
             && !self.headers[target.0].type_params.is_empty()
         {
@@ -126,11 +131,13 @@ impl Builder<'_, '_> {
             params: inputs.clone(),
             result: (*result).clone(),
             effects: effects.clone(),
+            error: None,
         };
         let mut child = Builder {
             checked: self.checked,
             extensions: self.extensions,
             ids: self.ids,
+            prelude: self.prelude,
             headers: self.headers,
             traits: self.traits,
             trait_ids: self.trait_ids,

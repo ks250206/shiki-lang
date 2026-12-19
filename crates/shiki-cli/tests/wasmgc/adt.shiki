@@ -1,0 +1,25 @@
+struct Pair { z: Int, a: Bool }
+enum List { Nil, Cons(Int, List) }
+fn pick(x: Option[Result[(Int, Bool), String]]) -> Int {
+  match x {
+    Some(Ok((i, true))) if i > 10 => 1,
+    Some(Ok(_)) if false => 2,
+    Some(Ok((i, _))) => i,
+    Some(Err(s)) => s.len(),
+    None => 0,
+  }
+}
+fn main() effects { Console } {
+  let p = Pair { a: true, z: 7 }
+  println(p)
+  let x: Option[Result[(Int, Bool), String]] = Some(Ok((p.z, p.a)))
+  println(x)
+  println(pick(x))
+  let list = List.Cons(2, List.Cons(3, List.Nil))
+  println(list)
+  println(match list {
+    List.Cons(i, List.Cons(j, _)) if i > j => i,
+    List.Cons(_, List.Cons(j, _)) => j,
+    _ => 0,
+  })
+}

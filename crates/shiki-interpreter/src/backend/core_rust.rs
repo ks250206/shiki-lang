@@ -13,6 +13,7 @@ impl Checked<'_> {
             feature: "main signature",
         })?;
         let p = ir::lower_reachable(self, &[name])?;
+        ir::core::check_portable_subset(&p)?;
         let verified = ir::verify(&p).map_err(|e| Unsupported {
             span: e[0].span,
             feature: "unverified Core IR",
@@ -64,6 +65,7 @@ impl Emitter<'_> {
     fn ty(&self, t: &IrTy) -> String {
         match t {
             IrTy::Unit | IrTy::Never => "()".into(),
+            IrTy::F64 | IrTy::Char => unreachable!("checked portable subset"),
             IrTy::Int => "i64".into(),
             IrTy::Bool => "bool".into(),
             IrTy::String => "Rc<str>".into(),
@@ -486,6 +488,12 @@ impl Emitter<'_> {
             format!("check({}.checked_{op}({}),{at})?", get(a), get(b))
         };
         Ok(match &instr.op {
+            Handle(..) | Intrinsic(..) | Literal(ir::Literal::F64(_) | ir::Literal::Char(_)) => {
+                return Err(Unsupported {
+                    span,
+                    feature: "Core Rust operation",
+                });
+            }
             Literal(ir::Literal::Unit) => "()".into(),
             Literal(ir::Literal::Int(i)) => format!("{i}i64"),
             Literal(ir::Literal::Bool(b)) => b.to_string(),
@@ -535,7 +543,7 @@ impl Emitter<'_> {
             Perform(id, vs) => {
                 let op = CONSOLE
                     .iter()
-                    .position(|x| *x == self.p().operations[id.0].name)
+                    .position(|x| *x == self.p().operations[id.0].item.name)
                     .ok_or(Unsupported {
                         span,
                         feature: "host operation",

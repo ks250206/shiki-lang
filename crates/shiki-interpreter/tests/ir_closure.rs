@@ -166,9 +166,12 @@ fn verifier_rejects_bad_indirect_calls() {
     let op = EffectOpId(0);
     assert!(
         invalid(|p| {
-            p.operations.push(Named {
-                name: "log".into(),
-                span: Span::default(),
+            p.operations.push(Operation {
+                item: Named {
+                    name: "log".into(),
+                    span: Span::default(),
+                },
+                signature: None,
             });
             let i = p.functions[1].blocks[0].instructions.last_mut().unwrap();
             let Op::Call { effects, .. } = &mut i.op else {
@@ -210,9 +213,12 @@ fn source_frames_match_legacy() {
 fn indirect_site_must_include_the_function_row() {
     let mut p = lower("fn apply(f: fn(Int) -> Int) -> Int { f(1) }");
     let op = EffectOpId(0);
-    p.operations.push(Named {
-        name: "log".into(),
-        span: Span::default(),
+    p.operations.push(Operation {
+        item: Named {
+            name: "log".into(),
+            span: Span::default(),
+        },
+        signature: None,
     });
     let f = &mut p.functions[0];
     f.signature.effects.operations.insert(op);

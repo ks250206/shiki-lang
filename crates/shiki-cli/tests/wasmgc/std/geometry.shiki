@@ -1,0 +1,49 @@
+import std.geometry as geo
+
+fn main() effects { Console } {
+  let a = geo.vec2(3.0, 4.0)
+  let b = geo.vec2(-1.0, 0.5)
+  println(a.norm())
+  println(a.add(b))
+  println(a.sub(b).scale(0.5))
+  println([a.dot(b), a.cross(b), a.distance(b)])
+  println(a.normalize())
+  println(geo.vec2(0.0, 0.0).normalize())
+  println(a.rotate(1.5707963267948966))
+  let u = geo.vec3(1.0, 2.0, 2.0)
+  let v = geo.vec3(0.0, 1.0, 0.0)
+  println(u.cross(v))
+  println([u.norm(), u.dot(v), u.distance(v)])
+  println(u.normalize())
+  let q = geo.quaternion_from_axis_angle(geo.vec3(0.0, 0.0, 1.0), 0.5)
+  println(q)
+  match q {
+    Ok(r) => {
+      println(r.mul(r.conjugate()))
+      println(r.rotate_vec3(geo.vec3(1.0, 0.0, 0.0)))
+    }
+    Err(e) => println(e),
+  }
+  let box = geo.bbox2(geo.vec2(0.0, 0.0), geo.vec2(2.0, 2.0))
+  println(box)
+  println(geo.bbox2(geo.vec2(3.0, 0.0), geo.vec2(2.0, 2.0)))
+  match box {
+    Ok(bb) => println([bb.contains(a), bb.contains(geo.vec2(1.0, 1.5))]),
+    Err(e) => println(e),
+  }
+  let square = [geo.vec2(0.0, 0.0), geo.vec2(4.0, 0.0), geo.vec2(4.0, 3.0), geo.vec2(0.0, 3.0)]
+  println(geo.polygon_area(square))
+  println(geo.point_in_polygon(geo.vec2(1.0, 1.0), square))
+  println(geo.point_in_polygon(geo.vec2(5.0, 1.0), square))
+  println(geo.segments_intersect(geo.vec2(0.0, 0.0), geo.vec2(2.0, 2.0), geo.vec2(0.0, 2.0), geo.vec2(2.0, 0.0)))
+  println(geo.convex_hull([geo.vec2(0.0, 0.0), geo.vec2(1.0, 1.0), geo.vec2(2.0, 0.0), geo.vec2(1.0, 0.25), geo.vec2(1.0, -1.0)]))
+  let pts = [geo.vec3(0.0, 0.0, 0.0), geo.vec3(1.0, 0.0, 0.0), geo.vec3(0.0, 3.0, 0.0), geo.vec3(0.2, 0.2, 0.2)]
+  println(geo.nearest_point(pts, geo.vec3(0.9, 0.1, 0.0)))
+  match geo.spatial_grid3d(pts, 0.5) {
+    Ok(g) => {
+      println(g.len())
+      println(g.neighbors_within(geo.vec3(0.0, 0.0, 0.0), 1.0))
+    }
+    Err(e) => println(e),
+  }
+}

@@ -3012,6 +3012,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "uuid",
+ "wasm-encoder 0.245.1",
  "wasmi",
  "wasmparser 0.245.1",
  "webpki-roots",

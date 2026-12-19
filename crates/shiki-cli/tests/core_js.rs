@@ -92,6 +92,12 @@ fn autodiff_is_selected_before_execution() {
             b"Ok([12, 10])\nOk((21, [12, 10]))\nOk([2, 2])\nOk(12)\n"
         );
     }
+    let build = cli(tmp.path(), AD, "js", "auto", "build");
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(
+        node(tmp.path(), "await (await import('./case.js')).main()"),
+        "Ok([12, 10])\nOk((21, [12, 10]))\nOk([2, 2])\nOk(12)\n"
+    );
     let refused = cli(tmp.path(), AD, "js", "core", "run");
     assert!(!refused.status.success() && refused.stdout.is_empty());
     assert_eq!(

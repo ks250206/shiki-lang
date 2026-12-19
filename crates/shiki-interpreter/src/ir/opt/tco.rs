@@ -79,7 +79,12 @@ fn candidate(f: &Function, id: FnId) -> Option<usize> {
     if f.blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .filter(|i| matches!(i.op, Op::Call { .. } | Op::Perform(..)))
+        .filter(|i| {
+            matches!(
+                i.op,
+                Op::Call { .. } | Op::Perform(..) | Op::Handle(..) | Op::Intrinsic(..)
+            )
+        })
         .count()
         != 1
     {

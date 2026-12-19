@@ -49,6 +49,7 @@ pub enum ViolationKind {
   UnknownAdt(Int),
   UnknownTrait(Int),
   UnknownEffect(Int),
+  HostOperationHandled(Int),
   UnknownVariant(Int),
   UnknownField(Int),
   SpanOutOfRange,
@@ -230,7 +231,18 @@ fn check_declarations(p: ir.Program) -> Array[Violation] {
     out = out.concat(span_check(p, Declaration.Trait(i), t.span))
   }
   for (i, e) in p.operations.iter().enumerate() {
-    out = out.concat(span_check(p, Declaration.Operation(i), e.span))
+    let d = Declaration.Operation(i)
+    out = out.concat(span_check(p, d, e.item.span))
+    match e.signature {
+      Some((params, ret)) => {
+        for t in params.push(ret) {
+          for k in ty_violations(p, t, None) {
+            out = out.push(at_declaration(d, e.item.span, k))
+          }
+        }
+      },
+      None => {},
+    }
   }
   for (i, adt) in p.adts.iter().enumerate() {
     out = out.concat(check_adt(p, Declaration.Adt(i), adt))
@@ -813,7 +825,122 @@ fn literal_ty(l: ir.Literal) -> ir.Ty {
     ir.Literal.Unit => ir.Ty.Unit,
     ir.Literal.Int(_) => ir.Ty.Int,
     ir.Literal.Bool(_) => ir.Ty.Bool,
+    ir.Literal.F64(_) => ir.Ty.F64,
+    ir.Literal.Char(_) => ir.Ty.Char,
   }
+}
+
+// The type of a definition, without using it.
+fn peek(c: Check, v: Int) -> Option[ir.Ty] {
+  match c.defs.get(v) {
+    Some((_, t)) => Some(t),
+    None => None,
+  }
+}
+
+fn is_ordered(t: Option[ir.Ty]) -> Bool {
+  match t {
+    Some(ir.Ty.F64) => true,
+    Some(ir.Ty.Char) => true,
+    _ => false,
+  }
+}
+
+// One kind of the intrinsic table as a type, with `any` for `Any`.
+fn kind_ty(k: String, any: ir.Ty) -> ir.Ty {
+  if k == "Unit" {
+    ir.Ty.Unit
+  } else if k == "Int" {
+    ir.Ty.Int
+  } else if k == "Bool" {
+    ir.Ty.Bool
+  } else if k == "F64" {
+    ir.Ty.F64
+  } else if k == "Char" {
+    ir.Ty.Char
+  } else if k == "String" {
+    ir.Ty.String
+  } else if k == "Bytes" {
+    ir.Ty.Array(ir.Ty.Int)
+  } else {
+    any
+  }
+}
+
+// `intrinsic::opaque`: whether `t` holds a function, environment, trait
+// object, open parameter or Never, which the structural intrinsics refuse.
+fn opaque(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty]) -> (Bool, Array[ir.Ty]) {
+  match t {
+    ir.Ty.Function(_, _, _) => (true, seen),
+    ir.Ty.Environment(_) => (true, seen),
+    ir.Ty.Dyn(_, _) => (true, seen),
+    ir.Ty.Param(_) => (true, seen),
+    ir.Ty.Never => (true, seen),
+    ir.Ty.Array(e) => opaque(p, e, seen),
+    ir.Ty.Slice(e) => opaque(p, e, seen),
+    ir.Ty.Adt(id, args) => {
+      if seen.contains(t) {
+        return (false, seen)
+      }
+      let mut seen = seen.push(t)
+      let adt = match p.adts.get(id) {
+        Some(a) => a,
+        None => return (true, seen),
+      }
+      let mut fields: Array[ir.Field] = []
+      match adt.shape {
+        ir.Shape.Record(fs) => {
+          fields = fs
+        },
+        ir.Shape.Enum(vs) => {
+          for variant in vs {
+            fields = fields.concat(variant.fields)
+          }
+        },
+      }
+      for f in fields {
+        let (found, more) = opaque(p, subst(f.ty, args), seen)
+        seen = more
+        if found {
+          return (true, seen)
+        }
+      }
+      (false, seen)
+    },
+    _ => (false, seen),
+  }
+}
+
+// Fixed operand types, or one shared type `T` without functions for the
+// structural intrinsics (ADR 0288).
+fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[Int], t: ir.Ty, result: Int) -> Array[Report] {
+  let r = Some(result)
+  let (kinds, out_kind, _) = match ir.intrinsic(name) {
+    Some(k) => k,
+    None => return uses(c, b, position, args),
+  }
+  let generic = kinds.get(0) == Some("Any")
+  let first = match args.get(0) {
+    Some(v) => peek(c, v),
+    None => None,
+  }
+  let any = match first {
+    Some(ft) => if generic { ft } else { ir.Ty.Unit },
+    None => ir.Ty.Unit,
+  }
+  let mut out: Array[Report] = []
+  // `value.nests` takes any type.
+  if generic && name != "value.nests" {
+    let (found, _) = opaque(c.program, any, [])
+    if found {
+      out = out.concat(shape(args.get(0), "value without functions", any))
+    }
+  }
+  let mut params: Array[ir.Ty] = []
+  for k in kinds {
+    params = params.push(kind_ty(k, any))
+  }
+  out.concat(args_against(c, b, position, args, params, r)).concat(same(r, kind_ty(out_kind, any), t))
 }
 
 fn is_sequence(t: ir.Ty) -> Bool {
@@ -839,13 +966,14 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
     ir.Op.Not(x) => expect(c, b, position, x, ir.Ty.Bool).concat(same(r, ir.Ty.Bool, t)),
     ir.Op.Compare(cmp, x, y) => {
       // Orderings take Ints; equality takes two scalars of one type.
-      let rs = if ir.is_ordering(cmp) {
+      // `F64` and `Char` order too (ADR 0288).
+      let rs = if ir.is_ordering(cmp) && !is_ordered(peek(c, x)) {
         expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int))
       } else {
         let (left, us) = use_value(c, b, position, x)
         match left {
           Some(lt) => {
-            let scalar = lt == ir.Ty.Unit || lt == ir.Ty.Int || lt == ir.Ty.Bool
+            let scalar = lt == ir.Ty.Unit || lt == ir.Ty.Int || lt == ir.Ty.Bool || lt == ir.Ty.F64 || lt == ir.Ty.Char
             let bad = if scalar { [] } else { shape(Some(x), "scalar", lt) }
             us.concat(bad).concat(expect(c, b, position, y, lt))
           },
@@ -858,7 +986,56 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
       rs.concat(same(r, ir.Ty.Bool, t))
     },
     ir.Op.Call(target, args, row) => check_call(c, b, position, target, args, row, t, result),
-    ir.Op.Perform(e, args) => uses(c, b, position, args).concat(performed(c, e)),
+    ir.Op.Handle(e, body, handler) => {
+      let (known, reports) = effect_known(c, e)
+      let mut out = reports
+      let sig = if known { c.program.operations[e].signature } else { None }
+      if known && sig.is_none() {
+        out = out.concat(report(None, ViolationKind.HostOperationHandled(e)))
+      }
+      for (v, is_body) in [(body, true), (handler, false)] {
+        let (found, rs) = use_value(c, b, position, v)
+        out = out.concat(rs)
+        match found {
+          Some(ir.Ty.Function(params, res, row)) => {
+            if is_body {
+              out = out.concat(arity(r, 0, params.len())).concat(same(r, res, t))
+            } else {
+              match sig {
+                Some((expected, ret)) => {
+                  out = out.concat(arity(Some(v), expected.len(), params.len()))
+                  if expected.len() == params.len() {
+                    for (i, a) in expected.iter().enumerate() {
+                      out = out.concat(same(Some(v), a, params[i]))
+                    }
+                  }
+                  out = out.concat(same(Some(v), ret, res))
+                },
+                None => {},
+              }
+            }
+            for op in ir.ascending(row.operations) {
+              if !is_body || op != e {
+                out = out.concat(declared_by_caller(c, op))
+              }
+            }
+          },
+          Some(other) => {
+            out = out.concat(shape(Some(v), "function", other))
+          },
+          None => {},
+        }
+      }
+      out
+    },
+    ir.Op.Perform(e, args) => {
+      let sig = if ir.below(e, c.program.operations.len()) { c.program.operations[e].signature } else { None }
+      let rs = match sig {
+        Some((params, ret)) => args_against(c, b, position, args, params, r).concat(same(r, ret, t)),
+        None => uses(c, b, position, args),
+      }
+      rs.concat(performed(c, e))
+    },
     ir.Op.Record(fields) => check_record(c, b, position, fields, t, result),
     ir.Op.Field(v, field) => {
       let (found, rs) = use_value(c, b, position, v)
@@ -1010,6 +1187,7 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
     },
     ir.Op.Closure(f, env) => check_closure(c, b, position, f, env, t, r),
     ir.Op.MakeDyn(value, methods) => check_make_dyn(c, b, position, value, methods, t, result),
+    ir.Op.Intrinsic(name, args) => check_intrinsic(c, b, position, name, args, t, result),
   }
 }
 
@@ -1870,6 +2048,7 @@ fn operands(op: ir.Op) -> Array[Int] {
         ir.Callee.Dyn(v, _) => [v].concat(args),
       }
     },
+    ir.Op.Handle(_, body, handler) => [body, handler],
     ir.Op.Perform(_, vs) => vs,
     ir.Op.Variant(_, vs) => vs,
     ir.Op.Array(vs) => vs,
@@ -1889,6 +2068,7 @@ fn operands(op: ir.Op) -> Array[Int] {
     ir.Op.Closure(_, v) => [v],
     ir.Op.Capture(v, _) => [v],
     ir.Op.MakeDyn(v, _) => [v],
+    ir.Op.Intrinsic(_, vs) => vs,
     ir.Op.View(x, y, z) => [x, y, z],
     ir.Op.Update(x, y, z) => [x, y, z],
   }
@@ -2079,6 +2259,7 @@ pub fn kind_text(k: ViolationKind) -> String {
     ViolationKind.UnknownFunction(f) => "UnknownFunction(f" + ir.index_text(f) + ")",
     ViolationKind.UnknownAdt(a) => "UnknownAdt(a" + ir.index_text(a) + ")",
     ViolationKind.UnknownTrait(t) => "UnknownTrait(tr" + ir.index_text(t) + ")",
+    ViolationKind.HostOperationHandled(e) => "HostOperationHandled(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownEffect(e) => "UnknownEffect(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownVariant(v) => "UnknownVariant(#" + ir.index_text(v) + ")",
     ViolationKind.UnknownField(f) => "UnknownField(." + ir.index_text(f) + ")",
