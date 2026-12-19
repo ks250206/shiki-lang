@@ -182,6 +182,18 @@ printf 'fn main() effects { Console } { println(42) }\n' | ./stage1 build --stdi
 
 モジュールの例は 25 を表示します。`--emit core|core-json|clif|obj|exe` で出力を選べます（既定は `exe`）。CLIF では Shiki の ABI 計画に続いてホストの Cranelift 命令列を表示します。実行ファイルとオブジェクトには `-o` が必要です。リンクには `--cc`、`--target-env host|msvc`、`--staging-prefix` を指定できます。作業場所は出力先と同じファイルシステムにしてください。呼び出し元の権限で実行するため、信頼できるソースとリンカーを使ってください。 [ADR 0297](https://github.com/ks250206/shiki-lang/blob/main/specification/0297-self-hosted-native-codegen-and-cli.md)
 
+### Stage 1 のビルドを比較する
+
+`stage1 build ENTRY -o OUT --save-temps DIR` は、未使用の DIR にソース全文を含む Core JSON、Core テキスト、オブジェクト、C ランタイムと対象 OS を残します。出力と同じファイルシステムを使ってください。リポジトリ直下から次のように比較できます。a と b は新規ディレクトリです。
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki a --name out_a
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki b --name out_b
+python3 scripts/selfhost_determinism.py compare a b
+```
+
+JSON にサイズと SHA-256、または最初に異なる段階と 0 起算のバイト位置を表示します。不一致の終了値は 1 です。コンパイラ自身はまだ Core への変換で停止します。[ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
+
 ## Cranelift JIT
 
 `shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。属性なしの `@test` は `--timeout-ms` で制限できます。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。

@@ -10,7 +10,7 @@ import lower
 import native_clif
 import parser
 import resolve
-import std.process
+import determinism
 
 fn parent(path: String) -> String {
   let parts = path.replace("\\", "/").split("/")
@@ -43,7 +43,7 @@ async fn load(entry: String) -> Result[Package, String] effects { Async, FileSys
       }
       let source = if entry == "-" { await Cli.stdin()? } else { await Fs.read_text(path)? }
       sources = sources.push((key, source))
-      files = files.push((path, source))
+      files = files.push((determinism.relative(path, parent(entry)), source))
       let tree = parser.parse_syntax(source).map_err(fn(d) { ast.diagnostic(d) })?
       if entry != "-" {
         for imp in tree.imports.iter().rev() { pending = pending.push(imp.path) }
@@ -82,12 +82,13 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   let mut cc = "cc"
   let mut target = "host"
   let mut prefix = ""
+  let mut save = ""
   let mut emit = "exe"
   let mut i = 1
   while i < args.len() {
     let arg = args[i]
     i += 1
-    if ["-o", "--cc", "--target-env", "--staging-prefix", "--emit"].contains(arg) {
+    if ["-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit"].contains(arg) {
       let value = args.get(i).ok_or("missing value for " + arg)?
       i += 1
       match arg {
@@ -95,6 +96,7 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
         "--cc" => { cc = value },
         "--target-env" => { target = value },
         "--staging-prefix" => { prefix = value },
+        "--save-temps" => { save = value },
         _ => { emit = value },
       }
     } else if entry == "" && (!arg.starts_with("-") || arg == "-" || arg == "--stdin") {
@@ -109,13 +111,15 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   if action == "run" && (emit != "exe" || out != "") {
     return Err("run requires executable output in a temporary directory")
   }
+  if save != "" && (action != "build" || emit != "exe" || save == out) {
+    return Err("--save-temps requires build and a separate new directory")
+  }
   let pkg = await load(entry)?
   if action == "check" {
     let _ = check.check_package(pkg.sources).map_err(problem)?
     return Ok(())
   }
   let program = lower.package(pkg.sources).map_err(problem)?
-  let plan = native_clif.describe(program)?
   if out.to_lower().ends_with(".shiki") || out == entry {
     return Err("SHK-B002 refusing source output")
   }
@@ -141,14 +145,15 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
     }
     return Ok(())
   }
+  let plan = native_clif.describe(program)?
   if action == "run" {
     let dir = await Fs.create_temp_dir(prefix)?
     defer {
       let _ = await Fs.remove_temp(dir)
     }
     let exe = dir + "/app.exe"
-    (await link.build(request, ["link", exe, cc, target, prefix]))?
-    let result = await process.run(process.command(exe))?
+    (await link.build(request, ["link", exe, cc, target, prefix, emit, plan]))?
+    let result = await Process.spawn(exe, [], "", [], "")?
     print(result.stdout)
     if result.stderr != "" { await Cli.stderr(result.stderr)? }
     if result.code != 0 { await Cli.exit(result.code) }
@@ -157,5 +162,7 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   if out == "" && emit != "clif" {
     return Err("missing -o output")
   }
-  await link.build(request, ["link", out, cc, target, prefix, emit, plan])
+  let mut options = ["link", out, cc, target, prefix, emit, plan]
+  if save != "" { options = options.push(save).push(dump.core(program)) }
+  await link.build(request, options)
 }

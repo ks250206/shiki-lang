@@ -129,6 +129,18 @@ printf 'fn main() effects { Console } { println(42) }\n' | ./stage1 build --stdi
 
 The module example prints 25. Choose `--emit core|core-json|clif|obj|exe` (default `exe`). CLIF includes the Shiki ABI plan followed by the host Cranelift listing. Executables and objects require `-o`. Use `--cc`, `--target-env host|msvc` and `--staging-prefix` to configure linking on the host. Keep staging on the output filesystem. This compiler runs with the caller’s privileges. Use trusted sources and linker commands. [ADR 0297](https://github.com/ks250206/shiki-lang/blob/main/specification/0297-self-hosted-native-codegen-and-cli.md)
 
+### Compare Stage 1 builds
+
+`stage1 build ENTRY -o OUT --save-temps DIR` retains Core JSON including source text, the Core dump, object, C runtime and target in a new directory on the output filesystem. From the repository root, use two fresh directories for the captures.
+
+```sh
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki a --name out_a
+python3 scripts/selfhost_determinism.py capture ./stage1 examples/modules/main.shiki b --name out_b
+python3 scripts/selfhost_determinism.py compare a b
+```
+
+The JSON report gives byte counts and SHA-256 hashes or the earliest differing stage and zero-based byte offset. A mismatch exits with status 1. The compiler itself still fails Core lowering. [ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
+
 ## Cranelift JIT
 
 `shiki run --target jit` and `shiki test --target jit` lower the whole checked program to Core IR, verify it, compile it to machine code with Cranelift and only then run it ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)). The default `shiki run` and `shiki test` are unchanged. The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Plain `@test` functions accept `--timeout-ms`. Exit codes, text and `--format json` diagnostics (code, message, UTF-8 byte span, and the `SHIKI_BACKTRACE` backtrace) and `shiki test` reports match the interpreter.

@@ -70,7 +70,12 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
                     .unwrap());
                 }
                 "Process.spawn" => {
-                    let output = std::process::Command::new(arg(0))
+                    let mut command = std::process::Command::new(arg(0));
+                    for pair in items(&a[3]) {
+                        let V::Variant(_, fields, _) = pair else { unreachable!() };
+                        command.env(text(&fields[0]), text(&fields[1]));
+                    }
+                    let output = command
                         .args(items(&a[1]).iter().map(text))
                         .output()?;
                     return Ok(V::record(

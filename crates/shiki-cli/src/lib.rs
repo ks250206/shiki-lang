@@ -75,6 +75,12 @@ fn emit(dir: &Path) -> Result<(), Failure> {
     if let Some(text) = clif {
         write(dir, "program.clif", text.as_bytes())?;
     }
+    let target = if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        std::env::consts::OS
+    };
+    write(dir, "target", target.as_bytes())?;
     write(dir, "program.o", &bytes)?;
     write(dir, "runtime.c", shiki_rt::c_runtime_source().as_bytes())
 }

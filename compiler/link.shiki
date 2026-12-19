@@ -1,6 +1,6 @@
 module link
 
-import std.process
+import determinism
 
 extern "C" fn shiki_emit_v1(directory: Array[Int]) -> Int effects { Unsafe }
 
@@ -42,7 +42,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   }
   (await Fs.write_text(dir + "/core.json", source))?
   let cc = args.get(2).ok_or("SHK-B002 missing linker")?
-  let mode = if args.len() == 7 { args[5] } else { "exe" }
+  let mode = if args.len() >= 7 { args[5] } else { "exe" }
   if mode == "clif" { await Fs.write_text(dir + "/emit-clif", "")? }
   match await shiki_emit_v1(scalars(dir)) {
     Err(message) => return Err("SHK-B002 compiler FFI: " + message),
@@ -71,12 +71,13 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   if args.get(3) == Some("msvc") {
     flags = flags.push("-Wl,/STACK:16777216")
   }
-  let mut cmd = process.args(process.command(cc), flags)
-  let vars = await Env.list()?
-  for pair in vars {
-    cmd = process.with_env(cmd, pair.0, pair.1)
+  let mut vars = await Env.list()?
+  if args.len() >= 7 {
+    let target = await Fs.read_text(dir + "/target")?
+    flags = flags.concat(determinism.flags(dir, target))
+    vars = vars.push(("ZERO_AR_DATE", "1")).push(("SOURCE_DATE_EPOCH", "0"))
   }
-  match await process.run(cmd) {
+  match await Process.spawn(cc, flags, "", vars, "") {
     Err(message) => return Err("SHK-B002 cannot run " + cc + ": " + message),
     Ok(output) => if output.code != 0 {
       return Err("SHK-B002 linker exit " + output.code.to_string() + ": " + output.stderr)
@@ -86,6 +87,14 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   let meta = await Fs.metadata(exe)?
   if meta.kind != "file" || meta.size == 0 {
     return Err("SHK-B002 invalid linker output")
+  }
+  if args.len() == 9 {
+    if await Fs.exists(args[7])? {
+      return Err("SHK-B002 capture directory already exists")
+    }
+    (await Fs.write_text(dir + "/core.txt", args[8]))?
+    (await Fs.rename(dir, args[7]))?
+    return await Fs.rename(args[7] + "/program.exe", out)
   }
   await Fs.rename(exe, out)
 }

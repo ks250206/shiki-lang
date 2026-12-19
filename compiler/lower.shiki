@@ -528,8 +528,20 @@ fn repeat(cx: Context, s: State, at: ir.Span, c: Array[Int], label: String) -> O
 fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
   if let Ty.Adt(index, _) = ty {
     if let ir.Shape.Enum(vs) = cx.p.table.items[index].shape {
+      let tag = match name.split_once(".") {
+        Some(_) => {
+          let parts = name.split(".")
+          let owner = parts[parts.len() - 2]
+          let declared = cx.p.table.items[index].item.name
+          if declared != owner && !declared.ends_with("::" + owner) {
+            return None
+          }
+          parts[parts.len() - 1]
+        },
+        None => name,
+      }
       for i in 0..<vs.len() {
-        if vs[i].item.name == name {
+        if vs[i].item.name == tag {
           return Some(i)
         }
       }
@@ -773,9 +785,10 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
   let head = pattern(cx, id)
   if let ast.Pattern.Lit(l) = head {
     let mut cond = d.id
-    if d.ty == Ty.Int {
+    if d.ty == Ty.Int || d.ty == Ty.Char || d.ty == Ty.String {
       let (next, v) = literal(s, at, l)?
-      let (end, eq) = cfg.emit(next, at, Ty.Bool, Op.Compare("eq", d.id, v))
+      let op = if d.ty == Ty.String { Op.Intrinsic("value.eq", [d.id, v]) } else { Op.Compare("eq", d.id, v) }
+      let (end, eq) = emit(cx, next, at, Ty.Bool, op)?
       s = end
       cond = eq
     } else if d.ty != Ty.Bool {
@@ -1189,6 +1202,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       "to_array" => Op.Own(vs[0]),
       "to_upper" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
+      "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyInt => Op.Intrinsic("int.to_f64", vs),
       _ if inferred(cx, c[0])? == types.Ty.TyChar && ir.intrinsic("char." + n.text).is_some() => Op.Intrinsic("char." + n.text, vs),
       _ if inferred(cx, c[0])? == types.Ty.TyF64 && ir.intrinsic("f64." + n.text).is_some() => Op.Intrinsic("f64." + n.text, vs),
