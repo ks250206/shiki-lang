@@ -381,7 +381,10 @@ const SHARED_METHOD_DOCS = {
   // String & Char
   byte_len: { ja: 'UTF-8 エンコード時のバイト長を返します。', en: 'Returns the UTF-8 byte length.' },
   chars: { ja: 'Unicode スカラー値のイテレータを返します。', en: 'Returns an iterator over Unicode scalar Char values.' },
-  char_indices: { ja: '(UTF-8 バイト位置, Char) のイテレータを返します。', en: 'Returns an iterator of (UTF-8 byte offset, Char) pairs.' },
+  char_indices: { ja: '(文字位置, Char) のイテレータを返します。位置は Unicode スカラー値を 0 から数えます。', en: 'Returns an iterator of (character index, Char) pairs, counting Unicode scalar values from zero.' },
+  is_xid_start: { ja: 'Unicode の XID_Start に該当すれば true。Shiki が先頭に許す _ は含みません。', en: 'Returns true for Unicode XID_Start characters. Shiki separately allows a leading underscore.' },
+  is_xid_continue: { ja: 'Unicode の XID_Continue に該当すれば true。識別子の後続に使える _ や ASCII 数字も含みます。', en: 'Returns true for Unicode XID_Continue characters, including underscores and ASCII digits.' },
+  char_byte_indices: { ja: '(UTF-8 バイト位置, Char) のイテレータを返します。', en: 'Returns an iterator of (UTF-8 byte offset, Char) pairs.' },
   lines: { ja: '改行で分割した行の配列またはイテレータを返します。', en: 'Splits the string into lines.' },
   split: { ja: '区切り文字列で分割した配列を返します。', en: 'Splits by the delimiter into an Array of Strings.' },
   rsplit: { ja: '末尾側から区切り文字列で分割します。', en: 'Splits from the right by the delimiter.' },
