@@ -85,7 +85,14 @@ extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
 
 fn object_module() -> ObjectModule {
     let isa = native_codegen::object_isa().unwrap();
-    assert!(isa.flags().is_pic());
+    assert_eq!(
+        isa.flags().is_pic(),
+        !cfg!(all(
+            target_arch = "x86_64",
+            target_os = "windows",
+            target_env = "msvc"
+        ))
+    );
     ObjectModule::new(ObjectBuilder::new(isa, "scalar", default_libcall_names()).unwrap())
 }
 fn object(v: &ir::Verified<'_>) -> String {
