@@ -68,7 +68,7 @@ fn build() {
     let library = dir.path().join("libshiki_compiler.rlib");
     fs::copy(source_library, &library).unwrap();
     use sha2::{Digest, Sha256};
-    let mut rustc = Command::new("rustc");
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
     rustc.env(
         "SHIKI_BRIDGE_SHA256",
         format!("{:x}", Sha256::digest(fs::read(&library).unwrap())),

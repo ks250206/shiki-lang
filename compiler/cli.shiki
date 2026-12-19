@@ -39,7 +39,7 @@ async fn load(entry: String) -> Result[Package, String] effects { Async, FileSys
       let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
       if key != "@" {
         let base = key.replace(".", "/")
-        logical = if await Fs.exists(parent(entry) + base + ".shiki")? { base + ".shiki" } else { base + "/mod.shiki" }
+        logical = if await Fs.exists(parent(entry) + base + ".shiki")? { base + ".shiki" } else if await Fs.exists(parent(entry) + base + "/mod.shiki")? { base + "/mod.shiki" } else { continue }
         path = parent(entry) + logical
       }
       let source = if entry == "-" { await Cli.stdin()? } else { await Fs.read_text(path)? }
@@ -146,8 +146,8 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
     Err(d) => return Err(problem(d)),
   }
   }
-  if out.to_lower().ends_with(".shiki") || out == entry {
-    return Err("SHK-B002 refusing source output")
+  if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
+    return Err("SHK-B002 refusing source or ambiguous output path")
   }
   if prefix == "" { prefix = parent(out) + ".shiki" }
   let request = if emit == "core" { "" } else { core_json.request(program, files, bootstrap) }
