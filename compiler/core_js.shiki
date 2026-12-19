@@ -387,6 +387,9 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   let name = quote(display_name(item.name))
   let mut m = line(start, s, "function $f" + ir.index_text(id) + "(parent,...args) {")
   m = line(m, s, "let ctx, pc=0, handler, pending, trapped=false; const r=[];")
+  if item.name == "std::bench::black_box" {
+    m = line(m, s, "benchSink.set(benchSink, args[0]);")
+  }
   m = copy(e, m, s, 0, "...args")
   m = line(m, s, "for (;;) { try {")
   m = line(m, s, "if (!ctx) { ctx=enter(parent," + site(s) + "); ctx.name=" + name + "; }")
@@ -534,7 +537,7 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
       types.Ty.TyOption(_) => " if (status?.tag === 'None') fail(" + site(span) + ", 'SHK-R011', 'main returned None');",
       _ => "",
     }
-    m = Module { main: Some("const status = await " + id + "(root());" + failure), ..m }
+    m = Module { main: Some("const status = " + id + "(root());" + failure), ..m }
     // A result without a JavaScript view keeps main out of the exports.
     if result.is_none() {
       return Ok(m)
@@ -621,7 +624,7 @@ pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
       ast.Visibility.Public => true,
       _ => false,
     }
-    if hir.is_ghost(f.function) || f.decl.file != 0 || !(name == "main" || public && !name.contains("@")) {
+    if hir.is_ghost(f.function) || (f.decl.file != 0 && name != "main") || !(name == "main" || public && !name.contains("@")) {
       continue
     }
     let span = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }
