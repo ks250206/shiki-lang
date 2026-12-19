@@ -1,0 +1,40 @@
+[package]
+name = "shiki-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary"]
+crypto = ["dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
+pattern = ["dep:regex", "dep:serde_json"]
+calendar = ["dep:jiff"]
+compress = ["dep:flate2"]
+raster = ["dep:image"]
+exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
+formats = ["dep:serde_json", "dep:toml", "dep:serde-saphyr"]
+binary = ["dep:encoding_rs"]
+
+[dependencies]
+encoding_rs = { version = "0.8", optional = true }
+regex = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
+num-bigint = { version = "0.4", optional = true }
+num-rational = { version = "0.4", optional = true }
+num-traits = { version = "0.2", optional = true }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"], optional = true }
+toml = { version = "1.1", optional = true }
+serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"], optional = true }
+hmac = { version = "0.12", optional = true }
+hkdf = { version = "0.12", optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize", "fast", "signature"], optional = true }
+zeroize = { version = "1", optional = true }

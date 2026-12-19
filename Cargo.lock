@@ -3026,6 +3026,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "shiki-providers"
+version = "1.44.0-dev"
+dependencies = [
+ "aes-gcm",
+ "ed25519-dalek",
+ "encoding_rs",
+ "flate2",
+ "hkdf",
+ "hmac",
+ "image",
+ "jiff",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "pbkdf2",
+ "regex",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "shiki-rt"
 version = "1.44.0-dev"
 
