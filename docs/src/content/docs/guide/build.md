@@ -70,6 +70,16 @@ Apple M4 Max、macOS 27.2.1 で小規模例を各 25 回測定しました。CLI
 
 既定の native と `--target native --release` は従来の Rust/LLVM 経路を使います。`--release` と `--pipeline core` は併用できません。WASI の手順は変わりません。
 
+### Shiki から Core をリンクする
+
+開発用の例は今回の実行に必要なポリシーを作り、Shiki の `link` を起動します。Shiki が `core.json` を書き、作業ディレクトリだけを `shiki_emit_v1` に渡して C99 ドライバーを実行し、成功時に出力をアトミックに置き換えます。Python は不要です。信頼できるチェックアウト、出力先、コンパイラライブラリ（macOS は `libshiki_compiler.dylib`、Linux は `libshiki_compiler.so`、Windows は `shiki_compiler.dll`）を使ってください。`CC` は単一の実行ファイルで、既定は `cc`、Windows は `clang` です。Windows では出力名を `demo.exe` にします。Core のエラーは `SHK-B001`、ABI・リンク・ファイル操作のエラーは `SHK-B002` です。 ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
+
+```sh
+cargo build -p shiki-cli
+cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
+./demo
+```
+
 ## Rust・WASI の出力経路を選ぶ
 
 `run` と `build` の `--target native` と `--target wasm` では、既定の `--pipeline auto` が `main` から到達する関数を検証済み Core IR から Rust に変換します。配列のビューは更新前の値を保持し、契約違反や範囲外アクセスでも `defer` と `errdefer` を逆順に実行します。
@@ -84,17 +94,6 @@ shiki build square.shiki --target wasm --pipeline legacy -o square.wasm
 ## 従来の経路での最適化を確認する
 
 以下の `--explain` は従来の出力器の判定を示します。実際にその経路で比較するには `--pipeline legacy` を指定します。
-### Shiki から Core をリンクする
-
-開発用の例は今回の実行に必要なポリシーを作り、Shiki の `link` を起動します。Shiki が `core.json` を書き、作業ディレクトリだけを `shiki_emit_v1` に渡して C99 ドライバーを実行し、成功時に出力をアトミックに置き換えます。Python は不要です。信頼できるチェックアウト、出力先、コンパイラライブラリ（macOS は `libshiki_compiler.dylib`、Linux は `libshiki_compiler.so`、Windows は `shiki_compiler.dll`）を使ってください。`CC` は単一の実行ファイルで、既定は `cc`、Windows は `clang` です。Windows では出力名を `demo.exe` にします。Core のエラーは `SHK-B001`、ABI・リンク・ファイル操作のエラーは `SHK-B002` です。 ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
-
-```sh
-cargo build -p shiki-cli
-cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
-./demo
-```
-
-## ネイティブコードが速い経路に入ったかを確かめる
 
 スカラー、単位付きの量（`Quantity[F64, Meter]` など。温度の目盛りを除く）、平らな配列、タプル、フィールドがこれらの値か別の構造体である構造体、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。
 

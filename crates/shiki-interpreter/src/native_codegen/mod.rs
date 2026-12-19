@@ -149,7 +149,7 @@ fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi
     Ok(plan)
 }
 
-/// Private slot-helper convention shared by generated code and `values.c`
+/// Private slot-helper convention shared by generated code and `shiki-rt`
 /// (site move/borrow masks, entry-borrow flags, `shiki_rt_finish` arity).
 /// The AOT frame table carries it next to the ABI version (ADR 0287).
 pub const SLOT_VERSION: u32 = 2;

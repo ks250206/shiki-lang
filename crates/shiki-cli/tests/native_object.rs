@@ -734,7 +734,16 @@ fn forged_abi_is_rejected_before_linking() {
     let bytes = fs::read(dir.join("app.o")).unwrap();
     validation::validate(&bytes).unwrap();
     let file = object::File::parse(&*bytes).unwrap();
-    for name in ["shiki_program_abi_version", "shiki_program_frames"] {
+    let abi = shiki_rt::SHIKI_RT_ABI_VERSION;
+    for (name, offset, expected) in [
+        ("shiki_program_abi_version", 0, abi),
+        ("shiki_program_frames", 0, abi),
+        (
+            "shiki_program_frames",
+            4,
+            shiki_interpreter::native_codegen::SLOT_VERSION,
+        ),
+    ] {
         let sym = file
             .symbols()
             .find(|s| {
@@ -744,10 +753,10 @@ fn forged_abi_is_rejected_before_linking() {
             })
             .unwrap();
         let section = file.section_by_index(sym.section_index().unwrap()).unwrap();
-        let at = (section.file_range().unwrap().0 + sym.address() - section.address()) as usize;
+        let at =
+            (section.file_range().unwrap().0 + sym.address() - section.address()) as usize + offset;
         let mut forged = bytes.clone();
         forged[at..at + 4].copy_from_slice(&99u32.to_ne_bytes());
-        let expected = shiki_rt::SHIKI_RT_ABI_VERSION;
         assert_eq!(
             validation::validate(&forged).unwrap_err(),
             format!("native ABI mismatch: expected {expected}, found 99 ({name})")
@@ -856,7 +865,13 @@ fn startup_rejects_incompatible_program_before_entry() {
     let cc = c_driver();
     let expected = shiki_rt::SHIKI_RT_ABI_VERSION;
     assert_eq!(expected, 3);
-    for (program_abi, frames_abi) in [(99, 99), (expected, 99)] {
+    let slots = shiki_interpreter::native_codegen::SLOT_VERSION;
+    assert_eq!(slots, 2);
+    for (program_abi, frames_abi, slot_version, expected) in [
+        (99, expected, slots, expected),
+        (expected, 99, slots, expected),
+        (expected, expected, 99, slots),
+    ] {
         fs::write(
             dir.join("stub.c"),
             format!(
@@ -864,7 +879,7 @@ fn startup_rejects_incompatible_program_before_entry() {
 #include <stdint.h>
 #include <stdio.h>
 const uint32_t shiki_program_abi_version = {program_abi};
-const uint32_t shiki_program_frames[] = {{{frames_abi},0,0}};
+const uint32_t shiki_program_frames[] = {{{frames_abi},{slot_version},0,0}};
 uint32_t shiki_program_main(void *ctx, int64_t *out) {{ puts("entered"); return 0; }}
 "#
             ),

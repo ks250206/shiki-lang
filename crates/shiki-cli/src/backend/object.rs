@@ -135,7 +135,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let sources = vec![("式.shiki".into(), "fn main() {}".into())];
-        let frames = vec![Frame {
+        let frames = vec![native_codegen::Frame {
             function: shiki_interpreter::ir::FnId(0),
             name: "main".into(),
             span: Span {
@@ -181,7 +181,7 @@ extern U shiki_rt_enter(Context *, U);
 extern void shiki_rt_leave(Context *, U);
 extern void *shiki_rt_frame(Context *, void *, const Site *, void *, const Site *);
 const U shiki_program_frames[] = {{ {words} }};
-U shiki_abi_version(void) {{ return {ABI_VERSION}u; }}
+const U shiki_program_abi_version = {ABI_VERSION}u;
 U shiki_program_main(Context *ctx, int64_t *out) {{
     static const Site params = {{ -1, {{ 0, 3, 7 }}, 0, 0 }};
     U prev = ctx->frame;
