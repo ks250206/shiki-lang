@@ -369,3 +369,200 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[test]
+fn suspended_shadowed_bindings() {
+    verify(
+        r#"generator fn g(x: Int) -> Stream[Int] effects { Console } {
+  let x = 10
+  defer { println(x) }
+  yield x
+  yield x + 1
+  let x = x + 2
+  yield x
+  yield x + 1
+}
+fn main() effects { Console } { let s = g(999); println(s.collect()) }"#,
+        "10\n[10, 11, 12, 13]\n",
+    );
+}
+
+#[test]
+fn iteration_cleanup_on_resume_and_close() {
+    verify(
+        r#"generator fn g() -> Stream[Int] effects { Console } {
+  let mut n = 0
+  while n < 2 {
+    defer { println("iter_defer") }
+    println("before_yield")
+    yield n
+    println("after_yield")
+    n += 1
+  }
+}
+fn main() effects { Console } {
+  let s = g()
+  println(s.next())
+  println("between")
+  println(s.next())
+  println("closing")
+  s.close()
+}"#,
+        "before_yield\nSome(0)\nbetween\nafter_yield\niter_defer\nbefore_yield\nSome(1)\nclosing\niter_defer\n",
+    );
+}
+
+#[test]
+fn iteration_cleanup_on_jumps() {
+    verify(
+        r#"generator fn g() -> Stream[Int] effects { Console } {
+  defer { println("outer") }
+  let mut n = 0
+  loop {
+    let x = n
+    defer { println(x) }
+    defer { println("inner") }
+    yield n
+    n += 1
+    if n == 1 { continue }
+    break
+  }
+}
+fn main() effects { Console } { let s = g(); println(s.collect()) }"#,
+        "inner\n0\ninner\n1\nouter\n[0, 1]\n",
+    );
+}
+
+#[test]
+fn cursor_loop_boundaries_and_shadowing() {
+    for header in ["while true", "loop", "for i in 0..<2"] {
+        for operation in ["let _ = s.collect()", "s.close()", "for x in s {}"] {
+            let source = format!(
+                "generator fn g() -> Stream[Int] {{ yield 1 }} fn main() {{ let s = g(); {header} {{ {operation} }} }}"
+            );
+            assert!(shiki(&source, &["check"], false).contains("SHK-T013"));
+        }
+    }
+    verify(
+        r#"generator fn g() -> Stream[Int] { yield 1 }
+fn main() effects { Console } {
+  let s = g()
+  for i in 0..<2 { println(s.next()); let s = g(); println(s.collect()) }
+  s.close()
+  if true { let s = 42; println(s) }
+  let s = 43
+  let g = 44
+  println(s + g)
+}"#,
+        "Some(1)\n[1]\nNone\n[1]\n42\n87\n",
+    );
+}
+
+#[test]
+fn affine_argument_in_cleanup() {
+    verify(
+        r#"affine struct Ticket { id: Int }
+generator fn read(ticket: Ticket) -> Stream[Int] effects { Console } {
+  defer { println(ticket.id) }
+  yield ticket.id
+}
+fn main() effects { Console } {
+  let s = read(Ticket { id: 3 })
+  println(s.next())
+  s.close()
+  let b = read(Ticket { id: 4 })
+  println(b.collect())
+}"#,
+        "Some(3)\n3\n4\n[4]\n",
+    );
+}
+
+#[test]
+fn generator_diagnostics_and_return() {
+    for (source, expected) in [
+        (
+            "async generator fn g() -> Iterator[Int] { yield 1 } fn main() {}",
+            "async generator fn must declare an AsyncStream[T] result",
+        ),
+        (
+            "generator fn pair[T](v: T) -> Stream[T] { yield v } fn main() {}",
+            "SHK-B001",
+        ),
+    ] {
+        let msg = shiki(source, &["check"], false);
+        assert!(msg.contains(expected), "{msg}");
+    }
+    verify(
+        r#"async generator fn g() -> AsyncStream[Int] effects { Async, Console } {
+  defer { println("done") }
+  yield 1
+  return
+}
+async fn main() effects { Async, Console } { let s = g(); println(await s.collect()) }"#,
+        "done\n[1]\n",
+    );
+}
+
+#[test]
+fn async_generator_host_fmt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    fs::write(
+        &path,
+        "async generator fn g()->AsyncStream[Int] effects { Async } {yield 1}",
+    )
+    .unwrap();
+    for flag in [None, Some("--check")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .env("SHIKI_FRONTEND", "stage0")
+            .arg("fmt")
+            .args(flag)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "async generator fn g() -> AsyncStream[Int] effects { Async } {\n  yield 1\n}\n"
+    );
+}
+
+#[test]
+fn affine_move_in_cleanup() {
+    verify(
+        r#"affine struct Ticket { id: Int }
+fn spend(t: Ticket) effects { Console } { println(t.id) }
+generator fn read(ticket: Ticket) -> Stream[Int] effects { Console } {
+  defer { spend(ticket) }
+  yield ticket.id
+}
+fn main() effects { Console } {
+  let s = read(Ticket { id: 7 })
+  println(s.next())
+  println(s.next())
+  println(s.next())
+}"#,
+        "Some(7)\n7\nNone\nNone\n",
+    );
+}
+
+#[test]
+fn explicit_unit_return_in_loop() {
+    verify(
+        r#"generator fn g() -> Stream[Int] effects { Console } {
+  defer { println("outer") }
+  loop {
+    defer { println("inner") }
+    yield 1
+    return ()
+  }
+}
+fn main() effects { Console } { let s = g(); println(s.collect()) }"#,
+        "inner\nouter\n[1]\n",
+    );
+}

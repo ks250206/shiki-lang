@@ -34,6 +34,37 @@ fn files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+// Stage 0 accepts either modifier alone. Preserve async as a unique inline
+// comment while formatting the generator, without touching strings or trivia.
+fn format_host(source: &str) -> shiki_syntax::Fallible<String> {
+    if !source.contains("generator") || !source.contains("async") {
+        return format_source(source);
+    }
+    let tokens = shiki_syntax::lex(source)?
+        .into_iter()
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut marker = "/*async*/".to_owned();
+    while source.contains(&marker) {
+        marker.insert(2, '_');
+    }
+    let mut masked = source.to_owned();
+    for trio in tokens.windows(3).rev() {
+        if trio[0].text(source) == "async"
+            && trio[1].text(source) == "generator"
+            && trio[2].text(source) == "fn"
+        {
+            masked.replace_range(trio[0].span.start..trio[0].span.end, &marker);
+        }
+    }
+    Ok(format_source(&masked)?.replace(&marker, "async"))
+}
+
 fn run(args: &[&str]) -> Result<bool, String> {
     let check = args.contains(&"--check");
     let stdout = args.contains(&"--stdout") || args.contains(&"-");
@@ -83,7 +114,7 @@ fn run(args: &[&str]) -> Result<bool, String> {
         } else {
             source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let output = format_source(&source).map_err(|e| {
+        let output = format_host(&source).map_err(|e| {
             let (line, col) = crate::line_column(&source, e.span.start);
             format!(
                 "{}:{line}:{col}: error[{}]: {}",

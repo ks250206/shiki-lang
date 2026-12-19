@@ -2,7 +2,7 @@
 //! A suspended producer has a program counter and its live local bindings.
 //! Construction, resume and cleanup retain the producer's effect row.
 use shiki_syntax::{
-    Diagnostic, Expr, ExprKind as E, Fallible, Function, Kind, Span, Statement, Type,
+    Diagnostic, Expr, ExprKind as E, Fallible, Function, Kind, Literal, Span, Statement, Type,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -28,15 +28,85 @@ fn ty(t: &Type) -> Fallible<String> {
 fn text(src: &str, s: Span) -> &str {
     &src[s.start..s.end]
 }
+// A binding becomes visible after its initializer, up to the end of its block.
+#[derive(Default)]
+struct Scopes(HashMap<String, Vec<(usize, usize, usize)>>);
+impl Scopes {
+    fn add(&mut self, name: &shiki_syntax::Name, start: usize, end: usize) {
+        self.0
+            .entry(name.text.clone())
+            .or_default()
+            .push((start, end, name.span.start));
+    }
+    fn resolve(&self, name: &str, at: usize) -> Option<usize> {
+        self.0
+            .get(name)?
+            .iter()
+            .filter(|&&(a, b, _)| a <= at && at < b)
+            .max()
+            .map(|x| x.2)
+    }
+    fn index(&mut self, f: &Function) {
+        for (n, _) in &f.params {
+            self.add(n, f.body.span.start, f.body.span.end);
+        }
+        f.body.any(&mut |e| {
+            match &e.kind {
+                E::Block(ss, _) => {
+                    for s in ss {
+                        match s {
+                            Statement::Let { name, value, .. } => {
+                                self.add(name, value.span.end, e.span.end)
+                            }
+                            Statement::Bind(p, _, v) => {
+                                for n in p.bindings() {
+                                    self.add(n, v.span.end, e.span.end);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                E::For(p, _, _, b) => {
+                    for n in p.bindings() {
+                        self.add(n, b.span.start, b.span.end);
+                    }
+                }
+                E::Match(_, arms) => {
+                    for arm in arms {
+                        for n in arm.pattern.bindings() {
+                            self.add(n, arm.pattern.span.end, arm.body.span.end);
+                        }
+                    }
+                }
+                E::Closure(c) => {
+                    for (n, _) in &c.params {
+                        self.add(n, c.body.span.start, c.body.span.end);
+                    }
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+}
+
 #[derive(Clone)]
 struct Producer {
     name: String,
     item: String,
     asynchronous: bool,
     affine: Vec<String>,
+    has_affine: bool,
 }
 impl Producer {
-    fn emit(&self, src: &str, f: &Function) -> Fallible<String> {
+    fn emit(
+        &mut self,
+        src: &str,
+        f: &Function,
+        scopes: &Scopes,
+        program: &shiki_syntax::Program,
+    ) -> Fallible<String> {
         let n = &self.name;
         let effects = &f.effects;
         let item = &self.item;
@@ -51,19 +121,6 @@ impl Producer {
         let mut extra_types = String::new();
         let mut extra_params = String::new();
         let mut extra_values = String::new();
-        for (param, t) in &f.params {
-            let x = &param.text;
-            params.push(format!("{x}: {}", ty(t)?));
-            if self.affine.contains(x) {
-                extra_types += &format!(", {}", ty(t)?);
-                extra_params += &format!(", {x}: {}", ty(t)?);
-                extra_values += &format!(", {x}");
-                continue;
-            }
-            fields.push(format!("arg{x}: {}", ty(t)?));
-            init.push(format!("arg{x}: {x}"));
-            load += &format!("let {x} = zzframe.arg{x}; ");
-        }
         let mut cleanup = String::new();
         let mut registrations = HashMap::new();
         let mut code = String::new();
@@ -80,53 +137,247 @@ impl Producer {
             })
             .chain(tail.as_deref());
         let mut events = vec![];
-        for s in stmts {
-            if let Statement::Let {
-                mutable: true,
+        let mut references = Vec::new();
+        let mut yields = vec![];
+        let mut cleanup_scopes = vec![];
+        let mut projections = HashMap::new();
+        let mut returns = vec![];
+        let mut closures = Vec::<Span>::new();
+        f.body.any(&mut |e| {
+            match &e.kind {
+                E::Closure(_) => closures.push(e.span),
+                E::Return(v)
+                    if v.as_deref()
+                        .is_none_or(|v| matches!(v.kind, E::Lit(Literal::Unit)))
+                        && !closures
+                            .iter()
+                            .any(|c| c.start <= e.span.start && e.span.end <= c.end) =>
+                {
+                    events.push((e.span.start, e.span.end, None));
+                    returns.push(e.span.start);
+                }
+                E::Unary(op, _) if op == "yield" => yields.push(e.span),
+                E::Unary(op, b) if op == "defer" => cleanup_scopes.push(b.span),
+                E::Field(base, field) => {
+                    if let E::Var(n) = &base.kind {
+                        projections.insert(n.span.start, (e.span, field.text.clone()));
+                    }
+                }
+                E::Var(n) => references.push(n.clone()),
+                E::Block(ss, _) => {
+                    for stmt in ss {
+                        if let Statement::Assign(n, ..) = stmt {
+                            references.push(n.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            false
+        });
+        references.sort_by_key(|n| n.span.start);
+        let mut reads = HashMap::new();
+        let mut unpack = String::new();
+        let mut restore = String::new();
+        for (param, t) in &f.params {
+            let x = &param.text;
+            params.push(format!("{x}: {}", ty(t)?));
+            if self.affine.contains(x) {
+                let uses = references
+                    .iter()
+                    .filter(|r| scopes.resolve(&r.text, r.span.start) == Some(param.span.start));
+                if uses.clone().any(|r| {
+                    cleanup_scopes
+                        .iter()
+                        .any(|b| b.start <= r.span.start && r.span.end <= b.end)
+                }) {
+                    // A defer taking the handle directly would reserve it before
+                    // the first resume. Move the record into its constituent
+                    // fields once and reassemble it only on the single close
+                    // path. Stage 0 rejects noncopyable fields in this frame.
+                    let type_name = ty(t)?;
+                    let record = program
+                        .structs
+                        .iter()
+                        .find(|s| s.name.text == type_name && s.generics.is_empty())
+                        .ok_or_else(|| {
+                            Diagnostic::new(
+                                "SHK-B001",
+                                param.span,
+                                "stream cleanup requires a concrete affine record",
+                            )
+                        })?;
+                    let mut pattern = vec![];
+                    let mut restored = vec![];
+                    for (field, ft) in &record.fields {
+                        let key = format!("zzpart{}x{}", param.span.start, field.text);
+                        pattern.push(format!("{}: {key}", field.text));
+                        fields.push(format!("{key}: {}", ty(ft)?));
+                        init.push(format!("{key}: {key}"));
+                        restored.push(format!("{}: zzframe.{key}", field.text));
+                    }
+                    let kind = &record.name.text;
+                    unpack += &format!("let {kind} {{ {} }} = {x}; ", pattern.join(", "));
+                    restore += &format!("let {x} = {kind} {{ {} }}; ", restored.join(", "));
+                    for r in uses {
+                        if exprs.clone().any(|e| {
+                            matches!(&e.kind,E::Unary(op,_) if op=="defer")
+                                && e.span.start <= r.span.start
+                                && r.span.end <= e.span.end
+                        }) {
+                            // Keep the original reference in final cleanup so the
+                            // affine checker sees every read and move together.
+                            continue;
+                        }
+                        if let Some((span, field)) = projections.get(&r.span.start) {
+                            reads.insert(
+                                r.span.start,
+                                (*span, format!("zzframe.zzpart{}x{field}", param.span.start)),
+                            );
+                        } else {
+                            return Err(Diagnostic::new(
+                                "SHK-T013",
+                                r.span,
+                                "only final stream cleanup can consume an affine parameter",
+                            ));
+                        }
+                    }
+                    self.affine.retain(|p| p != x);
+                    continue;
+                }
+                extra_types += &format!(", {}", ty(t)?);
+                extra_params += &format!(", {x}: {}", ty(t)?);
+                extra_values += &format!(", {x}");
+                continue;
+            }
+            fields.push(format!("arg{x}: {}", ty(t)?));
+            init.push(format!("arg{x}: {x}"));
+            load += &format!("let {x} = zzframe.arg{x}; ");
+        }
+        let mut names = HashMap::new();
+        let mut loop_starts = vec![];
+        let mut locals = vec![stmts.as_slice()];
+        for e in exprs.clone() {
+            if let E::While(_, _, body) = &e.kind
+                && yields
+                    .iter()
+                    .any(|y| body.span.start < y.start && y.end < body.span.end)
+                && let E::Block(ss, _) = &body.kind
+            {
+                loop_starts.push(e.span.start);
+                locals.push(ss);
+            }
+        }
+        for s in locals.into_iter().flatten() {
+            let Statement::Let {
+                mutable,
                 name,
                 value,
                 annotation,
                 ..
             } = s
-            {
-                let x = &name.text;
-                let v = text(src, value.span);
-                let t = if let Some(t) = annotation {
-                    ty(t)?
-                } else if v.parse::<i64>().is_ok() {
-                    "Int".into()
-                } else if v.starts_with('"') {
-                    "String".into()
-                } else if matches!(v, "true" | "false") {
-                    "Bool".into()
-                } else {
-                    return Err(error(name.span, "annotate the mutable stream local"));
-                };
-                if !matches!(value.kind, E::Lit(_))
-                    || !(v.parse::<i64>().is_ok()
-                        || matches!(v, "true" | "false")
-                        || v.starts_with('"') && v.ends_with('"'))
-                {
+            else {
+                continue;
+            };
+            let id = name.span.start;
+            // Keep ephemeral values (including inferred await results) in their segment.
+            let spans_segments = references.iter().any(|n| {
+                scopes.resolve(&n.text, n.span.start) == Some(id)
+                    && (yields
+                        .iter()
+                        .any(|y| value.span.end <= y.start && y.end <= n.span.start)
+                        || cleanup_scopes
+                            .iter()
+                            .any(|b| b.start <= n.span.start && n.span.end <= b.end)
+                        || loop_starts
+                            .iter()
+                            .any(|&l| value.span.end <= l && l < n.span.start))
+            });
+            if !*mutable && !spans_segments {
+                continue;
+            }
+            let v = text(src, value.span);
+            let t = if let Some(t) = annotation {
+                ty(t)?
+            } else {
+                match &value.kind {
+                    E::Lit(Literal::Int(_)) => "Int".into(),
+                    E::Lit(Literal::Bool(_)) => "Bool".into(),
+                    E::Lit(Literal::String(_)) => "String".into(),
+                    E::Lit(Literal::Char(_)) => "Char".into(),
+                    E::Lit(Literal::Float(_)) => "Float".into(),
+                    E::Var(n)
+                        if let Some((_, t)) = f.params.iter().find(|(p, _)| {
+                            Some(p.span.start) == scopes.resolve(&n.text, n.span.start)
+                        }) =>
+                    {
+                        ty(t)?
+                    }
+                    _ => item.clone(),
+                }
+            };
+            let slot = format!("zzlocal{id}");
+            let at = shiki_syntax::lex(&src[start..id])?
+                .into_iter()
+                .rev()
+                .find(|t| t.text(&src[start..id]) == "let")
+                .ok_or_else(|| error(name.span, "expected stream local"))?
+                .span
+                .start
+                + start;
+            if *mutable {
+                if !matches!(value.kind, E::Lit(_)) {
                     return Err(error(
                         value.span,
-                        "stream state requires a literal initializer",
+                        "mutable stream state requires a literal initializer",
                     ));
                 }
-                fields.push(format!("var{x}: {t}"));
-                init.push(format!("var{x}: {v}"));
-                load += &format!("let mut {x} = zzframe.var{x}; ");
-                save += &format!("zzframe.var{x} = {x}; ");
-                let at = shiki_syntax::lex(&src[start..name.span.start])?
-                    .into_iter()
-                    .rev()
-                    .find(|t| t.text(&src[start..name.span.start]) == "let")
-                    .ok_or_else(|| error(name.span, "expected stream local"))?
-                    .span
-                    .start
-                    + start;
+                fields.push(format!("{slot}: {t}"));
+                init.push(format!("{slot}: {v}"));
+                load += &format!("let mut {slot} = zzframe.{slot}; ");
+                save += &format!("zzframe.{slot} = {slot}; ");
+                registrations.insert(at, format!("{slot} = {v}; "));
+                names.insert(id, slot);
                 events.push((at, value.span.end, None));
+            } else {
+                fields.push(format!("{slot}: Option[{t}]"));
+                init.push(format!("{slot}: None"));
+                registrations.insert(at, format!("zzframe.{slot} = Some("));
+                registrations.insert(value.span.end, "); ".into());
+                events.push((at, value.span.start, None));
+                events.push((value.span.end, value.span.end, None));
+                names.insert(id, format!("zzframe.{slot}.unwrap()"));
             }
         }
+        for at in returns {
+            registrations.insert(
+                at,
+                format!("{{ {save} zzframe.pc = -1; return (None, zzframe{extra_values}) }}"),
+            );
+        }
+        let render = |a: usize, b: usize| {
+            let mut out = String::new();
+            let mut pos = a;
+            for n in &references {
+                if n.span.start < pos || n.span.end > b {
+                    continue;
+                }
+                if let Some((span, access)) = reads.get(&n.span.start) {
+                    out += &src[pos..span.start];
+                    out += access;
+                    pos = span.end;
+                } else if let Some(id) = scopes.resolve(&n.text, n.span.start)
+                    && let Some(alias) = names.get(&id)
+                {
+                    out += &src[pos..n.span.start];
+                    out += alias;
+                    pos = n.span.end;
+                }
+            }
+            out += &src[pos..b];
+            out
+        };
+        let mut iteration = String::new();
         let mut repeat = None;
         let mut jumps = HashMap::new();
         for e in exprs {
@@ -138,7 +389,7 @@ impl Producer {
                     registrations.insert(e.span.start, format!("zzframe.{flag} = true; "));
                     cleanup += &format!(
                         "defer {{ if zzframe.{flag} {{ {} }} }}; ",
-                        text(src, b.span)
+                        render(b.span.start, b.span.end)
                     );
                     events.push((e.span.start, e.span.end, None));
                 }
@@ -152,9 +403,9 @@ impl Producer {
                         unreachable!()
                     };
                     let test = if text(src, e.span).starts_with("loop") {
-                        "true"
+                        "true".to_string()
                     } else {
-                        text(src, cond.span)
+                        render(cond.span.start, cond.span.end)
                     };
                     if repeat.is_some() {
                         return Err(error(e.span, "only one terminal stream loop is supported"));
@@ -185,29 +436,51 @@ impl Producer {
                         false
                     });
                     for s in ss {
-                        if let Statement::Discard(Expr {
+                        let Statement::Discard(Expr {
                             kind: E::Unary(op, b),
                             span,
                         }) = s
-                            && op == "yield"
-                        {
-                            events.push((span.start, span.end, Some(b.as_ref())))
+                        else {
+                            continue;
+                        };
+                        if op == "yield" {
+                            events.push((span.start, span.end, Some(b.as_ref())));
+                        } else if op == "defer" {
+                            let flag = format!("cleanup{}", span.start);
+                            fields.push(format!("{flag}: Bool"));
+                            init.push(format!("{flag}: false"));
+                            registrations.insert(span.start, format!("zzframe.{flag} = true; "));
+                            let body = render(b.span.start, b.span.end);
+                            cleanup += &format!("defer {{ if zzframe.{flag} {{ {body} }} }}; ");
+                            iteration = format!(
+                                "if zzframe.{flag} {{ zzframe.{flag} = false; {body} }}; {iteration}"
+                            );
+                            events.push((span.start, span.end, None));
                         }
                     }
                 }
                 _ => {}
             }
         }
+        if let Some(y) = yields
+            .iter()
+            .find(|y| !events.iter().any(|(a, _, v)| *a == y.start && v.is_some()))
+        {
+            return Err(error(
+                *y,
+                "unsupported nested stream yield; yield directly in the generator or terminal loop",
+            ));
+        }
         events.sort_by_key(|ev| ev.0);
         let mut segment = String::new();
         let mut back = None;
         let mut end = f.body.span.end - 1;
         for (a, b, value) in events {
-            if let Some((l, r, last, after, test)) = repeat
+            if let Some((l, r, last, after, ref test)) = repeat
                 && a >= r
                 && back.is_none()
             {
-                segment += &src[start..l];
+                segment += &render(start, l);
                 code += &format!(
                     "if zzframe.pc == {pc} {{ {segment}\n {save} zzframe.pc = {}; continue }}\n",
                     pc + 1
@@ -227,21 +500,24 @@ impl Producer {
             if start > a || b > end {
                 return Err(error(f.body.span, "unsupported stream statement order"));
             }
-            segment += &src[start..a];
+            segment += &render(start, a);
             if let Some(register) = registrations.get(&a) {
                 segment += register;
             }
             if let Some(again) = jumps.get(&a) {
                 let target = if *again {
-                    format!("zzframe.pc = {}; continue", back.expect("loop jump"))
+                    format!(
+                        "{iteration} {save} zzframe.pc = {}; continue",
+                        back.expect("loop jump")
+                    )
                 } else {
-                    "zzframe.pc = -1; break None".into()
+                    format!("{save} zzframe.pc = -1; break None")
                 };
-                segment += &format!("{{ {save} {target} }}");
+                segment += &format!("{{ {target} }}");
             }
             start = b;
             if let Some(v) = value {
-                let value = text(src, v.span);
+                let value = render(v.span.start, v.span.end);
                 code += &format!(
                     "if zzframe.pc == {pc} {{ {segment}\n let zzitem = {value}; {save} zzframe.pc = {}; break Some(zzitem) }}\n",
                     pc + 1
@@ -250,13 +526,13 @@ impl Producer {
                 segment.clear();
             }
         }
-        segment += &src[start..end];
+        segment += &render(start, end);
         let finish = if let Some(back) = back {
-            format!("zzframe.pc = {back}; continue")
+            format!("{iteration} {save} zzframe.pc = {back}; continue")
         } else {
-            "zzframe.pc = -1; break None".into()
+            format!("{save} zzframe.pc = -1; break None")
         };
-        code += &format!("if zzframe.pc == {pc} {{ {segment}\n {save} {finish} }}\nbreak None");
+        code += &format!("if zzframe.pc == {pc} {{ {segment}\n {finish} }}\nbreak None");
         let state = |frame: String| {
             if extra_types.is_empty() {
                 frame
@@ -273,13 +549,13 @@ impl Producer {
         };
         Ok(format!(
             "struct ZzFrame{n} {{ {} }}
-fn {n}({}) -> {result}{effects} {{ {initial} }}
+fn {n}({}) -> {result}{effects} {{ {unpack} {initial} }}
 {mode}fn zzstep{n}(zzinput: ZzFrame{n}{extra_params}) -> (Option[{item}], ZzFrame{n}{extra_types}){effects} {{
  let mut zzframe = zzinput
  let zzout: Option[{item}] = loop {{ {load} errdefer {{ {save} zzclose{n}(zzframe) }}; {code} }}
  (zzout, zzframe{extra_values})
 }}
-fn zzclose{n}(zzframe: ZzFrame{n}){effects} {{ {load} {cleanup} }}
+fn zzclose{n}(zzframe: ZzFrame{n}){effects} {{ {load} {restore} {cleanup} }}
 ",
             fields.join(", "),
             params.join(", "),
@@ -288,7 +564,7 @@ fn zzclose{n}(zzframe: ZzFrame{n}){effects} {{ {load} {cleanup} }}
 }
 
 pub fn lower(mut src: String) -> Fallible<String> {
-    if !src.contains("generator") || !src.contains("Stream") {
+    if !src.contains("generator") {
         return Ok(src);
     }
     let tokens = shiki_syntax::lex(&src)?
@@ -314,6 +590,10 @@ pub fn lower(mut src: String) -> Fallible<String> {
         return Ok(src);
     }
     let program = shiki_syntax::parse_syntax(&input)?;
+    let mut scopes = Scopes::default();
+    for f in &program.functions {
+        scopes.index(f);
+    }
     let mut defs = HashMap::new();
     let mut edits = vec![];
     for f in &program.functions {
@@ -334,7 +614,11 @@ pub fn lower(mut src: String) -> Fallible<String> {
         if result.text != expected || args.len() != 1 {
             return Err(error(
                 result.span,
-                &format!("generator must declare a {expected}[T] result"),
+                if asynchronous {
+                    "async generator fn must declare an AsyncStream[T] result"
+                } else {
+                    "generator must declare a Stream[T] result"
+                },
             ));
         }
         if asynchronous && !f.effects.labels.contains("Async") {
@@ -344,7 +628,14 @@ pub fn lower(mut src: String) -> Fallible<String> {
                 "async generator requires Async",
             ));
         }
-        let affine = f
+        if !f.generics.is_empty() {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                f.name.span,
+                "generic stream generators are not supported",
+            ));
+        }
+        let affine: Vec<_> = f
             .params
             .iter()
             .filter_map(|(p, t)| {
@@ -360,13 +651,18 @@ pub fn lower(mut src: String) -> Fallible<String> {
                 .then(|| p.text.clone())
             })
             .collect();
-        let def = Producer {
+        let mut def = Producer {
+            has_affine: !affine.is_empty(),
             affine,
             name: f.name.text.clone(),
             item: ty(&args[0])?,
             asynchronous,
         };
-        edits.push((start, f.body.span.end, def.emit(&src, f)?));
+        edits.push((
+            start,
+            f.body.span.end,
+            def.emit(&src, f, &scopes, &program)?,
+        ));
         defs.insert(f.name.text.clone(), def);
     }
     if defs.is_empty() {
@@ -377,8 +673,8 @@ pub fn lower(mut src: String) -> Fallible<String> {
     for t in &tokens {
         let word = t.text(&src);
         if [
-            "zzframe", "zzinput", "zzout", "zzcursor", "zzhead", "zzitems", "zzrest", "zzitem",
-            "zzvalue", "zzstep", "zzclose", "ZzFrame",
+            "zzpart", "zzlocal", "zzframe", "zzinput", "zzout", "zzcursor", "zzhead", "zzitems",
+            "zzrest", "zzitem", "zzvalue", "zzstep", "zzclose", "ZzFrame",
         ]
         .iter()
         .any(|prefix| word.starts_with(prefix))
@@ -408,7 +704,7 @@ pub fn lower(mut src: String) -> Fallible<String> {
             let Some(d) = defs.get(&c.name.text).cloned() else {
                 continue;
             };
-            if !d.affine.is_empty()
+            if d.has_affine
                 || (result.text == "AsyncStream") != d.asynchronous
                 || items.len() != 1
                 || ty(&items[0])? != d.item
@@ -443,18 +739,28 @@ pub fn lower(mut src: String) -> Fallible<String> {
     let mut calls = HashSet::new();
     let mut captures = vec![];
     let mut uses = HashSet::new();
+    let mut repeated = vec![];
     let mut loops = HashMap::new();
     for f in &program.functions {
         f.body.any(&mut |e| {
             match &e.kind {
+                E::While(_, _, _) => repeated.push(e.span),
+                E::For(_, _, _, b) => repeated.push(b.span),
+                _ => {}
+            }
+            match &e.kind {
                 E::Closure(c) => captures.push(c.body.span),
                 E::Var(n) => {
                     uses.insert(n.span.start);
-                    if defs.contains_key(&n.text) {
+                    if defs.contains_key(&n.text) && scopes.resolve(&n.text, n.span.start).is_none()
+                    {
                         calls.insert(e.span);
                     }
                 }
-                E::Call(c, _) if defs.contains_key(&c.name.text) => {
+                E::Call(c, _)
+                    if defs.contains_key(&c.name.text)
+                        && scopes.resolve(&c.name.text, c.name.span.start).is_none() =>
+                {
                     calls.insert(e.span);
                 }
                 E::For(p, base, spec, body)
@@ -464,6 +770,7 @@ pub fn lower(mut src: String) -> Fallible<String> {
                 {
                     loops.insert(base.span.start, (e.span, p.span, body.span));
                     if let E::Call(c, _) = &base.kind
+                        && scopes.resolve(&c.name.text, c.name.span.start).is_none()
                         && let Some(d) = defs.get(&c.name.text)
                         && !d.asynchronous
                     {
@@ -481,6 +788,7 @@ pub fn lower(mut src: String) -> Fallible<String> {
                         ..
                     } = s
                         && let E::Call(c, _) = &value.kind
+                        && scopes.resolve(&c.name.text, c.name.span.start).is_none()
                         && let Some(d) = defs.get(&c.name.text)
                     {
                         bindings.push((
@@ -534,8 +842,6 @@ pub fn lower(mut src: String) -> Fallible<String> {
         let n = &d.name;
         let state = format!("zzcursor{}", call.start);
         let active = format!("{state}active");
-        let close =
-            format!("if {active} {{ {active} = false; zzclose{n}({state}); {state}.pc = -1 }}");
         let wait = if d.asynchronous { "await " } else { "" };
         let mut args = String::new();
         let mut next = String::new();
@@ -547,6 +853,8 @@ pub fn lower(mut src: String) -> Fallible<String> {
             update += &format!("{state}arg{id} = zzrest{id}; ");
             locals += &format!("let mut {state}arg{id} = zzrest{id}; ");
         }
+        let close =
+            format!("if {active} {{ {active} = false; zzclose{n}({state}); {state}.pc = -1 }}");
         let constructor = text(&src, call);
         let init = if args.is_empty() {
             format!("let mut {state} = {constructor}")
@@ -585,7 +893,10 @@ pub fn lower(mut src: String) -> Fallible<String> {
             if span.start >= end {
                 break;
             }
-            if w[j] != x || !uses.contains(&span.start) {
+            if w[j] != x
+                || !uses.contains(&span.start)
+                || scopes.resolve(x, span.start) != Some(binding.span.start)
+            {
                 continue;
             }
             if consumed {
@@ -596,6 +907,18 @@ pub fn lower(mut src: String) -> Fallible<String> {
                 .any(|c| c.start >= call.end && c.start <= span.start && c.end >= span.end)
             {
                 return Err(error(span, "a stream cannot be captured by a closure"));
+            }
+            if (loops.contains_key(&span.start)
+                || matches!(w.get(j + 2), Some(&"collect" | &"close")))
+                && repeated
+                    .iter()
+                    .any(|r| r.start >= call.end && r.start <= span.start && span.end <= r.end)
+            {
+                return Err(Diagnostic::new(
+                    "SHK-T013",
+                    span,
+                    "single-pass stream may already be consumed in loop",
+                ));
             }
             if loops.contains_key(&span.start) && !d.asynchronous {
                 expand_loop(span.start, "", &mut edits);
