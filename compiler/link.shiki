@@ -89,6 +89,14 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   } else if args.get(3) == Some("msvc") {
     flags = flags.push("-Wl,/STACK:16777216")
   }
+  let platform = await Fs.read_text(dir + "/target")?
+  if await Fs.exists(dir + "/providers.a")? {
+    flags = flags.push(if cwd == "" { dir + "/providers.a" } else { "providers.a" })
+    if platform == "linux" { flags = flags.concat(["-Wl,--gc-sections", "-ldl", "-lpthread"]) }
+    if platform == "macos" { flags = flags.push("-Wl,-dead_strip") }
+    if platform == "msvc" { flags = flags.concat(["-Wl,/OPT:REF", "ws2_32.lib", "userenv.lib", "bcrypt.lib", "ntdll.lib", "advapi32.lib"]) }
+  }
+  if platform == "linux" { flags = flags.push("-lm") }
   match await Process.spawn(cc, flags, "", vars, cwd) {
     Err(message) => return Err("SHK-B002 cannot run " + cc + ": " + message),
     Ok(output) => if output.code != 0 {

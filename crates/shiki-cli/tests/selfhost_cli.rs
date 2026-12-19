@@ -120,9 +120,8 @@ fn dispatch_regressions(dir: &Path, stage: &Path) {
             .unwrap();
         assert!(
             !standalone.status.success()
-                && standalone.stdout.is_empty()
-                && String::from_utf8_lossy(&standalone.stderr)
-                    .contains("SHK-B001 unsupported Core main result"),
+                && standalone.stdout == b"once\n"
+                && String::from_utf8_lossy(&standalone.stderr).contains("SHK-R011"),
             "{standalone:?}"
         );
         for mut command in [run(), build()] {

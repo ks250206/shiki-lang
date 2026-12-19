@@ -1,0 +1,25 @@
+import std.hash
+import std.crypto
+import std.bytes
+import std.regex
+import std.compress
+import std.image
+import std.exact
+import std.time
+fn main() effects { Console } {
+  let key = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let nonce = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let msg = [97, 98, 99]
+  println(hash.sha256_text("abc").unwrap())
+  let sealed = crypto.aes256gcm_seal(key, nonce, [], msg).unwrap()
+  println(crypto.aes256gcm_open(key, nonce, [], sealed).unwrap()[0] == 97)
+  let sig = crypto.ed25519_sign(key, msg).unwrap()
+  println(crypto.ed25519_verify(crypto.ed25519_public(key).unwrap(), msg, sig).unwrap())
+  println(regex.is_match("a+", "abc").unwrap())
+  println(bytes.from_utf8(msg).unwrap())
+  println(compress.gzip_decompress(compress.gzip_compress(msg).unwrap()).unwrap()[0] == 97)
+  println(image.png(image.rgb(1, 1, msg).unwrap()).unwrap()[0])
+  println(time.parse("2020-01-01T00:00:00Z").unwrap().millis)
+  println(exact.bigint("99999999999999999999").unwrap().format())
+  println(exact.decimal("1.25").unwrap().format())
+}

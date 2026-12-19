@@ -2956,6 +2956,8 @@ dependencies = [
  "toml_edit",
  "ureq",
  "url",
+ "wasm-encoder 0.245.1",
+ "wasmparser 0.245.1",
  "wit-bindgen-core",
  "wit-bindgen-rust",
  "wit-component",
@@ -3027,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-providers"
-version = "1.44.0-dev"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "ed25519-dalek",

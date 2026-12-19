@@ -148,7 +148,7 @@ test('published archives and lockfiles match the tested revision', () => {
   const report = read('dist/conformance.json')
   const page = readFileSync('dist/guide/rc/index.html', 'utf8')
   if (revision) assert.equal(audit.revision, revision)
-  for (const file of ['Cargo.lock', 'crates/shiki-cli/runtime/Cargo.lock', 'docs/package-lock.json', 'editors/vscode/package-lock.json']) {
+  for (const file of ['Cargo.lock', 'docs/package-lock.json', 'editors/vscode/package-lock.json']) {
     const lock = audit.lockfiles[file]
     assert.equal(lock.sha256, hash('../' + file))
     assert.equal(lock.vulnerabilities, 0)

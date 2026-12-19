@@ -64,38 +64,9 @@ fn route(run: &Run) -> (&str, &str, Option<&str>) {
 }
 
 #[test]
-fn auto_and_legacy_record_the_legacy_routes_without_touching_output() {
+fn core_refuses_unsupported_targets_before_any_side_effect() {
     let dir = tempdir().unwrap();
-    let auto = shiki(dir.path(), &["run", "@"], &[]);
-    assert_eq!(
-        (auto.status, auto.stdout.as_str(), auto.stderr.as_str()),
-        (0, "式\n", "")
-    );
-    // The interpreter's Core path is wired (ADR 0263), but the F64 comparison is
-    // outside its subset: auto falls back before the program has printed anything.
-    assert_eq!(
-        route(&auto),
-        ("auto", "legacy_fallback", Some("core_unsupported"))
-    );
-    assert_eq!(auto.trace[0]["target"], "interpreter");
-    assert_eq!(auto.trace[0]["command"], "run");
-
-    let legacy = shiki(dir.path(), &["run", "@", "--pipeline", "legacy"], &[]);
-    assert_eq!(
-        (
-            legacy.status,
-            legacy.stdout.as_str(),
-            legacy.stderr.as_str()
-        ),
-        (0, "式\n", "")
-    );
-    assert_eq!(route(&legacy), ("legacy", "legacy", None));
-}
-
-#[test]
-fn core_refuses_every_target_before_any_side_effect() {
-    let dir = tempdir().unwrap();
-    for target in ["interpreter", "native", "wasm", "js"] {
+    for target in ["interpreter", "js"] {
         let run = shiki(
             dir.path(),
             &[
@@ -141,26 +112,6 @@ fn core_refuses_every_target_before_any_side_effect() {
     assert_eq!(
         route(&build),
         ("core", "unsupported", Some("core_unsupported"))
-    );
-}
-
-/// The completion criterion's hook: a `core` run deliberately pushed onto the
-/// legacy evaluator produces correct output, so only the trace reveals it.
-#[test]
-fn forced_legacy_fallback_is_recorded_from_the_legacy_branch() {
-    let dir = tempdir().unwrap();
-    let run = shiki(
-        dir.path(),
-        &["run", "@", "--pipeline", "core"],
-        &[("SHIKI_TEST_FORCE_LEGACY_FALLBACK", "1")],
-    );
-    assert_eq!(
-        (run.status, run.stdout.as_str(), run.stderr.as_str()),
-        (0, "式\n", "")
-    );
-    assert_eq!(
-        route(&run),
-        ("core", "legacy_fallback", Some("forced_legacy_fallback"))
     );
 }
 

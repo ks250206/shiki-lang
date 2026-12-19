@@ -93,6 +93,23 @@ static U fail(U count, U id, const Location *loc, const char *code, const char *
     return 1;
 }
 
+#ifdef SHIKI_MAIN_RESULT
+static void check_main_result(Slot v) {
+    if (v.word != 1) return;
+    Sink sink = {0};
+    if (show(&sink, project(v, 0)) && !sink.failed)
+        fail(1, entry, &table.rows[entry], "SHK-R011", (const char *)sink.buffer, sink.used);
+    else
+        fail(1, entry, &table.rows[entry], "SHK-B002", "allocation failed", 17);
+    free(sink.buffer);
+}
+#elif defined(SHIKI_MAIN_OPTION)
+static void check_main_result(Slot v) {
+    if (v.kind == NICHE_OPT ? !v.owner : !v.word)
+        fail(1, entry, &table.rows[entry], "SHK-R011", "main returned None", 18);
+}
+#endif
+
 static void emit_failure(void) {
     U count = pending.count;
     const char *code = pending.code;
@@ -273,5 +290,5 @@ int main(int argc, char **argv) {
     if (getenv("SHIKI_NATIVE_COUNTS"))
         fprintf(stderr, "alloc_count=%zu free_count=%zu\nretain_count=%zu release_count=%zu\n", counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);
     if (failed) emit_failure();
-    return status != 0;
+    return failed || status != 0;
 }

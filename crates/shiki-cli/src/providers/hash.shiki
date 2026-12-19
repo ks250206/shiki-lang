@@ -1,0 +1,10 @@
+module std.hash
+import std.wire
+import std.bytes
+
+pub fn sha256_bytes(data: Array[Int]) -> Result[Array[Int], String] { wire.call("crypto", "sha256", [data]) }
+pub fn sha256(data: Array[Int]) -> Result[String, String] { bytes.hex(sha256_bytes(data)?) }
+pub fn sha256_text(text: String) -> Result[String, String] { sha256(wire.utf8(text)) }
+pub fn sha512_bytes(data: Array[Int]) -> Result[Array[Int], String] { wire.call("crypto", "sha512", [data]) }
+pub fn sha512(data: Array[Int]) -> Result[String, String] { bytes.hex(sha512_bytes(data)?) }
+pub fn sha512_text(text: String) -> Result[String, String] { sha512(wire.utf8(text)) }

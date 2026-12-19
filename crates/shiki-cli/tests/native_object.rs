@@ -216,7 +216,6 @@ fn object_only_and_refusal_preserve_output() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js"]
 fn release_and_wasi_keep_the_legacy_backend() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

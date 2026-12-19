@@ -1083,8 +1083,7 @@ def direct_backends(cli, work):
     program, expected = oracle()
     cases = [CoreCase(name="oracle", text=program.decode(), stdout=expected, targets=ALL_TARGETS),
              *CORE_CONFORMANCE_CASES,
-             # Native user objects reject bootstrap-only F64 intrinsics (ADR 0297).
-             CoreCase(name="decimal", targets=["interpreter", "wasm", "js"], stdout=b"-0\n0.125\n3.5\nNaN\ninf\n",
+             CoreCase(name="decimal", targets=ALL_TARGETS, stdout=b"-0\n0.125\n3.5\nNaN\ninf\n",
                       text="""fn main() effects { Console } {
   println((-0.0).to_string())
   println(0.125.to_string())
@@ -1122,6 +1121,7 @@ def direct_backends(cli, work):
 
 
 def main():
+    os.environ.update(RUSTC="/nonexistent/rustc", CARGO="/nonexistent/cargo")
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, default=ROOT / "target/release/shiki")
     parser.add_argument("--previous", type=Path)
@@ -1169,7 +1169,6 @@ def main():
         "revision": os.environ.get("GITHUB_SHA"), "runId": os.environ.get("GITHUB_RUN_ID"),
         "compiler": run(cli, "--version").stdout.decode().strip(), "cliSha256": digest(cli.read_bytes()),
         "platform": platform.platform(), "python": platform.python_version(),
-        "rustc": run("rustc", "--version").stdout.decode().strip(),
         "node": run("node", "--version").stdout.decode().strip(),
         "compatibility": comparison, "oracle": checks, "scalarText": text_math, "fourier": fft,
         "gradients": grad, "linearSystems": linear, "migration": migration,

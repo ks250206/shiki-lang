@@ -1160,6 +1160,17 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if cx.p.g.modules[cx.file].path == "std.wire" {
+    let intrinsic = match n.text {
+      "exchange" => "provider.call",
+      "byte" => "str.byte",
+      "string" => "str.from_bytes",
+      _ => "",
+    }
+    if intrinsic != "" {
+      return emit(cx, s, at, ty, Op.Intrinsic(intrinsic, vs))
+    }
+  }
   if cx.p.g.modules[cx.file].path == hir.PRELUDE {
     let intrinsic = match n.text {
       "intrinsic_value_text" => "value.text",
@@ -1174,7 +1185,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   if let Some(tag) = variant(cx, ty, n.text) {
     return emit(cx, s, at, ty, Op.Variant(tag, vs))
   }
-  if cx.p.table.bootstrap && n.text == "F64.from_bits" {
+  if (cx.p.table.bootstrap || cx.p.table.native_user) && n.text == "F64.from_bits" {
     return emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", vs))
   }
   if n.text == types.TUPLE {
@@ -1792,7 +1803,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
   let at = site(cx, id)
   let k = match e.kind { Syntax.Expr(k) => k, _ => return Err(hir.reject(at, "expression")) }
   match k {
-    ExprKind.Unary("await") if cx.p.table.bootstrap => return awaited(cx, initial, id, c[0]),
+    ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.native_user) => return awaited(cx, initial, id, c[0]),
     ExprKind.Block => return body(cx, initial, at, c),
     ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
@@ -2003,11 +2014,11 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       "to_upper" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
-      "to_bits" if cx.p.table.bootstrap && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
-      "to_string" if cx.p.table.bootstrap && inferred(cx, c[0])? == types.Ty.TyFixed("U64") => Op.Intrinsic("int.unsigned_text", vs),
-      "to_f32" | "to_f16" | "to_bf16" if cx.p.table.bootstrap => Op.Intrinsic("f64." + n.text, vs),
-      "is_infinite" if cx.p.table.bootstrap => Op.Intrinsic("f64.is_infinite", vs),
-      "to_f64" if cx.p.table.bootstrap && inferred(cx, c[0])? != types.Ty.TyInt => return Ok((s, vs[0])),
+      "to_bits" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
+      "to_string" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? == types.Ty.TyFixed("U64") => Op.Intrinsic("int.unsigned_text", vs),
+      "to_f32" | "to_f16" | "to_bf16" if (cx.p.table.bootstrap || cx.p.table.native_user) => Op.Intrinsic("f64." + n.text, vs),
+      "is_infinite" if (cx.p.table.bootstrap || cx.p.table.native_user) => Op.Intrinsic("f64.is_infinite", vs),
+      "to_f64" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? != types.Ty.TyInt => return Ok((s, vs[0])),
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyInt => Op.Intrinsic("int.to_f64", vs),
       _ if inferred(cx, c[0])? == types.Ty.TyChar && ir.intrinsic("char." + n.text).is_some() => Op.Intrinsic("char." + n.text, vs),
       _ if inferred(cx, c[0])? == types.Ty.TyF64 && ir.intrinsic("f64." + n.text).is_some() => Op.Intrinsic("f64." + n.text, vs),
@@ -2185,7 +2196,7 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
       operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
     }
   }
-  if p.table.bootstrap {
+  if p.table.bootstrap || p.table.native_user {
     for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
   }
   for home in p.order {
@@ -2238,6 +2249,22 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
     return Err(hir.reject(ir.synthetic(), "verification " + verify.violation_text(violations[0])))
   }
   Ok(program)
+}
+
+// Native user programs can sequence direct awaits, but must never import
+// compiler services. Build a fresh operation table for the user ABI.
+pub fn native_user(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  let c = check.check_package(sources)?
+  let p = hir.package(c, true)?
+  let mut operations: Map[String, Int] = Map.new()
+  operations = operations.insert("Cli.exit", 3)
+  for home in p.order {
+    for op in p.g.modules[home].program.operations {
+      operations = operations.insert(op.name.text, operations.len() + 3)
+    }
+  }
+  let table = shapes.Table { bootstrap: false, native_user: true, operations, ..p.table }
+  reachable(hir.Package { table, ..p }, "main")
 }
 
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {

@@ -292,7 +292,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|mir|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|js|wit|component|browser|core-ir] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
@@ -322,7 +322,6 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki lock [directory] [--registry DIR]
        shiki sbom [directory] [--offline]
        shiki profile [file.shiki|directory] [--policy FILE]
-       shiki runtime fetch
        shiki abi [artifact --metadata FILE [--compatible]]
        shiki compat [--against FILE] [--format json]
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
@@ -973,12 +972,6 @@ fn command() -> ExitCode {
                 Err(d) => report(baseline.unwrap_or("compat"), "", d, json),
             };
         }
-        if args == ["runtime", "fetch"] {
-            return match backend::fetch_runtime() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(d) => report("runtime", "", d, json),
-            };
-        }
         if let ["abi", rest @ ..] = args.as_slice() {
             return match backend::abi(rest) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -1245,8 +1238,12 @@ fn environment() -> Vec<serde_json::Value> {
     });
     rows.push(match (node, recent) {
         (Some(v), Some(false)) => json!({"name":"node","status":"outdated",
-            "detail":format!("{v}; --target js needs Node.js 24.2 or later")}),
-        (node, _) => row("node", node, "--target js needs Node.js 24.2 or later"),
+            "detail":format!("{v}; --target js and wasm-gc need Node.js 24.2 or later")}),
+        (node, _) => row(
+            "node",
+            node,
+            "--target js and wasm-gc need Node.js 24.2 or later",
+        ),
     });
     let rustc = tool_version("rustc", &["--version"]);
     // A Rust target is installed when its standard library directory exists.
@@ -1257,17 +1254,11 @@ fn environment() -> Vec<serde_json::Value> {
             installed.then(|| "installed".to_owned())
         })
     };
-    let wasi = installed("wasm32-wasip1");
     let unknown = installed("wasm32-unknown-unknown");
     rows.push(row(
-        "rustc",
-        rustc.clone(),
-        "--target wasm needs a Rust toolchain; install rustup",
-    ));
-    rows.push(row(
-        "wasm32-wasip1",
-        wasi,
-        "--target wasm needs it; run rustup target add wasm32-wasip1",
+        "wasmtime",
+        tool_version("wasmtime", &["--version"]),
+        "install Wasmtime for shiki run --target wasm",
     ));
     rows.push(row(
         "wasm32-unknown-unknown",
@@ -1693,46 +1684,28 @@ fn report_check_errors(
     status
 }
 
-/// `shiki build --target native|wasm --explain`: say whether the program uses
-/// the direct path and, if not, the first construct that left it.
+/// Report the selected direct emitter and copy decisions.
 #[cfg(not(target_family = "wasm"))]
 fn explain_native(
     checked: &shiki_interpreter::Checked<'_>,
     sources: &[(String, String)],
     target: &str,
     json: bool,
-) -> Fallible<()> {
-    let code = "SHK-B004";
-    let output = if target == "wasm" {
-        "WASM"
+) {
+    let message = if target == "wasm" {
+        "WasmGC and WASI Preview 1 direct emission"
     } else {
-        "native code"
+        "Cranelift object emission and C99 runtime"
     };
-    let direct = format!("{output} uses the direct path");
-    match checked.explain_native()? {
-        None if json => eprintln!(
+    if json {
+        eprintln!(
             "{}",
-            json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note",
-                "message":direct,"suggestedFixes":[]})
-        ),
-        None => eprintln!("note[{code}]: {direct}"),
-        Some((span, why)) => {
-            let (path, source) = &sources[span.file];
-            let message = format!("{output} uses the full runtime because of {why}");
-            if json {
-                eprintln!(
-                    "{}",
-                    json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note","message":message,
-                        "span":{"file":path,"startByte":span.start,"endByte":span.end},"suggestedFixes":[]})
-                );
-            } else {
-                let (line, column) = line_column(source, span.start);
-                eprintln!("{path}:{line}:{column}: note[{code}]: {message}");
-            }
-        }
+            json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":"SHK-B004","severity":"note","message":message,"suggestedFixes":[]})
+        );
+    } else {
+        eprintln!("note[SHK-B004]: {message}");
     }
     explain_copies(checked, sources, json);
-    Ok(())
 }
 
 /// One SHK-B005 note per update that copies its operand instead of writing
@@ -1853,7 +1826,6 @@ const COMMANDS: &[&str] = &[
     "lock",
     "sbom",
     "profile",
-    "runtime",
     "abi",
     "compat",
     "fmt",
@@ -2590,7 +2562,7 @@ fn execute(
         }
         #[cfg(not(target_family = "wasm"))]
         if explain {
-            explain_native(&checked, sources, target.unwrap_or("native"), json)?;
+            explain_native(&checked, sources, target.unwrap_or("native"), json);
         }
         // The interpreter's checks of the policy, and only the grants a
         // native or WASI program takes (ADR 0183, ADR 0188).

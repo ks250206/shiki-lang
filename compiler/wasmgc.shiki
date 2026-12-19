@@ -1140,6 +1140,19 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let start = put(b, [i32c(op)])
         return Ok(put(get(start, xs[0]), [[0xb8], zero, call(3), zero, [0x62]]))
       }
+      if name == "provider.call" && b.x.wasi {
+        let (ready, helper) = provider_helper(b)
+        return Ok(put(get(ready, xs[0]), [call(helper)]))
+      }
+      if name == "str.from_bytes" {
+        let t = index_of(b.t, ir.Ty.String)
+        let st = value_of(b.t, ir.Ty.String)
+        let arr = ir.Ty.Array(ir.Ty.Int)
+        let (x, sig) = add_type(b.x, func_type([value_of(b.t, arr)], [st]))
+        let code = flat([raw_get(0), ARRAY_LEN, array_new_default(t), lset(1), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(1), raw_get(2), raw_get(0), raw_get(2), array_get(index_of(b.t, arr)), I32_WRAP, array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(1), AS_NON_NULL, END])
+        let (next, helper) = add_helper(x, sig, [(1, nullable(st)), (1, Val.I32)], code)
+        return Ok(put(get(Body { x: next, ..b }, xs[0]), [call(helper)]))
+      }
       if name == "str.byte" {
         return Ok(put(get(get(b, xs[0]), xs[1]), [I32_WRAP, array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U]))
       }
@@ -1518,6 +1531,13 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     let a = index_of(b.t, t)
     let j = raw_get(2)
     o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, array_get_u(a), raw_get(1), j, array_get_u(a), I32_SUB, ltee(5), IF, raw_get(5), i32c(0), [0x48], IF_I32, i32c(-1), ELSE, i32c(1), END, RETURN, END, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4), I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END])
+  } else if let ir.Ty.Array(part) = t {
+    let a = index_of(b.t, t)
+    let (next, compare) = compare_part(b, part, eq, span)?
+    b = next
+    let j = raw_get(2)
+    o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, array_get(a), raw_get(1), j, array_get(a), compare, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)])
+    o = o.concat(if eq { I32_EQ } else { flat([I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END]) })
   } else if !tree_label(b, t).is_empty() {
     if let ir.Ty.Adt(a, args) = t {
       let base = index_of(b.t, t)
@@ -2345,6 +2365,11 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
         if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("value.text", _) = inst.op { take = true }
+        if let ir.Op.Intrinsic("provider.call", _) = inst.op {
+          if wasi && !syscalls.contains("shiki_provider_v1_alloc") {
+            syscalls = syscalls.concat(["shiki_provider_v1_alloc", "shiki_provider_v1_exchange", "shiki_provider_v1_release"])
+          }
+        }
       }
     }
   }
@@ -2619,7 +2644,9 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
       next = updated
       sig = ty
     }
-    entries = entries.concat(import_entry(m, name, sig))
+    if name == "shiki_provider_v1_alloc" { sig = frame }
+    if name == "shiki_provider_v1_release" { sig = action }
+    entries = entries.concat(import_entry(if name.starts_with("shiki_provider_v1_") { "shiki:providers" } else { m }, name, sig))
   }
   let imports = vector(4 + offset, entries)
   let mut funcs: Array[Int] = []
@@ -2881,6 +2908,32 @@ fn series(name: String) -> Array[Int] {
   }
   let v = raw_get(if name == "f64.sin" { 5 } else { 4 })
   out.concat(flat([v, [0x9a], v, n, [0xfc, 2], i32c(1), I32_AND, [0x1b]]))
+}
+
+// Provider memory is private memory 1 after in-process linking.
+// Exchange consumes the input. Copy status and data into a GC array before release.
+fn provider_helper(b: Body) -> (Body, Int) {
+  if let Some(id) = b.x.named.get("provider.call") {
+    return (b, id)
+  }
+  let ty = ir.Ty.Array(ir.Ty.Int)
+  let t = index_of(b.t, ty)
+  let ref_ty = value_of(b.t, ty)
+  let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
+  let ops = flat([
+    raw_get(0), ARRAY_LEN, ltee(1), syscall(x, "shiki_provider_v1_alloc"), ltee(2), I32_EQZ, IF, UNREACHABLE, END,
+    BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1),
+    raw_get(2), raw_get(3), I32_ADD, raw_get(0), raw_get(3), array_get(t), I32_WRAP, [0x3a, 0x40, 1, 0],
+    raw_get(3), i32c(1), I32_ADD, lset(3), br(0), END, END,
+    raw_get(2), raw_get(1), syscall(x, "shiki_provider_v1_exchange"), ltee(2), [0x28, 0x42, 1, 4], ltee(1), i32c(1), I32_ADD, array_new_default(t), ltee(4),
+    i32c(0), raw_get(2), [0x28, 0x42, 1, 12], I64_EXTEND_U, array_set(t),
+    i32c(0), lset(3), BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1),
+    raw_get(4), raw_get(3), i32c(1), I32_ADD, raw_get(2), [0x28, 0x42, 1, 0], raw_get(3), I32_ADD, [0x2d, 0x40, 1, 0], I64_EXTEND_U, array_set(t),
+    raw_get(3), i32c(1), I32_ADD, lset(3), br(0), END, END,
+    raw_get(2), syscall(x, "shiki_provider_v1_release"), raw_get(4), AS_NON_NULL, END,
+  ])
+  let (next, id) = add_helper(x, sig, [(3, Val.I32), (1, nullable(ref_ty))], ops)
+  (Body { x: Extra { named: next.named.insert("provider.call", id), ..next }, ..b }, id)
 }
 
 fn syscall(x: Extra, name: String) -> Array[Int] {

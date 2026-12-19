@@ -194,3 +194,28 @@ fn catches_panics() {
     );
     assert!(out.data.is_null() && out.len == 0);
 }
+
+/// Allocate a zeroed input or descriptor area in the provider reactor.
+/// Release with shiki_provider_v1_free using the same pointer and length.
+#[cfg(target_os = "wasi")]
+#[unsafe(no_mangle)]
+pub extern "C" fn shiki_provider_v1_alloc(len: usize) -> *mut u8 {
+    let mut bytes = Vec::new();
+    if len == 0 || bytes.try_reserve_exact(len).is_err() {
+        return ptr::null_mut();
+    }
+    bytes.resize(len, 0);
+    Box::into_raw(bytes.into_boxed_slice()).cast()
+}
+
+#[cfg(all(
+    feature = "crypto",
+    feature = "pattern",
+    feature = "formats",
+    feature = "calendar",
+    feature = "compress",
+    feature = "raster",
+    feature = "exact",
+    feature = "binary"
+))]
+mod packet;

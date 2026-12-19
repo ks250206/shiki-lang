@@ -84,7 +84,7 @@ def run(*args, cwd=ROOT):
                           encoding="utf-8", timeout=180).stdout
 
 
-def build(target):
+def build(target, provider_ids=()):
     """Cargo metadata alone unifies features from the workspace's dev dependencies."""
     output = subprocess.run(
         ["cargo", "build", "--release", "--locked", "-p", "shiki-cli",
@@ -93,10 +93,10 @@ def build(target):
     )
     artifacts = [json.loads(line) for line in output.stdout.splitlines()]
     built = {a["package_id"] for a in artifacts if a["reason"] == "compiler-artifact"}
+    built.update(provider_ids)
     executables = [Path(a["executable"]) for a in artifacts if a.get("executable")]
     require(len(executables) == 1 and executables[0].name == EXE, "expected a single CLI")
-    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
-                              "--filter-platform", target))
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1"))
     packages = {p["id"]: p for p in metadata["packages"]}
     dependencies = [packages[p] for p in sorted(built) if packages[p]["source"]]
     return executables[0], dependencies
@@ -125,6 +125,9 @@ def target_dependencies(target):
     """Preview CLI notices without cross-compiling. Releases use build artifacts."""
     tree = run("cargo", "tree", "--locked", "-p", "shiki-cli", "--target", target,
                "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
+    for platform in (target, "wasm32-wasip1"):
+        tree += run("cargo", "tree", "--locked", "-p", "shiki-providers", "--target", platform,
+                    "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
     # Include host build dependencies even when previewing a different target.
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1"))
     packages = {(p["name"], "v" + p["version"]): p for p in metadata["packages"]}
@@ -377,10 +380,19 @@ def main():
     require(host == args.target, f"expected {args.target}, got {host}")
     files = {p: (ROOT / p).read_bytes() for p in (*SAMPLES, BASELINE, "LICENSE")}
     os.environ.pop("SHIKI_STAGE2_DIR", None)
+    base = ["cargo", "build", "--locked", "--release", "-p", "shiki-providers"]
+    provider_ids = set()
+    for flags in [[], ["--target", "wasm32-wasip1"]]:
+        messages = subprocess.run([*base, *flags, "--message-format=json-render-diagnostics"],
+                                  cwd=ROOT, check=True, stdout=subprocess.PIPE, timeout=1800).stdout
+        provider_ids.update(a["package_id"] for a in map(json.loads, messages.splitlines())
+                            if a["reason"] == "compiler-artifact")
+    os.environ["SHIKI_PROVIDERS_DIR"] = json.loads(run("cargo", "metadata", "--locked", "--no-deps",
+                                                        "--format-version", "1"))["target_directory"]
     with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:
         os.environ["SHIKI_STAGE2_DIR"] = str(prepare_stage2(Path(tmp)))
         try:
-            cli, dependencies = build(host)
+            cli, dependencies = build(host, provider_ids)
         finally:
             del os.environ["SHIKI_STAGE2_DIR"]
     files[EXE] = cli.read_bytes()

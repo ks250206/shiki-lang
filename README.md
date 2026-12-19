@@ -238,18 +238,15 @@ Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.
 
 ## Compiled execution
 
-Use a stable Rust toolchain. For Wasm, install Node.js 24 and run `rustup target add wasm32-wasip1`. From the repository root, try
+Use the distributed Stage 2 CLI with a C99 compiler for native linking and Wasmtime for WASI execution.
 
 ~~~sh
 shiki run examples/hello.shiki --target wasm
 shiki build examples/hello.shiki --target native -o hello
 ./hello
-shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
 
-The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [Building and running](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
-
-For standalone TOML/YAML, calendar, localization and image operations, run `shiki runtime fetch` once to cache the pinned Cargo dependencies. Subsequent builds use Cargo in frozen mode. Try `shiki run examples/portable.shiki --target wasm`. Async functions, file access and clock reads still require the host interpreter.
+Native builds use Cranelift and the bundled C99 runtime. Stage 2 emits WASI Preview 1 directly. The default run target is the interpreter. See [Building and running](https://ks250206.github.io/shiki-lang/guide/build/).
 
 ## Proof kernel and finite models
 

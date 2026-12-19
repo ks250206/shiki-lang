@@ -267,7 +267,6 @@ async fn main() effects { Async, Console } {
 }
 
 #[test]
-#[ignore = "rustc, wasm32-wasip1 and Node.js required"]
 fn offline_backend_conformance_and_abi() {
     let temp = fixture();
     let dir = temp.path();

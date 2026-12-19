@@ -66,7 +66,7 @@ NEGATIVE = {
     "SHK-E001": "fn main() { println(1) }",
     "SHK-I003": "import a\nfn main() {}",
 }
-EMIT = {"emit-js": ["case.shiki", "out.mjs", "0"], "emit-wasmgc": [], "emit-rust": []}
+EMIT = {"emit-js": ["case.shiki", "out.mjs", "0"], "emit-wasmgc": [], "emit-wasi": []}
 
 
 def require(condition, detail):
@@ -130,7 +130,7 @@ def case(name, compiler, cwd, rust):
     # Stage 0 interprets the same emission entry points.
     prefix = ["run", ENTRY, "--stdin", "--"] if rust else []
     out = run(compiler, *prefix, name, *EMIT[name], data=src.read_bytes()).stdout
-    marker = {"emit-js": b"\0\n", "emit-wasmgc": b"0061736d", "emit-rust": b"fn main("}
+    marker = {"emit-js": b"\0\n", "emit-wasmgc": b"0061736d", "emit-wasi": b"0061736d"}
     require(marker[name] in out, out[:200])
     if name == "emit-wasmgc":
         host = ROOT / "crates/shiki-cli/src/backend/wasmgc/host.mjs"

@@ -30,10 +30,11 @@ class CandidateTest(unittest.TestCase):
             {"id": "cli", "source": None},
             {"id": "normal", "source": "registry"},
             {"id": "dev-only", "source": "registry"},
+            {"id": "provider-only", "source": "registry"},
         ]})
-        cli, dependencies = build("host")
+        cli, dependencies = build("host", {"normal", "provider-only"})
         self.assertEqual(cli, Path(EXE))
-        self.assertEqual([p["id"] for p in dependencies], ["normal"])
+        self.assertEqual([p["id"] for p in dependencies], ["normal", "provider-only"])
 
     def test_deterministic_order_and_roundtrip(self):
         expected = self.zip.read_bytes()

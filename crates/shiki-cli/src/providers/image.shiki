@@ -1,0 +1,28 @@
+module std.image
+import std.wire
+
+pub struct Image { pub width: Int, pub height: Int, pub pixels: Array[Int] }
+
+pub fn rgb(width: Int, height: Int, pixels: Array[Int]) -> Result[Image, String] {
+  if width <= 0 || height <= 0 || width > 16384 || height > 16384 || width * height * 3 != pixels.len() {
+    return Err("invalid image dimensions")
+  }
+  for x in pixels { if x < 0 || x > 255 {
+    return Err("invalid pixel")
+  }
+  }
+  Ok(Image { width, height, pixels })
+}
+pub fn png(im: Image) -> Result[Array[Int], String] {
+  wire.call("raster", "png", [wire.utf8(im.width.to_string()), wire.utf8(im.height.to_string()), im.pixels])
+}
+pub fn jpeg(im: Image) -> Result[Array[Int], String] {
+  wire.call("raster", "jpeg", [wire.utf8(im.width.to_string()), wire.utf8(im.height.to_string()), im.pixels])
+}
+pub fn decode(data: Array[Int]) -> Result[Image, String] {
+  let dims = wire.text("raster", "dimensions", [data])?.split(" ")
+  let rgba = wire.call("raster", "decode", [data])?
+  let mut pixels: Array[Int] = []
+  for i in 0..<rgba.len() { if i % 4 != 3 { pixels = pixels.push(rgba[i]) } }
+  rgb(dims[0].to_int().unwrap(), dims[1].to_int().unwrap(), pixels)
+}

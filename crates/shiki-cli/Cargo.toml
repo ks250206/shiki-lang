@@ -30,6 +30,8 @@ url = "2"
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
+wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "simd"] }
+wasm-encoder = { version = "0.245.1", features = ["wasmparser"] }
 wit-component = "0.245.1"
 wit-bindgen-core = "0.54"
 wit-bindgen-rust = "0.54"
@@ -145,10 +147,6 @@ name = "selfhost_check"
 path = "tests/selfhost_check.rs"
 
 [[test]]
-name = "core_rust_wasi"
-path = "tests/core_rust_wasi.rs"
-
-[[test]]
 name = "core_js"
 path = "tests/core_js.rs"
 
@@ -183,10 +181,6 @@ path = "tests/selfhost_determinism.rs"
 [[test]]
 name = "selfhost_web"
 path = "tests/selfhost_web.rs"
-
-[[test]]
-name = "selfhost_rust_wasi"
-path = "tests/selfhost_rust_wasi.rs"
 
 [[test]]
 name = "selfhost_tooling"

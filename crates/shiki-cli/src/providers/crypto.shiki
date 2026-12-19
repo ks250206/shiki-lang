@@ -1,0 +1,60 @@
+module std.crypto
+import std.wire
+
+pub fn hmac_sha256(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "hmac_sha256", [key, message])
+}
+
+pub fn hmac_sha256_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  let result = wire.call("crypto", "hmac_sha256_verify", [key, message, tag])?
+  Ok(result[0] == 1)
+}
+
+pub fn hmac_sha512(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "hmac_sha512", [key, message])
+}
+
+pub fn hmac_sha512_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  let result = wire.call("crypto", "hmac_sha512_verify", [key, message, tag])?
+  Ok(result[0] == 1)
+}
+
+pub fn hkdf_sha256(ikm: Array[Int], salt: Array[Int], info: Array[Int], length: Int) -> Result[Array[Int], String] {
+  wire.call("crypto", "hkdf_sha256", [ikm, salt, info, wire.utf8(length.to_string())])
+}
+
+pub fn aes256gcm_seal(key: Array[Int], nonce: Array[Int], aad: Array[Int], plaintext: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "aes256gcm_seal", [key, nonce, aad, plaintext])
+}
+
+pub fn aes256gcm_open(key: Array[Int], nonce: Array[Int], aad: Array[Int], ciphertext: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "aes256gcm_open", [key, nonce, aad, ciphertext])
+}
+
+pub fn ed25519_public(seed: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "ed25519_public", [seed])
+}
+
+pub fn ed25519_sign(seed: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "ed25519_sign", [seed, message])
+}
+
+pub fn ed25519_verify(public_key: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
+  let result = wire.call("crypto", "ed25519_verify", [public_key, message, signature])?
+  Ok(result[0] == 1)
+}
+
+pub struct HkdfOptions { pub salt: Array[Int], pub info: Array[Int], pub length: Int }
+pub struct AeadKey { pub key: Array[Int], pub aad: Array[Int] }
+
+pub fn hkdf_sha256_with(ikm: Array[Int], opts: HkdfOptions) -> Result[Array[Int], String] {
+  wire.call("crypto", "hkdf_sha256", [ikm, opts.salt, opts.info, wire.utf8(opts.length.to_string())])
+}
+
+pub fn aes256gcm_seal_with(plaintext: Array[Int], aead: AeadKey, nonce: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "aes256gcm_seal", [aead.key, nonce, aead.aad, plaintext])
+}
+
+pub fn aes256gcm_open_with(ciphertext: Array[Int], aead: AeadKey, nonce: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "aes256gcm_open", [aead.key, nonce, aead.aad, ciphertext])
+}

@@ -96,6 +96,24 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
+        "Fs.read_text" if arg(0)?.starts_with("\0provider:") => {
+            let key = &arg(0)?[10..];
+            vec![
+                match key {
+                    "std.bytes" => include_str!("providers/bytes.shiki"),
+                    "std.compress" => include_str!("providers/compress.shiki"),
+                    "std.crypto" => include_str!("providers/crypto.shiki"),
+                    "std.exact" => include_str!("providers/exact.shiki"),
+                    "std.hash" => include_str!("providers/hash.shiki"),
+                    "std.image" => include_str!("providers/image.shiki"),
+                    "std.regex" => include_str!("providers/regex.shiki"),
+                    "std.time" => include_str!("providers/time.shiki"),
+                    "std.wire" => include_str!("providers/wire.shiki"),
+                    _ => shiki_syntax::standard_module(key).unwrap_or_default(),
+                }
+                .into(),
+            ]
+        }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
             shiki_syntax::standard_module(&arg(0)?[5..])
                 .unwrap_or_default()
@@ -630,7 +648,7 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.persist(path)?;
     Ok(())
 }
-fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
+pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
     use std::process::Command;
     let [target, out, data, map, policy, json, sources, argv @ ..] = flags else {
         return Err(io::Error::other("invalid artifact request"));
@@ -676,6 +694,11 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     _ => Err(io::Error::other("odd wasm hex length")),
                 })
                 .collect::<io::Result<Vec<_>>>()?;
+            let bytes = if *target == "wasm" {
+                crate::provider_link::link(bytes, crate::provider_link::reactor)?
+            } else {
+                bytes
+            };
             if *target == "wasm" {
                 command = Command::new("wasmtime");
                 command.env_remove("SHIKI_STAGE2_HANDOFF");
@@ -790,13 +813,6 @@ fn test_process(command: &mut std::process::Command) -> io::Result<Vec<String>> 
     }
 }
 
-fn fields(output: std::process::Output) -> Vec<String> {
-    vec![
-        output.status.code().unwrap_or(1).to_string(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    ]
-}
 fn status(ok: bool) -> Vec<String> {
     vec![u8::from(!ok).to_string(), String::new(), String::new()]
 }

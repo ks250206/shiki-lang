@@ -35,14 +35,13 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
-| `shiki runtime fetch` | [単体ビルド用に固定された依存を事前取得](../../guide/build/) |
 | `shiki build lib.shiki --target js --bindings typescript -o pkg` | [ES Modules と型宣言を含む npm パッケージを生成](../../guide/javascript/) |
 | `shiki run file.shiki --target js` | 生成した JavaScript を Node.js で実行 |
 | `shiki build lib.shiki --target component` | [WIT と Wasm コンポーネントを生成](../../guide/interop/) |
 | `shiki build lib.shiki --target browser` | ブラウザ向けライブラリを生成 |
 | `shiki build lib.shiki --bindings python` / `--bindings rust` | 検査済み関数と CPU テンソルのライブラリを生成 |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
-| `shiki build file.shiki --target native --explain` | [ネイティブコードが速い経路に入ったか、更新がコピーになる箇所を表示](../../guide/build/) |
+| `shiki build file.shiki --target native --explain` | [使用するバックエンドと更新がコピーになる箇所を表示](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki run file.shiki --target jit` / `shiki test file.shiki --target jit` | [Cranelift でプロセス内にコンパイルして実行](#cranelift-jit)。全体を実行前に判定し、範囲外なら何も実行せずに `SHK-B001` |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
@@ -75,7 +74,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
-| `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`、Stage 0 の `--target wasm` が使う `wasm32-wasip1` と `--target component`・`browser` が使う `wasm32-unknown-unknown` の各ターゲット）の有無を表示 |
+| `shiki doctor` | 対応機能と C コンパイラ、Wasmtime、Node.js、Z3、cvc5、相互運用用の Rust ターゲットを確認します。 |
 | `shiki --version` | 処理系のバージョンを表示 |
 | `shiki --help` / `shiki help` | すべてのコマンドの使い方を表示 |
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
@@ -208,21 +207,6 @@ cargo test --locked -p shiki-cli --test selfhost_web
 `emit-js` の 4 番目の引数は、先頭に共有するランタイムの行数です。出力は JS、NUL だけの行、マップの順に並びます。マップの列は UTF-16 単位で数え、BOM、CRLF、日本語、サロゲートペアの文字に対応します。`NAME=PATH` はインポートするモジュールをファイル番号の順に追加します。読み込みには `read_root` を持つポリシーが必要です。失敗時は `! code file:start:end message` の 1 行を返します。
 
 #499 では、推移的な import とダイヤモンド型の import で、JS、ソースマップ、WasmGC の各出力が Rust とバイト単位で一致することを確認します。#497 の Core ダンプ 68 件と CoreVm の対照実行 59 件に加え、配列更新、修飾付き列挙子、`Array[dyn Val]`、文字列の `match` を検証します。型引数を省略した `Channel` は `Channel[String]` になります。WasmGC の `assert` は失敗時に SHK-R003 を報告し、比較式では左右の値も表示します。Core JS は Rust と同じく `assert` を拒否します。[ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md)
-### 実験的な Rust・WASI 出力
-
-両ステージは標準入力から入口のソースを読み、同じ単体ビルド用 Rust 2024 ソースを出力します。第 1 引数は診断に使う入口のファイル名です。依存モジュールは `emit-rust main.shiki math math.shiki` のようにドット区切りのモジュール名とパスの組で追加し、ホストのポリシーで読み取りを許可します。移植可能な Core の範囲外にある F64、Char、ハンドラ、組み込み命令は `SHK-B001` で拒否します。
-
-```sh
-shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
-rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
-./hello
-shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
-rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
-SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
-```
-
-生成したプログラムに `--format=json` を渡すと JSON 診断を出力し、`SHIKI_BACKTRACE=1` でフレームを追加します。両ターゲットの差分テストには Node.js 24 と Rust の WASI ターゲットが必要です。[ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
-
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。
@@ -311,7 +295,7 @@ shiki test app.shiki --target jit --format json
 
 範囲外の構文（F64、テンソル、非同期処理、OS 効果、`@test(...)` など）が 1 つでもあれば、どのテストも実行せずに最初の位置を `SHK-B001` で示します。インタプリタへは戻りません。`--pipeline legacy`、`--coverage-lcov`、`--watch`、`--policy`、`--stdin`、`--` 以降の引数、`shiki build --target jit` は使えません。
 
-開発用バックエンドは `shiki build --target native --pipeline core` で選びます。範囲外のプログラムは Core IR から Rust への経路（ADR 0270）でビルドします。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
+Native は Cranelift と C99 ランタイムを使用します。拡張標準ライブラリには同梱のプロバイダーをリンクします。
 
 `SHIKI_JIT_TIMINGS=FILE` を設定すると、実行ごとに読み込みと型検査（`frontendUs`）、Core IR への変換と検証（`lowerUs`）、Cranelift のコンパイル（`codegenUs`）、1 回目の実行（`executionUs`）、プロセス開始からの時間（`processUs`）を 1 行の JSON で追記します。`SHIKI_JIT_ITERATIONS=N` を加えると、`run` は同じコードで `main` をさらに N 回実行し、1 回あたりの中央値と p95 を記録します。`python3 -B scripts/bench_jit.py` は毎回新しいプロセスで計測し、中央値と p95 をまとめます。
 
@@ -375,7 +359,7 @@ shiki test app.shiki --target jit --format json
 
 `SHK-B003` は互換性の基準が読み取れない場合や、仕様上の差分が検出された場合に返ります。
 
-`SHK-B004` は `--explain` の注記で、ネイティブコードまたは WASM が完全な実行時の経路になった原因の位置を示します。エラーではありません。
+`SHK-B004` は `--explain` の注記で、Native または WASI のコード生成方式を示します。エラーではありません。
 
 `SHK-B005` も `--explain` の注記で、配列・Map・Set・キュー・構造体の更新が上書きでなくコピーになる箇所と、その理由を示します。JSON では `copy` フィールドに `variable`、`update`、`reason`、`related` が入ります。
 

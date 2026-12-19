@@ -162,7 +162,11 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         };
         match flag.as_str() {
             "--policy" => policy = true,
-            "--wasi-bench" if cmd == "run" => { iter.next()?; iter.next()?; iter.next()?; }
+            "--wasi-bench" if cmd == "run" => {
+                iter.next()?;
+                iter.next()?;
+                iter.next()?;
+            }
             "--target" => target = Some(value),
             "--format" => json = value == "json",
             "--timeout-ms" if cmd == "test" => return None,
@@ -179,7 +183,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             _ => return None,
         }
     }
-    host |= policy && target != Some("wasm");
+    host |= policy && !(target == Some("wasm") || cmd == "run" && target == Some("native"));
     // The distributed run command defaults to the interpreter.
     host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
         || target.is_some_and(|t| !matches!(t, "native" | "js" | "jit" | "wasm-gc" | "wasm"))

@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib", "rlib", "cdylib"]
 
 [features]
 default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary"]

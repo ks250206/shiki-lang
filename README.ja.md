@@ -164,16 +164,12 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 
 `shiki check FILE` でインポートを含めて型検査し、`shiki run FILE` で引数なしの main を呼び出します。`shiki test FILE` はテストを実行し、最初の失敗で停止します。`shiki doctor --format json` で[対応表の元データ](capabilities.json)を読めます。[診断](specification/diagnostic.schema.json)には元の UTF-8 のバイト位置が入ります。終了コードは成功が 0、診断が 1、使い方の誤りが 2 です。
 
-標準の実行先はインタプリタです。[単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/)では型検査済み関数を Rust に変換し、rustc と LLVM を使います。Wasm には Node.js 24 も用意します。
+標準の実行先はインタプリタです。配布版の [単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/) は Native で Cranelift と C99 コンパイラを使い、WASI Preview 1 を直接出力します。WASI の実行には Wasmtime を使います。
 
 ~~~sh
-rustup target add wasm32-wasip1
 shiki run examples/hello.shiki --target wasm
 shiki build examples/hello.shiki --target native -o hello
-shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
-
-TOML・YAML、暦、国際化、画像処理を単体ビルドするときは、先に `shiki runtime fetch` で固定された依存を取得してください。以降のビルドはオフラインで行います。`shiki run examples/portable.shiki --target wasm` で試せます。非同期関数、ファイル操作、時計の読み取りにはホストのインタプリタを使います。
 
 GPU 版は `cargo run --locked --features gpu -- run examples/curvature.shiki --target gpu` で試せます。F64 にはネイティブの wgpu で `SHADER_F64` に対応する機器が必要です。
 

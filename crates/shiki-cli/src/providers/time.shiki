@@ -1,0 +1,24 @@
+module std.time
+import std.wire
+
+pub struct Timestamp { pub millis: Int }
+pub fn parse(value: String) -> Result[Timestamp, String] {
+  let text = wire.text("calendar", "parse", [wire.utf8(value)])?
+  Ok(Timestamp { millis: text.to_int().unwrap() })
+}
+pub fn format_with(t: Timestamp, pattern: String, zone: String) -> Result[String, String] {
+  wire.text("calendar", "strftime", [wire.utf8(t.millis.to_string()), wire.utf8(zone), wire.utf8(pattern)])
+}
+
+pub fn format(t: Timestamp, zone: String) -> Result[String, String] {
+  format_with(t, "%Y-%m-%dT%H:%M:%S%:z", zone)
+}
+
+impl Timestamp {
+  pub fn format_with(self: Self, pattern: String, zone: String) -> Result[String, String] {
+    format_with(self, pattern, zone)
+  }
+  pub fn format(self: Self, zone: String) -> Result[String, String] {
+    format(self, zone)
+  }
+}

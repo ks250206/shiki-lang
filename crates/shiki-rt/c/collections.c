@@ -53,6 +53,9 @@ oom:
   report(ctx, params, 7, "allocation failed");
   return NULL;
 }
+#if defined(SHIKI_MAIN_RESULT) || defined(SHIKI_MAIN_OPTION)
+static void check_main_result(Slot v);
+#endif
 void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
                      U id, U move_result) {
   Chunk *chunk = f->chunk;
@@ -63,8 +66,12 @@ void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
     Slot v = f->slots[id];
     if (parent)
       parent->slots[call->dst] = move_result ? take(&f->slots[id]) : retain(f, v);
-    else if (out)
+    else if (out) {
       *out = v.word;
+#if defined(SHIKI_MAIN_RESULT) || defined(SHIKI_MAIN_OPTION)
+      check_main_result(v);
+#endif
+    }
   }
   for (size_t i = f->n; i; --i)
     release(f, &f->slots[i - 1]);
@@ -142,20 +149,56 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   size_t n = s->n;
   Header *h;
   char msg[160];
-#ifdef SHIKI_BOOTSTRAP_NUMBERS
-  if ((op >= 60 && op <= 78) || (op == 29 && a.kind == FLOAT64)) {
+  if ((op >= 82 && op <= 106) || (op >= 60 && op <= 78) || (op == 29 && a.kind == FLOAT64)) {
     *out = zero;
     out->kind = op == 60 || op == 77 ? INTEGER :
         op == 29 || op == 65 || op == 73 || op == 75 || op == 78 ? BOOLEAN : FLOAT64;
     out->word = SHIKI_BOOTSTRAP_NUMBERS(op, x, y, s->imm, a.ptr, a.u.len);
     return 0;
   }
-#endif
   if (op >= 22 && op <= 29) {
     *out = zero;
     return scalar(ctx, s, out, op, x, y);
   }
   switch (op) {
+  case 108: exit(x >= 0 && x <= 255 ? (int)x : 1);
+#ifdef SHIKI_PROVIDERS
+  case 107: {
+    typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
+    extern U shiki_provider_v1_packet(const unsigned char *, size_t, ProviderBuffer *);
+    extern void shiki_provider_v1_free(ProviderBuffer *);
+    unsigned char *input = malloc(a.u.len ? a.u.len : 1);
+    if (!input) goto oom;
+    U status = 0;
+    for (size_t i = 0; i < a.u.len; ++i) {
+      int64_t byte = ((const Slot *)a.ptr)[i].word;
+      if ((uint64_t)byte > 255) status = 1;
+      input[i] = (unsigned char)byte;
+    }
+    ProviderBuffer reply = {0};
+    if (!status) status = shiki_provider_v1_packet(input, a.u.len, &reply);
+    for (size_t i = 0; i < a.u.len; ++i) ((volatile unsigned char *)input)[i] = 0;
+    free(input);
+    h = reply.len < SIZE_MAX ? allocate(f, reply.len + 1, sizeof(Slot)) : NULL;
+    if (h) {
+      h->len = reply.len + 1;
+      h->depth = 1;
+      for (size_t i = 0; i < h->len; ++i) {
+        h->fields[i] = zero;
+        h->fields[i].kind = INTEGER;
+        h->fields[i].word = i ? reply.data[i-1] : status;
+      }
+    }
+    shiki_provider_v1_free(&reply);
+    if (!h) goto oom;
+    *out = zero;
+    out->kind = ARRAY;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = h->len;
+    return 0;
+  }
+#endif
   case FLOAT64:
   case CHARACTER:
   case UNIT:

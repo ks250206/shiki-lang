@@ -2,6 +2,7 @@
 #include "../c/memory.c"
 #include "../c/utf8.c"
 #include "../c/math.c"
+#include "../c/numbers.c"
 #include "../c/io.c"
 typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "case.inc"

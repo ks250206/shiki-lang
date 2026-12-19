@@ -71,7 +71,7 @@ pub fn request_instance(jobs: Array[Job], source: Int, values: Array[Ty], at: ir
 }
 
 pub fn row(p: hir.Package, f: resolve.FnSig, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
-  if (f.asynchronous && !p.table.bootstrap) || f.row.tail.is_some() {
+  if (f.asynchronous && !p.table.bootstrap && !p.table.native_user) || f.row.tail.is_some() {
     return Err(hir.reject(at, "effects"))
   }
   shapes.row(p.table, f.row, at)

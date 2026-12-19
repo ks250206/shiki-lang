@@ -41,6 +41,7 @@ enum Optimization {
 }
 
 pub mod compiler_host;
+mod provider_link;
 
 // ADR 0309. Compile the same graph and SMT engines into the trusted host.
 // Only the CLI binary uses their editing and certificate commands.
@@ -148,7 +149,7 @@ fn emit(dir: &Path) -> Result<(), Failure> {
         let name = op.item.name.as_str();
         let console = matches!(
             name,
-            "Console.print" | "Console.println" | "Console.eprintln"
+            "Console.print" | "Console.println" | "Console.eprintln" | "Cli.exit"
         );
         let allowed = native_codegen::COMPILER_HOST.contains(&name);
         if !(console || host.is_some() && allowed) {
@@ -202,7 +203,55 @@ fn emit(dir: &Path) -> Result<(), Failure> {
     }
     write(dir, "target", target.as_bytes())?;
     write(dir, "program.o", &bytes)?;
-    write(dir, "runtime.c", shiki_rt::c_runtime_source().as_bytes())
+    let providers = input
+        .core
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|i| {
+            matches!(
+                i.op,
+                ir::core::Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _)
+            )
+        });
+    if providers {
+        let archive = provider_link::native().map_err(|e| (5, e.to_string()))?;
+        write(dir, "providers.a", &archive)?;
+    }
+    let main_result = input.core.functions.iter().find_map(|f| {
+        let sig = &f.signature;
+        if !matches!(sig.item.name.as_str(), "main" | "@::main") {
+            return None;
+        }
+        let ir::IrTy::Adt(id, _) = &sig.result else {
+            return None;
+        };
+        let adt = &input.core.adts[id.0];
+        let ir::Shape::Enum(variants) = &adt.shape else {
+            return None;
+        };
+        match (adt.item.name.as_str(), variants.as_slice()) {
+            ("Result", [(ok, _), (err, fields)])
+                if ok.name == "Ok" && err.name == "Err" && fields.len() == 1 =>
+            {
+                Some("RESULT")
+            }
+            ("Option", [(none, _), (some, _)]) if none.name == "None" && some.name == "Some" => {
+                Some("OPTION")
+            }
+            _ => None,
+        }
+    });
+    let source = shiki_rt::c_runtime_source();
+    let mut prefix = String::new();
+    if providers {
+        prefix.push_str("#define SHIKI_PROVIDERS 1\n");
+    }
+    if let Some(kind) = main_result {
+        prefix.push_str(&format!("#define SHIKI_MAIN_{kind} 1\n"));
+    }
+    write(dir, "runtime.c", format!("{prefix}{source}").as_bytes())
 }
 
 unsafe fn decode(ptr: *const i64, n: usize) -> Option<String> {

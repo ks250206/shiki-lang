@@ -91,8 +91,8 @@ function purePortable(extra = {}) {
 function bundledPortable(extra = {}) {
   return {
     interpreter: full('完全対応（組み込み純粋 Rust 実装）', 'Full support (bundled pure-Rust runtime)'),
-    native: full('完全対応（shiki runtime fetch 不要）', 'Full support (no shiki runtime fetch required)'),
-    wasm: full('完全対応（WASI Preview 1・shiki runtime fetch 不要）', 'Full support (WASI Preview 1, no runtime fetch)'),
+    native: full('完全対応', 'Full support'),
+    wasm: full('完全対応（WASI Preview 1）', 'Full support (WASI Preview 1)'),
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（JS ランタイムに同梱）', 'Full support (bundled in JS runtime)'),
     playground: full('完全対応（Playground で実行可能）', 'Full support (runs in Playground)'),
@@ -105,8 +105,8 @@ function bundledPortable(extra = {}) {
 function cargoFeatureModule(feat, extra = {}) {
   return {
     interpreter: full('完全対応', 'Full support'),
-    native: full(`完全対応（初回のみ shiki runtime fetch 要: ${feat}）`, `Full support (one-time shiki runtime fetch: ${feat})`),
-    wasm: full(`完全対応（WASI P1・初回のみ shiki runtime fetch 要: ${feat}）`, `Full support (WASI P1; one-time shiki runtime fetch: ${feat})`),
+    native: full(`完全対応（同梱: ${feat}）`, `Full support (bundled: ${feat})`),
+    wasm: full(`完全対応（WASI P1・同梱: ${feat}）`, `Full support (WASI P1; bundled: ${feat})`),
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（JS ランタイムモジュールに実装）', 'Full support (implemented in JS runtime)'),
     playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
@@ -119,7 +119,7 @@ function cargoFeatureModule(feat, extra = {}) {
 function sciFormatModule(feat = 'compress, files', extra = {}) {
   return {
     interpreter: full('完全対応（メモリ内デコード/エンコード・ファイル入出力は --policy 要）', 'Full support (in-memory codecs; file I/O requires --policy)'),
-    native: full(`完全対応（ファイル入出力は --policy・初回のみ shiki runtime fetch 要: ${feat}）`, `Full support (file I/O needs --policy; shiki runtime fetch: ${feat})`),
+    native: full(`完全対応（ファイル入出力は --policy・同梱: ${feat}）`, `Full support (file I/O needs --policy; bundled: ${feat})`),
     wasm: partial(`一部対応（メモリ内デコード/エンコードのみ・ファイル I/O は非対応）`, `Partial (in-memory codecs only; host file I/O unavailable in WASI)`),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（SciFormat 組み込みは JS ターゲット未実装）', 'Unsupported (SciFormat builtins are not lowered to JS)'),
@@ -147,8 +147,8 @@ function cliOnlyModule(reasonJa, reasonEn, extra = {}) {
 function protocolModule(proto) {
   return {
     interpreter: full(`完全対応（純粋コーデック＋モック、実 TCP/シリアル通信は --policy 要）`, `Full support (pure codecs + mocks; live TCP/Serial requires --policy)`),
-    native: partial(`一部対応（純粋フレーム構築・モックのみ。実 TCP/シリアルは CLI 専用・runtime fetch 要: binary, files）`, `Partial (pure frame codecs & mocks only; live TCP/Serial is CLI-only; needs runtime fetch: binary, files)`),
-    wasm: partial(`一部対応（純粋フレーム構築・モックのみ・runtime fetch 要: binary）`, `Partial (pure frame codecs & mocks only; needs runtime fetch: binary)`),
+    native: partial(`一部対応（純粋フレーム構築・モックのみ。実 TCP/シリアルは CLI 専用・同梱: binary, files）`, `Partial (pure frame codecs & mocks only; live TCP/Serial is CLI-only; bundled: binary, files)`),
+    wasm: partial(`一部対応（純粋フレーム構築・モックのみ・同梱: binary）`, `Partial (pure frame codecs & mocks only; bundled: binary)`),
     wasm_gc: WASM_GC_NO,
     js: partial(`一部対応（純粋フレーム構築・モックのみ。実 TCP/シリアル通信は非対応）`, `Partial (pure frame codecs & mocks only; live TCP/Serial unsupported)`),
     playground: partial(`一部対応（純粋フレーム構築・モックのみ動作）`, `Partial (pure frame codecs & mocks work in Playground)`),
@@ -266,15 +266,15 @@ const MODULE_OVERRIDES = {
   }),
   nanoid: cargoFeatureModule('entropy', {
     interpreter: full('完全対応（Random.bytes を使う生成は --policy random:true 要）', 'Full support (Random.bytes generation requires policy random:true)'),
-    native: full('完全対応（--policy random:true・初回のみ shiki runtime fetch 要: entropy）', 'Full support (policy random:true; one-time shiki runtime fetch: entropy)'),
-    wasm: full('完全対応（WASI P1・--policy random:true・runtime fetch 要: entropy）', 'Full support (WASI P1; policy random:true; runtime fetch: entropy)'),
+    native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
+    wasm: full('完全対応（WASI P1・--policy random:true・同梱: entropy）', 'Full support (WASI P1; policy random:true; bundled: entropy)'),
     js: partial('一部対応（Ident は Shiki 実装の std.ident で、from_random と step は動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so from_random & step work; Random.bytes generation unsupported on JS)'),
     playground: partial('一部対応（決定論的ヘルパーのみ。OS 乱数生成は非対応）', 'Partial (deterministic helpers only; OS entropy unavailable)'),
   }),
   ulid: cargoFeatureModule('entropy', {
     interpreter: full('完全対応（生成は --policy random:true 要、parse/format は純粋）', 'Full support (generation requires policy random:true; parse/format are pure)'),
-    native: full('完全対応（--policy random:true・初回のみ shiki runtime fetch 要: entropy）', 'Full support (policy random:true; one-time shiki runtime fetch: entropy)'),
-    wasm: full('完全対応（WASI P1・--policy random:true・runtime fetch 要: entropy）', 'Full support (WASI P1; policy random:true; runtime fetch: entropy)'),
+    native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
+    wasm: full('完全対応（WASI P1・--policy random:true・同梱: entropy）', 'Full support (WASI P1; policy random:true; bundled: entropy)'),
     js: partial('一部対応（Ident は Shiki 実装の std.ident で、parse・format・単調増加ヘルパーは動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so parse, format & monotonic helpers work; Random.bytes generation unsupported on JS)'),
     playground: partial('一部対応（parse / 単調増加生成ヘルパーは動作）', 'Partial (parse & monotonic helpers work)'),
   }),
@@ -282,7 +282,7 @@ const MODULE_OVERRIDES = {
   // ---- Crypto family (standard.rs:575-581 rejects wasm/Playground; JS has crypto.mjs!) ----
   crypto: {
     interpreter: full('完全対応（Random.bytes を使う鍵・ノンス生成は --policy random:true 要）', 'Full support (key/nonce generation via Random.bytes requires policy random:true)'),
-    native: full('完全対応（初回のみ shiki runtime fetch 要: crypto）', 'Full support (one-time shiki runtime fetch: crypto)'),
+    native: full('完全対応（同梱: crypto）', 'Full support (bundled: crypto)'),
     wasm: no('未対応（WASM ビルドでは std.crypto はネイティブ処理系を要求します）', 'Unsupported (WASM builds reject std.crypto and require native runtime)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（crypto.mjs で暗号プリミティブは動作。Random.bytes は非対応のため呼び出し側で鍵/ノンスを渡す）', 'Partial (crypto primitives work via crypto.mjs; Random.bytes unsupported so pass keys/nonces explicitly)'),
@@ -291,7 +291,7 @@ const MODULE_OVERRIDES = {
   },
   jwt: {
     interpreter: full('完全対応', 'Full support'),
-    native: full('完全対応（初回のみ shiki runtime fetch 要: binary, crypto）', 'Full support (one-time shiki runtime fetch: binary, crypto)'),
+    native: full('完全対応（同梱: binary, crypto）', 'Full support (bundled: binary, crypto)'),
     wasm: no('未対応（std.crypto 依存のため WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled on WASM)'),
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（crypto.mjs + bytes.mjs で HS256 署名・検証が動作）', 'Full support (HS256 signing & verification work via crypto.mjs + bytes.mjs)'),
@@ -300,7 +300,7 @@ const MODULE_OVERRIDES = {
   },
   session: {
     interpreter: full('完全対応', 'Full support'),
-    native: full('完全対応（初回のみ shiki runtime fetch 要: binary, crypto）', 'Full support (one-time shiki runtime fetch: binary, crypto)'),
+    native: full('完全対応（同梱: binary, crypto）', 'Full support (bundled: binary, crypto)'),
     wasm: no('未対応（std.crypto 依存のため WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled on WASM)'),
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（crypto.mjs + bytes.mjs で署名付きセッションが動作）', 'Full support (signed sessions work via crypto.mjs + bytes.mjs)'),
@@ -311,7 +311,7 @@ const MODULE_OVERRIDES = {
   // ---- CSV & Scientific binary formats (in-memory codecs + host files) ----
   csv: {
     interpreter: full('完全対応（メモリ内解析/生成＋ストリーム読み込みは --policy 要）', 'Full support (in-memory CSV + streaming file I/O with --policy)'),
-    native: full('完全対応（ファイル操作は --policy・runtime fetch 要: files）', 'Full support (file helpers need --policy & shiki runtime fetch: files)'),
+    native: full('完全対応（ファイル操作は --policy・同梱: files）', 'Full support (file helpers need --policy & bundled: files)'),
     wasm: partial('一部対応（メモリ内 Csv.decode/encode のみ。ファイル I/O は非対応）', 'Partial (in-memory Csv.decode/encode only; file I/O unavailable)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（メモリ内 Csv.decode/encode のみ。Fs.csv / Fs.next_record は JS 未実装）', 'Partial (in-memory Csv.decode/encode only; Fs.csv / Fs.next_record not lowered to JS)'),
@@ -326,7 +326,7 @@ const MODULE_OVERRIDES = {
   // ---- Filesystem & Environment ----
   fs: {
     interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
-    native: full('完全対応（--policy 必須・初回のみ shiki runtime fetch 要: files）', 'Full support (requires --policy & one-time shiki runtime fetch: files)'),
+    native: full('完全対応（--policy 必須・同梱: files）', 'Full support (requires --policy & bundled: files)'),
     wasm: no('未対応（WASI モジュールはホスト FS にアクセスしません）', 'Unsupported (WASI builds do not access host filesystem)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob unsupported)'),
@@ -335,7 +335,7 @@ const MODULE_OVERRIDES = {
   },
   env: {
     interpreter: full('完全対応（--policy の environment 権限必須）', 'Full support (requires environment grant in --policy)'),
-    native: full('完全対応（--policy 必須・初回のみ shiki runtime fetch 要: environment）', 'Full support (requires --policy & one-time shiki runtime fetch: environment)'),
+    native: full('完全対応（--policy 必須・同梱: environment）', 'Full support (requires --policy & bundled: environment)'),
     wasm: no('未対応（WASI モジュールはホスト環境変数を読めません）', 'Unsupported (WASI builds cannot read host env vars)'),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（effect Environment は JS ターゲット未実装）', 'Unsupported (effect Environment is not lowered to JS)'),
@@ -376,8 +376,8 @@ const MODULE_OVERRIDES = {
   }),
   email: {
     interpreter: full('完全対応（MIME メッセージ構築は純粋、SMTP 送信は --policy smtp 要）', 'Full support (MIME builder is pure; SMTP delivery requires --policy smtp)'),
-    native: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は CLI 専用・runtime fetch 要: binary）', 'Partial (pure MIME builder only; SMTP delivery is CLI-only; runtime fetch: binary)'),
-    wasm: partial('一部対応（純粋メッセージ構築のみ・runtime fetch 要: binary）', 'Partial (pure MIME builder only; runtime fetch: binary)'),
+    native: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は CLI 専用・同梱: binary）', 'Partial (pure MIME builder only; SMTP delivery is CLI-only; bundled: binary)'),
+    wasm: partial('一部対応（純粋メッセージ構築のみ・同梱: binary）', 'Partial (pure MIME builder only; bundled: binary)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は非対応）', 'Partial (pure MIME builder only; SMTP delivery unsupported)'),
     playground: partial('一部対応（純粋メッセージ構築のみ動作）', 'Partial (pure MIME builder works)'),

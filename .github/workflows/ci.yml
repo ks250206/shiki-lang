@@ -46,7 +46,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
-      - run: rustup target add wasm32-wasip1 --toolchain stable
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -57,7 +56,7 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
-      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^selfhost_/))'
+      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost:
@@ -71,7 +70,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal
-      - run: rustup target add wasm32-wasip1 --toolchain stable
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -90,7 +88,7 @@ jobs:
           python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1
       - run: |
           ulimit -s 65536 || true
-          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli -E 'binary(/^selfhost_/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli -E 'binary(/^(selfhost_|backends$|portable_standard$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -115,7 +113,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: rustup target add wasm32-wasip1 --toolchain stable
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -129,7 +126,7 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
-      - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^selfhost_/))'
+      - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
       - run: cargo +stable test --workspace --locked --doc
       - run: cargo +stable test --locked -p shiki-rt --all-features
 
@@ -183,10 +180,6 @@ jobs:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -196,42 +189,25 @@ jobs:
         with:
           node-version: 24
       - run: rustup target add wasm32-wasip1 --toolchain stable
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
-        with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-dev-debug0
-          cache-bin: false
-          save-if: false
-      - id: shiki-backends-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/shiki
-          key: shiki-cache-backends-v2-${{ runner.os }}-${{ hashFiles('crates/shiki-cli/runtime/Cargo.toml', 'crates/shiki-cli/runtime/Cargo.lock') }}-${{ hashFiles('crates/shiki-syntax/src/core_types.rs', 'crates/shiki-syntax/src/suggest.rs', 'crates/shiki-interpreter/src/*.in', 'crates/shiki-interpreter/src/standard/*.rs', 'crates/shiki-interpreter/src/host/files.rs', 'crates/shiki-interpreter/src/host/io.rs', 'crates/shiki-interpreter/src/value.rs', 'crates/shiki-interpreter/src/array.rs', 'crates/shiki-interpreter/src/bulk.rs', 'crates/shiki-interpreter/src/cursor.rs', 'crates/shiki-interpreter/src/portable.rs', 'crates/shiki-interpreter/src/ownership.rs', 'crates/shiki-interpreter/src/atomic.rs', 'crates/shiki-interpreter/src/autodiff.rs', 'crates/shiki-interpreter/src/basics.rs', 'crates/shiki-interpreter/src/science.rs', 'crates/shiki-interpreter/src/tensor.rs', 'crates/shiki-interpreter/src/graph.rs', 'crates/shiki-interpreter/src/linear.rs', 'crates/shiki-interpreter/src/operations.rs', 'crates/shiki-interpreter/src/hooks.rs', 'crates/shiki-interpreter/src/queue.rs', 'crates/shiki-interpreter/src/soa.rs', 'crates/shiki-interpreter/src/fmath.rs', 'crates/shiki-interpreter/src/codec.rs', 'crates/shiki-interpreter/src/view.rs') }}
-          restore-keys: |
-            shiki-cache-backends-v2-${{ runner.os }}-${{ hashFiles('crates/shiki-cli/runtime/Cargo.toml', 'crates/shiki-cli/runtime/Cargo.lock') }}-
-            shiki-cache-backends-v2-${{ runner.os }}-
-            shiki-cache-backends-${{ runner.os }}-
-      - run: |
-          chmod -R go-w ~/.cache/shiki 2>/dev/null || true
-          rm -f ~/.cache/shiki/runtime-v1/*.failed
-      - run: cargo +stable run --locked -- runtime fetch
-      - run: cargo +stable nextest run --locked --run-ignored only --no-tests=pass --partition count:${{ matrix.shard }}/4 --test backends --test distribution --test enum_collections
-      - if: github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.shiki-backends-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/shiki
-          key: ${{ steps.shiki-backends-cache.outputs.cache-primary-key }}
+      - name: Install Wasmtime
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
+          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Build Stage 2 and providers
+        run: python3 scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - name: Test the packaged CLI without Rust tools
+        run: |
+          unzip -q target/candidate/*.zip -d "$RUNNER_TEMP/dist"
+          export SHIKI_TEST_CLI="$(find "$RUNNER_TEMP/dist" -type f -name shiki)"
+          test -x "$SHIKI_TEST_CLI"
+          suite=$(cargo +stable test --locked --release -p shiki-cli --test backends --no-run --message-format=json |
+            jq -r 'select(.profile.test and .target.name == "backends" and .executable) | .executable')
+          RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo "$suite"
 
   portable:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -241,33 +217,20 @@ jobs:
         with:
           node-version: 24
       - run: rustup target add wasm32-wasip1 --toolchain stable
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
-        with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-dev-debug0
-          cache-bin: false
-          save-if: false
-      - id: shiki-portable-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/shiki
-          key: shiki-cache-portable-v2-${{ runner.os }}-${{ hashFiles('crates/shiki-cli/runtime/Cargo.toml', 'crates/shiki-cli/runtime/Cargo.lock') }}-${{ hashFiles('crates/shiki-syntax/src/core_types.rs', 'crates/shiki-syntax/src/suggest.rs', 'crates/shiki-interpreter/src/*.in', 'crates/shiki-interpreter/src/standard/*.rs', 'crates/shiki-interpreter/src/host/files.rs', 'crates/shiki-interpreter/src/host/io.rs', 'crates/shiki-interpreter/src/value.rs', 'crates/shiki-interpreter/src/array.rs', 'crates/shiki-interpreter/src/bulk.rs', 'crates/shiki-interpreter/src/cursor.rs', 'crates/shiki-interpreter/src/portable.rs', 'crates/shiki-interpreter/src/ownership.rs', 'crates/shiki-interpreter/src/atomic.rs', 'crates/shiki-interpreter/src/autodiff.rs', 'crates/shiki-interpreter/src/basics.rs', 'crates/shiki-interpreter/src/science.rs', 'crates/shiki-interpreter/src/tensor.rs', 'crates/shiki-interpreter/src/graph.rs', 'crates/shiki-interpreter/src/linear.rs', 'crates/shiki-interpreter/src/operations.rs', 'crates/shiki-interpreter/src/hooks.rs', 'crates/shiki-interpreter/src/queue.rs', 'crates/shiki-interpreter/src/soa.rs', 'crates/shiki-interpreter/src/fmath.rs', 'crates/shiki-interpreter/src/codec.rs', 'crates/shiki-interpreter/src/view.rs') }}
-          restore-keys: |
-            shiki-cache-portable-v2-${{ runner.os }}-${{ hashFiles('crates/shiki-cli/runtime/Cargo.toml', 'crates/shiki-cli/runtime/Cargo.lock') }}-
-            shiki-cache-portable-v2-${{ runner.os }}-
-            shiki-cache-portable-${{ runner.os }}-
-      - run: |
-          chmod -R go-w ~/.cache/shiki 2>/dev/null || true
-          rm -f ~/.cache/shiki/runtime-v1/*.failed
-      - run: cargo +stable run --locked -- runtime fetch
-      - run: cargo +stable nextest run --locked --run-ignored only --no-tests=pass --partition count:${{ matrix.shard }}/2 --test portable_standard
-      - if: github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.shiki-portable-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/shiki
-          key: ${{ steps.shiki-portable-cache.outputs.cache-primary-key }}
+      - name: Install Wasmtime
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
+          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Build Stage 2 and providers
+        run: python3 scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - name: Test the packaged CLI without Rust tools
+        run: |
+          unzip -q target/candidate/*.zip -d "$RUNNER_TEMP/dist"
+          export SHIKI_TEST_CLI="$(find "$RUNNER_TEMP/dist" -type f -name shiki)"
+          test -x "$SHIKI_TEST_CLI"
+          suite=$(cargo +stable test --locked --release -p shiki-cli --test portable_standard --no-run --message-format=json |
+            jq -r 'select(.profile.test and .target.name == "portable_standard" and .executable) | .executable')
+          RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo "$suite"
 
   interop:
     needs: scope
@@ -440,6 +403,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
+      - run: rustup target add wasm32-wasip1
       - run: python scripts/candidate.py --target ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

@@ -1,7 +1,5 @@
 pub mod javascript;
-mod native_cache;
 pub mod object;
-mod runtime_library;
 pub mod wasmgc;
 
 use serde_json::json;
@@ -253,274 +251,6 @@ fn run_program(command: &mut Command, target: &str, own_status: bool) -> Fallibl
     Ok(0)
 }
 
-const RUNNER: &str = r#"
-const {readFileSync}=require('node:fs');
-const {WASI}=require('node:wasi');
-const bytes=readFileSync(process.argv[1]);
-if(!WebAssembly.validate(bytes)) throw Error("invalid WebAssembly");
-const moduleWasm = new WebAssembly.Module(bytes);
-const exportsWasm=WebAssembly.Module.exports(moduleWasm);
-for (const name of ['_start','shiki_abi_version']) {
- if(!exportsWasm.some(e=>e.kind==='function' && e.name===name))throw Error('missing export '+name);
-}
-if(process.argv[2]==='run'){
- // A worker with a large stack holds the calls and values the limits allow
- // (ADR 0153). A stack exhausted anyway reports SHK-R005 at the function
- // the module entered last. Fast API calls are off: a collection
- // inside WASI fd_write can crash V8 while a large module memory is live.
- require('node:v8').setFlagsFromString('--no-turbo-fast-api-calls');
- const {Worker}=require('node:worker_threads');
- const worker=new Worker(`
-const {workerData,parentPort}=require('node:worker_threads');
-const {WASI}=require('node:wasi');
-const {writeSync}=require('node:fs');
-// A policy's directory is visible to the module only to read its grant
-// (ADR 0188); WASI programs have no file operations.
-const policy=workerData.policy;
-const path=require('node:path');
-const wasi=new WASI({version:'preview1',args:policy?['shiki','--policy','/policy/'+path.basename(policy),'--']:['shiki'],env:{SHIKI_RUNTIME_SPANS:'bytes'},preopens:policy?{'/policy':path.dirname(policy)}:{},returnOnExit:true});
-const instance=new WebAssembly.Instance(workerData.module,{wasi_snapshot_preview1:wasi.wasiImport});
-if(instance.exports.shiki_abi_version()!==workerData.abi)throw Error('unsupported Shiki ABI');
-let code;
-const sp=instance.exports.__stack_pointer;
-const top=sp?.value;
-try{code=wasi.start(instance);}catch(e){
- // The host stack (RangeError) or the linear-memory stack (an access
- // below the module's memory) ran out. Rewind the linear-memory stack
- // first: the site reader runs on it too.
- if(!(e instanceof RangeError||e instanceof WebAssembly.RuntimeError&&/memory access out of bounds/.test(e.message)))throw e;
- if(sp)sp.value=top;
- const site=instance.exports.shiki_depth_site;
- let at=[];
- try{at=site?[0,1,2].map(i=>site(i)):[];}catch{}
- const where=at.length===3&&at[0]!==0xffffffff?at.join(':')+': ':'';
- writeSync(2,where+'error[SHK-R005]: call depth limit exceeded\\n');
- code=1;
-}
-parentPort.postMessage(code);
-`,{eval:true,workerData:{module:moduleWasm,abi:Number(process.argv[3]),policy:process.argv[4]},
-  resourceLimits:{stackSizeMb:256},stdout:true,stderr:true});
- // WASI writes to the inherited descriptors directly. Neither thread
- // opens process.stdout or process.stderr: Node would switch a pipe to
- // non-blocking mode, and a large write would then fail with EAGAIN.
- worker.on('message',code=>{process.exitCode=code;});
- worker.on('error',e=>{require('node:fs').writeSync(2,String(e?.stack??e)+'\n');process.exitCode=1;});
-}
-"#;
-// Generated programs never inherit a Shiki project's Cargo manifest or
-// build scripts. Dependency access is opt-in and separate from compilation.
-fn runtime_project(dir: &Path) -> Fallible<Command> {
-    fs::write(
-        dir.join("Cargo.toml"),
-        include_bytes!("../runtime/Cargo.toml"),
-    )
-    .map_err(io)?;
-    fs::write(
-        dir.join("Cargo.lock"),
-        include_bytes!("../runtime/Cargo.lock"),
-    )
-    .map_err(io)?;
-    let mut cargo = Command::new("cargo");
-    cargo.current_dir(dir);
-    Ok(cargo)
-}
-
-pub fn fetch_runtime() -> Fallible<()> {
-    let dir = tempfile::tempdir().map_err(io)?;
-    fs::write(
-        dir.path().join("program.rs"),
-        include_bytes!("../runtime/program.rs"),
-    )
-    .map_err(io)?;
-    let out = runtime_project(dir.path())?
-        .args(["fetch", "--locked", "--target", HOST, "--target", WASI])
-        .output()
-        .map_err(io)?;
-    if !out.status.success() {
-        return Err(err(String::from_utf8_lossy(&out.stderr)));
-    }
-    Ok(())
-}
-
-/// The optimization of a program's own part that links the runtime
-/// library. Level 2 enables LLVM loop unswitching, constant-shift/div
-/// folding, bounds-check hoisting, and auto-vectorization over hoisted
-/// scalar slices and inlined `{id}_n` helpers (#269).
-const LINKED_LEVEL: &str = "-Copt-level=2";
-
-/// Bytes of the linear-memory stack of a WASI module (ADR 0153).
-const WASM_STACK: usize = 32 << 20;
-
-const RUSTC_FLAGS: [&str; 4] = [
-    "--edition=2024",
-    "-Cpanic=abort",
-    "-Cdebuginfo=0",
-    "-Cstrip=symbols",
-];
-
-/// The path remapping and the WASM linker arguments of a program build.
-fn link_args(compiler: &mut Command, dir: &Path, target: &str) {
-    compiler
-        .arg("--remap-path-prefix")
-        .arg(format!("{}=/shiki", dir.display()));
-    if target == "wasm" {
-        // The linear-memory stack holds the deepest calls and values the
-        // limits allow (ADR 0153). Unused pages are never touched.
-        compiler.arg(format!("-Clink-arg=-zstack-size={WASM_STACK}"));
-        // The runner rewinds the exhausted stack before it reads the site
-        // of a depth trap (ADR 0153).
-        compiler.arg("-Clink-arg=--export=__stack_pointer");
-    }
-}
-
-/// Compile a full-runtime program's own part and link it with the
-/// optimized runtime library of its Cargo `features` from the build cache
-/// (ADR 0220, ADR 0230). `None` leaves the caller with the single-crate
-/// build.
-fn compile_linked(
-    program: &str,
-    features: &[&'static str],
-    dir: &Path,
-    target: &str,
-    suffix: &str,
-) -> Option<PathBuf> {
-    let triple = if target == "wasm" { WASI } else { HOST };
-    let cached = runtime_library::Library::new(triple, features)?;
-    let library = cached.install(dir)?;
-    let source = dir.join("program.rs");
-    let binary = dir.join("program").with_extension(suffix);
-    fs::write(&source, program).ok()?;
-    let mut rustc = Command::new("rustc");
-    rustc
-        .args(RUSTC_FLAGS)
-        .args([LINKED_LEVEL, "--target", triple, "--extern"])
-        .arg(format!(
-            "{}={}",
-            runtime_library::CRATE,
-            library.rlib.display()
-        ));
-    if let Some(deps) = &library.deps {
-        rustc
-            .arg("-L")
-            .arg(format!("dependency={}", deps.display()));
-    }
-    rustc.arg(&source).arg("-o").arg(&binary);
-    link_args(&mut rustc, dir, target);
-    let result = rustc.output().ok()?;
-    let linked = result.status.success();
-    cached.unlinked((!linked).then_some(&result.stderr[..]));
-    linked.then_some(binary)
-}
-
-fn compile_program(
-    code: &str,
-    features: &[&str],
-    optimization: &str,
-    dir: &Path,
-    target: &str,
-    suffix: &str,
-    benchmark: bool,
-) -> Fallible<PathBuf> {
-    let source = dir.join("program.rs");
-    let binary = dir.join("program").with_extension(suffix);
-    fs::write(&source, code).map_err(io)?;
-    let triple = if target == "wasm" { WASI } else { HOST };
-    let mut cargo_cache = None;
-    let mut built = binary.clone();
-    let mut compiler = if features.is_empty() {
-        let mut rustc = Command::new("rustc");
-        rustc
-            .args(RUSTC_FLAGS)
-            .arg(optimization)
-            .args(["--target", triple]);
-        rustc.arg(&source).arg("-o").arg(&binary);
-        if target == "mir" {
-            rustc.arg("--emit=mir");
-        }
-        rustc
-    } else {
-        let mut cargo = runtime_project(dir)?;
-        cargo_cache = runtime_library::CargoCache::acquire(triple);
-        let build = cargo_cache.as_ref().map_or_else(
-            || dir.join("build"),
-            runtime_library::CargoCache::target_dir,
-        );
-        cargo
-            .args([
-                "rustc",
-                "--frozen",
-                "--target",
-                triple,
-                "--features",
-                &features.join(","),
-                "--target-dir",
-            ])
-            .arg(&build)
-            .arg("--");
-        if target == "mir" {
-            cargo.arg(format!("--emit=mir={}", binary.display()));
-        } else {
-            built = build
-                .join(triple)
-                .join("debug")
-                .join("program")
-                .with_extension(suffix);
-            // Remove any prior output from the shared target dir so Cargo
-            // never treats a previous program's binary as Fresh (dependencies
-            // in `deps/` remain cached).
-            if cargo_cache.is_some() {
-                let _ = fs::remove_file(&built);
-            }
-        }
-        cargo
-    };
-    if benchmark {
-        compiler.args(["--cfg", "shiki_bench"]);
-    }
-    link_args(&mut compiler, dir, target);
-    let result = compiler
-        .output()
-        .map_err(|e| err(format!("cannot start compiler for {target}: {e}")))?;
-    if !result.status.success() {
-        let detail = String::from_utf8_lossy(&result.stderr);
-        let hint = if features.is_empty() {
-            ""
-        } else {
-            " (offline build, use 'shiki runtime fetch' to prepare dependencies)"
-        };
-        return Err(err(format!(
-            "compilation failed for {target}{hint}: {detail}"
-        )));
-    }
-    if let Some(cache) = cargo_cache {
-        if target != "mir" {
-            fs::copy(&built, &binary).map_err(io)?;
-        }
-        cache.prune();
-        return Ok(binary);
-    }
-    Ok(built)
-}
-
-/// The source table an executable embeds so that its runtime errors read
-/// `path:line:column` like those of `shiki run` (ADR 0128).
-fn source_table(sources: &[(String, String)]) -> String {
-    let lines: Vec<_> = sources
-        .iter()
-        .map(|(path, text)| {
-            (
-                path.clone(),
-                crate::line_starts(text).collect(),
-                text.as_str(),
-            )
-        })
-        .collect();
-    shiki_interpreter::source_table(&lines)
-}
-
-/// `shiki run` maps byte offsets itself, for `--format json` as well.
-const RAW_SPANS: &str = "SHIKI_RUNTIME_SPANS";
-
 mod policy;
 pub use policy::native_policy;
 
@@ -536,153 +266,117 @@ pub fn compile(
     policy: Option<&str>,
     args: &[String],
 ) -> Fallible<u8> {
-    let suffix = match target {
-        "native" => std::env::consts::EXE_EXTENSION,
-        "wasm" => "wasm",
-        "mir" if !run => "mir",
-        _ => {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                Span::default(),
-                format!("unsupported target '{target}' for this command"),
-            ));
+    // Source checkouts can run the same direct emitter under Stage 0.
+    // Packaged compilers always use the embedded Stage 2 entrypoint.
+    #[cfg(not(shiki_embedded_stage2))]
+    if target == "wasm" && sources.len() == 1 {
+        use std::{io::Write, process::Stdio};
+        let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
+        if driver.is_file() {
+            let mut child = Command::new(std::env::current_exe().map_err(io)?)
+                .arg("run")
+                .arg(driver)
+                .args(["--target", "interpreter", "--stdin", "--", "emit-wasi"])
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_PIPELINE")
+                .env_remove("SHIKI_PIPELINE_TRACE")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(io)?;
+            let sent = child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(sources[0].1.as_bytes());
+            let result = child.wait_with_output().map_err(io)?;
+            if !result.status.success() {
+                return Err(Diagnostic::new(
+                    "SHK-B001",
+                    Span::default(),
+                    String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+                ));
+            }
+            sent.map_err(io)?;
+            let hex =
+                std::str::from_utf8(&result.stdout).map_err(|_| err("invalid WASI output"))?;
+            let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
+            if !run {
+                output_parent(&dest)?;
+            }
+            let path = dest.to_str().ok_or_else(|| err("invalid WASI path"))?;
+            let mut flags = vec![
+                "wasm",
+                if run { "" } else { path },
+                hex,
+                "",
+                policy.unwrap_or(""),
+                if json { "true" } else { "false" },
+                "",
+            ];
+            flags.extend(args.iter().map(String::as_str));
+            let status = shiki_compiler::compiler_host::artifact(&flags)
+                .map_err(|e| output_error(&dest, e))?;
+            if !run {
+                if json {
+                    println!("{}", metadata(&dest, "wasm")?);
+                } else {
+                    println!("{path}");
+                }
+            }
+            return status[0].parse().map_err(|_| err("invalid WASI exit code"));
         }
-    };
-    let command = if run { "run" } else { "build" };
-    let table = source_table(sources);
-    let core = if target == "mir" {
-        None
-    } else {
-        crate::pipeline::prepare(command, target, || {
-            checked.lower_core_rust(&table, target == "wasm")
-        })?
-    };
-    let mut features = if core.is_some() {
-        Vec::new()
-    } else {
-        checked.runtime_features()
-    };
-    let lowered = if let Some(core) = core {
-        core
-    } else {
-        crate::pipeline::enter_legacy(command, target);
-        checked.lower_linked(&table, target == "wasm")?
-    };
-    let (code, optimize) = (lowered.code, lowered.optimize);
-    let optimization = if optimize {
-        "-Copt-level=2"
-    } else {
-        "-Copt-level=0"
-    };
-    if target == "wasm" {
-        // WASI modules have no file host (ADR 0183).
-        features.retain(|&f| f != "files");
     }
-    let path = output.map_or_else(|| input.with_extension(suffix), Into::into);
-    if !run
-        && (path == input
-            || path.extension().is_some_and(|ext| ext == "shiki")
-            || path.is_symlink())
-    {
-        return Err(err("refusing to overwrite source or symlink"));
+    if target != "native" {
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            if target == "mir" {
+                "Rust MIR emission was retired; use --target core-ir".to_owned()
+            } else {
+                format!("{target} requires the direct Stage 2 backend")
+            },
+        ));
     }
-    // Never bypass WASI validation or a fresh run. A program with Cargo
-    // features whose last build linked its runtime library may skip the
-    // build like any other (ADR 0230).
-    let links = lowered.linked.is_some() && target != "mir";
-    let cache = if !run && target == "native" && (features.is_empty() || links) {
-        native_cache::Record::new(&code, if links { LINKED_LEVEL } else { optimization })
+    let dir = tempfile::tempdir().map_err(io)?;
+    let exe = dir.path().join("program.exe");
+    let destination = if run {
+        Some(exe.to_str().ok_or_else(|| err("invalid temporary path"))?)
     } else {
-        None
+        output
     };
-    if let Some(record) = cache.as_ref().and_then(|c| c.hit(&path)) {
-        if json {
-            println!("{record}");
-        } else {
-            println!("{}", path.display());
-        }
+    object::emit(
+        checked,
+        sources,
+        || Ok(input.to_owned()),
+        destination,
+        json,
+        run,
+        false,
+    )?
+    .map_err(|u| {
+        Diagnostic::new(
+            "SHK-B001",
+            u.span,
+            format!("unsupported native operation: {}", u.feature),
+        )
+    })?;
+    if !run {
         return Ok(0);
     }
-    let parent = if run {
-        Path::new(".")
-    } else {
-        output_parent(&path)?
-    };
-    let dir = tempfile::tempdir().map_err(io)?;
-    // A full-runtime program links the optimized runtime library of its
-    // Cargo features when the build cache has or can build one (ADR 0220,
-    // ADR 0230).
-    let linked = lowered
-        .linked
-        .filter(|_| target != "mir")
-        .and_then(|program| compile_linked(&program, &features, dir.path(), target, suffix));
-    // Only a program that linked its library keeps a record: a later build
-    // that can link the library does not reuse a single-crate build.
-    let (binary, cache) = match linked {
-        Some(binary) => (binary, cache),
-        None => (
-            compile_program(
-                &code,
-                &features,
-                optimization,
-                dir.path(),
-                target,
-                suffix,
-                false,
-            )?,
-            cache.filter(|_| !links),
-        ),
-    };
-    if run || target == "wasm" {
-        let mut runner = if target == "wasm" {
-            let mut node = Command::new("node");
-            node.args(["--no-warnings", "--input-type=commonjs", "-e", RUNNER])
-                .arg(&binary)
-                .arg(if run { "run" } else { "validate" })
-                .arg(ABI_VERSION.to_string());
-            if let Some(policy) = policy {
-                node.arg(std::path::absolute(policy).map_err(io)?);
-            }
-            node
-        } else {
-            let mut command = Command::new(&binary);
-            command.env(RAW_SPANS, "bytes");
-            if let Some(policy) = policy {
-                let path = std::path::absolute(policy).map_err(io)?;
-                command.arg("--policy").arg(path);
-            }
-            // The program's own arguments follow `--` (ADR 0209).
-            command.arg("--").args(args);
-            command
-        };
-        let status = run_program(&mut runner, target, target == "native")?;
-        if status != 0 {
-            return Ok(status);
-        }
+    let mut command = Command::new(exe);
+    if json {
+        command.arg("--format=json");
     }
-    if !run {
-        let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| output_error(&path, e))?;
-        fs::copy(&binary, tmp.path()).map_err(|e| output_error(&path, e))?;
-        tmp.persist(&path)
-            .map_err(|e| output_error(&path, e.error))?;
-        // Hash our private binary, not the destination another build can replace.
-        let record = if json || cache.is_some() {
-            Some(metadata(&binary, target))
-        } else {
-            None
-        };
-        if let (Some(cache), Some(Ok(value))) = (cache, &record)
-            && let Some(sha) = value["sha256"].as_str()
-        {
-            let _ = cache.save(sha);
-        }
-        if json {
-            println!("{}", record.unwrap()?);
-        } else {
-            println!("{}", path.display());
-        }
+    if let Some(policy) = policy {
+        command.arg("--policy").arg(policy);
     }
-    Ok(0)
+    let status = command.arg("--").args(args).status().map_err(io)?;
+    Ok(status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1))
 }
 
 #[test]
@@ -774,56 +468,43 @@ const benchCall = loaded.instance.exports.main;"#.into()
         node.arg(path);
         node
     } else {
-        let wasi = target == "wasm";
-        let table = source_table(sources);
-        let (mut code, features) = match crate::pipeline::prepare("bench", target, || {
-            checked.lower_core_rust(&table, wasi)
-        })? {
-            Some(unit) => (unit.code, vec![]),
-            None => (
-                checked.lower_linked(&table, wasi)?.code,
-                checked.runtime_features(),
-            ),
-        };
-        // The generated runtime invokes this inside its stack trampoline.
-        code.push_str(&format!(
-            r#"
-mod bench_sampler {{
-{}
-}}
-fn bench_run(f:fn()) {{
-    let (n,t) = bench_sampler::sample({warmup}, {fixed}, || {{
-        std::hint::black_box(f)();
-        Ok::<_,()>(())
-    }}).unwrap();
-    println!("\n[{{}},{{:?}}]",n,t);
-}}
-"#,
-            include_str!("development/sample.rs")
-        ));
-        let binary = compile_program(
-            &code,
-            &features,
-            "-Copt-level=2",
-            root,
-            target,
-            if wasi {
-                "wasm"
-            } else {
-                std::env::consts::EXE_EXTENSION
-            },
-            true,
-        )?;
-        if wasi {
-            let mut node = Command::new("node");
-            node.args(["--no-warnings", "--input-type=commonjs", "-e", RUNNER])
-                .arg(binary)
-                .arg("run")
-                .arg(ABI_VERSION.to_string());
-            node
-        } else {
-            Command::new(binary)
+        if target != "native" {
+            return Err(err("WASI benchmarks require Stage 2"));
         }
+        let exe = root.join("bench.exe");
+        object::emit(
+            checked,
+            sources,
+            || Ok(root.join("case.shiki")),
+            Some(exe.to_str().ok_or_else(|| err("invalid temporary path"))?),
+            false,
+            true,
+            true,
+        )?
+        .map_err(|u| Diagnostic::new("SHK-B001", u.span, u.feature))?;
+        let output = Command::new(exe)
+            .arg("bench")
+            .arg(warmup.to_string())
+            .arg(fixed.to_string())
+            .output()
+            .map_err(io)?;
+        if !output.status.success() {
+            return Err(err(String::from_utf8_lossy(&output.stderr)));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut values = text.lines().last().unwrap_or_default().split_whitespace();
+        let n = values
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| err("invalid benchmark count"))?;
+        let times = values
+            .map(str::parse)
+            .collect::<Result<Vec<u64>, _>>()
+            .map_err(|_| err("invalid benchmark samples"))?;
+        if times.len() != 10 {
+            return Err(err("incomplete benchmark samples"));
+        }
+        return Ok((n, times));
     };
     let output = runner.output().map_err(io)?;
     if !output.status.success() {

@@ -12,7 +12,7 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
 | `shiki run file.shiki --target wasm-gc` | Run in Node.js 24+ with `auto` or `core`. Unsupported programs and `legacy` produce `SHK-B001` |
 | `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|wasm-gc\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
-| `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, MIR, or Python/Rust/C# FFI |
+| `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, Core IR, or Python/Rust/C# FFI |
 | `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
@@ -24,7 +24,6 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `shiki debug FILE --interactive [--break LINE]` | Interactive step debugger |
 | `shiki bench FILE` / `shiki profile FILE` | Measure mean, median, p95 and calls per second for each `@bench` function (the Rust CLI times main when none are present) / profile allocations |
 | `shiki add` / `remove` / `lock` / `update` / `publish` / `mirror` / `sbom` | Dependency, lockfile, registry, and CycloneDX SBOM management |
-| `shiki runtime fetch` | Pre-fetch locked portable runtime dependencies for AOT builds |
 | `shiki doctor [--format json]` | List enabled features and external toolchain availability |
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
@@ -156,21 +155,6 @@ cargo test --locked -p shiki-cli --test selfhost_web
 The fourth `emit-js` argument is the line count of the shared runtime prefix. The output is the JS, a line with only NUL, and then the map. Map columns count UTF-16 code units, including for a BOM, CRLF, Japanese text and astral characters. Each `NAME=PATH` adds an imported module in file id order. The policy must grant `read_root`. A failure prints one `! code file:start:end message` line.
 
 The #499 suite checks byte-for-byte agreement with Rust for JS, source maps and WasmGC across transitive and diamond imports. It exercises array updates, qualified enum variants, `Array[dyn Val]` and string `match` alongside the 68 exact Core dumps and 59 paired CoreVm runs from #497. Bare `Channel` means `Channel[String]`. WasmGC reports SHK-R003 for failed assertions and shows both operands for comparisons. Core JS rejects `assert` as Rust does. See [ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md).
-### Experimental standalone Rust and WASI output
-
-Both stages read the entry source from stdin and write the same standalone Rust 2024 program. The optional first argument names the entry in diagnostics. Additional pairs give a dotted import name and its file path, for example `emit-rust main.shiki math math.shiki`. Grant read access to those files in the host policy. The portable Core subset excludes F64, Char, handlers and intrinsics (`SHK-B001`).
-
-```sh
-shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
-rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
-./hello
-shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
-rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
-SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
-```
-
-Pass `--format=json` to the generated program for JSON diagnostics and set `SHIKI_BACKTRACE=1` for frames. The differential test needs Node.js 24 and the Rust WASI target. [ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
-
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.
@@ -259,7 +243,7 @@ shiki test app.shiki --target jit --format json
 
 If any construct is outside the subset (F64, tensors, async, OS effects, `@test(...)` and so on), nothing runs, not even the supported tests: the first one is reported as `SHK-B001`, and there is no fallback to the interpreter. `--pipeline legacy`, `--coverage-lcov`, `--watch`, `--policy`, `--stdin`, program arguments after `--` and `shiki build --target jit` are rejected.
 
-Use `shiki build --target native --pipeline core` for this development backend; a program outside its range is built through the Core IR to Rust path (ADR 0270) instead. Default native builds and `--release` keep Rust/LLVM. WASI is unchanged. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
+Native builds use Cranelift and the C99 runtime. Extended standard library calls link bundled providers.
 
 With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spent loading and type checking (`frontendUs`), lowering and verifying Core IR (`lowerUs`), compiling with Cranelift (`codegenUs`), in the first execution (`executionUs`) and since the process started (`processUs`). With `SHIKI_JIT_ITERATIONS=N`, `run` also calls the same compiled `main` N more times and records the per-iteration median and p95. `python3 -B scripts/bench_jit.py` measures fresh processes and summarizes medians and p95s.
 
