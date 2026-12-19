@@ -1316,9 +1316,33 @@ fn dyn_associated_calls_and_collection_bounds() {
 }
 
 #[test]
+fn associated_bounds_and_dyn_invariance() {
+    assert_same(&[
+        "struct Box[T] { v: T } impl[T: Send] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() -> Box[Int] { Box[Int].of(1) }",
+        "trait Mk { fn make() -> Self } struct Box[T] {} impl[T: Sync] Mk for Box[T] { fn make() -> Self { Box {} } } fn f() -> Box[Int] { Box[Int].make() }",
+        "trait Send {} struct Box[T] { v: T } impl[T: Send] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() -> Box[Int] { Box[Int].of(1) }",
+        "trait Show {} struct NoShow {} struct Box[T] {} impl[T: Show] Default for Box[T] { fn default() -> Self { Box {} } } fn f() -> Box[NoShow] { Box[NoShow].default() }",
+        "trait Show {} struct NoShow {} struct Box[T] { v: T } impl[T: Show] Show for Box[T] {} fn f(b: Box[NoShow]) -> dyn Show { b }",
+        "trait Show {} struct Box[T] { v: T } impl[T: Send] Show for Box[T] {} fn f(b: Box[Int]) -> dyn Show { b }",
+        "trait Show {} struct Box[T] { v: T } impl[T: Sync] Show for Box[T] {} fn f(b: Box[Cell[Int]]) -> dyn Show { b }",
+        "trait A {} struct D {} impl A for D {} fn f(x: Option[D]) -> Option[dyn A] { x }",
+        "trait Show {} fn f(x: Option[dyn Show + Send]) -> Option[dyn Show] { x }",
+        "trait A {} struct D {} impl A for D {} fn f() { let x: Option[dyn A] = Some(D {}) }",
+        "trait A { fn f(self: Self) -> Self } trait B: A {} fn g(x: dyn B) {}",
+        "trait A { fn f(self: Self) -> Self } trait B: A {} trait C: B {} fn g(x: dyn C) {}",
+        "fn f() -> BinaryHeap[Int] { BinaryHeap.nope() }",
+        "struct Mutex {} impl Mutex { fn new(v: Int) -> Self { Mutex {} } } fn f() -> Mutex { Mutex.new(1) }",
+        "enum Channel { Closed } fn f() { Channel.recv() }",
+    ]);
+}
+
+#[test]
 fn imported_generic_associated_calls() {
-    let lib = "module lib\npub struct Box[T] { pub v: T } impl[T] Box[T] { pub fn of(v: T) -> Box[T] { Box { v } } fn secret(v: T) -> T { v } }";
+    let lib = "module lib\npub struct Item {} pub struct Box[T] { pub v: T } impl[T] Box[T] { pub fn of(v: T) -> Box[T] { Box { v } } fn secret(v: T) -> T { v } }";
     let entries = [
+        "import lib\nstruct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Self { Box { v } } } fn f() -> Box[lib.Item] { Box[lib.Item].of(lib.Item {}) }",
+        "import lib\nfn f() -> lib.Box[lib.Item] { lib.Box[lib.Item].of(lib.Item {}) }",
+        "import lib\nfn f() -> lib.Box[Array[lib.Item]] { lib.Box[Array[lib.Item]].of([lib.Item {}]) }",
         "import lib\nfn f() -> U8 { lib.Box[U8].of(200).v }",
         "import lib\nfn f() -> Int { lib.Box.secret(1) }",
     ];

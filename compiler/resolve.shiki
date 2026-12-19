@@ -335,15 +335,44 @@ fn parameters(f: ast.Function) -> Set[String] {
   out
 }
 
-// The owner in lib.Box[T].of belongs to the type namespace. Keep
-// ordinary indexing when a local shadows the import.
-fn imported_type(l: Loader, file: Int, locals: Set[String], n: Name) -> Bool {
-  let (alias, raw) = match n.text.split_once("::") { Some(pair) => pair, None => return false }
-  if locals.contains(alias) {
-    return false
+// A local binding keeps ordinary indexing even when its name is
+// also a type or a module alias.
+fn type_receiver(l: Loader, file: Int, locals: Set[String], n: Name) -> Bool {
+  let md = module_at(l, file)
+  let (dep, raw) = match n.text.split_once("::") {
+    Some((alias, raw)) => {
+      if locals.contains(alias) {
+        return false
+      }
+      (md.aliases.get(alias), raw)
+    },
+    None => {
+      if locals.contains(n.text) {
+        return false
+      }
+      if md.types.contains_key(n.text) {
+        return true
+      }
+      (md.selected.get(n.text), n.text)
+    },
   }
-  let path = match module_at(l, file).aliases.get(alias) { Some(p) => p, None => return false }
+  let path = match dep { Some(p) => p, None => return false }
   module_at(l, l.ids.get(path).unwrap()).types.contains_key(raw)
+}
+
+// Brackets on a type receiver contain type names. Leave invalid
+// expressions to inference so it can diagnose the offending argument.
+fn linked_argument(l: Loader, file: Int, arena: Array[ast.Expr], id: Int) -> Result[Unit, Problem] {
+  let e = arena[id]
+  match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) => return linked(l, file, n, "type"),
+    Syntax.Annotation(t) => return linked_type(l, file, t),
+    Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Tuple) => (),
+    Syntax.Expr(ExprKind.Call(n)) if ["@dyn", "@type_list", "@type_arguments"].contains(n.text) => (),
+    _ => return Ok(()),
+  }
+  for child in e.children { linked_argument(l, file, arena, child)? }
+  Ok(())
 }
 
 // Links one node in scope `locals` and returns the scope that follows
@@ -382,9 +411,9 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
     let base = arena[c[0]]
     if let Syntax.Expr(ExprKind.Index) = base.kind {
       if let Syntax.Expr(ExprKind.Var(n)) = arena[base.children[0]].kind {
-        if imported_type(l, file, locals, n) {
+        if type_receiver(l, file, locals, n) {
           linked(l, file, n, "type")?
-          linked_node(l, file, arena, base.children[1], locals)?
+          linked_argument(l, file, arena, base.children[1])?
           linked_children(l, file, arena, c[1..<c.len()], locals)?
           return Ok(locals)
         }
@@ -650,6 +679,44 @@ pub fn row_of(e: ast.Effects) -> Row {
   Row { labels: labels.sorted(), tail, callback: false }
 }
 
+fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Option[String] {
+  let q = canonical(g, m, text)
+  if seen.contains(q) {
+    return None
+  }
+  let (home, raw) = origin(g, m, text)
+  for t in g.modules[home].program.traits {
+    if t.name.text != raw { continue }
+    if !t.associated.is_empty() {
+      return Some("it declares the associated type '" + t.associated[0].text + "'")
+    }
+    for member in t.methods {
+      if member.params.is_empty() || member.params[0].name.text != "self" {
+        return Some("'" + member.name.text + "' is an associated function without self")
+      }
+      for p in member.params[1..<member.params.len()] {
+        if let Some(ty) = p.annotation {
+          if mentions_self(ty) {
+            return Some("method '" + member.name.text + "' takes Self in a parameter other than self")
+          }
+        }
+      }
+      match member.result {
+        Some(r) => if mentions_self(r) {
+          return Some("method '" + member.name.text + "' returns Self")
+        },
+        None => (),
+      }
+    }
+    for parent in t.supers {
+      if let Some(reason) = dyn_objection(g, home, parent.text, seen.push(q)) {
+        return Some("its supertrait " + canonical(g, home, parent.text).replace("::", ".") + " cannot: " + reason)
+      }
+    }
+  }
+  None
+}
+
 fn mentions_self(t: TypeExpr) -> Bool {
   match t.kind {
     TypeKind.Named(n, args) => n.text == "Self" || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
@@ -680,33 +747,10 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       let n = bounds[0]
       let q = canonical(g, m, n.text)
       let (home, raw) = origin(g, m, n.text)
-      let mut known = false
-      for t in g.modules[home].program.traits {
-        if t.name.text != raw { continue }
-        known = true
-        let prefix = "trait '" + q + "' cannot be used as dyn " + q + ": "
-        if !t.associated.is_empty() {
-          return Err(problem("SHK-T007", at(file, n.span), prefix + "it declares the associated type '" + t.associated[0].text + "'"))
-        }
-        for member in t.methods {
-          if member.params.is_empty() || member.params[0].name.text != "self" {
-            return Err(problem("SHK-T007", at(file, n.span), prefix + "'" + member.name.text + "' is an associated function without self"))
-          }
-          for p in member.params[1..<member.params.len()] {
-            if let Some(ty) = p.annotation {
-              if mentions_self(ty) {
-                return Err(problem("SHK-T007", at(file, n.span), prefix + "method '" + member.name.text + "' takes Self in a parameter other than self"))
-              }
-            }
-          }
-          match member.result {
-            Some(r) => if mentions_self(r) {
-              return Err(problem("SHK-T007", at(file, n.span), prefix + "method '" + member.name.text + "' returns Self"))
-            },
-            None => (),
-          }
-        }
+      if let Some(reason) = dyn_objection(g, m, n.text, []) {
+        return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
       }
+      let known = g.modules[home].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == raw })
       if !known {
         let reason = match q {
           "Display" | "Error" => "",
