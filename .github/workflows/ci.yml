@@ -456,7 +456,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             name=wasmtime-v51.0.0-x86_64-windows
             curl -fsSL "$base/$name.zip" -o wasmtime.zip
-            unzip -q wasmtime.zip
+            python -m zipfile -e wasmtime.zip .
             cygpath -w "$PWD/$name" >> "$GITHUB_PATH"
           else
             name=wasmtime-v51.0.0-aarch64-macos

@@ -895,7 +895,9 @@ uint32_t shiki_program_main(void *ctx, int64_t *out) {{ puts("entered"); return 
         success(
             Command::new(&cc)
                 .current_dir(dir)
-                .args(["-std=c99", "runtime.c", "stub.o", "-o", "app.exe"])
+                .args(["-std=c99", "runtime.c", "stub.o"])
+                .args(cfg!(unix).then_some("-lm"))
+                .args(["-o", "app.exe"])
                 .output()
                 .unwrap(),
         );
@@ -984,7 +986,9 @@ fn frame_allocation_failure_reports_shk_b002_and_unwinds() {
         link.arg("-Wl,/STACK:16777216");
     }
     success(
-        link.args(["patched.o", "runtime.o", "-o", "oom.exe"])
+        link.args(["patched.o", "runtime.o"])
+            .args(cfg!(unix).then_some("-lm"))
+            .args(["-o", "oom.exe"])
             .output()
             .unwrap(),
     );

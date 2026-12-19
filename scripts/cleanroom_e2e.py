@@ -14,8 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 RUST = ("cargo", "rustc", "rustup")
 WINDOWS = os.name == "nt"
 EXE = "shiki.exe" if WINDOWS else "shiki"
-TOOLS = """cc gcc clang clang++ as ld ar codesign xcrun node wasmtime sh env uname rm cp mkdir
-           dsymutil strip install_name_tool ranlib lipo bash link cl lld-link cmd powershell""".split()
+TOOLS = ("clang", "clang++", "node", "wasmtime", "cl", "lld-link", "cmd", "powershell") if WINDOWS else """
+         cc gcc clang clang++ as ld ar codesign xcrun node wasmtime sh env uname rm cp mkdir
+         dsymutil strip install_name_tool ranlib lipo bash""".split()
 WASI = """
 const { WASI } = require('node:wasi');
 const wasi = new WASI({version:'preview1', args:['app.wasm'], env:{}});

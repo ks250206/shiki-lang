@@ -291,6 +291,7 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
                 .arg("-std=c99")
                 .arg(&stub)
                 .arg(&rt)
+                .args(cfg!(unix).then_some("-lm"))
                 .arg("-o")
                 .arg(&exe),
         )

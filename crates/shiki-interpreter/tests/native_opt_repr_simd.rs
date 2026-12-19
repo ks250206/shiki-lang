@@ -233,6 +233,7 @@ fn run_aot(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usiz
     let link = Command::new(cc)
         .arg(&obj_path)
         .arg(shared_runtime_obj())
+        .args(cfg!(unix).then_some("-lm"))
         .arg("-o")
         .arg(&exe_path)
         .output()
