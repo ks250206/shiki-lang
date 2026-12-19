@@ -911,13 +911,16 @@ fn console_kind(name: String) -> Option[Int] {
 // Shared UTF-8 helpers from emit/intrinsic.rs. The capture buffer is
 // filled by the ordinary printer and read through host.take (last import).
 fn string_helper(b: Body, name: String) -> (Body, Int) {
+  if b.x.wasi && name == "take" {
+    return (b, runtime_index(b.x, 3))
+  }
   if let Some(id) = b.x.named.get(name) {
     return (b, id)
   }
   let t = index_of(b.t, ir.Ty.String)
   let st = value_of(b.t, ir.Ty.String)
   let (sig, locals, code) = if name == "take" {
-    let ops = flat([i32c(-1), call(if b.x.wasi { runtime_index(b.x, 3) } else { b.x.fn_base - 1 }), ltee(1), array_new_default(t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), call(if b.x.wasi { runtime_index(b.x, 3) } else { b.x.fn_base - 1 }), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
+    let ops = flat([i32c(-1), call(b.x.fn_base - 1), ltee(1), array_new_default(t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), call(b.x.fn_base - 1), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
     (func_type([], [st]), [(1, nullable(st)), (2, Val.I32)], ops)
   } else if name == "str.bytes" {
     let len = flat([raw_get(2), raw_get(1), I64_SUB, I32_WRAP])
@@ -1016,9 +1019,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         // environments are free.
         b = Body { x: Extra { captures: true, ..b.x }, ..b }
         let n = xs.len()
-        b = put(b, [gget(0), I32_EQZ, gget(1), i32c(n), I32_LT_U, I32_OR, IF])
+        let base_global = if b.x.wasi { 1 } else { 0 }
+        b = put(b, [gget(base_global), I32_EQZ, gget(base_global + 1), i32c(n), I32_LT_U, I32_OR, IF])
         b = trap(b, span, "SHK-R005", "closure environment limit exceeded")
-        b = put(b, [END, gget(0), i32c(1), I32_SUB, gset(0), gget(1), i32c(n), I32_SUB, gset(1)])
+        b = put(b, [END, gget(base_global), i32c(1), I32_SUB, gset(base_global), gget(base_global + 1), i32c(n), I32_SUB, gset(base_global + 1)])
       }
       for x in xs {
         b = get(b, x)
@@ -1109,9 +1113,14 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         return Ok(if eq { result } else { put(result, [[0xac]]) })
       }
       if b.x.wasi && (name == "f64.parse" || name == "f64.parses") {
-        let (x, sig) = add_type(b.x, func_type([value_of(b.t, ir.Ty.String)], [Val.F64]))
-        let (next, id) = add_helper(x, sig, [(8, Val.I32), (1, Val.F64)], decimal_parser(index_of(b.t, ir.Ty.String)))
-        b = put(get(Body { x: next, ..b }, xs[0]), [call(id)])
+        let mut id = b.x.named.get("decimal_parser").unwrap_or(-1)
+        if id < 0 {
+          let (x, sig) = add_type(b.x, func_type([value_of(b.t, ir.Ty.String)], [Val.F64]))
+          let (next, index) = add_helper(x, sig, [(8, Val.I32), (1, Val.F64)], decimal_parser(index_of(b.t, ir.Ty.String)))
+          id = index
+          b = Body { x: Extra { named: next.named.insert("decimal_parser", id), ..next }, ..b }
+        }
+        b = put(get(b, xs[0]), [call(id)])
         if name == "f64.parses" { b = put(b, [[0x99], double(9218868437227405312), [0x65]]) }
         return Ok(b)
       }
@@ -1140,20 +1149,17 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         for x in xs { b = get(b, x) }
         return Ok(put(b, [call(helper)]))
       }
-      if b.x.wasi && ["f64.sin", "f64.cos", "f64.tan", "f64.atan2", "f64.exp", "f64.ln", "f64.pow"].contains(name) {
+      if b.x.wasi && ["f64.round", "f64.atan2", "f64.sin", "f64.cos", "f64.tan", "f64.exp", "f64.ln", "f64.pow"].contains(name) {
         let mut id = b.x.named.get(name).unwrap_or(-1)
         if id < 0 {
           let (x, sig) = add_type(b.x, func_type([Val.F64, Val.F64], [Val.F64]))
-          let (next, index) = add_helper(x, sig, [(5, Val.F64)], series(name).concat(END))
+          let (next, index) = add_helper(x, sig, [(4, Val.F64)], series(name).concat(END))
           id = index
           b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
         }
         for arg in xs { b = get(b, arg) }
         if xs.len() == 1 { b = put(b, [double(0)]) }
         return Ok(put(b, [call(id)]))
-      }
-      if b.x.wasi && name == "f64.round" {
-        return Ok(put(get(b, xs[0]), [[0x9e]]))
       }
       b = match plain_intrinsic(name) {
         Some((operands, code)) => {
@@ -2312,7 +2318,8 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
   if !entry.params.is_empty() {
     return Err(unsupported(entry.item.span, "main parameters"))
   }
-  let t = build(p)?
+  let initial = build(p)?
+  let t = if wasi { intern(p, initial, ir.Ty.String, entry.item.span)?.0 } else { initial }
   let mut syscalls: Array[String] = []
   let mut math = false
   let mut take = false
@@ -2352,7 +2359,7 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
     x = next
     entries = entries.concat(import_entry("shiki:host", "math", ty))
   }
-  if take {
+  if take && !wasi {
     let (next, ty) = add_type(x, func_type([Val.I32], [Val.I32]))
     x = next
     entries = entries.concat(import_entry("shiki:host", "take", ty))
@@ -2363,7 +2370,7 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
   let mut code: Array[Int] = []
   let mut ncode = 0
   if wasi {
-    let (next, im, fs, bodies) = wasi_runtime(x, ty_frame, ty_trap, ty_print)
+    let (next, im, fs, bodies) = wasi_runtime(x, ty_frame, ty_trap, ty_print, index_of(t, ir.Ty.String))
     imports = im
     funcs = fs
     code = bodies
@@ -2405,6 +2412,11 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
   }
   let mut globals: Array[Int] = []
   let mut nglobals = 0
+  if wasi {
+    let string = index_of(t, ir.Ty.String)
+    globals = flat([enc_val(Val.Ref(true, string)), [1, 0xd0], sleb(string), END])
+    nglobals = 1
+  }
   if x.captures {
     for limit in [65536, 1048576] {
       globals = globals.concat([0x7f, 1]).concat(i32c(limit)).concat(END)
@@ -2414,7 +2426,7 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)]) -> Re
   let mut exports = vector(1, name("main").push(0).concat(uleb(main_export)))
   if wasi {
     exports = vector(2, name("memory").concat([2, 0]).concat(name("_start")).push(0).concat(uleb(nfuncs + 4 + syscalls.len())))
-    let (next, start) = wasi_start(x, files, main_export, main_export == main + fn_base)
+    let (next, start) = wasi_start(x, files, index_of(t, ir.Ty.String), entry.item.span, main_export, main_export == main + fn_base)
     x = next
     funcs = funcs.concat(uleb(ty_exn))
     code = code.concat(body_bytes([], start))
@@ -2475,9 +2487,9 @@ fn assertion_prelude() -> String {
   source
 }
 
-fn portable(c: infer.Checked) -> Result[hir.Package, resolve.Problem] {
+fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.Problem] {
   if resolve.module_by_path(c.g, "<prelude>").is_some() {
-    return hir.package(c, false)
+    return hir.package(c, async_mode)
   }
   for m in c.g.modules {
     for node in m.program.arena {
@@ -2485,11 +2497,11 @@ fn portable(c: infer.Checked) -> Result[hir.Package, resolve.Problem] {
         let file = c.g.modules.len()
         let prelude = resolve.load([("@", assertion_prelude())])?[0]
         let lib = resolve.Module { file, path: hir.PRELUDE, prefix: hir.PRELUDE + ".", ..prelude }
-        return hir.package(infer.check(resolve.globals(c.g.modules.push(lib))?)?, false)
+        return hir.package(infer.check(resolve.globals(c.g.modules.push(lib))?)?, async_mode)
       }
     }
   }
-  hir.package(c, false)
+  hir.package(c, async_mode)
 }
 
 // Check, lower what `main` reaches (or the async state machine of an
@@ -2510,7 +2522,7 @@ fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(Str
       Err(_) => async_sm.specialize(checked, main)?,
     },
     Some(main) => async_sm.specialize(checked, main)?,
-    None => lower.reachable(portable(checked)?, "main")?,
+    None => lower.reachable(portable(checked, false)?, "main")?,
   }
   match module_bytes(p, wasi, files) {
     Ok(bs) => Ok(bs),
@@ -2567,10 +2579,11 @@ fn literal_bytes(offset: Int, s: String) -> Array[Int] {
 
 // 0..12 ciovec + nwritten, 16 cursor, 20 fault, 24 depth, 28 JSON,
 // 32 quote mode. The byte buffer beginning at 128 grows on demand.
-fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int) -> (Extra, Array[Int], Array[Int], Array[Int]) {
+fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: Int) -> (Extra, Array[Int], Array[Int], Array[Int]) {
   let offset = start.syscalls.len()
   let i = Val.I32
-  let (a, write_ty) = add_type(start, func_type([i, i, i, i], [i]))
+  let (base, take_ty) = add_type(start, func_type([], [Val.Ref(false, string)]))
+  let (a, write_ty) = add_type(base, func_type([i, i, i, i], [i]))
   let (b, action) = add_type(a, func_type([i], []))
   let (c, pair) = add_type(b, func_type([i, i], [i]))
   let (d, integer) = add_type(c, func_type([Val.I64], []))
@@ -2590,15 +2603,17 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int) -> (Extra
   }
   let imports = vector(4 + offset, entries)
   let mut funcs: Array[Int] = []
-  for sig in [frame, trap_ty, print_ty, frame, action, integer, action, flag, float_ty, action] { funcs = funcs.concat(uleb(sig)) }
+  for sig in [frame, trap_ty, print_ty, take_ty, action, integer, action, flag, float_ty, action] { funcs = funcs.concat(uleb(sig)) }
   let a0 = raw_get(0)
   let a1 = raw_get(1)
   let depth = flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
   let mut code = body_bytes([], depth)
   code = code.concat(body_bytes([], flat([i32c(20), a0, STORE32, i32c(40), a1, [0x37, 3, 0], i32c(48), raw_get(2), [0x37, 3, 0], i32c(56), raw_get(3), [0x37, 3, 0], END])))
-  code = code.concat(body_bytes([(1, i)], wasi_print(offset)))
-  code = code.concat(body_bytes([], flat([a0, i32c(-1), I32_EQ, IF, word(16), i32c(128), I32_SUB, RETURN, END, a0, i32c(128), I32_ADD, LOAD8, END])))
-  code = code.concat(body_bytes([], flat([word(16), call(13 + offset), word(16), a0, STORE8, i32c(16), word(16), i32c(1), I32_ADD, STORE32, END])))
+  code = code.concat(body_bytes([(2, i)], wasi_print(offset)))
+  // Move scratch into a GC string before any deferred output can reuse it.
+  let take = flat([word(16), i32c(128), I32_SUB, ltee(1), array_new_default(string), lset(2), BLOCK, LOOP, a0, a1, I32_GE_U, br_if(1), raw_get(2), a0, a0, i32c(128), I32_ADD, LOAD8, array_set(string), a0, i32c(1), I32_ADD, lset(0), br(0), END, END, i32c(128), i32c(0), a1, [0xfc, 11, 0], assign_word(16, 128), raw_get(2), AS_NON_NULL, END])
+  code = code.concat(body_bytes([(2, i), (1, Val.Ref(true, string))], take))
+  code = code.concat(body_bytes([], flat([word(16), i32c(1), I32_ADD, call(13 + offset), word(16), a0, STORE8, i32c(16), word(16), i32c(1), I32_ADD, STORE32, END])))
   // Divide the unsigned magnitude, including abs(i64.min).
   code = code.concat(body_bytes([], flat([a0, i64c(0), I64_LT_S, IF, literal_bytes(offset, "-"), i64c(0), a0, I64_SUB, lset(0), END, a0, i64c(10), I64_GE_U, IF, a0, i64c(10), [0x80], call(9 + offset), END, a0, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, call(8 + offset), END])))
   let fail = flat([IF, i32c(1), call(1), UNREACHABLE, END])
@@ -2615,7 +2630,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int) -> (Extra
   let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), i32c(128), a0, call(3), fail, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(2, i)], env))
   code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (1, i)], wasi_float(offset)))
-  let reserve = flat([a0, i32c(16), [0x76], ltee(0), [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
+  let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
   (next, imports, funcs, code.concat(body_bytes([], reserve)))
 }
 
@@ -2636,13 +2651,17 @@ fn wasi_print(offset: Int) -> Array[Int] {
     utf = utf.concat(flat([c, i32c(shift), [0x76], i32c(63), I32_AND, i32c(128), I32_OR, call(8 + offset), END]))
   }
   let quoted = flat([mode, IF, literal_bytes(offset, "\""), END])
-  let byte = flat([word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, END, c, call(8 + offset)])
+  let mut control = flat([c, i32c(32), I32_LT_U, IF, literal_bytes(offset, "\\u00")])
+  for shift in [4, 0] {
+    control = control.concat(flat([c, i32c(shift), [0x76], i32c(15), I32_AND, ltee(4), i32c(87), i32c(48), raw_get(4), i32c(10), I32_GE_U, [0x1b], I32_ADD, call(8 + offset)]))
+  }
+  let byte = flat([word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, c, i32c(8), I32_EQ, IF, literal_bytes(offset, "\\b"), RETURN, END, c, i32c(12), I32_EQ, IF, literal_bytes(offset, "\\f"), RETURN, END, control, RETURN, END, END, c, call(8 + offset)])
   let flush = flat([mode, IF, literal_bytes(offset, "\n"), END, i32c(1), mode, i32c(2), I32_EQ, I32_ADD, call(10 + offset)])
   let cases = [flat([v, call(9 + offset)]), flat([c, IF, literal_bytes(offset, "true"), ELSE, literal_bytes(offset, "false"), END]), literal_bytes(offset, "()"), byte, quoted.concat(assign_word(32, 0)), flush, flat([quoted, i32c(32), mode, STORE32]), flat([v, [0xbf], call(12 + offset)]), utf.concat(quote), assign_word(16, 128)]
   for (k, body) in cases.iter().enumerate() {
     out = out.concat(flat([tag, i32c(k), I32_EQ, IF, body, RETURN, END]))
   }
-  out.concat(END)
+  out.concat(flat([tag, i32c(11), I32_EQ, IF, call(7 + offset), gset(0), END, END]))
 }
 
 fn double(bits: Int) -> Array[Int] { [0x44].concat(le64(bits)) }
@@ -2668,20 +2687,36 @@ fn wasi_float(offset: Int) -> Array[Int] {
   flat([special, normalize, rounded, reversed, prefix, emit])
 }
 
-fn wasi_start(start: Extra, files: Array[(String, String)], main: Int, drop_result: Bool) -> (Extra, Array[Int]) {
+// Diagnostic columns count scalars. Each offset marks one scalar.
+fn scalar_index(offsets: Array[Int], byte: Int) -> Int {
+  let mut lo = 0
+  let mut hi = offsets.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if offsets[mid] < byte { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+fn diagnostic_position(source: sourcemap.Source, byte: Int) -> (Int, Int) {
+  let row = scalar_index(source.starts, byte + 1) - 1
+  (row, scalar_index(source.offsets, byte) - scalar_index(source.offsets, source.starts[row]))
+}
+
+fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallback: ir.Span, main: Int, drop_result: Bool) -> (Extra, Array[Int]) {
   let offset = start.syscalls.len()
   let mut out = flat([assign_word(16, 128), assign_word(36, 128), i32c(28), call(11 + offset), STORE32, BLOCK, [0x1f, 0x40, 1, 0, 0, 0], call(main)])
   if drop_result { out = out.concat(DROP) }
-  out = out.concat(flat([RETURN, END, END, i32c(36), word(16), STORE32, assign_word(32, 0)]))
+  out = out.concat(flat([RETURN, END, END, assign_word(16, 128), assign_word(32, 0)]))
   let mut data = start.data
   let mut sources: Array[sourcemap.Source] = []
   for (path, src) in files { sources = sources.push(sourcemap.source(path, src)) }
-  let mut id = 0
-  for (at, code, msg) in start.diagnostics {
+  let mut id = -1
+  for (at, code, msg) in [(fallback, "SHK-R005", "call depth limit exceeded")].concat(start.diagnostics) {
     if code != "" {
       let source = sources.get(at.file).unwrap_or(sourcemap.source("<prelude>", ""))
-      let (row, col) = sourcemap.position(source, at.start)
-      let (last, end_col) = sourcemap.position(source, at.end)
+      let (row, col) = diagnostic_position(source, at.start)
+      let (last, end_col) = diagnostic_position(source, at.end)
       let dynamic = msg == "computed" || code == "SHK-R007" && (msg == "index" || msg == "view")
       let message = if dynamic { "@message@" } else { msg }
       let plain = source.path + ":" + (row + 1).to_string() + ":" + (col + 1).to_string() + ": " + code + " " + message + "\n"
@@ -2691,12 +2726,16 @@ fn wasi_start(start: Extra, files: Array[(String, String)], main: Int, drop_resu
         if s == plain { out = out.concat(ELSE) }
         let pieces = if dynamic { s.split("@message@") } else { [s] }
         for (part, piece) in pieces.iter().enumerate() {
-          if part == 1 { out = out.concat(diagnostic_value(offset, msg, s == structured)) }
+          if part == 1 { out = out.concat(diagnostic_value(offset, string, msg, s == structured)) }
           let bs = bytes(piece)
           out = out.concat(flat([word(16), i32c(bs.len()), I32_ADD, call(13 + offset), word(16), i32c(0), i32c(bs.len()), [0xfc, 8], uleb(data.len()), [0]]))
           if part == 0 && msg == "computed" {
             let prefix = piece.split_once(code).unwrap().0.byte_len()
-            out = out.concat(flat([word(16), i32c(prefix), I32_ADD, i32c(128), i32c(8), [0xfc, 10, 0, 0]]))
+            out = out.concat(flat([gget(0), ARRAY_LEN, i32c(9), I32_GE_U, IF]))
+            for j in 0..<8 {
+              out = out.concat(flat([word(16), i32c(prefix + j), I32_ADD, gget(0), i32c(j), array_get_u(string), STORE8]))
+            }
+            out = out.concat(END)
           }
           out = out.concat(flat([i32c(16), word(16), i32c(bs.len()), I32_ADD, STORE32]))
           data = data.push(bs)
@@ -2711,7 +2750,7 @@ fn wasi_start(start: Extra, files: Array[(String, String)], main: Int, drop_resu
 
 fn fp(v: F64) -> Array[Int] { double(ir.unsigned(v.to_bits().to_string()).unwrap()) }
 
-// Local 0 is the argument, 1 the second argument, 2..6 scratch.
+// Local 0 is the argument, 1 the second argument, 2..5 scratch.
 // Reduce to a small interval before evaluating each series.
 fn series(name: String) -> Array[Int] {
   let x = raw_get(0)
@@ -2729,9 +2768,19 @@ fn series(name: String) -> Array[Int] {
   let nan = double(9221120237041090560)
   let inf = double(9218868437227405312)
   let mut out: Array[Int] = []
+  let zero = fp(0.0)
+  if name == "f64.round" {
+    // Compare the exact fractional part so the predecessor of 0.5 stays zero.
+    return flat([x, [0x9d], lset(2), x, n, sub, [0x99], fp(0.5), [0x66], [4, 0x7c], n, one, x, [0xa6], add, ELSE, n, END])
+  }
   if name == "f64.pow" {
-    let integral = flat([y, [0x9e], y, [0x61], y, [0x99], fp(2147483647.0), [0x65], I32_AND, IF, y, [0x99], lset(2), one, lset(3), BLOCK, LOOP, n, fp(0.0), [0x61], br_if(1), n, [0xaa], i32c(1), I32_AND, IF, z, x, mul, lset(3), END, x, x, mul, lset(0), n, fp(0.5), mul, [0x9c], lset(2), br(0), END, END, one, z, div, z, y, fp(0.0), [0x63, 0x1b], RETURN, END])
-    out = integral.concat(flat([x, fp(0.0), [0x63], IF, y, [0x9e], y, [0x62], IF, nan, RETURN, END, y, fp(2.0), div, [0x9e], fp(2.0), mul, y, [0x62], IF, one, lset(6), END, x, [0x99], lset(0), END]))
+    out = flat([x, one, [0x61], y, zero, [0x61], I32_OR, IF, one, RETURN, END, x, x, [0x62], y, y, [0x62], I32_OR, IF, nan, RETURN, END])
+    out = out.concat(flat([y, [0x99], inf, [0x61], IF, x, [0x99], one, [0x61], IF, one, RETURN, END, inf, zero, x, [0x99], one, [0x64], y, zero, [0x64], I32_EQ, [0x1b], RETURN, END]))
+    // Exponentiation by squaring preserves signed zeros and infinities.
+    // Above 2^53 all representable integers are even.
+    let odd = flat([n, fp(0.5), mul, [0x9d], fp(2.0), mul, n, [0x62]])
+    out = out.concat(flat([y, [0x9d], y, [0x61], IF, y, [0x99], lset(2), one, lset(3), LOOP, odd, IF, z, x, mul, lset(3), END, x, x, mul, lset(0), n, fp(0.5), mul, [0x9d], ltee(2), zero, [0x64], br_if(0), END, one, z, div, z, y, zero, [0x63, 0x1b], RETURN, END]))
+    out = out.concat(flat([x, zero, [0x61], x, [0x99], inf, [0x61], I32_OR, IF, inf, zero, x, zero, [0x62], y, zero, [0x64], I32_EQ, [0x1b], RETURN, END]))
   }
   if name == "f64.ln" || name == "f64.pow" {
     out = out.concat(flat([x, fp(0.0), [0x63], IF, nan, RETURN, END, x, fp(0.0), [0x61], [4, 0x7c], inf, [0x9a], ELSE, x, inf, [0x61], [4, 0x7c], inf, ELSE]))
@@ -2749,11 +2798,15 @@ fn series(name: String) -> Array[Int] {
   if name == "f64.exp" || name == "f64.pow" {
     out = out.concat(flat([x, fp(710.0), [0x64], IF, inf, RETURN, END, x, fp(-746.0), [0x63], IF, fp(0.0), RETURN, END, x, ln2, div, [0x9e], lset(2), x, n, fp(0.6931471803691238), mul, sub, n, fp(0.00000000019082149292705877), mul, sub, lset(0), one]))
     for j in 0..<16 { out = out.concat(flat([x, mul, fp((16 - j).to_f64()), div, one, add])) }
-    return out.concat(flat([lset(3), LOOP, n, fp(0.0), [0x64], IF, z, fp(2.0), mul, lset(3), n, one, sub, lset(2), br(1), END, n, fp(0.0), [0x63], IF, z, fp(0.5), mul, lset(3), n, one, add, lset(2), br(1), END, END, z, z, [0x9a], raw_get(6), fp(0.0), [0x61, 0x1b]]))
+    return out.concat(flat([lset(3), LOOP, n, fp(0.0), [0x64], IF, z, fp(2.0), mul, lset(3), n, one, sub, lset(2), br(1), END, n, fp(0.0), [0x63], IF, z, fp(0.5), mul, lset(3), n, one, add, lset(2), br(1), END, END, z]))
   }
   if name == "f64.atan2" {
     // Two half-angle reductions keep the alternating series below tan(pi/16).
-    out = flat([x, [0x99], y, [0x99, 0x64], [4, 0x7c], one, lset(2), y, x, div, ELSE, x, y, div, END, [0x99], lset(3)])
+    // The receiver x is the vertical coordinate, y the horizontal one.
+    let negative = flat([y, I64_REINTERPRET, i64c(0), I64_LT_S])
+    out = flat([x, x, [0x62], y, y, [0x62], I32_OR, IF, nan, RETURN, END, x, [0x99], inf, [0x61], IF, y, [0x99], inf, [0x61], IF, fp(2.356194490192345), fp(0.7853981633974483), negative, [0x1b], x, [0xa6], RETURN, END, half, x, [0xa6], RETURN, END])
+    out = out.concat(flat([x, zero, [0x61], y, [0x99], inf, [0x61], I32_OR, IF, pi, zero, negative, [0x1b], x, [0xa6], RETURN, END, y, zero, [0x61], IF, half, x, [0xa6], RETURN, END]))
+    out = out.concat(flat([x, [0x99], y, [0x99, 0x64], [4, 0x7c], one, lset(2), y, x, div, ELSE, x, y, div, END, [0x99], lset(3)]))
     for _ in 0..<2 { out = out.concat(flat([z, one, z, z, mul, add, [0x9f], one, add, div, lset(3)])) }
     out = out.concat(fp(0.0))
     for k in 0..<15 { out = out.concat(flat([z, mul, z, mul, [0x9a], one, fp((29 - k * 2).to_f64()), div, add])) }
@@ -2839,9 +2892,10 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
     let ptr = raw_get(2)
     let j = raw_get(3)
     let setup = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(1), word(4), I32_ADD, grow, i32c(128), cursor, call(3), fail])
+    let invalid = flat([BLOCK, LOOP, j, key, ARRAY_LEN, I32_GE_U, br_if(1), key, j, array_get_u(index_of(b.t, ir.Ty.String)), ltee(2), I32_EQZ, ptr, i32c(61), I32_EQ, I32_OR, IF, i32c(0), i32c(1), struct_new(variant_index(b.t, payload, 0)), RETURN, END, j, i32c(1), I32_ADD, lset(3), br(0), END, END])
     let scan = flat([BLOCK, LOOP, cursor, i32c(128), I32_EQ, br_if(1), cursor, i32c(4), I32_SUB, ltee(1), LOAD32, lset(2), i32c(0), lset(3), BLOCK, LOOP, j, key, ARRAY_LEN, I32_GE_U, br_if(1), ptr, LOAD8, I32_EQZ, br_if(2), ptr, LOAD8, key, j, array_get_u(index_of(b.t, ir.Ty.String)), I32_NE, br_if(2), j, i32c(1), I32_ADD, lset(3), ptr, i32c(1), I32_ADD, lset(2), br(0), END, END, ptr, LOAD8, i32c(61), I32_NE, br_if(0)])
     let found = flat([ptr, i32c(1), I32_ADD, lset(2), i32c(0), lset(3), BLOCK, LOOP, ptr, j, I32_ADD, LOAD8, I32_EQZ, br_if(1), j, i32c(1), I32_ADD, lset(3), br(0), END, END, i32c(1), i32c(1), ptr, j, call(string), struct_new(variant_index(b.t, payload, 1)), RETURN, END, END, i32c(0), i32c(1), struct_new(variant_index(b.t, payload, 0)), END])
-    let (ready, id) = add_helper(x, sig, [(3, Val.I32)], flat([setup, scan, found]))
+    let (ready, id) = add_helper(x, sig, [(3, Val.I32)], flat([invalid, setup, scan, found]))
     b = put(get(Body { x: ready, ..next }, args[0]), [call(id)])
   } else if name == "Cli.args" {
     let (next, string) = wasi_string(b)
@@ -2863,7 +2917,7 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
 }
 
 fn wasi_package(checked: infer.Checked) -> Result[hir.Package, resolve.Problem] {
-  let p = hir.package(checked, true)?
+  let p = portable(checked, true)?
   let mut operations: Map[String, Int] = Map.new()
   let table = shapes.Table { wasi: true, ..p.table }
   let added = shapes.imports(table).len() - shapes.host_operations().len()
@@ -2898,14 +2952,14 @@ fn decimal_parser(t: Int) -> Array[Int] {
 }
 
 // Append a captured SHK-Rxxx message, or render checked indices at runtime.
-// The captured string remains below the output range throughout unwinding.
-fn diagnostic_value(offset: Int, msg: String, structured: Bool) -> Array[Int] {
+// Short captures retain the static code and use the entire message.
+fn diagnostic_value(offset: Int, string: Int, msg: String, structured: Bool) -> Array[Int] {
   if msg == "computed" {
-    let mut out = flat([assign_word(12, 137), BLOCK, LOOP, word(12), word(36), I32_GE_U, br_if(1)])
+    let mut out = flat([i32c(12), i32c(9), i32c(0), gget(0), ARRAY_LEN, i32c(9), I32_GE_U, [0x1b], STORE32, BLOCK, LOOP, word(12), gget(0), ARRAY_LEN, I32_GE_U, br_if(1)])
     if structured {
-      out = out.concat(flat([assign_word(32, 1), i32c(0), i32c(3), word(12), LOAD8, I64_EXTEND_U, call(6 + offset)]))
+      out = out.concat(flat([assign_word(32, 1), i32c(0), i32c(3), gget(0), word(12), array_get_u(string), I64_EXTEND_U, call(6 + offset)]))
     } else {
-      out = out.concat(flat([word(12), LOAD8, call(8 + offset)]))
+      out = out.concat(flat([gget(0), word(12), array_get_u(string), call(8 + offset)]))
     }
     return out.concat(flat([i32c(12), word(12), i32c(1), I32_ADD, STORE32, br(0), END, END, assign_word(32, 0)]))
   }

@@ -669,7 +669,11 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             if *target == "wasm" {
                 command = Command::new("wasmtime");
                 command.env_remove("SHIKI_STAGE2_HANDOFF");
-                command.args(["run", "-W", "gc=y,function-references=y,exceptions=y"]);
+                command.args([
+                    "run",
+                    "-W",
+                    "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+                ]);
                 if json {
                     command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
                 }
@@ -683,6 +687,14 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                         return Err(io::Error::other(format!(
                             "SHK-I005 invalid policy: WASM programs take only random, not {key}"
                         )));
+                    }
+                    if grants
+                        .get("random")
+                        .is_some_and(|value| !value.is_boolean())
+                    {
+                        return Err(io::Error::other(
+                            "SHK-I005 invalid policy: random must be a boolean",
+                        ));
                     }
                     if grants.get("random").and_then(serde_json::Value::as_bool) == Some(true) {
                         command.arg("--env=SHIKI_WASI_RANDOM=1");
