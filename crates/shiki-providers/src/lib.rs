@@ -1,0 +1,178 @@
+//! Stateless provider ABI. See ADR 0313 for operations and wire formats.
+use std::ptr;
+
+#[cfg(feature = "binary")]
+mod binary;
+#[cfg(feature = "calendar")]
+mod calendar;
+#[cfg(feature = "compress")]
+mod compress;
+#[cfg(feature = "crypto")]
+mod crypto;
+#[cfg(feature = "exact")]
+mod exact;
+#[cfg(feature = "formats")]
+mod formats;
+#[cfg(feature = "pattern")]
+mod pattern;
+#[cfg(feature = "raster")]
+mod raster;
+
+pub const SHIKI_PROVIDER_ABI_VERSION: u32 = 1;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn shiki_provider_v1_abi_version() -> u32 {
+    SHIKI_PROVIDER_ABI_VERSION
+}
+
+#[repr(C)]
+pub struct Input {
+    pub data: *const u8,
+    pub len: usize,
+}
+#[repr(C)]
+pub struct Buffer {
+    pub data: *mut u8,
+    pub len: usize,
+}
+
+/// # Safety
+/// Pass a writable descriptor returned by a successful call, once per allocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shiki_provider_v1_free(out: *mut Buffer) {
+    if let Some(out) = unsafe { out.as_mut() }
+        && !out.data.is_null()
+    {
+        let raw = ptr::slice_from_raw_parts_mut(out.data, out.len);
+        *out = Buffer {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        let bytes = unsafe { Box::from_raw(raw) };
+        #[cfg(feature = "crypto")]
+        {
+            use zeroize::Zeroize;
+            let mut bytes = bytes;
+            bytes.zeroize();
+        }
+        #[cfg(not(feature = "crypto"))]
+        drop(bytes);
+    }
+}
+
+#[cfg(any(
+    test,
+    feature = "crypto",
+    feature = "pattern",
+    feature = "binary",
+    feature = "raster",
+    feature = "calendar",
+    feature = "exact",
+    feature = "formats",
+    feature = "compress"
+))]
+mod abi {
+    use super::{Buffer, Input};
+    use std::{ptr, slice};
+    pub(super) type Output = Option<Vec<u8>>;
+    pub(super) fn text(input: &[u8]) -> Option<&str> {
+        str::from_utf8(input).ok()
+    }
+
+    pub(super) unsafe fn invoke(
+        inputs: *const Input,
+        count: usize,
+        out: *mut Buffer,
+        run: fn(&str, &[&[u8]]) -> Output,
+    ) -> u32 {
+        if out.is_null() {
+            return 1;
+        }
+        unsafe {
+            out.write(Buffer {
+                data: ptr::null_mut(),
+                len: 0,
+            })
+        };
+        if inputs.is_null() || !(1..=5).contains(&count) {
+            return 1;
+        }
+        let result = std::panic::catch_unwind(|| {
+            let mut args: [&[u8]; 5] = [&[]; 5];
+            for (slot, input) in args
+                .iter_mut()
+                .zip(unsafe { slice::from_raw_parts(inputs, count) })
+            {
+                if input.len != 0 {
+                    if input.data.is_null() || input.len > isize::MAX as usize {
+                        return None;
+                    }
+                    *slot = unsafe { slice::from_raw_parts(input.data, input.len) };
+                }
+            }
+            run(text(args[0])?, &args[1..count]).map(Vec::into_boxed_slice)
+        });
+        match result {
+            Ok(Some(bytes)) => {
+                let len = bytes.len();
+                if len != 0 {
+                    unsafe {
+                        out.write(Buffer {
+                            data: Box::into_raw(bytes).cast(),
+                            len,
+                        })
+                    }
+                }
+                0
+            }
+            Ok(None) => 1,
+            Err(payload) => {
+                std::mem::forget(payload);
+                2
+            }
+        }
+    }
+}
+
+macro_rules! provider {
+    ($feature:literal,$module:ident,$symbol:ident) => {
+        /// # Safety
+        /// Inputs and their nonempty byte ranges must remain readable for the call.
+        /// Provide a disjoint, aligned, writable output descriptor with no live allocation.
+        #[cfg(feature=$feature)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $symbol(
+            inputs: *const Input,
+            count: usize,
+            out: *mut Buffer,
+        ) -> u32 {
+            unsafe { abi::invoke(inputs, count, out, $module::run) }
+        }
+    };
+}
+provider!("crypto", crypto, shiki_provider_v1_crypto);
+provider!("pattern", pattern, shiki_provider_v1_pattern);
+provider!("calendar", calendar, shiki_provider_v1_calendar);
+provider!("compress", compress, shiki_provider_v1_compress);
+provider!("raster", raster, shiki_provider_v1_raster);
+provider!("exact", exact, shiki_provider_v1_exact);
+provider!("formats", formats, shiki_provider_v1_formats);
+provider!("binary", binary, shiki_provider_v1_binary);
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn catches_panics() {
+    let input = Input {
+        data: ptr::null(),
+        len: 0,
+    };
+    let mut out = Buffer {
+        data: ptr::null_mut(),
+        len: 1,
+    };
+    assert_eq!(
+        unsafe { abi::invoke(&input, 1, &mut out, |_, _| panic!("provider")) },
+        2
+    );
+    assert!(out.data.is_null() && out.len == 0);
+}
