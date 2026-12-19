@@ -7,6 +7,7 @@ mod bulk;
 mod check;
 mod cli;
 mod codec;
+mod columnar;
 mod coverage;
 mod cursor;
 mod eval;

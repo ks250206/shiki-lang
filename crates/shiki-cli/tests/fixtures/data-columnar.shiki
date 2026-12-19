@@ -1,0 +1,130 @@
+// Columnar kernels of std.data (ADR 0329) against the Shiki bodies: every
+// target must print the same lines as the pure Shiki implementation.
+import std.data as d
+
+fn show(df: d.DataFrame) -> String {
+  df.to_csv().unwrap_or("csv error").replace("\r\n", "/") + "|" + df.to_json().unwrap_or("json error")
+}
+
+fn run() -> Result[String, String] {
+  let mut out: Array[String] = []
+  // Nullable and required columns of every dtype.
+  let names = d.series("name", ["ann", "bob", "cy", "dee", "ed", "flo", "gus"])
+  let city = d.nullable("city", [Some("osaka"), None, Some("kyoto"), Some("osaka"), None, Some("nara"), Some("kyoto")])
+  let qty = d.nullable("qty", [Some(3), Some(-2), None, Some(9223372036854775807), Some(0), Some(5), None])
+  let amt = d.series("amt", [1.5, -0.0, 2.25, -3.0, 1.0e10, 0.1, 0.2])
+  let score = d.nullable("score", [Some(0.5), None, Some(-1.25), Some(3.0), Some(-0.0), None, Some(7.75)])
+  let ok = d.nullable("ok", [Some(true), Some(false), None, Some(true), Some(false), Some(true), None])
+  let id = d.series("id", [10, 20, 30, 40, 50, 60, 70])
+  let df = d.frame([d.Strings(names), d.Strings(city), d.Ints(qty), d.Floats(amt), d.Floats(score), d.Bools(ok), d.Ints(id)])?
+  out = out.push(show(df))
+  out = out.push(df.to_string())
+  out = out.push(df.schema.len().to_string() + " " + df.ints("qty")?.null_count().to_string() + " " + df.strings("city")?.null_count().to_string())
+  out = out.push(df.int_values("id")?.to_string() + " " + df.float_values("amt")?.to_string())
+  out = out.push(df.ints("qty")?.to_values().map(fn(xs: Array[Int]) { xs.len() }).to_string())
+  out = out.push(df.string_values("city").map(fn(xs: Array[String]) { xs.len() }).to_string())
+  // Grouping on String and Int keys with null keys and null measures.
+  let byc = df.group_by("city")?
+  out = out.push(byc.size.to_string())
+  out = out.push(show(byc.sum("qty").unwrap_or(df)))
+  out = out.push(byc.sum("qty").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(show(byc.mean("score")?))
+  out = out.push(show(byc.min("amt")?) + show(byc.max("amt")?))
+  out = out.push(show(byc.count("score")?) + show(byc.count("amt")?) + show(byc.count_rows("n")?))
+  out = out.push(show(byc.agg([("amt", d.Sum), ("amt", d.Mean), ("score", d.Min), ("score", d.Max), ("score", d.Count), ("id", d.Mean), ("id", d.Sum)])?))
+  out = out.push(byc.agg([("ok", d.Sum)]).map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(byc.sum("nope").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  let byq = df.group_by("qty")?
+  out = out.push(show(byq.agg([("amt", d.Sum), ("score", d.Mean), ("id", d.Max), ("id", d.Min)])?))
+  out = out.push(df.group_by("amt").map(fn(g: d.Groups) { g.size }).to_string())
+  out = out.push(show(d.group_mean(df, "ok", "amt").unwrap_or(df)))
+  out = out.push(d.group_mean(df, "ok", "amt").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  let ints = d.frame([d.Ints(d.series("k", [1, 1, 2])), d.Ints(d.series("v", [9223372036854775807, 1, 3]))])?
+  out = out.push(ints.group_by("k")?.sum("v").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(show(ints.group_by("k")?.agg([("v", d.Mean), ("v", d.Min)])?))
+  let means = d.frame([d.Ints(d.series("k", [0, 0, 0, 0])), d.Floats(d.series("x", [1.0e308, -1.0e308, 1.0e308, 3.0]))])?
+  out = out.push(show(means.group_by("k")?.mean("x")?) + show(means.group_by("k")?.sum("x")?))
+  // Filters, selections and sorts.
+  let mask = [true, false, true, true, false, true, false]
+  out = out.push(show(df.filter(mask)?))
+  out = out.push(df.filter([true]).map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(show(df.filter([false, false, false, false, false, false, false])?))
+  out = out.push(show(df.select(["qty", "name"])?) + show(df.head(3)?) + show(df.head(0)?))
+  out = out.push(show(df.sort_by("city", false)?) + show(df.sort_by("city", true)?))
+  out = out.push(show(df.sort_by("qty", true)?) + show(df.sort_by("score", false)?) + show(df.sort_by("ok", true)?))
+  out = out.push(show(df.drop("amt")?.rename("qty", "q")?))
+  // Joins: duplicate keys, null keys, unmatched rows and row caps.
+  let dim = d.frame([
+    d.Strings(d.nullable("city", [Some("kyoto"), Some("osaka"), None, Some("kyoto"), Some("kobe")])),
+    d.Floats(d.series("w", [1.0, 2.0, 3.0, 4.0, 5.0])),
+  ])?
+  out = out.push(show(df.inner_join(dim, "city")?))
+  out = out.push(show(df.left_join(dim, "city")?))
+  out = out.push(show(dim.left_join(df.select(["city", "id"])?, "city")?))
+  let uniq = d.frame([d.Strings(d.series("city", ["nara", "kyoto", "osaka"])), d.Ints(d.nullable("pop", [Some(1), None, Some(3)]))])?
+  out = out.push(show(df.left_join(uniq, "city")?) + show(df.inner_join(uniq, "city")?))
+  let left = d.frame([d.Ints(d.nullable("id", [Some(30), None, Some(10), Some(99)])), d.Strings(d.series("tag", ["a", "b", "c", "d"]))])?
+  out = out.push(show(left.inner_join(df.select(["id", "name"])?, "id")?) + show(left.left_join(df.select(["id", "qty"])?, "id")?))
+  out = out.push(left.inner_join(dim, "id").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(df.inner_join(df, "id").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(left.inner_join(left, "tag").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  let pairs = d.frame([d.Ints(d.series("k", Array.filled(1100, 7))), d.Strings(d.series("s", Array.filled(1100, "x")))])?
+  out = out.push(pairs.inner_join(pairs.select(["k"])?, "k").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(pairs.left_join(pairs.select(["s"])?, "s").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  let few = d.frame([d.Ints(d.series("k", Array.filled(700, 7)))])?
+  let many = d.frame([d.Ints(d.series("k", Array.filled(1400, 7))), d.Ints(d.series("v", Array.filled(1400, 1)))])?
+  out = out.push(few.inner_join(many, "k").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  let fact = d.frame([d.Strings(d.series("k", (0..<3000).map(fn(i: Int) { "k" + (i % 7).to_string() }).collect())), d.Ints(d.series("v", Array.from_fn(3000, fn(i: Int) { i })))])?
+  let keys = d.frame([d.Strings(d.series("k", ["k0", "k1", "k2", "k3", "k4", "k5"])), d.Floats(d.series("w", [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]))])?
+  let j1 = fact.inner_join(keys, "k")?
+  let j2 = fact.left_join(keys, "k")?
+  out = out.push(j1.rows.to_string() + " " + j2.rows.to_string() + " " + j2.floats("w")?.null_count().to_string() + " " + j1.int_values("v")?.len().to_string())
+  out = out.push(show(j1.head(4)?) + show(j2.sort_by("w", true)?.head(3)?))
+  out = out.push(show(j2.group_by("k")?.agg([("w", d.Sum), ("v", d.Count), ("w", d.Count)])?))
+  // JSON and CSV round trips.
+  let back = d.from_json(df.to_json()?)?
+  out = out.push((show(back) == show(df)).to_string())
+  let csv = d.read_csv("a,b,c,d\n1,x,1.5,true\n,y,,false\n3,,2,\n")?
+  out = out.push(show(csv) + csv.to_string())
+  out = out.push(show(d.read_csv(df.to_csv()?)?))
+  out = out.push(d.from_json("[]").map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(d.frame([d.Floats(d.nullable("f", [Some(1.0), Some(0.0 / 0.0)]))]).map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(d.frame([d.Ints(d.series("a", [1, 2])), d.Ints(d.nullable("b", [Some(1), None]))]).map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(d.frame([d.Ints(d.series("a", [1, 2])), d.Ints(d.Series { name: "b", nullable: false, values: [Some(1), None] })]).map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(d.frame([d.Ints(d.series("a", [1, 2])), d.Ints(d.series("b", [1]))]).map(fn(x: d.DataFrame) { x.rows }).to_string())
+  out = out.push(d.frame([d.Ints(d.series("a", [1, 2])), d.Ints(d.series("a", [1, 3]))]).map(fn(x: d.DataFrame) { x.rows }).to_string())
+  // Element-wise operations on the columns the kernels made.
+  let g = df.group_by("city")?.agg([("id", d.Sum), ("amt", d.Mean)])?
+  let summed = g.column("id_sum")?.add(g.column("amt_mean")?, "t")?
+  out = out.push(show(g.with_column(summed)?))
+  let doubled = d.map(g.ints("id_sum")?, "dq", fn(x: Int) { x / 2 })
+  out = out.push(doubled.values.to_string() + " " + doubled.null_count().to_string())
+  let s = df.strings("city")?
+  out = out.push(s.values.to_string() + " " + s.values.len().to_string() + " " + (s.values == city.values).to_string())
+  let mut vals = s.values
+  vals[1] = Some("tokyo")
+  vals = vals.push(None)
+  out = out.push(vals.to_string() + " " + s.values.to_string())
+  out = out.push(df.row(3)?.len().to_string())
+  // Validity bitmaps across word boundaries and more than 64 groups.
+  let big = d.frame([
+    d.Strings(d.nullable("k", Array.from_fn(300, fn(i: Int) { if i % 7 == 3 { None } else { Some("g" + (i % 70).to_string()) } }))),
+    d.Ints(d.nullable("v", Array.from_fn(300, fn(i: Int) { if i % 11 == 5 { None } else { Some(i * 3 - 400) } }))),
+    d.Floats(d.nullable("x", Array.from_fn(300, fn(i: Int) { if i % 13 == 0 { None } else { Some(i.to_f64() / 8.0 - 10.0) } }))),
+  ])?
+  let bg = big.group_by("k")?
+  out = out.push(show(bg.agg([("v", d.Sum), ("v", d.Mean), ("v", d.Min), ("v", d.Max), ("v", d.Count), ("x", d.Sum), ("x", d.Mean), ("x", d.Min), ("x", d.Max), ("x", d.Count)])?))
+  out = out.push(show(big.filter(Array.from_fn(300, fn(i: Int) { i % 3 != 1 }))?.sort_by("v", true)?.head(70)?))
+  out = out.push(show(big.group_by("v")?.count_rows("n")?.sort_by("n", true)?.head(5)?))
+  let lk = big.left_join(bg.mean("x")?.rename("x", "mx")?, "k")?
+  out = out.push(show(lk.sort_by("mx", false)?.head(80)?))
+  out = out.push(big.ints("v")?.null_count().to_string() + " " + big.floats("x")?.null_count().to_string() + " " + lk.floats("mx")?.null_count().to_string())
+  Ok(out.join("\n"))
+}
+
+fn main() effects { Console } {
+  match run() {
+    Ok(s) => println(s),
+    Err(e) => println("error: " + e),
+  }
+}

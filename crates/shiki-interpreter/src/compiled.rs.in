@@ -193,6 +193,7 @@ pub fn item_ref(v: &V, i: i64, s: Span) -> Fallible<&V> {
     let j = array::offset(i, xs.len(), s)?;
     match xs {
         array::Buffer::Values(items) => Ok(&items[j]),
+        array::Buffer::Nullable(_) => Ok(&xs[j]),
         array::Buffer::Packed(_) => unreachable!("checked array of values"),
     }
 }
@@ -311,9 +312,12 @@ pub fn item_ref_mut(v: &mut V, i: i64, s: Span) -> Fallible<&mut V> {
         unreachable!("checked array")
     };
     let j = array::offset(i, xs.len(), s)?;
+    xs.unpack_nullable();
     match xs {
         array::Buffer::Values(items) => Ok(&mut Arc::make_mut(items)[j]),
-        array::Buffer::Packed(_) => unreachable!("checked array of values"),
+        array::Buffer::Packed(_) | array::Buffer::Nullable(_) => {
+            unreachable!("checked array of values")
+        }
     }
 }
 #[inline]
@@ -1012,6 +1016,7 @@ macro_rules! scalar_at {
             Ok(match xs {
                 array::Buffer::Packed(p) => $word(p.data[j]),
                 array::Buffer::Values(x) => $of(&x[j]),
+                array::Buffer::Nullable(_) => $of(&xs.item(j)),
             })
         }
     };

@@ -801,3 +801,66 @@ fn main() {
 }
 "#);
 }
+
+#[test]
+fn columnar_series_values_behave_as_arrays_of_options() {
+    // The kernels of std.data return packed nullable columns (ADR 0329);
+    // every array operation still sees Array[Option[T]].
+    run(r#"
+import std.data as d
+
+fn verify() -> Result[Unit, String] {
+  let df = d.frame([
+    d.Strings(d.nullable("k", [Some("a"), None, Some("b"), Some("a")])),
+    d.Ints(d.series("v", [1, 2, 3, 4])),
+    d.Floats(d.nullable("x", [Some(0.5), None, Some(-1.0), Some(2.0)])),
+  ])?
+  // Columns that the kernels made: a filter, group keys and an aggregate.
+  let f = df.filter([true, true, false, true])?
+  let sums = df.group_by("k")?.sum("v")?
+  let keys = sums.strings("k")?.values
+  assert keys == [Some("a"), Some("b")]
+  let xs = f.floats("x")?.values
+  assert xs == [Some(0.5), None, Some(2.0)]
+  assert xs.len() == 3 && xs[1].is_none() && xs[2] == Some(2.0)
+  let mut total = 0.0
+  for x in xs { total += x.unwrap_or(10.0) }
+  assert total == 12.5
+  let mut n = 0
+  for i in 0..<xs.len() {
+    if xs[i].is_some() { n += 1 }
+  }
+  assert n == 2
+  assert xs.iter().map(fn(x: Option[F64]) { x.is_some() }).collect() == [true, false, true]
+  assert xs.reverse() == [Some(2.0), None, Some(0.5)]
+  assert xs.slice(1, 3) == Some([None, Some(2.0)])
+  assert xs.contains(None) && !xs.contains(Some(9.0))
+  let mut ys = xs
+  ys[1] = Some(4.0)
+  ys = ys.push(None)
+  assert ys == [Some(0.5), Some(4.0), Some(2.0), None]
+  assert xs == [Some(0.5), None, Some(2.0)]
+  assert ys.concat(xs).len() == 7
+  let vs = f.ints("v")?.values
+  assert vs.to_string() == "[Some(1), Some(2), Some(4)]"
+  let first = match keys {
+    [Some(k), ..] => k,
+    _ => "",
+  }
+  assert first == "a"
+  assert sums.int_values("v")? == [5, 3]
+  assert d.series("s", ["p", "q"]).values == [Some("p"), Some("q")]
+  assert f.strings("k")?.null_count() == 1 && f.strings("k")?.to_values().is_err()
+  assert f.ints("v")?.to_values()? == [1, 2, 4]
+  // A missing value written over keeps the column packed but complete.
+  let mut zs = f.floats("x")?.values
+  zs[1] = Some(1.0)
+  assert d.nullable("z", zs).to_values()? == [0.5, 1.0, 2.0]
+  assert d.nullable("z", zs).null_count() == 0
+  assert d.frame([d.Floats(d.Series { name: "z", nullable: false, values: zs })])?.rows == 3
+  Ok(())
+}
+
+fn main() { assert verify() == Ok(()) }
+"#);
+}

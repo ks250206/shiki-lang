@@ -1491,6 +1491,14 @@ impl Value {
                             Nested(v).fmt(f)?;
                         }
                     }
+                    crate::array::Buffer::Nullable(n) => {
+                        for i in 0..n.len() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            Nested(&n.item(i)).fmt(f)?;
+                        }
+                    }
                 }
                 f.write_str("]")
             }

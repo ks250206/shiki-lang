@@ -269,6 +269,7 @@ fn sub_array(xs: &Buffer, range: std::ops::Range<usize>, span: Span) -> Result<V
     Ok(match xs {
         Buffer::Packed(p) => Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1),
         Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
+        Buffer::Nullable(n) => Value::array(range.map(|i| n.item(i)).collect(), span)?,
     })
 }
 
@@ -366,6 +367,7 @@ fn floats(xs: &Buffer) -> std::borrow::Cow<'_, [u64]> {
                 .map(|v| v.float().expect("checked F64 array").to_bits())
                 .collect()
         }
+        Buffer::Nullable(_) => unreachable!("checked F64 array"),
     }
 }
 
@@ -2137,6 +2139,7 @@ pub trait Operations: Sized {
                         Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1)
                     }
                     Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
+                    Buffer::Nullable(_) => sub_array(xs, range, span)?,
                 }
             }
             (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, args, span)?,

@@ -1441,6 +1441,9 @@ fn value_bytes(val: &Value, budget: &mut usize) -> bool {
             match b {
                 crate::array::Buffer::Values(xs) => xs.iter().all(|v| value_bytes(v, budget)),
                 crate::array::Buffer::Packed(_) => true,
+                crate::array::Buffer::Nullable(n) => {
+                    (0..n.len()).all(|i| value_bytes(&n.item(i), budget))
+                }
             }
         }
         Value::Map(m, _) => {
@@ -1697,6 +1700,14 @@ impl<'a> Vm<'a> {
         mut args: Vec<Value>,
         call_span: Span,
     ) -> Fallible<Value> {
+        // A columnar kernel of std.data runs on the host (ADR 0329). Compile
+        // time evaluation keeps the Shiki bodies, whose steps its fuel counts.
+        if f.name.text.starts_with("std::data::")
+            && self.fuel.is_none()
+            && let Some(result) = crate::columnar::call(&f.name.text, &args, call_span)
+        {
+            return result;
+        }
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
         // A built-in written in Shiki takes no frame (ADR 0291).

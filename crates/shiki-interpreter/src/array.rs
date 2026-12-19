@@ -89,11 +89,199 @@ impl Packed {
     }
 }
 
+/// `Array[Option[T]]` as the present values and a validity bitmap (ADR
+/// 0329). `inner` holds every slot: a missing one keeps a placeholder (word
+/// 0 in a packed buffer, `()` among values) that is never read. `valid` has
+/// bit `i` set when slot `i` is present, and is `None` when every slot is,
+/// so a column without missing values costs nothing beyond its values and
+/// can share the storage of the `Array[T]` it was made from.
+pub struct Nullable {
+    pub inner: Buffer,
+    pub valid: Option<Vec<u64>>,
+    view: OnceLock<Box<[Value]>>,
+}
+
+impl Clone for Nullable {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            valid: self.valid.clone(),
+            view: OnceLock::new(),
+        }
+    }
+}
+
+/// `Some(x)` as the evaluator builds it.
+#[inline]
+pub fn some(x: Value) -> Value {
+    let depth = 1 + x.shallow_depth();
+    Value::Variant(crate::value::Tag::from_static("Some"), Arc::new([x]), depth)
+}
+
+/// The payload of `Some(x)`, `Ok(None)` for `None`, or `Err` for any other
+/// value, which a packed nullable buffer cannot hold.
+#[inline]
+pub fn option_payload(v: &Value) -> Result<Option<&Value>, ()> {
+    match v {
+        Value::Variant(tag, items, _) => match (tag.as_str(), &items[..]) {
+            ("Some", [x]) => Ok(Some(x)),
+            ("None", []) => Ok(None),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
+
+/// A validity bitmap of `len` bits, all set.
+pub fn all_valid(len: usize) -> Vec<u64> {
+    let mut bits = vec![u64::MAX; len.div_ceil(64)];
+    if !len.is_multiple_of(64)
+        && let Some(last) = bits.last_mut()
+    {
+        *last = (1u64 << (len % 64)) - 1;
+    }
+    bits
+}
+
+#[inline]
+pub fn bit(bits: &[u64], i: usize) -> bool {
+    (bits[i >> 6] >> (i & 63)) & 1 == 1
+}
+
+#[inline]
+fn set_bit(bits: &mut Vec<u64>, i: usize, on: bool) {
+    let w = i >> 6;
+    if w >= bits.len() {
+        bits.resize(w + 1, 0);
+    }
+    if on {
+        bits[w] |= 1 << (i & 63);
+    } else {
+        bits[w] &= !(1 << (i & 63));
+    }
+}
+
+/// Builds a validity bitmap one slot at a time, allocating only once a
+/// slot is missing.
+#[derive(Default)]
+pub struct Validity {
+    bits: Option<Vec<u64>>,
+    len: usize,
+}
+
+impl Validity {
+    #[inline]
+    pub fn push(&mut self, present: bool) {
+        match &mut self.bits {
+            Some(bits) => set_bit(bits, self.len, present),
+            None if present => {}
+            None => {
+                let mut bits = all_valid(self.len);
+                set_bit(&mut bits, self.len, false);
+                self.bits = Some(bits);
+            }
+        }
+        self.len += 1;
+    }
+    pub fn finish(self) -> Option<Vec<u64>> {
+        self.bits
+    }
+}
+
+impl Nullable {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+    #[inline]
+    pub fn is_present(&self, i: usize) -> bool {
+        self.valid.as_ref().is_none_or(|bits| bit(bits, i))
+    }
+    /// The payload of slot `i`, if present.
+    #[inline]
+    pub fn present(&self, i: usize) -> Option<Value> {
+        self.is_present(i).then(|| self.inner.item(i))
+    }
+    #[inline]
+    pub fn item(&self, i: usize) -> Value {
+        match self.present(i) {
+            Some(x) => some(x),
+            None => Value::none(),
+        }
+    }
+    pub fn null_count(&self) -> usize {
+        match &self.valid {
+            None => 0,
+            Some(bits) => self.len() - bits.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
+        }
+    }
+    fn values(&self) -> Vec<Value> {
+        (0..self.len()).map(|i| self.item(i)).collect()
+    }
+    /// Write `item` (`Some(x)` or `None`) into slot `index` (or append it
+    /// when `index` is the length) without leaving the representation;
+    /// gives the item back when `inner` cannot hold its payload.
+    fn store(xs: &mut Arc<Self>, index: usize, item: Value) -> Result<(), Value> {
+        let payload = match option_payload(&item) {
+            Ok(p) => p.cloned(),
+            Err(()) => return Err(item),
+        };
+        let fits = match (&xs.inner, &payload) {
+            (_, None) => true,
+            (Buffer::Packed(p), Some(x)) => Kind::scalar(x).is_some_and(|(k, _)| k == p.kind),
+            (Buffer::Values(_), Some(_)) => true,
+            (Buffer::Nullable(_), Some(_)) => false,
+        };
+        if !fits {
+            return Err(item);
+        }
+        let n = Arc::make_mut(xs);
+        n.view.take();
+        let len = n.inner.len();
+        let present = payload.is_some();
+        let x = match (&n.inner, payload) {
+            (Buffer::Packed(p), None) => p.kind.value(0),
+            (_, None) => Value::Lit(Literal::Unit),
+            (_, Some(x)) => x,
+        };
+        if index == len {
+            match &mut n.inner {
+                Buffer::Packed(p) => {
+                    let word = Kind::scalar(&x).expect("checked word").1;
+                    Arc::make_mut(p).push_word(word);
+                }
+                Buffer::Values(vs) => Arc::make_mut(vs).push(x),
+                Buffer::Nullable(_) => unreachable!("checked inner"),
+            }
+        } else {
+            n.inner.replace(index, x);
+        }
+        match (&mut n.valid, present) {
+            (Some(bits), _) => set_bit(bits, index, present),
+            (None, true) => {}
+            (None, false) => {
+                let mut bits = all_valid(n.inner.len());
+                set_bit(&mut bits, index, false);
+                n.valid = Some(bits);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub enum Buffer {
     Packed(Arc<Packed>),
     // A Vec, not a slice, so a uniquely owned array can grow in place.
     Values(Arc<Vec<Value>>),
+    /// `Array[Option[T]]` as values and a validity bitmap (ADR 0329). Only
+    /// the columnar kernels of `std.data` make one; every other operation
+    /// reads it element by element or turns it into values first.
+    Nullable(Arc<Nullable>),
 }
 
 impl From<Vec<Value>> for Buffer {
@@ -129,10 +317,23 @@ impl Buffer {
             view: OnceLock::new(),
         }))
     }
+    /// `Array[Option[T]]` over `inner` with the validity bitmap `valid`
+    /// (ADR 0329). An empty array is stored as values, like every other.
+    pub fn nullable(inner: Buffer, valid: Option<Vec<u64>>) -> Self {
+        if inner.is_empty() {
+            return Self::Values(Arc::new(Vec::new()));
+        }
+        Self::Nullable(Arc::new(Nullable {
+            inner,
+            valid,
+            view: OnceLock::new(),
+        }))
+    }
     pub fn len(&self) -> usize {
         match self {
             Self::Packed(x) => x.data.len(),
             Self::Values(x) => x.len(),
+            Self::Nullable(x) => x.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -142,24 +343,41 @@ impl Buffer {
         match self {
             Self::Packed(x) => x.kind.value(x.data[index]),
             Self::Values(x) => x[index].clone(),
+            Self::Nullable(x) => x.item(index),
+        }
+    }
+    /// Every item as a value, without caching a view.
+    pub fn values_vec(&self) -> Vec<Value> {
+        match self {
+            Self::Packed(x) => x.data.iter().map(|&w| x.kind.value(w)).collect(),
+            Self::Values(x) => x.to_vec(),
+            Self::Nullable(x) => x.values(),
+        }
+    }
+    /// Store a nullable buffer as values, so that an operation without a
+    /// path of its own sees the representation it expects.
+    pub fn unpack_nullable(&mut self) {
+        if let Self::Nullable(x) = self {
+            let values = match Arc::try_unwrap(std::mem::replace(
+                x,
+                Arc::new(Nullable {
+                    inner: Self::Values(Arc::new(Vec::new())),
+                    valid: None,
+                    view: OnceLock::new(),
+                }),
+            )) {
+                Ok(mut n) => match n.view.take() {
+                    Some(view) => view.into_vec(),
+                    None => n.values(),
+                },
+                Err(shared) => shared.values(),
+            };
+            *self = Self::Values(Arc::new(values));
         }
     }
     #[cfg(test)]
     pub fn set(&mut self, index: usize, item: Value) {
-        if let Self::Packed(xs) = self {
-            if let Some((kind, word)) = Kind::scalar(&item)
-                && kind == xs.kind
-            {
-                Packed::write(xs, index, word);
-                return;
-            }
-            // A tracked float may be written into an ordinary F64 array.
-            *self = Self::Values(Arc::new(self.to_vec()));
-        }
-        let Self::Values(xs) = self else {
-            unreachable!()
-        };
-        Arc::make_mut(xs)[index] = item;
+        self.replace(index, item);
     }
     pub fn replace(&mut self, index: usize, item: Value) -> Value {
         if let Self::Packed(xs) = self {
@@ -170,10 +388,24 @@ impl Buffer {
                 Packed::write(xs, index, word);
                 return old;
             }
-            let mut values = self.to_vec();
+            let mut values = self.values_vec();
             values[index] = item;
             *self = Self::Values(Arc::new(values));
             return old;
+        }
+        if let Self::Nullable(xs) = self {
+            let old = xs.item(index);
+            match Nullable::store(xs, index, item) {
+                Ok(()) => return old,
+                Err(item) => {
+                    self.unpack_nullable();
+                    let Self::Values(xs) = self else {
+                        unreachable!()
+                    };
+                    Arc::make_mut(xs)[index] = item;
+                    return old;
+                }
+            }
         }
         let Self::Values(xs) = self else {
             unreachable!()
@@ -200,9 +432,19 @@ impl Buffer {
                     packed.data.push(word);
                     return;
                 }
-                let mut values = self.to_vec();
+                let mut values = self.values_vec();
                 values.push(item);
                 *self = Self::Values(Arc::new(values));
+            }
+            Self::Nullable(xs) => {
+                let len = xs.len();
+                if let Err(item) = Nullable::store(xs, len, item) {
+                    self.unpack_nullable();
+                    let Self::Values(xs) = self else {
+                        unreachable!()
+                    };
+                    Arc::make_mut(xs).push(item);
+                }
             }
             // An empty array has no element kind yet: the first item decides.
             Self::Values(xs) if xs.is_empty() => {
@@ -227,6 +469,7 @@ impl Buffer {
     /// Apply an index rearrangement to the storage, in place when uniquely
     /// owned (ADR 0105, 0115). `f` sees packed words or values alike.
     fn rearrange(&mut self, f: impl FnOnce(&mut dyn Rearrange)) {
+        self.unpack_nullable();
         match self {
             Self::Packed(xs) => {
                 let packed = Arc::make_mut(xs);
@@ -237,6 +480,7 @@ impl Buffer {
                 let values: &mut Vec<Value> = Arc::make_mut(xs);
                 f(values);
             }
+            Self::Nullable(_) => unreachable!("unpacked"),
         }
     }
 
@@ -277,7 +521,7 @@ impl Buffer {
         }
         let mut values = match std::mem::replace(self, Self::Values(Arc::new(Vec::new()))) {
             Self::Values(xs) => Arc::unwrap_or_clone(xs),
-            packed => packed.to_vec(),
+            packed => packed.values_vec(),
         };
         values.insert(index, item);
         *self = Self::Values(Arc::new(values));
@@ -292,6 +536,21 @@ impl Buffer {
                 packed.data.truncate(len);
             }
             Self::Values(xs) => Arc::make_mut(xs).truncate(len),
+            Self::Nullable(_) if len == 0 => *self = Self::Values(Arc::new(Vec::new())),
+            Self::Nullable(xs) if len >= xs.len() => {}
+            Self::Nullable(xs) => {
+                let n = Arc::make_mut(xs);
+                n.view.take();
+                n.inner.truncate(len);
+                if let Some(bits) = &mut n.valid {
+                    bits.truncate(len.div_ceil(64));
+                    if !len.is_multiple_of(64)
+                        && let Some(last) = bits.last_mut()
+                    {
+                        *last &= (1u64 << (len % 64)) - 1;
+                    }
+                }
+            }
         }
     }
 
@@ -312,6 +571,26 @@ impl Buffer {
             packed.data.extend_from_slice(&ys.data);
             return;
         }
+        if let (Self::Nullable(xs), Self::Nullable(ys)) = (&mut *self, other)
+            && match (&xs.inner, &ys.inner) {
+                (Self::Packed(a), Self::Packed(b)) => a.kind == b.kind,
+                (Self::Values(_), Self::Values(_)) => true,
+                _ => false,
+            }
+        {
+            let n = Arc::make_mut(xs);
+            n.view.take();
+            let before = n.inner.len();
+            n.inner.extend(&ys.inner);
+            if n.valid.is_some() || ys.valid.is_some() {
+                let bits = n.valid.get_or_insert_with(|| all_valid(before));
+                for i in 0..ys.len() {
+                    set_bit(bits, before + i, ys.is_present(i));
+                }
+            }
+            return;
+        }
+        self.unpack_nullable();
         if let Self::Values(xs) = self {
             let dst = Arc::make_mut(xs);
             match other {
@@ -320,18 +599,16 @@ impl Buffer {
                     dst.reserve(ys.data.len());
                     dst.extend(ys.data.iter().map(|&w| ys.kind.value(w)));
                 }
+                Self::Nullable(ys) => {
+                    dst.reserve(ys.len());
+                    dst.extend((0..ys.len()).map(|i| ys.item(i)));
+                }
             }
             return;
         }
         let mut values = Vec::with_capacity(self.len() + other.len());
-        match &*self {
-            Self::Packed(xs) => values.extend(xs.data.iter().map(|&w| xs.kind.value(w))),
-            Self::Values(xs) => values.extend(xs.iter().cloned()),
-        }
-        match other {
-            Self::Packed(ys) => values.extend(ys.data.iter().map(|&w| ys.kind.value(w))),
-            Self::Values(ys) => values.extend(ys.iter().cloned()),
-        }
+        values.extend(self.values_vec());
+        values.extend(other.values_vec());
         *self = Self::from(values);
     }
 }
@@ -386,6 +663,10 @@ impl PartialEq for Buffer {
                 .zip(v.iter())
                 .all(|(&w, val)| p.kind.value(w) == *val),
             (Self::Values(a), Self::Values(b)) => a == b,
+            // Element by element, as values compare (a NaN equals nothing).
+            (Self::Nullable(_), _) | (_, Self::Nullable(_)) => {
+                (0..self.len()).all(|i| self.item(i) == other.item(i))
+            }
         }
     }
 }
@@ -398,6 +679,7 @@ impl Deref for Buffer {
             Self::Packed(xs) => xs
                 .view
                 .get_or_init(|| xs.data.iter().map(|&w| xs.kind.value(w)).collect()),
+            Self::Nullable(xs) => xs.view.get_or_init(|| xs.values().into()),
         }
     }
 }
@@ -455,6 +737,95 @@ mod tests {
         let shared = words.clone();
         words.extend(&Buffer::from(vec![Value::Lit(Literal::String("b".into()))]));
         assert_eq!((shared.len(), words.len()), (1, 2));
+    }
+
+    #[test]
+    fn nullable_buffers_read_write_and_grow_like_boxed_options() {
+        let int = |n: i64| Kind::Int.value(n as u64);
+        let opt = |x: Option<i64>| x.map_or_else(Value::none, |n| some(int(n)));
+        // 70 slots so the bitmap spans two words; every third is missing.
+        let slots: Vec<Option<i64>> = (0..70).map(|i| (i % 3 != 1).then_some(i * 10)).collect();
+        let boxed = || Buffer::Values(Arc::new(slots.iter().map(|&x| opt(x)).collect()));
+        let mut valid = Validity::default();
+        let mut words = Vec::new();
+        for &x in &slots {
+            valid.push(x.is_some());
+            words.push(x.unwrap_or(0) as u64);
+        }
+        let packed = Buffer::nullable(Buffer::packed(Kind::Int, words), valid.finish());
+        let Buffer::Nullable(n) = &packed else {
+            panic!("not nullable")
+        };
+        assert_eq!((n.len(), n.null_count()), (70, 23));
+        assert!(packed == boxed() && boxed() == packed);
+        assert!(packed.iter().zip(boxed().iter()).all(|(a, b)| a == b));
+        // Writes stay packed: a present value, a missing one, an append.
+        let mut a = packed.clone();
+        let mut b = boxed();
+        for (i, x) in [(1, Some(-5)), (0, None), (69, Some(7)), (64, None)] {
+            assert!(a.replace(i, opt(x)) == b.replace(i, opt(x)));
+        }
+        a.push(Value::none());
+        b.push(Value::none());
+        a.push(opt(Some(3)));
+        b.push(opt(Some(3)));
+        assert!(matches!(a, Buffer::Nullable(_)) && a == b);
+        assert!(packed == boxed(), "a shared buffer keeps its contents");
+        // Truncation clears the bits past the end.
+        a.truncate(65);
+        b.truncate(65);
+        assert!(a == b);
+        let Buffer::Nullable(n) = &a else {
+            panic!("not nullable")
+        };
+        assert_eq!(
+            n.null_count(),
+            (0..65).filter(|&i| !n.is_present(i)).count()
+        );
+        // Concatenation of two nullable buffers stays packed.
+        let mut c = packed.clone();
+        c.extend(&a);
+        let mut d = boxed();
+        d.extend(&b);
+        assert!(matches!(c, Buffer::Nullable(_)) && c == d);
+        // A value of another kind and rearrangements fall back to values.
+        let mut e = packed.clone();
+        e.replace(2, some(Kind::Float.value(1.5f64.to_bits())));
+        assert!(matches!(e, Buffer::Values(_)) && e.len() == 70);
+        let mut f = packed.clone();
+        let mut g = boxed();
+        f.swap(0, 69);
+        g.swap(0, 69);
+        assert!(f == g);
+        assert!(f.remove(3) == g.remove(3) && f == g);
+        f.insert(5, opt(None));
+        g.insert(5, opt(None));
+        assert!(f == g);
+        // Boxed options in a values buffer of strings stay shared.
+        let texts = Buffer::from(vec![Value::Lit(Literal::String("x".into()))]);
+        let wrapped = Buffer::nullable(texts.clone(), None);
+        assert!(wrapped.item(0) == some(Value::Lit(Literal::String("x".into()))));
+        let mut unpacked = wrapped.clone();
+        unpacked.unpack_nullable();
+        assert!(matches!(unpacked, Buffer::Values(_)) && unpacked == wrapped);
+    }
+
+    #[test]
+    fn validity_allocates_only_for_a_missing_slot() {
+        let mut v = Validity::default();
+        for _ in 0..100 {
+            v.push(true);
+        }
+        assert!(v.finish().is_none());
+        let mut v = Validity::default();
+        for i in 0..130 {
+            v.push(i != 129);
+        }
+        let bits = v.finish().unwrap();
+        assert_eq!(bits.len(), 3);
+        assert!((0..129).all(|i| bit(&bits, i)) && !bit(&bits, 129));
+        assert_eq!(all_valid(64), vec![u64::MAX]);
+        assert_eq!(all_valid(65), vec![u64::MAX, 1]);
     }
 
     #[test]
