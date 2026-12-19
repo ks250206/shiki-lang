@@ -151,6 +151,59 @@ test('Notebook mode handles edits, approvals, charts and switching back to a pro
   }
 })
 
+test('standard library keeps one compact search row above the API cards', async t => {
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  t.after(() => browser.close())
+  for (const prefix of ['', 'en/']) {
+    for (const width of [390, 1280]) {
+      const page = await browser.newPage({
+        viewport:{width,height:920}, reducedMotion:'reduce', colorScheme: width === 390 ? 'dark' : 'light',
+      })
+      await serveGuide(page)
+      await page.goto(base + prefix + 'reference/std/#std-exact-BigInt-add')
+      const bar = page.locator('.filters')
+      const row = bar.locator('.search-row')
+      const input = row.locator('input#find-api[type=search][autocomplete=off][aria-keyshortcuts="/"]')
+      const toggle = row.locator('button[aria-controls="api-filters"]')
+      const panel = bar.locator('#api-filters')
+      await input.waitFor()
+      assert.equal(await row.locator('.search-kbd').textContent(), '/')
+      assert.match(await row.locator('[role=status] .result-count').textContent(), /^\d+$/)
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.ok(await panel.isHidden())
+      const bounds = await bar.boundingBox()
+      t.diagnostic(`${prefix || 'ja/'} at ${width}px: ${bounds.height}px sticky row`)
+      assert.equal(await bar.evaluate(el => getComputedStyle(el).position), 'sticky')
+      assert.ok(await bar.evaluate(el => Math.abs(el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).top)) < 1))
+      assert.ok(bounds.height >= 44 && bounds.height <= 52, JSON.stringify(bounds))
+      assert.ok((await page.locator('#std-exact-BigInt-add').boundingBox()).y >= bounds.y + bounds.height)
+      await page.keyboard.press('/')
+      assert.ok(await input.evaluate(el => el === document.activeElement))
+      await page.keyboard.press('Tab')
+      await page.keyboard.press('Enter')
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+      assert.ok(await panel.locator('.cat-pills').isVisible())
+      await panel.locator('[data-cat]:not([data-cat=all])').first().click()
+      await panel.locator('[data-target-filter=native]').click()
+      await page.keyboard.press('Escape')
+      assert.ok(await toggle.evaluate(el => el === document.activeElement))
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.match(await toggle.textContent(), /\(2\)/)
+      assert.equal((await bar.boundingBox()).height, bounds.height)
+      assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth))
+      await row.locator('.filter-reset').click()
+      assert.equal(await panel.locator('[data-cat=all]').getAttribute('aria-pressed'), 'true')
+      assert.equal(await panel.locator('[data-target-filter=all]').getAttribute('aria-pressed'), 'true')
+      await toggle.click()
+      await page.mouse.click(2, 800)
+      assert.ok(await panel.isHidden())
+      await page.close()
+    }
+  }
+})
+
 test('standard library search, public declarations and deep links', async t => {
   const executablePath = process.env.CHROME_BIN ||
     execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
