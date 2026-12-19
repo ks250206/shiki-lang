@@ -1041,6 +1041,12 @@ impl Checked<'_> {
     /// Check reachable host operations before packaging. Share the handler
     /// analysis with bootstrap, without generating or compiling Rust source.
     pub fn check_bundle(&self, wasm: bool) -> Fallible<()> {
+        self.check_runner(wasm, true)
+    }
+
+    /// In-process runs have a host entropy implementation. A standalone
+    /// portable bundle cannot call it.
+    pub fn check_runner(&self, wasm: bool, standalone: bool) -> Fallible<()> {
         self.entry()?;
         let mut failure = None;
         let reachable = compute_always_answered(self.program, self, |call, mask| {
@@ -1056,6 +1062,10 @@ impl Checked<'_> {
             };
             let unsupported = match host {
                 "Fs" | "Env" => wasm,
+                "Random" | "Uuid" => {
+                    wasm && standalone && matches!(name, "Random.bytes" | "Uuid.v4")
+                }
+                "C" | "Wit" | "Gc" => true,
                 "Io" => {
                     wasm || !matches!(
                         name,

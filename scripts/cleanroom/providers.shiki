@@ -22,7 +22,9 @@ fn main() effects { Console } {
   println(compress.zstd_decompress(compress.zstd_compress(msg).unwrap()).unwrap() == msg)
   println(compress.gzip_decompress(compress.gzip_compress(msg).unwrap()).unwrap() == msg)
   println(image.png(image.rgb(1, 1, msg).unwrap()).unwrap()[0])
-  println(time.parse("2020-01-01T00:00:00Z").unwrap().millis)
+  let instant = time.parse("2020-01-01T00:00:00Z").unwrap()
+  println(instant.millis)
+  println(time.format(instant, "UTC").unwrap())
   println(exact.bigint("99999999999999999999").unwrap().format())
   println(exact.decimal("1.25").unwrap().format())
 }

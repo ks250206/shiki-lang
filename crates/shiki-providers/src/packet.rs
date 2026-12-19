@@ -3,7 +3,11 @@
 use super::*;
 use std::slice;
 type Call = unsafe extern "C" fn(*const Input, usize, *mut Buffer) -> u32;
-fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
+fn decode(
+    bytes: &[u8],
+    out: &mut Buffer,
+    select: impl FnOnce(&[u8]) -> Option<Call>,
+) -> Option<u32> {
     let mut fields = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -17,17 +21,7 @@ fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
         rest = tail;
     }
     let (domain, args) = fields.split_first()?;
-    let call: Call = match *domain {
-        b"crypto" => shiki_provider_v1_crypto,
-        b"calendar" => shiki_provider_v1_calendar,
-        b"pattern" => shiki_provider_v1_pattern,
-        b"formats" => shiki_provider_v1_formats,
-        b"compress" => shiki_provider_v1_compress,
-        b"binary" => shiki_provider_v1_binary,
-        b"raster" => shiki_provider_v1_raster,
-        b"exact" => shiki_provider_v1_exact,
-        _ => return None,
-    };
+    let call = select(domain)?;
     let inputs = args
         .iter()
         .map(|x| Input {
@@ -39,14 +33,27 @@ fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
     Some(unsafe { call(inputs.as_ptr(), inputs.len(), out) })
 }
 
+#[cfg(any(test, target_os = "wasi"))]
+fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
+    decode(bytes, out, |domain| {
+        Some(match domain {
+            b"crypto" => shiki_provider_v1_crypto,
+            b"calendar" => shiki_provider_v1_calendar,
+            b"pattern" => shiki_provider_v1_pattern,
+            b"formats" => shiki_provider_v1_formats,
+            b"compress" => shiki_provider_v1_compress,
+            b"binary" => shiki_provider_v1_binary,
+            b"raster" => shiki_provider_v1_raster,
+            b"exact" => shiki_provider_v1_exact,
+            _ => return None,
+        })
+    })
+}
+
+#[cfg(target_os = "wasi")]
 /// # Safety
 /// Input addresses len readable bytes. Out is a fresh disjoint descriptor.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn shiki_provider_v1_packet(
-    input: *const u8,
-    len: usize,
-    out: *mut Buffer,
-) -> u32 {
+unsafe fn shiki_provider_v1_packet(input: *const u8, len: usize, out: *mut Buffer) -> u32 {
     if input.is_null() || out.is_null() || len > isize::MAX as usize {
         return 1;
     }
@@ -59,6 +66,72 @@ pub unsafe extern "C" fn shiki_provider_v1_packet(
     dispatch(bytes, out).unwrap_or(1)
 }
 
+// Keep the native entry points independent so a single-domain executable
+// never takes a reference to the full reactor dispatch table.
+#[cfg(not(target_os = "wasi"))]
+macro_rules! packet {
+    ($name:ident,$domain:literal,$call:ident) => {
+        /// # Safety
+        /// Input addresses len readable bytes. Out is a fresh disjoint descriptor.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(input: *const u8, len: usize, out: *mut Buffer) -> u32 {
+            if input.is_null() || out.is_null() || len > isize::MAX as usize {
+                return 1;
+            }
+            let bytes = unsafe { slice::from_raw_parts(input, len) };
+            let out = unsafe { &mut *out };
+            *out = Buffer {
+                data: ptr::null_mut(),
+                len: 0,
+            };
+            decode(bytes, out, |d| (d == $domain).then_some($call as Call)).unwrap_or(1)
+        }
+    };
+}
+#[cfg(not(target_os = "wasi"))]
+mod native {
+    use super::*;
+    packet!(
+        shiki_provider_v1_packet_crypto,
+        b"crypto",
+        shiki_provider_v1_crypto
+    );
+    packet!(
+        shiki_provider_v1_packet_calendar,
+        b"calendar",
+        shiki_provider_v1_calendar
+    );
+    packet!(
+        shiki_provider_v1_packet_pattern,
+        b"pattern",
+        shiki_provider_v1_pattern
+    );
+    packet!(
+        shiki_provider_v1_packet_formats,
+        b"formats",
+        shiki_provider_v1_formats
+    );
+    packet!(
+        shiki_provider_v1_packet_compress,
+        b"compress",
+        shiki_provider_v1_compress
+    );
+    packet!(
+        shiki_provider_v1_packet_binary,
+        b"binary",
+        shiki_provider_v1_binary
+    );
+    packet!(
+        shiki_provider_v1_packet_raster,
+        b"raster",
+        shiki_provider_v1_raster
+    );
+    packet!(
+        shiki_provider_v1_packet_exact,
+        b"exact",
+        shiki_provider_v1_exact
+    );
+}
 /// # Safety
 /// Consume exactly one input allocated by shiki_provider_v1_alloc. Return a
 /// descriptor whose first two words are the output slice, followed by status.

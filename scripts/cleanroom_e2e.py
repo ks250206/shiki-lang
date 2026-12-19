@@ -17,7 +17,7 @@ TOOLS = """cc gcc clang clang++ as ld ar codesign xcrun node wasmtime sh env una
            dsymutil strip install_name_tool ranlib lipo bash link cl lld-link cmd powershell""".split()
 WASI = """
 const { WASI } = require('node:wasi');
-const wasi = new WASI({version:'preview1', args:['app.wasm'], env:{SHIKI_OFFLINE:'1'}});
+const wasi = new WASI({version:'preview1', args:['app.wasm'], env:{}});
 const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
 process.exitCode = wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject()));
 """
@@ -33,6 +33,7 @@ true
 true
 137
 1577836800000
+2020-01-01T00:00:00Z
 99999999999999999999
 1.25
 """
@@ -173,10 +174,10 @@ def exercise(work, cli, version):
     bad.write_text("fn main() { let x: Int = true }", encoding="utf-8")
     require(b"SHK-T001" in run(cli, "check", bad, fails=True).stderr, "wrong diagnostic")
     run(cli, "fmt", sample)
-    require(sample.read_text() != source, "formatter did not edit source")
+    require(sample.read_text(encoding="utf-8") != source, "formatter did not edit source")
     run(cli, "fmt", "--check", sample)
     suite = work / "suite.shiki"
-    suite.write_text("@test fn works() { assert true }\n@bench fn add() { assert 1 + 1 == 2 }\n")
+    suite.write_text("@test fn works() { assert true }\n@bench fn add() { assert 1 + 1 == 2 }\n", encoding="utf-8")
     summary = json.loads(run(cli, "test", suite, "--format=json").stderr)
     require(summary["passed"] >= 1, summary)
     report = json.loads(run(cli, "bench", suite, "--iterations", "10", "--format=json").stdout)
@@ -191,6 +192,28 @@ def exercise(work, cli, version):
     wasmtime = shutil.which("wasmtime", path=env["PATH"])
     require(node and wasmtime, "Node 24+ and Wasmtime are required for shiki run")
     expect("42\n", cli, "run", sample, "--target", "jit")
+    policy = work / "policy.json"
+    policy.write_text(json.dumps(dict(read_root=".", environment=["SHIKI_MODE"], clock=True)), encoding="utf-8")
+    env["SHIKI_MODE"] = "offline"
+    guest = work / "args.shiki"
+    guest.write_text("""async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem, Clock, Environment } {
+  println(await Cli.args()?)
+  println(await Env.get("SHIKI_MODE")?)
+  println(await Clock.now_millis()? > 0)
+  println(await Fs.exists("policy.json")?)
+  Ok(())
+}
+""", encoding="utf-8")
+    flags = [guest, "--target", "wasm", "--policy", policy]
+    run(cli, "build", *flags, "-o", work / "args.wasm")
+    expect("[\"alpha\", \"beta\"]\nSome(\"offline\")\ntrue\ntrue\n", cli, "run", *flags, "--", "alpha", "beta")
+    (work / "helper.shiki").write_text(
+        'module helper\nimport std.regex\npub fn matches() -> Bool { regex.is_match("^a", "abc").unwrap() }\n',
+        encoding="utf-8")
+    indirect = work / "indirect.shiki"
+    indirect.write_text("import helper\nfn main() effects { Console } { println(helper.matches()) }\n",
+                        encoding="utf-8")
+    expect("true\n", cli, "run", indirect, "--target", "wasm")
     outputs = {"native": "app.exe" if WINDOWS else "app", "wasm": "app.wasm",
                "wasm-gc": "app_gc.wasm", "js": "app.mjs"}
     for name, expected in [("main", "42\n"), ("providers", PROVIDERS), ("typed", TYPED)]:
@@ -222,7 +245,7 @@ def main():
     base = Path(tempfile.gettempdir()).resolve()
     if base.is_relative_to(ROOT):
         base = ROOT.parent
-    with tempfile.TemporaryDirectory(prefix="shiki offline ", dir=base) as tmp:
+    with tempfile.TemporaryDirectory(prefix="shiki offline ", dir=base, ignore_cleanup_errors=True) as tmp:
         work = Path(tmp).resolve()
         require(not work.is_relative_to(ROOT), "temporary directory inside checkout")
         exercise(work, *unpack(args.zip, work, args.target))

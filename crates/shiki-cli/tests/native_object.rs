@@ -201,7 +201,11 @@ fn object_only_and_refusal_preserve_output() {
         if release {
             cmd.arg("--release");
         } else {
-            fs::write(&src, "fn main() effects { Console } { println(1.5) }").unwrap();
+            fs::write(
+                &src,
+                "async fn main() effects { Async, Console } { let args = await Cli.args() }",
+            )
+            .unwrap();
         }
         let result = cmd.arg("--format=json").output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
@@ -216,7 +220,7 @@ fn object_only_and_refusal_preserve_output() {
 }
 
 #[test]
-fn release_and_wasi_keep_the_legacy_backend() {
+fn release_and_wasi_use_core() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("main.shiki"), "fn main() { () }").unwrap();
@@ -237,10 +241,7 @@ fn release_and_wasi_keep_the_legacy_backend() {
         }
     }
     let trace = fs::read_to_string(dir.join("trace")).unwrap();
-    assert_eq!(
-        trace.matches("\"actualRoute\":\"legacy_fallback\"").count(),
-        2
-    );
+    assert_eq!(trace.matches("\"actualRoute\":\"core\"").count(), 2);
 }
 
 #[test]

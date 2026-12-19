@@ -703,7 +703,7 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             let bytes = if *target == "wasm" {
                 // A rejected direct module must never reach Wasmtime or be
                 // published. Request host lowering before any guest executes.
-                if !bytes.windows(15).any(|s| s == b"shiki:providers")
+                if !crate::provider_link::imports_providers(&bytes)?
                     && let Err(e) = wasmparser::Validator::new().validate_all(&bytes)
                 {
                     if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
@@ -727,7 +727,8 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
                 }
                 if !policy.is_empty() {
-                    command.args(wasi_policy::arguments(policy).map_err(io::Error::other)?);
+                    let (args, env) = wasi_policy::arguments(policy).map_err(io::Error::other)?;
+                    command.args(args).envs(env);
                 }
                 command
                     .arg(&output)

@@ -2583,6 +2583,30 @@ fn execute(
             return Ok(report(p, "", d, json));
         }
         #[cfg(not(target_family = "wasm"))]
+        if target == Some("wasm")
+            && policy_file.is_none()
+            && input.args.is_empty()
+            && !pipeline::native_core()
+            && frontend::large_wasi_body(&program)
+        {
+            let reason = Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "function exceeds direct WASI expression budget",
+            );
+            pipeline::enter_runner(cmd, "wasm", &reason).map_err(located)?;
+            checked
+                .check_bundle(true)
+                .map_err(|d| standard_caller(&program, sources, located(d)))?;
+            let data = bundle::encode(project, sources);
+            return if cmd == "build" {
+                backend::publish_bundle(&data, "wasm", &named, output, json)
+            } else {
+                backend::run_wasi(&data, json)
+            }
+            .map(ExitCode::from);
+        }
+        #[cfg(not(target_family = "wasm"))]
         let result = backend::compile(
             &checked,
             sources,
@@ -2607,9 +2631,12 @@ fn execute(
             }
             pipeline::enter_runner(cmd, backend, &result.unwrap_err()).map_err(located)?;
             // Preserve target-specific host restrictions, including handled effects.
-            checked
-                .check_bundle(backend == "wasm")
-                .map_err(|d| standard_caller(&program, sources, located(d)))?;
+            if cmd == "build" {
+                checked.check_bundle(backend == "wasm")
+            } else {
+                checked.check_runner(backend == "wasm", false)
+            }
+            .map_err(|d| standard_caller(&program, sources, located(d)))?;
             if cmd == "build" {
                 return backend::publish_bundle(
                     &bundle::encode(project, sources),
@@ -2687,6 +2714,12 @@ fn execute(
                 );
                 return Ok(ExitCode::SUCCESS);
             }
+            #[cfg(not(target_family = "wasm"))]
+            let policy = if target == Some("wasm") {
+                policy.wasi_defaults()
+            } else {
+                policy
+            };
             #[cfg(not(target_family = "wasm"))]
             let policy = policy
                 .with_cli(input.args, input.stdin, !json)

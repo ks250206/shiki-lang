@@ -61,11 +61,16 @@ pub const MAGIC: &[u8; 16] = b"SHIKI_BUNDLE_V1\0";
 #[cfg(not(target_family = "wasm"))]
 fn read() -> io::Result<Option<Vec<u8>>> {
     use io::{Read, Seek, SeekFrom};
-    let mut file = fs::File::open(env::current_exe()?)?;
+    let Ok(mut file) = env::current_exe().and_then(fs::File::open) else {
+        return Ok(None);
+    };
     let end = file.metadata()?.len();
     #[cfg(target_os = "macos")]
     let end = {
         // codesign aligns the end of the signed payload to 16 bytes.
+        if end < 32 {
+            return Ok(None);
+        }
         let mut header = [0; 32];
         file.read_exact(&mut header)?;
         let mut offset = 32;
@@ -83,14 +88,17 @@ fn read() -> io::Result<Option<Vec<u8>>> {
         limit
     };
     let mut tail = [0; 24];
-    file.seek(SeekFrom::Start(end - 24))?;
+    let Some(offset) = end.checked_sub(24) else {
+        return Ok(None);
+    };
+    file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut tail)?;
     if &tail[8..] != MAGIC {
         return Ok(None);
     }
     let len = u64::from_le_bytes(tail[..8].try_into().unwrap());
     file.seek(SeekFrom::Start(
-        (end - 24)
+        offset
             .checked_sub(len)
             .ok_or_else(|| io::Error::other("invalid bundle length"))?,
     ))?;
@@ -136,6 +144,12 @@ pub fn start() -> Option<ExitCode> {
                 "--" => break,
                 "--format=json" => json = true,
                 "--format" if args.next().as_deref() == Some("json") => json = true,
+                s if policy.is_none() && s.starts_with("--policy=") => {
+                    if s.len() == 9 {
+                        return Some(usage_error("missing policy file"));
+                    }
+                    policy = Some(s[9..].to_owned())
+                }
                 "--policy" if policy.is_none() => {
                     let Some(p) = args.next() else {
                         return Some(usage_error("missing policy file"));

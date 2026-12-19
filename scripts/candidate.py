@@ -166,6 +166,10 @@ def notices(dependencies):
         for path in paths:
             texts.append(path.read_text(encoding="utf-8"))
     require(inventory, "empty dependency list")
+    texts.append("\n=== wasi-libc (wasm32-wasip1 runtime and providers) ===\n"
+                 "https://github.com/WebAssembly/wasi-libc\n"
+                 "MIT / Apache-2.0 WITH LLVM-exception / BSD-2-Clause\n"
+                 "See https://github.com/WebAssembly/wasi-libc/blob/main/LICENSE")
     texts.extend(["\n=== Unicode CLDR 46 ===\n", (ROOT / "specification/CLDR-LICENSE.txt").read_text(encoding="utf-8")])
     return {
         "dependencies.json": encode(inventory),

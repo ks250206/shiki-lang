@@ -23,7 +23,8 @@ struct Files {
     allow: Vec<String>,
 }
 
-pub fn arguments(path: &str) -> Result<Vec<String>, String> {
+type Arguments = (Vec<String>, Vec<(String, String)>);
+pub fn arguments(path: &str) -> Result<Arguments, String> {
     let bytes = fs::read(path).map_err(|e| format!("cannot read policy: {e}"))?;
     let grants: Grants =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid policy: {e}"))?;
@@ -47,6 +48,7 @@ pub fn arguments(path: &str) -> Result<Vec<String>, String> {
         }
     }
     let mut args = Vec::new();
+    let mut env = Vec::new();
     let mut fd = 3;
     for (name, root) in names.into_iter().zip(roots) {
         if let Some(root) = root {
@@ -72,7 +74,8 @@ pub fn arguments(path: &str) -> Result<Vec<String>, String> {
         }
         match std::env::var(&key) {
             Ok(value) if value.len() <= 65536 => {
-                args.push(format!("--env=SHIKI_VALUE_{key}=1{value}"))
+                env.push((format!("SHIKI_VALUE_{key}"), format!("1{value}")));
+                args.push(format!("--env=SHIKI_VALUE_{key}"))
             }
             Err(std::env::VarError::NotPresent) => args.push(format!("--env=SHIKI_VALUE_{key}=0")),
             _ => {
@@ -88,5 +91,5 @@ pub fn arguments(path: &str) -> Result<Vec<String>, String> {
     if grants.random {
         args.push("--env=SHIKI_WASI_RANDOM=1".into());
     }
-    Ok(args)
+    Ok((args, env))
 }

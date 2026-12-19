@@ -100,6 +100,7 @@ jobs:
       - name: Prepare standalone WASI artifacts for development CLI tests
         run: |
           rustup target add wasm32-wasip1 --toolchain stable
+          cargo +stable build --locked --release -p shiki-providers
           cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
       - run: |
@@ -152,6 +153,7 @@ jobs:
       - name: Prepare standalone WASI artifacts for development CLI tests
         run: |
           rustup target add wasm32-wasip1 --toolchain stable
+          cargo +stable build --locked --release -p shiki-providers
           cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
       - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
@@ -212,7 +214,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal --component rust-docs
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -240,7 +243,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal --component rust-docs
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24

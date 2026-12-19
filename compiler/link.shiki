@@ -63,7 +63,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     (await Fs.write_text(dir + "/listing", text))?
     return await Fs.rename(dir + "/listing", out)
   }
-  let mut flags = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
+  let mut flags = ["-std=c99", "-O2", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
   if args.get(5) == Some("bench") {
     flags = flags.push("-DSHIKI_BENCH").push("-D_POSIX_C_SOURCE=200809L")
   }
@@ -74,7 +74,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     let target = await Fs.read_text(dir + "/target")?
     flags = ["program.o", "runtime.o", "-o", "program.exe"].concat(determinism.flags(target)?)
     vars = vars.push(("ZERO_AR_DATE", "1")).push(("SOURCE_DATE_EPOCH", "0"))
-    let mut compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
+    let mut compile = ["-std=c99", "-O2", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
     if args.len() == 10 {
       compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-O2", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
       if target == "linux" { flags = flags.push("-Wl,-rpath,$ORIGIN") }
@@ -90,8 +90,9 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     flags = flags.push("-Wl,/STACK:16777216")
   }
   let platform = await Fs.read_text(dir + "/target")?
-  if await Fs.exists(dir + "/providers.a")? {
-    flags = flags.push(if cwd == "" { dir + "/providers.a" } else { "providers.a" })
+  let archive = if platform == "msvc" { "providers.lib" } else { "providers.a" }
+  if await Fs.exists(dir + "/" + archive)? {
+    flags = flags.push(if cwd == "" { dir + "/" + archive } else { archive })
     if platform == "linux" { flags = flags.concat(["-Wl,--gc-sections", "-ldl", "-lpthread"]) }
     if platform == "macos" { flags = flags.push("-Wl,-dead_strip") }
     if platform == "msvc" { flags = flags.concat(["-Wl,/OPT:REF", "ws2_32.lib", "userenv.lib", "bcrypt.lib", "ntdll.lib", "advapi32.lib"]) }

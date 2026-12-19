@@ -215,9 +215,56 @@ fn emit(dir: &Path) -> Result<(), Failure> {
                 ir::core::Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _)
             )
         });
+    let mut dispatch = String::new();
     if providers {
-        let archive = provider_link::native().map_err(|e| (5, e.to_string()))?;
-        write(dir, "providers.a", &archive)?;
+        // Only provider wrappers carry wire domain literals. Ignore strings in
+        // user code, including names of providers the program never calls.
+        let mut domains = std::collections::BTreeSet::new();
+        for f in &input.core.functions {
+            for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+                if let ir::core::Op::Text(domain) = &i.op
+                    && matches!(
+                        domain.as_str(),
+                        "crypto"
+                            | "calendar"
+                            | "pattern"
+                            | "formats"
+                            | "compress"
+                            | "binary"
+                            | "raster"
+                            | "exact"
+                    )
+                    && input.core.modules[f.signature.module.0]
+                        .name
+                        .starts_with("std.")
+                {
+                    domains.insert(domain);
+                }
+            }
+        }
+        dispatch.push_str("\nstatic U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuffer *out) {\n");
+        for domain in &domains {
+            let len = domain.len();
+            dispatch.push_str(&format!(r#"    extern U shiki_provider_v1_packet_{domain}(const unsigned char *, size_t, ProviderBuffer *);
+    if (n >= 4 + {len} && p[0] == {len} && !p[1] && !p[2] && !p[3] && !memcmp(p + 4, "{domain}", {len}))
+        return shiki_provider_v1_packet_{domain}(p,n,out);
+"#));
+        }
+        dispatch.push_str("    return 1;\n}\n");
+        if !domains.is_empty() {
+            let archive = provider_link::native().map_err(|e| (5, e.to_string()))?;
+            write(
+                dir,
+                if target == "msvc" {
+                    "providers.lib"
+                } else {
+                    "providers.a"
+                },
+                &archive,
+            )?;
+        } else {
+            dispatch.push_str("void shiki_provider_v1_free(ProviderBuffer *out) { (void)out; }\n");
+        }
     }
     let main_result = input.core.functions.iter().find_map(|f| {
         let sig = &f.signature;
@@ -251,7 +298,11 @@ fn emit(dir: &Path) -> Result<(), Failure> {
     if let Some(kind) = main_result {
         prefix.push_str(&format!("#define SHIKI_MAIN_{kind} 1\n"));
     }
-    write(dir, "runtime.c", format!("{prefix}{source}").as_bytes())
+    write(
+        dir,
+        "runtime.c",
+        format!("{prefix}{source}{dispatch}").as_bytes(),
+    )
 }
 
 unsafe fn decode(ptr: *const i64, n: usize) -> Option<String> {

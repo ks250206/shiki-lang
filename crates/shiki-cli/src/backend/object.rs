@@ -69,6 +69,7 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str) -> Fallible<PathBuf> 
     let source = format!("{prefix}{}", shiki_rt::c_runtime_source());
     let mut hash = Sha256::new();
     hash.update(shiki_rt::SHIKI_RT_ABI_VERSION.to_le_bytes());
+    hash.update(b"-O2 -DNDEBUG");
     hash.update(source.as_bytes());
     hash.update(HOST);
     hash.update(cc.as_encoded_bytes());
@@ -95,7 +96,7 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str) -> Fallible<PathBuf> 
     fs::write(&src, source).map_err(io)?;
     driver(
         Command::new(cc)
-            .args(["-std=c99", "-c"])
+            .args(["-std=c99", "-O2", "-DNDEBUG", "-c"])
             .arg(format!("-DSHIKI_EXPECTED_ABI={ABI_VERSION}"))
             .arg(src)
             .arg("-o")
@@ -180,7 +181,13 @@ pub(super) fn emit(
             cmd.arg("-Wl,/STACK:16777216");
         }
         if bench {
-            cmd.args(["-std=c99", "-DSHIKI_BENCH", "-D_POSIX_C_SOURCE=200809L"]);
+            cmd.args([
+                "-std=c99",
+                "-O2",
+                "-DNDEBUG",
+                "-DSHIKI_BENCH",
+                "-D_POSIX_C_SOURCE=200809L",
+            ]);
         }
         cmd.arg(obj).arg(rt);
         if cfg!(unix) {

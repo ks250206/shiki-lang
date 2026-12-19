@@ -1,3 +1,8 @@
+#ifdef SHIKI_PROVIDERS
+typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
+static U shiki_provider_v1_packet(const unsigned char *, size_t, ProviderBuffer *);
+#endif
+
 Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
                       Counts *counts, const Site *params) {
   size_t n = (size_t)params->imm;
@@ -164,8 +169,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 108: exit(x >= 0 && x <= 255 ? (int)x : 1);
 #ifdef SHIKI_PROVIDERS
   case 107: {
-    typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
-    extern U shiki_provider_v1_packet(const unsigned char *, size_t, ProviderBuffer *);
     extern void shiki_provider_v1_free(ProviderBuffer *);
     unsigned char *input = malloc(a.u.len ? a.u.len : 1);
     if (!input) goto oom;

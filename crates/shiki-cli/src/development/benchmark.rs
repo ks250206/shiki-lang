@@ -141,6 +141,17 @@ fn compiled(
 ) -> Fallible<(usize, Vec<u64>)> {
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
     let mut program = load(project, &mut sources, target == "wasm-gc")?;
+    if target == "wasm" {
+        if case.is_some_and(TestCase::has_hooks) {
+            return Err(error("compiled benchmarks do not support hooks"));
+        }
+        return backend::wasi_benchmark(
+            &sources,
+            case.map_or("", |c| c.name.as_str()),
+            warmup,
+            fixed,
+        );
+    }
     if let Some(case) = case {
         if case.has_hooks() {
             return Err(error("compiled benchmarks do not support hooks"));

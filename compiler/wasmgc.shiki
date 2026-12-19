@@ -2181,6 +2181,8 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra) -> Result[(Extra, 
   }
   b = lget(b, pc)
   b = put(b, [[0x0e], vector(n, labels), uleb(n - 1)])
+  // Bound the amount copied by each immutable Body update.
+  let mut chunks: Array[Array[Int]] = []
   for (k, block) in f.blocks.iter().enumerate() {
     let depth = n - 1 - k
     b = put(b, [END])
@@ -2189,6 +2191,10 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra) -> Result[(Extra, 
       b = put(b, [BLOCK, [0x1f, 0x40, 1, 0, 0, 0]])
     }
     for i in block.instructions {
+      if b.out.len() >= 512 {
+        chunks = chunks.push(b.out)
+        b = Body { out: [], ..b }
+      }
       b = op(b, i.op, i.result)?
       b = put(b, [lset(slot(b, i.result.id))])
     }
@@ -2252,7 +2258,11 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra) -> Result[(Extra, 
     b = put(b, [UNREACHABLE])
   }
   b = put(b, [END, UNREACHABLE, END])
-  Ok((b.x, body_bytes(locals, b.out)))
+  let mut code: Array[Int] = []
+  for chunk in chunks.push(b.out) {
+    for byte in chunk { code = code.push(byte) }
+  }
+  Ok((b.x, body_bytes(locals, code)))
 }
 
 // ---- the module (`emit_with_options`) ----------------------------------------
@@ -2682,7 +2692,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
     }
     flags = flags.concat(flat([compare, IF, assign_word(address, value), END]))
   }
-  let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), i32c(128), a0, call(3), fail, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
+  let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(2, i)], env))
   code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (1, i)], wasi_float(offset)))
   let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
@@ -3135,7 +3145,7 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
     let ptr = raw_get(2)
     let j = raw_get(3)
     let invalid = flat([BLOCK, LOOP, j, key, ARRAY_LEN, I32_GE_U, br_if(1), key, j, array_get_u(index_of(b.t, ir.Ty.String)), ltee(2), I32_EQZ, ptr, i32c(61), I32_EQ, I32_OR, IF, i32c(0), i32c(2), i32c(0), i32c(1), struct_new(variant_index(b.t, payload, 0)), struct_new(variant_index(b.t, ty, 0)), RETURN, END, j, i32c(1), I32_ADD, lset(3), br(0), END, END])
-    let setup = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(1), word(4), I32_ADD, i32c(16), I32_ADD, grow, i32c(128), cursor, call(3), fail])
+    let setup = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(1), word(4), I32_ADD, i32c(16), I32_ADD, grow, word(0), IF, i32c(128), cursor, call(3), fail, END])
     let mut prefix = i32c(1)
     for (k, byte) in bytes("SHIKI_VALUE_").iter().enumerate() {
       prefix = prefix.concat(flat([ptr, i32c(k), I32_ADD, LOAD8, i32c(byte), I32_EQ, I32_AND]))

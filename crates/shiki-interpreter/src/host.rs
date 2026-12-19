@@ -488,6 +488,12 @@ fn with_closest(message: String) -> String {
 }
 
 impl Policy {
+    /// The host interpreter may run a WASI fallback without starting Wasmtime.
+    pub fn wasi_defaults(mut self) -> Self {
+        self.clock.get_or_insert(false);
+        self
+    }
+
     pub fn load(path: &str) -> std::result::Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let mut policy: Self =

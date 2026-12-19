@@ -1,6 +1,24 @@
 //! ADR 0310. Select the compiler once, before any host command consumes argv.
 use std::{env, path::Path, process::ExitCode};
 
+// Bound direct WASI compilation by the size of a single function. Expanded
+// literals can create tens of thousands of live IR definitions before the
+// emitter has a chance to color locals. Count expressions, not file bytes,
+// so comments and packages with many small functions stay on the direct path.
+pub fn large_wasi_body(program: &shiki_syntax::Program) -> bool {
+    const LIMIT: usize = 50_000;
+    program.functions.iter().any(|f| {
+        if f.body.span.end.saturating_sub(f.body.span.start) < LIMIT {
+            return false;
+        }
+        let mut count = 0;
+        f.body.any(&mut |_| {
+            count += 1;
+            count > LIMIT
+        })
+    })
+}
+
 fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
     let mut args = args.take_while(|s| s != "--");
     args.any(|arg| arg == "--frontend") && args.next().as_deref() == Some("stage0")
@@ -214,7 +232,18 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         if host {
             return None;
         }
-        if matches!(target, Some("native" | "wasm" | "js") | None)
+        if target == Some("wasm")
+            && !policy
+            && flags.len() == args.len() - 1
+            && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
+            && std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| shiki_syntax::parse_syntax(&s).ok())
+                .is_some_and(|p| large_wasi_body(&p))
+        {
+            return None;
+        }
+        if matches!(target, Some("native" | "js") | None)
             && !flags.iter().any(|f| {
                 matches!(
                     f.as_str(),

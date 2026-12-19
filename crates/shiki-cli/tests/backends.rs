@@ -87,6 +87,8 @@ fn differential_execution_3() {
 fn differential_execution_shard(shard: usize, shards: usize) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempdir().unwrap();
+    let clock = dir.path().join("clock.json");
+    fs::write(&clock, r#"{"clock":true}"#).unwrap();
     let fixture = dir.path().join("trap.shiki");
     fs::write(
         &fixture,
@@ -148,7 +150,14 @@ fn differential_execution_shard(shard: usize, shards: usize) {
     cases.push(fixture.clone());
     let check_case = |path: &Path| {
         let file = path.to_str().unwrap();
-        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let run = |target| {
+            let mut args = vec!["run", file, "--target", target, "--format", "json"];
+            // This fixture deliberately mixes a handled and a real clock.
+            if target == "wasm" && path.ends_with("task-handlers.shiki") {
+                args.extend(["--policy", clock.to_str().unwrap()]);
+            }
+            cli(&args)
+        };
         let reference = run("interpreter");
         assert_eq!(reference.status.success(), *path != fixture);
         for target in ["native", "wasm"] {
@@ -2188,14 +2197,11 @@ fn native_and_wasm_random_grants_match_the_interpreter() {
         String::from_utf8_lossy(&granted.stdout)
             .ends_with("36\nSome('4')\nSome(true)\n4\ntrue\ntrue\n")
     );
-    // A WASI program takes no file grants, and a grant must be a boolean.
-    let wasm = run("wasm", Some(r#"{"random": true, "read_root": "."}"#));
+    // A malformed file grant must be refused before execution.
+    let wasm = run("wasm", Some(r#"{"random": true, "read_root": false}"#));
     let stderr = String::from_utf8_lossy(&wasm.stderr);
     assert!(stderr.contains("SHK-I005"), "{stderr}");
-    assert!(
-        stderr.contains("WASM programs take only random, not read_root"),
-        "{stderr}"
-    );
+    assert!(!wasm.status.success() && wasm.stdout.is_empty(), "{wasm:?}");
     let native = run("native", Some(r#"{"random": 1}"#));
     let stderr = String::from_utf8_lossy(&native.stderr);
     assert!(
@@ -2983,5 +2989,40 @@ fn decimal_core_parity_without_a_rust_toolchain() {
         assert!(out.status.success(), "{target}: {out:?}");
         assert_eq!(out.stdout, b"-0\n3.5\n3\nNaN\ninf\n", "{target}");
         assert!(out.stderr.is_empty(), "{target}: {out:?}");
+    }
+}
+
+#[test]
+fn wasi_runner_clock_is_opt_in() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("clock.shiki");
+    fs::write(
+        &src,
+        r#"async fn main() effects { Async, Console, Clock } {
+  println((await Clock.now_millis()).is_ok())
+  println((await Clock.monotonic_nanos()).is_ok())
+}"#,
+    )
+    .unwrap();
+    let policy = dir.path().join("clock.json");
+    fs::write(&policy, r#"{"clock":true}"#).unwrap();
+    for grant in [false, true] {
+        let mut cmd = shiki_command();
+        cmd.arg("run")
+            .arg(&src)
+            .args(["--target", "wasm", "--pipeline", "legacy"]);
+        if grant {
+            cmd.arg("--policy").arg(&policy);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            if grant {
+                "true\ntrue\n"
+            } else {
+                "false\nfalse\n"
+            }
+        );
     }
 }

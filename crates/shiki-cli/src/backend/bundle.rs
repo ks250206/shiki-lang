@@ -86,8 +86,33 @@ fn wasi(data: &[u8]) -> Fallible<Vec<u8>> {
     Ok(module.finish())
 }
 
+pub(crate) fn run_wasi(data: &[u8], json: bool) -> Fallible<u8> {
+    let dir = tempfile::tempdir().map_err(io)?;
+    let guest = dir.path().join("program.wasm");
+    fs::write(&guest, wasi(data)?).map_err(io)?;
+    let mut command = Command::new("wasmtime");
+    command.arg("run");
+    if json {
+        command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
+    }
+    let status = command.arg(guest).status().map_err(io)?;
+    Ok(status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1))
+}
+
 fn native(path: &Path, data: &[u8]) -> Fallible<()> {
     fs::copy(std::env::current_exe().map_err(io)?, path).map_err(io)?;
+    let mut permissions = fs::metadata(path).map_err(io)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(windows)]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions).map_err(io)?;
     #[cfg(target_os = "macos")]
     let sign = |args: &[&str]| -> Fallible<()> {
         let result = Command::new("codesign")

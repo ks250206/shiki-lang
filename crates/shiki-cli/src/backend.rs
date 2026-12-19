@@ -458,6 +458,94 @@ fn runtime_error_decodes_effect_and_cancellation_codes_278() {
     );
 }
 
+// The source-tree CLI can interpret the same WASI emitter as Stage 2.
+// Pass resolved source snapshots on stdin, without granting filesystem access.
+pub fn wasi_benchmark(
+    sources: &[(String, String)],
+    name: &str,
+    warmup: usize,
+    fixed: usize,
+) -> Fallible<(usize, Vec<u64>)> {
+    use std::{io::Write, process::Stdio};
+    let mut fields = Vec::new();
+    for (i, (path, text)) in sources.iter().enumerate() {
+        let module = if i == 0 {
+            "@".to_owned()
+        } else {
+            shiki_syntax::parse_syntax(text)?
+                .module
+                .ok_or_else(|| err("missing module name"))?
+        };
+        if text.contains('\0') {
+            return Err(err("invalid benchmark source"));
+        }
+        fields.extend([module, path.clone(), text.clone()]);
+    }
+    let mut child = Command::new(std::env::current_exe().map_err(io)?)
+        .arg("run")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../compiler/main.shiki"
+        ))
+        .args([
+            "--target",
+            "interpreter",
+            "--stdin",
+            "--",
+            "emit-wasi",
+            "--bench",
+            name,
+        ])
+        .arg(warmup.to_string())
+        .arg(fixed.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(io)?;
+    let sent = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(fields.join("\0").as_bytes());
+    let result = child.wait_with_output().map_err(io)?;
+    if !result.status.success() {
+        return Err(err(String::from_utf8_lossy(&result.stderr)));
+    }
+    sent.map_err(io)?;
+    let hex = std::str::from_utf8(&result.stdout).map_err(|_| err("invalid WASI output"))?;
+    let dir = tempfile::tempdir().map_err(io)?;
+    let guest = dir.path().join("bench.wasm");
+    shiki_compiler::compiler_host::artifact(&[
+        "wasm",
+        guest.to_str().ok_or_else(|| err("invalid WASI path"))?,
+        hex,
+        "",
+        "",
+        "false",
+        "",
+    ])
+    .map_err(io)?;
+    let output = Command::new("wasmtime")
+        .args([
+            "run",
+            "-W",
+            "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+        ])
+        .arg(guest)
+        .output()
+        .map_err(io)?;
+    if !output.status.success() {
+        return Err(err(String::from_utf8_lossy(&output.stderr)));
+    }
+    let (n, samples): (usize, Vec<u64>) =
+        serde_json::from_slice(&output.stdout).map_err(|e| err(e.to_string()))?;
+    if n == 0 || samples.len() != 10 {
+        return Err(err("invalid WASI benchmark samples"));
+    }
+    Ok((n, samples))
+}
+
 pub fn benchmark(
     program: &shiki_syntax::Program,
     checked: &Checked,
@@ -498,7 +586,7 @@ const benchCall = loaded.instance.exports.main;"#.into()
         node
     } else {
         if target != "native" {
-            return Err(err("WASI benchmarks require Stage 2"));
+            return Err(err("unknown benchmark target"));
         }
         let exe = root.join("bench.exe");
         object::emit(
@@ -543,4 +631,4 @@ const benchCall = loaded.instance.exports.main;"#.into()
     serde_json::from_str(stdout.lines().last().unwrap_or(""))
         .map_err(|e| err(format!("invalid {target} sample: {e}")))
 }
-pub(crate) use bundle::publish as publish_bundle;
+pub(crate) use bundle::{publish as publish_bundle, run_wasi};

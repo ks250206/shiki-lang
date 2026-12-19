@@ -11,7 +11,7 @@ pub fn format_with(t: Timestamp, pattern: String, zone: String) -> Result[String
 }
 
 pub fn format(t: Timestamp, zone: String) -> Result[String, String] {
-  format_with(t, "%Y-%m-%dT%H:%M:%S%:z", zone)
+  format_with(t, if zone == "UTC" { "%Y-%m-%dT%H:%M:%SZ" } else { "%Y-%m-%dT%H:%M:%S%:z" }, zone)
 }
 
 impl Timestamp {

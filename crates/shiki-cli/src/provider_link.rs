@@ -21,6 +21,23 @@ struct Layout {
     imports: Vec<Option<String>>,
     exports: BTreeMap<String, u32>,
 }
+pub fn imports_providers(bytes: &[u8]) -> io::Result<bool> {
+    for part in Parser::new(0).parse_all(bytes) {
+        match part.map_err(io::Error::other)? {
+            Payload::ImportSection(section) => {
+                for i in section.into_imports() {
+                    if i.map_err(io::Error::other)?.module == "shiki:providers" {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            Payload::CodeSectionStart { .. } => break,
+            _ => (),
+        }
+    }
+    Ok(false)
+}
 fn layout(bytes: &[u8]) -> io::Result<Layout> {
     let mut l = Layout::default();
     for part in Parser::new(0).parse_all(bytes) {
@@ -104,7 +121,7 @@ impl Reencode for Map<'_> {
 }
 
 pub fn link(guest: Vec<u8>, reactor: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
-    if !guest.windows(15).any(|s| s == b"shiki:providers") {
+    if !imports_providers(&guest)? {
         return Ok(guest);
     }
     let g = layout(&guest)?;
@@ -329,4 +346,18 @@ fn random_bridge(index: u32) -> enc::Function {
         f.instruction(&op);
     }
     f
+}
+
+#[test]
+fn provider_name_in_custom_section_is_not_an_import() {
+    let mut module = enc::Module::new();
+    module.section(&enc::CustomSection {
+        name: "shiki:providers".into(),
+        data: (&[][..]).into(),
+    });
+    assert!(!imports_providers(module.as_slice()).unwrap());
+    let mut imports = enc::ImportSection::new();
+    imports.import("shiki:providers", "exchange", enc::EntityType::Function(0));
+    module.section(&imports);
+    assert!(imports_providers(module.as_slice()).unwrap());
 }

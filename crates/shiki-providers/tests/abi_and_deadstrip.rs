@@ -107,6 +107,32 @@ int main(void) {
             "retained {domain}"
         );
     }
+    fs::write(dir.join("packet.c"),r#"
+#include "shiki_providers.h"
+extern uint32_t shiki_provider_v1_packet_pattern(const unsigned char *, size_t, ShikiProviderBuffer *);
+static uint32_t shiki_provider_v1_packet(const unsigned char *p, size_t n, ShikiProviderBuffer *out) {
+    return shiki_provider_v1_packet_pattern(p,n,out);
+}
+int main(void) {
+    ShikiProviderBuffer out;
+    const unsigned char invalid[] = {7,0,0,0,'p','a','t','t','e','r','n'};
+    return !shiki_provider_v1_packet(invalid,sizeof invalid,&out);
+}
+"#).unwrap();
+    let symbols = checked(Command::new("nm").arg(link(&dir.join("packet.c"), "packet", true)));
+    assert!(symbols.contains("shiki_provider_v1_packet_pattern"));
+    for domain in [
+        "crypto", "calendar", "formats", "compress", "binary", "raster", "exact",
+    ] {
+        assert!(
+            !symbols.contains(&format!("shiki_provider_v1_packet_{domain}")),
+            "retained {domain}"
+        );
+        assert!(
+            !symbols.contains(&format!("shiki_provider_v1_{domain}")),
+            "retained {domain}"
+        );
+    }
     let baseline = link(&dir.join("pure.c"), "baseline", false);
     let pure = link(&dir.join("pure.c"), "pure", true);
     let symbols = checked(Command::new("nm").arg(&pure));
