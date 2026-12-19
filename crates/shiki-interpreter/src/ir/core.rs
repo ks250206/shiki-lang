@@ -12,6 +12,7 @@ pub enum LiftedKind {
 pub struct Function {
     pub signature: Signature,
     /// Direct call retaining lambda depth diagnostics (ADR 0284).
+    #[serde(default)] // Core emitted before ADR 0284 has no direct lambdas.
     pub(crate) direct_lambda: bool,
     pub lifted: Option<core::LiftedKind>,
     /// `Some((trait, slot))` marks the bodiless declaration of that trait's
