@@ -89,3 +89,29 @@ fn main() effects { Console } {
 (42, "trace:a\ntrace:b\n")
 ```
 
+
+## Where execution resumes
+
+When the body of `Ask.handle(body, handler)` calls `Ask(10)`, it pauses at that call. If the handler returns 12, the call evaluates to 12 and the body continues exactly once.
+
+```shiki
+effect Ask(x: Int) -> Int
+
+fn body() -> Int effects { Ask, Console } {
+  defer { println("body done") }
+  Ask(10) + 1
+}
+
+fn main() effects { Console } {
+  println(Ask.handle(body, fn(x: Int) effects { Console } {
+    defer { println("handler done") }
+    x + 2
+  }))
+}
+```
+
+This prints `handler done`, `body done`, then `13`. Only the selected binding is hidden while the handler runs, so another call to the same operation forwards to the outer handler. The body's `defer` can still call the operation. You cannot save or explicitly resume the continuation.
+
+Returning a fallback with `return` still resumes the body. If the handler returns `Err`, the body can propagate it with `?`. A trap in the handler skips the rest of the body and runs cleanups in reverse registration order, from the handler through the body to its caller. An `errdefer` runs only when its scope exits with `Err` or a trap.
+
+See [ADR 0280](https://github.com/ks250206/shiki-lang/blob/main/specification/0280-effect-handler-suspension-cleanup-and-stack-switching.md) for the suspension and resumption rules.

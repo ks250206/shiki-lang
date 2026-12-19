@@ -10,6 +10,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki check file.shiki --policy policy.json` | `Db.*` の呼び出しを実行ポリシーのデータベースと文に照合（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)） |
 | `shiki check file.shiki --all` | [独立した複数のエラーをまとめて報告](../../guide/tools/#複数の誤りをまとめて調べる) |
+| `shiki build file.shiki --target wasm-gc -o app.wasm` | ADT、配列、文字列、ビュー、クロージャ、`dyn` 呼び出しを含む Core から WebAssembly を直接生成・検証 |
+| `shiki run file.shiki --target wasm-gc` | Node.js 24+ で実行。`auto` と `core` に対応し、未対応のプログラムと `legacy` は `SHK-B001` |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki run file.shiki --stdin -- ARG...` | [標準入力とプログラム用の引数を渡す](../../guide/files/) |
 | `shiki run app.shiki --policy host.json` | [外部操作に必要な権限を指定](../../guide/async/) |

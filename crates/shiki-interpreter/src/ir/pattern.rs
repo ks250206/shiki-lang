@@ -190,7 +190,13 @@ impl<'a> Builder<'a> {
     fn check_pattern(&self, p: &hir::Pattern) -> Result<()> {
         match &p.kind {
             K::Prefix(..) => Err(unsupported(p.span, "string prefix pattern")),
-            K::Literal(Literal::Int(_) | Literal::Bool(_) | Literal::Unit)
+            K::Literal(
+                Literal::Int(_)
+                | Literal::Bool(_)
+                | Literal::Unit
+                | Literal::Char(_)
+                | Literal::F64(_),
+            )
             | K::Wildcard
             | K::Bind(_) => Ok(()),
             K::Variant(_, subs) => subs.iter().try_for_each(|s| self.check_pattern(s)),

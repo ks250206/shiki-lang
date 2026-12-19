@@ -81,19 +81,24 @@ fn assigned(e: &Expr, out: &mut BTreeSet<LocalId>) {
         es.into_iter().for_each(|x| assigned(x, out));
     }
     match &e.kind {
-        H::Literal(_)
+        H::StaticTrap { .. }
+        | H::Literal(_)
         | H::Read(_)
         | H::ResultValue
         | H::Continue(_)
         | H::Closure(..)
         | H::Text(_) => {}
         H::Coerce(x) => assigned(x, out),
-        H::Array(xs) | H::Seq(_, xs) => each(xs, out),
+        H::Array(xs) | H::Seq(_, xs) | H::Intrinsic(_, xs) => each(xs, out),
         H::CheckedAdd(a, b) | H::Binary(_, a, b) => each([&**a, &**b], out),
-        H::Unary(_, x) | H::Field(x, _) | H::Return(x) | H::Break(_, x) | H::Try(x) => {
-            assigned(x, out)
-        }
+        H::Unary(_, x)
+        | H::Field(x, _)
+        | H::Return(x)
+        | H::Break(_, x)
+        | H::Try(x)
+        | H::Trap(x) => assigned(x, out),
         H::Record(fs) => each(fs.iter().map(|(_, x)| x), out),
+        H::Handle(_, body, handler) => each([&**body, &**handler], out),
         H::Variant(_, xs) | H::Perform(_, xs) => each(xs, out),
         H::Call { target, args, .. } => {
             if let hir::Dispatch::Closure(c) = target {

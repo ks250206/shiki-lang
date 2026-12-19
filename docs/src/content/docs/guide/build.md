@@ -178,3 +178,21 @@ shiki run examples/portable.shiki --target wasm
 Cranelift JIT とオブジェクト出力では、検証済み Core IR から Native 専用の段階で値の配置と解放手順を決めます。貸し出した引数は呼び出し元が保持し、所有権を移した引数は呼び出された側が失敗時にも処理します。現行のビルド方法や実行経路は変わりません。[ADR 0272](https://github.com/ks250206/shiki-lang/blob/main/specification/0272-native-abi-and-ownership-conventions.md) の共有と早期失敗の例は、リポジトリのルートで `cargo test -p shiki-interpreter --test native_abi` を実行して確認できます。
 
 [ADR 0273](https://github.com/ks250206/shiki-lang/blob/main/specification/0273-shared-cranelift-clif-generator.md) の共通生成器は、当初の Int・Bool・Unit に加えて複合値を扱う関数も Cranelift の中間表現（CLIF）に変換します。ホスト上で `cargo test -p shiki-interpreter --test native_clif` を実行すると、同じプログラムで JIT の実行結果とエラー位置、オブジェクトのシンボルと再配置を検査できます。`shiki run --target jit` と `shiki test --target jit` はこの生成器でプロセス内にコンパイルして実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)、[コマンドと診断](../../reference/cli/#cranelift-jit)）。`shiki build --target native --pipeline core` は同じ生成器からホスト向けのオブジェクトを出力し、キャッシュされた C99 開発ランタイムとリンクします（[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md)、[Cranelift で開発用の実行ファイルを作る](#cranelift-で開発用の実行ファイルを作る)）。Playground の wasm ビルドには Cranelift を含めません。
+
+## WasmGC （実験的機能）
+
+```sh
+echo 'fn main() effects { Console } { println(6 * 7) }' > scalar.shiki
+shiki build scalar.shiki --target wasm-gc -o scalar.wasm
+shiki run scalar.shiki --target wasm-gc --pipeline core
+```
+
+この例は `42` を出力します。ビルド時に検証済み Core から直接バイナリを生成し、検証します。実行には Node.js 24+ やブラウザ・エッジ環境（Cloudflare Workers・Deno・Bun）向けのポータブルな ES モジュールホスト（`shiki:host` と機能別 `shiki:json`・`shiki:regex`・`shiki:crypto`、Node 固有 API なし）を使います。どちらのコマンドにも rustc と WASI は不要です。生成物は `main` を公開し、`main() -> Result[T, E]` や `Option[T]` が `Err` / `None` を返した場合はインタプリタと同じ `SHK-R011`（終了コード `1`）を報告します。
+
+検証済み Core の検査付き整数演算（ビット演算を含む）、`F64`、`Char`、Bool、Unit、ループ、再帰、契約、構造体、タプル、列挙型（Option・Result を含む）、ガード付き match、配列、UTF-8 文字列、ビュー、クロージャ、`dyn` 呼び出し、後始末ハンドラ、Console に対応します。配列を更新しても、既存の別名やビューからは元の値を読めます。文字列の範囲は Unicode スカラー値単位です。`--target wasm-gc` の `run` と `build` に限り、`Map`・`Set`・`Deque`・`BinaryHeap`・イテレータ・範囲・単位付き数量と、文字列・数値・コレクション・`Bytes.utf8`/`from_utf8`・ホスト境界メソッドを実装した組み込みプレリュードをリンクします。このため `std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、`std.schema`・`std.serde`（動的 `Value`）・`std.regex`・`std.crypto` を使うプログラムも書き換えなしでインタプリタと同じ出力・診断で動きます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。
+
+```sh
+shiki run examples/units.shiki --target wasm-gc
+```
+
+対応が必要なのは `main` から到達するコードだけです。文字列がホスト境界を越える場合は既定で `wasm:js-string` 組み込み（非対応環境では自動 JS ポリフィル）を使い、`SHIKI_WASMGC_JS_STRING=off` で `wasm:js-string` なしの純粋 UTF-8 バイト橋渡しにも切り替えられます。`shiki:host.math`・`shiki:json`・`shiki:regex`・`shiki:crypto` は実際に到達した機能だけをインポートし、ホスト側で機能単位の権限を拒否した場合は実行前に `SHK-B002` で停止します。なお `wasm-gc` の `Regex` は高速経路でホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。型付き `@serde` コーデックや OS I/O などの未対応機能は `auto`・`core` とも実行前に `SHK-B001` で拒否します。`legacy` 経路はありません。WASI 版と WasmGC 版はともに既定の拡張子が `.wasm` なので、両方を保存するときは出力名を分けてください。

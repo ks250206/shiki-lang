@@ -99,6 +99,7 @@ pub enum ViolationKind {
     UnknownAdt(AdtId),
     UnknownTrait(TraitId),
     UnknownEffect(EffectOpId),
+    HostOperationHandled(EffectOpId),
     UnknownVariant(VariantId),
     UnknownField(FieldId),
     /// Span.file is not below Program.source_file_count.
@@ -192,7 +193,18 @@ fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation
         named(Declaration::Trait(TraitId(i)), t);
     }
     for (i, e) in program.operations.iter().enumerate() {
-        named(Declaration::Operation(EffectOpId(i)), e);
+        named(Declaration::Operation(EffectOpId(i)), &e.item);
+    }
+    for (i, e) in program.operations.iter().enumerate() {
+        if let Some((params, ret)) = &e.signature {
+            let mut errors = vec![];
+            for t in params.iter().chain([ret]) {
+                ty_violations(program, t, None, &mut errors);
+            }
+            for kind in errors {
+                report(Declaration::Operation(EffectOpId(i)), e.item.span, kind);
+            }
+        }
     }
     for (i, adt) in program.adts.iter().enumerate() {
         check_adt(program, Declaration::Adt(AdtId(i)), adt, &mut report);
@@ -255,7 +267,14 @@ fn ty_violations(
     out: &mut Vec<ViolationKind>,
 ) {
     match ty {
-        IrTy::Unit | IrTy::Never | IrTy::Int | IrTy::Bool | IrTy::String | IrTy::StrView => {}
+        IrTy::Unit
+        | IrTy::Never
+        | IrTy::Int
+        | IrTy::Bool
+        | IrTy::F64
+        | IrTy::Char
+        | IrTy::String
+        | IrTy::StrView => {}
         IrTy::Param(p) => match scope {
             None => out.push(ViolationKind::OpenType),
             Some(n) if p.0 >= n => out.push(ViolationKind::UnknownTypeParam(*p)),
@@ -596,6 +615,35 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         }
     }
 
+    /// The type of a definition, without using it.
+    fn peek(&self, v: ValueId) -> Option<&'p IrTy> {
+        self.defs.get(&v).map(|&(_, t)| t)
+    }
+
+    /// Fixed operand types, or one shared type `T` without functions for
+    /// the structural intrinsics (ADR 0288).
+    fn check_intrinsic(
+        &mut self,
+        b: usize,
+        position: usize,
+        i: super::intrinsic::Intrinsic,
+        args: &[ValueId],
+        ty: &IrTy,
+        result: ValueId,
+    ) {
+        let r = Some(result);
+        let any = match args.first().and_then(|v| self.peek(*v)) {
+            Some(t) if i.generic() => t.clone(),
+            _ => IrTy::Unit,
+        };
+        if i.structural() && super::intrinsic::opaque(&self.program.adts, &any) {
+            self.shape(args.first().copied(), "value without functions", &any);
+        }
+        let (params, out) = i.signature(&any);
+        self.args_against(b, position, args, &params, r);
+        self.same(r, &out, ty);
+    }
+
     /// Use and require an exact type.
     fn expect(&mut self, b: usize, position: usize, v: ValueId, expected: &IrTy) {
         if let Some(found) = self.use_value(b, position, v) {
@@ -664,6 +712,8 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     Literal::Unit => IrTy::Unit,
                     Literal::Int(_) => IrTy::Int,
                     Literal::Bool(_) => IrTy::Bool,
+                    Literal::F64(_) => IrTy::F64,
+                    Literal::Char(_) => IrTy::Char,
                 };
                 self.same(r, &expected, ty);
             }
@@ -686,11 +736,16 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             }
             Op::Compare(c, x, y) => {
                 // Orderings take Ints; equality takes two scalars of one type.
-                if c.ordering() {
+                // `F64` and `Char` order too (ADR 0288).
+                let ordered = |t: &IrTy| matches!(t, IrTy::F64 | IrTy::Char);
+                if c.ordering() && !self.peek(*x).is_some_and(ordered) {
                     self.expect(b, position, *x, &IrTy::Int);
                     self.expect(b, position, *y, &IrTy::Int);
                 } else if let Some(left) = self.use_value(b, position, *x) {
-                    if !matches!(left, IrTy::Unit | IrTy::Int | IrTy::Bool) {
+                    if !matches!(
+                        left,
+                        IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::Char
+                    ) {
                         self.shape(Some(*x), "scalar", left);
                     }
                     let left = left.clone();
@@ -705,9 +760,54 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                 args,
                 effects,
             } => self.check_call(b, position, target, args, effects, ty, result),
+            Op::Intrinsic(i, args) => self.check_intrinsic(b, position, *i, args, ty, result),
+            Op::Handle(op, body, handler) => {
+                if self.effect_known(*op) && self.program.operations[op.0].signature.is_none() {
+                    self.report(None, ViolationKind::HostOperationHandled(*op));
+                }
+                for (v, is_body) in [(*body, true), (*handler, false)] {
+                    match self.use_value(b, position, v) {
+                        Some(IrTy::Function(params, res, row)) => {
+                            if is_body {
+                                self.arity(r, 0, params.len());
+                                self.same(r, res, ty);
+                            } else if let Some((expected, ret)) = self
+                                .program
+                                .operations
+                                .get(op.0)
+                                .and_then(|o| o.signature.as_ref())
+                            {
+                                if self.arity(Some(v), expected.len(), params.len()) {
+                                    for (a, b) in expected.iter().zip(params) {
+                                        self.same(Some(v), a, b);
+                                    }
+                                }
+                                self.same(Some(v), ret, res);
+                            }
+                            for &e in &row.operations {
+                                if !is_body || e != *op {
+                                    self.declared_by_caller(e);
+                                }
+                            }
+                        }
+                        Some(other) => self.shape(Some(v), "function", other),
+                        None => {}
+                    }
+                }
+            }
             Op::Perform(op, args) => {
-                for &v in args {
-                    self.use_value(b, position, v);
+                if let Some((params, ret)) = self
+                    .program
+                    .operations
+                    .get(op.0)
+                    .and_then(|o| o.signature.as_ref())
+                {
+                    self.args_against(b, position, args, params, r);
+                    self.same(r, ret, ty);
+                } else {
+                    for &v in args {
+                        self.use_value(b, position, v);
+                    }
                 }
                 if self.effect_known(*op) {
                     self.declared_by_caller(*op);
@@ -1342,7 +1442,7 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
 }
 
 /// Replace declaration parameters by the instance's arguments.
-pub(super) fn subst(ty: &IrTy, args: &[IrTy]) -> IrTy {
+pub(crate) fn subst(ty: &IrTy, args: &[IrTy]) -> IrTy {
     let all = |ts: &[IrTy]| ts.iter().map(|t| subst(t, args)).collect();
     match ty {
         IrTy::Param(p) => args.get(p.0).cloned().unwrap_or_else(|| ty.clone()),

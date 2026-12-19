@@ -111,7 +111,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for project in &projects {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
-        let result = load(project, &mut sources).and_then(|program| {
+        let result = load(project, &mut sources, false).and_then(|program| {
             let checked = shiki_interpreter::check(&program)?;
             let src = &sources[0].1;
             match cmd.as_str() {
@@ -1180,7 +1180,8 @@ fn lint(
                 break;
             };
             let mut check_files = vec![(path.display().to_string(), String::new())];
-            let Ok(fresh) = super::load_source(project, &mut check_files, formatted_step) else {
+            let Ok(fresh) = super::load_source(project, &mut check_files, formatted_step, false)
+            else {
                 break;
             };
             let Ok(rechecked) = shiki_interpreter::check(&fresh) else {
@@ -1197,7 +1198,7 @@ fn lint(
         if next != src {
             // Check the complete replacement with the same package graph before writing.
             let mut again = vec![(path.display().to_string(), String::new())];
-            let fresh = super::load_source(project, &mut again, next)?;
+            let fresh = super::load_source(project, &mut again, next, false)?;
             let rechecked = shiki_interpreter::check(&fresh)?;
             if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(src) {
                 return Err(Diagnostic::new(

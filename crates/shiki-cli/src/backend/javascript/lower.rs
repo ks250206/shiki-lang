@@ -311,7 +311,10 @@ fn generate_mode(
         ("\"Yaml.", include_str!("formats.mjs")),
         ("\"Yaml.", include_str!("yamlread.mjs")),
         ("calendarOp(", include_str!("calendar.mjs")),
-        ("regexOp(", include_str!("regex.mjs")),
+        (
+            "regexOp(",
+            super::strip_esm_export(include_str!("regex.mjs")),
+        ),
         ("serdeParseJson(", include_str!("serde.mjs")),
         ("digestOp(", include_str!("digest.mjs")),
         ("tensorFactor(", include_str!("linalg.mjs")),

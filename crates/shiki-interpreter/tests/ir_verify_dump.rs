@@ -79,7 +79,10 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
         source_file_count: 3,
         modules: vec![named("main", at(0, 0))],
         traits: vec![],
-        operations: vec![named("Console.print", at(0, 0))],
+        operations: vec![Operation {
+            item: named("Console.print", at(0, 0)),
+            signature: None,
+        }],
         adts: vec![
             enum_(
                 "E",
@@ -1009,7 +1012,7 @@ fn declaration_spans_are_in_range() {
     p.modules[0].span.file = 3;
     p.traits.push(named("Show", at(0, 1)));
     p.traits[0].span.file = 4;
-    p.operations[0].span.file = 5;
+    p.operations[0].item.span.file = 5;
     let opt = &mut p.adts[OPT.0];
     opt.item.span.file = 6;
     opt.params[0].span.file = 7;

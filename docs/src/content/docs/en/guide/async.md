@@ -58,3 +58,23 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 ```
 
 See [HTTP & Networking Reference](../../reference/http/) and [`std.http` API Reference](../../reference/std/http/).
+
+## Waiting and cancellation on Core VM and WasmGC
+
+Run either command from the repository root. Both print `Some("A")`, `Some("B")`, then `None`.
+
+```sh
+shiki run examples/concurrency.shiki --pipeline core
+shiki run examples/concurrency.shiki --target wasm-gc
+```
+
+The compiler expands straight-line async functions into at most 32 frames and 128 temporary slots. It supports direct await, join, select, timeout, Channel.new with a literal capacity of 1–1024 and `?`, send, recv and close. Structured calls start children. There is no standalone Task.spawn. An empty channel with a waiting peer transfers directly and marks both frames ready together. Zero capacity remains outside this subset. Cancellation removes pending waits and runs registered defer and errdefer actions in reverse order.
+
+| Proposal | Executable today | Remaining work |
+| --- | --- | --- |
+| #328 | timeout around join, select or a direct call | Type checking for deeper direct nesting, Mutex.with release and Clock.handle integration |
+| #329 | Console and logical sleep/timeout deadlines. Time advances to the next deadline when all tasks wait. | JS and WasmGC host effect handlers and a timer shared with Clock.handle |
+| #330 | Saved await continuations and locals | Stream, yield and cursor .next() syntax, types and resumption |
+| #445 | FIFO buffering, direct handoff and Task.select loser cancellation | Nonblocking operations, fair selection and subscription state for Watch and Broadcast |
+
+Use the default interpreter (auto) for wall-clock waits. Explicit Core and WasmGC reject unsupported syntax before execution. See [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md).

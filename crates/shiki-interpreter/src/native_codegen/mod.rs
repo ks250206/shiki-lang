@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 fn optimize_native(
     core: &mut ir::Program<ir::core::Function>,
 ) -> Result<ir::Verified<'_>, Unsupported> {
+    ir::core::check_portable_subset(core)?;
     let config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
         span: Span::default(),
         feature: "invalid SHIKI_OPT_DISABLE",
@@ -93,10 +94,9 @@ fn check_with(program: &ir::Verified<'_>, config: NativeOptConfig) -> Result<abi
     for f in &program.program().functions {
         let s = &f.signature;
         if s.effects.tail.is_some()
-            || s.effects
-                .operations
-                .iter()
-                .any(|op| !ir::CONSOLE.contains(&program.program().operations[op.0].name.as_str()))
+            || s.effects.operations.iter().any(|op| {
+                !ir::CONSOLE.contains(&program.program().operations[op.0].item.name.as_str())
+            })
         {
             return Err(reject(s.item.span, "native effect"));
         }

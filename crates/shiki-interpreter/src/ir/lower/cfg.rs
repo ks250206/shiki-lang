@@ -40,20 +40,22 @@ pub(in crate::ir) trait Resolve {
 }
 
 /// Core types are closed: Unit, Int, Bool, the sequences of ADR 0268,
-/// trait objects, environments and function values over them with an
-/// empty effect row, and closed instances of declared ADTs (#465).
+/// trait objects, environments and function values over them with a
+/// closed effect row, and closed instances of declared ADTs (#465).
 fn basic(t: &IrTy, adts: &[Adt]) -> bool {
     match t {
         IrTy::Int
         | IrTy::Bool
         | IrTy::Unit
+        | IrTy::F64
+        | IrTy::Char
         | IrTy::String
         | IrTy::StrView
         | IrTy::Environment(_) => true,
         IrTy::Array(t) | IrTy::Slice(t) => basic(t, adts),
         IrTy::Dyn(_, args) => args.is_empty(),
         IrTy::Function(ps, r, e) => {
-            ps.iter().all(|t| basic(t, adts)) && basic(r, adts) && *e == Effects::default()
+            ps.iter().all(|t| basic(t, adts)) && basic(r, adts) && e.tail.is_none()
         }
         IrTy::Adt(id, args) => {
             adts.get(id.0).is_some_and(|a| a.params.len() == args.len())
@@ -350,13 +352,13 @@ impl<'a> Builder<'a> {
                     let Some(callee) = callee else {
                         return Ok(None);
                     };
-                    if !types.is_empty() || *effects != Effects::default() {
+                    if !types.is_empty() {
                         return Err(unsupported(span, "closure call"));
                     }
                     let op = Op::Call {
                         target: Callee::Closure(callee),
                         args: values,
-                        effects: Effects::default(),
+                        effects: effects.clone(),
                     };
                     return self.emit(span, ty, op);
                 }
@@ -421,6 +423,22 @@ impl<'a> Builder<'a> {
                 }
             }
             H::Seq(op, parts) => return self.seq(e, *op, parts),
+            H::Intrinsic(i, parts) => {
+                let es: Vec<_> = parts.iter().collect();
+                match self.all(&es)? {
+                    Some(values) => Op::Intrinsic(*i, values),
+                    None => return Ok(None),
+                }
+            }
+            H::Handle(op, body, handler) => {
+                let Some(b) = self.expr(body)? else {
+                    return Ok(None);
+                };
+                let Some(h) = self.expr(handler)? else {
+                    return Ok(None);
+                };
+                Op::Handle(*op, b, h)
+            }
             H::Perform(op, args) => {
                 let es: Vec<_> = args.iter().collect();
                 let Some(values) = self.all(&es)? else {
@@ -446,6 +464,33 @@ impl<'a> Builder<'a> {
                 return Ok(None);
             }
             H::Try(x) => return self.try_(e, x),
+            H::StaticTrap { code, message } => {
+                self.protect(span)?;
+                self.finish(
+                    span,
+                    Exit::Trap {
+                        code: (*code).into(),
+                        message: message.clone(),
+                    },
+                );
+                return Ok(None);
+            }
+            H::Trap(x) => {
+                if let Some(text) = self.expr(x)? {
+                    let op =
+                        Op::Intrinsic(super::super::intrinsic::Intrinsic::TrapText, vec![text]);
+                    if self.emit(span, IrTy::Unit, op)?.is_some() {
+                        self.finish(
+                            span,
+                            Exit::Trap {
+                                code: "SHK-R012".into(),
+                                message: "computed".into(),
+                            },
+                        );
+                    }
+                }
+                return Ok(None);
+            }
             H::Loop {
                 id,
                 condition,

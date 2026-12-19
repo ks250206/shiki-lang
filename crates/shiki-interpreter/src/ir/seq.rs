@@ -86,7 +86,14 @@ pub(super) struct Borrows<'a> {
 /// borrow-capable type directly, and every ADT it names.
 fn leaves(adts: &[Adt], ty: &IrTy, names: &mut Vec<AdtId>) -> bool {
     match ty {
-        IrTy::Unit | IrTy::Never | IrTy::Int | IrTy::Bool | IrTy::String | IrTy::Param(_) => false,
+        IrTy::Unit
+        | IrTy::Never
+        | IrTy::Int
+        | IrTy::Bool
+        | IrTy::F64
+        | IrTy::Char
+        | IrTy::String
+        | IrTy::Param(_) => false,
         IrTy::Slice(_)
         | IrTy::StrView
         | IrTy::Function(..)
@@ -178,6 +185,7 @@ pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
         | Op::Compare(_, x, y)
         | Op::Index(x, y)
         | Op::Push(x, y)
+        | Op::Handle(_, x, y)
         | Op::Concat(x, y) => vec![*x, *y],
         Op::Call { target, args, .. } => {
             let mut vs = match target {
@@ -187,9 +195,11 @@ pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
             vs.extend(args);
             vs
         }
-        Op::Perform(_, vs) | Op::Variant(_, vs) | Op::Array(vs) | Op::Environment(_, vs) => {
-            vs.clone()
-        }
+        Op::Perform(_, vs)
+        | Op::Variant(_, vs)
+        | Op::Array(vs)
+        | Op::Environment(_, vs)
+        | Op::Intrinsic(_, vs) => vs.clone(),
         Op::Record(fields) => fields.iter().map(|(_, v)| *v).collect(),
         Op::Field(v, _)
         | Op::CheckedNeg(v)
@@ -324,6 +334,8 @@ pub(super) fn local_escapes(
                         }
                     }
                 }
+                // Handle borrows both closures synchronously. A borrowed result
+                // inherits their origins in the fixed point above.
                 Op::Call { .. } | Op::Perform(..) => operands(&i.op).into_iter().for_each(leave),
                 _ => {}
             }

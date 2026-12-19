@@ -1,0 +1,12 @@
+trait Score {
+  fn score(self: Self) -> Int
+  fn twice(self: Self) -> Int { self.score() + self.score() }
+}
+impl Score for Int { fn score(self: Self) -> Int { self + 1 } }
+impl Score for Bool { fn score(self: Self) -> Int { if self { 10 } else { 20 } } }
+fn via(s: dyn Score) -> Int { s.twice() + s.score() }
+fn main() effects { Console } {
+  let a = [via(1), via(true)]
+  let add = fn(i: Int) -> Int { a[0] + i }
+  println(add(a[1]))
+}

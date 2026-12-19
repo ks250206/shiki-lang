@@ -1,0 +1,2048 @@
+module std.wasmgc_prelude
+
+// The builtin types and methods of the pure standard library, written in
+// the WasmGC subset (ADR 0288). Linked only by `--target wasm-gc`: the
+// lowering maps `Map[K, V]` to `WgMap[K, V]` and `x.m(args)` on a builtin
+// type to the function `{kind}_{m}`, and `intrinsic_<group>_<name>` to the
+// Core intrinsic `<group>.<name>`. A function returning `WgOr[T]` traps at
+// its caller with the text of `WgFail` (`SHK-Rnnn message`).
+//
+// Values are immutable, so every update copies. An iterator is lazy, as the
+// evaluator's: a reusable recipe that computes each item when it is pulled.
+
+pub struct WgMap[K, V] {
+  keys: Array[K],
+  values: Array[V],
+}
+
+pub struct WgSet[T] {
+  items: Array[T],
+}
+
+pub struct WgDeque[T] {
+  items: Array[T],
+}
+
+// `next()` is the first item and the iterator of the rest, or `None`;
+// pulling never changes the iterator, so it can be traversed again.
+// `bound` is the evaluator's upper bound of the items, or -1 when it has
+// none; `back` gives the items backwards without buffering, when the
+// evaluator reverses lazily (`cursor::upper_bound`, `cursor::Cursor::new`).
+pub struct WgIter[T] {
+  next: fn() -> Option[(T, WgIter[T])],
+  bound: Int,
+  back: Option[fn() -> WgIter[T]],
+}
+
+pub enum WgOr[T] {
+  WgOk(T),
+  WgFail(String),
+}
+
+// ---- intrinsics: the bodies are never used --------------------------------
+
+pub fn intrinsic_value_eq[T](a: T, b: T) -> Bool { false }
+pub fn intrinsic_value_cmp[T](a: T, b: T) -> Int { 0 }
+pub fn intrinsic_value_text[T](a: T) -> String { "" }
+pub fn intrinsic_value_nests[T](a: T) -> Bool { true }
+pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }
+pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { "" }
+pub fn intrinsic_str_from_bytes(bytes: Array[Int]) -> String { "" }
+pub fn intrinsic_str_upper(s: String) -> String { "" }
+pub fn intrinsic_str_lower(s: String) -> String { "" }
+pub fn intrinsic_char_code(c: Char) -> Int { 0 }
+pub fn intrinsic_char_from(n: Int) -> Char { 'a' }
+pub fn intrinsic_char_is_whitespace(c: Char) -> Bool { false }
+pub fn intrinsic_f64_text(x: F64) -> String { "" }
+pub fn intrinsic_f64_exp_text(x: F64) -> String { "" }
+pub fn intrinsic_f64_fixed(x: F64, digits: Int) -> String { "" }
+pub fn intrinsic_f64_parse(s: String) -> F64 { 0.0 }
+pub fn intrinsic_f64_parses(s: String) -> Bool { false }
+pub fn intrinsic_f64_to_int(x: F64) -> Int { 0 }
+pub fn intrinsic_int_to_f64(n: Int) -> F64 { 0.0 }
+pub fn intrinsic_int_shl(a: Int, b: Int) -> Int { 0 }
+pub fn intrinsic_int_shr(a: Int, b: Int) -> Int { 0 }
+
+pub fn int_shl_checked(a: Int, b: Int) -> WgOr[Int] {
+  if b < 0 || b >= 64 {
+    WgFail("SHK-R001 integer overflow")
+  } else {
+    WgOk(intrinsic_int_shl(a, b))
+  }
+}
+
+pub fn int_shr_checked(a: Int, b: Int) -> WgOr[Int] {
+  if b < 0 || b >= 64 {
+    WgFail("SHK-R001 integer overflow")
+  } else {
+    WgOk(intrinsic_int_shr(a, b))
+  }
+}
+
+// ---- traps -----------------------------------------------------------------
+
+// The evaluator's 80-character preview of a value in a message.
+fn preview(text: String) -> String {
+  if text.len() > 80 {
+    match string_substring(text, 0, 80) {
+      Some(head) => head + "...",
+      None => text,
+    }
+  } else {
+    text
+  }
+}
+
+fn count_error[T](op: String) -> WgOr[T] {
+  WgFail("SHK-R007 invalid " + op + " count")
+}
+
+// A collection holding `x` one level deeper, as the evaluator's
+// `Value::depth`; the arrays behind the collection add no depth.
+fn nested[T, C](x: T, collection: C) -> WgOr[C] {
+  if intrinsic_value_nests(x) { WgOk(collection) } else { WgFail("SHK-R005 value depth limit exceeded") }
+}
+
+// ---- Int -------------------------------------------------------------------
+
+pub fn int_to_string(n: Int) -> String { intrinsic_value_text(n) }
+
+pub fn int_min(a: Int, b: Int) -> Int { if b < a { b } else { a } }
+
+pub fn int_max(a: Int, b: Int) -> Int { if b < a { a } else { b } }
+
+pub fn int_signum(n: Int) -> Int { if n < 0 { -1 } else if n > 0 { 1 } else { 0 } }
+
+pub fn int_abs(n: Int) -> Int { if n < 0 { 0 - n } else { n } }
+
+pub fn int_to_char(n: Int) -> Option[Char] { char_from_int(n) }
+
+pub fn int_rem_euclid(a: Int, b: Int) -> Int {
+  let r = a % b
+  if r < 0 { if b < 0 { r - b } else { r + b } } else { r }
+}
+
+pub fn int_div_euclid(a: Int, b: Int) -> Int {
+  let q = a / b
+  if a % b < 0 { if b > 0 { q - 1 } else { q + 1 } } else { q }
+}
+
+// ---- F64 -------------------------------------------------------------------
+
+pub fn f64_to_string(x: F64) -> String { intrinsic_f64_text(x) }
+
+pub fn f64_to_int(x: F64) -> Option[Int] {
+  if x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+    Some(intrinsic_f64_to_int(x))
+  } else {
+    None
+  }
+}
+
+pub fn f64_to_fixed(x: F64, digits: Int) -> Option[String] {
+  if x.is_finite() && digits >= 0 && digits <= 18 {
+    Some(intrinsic_f64_fixed(x, digits))
+  } else {
+    None
+  }
+}
+
+pub fn f64_is_infinite(x: F64) -> Bool { !x.is_nan() && !x.is_finite() }
+
+pub fn f64_clamp(x: F64, lo: F64, hi: F64) -> F64 {
+  if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+// ---- Char ------------------------------------------------------------------
+
+pub fn char_from_int(n: Int) -> Option[Char] {
+  if n < 0 || n > 1114111 || (n >= 55296 && n <= 57343) {
+    None
+  } else {
+    Some(intrinsic_char_from(n))
+  }
+}
+
+pub fn char_to_int(c: Char) -> Int { intrinsic_char_code(c) }
+
+fn utf8(n: Int) -> Array[Int] {
+  if n < 128 {
+    [n]
+  } else if n < 2048 {
+    [192 + n / 64, 128 + n % 64]
+  } else if n < 65536 {
+    [224 + n / 4096, 128 + n / 64 % 64, 128 + n % 64]
+  } else {
+    [240 + n / 262144, 128 + n / 4096 % 64, 128 + n / 64 % 64, 128 + n % 64]
+  }
+}
+
+pub fn char_to_string(c: Char) -> String { intrinsic_str_from_bytes(utf8(intrinsic_char_code(c))) }
+
+pub fn char_to_upper(c: Char) -> String { intrinsic_str_upper(char_to_string(c)) }
+
+pub fn char_to_lower(c: Char) -> String { intrinsic_str_lower(char_to_string(c)) }
+
+fn code_in(c: Char, lo: Int, hi: Int) -> Bool {
+  let n = intrinsic_char_code(c)
+  n >= lo && n <= hi
+}
+
+pub fn char_is_ascii(c: Char) -> Bool { code_in(c, 0, 127) }
+pub fn char_is_ascii_digit(c: Char) -> Bool { code_in(c, 48, 57) }
+pub fn char_is_ascii_uppercase(c: Char) -> Bool { code_in(c, 65, 90) }
+pub fn char_is_ascii_lowercase(c: Char) -> Bool { code_in(c, 97, 122) }
+pub fn char_is_ascii_alphabetic(c: Char) -> Bool { code_in(c, 65, 90) || code_in(c, 97, 122) }
+pub fn char_is_ascii_alphanumeric(c: Char) -> Bool { char_is_ascii_alphabetic(c) || code_in(c, 48, 57) }
+pub fn char_is_ascii_hexdigit(c: Char) -> Bool { code_in(c, 48, 57) || code_in(c, 65, 70) || code_in(c, 97, 102) }
+pub fn char_is_ascii_control(c: Char) -> Bool { code_in(c, 0, 31) || code_in(c, 127, 127) }
+pub fn char_is_ascii_graphic(c: Char) -> Bool { code_in(c, 33, 126) }
+
+pub fn char_is_ascii_punctuation(c: Char) -> Bool {
+  code_in(c, 33, 47) || code_in(c, 58, 64) || code_in(c, 91, 96) || code_in(c, 123, 126)
+}
+
+pub fn char_is_ascii_whitespace(c: Char) -> Bool {
+  let n = intrinsic_char_code(c)
+  n == 32 || n == 9 || n == 10 || n == 12 || n == 13
+}
+
+fn radix_digit(c: Char) -> Int {
+  let n = intrinsic_char_code(c)
+  if n >= 48 && n <= 57 {
+    n - 48
+  } else if n >= 97 && n <= 122 {
+    n - 87
+  } else if n >= 65 && n <= 90 {
+    n - 55
+  } else {
+    99
+  }
+}
+
+pub fn char_to_digit(c: Char, radix: Int) -> WgOr[Option[Int]] {
+  if radix < 2 || radix > 36 {
+    WgFail("SHK-R007 invalid radix " + int_to_string(radix))
+  } else {
+    let d = radix_digit(c)
+    WgOk(if d < radix { Some(d) } else { None })
+  }
+}
+
+pub fn char_is_digit(c: Char, radix: Int) -> WgOr[Bool] {
+  if radix < 2 || radix > 36 {
+    WgFail("SHK-R007 invalid radix " + int_to_string(radix))
+  } else {
+    WgOk(radix_digit(c) < radix)
+  }
+}
+
+// ---- Bool and Unit ---------------------------------------------------------
+
+pub fn bool_to_string(b: Bool) -> String { if b { "true" } else { "false" } }
+
+// ---- String ----------------------------------------------------------------
+
+fn width(b: Int) -> Int {
+  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+}
+
+fn continuation(b: Int) -> Bool { b >= 128 && b < 192 }
+
+// The scalar value whose encoding starts at byte `i`.
+fn decode(s: String, i: Int) -> Char {
+  let b = intrinsic_str_byte(s, i)
+  let w = width(b)
+  let mut n = if w == 1 { b } else if w == 2 { b % 32 } else if w == 3 { b % 16 } else { b % 8 }
+  for k in 1..<w {
+    n = n * 64 + intrinsic_str_byte(s, i + k) % 64
+  }
+  intrinsic_char_from(n)
+}
+
+fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }
+
+// The byte offset of the first match of `p` at or after byte `from`, or -1.
+fn find_from(s: String, p: String, from: Int) -> Int {
+  let n = s.byte_len()
+  let m = p.byte_len()
+  let mut i = from
+  while i + m <= n {
+    let mut j = 0
+    while j < m && intrinsic_str_byte(s, i + j) == intrinsic_str_byte(p, j) {
+      j += 1
+    }
+    if j == m { return i }
+    i += 1
+  }
+  -1
+}
+
+// The next char boundary after byte `i`.
+fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }
+
+// Byte offsets of the non-overlapping matches of `p`; an empty pattern
+// matches at every char boundary, both ends included.
+fn matches(s: String, p: String) -> Array[Int] {
+  let n = s.byte_len()
+  let mut out: Array[Int] = []
+  if p.byte_len() == 0 {
+    let mut i = 0
+    while i < n {
+      out = out.push(i)
+      i = next_boundary(s, i)
+    }
+    return out.push(n)
+  }
+  let mut at = find_from(s, p, 0)
+  while at >= 0 {
+    out = out.push(at)
+    at = find_from(s, p, at + p.byte_len())
+  }
+  out
+}
+
+fn chars_before(s: String, end: Int) -> Int {
+  let mut count = 0
+  for i in 0..<end {
+    if !continuation(intrinsic_str_byte(s, i)) { count += 1 }
+  }
+  count
+}
+
+// The byte offset of char `k`, the byte length for k == len, else -1.
+fn char_offset(s: String, k: Int) -> Int {
+  let n = s.byte_len()
+  let mut i = 0
+  let mut c = 0
+  while i < n {
+    if c == k { return i }
+    i = next_boundary(s, i)
+    c += 1
+  }
+  if c == k { n } else { -1 }
+}
+
+pub fn string_to_string(s: String) -> String { s }
+
+pub fn string_is_empty(s: String) -> Bool { s.byte_len() == 0 }
+
+pub fn string_contains(s: String, p: String) -> Bool { find_from(s, p, 0) >= 0 }
+
+pub fn string_starts_with(s: String, p: String) -> Bool {
+  p.byte_len() <= s.byte_len() && slice(s, 0, p.byte_len()) == p
+}
+
+pub fn string_ends_with(s: String, p: String) -> Bool {
+  let n = s.byte_len()
+  p.byte_len() <= n && slice(s, n - p.byte_len(), n) == p
+}
+
+pub fn string_find(s: String, p: String) -> Option[Int] {
+  let i = find_from(s, p, 0)
+  if i < 0 { None } else { Some(chars_before(s, i)) }
+}
+
+pub fn string_rfind(s: String, p: String) -> Option[Int] {
+  let n = s.byte_len()
+  let m = p.byte_len()
+  let mut i = n - m
+  while i >= 0 {
+    if slice(s, i, i + m) == p && (i == n || !continuation(intrinsic_str_byte(s, i)) || i == 0) {
+      return Some(chars_before(s, i))
+    }
+    i -= 1
+  }
+  None
+}
+
+pub fn string_count(s: String, p: String) -> Int { matches(s, p).len() }
+
+pub fn string_replace(s: String, from: String, to: String) -> String {
+  let at = matches(s, from)
+  let m = from.byte_len()
+  let mut out = ""
+  let mut last = 0
+  for i in at {
+    out = out + slice(s, last, i) + to
+    last = i + m
+  }
+  out + slice(s, last, s.byte_len())
+}
+
+pub fn string_split(s: String, sep: String) -> Array[String] {
+  let at = matches(s, sep)
+  let m = sep.byte_len()
+  let mut out: Array[String] = []
+  let mut last = 0
+  for i in at {
+    out = out.push(slice(s, last, i))
+    last = i + m
+  }
+  out.push(slice(s, last, s.byte_len()))
+}
+
+pub fn string_split_once(s: String, sep: String) -> Option[(String, String)] {
+  let i = find_from(s, sep, 0)
+  if i < 0 {
+    None
+  } else {
+    Some((slice(s, 0, i), slice(s, i + sep.byte_len(), s.byte_len())))
+  }
+}
+
+pub fn string_rsplit_once(s: String, sep: String) -> Option[(String, String)] {
+  let at = matches(s, sep)
+  if at.len() == 0 {
+    None
+  } else {
+    let i = at[at.len() - 1]
+    Some((slice(s, 0, i), slice(s, i + sep.byte_len(), s.byte_len())))
+  }
+}
+
+pub fn string_strip_prefix(s: String, p: String) -> Option[String] {
+  if string_starts_with(s, p) { Some(slice(s, p.byte_len(), s.byte_len())) } else { None }
+}
+
+pub fn string_strip_suffix(s: String, p: String) -> Option[String] {
+  if string_ends_with(s, p) { Some(slice(s, 0, s.byte_len() - p.byte_len())) } else { None }
+}
+
+pub fn string_lines(s: String) -> Array[String] {
+  let n = s.byte_len()
+  let mut out: Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    if intrinsic_str_byte(s, i) == 10 {
+      let end = if i > start && intrinsic_str_byte(s, i - 1) == 13 { i - 1 } else { i }
+      out = out.push(slice(s, start, end))
+      start = i + 1
+    }
+    i += 1
+  }
+  if start < n { out.push(slice(s, start, n)) } else { out }
+}
+
+fn space_at(s: String, i: Int) -> Bool { intrinsic_char_is_whitespace(decode(s, i)) }
+
+pub fn string_split_whitespace(s: String) -> Array[String] {
+  let n = s.byte_len()
+  let mut out: Array[String] = []
+  let mut start = -1
+  let mut i = 0
+  while i < n {
+    let next = next_boundary(s, i)
+    if space_at(s, i) {
+      if start >= 0 { out = out.push(slice(s, start, i)) }
+      start = -1
+    } else if start < 0 {
+      start = i
+    }
+    i = next
+  }
+  if start >= 0 { out.push(slice(s, start, n)) } else { out }
+}
+
+fn trimmed_start(s: String) -> Int {
+  let n = s.byte_len()
+  let mut i = 0
+  while i < n && space_at(s, i) { i = next_boundary(s, i) }
+  i
+}
+
+fn trimmed_end(s: String, floor: Int) -> Int {
+  let mut end = s.byte_len()
+  while end > floor {
+    let mut i = end - 1
+    while continuation(intrinsic_str_byte(s, i)) { i -= 1 }
+    if !space_at(s, i) { return end }
+    end = i
+  }
+  end
+}
+
+pub fn string_trim(s: String) -> String {
+  let a = trimmed_start(s)
+  slice(s, a, trimmed_end(s, a))
+}
+
+pub fn string_trim_start(s: String) -> String { slice(s, trimmed_start(s), s.byte_len()) }
+
+pub fn string_trim_end(s: String) -> String { slice(s, 0, trimmed_end(s, 0)) }
+
+fn char_list(s: String) -> Array[Char] {
+  let n = s.byte_len()
+  let mut out: Array[Char] = []
+  let mut i = 0
+  while i < n {
+    out = out.push(decode(s, i))
+    i = next_boundary(s, i)
+  }
+  out
+}
+
+pub fn string_chars(s: String) -> WgIter[Char] { array_iter(char_list(s)) }
+
+pub fn string_char_indices(s: String) -> WgIter[(Int, Char)] { iter_enumerate(string_chars(s)) }
+
+pub fn string_get(s: String, k: Int) -> Option[Char] {
+  if k < 0 {
+    None
+  } else {
+    let i = char_offset(s, k)
+    if i < 0 || i == s.byte_len() { None } else { Some(decode(s, i)) }
+  }
+}
+
+pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {
+  if start < 0 || end < start {
+    None
+  } else {
+    let a = char_offset(s, start)
+    let b = char_offset(s, end)
+    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }
+  }
+}
+
+pub fn string_repeat(s: String, n: Int) -> WgOr[String] {
+  if n < 0 || s.byte_len() * n > 1048576 {
+    WgFail("SHK-R007 invalid string count or output exceeds 1 MiB")
+  } else {
+    let mut out = ""
+    for _ in 0..<n { out = out + s }
+    WgOk(out)
+  }
+}
+
+pub fn string_reverse(s: String) -> String {
+  let cs = char_list(s)
+  let mut out = ""
+  let mut i = cs.len() - 1
+  while i >= 0 {
+    out = out + char_to_string(cs[i])
+    i -= 1
+  }
+  out
+}
+
+pub fn string_is_ascii(s: String) -> Bool {
+  for i in 0..<s.byte_len() {
+    if intrinsic_str_byte(s, i) >= 128 { return false }
+  }
+  true
+}
+
+// `str::parse::<i64>`: an optional sign, then at least one ASCII digit.
+pub fn string_to_int(s: String) -> Option[Int] {
+  let n = s.byte_len()
+  if n == 0 { return None }
+  let first = intrinsic_str_byte(s, 0)
+  let negative = first == 45
+  let start = if first == 45 || first == 43 { 1 } else { 0 }
+  if start == n { return None }
+  let mut value = 0
+  for i in start..<n {
+    let d = intrinsic_str_byte(s, i) - 48
+    if d < 0 || d > 9 { return None }
+    // Accumulate negatively so that Int.MIN fits.
+    if value < (-9223372036854775807 - 1 + d) / 10 { return None }
+    value = value * 10 - d
+  }
+  if negative {
+    Some(value)
+  } else if value == -9223372036854775807 - 1 {
+    None
+  } else {
+    Some(0 - value)
+  }
+}
+
+pub fn string_to_f64(s: String) -> Option[F64] {
+  if intrinsic_f64_parses(s) {
+    let x = intrinsic_f64_parse(s)
+    if x.is_finite() { Some(x) } else { None }
+  } else {
+    None
+  }
+}
+
+pub fn string_pad_start(s: String, width: Int, fill: Char) -> String {
+  let mut out = s
+  let mut k = s.len()
+  while k < width {
+    out = char_to_string(fill) + out
+    k += 1
+  }
+  out
+}
+
+pub fn string_pad_end(s: String, width: Int, fill: Char) -> String {
+  let mut out = s
+  let mut k = s.len()
+  while k < width {
+    out = out + char_to_string(fill)
+    k += 1
+  }
+  out
+}
+
+// ---- Option and Result -----------------------------------------------------
+
+pub fn option_is_some[T](o: Option[T]) -> Bool { match o { Some(_) => true, None => false } }
+pub fn option_is_none[T](o: Option[T]) -> Bool { match o { Some(_) => false, None => true } }
+
+pub fn option_unwrap[T](o: Option[T]) -> WgOr[T] {
+  match o {
+    Some(x) => WgOk(x),
+    None => WgFail("SHK-R003 called unwrap on None"),
+  }
+}
+
+pub fn option_expect[T](o: Option[T], message: String) -> WgOr[T] {
+  match o {
+    Some(x) => WgOk(x),
+    None => WgFail("SHK-R003 " + message),
+  }
+}
+
+pub fn option_unwrap_or[T](o: Option[T], d: T) -> T { match o { Some(x) => x, None => d } }
+
+pub fn option_unwrap_or_else[T](o: Option[T], f: fn() -> T) -> T { match o { Some(x) => x, None => f() } }
+
+pub fn option_ok_or[T, E](o: Option[T], e: E) -> Result[T, E] { match o { Some(x) => Ok(x), None => Err(e) } }
+
+pub fn option_ok_or_else[T, E](o: Option[T], f: fn() -> E) -> Result[T, E] {
+  match o { Some(x) => Ok(x), None => Err(f()) }
+}
+
+pub fn option_map[T, U](o: Option[T], f: fn(T) -> U) -> Option[U] { match o { Some(x) => Some(f(x)), None => None } }
+
+pub fn option_map_or[T, U](o: Option[T], d: U, f: fn(T) -> U) -> U { match o { Some(x) => f(x), None => d } }
+
+pub fn option_and_then[T, U](o: Option[T], f: fn(T) -> Option[U]) -> Option[U] {
+  match o { Some(x) => f(x), None => None }
+}
+
+pub fn option_filter[T](o: Option[T], f: fn(T) -> Bool) -> Option[T] {
+  match o { Some(x) => if f(x) { Some(x) } else { None }, None => None }
+}
+
+pub fn option_or[T](o: Option[T], other: Option[T]) -> Option[T] { match o { Some(x) => Some(x), None => other } }
+
+pub fn option_or_else[T](o: Option[T], f: fn() -> Option[T]) -> Option[T] {
+  match o { Some(x) => Some(x), None => f() }
+}
+
+pub fn option_is_some_and[T](o: Option[T], f: fn(T) -> Bool) -> Bool { match o { Some(x) => f(x), None => false } }
+
+pub fn option_iter[T](o: Option[T]) -> WgIter[T] {
+  match o { Some(x) => array_iter([x]), None => array_iter([]) }
+}
+
+pub fn result_is_ok[T, E](r: Result[T, E]) -> Bool { match r { Ok(_) => true, Err(_) => false } }
+pub fn result_is_err[T, E](r: Result[T, E]) -> Bool { match r { Ok(_) => false, Err(_) => true } }
+
+pub fn result_ok[T, E](r: Result[T, E]) -> Option[T] { match r { Ok(x) => Some(x), Err(_) => None } }
+pub fn result_err[T, E](r: Result[T, E]) -> Option[E] { match r { Ok(_) => None, Err(e) => Some(e) } }
+
+pub fn result_unwrap[T, E](r: Result[T, E]) -> WgOr[T] {
+  match r {
+    Ok(x) => WgOk(x),
+    Err(_) => WgFail("SHK-R003 called unwrap on " + preview(intrinsic_value_text(r))),
+  }
+}
+
+pub fn result_expect[T, E](r: Result[T, E], message: String) -> WgOr[T] {
+  match r {
+    Ok(x) => WgOk(x),
+    Err(_) => WgFail("SHK-R003 " + message),
+  }
+}
+
+pub fn result_unwrap_err[T, E](r: Result[T, E]) -> WgOr[E] {
+  match r {
+    Ok(_) => WgFail("SHK-R003 called unwrap_err on " + preview(intrinsic_value_text(r))),
+    Err(e) => WgOk(e),
+  }
+}
+
+pub fn result_unwrap_or[T, E](r: Result[T, E], d: T) -> T { match r { Ok(x) => x, Err(_) => d } }
+
+pub fn result_unwrap_or_else[T, E](r: Result[T, E], f: fn(E) -> T) -> T { match r { Ok(x) => x, Err(e) => f(e) } }
+
+pub fn result_map[T, E, U](r: Result[T, E], f: fn(T) -> U) -> Result[U, E] {
+  match r { Ok(x) => Ok(f(x)), Err(e) => Err(e) }
+}
+
+pub fn result_map_err[T, E, U](r: Result[T, E], f: fn(E) -> U) -> Result[T, U] {
+  match r { Ok(x) => Ok(x), Err(e) => Err(f(e)) }
+}
+
+pub fn result_and_then[T, E, U](r: Result[T, E], f: fn(T) -> Result[U, E]) -> Result[U, E] {
+  match r { Ok(x) => f(x), Err(e) => Err(e) }
+}
+
+pub fn result_or_else[T, E, U](r: Result[T, E], f: fn(E) -> Result[T, U]) -> Result[T, U] {
+  match r { Ok(x) => Ok(x), Err(e) => f(e) }
+}
+
+pub fn result_map_or[T, E, U](r: Result[T, E], d: U, f: fn(T) -> U) -> U { match r { Ok(x) => f(x), Err(_) => d } }
+
+pub fn result_is_ok_and[T, E](r: Result[T, E], f: fn(T) -> Bool) -> Bool { match r { Ok(x) => f(x), Err(_) => false } }
+
+pub fn result_is_err_and[T, E](r: Result[T, E], f: fn(E) -> Bool) -> Bool { match r { Ok(_) => false, Err(e) => f(e) } }
+
+// ---- Array -----------------------------------------------------------------
+
+// A stable merge sort under `cmp`, as the evaluator's `sort_by`.
+fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
+  let n = xs.len()
+  let mut src = xs
+  let mut size = 1
+  while size < n {
+    let mut out: Array[T] = []
+    let mut lo = 0
+    while lo < n {
+      let mid = int_min(lo + size, n)
+      let hi = int_min(lo + 2 * size, n)
+      let mut i = lo
+      let mut j = mid
+      while i < mid || j < hi {
+        if j >= hi || (i < mid && cmp(src[j], src[i]) >= 0) {
+          out = out.push(src[i])
+          i += 1
+        } else {
+          out = out.push(src[j])
+          j += 1
+        }
+      }
+      lo = hi
+    }
+    src = out
+    size = size * 2
+  }
+  src
+}
+
+pub fn array_is_empty[T](xs: Array[T]) -> Bool { xs.len() == 0 }
+
+pub fn array_contains[T](xs: Array[T], x: T) -> Bool {
+  for y in xs {
+    if intrinsic_value_eq(x, y) { return true }
+  }
+  false
+}
+
+pub fn array_index_of[T](xs: Array[T], x: T) -> Option[Int] {
+  for i in 0..<xs.len() {
+    if intrinsic_value_eq(xs[i], x) { return Some(i) }
+  }
+  None
+}
+
+pub fn array_get[T](xs: Array[T], i: Int) -> Option[T] {
+  if i >= 0 && i < xs.len() { Some(xs[i]) } else { None }
+}
+
+pub fn array_first[T](xs: Array[T]) -> Option[T] { array_get(xs, 0) }
+
+pub fn array_last[T](xs: Array[T]) -> Option[T] { array_get(xs, xs.len() - 1) }
+
+pub fn array_iter[T](xs: Array[T]) -> WgIter[T] { iter_from(xs, 0) }
+
+pub fn array_reverse[T](xs: Array[T]) -> Array[T] {
+  let mut out: Array[T] = []
+  let mut i = xs.len() - 1
+  while i >= 0 {
+    out = out.push(xs[i])
+    i -= 1
+  }
+  out
+}
+
+pub fn array_concat[T](xs: Array[T], ys: Array[T]) -> Array[T] {
+  let mut out = xs
+  for y in ys { out = out.push(y) }
+  out
+}
+
+pub fn array_extend[T](xs: Array[T], ys: Array[T]) -> Array[T] { array_concat(xs, ys) }
+
+pub fn array_join(xs: Array[String], sep: String) -> String {
+  let mut out = ""
+  for i in 0..<xs.len() {
+    if i > 0 { out = out + sep }
+    out = out + xs[i]
+  }
+  out
+}
+
+pub fn array_sorted[T](xs: Array[T]) -> Array[T] {
+  merge_sort(xs, fn(a: T, b: T) { intrinsic_value_cmp(a, b) })
+}
+
+pub fn array_sort_by[T](xs: Array[T], f: fn(T, T) -> Int) -> Array[T] { merge_sort(xs, f) }
+
+pub fn array_sort_by_key[T, K](xs: Array[T], f: fn(T) -> K) -> Array[T] {
+  let mut pairs: Array[(K, T)] = []
+  for x in xs { pairs = pairs.push((f(x), x)) }
+  let sorted = merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) })
+  let mut out: Array[T] = []
+  for p in sorted { out = out.push(p.1) }
+  out
+}
+
+pub fn array_pop[T](xs: Array[T]) -> Option[(T, Array[T])] {
+  let n = xs.len()
+  if n == 0 {
+    None
+  } else {
+    let mut rest: Array[T] = []
+    for i in 0..<(n - 1) { rest = rest.push(xs[i]) }
+    Some((xs[n - 1], rest))
+  }
+}
+
+fn range_of[T](xs: Array[T], lo: Int, hi: Int) -> Array[T] {
+  let mut out: Array[T] = []
+  for i in lo..<hi { out = out.push(xs[i]) }
+  out
+}
+
+pub fn array_take[T](xs: Array[T], n: Int) -> WgOr[Array[T]] {
+  if n < 0 { count_error("take") } else { WgOk(range_of(xs, 0, int_min(n, xs.len()))) }
+}
+
+pub fn array_skip[T](xs: Array[T], n: Int) -> WgOr[Array[T]] {
+  if n < 0 { count_error("skip") } else { WgOk(range_of(xs, int_min(n, xs.len()), xs.len())) }
+}
+
+fn index_error[T](i: Int, n: Int) -> WgOr[T] {
+  WgFail("SHK-R007 index " + int_to_string(i) + " out of bounds for length " + int_to_string(n))
+}
+
+pub fn array_insert[T](xs: Array[T], i: Int, x: T) -> WgOr[Array[T]] {
+  let n = xs.len()
+  if i < 0 || i > n {
+    index_error(i, n + 1)
+  } else {
+    WgOk(range_of(xs, 0, i).push(x).concat(range_of(xs, i, n)))
+  }
+}
+
+pub fn array_remove_at[T](xs: Array[T], i: Int) -> WgOr[Array[T]] {
+  let n = xs.len()
+  if i < 0 || i >= n { index_error(i, n) } else { WgOk(array_concat(range_of(xs, 0, i), range_of(xs, i + 1, n))) }
+}
+
+pub fn array_zip[T, U](xs: Array[T], ys: Array[U]) -> Array[(T, U)] {
+  let mut out: Array[(T, U)] = []
+  for i in 0..<int_min(xs.len(), ys.len()) { out = out.push((xs[i], ys[i])) }
+  out
+}
+
+pub fn array_unique[T](xs: Array[T]) -> Array[T] {
+  let mut seen: WgSet[T] = WgSet { items: [] }
+  let mut out: Array[T] = []
+  for x in xs {
+    if !set_contains(seen, x) {
+      seen = set_insert(seen, x)
+      out = out.push(x)
+    }
+  }
+  out
+}
+
+pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool) -> Array[T] {
+  let mut out: Array[T] = []
+  for x in xs {
+    if f(x) { out = out.push(x) }
+  }
+  out
+}
+
+pub fn array_filled[T](n: Int, x: T) -> WgOr[Array[T]] {
+  if n < 0 || n > 16777216 {
+    WgFail("SHK-R007 invalid Array.filled length " + int_to_string(n))
+  } else {
+    let mut out: Array[T] = []
+    for _ in 0..<n { out = out.push(x) }
+    if n > 0 { nested(x, out) } else { WgOk(out) }
+  }
+}
+
+// ---- Map: keys sorted under value.cmp --------------------------------------
+
+// The index of `k`, or -(insertion point) - 1.
+fn search[K](keys: Array[K], k: K) -> Int {
+  let mut lo = 0
+  let mut hi = keys.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    let o = intrinsic_value_cmp(keys[mid], k)
+    if o == 0 { return mid }
+    if o < 0 { lo = mid + 1 } else { hi = mid }
+  }
+  0 - lo - 1
+}
+
+fn put[T](xs: Array[T], i: Int, x: T) -> Array[T] {
+  let mut out = xs
+  out[i] = x
+  out
+}
+
+fn insert_at[T](xs: Array[T], i: Int, x: T) -> Array[T] {
+  array_concat(range_of(xs, 0, i).push(x), range_of(xs, i, xs.len()))
+}
+
+fn remove_index[T](xs: Array[T], i: Int) -> Array[T] {
+  array_concat(range_of(xs, 0, i), range_of(xs, i + 1, xs.len()))
+}
+
+// The items of a `Map` or `Set`, which the evaluator reverses by buffering.
+fn keyed[T](xs: Array[T]) -> WgIter[T] {
+  let it = array_iter(xs)
+  WgIter { next: it.next, bound: it.bound, back: None }
+}
+
+pub fn map_new[K, V]() -> WgMap[K, V] { WgMap { keys: [], values: [] } }
+
+pub fn map_len[K, V](m: WgMap[K, V]) -> Int { m.keys.len() }
+
+pub fn map_is_empty[K, V](m: WgMap[K, V]) -> Bool { m.keys.len() == 0 }
+
+pub fn map_insert[K, V](m: WgMap[K, V], k: K, v: V) -> WgOr[WgMap[K, V]] {
+  if intrinsic_value_nests(v) { WgOk(map_put(m, k, v)) } else { nested(v, m) }
+}
+
+fn map_put[K, V](m: WgMap[K, V], k: K, v: V) -> WgMap[K, V] {
+  let i = search(m.keys, k)
+  if i >= 0 {
+    WgMap { keys: m.keys, values: put(m.values, i, v) }
+  } else {
+    let at = 0 - i - 1
+    WgMap { keys: insert_at(m.keys, at, k), values: insert_at(m.values, at, v) }
+  }
+}
+
+pub fn map_get[K, V](m: WgMap[K, V], k: K) -> Option[V] {
+  let i = search(m.keys, k)
+  if i >= 0 { Some(m.values[i]) } else { None }
+}
+
+pub fn map_get_or[K, V](m: WgMap[K, V], k: K, d: V) -> V {
+  let i = search(m.keys, k)
+  if i >= 0 { m.values[i] } else { d }
+}
+
+pub fn map_contains_key[K, V](m: WgMap[K, V], k: K) -> Bool { search(m.keys, k) >= 0 }
+
+pub fn map_remove[K, V](m: WgMap[K, V], k: K) -> WgMap[K, V] {
+  let i = search(m.keys, k)
+  if i >= 0 { WgMap { keys: remove_index(m.keys, i), values: remove_index(m.values, i) } } else { m }
+}
+
+pub fn map_update[K, V](m: WgMap[K, V], k: K, f: fn(V) -> V) -> WgOr[WgMap[K, V]] {
+  let i = search(m.keys, k)
+  if i >= 0 {
+    let v = f(m.values[i])
+    nested(v, WgMap { keys: m.keys, values: put(m.values, i, v) })
+  } else {
+    WgOk(m)
+  }
+}
+
+pub fn map_upsert[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V) -> WgOr[WgMap[K, V]] {
+  let i = search(m.keys, k)
+  if i >= 0 {
+    let w = f(m.values[i])
+    nested(w, WgMap { keys: m.keys, values: put(m.values, i, w) })
+  } else {
+    map_insert(m, k, v)
+  }
+}
+
+pub fn map_merge[K, V](m: WgMap[K, V], other: WgMap[K, V]) -> WgMap[K, V] {
+  let mut out = m
+  for i in 0..<other.keys.len() { out = map_put(out, other.keys[i], other.values[i]) }
+  out
+}
+
+pub fn map_items[K, V](m: WgMap[K, V]) -> Array[(K, V)] {
+  let mut out: Array[(K, V)] = []
+  for i in 0..<m.keys.len() { out = out.push((m.keys[i], m.values[i])) }
+  out
+}
+
+pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { m.keys }
+
+pub fn map_iter[K, V](m: WgMap[K, V]) -> WgIter[(K, V)] { keyed(map_items(m)) }
+
+pub fn map_entries[K, V](m: WgMap[K, V]) -> WgIter[(K, V)] { keyed(map_items(m)) }
+
+pub fn map_keys[K, V](m: WgMap[K, V]) -> WgIter[K] { keyed(m.keys) }
+
+pub fn map_values[K, V](m: WgMap[K, V]) -> WgIter[V] { keyed(m.values) }
+
+pub fn map_contains_value[K, V](m: WgMap[K, V], v: V) -> Bool { array_contains(m.values, v) }
+
+pub fn map_filter[K, V](m: WgMap[K, V], f: fn(K, V) -> Bool) -> WgMap[K, V] {
+  let mut keys: Array[K] = []
+  let mut values: Array[V] = []
+  for i in 0..<m.keys.len() {
+    if f(m.keys[i], m.values[i]) {
+      keys = keys.push(m.keys[i])
+      values = values.push(m.values[i])
+    }
+  }
+  WgMap { keys: keys, values: values }
+}
+
+pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U) -> WgMap[K, U] {
+  let mut values: Array[U] = []
+  for v in m.values { values = values.push(f(v)) }
+  WgMap { keys: m.keys, values: values }
+}
+
+pub fn map_min_key[K, V](m: WgMap[K, V]) -> Option[K] { array_first(m.keys) }
+
+pub fn map_max_key[K, V](m: WgMap[K, V]) -> Option[K] { array_last(m.keys) }
+
+pub fn map_min[K, V](m: WgMap[K, V]) -> Option[(K, V)] { array_first(map_items(m)) }
+
+pub fn map_max[K, V](m: WgMap[K, V]) -> Option[(K, V)] { array_last(map_items(m)) }
+
+// ---- Set -------------------------------------------------------------------
+
+pub fn set_new[T]() -> WgSet[T] { WgSet { items: [] } }
+
+pub fn set_len[T](s: WgSet[T]) -> Int { s.items.len() }
+
+pub fn set_is_empty[T](s: WgSet[T]) -> Bool { s.items.len() == 0 }
+
+pub fn set_contains[T](s: WgSet[T], x: T) -> Bool { search(s.items, x) >= 0 }
+
+pub fn set_insert[T](s: WgSet[T], x: T) -> WgSet[T] {
+  let i = search(s.items, x)
+  if i >= 0 { s } else { WgSet { items: insert_at(s.items, 0 - i - 1, x) } }
+}
+
+pub fn set_remove[T](s: WgSet[T], x: T) -> WgSet[T] {
+  let i = search(s.items, x)
+  if i >= 0 { WgSet { items: remove_index(s.items, i) } } else { s }
+}
+
+pub fn set_items[T](s: WgSet[T]) -> Array[T] { s.items }
+
+// The items of `for x in s`: the keys of a `Map`, the items of the rest.
+pub fn set_for_items[T](s: WgSet[T]) -> Array[T] { s.items }
+
+pub fn set_iter[T](s: WgSet[T]) -> WgIter[T] { keyed(s.items) }
+
+pub fn set_to_array[T](s: WgSet[T]) -> Array[T] { s.items }
+
+pub fn set_min[T](s: WgSet[T]) -> Option[T] { array_first(s.items) }
+
+pub fn set_max[T](s: WgSet[T]) -> Option[T] { array_last(s.items) }
+
+pub fn set_union[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
+  let mut out = s
+  for x in t.items { out = set_insert(out, x) }
+  out
+}
+
+pub fn set_intersection[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
+  let mut out: Array[T] = []
+  for x in s.items {
+    if set_contains(t, x) { out = out.push(x) }
+  }
+  WgSet { items: out }
+}
+
+pub fn set_difference[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
+  let mut out: Array[T] = []
+  for x in s.items {
+    if !set_contains(t, x) { out = out.push(x) }
+  }
+  WgSet { items: out }
+}
+
+pub fn set_is_subset[T](s: WgSet[T], t: WgSet[T]) -> Bool {
+  for x in s.items {
+    if !set_contains(t, x) { return false }
+  }
+  true
+}
+
+pub fn set_is_superset[T](s: WgSet[T], t: WgSet[T]) -> Bool { set_is_subset(t, s) }
+
+pub fn set_is_disjoint[T](s: WgSet[T], t: WgSet[T]) -> Bool { set_intersection(s, t).items.len() == 0 }
+
+// ---- Deque -----------------------------------------------------------------
+
+pub fn deque_new[T]() -> WgDeque[T] { WgDeque { items: [] } }
+
+pub fn deque_len[T](d: WgDeque[T]) -> Int { d.items.len() }
+
+pub fn deque_is_empty[T](d: WgDeque[T]) -> Bool { d.items.len() == 0 }
+
+pub fn deque_push_back[T](d: WgDeque[T], x: T) -> WgOr[WgDeque[T]] {
+  if intrinsic_value_nests(x) { WgOk(WgDeque { items: d.items.push(x) }) } else { nested(x, d) }
+}
+
+pub fn deque_push_front[T](d: WgDeque[T], x: T) -> WgOr[WgDeque[T]] {
+  if intrinsic_value_nests(x) { WgOk(WgDeque { items: insert_at(d.items, 0, x) }) } else { nested(x, d) }
+}
+
+pub fn deque_pop_front[T](d: WgDeque[T]) -> Option[(T, WgDeque[T])] {
+  let n = d.items.len()
+  if n == 0 { None } else { Some((d.items[0], WgDeque { items: range_of(d.items, 1, n) })) }
+}
+
+pub fn deque_pop_back[T](d: WgDeque[T]) -> Option[(T, WgDeque[T])] {
+  let n = d.items.len()
+  if n == 0 { None } else { Some((d.items[n - 1], WgDeque { items: range_of(d.items, 0, n - 1) })) }
+}
+
+pub fn deque_front[T](d: WgDeque[T]) -> Option[T] { array_first(d.items) }
+
+pub fn deque_back[T](d: WgDeque[T]) -> Option[T] { array_last(d.items) }
+
+pub fn deque_get[T](d: WgDeque[T], i: Int) -> Option[T] { array_get(d.items, i) }
+
+pub fn deque_items[T](d: WgDeque[T]) -> Array[T] { d.items }
+
+pub fn deque_for_items[T](d: WgDeque[T]) -> Array[T] { d.items }
+
+pub fn deque_iter[T](d: WgDeque[T]) -> WgIter[T] { array_iter(d.items) }
+
+// ---- Iterator: a lazy recipe, as the evaluator's `Pipeline` ----------------
+
+// The first item and the iterator of the rest, or `None`.
+pub fn iter_pull[T](it: WgIter[T]) -> Option[(T, WgIter[T])] {
+  let next = it.next
+  next()
+}
+
+// The rest of a traversal: only pulled again, never inspected.
+fn iter_rest[T](next: fn() -> Option[(T, WgIter[T])]) -> WgIter[T] {
+  WgIter { next: next, bound: -1, back: None }
+}
+
+fn iter_empty[T]() -> WgIter[T] {
+  WgIter { next: fn() -> Option[(T, WgIter[T])] { None }, bound: 0, back: None }
+}
+
+fn iter_from[T](xs: Array[T], i: Int) -> WgIter[T] {
+  WgIter {
+    next: fn() { if i < xs.len() { Some((xs[i], iter_from(xs, i + 1))) } else { None } },
+    bound: xs.len() - i,
+    back: Some(fn() { iter_from(array_reverse(range_of(xs, i, xs.len())), 0) }),
+  }
+}
+
+// An adapter of `it` that keeps its upper bound and has no lazy reverse.
+fn iter_stage[T, U](it: WgIter[T], next: fn() -> Option[(U, WgIter[U])]) -> WgIter[U] {
+  WgIter { next: next, bound: it.bound, back: None }
+}
+
+// The evaluator's `take`/`skip` bounds: `n` items at most, or `n` fewer.
+fn bound_take(bound: Int, n: Int) -> Int { if bound < 0 { n } else { int_min(bound, n) } }
+
+fn bound_skip(bound: Int, n: Int) -> Int { if bound < 0 { -1 } else { int_max(bound - n, 0) } }
+
+pub fn iter_collect[T](it: WgIter[T]) -> Array[T] {
+  let mut out: Array[T] = []
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        out = out.push(x)
+        cur = rest
+      },
+      None => { return out },
+    }
+  }
+  out
+}
+
+pub fn iter_count[T](it: WgIter[T]) -> Int {
+  let mut n = 0
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((_, rest)) => {
+        n += 1
+        cur = rest
+      },
+      None => { return n },
+    }
+  }
+  n
+}
+
+pub fn iter_map[T, U](it: WgIter[T], f: fn(T) -> U) -> WgIter[U] {
+  WgIter {
+    next: fn() {
+      match iter_pull(it) {
+        Some((x, rest)) => Some((f(x), iter_map(rest, f))),
+        None => None,
+      }
+    },
+    bound: it.bound,
+    back: match it.back {
+      Some(back) => Some(fn() { iter_map(back(), f) }),
+      None => None,
+    },
+  }
+}
+
+fn filter_next[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[(T, WgIter[T])] {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if f(x) { return Some((x, iter_filter(rest, f))) }
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+
+pub fn iter_filter[T](it: WgIter[T], f: fn(T) -> Bool) -> WgIter[T] {
+  WgIter {
+    next: fn() { filter_next(it, f) },
+    bound: it.bound,
+    back: match it.back {
+      Some(back) => Some(fn() { iter_filter(back(), f) }),
+      None => None,
+    },
+  }
+}
+
+fn filter_map_next[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> Option[(U, WgIter[U])] {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        match f(x) {
+          Some(y) => { return Some((y, iter_filter_map(rest, f))) },
+          None => {},
+        }
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+
+pub fn iter_filter_map[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> WgIter[U] {
+  WgIter {
+    next: fn() { filter_map_next(it, f) },
+    bound: it.bound,
+    back: match it.back {
+      Some(back) => Some(fn() { iter_filter_map(back(), f) }),
+      None => None,
+    },
+  }
+}
+
+// The items of `inner`, then those of `f` over the rest of `outer`.
+fn flat_next[T, U](inner: WgIter[U], outer: WgIter[T], f: fn(T) -> WgIter[U]) -> Option[(U, WgIter[U])] {
+  let mut items = inner
+  let mut cur = outer
+  while true {
+    match iter_pull(items) {
+      Some((y, rest)) => {
+        let more = cur
+        return Some((y, iter_rest(fn() { flat_next(rest, more, f) })))
+      },
+      None => {},
+    }
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        items = f(x)
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+
+pub fn iter_flat_map[T, U](it: WgIter[T], f: fn(T) -> WgIter[U]) -> WgIter[U] {
+  WgIter { next: fn() { flat_next(iter_empty(), it, f) }, bound: -1, back: None }
+}
+
+fn enumerate_from[T](it: WgIter[T], i: Int) -> WgIter[(Int, T)] {
+  iter_stage(it, fn() {
+    match iter_pull(it) {
+      Some((x, rest)) => Some(((i, x), enumerate_from(rest, i + 1))),
+      None => None,
+    }
+  })
+}
+
+pub fn iter_enumerate[T](it: WgIter[T]) -> WgIter[(Int, T)] { enumerate_from(it, 0) }
+
+pub fn iter_any[T](it: WgIter[T], f: fn(T) -> Bool) -> Bool {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if f(x) { return true }
+        cur = rest
+      },
+      None => { return false },
+    }
+  }
+  false
+}
+
+pub fn iter_all[T](it: WgIter[T], f: fn(T) -> Bool) -> Bool {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if !f(x) { return false }
+        cur = rest
+      },
+      None => { return true },
+    }
+  }
+  true
+}
+
+pub fn iter_find[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[T] {
+  match filter_next(it, f) {
+    Some((x, _)) => Some(x),
+    None => None,
+  }
+}
+
+pub fn iter_find_map[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> Option[U] {
+  match filter_map_next(it, f) {
+    Some((y, _)) => Some(y),
+    None => None,
+  }
+}
+
+pub fn iter_position[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
+  let mut i = 0
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if f(x) { return Some(i) }
+        i += 1
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+
+pub fn iter_fold[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U) -> U {
+  let mut acc = init
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        acc = f(acc, x)
+        cur = rest
+      },
+      None => { return acc },
+    }
+  }
+  acc
+}
+
+pub fn iter_reduce[T](it: WgIter[T], f: fn(T, T) -> T) -> Option[T] {
+  match iter_pull(it) {
+    Some((x, rest)) => Some(iter_fold(rest, x, f)),
+    None => None,
+  }
+}
+
+pub fn iter_for_each[T](it: WgIter[T], f: fn(T) -> Unit) -> Unit {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        f(x)
+        cur = rest
+      },
+      None => { return },
+    }
+  }
+}
+
+pub fn iter_first[T](it: WgIter[T]) -> Option[T] {
+  match iter_pull(it) {
+    Some((x, _)) => Some(x),
+    None => None,
+  }
+}
+
+pub fn iter_last[T](it: WgIter[T]) -> Option[T] {
+  let mut last = None
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        last = Some(x)
+        cur = rest
+      },
+      None => { return last },
+    }
+  }
+  last
+}
+
+// `it` after `n` items, pulling them only when the result is pulled.
+fn skip_next[T](it: WgIter[T], n: Int) -> Option[(T, WgIter[T])] {
+  let mut cur = it
+  let mut left = n
+  while left > 0 {
+    match iter_pull(cur) {
+      Some((_, rest)) => {
+        cur = rest
+        left -= 1
+      },
+      None => { return None },
+    }
+  }
+  iter_pull(cur)
+}
+
+pub fn iter_nth[T](it: WgIter[T], n: Int) -> WgOr[Option[T]] {
+  if n < 0 {
+    count_error("nth")
+  } else {
+    match skip_next(it, n) {
+      Some((x, _)) => WgOk(Some(x)),
+      None => WgOk(None),
+    }
+  }
+}
+
+// `rev()` buffers the items on the first pull, unless the source reverses
+// lazily (ADR 0288, `cursor::Cursor::new`).
+pub fn iter_rev[T](it: WgIter[T]) -> WgIter[T] {
+  match it.back {
+    Some(back) => {
+      let r = back()
+      WgIter { next: r.next, bound: it.bound, back: None }
+    },
+    None => iter_stage(it, fn() { iter_pull(array_iter(array_reverse(iter_collect(it)))) }),
+  }
+}
+
+fn take_from[T](it: WgIter[T], n: Int) -> WgIter[T] {
+  WgIter {
+    next: fn() {
+      if n <= 0 {
+        None
+      } else {
+        match iter_pull(it) {
+          Some((x, rest)) => Some((x, take_from(rest, n - 1))),
+          None => None,
+        }
+      }
+    },
+    bound: bound_take(it.bound, n),
+    back: None,
+  }
+}
+
+pub fn iter_take[T](it: WgIter[T], n: Int) -> WgOr[WgIter[T]] {
+  if n < 0 { count_error("take") } else { WgOk(take_from(it, n)) }
+}
+
+pub fn iter_skip[T](it: WgIter[T], n: Int) -> WgOr[WgIter[T]] {
+  if n < 0 {
+    count_error("skip")
+  } else {
+    WgOk(WgIter { next: fn() { skip_next(it, n) }, bound: bound_skip(it.bound, n), back: None })
+  }
+}
+
+pub fn iter_take_while[T](it: WgIter[T], f: fn(T) -> Bool) -> WgIter[T] {
+  iter_stage(it, fn() {
+    match iter_pull(it) {
+      Some((x, rest)) => if f(x) { Some((x, iter_take_while(rest, f))) } else { None },
+      None => None,
+    }
+  })
+}
+
+fn skip_while_next[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[(T, WgIter[T])] {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if !f(x) { return Some((x, rest)) }
+        cur = rest
+      },
+      None => { return None },
+    }
+  }
+  None
+}
+
+pub fn iter_skip_while[T](it: WgIter[T], f: fn(T) -> Bool) -> WgIter[T] {
+  iter_stage(it, fn() { skip_while_next(it, f) })
+}
+
+fn chain_next[T](it: WgIter[T], other: WgIter[T]) -> Option[(T, WgIter[T])] {
+  match iter_pull(it) {
+    Some((x, rest)) => Some((x, iter_rest(fn() { chain_next(rest, other) }))),
+    None => iter_pull(other),
+  }
+}
+
+pub fn iter_chain[T](it: WgIter[T], other: WgIter[T]) -> WgIter[T] {
+  WgIter { next: fn() { chain_next(it, other) }, bound: -1, back: None }
+}
+
+// At most `left` pairs when the right side has an upper bound: the left
+// side is never pulled past it (`cursor::upper_bound`).
+fn zip_next[T, U](it: WgIter[T], other: WgIter[U], left: Int) -> Option[((T, U), WgIter[(T, U)])] {
+  if left == 0 { return None }
+  match iter_pull(it) {
+    Some((x, rest)) => match iter_pull(other) {
+      Some((y, more)) => {
+        let n = if left > 0 { left - 1 } else { left }
+        Some(((x, y), iter_rest(fn() { zip_next(rest, more, n) })))
+      },
+      None => None,
+    },
+    None => None,
+  }
+}
+
+pub fn iter_zip[T, U](it: WgIter[T], other: WgIter[U]) -> WgIter[(T, U)] {
+  WgIter { next: fn() { zip_next(it, other, other.bound) }, bound: -1, back: None }
+}
+
+pub fn iter_min_by_key[T, K](it: WgIter[T], f: fn(T) -> K) -> Option[T] {
+  match iter_pull(it) {
+    None => None,
+    Some((first, rest)) => {
+      let mut best = first
+      let mut key = f(first)
+      let mut cur = rest
+      while true {
+        match iter_pull(cur) {
+          Some((x, more)) => {
+            let k = f(x)
+            if intrinsic_value_cmp(k, key) < 0 {
+              best = x
+              key = k
+            }
+            cur = more
+          },
+          None => { return Some(best) },
+        }
+      }
+      Some(best)
+    },
+  }
+}
+
+pub fn iter_max_by_key[T, K](it: WgIter[T], f: fn(T) -> K) -> Option[T] {
+  match iter_pull(it) {
+    None => None,
+    Some((first, rest)) => {
+      let mut best = first
+      let mut key = f(first)
+      let mut cur = rest
+      while true {
+        match iter_pull(cur) {
+          Some((x, more)) => {
+            let k = f(x)
+            if intrinsic_value_cmp(k, key) > 0 {
+              best = x
+              key = k
+            }
+            cur = more
+          },
+          None => { return Some(best) },
+        }
+      }
+      Some(best)
+    },
+  }
+}
+
+pub fn iter_to_sorted_set[T](it: WgIter[T]) -> WgSet[T] {
+  let mut out: WgSet[T] = WgSet { items: [] }
+  for x in iter_collect(it) { out = set_insert(out, x) }
+  out
+}
+
+pub fn iter_to_deque[T](it: WgIter[T]) -> WgDeque[T] { WgDeque { items: iter_collect(it) } }
+
+pub fn iter_counts[T](it: WgIter[T]) -> WgMap[T, Int] {
+  let mut out: WgMap[T, Int] = WgMap { keys: [], values: [] }
+  for x in iter_collect(it) { out = map_put(out, x, map_get_or(out, x, 0) + 1) }
+  out
+}
+
+pub fn iter_partition[T](it: WgIter[T], f: fn(T) -> Bool) -> (Array[T], Array[T]) {
+  let mut yes: Array[T] = []
+  let mut no: Array[T] = []
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if f(x) { yes = yes.push(x) } else { no = no.push(x) }
+        cur = rest
+      },
+      None => { return (yes, no) },
+    }
+  }
+  (yes, no)
+}
+
+// ---- assert ----------------------------------------------------------------
+
+pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {
+  "SHK-R003 assertion failed: left " + op + " right; left: " + preview(intrinsic_value_text(left)) + ", right: " + preview(intrinsic_value_text(right))
+}
+
+// ---- BinaryHeap: a sorted array, best first --------------------------------
+
+pub struct WgHeap[T] {
+  min: Bool,
+  items: Array[T],
+}
+
+pub fn heap_min[T]() -> WgHeap[T] { WgHeap { min: true, items: [] } }
+
+pub fn heap_max[T]() -> WgHeap[T] { WgHeap { min: false, items: [] } }
+
+pub fn heap_len[T](h: WgHeap[T]) -> Int { h.items.len() }
+
+pub fn heap_is_empty[T](h: WgHeap[T]) -> Bool { h.items.len() == 0 }
+
+// Insert after every element that is at least as good.
+pub fn heap_push[T](h: WgHeap[T], x: T) -> WgOr[WgHeap[T]] {
+  if !intrinsic_value_nests(x) { return nested(x, h) }
+  let sign = if h.min { 1 } else { -1 }
+  let mut lo = 0
+  let mut hi = h.items.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if sign * intrinsic_value_cmp(h.items[mid], x) <= 0 { lo = mid + 1 } else { hi = mid }
+  }
+  WgOk(WgHeap { min: h.min, items: insert_at(h.items, lo, x) })
+}
+
+pub fn heap_pop[T](h: WgHeap[T]) -> Option[(T, WgHeap[T])] {
+  let n = h.items.len()
+  if n == 0 { None } else { Some((h.items[0], WgHeap { min: h.min, items: range_of(h.items, 1, n) })) }
+}
+
+pub fn heap_peek[T](h: WgHeap[T]) -> Option[T] { array_first(h.items) }
+
+// ---- Quantity --------------------------------------------------------------
+
+pub fn intrinsic_f64_exp_fixed(x: F64, digits: Int) -> String { "" }
+
+// `digits` significant digits, in fixed notation for exponents -4..digits.
+fn significant(x: F64, digits: Int) -> String {
+  let scientific = intrinsic_f64_exp_fixed(x, digits - 1)
+  match string_split_once(scientific, "e") {
+    None => scientific,
+    Some((_, exponent)) => {
+      let e = option_unwrap_or(string_to_int(exponent), 0)
+      if e >= -4 && e < digits { intrinsic_f64_fixed(x, digits - 1 - e) } else { scientific }
+    },
+  }
+}
+
+pub fn quantity_format(value: F64, symbol: String, digits: Int) -> WgOr[String] {
+  if digits < 1 || digits > 17 {
+    WgFail("SHK-R007 expected 1..17 significant digits")
+  } else {
+    WgOk(significant(value, digits) + " " + symbol)
+  }
+}
+
+// ---- ranges as values ------------------------------------------------------
+
+// `i..=hi` upward, or downward to `hi` when `down`, never stepping past it.
+fn range_walk(i: Int, hi: Int, down: Bool) -> WgIter[Int] {
+  iter_rest(fn() {
+    if down && i > hi {
+      Some((i, range_walk(i - 1, hi, down)))
+    } else if !down && i < hi {
+      Some((i, range_walk(i + 1, hi, down)))
+    } else {
+      Some((i, iter_empty()))
+    }
+  })
+}
+
+// `lo..=hi`: empty when `lo > hi`; the count is unbounded past `Int.MAX`.
+fn range_of_ints(lo: Int, hi: Int) -> WgIter[Int] {
+  if lo > hi { return iter_empty() }
+  let up = range_walk(lo, hi, false)
+  let fits = if lo >= 0 { hi - lo < 9223372036854775807 } else { hi < lo + 9223372036854775807 }
+  let bound = if fits { hi - lo + 1 } else { -1 }
+  WgIter { next: up.next, bound: bound, back: Some(fn() { range_walk(hi, lo, true) }) }
+}
+
+pub fn range_exclusive(lo: Int, hi: Int) -> WgIter[Int] {
+  if lo >= hi { iter_empty() } else { range_of_ints(lo, hi - 1) }
+}
+
+pub fn range_inclusive(lo: Int, hi: Int) -> WgIter[Int] { range_of_ints(lo, hi) }
+
+// ---- Bytes (pure UTF-8 encoding/validation, ADR 0290) ----------------------
+
+pub fn bytes_utf8(text: String) -> Result[Array[Int], String] {
+  let n = text.byte_len()
+  if n > 16777216 { return Err("byte limit exceeded") }
+  let mut out: Array[Int] = []
+  let mut i = 0
+  while i < n {
+    out = out.push(intrinsic_str_byte(text, i))
+    i += 1
+  }
+  Ok(out)
+}
+
+fn is_cont(b: Int) -> Bool { b >= 128 && b <= 191 }
+
+pub fn bytes_from_utf8(data: Array[Int]) -> Result[String, String] {
+  let n = data.len()
+  if n > 16777216 { return Err("byte limit exceeded") }
+  let mut i = 0
+  while i < n {
+    let b = data[i]
+    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    i += 1
+  }
+  i = 0
+  while i < n {
+    let b0 = data[i]
+    if b0 < 128 {
+      i += 1
+    } else if b0 >= 194 && b0 <= 223 {
+      if i + 1 >= n || !is_cont(data[i + 1]) { return Err("invalid UTF-8") }
+      i += 2
+    } else if b0 >= 224 && b0 <= 239 {
+      if i + 2 >= n { return Err("invalid UTF-8") }
+      let b1 = data[i + 1]
+      let b2 = data[i + 2]
+      if !is_cont(b1) || !is_cont(b2) { return Err("invalid UTF-8") }
+      if b0 == 224 && b1 < 160 { return Err("invalid UTF-8") }
+      if b0 == 237 && b1 >= 160 { return Err("invalid UTF-8") }
+      i += 3
+    } else if b0 >= 240 && b0 <= 244 {
+      if i + 3 >= n { return Err("invalid UTF-8") }
+      let b1 = data[i + 1]
+      let b2 = data[i + 2]
+      let b3 = data[i + 3]
+      if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) { return Err("invalid UTF-8") }
+      if b0 == 240 && b1 < 144 { return Err("invalid UTF-8") }
+      if b0 == 244 && b1 >= 144 { return Err("invalid UTF-8") }
+      i += 4
+    } else {
+      return Err("invalid UTF-8")
+    }
+  }
+  Ok(intrinsic_str_from_bytes(data))
+}
+
+// ---- Json host boundary (ADR 0290) -----------------------------------------
+
+pub fn intrinsic_json_quote_string(s: String) -> String { "" }
+
+pub fn json_encode_string(s: String) -> Result[String, String] {
+  if s.byte_len() > 16777216 { return Err("output exceeds 16 MiB") }
+  let quoted = intrinsic_json_quote_string(s)
+  if quoted.byte_len() == 0 { Err("output exceeds 16 MiB") } else { Ok(quoted) }
+}
+
+// ---- Regex host boundary (ADR 0290) ----------------------------------------
+
+pub fn intrinsic_regex_exec(op: Int, a: String, b: String, c: String, n: Int) -> Int { 0 }
+pub fn intrinsic_regex_int() -> Int { 0 }
+pub fn intrinsic_regex_str() -> String { "" }
+
+fn regex_read_strings() -> Array[String] {
+  let count = intrinsic_regex_int()
+  let mut out: Array[String] = []
+  let mut i = 0
+  while i < count {
+    out = out.push(intrinsic_regex_str())
+    i += 1
+  }
+  out
+}
+
+fn regex_read_span() -> (String, Int, Int, Int, Int) {
+  let text = intrinsic_regex_str()
+  let start = intrinsic_regex_int()
+  let end = intrinsic_regex_int()
+  let byte_start = intrinsic_regex_int()
+  let byte_end = intrinsic_regex_int()
+  (text, start, end, byte_start, byte_end)
+}
+
+fn regex_read_groups() -> Array[Option[String]] {
+  let count = intrinsic_regex_int()
+  let mut out: Array[Option[String]] = []
+  let mut i = 0
+  while i < count {
+    let present = intrinsic_regex_int()
+    if present != 0 {
+      out = out.push(Some(intrinsic_regex_str()))
+    } else {
+      out = out.push(None)
+    }
+    i += 1
+  }
+  out
+}
+
+pub fn regex_escape(literal: String) -> Result[String, String] {
+  if intrinsic_regex_exec(0, literal, "", "", 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    Ok(intrinsic_regex_str())
+  }
+}
+
+pub fn regex_is_match(pattern: String, text: String) -> Result[Bool, String] {
+  let st = intrinsic_regex_exec(1, pattern, text, "", 0)
+  if st == 0 { Err(intrinsic_regex_str()) } else { Ok(st == 2) }
+}
+
+pub fn regex_find(pattern: String, text: String) -> Result[Option[String], String] {
+  let st = intrinsic_regex_exec(2, pattern, text, "", 0)
+  if st == 0 {
+    Err(intrinsic_regex_str())
+  } else if st == 1 {
+    Ok(None)
+  } else {
+    Ok(Some(intrinsic_regex_str()))
+  }
+}
+
+pub fn regex_find_all(pattern: String, text: String) -> Result[Array[String], String] {
+  if intrinsic_regex_exec(3, pattern, text, "", 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    Ok(regex_read_strings())
+  }
+}
+
+pub fn regex_find_span(pattern: String, text: String) -> Result[Option[(String, Int, Int, Int, Int)], String] {
+  let st = intrinsic_regex_exec(4, pattern, text, "", 0)
+  if st == 0 {
+    Err(intrinsic_regex_str())
+  } else if st == 1 {
+    Ok(None)
+  } else {
+    Ok(Some(regex_read_span()))
+  }
+}
+
+pub fn regex_find_all_spans(pattern: String, text: String) -> Result[Array[(String, Int, Int, Int, Int)], String] {
+  if intrinsic_regex_exec(5, pattern, text, "", 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    let count = intrinsic_regex_int()
+    let mut out: Array[(String, Int, Int, Int, Int)] = []
+    let mut i = 0
+    while i < count {
+      out = out.push(regex_read_span())
+      i += 1
+    }
+    Ok(out)
+  }
+}
+
+pub fn regex_replace(pattern: String, text: String, replacement: String) -> Result[String, String] {
+  if intrinsic_regex_exec(6, pattern, text, replacement, 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    Ok(intrinsic_regex_str())
+  }
+}
+
+pub fn regex_replace_all(pattern: String, text: String, replacement: String) -> Result[String, String] {
+  if intrinsic_regex_exec(7, pattern, text, replacement, 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    Ok(intrinsic_regex_str())
+  }
+}
+
+pub fn regex_replace_expand(pattern: String, text: String, template: String) -> Result[String, String] {
+  if intrinsic_regex_exec(8, pattern, text, template, 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    Ok(intrinsic_regex_str())
+  }
+}
+
+pub fn regex_replace_all_expand(pattern: String, text: String, template: String) -> Result[String, String] {
+  if intrinsic_regex_exec(9, pattern, text, template, 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    Ok(intrinsic_regex_str())
+  }
+}
+
+pub fn regex_segments(pattern: String, text: String) -> Result[(Array[(String, Array[Option[String]])], String), String] {
+  if intrinsic_regex_exec(10, pattern, text, "", 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    let count = intrinsic_regex_int()
+    let mut pieces: Array[(String, Array[Option[String]])] = []
+    let mut i = 0
+    while i < count {
+      let gap = intrinsic_regex_str()
+      let groups = regex_read_groups()
+      pieces = pieces.push((gap, groups))
+      i += 1
+    }
+    let tail = intrinsic_regex_str()
+    Ok((pieces, tail))
+  }
+}
+
+pub fn regex_capture(pattern: String, text: String, group: Int) -> Result[Option[String], String] {
+  let st = intrinsic_regex_exec(11, pattern, text, "", group)
+  if st == 0 {
+    Err(intrinsic_regex_str())
+  } else if st == 1 {
+    Ok(None)
+  } else {
+    Ok(Some(intrinsic_regex_str()))
+  }
+}
+
+pub fn regex_capture_named(pattern: String, text: String, name: String) -> Result[Option[String], String] {
+  let st = intrinsic_regex_exec(12, pattern, text, name, 0)
+  if st == 0 {
+    Err(intrinsic_regex_str())
+  } else if st == 1 {
+    Ok(None)
+  } else {
+    Ok(Some(intrinsic_regex_str()))
+  }
+}
+
+pub fn regex_captures(pattern: String, text: String) -> Result[Option[Array[Option[String]]], String] {
+  let st = intrinsic_regex_exec(13, pattern, text, "", 0)
+  if st == 0 {
+    Err(intrinsic_regex_str())
+  } else if st == 1 {
+    Ok(None)
+  } else {
+    Ok(Some(regex_read_groups()))
+  }
+}
+
+pub fn regex_captures_all(pattern: String, text: String) -> Result[Array[Array[Option[String]]], String] {
+  if intrinsic_regex_exec(14, pattern, text, "", 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    let count = intrinsic_regex_int()
+    let mut out: Array[Array[Option[String]]] = []
+    let mut i = 0
+    while i < count {
+      out = out.push(regex_read_groups())
+      i += 1
+    }
+    Ok(out)
+  }
+}
+
+pub fn regex_split(pattern: String, text: String) -> Result[Array[String], String] {
+  if intrinsic_regex_exec(15, pattern, text, "", 0) == 0 {
+    Err(intrinsic_regex_str())
+  } else {
+    Ok(regex_read_strings())
+  }
+}
+
+// ---- Crypto host boundary (ADR 0290) ---------------------------------------
+
+pub fn intrinsic_crypto_exec(op: Int, a: Array[Int], b: Array[Int], c: Array[Int], d: Array[Int], n: Int) -> Int { 0 }
+pub fn intrinsic_crypto_bytes() -> Array[Int] { [] }
+pub fn intrinsic_crypto_error() -> String { "" }
+
+fn crypto_bytes_op(op: Int, a: Array[Int], b: Array[Int], c: Array[Int], d: Array[Int], n: Int) -> Result[Array[Int], String] {
+  if intrinsic_crypto_exec(op, a, b, c, d, n) == 0 {
+    Err(intrinsic_crypto_error())
+  } else {
+    Ok(intrinsic_crypto_bytes())
+  }
+}
+
+fn crypto_bool_op(op: Int, a: Array[Int], b: Array[Int], c: Array[Int], d: Array[Int], n: Int) -> Result[Bool, String] {
+  let st = intrinsic_crypto_exec(op, a, b, c, d, n)
+  if st == 0 { Err(intrinsic_crypto_error()) } else { Ok(st == 2) }
+}
+
+pub fn crypto_hmac_sha256(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(0, key, message, [], [], 0)
+}
+
+pub fn crypto_hmac_sha256_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  crypto_bool_op(1, key, message, tag, [], 0)
+}
+
+pub fn crypto_hmac_sha512(key: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(2, key, message, [], [], 0)
+}
+
+pub fn crypto_hmac_sha512_verify(key: Array[Int], message: Array[Int], tag: Array[Int]) -> Result[Bool, String] {
+  crypto_bool_op(3, key, message, tag, [], 0)
+}
+
+pub fn crypto_hkdf_sha256(ikm: Array[Int], salt: Array[Int], info: Array[Int], length: Int) -> Result[Array[Int], String] {
+  crypto_bytes_op(4, ikm, salt, info, [], length)
+}
+
+pub fn crypto_aes256gcm_seal(key: Array[Int], nonce: Array[Int], aad: Array[Int], plaintext: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(5, key, nonce, aad, plaintext, 0)
+}
+
+pub fn crypto_aes256gcm_open(key: Array[Int], nonce: Array[Int], aad: Array[Int], ciphertext: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(6, key, nonce, aad, ciphertext, 0)
+}
+
+pub fn crypto_ed25519_public(seed: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(7, seed, [], [], [], 0)
+}
+
+pub fn crypto_ed25519_sign(seed: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(8, seed, message, [], [], 0)
+}
+
+pub fn crypto_ed25519_verify(public_key: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
+  crypto_bool_op(9, public_key, message, signature, [], 0)
+}
+
+pub fn crypto_password_hash(password: Array[Int], salt: Array[Int]) -> Result[Array[Int], String] {
+  crypto_bytes_op(10, password, salt, [], [], 0)
+}
+
+pub fn crypto_password_verify(password: Array[Int], salt: Array[Int], digest: Array[Int]) -> Result[Bool, String] {
+  crypto_bool_op(11, password, salt, digest, [], 0)
+}

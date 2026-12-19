@@ -10,17 +10,31 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use shiki_interpreter::Checked;
 use shiki_syntax::{Diagnostic, Fallible, Program, Span};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, sync::LazyLock};
 
-const RUNTIME: &str = concat!(
-    include_str!("javascript/runtime.mjs"),
-    include_str!("javascript/basics.mjs"),
-    include_str!("javascript/queue.mjs"),
-    include_str!("javascript/soa.mjs"),
-    include_str!("javascript/views.mjs"),
-    include_str!("javascript/science.mjs"),
-    include_str!("javascript/fmath.mjs")
-);
+/// Strip a trailing `export { ... };` block from helper `.mjs` files when
+/// concatenating them into a single-file runtime bundle, preserving one
+/// trailing newline.
+pub(crate) fn strip_esm_export(src: &str) -> &str {
+    match src.find("\nexport {") {
+        Some(idx) => &src[..=src[..idx].trim_end_matches('\n').len()],
+        None => src,
+    }
+}
+
+static RUNTIME: LazyLock<String> = LazyLock::new(|| {
+    let mut s = concat!(
+        include_str!("javascript/runtime.mjs"),
+        include_str!("javascript/basics.mjs"),
+        include_str!("javascript/queue.mjs"),
+        include_str!("javascript/soa.mjs"),
+        include_str!("javascript/views.mjs"),
+        include_str!("javascript/science.mjs"),
+    )
+    .to_owned();
+    s.push_str(strip_esm_export(include_str!("javascript/fmath.mjs")));
+    s
+});
 
 #[derive(PartialEq)]
 pub enum Mode<'a> {

@@ -305,9 +305,12 @@ fn verifier_rejects_multiple_logical_sites_and_perform_in_tail_loop() {
 
     let (mut p, _) = optimize_program(&lower(SUM), &OptConfig::default()).unwrap();
     let span = p.functions[0].signature.item.span;
-    p.operations.push(Named {
-        name: "Console.print".into(),
-        span,
+    p.operations.push(shiki_interpreter::ir::Operation {
+        signature: None,
+        item: Named {
+            name: "Console.print".into(),
+            span,
+        },
     });
     let eff = EffectOpId(p.operations.len() - 1);
     p.functions[0].signature.effects.operations.insert(eff);

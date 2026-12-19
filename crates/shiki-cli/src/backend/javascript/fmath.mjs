@@ -944,3 +944,8 @@ function fmaF64(x, y, z) {
   r *= 2 ** scale;
   return sum < 0n ? -r : r;
 }
+
+export {
+  fmPow, fmAtan2, fmHypot, fmSin, fmCos, fmTan, fmAsin, fmAcos, fmAtan,
+  fmExp, fmLog, fmLog10, fmLog2, fmSinh, fmCosh, fmTanh, fmCbrt,
+};

@@ -41,19 +41,24 @@ pub fn roots(p: &Program<hir::Function>, traits: &hir::Traits) -> Vec<FnId> {
 /// `names`, in that order (e.g. `["main"]`). Functions and instances that
 /// they do not reach are omitted. An unknown name is unsupported.
 pub fn lower_reachable(checked: &Checked<'_>, names: &[&str]) -> Result<Program<core::Function>> {
-    let (hir, traits) = super::lower_to_hir_with_traits(checked)?;
+    let (hir, traits, deferred) = super::lower::lower_hir(checked, true, Default::default())?;
     let candidates = roots(&hir, &traits);
     let roots = names
         .iter()
         .map(|n| {
-            candidates
-                .iter()
-                .copied()
-                .find(|f| hir.functions[f.0].signature.item.name == *n)
+            // The entry module's names are `@::` qualified once it imports.
+            let named = |want: &str| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|f| hir.functions[f.0].signature.item.name == want)
+            };
+            named(n)
+                .or_else(|| named(&format!("@::{n}")))
                 .ok_or(unsupported(Span::default(), "missing root"))
         })
         .collect::<Result<Vec<_>>>()?;
-    monomorphize(&hir, &traits, &roots)
+    specialize(&hir, &traits, &roots, &deferred)
 }
 
 /// Specialize every instance reachable from `roots` (non-generic HIR
@@ -63,15 +68,17 @@ pub fn monomorphize(
     traits: &hir::Traits,
     roots: &[FnId],
 ) -> Result<Program<core::Function>> {
-    // Only `Console`'s operations, in their fixed order (#468).
-    let console = p.operations.len() == super::CONSOLE.len()
-        && p.operations
-            .iter()
-            .zip(super::CONSOLE)
-            .all(|(o, c)| o.name == c);
-    if let Some(item) = p.operations.first().filter(|_| !console) {
-        return Err(unsupported(item.span, "declaration"));
-    }
+    specialize(p, traits, roots, &Default::default())
+}
+
+/// [`monomorphize`], failing with a deferred error of lazy lowering when
+/// an instance of that function is reached.
+fn specialize(
+    p: &Program<hir::Function>,
+    traits: &hir::Traits,
+    roots: &[FnId],
+    deferred: &super::lower::Deferred,
+) -> Result<Program<core::Function>> {
     let mut m = Mono {
         hir: p,
         traits,
@@ -91,6 +98,9 @@ pub fn monomorphize(
         m.instance(r, vec![], f.signature.item.span)?;
     }
     while let Some((id, source, types)) = m.queue.pop_front() {
+        if let Some(e) = deferred.get(&source) {
+            return Err(e.clone());
+        }
         let f = &p.functions[source.0];
         let name = m.name(source, &types);
         let mut lowered = lower_function(f, &p.adts, id, &types, name, &mut m)?;
@@ -137,7 +147,7 @@ pub const MAX_TYPE_SIZE: usize = 256;
 pub const MAX_INSTANCES: usize = 4096;
 
 /// (depth, node count) of a type, both saturating past the ceilings.
-fn measure(t: &IrTy) -> (usize, usize) {
+pub(crate) fn measure(t: &IrTy) -> (usize, usize) {
     let children: Vec<&IrTy> = match t {
         IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => ts.iter().collect(),
         IrTy::Array(t) | IrTy::Slice(t) => vec![t],

@@ -2,6 +2,7 @@ pub mod javascript;
 mod native_cache;
 pub mod object;
 mod runtime_library;
+pub mod wasmgc;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};

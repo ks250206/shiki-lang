@@ -346,6 +346,7 @@ impl Repr {
             IrTy::String => Self::String,
             IrTy::Array(_) => Self::Array,
             IrTy::Slice(_) => Self::Slice,
+            IrTy::F64 | IrTy::Char => return None,
             IrTy::StrView => Self::StrView,
             IrTy::Environment(_) => Self::Environment,
             IrTy::Function(..) => Self::Closure,

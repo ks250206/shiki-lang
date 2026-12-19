@@ -310,6 +310,8 @@ fn eval_op(op: &Op, state: &[Lattice], shapes: &[DefShape]) -> Lattice {
             _ => Lattice::Bottom,
         },
         Op::Call { .. }
+        | Op::Intrinsic(..)
+        | Op::Handle(..)
         | Op::Perform(..)
         | Op::Record(_)
         | Op::Variant(..)
