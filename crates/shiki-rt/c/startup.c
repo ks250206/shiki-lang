@@ -197,12 +197,14 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
 
 #ifdef SHIKI_BENCH
 #ifdef _WIN32
-#include <windows.h>
+// Avoid <windows.h>: <winnt.h> defines BOOLEAN, colliding with Slot Kind.
+__declspec(dllimport) int __stdcall QueryPerformanceFrequency(int64_t *);
+__declspec(dllimport) int __stdcall QueryPerformanceCounter(int64_t *);
 static int64_t bench_now(void) {
-    LARGE_INTEGER t, hz;
+    int64_t t = 0, hz = 1;
     QueryPerformanceFrequency(&hz);
     QueryPerformanceCounter(&t);
-    return (int64_t)((double)t.QuadPart * 1e9 / hz.QuadPart);
+    return (int64_t)((double)t * 1e9 / (double)hz);
 }
 #else
 static int64_t bench_now(void) {
