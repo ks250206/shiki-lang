@@ -657,7 +657,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             }
             command.arg("--").args(argv);
         }
-        "wasm-gc" => {
+        "wasm-gc" | "wasm" => {
             let bytes = data
                 .as_bytes()
                 .chunks(2)
@@ -666,8 +666,33 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     _ => Err(io::Error::other("odd wasm hex length")),
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            publish(&output, &bytes)?;
-            if run {
+            if *target == "wasm" {
+                command = Command::new("wasmtime");
+                command.env_remove("SHIKI_STAGE2_HANDOFF");
+                command.args(["run", "-W", "gc=y,function-references=y,exceptions=y"]);
+                if json {
+                    command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
+                }
+                if !policy.is_empty() {
+                    // Stage 0 WASI only accepts random. Never preopen the user's
+                    // policy directory or inherit the host environment.
+                    let bytes = fs::read(policy)?;
+                    let grants: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_slice(&bytes)?;
+                    if let Some(key) = grants.keys().find(|key| *key != "random") {
+                        return Err(io::Error::other(format!(
+                            "SHK-I005 invalid policy: WASM programs take only random, not {key}"
+                        )));
+                    }
+                    if grants.get("random").and_then(serde_json::Value::as_bool) == Some(true) {
+                        command.arg("--env=SHIKI_WASI_RANDOM=1");
+                    }
+                }
+                command
+                    .arg(&output)
+                    .args(argv)
+                    .stdin(std::process::Stdio::inherit());
+            } else if run {
                 fs::create_dir(root.join("wasmgc"))?;
                 fs::create_dir(root.join("javascript"))?;
                 macro_rules! asset {
@@ -689,57 +714,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     .arg(root.join("trap.json"))
                     .arg(std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_default());
             }
-        }
-        "wasm" => {
-            fs::write(root.join("guest.rs"), data)?;
-            let result = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-                .current_dir(root)
-                .args([
-                    "--edition=2024",
-                    "--target",
-                    "wasm32-wasip1",
-                    "-Cpanic=abort",
-                    "-Copt-level=2",
-                    "-Cstrip=symbols",
-                    "-Clink-arg=-zstack-size=33554432",
-                    "-Clink-arg=--export=__stack_pointer",
-                    "guest.rs",
-                    "-o",
-                    "guest.wasm",
-                ])
-                .output()?;
-            if !result.status.success() {
-                return Ok(fields(result));
-            }
-
-            command = Command::new("wasmtime");
-            command.env_remove("SHIKI_STAGE2_HANDOFF");
-            command.arg("run");
-            if !policy.is_empty() {
-                // Stage 0 WASI only accepts random. Never preopen the user's
-                // policy directory or inherit the host environment.
-                let bytes = fs::read(policy)?;
-                let grants: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_slice(&bytes)?;
-                if let Some(key) = grants.keys().find(|key| *key != "random") {
-                    return Err(io::Error::other(format!(
-                        "SHK-I005 invalid policy: WASM programs take only random, not {key}"
-                    )));
-                }
-                let sandbox = root.join("policy");
-                fs::create_dir(&sandbox)?;
-                fs::write(sandbox.join("grants.json"), bytes)?;
-                command.arg(format!("--dir={}::/policy", sandbox.display()));
-            }
-            publish(&output, &fs::read(root.join("guest.wasm"))?)?;
-            command.arg(&output);
-            if json {
-                command.arg("--format=json");
-            }
-            if !policy.is_empty() {
-                command.args(["--policy", "/policy/grants.json", "--"]);
-            }
-            command.args(argv);
+            publish(&output, &bytes)?;
         }
         _ => return Err(io::Error::other("unknown target")),
     }

@@ -70,6 +70,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     let mut target = None;
     let mut entry = None;
     let mut json = false;
+    let mut policy = false;
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
@@ -81,7 +82,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             | "--target-env" | "--staging-prefix" | "--iterations" | "--warmup" | "--baseline" => {
                 iter.next()?;
             }
-            "--profile" | "--pipeline" | "--bindings" | "--registry" | "--policy" | "--seed"
+            "--policy" => {
+                policy = true;
+                iter.next()?;
+            }
+            "--profile" | "--pipeline" | "--bindings" | "--registry" | "--seed"
             | "--coverage-lcov" | "--junit" | "--timeout" => {
                 host = true;
                 iter.next()?;
@@ -92,12 +97,10 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             _ => host = true,
         }
     }
-    // The distributed run command defaults to the interpreter. WASI execution
-    // also uses the host's bundled engine, without requiring a Wasmtime CLI.
-    host |= matches!(
-        (cmd, target),
-        ("run", None | Some("wasm")) | ("test", Some(_))
-    ) || target.is_some_and(|t| !matches!(t, "native" | "js" | "jit" | "wasm-gc" | "wasm"))
+    host |= policy && target != Some("wasm");
+    // The distributed run command defaults to the interpreter.
+    host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
+        || target.is_some_and(|t| !matches!(t, "native" | "js" | "jit" | "wasm-gc" | "wasm"))
         || (cmd == "bench" && target.is_some_and(|t| t != "native"));
     let path = entry.unwrap_or_else(|| {
         if Path::new("shiki.toml").exists() {
