@@ -1869,7 +1869,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int) -> Pa
     if start >= b {
       return Parsed { nodes: nodes.push(failure(p, start, "expected expression")), pos: start }
     }
-    let clause = expr(p, start, b, 1, depth)
+    let clause = pratt(p, start, b, 1, depth, false)
     nodes = nodes.concat(clause.nodes)
     i = clause.pos
     if i == b {
@@ -3852,7 +3852,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       effect_row = row(p, i)
       i = p.close[i + 1] + 1
     } else if w == "requires" || w == "ensures" || w == "decreases" {
-      let clause = expr(p, nl(p, i + 1), b, 1, 0)
+      let clause = pratt(p, nl(p, i + 1), b, 1, 0, false)
       arena = lower(l, p, clause.nodes, arena)?
       if w == "requires" { preconditions = preconditions.push(arena.len() - 1) }
       else if w == "ensures" { postconditions = postconditions.push(arena.len() - 1) }
