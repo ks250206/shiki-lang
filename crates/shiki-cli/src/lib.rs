@@ -315,11 +315,20 @@ mod tests {
         .unwrap();
         let file = object::File::parse(bytes.as_slice()).unwrap();
         assert_eq!(file.format(), object::BinaryFormat::Coff);
-        assert!(file.sections().count() < 32);
-        assert!(
-            file.sections()
-                .all(|s| s.name().unwrap() != ".rdata$.refptr")
-        );
+        let sections = file.sections().count();
+        assert!(sections < 64, "unexpected COFF section count: {sections}");
+        for section in file
+            .sections()
+            .filter(|s| s.kind() == object::SectionKind::Text)
+        {
+            for (offset, reloc) in section.relocations() {
+                assert_ne!(
+                    reloc.kind(),
+                    object::RelocationKind::Absolute,
+                    "absolute text relocation at {offset:#x}: {reloc:?}"
+                );
+            }
+        }
         validation::validate(&bytes).unwrap();
     }
 
@@ -328,7 +337,9 @@ mod tests {
     fn msvc_slot_data_uses_shared_sections() {
         let source = format!(
             "fn main() effects {{ Console }} {{ {} }}",
-            "println(42)\n".repeat(64)
+            (0..64)
+                .map(|i| format!("let f{i} = fn(x: Int) -> Int {{ x + {i} }}\nprintln(f{i}(42))\n"))
+                .collect::<String>()
         );
         let program = shiki_syntax::parse(&source).unwrap();
         let checked = shiki_interpreter::check(&program).unwrap();

@@ -39,13 +39,57 @@ impl<M: Module> Body<'_, '_, M> {
         self.b.inst_results(call).first().copied()
     }
     fn data(&mut self, bytes: Vec<u8>) -> Result<Value, Error> {
-        let id = self.m.declare_anonymous_data(false, false)?;
-        let mut d = DataDescription::new();
-        d.define(bytes.into());
-        d.set_align(8);
-        self.m.define_data(id, &d)?;
+        let (id, buf) = match &mut self.rt.slot_pool {
+            Some(pool) => pool,
+            None => self
+                .rt
+                .slot_pool
+                .insert((self.m.declare_anonymous_data(false, false)?, Vec::new())),
+        };
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let offset = i64::try_from(buf.len())
+            .map_err(|_| reject(Span::default(), "native slot data size"))?;
+        buf.extend_from_slice(&bytes);
+        let g = self.m.declare_data_in_func(*id, self.b.func);
+        let base = self.b.ins().symbol_value(self.ptr, g);
+        Ok(if offset == 0 {
+            base
+        } else {
+            self.b.ins().iadd_imm_s(base, offset)
+        })
+    }
+    // PIC func_addr also creates a COFF .refptr per indirect-call candidate.
+    // Put those relocations in one table on MSVC. Mach-O requires the original
+    // text references because its linker cannot patch read-only data this way.
+    fn function_table(&mut self, functions: &[FuncId]) -> Result<Option<Value>, Error> {
+        if self.m.isa().triple() != &X64_MSVC.parse().unwrap() {
+            return Ok(None);
+        }
+        let id = match self.rt.function_table {
+            Some(id) => id,
+            None => {
+                let size = functions
+                    .len()
+                    .checked_mul(8)
+                    .filter(|&size| i32::try_from(size).is_ok())
+                    .ok_or_else(|| reject(Span::default(), "native function table size"))?;
+                let id = self.m.declare_anonymous_data(false, false)?;
+                let mut data = DataDescription::new();
+                data.define(vec![0; size].into_boxed_slice());
+                data.set_align(8);
+                for (j, &function) in functions.iter().enumerate() {
+                    let r = self.m.declare_func_in_data(function, &mut data);
+                    data.write_function_addr((j * 8) as u32, r);
+                }
+                self.m.define_data(id, &data)?;
+                self.rt.function_table = Some(id);
+                id
+            }
+        };
         let g = self.m.declare_data_in_func(id, self.b.func);
-        Ok(self.b.ins().symbol_value(self.ptr, g))
+        Ok(Some(self.b.ins().symbol_value(self.ptr, g)))
     }
     fn site(
         &mut self,
@@ -927,8 +971,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             _ => u32::MAX,
                         };
                         let index = s.word(args[0], slot);
-                        // Keep function relocations in text. In particular Mach-O
-                        // linkers cannot patch absolute addresses in read-only data.
+                        let table = s.body.function_table(&out.functions)?;
                         let b = &mut s.body.b;
                         let signature = b.func.signature.clone();
                         let sig = b.func.import_signature(signature);
@@ -942,14 +985,21 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             {
                                 continue;
                             }
-                            let r = s.body.m.declare_func_in_func(id, b.func);
-                            let address = b.ins().func_addr(ptr, r);
+                            let address = if let Some(base) = table {
+                                b.ins().iadd_imm_s(base, (j * 8) as i64)
+                            } else {
+                                let r = s.body.m.declare_func_in_func(id, b.func);
+                                b.ins().func_addr(ptr, r)
+                            };
                             let hit = b.ins().icmp_imm_s(IntCC::Equal, index, j as i64);
                             callee = b.ins().select(hit, address, callee);
                         }
                         let ready = b.create_block();
                         b.ins().brif(callee, ready, &[], failure, &[]);
                         b.switch_to_block(ready);
+                        if table.is_some() {
+                            callee = b.ins().load(ptr, MemFlagsData::new(), callee, 0);
+                        }
                         let call = b.ins().call_indirect(sig, callee, &argv);
                         b.inst_results(call)[0]
                     }

@@ -48,12 +48,7 @@ pub fn object_isa() -> Result<OwnedTargetIsa, String> {
 fn finish_object_isa(builder: isa::Builder) -> Result<OwnedTargetIsa, String> {
     use cranelift_codegen::settings::{self, Configurable};
     let mut flags = settings::builder();
-    // Cranelift PIC uses GOT loads even for local slot data. COFF turns each
-    // distinct GOT entry into a .refptr section, overflowing its 16-bit section
-    // count for the compiler. Use RIP-relative addressing for local data instead.
-    if builder.triple() != &X64_MSVC.parse().unwrap() {
-        flags.set("is_pic", "true").map_err(|e| e.to_string())?;
-    }
+    flags.set("is_pic", "true").map_err(|e| e.to_string())?;
     builder
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())
@@ -226,6 +221,10 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
 }
 
 struct Runtime {
+    // COFF creates a .refptr section per PIC data symbol. Share one across
+    // all slot sites so large programs fit within the section count limit.
+    slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
+    function_table: Option<cranelift_module::DataId>,
     messages: BTreeMap<String, cranelift_module::DataId>,
     layout: emit::RuntimeLayout,
     enter: FuncId,
@@ -301,6 +300,8 @@ fn generate_internal<M: Module>(
         PointerWidth::Bits32
     };
     let mut rt = Runtime {
+        slot_pool: None,
+        function_table: None,
         messages: BTreeMap::new(),
         layout: emit::RuntimeLayout::new(width),
         enter: import(m, "shiki_rt_enter")?,
@@ -415,6 +416,12 @@ fn generate_internal<M: Module>(
         m.define_function(id, &mut ctx)?;
         out.code_bytes += ctx.compiled_code().unwrap().code_buffer().len();
         m.clear_context(&mut ctx);
+    }
+    if let Some((id, bytes)) = rt.slot_pool {
+        let mut data = cranelift_module::DataDescription::new();
+        data.define(bytes.into_boxed_slice());
+        data.set_align(8);
+        m.define_data(id, &data)?;
     }
     Ok(out)
 }
@@ -535,13 +542,9 @@ pub fn msvc_bridge_object(
     bootstrap: bool,
 ) -> Result<Vec<u8>, Error> {
     let builder = isa::lookup_by_name(X64_MSVC).map_err(|e| Error::Verification(e.to_string()))?;
-    bridge_object_with_isa(
-        verified,
-        metadata,
-        None,
-        bootstrap,
-        finish_object_isa(builder).map_err(Error::Verification)?,
-    )
+    let isa = finish_object_isa(builder).map_err(Error::Verification)?;
+    assert!(isa.flags().is_pic());
+    bridge_object_with_isa(verified, metadata, None, bootstrap, isa)
 }
 
 fn bridge_object_with_isa(
