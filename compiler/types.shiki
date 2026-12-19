@@ -399,6 +399,17 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Mismatch] {
       if xs.is_empty() || head(left) != head(right) || xs.len() != ys.len() {
         return Err(fail)
       }
+      if head(left) == "named Vector" || head(left) == "named Matrix" {
+        for i in 1..<xs.len() {
+          match (follow(inf, xs[i]), follow(inf, ys[i])) {
+            (Ty.TyOther(m), Ty.TyOther(n)) if m != n => return Err(Mismatch { code: "SHK-T009", ..fail }),
+            _ => (),
+          }
+        }
+        let mut current = inf
+        for i in 1..<xs.len() { current = unify(current, xs[i], ys[i])? }
+        return unify(current, xs[0], ys[0])
+      }
       let mut current = inf
       for i in 0..<xs.len() { current = unify(current, xs[i], ys[i])? }
       Ok(current)

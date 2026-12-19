@@ -327,7 +327,7 @@ pub fn wire_atom(key: String) -> Result[String, String] {
   }
   for name in ["deca", "quecto", "ronto", "yocto", "zepto", "atto", "femto", "pico", "nano", "micro", "milli", "centi", "deci", "hecto", "kilo", "mega", "giga", "tera", "peta", "exa", "zetta", "yotta", "ronna", "quetta"] {
     let (_, sym) = prefix(name).unwrap()
-    let mark = if name == "micro" && key.starts_with("u") { "u" } else { sym }
+    let mark = if name == "micro" && key.starts_with("u") { "u" } else if name == "micro" && key.starts_with("μ") { "μ" } else { sym }
     if !key.starts_with(mark) { continue }
     let base = key.substring(mark.len(), key.len()).unwrap()
     if ["g", "m", "s", "A", "K", "mol", "cd", "Hz", "N", "J", "W", "V", "Ω", "Ohm", "ohm", "F", "S", "H", "C", "Pa", "L", "l", "eV", "bar", "Wh", "Ah"].contains(base) {

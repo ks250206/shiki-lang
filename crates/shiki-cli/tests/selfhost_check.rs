@@ -1044,6 +1044,37 @@ const KNOWN_GAPS: &[&str] = &[
 #[test]
 fn scientific_types() {
     let mut cases = vec![
+        "fn f(a: Array[Quantity[F64, Meter]]) { let x = 1.0 / a }",
+        "fn f(v: Vector[Quantity[F64, Meter], 2]) { let x = 1.0 / v }",
+        "fn f(m: Matrix[Quantity[F64, Meter], 2, 3]) { let x = 1.0 / m }",
+        "fn f(v: Vector[F64, 2]) -> Vector[F64, 3] { v }",
+        "fn f(m: Matrix[F64, 2, 3]) -> Matrix[F64, 3, 3] { m }",
+        "fn f[const N: Nat](m: Matrix[F64, N, 3]) -> Matrix[F64, N, 2] { m }",
+        "fn f() { let x = Quantity[F64, Meter].bogus(1.0) }",
+        "fn f() { let x = Quantity[F64, Meter].x(1.0) }",
+        "fn f() { let x = Tensor[F64, 2].bogus([1.0, 2.0]) }",
+        r#"struct S { @serde(unit = "μm") x: Quantity[F64, Meter] }"#,
+        r#"struct S { @serde(unit = "s⁻¹") x: Quantity[F64, Hertz] }"#,
+        r#"struct S { @serde(unit = "m⁻²") x: Quantity[F64, Meter ^ -2] }"#,
+        r#"struct S { @serde(unit = "m⁴") x: Quantity[F64, Meter ^ 4] }"#,
+        r#"struct S { @serde(unit = "m¹⁰") x: Quantity[F64, Meter ^ 10] }"#,
+        "struct R { h: Int, y: F64 } fn f(t: Quantity[F64, Second]) -> R { R { h: 1, y: t.to(h) } }",
+        "fn f(t: Quantity[F64, Second]) -> F64 { let h = t.to(h); h }",
+        r#"
+struct S { x: Int }
+impl S { fn to(self: S, n: Int) -> Int { self.x + n } }
+fn closure(s: S) -> Int { let g: fn(Int) -> Int = fn(h) { s.to(h) }; g(2) }
+fn tuple(s: S) -> Int { let (h, _) = (2, 3); s.to(h) }
+fn branch(s: S, o: Option[Int]) -> Int { if let Some(h) = o { s.to(h) } else { 0 } }
+fn arm(s: S, o: Option[Int]) -> Int { match o { Some(h) => s.to(h), None => 0 } }
+fn record(s: S) -> Int { let S { x: h } = s; s.to(h) }
+fn at_bind(s: S, n: Int) -> Int { match n { h @ _ => s.to(h) } }
+fn loops(s: S, o: Option[Int], t: Quantity[F64, Second]) -> F64 {
+  while let Some(h) = o { assert s.to(h) >= 0; break }
+  for h in [1, 2] { assert s.to(h) >= 0 }
+  t.to(h)
+}
+"#,
         "fn f(a: Tensor[F64, 0]) {}",
         "fn f(a: Tensor[F64, Int]) {}",
         "fn f(a: Vector[F64, 0]) {}",

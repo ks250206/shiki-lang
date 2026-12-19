@@ -3238,7 +3238,7 @@ fn lift(st: St, op: String, x: Ty, y: Ty, site: Span) -> Out {
     return Ok((next, res(next, types.rebuild(t, parts))))
   }
   let arithmetic = ["+", "-", "*", "/"].contains(op)
-  if arithmetic {
+  if arithmetic && !(x == Ty.TyF64 && op == "/") {
     match units.arithmetic(x, op, y) {
       Ok(Some(t)) => return Ok((st, t)),
       Err(msg) => return Err(fail(st, site, "SHK-T010", if op == "+" || op == "-" { "incompatible quantities: " + units.canonical_name(units.dim(x)) + " " + op + " " + units.canonical_name(units.dim(y)) } else { msg })),
