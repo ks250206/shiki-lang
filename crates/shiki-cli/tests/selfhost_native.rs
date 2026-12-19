@@ -326,8 +326,14 @@ fn main() effects { Console } {
     let result = stdin("fn main() effects { Console } { println(42) }");
     assert!(result.status.success(), "{result:?}");
     assert_eq!(ok(&mut Command::new(dir.join("stdin.exe"))).stdout, b"42\n");
+    let float = stdin("fn main() effects { Console } { println(1.5) }");
+    assert!(float.status.success(), "{float:?}");
+    assert_eq!(
+        ok(&mut Command::new(dir.join("stdin.exe"))).stdout,
+        b"1.5\n"
+    );
     let original = fs::read(dir.join("stdin.exe")).unwrap();
-    let bad = stdin("fn main() effects { Console } { println(1.5) }");
+    let bad = stdin("fn main() effects { Console } { println((1.5).tan()) }");
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("SHK-B001"));
     assert_eq!(fs::read(dir.join("stdin.exe")).unwrap(), original);
 }

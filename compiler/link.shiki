@@ -94,7 +94,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     flags = flags.push(if cwd == "" { dir + "/" + archive } else { archive })
     if platform == "linux" { flags = flags.concat(["-Wl,--gc-sections", "-ldl", "-lpthread"]) }
     if platform == "macos" { flags = flags.push("-Wl,-dead_strip") }
-    if platform == "msvc" { flags = flags.concat(["-Wl,/OPT:REF", "ws2_32.lib", "userenv.lib", "bcrypt.lib", "ntdll.lib", "advapi32.lib"]) }
+    if platform == "msvc" { flags = flags.concat(["-Wl,/OPT:REF", "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32"]) }
   }
   if platform == "linux" { flags = flags.push("-lm") }
   if args.len() == 10 { flags = flags.push("--compiler-host=" + args[9]) }

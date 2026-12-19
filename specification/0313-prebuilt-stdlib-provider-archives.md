@@ -79,7 +79,7 @@ Cargo を介さずにリンクする場合は、呼び出し側のオブジェ�
 | --- | --- |
 | Linux | `libshiki_providers.a -Wl,--gc-sections -ldl -lpthread -lm` |
 | macOS | `libshiki_providers.a -Wl,-dead_strip`（cc が libSystem をリンクする） |
-| Windows MSVC | `shiki_providers.lib /OPT:REF ws2_32.lib userenv.lib bcrypt.lib ntdll.lib advapi32.lib` |
+| Windows MSVC | `shiki_providers.lib -Wl,/OPT:REF -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32` |
 
 Linux/macOS のテストでは C99 から全分野を呼び出し、binary だけの実行ファイルから他の
 7 分野が消えることを確認する。空の main では nm で v1 シンボルが 0 件、アーカイブの

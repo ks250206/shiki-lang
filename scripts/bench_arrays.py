@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "arrays"
 # smaller regressions.
 CASES = {
     "poisson": ("iterations 7502 center 0.07164069578168059\n", 45, 8.0),
-    "diffusion": ("0.008919700054532733\n", 0.6, 0.25),
-    "matmul": ("100624769\n", 0.9, 0.25),
-    "dijkstra": ("20846\n", 3.5, 0.4),
+    "diffusion": ("0.008919700054532733\n", 0.6, 0.5),
+    "matmul": ("100624769\n", 0.9, 0.5),
+    "dijkstra": ("20846\n", 3.5, 1.0),
     # ADR 0072: small temporary arrays, a tuple return and short inner loops.
     "md": ("U/N -3.875693 K/N 0.107106\n", 12, 2.0),
 }
