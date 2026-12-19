@@ -42,7 +42,7 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
 
 fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
   let at = hir.span(cx.file, n.span)
-  let key = cx.p.defs.get(hir.key(at)).unwrap_or(if n.text == "result" { "$result" } else { "" })
+  let key = cx.p.defs.get(hir.key(at)).unwrap_or(if n.text == "result" { -2 } else { -1 })
   for i in 0..<s.locals.len() {
     if s.locals[i].key == key {
       return Ok(i)
@@ -839,7 +839,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
 // The mutable bindings a loop assigns in `roots`, carried around it
 // (closures cannot assign outer bindings).
 fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
-  let mut keys: Map[String, Bool] = Map.new()
+  let mut keys: Map[Int, Bool] = Map.new()
   let mut todo = roots
   let mut k = 0
   while k < todo.len() {
@@ -853,7 +853,7 @@ fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
           place = cx.arena[place].children[0]
         }
         if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[place].kind {
-          keys = keys.insert(cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).unwrap_or(""), true)
+          keys = keys.insert(cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).unwrap_or(-1), true)
         }
       },
       _ => {},
@@ -1181,9 +1181,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     }
   }
   let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-  if let Some(i) = cx.p.by_decl.get(target.unwrap_or("")) {
+  if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
     let f = cx.p.functions[i]
-    if target == Some(resolve.key(f.decl)) {
+    if target == Some(resolve.packed(f.decl)) {
       if f.asynchronous || f.function.extern_c {
         return Err(hir.reject(at, "call requires immediate await"))
       }
@@ -1593,7 +1593,7 @@ fn free(cx: Context, s: State, id: Int, seen: Array[Int]) -> Array[Int] {
 fn lift(cx: Context, s: State, id: Int, target: Int) -> Out {
   let at = site(cx, id)
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
-  let mut captures: Array[(String, Ty, ir.Span)] = []
+  let mut captures: Array[(Int, Ty, ir.Span)] = []
   let mut values: Array[Int] = []
   let mut index = s.jobs.len()
   if target < 0 {
@@ -1739,7 +1739,7 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
   let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
   for i in 0..<cx.p.roots {
     let f = cx.p.functions[i]
-    if target != Some(resolve.key(f.decl)) { continue }
+    if target != Some(resolve.packed(f.decl)) { continue }
     if f.function.extern_c { break }
     if !f.asynchronous {
       return Err(hir.reject(at, "synchronous await"))
@@ -1793,7 +1793,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Closure(_, _, _, _, false, _) => return lift(cx, initial, id, -1),
     ExprKind.Var(n) => {
       let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-      if let Some(source) = cx.p.by_decl.get(target.unwrap_or("")) {
+      if let Some(source) = cx.p.by_decl.get(target.unwrap_or(-1)) {
         for i in 0..<initial.jobs.len() {
           let job = initial.jobs[i]
           if job.declaration.is_none() && job.lifted.is_none() && job.args.is_empty() && source == job.source {
@@ -1804,7 +1804,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       // Reach-order lowering (`reachable`) requests the item's instance here.
       for i in 0..<cx.p.roots {
         let f = cx.p.functions[i]
-        if target == Some(resolve.key(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
+        if target == Some(resolve.packed(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
           let job = mono.Job { declaration: None, lifted: None, source: i, args: [] }
           return lift(cx, State { jobs: initial.jobs.push(job), ..initial }, id, initial.jobs.len())
         }
@@ -1860,7 +1860,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
   let mut expected: Array[types.Ty] = []
   if let ExprKind.Call(n) = k {
     let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-    if let Some(i) = cx.p.by_decl.get(target.unwrap_or("")) { expected = cx.p.functions[i].params }
+    if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) { expected = cx.p.functions[i].params }
   }
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
   let fields = if expected.is_empty() { aggregate_fields(cx, k, t, at)? } else { [] }
@@ -2115,7 +2115,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
   if end.ret >= 0 {
     let b = end.blocks[end.ret]
     let v = b.params[0].id
-    let binding = Binding { key: "$result", ty: result, mutable: false, value: v }
+    let binding = Binding { key: -2, ty: result, mutable: false, value: v }
     end = State { current: end.ret, locals: locals.push(binding), ..end }
     for id in posts { end = contract(cx, end, id, "postcondition failed")? }
     end = cfg.finish(end, b.span, Exit.Return(v))
