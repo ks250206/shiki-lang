@@ -727,6 +727,7 @@ fn runtime_source(modules: &Modules) -> String {
         ("cursor", include_str!("cursor.rs")),
         ("portable", include_str!("portable.rs")),
         ("ownership", include_str!("ownership.rs")),
+        ("pubsub", include_str!("pubsub.rs")),
         ("atomic", include_str!("atomic.rs")),
         ("autodiff", include_str!("autodiff.rs")),
         ("basics", include_str!("basics.rs")),
@@ -1189,6 +1190,7 @@ impl Checked<'_> {
                 .enumerate()
                 .filter(|(_, f)| {
                     f.asynchronous
+                        && crate::sync_api::operation(&f.name.text).is_none()
                         && !f.generator
                         && !f.extern_c
                         && !f.ghost
@@ -4127,6 +4129,9 @@ impl Lower<'_> {
         }
         if let ExprKind::Call(n, args) = &e.kind {
             let name = n.text.as_str();
+            if let Some(op) = crate::sync_api::operation(name) {
+                return format!("portable::channel({op:?},{},{span:?})", self.args(args));
+            }
             return match name {
                 "Cli.read_frame"
                 | "Cli.stdin"

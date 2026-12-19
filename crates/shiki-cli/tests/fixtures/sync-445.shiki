@@ -1,0 +1,72 @@
+import std.sync
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Clock } {
+  let a = await Channel.new[Int](1)?
+  let b = await Channel.new[Int](1)?
+  let c = await Channel.new[Int](1)?
+  println(await Channel.try_recv(a))
+  println(await sync.try_send(a, 0))
+  println(await Channel.try_send(a, 9))
+  println(await Channel.len(a))
+  println(await Channel.is_closed(a))
+  let channels = [a, b, c]
+  (await Channel.send(b, 1))?
+  (await Channel.send(c, 2))?
+  let mut start = -1
+  for i in 0..<100 {
+    let (index, value) = await Channel.select_from(channels, start)?
+    assert index == (i + 2) % 3
+    assert value == Some(index)
+    (await Channel.send(channels[index], index))?
+    start = index + 1
+  }
+  println(await sync.select_from(channels, 9223372036854775807))
+  println(await Channel.select_from[Int]([], -3))
+  println(await Task.timeout(5, Channel.select_from([b], 1)))
+  (await Channel.send(b, 4))?
+  println(await Channel.try_recv(b))
+  println(await Task.zip(Channel.select_from([b, b], -1), Channel.send(b, 4)))
+  (await Channel.close(a))?
+  println(await Channel.is_closed(a))
+  println(await Channel.try_recv(a))
+  println(await Channel.try_recv(a))
+  println(await Channel.try_send(a, 1))
+  let w = await Watch.new(0)?
+  let seen = await Watch.version(w)?
+  println(await Task.timeout(5, Watch.changed(w, seen)))
+  println(await Task.zip(Watch.changed(w, seen), Watch.changed(w, seen), Watch.send(w, 1)))
+  for n in 0..<9000 {
+    await Watch.send(w, n)?
+  }
+  println(await Watch.get(w))
+  println(await Task.zip(Watch.changed(w, 9001), Watch.close(w)))
+  println(await Watch.changed(w, seen))
+  println(await Watch.changed(w, 9001))
+  println(await Watch.is_closed(w))
+  println(await Watch.send(w, 1))
+  println(await Broadcast.new[Int](0))
+  let bus = await Broadcast.new[Int](2)?
+  let slow = await Broadcast.subscribe(bus)?
+  let fast = await Broadcast.subscribe(bus)?
+  println(await Task.timeout(5, Broadcast.recv(fast)))
+  println(await Task.zip(Broadcast.recv(fast), Broadcast.send(bus, 1)))
+  (await Broadcast.send(bus, 2))?
+  (await Broadcast.send(bus, 3))?
+  let late = await Broadcast.subscribe(bus)?
+  println(await Broadcast.try_recv(late))
+  println(await Broadcast.send(bus, 4))
+  println(await Broadcast.recv(fast))
+  let waiting = await Broadcast.subscribe(bus)?
+  println(await Task.zip(Broadcast.recv(waiting), Broadcast.close(bus)))
+  match await Broadcast.recv(slow)? {
+    Lagged(k) => println(k),
+    _ => return Err("expected lag"),
+  }
+  println(await Broadcast.try_recv(slow))
+  println(await Broadcast.recv(slow))
+  println(await Broadcast.recv(slow))
+  println(await Broadcast.try_recv(late))
+  println(await Broadcast.try_recv(late))
+  println(await Broadcast.send(bus, 5))
+  Ok(())
+}

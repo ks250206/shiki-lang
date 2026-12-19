@@ -326,7 +326,9 @@ impl Vm<'_> {
                 Err(_) => unreachable!("checked async closure"),
             },
             Job::Call { callee, args } => {
-                if let Some(sig) = self.globals.functions.get(&callee.text) {
+                if let Some(op) = crate::sync_api::operation(&callee.text) {
+                    crate::host::outcome(self.policy.call(&self.control, &op, &args, None), t.span)?
+                } else if let Some(sig) = self.globals.functions.get(&callee.text) {
                     self.invoke_at(sig.function, args, t.span)?
                 } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {
                     self.substitute(&callee.text, args, t.span)?

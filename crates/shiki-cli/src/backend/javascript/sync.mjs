@@ -43,7 +43,7 @@ function transferItem(value, shape) {
     else if (v === undefined || typeof v !== "object") {
       if (typeof v === "function") syncError("value cannot be transferred");
       bytes += 8;
-    } else if (v instanceof ShikiChannel || v instanceof ShikiState) {
+    } else if (v instanceof ShikiChannel || v instanceof ShikiState || v instanceof ShikiSubscription) {
       targets.push([v.id, depth]);
       bytes += 8;
     } else if (v.handle !== undefined) bytes += 8;
@@ -262,9 +262,97 @@ async function parked(ctx, until) {
 }
 // The wait limit of Task.sleep: `timeout_ms`, at least 10 seconds.
 const waitLimit = ctx => clock() + Math.max(10000, Number(ctx.host?.timeout_ms ?? 10000));
+class ShikiSubscription {
+  constructor(topic) {
+    this.handle = "BroadcastReceiver";
+    this.topic = topic;
+    this.id = topic.id;
+    this.cursor = topic.tail;
+  }
+}
+
+function publish(topic, value, shape) {
+  const item = transferItem(share(value), shape);
+  const error = attach(topic, item);
+  if (error !== undefined) syncError(error);
+  while (topic.size === topic.capacity || topic.bytes + item.bytes > SYNC_LIMIT) {
+    const old = topic.take();
+    topic.bytes -= old.bytes;
+    detach(topic, old);
+  }
+  topic.items.push(item);
+  topic.bytes += item.bytes;
+}
+
+async function subscriptionOp(ctx, op, shape, args, span, until) {
+  const watch = op.startsWith("Watch.");
+  if (op.endsWith(".new")) {
+    if (!watch && args[0] <= 0n) syncError("broadcast capacity must be positive");
+    if (!watch && args[0] > 1024n) syncError("expected a capacity of 1..1024");
+    const topic = new ShikiChannel(watch ? 1 : Number(args[0]));
+    topic.handle = watch ? "Watch" : "Broadcast";
+    topic.tail = 0n;
+    topic.subscribers = new Set();
+    if (watch) publish(topic, args[0], shape);
+    return topic;
+  }
+  const t = args[0];
+  switch (op) {
+    case "Watch.get": return share(t.items[t.head].value);
+    case "Watch.version": return t.tail;
+    case "Watch.is_closed": return t.closed;
+    case "Watch.changed":
+      while (t.tail <= args[1] && !t.closed) await parked(ctx, until);
+      return t.tail > args[1]
+        ? variant("Some", [variant("@tuple", [t.tail, share(t.items[t.head].value)], span)], span)
+        : variant("None", [], span);
+    case "Watch.close":
+    case "Broadcast.close":
+      t.closed = true;
+      syncProgress();
+      return undefined;
+    case "Watch.send":
+    case "Broadcast.send":
+      if (t.closed) syncError(watch ? "watch closed" : "broadcast closed");
+      if (t.tail === 9223372036854775807n) syncError("sequence exhausted");
+      publish(t, args[1], shape);
+      t.tail++;
+      syncProgress();
+      if (watch) return undefined;
+      for (const ref of t.subscribers) if (!ref.deref()) t.subscribers.delete(ref);
+      return BigInt(t.subscribers.size);
+    case "Broadcast.subscribe": {
+      const rx = new ShikiSubscription(t);
+      t.subscribers.add(new WeakRef(rx));
+      return rx;
+    }
+    case "Broadcast.recv":
+    case "Broadcast.try_recv": {
+      const b = t.topic, immediate = op === "Broadcast.try_recv";
+      while (t.cursor === b.tail && !b.closed) {
+        if (immediate) return variant("None", [], span);
+        await parked(ctx, until);
+      }
+      const oldest = b.tail - BigInt(b.size);
+      let value, next = t.cursor;
+      if (t.cursor < oldest) {
+        value = variant("Lagged", [oldest - t.cursor], span);
+        next = oldest;
+      } else if (t.cursor < b.tail) {
+        value = variant("Item", [share(b.items[b.head + Number(t.cursor - oldest)].value)], span);
+        next++;
+      } else value = variant("Closed", [], span);
+      const result = immediate ? variant("Some", [value], span) : value;
+      t.cursor = next;
+      return result;
+    }
+  }
+}
 async function channelOp(ctx, op, shape, args, span) {
   const until = waitLimit(ctx);
   switch (op) {
+    case "Channel.len": return BigInt(args[0].size);
+    case "Channel.is_closed": return args[0].closed;
     case "Channel.new": {
       const n = args[0];
       if (!(n >= 1n && n <= 1024n)) syncError("expected a capacity of 1..1024");
@@ -274,6 +362,7 @@ async function channelOp(ctx, op, shape, args, span) {
       args[0].closed = true;
       syncProgress();
       return undefined;
+    case "Channel.try_send":
     case "Channel.send": {
       const channel = args[0], item = transferItem(share(args[1]), shape);
       let collected = false;
@@ -292,17 +381,22 @@ async function channelOp(ctx, op, shape, args, span) {
           channel.bytes += item.bytes;
           channel.items.push(item);
           syncProgress();
-          return undefined;
+          return op === "Channel.try_send" ? true : undefined;
         }
+        if (op === "Channel.try_send") return false;
         await parked(ctx, until);
       }
     }
     default: {
-      const select = op === "Channel.select";
+      if (!op.startsWith("Channel.")) return subscriptionOp(ctx, op, shape, args, span, until);
+      const select = op.startsWith("Channel.select");
       const channels = select ? [...args[0]] : [args[0]];
       if (channels.length < 1 || channels.length > 32) syncError("expected 1..32 channels");
+      const n = BigInt(channels.length);
+      const first = op === "Channel.select_from" ? Number((args[1] % n + n) % n) : 0;
       for (;;) {
-        for (let i = 0; i < channels.length; i++) {
+        for (let offset = 0; offset < channels.length; offset++) {
+          const i = (first + offset) % channels.length;
           const channel = channels[i];
           let value;
           if (channel.size) {
@@ -310,11 +404,13 @@ async function channelOp(ctx, op, shape, args, span) {
             detach(channel, item);
             channel.bytes -= item.bytes;
             value = variant("Some", [item.value], span);
-          } else if (channel.closed) value = variant("None", [], span);
+          } else if (channel.closed && op === "Channel.try_recv") syncError("channel closed");
+          else if (channel.closed) value = variant("None", [], span);
           else continue;
           syncProgress();
           return select ? variant("@tuple", [BigInt(i), value], span) : value;
         }
+        if (op === "Channel.try_recv") return variant("None", [], span);
         await parked(ctx, until);
       }
     }

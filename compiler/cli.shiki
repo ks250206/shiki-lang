@@ -14,6 +14,7 @@ import core_json
 import dump
 import format as fmt
 import link
+import lexer
 import lower
 import native_clif
 import parser
@@ -104,10 +105,38 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
   Ok(())
 }
 
+// ADR 0326. The host owns the nominal subscription prelude and the
+// move analysis for affine channel payloads. Match identifier tokens so a
+// comment or string in the compiler itself cannot request a handoff.
+async fn sync_host(pkg: Package) -> Bool effects { Async, FileSystem } {
+  let mut affine = false
+  let mut channel = false
+  for (name, source) in pkg.sources {
+    if name == "std.sync" {
+      return (await Fs.read_text("\0host-backend")).is_ok()
+    }
+    if source.contains("Watch") || source.contains("Broadcast") || source.contains("Channel") || source.contains("affine") {
+      let input = lexer.lex(source)
+      for token in input.tokens {
+        if token.kind == lexer.Kind.Ident {
+          let word = lexer.text(input.source, token)
+          if ["Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv"].contains(word) {
+            return (await Fs.read_text("\0host-backend")).is_ok()
+          }
+          if word == "Channel" { channel = true }
+          if word == "affine" { affine = true }
+        }
+      }
+    }
+  }
+  channel && affine && (await Fs.read_text("\0host-backend")).is_ok()
+}
+
 // ADR 0310. The standalone compiler lacks this virtual host service. Ask
 // only at a compile-time boundary, before running a test or user program.
 async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
   let mut host = d.code == "SHK-B001" && d.message.starts_with("unsupported ")
+  if d.code == "SHK-B001" && d.message.contains("async state machine subset") { host = true }
   if d.code == "SHK-I002" && d.message.contains("imported macros") { host = true }
   if d.code == "SHK-N001" || d.code == "SHK-E002" {
     for (name, _) in pkg.sources {
@@ -279,6 +308,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots)?
     }
+    if await sync_host(package) {
+      return Ok(())
+    }
     if action == "test" {
       for (_, source) in package.sources {
         if testing.needs_host(source) {
@@ -395,6 +427,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots)?
   } else { await gather(entry, Map.new(), graph.roots)? }
   if !bootstrap {
+    if await sync_host(pkg) {
+      return Ok(())
+    }
     match check.check_package(pkg.sources) {
       Ok(_) => {},
       Err(d) => {

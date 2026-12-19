@@ -202,3 +202,7 @@ path = "tests/selfhost_cli.rs"
 
 [build-dependencies]
 cc = "1"
+
+[[test]]
+name = "sync_channels_watch_broadcast"
+path = "tests/sync_channels_watch_broadcast.rs"

@@ -55,7 +55,9 @@ impl Item {
             if let Some(channel) = data.downcast_ref::<super::Channel>() {
                 Some(channel.node.id)
             } else {
-                data.downcast_ref::<super::Cell>().map(|cell| cell.node.id)
+                data.downcast_ref::<super::Cell>()
+                    .map(|cell| cell.node.id)
+                    .or_else(|| crate::pubsub::node::<Node>(data))
             }
         })?;
         Ok(Self {
@@ -63,5 +65,23 @@ impl Item {
             bytes,
             targets,
         })
+    }
+}
+
+impl crate::pubsub::Storage for Node {
+    type Item = Item;
+    fn id(&self) -> usize {
+        self.id
+    }
+    fn store(&self, value: &Value) -> std::result::Result<Item, String> {
+        let item = Item::new(value).map_err(|e| e.to_string())?;
+        self.attach(&item).map_err(|e| e.to_string())?;
+        Ok(item)
+    }
+    fn remove(&self, item: &Item) {
+        self.detach(item)
+    }
+    fn read(item: &Item) -> (&Value, usize) {
+        (&item.value, item.bytes)
     }
 }

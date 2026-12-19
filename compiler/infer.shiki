@@ -1294,7 +1294,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let (st, t) = apply(st, n, signature, args, false)?
     return Ok((St { conversions: st.conversions.push((n, data, decode)), ..st }, t))
   }
-  if host_signature(n.text) != None || ["Channel.close", "Channel.new", "Channel.recv", "Channel.select", "Channel.send", "Task.all", "Task.join", "Task.select", "Task.timeout", "Task.zip", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add", "Atomic.compare_exchange", "Mutex.new", "Mutex.with", "Semaphore.with"].contains(n.text) {
+  if host_signature(n.text) != None || ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from", "Channel.close", "Channel.new", "Channel.recv", "Channel.select", "Channel.send", "Task.all", "Task.join", "Task.select", "Task.timeout", "Task.zip", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add", "Atomic.compare_exchange", "Mutex.new", "Mutex.with", "Semaphore.with"].contains(n.text) {
     let (raw, member) = n.text.split_once(".").unwrap()
     let owner = resolve.canonical(st.g, st.m, raw)
     let hint_text = format("{0} is an async host operation: call it as `await {0}(...)` inside an async fn that declares the Async effect", n.text)
@@ -3115,12 +3115,12 @@ fn task(st: St, v: Int) -> Out {
         return Ok((st, Ty.TyResult(result, Ty.TyString)))
       }
       if n.text.starts_with("Channel.") || n.text.starts_with("Atomic.") || n.text == "Mutex.new" {
-        let (st, payload) = if written.len() == 1 && ["Channel.new", "Channel.select", "Atomic.new", "Mutex.new"].contains(n.text) {
+        let (st, payload) = if written.len() == 1 && ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from", "Channel.new", "Channel.select", "Atomic.new", "Mutex.new"].contains(n.text) {
           (st, resolve.lower(st.g, st.m, st.generics, written[0])?)
         } else if !written.is_empty() {
           return Err(fail(st, n.span, "SHK-T002", "unexpected type arguments for this host task"))
         }
-        else if n.text == "Channel.new" { (st, Ty.TyString) } else { fresh(st) }
+        else if n.text == "Channel.new" || n.text == "Channel.select_from" && !args.is_empty() && kind_of(st, args[0]) == Some(ExprKind.Array) && st.arena[args[0]].children.is_empty() { (st, Ty.TyString) } else { fresh(st) }
         let handle = Ty.TyNamed(if n.text.starts_with("Atomic.") { "Atomic" } else { "Channel" }, [payload])
         let (ps, output) = match n.text {
           "Mutex.new" if args.is_empty() && written.is_empty() => ([], Ty.TyNamed("Mutex", [])),
@@ -3131,13 +3131,22 @@ fn task(st: St, v: Int) -> Out {
           "Atomic.fetch_add" => ([handle, Ty.TyInt], Ty.TyInt),
           "Atomic.compare_exchange" => ([handle, payload, payload], Ty.TyBool),
           "Channel.new" => ([Ty.TyInt], handle),
+          "Channel.try_send" => ([handle, payload], Ty.TyBool),
+          "Channel.try_recv" => ([handle], Ty.TyOption(payload)),
+          "Channel.len" => ([handle], Ty.TyInt),
+          "Channel.is_closed" => ([handle], Ty.TyBool),
+          "Channel.select_from" => ([Ty.TyArray(handle), Ty.TyInt], types.tuple([Ty.TyInt, Ty.TyOption(payload)])),
           "Channel.send" => ([handle, payload], Ty.TyUnit),
           "Channel.recv" => ([handle], Ty.TyOption(payload)),
           "Channel.close" => ([handle], Ty.TyUnit),
           "Channel.select" => ([Ty.TyArray(handle)], types.tuple([Ty.TyInt, Ty.TyOption(payload)])),
           _ => return Err(fail(st, n.span, "SHK-E002", "expected a direct async call")),
         }
-        return apply(st, n, types.function(ps, Ty.TyResult(output, Ty.TyString)), args, false)
+        let (next, result) = apply(st, n, types.function(ps, Ty.TyResult(output, Ty.TyString)), args, false)?
+        if ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from"].contains(n.text) && !transferable(next, res(next, payload), "Send", [], false) {
+          return Err(fail(next, n.span, "SHK-T007", "channel payload must implement Send"))
+        }
+        return Ok((next, result))
       }
       let handlers = match n.text {
         "Clock.handle" => ["Clock.now_millis", "Clock.monotonic_nanos", "Task.sleep"],

@@ -2186,8 +2186,9 @@ fn load_source(
     if prelude {
         extra.push(prelude::MODULE.into());
     }
+    let mut sync = shiki_interpreter::sync_api::Prelude::default();
     let result = shiki_syntax::load_package_with(
-        &source,
+        &sync.prepare(&source),
         &extra,
         |from, name| {
             if prelude && name == prelude::MODULE {
@@ -2202,16 +2203,25 @@ fn load_source(
                 return Ok(prelude::SOURCE.into());
             }
             let path = project.module_file(package, module);
-            let content = project
+            let mut content = project
                 .read_module(package, module, || fs::read_to_string(&path))
                 .map_err(|e| project.not_found(package, module, &path, e))?;
             debug_assert_eq!(id, sources.len());
+            // The frozen syntax library must also load std.sync on its own.
+            // Link the wrappers that require the extended prelude here.
+            if module == "std.sync"
+                && shiki_syntax::standard_module(module) == Some(content.as_str())
+            {
+                content.push_str(include_str!("../../shiki-syntax/std/sync_extensions.shiki"));
+            }
             sources.push((path.display().to_string(), content.clone()));
-            Ok(content)
+            Ok(sync.prepare(&content))
         },
     );
     sources[0].1 = source;
-    result
+    let mut program = result?;
+    sync.install(&mut program, sources)?;
+    Ok(program)
 }
 
 fn execute(

@@ -842,7 +842,7 @@ impl Policy {
             biased;
             _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
             result=async {
-                if matches!(name.split_once('.').map(|(p,_)|p), Some("Channel" | "Mutex" | "Semaphore" | "Atomic")) {
+                if matches!(name.split_once('.').map(|(p,_)|p), Some("Watch" | "Broadcast" | "Channel" | "Mutex" | "Semaphore" | "Atomic")) {
                     ctrl.resource(name,a).await
                 } else {
                     self.exchange(name,a,schema).await

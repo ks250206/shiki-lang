@@ -263,6 +263,11 @@ impl<'a> Vm<'a> {
                 "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
                     portable::clock(&name.text, self.arguments(args, env).await?, span)
                 }
+                s if crate::sync_api::operation(s).is_some() => portable::channel(
+                    &crate::sync_api::operation(s).unwrap(),
+                    self.arguments(args, env).await?,
+                    span,
+                ),
                 // Cooperative channels (ADR 0181).
                 "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
                 | "Channel.close" => {

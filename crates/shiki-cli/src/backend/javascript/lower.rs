@@ -2510,6 +2510,23 @@ impl Lower<'_> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
         }
+        if let Some(op) = shiki_interpreter::sync_api::operation(&n.text) {
+            self.sync = true;
+            let shape = match op.as_str() {
+                "Watch.new" => {
+                    self.message_shape(args.first().and_then(|a| self.checked.type_at(a.span)))
+                }
+                "Watch.send" | "Broadcast.send" | "Channel.try_send" => {
+                    self.message_shape(args.get(1).and_then(|a| self.checked.type_at(a.span)))
+                }
+                _ => "0".into(),
+            };
+            return Ok(format!(
+                "channelTask.bind(null, {}, {}, {shape})",
+                quote(&op),
+                site(n.span)
+            ));
+        }
         if let Some(id) = self.reference(&n.text, n.span) {
             // A generic async function receives the shapes of its
             // instantiation after its arguments, as in a direct call: a

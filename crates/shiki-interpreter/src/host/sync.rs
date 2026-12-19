@@ -215,6 +215,24 @@ impl Control {
                 "Semaphore",
                 Arc::new(Semaphore::new(capacity(&a[0])?)),
             )),
+            op if op.starts_with("Watch.") || op.starts_with("Broadcast.") => loop {
+                let ready = self.ready.notified();
+                let seen = self.waits.generation();
+                if let Some(value) = crate::pubsub::attempt(op, a, || Node::new(self))? {
+                    if op.ends_with(".send") || op.ends_with(".close") {
+                        self.waits.progress();
+                        self.ready.notify_waiters();
+                    }
+                    return Ok(value);
+                }
+                self.park(ready, seen).await?;
+            },
+            "Channel.len" => Ok(int(
+                handle::<Channel>(&a[0]).queue.lock().unwrap().items.len() as i64,
+            )),
+            "Channel.is_closed" => Ok(Value::Lit(Literal::Bool(
+                handle::<Channel>(&a[0]).queue.lock().unwrap().closed,
+            ))),
             "Channel.new" => Ok(Value::Handle(
                 "Channel",
                 Arc::new(Channel {
@@ -228,7 +246,7 @@ impl Control {
                 self.ready.notify_waiters();
                 Ok(unit)
             }
-            "Channel.send" => {
+            "Channel.send" | "Channel.try_send" => {
                 let channel = handle::<Channel>(&a[0]);
                 let mut msg = Some(Item::new(&a[1])?);
                 loop {
@@ -244,28 +262,45 @@ impl Control {
                     {
                         self.waits.progress();
                         self.ready.notify_waiters();
-                        return Ok(unit);
+                        return Ok(if op == "Channel.try_send" {
+                            Value::Lit(Literal::Bool(true))
+                        } else {
+                            unit
+                        });
+                    }
+                    if op == "Channel.try_send" {
+                        return Ok(Value::Lit(Literal::Bool(false)));
                     }
                     self.park(ready, seen).await?;
                 }
             }
-            "Channel.recv" | "Channel.select" => {
-                let select = op == "Channel.select";
+            "Channel.recv" | "Channel.try_recv" | "Channel.select" | "Channel.select_from" => {
+                let select = op.starts_with("Channel.select");
                 let channels = if select { array(&a[0]) } else { a };
                 if !(1..=crate::check::MAX_TASKS).contains(&channels.len()) {
                     return Err("expected 1..32 channels".into());
                 }
                 let queues: Vec<_> = channels.iter().map(handle::<Channel>).collect();
+                let start = if op == "Channel.select_from" {
+                    a[1].integer().rem_euclid(queues.len() as i64) as usize
+                } else {
+                    0
+                };
                 loop {
                     let ready = self.ready.notified();
                     let seen = self.waits.generation();
-                    for (i, q) in queues.iter().enumerate() {
+                    for offset in 0..queues.len() {
+                        let i = (start + offset) % queues.len();
+                        let q = &queues[i];
                         if let Some(item) = q.queue.lock().unwrap().try_receive(&q.node) {
                             self.waits.progress();
                             self.ready.notify_waiters();
                             let span = Span::default();
                             let v = match item {
                                 Some(v) => Value::variant("Some", vec![v], span),
+                                None if op == "Channel.try_recv" => {
+                                    return Err("channel closed".into());
+                                }
                                 None => Value::variant("None", vec![], span),
                             }
                             .map_err(|e| e.message)?;
@@ -276,6 +311,10 @@ impl Control {
                                 Ok(v)
                             };
                         }
+                    }
+                    if op == "Channel.try_recv" {
+                        return Value::variant("None", vec![], Span::default())
+                            .map_err(|e| e.message.into());
                     }
                     self.park(ready, seen).await?;
                 }

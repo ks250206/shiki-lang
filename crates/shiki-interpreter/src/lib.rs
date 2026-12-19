@@ -41,8 +41,10 @@ mod operations;
 mod ownership;
 #[cfg(target_family = "wasm")]
 mod portable;
+mod pubsub;
 mod queue;
 mod soa;
+pub mod sync_api;
 #[cfg(target_family = "wasm")]
 pub use portable::poll_playground;
 pub mod prelude;

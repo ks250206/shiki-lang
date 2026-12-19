@@ -1,0 +1,71 @@
+pub async fn try_send[T: Send](ch: Channel[T], value: T) -> Result[Bool, String] effects { Async } {
+  await Channel.try_send[T](ch, value)
+}
+
+pub async fn try_recv[T: Send](ch: Channel[T]) -> Result[Option[T], String] effects { Async } {
+  await Channel.try_recv[T](ch)
+}
+
+pub async fn len[T: Send](ch: Channel[T]) -> Result[Int, String] effects { Async } {
+  await Channel.len[T](ch)
+}
+
+pub async fn is_closed[T: Send](ch: Channel[T]) -> Result[Bool, String] effects { Async } {
+  await Channel.is_closed[T](ch)
+}
+
+pub async fn select_from[T: Send](channels: Array[Channel[T]], start: Int) -> Result[(Int, Option[T]), String] effects { Async } {
+  await Channel.select_from[T](channels, start)
+}
+
+pub async fn watch[T: Send + Sync](initial: T) -> Result[Watch[T], String] effects { Async } {
+  await Watch.new[T](initial)
+}
+
+pub async fn watch_get[T: Send + Sync](w: Watch[T]) -> Result[T, String] effects { Async } {
+  await Watch.get[T](w)
+}
+
+pub async fn watch_version[T: Send + Sync](w: Watch[T]) -> Result[Int, String] effects { Async } {
+  await Watch.version[T](w)
+}
+
+pub async fn watch_send[T: Send + Sync](w: Watch[T], value: T) -> Result[Unit, String] effects { Async } {
+  await Watch.send[T](w, value)
+}
+
+pub async fn watch_close[T: Send + Sync](w: Watch[T]) -> Result[Unit, String] effects { Async } {
+  await Watch.close[T](w)
+}
+
+pub async fn watch_is_closed[T: Send + Sync](w: Watch[T]) -> Result[Bool, String] effects { Async } {
+  await Watch.is_closed[T](w)
+}
+
+pub async fn watch_changed[T: Send + Sync](w: Watch[T], seen: Int) -> Result[Option[(Int, T)], String] effects { Async } {
+  await Watch.changed[T](w, seen)
+}
+
+pub async fn broadcast[T: Send + Sync](capacity: Int) -> Result[Broadcast[T], String] effects { Async } {
+  await Broadcast.new[T](capacity)
+}
+
+pub async fn broadcast_subscribe[T: Send + Sync](b: Broadcast[T]) -> Result[BroadcastReceiver[T], String] effects { Async } {
+  await Broadcast.subscribe[T](b)
+}
+
+pub async fn broadcast_send[T: Send + Sync](b: Broadcast[T], value: T) -> Result[Int, String] effects { Async } {
+  await Broadcast.send[T](b, value)
+}
+
+pub async fn broadcast_close[T: Send + Sync](b: Broadcast[T]) -> Result[Unit, String] effects { Async } {
+  await Broadcast.close[T](b)
+}
+
+pub async fn broadcast_recv[T: Send + Sync](rx: BroadcastReceiver[T]) -> Result[BroadcastRecv[T], String] effects { Async } {
+  await Broadcast.recv[T](rx)
+}
+
+pub async fn broadcast_try_recv[T: Send + Sync](rx: BroadcastReceiver[T]) -> Result[Option[BroadcastRecv[T]], String] effects { Async } {
+  await Broadcast.try_recv[T](rx)
+}

@@ -1275,6 +1275,7 @@ impl Item {
             data.downcast_ref::<Channel>()
                 .map(|c| c.node.0)
                 .or_else(|| data.downcast_ref::<StateCell>().map(|c| c.node.0))
+                .or_else(|| crate::pubsub::node::<Node>(data))
         })?;
         Ok(Self {
             value: value.clone(),
@@ -1392,6 +1393,34 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
         check(span)?;
         let unit = Value::Lit(Literal::Unit);
         let result = match name.as_str() {
+            op if op.starts_with("Watch.") || op.starts_with("Broadcast.") => {
+                wait_for(|| crate::pubsub::attempt(op, &args, Node::new)).await
+            }
+            "Channel.len" => Ok(Value::Lit(Literal::Int(
+                channel_of(&args[0]).queue().items.len() as i64,
+            ))),
+            "Channel.is_closed" => Ok(Value::Lit(Literal::Bool(
+                channel_of(&args[0]).queue().closed,
+            ))),
+            "Channel.try_send" => {
+                let target = channel_of(&args[0]);
+                Item::new(&args[1])
+                    .and_then(|item| target.try_send(&mut Some(item)))
+                    .map(|sent| {
+                        if sent {
+                            PROGRESS.set(PROGRESS.get() + 1)
+                        }
+                        Value::Lit(Literal::Bool(sent))
+                    })
+            }
+            "Channel.try_recv" => match channel_of(&args[0]).try_receive() {
+                Some(None) => Err("channel closed".into()),
+                Some(Some(v)) => {
+                    PROGRESS.set(PROGRESS.get() + 1);
+                    Value::variant("Some", vec![v], span).map_err(|e| e.message)
+                }
+                None => Value::variant("None", vec![], span).map_err(|e| e.message),
+            },
             "Channel.new" => match args[0].integer() {
                 n @ 1..=1024 => Ok(Value::Handle(
                     "Channel",
@@ -1424,8 +1453,13 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                     Err(e) => Err(e),
                 }
             }
-            "Channel.recv" | "Channel.select" => {
-                let select = name == "Channel.select";
+            "Channel.recv" | "Channel.select" | "Channel.select_from" => {
+                let select = name != "Channel.recv";
+                let start = if name == "Channel.select_from" {
+                    args[1].integer()
+                } else {
+                    0
+                };
                 let channels: Vec<_> = if select {
                     let Value::Array(items, _) = &args[0] else {
                         unreachable!("checked channel array")
@@ -1437,10 +1471,11 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                 if (1..=32).contains(&channels.len()) {
                     let queues: Vec<_> = channels.iter().map(channel_of).collect();
                     match wait_for(|| {
-                        Ok(queues
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, q)| q.try_receive().map(|item| (i, item))))
+                        let first = start.rem_euclid(queues.len() as i64) as usize;
+                        Ok((0..queues.len()).find_map(|offset| {
+                            let i = (first + offset) % queues.len();
+                            queues[i].try_receive().map(|item| (i, item))
+                        }))
                     })
                     .await
                     {
@@ -1719,4 +1754,22 @@ pub fn update<'a>(
             Err(message) => outcome(Err(&message), span),
         }
     })
+}
+
+impl crate::pubsub::Storage for Node {
+    type Item = Item;
+    fn id(&self) -> usize {
+        self.0
+    }
+    fn store(&self, value: &Value) -> Result<Item, String> {
+        let item = Item::new(value)?;
+        OWNERS.with_borrow_mut(|graph| graph.attach(self.0, &item.targets))?;
+        Ok(item)
+    }
+    fn remove(&self, item: &Item) {
+        OWNERS.with_borrow_mut(|graph| graph.detach(self.0, &item.targets))
+    }
+    fn read(item: &Item) -> (&Value, usize) {
+        (&item.value, item.bytes)
+    }
 }
