@@ -22,7 +22,14 @@ fn main() {
             .compile("stage2");
         let archive = if msvc { "stage2.lib" } else { "libstage2.a" };
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        for path in [dir.join("program.o"), out.join(archive)] {
+        let mut program = dir.join("program.o");
+        if msvc {
+            // Preserve the capture's portable filename, but give link.exe a native object path.
+            let obj = out.join("stage2_program.obj");
+            std::fs::copy(program, &obj).expect("copy Stage 2 object for MSVC");
+            program = obj;
+        }
+        for path in [program, out.join(archive)] {
             println!("cargo:rustc-link-arg-bin=shiki={}", path.display());
         }
         println!("cargo:rustc-cfg=shiki_embedded_stage2");
