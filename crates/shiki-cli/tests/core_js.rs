@@ -465,3 +465,23 @@ assert.throws(main, e => e.code === 'SHK-R005');
         "Some(Point { n: 5 })\n"
     );
 }
+
+#[test]
+fn async_main_requires_the_promise_backend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = include_str!("../../../examples/concurrency.shiki");
+    let refused = cli(tmp.path(), src, "js", "core", "run");
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let diagnostic: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "SHK-B001");
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("async function")
+    );
+
+    let auto = cli(tmp.path(), src, "js", "auto", "run");
+    assert!(auto.status.success(), "{auto:?}");
+    assert_eq!(auto.stdout, b"Some(\"A\")\nSome(\"B\")\nNone\n");
+}

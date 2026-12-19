@@ -7,6 +7,26 @@ pub(super) fn generate(
     ast: &Program,
     checked: &Checked<'_>,
 ) -> Result<Fallible<Module>, Unsupported> {
+    // Async entry points need the Promise and host bindings of the JS lowerer.
+    let asynchronous = ast
+        .functions
+        .iter()
+        .chain(ast.impls.iter().flat_map(|i| &i.methods))
+        .find(|f| f.asynchronous)
+        .map(|f| f.name.span)
+        .or_else(|| {
+            ast.traits
+                .iter()
+                .flat_map(|t| &t.methods)
+                .find(|m| m.asynchronous)
+                .map(|m| m.name.span)
+        });
+    if let Some(span) = asynchronous {
+        return Err(Unsupported {
+            span,
+            feature: "async function",
+        });
+    }
     let program = ir::lower_checked_to_core(checked)?;
     check_portable_subset(&program)?;
     let verified = ir::verify(&program).map_err(|v| Unsupported {

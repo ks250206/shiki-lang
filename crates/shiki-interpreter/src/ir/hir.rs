@@ -189,6 +189,10 @@ pub enum ExprKind {
     /// A runtime trap whose text is computed: the code (`SHK-R003`), one
     /// space, then the message (ADR 0288). `unwrap`, `expect` and `panic`.
     Trap(Box<Expr>),
+    StaticTrap {
+        code: &'static str,
+        message: String,
+    },
 }
 
 /// A loop of the function, in source order of the loop keyword (#468).

@@ -81,7 +81,8 @@ fn assigned(e: &Expr, out: &mut BTreeSet<LocalId>) {
         es.into_iter().for_each(|x| assigned(x, out));
     }
     match &e.kind {
-        H::Literal(_)
+        H::StaticTrap { .. }
+        | H::Literal(_)
         | H::Read(_)
         | H::ResultValue
         | H::Continue(_)

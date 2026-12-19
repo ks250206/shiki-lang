@@ -464,6 +464,17 @@ impl<'a> Builder<'a> {
                 return Ok(None);
             }
             H::Try(x) => return self.try_(e, x),
+            H::StaticTrap { code, message } => {
+                self.protect(span)?;
+                self.finish(
+                    span,
+                    Exit::Trap {
+                        code: (*code).into(),
+                        message: message.clone(),
+                    },
+                );
+                return Ok(None);
+            }
             H::Trap(x) => {
                 if let Some(text) = self.expr(x)? {
                     let op =

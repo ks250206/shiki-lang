@@ -1351,27 +1351,10 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
-    /// The generated `T@try_from(fields)`: `if invariant { Ok(T { fields }) }
-    /// else { Err("T invariant failed") }`. Its synthetic nodes share the
-    /// record's span, so they are lowered here rather than through the
-    /// checker's tables.
-    fn invariant_ctor(&mut self, f: &ast::Function, result: &IrTy) -> Result<Expr> {
+    fn invariant_message(f: &ast::Function, span: Span) -> Result<String> {
         use ast::ExprKind as A;
-        let span = f.body.span;
         let shape = || unsupported(span, "invariant constructor");
-        let A::If(predicate, ok, Some(err)) = &f.body.kind else {
-            return Err(shape());
-        };
-        let A::Call(_, ok_args) = &ok.kind else {
-            return Err(shape());
-        };
-        let [
-            ast::Expr {
-                kind: A::Validated(_, values),
-                ..
-            },
-        ] = ok_args.as_slice()
-        else {
+        let A::If(_, _, Some(err)) = &f.body.kind else {
             return Err(shape());
         };
         let A::Call(_, err_args) = &err.kind else {
@@ -1386,6 +1369,33 @@ impl<'a> Builder<'a, '_> {
         else {
             return Err(shape());
         };
+        Ok(message.to_string())
+    }
+
+    /// The generated `T@try_from(fields)`: `if invariant { Ok(T { fields }) }
+    /// else { Err("T invariant failed") }`. Its synthetic nodes share the
+    /// record's span, so they are lowered here rather than through the
+    /// checker's tables.
+    fn invariant_ctor(&mut self, f: &ast::Function, result: &IrTy) -> Result<Expr> {
+        use ast::ExprKind as A;
+        let span = f.body.span;
+        let shape = || unsupported(span, "invariant constructor");
+        let A::If(predicate, ok, _) = &f.body.kind else {
+            return Err(shape());
+        };
+        let A::Call(_, ok_args) = &ok.kind else {
+            return Err(shape());
+        };
+        let [
+            ast::Expr {
+                kind: A::Validated(_, values),
+                ..
+            },
+        ] = ok_args.as_slice()
+        else {
+            return Err(shape());
+        };
+        let message = Self::invariant_message(f, span)?;
         let condition = self.expr(predicate, ScopeId(0))?;
         let IrTy::Adt(_, args) = result else {
             return Err(shape());
@@ -1395,7 +1405,7 @@ impl<'a> Builder<'a, '_> {
         let record = self.made(span, record_ty, record);
         let (ok_v, _) = self.variant(result, "Ok").ok_or_else(shape)?;
         let (err_v, _) = self.variant(result, "Err").ok_or_else(shape)?;
-        let text = Expr::new(span, IrTy::String, H::Text(message.to_string()));
+        let text = Expr::new(span, IrTy::String, H::Text(message));
         let then_ = self.made(span, result.clone(), H::Variant(ok_v, vec![record]));
         let else_ = self.made(span, result.clone(), H::Variant(err_v, vec![text]));
         let kind = H::If {
@@ -2168,7 +2178,7 @@ impl<'a> Builder<'a, '_> {
                 }
                 H::Record(vec![(FieldId(0), x)])
             }
-            A::Struct(n, fields) if n.type_args.is_empty() => {
+            A::Struct(n, fields) => {
                 // A struct-like variant carries one hidden struct (ADR 0120).
                 if let Some((variant, payload)) = self.variant(&ty, &n.text) {
                     let [inner] = payload.as_slice() else {
@@ -2177,7 +2187,15 @@ impl<'a> Builder<'a, '_> {
                     let record = self.record_literal(inner, fields, span, scope)?;
                     H::Variant(variant, vec![Expr::new(span, inner.clone(), record)])
                 } else {
-                    self.record_literal(&ty, fields, span, scope)?
+                    let IrTy::Adt(id, types) = &ty else {
+                        return Err(unsupported(span, "struct literal"));
+                    };
+                    let name = self.adts.borrow().adts[id.0].item.name.clone();
+                    if self.checked.has_invariant_ctor(&name) {
+                        self.checked_literal(&name, types, &ty, fields, span, scope)?
+                    } else {
+                        self.record_literal(&ty, fields, span, scope)?
+                    }
                 }
             }
             A::Field(base, f) => {
@@ -2710,6 +2728,127 @@ impl<'a> Builder<'a, '_> {
             origins,
             kind,
         }
+    }
+
+    /// Evaluate initializers in source order before calling the generated
+    /// constructor in declaration order. Only its Validated node bypasses this check.
+    fn checked_literal(
+        &mut self,
+        name: &str,
+        types: &[IrTy],
+        ty: &IrTy,
+        fields: &[(ast::Name, ast::Expr)],
+        span: Span,
+        scope: ScopeId,
+    ) -> Result<H> {
+        let shape = || unsupported(span, "invariant constructor");
+        let ctor = format!("{name}@try_from");
+        let f = self
+            .checked
+            .program
+            .functions
+            .iter()
+            .find(|f| f.name.text == ctor && self.checked.is_invariant_ctor(f))
+            .ok_or_else(shape)?;
+        let id = *self.ids.get(&f.name.span).ok_or_else(shape)?;
+        let header = &self.headers[id.0];
+        let message = Self::invariant_message(f, span)?;
+        let result = subst(&header.result, types);
+        let block = self.child_scope(scope, span);
+        let H::Record(values) = self.record_literal(ty, fields, span, block)? else {
+            return Err(shape());
+        };
+        let mut statements = Vec::with_capacity(values.len());
+        let mut args = (0..header.params.len()).map(|_| None).collect::<Vec<_>>();
+        for (field, value) in values {
+            let local = self.frame.locals.bind(hir::Local {
+                item: synthetic("$field"),
+                ty: value.ty.clone(),
+                scope: block,
+                local: false,
+                affine: false,
+                mutable: false,
+            });
+            self.origins.insert(local, value.origins.clone());
+            *args.get_mut(field.0).ok_or_else(shape)? =
+                Some(self.made(value.span, value.ty.clone(), H::Read(local)));
+            let pat = hir::Pattern {
+                span: value.span,
+                ty: value.ty.clone(),
+                kind: hir::PatternKind::Bind(local),
+            };
+            statements.push(hir::Statement {
+                span: value.span,
+                kind: hir::StatementKind::Let(pat, value),
+            });
+        }
+        let call = self.made(
+            span,
+            result.clone(),
+            H::Call {
+                target: hir::Dispatch::Direct(id),
+                args: args
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(shape)?,
+                types: types.to_vec(),
+                effects: header.effects.clone(),
+            },
+        );
+        let mut arms = vec![];
+        for (tag, payload) in [("Ok", ty.clone()), ("Err", IrTy::String)] {
+            let child = self.child_scope(block, span);
+            let (variant, params) = self.variant(&result, tag).ok_or_else(shape)?;
+            if params.as_slice() != std::slice::from_ref(&payload) {
+                return Err(shape());
+            }
+            let (kind, body) = if tag == "Ok" {
+                let v = self.frame.locals.bind(hir::Local {
+                    item: synthetic("$validated"),
+                    ty: ty.clone(),
+                    scope: child,
+                    local: false,
+                    affine: false,
+                    mutable: false,
+                });
+                (
+                    hir::PatternKind::Bind(v),
+                    self.made(span, ty.clone(), H::Read(v)),
+                )
+            } else {
+                (
+                    hir::PatternKind::Wildcard,
+                    Expr::new(
+                        span,
+                        IrTy::Never,
+                        H::StaticTrap {
+                            code: "SHK-R004",
+                            message: message.clone(),
+                        },
+                    ),
+                )
+            };
+            arms.push(hir::Arm {
+                span,
+                scope: child,
+                pattern: hir::Pattern {
+                    span,
+                    ty: result.clone(),
+                    kind: hir::PatternKind::Variant(
+                        variant,
+                        vec![hir::Pattern {
+                            span,
+                            ty: payload,
+                            kind,
+                        }],
+                    ),
+                },
+                guard: None,
+                body,
+            });
+        }
+        let tail = self.made(span, ty.clone(), H::Match(Box::new(call), arms));
+        Ok(H::Block(block, statements, Box::new(tail)))
     }
 
     fn record_literal(

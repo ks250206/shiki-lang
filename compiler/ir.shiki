@@ -360,7 +360,9 @@ pub fn behavior(op: Op) -> Behavior {
     Op.MakeDyn(_, _) => Behavior.Resource,
     // `trap.text` records the text of the trap that follows it.
     Op.Intrinsic(name, _) => {
-      if name == "trap.text" { return Behavior.Effect }
+      if name == "trap.text" {
+        return Behavior.Effect
+      }
       match intrinsic(name) {
         Some((_, _, true)) => Behavior.Resource,
         _ => Behavior.Total,

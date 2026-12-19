@@ -1427,7 +1427,7 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 "#,
         "(0, Ok(Some(\"first\")))\nOk(Some(\"second\"))\n",
     );
-    legacy_parity(
+    async_trace(
         r#"async fn now() -> Result[Option[String],String] effects { Async } { Ok(Some("now")) }
 async fn wrapped_now() -> Result[Option[String],String] effects { Async } { await now() }
 async fn main() -> Result[Unit,String] effects { Async, Console } {
@@ -1439,10 +1439,8 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 }
 "#,
         "(0, Ok(Some(\"now\")))\nOk(Some(\"A\"))\n",
-        None,
-        false,
     );
-    legacy_parity(
+    async_trace(
         r#"async fn now() -> Result[Unit,String] effects { Async } { Ok(()) }
 async fn wrapped_now() -> Result[Unit,String] effects { Async } { await now() }
 async fn main() -> Result[Unit,String] effects { Async, Console } {
@@ -1454,8 +1452,6 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 }
 "#,
         "(0, Ok(()))\nOk(None)\n",
-        None,
-        false,
     );
 }
 
@@ -1533,13 +1529,24 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
   Ok(())
 }
 "#;
-    legacy_parity(src, "21\n20\n11\n10\n", Some("SHK-R001"), false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tasks.shiki");
+    fs::write(&path, src).unwrap();
+    let legacy = invoke(&path, "run", "interpreter", &["--pipeline", "legacy"]);
+    // The reader thread may not have registered its cleanups yet.
+    assert!(!legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("SHK-R001"));
+    assert!(legacy.stdout.ends_with(b"11\n10\n"), "{legacy:?}");
+    for target in ["interpreter", "wasm-gc"] {
+        let out = invoke(&path, "run", target, &["--pipeline", "core"]);
+        assert_eq!(out.status.code(), legacy.status.code(), "{target}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("SHK-R001"));
+        assert_eq!(out.stdout, b"21\n20\n11\n10\n", "{target}");
+    }
     // A faulting first argument unwinds first. Its sibling has not reached
     // a wait, so it holds no registration; the evaluator's worker thread
     // may or may not have started it before the trap.
     let src = src.replace("Task.join(read(q),fail())", "Task.join(fail(),read(q))");
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tasks.shiki");
     fs::write(&path, &src).unwrap();
     let legacy = invoke(&path, "run", "interpreter", &["--pipeline", "legacy"]);
     assert!(legacy.stdout.starts_with(b"11\n10\n"), "{legacy:?}");
@@ -1549,7 +1556,7 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
         assert!(String::from_utf8_lossy(&out.stderr).contains("SHK-R001"));
         assert_eq!(out.stdout, b"11\n10\n", "{target}");
     }
-    legacy_parity(
+    async_trace(
         r#"async fn reader(q: Channel, n: Int) -> Int effects { Async, Console } {
   defer { println(n) }
   println(await Channel.recv(q))
@@ -1562,8 +1569,6 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 }
 "#,
         "1\n2\nErr(\"timeout\")\n",
-        None,
-        false,
     );
 }
 
@@ -1659,5 +1664,36 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
             serde_json::from_str(fs::read_to_string(&trace).unwrap().trim()).unwrap();
         assert_eq!(record["actualRoute"], "legacy_fallback", "{src}");
         assert_eq!(record["reason"], "core_unsupported", "{src}");
+    }
+}
+
+#[test]
+fn invariant_literals_preserve_field_order_and_cleanup() {
+    for (src, expected) in [
+        (
+            r#"struct R { lo: Int, hi: Int, invariant lo <= hi }
+fn main() effects { Console } {
+ defer { println(3) }
+ errdefer { println(4) }
+ let _ = R { hi: { println(1); 1 }, lo: { println(2); 2 } }
+}
+"#,
+            "1\n2\n4\n3\n",
+        ),
+        (
+            r#"struct Pair[T] { lo: Int, hi: Int, tag: T, invariant lo <= hi }
+fn main() effects { Console } {
+ defer { println(3) }
+ errdefer { println(4) }
+ let p = Pair[Int] { tag: 7, lo: 1, hi: 2 }
+ println(p.tag)
+ let _ = Pair[Int] { hi: { println(1); 1 }, lo: { println(2); 2 }, tag: 0 }
+}
+"#,
+            "7\n1\n2\n4\n3\n",
+        ),
+    ] {
+        compare_on(src, "SHK-R004", &["--pipeline", "legacy"]);
+        legacy_parity(src, expected, Some("SHK-R004"), true);
     }
 }
