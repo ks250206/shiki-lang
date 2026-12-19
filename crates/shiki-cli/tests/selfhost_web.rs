@@ -747,11 +747,26 @@ import {{ Worker, isMainThread, workerData }} from "node:worker_threads";
 if (isMainThread) {{
   new Worker(new URL(import.meta.url), {{ workerData: process.argv[2], resourceLimits: {{ stackSizeMb: 256 }} }});
 }} else {{
+  const writeAll = (fd, text) => {{
+    const buf = Buffer.from(String(text));
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < buf.length; ) {{
+      try {{
+        i += fs.writeSync(fd, buf, i, buf.length - i);
+      }} catch (e) {{
+        if (e && (e.code === "EAGAIN" || e.code === "EWOULDBLOCK")) {{
+          Atomics.wait(wait, 0, 0, 1);
+          continue;
+        }}
+        throw e;
+      }}
+    }}
+  }};
   const {{ run }} = await import(pathToFileURL({host:?}).href);
   const bytes = fs.readFileSync(workerData);
-  fs.writeSync(2, "valid " + WebAssembly.validate(bytes) + "\n");
-  const r = await run(bytes, {{ jsStringBuiltins: "off", stdout: t => fs.writeSync(1, t), stderr: t => fs.writeSync(2, t) }});
-  if (!r.ok) fs.writeSync(2, "TRAP " + JSON.stringify(r.trap) + "\n");
+  writeAll(2, "valid " + WebAssembly.validate(bytes) + "\n");
+  const r = await run(bytes, {{ jsStringBuiltins: "off", stdout: t => writeAll(1, t), stderr: t => writeAll(2, t) }});
+  if (!r.ok) writeAll(2, "TRAP " + JSON.stringify(r.trap) + "\n");
 }}
 "#,
             host = host.to_str().unwrap()
