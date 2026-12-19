@@ -91,7 +91,7 @@ def case(name, compiler, cwd, rust):
             src = cwd / "main.shiki"
         else:
             src.write_text(source)
-        flags = ["--target", "native", "--pipeline", "core"] if rust else []
+        flags = ["--target", "native", "--pipeline", "core"] if rust else ["--target", "native"]
         trap = name.startswith("SHK-")
         if rust and name == "values":
             p = run(compiler, "run", src.name)

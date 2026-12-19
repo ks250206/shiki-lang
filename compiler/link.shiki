@@ -117,9 +117,7 @@ pub async fn build(source: String, args: Array[String]) -> Result[Unit, String] 
     Err(message) => {
       let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
       let diagnostic = "{\"code\":" + core_json.quote(code) + ",\"message\":" + core_json.quote(message) + "}"
-      (await Cli.stderr(diagnostic + "\n"))?
-      await Cli.exit(1)
-      Ok(())
+      Err(diagnostic)
     },
   }
 }

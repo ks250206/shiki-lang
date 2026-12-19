@@ -70,7 +70,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     match await cli.command(args) {
       Ok(()) => return Ok(()),
       Err(message) => {
-        await Cli.stderr(message + "\n")?
+        await Cli.stderr(cli.error_text(args, message) + "\n")?
         await Cli.exit(if message.starts_with("unexpected argument") || message.starts_with("error:") { 2 } else { 1 })
         return Ok(())
       },
@@ -81,7 +81,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       Some(path) => await Fs.read_text(path)?,
       None => await Cli.stdin()?,
     }
-    return await link.build(source, args)
+    if let Err(message) = await link.build(source, args) {
+      await Cli.stderr(message + "\n")?
+      await Cli.exit(1)
+    }
+    return Ok(())
   }
   if stage == "emit-rust" || stage == "emit-wasi" {
     let mut files = [("@", args.get(1).unwrap_or("<stdin>"), await Cli.stdin()?)]

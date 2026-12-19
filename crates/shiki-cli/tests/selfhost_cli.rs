@@ -61,6 +61,171 @@ fn session(exe: &Path) -> Vec<Value> {
     ids
 }
 
+fn dispatch_regressions(dir: &Path, stage: &Path) {
+    let cli = |args: &[&str]| {
+        let mut c = Command::new(RUST);
+        c.current_dir(dir)
+            .env("SHIKI_STAGE2_BIN", stage)
+            .env("SHIKI_TEST_CACHE", dir.join("cache"))
+            .args(args);
+        c
+    };
+    for args in [&["run", "--bogus"][..], &["run", "--policy"]] {
+        assert_eq!(cli(args).output().unwrap().status.code(), Some(2));
+    }
+    let missing = cli(&["check", "missing.shiki", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(serde_json::from_slice::<Value>(&missing.stderr).unwrap()["code"].is_string());
+    let source = dir.join("probe.shiki");
+    for (body, code) in [
+        (
+            "async fn main() effects { Async, Console } { println(\"once\")\n await Cli.exit(7) }",
+            7,
+        ),
+        (
+            "fn main() effects { Console } { println(\"once\")\n assert false }",
+            1,
+        ),
+    ] {
+        fs::write(&source, body).unwrap();
+        let out = cli(&["run", "probe.shiki", "--target=native"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stdout, b"once\n", "{out:?}");
+    }
+    fs::write(
+        &source,
+        "@test(snapshot)\nfn report() -> String { \"sample\" }",
+    )
+    .unwrap();
+    let standalone = Command::new(stage)
+        .current_dir(dir)
+        .args(["test", "probe.shiki"])
+        .output()
+        .unwrap();
+    assert!(
+        !standalone.status.success()
+            && String::from_utf8_lossy(&standalone.stderr).contains("SHK-B001 unsupported test"),
+        "{standalone:?}"
+    );
+    let test = || cli(&["test", "probe.shiki"]).output().unwrap();
+    success(cli(&["test", "probe.shiki", "-u"]).output().unwrap());
+    success(test());
+    fs::write(
+        &source,
+        "@test(snapshot)\nfn report() -> String { \"changed\" }",
+    )
+    .unwrap();
+    let out = test();
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("snapshot"),
+        "{out:?}"
+    );
+    success(cli(&["test", "probe.shiki", "-u"]).output().unwrap());
+    success(test());
+    fs::write(
+        &source,
+        "@before_each\nfn setup() -> Int { 42 }\n@test\nfn answer(n: Int) { assert n == 42 }",
+    )
+    .unwrap();
+    success(test());
+    fs::write(&source, "@test\nfn slow() { while true {} }").unwrap();
+    for args in [
+        &["test", "probe.shiki", "--timeout-ms=50"][..],
+        &["test", "probe.shiki"],
+    ] {
+        let out = cli(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && (err.contains("timed out") || err.contains("timeout")),
+            "{out:?}"
+        );
+    }
+    fs::write(&source, "fn main() {}").unwrap();
+    let failed = cli(&[
+        "run",
+        "probe.shiki",
+        "--target=native",
+        "--cc",
+        "./missing-compiler",
+    ])
+    .output()
+    .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        !fs::read_dir(dir).unwrap().flatten().any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".shiki")
+            && e.path().is_dir())
+    );
+    if Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", "wasm32-wasip1"])
+        .output()
+        .is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir())
+    {
+        success(cli(&["build", "probe.shiki"]).output().unwrap());
+        assert!(
+            fs::read(dir.join("probe.wasm"))
+                .unwrap()
+                .starts_with(b"\0asm")
+        );
+    }
+    #[cfg(unix)]
+    streaming_native_child(dir, stage);
+}
+
+#[cfg(unix)]
+fn streaming_native_child(dir: &Path, stage: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // A deterministic linker fixture lets a synchronous Stage 2 program wait
+    // for stdin without requesting the host's async backend.
+    let cc = dir.join("fixture-cc");
+    fs::write(
+        &cc,
+        r#"#!/bin/sh
+if [ "$1" = program.o ]; then
+  cat >program.exe <<'APP'
+#!/bin/sh
+echo ready
+read line
+exit 7
+APP
+  chmod +x program.exe
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    // A buffered runner cannot return the marker before the child consumes EOF.
+    let mut child = Command::new(RUST)
+        .current_dir(dir)
+        .env("SHIKI_STAGE2_BIN", stage)
+        .args(["run", "probe.shiki", "--target", "native", "--cc"])
+        .arg(cc)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0; 6];
+        if stdout.read_exact(&mut buf).is_ok() {
+            let _ = tx.send(buf);
+        }
+    });
+    let marker = rx.recv_timeout(std::time::Duration::from_secs(30));
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    assert_eq!(marker.unwrap(), *b"ready\n");
+    assert_eq!(status.code(), Some(7));
+}
+
 #[test]
 fn unified_cli() {
     let tmp = tempfile::tempdir().unwrap();
@@ -89,6 +254,7 @@ fn unified_cli() {
             .output()
             .unwrap(),
     );
+    dispatch_regressions(&dir, &stage);
     let run = |exe: &Path, args: &[&str]| {
         Command::new(exe)
             .current_dir(&dir)

@@ -479,6 +479,8 @@ fn command() -> ExitCode {
         return code;
     }
     #[cfg(not(target_family = "wasm"))]
+    frontend::normalize(&mut argv);
+    #[cfg(not(target_family = "wasm"))]
     if let Some(code) = frontend::dispatch(&argv) {
         return code;
     }
@@ -938,6 +940,8 @@ fn command() -> ExitCode {
             println!("{}", serde_json::to_string_pretty(&data).unwrap());
         } else {
             println!("shiki {} (interpreter)", env!("CARGO_PKG_VERSION"));
+            #[cfg(not(target_family = "wasm"))]
+            println!("primary pipeline: {}", frontend::primary());
             for row in data["features"].as_array().unwrap() {
                 println!("{}: {}", row[0].as_str().unwrap(), row[1].as_str().unwrap());
             }
@@ -1221,6 +1225,16 @@ fn environment() -> Vec<serde_json::Value> {
             "optional for shiki prove --solver cvc5; install cvc5",
         ),
     ];
+    let linker = if cfg!(target_env = "msvc") {
+        "clang"
+    } else {
+        "cc"
+    };
+    rows.push(row(
+        linker,
+        tool_version(linker, &["--version"]),
+        "install a C compiler and linker for native builds",
+    ));
     // The js target runs on Node.js 24.2 or later.
     let node = tool_version("node", &["--version"]);
     let recent = node.as_deref().and_then(|v| {
@@ -1248,7 +1262,7 @@ fn environment() -> Vec<serde_json::Value> {
     rows.push(row(
         "rustc",
         rustc.clone(),
-        "--target native and wasm need a Rust toolchain; install rustup",
+        "--target wasm needs a Rust toolchain; install rustup",
     ));
     rows.push(row(
         "wasm32-wasip1",

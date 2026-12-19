@@ -21,7 +21,7 @@ fn compare(dir: &Path, stage: &Path, entry: &str, expected: &str) {
     let app = dir.join("app.exe");
     ok(Command::new(stage)
         .current_dir(dir)
-        .args(["build", entry, "-o", "app.exe"]));
+        .args(["build", entry, "--target", "native", "-o", "app.exe"]));
     let bytes = fs::read(&app).unwrap();
     let file = object::File::parse(bytes.as_slice()).unwrap();
     for sym in file.symbols().chain(file.dynamic_symbols()) {
@@ -95,7 +95,7 @@ fn persistent_trees(dir: &Path, stage: &Path) {
             Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
         let exe = dir.join("tree.exe");
         ok(Command::new(stage)
-            .arg("build")
+            .args(["build", "--target", "native"])
             .arg(&source)
             .arg("-o")
             .arg(&exe));
@@ -310,7 +310,7 @@ fn main() effects { Console } {
     let stdin = |source: &str| {
         let mut child = Command::new(&stage)
             .current_dir(dir)
-            .args(["build", "--stdin", "-o", "stdin.exe"])
+            .args(["build", "--stdin", "--target", "native", "-o", "stdin.exe"])
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

@@ -20,6 +20,18 @@ class FreezeTest(unittest.TestCase):
         manifest.write_text(json.dumps(inventory(self.root)))
         verify(self.root)
 
+    def test_line_endings_and_scope(self):
+        files = inventory(self.root)["files"]
+        for name in ("lib", "constant", "instances", "core_types"):
+            self.assertIn(f"{SYNTAX}/{name}.rs", files)
+        for name in ("types", "uniqueness", "affine"):
+            self.assertIn(f"{INTERPRETER}/{name}.rs", files)
+        file = self.root / INTERPRETER / "types.rs"
+        file.write_bytes(b"a\nb\n")
+        expected = inventory(self.root)
+        file.write_bytes(b"a\r\nb\r\n")
+        self.assertEqual(expected, inventory(self.root))
+
     def test_modified(self):
         (self.root / SYNTAX / "lexer.rs").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "lexer.rs"):
@@ -31,9 +43,9 @@ class FreezeTest(unittest.TestCase):
             verify(self.root)
 
     def test_membership(self):
-        for subdir in (SYNTAX + "/parser", INTERPRETER + "/check"):
+        for subdir in (SYNTAX + "/parser", INTERPRETER + "/check", INTERPRETER + "/types"):
             path = self.root / subdir / "nested/new.rs"
-            path.parent.mkdir()
+            path.parent.mkdir(parents=True)
             path.touch()
             with self.assertRaisesRegex(ValueError, "new.rs"):
                 verify(self.root)

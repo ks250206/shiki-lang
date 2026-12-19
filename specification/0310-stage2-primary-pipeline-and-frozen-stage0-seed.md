@@ -21,7 +21,14 @@ its interpreter default. Policy, tracing, explicit pipeline selection, strict
 proofs, bindings, watch and extended runtimes retain their host implementation.
 The host can re-load and re-check source because these paths still consume the
 Rust representation. Package editing, environment inspection, notebooks and
-other peripheral commands stay on the host.
+other peripheral commands stay on the host. `shiki lsp` starts the full host
+language server without a file preflight until `compiler/lsp.shiki` reaches
+capability parity with the server used by the VS Code extension.
+
+Build defaults to WASI (`wasm`). Native emission and bootstrap captures use
+the native toolchain. User processes inherit stdio. Plain native tests have
+a ten-second deadline per case. Test options, fixtures and parameterized
+attributes require the host runner before execution.
 
 Doctor JSON and abi expose primaryPipeline. A plain Cargo build without an
 embedded compiler starts at stage0. SHIKI_STAGE2_BIN selects a trusted external
@@ -35,8 +42,10 @@ to repair a bootstrap blocker or promote a reviewed seed explicitly.
 
 1. Record the blocker and regression case or the promotion rationale in the issue.
 2. Review the minimal Rust changes. The inventory covers syntax lexer, parser,
-   formatter, linker, comptime and interpreter checker, including parser and
-   check subtrees. Comptime currently lives in shiki-syntax.
+   formatter, linker, comptime, library root, constants, instances, Core types,
+   interpreter checker, types, uniqueness and affine checks, including the
+   parser, check and types subtrees. The 33 files are hashed after converting
+   CRLF to LF. Comptime currently lives in shiki-syntax.
 3. Run `python3 scripts/check_stage0_freeze.py --refresh`. Inspect every path
    and SHA-256 change in specification/stage0-seed.json alongside the code.
 4. Run `python3 -B scripts/test_stage0_freeze.py` and

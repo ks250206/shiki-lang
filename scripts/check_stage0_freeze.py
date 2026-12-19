@@ -6,18 +6,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "specification/stage0-seed.json"
-FIXED = ("lexer", "parser", "format", "link", "comptime")
+FIXED = ("lexer", "parser", "format", "link", "comptime", "lib", "constant", "instances", "core_types")
 SYNTAX = "crates/shiki-syntax/src"
 INTERPRETER = "crates/shiki-interpreter/src"
 
 
 def inventory(root):
     paths = [root / SYNTAX / f"{name}.rs" for name in FIXED]
-    paths.append(root / INTERPRETER / "check.rs")
+    paths.extend(root / INTERPRETER / f"{name}.rs" for name in ("check", "types", "uniqueness", "affine"))
     paths.extend((root / INTERPRETER).glob("comptime.rs"))
-    for directory in (root / SYNTAX / "parser", root / INTERPRETER / "check"):
+    for directory in (root / SYNTAX / "parser", root / INTERPRETER / "check", root / INTERPRETER / "types"):
         paths.extend(directory.rglob("*.rs"))
-    files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+    files = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
              for p in sorted(paths)}
     return {"schemaVersion": 1, "adr": "0310", "files": files}
 

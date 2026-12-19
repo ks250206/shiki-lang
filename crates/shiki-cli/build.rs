@@ -2,7 +2,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(shiki_embedded_stage2)");
     println!("cargo:rerun-if-env-changed=SHIKI_STAGE2_DIR");
     if let Some(dir) = std::env::var_os("SHIKI_STAGE2_DIR") {
-        let dir = std::path::PathBuf::from(dir).canonicalize().unwrap();
+        let dir = std::path::absolute(dir).unwrap();
         for name in ["compiler_host.c", "runtime.c", "program.o"] {
             println!("cargo:rerun-if-changed={}", dir.join(name).display());
         }
@@ -11,6 +11,7 @@ fn main() {
             .cargo_metadata(false)
             .std("c11")
             .warnings(false)
+            .define("NDEBUG", None)
             .define("SHIKI_EXPECTED_ABI", "3")
             .define("SHIKI_EMBEDDED_STAGE2", None)
             .file(dir.join("compiler_host.c"))

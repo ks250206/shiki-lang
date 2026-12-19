@@ -47,10 +47,41 @@ fn handles_unstructured_test_failures() {
   }
 }
 
+pub fn needs_host(source: String) -> Bool {
+  let tree = match parser.parse_syntax(source) {
+    Ok(t) => t,
+    Err(_) => return false,
+  }
+  for f in tree.functions {
+    for a in f.attributes {
+      if a.name.text == "before_each" || a.name.text == "after_each" || (a.name.text == "test" && a.span.end > a.name.span.end) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
-  let p = hir.package(checked, false).map_err(problem)?
+  let p = match hir.package(checked, false) {
+    Ok(value) => value,
+    Err(d) => {
+      if d.code == "SHK-B001" && d.message.starts_with("unsupported ") && (await Fs.read_text("\0host-backend")).is_ok() {
+        return Ok(true)
+      }
+      return Err(problem(d))
+    },
+  }
   let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
-  let program = lower.core(hir.Package { functions, ..p }).map_err(problem)?
+  let program = match lower.core(hir.Package { functions, ..p }) {
+    Ok(value) => value,
+    Err(d) => {
+      if d.code == "SHK-B001" && d.message.starts_with("unsupported ") && (await Fs.read_text("\0host-backend")).is_ok() {
+        return Ok(true)
+      }
+      return Err(problem(d))
+    },
+  }
   let dir = await Fs.create_temp_dir(".shiki")?
   defer {
     let _ = await Fs.remove_temp(dir)
@@ -78,7 +109,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
             rows = rows.push(await bench.measure(exe, name, json, iterations, warmup, baseline.get(name))?)
           } else {
             let start = await Clock.monotonic_nanos()?
-            let result = await Process.spawn(exe, if json { ["--format=json"] } else { [] }, "", [], "")?
+            let result = await Process.spawn("\0test", if json { [exe, "--format=json"] } else { [exe] }, "", [], "")?
             let elapsed = await Clock.monotonic_nanos()? - start
             duration = ",\"durationMs\":" + (elapsed.to_f64() / 1000000.0).to_string()
             if result.code == 0 {

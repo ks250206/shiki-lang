@@ -97,7 +97,7 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
   // A later syntax error must leave the whole batch untouched.
   for (path, result) in changes {
     if dry { await Cli.stderr("would format " + path + "\n")? } else {
-      (await Fs.write_text(path, result))?
+      await Fs.write_text(path, result)?
     }
   }
   if dry && !changes.is_empty() { await Cli.exit(1) }
@@ -156,6 +156,29 @@ async fn service(name: String, flags: Array[String]) -> Result[Unit, String] eff
   Ok(())
 }
 
+pub fn error_text(args: Array[String], message: String) -> String {
+  if message.starts_with("{") {
+    return message
+  }
+  let mut json = false
+  for i in 0..<args.len() {
+    if args[i] == "--" { break }
+    if args[i] == "--format=json" || (args[i] == "--format" && args.get(i + 1) == Some("json")) { json = true }
+  }
+  if !json {
+    return message
+  }
+  let code = if message.starts_with("SHK-") { message.substring(0, 8).unwrap_or("SHK-I001") } else if message.starts_with("JIT:") { "SHK-B001" } else { "SHK-I001" }
+  "{\"schemaVersion\":1,\"severity\":\"error\",\"code\":" + sourcemap.quote(code) + ",\"message\":" + sourcemap.quote(message) + "}"
+}
+
+async fn extended_test() -> Result[Unit, String] effects { Async, FileSystem } {
+  if (await Fs.read_text("\0host-backend")).is_ok() {
+    return Ok(())
+  }
+  Err("SHK-B001 unsupported test attribute/option in standalone compiler")
+}
+
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
   let mut args = [action]
@@ -167,6 +190,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   while k < raw.len() {
     let flag = raw[k]
     k += 1
+    if action == "test" && (flag == "--timeout-ms" || flag.starts_with("--timeout-ms=")) {
+      return await extended_test()
+    }
     if flag == "--" && action == "run" {
       argv = raw.iter().skip(k).collect()
       break
@@ -253,24 +279,27 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots)?
     }
+    if action == "test" {
+      for (_, source) in package.sources {
+        if testing.needs_host(source) {
+          return await extended_test()
+        }
+      }
+    }
     let checked = match check.check_package(package.sources) {
       Ok(c) => c,
       Err(d) => {
-        if await handoff(d, package) { return Ok(()) }
+        if await handoff(d, package) {
+          return Ok(())
+        }
         return Err(diagnostic(d, package.files, path, json))
       },
     }
-    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary) {
-      Ok(value) => value,
-      Err(message) => {
-        if message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() { return Ok(()) }
-        return Err(message)
-      },
-    }
+    let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
   }
-  let mut backend = "native"
+  let mut backend = if action == "build" && !args.contains("--emit") && !args.contains("--save-temps") && !args.contains("--compiler-host") { "wasm" } else { "native" }
   let mut json = false
   let mut timeout = 5000
   let mut pattern = ""
@@ -369,7 +398,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     match check.check_package(pkg.sources) {
       Ok(_) => {},
       Err(d) => {
-        if await handoff(d, pkg) { return Ok(()) }
+        if await handoff(d, pkg) {
+          return Ok(())
+        }
         return Err(diagnostic(d, pkg.files, entry, json))
       },
     }
@@ -383,7 +414,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if action == "build" && out == "" && emit == "exe" && !bootstrap {
     let stem = if project { await Fs.read_text("\0target:" + graph.roots.get("src:").unwrap())? } else if entry.ends_with(".shiki") { entry.substring(0, entry.len() - 6).unwrap() } else { "main" }
-    out = stem + if backend == "js" { ".js" } else if backend == "native" { "" } else { ".wasm" }
+    out = stem + if backend == "js" { ".js" } else if backend == "native" { await Fs.read_text("\0exe-ext")? } else { ".wasm" }
   }
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
     return Err("SHK-B002 refusing source or ambiguous output path")
@@ -404,13 +435,17 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           match core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines) {
             Ok(value) => value,
             Err(e) => {
-              if await handoff(e, pkg) { return Ok(()) }
+              if await handoff(e, pkg) {
+                return Ok(())
+              }
               return Err(diagnostic(e, pkg.files, entry, json))
             },
           }
         },
         Err(d) => {
-          if await handoff(d, pkg) { return Ok(()) }
+          if await handoff(d, pkg) {
+            return Ok(())
+          }
           return Err(diagnostic(d, pkg.files, entry, json))
         },
       }
@@ -424,13 +459,17 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           match wasmgc.generate(pkg.sources.push(prelude)) {
             Ok(value) => value,
             Err(e) => {
-              if await handoff(e, pkg) { return Ok(()) }
+              if await handoff(e, pkg) {
+                return Ok(())
+              }
               return Err(diagnostic(e, pkg.files, entry, json))
             },
           }
         },
         Err(d) => {
-          if await handoff(d, pkg) { return Ok(()) }
+          if await handoff(d, pkg) {
+            return Ok(())
+          }
           return Err(diagnostic(d, pkg.files, entry, json))
         },
       }
@@ -445,7 +484,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = match core_rust.emit(inputs) {
         Ok(code) => code,
         Err(message) => {
-          if message.starts_with("SHK-B001: unsupported") && (await Fs.read_text("\0host-backend")).is_ok() { return Ok(()) }
+          if message.starts_with("SHK-B001: unsupported") && (await Fs.read_text("\0host-backend")).is_ok() {
+            return Ok(())
+          }
           return Err(message)
         },
       }
@@ -515,7 +556,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if json { flags = flags.push("--format=json") }
     if has_policy { flags = flags.push("--policy").push(policy) }
     if !argv.is_empty() { flags = flags.push("--").concat(argv) }
-    let result = await Process.spawn(exe, flags, "", [], "")?
+    let result = await Process.spawn("\0exec", [exe].concat(flags), "", [], "")?
     print(result.stdout)
     if result.stderr != "" { await Cli.stderr(result.stderr)? }
     if result.code != 0 {

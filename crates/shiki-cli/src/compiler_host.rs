@@ -55,28 +55,12 @@ thread_local! {
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(shiki_embedded_stage2)]
-pub fn embedded(args: Vec<String>) -> Option<u8> {
-    unsafe extern "C" {
-        fn shiki_stage2_entry() -> i32;
-    }
-    // GNU ld may scan the Rust rlib before encountering the C archive.
-    // Keep all four exported callbacks reachable from the Rust side too.
-    std::hint::black_box((
-        shiki_host_v1_invoke as *const (),
-        shiki_host_v1_number as *const (),
-        shiki_host_v1_float_text as *const (),
-        crate::shiki_emit_v1 as *const (),
-    ));
+pub fn set_stage2_args(args: Vec<String>) {
     STAGE2_ARGS.with(|slot| slot.set(args).unwrap());
-    // SAFETY: the linked compiler and its runtime come from the same capture.
-    // The CLI invokes this non-reentrant startup exactly once per process.
-    let status = unsafe { shiki_stage2_entry() };
-    if status == 0 && HOST_REQUIRED.get() {
-        None
-    } else {
-        Some(status as u8)
-    }
+}
+
+pub fn host_required() -> bool {
+    HOST_REQUIRED.get()
 }
 
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
@@ -109,6 +93,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false)?,
         "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true)?,
+        "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
@@ -234,6 +219,14 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 m.len().to_string(),
                 "0".into(),
             ]
+        }
+        "Process.spawn" if arg(0)? == "\0exec" => {
+            let mut command = host_command(arg(2)?, "")?;
+            live(command.args(&args[3..]))?
+        }
+        "Process.spawn" if arg(0)? == "\0test" => {
+            let mut command = host_command(arg(2)?, "")?;
+            test_process(command.args(&args[3..]))?
         }
         "Process.spawn" => {
             let driver = match arg(0)? {
@@ -746,8 +739,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
     if !run {
         return Ok(status(true));
     }
-    let result = command.output()?;
-    let mut result = fields(result);
+    let mut result = live(&mut command)?;
     if root.join("trap.json").exists() {
         let sites: Vec<(String, usize, usize, usize, String, String)> =
             serde_json::from_slice(&fs::read(root.join("trap.json"))?)?;
@@ -771,6 +763,49 @@ fn digit(b: u8) -> io::Result<u32> {
         .to_digit(16)
         .ok_or_else(|| io::Error::other("invalid wasm hex"))
 }
+fn live(command: &mut std::process::Command) -> io::Result<Vec<String>> {
+    let code = command.status()?.code().unwrap_or(1);
+    Ok(vec![code.to_string(), String::new(), String::new()])
+}
+
+fn test_process(command: &mut std::process::Command) -> io::Result<Vec<String>> {
+    use std::{
+        io::{Read, Seek},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    // A pipe can fill before try_wait observes exit. Only failures need stderr.
+    let mut errors = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            errors.rewind()?;
+            let mut bytes = Vec::new();
+            errors.read_to_end(&mut bytes)?;
+            return Ok(vec![
+                status.code().unwrap_or(1).to_string(),
+                String::new(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ]);
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            child.kill()?;
+            child.wait()?;
+            return Ok(vec![
+                "1".into(),
+                String::new(),
+                "test timed out after 10000 ms".into(),
+            ]);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn fields(output: std::process::Output) -> Vec<String> {
     vec![
         output.status.code().unwrap_or(1).to_string(),
