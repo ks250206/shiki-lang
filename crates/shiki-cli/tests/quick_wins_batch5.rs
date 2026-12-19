@@ -122,12 +122,13 @@ fn native_parallel_cancellation_grants_defer_grace_310() {
     fs::write(
         &src,
         r#"
-async fn slow_worker() -> Int effects { Async, Console } {
+async fn slow_worker(ready: Atomic[Int]) -> Int effects { Async, Console } {
     defer {
         let mut acc = 0
         for i in 0..<2000 { acc = acc + i }
         println(format("cleaned={}", acc))
     }
+    (await Atomic.store(ready, 1)).unwrap()
     let mut s = 0
     while true {
         s = s + 1
@@ -135,14 +136,15 @@ async fn slow_worker() -> Int effects { Async, Console } {
     s
 }
 
-async fn fail_fast() -> Int effects { Async } {
+async fn fail_fast(ready: Atomic[Int]) -> Int effects { Async } {
     let mut s = 0
-    for i in 0..<1000 { s = s + i }
+    while s == 0 { s = (await Atomic.load(ready)).unwrap() }
     1 / (s - s)
 }
 
 async fn main() effects { Async, Console } {
-    let _ = await Task.join(slow_worker(), fail_fast())
+    let ready = (await Atomic.new(0)).unwrap()
+    let _ = await Task.join(slow_worker(ready), fail_fast(ready))
 }
 "#,
     )
