@@ -200,5 +200,9 @@ path = "tests/selfhost_bootstrap.rs"
 name = "selfhost_cli"
 path = "tests/selfhost_cli.rs"
 
+[[test]]
+name = "selfhost_interpolation"
+path = "tests/selfhost_interpolation.rs"
+
 [build-dependencies]
 cc = "1"

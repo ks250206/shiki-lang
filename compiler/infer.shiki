@@ -1400,8 +1400,13 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       return Ok((st, if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
     }
   }
-  if sig == None && n.text == "format" {
+  if sig == None && (n.text == "format" || n.text == "@interpolate") {
     if args.is_empty() { arity(st, n, 1, 0)? }
+    let specs = match st.arena[args[0]].kind {
+      Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(text))) if n.text == "@interpolate" => lexer.field_specs(text),
+      _ => [],
+    }
+    let mut slot = 0
     let (st, first) = expect(st, args[0], Ty.TyString)?
     let mut st = st
     let mut diverges = first == Ty.TyNever
@@ -1413,6 +1418,20 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
         Ty.TyVar(_) => return Err(fail(st, st.arena[a].span, "SHK-T003", "cannot infer the type of this format argument; annotate it")),
         _ => (),
       }
+      if n.text == "@interpolate" && t != Ty.TyNever {
+        let spec = specs[slot]
+        let at = st.arena[a].span
+        if spec.starts_with(".") && t != Ty.TyF64 {
+          return Err(fail(st, at, "SHK-T001", "expected F64 for :" + spec + ", found " + types.show(t)))
+        }
+        if ["x", "X", "b", "o"].contains(spec) && t != Ty.TyInt {
+          return Err(fail(st, at, "SHK-T001", "expected Int for :" + spec + ", found " + types.show(t)))
+        }
+        if !implemented(st, t, "Display") {
+          return Err(fail(st, at, "SHK-T007", types.show(t) + " does not implement Display"))
+        }
+      }
+      slot += 1
       diverges = diverges || t == Ty.TyNever
     }
     return Ok((st, if diverges { Ty.TyNever } else { Ty.TyString }))

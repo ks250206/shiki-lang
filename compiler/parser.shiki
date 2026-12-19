@@ -60,7 +60,15 @@ fn prepare(l: Lexed) -> Input {
     if t.kind == Kind.Newline && n > 0 && w[stack[n - 1]] != "{" { breaks = breaks.insert(ts.len(), t.end)
       continue
     }
-    let s = if t.kind == Kind.Newline { "\n" } else { lexer.text(l.source, t) }
+    // Treat fields as a delimited list for lookahead, retaining the real
+    // tokens for spans, template construction and lossless formatting.
+    let s = match t.kind {
+      Kind.FStart => "(",
+      Kind.FMiddle => ",",
+      Kind.FEnd => ")",
+      Kind.Newline => "\n",
+      _ => lexer.text(l.source, t),
+    }
     let i = ts.len()
     ts = ts.push(t)
     w = w.push(s)
@@ -1081,7 +1089,29 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   }
   let params = if w == "async" && i < b && p.w[i] == "fn" { i + 1 } else { i }
   let mut special = ""
-  if (w == "forall" || w == "exists") && a + 4 < b && p.w[a + 2] == ":" {
+  if p.ts[a].kind == Kind.FPlain || p.ts[a].kind == Kind.FStart {
+    special = "Interpolation"
+    let stop = p.close[a]
+    if stop >= b {
+      return invalid(p, a, "unclosed interpolation")
+    }
+    while i <= stop {
+      if p.ts[i].kind == Kind.FMiddle || p.ts[i].kind == Kind.FEnd {
+        let issue = Diagnostic { code: "SHK-P001", start: p.ts[i - 1].end - 1, end: p.ts[i].start + 1, message: "expected expression in interpolation" }
+        return Parsed { nodes: [Node { issue: Some(issue), ..node(p, "Failure", a, i) }], pos: stop + 1 }
+      }
+      let field = expr(p, i, stop, 1, depth + 1)
+      if has_failure(field.nodes) {
+        return field
+      }
+      nodes = nodes.concat(field.nodes)
+      i = field.pos
+      if i > stop || !(p.ts[i].kind == Kind.FMiddle || p.ts[i].kind == Kind.FEnd) {
+        return invalid(p, i, "expected '}' after interpolation expression")
+      }
+      i += 1
+    }
+  } else if (w == "forall" || w == "exists") && a + 4 < b && p.w[a + 2] == ":" {
     let split = until(p, a + 3, b, ["::", ":"])
     if split < b {
       let body = pratt(p, if p.w[split] == "::" { split + 1 } else { split + 2 }, b, 1, depth + 1, records)
@@ -3816,6 +3846,20 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       let method = name(p, index(p, arena[children[1]].span.start) - 2)
       kind = Syntax.Expr(ExprKind.Call(Name { text: "@" + method.text, ..method }))
       children = [children[1], children[0]].concat(children[2..<children.len()])
+    }
+    if n.tag == "Interpolation" {
+      let mut template = ""
+      let mut j = a
+      while j < b {
+        let (spec, part) = lexer.interpolation_part(l.source, p.ts[j])?
+        template += lexer.template_part(spec, part, j == a)
+        j += 1
+        while j < b && p.ts[j].kind != Kind.FMiddle && p.ts[j].kind != Kind.FEnd { j = p.close[j] + 1 }
+      }
+      let site = span(p, a, a + 1)
+      kind = Syntax.Expr(ExprKind.Call(Name { text: "@interpolate", span: site }))
+      children = [arena.len()].concat(children)
+      arena = arena.push(Expr { span: generated_span(arena.len()), kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(template))), children: [] })
     }
     if n.tag == "Call format" && !children.is_empty() && !local_format {
       let id = children[0]

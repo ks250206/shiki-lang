@@ -109,3 +109,13 @@ fn extracts_checked_obligations() {
   assert solver.encode(items[0]).starts_with("vc1 0 3 requires ")
   assert obligations([("@", "fn f() requires 1 {}")]).is_err()
 }
+
+@test
+fn interpolation_types() {
+  let valid = r#"fn f(x: Int) -> String { f"{{x}}={x:04} {f"{x + 1}"}" }"#
+  assert check_package([("@", valid)]).is_ok()
+  for (field, code) in [(r#"f"{}""#, "SHK-P001"), (r#"f"{1""#, "SHK-P001"), (r#"f"}""#, "SHK-P001"), (r#"f"{1:q}""#, "SHK-P001"), (r#"f"{NoShow {}}""#, "SHK-T007"), (r#"f"{"str":.2f}""#, "SHK-T001"), (r#"f"{missing}""#, "SHK-N001")] {
+    let src = "struct NoShow {}\nfn f() -> String { " + field + " }"
+    assert describe(check_package([("@", src)]))[0].starts_with("! " + code)
+  }
+}

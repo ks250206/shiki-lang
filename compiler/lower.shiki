@@ -1103,6 +1103,35 @@ fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[t
   Err(hir.reject(at, "prelude " + name))
 }
 
+fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) -> Out {
+  if spec == "" {
+    return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
+  }
+  if spec.starts_with(".") {
+    let digits = spec[1..<spec.len()].replace("f", "").to_int().unwrap()
+    let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
+    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", [value, n]))
+  }
+  if !cx.p.table.ids.contains_key("<prelude>.WgOr") {
+    return Err(hir.reject(at, "method to_string_radix or padding"))
+  }
+  let radix = match spec { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
+  if radix != 0 {
+    let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(radix)))
+    let (s, text) = prelude_apply(cx, s, at, "int_to_string_radix", [types.Ty.TyInt, types.Ty.TyInt], [value, n], types.Ty.TyString)?
+    if spec == "X" {
+      return emit(cx, s, at, Ty.String, Op.Intrinsic("str.upper", [text]))
+    }
+    return Ok((s, text))
+  }
+  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
+  let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))?
+  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(width)))
+  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if spec.starts_with("0") { 48 } else { 32 })))
+  let method = if spec.starts_with("<") { "string_pad_end" } else { "string_pad_start" }
+  prelude_apply(cx, s, at, method, [types.Ty.TyString, types.Ty.TyInt, types.Ty.TyChar], [text, n, fill], types.Ty.TyString)
+}
+
 // Arguments are already SSA values. Repeated positional placeholders
 // must not re-evaluate them.
 fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
@@ -1130,6 +1159,10 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
         digits += chars[i].to_string()
         i += 1
       }
+      let (digits, spec) = digits.split_once(":").unwrap_or((digits, ""))
+      if spec != "" && !lexer.valid_spec(spec) {
+        return Err(hir.reject(at, "format specifier"))
+      }
       let index = if digits == "" { next_arg } else { digits.to_int().unwrap_or(-1) + 1 }
       if index < 1 || index >= vs.len() || i >= chars.len() {
         return Err(hir.reject(at, "format placeholder"))
@@ -1138,7 +1171,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
       i += 1
       let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
       let (b, prefix) = emit(cx, a, at, Ty.String, Op.Concat(out, literal))?
-      let (d, arg) = emit(cx, b, at, Ty.String, Op.Intrinsic("value.text", [vs[index]]))?
+      let (d, arg) = render_field(cx, b, at, vs[index], spec)?
       let (e, value) = emit(cx, d, at, Ty.String, Op.Concat(prefix, arg))?
       out = value
       s = e
@@ -1205,7 +1238,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, at)?))
     }
   }
-  if target.is_none() && n.text == "format" && !vs.is_empty() {
+  if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
     return formatted(cx, s, id, vs)
   }
   let names = ["print", "println", "eprintln"]

@@ -2186,6 +2186,8 @@ fn load_source(
     if prelude {
         extra.push(prelude::MODULE.into());
     }
+    #[cfg(not(target_family = "wasm"))]
+    let source = shiki_compiler::compiler_host::host_source(source);
     let result = shiki_syntax::load_package_with(
         &source,
         &extra,
@@ -2206,6 +2208,8 @@ fn load_source(
                 .read_module(package, module, || fs::read_to_string(&path))
                 .map_err(|e| project.not_found(package, module, &path, e))?;
             debug_assert_eq!(id, sources.len());
+            #[cfg(not(target_family = "wasm"))]
+            let content = shiki_compiler::compiler_host::host_source(content);
             sources.push((path.display().to_string(), content.clone()));
             Ok(content)
         },

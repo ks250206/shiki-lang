@@ -52,11 +52,22 @@ pub const PRELUDE: &str = include_str!("../../shiki-interpreter/src/ir/prelude.s
 // The embedded compiler runs once, on the CLI's large-stack worker.
 thread_local! {
     static STAGE2_ARGS: std::cell::OnceCell<Vec<String>> = const { std::cell::OnceCell::new() };
+    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn set_stage2_args(args: Vec<String>) {
     STAGE2_ARGS.with(|slot| slot.set(args).unwrap());
+}
+
+// Key by exact input, so a file changed after preflight cannot pick up
+// another revision's translation.
+pub fn host_source(source: String) -> String {
+    TRANSLATIONS.with_borrow(|map| map.get(&source).cloned().unwrap_or(source))
+}
+
+pub fn register_source(original: String, translated: String) {
+    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, translated));
 }
 
 pub fn host_required() -> bool {
@@ -180,6 +191,20 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0prelude" => vec![PRELUDE.into()],
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
+        "Fs.write_text" if arg(0)?.starts_with("\0interpolation:") => {
+            let source = arg(0)?.strip_prefix("\0interpolation:").unwrap();
+            if STAGE2_ARGS.with(|slot| slot.get().is_some()) {
+                register_source(source.into(), arg(1)?.into());
+            } else if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF") {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(Path::new(&marker).with_extension("sources"))?;
+                writeln!(file, "{}", serde_json::to_string(&(source, arg(1)?))?)?;
+            }
+            vec![]
+        }
         "Fs.write_text" => {
             fs::write(arg(0)?, arg(1)?)?;
             vec![]

@@ -55,6 +55,13 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
                 .env_remove("SHIKI_STAGE2_BIN")
                 .env("SHIKI_STAGE2_HANDOFF", &marker)
                 .status()?;
+            let translations = marker.with_extension("sources");
+            if status.success() && translations.is_file() {
+                for line in std::fs::read_to_string(translations)?.lines() {
+                    let (original, translated) = serde_json::from_str(line)?;
+                    shiki_compiler::compiler_host::register_source(original, translated);
+                }
+            }
             Ok(if status.success() && marker.is_file() {
                 None
             } else {
