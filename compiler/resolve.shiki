@@ -1181,7 +1181,7 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
       let mut seen: Set[String] = Set.new()
       if f.test {
         for label in f.signature.effect_row.labels {
-          if !parser.EFFECT_NAMES.contains(label.text) {
+          if !parser.builtin_effect(label.text) {
             return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text + " at entry point"))
           }
         }

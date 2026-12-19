@@ -1,6 +1,8 @@
 //! ADR 0300. Drive both executables against the same files and unsaved edits.
 #![cfg(not(target_family = "wasm"))]
 use serde_json::{Value, json};
+#[path = "selfhost/stage1.rs"]
+mod stage1;
 use std::{
     fs,
     io::{BufReader, Write},
@@ -197,22 +199,7 @@ fn tooling() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let stage = dir.join("stage1.exe");
-    assert!(
-        Command::new(env!("CARGO"))
-            .args([
-                "run",
-                "--locked",
-                "-p",
-                "shiki-cli",
-                "--example",
-                "stage1",
-                "--"
-            ])
-            .arg(&stage)
-            .status()
-            .unwrap()
-            .success()
-    );
+    stage1::build(&stage);
     lifecycle(&stage);
     let dir = dir.join("日本語テスト # % 😀");
     fs::create_dir(&dir).unwrap();

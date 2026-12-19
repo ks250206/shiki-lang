@@ -58,7 +58,7 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
   let mut ids: Map[Int, Int] = Map.new()
   let mut arenas: Map[Int, Array[ast.Expr]] = Map.new()
   let deps = linked(c.g, 0, [0])
-  let order = if c.g.modules.last().unwrap().path == PRELUDE { deps.push(c.g.modules.len() - 1) } else { deps }
+  let order = if [PRELUDE, "<prelude>"].contains(c.g.modules.last().unwrap().path) { deps.push(c.g.modules.len() - 1) } else { deps }
   for home in order {
     let m = c.g.modules[home]
     arenas = arenas.insert(m.file, m.program.arena)

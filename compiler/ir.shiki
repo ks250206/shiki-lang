@@ -1540,3 +1540,9 @@ pub fn read(text: String) -> Result[Program, String] {
   assert read(head + late + "  declares tr0.0\nend f0\n").unwrap_err() == "line 6: unexpected declares declaration"
   assert read(head + late + "  instance h0 []\nend f0\n").unwrap_err() == "line 6: unexpected instance declaration"
 }
+
+pub fn updated[T](items: Array[T], index: Int, value: T) -> Array[T] {
+  let mut result = items
+  result[index] = value
+  result
+}

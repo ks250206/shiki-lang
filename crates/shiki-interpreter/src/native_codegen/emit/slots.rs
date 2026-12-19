@@ -778,7 +778,22 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .iter()
         .map(|v| u8::from(plan.entry_borrows.contains(v)))
         .collect();
-    let spec = body.site(f.signature.item.span, 0, size as i64, &params, &borrows)?;
+    // The trusted prelude implements sorted maps and sets by inserting into
+    // immutable arrays. Fuse the two range copies and concatenation only in
+    // compiler builds. Keep the ordinary argument and result ownership ABI.
+    let insert = body.m.get_name("shiki_host_v1_insert").is_some()
+        && f.signature.item.name == "<prelude>::insert_at"
+        && f.blocks.len() == 1
+        && matches!(f.blocks[0].params.as_slice(), [xs, at, x]
+            if xs.ty == f.signature.result && at.ty == ir::IrTy::Int
+            && matches!(&xs.ty, ir::IrTy::Array(item) if **item == x.ty));
+    let spec = body.site(
+        f.signature.item.span,
+        if insert { size } else { 0 },
+        (size + usize::from(insert)) as i64,
+        &params,
+        &borrows,
+    )?;
     let local = body
         .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
         .unwrap();
@@ -802,6 +817,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     };
     for (bi, block) in f.blocks.iter().enumerate() {
         s.body.b.switch_to_block(blocks[bi]);
+        if insert {
+            let code = s
+                .body
+                .helper("shiki_host_v1_insert", &[ctx, local, spec])
+                .unwrap();
+            let dst = s.body.number(size);
+            s.body
+                .b
+                .ins()
+                .jump(exit, &[code.into(), dst.into(), one.into()]);
+            continue;
+        }
         let failure = s.body.b.create_block();
         if let Some(cand) = simd_candidates.get(&bi) {
             match loop_mode {

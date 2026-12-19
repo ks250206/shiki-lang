@@ -248,6 +248,18 @@ python3 scripts/selfhost_determinism.py capture ./stage1 compiler/main.shiki boo
 
 比較ではツールチェーンを先に確認し、Core、プログラムのオブジェクト、ランタイムのオブジェクト、実行ファイルの順に検査します。生成に使ったコンパイラが異なる場合、`compare A B --ignore-producer` でその識別情報だけを比較から除外できます。[ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
 
+### 4 段階のセルフビルド
+
+Rust stable、C ツールチェーン、Python 3、Node 24 以上を用意し、ワークスペース直下で実行します。Rust のビルダーが Stage 1 を作り、以降は各世代のコンパイラが同じソースを別々のディレクトリにビルドします。
+
+```sh
+python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro
+```
+
+CI の selfhost ジョブは Native のトラップ位置や WasmGC の実行を含む 16 件を各段階で検証します。`stages` に件数、各ケースのハッシュ、ビルド時間とサイズを、`parity.stage2EqualsStage3` にバイト一致の判定を記録します。不一致時は終了値 1 となり、`parity.firstDifference` で最初に異なる成果物と 0 始まりの位置を確認できます。再現資料にはソース本文が含まれます。測定値と検証範囲は [ADR 0302](https://github.com/ks250206/shiki-lang/blob/main/specification/0302-stage2-stage3-bootstrap-byte-parity.md) を参照してください。
+
+Apple M4 Max、macOS 27.2.1、Apple clang 21.0.0 で全 4 段階が各 16 件中 16 件に合格しました。Core 2 ファイル、オブジェクト 2 ファイル、27,824,568 バイトの実行ファイルが一致しました。キャプチャを含むビルド時間は Stage 2 が 69.689 秒、Stage 3 が 546.721 秒でした。
+
 ## Cranelift JIT
 
 `shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。属性なしの `@test` は `--timeout-ms` で制限できます。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。

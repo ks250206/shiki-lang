@@ -187,3 +187,7 @@ path = "tests/selfhost_rust_wasi.rs"
 [[test]]
 name = "selfhost_tooling"
 path = "tests/selfhost_tooling.rs"
+
+[[test]]
+name = "selfhost_bootstrap"
+path = "tests/selfhost_bootstrap.rs"

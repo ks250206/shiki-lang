@@ -115,7 +115,14 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.metadata" => {
             let m = fs::symlink_metadata(arg(0)?)?;
             vec![
-                if m.is_file() { "file" } else { "other" }.into(),
+                if m.is_file() {
+                    "file"
+                } else if m.is_dir() {
+                    "directory"
+                } else {
+                    "other"
+                }
+                .into(),
                 m.len().to_string(),
                 "0".into(),
             ]

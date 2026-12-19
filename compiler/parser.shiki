@@ -422,6 +422,8 @@ fn closing(p: Input, open: Int) -> Int {
 fn has_failure(nodes: Array[Node]) -> Bool { nodes.iter().any(fn(n: Node) { n.kind == "Failure" }) }
 
 // `shiki_syntax::EFFECTS`.
+pub fn builtin_effect(label: String) -> Bool { EFFECT_NAMES.contains(label) }
+
 pub const EFFECT_NAMES: Array[String] = ["Async", "Clock", "Console", "Database", "Environment", "FileSystem", "LLM", "Network", "Process", "Random", "Serial", "State", "Unsafe"]
 
 // Optimal string alignment distance (`shiki_syntax::suggest::edit_distance`).

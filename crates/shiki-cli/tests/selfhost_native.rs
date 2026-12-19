@@ -2,6 +2,8 @@
 #![cfg(not(target_family = "wasm"))]
 use object::{Object, ObjectSymbol};
 use shiki_interpreter::{ir, native_abi, native_codegen};
+#[path = "selfhost/stage1.rs"]
+mod stage1;
 use std::{
     fs,
     io::Write,
@@ -92,17 +94,7 @@ fn bootstrap() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let stage = dir.join("stage1.exe");
-    ok(Command::new(env!("CARGO"))
-        .args([
-            "run",
-            "--locked",
-            "-p",
-            "shiki-cli",
-            "--example",
-            "stage1",
-            "--",
-        ])
-        .arg(&stage));
+    stage1::build(&stage);
     let fails = |args: &[&str], expected: &str| {
         let output = Command::new(&stage)
             .current_dir(dir)

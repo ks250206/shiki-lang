@@ -129,6 +129,7 @@ pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
       for i in b.instructions {
         let bad = match i.op {
           ir.Op.Handle(_, _, _) => true,
+          ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
           ir.Op.Intrinsic(_, _) => true,
           _ => false,
         }

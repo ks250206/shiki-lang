@@ -191,7 +191,7 @@ fn finish(m: Machine, f: Frame, value: String, t: types.Ty) -> (Machine, Int) {
   let n = id.to_string()
   let error = if is_result(t) { "match result" + n + " { Err(_) => true, Ok(_) => false }" } else { "false" }
   let text = f.body + " result" + n + " = " + value + "; pc" + n + " = -1; " + unwind(f, error) + " progress = true; }\n"
-  (Machine { cleanup: m.cleanup.set(id, unwind(f, "true")), ends: m.ends.set(id, m.frames.len()), frames: m.frames.set(id, text), ..m }, id)
+  (Machine { cleanup: ir.updated(m.cleanup, id, unwind(f, "true")), ends: ir.updated(m.ends, id, m.frames.len()), frames: ir.updated(m.frames, id, text), ..m }, id)
 }
 
 // Whether any node below `id` satisfies `test`.

@@ -277,6 +277,8 @@ fn generate_internal<M: Module>(
         sig.params.push(AbiParam::new(I32));
         sig.returns.push(AbiParam::new(I32));
         m.declare_function("shiki_host_v1_perform", Linkage::Import, &sig)?;
+        sig.params.pop();
+        m.declare_function("shiki_host_v1_insert", Linkage::Import, &sig)?;
     }
     let ptr = m.isa().pointer_type();
     let width = if ptr == I64 {

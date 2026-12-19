@@ -454,7 +454,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
         },
         ir.Shape.Enum(vs) => {
           let base = SubType { is_final: false, supertype: None, composite: record([Val.I32, Val.I32]) }
-          t = Table { definitions: t.definitions.set(i, base), ..t }
+          t = Table { definitions: ir.updated(t.definitions, i, base), ..t }
           for (k, v) in vs.iter().enumerate() {
             let mut vals = [Val.I32, Val.I32]
             for f in v.fields {
@@ -471,7 +471,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
     },
     _ => return Err(unsupported(span, "uninhabited or unresolved type")),
   }
-  Ok((Table { definitions: t.definitions.set(i, subtype(inner)), ..t }, reference(i)))
+  Ok((Table { definitions: ir.updated(t.definitions, i, subtype(inner)), ..t }, reference(i)))
 }
 
 pub fn build(p: ir.Program) -> Result[Table, Unsupported] {
@@ -1528,7 +1528,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
   }
   let h = b.x.helpers[slot_at]
   let filled = Helper { code: o.concat(END), ..h }
-  Ok((Body { x: Extra { helpers: b.x.helpers.set(slot_at, filled), ..b.x }, ..b }, id))
+  Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, filled), ..b.x }, ..b }, id))
 }
 
 // ---- liveness-colored locals and the dispatch loop (`Body::compile`) ----------
@@ -1734,19 +1734,19 @@ fn color(f: ir.Function, t: Table) -> Colored {
       let mut df = falses(m)
       for d in b.params {
         if let Some(k) = cb_index.get(d.id) {
-          df = df.set(k, true)
+          df = ir.updated(df, k, true)
         }
       }
       for i in b.instructions {
         for v in op_uses(i.op) {
           if let Some(k) = cb_index.get(v) {
             if !df[k] {
-              u = u.set(k, true)
+              u = ir.updated(u, k, true)
             }
           }
         }
         if let Some(k) = cb_index.get(i.result.id) {
-          df = df.set(k, true)
+          df = ir.updated(df, k, true)
         }
       }
       let mut ss: Array[Int] = []
@@ -1754,7 +1754,7 @@ fn color(f: ir.Function, t: Table) -> Colored {
         for v in exit_uses(term.kind) {
           if let Some(k) = cb_index.get(v) {
             if !df[k] {
-              u = u.set(k, true)
+              u = ir.updated(u, k, true)
             }
           }
         }
@@ -1781,7 +1781,7 @@ fn color(f: ir.Function, t: Table) -> Colored {
           out = merge(out, live_in[s])
         }
         if out != live_out[bi] {
-          live_out = live_out.set(bi, out)
+          live_out = ir.updated(live_out, bi, out)
           changed = true
         }
         let mut inn: Array[Bool] = []
@@ -1789,7 +1789,7 @@ fn color(f: ir.Function, t: Table) -> Colored {
           inn = inn.push(b_use[bi][k] || out[k] && !b_def[bi][k])
         }
         if inn != live_in[bi] {
-          live_in = live_in.set(bi, inn)
+          live_in = ir.updated(live_in, bi, inn)
           changed = true
         }
       }
@@ -1797,10 +1797,10 @@ fn color(f: ir.Function, t: Table) -> Colored {
     // Greedy coloring per value type over disjoint block sets.
     let mut colors: Map[String, Array[(Int, Array[Bool])]] = Map.new()
     for (k, (vid, ty, home)) in cb.iter().enumerate() {
-      let mut blocks = falses(n_blocks).set(home, true)
+      let mut blocks = ir.updated(falses(n_blocks), home, true)
       for bi in 0..<n_blocks {
         if live_in[bi][k] || live_out[bi][k] {
-          blocks = blocks.set(bi, true)
+          blocks = ir.updated(blocks, bi, true)
         }
       }
       let vt = nullable(value_of(t, ty))
@@ -1811,7 +1811,7 @@ fn color(f: ir.Function, t: Table) -> Colored {
       for (j, (s, used)) in entry.iter().enumerate() {
         if chosen < 0 && disjoint(used, blocks) {
           chosen = s
-          next_entry = entry.set(j, (s, merge(used, blocks)))
+          next_entry = ir.updated(entry, j, (s, merge(used, blocks)))
         }
       }
       if chosen < 0 {
@@ -1872,7 +1872,7 @@ fn color(f: ir.Function, t: Table) -> Colored {
           free = push_free(free, vk, s)
           // `swap_remove`
           let last = live[live.len() - 1]
-          live = live.set(k, last).slice(0, live.len() - 1).unwrap_or([])
+          live = ir.updated(live, k, last).slice(0, live.len() - 1).unwrap_or([])
         } else {
           k += 1
         }
@@ -1889,7 +1889,7 @@ fn runs(types: Array[Val]) -> Array[(Int, Val)] {
     if out.len() > 0 {
       let (n, last) = out[out.len() - 1]
       if val_key(last) == val_key(v) {
-        out = out.set(out.len() - 1, (n + 1, last))
+        out = ir.updated(out, out.len() - 1, (n + 1, last))
         continue
       }
     }
@@ -2209,7 +2209,7 @@ fn assertion_prelude() -> String {
   source += " ".repeat(8998 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
   source += " ".repeat(9827 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
   source += " ".repeat(14602 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(45467 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(46106 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 

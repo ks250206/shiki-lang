@@ -73,7 +73,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     vars = vars.push(("ZERO_AR_DATE", "1")).push(("SOURCE_DATE_EPOCH", "0"))
     let mut compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
     if args.len() == 10 {
-      compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
+      compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-O2", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
       if target == "linux" { flags = flags.push("-Wl,-rpath,$ORIGIN") }
       flags = flags.push("--compiler-host=" + args[9])
     }

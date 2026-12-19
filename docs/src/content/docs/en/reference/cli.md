@@ -195,6 +195,18 @@ python3 scripts/selfhost_determinism.py capture ./stage1 compiler/main.shiki boo
 
 Comparison checks the toolchain first, then Core, program object, runtime object and executable. For different producers, `compare A B --ignore-producer` skips only the producer identity check. [ADR 0301](https://github.com/ks250206/shiki-lang/blob/main/specification/0301-self-hosted-build-determinism.md)
 
+### Four-stage bootstrap
+
+From the workspace root, use stable Rust, a C toolchain, Python 3 and Node 24 or later. The Rust builder produces Stage 1. Each successive compiler rebuilds the same source tree in a fresh directory.
+
+```sh
+python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro
+```
+
+The CI selfhost job checks 16 cases per stage, including native trap spans and WasmGC execution. Inspect `stages` for counts, case digests, build times and sizes, and `parity.stage2EqualsStage3` for byte equality. A mismatch exits with status 1. Use `parity.firstDifference` to locate the first differing artifact and zero-based offset. Failure captures include source text. See [ADR 0302](https://github.com/ks250206/shiki-lang/blob/main/specification/0302-stage2-stage3-bootstrap-byte-parity.md) for measurements and scope.
+
+On an Apple M4 Max with macOS 27.2.1 and Apple clang 21.0.0, all four stages passed 16/16. Both Core files, both objects and the 27,824,568-byte executable matched. Stage 2 took 69.689 s and Stage 3 took 546.721 s including capture.
+
 ## Cranelift JIT
 
 `shiki run --target jit` and `shiki test --target jit` lower the whole checked program to Core IR, verify it, compile it to machine code with Cranelift and only then run it ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)). The default `shiki run` and `shiki test` are unchanged. The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Plain `@test` functions accept `--timeout-ms`. Exit codes, text and `--format json` diagnostics (code, message, UTF-8 byte span, and the `SHIKI_BACKTRACE` backtrace) and `shiki test` reports match the interpreter.

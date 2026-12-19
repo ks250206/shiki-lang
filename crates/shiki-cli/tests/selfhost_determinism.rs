@@ -3,6 +3,8 @@
 
 use object::{Object, ObjectSymbol};
 use serde_json::Value;
+#[path = "selfhost/stage1.rs"]
+mod stage1;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -46,12 +48,7 @@ fn stage1(root: &Path) -> PathBuf {
     let (bytes, permissions) = STAGE.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
         let stage = dir.path().join("stage1.exe");
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo.args(["run", "--locked", "-p", "shiki-cli", "--example", "stage1"]);
-        if !cfg!(debug_assertions) {
-            cargo.arg("--release");
-        }
-        ok(cargo.arg("--").arg(&stage));
+        stage1::build(&stage);
         (
             fs::read(&stage).unwrap(),
             fs::metadata(stage).unwrap().permissions(),

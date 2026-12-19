@@ -139,3 +139,26 @@ U shiki_host_v1_perform(Context *ctx, Frame *f, const Site *s, U op) {
 invalid:
   return report(ctx, s, 9, "invalid compiler host call");
 }
+
+// Compiler prelude insert_at(xs, i, x). The input may be a shared array.
+// Copy once, retaining each element, and leave all input slots to finish.
+U shiki_host_v1_insert(Context *ctx, Frame *f, const Site *s) {
+  Slot xs = f->slots[s->ids[0]], index = f->slots[s->ids[1]];
+  Slot item = f->slots[s->ids[2]];
+  if (xs.kind != ARRAY || index.kind != INTEGER || (uint64_t)index.word > xs.u.len)
+    return report(ctx, s, 7, "invalid compiler array insertion");
+  size_t at = (size_t)index.word, n = xs.u.len + 1;
+  U d = depth(item) + 1;
+  if (!n || d > SHIKI_VALUE_DEPTH)
+    return report(ctx, s, 7, "compiler array limit");
+  Header *h = allocate(f, n, sizeof(Slot));
+  if (!h) return report(ctx, s, 7, "compiler array allocation failed");
+  const Slot *src = xs.ptr;
+  for (size_t i = 0; i < at; ++i) h->fields[i] = retain(f, src[i]);
+  h->fields[at] = retain(f, item);
+  for (size_t i = at; i < xs.u.len; ++i) h->fields[i+1] = retain(f, src[i]);
+  h->len = n;
+  h->depth = d > depth(xs) ? d : depth(xs);
+  f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+  return 0;
+}
