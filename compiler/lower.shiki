@@ -1044,10 +1044,12 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Closure(_, _, _, _, false, _) => return lift(cx, initial, id, -1),
     ExprKind.Var(n) => {
       let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-      for i in 0..<initial.jobs.len() {
-        let job = initial.jobs[i]
-        if job.declaration.is_none() && job.lifted.is_none() && job.args.is_empty() && target == Some(resolve.key(cx.p.functions[job.source].decl)) {
-          return lift(cx, initial, id, i)
+      // A function item can be the first reference to a reachable root.
+      for j in 0..<cx.p.roots {
+        let f = cx.p.functions[j]
+        if target == Some(resolve.key(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
+          let (jobs, index) = mono.request(initial.jobs, j, f, f.params, f.result, at)?
+          return lift(cx, State { jobs, ..initial }, id, index)
         }
       }
       if let Some(t) = cx.p.types.get(hir.key(at)) {
@@ -1164,10 +1166,11 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, t, names[i], at)?, vs[i])) }
       if let Ty.Adt(index, _) = t {
         let name = cx.p.table.items[index].item.name
-        for i in 0..<s.jobs.len() {
-          let job = s.jobs[i]
-          if job.source >= 0 && job.lifted.is_none() && cx.p.functions[job.source].decl.file == cx.p.table.items[index].item.span.file && cx.p.functions[job.source].function.signature.name.text == name.split("::").last().unwrap() + "@try_from" {
-            return validate(cx, s, at, t, fields, i, name)
+        for j in 0..<cx.p.roots {
+          let f = cx.p.functions[j]
+          if f.generics.is_empty() && f.decl.file == cx.p.table.items[index].item.span.file && f.function.signature.name.text == name.split("::").last().unwrap() + "@try_from" {
+            let (jobs, target) = mono.request(s.jobs, j, f, f.params, f.result, at)?
+            return validate(cx, State { jobs, ..s }, at, t, fields, target, name)
           }
         }
       }
@@ -1305,7 +1308,10 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
   Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs))
 }
 
-pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
+pub fn core(p: hir.Package) -> Result[ir.Program, Problem] { core_from(p, None) }
+
+// Executables start at main. The dump stage keeps every concrete root.
+pub fn core_from(p: hir.Package, root: Option[Int]) -> Result[ir.Program, Problem] {
   for m in p.g.modules {
     if !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
@@ -1313,6 +1319,7 @@ pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
   }
   let mut jobs: Array[mono.Job] = []
   for i in 0..<p.roots {
+    if root.is_some() && root != Some(i) { continue }
     if p.functions[i].generics.is_empty() && !hir.is_ghost(p.functions[i].function) { jobs = jobs.push(mono.Job { declaration: None, lifted: None, source: i, args: [] }) }
   }
   if jobs.len() > 4096 {

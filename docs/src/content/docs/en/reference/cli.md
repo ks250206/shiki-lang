@@ -88,6 +88,21 @@ cargo test --locked -p shiki-cli --test selfhost_lower
 
 Use `lower.package` with an array of path and source pairs for imports. The entry path is `@`. A failure prints one `! code file:start:end message` line. Unsupported lowering reports `SHK-B001`. The #497 suite compares exact dumps, runs both verifiers and compares CoreVm output and traps for executable cases. [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
 
+### Experimental standalone Rust and WASI output
+
+Both stages read the entry source from stdin and write the same standalone Rust 2024 program. The optional first argument names the entry in diagnostics. Additional pairs give a dotted import name and its file path, for example `emit-rust main.shiki math math.shiki`. Grant read access to those files in the host policy. The portable Core subset excludes F64, Char, handlers and intrinsics (`SHK-B001`).
+
+```sh
+shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
+./hello
+shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
+SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
+```
+
+Pass `--format=json` to the generated program for JSON diagnostics and set `SHIKI_BACKTRACE=1` for frames. The differential test needs Node.js 24 and the Rust WASI target. [ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
+
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.

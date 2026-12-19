@@ -160,6 +160,8 @@ jobs:
           chmod -R go-w ~/.cache/shiki 2>/dev/null || true
           rm -f ~/.cache/shiki/runtime-v1/*.failed
       - run: cargo +stable run --locked -- runtime fetch
+      - if: matrix.shard == 1
+        run: SHIKI_REQUIRE_WASI=1 cargo +stable test --locked -p shiki-cli --test selfhost_rust_wasi
       - run: cargo +stable nextest run --locked --run-ignored only --no-tests=pass --partition count:${{ matrix.shard }}/4 --test backends --test distribution --test enum_collections
       - if: github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.shiki-backends-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

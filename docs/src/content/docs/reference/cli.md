@@ -141,6 +141,21 @@ cargo test --locked -p shiki-cli --test selfhost_lower
 
 複数ファイルはパスとソースの組の配列を `lower.package` に渡します。入口のパスは `@` です。失敗時は `! code file:start:end message` の 1 行を返し、未対応の変換は `SHK-B001` で示します。#497 のテストではダンプの完全一致と両 verifier を確認し、実行可能なケースは CoreVm の出力とトラップも比較します。 [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
 
+### 実験的な Rust・WASI 出力
+
+両ステージは標準入力から入口のソースを読み、同じ単体ビルド用 Rust 2024 ソースを出力します。第 1 引数は診断に使う入口のファイル名です。依存モジュールは `emit-rust main.shiki math math.shiki` のようにドット区切りのモジュール名とパスの組で追加し、ホストのポリシーで読み取りを許可します。移植可能な Core の範囲外にある F64、Char、ハンドラ、組み込み命令は `SHK-B001` で拒否します。
+
+```sh
+shiki run compiler/main.shiki --stdin -- emit-rust hello.shiki < examples/hello.shiki > hello.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort hello.rs -o hello
+./hello
+shiki run compiler/main.shiki --stdin -- emit-wasi hello.shiki < examples/hello.shiki > guest.rs
+rustc --edition=2024 -Copt-level=2 -Cpanic=abort --target wasm32-wasip1 -Clink-arg=-zstack-size=33554432 -Clink-arg=--export=__stack_pointer guest.rs -o hello.wasm
+SHIKI_REQUIRE_WASI=1 cargo test --locked -p shiki-cli --test selfhost_rust_wasi
+```
+
+生成したプログラムに `--format=json` を渡すと JSON 診断を出力し、`SHIKI_BACKTRACE=1` でフレームを追加します。両ターゲットの差分テストには Node.js 24 と Rust の WASI ターゲットが必要です。[ADR 0299](https://github.com/ks250206/shiki-lang/blob/main/specification/0299-self-hosted-rust-and-wasi-codegen.md)
+
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。

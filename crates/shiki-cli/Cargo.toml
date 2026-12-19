@@ -167,3 +167,7 @@ path = "tests/wasmgc.rs"
 [[test]]
 name = "selfhost_lower"
 path = "tests/selfhost_lower.rs"
+
+[[test]]
+name = "selfhost_rust_wasi"
+path = "tests/selfhost_rust_wasi.rs"

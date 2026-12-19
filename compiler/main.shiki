@@ -36,6 +36,7 @@ import format as fmt
 import comptime
 import check
 import lower
+import core_rust
 
 async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsafe, Environment, FileSystem } {
   let args = await Cli.args()?
@@ -49,6 +50,19 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsaf
       None => await Cli.stdin()?,
     }
     return await link.build(source, args)
+  }
+  if stage == "emit-rust" || stage == "emit-wasi" {
+    let mut files = [("@", args.get(1).unwrap_or("<stdin>"), await Cli.stdin()?)]
+    let mut j = 2
+    while j < args.len() {
+      if j + 1 >= args.len() {
+        return Err("expected module and path")
+      }
+      files = files.push((args[j], args[j + 1], await Fs.read_text(args[j + 1])?))
+      j += 2
+    }
+    print(core_rust.emit(files)?)
+    return Ok(())
   }
   let source = await Cli.stdin()?
   if stage == "lower" {
@@ -85,7 +99,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process, Unsaf
   } else if stage == "check" {
     check.describe(check.check_package([("@", source)]))
   } else {
-    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt, lower or link)")
+    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt, lower, emit-rust, emit-wasi or link)")
   }
   for line in lines {
     println(line)
