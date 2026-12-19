@@ -111,6 +111,21 @@ JSON は `schemaVersion` 1、`target`、`benchmarks` を返します。各行に
 
 Stage 0 のインタープリターでは `Cli.read_frame` を `Console` 効果で公開し、入力が事前に与えられていない場合は標準入力の読み取りに `cli_input` 権限を要求します。ヘッダーは 8 KiB、本文は 16 MiB を上限とします。Native では Stage 1〜3 の `compiler-bootstrap` プロファイルに限定し、`user` プロファイルの `shiki-rt` には含めません。
 
+### Stage 2 Unified CLI (ADR 0309)
+
+Stage 2 にはファイル、パッケージディレクトリ、または `shiki.toml` を渡します。ローカル path 依存のロックを必須にするには `--locked` を指定します。既定は native です。JIT は実行専用で、JS はソースマップも出力します。JS と WasmGC には Node.js、WASI には Rust の `wasm32-wasip1` と Wasmtime、証明には Z3 が必要です。信頼できる入力だけを実行してください。
+
+```sh
+./stage2 check . --locked --format json
+./stage2 build src/main.shiki --target js -o app.js
+./stage2 run . --target jit
+./stage2 run . --target wasm-gc
+./stage2 run . --target wasm
+./stage2 prove . --timeout-ms 5000 --filter inc
+```
+
+[ADR 0309](https://github.com/ks250206/shiki-lang/blob/main/specification/0309-stage2-unified-cli-packages-and-prove.md)
+
 ## Shiki で書いた字句解析器
 
 リポジトリの `compiler/` には、Shiki で書いたコンパイラの最初の段階として字句解析器があります（[ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)）。`shiki_syntax` の字句解析器と同じトークン、UTF-8 のバイト位置、`SHK-L001`・`SHK-L002` の診断を返します。

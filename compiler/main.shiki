@@ -55,15 +55,23 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     Some(s) => s,
     None => "lex",
   }
+  if ["help", "--help", "-h"].contains(stage) || ["-h", "--help"].contains(args.get(1).unwrap_or("")) {
+    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target native|jit|js|wasm-gc|wasm  -o FILE  --locked\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
+    return Ok(())
+  }
+  if stage == "--version" || stage == "-V" {
+    println("shiki " + await Fs.read_text("\0version")?)
+    return Ok(())
+  }
   if stage == "lsp" {
     return await lsp.serve()
   }
-  if stage == "test" || stage == "bench" || stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && args.len() > 1) {
+  if stage == "prove" || stage == "test" || stage == "bench" || stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && (args.len() > 1 || (stage == "check" && await Fs.exists("shiki.toml")?))) {
     match await cli.command(args) {
       Ok(()) => return Ok(()),
       Err(message) => {
         await Cli.stderr(message + "\n")?
-        await Cli.exit(1)
+        await Cli.exit(if message.starts_with("unexpected argument") || message.starts_with("error:") { 2 } else { 1 })
         return Ok(())
       },
     }
@@ -86,6 +94,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       j += 2
     }
     print(core_rust.emit(files)?)
+    return Ok(())
+  }
+  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc"].contains(stage) {
+    await Cli.stderr("error: unknown command " + stage + "\n")?
+    await Cli.exit(2)
     return Ok(())
   }
   let source = await Cli.stdin()?

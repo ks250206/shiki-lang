@@ -185,13 +185,26 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
     }
     if !l.ids.contains_key(imp.path) {
-      let dep = match source_of(l, imp.path) {
+      // A dependency submodule has a package-local header and a qualified
+      // import path. Keep both in the loader key, preserving source bytes.
+      let mut local = imp.path
+      let mut dep_source = source_of(l, imp.path)
+      if dep_source == None {
+        for (key, text) in l.sources {
+          if key.starts_with(imp.path + "\0") {
+            local = key.split("\0")[1]
+            dep_source = Some(text)
+            break
+          }
+        }
+      }
+      let dep = match dep_source {
         Some(s) => s,
         None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
       }
       let id = l.modules.len()
       l = Loader { modules: l.modules.push(None), active: l.active.insert(imp.path), ids: l.ids.insert(imp.path, id), ..l }
-      l = visit(l, dep, id, imp.path, Some((imp.path, site)))?
+      l = visit(l, dep, id, imp.path, Some((local, site)))?
       l = Loader { active: l.active.remove(imp.path), ..l }
     }
     aliases = aliases.insert(imp.alias.text, imp.path)

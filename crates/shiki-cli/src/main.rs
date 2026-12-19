@@ -2271,7 +2271,7 @@ fn execute(
     if cmd == "prove" {
         #[cfg(not(target_family = "wasm"))]
         return Ok(
-            if prove::run(&program, &checked, timeout, json, &proof, sources) {
+            if prove::run(&program, &checked, timeout, json, &proof, sources, None) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

@@ -611,6 +611,7 @@ pub fn run(
     json_output: bool,
     options: &crate::ProofOptions,
     sources: &[(String, String)],
+    filter: Option<&str>,
 ) -> bool {
     if options.terms {
         return terms::run(p, checked, json_output, options, sources, ms);
@@ -632,6 +633,9 @@ pub fn run(
                 .flat_map(|i| &i.methods),
         )
     {
+        if filter.is_some_and(|pattern| !f.name.text.contains(pattern)) {
+            continue;
+        }
         // Layout conversions (ADR 0108) have no source text to report.
         if f.name.span.is_synthetic() {
             continue;
