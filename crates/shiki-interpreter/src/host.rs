@@ -362,6 +362,13 @@ impl Control {
         }
     }
 
+    /// Whether a real timer bounds the current wait. A virtual deadline
+    /// advances only when some task sleeps, so it cannot rescue a wait on
+    /// which every task is blocked.
+    pub(super) fn timed(&self) -> bool {
+        self.deadlines.iter().any(|d| matches!(d.end, End::Real(_)))
+    }
+
     pub fn worker_limit(&self) -> usize {
         self.groups
             .iter()

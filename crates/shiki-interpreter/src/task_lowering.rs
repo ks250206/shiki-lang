@@ -2,8 +2,8 @@
 //! a worker position becomes a call to an async function whose body awaits
 //! the timeout at its root. All generated names are outside source syntax.
 use shiki_syntax::{
-    Closure, EffectRow, Expr, ExprKind as E, Function, Name, Place, Program, Span, Statement as S,
-    Type,
+    Callee, Closure, EffectRow, Expr, ExprKind as E, Function, Name, Place, Program, Span,
+    Statement as S, Type,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -12,6 +12,7 @@ pub fn prepare_host(mut program: Program) -> Program {
         signatures: HashMap::new(),
         helpers: vec![],
         origins: vec![],
+        scopes: vec![],
     };
     for f in &program.functions {
         if f.asynchronous && f.generics.is_empty() && f.effects.tail.is_none() {
@@ -50,6 +51,22 @@ struct Lower {
     signatures: HashMap<String, Signature>,
     helpers: Vec<Function>,
     origins: Vec<(Span, Span)>,
+    // Enclosing operation handlers of the task being lowered, outermost
+    // first: the handler name and its callbacks.
+    scopes: Vec<(Callee, Vec<Expr>)>,
+}
+
+// File, network and database handlers discharge individual host operations,
+// never a whole function's effect row (see `apply_rows` in the checker).
+fn operation_handler(op: &str) -> bool {
+    matches!(
+        op,
+        "Fs.handle_read"
+            | "Fs.handle_read_bytes"
+            | "Http.handle"
+            | "Http.handle_request"
+            | "Db.handle"
+    )
 }
 
 fn name(text: &str, span: Span) -> Name {
@@ -185,17 +202,11 @@ impl Lower {
         // never a whole function's effect row. Keep the operation visible
         // to the checker by moving the binding inside the timeout. These
         // handlers cannot affect the deadline's clock.
-        if matches!(
-            n.text.as_str(),
-            "Fs.handle_read"
-                | "Fs.handle_read_bytes"
-                | "Http.handle"
-                | "Http.handle_request"
-                | "Db.handle"
-        ) && let Some(Expr {
-            kind: E::Call(timeout, inner),
-            ..
-        }) = args.first()
+        if operation_handler(&n.text)
+            && let Some(Expr {
+                kind: E::Call(timeout, inner),
+                ..
+            }) = args.first()
             && timeout.text == "Task.timeout"
             && inner.len() == 2
         {
@@ -287,7 +298,17 @@ impl Lower {
                 {
                     inner.labels.insert(label.into());
                 }
-                self.task(&mut args[0], false, &inner, bindings)
+                // A timeout lifted below this handler leaves its scope, and a
+                // label cannot discharge these operations. Such a timeout
+                // reinstalls the handler around its own task instead.
+                let scoped = operation_handler(op);
+                if scoped {
+                    self.scopes.push((n.clone(), args[1..].to_vec()));
+                }
+                self.task(&mut args[0], false, &inner, bindings);
+                if scoped {
+                    self.scopes.pop();
+                }
             }
             _ => {}
         }
@@ -346,6 +367,22 @@ impl Lower {
         } else {
             None
         };
+        if sig.is_none() {
+            // Innermost handler closest to the task, as in the source.
+            for (handler, callbacks) in self.scopes.clone().into_iter().rev() {
+                let span = self.span(source);
+                let task = std::mem::replace(
+                    &mut args[1],
+                    Expr {
+                        span,
+                        kind: E::Return(None),
+                    },
+                );
+                let mut operands = vec![task];
+                operands.extend(callbacks);
+                args[1].kind = E::Call(handler, operands);
+            }
+        }
         let call = E::Call(name(&id, source).into(), actual);
         let task = Expr {
             span: self.span(source),

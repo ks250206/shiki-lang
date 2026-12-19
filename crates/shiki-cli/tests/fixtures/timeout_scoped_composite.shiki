@@ -1,0 +1,28 @@
+fn read_mock(p: String) -> Result[String, String] { Ok("got:" + p) }
+async fn main() effects { Async, Console } {
+  println(await Fs.handle_read(
+    Task.join(Task.timeout(50, Fs.read_text("a")), Task.timeout(50, Fs.read_text("b"))),
+    read_mock
+  ))
+  println(await Fs.handle_read(
+    Task.zip(Task.timeout(50, Fs.read_text("a")), Task.timeout(50, Fs.read_text("b"))),
+    fn(path: String) { Ok("lit:" + path) }
+  ))
+  let m = (await Mutex.new()).unwrap()
+  println(await Fs.handle_read(Mutex.with(m, Task.timeout(50, Fs.read_text("locked"))), read_mock))
+  println(await Fs.handle_read(
+    Fs.handle_read_bytes(
+      Task.zip(Task.timeout(50, Fs.read_text("t")), Task.timeout(50, Fs.read_bytes("b"))),
+      fn(path: String) { Ok([1, 2]) }
+    ),
+    read_mock
+  ))
+  println(await Http.handle(
+    Task.select(Task.timeout(50, Http.get("invalid", "/a")), Task.timeout(50, Http.get("invalid", "/b"))),
+    fn(host: String, path: String) { Ok(path) }
+  ))
+  println(await Fs.handle_read(
+    Fs.handle_read(Task.join(Task.timeout(50, Fs.read_text("n")), Task.timeout(50, Fs.read_text("m"))), read_mock),
+    fn(path: String) { Ok("outer") }
+  ))
+}

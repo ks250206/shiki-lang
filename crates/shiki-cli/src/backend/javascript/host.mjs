@@ -327,8 +327,15 @@ let hostMonotonicStart;
 async function hostTask(op, span, ctx, ...args) {
   check(ctx, span);
   if (ctx.operations?.has(op)) return substituteHost(ctx, op, span, args);
-  if (["Uuid.v4", "Random.bytes", "Http.request"].includes(op))
+  // As the interpreter without a grant: a JS policy has no `random` field,
+  // and an ungranted address is denied like Http.get. Only a granted
+  // request lacks a JavaScript client.
+  if (op === "Uuid.v4" || op === "Random.bytes") return variant("Err", ["permission denied: " + op], span);
+  if (op === "Http.request") {
+    const origin = httpOrigin(args[0]);
+    if (!origin || !ctx.host?.network?.has(origin)) return variant("Err", ["permission denied: " + op], span);
     fail(span, "SHK-B001", op + " requires a handler on the js target");
+  }
   let value;
   try {
     // A deadline or a winning sibling aborts the request (ADR 0172).

@@ -59,8 +59,8 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
         .split_once(": error[")?;
     let (code, msg) = rest.split_once("]: ")?;
     let code = [
-        "SHK-E001", "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006",
-        "SHK-R007", "SHK-R008", "SHK-R009", "SHK-R011", "SHK-R012",
+        "SHK-B001", "SHK-E001", "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005",
+        "SHK-R006", "SHK-R007", "SHK-R008", "SHK-R009", "SHK-R011", "SHK-R012",
     ]
     .into_iter()
     .find(|x| *x == code)?;
@@ -721,6 +721,12 @@ fn runtime_error_decodes_effect_and_cancellation_codes_278() {
         }
     );
     assert_eq!(e001.message, "unhandled operation Ask");
+
+    // A JavaScript host operation without a client traps once, without
+    // a second SHK-B002 wrapper.
+    let b001 = runtime_error("0:5:9: error[SHK-B001]: Http.request requires a handler\n").unwrap();
+    assert_eq!(b001.code, "SHK-B001");
+    assert_eq!(b001.message, "Http.request requires a handler");
 
     let r009 = runtime_error("1:10:20: error[SHK-R009]: task cancelled\n").unwrap();
     assert_eq!(r009.code, "SHK-R009");

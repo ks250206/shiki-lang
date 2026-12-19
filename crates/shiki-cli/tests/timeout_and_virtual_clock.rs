@@ -143,3 +143,80 @@ fn handlers_follow_named_calls() {
         "Ok(7)\nOk(())\nErr(\"transaction: already finished\")\nOk(())\nOk([7, 7])\n",
     );
 }
+
+// A timeout lifted out of a composite task keeps the file, network and
+// database handlers around it, which cannot discharge a whole effect row.
+#[test]
+fn scoped_handlers_reach_composite_timeouts() {
+    compare(
+        "timeout_scoped_composite.shiki",
+        &["interpreter", "js", "native"],
+        r#"[Ok(Ok("got:a")), Ok(Ok("got:b"))]
+(Ok(Ok("lit:a")), Ok(Ok("lit:b")))
+Ok(Ok(Ok("got:locked")))
+(Ok(Ok("got:t")), Ok(Ok([1, 2])))
+(0, Ok(Ok("/a")))
+[Ok(Ok("got:n")), Ok(Ok("got:m"))]
+"#,
+    );
+    compare(
+        "timeout_scoped_db.shiki",
+        &["interpreter", "js"],
+        r#"[Ok(Ok(1)), Ok(Ok(1))]
+[Ok(Ok([Row { id: 17, title: "hello" }])), Ok(Ok([Row { id: 17, title: "world" }]))]
+Ok(Ok(Ok(1)))
+"#,
+    );
+}
+
+// A virtual deadline advances only when a task sleeps. When every task
+// waits on a channel or lock, the interpreter reports the deadlock at once
+// instead of waiting out its host safety limit.
+#[test]
+fn virtual_deadlines_do_not_hide_deadlocks() {
+    let deadlock = r#"Ok(Err("deadlock: every task is waiting on a channel or lock"))"#;
+    let expected = format!(
+        "{deadlock}\n{deadlock}\n{deadlock}\ndeadlock: every task is waiting on a channel or lock\n"
+    );
+    let start = std::time::Instant::now();
+    compare(
+        "timeout_virtual_deadlock.shiki",
+        &["interpreter", "js"],
+        &expected,
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(8),
+        "deadlock waited for a timer: {:?}",
+        start.elapsed()
+    );
+    compare("timeout_virtual_deadlock.shiki", &["native"], &expected);
+}
+
+// PostgreSQL writes offsets as +09, +0900 or +09:30. Each names the same
+// instant on every target, and a malformed timestamp is rejected.
+#[test]
+fn database_timestamp_offsets() {
+    compare(
+        "timeout_db_offsets.shiki",
+        &["interpreter", "js"],
+        r#"Ok([Row { at: Timestamp { millis: 1704132245000 } }])
+Ok([Row { at: Timestamp { millis: 1704182645000 } }])
+Ok([Row { at: Timestamp { millis: 1704132245000 } }])
+Ok([Row { at: Timestamp { millis: 1704130445000 } }])
+Ok([Row { at: Timestamp { millis: 1704164645678 } }])
+Err("decode: column at: invalid timestamp")
+Err("decode: column at: invalid timestamp")
+"#,
+    );
+}
+
+// Without a handler or grant these operations are denied as on the host,
+// not stopped by a JavaScript trap.
+#[test]
+fn unhandled_operations_are_denied() {
+    compare(
+        "timeout_unhandled.shiki",
+        &["interpreter", "js"],
+        "Err(\"permission denied: Uuid.v4\")\nErr(\"permission denied: Random.bytes\")\nErr(\"permission denied: Http.request\")\n",
+    );
+}

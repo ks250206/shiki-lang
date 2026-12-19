@@ -145,9 +145,10 @@ impl Control {
             .enable_time()
             .build()
             .map_err(|e| e.to_string())?;
-        // A wait under Task.timeout resumes on its own when the timer fires,
-        // so it neither counts as blocked nor reports a deadlock.
-        let timed = !self.deadlines.is_empty();
+        // A wait under a real Task.timeout resumes on its own when the
+        // timer fires, so it neither counts as blocked nor reports a
+        // deadlock. A virtual deadline under Clock.handle never fires alone.
+        let timed = self.timed();
         runtime.block_on(async {
             let interrupt = self.interrupt();
             let acquired = gate.acquire_owned();
@@ -172,9 +173,9 @@ impl Control {
     /// Wait for a channel change, or report a deadlock when no task can
     /// make progress (ADR 0136). `seen` is the generation read before the
     /// caller checked its queues. A wait under Task.timeout is bounded by
-    /// its timer, which lets the task continue, so it is not counted.
+    /// its real timer, which lets the task continue, so it is not counted.
     async fn park(&self, ready: tokio::sync::futures::Notified<'_>, seen: u64) -> Result<()> {
-        if !self.deadlines.is_empty() {
+        if self.timed() {
             ready.await;
             return Ok(());
         }

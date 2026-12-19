@@ -1,0 +1,5 @@
+async fn main() effects { Async, Console, Random, Network } {
+  println(await Uuid.v4())
+  println(await Random.bytes(2))
+  println(await Http.request("127.0.0.1:9", "GET", "/", [], []))
+}

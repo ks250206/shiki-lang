@@ -23,7 +23,10 @@ pub type Job<'a> = Pin<Box<dyn Future<Output = Fallible<Value>> + 'a>>;
 struct State {
     limit: Option<Instant>,
     cleaning: bool,
+    // The cancellation chain and the virtual timers active when the
+    // current cleanup began. Both are shielded from it.
     cleaning_chain: Option<usize>,
+    cleaning_timers: Option<usize>,
     cooperative: bool,
     buffered: bool,
     console_base: usize,
@@ -41,6 +44,7 @@ thread_local! {
             limit: None,
             cleaning: false,
             cleaning_chain: None,
+            cleaning_timers: None,
             cooperative: false,
             buffered: false,
             console_base: 0,
@@ -268,24 +272,30 @@ pub async fn checkpoint(span: Span) -> Fallible<()> {
     check(span)
 }
 
-pub struct Cleanup(bool);
+/// The boundaries an outermost cleanup replaced, restored when it ends. A
+/// virtual timeout inside an enclosing cleanup inherits that boundary.
+pub struct Cleanup(Option<(Option<usize>, Option<usize>)>);
 pub fn cleanup() -> Cleanup {
     let chain_len = CANCEL_CHAIN.with_borrow(|c| c.len());
+    let timers_len = TIMERS.with_borrow(|t| t.len());
     CURRENT.with_borrow_mut(|s| {
-        let outer = !std::mem::replace(&mut s.cleaning, true);
-        if outer {
-            s.limit = s.limit.map(|n| n + Duration::from_millis(250));
-            s.cleaning_chain = Some(chain_len);
+        if std::mem::replace(&mut s.cleaning, true) {
+            return Cleanup(None);
         }
-        Cleanup(outer)
+        s.limit = s.limit.map(|n| n + Duration::from_millis(250));
+        let saved = (s.cleaning_chain, s.cleaning_timers);
+        s.cleaning_chain = Some(chain_len);
+        s.cleaning_timers = Some(timers_len);
+        Cleanup(Some(saved))
     })
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if self.0 {
+        if let Some((chain, timers)) = self.0 {
             CURRENT.with_borrow_mut(|s| {
                 s.cleaning = false;
-                s.cleaning_chain = None;
+                s.cleaning_chain = chain;
+                s.cleaning_timers = timers;
                 s.limit = s.limit.map(|n| n - Duration::from_millis(250));
             });
         }
@@ -704,7 +714,7 @@ pub fn with_clock<T>(poll: impl FnOnce() -> T) -> T {
 #[allow(dead_code)] // generated AOT runtime
 pub fn advance_clock(ms: i64) {
     let depth = CLOCK_DEPTH.get();
-    let skip = CURRENT.with_borrow(|s| s.cleaning_chain.unwrap_or(0));
+    let skip = CURRENT.with_borrow(|s| s.cleaning_timers.unwrap_or(0));
     TIMERS.with_borrow_mut(|timers| {
         let step = timers
             .iter()
@@ -721,6 +731,8 @@ pub fn advance_clock(ms: i64) {
 }
 
 async fn virtual_timeout(ms: u64, mut job: Job<'_>, span: Span) -> Fallible<Value> {
+    // A cancelled parent wins over an expired timer, as on the host.
+    check(span)?;
     if ms == 0 {
         return outcome(Err("timeout"), span);
     }
@@ -730,12 +742,26 @@ async fn virtual_timeout(ms: u64, mut job: Job<'_>, span: Span) -> Fallible<Valu
         remaining: ms,
         cancelled: cancelled.clone(),
     });
+    // Like a real timeout, the body starts a cleanup scope of its own, kept
+    // across polls: a `defer` inside it shields this timer. Scopes outside
+    // an enclosing cleanup stay shielded, as in JavaScript.
+    let mut cleaning = None;
     let result = poll_fn(|cx| {
         TIMERS.with_borrow_mut(|timers| timers.push(timer.take().unwrap()));
         CANCEL_CHAIN.with_borrow_mut(|chain| chain.push(cancelled.clone()));
+        let outer = CURRENT.with_borrow_mut(|s| {
+            let outer = (s.cleaning, s.cleaning_chain, s.cleaning_timers);
+            (s.cleaning, s.cleaning_chain, s.cleaning_timers) =
+                cleaning.unwrap_or((false, outer.1, outer.2));
+            outer
+        });
         let previous = HAS_LIMIT.replace(true);
         let result = job.as_mut().poll(cx);
         HAS_LIMIT.set(previous);
+        CURRENT.with_borrow_mut(|s| {
+            cleaning = Some((s.cleaning, s.cleaning_chain, s.cleaning_timers));
+            (s.cleaning, s.cleaning_chain, s.cleaning_timers) = outer;
+        });
         CANCEL_CHAIN.with_borrow_mut(|chain| chain.pop());
         timer = TIMERS.with_borrow_mut(|timers| timers.pop());
         result

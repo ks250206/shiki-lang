@@ -19,6 +19,36 @@ function dbParameter(value, span) {
   return variant("Some", [text], span);
 }
 
+// The instants `parse_time` in host/db.rs accepts: ISO 8601 with `T` or a
+// space, an offset such as `Z`, `+09`, `+0900` or `+09:00` (PostgreSQL
+// `timestamptz`), or none (`timestamp`), taken as UTC. Sub-millisecond
+// digits are floored. Date.parse would read `+09` as part of a local time.
+const DB_TIME = new RegExp(
+  "^([+-]\\d{6}|\\d{4})(-?)(\\d{2})\\2(\\d{2})" +
+  "(?:[Tt ](\\d{2})(?:(:?)(\\d{2})(?:\\6(\\d{2})(?:[.,](\\d{1,9}))?)?)?" +
+  "(?:([zZ])|([+-])(\\d{2})(?:(:?)(\\d{2})(?:\\13(\\d{2})(?:[.,](\\d{1,9}))?)?)?)?)?" +
+  "(?:\\[[^\\[\\]]*\\])*$");
+
+function dbTime(s) {
+  const m = s.length <= 64 ? DB_TIME.exec(s) : null;
+  if (!m || m[1] === "-000000") return undefined;
+  const n = (i, d = 0) => (m[i] === undefined ? d : Number(m[i]));
+  const millis = i => (m[i] === undefined ? 0 : Number(m[i].padEnd(3, "0").slice(0, 3)));
+  const [year, month, day, hour, minute] = [n(1), n(3), n(4), n(5), n(7)];
+  const second = n(8), [oh, om, os] = [n(12), n(14), n(15)];
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 60) return undefined;
+  if (oh > 25 || om > 59 || os > 59) return undefined;
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return undefined;
+  // A leap second is the last representable one, as in jiff.
+  date.setUTCHours(hour, minute, Math.min(second, 59), millis(9));
+  const offset = (oh * 3600 + om * 60 + os) * 1000 + millis(16);
+  const ms = date.getTime() - (m[11] === "-" ? -offset : offset);
+  // jiff::Timestamp::MIN and MAX, floored to milliseconds.
+  return ms >= -377705023201000 && ms <= 253402207200999 ? ms : undefined;
+}
+
 function dbCell(shape, cell, key, span) {
   const invalid = (why = "invalid SQL column type or value") => dataError("decode: column " + key + ": " + why);
   if (shape.k === "maybe")
@@ -45,8 +75,8 @@ function dbCell(shape, cell, key, span) {
     return array((s.slice(2).match(/../g) ?? []).map(x => BigInt("0x" + x)), span);
   }
   if (shape.k === "record") {
-    const ms = Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(s) ? s : s + "Z");
-    if (!Number.isFinite(ms)) invalid("invalid timestamp");
+    const ms = dbTime(s);
+    if (ms === undefined) invalid("invalid timestamp");
     return record(shape.name, { millis: BigInt(ms) }, span);
   }
   invalid();
