@@ -22,7 +22,7 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
 | `shiki prove FILE` / `shiki kernel FILE` / `shiki model JSON` | SMT verification (Z3/cvc5), equality proof kernel, finite-state model checker |
 | `shiki debug FILE --interactive [--break LINE]` | Interactive step debugger |
-| `shiki bench FILE` / `shiki profile FILE` | Latency benchmarking & allocation profiling |
+| `shiki bench FILE` / `shiki profile FILE` | Measure mean, median, p95 and calls per second for each `@bench` function (the Rust CLI times main when none are present) / profile allocations |
 | `shiki add` / `remove` / `lock` / `update` / `publish` / `mirror` / `sbom` | Dependency, lockfile, registry, and CycloneDX SBOM management |
 | `shiki runtime fetch` | Pre-fetch locked portable runtime dependencies for AOT builds |
 | `shiki doctor [--format json]` | List enabled features and external toolchain availability |

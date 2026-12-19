@@ -76,11 +76,94 @@ fn diagnostic(s: lexer.Source, code: String, message: String, a: Int, b: Int) ->
   "{\"source\":\"Shiki\",\"severity\":1,\"code\":" + quote(code) + ",\"message\":" + quote(message) + ",\"range\":" + bounds(s, a, b) + "}"
 }
 
-fn uri(path: String) -> String { "file://" + path.replace(" ", "%20") }
+// The bootstrap compiler cannot link all of std.bytes. Encode one scalar
+// as in the IR prelude and validate decoded sequences before use.
+fn utf8(n: Int) -> Array[Int] {
+  if n < 128 {
+    [n]
+  } else if n < 2048 {
+    [192 + n / 64, 128 + n % 64]
+  } else if n < 65536 {
+    [224 + n / 4096, 128 + n / 64 % 64, 128 + n % 64]
+  } else {
+    [240 + n / 262144, 128 + n / 4096 % 64, 128 + n / 64 % 64, 128 + n % 64]
+  }
+}
+
+fn uri(path: String) -> String {
+  let hex = lexer.source_of("0123456789ABCDEF").chars
+  let mut result = "file://"
+  for c in lexer.source_of(path).chars {
+    for b in utf8(c.to_int()) {
+      if b <= 32 || b >= 127 || [34, 35, 37, 60, 62, 63, 92, 94, 96, 123, 125].contains(b) {
+        result += "%" + hex[b / 16].to_string() + hex[b % 16].to_string()
+      } else { result += Char.from_int(b).unwrap().to_string() }
+    }
+  }
+  result
+}
+
+fn uri_to_path(value: String) -> String {
+  if !value.starts_with("file://") {
+    return value
+  }
+  let raw = lexer.source_of(value).chars
+  let mut result = ""
+  let mut i = 7
+  while i < raw.len() {
+    if raw[i] != '%' {
+      result += raw[i].to_string()
+      i += 1
+      continue
+    }
+    let mut code = 0
+    let mut count = 1
+    let start = i
+    while i < start + 3 * count {
+      if i + 2 >= raw.len() || raw[i] != '%' {
+        return ""
+      }
+      let b = Int.parse_radix(lexer.slice(raw, i + 1, i + 3), 16).unwrap_or(-1)
+      if i == start {
+        if b < 0 || b >= 245 || (b >= 128 && b < 194) {
+          return ""
+        }
+        count = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        code = b % [0, 128, 32, 16, 8][count]
+      } else {
+        if b < 128 || b >= 192 {
+          return ""
+        }
+        code = code * 64 + b % 64
+      }
+      i += 3
+    }
+    let scalar = match Char.from_int(code) { Some(c) => c, None => return "" }
+    if utf8(code).len() != count {
+      return ""
+    }
+    result += scalar.to_string()
+  }
+  result
+}
+
+fn reject(id: Value, code: Int, message: String) effects { Console } {
+  send("{\"jsonrpc\":\"2.0\",\"id\":" + serde.stringify_json(id) + ",\"error\":{\"code\":" + code.to_string() + ",\"message\":" + quote(message) + "}}")
+}
 
 fn query(pkg: cli.Package, method: String, pos: Value) -> Option[String] {
   let s = lexer.source_of(pkg.files[0].1)
-  let cursor = s.offsets[index(s, pos)?]
+  let point = s.offsets[index(s, pos)?]
+  let tokens = lexer.lex(pkg.files[0].1).tokens
+  let mut cursor = point
+  for token in tokens {
+    if token.kind == lexer.Kind.Ident {
+      if token.start <= point && point < token.end { cursor = point
+        break
+      }
+      if token.end == point { cursor = point - 1 }
+    }
+  }
   let c = match check.check_package(pkg.sources) { Ok(v) => v, Err(_) => return None }
   let mut best = 2147483648
   let mut answer: Option[String] = None
@@ -89,18 +172,20 @@ fn query(pkg: cli.Package, method: String, pos: Value) -> Option[String] {
       let (path, source) = pkg.files[target.file]
       let dest = lexer.source_of(source)
       if method == "textDocument/definition" {
-        return Some("{\"uri\":" + quote(uri(path)) + ",\"range\":" + bounds(dest, target.start, target.end) + "}")
+        best = site.end - site.start
+        answer = Some("{\"uri\":" + quote(uri(path)) + ",\"range\":" + bounds(dest, target.start, target.end) + "}")
+        continue
       }
       for (at, ty) in c.types {
-        if at == target {
+        if at == target || at == site && !c.types.iter().any(fn(t: (resolve.Loc, types.Ty)) { t.0 == target }) {
           let chars = dest.chars
           let mut name = ""
           for i in 0..<chars.len() { if target.start <= dest.offsets[i] && dest.offsets[i] < target.end { name += chars[i].to_string() } }
           best = site.end - site.start
           // A qualified reference spans the module too. Hover only the name.
           let mut selection = site
-          for token in lexer.lex(pkg.files[0].1).tokens {
-            if token.start >= site.start && token.end == site.end { selection = resolve.Loc { start: token.start, ..site } }
+          for token in tokens {
+            if token.kind == lexer.Kind.Ident && token.start <= cursor && cursor < token.end { selection = resolve.Loc { start: token.start, end: token.end, ..site } }
           }
           answer = Some(hover(s, selection, name + ": " + types.show(ty)))
         }
@@ -142,6 +227,7 @@ async fn publish(docs: Map[String, String], versions: Map[String, Int], previous
     }
     if !broken {
       if let Err(d) = check.check_package(pkg.sources) {
+        if d.at.file < 0 || d.at.file >= pkg.files.len() { continue }
         let (file, body) = pkg.files[d.at.file]
         let item = diagnostic(lexer.source_of(body), d.code, d.message, d.at.start, d.at.end)
         let list = messages.get(file).unwrap_or([])
@@ -164,25 +250,49 @@ pub async fn serve() -> Result[Unit, String] effects { Console, FileSystem, Asyn
   let mut docs: Map[String, String] = Map.new()
   let mut versions: Map[String, Int] = Map.new()
   let mut previous: Array[String] = []
+  let mut initialized = false
   let mut stopped = false
   loop {
     let body = await Cli.read_frame()?
     if body == "" { break }
-    let msg = serde.parse_json(body)?
+    let msg = match serde.parse_json(body) {
+      Ok(value) => value,
+      Err(reason) => {
+        reject(Value.Null, -32700, "Parse error: " + reason)
+        continue
+      },
+    }
     let method = text(msg, "method")
-    if method == "exit" { break }
+    if method == "exit" && msg.get("id") == None {
+      if !stopped { await Cli.exit(1) }
+      break
+    }
     let params = field(msg, "params")
     let doc = field(params, "textDocument")
-    let path = text(doc, "uri").replace("file://", "").replace("%20", " ")
+    let path = uri_to_path(text(doc, "uri"))
     if let Some(id) = msg.get("id") {
+      if stopped || (initialized && method == "initialize") {
+        reject(id, -32600, "Invalid Request")
+        continue
+      }
+      if !initialized && method != "initialize" {
+        reject(id, -32002, "Server not initialized")
+        continue
+      }
       let mut result = "null"
       if method == "initialize" {
+        initialized = true
         result = "{\"capabilities\":{\"textDocumentSync\":2,\"definitionProvider\":true,\"hoverProvider\":true}}"
-      } else if method == "shutdown" { stopped = true } else if !stopped && docs.contains_key(path) && (method == "textDocument/definition" || method == "textDocument/hover") {
-        if let Ok(pkg) = await cli.overlay(path, docs) { result = query(pkg, method, field(params, "position")).unwrap_or("null") }
+      } else if method == "shutdown" { stopped = true } else if method == "textDocument/definition" || method == "textDocument/hover" {
+        if docs.contains_key(path) {
+          if let Ok(pkg) = await cli.overlay(path, docs) { result = query(pkg, method, field(params, "position")).unwrap_or("null") }
+        }
+      } else {
+        reject(id, -32601, "Method not found")
+        continue
       }
       send("{\"jsonrpc\":\"2.0\",\"id\":" + serde.stringify_json(id) + ",\"result\":" + result + "}")
-    } else if !stopped && path != "" {
+    } else if initialized && !stopped && path != "" {
       let version = number(doc, "version")
       if method == "textDocument/didOpen" {
         docs = docs.insert(path, text(doc, "text"))

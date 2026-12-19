@@ -422,7 +422,7 @@ fn closing(p: Input, open: Int) -> Int {
 fn has_failure(nodes: Array[Node]) -> Bool { nodes.iter().any(fn(n: Node) { n.kind == "Failure" }) }
 
 // `shiki_syntax::EFFECTS`.
-const EFFECT_NAMES: Array[String] = ["Async", "Clock", "Console", "Database", "Environment", "FileSystem", "LLM", "Network", "Process", "Random", "Serial", "State", "Unsafe"]
+pub const EFFECT_NAMES: Array[String] = ["Async", "Clock", "Console", "Database", "Environment", "FileSystem", "LLM", "Network", "Process", "Random", "Serial", "State", "Unsafe"]
 
 // Optimal string alignment distance (`shiki_syntax::suggest::edit_distance`).
 fn osa(a: Array[Char], b: Array[Char]) -> Int {
@@ -2548,6 +2548,36 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   read_fields(p, i, kind == "Enum", layout)
 }
 
+// After a testing attribute only visibility and one function modifier
+// may precede fn. Report the token where the Rust parser stops.
+fn test_prefix_error(p: Input, at: Int) -> Option[Diagnostic] {
+  let mut i = at + 1
+  if p.w[i] == "(" {
+    if p.w[at] != "test" {
+      return Some(error(p.ts[i], "@" + p.w[at] + " takes no arguments"))
+    }
+    i = p.close[i] + 1
+  }
+  i = nl(p, i)
+  if p.w[i] == "pub" {
+    i += 1
+    if p.w[i] == "(" { i = p.close[i] + 1 }
+  }
+  if p.w[i] == "ghost" || p.w[i] == "lemma" {
+    return Some(error(p.ts[i + 1], p.w[i] + " must be followed by fn and cannot be a test"))
+  }
+  if p.w[i] == "async" || p.w[i] == "generator" {
+    i += 1
+    if p.w[i] != "fn" {
+      return Some(error(p.ts[i], "expected 'fn'"))
+    }
+  }
+  if p.w[i] != "fn" {
+    return Some(error(p.ts[i], "expected a function, struct, enum, trait, impl or const declaration"))
+  }
+  None
+}
+
 fn inspect_input(l: Lexed, p: Input) -> Tree {
   let mut errors = p.errors
   let mut nodes: Array[Node] = []
@@ -2561,13 +2591,20 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
     let start = i
     let h = prefix(p, i, end)
     let kind = declaration(p.w[h.next])
+    let mut recovery = start
     let mut issue = attribute_literal_error(p, h.attrs)
     let valid = ["test", "bench", "before_each", "after_each", "describe", "derive", "serde", "command", "no_alloc", "bitfield", "packet"]
     for attr in h.attrs {
       let at = index(p, attr.name.span.start)
-      if attr.name.text == "bench" && p.w[at + 1] == "(" {
-        issue = Some(error(p.ts[at + 1], "@bench takes no arguments"))
-        break
+      if ["bench", "test", "before_each", "after_each"].contains(attr.name.text) {
+        let wrong = if at - 1 != start {
+          Some(error(p.ts[at - 1], "expected a function, struct, enum, trait, impl or const declaration"))
+        } else { test_prefix_error(p, at) }
+        if let Some(d) = wrong {
+          issue = wrong
+          recovery = index(p, d.start) - 1
+          break
+        }
       }
       if attr.name.text == "no_alloc" && p.w[at - 1] == "@" {
         let wrong = no_alloc_error(p, at - 1)
@@ -2596,7 +2633,7 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
     match issue {
       Some(d) => {
         errors = errors.push(d)
-        i = synchronize(p, if i > start { i - 1 } else { start })
+        i = synchronize(p, if i > start { i - 1 } else { recovery })
         nodes = nodes.push(node(p, "Error", start, i))
       },
       None => {

@@ -90,22 +90,22 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
   if action == "test" || action == "bench" {
     let mut path = ""
     let mut iterations = 20
-    let mut pattern = ""
+    let mut pattern: Option[String] = None
     let mut json = false
     let mut index = 1
     while index < args.len() {
       let arg = args[index]
       index += 1
-      if arg == "--filter" || arg == "--format" || (arg == "--iterations" && action == "bench") {
+      if arg == "--format=json" || arg == "--format=text" { json = arg == "--format=json" } else if arg == "--filter" || arg == "--format" || (arg == "--iterations" && action == "bench") {
         let value = args.get(index).ok_or("missing value for " + arg)?
         index += 1
-        if arg == "--filter" { pattern = value } else if arg == "--iterations" {
+        if arg == "--filter" { pattern = Some(value) } else if arg == "--iterations" {
           iterations = value.to_int().unwrap_or(0)
           if iterations < 1 || iterations > 10000 {
             return Err("expected 1..10000 iterations")
           }
-        } else if value == "json" { json = true } else {
-          return Err("expected json")
+        } else if value == "json" || value == "text" { json = value == "json" } else {
+          return Err("expected json or text")
         }
       } else if path == "" && !arg.starts_with("-") { path = arg } else {
         return Err("unexpected argument " + arg)
@@ -113,16 +113,18 @@ pub async fn command(args: Array[String]) -> Result[Unit, String] effects { Asyn
     }
     if path == "" { path = "main.shiki" }
     let meta = await Fs.metadata(path)?
-    let package = if meta.kind == "directory" {
-      if await Fs.exists(path + "/shiki.toml")? {
-        await load(path + "/src/main.shiki")?
-      } else {
-        let source = await testing.directory(path)?
-        let entry = path + "/(directory)"
-        await overlay(entry, Map.new().insert(entry, source))?
+    let manifest = path.replace("\\", "/").split("/").last().unwrap() == "shiki.toml"
+    let mut primary = ""
+    let package = if meta.kind == "directory" || manifest {
+      let root = if meta.kind != "directory" { parent(path) + "src" } else if await Fs.exists(path + "/shiki.toml")? { path + "/src" } else { path }
+      if root != path {
+        primary = if await Fs.exists(root + "/main.shiki")? { "main.shiki" } else { "lib.shiki" }
       }
+      let source = await testing.directory(root, primary)?
+      let entry = root + "/(directory)"
+      await overlay(entry, Map.new().insert(entry, source))?
     } else { await load(path)? }
-    let ok = await testing.run(package.sources, package.files, action, pattern, json, iterations)?
+    let ok = await testing.run(package.sources, package.files, action, pattern, json, iterations, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
   }

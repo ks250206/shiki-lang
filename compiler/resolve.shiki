@@ -1172,7 +1172,19 @@ pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
       let name = md.prefix + f.signature.name.text
       values = unique(values, name, at(md.file, f.signature.name.span))?
       let mut seen: Set[String] = Set.new()
-      for p in f.signature.generics { seen = unique(seen, p.name.text, at(md.file, p.name.span))? }
+      if f.test {
+        for label in f.signature.effect_row.labels {
+          if !parser.EFFECT_NAMES.contains(label.text) {
+            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text + " at entry point"))
+          }
+        }
+      }
+      for p in f.signature.generics {
+        if f.test {
+          return Err(problem("SHK-T002", at(md.file, p.name.span), "invalid or shadowed type parameter"))
+        }
+        seen = unique(seen, p.name.text, at(md.file, p.name.span))?
+      }
       g.functions = g.functions.insert(name, signature(g, m, name, [], f)?)
     }
   }

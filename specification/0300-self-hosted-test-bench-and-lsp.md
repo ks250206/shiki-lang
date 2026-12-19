@@ -17,6 +17,8 @@ Shiki 側は検査後、実行用の HIR コピーからテスト指定を外し
 
 引数なしで Unit を返す `@bench` 関数を 3 回ウォームアップし、既定で 20 回測る。`--iterations N` は 1 以上 10000 以下。単調時計で測り、リンクとウォームアップを除く。標準出力の JSON は schemaVersion 1 の benchmarks 配列で、各行に name、iterations、warmup、meanNs（算術平均）、medianNs（中央 2 値の平均、奇数なら中央の値）、p95Ns（昇順で 0.95 N の切り上げ番目）、opsPerSec（10 の 9 乗を平均 ns で割った値）を持つ。Rust はインタープリター呼び出し、Stage 1 はプロセスの起動と終了を含む。時間の絶対値は直接比較できない。Rust の既存の main と arrays の測定経路も維持する。
 
+Stage 1 ではディレクトリに `shiki.toml` がある場合とマニフェストを直接指定した場合、`src/` 以下の未 import のファイルも探索する。`@bench` が 0 件の場合（絞り込み後を含む）は main を実行せず、テキストでは見出しだけ、JSON では空の `benchmarks` 配列を出力し、終了コード 0 を返す。
+
 ## 言語サーバー
 
 ホストは Content-Length フレームをヘッダー 8 KiB、本文 16 MiB に制限して読み、Shiki が JSON-RPC を処理する。didOpen、didChange、didSave、didClose のたびに開いた文書を検査する。編集中の本文をディスクより優先し、同じ通知内の変更を順次適用する。不正な範囲なら通知全体を破棄する。古い版を無視し、解消した診断は空配列で消す。

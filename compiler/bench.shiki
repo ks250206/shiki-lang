@@ -7,13 +7,13 @@ pub async fn measure(exe: String, name: String, json: Bool, n: Int) -> Result[St
   let warmup = 3
   let mut samples: Array[Int] = []
   let mut total = 0
-  let cmd = process.command(exe)
+  let cmd = if json { process.arg(process.command(exe), "--format=json") } else { process.command(exe) }
   for i in 0..<warmup + n {
     let start = await Clock.monotonic_nanos()?
     let output = await process.run(cmd)?
-    let elapsed = await Clock.monotonic_nanos()? - start
+    let elapsed = (await Clock.monotonic_nanos()? - start).max(1)
     if output.code != 0 {
-      return Err(output.stderr)
+      return Err(output.stderr.trim())
     }
     if i >= warmup {
       samples = samples.push(elapsed)

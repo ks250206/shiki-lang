@@ -89,6 +89,8 @@ fn session(exe: &Path, dir: &Path) -> Vec<Value> {
         open(&a, MAIN),
         query(2, "definition", 1, 26),
         query(3, "hover", 1, 26),
+        query(11, "definition", 1, 27),
+        query(12, "hover", 1, 20),
         open(&b, LIB),
         change(&b, 2, insert("// 日本語😀\n")),
         query(4, "definition", 1, 26),
@@ -129,7 +131,14 @@ fn session(exe: &Path, dir: &Path) -> Vec<Value> {
             json!([{"range":{"start":{"line":0,"character":21},"end":{"line":0,"character":25}},"text":"日"}]),
         ),
         query(10, "definition", 0, 32),
-        change(&a, 9, json!([{"text":MAIN}])),
+        change(
+            &a,
+            9,
+            json!([{"text":"struct P { x: Int }\nfn main() { let v = P { x: 1 }; assert v.x == 1 }"}]),
+        ),
+        query(13, "definition", 1, 40),
+        query(14, "hover", 1, 41),
+        change(&a, 10, json!([{"text":MAIN}])),
         json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":a}}}),
         json!({"id":8,"method":"shutdown","params":{}}),
         json!({"method":"exit","params":{}}),
@@ -175,7 +184,7 @@ fn session(exe: &Path, dir: &Path) -> Vec<Value> {
         assert_eq!(result["uri"], a);
         assert_eq!(result["range"]["start"]["character"], 16);
     }
-    for (id, line) in [(2, 1), (4, 2), (5, 2), (6, 4)] {
+    for (id, line) in [(2, 1), (11, 1), (4, 2), (5, 2), (6, 4)] {
         let result = &replies.iter().find(|r| r["id"] == id).unwrap()["result"];
         assert_eq!(result["uri"], b);
         assert_eq!(result["range"]["start"]["line"], line);
@@ -204,6 +213,9 @@ fn tooling() {
             .unwrap()
             .success()
     );
+    lifecycle(&stage);
+    let dir = dir.join("日本語テスト # % 😀");
+    fs::create_dir(&dir).unwrap();
     fs::write(dir.join("main.shiki"), MAIN).unwrap();
     fs::write(dir.join("helper.shiki"), LIB).unwrap();
     let rust = Path::new(RUST);
@@ -215,5 +227,136 @@ fn tooling() {
             );
         }
     }
+    runners(&stage, &dir);
     assert_eq!(session(&stage, &dir), session(rust, &dir));
+}
+
+fn lifecycle(stage: &Path) {
+    let run = |messages: &[&str], code| {
+        let mut child = Command::new(stage)
+            .arg("lsp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for body in messages {
+            write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split("Content-Length: ")
+            .skip(1)
+            .map(|s| {
+                let (len, body) = s.split_once("\r\n\r\n").unwrap();
+                assert_eq!(len.parse::<usize>().unwrap(), body.len());
+                serde_json::from_str::<Value>(body).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+    assert!(run(&[exit], 1).is_empty());
+    let replies = run(
+        &[
+            "{",
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ignored.shiki","text":"!"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","method":"$/cancelRequest"}"#,
+            r#"{"jsonrpc":"2.0","id":"unknown","method":"unsupported"}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"unsupported"}"#,
+            exit,
+        ],
+        0,
+    );
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert_eq!(replies[0]["id"], Value::Null);
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[1]["error"]["code"], -32002);
+    assert!(replies[2]["result"]["capabilities"].is_object());
+    assert_eq!(replies[3]["id"], "unknown");
+    assert_eq!(replies[3]["error"]["code"], -32601);
+    assert_eq!(replies[4].get("result"), Some(&Value::Null));
+    assert_eq!(replies[5]["error"]["code"], -32600);
+}
+
+fn runners(stage: &Path, dir: &Path) {
+    let run = |args: &[&str], code| {
+        let out = Command::new(stage)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        out
+    };
+    for (src, code) in [
+        ("@bench struct S {}", "SHK-P001"),
+        ("@bench @test fn bad() {}", "SHK-P001"),
+        ("@bench fn bad[T]() {}", "SHK-T002"),
+    ] {
+        fs::write(dir.join("invalid.shiki"), src).unwrap();
+        let out = run(&["check", "invalid.shiki"], 1);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(code),
+            "{out:?}"
+        );
+    }
+    let out = run(&["test", "main.shiki", "--format=text"], 1);
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        text.contains("test 'bad' failed\n")
+            && text.contains("error[SHK-R003]")
+            && text.ends_with("2 test(s) passed, 1 failed: bad\n"),
+        "{text}"
+    );
+    for format in ["--format=json", "--format=text"] {
+        let out = run(&["test", "main.shiki", "--filter", "absent", format], 1);
+        if format == "--format=json" {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+                "SHK-I001"
+            );
+        }
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no test name contains 'absent'"));
+    }
+    fs::write(dir.join("trap.shiki"), "@bench fn trap() { assert false }").unwrap();
+    assert_eq!(
+        run(&["test", "trap.shiki"], 0).stderr,
+        b"no tests found; mark a function with @test\n"
+    );
+    let out = run(&["bench", "trap.shiki", "--format=json"], 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
+        "SHK-R003"
+    );
+    fs::create_dir_all(dir.join("pkg/src")).unwrap();
+    fs::write(
+        dir.join("pkg/shiki.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    for name in ["lib", "extra"] {
+        fs::write(
+            dir.join(format!("pkg/src/{name}.shiki")),
+            format!("module {name}\n@test fn works() {{}}\n@bench fn speed() {{}}"),
+        )
+        .unwrap();
+    }
+    for target in ["pkg", "pkg/shiki.toml"] {
+        let out = run(&["test", target, "--format=json"], 0);
+        let summary = serde_json::from_slice::<Value>(&out.stderr).unwrap();
+        assert_eq!(summary["passed"], 2);
+        assert_eq!(summary["tests"][0]["name"], "works");
+        assert_eq!(summary["tests"][1]["name"], "extra.works");
+        let out = run(&["bench", target, "--iterations", "1", "--format=json"], 0);
+        let result = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        assert_eq!(result["benchmarks"].as_array().unwrap().len(), 2);
+        assert_eq!(result["benchmarks"][0]["name"], "speed");
+        assert_eq!(result["benchmarks"][1]["name"], "extra.speed");
+    }
 }
