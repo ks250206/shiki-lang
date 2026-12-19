@@ -32,6 +32,12 @@ fn json_position(site: &str) -> (&'static str, usize, usize, usize, usize, usize
     };
     let (line, column) = locate(start);
     let (el, ec) = locate(end.max(start));
+    // shiki_located already relocates line and column. Match Program::origin
+    // for the byte range, keeping both endpoints in the same moved copy.
+    let (start, end) = SHIKI_SHIFTED
+        .iter()
+        .find(|&&(f, lo, hi, _)| f == id && lo <= start && end <= hi)
+        .map_or((start, end), |&(_, lo, _, source)| (start - lo + source, end - lo + source));
     (path, start, end, line, column, el, ec)
 }
 

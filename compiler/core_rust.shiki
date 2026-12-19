@@ -59,6 +59,15 @@ fn small(a: ir.Adt) -> Bool {
 fn builtin(a: ir.Adt) -> Bool { a.item.name == "Option" || a.item.name == "Result" }
 fn boxed(a: ir.Adt) -> Bool { !builtin(a) && a.item.name != "@tuple" && !small(a) }
 
+fn console_op(name: String) -> Option[Int] {
+  match name.strip_prefix("Console.").unwrap_or(name) {
+    "print" => Some(0),
+    "println" => Some(1),
+    "eprintln" => Some(2),
+    _ => None,
+  }
+}
+
 fn portable(p: ir.Program) -> Result[Unit, String] {
   for a in p.adts {
     for fs in groups(a) {
@@ -88,7 +97,7 @@ fn portable(p: ir.Program) -> Result[Unit, String] {
         match i.op {
           Op.Handle(_, _, _) => return Err("handler"),
           Op.Intrinsic(_, _) => return Err("intrinsic"),
-          Op.Perform(j, _) => if j >= 3 || !p.operations[j].item.name.starts_with("Console.") {
+          Op.Perform(j, _) => if console_op(p.operations[j].item.name) == None {
             return Err("host operation")
           },
           _ => (),
@@ -334,7 +343,7 @@ fn expression(p: ir.Program, ts: Map[Int, Ty], ins: ir.Instruction, last: Bool) 
       }
       call + args(xs) + ").map_err(|mut e|{e.next=" + site + ";e})?"
     },
-    Op.Perform(i, xs) => "console(" + args(xs) + "," + n(i) + "," + site + ")?",
+    Op.Perform(i, xs) => "console(" + args(xs) + "," + n(console_op(p.operations[i].item.name).unwrap()) + "," + site + ")?",
     Op.Record(fs) => {
       let i = adt_id(t)
       let a = p.adts[i]
@@ -462,7 +471,7 @@ fn function(p: ir.Program, i: Int) -> String {
   for x in f.blocks[0].params { params = params.push("a" + n(x.id) + ":" + rust_ty(p, x.ty)) }
   let ret = rust_ty(p, sig.result)
   let site = at(sig.item.span)
-  let name = if sig.item.name.starts_with("@::") { local_name(sig.item.name) } else { sig.item.name.split("::").join(".") }
+  let name = sig.item.name.strip_prefix("@::").unwrap_or(sig.item.name).split("::").join(".")
   let mut out = "fn f" + n(i) + "(d:usize," + params.join(",") + ")->Run<" + ret + ">{let name=" + dump.quote(name) + ";" + guard(site, ".frame(name)") + "enter(d," + site + ");\n"
   let mut ts: Map[Int, Ty] = Map.new()
   for j in 0..<f.blocks.len() {
