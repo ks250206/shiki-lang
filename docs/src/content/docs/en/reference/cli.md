@@ -88,6 +88,20 @@ cargo test --locked -p shiki-cli --test selfhost_lower
 
 Use `lower.package` with an array of path and source pairs for imports. The entry path is `@`. A failure prints one `! code file:start:end message` line. Unsupported lowering reports `SHK-B001`. The #497 suite compares exact dumps, runs both verifiers and compares CoreVm output and traps for executable cases. [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
 
+### Experimental JS and WasmGC Output
+
+The self-hosted `emit-js` and `emit-wasmgc` stages generate output from the Core program that `lower` builds. `emit-js` prints ESM with a Source Map v3. `emit-wasmgc` prints the module in hex, in the portable UTF-8 bridge form that `SHIKI_WASMGC_JS_STRING=off` selects. Both stages aim for the same bytes as `shiki build --target js --pipeline core` and `--target wasm-gc`. An async `main` becomes a state machine before WasmGC emission.
+
+```sh
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-js main.shiki out.mjs 0 math=math.shiki < main.shiki
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-wasmgc math=math.shiki < main.shiki
+cargo test --locked -p shiki-cli --test selfhost_web
+```
+
+The fourth `emit-js` argument is the line count of the shared runtime prefix. The output is the JS, a line with only NUL, and then the map. Map columns count UTF-16 code units, including for a BOM, CRLF, Japanese text and astral characters. Each `NAME=PATH` adds an imported module in file id order. The policy must grant `read_root`. A failure prints one `! code file:start:end message` line.
+
+The #499 suite compares 14 cases. The JS output and map match Rust byte for byte in 8 cases. The WasmGC binary matches in 13 cases, including 4 with async tasks and channels. Traps (SHK-R001, R002, R004, R005 and R007) run on Node, and the suite compares output, diagnostic positions and backtraces. WasmGC rejects `assert` (SHK-R003) and host-backed intrinsics for now. See [ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md).
+
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.

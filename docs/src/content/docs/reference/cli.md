@@ -141,6 +141,20 @@ cargo test --locked -p shiki-cli --test selfhost_lower
 
 複数ファイルはパスとソースの組の配列を `lower.package` に渡します。入口のパスは `@` です。失敗時は `! code file:start:end message` の 1 行を返し、未対応の変換は `SHK-B001` で示します。#497 のテストではダンプの完全一致と両 verifier を確認し、実行可能なケースは CoreVm の出力とトラップも比較します。 [ADR 0296](https://github.com/ks250206/shiki-lang/blob/main/specification/0296-self-hosted-hir-and-core-lowering.md)
 
+### 実験的な JS・WasmGC 出力
+
+セルフホスト版の `emit-js` と `emit-wasmgc` は、`lower` が作る Core IR から JS と WasmGC を出力します。JS は ESM と Source Map v3 です。WasmGC は `SHIKI_WASMGC_JS_STRING=off` の UTF-8 ブリッジ形式のバイナリで、16 進数で表示します。比較対象は `shiki build --target js --pipeline core` と `--target wasm-gc` で、どちらもバイト単位で同じ出力を目指します。非同期の `main` は状態機械に変換してから WasmGC にします。
+
+```sh
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-js main.shiki out.mjs 0 math=math.shiki < main.shiki
+shiki run compiler/main.shiki --stdin --policy policy.json -- emit-wasmgc math=math.shiki < main.shiki
+cargo test --locked -p shiki-cli --test selfhost_web
+```
+
+`emit-js` の 4 番目の引数は、先頭に共有するランタイムの行数です。出力は JS、NUL だけの行、マップの順に並びます。マップの列は UTF-16 単位で数え、BOM、CRLF、日本語、サロゲートペアの文字に対応します。`NAME=PATH` はインポートするモジュールをファイル番号の順に追加します。読み込みには `read_root` を持つポリシーが必要です。失敗時は `! code file:start:end message` の 1 行を返します。
+
+#499 のテストは 14 件を比較します。JS は 8 件で Rust とバイト単位で一致しました。WasmGC は 13 件で一致し、async と Channel の 4 件を含みます。トラップ（SHK-R001・R002・R004・R005・R007）は Node で実行し、出力、診断の位置、バックトレースを照合します。assert（SHK-R003）は WasmGC では未対応で、拒否します。ホストに依存する intrinsic も同様です。[ADR 0298](https://github.com/ks250206/shiki-lang/blob/main/specification/0298-self-hosted-js-and-wasmgc-codegen.md)
+
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。
