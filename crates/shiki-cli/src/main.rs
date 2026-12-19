@@ -10,6 +10,8 @@ mod compat;
 mod development;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
+mod frontend;
+#[cfg(not(target_family = "wasm"))]
 mod interop;
 #[cfg(not(target_family = "wasm"))]
 mod logic;
@@ -462,10 +464,25 @@ fn help(args: &[String]) -> Option<ExitCode> {
 }
 
 fn command() -> ExitCode {
-    if let Some(code) = help(&env::args().skip(1).collect::<Vec<_>>()) {
+    let mut argv = env::args().skip(1).collect::<Vec<_>>();
+    if let Some(i) = argv
+        .iter()
+        .take_while(|s| *s != "--")
+        .position(|s| s == "--frontend")
+    {
+        if argv.get(i + 1).map(String::as_str) != Some("stage0") {
+            return usage_error("expected --frontend stage0");
+        }
+        argv.drain(i..i + 2);
+    }
+    if let Some(code) = help(&argv) {
         return code;
     }
-    let mut args = env::args().skip(1).peekable();
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(code) = frontend::dispatch(&argv) {
+        return code;
+    }
+    let mut args = argv.into_iter().peekable();
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "plot") {
         return plot_export::command(&args.skip(1).collect::<Vec<_>>());
@@ -913,6 +930,10 @@ fn command() -> ExitCode {
         #[cfg(target_family = "wasm")]
         let tools: Vec<serde_json::Value> = vec![];
         if json {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                data["primaryPipeline"] = json!(frontend::primary());
+            }
             data["environment"] = json!(tools);
             println!("{}", serde_json::to_string_pretty(&data).unwrap());
         } else {

@@ -1,4 +1,31 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(shiki_embedded_stage2)");
+    println!("cargo:rerun-if-env-changed=SHIKI_STAGE2_DIR");
+    if let Some(dir) = std::env::var_os("SHIKI_STAGE2_DIR") {
+        let dir = std::path::PathBuf::from(dir).canonicalize().unwrap();
+        for name in ["compiler_host.c", "runtime.c", "program.o"] {
+            println!("cargo:rerun-if-changed={}", dir.join(name).display());
+        }
+        // compiler_host.c includes runtime.c with the bootstrap number hooks.
+        cc::Build::new()
+            .cargo_metadata(false)
+            .std("c11")
+            .warnings(false)
+            .define("SHIKI_EXPECTED_ABI", "3")
+            .define("SHIKI_EMBEDDED_STAGE2", None)
+            .file(dir.join("compiler_host.c"))
+            .compile("stage2");
+        let archive = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            "stage2.lib"
+        } else {
+            "libstage2.a"
+        };
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        for path in [dir.join("program.o"), out.join(archive)] {
+            println!("cargo:rustc-link-arg-bin=shiki={}", path.display());
+        }
+        println!("cargo:rustc-cfg=shiki_embedded_stage2");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!(
             "cargo:rustc-cdylib-link-arg=-Wl,-install_name,@loader_path/libshiki_compiler.dylib"

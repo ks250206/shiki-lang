@@ -199,3 +199,6 @@ path = "tests/selfhost_bootstrap.rs"
 [[test]]
 name = "selfhost_cli"
 path = "tests/selfhost_cli.rs"
+
+[build-dependencies]
+cc = "1"

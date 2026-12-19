@@ -283,6 +283,8 @@ fn compiler_modules() {
 #[test]
 fn inference_cases() {
     assert_same(&[
+        r#"fn f() -> String { "x".pad_start(4, '🍎').pad_end(6, "式") }"#,
+        r#"fn f() -> String { "x".pad_start(4, true) }"#,
         "fn channel(q: Channel) -> Channel[String] { q }",
         r#"fn main() effects { Console } {
   let x = 1

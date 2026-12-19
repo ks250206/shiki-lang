@@ -8,7 +8,9 @@ mod frame;
 /// Running the resulting user program retains the caller's environment.
 pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::Command> {
     if cwd.is_empty() {
-        return Ok(std::process::Command::new(program));
+        let mut child = std::process::Command::new(program);
+        child.env_remove("SHIKI_STAGE2_HANDOFF");
+        return Ok(child);
     }
     let path = Path::new(program);
     let mut command = if path.components().count() > 1 {
@@ -47,6 +49,36 @@ pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::C
 /// Virtual file shared by compiler hosts. NUL cannot name a physical file.
 pub const PRELUDE: &str = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
 
+// The embedded compiler runs once, on the CLI's large-stack worker.
+thread_local! {
+    static STAGE2_ARGS: std::cell::OnceCell<Vec<String>> = const { std::cell::OnceCell::new() };
+    static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(shiki_embedded_stage2)]
+pub fn embedded(args: Vec<String>) -> Option<u8> {
+    unsafe extern "C" {
+        fn shiki_stage2_entry() -> i32;
+    }
+    // GNU ld may scan the Rust rlib before encountering the C archive.
+    // Keep all four exported callbacks reachable from the Rust side too.
+    std::hint::black_box((
+        shiki_host_v1_invoke as *const (),
+        shiki_host_v1_number as *const (),
+        shiki_host_v1_float_text as *const (),
+        crate::shiki_emit_v1 as *const (),
+    ));
+    STAGE2_ARGS.with(|slot| slot.set(args).unwrap());
+    // SAFETY: the linked compiler and its runtime come from the same capture.
+    // The CLI invokes this non-reentrant startup exactly once per process.
+    let status = unsafe { shiki_stage2_entry() };
+    if status == 0 && HOST_REQUIRED.get() {
+        None
+    } else {
+        Some(status as u8)
+    }
+}
+
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
 /// Output fields follow the declaration order in compiler/shapes.shiki.
 pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
@@ -56,7 +88,21 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             .ok_or_else(|| io::Error::other("missing host argument"))
     };
     Ok(match name {
-        "Cli.args" => std::env::args().skip(1).collect(),
+        "Cli.args" => STAGE2_ARGS
+            .with(|slot| slot.get().cloned())
+            .unwrap_or_else(|| std::env::args().skip(1).collect()),
+        "Fs.read_text"
+            if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.get().is_some()) =>
+        {
+            HOST_REQUIRED.set(true);
+            vec!["ok".into()]
+        }
+        "Fs.read_text" if arg(0)? == "\0host-backend" => {
+            let marker = std::env::var_os("SHIKI_STAGE2_HANDOFF")
+                .ok_or_else(|| io::Error::other("no parent host"))?;
+            fs::File::create_new(marker)?;
+            vec!["ok".into()]
+        }
         "Cli.read_frame" => {
             io::Write::flush(&mut io::stdout())?;
             vec![frame::read(io::stdin().lock())?]
@@ -190,7 +236,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             ]
         }
         "Process.spawn" => {
-            let mut command = host_command(arg(0)?, arg(1)?)?;
+            let driver = match arg(0)? {
+                "cc" if cfg!(target_env = "msvc") => "clang",
+                driver => driver,
+            };
+            let mut command = host_command(driver, arg(1)?)?;
             if !arg(1)?.is_empty() {
                 command
                     .env("SOURCE_DATE_EPOCH", "0")
@@ -362,10 +412,26 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
 fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
-    let options = crate::package::Options {
+    let embedded = STAGE2_ARGS.with(|slot| slot.get().is_some());
+    let mut options = crate::package::Options {
         locked,
         ..Default::default()
     };
+    if embedded {
+        let mut args = std::env::args().skip(1).take_while(|a| a != "--");
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--offline" => options.offline = true,
+                "--registry" => options.registry = args.next().map(Into::into),
+                _ => (),
+            }
+        }
+        if options.registry.is_none() && !options.offline {
+            options.registry = std::env::var_os("SHIKI_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(Into::into);
+        }
+    }
     let path = Path::new(root);
     let project = if path.is_file() {
         let file = path.canonicalize()?;
@@ -387,7 +453,7 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
         project.packages[0].src.display().to_string(),
     ];
     for package in &project.packages {
-        if package.registry {
+        if package.registry && !(embedded && package.snapshot.is_some()) {
             return Err(io::Error::other("Stage 2 requires local path dependencies"));
         }
         let base = package.src.display().to_string().replace('\\', "/");
@@ -573,6 +639,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
         Path::new(out).to_owned()
     };
     let mut command = Command::new("node");
+    command.env_remove("SHIKI_STAGE2_HANDOFF");
     match *target {
         "js" => {
             if json {
@@ -646,6 +713,7 @@ fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             }
 
             command = Command::new("wasmtime");
+            command.env_remove("SHIKI_STAGE2_HANDOFF");
             command.arg("run");
             if !policy.is_empty() {
                 // Stage 0 WASI only accepts random. Never preopen the user's

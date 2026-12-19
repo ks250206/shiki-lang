@@ -196,7 +196,13 @@ static int64_t bench_now(void) {
 #endif
 #endif
 
+#ifdef SHIKI_EMBEDDED_STAGE2
+int shiki_stage2_entry(void) {
+    int argc = 0;
+    char **argv = NULL;
+#else
 int main(int argc, char **argv) {
+#endif
     Context ctx = {0};
     int64_t scratch;
     const char *format = getenv("SHIKI_DIAGNOSTIC_FORMAT");

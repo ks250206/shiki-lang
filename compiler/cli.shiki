@@ -81,21 +81,40 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
 
 fn problem(d: resolve.Problem) -> String { d.code + " " + resolve.key(d.at) + " " + d.message }
 
-async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Async, FileSystem } {
+async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Async, FileSystem, Console } {
   let dry = args.contains("--check")
+  let stdout = args.contains("--stdout") || args.contains("-")
+  let mut changes: Array[(String, String)] = []
   for path in args.iter().skip(1) {
-    if path != "--check" {
-      let text = await Fs.read_text(path)?
+    if path != "--check" && path != "--stdout" {
+      let text = if path == "-" { await Cli.stdin()? } else { await Fs.read_text(path)? }
       let result = fmt.format_source(text).map_err(fn(d) { ast.diagnostic(d) })?
-      if result != text {
-        if dry {
-          return Err("unformatted: " + path)
-        }
-        (await Fs.write_text(path, result))?
+      if stdout && !dry { print(result) } else if result != text {
+        changes = changes.push((path, result))
       }
     }
   }
+  // A later syntax error must leave the whole batch untouched.
+  for (path, result) in changes {
+    if dry { await Cli.stderr("would format " + path + "\n")? } else {
+      (await Fs.write_text(path, result))?
+    }
+  }
+  if dry && !changes.is_empty() { await Cli.exit(1) }
   Ok(())
+}
+
+// ADR 0310. The standalone compiler lacks this virtual host service. Ask
+// only at a compile-time boundary, before running a test or user program.
+async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
+  let mut host = d.code == "SHK-B001" && d.message.starts_with("unsupported ")
+  if d.code == "SHK-I002" && d.message.contains("imported macros") { host = true }
+  if d.code == "SHK-N001" || d.code == "SHK-E002" {
+    for (name, _) in pkg.sources {
+      if name.starts_with("std.") { host = true }
+    }
+  }
+  host && (await Fs.read_text("\0host-backend")).is_ok()
 }
 
 fn needs_prelude(d: resolve.Problem) -> Bool {
@@ -234,8 +253,20 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots)?
     }
-    let checked = check.check_package(package.sources).map_err(fn(d) { diagnostic(d, package.files, path, json) })?
-    let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
+    let checked = match check.check_package(package.sources) {
+      Ok(c) => c,
+      Err(d) => {
+        if await handoff(d, package) { return Ok(()) }
+        return Err(diagnostic(d, package.files, path, json))
+      },
+    }
+    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary) {
+      Ok(value) => value,
+      Err(message) => {
+        if message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() { return Ok(()) }
+        return Err(message)
+      },
+    }
     if !ok { await Cli.exit(1) }
     return Ok(())
   }
@@ -335,7 +366,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots)?
   } else { await gather(entry, Map.new(), graph.roots)? }
   if !bootstrap {
-    let _ = check.check_package(pkg.sources).map_err(fn(d) { diagnostic(d, pkg.files, entry, json) })?
+    match check.check_package(pkg.sources) {
+      Ok(_) => {},
+      Err(d) => {
+        if await handoff(d, pkg) { return Ok(()) }
+        return Err(diagnostic(d, pkg.files, entry, json))
+      },
+    }
   }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
   if action == "prove" {
@@ -364,9 +401,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines).map_err(fn(e) { diagnostic(e, pkg.files, entry, json) })?
+          match core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines) {
+            Ok(value) => value,
+            Err(e) => {
+              if await handoff(e, pkg) { return Ok(()) }
+              return Err(diagnostic(e, pkg.files, entry, json))
+            },
+          }
         },
-        Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
+        Err(d) => {
+          if await handoff(d, pkg) { return Ok(()) }
+          return Err(diagnostic(d, pkg.files, entry, json))
+        },
       }
       data = code
       map = mapping
@@ -375,9 +421,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          wasmgc.generate(pkg.sources.push(prelude)).map_err(fn(e) { diagnostic(e, pkg.files, entry, json) })?
+          match wasmgc.generate(pkg.sources.push(prelude)) {
+            Ok(value) => value,
+            Err(e) => {
+              if await handoff(e, pkg) { return Ok(()) }
+              return Err(diagnostic(e, pkg.files, entry, json))
+            },
+          }
         },
-        Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
+        Err(d) => {
+          if await handoff(d, pkg) { return Ok(()) }
+          return Err(diagnostic(d, pkg.files, entry, json))
+        },
       }
       data = wasmgc.hex(bytes)
     } else {
@@ -387,24 +442,41 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         let (path, _) = pkg.files[j]
         inputs = inputs.push((key, path, text))
       }
-      data = core_rust.emit(inputs)?
+      data = match core_rust.emit(inputs) {
+        Ok(code) => code,
+        Err(message) => {
+          if message.starts_with("SHK-B001: unsupported") && (await Fs.read_text("\0host-backend")).is_ok() { return Ok(()) }
+          return Err(message)
+        },
+      }
     }
     return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if json && backend == "wasm-gc" { core_json.source_list(pkg.files) } else { "" }].concat(argv))
   }
   let mut files = pkg.files
-  let program = if bootstrap {
+  let lowered = if bootstrap {
     let prelude = await Fs.read_text("\0prelude")?
     files = files.push(("<prelude>", prelude))
-    lower.package_with(pkg.sources.push(("<prelude>", prelude)), true).map_err(problem)?
+    lower.package_with(pkg.sources.push(("<prelude>", prelude)), true)
   } else { match lower.package(pkg.sources) {
-    Ok(p) => p,
+    Ok(p) => Ok(p),
     Err(d) if needs_prelude(d) => {
       let prelude = await Fs.read_text("\0prelude")?
       files = files.push(("<prelude>", prelude))
-      lower.package(pkg.sources.push(("<prelude>", prelude))).map_err(fn(e) { diagnostic(e, pkg.files, entry, json) })?
+      lower.package(pkg.sources.push(("<prelude>", prelude)))
     },
-    Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
+    Err(d) => Err(d),
   }
+  }
+  let program = match lowered {
+    Ok(p) => p,
+    Err(d) if bootstrap => return Err(problem(d)),
+    Err(d) => {
+      // ADR 0310: only before emission or execution, never retry a user process.
+      if await handoff(d, pkg) {
+        return Ok(())
+      }
+      return Err(diagnostic(d, pkg.files, entry, json))
+    },
   }
   if prefix == "" { prefix = parent(out) + ".shiki" }
   let request = if emit == "core" { "" } else { core_json.request(program, files, bootstrap) }

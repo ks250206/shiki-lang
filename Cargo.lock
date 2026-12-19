@@ -2935,6 +2935,7 @@ version = "1.44.0-dev"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
+ "cc",
  "ed25519-dalek",
  "hkdf",
  "hmac",

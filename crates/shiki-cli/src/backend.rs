@@ -154,7 +154,7 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
     let record = match args {
         [] => {
             json!({"schemaVersion":1,"abiVersion":ABI_VERSION,"compilerVersion":env!("CARGO_PKG_VERSION"),
-            "targets":{"native":HOST,"wasm":WASI},"wasmExports":["_start","shiki_abi_version"]})
+            "primaryPipeline":crate::frontend::primary(),"targets":{"native":HOST,"wasm":WASI},"wasmExports":["_start","shiki_abi_version"]})
         }
         [artifact, "--metadata", path] | [artifact, "--metadata", path, "--compatible"] => {
             use std::io::Read;

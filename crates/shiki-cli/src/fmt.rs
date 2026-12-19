@@ -57,6 +57,21 @@ fn run(args: &[&str]) -> Result<bool, String> {
     if paths.is_empty() || (stdout && paths.len() != 1) {
         return Err("expected Shiki sources (one file for stdout)".into());
     }
+    #[cfg(not(target_family = "wasm"))]
+    if crate::frontend::primary() == "stage2" {
+        let mut flags = vec!["fmt".to_owned()];
+        if check {
+            flags.push("--check".into());
+        } else if stdout {
+            flags.push("--stdout".into());
+        }
+        flags.extend(
+            paths
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
+        return Ok(crate::frontend::invoke(flags) == Some(ExitCode::SUCCESS));
+    }
     // Parse every file first. An error in one file leaves the entire batch intact.
     let mut changes = vec![];
     for path in paths {

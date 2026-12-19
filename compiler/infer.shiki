@@ -2443,6 +2443,16 @@ fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
 }
 
 fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
+  if t == Ty.TyString && (n.text == "pad_start" || n.text == "pad_end") {
+    arity(st, n, 2, args.len())?
+    let (st, width) = expect(st, args[0], Ty.TyInt)?
+    let (st, value) = expr(st, args[1])?
+    let pad = res(st, value)
+    if pad != Ty.TyChar && pad != Ty.TyString && pad != Ty.TyNever {
+      return Err(invalid(st, n.span, n.text, t))
+    }
+    return Ok((st, if width == Ty.TyNever || pad == Ty.TyNever { Ty.TyNever } else { Ty.TyString }))
+  }
   if tensor.is_tensor(t) {
     if ["matmul", "solve", "least_squares"].contains(n.text) {
       arity(st, n, 1, args.len())?
