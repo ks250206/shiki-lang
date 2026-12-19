@@ -1103,6 +1103,26 @@ fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[t
   Err(hir.reject(at, "prelude " + name))
 }
 
+// Extend the user prelude with sign-aware zero padding. Doubling the fill
+// keeps the number of concatenations logarithmic even on immutable targets.
+pub const FORMAT_PRELUDE: String = r"""
+  pub fn format_zero(s: String, width: Int) -> String {
+    let mut remaining = width - s.len()
+    if remaining <= 0 { return s }
+    let mut padding = ""
+    let mut fill = "0"
+    while remaining > 0 {
+      if remaining % 2 == 1 { padding += fill }
+      remaining = remaining / 2
+      if remaining > 0 { fill = fill + fill }
+    }
+    if s.byte_len() > 0 && intrinsic_str_byte(s, 0) == 45 {
+      return "-" + padding + intrinsic_str_bytes(s, 1, s.byte_len())
+    }
+    padding + s
+  }
+  """
+
 fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) -> Out {
   if spec == "" {
     return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
@@ -1127,6 +1147,9 @@ fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) ->
   let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
   let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))?
   let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(width)))
+  if spec.starts_with("0") && cx.p.by_name.contains_key("<prelude>.format_zero") {
+    return prelude_apply(cx, s, at, "format_zero", [types.Ty.TyString, types.Ty.TyInt], [text, n], types.Ty.TyString)
+  }
   let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if spec.starts_with("0") { 48 } else { 32 })))
   let method = if spec.starts_with("<") { "string_pad_end" } else { "string_pad_start" }
   prelude_apply(cx, s, at, method, [types.Ty.TyString, types.Ty.TyInt, types.Ty.TyChar], [text, n, fill], types.Ty.TyString)
@@ -1219,6 +1242,10 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     if target == Some(resolve.packed(f.decl)) {
       if f.asynchronous || f.function.extern_c {
         return Err(hir.reject(at, "call requires immediate await"))
+      }
+      // Render digits and padding as scalars without constructing a byte array.
+      if !cx.p.table.bootstrap && f.name == "<prelude>.char_to_string" {
+        return emit(cx, s, at, ty, Op.Intrinsic("value.text", vs))
       }
       if f.name.starts_with("<prelude>.intrinsic_") {
         let raw = f.function.signature.name.text

@@ -444,7 +444,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let (code, mapping) = match core_js.generate(pkg.sources, pkg.files, file, lines) {
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
+          let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
           match core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines) {
             Ok(value) => value,
             Err(e) => {
@@ -468,7 +468,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let bytes = match wasmgc.generate(pkg.sources) {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
+          let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
           match wasmgc.generate(pkg.sources.push(prelude)) {
             Ok(value) => value,
             Err(e) => {
@@ -514,7 +514,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   } else { match lower.package(pkg.sources) {
     Ok(p) => Ok(p),
     Err(d) if needs_prelude(d) => {
-      let prelude = await Fs.read_text("\0prelude")?
+      let prelude = await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE
       files = files.push(("<prelude>", prelude))
       lower.package(pkg.sources.push(("<prelude>", prelude)))
     },

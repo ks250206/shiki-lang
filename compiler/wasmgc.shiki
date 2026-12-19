@@ -1097,14 +1097,23 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let result = put(get(get(ready, xs[0]), xs[1]), [call(f)])
         return Ok(if eq { result } else { put(result, [[0xac]]) })
       }
-      if name == "trap.text" || name == "value.text" {
+      // ADR 0288 host.print type 7 uses operation 2 + precision.
+      if name == "f64.fixed" {
+        let capture = put(b, [i32c(0), i32c(9), i64c(0), call(PRINT)])
+        let mode = put(get(capture, xs[1]), [I32_WRAP, i32c(2), I32_ADD, i32c(7)])
+        let printed = put(get(mode, xs[0]), [I64_REINTERPRET, call(PRINT)])
+        let (ready, take) = string_helper(printed, "take")
+        return Ok(put(ready, [call(take)]))
+      }
+      if name == "trap.text" || name == "value.text" || name == "str.upper" {
         let capture = put(b, [i32c(0), i32c(9), i64c(0), call(PRINT)])
         let (next, show) = printer(capture, local_ty(b, xs[0]), span)?
         let printed = put(get(next, xs[0]), [i32c(0), call(show)])
         if name == "trap.text" {
           return Ok(put(printed, [i32c(0), i32c(11), i64c(0), call(PRINT), i32c(0)]))
         }
-        let (ready, take) = string_helper(printed, "take")
+        let converted = if name == "str.upper" { put(printed, [i32c(0), i32c(10), i64c(0), call(PRINT)]) } else { printed }
+        let (ready, take) = string_helper(converted, "take")
         return Ok(put(ready, [call(take)]))
       }
       if name == "char.is_xid_start" || name == "char.is_xid_continue" {
@@ -2270,7 +2279,9 @@ pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
       for inst in block.instructions {
         if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
-        if let ir.Op.Intrinsic("value.text", _) = inst.op { take = true }
+        if let ir.Op.Intrinsic(name, _) = inst.op {
+          if name == "value.text" || name == "str.upper" || name == "f64.fixed" { take = true }
+        }
       }
     }
   }

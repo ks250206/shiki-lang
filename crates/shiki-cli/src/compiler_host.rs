@@ -592,8 +592,51 @@ fn diagnostic(
     value.to_string()
 }
 
+// The user JIT excludes floating-point slots. Specialize known formatting
+// operands before code generation, without enabling compiler-host operations.
+// A live numeric use keeps its definition and the normal subset check.
+fn fold_float_text(program: &mut crate::ir::Program<crate::ir::core::Function>) {
+    use crate::ir::{Literal, core::Op, intrinsic::Intrinsic};
+    for function in &mut program.functions {
+        let mut constants = std::collections::HashMap::new();
+        let mut changed = false;
+        for inst in function.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+            match &inst.op {
+                Op::Literal(literal) => {
+                    constants.insert(inst.result.id, *literal);
+                }
+                Op::Intrinsic(op, args)
+                    if matches!(op, Intrinsic::F64Fixed | Intrinsic::ValueText) =>
+                {
+                    let Some(Literal::F64(bits)) = constants.get(&args[0]) else {
+                        continue;
+                    };
+                    let value = f64::from_bits(*bits);
+                    let text = if *op == Intrinsic::ValueText {
+                        value.to_string()
+                    } else {
+                        let Some(&Literal::Int(digits @ 0..=18)) = constants.get(&args[1]) else {
+                            continue;
+                        };
+                        if !value.is_finite() {
+                            continue;
+                        }
+                        format!("{value:.prec$}", prec = digits as usize)
+                    };
+                    inst.op = Op::Text(text);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            crate::ir::opt::dce::eliminate_function_dead_values(function);
+        }
+    }
+}
+
 fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
-    let input: crate::Input = serde_json::from_str(request)?;
+    let mut input: crate::Input = serde_json::from_str(request)?;
     if !shiki_rt::check_abi(input.abi)
         || input.host_abi.is_some()
         || !matches!(input.profile, crate::Profile::User)
@@ -601,6 +644,8 @@ fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
     {
         return Err(io::Error::other("invalid JIT request"));
     }
+    shiki_interpreter::ir::verify(&input.core).map_err(|_| io::Error::other("invalid JIT Core"))?;
+    fold_float_text(&mut input.core);
     let verified = shiki_interpreter::ir::verify(&input.core)
         .map_err(|_| io::Error::other("invalid JIT Core"))?;
     let jit = shiki_interpreter::native_codegen::jit::compile_verified(&verified)

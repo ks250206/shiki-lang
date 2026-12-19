@@ -1421,6 +1421,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       if n.text == "@interpolate" && t != Ty.TyNever {
         let spec = specs[slot]
         let at = st.arena[a].span
+        if spec.starts_with("0") && t != Ty.TyInt && t != Ty.TyF64 {
+          return Err(fail(st, at, "SHK-T001", "expected a number for zero padding, found " + types.show(t)))
+        }
         if spec.starts_with(".") && t != Ty.TyF64 {
           return Err(fail(st, at, "SHK-T001", "expected F64 for :" + spec + ", found " + types.show(t)))
         }
