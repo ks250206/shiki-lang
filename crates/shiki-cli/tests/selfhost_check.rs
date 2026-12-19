@@ -873,6 +873,73 @@ fn main() {
   let m = geo.origin
 }
 "#,
+        // A local shadows the alias only where it is in scope (#252): not
+        // before its `let`, not in its own initializer, not after its block.
+        r#"import geo
+fn f() -> Int {
+  let a = geo.hidden()
+  let geo = [1]
+  a
+}
+fn main() {}
+"#,
+        r#"import geo
+fn f() -> Int {
+  {
+    let geo = [1]
+  }
+  geo.hidden()
+}
+fn main() {}
+"#,
+        r#"import geo
+fn f() -> Int {
+  let geo = geo.hidden()
+  geo
+}
+fn main() {}
+"#,
+        r#"import geo
+fn f() -> Int {
+  let a = geo.missing()
+  let geo = [1]
+  a
+}
+fn main() {}
+"#,
+        r#"import geo
+fn f() -> Int {
+  {
+    let geo = [1]
+  }
+  geo.missing()
+}
+fn main() {}
+"#,
+        r#"import geo
+fn f() -> Int {
+  let geo = geo.missing()
+  geo
+}
+fn main() {}
+"#,
+        r#"import geo
+fn f() -> Int {
+  let n = {
+    let geo = [1]
+    geo.len()
+  }
+  n
+}
+fn main() {}
+"#,
+        r#"import geo
+fn f(xs: Array[Int]) -> Int {
+  let g = fn(geo: Array[Int]) { geo.len() }
+  g(xs) + geo.hidden()
+}
+fn main() {}
+"#,
     ];
     let names = entries.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>();
     let packages = entries

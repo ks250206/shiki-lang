@@ -278,32 +278,11 @@ fn linked_prototype(l: Loader, file: Int, f: ast.Prototype) -> Result[Unit, Prob
   }
 }
 
-// The names that a function binds anywhere in its body, with its
-// parameters: an `alias::member` whose alias is one of them names a
-// member of that local (#252), which the checker resolves.
-fn bound_names(arena: Array[ast.Expr], root: Int, out: Set[String]) -> Set[String] {
-  let e = arena[root]
-  let mut out = match e.kind {
-    Syntax.Stmt(ast.Statement.Let(n, _, _)) => out.insert(n.text),
-    Syntax.Pat(Pattern.Bind(n)) => out.insert(n.text),
-    Syntax.Pat(Pattern.At(n)) => out.insert(n.text),
-    Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) => {
-      let mut more = out
-      for n in names { more = more.insert(n.text) }
-      more
-    },
-    _ => out,
-  }
-  for c in e.children { out = bound_names(arena, c, out) }
-  out
-}
-
-fn function_locals(arena: Array[ast.Expr], f: ast.Function) -> Set[String] {
-  let mut out: Set[String] = Set.new()
-  for p in f.signature.params { out = out.insert(p.name.text) }
-  bound_names(arena, f.body, out)
-}
-
+// A parameter or local in scope may shadow a module alias (#252): an
+// `alias::member` whose alias is one of them names a member of that
+// local, which the checker resolves. As in `link::Scope`, a binding is
+// visible only after it is made and until its block, arm, loop, closure
+// or quantifier ends.
 fn shadowed_alias(locals: Set[String], n: Name) -> Bool {
   match n.text.split_once("::") {
     Some((alias, _)) => locals.contains(alias),
@@ -311,8 +290,17 @@ fn shadowed_alias(locals: Set[String], n: Name) -> Bool {
   }
 }
 
-// Every node reachable from `root`, in source order.
-fn linked_body(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: Set[String]) -> Result[Unit, Problem] {
+// The names a function body sees on entry: its parameters.
+fn parameters(f: ast.Function) -> Set[String] {
+  let mut out: Set[String] = Set.new()
+  for p in f.signature.params { out = out.insert(p.name.text) }
+  out
+}
+
+// Links one node in scope `locals` and returns the scope that follows
+// it: a pattern or a statement adds its bindings for the nodes after it,
+// and an expression keeps what it binds inside to itself.
+fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: Set[String]) -> Result[Set[String], Problem] {
   let e = arena[root]
   match e.kind {
     Syntax.Expr(ExprKind.Var(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
@@ -333,13 +321,113 @@ fn linked_body(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
         None => (),
       }
     },
+    Syntax.Expr(ExprKind.Quantifier(_, _, t)) => linked_type(l, file, t)?,
     Syntax.Pat(Pattern.Variant(n)) => linked(l, file, n, "value")?,
     Syntax.Pat(Pattern.Constant(n)) => linked(l, file, n, "value")?,
     Syntax.Pat(Pattern.Record(n, _, _)) => linked(l, file, n, "type")?,
     Syntax.Annotation(t) => linked_type(l, file, t)?,
     _ => (),
   }
-  for c in e.children { linked_body(l, file, arena, c, locals)? }
+  let c = e.children
+  match e.kind {
+    // `let x = v`: `v` sees the scope before the binding.
+    Syntax.Stmt(ast.Statement.Let(n, _, _)) => {
+      linked_children(l, file, arena, c, locals)?
+      Ok(locals.insert(n.text))
+    },
+    // `let pattern: T = v`: the annotation and `v` first, then the pattern.
+    Syntax.Stmt(ast.Statement.Bind) => {
+      if c.is_empty() {
+        return Ok(locals)
+      }
+      linked_children(l, file, arena, c[1..<c.len()], locals)?
+      linked_node(l, file, arena, c[0], locals)
+    },
+    Syntax.Stmt(_) => linked_children(l, file, arena, c, locals),
+    Syntax.Pat(Pattern.Bind(n)) => Ok(linked_children(l, file, arena, c, locals)?.insert(n.text)),
+    Syntax.Pat(Pattern.At(n)) => linked_children(l, file, arena, c, locals.insert(n.text)),
+    Syntax.Pat(_) => linked_children(l, file, arena, c, locals),
+    Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) => {
+      let mut inner = locals
+      for n in names { inner = inner.insert(n.text) }
+      linked_children(l, file, arena, c, inner)?
+      Ok(locals)
+    },
+    Syntax.Expr(ExprKind.Quantifier(_, n, _)) => {
+      linked_children(l, file, arena, c, locals.insert(n.text))?
+      Ok(locals)
+    },
+    // `for pattern in items`: `items` sees the scope before the pattern.
+    Syntax.Expr(ExprKind.For(_)) => {
+      if c.len() < 2 {
+        linked_children(l, file, arena, c, locals)?
+        return Ok(locals)
+      }
+      linked_node(l, file, arena, c[1], locals)?
+      let inner = linked_node(l, file, arena, c[0], locals)?
+      linked_children(l, file, arena, c[2..<c.len()], inner)?
+      Ok(locals)
+    },
+    // Each arm's pattern binds for its guard and body only.
+    Syntax.Expr(ExprKind.Match(arms)) => {
+      let mut parts: Set[Int] = Set.new()
+      for arm in arms {
+        parts = parts.insert(arm.pattern).insert(arm.body)
+        match arm.guard {
+          Some(g) => { parts = parts.insert(g) },
+          None => (),
+        }
+      }
+      for id in c {
+        if !parts.contains(id) {
+          let _ = linked_node(l, file, arena, id, locals)?
+        }
+      }
+      for arm in arms {
+        let inner = linked_node(l, file, arena, arm.pattern, locals)?
+        match arm.guard {
+          Some(g) => {
+            let _ = linked_node(l, file, arena, g, inner)?
+          },
+          None => (),
+        }
+        let _ = linked_node(l, file, arena, arm.body, inner)?
+      }
+      Ok(locals)
+    },
+    // A block (and any other expression) threads its statements' bindings
+    // to the statements after them and drops them where it ends.
+    _ => {
+      linked_children(l, file, arena, c, locals)?
+      Ok(locals)
+    },
+  }
+}
+
+fn linked_children(l: Loader, file: Int, arena: Array[ast.Expr], ids: Array[Int], locals: Set[String]) -> Result[Set[String], Problem] {
+  let mut scope = locals
+  for id in ids { scope = linked_node(l, file, arena, id, scope)? }
+  Ok(scope)
+}
+
+// A function's contracts and body: `requires` and `decreases` see the
+// parameters, `ensures` also sees `result`.
+fn linked_function(l: Loader, file: Int, arena: Array[ast.Expr], f: ast.Function) -> Result[Unit, Problem] {
+  let params = parameters(f)
+  for id in f.preconditions {
+    let _ = linked_node(l, file, arena, id, params)?
+  }
+  match f.measure {
+    Some(id) => {
+      let _ = linked_node(l, file, arena, id, params)?
+    },
+    None => (),
+  }
+  let after = params.insert("result")
+  for id in f.postconditions {
+    let _ = linked_node(l, file, arena, id, after)?
+  }
+  linked_node(l, file, arena, f.body, params)?
   Ok(())
 }
 
@@ -358,13 +446,13 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
   for a in p.aliases { linked_type(l, file, a.target)? }
   for f in p.functions {
     linked_prototype(l, file, f.signature)?
-    linked_body(l, file, p.arena, f.body, function_locals(p.arena, f))?
+    linked_function(l, file, p.arena, f)?
   }
   for i in p.impls {
     linked_type(l, file, i.target)?
     for f in i.methods {
       linked_prototype(l, file, f.signature)?
-      linked_body(l, file, p.arena, f.body, function_locals(p.arena, f))?
+      linked_function(l, file, p.arena, f)?
     }
   }
   Ok(())
