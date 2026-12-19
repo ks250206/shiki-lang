@@ -7,20 +7,20 @@ fn main() {
             println!("cargo:rerun-if-changed={}", dir.join(name).display());
         }
         // compiler_host.c includes runtime.c with the bootstrap number hooks.
-        cc::Build::new()
+        let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        let mut build = cc::Build::new();
+        if !msvc {
+            build.std("c11");
+        }
+        build
             .cargo_metadata(false)
-            .std("c11")
             .warnings(false)
             .define("NDEBUG", None)
             .define("SHIKI_EXPECTED_ABI", "3")
             .define("SHIKI_EMBEDDED_STAGE2", None)
             .file(dir.join("compiler_host.c"))
             .compile("stage2");
-        let archive = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            "stage2.lib"
-        } else {
-            "libstage2.a"
-        };
+        let archive = if msvc { "stage2.lib" } else { "libstage2.a" };
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         for path in [dir.join("program.o"), out.join(archive)] {
             println!("cargo:rustc-link-arg-bin=shiki={}", path.display());

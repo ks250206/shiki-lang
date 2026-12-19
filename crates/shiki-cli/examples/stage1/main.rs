@@ -46,10 +46,17 @@ fn build() {
     let mut library = None;
     let mut bridge = None;
     let mut dirs = std::collections::BTreeSet::new();
+    let mut linked_paths = std::collections::BTreeSet::<String>::new();
     for line in build.stdout.split(|&c| c == b'\n') {
         let Ok(msg) = serde_json::from_slice::<serde_json::Value>(line) else {
             continue;
         };
+        // Native libraries can live outside Cargo's artifact directories.
+        if msg["reason"] == "build-script-executed" {
+            for path in msg["linked_paths"].as_array().unwrap() {
+                linked_paths.insert(path.as_str().unwrap().to_owned());
+            }
+        }
         if msg["reason"] != "compiler-artifact" {
             continue;
         }
@@ -91,6 +98,9 @@ fn build() {
     ]);
     for dir in dirs {
         rustc.arg("-L").arg(dir);
+    }
+    for path in linked_paths {
+        rustc.arg("-L").arg(path);
     }
     let status = rustc
         .arg("--extern")

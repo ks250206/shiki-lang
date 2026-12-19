@@ -15,6 +15,26 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def windows_linker(linker, driver, env):
+    # Git's link.exe creates hard links. Clang may also report a bare name.
+    if linker.is_file() and "Git" not in str(linker):
+        return linker
+    vswhere = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+    try:
+        paths = subprocess.check_output(
+            [vswhere, "-latest", "-products", "*", "-find",
+             r"VC\Tools\MSVC\*\bin\Hostx64\x64\link.exe"],
+            text=True, env=env,
+        ).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        paths = []
+    for path in map(Path, paths):
+        if path.is_file():
+            return path
+    fallback = driver.with_name("lld-link.exe")
+    return fallback if fallback.is_file() else None
+
+
 def capture(args):
     root = args.directory
     root.mkdir()
@@ -86,6 +106,8 @@ def capture(args):
         [driver, "-print-prog-name=" + tool], text=True, env=env
     ).strip()
     linker = Path(shutil.which(reported) or reported)
+    if sys.platform == "win32":
+        linker = windows_linker(linker, driver, env)
     sdk = None
     if sys.platform == "darwin":
         def xcrun(*args):
@@ -117,7 +139,7 @@ def capture(args):
             "target": (files / "target").read_text(),
             "driver_sha256": digest(driver.read_bytes()),
             "driver_version": version,
-            "linker_sha256": digest(linker.read_bytes()),
+            "linker_sha256": digest(linker.read_bytes()) if linker is not None else None,
             "cargo_lock_sha256": digest(
                 (Path(__file__).resolve().parents[1] / "Cargo.lock").read_bytes()
             ),
