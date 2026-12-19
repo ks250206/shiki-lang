@@ -99,7 +99,10 @@ fn named(file: Int, n: ast.Name) -> ir.Named {
 fn fields(table: Table, g: resolve.Globals, m: Int, names: Array[String], fs: Array[ast.Field]) -> Result[Array[ir.Field], resolve.Problem] {
   let mut out: Array[ir.Field] = []
   for f in fs {
-    let item = named(g.modules[m].file, f.name)
+    // Positional payloads have no identifier. Rust names them by index
+    // and attributes the field to the whole type, including dyn bounds.
+    let name = if f.name.text == out.len().to_string() { ast.Name { span: f.ty.span, ..f.name } } else { f.name }
+    let item = named(g.modules[m].file, name)
     let ty = lower(table, resolve.lower(g, m, names, f.ty)?, names, item.span)?
     out = out.push(ir.Field { item, ty })
   }
@@ -141,7 +144,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
       let mut vs: Array[ir.Variant] = []
       for v in e.variants {
         let fs = fields(table, g, i, resolve.generic_names(e.generics), v.fields)?
-        vs = vs.push(ir.Variant { item: named(m.file, v.name), fields: fs })
+        vs = vs.push(ir.Variant { item: ir.Named { name: qualified(g, i, v.name.text), ..named(m.file, v.name) }, fields: fs })
       }
       return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, e.name.text), ..named(m.file, e.name) }, params, shape: ir.Shape.Enum(vs) })
     }
