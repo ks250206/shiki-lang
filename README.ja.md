@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[1.44.0-dev のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[0.6.0 のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 ~~~shiki
 fn main() effects { Console } {
@@ -76,7 +76,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 - `experimental` は試験実装です。API と挙動は変更されることがあります。
 - `partial` は要件の一部を満たし、未達の条件を表に記載した機能です。
 - `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
-- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.44.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.44.0-dev.json) に対象のハッシュを記録しています。
+- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.44.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.44.0-dev.json) に対象のハッシュを記録しています。 旧版名 `1.44.0-dev` は ADR 0317 で SemVer 0.x に移行する前のレビュー記録に残しています。
 
 <!-- capabilities:start -->
 | 機能 | 状態 | 対象範囲 | 検証内容または残る課題 |

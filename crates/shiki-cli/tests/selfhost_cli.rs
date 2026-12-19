@@ -371,7 +371,23 @@ fn unified_cli() {
         assert_eq!(a.stdout, b.stdout, "{args:?}: {a:?} {b:?}");
         assert_eq!(a.stderr, b.stderr, "{args:?}: {a:?} {b:?}");
     };
-    same(&["--version"], 0);
+    let expected = format!("shiki {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let (default_cli, standalone) = pair(&[flag], 0);
+        let primary = success(
+            Command::new(rust)
+                .env_remove("SHIKI_FRONTEND")
+                .env("SHIKI_STAGE2_BIN", &stage)
+                .arg(flag)
+                .output()
+                .unwrap(),
+        );
+        let seed = success(run(rust, &["--frontend", "stage0", flag]));
+        for output in [default_cli, primary, standalone, seed] {
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+    }
     pair(&["--help"], 0);
     same(&["build", "main.shiki", "--target", "jit"], 2);
     let main = dir.join("main.shiki");

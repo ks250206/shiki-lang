@@ -2931,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-cli"
-version = "1.44.0-dev"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-interpreter"
-version = "1.44.0-dev"
+version = "0.6.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -3027,11 +3027,11 @@ dependencies = [
 
 [[package]]
 name = "shiki-rt"
-version = "1.44.0-dev"
+version = "0.6.0"
 
 [[package]]
 name = "shiki-syntax"
-version = "1.44.0-dev"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
