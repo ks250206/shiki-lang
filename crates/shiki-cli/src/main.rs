@@ -4,6 +4,7 @@ mod allocations;
 mod assist;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
+mod bundle;
 #[cfg(not(target_family = "wasm"))]
 mod compat;
 #[cfg(not(target_family = "wasm"))]
@@ -463,6 +464,10 @@ fn help(args: &[String]) -> Option<ExitCode> {
 }
 
 fn command() -> ExitCode {
+    #[cfg(any(target_os = "wasi", not(target_family = "wasm")))]
+    if let Some(code) = bundle::start() {
+        return code;
+    }
     let mut argv = env::args().skip(1).collect::<Vec<_>>();
     if let Some(i) = argv
         .iter()
@@ -1245,16 +1250,20 @@ fn environment() -> Vec<serde_json::Value> {
             "--target js and wasm-gc need Node.js 24.2 or later",
         ),
     });
-    let rustc = tool_version("rustc", &["--version"]);
-    // A Rust target is installed when its standard library directory exists.
-    let installed = |triple: &str| {
-        rustc.as_ref().and_then(|_| {
-            let dir = tool_version("rustc", &["--print", "target-libdir", "--target", triple])?;
-            let installed = fs::read_dir(&dir).ok()?.next().is_some();
-            installed.then(|| "installed".to_owned())
+    // This optional interop target is managed by rustup. Doctor must not
+    // launch a compiler just to report the installed targets.
+    let unknown = std::process::Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .filter(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|t| t == "wasm32-unknown-unknown")
         })
-    };
-    let unknown = installed("wasm32-unknown-unknown");
+        .map(|_| "installed".to_owned());
     rows.push(row(
         "wasmtime",
         tool_version("wasmtime", &["--version"]),
@@ -2574,7 +2583,7 @@ fn execute(
             return Ok(report(p, "", d, json));
         }
         #[cfg(not(target_family = "wasm"))]
-        return backend::compile(
+        let result = backend::compile(
             &checked,
             sources,
             cmd == "run",
@@ -2584,9 +2593,34 @@ fn execute(
             json,
             policy_file,
             &input.args,
-        )
-        .map(ExitCode::from)
-        .map_err(|d| standard_caller(&program, sources, located(d)));
+        );
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let backend = target.unwrap_or("wasm");
+            if !matches!(backend, "native" | "wasm")
+                || !matches!(&result, Err(d) if d.code == "SHK-B001")
+                || output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj"))
+            {
+                return result
+                    .map(ExitCode::from)
+                    .map_err(|d| standard_caller(&program, sources, located(d)));
+            }
+            pipeline::enter_runner(cmd, backend, &result.unwrap_err()).map_err(located)?;
+            // Preserve target-specific host restrictions, including handled effects.
+            checked
+                .check_bundle(backend == "wasm")
+                .map_err(|d| standard_caller(&program, sources, located(d)))?;
+            if cmd == "build" {
+                return backend::publish_bundle(
+                    &bundle::encode(project, sources),
+                    backend,
+                    &named,
+                    output,
+                    json,
+                )
+                .map(ExitCode::from);
+            }
+        }
         #[cfg(target_family = "wasm")]
         {
             let _ = (bindings, output);

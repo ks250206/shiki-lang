@@ -33,11 +33,10 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
    | ツール / ターゲット | 用途 | 導入例 |
    | :--- | :--- | :--- |
-   | `rustc` (stable) + リンカー | `--target native` / `--target wasm` / `--bindings rust` | [rustup.rs](https://rustup.rs/) |
-   | `wasm32-wasip1` | `--target wasm`（WASI Preview 1） | `rustup target add wasm32-wasip1` |
+   | C コンパイラとリンカ | ネイティブ実行ファイル | GCC または Clang と OS の SDK |
+   | Wasmtime 51 以降 | WASI の実行 | [Wasmtime](https://wasmtime.dev/) |
    | `wasm32-unknown-unknown` | `--target browser` / `--target component` | `rustup target add wasm32-unknown-unknown` |
    | `node` (v24.2+) | `--target js` の実行・WASM 検証 | [nodejs.org](https://nodejs.org/) |
-   | `shiki runtime fetch` | 画像・日時・TOML/YAML・暗号・ファイル対応の AOT ビルド | `shiki runtime fetch`（初回のみネット接続） |
    | `z3` / `cvc5` | `shiki prove`・`shiki check --profile strict`（契約の静的証明） | `apt install z3` / `brew install z3` |
 
 3. **新しいプロジェクトを作成する**
@@ -185,7 +184,6 @@ Shiki は同一ソースコードを **6 つの実行・配布形態** と **他
   <TabItem label="ネイティブ AOT">
     ```sh
     # 画像・日時・TOML/YAML・暗号・ファイルを使う場合は初回のみ実行
-    shiki runtime fetch
 
     shiki run src/main.shiki --target native -- arg1 arg2
     shiki build src/main.shiki --target native -o dist/my-app
@@ -195,7 +193,6 @@ Shiki は同一ソースコードを **6 つの実行・配布形態** と **他
   </TabItem>
   <TabItem label="WASM (WASI Preview 1)">
     ```sh
-    rustup target add wasm32-wasip1
     shiki run src/main.shiki --target wasm
     shiki build src/main.shiki --target wasm -o dist/my-app.wasm
     # Wasmtime で直接実行する場合（8 MiB 以上のスタックを推奨）

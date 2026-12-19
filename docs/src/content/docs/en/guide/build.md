@@ -5,6 +5,12 @@ description: Compile and run Shiki programs on Interpreter, Native AOT, WASI Pre
 
 Shiki compiles the same checked source code to multiple targets with identical overflow checks, contract checks, and structured error reporting (`file:line:column: error[CODE]: message`).
 
+## Standalone native and WASI programs
+
+The distributed CLI builds both targets offline without Cargo or rustc. For Core programs, Cranelift links native objects with `shiki-rt` and any required providers. Stage 2 emits WASI Preview 1 modules directly. Use Wasmtime 51 or later with GC, function references and exceptions enabled.
+
+For checked programs outside Core, such as automatic differentiation or typed JSON, TOML and YAML decoding, the default pipeline can package a prebuilt runner. The executable or module contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. Explicit library bindings and component builds have separate tool requirements.
+
 ## Running Across Four Core Targets
 
 ```sh

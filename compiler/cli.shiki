@@ -105,18 +105,16 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
 
 // ADR 0310. The standalone compiler lacks this virtual host service. Ask
 // only at a compile-time boundary, before running a test or user program.
-async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
-  let mut host = d.code == "SHK-B001" && d.message.starts_with("unsupported ")
+async fn handoff(d: resolve.Problem, _pkg: Package) -> Bool effects { Async, FileSystem } {
+  // The full checker resolves traits, host effects and generic decoders that
+  // the bootstrap checker cannot yet model. The host rechecks the whole
+  // package before compiling it or considering a runner.
+  let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-N001" || d.code == "SHK-E002"
   if d.code == "SHK-I002" && d.message.contains("imported macros") { host = true }
-  if d.code == "SHK-N001" || d.code == "SHK-E002" {
-    for (name, _) in pkg.sources {
-      if name.starts_with("std.") { host = true }
-    }
-  }
   host && (await Fs.read_text("\0host-backend")).is_ok()
 }
 
-fn needs_prelude(d: resolve.Problem) -> Bool {
+pub fn needs_prelude(d: resolve.Problem) -> Bool {
   d.code == "SHK-B001" && (d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 

@@ -6,7 +6,7 @@ mod calendar;
 mod cnn;
 mod common;
 mod compress;
-#[cfg(not(target_family = "wasm"))]
+#[cfg_attr(target_family = "wasm", path = "standard/crypto_portable.rs")]
 mod crypto;
 mod digest;
 mod discrete;
@@ -559,14 +559,7 @@ fn raster_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
 
 pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
     Some(match runtime(name)? {
-        #[cfg(not(target_family = "wasm"))]
         "crypto" => crypto::call(name, args, span),
-        #[cfg(target_family = "wasm")]
-        "crypto" => Err(shiki_syntax::Diagnostic::new(
-            "SHK-B001",
-            span,
-            "std.crypto requires the native interpreter",
-        )),
         "random" => random::call(name, args, span),
         "digest" => digest::call(name, args, span),
         "discrete" => discrete::call(name, args, span),

@@ -246,6 +246,14 @@ async fn main() effects { Async, FileSystem, Console } {
             pol.to_str().unwrap(),
             fs_prog.to_str().unwrap(),
         ]);
+        if target == "js" && !cfg!(target_os = "linux") {
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("FileSystem requires Node.js on Linux with /proc/self/fd")
+            );
+            continue;
+        }
         assert!(
             out.status.success(),
             "target={target} stderr={}",

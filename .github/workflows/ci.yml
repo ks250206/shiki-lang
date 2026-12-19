@@ -56,6 +56,15 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
+      - name: Install Wasmtime
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
+          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Prepare standalone WASI artifacts for development CLI tests
+        run: |
+          rustup target add wasm32-wasip1 --toolchain stable
+          cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
       - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
@@ -83,6 +92,15 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Install Wasmtime
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
+          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Prepare standalone WASI artifacts for development CLI tests
+        run: |
+          rustup target add wasm32-wasip1 --toolchain stable
+          cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
       - run: |
           ulimit -s 65536 || true
           python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1
@@ -126,6 +144,15 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
+      - name: Install Wasmtime
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
+          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Prepare standalone WASI artifacts for development CLI tests
+        run: |
+          rustup target add wasm32-wasip1 --toolchain stable
+          cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
       - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
       - run: cargo +stable test --workspace --locked --doc
       - run: cargo +stable test --locked -p shiki-rt --all-features
@@ -193,7 +220,7 @@ jobs:
         run: |
           curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
           echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
-      - name: Build Stage 2 and providers
+      - name: Build Stage 2, providers and the WASI runner
         run: python3 scripts/candidate.py --target x86_64-unknown-linux-gnu
       - name: Test the packaged CLI without Rust tools
         run: |
@@ -221,7 +248,7 @@ jobs:
         run: |
           curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
           echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
-      - name: Build Stage 2 and providers
+      - name: Build Stage 2, providers and the WASI runner
         run: python3 scripts/candidate.py --target x86_64-unknown-linux-gnu
       - name: Test the packaged CLI without Rust tools
         run: |

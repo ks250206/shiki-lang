@@ -148,7 +148,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   int64_t x = a.word, y = b.word, z = 0;
   size_t n = s->n;
   Header *h;
-  char msg[160];
+  char msg[864];
   if ((op >= 82 && op <= 106) || (op >= 60 && op <= 78) || (op == 29 && a.kind == FLOAT64)) {
     *out = zero;
     out->kind = op == 60 || op == 77 ? INTEGER :
@@ -413,9 +413,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   }
   case 31: {
     const char *ops[] = {"==", "!=", "<", "<=", ">", ">="};
-    char lhs[32], rhs[32];
+    char lhs[385], rhs[385];
     snprintf(lhs, sizeof lhs, "%" PRId64, x);
     snprintf(rhs, sizeof rhs, "%" PRId64, y);
+#ifdef SHIKI_BOOTSTRAP_TEXT
+    if (a.kind == FLOAT64)
+      lhs[SHIKI_BOOTSTRAP_TEXT(x, (unsigned char *)lhs, sizeof lhs - 1)] = 0;
+    if (b.kind == FLOAT64)
+      rhs[SHIKI_BOOTSTRAP_TEXT(y, (unsigned char *)rhs, sizeof rhs - 1)] = 0;
+#endif
     snprintf(msg, sizeof msg,
              "assertion failed: left %s right; left: %s, right: %s",
              ops[s->imm],

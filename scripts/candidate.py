@@ -387,6 +387,15 @@ def main():
                                   cwd=ROOT, check=True, stdout=subprocess.PIPE, timeout=1800).stdout
         provider_ids.update(a["package_id"] for a in map(json.loads, messages.splitlines())
                             if a["reason"] == "compiler-artifact")
+    # Reserve enough guest stack for the evaluator before embedding the runner.
+    runner_env = dict(os.environ, CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS=
+                      "-C link-arg=-zstack-size=33554432 -C strip=symbols")
+    messages = subprocess.run([*base[:-1], "shiki-cli", "--bin", "shiki",
+                               "--target", "wasm32-wasip1", "--message-format=json-render-diagnostics"],
+                              cwd=ROOT, env=runner_env, check=True, stdout=subprocess.PIPE,
+                              timeout=1800).stdout
+    provider_ids.update(a["package_id"] for a in map(json.loads, messages.splitlines())
+                        if a["reason"] == "compiler-artifact")
     os.environ["SHIKI_PROVIDERS_DIR"] = json.loads(run("cargo", "metadata", "--locked", "--no-deps",
                                                         "--format-version", "1"))["target_directory"]
     with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:

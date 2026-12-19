@@ -11,7 +11,7 @@ pub(super) struct Adt {
     pub name: String,
     pub kind: AdtKind,
     ty: Ty,
-    checked: bool,
+    pub(super) checked: bool,
     inner: bool,
     tags: Vec<String>,
 }

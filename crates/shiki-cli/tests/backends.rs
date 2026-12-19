@@ -55,7 +55,11 @@ fn standard_library_limits_point_at_the_callers_code() {
             "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
             "{d}"
         );
-        assert_eq!(d["span"]["file"], main.to_str().unwrap(), "{d}");
+        assert_eq!(
+            d["span"]["file"],
+            main.canonicalize().unwrap().to_str().unwrap(),
+            "{d}"
+        );
         assert_eq!(d["line"], 4, "{d}");
     }
 }
@@ -2070,14 +2074,7 @@ fn wasm_call_and_value_depth_match_the_interpreter() {
     }
 }
 
-/// A function with many locals takes hundreds of KiB of stack per call in
-/// the native full runtime at opt-level 0, which the single-crate build
-/// still uses, so 9,000 calls overflowed its 1 GiB stack before the call
-/// depth limit. It stops with a located SHK-R005 instead, and deep values
-/// compared, hashed, shown and dropped at the bottom of a deep recursion
-/// still match the interpreter (#234, ADR 0159). The optimized program
-/// part linked with the runtime library takes a few KiB per call and
-/// finishes (ADR 0231).
+/// Both cache settings now use the same native object emitter.
 #[test]
 fn native_stack_exhaustion_stops_with_a_located_diagnostic() {
     let dir = tempdir().unwrap();
@@ -2102,19 +2099,9 @@ fn native_stack_exhaustion_stops_with_a_located_diagnostic() {
             .output()
             .unwrap()
     };
-    // The unoptimized single-crate build runs out of stack below the depth
-    // limit and stops at the last call.
     let out = native(Path::new("off"));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(out.stdout.is_empty());
-    assert!(
-        stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),
-        "{stderr}"
-    );
-    // A program part linked with the runtime library is optimized and
-    // uses far less stack per call, so it finishes like the interpreter
-    // (ADR 0231).
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"27002\n");
     let reference = cli(&["run", path.to_str().unwrap(), "--target", "interpreter"]);
     assert_eq!(String::from_utf8_lossy(&reference.stdout), "27002\n");
     let linked = native(&dir.path().join("cache"));

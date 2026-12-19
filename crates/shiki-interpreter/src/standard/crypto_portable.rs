@@ -190,7 +190,7 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
             fill_fixed(&a[2], &mut sig)?;
             let valid = canonical_point(&public)
                 && VerifyingKey::from_bytes(&*public)
-                .is_ok_and(|key| key.verify(&msg, &Signature::from_bytes(&*sig)).is_ok());
+                    .is_ok_and(|key| key.verify(&msg, &Signature::from_bytes(&*sig)).is_ok());
             Ok(V::Lit(L::Bool(valid)))
         }
         "Crypto.password_hash" | "Crypto.password_verify" => {

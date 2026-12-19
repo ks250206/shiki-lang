@@ -65,8 +65,8 @@ fn driver(command: &mut Command) -> Fallible<()> {
     Ok(())
 }
 
-fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
-    let source = shiki_rt::c_runtime_source();
+fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str) -> Fallible<PathBuf> {
+    let source = format!("{prefix}{}", shiki_rt::c_runtime_source());
     let mut hash = Sha256::new();
     hash.update(shiki_rt::SHIKI_RT_ABI_VERSION.to_le_bytes());
     hash.update(source.as_bytes());
@@ -135,6 +135,12 @@ pub(super) fn emit(
     quiet: bool,
     bench: bool,
 ) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
+    if !bench
+        && !pipeline::native_core()
+        && let Some(reason) = checked.native_runner_requirement()
+    {
+        return Ok(Err(reason));
+    }
     let bytes = match native_codegen::object(checked, |frames, sites| table(sources, frames, sites))
     {
         Ok(bytes) => bytes,
@@ -142,7 +148,7 @@ pub(super) fn emit(
         Err(e) => return Err(err(format!("native object: {e:?}"))),
     };
     validation::validate(&bytes).map_err(err)?;
-    pipeline::enter_object();
+    pipeline::enter_direct(if quiet { "run" } else { "build" }, "native");
     let input = output_name()?;
     let path = output.map_or_else(
         || input.with_extension(std::env::consts::EXE_EXTENSION),
@@ -166,7 +172,7 @@ pub(super) fn emit(
             fs::write(&src, shiki_rt::c_runtime_source()).map_err(io)?;
             src
         } else {
-            runtime(dir.path(), &cc)?
+            runtime(dir.path(), &cc, checked.main_runtime_prefix())?
         };
         let exe = dir.path().join("program.exe");
         let mut cmd = Command::new(cc);
@@ -271,7 +277,7 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
-        let rt = runtime(dir, &cc).unwrap();
+        let rt = runtime(dir, &cc, "").unwrap();
         let exe = dir.join("oom.exe");
         driver(
             Command::new(&cc)

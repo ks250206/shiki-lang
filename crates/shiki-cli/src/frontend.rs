@@ -130,6 +130,10 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     if primary() != "stage2" {
         return None;
     }
+    #[cfg(shiki_embedded_stage2)]
+    if args.first().is_some_and(|s| s == "emit-wasi") {
+        return embedded(args.to_vec()).map(ExitCode::from);
+    }
     let host = ["SHIKI_PIPELINE_TRACE", "SHIKI_TEST_FORCE_LEGACY_FALLBACK"]
         .iter()
         .any(|key| env::var_os(key).is_some());
@@ -200,6 +204,43 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         && !Path::new(path).join("shiki.toml").exists()
     {
         return None;
+    }
+    // Use the shared checked driver for ordinary source files. It invokes
+    // Cranelift and the embedded WASI emitter directly. Package builds,
+    // provider substitution and compiler-specific output still need the
+    // Stage 2 package driver. Never preflight a host-only command twice.
+    #[cfg(shiki_embedded_stage2)]
+    if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
+        if host {
+            return None;
+        }
+        if matches!(target, Some("native" | "wasm" | "js") | None)
+            && !flags.iter().any(|f| {
+                matches!(
+                    f.as_str(),
+                    "--emit"
+                        | "--profile"
+                        | "--target-env"
+                        | "--cc"
+                        | "--save-temps"
+                        | "--staging-prefix"
+                        | "--wasi-bench"
+                )
+            })
+            && Path::new(path).is_file()
+        {
+            let imports = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| shiki_syntax::parse_imports(&s).ok())
+                .unwrap_or_default();
+            if target == Some("js")
+                || !imports
+                    .iter()
+                    .any(|i| shiki_compiler::compiler_host::provider_source(&i.path).is_some())
+            {
+                return None;
+            }
+        }
     }
     if !host {
         let mut direct = args.to_vec();

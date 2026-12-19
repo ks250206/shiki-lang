@@ -1,3 +1,4 @@
+mod bundle;
 pub mod javascript;
 pub mod object;
 pub mod wasmgc;
@@ -266,17 +267,39 @@ pub fn compile(
     policy: Option<&str>,
     args: &[String],
 ) -> Fallible<u8> {
+    if matches!(target, "native" | "wasm") && crate::pipeline::use_runner() {
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "runner requested",
+        ));
+    }
     // Source checkouts can run the same direct emitter under Stage 0.
     // Packaged compilers always use the embedded Stage 2 entrypoint.
-    #[cfg(not(shiki_embedded_stage2))]
     if target == "wasm" && sources.len() == 1 {
+        if crate::pipeline::native_core()
+            && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
+        {
+            return Err(Diagnostic::new("SHK-B001", u.span, u.feature));
+        }
         use std::{io::Write, process::Stdio};
         let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
-        if driver.is_file() {
-            let mut child = Command::new(std::env::current_exe().map_err(io)?)
-                .arg("run")
-                .arg(driver)
-                .args(["--target", "interpreter", "--stdin", "--", "emit-wasi"])
+        if cfg!(shiki_embedded_stage2) || driver.is_file() {
+            let mut command = Command::new(std::env::current_exe().map_err(io)?);
+            #[cfg(shiki_embedded_stage2)]
+            command.arg("emit-wasi");
+            #[cfg(not(shiki_embedded_stage2))]
+            command.arg("run").arg(driver).args([
+                "--target",
+                "interpreter",
+                "--stdin",
+                "--",
+                "emit-wasi",
+            ]);
+            command.arg(&sources[0].0);
+            #[cfg(shiki_embedded_stage2)]
+            command.arg("--prelude");
+            let mut child = command
                 .env_remove("SHIKI_STAGE2_BIN")
                 .env_remove("SHIKI_PIPELINE")
                 .env_remove("SHIKI_PIPELINE_TRACE")
@@ -316,8 +339,13 @@ pub fn compile(
                 "",
             ];
             flags.extend(args.iter().map(String::as_str));
-            let status = shiki_compiler::compiler_host::artifact(&flags)
-                .map_err(|e| output_error(&dest, e))?;
+            let status = shiki_compiler::compiler_host::artifact(&flags).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    Diagnostic::new("SHK-B001", Span::default(), e.to_string())
+                } else {
+                    output_error(&dest, e)
+                }
+            })?;
             if !run {
                 if json {
                     println!("{}", metadata(&dest, "wasm")?);
@@ -325,6 +353,7 @@ pub fn compile(
                     println!("{path}");
                 }
             }
+            crate::pipeline::enter_direct(if run { "run" } else { "build" }, "wasm");
             return status[0].parse().map_err(|_| err("invalid WASI exit code"));
         }
     }
@@ -514,3 +543,4 @@ const benchCall = loaded.instance.exports.main;"#.into()
     serde_json::from_str(stdout.lines().last().unwrap_or(""))
         .map_err(|e| err(format!("invalid {target} sample: {e}")))
 }
+pub(crate) use bundle::publish as publish_bundle;

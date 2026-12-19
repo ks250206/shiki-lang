@@ -131,7 +131,7 @@ fn seal_demo(key: Array[Int], nonce: Array[Int]) -> Result[Bool, String] {
 }
 ```
 
-`std.crypto` の関数は、`--target native` と `--target wasm` の生成コードでもインタプリタと同じバイト列とエラーを返します（[ADR 0182](https://github.com/ks250206/shiki-lang/blob/main/specification/0182-aot-crypto.md)）。インタプリタは aws-lc を、生成コードは RustCrypto のクレートを使います。生成コードは Cargo で依存クレートを取り込むので、オフラインでビルドする前に `shiki runtime fetch` を実行してください。Node.js で動かす JavaScript の出力でも、`node:crypto` を使って同じバイト列とエラーを返します（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。`node:crypto` のないブラウザでは最初の呼び出しが `SHK-B001` になり、Playground ではビルド時に `SHK-B001` になります。この例の `Random.bytes` は、ネイティブと WASI の生成コードでも `shiki run --target native` または `--target wasm` に同じ `--policy policy.json` を付けると使えます（[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。JavaScript の出力と Playground では使えません。
+`std.crypto` の関数は、`--target native` と `--target wasm` の生成コードでもインタプリタと同じバイト列とエラーを返します（[ADR 0182](https://github.com/ks250206/shiki-lang/blob/main/specification/0182-aot-crypto.md)）。インタプリタは aws-lc を、生成コードは RustCrypto のクレートを使います。配布版には必要なプロバイダーが含まれ、オフラインでビルドできます。Node.js で動かす JavaScript の出力でも、`node:crypto` を使って同じバイト列とエラーを返します（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。`node:crypto` のないブラウザでは最初の呼び出しが `SHK-B001` になり、Playground ではビルド時に `SHK-B001` になります。この例の `Random.bytes` は、ネイティブと WASI の生成コードでも `shiki run --target native` または `--target wasm` に同じ `--policy policy.json` を付けると使えます（[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。JavaScript の出力と Playground では使えません。
 
 ## ハッシュ関数を選ぶ
 

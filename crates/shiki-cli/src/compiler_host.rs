@@ -63,6 +63,21 @@ pub fn host_required() -> bool {
     HOST_REQUIRED.get()
 }
 
+pub fn provider_source(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "std.bytes" => include_str!("providers/bytes.shiki"),
+        "std.compress" => include_str!("providers/compress.shiki"),
+        "std.crypto" => include_str!("providers/crypto.shiki"),
+        "std.exact" => include_str!("providers/exact.shiki"),
+        "std.hash" => include_str!("providers/hash.shiki"),
+        "std.image" => include_str!("providers/image.shiki"),
+        "std.regex" => include_str!("providers/regex.shiki"),
+        "std.time" => include_str!("providers/time.shiki"),
+        "std.wire" => include_str!("providers/wire.shiki"),
+        _ => return None,
+    })
+}
+
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
 /// Output fields follow the declaration order in compiler/shapes.shiki.
 pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
@@ -99,19 +114,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)?.starts_with("\0provider:") => {
             let key = &arg(0)?[10..];
             vec![
-                match key {
-                    "std.bytes" => include_str!("providers/bytes.shiki"),
-                    "std.compress" => include_str!("providers/compress.shiki"),
-                    "std.crypto" => include_str!("providers/crypto.shiki"),
-                    "std.exact" => include_str!("providers/exact.shiki"),
-                    "std.hash" => include_str!("providers/hash.shiki"),
-                    "std.image" => include_str!("providers/image.shiki"),
-                    "std.regex" => include_str!("providers/regex.shiki"),
-                    "std.time" => include_str!("providers/time.shiki"),
-                    "std.wire" => include_str!("providers/wire.shiki"),
-                    _ => shiki_syntax::standard_module(key).unwrap_or_default(),
-                }
-                .into(),
+                provider_source(key)
+                    .or_else(|| shiki_syntax::standard_module(key))
+                    .unwrap_or_default()
+                    .into(),
             ]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
@@ -695,6 +701,16 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                 })
                 .collect::<io::Result<Vec<_>>>()?;
             let bytes = if *target == "wasm" {
+                // A rejected direct module must never reach Wasmtime or be
+                // published. Request host lowering before any guest executes.
+                if !bytes.windows(15).any(|s| s == b"shiki:providers")
+                    && let Err(e) = wasmparser::Validator::new().validate_all(&bytes)
+                {
+                    if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
+                        return Ok(status(true));
+                    }
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                }
                 crate::provider_link::link(bytes, crate::provider_link::reactor)?
             } else {
                 bytes

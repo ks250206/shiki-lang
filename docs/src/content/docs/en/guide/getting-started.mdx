@@ -31,11 +31,10 @@ This guide walks through installing Shiki, creating a project, managing dependen
 
    | Tool / Target | Required For | Install |
    | :--- | :--- | :--- |
-   | `rustc` (stable) + linker | `--target native`, `--target wasm`, `--bindings rust` | [rustup.rs](https://rustup.rs/) |
-   | `wasm32-wasip1` | `--target wasm` (WASI Preview 1) | `rustup target add wasm32-wasip1` |
+   | C compiler and linker | Native executables | GCC or Clang and the platform SDK |
+   | Wasmtime 51+ | Run WASI programs | [Wasmtime](https://wasmtime.dev/) |
    | `wasm32-unknown-unknown` | `--target browser`, `--target component` | `rustup target add wasm32-unknown-unknown` |
    | `node` (v24.2+) | `--target js` execution & Wasm validation | [nodejs.org](https://nodejs.org/) |
-   | `shiki runtime fetch` | Portable AOT crates (images, time, TOML/YAML, crypto, `Fs`) | `shiki runtime fetch` (one-time) |
    | `z3` / `cvc5` | `shiki prove`, `shiki check --profile strict` | `apt install z3` / `brew install z3` |
 
 3. **Scaffold a project**
@@ -176,7 +175,6 @@ See the [Target & Environment Support Matrix](../../reference/targets/) for per-
   </TabItem>
   <TabItem label="Native AOT">
     ```sh
-    shiki runtime fetch
     shiki run src/main.shiki --target native -- arg1 arg2
     shiki build src/main.shiki --target native -o dist/my-app
     shiki build src/main.shiki --target native --explain -o dist/my-app
@@ -185,7 +183,6 @@ See the [Target & Environment Support Matrix](../../reference/targets/) for per-
   </TabItem>
   <TabItem label="WASM (WASI Preview 1)">
     ```sh
-    rustup target add wasm32-wasip1
     shiki run src/main.shiki --target wasm
     shiki build src/main.shiki --target wasm -o dist/my-app.wasm
     wasmtime run -W max-wasm-stack=8388608 dist/my-app.wasm

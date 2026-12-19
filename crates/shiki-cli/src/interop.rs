@@ -13,6 +13,7 @@ use std::{
 mod adt;
 use adt::*;
 mod csharp;
+mod direct;
 mod native;
 mod wasm;
 

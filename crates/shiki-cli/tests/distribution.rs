@@ -524,3 +524,41 @@ fn profile_counts_more_allocation_traffic_for_a_loop_and_rejects_incomplete_runs
         assert!(out.stdout.is_empty());
     }
 }
+
+#[test]
+fn standalone_runners_keep_imports_without_the_project_or_toolchain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = dir.join("src");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        dir.join("shiki.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("loss.shiki"),
+        "pub fn square(x: F64) -> F64 { x * x }",
+    )
+    .unwrap();
+    fs::write(source.join("main.shiki"),"import loss\nfn main() effects { Console } { println(3.0.grad(fn(x: F64) { loss.square(x) })) }").unwrap();
+    for (target, name) in [("native", "demo.exe"), ("wasm", "demo.wasm")] {
+        run(dir, &["build", ".", "--target", target, "-o", name]);
+    }
+    fs::remove_dir_all(source).unwrap();
+    fs::remove_file(dir.join("shiki.toml")).unwrap();
+    let mut wasi = Command::new("wasmtime");
+    wasi.arg("run").arg(dir.join("demo.wasm"));
+    let native = Command::new(dir.join("demo.exe"));
+    for mut cmd in [native, wasi] {
+        let out = cmd
+            .current_dir(dir)
+            .env("CARGO", "/nonexistent/cargo")
+            .env("RUSTC", "/nonexistent/rustc")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"Ok(6)\n");
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+}

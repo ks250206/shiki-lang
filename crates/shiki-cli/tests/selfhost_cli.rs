@@ -258,18 +258,12 @@ fn dispatch_regressions(dir: &Path, stage: &Path) {
             .starts_with(".shiki")
             && e.path().is_dir())
     );
-    if Command::new("rustc")
-        .args(["--print", "target-libdir", "--target", "wasm32-wasip1"])
-        .output()
-        .is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir())
-    {
-        success(cli(&["build", "probe.shiki"]).output().unwrap());
-        assert!(
-            fs::read(dir.join("probe.wasm"))
-                .unwrap()
-                .starts_with(b"\0asm")
-        );
-    }
+    success(cli(&["build", "probe.shiki"]).output().unwrap());
+    assert!(
+        fs::read(dir.join("probe.wasm"))
+            .unwrap()
+            .starts_with(b"\0asm")
+    );
     #[cfg(unix)]
     streaming_native_child(dir, stage);
 }
@@ -462,14 +456,10 @@ fn unified_cli() {
     same(&["check", "main.shiki"], 0);
     for target in ["native", "jit", "js", "wasm-gc", "wasm"] {
         if target == "wasm"
-            && (!Command::new("wasmtime")
+            && !Command::new("wasmtime")
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success())
-                || !Command::new("rustc")
-                    .args(["--print", "target-libdir", "--target", "wasm32-wasip1"])
-                    .output()
-                    .is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir()))
         {
             continue;
         }

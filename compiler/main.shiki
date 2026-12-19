@@ -93,7 +93,16 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
   }
   let source = await Cli.stdin()?
   if stage == "emit-wasi" {
-    match wasmgc.generate_wasi([("@", source)], [("main.shiki", source)]) {
+    let sources = [("@", source)]
+    let files = [(args.get(1).unwrap_or("main.shiki"), source)]
+    match wasmgc.generate_wasi(sources, files) {
+      Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
+        let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
+        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude)) {
+          Ok(bytes) => print(wasmgc.hex(bytes)),
+          Err(e) => return Err(e.message),
+        }
+      },
       Ok(bytes) => print(wasmgc.hex(bytes)),
       Err(d) => return Err(d.message),
     }

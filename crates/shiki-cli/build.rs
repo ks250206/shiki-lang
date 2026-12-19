@@ -9,6 +9,7 @@ fn main() {
             "libshiki_providers.a"
         };
         for (key, file) in [
+            ("RUNNER", dir.join("wasm32-wasip1/release/shiki.wasm")),
             ("NATIVE", dir.join("release").join(archive)),
             (
                 "WASI",

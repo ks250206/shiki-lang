@@ -150,7 +150,11 @@ fn handler_op_bits(name: &str) -> u8 {
 /// host operations guaranteed to be enclosed by a matching substitution handler
 /// (`Http.handle`, `Http.handle_request`, `Fs.handle_read`, `Random.handle`,
 /// etc.) on EVERY reachable call path from `main` (#317).
-fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<usize, u8> {
+fn compute_always_answered(
+    program: &Program,
+    checked: &Checked<'_>,
+    mut visit: impl FnMut(&Name, u8),
+) -> HashMap<usize, u8> {
     let mut by_ptr: HashMap<usize, &Function> = HashMap::new();
     let mut fn_by_name: HashMap<&str, usize> = HashMap::new();
     let mut methods_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -180,9 +184,16 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
     };
     let mut always: HashMap<usize, u8> = HashMap::new();
     let mut seen: HashSet<(usize, u8)> = HashSet::new();
-    let mut queue = std::collections::VecDeque::new();
+    struct Work<'a> {
+        pending: std::collections::VecDeque<(usize, u8)>,
+        visit: &'a mut dyn FnMut(&Name, u8),
+    }
+    let mut queue = Work {
+        pending: Default::default(),
+        visit: &mut visit,
+    };
     seen.insert((entry, 0));
-    queue.push_back((entry, 0));
+    queue.pending.push_back((entry, 0));
 
     fn walk(
         e: &Expr,
@@ -191,7 +202,7 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
         fn_by_name: &HashMap<&str, usize>,
         methods_by_name: &HashMap<&str, Vec<usize>>,
         seen: &mut HashSet<(usize, u8)>,
-        queue: &mut std::collections::VecDeque<(usize, u8)>,
+        queue: &mut Work<'_>,
     ) {
         use ExprKind::*;
         if let Some(replacement) = checked.rewrite(e) {
@@ -208,6 +219,9 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
         }
         match &e.kind {
             Call(n, args) => {
+                if !fn_by_name.contains_key(n.text.as_str()) {
+                    (queue.visit)(&n.name, mask);
+                }
                 let bits = handler_op_bits(&n.text);
                 if bits != 0 && !fn_by_name.contains_key(n.text.as_str()) && !args.is_empty() {
                     walk(
@@ -227,7 +241,7 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
                 if let Some(&target) = fn_by_name.get(n.text.as_str())
                     && seen.insert((target, mask))
                 {
-                    queue.push_back((target, mask));
+                    queue.pending.push_back((target, mask));
                 }
                 for a in args {
                     walk(a, mask, checked, fn_by_name, methods_by_name, seen, queue);
@@ -249,7 +263,7 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
                 if let Some(targets) = methods_by_name.get(name.text.as_str()) {
                     for &target in targets {
                         if seen.insert((target, mask)) {
-                            queue.push_back((target, mask));
+                            queue.pending.push_back((target, mask));
                         }
                     }
                 }
@@ -258,7 +272,7 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
                 if let Some(&target) = fn_by_name.get(n.text.as_str())
                     && seen.insert((target, mask))
                 {
-                    queue.push_back((target, mask));
+                    queue.pending.push_back((target, mask));
                 }
             }
             Block(stmts, tail) => {
@@ -394,7 +408,7 @@ fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<
         }
     }
 
-    while let Some((ptr, mask)) = queue.pop_front() {
+    while let Some((ptr, mask)) = queue.pending.pop_front() {
         always.entry(ptr).and_modify(|m| *m &= mask).or_insert(mask);
         if let Some(f) = by_ptr.get(&ptr) {
             walk(
@@ -969,6 +983,147 @@ impl Checked<'_> {
         features
     }
 
+    /// The C runtime formats scalar comparisons and uses the platform
+    /// libm. Other comparison previews and portable math require the runner.
+    pub fn native_runner_requirement(&self) -> Option<crate::Unsupported> {
+        use crate::Ty;
+        let mut reason = None;
+        for f in &self.program.functions {
+            if f.body.any(&mut |expr| {
+                match &expr.kind {
+                    ExprKind::Method(base, method, _)
+                        if matches!(self.type_at(base.span), Some(Ty::F64))
+                            && matches!(
+                                method.text.as_str(),
+                                "tan"
+                                    | "asin"
+                                    | "acos"
+                                    | "atan"
+                                    | "sinh"
+                                    | "cosh"
+                                    | "tanh"
+                                    | "cbrt"
+                            ) =>
+                    {
+                        reason = Some(crate::Unsupported {
+                            span: expr.span,
+                            feature: "portable transcendental math",
+                        });
+                    }
+                    ExprKind::Block(stmts, _) => {
+                        for stmt in stmts {
+                            if let Statement::Assert(condition) = stmt
+                                && let ExprKind::Binary(op, lhs, _) = &condition.kind
+                                && matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+                                && !matches!(
+                                    self.type_at(lhs.span),
+                                    Some(Ty::Int | Ty::Unit | Ty::Bool | Ty::F64)
+                                )
+                            {
+                                reason = Some(crate::Unsupported {
+                                    span: condition.span,
+                                    feature: "aggregate assertion preview",
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                reason.is_some()
+            }) {
+                break;
+            }
+        }
+        reason
+    }
+
+    /// Check reachable host operations before packaging. Share the handler
+    /// analysis with bootstrap, without generating or compiling Rust source.
+    pub fn check_bundle(&self, wasm: bool) -> Fallible<()> {
+        self.entry()?;
+        let mut failure = None;
+        let reachable = compute_always_answered(self.program, self, |call, mask| {
+            let name = call.text.as_str();
+            if failure.is_some()
+                || mask & answered_op_bit(name) != 0
+                || crate::check::effects::substitutions(name).is_some()
+            {
+                return;
+            }
+            let Some((host, _)) = name.split_once('.') else {
+                return;
+            };
+            let unsupported = match host {
+                "Fs" | "Env" => wasm,
+                "Io" => {
+                    wasm || !matches!(
+                        name,
+                        "Io.read"
+                            | "Io.read_line"
+                            | "Io.read_until"
+                            | "Io.write"
+                            | "Io.flush"
+                            | "Io.close"
+                    )
+                }
+                "Cli" => wasm || !matches!(name, "Cli.args" | "Cli.exit" | "Cli.stderr"),
+                "Ai" => matches!(
+                    name,
+                    "Ai.cancel"
+                        | "Ai.chat"
+                        | "Ai.embed"
+                        | "Ai.embed_batch"
+                        | "Ai.generate"
+                        | "Ai.generate_int"
+                        | "Ai.next"
+                        | "Ai.rerank"
+                        | "Ai.stream"
+                        | "Ai.tool"
+                ),
+                "Db" | "Dns" | "EventStore" | "Http" | "Http2" | "Http3" | "Https" | "Process"
+                | "Rpc" | "Serial" | "Signal" | "Smtp" | "Sql" | "Sys" | "Tcp" | "Udp"
+                | "WebRtc" | "WebSocket" => true,
+                _ => false,
+            };
+            if unsupported {
+                let suffix = if host == "Fs" {
+                    " or --target native"
+                } else {
+                    ""
+                };
+                failure = Some(Diagnostic::new(
+                    "SHK-B001",
+                    call.span,
+                    format!("{name} requires the native interpreter{suffix}"),
+                ));
+            }
+        });
+        for f in &self.program.functions {
+            if f.extern_c && reachable.contains_key(&(std::ptr::from_ref(f) as usize)) {
+                return Err(Diagnostic::new(
+                    "SHK-B001",
+                    f.name.span,
+                    "extern C requires the native interpreter",
+                ));
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// ABI of the checked entry point for the development object linker.
+    pub fn main_runtime_prefix(&self) -> &'static str {
+        match self
+            .entry()
+            .ok()
+            .map(|name| &self.globals.functions[name].result)
+        {
+            Some(crate::Ty::Result(..)) => "#define SHIKI_MAIN_RESULT 1\n",
+            Some(crate::Ty::Option(_)) => "#define SHIKI_MAIN_OPTION 1\n",
+            _ => "",
+        }
+    }
+
     fn entry(&self) -> Fallible<&str> {
         let main = self
             .globals
@@ -1204,7 +1359,7 @@ impl Checked<'_> {
             coop_sync: HashSet::new(),
             wasm,
             answered: Vec::new(),
-            always_answered: compute_always_answered(self.program, self),
+            always_answered: compute_always_answered(self.program, self, |_, _| {}),
             current_always_answered: 0,
             floats: !self.uses_gradients(),
             statics: HashMap::new(),

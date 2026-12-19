@@ -116,7 +116,11 @@ pub(super) fn compute(
                 out.extend(x.iter().zip(g).map(|(p, v)| p * (v - dot)));
             }
             _ => {
-                let max = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                // Match JS and WASI: skip NaNs and choose the last equal value, including signed zeros.
+                let max = x
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, |a, b| if b >= a { b } else { a });
                 match op {
                     Max => out.push(max),
                     MaxWeight => {

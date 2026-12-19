@@ -747,7 +747,7 @@ fn in_prelude(b: Body) -> Bool {
 }
 
 fn check_depth(b: Body, span: ir.Span) -> Body {
-  put(trap(put(b, [i32c(VALUE_DEPTH_LIMIT), I32_GT_U, IF]), span, "SHK-R005", "value depth limit exceeded"), [END])
+  put(trap(put(b, [i32c(if b.x.wasi { 10000 } else { VALUE_DEPTH_LIMIT }), I32_GT_U, IF]), span, "SHK-R005", "value depth limit exceeded"), [END])
 }
 
 // Recursive ADTs cache depth. Scanning an array stops at those cached fields.
@@ -2154,7 +2154,11 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra) -> Result[(Extra, 
     return Ok((b.x, body_bytes(locals, b.out)))
   }
   // Check depth at the real callee, including indirect dispatch.
-  b = put(b, [i32c(-2), call(runtime_index(b.x, FRAME)), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, IF])
+  // Reserve room for spills in large dispatch functions before Wasmtime's
+  // 8 MiB stack guard can terminate the guest without a located diagnostic.
+  let frame_budget = 4194304 / (256 + 16 * pc + 8 * f.blocks.len())
+  let depth_limit = if b.x.wasi && frame_budget < CALL_DEPTH_LIMIT { frame_budget } else { CALL_DEPTH_LIMIT }
+  b = put(b, [i32c(-2), call(runtime_index(b.x, FRAME)), ltee(pc + 1), i32c(depth_limit), I32_GE_U, IF])
   match f.kind {
     ir.FunctionKind.Plain => {
       b = trap(b, f.signature.item.span, "SHK-R005", "call depth limit exceeded")
@@ -2655,7 +2659,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   let a1 = raw_get(1)
   let depth = flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
   let mut code = body_bytes([], depth)
-  code = code.concat(body_bytes([], flat([i32c(20), a0, STORE32, i32c(40), a1, [0x37, 3, 0], i32c(48), raw_get(2), [0x37, 3, 0], i32c(56), raw_get(3), [0x37, 3, 0], END])))
+  code = code.concat(body_bytes([], flat([word(124), IF, RETURN, END, assign_word(124, 1), i32c(20), a0, STORE32, i32c(40), a1, [0x37, 3, 0], i32c(48), raw_get(2), [0x37, 3, 0], i32c(56), raw_get(3), [0x37, 3, 0], END])))
   code = code.concat(body_bytes([(2, i)], wasi_print(offset)))
   // Move scratch into a GC string before any deferred output can reuse it.
   let take = flat([word(16), i32c(128), I32_SUB, ltee(1), array_new_default(string), lset(2), BLOCK, LOOP, a0, a1, I32_GE_U, br_if(1), raw_get(2), a0, a0, i32c(128), I32_ADD, LOAD8, array_set(string), a0, i32c(1), I32_ADD, lset(0), br(0), END, END, i32c(128), i32c(0), a1, [0xfc, 11, 0], assign_word(16, 128), raw_get(2), AS_NON_NULL, END])
@@ -2800,7 +2804,7 @@ fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallbac
       let (last, end_col) = diagnostic_position(source, at.end)
       let dynamic = msg == "computed" || code == "SHK-R007" && (msg == "index" || msg == "view")
       let message = if dynamic { "@message@" } else { msg }
-      let plain = source.path + ":" + (row + 1).to_string() + ":" + (col + 1).to_string() + ": " + code + " " + message + "\n"
+      let plain = source.path + ":" + (row + 1).to_string() + ":" + (col + 1).to_string() + ": error[" + code + "]: " + message + "\n"
       let structured = "{\"code\":" + sourcemap.quote(code) + ",\"column\":" + (col + 1).to_string() + ",\"endColumn\":" + (end_col + 1).to_string() + ",\"endLine\":" + (last + 1).to_string() + ",\"line\":" + (row + 1).to_string() + ",\"message\":" + sourcemap.quote(message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + at.end.to_string() + ",\"file\":" + sourcemap.quote(source.path) + ",\"startByte\":" + at.start.to_string() + "},\"suggestedFixes\":[]}\n"
       out = out.concat(flat([word(20), i32c(id), I32_EQ, IF, word(28), IF]))
       for s in [structured, plain] {

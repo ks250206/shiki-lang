@@ -136,18 +136,21 @@ fn main() effects { Console } {
         false,
     );
     for (source, message) in [
-        ("fn main() { assert false }", "SHK-R003 assertion failed"),
+        (
+            "fn main() { assert false }",
+            "error[SHK-R003]: assertion failed",
+        ),
         (
             "fn main() { let n = 9223372036854775807; let x = n + 1 }",
-            "SHK-R001 integer overflow",
+            "error[SHK-R001]: integer overflow",
         ),
         (
             "fn main() { let a = [1, 2]; let x = a[2] }",
-            "SHK-R007 index 2 out of bounds for length 2",
+            "error[SHK-R007]: index 2 out of bounds for length 2",
         ),
         (
             r#"fn main() -> Result[Unit, String] { Err("no λ") }"#,
-            "SHK-R011 no λ",
+            "error[SHK-R011]: no λ",
         ),
     ] {
         let diagnostic = check(source, "", 1, false);

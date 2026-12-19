@@ -2967,6 +2967,7 @@ dependencies = [
 name = "shiki-interpreter"
 version = "0.6.0"
 dependencies = [
+ "aes-gcm",
  "aws-lc-rs",
  "base64",
  "cap-std",
@@ -2980,6 +2981,7 @@ dependencies = [
  "cranelift-native",
  "cranelift-object",
  "crc32fast",
+ "ed25519-dalek",
  "encoding_rs",
  "flate2",
  "futures-util",
@@ -2987,6 +2989,8 @@ dependencies = [
  "h3",
  "h3-quinn",
  "hex",
+ "hkdf",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2998,6 +3002,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "object 0.40.0",
+ "pbkdf2",
  "pollster",
  "quinn",
  "rcgen",

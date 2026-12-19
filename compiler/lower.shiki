@@ -443,7 +443,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
         let (next, j) = expr(cx, state, node.children[1])?
         parents = parents.push((ty, base, j))
         ty = match ty { Ty.Array(item) => item, _ => return Err(hir.reject(at, "array place")) }
-        let (end, v) = emit(cx, next, site(cx, id), ty, Op.Index(base, j))?
+        let (end, v) = emit(cx, next, site(cx, node.children[1]), ty, Op.Index(base, j))?
         state = end
         base = v
       },
@@ -454,7 +454,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
   if next.current < 0 {
     return Ok(next)
   }
-  let (next, result) = if op == "=" { (next, rhs) } else { binary(cx, next, at, ty, op[0..<op.len() - 1], base, rhs)? }
+  let (next, result) = if op == "=" { (next, rhs) } else { binary(cx, next, site(cx, root), ty, op[0..<op.len() - 1], base, rhs)? }
   state = next
   let mut value = result
   for (container, parent, j) in parents.iter().rev() {

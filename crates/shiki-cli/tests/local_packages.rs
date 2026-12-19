@@ -10,7 +10,7 @@ impl Temp {
     fn new(id: &str) -> Self {
         let dir = env::temp_dir().join(format!("shiki-{}-{id}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        Self(dir)
+        Self(dir.canonicalize().unwrap())
     }
 }
 impl Drop for Temp {
