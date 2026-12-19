@@ -55,6 +55,11 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
                 .env_remove("SHIKI_STAGE2_BIN")
                 .env("SHIKI_STAGE2_HANDOFF", &marker)
                 .status()?;
+            if status.success() {
+                shiki_compiler::compiler_host::read_object_sources(
+                    &marker.with_extension("objects"),
+                )?;
+            }
             Ok(if status.success() && marker.is_file() {
                 None
             } else {

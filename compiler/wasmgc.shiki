@@ -2409,7 +2409,7 @@ fn portable(c: infer.Checked) -> Result[hir.Package, resolve.Problem] {
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
 pub fn generate(sources: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
-  let checked = check.check_package(sources)?
+  let checked = check.executable(sources)?
   let p = match async_sm.async_main(checked) {
     Some(main) => async_sm.specialize(checked, main)?,
     None => lower.reachable(portable(checked)?, "main")?,

@@ -1,0 +1,93 @@
+module upcast
+
+import ast
+import infer
+import lexer
+import resolve
+import types.{Ty}
+
+// Reify a checked projection using ordinary implementations. The source
+// object stays intact and each target slot calls the corresponding method
+// through the source table. This also works in the frozen interpreter.
+fn spelling(src: lexer.Source, span: ast.Span) -> String {
+  let mut result = ""
+  for i in 0..<src.chars.len() {
+    if src.offsets[i] >= span.end { break }
+    if src.offsets[i] >= span.start { result += src.chars[i].to_string() }
+  }
+  result
+}
+
+fn forward(src: lexer.Source, method: ast.Prototype) -> String {
+  let mut params: Array[String] = []
+  let mut args: Array[String] = []
+  for p in method.params {
+    let ty = if params.is_empty() { "Self" } else { spelling(src, p.annotation.unwrap().span) }
+    params = params.push((if p.borrowed { "local " } else { "" }) + p.name.text + ": " + ty)
+    if p.name.text != "self" { args = args.push(p.name.text) }
+  }
+  let mut signature = "fn " + method.name.text + "(" + params.join(", ") + ")"
+  if let Some(t) = method.result { signature += " -> " + spelling(src, t.span) }
+  if !method.effect_row.labels.is_empty() {
+    signature += " effects { " + method.effect_row.labels.iter().map(fn(n: ast.Name) { n.text }).collect().join(", ") + " }"
+  }
+  signature + " { self.inner." + method.name.text + "(" + args.join(", ") + ") }\n"
+}
+
+fn adapter(c: infer.Checked, files: Array[(String, String)], name: String, from: String, to: String) -> String {
+  let mut code = "\nstruct " + name + " { inner: dyn " + from + " }\n"
+  let mut family = [to.split(" + ")[0]]
+  let mut index = 0
+  while index < family.len() {
+    for home in 0..<c.g.modules.len() {
+      let md = c.g.modules[home]
+      for tr in md.program.traits {
+        if md.prefix + tr.name.text != family[index] { continue }
+        let src = lexer.source_of(files[md.file].1)
+        code += "impl " + family[index] + " for " + name + " {\n"
+        for method in tr.methods { code += forward(src, method) }
+        code += "}\n"
+        for parent in tr.supers {
+          let q = resolve.canonical(c.g, home, parent.text)
+          if !family.contains(q) { family = family.push(q) }
+        }
+      }
+    }
+    index += 1
+  }
+  code + "fn project" + name + "(x: dyn " + from + ") -> dyn " + to + " { " + name + " { inner: x } }\n"
+}
+
+pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> String {
+  let source = files[file].1
+  let mut prefix = "ShikiProjection"
+  while source.contains(prefix) { prefix += "X" }
+  let mut names: Map[String, String] = Map.new()
+  let mut edits: Map[Int, String] = Map.new()
+  let mut extra = ""
+  for (_, (site, a, b)) in c.coercions.entries().collect().sort_by_key(fn(e: (String, (resolve.Loc, Ty, Ty))) { e.0 }) {
+    if site.file != file { continue }
+    match (a, b) {
+      (Ty.TyDyn(from), Ty.TyDyn(to)) => {
+        let pair = from + ">" + to
+        if !names.contains_key(pair) {
+          let name = prefix + names.len().to_string()
+          names = names.insert(pair, name)
+          extra += adapter(c, files, name, from, to)
+        }
+        edits = edits.insert(site.start, "project" + names.get(pair).unwrap() + "(" + edits.get(site.start).unwrap_or(""))
+        edits = edits.insert(site.end, ")" + edits.get(site.end).unwrap_or(""))
+      },
+      _ => (),
+    }
+  }
+  if extra == "" {
+    return source
+  }
+  let mut out = ""
+  for (at, ch) in source.char_byte_indices() {
+    if let Some(edit) = edits.get(at) { out += edit }
+    out += ch.to_string()
+  }
+  out + edits.get(source.byte_len()).unwrap_or("") + extra
+}

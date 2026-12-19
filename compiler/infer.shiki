@@ -33,6 +33,7 @@ pub struct St {
   pub keys: Array[(Span, Ty, String)],
   pub conversions: Array[(Name, Ty, Bool)],
   pub codec_bounds: Array[(Name, Ty)],
+  pub coercions: Map[String, (Loc, Ty, Ty)],
   pub pending: Array[(Loc, Ty)],
   pub hint: Option[Ty],
   pub result: Ty,
@@ -72,6 +73,11 @@ fn fresh(st: St) -> (St, Ty) {
 
 fn res(st: St, t: Ty) -> Ty { types.resolve(st.inf, t) }
 
+fn coercion(st: St, s: Span, source: Ty, target: Ty) -> St {
+  let site = loc(st, s)
+  St { coercions: st.coercions.insert(resolve.key(site), (site, source, target)), ..st }
+}
+
 fn unify_at(st: St, expected: Ty, actual: Ty, s: Span) -> Result[St, Problem] {
   match (res(st, expected), res(st, actual)) {
     (Ty.TyMap(k, a), Ty.TyMap(l, b)) if mentions_dyn(st, a) => return unify_at(unify_at(st, k, l, s)?, a, b, s),
@@ -83,8 +89,13 @@ fn unify_at(st: St, expected: Ty, actual: Ty, s: Span) -> Result[St, Problem] {
     (Ty.TyDyn(name), Ty.TyDyn(other)) => {
       let need = name.split(" + ")
       let have = other.split(" + ")
-      if need[0] == have[0] && need.iter().all(fn(b: String) { have.contains(b) }) {
-        return Ok(st)
+      if need[1..<need.len()].iter().all(fn(b: String) { have.contains(b) }) {
+        if need[0] == have[0] {
+          return Ok(st)
+        }
+        if candidates(st, Ty.TyDyn(have[0])).contains(need[0]) {
+          return Ok(coercion(st, s, Ty.TyDyn(other), Ty.TyDyn(name)))
+        }
       }
     },
     (Ty.TyDyn(name), t) if t != Ty.TyNever && !types.has_var(t) => {
@@ -95,7 +106,7 @@ fn unify_at(st: St, expected: Ty, actual: Ty, s: Span) -> Result[St, Problem] {
           return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement " + bounds[i]))
         }
       }
-      return Ok(st)
+      return Ok(coercion(st, s, t, Ty.TyDyn(name)))
     },
     _ => (),
   }
@@ -4566,7 +4577,7 @@ fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
       // Concrete values enter the object at the tail expression. A
       // mismatch between two object types belongs to the whole block.
       let site = match (res(st, result), tail) {
-        (Ty.TyDyn(_), _) => s,
+        (Ty.TyDyn(other), _) if other.split(" + ")[0] == name.split(" + ")[0] || !candidates(st, Ty.TyDyn(other)).contains(name.split(" + ")[0]) => s,
         (_, Some(id)) => st.arena[id].span,
         _ => s,
       }
@@ -4695,7 +4706,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   finish(st)
 }
 
-pub struct Checked { pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+pub struct Checked { pub coercions: Map[String, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -4707,7 +4718,7 @@ pub fn check(g: Globals) -> Result[Checked, Problem] {
 // first problem collected (a debugging aid for the differential test).
 pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  let mut st = St { g, coercions: Map.new(), chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -4809,5 +4820,5 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
   for (_, d) in st.defs.iter() { defs = defs.push(d) }
   let mut out: Array[(Loc, Ty)] = []
   for (_, t) in st.types.iter() { out = out.push(t) }
-  Ok((Checked { g, defs, types: out }, problems))
+  Ok((Checked { g, coercions: st.coercions, defs, types: out }, problems))
 }

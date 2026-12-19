@@ -5044,3 +5044,113 @@ fn pattern_sugar() {
   let inner = program.arena[rest.children[0]]
   assert match inner.kind { Syntax.Expr(ExprKind.Match(items)) => items[1].implicit, _ => false }
 }
+
+// Instantiate closed trait-object heads before parsing the Stage 0 subset.
+// The key is a token sequence, so trivia cannot change type identity.
+struct Instance { head: String, args: Array[String], symbol: String }
+
+fn instance_args(p: Input, open: Int, bindings: Map[String, String]) -> Array[String] {
+  let mut args: Array[String] = []
+  let mut start = open + 1
+  while start < p.close[open] {
+    let end = until(p, start, p.close[open], [","])
+    let mut words: Array[String] = []
+    for j in start..<end { words = words.push(bindings.get(p.w[j]).unwrap_or(p.w[j])) }
+    args = args.push(words.join(" "))
+    start = end + 1
+  }
+  args
+}
+
+fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String) -> (String, Array[Instance]) {
+  let mut instances = known
+  let mut out = ""
+  let mut pos = p.ts[a].first
+  let mut i = a
+  while i < b {
+    let word = p.w[i]
+    if names.contains(word) && p.w[i + 1] == "[" && p.close[i + 1] < b {
+      let args = instance_args(p, i + 1, bindings)
+      let mut symbol = ""
+      for inst in instances {
+        if inst.head == word && inst.args == args { symbol = inst.symbol }
+      }
+      if symbol == "" {
+        symbol = prefix + instances.len().to_string()
+        instances = instances.push(Instance { head: word, args, symbol })
+      }
+      out += lexer.slice(p.source.chars, pos, p.ts[i].first) + symbol
+      i = p.close[i + 1]
+      pos = p.ts[i].last
+    } else if bindings.contains_key(word) {
+      out += lexer.slice(p.source.chars, pos, p.ts[i].first) + bindings.get(word).unwrap()
+      pos = p.ts[i].last
+    }
+    i += 1
+  }
+  (out + lexer.slice(p.source.chars, pos, p.ts[b].first), instances)
+}
+
+pub fn specialize_objects(source: String) -> String {
+  if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
+    return source
+  }
+  let p = prepare(lexer.lex(source))
+  if !p.errors.is_empty() {
+    return source
+  }
+  let mut names: Set[String] = Set.new()
+  let mut templates: Array[(Int, Int)] = []
+  let mut needed = false
+  let end = p.w.len() - 1
+  for i in 0..<end - 2 {
+    if p.w[i] == "trait" && p.w[i + 2] == "[" {
+      let open = until(p, p.close[i + 2] + 1, end, ["{"])
+      if open >= end {
+        return source
+      }
+      names = names.insert(p.w[i + 1])
+      templates = templates.push((i, p.close[open] + 1))
+    }
+    if p.w[i] == "dyn" && p.w[i + 2] == "[" { needed = true }
+  }
+  if !needed || templates.is_empty() {
+    return source
+  }
+  let mut prefix = "ShikiObjectInstance"
+  while source.contains(prefix) { prefix += "X" }
+  let mut instances: Array[Instance] = []
+  let mut pos = 0
+  let mut out = lexer.slice(p.source.chars, 0, p.ts[0].first)
+  for (i, after) in templates {
+    let start = if i > 0 && p.w[i - 1] == "pub" { i - 1 } else { i }
+    let (part, next) = specialize_range(p, pos, start, names, Map.new(), instances, prefix)
+    instances = next
+    out += part + "\n"
+    pos = after
+  }
+  let (part, initial) = specialize_range(p, pos, end, names, Map.new(), instances, prefix)
+  out += part
+  instances = initial
+  let mut index = 0
+  while index < instances.len() {
+    if index >= 1024 {
+      return source
+    }
+    let inst = instances[index]
+    for (i, after) in templates {
+      if inst.head != p.w[i + 1] { continue }
+      let params = instance_args(p, i + 2, Map.new())
+      if params.len() != inst.args.len() {
+        return source
+      }
+      let mut bindings: Map[String, String] = Map.new()
+      for j in 0..<params.len() { bindings = bindings.insert(params[j], inst.args[j]) }
+      let (body, next) = specialize_range(p, p.close[i + 2] + 1, after, names, bindings, instances, prefix)
+      instances = next
+      out += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
+    }
+    index += 1
+  }
+  out
+}

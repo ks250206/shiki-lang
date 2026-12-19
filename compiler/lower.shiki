@@ -492,7 +492,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       if s.current < 0 {
         return Ok(s)
       }
-      let ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
+      let ty = mono.close(cx.p, match cx.p.coercions.get(hir.key(site(cx, rhs))) { Some((_, _, target)) => target, None => inferred(cx, rhs)? }, at)?
       let span = hir.span(cx.file, n.span)
       let key = hir.key(span)
       let (s, value) = if cx.arena[rhs].kind == Syntax.Expr(ExprKind.Try) || s.locals.iter().any(fn(l: Binding) { l.value == value }) {
@@ -1012,13 +1012,14 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
     if mono.close(cx.p, receiver, at)? == ty {
       return Ok((s, v))
     }
-    for (name, index) in cx.p.table.traits.entries() {
+    for (_, index) in cx.p.table.traits.entries() {
       if index != tr { continue }
       let (start, _) = declarations(cx, s, tr, at)?
       let mut next = start
       let mut methods: Array[Int] = []
       for slot in cx.p.slots[tr] {
-        let (state, i) = method(cx, next, receiver, slot.name.text, name, at)?
+        let (owner, _) = cx.p.owners[tr][methods.len()]
+        let (state, i) = method(cx, next, receiver, slot.name.text, owner, at)?
         next = state
         methods = methods.push(i)
       }
@@ -1031,7 +1032,8 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
 
 fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
   let proto = p.slots[tr][slot]
-  let file = p.traits[tr].span.file
+  let (_, home) = p.owners[tr][slot]
+  let file = p.g.modules[home].file
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
   if !proto.effect_row.labels.is_empty() {
@@ -1040,10 +1042,10 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let mut params: Array[ir.Param] = []
   for a in proto.params {
     let param = ir.Named { name: a.name.text, span: hir.span(file, a.name.span) }
-    let ty = if params.is_empty() { Ty.Dyn(tr, []) } else { mono.close(p, resolve.lower(p.g, file, [], a.annotation.unwrap())?, at)? }
+    let ty = if params.is_empty() { Ty.Dyn(tr, []) } else { mono.close(p, resolve.lower(p.g, home, [], a.annotation.unwrap())?, at)? }
     params = params.push(ir.Param { item: param, ty, is_local: a.borrowed })
   }
-  let result = match proto.result { Some(r) => mono.close(p, resolve.lower(p.g, file, [], r)?, at)?, None => Ty.Unit }
+  let result = match proto.result { Some(r) => mono.close(p, resolve.lower(p.g, home, [], r)?, at)?, None => Ty.Unit }
   let signature = ir.Signature { module_id: p.method_module, item, params, result, row: ir.pure() }
   Ok(ir.Function { kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
 }
@@ -1780,6 +1782,17 @@ fn slice_value(cx: Context, s: State, at: ir.Span, t: Ty, vs: Array[Int]) -> Out
 }
 
 fn expr(cx: Context, initial: State, id: Int) -> Out {
+  let (s, v) = raw_expr(cx, initial, id)?
+  if s.current >= 0 && !cx.p.coercions.is_empty() {
+    let at = site(cx, id)
+    if let Some((_, _, target)) = cx.p.coercions.get(hir.key(at)) {
+      return coerce(cx, s, id, v, mono.close(cx.p, target, at)?)
+    }
+  }
+  Ok((s, v))
+}
+
+fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let e = cx.arena[id]
   let c = e.children
   let at = site(cx, id)
@@ -1880,7 +1893,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     } else if vs.len() < fields.len() { fields[vs.len()] } else {
       match (k, t) { (ExprKind.Array, Ty.Array(item)) => item, _ => Ty.Unit }
     }
-    let (state, value) = coerce(cx, next, child, v, target)?
+    let (state, value) = if cx.p.coercions.contains_key(hir.key(site(cx, child))) { (next, v) } else { coerce(cx, next, child, v, target)? }
     s = state
     vs = vs.push(value)
   }
@@ -2238,7 +2251,7 @@ pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] 
 }
 
 pub fn package_with(sources: Array[(String, String)], bootstrap: Bool) -> Result[ir.Program, Problem] {
-  let c = match check.check_package(sources) {
+  let c = match check.executable(sources) {
     Ok(c) => c,
     Err(d) if bootstrap && d.code == "SHK-E002" => return Err(Problem { code: "SHK-B001", ..d }),
     Err(d) => return Err(d),

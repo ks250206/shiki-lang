@@ -9,6 +9,8 @@ module check
 // diagnostic. A span is `file:start:end` (UTF-8 byte offsets).
 
 import lexer
+import parser
+import upcast
 import types
 import resolve
 import resolve.{Loc, Problem}
@@ -16,9 +18,21 @@ import infer
 import solver
 
 pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
-  let modules = resolve.load(sources)?
+  let modules = resolve.load(sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_objects(pair.1)) }).collect())?
   let g = resolve.globals(modules)?
   infer.check(g)
+}
+
+// The stdin emitters also accept unelaborated source, outside cli.gather.
+pub fn executable(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
+  let c = check_package(sources)?
+  if !c.coercions.entries().any(fn(e: (String, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
+    return Ok(c)
+  }
+  let files = sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_objects(pair.1)) }).collect()
+  let mut result: Array[(String, String)] = []
+  for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
+  check_package(result)
 }
 
 // `check_package` that skips the functions that fail and lists their

@@ -63,7 +63,7 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
 
 pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   match t {
-    Ty.TyDyn(n) if table.traits.contains_key(n) => return Ok(ir.Ty.Dyn(table.traits.get(n).unwrap(), [])),
+    Ty.TyDyn(n) if table.traits.contains_key(n.split(" + ")[0]) => return Ok(ir.Ty.Dyn(table.traits.get(n.split(" + ")[0]).unwrap(), [])),
     Ty.TyInt => return Ok(ir.Ty.Int),
     Ty.TyUnit => return Ok(ir.Ty.Unit),
     Ty.TyBool => return Ok(ir.Ty.Bool),

@@ -52,11 +52,35 @@ pub const PRELUDE: &str = include_str!("../../shiki-interpreter/src/ir/prelude.s
 // The embedded compiler runs once, on the CLI's large-stack worker.
 thread_local! {
     static STAGE2_ARGS: std::cell::OnceCell<Vec<String>> = const { std::cell::OnceCell::new() };
+    static OBJECT_SOURCES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn set_stage2_args(args: Vec<String>) {
     STAGE2_ARGS.with(|slot| slot.set(args).unwrap());
+}
+
+// Only apply an elaboration to the exact source checked by Stage 2.
+pub fn read_object_sources(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        for pair in serde_json::Deserializer::from_reader(fs::File::open(path)?)
+            .into_iter::<(String, String)>()
+        {
+            let pair = pair?;
+            OBJECT_SOURCES.with_borrow_mut(|files| files.push(pair));
+        }
+    }
+    Ok(())
+}
+
+pub fn object_source(original: String) -> String {
+    OBJECT_SOURCES.with_borrow(|files| {
+        files
+            .iter()
+            .find(|(text, _)| *text == original)
+            .map(|(_, lowered)| lowered.clone())
+            .unwrap_or(original)
+    })
 }
 
 pub fn host_required() -> bool {
@@ -180,6 +204,23 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0prelude" => vec![PRELUDE.into()],
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
+        "Fs.write_text" if arg(0)?.starts_with("\0object-source:") => {
+            let pair = (
+                arg(0)?["\0object-source:".len()..].to_owned(),
+                arg(1)?.to_owned(),
+            );
+            if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF") {
+                let path = std::path::PathBuf::from(marker).with_extension("objects");
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(path)?;
+                serde_json::to_writer(&mut file, &pair)?;
+            } else {
+                OBJECT_SOURCES.with_borrow_mut(|files| files.push(pair));
+            }
+            vec![]
+        }
         "Fs.write_text" => {
             fs::write(arg(0)?, arg(1)?)?;
             vec![]

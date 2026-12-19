@@ -10,6 +10,7 @@ import testing
 import bench
 import ast
 import check
+import upcast
 import core_json
 import dump
 import format as fmt
@@ -39,6 +40,8 @@ pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package
 
 async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console } {
   let mut sources: Array[(String, String)] = []
+  let mut inheritance = false
+  let mut originals: Array[String] = []
   let mut files: Array[(String, String)] = []
   let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
   let mut seen: Map[String, String] = Map.new()
@@ -62,6 +65,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       let source = if bundled { await Fs.read_text("\0std:" + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
+      originals = originals.push(source)
+      let source = parser.specialize_objects(source)
       let qualified = if !bundled && dir != owner && key.contains(".") { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
       files = files.push((if docs.is_empty() && roots.is_empty() { logical } else { path }, source))
@@ -71,9 +76,29 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
           break
         } else { continue },
       }
+      if tree.traits.iter().any(fn(t: ast.Trait) { !t.supers.is_empty() }) { inheritance = true }
       if entry != "-" {
         for imp in tree.imports.iter().rev() { pending = pending.push((imp.path, dir)) }
       }
+    }
+  }
+  // Project only checked object-to-object coercions. Rechecking the
+  // elaborated source keeps both compiler pipelines on the same ABI.
+  if inheritance && sources.iter().any(fn(pair: (String, String)) { pair.1.contains("dyn") }) {
+    if let Ok((c, _)) = check.check_lenient(sources) {
+      if !c.coercions.is_empty() {
+        let original = files
+        for i in 0..<files.len() {
+          let text = upcast.elaborate(c, original, i)
+          sources[i] = (sources[i].0, text)
+          files[i] = (files[i].0, text)
+        }
+      }
+    }
+  }
+  for i in 0..<files.len() {
+    if originals[i] != files[i].1 {
+      await Fs.write_text("\0object-source:" + originals[i], files[i].1)?
     }
   }
   Ok(Package { sources, files })
