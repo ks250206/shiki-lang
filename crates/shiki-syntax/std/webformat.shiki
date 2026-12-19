@@ -3,19 +3,33 @@ module std.webformat
 // The WebFormat built-in namespace (ADR 0291): percent-encoding, query and
 // form decoding, multipart/form-data and cookie values. Every target runs
 // this one implementation; `WebFormat.encode(...)` in any file imports it
-// implicitly. Byte strings are Array[Int] in 0..=255. Only the UTF-8
-// primitives Bytes.utf8 and Bytes.from_utf8 are intrinsics, and they carry
-// the target's byte limit (16 MiB, 1 MiB on wasm).
+// implicitly. Byte strings are Array[Int] in 0..=255. Only the UTF-8 and
+// Latin-1 primitives Bytes.utf8, Bytes.from_utf8 and Bytes.from_latin1 are
+// intrinsics; they need no Cargo dependency and carry the target's byte
+// limit (16 MiB, 1 MiB on wasm).
 
-// The largest byte limit of any target. Below 1 MiB every target accepts.
-fn over_byte_limit(n: Int) -> Bool {
+// Whether `text` is over the target's byte limit. Every target accepts
+// 1 MiB. Above that the input itself probes the limit: Bytes.utf8 checks
+// the length before it copies anything.
+fn text_over_limit(text: String) -> Bool {
+  let n = text.byte_len()
+  n > 1048576 && (n > 16777216 || Bytes.utf8(text).is_err())
+}
+
+// The same for a byte array, which Bytes.from_latin1 checks for its length
+// before its values.
+fn bytes_over_limit(data: Array[Int]) -> Bool {
+  let n = data.len()
   if n <= 1048576 {
     return false
   }
   if n > 16777216 {
     return true
   }
-  Bytes.from_utf8(Array.filled(1048577, 0)).is_err()
+  match Bytes.from_latin1(data) {
+    Ok(_) => false,
+    Err(e) => e == "byte limit exceeded",
+  }
 }
 
 fn alphanumeric(c: Int) -> Bool {
@@ -24,23 +38,6 @@ fn alphanumeric(c: Int) -> Bool {
 
 fn unreserved(c: Int) -> Bool {
   alphanumeric(c) || c == 45 || c == 46 || c == 95 || c == 126
-}
-
-fn hex_digit(n: Int) -> Int {
-  if n < 10 { 48 + n } else { 55 + n }
-}
-
-fn hex_value(c: Int) -> Int {
-  if c >= 48 && c <= 57 {
-    return c - 48
-  }
-  if c >= 65 && c <= 70 {
-    return c - 55
-  }
-  if c >= 97 && c <= 102 {
-    return c - 87
-  }
-  -1
 }
 
 fn token_byte(c: Int) -> Bool {
@@ -77,36 +74,46 @@ fn eq_ascii_ignore_case(a: String, b: String) -> Bool {
 }
 
 pub fn encode(text: String) -> Result[String, String] {
+  // Bytes.utf8 checks the text against the target's byte limit.
   let data = match Bytes.utf8(text) {
     Ok(d) => d,
     Err(_) => return Err("encoded text too large"),
   }
+  // Unreserved ASCII encodes to itself.
+  let mut plain = true
+  for c in data {
+    if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 || c == 126) {
+      plain = false
+      break
+    }
+  }
+  if plain {
+    return Ok(text)
+  }
   let mut out: Array[Int] = []
   for c in data {
-    if unreserved(c) {
+    if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 || c == 126 {
       out = out.push(c)
     } else {
+      let hi = c / 16
+      let lo = c % 16
       out = out.push(37)
-      out = out.push(hex_digit(c / 16))
-      out = out.push(hex_digit(c % 16))
-    }
-    if out.len() > 16777216 {
-      return Err("encoded text too large")
+      out = out.push(if hi < 10 { 48 + hi } else { 55 + hi })
+      out = out.push(if lo < 10 { 48 + lo } else { 55 + lo })
+      if out.len() > 16777216 {
+        return Err("encoded text too large")
+      }
     }
   }
-  if over_byte_limit(out.len()) {
-    return Err("encoded text too large")
-  }
+  // Bytes.from_utf8 checks the result against the target's byte limit.
   match Bytes.from_utf8(out) {
     Ok(s) => Ok(s),
     Err(_) => Err("encoded text too large"),
   }
 }
 
-fn decode_text(text: String, form: Bool) -> Result[String, String] {
-  if over_byte_limit(text.byte_len()) {
-    return Err("encoded text too large")
-  }
+// Percent-decode text that is within the byte limit.
+fn decode_part(text: String, form: Bool) -> Result[String, String] {
   if !text.contains("%") && !(form && text.contains("+")) {
     return Ok(text)
   }
@@ -117,12 +124,14 @@ fn decode_text(text: String, form: Bool) -> Result[String, String] {
   while i < n {
     let c = data[i]
     if c == 37 {
-      let hi = if i + 1 < n { hex_value(data[i + 1]) } else { -1 }
-      if hi < 0 {
+      if i + 2 >= n {
         return Err("invalid percent encoding")
       }
-      let lo = if i + 2 < n { hex_value(data[i + 2]) } else { -1 }
-      if lo < 0 {
+      let h = data[i + 1]
+      let hi = if h >= 48 && h <= 57 { h - 48 } else if h >= 65 && h <= 70 { h - 55 } else if h >= 97 && h <= 102 { h - 87 } else { -1 }
+      let l = data[i + 2]
+      let lo = if l >= 48 && l <= 57 { l - 48 } else if l >= 65 && l <= 70 { l - 55 } else if l >= 97 && l <= 102 { l - 87 } else { -1 }
+      if hi < 0 || lo < 0 {
         return Err("invalid percent encoding")
       }
       out = out.push(hi * 16 + lo)
@@ -139,7 +148,10 @@ fn decode_text(text: String, form: Bool) -> Result[String, String] {
 }
 
 pub fn decode(text: String) -> Result[String, String] {
-  decode_text(text, false)
+  if text_over_limit(text) {
+    return Err("encoded text too large")
+  }
+  decode_part(text, false)
 }
 
 fn split_pair(item: String, sep: String) -> (String, String) {
@@ -150,7 +162,8 @@ fn split_pair(item: String, sep: String) -> (String, String) {
 }
 
 pub fn query(text: String) -> Result[Array[(String, String)], String] {
-  if over_byte_limit(text.byte_len()) {
+  // One check covers every pair, each a part of the text.
+  if text_over_limit(text) {
     return Err("form too large")
   }
   let mut out: Array[(String, String)] = []
@@ -159,9 +172,12 @@ pub fn query(text: String) -> Result[Array[(String, String)], String] {
     if out.len() >= 256 {
       return Err("too many query parameters")
     }
-    let kv = split_pair(item, "=")
-    let name = decode_text(kv.0, true)?
-    let value = decode_text(kv.1, true)?
+    let kv = match item.split_once("=") {
+      Some(p) => p,
+      None => (item, ""),
+    }
+    let name = decode_part(kv.0, true)?
+    let value = decode_part(kv.1, true)?
     out = out.push((name, value))
   }
   Ok(out)
@@ -411,7 +427,7 @@ pub fn form(content_type: String, body: Array[Int], limit: Int) -> Result[Array[
   if limit < 0 {
     return Err("invalid form limit")
   }
-  if body.len() > limit || over_byte_limit(body.len()) {
+  if body.len() > limit || bytes_over_limit(body) {
     return Err("form too large")
   }
   for x in body {

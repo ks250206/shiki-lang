@@ -3737,7 +3737,6 @@ impl Lower<'_> {
                         }
                         _ if name.starts_with("Hash.")
                             || name.starts_with("Digest.")
-                            || name.starts_with("Ident.")
                             || matches!(
                                 name,
                                 "Uuid.parse" | "Uuid.bytes" | "Uuid.from_bytes" | "Uuid.v7"

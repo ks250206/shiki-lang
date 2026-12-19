@@ -97,7 +97,7 @@ A program on the full runtime path links a runtime library that is compiled once
 - `runtime-v1`, `cargo-v1`, and `dev-rt-v1` (which stores the C99 development runtime object for Cranelift builds) are the only compiled artifacts read from the cache. On Unix they are used only when their directory chain is owned by the current user and not writable by others (created `0700`); on Windows the per-user permissions of `%LOCALAPPDATA%` apply. `runtime-v1` also verifies the SHA-256 of the library, and that of each Cargo dependency's library, saved when it was built, and links verified copies; `dev-rt-v1` likewise verifies the saved SHA-256 of `runtime.o` and links a verified copy; `cargo-v1` builds under an exclusive lock and copies the finished binary out before releasing the lock (without per-rlib hashing).
 - When a check fails, the build still succeeds in an isolated temporary directory, and damaged `runtime-v1` or `dev-rt-v1` entries are rebuilt. The hash detects damaged files; none of these caches protects against another process running as the same user. Do not point `SHIKI_BUILD_CACHE` or `SHIKI_CACHE_DIR` at a shared directory, and set `SHIKI_BUILD_CACHE=off` to disable `runtime-v1` and `cargo-v1`.
 
-See the full [Target & Environment Support Matrix](../../reference/targets/) for all 108 standard modules.
+See the full [Target & Environment Support Matrix](../../reference/targets/) for all 109 standard modules.
 
 ## Native ABI under development
 

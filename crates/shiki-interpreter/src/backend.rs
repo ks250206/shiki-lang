@@ -816,6 +816,7 @@ fn runtime_source(modules: &Modules) -> String {
                 "calendar" => include_str!("standard/calendar.rs"),
                 "plot" => include_str!("standard/plot.rs"),
                 "binary" => include_str!("standard/binary.rs"),
+                "bytetext" => include_str!("standard/bytetext.rs"),
                 "compress" => include_str!("standard/compress.rs"),
                 "pattern" => include_str!("standard/pattern.rs"),
                 "exact" => include_str!("standard/exact.rs"),
@@ -849,7 +850,8 @@ fn runtime_source(modules: &Modules) -> String {
 
 /// The standard modules of the runtime library: those that need no Cargo
 /// dependency (ADR 0220).
-const LIBRARY: [&str; 7] = [
+const LIBRARY: [&str; 8] = [
+    "bytetext",
     "cnn",
     "digest",
     "discrete",
@@ -948,7 +950,14 @@ impl Checked<'_> {
             .filter(|&name| {
                 !matches!(
                     name,
-                    "discrete" | "cnn" | "eis" | "inference" | "random" | "digest" | "serde"
+                    "bytetext"
+                        | "discrete"
+                        | "cnn"
+                        | "eis"
+                        | "inference"
+                        | "random"
+                        | "digest"
+                        | "serde"
                 )
             })
             .collect();

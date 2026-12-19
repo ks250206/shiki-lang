@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 /// The bundled standard modules, by dotted import path.
 pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.webformat", include_str!("../std/webformat.shiki")),
+    ("std.ident", include_str!("../std/ident.shiki")),
     ("std.url", include_str!("../std/url.shiki")),
     ("std.html", include_str!("../std/html.shiki")),
     ("std.session", include_str!("../std/session.shiki")),
@@ -215,16 +216,15 @@ fn load_package_in_scope(
 }
 
 /// Link a program that was assembled without a loader, such as a REPL
-/// session, against the implicit modules of ADR 0291 that its `sources`
-/// name (`WebFormat.encode`). Its own names keep their spelling. The
-/// modules get file IDs from `first_file` on, after the program's own.
-pub fn link_implicit(mut entry: Program, sources: &[&str], first_file: usize) -> Fallible<Program> {
+/// session, against the implicit modules of ADR 0291 that its submissions
+/// spelled as paths (`used`, from [`Program::implicit`]). Its own names
+/// keep their spelling. The modules get file IDs from `first_file` on,
+/// after the program's own.
+pub fn link_implicit(mut entry: Program, used: &[String], first_file: usize) -> Fallible<Program> {
     let used: Vec<_> = crate::IMPLICIT_MODULES
         .iter()
         .filter(|(alias, _, _)| {
-            sources
-                .iter()
-                .any(|s| crate::parser::names_namespace(s, alias))
+            used.iter().any(|u| u == alias)
                 && !entry
                     .type_names()
                     .chain(entry.value_names())

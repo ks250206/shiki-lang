@@ -453,6 +453,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         source,
         tokens,
         aliases: Default::default(),
+        alias_uses: Default::default(),
         contextual_records,
         meta: Default::default(),
         package_visible: Default::default(),
@@ -509,17 +510,43 @@ pub fn parse_file(source: &str, file: usize) -> Fallible<Program> {
 
 /// A REPL submission may refer to operations from earlier submissions.
 pub fn parse_submission(source: &str, file: usize, operations: &[Prototype]) -> Fallible<Program> {
+    parse_submission_in(source, file, operations, &[])
+}
+
+/// [`parse_submission`] after earlier submissions that `defined` the given
+/// types, functions, constants and bindings: such a name shadows the
+/// implicit module of the same alias (ADR 0291). The program's `implicit`
+/// lists the implicit modules that the submission spells as paths, which
+/// the session links with [`crate::link_implicit`].
+pub fn parse_submission_in(
+    source: &str,
+    file: usize,
+    operations: &[Prototype],
+    defined: &[&str],
+) -> Fallible<Program> {
     let mut p = parser(source, file, false)?;
     p.operation_names
         .extend(operations.iter().map(|op| op.name.text.clone()));
-    // The session links the implicit modules it names (ADR 0291,
-    // `link_implicit`); the submission spells their members as paths.
-    for &(alias, _, _) in IMPLICIT_MODULES {
-        if namespace_site(&p.tokens, p.source, alias).is_some() {
-            p.aliases.insert(alias.to_owned());
+    // `P.new(1)` calls an associated function that an earlier submission
+    // declared (ADR 0119), even when `P` is also an implicit module alias.
+    for name in defined {
+        if let Some((owner, function)) = name.split_once('@')
+            && function.starts_with(|c: char| c.is_lowercase() || c == '_')
+            && function.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            p.associated_functions
+                .insert((owner.to_owned(), function.to_owned()));
         }
     }
-    file_body(&mut p)
+    let pos = p.pos;
+    let candidates = implicit_candidates(&mut p, pos, None, &[], defined);
+    let mut program = file_body(&mut p)?;
+    program.implicit = candidates
+        .into_iter()
+        .filter(|i| p.alias_uses.contains(&i.alias.text))
+        .map(|i| i.alias.text)
+        .collect();
+    Ok(program)
 }
 
 /// Diagnostic-only parse. A recovered tree preserves all original bytes, but
@@ -580,17 +607,31 @@ pub fn module_info(source: &str) -> Fallible<ModuleInfo> {
 pub(super) fn linked_file(
     source: &str,
     file: usize,
-    resolve: impl FnOnce(Option<&str>, &[Import], &mut comptime::Context) -> Fallible<()>,
+    mut resolve: impl FnMut(Option<&str>, &[Import], &mut comptime::Context) -> Fallible<()>,
 ) -> Fallible<(Program, comptime::Library)> {
     let mut p = parser(source, file, false)?;
     if file != 0 {
         p.build_cst = false;
         p.elements.clear();
     }
-    let (module, mut imports) = header(&mut p)?;
-    implicit_imports(&mut p, module.as_deref(), &mut imports);
+    let (module, imports) = header(&mut p)?;
+    let pos = p.pos;
+    let implicit = implicit_candidates(&mut p, pos, module.as_deref(), &imports, &[]);
     resolve(module.as_deref(), &imports, &mut p.meta)?;
-    let program = declarations(&mut p, module, imports)?;
+    let mut program = declarations(&mut p, module, imports)?;
+    // An implicit module is linked only where the file spelled one of its
+    // members as a path, not where a local variable shadowed the alias at
+    // every use (ADR 0291). It exports functions alone, so the file's
+    // declarations never needed it while parsing.
+    let used: Vec<Import> = implicit
+        .into_iter()
+        .filter(|i| p.alias_uses.contains(&i.alias.text))
+        .collect();
+    if !used.is_empty() {
+        resolve(None, &used, &mut p.meta)?;
+        program.implicit = used.iter().map(|i| i.alias.text.clone()).collect();
+        program.imports.extend(used);
+    }
     Ok((program, p.meta.library()))
 }
 
@@ -598,11 +639,27 @@ pub(super) fn linked_file(
 /// module that implements each. A linked file that writes `WebFormat.f`
 /// imports the module under that alias, unless it declares the alias itself.
 /// The members are the public functions, in the order diagnostics list them.
-pub const IMPLICIT_MODULES: &[(&str, &str, &[&str])] = &[(
-    "WebFormat",
-    "std.webformat",
-    &["encode", "decode", "query", "form", "cookie"],
-)];
+pub const IMPLICIT_MODULES: &[(&str, &str, &[&str])] = &[
+    (
+        "WebFormat",
+        "std.webformat",
+        &["encode", "decode", "query", "form", "cookie"],
+    ),
+    (
+        "Ident",
+        "std.ident",
+        &[
+            "ulid_encode",
+            "ulid_decode",
+            "ulid_new",
+            "ulid_next",
+            "uuid_stamp",
+            "uuid_name",
+            "nanoid_step",
+            "nanoid",
+        ],
+    ),
+];
 
 /// The namespace of the implicit module that declares the linked name
 /// `std::webformat::encode`, with the rest of the name (`encode`).
@@ -665,21 +722,33 @@ fn namespace_site(tokens: &[Token], source: &str, alias: &str) -> Option<Span> {
     site
 }
 
-/// Whether `source` writes `alias.member` for an implicit module (ADR 0291).
-pub(crate) fn names_namespace(source: &str, alias: &str) -> bool {
-    source.contains(alias)
-        && lexer::lex_with_file(source, 0, None)
-            .is_ok_and(|tokens| namespace_site(&tokens, source, alias).is_some())
-}
-
-fn implicit_imports(p: &mut Parser<'_>, module: Option<&str>, imports: &mut Vec<Import>) {
+/// The implicit modules that the code after the header may name (ADR
+/// 0291), each as the import it would add: not the module itself, not an
+/// alias that an `import` already binds or selects (`import a.{WebFormat}`),
+/// and not a name that the file declares or that earlier REPL submissions
+/// `defined`. Their aliases are bound, so `WebFormat.encode` parses as a
+/// path; a local variable still shadows the alias in its scope.
+fn implicit_candidates(
+    p: &mut Parser<'_>,
+    from: usize,
+    module: Option<&str>,
+    imports: &[Import],
+    defined: &[&str],
+) -> Vec<Import> {
+    let mut out = vec![];
     for &(alias, path, _) in IMPLICIT_MODULES {
-        if module == Some(path) || p.aliases.contains(alias) {
+        if module == Some(path)
+            || p.aliases.contains(alias)
+            || defined.contains(&alias)
+            || imports
+                .iter()
+                .any(|i| i.names.iter().any(|n| n.text == alias))
+        {
             continue;
         }
-        if let Some(span) = namespace_site(&p.tokens[p.pos..], p.source, alias) {
+        if let Some(span) = namespace_site(&p.tokens[from..], p.source, alias) {
             p.aliases.insert(alias.to_owned());
-            imports.push(Import {
+            out.push(Import {
                 path: path.to_owned(),
                 alias: Name {
                     public: false,
@@ -690,6 +759,7 @@ fn implicit_imports(p: &mut Parser<'_>, module: Option<&str>, imports: &mut Vec<
             });
         }
     }
+    out
 }
 
 fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
@@ -2140,6 +2210,7 @@ fn declarations(
         shadowed: vec![],
         package_visible: std::mem::take(&mut p.package_visible),
         file_packages: Default::default(),
+        implicit: vec![],
     })
 }
 
@@ -2509,6 +2580,10 @@ struct Parser<'a> {
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
     aliases: std::collections::HashSet<String>,
+    /// The aliases that some `alias.member` spelled as a module path, so an
+    /// implicit module that a local variable shadows everywhere is never
+    /// linked (ADR 0291).
+    alias_uses: std::collections::HashSet<String>,
     contextual_records: std::collections::HashSet<&'a str>,
     meta: comptime::Context,
     package_visible: std::collections::HashSet<Span>,
@@ -4087,6 +4162,7 @@ impl<'a> Parser<'a> {
             let mut effect = self.name()?;
             let imported = self.aliases.contains(&effect.text) && self.eat(".");
             if imported {
+                self.alias_uses.insert(effect.text.clone());
                 effect.text.push_str("::");
                 effect.text.push_str(&self.name()?.text);
             }
@@ -6856,6 +6932,7 @@ impl<'a> Parser<'a> {
             && !(in_expression && self.locals.contains(&name.text))
             && self.eat(".")
         {
+            self.alias_uses.insert(name.text.clone());
             let member = self.name()?;
             name.text.push_str("::");
             name.text.push_str(&member.text);
@@ -6959,7 +7036,6 @@ impl<'a> Parser<'a> {
                         | "Compress"
                         | "Hash"
                         | "Digest"
-                        | "Ident"
                         | "Regex"
                         | "Safetensors"
                         | "SciFormat"
@@ -7960,7 +8036,13 @@ fn integer_limit(name: &str) -> Option<Literal> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMPLICIT_MODULES, RESERVED, frameless, implicit_member, names_namespace};
+    use super::{IMPLICIT_MODULES, RESERVED, frameless, implicit_member};
+
+    /// Whether `source` writes `alias.member` for an implicit module.
+    fn names_namespace(source: &str, alias: &str) -> bool {
+        crate::lexer::lex_with_file(source, 0, None)
+            .is_ok_and(|tokens| super::namespace_site(&tokens, source, alias).is_some())
+    }
 
     #[test]
     fn implicit_modules_name_their_members_and_frames() {

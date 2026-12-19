@@ -1,6 +1,7 @@
 //! Signatures stay in the checker. The evaluator and AOT targets share
 //! the same pure implementations and value/error conversions.
 mod binary;
+mod bytetext;
 mod calendar;
 mod cnn;
 mod common;
@@ -99,7 +100,8 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Raster" => "raster",
         "Safetensors" => "safetensors",
         "SciFormat" => "sciformat",
-        "Digest" | "Ident" => "digest",
+        "Digest" => "digest",
+        "Bytes" if bytetext::member(member) => "bytetext",
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Compress" => "compress",
         "Regex" => "pattern",
@@ -296,14 +298,6 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Digest.blake3_keyed" => (vec![bytes(), bytes()], bytes()),
         "Digest.blake3_derive_key" => (vec![Str, bytes()], bytes()),
         "Digest.blake3_xof" => (vec![bytes(), Int], bytes()),
-        "Ident.ulid_encode" => (vec![bytes()], Str),
-        "Ident.ulid_decode" => (vec![Str], bytes()),
-        "Ident.ulid_new" => (vec![Int, bytes()], Str),
-        "Ident.ulid_next" => (vec![Str, Int, bytes()], Str),
-        "Ident.uuid_stamp" => (vec![bytes(), Int], bytes()),
-        "Ident.uuid_name" => (vec![Int, bytes(), bytes()], bytes()),
-        "Ident.nanoid_step" => (vec![Str, Int], Int),
-        "Ident.nanoid" => (vec![Str, Int, bytes()], Ty::Option(Box::new(Str))),
         "Crypto.hkdf_sha256" => (vec![bytes(), bytes(), bytes(), Int], bytes()),
         "Crypto.aes256gcm_seal" | "Crypto.aes256gcm_open" => {
             (vec![bytes(), bytes(), bytes(), bytes()], bytes())
@@ -580,6 +574,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "eis" => eis::call(name, args, span),
         "inference" => inference::call(name, args, span),
         "binary" => binary::call(name, args, span),
+        "bytetext" => bytetext::call(name, args, span),
         "compress" => compress::call(name, args, span),
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),

@@ -459,6 +459,7 @@ fn verify(
     for f in p
         .functions
         .iter()
+        .filter(|f| !crate::prove::implicit(f))
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
         if !selected(f, checked, options.strict) {
