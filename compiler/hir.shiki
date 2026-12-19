@@ -33,12 +33,31 @@ pub fn reject(s: ir.Span, feature: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: s.file, start: s.start, end: s.end }, "unsupported Core " + feature)
 }
 
+pub const PRELUDE: String = "std::wasmgc_prelude"
+
+// The linker appends dependencies after their imports. File IDs stay in
+// loader order, and a shared dependency contributes its declarations once.
+fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
+  let mut result = order
+  for imp in g.modules[home].program.imports {
+    for dep in g.modules {
+      if dep.path == imp.path && !result.contains(dep.file) {
+        result = linked(g, dep.file, result)
+      }
+    }
+  }
+  if home == 0 { result } else { result.push(home) }
+}
+
 pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
   let mut arenas: Map[Int, Array[ast.Expr]] = Map.new()
-  for m in c.g.modules {
+  let deps = linked(c.g, 0, [0])
+  let order = if c.g.modules.last().unwrap().path == PRELUDE { deps.push(c.g.modules.len() - 1) } else { deps }
+  for home in order {
+    let m = c.g.modules[home]
     arenas = arenas.insert(m.file, m.program.arena)
     for f in m.program.functions {
       if !ids.contains_key(m.file) {
@@ -53,7 +72,7 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
   let mut methods: Array[Method] = []
   let mut traits: Array[ir.Named] = []
   let mut slots: Array[Array[ast.Prototype]] = []
-  for home in 0..<c.g.modules.len() {
+  for home in order {
     let m = c.g.modules[home]
     for tr in m.program.traits {
       let name = shapes.qualified(c.g, home, tr.name.text)
@@ -71,7 +90,7 @@ pub fn package(c: infer.Checked) -> Result[Package, resolve.Problem] {
       }
     }
   }
-  for home in 0..<c.g.modules.len() {
+  for home in order {
     let m = c.g.modules[home]
     for tr in m.program.traits {
       let interface = m.prefix + tr.name.text

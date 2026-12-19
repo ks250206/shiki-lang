@@ -18,9 +18,6 @@ struct Case {
     files: &'static [(&'static str, &'static str)],
     /// The stdout of the program, or the code of the expected failure.
     expect: &'static str,
-    /// A WasmGC feature Rust lowers through its prelude and host-backed
-    /// intrinsics: the self-hosted emitter must reject it by this name.
-    wasm_gap: Option<&'static str>,
 }
 
 const VALUES: &str = "\u{feff}// 値と表示 🌍 (BOM, CRLF)\r
@@ -141,7 +138,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Clock } {
 }
 ";
 
-const REVOKED: &str = "async fn reader(q: Channel[String]) -> Int effects { Async, Console } {
+const REVOKED: &str = "async fn reader(q: Channel) -> Int effects { Async, Console } {
   defer { println(1) }
   errdefer { println(2) }
   defer { println(3) }
@@ -194,88 +191,169 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 
 const CASES: &[Case] = &[
     Case {
+        name: "array",
+        files: &[(
+            "main.shiki",
+            "fn main() effects { Console } { let mut a = [1]; a[0] += 5; println(a[0]) }",
+        )],
+        expect: "6\n",
+    },
+    Case {
+        name: "variant",
+        files: &[
+            (
+                "main.shiki",
+                "import math\nfn main() effects { Console } { println(math.make()); println(math.E.A(3)) }",
+            ),
+            (
+                "math.shiki",
+                "module math\npub enum E { A(Int), B }\npub fn make()->E { E.A(3) }",
+            ),
+        ],
+        expect: "A(3)\nA(3)\n",
+    },
+    Case {
+        name: "dynamic",
+        files: &[(
+            "main.shiki",
+            r#"trait Val { fn val(self: Self) -> Int }
+struct Item { n: Int }
+impl Val for Item { fn val(self: Self) -> Int { self.n } }
+impl Val for Int { fn val(self: Self) -> Int { self } }
+fn sum(xs: Array[dyn Val]) -> Int { xs[0].val() + xs[1].val() }
+fn main() effects { Console } { println(sum([Item { n: 2 }, 5])) }"#,
+        )],
+        expect: "7\n",
+    },
+    Case {
+        name: "strings",
+        files: &[(
+            "main.shiki",
+            "fn classify(s: String) -> Int { match s { \"a\" => 1, _ => 0 } }\nfn main() effects { Console } { println(classify(\"a\")) }",
+        )],
+        expect: "1\n",
+    },
+    Case {
+        name: "chain",
+        files: &[
+            (
+                "main.shiki",
+                "import a\nfn main() effects { Console } { println(a.g()) }",
+            ),
+            ("a.shiki", "module a\nimport b\npub fn g()->Int { b.f()+1 }"),
+            ("b.shiki", "module b\npub fn f()->Int { 2 }"),
+        ],
+        expect: "3\n",
+    },
+    Case {
+        name: "diamond",
+        files: &[
+            (
+                "main.shiki",
+                "import a\nimport b\nfn main() effects { Console } { println(a.g()+b.h()) }",
+            ),
+            (
+                "a.shiki",
+                "module a\nimport common\npub fn g()->Int { common.f()+1 }",
+            ),
+            ("common.shiki", "module common\npub fn f()->Int { 2 }"),
+            (
+                "b.shiki",
+                "module b\nimport common\npub fn h()->Int { common.f()+2 }",
+            ),
+        ],
+        expect: "7\n",
+    },
+    Case {
+        name: "separators",
+        files: &[(
+            "main.shiki",
+            "// \u{2028}\u{2029}\rfn main() effects { Console } { println(1) }",
+        )],
+        expect: "1\n",
+    },
+    Case {
+        name: "plain",
+        files: &[("main.shiki", "fn main() {\r  assert false\r}")],
+        expect: "SHK-R003",
+    },
+    Case {
+        name: "unsupported",
+        files: &[(
+            "main.shiki",
+            "async fn main() effects { Async, Clock } { while true { let r = await Task.sleep(1) } }",
+        )],
+        expect: "SHK-B001",
+    },
+    Case {
         name: "values",
         files: &[("values.shiki", VALUES)],
         expect: "8\n6\n12\n雪🌍\nSome(2)\n[1, 2, 3]\n(1, \"a\")\n13\nbye\n",
-        wasm_gap: None,
     },
     Case {
         name: "floats",
         files: &[("floats.shiki", FLOATS)],
         expect: "1.4375\n1\nfalse\ntrue\n7\n",
-        wasm_gap: None,
     },
     Case {
         name: "modules",
         files: &[("main.shiki", MAIN), ("math.shiki", MATH)],
         expect: "SHK-R007",
-        wasm_gap: None,
     },
     Case {
         name: "overflow",
         files: &[("overflow.shiki", OVERFLOW)],
         expect: "SHK-R001",
-        wasm_gap: None,
     },
     Case {
         name: "division",
         files: &[("division.shiki", DIVISION)],
         expect: "SHK-R002",
-        wasm_gap: None,
     },
     Case {
         name: "assertion",
         files: &[("assertion.shiki", ASSERTION)],
         expect: "SHK-R003",
-        wasm_gap: Some("assert"),
     },
     Case {
         name: "contract",
         files: &[("contract.shiki", CONTRACT)],
         expect: "SHK-R004",
-        wasm_gap: None,
     },
     Case {
         name: "invariant",
         files: &[("invariant.shiki", INVARIANT)],
         expect: "SHK-R004",
-        wasm_gap: None,
     },
     Case {
         name: "depth",
         files: &[("depth.shiki", DEPTH)],
         expect: "SHK-R005",
-        wasm_gap: None,
     },
     Case {
         name: "index",
         files: &[("index.shiki", INDEX)],
         expect: "SHK-R007",
-        wasm_gap: None,
     },
     Case {
         name: "join",
         files: &[("join.shiki", JOIN)],
         expect: "done\ndone\n6\n",
-        wasm_gap: None,
     },
     Case {
         name: "revoked",
         files: &[("revoked.shiki", REVOKED)],
         expect: "3\n2\n1\n(1, 7)\n3\n2\n1\nErr(\"timeout\")\nOk(Some(\"A\"))\n",
-        wasm_gap: None,
     },
     Case {
         name: "select",
         files: &[("select.shiki", SELECT)],
         expect: "(0, Ok(Some(11)))\nOk(Ok(Some(22)))\nErr(\"timeout\")\n",
-        wasm_gap: None,
     },
     Case {
         name: "handoff",
         files: &[("handoff.shiki", HANDOFF)],
         expect: "Ok(Some(\"one\"))\n10\nOk(())\n21\n20\n(0, 1)\nOk(None)\n",
-        wasm_gap: None,
     },
 ];
 
@@ -344,6 +422,30 @@ fn self_hosted(dir: &Path) -> Vec<(String, String)> {
 
 /// A `! CODE file:start:end message` rejection must name the code and the
 /// `path:line:column` (1-based, in characters) of the Rust diagnostic.
+fn position(case: &Case, file: usize, start: usize) -> Option<String> {
+    if start >= 1 << 31 {
+        return None;
+    }
+    let (path, source) = case.files[file];
+    let before = source[..start].replace("\r\n", "\n").replace('\r', "\n");
+    let row = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+    Some(format!("{path}:{row}:{column}:"))
+}
+
+#[test]
+fn diagnostic_positions() {
+    let case = Case {
+        name: "lines",
+        files: &[("test.shiki", "a\r\nβ\rc\n")],
+        expect: "",
+    };
+    assert_eq!(position(&case, 0, 5).as_deref(), Some("test.shiki:2:2:"));
+    assert_eq!(position(&case, 0, 6).as_deref(), Some("test.shiki:3:1:"));
+    assert_eq!(position(&case, 0, 8).as_deref(), Some("test.shiki:4:1:"));
+    assert_eq!(position(&case, usize::MAX, 1 << 31), None);
+}
+
 fn same_rejection(case: &Case, ours: &str, rust: &Output, target: &str) {
     assert!(
         !rust.status.success(),
@@ -362,19 +464,20 @@ fn same_rejection(case: &Case, ours: &str, rust: &Output, target: &str) {
         .map(|n| n.parse::<usize>().unwrap())
         .collect::<Vec<_>>();
     let message = words.next().unwrap_or("");
-    let (path, source) = case.files[at[0]];
-    let before = &source[..at[1]];
-    let row = before.matches('\n').count() + 1;
-    let column = before[before.rfind('\n').map_or(0, |i| i + 1)..]
-        .chars()
-        .count()
-        + 1;
-    let place = format!("{path}:{row}:{column}: error[{code}]");
+    let location = position(case, at[0], at[1]).unwrap_or_default();
+    let place = format!("{location} error[{code}]").trim_start().to_owned();
     assert!(
         stderr.contains(&place),
         "{}/{target}: want {place} ({message}) in {stderr}",
         case.name
     );
+    if target == "wasm-gc" && case.name == "unsupported" {
+        assert_eq!(
+            message,
+            "wasm-gc does not support async state machine subset (core_unsupported)"
+        );
+        assert!(stderr.contains(message));
+    }
     let feature = message
         .rsplit(": ")
         .next()
@@ -526,18 +629,6 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
         .output()
         .unwrap();
     let ours = ours.trim_end();
-    if let Some(feature) = case.wasm_gap {
-        assert!(built.status.success(), "{}/wasm-gc: {built:?}", case.name);
-        assert!(
-            ours.starts_with("! SHK-B001 ")
-                && ours.ends_with(&format!(
-                    "wasm-gc does not support {feature} (core_unsupported)"
-                )),
-            "{}/wasm-gc: {ours}",
-            case.name
-        );
-        return "known gap";
-    }
     if ours.starts_with('!') {
         same_rejection(case, ours, &built, "wasm-gc");
         return "rejected";
@@ -568,6 +659,12 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
         case.name
     );
     expected(case, &b, &stderr, "wasm-gc");
+    if case.name == "assertion" {
+        assert!(
+            stderr.contains("assertion failed: left < right; left: 5, right: 2"),
+            "{stderr}"
+        );
+    }
     // The old pipeline end to end: `shiki run --target wasm-gc` renders the
     // same trap report as a file:line:column diagnostic.
     let old = shiki()
@@ -587,10 +684,7 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
         let first = trap.trim_start_matches("[[").split(',').collect::<Vec<_>>();
         let file: usize = first[1].parse().unwrap();
         let start: usize = first[2].parse().unwrap();
-        let (path, source) = case.files[file];
-        let before = &source[..start];
-        let row = before.matches('\n').count() + 1;
-        let place = format!("{path}:{row}:");
+        let place = position(case, file, start).unwrap_or_default();
         let code = first[4].trim_matches('"');
         let report = text(&old.stderr);
         assert!(

@@ -837,7 +837,7 @@ fn retarget(b: ir.Block, span: ir.Span, message: Option[String]) -> ir.Block {
 }
 
 fn reject(at: resolve.Loc) -> resolve.Problem {
-  resolve.problem("SHK-B001", at, "unsupported Core async state machine subset")
+  resolve.problem("SHK-B001", at, "wasm-gc does not support async state machine subset (core_unsupported)")
 }
 
 // `asynchronous::lower`: the checked async entry's state machine, checked,

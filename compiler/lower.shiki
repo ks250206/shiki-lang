@@ -113,6 +113,104 @@ fn emit(cx: Context, s: State, at: ir.Span, t: Ty, op: Op) -> Out {
   Ok(cfg.emit(ready, at, t, op))
 }
 
+fn binary_expr(cx: Context, s: State, at: ir.Span, t: Ty, op: String, c: Array[Int], vs: Array[Int]) -> Out {
+  let receiver = inferred(cx, c[0])?
+  if let types.Ty.TyNamed(_, _) = receiver {
+    let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "" }
+    if member != "" {
+      return dispatch(cx, s, receiver, member, vs, t, at)
+    }
+  }
+  let operand = mono.close(cx.p, receiver, at)?
+  if operand != Ty.Int && operand != Ty.Char && operand != Ty.F64 {
+    if (op == "==" || op == "!=") && operand != Ty.Unit && operand != Ty.Bool {
+      let (state, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", vs))?
+      if op == "==" {
+        return Ok((state, eq))
+      }
+      return emit(cx, state, at, Ty.Bool, Op.Not(eq))
+    }
+    if ["<", ">", "<=", ">="].contains(op) {
+      let (state, order) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))?
+      let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
+      return binary(cx, next, at, t, op, order, zero)
+    }
+  }
+  binary(cx, s, at, t, op, vs[0], vs[1])
+}
+
+// A synthetic let binding needs a distinct SSA value for a local read.
+fn temporary(cx: Context, s: State, id: Int, v: Int) -> Out {
+  if !s.locals.iter().any(fn(l: Binding) { l.value == v }) {
+    return Ok((s, v))
+  }
+  let dest = s.blocks.len()
+  let span = site(cx, id)
+  let t = mono.close(cx.p, inferred(cx, id)?, span)?
+  let next = cfg.finish(cfg.join(s, span, Some(t), []), span, Exit.Jump(cfg.edge(s, dest, [v], [])))
+  Ok((State { current: dest, ..next }, next.blocks[dest].params[0].id))
+}
+
+// Portable assertions retain both comparison operands across the branch.
+// Only the failing arm formats them and records the computed trap text.
+fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
+  let at = site(cx, id)
+  if hir.erased(cx.p, cx.file, id) {
+    return Ok(unit_value(initial, at)?.0)
+  }
+  let node = cx.arena[id]
+  let c = node.children
+  let op = match node.kind {
+    Syntax.Expr(ExprKind.Binary(o)) if ["==", "!=", "<", "<=", ">", ">="].contains(o) => o,
+    _ => "",
+  }
+  let (s, cond, values) = if op == "" {
+    let (next, v) = expr(cx, initial, id)?
+    (next, v, [])
+  } else {
+    let (left, a) = expr(cx, initial, c[0])?
+    if left.current < 0 {
+      return Ok(left)
+    }
+    let (left, a) = temporary(cx, left, c[0], a)?
+    let (right, b) = expr(cx, left, c[1])?
+    if right.current < 0 {
+      return Ok(right)
+    }
+    let (right, b) = temporary(cx, right, c[1], b)?
+    let (next, v) = binary_expr(cx, right, at, Ty.Bool, op, c, [a, b])?
+    (next, v, [a, b])
+  }
+  if s.current < 0 {
+    return Ok(s)
+  }
+  let ids = cfg.carried(s)
+  let yes = s.blocks.len()
+  let s = cfg.block(cfg.block(s, at, []), at, [])
+  let s = cfg.finish(s, at, Exit.Branch(cond, cfg.plain(yes), cfg.plain(yes + 1)))
+  let (success, unit) = unit_value(State { current: yes, ..s }, at)?
+  let dest = success.blocks.len()
+  let joined = cfg.join(success, at, Some(Ty.Unit), ids)
+  let done = cfg.finish(joined, at, Exit.Jump(cfg.edge(joined, dest, [unit], ids)))
+  let failure = State { current: yes + 1, ..done }
+  let (failed, text) = if op == "" {
+    cfg.emit(failure, at, Ty.String, Op.Text("SHK-R003 assertion failed"))
+  } else {
+    let (start, symbol) = cfg.emit(failure, at, Ty.String, Op.Text(op))
+    let args = [types.Ty.TyString, inferred(cx, c[0])?, inferred(cx, c[1])?]
+    let mut source = 0
+    while source < cx.p.roots && cx.p.functions[source].name != hir.PRELUDE + ".assertion_message" { source += 1 }
+    if source == cx.p.roots {
+      return Err(hir.reject(at, "assert"))
+    }
+    let (jobs, index) = mono.request(start.jobs, source, cx.p.functions[source], args, types.Ty.TyString, at)?
+    emit(cx, State { jobs, ..start }, at, Ty.String, Op.Call(ir.Callee.Direct(index), [symbol].concat(values), ir.pure()))?
+  }
+  let (recorded, _) = emit(cx, failed, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
+  let end = cfg.finish(recorded, at, Exit.Trap("SHK-R012", "computed"))
+  Ok(cfg.enter(end, dest, ids, 1))
+}
+
 fn contract(cx: Context, initial: State, id: Int, message: String) -> Result[State, Problem] {
   let at = site(cx, id)
   let (s, condition) = expr(cx, initial, id)?
@@ -355,6 +453,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Ok(State { locals, ..s })
     },
     Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
+    Statement.Assert if cx.p.g.modules.last().unwrap().path == hir.PRELUDE => assertion(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, _) = expr(cx, s, c[0])?
@@ -791,6 +890,17 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if cx.p.g.modules[cx.file].path == hir.PRELUDE {
+    let intrinsic = match n.text {
+      "intrinsic_value_text" => "value.text",
+      "intrinsic_str_byte" => "str.byte",
+      "intrinsic_str_bytes" => "str.bytes",
+      _ => "",
+    }
+    if intrinsic != "" {
+      return emit(cx, s, at, ty, Op.Intrinsic(intrinsic, vs))
+    }
+  }
   if let Some(tag) = variant(cx, ty, n.text) {
     return emit(cx, s, at, ty, Op.Variant(tag, vs))
   }
@@ -1351,13 +1461,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     if next.current < 0 {
       return Ok((next, -1))
     }
-    let (next, v) = if validating && next.locals.iter().any(fn(l: Binding) { l.value == v }) {
-      let dest = next.blocks.len()
-      let span = site(cx, child)
-      let t = mono.close(cx.p, inferred(cx, child)?, span)?
-      let next = cfg.finish(cfg.join(next, span, Some(t), []), span, Exit.Jump(cfg.edge(next, dest, [v], [])))
-      (State { current: dest, ..next }, next.blocks[dest].params[0].id)
-    } else { (next, v) }
+    let (next, v) = if validating { temporary(cx, next, child, v)? } else { (next, v) }
     let target = if vs.len() < expected.len() {
       match expected[vs.len()] { types.Ty.TyDyn(_) => mono.close(cx.p, expected[vs.len()], at)?, _ => Ty.Unit }
     } else if vs.len() < fields.len() { fields[vs.len()] } else {
@@ -1368,31 +1472,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     vs = vs.push(value)
   }
   let op = match k {
-    ExprKind.Binary(op) => {
-      let receiver = inferred(cx, c[0])?
-      if let types.Ty.TyNamed(_, _) = receiver {
-        let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "" }
-        if member != "" {
-          return dispatch(cx, s, receiver, member, vs, t, at)
-        }
-      }
-      let operand = mono.close(cx.p, receiver, at)?
-      if operand != Ty.Int && operand != Ty.Char && operand != Ty.F64 {
-        if (op == "==" || op == "!=") && operand != Ty.Unit && operand != Ty.Bool {
-          let (state, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", vs))?
-          if op == "==" {
-            return Ok((state, eq))
-          }
-          return emit(cx, state, at, Ty.Bool, Op.Not(eq))
-        }
-        if ["<", ">", "<=", ">="].contains(op) {
-          let (state, order) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))?
-          let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
-          return binary(cx, next, at, t, op, order, zero)
-        }
-      }
-      return binary(cx, s, at, t, op, vs[0], vs[1])
-    },
+    ExprKind.Binary(op) => return binary_expr(cx, s, at, t, op, c, vs),
     ExprKind.Unary("!") => Op.Not(vs[0]),
     ExprKind.Unary("-") if t == Ty.F64 => Op.Intrinsic("f64.neg", vs),
     ExprKind.Unary("-") => Op.CheckedNeg(vs[0]),
@@ -1547,7 +1627,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
     locals = locals.push(Binding { key: hir.key(span), ty, mutable: a.mutable, value: i })
   }
   let module_id = if job.source >= p.roots { p.method_module } else { p.ids.get(file).unwrap() }
-  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if p.arenas.len() == 1 { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
+  let name = if job.source >= p.roots && !params.is_empty() { dump.ty(params[0].ty) + "." + src.signature.name.text } else if p.arenas.len() == 1 || file == 0 && p.arenas.len() == 2 && p.g.modules[1].path == hir.PRELUDE { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, at)? }
   let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)

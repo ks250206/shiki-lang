@@ -132,7 +132,9 @@ fn file_name(path: String) -> String {
 
 // `serde_json` string quoting with U+2028 and U+2029 escaped for
 // JavaScript source.
-pub fn quote(s: String) -> String {
+pub fn quote(s: String) -> String { quoted(s, true) }
+fn json(s: String) -> String { quoted(s, false) }
+fn quoted(s: String, inline_js: Bool) -> String {
   let hex: Array[Char] = "0123456789abcdef".chars().collect()
   let mut out = "\""
   for c in s.chars() {
@@ -153,9 +155,9 @@ pub fn quote(s: String) -> String {
       out += "\\f"
     } else if n < 0x20 {
       out += "\\u00" + hex[n / 16].to_string() + hex[n % 16].to_string()
-    } else if n == 0x2028 {
+    } else if inline_js && n == 0x2028 {
       out += "\\u2028"
-    } else if n == 0x2029 {
+    } else if inline_js && n == 0x2029 {
       out += "\\u2029"
     } else {
       out += c.to_string()
@@ -218,10 +220,10 @@ pub fn render(files: Array[Source], file: String, prefix: Int, positions: Array[
   let mut names: Array[String] = []
   let mut contents: Array[String] = []
   for (id, s) in files.iter().enumerate() {
-    names = names.push(quote("shiki/" + id.to_string() + "/" + file_name(s.path)))
-    contents = contents.push(quote(s.text))
+    names = names.push(json("shiki/" + id.to_string() + "/" + file_name(s.path)))
+    contents = contents.push(json(s.text))
   }
-  "{\"file\":" + quote(file) + ",\"mappings\":" + quote(mappings(files, prefix, positions)) + ",\"names\":[],\"sources\":[" + names.join(",") + "],\"sourcesContent\":[" + contents.join(",") + "],\"version\":3}"
+  "{\"file\":" + json(file) + ",\"mappings\":" + json(mappings(files, prefix, positions)) + ",\"names\":[],\"sources\":[" + names.join(",") + "],\"sourcesContent\":[" + contents.join(",") + "],\"version\":3}"
 }
 
 @test fn encodes_vlq_like_rust() {

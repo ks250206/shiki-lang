@@ -35,7 +35,7 @@ ADR 0296 の `lower` が作る検証済み Core IR から、Rust 版と同じ ES
 `wasmgc.generate` は非同期の入口なら状態機械を使い、それ以外は `lower.reachable(pkg, "main")` を使う。後者は Rust の `ir::lower_reachable` に対応し、`main` から到達する関数だけを単相化する。バイト列は `wasm_encoder` と同じ順で出力する。
 
 - 型セクション: 再帰グループ（0x4E）を 1 項目とし、続けて追加の型を置く。
-- 続くセクション: `shiki:host` の frame・trap・print の import、関数、tag、global、export、宣言のみの要素、datacount、コード、データ、`shiki.sites` カスタムセクションの順に並べる。`shiki.sites` には `[name,file,start,end,code,msg]` の JSON を入れる。
+- 続くセクション: `shiki:host` の frame・trap・print と、値の文字列化が必要なときの take の import、関数、tag、global、export、宣言のみの要素、datacount、コード、データ、`shiki.sites` カスタムセクションの順に並べる。`shiki.sites` には `[name,file,start,end,code,msg]` の JSON を入れる。
 
 関数本体は Rust と同じ規則で生成する。
 
@@ -44,8 +44,9 @@ ADR 0296 の `lower` が作る検証済み Core IR から、Rust 版と同じ ES
 - 整数の加減算と除算は検査付きの命令列にする。配列・スライス・StrView は境界を検査する。呼び出しと値の深さには 10000 と 100000 の上限を置く。
 - 表示用の関数（ADT、タプル、配列、Option、Result、F64、文字列）は型ごとに 1 つ作り、要求順に番号を振る。
 
-intrinsic は、ホストの import も補助関数も要らないものだけを移植した。
+次の intrinsic を移植した。
 
+- `trap.text`、`value.text`、`str.byte`、`str.bytes`、文字列の `value.eq`
 - F64 の四則演算・neg・abs・sqrt・floor・ceil・trunc・is_nan・is_finite
 - `int.to_f64`、`f64.to_int`
 - Int のビット演算とシフト
@@ -72,9 +73,11 @@ shiki run compiler/main.shiki --stdin --policy policy.json -- emit-wasmgc math=m
 - ループが受け渡す可変束縛を、条件と本体で代入されるものに限定する（`enter_loop` の `assigned`）。while の後では、ループ外の束縛の値を入口の値に戻す。
 - while の後方辺の前で後始末ハンドラを付け直す（`protect`）。
 - 別の束縛の値をそのまま代入するときは、新しいブロック引数で値を分ける（`define`）。
-- `xs[i] = v` の添字がリテラルでも変数でもなければ、一度だけ評価して再利用する（`$index`）。
-
-修正後も `selfhost_lower` の 58 件のダンプ完全一致と `selfhost_check` は通過する。
+- 配列更新と複合代入では副作用のある添字を一度だけ評価する。修飾付き列挙子、文字列の `match`、配列要素の `MakeDyn` も ADR 0296 に従う。
+- ファイル番号は読み込み順のまま、入口に続いて依存先から順に関数を登録する。共有モジュールは一度だけ登録する。
+- WasmGC では `assert` の比較対象を一度ずつ評価し、失敗時だけ `assertion_message` で値を表示する。通常の条件式と比較式はともに `trap.text` で SHK-R003 を記録する。プレリュードの該当関数は Rust 版の UTF-8 オフセットを保って読み込む。通常の Core ダンプでは従来の静的トラップを使う。
+- `Channel` の既定の型引数は `String` とする。非同期状態機械の対象外の処理は SHK-B001 で拒否する。
+- U+2028 と U+2029 は JS の埋め込み文字列でエスケープし、マップの JSON では元の文字を保つ。
 
 ## 検証と再現
 
@@ -95,17 +98,16 @@ target/debug/shiki test compiler
 
 ### 実測結果
 
-`differential` の 14 件の結果は次のとおりである。
+`selfhost_lower` では 68 件の Core ダンプと 59 件の CoreVm 対照実行が一致した。`selfhost_web` の `differential` は 23 件を比較する。
 
-- JS: 8 件で JS とマップがバイト単位で一致し、Node での実行結果も一致した。値の表示、BOM と CRLF と絵文字を含む入口、CRLF の別モジュール、SHK-R001・R002・R004（requires と invariant）・R005・R007 を含む。残る 6 件は、Rust の Core JS と同じ位置・同じ理由で拒否した。内訳は F64 が 1 件、assert が 1 件、async が 4 件である。
-- WasmGC: 13 件でバイナリが一致し、すべて `WebAssembly.validate` を通った。実行結果、トラップ報告、旧経路の出力も一致した。async と Channel の 4 件（join・sleep・defer、select、timeout、send と recv の受け渡し、close）を含む。
+- JS とマップは 14 件でバイト単位で一致した。残る 9 件は F64、文字列の `match` に使う intrinsic、`assert`、非同期関数を Rust と同じ位置・理由で拒否した。
+- WasmGC は 22 件でバイト単位で一致した。通常の `assert` と比較式の SHK-R003、型引数を省略した `Channel`、文字列の `match` を含む。`while` 内の `await` は Rust と同じ SHK-B001 で拒否した。
+- 両ターゲットで配列の複合代入、`E.A(3)` と `math.E.A(3)`、`Array[dyn Val]`、推移的・ダイヤモンド型の import を比較した。実行には Node を使い、出力とトラップ報告も照合した。
 - `driver_stages`: 2 モジュールの JS・マップ・WasmGC が一致した。
 
 ## 制限
 
-- SHK-R003（assert）は JS では Rust と同じく拒否する。WasmGC の Rust 版は、プレリュードの `assertion_message` とホスト依存の `trap.text` で assert を変換する。自己ホスト版はこれらを持たないため、assert を `wasm-gc does not support assert` で拒否する。テストはこの差を既知の差として固定する。
-- ホストに依存する intrinsic は未移植である。対象は文字列化、文字列の大小変換、F64 の表示・解析・超越関数、JSON、正規表現、暗号である。
+- 未移植のホスト依存 intrinsic は、文字列の大小変換、F64 の表示・解析・超越関数、JSON、正規表現、暗号である。
 - `wasm:js-string` を使う形式、bindings 用の d.ts、legacy パイプラインの JS は対象外である。
-- 自己ホスト版の検査器は型引数のない `Channel` 型を解決できない。テストの非同期プログラムでは `Channel[String]` と書く。
 - `>>` などのビット演算は、Rust の厳密な変換が拒否する一方で自己ホスト版の `lower` は受け付ける（ADR 0296 の追加ケースと同じ）。そのため比較対象から外す。
 - 自己コンパイルと全標準ライブラリの変換は #498 で扱う。

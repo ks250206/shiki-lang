@@ -8,8 +8,8 @@ module wasmgc
 // `emit/show.rs`. It writes the module bytes as `wasm_encoder` does, for
 // the portable UTF-8 host boundary (`SHIKI_WASMGC_JS_STRING=off`), so a
 // program it accepts is byte for byte what `shiki build --target wasm-gc`
-// writes and runs under the same `host.mjs`. Intrinsics (ADR 0288) are
-// outside this port and reported as unsupported.
+// writes and runs under the same `host.mjs`. Unsupported intrinsics (ADR 0288)
+// are reported at the instruction span.
 
 import ir
 import dump
@@ -17,6 +17,8 @@ import verify
 import hir
 import lower
 import check
+import infer
+import ast
 import resolve
 import core_js
 import async_sm
@@ -616,6 +618,7 @@ pub struct Extra {
   pub sites: Array[String],
   pub data: Array[Array[Int]],
   pub depths: Map[String, Int],
+  pub named: Map[String, Int],
   pub printers: Map[String, Int],
 }
 
@@ -899,6 +902,31 @@ fn console_kind(name: String) -> Option[Int] {
   }
 }
 
+// Shared UTF-8 helpers from emit/intrinsic.rs. The capture buffer is
+// filled by the ordinary printer and read through host.take (import 3).
+fn string_helper(b: Body, name: String) -> (Body, Int) {
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let t = index_of(b.t, ir.Ty.String)
+  let st = value_of(b.t, ir.Ty.String)
+  let (sig, locals, code) = if name == "take" {
+    let ops = flat([i32c(-1), call(3), ltee(1), array_new_default(t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), call(3), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
+    (func_type([], [st]), [(1, nullable(st)), (2, Val.I32)], ops)
+  } else if name == "str.bytes" {
+    let len = flat([raw_get(2), raw_get(1), I64_SUB, I32_WRAP])
+    let ops = flat([len, array_new_default(t), ltee(3), i32c(0), raw_get(0), raw_get(1), I32_WRAP, len, array_copy(t), raw_get(3), AS_NON_NULL, END])
+    (func_type([st, Val.I64, Val.I64], [st]), [(1, nullable(st))], ops)
+  } else {
+    let unequal = flat([I32_NE, IF, i32c(0), RETURN, END])
+    let ops = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), raw_get(3), raw_get(4), unequal, BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), raw_get(4), I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get_u(t), raw_get(1), raw_get(2), array_get_u(t), unequal, raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, i32c(1), END])
+    (func_type([st, st], [Val.I32]), [(5, Val.I32)], ops)
+  }
+  let (x, ty) = add_type(b.x, sig)
+  let (next, id) = add_helper(x, ty, locals, code)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
+}
+
 fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
   let span = d.span
   let ty = d.ty
@@ -1049,6 +1077,25 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
     ir.Op.Intrinsic(name, xs) => {
+      if name == "trap.text" || name == "value.text" {
+        let capture = put(b, [i32c(0), i32c(9), i64c(0), call(PRINT)])
+        let (next, show) = printer(capture, local_ty(b, xs[0]), span)?
+        let printed = put(get(next, xs[0]), [i32c(0), call(show)])
+        if name == "trap.text" {
+          return Ok(put(printed, [i32c(0), i32c(11), i64c(0), call(PRINT), i32c(0)]))
+        }
+        let (ready, take) = string_helper(printed, "take")
+        return Ok(put(ready, [call(take)]))
+      }
+      if name == "str.byte" {
+        return Ok(put(get(get(b, xs[0]), xs[1]), [I32_WRAP, array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U]))
+      }
+      if name == "str.bytes" || name == "value.eq" && local_ty(b, xs[0]) == ir.Ty.String {
+        let (ready, helper) = string_helper(b, name)
+        b = ready
+        for x in xs { b = get(b, x) }
+        return Ok(put(b, [call(helper)]))
+      }
       b = match plain_intrinsic(name) {
         Some((operands, code)) => {
           let mut c = b
@@ -2030,11 +2077,6 @@ fn import_entry(module_name: String, field_name: String, ty: Int) -> Array[Int] 
 
 // The module bytes of a verified Core program with a `main`.
 pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
-  // Rust lowers `assert` here through the prelude's assertion message and
-  // the host-backed `trap.text` intrinsic, which this port does not have.
-  if let Err(u) = core_js.check_assertions(p) {
-    return Err(unsupported(u.span, u.feature))
-  }
   let mut main = -1
   for (i, f) in p.functions.iter().enumerate() {
     let n = f.signature.item.name
@@ -2050,15 +2092,29 @@ pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
     return Err(unsupported(entry.item.span, "main parameters"))
   }
   let t = build(p)?
-  let fn_base = 3
-  let mut x = Extra { captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), printers: Map.new() }
+  let mut take = false
+  for f in p.functions {
+    for block in f.blocks {
+      for inst in block.instructions {
+        if let ir.Op.Intrinsic("value.text", _) = inst.op { take = true }
+      }
+    }
+  }
+  let fn_base = if take { 4 } else { 3 }
+  let mut x = Extra { captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
   let (x3, ty_print) = add_type(x2, func_type([Val.I32, Val.I32, Val.I64], []))
   let (x4, ty_exn) = add_type(x3, func_type([], []))
   x = x4
-  let imports = vector(3, import_entry("shiki:host", "frame", ty_frame).concat(import_entry("shiki:host", "trap", ty_trap)).concat(import_entry("shiki:host", "print", ty_print)))
+  let mut entries = import_entry("shiki:host", "frame", ty_frame).concat(import_entry("shiki:host", "trap", ty_trap)).concat(import_entry("shiki:host", "print", ty_print))
+  if take {
+    let (next, ty) = add_type(x, func_type([Val.I32], [Val.I32]))
+    x = next
+    entries = entries.concat(import_entry("shiki:host", "take", ty))
+  }
+  let imports = vector(fn_base, entries)
   let mut funcs: Array[Int] = []
   let mut nfuncs = 0
   let mut code: Array[Int] = []
@@ -2140,13 +2196,44 @@ fn reject(u: Unsupported) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "wasm-gc does not support " + u.feature + " (core_unsupported)")
 }
 
+// The assertion slice of ir/prelude.shiki. Keep its UTF-8 offsets so
+// trap sites refer to the same virtual source as the Rust compiler.
+fn assertion_prelude() -> String {
+  let mut source = ""
+  source += " ".repeat(1497 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
+  source += " ".repeat(1606 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
+  source += " ".repeat(1664 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
+  source += " ".repeat(3058 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
+  source += " ".repeat(7974 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
+  source += " ".repeat(8481 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
+  source += " ".repeat(8998 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
+  source += " ".repeat(9827 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
+  source += " ".repeat(14602 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
+  source += " ".repeat(45467 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source
+}
+
+fn portable(c: infer.Checked) -> Result[hir.Package, resolve.Problem] {
+  for m in c.g.modules {
+    for node in m.program.arena {
+      if node.kind == ast.Syntax.Stmt(ast.Statement.Assert) {
+        let file = c.g.modules.len()
+        let prelude = resolve.load([("@", assertion_prelude())])?[0]
+        let lib = resolve.Module { file, path: hir.PRELUDE, prefix: hir.PRELUDE + ".", ..prelude }
+        return hir.package(infer.check(resolve.globals(c.g.modules.push(lib))?)?)
+      }
+    }
+  }
+  hir.package(c)
+}
+
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
 pub fn generate(sources: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
   let checked = check.check_package(sources)?
   let p = match async_sm.async_main(checked) {
     Some(main) => async_sm.specialize(checked, main)?,
-    None => lower.reachable(hir.package(checked)?, "main")?,
+    None => lower.reachable(portable(checked)?, "main")?,
   }
   match emit(p) {
     Ok(bs) => Ok(bs),

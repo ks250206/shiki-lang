@@ -567,9 +567,8 @@ fn is_async(c: infer.Checked) -> Option[ir.Span] {
   first
 }
 
-// Rust lowers `assert` only for tests and native code; the web backends
-// reject it the way the default Core subset does, at its condition.
-pub fn check_assertions(p: ir.Program) -> Result[Unit, Unsupported] {
+// Core JS rejects assertions at the condition, before checking intrinsics.
+fn check_assertions(p: ir.Program) -> Result[Unit, Unsupported] {
   for f in p.functions {
     for b in f.blocks {
       if let Some(t) = b.terminator {
