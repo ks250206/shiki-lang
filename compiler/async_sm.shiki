@@ -467,7 +467,7 @@ fn spawn(m: Machine, src: Source, env: Map[String, String], e: Int, t: types.Ty)
     }
     return function(m, src, sig.function, values)
   }
-  if !["Channel.send", "Channel.recv", "Channel.close", "Task.sleep", "Task.join", "Task.select", "Task.timeout"].contains(n.text) {
+  if !["Channel.send", "Channel.recv", "Channel.close", "Task.sleep", "Task.join", "Task.zip", "Task.select", "Task.timeout"].contains(n.text) {
     return None
   }
   let (m1, child0) = frame(m, t)?
@@ -536,15 +536,16 @@ fn task(start: Machine, src: Source, f0: Frame, e: Int, t: types.Ty, dst: String
     }
     return Some((m, f))
   }
-  if n == "Task.join" || n == "Task.select" {
-    let (item, join) = match t {
-      types.Ty.TyArray(x) => (x, true),
-      types.Ty.TyNamed(_, ts) => (ts.get(1)?, false),
-      _ => return None,
-    }
+  if n == "Task.join" || n == "Task.zip" || n == "Task.select" {
+    let args = if n == "Task.join" && args.len() == 1 && kind(src, args[0]) == Some(ast.ExprKind.Array) { children(src, args[0]) } else { args }
     let mut ids: Array[Int] = []
     let mut init = ""
-    for a in args {
+    for (index, a) in args.iter().enumerate() {
+      let item = match t {
+        types.Ty.TyArray(x) => x,
+        types.Ty.TyNamed(_, ts) => ts.get(if n == "Task.zip" { index } else { 1 })?,
+        _ => return None,
+      }
       let (m2, id) = spawn(m, src, f.env, a, item)?
       m = m2
       init += "pc" + id.to_string() + " = 1; "
@@ -553,14 +554,15 @@ fn task(start: Machine, src: Source, f0: Frame, e: Int, t: types.Ty, dst: String
     let (f2, wait) = suspend(f, init)
     f = f2
     let ready = resume(wait)
-    if join {
+    if n != "Task.select" {
       let mut done: Array[String] = []
       let mut values: Array[String] = []
       for i in ids {
         done = done.push("pc" + i.to_string() + " == -1")
         values = values.push("result" + i.to_string())
       }
-      m = Machine { groups: m.groups + "if " + queued(wait) + " && " + done.join(" && ") + " { " + dst + " = [" + values.join(",") + "]; " + ready + " }\n", ..m }
+      let result = if n == "Task.zip" { "(" + values.join(",") + ")" } else { "[" + values.join(",") + "]" }
+      m = Machine { groups: m.groups + "if " + queued(wait) + " && " + done.join(" && ") + " { " + dst + " = " + result + "; " + ready + " }\n", ..m }
     } else {
       let revoke = cancel(m, ids[0], m.frames.len())
       for (index, i) in ids.iter().enumerate() {

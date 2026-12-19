@@ -143,6 +143,7 @@ pub(super) struct Control {
     pub storage: Arc<std::sync::Mutex<sync::Graph>>,
     pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,
     pub deadlines: Vec<Deadline>,
+    pub clock_depth: usize,
     pub cleaning: Option<Cleanup>,
     /// Temporary entries of this execution, shared by its tasks (ADR 0081).
     pub temporaries: files::Temporaries,
@@ -299,14 +300,30 @@ impl Waits {
 // defer. Workers and host callbacks observe the same first cancellation.
 #[derive(Clone)]
 pub(super) struct Deadline {
-    end: Instant,
+    end: End,
     since: Arc<OnceLock<Instant>>,
 }
 
+#[derive(Clone)]
+enum End {
+    Real(Instant),
+    Virtual {
+        depth: usize,
+        remaining: Arc<std::sync::Mutex<u64>>,
+    },
+}
+
 impl Deadline {
+    pub fn expired(&self) -> bool {
+        match &self.end {
+            End::Virtual { remaining, .. } => *remaining.lock().unwrap() == 0,
+            End::Real(end) => Instant::now() >= *end,
+        }
+    }
+
     pub fn new(end: Instant) -> Self {
         Self {
-            end,
+            end: End::Real(end),
             since: Default::default(),
         }
     }
@@ -353,10 +370,49 @@ impl Control {
             })
     }
 
+    pub fn deadline(&self, ms: u64) -> Option<Deadline> {
+        // A duration must fit the signed nanosecond clock on every target.
+        i64::try_from(ms).ok()?.checked_mul(1_000_000)?;
+        if self.clock_depth == 0 {
+            Instant::now()
+                .checked_add(Duration::from_millis(ms))
+                .map(Deadline::new)
+        } else {
+            Some(Deadline {
+                end: End::Virtual {
+                    depth: self.clock_depth,
+                    remaining: Arc::new(std::sync::Mutex::new(ms)),
+                },
+                since: Default::default(),
+            })
+        }
+    }
+
+    // Lock from outermost to innermost. Siblings share their parent's
+    // budget, but cannot advance one another's private deadlines.
+    pub fn advance(&self, ms: i64) {
+        let skip = self.cleaning.as_ref().map_or(0, |c| c.outer_deadlines);
+        let timers: Vec<_> = self.deadlines[skip..]
+            .iter()
+            .filter_map(|d| match &d.end {
+                End::Virtual { depth, remaining } if *depth == self.clock_depth => {
+                    Some(remaining.lock().unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        let step = timers
+            .iter()
+            .fold(ms.max(0) as u64, |step, t| step.min(**t));
+        for mut t in timers {
+            *t -= step;
+        }
+    }
+
     pub fn cancelled(&self) -> bool {
         const GRACE: Duration = Duration::from_millis(250);
         self.deadlines.iter().enumerate().any(|(i, deadline)| {
-            if Instant::now() < deadline.end {
+            if !deadline.expired() {
                 return false;
             }
             let since = deadline.since.get_or_init(Instant::now);

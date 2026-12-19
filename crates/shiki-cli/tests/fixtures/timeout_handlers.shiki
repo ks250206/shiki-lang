@@ -1,0 +1,28 @@
+fn now() -> Result[Int, String] { Ok(4) }
+fn nanos() -> Result[Int, String] { Ok(8) }
+fn sleep(ms: Int) -> Result[Unit, String] { Ok(()) }
+fn uuid() -> Result[String, String] { Ok("fixed") }
+fn bytes(n: Int) -> Result[Array[Int], String] { Ok(Array.filled(n, 7)) }
+fn reply(address: String, method: String, path: String, headers: Array[(String, String)], body: Array[Int]) -> Result[(Int, Array[(String, String)], Array[Int]), String] {
+  Ok((200, headers, body))
+}
+async fn read() -> Result[Int, String] effects { Async, Clock } {
+  await Clock.now_millis()
+}
+async fn main() effects { Async, Console } {
+  println(await Task.join(Clock.handle(read(), now, nanos, sleep), Clock.handle(read(), nanos, now, sleep)))
+  println(await Clock.handle(Clock.handle(read(), nanos, now, sleep), now, nanos, sleep))
+  println(await Clock.handle(Task.timeout(10, Task.timeout(10, Task.sleep(20))), now, nanos, sleep))
+  println(await Clock.handle(Task.timeout(0, Task.sleep(0)), now, nanos, sleep))
+  println(await Clock.handle(Clock.monotonic_nanos(), now, nanos, sleep))
+  println(await Random.handle(Uuid.v4(), uuid, bytes))
+  println(await Random.handle(Task.timeout(1000, Random.bytes(2)), uuid, bytes))
+  println(await Random.handle(Random.bytes(3), uuid, bytes))
+  println(await Random.handle(Random.bytes(-1), uuid, bytes))
+  println(await Fs.handle_read(Task.timeout(500, Fs.read_text("timed")), fn(path: String) { Ok(path) }))
+  println(await Fs.handle_read(Fs.read_text("fake"), fn(path: String) { Ok(path) }))
+  println(await Fs.handle_read_bytes(Fs.read_bytes("fake"), fn(path: String) { Ok([1, 2]) }))
+  println(await Fs.handle_read_bytes(Fs.read_bytes("bad"), fn(path: String) { Ok([256]) }))
+  println(await Http.handle(Http.get("invalid", "/mock"), fn(host: String, path: String) { Ok(path) }))
+  println(await Http.handle_request(Http.request("invalid", "POST", "/", [("key", "value")], [3]), reply))
+}

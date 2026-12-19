@@ -55,6 +55,8 @@ thread_local! {
     static CONSOLE_SINK: Cell<Option<fn(&str, Span) -> Fallible<bool>>> = const { Cell::new(None) };
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     static HAS_LIMIT: Cell<bool> = const { Cell::new(false) };
+    static CLOCK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static TIMERS: RefCell<Vec<VirtualTimer>> = const { RefCell::new(Vec::new()) };
     static CANCEL_CHAIN: RefCell<Vec<Arc<OnceLock<Instant>>>> = const { RefCell::new(Vec::new()) };
     static BROWSER: Cell<bool> = const { Cell::new(false) };
     // Channel bookkeeping of one poll of the root (ADR 0181): completed
@@ -682,11 +684,87 @@ pub fn clock(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
     })
 }
 
+// Installed only during a poll. A sibling with its own Clock.handle must
+// neither inherit this clock nor advance deadlines belonging to it.
+struct VirtualTimer {
+    depth: usize,
+    remaining: u64,
+    cancelled: Arc<OnceLock<Instant>>,
+}
+
+#[allow(dead_code)] // generated AOT runtime
+pub fn with_clock<T>(poll: impl FnOnce() -> T) -> T {
+    let depth = CLOCK_DEPTH.get();
+    CLOCK_DEPTH.set(depth + 1);
+    let result = poll();
+    CLOCK_DEPTH.set(depth);
+    result
+}
+
+#[allow(dead_code)] // generated AOT runtime
+pub fn advance_clock(ms: i64) {
+    let depth = CLOCK_DEPTH.get();
+    let skip = CURRENT.with_borrow(|s| s.cleaning_chain.unwrap_or(0));
+    TIMERS.with_borrow_mut(|timers| {
+        let step = timers
+            .iter()
+            .skip(skip)
+            .filter(|t| t.depth == depth)
+            .fold(ms.max(0) as u64, |step, t| step.min(t.remaining));
+        for timer in timers.iter_mut().skip(skip).filter(|t| t.depth == depth) {
+            timer.remaining -= step;
+            if timer.remaining == 0 {
+                timer.cancelled.get_or_init(Instant::now);
+            }
+        }
+    });
+}
+
+async fn virtual_timeout(ms: u64, mut job: Job<'_>, span: Span) -> Fallible<Value> {
+    if ms == 0 {
+        return outcome(Err("timeout"), span);
+    }
+    let cancelled = Arc::new(OnceLock::new());
+    let mut timer = Some(VirtualTimer {
+        depth: CLOCK_DEPTH.get(),
+        remaining: ms,
+        cancelled: cancelled.clone(),
+    });
+    let result = poll_fn(|cx| {
+        TIMERS.with_borrow_mut(|timers| timers.push(timer.take().unwrap()));
+        CANCEL_CHAIN.with_borrow_mut(|chain| chain.push(cancelled.clone()));
+        let previous = HAS_LIMIT.replace(true);
+        let result = job.as_mut().poll(cx);
+        HAS_LIMIT.set(previous);
+        CANCEL_CHAIN.with_borrow_mut(|chain| chain.pop());
+        timer = TIMERS.with_borrow_mut(|timers| timers.pop());
+        result
+    })
+    .await;
+    if let Err(error) = &result
+        && error.code != "SHK-R009"
+    {
+        return result;
+    }
+    check(span)?;
+    if cancelled.get().is_some() {
+        outcome(Err("timeout"), span)
+    } else {
+        outcome(Ok(result?), span)
+    }
+}
+
 pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
     Box::pin(async move {
         let Ok(ms) = u64::try_from(ms) else {
             return outcome(Err("negative timeout"), span);
         };
+        if ms > i64::MAX as u64 / 1_000_000 {
+            return outcome(Err("invalid timeout"), span);
+        }
+        if CLOCK_DEPTH.get() != 0 {
+            return virtual_timeout(ms, job, span).await;
+        }
         let Some(end) = Instant::now().checked_add(Duration::from_millis(ms)) else {
             return outcome(Err("invalid timeout"), span);
         };
@@ -706,14 +784,14 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
                     inner_limit = inner_limit.map(|l| l.min(cap));
                 }
                 (s.limit, s.cleaning, s.cleaning_chain) = (inner_limit, cleaning, cleaning_chain);
-                HAS_LIMIT.set(s.limit.is_some());
+                HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
                 outer
             });
             let result = job.as_mut().poll(cx);
             CURRENT.with_borrow_mut(|s| {
                 (inner_limit, cleaning, cleaning_chain) = (s.limit, s.cleaning, s.cleaning_chain);
                 (s.limit, s.cleaning, s.cleaning_chain) = outer;
-                HAS_LIMIT.set(s.limit.is_some());
+                HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
             });
             result
         })
@@ -821,7 +899,7 @@ fn run_parallel_batch(
         let prev_chain = CANCEL_CHAIN.with_borrow_mut(|c| std::mem::replace(c, chain));
         CURRENT.with_borrow_mut(|s| {
             std::mem::swap(s, &mut state);
-            HAS_LIMIT.set(s.limit.is_some());
+            HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
         });
         let res = if parent_chain.iter().any(|p| p.get().is_some()) || cancel.get().is_some() {
             Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
@@ -830,7 +908,7 @@ fn run_parallel_batch(
         };
         CURRENT.with_borrow_mut(|s| {
             std::mem::swap(s, &mut state);
-            HAS_LIMIT.set(s.limit.is_some());
+            HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
         });
         CANCEL_CHAIN.with_borrow_mut(|c| *c = prev_chain);
         if let Err(ref e) = res
@@ -1135,12 +1213,12 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                 });
                 CURRENT.with_borrow_mut(|s| {
                     std::mem::swap(s, state);
-                    HAS_LIMIT.set(s.limit.is_some());
+                    HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
                 });
                 let result = job.as_mut().poll(cx);
                 CURRENT.with_borrow_mut(|s| {
                     std::mem::swap(s, state);
-                    HAS_LIMIT.set(s.limit.is_some());
+                    HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
                 });
                 if let Poll::Ready(result) = result {
                     first.get_or_insert(i);

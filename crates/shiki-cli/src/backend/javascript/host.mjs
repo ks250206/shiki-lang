@@ -295,9 +295,40 @@ async function replaceFile(host, op, raw, value) {
   }
 }
 
+// Copy the operation map per task, including the clock identity. Parallel
+// jobs inherit their parent's bindings without changing sibling scopes.
+async function handleHost(ctx, span, job, bindings) {
+  const operations = new Map(ctx.operations ?? []);
+  for (const [op, handler] of bindings)
+    operations.set(op, { handler, outer: operations.get(op) });
+  return runJob({ ...ctx, operations }, job, span);
+}
+
+function substituteHost(ctx, op, span, args) {
+  const err = message => variant("Err", [message], span);
+  if (op === "Random.bytes" && (args[0] < 0n || args[0] > 65536n))
+    return err("expected a random byte count of 0..65536");
+  const result = perform(ctx, op, span, args);
+  if (result.tag === "Ok") {
+    if (op === "Task.sleep" && args[0] > 0n) advanceClock(ctx, args[0]);
+    if (op === "Random.bytes" || op === "Fs.read_bytes") {
+      const bytes = result.fields[0];
+      if (bytes.length > 524288) return err("byte limit exceeded");
+      if (bytes.some(b => b < 0n || b > 255n)) return err("byte outside 0..255");
+      if (op === "Random.bytes" && BigInt(bytes.length) !== args[0])
+        return err("random byte count mismatch");
+    }
+  }
+  check(ctx, span);
+  return result;
+}
+
 let hostMonotonicStart;
 async function hostTask(op, span, ctx, ...args) {
   check(ctx, span);
+  if (ctx.operations?.has(op)) return substituteHost(ctx, op, span, args);
+  if (["Uuid.v4", "Random.bytes", "Http.request"].includes(op))
+    fail(span, "SHK-B001", op + " requires a handler on the js target");
   let value;
   try {
     // A deadline or a winning sibling aborts the request (ADR 0172).

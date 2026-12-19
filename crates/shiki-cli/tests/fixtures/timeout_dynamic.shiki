@@ -1,0 +1,17 @@
+fn fake(op: String, db: String, sql: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  if op == "execute" && params == [Some("t"), Some("42")] { Ok((7, [], [])) } else { Ok((0, [], [])) }
+}
+async fn txn() -> Result[Unit, String] effects { Async, Database, Console } {
+  let tx = await Db.begin("db")?
+  println(await Db.execute_in(tx, "update", (true, 42)))
+  println(await Db.commit(tx))
+  println(await Db.rollback(tx))
+  Ok(())
+}
+fn uuid() -> Result[String, String] { Ok("fixed") }
+fn bytes(n: Int) -> Result[Array[Int], String] { Ok(Array.filled(n, 7)) }
+async fn draw() -> Result[Array[Int], String] effects { Async, Random } { await Random.bytes(2) }
+async fn main() effects { Async, Console, Database } {
+  println(await Db.handle(txn(), fake))
+  println(await Random.handle(draw(), uuid, bytes))
+}

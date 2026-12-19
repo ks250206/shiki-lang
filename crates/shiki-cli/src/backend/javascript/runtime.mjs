@@ -296,19 +296,38 @@ async function runJob(ctx, [fn, args], span) {
   check(ctx, span);
   return resumed(ctx, await fn(ctx, ...args), span);
 }
+// Each virtual deadline tracks elapsed sleep on its own clock. Stop at the
+// first deadline so a longer parent survives a shorter child's expiry.
+function advanceClock(ctx, ms) {
+  const frame = ctx.operations.get("Task.sleep");
+  const active = [];
+  for (let s = ctx.scope; s; s = s.parent) {
+    if (s.grace) break;
+    if (s.frame === frame && s.end === undefined) {
+      active.push(s);
+      if (s.remaining < ms) ms = s.remaining;
+    }
+  }
+  for (const s of active) if ((s.remaining -= ms) === 0n) stop(s);
+}
 // `Task.timeout(ms, task)`: Ok(value) or Err("timeout") when the task did
 // not finish in time. Only the deadline of this scope becomes an Err.
 async function timeout(ctx, ms, job, span) {
   if (ms < 0n) return variant("Err", ["negative timeout"], span);
-  const end = clock() + Number(ms);
+  if (ms > 9223372036854775807n / 1000000n) return variant("Err", ["invalid timeout"], span);
+  const frame = ctx.operations?.get("Task.sleep");
+  const scope = frame
+    ? { parent: ctx.scope, frame, remaining: ms, waiters: new Set() }
+    : { parent: ctx.scope, end: clock() + Number(ms) };
+  if (frame && ms === 0n) stop(scope);
   let value, error;
-  try { value = await runJob({ ...ctx, scope: { parent: ctx.scope, end } }, job, span); }
+  try { value = await runJob({ ...ctx, scope }, job, span); }
   catch (e) {
     if (e?.code !== "SHK-R009") throw e;
     error = e;
   }
   check(ctx, span);
-  if (clock() >= end) return variant("Err", ["timeout"], span);
+  if (scope.end !== undefined && clock() >= scope.end) return variant("Err", ["timeout"], span);
   if (error !== undefined) throw error;
   return variant("Ok", [value], span);
 }

@@ -530,6 +530,7 @@ fn verify(args: &[&str]) -> io::Result<bool> {
         },
     )
     .map_err(|d| io::Error::other(d.message))?;
+    let program = shiki_interpreter::prepare_host(program);
     let checked = shiki_interpreter::check(&program).map_err(|d| io::Error::other(d.message))?;
     let ms = ms.parse().map_err(io::Error::other)?;
     Ok(crate::prove::run(

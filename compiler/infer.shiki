@@ -1066,6 +1066,8 @@ fn adopted(st: St, signature: Ty, hint: Option[Ty]) -> St {
 
 fn host_signature(name: String) -> Option[(String, Ty)] {
   let spec = match name {
+    "Db.begin" => ("Database", "fn(String) -> DbTransaction"),
+    "Db.commit" | "Db.rollback" => ("Database", "fn(DbTransaction) -> Unit"),
     "Gc.heap" => ("Async", "fn() -> GcHeap"),
     "Gc.alloc" => ("Async", "fn(GcHeap, String) -> GcRoot"),
     "Gc.get" => ("Async", "fn(GcRoot) -> String"),
@@ -3084,6 +3086,7 @@ fn task(st: St, v: Int) -> Out {
         }
       }
       if ["Task.join", "Task.select", "Task.zip"].contains(n.text) {
+        let args = if n.text == "Task.join" && args.len() == 1 && kind_of(st, args[0]) == Some(ExprKind.Array) { st.arena[args[0]].children } else { args }
         if args.len() < 2 || args.len() > 32 {
           return Err(fail(st, n.span, "SHK-T002", n.text + " expects 2 to 32 tasks"))
         }
@@ -3140,6 +3143,7 @@ fn task(st: St, v: Int) -> Out {
         return apply(st, n, types.function(ps, Ty.TyResult(output, Ty.TyString)), args, false)
       }
       let handlers = match n.text {
+        "Db.handle" => ["Db"],
         "Clock.handle" => ["Clock.now_millis", "Clock.monotonic_nanos", "Task.sleep"],
         "Random.handle" => ["Uuid.v4", "Random.bytes"],
         "Fs.handle_read" => ["Fs.read_text"],
@@ -3154,7 +3158,9 @@ fn task(st: St, v: Int) -> Out {
         let outer = st.allowed
         let mut labels = outer.labels
         for i in 0..<handlers.len() {
-          let (label, ty) = host_signature(handlers[i]).unwrap()
+          let (label, ty) = if handlers[i] == "Db" {
+            ("Database", types.parse("fn(String, String, String, Array[Option[String]]) -> (Int, Array[String], Array[Array[Option[String]]])"))
+          } else { host_signature(handlers[i]).unwrap() }
           if label == "Clock" || label == "Random" { labels = labels.push(label) }
           match ty {
             Ty.TyFn(ps, r, _) => {
@@ -3166,6 +3172,14 @@ fn task(st: St, v: Int) -> Out {
         }
         let (next, t) = task(St { masked: st.masked.concat(handlers), allowed: Row { labels, ..outer }, ..st }, args[0])?
         return Ok((St { masked: st.masked, allowed: outer, ..next }, t))
+      }
+      if ["Db.query", "Db.query_in", "Db.execute", "Db.execute_in"].contains(n.text) {
+        if !st.masked.contains("Db") { require_label(st, "Database", n.span)? }
+        let (st, input) = fresh(st)
+        let (st, row) = fresh(st)
+        let database = if n.text.ends_with("_in") { Ty.TyNamed("DbTransaction", []) } else { Ty.TyString }
+        let result = if n.text.starts_with("Db.query") { Ty.TyArray(row) } else { Ty.TyInt }
+        return apply(st, n, types.function([database, Ty.TyString, input], Ty.TyResult(result, Ty.TyString)), args, false)
       }
       if n.text.starts_with("Ai.") { require_label(st, "LLM", n.span)? }
       if n.text == "Tcp.send" || n.text == "WebSocket.send" {
@@ -3209,7 +3223,7 @@ fn task(st: St, v: Int) -> Out {
       }
       match host_signature(n.text) {
         Some((label, Ty.TyFn(params, result, _))) => {
-          if !st.masked.contains(n.text) { require_label(st, label, n.span)? }
+          if !st.masked.contains(n.text) && !(n.text.starts_with("Db.") && st.masked.contains("Db")) { require_label(st, label, n.span)? }
           return apply(st, n, types.function(params, Ty.TyResult(result, Ty.TyString)), args, true)
         },
         _ => (),

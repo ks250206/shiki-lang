@@ -401,6 +401,7 @@ impl<'a> Machine<'a> {
                 | "Channel.close"
                 | "Task.sleep"
                 | "Task.join"
+                | "Task.zip"
                 | "Task.select"
                 | "Task.timeout"
         ) {
@@ -477,22 +478,23 @@ impl<'a> Machine<'a> {
                     _ => {}
                 }
             }
-            "Task.join" | "Task.select" => {
-                let (item, join) = match t {
-                    Ty::Array(x) => (&**x, true),
-                    Ty::Named(_, ts) => (ts.get(1)?, false),
-                    _ => return None,
-                };
+            "Task.join" | "Task.zip" | "Task.select" => {
                 let mut ids = vec![];
                 let mut start = String::new();
-                for a in args {
+                for (index, a) in args.iter().enumerate() {
+                    let item = match t {
+                        Ty::Array(x) => &**x,
+                        Ty::Named(_, ts) if n.text == "Task.zip" => ts.get(index)?,
+                        Ty::Named(_, ts) => ts.get(1)?,
+                        _ => return None,
+                    };
                     let id = self.spawn(&f.env, a, item)?;
                     start += &format!("pc{id} = 1; ");
                     ids.push(id);
                 }
                 let wait = f.suspend(&start);
                 let ready = wait.resume();
-                if join {
+                if n.text != "Task.select" {
                     let done = ids
                         .iter()
                         .map(|i| format!("pc{i} == -1"))
@@ -503,8 +505,13 @@ impl<'a> Machine<'a> {
                         .map(|i| format!("result{i}"))
                         .collect::<Vec<_>>()
                         .join(",");
+                    let result = if n.text == "Task.zip" {
+                        format!("({values})")
+                    } else {
+                        format!("[{values}]")
+                    };
                     self.groups += &format!(
-                        "if {} && {done} {{ {dst} = [{values}]; {ready} }}\n",
+                        "if {} && {done} {{ {dst} = {result}; {ready} }}\n",
                         wait.queued()
                     );
                 } else {
@@ -518,9 +525,12 @@ impl<'a> Machine<'a> {
                 }
             }
             "Task.timeout" | "Task.sleep" => {
-                let E::Lit(L::Int(ms @ 0..=600000)) = args[0].kind else {
+                // A lifted timeout forwards the caller's literal via a
+                // parameter. Preserve the closed subset's duration bound.
+                let ms = operand(&f.env, &args[0])?.parse::<u32>().ok()?;
+                if ms > 600000 {
                     return None;
-                };
+                }
                 let deadline = self.slot(&Ty::Int)?;
                 let mut start = format!("{deadline} = now + {ms}; ");
                 let mut expired = "Ok(())".to_string();

@@ -289,7 +289,11 @@ fn generate_mode(
     }
     // A program whose only conversions are generic (ADR 0204) has the
     // table of named shapes and no shape of its own.
-    if lower.codecs > 0 || lower.codec_table.is_some() {
+    let database = lower.module.code.contains("dbTask.bind(");
+    if database {
+        lower.module.code.push_str(include_str!("db.mjs"));
+    }
+    if database || lower.codecs > 0 || lower.codec_table.is_some() {
         let names = (0..lower.codecs)
             .map(|i| format!("$codec{i}"))
             .collect::<Vec<_>>()
@@ -1772,7 +1776,14 @@ impl Lower<'_> {
         if let Some(effect) = f.effects.labels.iter().find(|s| {
             !matches!(
                 s.as_str(),
-                "Async" | "Console" | "FileSystem" | "Network" | "Clock" | "State"
+                "Async"
+                    | "Console"
+                    | "FileSystem"
+                    | "Network"
+                    | "Clock"
+                    | "Random"
+                    | "Database"
+                    | "State"
             ) && !self.operations.contains(s.as_str())
         }) {
             return Err(unsupported(span, format!("effect {effect}")));
@@ -2524,6 +2535,18 @@ impl Lower<'_> {
             });
         }
         match n.text.as_str() {
+            "Db.query" | "Db.query_in" | "Db.execute" | "Db.execute_in" | "Db.begin"
+            | "Db.commit" | "Db.rollback" => {
+                let shape = self
+                    .checked
+                    .codec_javascript(n.span, &mut |_| "undefined".into())
+                    .unwrap_or_else(|| "null".into());
+                Ok(format!(
+                    "dbTask.bind(null, {}, {shape}, {})",
+                    quote(&n.text),
+                    site(n.span)
+                ))
+            }
             "Fs.read_text"
             | "Fs.read_bytes"
             | "Fs.list"
@@ -2533,6 +2556,9 @@ impl Lower<'_> {
             | "Fs.replace_bytes"
             | "Fs.create_dir"
             | "Http.get"
+            | "Http.request"
+            | "Uuid.v4"
+            | "Random.bytes"
             | "Cli.args"
             | "Task.sleep"
             | "Clock.now_millis"
@@ -2708,6 +2734,18 @@ impl Lower<'_> {
             return Err(unsupported(e.span, "task expression"));
         };
         let pos = site(e.span);
+        if let Some(ops) = shiki_interpreter::host_operations(&n.text) {
+            self.host = true;
+            let job = self.job(&args[0])?;
+            let mut frames = vec![];
+            for (op, handler) in ops.iter().zip(&args[1..]) {
+                frames.push(format!("[{}, {}]", quote(op), self.expr(handler)?));
+            }
+            return Ok(format!(
+                "[handleHost, [{pos}, {job}, [{}]]]",
+                frames.join(", ")
+            ));
+        }
         match n.text.as_str() {
             "Console.capture" | "Console.handle" => {
                 let job = self.job(&args[0])?;
@@ -2768,7 +2806,7 @@ impl Lower<'_> {
         }
         let pos = site(e.span);
         let mark = self.temps.len();
-        let direct = matches!(&e.kind, ExprKind::Call(n, _) if !matches!(
+        let direct = matches!(&e.kind, ExprKind::Call(n, _) if shiki_interpreter::host_operations(&n.text).is_none() && !matches!(
             n.text.as_str(),
             "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
                 | "Mutex.with" | "Semaphore.with" | "Console.capture" | "Console.handle"

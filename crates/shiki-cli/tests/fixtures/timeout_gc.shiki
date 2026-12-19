@@ -1,0 +1,12 @@
+async fn slow() -> Int effects { Async, Clock } {
+  let result = await Task.sleep(1000)
+  7
+}
+async fn done() -> Int effects { Async } { 9 }
+async fn flag() -> Bool effects { Async } { true }
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.zip(Task.timeout(10, slow()), Task.timeout(1000, flag())))
+  println(await Task.join([Task.timeout(10, slow()), Task.timeout(1000, done())]))
+  println(await Task.timeout(1000, Task.timeout(10, slow())))
+  println(await Task.timeout(10, Task.timeout(1000, slow())))
+}

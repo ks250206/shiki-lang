@@ -5,6 +5,13 @@ mod autodiff;
 mod basics;
 mod bulk;
 mod check;
+mod task_lowering;
+pub use task_lowering::prepare_host;
+/// Operations bound by a task handler, in callback argument order.
+pub fn host_operations(name: &str) -> Option<&'static [&'static str]> {
+    check::effects::substitutions(name)
+}
+
 mod cli;
 mod codec;
 mod coverage;

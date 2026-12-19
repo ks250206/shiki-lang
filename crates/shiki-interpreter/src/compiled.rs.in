@@ -585,7 +585,11 @@ pub fn handled<'a>(frames: Vec<(&'static str, V)>, job: portable::Job<'a>) -> po
                 frames.extend(this.0.iter().cloned());
                 base
             });
-            let result = this.1.as_mut().poll(cx);
+            let result = if this.0.iter().any(|(op, _)| *op == "Task.sleep") {
+                portable::with_clock(|| this.1.as_mut().poll(cx))
+            } else {
+                this.1.as_mut().poll(cx)
+            };
             HANDLERS.with_borrow_mut(|frames| frames.truncate(base));
             result
         }
@@ -611,7 +615,11 @@ pub fn hosted(
             let message = "expected a random byte count of 0..65536";
             return V::variant("Err", vec![V::Lit(Literal::String(message.into()))], span);
         }
+        let sleep = (op == "Task.sleep").then(|| a[0].integer());
         let value = finish(perform(op, a, d, span))?;
+        if let Some(ms) = sleep && matches!(&value, V::Variant(tag, _, _) if tag == "Ok") {
+            portable::advance_clock(ms);
+        }
         // Array[Int] alone cannot enforce the byte contract. These are the
         // limits of `standard::bytes`.
         if matches!(op, "Fs.read_bytes" | "Random.bytes")

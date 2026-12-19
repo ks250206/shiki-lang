@@ -2211,7 +2211,7 @@ fn load_source(
         },
     );
     sources[0].1 = source;
-    result
+    result.map(shiki_interpreter::prepare_host)
 }
 
 fn execute(
