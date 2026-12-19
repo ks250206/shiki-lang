@@ -42,6 +42,79 @@ enum Optimization {
 
 pub mod compiler_host;
 
+// ADR 0309. Compile the same graph and SMT engines into the trusted host.
+// Only the CLI binary uses their editing and certificate commands.
+#[allow(dead_code)]
+mod logic;
+#[allow(dead_code, unused_imports)]
+mod package;
+#[allow(dead_code)]
+mod prove;
+use std::{collections::BTreeMap, io, path::PathBuf};
+#[allow(dead_code)]
+struct Package {
+    src: PathBuf,
+    deps: BTreeMap<String, usize>,
+    snapshot: Option<BTreeMap<String, String>>,
+    #[cfg(not(target_family = "wasm"))]
+    registry: bool,
+}
+#[allow(dead_code)]
+struct Project {
+    entry: PathBuf,
+    packages: Vec<Package>,
+    /// The generated entry of a directory without shiki.toml, which imports
+    /// every module in it.
+    source: Option<String>,
+    /// A single file run on its own, outside any package it may sit in.
+    loose: bool,
+    /// The modules of the entry's package that `check` and `test` load
+    /// besides those its imports reach.
+    extra: Vec<String>,
+}
+#[allow(dead_code)]
+/// The weakest evidence `--proof-terms` accepts for an obligation (ADR 0095).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Trust {
+    /// Only the arithmetic kernel's own certificates (ADR 0052).
+    #[default]
+    Kernel,
+    /// Also Lean-checked statements and independently replayed solver proofs.
+    Checked,
+    /// Also unsat answers of the selected solvers.
+    Solver,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+struct ProofOptions {
+    strict: bool,
+    terms: bool,
+    lean: bool,
+    emit: bool,
+    replay: Option<String>,
+    trust: Trust,
+    trust_set: bool,
+    /// Solvers asked for solver-trusted answers; all available must agree.
+    solvers: Option<Vec<String>>,
+}
+
+pub(crate) fn output_file(dir: &Path, mode: u32) -> io::Result<tempfile::NamedTempFile> {
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(fs::Permissions::from_mode(mode));
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = {
+        let _ = mode;
+        tempfile::Builder::new()
+    };
+    builder.tempfile_in(dir)
+}
+
 type Failure = (i64, String);
 
 fn write(dir: &Path, name: &str, data: &[u8]) -> Result<(), Failure> {
@@ -165,6 +238,12 @@ pub unsafe extern "C" fn shiki_emit_v1(path: *const i64, n: usize) -> i64 {
             status
         }
     }
+}
+
+// The host exposes logic::report only. The CLI-only command dispatch shares
+// this usage exit status.
+fn usage() -> std::process::ExitCode {
+    std::process::ExitCode::from(2)
 }
 
 #[cfg(test)]

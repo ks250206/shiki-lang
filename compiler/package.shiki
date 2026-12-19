@@ -1,0 +1,40 @@
+module package
+
+// The host validates TOML, local pins and cycles with the Stage 0 graph.
+// The self-hosted loader traverses imports, keeping logical names separate.
+pub struct Graph {
+  pub entry: String,
+  pub roots: Map[String, String],
+}
+
+pub async fn open(path: String, locked: Bool) -> Result[Graph, String] effects { Async, FileSystem } {
+  let mut roots: Map[String, String] = Map.new()
+  if path == "-" || path.ends_with(".shiki") {
+    return Ok(Graph { entry: path, roots })
+  }
+  let normal = path.replace("\\", "/")
+  let dir = if normal == "shiki.toml" { "." } else if normal.ends_with("/shiki.toml") { normal.substring(0, normal.len() - 10).unwrap() } else { path }
+  let rows = await Fs.list(if locked { "\0locked:" + dir } else { "\0graph:" + dir })?
+  let mut i = 1
+  while i < rows.len() {
+    if rows[i].starts_with("snapshot:") || rows[i].starts_with("pinned:") {
+      roots = roots.insert(rows[i], rows[i + 1])
+      i += 2
+      continue
+    }
+    if roots.get(rows[i]).unwrap_or(rows[i + 1] + "/") != rows[i + 1] + "/" {
+      return Err("ambiguous dependency alias " + rows[i])
+    }
+    roots = roots.insert(rows[i], rows[i + 1].replace("\\", "/") + "/")
+    i += 2
+  }
+  Ok(Graph { entry: rows[0], roots })
+}
+
+pub fn module_base(roots: Map[String, String], key: String, base: String) -> (String, String) {
+  let first = key.split(".")[0]
+  match roots.get(base + first) {
+    Some(dir) => (dir, if key == first { "lib" } else { key.substring(first.len() + 1, key.len()).unwrap().replace(".", "/") }),
+    None => (base, key.replace(".", "/")),
+  }
+}
