@@ -242,6 +242,21 @@ mod tests {
     }
 
     #[test]
+    fn bindings_preflight_the_entry_then_use_the_host() {
+        for flags in [
+            "--target js --bindings typescript",
+            "--bindings=python",
+            "--bindings rust",
+            "--bindings csharp",
+            "--target=wit",
+        ] {
+            let (args, preflight) = route(&format!("build {flags} -o out lib.shiki")).unwrap();
+            assert!(preflight);
+            assert_eq!(args, ["check", "lib.shiki"]);
+        }
+    }
+
+    #[test]
     fn proof_values_are_never_entries() {
         for option in ["--trust checked", "--solver z3", "--certificate proof.json"] {
             for flag in [option.to_string(), option.replace(' ', "=")] {

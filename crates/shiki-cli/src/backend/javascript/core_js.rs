@@ -101,6 +101,21 @@ fn emit(
             return Ok(Err(d));
         }
     }
+    for (path, span) in std::mem::take(&mut m.binding_ctors) {
+        let ctor = format!("{path}@try_from");
+        let id = p
+            .functions
+            .iter()
+            .position(|g| g.signature.item.name == ctor && g.declaration.is_none())
+            .ok_or(Unsupported {
+                span,
+                feature: "boundary constructor",
+            })?;
+        m.line(
+            span,
+            format!("bindingTypes.get({}).ctor = $f{id};", quote(&path)),
+        );
+    }
     Ok(Ok(m))
 }
 struct Emitter<'a> {

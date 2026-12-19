@@ -2822,6 +2822,48 @@ function method(ctx, v, op, args, bits, span) {
 // The sole import mechanism is a typed callback passed to a public function.
 // Data and callbacks are copied/wrapped in both directions. Internal tagged
 // values, array buffers and the call context never escape to JavaScript.
+const bindingTypes = new Map();
+const bindingPath = new WeakSet();
+function fromNamed(path, value) {
+  const schema = bindingTypes.get(path);
+  if (!value || typeof value !== "object" || Array.isArray(value) || bindingPath.has(value))
+    throw new TypeError("invalid Shiki " + path);
+  bindingPath.add(value);
+  try {
+    if (schema.fields) {
+      const fields = Object.create(null), args = [];
+      for (const [key, field, type] of schema.fields) {
+        if (!Object.hasOwn(value, key)) throw new TypeError("missing " + path + "." + key);
+        fields[field] = fromJS(type, value[key]);
+        args.push(fields[field]);
+      }
+      if (!schema.ctor) return record(path, fields, "argument");
+      const result = schema.ctor(root(), ...args);
+      if (result.tag !== "Ok") throw new TypeError(path + " constructor rejected input");
+      return result.fields[0];
+    }
+    const tag = Object.hasOwn(value, "tag") && value.tag;
+    const entry = schema.cases.find(([name]) => name === tag);
+    if (!entry || Object.hasOwn(value, "value") !== (entry[2].length !== 0))
+      throw new TypeError("invalid case of " + path);
+    const [, linked, types] = entry;
+    const args = types.length === 0 ? [] : types.length === 1 ? [value.value] : value.value;
+    if (!Array.isArray(args) || args.length !== types.length)
+      throw new TypeError("invalid payload of " + tag);
+    return variant(linked, types.map((t, i) => fromJS(t, args[i])), "argument");
+  } finally {
+    bindingPath.delete(value);
+  }
+}
+function toNamed(path, value) {
+  const schema = bindingTypes.get(path);
+  if (schema.fields)
+    return Object.fromEntries(schema.fields.map(([key, field, t]) => [key, toJS(t, value.fields[field])]));
+  const [tag, , types] = schema.cases.find(([, linked]) => linked === value.tag);
+  if (!types.length) return { tag };
+  const args = types.map((t, i) => toJS(t, value.fields[i]));
+  return { tag, value: types.length === 1 ? args[0] : args };
+}
 function fromJS(type, value) {
   if (typeof type === "number") {
     if (typeof value === "number") {
@@ -2861,6 +2903,14 @@ function fromJS(type, value) {
         return construct(type, Array.from({length: data.length}, (_, i) => fromJS("F64", data[i])), false, "argument");
       break;
     }
+    case "named": return fromNamed(type[1], value);
+    case "map": {
+      const pairs = Array.from(Map.prototype.entries.call(value), ([k, v]) =>
+        ({ fields: [fromJS(type[1], k), fromJS(type[2], v)] }));
+      return mapFromPairs(pairs, "argument");
+    }
+    case "set":
+      return setFromItems(Array.from(Set.prototype.values.call(value), k => fromJS(type[1], k)), "argument");
     case "iterator": case "array":
       if (Array.isArray(value)) {
         const copy = array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
@@ -2900,6 +2950,9 @@ function toJS(type, value) {
     case "iterator": return { *[Symbol.iterator]() {
       for (const item of iterable(value, root())) yield toJS(type[1], item);
     }};
+    case "named": return toNamed(type[1], value);
+    case "map": return new Map(Array.from(value, ([k, v]) => [toJS(type[1], k), toJS(type[2], v)]));
+    case "set": return new Set(Array.from(value, k => toJS(type[1], k)));
     case "array": return value.map(x => toJS(type[1], x));
     case "tuple": return type[1].map((t,i) => toJS(t, value.fields[i]));
     case "option": case "result":

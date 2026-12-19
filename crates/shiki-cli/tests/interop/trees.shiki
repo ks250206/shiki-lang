@@ -1,0 +1,13 @@
+pub struct User {
+  pub id: U128
+  pub name: String
+  invariant !name.is_empty()
+}
+pub enum Tree { Leaf(User), Pair(Tree, Tree), Empty, Label { text: String, count: Int } }
+pub enum Color { Red, Green }
+pub fn tree(x: Option[Tree]) -> Option[Tree] { x }
+pub fn users(x: Map[String, Array[User]]) -> Map[String, Array[User]] { x }
+pub fn groups(x: Result[Set[Int], Color]) -> Result[Set[Int], Color] { x }
+pub fn pairs(x: Map[(Int, Int), String]) -> Map[(Int, Int), String] { x }
+pub fn signed(x: I128) -> I128 { x }
+pub fn halves(x: (F16, BF16)) -> (F16, BF16) { x }

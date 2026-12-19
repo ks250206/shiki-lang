@@ -2,6 +2,13 @@ use super::*;
 
 fn python_type(ty: &Ty) -> serde_json::Value {
     match ty {
+        Ty::Fixed(w) => json!(["fixed", w.suffix()]),
+        Ty::Narrow(Dtype::F16 | Dtype::BF16) => json!(["half"]),
+        Ty::Named(n, ts) if n == TUPLE => {
+            json!(["tuple", ts.iter().map(python_type).collect::<Vec<_>>()])
+        }
+        Ty::Map(k, v) => json!(["array", ["tuple", [python_type(k), python_type(v)]]]),
+        Ty::Set(t) => json!(["array", python_type(t)]),
         Ty::Int => json!("i64"),
         Ty::Bool => json!("bool"),
         Ty::F64 => json!("f64"),
@@ -20,19 +27,32 @@ fn python_type(ty: &Ty) -> serde_json::Value {
 
 fn python_annotation(ty: &Ty) -> String {
     match ty {
-        Ty::Int => "_b.int".into(),
+        Ty::Named(n, ts) if n == TUPLE => format!(
+            "_b.tuple[{}]",
+            ts.iter()
+                .map(python_annotation)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Ty::Map(k, v) => format!(
+            "_b.list[_b.tuple[{}, {}]]",
+            python_annotation(k),
+            python_annotation(v)
+        ),
+        Ty::Int | Ty::Fixed(_) => "_b.int".into(),
         Ty::Bool => "_b.bool".into(),
-        Ty::F64 | Ty::Narrow(Dtype::F32) => "_b.float".into(),
+        Ty::F64 | Ty::Narrow(_) => "_b.float".into(),
         Ty::Unit => "None".into(),
+        Ty::Numeric(_) => "_b.object".into(),
         Ty::Char | Ty::String => "_b.str".into(),
-        Ty::Array(t) => format!("_b.list[{}]", python_annotation(t)),
+        Ty::Set(t) | Ty::Array(t) => format!("_b.list[{}]", python_annotation(t)),
         Ty::Option(t) => format!("_Optional[Some[{}]]", python_annotation(t)),
         Ty::Result(ok, err) => format!(
             "_Union[Ok[{}], Err[{}]]",
             python_annotation(ok),
             python_annotation(err)
         ),
-        Ty::Named(name, _) => local(name).into(),
+        Ty::Named(name, _) => local(name),
         _ => unreachable!("validated field"),
     }
 }
@@ -112,7 +132,16 @@ fn python_types(module: &mut String, defs: &[Adt]) -> Fallible<()> {
 fn encoded(t: &Ty) -> bool {
     matches!(
         t,
-        Ty::Named(..) | Ty::Char | Ty::Array(_) | Ty::String | Ty::Option(_) | Ty::Result(..)
+        Ty::Fixed(_)
+            | Ty::Narrow(Dtype::F16 | Dtype::BF16)
+            | Ty::Set(_)
+            | Ty::Map(..)
+            | Ty::Named(..)
+            | Ty::Char
+            | Ty::Array(_)
+            | Ty::String
+            | Ty::Option(_)
+            | Ty::Result(..)
     )
 }
 
@@ -127,7 +156,7 @@ fn validate(f: &Export<'_>, python: bool) -> Fallible<()> {
 }
 
 fn rust_api(source: &mut String, api: &[Export<'_>], defs: &[Adt], python: bool) {
-    source.push_str("pub mod api {\nuse super::{dlpack, Bridge, Dtype};\n");
+    source.push_str("pub mod api {\nuse super::{dlpack, Dtype};\n");
     native_types(source, defs, python);
     for f in api {
         writeln!(
@@ -160,7 +189,6 @@ fn ffi_type(t: &Ty) -> String {
 
 fn python_ffi(source: &mut String, module: &mut String, api: &[Export<'_>]) {
     source.push_str(include_str!("foreign.rs.in"));
-    source.push_str(include_str!("wire.rs.in"));
     source.push_str(include_str!("python.rs.in"));
     for (index, f) in api.iter().enumerate() {
         let symbol = format!("shiki_call_{index}");
@@ -216,9 +244,16 @@ fn python_ffi(source: &mut String, module: &mut String, api: &[Export<'_>]) {
         )
         .unwrap();
         let params = f.params.iter().map(python_type).collect::<Vec<_>>();
+        let inputs = f
+            .params
+            .iter()
+            .map(python_annotation)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let output = python_annotation(f.result);
         writeln!(
             module,
-            "{} = _bind({:?}, {symbol:?}, {}, {})",
+            "{}: _Callable[[{inputs}], {output}] = _bind({:?}, {symbol:?}, {}, {})",
             f.name,
             f.name,
             json!(params),
@@ -236,6 +271,15 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], python: bool) -> 
     source.push_str(include_str!("native.rs.in"));
     source.push_str(include_str!("dlpack.rs.in"));
     let defs = adts(checked, api)?;
+    source.push_str(if python {
+        "pub type HostHalf = f64;\n"
+    } else {
+        "pub type HostHalf = f32;\n"
+    });
+    if python {
+        source.push_str(include_str!("wire.rs.in"));
+    }
+    tuples(&mut source, api, &defs, python);
     rust_api(&mut source, api, &defs, python);
     if !python {
         return Ok((source.into_bytes(), None));

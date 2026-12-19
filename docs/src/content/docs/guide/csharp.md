@@ -85,6 +85,10 @@ if (review([]) is Result<Reading, string>.Err problem)
 | Shiki | C# |
 | --- | --- |
 | `Int`、`I64` | `long` |
+| `I8`、`I16`、`I32`、`I128` | `sbyte`、`short`、`int`、`Int128` |
+| `U8`、`U16`、`U32`、`U64`、`U128` | `byte`、`ushort`、`uint`、`ulong`、`UInt128` |
+| `(A, B)`、`Map[K, V]`、`Set[T]` | `(A, B)`、`(K, V)[]`、`T[]` |
+| `F16`、`BF16` | `float`（入力時に丸める） |
 | `F32`、`F64` | `float`、`double` |
 | `Bool` | `bool` |
 | `Char` | `System.Text.Rune` |

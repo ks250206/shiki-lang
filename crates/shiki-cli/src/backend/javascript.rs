@@ -66,6 +66,8 @@ struct Module {
     code: String,
     positions: Vec<Span>,
     declarations: String,
+    binding_types: Vec<(String, shiki_interpreter::Ty)>,
+    binding_ctors: Vec<(String, Span)>,
     exports: Vec<String>,
     /// The name of each exported function, for its `///` documentation.
     export_spans: Vec<Span>,
@@ -84,6 +86,8 @@ impl Module {
             code: RUNTIME.to_owned(),
             positions: vec![],
             declarations: bindings::TYPES.into(),
+            binding_types: vec![],
+            binding_ctors: vec![],
             exports: vec![],
             export_spans: vec![],
             main: None,

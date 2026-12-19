@@ -1,6 +1,6 @@
 // Boundary conversions use the compiler's checked signature. Internal
 // Value layout and allocation ownership never cross the foreign ABI.
-trait Bridge: Sized {
+trait Bridge<M = ()>: Sized {
     fn into_value(self) -> V;
     fn from_value(value: V) -> Self;
 }
@@ -45,7 +45,7 @@ impl Bridge for f32 {
     }
 }
 
-impl<T: Bridge> Bridge for Vec<T> {
+impl<M,T: Bridge<M>> Bridge<Vec<M>> for Vec<T> {
     fn into_value(self) -> V {
         must(V::array(
             self.into_iter().map(T::into_value).collect(),
@@ -60,7 +60,7 @@ impl<T: Bridge> Bridge for Vec<T> {
     }
 }
 
-impl<T: Bridge> Bridge for Option<T> {
+impl<M,T: Bridge<M>> Bridge<Option<M>> for Option<T> {
     fn into_value(self) -> V {
         let tag = if self.is_some() { "Some" } else { "None" };
         must(V::variant(
@@ -74,7 +74,7 @@ impl<T: Bridge> Bridge for Option<T> {
     }
 }
 
-impl<T: Bridge, E: Bridge> Bridge for Result<T, E> {
+impl<M,N,T: Bridge<M>, E: Bridge<N>> Bridge<Result<M,N>> for Result<T, E> {
     fn into_value(self) -> V {
         let (tag, item) = match self {
             Ok(v) => ("Ok", v.into_value()),
@@ -90,4 +90,86 @@ impl<T: Bridge, E: Bridge> Bridge for Result<T, E> {
             Err(E::from_value(item))
         }
     }
+}
+
+pub struct AsI128;
+pub struct AsU128;
+pub struct AsF16;
+pub struct AsBF16;
+macro_rules! fixed_bridge {
+    ($t:ty, $tag:ident, $marker:ty) => {
+        impl Bridge<$marker> for $t {
+            fn into_value(self) -> V { V::Lit(Literal::Fixed(Box::new(Fixed::$tag(self)))) }
+            fn from_value(value: V) -> Self {
+                let V::Lit(Literal::Fixed(x)) = value else { unreachable!() };
+                let Fixed::$tag(n) = *x else { unreachable!() };
+                n
+            }
+        }
+    };
+}
+fixed_bridge!(i8,I8,());
+fixed_bridge!(i16,I16,());
+fixed_bridge!(i32,I32,());
+fixed_bridge!(u8,U8,());
+fixed_bridge!(u16,U16,());
+fixed_bridge!(u32,U32,());
+fixed_bridge!(u64,U64,());
+fixed_bridge!(i128,I128,AsI128);
+fixed_bridge!(u128,U128,AsU128);
+
+macro_rules! half_bridge {
+    ($tag:ident, $marker:ty) => {
+        impl Bridge<$marker> for HostHalf {
+            fn into_value(self) -> V {
+                V::Lit(Literal::Narrow(Dtype::$tag, Dtype::$tag.round(self as f64)))
+            }
+            fn from_value(value: V) -> Self {
+                let V::Lit(Literal::Narrow(Dtype::$tag,x)) = value else { unreachable!() };
+                x as Self
+            }
+        }
+    };
+}
+half_bridge!(F16,AsF16);
+half_bridge!(BF16,AsBF16);
+
+pub struct AsMap<K,V>(std::marker::PhantomData<(K,V)>);
+pub struct AsSet<K>(std::marker::PhantomData<K>);
+impl<M,N,K:Bridge<M>,T:Bridge<N>> Bridge<AsMap<M,N>> for Vec<(K,T)> {
+    fn into_value(self) -> V {
+        let mut map = V::Map(Default::default(),1);
+        for (k,v) in self {
+            must(map.map_insert_in_place(k.into_value(),v.into_value(),Span::default()));
+        }
+        map
+    }
+    fn from_value(value: V) -> Self {
+        let V::Map(map,_) = value else { unreachable!() };
+        map.iter().map(|(k,v)| (K::from_value(k.value()),T::from_value(v.clone()))).collect()
+    }
+}
+impl<M,K:Bridge<M>> Bridge<AsSet<M>> for Vec<K> {
+    fn into_value(self) -> V {
+        let mut set = V::Set(Default::default());
+        for k in self { set.set_mutate_in_place("insert",k.into_value()); }
+        set
+    }
+    fn from_value(value: V) -> Self {
+        let V::Set(set) = value else { unreachable!() };
+        set.iter().map(|k| K::from_value(k.value())).collect()
+    }
+}
+
+macro_rules! tuple_bridge {
+    ($($i:tt $t:ident $m:ident),+) => {
+        impl<$($m,$t:Bridge<$m>),+> Bridge<($($m,)+)> for ($($t,)+) {
+            fn into_value(self) -> V {
+                must(V::variant("@tuple",vec![$(self.$i.into_value()),+],Span::default()))
+            }
+            fn from_value(value: V) -> Self {
+                ($($t::from_value(part(&value,$i).clone()),)+)
+            }
+        }
+    };
 }

@@ -208,6 +208,8 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], path: &Path) -> F
     source.push_str(include_str!("foreign.rs.in"));
     source.push_str(include_str!("csharp.rs.in"));
     source.push_str(include_str!("wire.rs.in"));
+    source.push_str("pub type HostHalf = f32;\n");
+    tuples(&mut source, api, &defs, true);
     source.push_str("mod api {\n");
     native_types(&mut source, &defs, true);
     source.push_str("}\n");

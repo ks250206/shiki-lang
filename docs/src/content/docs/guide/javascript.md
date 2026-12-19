@@ -92,6 +92,9 @@ console.log(await energy(Promise.resolve(3n), 4n));
 | `Tensor` | `{ dtype, shape, data }` | 同じ形式のコピー |
 | `String` / `Char` | 有効な文字列 / Unicode スカラー値 1 個 | `string` |
 | `Unit` | `undefined` | `undefined` |
+| 公開構造体 | 公開フィールドを持つオブジェクト | 読み取り専用のインターフェース |
+| 公開列挙型 | `{tag: "Empty"}`、`{tag: "Pair", value: [a, b]}` など | 同じ形式。名前付きフィールドは `value` 内のオブジェクト |
+| `Map[K, V]` / `Set[T]` | `Map` / `Set` | コピーした `ReadonlyMap` / `ReadonlySet` |
 | 配列、タプル | 各要素の型が一致する配列 | 新しい配列 |
 | `Option[T]` | 右の形式、`null`、`undefined` | `{tag: "Some", value}` / `{tag: "None"}` |
 | `Result[T, E]` | 右の形式 | `{tag: "Ok", value}` / `{tag: "Err", error}` |

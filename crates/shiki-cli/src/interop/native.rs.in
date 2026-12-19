@@ -18,3 +18,5 @@ fn boundary<T>(call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         }
     }
 }
+pub type HostI128 = i128;
+pub type HostU128 = u128;

@@ -203,6 +203,15 @@ fn generate_mode(
             bindings::export(&mut lower.module, checked, f, &id, name)?;
         }
     }
+    for (path, span) in std::mem::take(&mut lower.module.binding_ctors) {
+        let id = lower
+            .reference(&format!("{path}@try_from"), span)
+            .ok_or_else(|| unsupported(span, "missing boundary constructor"))?;
+        lower.module.line(
+            span,
+            format!("bindingTypes.get({}).ctor = {id};", quote(&path)),
+        );
+    }
     // Methods in imported modules follow the same rule: an `impl` there may
     // also wrap host operations this target cannot run, so lower a method only
     // once emitted code calls it. Methods of the program itself are lowered.

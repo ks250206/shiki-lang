@@ -40,7 +40,16 @@ macro_rules! number_wire {
         }
     };
 }
+number_wire!(i8);
+number_wire!(i16);
+number_wire!(i32);
+number_wire!(i128);
+number_wire!(u8);
+number_wire!(u16);
 number_wire!(u32);
+number_wire!(u64);
+number_wire!(u128);
+
 number_wire!(i64);
 number_wire!(f32);
 number_wire!(f64);
@@ -126,4 +135,16 @@ impl<T: Wire, E: Wire> Wire for Result<T, E> {
             Err(e) => e.write(out),
         }
     }
+}
+
+macro_rules! tuple_wire {
+    ($($i:tt $t:ident $m:ident),+) => {
+        impl<$($t:Wire),+> Wire for ($($t,)+) {
+            fn read(input:&mut &[u8]) -> Result<Self,String> { Ok(($($t::read(input)?,)+)) }
+            fn write(&self,out:&mut Vec<u8>) -> Result<(),String> {
+                $(self.$i.write(out)?;)+
+                Ok(())
+            }
+        }
+    };
 }

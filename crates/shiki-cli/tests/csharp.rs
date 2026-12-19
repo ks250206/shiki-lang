@@ -74,11 +74,7 @@ fn unsupported_signatures_and_targets_preserve_existing_files() {
         "fn private_fn() {}",
         "pub fn id[T](x: T) -> T { x }",
         "pub fn log() effects { Console } { println(42) }",
-        "pub fn identity(x: Option[Set[Int]]) -> Option[Set[Int]] { x }",
-        "pub fn sets(xs: Array[Set[Int]]) -> Array[Set[Int]] { xs }",
         "pub fn matrix(x: Tensor[F32, 2]) -> Tensor[F32, 2] { x }",
-        "pub fn narrow(x: F16) -> F16 { x }",
-        "pub fn answer() -> Result[Int, Set[Int]] { Ok(1) }",
     ] {
         fs::write(dir.join("input.shiki"), source).unwrap();
         let out = build(dir, "input.shiki", &["-o", "keep.cs"]);

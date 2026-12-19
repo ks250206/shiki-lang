@@ -125,7 +125,7 @@ pub(super) fn has_host(f: &Function) -> bool {
         })
 }
 
-fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
+fn binding(module: &mut Module, checked: &Checked<'_>, ty: &Ty, span: Span) -> Fallible<Binding> {
     let scalar = |shape: &str, ty: &str| Binding {
         shape: json!(shape),
         input: ty.into(),
@@ -165,8 +165,25 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
                 output: ty,
             }
         }
+        Ty::Map(k, v) => {
+            let k = binding(module, checked, k, span)?;
+            let v = binding(module, checked, v, span)?;
+            Binding {
+                shape: json!(["map", k.shape, v.shape]),
+                input: format!("ReadonlyMap<{}, {}>", k.input, v.input),
+                output: format!("ReadonlyMap<{}, {}>", k.output, v.output),
+            }
+        }
+        Ty::Set(t) => {
+            let e = binding(module, checked, t, span)?;
+            Binding {
+                shape: json!(["set", e.shape]),
+                input: format!("ReadonlySet<{}>", e.input),
+                output: format!("ReadonlySet<{}>", e.output),
+            }
+        }
         Ty::Iterator(elem) => {
-            let elem = binding(elem, span)?;
+            let elem = binding(module, checked, elem, span)?;
             Binding {
                 shape: json!(["iterator", elem.shape]),
                 input: format!("ReadonlyArray<{}>", elem.input),
@@ -174,7 +191,7 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
             }
         }
         Ty::Array(elem) => {
-            let elem = binding(elem, span)?;
+            let elem = binding(module, checked, elem, span)?;
             Binding {
                 shape: json!(["array", elem.shape]),
                 input: format!("ReadonlyArray<{}>", elem.input),
@@ -182,7 +199,7 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
             }
         }
         Ty::Option(elem) => {
-            let elem = binding(elem, span)?;
+            let elem = binding(module, checked, elem, span)?;
             Binding {
                 shape: json!(["option", elem.shape]),
                 input: format!("Option<{}> | null | undefined", elem.input),
@@ -190,8 +207,8 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
             }
         }
         Ty::Result(ok, error) => {
-            let a = binding(ok, span)?;
-            let b = binding(error, span)?;
+            let a = binding(module, checked, ok, span)?;
+            let b = binding(module, checked, error, span)?;
             Binding {
                 shape: json!(["result", a.shape, b.shape]),
                 input: format!("Result<{}, {}>", a.input, b.input),
@@ -201,7 +218,7 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
         Ty::Named(n, parts) if n == TUPLE => {
             let fields = parts
                 .iter()
-                .map(|t| binding(t, span))
+                .map(|t| binding(module, checked, t, span))
                 .collect::<Fallible<Vec<_>>>()?;
             let shapes = fields.iter().map(|b| &b.shape).collect::<Vec<_>>();
             let tuple = |input| {
@@ -217,13 +234,14 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
                 output: tuple(false),
             }
         }
+        Ty::Named(path, _) => named(module, checked, ty, path, span)?,
         Ty::Function(parts, result, row) if row.is_empty() => {
             let args = parts
                 .iter()
-                .map(|t| binding(t, span))
+                .map(|t| binding(module, checked, t, span))
                 .collect::<Fallible<Vec<_>>>()?;
             let shapes = args.iter().map(|b| &b.shape).collect::<Vec<_>>();
-            let result = binding(result, span)?;
+            let result = binding(module, checked, result, span)?;
             Binding {
                 shape: json!(["function", shapes, result.shape]),
                 input: format!(
@@ -240,6 +258,143 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
         }
         _ => return Err(unsupported(span, format!("public binding for {ty}"))),
     })
+}
+
+// Register the name before descending so recursive enums have finite schemas.
+// Input and output differ for integer, option and callback fields.
+fn named(
+    module: &mut Module,
+    checked: &Checked<'_>,
+    ty: &Ty,
+    path: &str,
+    span: Span,
+) -> Fallible<Binding> {
+    let name = path.rsplit("::").next().unwrap().replace('@', "$");
+    let input = format!("{name}Input");
+    let reference = Binding {
+        shape: json!(["named", path]),
+        input: input.clone(),
+        output: name.clone(),
+    };
+    for (prev, t) in &module.binding_types {
+        if t == ty {
+            return Ok(reference);
+        }
+        if prev == &name || prev == &input || format!("{prev}Input") == name {
+            return Err(unsupported(span, format!("ambiguous binding name {name}")));
+        }
+    }
+    if matches!(
+        name.as_str(),
+        "ReadonlyMap"
+            | "ReadonlySet"
+            | "ReadonlyArray"
+            | "Iterable"
+            | "Promise"
+            | "PromiseLike"
+            | "Option"
+            | "Result"
+    ) || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+    {
+        return Err(unsupported(
+            span,
+            format!("unsupported binding name {name}"),
+        ));
+    }
+    module.binding_types.push((name.clone(), ty.clone()));
+    let mut schema = vec![];
+    if let Some((fields, guarded)) = checked.binding_record(ty) {
+        if checked.record_has_private_fields(ty) {
+            return Err(unsupported(
+                span,
+                format!("boundary record {name} has private fields"),
+            ));
+        }
+        let mut inputs = String::new();
+        let mut outputs = String::new();
+        for (field, t) in fields {
+            let key = if field == "@inner" { "value" } else { &field };
+            let b = binding(module, checked, &t, span)?;
+            writeln!(inputs, "  readonly {key}: {};", b.input).unwrap();
+            writeln!(outputs, "  readonly {key}: {};", b.output).unwrap();
+            schema.push(json!([key, field, b.shape]));
+        }
+        if guarded {
+            module.binding_ctors.push((path.into(), span));
+        }
+        writeln!(
+            module.declarations,
+            "export interface {name} {{\n{outputs}}}\nexport interface {input} {{\n{inputs}}}"
+        )
+        .unwrap();
+        module.line(
+            span,
+            format!(
+                "bindingTypes.set({}, {{ fields: {} }});",
+                quote(path),
+                json!(schema)
+            ),
+        );
+    } else if let Some(cases) = checked.enum_variants(ty) {
+        let mut inputs = vec![];
+        let mut outputs = vec![];
+        for (linked, ts) in cases {
+            let tag = shiki_syntax::variant_name(&linked);
+            let parts = ts
+                .iter()
+                .map(|t| binding(module, checked, t, span))
+                .collect::<Fallible<Vec<_>>>()?;
+            let case = |input: bool| {
+                let types = parts
+                    .iter()
+                    .map(|b| {
+                        if input {
+                            b.input.as_str()
+                        } else {
+                            b.output.as_str()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let payload = match types.as_slice() {
+                    [] => String::new(),
+                    [one] => format!("; readonly value: {one}"),
+                    _ => format!("; readonly value: readonly [{}]", types.join(", ")),
+                };
+                format!("{{ readonly tag: {}{payload} }}", quote(tag))
+            };
+            inputs.push(case(true));
+            outputs.push(case(false));
+            schema.push(json!([
+                tag,
+                linked,
+                parts.iter().map(|p| &p.shape).collect::<Vec<_>>()
+            ]));
+        }
+        if schema.is_empty() {
+            return Err(unsupported(span, "empty boundary enum"));
+        }
+        writeln!(
+            module.declarations,
+            "export type {name} = {};\nexport type {input} = {};",
+            outputs.join(" | "),
+            inputs.join(" | ")
+        )
+        .unwrap();
+        module.line(
+            span,
+            format!(
+                "bindingTypes.set({}, {{ cases: {} }});",
+                quote(path),
+                json!(schema)
+            ),
+        );
+    } else {
+        return Err(unsupported(span, format!("public binding for {ty}")));
+    }
+    Ok(reference)
 }
 
 pub(super) fn export(
@@ -274,7 +429,7 @@ pub(super) fn export(
     };
     let args = parts
         .iter()
-        .map(|t| binding(t, span))
+        .map(|t| binding(module, checked, t, span))
         .collect::<Fallible<Vec<_>>>()?;
     let shapes = args.iter().map(|b| &b.shape).collect::<Vec<_>>();
     if name == "main" {
@@ -300,12 +455,28 @@ pub(super) fn export(
         module.main_async = host || f.asynchronous;
         let wait = if module.main_async { "await " } else { "" };
         module.main = Some(format!("const status = {wait}{call};{failure}"));
-        // A result without a JavaScript view keeps main out of the exports.
-        if binding(result, span).is_err() {
+    }
+    // An unsupported main result skips export. Roll back any declarations
+    // registered while descending, including incomplete recursive schemas.
+    let checkpoint = (
+        module.binding_types.len(),
+        module.binding_ctors.len(),
+        module.declarations.len(),
+        module.code.len(),
+        module.positions.len(),
+    );
+    let result = match binding(module, checked, result, span) {
+        Ok(b) => b,
+        Err(_) if name == "main" => {
+            module.binding_types.truncate(checkpoint.0);
+            module.binding_ctors.truncate(checkpoint.1);
+            module.declarations.truncate(checkpoint.2);
+            module.code.truncate(checkpoint.3);
+            module.positions.truncate(checkpoint.4);
             return Ok(());
         }
-    }
-    let result = binding(result, span)?;
+        Err(e) => return Err(e),
+    };
     let api = format!("$api{}", module.exports.len());
     let signature = json!([shapes, result.shape]);
     let asynchronous = f.asynchronous;

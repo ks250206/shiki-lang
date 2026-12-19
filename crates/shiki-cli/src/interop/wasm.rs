@@ -14,10 +14,20 @@ fn wit_type(ty: &Ty) -> Option<String> {
         Ty::Int => "s64".into(),
         Ty::Bool => "bool".into(),
         Ty::F64 => "f64".into(),
-        Ty::Narrow(Dtype::F32) => "f32".into(),
+        Ty::Fixed(Width::I128 | Width::U128) => "tuple<u64, u64>".into(),
+        Ty::Fixed(w) => w.suffix().replace('i', "s"),
+        Ty::Named(n, ts) if n == TUPLE => format!(
+            "tuple<{}>",
+            ts.iter()
+                .map(wit_type)
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        Ty::Map(k, v) => format!("list<tuple<{}, {}>>", wit_type(k)?, wit_type(v)?),
+        Ty::Narrow(_) => "f32".into(),
         Ty::String => "string".into(),
         Ty::Char => "char".into(),
-        Ty::Array(t) => {
+        Ty::Set(t) | Ty::Array(t) => {
             format!("list<{}>", wit_type(t)?)
         }
         Ty::Option(t) => format!("option<{}>", wit_type(t)?),
@@ -27,7 +37,7 @@ fn wit_type(ty: &Ty) -> Option<String> {
             (_, Ty::Unit) => format!("result<{}>", wit_type(t)?),
             _ => format!("result<{}, {}>", wit_type(t)?, wit_type(e)?),
         },
-        Ty::Named(name, _) => format!("%{}", type_name(local(name))),
+        Ty::Named(name, _) => format!("%{}", type_name(&local(name))),
         _ => return None,
     })
 }
@@ -197,6 +207,8 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], target: &str) -> 
     .map_err(error)?;
     let mut source = library(checked)?;
     source.push_str(include_str!("wasm.rs.in"));
+    source.push_str("pub type HostHalf = f32;\n");
+    tuples(&mut source, api, &defs, false);
     source.push_str("\nmod bindings {\n");
     for (_, bytes) in files.iter() {
         source.push_str(std::str::from_utf8(bytes).map_err(error)?);
@@ -208,7 +220,7 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], target: &str) -> 
     for f in api {
         writeln!(
             source,
-            "fn {}({}) -> {} {{ use super::{{Bridge, dispatch}}; {} }}",
+            "fn {}({}) -> {} {{ use super::dispatch; {} }}",
             to_rust_ident(&kebab(f.name)),
             f.signature(),
             rust_type(f.result),
@@ -244,7 +256,14 @@ fn reference(ty: &Type) -> Value {
         Type::String => json!("string"),
         Type::Bool => json!("bool"),
         Type::Char => json!("char"),
-        Type::S64 => json!("s64"),
+        Type::S8
+        | Type::S16
+        | Type::S32
+        | Type::S64
+        | Type::U8
+        | Type::U16
+        | Type::U32
+        | Type::U64 => json!(format!("{ty:?}").to_ascii_lowercase()),
         Type::F32 => json!("f32"),
         Type::F64 => json!("f64"),
         _ => unreachable!("checked WIT primitive"),

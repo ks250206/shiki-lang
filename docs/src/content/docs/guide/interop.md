@@ -209,10 +209,16 @@ Python と Rust のテンソル連携は、同期済みの CPU デバイス `(1,
 
 | 出力 | 主な境界型 |
 | --- | --- |
-| WIT・コンポーネント | `Int`・`I64`・`F32`・`F64`・`Bool`・`Char`・`String`・`Array`・`Option`・`Result`・構造体・列挙型 |
+| WIT・コンポーネント | 整数・浮動小数点数・`Bool`・`Char`・`String`・配列・タプル・`Map`・`Set`・`Option`・`Result`・構造体・列挙型 |
 | ブラウザ | コンポーネントと同じ型 |
-| [C#](../csharp/) | 数値・真偽値・文字・文字列・配列・構造体・列挙型・`Option`・`Result` |
+| [C#](../csharp/) | 数値・真偽値・文字・文字列・配列・タプル・`Map`・`Set`・構造体・列挙型・`Option`・`Result` |
 | Python | コンポーネントの型と `Unit`、引数または戻り値として直接渡す固定形状のテンソル |
 | Rust | コンポーネントの型と、引数または戻り値として直接渡す固定形状のテンソル |
 
 型名とケース名は英大文字で始まる ASCII の `PascalCase`、フィールドは英小文字で始まる `snake_case` にします。入れ子は24段までで、再帰型、アフィン型、同名の型を異なる型引数で同時に公開する場合は対象外です。WIT では空の構造体も対象外です。戻り値なしの関数も使えます。未対応の公開型は `SHK-B001` でビルドを止めます。`--format json` を加えると生成ファイルと公開関数名を確認できます。
+
+## 固定幅の数値とタプル
+
+`(U8, I128)` は Python では `tuple[int, int]`、Rust では `(u8, i128)`、C# では `(byte, Int128)` です。Python で `U8` に 256 を渡すと呼び出し前に `OverflowError` になります。WIT の `I128` と `U128` は下位、上位の順の `tuple<u64, u64>` で、負数は2の補数で表します。
+
+`F16` と `BF16` は Python の `float`、Rust と WIT の `f32`、C# の `float` で渡し、入力時に指定の精度に最近接偶数丸めします。`Map` はキーと値のペアの列、`Set` は要素の列で渡します。同じキーが複数あれば最後の値が残ります。[型の対応表（ADR 0330）](https://github.com/ks250206/shiki-lang/blob/main/specification/0330-cross-target-ffi-boundary-type-unification.md)も参照してください。
