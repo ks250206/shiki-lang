@@ -70,7 +70,7 @@ shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
 
 The output has two kinds of lines, each sorted by span. A `def site declaration` line gives the declaration of each name use. A `type span Ty` line gives the type of each expression and binding. Spans are `file:start:end` in UTF-8 bytes. If type checking fails, the stage prints only the first diagnostic, as `! code span message`. The code, the span and the message, including any "did you mean" hint, are the same as in the Rust checker.
 
-The stage covers scopes and shadowing, imports and visibility, generics, closures, patterns, records, inherent methods and built-in methods. It does not check effect rows, traits or contracts. Pass a package of several files to `check.check_package` in `compiler/check.shiki`. Run `cargo test -p shiki-cli --test selfhost_check` to compare it with Rust on every module of `compiler/` and on the repository examples.
+The stage covers scopes and shadowing, imports and visibility, duplicate declarations, written types and type aliases, generics and explicit type arguments, closures, patterns, records, inherent methods and built-in methods. It does not check effect rows, traits or contracts (#496). Units, tensors and binary layouts are left to later stages. Pass a package of several files to `check.check_package` in `compiler/check.shiki`. Run `cargo test -p shiki-cli --test selfhost_check` to compare it with Rust on every module of `compiler/` and on the repository examples. 73 of the 193 examples without imports match.
 
 ### Core IR Dump and Verifier
 

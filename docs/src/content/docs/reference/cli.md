@@ -123,7 +123,7 @@ shiki run compiler/main.shiki --stdin -- check < examples/hello.shiki
 
 出力は 2 種類の行です。名前の使用箇所ごとに `def 使用位置 宣言位置` を、式と束縛ごとに `type 位置 型` を、それぞれ位置の順に出します。位置は `ファイル:開始:終了` の形式で、UTF-8 バイト単位です。型検査に失敗した場合は、最初の診断を `! コード 位置 メッセージ` の形で表示します。診断のコード、位置、「did you mean」の候補を含むメッセージは Rust 版と同じです。
 
-対象はスコープとシャドーイング、import と可視性、ジェネリクス、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、トレイト、契約は検査しません。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。
+対象はスコープとシャドーイング、import と可視性、宣言の重複、型の表記と型別名、ジェネリクスと明示的な型引数、クロージャ、パターン、レコード、固有メソッド、組み込みメソッドです。エフェクト行、トレイト、契約（#496）は検査しません。単位、テンソル、バイナリレイアウトも後の段階で扱います。複数ファイルのパッケージは `compiler/check.shiki` の `check.check_package` に渡します。`cargo test -p shiki-cli --test selfhost_check` で、`compiler/` の全モジュールとリポジトリの例について Rust 版と比較できます。import のない例 193 ファイルのうち 73 ファイルが一致します。
 
 ### Core IR の dump と verifier
 

@@ -63,6 +63,25 @@ HIR と Core IR への降格は #497 が扱う。
 
 ほかのモジュールの `const` は、comptime が使用箇所を値に畳み込む。したがってリテラルと同じく、宣言型だけを記録し、定義位置は記録しない。
 
+`resolve.globals` は `Globals::collect` と同じ順に宣言を検査する。どの段階も全モジュールを見てから次へ進む。
+
+1. 構造体と列挙型の名前、続いて型別名の名前が重複しないこと（SHK-N002 `duplicate name 'S'`）
+2. 構造体・列挙型・型別名の型引数が重複せず、型名を隠さないこと（SHK-N002、SHK-T002 `invalid or shadowed type parameter`）
+3. 型別名の右辺。別名を通る依存をたどり、自分に戻るか 64 段を超えると SHK-T002 `cyclic or deeply nested type alias` とする。位置は再訪した別名の名前である。そのうえで右辺を型に直す。使われない `type A = Unknown` もここで SHK-N001 になる。
+4. 構造体のフィールド名の重複と型
+5. 列挙子の重複と引数の型。列挙子の名前は関数と同じ値の名前空間に入る。
+6. 固有メソッド。同じ型のメソッドの重複は SHK-T007 `duplicate member 'm' of S` とする。フィールドと同名なら `'m' is already a field of S` とする。
+7. 関数の名前、型引数、引数の重複（SHK-N002）と型
+
+型を直す `resolve.lower` は `Globals::lower_type` の規則に従う。
+
+- 宣言した型と型別名は、宣言した数の型引数を取る。数が違えば、引数を直す前に SHK-T002 `wrong number of type arguments for S` とする。
+- プレリュードの型（`Option`、`Result`、`Array`、`Map`、`Set`、`Iterator`、スカラー）と標準の型（`Deque`、`BinaryHeap`、`SortedMap`、`SortedSet`、`EnumSet`、`EnumMap`）も同じ文面で数を検査する。型引数のない `Option` や `Int[String]` も SHK-T002 になる。`Cell`、`Slice`、`StrView` は Rust と同じ専用の文面とする。
+- どこにも宣言のない名前は、型引数の有無によらず SHK-N001 `unknown type 'Missing'` とする。
+- 後の段階の型（テンソル、量、`Complex`、`Soa`、`Channel`、`Mutex`、`Atomic`）は、型引数があれば表記のまま残す。
+
+クロージャの引数の重複と、1 つのパターン内の束縛の重複も SHK-N002 `duplicate name 'x'` とする。構造体リテラルのフィールドの重複も同じ文面にする。`let` による再束縛は従来どおり許す。
+
 ## 推論
 
 `compiler/types.shiki` の `Ty` は `shiki_interpreter::types::Ty` のうち、この段階で現れる形を持つ。表示は Rust の `Display` と同じである。
@@ -98,6 +117,11 @@ Rust の次の挙動を移植した。
 - ラベル付き `break` が外側のループに値を渡すこと
 - `generator fn` の `yield`
 - 位置引数の構造体 `P(a, b)`。フィールド名の位置は引数の位置とする。
+- 明示的な型引数（ADR 0169）。構文解析器は `id[Int](1)` の型引数を呼び出しの先頭の子として残す。`instantiate_call` と同じく数を検査し（`id takes 1 type argument, found 2; ...`、`f has no type parameters; ...`）、書いた型でシグネチャを実体化してから値の引数と単一化する。宣言したジェネリック関数でない呼び出し先（列挙子や局所変数）は `type arguments require a declared generic function` とする。
+- `b.map[String](f)` は `Apply(Index(Field))` として届く。添字が型として読めれば `explicit_method` と同じく扱う。利用者のメソッドでは、受信側の型に現れない型引数だけが書いた型を受け取る。組み込みメソッドでは、シグネチャに現れる順の型引数が受け取る。数の誤りは Rust と同じ文面にする。
+- `id[String]` を呼び出さずに値として使う `generic_value`。型を記録するのは `id` の位置だけで、添字式全体には記録しない。
+- `Cell.new(1)` などの組み込みの静的関数にも `adopted` を適用する。`let c: Cell[U8] = Cell.new(1)` のリテラルは `U8` になる。
+- 局所変数が import の別名を隠す #252。構文解析器は局所変数を追わないため、`let geo = [1]; geo.len()` を `geo::len` の呼び出しとして出す。`link` は関数の中で束縛される名前を別名として引かない。`infer` はその名前を局所変数のフィールドまたはメソッドとして検査する。検査に失敗し、別名のモジュールが同名の値を持つ場合は、Rust の `module_hint` と同じ注記（`the variable 'geo' shadows the module alias ...`）を付ける。
 
 未知の名前、フィールド、メソッドの診断には `compiler/suggest.shiki` の候補を付ける。
 `suggest.closest` は `shiki_syntax::suggest` と同じ順位で選ぶ。
@@ -128,13 +152,14 @@ Rust の次の挙動を移植した。
 Shiki 側の出力と、行の集合として完全に一致することを検査する。対象は次のとおりである。
 
 - `compiler/main.shiki` と `compiler/ir_corpus.shiki` から届く `compiler/` の全モジュール。この ADR の新しいモジュールを含み、約 11 万行が一致する。
+- 宣言、型の表記と型別名、明示的な型引数と期待型の回帰例 49 件（独立レビューの 7 項目）。
 - 推論の例 8 件。シャドーイングでは `def` 行で宣言位置を固定する。ほかにジェネリクス、クロージャ、`.Variant`、タプル、配列、再帰 ADT、固有メソッド、ラベル付きループ、位置引数の構造体を含む。
 - 診断の例 19 件。出現検査、型の不一致、引数、未知の名前・フィールド・メソッドと候補、添字代入、不変束縛を含む。
-- 複数モジュールの例 9 件。修飾名、選択 import、private、未知の値と型、重複、別名との衝突、存在しないモジュールを含む。
+- 複数モジュールの例 13 件。修飾名、選択 import、private、未知の値と型、重複、別名との衝突、存在しないモジュール、局所変数による別名の隠蔽を含む。
 - `examples/` と `tests/conformance/` のうち import のない 193 ファイル。
 - `compiler/signatures.shiki` と `prelude::signatures()` の一致。
 
-193 ファイルのうち 71 ファイルが一致する。残る 122 ファイルは `KNOWN_GAPS` に、必要な段階ごとに並べた。
+193 ファイルのうち 73 ファイルが一致する。残る 120 ファイルは `KNOWN_GAPS` に、必要な段階ごとに並べた。
 
 - async とタスクのエフェクト（#496）
 - 契約、精緻型、証明（#496）
@@ -144,16 +169,15 @@ Shiki 側の出力と、行の集合として完全に一致することを検�
 - バイナリレイアウト
 - メソッド表にないホスト API とコレクション API
 - ハンドラとテンソル構文
-- `?.` の省略記法、明示的な型引数、期待型の受け渡し
+- `?.` の省略記法、`derive` が作る関数と型引数付きの型で呼ぶ関連関数（`Box[U8].of`、`Pair[U8].default()`）、組み込みメソッドの特別な形
 
-一覧の各ファイルは不一致のままでなければならない。後の段階で一致したら、テストが失敗するので一覧から外す。
+このうちエフェクト、トレイト、契約は #496 の範囲である。単位、テンソル、レイアウトも後の段階に残す。一覧の各ファイルは不一致のままでなければならない。後の段階で一致したら、テストが失敗するので一覧から外す。
 
-構文解析器には、局所変数が別名を隠す #252 の規則がない。そのため `compiler/` では import した別名と同じ名前の局所変数を使わない。
+構文解析器には、局所変数が別名を隠す #252 の規則がない。検査器が上の方法で補うが、構文解析器の出力は Rust と異なるので、`compiler/` では import した別名と同じ名前の局所変数を使わない。
 
 ## 計測
 
-2026-12-19 に開発機の debug ビルドで計測した。`selfhost_check` 全体は約 142 秒かかる。
-内訳は `compiler_modules` が約 141 秒（Rust 側の参照を含む）、例のテストが約 7 秒、コーパスが約 14 秒である。
+2026-12-19 に開発機の debug ビルドで計測した。`selfhost_check` 全体は約 112 秒かかる（テストは並列に走る）。最も長いのは `compiler_modules`（Rust 側の参照を含む）である。
 `shiki test compiler` は 34 件のテストを約 6 秒で終える。
 
 ## 再現

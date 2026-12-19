@@ -533,6 +533,255 @@ fn main() {
     ]);
 }
 
+/// Duplicate declarations, parameters, fields, variants and members
+/// are rejected (`SHK-N002`, `SHK-T007`); `let` shadowing stays legal.
+#[test]
+fn declarations() {
+    assert_same(&[
+        r#"fn f() {}
+fn f() {}
+fn main() {}
+"#,
+        r#"fn f(x: Int, x: String) -> String { x }
+fn main() {}
+"#,
+        r#"fn main() {
+  let (x, x) = (1, 2)
+}
+"#,
+        r#"struct S { a: Int, a: Int }
+fn main() {}
+"#,
+        r#"struct S { a: Int }
+struct S { b: Int }
+fn main() {}
+"#,
+        r#"enum E { A, B }
+enum F { A, C }
+fn main() {}
+"#,
+        r#"type A = Int
+type A = String
+fn main() {}
+"#,
+        r#"fn main() {
+  let f = fn(x: Int, x: Int) { x }
+}
+"#,
+        r#"struct S { a: Int }
+impl S {
+  fn m(self: Self, y: Int, y: Int) -> Int { y }
+}
+fn main() {}
+"#,
+        r#"enum E { A, A }
+fn main() {}
+"#,
+        r#"struct S { a: Int }
+enum S { A }
+fn main() {}
+"#,
+        r#"fn A() {}
+enum E { A }
+fn main() {}
+"#,
+        r#"fn main() {
+  let x = 1
+  let x = "a"
+}
+"#,
+        r#"struct S { a: Int }
+impl S {
+  fn m(self: Self) -> Int { 1 }
+  fn m(self: Self) -> Int { 2 }
+}
+fn main() {}
+"#,
+        r#"struct Foo { a: Int }
+fn main() {
+  let f = Foo { a: 1, a: 2 }
+}
+"#,
+        r#"struct Foo { a: Int, b: Int }
+fn main() {
+  let f = Foo { a: 1, b: 2 }
+  let Foo { a, a: c, .. } = f
+}
+"#,
+    ]);
+}
+
+/// Written types: unknown names (`SHK-N001`), wrong type-argument counts
+/// and bare generic types (`SHK-T002`), and type aliases checked where
+/// they are declared, cycles included.
+#[test]
+fn written_types() {
+    assert_same(&[
+        r#"fn f(x: Option[Int, String]) {}
+fn main() {}
+"#,
+        r#"fn f(x: Int[String]) {}
+fn main() {}
+"#,
+        r#"struct S[T] { a: T }
+fn f(x: S[Int, String]) {}
+fn main() {}
+"#,
+        r#"struct S[T] { a: T }
+fn f(x: S) {}
+fn main() {}
+"#,
+        r#"fn f(x: Missing[Int]) {}
+fn main() {}
+"#,
+        r#"fn f(x: Missing) {}
+fn main() {}
+"#,
+        r#"fn f(x: Option) {}
+fn main() {}
+"#,
+        r#"fn f(x: Cell) {}
+fn main() {}
+"#,
+        r#"enum E[T] { A(T) }
+fn f(x: E) {}
+fn main() {}
+"#,
+        r#"type A[T] = Array[T]
+fn f(x: A) {}
+fn main() {}
+"#,
+        r#"fn main() {
+  let x: Array = []
+}
+"#,
+        r#"fn f(x: Map[Int]) {}
+fn main() {}
+"#,
+        r#"fn f(x: Deque) {}
+fn main() {}
+"#,
+        r#"type A = A
+fn f(x: A) {}
+fn main() {}
+"#,
+        r#"type A = B
+type B = A
+fn main() {}
+"#,
+        r#"type A = Unknown
+fn main() {}
+"#,
+        r#"type A = Option
+fn main() {}
+"#,
+    ]);
+}
+
+/// Explicit type arguments (ADR 0169) on generic functions, variants,
+/// associated functions, user and built-in methods, and a generic
+/// function as a value; and the expected type of a generic call reading
+/// its literal arguments.
+#[test]
+fn explicit_type_arguments() {
+    assert_same(&[
+        r#"fn id[T](x: T) -> T { x }
+fn main() {
+  let a = id[Int](1)
+}
+"#,
+        r#"fn id[T](x: T) -> T { x }
+fn main() {
+  let a = id[Int]("x")
+}
+"#,
+        r#"fn id[T](x: T) -> T { x }
+fn main() {
+  let a = id[Int, String](1)
+}
+"#,
+        r#"enum E[T] { A(T), B }
+fn main() {
+  let a = E.A[Int](1)
+}
+"#,
+        r#"struct S[T] { a: T }
+fn main() {
+  let a = S[Int] { a: 1 }
+}
+"#,
+        r#"struct S { a: Int }
+impl S {
+  fn new[T](x: T) -> S { S { a: 1 } }
+  fn get[T](self: Self, x: T) -> T { x }
+}
+fn main() {
+  let s = S.new[Int](1)
+  let t = s.get[String]("a")
+}
+"#,
+        r#"fn f(x: Int) -> Int { x }
+fn main() {
+  let a = f[Int](1)
+}
+"#,
+        r#"struct S { a: Int }
+impl S {
+  fn get[T](self: Self, x: T) -> T { x }
+}
+fn main() {
+  let s = S { a: 1 }
+  let t = s.get[String](1)
+}
+"#,
+        r#"fn main() {
+  let xs = [1, 2]
+  let w = xs.iter().map[String](fn(x) { x.to_string() }).collect()
+  let n = xs.iter().fold[U8](250, fn(acc, x) { acc })
+}
+"#,
+        r#"fn main() {
+  let xs = [1, 2]
+  let w = xs.iter().map[String, Int](fn(x) { x.to_string() })
+}
+"#,
+        r#"fn main() {
+  let xs = [1, 2]
+  let w = xs.len[Int]()
+}
+"#,
+        r#"fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }
+fn id[T](x: T) -> T { x }
+fn main() {
+  let g = pair[U8, String]
+  let f = id[String]
+  let x = g(250, "a")
+  let n = [1, 2].iter().map(id[Int]).collect()
+}
+"#,
+        r#"fn id[T](x: T) -> T { x }
+fn main() {
+  let f = id[String, Int]
+}
+"#,
+        r#"fn main() effects { State } {
+  let c: Cell[U8] = Cell.new(1)
+}
+"#,
+        r#"fn main() {
+  let x: Option[U8] = Some(1)
+  let a: Array[U8] = [1, 2]
+  let r: Result[U8, String] = Ok(3)
+}
+"#,
+        r#"fn wrap[T](x: T) -> Option[T] { Some(x) }
+fn main() {
+  let x: Option[U8] = wrap(1)
+}
+"#,
+    ]);
+}
+
 /// Imports across modules: qualified and selected names, visibility
 /// (`pub`, `pub(pkg)`, private) and the linker's diagnostics.
 #[test]
@@ -595,6 +844,33 @@ fn main() {
         r#"import geo
 fn f(p: geo.Pont) -> Int { 1 }
 fn main() {
+}
+"#,
+        // A local that shadows the module alias is the receiver (#252).
+        r#"import geo
+fn main() {
+  let geo = [1]
+  let n = geo.len()
+}
+"#,
+        r#"import geo
+fn f(geo: Array[Int]) -> Int { geo.len() }
+fn main() {
+  let n = geo.internal()
+}
+"#,
+        r#"import geo
+fn main() {
+  let geo = "abc"
+  let n = geo.len() + geo.origin()
+}
+"#,
+        r#"import geo
+struct P { x: Int }
+fn main() {
+  let geo = P { x: 1 }
+  let n = geo.x
+  let m = geo.origin
 }
 "#,
     ];
@@ -723,7 +999,6 @@ const KNOWN_GAPS: &[&str] = &[
     "examples/effects.shiki",
     "examples/exchange.shiki",
     "examples/gc.shiki",
-    "examples/queues.shiki",
     "examples/websocket/server.shiki",
     "tests/conformance/array-constants.shiki",
     "tests/conformance/codecs.shiki",
@@ -750,13 +1025,13 @@ const KNOWN_GAPS: &[&str] = &[
     "tests/conformance/tensor-map.shiki",
     "tests/conformance/tensor-scalar-ops.shiki",
     "tests/conformance/user-effects.shiki",
-    // Optional chaining, explicit type arguments and adopted expected types.
+    // Optional chaining, derived and type-qualified associated functions
+    // (`Box[U8].of`, `Pair[U8].default()`) and built-in method forms.
     "tests/conformance/explicit-type-argument-lists.shiki",
     "tests/conformance/explicit-type-arguments.shiki",
     "tests/conformance/iterator-collections.shiki",
     "tests/conformance/phase0-ergonomics.shiki",
     "tests/conformance/review-regressions.shiki",
-    "tests/conformance/shared-cells.shiki",
     // Tensors, autodiff and numeric towers.
     "examples/calibration/fit.shiki",
     "examples/interop/tensor.shiki",

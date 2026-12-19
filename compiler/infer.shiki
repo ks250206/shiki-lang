@@ -202,16 +202,26 @@ fn lookup(st: St, n: Name) -> (St, Option[(Ty, Bool)]) {
   }
 }
 
-fn instantiate(st: St, sig: FnSig) -> (St, Ty) {
+fn instantiate(st: St, sig: FnSig) -> (St, Ty) { instantiate_with(st, sig, []) }
+
+// A signature with its type parameters bound to `explicit` (by position;
+// `None` takes a fresh variable), or all fresh when `explicit` is empty.
+fn instantiate_with(st: St, sig: FnSig, explicit: Array[Option[Ty]]) -> (St, Ty) {
   if sig.generics.is_empty() {
     return (st, Ty.TyFn(sig.params, sig.result, sig.row))
   }
   let mut st = st
   let mut values: Array[Ty] = []
-  for _ in sig.generics {
-    let (next, v) = fresh(st)
-    st = next
-    values = values.push(v)
+  for i in 0..<sig.generics.len() {
+    let given = if i < explicit.len() { explicit[i] } else { None }
+    match given {
+      Some(t) => { values = values.push(t) },
+      None => {
+        let (next, v) = fresh(st)
+        st = next
+        values = values.push(v)
+      },
+    }
   }
   let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, sig.generics, values) }).collect()
   let result = types.substitute(sig.result, sig.generics, values)
@@ -258,6 +268,162 @@ fn arity(st: St, n: Name, expected: Int, found: Int) -> Result[Unit, Problem] {
     return Err(fail(st, n.span, "SHK-T002", format("'{}' expects {} argument(s), found {}", display(n.text), expected, found)))
   }
   Ok(())
+}
+
+// `type_argument_count`: the count error of an explicit type-argument
+// list (ADR 0169).
+fn type_argument_count(st: St, s: Span, owner: String, expected: Int, found: Int) -> Problem {
+  let plural = if expected == 1 { "" } else { "s" }
+  let message = if expected == 0 { owner + " has no type parameters; remove the type arguments" } else { format("{} takes {} type argument{}, found {}; write all of them, or none to infer them", owner, expected, plural, found) }
+  fail(st, s, "SHK-T002", message)
+}
+
+// `placeholder`: `_` stands for no type argument.
+fn placeholder(st: St, owner: String, t: TypeExpr) -> Result[Unit, Problem] {
+  match t.kind {
+    TypeKind.Named(n, args) => if n.text == "_" && args.is_empty() {
+      return Err(fail(st, n.span, "SHK-T002", "`_` cannot stand for a type argument of " + owner + "; write every type argument, or none to infer them all"))
+    },
+    _ => (),
+  }
+  Ok(())
+}
+
+fn written_lowered(st: St, owner: String, written: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
+  let mut out: Array[Ty] = []
+  for t in written {
+    placeholder(st, owner, t)?
+    out = out.push(resolve.lower(st.g, st.m, st.generics, t)?)
+  }
+  Ok(out)
+}
+
+// `instantiate_call`: a declared function with its written type arguments.
+fn explicit_call(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) -> Result[(St, Ty), Problem] {
+  if written.is_empty() {
+    return Ok(instantiate(st, sig))
+  }
+  let owner = display(n.text)
+  let count = sig.function.signature.generics.len()
+  if written.len() != count {
+    return Err(type_argument_count(st, n.span, owner, count, written.len()))
+  }
+  let values = written_lowered(st, owner.replace("@", "."), written)?
+  Ok(instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect()))
+}
+
+// The type arguments written in brackets after a call's name, which the
+// parser keeps as the call's first children, and its value arguments.
+fn split_type_arguments(st: St, children: Array[Int]) -> (Array[TypeExpr], Array[Int]) {
+  let mut written: Array[TypeExpr] = []
+  let mut args: Array[Int] = []
+  for c in children {
+    match st.arena[c].kind {
+      Syntax.Annotation(t) => { written = written.push(t) },
+      _ => { args = args.push(c) },
+    }
+  }
+  (written, args)
+}
+
+// `written_type`: the type that a bracket of an expression spells
+// (`String`, `Box[Int]`, `(A, B)`), if it is one.
+fn written_type(st: St, id: Int) -> Option[TypeExpr] {
+  let e = st.arena[id]
+  let typed = fn(n: Name) {
+    let raw = match n.text.rsplit_once("::") {
+      Some((_, r)) => r,
+      None => n.text,
+    }
+    raw.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() })
+  }
+  match kind_of(st, id) {
+    Some(ExprKind.Var(n)) => if typed(n) { Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, []) }) } else { None },
+    Some(ExprKind.Index) => match kind_of(st, e.children[0]) {
+      Some(ExprKind.Var(n)) => if typed(n) {
+        match written_types(st, e.children[1]) {
+          Some(args) => Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, args) }),
+          None => None,
+        }
+      } else {
+        None
+      },
+      _ => None,
+    },
+    Some(ExprKind.Tuple) => {
+      if e.children.len() < 2 {
+        return None
+      }
+      let mut items: Array[TypeExpr] = []
+      for c in e.children {
+        match written_type(st, c) {
+          Some(t) => { items = items.push(t) },
+          None => return None,
+        }
+      }
+      Some(TypeExpr { span: e.span, kind: TypeKind.Tuple(items) })
+    },
+    _ => None,
+  }
+}
+
+fn is_type_list(st: St, id: Int) -> Bool {
+  match kind_of(st, id) {
+    Some(ExprKind.Call(n)) => n.text == "@type_arguments",
+    _ => false,
+  }
+}
+
+fn written_types(st: St, id: Int) -> Option[Array[TypeExpr]] {
+  if !is_type_list(st, id) {
+    return match written_type(st, id) {
+      Some(t) => Some([t]),
+      None => None,
+    }
+  }
+  let mut out: Array[TypeExpr] = []
+  for c in st.arena[id].children {
+    match written_type(st, c) {
+      Some(t) => { out = out.push(t) },
+      None => return None,
+    }
+  }
+  Some(out)
+}
+
+// `explicit_method`: `b.map[String](f)` (ADR 0150), or `None` for any
+// other call of an indexed value.
+fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)], Problem] {
+  let c = e.children
+  let f = st.arena[c[0]]
+  match kind_of(st, c[0]) {
+    Some(ExprKind.Index) => (),
+    _ => return Ok(None),
+  }
+  let name = match kind_of(st, f.children[0]) {
+    Some(ExprKind.Field(n)) => n,
+    _ => return Ok(None),
+  }
+  let index = f.children[1]
+  let written = match written_types(st, index) {
+    Some(w) => w,
+    None => return Ok(None),
+  }
+  for t in written {
+    match t.kind {
+      TypeKind.Named(n, _) => if find_local(st, n.text) != None {
+        return Ok(None)
+      },
+      _ => (),
+    }
+  }
+  // `m.table[Red](x)` indexes an EnumMap by a variant.
+  if !is_type_list(st, index) && resolve.lower(st.g, st.m, st.generics, written[0]).is_err() {
+    return Ok(None)
+  }
+  let receiver = st.arena[f.children[0]].children[0]
+  let (st, t) = method_with(st, e, name, receiver, c[1..<c.len()], hint, Some(written))?
+  Ok(Some((st, t)))
 }
 
 fn invalid(st: St, s: Span, op: String, t: Ty) -> Problem { fail(st, s, "SHK-T001", "operator '" + op + "' is not defined for " + types.show(t)) }
@@ -500,6 +666,11 @@ pub fn expr(st: St, id: Int) -> Out {
     Syntax.Expr(k) => infer_kind(st, id, e, k, hint)?,
     _ => return Err(fail(st, e.span, "SHK-X000", "not an expression")),
   }
+  // The checker rewrites `id[String]` to the instance, which keeps only
+  // the type of `id`.
+  if is_generic_value(st, e) {
+    return Ok((st, t))
+  }
   let st = note(st, loc(st, e.span), t)
   Ok((st, t))
 }
@@ -511,8 +682,12 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
     ExprKind.Lit(v) => Ok((st, literal(v, hint))),
     ExprKind.Var(n) => var(st, e, n, hint),
     ExprKind.Call(n) => call(st, e, n, c, hint),
-    ExprKind.Method(n) => method(st, e, n, c[0], c[1..<c.len()], hint),
+    ExprKind.Method(n) => method_with(st, e, n, c[0], c[1..<c.len()], hint, None),
     ExprKind.Apply => {
+      match explicit_method(st, e, hint)? {
+        Some(found) => return Ok(found),
+        None => (),
+      }
       let (st, f) = expr(st, c[0])?
       apply(st, Name { text: "function", span: st.arena[c[0]].span }, f, c[1..<c.len()], false)
     },
@@ -580,6 +755,10 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
       return Ok((st, res(st, owner)))
     }
     return Ok((st, types.function(fields, res(st, owner))))
+  }
+  match shadowing_local(st, n) {
+    Some((owner, member)) => return shadowed_member(st, e, owner, member, None, hint),
+    None => (),
   }
   let (st, local) = lookup(st, n)
   match local {
@@ -694,7 +873,14 @@ fn host_signature(name: String) -> Option[Ty] {
   }
 }
 
-fn call(st: St, e: Expr, n: Name, args: Array[Int], hint: Option[Ty]) -> Out {
+fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out {
+  let (written, args) = split_type_arguments(st, children)
+  match shadowing_local(st, n) {
+    Some((owner, member)) => if written.is_empty() {
+      return shadowed_member(st, e, owner, member, Some(args), hint)
+    },
+    None => (),
+  }
   // `.Running(n)` (#447).
   if n.text.starts_with(".") {
     let (st, owner, params) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), hint, n.span)?
@@ -710,13 +896,24 @@ fn call(st: St, e: Expr, n: Name, args: Array[Int], hint: Option[Ty]) -> Out {
   }
   let (st, local) = lookup(st, n)
   match local {
-    Some((t, _)) => return apply(st, n, t, args, false),
+    Some((t, _)) => {
+      if !written.is_empty() {
+        return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
+      }
+      return apply(st, n, t, args, false)
+    },
     None => (),
+  }
+  if !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
+    return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
   }
   match st.g.statics.get(n.text) {
     Some(t) => match t {
       Ty.TyFn(_, _, _) => {
         let (st, signature) = instantiate_builtin(st, t, [])
+        // `let c: Cell[U8] = Cell.new(1)`: the expected type reads the
+        // literal arguments at its widths.
+        let st = adopted(st, signature, hint)
         return apply(st, n, signature, args, true)
       },
       _ => (),
@@ -782,7 +979,7 @@ fn call(st: St, e: Expr, n: Name, args: Array[Int], hint: Option[Ty]) -> Out {
   match sig {
     Some(s) => {
       let st = define(st, loc(st, n.span), s.decl)
-      let (st, t) = instantiate(st, s)
+      let (st, t) = explicit_call(st, n, s, written)?
       let st = adopted(st, t, hint)
       return apply(st, n, t, args, true)
     },
@@ -866,6 +1063,47 @@ fn match_receiver(pattern: Ty, t: Ty, bound: Array[(String, Ty)]) -> Option[Arra
 }
 
 fn builtin_method(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
+  match builtin_method_with(st, receiver, name, None, Span { start: 0, end: 0 }) {
+    Ok(found) => found,
+    Err(_) => None,
+  }
+}
+
+// A built-in method whose own type parameters, in the order its signature
+// introduces them, take the written types of `xs.map[String](f)` (ADR
+// 0169).
+fn builtin_method_with(st: St, receiver: Ty, name: String, explicit: Option[Array[TypeExpr]], site: Span) -> Result[Option[(St, Ty)], Problem] {
+  let written = match explicit {
+    Some(w) => w,
+    None => return Ok(builtin_entry(st, receiver, name)),
+  }
+  let (b, bound) = match best_builtin(st, receiver, name) {
+    Some(found) => found,
+    None => return Ok(None),
+  }
+  let mut names: Array[String] = []
+  for (n, _) in bound { names = names.push(n) }
+  let own = params_of(b.signature).iter().filter(fn(p: String) { !names.contains(p) }).collect()
+  let owner = "method '" + name + "' on " + types.show(receiver)
+  if own.len() != written.len() {
+    let base = type_argument_count(st, site, owner, own.len(), written.len())
+    let message = if own.is_empty() { base.message } else { base.message + " (" + own.join(", ") + ")" }
+    return Err(Problem { message, ..base })
+  }
+  let lowered = written_lowered(st, name, written)?
+  let mut fixed = bound
+  for i in 0..<own.len() { fixed = fixed.push((own[i], lowered[i])) }
+  Ok(Some(instantiate_builtin(st, b.signature, fixed)))
+}
+
+fn builtin_entry(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
+  match best_builtin(st, receiver, name) {
+    Some((b, bound)) => Some(instantiate_builtin(st, b.signature, bound)),
+    None => None,
+  }
+}
+
+fn best_builtin(st: St, receiver: Ty, name: String) -> Option[(resolve.Builtin, Array[(String, Ty)])] {
   let entries = st.g.builtins.get(name).unwrap_or([])
   let mut best: Option[(Int, resolve.Builtin, Array[(String, Ty)])] = None
   for b in entries {
@@ -881,7 +1119,7 @@ fn builtin_method(st: St, receiver: Ty, name: String) -> Option[(St, Ty)] {
     }
   }
   match best {
-    Some((_, b, bound)) => Some(instantiate_builtin(st, b.signature, bound)),
+    Some((_, b, bound)) => Some((b, bound)),
     None => None,
   }
 }
@@ -1020,22 +1258,112 @@ fn unknown_method(st: St, n: Name, t: Ty) -> Problem {
   fail(st, n.span, "SHK-T001", message + did_you_mean(n.text, names))
 }
 
-fn method(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Option[Ty]) -> Out {
-  // `Owner.member(...)` of an associated function is a call.
+// The type parameters of a user method bound by `b.map[String](f)` (ADR
+// 0150): the method's own take the written types, the impl's (those of
+// the receiver's type) are inferred.
+fn method_type_arguments(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) -> Result[Array[Option[Ty]], Problem] {
+  let receiver = if sig.params.is_empty() { [] } else { params_of(sig.params[0]) }
+  let mut own: Array[Int] = []
+  for i in 0..<sig.generics.len() {
+    if !receiver.contains(sig.generics[i]) { own = own.push(i) }
+  }
+  if own.len() != written.len() {
+    let message = if own.is_empty() {
+      "method '" + n.text + "' has no type parameters of its own; remove the type arguments"
+    } else {
+      format("method '{}' takes {} type argument{} of its own, found {}; write all of them, or none to infer them (the impl's come from the receiver)", n.text, own.len(), if own.len() == 1 { "" } else { "s" }, written.len())
+    }
+    return Err(fail(st, n.span, "SHK-T002", message))
+  }
+  let lowered = written_lowered(st, n.text, written)?
+  let mut out: Array[Option[Ty]] = []
+  for i in 0..<sig.generics.len() {
+    let mut given: Option[Ty] = None
+    for k in 0..<own.len() {
+      if own[k] == i { given = Some(lowered[k]) }
+    }
+    out = out.push(given)
+  }
+  Ok(out)
+}
+
+fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
   let (st, t) = expr(st, base)?
-  let t = res(st, t)
+  method_on(st, e, n, st.arena[base].span, res(st, t), args, hint, explicit)
+}
+
+// `alias::member`, as the parser reads `geo.len()` after `import geo`,
+// where a local `geo` shadows the module alias (#252): the local's field
+// or method, with a note when the module also has the member.
+fn shadowing_local(st: St, n: Name) -> Option[(Name, Name)] {
+  let (alias, member) = match n.text.split_once("::") {
+    Some(parts) => parts,
+    None => return None,
+  }
+  if member.contains("::") || member.contains(".") || member.contains("@") || find_local(st, alias) == None {
+    return None
+  }
+  let owner = Name { text: alias, span: Span { start: n.span.start, end: n.span.start + alias.len() } }
+  let field = Name { text: member, span: Span { start: n.span.end - member.len(), end: n.span.end } }
+  Some((owner, field))
+}
+
+fn shadow_note(st: St, owner: Name, member: Name, whole: Span, p: Problem) -> Problem {
+  let path = match st.g.modules[st.m].aliases.get(owner.text) {
+    Some(path) => path,
+    None => return p,
+  }
+  let exports = match resolve.module_by_path(st.g, path) {
+    Some(dep) => st.g.modules[dep].values.contains_key(member.text),
+    None => false,
+  }
+  let here = [member.span, owner.span, whole].iter().any(fn(s: Span) { loc(st, s) == p.at })
+  if !exports || !here {
+    return p
+  }
+  let separator = if p.message.ends_with("?") { " " } else { "; " }
+  let note = format("the variable '{0}' shadows the module alias '{0}' of {1} here; rename the variable to use {0}.{2} of the module", owner.text, path, member.text)
+  Problem { message: p.message + separator + note, ..p }
+}
+
+fn shadowed_member(st: St, e: Expr, owner: Name, member: Name, args: Option[Array[Int]], hint: Option[Ty]) -> Out {
+  let (st, found) = lookup(st, owner)
+  let t = match found {
+    Some((t, _)) => t,
+    None => return Err(unknown(st, owner)),
+  }
+  let st = note(st, loc(st, owner.span), t)
+  let result = match args {
+    Some(list) => method_on(st, e, member, owner.span, t, list, hint, None),
+    None => match field_type(st, t, member) {
+      Ok(ft) => Ok((field_reference(st, t, loc(st, member.span), member.text, ft), ft)),
+      Err(p) => Err(p),
+    },
+  }
+  match result {
+    Ok(r) => Ok(r),
+    Err(p) => Err(shadow_note(st, owner, member, e.span, p)),
+  }
+}
+
+fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
+  // `Owner.member(...)` of an associated function is a call.
   match t {
     Ty.TyNamed(record, _) => if record != types.TUPLE {
       match st.g.methods.get(record) {
         Some(table) => match table.get(n.text) {
           Some(sig) => {
             let st = define(st, loc(st, n.span), sig.decl)
-            let (st, signature) = instantiate(st, sig)
+            let values = match explicit {
+              Some(written) => method_type_arguments(st, n, sig, written)?,
+              None => [],
+            }
+            let (st, signature) = instantiate_with(st, sig, values)
             let (params, result, row) = match signature {
               Ty.TyFn(ps, r, row) => (ps, r, row),
               _ => ([], Ty.TyUnit, types.pure()),
             }
-            let st = unify_at(st, params[0], t, st.arena[base].span)?
+            let st = unify_at(st, params[0], t, base_span)?
             let rest = Ty.TyFn(params[1..<params.len()], result, row)
             let st = adopted(st, rest, hint)
             return apply(st, n, rest, args, true)
@@ -1086,7 +1414,7 @@ fn method(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Option[Ty
     },
     None => (),
   }
-  match builtin_method(st, t, n.text) {
+  match builtin_method_with(st, t, n.text, explicit, n.span)? {
     Some((st, signature)) => {
       let st = adopted(st, signature, hint)
       apply(st, n, signature, args, true)
@@ -1098,7 +1426,57 @@ fn method(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Option[Ty
   }
 }
 
+fn is_generic_value(st: St, e: Expr) -> Bool {
+  if e.kind != Syntax.Expr(ExprKind.Index) {
+    return false
+  }
+  match kind_of(st, e.children[0]) {
+    Some(ExprKind.Var(f)) => find_local(st, f.text) == None && match st.g.functions.get(resolve.value_name(st.g, st.m, f.text)) {
+      Some(sig) => !sig.function.signature.generics.is_empty() && written_types(st, e.children[1]) != None,
+      None => false,
+    },
+    _ => false,
+  }
+}
+
+// `generic_value`: `id[String]` without a call, the instance of a generic
+// function as a value (ADR 0150).
+fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem] {
+  let f = match kind_of(st, base) {
+    Some(ExprKind.Var(n)) => n,
+    _ => return Ok(None),
+  }
+  if find_local(st, f.text) != None {
+    return Ok(None)
+  }
+  let sig = match st.g.functions.get(resolve.value_name(st.g, st.m, f.text)) {
+    Some(s) => s,
+    None => return Ok(None),
+  }
+  let count = sig.function.signature.generics.len()
+  let written = match written_types(st, at) {
+    Some(w) => w,
+    None => return Ok(None),
+  }
+  if count == 0 {
+    return Ok(None)
+  }
+  let owner = display(f.text)
+  if written.len() != count {
+    return Err(type_argument_count(st, st.arena[at].span, owner, count, written.len()))
+  }
+  let (st, generic) = expr(st, base)?
+  let values = written_lowered(st, owner, written)?
+  let (st, instance) = instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect())
+  let st = unify_at(st, instance, generic, st.arena[at].span)?
+  Ok(Some((st, res(st, generic))))
+}
+
 fn index(st: St, base: Int, at: Int) -> Out {
+  match generic_value(st, base, at)? {
+    Some(found) => return Ok(found),
+    None => (),
+  }
   let (st, t) = expr(st, base)?
   match res(st, t) {
     Ty.TyArray(item) => {
@@ -1518,7 +1896,9 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
     None => None,
   }
   let mut params: Array[Ty] = []
+  let mut seen: Set[String] = Set.new()
   for i in 0..<names.len() {
+    if names[i].text != "_" { seen = resolve.unique(seen, names[i].text, loc(st, names[i].span))? }
     let t = match annotations[i] {
       Some(a) => resolve.lower(st.g, st.m, st.generics, a)?,
       None => match context {
@@ -1610,7 +1990,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
     for i in 0..<keys.len() {
       let field = Name { text: keys[i], span: Span { start: spans[i].start, end: spans[i].end } }
       if seen.contains(keys[i]) {
-        return Err(fail(st, field.span, "SHK-N002", "field '" + keys[i] + "' is given twice"))
+        return Err(fail(st, field.span, "SHK-N002", "duplicate name '" + keys[i] + "'"))
       }
       seen = seen.insert(keys[i])
       let expected = field_type(st, payload, field)?
@@ -1664,7 +2044,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   for i in 0..<keys.len() {
     let field = Name { text: keys[i], span: Span { start: spans[i].start, end: spans[i].end } }
     if seen.contains(keys[i]) {
-      return Err(fail(st, field.span, "SHK-N002", "field '" + keys[i] + "' is given twice"))
+      return Err(fail(st, field.span, "SHK-N002", "duplicate name '" + keys[i] + "'"))
     }
     seen = seen.insert(keys[i])
     let expected = field_type(st, owner, field)?
@@ -1721,7 +2101,7 @@ fn pattern(st: St, id: Int, t: Ty, names: Set[String]) -> Result[(St, Set[String
     Pattern.Wild => Ok((st, names)),
     Pattern.Bind(n) => {
       if n.text != "_" && names.contains(n.text) {
-        return Err(fail(st, n.span, "SHK-N002", "'" + n.text + "' is bound twice in this pattern"))
+        return Err(fail(st, n.span, "SHK-N002", "duplicate name '" + n.text + "'"))
       }
       Ok((bind(st, n, t, false), names.insert(n.text)))
     },
