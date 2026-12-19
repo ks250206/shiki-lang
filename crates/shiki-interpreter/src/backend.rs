@@ -725,6 +725,7 @@ fn runtime_source(modules: &Modules) -> String {
         ("array", include_str!("array.rs")),
         ("bulk", include_str!("bulk.rs")),
         ("cursor", include_str!("cursor.rs")),
+        ("parallel", include_str!("parallel.rs")),
         ("portable", include_str!("portable.rs")),
         ("ownership", include_str!("ownership.rs")),
         ("atomic", include_str!("atomic.rs")),
@@ -1029,7 +1030,9 @@ impl Checked<'_> {
     /// runtime (ADR 0220).
     pub fn lower_linked(&self, table: &str, wasm: bool) -> Fallible<Lowered> {
         let name = self.entry()?;
-        if let Some((mut code, optimize)) = direct::lower(self, name) {
+        if !self.has_parallel_arrays()
+            && let Some((mut code, optimize)) = direct::lower(self, name)
+        {
             locate(&mut code, table, &self.program.shifted);
             return Ok(Lowered {
                 code,
@@ -6049,6 +6052,11 @@ impl Lower<'_> {
                 match id {
                     _ if self.locals.contains(id) => {
                         format!("Engine(d).apply(&{}.clone(),{args},{s:?})?", local(id))
+                    }
+                    _ if let Some(op) = crate::parallel::operation(id) => {
+                        format!(
+                            "{{let args={args};let job=parallel::ArrayJob{{op:{op:?},args:&args,span:{s:?}}};let f=args.last().unwrap();let callback=|a| finish(Engine(d).apply(f,a,{s:?}));let (stack,init)=portable::array_stack();job.run(stack,init,|range|job.leaves(range,callback),callback)?}}"
+                        )
                     }
                     // A user effect operation (ADR 0154).
                     _ if self.checked.globals.operations.contains_key(id) => {

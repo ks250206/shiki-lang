@@ -550,7 +550,11 @@ pub fn compile(
     };
     let command = if run { "run" } else { "build" };
     let table = source_table(sources);
-    let core = if target == "mir" {
+    let core = if target == "mir"
+        || (target == "native"
+            && checked.has_parallel_arrays()
+            && crate::pipeline::requested() == crate::pipeline::Requested::Auto)
+    {
         None
     } else {
         crate::pipeline::prepare(command, target, || {

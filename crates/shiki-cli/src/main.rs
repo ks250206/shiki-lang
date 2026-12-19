@@ -18,6 +18,7 @@ mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 mod notebook;
+mod parallel;
 mod pipeline;
 #[cfg(target_family = "wasm")]
 mod playground;
@@ -2186,6 +2187,7 @@ fn load_source(
     if prelude {
         extra.push(prelude::MODULE.into());
     }
+    let source = parallel::prepare_host(source)?;
     let result = shiki_syntax::load_package_with(
         &source,
         &extra,
@@ -2206,6 +2208,8 @@ fn load_source(
                 .read_module(package, module, || fs::read_to_string(&path))
                 .map_err(|e| project.not_found(package, module, &path, e))?;
             debug_assert_eq!(id, sources.len());
+            let content =
+                parallel::prepare_host(content).map_err(|d| io::Error::other(d.message))?;
             sources.push((path.display().to_string(), content.clone()));
             Ok(content)
         },
@@ -2301,6 +2305,8 @@ fn execute(
             return Ok(report_check_errors(project, &program, first, sources, json));
         }
     };
+    #[cfg(not(target_family = "wasm"))]
+    checked.check_parallel_arrays()?;
     #[cfg(not(target_family = "wasm"))]
     let checked_at = allocations::Sample::now();
     if cmd == "prove" {

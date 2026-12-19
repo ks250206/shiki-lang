@@ -15,6 +15,8 @@ use std::{
 mod browser;
 mod generator;
 mod numeric;
+#[cfg(not(target_family = "wasm"))]
+mod parallel;
 pub(crate) use numeric::core_ir::CoreVm;
 
 type Scope = HashMap<String, Value>;
@@ -1697,6 +1699,13 @@ impl<'a> Vm<'a> {
         mut args: Vec<Value>,
         call_span: Span,
     ) -> Fallible<Value> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.fuel.is_none()
+            && self.handlers.is_empty()
+            && let Some(op) = crate::parallel::operation(&f.name.text)
+        {
+            return self.array_job(op, &args, call_span);
+        }
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
         // A built-in written in Shiki takes no frame (ADR 0291).

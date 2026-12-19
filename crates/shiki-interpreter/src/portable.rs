@@ -1720,3 +1720,16 @@ pub fn update<'a>(
         }
     })
 }
+
+#[cfg(not(target_family = "wasm"))]
+pub fn array_stack() -> (usize, fn()) {
+    (
+        WORKER_STACK_SIZE.load(Ordering::Relaxed),
+        WORKER_STACK_INIT.get().copied().unwrap_or(|| {}),
+    )
+}
+#[cfg(target_family = "wasm")]
+#[allow(dead_code)]
+pub fn array_stack() -> (usize, fn()) {
+    (0, || {})
+}

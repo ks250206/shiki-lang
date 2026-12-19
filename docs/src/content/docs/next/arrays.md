@@ -455,3 +455,23 @@ Err("graph index out of range")
 ```
 
 [Playground で試す](../../playground/?example=cycles)。同じ要素へ何度到達しても、結果には一度だけ現れます。実行時に一時的なグラフを作り、到達できない循環を回収します。元の値は変わりません。要素と始点はそれぞれ最大 65,536 個、矢印は合計 262,144 本までです。個数の不一致、上限超過、範囲外の添字は `Err` になります。`reachable` はインタープリター・Wasm・ネイティブ・JavaScript のどれでも同じ結果になります。
+
+## 純粋関数による並列処理
+
+`par_map` は入力順に結果を返し、`par_filter` は条件を満たす要素の順序を保ちます。
+次の関数に `[1, 2, 3, 4]` を渡すと、偶数の二乗の和 `20` が得られます。
+
+```shiki
+fn even_squares(xs: Array[Int]) -> Int {
+  let evens = xs.par_filter(fn(x) { x % 2 == 0 })
+  evens.par_map(fn(x) { x * x }).par_reduce(0, fn(a, b) { a + b })
+}
+```
+
+コールバックには純粋な関数かインラインクロージャを渡します。要素は再利用可能で、
+要素・結果・取り込む値には `Send` が必要です。`await` は不要です。
+`Parallel.map(xs, f)`、`Parallel.filter(xs, p)`、`Parallel.reduce(xs, init, op)` も使えます。
+
+`par_reduce` は先頭から256要素ずつ左畳み込みし、隣り合う部分結果を左から対にして結合します。
+余った末尾は次の段に引き継ぎ、最後に一度だけ `op(init, root)` を計算します。
+空配列では `init` を返します。減算などでは逐次の左畳み込みと結果が異なることがあります。

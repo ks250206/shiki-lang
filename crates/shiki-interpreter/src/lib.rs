@@ -39,6 +39,10 @@ pub use hooks::{is_hook, qualified as is_qualified};
 mod atomic;
 mod operations;
 mod ownership;
+#[cfg(not(target_family = "wasm"))]
+mod parallel;
+#[cfg(not(target_family = "wasm"))]
+mod parallel_check;
 #[cfg(target_family = "wasm")]
 mod portable;
 mod queue;

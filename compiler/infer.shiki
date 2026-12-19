@@ -1186,8 +1186,48 @@ fn require_label(st: St, label: String, site: Span) -> Result[Unit, Problem] {
   Err(fail(st, site, "SHK-E001", "call requires the " + label + " effect" + fix))
 }
 
+fn parallel_array(st: St, n: Name, item: Ty, args: Array[Int]) -> Out {
+  let reduce = n.text == "par_reduce" || n.text == "Parallel.reduce"
+  let mapping = n.text == "par_map" || n.text == "Parallel.map"
+  arity(st, n, if reduce { 2 } else { 1 }, args.len())?
+  let (st, output) = if mapping { fresh(st) } else { (st, item) }
+  let callback = types.function(if reduce { [item, item] } else { [item] }, if reduce || mapping { output } else { Ty.TyBool })
+  let signature = types.function(if reduce { [item, callback] } else { [callback] }, if reduce { item } else { Ty.TyArray(output) })
+  let (st, result) = apply(st, n, signature, args, true)?
+  let site = args.last().unwrap()
+  let span = st.arena[site].span
+  let input = res(st, item)
+  if !transferable(st, input, "Send", [], false) || !transferable(st, input, "Reusable", [], false) || !transferable(st, res(st, output), "Send", [], false) {
+    return Err(fail(st, n.span, "SHK-T007", "parallel arrays require reusable Send elements and Send results"))
+  }
+  // Function types do not carry an environment witness. Only a function
+  // item or a closure whose captures we can inspect is admissible.
+  match kind_of(st, site) {
+    Some(ExprKind.Closure(_, _, _, _, _, _)) => {
+      for (_, (use_at, decl)) in st.defs.iter() {
+        if use_at.file == st.file && use_at.start >= span.start && use_at.end <= span.end {
+          for local in st.locals {
+            if local.decl == decl && !transferable(st, res(st, local.ty), "Send", [], false) {
+              return Err(fail(st, span, "SHK-T007", "parallel callback captures non-Send " + local.name))
+            }
+          }
+        }
+      }
+    },
+    Some(ExprKind.Var(key)) if find_local(st, key.text) == None => (),
+    _ => return Err(fail(st, span, "SHK-T007", "parallel callback needs a function item or a closure with Send captures")),
+  }
+  Ok((st, result))
+}
+
 fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out {
   let (written, args) = split_type_arguments(st, children)
+  if ["Parallel.map", "Parallel.filter", "Parallel.reduce"].contains(n.text) {
+    arity(st, n, if n.text == "Parallel.reduce" { 3 } else { 2 }, args.len())?
+    let (st, item) = fresh(st)
+    let (st, _) = expect(st, args[0], Ty.TyArray(item))?
+    return parallel_array(st, n, res(st, item), args[1..<args.len()])
+  }
   match shadowing_local(st, n) {
     Some((owner, member)) => if written.is_empty() {
       return shadowed_member(st, e, owner, member, Some(args), hint)
@@ -2162,8 +2202,8 @@ fn collection_key(st: St, t: Ty) -> Bool {
 // per path. Parameters inside a declaration are covered by its arguments.
 fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bool) -> Bool {
   match t {
-    Ty.TyParam(_) => return template || candidates(st, t).contains(marker),
-    Ty.TyDyn(name) => return name.split(" + ").contains(marker),
+    Ty.TyParam(_) => return template || candidates(st, t).contains(if marker == "Reusable" { "Copy" } else { marker }),
+    Ty.TyDyn(name) => return marker == "Reusable" || name.split(" + ").contains(marker),
     Ty.TyVar(_) | Ty.TyDeque(_) | Ty.TyHeap(_) | Ty.TyIter(_) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyFn(_, _, _) | Ty.TyCell(_) | Ty.TyOther(_) => return false,
     Ty.TyNamed(q, args) => {
       // Numeric and tensor metadata are static. Sized collections and
@@ -2186,7 +2226,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
       }
       let path = seen.push(q)
       if let Some(r) = st.g.records.get(q) {
-        if marker == "Sync" && st.g.modules[r.home].program.structs.iter().any(fn(d: ast.Struct) { d.affine && st.g.modules[r.home].prefix + d.name.text == q }) {
+        if (marker == "Sync" || marker == "Reusable") && st.g.modules[r.home].program.structs.iter().any(fn(d: ast.Struct) { d.affine && st.g.modules[r.home].prefix + d.name.text == q }) {
           return false
         }
         for f in r.fields { if !transferable(st, f.ty, marker, path, true) {
@@ -2443,6 +2483,11 @@ fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
 }
 
 fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
+  if let Ty.TyArray(item) = t {
+    if ["par_map", "par_filter", "par_reduce"].contains(n.text) {
+      return parallel_array(st, n, item, args)
+    }
+  }
   if t == Ty.TyString && (n.text == "pad_start" || n.text == "pad_end") {
     arity(st, n, 2, args.len())?
     let (st, width) = expect(st, args[0], Ty.TyInt)?

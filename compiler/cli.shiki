@@ -172,6 +172,21 @@ pub fn error_text(args: Array[String], message: String) -> String {
   "{\"schemaVersion\":1,\"severity\":\"error\",\"code\":" + sourcemap.quote(code) + ",\"message\":" + sourcemap.quote(message) + "}"
 }
 
+// ADR 0327. Route checked array operations through the shared host
+// lowering, including the interpreter and standalone Rust AOT runtime.
+fn parallel_arrays(g: resolve.Globals) -> Bool {
+  for md in g.modules {
+    for e in md.program.arena {
+      match e.kind {
+        ast.Syntax.Expr(ast.ExprKind.Method(n)) if ["par_map", "par_filter", "par_reduce"].contains(n.text) => return true,
+        ast.Syntax.Expr(ast.ExprKind.Call(n)) if ["Parallel.map", "Parallel.filter", "Parallel.reduce"].contains(n.text) => return true,
+        _ => (),
+      }
+    }
+  }
+  false
+}
+
 async fn extended_test() -> Result[Unit, String] effects { Async, FileSystem } {
   if (await Fs.read_text("\0host-backend")).is_ok() {
     return Ok(())
@@ -295,6 +310,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(diagnostic(d, package.files, path, json))
       },
     }
+    if parallel_arrays(checked.g) {
+      return await extended_test()
+    }
     let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
     if !ok { await Cli.exit(1) }
     return Ok(())
@@ -396,7 +414,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   } else { await gather(entry, Map.new(), graph.roots)? }
   if !bootstrap {
     match check.check_package(pkg.sources) {
-      Ok(_) => {},
+      Ok(c) => if action != "check" && parallel_arrays(c.g) {
+        if (await Fs.read_text("\0host-backend")).is_ok() {
+          return Ok(())
+        }
+      },
       Err(d) => {
         if await handoff(d, pkg) {
           return Ok(())

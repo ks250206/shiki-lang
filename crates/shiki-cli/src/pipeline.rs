@@ -161,7 +161,12 @@ pub fn interpreter(
     if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
         return Ok(None);
     }
-    if requested == Requested::Auto && shiki_interpreter::ir::has_async_main(checked) {
+    #[cfg(not(target_family = "wasm"))]
+    let parallel = checked.has_parallel_arrays();
+    #[cfg(target_family = "wasm")]
+    let parallel = false;
+    if requested == Requested::Auto && (shiki_interpreter::ir::has_async_main(checked) || parallel)
+    {
         let _ = FALLBACK.set(CORE_UNSUPPORTED);
         return Ok(None);
     }
