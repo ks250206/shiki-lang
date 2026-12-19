@@ -240,6 +240,8 @@ fn repository_corpus() {
     // and the self-hosted parser does not yet match; their constant values,
     // expansions and diagnostics must still agree.
     let gaps = compare(&names, &cases);
+    // process.shiki now matches because qualified() recognizes Process.spawn
+    // and Process.run as built-in calls. Keep it out of the gap list.
     let known = [
         "collections.shiki",
         "constants.shiki",
