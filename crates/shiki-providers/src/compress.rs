@@ -41,6 +41,13 @@ fn inflate(input: &[u8], limit: usize, zlib: bool) -> Output {
 pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
     let level = Compression::default();
     match (op, args) {
+        ("zstd_compress", [data]) => {
+            let out = ruzstd::encoding::compress_to_vec(
+                *data,
+                ruzstd::encoding::CompressionLevel::Fastest,
+            );
+            (out.len() <= MAX).then_some(out)
+        }
         ("gzip_compress", [data]) => bounded(GzEncoder::new(*data, level), MAX),
         ("deflate_compress", [data]) => bounded(DeflateEncoder::new(*data, level), MAX),
         ("zlib_compress", [data]) => bounded(ZlibEncoder::new(*data, level), MAX),
@@ -50,6 +57,11 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
                 return None;
             }
             match op {
+                "zstd_decompress" => {
+                    let mut decoder = ruzstd::decoding::StreamingDecoder::new(*data).ok()?;
+                    let out = bounded(&mut decoder, limit)?;
+                    decoder.into_inner().is_empty().then_some(out)
+                }
                 "gzip_decompress" => bounded(MultiGzDecoder::new(*data), limit),
                 "deflate_decompress" => inflate(data, limit, false),
                 "zlib_decompress" => inflate(data, limit, true),

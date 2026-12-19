@@ -13,13 +13,14 @@ default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "form
 crypto = ["dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
 pattern = ["dep:regex", "dep:serde_json"]
 calendar = ["dep:jiff"]
-compress = ["dep:flate2"]
+compress = ["dep:flate2", "dep:ruzstd"]
 raster = ["dep:image"]
 exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 formats = ["dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 binary = ["dep:encoding_rs"]
 
 [dependencies]
+ruzstd = { version = "0.9.1", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 regex = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }

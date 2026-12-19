@@ -3,6 +3,8 @@ title: First Program
 description: Write, check, and run your first Shiki program.
 ---
 
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI.
+
 For full installation and project scaffolding instructions, see [Project Setup & Complete Toolchain Guide](../getting-started/).
 
 Save the following as `hello.shiki`:

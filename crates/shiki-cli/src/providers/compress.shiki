@@ -4,6 +4,9 @@ import std.wire
 pub fn gzip_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "gzip_compress", [data]) }
 pub fn gzip_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { wire.call("compress", "gzip_decompress", [data, wire.utf8(max_bytes.to_string())]) }
 pub fn gzip_decompress(data: Array[Int]) -> Result[Array[Int], String] { gzip_decompress_limit(data, 65536) }
+pub fn zstd_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "zstd_compress", [data]) }
+pub fn zstd_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { wire.call("compress", "zstd_decompress", [data, wire.utf8(max_bytes.to_string())]) }
+pub fn zstd_decompress(data: Array[Int]) -> Result[Array[Int], String] { zstd_decompress_limit(data, 65536) }
 pub fn zlib_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "zlib_compress", [data]) }
 pub fn zlib_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { wire.call("compress", "zlib_decompress", [data, wire.utf8(max_bytes.to_string())]) }
 pub fn zlib_decompress(data: Array[Int]) -> Result[Array[Int], String] { zlib_decompress_limit(data, 65536) }

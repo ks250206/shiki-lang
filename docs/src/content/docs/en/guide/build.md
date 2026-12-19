@@ -3,6 +3,8 @@ title: Build & Multi-Target Execution
 description: Compile and run Shiki programs on Interpreter, Native AOT, WASI Preview 1 WebAssembly, JavaScript/TypeScript, Browser, Component Model, and FFI targets.
 ---
 
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC. The CLI embeds the host archive, WASI reactor and WASI runner at release time. CI extracts the ZIP outside the checkout and checks the resulting binaries against fixed outputs.
+
 Shiki compiles the same checked source code to multiple targets with identical overflow checks, contract checks, and structured error reporting (`file:line:column: error[CODE]: message`).
 
 ## Standalone native and WASI programs

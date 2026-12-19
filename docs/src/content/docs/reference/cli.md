@@ -3,6 +3,8 @@ title: コマンドと診断
 description: CLI の引数、終了コード、JSON 診断とよくあるエラーの対処方法。
 ---
 
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
+
 ## コマンド早見表
 
 | コマンド | 動作 |

@@ -5,7 +5,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from candidate import EXE, build, pack, unpack
+from candidate import EXE, build, pack, target_dependencies, unpack
 
 
 class CandidateTest(unittest.TestCase):
@@ -35,6 +35,20 @@ class CandidateTest(unittest.TestCase):
         cli, dependencies = build("host", {"normal", "provider-only"})
         self.assertEqual(cli, Path(EXE))
         self.assertEqual([p["id"] for p in dependencies], ["normal", "provider-only"])
+
+    @patch("candidate.run")
+    def test_preview_covers_runner_and_both_providers(self, cargo):
+        packages = []
+        def output(*args):
+            if args[1] == "metadata":
+                return json.dumps({"packages": packages})
+            name = args[args.index("-p") + 1] + "-" + args[args.index("--target") + 1]
+            packages.append({"name": name, "version": "1", "source": "registry"})
+            return name + " v1\n"
+        cargo.side_effect = output
+        self.assertEqual({p["name"] for p in target_dependencies("host")},
+                         {f"{crate}-{target}" for crate in ("shiki-cli", "shiki-providers")
+                          for target in ("host", "wasm32-wasip1")})
 
     def test_deterministic_order_and_roundtrip(self):
         expected = self.zip.read_bytes()

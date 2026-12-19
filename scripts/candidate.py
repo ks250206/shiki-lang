@@ -125,6 +125,8 @@ def target_dependencies(target):
     """Preview CLI notices without cross-compiling. Releases use build artifacts."""
     tree = run("cargo", "tree", "--locked", "-p", "shiki-cli", "--target", target,
                "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
+    tree += run("cargo", "tree", "--locked", "-p", "shiki-cli", "--target", "wasm32-wasip1",
+                "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
     for platform in (target, "wasm32-wasip1"):
         tree += run("cargo", "tree", "--locked", "-p", "shiki-providers", "--target", platform,
                     "--edges", "normal,build", "--prefix", "none", "--format", "{p}")

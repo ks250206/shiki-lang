@@ -5,6 +5,8 @@ description: Install Shiki, scaffold apps and libraries with shiki new, configur
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
+
 This guide walks through installing Shiki, creating a project, managing dependencies and module visibility, using the full developer toolchain, and compiling to every supported target.
 
 ## 5-Minute Setup

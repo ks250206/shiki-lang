@@ -3,6 +3,8 @@ title: CLI Commands & Diagnostics Reference
 description: Complete command reference, flags, exit codes, JSON diagnostics, environment variables, and SHK-* diagnostic codes.
 ---
 
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
+
 ## Commands Quick Reference
 
 | Command | Description |

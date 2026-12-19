@@ -385,12 +385,14 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         }
         "Hash.sha256_bytes" | "Hash.sha512_bytes" => (vec![bytes()], bytes()),
         "Hash.crc32" => (vec![bytes()], Int),
-        "Compress.gzip_compress" | "Compress.zlib_compress" | "Compress.deflate_compress" => {
-            (vec![bytes()], bytes())
-        }
-        "Compress.gzip_decompress" | "Compress.zlib_decompress" | "Compress.deflate_decompress" => {
-            (vec![bytes(), Int], bytes())
-        }
+        "Compress.zstd_compress"
+        | "Compress.gzip_compress"
+        | "Compress.zlib_compress"
+        | "Compress.deflate_compress" => (vec![bytes()], bytes()),
+        "Compress.zstd_decompress"
+        | "Compress.gzip_decompress"
+        | "Compress.zlib_decompress"
+        | "Compress.deflate_decompress" => (vec![bytes(), Int], bytes()),
         "Uuid.v7" => (vec![Int, bytes()], Str),
         "Uuid.parse" | "BigInt.parse" | "Rational.parse" | "Decimal.parse" => (vec![Str], Str),
         "BigInt.isqrt" => (vec![Str], Str),

@@ -23,6 +23,7 @@ jobs:
         with:
           fetch-depth: 2
       - run: python3 -B scripts/test_ci_scope.py
+      - run: python3 -B scripts/test_cleanroom_e2e.py
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py
       - run: python3 -B scripts/test_version_sync.py
@@ -338,6 +339,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
+      - run: python -B scripts/test_cleanroom_e2e.py
       - id: baselines-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -369,7 +371,15 @@ jobs:
             cargo build --release --locked --manifest-path "$baseline/Cargo.toml" --target-dir "$PWD/target"
             cp target/release/shiki "$RUNNER_TEMP/shiki-$baseline"
           done
+      - name: Install Wasmtime
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
+          echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
       - run: python scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - name: Test the ZIP in an empty network namespace
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env PATH="$PATH" /usr/bin/python3 scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target x86_64-unknown-linux-gnu
       - name: Verify array workloads, timings and allocation budgets
         run: python scripts/bench_arrays.py --check --iterations 3 > array-performance.json
       - name: Check the LangArena port against its small inputs
@@ -430,8 +440,34 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
+      - run: python -B scripts/test_cleanroom_e2e.py
       - run: rustup target add wasm32-wasip1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - name: Install Wasmtime
+        shell: bash
+        run: |
+          base=https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            name=wasmtime-v51.0.0-x86_64-windows
+            curl -fsSL "$base/$name.zip" -o wasmtime.zip
+            unzip -q wasmtime.zip
+            cygpath -w "$PWD/$name" >> "$GITHUB_PATH"
+          else
+            name=wasmtime-v51.0.0-aarch64-macos
+            curl -fsSL "$base/$name.tar.xz" | tar -xJ
+            echo "$PWD/$name" >> "$GITHUB_PATH"
+          fi
       - run: python scripts/candidate.py --target ${{ matrix.target }}
+      - name: Test the ZIP offline
+        shell: bash
+        run: |
+          prefix=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            prefix=(sandbox-exec -p '(version 1)(allow default)(deny network*)')
+          fi
+          "${prefix[@]}" python scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-cli-${{ matrix.target }}

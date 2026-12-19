@@ -5,6 +5,8 @@ description: Shiki のインストール、shiki new によるプロジェクト
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
+
 このページでは、Shiki プロジェクトの立ち上げから日々の開発・テスト・静的検証・マルチターゲットビルド・配布までの **ツールチェーン全体** を 1 ページで網羅します。
 
 ## 5 分で始めるセットアップ

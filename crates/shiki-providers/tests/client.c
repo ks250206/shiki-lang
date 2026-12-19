@@ -104,6 +104,7 @@ int main(void) {
     expect(CALL(calendar,S("strftime"),S("0"),S("UTC"),S("%F %T")),S("1970-01-01 00:00:00"));
     expect(CALL(calendar,S("strptime"),S("2024-11-03 01:30:00"),S("%F %T"),ny),S("[1730611800000,1730615400000]"));
     compression(S("gzip_compress"),S("gzip_decompress"));
+    compression(S("zstd_compress"),S("zstd_decompress"));
     compression(S("zlib_compress"),S("zlib_decompress"));
     compression(S("deflate_compress"),S("deflate_decompress"));
     Input pixel=S("\xff\x80\0\x7f");

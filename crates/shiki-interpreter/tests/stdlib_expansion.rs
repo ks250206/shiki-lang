@@ -128,6 +128,13 @@ fn main() {
   assert compress.gzip_decompress(gz) == Ok(raw)
   assert compress.gunzip_text(compress.gzip_text(msg).unwrap()) == Ok(msg)
 
+  let zst = compress.zstd_compress(raw).unwrap()
+  assert zst.len() < raw.len()
+  assert compress.zstd_decompress(zst) == Ok(raw)
+  assert compress.zstd_decompress_limit(zst, 16).is_err()
+  assert compress.zstd_decompress(zst.concat([0])).is_err()
+  assert compress.zstd_decompress([1, 2, 3, 4]).is_err()
+
   let zl = compress.zlib_compress(raw).unwrap()
   assert compress.zlib_decompress(zl) == Ok(raw)
 

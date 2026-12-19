@@ -32,7 +32,13 @@ def main():
     files = {"Cargo.lock": lock("Cargo.lock", rust["lockfile"]["dependency-count"],
                                 rust["vulnerabilities"]["count"])}
     packages = {p["name"]: p for p in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]}
-    if "shiki-providers" not in packages or packages["shiki-rt"].get("dependencies"):
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
+        cwd=ROOT, timeout=60))
+    members = {p["name"] for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
+    if missing := members - packages.keys():
+        raise ValueError(f"Workspace crates missing from audited lockfile: {sorted(missing)}")
+    if "shiki-providers" not in members or packages["shiki-rt"].get("dependencies"):
         raise ValueError("Missing providers or unexpected shiki-rt dependencies")
     for directory in ("docs", "editors/vscode"):
         audit = scan(ROOT / directory, "npm", "audit", "--package-lock-only",
