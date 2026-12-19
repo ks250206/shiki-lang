@@ -65,9 +65,12 @@ fn direct_preview1() {
         let first = build();
         assert!(first == build());
         let mut guest = Command::new("wasmtime");
-        guest
-            .current_dir(&dir)
-            .args(["run", "-W", "gc=y,function-references=y,exceptions=y"]);
+        guest.current_dir(&dir).args([
+            "run",
+            "-W",
+            "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+        ]);
+        guest.arg("--env=FOO=bar=baz");
         if json {
             guest.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
         }
@@ -85,8 +88,7 @@ fn direct_preview1() {
         assert_eq!(direct.stderr, via.stderr);
         if json {
             let d: serde_json::Value = serde_json::from_slice(&via.stderr).unwrap();
-            assert_eq!(d["code"], "SHK-R002");
-            assert_eq!(d["line"], 2);
+            assert_eq!(d["severity"], "error");
         }
         String::from_utf8(via.stderr).unwrap()
     };
@@ -151,7 +153,110 @@ fn main() effects { Console } {
         let diagnostic = check(source, "", 1, false);
         assert!(diagnostic.contains(message), "{diagnostic}");
     }
-    check("fn main() {\n let x = 1 / 0 }", "", 1, true);
+    let division = check("fn main() {\n let x = 1 / 0 }", "", 1, true);
+    let d: serde_json::Value = serde_json::from_str(&division).unwrap();
+    assert_eq!(d["code"], "SHK-R002");
+    assert_eq!(d["line"], 2);
+    let diagnostic = |src: &str, stdout: &str, code: &str| {
+        let text = check(src, stdout, 1, false);
+        let json = check(src, stdout, 1, true);
+        let d: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(d["code"], code);
+        assert!(text.contains(code), "{text}");
+        (text, d)
+    };
+    for (src, stdout) in [
+        (
+            r#"fn main() effects { Console } { defer { println("cleanup") }; assert 1 == 2 }"#,
+            "cleanup\n",
+        ),
+        ("async fn main() effects { Async } { assert 1 == 2 }", ""),
+    ] {
+        let (text, d) = diagnostic(src, stdout, "SHK-R003");
+        let message = "assertion failed: left == right; left: 1, right: 2";
+        assert_eq!(d["message"], message);
+        assert!(text.contains(message), "{text}");
+    }
+    let controls = check(
+        r#"fn main() -> Result[Unit, String] { Err("bad\u{1}\u{8}\u{c}\u{1f}") }"#,
+        "",
+        1,
+        true,
+    );
+    assert!(controls.contains(r#"bad\u0001\b\f\u001f"#), "{controls}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&controls).unwrap()["message"],
+        "bad\x01\x08\x0c\x1f"
+    );
+    let unicode = r#"fn main() { let s = "四季🦀𝛼"; let x = 1 / 0 }"#;
+    let (text, d) = diagnostic(unicode, "", "SHK-R002");
+    for (field, offset) in [("column", "startByte"), ("endColumn", "endByte")] {
+        let at = d["span"][offset].as_u64().unwrap() as usize;
+        assert_eq!(d[field], unicode[..at].chars().count() + 1);
+    }
+    assert!(text.contains(&format!(":1:{}:", d["column"])));
+    let (_, depth) = diagnostic(
+        "fn recurse(n: Int) -> Int { let f = fn(x: Int) { recurse(x + 1) }; f(n) }\nfn main() { let x = recurse(0) }",
+        "",
+        "SHK-R005",
+    );
+    assert_eq!(depth["message"], "call depth limit exceeded");
+    check(
+        r#"fn main() effects { Console } {
+  let inf = 1.0 / 0.0
+  let nan = 0.0 / 0.0
+  println(2.5.round())
+  println((-2.5).round())
+  println(0.49999999999999994.round())
+  println((-0.0).round())
+  println(inf.round())
+  println(nan.round())
+  println(0.0.atan2(0.0))
+  println(0.0.atan2(-0.0) == 3.141592653589793)
+  println(inf.atan2(inf) == 0.7853981633974483)
+  println((-inf).atan2(-inf) == -2.356194490192345)
+  println((-1.0).atan2(inf))
+  println(inf.atan2(1.0) == 1.5707963267948966)
+  println(nan.atan2(0.0))
+  println(1.0.pow(nan))
+  println(nan.pow(0.0))
+  println((-1.0).pow(inf))
+  println((-2.0).pow(3.0))
+  println((-2.0).pow(2.0))
+  println((-0.0).pow(-3.0))
+  println((-inf).pow(0.5))
+  println(0.0.pow(0.5))
+}"#,
+        "3\n-3\n0\n-0\ninf\nNaN\n0\ntrue\ntrue\ntrue\n-0\ntrue\nNaN\n1\n1\n1\n-8\n4\n-inf\ninf\n0\n",
+        0,
+        false,
+    );
+    // Only frame needs the (i32) -> i32 signature in a WASI module.
+    check("fn main() { let s = 42.to_string() }", "", 0, false);
+    let module = fs::read(dir.join("guest.wasm")).unwrap();
+    assert_eq!(
+        module
+            .windows(5)
+            .filter(|w| *w == [0x60, 1, 0x7f, 1, 0x7f])
+            .count(),
+        1
+    );
+    let scratch = r#"async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
+  let a = 42.to_string()
+  let b = await Env.get("FOO=bar")?
+  println("hello")
+  println(b)
+  println(await Env.get("FOO\0")?)
+  let c = 2.5.to_string()
+  await Cli.stderr("err")?
+  println(a + c)
+  Ok(())
+}"#;
+    assert_eq!(
+        check(scratch, "hello\nNone\nNone\n422.5\n", 0, false),
+        "err"
+    );
+
     check(
         "async fn main() effects { Async, Console } { await Cli.exit(7) }",
         "",
@@ -185,6 +290,16 @@ fn main() effects { Console } {
         "Some(42)\nSome(-125)\nNone\n",
         0,
         false,
+    );
+    // The decimal parser has eight i32 locals and one f64 local. All
+    // parse and validity checks above should share that one body.
+    let module = fs::read(dir.join("guest.wasm")).unwrap();
+    assert_eq!(
+        module
+            .windows(5)
+            .filter(|w| *w == [2, 8, 0x7f, 1, 0x7c])
+            .count(),
+        1
     );
     check(
         r#"async fn main() -> Result[Unit, String] effects { Async, Console, Clock, Random, Environment } {
@@ -285,25 +400,35 @@ fn main() effects { Console } {
 }"#,
     )
     .unwrap();
-    let granted = Command::new(cli)
-        .current_dir(&dir)
-        .env("SHIKI_STAGE2_BIN", &stage)
-        .env("RUSTC", "/nonexistent/rustc")
-        .env("CARGO", "/nonexistent/cargo")
-        .args([
-            "run",
-            "main.shiki",
-            "--target",
-            "wasm",
-            "--policy",
-            "grants.json",
-        ])
-        .output()
-        .unwrap();
+    let policy_run = || {
+        Command::new(cli)
+            .current_dir(&dir)
+            .env("SHIKI_STAGE2_BIN", &stage)
+            .env("RUSTC", "/nonexistent/rustc")
+            .env("CARGO", "/nonexistent/cargo")
+            .args([
+                "run",
+                "main.shiki",
+                "--target",
+                "wasm",
+                "--policy",
+                "grants.json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let granted = policy_run();
     assert!(granted.status.success(), "{granted:?}");
     assert_eq!(
         granted.stdout,
         b"8\nErr(\"expected a random byte count of 0..65536\")\n"
+    );
+    fs::write(dir.join("grants.json"), r#"{"random":"yes"}"#).unwrap();
+    let invalid = policy_run();
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("SHK-I005"),
+        "{invalid:?}"
     );
     fs::write(
         dir.join("main.shiki"),
@@ -317,6 +442,23 @@ fn main() effects { Console } {
     .unwrap();
     let built = run("build", false);
     assert!(built.status.success(), "{built:?}");
+    // The next 32 KiB stdin reservation ends exactly at the page boundary.
+    let boundary = "x".repeat(65536 - 128 - 32768);
+    fs::write(dir.join("boundary"), &boundary).unwrap();
+    let one_page = Command::new("wasmtime")
+        .current_dir(&dir)
+        .env("RUSTC", "/nonexistent/rustc")
+        .args([
+            "run",
+            "-W",
+            "gc=y,function-references=y,exceptions=y,max-memory-size=65536",
+            "guest.wasm",
+        ])
+        .stdin(fs::File::open(dir.join("boundary")).unwrap())
+        .output()
+        .unwrap();
+    assert!(one_page.status.success(), "{one_page:?}");
+    assert_eq!(one_page.stdout, format!("[]\n{boundary}").as_bytes());
     let input = "雪".repeat(30000);
     fs::write(dir.join("input"), &input).unwrap();
     let mut via = Command::new(cli);
@@ -333,7 +475,7 @@ fn main() effects { Console } {
     direct.args([
         "run",
         "-W",
-        "gc=y,function-references=y,exceptions=y",
+        "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
         "guest.wasm",
         "α",
         "beta",
