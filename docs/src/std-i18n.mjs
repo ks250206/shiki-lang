@@ -1,4 +1,4 @@
-// Complete English descriptions for all 107 stdlib modules, 8 categories,
+// Complete English descriptions for all 108 stdlib modules, 8 categories,
 // 4 built-in categories, 29 built-in types, and bilingual (JA + EN) docs
 // for every built-in receiver method in Edition 2026.
 
@@ -58,6 +58,7 @@ export const BUILTIN_CATEGORIES_EN = {
 
 export const MODULE_DESCRIPTIONS_EN = {
   url: 'UTF-8 percent-encoding/decoding and order-preserving query string parsing and serialization.',
+  webformat: 'The WebFormat built-ins written in Shiki: percent-encoding, query and form decoding, multipart/form-data and cookie values, identical on every target.',
   html: 'HTML special-character escaping and safe text-interpolating templates.',
   session: 'Issue and verify expiration-checked, HMAC-SHA256-signed cookie values.',
   http: 'Pure HTTP request/response builders, JSON/binary bodies, flat async routing, and fallible middleware.',

@@ -87,7 +87,7 @@ function purePortable(extra = {}) {
   }
 }
 
-/** Bundled pure-Rust builtin (no Cargo feature: Linear/Cnn/Eis/Random/Digest/WebFormat/Ai). */
+/** Bundled pure-Rust builtin (no Cargo feature: Linear/Cnn/Eis/Random/Digest/Ai). */
 function bundledPortable(extra = {}) {
   return {
     interpreter: full('完全対応（組み込み純粋 Rust 実装）', 'Full support (bundled pure-Rust runtime)'),
@@ -156,10 +156,10 @@ function protocolModule(proto) {
   }
 }
 
-// Explicit per-module overrides for all 107 stdlib modules.
+// Explicit per-module overrides for all 108 stdlib modules.
 // Modules not listed in OVERRIDES fall back to purePortable() ONLY if verified pure.
 const MODULE_OVERRIDES = {
-  // ---- Bundled pure-Rust scientific / PRNG / WebFormat modules (NO Cargo features) ----
+  // ---- Bundled pure-Rust scientific / PRNG modules (NO Cargo features) ----
   random: bundledPortable({
     interpreter: full('完全対応（純粋 PRNG。暗号学的乱数 Random.bytes は別途 entropy 機能・--policy random:true 要）', 'Full support (pure PRNG; cryptographic Random.bytes separately uses entropy feature + policy random:true)'),
   }),
@@ -197,8 +197,10 @@ const MODULE_OVERRIDES = {
   ai: bundledPortable({
     js: partial('一部対応（quantize_i8 / logits / logits_i8 と純粋ヘルパーは動作。Ai.multi_head は JS 未実装）', 'Partial (quantize_i8 / logits / logits_i8 & pure helpers work; Ai.multi_head unsupported on JS)'),
   }),
-  url: bundledPortable({
-    js: partial('一部対応（url.parse 等の純粋操作は動作。WebFormat.encode/decode を使うクエリ構築は JS 未実装）', 'Partial (pure URL parsing works; WebFormat.encode/decode query builders unsupported on JS)'),
+  // WebFormat is std.webformat, one Shiki implementation for every target (ADR 0291).
+  url: purePortable(),
+  webformat: purePortable({
+    interpreter: full('完全対応（Shiki 実装。`WebFormat.*` は暗黙に import）', 'Full support (Shiki implementation; `WebFormat.*` imports it implicitly)'),
   }),
 
   // ---- Pure modules with special notes ----

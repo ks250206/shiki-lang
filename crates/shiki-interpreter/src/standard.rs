@@ -26,7 +26,6 @@ mod sciformat;
 mod serde;
 mod sparse;
 mod tiff;
-mod webform;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use binary::TextEncoding;
@@ -95,7 +94,6 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         }
         "Cnn" => "cnn",
         "Eis" if matches!(member, "impedance" | "fit") => "eis",
-        "WebFormat" => "webform",
         "Calendar" => "calendar",
         "Plot" => "plot",
         "Raster" => "raster",
@@ -120,21 +118,8 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let interval = || Ty::Named(TUPLE.into(), vec![F64, F64]);
     let pair = |t: Ty| Ty::Named(TUPLE.into(), vec![t, Int]);
     Some(match name {
-        "WebFormat.encode" | "WebFormat.decode" => (vec![Str], Str),
         // `std.serde.Value`; the checker requires the module (ADR 0221).
         "Json.parse_value" => (vec![Str], Ty::Named(JSON_VALUE.into(), vec![])),
-        "WebFormat.query" => (
-            vec![Str],
-            Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str]))),
-        ),
-        "WebFormat.form" => (
-            vec![Str, bytes(), Int],
-            Array(Box::new(Ty::Named(
-                TUPLE.into(),
-                vec![Str, Str, Str, bytes()],
-            ))),
-        ),
-        "WebFormat.cookie" => (vec![Str, Str], Str),
         "Linear.solve" | "Linear.least_squares" => {
             (vec![bytes(), floats(), bytes(), floats()], floats())
         }
@@ -594,7 +579,6 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "cnn" => cnn::call(name, args, span),
         "eis" => eis::call(name, args, span),
         "inference" => inference::call(name, args, span),
-        "webform" => webform::call(name, args, span),
         "binary" => binary::call(name, args, span),
         "compress" => compress::call(name, args, span),
         "calendar" => calendar::call(name, args, span),

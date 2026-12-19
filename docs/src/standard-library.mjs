@@ -48,7 +48,7 @@ const MODULE_CATEGORY = {
   serde: 'formats', xml: 'formats',
   // web
   cache: 'web', email: 'web', html: 'web', http: 'web', ip: 'web',
-  mime: 'web', net: 'web', session: 'web', template: 'web', url: 'web', web: 'web',
+  mime: 'web', net: 'web', session: 'web', template: 'web', url: 'web', web: 'web', webformat: 'web',
   // system
   cli: 'system', cron: 'system', db: 'system', diag: 'system', env: 'system', eventstore: 'system',
   fs: 'system', i18n: 'system', log: 'system', path: 'system', process: 'system',
@@ -75,6 +75,7 @@ const MODULE_CATEGORY = {
 
 const descriptions = {
   url: ['web-apps', 'UTF-8 のパーセント符号化と、キーの重複や順序を保つクエリ文字列の解析・組み立て。'],
+  webformat: ['web-apps', 'Shiki で書いた WebFormat 組み込み。パーセント符号化、クエリとフォームの復号、multipart/form-data、Cookie の値をすべてのターゲットで同じ結果にします。'],
   html: ['web-apps', 'HTML の特殊文字のエスケープと、テキストを挿入するテンプレート。'],
   session: ['web-apps', '有効期限と HMAC-SHA256 署名の付いた Cookie の値を発行・検証します。'],
   http: ['http-server', 'HTTP の要求・応答、JSON、バイナリ本文、ルーティングとミドルウェアを純粋な関数で扱います。'],

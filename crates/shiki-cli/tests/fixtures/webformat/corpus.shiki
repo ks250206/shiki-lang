@@ -1,0 +1,103 @@
+// Edge cases of WebFormat (ADR 0291). corpus.stdout is the output of the
+// Rust implementation this module replaced; every target must match it.
+fn show(r: Result[String, String]) effects { Console } { println(r) }
+fn first() effects { Console } {
+  for s in ["", "abc-._~123", "a b+c%d", "日本語", "\u{0}\u{7f}", "x/y?z=1&w", "🙂"] {
+    show(WebFormat.encode(s))
+  }
+  for s in ["", "plain", "a%20b%2Bc", "%", "%4", "%4g", "%zz", "%e6%97%a5", "%FF", "%EF%BB%BFa", "a+b", "%C3%A9%c3%a9", "%2"] {
+    show(WebFormat.decode(s))
+  }
+  for q in ["", "a=1&b=2", "a&&b=&=c", "k=%E3%81%82+x", "x=%", "a=1=2", "%2B=+", "&&&"] {
+    println(WebFormat.query(q))
+  }
+  let mut many = ""
+  for i in 0..<257 { many = many + "k" + i.to_string() + "=v&" }
+  println(WebFormat.query(many))
+  for c in [("session", "abc123"), ("", "x"), ("a b", "x"), ("k", "a;b"), ("k", "é"), ("k", ""), ("k!#$%&'*+-.^_`|~", "v")] {
+    show(WebFormat.cookie(c.0, c.1))
+  }
+  let enc = Bytes.utf8("name=Shiki&ver=1&e=%E3%81%82").unwrap()
+  println(WebFormat.form("application/x-www-form-urlencoded", enc, 1024))
+  println(WebFormat.form("Application/X-WWW-Form-Urlencoded ; charset=utf-8", enc, 1024))
+  println(WebFormat.form("application/x-www-form-urlencoded", enc, 3))
+  println(WebFormat.form("application/x-www-form-urlencoded", enc, -1))
+  println(WebFormat.form("application/x-www-form-urlencoded", [256], 10))
+  println(WebFormat.form("application/x-www-form-urlencoded", [-1], 10))
+  println(WebFormat.form("application/x-www-form-urlencoded", [255], 10))
+  println(WebFormat.form("application/x-www-form-urlencoded; \u{212A}=1", [97, 61, 49], 1024))
+  println(WebFormat.form("text/plain", [97], 1024))
+  println(WebFormat.form("multipart/form-data", [97], 1024))
+  println(WebFormat.form("multipart/form-data; boundary=", [97], 1024))
+  println(WebFormat.form("multipart/form-data; boundary=\"a b \"", [97], 1024))
+  println(WebFormat.form("multipart/form-data; boundary=x; boundary=y", [97], 1024))
+  println(WebFormat.form("multipart/form-data; boundary=\"q\\\"x\"", [97], 1024))
+  println(WebFormat.form("multipart/form-data; boundary=\"unterminated", [97], 1024))
+  println(WebFormat.form("multipart/form-data; boundary=\"esc\\", [97], 1024))
+  println(WebFormat.form("multipart/form-data; boundary=\"ok\" junk", [97], 1024))
+  println(WebFormat.form("multipart/form-data; =x", [97], 1024))
+  println(WebFormat.form("multipart/form-data; a", [97], 1024))
+  println(WebFormat.form("multipart/form-data; a=b c", [97], 1024))
+  println(WebFormat.form("multipart/form-data;\u{1}", [97], 1024))
+  println(WebFormat.form("multipart/form-data;\tboundary=b", [97], 1024))
+  let parts = [
+    "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHello\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nline1\r\n--XyZz\r\n--XyZ--\r\n",
+    "--XyZ\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nbody--XyZ\r\n--XyZ--",
+    "--XyZ--",
+    "--XyZ--\r\n",
+    "--XyZ--x",
+    "--XyY\r\n",
+    "--XyZ\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nx",
+    "--XyZ\r\nContent-Disposition: form-data; name=a\r\nContent-Disposition: form-data; name=b\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nContent-Type: a\r\nContent-Type: b\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nContent-Transfer-Encoding: base64\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nX-Other: 1\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nContent-Disposition: attachment; name=a\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nContent-Disposition: FORM-DATA; filename=a\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nbad header\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\n\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nBad Key: v\r\n\r\nx\r\n--XyZ--",
+    "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n--XyZ\r\n--XyZ--",
+    "--XyZ\r\nContent-Disposition: form-data; name=\"日本\"\r\n\r\nあ\r\n--XyZ--",
+    "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--XyZ--trailing",
+  ]
+  for p in parts {
+    println(WebFormat.form("multipart/form-data; boundary=XyZ", Bytes.utf8(p).unwrap(), 4096))
+  }
+  let mut bad = Bytes.utf8("--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--XyZ--").unwrap()
+  bad[8] = 255
+  println(WebFormat.form("multipart/form-data; boundary=XyZ", bad, 4096))
+  let mut big = "--b\r\nContent-Disposition: form-data; name=a\r\nX: "
+  big = big + "y".repeat(8200) + "\r\n\r\nv\r\n--b--"
+  println(WebFormat.form("multipart/form-data; boundary=b", Bytes.utf8(big).unwrap(), 100000))
+  let mut parts257 = ""
+  for i in 0..<257 { parts257 = parts257 + "--b\r\nContent-Disposition: form-data; name=n\r\n\r\nv\r\n" }
+  parts257 = parts257 + "--b--"
+  println(WebFormat.form("multipart/form-data; boundary=b", Bytes.utf8(parts257).unwrap(), 1000000).is_err())
+  println(WebFormat.form("x".repeat(8193), [], 10))
+}
+fn second() effects { Console } {
+  for s in ["%%41", "a%41b%42c", "%e6%97", "%41%", "%41%4", "%4%41", "100%", "%2b+%2B", "%é1", "%1é", "%00", "%41é%42", "é%", "%f0%9f%99%82!", "%ED%A0%80", "%c0%af"] {
+    println(WebFormat.decode(s))
+    println(WebFormat.query(s + "=" + s))
+  }
+  println(WebFormat.query("a+b=c+d&%2B+=+%2b"))
+  println(WebFormat.form("multipart/form-data; boundary=b", Bytes.utf8("--b\r\nContent-Disposition: form-data; name=a\r\n\r\n\u{0}\u{ff}\r\n--b--").unwrap(), 1000))
+  let mut raw = Bytes.utf8("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nxx\r\n--b--").unwrap()
+  raw[47] = 200
+  println(WebFormat.form("multipart/form-data; boundary=b", raw, 1000))
+  let mut hdr = Bytes.utf8("--b\r\nContent-Disposition: form-data; name=a\r\nX-Y: zz\r\n\r\nv\r\n--b--").unwrap()
+  hdr[52] = 233
+  println(WebFormat.form("multipart/form-data; boundary=b", hdr, 1000))
+  let pad = "y".repeat(8150)
+  println(WebFormat.form("multipart/form-data; boundary=b", Bytes.utf8("--b\r\nContent-Disposition: form-data; name=a\r\nX: " + pad + "\r\n\r\nv\r\n--b--").unwrap(), 100000))
+  let pad2 = "y".repeat(8146)
+  println(WebFormat.form("multipart/form-data; boundary=b", Bytes.utf8("--b\r\nContent-Disposition: form-data; name=a\r\nX: " + pad2 + "\r\n\r\nv\r\n--b--").unwrap(), 100000))
+  let pad3 = "y".repeat(8147)
+  println(WebFormat.form("multipart/form-data; boundary=b", Bytes.utf8("--b\r\nContent-Disposition: form-data; name=a\r\nX: " + pad3 + "\r\n\r\nv\r\n--b--").unwrap(), 100000))
+}
+fn main() effects { Console } {
+  first()
+  second()
+}

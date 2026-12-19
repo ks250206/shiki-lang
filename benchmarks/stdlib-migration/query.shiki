@@ -1,0 +1,8 @@
+// WebFormat.query on a 16-pair query string (ADR 0291).
+fn main() {
+  let mut q = ""
+  for i in 0..<16 { q = q + "key" + i.to_string() + "=value%20" + i.to_string() + "+x&" }
+  let mut n = 0
+  for _ in 0..<50 { n += WebFormat.query(q).unwrap().len() }
+  assert n == 800
+}

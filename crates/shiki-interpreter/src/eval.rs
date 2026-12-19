@@ -1694,6 +1694,10 @@ impl<'a> Vm<'a> {
     ) -> Fallible<Value> {
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
+        // A built-in written in Shiki takes no frame (ADR 0291).
+        if shiki_syntax::frameless(&f.name.text) {
+            self.depth = depth.saturating_sub(1);
+        }
         let measures = self.measures.len();
         self.call_stack.push((Some(f), call_span));
         let result = match self.try_invoke_compiled(f, &mut args) {
@@ -3981,6 +3985,15 @@ impl Session {
             }
         }
         program.functions[0].body.kind = ExprKind::Block(statements, None);
+        // `WebFormat.encode` names a module written in Shiki (ADR 0291); its
+        // files follow the submissions' IDs.
+        let texts: Vec<&str> = self
+            .inputs
+            .iter()
+            .map(String::as_str)
+            .chain([input])
+            .collect();
+        let mut program = shiki_syntax::link_implicit(program, &texts, texts.len() + 1)?;
         // The session is assembled from submissions, so generic traits are
         // expanded here as `parse` does for a file (ADR 0161).
         expand_generic_traits(&mut program)?;

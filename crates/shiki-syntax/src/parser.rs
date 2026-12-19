@@ -512,6 +512,13 @@ pub fn parse_submission(source: &str, file: usize, operations: &[Prototype]) -> 
     let mut p = parser(source, file, false)?;
     p.operation_names
         .extend(operations.iter().map(|op| op.name.text.clone()));
+    // The session links the implicit modules it names (ADR 0291,
+    // `link_implicit`); the submission spells their members as paths.
+    for &(alias, _, _) in IMPLICIT_MODULES {
+        if namespace_site(&p.tokens, p.source, alias).is_some() {
+            p.aliases.insert(alias.to_owned());
+        }
+    }
     file_body(&mut p)
 }
 
@@ -580,10 +587,109 @@ pub(super) fn linked_file(
         p.build_cst = false;
         p.elements.clear();
     }
-    let (module, imports) = header(&mut p)?;
+    let (module, mut imports) = header(&mut p)?;
+    implicit_imports(&mut p, module.as_deref(), &mut imports);
     resolve(module.as_deref(), &imports, &mut p.meta)?;
     let program = declarations(&mut p, module, imports)?;
     Ok((program, p.meta.library()))
+}
+
+/// Built-in namespaces implemented in Shiki (ADR 0291), with the standard
+/// module that implements each. A linked file that writes `WebFormat.f`
+/// imports the module under that alias, unless it declares the alias itself.
+/// The members are the public functions, in the order diagnostics list them.
+pub const IMPLICIT_MODULES: &[(&str, &str, &[&str])] = &[(
+    "WebFormat",
+    "std.webformat",
+    &["encode", "decode", "query", "form", "cookie"],
+)];
+
+/// The namespace of the implicit module that declares the linked name
+/// `std::webformat::encode`, with the rest of the name (`encode`).
+pub fn implicit_member(name: &str) -> Option<(&'static str, &str)> {
+    if !name.starts_with("std::") {
+        return None;
+    }
+    IMPLICIT_MODULES.iter().find_map(|&(alias, path, _)| {
+        let mut rest = name;
+        for part in path.split('.') {
+            rest = rest.strip_prefix(part)?.strip_prefix("::")?;
+        }
+        Some((alias, rest))
+    })
+}
+
+/// Whether the linked function `name` belongs to an implicit module. Such a
+/// function stands for a built-in that took no frame: it never recurses and
+/// takes no callbacks, and it does not count toward the call depth limit,
+/// so a call reaches the limit where the built-in did (ADR 0291).
+#[inline]
+pub fn frameless(name: &str) -> bool {
+    implicit_member(name).is_some()
+}
+
+/// The namespace of an implicitly imported module and its public members.
+pub fn implicit_module(path: &str) -> Option<(&'static str, &'static [&'static str])> {
+    IMPLICIT_MODULES
+        .iter()
+        .find(|(_, p, _)| *p == path)
+        .map(|&(alias, _, members)| (alias, members))
+}
+
+/// The first `alias.member` that the tokens write, unless they also declare
+/// `alias` as a type, function or constant.
+fn namespace_site(tokens: &[Token], source: &str, alias: &str) -> Option<Span> {
+    let mut code = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline));
+    let mut previous = "";
+    let mut site = None;
+    while let Some(t) = code.next() {
+        let text = t.text(source);
+        if text == alias {
+            if matches!(
+                previous,
+                "struct" | "enum" | "trait" | "type" | "newtype" | "effect" | "fn" | "const"
+            ) {
+                return None;
+            }
+            if site.is_none()
+                && previous != "."
+                && code.clone().next().is_some_and(|n| n.text(source) == ".")
+            {
+                site = Some(t.span);
+            }
+        }
+        previous = text;
+    }
+    site
+}
+
+/// Whether `source` writes `alias.member` for an implicit module (ADR 0291).
+pub(crate) fn names_namespace(source: &str, alias: &str) -> bool {
+    source.contains(alias)
+        && lexer::lex_with_file(source, 0, None)
+            .is_ok_and(|tokens| namespace_site(&tokens, source, alias).is_some())
+}
+
+fn implicit_imports(p: &mut Parser<'_>, module: Option<&str>, imports: &mut Vec<Import>) {
+    for &(alias, path, _) in IMPLICIT_MODULES {
+        if module == Some(path) || p.aliases.contains(alias) {
+            continue;
+        }
+        if let Some(span) = namespace_site(&p.tokens[p.pos..], p.source, alias) {
+            p.aliases.insert(alias.to_owned());
+            imports.push(Import {
+                path: path.to_owned(),
+                alias: Name {
+                    public: false,
+                    text: alias.to_owned(),
+                    span,
+                },
+                names: vec![],
+            });
+        }
+    }
 }
 
 fn file_body(p: &mut Parser<'_>) -> Fallible<Program> {
@@ -6851,7 +6957,6 @@ impl<'a> Parser<'a> {
                         | "Crypto"
                         | "Bytes"
                         | "Compress"
-                        | "WebFormat"
                         | "Hash"
                         | "Digest"
                         | "Ident"
@@ -7855,7 +7960,40 @@ fn integer_limit(name: &str) -> Option<Literal> {
 
 #[cfg(test)]
 mod tests {
-    use super::RESERVED;
+    use super::{IMPLICIT_MODULES, RESERVED, frameless, implicit_member, names_namespace};
+
+    #[test]
+    fn implicit_modules_name_their_members_and_frames() {
+        for &(alias, path, members) in IMPLICIT_MODULES {
+            let source = crate::standard_module(path).expect("bundled module");
+            for member in members {
+                let linked = format!("{}::{member}", path.replace('.', "::"));
+                assert_eq!(implicit_member(&linked), Some((alias, *member)));
+                assert!(frameless(&linked));
+                assert!(
+                    source.contains(&format!("pub fn {member}(")),
+                    "{path}.{member}"
+                );
+            }
+            assert!(!names_namespace(source, alias), "{path} names itself");
+        }
+        assert_eq!(implicit_member("std::webformatx::encode"), None);
+        assert!(!frameless("std::url::encode"));
+        assert!(!frameless("@::encode"));
+        assert!(names_namespace(
+            "fn f() { WebFormat.encode(s) }",
+            "WebFormat"
+        ));
+        assert!(!names_namespace(
+            "// WebFormat.encode\nfn f() { \"WebFormat.x\" }",
+            "WebFormat"
+        ));
+        assert!(!names_namespace(
+            "struct WebFormat {}\nfn f() { WebFormat.new() }",
+            "WebFormat"
+        ));
+        assert!(!names_namespace("fn f() { a.WebFormat.b }", "WebFormat"));
+    }
 
     #[test]
     fn reserved_keywords_are_strictly_sorted_for_binary_search() {

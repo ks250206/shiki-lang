@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 /// The bundled standard modules, by dotted import path.
 pub const STANDARD_MODULES: &[(&str, &str)] = &[
+    ("std.webformat", include_str!("../std/webformat.shiki")),
     ("std.url", include_str!("../std/url.shiki")),
     ("std.html", include_str!("../std/html.shiki")),
     ("std.session", include_str!("../std/session.shiki")),
@@ -205,7 +206,94 @@ fn load_package_in_scope(
         };
         loader.dependency(0, &import)?;
     }
-    for dep in loader.files {
+    merge(&mut entry, loader.files);
+    // Every use of a generic trait names its instance (ADR 0161).
+    crate::expand_generic_traits(&mut entry)?;
+    // A bound on an imported trait gains its supertraits (ADR 0119).
+    expand_supertraits(&mut entry.traits, &mut entry.functions, &mut entry.impls);
+    Ok(entry)
+}
+
+/// Link a program that was assembled without a loader, such as a REPL
+/// session, against the implicit modules of ADR 0291 that its `sources`
+/// name (`WebFormat.encode`). Its own names keep their spelling. The
+/// modules get file IDs from `first_file` on, after the program's own.
+pub fn link_implicit(mut entry: Program, sources: &[&str], first_file: usize) -> Fallible<Program> {
+    let used: Vec<_> = crate::IMPLICIT_MODULES
+        .iter()
+        .filter(|(alias, _, _)| {
+            sources
+                .iter()
+                .any(|s| crate::parser::names_namespace(s, alias))
+                && !entry
+                    .type_names()
+                    .chain(entry.value_names())
+                    .any(|n| n.text == *alias)
+        })
+        .collect();
+    if used.is_empty() {
+        return Ok(entry);
+    }
+    crate::constant::package_scope(|| {
+        let mut read = |_: usize, path: &str, _: usize| {
+            standard_module(path)
+                .map(str::to_owned)
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        };
+        let mut loader = Loader {
+            read: &mut read,
+            resolve: &|_, path: &str| (0, path.into()),
+            active: HashSet::new(),
+            exports: HashMap::new(),
+            libraries: HashMap::new(),
+            files: vec![],
+            next_id: first_file,
+        };
+        let mut aliases = HashMap::new();
+        for &&(alias, path, _) in &used {
+            let import = Import {
+                path: path.into(),
+                alias: Name {
+                    public: false,
+                    text: alias.into(),
+                    span: Span::default(),
+                },
+                names: vec![],
+            };
+            aliases.insert(alias.to_owned(), loader.dependency(0, &import)?);
+        }
+        let symbol = |n: &Name| {
+            let vis = if n.public {
+                Visibility::Public
+            } else {
+                Visibility::Private
+            };
+            (n.text.clone(), vis)
+        };
+        let mut scope = Scope {
+            prefix: String::new(),
+            package: 0,
+            aliases,
+            exports: &loader.exports,
+            types: entry.type_names().map(symbol).collect(),
+            traits: entry.traits.iter().map(|t| t.name.text.clone()).collect(),
+            values: entry.value_names().map(symbol).collect(),
+            consts: entry.consts.iter().map(|c| c.name.text.clone()).collect(),
+            operations: entry.operations.iter().map(|op| symbol(&op.name)).collect(),
+            locals: vec![],
+            local_counts: HashMap::new(),
+            selected: HashMap::new(),
+            shadowed: vec![],
+        };
+        scope.link(&mut entry)?;
+        entry.shadowed.append(&mut scope.shadowed);
+        merge(&mut entry, loader.files);
+        Ok(entry)
+    })
+}
+
+fn merge(entry: &mut Program, files: Vec<Program>) {
+    for dep in files {
         entry.expansions.extend(dep.expansions);
         entry.functions.extend(dep.functions);
         entry.operations.extend(dep.operations);
@@ -226,11 +314,6 @@ fn load_package_in_scope(
         entry.package_visible.extend(dep.package_visible);
         entry.file_packages.extend(dep.file_packages);
     }
-    // Every use of a generic trait names its instance (ADR 0161).
-    crate::expand_generic_traits(&mut entry)?;
-    // A bound on an imported trait gains its supertraits (ADR 0119).
-    expand_supertraits(&mut entry.traits, &mut entry.functions, &mut entry.impls);
-    Ok(entry)
 }
 
 type Symbols = HashMap<String, Visibility>;
@@ -907,6 +990,12 @@ impl Scope<'_> {
             Some((alias, raw)) => (Some(self.aliases[alias].as_str()), raw),
             None => (None, text.as_str()),
         };
+        // A built-in namespace implemented in Shiki (ADR 0291) keeps the
+        // diagnostics of the built-in: its private helpers are unknown.
+        let implicit = text.split_once("::").and_then(|(alias, _)| {
+            path.and_then(crate::implicit_module)
+                .filter(|m| m.0 == alias)
+        });
         // A re-exported name resolves in the module that declares it, and
         // so do the variants and associated functions of a re-exported
         // type (ADR 0167).
@@ -916,6 +1005,24 @@ impl Scope<'_> {
                 let exported = &self.exports[path];
                 let same_package = exported.package == self.package;
                 let table = exported.map(kind);
+                if let Some((alias, members)) = implicit
+                    && !members.contains(&name)
+                {
+                    let hint = match crate::suggest::closest(name, members.iter().copied()) {
+                        Some(c) => format!("; did you mean '{alias}.{c}'?"),
+                        None => {
+                            let all: Vec<String> =
+                                members.iter().map(|m| format!("{alias}.{m}")).collect();
+                            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+                            format!("; {}", crate::suggest::one_of(&all))
+                        }
+                    };
+                    return Err(Diagnostic::new(
+                        "SHK-N001",
+                        n.span,
+                        format!("unknown name '{alias}.{name}'{hint}"),
+                    ));
+                }
                 match table.get(name) {
                     Some(vis) if vis.visible_to(same_package) => {
                         Ok(with_prefix(&exported.prefix, name))
