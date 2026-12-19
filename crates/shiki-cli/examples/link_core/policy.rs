@@ -27,6 +27,86 @@ fn driver(cc: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+#[cfg(not(windows))]
+fn linker_env() -> BTreeMap<String, String> {
+    let keys = [
+        "PATH",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        #[cfg(target_os = "macos")]
+        "SDKROOT",
+    ];
+    keys.into_iter()
+        .filter_map(|key| env::var(key).ok().map(|v| (key.to_owned(), v)))
+        .collect()
+}
+
+#[cfg(windows)]
+fn linker_env() -> BTreeMap<String, String> {
+    // Clang discovers MSVC through Windows setup and profile directories even
+    // outside a developer prompt. Preserve native spelling for Env.list.
+    let mut candidates = Vec::new();
+    for (key, value) in env::vars() {
+        let name = key.to_ascii_uppercase();
+        if key.is_empty()
+            || key.contains(['=', '\0'])
+            || value.contains('\0')
+            || ["GITHUB_", "ACTIONS_", "RUNNER_", "CARGO_", "RUST"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            || env::var(&key).ok().as_deref() != Some(value.as_str())
+        {
+            continue;
+        }
+        let essential = matches!(
+            name.as_str(),
+            "PATH"
+                | "PATHEXT"
+                | "TEMP"
+                | "TMP"
+                | "TMPDIR"
+                | "SYSTEMROOT"
+                | "WINDIR"
+                | "SYSTEMDRIVE"
+                | "PROGRAMDATA"
+                | "ALLUSERSPROFILE"
+                | "LOCALAPPDATA"
+                | "APPDATA"
+                | "USERPROFILE"
+                | "COMSPEC"
+                | "PROCESSOR_ARCHITECTURE"
+                | "INCLUDE"
+                | "LIB"
+                | "LIBPATH"
+                | "PROGRAMW6432"
+                | "COMMONPROGRAMW6432"
+        ) || [
+            "PROGRAMFILES",
+            "COMMONPROGRAMFILES",
+            "VS",
+            "VC",
+            "WINDOWSSDK",
+            "UNIVERSALCRT",
+            "UCRT",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+        candidates.push((!essential, key, value));
+    }
+    candidates.sort_unstable();
+    // Leave headroom below Env.list's 64 KiB limit.
+    let mut remaining = 48 * 1024usize;
+    let mut vars = BTreeMap::new();
+    for (_, key, value) in candidates {
+        if let Some(left) = remaining.checked_sub(key.len() + value.len()) {
+            remaining = left;
+            vars.insert(key, value);
+        }
+    }
+    vars
+}
+
 pub fn command(
     cli: &Path,
     library: &Path,
@@ -56,36 +136,11 @@ pub fn command(
     } else {
         "host"
     };
-    let keys = [
-        "PATH",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        #[cfg(target_os = "macos")]
-        "SDKROOT",
-    ];
-    #[cfg(windows)]
-    let keys = keys
-        .into_iter()
-        .chain([
-            "SystemRoot",
-            "WINDIR",
-            "INCLUDE",
-            "LIB",
-            "VCToolsInstallDir",
-            "WindowsSdkDir",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-        ])
-        .collect::<Vec<_>>();
-    let vars = keys
-        .iter()
-        .filter_map(|&key| env::var(key).ok().map(|v| (key, v)))
-        .collect::<BTreeMap<_, _>>();
+    let vars = linker_env();
     let grants = json!({
         "file_limit":64 * 1024 * 1024,
         "files":{"root":root,"temp":".","allow":["read","create","modify"]},
-        "environment":keys,
+        "environment":vars.keys().collect::<Vec<_>>(),
         "c_functions":{"shiki_emit_v1":{"library":std::path::absolute(library)?,"params":["Array[Int]"],"result":"Int"}},
         "spawns":[{"argv":argv,"env":vars}]
     });
