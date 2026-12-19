@@ -10,7 +10,10 @@ pub use abi::{
     NATIVE_OPT_DISABLE_ENV, NATIVE_OPT_ENABLE_ENV, NativeOptConfig, NativeOptPass,
     UnknownNativeOptPass,
 };
-use cranelift_codegen::ir::{AbiParam, Type, types::*};
+use cranelift_codegen::{
+    ir::{AbiParam, Type, types::*},
+    isa::{self, OwnedTargetIsa},
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use shiki_syntax::Span;
@@ -35,12 +38,18 @@ fn optimize_native(
 mod emit;
 pub mod jit;
 
-/// Host ISA for position-independent object files. JITBuilder selects its own flags.
-pub fn object_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+const X64_MSVC: &str = "x86_64-pc-windows-msvc";
+
+/// Host object ISA. JITBuilder selects its own flags.
+pub fn object_isa() -> Result<OwnedTargetIsa, String> {
+    finish_object_isa(cranelift_native::builder()?)
+}
+
+fn finish_object_isa(builder: isa::Builder) -> Result<OwnedTargetIsa, String> {
     use cranelift_codegen::settings::{self, Configurable};
     let mut flags = settings::builder();
     flags.set("is_pic", "true").map_err(|e| e.to_string())?;
-    cranelift_native::builder()?
+    builder
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())
 }
@@ -217,6 +226,10 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
 }
 
 struct Runtime {
+    // COFF creates a .refptr section per PIC data symbol. Share one across
+    // all slot sites so large programs fit within the section count limit.
+    slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
+    function_table: Option<cranelift_module::DataId>,
     messages: BTreeMap<String, cranelift_module::DataId>,
     layout: emit::RuntimeLayout,
     enter: FuncId,
@@ -292,6 +305,8 @@ fn generate_internal<M: Module>(
         PointerWidth::Bits32
     };
     let mut rt = Runtime {
+        slot_pool: None,
+        function_table: None,
         messages: BTreeMap::new(),
         layout: emit::RuntimeLayout::new(width),
         enter: import(m, "shiki_rt_enter")?,
@@ -408,6 +423,12 @@ fn generate_internal<M: Module>(
         out.code_bytes += ctx.compiled_code().unwrap().code_buffer().len();
         m.clear_context(&mut ctx);
     }
+    if let Some((id, bytes)) = rt.slot_pool {
+        let mut data = cranelift_module::DataDescription::new();
+        data.define(bytes.into_boxed_slice());
+        data.set_align(8);
+        m.define_data(id, &data)?;
+    }
     Ok(out)
 }
 
@@ -472,7 +493,16 @@ fn object_internal(
         .map_err(Error::Unsupported)?;
     let verified = optimize_native(&mut core).map_err(Error::Unsupported)?;
     emit_verified_object(
-        &verified, config, rc_elision, loop_mode, metadata, None, false,
+        &verified,
+        ObjectOptions {
+            config,
+            rc_elision,
+            loop_mode,
+            bootstrap: false,
+        },
+        metadata,
+        None,
+        object_isa().map_err(Error::Verification)?,
     )
 }
 
@@ -500,6 +530,36 @@ pub fn bridge_object(
     clif: Option<&mut String>,
     bootstrap: bool,
 ) -> Result<Vec<u8>, Error> {
+    bridge_object_with_isa(
+        verified,
+        metadata,
+        clif,
+        bootstrap,
+        object_isa().map_err(Error::Verification)?,
+    )
+}
+
+/// Exercise the MSVC object writer on other x86-64 hosts with the same data layout.
+#[doc(hidden)]
+#[cfg(target_arch = "x86_64")]
+pub fn msvc_bridge_object(
+    verified: &ir::Verified<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+    bootstrap: bool,
+) -> Result<Vec<u8>, Error> {
+    let builder = isa::lookup_by_name(X64_MSVC).map_err(|e| Error::Verification(e.to_string()))?;
+    let isa = finish_object_isa(builder).map_err(Error::Verification)?;
+    assert!(isa.flags().is_pic());
+    bridge_object_with_isa(verified, metadata, None, bootstrap, isa)
+}
+
+fn bridge_object_with_isa(
+    verified: &ir::Verified<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+    clif: Option<&mut String>,
+    bootstrap: bool,
+    isa: OwnedTargetIsa,
+) -> Result<Vec<u8>, Error> {
     // The verified Core bridge has a fixed policy independent of the producer.
     let config = NativeOptConfig::default();
     let rc_elision = ir::opt::OptConfig::default().rc_elision;
@@ -509,19 +569,39 @@ pub fn bridge_object(
         emit::slots::LoopMode::SlotBaseline
     };
     emit_verified_object(
-        verified, config, rc_elision, mode, metadata, clif, bootstrap,
+        verified,
+        ObjectOptions {
+            config,
+            rc_elision,
+            loop_mode: mode,
+            bootstrap,
+        },
+        metadata,
+        clif,
+        isa,
     )
+}
+
+struct ObjectOptions {
+    config: NativeOptConfig,
+    rc_elision: bool,
+    loop_mode: emit::slots::LoopMode,
+    bootstrap: bool,
 }
 
 fn emit_verified_object(
     verified: &ir::Verified<'_>,
-    config: NativeOptConfig,
-    rc_elision: bool,
-    loop_mode: emit::slots::LoopMode,
+    options: ObjectOptions,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
     clif: Option<&mut String>,
-    bootstrap: bool,
+    isa: OwnedTargetIsa,
 ) -> Result<Vec<u8>, Error> {
+    let ObjectOptions {
+        config,
+        rc_elision,
+        loop_mode,
+        bootstrap,
+    } = options;
     use cranelift_codegen::ir::InstBuilder;
     use cranelift_module::{DataDescription, default_libcall_names};
     use cranelift_object::{ObjectBuilder, ObjectModule};
@@ -538,7 +618,6 @@ fn emit_verified_object(
     if !sig.params.is_empty() {
         return Err(reject(sig.item.span, "main parameters"));
     }
-    let isa = object_isa().map_err(Error::Verification)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
     let generated = generate_internal(&mut m, verified, config, rc_elision, bootstrap, loop_mode)?;
     if let Some(text) = clif {

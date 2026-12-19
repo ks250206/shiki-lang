@@ -295,6 +295,10 @@ fn usage() -> std::process::ExitCode {
     std::process::ExitCode::from(2)
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "../tests/selfhost/stage1.rs"]
+mod stage1;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +346,81 @@ mod tests {
             );
             assert_eq!(fs::read(dir.join("program.o")).unwrap(), b"original");
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_msvc_object(
+        core: &ir::Program<ir::core::Function>,
+        sources: &[(String, String)],
+        bootstrap: bool,
+    ) {
+        use object::{Object, ObjectSection};
+        let verified = ir::verify(core).unwrap();
+        let bytes = native_codegen::msvc_bridge_object(
+            &verified,
+            |frames, sites| table::table(sources, frames, sites),
+            bootstrap,
+        )
+        .unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        assert_eq!(file.format(), object::BinaryFormat::Coff);
+        let sections = file.sections().count();
+        assert!(sections < 64, "unexpected COFF section count: {sections}");
+        for section in file
+            .sections()
+            .filter(|s| s.kind() == object::SectionKind::Text)
+        {
+            for (offset, reloc) in section.relocations() {
+                assert_ne!(
+                    reloc.kind(),
+                    object::RelocationKind::Absolute,
+                    "absolute text relocation at {offset:#x}: {reloc:?}"
+                );
+            }
+        }
+        validation::validate(&bytes).unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn msvc_slot_data_uses_shared_sections() {
+        let source = format!(
+            "fn main() effects {{ Console }} {{ {} }}",
+            (0..64)
+                .map(|i| format!("let f{i} = fn(x: Int) -> Int {{ x + {i} }}\nprintln(f{i}(42))\n"))
+                .collect::<String>()
+        );
+        let program = shiki_syntax::parse(&source).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        let core = ir::lower_checked_to_core(&checked).unwrap();
+        check_msvc_object(&core, &[("main.shiki".into(), source)], false);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "builds Stage 1 and lowers the full compiler"]
+    fn msvc_compiler_bootstrap_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let compiler = tmp.path().join("stage1.exe");
+        crate::stage1::build(&compiler);
+        let output = tmp.path().join("core.json");
+        // --emit core-json checks the host path exists but never links it.
+        let status = std::process::Command::new(&compiler)
+            .arg("build")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../compiler/main.shiki"
+            ))
+            .args(["--profile", "compiler-bootstrap", "--compiler-host"])
+            .arg(&compiler)
+            .args(["--emit", "core-json", "-o"])
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let input: Input = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        assert!(matches!(input.profile, Profile::CompilerBootstrap));
+        check_msvc_object(&input.core, &input.sources, true);
     }
 
     #[test]
