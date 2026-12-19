@@ -213,7 +213,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
               if home.types.contains_key(raw) && visibility.is_some() {
                 let callee = Name { text: owner.text + "@" + method.text, span: Span { start: owner.span.start, end: method.span.end } }
                 if visibility == Some(Visibility.Private) || home.types.get(raw) == Some(Visibility.Private) {
-                  return Err(problem("SHK-N004", at(file, callee.span), "private associated function"))
+                  return Err(problem("SHK-N004", at(file, callee.span), "'" + owner.text.replace("::", ".") + "." + method.text + "' is private"))
                 }
                 arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[1..<node.children.len()], ..node }
               }
@@ -335,6 +335,17 @@ fn parameters(f: ast.Function) -> Set[String] {
   out
 }
 
+// The owner in lib.Box[T].of belongs to the type namespace. Keep
+// ordinary indexing when a local shadows the import.
+fn imported_type(l: Loader, file: Int, locals: Set[String], n: Name) -> Bool {
+  let (alias, raw) = match n.text.split_once("::") { Some(pair) => pair, None => return false }
+  if locals.contains(alias) {
+    return false
+  }
+  let path = match module_at(l, file).aliases.get(alias) { Some(p) => p, None => return false }
+  module_at(l, l.ids.get(path).unwrap()).types.contains_key(raw)
+}
+
 // Links one node in scope `locals` and returns the scope that follows
 // it: a pattern or a statement adds its bindings for the nodes after it,
 // and an expression keeps what it binds inside to itself.
@@ -367,6 +378,19 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
     _ => (),
   }
   let c = e.children
+  if let Syntax.Expr(ExprKind.Method(_)) = e.kind {
+    let base = arena[c[0]]
+    if let Syntax.Expr(ExprKind.Index) = base.kind {
+      if let Syntax.Expr(ExprKind.Var(n)) = arena[base.children[0]].kind {
+        if imported_type(l, file, locals, n) {
+          linked(l, file, n, "type")?
+          linked_node(l, file, arena, base.children[1], locals)?
+          linked_children(l, file, arena, c[1..<c.len()], locals)?
+          return Ok(locals)
+        }
+      }
+    }
+  }
   match e.kind {
     // `let x = v`: `v` sees the scope before the binding.
     Syntax.Stmt(ast.Statement.Let(n, _, _)) => {
@@ -626,6 +650,16 @@ pub fn row_of(e: ast.Effects) -> Row {
   Row { labels: labels.sorted(), tail, callback: false }
 }
 
+fn mentions_self(t: TypeExpr) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, args) => n.text == "Self" || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    TypeKind.Projection(n, _) => n.text == "Self",
+    TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    TypeKind.Function(args, result, _, _) => mentions_self(result) || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    _ => false,
+  }
+}
+
 // `Globals::ty`: a written type in module `m` with the type parameters
 // `generics` in scope.
 pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
@@ -646,22 +680,67 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       let n = bounds[0]
       let q = canonical(g, m, n.text)
       let (home, raw) = origin(g, m, n.text)
+      let mut known = false
       for t in g.modules[home].program.traits {
         if t.name.text != raw { continue }
+        known = true
+        let prefix = "trait '" + q + "' cannot be used as dyn " + q + ": "
+        if !t.associated.is_empty() {
+          return Err(problem("SHK-T007", at(file, n.span), prefix + "it declares the associated type '" + t.associated[0].text + "'"))
+        }
         for member in t.methods {
-          let prefix = "trait '" + q + "' cannot be used as dyn " + q + ": "
           if member.params.is_empty() || member.params[0].name.text != "self" {
             return Err(problem("SHK-T007", at(file, n.span), prefix + "'" + member.name.text + "' is an associated function without self"))
           }
+          for p in member.params[1..<member.params.len()] {
+            if let Some(ty) = p.annotation {
+              if mentions_self(ty) {
+                return Err(problem("SHK-T007", at(file, n.span), prefix + "method '" + member.name.text + "' takes Self in a parameter other than self"))
+              }
+            }
+          }
           match member.result {
-            Some(r) => if head(r) == "Self" {
+            Some(r) => if mentions_self(r) {
               return Err(problem("SHK-T007", at(file, n.span), prefix + "method '" + member.name.text + "' returns Self"))
             },
             None => (),
           }
         }
       }
-      Ok(Ty.TyDyn([q].concat(bounds[1..<bounds.len()].iter().map(fn(b: Name) { b.text }).collect()).join(" + ")))
+      if !known {
+        let reason = match q {
+          "Display" | "Error" => "",
+          "Eq" => "method 'eq' takes Self in a parameter other than self",
+          "Hash" => "Hash requires Eq, which is not object-safe",
+          "Ord" => "method 'cmp' takes Self in a parameter other than self",
+          "Default" => "method 'default' returns Self",
+          "From" => "method 'from' returns Self",
+          "TryFrom" | "Parse" => "it declares the associated type 'Error'",
+          "Iterator" | "IntoIterator" => "it declares the associated type 'Item'",
+          "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Index" => "it declares the associated type 'Output'",
+          "Send" | "Sync" => return Err(problem("SHK-T007", at(file, n.span), "dyn requires a declared trait; Send and Sync can only follow it")),
+          _ => {
+            if g.modules[home].types.contains_key(raw) {
+              return Err(problem("SHK-T007", at(file, n.span), "dyn requires a trait, found type '" + q + "'"))
+            }
+            return Err(problem("SHK-N001", at(file, n.span), "unknown trait '" + q + "'"))
+          },
+        }
+        if !reason.is_empty() {
+          return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
+        }
+      }
+      let mut markers: Array[String] = []
+      for b in bounds[1..<bounds.len()] {
+        if !["Send", "Sync"].contains(b.text) || g.modules[m].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == b.text }) {
+          return Err(problem("SHK-T007", at(file, b.span), "a trait object names one trait; only Send and Sync may follow it"))
+        }
+        if markers.contains(b.text) {
+          return Err(problem("SHK-T007", at(file, b.span), "duplicate trait bound"))
+        }
+        markers = markers.push(b.text)
+      }
+      Ok(Ty.TyDyn(q + (if markers.contains("Send") { " + Send" } else { "" }) + (if markers.contains("Sync") { " + Sync" } else { "" })))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
     TypeKind.Projection(a, b) => Ok(Ty.TyOther(a.text + "." + b.text)),

@@ -1260,3 +1260,72 @@ fn associated_calls_and_collections() {
         "fn f() -> Result[Array[Int], String] { [Ok(1)].iter().collect() }",
     ]);
 }
+
+#[test]
+fn dyn_associated_calls_and_collection_bounds() {
+    assert_same(&[
+        "fn f(x: dyn Missing) {}",
+        "struct Data {} fn f(x: dyn Data) {}",
+        "trait A { fn same(self: Self, other: Self) -> Bool } fn f(x: dyn A) {}",
+        "trait A {} struct D { n: Int } impl A for D {} fn f(x: D) -> dyn A + Sync + Send { x }",
+        "trait A {} fn f(x: dyn A + Send) -> dyn A + Sync { x }",
+        "fn f(x: dyn Send) {}",
+        "fn f(x: dyn Sync) {}",
+        "trait A {} trait B {} fn f(x: dyn A + B) {}",
+        "trait A {} fn f(x: dyn A + Send + Send) {}",
+        "trait Show {} fn f(x: dyn Show) -> dyn Show + Send { x }",
+        "trait Show {} fn f(x: dyn Show + Send) -> dyn Show { x }",
+        "trait Show {} struct S { g: GcRoot } impl Show for S {} fn f(x: S) -> dyn Show + Send { x }",
+        "trait Show {} struct S { g: GcRoot } impl Show for S {} fn f(x: S) -> dyn Show + Sync { x }",
+        "trait Show {} struct S {} fn f(x: S) -> dyn Show + Send { x }",
+        "trait A {} struct D {} impl A for D {} fn f(xs: Array[D]) -> Array[dyn A] { xs }",
+        "trait A {} struct D {} impl A for D {} fn f() -> Array[dyn A] { [D {}, D {}] }",
+        "trait Show {} struct NoShow {} struct Box[T] { v: T } impl[T: Show] Box[T] { fn of(v: T) -> Box[T] { Box { v } } } fn f() -> Box[NoShow] { Box[NoShow].of(NoShow {}) }",
+        "struct NoDef {} @derive(Default) struct Box[T] { v: T } fn f() -> Box[NoDef] { Box[NoDef].default() }",
+        "trait Mk { fn make() -> Self } struct Box[T] { v: T } impl[T: Default] Mk for Box[T] { fn make() -> Self { Box { v: T.default() } } } fn f() -> Box[Int] { Box[Int].make() }",
+        "struct NoDef {} trait Mk { fn make() -> Self } struct Box[T] { v: T } impl[T: Default] Mk for Box[T] { fn make() -> Self { Box { v: T.default() } } } fn f() -> Box[NoDef] { Box[NoDef].make() }",
+        "struct Box[T] { v: T } impl[T] Box[T] { async fn load(v: T) -> Box[T] effects { Async } { Box { v } } } fn f() -> Box[Int] { Box[Int].load(1) }",
+        "struct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Box[T] { Box { v } } } fn f() -> Box[Int] { Box[1].of(1) }",
+        "struct Box[T] { v: T } fn f() -> Int { Box[U8].nope(1) }",
+        "struct Pair[T,U] { v: T, w: U } impl[T,U] Pair[T,U] { fn of(v: T, w: U) -> Self { Pair { v, w } } } fn f() -> Int { Pair[U8, Int].nope(1) }",
+        "struct Box[T] { v: T } impl[T] Box[T] { fn get(self: Self) -> T { self.v } } fn f(b: Box[Int]) -> Int { Box[Int].get(b) }",
+        "struct A { n: Int } struct B {} impl B { fn take(self: Self, x: Int) -> Option[Int] { Some(x) } } fn f(a: Option[A], b: Option[B]) -> Option[Int] { b?.take(a?.n) ?? Some(0) }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.min() }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.max() }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.new() }",
+        "struct K {} fn f() -> BinaryHeap[K] { BinaryHeap.from([K {}]) }",
+        "struct K {} fn f() -> BinaryHeap[Int] { BinaryHeap.min_by_key(fn(x: Int) { K {} }) }",
+        "struct K {} fn f() -> BinaryHeap[Int] { BinaryHeap.max_by_key(fn(x: Int) { K {} }) }",
+        "struct K {} fn f() -> Map[K, Int] { Map.from([(K {}, 1)]) }",
+        "struct K {} fn f() -> Set[K] { Set.from([K {}]) }",
+        "struct K {} fn f() -> Map[K, Int] { SortedMap.from([(K {}, 1)]) }",
+        "struct K {} fn f() -> Set[K] { SortedSet.from([K {}]) }",
+        "struct K {} fn f(k: K, m: Map[K, Int]) -> Bool { k in m }",
+        "struct K {} fn f(k: K, m: Set[K]) -> Bool { k in m }",
+        "struct K {} fn f(k: K) -> Bool { k in SortedSet.from([k]) }",
+        "struct K {} fn f(k: K) -> Bool { k in SortedMap.from([(k, 0)]) }",
+        "fn f() { Mutex.new(1) }",
+        "fn f() { Mutex.with() }",
+        "fn f() { Semaphore.with() }",
+        "fn f() { Atomic.new(1) }",
+        "fn f() { Task.join() }",
+        "fn f() { Task.timeout() }",
+        "fn f() { Semaphore.new(1) }",
+        "fn f(x: Int) -> Bool { x in 0..<10 }",
+    ]);
+}
+
+#[test]
+fn imported_generic_associated_calls() {
+    let lib = "module lib\npub struct Box[T] { pub v: T } impl[T] Box[T] { pub fn of(v: T) -> Box[T] { Box { v } } fn secret(v: T) -> T { v } }";
+    let entries = [
+        "import lib\nfn f() -> U8 { lib.Box[U8].of(200).v }",
+        "import lib\nfn f() -> Int { lib.Box.secret(1) }",
+    ];
+    let packages = entries
+        .iter()
+        .map(|e| vec![("@".into(), (*e).into()), ("lib".into(), lib.into())])
+        .collect::<Vec<_>>();
+    let failures = compare(&entries.map(String::from), &packages);
+    assert!(failures.is_empty(), "{failures:?}");
+}
