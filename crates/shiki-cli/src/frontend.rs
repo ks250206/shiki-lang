@@ -126,6 +126,55 @@ pub fn normalize(args: &mut Vec<String>) {
     }
 }
 
+pub fn debug_options(args: &mut Vec<String>) {
+    if args.first().is_some_and(|s| s == "prove") {
+        let _ = crate::NO_DBG.set(true);
+        return;
+    }
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("run" | "test" | "bench" | "build")
+    ) {
+        return;
+    }
+    let mut flags = args.iter().skip(1).take_while(|s| *s != "--");
+    let mut path = Path::new(".");
+    let mut off = env::var("SHIKI_NO_DBG").as_deref() == Ok("1");
+    let mut explicit = false;
+    while let Some(s) = flags.next() {
+        if s == "--no-dbg" {
+            explicit = true;
+        } else if takes_value(s) {
+            flags.next();
+        } else if !s.starts_with('-') {
+            path = Path::new(s);
+        }
+    }
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("."))
+    };
+    if let Some(manifest) = dir
+        .ancestors()
+        .map(|p| p.join("shiki.toml"))
+        .find(|p| p.is_file())
+        && let Ok(text) = std::fs::read_to_string(manifest)
+        && let Ok(doc) = text.parse::<toml_edit::DocumentMut>()
+        && doc
+            .get("build")
+            .and_then(|b| b.get("debug_trace"))
+            .and_then(|b| b.as_bool())
+            == Some(false)
+    {
+        off = true;
+    }
+    if off && !explicit {
+        args.insert(1, "--no-dbg".into());
+    }
+    let _ = crate::NO_DBG.set(off || explicit);
+}
+
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     if primary() != "stage2" {
         return None;
@@ -163,9 +212,9 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             "--target" => target = Some(value),
             "--format" => json = value == "json",
             "--timeout-ms" if cmd == "test" => return None,
-            "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms" | "--cc"
-            | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix" | "--iterations"
-            | "--warmup" | "--baseline" => (),
+            "--no-dbg" | "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms"
+            | "--cc" | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix"
+            | "--iterations" | "--warmup" | "--baseline" => (),
             "--suite" | "--all" | "--watch" => return None,
             "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed"
             | "--release" | "--explain" | "--proof-terms" | "--emit-lean"

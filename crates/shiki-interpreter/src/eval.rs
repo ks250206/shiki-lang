@@ -3216,6 +3216,18 @@ impl Vm<'_> {
             Unary(op, v) if op == "await" => self.await_task(v, env),
             Unary(op, v) => self.unary_expr(op, v, span, env),
             Binary(op, l, r) => self.binary_expr(op, l, r, span, env),
+            Block(..) if let Some((label, arg)) = crate::debug_block(&expr.kind) => {
+                let label = self.expr(label, env)?;
+                let value = arg.map(|v| self.expr(v, env)).transpose()?;
+                if std::env::var("SHIKI_NO_DBG").as_deref() != Ok("1") {
+                    if let Some(v) = &value {
+                        eprintln!("{label}{v}");
+                    } else {
+                        eprintln!("{label}");
+                    }
+                }
+                Ok(value.unwrap_or(UNIT))
+            }
             Block(stmts, tail) => self.block(stmts, tail.as_deref(), env),
             If(cond, yes, no) => {
                 if self.expr(cond, env)?.truth() {

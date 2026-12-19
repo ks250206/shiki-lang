@@ -550,6 +550,19 @@ impl Emitter<'_> {
                 };
                 format!("{call}.map_err(|mut e|{{e.next={at};e}})?")
             }
+            Perform(id, vs)
+                if self.p().operations[id.0].item.name == "$dbg" && matches!(vs.len(), 1 | 2) =>
+            {
+                let parts = vs
+                    .iter()
+                    .map(|v| format!("Shown(&{})", get(v)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let fmt = "{}".repeat(vs.len());
+                format!(
+                    r#"if std::env::var("SHIKI_NO_DBG").as_deref()!=Ok("1"){{eprintln!("{fmt}",{parts})}}"#
+                )
+            }
             Perform(id, vs) => {
                 let op = CONSOLE
                     .iter()

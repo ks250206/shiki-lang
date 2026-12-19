@@ -145,6 +145,10 @@ name = "selfhost_check"
 path = "tests/selfhost_check.rs"
 
 [[test]]
+name = "selfhost_reassignment_and_dbg"
+path = "tests/selfhost_reassignment_and_dbg.rs"
+
+[[test]]
 name = "core_rust_wasi"
 path = "tests/core_rust_wasi.rs"
 

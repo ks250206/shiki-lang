@@ -2817,6 +2817,10 @@ impl<'e> Compiler<'e> {
     fn statement(&mut self, stmt: &'e Statement) -> Option<()> {
         match stmt {
             Statement::Let { name, value, .. } => {
+                // A trace binding needs the evaluator's stderr writer.
+                if name.text.starts_with("__shiki_dbg_v") {
+                    return None;
+                }
                 if name.text == "_" {
                     let r = self.expr(value)?;
                     self.done(r);

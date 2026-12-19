@@ -503,6 +503,9 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     }
     // vc1 is an index, never executable SMT. Regenerate queries from the
     // supplied snapshot, with no filesystem reload between check and solve.
+    for (path, source) in &mut sources {
+        *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
+    }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
     // Each qualified submodule keeps its package-local declaration.
     // Use the snapshot index as its nonzero namespace in the Rust linker.

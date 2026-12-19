@@ -1413,6 +1413,19 @@ impl<'a> Body<'a> {
                 }
                 self.put([I32Const(-1), Call(FRAME), Drop]);
             }
+            Op::Perform(id, ref args) if self.p.operations[id.0].item.name == "$dbg" => {
+                for &arg in args {
+                    let show = self.printer(self.locals[&arg].1, span)?;
+                    self.put([self.get(arg), I32Const(0), Call(show)]);
+                }
+                self.put([
+                    I32Const(3),
+                    I32Const(5),
+                    I64Const(0),
+                    Call(PRINT),
+                    I32Const(0),
+                ]);
+            }
             Op::Perform(id, ref args) if args.len() == 1 => {
                 let kind = ir::CONSOLE
                     .iter()

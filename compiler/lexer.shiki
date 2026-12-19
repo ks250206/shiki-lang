@@ -23,6 +23,7 @@ pub enum Kind {
   // A loop label such as `'outer` (ADR 0099).
   Label,
   Symbol,
+  DotEq,
   Eof,
 }
 
@@ -477,7 +478,8 @@ pub fn lex(text: String) -> Lexed {
       if is(cs, pos, '.') && (is(cs, pos + 1, '<') || is(cs, pos + 1, '=')) {
         pos += 2
       } else {
-        pos = start + pair(cs, pos, ".")
+        pos = start + pair(cs, pos, ".=")
+        if is(cs, start + 1, '=') { kind = Kind.DotEq }
       }
     } else if c == '-' {
       pos = start + pair(cs, pos, ">=")
@@ -968,6 +970,15 @@ pub fn describe(text: String) -> Array[String] {
   assert lexed.tokens[7].start == 13 && lexed.tokens[7].end == 19
   assert lexed.tokens[9].start == 21
   assert lexed.diagnostics.is_empty()
+}
+
+@test fn reassignment_requires_adjacent_tokens() {
+  let l = lex(".= . = ..=")
+  let t = l.tokens
+  assert t[0].kind == Kind.DotEq
+  assert text(l.source, t[2]) == "."
+  assert text(l.source, t[4]) == "="
+  assert text(l.source, t[6]) == "..="
 }
 
 @test fn operators_take_the_longest_match() {

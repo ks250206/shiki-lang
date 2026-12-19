@@ -5928,6 +5928,18 @@ impl Lower<'_> {
             return self.expr(replacement);
         }
         let s = e.span;
+        if let Some((loc, arg)) = crate::debug_block(&e.kind) {
+            let label = self.expr(loc);
+            let value = arg.map_or_else(|| "UNIT".to_owned(), |v| self.expr(v));
+            let text = if arg.is_some() {
+                "{label}{value}"
+            } else {
+                "{label}"
+            };
+            return format!(
+                r#"{{let label={label};let value={value};if std::env::var("SHIKI_NO_DBG").as_deref()!=Ok("1"){{eprintln!("{text}");}}value}}"#
+            );
+        }
         // Scalar operators, calls and element reads compute Rust scalars, without
         // the runtime's dispatch on the operator and its operands (ADR 0231).
         if matches!(

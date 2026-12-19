@@ -299,9 +299,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
   case 19: {
-    FILE *file = s->imm == 2 ? stderr : stdout;
+    if (s->imm == 3) {
+      const char *disabled = getenv("SHIKI_NO_DBG");
+      if (disabled && !strcmp(disabled, "1"))
+        return 0;
+    }
+    FILE *file = s->imm >= 2 ? stderr : stdout;
     Sink sink = {.ctx = ctx, .stream = file};
-    if (!show(&sink, a))
+    if (!show(&sink, a) || (s->imm == 3 && n == 2 && !show(&sink, b)))
       goto oom;
     if (s->imm)
       put_byte('\n', &sink);

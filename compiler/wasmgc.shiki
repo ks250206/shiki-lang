@@ -1071,6 +1071,13 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(b, [i32c(-1), call(FRAME), DROP])
     },
     ir.Op.Perform(id, args) => {
+      if b.p.operations[id].item.name == "$dbg" {
+        for arg in args {
+          let (next, show) = printer(b, local_ty(b, arg), span)?
+          b = put(get(next, arg), [i32c(0), call(show)])
+        }
+        return Ok(put(b, [i32c(3), i32c(5), i64c(0), call(PRINT), i32c(0)]))
+      }
       if args.len() != 1 {
         return Err(unsupported(span, "effect"))
       }
@@ -2409,10 +2416,17 @@ fn portable(c: infer.Checked) -> Result[hir.Package, resolve.Problem] {
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
 pub fn generate(sources: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
+  configured(sources, [])
+}
+
+pub fn configured(sources: Array[(String, String)], trace_files: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
   let checked = check.check_package(sources)?
   let p = match async_sm.async_main(checked) {
     Some(main) => async_sm.specialize(checked, main)?,
-    None => lower.reachable(portable(checked)?, "main")?,
+    None => {
+      let pkg = portable(checked)?
+      lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
+    },
   }
   match emit(p) {
     Ok(bs) => Ok(bs),

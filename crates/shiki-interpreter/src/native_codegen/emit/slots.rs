@@ -680,6 +680,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 }
                 imm = ir::CONSOLE
                     .iter()
+                    .chain(["$dbg"].iter())
                     .position(|s| *s == p.operations[k.0].item.name)
                     .unwrap() as i64;
                 19

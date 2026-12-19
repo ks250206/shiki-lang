@@ -1153,6 +1153,20 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if n.text.starts_with("$dbg:") {
+    let mut next = s
+    if cx.file < cx.p.trace_files.len() {
+      let (path, _) = cx.p.trace_files[cx.file]
+      let label = "[" + path + n.text.substring(4, n.text.len()).unwrap()
+      let (ready, prefix) = cfg.emit(s, at, Ty.String, Op.Text(label))
+      let (done, _) = emit(cx, ready, at, Ty.Unit, Op.Perform(3 + cx.p.table.operations.len(), [prefix].concat(vs)))?
+      next = done
+    }
+    if vs.is_empty() {
+      return unit_value(next, at)
+    }
+    return Ok((next, vs[0]))
+  }
   if cx.p.g.modules[cx.file].path == hir.PRELUDE {
     let intrinsic = match n.text {
       "intrinsic_value_text" => "value.text",
@@ -1993,7 +2007,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       "push" if vs.len() == 2 => Op.Push(vs[0], vs[1]),
       "view" if vs.len() == 3 => Op.View(vs[0], vs[1], vs[2]),
       "to_array" => Op.Own(vs[0]),
-      "to_upper" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
+      "to_upper" | "to_uppercase" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
       "to_bits" if cx.p.table.bootstrap && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
@@ -2214,6 +2228,17 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
     }
     return Err(Problem { message, ..errors[0] })
   }
+  // Keep existing operation numbers and omit the debug entry in programs
+  // without traces, including the compiler itself.
+  let trace = 3 + p.table.operations.len()
+  if !p.trace_files.is_empty() && uses_trace(functions, trace) {
+    if operations.is_empty() {
+      for name in ["Console.print", "Console.println", "Console.eprintln"] {
+        operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
+      }
+    }
+    operations = operations.push(ir.Operation { item: ir.Named { name: "$dbg", span: ir.synthetic() }, signature: None })
+  }
   let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, adts: p.table.items }
   // Standard modules can introduce trailing record types used only by
   // unrequested functions. Drop that suffix only if all Core references
@@ -2233,17 +2258,37 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
   Ok(program)
 }
 
+fn uses_trace(functions: Array[ir.Function], trace: Int) -> Bool {
+  for f in functions {
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Perform(k, _) = i.op {
+          if k == trace {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
   package_with(sources, false)
 }
 
 pub fn package_with(sources: Array[(String, String)], bootstrap: Bool) -> Result[ir.Program, Problem] {
+  configured(sources, bootstrap, [])
+}
+
+pub fn configured(sources: Array[(String, String)], bootstrap: Bool, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
   let c = match check.check_package(sources) {
     Ok(c) => c,
     Err(d) if bootstrap && d.code == "SHK-E002" => return Err(Problem { code: "SHK-B001", ..d }),
     Err(d) => return Err(d),
   }
-  core(hir.package(c, bootstrap)?)
+  let p = hir.package(c, bootstrap)?
+  core(hir.Package { trace_files, ..p })
 }
 
 pub fn describe(sources: Array[(String, String)]) -> String {

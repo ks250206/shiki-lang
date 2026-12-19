@@ -1433,9 +1433,15 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     return incomplete_list(p, i, b, depth, false)
   }
   nodes = nodes.push(tagged(p, "Primary", a, i, tag))
+  suffix(p, a, i, b, min, depth, records, nodes)
+}
+
+fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bool, initial: Array[Node]) -> Parsed {
+  let mut i = from
+  let mut nodes = initial
   while i < b {
     if p.w[i] == "\n" && nl(p, i) < b && p.w[nl(p, i)] == "." { i = nl(p, i) }
-    let op = p.w[i]
+    let op = if i == a && p.w[i] == ".=" { "." } else { p.w[i] }
     if op == "." && p.breaks.contains_key(i) && !nodes.is_empty() {
       let last = nodes.len() - 1
       nodes[last] = Node { span_end: p.breaks.get(i).unwrap(), ..nodes[last] }
@@ -1452,6 +1458,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       "?" => "Try",
       "(" => "Apply",
       "[" => "Index",
+      "." if p.w[a] == ".=" && p.w[i + 1] == "await" => "Unary await",
       "." => "Field " + p.w[i + 1],
       _ => "Binary " + op,
     }
@@ -1545,7 +1552,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
 
 fn assignment(w: String) -> Bool {
   match w {
-    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => true,
+    ".=" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => true,
     _ => false,
   }
 }
@@ -1671,7 +1678,15 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
             if !last.starts_with("Var ") && !last.starts_with("Field ") && last != "Index" && last != "" { issue = Some(error(p.ts[i], "expected a variable, field or element to assign")) }
           }
           stmt = true
-          let rhs = expr(p, nl(p, i + 1), b, 1, depth)
+          let head = nl(p, i + 1)
+          let rhs = if p.w[i] == ".=" {
+            let open = if head + 1 < b && p.w[head + 1] == "[" { p.close[head + 1] + 1 } else { head + 1 }
+            if head >= b || !ident(p, head) || open >= b || p.w[open] != "(" {
+              invalid(p, head, "expected method call after '.='")
+            } else {
+              suffix(p, i, i, b, 1, depth, true, [tagged(p, "Primary", i, head, "Receiver")])
+            }
+          } else { expr(p, head, b, 1, depth) }
           nodes = nodes.concat(rhs.nodes)
           i = rhs.pos
         }
@@ -3441,8 +3456,8 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
       },
       "if" | "while" | "for" | "loop" | "match" => Statement.Discard,
       _ => {
-        let j = until(p, a, b, ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="])
-        if j < b { Statement.Assign(p.w[j]) } else { Statement.Discard }
+        let j = until(p, a, b, [".=", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="])
+        if j < b { Statement.Assign(if p.w[j] == ".=" { "=" } else { p.w[j] }) } else { Statement.Discard }
       },
     }
     return Ok(Syntax.Stmt(k))
@@ -3524,7 +3539,7 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
       let mut j = a
       let mut method = a
       while j < b {
-        if p.w[j] == "." && j + 1 < b { method = j + 1 }
+        if (p.w[j] == "." || p.w[j] == ".=") && j + 1 < b { method = j + 1 }
         j = p.close[j] + 1
       }
       if p.operation_names.contains(w) && p.w[method] == "handle" { ExprKind.Handle(name(p, method)) } else { ExprKind.Method(name(p, method)) }
@@ -3792,7 +3807,45 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       roots = roots[0..<first].push(arena.len() - 1)
       continue
     }
+    // The place is converted to PlaceField/PlaceIndex below. Keep an
+    // independent read of the same path as the first method receiver.
+    if n.tag == "Receiver" && !roots.is_empty() {
+      let lhs = roots[roots.len() - 1]
+      let read = expr(p, index(p, arena[lhs].span.start), a, 1, 0)
+      arena = lower(l, p, read.nodes, arena)?
+      let id = arena.len() - 1
+      arena[id] = Expr { span: name(p, a).span, ..arena[id] }
+      roots = roots.push(arena.len() - 1)
+      continue
+    }
     let mut kind = syntax(l, p, n, a, b, children)?
+    if n.tag == "MacroCall" && p.w[a] == "dbg" && p.w[a + 1] == "!" {
+      // A name outside the identifier grammar cannot shadow a user binding.
+      let line = lexer.slice(p.source.chars, 0, p.ts[a].first).split("\n").len()
+      let label = "$dbg:" + line.to_string() + "]"
+      let at = name(p, a).span
+      if children.is_empty() {
+        kind = Syntax.Expr(ExprKind.Call(Name { text: label, span: at }))
+      } else {
+        let mut traced: Array[Int] = []
+        for child in children {
+          let span = arena[child].span
+          let start = index(p, span.start)
+          let end = index(p, span.end)
+          let source = lexer.slice(p.source.chars, p.ts[start].first, p.ts[end - 1].last)
+          let trace = Name { text: label + " " + source + " = ", span: at }
+          let call = Syntax.Expr(ExprKind.Call(trace))
+          if children.len() == 1 { kind = call } else {
+            traced = traced.push(arena.len())
+            arena = arena.push(Expr { span, kind: call, children: [child] })
+          }
+        }
+        if children.len() > 1 {
+          kind = Syntax.Expr(ExprKind.Tuple)
+          children = traced
+        }
+      }
+    }
     match kind {
       Syntax.Pat(Pattern.Bind(key)) if p.aliases.contains(key.text) => {
         let mut open = a

@@ -4077,6 +4077,15 @@ impl Lower<'_> {
                     ),
                 )
             }
+            Block(..) if let Some((loc, arg)) = shiki_interpreter::debug_block(&e.kind) => {
+                let label = self.expr(loc)?;
+                if let Some(arg) = arg {
+                    let value = self.expr(arg)?;
+                    format!("debugTrace({label},{value})")
+                } else {
+                    format!("debugTrace({label})")
+                }
+            }
             Block(stmts, tail) => {
                 let saved = self.locals.clone();
                 let mut cleanups = vec![];

@@ -166,6 +166,10 @@ fn check_with(
                             && COMPILER_HOST.contains(
                                 &program.program().operations[op.0].item.name.as_str(),
                             ) => {}
+                    Op::Perform(op, args)
+                        if program.program().operations[op.0].item.name == "$dbg"
+                            && matches!(args.len(), 1 | 2)
+                            && i.result.ty == IrTy::Unit => {}
                     Op::Perform(_, args) if args.len() != 1 || i.result.ty != IrTy::Unit => {
                         return Err(reject(i.result.span, "native perform"));
                     }

@@ -306,6 +306,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       call + "," + list(args) + ")"
     },
     ir.Op.Perform(id, args) => {
+      if e.p.operations[id].item.name == "$dbg" {
+        return Ok("debugTrace(" + list(args) + ")")
+      }
       let k = match console(e.p.operations[id].item.name) {
         Some(k) => k,
         None => return Err(unsupported(span, "non-Console operation")),
@@ -656,12 +659,16 @@ fn reject(u: Unsupported) -> resolve.Problem {
 // module names and texts `lower.package` takes, `files` the path and text
 // of each file id.
 pub fn generate(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int) -> Result[(String, String), resolve.Problem] {
+  configured(sources, files, file, runtime_lines, files)
+}
+
+pub fn configured(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)]) -> Result[(String, String), resolve.Problem] {
   let checked = check.check_package(sources)?
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
   }
   let pkg = hir.package(checked, false)?
-  let p = lower.core(pkg)?
+  let p = lower.core(hir.Package { trace_files, ..pkg })?
   let m = match emit(pkg, p) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),

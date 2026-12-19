@@ -10,6 +10,25 @@ mod codec;
 mod coverage;
 mod cursor;
 mod eval;
+
+/// The Stage 0 adapter wraps a trace in an identity block with a fresh
+/// label binding. The tail can have any type, including an affine type.
+pub fn debug_block(
+    kind: &shiki_syntax::ExprKind,
+) -> Option<(&shiki_syntax::Expr, Option<&shiki_syntax::Expr>)> {
+    use shiki_syntax::{ExprKind, Literal, Statement};
+    let ExprKind::Block(ss, tail) = kind else {
+        return None;
+    };
+    let [Statement::Let { name, value, .. }] = ss.as_slice() else {
+        return None;
+    };
+    let id = name.text.strip_prefix("__shiki_dbg_v")?;
+    (id.len() == 16
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(value.kind, ExprKind::Lit(Literal::String(_))))
+    .then_some((value, tail.as_deref()))
+}
 mod fmath;
 #[cfg(not(target_family = "wasm"))]
 pub mod gc;

@@ -308,6 +308,9 @@ impl Emitter<'_> {
                 };
                 format!("{call},{})", list(args))
             }
+            Op::Perform(id, args) if self.p.operations[id.0].item.name == "$dbg" => {
+                format!("debugTrace({})", list(args))
+            }
             Op::Perform(id, args) => {
                 let Some(k) = ir::CONSOLE
                     .iter()

@@ -984,6 +984,21 @@ fn compile_fn(
                         at,
                     )?;
                 }
+                c::Op::Perform(op, args) if p.operations[op.0].item.name == "$dbg" => {
+                    if std::env::var("SHIKI_NO_DBG").as_deref() != Ok("1") {
+                        for (i, v) in args.iter().enumerate() {
+                            stored(p, ty(*v), at)?;
+                            let host = out.host(Host::Write {
+                                stderr: true,
+                                newline: i + 1 == args.len(),
+                                reg: v.0,
+                                ty: ty(*v).clone(),
+                                span: at,
+                            });
+                            out.code.push(Op::Host(host));
+                        }
+                    }
+                }
                 c::Op::Perform(op, args) if console(p, *op).is_none() => {
                     out.site(
                         Action::Perform(op.0),

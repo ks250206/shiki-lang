@@ -280,10 +280,10 @@ impl Project {
     }
 }
 
-const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --watch] [-- ARG...]
+const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--stdin | --watch] [-- ARG...]
        shiki check [file.shiki|directory] [--all] [--watch] [--policy FILE] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
-       shiki test [file.shiki|directory] [--filter TEXT] [--failed] [-u|--update-snapshots]
+       shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--failed] [-u|--update-snapshots]
                  [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked
@@ -292,7 +292,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|mir|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasm-gc|native|mir|js|wit|component|browser|core-ir] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
@@ -305,7 +305,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory] [--format json]
-       shiki bench [file.shiki|directory|--suite arrays] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
+       shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target interpreter|jit|native|wasm|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
@@ -385,6 +385,9 @@ struct ProofOptions {
 fn broken_pipe(message: &str) -> bool {
     message.contains("Broken pipe") || message.contains("os error 32") || message.contains("EPIPE")
 }
+
+mod host_source;
+static NO_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
@@ -481,8 +484,18 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     frontend::normalize(&mut argv);
     #[cfg(not(target_family = "wasm"))]
+    frontend::debug_options(&mut argv);
+    #[cfg(not(target_family = "wasm"))]
     if let Some(code) = frontend::dispatch(&argv) {
         return code;
+    }
+    if NO_DBG.get() == Some(&true)
+        && let Some(i) = argv
+            .iter()
+            .take_while(|s| *s != "--")
+            .position(|s| s == "--no-dbg")
+    {
+        argv.remove(i);
     }
     let mut args = argv.into_iter().peekable();
     #[cfg(not(target_family = "wasm"))]
@@ -2186,6 +2199,8 @@ fn load_source(
     if prelude {
         extra.push(prelude::MODULE.into());
     }
+    let trace = NO_DBG.get() != Some(&true);
+    let source = host_source::prepare_host(&project.entry.display().to_string(), source, trace);
     let result = shiki_syntax::load_package_with(
         &source,
         &extra,
@@ -2206,6 +2221,7 @@ fn load_source(
                 .read_module(package, module, || fs::read_to_string(&path))
                 .map_err(|e| project.not_found(package, module, &path, e))?;
             debug_assert_eq!(id, sources.len());
+            let content = host_source::prepare_host(&path.display().to_string(), content, trace);
             sources.push((path.display().to_string(), content.clone()));
             Ok(content)
         },

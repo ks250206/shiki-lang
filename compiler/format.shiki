@@ -11,7 +11,7 @@ fn label(s: String) -> Bool {
 
 fn unary(s: String) -> Bool {
   label(s) || match s {
-    "" | "(" | "[" | "{" | "," | ";" | ":" | "=" | "+" | "-" | "*" | "**" | "/" | "%" | "!" | "~" | "&&" | "||" | "|" | "&" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "..<" | "..=" | "|>" | "=>" | "==>" | "if" | "while" | "break" | "return" | "yield" | "in" | "match" | "assert" | "requires" | "ensures" | "invariant" | "decreases" => true,
+    "" | "(" | "[" | "{" | "," | ";" | ":" | "=" | ".=" | "+" | "-" | "*" | "**" | "/" | "%" | "!" | "~" | "&&" | "||" | "|" | "&" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "..<" | "..=" | "|>" | "=>" | "==>" | "if" | "while" | "break" | "return" | "yield" | "in" | "match" | "assert" | "requires" | "ensures" | "invariant" | "decreases" => true,
     _ => false,
   }
 }
@@ -316,6 +316,9 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
 
 @test
 fn spacing() {
+  let formatted = format_source("fn f(){xs.=push(1).push(2)}").unwrap()
+  assert formatted == "fn f() { xs .= push(1).push(2) }\n"
+  assert format_source(formatted).unwrap() == formatted
   assert format_source("fn f(){1+2}").unwrap() == "fn f() { 1 + 2 }\n"
 }
 

@@ -29,6 +29,7 @@ fn parent(path: String) -> String {
 pub struct Package {
   pub sources: Array[(String, String)],
   pub files: Array[(String, String)],
+  pub trace_files: Array[(String, String)],
 }
 
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
@@ -40,6 +41,7 @@ pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package
 async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console } {
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
+  let mut trace_files: Array[(String, String)] = []
   let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
   let mut seen: Map[String, String] = Map.new()
   while !pending.is_empty() {
@@ -64,6 +66,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner && key.contains(".") { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
+      trace_files = trace_files.push((path, source))
       files = files.push((if docs.is_empty() && roots.is_empty() { logical } else { path }, source))
       let tree = match parser.parse_syntax(source) {
         Ok(t) => t,
@@ -76,7 +79,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
     }
   }
-  Ok(Package { sources, files })
+  Ok(Package { sources, files, trace_files })
 }
 
 fn problem(d: resolve.Problem) -> String { d.code + " " + resolve.key(d.at) + " " + d.message }
@@ -182,6 +185,7 @@ async fn extended_test() -> Result[Unit, String] effects { Async, FileSystem } {
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
   let mut args = [action]
+  let mut trace = true
   let mut policy = ""
   let mut has_policy = false
   let mut locked = false
@@ -196,7 +200,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if flag == "--" && action == "run" {
       argv = raw.iter().skip(k).collect()
       break
-    } else if flag == "--locked" { locked = true } else if flag == "--policy" {
+    } else if flag == "--no-dbg" { trace = false } else if flag == "--locked" { locked = true } else if flag == "--policy" {
       if has_policy {
         return Err("error: duplicate --policy")
       }
@@ -295,7 +299,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(diagnostic(d, package.files, path, json))
       },
     }
-    let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary)?
+    let ok = await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary, if trace { package.trace_files } else { [] })?
     if !ok { await Cli.exit(1) }
     return Ok(())
   }
@@ -419,6 +423,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
     return Err("SHK-B002 refusing source or ambiguous output path")
   }
+  let trace_files = if trace { pkg.trace_files } else { [] }
   if backend == "js" || backend == "wasm-gc" || backend == "wasm" {
     let mut data = ""
     let mut map = ""
@@ -428,11 +433,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let file = if out == "" { "program.mjs" } else { out.replace("\\", "/").split("/").last().unwrap() }
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
-      let (code, mapping) = match core_js.generate(pkg.sources, pkg.files, file, lines) {
+      let (code, mapping) = match core_js.configured(pkg.sources, pkg.files, file, lines, trace_files) {
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          match core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines) {
+          match core_js.configured(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, trace_files) {
             Ok(value) => value,
             Err(e) => {
               if await handoff(e, pkg) {
@@ -452,11 +457,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = code
       map = mapping
     } else if backend == "wasm-gc" {
-      let bytes = match wasmgc.generate(pkg.sources) {
+      let bytes = match wasmgc.configured(pkg.sources, trace_files) {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          match wasmgc.generate(pkg.sources.push(prelude)) {
+          match wasmgc.configured(pkg.sources.push(prelude), trace_files) {
             Ok(value) => value,
             Err(e) => {
               if await handoff(e, pkg) {
@@ -498,12 +503,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let prelude = await Fs.read_text("\0prelude")?
     files = files.push(("<prelude>", prelude))
     lower.package_with(pkg.sources.push(("<prelude>", prelude)), true)
-  } else { match lower.package(pkg.sources) {
+  } else { match lower.configured(pkg.sources, false, trace_files) {
     Ok(p) => Ok(p),
     Err(d) if needs_prelude(d) => {
       let prelude = await Fs.read_text("\0prelude")?
       files = files.push(("<prelude>", prelude))
-      lower.package(pkg.sources.push(("<prelude>", prelude)))
+      lower.configured(pkg.sources.push(("<prelude>", prelude)), false, trace_files)
     },
     Err(d) => Err(d),
   }

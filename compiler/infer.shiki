@@ -1187,6 +1187,12 @@ fn require_label(st: St, label: String, site: Span) -> Result[Unit, Problem] {
 }
 
 fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out {
+  if n.text.starts_with("$dbg:") {
+    if children.is_empty() {
+      return Ok((st, Ty.TyUnit))
+    }
+    return expr(with_hint(st, hint), children[0])
+  }
   let (written, args) = split_type_arguments(st, children)
   match shadowing_local(st, n) {
     Some((owner, member)) => if written.is_empty() {
@@ -2443,6 +2449,10 @@ fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
 }
 
 fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
+  if t == Ty.TyString && n.text == "to_uppercase" {
+    arity(st, n, 0, args.len())?
+    return Ok((st, t))
+  }
   if t == Ty.TyString && (n.text == "pad_start" || n.text == "pad_end") {
     arity(st, n, 2, args.len())?
     let (st, width) = expect(st, args[0], Ty.TyInt)?

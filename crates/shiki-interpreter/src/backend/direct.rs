@@ -1135,6 +1135,16 @@ impl Direct<'_> {
                 code.push(')');
                 code
             }
+            Block(..) if let Some((loc, arg)) = crate::debug_block(&e.kind) => {
+                let label = self.expr(loc)?;
+                let (value, text) = match arg {
+                    Some(v) => (self.expr(v)?, shown(ty, "value")?),
+                    None => ("()".into(), "String::new()".into()),
+                };
+                format!(
+                    r#"{{let value={value};if std::env::var("SHIKI_NO_DBG").as_deref()!=Ok("1"){{eprintln!("{{}}{{}}",{label},{text});}}value}}"#
+                )
+            }
             Block(stmts, tail) => {
                 let mut code = String::from("{\n");
                 let depth = self.callables.borrow().len();

@@ -114,6 +114,11 @@ function begin(ctx, fn, value, span) {
   ctx.measure = decrease(value, previous?.measure, span);
   ctx.fn = fn;
 }
+function debugTrace(label, ...args) {
+  if (globalThis.process?.env?.SHIKI_NO_DBG !== "1")
+    writeError(label + (args.length ? display(args[0]) : "") + "\n");
+  return args[0];
+}
 function echo(ctx, value, newline, span, error = false, shape = undefined) {
   try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
   catch (e) {

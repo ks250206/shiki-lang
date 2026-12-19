@@ -41,6 +41,7 @@ enum Optimization {
 }
 
 pub mod compiler_host;
+pub mod host_source;
 
 // ADR 0309. Compile the same graph and SMT engines into the trusted host.
 // Only the CLI binary uses their editing and certificate commands.
@@ -151,7 +152,7 @@ fn emit(dir: &Path) -> Result<(), Failure> {
             "Console.print" | "Console.println" | "Console.eprintln"
         );
         let allowed = native_codegen::COMPILER_HOST.contains(&name);
-        if !(console || host.is_some() && allowed) {
+        if !(console || name == "$dbg" || host.is_some() && allowed) {
             return Err((3, format!("unsupported operation: {name}")));
         }
     }
