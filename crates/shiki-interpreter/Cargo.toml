@@ -153,6 +153,7 @@ name = "native_abi"
 path = "tests/native_abi.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
 object = { version = "0.40", default-features = false, features = ["read"] }
 
 [[test]]

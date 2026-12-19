@@ -6,7 +6,7 @@
 use object::{Object, ObjectSection};
 use serde_json::{Value, json};
 use shiki_interpreter::{
-    ABI_VERSION, CALL_DEPTH_LIMIT, check, ir,
+    ABI_VERSION, check, ir,
     native_abi::{
         self, NATIVE_OPT_DISABLE_ENV, NATIVE_OPT_ENABLE_ENV, NativeOptConfig, NativeOptPass, Repr,
         Scalar,
@@ -16,7 +16,7 @@ use shiki_interpreter::{
         jit::{self, Counts},
     },
 };
-use shiki_syntax::{Backtrace, Diagnostic, MAX_BACKTRACE_FRAMES, Span, parse};
+use shiki_syntax::{Backtrace, Diagnostic, Span, parse};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -24,9 +24,6 @@ use std::{
     sync::OnceLock,
     time::Instant,
 };
-
-const DEV_RUNTIME_C: &str = include_str!("../../shiki-cli/src/backend/dev_runtime.c");
-const VALUES_C: &str = include_str!("../src/native_codegen/values.c");
 
 const ALL_CONFIGS: [NativeOptConfig; 4] = [
     NativeOptConfig::none(),
@@ -50,19 +47,15 @@ fn shared_runtime_obj() -> &'static Path {
     static RT: OnceLock<RuntimeObj> = OnceLock::new();
     &RT.get_or_init(|| {
         let dir = tempfile::tempdir().expect("tempdir for C99 runtime");
-        let source = format!(
-            "#define ABI_VERSION {ABI_VERSION}\n#define SLOT_VERSION {}\n#define DEPTH {CALL_DEPTH_LIMIT}\n#define LIMIT {MAX_BACKTRACE_FRAMES}\n{DEV_RUNTIME_C}",
-            native_codegen::SLOT_VERSION
-        )
-        .replace("/* SHIKI_VALUES */", VALUES_C);
         let c_path = dir.path().join("runtime.c");
         let obj_path = dir.path().join("runtime.o");
-        fs::write(&c_path, source).unwrap();
+        fs::write(&c_path, shiki_rt::c_runtime_source()).unwrap();
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
         let out = Command::new(cc)
             .args(["-std=c99", "-O2", "-c"])
+            .arg(format!("-DSHIKI_EXPECTED_ABI={ABI_VERSION}"))
             .arg(&c_path)
             .arg("-o")
             .arg(&obj_path)
