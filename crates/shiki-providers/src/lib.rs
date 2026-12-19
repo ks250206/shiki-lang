@@ -40,23 +40,27 @@ pub struct Buffer {
 /// Pass a writable descriptor returned by a successful call, once per allocation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shiki_provider_v1_free(out: *mut Buffer) {
-    if let Some(out) = unsafe { out.as_mut() }
-        && !out.data.is_null()
-    {
-        let raw = ptr::slice_from_raw_parts_mut(out.data, out.len);
-        *out = Buffer {
-            data: ptr::null_mut(),
-            len: 0,
-        };
-        let bytes = unsafe { Box::from_raw(raw) };
-        #[cfg(feature = "crypto")]
+    if let Err(payload) = std::panic::catch_unwind(|| {
+        if let Some(out) = unsafe { out.as_mut() }
+            && !out.data.is_null()
         {
-            use zeroize::Zeroize;
-            let mut bytes = bytes;
-            bytes.zeroize();
+            let raw = ptr::slice_from_raw_parts_mut(out.data, out.len);
+            *out = Buffer {
+                data: ptr::null_mut(),
+                len: 0,
+            };
+            let bytes = unsafe { Box::from_raw(raw) };
+            #[cfg(feature = "crypto")]
+            {
+                use zeroize::Zeroize;
+                let mut bytes = bytes;
+                bytes.zeroize();
+            }
+            #[cfg(not(feature = "crypto"))]
+            drop(bytes);
         }
-        #[cfg(not(feature = "crypto"))]
-        drop(bytes);
+    }) {
+        std::mem::forget(payload);
     }
 }
 
@@ -74,6 +78,20 @@ pub unsafe extern "C" fn shiki_provider_v1_free(out: *mut Buffer) {
 mod abi {
     use super::{Buffer, Input};
     use std::{ptr, slice};
+    const MAX_INPUTS: usize = 8;
+    fn owned(bytes: Vec<u8>) -> Box<[u8]> {
+        #[cfg(feature = "crypto")]
+        if bytes.len() != bytes.capacity() {
+            // Shrinking may reallocate, leaving the old bytes behind. Vec's
+            // Zeroize implementation clears the entire allocation, including slack.
+            use zeroize::Zeroize;
+            let mut bytes = bytes;
+            let result = Box::from(bytes.as_slice());
+            bytes.zeroize();
+            return result;
+        }
+        bytes.into_boxed_slice()
+    }
     pub(super) type Output = Option<Vec<u8>>;
     pub(super) fn text(input: &[u8]) -> Option<&str> {
         str::from_utf8(input).ok()
@@ -94,11 +112,11 @@ mod abi {
                 len: 0,
             })
         };
-        if inputs.is_null() || !(1..=5).contains(&count) {
+        if inputs.is_null() || !(1..=MAX_INPUTS).contains(&count) {
             return 1;
         }
         let result = std::panic::catch_unwind(|| {
-            let mut args: [&[u8]; 5] = [&[]; 5];
+            let mut args: [&[u8]; MAX_INPUTS] = [&[]; MAX_INPUTS];
             for (slot, input) in args
                 .iter_mut()
                 .zip(unsafe { slice::from_raw_parts(inputs, count) })
@@ -110,7 +128,7 @@ mod abi {
                     *slot = unsafe { slice::from_raw_parts(input.data, input.len) };
                 }
             }
-            run(text(args[0])?, &args[1..count]).map(Vec::into_boxed_slice)
+            run(text(args[0])?, &args[1..count]).map(owned)
         });
         match result {
             Ok(Some(bytes)) => {

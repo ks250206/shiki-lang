@@ -74,10 +74,26 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
         ),
         ("ed25519_verify", [pk, msg, sig]) => {
             let signature = Signature::from_slice(sig).ok()?;
-            let valid = VerifyingKey::from_bytes((*pk).try_into().ok()?)
-                .is_ok_and(|k| k.verify_strict(msg, &signature).is_ok());
+            let valid = VerifyingKey::from_bytes((*pk).try_into().ok()?).is_ok_and(|k| {
+                // Re-encode the point, since as_bytes retains the original input.
+                k.to_edwards().compress().as_bytes() == k.as_bytes()
+                    && k.verify_strict(msg, &signature).is_ok()
+            });
             Some(vec![valid as u8])
         }
         _ => None,
     }
+}
+
+#[test]
+fn reject_noncanonical_public_key() {
+    // Little-endian y = 2^255 - 19, with the sign bit clear.
+    let mut key = [0xff; 32];
+    key[0] = 0xed;
+    key[31] = 0x7f;
+    let sig = run("ed25519_sign", &[&[7; 32], b"message"]).unwrap();
+    assert_eq!(
+        run("ed25519_verify", &[&key, b"message", &sig]),
+        Some(vec![0])
+    );
 }
