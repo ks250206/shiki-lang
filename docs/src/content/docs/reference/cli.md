@@ -260,7 +260,7 @@ python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstr
 
 CI の selfhost ジョブは Native のトラップ位置や WasmGC の実行を含む 16 件を各段階で検証します。`stages` に件数、各ケースのハッシュ、ビルド時間とサイズを、`parity.stage2EqualsStage3` にバイト一致の判定を記録します。不一致時は終了値 1 となり、`parity.firstDifference` で最初に異なる成果物と 0 始まりの位置を確認できます。再現資料にはソース本文が含まれます。測定値と検証範囲は [ADR 0302](https://github.com/ks250206/shiki-lang/blob/main/specification/0302-stage2-stage3-bootstrap-byte-parity.md) を参照してください。
 
-Apple M4 Max、macOS 27.2.1、Apple clang 21.0.0 で全 4 段階が各 16 件中 16 件に合格しました。Core 2 ファイル、オブジェクト 2 ファイル、27,824,568 バイトの実行ファイルが一致しました。キャプチャを含むビルド時間は Stage 2 が 69.689 秒、Stage 3 が 546.721 秒でした。
+Map と Set を永続 AVL 木に変更し、挿入・削除を O(log N) にしました。Apple M4 Max（macOS 27.2.1）で Stage 2 は 115.450 秒、Stage 3 は 311.043 秒でした。ADR 0302 の Stage 3（468.711 秒）と比べて約 1.51 倍の速度です。全 4 段階が各 16 件中 16 件に合格し、Core 2 ファイル、オブジェクト 2 ファイル、28,361,704 バイトの実行ファイルが一致しました。[ADR 0303](https://github.com/ks250206/shiki-lang/blob/main/specification/0303-persistent-balanced-tree-map-set.md) に測定条件とハッシュを掲載しています。
 
 ## Cranelift JIT
 

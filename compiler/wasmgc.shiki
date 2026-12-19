@@ -807,9 +807,7 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
     return -1
   }
   let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
-  if rest == "Map" {
-    find("values")
-  } else if rest == "Deque" || rest == "Heap" {
+  if rest == "Deque" || rest == "Heap" {
     find("items")
   } else if rest == "Set" {
     -2
@@ -823,7 +821,7 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
   let mut b = put(start, [i32c(0), lset(max)])
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
-    if has_depth(ty) && mode == -1 || mode == i {
+    if has_depth(ty) && (mode == -1 || mode == -3 && i >= 3) || mode == i {
       let (b2, depth) = depth_fn(b, ty)
       b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
       b = lget(b, max)
@@ -991,7 +989,12 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = aggregate(b, xs, span, index_of(b.t, ty), nest(b, ty))
     },
     ir.Op.Variant(v, xs) => {
-      b = aggregate(put(b, [i32c(v)]), xs, span, variant_index(b.t, ty, v), -1)
+      // WgTree caches the maximum depth of values and child trees.
+      let mode = match ty {
+        ir.Ty.Adt(id, _) => if b.p.adts[id].item.name == PRELUDE + "::WgTree" { -3 } else { -1 },
+        _ => -1,
+      }
+      b = aggregate(put(b, [i32c(v)]), xs, span, variant_index(b.t, ty, v), mode)
     },
     ir.Op.Field(x, k) => {
       b = put(get(b, x), [read(idx(b, x), k + 1)])
@@ -2200,16 +2203,16 @@ fn reject(u: Unsupported) -> resolve.Problem {
 // trap sites refer to the same virtual source as the Rust compiler.
 fn assertion_prelude() -> String {
   let mut source = ""
-  source += " ".repeat(1497 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
-  source += " ".repeat(1606 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
-  source += " ".repeat(1664 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
-  source += " ".repeat(3058 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
-  source += " ".repeat(7974 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
-  source += " ".repeat(8481 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
-  source += " ".repeat(8998 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
-  source += " ".repeat(9827 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
-  source += " ".repeat(14602 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(46106 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(1487 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
+  source += " ".repeat(1596 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
+  source += " ".repeat(1654 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
+  source += " ".repeat(3048 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
+  source += " ".repeat(7964 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
+  source += " ".repeat(8471 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
+  source += " ".repeat(8988 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
+  source += " ".repeat(9817 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
+  source += " ".repeat(14592 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
+  source += " ".repeat(48495 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 

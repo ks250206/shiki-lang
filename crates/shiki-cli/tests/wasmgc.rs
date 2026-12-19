@@ -1712,3 +1712,23 @@ fn main() effects { Console } {
         "",
     );
 }
+
+#[test]
+fn persistent_ordered_collections() {
+    for name in ["ordered", "persistent"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
+        let reference = invoke(&path, "run", "interpreter", &[]);
+        assert!(reference.status.success(), "{reference:?}");
+        if name == "persistent" {
+            assert_eq!(String::from_utf8_lossy(&reference.stdout), "(true, 5000, 5000, 10000, 10000)\n(Some(1), Some(9999), Some((1, 12)), Some((9999, 10010)), Some(1), Some(9999))\n".repeat(3));
+        }
+        let gc = invoke(&path, "run", "wasm-gc", &[]);
+        assert!(gc.status.success(), "{gc:?}");
+        assert_eq!(gc.stdout, reference.stdout);
+    }
+}
+
+#[test]
+fn persistent_tree_depth() {
+    compare_default(include_str!("wasmgc/tree_depth.shiki"), "SHK-R005");
+}
