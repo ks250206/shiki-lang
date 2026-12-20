@@ -1561,20 +1561,102 @@ fn main() effects { Console } {
     };
     let on = clif(true);
     let off = clif(false);
-    // Op 33 builds `None` as a null owner and `Some(x)` as x's own slot; the
-    // `match` selects its arm from `shiki_rt_word(.., u32::MAX - 1)`, which
-    // returns `owner != NULL`, instead of reading a discriminant word.
+    // Op 33 stores the payload word unchanged. The discriminant comes
+    // directly from the owner pointer at Slot + 24 (ADR 0333).
     assert!(on.contains("iconst.i32 33"), "niche constructor op missing");
-    assert!(
-        on.contains("iconst.i32 -2"),
-        "owner-presence selector missing"
-    );
-    assert!(
-        on.contains("select"),
-        "Some/None must be selected from presence"
-    );
-    assert!(
-        !off.contains("iconst.i32 -2"),
-        "boxed Option must read its tag"
-    );
+    let owner_load = |clif: &str| {
+        clif.lines()
+            .any(|l| l.contains("load.i64") && l.ends_with("+24"))
+    };
+    assert!(owner_load(&on), "{on}");
+    assert!(!owner_load(&off), "{off}");
+    assert!(!on.contains("iconst.i32 -2"));
+}
+
+#[test]
+fn slots_keep_parallel_loop_arguments_and_numeric_operators_in_ssa() {
+    let src = r#"
+struct Data { scale: F64, items: Array[Int], name: String }
+fn work(d: Data, n: Int) -> F64 {
+  let mut x = d.items[0]
+  let mut y = d.items[1]
+  let mut value = d.scale
+  let mut flip = false
+  let mut i = 0
+  while i < n {
+    let tmp = x
+    x = y
+    y = tmp
+    let k = ((x * 3 - y) / 2) % 7
+    value = (value + k.to_f64() * d.scale) / 2.0
+    flip = !flip
+    i += 1
+  }
+  if flip && value < 0.0 { (-value).sqrt() } else { value.abs() }
+}
+fn main() effects { Console } {
+  let d = Data { scale: 0.5, items: [1, 5], name: "mixed" }
+  println(work(d, 5))
+  println(work(d, 6))
+  println(d.name)
+}
+"#;
+    assert_differential_all_configs(src);
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    let clif = jit.clif();
+    for op in [
+        "sadd_overflow",
+        "ssub_overflow",
+        "smul_overflow",
+        "sdiv",
+        "srem",
+        "fcvt_from_sint",
+        "fadd",
+        "fmul",
+        "fdiv",
+        "fneg",
+        "fabs",
+        "sqrt",
+        "fcmp",
+        "brif",
+    ] {
+        assert!(clif.contains(op), "missing {op}: {clif}");
+    }
+}
+
+#[test]
+fn mixed_checked_traps_match_spans_backtraces_and_release_owners() {
+    for (expr, x, y) in [
+        ("x + y", "Int.MAX", "1"),
+        ("x - y", "Int.MIN", "1"),
+        ("x * y", "Int.MIN", "-1"),
+        ("-x", "Int.MIN", "0"),
+        ("x / y", "Int.MIN", "-1"),
+        ("x % y", "Int.MIN", "-1"),
+        ("x / y", "4", "0"),
+        ("x % y", "4", "0"),
+    ] {
+        let src = format!(
+            r#"
+fn compute(xs: Array[Int], label: String) -> Int effects {{ Console }} {{
+  let x = xs[0]
+  let y = xs[1]
+  let saved = y + 42
+  defer {{ println(label); println(xs); println(saved) }}
+  {expr}
+}}
+fn main() effects {{ Console }} {{
+  println(compute([{x}, {y}], "算術"))
+}}
+"#
+        );
+        let err = run_interpreter(&src).1.unwrap_err();
+        assert_eq!(err.span.start, src.find(expr).unwrap());
+        for (_, counts) in assert_differential_all_configs(&src) {
+            assert!(counts.alloc_count >= 2);
+            assert_eq!(counts.alloc_count, counts.free_count);
+        }
+    }
 }

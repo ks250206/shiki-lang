@@ -1,0 +1,787 @@
+module core_opt
+
+// ADR 0332. Work only on freshly lowered programs. Keep the source spans
+// of definitions and exits, including the original site of any possible trap.
+import ir
+import ir.{Op, Literal, Exit, Callee, Behavior, Definition, Instruction, Edge, Block, Function, Program}
+import verify
+import comptime
+import resolve
+
+type Ids = Map[Int, Int]
+type Ops = Map[Int, Op]
+
+fn value(ids: Ids, v: Int) -> Int { ids.get(v).unwrap_or(v) }
+
+fn values(ids: Ids, vs: Array[Int]) -> Array[Int] {
+  vs.iter().map(fn(v: Int) { value(ids, v) }).collect()
+}
+
+// Only SSA operands are renamed. Function, field, variant and operation
+// indices belong to different namespaces.
+fn operands(ids: Ids, op: Op) -> Op {
+  match op {
+    Op.Literal(_) => op,
+    Op.Text(_) => op,
+    Op.CheckedAdd(a, b) => Op.CheckedAdd(value(ids, a), value(ids, b)),
+    Op.CheckedSub(a, b) => Op.CheckedSub(value(ids, a), value(ids, b)),
+    Op.CheckedMul(a, b) => Op.CheckedMul(value(ids, a), value(ids, b)),
+    Op.CheckedDiv(a, b) => Op.CheckedDiv(value(ids, a), value(ids, b)),
+    Op.CheckedRem(a, b) => Op.CheckedRem(value(ids, a), value(ids, b)),
+    Op.CheckedNeg(a) => Op.CheckedNeg(value(ids, a)),
+    Op.Not(a) => Op.Not(value(ids, a)),
+    Op.Compare(c, a, b) => Op.Compare(c, value(ids, a), value(ids, b)),
+    Op.Call(c, xs, row) => {
+      let target = match c {
+        Callee.Direct(_) => c,
+        Callee.Closure(v) => Callee.Closure(value(ids, v)),
+        Callee.Dyn(v, m) => Callee.Dyn(value(ids, v), m),
+      }
+      Op.Call(target, values(ids, xs), row)
+    },
+    Op.Handle(h, b, c) => Op.Handle(h, value(ids, b), value(ids, c)),
+    Op.Perform(h, xs) => Op.Perform(h, values(ids, xs)),
+    Op.Record(fs) => Op.Record(fs.iter().map(fn(pair: (Int, Int)) { (pair.0, value(ids, pair.1)) }).collect()),
+    Op.Field(a, k) => Op.Field(value(ids, a), k),
+    Op.Variant(k, xs) => Op.Variant(k, values(ids, xs)),
+    Op.IsVariant(a, k) => Op.IsVariant(value(ids, a), k),
+    Op.Array(xs) => Op.Array(values(ids, xs)),
+    Op.Length(v) => Op.Length(value(ids, v)),
+    Op.ByteLength(v) => Op.ByteLength(value(ids, v)),
+    Op.Index(a, k) => Op.Index(value(ids, a), value(ids, k)),
+    Op.Push(a, x) => Op.Push(value(ids, a), value(ids, x)),
+    Op.Concat(a, b) => Op.Concat(value(ids, a), value(ids, b)),
+    Op.View(a, b, c) => Op.View(value(ids, a), value(ids, b), value(ids, c)),
+    Op.Update(a, b, c) => Op.Update(value(ids, a), value(ids, b), value(ids, c)),
+    Op.Own(v) => Op.Own(value(ids, v)),
+    Op.Environment(f, xs) => Op.Environment(f, values(ids, xs)),
+    Op.Capture(v, k) => Op.Capture(value(ids, v), k),
+    Op.Closure(f, v) => Op.Closure(f, value(ids, v)),
+    Op.MakeDyn(v, ms) => Op.MakeDyn(value(ids, v), ms),
+    Op.Intrinsic(name, xs) => Op.Intrinsic(name, values(ids, xs)),
+  }
+}
+
+fn edge(ids: Ids, targets: Ids, e: Edge) -> Edge {
+  Edge { target: value(targets, e.target), args: values(ids, e.args) }
+}
+
+fn exit(ids: Ids, targets: Ids, t: Exit) -> Exit {
+  match t {
+    Exit.Return(v) => Exit.Return(value(ids, v)),
+    Exit.Jump(e) => Exit.Jump(edge(ids, targets, e)),
+    Exit.TailJump(e) => Exit.TailJump(edge(ids, targets, e)),
+    Exit.Branch(v, a, b) => Exit.Branch(value(ids, v), edge(ids, targets, a), edge(ids, targets, b)),
+    Exit.Switch(v, cases, d) => {
+      let cs = cases.iter().map(fn(c: ir.SwitchCase) { ir.SwitchCase { edge: edge(ids, targets, c.edge), ..c } }).collect()
+      Exit.Switch(value(ids, v), cs, d.map(fn(e: Edge) { edge(ids, targets, e) }))
+    },
+    _ => t,
+  }
+}
+
+fn edges(t: Exit) -> Array[Edge] {
+  match t {
+    Exit.Jump(e) => [e],
+    Exit.TailJump(e) => [e],
+    Exit.Branch(_, a, b) => [a, b],
+    Exit.Switch(_, cases, d) => {
+      let es = cases.iter().map(fn(c: ir.SwitchCase) { c.edge }).collect()
+      match d { Some(e) => es.push(e), None => es, }
+    },
+    _ => [],
+  }
+}
+
+fn uses(f: Function) -> Ids {
+  let mut counts: Ids = Map.new()
+  for b in f.blocks {
+    let t = b.terminator.unwrap().kind
+    let mut vs = match t {
+      Exit.Return(v) => [v],
+      Exit.Branch(v, _, _) => [v],
+      Exit.Switch(v, _, _) => [v],
+      _ => [],
+    }
+    for e in edges(t) { vs = vs.concat(e.args) }
+    for i in b.instructions { vs = vs.concat(verify.operands(i.op)) }
+    for v in vs { counts = counts.insert(v, counts.get(v).unwrap_or(0) + 1) }
+  }
+  counts
+}
+
+fn definitions(f: Function) -> Ops {
+  let mut defs: Ops = Map.new()
+  for b in f.blocks {
+    for i in b.instructions { defs = defs.insert(i.result.id, i.op) }
+  }
+  defs
+}
+
+// Rebuild dense value ids after deleting instructions, and remap cleanup
+// targets along with ordinary edges after deleting blocks.
+fn compact(f: Function, aliases: Ids, targets: Ids) -> Function {
+  let mut ids: Ids = Map.new()
+  for b in f.blocks {
+    for p in b.params { ids = ids.insert(p.id, ids.len()) }
+    for i in b.instructions { ids = ids.insert(i.result.id, ids.len()) }
+  }
+  for old in aliases {
+    let mut x = aliases.get(old).unwrap()
+    while aliases.contains_key(x) { x = aliases.get(x).unwrap() }
+    ids = ids.insert(old, value(ids, x))
+  }
+  let mut blocks: Array[Block] = []
+  for b in f.blocks {
+    let ps = b.params.iter().map(fn(p: Definition) { Definition { id: value(ids, p.id), ..p } }).collect()
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      let result = Definition { id: value(ids, i.result.id), ..i.result }
+      instructions = instructions.push(Instruction { result, op: operands(ids, i.op) })
+    }
+    let t = b.terminator.unwrap()
+    let terminator = Some(ir.Terminator { kind: exit(ids, targets, t.kind), ..t })
+    let unwind = b.unwind.map(fn(n: Int) { value(targets, n) })
+    blocks = blocks.push(Block { instructions, params: ps, terminator, unwind, ..b })
+  }
+  Function { blocks, ..f }
+}
+
+fn unreachable_blocks(f: Function) -> Function {
+  let keep = verify.reach(f.blocks, [0], true)
+  let mut targets: Ids = Map.new()
+  let mut blocks: Array[Block] = []
+  for (n, b) in f.blocks.iter().enumerate() {
+    if keep[n] {
+      targets = targets.insert(n, blocks.len())
+      blocks = blocks.push(b)
+    }
+  }
+  if blocks.len() == f.blocks.len() { f } else { compact(Function { blocks, ..f }, Map.new(), targets) }
+}
+
+fn deletable(op: Op) -> Bool {
+  let behavior = ir.behavior(op)
+  behavior == Behavior.Total
+}
+
+fn dce(start: Function) -> Function {
+  let mut f = start
+  let mut changed = true
+  while changed {
+    changed = false
+    let counts = uses(f)
+    let mut blocks: Array[Block] = []
+    for b in f.blocks {
+      let mut instructions: Array[Instruction] = []
+      for i in b.instructions {
+        if !counts.contains_key(i.result.id) && deletable(i.op) { changed = true } else { instructions = instructions.push(i) }
+      }
+      blocks = blocks.push(Block { instructions, ..b })
+    }
+    f = Function { blocks, ..f }
+  }
+  compact(f, Map.new(), Map.new())
+}
+
+fn integer(defs: Ops, v: Int) -> Option[Int] {
+  match defs.get(v) { Some(Op.Literal(Literal.Int(n))) => Some(n), _ => None, }
+}
+
+fn bounds(f: Function) -> Function {
+  let defs = definitions(f)
+  let mut aliases: Ids = Map.new()
+  let mut blocks: Array[Block] = []
+  let live = verify.reach(f.blocks, [0], true)
+  for (n, b) in f.blocks.iter().enumerate() {
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      if live[n] {
+        if let Op.Index(a, k) = i.op {
+          if let Some(Op.Array(xs)) = defs.get(a) {
+            if let Some(index) = integer(defs, k) {
+              if index >= 0 && index < xs.len() {
+                aliases = aliases.insert(i.result.id, xs[index])
+                continue
+              }
+            }
+          }
+        }
+      }
+      instructions = instructions.push(i)
+    }
+    blocks = blocks.push(Block { instructions, ..b })
+  }
+  if aliases.is_empty() { f } else { compact(Function { blocks, ..f }, aliases, Map.new()) }
+}
+
+fn arithmetic(defs: Ops, op: String, x: Int, y: Int) -> Option[Literal] {
+  let a = integer(defs, x)?
+  let b = integer(defs, y)?
+  Some(Literal.Int(comptime.int_op(op, a, b)?))
+}
+
+fn fold(defs: Ops, op: Op) -> Option[Literal] {
+  match op {
+    Op.CheckedAdd(a, b) => arithmetic(defs, "+", a, b),
+    Op.CheckedSub(a, b) => arithmetic(defs, "-", a, b),
+    Op.CheckedMul(a, b) => arithmetic(defs, "*", a, b),
+    Op.CheckedDiv(a, b) => arithmetic(defs, "/", a, b),
+    Op.CheckedRem(a, b) => arithmetic(defs, "%", a, b),
+    Op.CheckedNeg(a) => Some(Literal.Int(comptime.int_op("-", 0, integer(defs, a)?)?)),
+    Op.Compare(c, x, y) => {
+      let a = integer(defs, x)?
+      let b = integer(defs, y)?
+      Some(Literal.Bool(match c { "eq" => a == b, "ne" => a != b, "lt" => a < b, "le" => a <= b, "gt" => a > b, _ => a >= b, }))
+    },
+    Op.Not(v) => match defs.get(v) { Some(Op.Literal(Literal.Bool(b))) => Some(Literal.Bool(!b)), _ => None, },
+    Op.Length(v) => match defs.get(v) {
+      Some(Op.Array(xs)) => Some(Literal.Int(xs.len())),
+      Some(Op.Text(s)) => Some(Literal.Int(s.len())),
+      _ => None,
+    },
+    Op.ByteLength(v) => match defs.get(v) { Some(Op.Text(s)) => Some(Literal.Int(s.byte_len())), _ => None, },
+    Op.IsVariant(v, k) => match defs.get(v) { Some(Op.Variant(tag, _)) => Some(Literal.Bool(k == tag)), _ => None, },
+    Op.Field(v, k) => {
+      if let Some(Op.Record(fields)) = defs.get(v) {
+        for (field, id) in fields {
+          if field == k {
+            if let Some(Op.Literal(lit)) = defs.get(id) {
+              return Some(lit)
+            }
+          }
+        }
+      }
+      None
+    },
+    _ => None,
+  }
+}
+
+fn const_fold(f: Function) -> Function {
+  let mut defs = definitions(f)
+  let mut blocks: Array[Block] = []
+  for b in f.blocks {
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      let op = match fold(defs, i.op) {
+        Some(lit) => {
+          defs = defs.insert(i.result.id, Op.Literal(lit))
+          Op.Literal(lit)
+        },
+        None => i.op,
+      }
+      instructions = instructions.push(Instruction { op, ..i })
+    }
+    let t = b.terminator.unwrap()
+    let mut kind = t.kind
+    if let Exit.Branch(v, a, no) = kind {
+      if let Some(Op.Literal(Literal.Bool(yes))) = defs.get(v) { kind = Exit.Jump(if yes { a } else { no }) }
+    }
+    blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
+  }
+  Function { blocks, ..f }
+}
+
+// The reference counts include dynamic tables and closure constructors.
+// Only roots may inline a leaf: an arbitrary caller can hit the call limit.
+fn referenced(p: Program) -> Set[Int] {
+  let mut used: Set[Int] = Set.new()
+  for f in p.functions {
+    for b in f.blocks {
+      for i in b.instructions {
+        match i.op {
+          Op.Call(Callee.Direct(g), _, _) => { used = used.insert(g) },
+          Op.Environment(g, _) => { used = used.insert(g) },
+          Op.Closure(g, _) => { used = used.insert(g) },
+          Op.MakeDyn(_, ms) => for g in ms { used = used.insert(g) },
+          _ => {},
+        }
+      }
+    }
+  }
+  used
+}
+
+fn plain(f: Function) -> Bool {
+  f.kind == ir.FunctionKind.Plain && !f.signature.params.iter().any(fn(p: ir.Param) { p.is_local })
+}
+
+pub fn barrier(name: String) -> Bool {
+  name == "std::bench::black_box" || name == "std.bench::black_box"
+}
+
+fn leaf(f: Function) -> Option[Int] {
+  let name = f.signature.item.name
+  if !plain(f) || f.blocks.len() != 1 || f.signature.row != ir.pure() || barrier(name) {
+    return None
+  }
+  let b = f.blocks[0]
+  if b.unwind.is_some() || b.instructions.len() > 16 {
+    return None
+  }
+  for i in b.instructions {
+    if !deletable(i.op) {
+      return None
+    }
+    if let Op.Environment(_, _) = i.op {
+      return None
+    }
+  }
+  match b.terminator.unwrap().kind { Exit.Return(v) => Some(v), _ => None, }
+}
+
+fn inline_leaves(p: Program, f: Function) -> Function {
+  let mut next = 0
+  for b in f.blocks { next += b.params.len() + b.instructions.len() }
+  let mut aliases: Ids = Map.new()
+  let mut blocks: Array[Block] = []
+  let live = verify.reach(f.blocks, [0], true)
+  for (n, b) in f.blocks.iter().enumerate() {
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      if live[n] {
+        if let Op.Call(Callee.Direct(g), args, row) = i.op {
+          let callee = p.functions[g]
+          if let Some(result) = if row == ir.pure() { leaf(callee) } else { None } {
+            let body = callee.blocks[0]
+            let mut ids: Ids = Map.new()
+            for (k, param) in body.params.iter().enumerate() { ids = ids.insert(param.id, args[k]) }
+            for inst in body.instructions {
+              let op = operands(ids, inst.op)
+              ids = ids.insert(inst.result.id, next)
+              instructions = instructions.push(Instruction { op, result: Definition { id: next, ..inst.result } })
+              next += 1
+            }
+            aliases = aliases.insert(i.result.id, ids.get(result).unwrap())
+            continue
+          }
+        }
+      }
+      instructions = instructions.push(i)
+    }
+    blocks = blocks.push(Block { instructions, ..b })
+  }
+  if aliases.is_empty() { f } else { compact(Function { blocks, ..f }, aliases, Map.new()) }
+}
+
+// Promote only a unique, directly called lambda. Its environment must
+// consist exclusively of shallow scalar captures, projected at entry.
+fn promotable(f: Function) -> Bool {
+  if f.kind != ir.FunctionKind.Lambda || f.blocks.is_empty() {
+    return false
+  }
+  let entry = f.blocks[0]
+  let env = entry.params[0].id
+  if entry.instructions.len() < f.captures.len() || uses(f).get(env).unwrap_or(0) != f.captures.len() {
+    return false
+  }
+  for (k, t) in f.captures.iter().enumerate() {
+    if t != ir.Ty.Int && t != ir.Ty.Bool && t != ir.Ty.Unit {
+      return false
+    }
+    if entry.instructions[k].op != Op.Capture(env, k) {
+      return false
+    }
+  }
+  true
+}
+
+fn promote(f: Function) -> Function {
+  let mut blocks = f.blocks
+  let b = blocks[0]
+  let n = f.captures.len()
+  let mut defs: Array[Definition] = []
+  let mut params: Array[ir.Param] = []
+  for k in 0..<n {
+    let d = b.instructions[k].result
+    defs = defs.push(d)
+    params = params.push(ir.Param { item: ir.Named { name: "$capture" + k.to_string(), span: d.span }, ty: d.ty, is_local: false })
+  }
+  let ps = f.signature.params
+  let signature = ir.Signature { params: params.concat(ps[1..<ps.len()]), ..f.signature }
+  blocks[0] = Block { params: defs.concat(b.params[1..<b.params.len()]), instructions: b.instructions[n..<b.instructions.len()], ..b }
+  compact(Function { blocks, kind: ir.FunctionKind.Plain, captures: [], signature, ..f }, Map.new(), Map.new())
+}
+
+fn escape(p: Program) -> Program {
+  let mut constructors: Ids = Map.new()
+  for f in p.functions {
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Environment(g, _) = i.op { constructors = constructors.insert(g, constructors.get(g).unwrap_or(0) + 1) }
+      }
+    }
+  }
+  let mut functions: Array[Function] = []
+  let mut promoted: Set[Int] = Set.new()
+  for f in p.functions {
+    let defs = definitions(f)
+    let counts = uses(f)
+    let mut calls: Map[Int, (Int, Array[Int])] = Map.new()
+    let mut remove: Set[Int] = Set.new()
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Call(Callee.Closure(v), _, _) = i.op {
+          if let Some(Op.Closure(g, env)) = defs.get(v) {
+            if let Some(Op.Environment(owner, fields)) = defs.get(env) {
+              if g == owner && constructors.get(g) == Some(1) && counts.get(v) == Some(1) && counts.get(env) == Some(1) && promotable(p.functions[g]) {
+                calls = calls.insert(v, (g, fields))
+                remove = remove.insert(env).insert(v)
+                promoted = promoted.insert(g)
+              }
+            }
+          }
+        }
+      }
+    }
+    if calls.is_empty() {
+      functions = functions.push(f)
+      continue
+    }
+    let mut blocks: Array[Block] = []
+    for b in f.blocks {
+      let mut instructions: Array[Instruction] = []
+      for i in b.instructions {
+        if remove.contains(i.result.id) { continue }
+        let mut op = i.op
+        if let Op.Call(Callee.Closure(v), xs, row) = op {
+          if let Some((g, fields)) = calls.get(v) { op = Op.Call(Callee.Direct(g), fields.concat(xs), row) }
+        }
+        instructions = instructions.push(Instruction { op, ..i })
+      }
+      blocks = blocks.push(Block { instructions, ..b })
+    }
+    functions = functions.push(compact(Function { blocks, ..f }, Map.new(), Map.new()))
+  }
+  for g in promoted { functions[g] = promote(functions[g]) }
+  Program { functions, ..p }
+}
+
+fn predecessors(f: Function, target: Int) -> Array[Int] {
+  let mut result: Array[Int] = []
+  for (n, b) in f.blocks.iter().enumerate() {
+    for succ in verify.successors(b) { if succ == target { result = result.push(n) } }
+  }
+  result
+}
+
+// Countdowns called from roots at statically small depths need no dynamic
+// guard. Keep real frames for unbounded recursion or any observable trap.
+fn countdown(f: Function, id: Int) -> Option[Function] {
+  if !plain(f) || f.signature.row != ir.pure() || f.blocks.is_empty() {
+    return None
+  }
+  let first = f.blocks[0]
+  let n = first.params.get(0)?.id
+  let (condition, site) = match first.terminator?.kind { Exit.Branch(c, _, no) => (c, no.target), _ => return None, }
+  let defs = definitions(f)
+  let (x, z) = match defs.get(condition)? { Op.Compare("le", a, b) => (a, b), _ => return None, }
+  if x != n || integer(defs, z) != Some(0) || predecessors(f, site) != [0] {
+    return None
+  }
+  let body = f.blocks[site]
+  let call = body.instructions.last()?
+  let args = match call.op { Op.Call(Callee.Direct(g), xs, _) if g == id => xs, _ => return None, }
+  let dec = args[0]
+  let one = match defs.get(dec)? { Op.CheckedSub(v, k) if v == n => k, _ => return None, }
+  if integer(defs, one) != Some(1) || uses(f).get(call.result.id) != Some(1) {
+    return None
+  }
+  match body.terminator?.kind {
+    Exit.Return(v) if v == call.result.id => {},
+    Exit.Jump(e) if e.args == [call.result.id] => {
+      let join = f.blocks[e.target]
+      if !join.instructions.is_empty() || join.terminator?.kind != Exit.Return(join.params[0].id) {
+        return None
+      }
+    },
+    _ => return None,
+  }
+  let mut targets: Ids = Map.new()
+  let mut next = 0
+  for (k, b) in f.blocks.iter().enumerate() {
+    if b.unwind.is_some() {
+      return None
+    }
+    match b.terminator?.kind {
+      Exit.Trap(_, _) => return None,
+      Exit.Resume => return None,
+      Exit.TailJump(_) => return None,
+      _ => {},
+    }
+    for i in b.instructions {
+      if i.result.id != dec && i.result.id != call.result.id && ir.behavior(i.op) != Behavior.Total {
+        return None
+      }
+    }
+    next += b.params.len() + b.instructions.len()
+    targets = targets.insert(k, k + 1)
+  }
+  let mut ps: Array[Definition] = []
+  let mut vs: Array[Int] = []
+  for param in first.params {
+    ps = ps.push(Definition { id: next, ..param })
+    vs = vs.push(next)
+    next += 1
+  }
+  let entry = ir.Terminator { span: first.span, kind: Exit.Jump(Edge { target: 1, args: vs }) }
+  let mut blocks = [Block { span: first.span, params: ps, instructions: [], terminator: Some(entry), unwind: None }]
+  for (k, b) in f.blocks.iter().enumerate() {
+    let t = b.terminator.unwrap()
+    if k == site {
+      let jump = ir.Terminator { span: call.result.span, kind: Exit.Jump(Edge { target: 1, args }) }
+      blocks = blocks.push(Block { instructions: b.instructions[0..<b.instructions.len() - 1], terminator: Some(jump), ..b })
+    } else {
+      blocks = blocks.push(Block { terminator: Some(ir.Terminator { kind: exit(Map.new(), targets, t.kind), ..t }), ..b })
+    }
+  }
+  Some(compact(Function { blocks, ..f }, Map.new(), Map.new()))
+}
+
+fn tail_rec(p: Program, referenced_ids: Set[Int], exports: Set[String]) -> Program {
+  let mut small: Set[Int] = Set.new()
+  let mut skip: Set[Int] = Set.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    let defs = definitions(f)
+    for b in f.blocks {
+      for i in b.instructions {
+        match i.op {
+          Op.Call(Callee.Direct(g), args, _) if id != g => {
+            let n = if args.is_empty() { -1 } else { integer(defs, args[0]).unwrap_or(-1) }
+            if n < 0 || n > 499 || referenced_ids.contains(id) { skip = skip.insert(g) } else { small = small.insert(g) }
+          },
+          Op.Closure(g, _) => { skip = skip.insert(g) },
+          Op.MakeDyn(_, ms) => for g in ms { skip = skip.insert(g) },
+          _ => {},
+        }
+      }
+    }
+  }
+  let mut functions = p.functions
+  for g in small {
+    if !skip.contains(g) && !exports.contains(functions[g].signature.item.name) {
+      if let Some(f) = countdown(functions[g], g) { functions[g] = f }
+    }
+  }
+  Program { functions, ..p }
+}
+
+fn total(p: Program, defs: Ops, call: Instruction, argument: Int) -> Bool {
+  let target = match call.op {
+    Op.Call(Callee.Closure(v), args, row) if args == [argument] && row == ir.pure() => v,
+    _ => return false,
+  }
+  let g = match defs.get(target) { Some(Op.Closure(id, _)) => p.functions[id], _ => return false, }
+  if g.blocks.len() != 1 || g.signature.row != ir.pure() {
+    return false
+  }
+  let b = g.blocks[0]
+  if b.unwind.is_some() {
+    return false
+  }
+  if let Exit.Return(_) = b.terminator.unwrap().kind {
+    return b.instructions.iter().all(fn(i: Instruction) { ir.behavior(i.op) == Behavior.Total })
+  }
+  false
+}
+
+// ADR 0282. Fuse a single-use map into a total map/filter, without moving
+// an effect or checked operation across an iteration boundary.
+fn fuse(p: Program, f: Function, pre: Int, counts: Ids, defs: Ops) -> Option[Function] {
+  let mut blocks = f.blocks
+  let start = blocks[pre]
+  let xs = start.instructions
+  let n = xs.len()
+  if n < 3 || start.unwind.is_some() {
+    return None
+  }
+  let source = match xs[n - 3].op { Op.Length(a) => a, _ => return None, }
+  if xs[n - 2].op != Op.Literal(Literal.Int(0)) || xs[n - 1].op != Op.Array([]) {
+    return None
+  }
+  let e = match start.terminator?.kind { Exit.Jump(a) => a, _ => return None, }
+  if e.args != [xs[n - 2].result.id, xs[n - 1].result.id] {
+    return None
+  }
+  let h = e.target
+  let header = blocks[h]
+  if header.params.len() != 2 || header.instructions.len() != 1 || header.unwind.is_some() {
+    return None
+  }
+  let index = header.params[0].id
+  let acc = header.params[1].id
+  let cmp = header.instructions[0]
+  if cmp.op != Op.Compare("lt", index, xs[n - 3].result.id) {
+    return None
+  }
+  let (body, bridge) = match header.terminator?.kind {
+    Exit.Branch(c, a, b) if c == cmp.result.id && a.args.is_empty() && b.args.is_empty() => (a.target, b.target),
+    _ => return None,
+  }
+  let items = blocks[body].instructions
+  if items.len() != 5 || blocks[body].unwind.is_some() || blocks[bridge].unwind.is_some() {
+    return None
+  }
+  if items[0].op != Op.Index(source, index) || items[2].op != Op.Literal(Literal.Int(1)) || items[3].op != Op.CheckedAdd(index, items[2].result.id) || items[4].op != Op.Push(acc, items[1].result.id) {
+    return None
+  }
+  if blocks[body].terminator?.kind != Exit.Jump(Edge { target: h, args: [items[3].result.id, items[4].result.id] }) {
+    return None
+  }
+  if counts.get(index) != Some(3) || counts.get(acc) != Some(3) {
+    return None
+  }
+  for inst in items.concat([xs[n - 3], xs[n - 2], xs[n - 1], cmp]) {
+    if counts.get(inst.result.id) != Some(1) {
+      return None
+    }
+  }
+  let mut link = blocks[bridge].instructions
+  if link.len() < 3 || link[2].op != Op.Length(acc) {
+    return None
+  }
+  let second = match blocks[bridge].terminator?.kind { Exit.Jump(a) => a.target, _ => return None, }
+  let consumer = match blocks[second].terminator?.kind { Exit.Branch(_, a, _) => a.target, _ => return None, }
+  let mut seen: Set[Int] = Set.new()
+  for k in [pre, h, body, bridge, second, consumer] { seen = seen.insert(k) }
+  if seen.len() != 6 || h == 0 || body == 0 || bridge == 0 || predecessors(f, h).len() != 2 || predecessors(f, body) != [h] || predecessors(f, bridge) != [h] {
+    return None
+  }
+  let rest = blocks[consumer].instructions
+  if rest.len() < 2 {
+    return None
+  }
+  let pos = match rest[0].op { Op.Index(a, k) if a == acc => k, _ => return None, }
+  if !total(p, defs, items[1], items[0].result.id) || !total(p, defs, rest[1], rest[0].result.id) {
+    return None
+  }
+  // The producer closure must dominate the consumer after removing the loop.
+  let target = match items[1].op { Op.Call(Callee.Closure(v), _, _) => v, _ => return None, }
+  if !xs.iter().any(fn(i: Instruction) { i.result.id == target }) {
+    return None
+  }
+  let jump = ir.Terminator { kind: Exit.Jump(Edge { target: bridge, args: [] }), ..start.terminator.unwrap() }
+  blocks[pre] = Block { instructions: xs[0..<n - 3], terminator: Some(jump), ..start }
+  link[2] = Instruction { op: Op.Length(source), ..link[2] }
+  blocks[bridge] = Block { instructions: link, ..blocks[bridge] }
+  let read = Instruction { result: items[0].result, op: Op.Index(source, pos) }
+  let mapped = Instruction { result: rest[0].result, op: items[1].op }
+  blocks[consumer] = Block { instructions: [read, mapped].concat(rest[1..<rest.len()]), ..blocks[consumer] }
+  Some(unreachable_blocks(Function { blocks, ..f }))
+}
+
+fn fusion(p: Program, f: Function) -> Function {
+  let mut current = f
+  while true {
+    let mut changed = false
+    let counts = uses(current)
+    let defs = definitions(current)
+    let live = verify.reach(current.blocks, [0], true)
+    for k in 0..<current.blocks.len() {
+      if live[k] {
+        if let Some(next) = fuse(p, current, k, counts, defs) {
+          current = next
+          changed = true
+          break
+        }
+      }
+    }
+    if !changed { break }
+  }
+  current
+}
+
+const PASSES: Array[String] = ["inline", "tail-rec", "iterator-fusion", "bounds-check-elim", "const-fold", "unreachable-blocks", "escape-analysis", "dead-value-elim"]
+
+fn invalid(message: String) -> resolve.Problem {
+  resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
+}
+
+pub fn disabled(spec: String) -> Result[Set[String], resolve.Problem] {
+  let mut skip: Set[String] = Set.new()
+  for token in spec.split(",") {
+    let name = match token.trim().to_lower() {
+      "none" => "",
+      "rc-elision" => "",
+      "tco" => "tail-rec",
+      "fusion" => "iterator-fusion",
+      "bce" => "bounds-check-elim",
+      "const_fold" => "const-fold",
+      "constfold" => "const-fold",
+      "unreachable_blocks" => "unreachable-blocks",
+      "unreachable" => "unreachable-blocks",
+      "escape_analysis" => "escape-analysis",
+      "escape" => "escape-analysis",
+      "dead_value_elim" => "dead-value-elim",
+      "dead-value" => "dead-value-elim",
+      "dve" => "dead-value-elim",
+      s => s,
+    }
+    if name == "all" || name == "*" {
+      for pass in PASSES { skip = skip.insert(pass) }
+    } else if name == "dce" {
+      skip = skip.insert("unreachable-blocks").insert("dead-value-elim")
+    } else if PASSES.contains(name) { skip = skip.insert(name) } else if name != "" {
+      return Err(invalid("unknown Core IR optimization pass " + name))
+    }
+  }
+  Ok(skip)
+}
+
+fn certify(p: Program) -> Result[Unit, resolve.Problem] {
+  let errors = verify.verify(p)
+  if errors.is_empty() { Ok(()) } else { Err(invalid("Core optimization: " + verify.violation_text(errors[0]))) }
+}
+
+pub fn optimize(input: Program, spec: String) -> Result[Program, resolve.Problem] {
+  optimize_with_exports(input, spec, Set.new())
+}
+
+pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String]) -> Result[Program, resolve.Problem] {
+  let skip = disabled(spec)?
+  certify(input)?
+  let mut p = input
+  for pass in PASSES {
+    if skip.contains(pass) { continue }
+    if pass == "tail-rec" {
+      p = tail_rec(p, referenced(p), exports)
+    } else if pass == "escape-analysis" {
+      p = escape(p)
+    } else {
+      let used = if pass == "inline" { referenced(p) } else { Set.new() }
+      let mut functions: Array[Function] = []
+      for (id, f) in p.functions.iter().enumerate() {
+        let next = if f.blocks.is_empty() { f } else { match pass {
+          "inline" if plain(f) && !used.contains(id) => inline_leaves(p, f),
+          "iterator-fusion" => fusion(p, f),
+          "bounds-check-elim" => bounds(f),
+          "const-fold" => const_fold(f),
+          "unreachable-blocks" => unreachable_blocks(f),
+          "dead-value-elim" => dce(f),
+          _ => f,
+        }
+        }
+        functions = functions.push(next)
+      }
+      p = Program { functions, ..p }
+    }
+    certify(p)?
+  }
+  Ok(p)
+}
+
+@test fn preserves_traps_and_barriers() {
+  let mut defs: Ops = Map.new()
+  defs = defs.insert(0, Op.Literal(Literal.Int(Int.MAX))).insert(1, Op.Literal(Literal.Int(1))).insert(2, Op.Literal(Literal.Int(0)))
+  assert fold(defs, Op.CheckedAdd(0, 1)).is_none()
+  assert fold(defs, Op.CheckedDiv(1, 2)).is_none()
+  assert fold(defs, Op.CheckedAdd(1, 1)) == Some(Literal.Int(2))
+  assert !deletable(Op.Perform(0, []))
+  assert !deletable(Op.Call(Callee.Direct(1), [0], ir.pure()))
+  assert !deletable(Op.Intrinsic("trap.text", [0]))
+  assert !deletable(Op.Index(0, 1))
+  assert disabled("all").unwrap().len() == 8
+  assert disabled("inline,tco,fusion,bce,const_fold,dce,escape").unwrap().len() == 8
+  assert disabled("not-a-pass").is_err()
+}

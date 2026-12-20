@@ -68,6 +68,16 @@ typedef struct Frame {
   size_t n;
   Slot slots[];
 } Frame;
+// ADR 0333. Native Slots CLIF accesses these fields directly on 64-bit
+// hosts. Reject incompatible C packing, pointer widths and kind changes.
+typedef char check_hybrid_slots[
+    SHIKI_RT_ABI_VERSION == 3 && SHIKI_SLOT_VERSION == 2 &&
+    sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(double) == 8 &&
+    offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
+    offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
+    offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
+    offsetof(Slot, u) == 40 && UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
+    CHARACTER == 35 && FLOAT64 == 79 ? 1 : -1];
 // A constant site record in the module. Operand ids precede literal bytes.
 typedef struct {
   int64_t imm;

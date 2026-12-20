@@ -3,9 +3,12 @@
 use super::*;
 use crate::ir::core::{Behavior, Function, TrapClass};
 
-fn leaf(f: &Function) -> Option<BasicBlock> {
+fn leaf(f: &Function, physical: bool) -> Option<BasicBlock> {
     // Backends attach the optimization barrier to the identity function itself.
-    if f.signature.item.name == "std::bench::black_box" {
+    if matches!(
+        f.signature.item.name.as_str(),
+        "std::bench::black_box" | "std.bench::black_box"
+    ) {
         return None;
     }
     let [b] = f.blocks.as_slice() else {
@@ -20,10 +23,8 @@ fn leaf(f: &Function) -> Option<BasicBlock> {
         || !matches!(b.terminator.as_ref()?.kind, Exit::Return(_))
         || !b.instructions.iter().all(|i| {
             !matches!(i.op, Op::Environment(..))
-                && matches!(
-                    i.op.behavior(),
-                    Behavior::Total | Behavior::MayTrap(TrapClass::Resource)
-                )
+                && (i.op.behavior() == Behavior::Total
+                    || (!physical && i.op.behavior() == Behavior::MayTrap(TrapClass::Resource)))
         })
     {
         return None;
@@ -31,8 +32,8 @@ fn leaf(f: &Function) -> Option<BasicBlock> {
     Some(clone_block(b))
 }
 
-pub(super) fn run(p: &mut Program<Function>) -> bool {
-    let leaves: Vec<_> = p.functions.iter().map(leaf).collect();
+pub(super) fn run(p: &mut Program<Function>, physical: bool) -> bool {
+    let leaves: Vec<_> = p.functions.iter().map(|f| leaf(f, physical)).collect();
     let mut changed = false;
     // A leaf call from an arbitrarily deep recursive caller could still
     // fail on entry. Restrict expansion to callers entered only as roots.

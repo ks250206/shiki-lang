@@ -1,6 +1,7 @@
 """Build and package the default CLI from a trusted checkout. Requires Python 3.11+."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -226,47 +227,106 @@ def smoke(work, version, target):
                           cwd=work, capture_output=True, timeout=30)
     require(trap.returncode == 1 and json.loads(trap.stderr)["code"] == "SHK-R002",
             "JIT trap used the wrong runtime")
-    cli("check", "examples/text.shiki")
-    cli("check", "examples/eis/nonlinear.shiki")
-    cli("check", "examples/interop/observations.shiki")
-    cli("check", "examples/portable_async.shiki")
-    cli("check", "examples/typed-channels.shiki")
-    cli("check", "examples/serial.shiki")
-    cli("check", "examples/instrument-csv.shiki")
-    cli("check", "examples/web/notes.shiki")
-    cli("check", "examples/account.shiki")
-    cli("check", "examples/units.shiki")
-    cli("check", "examples/cli-tool.shiki")
-    cli("check", "examples/dijkstra.shiki")
-    cli("check", "examples/queues.shiki")
-    require(cli("run", "examples/current-ramp.shiki") == "2.00 µA/s\n6.00 µC\n", "incorrect current ramp")
-    cli("check", "examples/tcp-chunks.shiki")
-    cli("check", "examples/wit/main.shiki")
-    require(cli("run", "examples/imported-macro/main.shiki") == "40\n8\n7\n", "wrong public macro output")
-    cli("check", "examples/database/main.shiki")
-    cli("check", "examples/ai-services.shiki")
-    cli("check", "examples/hdf5.shiki")
-    cli("check", "examples/recursive-adt.shiki")
-    require(json.loads(cli("prove", "examples/proof-terms.shiki", "--profile", "strict",
-                           "--proof-terms", "--format", "json"))["status"] == "kernel_checked",
-            "linear proof-term check failed")
-    for example, expected in [
-        ("gpu_inference", "16\n式言語。\n式言語。\n"),
-        ("gc", "(\"batch\", 42)\n2\n(1, 0, 4, 2)\n"),
-        ("bigfloat", "Ok(\"0\")\nOk(\"1\")\n"),
-        ("timeseries", "[Some(0), Some(1), None, Some(4)]\n[Some(-1), None, None, Some(1)]\n"),
-        ("resistance", "2.5 Ohm\n"),
-        ("transfer", "5000\n3300\n"),
-        ("ordered_data", "[\"b\", \"a\", \"c\"]\nSome(Point { current: 2.5, sample: \"a\" })\n6\n[(2.5, 1), (1, 2.5)]\n"),
-        ("generator", "[1, 4, 9, 16, 25]\nSome(1)\ndone\n"),
-        ("comptime", "40\n12\n9\n"),
-        ("effects", "step 40\nstep 41\n42\n"),
-    ]:
-        require(cli("run", f"examples/{example}.shiki") == expected, f"incorrect {example} result")
-    cells = json.loads(cli("notebook", "examples/notebook.shiki", "--approve", "show"))["cells"]
-    require(any(c["name"] == "show" and c["stdout"] == "42\n" for c in cells), "wrong notebook output")
-    for example in ("examples/stdin.shiki", "examples/files.shiki"):
-        cli("check", example)
+    # Each task owns its subprocess. Join before writing shared fixtures.
+    checks = [
+        "examples/text.shiki",
+        "examples/eis/nonlinear.shiki",
+        "examples/interop/observations.shiki",
+        "examples/portable_async.shiki",
+        "examples/typed-channels.shiki",
+        "examples/serial.shiki",
+        "examples/instrument-csv.shiki",
+        "examples/web/notes.shiki",
+        "examples/account.shiki",
+        "examples/units.shiki",
+        "examples/cli-tool.shiki",
+        "examples/dijkstra.shiki",
+        "examples/queues.shiki",
+        "examples/tcp-chunks.shiki",
+        "examples/wit/main.shiki",
+        "examples/database/main.shiki",
+        "examples/ai-services.shiki",
+        "examples/hdf5.shiki",
+        "examples/recursive-adt.shiki",
+        "examples/stdin.shiki",
+        "examples/files.shiki",
+        "examples/pde/main.shiki",
+        "examples/plot/publication.shiki",
+    ]
+    runs = [
+        ("examples/current-ramp.shiki", "2.00 µA/s\n6.00 µC\n"),
+        ("examples/imported-macro/main.shiki", "40\n8\n7\n"),
+        ("examples/gpu_inference.shiki", "16\n式言語。\n式言語。\n"),
+        ("examples/gc.shiki", "(\"batch\", 42)\n2\n(1, 0, 4, 2)\n"),
+        ("examples/bigfloat.shiki", "Ok(\"0\")\nOk(\"1\")\n"),
+        ("examples/timeseries.shiki", "[Some(0), Some(1), None, Some(4)]\n[Some(-1), None, None, Some(1)]\n"),
+        ("examples/resistance.shiki", "2.5 Ohm\n"),
+        ("examples/transfer.shiki", "5000\n3300\n"),
+        ("examples/ordered_data.shiki", "[\"b\", \"a\", \"c\"]\nSome(Point { current: 2.5, sample: \"a\" })\n6\n[(2.5, 1), (1, 2.5)]\n"),
+        ("examples/generator.shiki", "[1, 4, 9, 16, 25]\nSome(1)\ndone\n"),
+        ("examples/comptime.shiki", "40\n12\n9\n"),
+        ("examples/effects.shiki", "step 40\nstep 41\n42\n"),
+        ("examples/complex.shiki", "1000 Hertz\n5 Ohm\n5 Ohm\n"),
+        ("examples/bounds.shiki", "13\n"),
+        ("examples/neutrality.shiki", "true\n(10, 1, 2, 12)\nErr(\"Composition invariant failed\")\n"),
+        ("examples/typestate/main.shiki", "Ok(70)\nErr(\"invalid device id\")\n"),
+        ("examples/iterators.shiki", "[12, 18, 24]\nSome(18)\nSome(54)\nErr(\"invalid reading: missing\")\n"),
+        ("examples/fft/main.shiki", "8 Hz  1.00 V\n24 Hz  0.50 V\n"),
+        ("examples/calibration/main.shiki", "2 points  50.00 Ohm  0.120 V  RMS 25.82 mV\n6 points  50.00 Ohm  0.100 V  RMS 16.33 mV\n"),
+        ("examples/autodiff/main.shiki", "Ok((38, [37, 24]))\n50.00 Ohm\n0.100 V\n"),
+        ("examples/tensor_grad.shiki", "112.75\n[2.5, 3.5, 9.5, 5.5, 8, 21.5]\nOk([8, 12, 8, 12])\n"),
+        ("examples/neural/main.shiki", "Ok(\"1.30915 -> 0.00002\")\n"),
+        ("examples/cnn.shiki", "1\n"),
+        ("examples/numerics.shiki", "Ok(\"0.367879\")\n"),
+        ("examples/classification.shiki", "Ok((1, 1))\n"),
+        ("examples/curvature.shiki", "Ok(12)\nOk([2, 2])\nOk(Tensor[F64, 1, 2] [2.0, -2.0])\n"),
+        ("examples/multivariate.shiki", "Ok((2, [0, 1, 2]))\n"),
+        ("examples/portable.shiki", "Ok(\"2026年01月01日 09:00:00+09:00\")\n"),
+        ("examples/formats.shiki", "Ok(\"A 1.25 V\")\n"),
+        ("examples/daylight.shiki", "Ok(3600000)\n"),
+        ("examples/localization.shiki", "Ok(\"2024年02月29日 12:00:00+09:00  2件  1,234.50 V\")\nOk(\"02/29/2024 12:00:00 PM +09:00  2 readings  1,234.50 V\")\n"),
+        ("examples/images.shiki", "Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n"),
+        ("examples/exact.shiki", "Ok(\"340282366920938463463374607431768211456 0.333333 6.65\")\n"),
+        ("examples/type_system.shiki", "[7, 16]\n[2, 1]\n"),
+        ("examples/ndarray.shiki", "[-1, 3]\n[3, 2]\n[13, 26, 12, 25, 11, 24]\n"),
+        ("examples/dataframe.shiki", "[Some(\"海\"), Some(\"山\")]\n[Some(15), None]\n"),
+        ("examples/power.shiki", "10 Watt\n"),
+        ("examples/precision.shiki", "None\n255\n[2, 4]\n"),
+        ("examples/cycles.shiki", "Ok([\"A\", \"B\"])\nOk([\"A\", \"B\", \"C\", \"D\"])\nOk([])\nErr(\"graph index out of range\")\n"),
+    ]
+
+    def verify_run(path, expected):
+        require(cli("run", path) == expected, f"incorrect {path} result")
+
+    def proof():
+        result = cli("prove", "examples/proof-terms.shiki", "--profile", "strict",
+                     "--proof-terms", "--format", "json")
+        require(json.loads(result)["status"] == "kernel_checked", "linear proof-term check failed")
+
+    def notebook():
+        cells = json.loads(cli("notebook", "examples/notebook.shiki", "--approve", "show"))["cells"]
+        require(any(c["name"] == "show" and c["stdout"] == "42\n" for c in cells), "wrong notebook output")
+
+    def docs():
+        data = json.loads(cli("doc", "examples/strict.shiki", "--format=json"))
+        require(data["theorems"][0]["status"] == "kernel_checked", "missing dependent proof")
+
+    def plot():
+        chart = json.loads(cli("run", "examples/plot/main.shiki"))
+        require(chart["shiki_plot"] == 1 and len(chart["panels"]) == 2 and
+                chart["panels"][1]["y"]["label"] == "残差 (Volt)", "wrong plot output")
+
+    def plot_notebook():
+        html = cli("notebook", "examples/plot/notebook.shiki", "--html")
+        require("renderNotebook" in html and "histogram" in html, "missing notebook plot")
+
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as pool:
+        tasks = [pool.submit(cli, "check", path) for path in checks]
+        tasks.extend(pool.submit(verify_run, path, expected) for path, expected in runs)
+        tasks.extend(pool.submit(test) for test in (proof, notebook, docs, plot, plot_notebook))
+        for task in tasks:
+            task.result()
+
     (work / "reports").mkdir()
     (work / "files.json").write_text('{"read_root":"examples","create_root":"reports"}', encoding="utf-8")
     output = cli("run", "examples/measurements.shiki", "--policy", "files.json", "--",
@@ -274,67 +334,12 @@ def smoke(work, version, target):
     expected = {"count": 3, "min_w": 5.0, "mean_w": 6.0, "max_w": 7.0}
     require(json.loads(output) == expected and json.loads((work / "reports/report.json").read_bytes()) == expected,
             "wrong measurement report")
-    require(cli("run", "examples/complex.shiki") == "1000 Hertz\n5 Ohm\n5 Ohm\n",
-            "wrong impedance or bulk resistance")
     report = json.loads(cli("run", "examples/eis/main.shiki", "--policy", "files.json", "--",
                             "eis/spectrum.csv", "eis.json", "--fit-rc"))
     fit = report["fit"]
     require(report == json.loads((work / "reports/eis.json").read_bytes()) and len(report["points"]) == 13
             and abs(fit["series_ohm"] - 2) < 1e-10 and abs(fit["parallel_ohm"] - 8) < 1e-10
             and abs(fit["peak_hz"] - 100) < 1e-10 and fit["rms_ohm"] < 1e-10, "EIS fit mismatch")
-    require(cli("run", "examples/bounds.shiki") == "13\n", "wrong bounded access")
-    require(cli("run", "examples/neutrality.shiki") == "true\n(10, 1, 2, 12)\nErr(\"Composition invariant failed\")\n",
-            "wrong checked constructor result")
-    require(cli("run", "examples/typestate/main.shiki") == "Ok(70)\nErr(\"invalid device id\")\n",
-            "wrong typestate output")
-    require(cli("run", "examples/iterators.shiki") == "[12, 18, 24]\nSome(18)\nSome(54)\nErr(\"invalid reading: missing\")\n",
-            "wrong iterators output")
-    require(cli("run", "examples/fft/main.shiki") == "8 Hz  1.00 V\n24 Hz  0.50 V\n",
-            "wrong fft output")
-    require(cli("run", "examples/calibration/main.shiki") == "2 points  50.00 Ohm  0.120 V  RMS 25.82 mV\n6 points  50.00 Ohm  0.100 V  RMS 16.33 mV\n",
-            "wrong calibration output")
-    require(cli("run", "examples/autodiff/main.shiki") == "Ok((38, [37, 24]))\n50.00 Ohm\n0.100 V\n",
-            "wrong autodiff output")
-    require(cli("run", "examples/tensor_grad.shiki") == "112.75\n[2.5, 3.5, 9.5, 5.5, 8, 21.5]\nOk([8, 12, 8, 12])\n",
-            "wrong tensor-grad output")
-    require(cli("run", "examples/neural/main.shiki") == "Ok(\"1.30915 -> 0.00002\")\n",
-            "wrong neural output")
-    cli("check", "examples/pde/main.shiki")
-    cli("check", "examples/plot/publication.shiki")
-    require(cli("run", "examples/cnn.shiki") == "1\n", "incorrect CNN validation accuracy")
-    require(cli("run", "examples/numerics.shiki") == "Ok(\"0.367879\")\n",
-            "wrong numerics output")
-    require(cli("run", "examples/classification.shiki") == "Ok((1, 1))\n",
-            "wrong classification output")
-    require(cli("run", "examples/curvature.shiki") == "Ok(12)\nOk([2, 2])\nOk(Tensor[F64, 1, 2] [2.0, -2.0])\n",
-            "wrong curvature output")
-    require(cli("run", "examples/multivariate.shiki") == "Ok((2, [0, 1, 2]))\n",
-            "wrong multivariate output")
-    require(cli("run", "examples/portable.shiki") == "Ok(\"2026年01月01日 09:00:00+09:00\")\n",
-            "wrong portable output")
-    require(cli("run", "examples/formats.shiki") == "Ok(\"A 1.25 V\")\n",
-            "wrong formats output")
-    require(cli("run", "examples/daylight.shiki") == "Ok(3600000)\n",
-            "wrong daylight output")
-    require(cli("run", "examples/localization.shiki") == "Ok(\"2024\u5e7402\u670829\u65e5 12:00:00+09:00  2\u4ef6  1,234.50 V\")\nOk(\"02/29/2024 12:00:00 PM +09:00  2 readings  1,234.50 V\")\n",
-            "wrong localization output")
-    require(cli("run", "examples/images.shiki") == "Ok([1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1])\n",
-            "wrong images output")
-    require(cli("run", "examples/exact.shiki") == "Ok(\"340282366920938463463374607431768211456 0.333333 6.65\")\n", "wrong exact arithmetic")
-    require(cli("run", "examples/type_system.shiki") == "[7, 16]\n[2, 1]\n", "wrong generic product")
-    require(cli("run", "examples/ndarray.shiki") == "[-1, 3]\n[3, 2]\n[13, 26, 12, 25, 11, 24]\n", "wrong strided view")
-    require(cli("run", "examples/dataframe.shiki") == "[Some(\"海\"), Some(\"山\")]\n[Some(15), None]\n", "wrong dataframe")
-    require(json.loads(cli("doc", "examples/strict.shiki", "--format=json"))["theorems"][0]["status"] == "kernel_checked",
-            "missing dependent proof")
-    require(cli("run", "examples/power.shiki") == "10 Watt\n", "wrong power")
-    require(cli("run", "examples/precision.shiki") == "None\n255\n[2, 4]\n", "wrong precision")
-    require(cli("run", "examples/cycles.shiki") == "Ok([\"A\", \"B\"])\nOk([\"A\", \"B\", \"C\", \"D\"])\nOk([])\nErr(\"graph index out of range\")\n",
-            "wrong reachability")
-    chart = json.loads(cli("run", "examples/plot/main.shiki"))
-    require(chart["shiki_plot"] == 1 and len(chart["panels"]) == 2 and
-            chart["panels"][1]["y"]["label"] == "残差 (Volt)", "wrong plot output")
-    notebook = cli("notebook", "examples/plot/notebook.shiki", "--html")
-    require("renderNotebook" in notebook and "histogram" in notebook, "missing notebook plot")
     tests = subprocess.run([work / EXE, "test", "examples/factorial.shiki", "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
     summary = json.loads(tests.stderr)

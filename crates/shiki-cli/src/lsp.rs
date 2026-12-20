@@ -21,6 +21,9 @@ mod symbols;
 struct Server {
     docs: BTreeMap<PathBuf, Document>,
     published: BTreeSet<String>,
+    // One successful check per open document. Re-resolve all files (including
+    // unsaved overlays) before lookup. Do not persist private editor buffers.
+    checks: BTreeMap<PathBuf, (String, Vec<Value>)>,
     versioned_edits: bool,
     /// The client renders Markdown hovers.
     markdown: bool,
@@ -262,16 +265,39 @@ impl Server {
             messages.entry(uri(path)).or_default();
             let mut files = vec![];
             let result = self.program(path, &mut files);
+            let key = if result.is_ok() && !shiki_compiler::incremental::disabled() {
+                let mut fields = vec!["editor"];
+                for (name, source) in &files {
+                    fields.extend([name.as_str(), source.as_str()]);
+                }
+                shiki_compiler::incremental::key(&fields)
+            } else {
+                None
+            };
+            if let Some((previous, diagnostics)) = self.checks.get(path)
+                && key.as_ref() == Some(previous)
+            {
+                messages
+                    .entry(uri(path))
+                    .or_default()
+                    .extend_from_slice(diagnostics);
+                continue;
+            }
             // A document that checks shows its lint warnings instead.
             if let Ok(program) = &result
                 && let Ok(checked) = shiki_interpreter::check(program)
             {
                 let list = messages.entry(uri(path)).or_default();
+                let start = list.len();
                 let lines = Positions::new(&files[0].1);
                 for f in crate::development::findings(&files[0].1, program, &checked) {
                     if f.suppressed.is_none() {
                         list.push(actions::diagnostic(&lines, &f));
                     }
+                }
+                if let Some(key) = key {
+                    self.checks
+                        .insert(path.clone(), (key, list[start..].to_vec()));
                 }
                 continue;
             }
@@ -352,6 +378,7 @@ impl Server {
             }
             "textDocument/didClose" => {
                 self.docs.remove(&path);
+                self.checks.remove(&path);
             }
             "textDocument/didSave" => {}
             _ => return false,

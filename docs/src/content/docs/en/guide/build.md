@@ -53,6 +53,12 @@ Development executables link the C99 runtime from `shiki-rt`. Only the compiler 
 
 The first build compiles the bundled C99 runtime. Subsequent builds reuse its object. Neither needs rustc or Cargo. Linux requires cc (GCC or Clang), a linker and libc development files. Install Xcode Command Line Tools on macOS. Windows requires clang.exe, MSVC link.exe, the CRT and Windows SDK. Set `CC` to the driver executable and `SHIKI_CACHE_DIR` to an absolute cache path to override the defaults.
 
+Native and JIT use Cranelift’s `speed` setting by default. For comparisons, set `SHIKI_CRANELIFT_OPT_LEVEL` to `none` or `speed_and_size`. Compiler bootstraps and `--save-temps` use the default for reproducibility.
+
+The C runtime is compiled with `-O3`. Changes to the source (including standard library provider definitions), target, C driver or compile flags invalidate the cached object. Builds continue if the cache is unavailable. Even on a runtime cache hit, `--save-temps` saves both `runtime.c` and `runtime.o`.
+
+Set `SHIKI_CACHE_TRACE=1` to see which modules Stage 2 reuses. For comparison, run `shiki build square.shiki --no-cache` to bypass both caches. See the [CLI reference](../../reference/cli/#incremental-builds) for storage options.
+
 On an Apple M4 Max running macOS 27.2.1, 25 builds per condition of a small example took a median of 99.5 ms (p95 163.0 ms) with an empty runtime cache and 64.1 ms (p95 123.3 ms) with reuse, including CLI startup and linking. See [ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) for reproduction steps.
 
 ### Link Core from Shiki

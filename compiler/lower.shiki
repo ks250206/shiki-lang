@@ -14,6 +14,7 @@ import types
 import resolve
 import resolve.{Problem}
 import check
+import infer
 import verify
 import dump
 
@@ -2254,7 +2255,10 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
 // Native user programs can sequence direct awaits, but must never import
 // compiler services. Build a fresh operation table for the user ABI.
 pub fn native_user(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
-  let c = check.check_package(sources)?
+  native_checked(check.check_package(sources)?)
+}
+
+pub fn native_checked(c: infer.Checked) -> Result[ir.Program, Problem] {
   let p = hir.package(c, true)?
   let mut operations: Map[String, Int] = Map.new()
   operations = operations.insert("Cli.exit", 3)
@@ -2277,6 +2281,10 @@ pub fn package_with(sources: Array[(String, String)], bootstrap: Bool) -> Result
     Err(d) if bootstrap && d.code == "SHK-E002" => return Err(Problem { code: "SHK-B001", ..d }),
     Err(d) => return Err(d),
   }
+  from_checked(c, bootstrap)
+}
+
+pub fn from_checked(c: infer.Checked, bootstrap: Bool) -> Result[ir.Program, Problem] {
   core(hir.package(c, bootstrap)?)
 }
 

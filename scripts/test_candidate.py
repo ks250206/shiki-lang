@@ -1,11 +1,12 @@
 import json
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from candidate import EXE, build, pack, target_dependencies, unpack
+from candidate import EXE, build, pack, smoke, target_dependencies, unpack
 
 
 class CandidateTest(unittest.TestCase):
@@ -49,6 +50,36 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual({p["name"] for p in target_dependencies("host")},
                          {f"{crate}-{target}" for crate in ("shiki-cli", "shiki-providers")
                           for target in ("host", "wasm32-wasip1")})
+
+    @patch("candidate.os.cpu_count", return_value=2)
+    @patch("candidate.subprocess.run")
+    @patch("candidate.run")
+    def test_smoke_joins_parallel_checks_before_writing_reports(self, run, trap, cpu):
+        trap.return_value.returncode = 1
+        trap.return_value.stderr = b'{"code":"SHK-R002"}'
+        pair = threading.Barrier(2, timeout=5)
+        completed = threading.Event()
+
+        def probe(exe, command, *args, cwd):
+            if command == "check" and args[0] in {"examples/text.shiki", "examples/eis/nonlinear.shiki"}:
+                self.assertTrue((cwd / "probe.shiki").exists())
+                self.assertFalse((cwd / "reports").exists())
+                pair.wait()
+                if args[0] == "examples/text.shiki":
+                    raise ValueError("parallel check failed")
+                completed.set()
+            if command == "abi":
+                return json.dumps({"primaryPipeline": "stage2",
+                                   "targets": {"native": "host"}, "compilerVersion": "1"})
+            return {"--version": "shiki 1", "doctor": '{"version":"1","primaryPipeline":"stage2"}',
+                    "--frontend": '{"primaryPipeline":"stage0"}', "compat": '{"compatible":true}',
+                    "build": "shiki-core"}.get(command, "")
+
+        run.side_effect = probe
+        with self.assertRaisesRegex(ValueError, "parallel check failed"):
+            smoke(self.work, "1", "host")
+        self.assertTrue(completed.is_set())
+        self.assertFalse((self.work / "reports").exists())
 
     def test_deterministic_order_and_roundtrip(self):
         expected = self.zip.read_bytes()

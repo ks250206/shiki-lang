@@ -337,14 +337,17 @@ pub fn compile(
     } else {
         "build"
     };
-    let mut module =
-        match crate::pipeline::prepare(command, "js", || core_js::generate(program, checked))? {
-            Some(module) => module?,
-            None => {
-                crate::pipeline::enter_legacy(command, "js");
-                lower::generate(program, checked)?
-            }
-        };
+    let mut module = match crate::pipeline::prepare(command, "js", || {
+        // Embedded Stage 2 sends single-file JS directly to this driver.
+        // The Stage 0 reference emitter retains the raw ADR 0298 output.
+        core_js::generate(program, checked, crate::frontend::primary() == "stage2")
+    })? {
+        Some(module) => module?,
+        None => {
+            crate::pipeline::enter_legacy(command, "js");
+            lower::generate(program, checked)?
+        }
+    };
     // `///` comments above an exported function become its JSDoc.
     for (i, span) in module.export_spans.iter().enumerate() {
         let doc = crate::development::doc_comment(&sources[span.file].1, *span);
@@ -449,11 +452,12 @@ pub fn compile(
 }
 
 pub(super) fn benchmark(program: &Program, checked: &Checked) -> Fallible<String> {
-    let module =
-        match crate::pipeline::prepare("bench", "js", || core_js::generate(program, checked))? {
-            Some(module) => module?,
-            None => lower::generate(program, checked)?,
-        };
+    let module = match crate::pipeline::prepare("bench", "js", || {
+        core_js::generate(program, checked, true)
+    })? {
+        Some(module) => module?,
+        None => lower::generate(program, checked)?,
+    };
     let main = module.main.ok_or_else(|| err("missing benchmark entry"))?;
     let prefix = if module.main_async { "async " } else { "" };
     Ok(format!(

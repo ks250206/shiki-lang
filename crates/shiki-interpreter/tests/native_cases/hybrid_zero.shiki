@@ -1,0 +1,9 @@
+fn quotient(xs: Array[Int], label: String) -> Int effects { Console } {
+  let n = xs[0] + 1
+  defer { println(label); println(n) }
+  errdefer { println(xs) }
+  n / xs[1]
+}
+fn main() effects { Console } {
+  println(quotient([41, 0], "divide"))
+}

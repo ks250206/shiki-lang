@@ -226,16 +226,27 @@ fn main() effects { Console } {
         serde_json::from_slice(&invoke(&["build", "main.shiki", "--emit", "core-json"])).unwrap();
     assert_eq!(request["abi"], shiki_rt::SHIKI_RT_ABI_VERSION);
     assert_eq!(request["sources"][1][0], "helper.shiki");
-    let core: ir::Program<ir::core::Function> =
+    let mut core: ir::Program<ir::core::Function> =
         serde_json::from_value(request["core"].clone()).unwrap();
     let verified = ir::verify(&core).unwrap();
     let plan = native_abi::lower_staged(&verified).unwrap();
     let text = String::from_utf8(invoke(&["build", "main.shiki", "--emit", "clif"])).unwrap();
+    let verified = ir::opt::verify_native(&mut core, &ir::opt::OptConfig::default()).unwrap();
     let mut clif = String::new();
     native_codegen::verified_object_with_clif(&verified, |_, _| Ok(vec![0]), Some(&mut clif))
         .unwrap();
     assert!(!clif.is_empty() && text.ends_with(&clif));
     assert!(text.contains(" = call %shiki_rt_value("));
+    for op in [
+        "; ssa.i64",
+        " = sadd_overflow cold R001",
+        " = load.index cold bounds",
+        "; sync v",
+        "; reload.i64",
+        "; brif v",
+    ] {
+        assert!(text.contains(op), "missing hybrid plan operation {op}");
+    }
     assert_eq!(
         text.as_bytes(),
         invoke(&["build", "main.shiki", "--emit", "clif"])

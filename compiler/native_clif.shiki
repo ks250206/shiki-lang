@@ -161,13 +161,6 @@ fn transfer(owners: Array[Int], args: Array[Int], borrows: Array[Bool], later: S
 // the comments resolves them for the host ISA and applies RC elision.
 fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
   match inst.op {
-    ir.Op.Literal(ir.Literal.Unit) => 0,
-    ir.Op.Literal(ir.Literal.Int(_)) => 1,
-    ir.Op.Literal(ir.Literal.Bool(_)) => 2,
-    ir.Op.Literal(ir.Literal.F64(_)) => 79,
-    ir.Op.Intrinsic("int.bit_and", _) => 51,
-    ir.Op.Intrinsic("int.bit_or", _) => 52,
-    ir.Op.Intrinsic("int.bit_xor", _) => 53,
     ir.Op.Intrinsic("char.is_xid_start", _) => 80,
     ir.Op.Intrinsic("char.is_xid_continue", _) => 81,
     ir.Op.Intrinsic("char.is_alphabetic", _) => 54,
@@ -176,21 +169,12 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Intrinsic("char.is_uppercase", _) => 57,
     ir.Op.Intrinsic("char.is_lowercase", _) => 58,
     ir.Op.Intrinsic("int.unsigned_text", _) => 59,
-    ir.Op.Intrinsic("f64.bits", _) => 60,
     ir.Op.Intrinsic("provider.call", _) => 107,
-    ir.Op.Intrinsic("f64.from_bits", _) => 61,
     ir.Op.Intrinsic("f64.to_f32", _) => 62,
     ir.Op.Intrinsic("f64.to_f16", _) => 63,
     ir.Op.Intrinsic("f64.to_bf16", _) => 64,
     ir.Op.Intrinsic("f64.is_infinite", _) => 65,
-    ir.Op.Intrinsic("f64.add", _) => 66,
-    ir.Op.Intrinsic("f64.sub", _) => 67,
-    ir.Op.Intrinsic("f64.mul", _) => 68,
-    ir.Op.Intrinsic("f64.div", _) => 69,
     ir.Op.Intrinsic("f64.rem", _) => 70,
-    ir.Op.Intrinsic("f64.neg", _) => 71,
-    ir.Op.Intrinsic("f64.abs", _) => 82,
-    ir.Op.Intrinsic("f64.sqrt", _) => 83,
     ir.Op.Intrinsic("f64.floor", _) => 84,
     ir.Op.Intrinsic("f64.ceil", _) => 85,
     ir.Op.Intrinsic("f64.round", _) => 86,
@@ -218,16 +202,8 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Intrinsic("f64.is_finite", _) => 73,
     ir.Op.Intrinsic("f64.parse", _) => 74,
     ir.Op.Intrinsic("f64.parses", _) => 75,
-    ir.Op.Intrinsic("int.to_f64", _) => 76,
-    ir.Op.Intrinsic("f64.to_int", _) => 77,
-    ir.Op.Intrinsic("f64.is_nan", _) => 78,
-    ir.Op.Literal(ir.Literal.Char(_)) => 35,
-    ir.Op.Intrinsic("char.code", _) => 36,
     ir.Op.Intrinsic("char.from", _) => 37,
     ir.Op.Intrinsic("char.is_whitespace", _) => 38,
-    ir.Op.Intrinsic("int.shl", _) => 39,
-    ir.Op.Intrinsic("int.shr", _) => 40,
-    ir.Op.Intrinsic("str.byte", _) => 41,
     ir.Op.Intrinsic("value.eq", _) => 42,
     ir.Op.Intrinsic("value.cmp", _) => 43,
     ir.Op.Intrinsic("value.nests", _) => 44,
@@ -256,9 +232,7 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Closure(_, _) => 8,
     ir.Op.MakeDyn(_, _) => 9,
     ir.Op.Field(_, _) | ir.Op.Capture(_, _) => 11,
-    ir.Op.IsVariant(v, _) => if kinds.get(v) == Some("NicheOption") { 34 } else { 12 },
     ir.Op.Length(_) => 13,
-    ir.Op.ByteLength(_) => 14,
     ir.Op.Index(_, _) => 15,
     ir.Op.View(_, _, _) => 16,
     ir.Op.Update(_, _, _) => 17,
@@ -266,27 +240,87 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Perform(_, _) => 19,
     ir.Op.Concat(_, _) => 20,
     ir.Op.Own(_) => 21,
-    ir.Op.CheckedAdd(_, _) => 22,
-    ir.Op.CheckedSub(_, _) => 23,
-    ir.Op.CheckedMul(_, _) => 24,
-    ir.Op.CheckedDiv(_, _) => 25,
-    ir.Op.CheckedRem(_, _) => 26,
-    ir.Op.CheckedNeg(_) => 27,
-    ir.Op.Not(_) => 28,
-    ir.Op.Compare(_, _, _) => 29,
     _ => -1,
   }
 }
 
+// Symbolic hybrid SSA plan before optimization. Runtime operands are
+// synchronized on demand. A trap uses its original site and lexical unwind.
+fn discriminant(kind: String) -> String {
+  if kind == "NicheOption" { "load.owner != null" } else if abi.register(kind) { "ssa" } else { "load.word" }
+}
+
+fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
+  if !abi.register(kinds.get(inst.result.id).unwrap()) {
+    return ""
+  }
+  match inst.op {
+    ir.Op.Literal(ir.Literal.F64(_)) => "f64const",
+    ir.Op.Literal(_) => "iconst",
+    ir.Op.CheckedAdd(_, _) => "sadd_overflow cold R001",
+    ir.Op.CheckedSub(_, _) => "ssub_overflow cold R001",
+    ir.Op.CheckedMul(_, _) => "smul_overflow cold R001",
+    ir.Op.CheckedDiv(_, _) => "sdiv cold R002/R001",
+    ir.Op.CheckedRem(_, _) => "srem cold R002/R001",
+    ir.Op.CheckedNeg(_) => "ineg cold R001",
+    ir.Op.Not(_) => "icmp eq 0",
+    ir.Op.Compare(c, x, _) => if kinds.get(x) == Some("f64") { "fcmp " + c } else { "icmp " + c },
+    ir.Op.IsVariant(x, _) => discriminant(kinds.get(x).unwrap()) + " icmp",
+    ir.Op.ByteLength(_) => "load.len",
+    ir.Op.Length(x) => if ["Array", "Slice"].contains(kinds.get(x).unwrap()) { "load.len" } else { "" },
+    ir.Op.Field(_, _) | ir.Op.Capture(_, _) => "load.field",
+    ir.Op.Index(_, _) => "load.index cold bounds",
+    ir.Op.Intrinsic(name, _) => match name {
+      "str.byte" => "uload8 cold bounds",
+      "int.shl" => "ishl",
+      "int.shr" => "sshr",
+      "int.bit_and" => "band",
+      "int.bit_or" => "bor",
+      "int.bit_xor" => "bxor",
+      "char.code" => "copy",
+      "f64.bits" | "f64.from_bits" => "bitcast",
+      "f64.add" => "fadd",
+      "f64.sub" => "fsub",
+      "f64.mul" => "fmul",
+      "f64.div" => "fdiv",
+      "f64.neg" => "fneg",
+      "f64.abs" => "fabs",
+      "f64.sqrt" => "sqrt",
+      "f64.is_nan" => "fcmp uno",
+      "int.to_f64" => "fcvt_from_sint",
+      "f64.to_int" => "fcvt_to_sint_sat",
+      _ => "",
+    },
+    _ => "",
+  }
+}
+
+fn registers(ids: Array[Int], kinds: Map[Int, String]) -> String {
+  let mut out = ""
+  for id in ids {
+    if abi.register(kinds.get(id).unwrap()) { out += " v" + id.to_string() }
+  }
+  out
+}
+
 fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> String {
   let n = inst.result.id.to_string()
+  let kind = kinds.get(inst.result.id).unwrap()
+  let op = inline_op(inst, kinds)
+  if op != "" {
+    return "; ssa." + kind + " v" + n + " = " + op + "\n"
+  }
   let args = "%ctx, %frame, @site" + n
-  match inst.op {
+  let inputs = registers(verify.operands(inst.op), kinds)
+  let mut out = if inputs == "" { "" } else { "; sync" + inputs + "\n" }
+  out += match inst.op {
     ir.Op.Call(ir.Callee.Direct(id), _, _) => "; call %f" + id.to_string() + "(" + args + ")\n",
     ir.Op.Call(ir.Callee.Closure(v), _, _) => "; call_indirect v" + v.to_string() + "(" + args + ")\n",
     ir.Op.Call(ir.Callee.Dyn(v, id), _, _) => "; call_indirect v" + v.to_string() + ".method" + id.to_string() + "(" + args + ")\n",
     _ => "; %op" + n + " = iconst.i32 " + opcode(p, inst, kinds).to_string() + "\n; %status" + n + " = call %shiki_rt_value(" + args + ", %op" + n + ")\n",
   }
+  if abi.register(kind) { out += "; reload." + kind + " v" + n + "\n" }
+  out
 }
 
 fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[Array[Int]], kinds: Map[Int, String]) -> String {
@@ -299,6 +333,13 @@ fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[
     }
   }
   let mut out = "; block" + index.to_string() + " inputs " + core_json.ints(owned) + "\n"
+  for d in b.params {
+    let kind = kinds.get(d.id).unwrap()
+    if abi.register(kind) {
+      let source = if index == 0 { "reload" } else { "param" }
+      out += "; " + source + "." + kind + " v" + d.id.to_string() + "\n"
+    }
+  }
   let exit = b.terminator.unwrap().kind
   let mut later: Set[Int] = Set.new()
   match b.unwind {
@@ -343,7 +384,23 @@ fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[
     out += instruction(p, inst, kinds)
     out += "; v" + id.to_string() + " = " + dump.op(inst.op) + actions + " failure" + fail + "\n"
   }
+  match exit {
+    ir.Exit.Branch(v, _, _) => { out += "; brif v" + v.to_string() + "\n" },
+    ir.Exit.Switch(v, _, _) => { out += "; switch " + discriminant(kinds.get(v).unwrap()) + " v" + v.to_string() + "\n" },
+    ir.Exit.Return(v) if abi.register(kinds.get(v).unwrap()) => { out += "; sync v" + v.to_string() + " return\n" },
+    _ => (),
+  }
   for e in edges(exit) {
+    if e.target >= 0 {
+      let args = registers(e.args, kinds)
+      if args != "" { out += "; ssa args" + args + "\n" }
+      let params = f.blocks[e.target].params
+      let payload = params.len() - e.args.len()
+      for j in 0..<payload {
+        let v = params[j].id
+        if abi.register(kinds.get(v).unwrap()) { out += "; reload projection v" + v.to_string() + "\n" }
+      }
+    }
     let mut vs: Array[Int] = []
     let mut staged: Set[Int] = Set.new()
     for v in e.args {
@@ -360,7 +417,7 @@ fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[
 }
 
 pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, String] {
-  let mut out = "; shiki ABI 3 slots 2 (before RC elision)\n"
+  let mut out = "; shiki ABI 3 slots 2 (before Core optimization and RC elision)\n"
   let mut main_found = false
   for (i, f) in p.functions.iter().enumerate() {
     let s = f.signature
@@ -392,7 +449,7 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, String] {
           return Err("SHK-B001 native span width")
         }
         let slot = abi.slot(p, d.ty)?
-        kinds = kinds.insert(d.id, slot.kind)
+        kinds = kinds.insert(d.id, abi.storage(slot))
         if slot.heap { heap = heap.insert(d.id) }
         out += "; slot v" + d.id.to_string() + " " + slot.kind + "(" + slot.words + ")\n"
       }

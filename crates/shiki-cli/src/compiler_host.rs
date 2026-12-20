@@ -89,9 +89,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             .ok_or_else(|| io::Error::other("missing host argument"))
     };
     Ok(match name {
-        "Cli.args" => STAGE2_ARGS
-            .with(|slot| slot.borrow().clone())
-            .unwrap_or_else(|| std::env::args().skip(1).collect()),
+        "Cli.args" => {
+            let mut args = STAGE2_ARGS
+                .with(|slot| slot.borrow().clone())
+                .unwrap_or_else(|| std::env::args().skip(1).collect());
+            crate::incremental::options(&mut args);
+            args
+        }
         "Fs.read_text"
             if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.borrow().is_some()) =>
         {
@@ -166,6 +170,17 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
         "Process.spawn" if arg(0)? == "\0artifact" => artifact(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0cache" => {
+            vec![
+                "0".into(),
+                crate::incremental::request(&args[2..]),
+                String::new(),
+            ]
+        }
+        "Process.spawn" if arg(0)? == "\0emit-bin" => {
+            let code = crate::emit_binary(Path::new(arg(2)?), arg(3)?.as_bytes());
+            vec![code.to_string(), String::new(), String::new()]
+        }
         "Process.spawn" if arg(0)? == "\0jit" => execute_jit(arg(2)?, arg(3)? == "true")?,
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
@@ -204,6 +219,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 return Err(io::Error::other("recursive benchmark driver"));
             }
             vec![driver.to_string_lossy().into_owned()]
+        }
+        "Fs.read_text" if arg(0)? == "\0opt-disable" => {
+            vec![std::env::var("SHIKI_OPT_DISABLE").unwrap_or_default()]
         }
         "Fs.read_text" if arg(0)? == "\0prelude" => vec![PRELUDE.into()],
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
@@ -299,7 +317,21 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             } else {
                 command.args(flags);
             }
-            let output = command.output()?;
+            // Only cache the single-source compile. Bootstrap includes runtime.c
+            // from compiler_host.c and must independently reproduce runtime.o.
+            let output = if !arg(1)?.is_empty()
+                && flags
+                    .windows(4)
+                    .any(|w| w == ["-c", "runtime.c", "-o", "runtime.o"])
+            {
+                let Some(output) = crate::runtime_cache::compile(&mut command, Path::new(arg(1)?))?
+                else {
+                    return Ok(status(true));
+                };
+                output
+            } else {
+                command.output()?
+            };
             vec![
                 output.status.code().unwrap_or(1).to_string(),
                 String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -611,7 +643,7 @@ fn diagnostic(
 }
 
 fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
-    let input: crate::Input = serde_json::from_str(request)?;
+    let mut input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
     if !shiki_rt::check_abi(input.abi)
         || input.host_abi.is_some()
         || !matches!(input.profile, crate::Profile::User)
@@ -619,7 +651,8 @@ fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
     {
         return Err(io::Error::other("invalid JIT request"));
     }
-    let verified = shiki_interpreter::ir::verify(&input.core)
+    let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
+    let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
         .map_err(|_| io::Error::other("invalid JIT Core"))?;
     let jit = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
         .map_err(|e| io::Error::other(format!("JIT: {e:?}")))?;
@@ -845,7 +878,7 @@ pub(crate) fn strip_esm_export(src: &str) -> &str {
     }
 }
 
-fn js_runtime() -> String {
+pub(crate) fn js_runtime() -> String {
     let mut s = concat!(
         include_str!("backend/javascript/runtime.mjs"),
         include_str!("backend/javascript/basics.mjs"),

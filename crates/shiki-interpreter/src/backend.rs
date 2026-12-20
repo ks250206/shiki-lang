@@ -4293,7 +4293,10 @@ impl Lower<'_> {
         if let ExprKind::Call(n, args) = &e.kind {
             let name = n.text.as_str();
             return match name {
-                "Cli.read_frame"
+                // Compiler options must be handled by the same trusted host
+                // in Stage 1 and native stages. User programs keep cli::host.
+                "Cli.args"
+                | "Cli.read_frame"
                 | "Cli.stdin"
                 | "Cli.stderr"
                 | "Process.spawn"

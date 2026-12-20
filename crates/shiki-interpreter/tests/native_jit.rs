@@ -205,3 +205,34 @@ fn back_edges_poll_for_the_deadline() {
         )
     );
 }
+
+#[test]
+fn slots_shift_primitives_mask_counts_and_sign_extend() {
+    use ir::{core::Op, intrinsic::Intrinsic};
+    // Exercise the primitive after lowering. The source-level prelude
+    // rejects invalid counts before reaching this masked operation.
+    let ast = parse(
+        "fn shift(x: Int, n: Int) -> Int { x + n }
+         fn high() -> Int { shift(-8, 65) }
+         fn negative() -> Int { shift(1, -1) }",
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core(&checked).unwrap();
+    let Op::CheckedAdd(x, n) = core.functions[0].blocks[0].instructions[0].op else {
+        panic!("expected the binary placeholder")
+    };
+    for (op, expected) in [
+        (Intrinsic::IntShl, [-16, i64::MIN]),
+        (Intrinsic::IntShr, [-4, 0]),
+    ] {
+        core.functions[0].blocks[0].instructions[0].op = Op::Intrinsic(op, vec![x, n]);
+        let jit = jit::compile_verified(&ir::verify(&core).unwrap()).unwrap();
+        for (entry, value) in ["high", "negative"].into_iter().zip(expected) {
+            assert_eq!(
+                jit.call(jit.function(entry).unwrap(), None).unwrap(),
+                Literal::Int(value)
+            );
+        }
+    }
+}

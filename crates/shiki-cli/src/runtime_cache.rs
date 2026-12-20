@@ -1,0 +1,228 @@
+//! ADR 0332. Both linkers compile in private staging. Only complete, verified
+//! pairs are published, and a cache failure never prevents an uncached build.
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+/// The build cache directory: `SHIKI_BUILD_CACHE`, or `shiki` in the user's
+/// cache directory. A relative value such as "off" disables caching.
+fn base_directory() -> Option<PathBuf> {
+    let base = match env::var_os("SHIKI_BUILD_CACHE") {
+        Some(value) => PathBuf::from(value), // "off" and other relative paths disable caching
+        None => env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "XDG_CACHE_HOME"
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|p| p.join(".cache")))?
+        .join("shiki"),
+    };
+    base.is_absolute().then_some(base)
+}
+
+fn create_private(path: &Path) -> Option<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).ok()
+}
+
+/// A directory, not a link, that only the user can write. On Windows the
+/// user's local application data has a per-user ACL.
+fn private(path: &Path) -> bool {
+    let Ok(info) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        if info.uid() != user || info.mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    info.is_dir()
+}
+
+fn field(h: &mut Sha256, data: &[u8]) {
+    h.update(data.len().to_le_bytes());
+    h.update(data);
+}
+
+pub(crate) fn directory(name: &str) -> Option<PathBuf> {
+    if crate::incremental::disabled() {
+        return None;
+    }
+    let base = env::var_os("SHIKI_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(base_directory)?;
+    if !base.is_absolute() {
+        return None;
+    }
+    create_private(&base)?;
+    let root = base.join(name);
+    if !private(&base) {
+        return None;
+    }
+    create_private(&root)?;
+    if !private(&root) {
+        return None;
+    }
+
+    Some(root)
+}
+
+fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
+    let root = directory("dev-rt-v1")?;
+    let cc = Path::new(command.get_program());
+    let driver = if cc.components().count() > 1 {
+        cc.to_owned()
+    } else {
+        env::split_paths(&env::var_os("PATH")?).find_map(|p| {
+            let path = p.join(cc);
+            if cfg!(windows) && path.extension().is_none() && path.with_extension("exe").is_file() {
+                Some(path.with_extension("exe"))
+            } else {
+                path.is_file().then_some(path)
+            }
+        })?
+    };
+    let mut probe = Command::new(command.get_program());
+    if let Some(cwd) = command.get_current_dir() {
+        probe.current_dir(cwd).env_clear();
+        probe.envs(command.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+    }
+    let version = probe.arg("--version").output().ok()?;
+    if !version.status.success() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    field(&mut h, env!("SHIKI_TARGET").as_bytes());
+    field(&mut h, command.get_program().as_encoded_bytes());
+    field(
+        &mut h,
+        driver.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
+    );
+    field(&mut h, &version.stdout);
+    field(&mut h, &version.stderr);
+    let meta = fs::metadata(&driver).ok()?;
+    field(&mut h, &meta.len().to_le_bytes());
+    field(
+        &mut h,
+        &meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    // Drivers include wrappers. Hash the wrapper too, even if it delegates --version.
+    if meta.len() < 1 << 20 {
+        field(&mut h, &fs::read(driver).ok()?);
+    }
+    if command.get_current_dir().is_some() {
+        field(&mut h, b"staged");
+        for (k, v) in command.get_envs() {
+            field(&mut h, k.as_encoded_bytes());
+            field(&mut h, v?.as_encoded_bytes());
+        }
+    } else {
+        for key in [
+            "PATH",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "INCLUDE",
+            "CPATH",
+            "C_INCLUDE_PATH",
+            "CCC_OVERRIDE_OPTIONS",
+            "GCC_EXEC_PREFIX",
+            "SOURCE_DATE_EPOCH",
+        ] {
+            field(
+                &mut h,
+                env::var_os(key).unwrap_or_default().as_encoded_bytes(),
+            );
+        }
+    }
+    let src = dir.join("runtime.c");
+    let obj = dir.join("runtime.o");
+    for arg in command.get_args() {
+        let value = if arg == src {
+            b"runtime.c".as_slice()
+        } else if arg == obj {
+            b"runtime.o".as_slice()
+        } else {
+            arg.as_encoded_bytes()
+        };
+        field(&mut h, value);
+    }
+    field(&mut h, &fs::read(src).ok()?);
+    Some(root.join(format!("{:x}", h.finalize())))
+}
+
+fn read(path: &Path) -> Option<Vec<u8>> {
+    if !private(path) {
+        return None;
+    }
+    let regular = |file: &str| {
+        let file = path.join(file);
+        let meta = fs::symlink_metadata(&file).ok()?;
+        (meta.is_file() && meta.len() > 0).then(|| fs::read(file).ok())?
+    };
+    let bytes = regular("runtime.o")?;
+    (regular("sha256")?[..] == Sha256::digest(&bytes)[..]).then_some(bytes)
+}
+
+fn publish(path: &Path, obj: &Path) -> io::Result<()> {
+    let tmp = tempfile::tempdir_in(path.parent().unwrap())?;
+    let bytes = fs::read(obj)?;
+    fs::write(tmp.path().join("runtime.o"), &bytes)?;
+    fs::write(tmp.path().join("sha256"), Sha256::digest(&bytes))?;
+    fs::rename(tmp.path(), path)?;
+    let _ = tmp.keep();
+    Ok(())
+}
+
+/// Run a prepared runtime.c compile, returning None for a cache hit.
+/// A per-key lock coalesces concurrent misses and protects corruption repair.
+pub fn compile(command: &mut Command, dir: &Path) -> io::Result<Option<Output>> {
+    let obj = dir.join("runtime.o");
+    let Some(path) = entry(command, dir) else {
+        return command.output().map(Some);
+    };
+    let locks = path.parent().unwrap().with_file_name("runtime-locks");
+    if create_private(&locks).is_none() || !private(&locks) {
+        return command.output().map(Some);
+    }
+    let Ok(lock) = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(path.file_name().unwrap()))
+    else {
+        return command.output().map(Some);
+    };
+    if lock.lock().is_err() {
+        return command.output().map(Some);
+    }
+    if let Some(bytes) = read(&path) {
+        fs::write(obj, bytes)?;
+        return Ok(None);
+    }
+    let output = command.output()?;
+    if output.status.success() {
+        if private(&path) {
+            let _ = fs::remove_dir_all(&path);
+        }
+        let _ = publish(&path, &obj);
+    }
+    Ok(Some(output))
+}

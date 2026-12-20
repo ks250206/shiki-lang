@@ -69,9 +69,54 @@ jobs:
       - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
-  selfhost:
+  selfhost-bootstrap:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: |
+          ulimit -s 65536 || true
+          python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-stage1
+          path: target/selfhost-bootstrap/stage1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-selfhost-bootstrap
+          path: target/selfhost-bootstrap/report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: shiki-selfhost-bootstrap-repro
+          path: target/selfhost-bootstrap/failure-repro
+          if-no-files-found: ignore
+
+  selfhost:
+    needs: selfhost-bootstrap
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -100,29 +145,20 @@ jobs:
       - name: Prepare standalone WASI artifacts for development CLI tests
         run: |
           rustup target add wasm32-wasip1 --toolchain stable
+          cargo +stable build --locked --release -p shiki-cli --lib
           cargo +stable build --locked --release -p shiki-providers
           cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage1
+          path: target/selfhost-bootstrap
+      - run: chmod +x target/selfhost-bootstrap/stage1
       - run: |
           ulimit -s 65536 || true
-          python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1
-      - run: |
-          ulimit -s 65536 || true
-          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli -E 'binary(/^(selfhost_|backends$|portable_standard$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^selfhost_/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-selfhost-bootstrap
-          path: target/selfhost-bootstrap/report.json
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: failure()
-        with:
-          name: shiki-selfhost-bootstrap-repro
-          path: target/selfhost-bootstrap/failure-repro
-          if-no-files-found: ignore
 
   rust:
     needs: scope
@@ -207,54 +243,63 @@ jobs:
           ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
 
   backends:
-    needs: scope
+    needs: [scope, package-linux]
     if: needs.scope.outputs.docs_only != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup toolchain install stable --profile minimal --component rust-docs
+      - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - run: rustup target add wasm32-wasip1 --toolchain stable
       - name: Install Wasmtime
         run: |
           curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
           echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
-      - name: Build Stage 2, providers and the WASI runner
-        run: python3 scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        with:
+          tool: cargo-nextest
       - name: Test the packaged CLI without Rust tools
         run: |
           unzip -q target/candidate/*.zip -d "$RUNNER_TEMP/dist"
           export SHIKI_TEST_CLI="$(find "$RUNNER_TEMP/dist" -type f -name shiki)"
           test -x "$SHIKI_TEST_CLI"
-          suite=$(cargo +stable test --locked --release -p shiki-cli --test backends --no-run --message-format=json |
-            jq -r 'select(.profile.test and .target.name == "backends" and .executable) | .executable')
-          RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo "$suite"
+          # Scope the missing toolchain to test processes, including discovery.
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo"
+          cargo +stable nextest run --locked --release -p shiki-cli --test backends --partition hash:${{ matrix.shard }}
 
   portable:
-    needs: scope
+    needs: [scope, package-linux]
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup toolchain install stable --profile minimal --component rust-docs
+      - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - run: rustup target add wasm32-wasip1 --toolchain stable
       - name: Install Wasmtime
         run: |
           curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
           echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
-      - name: Build Stage 2, providers and the WASI runner
-        run: python3 scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
       - name: Test the packaged CLI without Rust tools
         run: |
           unzip -q target/candidate/*.zip -d "$RUNNER_TEMP/dist"
@@ -326,12 +371,10 @@ jobs:
           path: audit.json
           if-no-files-found: error
 
-  candidate-linux:
+  package-linux:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -344,6 +387,26 @@ jobs:
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
       - run: python -B scripts/test_cleanroom_e2e.py
+      - name: Add wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
+      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
+          if-no-files-found: error
+
+  candidate-linux:
+    needs: [scope, package-linux]
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - id: baselines-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -366,8 +429,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - name: Add wasm32-wasip1 target
-        run: rustup target add wasm32-wasip1
       - name: Build pinned v0.9 and v1.0 development compilers
         if: steps.baselines-cache.outputs.cache-hit != 'true'
         run: |
@@ -379,7 +440,15 @@ jobs:
         run: |
           curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
           echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
-      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
+      - name: Use the packaged CLI for benchmarks and conformance
+        run: |
+          # A baseline build may have left its own shiki in target/release.
+          unzip -jo target/candidate/shiki-*.zip '*/shiki' -d target/release
+          chmod +x target/release/shiki
       - name: Test the ZIP in an empty network namespace
         run: |
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
@@ -396,6 +465,8 @@ jobs:
           if-no-files-found: warn
       - name: Detect silent fallback from the Core pipeline (ADR 0262)
         run: python3 -B scripts/test_conformance_fallback.py --cli target/release/shiki
+      - name: Add wasm32-wasip1 target for pinned baseline migration checks
+        run: rustup target add wasm32-wasip1
       - name: Compare independent results and migrate both development builds
         run: >
           python scripts/conformance.py --cli target/release/shiki
@@ -412,11 +483,6 @@ jobs:
         with:
           name: shiki-conformance
           path: conformance.json
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shiki-cli-x86_64-unknown-linux-gnu
-          path: target/candidate
           if-no-files-found: error
 
   candidate:
@@ -596,12 +662,13 @@ jobs:
           if-no-files-found: error
 
   guide:
-    needs: [scope, editor, candidate-linux, audit]
+    needs: [scope, editor, package-linux, candidate-linux, audit]
     if: >-
       github.event_name == 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
-      && (needs.candidate-linux.result == 'success' || needs.scope.outputs.docs_only == 'true')
+      && (needs.scope.outputs.docs_only == 'true'
+          || (needs.package-linux.result == 'success' && needs.candidate-linux.result == 'success'))
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
@@ -654,11 +721,12 @@ jobs:
         if: needs.scope.outputs.docs_only == 'true'
 
   pages:
-    needs: [scope, editor, candidate-linux, candidate, audit]
+    needs: [scope, editor, package-linux, candidate-linux, candidate, audit]
     if: >-
       github.event_name != 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
+      && needs.scope.outputs.docs_only != 'true' && needs.package-linux.result == 'success'
       && needs.candidate-linux.result == 'success' && needs.candidate.result == 'success'
     env:
       SHIKI_BASE: /shiki-lang/
@@ -707,8 +775,10 @@ jobs:
           path: docs/dist
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [rust, selfhost, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      && needs.scope.outputs.docs_only != 'true'
+    needs: [scope, rust, selfhost-bootstrap, selfhost, package-linux, candidate-linux, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
     runs-on: ubuntu-latest
     permissions:
       pages: write

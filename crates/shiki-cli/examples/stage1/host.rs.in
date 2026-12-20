@@ -47,13 +47,16 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
             } else {
                 args.extend(a.iter().map(text));
             }
+            if name == "Process.spawn" && arg(0) == "\0emit-bin" {
+                fs::write(Path::new(args[2]).join("bridge.sha256"), env!("SHIKI_BRIDGE_SHA256"))?;
+            }
             let fields = shiki_compiler::compiler_host::invoke(name, &args)?;
             let number = |i: usize| int(fields[i].parse().unwrap());
             let field = |i: usize| string(fields[i].clone());
             Ok(match name {
                 "Cli.read_frame" | "Cli.stdin" | "Fs.read_text" | "Fs.create_temp_dir" => field(0),
                 "Fs.exists" => V::Lit(Literal::Bool(fields[0] == "true")),
-                "Fs.list" | "Env.list" => V::array(fields.into_iter().map(string).collect(), span).unwrap(),
+                "Cli.args" | "Fs.list" | "Env.list" => V::array(fields.into_iter().map(string).collect(), span).unwrap(),
                 "Fs.metadata" => V::record(
                     "@host::FileMetadata",
                     [

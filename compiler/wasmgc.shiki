@@ -12,6 +12,7 @@ module wasmgc
 // are reported at the instruction span.
 
 import ir
+import core_opt
 import dump
 import verify
 import hir
@@ -2140,7 +2141,7 @@ fn body_bytes(locals: Array[(Int, Val)], code: Array[Int]) -> Array[Int] {
   uleb(all.len()).concat(all)
 }
 
-fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra) -> Result[(Extra, Array[Int]), Unsupported] {
+fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra, sink: Int) -> Result[(Extra, Array[Int]), Unsupported] {
   let c = color(f, t)
   let pc = c.types.len()
   let mut refs: Array[Bool] = []
@@ -2157,6 +2158,7 @@ fn compile(p: ir.Program, f: ir.Function, t: Table, x: Extra) -> Result[(Extra, 
     b = put(b, [UNREACHABLE, END])
     return Ok((b.x, body_bytes(locals, b.out)))
   }
+  if sink >= 0 { b = put(b, [raw_get(0), gset(sink)]) }
   // Check depth at the real callee, including indirect dispatch.
   // Reserve room for spills in large dispatch functions before Wasmtime's
   // 8 MiB stack guard can terminate the guest without a located diagnostic.
@@ -2427,6 +2429,7 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
     ncode = nfuncs
     x = next
   }
+  let mut sinks: Array[Val] = []
   for f in p.functions {
     let sig = f.signature
     let mut params: Array[Val] = []
@@ -2436,7 +2439,14 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
     let (x5, ty) = add_type(x, func_type(params, [value_of(t, sig.result)]))
     funcs = funcs.concat(uleb(ty))
     nfuncs += 1
-    let (x6, body) = compile(p, f, t, x5)?
+    // Keep the last black_box argument live in a private typed global.
+    // Reserve both capture counters before the sinks, even for a later closure.
+    let mut sink = -1
+    if core_opt.barrier(sig.item.name) && params.len() == 1 {
+      sink = (if wasi { 3 } else { 2 }) + sinks.len()
+      sinks = sinks.push(nullable(params[0]))
+    }
+    let (x6, body) = compile(p, f, t, x5, sink)?
     x = x6
     code = code.concat(body)
     ncode += 1
@@ -2466,11 +2476,22 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
     globals = flat([enc_val(Val.Ref(true, string)), [1, 0xd0], sleb(string), END])
     nglobals = 1
   }
-  if x.captures {
+  if x.captures || !sinks.is_empty() {
     for limit in [65536, 1048576] {
       globals = globals.concat([0x7f, 1]).concat(i32c(limit)).concat(END)
       nglobals += 1
     }
+  }
+  for ty in sinks {
+    let init = match ty {
+      Val.I32 => i32c(0),
+      Val.I64 => i64c(0),
+      Val.F64 => [0x44, 0, 0, 0, 0, 0, 0, 0, 0],
+      Val.Ref(_, index) => [0xd0].concat(sleb(index)),
+      Val.AnyStruct => [0xd0, 0x6b],
+    }
+    globals = globals.concat(flat([enc_val(ty), [1], init, END]))
+    nglobals += 1
   }
   let mut exports = vector(1, name("main").push(0).concat(uleb(main_export)))
   if wasi {
@@ -2555,16 +2576,19 @@ fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.P
 
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
-pub fn generate(sources: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, false, [])
+pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+  generate_mode(sources, false, [], disabled)
 }
 
-pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, true, files)
+pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+  generate_mode(sources, true, files, disabled)
 }
 
-fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
-  let checked = check.check_package(sources)?
+fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+  generate_checked(check.check_package(sources)?, wasi, files, disabled)
+}
+
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
   let p = match async_sm.async_main(checked) {
     Some(main) if wasi => match lower.reachable(wasi_package(checked)?, "main") {
       Ok(program) => program,
@@ -2573,7 +2597,7 @@ fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(Str
     Some(main) => async_sm.specialize(checked, main)?,
     None => lower.reachable(portable(checked, false)?, "main")?,
   }
-  match module_bytes(p, wasi, files, []) {
+  match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
     Ok(bs) => Ok(bs),
     Err(u) if wasi => Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature)),
     Err(u) => Err(reject(u)),
@@ -2582,7 +2606,8 @@ fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(Str
 
 // The module as lowercase hexadecimal, or the first problem as one `!` line.
 pub fn describe(sources: Array[(String, String)]) -> String {
-  match generate(sources) {
+  // ADR 0298 compares raw emitter output, independently of the optimizer.
+  match generate(sources, "all") {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }

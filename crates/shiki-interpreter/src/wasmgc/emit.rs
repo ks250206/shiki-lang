@@ -982,7 +982,11 @@ impl<'a> Body<'a> {
             s.put([Unreachable, End]);
             return Ok(s.out);
         }
-        if f.signature.item.name == "std::bench::black_box" && f.signature.params.len() == 1 {
+        if matches!(
+            f.signature.item.name.as_str(),
+            "std::bench::black_box" | "std.bench::black_box"
+        ) && f.signature.params.len() == 1
+        {
             let ty = nullable(table.value(&f.signature.params[0].ty).unwrap());
             let slot = 2 + s.extra.bench_sinks.len() as u32;
             s.extra.bench_sinks.push(ty);

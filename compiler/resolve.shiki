@@ -121,6 +121,7 @@ pub struct Globals {
 // ------------------------------------------------------------- loading
 
 struct Loader {
+  parsed: Map[String, Program],
   sources: Array[(String, String)],
   modules: Array[Option[Module]],
   active: Set[String],
@@ -175,9 +176,12 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   if file >= 16384 || source.byte_len() >= 16777216 {
     return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
   }
-  let parsed = match parser.parse_syntax(source) {
-    Ok(p) => p,
-    Err(d) => return Err(located(file, d)),
+  let parsed = match l.parsed.get(path) {
+    Some(tree) => tree,
+    None => match parser.parse_syntax(source) {
+      Ok(p) => p,
+      Err(d) => return Err(located(file, d)),
+    },
   }
   let evaluated = match comptime.evaluate(parsed) {
     Ok(e) => e,
@@ -643,8 +647,12 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
 }
 
 pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] {
+  load_with(sources, Map.new())
+}
+
+pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
   let (_, entry) = sources[0]
-  let l = Loader { sources, modules: [None], active: Set.new(), ids: Map.new() }
+  let l = Loader { parsed, sources, modules: [None], active: Set.new(), ids: Map.new() }
   let mut l = visit(l, entry, 0, "@", None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()

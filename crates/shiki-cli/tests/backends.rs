@@ -3026,3 +3026,38 @@ fn wasi_runner_clock_is_opt_in() {
         );
     }
 }
+
+// Single-file JS uses the packaged CLI's checked Rust driver, while direct
+// WASI and WasmGC go through the embedded Shiki compiler. Exercise both.
+#[test]
+fn packaged_core_optimization_switch() {
+    if std::env::var_os("SHIKI_TEST_CLI").is_none() {
+        return;
+    }
+    let tmp = tempdir().unwrap();
+    fs::write(
+        tmp.path().join("app.shiki"),
+        "fn main() effects { Console } { println(7 * 6) }",
+    )
+    .unwrap();
+    for (target, file) in [
+        ("js", "out.mjs"),
+        ("wasm", "out.wasm"),
+        ("wasm-gc", "out.wasm"),
+    ] {
+        let build = |disabled: &str| {
+            let out = shiki_command()
+                .current_dir(tmp.path())
+                .env("SHIKI_OPT_DISABLE", disabled)
+                .args(["build", "app.shiki", "--target", target, "-o", file])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{target}: {out:?}");
+            fs::read(tmp.path().join(file)).unwrap()
+        };
+        assert!(
+            build("") != build("all"),
+            "{target} skipped Core optimization"
+        );
+    }
+}

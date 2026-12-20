@@ -106,7 +106,7 @@ fn candidate(f: &Function, id: FnId) -> Option<usize> {
     (uses == 1).then_some(else_.target.0)
 }
 
-fn convert(f: &mut Function, site: usize) {
+fn convert(f: &mut Function, site: usize, physical: bool) {
     let b = &mut f.blocks[site];
     let call = b.instructions.pop().unwrap();
     let Op::Call { args, .. } = call.op else {
@@ -117,12 +117,17 @@ fn convert(f: &mut Function, site: usize) {
     for b in &mut f.blocks {
         dce::remap_exit_targets(&mut b.terminator.as_mut().unwrap().kind, &remap);
     }
+    let edge = Edge {
+        target: BlockId(1),
+        args,
+    };
     f.blocks[site].terminator = Some(Terminator {
         span: call.result.span,
-        kind: Exit::TailJump(Edge {
-            target: BlockId(1),
-            args,
-        }),
+        kind: if physical {
+            Exit::Jump(edge)
+        } else {
+            Exit::TailJump(edge)
+        },
     });
     let next = f
         .blocks
@@ -192,9 +197,75 @@ pub(super) fn run(p: &mut Program<Function>) -> bool {
         if bounded[idx] == Some(true)
             && let Some(site) = candidate(f, FnId(idx))
         {
-            convert(f, site);
+            convert(f, site, false);
             changed = true;
         }
     }
     changed
+}
+
+// A backend without logical frames may use an ordinary backedge only if
+// every incoming call is shallow, and no trap can observe a missing frame.
+// Other countdowns retain real calls (including their original trap sites).
+pub(super) fn run_bounded(p: &mut Program<Function>) {
+    let mut callers = vec![Vec::new(); p.functions.len()];
+    let mut indirect = vec![false; p.functions.len()];
+    let mut recursive = vec![false; p.functions.len()];
+    for (idx, f) in p.functions.iter().enumerate() {
+        for b in &f.blocks {
+            for i in &b.instructions {
+                match &i.op {
+                    Op::Call {
+                        target: Callee::Direct(g),
+                        args,
+                        ..
+                    } if g.0 != idx => {
+                        let small = args.first().is_some_and(|v| {
+                            matches!(op(b, *v), Some(Op::Literal(Literal::Int(0..=499))))
+                        });
+                        callers[g.0].push((idx, small));
+                    }
+                    Op::Call {
+                        target: Callee::Direct(_),
+                        ..
+                    } => recursive[idx] = true,
+                    Op::Closure(g, _) | Op::Environment(g, _) => indirect[g.0] = true,
+                    Op::MakeDyn { methods, .. } => {
+                        for g in methods {
+                            indirect[g.0] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (idx, f) in p.functions.iter_mut().enumerate() {
+        if indirect[idx]
+            || callers[idx].is_empty()
+            || !callers[idx].iter().all(|&(caller, small)| {
+                small && !recursive[caller] && !indirect[caller] && callers[caller].is_empty()
+            })
+        {
+            continue;
+        }
+        let Some(site) = candidate(f, FnId(idx)) else {
+            continue;
+        };
+        let body = &f.blocks[site];
+        let call = body.instructions.last().unwrap();
+        let Op::Call { args, .. } = &call.op else {
+            unreachable!()
+        };
+        // n-1 is safe on the unique false edge of n <= 0.
+        if bounds::predecessors(f)[site] == [0]
+            && f.blocks.iter().flat_map(|b| &b.instructions).all(|i| {
+                i.result.id == call.result.id
+                    || i.result.id == args[0]
+                    || i.op.behavior() == core::Behavior::Total
+            })
+        {
+            convert(f, site, true);
+        }
+    }
 }

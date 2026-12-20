@@ -134,6 +134,10 @@ pub fn eliminate_dead_values(program: &mut Program<core::Function>) -> bool {
 /// Eliminate dead values and dead non-entry block parameters in `function` to
 /// a fixed point, then compact surviving `ValueId`s into `0..num_defs`.
 pub fn eliminate_function_dead_values(function: &mut core::Function) -> bool {
+    eliminate(function, false)
+}
+
+pub(super) fn eliminate(function: &mut core::Function, preserve_depth: bool) -> bool {
     if function.declaration.is_some() || function.blocks.is_empty() {
         return false;
     }
@@ -142,7 +146,7 @@ pub fn eliminate_function_dead_values(function: &mut core::Function) -> bool {
     loop {
         let mut iter_changed = false;
 
-        if sweep_dead_instructions(&mut function.blocks) {
+        if sweep_dead_instructions(&mut function.blocks, preserve_depth) {
             iter_changed = true;
         }
         if prune_dead_block_params(&mut function.blocks) {
@@ -162,7 +166,7 @@ pub fn eliminate_function_dead_values(function: &mut core::Function) -> bool {
     any_changed
 }
 
-fn sweep_dead_instructions(blocks: &mut [BasicBlock]) -> bool {
+fn sweep_dead_instructions(blocks: &mut [BasicBlock], preserve_depth: bool) -> bool {
     let mut use_counts = compute_use_counts(blocks);
     let mut changed = false;
 
@@ -177,7 +181,9 @@ fn sweep_dead_instructions(blocks: &mut [BasicBlock]) -> bool {
         for ii in (0..inst_len).rev() {
             let inst = &blocks[bi].instructions[ii];
             let res = inst.result.id.0;
-            if use_counts.get(res).copied().unwrap_or(0) == 0 && is_deletable_when_unused(&inst.op)
+            if use_counts.get(res).copied().unwrap_or(0) == 0
+                && is_deletable_when_unused(&inst.op)
+                && (!preserve_depth || inst.op.behavior() == Behavior::Total)
             {
                 super::visit_op_values(&inst.op, |operand| {
                     if let Some(count) = use_counts.get_mut(operand.0) {

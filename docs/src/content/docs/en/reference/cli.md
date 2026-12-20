@@ -59,6 +59,15 @@ Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diag
 
 In the Stage 0 interpreter, `Cli.read_frame` has the `Console` effect and requires `cli_input` for live stdin unless input was supplied in advance. Headers are limited to 8 KiB and payloads to 16 MiB. Native Stages 1–3 expose it only under `compiler-bootstrap`. The `user` profile omits it from `shiki-rt`.
 
+### Incremental builds
+
+The Stage 2 driver reuses module types and resolved references for `check`, `build`, `run`, `test` and the self-hosted LSP. Editing an ordinary function body can leave other modules valid. Native builds reuse Core only when all inputs match. Verification, optimization, object emission and linking still run. Each invocation runs the requested program or tests.
+
+- Use `shiki check main.shiki --no-cache` or set `SHIKI_NO_CACHE=1` to bypass compiler and C runtime caches. Package downloads have a separate cache.
+- Set `SHIKI_CACHE_TRACE=1` for `hit` and `miss` records on stderr. A graph hit skips individual module lookups.
+- Set `SHIKI_CACHE_DIR` to an absolute directory only you can write. The defaults are `SHIKI_BUILD_CACHE`, then the user cache. Keep the `stage2-v1` subdirectory private because entries can contain source text. Remove it while the compiler is idle to rebuild the cache.
+- `--save-temps` and `--policy` bypass the incremental cache. A normal user capture may still reuse the C runtime. Compilation continues if storage is unavailable. The public `--emit core` and `--emit core-json` formats are unchanged.
+
 ### Stage 2 Unified CLI (ADR 0309)
 
 Stage 2 accepts a source file, package directory or `shiki.toml`. Use `--locked` to require a current lockfile for local path dependencies. Native is the default. JIT runs in process and has no build artifact. JS emits a source map alongside the module. JS and WasmGC use Node.js, direct WASI uses Wasmtime 51 or later, and proofs use Z3. Run trusted inputs only.

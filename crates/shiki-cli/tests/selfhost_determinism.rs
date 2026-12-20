@@ -14,9 +14,9 @@ use std::{
     time::Duration,
 };
 
-#[path = "selfhost_link/library.rs"]
-mod library;
-use library::library;
+#[path = "selfhost_link/capture.rs"]
+mod capture;
+use capture::{compiler_host, library};
 
 fn ok(cmd: &mut Command) -> Vec<u8> {
     let output = cmd.output().unwrap();
@@ -127,6 +127,7 @@ fn main() {}"#,
         capture
             .current_dir(&src)
             .env("SHIKI_NOISE", name)
+            .env("SHIKI_CRANELIFT_OPT_LEVEL", format!("unknown-{name}"))
             .env("TMPDIR", &src)
             .env("SHIKI_OPT_DISABLE", format!("unknown-{name}"))
             .env("SHIKI_NATIVE_OPT_ENABLE", format!("unknown-{name}"))
@@ -140,11 +141,7 @@ fn main() {}"#,
             .arg("--name")
             .arg(app);
         if compiler {
-            let mut host = library().to_owned();
-            if cfg!(target_env = "msvc") {
-                host.set_extension("dll.lib");
-            }
-            capture.arg("--compiler-host").arg(host);
+            capture.arg("--compiler-host").arg(compiler_host());
         }
         ok(&mut capture);
         let output = root.join(name);
@@ -386,4 +383,164 @@ fn persistent_tree_depth() {
         String::from_utf8_lossy(&out.stderr).contains("tree_depth.shiki:8:13: error[SHK-R005]"),
         "{out:?}"
     );
+}
+
+// The compiler host must serialize *compiles*, not just publication. A hit
+// must still materialize both artifacts, including in a new capture directory.
+#[cfg(unix)]
+#[test]
+fn concurrent_runtime_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stage = stage1(root);
+    let driver = root.join("driver");
+    let cache = root.join("cache");
+    let wrapper = r#"#!/bin/sh
+if [ "$1" = "-std=c99" ]; then echo "$@" >> "$0.log"; fi
+exec cc "$@"
+"#;
+    fs::write(&driver, wrapper).unwrap();
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        root.join("app.shiki"),
+        "fn main() effects { Console } { println(42) }",
+    )
+    .unwrap();
+    let build = |index: usize| {
+        let dir = root.join(format!("capture{index}"));
+        let exe = root.join(format!("app{index}"));
+        ok(Command::new(&stage)
+            .current_dir(root)
+            .env("SHIKI_CACHE_DIR", &cache)
+            .args(["build", "app.shiki", "--target", "native", "--cc"])
+            .arg(&driver)
+            .arg("--save-temps")
+            .arg(&dir)
+            .arg("-o")
+            .arg(&exe));
+        assert_eq!(ok(&mut Command::new(exe)), b"42\n");
+        [dir.join("runtime.c"), dir.join("runtime.o")].map(|path| fs::read(path).unwrap())
+    };
+    let captures = thread::scope(|scope| {
+        let threads: Vec<_> = (0..3)
+            .map(|index| scope.spawn(move || build(index)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let calls = || fs::read_to_string(driver.with_extension("log")).unwrap();
+    assert!(calls().contains("-O3"));
+    assert_eq!(calls().lines().count(), 1);
+    assert!(captures[0].iter().all(|b| !b.is_empty()));
+    assert!(captures.iter().all(|c| c == &captures[0]));
+    // Reject damaged objects, and invalidate a changed wrapper at the same path.
+    let entry = fs::read_dir(cache.join("dev-rt-v1"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(entry.join("runtime.o"), b"incomplete").unwrap();
+    assert_eq!(build(3), captures[0]);
+    assert_eq!(calls().lines().count(), 2);
+    fs::write(&driver, format!("{wrapper}# new driver\n")).unwrap();
+    assert_eq!(build(4), captures[0]);
+    assert_eq!(calls().lines().count(), 3);
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(build(5), captures[0]);
+    assert_eq!(calls().lines().count(), 4);
+}
+
+#[test]
+fn stage1_web_optimizations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stage = stage1(root);
+    fs::write(
+        root.join("app.shiki"),
+        r#"import std.bench
+fn id(x: Int) -> Int { x }
+fn down(n: Int) -> Int { if n <= 0 { 42 } else { down(n - 1) } }
+fn main() effects { Console } {
+  let a = [7, 4]
+  let b = 6
+  let add = fn(n: Int) { n + b }
+  println(bench.black_box(id(a[0]) * 6))
+  println(bench.black_box("ok"))
+  println(bench.black_box(true))
+  println(down(4))
+  println(add(36))
+}"#,
+    )
+    .unwrap();
+    for (target, file) in [
+        ("js", "out.js"),
+        ("wasm", "out.wasm"),
+        ("wasm-gc", "out.wasm"),
+    ] {
+        let build = |skip: &str| {
+            ok(Command::new(&stage)
+                .current_dir(root)
+                .env("SHIKI_OPT_DISABLE", skip)
+                .args(["build", "app.shiki", "--target", target, "-o", file]));
+            fs::read(root.join(file)).unwrap()
+        };
+        let optimized = build("");
+        assert!(optimized != build("all"), "{target}");
+        if target == "js" {
+            assert!(
+                String::from_utf8(optimized)
+                    .unwrap()
+                    .contains("benchSink.set(")
+            );
+        }
+        if target == "wasm" && Command::new("wasmtime").arg("--version").output().is_err() {
+            continue;
+        }
+        for skip in ["", "all"] {
+            let out = ok(Command::new(&stage)
+                .current_dir(root)
+                .env("SHIKI_OPT_DISABLE", skip)
+                .args(["run", "app.shiki", "--target", target]));
+            assert_eq!(out, b"42\nok\ntrue\n42\n42\n", "{target} {skip}");
+        }
+    }
+}
+
+#[test]
+fn cranelift_user_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stage = stage1(root);
+    fs::write(
+        root.join("user.shiki"),
+        "fn main() effects { Console } { println(42) }",
+    )
+    .unwrap();
+    let build = |level: Option<&str>| {
+        let mut cmd = Command::new(&stage);
+        cmd.current_dir(root)
+            .args(["build", "user.shiki", "--emit", "obj", "-o", "user.o"])
+            .env_remove("SHIKI_CRANELIFT_OPT_LEVEL");
+        if let Some(value) = level {
+            cmd.env("SHIKI_CRANELIFT_OPT_LEVEL", value);
+        }
+        ok(&mut cmd);
+        fs::read(root.join("user.o")).unwrap()
+    };
+    assert!(build(None) == build(Some("speed")));
+    for level in ["none", "speed_and_size"] {
+        assert!(!build(Some(level)).is_empty());
+    }
+    let failed = Command::new(&stage)
+        .current_dir(root)
+        .args(["build", "user.shiki", "--emit", "obj", "-o", "user.o"])
+        .env("SHIKI_CRANELIFT_OPT_LEVEL", "invalid")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("SHIKI_CRANELIFT_OPT_LEVEL"));
 }

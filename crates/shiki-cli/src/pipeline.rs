@@ -470,12 +470,21 @@ pub fn wasmgc(
             });
         }
         // Only what `main` reaches must be in the subset (ADR 0288).
-        let p = if ir::has_async_main(checked) {
+        let mut p = if ir::has_async_main(checked) {
             ir::lower_checked_to_core(checked)?
         } else {
             ir::lower_reachable(checked, &["main"])?
         };
-        let v = ir::verify(&p).map_err(|errors| ir::Unsupported {
+        let v = if command == "bench" || crate::frontend::primary() == "stage2" {
+            let config = ir::opt::OptConfig::from_env().map_err(|_| ir::Unsupported {
+                span: Span::default(),
+                feature: "invalid SHIKI_OPT_DISABLE",
+            })?;
+            ir::opt::verify_native(&mut p, &config)
+        } else {
+            ir::verify(&p)
+        }
+        .map_err(|errors| ir::Unsupported {
             span: errors[0].span,
             feature: "unverified Core IR",
         })?;

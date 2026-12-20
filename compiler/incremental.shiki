@@ -1,0 +1,261 @@
+module incremental
+
+// ADR 0334. No cache state is needed by the pure checker or the interpreted
+// link adapter. The trusted compiler host supplies hashing and atomic I/O.
+import ast
+import infer
+import lexer
+import resolve
+import resolve.{Loc}
+import types as ty
+import types.{Ty}
+
+pub async fn request(fields: Array[String]) -> String effects { Async, Process } {
+  match await Process.spawn("\0cache", fields, "", [], "") {
+    Ok(output) => output.stdout,
+    Err(_) => "",
+  }
+}
+
+pub async fn read(kind: String, key: String) -> String effects { Async, Process } {
+  if key == "" {
+    return ""
+  }
+  await request(["get", kind, key])
+}
+
+pub async fn write(key: String, data: String) -> Unit effects { Async, Process } {
+  if key != "" {
+    let _ = await request(["put", key, data])
+  }
+}
+
+// Cache the parser's import list by exact source. Re-resolve paths and read
+// current source bytes (including LSP overlays) even on a graph cache hit.
+pub async fn source_key(path: String, source: String) -> String effects { Async, Process } {
+  await request(["key", "imports", path, source])
+}
+
+pub async fn graph(sources: Array[(String, String)], files: Array[(String, String)], scope: Array[String]) -> String effects { Async, Process } {
+  let mut parts = ["key", "graph"].concat(scope)
+  for i in 0..<sources.len() {
+    parts = parts.push(sources[i].0).push(files[i].0).push(sources[i].1)
+  }
+  await request(parts)
+}
+
+// Only elide full source blocks of ordinary functions. Retain the whole
+// input for macros or comptime evaluation that could use another body.
+async fn interface(p: ast.Program, source: String) -> String effects { Async, Process } {
+  // Leading and trailing comments cannot affect the declaration surface.
+  let tokens = p.cst.input.tokens
+  let mut first = 0
+  let mut last = tokens.len()
+  let trivia = [lexer.Kind.Trivia, lexer.Kind.Newline, lexer.Kind.Eof]
+  while first < last && trivia.contains(tokens[first].kind) { first += 1 }
+  while last > first && trivia.contains(tokens[last - 1].kind) { last -= 1 }
+  let start = if first < last { tokens[first].start } else { 0 }
+  let end = if first < last { tokens[last - 1].end } else { source.byte_len() }
+  let mut parts = ["interface", source, start.to_string(), end.to_string()]
+  if p.macros.is_empty() && !source.contains("comptime") {
+    for f in p.functions {
+      if f.extern_c || !f.signature.generics.is_empty() || f.body < 0 { continue }
+      let s = p.arena[f.body].span
+      if s.start > f.signature.name.span.end && s.end <= source.byte_len() {
+        parts = parts.push(s.start.to_string()).push(s.end.to_string())
+      }
+    }
+  }
+  await request(parts)
+}
+
+// References into a different file must survive a change in the length of
+// a preceding body. Refer to declarations by ordinal, never by old offset.
+struct Declarations { items: Array[Loc], indices: Map[Int, Int] }
+
+fn declarations(g: resolve.Globals) -> Declarations {
+  let mut items: Array[Loc] = []
+  for m in g.modules {
+    for f in m.program.functions { items = items.push(resolve.at(m.file, f.signature.name.span)) }
+    for r in m.program.structs {
+      for field in r.fields { items = items.push(resolve.at(m.file, field.name.span)) }
+    }
+    for i in m.program.impls {
+      for f in i.methods { items = items.push(resolve.at(m.file, f.signature.name.span)) }
+    }
+    for tr in m.program.traits {
+      for method in tr.methods { items = items.push(resolve.at(m.file, method.name.span)) }
+      for f in tr.defaults { items = items.push(resolve.at(m.file, f.signature.name.span)) }
+    }
+  }
+  let mut indices: Map[Int, Int] = Map.new()
+  for i in 0..<items.len() { indices = indices.insert(resolve.packed(items[i]), i) }
+  Declarations { items, indices }
+}
+
+// Prefix syntax preserves TyParam vs TyNamed, the opaque TyOther spelling,
+// effect-row tails and callback bits that the diagnostic printer can lose.
+fn encode(t: Ty) -> String {
+  match t {
+    Ty.TyUnit => "u", Ty.TyNever => "n", Ty.TyInt => "i", Ty.TyBool => "b",
+    Ty.TyF64 => "f", Ty.TyChar => "c", Ty.TyString => "s", Ty.TyStrView => "v",
+    Ty.TyParam(n) => "p\0" + n, Ty.TyFixed(n) => "w\0" + n, Ty.TyNarrow(n) => "r\0" + n,
+    Ty.TyVar(n) => "x\0" + n.to_string(), Ty.TyOther(n) => "o\0" + n, Ty.TyDyn(n) => "d\0" + n,
+    Ty.TyNamed(n, args) => ["a", n, args.len().to_string()].concat(args.iter().map(encode).collect()).join("\0"),
+    Ty.TyFn(args, result, row) => ["F", row.callback.to_string(), row.tail.unwrap_or(""), row.labels.join(","), args.len().to_string()].concat(args.iter().map(encode).collect()).push(encode(result)).join("\0"),
+    _ => ty.head(t) + "\0" + ty.parts(t).iter().map(encode).collect().join("\0"),
+  }
+}
+
+fn decode(xs: Array[String], at: Int) -> (Ty, Int) {
+  let tag = xs[at]
+  let i = at + 1
+  let leaf = match tag {
+    "u" => Ty.TyUnit, "n" => Ty.TyNever, "i" => Ty.TyInt, "b" => Ty.TyBool,
+    "f" => Ty.TyF64, "c" => Ty.TyChar, "s" => Ty.TyString, "v" => Ty.TyStrView,
+    "p" => return (Ty.TyParam(xs[i]), i + 1), "w" => return (Ty.TyFixed(xs[i]), i + 1),
+    "r" => return (Ty.TyNarrow(xs[i]), i + 1), "x" => return (Ty.TyVar(xs[i].to_int().unwrap()), i + 1),
+    "o" => return (Ty.TyOther(xs[i]), i + 1), "d" => return (Ty.TyDyn(xs[i]), i + 1),
+    "F" | "a" => {
+      let mut pos = i + if tag == "F" { 3 } else { 1 }
+      let count = xs[pos].to_int().unwrap()
+      pos += 1
+      let mut args: Array[Ty] = []
+      for _ in 0..<count {
+        let (arg, end) = decode(xs, pos)
+        args = args.push(arg)
+        pos = end
+      }
+      if tag == "a" {
+        return (Ty.TyNamed(xs[i], args), pos)
+      }
+      let (result, end) = decode(xs, pos)
+      let row = ty.Row { callback: xs[i] == "true", tail: if xs[i + 1] == "" { None } else { Some(xs[i + 1]) }, labels: if xs[i + 2] == "" { [] } else { xs[i + 2].split(",") } }
+      return (Ty.TyFn(args, result, row), end)
+    },
+    _ => {
+      let (a, next) = decode(xs, i)
+      let unary = match tag {
+        "Array" => Ty.TyArray(a), "Set" => Ty.TySet(a), "Deque" => Ty.TyDeque(a),
+        "BinaryHeap" => Ty.TyHeap(a), "Slice" => Ty.TySlice(a), "Iterator" => Ty.TyIter(a),
+        "Option" => Ty.TyOption(a), "EnumSet" => Ty.TyEnumSet(a), "Cell" => Ty.TyCell(a),
+        _ => {
+          let (b, end) = decode(xs, next)
+          let t = match tag { "Map" => Ty.TyMap(a, b), "Result" => Ty.TyResult(a, b), _ => Ty.TyEnumMap(a, b), }
+          return (t, end)
+        },
+      }
+      return (unary, next)
+    },
+  }
+  (leaf, i)
+}
+
+struct Tables { defs: Array[(Loc, Loc)], types: Array[(Loc, Ty)] }
+
+fn pack(t: Tables, d: Declarations) -> String {
+  let mut parts = [t.defs.len().to_string()]
+  for (site, target) in t.defs {
+    parts = parts.push(site.start.to_string()).push(site.end.to_string())
+    if site.file == target.file {
+      parts = parts.push(target.start.to_string()).push(target.end.to_string())
+    } else {
+      let index = match d.indices.get(resolve.packed(target)) { Some(n) => n, None => return "" }
+      parts = parts.push("ref").push(index.to_string())
+    }
+  }
+  for (site, ty) in t.types {
+    parts = parts.push(site.start.to_string()).push(site.end.to_string()).push(encode(ty))
+  }
+  parts.join("\0")
+}
+
+fn unpack(file: Int, data: String, d: Declarations) -> Tables {
+  let xs = data.split("\0")
+  let mut defs: Array[(Loc, Loc)] = []
+  let mut types: Array[(Loc, Ty)] = []
+  let mut i = 1
+  for _ in 0..<xs[0].to_int().unwrap() {
+    let site = Loc { file, start: xs[i].to_int().unwrap(), end: xs[i + 1].to_int().unwrap() }
+    let last = xs[i + 3].to_int().unwrap()
+    let target = if xs[i + 2] == "ref" { d.items[last] } else { Loc { file, start: xs[i + 2].to_int().unwrap(), end: last } }
+    defs = defs.push((site, target))
+    i += 4
+  }
+  while i < xs.len() {
+    let site = Loc { file, start: xs[i].to_int().unwrap(), end: xs[i + 1].to_int().unwrap() }
+    let (t, end) = decode(xs, i + 2)
+    types = types.push((site, t))
+    i = end
+  }
+  Tables { defs, types }
+}
+
+pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, validate_only: Bool) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+  let g = resolve.globals(resolve.load_with(sources, parsed)?)?
+  if scope == "" || sources.len() != g.modules.len() {
+    return infer.check(g)
+  }
+  // Global impl and method search can see modules outside the immediate
+  // imports. Hash the ordered interface closure, including module identities.
+  let mut parts = ["key", "interfaces", scope]
+  for m in g.modules {
+    let (name, source) = sources[m.file]
+    if name.split("\0")[0] != m.path {
+      return infer.check(g)
+    }
+    let digest = await interface(m.program, source)
+    if digest == "" {
+      return infer.check(g)
+    }
+    parts = parts.push(name).push(digest)
+  }
+  let context = await request(parts)
+  if context == "" {
+    return infer.check(g)
+  }
+  let mut keys: Array[String] = []
+  let mut saved: Array[String] = []
+  let mut hits: Set[Int] = Set.new()
+  for m in g.modules {
+    let key = await request(["key", "tables", context, m.path, sources[m.file].1])
+    if key == "" {
+      return infer.check(g)
+    }
+    let data = await read("module " + m.path, key)
+    if data != "" { hits = hits.insert(m.file) }
+    keys = keys.push(key)
+    saved = saved.push(data)
+  }
+  let (fresh, _) = infer.check_missing(g, false, hits)?
+  let d = declarations(g)
+  let mut defs: Array[(Loc, Loc)] = []
+  let mut types: Array[(Loc, Ty)] = []
+  // Packed span order groups the fresh tables by file. Merge in the same
+  // order as cold inference for deterministic HIR and LSP queries.
+  let mut a = 0
+  let mut b = 0
+  for m in g.modules {
+    let i = m.file
+    if hits.contains(i) {
+      if !validate_only {
+        let restored = unpack(i, saved[i], d)
+        defs = defs.concat(restored.defs)
+        types = types.concat(restored.types)
+      }
+    } else {
+      let start_a = a
+      let start_b = b
+      while a < fresh.defs.len() && fresh.defs[a].0.file == i { a += 1 }
+      while b < fresh.types.len() && fresh.types[b].0.file == i { b += 1 }
+      let table = Tables { defs: fresh.defs[start_a..<a], types: fresh.types[start_b..<b] }
+      let data = pack(table, d)
+      if data != "" { await write(keys[i], data) }
+      if !validate_only {
+        defs = defs.concat(table.defs)
+        types = types.concat(table.types)
+      }
+    }
+  }
+  Ok(infer.Checked { g, defs, types })
+}
