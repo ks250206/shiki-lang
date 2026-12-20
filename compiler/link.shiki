@@ -39,6 +39,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   (await Fs.write_text(dir + "/core.json", source))?
   let cc = args.get(2).ok_or("SHK-B002 missing linker")?
   let mode = if args.len() >= 7 { args[5] } else { "exe" }
+  if args.len() >= 9 { await Fs.write_text(dir + "/deterministic", "")? }
   if mode == "clif" { await Fs.write_text(dir + "/emit-clif", "")? }
   match await shiki_emit_v1(scalars(dir)) {
     Err(message) => return Err("SHK-B002 compiler FFI: " + message),
@@ -66,19 +67,21 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   let platform = await Fs.read_text(dir + "/target")?
   let archive = if platform == "msvc" { "providers.lib" } else { "providers.a" }
   let has_providers = await Fs.exists(dir + "/" + archive)?
-  let mut flags = ["-std=c99", "-O2", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
-  if args.get(5) == Some("bench") {
-    flags = flags.push("-DSHIKI_BENCH").push("-D_POSIX_C_SOURCE=200809L")
-  }
+  let mut flags = ["-std=c99", "-O3", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
   let mut cwd = ""
   let mut vars = await Env.list()?
+  // link_core grants one invocation, with an optional sixth input path.
+  // Compiler-host tests, benchmarks, builds and captures stage a separate object.
   if args.len() >= 7 {
     cwd = dir
     flags = ["program.o", "runtime.o", "-o", "program.exe"].concat(determinism.flags(platform)?)
     vars = vars.push(("ZERO_AR_DATE", "1")).push(("SOURCE_DATE_EPOCH", "0"))
-    let mut compile = ["-std=c99", "-O2", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
+    let mut compile = ["-std=c99", "-O3", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
+    if args.get(5) == Some("bench") {
+      compile = compile.push("-DSHIKI_BENCH").push("-D_POSIX_C_SOURCE=200809L")
+    }
     if args.len() == 10 {
-      compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-O2", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
+      compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-O3", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
       if platform == "linux" { flags = flags.push("-Wl,-rpath,$ORIGIN") }
     }
     if has_providers && platform == "msvc" { compile = compile.push("-fms-runtime-lib=dll") }

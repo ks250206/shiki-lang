@@ -738,6 +738,8 @@ shiki-lang/
 
 ### 10.2 ターゲット
 
+Stage 2 の Native・JIT・Core JS・WasmGC・直接 WASI では、コード生成前に Core IR の最適化と再検証を行う。Cranelift の既定は `speed`、C ランタイムは `-O3` とし、ネイティブの利用者ビルドでは同じ入力から作った `runtime.o` を再利用できる。[ADR 0332](specification/0332-stage2-core-optimization-and-runtime-cache.md) に最適化の条件、キャッシュの無効化、再現性の検査を記す。
+
 v0.3 開発版は、型検査済みの関数から Rust を生成し、rustc の MIR と LLVM を介してホスト向け実行ファイルと WASI Preview 1 の Wasm を出力する。`shiki build --target mir` で実行 IR を確認できる。[ADR 0006](specification/0006-backends.md) に ABI、メモリ管理、実行条件を記す。生成するのはエントリ（JavaScript では公開した関数も）から到達する関数と `impl` のメソッドだけで、どこからも呼ばれない関数は型検査するが生成しない（[ADR 0211](specification/0211-lower-only-reachable-functions.md)）。
 
 | ターゲット | 対象・制限 |

@@ -105,17 +105,17 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       sources = sources.push((parts[3 * i], parts[3 * i + 2]))
       files = files.push((parts[3 * i + 1], parts[3 * i + 2]))
     }
-    let bytes = testing.wasi_bench(sources, files, args[2], args[3].to_int().ok_or("invalid warmup")?, args[4].to_int().ok_or("invalid iterations")?).map_err(fn(d) { d.message })?
+    let bytes = testing.wasi_bench(sources, files, args[2], args[3].to_int().ok_or("invalid warmup")?, args[4].to_int().ok_or("invalid iterations")?, "").map_err(fn(d) { d.message })?
     print(wasmgc.hex(bytes))
     return Ok(())
   }
   if stage == "emit-wasi" {
     let sources = [("@", source)]
     let files = [(args.get(1).unwrap_or("main.shiki"), source)]
-    match wasmgc.generate_wasi(sources, files) {
+    match wasmgc.generate_wasi(sources, files, "") {
       Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
         let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude)) {
+        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), "") {
           Ok(bytes) => print(wasmgc.hex(bytes)),
           Err(e) => return Err(e.message),
         }

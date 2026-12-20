@@ -124,7 +124,7 @@ pub fn command(
     let mut argv = vec![
         cc.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_owned(),
         "-std=c99".into(),
-        "-O2".into(),
+        "-O3".into(),
         "-DNDEBUG".into(),
         "-DSHIKI_EXPECTED_ABI=3".into(),
         format!("{dir}/program.o"),

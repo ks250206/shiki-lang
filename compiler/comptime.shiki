@@ -545,7 +545,7 @@ pub fn int_pow(base: Int, exponent: Int) -> Option[Int] {
 }
 
 // Checked `i64` arithmetic of both evaluators; None is an overflow.
-fn int_op(op: String, a: Int, b: Int) -> Option[Int] {
+pub fn int_op(op: String, a: Int, b: Int) -> Option[Int] {
   match op {
     "+" => if (b > 0 && a > Int.MAX - b) || (b < 0 && a < Int.MIN - b) { None } else { Some(a + b) },
     "-" => if (b > 0 && a < Int.MIN + b) || (b < 0 && a > Int.MAX + b) { None } else { Some(a - b) },

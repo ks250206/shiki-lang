@@ -42,6 +42,7 @@ enum Optimization {
 
 pub mod compiler_host;
 mod provider_link;
+pub mod runtime_cache;
 
 // ADR 0309. Compile the same graph and SMT engines into the trusted host.
 // Only the CLI binary uses their editing and certificate commands.
@@ -127,7 +128,7 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> Result<(), Failure> {
 
 fn emit(dir: &Path) -> Result<(), Failure> {
     let data = fs::read(dir.join("core.json")).map_err(|e| (5, format!("core.json: {e}")))?;
-    let input: Input = serde_json::from_slice(&data).map_err(|e| (1, e.to_string()))?;
+    let mut input: Input = serde_json::from_slice(&data).map_err(|e| (1, e.to_string()))?;
     if !shiki_rt::check_abi(input.abi) {
         return Err((
             4,
@@ -159,7 +160,13 @@ fn emit(dir: &Path) -> Result<(), Failure> {
     if input.sources.len() != input.core.source_file_count {
         return Err((2, "sources length differs from source_file_count".into()));
     }
-    let verified = ir::verify(&input.core).map_err(|errors| {
+    let capture = dir.join("deterministic").is_file();
+    let config = if host.is_some() || capture {
+        ir::opt::OptConfig::default()
+    } else {
+        ir::opt::OptConfig::from_env().map_err(|e| (3, e.to_string()))?
+    };
+    let verified = ir::opt::verify_native(&mut input.core, &config).map_err(|errors| {
         let reason = errors.first().map_or_else(
             || "invalid Core".into(),
             |v| {
@@ -177,6 +184,7 @@ fn emit(dir: &Path) -> Result<(), Failure> {
         |frames, sites| table::table(&input.sources, frames, sites),
         clif.as_mut(),
         host.is_some(),
+        capture,
     )
     .map_err(|e| {
         let reason = match e {

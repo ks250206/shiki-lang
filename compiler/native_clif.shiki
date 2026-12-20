@@ -360,7 +360,7 @@ fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[
 }
 
 pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, String] {
-  let mut out = "; shiki ABI 3 slots 2 (before RC elision)\n"
+  let mut out = "; shiki ABI 3 slots 2 (before Core optimization and RC elision)\n"
   let mut main_found = false
   for (i, f) in p.functions.iter().enumerate() {
     let s = f.signature

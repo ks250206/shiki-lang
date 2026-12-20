@@ -10,6 +10,7 @@ module core_js
 // core` appends, and the map counts the runtime's lines as source-less.
 
 import ir
+import core_opt
 import hir
 import infer
 import lower
@@ -387,7 +388,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   let name = quote(display_name(item.name))
   let mut m = line(start, s, "function $f" + ir.index_text(id) + "(parent,...args) {")
   m = line(m, s, "let ctx, pc=0, handler, pending, trapped=false; const r=[];")
-  if item.name == "std::bench::black_box" {
+  if core_opt.barrier(item.name) {
     m = line(m, s, "benchSink.set(benchSink, args[0]);")
   }
   m = copy(e, m, s, 0, "...args")
@@ -655,13 +656,21 @@ fn reject(u: Unsupported) -> resolve.Problem {
 // JSON for `runtime_lines` source-less runtime lines. `sources` are the
 // module names and texts `lower.package` takes, `files` the path and text
 // of each file id.
-pub fn generate(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int) -> Result[(String, String), resolve.Problem] {
+pub fn generate(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int, disabled: String) -> Result[(String, String), resolve.Problem] {
   let checked = check.check_package(sources)?
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
   }
   let pkg = hir.package(checked, false)?
-  let p = lower.core(pkg)?
+  // A public JS entry may receive a larger argument than any local caller.
+  let mut exports: Set[String] = Set.new()
+  for k in 0..<pkg.roots {
+    let f = pkg.functions[k]
+    if f.visibility == ast.Visibility.Public {
+      exports = exports.insert(f.name).insert("@::" + f.name)
+    }
+  }
+  let p = core_opt.optimize_with_exports(lower.core(pkg)?, disabled, exports)?
   let m = match emit(pkg, p) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),
@@ -714,7 +723,8 @@ fn utf8(n: Int) -> Array[Int] {
 
 // `generate`'s code and map, or the first problem as one `!` line.
 pub fn describe(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int) -> String {
-  match generate(sources, files, file, runtime_lines) {
+  // ADR 0298 compares raw emitter output, independently of the optimizer.
+  match generate(sources, files, file, runtime_lines, "all") {
     Ok((code, map)) => code + "\u{0}\n" + map + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }
@@ -726,4 +736,17 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   assert display_name("@const#N") == "N"
   assert site(ir.Span { file: 1, start: 2, end: 3 }) == "'1:2:3'"
   assert url_component("a b+日.mjs.map") == "a%20b%2B%E6%97%A5.mjs.map"
+}
+
+@test fn optimizes_before_emission() {
+  let src = "fn id(x: Int) -> Int { x }\nfn main() effects { Console } { println(id([2, 3][0]) + 40) }"
+  let sources = [("@", src)]
+  let base = lower.package(sources).unwrap()
+  assert core_opt.optimize(base, "all").unwrap() == base
+  let opt = core_opt.optimize(base, "").unwrap()
+  assert opt != base
+  let plain = generate(sources, sources, "main.mjs", 0, "all").unwrap()
+  let fast = generate(sources, sources, "main.mjs", 0, "").unwrap()
+  assert fast.0 != plain.0
+  assert fast.0.contains("42n")
 }

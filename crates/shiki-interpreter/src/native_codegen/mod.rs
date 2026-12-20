@@ -19,8 +19,7 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use shiki_syntax::Span;
 use std::collections::BTreeMap;
 
-// Native opts into environment elimination independently of the VM's
-// folding and DCE policy. compile_verified/generate still accept exact IR.
+// compile_verified/generate still accept exact IR.
 fn optimize_native(
     core: &mut ir::Program<ir::core::Function>,
 ) -> Result<ir::Verified<'_>, Unsupported> {
@@ -42,12 +41,27 @@ const X64_MSVC: &str = "x86_64-pc-windows-msvc";
 
 /// Host object ISA. JITBuilder selects its own flags.
 pub fn object_isa() -> Result<OwnedTargetIsa, String> {
-    finish_object_isa(cranelift_native::builder()?)
+    finish_object_isa(cranelift_native::builder()?, false)
 }
 
-fn finish_object_isa(builder: isa::Builder) -> Result<OwnedTargetIsa, String> {
+fn opt_level(fixed: bool) -> Result<&'static str, String> {
+    if fixed {
+        return Ok("speed");
+    }
+    match std::env::var("SHIKI_CRANELIFT_OPT_LEVEL").as_deref() {
+        Ok("none") => Ok("none"),
+        Ok("speed_and_size") => Ok("speed_and_size"),
+        Ok("speed") | Err(std::env::VarError::NotPresent) => Ok("speed"),
+        _ => Err("expected SHIKI_CRANELIFT_OPT_LEVEL=none|speed|speed_and_size".into()),
+    }
+}
+
+fn finish_object_isa(builder: isa::Builder, fixed: bool) -> Result<OwnedTargetIsa, String> {
     use cranelift_codegen::settings::{self, Configurable};
     let mut flags = settings::builder();
+    flags
+        .set("opt_level", opt_level(fixed)?)
+        .map_err(|e| e.to_string())?;
     flags.set("is_pic", "true").map_err(|e| e.to_string())?;
     builder
         .finish(settings::Flags::new(flags))
@@ -520,7 +534,7 @@ pub fn verified_object_with_clif(
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
     clif: Option<&mut String>,
 ) -> Result<Vec<u8>, Error> {
-    bridge_object(verified, metadata, clif, false)
+    bridge_object(verified, metadata, clif, false, false)
 }
 
 /// Explicit host selection by the compiler bridge, after ABI validation.
@@ -529,13 +543,18 @@ pub fn bridge_object(
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
     clif: Option<&mut String>,
     bootstrap: bool,
+    capture: bool,
 ) -> Result<Vec<u8>, Error> {
     bridge_object_with_isa(
         verified,
         metadata,
         clif,
         bootstrap,
-        object_isa().map_err(Error::Verification)?,
+        finish_object_isa(
+            cranelift_native::builder().map_err(|e| Error::Verification(e.into()))?,
+            bootstrap || capture,
+        )
+        .map_err(Error::Verification)?,
     )
 }
 
@@ -548,7 +567,7 @@ pub fn msvc_bridge_object(
     bootstrap: bool,
 ) -> Result<Vec<u8>, Error> {
     let builder = isa::lookup_by_name(X64_MSVC).map_err(|e| Error::Verification(e.to_string()))?;
-    let isa = finish_object_isa(builder).map_err(Error::Verification)?;
+    let isa = finish_object_isa(builder, bootstrap).map_err(Error::Verification)?;
     assert!(isa.flags().is_pic());
     bridge_object_with_isa(verified, metadata, None, bootstrap, isa)
 }

@@ -171,8 +171,14 @@ fn compile_verified_internal(
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Jit, Rejection> {
     let lowered = Instant::now();
-    let mut builder =
-        JITBuilder::new(default_libcall_names()).map_err(|e| Rejection::Backend(e.to_string()))?;
+    let mut builder = JITBuilder::with_flags(
+        &[(
+            "opt_level",
+            super::opt_level(false).map_err(Rejection::Backend)?,
+        )],
+        default_libcall_names(),
+    )
+    .map_err(|e| Rejection::Backend(e.to_string()))?;
     let callbacks: [*const u8; 4] = [
         enter as *const u8,
         leave as *const u8,

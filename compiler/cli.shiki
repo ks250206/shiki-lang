@@ -421,14 +421,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
   }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
+  let disabled = if ["wasm", "wasm-gc", "js"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
   if !sample.is_empty() && backend == "wasm" {
     let warmup = sample[1].to_int().ok_or("invalid warmup")?
     let iterations = sample[2].to_int().ok_or("invalid iterations")?
-    let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations) {
+    let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
       Ok(bs) => bs,
       Err(d) if needs_prelude(d) => {
         let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-        testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
+        testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
       Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
     }
@@ -456,11 +457,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let file = if out == "" { "program.mjs" } else { out.replace("\\", "/").split("/").last().unwrap() }
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
-      let (code, mapping) = match core_js.generate(pkg.sources, pkg.files, file, lines) {
+      let (code, mapping) = match core_js.generate(pkg.sources, pkg.files, file, lines, disabled) {
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          match core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines) {
+          match core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, disabled) {
             Ok(value) => value,
             Err(e) => {
               if await handoff(e, pkg) {
@@ -480,12 +481,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = code
       map = mapping
     } else {
-      let generated = if backend == "wasm" { wasmgc.generate_wasi(pkg.sources, pkg.files) } else { wasmgc.generate(pkg.sources) }
+      let generated = if backend == "wasm" { wasmgc.generate_wasi(pkg.sources, pkg.files, disabled) } else { wasmgc.generate(pkg.sources, disabled) }
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          let retry = if backend == "wasm" { wasmgc.generate_wasi(pkg.sources.push(prelude), pkg.files.push(prelude)) } else { wasmgc.generate(pkg.sources.push(prelude)) }
+          let retry = if backend == "wasm" { wasmgc.generate_wasi(pkg.sources.push(prelude), pkg.files.push(prelude), disabled) } else { wasmgc.generate(pkg.sources.push(prelude), disabled) }
           match retry {
             Ok(value) => value,
             Err(e) => {

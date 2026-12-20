@@ -65,6 +65,10 @@ pub fn fold_constants(program: &mut Program<core::Function>) -> bool {
 /// function. Never deletes definitions or blocks, preserving dense `ValueId`
 /// and `BlockId` numbering directly.
 pub fn fold_function_constants(function: &mut core::Function) -> bool {
+    fold(function, false)
+}
+
+pub(super) fn fold(function: &mut core::Function, preserve_assertions: bool) -> bool {
     if function.declaration.is_some() || function.blocks.is_empty() {
         return false;
     }
@@ -215,12 +219,26 @@ pub fn fold_function_constants(function: &mut core::Function) -> bool {
 
     // Phase 2: Apply converged constant rewrites and branch simplifications.
     let mut changed = false;
+    // Native comparison diagnostics read the branch and both operands.
+    // Keep the comparison even if its result is known to be false.
+    let mut assertions = std::collections::BTreeSet::new();
+    if preserve_assertions {
+        for block in &function.blocks {
+            if let Some(Exit::Branch {
+                condition, else_, ..
+            }) = block.terminator.as_ref().map(|t| &t.kind)
+                && matches!(function.blocks[else_.target.0].terminator.as_ref().map(|t|&t.kind),Some(Exit::Trap{code,..}) if code=="SHK-R003")
+            {
+                assertions.insert(*condition);
+            }
+        }
+    }
     for (bi, block) in function.blocks.iter_mut().enumerate() {
         if !reachable[bi] {
             continue;
         }
         for inst in &mut block.instructions {
-            if matches!(inst.op, Op::Literal(_)) {
+            if assertions.contains(&inst.result.id) || matches!(inst.op, Op::Literal(_)) {
                 continue;
             }
             if let Lattice::Const(lit) = value_state(&state, inst.result.id)
@@ -236,6 +254,7 @@ pub fn fold_function_constants(function: &mut core::Function) -> bool {
                 then_,
                 else_,
             } = &term.kind
+            && !assertions.contains(condition)
             && let Lattice::Const(Literal::Bool(take_then)) = value_state(&state, *condition)
         {
             let chosen = if take_then {

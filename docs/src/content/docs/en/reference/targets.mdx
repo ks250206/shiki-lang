@@ -21,6 +21,8 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | **Playground** | Browser Wasm Interpreter | In-browser Shiki VM | Modern browsers | Pure compute plus `Plot`, `Image`, `Compress`, `Regex`, `Time`, `Exact` (no host I/O or `std.crypto` family) |
 | **Browser / Component / FFI** | `--target browser` / `component` / `wit`, `--bindings python \| rust \| csharp` | Single-file library exports (`.mjs`, `.component.wasm`, `.py`, `.rs`, `.cs`) | Browsers, Wasm Component hosts, Python / Rust / .NET | Exports standalone pure & bundled-Rust modules (linear algebra, PRNG, stats, JSON) without Cargo runtime features |
 
+Stage 2 runs eight Core IR passes before generating native, JIT, Core JS, WasmGC or direct WASI code. Each pass must produce valid IR. Set `SHIKI_OPT_DISABLE=all` for a baseline, or name specific passes, for example `SHIKI_OPT_DISABLE=inline,const-fold`. Transformations preserve call-depth checks, checked arithmetic and cleanup order. [ADR 0332](https://github.com/ks250206/shiki-lang/blob/main/specification/0332-stage2-core-optimization-and-runtime-cache.md) records the safety conditions and measurements.
+
 <Aside type="caution" title="Call Depth & Stack Limits (SHK-R005)">
   - **Interpreter / Native / JS (`shiki run --target js`)**: call depth limit **10,000**, value nesting limit **100,000** (1 GiB stack for CLI & native binaries; 256 MiB worker for `shiki run --target js`).
   - **WASM (`--target wasm`)**: call depth limit **10,000**, value nesting limit **10,000**. When running a built `.wasm` externally, allocate at least 8 MiB of host stack (e.g., `wasmtime run -W max-wasm-stack=8388608`).

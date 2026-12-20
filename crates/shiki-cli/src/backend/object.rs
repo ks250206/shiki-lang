@@ -5,56 +5,16 @@ use shiki_interpreter::native_codegen::{self, Error};
 
 mod table;
 mod validation;
-use std::env;
 use table::table;
-/// The build cache directory: `SHIKI_BUILD_CACHE`, or `shiki` in the user's
-/// cache directory. A relative value such as "off" disables caching.
-pub(super) fn base_directory() -> Option<PathBuf> {
-    let base = match env::var_os("SHIKI_BUILD_CACHE") {
-        Some(value) => PathBuf::from(value), // "off" and other relative paths disable caching
-        None => env::var_os(if cfg!(windows) {
-            "LOCALAPPDATA"
-        } else {
-            "XDG_CACHE_HOME"
-        })
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::home_dir().map(|p| p.join(".cache")))?
-        .join("shiki"),
-    };
-    base.is_absolute().then_some(base)
-}
-
-pub(super) fn create_private(path: &Path) -> Option<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path).ok()
-}
-
-/// A directory, not a link, that only the user can write. On Windows the
-/// user's local application data has a per-user ACL.
-pub(super) fn private(path: &Path) -> bool {
-    let Ok(info) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let user = unsafe { libc::geteuid() };
-        if info.uid() != user || info.mode() & 0o022 != 0 {
-            return false;
-        }
-    }
-    info.is_dir()
-}
 
 fn driver(command: &mut Command) -> Fallible<()> {
     let result = command
         .output()
         .map_err(|e| err(format!("cannot run {:?}: {e}", command.get_program())))?;
+    check_driver(result)
+}
+
+fn check_driver(result: std::process::Output) -> Fallible<()> {
     if !result.status.success() {
         return Err(err(format!(
             "native driver failed: {}{}",
@@ -65,56 +25,33 @@ fn driver(command: &mut Command) -> Fallible<()> {
     Ok(())
 }
 
-fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str) -> Fallible<PathBuf> {
+fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str, bench: bool) -> Fallible<PathBuf> {
     let source = format!("{prefix}{}", shiki_rt::c_runtime_source());
-    let mut hash = Sha256::new();
-    hash.update(shiki_rt::SHIKI_RT_ABI_VERSION.to_le_bytes());
-    hash.update(b"-O2 -DNDEBUG");
-    hash.update(source.as_bytes());
-    hash.update(HOST);
-    hash.update(cc.as_encoded_bytes());
-    let cache = std::env::var_os("SHIKI_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(base_directory)
-        .filter(|p| p.is_absolute())
-        .and_then(|p| {
-            let root = p.join("dev-rt-v1");
-            create_private(&root)?;
-            private(&root).then(|| root.join(format!("{:x}", hash.finalize())))
-        });
-    let obj = dir.join("runtime.o");
-    if let Some(entry) = &cache
-        && private(entry)
-        && let Ok(bytes) = fs::read(entry.join("runtime.o"))
-        && let Ok(digest) = fs::read(entry.join("sha256"))
-        && digest[..] == Sha256::digest(&bytes)[..]
-    {
-        fs::write(&obj, bytes).map_err(io)?;
-        return Ok(obj);
+    fs::write(dir.join("runtime.c"), source).map_err(io)?;
+    let mut flags = vec![
+        "-std=c99",
+        "-O3",
+        "-DNDEBUG",
+        "-DSHIKI_EXPECTED_ABI=3",
+        "-g0",
+        "-fno-ident",
+    ];
+    if bench {
+        flags.extend(["-DSHIKI_BENCH", "-D_POSIX_C_SOURCE=200809L"]);
     }
-    let src = dir.join("runtime.c");
-    fs::write(&src, source).map_err(io)?;
-    driver(
-        Command::new(cc)
-            .args(["-std=c99", "-O2", "-DNDEBUG", "-c"])
-            .arg(format!("-DSHIKI_EXPECTED_ABI={ABI_VERSION}"))
-            .arg(src)
-            .arg("-o")
-            .arg(&obj),
-    )?;
-    // Publish a complete pair atomically. A racing writer may win.
-    if let Some(entry) = cache
-        && let Ok(tmp) = tempfile::tempdir_in(entry.parent().unwrap())
-        && let Ok(bytes) = fs::read(&obj)
-        && fs::write(tmp.path().join("runtime.o"), &bytes).is_ok()
-        && fs::write(tmp.path().join("sha256"), Sha256::digest(&bytes)).is_ok()
+    let mut command = Command::new(cc);
+    command
+        .args(flags)
+        .arg("-c")
+        .arg(dir.join("runtime.c"))
+        .arg("-o")
+        .arg(dir.join("runtime.o"));
+    if let Some(result) = shiki_compiler::runtime_cache::compile(&mut command, dir)
+        .map_err(|e| err(format!("cannot run {cc:?}: {e}")))?
     {
-        let _ = fs::remove_dir_all(&entry);
-        if fs::rename(tmp.path(), &entry).is_ok() {
-            let _ = tmp.keep();
-        }
+        check_driver(result)?;
     }
-    Ok(obj)
+    Ok(dir.join("runtime.o"))
 }
 
 pub fn build(
@@ -168,26 +105,11 @@ pub(super) fn emit(
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
-        let rt = if bench {
-            let src = dir.path().join("runtime.c");
-            fs::write(&src, shiki_rt::c_runtime_source()).map_err(io)?;
-            src
-        } else {
-            runtime(dir.path(), &cc, checked.main_runtime_prefix())?
-        };
+        let rt = runtime(dir.path(), &cc, checked.main_runtime_prefix(), bench)?;
         let exe = dir.path().join("program.exe");
         let mut cmd = Command::new(cc);
         if cfg!(target_env = "msvc") {
             cmd.arg("-Wl,/STACK:16777216");
-        }
-        if bench {
-            cmd.args([
-                "-std=c99",
-                "-O2",
-                "-DNDEBUG",
-                "-DSHIKI_BENCH",
-                "-D_POSIX_C_SOURCE=200809L",
-            ]);
         }
         cmd.arg(obj).arg(rt);
         if cfg!(unix) {
@@ -284,7 +206,7 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
-        let rt = runtime(dir, &cc, "").unwrap();
+        let rt = runtime(dir, &cc, "", false).unwrap();
         let exe = dir.join("oom.exe");
         driver(
             Command::new(&cc)

@@ -1574,7 +1574,7 @@ pub fn successors(block: ir.Block) -> Array[Int] {
 
 // The blocks reached from `starts` in any number of steps: along ordinary
 // edges only, or along handlers too when `all`.
-fn reach(blocks: Array[ir.Block], starts: Array[Int], all: Bool) -> Array[Bool] {
+pub fn reach(blocks: Array[ir.Block], starts: Array[Int], all: Bool) -> Array[Bool] {
   let n = blocks.len()
   let mut seen: Array[Bool] = []
   for _ in 0..<n {

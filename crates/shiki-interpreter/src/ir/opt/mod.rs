@@ -367,26 +367,41 @@ pub fn optimize_program(
     optimize(&verified, config)
 }
 
-/// Native consumes freshly lowered IR in place, without constructing a dump
-/// or a metrics report. The caller can only compile the returned certificate.
-/// Only `escape-analysis` runs here: native keeps one physical frame per
-/// logical call, so it never receives a `tail-rec` edge (ADR 0281).
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn verify_native<'p>(
+/// In-place code generation pipeline. Avoid constructing a dump or metrics
+/// for each pass, but retain the verifier boundary after every transformation.
+/// Backends without logical frame stacks select only proven shallow loops.
+pub fn verify_native<'p>(
     program: &'p mut Program<core::Function>,
     config: &OptConfig,
 ) -> Result<Verified<'p>, Vec<Violation>> {
-    let pass = OptPass::EscapeAnalysis;
-    if config.is_enabled(pass) {
+    for pass in config.enabled_passes() {
         verify(program)?;
-        run_single_pass(pass, program);
+        match pass {
+            OptPass::Inline => {
+                inline::run(program, true);
+            }
+            OptPass::TailRec => tco::run_bounded(program),
+            OptPass::ConstFold => {
+                for f in &mut program.functions {
+                    const_fold::fold(f, true);
+                }
+            }
+            OptPass::DeadValueElim => {
+                for f in &mut program.functions {
+                    dce::eliminate(f, true);
+                }
+            }
+            _ => {
+                run_single_pass(pass, program);
+            }
+        }
     }
     verify(program)
 }
 
 fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool {
     match pass {
-        OptPass::Inline => inline::run(program),
+        OptPass::Inline => inline::run(program, false),
         OptPass::TailRec => tco::run(program),
         OptPass::IteratorFusion => fusion::run(program),
         OptPass::BoundsCheckElim => bounds::run(program),

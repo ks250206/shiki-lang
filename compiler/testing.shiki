@@ -2,6 +2,7 @@ module testing
 
 import ast
 import bench
+import core_opt
 import check
 import async_sm
 import wasmgc
@@ -65,7 +66,7 @@ pub fn needs_host(source: String) -> Bool {
   false
 }
 
-pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String)], name: String, warmup: Int, iterations: Int) -> Result[Array[Int], resolve.Problem] {
+pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String) -> Result[Array[Int], resolve.Problem] {
   let checked = check.check_package(sources)?
   let p = wasmgc.wasi_package(checked)?
   for f in p.functions {
@@ -78,7 +79,7 @@ pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String
         Err(d) if f.asynchronous => async_sm.specialize(checked, f).map_err(fn(ignored: resolve.Problem) { d })?,
         Err(d) => return Err(d),
       }
-      return wasmgc.benchmark(program, files, warmup, iterations).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
+      return wasmgc.benchmark(core_opt.optimize(program, disabled)?, files, warmup, iterations).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
     }
   }
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "missing WASI benchmark " + name))
@@ -127,7 +128,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
         let mut duration = ""
         if name.contains(pattern.unwrap_or("")) {
           let request = core_json.request(harness(program, m.file, id.span.start), files, false)
-          if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", action], !started)? {
+          if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", action, ""], !started)? {
             return Ok(true)
           }
           // ADR 0310: handing off a later case would rerun earlier cases.

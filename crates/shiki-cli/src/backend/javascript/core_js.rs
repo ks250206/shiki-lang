@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub(super) fn generate(
     ast: &Program,
     checked: &Checked<'_>,
+    optimize: bool,
 ) -> Result<Fallible<Module>, Unsupported> {
     // Async entry points need the Promise and host bindings of the JS lowerer.
     let asynchronous = ast
@@ -27,9 +28,27 @@ pub(super) fn generate(
             feature: "async function",
         });
     }
-    let program = ir::lower_checked_to_core(checked)?;
+    let mut program = ir::lower_checked_to_core(checked)?;
     check_portable_subset(&program)?;
-    let verified = ir::verify(&program).map_err(|v| Unsupported {
+    let verified = if optimize {
+        let mut config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
+            span: Span::default(),
+            feature: "invalid SHIKI_OPT_DISABLE",
+        })?;
+        // JS callers may supply arbitrarily large countdowns to public
+        // functions. Their call sites are outside the Core program.
+        if ast
+            .functions
+            .iter()
+            .any(|f| f.name.public && f.name.span.file == 0 && !f.params.is_empty() && !f.ghost)
+        {
+            config = config.disable(ir::opt::OptPass::TailRec);
+        }
+        ir::opt::verify_native(&mut program, &config)
+    } else {
+        ir::verify(&program)
+    }
+    .map_err(|v| Unsupported {
         span: v[0].span,
         feature: "unverified Core IR",
     })?;
@@ -124,7 +143,10 @@ impl Emitter<'_> {
             s,
             "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
         );
-        if item.name == "std::bench::black_box" {
+        if matches!(
+            item.name.as_str(),
+            "std::bench::black_box" | "std.bench::black_box"
+        ) {
             m.line(s, "benchSink.set(benchSink, args[0]);");
         }
         self.copy(m, s, 0, "...args");
