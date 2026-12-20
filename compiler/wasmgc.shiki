@@ -1408,7 +1408,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         if name == "f64.parses" { b = put(b, [[0x99], double(9218868437227405312), [0x65]]) }
         return Ok(b)
       }
-      if name == "trap.text" || name == "value.text" || name == "str.upper" || b.x.wasi && name == "f64.text" {
+      if name == "trap.text" || name == "value.text" || name == "str.upper" || name == "f64.text" {
         let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
         let (next, show) = printer(capture, local_ty(b, xs[0]), span)?
         let printed = put(get(next, xs[0]), [i32c(0), call(show)])
@@ -3042,7 +3042,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
         if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
         if let ir.Op.Intrinsic(name, _) = inst.op {
-          if name == "value.text" || name == "str.upper" || name == "f64.fixed" { take = true }
+          if name == "value.text" || name == "str.upper" || name == "f64.fixed" || name == "f64.text" { take = true }
         }
         if let ir.Op.Intrinsic(n, _) = inst.op && (n == "provider.call" || n == "dense.exchange") {
           if wasi && !syscalls.contains("shiki_provider_v1_alloc") {

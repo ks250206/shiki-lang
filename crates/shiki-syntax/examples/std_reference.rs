@@ -1,6 +1,9 @@
 //! The guide reads public declarations from the same Shiki sources the linker uses.
 use serde_json::{Value, json};
-use shiki_syntax::{Function, Kind, Name, lex, parse, standard_module};
+use shiki_syntax::{Function, Kind, Name, lex, parse};
+#[path = "../../shiki-interpreter/src/extra_std.rs"]
+pub mod extra_std;
+use extra_std::standard_module;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -26,7 +29,10 @@ fn doc_above(lines: &[&str], decl_line: usize) -> String {
         if collected.is_empty() && trimmed.starts_with('@') {
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix("//") else {
+        let Some(rest) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//"))
+        else {
             break;
         };
         let text = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
@@ -93,7 +99,10 @@ fn module_doc(lines: &[&str]) -> String {
     let mut out = vec![];
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        let Some(rest) = trimmed.strip_prefix("//") else {
+        let Some(rest) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//"))
+        else {
             break;
         };
         let text = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
@@ -914,8 +923,13 @@ fn keeps_overloads_effects_and_public_fields() {
             .any(|e| e["name"] == "Distribution" && e["kind"] == "trait"),
         "expected public trait Distribution in std.stats"
     );
+    let autodiff = describe("std.autodiff", standard_module("std.autodiff").unwrap());
+    assert!(autodiff["doc"].as_str().unwrap().contains("reverse-mode"));
+    assert!(autodiff["entries"].as_array().unwrap().iter().any(|entry| {
+        entry["name"] == "forward_diff" && entry["doc"].as_str().unwrap().starts_with("Return f(x)")
+    }));
     let names = standard_files();
-    assert_eq!(names.len(), shiki_syntax::STANDARD_MODULES.len());
+    assert_eq!(names.len(), extra_std::all_standard_modules().count());
     let lemmas = module("std.proof.int");
     let lemma = lemmas
         .as_array()

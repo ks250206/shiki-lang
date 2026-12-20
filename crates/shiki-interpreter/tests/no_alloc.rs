@@ -409,7 +409,7 @@ fn standard_numeric_kernels_are_verified_no_alloc() {
         ),
         ("std.signal", &["polynomial"][..]),
     ] {
-        let source = shiki_syntax::standard_module(module).unwrap();
+        let source = shiki_interpreter::standard_module(module).unwrap();
         let program = shiki_syntax::parse(source).unwrap();
         let annotated: Vec<&str> = program
             .functions

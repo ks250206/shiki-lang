@@ -591,6 +591,54 @@ fn main() effects { State, Console } {
 
 // Curated examples for std.* modules that do not yet appear in guide/*.md
 export const MODULE_EXAMPLES = {
+  special: [{
+    title: '誤差関数の逆関数',
+    titleEn: 'Invert the error function',
+    code: `import std.special
+
+fn main() effects { Console } {
+  let x = special.erfinv(0.5).unwrap()
+  println((special.erf(x) - 0.5).abs() < 1e-14)
+}`,
+    output: `true`,
+    runnable: true,
+  }],
+  fft: [{
+    title: '実数信号の周波数軸',
+    titleEn: 'Frequency bins for real samples',
+    code: `import std.fft
+
+fn main() effects { Console } {
+  println(fft.rfftfreq(4, 0.5).unwrap())
+}`,
+    output: `[0, 0.5, 1]`,
+    runnable: true,
+  }],
+  integrate: [{
+    title: '多項式のガウス求積',
+    titleEn: 'Integrate a polynomial by Gaussian quadrature',
+    code: `import std.integrate
+
+fn main() effects { Console } {
+  let square = fn(x: F64) { x * x }
+  let area = integrate.gauss_legendre(square, 0.0, 1.0, 2).unwrap()
+  println((area - 1.0 / 3.0).abs() < 1e-14)
+}`,
+    output: `true`,
+    runnable: true,
+  }],
+  autodiff: [{
+    title: '関数値と導関数',
+    titleEn: 'Evaluate a function and its derivative',
+    code: `import std.autodiff as ad
+
+fn main() effects { Console } {
+  let square = fn(x: ad.Dual) { x.mul(x) }
+  println(ad.forward_diff(square, 3.0))
+}`,
+    output: `(9, 6)`,
+    runnable: true,
+  }],
   archive: [
     {
       title: 'tar.gz の作成と安全な展開',

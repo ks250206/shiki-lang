@@ -284,6 +284,12 @@ impl Body<'_> {
             N::F64Ceil => self.put([arg(self, 0), F64Ceil]),
             N::F64Trunc => self.put([arg(self, 0), F64Trunc]),
             N::F64IsNan => self.put([arg(self, 0), arg(self, 0), F64Ne]),
+            N::F64IsInfinite => self.put([
+                arg(self, 0),
+                F64Abs,
+                F64Const(Ieee64::from(f64::INFINITY)),
+                F64Eq,
+            ]),
             N::F64IsFinite => self.put([
                 arg(self, 0),
                 F64Abs,

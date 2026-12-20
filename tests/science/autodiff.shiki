@@ -1,0 +1,46 @@
+import std.autodiff as ad
+
+fn directional_derivatives() -> Result[Unit, String] {
+  let z = ad.Dual.new(0.0, 0.0)
+  assert z.sqrt().der == 0.0 && z.pow(0.5).der == 0.0 && z.pow_const(0.5).der == 0.0
+  assert ad.Dual.var_val(0.0).pow(0.0) == ad.Dual.const_val(1.0)
+  let (v, d) = ad.forward_diff(fn(u: ad.Dual) { u.sin().mul(u.exp()) }, 0.0)
+  assert v == 0.0 && d == 1.0
+  let f = fn(a: Array[ad.Dual]) { a[0].mul(a[0]).mul(a[1]).add(a[1].mul(a[1])) }
+  let (loss, gradient) = ad.forward_gradient(f, [2.0, 3.0])?
+  assert loss == 21.0 && gradient == [12.0, 10.0]
+  Ok(())
+}
+
+fn sparse_derivatives() -> Result[Unit, String] {
+  let f = fn(a: Array[ad.Dual]) { [a[0].mul(a[1]), a[1].add(a[2])] }
+  let x = [2.0, 3.0, 4.0]
+  let v = [1.0, 2.0, 3.0]
+  let (y, product) = ad.jvp(f, x, v)?
+  assert y == [6.0, 7.0] && product == [7.0, 5.0]
+  let (dense_y, dense) = ad.forward_jacobian(f, x)?
+  assert dense_y == y && dense.to_flat() == [3.0, 2.0, 0.0, 0.0, 1.0, 1.0]
+  let pattern = [[0, 1], [1, 2]]
+  let (size, colors) = ad.graph_color_columns(3, pattern)?
+  assert size == 2 && colors[0] == colors[2] && colors[0] != colors[1]
+  let (value, j) = ad.sparse_jacobian(f, x, pattern)?
+  assert value == y && j.mul_vec(v)? == product
+  assert j.offsets == [0, 2, 4] && j.columns == [0, 1, 1, 2] && j.values == [3.0, 2.0, 1.0, 1.0]
+  assert ad.graph_color_columns(3, [[0, 0]]).is_err()
+  assert ad.graph_color_columns(3, [[3]]).is_err()
+  assert ad.jvp(f, x, [1.0]).is_err()
+  assert ad.sparse_jacobian(f, x, [[0]]).is_err()
+  Ok(())
+}
+
+fn accuracy() {
+  directional_derivatives().unwrap()
+  sparse_derivatives().unwrap()
+}
+
+@test fn regression() { accuracy() }
+
+fn main() effects { Console } {
+  accuracy()
+  println("autodiff")
+}

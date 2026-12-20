@@ -390,3 +390,45 @@ fn notebook_import_keys_use_the_same_unicode_normalization_as_the_parser() {
     assert_eq!(rows[1]["cells"][0]["value"], "2");
     assert_eq!(rows[1]["cells"][0]["status"], "computed");
 }
+
+#[test]
+fn numerical_modules_in_notebook_and_inspection() {
+    let source = r#"import std.special
+import std.fft
+import std.integrate
+import std.autodiff
+fn samples() -> F64 { fft.rfftfreq(4, 0.5).unwrap()[1] }
+fn value() -> F64 { special.wofz(Complex(0.0, 0.0)).real().round() }
+fn weight() -> F64 { integrate.gauss_legendre_nodes(1).unwrap().weights[0] }
+fn tangent() -> F64 { autodiff.Dual.var_val(2.0).pow(2.0).der }"#;
+    let rows = session("notebook", &[json!({"source":source})]);
+    let cells = rows[0]["cells"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    for (name, expected) in [
+        ("samples", "0.5"),
+        ("value", "1"),
+        ("weight", "2"),
+        ("tangent", "4"),
+    ] {
+        assert!(
+            cells
+                .iter()
+                .any(|c| c["name"] == name && c["value"] == expected),
+            "{cells:?}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("case.shiki");
+    fs::write(&file, source).unwrap();
+    let out = cli().arg("inspect").arg(&file).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snapshot: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for name in ["std.fft", "std.special", "std.integrate", "std.autodiff"] {
+        assert!(snapshot["revisions"][name].is_string());
+    }
+}

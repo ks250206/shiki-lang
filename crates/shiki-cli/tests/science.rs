@@ -386,6 +386,57 @@ fn tensor_layers_refuse_an_adapter_without_shader_f64() {
     );
 }
 
+/// The same numerical assertions run under `shiki test` and in the emitted
+/// program. SHIKI_STAGE2_BIN selects a separate Stage 2 during bootstrap.
+#[test]
+fn numerical_standard_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    for (module, api) in [
+        ("special", "fermi_dirac"),
+        ("fft", "kramers_kronig"),
+        ("integrate", "lebedev_grid"),
+        ("autodiff", "sparse_jacobian"),
+    ] {
+        let source = format!(
+            "{}/../../tests/science/{module}.shiki",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let run = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        let doc = run(&["doc", &format!("std.{module}"), "--format=json"]);
+        let doc: Value = serde_json::from_slice(&doc).unwrap();
+        assert!(
+            doc["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == api),
+            "missing std.{module}.{api}"
+        );
+        run(&["check", &source]);
+        run(&["test", &source]);
+        for target in ["interpreter", "native", "js", "wasm-gc", "wasm"] {
+            let out = run(&["run", &source, "--target", target, "--no-cache"]);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{module}\n"),
+                "{target}"
+            );
+        }
+    }
+}
+
 /// The fixtures assert intermediate values so that identical formatting
 /// cannot hide a wrong root, a rounded lane or a view that lost its owner.
 #[test]

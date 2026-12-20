@@ -412,7 +412,7 @@ impl Notebook {
             src,
             |_, path| (0, path.to_owned()),
             |_, path, _| {
-                if let Some(text) = shiki_syntax::standard_module(path) {
+                if let Some(text) = crate::standard_module(path) {
                     return Ok(text.to_owned());
                 }
                 let text = modules.get(path).ok_or(std::io::ErrorKind::NotFound)?;

@@ -1,0 +1,112 @@
+import std.fft
+import std.math
+import std.dsp
+
+fn close(x: Array[F64], y: Array[F64]) -> Bool {
+  if x.len() != y.len() {
+    return false
+  }
+  for k in 0..<x.len() {
+    if !((x[k] - y[k]).abs() < 1e-11) {
+      return false
+    }
+  }
+  true
+}
+
+fn transforms() -> Result[Unit, String] {
+  let x = [1.0, 3.0, 5.0, 7.0, 9.0]
+  assert fft.fftshift(x) == [7.0, 9.0, 1.0, 3.0, 5.0]
+  assert fft.ifftshift(fft.fftshift(x)) == x
+  assert fft.fftfreq(4, 0.5)? == [0.0, 0.5, -1.0, -0.5]
+  assert fft.rfftfreq(4, 0.5)? == [0.0, 0.5, 1.0]
+  for ortho in [true, false] {
+    assert close(fft.idct(fft.dct(x, ortho)?, ortho)?, x)
+    assert close(fft.idst(fft.dst(x, ortho)?, ortho)?, x)
+  }
+  let rows = [x, [0.0, 1.0, 0.0, 0.0, 1.0], [2.0, -1.0, -4.0, 0.0, 0.0]]
+  let restored = fft.irfft2(fft.rfft2(rows)?, 5)?
+  for i in 0..<3 {
+    assert close(restored[i], rows[i])
+  }
+  assert fft.rfft2([[1.0], [2.0, 3.0]]).is_err()
+  let analytic = fft.hilbert([1.0, 0.0, -1.0, 0.0])?
+  assert (analytic[1] - Complex.i()).abs() < 1e-12
+  assert (analytic[3] + Complex.i()).abs() < 1e-12
+  assert fft.kramers_kronig(x, [0.0, 0.0, 0.0, 0.0, 0.0], 1.0)? == [1.0, 1.0, 1.0, 1.0, 1.0]
+  Ok(())
+}
+
+// Im[1 / (1 - i*w)] = w / (1 + w^2). Integrate the Lorentzian
+// analytically on the same finite window, including the logarithmic term.
+fn lorentzian() -> Result[Unit, String] {
+  let b = 8.0
+  let mut x: Array[F64] = []
+  let mut y: Array[F64] = []
+  for i in 0..=80 {
+    let w = i.to_f64() / 10.0
+    x = x.push(w)
+    y = y.push(w / (1.0 + w * w))
+  }
+  let re = fft.kramers_kronig(x, y, 0.25)?
+  for k in [0, 10, 20, 40] {
+    let w = x[k]
+    let exact = (2.0 * b.atan2(1.0) + w * ((b - w) / (b + w)).ln()) / (math.pi() * (1.0 + w * w))
+    assert (re[k] - 0.25 - exact).abs() < 6e-4
+  }
+  Ok(())
+}
+
+fn multi_axis_fft() -> Result[Unit, String] {
+  let x = [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0, 8.0, 9.0], [1.0, 0.0, 2.0]]]
+  let y = fft.irfft3(fft.rfft3(x)?, 3)?
+  let p = [[Complex.one(), Complex.i()], [Complex(2.0, -3.0), Complex.zero()]]
+  let q = fft.fft2(p)?
+  assert (q[0][0] - Complex(3.0, -2.0)).abs() < 1e-12
+  let plane = fft.ifft2(q)?
+  let volume = fft.ifft3(fft.fft3([p, q])?)?
+  for i in 0..<2 {
+    for j in 0..<2 {
+      assert close(x[i][j], y[i][j])
+      assert (plane[i][j] - p[i][j]).abs() < 1e-12
+      assert (volume[0][i][j] - p[i][j]).abs() < 1e-12
+      assert (volume[1][i][j] - q[i][j]).abs() < 1e-12
+    }
+  }
+  let (re, im) = fft.rfft_split(x[0][0])?
+  assert close(x[0][0], fft.irfft_split(re, im, 3)?)
+  Ok(())
+}
+
+fn zoom_fft() -> Result[Unit, String] {
+  let x = [Complex.one(), Complex.i(), Complex(2.0, -3.0), Complex.zero()]
+  let z = fft.czt(x, 4, Complex(0.0, -1.0), Complex.one())?
+  let plan = fft.FftPlan.new(4)?
+  let expected = plan.forward(x)?
+  let restored = plan.inverse(expected)?
+  for j in 0..<4 {
+    assert (z[j] - expected[j]).abs() < 1e-11
+    assert (restored[j] - x[j]).abs() < 1e-11
+  }
+  assert plan.forward([Complex.one()]).is_err()
+  let window = fft.kaiser_window(5, 1000.0)?
+  assert window[0] == 0.0 && window[2] == 1.0
+  assert fft.hann_window(5)? == dsp.hann_window(5)?
+  assert fft.hamming_window(5)? == dsp.hamming_window(5)?
+  assert fft.blackman_window(5)? == dsp.blackman_window(5)?
+  Ok(())
+}
+
+fn accuracy() {
+  transforms().unwrap()
+  multi_axis_fft().unwrap()
+  zoom_fft().unwrap()
+  lorentzian().unwrap()
+}
+
+@test fn regression() { accuracy() }
+
+fn main() effects { Console } {
+  accuracy()
+  println("fft")
+}

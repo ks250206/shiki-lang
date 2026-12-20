@@ -1,6 +1,6 @@
 //! Named modules in preceding fences are available to later examples on the page.
 //! Compare output blocks byte for byte, including line endings.
-use shiki_interpreter::check;
+use shiki_interpreter::{check, with_standard_module};
 use shiki_syntax::load;
 use std::{fs, path::Path};
 
@@ -37,10 +37,13 @@ fn verify_page(path: &Path, fence: &str) -> usize {
             source.push('\n');
         }
         let mut program = load(&source, |path, _| {
-            modules
-                .get(path)
-                .cloned()
-                .ok_or(std::io::ErrorKind::NotFound.into())
+            with_standard_module(
+                path,
+                modules
+                    .get(path)
+                    .cloned()
+                    .ok_or(std::io::ErrorKind::NotFound.into()),
+            )
         })
         .unwrap_or_else(|e| panic!("{location}: {e:?}"));
         simd(&mut program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
@@ -197,8 +200,10 @@ fn std_reference_examples() {
             continue;
         }
         let title = code.lines().next().unwrap_or_default().to_owned();
-        let mut program = load(&code, |_, _| Err(std::io::ErrorKind::NotFound.into()))
-            .unwrap_or_else(|e| panic!("{title}: {e:?}"));
+        let mut program = load(&code, |path, _| {
+            with_standard_module(path, Err(std::io::ErrorKind::NotFound.into()))
+        })
+        .unwrap_or_else(|e| panic!("{title}: {e:?}"));
         simd(&mut program).unwrap_or_else(|e| panic!("{title}: {e:?}"));
         let checked = check(&program).unwrap_or_else(|e| panic!("{code}\n{e:?}"));
         let mut output = vec![];

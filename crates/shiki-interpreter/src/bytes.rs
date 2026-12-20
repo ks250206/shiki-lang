@@ -106,7 +106,7 @@ pub(crate) fn has_user_values(checked: &crate::Checked<'_>) -> bool {
 pub fn prelude() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
     SOURCE.get_or_init(|| {
-        let (_, body) = shiki_syntax::standard_module(MODULE)
+        let (_, body) = crate::standard_module(MODULE)
             .unwrap()
             .split_once("// ADR 0342. Shared byte prelude.")
             .unwrap();

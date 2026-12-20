@@ -1,4 +1,4 @@
-use shiki_interpreter::check;
+use shiki_interpreter::{check, standard_module, with_standard_module};
 use shiki_syntax::load;
 use std::io::ErrorKind;
 
@@ -11,17 +11,28 @@ fn verify(src: &str) {
 
 #[test]
 fn imports_preserve_local_sources_and_io_errors() {
-    assert_eq!(
-        shiki_syntax::with_standard_module("std.nn", Ok("local".into())).unwrap(),
-        "local"
-    );
-    assert_eq!(
-        shiki_syntax::with_standard_module("std.nn", Err(ErrorKind::PermissionDenied.into()))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::PermissionDenied
-    );
-    assert!(shiki_syntax::standard_module("std.unknown").is_none());
+    for path in [
+        "std.nn",
+        "std.special",
+        "std.fft",
+        "std.integrate",
+        "std.autodiff",
+    ] {
+        assert_eq!(
+            with_standard_module(path, Ok("local".into())).unwrap(),
+            "local"
+        );
+        assert_eq!(
+            with_standard_module(path, Err(ErrorKind::PermissionDenied.into()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        let source = with_standard_module(path, Err(ErrorKind::NotFound.into())).unwrap();
+        assert_eq!(standard_module(path), Some(source.as_str()));
+        assert!(source.starts_with(&format!("module {path}\n")));
+    }
+    assert!(standard_module("std.unknown").is_none());
 }
 
 #[test]
