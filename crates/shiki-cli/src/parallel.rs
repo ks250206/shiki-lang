@@ -36,7 +36,7 @@ pub fn prepare(
             .chain(&mut f.ensures)
             .chain(&mut f.decreases)
         {
-            visit(root, shadowed, &mut |e, shadowed| {
+            visit("Parallel", root, shadowed, &mut |e, shadowed| {
                 if let ExprKind::Method(receiver, name, args) = &mut e.kind {
                     if !shadowed
                         && matches!(&receiver.kind, ExprKind::Var(v) if v.text == "Parallel")
@@ -65,7 +65,7 @@ pub fn prepare(
         sources.push((format!("<{}>", prelude::MODULE), prelude::PARALLEL.into()));
         for f in &mut module.functions {
             f.name.text = prelude::function(&f.name.text);
-            visit(&mut f.body, false, &mut |e, _| {
+            visit("Parallel", &mut f.body, false, &mut |e, _| {
                 if let ExprKind::Call(callee, _) = &mut e.kind
                     && callee.name.text == "array_par_partials"
                 {
@@ -79,7 +79,7 @@ pub fn prepare(
     Ok(())
 }
 
-fn functions(program: &mut Program) -> impl Iterator<Item = &mut Function> {
+pub(crate) fn functions(program: &mut Program) -> impl Iterator<Item = &mut Function> {
     program
         .functions
         .iter_mut()
@@ -93,19 +93,20 @@ fn functions(program: &mut Program) -> impl Iterator<Item = &mut Function> {
         )
 }
 
-fn binds_parallel(p: &shiki_syntax::Pattern) -> bool {
-    p.bindings().iter().any(|n| n.text == "Parallel")
+fn binds(namespace: &str, p: &shiki_syntax::Pattern) -> bool {
+    p.bindings().iter().any(|n| n.text == namespace)
 }
 
-fn visit(
+pub(crate) fn visit(
+    namespace: &str,
     e: &mut Expr,
     shadowed: bool,
     apply: &mut impl FnMut(&mut Expr, bool) -> Fallible<()>,
 ) -> Fallible<()> {
     use ExprKind::*;
     apply(e, shadowed)?;
-    let loop_scope = shadowed || matches!(&e.kind, For(p, ..) if binds_parallel(p));
-    let mut child = |x: &mut Expr| visit(x, shadowed, apply);
+    let loop_scope = shadowed || matches!(&e.kind, For(p, ..) if binds(namespace, p));
+    let mut child = |x: &mut Expr| visit(namespace, x, shadowed, apply);
     match &mut e.kind {
         Block(stmts, tail) => {
             // A binding becomes visible after its initializer, within this block.
@@ -113,34 +114,36 @@ fn visit(
             for stmt in stmts {
                 match stmt {
                     Statement::Let { name, value, .. } => {
-                        visit(value, local, apply)?;
-                        local |= name.text == "Parallel";
+                        visit(namespace, value, local, apply)?;
+                        local |= name.text == namespace;
                     }
                     Statement::Bind(pattern, _, value) => {
-                        visit(value, local, apply)?;
-                        local |= binds_parallel(pattern);
+                        visit(namespace, value, local, apply)?;
+                        local |= binds(namespace, pattern);
                     }
-                    Statement::Assert(v) | Statement::Discard(v) => visit(v, local, apply)?,
+                    Statement::Assert(v) | Statement::Discard(v) => {
+                        visit(namespace, v, local, apply)?
+                    }
                     Statement::Assign(_, path, _, v) => {
                         for step in path {
                             if let Place::Index(i) = step {
-                                visit(i, local, apply)?;
+                                visit(namespace, i, local, apply)?;
                             }
                         }
-                        visit(v, local, apply)?;
+                        visit(namespace, v, local, apply)?;
                     }
                 }
             }
             if let Some(v) = tail {
-                visit(v, local, apply)?;
+                visit(namespace, v, local, apply)?;
             }
         }
         While(c, spec, b) | For(_, c, spec, b) => {
             for x in spec.invariants.iter_mut().chain(&mut spec.decreases) {
-                visit(x, loop_scope, apply)?;
+                visit(namespace, x, loop_scope, apply)?;
             }
-            visit(c, shadowed, apply)?;
-            visit(b, loop_scope, apply)?;
+            visit(namespace, c, shadowed, apply)?;
+            visit(namespace, b, loop_scope, apply)?;
         }
         If(c, y, n) => {
             child(c)?;
@@ -152,11 +155,11 @@ fn visit(
         Match(v, arms) => {
             child(v)?;
             for arm in arms {
-                let local = shadowed || binds_parallel(&arm.pattern);
+                let local = shadowed || binds(namespace, &arm.pattern);
                 if let Some(g) = &mut arm.guard {
-                    visit(g, local, apply)?;
+                    visit(namespace, g, local, apply)?;
                 }
-                visit(&mut arm.body, local, apply)?;
+                visit(namespace, &mut arm.body, local, apply)?;
             }
         }
         Struct(_, fields)
@@ -180,10 +183,10 @@ fn visit(
             child(y)?;
         }
         Closure(c) => {
-            let local = shadowed || c.params.iter().any(|(n, _)| n.text == "Parallel");
-            visit(&mut Arc::make_mut(c).body, local, apply)?;
+            let local = shadowed || c.params.iter().any(|(n, _)| n.text == namespace);
+            visit(namespace, &mut Arc::make_mut(c).body, local, apply)?;
         }
-        Quantifier(_, n, _, x) => visit(x, shadowed || n.text == "Parallel", apply)?,
+        Quantifier(_, n, _, x) => visit(namespace, x, shadowed || n.text == namespace, apply)?,
         Construct(_, x, _)
         | Unary(_, x)
         | Field(x, _)

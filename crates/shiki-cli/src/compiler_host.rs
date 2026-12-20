@@ -306,6 +306,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)? == "\0opt-disable" => {
             vec![std::env::var("SHIKI_OPT_DISABLE").unwrap_or_default()]
         }
+        "Fs.read_text" if arg(0)? == "\0complex-prelude" => {
+            vec![shiki_interpreter::ir::prelude::COMPLEX.into()]
+        }
         "Fs.read_text" if arg(0)? == "\0parallel-prelude" => {
             vec![shiki_interpreter::ir::prelude::PARALLEL.into()]
         }
@@ -1151,7 +1154,7 @@ pub(crate) fn js_runtime() -> String {
     s
 }
 
-fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
+pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
     data.as_bytes()
         .chunks(2)
         .map(|b| match b {

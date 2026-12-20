@@ -329,6 +329,8 @@ impl<M: Module> Slots<'_, '_, M> {
                 let (x, y) = (self.read(x), self.read(y));
                 self.compare(c, x, y)
             }
+            // Float buffers may use a four- or eight-byte physical stride.
+            Op::Index(..) if reg.ty == F64 => return Ok(None),
             Op::Index(x, index) => self.indexed(i, x, index, reg.ty, failure)?,
             Op::Intrinsic(Intrinsic::StrByte, ref args) => {
                 self.indexed(i, args[0], args[1], reg.ty, failure)?
@@ -345,7 +347,8 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::ByteLength(x) => self.load(x, LEN, I64),
             Op::Field(x, k) | Op::Capture(x, k) => {
                 let fields = self.load(x, PTR, I64);
-                let field = self.body.b.ins().iadd_imm_s(fields, STRIDE * k.0 as i64);
+                let stride = if self.complex.contains(&x) { 8 } else { STRIDE };
+                let field = self.body.b.ins().iadd_imm_s(fields, stride * k.0 as i64);
                 self.body
                     .b
                     .ins()

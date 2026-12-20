@@ -46,7 +46,8 @@ fn ty(t: ir.Ty) -> String {
     ir.Ty.Int => "\u{2}",
     ir.Ty.Bool => "\u{3}",
     ir.Ty.String => "\u{4}",
-    ir.Ty.F64 => "\u{5}",
+    // Existing wire and slot ABIs pass rounded scalars in F64 registers.
+    ir.Ty.F32 | ir.Ty.F64 => "\u{5}",
     ir.Ty.Char => "\u{6}",
     ir.Ty.Param(a) => byte(7) + num(a),
     ir.Ty.Adt(a, b) => byte(8) + num(a) + many(b),

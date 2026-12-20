@@ -9,6 +9,11 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
     int wrapped = a.kind == INLINE || is_niche(a.kind) || a.kind == NICHE_OPT;
     if (a.kind == NICHE_OPT || b.kind == NICHE_OPT) {
       cmp = (a.owner != NULL) - (b.owner != NULL);
+    } else if (a.kind == FLOAT64 && b.kind == FLOAT64) {
+      double x, y;
+      memcpy(&x, &a.word, sizeof x);
+      memcpy(&y, &b.word, sizeof y);
+      cmp = x == y ? 0 : x < y ? -1 : 1;
     } else if (a.kind == TEXT) {
       size_t n = a.u.len < b.u.len ? a.u.len : b.u.len;
       cmp = n ? memcmp(a.ptr, b.ptr, n) : 0;

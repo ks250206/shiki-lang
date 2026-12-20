@@ -291,8 +291,17 @@ pub fn compile(
     // Packaged compilers always use the embedded Stage 2 entrypoint.
     let parallel_prelude =
         sources.len() == 2 && sources[1].1 == shiki_interpreter::ir::prelude::PARALLEL;
-    if target == "wasip2" || target == "wasm" && (sources.len() == 1 || parallel_prelude) {
+    let numeric_package = target == "wasm"
+        && (sources.iter().any(|(p, _)| p == "<complex>")
+            || modules
+                .iter()
+                .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy")));
+    if numeric_package
+        || target == "wasip2"
+        || target == "wasm" && (sources.len() == 1 || parallel_prelude)
+    {
         if target == "wasm"
+            && !numeric_package
             && crate::pipeline::native_core()
             && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
         {
@@ -300,7 +309,11 @@ pub fn compile(
         }
         if let Some(mut command) = source_emitter("emit-wasi")? {
             let snapshot;
-            let input_text = if target == "wasip2" {
+            let input_text = if numeric_package {
+                command.arg("--package");
+                snapshot = numeric_snapshot(sources, modules)?;
+                &snapshot
+            } else if target == "wasip2" {
                 command.arg("--package");
                 snapshot = wasi_snapshot(sources, modules, true)?;
                 &snapshot
@@ -501,6 +514,24 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     }
     sent.map_err(io)?;
     String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))
+}
+
+/// Const-generic shape witnesses require the Shiki monomorphizer. Pass a
+/// closed package, never paths which the emitter would have to reopen.
+pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible<Vec<u8>> {
+    let mut command =
+        source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
+    command.args(["--package", "--gc"]);
+    let hex = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
+}
+fn numeric_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
+    let mut snapshot = wasi_snapshot(sources, keys, false)?;
+    snapshot.push_str("\0<prelude>\0\0<prelude>\0");
+    snapshot.push_str(shiki_interpreter::ir::prelude::SOURCE);
+    snapshot.push('\n');
+    snapshot.push_str(shiki_interpreter::ir::prelude::COMPLEX);
+    Ok(snapshot)
 }
 
 fn wasi_snapshot(

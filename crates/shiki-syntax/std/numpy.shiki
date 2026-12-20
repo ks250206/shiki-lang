@@ -152,7 +152,9 @@ pub fn permute(a: NDArray, axes: Array[Int]) -> Result[NDArray, String] {
 
 pub fn transpose(a: NDArray) -> Result[NDArray, String] {
   let rank = a.shape.len()
-  permute(a, (0..<rank).map(fn(i: Int) { rank - i - 1 }).collect())
+  let mut axes: Array[Int] = []
+  for i in 0..<rank { axes = axes.push(rank - i - 1) }
+  permute(a, axes)
 }
 
 // Explicit half-open bounds. With a negative step, -1 is the exclusive
@@ -497,6 +499,37 @@ pub struct SliceRange {
 }
 
 impl NDArray {
+  // Keep a contiguous subrange as a window. A strided view is packed
+  // once in logical order, including reversed and broadcast axes.
+  pub fn as_slice(self: Self) -> Slice[F64] {
+    if self.size > 0 && contiguous(self) {
+      return self.storage.view(self.offset, self.offset + self.size)
+    }
+    values(self).as_slice()
+  }
+
+  pub fn from_tensor[const R: Nat, const C: Nat](t: Tensor[F64, R, C]) -> Result[Self, String] {
+    array(t.data(), t.shape())
+  }
+
+  pub fn to_tensor[const R: Nat, const C: Nat](self: Self, like: Tensor[F64, R, C]) -> Result[Tensor[F64, R, C], String] {
+    if like.shape() != self.shape {
+      return Err("tensor shape mismatch")
+    }
+    Ok(like.with_data(values(self)))
+  }
+
+  pub fn from_tensor_f32[const R: Nat, const C: Nat](t: Tensor[F32, R, C]) -> Result[Self, String] {
+    array(t.data(), t.shape())
+  }
+
+  pub fn to_tensor_f32[const R: Nat, const C: Nat](self: Self, like: Tensor[F32, R, C]) -> Result[Tensor[F32, R, C], String] {
+    if like.shape() != self.shape {
+      return Err("tensor shape mismatch")
+    }
+    Ok(like.with_data(values(self)))
+  }
+
   pub fn ndim(self: Self) -> Int { self.shape.len() }
   pub fn is_contiguous(self: Self) -> Bool { contiguous(self) }
   pub fn to_values(self: Self) -> Array[F64] { values(self) }

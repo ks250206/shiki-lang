@@ -59,7 +59,15 @@ pub fn lower_checked_to_core_with(
     extensions: Extensions,
 ) -> Result<Program<core::Function>> {
     let (hir, traits) = lower_to_hir_with_traits_and(checked, extensions)?;
-    super::monomorphize(&hir, &traits, &super::roots(&hir, &traits))
+    let mut roots = super::roots(&hir, &traits);
+    // The numerical helpers share the collection prelude namespace. Only
+    // specialize helpers actually called by a source function. In particular
+    // an FFT does not need the prelude's string/codec/bitwise kernels.
+    if hir.adts.iter().any(|a| a.item.name == "@Complex") {
+        roots
+            .retain(|id| hir.modules[hir.functions[id.0].signature.module.0].name != prelude::PATH);
+    }
+    super::monomorphize(&hir, &traits, &roots)
 }
 
 fn named(n: &ast::Name) -> Named {
@@ -107,7 +115,32 @@ impl Adts<'_> {
             Ty::Bool => IrTy::Bool,
             // ADR 0288: a quantity is its F64 magnitude in SI base units;
             // its unit is static.
-            Ty::F64 => IrTy::F64,
+            Ty::F64 | Ty::Narrow(ast::Dtype::F32) => IrTy::F64,
+            Ty::Numeric(ast::Numeric::Complex(None)) => {
+                let key = "@Complex";
+                let id = if let Some(id) = self.by_name.get(key) {
+                    *id
+                } else {
+                    self.push(
+                        key.into(),
+                        Adt {
+                            module: ModuleId(0),
+                            item: synthetic(key),
+                            params: vec![],
+                            shape: Shape::Record(
+                                ["0", "1"]
+                                    .into_iter()
+                                    .map(|n| super::Field {
+                                        item: synthetic(n),
+                                        ty: IrTy::F64,
+                                    })
+                                    .collect(),
+                            ),
+                        },
+                    )
+                };
+                IrTy::Adt(id, vec![])
+            }
             // ADR 0288: a quantity is a record of its F64 magnitude in SI base
             // units, one ADT per printed unit.
             Ty::Numeric(ast::Numeric::Tensor(dtype, axes)) => {
@@ -1521,6 +1554,77 @@ impl<'a> Builder<'a, '_> {
             return Ok(H::Seq(op, vec![input, self.expr(callback, scope)?]));
         }
         let recv = self.expr(receiver, scope)?;
+        if matches!(name.text.as_str(), "fft" | "ifft" | "rfft")
+            && let Some(Ty::Array(element)) = self.checked.type_at(receiver.span)
+        {
+            let mut args = vec![recv];
+            let fun = match **element {
+                Ty::F64 | Ty::Narrow(ast::Dtype::F32) => {
+                    args.push(Expr::new(
+                        span,
+                        IrTy::Bool,
+                        H::Literal(Literal::Bool(name.text == "rfft")),
+                    ));
+                    if **element == Ty::F64 {
+                        "complex_real_fft"
+                    } else {
+                        "complex_f32_fft"
+                    }
+                }
+                Ty::Numeric(ast::Numeric::Complex(None)) => {
+                    if name.text == "fft" {
+                        "complex_fft"
+                    } else {
+                        "complex_ifft"
+                    }
+                }
+                _ => return Err(unsupported(span, "unit-bearing transform")),
+            };
+            let id = *self
+                .prelude
+                .get(fun)
+                .ok_or(unsupported(span, "transform"))?;
+            return self.prelude_call(span, id, args, scope);
+        }
+        if self.is_complex(&recv.ty) {
+            if matches!(name.text.as_str(), "real" | "imag") {
+                return Ok(H::Field(
+                    Box::new(recv),
+                    FieldId(usize::from(name.text == "imag")),
+                ));
+            }
+            if let Some(&id) = self.prelude.get(&format!("complex_{}", name.text)) {
+                let mut operands = vec![recv];
+                for a in args {
+                    operands.push(self.expr(a, scope)?);
+                }
+                return self.prelude_call(span, id, operands, scope);
+            }
+        }
+        if matches!(recv.ty, IrTy::Tensor(..)) {
+            if name.text == "as_slice" {
+                let data = Expr::new(
+                    span,
+                    IrTy::Array(Box::new(IrTy::F64)),
+                    H::Intrinsic(N::TensorData, vec![recv]),
+                );
+                return Ok(H::Seq(seq::SeqOp::View, vec![data]));
+            }
+            if name.text == "with_data" && args.len() == 1 && matches!(recv.kind, H::Read(_)) {
+                return Ok(H::Intrinsic(
+                    N::TensorFromArray,
+                    vec![self.expr(&args[0], scope)?],
+                ));
+            }
+        }
+        if name.text == "to_f64"
+            && matches!(
+                self.checked.type_at(receiver.span),
+                Some(Ty::Narrow(ast::Dtype::F32))
+            )
+        {
+            return Ok(recv.kind);
+        }
         let scientific = if matches!(recv.ty, IrTy::Tensor(..)) {
             N::from_name(&format!("tensor.{}", name.text))
         } else {
@@ -1897,7 +2001,9 @@ impl<'a> Builder<'a, '_> {
             A::Lit(L::Unit) => H::Literal(Literal::Unit),
             A::Lit(L::Int(i)) => H::Literal(Literal::Int(*i)),
             A::Lit(L::Bool(b)) => H::Literal(Literal::Bool(*b)),
-            A::Lit(L::Float(x)) => H::Literal(Literal::F64(x.to_bits())),
+            A::Lit(L::Float(x) | L::Narrow(ast::Dtype::F32, x)) => {
+                H::Literal(Literal::F64(x.to_bits()))
+            }
             A::Lit(L::Char(c)) => H::Literal(Literal::Char(*c)),
             A::Lit(L::String(t)) => H::Text(t.as_str().to_owned()),
             A::Array(items) => {
@@ -1937,6 +2043,14 @@ impl<'a> Builder<'a, '_> {
                     H::Variant(variant, vec![])
                 }
                 Some(d) => H::Read(self.frame.resolve(d)?.0),
+                None if let Some(L::Float(x) | L::Narrow(ast::Dtype::F32, x)) =
+                    ast::float_limit(&n.text) =>
+                {
+                    H::Literal(Literal::F64(x.to_bits()))
+                }
+                None if n.text == "F64.PI" => {
+                    H::Literal(Literal::F64(std::f64::consts::PI.to_bits()))
+                }
                 None if n.text == "Int.MAX" => H::Literal(Literal::Int(i64::MAX)),
                 None if n.text == "Int.MIN" => H::Literal(Literal::Int(i64::MIN)),
                 _ => return Err(unsupported(span, "variable")),
@@ -1944,12 +2058,28 @@ impl<'a> Builder<'a, '_> {
             A::Binary(op, a, b) => {
                 let a = self.expr(a, scope)?;
                 let b = self.expr(b, scope)?;
-                self.binary(op, a, b, span)?
+                let kind = self.binary(op, a, b, span)?;
+                if matches!(
+                    self.checked.type_at(span),
+                    Some(Ty::Narrow(ast::Dtype::F32))
+                ) {
+                    H::Intrinsic(N::F64ToF32, vec![self.made(span, IrTy::F64, kind)])
+                } else {
+                    kind
+                }
             }
             A::Unary(op, x) if op == "-" || op == "!" => {
                 let x = self.expr(x, scope)?;
                 if op == "-" && matches!(x.ty, IrTy::Tensor(..)) {
                     return Ok(self.made(span, checked_ty?, H::Intrinsic(N::TensorNeg, vec![x])));
+                }
+                if op == "-" && self.is_complex(&x.ty) {
+                    let id = *self
+                        .prelude
+                        .get("complex_neg")
+                        .ok_or(unsupported(span, "complex negation"))?;
+                    let h = self.prelude_call(span, id, vec![x], scope)?;
+                    return Ok(self.made(span, checked_ty?, h));
                 }
                 if op == "-" && self.is_quantity(&x.ty) {
                     let ty = x.ty.clone();
@@ -2057,7 +2187,12 @@ impl<'a> Builder<'a, '_> {
                 let target = hir::Dispatch::Closure(Box::new(self.expr(c, scope)?));
                 self.call(target, args, scope)?
             }
-            A::Call(n, args) if n.type_args.is_empty() && n.text == ast::TUPLE => {
+            A::Call(n, args)
+                if n.type_args.is_empty()
+                    && (n.text == ast::TUPLE
+                        || (self.checked.is_complex_constructor(&n.text)
+                            && self.is_complex(&ty))) =>
+            {
                 let fields = args
                     .iter()
                     .enumerate()
@@ -2801,7 +2936,19 @@ impl<'a> Builder<'a, '_> {
                 let old = self.place(target, name.span, &tys, &index, n);
                 let kind = self.binary(&op[..op.len() - 1], old, rhs, name.span)?;
                 // The evaluator reports an overflow at the target's name.
-                self.made(name.span, tys[n].clone(), kind)
+                let result = self.made(name.span, tys[n].clone(), kind);
+                if matches!(
+                    self.checked.type_at(value.span),
+                    Some(Ty::Narrow(ast::Dtype::F32))
+                ) {
+                    self.made(
+                        name.span,
+                        IrTy::F64,
+                        H::Intrinsic(N::F64ToF32, vec![result]),
+                    )
+                } else {
+                    result
+                }
             }
         };
         for k in (0..n).rev() {
@@ -3706,6 +3853,10 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
+    fn is_complex(&self, t: &IrTy) -> bool {
+        matches!(t,IrTy::Adt(id,_) if self.adts.borrow().adts[id.0].item.name=="@Complex")
+    }
+
     /// Whether `t` is a quantity record (ADR 0288).
     fn is_quantity(&self, t: &IrTy) -> bool {
         let IrTy::Adt(id, _) = t else { return false };
@@ -3761,6 +3912,22 @@ impl<'a> Builder<'a, '_> {
             let ty = self.adts.borrow_mut().user(&prelude::name("Iter"), span)?;
             let ty = IrTy::Adt(ty, vec![IrTy::Int]);
             return self.prelude_typed(span, id, vec![a, b], &ty, ScopeId(0));
+        }
+        if self.is_complex(&a.ty)
+            && self.is_complex(&b.ty)
+            && let Some(method) = match op {
+                "+" => Some("complex_add"),
+                "-" => Some("complex_sub"),
+                "*" => Some("complex_mul"),
+                "/" => Some("complex_divide"),
+                _ => None,
+            }
+        {
+            let id = *self
+                .prelude
+                .get(method)
+                .ok_or(unsupported(span, "complex operator"))?;
+            return self.prelude_call(span, id, vec![a, b], ScopeId(0));
         }
         if self.is_quantity(&a.ty) || self.is_quantity(&b.ty) {
             let result = match self.checked.type_at(span) {
@@ -4156,6 +4323,7 @@ fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
         (IrTy::F64, "ceil", 0) => N::F64Ceil,
         (IrTy::F64, "round", 0) => N::F64Round,
         (IrTy::F64, "trunc", 0) => N::F64Trunc,
+        (IrTy::F64, "to_f32", 0) => N::F64ToF32,
         (IrTy::F64, "sin", 0) => N::F64Sin,
         (IrTy::F64, "cos", 0) => N::F64Cos,
         (IrTy::F64, "tan", 0) => N::F64Tan,

@@ -280,7 +280,10 @@ function scientificMethod(v, op, [a], span) {
   const [m, k] = shape;
   switch (op) {
     case "shape": return array(shape.map(BigInt), span);
-    case "data": return array(data.slice(), span);
+    case "data": return array(data, span);
+    case "with_data":
+      if (a.length !== data.length) fail(span,"SHK-R008","tensor element count mismatch");
+      return tensor(dtype, shape, a);
     case "stop_gradient": return v;
     case "sum": case "mean": {
       const sum = data.reduce((x, y) => x + y, -0);
@@ -454,10 +457,17 @@ function fourierOp(xs, op, span) {
   const n = xs.length;
   if (n < 1 || n > 65536) return bad("FFT length must be from 1 to 65536");
   const inverse = op === "ifft";
-  const first = xs[0];
+  const { lanes, width } = xs[numericLanes] ?? {};
+  const first = lanes ? undefined : xs[0];
   const unit = first?.complex ? first.unit : (first?.unit !== undefined ? first.unit : undefined);
   const re = new Float64Array(n), im = new Float64Array(n);
   for (let i = 0; i < n; i++) {
+    if (lanes) {
+      re[i] = width === 1 ? lanes[i] : lanes[2 * i];
+      im[i] = width === 1 ? 0 : lanes[2 * i + 1];
+      if (!Number.isFinite(re[i]) || !Number.isFinite(im[i])) return bad("non-finite FFT input");
+      continue;
+    }
     const v = xs[i];
     const r = v?.complex ? v.re : (v?.unit !== undefined ? v.value : v);
     const m = v?.complex ? v.im : 0;
@@ -473,6 +483,11 @@ function fourierOp(xs, op, span) {
   if (op === "rfft") {
     im[0] = 0;
     if ((n & 1) === 0) im[n >> 1] = 0;
+  }
+  if (unit === undefined) {
+    const packed = new Float64Array(len * 2);
+    for (let i = 0; i < len; ++i) { packed[2 * i] = re[i]; packed[2 * i + 1] = im[i]; }
+    return variant("Ok", [laneArray(packed, 2, len)], span);
   }
   const out = new Array(len);
   for (let i = 0; i < len; i++) out[i] = makeComplex(re[i], im[i], unit);

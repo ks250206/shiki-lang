@@ -28,8 +28,21 @@ pub(super) fn generate(
             feature: "async function",
         });
     }
-    let mut program = ir::lower_checked_to_core(checked)?;
-    check_portable_subset(&program)?;
+    let mut program = if ast
+        .functions
+        .iter()
+        .any(|f| f.name.text == ir::prelude::function("complex_one"))
+    {
+        ir::lower_checked_to_core_with(checked, ir::Extensions { tests: true })?
+    } else {
+        ir::lower_checked_to_core(checked)?
+    };
+    let narrow = checked.typed_spans().any(|(_, t)| {
+        matches!(t, shiki_interpreter::Ty::Array(e) if matches!(e.as_ref(), shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)))
+    });
+    if !narrow && !program.adts.iter().any(|a| a.item.name == "@Complex") {
+        check_portable_subset(&program)?;
+    }
     let verified = if optimize {
         let mut config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
             span: Span::default(),
@@ -355,7 +368,27 @@ impl Emitter<'_> {
                 v(args[0]),
                 op.xid_bit().unwrap()
             ),
-            Op::Handle(..) | Op::Intrinsic(..) | Op::Literal(Literal::F64(_)) => {
+            Op::Literal(Literal::F64(bits)) => format!("floatFromBits({}n)", *bits as i64),
+            Op::Intrinsic(op, args)
+                if op.name().starts_with("f64.")
+                    || op.name().starts_with("char.")
+                    || matches!(
+                        op.name(),
+                        "str.bytes" | "str.byte" | "str.upper" | "str.lower"
+                    )
+                    || matches!(
+                        op.name(),
+                        "int.to_f64"
+                            | "value.eq"
+                            | "value.cmp"
+                            | "value.text"
+                            | "value.nests"
+                            | "trap.text"
+                    ) =>
+            {
+                format!("numericOp(ctx,{},[{}],{s})", quote(op.name()), list(args))
+            }
+            Op::Handle(..) | Op::Intrinsic(..) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core JS operation",
@@ -384,6 +417,32 @@ impl Emitter<'_> {
             ),
             Op::Not(a) => format!("!{}", v(*a)),
             Op::Call { target, args, .. } => {
+                // Read the typed lanes directly, without reconstructing one
+                // complex object per scalar in the portable FFT prelude.
+                if let Callee::Direct(f) = target
+                    && let Some(name) = self.p.functions[f.0]
+                        .signature
+                        .item
+                        .name
+                        .strip_prefix(ir::prelude::PATH)
+                {
+                    match (name, &args[..]) {
+                        ("::complex_fft", [x]) => {
+                            return Ok(format!("fourierOp({},'fft',{s})", v(*x)));
+                        }
+                        ("::complex_ifft", [x]) => {
+                            return Ok(format!("fourierOp({},'ifft',{s})", v(*x)));
+                        }
+                        ("::complex_real_fft" | "::complex_f32_fft", [x, half]) => {
+                            return Ok(format!(
+                                "fourierOp({},{}?'rfft':'fft',{s})",
+                                v(*x),
+                                v(*half)
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 let call = match target {
                     Callee::Direct(f) => format!("$f{}(ctx", f.0),
                     Callee::Closure(x) => format!("{}(ctx", v(*x)),
@@ -421,7 +480,13 @@ impl Emitter<'_> {
                 let name = quote(&self.adt(t).item.name);
                 let mut fields = fields.clone();
                 fields.sort_by_key(|(id, _)| *id);
-                if self.adt(t).item.name == shiki_syntax::TUPLE {
+                if self.adt(t).item.name == "@Complex" {
+                    format!(
+                        "makeComplex({},{},undefined)",
+                        v(fields[0].1),
+                        v(fields[1].1)
+                    )
+                } else if self.adt(t).item.name == shiki_syntax::TUPLE {
                     let values = fields
                         .iter()
                         .map(|(_, x)| v(*x))
@@ -436,6 +501,9 @@ impl Emitter<'_> {
                         .join(",");
                     format!("record({name},{{{values}}},{s})")
                 }
+            }
+            Op::Field(x, id) if self.adt(self.types[x]).item.name == "@Complex" => {
+                format!("{}.{}", v(*x), if id.0 == 0 { "re" } else { "im" })
             }
             Op::Field(x, id) => format!("{}.fields[{}]", v(*x), self.field(self.types[x], *id)),
             Op::Variant(id, xs) => format!("variant({},[{}],{s})", self.tag(t, *id), list(xs)),

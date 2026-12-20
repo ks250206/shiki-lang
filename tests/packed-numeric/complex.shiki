@@ -1,0 +1,42 @@
+fn main() effects { Console } {
+  let zero = Complex.zero()
+  let one = Complex.one()
+  let i = Complex.i()
+  let x = Complex.from_real(1000.0)
+  assert Complex.from_imag(1.0) == i
+  assert x.exp() == Complex(F64.INFINITY, 0.0)
+  assert x.sinh() == Complex(F64.INFINITY, 0.0)
+  assert x.cosh() == Complex(F64.INFINITY, 0.0)
+  assert Complex.from_polar(F64.INFINITY, 0.0) == Complex(F64.INFINITY, 0.0)
+  assert Complex.from_imag(1000.0).sin().real() == 0.0
+  assert zero.pow(zero) == one
+  assert zero.pow(Complex(0.1, 0.2)) == zero
+  assert zero.pow(Complex.from_real(-2.0)) == Complex(F64.INFINITY, 0.0)
+  assert zero.pow(i).real().is_nan()
+  assert zero.pow(Complex(-1.0, 1.0)).imag().is_nan()
+  assert zero.pow_real(-2.0).imag() == 0.0
+  assert Complex(-4.0, 0.0).sqrt() == Complex(0.0, 2.0)
+  assert Complex(-4.0, -1.0e-200).sqrt().imag() < 0.0
+  assert Complex(-1.0, 0.0).ln().imag() > 3.14
+  assert Complex(-1.0, -1.0e-200).ln().imag() < -3.14
+  let z = Complex(-2.0, 3.0)
+  let r = z.sqrt()
+  assert (r * r).approx_eq(z, 1.0e-12, 1.0e-12)
+  assert z.asin().sin().approx_eq(z, 1.0e-12, 1.0e-12)
+  assert z.acos().cos().approx_eq(z, 1.0e-12, 1.0e-12)
+  assert z.atan().tan().approx_eq(z, 1.0e-12, 1.0e-12)
+  assert z.ln().exp().approx_eq(z, 1.0e-12, 1.0e-12)
+  assert z.pow_real(2.0).approx_eq(z * z, 1.0e-12, 1.0e-12)
+  assert Complex(1000.0, 2.0).tanh() == one
+  assert z.scale(0.5) == Complex(-1.0, 1.5)
+  assert z.norm_sq() == 13.0
+  let (radius, angle) = z.to_polar()
+  assert Complex.from_polar(radius, angle).approx_eq(z, 1.0e-12, 1.0e-12)
+  for s in [1.0e-200, 1.0e200] {
+    let w = Complex(s, -s)
+    let u = w.sqrt()
+    assert (u * u).approx_eq(w, 1.0e-12, 0.0)
+    assert (w * w.inv()).approx_eq(one, 1.0e-12, 1.0e-12)
+  }
+  println(z.norm_sq())
+}

@@ -164,7 +164,65 @@ static int is_niche(U kind) {
 }
 /* `Some(x)` of a null-pointer niche option: decided by the owner alone. */
 static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
+// ADR 0343. Packed pairs own no child Slots. The address of this private
+// descriptor distinguishes a numeric window from a record with the same name.
+static const char complex_lanes[] = "Complex";
+typedef struct { int64_t re, im; } ComplexPair;
+static int pair_storage(Slot v) {
+  return v.owner && v.owner->descriptor == complex_lanes;
+}
+// Core promotes binary32 scalars to binary64. Use four-byte storage
+// whenever the narrowing and widening round trip preserves every bit.
+// A later F64 update may widen the entire allocation exactly once.
+static const char narrow_lanes[] = "@f32";
+static const char wide_lanes[] = "@f64";
+static int real_storage(Slot v) {
+  return v.kind == ARRAY && v.owner &&
+         (v.owner->descriptor == narrow_lanes || v.owner->descriptor == wide_lanes);
+}
+static int fits_narrow(int64_t bits) {
+  double x, y;
+  memcpy(&x, &bits, sizeof(x));
+  if (x > 3.4028234663852886e38 || x < -3.4028234663852886e38)
+    return (uint64_t)bits << 1 == UINT64_C(0xffe0000000000000);
+  y = (double)(float)x;
+  return !memcmp(&x, &y, sizeof(x));
+}
+static size_t lane_width(Slot v) {
+  if (pair_storage(v)) return sizeof(ComplexPair);
+  if (real_storage(v))
+    return v.owner->descriptor == narrow_lanes ? sizeof(float) : sizeof(double);
+  return sizeof(Slot);
+}
+static Slot real_at(Slot v, size_t i) {
+  Slot part = {.kind = FLOAT64};
+  if (v.owner->descriptor == narrow_lanes) {
+    double x = ((const float *)v.ptr)[i];
+    memcpy(&part.word, &x, sizeof(x));
+  } else {
+    part.word = ((const int64_t *)v.ptr)[i];
+  }
+  return part;
+}
+static void write_real(Header *h, size_t i, int64_t bits) {
+  if (h->descriptor == narrow_lanes) {
+    double x;
+    memcpy(&x, &bits, sizeof(x));
+    ((float *)h->fields)[i] = (float)x;
+  } else {
+    ((int64_t *)h->fields)[i] = bits;
+  }
+}
+static Slot pair_part(Slot v, size_t i) {
+  const ComplexPair *p = v.ptr;
+  return (Slot){.kind = FLOAT64, .word = i ? p->im : p->re};
+}
+static Slot pair_at(Slot v, size_t i) {
+  return (Slot){.kind = VARIANT, .owner = v.owner,
+                .ptr = (const ComplexPair *)v.ptr + i, .u.len = 2};
+}
 static U depth(Slot v) {
+  if (v.kind == VARIANT && pair_storage(v)) return 1;
   if (v.kind == NICHE_OPT)
     return v.owner ? v.owner->depth + 1 : 1;
   if (is_niche(v.kind))
@@ -195,6 +253,7 @@ static Slot project(Slot v, size_t i) {
     out.u.len = v.u.len;
     return out;
   }
+  if (v.kind == VARIANT && pair_storage(v)) return pair_part(v, i);
   return v.owner->fields[i];
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {

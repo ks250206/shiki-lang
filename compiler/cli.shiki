@@ -24,6 +24,7 @@ import lower
 import native_clif
 import parser
 import resolve
+import types
 
 fn parent(path: String) -> String {
   let parts = path.replace("\\", "/").split("/")
@@ -285,7 +286,7 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
+  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 
 fn position(text: String, offset: Int) -> (Int, Int) {
@@ -744,7 +745,32 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   // Try the four array kernels first. Retry from the original package
   // with the full prelude if other collection operations also need it.
-  let initial = if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
+  // Consult resolved types so a module, local or struct named Complex
+  // does not request the numeric prelude.
+  let numeric = if bootstrap { false } else {
+    match checked {
+      Some(c) => c.types.iter().any(fn(entry: (resolve.Loc, types.Ty)) {
+        let z = types.Ty.TyNamed("Complex", [types.Ty.TyF64])
+        entry.1 == z || entry.1 == types.Ty.TyArray(z) || entry.1 == types.Ty.TyArray(types.Ty.TyNarrow("F32"))
+      }),
+      None => false,
+    }
+  }
+  // Static shapes stay in the checked types. The CPU and synchronous
+  // JS conversion kernels share an array carrier. GPU retains Tensor IR.
+  let views = !bootstrap && !webgpu && (backend == "native" || backend == "js") && pkg.sources.iter().any(fn(pair: (String, String)) {
+    pair.0 == "std.linalg" || pair.0 == "std.numpy" || pair.1.contains(".as_slice(")
+  }) && match checked {
+    Some(c) => c.types.iter().any(fn(entry: (resolve.Loc, types.Ty)) {
+      match entry.1 { types.Ty.TyNamed("Tensor", _) => true, _ => false }
+    }),
+    None => false,
+  }
+  let initial = if numeric || views {
+    let extra = if views { "\n" + lower.HOST_TENSOR_PRELUDE } else { "" }
+    let lib = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")? + extra)
+    Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
+  } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
     let lib = ("<prelude>", await Fs.read_text("\0parallel-prelude")?)
     Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
   } else { pkg }

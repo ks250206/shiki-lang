@@ -49,7 +49,8 @@ pub fn slot(p: ir.Program, t: ir.Ty) -> Result[Slot, String] {
   match t {
     ir.Ty.Unit => Ok(immediate("Unit", "")),
     ir.Ty.Bool => Ok(immediate("Number", "i8")),
-    ir.Ty.F64 => Ok(immediate("Number", "f64")),
+    // Existing wire and slot ABIs pass rounded scalars in F64 registers.
+    ir.Ty.F32 | ir.Ty.F64 => Ok(immediate("Number", "f64")),
     ir.Ty.Char => Ok(immediate("Number", "i32")),
     ir.Ty.Int => Ok(immediate("Number", "i64")),
     ir.Ty.String => Ok(owned("String", "ptr")),

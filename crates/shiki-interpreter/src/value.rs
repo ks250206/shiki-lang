@@ -1498,6 +1498,19 @@ impl Value {
                             Nested(v).fmt(f)?;
                         }
                     }
+                    crate::array::Buffer::Dense(p) => {
+                        for i in 0..p.len() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            match &p.lanes {
+                                crate::array::Lanes::Complex(v) => {
+                                    write!(f, "Complex({}, {})", v[i][0], v[i][1])?
+                                }
+                                crate::array::Lanes::F32(_) => Nested(&p.item(i)).fmt(f)?,
+                            }
+                        }
+                    }
                     crate::array::Buffer::Nullable(n) => {
                         for i in 0..n.len() {
                             if i > 0 {

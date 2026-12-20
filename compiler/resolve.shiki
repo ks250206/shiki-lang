@@ -718,6 +718,16 @@ pub fn origin(g: Globals, m: Int, text: String) -> (Int, String) {
 
 // Keep Parallel as a receiver until imports, associated functions and
 // local bindings have been resolved. Only the bare namespace is special.
+pub fn complex_path(arena: Array[ast.Expr], e: ast.Expr) -> Bool {
+  match e.kind {
+    Syntax.Expr(ExprKind.Method(n)) if ["zero", "one", "i", "from_real", "from_imag", "from_polar"].contains(n.text) => match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(owner)) => owner.text == "Complex",
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
 pub fn parallel_path(arena: Array[ast.Expr], e: ast.Expr) -> Bool {
   match e.kind {
     Syntax.Expr(ExprKind.Method(n)) if ["map", "filter", "reduce"].contains(n.text) => match arena[e.children[0]].kind {
@@ -1131,7 +1141,7 @@ fn builtin_table(used: Option[Set[String]]) -> (Map[String, Array[Builtin]], Map
     }
     let receiver = name.substring(0, dot).unwrap()
     let method = name.substring(dot + 1, name.len()).unwrap()
-    if fixed.contains(name) || !sig.starts_with("fn(") {
+    if name.starts_with("Complex.") || fixed.contains(name) || !sig.starts_with("fn(") {
       statics = statics.insert(name, types.parse(sig))
       continue
     }

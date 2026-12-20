@@ -247,7 +247,8 @@ fn write_ty(x: ir.Ty) -> String {
     ir.Ty.Int => "\"Int\"",
     ir.Ty.Bool => "\"Bool\"",
     ir.Ty.String => "\"String\"",
-    ir.Ty.F64 => "\"F64\"",
+    // Existing wire and slot ABIs pass rounded scalars in F64 registers.
+    ir.Ty.F32 | ir.Ty.F64 => "\"F64\"",
     ir.Ty.Char => "\"Char\"",
     ir.Ty.Param(a) => tag("Param", a.to_string()),
     ir.Ty.Adt(a, b) => tag("Adt", list([a.to_string(), list(b.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect())])),

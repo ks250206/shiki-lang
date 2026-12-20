@@ -276,6 +276,7 @@ impl Body<'_> {
             N::F64Sub => binary(self, F64Sub),
             N::F64Mul => binary(self, F64Mul),
             N::F64Div => binary(self, F64Div),
+            N::F64ToF32 => self.put([arg(self, 0), F32DemoteF64, F64PromoteF32]),
             N::F64Neg => self.put([arg(self, 0), F64Neg]),
             N::F64Abs => self.put([arg(self, 0), F64Abs]),
             N::F64Sqrt => self.put([arg(self, 0), F64Sqrt]),

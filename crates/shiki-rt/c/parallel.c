@@ -133,7 +133,7 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
         h->len = end - start;
         h->depth = depth(xs);
         for (size_t j = start; j < end; ++j)
-            h->fields[j - start] = retain(w->root, ((const Slot *)xs.ptr)[j]);
+            h->fields[j - start] = retain(w->root, logical_field(xs, j));
         w->root->slots[0] = (Slot){.kind=ARRAY, .owner=h, .ptr=h->fields, .u.len=h->len};
         w->root->slots[1] = retain(w->root, f);
     }
@@ -165,7 +165,7 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
                 for (size_t i = 0; i < width; ++i) {
                     Slot part = workers[i].root->slots[2];
                     for (size_t j = 0; j < part.u.len; ++j)
-                        h->fields[h->len++] = retain(parent, ((const Slot *)part.ptr)[j]);
+                        h->fields[h->len++] = retain(parent, logical_field(part, j));
                 }
                 parent->slots[call->dst] = (Slot){.kind=ARRAY, .owner=h, .ptr=h->fields, .u.len=len};
             }

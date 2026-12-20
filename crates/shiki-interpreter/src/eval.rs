@@ -724,7 +724,7 @@ impl Checked<'_> {
 
     /// Run `f` at compile time with no output and the invariant step
     /// budget.
-    fn quiet_invoke(&self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+    pub(crate) fn quiet_invoke(&self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         let mut sink = std::io::sink();
         Vm {
             globals: &self.globals,
@@ -1452,6 +1452,7 @@ fn value_bytes(val: &Value, budget: &mut usize) -> bool {
             }
             match b {
                 crate::array::Buffer::Values(xs) => xs.iter().all(|v| value_bytes(v, budget)),
+                crate::array::Buffer::Dense(p) => charge(budget, p.len() * (p.charge() - 8)),
                 crate::array::Buffer::Packed(_) => true,
                 crate::array::Buffer::Nullable(n) => {
                     (0..n.len()).all(|i| value_bytes(&n.item(i), budget))
@@ -2321,6 +2322,30 @@ impl Vm<'_> {
                     .map(|v| std::mem::replace(v, Value::Lit(Literal::Unit))),
             );
             return Ok(self.invoke_at(f, call_args, span)?);
+        }
+        // Library callers can evaluate checked ASTs without going through
+        // CLI linking. Use exactly the same checked elementary functions.
+        if matches!(&base, Value::Data(d) if d.spec == Numeric::Complex(None))
+            && crate::prelude::COMPLEX_METHODS.contains(&op)
+        {
+            static SOURCE: std::sync::LazyLock<shiki_syntax::Program> =
+                std::sync::LazyLock::new(|| {
+                    shiki_syntax::parse_file(crate::ir::prelude::COMPLEX, 0)
+                        .expect("numeric prelude")
+                });
+            thread_local! {
+                static CHECKED: crate::Checked<'static> = crate::check(&SOURCE).expect("checked numeric prelude");
+            }
+            let name = format!("complex_{op}");
+            let f = SOURCE
+                .functions
+                .iter()
+                .find(|f| f.name.text == name)
+                .expect("numeric method");
+            let mut values = Vec::with_capacity(args.len() + 1);
+            values.push(base);
+            values.extend_from_slice(args);
+            return Ok(CHECKED.with(|checked| checked.quiet_invoke(f, values))?);
         }
         if !self.globals.identities.is_empty()
             && let Some(identity) = self.globals.identities.get(&name.span)
@@ -3375,6 +3400,31 @@ impl Vm<'_> {
     fn array_expr(&mut self, items: &[Expr], span: Span, env: &mut Env) -> Eval {
         if self.globals.constant_arrays.contains(&span) {
             return self.constant_array(items, span, env);
+        }
+        // Construct ordinary complex literals straight into the destination.
+        // Keep step accounting, debugging and tracked/unit operands on the
+        // general path. Evaluate each component exactly once, left to right.
+        #[cfg(not(target_family = "wasm"))]
+        let observing = self.control.debugger.is_some();
+        #[cfg(target_family = "wasm")]
+        let observing = false;
+        if !observing && self.fuel.is_none() && !items.is_empty()
+            && items.iter().all(|x|matches!(&x.kind, ExprKind::Call(c, a) if self.globals.complex_constructor(&c.text) && a.len()==2)) {
+            let mut pairs = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let ExprKind::Call(_, args) = &item.kind else { unreachable!() };
+                let re = self.expr(&args[0],env)?;
+                let im = self.expr(&args[1],env)?;
+                if let (Value::Lit(Literal::Float(x)),Value::Lit(Literal::Float(y))) = (&re,&im) {
+                    pairs.push([*x,*y]);
+                } else {
+                    let mut values: Vec<_> = pairs.into_iter().map(|[x,y]|crate::science::complex(&[Value::Lit(Literal::Float(x)), Value::Lit(Literal::Float(y))])).collect();
+                    values.push(crate::science::complex(&[re,im]));
+                    for rest in &items[i+1..] { values.push(self.expr(rest,env)?); }
+                    return Ok(Value::array(values,span)?);
+                }
+            }
+            return Ok(Value::Array(crate::array::Buffer::dense(crate::array::Lanes::Complex(pairs)),1));
         }
         let values = items
             .iter()

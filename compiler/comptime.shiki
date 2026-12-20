@@ -1229,7 +1229,7 @@ fn constant(st: St, i: Int, site: Span) -> Result[(St, Constant), Diagnostic] {
   Ok((st, value))
 }
 
-fn float_limit(name: String) -> Option[F64] {
+pub fn float_limit(name: String) -> Option[F64] {
   match name {
     "F64.MAX" => Some(1.7976931348623157e308),
     "F64.MIN" => Some(-1.7976931348623157e308),

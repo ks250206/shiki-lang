@@ -124,6 +124,9 @@ static size_t logical_len(Slot v) {
   return width ? width * tree_size(v.owner->fields[0]) : v.u.len;
 }
 static Slot logical_field(Slot v, size_t i) {
+  if (real_storage(v)) return real_at(v, i);
+  if (pair_storage(v) && v.kind == ARRAY) return pair_at(v, i);
+  if (pair_storage(v) && v.kind == VARIANT) return pair_part(v, i);
   int width = tree_width(v);
   if (!width) return ((const Slot *)v.ptr)[i];
   Slot t = v.owner->fields[0];
@@ -256,7 +259,7 @@ static int show(Sink *file, Slot root) {
         put_string(": ", file);
         c->name += strlen(c->name) + 1;
       }
-      Cursor child = {((const Slot *)v.ptr)[k], 0, NULL};
+      Cursor child = {logical_field(v, k), 0, NULL};
       stack[++top] = child;
       continue;
     }

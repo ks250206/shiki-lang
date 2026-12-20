@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #[cfg(not(target_family = "wasm"))]
 mod allocations;
 #[cfg(not(target_family = "wasm"))]
@@ -21,6 +22,7 @@ mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 mod notebook;
+mod numeric_methods;
 mod parallel;
 mod pipeline;
 #[cfg(target_family = "wasm")]
@@ -2423,6 +2425,7 @@ fn load_snapshot(
     // SIMD normalization type-checks the entire program, so nested task
     // operations must already be direct async calls (ADRs 0323 and 0328).
     let mut program = shiki_interpreter::prepare_host(program);
+    numeric_methods::prepare(&mut program, sources)?;
     if shiki_interpreter::simd::uses(&program) {
         let file = sources.len();
         sources.push((
@@ -2470,6 +2473,8 @@ fn execute(
     let library = cmd == "build"
         && bindings.is_none()
         && matches!(target, Some("wit" | "component" | "browser"));
+    let wasm_package =
+        matches!(cmd, "build" | "run") && matches!(target, Some("wasm" | "wasm-gc") | None);
     let mut diagnostics = LoadReport {
         library: library.then(Vec::new),
         ..Default::default()
@@ -2482,11 +2487,14 @@ fn execute(
         project,
         sources,
         wasmgc
+            || (matches!(target, Some("native" | "js"))
+                && numeric_methods::needs_array_prelude(&entry))
             || target == Some("gpu")
                 && cfg!(feature = "gpu")
                 && pipeline::requested() != pipeline::Requested::Legacy,
         entry,
-        (all || watching || library || target == Some("wasip2")).then_some(&mut diagnostics),
+        (all || watching || library || wasm_package || target == Some("wasip2"))
+            .then_some(&mut diagnostics),
     );
     // Keep only physical inputs in the polling set. Hidden prelude
     // modules and generated default helpers do not exist on disk.
@@ -2647,7 +2655,25 @@ fn execute(
     };
     #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
-        let bytes = pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?;
+        let numeric = diagnostics
+            .modules
+            .iter()
+            .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy"))
+            || sources.iter().any(|(p, _)| p == "<complex>")
+            || checked.typed_spans().any(|(_, t)| {
+                matches!(t, shiki_interpreter::Ty::Array(e) if matches!(e.as_ref(), shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)))
+            });
+        let bytes = if numeric
+            && bindings.is_none()
+            && pipeline::requested() != pipeline::Requested::Legacy
+        {
+            let bytes = backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules)
+                .map_err(located)?;
+            pipeline::enter_direct(cmd, "wasm-gc");
+            bytes
+        } else {
+            pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?
+        };
         if cmd == "run" {
             backend::wasmgc::run(&bytes).map_err(located)?;
         } else {

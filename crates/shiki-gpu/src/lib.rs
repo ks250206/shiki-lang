@@ -2,6 +2,7 @@
 //! intermediate buffers, the reverse tape and Core callbacks. Share the
 //! interpreter's fixed kernels, validation and VM with the in-process CLI.
 #![cfg(not(target_family = "wasm"))]
+#![recursion_limit = "256"]
 
 use shiki_interpreter::{gpu, ir};
 use shiki_syntax::{Diagnostic, Fallible, Span};

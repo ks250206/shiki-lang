@@ -12,12 +12,50 @@ use std::sync::Arc;
 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
 use crate::gpu::Values;
 #[cfg(not(all(feature = "gpu", not(target_family = "wasm"))))]
-type Values = Vec<f64>;
+type Values = HostValues;
+
+/// Row-major F64 lanes, also the widened (already rounded) elements
+/// exposed by Tensor[F32, ...]. The GPU uses this as its host mirror.
+#[derive(Clone)]
+pub struct HostValues(pub Arc<crate::array::Packed>);
+impl From<Vec<f64>> for HostValues {
+    fn from(xs: Vec<f64>) -> Self {
+        let mut p = crate::array::Packed::empty(crate::array::Kind::Float);
+        p.data = xs.into_iter().map(f64::to_bits).collect();
+        Self(Arc::new(p))
+    }
+}
+impl std::ops::Deref for HostValues {
+    type Target = [f64];
+    fn deref(&self) -> &[f64] {
+        let words = &self.0.data;
+        const {
+            assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<f64>());
+        }
+        // SAFETY: both elements are 8 bytes, the alignment is checked
+        // above and every bit pattern is an IEEE-754 value. The slice
+        // borrows immutable Arc storage. Array writes use make_mut.
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
+    }
+}
+impl std::fmt::Debug for HostValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self[..].fmt(f)
+    }
+}
+impl PartialEq for HostValues {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+impl HostValues {
+    pub fn packed(&self) -> Arc<crate::array::Packed> {
+        self.0.clone()
+    }
+}
 
 pub(super) fn storage(values: Vec<f64>) -> Values {
-    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
-    let values = values.into();
-    values
+    values.into()
 }
 
 #[derive(Clone)]
@@ -211,6 +249,19 @@ pub fn construct(spec: Numeric, input: V, csv: bool, s: Span) -> Fallible<V> {
                 return Err(error(s, "tensor element count mismatch"));
             }
             match &xs {
+                crate::array::Buffer::Packed(p)
+                    if p.kind == crate::array::Kind::Float
+                        && matches!(spec, Numeric::Tensor(Dtype::F64, _)) =>
+                {
+                    let values = HostValues(p.clone());
+                    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+                    let values = values.into();
+                    Ok(V::Data(Arc::new(Data {
+                        spec,
+                        values,
+                        nodes: None,
+                    })))
+                }
                 crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Float => Ok(data(
                     spec,
                     p.data.iter().map(|&w| f64::from_bits(w)).collect(),
@@ -627,11 +678,17 @@ impl Data {
             ad::unsupported();
         }
         Ok(match op {
-            "data" => {
-                if self.nodes.is_none() {
-                    V::packed_floats(v.to_vec())
+            "with_data" => return construct(self.spec.clone(), args[0].clone(), false, s),
+            "data" | "as_slice" => {
+                let array = if self.nodes.is_none() {
+                    V::Array(crate::array::Buffer::Packed(v.packed()), 1)
                 } else {
                     V::array((0..v.len()).map(|i| self.element(i)).collect(), s)?
+                };
+                if op == "as_slice" {
+                    crate::views::method(&array, op, &[], s)?
+                } else {
+                    array
                 }
             }
             "stop_gradient" => V::Data(Arc::new(Self {
@@ -1021,7 +1078,17 @@ pub(crate) fn fourier(xs: &crate::array::Buffer, op: &str, span: Span) -> Fallib
         return V::variant("Ok", vec![V::array(output, span)?], span);
     }
     let mut buffer = Vec::with_capacity(xs.len());
-    let unit = if let crate::array::Buffer::Packed(p) = xs
+    let unit = if let crate::array::Buffer::Dense(d) = xs {
+        use crate::array::Lanes;
+        match &d.lanes {
+            Lanes::Complex(v) => buffer.extend(v.iter().map(|&[re, im]| (re, im))),
+            Lanes::F32(v) => buffer.extend(v.iter().map(|&x| (f64::from(x), 0.))),
+        }
+        if buffer.iter().any(|(a, b)| !a.is_finite() || !b.is_finite()) {
+            return bad("non-finite FFT input");
+        }
+        None
+    } else if let crate::array::Buffer::Packed(p) = xs
         && p.kind == crate::array::Kind::Float
     {
         for &w in &p.data {
@@ -1074,6 +1141,14 @@ pub(crate) fn fourier(xs: &crate::array::Buffer, op: &str, span: Span) -> Fallib
         if xs.len().is_multiple_of(2) {
             buffer[xs.len() / 2].1 = 0.;
         }
+    }
+    if unit.is_none() {
+        let lanes = crate::array::Lanes::Complex(buffer.into_iter().map(|(a, b)| [a, b]).collect());
+        return V::variant(
+            "Ok",
+            vec![V::Array(crate::array::Buffer::dense(lanes), 1)],
+            span,
+        );
     }
     let output = buffer
         .into_iter()

@@ -1,4 +1,6 @@
 //! Shiki reference implementation. Execution is only exposed on checked programs.
+// GPU-backed numeric buffers participate in Send/Sync checks for scoped workers.
+#![recursion_limit = "256"]
 mod affine;
 mod array;
 mod autodiff;

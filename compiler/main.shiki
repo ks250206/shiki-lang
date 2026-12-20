@@ -53,6 +53,9 @@ import resolve
 
 fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
+    if args.get(2) == Some("--gc") {
+      return wasmgc.generate(sources, "")
+    }
     return wasmgc.generate_wasi(sources, files, files, "")
   }
   testing.wasi_bench(sources, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "")

@@ -385,3 +385,39 @@ fn tensor_layers_refuse_an_adapter_without_shader_f64() {
         .success()
     );
 }
+
+/// The fixtures assert intermediate values so that identical formatting
+/// cannot hide a wrong root, a rounded lane or a view that lost its owner.
+#[test]
+fn packed_numeric_targets() {
+    for (name, output) in [
+        ("complex", "13\n"),
+        ("shadow", "42\n"),
+        (
+            "arrays",
+            "[Complex(2, 0), Complex(0, -1), Complex(2, -3), Complex(0, 0)]\n[1, 2, 3, 4]\n",
+        ),
+        ("matrix", "[1, 2, 3, 4]\n"),
+        ("large", "90000\n"),
+        ("narrow", "[2.5, 6, -9]\n"),
+    ] {
+        let source = fs::read_to_string(format!(
+            "{}/../../tests/packed-numeric/{name}.shiki",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        for target in ["interpreter", "native", "js", "wasm-gc", "wasm"] {
+            let out = sample(&source, target);
+            assert!(
+                out.status.success(),
+                "{name} on {target}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                output,
+                "{name} on {target}"
+            );
+        }
+    }
+}
