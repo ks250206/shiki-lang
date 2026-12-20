@@ -1,0 +1,15 @@
+fn main() effects { Console } {
+  println(0.1f32)
+  println(1.0f32 / 3.0f32)
+  println([0.1f32, 0.2f32, 0.3f32])
+  println(f"{0.1f32}")
+  println(Some(0.1f32))
+  let ok: Result[F32, String] = Ok(0.1f32)
+  println(ok)
+  println([Some(0.2f32)])
+  println((0.3f32).to_string())
+  println([0.1f32, 0.2f32].as_slice())
+  println([0.33325195f32.to_f64()])
+  println([1.0e-7f32, -0.0f32])
+  println([1.0e-6f32, 2097152.25f32, 0.000244140625f32, 41538708.0f32])
+}

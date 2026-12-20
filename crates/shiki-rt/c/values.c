@@ -1,6 +1,6 @@
 // These operations see only values of the same verified, closed Core type.
 // Traverse aggregates iteratively, including the optimized Option/Result slots.
-static int value_compare(Slot a, Slot b, int64_t *answer) {
+static int value_compare(Slot a, Slot b, int ordering, int64_t *answer) {
   typedef struct { Slot a, b; size_t at, count; } Pair;
   size_t top = 0, cap = 0;
   Pair *stack = NULL;
@@ -9,7 +9,20 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
     int wrapped = a.kind == INLINE || is_niche(a.kind) || a.kind == NICHE_OPT;
     if (a.kind == NICHE_OPT || b.kind == NICHE_OPT) {
       cmp = (a.owner != NULL) - (b.owner != NULL);
-    } else if (a.kind == TEXT) {
+    } else if (is_real(a) && is_real(b)) {
+      double x, y;
+      memcpy(&x, &a.word, sizeof x);
+      memcpy(&y, &b.word, sizeof y);
+      // Sorting follows cmp_f64. Equality keeps IEEE NaN and zero semantics.
+      if (ordering && (isnan(x) || isnan(y)))
+        cmp = !!isnan(x) - !!isnan(y);
+      else if (ordering && x == 0 && y == 0)
+        cmp = !!signbit(y) - !!signbit(x);
+      else
+        cmp = x == y ? 0 : x < y ? -1 : 1;
+    } else if (a.kind == TENSOR) {
+      cmp = 0; // descriptor addresses are not part of the value
+    } else if (a.kind == TEXT || a.kind == OCTETS) {
       size_t n = a.u.len < b.u.len ? a.u.len : b.u.len;
       cmp = n ? memcmp(a.ptr, b.ptr, n) : 0;
       if (!cmp) cmp = (a.u.len > b.u.len) - (a.u.len < b.u.len);
@@ -22,7 +35,7 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
       b = project(b, 0);
       continue;
     }
-    if (a.kind == ARRAY || a.kind == RECORD || a.kind == VARIANT) {
+    if (a.kind == TENSOR || a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
       if (top == cap) {
         cap = cap ? 2 * cap : 8;
         Pair *next = realloc(stack, cap * sizeof(Pair));

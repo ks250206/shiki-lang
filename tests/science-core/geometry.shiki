@@ -1,0 +1,93 @@
+import std.geometry as geo
+import std.math
+
+fn rotations() -> Result[Unit, String] {
+  let z = geo.vec3(0.0, 0.0, 1.0)
+  let half_turn = geo.rodrigues_rotation(z, math.pi())?
+  let q = geo.from_rotation_matrix(half_turn)?
+  let r = geo.slerp(geo.identity_quaternion(), q, 0.5)?
+  let m = geo.to_rotation_matrix(r)?
+  assert m.mul_vec3(geo.vec3(1.0, 0.0, 0.0)).distance(geo.vec3(0.0, 1.0, 0.0)) < 1.0e-10
+  assert m.matmul(m.inv()?).is_close(geo.mat3_identity(), math.CloseOptions { abs_tol: 1e-12, rel_tol: 1e-12 })?
+  let t = geo.transform3d(r, z)?
+  let point = geo.vec3(1.0, -2.0, 4.0)
+  assert t.inverse()?.compose(t)?.apply(point)?.distance(point) < 1.0e-10
+  assert geo.from_rotation_matrix(geo.mat3_diagonal(1.0, 1.0, -1.0)).is_err()
+  Ok(())
+}
+
+fn convex_hulls() -> Result[Unit, String] {
+  let mut p = [geo.vec3(0.0, 0.0, 0.0)]
+  for i in [0.0, 1.0] {
+    for j in [0.0, 1.0] {
+      for k in [0.0, 1.0] {
+        p = p.push(geo.vec3(i, j, k))
+      }
+    }
+  }
+  let h = geo.convex_hull_3d(p.push(geo.vec3(0.3, 0.3, 0.3)))?
+  assert h.vertices.len() == 8 && h.faces.len() == 12
+  assert (h.volume - 1.0).abs() < 1e-12 && (h.area - 6.0).abs() < 1e-12
+  assert geo.convex_hull_3d(p.slice(0, 5).unwrap_or([])).is_err()
+  Ok(())
+}
+
+fn conversions() -> Result[Unit, String] {
+  let v = geo.vec3(1.0, -2.0, 3.0)
+  let (r, theta, phi) = geo.cartesian_to_spherical(v)
+  assert geo.spherical_to_cartesian(r, theta, phi).distance(v) < 1e-12
+  let (rho, angle, z) = geo.cartesian_to_cylindrical(v)
+  assert geo.cylindrical_to_cartesian(rho, angle, z).distance(v) < 1e-12
+  let q = geo.from_euler_zyx(0.3, 0.1, 0.4)
+  assert q.rotate_vec3(v)?.distance(geo.to_rotation_matrix(q)?.mul_vec3(v)) < 1e-12
+  assert geo.lower_hull([0.0, 2.0, 1.0, 1.0], [1.0, 1.0, 2.0, 0.0])? == [0, 3, 1]
+  assert geo.lower_hull([1.0], []).is_err()
+  Ok(())
+}
+
+fn scaled_quaternion() -> Result[Unit, String] {
+  let large = geo.quaternion(1.5e308, 0.0, 0.0, 1.5e308)
+  assert (large.mul(geo.inverse_quaternion(large)?).w - 1.0).abs() < 1e-12
+  let q = geo.quaternion(1e308, 0.0, 0.0, 1e308)
+  let x = geo.vec3(1.0, 0.0, 0.0)
+  assert q.rotate_vec3(x)?.distance(geo.vec3(0.0, 1.0, 0.0)) < 1e-12
+  Ok(())
+}
+
+fn antipodal_slerp() -> Result[Unit, String] {
+  let q = geo.slerp(geo.identity_quaternion(), geo.quaternion(-1.0, 0.0, 0.0, 0.0), 0.5)?
+  assert q.w == 1.0
+  Ok(())
+}
+
+fn zero_axis() -> Result[Unit, String] {
+  let origin = geo.vec3(0.0, 0.0, 0.0)
+  assert geo.rodrigues_rotation(origin, 1.0).is_err()
+  assert geo.cartesian_to_spherical(origin) == (0.0, 0.0, 0.0)
+  Ok(())
+}
+
+fn tetrahedron() -> Result[Unit, String] {
+  let hull = geo.convex_hull_3d([geo.vec3(0.0, 0.0, 0.0), geo.vec3(1.0, 0.0, 0.0),
+    geo.vec3(0.0, 1.0, 0.0), geo.vec3(0.0, 0.0, 1.0)])?
+  assert hull.faces.len() == 4 && (hull.volume - 1.0 / 6.0).abs() < 1e-12
+  Ok(())
+}
+
+fn collinear_lower_hull() -> Result[Unit, String] {
+  assert geo.lower_hull([3.0, 1.0, 2.0], [3.0, 1.0, 2.0])? == [1, 0]
+  assert geo.lower_hull([], [])?.is_empty()
+  Ok(())
+}
+
+fn main() effects { Console } {
+  rotations().unwrap()
+  convex_hulls().unwrap()
+  conversions().unwrap()
+  scaled_quaternion().unwrap()
+  antipodal_slerp().unwrap()
+  zero_axis().unwrap()
+  tetrahedron().unwrap()
+  collinear_lower_hull().unwrap()
+  println("ok")
+}

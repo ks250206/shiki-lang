@@ -1,0 +1,107 @@
+import std.plot as p
+import std.plot.export as ex
+import std.plot.export.fonts
+import std.plot.export.svg as svg_reader
+import std.plot.export.truetype as tt
+import std.color
+import std.bytes
+import std.compress
+
+// Each component is a 6-byte translation to the origin. Both the recursion
+// and total visit limits must fire even when the leaves have no contours.
+fn composite(data: bytes.Bytes, at: Int, id: Int, n: Int) -> Result[bytes.Bytes, String] {
+  let mut block = [255, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+  for i in 0..<n {
+    block = block.concat([0, if i + 1 == n { 2 } else { 34 }, 0, id, 0, 0])
+  }
+  Ok(data.slice(0, at)?.concat(bytes.from_array(block)?).concat(data.slice(at + block.len(), data.len())?))
+}
+
+fn check_fonts() -> Result[Unit, String] {
+  let data = compress.unzlib_bytes(fonts.bundled(false)?.packed)?
+  let sub = tt.subset(false, "ÅÅ")?
+  assert sub.glyphs.len() == 1 && sub.length < data.len()
+  assert tt.load(data, "AAA")?.glyphs.len() == 1
+  // Plate Sans Regular cmap at 1212. Replace Unicode BMP and Windows BMP
+  // with the variation-sequence and symbol encodings, keeping format 4.
+  let bad = data.to_buf().set(1219, 5)?.set(1227, 0)?.to_bytes()
+  assert tt.load(bad, "A").is_err()
+  assert tt.load(data.slice(0, 100)?, "A").is_err()
+  // A (gid 34) references itself. a -> 17 b -> 289 spaces is shallow.
+  let cycle = composite(data, 4522, 34, 1)?
+  assert tt.load(cycle, "A") == Err("nested composite glyph limit")
+  let tree = composite(composite(data, 6608, 67, 17)?, 6752, 1, 17)?
+  assert tt.load(tree, "a") == Err("composite glyph visit limit")
+  Ok(())
+}
+
+fn check_scene() -> Result[Unit, String] {
+  let x = p.Axis { label: "x", low: 3.0, high: 1.0, intervals: 2 }
+  let y = p.Axis { label: "y", low: 4.0, high: 0.0, intervals: 2 }
+  let fit = p.line("Fit", ("", [1.0, 3.0]), ("", [2.0, 2.0]))
+  let err = p.error_bars(fit, [1.0, 1.0], [3.0, 3.0])
+  let inverted = p.axes(x, y, [err])
+  let constant = p.panel_axes(p.auto_panel("x", "y", [fit], false, false)?)
+  assert constant.y.low < 2.0 && constant.y.high > 2.0
+  let flat = p.line("zero", ("", [1.0, 3.0]), ("", [0.0, 0.0]))
+  let zero = p.panel_axes(p.auto_panel("x", "d", [flat], false, false)?)
+  let page = p.residual_scene("Li^{+} O_{2}", p.nature_single(), constant, zero)?
+  let svg = page.to_svg()?
+  assert svg.contains("baseline-shift") && svg.contains("clip-path")
+  assert !svg.contains("NaN") && !svg.contains("Infinity")
+  assert p.nature_double().width_mm == 183.0 && page.width_mm == 89.0
+  assert p.acs_single().width_mm == 84.7 && p.acs_double().width_mm == 177.8
+  let field = p.Field { rows: 1, columns: 2, z: [3.0, 3.0], heat: true, levels: [], colors: p.colormap(color.viridis, 3)?, colorbar: true }
+  let heat = p.Axes { field: Some(field), ..inverted }
+  let grid = p.scene("", p.acs_double(), [p.tile(heat), p.tile(inverted)])?
+  assert grid.to_svg()?.contains("data:image/png;base64,")
+  let bars = p.bar("b", ("", [1.0, 2.0]), ("", [2.0, 3.0]))
+  for b in [true, false] {
+    let a = p.axes(x, if b { y } else { x }, [p.trace(bars)])
+    let log = p.Axes { log_x: b, log_y: !b, ..a }
+    assert p.scene("", p.nature_single(), [p.tile(log)]).is_err()
+  }
+  assert p.compute_nice_ticks(0.0, 10.0, 6, 4).major.len() == 6
+  assert p.choose_y_multiplier(100000.0).1 == 5
+  assert p.xml_escape(1.to_char().unwrap().to_string()) == "�"
+  let attack = "'/><script>&\""
+  let label = p.text(p.translate(1.0, 2.0), attack, 8.0, attack, attack, true, color.rgba(0.0, 0.0, 0.0, 1.0)?)
+  let unsafe_page = p.Scene { title: attack, marks: [label], ..page }
+  let escaped = unsafe_page.to_svg()?
+  assert !escaped.contains("<script>") && escaped.split("&apos;/&gt;&lt;script&gt;&amp;&quot;").len() == 5
+  assert ex.parse_svg("<svg><script/></svg>").is_err()
+  let source = "<svg width='25.4mm' height='25.4mm' viewBox='0 0 72 72'><rect width='72' height='72' fill='#123456'/></svg>"
+  // The importer charges expanded output across elements, including text,
+  // strokes, repeated closing points, sampled arcs and all 32 gradient rings.
+  let path = source.replace("</svg>", "<path stroke='black' d='M0 0 A1 1 0 1 0 2 0 Z'/><text>A</text></svg>")
+  assert svg_reader.parse_limited(path, 4, 33)?.marks.len() == 4
+  assert svg_reader.parse_limited(path, 3, 33) == Err("SVG mark limit exceeded")
+  assert svg_reader.parse_limited(path, 4, 32) == Err("SVG point limit exceeded")
+  let gradient = "<defs><radialGradient id='g'><stop offset='0' stop-color='white'/><stop offset='1' stop-color='black'/></radialGradient></defs>"
+  let rings = source.replace("</svg>", gradient + "<circle r='2' fill='url(#g)'/></svg>")
+  assert svg_reader.parse_limited(rings, 33, 805)?.marks.len() == 33
+  assert svg_reader.parse_limited(rings, 32, 805) == Err("SVG mark limit exceeded")
+  assert svg_reader.parse_limited(rings, 33, 804) == Err("SVG point limit exceeded")
+  let units = ex.parse_svg(source.replace("</svg>", "<text x='2' y='12' font-size='10'>cm⁻¹ m⁻²</text></svg>"))?
+  if let p.Label(label) = units.marks[1] {
+    assert label.spans.len() == 4
+    assert label.spans[1].text == "−1" && label.spans[3].text == "−2"
+    assert label.spans[1].rise > 0.0 && label.spans[1].size < label.spans[0].size
+  } else { return Err("missing unit label") }
+  assert ex.pdf(units)?.len() > 0
+  let rect = ex.parse_svg(source)?
+  assert rect.marks.len() == 1
+  let im = ex.rasterize(rect, 72)?
+  assert im.width == 72 && im.height == 72 && im.dpi_x == 72.0
+  assert im.data.slice(0, 3)?.to_array() == [18, 52, 86]
+  assert p.scene_svg(p.Scene { width_mm: -1.0, ..page }).is_err()
+  assert p.scene_svg(p.Scene { marks: [p.EndClip], ..page }).is_err()
+  assert ex.rasterize(page, 0).is_err()
+  assert ex.rasterize(page, 2400).is_err()
+  Ok(())
+}
+
+fn main() {
+  check_scene().unwrap()
+  check_fonts().unwrap()
+}

@@ -208,16 +208,18 @@ impl<'de> Deserializer<'de> for &mut Reader<'de> {
 mod tests {
     use super::*;
     #[test]
-    fn tensor_tags_are_append_only_and_intrinsics_are_named() {
+    fn type_tags_are_append_only_and_intrinsics_are_named() {
         use shiki_interpreter::ir::{IrTy, intrinsic::Intrinsic};
         let mut r = Reader {
-            bytes: b"\x0f\x03F32\x02\x02\x03\x0dtensor.matmul",
+            bytes: b"\x0f\x03F32\x02\x02\x03\x10\x11\x0dtensor.matmul",
             depth: 0,
         };
         assert_eq!(
             IrTy::deserialize(&mut r).unwrap(),
             IrTy::Tensor("F32".into(), vec![2, 3])
         );
+        assert_eq!(IrTy::deserialize(&mut r).unwrap(), IrTy::Octets);
+        assert_eq!(IrTy::deserialize(&mut r).unwrap(), IrTy::F32);
         assert_eq!(
             Intrinsic::deserialize(&mut r).unwrap(),
             Intrinsic::TensorMatmul

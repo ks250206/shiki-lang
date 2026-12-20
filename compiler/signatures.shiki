@@ -157,6 +157,31 @@ pub fn table() -> Array[String] {
     "Char.to_lower => fn() -> String",
     "Char.to_string => fn() -> String",
     "Char.to_upper => fn() -> String",
+    "Complex.from_imag => fn(F64) -> Complex[F64]",
+    "Complex.from_polar => fn(F64, F64) -> Complex[F64]",
+    "Complex.from_real => fn(F64) -> Complex[F64]",
+    "Complex.i => fn() -> Complex[F64]",
+    "Complex.one => fn() -> Complex[F64]",
+    "Complex.zero => fn() -> Complex[F64]",
+    "Complex[F64].acos => fn() -> Complex[F64]",
+    "Complex[F64].approx_eq => fn(Complex[F64], F64, F64) -> Bool",
+    "Complex[F64].asin => fn() -> Complex[F64]",
+    "Complex[F64].atan => fn() -> Complex[F64]",
+    "Complex[F64].cos => fn() -> Complex[F64]",
+    "Complex[F64].cosh => fn() -> Complex[F64]",
+    "Complex[F64].exp => fn() -> Complex[F64]",
+    "Complex[F64].inv => fn() -> Complex[F64]",
+    "Complex[F64].ln => fn() -> Complex[F64]",
+    "Complex[F64].norm_sq => fn() -> F64",
+    "Complex[F64].pow => fn(Complex[F64]) -> Complex[F64]",
+    "Complex[F64].pow_real => fn(F64) -> Complex[F64]",
+    "Complex[F64].scale => fn(F64) -> Complex[F64]",
+    "Complex[F64].sin => fn() -> Complex[F64]",
+    "Complex[F64].sinh => fn() -> Complex[F64]",
+    "Complex[F64].sqrt => fn() -> Complex[F64]",
+    "Complex[F64].tan => fn() -> Complex[F64]",
+    "Complex[F64].tanh => fn() -> Complex[F64]",
+    "Complex[F64].to_polar => fn() -> (F64, F64)",
     "Deque[T].back => fn() -> Option[T]",
     "Deque[T].front => fn() -> Option[T]",
     "Deque[T].get => fn(Int) -> Option[T]",
@@ -1012,3 +1037,7 @@ pub fn table() -> Array[String] {
     "U8.wrapping_sub => fn(U8) -> U8",
   ]
 }
+
+// ADR 0342. Associated functions and methods are checked against the
+// declarations of std.octets. Only these names are imported implicitly.
+pub fn octet_types() -> Array[String] { ["Bytes", "ByteBuf"] }

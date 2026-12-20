@@ -1,0 +1,47 @@
+import std.plot.export as ex
+import std.plot as p
+import std.color
+import std.bytes
+import std.image
+
+fn draw() -> Result[p.Scene, String] {
+  let a = p.Axis { label: "Time", low: 0.0, high: 4.0, intervals: 4 }
+  let d = p.line("Fit Å", ("s", [1.0, 2.0, 3.0]), ("", [1.0, 2.0, 1.0]))
+  let trace = p.band(d, [0.5, 1.5, 0.5], [1.5, 2.5, 1.5])
+  let f = p.Field { rows: 2, columns: 2, z: [0.0, 1.0, 2.0, 3.0], heat: true, levels: [1.5], colors: p.colormap(color.viridis, 8)?, colorbar: true }
+  let axes = p.Axes { field: Some(f), ..p.axes(a, a, [trace]) }
+  let page = p.scene("Li^{+} O_{2}", p.nature_double(), [p.tile(axes)])?
+  let pixels = bytes.from_array([255, 0, 0, 255, 0, 0, 255, 128])?
+  let im = image.from_bytes(2, 1, image.Rgba8, pixels)?
+  let logo = p.image_tile(p.Rect { x: 6.0, y: 3.0, w: 10.0, h: 4.0 }, im)?
+  Ok(p.Scene { marks: page.marks.push(logo), ..page })
+}
+
+async fn main() -> Result[Unit, String] effects { Console, Async, FileSystem } {
+  let page = draw()?
+  for name in ["svg", "eps", "pdf"] {
+    let file = "wide." + name
+    let data = ex.encode(page, ex.format(file)?, 600)?
+    println(file + " " + data.len().to_string())
+    await Fs.write_bytes(file, data.to_array())?
+  }
+  let im = ex.rasterize(page, 600)?
+  println(im.width)
+  for name in ["png", "tiff", "jpg"] {
+    let file = "wide." + name
+    let data = ex.encode_image(im, ex.format(file)?)?
+    println(file + " " + data.len().to_string())
+    await Fs.write_bytes(file, data.to_array())?
+  }
+  await Fs.write_bytes("wide.bmp", ex.bmp(page, 72)?.to_array())?
+  // Two prime dimensions and a non-uniform last row and column.
+  let mut data = bytes.ByteBuf.new()
+  for y in 0..<13 {
+    for x in 0..<17 {
+      data = data.extend_array([15 * x, 20 * y, 80])?
+    }
+  }
+  let prime = image.from_bytes(17, 13, image.Rgb8, data.to_bytes())?.with_dpi(300.0, 300.0)?
+  await Fs.write_bytes("prime.jpg", ex.encode_image(prime, ex.Jpeg)?.to_array())?
+  Ok(())
+}

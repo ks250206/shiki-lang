@@ -1,0 +1,23 @@
+import std.linalg
+
+fn singular_complex_polar_factor() -> Result[Unit, String] {
+  let a = linalg.complex_from_rows([[Complex(1.0, 1.0), Complex(2.0, 2.0)], [Complex(0.0, 1.0), Complex(0.0, 2.0)]])?
+  let real = linalg.from_rows([[0.0, -3.0], [3.0, 0.0]])?
+  let (u, h) = linalg.polar(real)?
+  assert u.matmul(h)?.sub(real)?.frobenius_norm() < 1.0e-10
+  let (q, h) = linalg.polar_complex(a)?
+  assert q.matmul(h)?.sub(a)?.frobenius_norm() < 1.0e-12
+  assert q.adjoint().matmul(q)?.sub(linalg.complex_identity(2)?)?.frobenius_norm() < 1.0e-12
+  let z = linalg.complex_from_rows([[Complex(2.0, 0.0), Complex(0.0, 1.0)], [Complex(0.0, -1.0), Complex(2.0, 0.0)]])?
+  let inv = linalg.inv_complex(z)?
+  assert linalg.pinv_complex(z, 1.0e-12)?.sub(inv)?.frobenius_norm() < 1.0e-10
+  let b = z.mul_vec([Complex.i(), Complex.one()])?
+  let ls = linalg.lstsq_complex(z, b, 1e-12)?
+  assert (ls[0] - Complex.i()).abs() < 1e-10 && (ls[1] - Complex.one()).abs() < 1e-10
+  Ok(())
+}
+
+fn main() effects { Console } {
+  singular_complex_polar_factor().unwrap()
+  println("ok")
+}

@@ -1,0 +1,20 @@
+import std.units
+
+fn quantities() -> Result[Unit, String] {
+  let length = units.from_meter(Quantity[F64, Meter](2.0))
+  let duration = units.from_second(Quantity[F64, Second](4.0))
+  assert length.to_meter()?.to(Meter) == 2.0
+  assert length.add(duration).is_err() && duration.to_meter().is_err()
+  let km = units.from_unit(1.0, units.parse("km")?)?
+  assert km.to_meter()?.to(Meter) == 1000.0
+  assert km.in_unit(length)? == 500.0
+  let heat = units.from_unit(0.0, units.parse("degC")?)?
+  assert heat.to_kelvin()?.to(Kelvin) == 273.15
+  assert units.from_joule(Quantity[F64, Joule](1.0)).dim == units.force_dim().mul(units.length_dim())
+  Ok(())
+}
+
+fn main() effects { Console } {
+  quantities().unwrap()
+  println("ok")
+}

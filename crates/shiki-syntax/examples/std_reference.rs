@@ -1,6 +1,9 @@
 //! The guide reads public declarations from the same Shiki sources the linker uses.
 use serde_json::{Value, json};
-use shiki_syntax::{Function, Kind, Name, lex, parse, standard_module};
+use shiki_syntax::{Function, Kind, Name, lex, parse};
+#[path = "../../shiki-interpreter/src/extra_std.rs"]
+pub mod extra_std;
+use extra_std::standard_module;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -26,7 +29,10 @@ fn doc_above(lines: &[&str], decl_line: usize) -> String {
         if collected.is_empty() && trimmed.starts_with('@') {
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix("//") else {
+        let Some(rest) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//"))
+        else {
             break;
         };
         let text = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
@@ -93,7 +99,10 @@ fn module_doc(lines: &[&str]) -> String {
     let mut out = vec![];
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        let Some(rest) = trimmed.strip_prefix("//") else {
+        let Some(rest) = trimmed
+            .strip_prefix("///")
+            .or_else(|| trimmed.strip_prefix("//"))
+        else {
             break;
         };
         let text = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
@@ -832,9 +841,16 @@ fn describe(module: &str, src: &str) -> Value {
     let imports = p
         .imports
         .iter()
+        .filter(|i| public_module(&i.path))
         .map(|i| (&i.alias.text, &i.path))
         .collect::<BTreeMap<_, _>>();
     json!({"entries": entries, "imports": imports, "doc": module_doc(&lines)})
+}
+
+// Export codecs and font tables are implementation details. Keep them
+// out of module navigation and the cross-links on the public exporter.
+fn public_module(name: &str) -> bool {
+    !name.starts_with("std.plot.export.")
 }
 
 /// Every bundled source with its module name: `std/math.shiki` is `std.math`
@@ -844,18 +860,14 @@ fn standard_files() -> Vec<String> {
         for file in fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
             let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
-            // The CLI appends this fragment to std.sync. It has no module of its own.
-            if prefix == "std" && stem == "sync_extensions" {
-                continue;
-            }
+            let name = format!("{prefix}.{stem}");
             if path.is_dir() {
-                walk(&path, &format!("{prefix}.{stem}"), out);
-            } else if path.extension().is_some_and(|ext| ext == "shiki") {
-                // The CLI appends this fragment to std.sync. It has no module of its own.
-                if prefix == "std" && stem == "sync_extensions" {
-                    continue;
-                }
-                out.push(format!("{prefix}.{stem}"));
+                walk(&path, &name, out);
+            } else if path.extension().is_some_and(|ext| ext == "shiki")
+                && name != "std.sync_extensions"
+                && public_module(&name)
+            {
+                out.push(name);
             }
         }
     }
@@ -914,8 +926,25 @@ fn keeps_overloads_effects_and_public_fields() {
             .any(|e| e["name"] == "Distribution" && e["kind"] == "trait"),
         "expected public trait Distribution in std.stats"
     );
+    let autodiff = describe("std.autodiff", standard_module("std.autodiff").unwrap());
+    assert!(autodiff["doc"].as_str().unwrap().contains("reverse-mode"));
+    assert!(autodiff["entries"].as_array().unwrap().iter().any(|entry| {
+        entry["name"] == "forward_diff" && entry["doc"].as_str().unwrap().starts_with("Return f(x)")
+    }));
     let names = standard_files();
-    assert_eq!(names.len(), shiki_syntax::STANDARD_MODULES.len());
+    let mut public: Vec<_> = extra_std::all_standard_modules()
+        .map(|(name, _)| name)
+        .filter(|name| public_module(name))
+        .collect();
+    public.sort_unstable();
+    assert_eq!(names, public);
+    assert!(
+        module("std.plot.export")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "encode")
+    );
     let lemmas = module("std.proof.int");
     let lemma = lemmas
         .as_array()

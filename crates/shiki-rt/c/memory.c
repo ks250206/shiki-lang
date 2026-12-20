@@ -40,7 +40,9 @@ enum {
   NICHE_OPT,
   NICHE_OK,
   NICHE_ERR,
-  CHARACTER = 35, FLOAT64 = 79
+  OCTETS,
+  BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
+  CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 122, TENSOR = 121
 };
 struct Header {
   size_t strong;
@@ -77,7 +79,8 @@ typedef char check_hybrid_slots[
     offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
     offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
     offsetof(Slot, u) == 40 && UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
-    CHARACTER == 35 && FLOAT64 == 79 ? 1 : -1];
+    OCTETS == 15 && BYTE_ARRAY == 16 && CHARACTER == 35 && FLOAT64 == 79 &&
+    TENSOR == 121 && FLOAT32 == 122 ? 1 : -1];
 // A constant site record in the module. Operand ids precede literal bytes.
 typedef struct {
   int64_t imm;
@@ -164,7 +167,85 @@ static int is_niche(U kind) {
 }
 /* `Some(x)` of a null-pointer niche option: decided by the owner alone. */
 static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
+// The byte owner has no child slots, even when viewed as an array.
+static Slot array_item(Slot a, size_t i) {
+  if (a.kind == BYTE_ARRAY) {
+    Slot v = {0};
+    v.kind = INTEGER;
+    v.word = ((const unsigned char *)a.ptr)[i];
+    return v;
+  }
+  return ((const Slot *)a.ptr)[i];
+}
+// ADR 0343. Packed pairs own no child Slots. The address of this private
+// descriptor distinguishes a numeric window from a record with the same name.
+static const char complex_lanes[] = "Complex";
+typedef struct { int64_t re, im; } ComplexPair;
+static int pair_storage(Slot v) {
+  return v.owner && v.owner->descriptor == complex_lanes;
+}
+// Core promotes binary32 scalars to binary64. Use four-byte storage
+// whenever the narrowing and widening round trip preserves every bit.
+// A later F64 update may widen the entire allocation exactly once.
+static const char narrow_lanes[] = "@compressed_f64";
+static const char f32_lanes[] = "@f32";
+static int is_real(Slot v) { return v.kind == FLOAT64 || v.kind == FLOAT32; }
+static int single_lanes(const Header *h) {
+  return h->descriptor == narrow_lanes || h->descriptor == f32_lanes;
+}
+static const char wide_lanes[] = "@f64";
+static int real_storage(Slot v) {
+  return (v.kind == ARRAY || v.kind == TENSOR) && v.owner &&
+         (single_lanes(v.owner) || v.owner->descriptor == wide_lanes);
+}
+static int fits_narrow(int64_t bits) {
+  double x, y;
+  memcpy(&x, &bits, sizeof(x));
+  if (x > 3.4028234663852886e38 || x < -3.4028234663852886e38)
+    return (uint64_t)bits << 1 == UINT64_C(0xffe0000000000000);
+  y = (double)(float)x;
+  return !memcmp(&x, &y, sizeof(x));
+}
+static size_t lane_width(Slot v) {
+  if (v.kind == BYTE_ARRAY || v.kind == OCTETS) return 1;
+  if (pair_storage(v)) return sizeof(ComplexPair);
+  if (real_storage(v))
+    return single_lanes(v.owner) ? sizeof(float) : sizeof(double);
+  return sizeof(Slot);
+}
+static Slot real_at(Slot v, size_t i) {
+  Slot part = {.kind = v.owner->descriptor == f32_lanes ? FLOAT32 : FLOAT64};
+  if (single_lanes(v.owner)) {
+    double x = ((const float *)v.ptr)[i];
+    memcpy(&part.word, &x, sizeof(x));
+  } else {
+    part.word = ((const int64_t *)v.ptr)[i];
+  }
+  return part;
+}
+static void write_real(Header *h, size_t i, int64_t bits) {
+  if (single_lanes(h)) {
+    double x;
+    memcpy(&x, &bits, sizeof(x));
+    ((float *)h->fields)[i] = (float)x;
+  } else {
+    ((int64_t *)h->fields)[i] = bits;
+  }
+}
+static Slot pair_part(Slot v, size_t i) {
+  const ComplexPair *p = v.ptr;
+  return (Slot){.kind = FLOAT64, .word = i ? p->im : p->re};
+}
+static Slot pair_at(Slot v, size_t i) {
+  return (Slot){.kind = VARIANT, .owner = v.owner,
+                .ptr = (const ComplexPair *)v.ptr + i, .u.len = 2};
+}
 static U depth(Slot v) {
+  if (v.kind == BYTE_ARRAY)
+    return 1;
+  if ((v.kind == NICHE_OPT || is_niche(v.kind)) && v.inner == BYTE_ARRAY)
+    return 2;
+  if (v.kind == VARIANT && pair_storage(v)) return 1;
   if (v.kind == NICHE_OPT)
     return v.owner ? v.owner->depth + 1 : 1;
   if (is_niche(v.kind))
@@ -195,6 +276,7 @@ static Slot project(Slot v, size_t i) {
     out.u.len = v.u.len;
     return out;
   }
+  if (v.kind == VARIANT && pair_storage(v)) return pair_part(v, i);
   return v.owner->fields[i];
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {

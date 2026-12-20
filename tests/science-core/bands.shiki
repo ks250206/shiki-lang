@@ -1,0 +1,28 @@
+import std.sparse
+
+fn bands() -> Result[Unit, String] {
+  let x = sparse.solve_pentadiagonal([4.0, 4.0, 4.0, 4.0], [1.0, 1.0, 1.0], [0.5, 0.5], [7.5, 14.0, 18.5, 20.0])?
+  for i in 0..<4 {
+    assert (x[i] - (i + 1).to_f64()).abs() < 1.0e-12
+  }
+  assert sparse.solve_pentadiagonal([0.0, 1.0, 1.0], [0.0, 0.0], [0.0], [0.0, 1.0, 2.0]).is_err()
+  Ok(())
+}
+
+fn diagonal() -> Result[Unit, String] {
+  let x = sparse.solve_pentadiagonal([1.0, 4.0, 9.0], [0.0, 0.0], [0.0], [1.0, 8.0, 27.0])?
+  assert x == [1.0, 2.0, 3.0]
+  Ok(())
+}
+
+fn wrong_width() -> Result[Unit, String] {
+  assert sparse.solve_pentadiagonal([1.0, 1.0, 1.0], [0.0], [0.0], [1.0, 1.0, 1.0]).is_err()
+  Ok(())
+}
+
+fn main() effects { Console } {
+  bands().unwrap()
+  diagonal().unwrap()
+  wrong_width().unwrap()
+  println("ok")
+}

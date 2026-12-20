@@ -338,7 +338,7 @@ fn resolve_static_calls(program: &mut Program) {
     }
 }
 
-fn all_functions_mut(program: &mut Program) -> Vec<&mut shiki_syntax::Function> {
+pub(crate) fn all_functions_mut(program: &mut Program) -> Vec<&mut shiki_syntax::Function> {
     let mut out: Vec<&mut shiki_syntax::Function> = program.functions.iter_mut().collect();
     for i in &mut program.impls {
         out.extend(i.methods.iter_mut());
@@ -1013,7 +1013,7 @@ fn expr_types(e: &Expr, f: &mut impl FnMut(&Type)) {
     }
 }
 
-fn visit_types_mut(program: &mut Program, f: &mut impl FnMut(&mut Type)) {
+pub(crate) fn visit_types_mut(program: &mut Program, f: &mut impl FnMut(&mut Type)) {
     fn function(fun: &mut shiki_syntax::Function, f: &mut impl FnMut(&mut Type)) {
         for (_, t) in &mut fun.params {
             f(t)
@@ -1093,7 +1093,7 @@ fn expr_types_mut(e: &mut Expr, f: &mut impl FnMut(&mut Type)) {
 }
 
 /// Visit every expression, parents before children.
-fn walk(e: &mut Expr, visit: &mut impl FnMut(&mut Expr)) {
+pub(crate) fn walk(e: &mut Expr, visit: &mut impl FnMut(&mut Expr)) {
     use ExprKind::*;
     visit(e);
     let mut child = |x: &mut Expr| walk(x, visit);

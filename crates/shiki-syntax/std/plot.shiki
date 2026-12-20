@@ -1,5 +1,10 @@
 module std.plot
 
+import std.color
+import std.color.{Rgba}
+import std.image
+import std.bytes
+
 // Points in one series (ADR 0134).
 const MAX_POINTS: Int = 65536
 
@@ -542,4 +547,753 @@ impl Trace {
 
 impl Axes {
   pub fn to_tile(self: Self) -> Tile { tile(self) }
+}
+
+// ADR 0346. Sheet dimensions in mm. All geometry is in points from the
+// top-left corner, including positive-down baselines and clip rectangles.
+pub struct Point { pub x: F64, pub y: F64 }
+pub struct Matrix { pub a: F64, pub b: F64, pub c: F64, pub d: F64, pub x: F64, pub y: F64 }
+pub fn translate(x: F64, y: F64) -> Matrix {
+  Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x, y }
+}
+
+impl Matrix {
+  pub fn apply(self: Self, x: F64, y: F64) -> Point {
+    Point { x: self.x + x * self.a + y * self.c, y: self.y + x * self.b + y * self.d }
+  }
+  pub fn shift(self: Self, x: F64, y: F64) -> Self {
+    let q = self.apply(x, y)
+    Matrix { x: q.x, y: q.y, a: self.a, b: self.b, c: self.c, d: self.d }
+  }
+}
+
+pub struct Rect { pub x: F64, pub y: F64, pub w: F64, pub h: F64 }
+/// Width zero fills using non-zero winding. A repeated first point closes a contour.
+pub struct Shape { pub contours: Array[Array[Point]], pub ink: Rgba, pub width: F64, pub dash: Array[F64] }
+pub struct Span { pub text: String, pub size: F64, pub bold: Bool, pub italic: Bool, pub rise: F64, pub ink: Rgba }
+pub struct Text { pub transform: Matrix, pub font: String, pub anchor: String, pub spans: Array[Span] }
+pub struct RasterTile { pub x: F64, pub y: F64, pub w: F64, pub h: F64, pub image: image.Image }
+pub enum Mark { Draw(Shape), Label(Text), Bitmap(RasterTile), Clip(Rect), EndClip }
+pub struct Scene { pub width_mm: F64, pub height_mm: F64, pub title: String, pub marks: Array[Mark] }
+
+impl Scene {
+  pub fn width_pt(self: Self) -> F64 { self.width_mm * 72.0 / 25.4 }
+  pub fn height_pt(self: Self) -> F64 { self.height_mm * 72.0 / 25.4 }
+  pub fn to_svg(self: Self) -> Result[String, String] { scene_svg(self) }
+}
+
+fn safe_rect(r: Rect) -> Bool {
+  r.x.abs() <= 1e7 && r.y.abs() <= 1e7 && r.w > 0.0 && r.w <= 1e7 && r.h > 0.0 && r.h <= 1e7
+}
+
+/// Validate public primitives even for hand-built scenes.
+pub fn validate_scene(page: Scene) -> Result[Unit, String] {
+  if !(page.width_mm > 0.0 && page.width_mm <= 1200.0 && page.height_mm > 0.0 && page.height_mm <= 1200.0) {
+    return Err("invalid page dimensions")
+  }
+  let mut clipped = false
+  for mark in page.marks {
+    match mark {
+      Clip(r) => {
+        if clipped || !safe_rect(r) {
+          return Err("expected a non-nested positive clip")
+        }
+        clipped = true
+      },
+      EndClip => {
+        if !clipped {
+          return Err("unmatched clip end")
+        }
+        clipped = false
+      },
+      Bitmap(t) => {
+        let im = t.image
+        if !safe_rect(Rect { x: t.x, y: t.y, w: t.w, h: t.h }) || im.format != image.Rgb8 || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * 3 {
+          return Err("expected a complete RGB8 tile")
+        }
+      },
+      Draw(s) => {
+        if !(s.width >= 0.0 && s.width <= 3402.0) || s.dash.len() > 64 {
+          return Err("invalid pen")
+        }
+        for v in s.dash { if !(v >= 0.05 && v <= 1e7) {
+          return Err("invalid dash length")
+        }
+        }
+        for path in s.contours {
+          if path.is_empty() {
+            return Err("empty contour")
+          }
+          for p in path {
+            if !(p.x.abs() <= 1e7 && p.y.abs() <= 1e7) {
+              return Err("invalid path coordinate")
+            }
+          }
+        }
+      },
+      Label(t) => {
+        let m = t.transform
+        for v in [m.x, m.y, m.a, m.b, m.c, m.d] {
+          if !(v.abs() <= 1e7) {
+            return Err("invalid text transform")
+          }
+        }
+        for r in t.spans {
+          if !(r.size > 0.0 && r.size <= 3402.0 && r.rise.abs() <= 3402.0) {
+            return Err("invalid text size or rise")
+          }
+        }
+      },
+    }
+  }
+  if clipped {
+    return Err("unclosed clip")
+  }
+  Ok(())
+}
+
+/// Composite straight alpha against the white paper once for all backends.
+pub fn image_tile(box: Rect, im: image.Image) -> Result[Mark, String] {
+  let stride = image.bytes_per_pixel(im.format)
+  if !safe_rect(box) || im.width < 1 || im.height < 1 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * stride || im.format == image.F32 {
+    return Err("expected a complete RGB, RGBA or grayscale tile")
+  }
+  let mut rgb = im
+  if im.format != image.Rgb8 {
+    let mut out = bytes.ByteBuf.with_capacity(im.width * im.height * 3)
+    for i in 0..<(im.width * im.height) {
+      let k = i * stride
+      for c in 0..<3 {
+        let v = if stride == 4 {
+          let alpha = im.data.at(k + 3)
+          255 - ((255 - im.data.at(k + c)) * alpha + 127) / 255
+        } else { im.data.at(k + stride - 1) }
+        out = out.push(v)?
+      }
+    }
+    rgb = image.from_bytes(im.width, im.height, image.Rgb8, out.to_bytes())?
+  }
+  Ok(Bitmap(RasterTile { x: box.x, y: box.y, w: box.w, h: box.h, image: rgb }))
+}
+
+pub fn xml_escape(s: String) -> String {
+  // XML 1.0 also excludes control characters and U+FFFE/U+FFFF.
+  let mut clean = s
+  for c in s.chars() {
+    let n = c.to_int()
+    if (n < 32 && n != 9 && n != 10 && n != 13) || n == 65534 || n == 65535 {
+      clean = clean.replace(c.to_string(), "�")
+    }
+  }
+  clean.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&apos;").replace("\"", "&quot;")
+}
+
+fn sci_spans(value: String, size: F64, bold: Bool, ink: Rgba) -> Array[Span] {
+  let chars = value.chars().collect()
+  let mut spans: Array[Span] = []
+  let mut plain = ""
+  let mut i = 0
+  while i < chars.len() {
+    let c = chars[i]
+    if (c == '_' || c == '^' || c == '*') && i + 2 < chars.len() && chars[i + 1] == '{' {
+      let mut j = i + 2
+      let mut token = ""
+      while j < chars.len() && chars[j] != '}' {
+        token += chars[j].to_string()
+        j += 1
+      }
+      if j < chars.len() {
+        if !plain.is_empty() { spans = spans.push(Span { text: plain, size, bold, ink, rise: 0.0, italic: false }) }
+        plain = ""
+        let rise = if c == '*' { 0.0 } else if c == '^' { size * 0.36 } else { -size * 0.22 }
+        spans = spans.push(Span { text: token, italic: c == '*', size: if c == '*' { size } else { size * 0.72 }, rise, ink, bold })
+        i = j + 1
+        continue
+      }
+    }
+    plain += c.to_string()
+    i += 1
+  }
+  if !plain.is_empty() { spans = spans.push(Span { text: plain, size, bold, ink, rise: 0.0, italic: false }) }
+  spans
+}
+
+pub fn text(transform: Matrix, font: String, size: F64, anchor: String, value: String, bold: Bool, ink: Rgba) -> Mark {
+  Label(Text { transform, font, anchor, spans: sci_spans(value, size, bold, ink) })
+}
+
+// SVG must work without a raster provider, including in the WasmGC subset.
+// Use a PNG data URI with stored DEFLATE blocks and no host codec calls.
+fn svg_chunk(tag: String, body: bytes.Bytes, table: Array[Int]) -> Result[bytes.Bytes, String] {
+  let payload = bytes.ByteBuf.new().extend_utf8(tag).extend(body).to_bytes()
+  let mut crc = 4294967295
+  for i in 0..<payload.len() { crc = (crc >> 8) ^ table[(crc ^ payload.at(i)) & 255] }
+  Ok(bytes.u32_to_be_bytes(body.len())?.concat(payload).concat(bytes.u32_to_be_bytes(crc ^ 4294967295)?))
+}
+
+fn tile_uri(im: image.Image) -> Result[String, String] {
+  let mut table: Array[Int] = []
+  for i in 0..<256 {
+    let mut c = i
+    for _ in 0..<8 { c = if (c & 1) == 1 { (c >> 1) ^ 3988292384 } else { c >> 1 } }
+    table = table.push(c)
+  }
+  let header = bytes.u32_to_be_bytes(im.width)?.concat(bytes.u32_to_be_bytes(im.height)?).to_buf().extend_array([8, 2, 0, 0, 0])?.to_bytes()
+  let mut png = bytes.ByteBuf.new().extend_array([137, 80, 78, 71, 13, 10, 26, 10])?.extend(svg_chunk("IHDR", header, table)?)
+  let stride = im.width * 3
+  let mut stream = bytes.ByteBuf.new().extend_array([120, 1])?
+  let mut a = 1
+  let mut b = 0
+  for y in 0..<im.height {
+    let row = bytes.Bytes.filled(1, 0)?.concat(im.data.slice(y * stride, (y + 1) * stride)?)
+    let mut pos = 0
+    while pos < row.len() {
+      let n = (row.len() - pos).min(65535)
+      let last = pos + n == row.len() && y + 1 == im.height
+      stream = stream.push(if last { 1 } else { 0 })?.extend(bytes.u16_to_le_bytes(n)?).extend(bytes.u16_to_le_bytes(65535 - n)?).extend(row.slice(pos, pos + n)?)
+      pos += n
+    }
+    for i in 0..<row.len() {
+      a = (a + row.at(i)) % 65521
+      b = (b + a) % 65521
+    }
+  }
+  stream = stream.extend(bytes.u32_to_be_bytes(b * 65536 + a)?)
+  png = png.extend(svg_chunk("IDAT", stream.to_bytes(), table)?).extend(svg_chunk("IEND", bytes.Bytes.empty(), table)?)
+  let raw = png.to_bytes()
+  let alphabet = bytes.ByteBuf.new().extend_utf8("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/").to_bytes()
+  let mut data = bytes.ByteBuf.with_capacity((raw.len() + 2) / 3 * 4)
+  let mut k = 0
+  while k < raw.len() {
+    let word = raw.at(k) * 65536 + raw.get(k + 1).unwrap_or(0) * 256 + raw.get(k + 2).unwrap_or(0)
+    data = data.push(alphabet.at(word >> 18))?.push(alphabet.at((word >> 12) & 63))?
+    data = data.push(if k + 1 < raw.len() { alphabet.at((word >> 6) & 63) } else { 61 })?
+    data = data.push(if k + 2 < raw.len() { alphabet.at(word & 63) } else { 61 })?
+    k += 3
+  }
+  data.to_bytes().to_utf8()
+}
+
+fn coord(v: F64) -> String { fmt_fixed(v, 3) }
+
+fn path_svg(s: Shape) -> String {
+  let mut d: Array[String] = []
+  for path in s.contours {
+    for i in 0..<path.len() {
+      if i > 0 && i == path.len() - 1 && path[i] == path[0] { d = d.push("Z") }
+      else { d = d.push((if i == 0 { "M" } else { "L" }) + coord(path[i].x) + " " + coord(path[i].y)) }
+    }
+  }
+  let paint = if s.width == 0.0 { "fill='" + s.ink.to_rgb().to_hex() + "'" } else {
+    let dash = if s.dash.is_empty() { "" } else { " stroke-dasharray='" + s.dash.iter().map(coord).collect().join(" ") + "'" }
+    "fill='none' stroke='" + s.ink.to_rgb().to_hex() + "' stroke-width='" + coord(s.width) + "'" + dash
+  }
+  "<path d='" + d.join("") + "' " + paint + " opacity='" + coord(s.ink.a) + "'/>"
+}
+
+fn text_svg(t: Text) -> String {
+  let m = t.transform
+  let matrix = [m.a, m.b, m.c, m.d, m.x, m.y].iter().map(coord).collect().join(" ")
+  let mut out = "<text transform='matrix(" + matrix + ")' text-anchor='" + xml_escape(t.anchor) + "' font-family='" + xml_escape(t.font) + "'>"
+  for r in t.spans {
+    let weight = if r.bold { " font-weight='bold'" } else { "" }
+    let italic = if r.italic { " font-style='italic'" } else { "" }
+    let rise = if r.rise == 0.0 { "" } else { " baseline-shift='" + coord(r.rise) + "'" }
+    out += "<tspan fill='" + r.ink.to_rgb().to_hex() + "' opacity='" + coord(r.ink.a) + "' font-size='" + coord(r.size) + "'" + weight + italic + rise + ">" + xml_escape(r.text) + "</tspan>"
+  }
+  out + "</text>"
+}
+
+/// Editable physical-size SVG, directly from the display list.
+pub fn scene_svg(page: Scene) -> Result[String, String] {
+  validate_scene(page)?
+  let mut parts = ["<svg xmlns='http://www.w3.org/2000/svg' width='" + coord(page.width_mm) + "mm' height='" + coord(page.height_mm) + "mm' viewBox='0 0 " + coord(page.width_pt()) + " " + coord(page.height_pt()) + "' stroke-linecap='round' stroke-linejoin='round'><title>" + xml_escape(page.title) + "</title>"]
+  for i in 0..<page.marks.len() {
+    let item = match page.marks[i] {
+      Draw(s) => path_svg(s),
+      Label(t) => text_svg(t),
+      Clip(r) => {
+        let key = "clip" + i.to_string()
+        "<clipPath id='" + key + "'><rect x='" + coord(r.x) + "' y='" + coord(r.y) + "' width='" + coord(r.w) + "' height='" + coord(r.h) + "'/></clipPath><g clip-path='url(#" + key + ")'>"
+      },
+      EndClip => "</g>",
+      Bitmap(t) => {
+        let data = tile_uri(t.image)?
+        "<image x='" + coord(t.x) + "' y='" + coord(t.y) + "' width='" + coord(t.w) + "' height='" + coord(t.h) + "' preserveAspectRatio='none' href='data:image/png;base64," + data + "'/>"
+      },
+    }
+    parts = parts.push(item)
+  }
+  Ok(parts.push("</svg>").join(""))
+}
+
+// Journal sheet sizes. Keep the Edition 2026 nature() and nature_wide()
+// aspect ratios available separately.
+fn journal_style(w: F64, h: F64, pt: F64, cols: Int, acs: Bool) -> Style {
+  let palette = if acs {
+    ["#0072B2", "#009E73", "#E69F00", "#CC79A7", "#56B4E9", "#D55E00", "#8C564B", "#332288"]
+  } else {
+    ["#00A087", "#3C5488", "#F39B7F", "#8491B4", "#4DBBD5", "#7E6148", "#91D1C2", "#DC0000"]
+  }
+  layout(mm(w, h, "Arial, Helvetica, Liberation Sans, sans-serif", pt, cols), palette, "top-left", true, 1)
+}
+pub fn nature_single() -> Style { journal_style(89.0, 72.0, 6.8, 1, false) }
+pub fn nature_double() -> Style { journal_style(183.0, 88.0, 7.5, 2, false) }
+pub fn acs_single() -> Style { journal_style(84.7, 68.0, 6.6, 1, true) }
+pub fn acs_double() -> Style { journal_style(177.8, 86.0, 7.4, 2, true) }
+pub fn presentation() -> Style { journal_style(160.0, 105.0, 9.0, 1, false) }
+
+/// Reuse a checked Panel without serializing it or appending units twice.
+pub fn panel_axes(p: Panel) -> Axes {
+  let mut traces: Array[Trace] = []
+  for s in p.series { traces = traces.push(trace(Series { x_unit: "", y_unit: "", name: s.name, kind: s.kind, x: s.x, y: s.y, edges: s.edges })) }
+  Axes { x: p.x, y: p.y, traces, log_x: p.log_x, log_y: p.log_y, right: None, field: None }
+}
+fn fmt_fixed(x: F64, digits: Int) -> String {
+  let mut scale = 1
+  for _ in 0..<digits { scale *= 10 }
+  let rounded = (x.abs() * scale.to_f64()).round().to_int()
+  let value = match rounded { Some(v) => v, None => return x.to_string() }
+  let sign = if x < 0.0 && value > 0 { "-" } else { "" }
+  let whole = sign + (value / scale).to_string()
+  if digits == 0 {
+    return whole
+  }
+  let fraction = (value % scale + scale).to_string()
+  whole + "." + fraction.substring(1, fraction.len()).unwrap_or("")
+}
+pub fn fmt_tick(x: F64, step: F64) -> String {
+  let mut p = step.abs()
+  let mut decimals = 0
+  while decimals < 10 && (p - p.round()).abs() > 1e-8 {
+    p *= 10.0
+    decimals += 1
+  }
+  let v = if x.abs() < step.abs() * 1e-8 { 0.0 } else { x }
+  fmt_fixed(v, decimals).replace("-", "−")
+}
+pub fn choose_y_multiplier(magnitude: F64) -> (F64, Int) {
+  let e = (magnitude.abs().ln() / 10.0.ln() + 1e-10).floor().to_int().unwrap_or(0)
+  if e >= 4 || e <= -3 { (10.0.pow(e.to_f64()), e) } else { (1.0, 0) }
+}
+pub struct AxisTicks { pub major: Array[F64], pub minor: Array[F64], pub step: F64 }
+pub fn compute_nice_ticks(a: F64, b: F64, count: Int, subdivisions: Int) -> AxisTicks {
+  let lo = a.min(b)
+  let hi = a.max(b)
+  let raw = (hi - lo) / (count.min(32).max(2) - 1).to_f64()
+  if !(raw > lo.abs().max(hi.abs()) * 1e-14 && raw.is_finite()) {
+    return AxisTicks { major: [lo], minor: [], step: 1.0 }
+  }
+  let unit = 10.0.pow((raw.ln() / 10.0.ln()).floor())
+  let q = raw / unit
+  let scale = if q < 1.5 { 1.0 } else if q < 2.25 { 2.0 } else if q < 3.5 { 2.5 } else if q < 7.5 { 5.0 } else { 10.0 }
+  let step = scale * unit
+  let start = (lo / step).floor()
+  let n = subdivisions.max(1).min(10)
+  let mut major: Array[F64] = []
+  let mut minor: Array[F64] = []
+  for i in 0..<80 {
+    let v = (start + i.to_f64()) * step
+    if v > hi + step * 1e-9 { break }
+    if v >= lo - step * 1e-9 { major = major.push(v) }
+    for j in 1..<n {
+      let t = v + step * j.to_f64() / n.to_f64()
+      if t > lo && t < hi { minor = minor.push(t) }
+    }
+  }
+  AxisTicks { major: major, minor: minor, step: step }
+}
+
+fn log10(x: F64) -> F64 { x.ln() / 10.0.ln() }
+fn axis_ticks(axis: Axis, log: Bool, target: Int, minor_count: Int) -> AxisTicks {
+  let a = axis.low.min(axis.high)
+  let b = axis.low.max(axis.high)
+  if !(axis.low.is_finite() && axis.high.is_finite() && (b - a).is_finite()) {
+    return AxisTicks { major: [], minor: [], step: 1.0 }
+  }
+  if !log || b - a < 1.0 {
+    let ticks = compute_nice_ticks(a, b, target, minor_count + 1)
+    if ticks.major.len() < 2 {
+      return compute_nice_ticks(a, b, target + 2, minor_count + 1)
+    }
+    return ticks
+  }
+  let mut major: Array[F64] = []
+  let mut minor: Array[F64] = []
+  let step = ((b - a) / target.to_f64()).ceil().max(1.0)
+  let mut i = a.floor()
+  for _ in 0..<1024 {
+    if i > b + 1e-9 { break }
+    if i >= a - 1e-9 && (i / step - (i / step).round()).abs() < 1e-8 { major = major.push(i) }
+    if step == 1.0 && minor_count > 0 {
+      for j in 2..=9 {
+        let t = i + log10(j.to_f64())
+        if t > a && t < b { minor = minor.push(t) }
+      }
+    }
+    i += 1.0
+  }
+  AxisTicks { major: major, minor: minor, step: step }
+}
+
+fn point(x: F64, y: F64) -> Point { Point { x, y } }
+fn rectangle(r: Rect) -> Array[Point] {
+  [point(r.x, r.y), point(r.x + r.w, r.y), point(r.x + r.w, r.y + r.h), point(r.x, r.y + r.h), point(r.x, r.y)]
+}
+fn path(pts: Array[Point], ink: Rgba, width: F64) -> Mark {
+  Draw(Shape { contours: [pts], ink, width, dash: [] })
+}
+fn segment(x: F64, y: F64, u: F64, v: F64, ink: Rgba) -> Mark {
+  path([point(x, y), point(u, v)], ink, 0.55)
+}
+fn black() -> Rgba { color.rgba(0.08, 0.08, 0.08, 1.0).unwrap() }
+fn caption(s: Style, x: F64, y: F64, anchor: String, value: String) -> Mark {
+  text(translate(x, y), s.font, s.pt, anchor, value, false, black())
+}
+
+fn axis_marks(s: Style, r: Rect, axis: Axis, log: Bool, side: String, labels: Bool) -> Array[Mark] {
+  let a = if log { Axis { low: log10(axis.low), high: log10(axis.high), label: axis.label, intervals: axis.intervals } } else { axis }
+  let values = axis_ticks(a, log, a.intervals + 1, s.minor)
+  let (factor, exponent) = if log { (1.0, 0) } else { choose_y_multiplier(a.low.abs().max(a.high.abs())) }
+  let horizontal = side == "bottom"
+  let sign = if side == "right" { -1.0 } else { 1.0 }
+  let edge = if side == "right" { r.x + r.w } else { r.x }
+  let pt = s.pt
+  let gap = pt * (if s.inward { 0.6 } else { 1.1 })
+  let bottom = r.y + r.h
+  let mut out: Array[Mark] = []
+  for major in [false, true] {
+    let length = pt * (if major { 0.48 } else { 0.25 }) * (if s.inward { 1.0 } else { -1.0 })
+    let marks = if major { values.major } else { values.minor }
+    for j in 0..<marks.len() {
+      let v = marks[if a.low < a.high { j } else { marks.len() - 1 - j }]
+      let u = position(a, v, false)
+      let x = r.x + u * r.w
+      let y = bottom - u * r.h
+      if horizontal {
+        out = out.push(segment(x, bottom, x, bottom - length, black()))
+      } else {
+        out = out.push(segment(edge, y, edge + sign * length, y, black()))
+      }
+      if major && labels {
+        let tick = fmt_tick(v / factor, values.step / factor)
+        let value = if log { "10^{" + tick + "}" } else { tick }
+        if horizontal {
+          out = out.push(caption(s, x, bottom + gap + pt * 0.7, "middle", value))
+        } else {
+          out = out.push(caption(s, edge - sign * gap, y + pt * 0.32, if sign > 0.0 { "end" } else { "start" }, value))
+        }
+      }
+    }
+  }
+  if labels {
+    let name = axis.label + if exponent == 0 { "" } else { "  ×10^{" + exponent.to_string() + "}" }
+    let at = if horizontal { translate(r.x + r.w / 2.0, bottom + gap + 2.1 * pt) } else {
+      Matrix { a: 0.0, b: -sign, c: sign, d: 0.0, x: edge - sign * (gap + pt * 4.05), y: r.y + r.h / 2.0 }
+    }
+    out = out.push(text(at, s.font, pt * 1.1, "middle", name, false, black()))
+  }
+  out
+}
+
+/// Sample any continuous std.color map into the canonical Field palette.
+pub fn colormap(map: fn(F64) -> Result[color.Rgb, String], count: Int) -> Result[Array[String], String] {
+  if count < 2 || count > 256 {
+    return Err("expected 2..256 colors")
+  }
+  let mut stops: Array[String] = []
+  for i in 0..<count { stops = stops.push(map(i.to_f64() / (count - 1).to_f64())?.to_hex()) }
+  Ok(stops)
+}
+
+fn field_marks(f: Field, r: Rect, s: Style, a: Axes) -> Result[Array[Mark], String] {
+  let nx = f.columns
+  let ny = f.rows
+  if nx < 1 || ny < 1 || nx > 4096 || ny > 4096 || nx * ny > 1048576 || f.z.len() != nx * ny || f.levels.len() > 24 || (!f.heat && f.levels.is_empty()) || f.colors.len() < 2 || f.colors.len() > 256 {
+    return Err("invalid grid, colormap or contour levels")
+  }
+  let mut lo = f.z[0]
+  let mut hi = lo
+  for z in f.z {
+    if !z.is_finite() {
+      return Err("non-finite field value")
+    }
+    lo = lo.min(z)
+    hi = hi.max(z)
+  }
+  if !(hi - lo).is_finite() {
+    return Err("invalid field range")
+  }
+  let mut colors: Array[Rgba] = []
+  for c in f.colors { colors = colors.push(color.from_hex(c)?.to_rgba(1.0)?) }
+  let n = colors.len()
+  let bin = fn(z: F64) {
+    if hi == lo { n / 2 } else { ((z - lo) / (hi - lo) * n.to_f64()).floor().to_int().unwrap_or(0).min(n - 1) }
+  }
+  // Field coordinates increase from the bottom left. Images start at the top left.
+  let index = fn(x: Int, y: Int) {
+    let u = if a.x.low < a.x.high { x } else { nx - 1 - x }
+    let v = if a.y.low < a.y.high { ny - 1 - y } else { y }
+    v * nx + u
+  }
+  let mut out: Array[Mark] = []
+  if f.heat {
+    let mut pixels = bytes.ByteBuf.with_capacity(3 * nx * ny)
+    for y in 0..<ny {
+      for x in 0..<nx {
+        let c = colors[bin(f.z[index(x, y)])].to_u8()
+        pixels = pixels.push(c.0)?.push(c.1)?.push(c.2)?
+      }
+    }
+    out = out.push(image_tile(r, image.from_bytes(nx, ny, image.Rgb8, pixels.to_bytes())?)?)
+  }
+  let mut crossings = 0
+  for k in 0..<f.levels.len() {
+    let z = f.levels[k]
+    if !z.is_finite() || z < lo || z > hi || (k > 0 && z <= f.levels[k - 1]) {
+      return Err("invalid contour level")
+    }
+    let mut paths: Array[Array[Point]] = []
+    for y in 0..<(ny - 1) {
+      for x in 0..<(nx - 1) {
+        let vertices = [f.z[index(x, y)], f.z[index(x + 1, y)], f.z[index(x + 1, y + 1)], f.z[index(x, y + 1)]]
+        let dx = [0.0, 1.0, 1.0, 0.0]
+        let dy = [0.0, 0.0, 1.0, 1.0]
+        for tri in [[0, 1, 2], [0, 2, 3]] {
+          let mut pts: Array[Point] = []
+          for i in 0..<3 {
+            let u = tri[i]
+            let v = tri[(i + 1) % 3]
+            if (vertices[u] < z) != (vertices[v] < z) {
+              let t = (z - vertices[u]) / (vertices[v] - vertices[u])
+              let px = x.to_f64() + 0.5 + dx[u] + t * (dx[v] - dx[u])
+              let py = y.to_f64() + 0.5 + dy[u] + t * (dy[v] - dy[u])
+              pts = pts.push(point(r.x + r.w * px / nx.to_f64(), r.y + r.h * py / ny.to_f64()))
+            }
+          }
+          if pts.len() == 2 {
+            crossings += 1
+            if crossings > 48000 {
+              return Err("too many contour segments")
+            }
+            paths = paths.push(pts)
+          }
+        }
+      }
+    }
+    out = out.push(Draw(Shape { contours: paths, ink: if f.heat { black() } else { colors[bin(z)] }, width: 0.55, dash: [] }))
+  }
+  if f.colorbar {
+    let x = r.x + r.w + s.pt * (if a.right.is_some() { 7.0 } else { 1.0 })
+    let h = r.h / n.to_f64()
+    for i in 0..<n {
+      let b = Rect { x, y: r.y + (n - 1 - i).to_f64() * h, w: s.pt, h }
+      out = out.push(path(rectangle(b), colors[i], 0.0))
+    }
+    out = out.push(caption(s, x + s.pt * 1.35, r.y + s.pt * 0.7, "start", hi.to_string()))
+    out = out.push(caption(s, x + s.pt * 1.35, r.y + r.h, "start", lo.to_string()))
+  }
+  Ok(out)
+}
+
+fn marker_path(kind: String, x: F64, y: F64, r: F64) -> Array[Point] {
+  let mut pts: Array[Point] = []
+  if kind == "plus" {
+    let u = r * 0.22
+    for (a, b) in [(-r, -u), (-u, -u), (-u, -r), (u, -r), (u, -u), (r, -u), (r, u), (u, u), (u, r), (-u, r), (-u, u), (-r, u)] {
+      pts = pts.push(point(x + a, y + b))
+    }
+  } else if kind == "square" {
+    return rectangle(Rect { x: x - r, y: y - r, w: 2.0 * r, h: 2.0 * r })
+  } else {
+    let n = if kind == "diamond" { 4 } else if kind == "triangle" { 3 } else { 24 }
+    for i in 0..<n {
+      let t = 6.283185307179586 * i.to_f64() / n.to_f64()
+      pts = pts.push(point(x + r * t.sin(), y - r * t.cos()))
+    }
+  }
+  pts.push(pts[0])
+}
+
+fn trace_marks(a: Axes, r: Rect, t: Trace, c: Rgba, pt: F64) -> Result[Array[Mark], String] {
+  let d = t.data
+  let y = if t.right { a.right.ok_or("missing secondary axis")? } else { a.y }
+  let log = a.log_y && !t.right
+  let sx = fn(v: F64) { r.x + position(a.x, v, a.log_x) * r.w }
+  let sy = fn(v: F64) { r.y + (1.0 - position(y, v, log)) * r.h }
+  let n = d.x.len()
+  let bars = d.kind == "bar" || d.kind == "histogram"
+  if bars && (a.log_x || log || !inside(y, 0.0)) {
+    return Err("bars require linear axes containing the zero baseline")
+  }
+  if n < 1 || n > MAX_POINTS || n != d.y.len() || (t.bounds != "none" && (t.lower.len() != n || t.upper.len() != n)) || !(t.width > 0.0 && t.width <= 24.0) {
+    return Err("invalid trace or uncertainty length")
+  }
+  if !["none", "circle", "triangle", "square", "diamond", "plus"].contains(t.marker) || (d.kind == "scatter" && t.marker == "none") {
+    return Err("invalid marker")
+  }
+  let dash: Array[F64] = match t.dash {
+    "solid" => [], "dash" => [4.0, 2.0], "dot" => [0.5, 2.0], "dash-dot" => [4.0, 2.0, 0.5, 2.0],
+    _ => return Err("invalid dash"),
+  }
+  let mut upper: Array[Point] = []
+  let mut lower: Array[Point] = []
+  let mut errors: Array[Array[Point]] = []
+  let mut line_pts: Array[Point] = []
+  let mut symbols: Array[Array[Point]] = []
+  for i in 0..<n {
+    if !inside(a.x, d.x[i]) || !inside(y, d.y[i]) {
+      return Err("point outside axis limits")
+    }
+    let px = sx(d.x[i])
+    let py = sy(d.y[i])
+    if bars {
+      let half = r.w * 0.35 / n.to_f64()
+      let u = if d.kind == "bar" { px - half } else { sx(d.edges[i]) }
+      let v = if d.kind == "bar" { px + half } else { sx(d.edges[i + 1]) }
+      let base = sy(0.0)
+      if py != base { symbols = symbols.push(rectangle(Rect { x: u.min(v), y: py.min(base), w: (v - u).abs(), h: (py - base).abs() })) }
+    } else {
+      if d.kind == "line" { line_pts = line_pts.push(point(px, py)) }
+      if t.marker != "none" { symbols = symbols.push(marker_path(t.marker, px, py, pt * 0.26)) }
+    }
+    if t.bounds != "none" {
+      let lo = t.lower[i]
+      let hi = t.upper[i]
+      if !(inside(y, lo) && lo <= d.y[i] && d.y[i] <= hi && inside(y, hi)) {
+        return Err("invalid uncertainty interval")
+      }
+      let u = sy(lo)
+      let v = sy(hi)
+      if t.bounds == "band" {
+        upper = upper.push(point(px, v))
+        lower = lower.push(point(px, u))
+      } else {
+        errors = errors.push([point(px, u), point(px, v)])
+        for z in [u, v] { errors = errors.push([point(px - 2.0, z), point(px + 2.0, z)]) }
+      }
+    }
+  }
+  let mut out: Array[Mark] = []
+  if !upper.is_empty() {
+    for i in 0..<n { upper = upper.push(lower[n - 1 - i]) }
+    out = out.push(path(upper.push(upper[0]), c.to_rgb().to_rgba(0.2)?, 0.0))
+  }
+  if !errors.is_empty() { out = out.push(Draw(Shape { contours: errors, ink: c, width: t.width, dash: [] })) }
+  if !line_pts.is_empty() { out = out.push(Draw(Shape { contours: [line_pts], ink: c, width: t.width, dash })) }
+  if !symbols.is_empty() { out = out.push(Draw(Shape { contours: symbols, ink: c, width: 0.0, dash: [] })) }
+  Ok(out)
+}
+
+fn axes_marks(a: Axes, s: Style, r: Rect, show_x: Bool, residual: Bool) -> Result[Array[Mark], String] {
+  if !valid_axis(a.x, a.log_x, 163) || !valid_axis(a.y, a.log_y, 163) || (a.traces.is_empty() && a.field.is_none()) || a.traces.len() > 12 {
+    return Err("invalid axes or missing data")
+  }
+  let mut out: Array[Mark] = []
+  if let Some(right) = a.right {
+    if !valid(right, false) {
+      return Err("invalid secondary axis")
+    }
+  }
+  if let Some(f) = a.field { out = field_marks(f, r, s, a)? }
+  out = out.push(Clip(r))
+  if residual && inside(a.y, 0.0) {
+    let y = r.y + r.h * (1.0 - position(a.y, 0.0, false))
+    out = out.push(segment(r.x, y, r.x + r.w, y, black()))
+  }
+  let mut units: Array[Option[String]] = [None, None, None]
+  let mut legend: Array[Mark] = []
+  for i in 0..<a.traces.len() {
+    let t = a.traces[i]
+    for (k, name) in [(0, t.data.x_unit), (if t.right { 2 } else { 1 }, t.data.y_unit)] {
+      if units[k].unwrap_or(name) != name {
+        return Err("incompatible axis units")
+      }
+      units[k] = Some(name)
+    }
+    let c = Rgba.from_hex(s.palette[i % s.palette.len()])?
+    out = out.concat(trace_marks(a, r, t, c, s.pt)?)
+    if !residual && s.legend != "none" && !t.data.name.is_empty() {
+      let right = s.legend.ends_with("right")
+      let x = if right { r.x + r.w - s.pt } else { r.x + s.pt }
+      let dy = (i.to_f64() * 1.35 + 1.4) * s.pt
+      let y = if s.legend.starts_with("top") { r.y + dy } else { r.y + r.h - dy + s.pt * 0.6 }
+      legend = legend.push(text(translate(x, y), s.font, s.pt, if right { "end" } else { "start" }, t.data.name, false, c))
+    }
+  }
+  out = out.push(EndClip).push(path(rectangle(r), black(), 0.75))
+  out = out.concat(axis_marks(s, r, with_unit(a.x, units[0].unwrap_or("")), a.log_x, "bottom", show_x))
+  out = out.concat(axis_marks(s, r, with_unit(a.y, units[1].unwrap_or("")), a.log_y, "left", true))
+  if let Some(right) = a.right {
+    out = out.concat(axis_marks(s, r, with_unit(right, units[2].unwrap_or("")), false, "right", true))
+  }
+  Ok(out.concat(legend))
+}
+
+fn compose(title: String, style: Style, panels: Array[Tile], residual: Option[Axes]) -> Result[Scene, String] {
+  let pt = style.pt
+  if !(style.width_mm >= 25.0 && style.width_mm <= 500.0 && style.height_mm >= 25.0 && style.height_mm <= 500.0 && pt >= 4.0 && pt <= 24.0) || style.columns < 1 || style.columns > 12 || style.minor < 0 || style.minor > 9 || panels.is_empty() || panels.len() > 12 {
+    return Err("invalid publication size, grid or type size")
+  }
+  if style.palette.is_empty() || style.palette.len() > 32 || style.font.is_empty() || !["none", "top-left", "bottom-left", "top-right", "bottom-right"].contains(style.legend) {
+    return Err("invalid palette, font or legend position")
+  }
+  for c in style.palette {
+    let _ink = Rgba.from_hex(c)?
+  }
+  let w = style.width_mm * 72.0 / 25.4
+  let h = style.height_mm * 72.0 / 25.4
+  let cols = style.columns.min(panels.len())
+  let top = if title.is_empty() { 0.0 } else { 2.0 * pt }
+  let cw = w / cols.to_f64()
+  let ch = (h - top) / ((panels.len() + cols - 1) / cols).to_f64()
+  let white = color.rgba(1.0, 1.0, 1.0, 1.0)?
+  let mut marks = [path(rectangle(Rect { x: 0.0, y: 0.0, w, h }), white, 0.0)]
+  if !title.is_empty() { marks = marks.push(text(translate(w / 2.0, pt * 1.4), style.font, pt * 1.2, "middle", title, true, black())) }
+  for i in 0..<panels.len() {
+    let panel = panels[i]
+    let a = panel.axes
+    let left = (i % cols).to_f64() * cw
+    let y = top + (i / cols).to_f64() * ch + 1.6 * pt
+    let mut margin = if a.right.is_some() { 6.0 } else { 1.75 }
+    if let Some(f) = a.field {
+      if f.colorbar { margin += 5.0 }
+    }
+    let extra = if residual.is_some() { (ch * 0.23).max(4.0 * pt) + pt } else { 0.0 }
+    let r = Rect { x: left + pt * 6.0, y, w: cw - pt * (6.0 + margin), h: ch - pt * 5.75 - extra }
+    if r.w < 9.0 * pt || r.h < 5.0 * pt {
+      return Err("panels too small at print size")
+    }
+    if !panel.label.is_empty() || panels.len() > 1 {
+      let letter = (97 + i).to_char().unwrap_or('?').to_string()
+      let name = if !panel.label.is_empty() { panel.label } else if style.width_mm == 177.8 || style.width_mm == 84.7 { "(" + letter + ")" } else { letter }
+      marks = marks.push(text(translate(left + 2.0, y - pt * 0.25), style.font, pt * 1.3, "start", name, true, black()))
+    }
+    marks = marks.concat(axes_marks(a, style, r, residual.is_none(), false)?)
+    if let Some(b) = residual {
+      let strip = Rect { y: y + r.h + pt, h: extra - pt, x: r.x, w: r.w }
+      marks = marks.concat(axes_marks(b, style, strip, true, true)?)
+    }
+    if let Some(b) = panel.inset {
+      let inner = Rect { x: r.x + 0.61 * r.w, y: y + 0.08 * r.h, w: 0.34 * r.w, h: 0.35 * r.h }
+      marks = marks.push(path(rectangle(inner), white, 0.0))
+      marks = marks.concat(axes_marks(b, Style { pt: pt * 0.7, legend: "none", font: style.font, palette: style.palette, inward: style.inward, minor: style.minor, width_mm: style.width_mm, height_mm: style.height_mm, columns: style.columns }, inner, true, false)?)
+    }
+  }
+  let page = Scene { width_mm: style.width_mm, height_mm: style.height_mm, title, marks }
+  validate_scene(page)?
+  Ok(page)
+}
+
+/// Typeset journal panels once, then pass the same immutable page to every encoder.
+pub fn scene(title: String, style: Style, panels: Array[Tile]) -> Result[Scene, String] {
+  compose(title, style, panels, None)
+}
+
+/// Fit and residual share the exact horizontal scale and use one set of x labels.
+pub fn residual_scene(title: String, style: Style, fit: Axes, residual: Axes) -> Result[Scene, String] {
+  if fit.x.low != residual.x.low || fit.x.high != residual.x.high || fit.log_x != residual.log_x || residual.log_y {
+    return Err("fit and residual axes must agree")
+  }
+  compose(title, style, [tile(fit)], Some(residual))
 }

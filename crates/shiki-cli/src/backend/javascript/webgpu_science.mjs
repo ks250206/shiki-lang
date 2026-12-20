@@ -137,6 +137,15 @@ function webIntrinsic(ctx, name, args, span, spec) {
     case "f64.from_bits": return webFloat(a);
     case "f64.bits": return BigInt.asIntN(64, floatBits(a));
     case "f64.text": return numberText(a);
+    case "f64.fixed": return Number.isFinite(a) ? fixed(a, b) : numberText(a);
+    case "f64.exp_fixed": return Number.isFinite(a) ? scientificText(a, Number(b), "e") : numberText(a);
+    case "f64.exp_text":
+      return Number.isFinite(a)
+        ? (Object.is(a, -0) ? "-0e0" : a.toExponential().replace("e+", "e"))
+        : numberText(a);
+    case "f64.to_f32": return Math.fround(a);
+    case "f64.to_f16": return rounded("F16", a);
+    case "f64.to_bf16": return rounded("BF16", a);
     case "f64.neg": return negate(a, 0, span);
     case "f64.add": case "f64.sub": case "f64.mul": case "f64.div": case "f64.rem":
       return binary(a, {add:"+", sub:"-", mul:"*", div:"/", rem:"%"}[op], b, 0, span);
@@ -150,7 +159,8 @@ function webIntrinsic(ctx, name, args, span, spec) {
     case "str.upper": return a.toUpperCase();
     case "str.lower": return a.toLowerCase();
     default:
-      if (group === "f64" || group === "char") return method(ctx, a, op, args.slice(1), 0, span);
+      if (group === "char") return charMethod(a, op, args.slice(1), span);
+      if (group === "f64") return method(ctx, a, op, args.slice(1), 0, span);
       fail(span, "SHK-B001", "unsupported WebGPU intrinsic " + name);
   }
 }

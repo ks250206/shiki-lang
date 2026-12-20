@@ -28,8 +28,14 @@ pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
 
 fn run(name: &str, a: &[V]) -> Data<V> {
     match name {
-        "SciFormat.tiff_decode" => super::tiff::decode(&bytes(&a[0])?, a[1].integer()),
-        "SciFormat.tiff_encode" => super::tiff::encode(&a[0], text(&a[1]), a[2].truth()),
+        "SciFormat.tiff_decode" | "SciFormat.tiff_decode_raw" => super::tiff::decode(
+            &super::common::byte_view(&a[0])?,
+            a[1].integer(),
+            name.ends_with("_raw"),
+        ),
+        "SciFormat.tiff_encode" | "SciFormat.tiff_encode_strips" | "SciFormat.tiff_encode_raw" => {
+            super::tiff::encode(&a[0], text(&a[1]), a[2].truth(), name.ends_with("_raw"))
+        }
         "SciFormat.parquet_decode" => super::parquet::decode(&bytes(&a[0])?),
         "SciFormat.parquet_encode" => {
             super::parquet::encode(&a[0], text(&a[1]), a[2].truth(), &a[3])
@@ -38,7 +44,9 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         "SciFormat.netcdf_encode" => super::netcdf::encode(a[0].integer(), &a[1], &a[2], &a[3]),
         "SciFormat.unpack" => {
             let ty = Dtype::parse(text(&a[1]))?;
-            Ok(V::packed_floats(ty.unpack_floats(&bytes(&a[0])?)?))
+            Ok(V::packed_floats(
+                ty.unpack_floats(&super::common::byte_view(&a[0])?)?,
+            ))
         }
         "SciFormat.unpack_int" => {
             let ty = Dtype::parse(text(&a[1]))?;

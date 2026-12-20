@@ -1,0 +1,386 @@
+module std.integrate
+
+import std.math
+import std.numeric
+
+// Use the same domains, errors and argument order as std.numeric.
+pub fn quad(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[F64, String] { numeric.quad(f, a, b, tol) }
+pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F64), String] {
+  numeric.quad_error(f, a, b, tol)
+}
+pub fn simpson(f: fn(F64) -> F64, a: F64, b: F64, n: Int) -> Result[F64, String] { numeric.simpson(f, a, b, n) }
+pub fn trapezoid(x: Array[F64], y: Array[F64]) -> Result[F64, String] { numeric.trapezoid(x, y) }
+pub fn cumulative_trapezoid(x: Array[F64], y: Array[F64]) -> Result[Array[F64], String] {
+  numeric.cumulative_trapezoid(x, y)
+}
+
+// Neumaier summation preserves small contributions when weights cancel.
+fn compensated_sum(values: Array[F64]) -> Result[F64, String] {
+  let mut sum = 0.0
+  let mut correction = 0.0
+  for x in values {
+    let next = sum + x
+    if sum.abs() >= x.abs() {
+      correction += (sum - next) + x
+    } else {
+      correction += (x - next) + sum
+    }
+    sum = next
+  }
+  if !(sum + correction).is_finite() {
+    return Err("non-finite sum")
+  }
+  Ok(sum + correction)
+}
+
+/// Integrate tabulated samples on a strictly monotone, possibly irregular grid.
+/// The final unpaired interval uses the quadratic through the last three points.
+pub fn simpson_samples(x: Array[F64], y: Array[F64]) -> Result[F64, String] {
+  let n = x.len()
+  if n != y.len() {
+    return Err("sample count mismatch")
+  }
+  if n < 3 {
+    return trapezoid(x, y)
+  }
+  for i in 1..<n {
+    if x[i] == x[i - 1] || (x[i] > x[i - 1]) != (x[1] > x[0]) {
+      return Err("non-monotone coordinates")
+    }
+  }
+  let mut terms: Array[F64] = []
+  let mut i = 0
+  while i + 2 < n {
+    let h = x[i + 1] - x[i]
+    let k = x[i + 2] - x[i + 1]
+    let area = (h + k) / 6.0 * ((2.0 - k / h) * y[i] + (2.0 + h / k + k / h) * y[i + 1] + (2.0 - h / k) * y[i + 2])
+    terms = terms.push(area)
+    i += 2
+  }
+  if n % 2 == 0 {
+    let h = x[n - 2] - x[n - 3]
+    let k = x[n - 1] - x[n - 2]
+    terms = terms.push(k / 6.0 * ((2.0 * k + 3.0 * h) / (h + k) * y[n - 1] + (k / h + 3.0) * y[n - 2] - (k / h) * (k / (h + k)) * y[n - 3]))
+  }
+  compensated_sum(terms)
+}
+
+/// Reusable quadrature nodes and weights. apply uses the native measure,
+/// interval maps a rule for [-1, 1] onto an oriented finite interval.
+pub struct Rule {
+  pub nodes: Array[F64],
+  pub weights: Array[F64],
+}
+
+impl Rule {
+  pub fn apply(self: Self, f: fn(F64) -> F64) -> Result[F64, String] {
+    if self.nodes.len() != self.weights.len() || self.nodes.is_empty() {
+      return Err("expected one weight per node")
+    }
+    let mut terms: Array[F64] = []
+    for i in 0..<self.nodes.len() { terms = terms.push(self.weights[i] * f(self.nodes[i])) }
+    compensated_sum(terms)
+  }
+  pub fn interval(self: Self, f: fn(F64) -> F64, a: F64, b: F64) -> Result[F64, String] {
+    let h = b * 0.5 - a * 0.5
+    let mid = a * 0.5 + b * 0.5
+    let value = h * self.apply(fn(x: F64) { f(mid + h * x) })?
+    if !value.is_finite() {
+      return Err("quadrature overflow")
+    }
+    Ok(value)
+  }
+}
+
+// Golub–Welsch. Implicit QL on the tridiagonal Jacobi matrix only needs
+// the first row of its eigenvectors to recover the quadrature weights.
+fn gaussian(diagonal: Array[F64], sub: Array[F64], mass: F64) -> Result[Rule, String] {
+  let n = diagonal.len()
+  let mut d = diagonal
+  let mut e = sub
+  let mut z = [1.0]
+  for _ in 1..<n { z = z.push(0.0) }
+  for l in 0..<n {
+    let mut steps = 0
+    loop {
+      let mut m = l
+      while m + 1 < n && e[m].abs() > F64.EPSILON * (d[m].abs() + d[m + 1].abs()) { m += 1 }
+      if m == l { break }
+      steps += 1
+      if steps > 64 {
+        return Err("quadrature eigenvalues did not converge")
+      }
+      let shift = (d[l + 1] - d[l]) / (2.0 * e[l])
+      let radius = Complex(shift, 1.0).abs()
+      let mut g = d[m] - d[l] + e[l] / (shift + if shift >= 0.0 { radius } else { -radius })
+      let mut s = 1.0
+      let mut c = 1.0
+      let mut p = 0.0
+      for j in l..<m {
+        let i = m - 1 - (j - l)
+        let f = s * e[i]
+        let b = c * e[i]
+        let r = Complex(f, g).abs()
+        e[i + 1] = r
+        if r == 0.0 {
+          return Err("degenerate quadrature rotation")
+        }
+        s = f / r
+        c = g / r
+        g = d[i + 1] - p
+        let u = (d[i] - g) * s + 2.0 * c * b
+        p = s * u
+        d[i + 1] = g + p
+        g = c * u - b
+        let t = z[i + 1]
+        z[i + 1] = s * z[i] + c * t
+        z[i] = c * z[i] - s * t
+      }
+      d[l] = d[l] - p
+      e[l] = g
+      e[m] = 0.0
+    }
+  }
+  // Sort the eigenvalues together with their eigenvector components.
+  for i in 1..<n {
+    let node = d[i]
+    let component = z[i]
+    let mut k = i
+    while k > 0 && d[k - 1] > node {
+      d[k] = d[k - 1]
+      z[k] = z[k - 1]
+      k -= 1
+    }
+    d[k] = node
+    z[k] = component
+  }
+  let mut weights: Array[F64] = []
+  for v in z { weights = weights.push(mass * v * v) }
+  Ok(Rule { nodes: d, weights })
+}
+
+fn order(n: Int) -> Result[Unit, String] {
+  if n < 1 || n > 512 {
+    return Err("expected 1..512 nodes")
+  }
+  Ok(())
+}
+
+/// Unit weight on [-1, 1]. All node constructors accept 1 through 512 points.
+pub fn gauss_legendre_nodes(n: Int) -> Result[Rule, String] {
+  order(n)?
+  let mut d: Array[F64] = []
+  let mut e: Array[F64] = []
+  for i in 1..=n {
+    let j = i.to_f64()
+    d = d.push(0.0)
+    e = e.push(j / (4.0 * j * j - 1.0).sqrt())
+  }
+  gaussian(d, e, 2.0)
+}
+
+/// Weight exp(-x²) on the real line.
+pub fn gauss_hermite_nodes(n: Int) -> Result[Rule, String] {
+  order(n)?
+  let mut d: Array[F64] = []
+  let mut e: Array[F64] = []
+  for i in 1..=n {
+    d = d.push(0.0)
+    e = e.push((0.5 * i.to_f64()).sqrt())
+  }
+  gaussian(d, e, math.pi().sqrt())
+}
+
+/// Weight x^alpha exp(-x) on [0, infinity), with alpha > -1.
+pub fn gauss_laguerre_nodes(n: Int, alpha: F64) -> Result[Rule, String] {
+  order(n)?
+  if !(alpha > -1.0 && alpha.is_finite()) {
+    return Err("expected α > −1")
+  }
+  let mut d: Array[F64] = []
+  let mut e: Array[F64] = []
+  for i in 1..=n {
+    let j = i.to_f64()
+    d = d.push(2.0 * j - 1.0 + alpha)
+    e = e.push((j * (j + alpha)).sqrt())
+  }
+  gaussian(d, e, math.gamma(1.0 + alpha)?)
+}
+
+/// Cosine-spaced points including both endpoints for n >= 2.
+pub fn clenshaw_curtis_nodes(n: Int) -> Result[Rule, String] {
+  order(n)?
+  if n == 1 {
+    return Ok(Rule { nodes: [0.0], weights: [2.0] })
+  }
+  let m = n - 1
+  let mut nodes: Array[F64] = []
+  let mut weights: Array[F64] = []
+  for j in 0..<n {
+    let theta = math.pi() * j.to_f64() / m.to_f64()
+    let mut v = 1.0
+    for k in 1..=(m / 2) {
+      let a = (2 * k).to_f64()
+      let mult = if 2 * k == m { 1.0 } else { 2.0 }
+      v -= mult * (a * theta).cos() / (a * a - 1.0)
+    }
+    nodes = nodes.push(-theta.cos())
+    let factor = if j == 0 || j == m { 1.0 } else { 2.0 }
+    weights = weights.push(factor * v / m.to_f64())
+  }
+  Ok(Rule { nodes: nodes, weights: weights })
+}
+
+pub fn gauss_legendre(f: fn(F64) -> F64, a: F64, b: F64, n: Int) -> Result[F64, String] {
+  gauss_legendre_nodes(n)?.interval(f, a, b)
+}
+
+pub fn gauss_hermite(f: fn(F64) -> F64, n: Int) -> Result[F64, String] {
+  gauss_hermite_nodes(n)?.apply(f)
+}
+
+pub fn gauss_laguerre(f: fn(F64) -> F64, n: Int, alpha: F64) -> Result[F64, String] {
+  gauss_laguerre_nodes(n, alpha)?.apply(f)
+}
+
+pub fn clenshaw_curtis(f: fn(F64) -> F64, a: F64, b: F64, n: Int) -> Result[F64, String] {
+  clenshaw_curtis_nodes(n)?.interval(f, a, b)
+}
+
+/// Integrate f(x, y) over [ax, bx] × [ay, by] with n points per axis.
+pub fn dblquad(f: fn(F64, F64) -> F64, ax: F64, bx: F64, ay: F64, by: F64, n: Int) -> Result[F64, String] {
+  let rule = gauss_legendre_nodes(n)?
+  let mid = 0.5 * ax + 0.5 * bx
+  let half = 0.5 * bx - 0.5 * ax
+  let mut terms: Array[F64] = []
+  for i in 0..<n {
+    let x = mid + half * rule.nodes[i]
+    let inner = rule.interval(fn(y: F64) { f(x, y) }, ay, by)?
+    terms = terms.push(rule.weights[i] * inner * half)
+  }
+  compensated_sum(terms)
+}
+
+pub struct LebedevPoint {
+  pub x: F64,
+  pub y: F64,
+  pub z: F64,
+  pub weight: F64,
+}
+
+fn orbit(points: Array[LebedevPoint], a: F64, b: F64, c: F64, w: F64) -> Array[LebedevPoint] {
+  let mut out = points
+  let permutations = [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]
+  for j in 0..<6 {
+    let v = permutations[j]
+    let mut seen = false
+    for k in 0..<j { if v == permutations[k] { seen = true } }
+    if !seen {
+      for x in [1.0, -1.0] {
+        for y in [1.0, -1.0] {
+          for z in [1.0, -1.0] {
+            if (x > 0.0 || v[0] != 0.0) && (y > 0.0 || v[1] != 0.0) && (z > 0.0 || v[2] != 0.0) {
+              out = out.push(LebedevPoint { x: x * v[0], y: y * v[1], z: z * v[2], weight: 4.0 * math.pi() * w })
+            }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+// Orbit data from moonScienceCore/integrate/quadrature_rules.mbt (MIT).
+/// Unit-sphere grid with weights summing to 4π. Supported point counts
+/// are 6, 14, 26, 38, 50, 74, 86, 110, 146, 170 and 194.
+pub fn lebedev_grid(count: Int) -> Result[Array[LebedevPoint], String] {
+  let mut pts: Array[LebedevPoint] = []
+  let h = 1.0 / (2.0).sqrt()
+  let t = 1.0 / (3.0).sqrt()
+  match count {
+    6 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 1.0 / 6.0)
+    },
+    14 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 1.0 / 15.0)
+      pts = orbit(pts, t, t, t, 0.075)
+    },
+    26 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 1.0 / 21.0)
+      pts = orbit(pts, h, h, 0.0, 4.0 / 105.0)
+      pts = orbit(pts, t, t, t, 9.0 / 280.0)
+    },
+    38 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 1.0 / 105.0)
+      pts = orbit(pts, t, t, t, 9.0 / 280.0)
+      pts = orbit(pts, 0.45970084338098305, 0.8880738339771153, 0.0, 1.0 / 35.0)
+    },
+    50 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 0.012698412698412698)
+      pts = orbit(pts, h, h, 0.0, 0.022574955908289243)
+      pts = orbit(pts, t, t, t, 0.02109375)
+      pts = orbit(pts, 0.30151134457776363, 0.30151134457776363, 0.9045340337332909, 0.02017333553791887)
+    },
+    74 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 0.0005130671797338464)
+      pts = orbit(pts, h, h, 0.0, 0.01660406956574204)
+      pts = orbit(pts, t, t, t, -0.029586038961038962)
+      pts = orbit(pts, 0.4803844614152614, 0.4803844614152614, 0.7337993857053428, 0.026576207082159464)
+      pts = orbit(pts, 0.32077264898077645, 0.9471562213625879, 0.0, 0.01652217099371571)
+    },
+    86 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 0.011544011544011544)
+      pts = orbit(pts, t, t, t, 0.011943909085856283)
+      pts = orbit(pts, 0.6943540066026663, 0.6943540066026663, 0.18906355288539547, 0.011876501294537142)
+      pts = orbit(pts, 0.36960284645415026, 0.36960284645415026, 0.8525183117012676, 0.011110555710603402)
+      pts = orbit(pts, 0.3742430390903412, 0.9273306571511725, 0.0, 0.011812303746904475)
+    },
+    110 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 0.0038282704949371615)
+      pts = orbit(pts, t, t, t, 0.009793737512487513)
+      pts = orbit(pts, 0.6904210483822921, 0.6904210483822921, 0.21595729184584883, 0.009942814891178103)
+      pts = orbit(pts, 0.39568947305594193, 0.39568947305594193, 0.8287699812525922, 0.009595471336070962)
+      pts = orbit(pts, 0.18511563534473616, 0.18511563534473616, 0.9651240350865941, 0.008211737283191111)
+      pts = orbit(pts, 0.4783690288121502, 0.8781589106040661, 0.0, 0.009694996361663029)
+    },
+    146 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 0.0062311866635998605)
+      pts = orbit(pts, h, h, 0.0, 0.007913582690846072)
+      pts = orbit(pts, t, t, t, 0.008559575701091362)
+      pts = orbit(pts, 0.675586904540603, 0.675586904540603, 0.29523663191835187, 0.004644831901554378)
+      pts = orbit(pts, 0.20174230665308415, 0.20174230665308415, 0.9584362698753558, 0.00773637393132387)
+      pts = orbit(pts, 0.44366820780621363, 0.8961911187810457, 0.0, 0.007625284539988765)
+      pts = orbit(pts, 0.2995799659482638, 0.4961882891085466, 0.8148920331884283, 0.006646198191056433)
+    },
+    170 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 0.005544842902037364)
+      pts = orbit(pts, h, h, 0.0, 0.006071332770670752)
+      pts = orbit(pts, t, t, t, 0.006383674773515093)
+      pts = orbit(pts, 0.6743601460362766, 0.6743601460362766, 0.3007935951377015, 0.006317929009813725)
+      pts = orbit(pts, 0.431891069671941, 0.431891069671941, 0.7917955593934921, 0.006201670006589077)
+      pts = orbit(pts, 0.25512526211141345, 0.25512526211141345, 0.9326425903126906, 0.00518338758774779)
+      pts = orbit(pts, 0.26139313603359887, 0.9652324219764483, 0.0, 0.005477143385137348)
+      pts = orbit(pts, 0.14466307443251153, 0.49904531617960374, 0.8544158046846588, 0.005968383987681156)
+    },
+    194 => {
+      pts = orbit(pts, 1.0, 0.0, 0.0, 0.0017823404472446112)
+      pts = orbit(pts, h, h, 0.0, 0.005716905949977102)
+      pts = orbit(pts, t, t, t, 0.005573383178848738)
+      pts = orbit(pts, 0.6712973442695226, 0.6712973442695226, 0.31419699418258606, 0.005608704082587997)
+      pts = orbit(pts, 0.4446933178717437, 0.4446933178717437, 0.7774932193147671, 0.0055187714672736135)
+      pts = orbit(pts, 0.28924656275754385, 0.28924656275754385, 0.9125090968674737, 0.005158237711805383)
+      pts = orbit(pts, 0.12993354476500668, 0.12993354476500668, 0.9829723027072533, 0.004106777028169394)
+      pts = orbit(pts, 0.34577021976112826, 0.9383192181375916, 0.0, 0.005051846064614809)
+      pts = orbit(pts, 0.15904171053835295, 0.525118572443642, 0.8360360154824589, 0.0055302489162330935)
+    },
+    _ => return Err("unsupported Lebedev point count"),
+  }
+  Ok(pts)
+}
+
+pub fn integrate_sphere_lebedev(f: fn(F64, F64, F64) -> F64, count: Int) -> Result[F64, String] {
+  let pts = lebedev_grid(count)?
+  let mut terms: Array[F64] = []
+  for p in pts { terms = terms.push(p.weight * f(p.x, p.y, p.z)) }
+  compensated_sum(terms)
+}

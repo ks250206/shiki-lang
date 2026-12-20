@@ -1,5 +1,8 @@
 module std.crystal
 
+// Deprecated in 0.9.0. Retained throughout Edition 2026.
+// Migrate to matlib.crystal in shiki-ext/matlib (ADR 0347).
+
 // Crystal structures (ADR 0071): symmetry operations, CIF reading, expansion
 // of the asymmetric unit, interatomic distances, reflection lists with
 // space-group extinctions and multiplicities, structure factors and powder

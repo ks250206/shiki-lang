@@ -1,0 +1,446 @@
+module std.plot.export.truetype
+import std.plot as s
+import std.plot.export.fonts
+import std.bytes
+import std.compress
+
+// Read static TrueType outlines only. Hint programs are skipped. Every
+// subtable is bounded before indexing, including composite glyph children.
+fn byte(b: bytes.Bytes, at: Int) -> Result[Int, String] { b.get(at).ok_or("truncated font") }
+fn word(b: bytes.Bytes, at: Int) -> Result[Int, String] { Ok(256 * byte(b, at)? + byte(b, at + 1)?) }
+fn long(b: bytes.Bytes, at: Int) -> Result[Int, String] { Ok(65536 * word(b, at)? + word(b, at + 2)?) }
+fn signed(n: Int) -> Int { if n >= 32768 { n - 65536 } else { n } }
+fn table(b: bytes.Bytes, tag: String) -> Result[bytes.Bytes, String] {
+  let key = bytes.from_array(bytes.utf8(tag)?)?
+  let count = word(b, 4)?
+  if count > 512 {
+    return Err("invalid font directory")
+  }
+  for i in 0..<count {
+    let at = 12 + 16 * i
+    if b.slice(at, at + 4)? == key {
+      let offset = long(b, at + 8)?
+      let len = long(b, at + 12)?
+      return b.slice(offset, offset + len)
+    }
+  }
+  Err("missing TrueType table " + tag)
+}
+fn postscript(b: bytes.Bytes) -> Result[String, String] {
+  let start = word(b, 4)?
+  for i in 0..<word(b, 2)? {
+    let off = 6 + 12 * i
+    let platform = word(b, off)?
+    if word(b, off + 6)? != 6 || (platform != 0 && platform != 1 && platform != 3) { continue }
+    let at = start + word(b, off + 10)?
+    let data = b.slice(at, at + word(b, off + 8)?)?
+    if data.len() > 126 || (platform != 1 && data.len() % 2 != 0) { continue }
+    let mut name = ""
+    for j in 0..<data.len() {
+      let c = data.at(j)
+      if platform != 1 && j % 2 == 0 {
+        if c != 0 {
+          return Err("expected ASCII PostScript name")
+        }
+        continue
+      }
+      if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 95 || c == 46) {
+        return Err("invalid PostScript font name")
+      }
+      name = name + c.to_char().unwrap_or('?').to_string()
+    }
+    if name != "" && name.len() <= 63 {
+      return Ok(name)
+    }
+  }
+  Err("no PostScript font name")
+}
+fn mapping(b: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  if word(b, 0)? != 0 || word(b, 2)? > 512 {
+    return Err("invalid cmap")
+  }
+  let mut best = 0
+  for i in 0..<word(b, 2)? {
+    let at = 4 + 8 * i
+    let platform = word(b, at)?
+    let encoding = word(b, at + 2)?
+    let bmp = (platform == 0 && encoding <= 3) || (platform == 3 && encoding == 1)
+    let full = (platform == 0 && (encoding == 4 || encoding == 6)) || (platform == 3 && encoding == 10)
+    if !bmp && !full { continue }
+    let p = long(b, at + 4)?
+    if p < 4 + 8 * word(b, 2)? {
+      return Err("invalid cmap offset")
+    }
+    let fmt = word(b, p)?
+    if fmt == 12 && full {
+      return b.slice(p, p + long(b, p + 4)?)
+    }
+    if fmt == 4 && bmp { best = p }
+  }
+  if best == 0 {
+    return Err("expected Unicode cmap 4 or 12")
+  }
+  b.slice(best, best + word(b, best + 2)?)
+}
+fn glyph_id(map: bytes.Bytes, cp: Int) -> Result[Int, String] {
+  let large = word(map, 0)? == 12
+  let count = if large { long(map, 12)? } else { word(map, 6)? / 2 }
+  if count < 1 || (if large { 16 + 12 * count } else { 16 + 8 * count }) > map.len() {
+    return Err("invalid Unicode cmap size")
+  }
+  let mut lo = 0
+  let mut hi = count
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let end = if large { long(map, 20 + mid * 12)? } else { word(map, 14 + mid * 2)? }
+    if cp > end { lo = mid + 1 } else { hi = mid }
+  }
+  if lo == count {
+    return Ok(0)
+  }
+  if large {
+    let at = 16 + lo * 12
+    let start = long(map, at)?
+    return Ok(if cp < start { 0 } else { long(map, at + 8)? + cp - start })
+  }
+  let start = word(map, 16 + 2 * count + 2 * lo)?
+  if cp < start {
+    return Ok(0)
+  }
+  let delta = word(map, 16 + 4 * count + 2 * lo)?
+  let off = 16 + 6 * count + 2 * lo
+  let range = word(map, off)?
+  let gid = if range == 0 { cp } else { word(map, off + range + 2 * (cp - start))? }
+  Ok(if gid == 0 { 0 } else { (gid + delta) % 65536 })
+}
+struct Tables { loca: bytes.Bytes, data: bytes.Bytes, wide: Bool }
+fn location(t: Tables, i: Int) -> Result[Int, String] {
+  if t.wide { long(t.loca, i * 4) } else { Ok(word(t.loca, i * 2)? * 2) }
+}
+fn deltas(b: bytes.Bytes, at: Int, flags: Array[Int], mask: Int) -> Result[(Array[F64], Int), String] {
+  let mut offset = at
+  let mut value = 0
+  let mut points: Array[F64] = []
+  for f in flags {
+    let positive = f / (mask * 8) % 2 == 1
+    if f / mask % 2 == 1 {
+      let step = byte(b, offset)?
+      value += if positive { step } else { -step }
+      offset += 1
+    } else if !positive {
+      value += signed(word(b, offset)?)
+      offset += 2
+    }
+    points = points.push(value.to_f64())
+  }
+  Ok((points, offset))
+}
+fn flatten(x: Array[F64], y: Array[F64], flags: Array[Int], first: Int, last: Int) -> Array[s.Point] {
+  let mut path: Array[s.Point] = []
+  for i in first..=last {
+    let next = if i == last { first } else { i + 1 }
+    let on = flags[i] % 2 == 1
+    let a = s.Point { x: x[i], y: y[i] }
+    let b = s.Point { x: x[next], y: y[next] }
+    let start = if on { a } else { s.Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 } }
+    if on { path = path.push(start) }
+    else {
+      let prev = if i == first { last } else { i - 1 }
+      let u = if flags[prev] % 2 == 1 { s.Point { x: x[prev], y: y[prev] } } else { s.Point { x: (x[prev] + a.x) * 0.5, y: (y[prev] + a.y) * 0.5 } }
+      let v = if flags[next] % 2 == 1 { b } else { start }
+      let bend = (u.x - 2.0 * a.x + v.x).abs().max((u.y - 2.0 * a.y + v.y).abs())
+      let n = ((bend * 0.13).sqrt().to_int().unwrap_or(4) + 1).max(2).min(24)
+      for k in 0..<n {
+        if k == 0 && flags[prev] % 2 == 1 { continue }
+        let t = k.to_f64() / n.to_f64()
+        let q = 1.0 - t
+        path = path.push(s.Point { x: q * q * u.x + 2.0 * q * t * a.x + t * t * v.x, y: q * q * u.y + 2.0 * q * t * a.y + t * t * v.y })
+      }
+    }
+  }
+  path
+}
+fn paths(t: Tables, gid: Int, depth: Int, budget: Int) -> Result[(Array[Array[s.Point]], Int), String] {
+  let mut remaining = budget
+  if depth > 6 {
+    return Err("nested composite glyph limit")
+  }
+  let b = t.data.slice(location(t, gid)?, location(t, gid + 1)?)?
+  if b.is_empty() {
+    return Ok(([], remaining))
+  }
+  let count = signed(word(b, 0)?)
+  let mut out: Array[Array[s.Point]] = []
+  if count < 0 {
+    let mut pos = 10
+    let mut total = 0
+    let mut visits = 0
+    while true {
+      visits += 1
+      if visits > 64 || remaining <= 0 {
+        return Err("composite glyph visit limit")
+      }
+      let flags = word(b, pos)?
+      let child = word(b, pos + 2)?
+      pos += 4
+      if flags / 2 % 2 == 0 {
+        return Err("point-attached composite unsupported")
+      }
+      let wide = flags % 2 == 1
+      let arg = fn(i: Int) -> Result[F64, String] {
+        if wide {
+          return Ok(signed(word(b, i)?).to_f64())
+        }
+        let n = byte(b, i)?
+        Ok(if n >= 128 { (n - 256).to_f64() } else { n.to_f64() })
+      }
+      let dx = arg(pos)?
+      let dy = arg(pos + if wide { 2 } else { 1 })?
+      pos += if wide { 4 } else { 2 }
+      let mut a = 1.0
+      let mut d = 1.0
+      let mut c = 0.0
+      let mut e = 0.0
+      if flags / 8 % 2 == 1 || flags / 64 % 2 == 1 || flags / 128 % 2 == 1 {
+        a = signed(word(b, pos)?).to_f64() / 16384.0
+        pos += 2
+        d = a
+        if flags / 128 % 2 == 1 {
+          c = signed(word(b, pos)?).to_f64() / 16384.0
+          e = signed(word(b, pos + 2)?).to_f64() / 16384.0
+          pos += 4
+        }
+        if flags / 8 % 2 == 0 { d = signed(word(b, pos)?).to_f64() / 16384.0
+          pos += 2
+        }
+      }
+      let (paths_child, rest) = paths(t, child, depth + 1, remaining - 1)?
+      remaining = rest
+      for contour in paths_child {
+        total += contour.len()
+        if total > 50000 {
+          return Err("composite glyph too large")
+        }
+        out = out.push(contour.iter().map(fn(p: s.Point) { s.Point { x: a * p.x + e * p.y + dx, y: c * p.x + d * p.y + dy } }).collect())
+      }
+      if flags / 32 % 2 == 0 { break }
+    }
+    return Ok((out, remaining))
+  }
+  if count == 0 {
+    return Ok(([], remaining))
+  }
+  let points = 1 + word(b, 8 + count * 2)?
+  if points > 10000 || count > 2048 {
+    return Err("glyph too large")
+  }
+  let mut pos = 12 + count * 2 + word(b, 10 + count * 2)?
+  let mut flags: Array[Int] = []
+  while flags.len() < points {
+    let f = byte(b, pos)?
+    pos += 1
+    flags = flags.push(f)
+    if f / 8 % 2 == 1 {
+      for _i in 0..<byte(b, pos)? { flags = flags.push(f) }
+      pos += 1
+    }
+  }
+  if flags.len() != points {
+    return Err("glyph flag overrun")
+  }
+  let (x, at) = deltas(b, pos, flags, 2)?
+  let (y, _end) = deltas(b, at, flags, 4)?
+  let mut first = 0
+  for i in 0..<count {
+    let last = word(b, 10 + 2 * i)?
+    if first > last || last >= points {
+      return Err("invalid outline")
+    }
+    let path = flatten(x, y, flags, first, last)
+    if path.len() > 1 { out = out.push(path) }
+    first = last + 1
+  }
+  Ok((out, remaining))
+}
+/// Load a trusted embeddable static TrueType face. Read only the outlines
+/// needed by these text spans. PDF embeds the complete original font program.
+pub fn load(data: bytes.Bytes, text: String) -> Result[fonts.Face, String] {
+  if text.byte_len() > 8388608 || data.len() > 16777216 || long(data, 0)? != 65536 {
+    return Err("expected a static TrueType font (.ttf)")
+  }
+  if table(data, "fvar").is_ok() {
+    return Err("use a static font instance")
+  }
+  let rights = word(table(data, "OS/2")?, 8)?
+  if rights / 2 % 2 == 1 || rights / 512 % 2 == 1 {
+    return Err("font disallows embedding outlines")
+  }
+  let head = table(data, "head")?
+  let em = word(head, 18)?.to_f64()
+  if em < 16.0 || em > 16384.0 {
+    return Err("invalid units per em")
+  }
+  let hhea = table(data, "hhea")?
+  let metrics = word(hhea, 34)?
+  if metrics <= 0 {
+    return Err("missing horizontal metrics")
+  }
+  let hmtx = table(data, "hmtx")?
+  let t = Tables { loca: table(data, "loca")?, data: table(data, "glyf")?, wide: word(head, 50)? == 1 }
+  let num_glyphs = word(table(data, "maxp")?, 4)?
+  let cmap = mapping(table(data, "cmap")?)?
+  let mut codes: Array[Int] = []
+  for ch in text.chars() {
+    let cp = ch.to_int()
+    if !codes.contains(cp) {
+      codes = codes.push(cp)
+      if codes.len() > 2048 {
+        return Err("too many unique characters")
+      }
+    }
+  }
+  let mut glyphs: Array[fonts.Glyph] = []
+  for cp in codes.sort_by_key(fn(x: Int) { x }) {
+    if cp > 65535 {
+      return Err("supplementary plane glyphs unsupported")
+    }
+    let gid = glyph_id(cmap, cp)?
+    if gid >= num_glyphs {
+      return Err("invalid glyph id")
+    }
+    if gid == 0 { continue }
+    let mut contours: Array[String] = []
+    for path in paths(t, gid, 0, 256)?.0 {
+      contours = contours.push(path.iter().map(fn(p: s.Point) { (2048.0 * p.x / em).round().to_int().unwrap_or(0).to_string() + " " + (2048.0 * p.y / em).round().to_int().unwrap_or(0).to_string() }).collect().join(" "))
+    }
+    let advance = word(hmtx, 4 * gid.min(metrics - 1))?.to_f64() / em
+    glyphs = glyphs.push(fonts.Glyph { code: cp, id: gid, width: advance, contours: contours.join(";") })
+  }
+  let mut bbox: Array[String] = []
+  for i in 0..<4 { bbox = bbox.push((signed(word(head, 36 + 2 * i)?).to_f64() * 1000.0 / em).round().to_int().unwrap_or(0).to_string()) }
+  Ok(fonts.Face { name: postscript(table(data, "name")?)?, packed: compress.zlib_bytes(data)?, length: data.len(), glyphs: glyphs, bounds: bbox.join(" "), ascent: signed(word(hhea, 4)?).to_f64() * 1000.0 / em, descent: signed(word(hhea, 6)?).to_f64() * 1000.0 / em })
+}
+
+// CIDToGIDMap is Identity. Preserve glyph indices by assigning zero-length
+// loca intervals to unused outlines. Follow composite references as a set.
+fn closure(t: Tables, glyphs: Array[fonts.Glyph], count: Int) -> Result[Array[Int], String] {
+  let mut ids = [0]
+  for g in glyphs {
+    if !ids.contains(g.id) { ids = ids.push(g.id) }
+  }
+  let mut index = 0
+  while index < ids.len() {
+    let id = ids[index]
+    index += 1
+    if id >= count {
+      return Err("invalid subset glyph")
+    }
+    let body = t.data.slice(location(t, id)?, location(t, id + 1)?)?
+    if body.is_empty() || signed(word(body, 0)?) >= 0 { continue }
+    let mut at = 10
+    while true {
+      let flags = word(body, at)?
+      let child = word(body, at + 2)?
+      if !ids.contains(child) { ids = ids.push(child) }
+      if (flags & 32) == 0 { break }
+      at += if (flags & 1) == 1 { 8 } else { 6 }
+      at += if (flags & 8) != 0 { 2 } else if (flags & 64) != 0 { 4 } else if (flags & 128) != 0 { 8 } else { 0 }
+    }
+  }
+  Ok(ids)
+}
+
+fn checksum(data: bytes.Bytes) -> Int {
+  let mut total = 0
+  for i in 0..<(data.len() / 4) {
+    let j = i * 4
+    total = (total + data.at(j) * 16777216 + data.at(j + 1) * 65536 + data.at(j + 2) * 256 + data.at(j + 3)) % 4294967296
+  }
+  total
+}
+
+fn subset_map(glyphs: Array[fonts.Glyph]) -> Result[bytes.Bytes, String] {
+  // One format 4 segment per BMP code point and the required sentinel.
+  let n = glyphs.len() + 1
+  let mut power = 1
+  let mut selector = 0
+  while power * 2 <= n {
+    power *= 2
+    selector += 1
+  }
+  let mut out = bytes.ByteBuf.new()
+  for v in [0, 1, 3, 1, 0, 12, 4, 16 + n * 8, 0, 2 * n, 2 * power, selector, 2 * (n - power)] {
+    out = out.extend(bytes.u16_to_be_bytes(v)?)
+  }
+  for pass in 0..<2 {
+    if pass == 1 { out = out.extend_array([0, 0])? }
+    for g in glyphs { out = out.extend(bytes.u16_to_be_bytes(g.code)?) }
+    out = out.extend_array([255, 255])?
+  }
+  for g in glyphs { out = out.extend(bytes.u16_to_be_bytes((g.id + 65536 - g.code) % 65536)?) }
+  Ok(out.extend_array([0, 1])?.extend(bytes.Bytes.filled(n * 2, 0)?).to_bytes())
+}
+
+/// Subset the bundled static fonts only. Custom programs may forbid subsetting.
+pub fn subset(bold: Bool, text: String) -> Result[fonts.Face, String] {
+  let face = fonts.bundled(bold)?
+  let data = compress.unzlib_bytes(face.packed)?
+  let mut glyphs: Array[fonts.Glyph] = []
+  for g in face.glyphs {
+    if text.contains(g.code.to_char().unwrap_or('?').to_string()) { glyphs = glyphs.push(g) }
+  }
+  let tables = Tables { loca: table(data, "loca")?, data: table(data, "glyf")?, wide: false }
+  let count = word(table(data, "maxp")?, 4)?
+  let used = closure(tables, glyphs, count)?
+  let mut outlines = bytes.ByteBuf.new()
+  let mut offsets = bytes.ByteBuf.new()
+  for id in 0..<count {
+    offsets = offsets.extend(bytes.u16_to_be_bytes(outlines.len() / 2)?)
+    if used.contains(id) {
+      outlines = outlines.extend(tables.data.slice(location(tables, id)?, location(tables, id + 1)?)?)
+    }
+  }
+  offsets = offsets.extend(bytes.u16_to_be_bytes(outlines.len() / 2)?)
+  let prefix = if bold { "PLATEB+" } else { "PLATER+" }
+  let name = prefix + face.name
+  let mut names = table(data, "name")?
+  // Append the subset's PostScript name. Keep all the license records.
+  for i in 0..<word(names, 2)? {
+    let at = 6 + i * 12
+    if word(names, at + 6)? == 6 {
+      let record = bytes.u16_to_be_bytes(name.len() * 2)?.concat(bytes.u16_to_be_bytes(names.len() - word(names, 4)?)?)
+      let mut extra = bytes.ByteBuf.new()
+      for c in name.chars() { extra = extra.extend(bytes.u16_to_be_bytes(c.to_int())?) }
+      names = names.slice(0, at + 8)?.concat(record).concat(names.slice(at + 12, names.len())?).concat(extra.to_bytes())
+    }
+  }
+  let n = word(data, 4)?
+  let header = 12 + 16 * n
+  let mut directory = data.slice(0, 12)?.to_buf()
+  let mut body = bytes.ByteBuf.new()
+  let mut adjustment = 0
+  for i in 0..<n {
+    let at = 12 + i * 16
+    let tag = data.slice(at, at + 4)?.to_utf8()?
+    let offset = header + body.len()
+    let raw = match tag {
+      "glyf" => outlines.to_bytes(),
+      "loca" => offsets.to_bytes(),
+      "cmap" => subset_map(glyphs)?,
+      "name" => names,
+      "head" => {
+        let head = table(data, tag)?
+        adjustment = offset + 8
+        head.slice(0, 8)?.concat(bytes.Bytes.filled(4, 0)?).concat(head.slice(12, head.len())?)
+      },
+      _ => table(data, tag)?,
+    }
+    let padded = raw.concat(bytes.Bytes.filled((4 - raw.len() % 4) % 4, 0)?)
+    directory = directory.extend_utf8(tag).extend(bytes.u32_to_be_bytes(checksum(padded))?).extend(bytes.u32_to_be_bytes(offset)?).extend(bytes.u32_to_be_bytes(raw.len())?)
+    body = body.extend(padded)
+  }
+  let raw = directory.extend(body.to_bytes()).to_bytes()
+  let delta = (2981146554 + 4294967296 - checksum(raw)) % 4294967296
+  let program = raw.slice(0, adjustment)?.concat(bytes.u32_to_be_bytes(delta)?).concat(raw.slice(adjustment + 4, raw.len())?)
+  Ok(fonts.Face { name, packed: compress.zlib_bytes(program)?, length: program.len(), glyphs, bounds: face.bounds, ascent: face.ascent, descent: face.descent })
+}

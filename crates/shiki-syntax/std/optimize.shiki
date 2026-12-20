@@ -1216,14 +1216,16 @@ fn constrained_core(
         return Err("non-finite objective")
       }
       for j in 0..<m_eq {
-        let hj = eq[j](pt)
+        let constraint = eq[j]
+        let hj = constraint(pt)
         if !hj.is_finite() {
           return Err("non-finite equality constraint")
         }
         val += cur_lam[j] * hj + 0.5 * cur_rho * hj * hj
       }
       for k in 0..<m_ineq {
-        let gk = ineq[k](pt)
+        let constraint = ineq[k]
+        let gk = constraint(pt)
         if !gk.is_finite() {
           return Err("non-finite inequality constraint")
         }
@@ -1241,7 +1243,8 @@ fn constrained_core(
       let mut val = fv
       let mut grad = gf
       for j in 0..<m_eq {
-        let (hj, gh) = eq_vg[j](pt)?
+        let constraint = eq_vg[j]
+        let (hj, gh) = constraint(pt)?
         if !hj.is_finite() || gh.len() != n {
           return Err("non-finite equality constraint or gradient mismatch")
         }
@@ -1250,13 +1253,15 @@ fn constrained_core(
         for i in 0..<n { grad[i] += w * gh[i] }
       }
       for k in 0..<m_ineq {
-        let gk = ineq[k](pt)
+        let constraint = ineq[k]
+        let gk = constraint(pt)
         if !gk.is_finite() {
           return Err("non-finite inequality constraint")
         }
         let shifted = cur_mu[k] + cur_rho * gk
         if shifted > 0.0 {
-          let (_gk2, gg) = ineq_vg[k](pt)?
+          let constraint = ineq_vg[k]
+          let (_gk2, gg) = constraint(pt)?
           if gg.len() != n {
             return Err("inequality constraint gradient dimension mismatch")
           }
@@ -1283,7 +1288,8 @@ fn constrained_core(
     // Evaluate primal constraint violation, complementarity, and update PHR multipliers.
     let mut viol = 0.0
     for j in 0..<m_eq {
-      let hj = eq[j](x)
+      let constraint = eq[j]
+      let hj = constraint(x)
       if !hj.is_finite() {
         return Err("non-finite equality constraint")
       }
@@ -1293,7 +1299,8 @@ fn constrained_core(
     let mut compl = 0.0
     let mut max_mu = 0.0
     for k in 0..<m_ineq {
-      let gk = ineq[k](x)
+      let constraint = ineq[k]
+      let gk = constraint(x)
       if !gk.is_finite() {
         return Err("non-finite inequality constraint")
       }
@@ -1377,4 +1384,79 @@ pub fn minimize_constrained_with_grad(
     ineq_vg = ineq_vg.push(fn(pt: Array[F64]) -> Result[(F64, Array[F64]), String] { Ok((gf(pt), gg(pt))) })
   }
   constrained_core(f, grad_f_eval, eq, eq_vg, ineq, ineq_vg, x0, lower, upper, opts)
+}
+
+/// Return indices in input order, retaining tied nondominated points.
+pub fn pareto_indices(values: Array[Array[F64]], maximize: Array[Bool]) -> Result[Array[Int], String] {
+  if maximize.is_empty() {
+    return Err("no objectives")
+  }
+  for row in values {
+    if row.len() != maximize.len() || !row.iter().all(fn(v: F64) { v.is_finite() }) {
+      return Err("invalid objective row")
+    }
+  }
+  let mut front: Array[Int] = []
+  for i in 0..<values.len() {
+    let mut dominated = false
+    for other in values {
+      let mut better = false
+      let mut worse = false
+      for j in 0..<maximize.len() {
+        if values[i][j] == other[j] { continue }
+        if (other[j] > values[i][j]) == maximize[j] {
+          better = true
+        } else {
+          worse = true
+          break
+        }
+      }
+      if better && !worse {
+        dominated = true
+        break
+      }
+    }
+    if !dominated { front = front.push(i) }
+  }
+  Ok(front)
+}
+pub fn pareto_front(x: Array[Array[F64]], y: Array[Array[F64]]) -> Result[(Array[Array[F64]], Array[Array[F64]]), String] {
+  if x.len() != y.len() || y.is_empty() {
+    return Err("invalid objective table")
+  }
+  let ids = pareto_indices(y, Array.filled(y[0].len(), false))?
+  let mut points: Array[Array[F64]] = []
+  let mut objectives: Array[Array[F64]] = []
+  for i in ids {
+    points = points.push(x[i])
+    objectives = objectives.push(y[i])
+  }
+  Ok((points, objectives))
+}
+/// Exact union of dominated rectangles for two minimized objectives.
+pub fn hypervolume_2d(values: Array[Array[F64]], reference: Array[F64]) -> Result[F64, String] {
+  if reference.len() != 2 || !reference.iter().all(fn(v: F64) { v.is_finite() }) {
+    return Err("invalid reference point")
+  }
+  for row in values {
+    if row.len() != 2 || !row[0].is_finite() || !row[1].is_finite() {
+      return Err("expected two finite objectives")
+    }
+  }
+  let mut ids: Array[Int] = []
+  for i in 0..<values.len() { ids = ids.push(i) }
+  let sorted = ids.sort_by(fn(a: Int, b: Int) {
+    if values[a][0] < values[b][0] { -1 } else if values[a][0] > values[b][0] { 1 } else { 0 }
+  })
+  let mut height = reference[1]
+  let mut area = 0.0
+  for i in sorted {
+    let row = values[i]
+    if row[0] < reference[0] && row[1] < height {
+      area += (reference[0] - row[0]) * (height - row[1])
+      height = row[1]
+    }
+  }
+  if !area.is_finite() { return Err("hypervolume overflow") }
+  Ok(area)
 }

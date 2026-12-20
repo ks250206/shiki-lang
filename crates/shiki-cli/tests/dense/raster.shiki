@@ -1,0 +1,68 @@
+import std.image
+import std.tiff
+import std.color
+import std.color.{Rgba}
+
+fn main() effects { Console } {
+  let old = image.Image { pixels: [10, 20, 30], width: 1, height: 1 }
+  assert old.format == image.Rgb8 && old.data.to_array() == old.pixels
+  let rotated = image.rotate90(old.with_dpi(120.0, 90.0).unwrap()).unwrap()
+  assert rotated.dpi_x == 90.0 && rotated.dpi_y == 120.0
+  for format in [image.Gray8, image.Gray16, image.Rgb8, image.Rgba8, image.F32] {
+    let n = 3 * 5 * image.bytes_per_pixel(format)
+    let mut buf = ByteBuf.new()
+    for i in 0..<n { buf = buf.push(i).unwrap() }
+    let im = image.from_bytes(3, 5, format, buf.to_bytes()).unwrap().with_dpi(600.0, 300.5).unwrap()
+    assert im.size_mm().is_some()
+    assert im.pixels == im.data.to_array()
+    assert tiff.to_image(tiff.from_image(im).unwrap()).unwrap().data == im.data
+    for compression in [tiff.Uncompressed, tiff.Deflate, tiff.PackBits] {
+      for order in [tiff.LittleEndian, tiff.BigEndian] {
+        let file = tiff.encode_image(im, compression, order, 2).unwrap()
+        let page = tiff.decode_bytes(file).unwrap()[0]
+        assert page.tag(273).unwrap().numbers.len() == 3
+        assert page.tag(278).unwrap().numbers == [2.0]
+        assert page.tag(279).unwrap().numbers.len() == 3
+        assert page.tag(282).unwrap().kind == 5 && page.tag(283).unwrap().kind == 5
+        assert page.tag(296).unwrap().numbers == [2.0]
+        let out = tiff.decode_image(file).unwrap()
+        assert out.format == format && out.data == im.data
+        assert out.dpi_x == im.dpi_x && out.dpi_y == im.dpi_y
+      }
+    }
+    assert im.with_dpi(0.0, 1.0).is_err()
+    assert tiff.encode_image(im, tiff.Uncompressed, tiff.LittleEndian, 0).is_err()
+  }
+  let source = tiff.from_image(old).unwrap()
+  let cm = tiff.Page {
+    tags: [
+      tiff.Tag { id: 282, kind: 5, numbers: [100.0], text: "" },
+      tiff.Tag { id: 283, kind: 5, numbers: [50.0], text: "" },
+      tiff.Tag { id: 296, kind: 3, numbers: [3.0], text: "" },
+    ],
+    ..source
+  }
+  let stack = tiff.encode_strips([source, cm], tiff.PackBits, tiff.LittleEndian, 1).unwrap()
+  let pages = tiff.decode_bytes(stack).unwrap()
+  assert pages.len() == 2 && pages[0].dpi().is_none()
+  assert pages[1].dpi().unwrap() == (254.0, 127.0)
+  assert tiff.to_image(pages[0]).unwrap().size_mm().is_none()
+  // A signaling NaN must not be quieted by a float conversion.
+  let bits = Bytes.from_array([1, 0, 128, 127, 0, 0, 0, 128]).unwrap()
+  let floats = image.from_bytes(1, 2, image.F32, bits).unwrap()
+  let file = tiff.encode_image(floats, tiff.Deflate, tiff.BigEndian, 1).unwrap()
+  assert tiff.decode_image(file).unwrap().data == bits
+  assert image.from_bytes(2, 3, image.Gray8, Bytes.empty()).is_err()
+  assert color.rgba(1.0, 0.0, 0.0, 1.1).is_err()
+  assert color.rgba(1.0, 0.0, 0.0, F64.NAN).is_err()
+  assert Rgba.from_u8(256, 0, 0, 255).is_err()
+  assert Rgba.from_hex("#abcd").unwrap().to_hex() == "#aabbccdd"
+  let src = color.rgb(1.0, 0.0, 0.0).unwrap().to_rgba(0.5).unwrap()
+  let dst = Rgba.from_u8(0, 0, 255, 255).unwrap()
+  assert src.over(dst).to_u8() == (128, 0, 128, 255)
+  assert src.lerp(dst, 0.5).unwrap().to_hex() == "#800080bf"
+  assert dst.over(src).to_rgb().to_hex() == "#0000ff"
+  let zero = color.rgba(0.5, 0.5, 0.5, 0.0).unwrap()
+  assert zero.over(zero).to_hex() == "#00000000"
+  println("ok")
+}

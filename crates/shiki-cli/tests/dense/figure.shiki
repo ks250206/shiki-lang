@@ -1,0 +1,9 @@
+import std.image
+
+fn main() effects { Console } {
+  let data = Bytes.filled(27000000, 127).unwrap()
+  let im = image.from_bytes(3000, 3000, image.Rgb8, data).unwrap()
+  println(im.data.len())
+  println(im.pixels[26999999])
+  println(im.data.slice(26999996, 27000000).unwrap())
+}

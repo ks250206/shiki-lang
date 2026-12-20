@@ -1,0 +1,18 @@
+import std.bytes
+import std.image
+
+fn main() effects { Console } {
+  let raw = bytes.from_hex_bytes("010203").unwrap()
+  let im = image.from_bytes(1, 1, image.Rgb8, raw).unwrap()
+  println(im.data.len())
+  let legacy = image.Image { width: 1, height: 1, pixels: [1, 2, 3] }
+  println(legacy.data == im.data && legacy.pixels == im.pixels)
+  let mut copy = im.pixels
+  copy[1] = 300
+  println(copy[1] == 300 && im.pixels[1] == 2 && im.data[1] == 2)
+  for format in [image.Gray8, image.Gray16, image.Rgba8, image.F32] {
+    let data = bytes.from_hex_bytes("00ff8003").unwrap().slice(0, image.bytes_per_pixel(format)).unwrap()
+    let other = image.from_bytes(1, 1, format, data).unwrap()
+    println(other.pixels == data.to_array())
+  }
+}

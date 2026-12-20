@@ -1,5 +1,7 @@
 module std.stats
 
+import std.linalg
+import std.math
 import std.random
 
 // Descriptive statistics, correlation, regression and t-tests on F64 samples.
@@ -417,6 +419,21 @@ pub fn spearman(x: Array[F64], y: Array[F64]) -> Result[Test, String] {
 
 // Ordinary least squares y = slope * x + intercept with standard errors.
 pub fn linregress(x: Array[F64], y: Array[F64]) -> Result[Regression, String] {
+  if x.len() >= 2 && x.len() == y.len() && (x.len() == 2 || y.iter().all(fn(v: F64) { v == y[0] })) {
+    sample(x, 2)?
+    sample(y, 2)?
+    if x.iter().all(fn(v: F64) { v == x[0] }) { return Err("constant sample") }
+    let constant = y[0] == y[1]
+    let slope = if constant { 0.0 } else {
+      finite((y[1] - y[0]) / finite(x[1] - x[0], "coordinate range")?, "slope")?
+    }
+    let r = if constant { 0.0 } else if slope < 0.0 { -1.0 } else { 1.0 }
+    return Ok(Regression {
+      slope: slope, intercept: finite(y[0] - slope * x[0], "intercept")?,
+      slope_error: 0.0, intercept_error: 0.0, r: r, r_squared: 1.0,
+      p_value: if constant { 1.0 } else { 0.0 },
+    })
+  }
   let (mx, my, sxx, syy, sxy) = moments(x, y)?
   let n = x.len().to_f64()
   let slope = sxy / sxx
@@ -3164,4 +3181,253 @@ pub fn from_dimensionless(xs: Array[Quantity[F64, One]]) -> Result[Array[F64], S
 // Wrap a finite dimensionless scalar (e.g. a test statistic or p-value) as `Quantity[F64, One]`.
 pub fn as_dimensionless(x: F64) -> Result[Quantity[F64, One], String] {
   Ok(Quantity[F64, One](finite(x, "dimensionless value")?))
+}
+
+/// Immutable Welford accumulator. Reassign the result of update or merge.
+pub struct OnlineStats {
+  n: Int, average: F64, m2: F64, minimum: F64, maximum: F64,
+}
+pub fn online_stats() -> OnlineStats { OnlineStats { n: 0, average: 0.0, m2: 0.0, minimum: 0.0, maximum: 0.0 } }
+
+impl OnlineStats {
+  pub fn count(self: Self) -> Int { self.n }
+  pub fn mean(self: Self) -> Result[F64, String] {
+    if self.n == 0 { Err("empty sample") } else { Ok(self.average) }
+  }
+  pub fn min(self: Self) -> Result[F64, String] {
+    if self.n == 0 { Err("empty sample") } else { Ok(self.minimum) }
+  }
+  pub fn max(self: Self) -> Result[F64, String] {
+    if self.n == 0 { Err("empty sample") } else { Ok(self.maximum) }
+  }
+  pub fn variance(self: Self, ddof: Int) -> Result[F64, String] {
+    if ddof < 0 || self.n <= ddof {
+      return Err("invalid degrees of freedom")
+    }
+    Ok(self.m2 / (self.n - ddof).to_f64())
+  }
+  pub fn std(self: Self, ddof: Int) -> Result[F64, String] { Ok(self.variance(ddof)?.sqrt()) }
+  pub fn merge(self: Self, b: Self) -> Result[Self, String] {
+    if self.n == 0 {
+      return Ok(b)
+    }
+    if b.n == 0 {
+      return Ok(self)
+    }
+    if self.n > Int.MAX - b.n {
+      return Err("count overflow")
+    }
+    let n = self.n + b.n
+    let d = b.average - self.average
+    let ratio = b.n.to_f64() / n.to_f64()
+    let v = self.m2 + b.m2 + d * (d * ratio) * self.n.to_f64()
+    let mean = self.average + d * ratio
+    if !v.is_finite() || !mean.is_finite() {
+      return Err("moment overflow")
+    }
+    Ok(OnlineStats { n: n, average: mean, m2: v, minimum: self.minimum.min(b.minimum), maximum: self.maximum.max(b.maximum) })
+  }
+  pub fn update(self: Self, x: F64) -> Result[Self, String] {
+    if !x.is_finite() {
+      return Err("non-finite observation")
+    }
+    self.merge(OnlineStats { n: 1, average: x, m2: 0.0, minimum: x, maximum: x })
+  }
+}
+
+pub struct EmaTracker { alpha: F64, average: Option[F64], var: F64 }
+pub fn ema_tracker(alpha: F64) -> Result[EmaTracker, String] {
+  if !(alpha > 0.0 && alpha <= 1.0) {
+    return Err("smoothing factor outside (0,1]")
+  }
+  Ok(EmaTracker { alpha: alpha, average: None, var: 0.0 })
+}
+
+impl EmaTracker {
+  pub fn update(self: Self, x: F64) -> Result[Self, String] {
+    if !x.is_finite() {
+      return Err("non-finite observation")
+    }
+    let avg = self.average.unwrap_or(x)
+    let d = x - avg
+    let v = if self.alpha == 1.0 { 0.0 } else { (1.0 - self.alpha) * (self.var + self.alpha * d * d) }
+    if !v.is_finite() {
+      return Err("variance overflow")
+    }
+    Ok(EmaTracker { alpha: self.alpha, average: Some(if self.alpha == 1.0 { x } else { avg + self.alpha * d }), var: v })
+  }
+  pub fn mean(self: Self) -> Result[F64, String] { self.average.ok_or("empty sample") }
+  pub fn variance(self: Self) -> Result[F64, String] {
+    if self.average == None {
+      return Err("empty sample")
+    }
+    Ok(self.var)
+  }
+  pub fn std(self: Self) -> Result[F64, String] { Ok(self.variance()?.sqrt()) }
+}
+
+pub struct OnlineLinRegress { x0: F64, y0: F64, x: OnlineStats, y: OnlineStats, xy: F64 }
+pub fn online_linregress() -> OnlineLinRegress { OnlineLinRegress { x0: 0.0, y0: 0.0, x: online_stats(), y: online_stats(), xy: 0.0 } }
+
+impl OnlineLinRegress {
+  pub fn count(self: Self) -> Int { self.x.n }
+  pub fn reset(self: Self) -> Self { online_linregress() }
+  pub fn update(self: Self, x: F64, y: F64) -> Result[Self, String] {
+    let x0 = if self.count() == 0 { x } else { self.x0 }
+    let y0 = if self.count() == 0 { y } else { self.y0 }
+    let xs = self.x.update(x - x0)?
+    let ys = self.y.update(y - y0)?
+    let xy = self.xy + (x - x0 - self.x.average) * (y - y0 - ys.average)
+    if !xy.is_finite() {
+      return Err("covariance overflow")
+    }
+    Ok(OnlineLinRegress { x0: x0, y0: y0, x: xs, y: ys, xy: xy })
+  }
+  pub fn slope(self: Self) -> Result[F64, String] {
+    if self.x.m2 <= 0.0 {
+      return Err("need distinct abscissae")
+    }
+    Ok(self.xy / self.x.m2)
+  }
+  pub fn intercept(self: Self) -> Result[F64, String] {
+    Ok(self.y0 + self.y.average - self.slope()? * (self.x0 + self.x.average))
+  }
+  pub fn r_squared(self: Self) -> Result[F64, String] {
+    let b = self.slope()?
+    Ok(if self.y.m2 == 0.0 { 1.0 } else { (b * self.xy / self.y.m2).max(0.0).min(1.0) })
+  }
+  pub fn try_fit(self: Self) -> Option[(F64, F64, F64)] {
+    if self.x.m2 <= 0.0 {
+      return None
+    }
+    Some((self.slope().unwrap(), self.intercept().unwrap(), self.r_squared().unwrap()))
+  }
+  pub fn finish(self: Self) -> Result[Regression, String] {
+    if self.count() < 3 {
+      return Err("at least three pairs required for inference")
+    }
+    let b = self.slope()?
+    let df = (self.count() - 2).to_f64()
+    let sse = (self.y.m2 - b * self.xy).max(0.0)
+    let se = (sse / df / self.x.m2).sqrt()
+    let r = if self.y.m2 == 0.0 { 0.0 } else { (self.xy / self.x.m2.sqrt() / self.y.m2.sqrt()).max(-1.0).min(1.0) }
+    let p = if self.y.m2 == 0.0 { 1.0 } else if se == 0.0 { 0.0 } else { t_two_sided(b.abs() / se, df)? }
+    Ok(Regression { slope: b, intercept: self.intercept()?, r: r, r_squared: self.r_squared()?, p_value: p, slope_error: se,
+      intercept_error: math.hypot((sse / df / self.count().to_f64()).sqrt(), se * (self.x0 + self.x.average)) })
+  }
+}
+
+pub fn covariance(a: Array[F64], b: Array[F64], ddof: Int) -> Result[F64, String] {
+  if a.len() != b.len() || ddof < 0 || a.len() <= ddof {
+    return Err("invalid covariance dimensions")
+  }
+  let mut state = online_linregress()
+  for i in 0..<a.len() { state = state.update(a[i], b[i])? }
+  Ok(state.xy / (a.len() - ddof).to_f64())
+}
+/// Observations occupy rows and features occupy columns.
+pub fn cov_matrix(a: linalg.Matrix, ddof: Int) -> Result[linalg.Matrix, String] {
+  let cols = a.transpose()?.to_rows()
+  if cols.len() > 1024 { return Err("covariance exceeds the matrix size limit") }
+  let mut flat: Array[F64] = []
+  for x in cols {
+    for y in cols { flat = flat.push(covariance(x, y, ddof)?) }
+  }
+  linalg.from_flat(cols.len(), cols.len(), flat)
+}
+
+fn weibull_domain(x: F64, shape: F64, scale: F64) -> Result[Unit, String] {
+  if !(x.is_finite() && shape > 0.0 && scale > 0.0 && shape.is_finite() && scale.is_finite()) {
+    return Err("invalid Weibull parameters")
+  }
+  Ok(())
+}
+pub fn weibull_cdf(x: F64, shape: F64, scale: F64) -> Result[F64, String] {
+  weibull_domain(x, shape, scale)?
+  if x <= 0.0 {
+    return Ok(0.0)
+  }
+  let t = (x / scale).pow(shape)
+  if !t.is_finite() {
+    return Ok(1.0)
+  }
+  Ok(-math.expm1(-t)?)
+}
+pub fn weibull_pdf(x: F64, shape: F64, scale: F64) -> Result[F64, String] {
+  weibull_domain(x, shape, scale)?
+  if x < 0.0 {
+    return Ok(0.0)
+  }
+  if x == 0.0 {
+    if shape < 1.0 {
+      return Err("singular density")
+    }
+    return Ok(if shape == 1.0 { 1.0 / scale } else { 0.0 })
+  }
+  let u = x.ln() - scale.ln()
+  let t = (shape * u).exp()
+  if !t.is_finite() {
+    return Ok(0.0)
+  }
+  Ok((shape.ln() - scale.ln() + (shape - 1.0) * u - t).exp())
+}
+pub fn weibull_ppf(p: F64, shape: F64, scale: F64) -> Result[F64, String] {
+  weibull_domain(p, shape, scale)?
+  if !(p >= 0.0 && p < 1.0) {
+    return Err("expected 0 <= probability < 1")
+  }
+  Ok(scale * (-math.ln_1p(-p)?).pow(1.0 / shape))
+}
+
+pub struct WeightedRegression {
+  pub slope: F64,
+  pub intercept: F64,
+  pub slope_error: F64,
+  pub intercept_error: F64,
+  pub covariance: F64,
+  pub chi_square: F64,
+}
+
+/// Independent, known standard uncertainties in y. Keep relative weights <= 1.
+pub fn weighted_linregress(x: Array[F64], y: Array[F64], sigma: Array[F64]) -> Result[WeightedRegression, String] {
+  if x.len() != y.len() || x.len() != sigma.len() || x.len() < 2 {
+    return Err("expected at least two pairs")
+  }
+  if x.iter().all(fn(v: F64) { v == x[0] }) {
+    return Err("invalid coordinate range")
+  }
+  let mut smallest = sigma[0]
+  for s in sigma {
+    if !s.is_finite() || s <= 0.0 {
+      return Err("expected positive standard uncertainties")
+    }
+    if s < smallest { smallest = s }
+  }
+  let scale = smallest
+  let weights = sigma.iter().map(fn(s: F64) {
+    let w = scale / s
+    w * w
+  }).collect()
+  let total = math.compensated_sum(weights)?
+  let mx = math.compensated_dot(x, weights)? / total
+  let my = math.compensated_dot(y, weights)? / total
+  let dx = x.iter().map(fn(v: F64) { v - mx }).collect()
+  let dy = y.iter().map(fn(v: F64) { v - my }).collect()
+  let mut wx: Array[F64] = []
+  for i in 0..<x.len() { wx = wx.push(weights[i] * dx[i]) }
+  let xx = math.compensated_dot(wx, dx)?
+  if xx <= 0.0 {
+    return Err("singular weighted design")
+  }
+  let slope = math.compensated_dot(wx, dy)? / xx
+  let intercept = finite(my - slope * mx, "intercept")?
+  let mut z: Array[F64] = []
+  for i in 0..<x.len() { z = z.push((dy[i] - slope * dx[i]) / sigma[i]) }
+  let se = scale / xx.sqrt()
+  let ie = math.hypot(scale / total.sqrt(), mx * se)
+  let cov = -(mx * se) * se
+  if !se.is_finite() || !ie.is_finite() || !cov.is_finite() {
+    return Err("non-finite covariance")
+  }
+  Ok(WeightedRegression { slope: slope, intercept: intercept, slope_error: se, intercept_error: ie, covariance: cov, chi_square: math.compensated_dot(z, z)? })
 }

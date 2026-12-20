@@ -58,8 +58,37 @@ pub fn lower_checked_to_core_with(
     checked: &Checked<'_>,
     extensions: Extensions,
 ) -> Result<Program<core::Function>> {
+    // Hidden byte declarations share a module with Edition 2026 host
+    // codecs. Only queue those helpers if a user root actually calls them.
+    // Plot uses these types transitively through Image. Its publication
+    // adapters and optional codecs must not become implicit program roots.
+    if crate::bytes::has_user_values(checked)
+        || checked
+            .program
+            .structs
+            .iter()
+            .any(|s| s.name.text == "std::plot::Scene")
+    {
+        let (hir, traits, deferred) = lower_hir(checked, true, extensions)?;
+        let roots = super::roots(&hir, &traits)
+            .into_iter()
+            .filter(|f| {
+                let name = &hir.functions[f.0].signature.item.name;
+                !name.starts_with("std::")
+            })
+            .collect::<Vec<_>>();
+        return super::mono::specialize(&hir, &traits, &roots, &deferred);
+    }
     let (hir, traits) = lower_to_hir_with_traits_and(checked, extensions)?;
-    super::monomorphize(&hir, &traits, &super::roots(&hir, &traits))
+    let mut roots = super::roots(&hir, &traits);
+    // The numerical helpers share the collection prelude namespace. Only
+    // specialize helpers actually called by a source function. In particular
+    // an FFT does not need the prelude's string/codec/bitwise kernels.
+    if hir.adts.iter().any(|a| a.item.name == "@Complex") {
+        roots
+            .retain(|id| hir.modules[hir.functions[id.0].signature.module.0].name != prelude::PATH);
+    }
+    super::monomorphize(&hir, &traits, &roots)
 }
 
 fn named(n: &ast::Name) -> Named {
@@ -108,6 +137,32 @@ impl Adts<'_> {
             // ADR 0288: a quantity is its F64 magnitude in SI base units;
             // its unit is static.
             Ty::F64 => IrTy::F64,
+            Ty::Narrow(ast::Dtype::F32) => IrTy::F32,
+            Ty::Numeric(ast::Numeric::Complex(None)) => {
+                let key = "@Complex";
+                let id = if let Some(id) = self.by_name.get(key) {
+                    *id
+                } else {
+                    self.push(
+                        key.into(),
+                        Adt {
+                            module: ModuleId(0),
+                            item: synthetic(key),
+                            params: vec![],
+                            shape: Shape::Record(
+                                ["0", "1"]
+                                    .into_iter()
+                                    .map(|n| super::Field {
+                                        item: synthetic(n),
+                                        ty: IrTy::F64,
+                                    })
+                                    .collect(),
+                            ),
+                        },
+                    )
+                };
+                IrTy::Adt(id, vec![])
+            }
             // ADR 0288: a quantity is a record of its F64 magnitude in SI base
             // units, one ADT per printed unit.
             Ty::Numeric(ast::Numeric::Tensor(dtype, axes)) => {
@@ -132,6 +187,7 @@ impl Adts<'_> {
             }
             // Sequences and views (ADR 0268).
             Ty::String => IrTy::String,
+            Ty::Named(n, _) if n == "std::bytes::Storage" => IrTy::Octets,
             Ty::StrView => IrTy::StrView,
             Ty::Array(t) => IrTy::Array(Box::new(self.ty(t, params, span)?)),
             Ty::Slice(t) => IrTy::Slice(Box::new(self.ty(t, params, span)?)),
@@ -474,8 +530,10 @@ impl Scope<'_, '_> {
                 "Int" => Ok(IrTy::Int),
                 "Bool" => Ok(IrTy::Bool),
                 "F64" => Ok(IrTy::F64),
+                "F32" => Ok(IrTy::F32),
                 "Char" => Ok(IrTy::Char),
                 "String" => Ok(IrTy::String),
+                "std::bytes::Storage" => Ok(IrTy::Octets),
                 "StrView" => Ok(IrTy::StrView),
                 other if self.type_params.iter().any(|p| p.name == other) => {
                     self.param(other, n.span)
@@ -1521,6 +1579,77 @@ impl<'a> Builder<'a, '_> {
             return Ok(H::Seq(op, vec![input, self.expr(callback, scope)?]));
         }
         let recv = self.expr(receiver, scope)?;
+        if matches!(name.text.as_str(), "fft" | "ifft" | "rfft")
+            && let Some(Ty::Array(element)) = self.checked.type_at(receiver.span)
+        {
+            let mut args = vec![recv];
+            let fun = match **element {
+                Ty::F64 | Ty::Narrow(ast::Dtype::F32) => {
+                    args.push(Expr::new(
+                        span,
+                        IrTy::Bool,
+                        H::Literal(Literal::Bool(name.text == "rfft")),
+                    ));
+                    if **element == Ty::F64 {
+                        "complex_real_fft"
+                    } else {
+                        "complex_f32_fft"
+                    }
+                }
+                Ty::Numeric(ast::Numeric::Complex(None)) => {
+                    if name.text == "fft" {
+                        "complex_fft"
+                    } else {
+                        "complex_ifft"
+                    }
+                }
+                _ => return Err(unsupported(span, "unit-bearing transform")),
+            };
+            let id = *self
+                .prelude
+                .get(fun)
+                .ok_or(unsupported(span, "transform"))?;
+            return self.prelude_call(span, id, args, scope);
+        }
+        if self.is_complex(&recv.ty) {
+            if matches!(name.text.as_str(), "real" | "imag") {
+                return Ok(H::Field(
+                    Box::new(recv),
+                    FieldId(usize::from(name.text == "imag")),
+                ));
+            }
+            if let Some(&id) = self.prelude.get(&format!("complex_{}", name.text)) {
+                let mut operands = vec![recv];
+                for a in args {
+                    operands.push(self.expr(a, scope)?);
+                }
+                return self.prelude_call(span, id, operands, scope);
+            }
+        }
+        if matches!(recv.ty, IrTy::Tensor(..)) {
+            if name.text == "as_slice" {
+                let data = Expr::new(
+                    span,
+                    IrTy::Array(Box::new(IrTy::F64)),
+                    H::Intrinsic(N::TensorData, vec![recv]),
+                );
+                return Ok(H::Seq(seq::SeqOp::View, vec![data]));
+            }
+            if name.text == "with_data" && args.len() == 1 && matches!(recv.kind, H::Read(_)) {
+                return Ok(H::Intrinsic(
+                    N::TensorFromArray,
+                    vec![self.expr(&args[0], scope)?],
+                ));
+            }
+        }
+        if name.text == "to_f64"
+            && matches!(
+                self.checked.type_at(receiver.span),
+                Some(Ty::Narrow(ast::Dtype::F32))
+            )
+        {
+            return Ok(H::Intrinsic(N::F64ToF32, vec![recv]));
+        }
         let scientific = if matches!(recv.ty, IrTy::Tensor(..)) {
             N::from_name(&format!("tensor.{}", name.text))
         } else {
@@ -1873,9 +2002,45 @@ impl<'a> Builder<'a, '_> {
             _ => false,
         };
         let node = match self.checked.rewrite(e) {
+            Some(r)
+                if matches!(&r.kind,A::Method(_,n,_) if n.text=="@into_iter")
+                    && matches!(t,Ty::Named(name,_) if name=="std::bytes::Bytes") =>
+            {
+                e
+            }
+            Some(_)
+                if match &e.kind {
+                    A::Index(base, _) | A::Binary(_, base, _) | A::For(_, base, _, _) => {
+                        matches!(self.checked.type_at(base.span),Some(Ty::Named(name,_)) if name=="std::bytes::Bytes")
+                    }
+                    _ => false,
+                } =>
+            {
+                e
+            }
             Some(r) if matches!(r.kind, A::Lit(_)) || constructor(r) => r,
             // `x.m()` through a bound becomes `x.m#Trait()` (ADR 0251).
             Some(r) if matches!(&r.kind, A::Method(_, n, _) if n.text.contains('#')) => r,
+            Some(r)
+                if let A::Method(base, n, _) = &r.kind
+                    && n.text == "@to_string"
+                    && matches!(self.checked.type_at(base.span),Some(Ty::Named(name,_)) if name=="std::bytes::Bytes") =>
+            {
+                let x = self.expr(base, scope)?;
+                let f = self
+                    .bytes_method(&x.ty, "render")
+                    .ok_or(unsupported(span, "Bytes display"))?;
+                return Ok(self.made(
+                    span,
+                    IrTy::String,
+                    H::Call {
+                        target: hir::Dispatch::Direct(f),
+                        types: vec![],
+                        args: vec![x],
+                        effects: Effects::default(),
+                    },
+                ));
+            }
             // Structural collection display uses the same ordered printer as
             // println. Lower the original receiver to preserve its rewrites.
             Some(r)
@@ -1897,6 +2062,10 @@ impl<'a> Builder<'a, '_> {
             A::Lit(L::Unit) => H::Literal(Literal::Unit),
             A::Lit(L::Int(i)) => H::Literal(Literal::Int(*i)),
             A::Lit(L::Bool(b)) => H::Literal(Literal::Bool(*b)),
+            A::Lit(L::Narrow(ast::Dtype::F32, x)) => H::Intrinsic(
+                N::F64ToF32,
+                vec![self.made(span, IrTy::F64, H::Literal(Literal::F64(x.to_bits())))],
+            ),
             A::Lit(L::Float(x)) => H::Literal(Literal::F64(x.to_bits())),
             A::Lit(L::Char(c)) => H::Literal(Literal::Char(*c)),
             A::Lit(L::String(t)) => H::Text(t.as_str().to_owned()),
@@ -1915,6 +2084,18 @@ impl<'a> Builder<'a, '_> {
             A::Index(x, i) => {
                 let x = self.expr(x, scope)?;
                 let i = self.expr(i, scope)?;
+                if let Some(f) = self.bytes_method(&x.ty, "at") {
+                    return Ok(self.made(
+                        span,
+                        IrTy::Int,
+                        H::Call {
+                            target: hir::Dispatch::Direct(f),
+                            types: vec![],
+                            args: vec![x, i],
+                            effects: Effects::default(),
+                        },
+                    ));
+                }
                 if !matches!(x.ty, IrTy::Array(_) | IrTy::Slice(_)) || i.ty != IrTy::Int {
                     return Err(unsupported(span, "index"));
                 }
@@ -1937,6 +2118,19 @@ impl<'a> Builder<'a, '_> {
                     H::Variant(variant, vec![])
                 }
                 Some(d) => H::Read(self.frame.resolve(d)?.0),
+                None if let Some(L::Float(x) | L::Narrow(ast::Dtype::F32, x)) =
+                    ast::float_limit(&n.text) =>
+                {
+                    let value = H::Literal(Literal::F64(x.to_bits()));
+                    if ty == IrTy::F32 {
+                        H::Intrinsic(N::F64ToF32, vec![self.made(span, IrTy::F64, value)])
+                    } else {
+                        value
+                    }
+                }
+                None if n.text == "F64.PI" => {
+                    H::Literal(Literal::F64(std::f64::consts::PI.to_bits()))
+                }
                 None if n.text == "Int.MAX" => H::Literal(Literal::Int(i64::MAX)),
                 None if n.text == "Int.MIN" => H::Literal(Literal::Int(i64::MIN)),
                 _ => return Err(unsupported(span, "variable")),
@@ -1944,12 +2138,28 @@ impl<'a> Builder<'a, '_> {
             A::Binary(op, a, b) => {
                 let a = self.expr(a, scope)?;
                 let b = self.expr(b, scope)?;
-                self.binary(op, a, b, span)?
+                let kind = self.binary(op, a, b, span)?;
+                if matches!(
+                    self.checked.type_at(span),
+                    Some(Ty::Narrow(ast::Dtype::F32))
+                ) {
+                    H::Intrinsic(N::F64ToF32, vec![self.made(span, IrTy::F64, kind)])
+                } else {
+                    kind
+                }
             }
             A::Unary(op, x) if op == "-" || op == "!" => {
                 let x = self.expr(x, scope)?;
                 if op == "-" && matches!(x.ty, IrTy::Tensor(..)) {
                     return Ok(self.made(span, checked_ty?, H::Intrinsic(N::TensorNeg, vec![x])));
+                }
+                if op == "-" && self.is_complex(&x.ty) {
+                    let id = *self
+                        .prelude
+                        .get("complex_neg")
+                        .ok_or(unsupported(span, "complex negation"))?;
+                    let h = self.prelude_call(span, id, vec![x], scope)?;
+                    return Ok(self.made(span, checked_ty?, h));
                 }
                 if op == "-" && self.is_quantity(&x.ty) {
                     let ty = x.ty.clone();
@@ -1957,7 +2167,7 @@ impl<'a> Builder<'a, '_> {
                     let h = self.as_quantity(&ty, span, h);
                     return Ok(self.made(span, checked_ty?, h));
                 }
-                if op == "-" && x.ty == IrTy::F64 {
+                if op == "-" && matches!(x.ty, IrTy::F32 | IrTy::F64) {
                     return Ok(self.made(span, checked_ty?, H::Intrinsic(N::F64Neg, vec![x])));
                 }
                 let (op, want) = if op == "-" {
@@ -2057,7 +2267,12 @@ impl<'a> Builder<'a, '_> {
                 let target = hir::Dispatch::Closure(Box::new(self.expr(c, scope)?));
                 self.call(target, args, scope)?
             }
-            A::Call(n, args) if n.type_args.is_empty() && n.text == ast::TUPLE => {
+            A::Call(n, args)
+                if n.type_args.is_empty()
+                    && (n.text == ast::TUPLE
+                        || (self.checked.is_complex_constructor(&n.text)
+                            && self.is_complex(&ty))) =>
+            {
                 let fields = args
                     .iter()
                     .enumerate()
@@ -2220,7 +2435,8 @@ impl<'a> Builder<'a, '_> {
                 // The prelude reaches intrinsics through declarations named
                 // `intrinsic_<group>_<name>` (ADR 0288).
                 if let Some(&id) = self.ids.get(&d)
-                    && let Some(i) = self.prelude_intrinsic(id)
+                    && let Some(i) =
+                        crate::bytes::intrinsic(&n.text).or_else(|| self.prelude_intrinsic(id))
                 {
                     let mut operands = vec![];
                     for a in args {
@@ -2434,6 +2650,18 @@ impl<'a> Builder<'a, '_> {
         span: Span,
     ) -> Result<H> {
         let mut source = self.expr(items, scope)?;
+        if let Some(f) = self.bytes_method(&source.ty, "iter") {
+            source = self.made(
+                items.span,
+                self.headers[f.0].result.clone(),
+                H::Call {
+                    target: hir::Dispatch::Direct(f),
+                    types: vec![],
+                    args: vec![source],
+                    effects: Effects::default(),
+                },
+            );
+        }
         if self.builtin_kind(&source.ty) == Some("iter") {
             return self.for_pull(pattern, items, label, body, scope, span, source);
         }
@@ -2801,7 +3029,27 @@ impl<'a> Builder<'a, '_> {
                 let old = self.place(target, name.span, &tys, &index, n);
                 let kind = self.binary(&op[..op.len() - 1], old, rhs, name.span)?;
                 // The evaluator reports an overflow at the target's name.
-                self.made(name.span, tys[n].clone(), kind)
+                let result = self.made(
+                    name.span,
+                    if tys[n] == IrTy::F32 {
+                        IrTy::F64
+                    } else {
+                        tys[n].clone()
+                    },
+                    kind,
+                );
+                if matches!(
+                    self.checked.type_at(value.span),
+                    Some(Ty::Narrow(ast::Dtype::F32))
+                ) {
+                    self.made(
+                        name.span,
+                        IrTy::F32,
+                        H::Intrinsic(N::F64ToF32, vec![result]),
+                    )
+                } else {
+                    result
+                }
             }
         };
         for k in (0..n).rev() {
@@ -3576,6 +3824,18 @@ impl<'a> Builder<'a, '_> {
         Ok(fn_id)
     }
 
+    fn bytes_method(&self, receiver: &IrTy, name: &str) -> Option<FnId> {
+        let IrTy::Adt(id, _) = receiver else {
+            return None;
+        };
+        if self.adts.borrow().adts[id.0].item.name != "std::bytes::Bytes" {
+            return None;
+        }
+        self.traits.inherent.iter().copied().find(|f| {
+            self.headers[f.0].params.first() == Some(receiver) && self.headers[f.0].name == name
+        })
+    }
+
     /// The prefix of prelude methods of a builtin type.
     fn builtin_kind(&self, t: &IrTy) -> Option<&'static str> {
         Some(match t {
@@ -3706,6 +3966,10 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
+    fn is_complex(&self, t: &IrTy) -> bool {
+        matches!(t,IrTy::Adt(id,_) if self.adts.borrow().adts[id.0].item.name=="@Complex")
+    }
+
     /// Whether `t` is a quantity record (ADR 0288).
     fn is_quantity(&self, t: &IrTy) -> bool {
         let IrTy::Adt(id, _) = t else { return false };
@@ -3762,6 +4026,22 @@ impl<'a> Builder<'a, '_> {
             let ty = IrTy::Adt(ty, vec![IrTy::Int]);
             return self.prelude_typed(span, id, vec![a, b], &ty, ScopeId(0));
         }
+        if self.is_complex(&a.ty)
+            && self.is_complex(&b.ty)
+            && let Some(method) = match op {
+                "+" => Some("complex_add"),
+                "-" => Some("complex_sub"),
+                "*" => Some("complex_mul"),
+                "/" => Some("complex_divide"),
+                _ => None,
+            }
+        {
+            let id = *self
+                .prelude
+                .get(method)
+                .ok_or(unsupported(span, "complex operator"))?;
+            return self.prelude_call(span, id, vec![a, b], ScopeId(0));
+        }
         if self.is_quantity(&a.ty) || self.is_quantity(&b.ty) {
             let result = match self.checked.type_at(span) {
                 Some(t) => self.ty(t, span)?,
@@ -3795,7 +4075,7 @@ impl<'a> Builder<'a, '_> {
                 _ => {}
             }
         }
-        if a.ty == IrTy::F64 && b.ty == IrTy::F64 {
+        if matches!(a.ty, IrTy::F32 | IrTy::F64) && a.ty == b.ty {
             let i = match op {
                 "+" => Some(N::F64Add),
                 "-" => Some(N::F64Sub),
@@ -3808,7 +4088,7 @@ impl<'a> Builder<'a, '_> {
                 return Ok(H::Intrinsic(i, vec![a, b]));
             }
         }
-        let scalar = matches!(a.ty, IrTy::F64 | IrTy::Char);
+        let scalar = matches!(a.ty, IrTy::F32 | IrTy::F64 | IrTy::Char);
         if let Some(c) = core::Compare::of(op)
             && a.ty == b.ty
             && a.ty != IrTy::Int
@@ -4149,6 +4429,10 @@ fn assigns(e: &ast::Expr) -> bool {
 /// Builtin methods that are one intrinsic of the receiver and arguments.
 fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
     Some(match (receiver, name, arity) {
+        (IrTy::F32, "to_string", 0) => N::ValueText,
+        (IrTy::F32, "is_nan", 0) => N::F64IsNan,
+        (IrTy::F32, "is_finite", 0) => N::F64IsFinite,
+        (IrTy::F32 | IrTy::F64, "is_infinite", 0) => N::F64IsInfinite,
         (IrTy::F64, "to_string", 0) => N::F64Text,
         (IrTy::F64, "abs", 0) => N::F64Abs,
         (IrTy::F64, "sqrt", 0) => N::F64Sqrt,
@@ -4156,6 +4440,7 @@ fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
         (IrTy::F64, "ceil", 0) => N::F64Ceil,
         (IrTy::F64, "round", 0) => N::F64Round,
         (IrTy::F64, "trunc", 0) => N::F64Trunc,
+        (IrTy::F64, "to_f32", 0) => N::F64ToF32,
         (IrTy::F64, "sin", 0) => N::F64Sin,
         (IrTy::F64, "cos", 0) => N::F64Cos,
         (IrTy::F64, "tan", 0) => N::F64Tan,

@@ -637,7 +637,9 @@ fn value_op(
             let j = offset(w[i as usize] as i64, xs.len(), span)?;
             let item = match xs {
                 Buffer::Values(items) => field_of(&items[j], &t.fields[f as usize]).clone(),
-                Buffer::Packed(_) | Buffer::Nullable(_) => unreachable!("typed record"),
+                Buffer::Bytes(_) | Buffer::Dense(_) | Buffer::Packed(_) | Buffer::Nullable(_) => {
+                    unreachable!("typed record")
+                }
             };
             put(w, a, v, d, item);
         }
@@ -5163,7 +5165,7 @@ pub(super) fn sort_by_compiled(
     };
     match xs {
         // Rare enough to leave to the evaluator's comparisons.
-        Buffer::Nullable(_) => None,
+        Buffer::Bytes(_) | Buffer::Dense(_) | Buffer::Nullable(_) => None,
         Buffer::Packed(p) => {
             let sample = p.kind.value(p.data[0]);
             let sample_args = [sample.clone(), sample];

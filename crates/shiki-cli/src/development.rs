@@ -163,6 +163,27 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     // lint and doc cover every module: all files of a plain directory, or
     // the entry and the other modules under a package's src/.
     let projects = match opts.file.as_deref() {
+        Some(path)
+            if cmd == "doc"
+                && !Path::new(path).exists()
+                && let Some(source) = shiki_interpreter::standard_module(path) =>
+        {
+            if path.starts_with("std.plot.export.") {
+                return report(
+                    path,
+                    "",
+                    Diagnostic::new(
+                        "SHK-I001",
+                        Span::default(),
+                        format!("private module '{path}'"),
+                    ),
+                    opts.json,
+                );
+            }
+            let mut project = Project::file(path);
+            project.source = Some(source.to_owned());
+            vec![project]
+        }
         Some(path) if !Path::new(path).is_dir() => vec![Project::file(path)],
         path if matches!(cmd.as_str(), "lint" | "doc") => match modules(path) {
             Ok(projects) => projects,

@@ -1337,6 +1337,9 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Random.bytes" => ("Random", "fn(Int) -> Array[Int]"),
     "Uuid.v4" => ("Random", "fn() -> String"),
     "Fs.read_text" | "Fs.create_temp_dir" => ("FileSystem", "fn(String) -> String"),
+    "Fs.csv" => ("FileSystem", "fn(String, Char, Char) -> CsvRecords"),
+    "Fs.next_record" => ("FileSystem", "fn(CsvRecords) -> Option[Array[Option[String]]]"),
+    "Fs.close_records" => ("FileSystem", "fn(CsvRecords) -> Unit"),
     "Fs.read_bytes" => ("FileSystem", "fn(String) -> Array[Int]"),
     "Fs.write_text" | "Fs.replace_text" => ("FileSystem", "fn(String, String) -> Unit"),
     "Fs.write_bytes" | "Fs.replace_bytes" => ("FileSystem", "fn(String, Array[Int]) -> Unit"),
@@ -1543,6 +1546,15 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let (st, t) = apply(st, n, signature, args, false)?
     return Ok((St { conversions: st.conversions.push((n, data, decode)), ..st }, t))
   }
+  // The parser also accepts the legacy Bytes.* builtin namespace.
+  // Bind a declared associated function before trying those leaves.
+  if n.text.starts_with("Bytes.") && resolve.type_name(st.g, st.m, "Bytes").is_some() {
+    let member = n.text.split_once(".").unwrap().1
+    let name = "Bytes@" + member
+    if st.g.functions.contains_key(resolve.value_name(st.g, st.m, name)) {
+      return call(st, e, Name { text: name, ..n }, children, hint)
+    }
+  }
   // A declared Soa owns its associated functions and their generic arity.
   let builtin_soa = n.text.starts_with("Soa.") && resolve.type_name(st.g, st.m, "Soa") == None
   let count = ast.constructor_arity(n.text)
@@ -1609,6 +1621,12 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
+  }
+  if n.text == "Csv.record_at" && st.g.records.contains_key("std.csv.Options") {
+    let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
+    let next = Ty.TyOption(types.tuple([cells, Ty.TyInt]))
+    let params = [Ty.TyString, Ty.TyInt, Ty.TyNamed("std.csv.Options", [])]
+    return apply(st, n, types.function(params, Ty.TyResult(next, Ty.TyString)), args, false)
   }
   if n.text == "Csv.columns" {
     let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
@@ -1697,6 +1715,15 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     return Ok((st, Ty.TyDeque(item)))
   }
   let q = resolve.value_name(st.g, st.m, n.text)
+  // Edition 2026 also decodes integer arrays with Bytes.from_utf8.
+  // Resolve the owner first, then record the chosen declaration for Core.
+  if q == "std.octets.Bytes@from_utf8" && written.is_empty() && args.len() == 1 && argument(st, args[0]) == None {
+    let (st, input) = expr(st, args[0])?
+    let target = match res(st, input) { Ty.TyArray(_) => "std.octets.decode_array", _ => q }
+    let f = st.g.functions.get(target).unwrap()
+    let st = unify_at(st, f.params[0], input, st.arena[args[0]].span)?
+    return Ok((define(st, loc(st, n.span), f.decl), if input == Ty.TyNever { Ty.TyNever } else { f.result }))
+  }
   let sig = st.g.functions.get(q)
   // `I128.from(v)`: the built-in `From` conversion of a scalar (the trait
   // based conversions are checked with the traits, ADR 0294).
@@ -2302,6 +2329,14 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
       }
     },
     Some(ExprKind.Var(owner)) if find_local(st, owner.text) == None => {
+      if owner.text == "Complex" && resolve.complex_path(st.arena, e) && !st.generics.contains(owner.text) && resolve.type_name(st.g, st.m, owner.text) == None {
+        let md = st.g.modules[st.m]
+        if !md.aliases.contains_key(owner.text) && !md.selected.contains_key(owner.text) && !md.values.contains_key(owner.text) {
+          if let Some(sig) = st.g.statics.get("Complex." + n.text) {
+            return apply(st, n, sig, args, true)
+          }
+        }
+      }
       if owner.text == "Parallel" && resolve.parallel_path(st.arena, e) && !st.generics.contains(owner.text) && resolve.type_name(st.g, st.m, owner.text) == None {
         let md = st.g.modules[st.m]
         if !md.aliases.contains_key(owner.text) && !md.selected.contains_key(owner.text) && !md.values.contains_key(owner.text) {
@@ -2951,6 +2986,11 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       }
     }
   }
+  if t == units.complex(Ty.TyF64) {
+    if let Some((st, sig)) = builtin_method(st, t, n.text) {
+      return apply(st, n, sig, args, true)
+    }
+  }
   if let Some(sig) = units.method(t, n.text) {
     return apply(st, n, sig, args, true)
   }
@@ -2978,7 +3018,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   if let Some(v) = view {
     let signature = match (t, n.text) {
       (_, "view") => Some(types.function([Ty.TyInt, Ty.TyInt], v)),
-      (Ty.TySlice(_), "as_slice") | (Ty.TyStrView, "as_view") | (Ty.TyArray(_), "as_slice") | (Ty.TyString, "as_view") => Some(types.function([], v)),
+      (Ty.TySlice(_), "as_slice") | (Ty.TyStrView, "as_view") | (Ty.TyArray(_), "as_slice") | (Ty.TyArray(_), "as_view") | (Ty.TyString, "as_view") => Some(types.function([], v)),
       (Ty.TySlice(_), "len") | (Ty.TyStrView, "len") | (Ty.TyStrView, "byte_len") => Some(types.function([], Ty.TyInt)),
       (Ty.TySlice(_), "is_empty") | (Ty.TyStrView, "is_empty") => Some(types.function([], Ty.TyBool)),
       (Ty.TySlice(_), "slice") | (Ty.TyStrView, "slice") => Some(types.function([Ty.TyInt, Ty.TyInt], Ty.TyOption(t))),
@@ -3263,6 +3303,10 @@ fn index(st: St, base: Int, at: Int) -> Out {
     v if tensor.sized(v) => {
       let (st, i) = expect(st, at, Ty.TyInt)?
       Ok((st, if i == Ty.TyNever { Ty.TyNever } else { tensor.row(v) }))
+    },
+    Ty.TyNamed("std.octets.Bytes", _) => {
+      let (st, i) = expect(st, at, Ty.TyInt)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { Ty.TyInt }))
     },
     Ty.TyNamed("Soa", rows) if rows.len() == 1 => {
       let (st, i) = expect(st, at, Ty.TyInt)?
@@ -4230,6 +4274,7 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
   let (st, source) = expr(st, c[1])?
   let element = match source {
     v if tensor.sized(v) => tensor.row(v),
+    Ty.TyNamed("std.octets.Bytes", _) => Ty.TyInt,
     Ty.TyNamed("Soa", rows) => rows[0],
     Ty.TyArray(t) => t,
     Ty.TyIter(t) => t,

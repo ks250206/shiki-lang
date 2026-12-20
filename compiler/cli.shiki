@@ -24,6 +24,7 @@ import lower
 import native_clif
 import parser
 import resolve
+import types
 
 fn parent(path: String) -> String {
   let parts = path.replace("\\", "/").split("/")
@@ -80,7 +81,10 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
       }
-      let source = if bundled { await Fs.read_text((if providers { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      // Match the CLI's numeric snapshot, including the transitive
+      // dependencies of std.signal and std.plot.export.
+      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash"].contains(key)
+      let source = if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
@@ -104,6 +108,11 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         if host { host_syntax = true }
         if cache { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
         paths
+      }
+      // The resolver appends the hidden import after the written ones.
+      // Push it first on the DFS stack to keep source and module ids equal.
+      if key != "std.octets" && resolve.uses_octets(source) {
+        pending = pending.push(("std.octets", dir))
       }
       if entry != "-" {
         for name in imports.iter().rev() { pending = pending.push((name, dir)) }
@@ -284,8 +293,18 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
   (await Fs.read_text("\0host-backend")).is_ok()
 }
 
+fn numeric_type(t: types.Ty) -> Bool {
+  t == types.Ty.TyNamed("Complex", [types.Ty.TyF64]) ||
+    t == types.Ty.TyArray(types.Ty.TyNarrow("F32")) ||
+    types.parts(t).iter().any(numeric_type)
+}
+
+async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } {
+  Ok(await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")?)
+}
+
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
+  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 
 fn position(text: String, offset: Int) -> (Int, Int) {
@@ -492,10 +511,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
       }
     }
-    // Test harnesses compile directly from the checked package. Link the
-    // same hidden kernels as build/run before lowering these test bodies.
-    let package = if package.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
-      let lib = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+    // Tests lower once, without the build/run prelude retry. Include the
+    // collection and Result methods used by byte APIs and parallel kernels.
+    let package = if package.sources.iter().any(fn(pair: (String, String)) { pair.0 == "std.octets" || testing.uses_parallel(pair.1) }) {
+      let lib = ("<prelude>", await full_prelude()?)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
     } else { package }
     let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
@@ -609,22 +628,22 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if bootstrap && !(await Fs.exists(host)?) {
     return Err("SHK-B002 missing compiler host")
   }
-  if backend == "jit" && action == "build" {
-    return Err("error: --target jit runs in-process; use shiki run or shiki test --target jit, or build --target native\nrun `shiki --help` for usage")
+  if (backend == "jit" || backend == "interpreter") && action == "build" {
+    return Err("error: --target " + backend + " runs in-process; use shiki run or shiki test --target jit, or build --target native\nrun `shiki --help` for usage")
   }
   let wasi = bench.is_wasi(backend)
   let library = action == "build" && ["wit", "browser", "component"].contains(backend)
   if action == "run" && timeout != 0 && backend != "wasip2" {
     return Err("error: --timeout-ms for run requires --target wasip2")
   }
-  if !library && !wasi && !["native", "jit", "js", "wasm-gc", "gpu"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
+  if !library && !wasi && !["native", "jit", "interpreter", "js", "wasm-gc", "gpu"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
     return Err("error: invalid target, timeout or output options")
   }
   if !wasi && !["native", "js"].contains(backend) && !argv.is_empty() {
     return Err("error: target does not accept arguments")
   }
   if has_policy {
-    if backend == "gpu" || backend == "jit" || backend == "wasm-gc" || action == "build" && !wasi {
+    if backend == "gpu" || backend == "jit" || backend == "interpreter" || backend == "wasm-gc" || action == "build" && !wasi {
       return Err("error: unsupported --policy")
     }
   }
@@ -668,7 +687,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
             result = component.generate(c, layout.stdout)
           }
           if result.is_err() {
-            let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+            let prelude = ("<prelude>", await full_prelude()?)
             let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
             result = component.generate(c, layout.stdout)
           }
@@ -721,7 +740,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
       Ok(bs) => bs,
       Err(d) if needs_prelude(d) => {
-        let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+        let prelude = ("<prelude>", await full_prelude()?)
         testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
       Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
@@ -742,9 +761,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
     return Err("SHK-B002 refusing source or ambiguous output path")
   }
-  // Try the four array kernels first. Retry from the original package
-  // with the full prelude if other collection operations also need it.
-  let initial = if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
+  // Inspect type arguments too, e.g. a direct fft().is_ok() only
+  // exposes Complex under Result[Array[...], String].
+  let numeric = !bootstrap && match checked {
+    Some(c) => c.types.iter().any(fn(entry: (resolve.Loc, types.Ty)) { numeric_type(entry.1) }),
+    None => false,
+  }
+  let initial = if numeric {
+    let lib = ("<prelude>", await full_prelude()?)
+    Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
+  } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
     let lib = ("<prelude>", await Fs.read_text("\0parallel-prelude")?)
     Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
   } else { pkg }
@@ -770,7 +796,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+          let prelude = ("<prelude>", await full_prelude()?)
           match core_js.configured(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, trace_files, disabled) {
             Ok(value) => value,
             Err(e) => {
@@ -795,7 +821,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+          let prelude = ("<prelude>", await full_prelude()?)
           let retry = wasmgc.generate_mode(pkg.sources.push(prelude), wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled)
           match retry {
             Ok(value) => value,
@@ -835,13 +861,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Err(d) if d.code == "SHK-E002" => return Err(problem(resolve.Problem { code: "SHK-B001", ..d })),
         Err(d) => return Err(problem(d)),
       }
-    } else { match if backend == "native" || device { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
+    } else { match if backend == "native" || backend == "jit" || device { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
       Ok(p) => Ok(p),
       Err(d) if needs_prelude(d) => {
-        let prelude = await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE
+        let prelude = await full_prelude()?
         files = pkg.files.push(("<prelude>", prelude))
         let sources = pkg.sources.push(("<prelude>", prelude))
-        if backend == "native" || device { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) }
+        if backend == "native" || backend == "jit" || device { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) }
       },
       Err(d) => Err(d),
     }
@@ -875,8 +901,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       return await service("\0gpu", [request, action, out, json.to_string(), pipeline])
     }
-    if backend == "jit" {
-      return await service("\0jit", [request, json.to_string()])
+    if backend == "jit" || backend == "interpreter" {
+      return await service("\0" + backend, [request, json.to_string()])
     }
     if emit == "core" || emit == "core-json" {
       let text = if emit == "core" { dump.core(program) } else { request }

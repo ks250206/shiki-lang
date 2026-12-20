@@ -451,7 +451,7 @@ fn sciformat_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let tag = tup(vec![Int, Int, floats(), Str]);
     let dim = || tup(vec![Str, Int, Bool]);
     Some(match name {
-        "SciFormat.tiff_decode" => (
+        "SciFormat.tiff_decode" | "SciFormat.tiff_decode_raw" => (
             vec![bytes(), Int],
             arr(tup(vec![
                 Int,
@@ -463,8 +463,35 @@ fn sciformat_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
                 Int,
                 Int,
                 arr(tag),
-                floats(),
+                if name.ends_with("_raw") {
+                    bytes()
+                } else {
+                    floats()
+                },
             ])),
+        ),
+        "SciFormat.tiff_encode_strips" | "SciFormat.tiff_encode_raw" => (
+            vec![
+                arr(tup(vec![
+                    Int,
+                    Int,
+                    Int,
+                    Int,
+                    Str,
+                    Str,
+                    if name.ends_with("_raw") {
+                        bytes()
+                    } else {
+                        floats()
+                    },
+                    Int,
+                    F64,
+                    F64,
+                ])),
+                Str,
+                Bool,
+            ],
+            bytes(),
         ),
         "SciFormat.tiff_encode" => (
             vec![

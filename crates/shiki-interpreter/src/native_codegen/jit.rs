@@ -556,7 +556,7 @@ extern "C" fn poll(ctx: &mut RtContext) -> u32 {
 #[unsafe(export_name = "shiki_jit_trap")]
 extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
     let rt = unsafe { runtime(ctx) };
-    let code = match t.code {
+    let mut code = match t.code {
         n if n == TrapCode::Overflow as u32 => "SHK-R001",
         n if n == TrapCode::DivideByZero as u32 => "SHK-R002",
         n if n == TrapCode::Explicit as u32 => EXPLICIT_TRAP,
@@ -573,10 +573,23 @@ extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
     };
     // Copy the message before a dynamic bounds buffer goes out of scope.
     let message = unsafe { std::slice::from_raw_parts(t.message, t.len) };
-    rt.fail(
-        t.frame,
-        Diagnostic::new(code, span, String::from_utf8_lossy(message)),
-    )
+    let mut text = String::from_utf8_lossy(message).into_owned();
+    if code == EXPLICIT_TRAP
+        && text.len() >= 9
+        && text.starts_with("SHK-R")
+        && text.as_bytes()[5..8].iter().all(u8::is_ascii_digit)
+        && text.as_bytes()[8] == b' '
+        && let Some(explicit) = [
+            "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
+            "SHK-R008", "SHK-R009", "SHK-R010", "SHK-R011", "SHK-R012",
+        ]
+        .into_iter()
+        .find(|c| text.starts_with(c))
+    {
+        code = explicit;
+        text.drain(..9);
+    }
+    rt.fail(t.frame, Diagnostic::new(code, span, text))
 }
 
 #[unsafe(no_mangle)]

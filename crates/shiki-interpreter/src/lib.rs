@@ -1,4 +1,6 @@
 //! Shiki reference implementation. Execution is only exposed on checked programs.
+// GPU-backed numeric buffers participate in Send/Sync checks for scoped workers.
+#![recursion_limit = "256"]
 mod affine;
 mod array;
 mod autodiff;
@@ -18,6 +20,10 @@ mod columnar;
 mod coverage;
 mod cursor;
 mod eval;
+mod extra_std;
+pub use extra_std::{
+    EXTRA_STANDARD_MODULES, all_standard_modules, standard_module, with_standard_module,
+};
 
 /// The Stage 0 adapter wraps a trace in an identity block with a fresh
 /// label binding. The tail can have any type, including an affine type.
@@ -64,6 +70,8 @@ pub struct Policy;
 mod hooks;
 pub use hooks::{is_hook, qualified as is_qualified};
 mod atomic;
+mod byte_storage;
+pub mod bytes;
 mod operations;
 mod ownership;
 mod parallel;

@@ -385,3 +385,85 @@ fn tensor_layers_refuse_an_adapter_without_shader_f64() {
         .success()
     );
 }
+
+#[test]
+fn dependencies_share_bundled_types_and_byte_statics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, dependencies) in [
+        ("app", "[dependencies]\ncorelib = { path = \"../corelib\" }"),
+        ("corelib", ""),
+    ] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("shiki.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n{dependencies}\n"),
+        ).unwrap();
+    }
+    fs::write(
+        root.join("corelib/src/lib.shiki"),
+        r#"import std.csv
+import std.bytes
+pub fn settings() -> csv.Options { csv.options() }
+pub fn buffer(b: bytes.Bytes) -> bytes.ByteBuf { bytes.ByteBuf.from_bytes(b) }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/src/main.shiki"),
+        r#"import corelib
+import std.csv
+import std.bytes
+fn main() {
+  let options: csv.Options = corelib.settings()
+  assert options == csv.options()
+  let b = bytes.from_array([65]).unwrap()
+  assert corelib.buffer(b).to_bytes() == b
+  assert Bytes.from_utf8([]) == Ok("")
+}
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(root)
+        .args(["run", "app", "--frontend", "stage0", "--no-cache"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn scientific_image_filters_and_indexed_geometry() {
+    let output = sample(
+        r#"import std.signal
+import std.geometry as g
+import std.ml
+fn main() -> Result[Unit, String] {
+  let mask = [true, false, false, true]
+  assert signal.connected_components2d(mask, 2, 2, false)?.labels == [1, 0, 0, 2]
+  assert signal.connected_components2d(mask, 2, 2, true)?.areas == [2]
+  assert signal.connected_components2d(mask, 1, 2, true).is_err()
+  assert signal.median_filter2d([1.0, 9.0, 2.0], 1, 3, 1, 3)? == [1.0, 2.0, 2.0]
+  assert signal.median_filter2d([1.0], 1, 1, 2, 3).is_err()
+  let blurred = signal.gaussian_filter2d([1.0, 0.0, 0.0, 1.0], 2, 2, 0.5, 1.0, 3.0)?
+  assert blurred[0] > blurred[1] && (blurred[0] + blurred[1] - 1.0).abs() < 1e-12
+  let points = [g.vec2(0.0, 1.0), g.vec2(0.0, 0.0), g.vec2(1.0, 0.0), g.vec2(0.0, 0.0)]
+  assert g.convex_hull_2d(points) == [1, 2, 0]
+  assert g.convex_hull(points) == [points[1], points[2], points[0]]
+  let scaler = ml.fit_scaler([[1.0, 5.0], [5.0, 5.0]], ml.Standard)?
+  assert scaler.centers() == [3.0, 5.0] && scaler.scales() == [2.0, 1.0]
+  Ok(())
+}"#,
+        "interpreter",
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

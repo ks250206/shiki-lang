@@ -105,6 +105,22 @@ fn function<'p>(p: &'p Program<core::Function>, name: &str) -> (FnId, &'p core::
     (FnId(i), &p.functions[i])
 }
 
+#[test]
+fn character_literals_preserve_guards_and_default_arms() {
+    let src = "fn classify(c: Char, x: Int) -> Int {
+  match c { '式' if x > 0 => 1, '式' => 2, 'a' => 3, _ => 4 }
+}";
+    let exe = executable(src);
+    let f = exe.function("classify").unwrap();
+    for (c, x) in [('式', 1), ('式', 0), ('a', 0), ('x', 0)] {
+        let value = exe.call(f, &[Literal::Char(c), Literal::Int(x)]).unwrap();
+        assert_eq!(
+            show(value),
+            legacy(src, &format!("classify('{c}', {x})")).unwrap()
+        );
+    }
+}
+
 const NESTED: &str = "fn scrutinee(n: Int) -> Option[Result[Int, Int]] {
   if n == 0 { None } else { if n > 0 { Some(Ok(n)) } else { Some(Err(n)) } }
 }

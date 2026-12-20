@@ -1,5 +1,5 @@
-#ifndef SHIKI_BOOTSTRAP_NUMBERS
 #include <math.h>
+#ifndef SHIKI_BOOTSTRAP_NUMBERS
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,9 +84,11 @@ static int64_t user_number(U op, int64_t x, int64_t y, int64_t cmp,
   return x;
 }
 
+#endif
+
 /* Find the first precision that round-trips, then expand the exponent.
    The longest finite binary64 spelling fits in the caller's 384 bytes. */
-static size_t user_float_text(int64_t bits, unsigned char *out, size_t cap) {
+static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int single, int debug) {
   double a;
   memcpy(&a, &bits, 8);
   if (cap < 384) return 0;
@@ -98,19 +100,50 @@ static size_t user_float_text(int64_t bits, unsigned char *out, size_t cap) {
   char text[40];
   for (int i = 0; i <= 16; ++i) {
     snprintf(text, sizeof text, "%.*e", i, a);
-    if (strtod(text, NULL) == a) break;
+    if (!single) {
+      if (strtod(text, NULL) == a) break;
+    } else {
+      // Rust Display chooses the larger decimal on an exact tie.
+      // Also try the upper neighbour at asymmetric power-of-two boundaries.
+      char *exponent = strchr(text, 'e');
+      int power = atoi(exponent + 1) - i;
+      int64_t units = 0;
+      for (char *c = text; c < exponent; ++c)
+        if (*c != '.') units = 10 * units + (*c - '0');
+      char next[40];
+      snprintf(next, sizeof next, "%" PRId64 "e%d", units + 1, power);
+      double y = strtod(text, NULL), up = strtod(next, NULL);
+      int fits = (double)(float)y == a;
+      double scaled = power < 0 ? a * pow(10, -power) : a / pow(10, power);
+      if ((double)(float)up == a && (!fits || scaled == (double)units + 0.5)) {
+        snprintf(text, sizeof text, "%.*e", i, up);
+        break;
+      }
+      if (fits) break;
+    }
   }
   char *e = strchr(text, 'e');
   int point = atoi(e+1)+1;
   int digits = 0;
   for (char *c = text; c < e; ++c)
     if (*c != '.') text[digits++] = *c;
+  if (debug && a && (point <= -4 || point > 16)) {
+    out[n++] = text[0];
+    if (digits > 1) out[n++] = '.';
+    for (int i = 1; i < digits; ++i) out[n++] = text[i];
+    return n + (size_t)snprintf((char *)out+n, cap-n, "e%d", point - 1);
+  }
   if (point <= 0) out[n++] = '0';
   for (int i = point < 0 ? point : 0; i < digits || i < point; ++i) {
     if (i == point) out[n++] = '.';
     out[n++] = i >= 0 && i < digits ? text[i] : '0';
   }
+  if (debug && digits <= point) { out[n++] = '.'; out[n++] = '0'; }
   return n;
+}
+#ifndef SHIKI_BOOTSTRAP_NUMBERS
+static size_t user_float_text(int64_t bits, unsigned char *out, size_t cap) {
+  return decimal_text(bits, out, cap, 0, 0);
 }
 #define SHIKI_BOOTSTRAP_NUMBERS user_number
 #define SHIKI_BOOTSTRAP_TEXT user_float_text

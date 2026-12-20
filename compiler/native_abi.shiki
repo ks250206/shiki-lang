@@ -39,7 +39,7 @@ fn payload(p: ir.Program, t: ir.Ty) -> String {
     ir.Ty.Unit => "",
     ir.Ty.Bool => ",i8",
     ir.Ty.Int => ",i64",
-    ir.Ty.String | ir.Ty.Array(_) => "ptr",
+    ir.Ty.Octets | ir.Ty.String | ir.Ty.Array(_) => "ptr",
     ir.Ty.Adt(i, _) => if !tags(p.adts[i]) && builtin(p.adts[i]) == "" { "ptr" } else { "-" },
     _ => "-",
   }
@@ -49,11 +49,13 @@ pub fn slot(p: ir.Program, t: ir.Ty) -> Result[Slot, String] {
   match t {
     ir.Ty.Unit => Ok(immediate("Unit", "")),
     ir.Ty.Bool => Ok(immediate("Number", "i8")),
-    ir.Ty.F64 => Ok(immediate("Number", "f64")),
+    // The logical type selects the printer. Scalar registers stay F64.
+    ir.Ty.F32 | ir.Ty.F64 => Ok(immediate("Number", "f64")),
     ir.Ty.Char => Ok(immediate("Number", "i32")),
     ir.Ty.Int => Ok(immediate("Number", "i64")),
-    ir.Ty.String => Ok(owned("String", "ptr")),
+    ir.Ty.Octets | ir.Ty.String => Ok(owned("String", "ptr")),
     ir.Ty.Array(_) => Ok(owned("Array", "ptr")),
+    ir.Ty.Tensor(dtype, _) if dtype == "F32" || dtype == "F64" => Ok(owned("Array", "ptr")),
     ir.Ty.Slice(_) => Ok(owned("Slice", "ptr,ptr,ptr")),
     ir.Ty.StrView => Ok(owned("StrView", "ptr,ptr,ptr")),
     ir.Ty.Dyn(_, _) => Ok(owned("Dyn", "ptr,ptr")),

@@ -48,9 +48,11 @@ fn basic(t: &IrTy, adts: &[Adt]) -> bool {
         | IrTy::Bool
         | IrTy::Unit
         | IrTy::Tensor(..)
+        | IrTy::F32
         | IrTy::F64
         | IrTy::Char
         | IrTy::String
+        | IrTy::Octets
         | IrTy::StrView
         | IrTy::Environment(_) => true,
         IrTy::Array(t) | IrTy::Slice(t) => basic(t, adts),

@@ -46,6 +46,7 @@ fn ty(t: ir.Ty) -> String {
     ir.Ty.Int => "\u{2}",
     ir.Ty.Bool => "\u{3}",
     ir.Ty.String => "\u{4}",
+    ir.Ty.F32 => byte(17),
     ir.Ty.F64 => "\u{5}",
     ir.Ty.Char => "\u{6}",
     ir.Ty.Param(a) => byte(7) + num(a),
@@ -57,6 +58,7 @@ fn ty(t: ir.Ty) -> String {
     ir.Ty.Function(a, b, c) => byte(13) + many(a) + ty(b) + row(c),
     ir.Ty.Tensor(d, axes) => byte(15) + text(d) + ints(axes),
     ir.Ty.Environment(a) => byte(14) + num(a),
+    ir.Ty.Octets => byte(16),
   }
 }
 

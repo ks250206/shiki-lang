@@ -9,6 +9,7 @@ pub(super) fn supported(op: N) -> bool {
     !matches!(
         op,
         ProviderCall
+            | DenseExchange
             | CryptoExec
             | CryptoBytes
             | CryptoError
@@ -39,6 +40,9 @@ pub(super) fn run(
     let text = |x: String| V::Lit(L::String(x.into()));
     let bad = || Diagnostic::new("SHK-R008", span, "invalid Core primitive argument");
     let name = op.name();
+    if name.starts_with("dense.") {
+        return crate::bytes::run(name, args, span);
+    }
     let member = name.split_once('.').unwrap().1;
     if matches!(
         op,
@@ -68,7 +72,10 @@ pub(super) fn run(
         return science::construct(spec, input, false, span);
     }
     let a = &args[0];
-    let x = || a.float().unwrap();
+    let x = || match a {
+        V::Lit(L::Narrow(_, x)) => *x,
+        _ => a.float().unwrap(),
+    };
     let s = || crate::operations::text_arg(args);
     let c = || {
         if let V::Lit(L::Char(ch)) = a {
@@ -185,6 +192,18 @@ pub(super) fn run(
                 sum
             }
         }
+        F64Add | F64Sub | F64Mul | F64Div | F64Rem if matches!(a, V::Lit(L::Narrow(..))) => {
+            let V::Lit(L::Narrow(_, y)) = args[1] else {
+                return Err(bad());
+            };
+            float(match op {
+                F64Add => x() + y,
+                F64Sub => x() - y,
+                F64Mul => x() * y,
+                F64Div => x() / y,
+                _ => x() % y,
+            })
+        }
         TensorAdd | F64Add => binary("+")?,
         TensorSub | F64Sub => binary("-")?,
         TensorMul | F64Mul => binary("*")?,
@@ -251,6 +270,10 @@ pub(super) fn run(
         F64ToInt => int(x() as i64),
         F64Bits => int(x().to_bits() as i64),
         F64FromBits => float(f64::from_bits(a.integer() as u64)),
+        F64ToF32 if *ty == IrTy::F32 => V::Lit(L::Narrow(
+            shiki_syntax::Dtype::F32,
+            shiki_syntax::Dtype::F32.round(x()),
+        )),
         F64ToF32 => float(shiki_syntax::Dtype::F32.round(x())),
         F64ToF16 => float(shiki_syntax::Dtype::F16.round(x())),
         F64ToBF16 => float(shiki_syntax::Dtype::BF16.round(x())),

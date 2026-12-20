@@ -1,0 +1,82 @@
+import std.linalg
+import std.math
+
+fn hermitian() -> Result[Unit, String] {
+  let x = linalg.complex_from_rows([[Complex(1.0, 2.0), Complex(-1.0, 0.0)]])?
+  let a = x.adjoint().matmul(x)?
+  assert a.is_hermitian(1.0e-12)
+  assert a.trace()? == Complex(6.0, 0.0)
+  assert a.with_set(0, 1, Complex(0.0, 0.0))?.is_hermitian(0.0) == false
+  Ok(())
+}
+
+fn matrix_functions() -> Result[Unit, String] {
+  let a = linalg.from_rows([[0.0, -math.pi()], [math.pi(), 0.0]])?
+  assert linalg.expm(a)?.add(linalg.identity(2)?)?.frobenius_norm() < 1.0e-12
+  let z = linalg.complex_from_rows([[Complex(2.0, 0.0), Complex(0.0, 1.0)], [Complex(0.0, -1.0), Complex(2.0, 0.0)]])?
+  let l = linalg.cholesky_complex(z)?
+  assert l.matmul(l.adjoint())?.sub(z)?.frobenius_norm() < 1.0e-12
+  assert linalg.det_complex(z)? == Complex(3.0, 0.0)
+  let inv = linalg.inv_complex(z)?
+  assert z.matmul(inv)?.sub(linalg.complex_identity(2)?)?.frobenius_norm() < 1.0e-12
+  Ok(())
+}
+
+fn additional_solvers() -> Result[Unit, String] {
+  let z = linalg.complex_from_rows([[Complex.i(), Complex.one()], [Complex.one(), Complex.one()]])?
+  let x = [Complex(1.0, -1.0), Complex(0.5, 2.0)]
+  let b = z.mul_vec(x)?
+  let solution = linalg.solve_complex(z, b)?
+  for i in 0..<2 {
+    assert (solution[i] - x[i]).abs() < 1e-12
+  }
+  assert linalg.solve_complex_matrix(z, z)?.sub(linalg.complex_identity(2)?)?.frobenius_norm() < 1e-12
+  assert linalg.cholesky_complex(z).is_err()
+  assert linalg.complex_from_rows([[Complex.zero()], []]).is_err()
+  assert linalg.solve_complex(z, [Complex.i()]).is_err()
+  let a = linalg.from_rows([[1.0, 10.0], [0.0, 1.0]])?
+  let e = linalg.expm(a)?
+  assert (e.get(0, 1).unwrap() - 10.0 * math.e()).abs() < 1e-11
+  assert linalg.solve_matrix(a, a)?.sub(linalg.identity(2)?)?.frobenius_norm() < 1e-12
+  assert linalg.expm(linalg.zeros(2, 3)?).is_err()
+  Ok(())
+}
+
+fn nilpotent() -> Result[Unit, String] {
+  let a = linalg.from_rows([[0.0, 4.0], [0.0, 0.0]])?
+  assert linalg.expm(a)?.sub(linalg.identity(2)?.add(a)?)?.frobenius_norm() < 1e-12
+  Ok(())
+}
+
+fn singular() -> Result[Unit, String] {
+  let z = linalg.complex_zeros(2, 2)?
+  assert linalg.det_complex(z)? == Complex.zero()
+  assert linalg.inv_complex(z).is_err()
+  assert linalg.cholesky_complex(z).is_err()
+  Ok(())
+}
+
+fn determinant_pivot() -> Result[Unit, String] {
+  let a = linalg.complex_from_rows([[Complex.zero(), Complex.i()], [Complex.one(), Complex.one()]])?
+  assert linalg.det_complex(a)? == Complex(0.0, -1.0)
+  Ok(())
+}
+
+fn rectangular_adjoint() -> Result[Unit, String] {
+  let x = linalg.complex_from_rows([[Complex.i(), Complex.one()]])?
+  assert x.adjoint().rows() == 2 && x.adjoint().cols() == 1
+  assert x.adjoint().get(0, 0) == Some(Complex(0.0, -1.0))
+  assert x.adjoint().adjoint().sub(x)?.frobenius_norm() == 0.0
+  Ok(())
+}
+
+fn main() effects { Console } {
+  hermitian().unwrap()
+  matrix_functions().unwrap()
+  additional_solvers().unwrap()
+  nilpotent().unwrap()
+  singular().unwrap()
+  determinant_pivot().unwrap()
+  rectangular_adjoint().unwrap()
+  println("ok")
+}

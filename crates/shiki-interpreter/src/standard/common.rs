@@ -31,10 +31,23 @@ pub(crate) const BYTE_LIMIT: usize = if cfg!(target_family = "wasm") {
     16 << 20
 };
 
+pub(crate) fn byte_view(v: &V) -> Data<std::borrow::Cow<'_, [u8]>> {
+    if let V::Array(crate::array::Buffer::Bytes(d), _) = v {
+        if d.bytes().len() > BYTE_LIMIT {
+            return Err("byte limit exceeded".into());
+        }
+        return Ok(std::borrow::Cow::Borrowed(d.bytes()));
+    }
+    bytes(v).map(std::borrow::Cow::Owned)
+}
+
 pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {
     let V::Array(xs, _) = v else { unreachable!() };
     if xs.len() > BYTE_LIMIT {
         return Err("byte limit exceeded".into());
+    }
+    if let crate::array::Buffer::Bytes(d) = xs {
+        return Ok(d.bytes().to_vec());
     }
     let mut out = Vec::with_capacity(xs.len());
     match xs {
@@ -62,6 +75,9 @@ pub(crate) fn fixed_bytes<const N: usize>(v: &V, len_err: &str) -> Data<[u8; N]>
         let _ = bytes(v)?;
         return Err(len_err.into());
     }
+    if let crate::array::Buffer::Bytes(d) = xs {
+        return Ok(d.bytes().try_into().expect("length checked above"));
+    }
     let mut out = [0u8; N];
     match xs {
         crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
@@ -82,7 +98,10 @@ pub(crate) fn fixed_bytes<const N: usize>(v: &V, len_err: &str) -> Data<[u8; N]>
 }
 
 pub(crate) fn array(bytes: Vec<u8>) -> Data<V> {
-    array_slice(&bytes)
+    if bytes.len() > BYTE_LIMIT {
+        return Err("byte limit exceeded".into());
+    }
+    Ok(crate::bytes::dense(bytes))
 }
 
 // Let callers retain ownership of buffers that must be wiped on return.

@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  println(F64.NAN.min(1.0))
+  println((1.0).min(F64.NAN))
+  println(F64.NAN.max(1.0))
+  println((1.0).max(F64.NAN))
+}

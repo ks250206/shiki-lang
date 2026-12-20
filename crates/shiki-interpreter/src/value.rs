@@ -1474,6 +1474,14 @@ impl Value {
             Self::Array(xs, _) => {
                 f.write_str("[")?;
                 match xs {
+                    crate::array::Buffer::Bytes(d) => {
+                        for (i, b) in d.bytes().iter().enumerate() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            b.fmt(f)?;
+                        }
+                    }
                     crate::array::Buffer::Packed(p) => {
                         for (i, &w) in p.data.iter().enumerate() {
                             if i > 0 {
@@ -1496,6 +1504,19 @@ impl Value {
                                 f.write_str(", ")?;
                             }
                             Nested(v).fmt(f)?;
+                        }
+                    }
+                    crate::array::Buffer::Dense(p) => {
+                        for i in 0..p.len() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            match &p.lanes {
+                                crate::array::Lanes::Complex(v) => {
+                                    write!(f, "Complex({}, {})", v[i][0], v[i][1])?
+                                }
+                                crate::array::Lanes::F32(_) => Nested(&p.item(i)).fmt(f)?,
+                            }
                         }
                     }
                     crate::array::Buffer::Nullable(n) => {

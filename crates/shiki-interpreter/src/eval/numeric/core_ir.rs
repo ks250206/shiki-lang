@@ -192,6 +192,7 @@ enum Field {
 #[derive(Clone)]
 pub(super) enum SeqInst {
     Array(u32, Vec<Slot>, Span),
+    Filled(u32, u32, u32, Tag, Tag, Span),
     /// Word `d` = elements or chars of `s`.
     Length(u32, u32),
     ByteLength(u32, u32),
@@ -218,6 +219,20 @@ pub(super) fn seq(
         SeqInst::Array(d, items, span) => {
             let items = items.iter().map(|&s| get(w, a, v, s, false)).collect();
             v[*d as usize] = Value::array(items, *span)?;
+        }
+        SeqInst::Filled(d, size, item, ok, fail, span) => {
+            let n = w[*size as usize] as i64;
+            v[*d as usize] = if (0..=16_777_216).contains(&n) {
+                let mut array = Value::array(Vec::new(), *span)?;
+                let value = &v[*item as usize];
+                for _ in 0..n {
+                    array.grow_in_place("push", value.clone(), *span)?;
+                }
+                Value::tagged_array(ok.clone(), [array], *span)?
+            } else {
+                let msg = format!("SHK-R007 invalid Array.filled length {n}");
+                Value::tagged_array(fail.clone(), [Value::Lit(Lit::String(msg.into()))], *span)?
+            };
         }
         SeqInst::Length(d, s) => {
             w[*d as usize] = match &v[*s as usize] {
@@ -296,7 +311,9 @@ fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Ki
             register(p, r, span)?;
             Ok(Some(Kind::Int))
         }
-        IrTy::F64 | IrTy::Tensor(..) | IrTy::String | IrTy::StrView => Ok(None),
+        IrTy::Octets | IrTy::F32 | IrTy::F64 | IrTy::Tensor(..) | IrTy::String | IrTy::StrView => {
+            Ok(None)
+        }
         IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span).map(|_| None),
         IrTy::Adt(id, args) if id.0 < p.adts.len() => {
             for a in args {
@@ -312,12 +329,14 @@ fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Ki
 /// Bool, the sequences themselves and ADT values.
 fn element(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupported> {
     match ty {
-        IrTy::F64
+        IrTy::F32
+        | IrTy::F64
         | IrTy::Tensor(..)
         | IrTy::Int
         | IrTy::Bool
         | IrTy::Char
         | IrTy::String
+        | IrTy::Octets
         | IrTy::StrView => Ok(()),
         // WgIter stores its next/back closures. The word is an index in
         // this run's environment arena and never crosses a host boundary.
@@ -345,10 +364,12 @@ fn stored(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsuppo
 fn is_value_reg(ty: &IrTy) -> bool {
     matches!(
         ty,
-        IrTy::F64
+        IrTy::F32
+            | IrTy::F64
             | IrTy::Tensor(..)
             | IrTy::Adt(..)
             | IrTy::String
+            | IrTy::Octets
             | IrTy::Array(_)
             | IrTy::Slice(_)
             | IrTy::StrView
@@ -594,8 +615,12 @@ impl CoreVm {
                 Err(d) => Some(trace(d, None, cur, entered, &stack)),
                 Ok(StepExit::Host(action)) => match &f.hosts[action as usize] {
                     Host::FloatCompare(op, d, x, y) => {
-                        let a = vals[*x].float().unwrap();
-                        let b = vals[*y].float().unwrap();
+                        let number = |v: &Value| match v {
+                            Value::Lit(Lit::Narrow(_, x)) => *x,
+                            _ => v.float().unwrap(),
+                        };
+                        let a = number(&vals[*x]);
+                        let b = number(&vals[*y]);
                         words[*d] = u64::from(match op {
                             Compare::Eq => a == b,
                             Compare::Ne => a != b,
@@ -1035,7 +1060,7 @@ fn compile_fn(
                 c::Op::Literal(Literal::F64(bits)) => {
                     vinit[d] = Value::Lit(Lit::Float(f64::from_bits(*bits)))
                 }
-                c::Op::Compare(cmp, x, y) if ty(*x) == &IrTy::F64 => {
+                c::Op::Compare(cmp, x, y) if matches!(ty(*x), IrTy::F32 | IrTy::F64) => {
                     let host = out.host(Host::FloatCompare(*cmp, d, x.0, y.0));
                     out.code.push(Op::Host(host));
                 }
@@ -1110,6 +1135,29 @@ fn compile_fn(
                     &mut out,
                 )?,
                 c::Op::Own(s) => seq(SeqInst::Own(d as u32, r(*s), at), &mut out)?,
+                // Do not copy a growing, shared loop argument on each VM edge.
+                // Only the compiler prelude has this name and WgOr convention.
+                c::Op::Call {
+                    target: Callee::Direct(id),
+                    args,
+                    ..
+                } if p.functions[id.0].signature.item.name == "<prelude>::array_filled"
+                    && args.len() == 2
+                    && ty(args[0]) == &IrTy::Int
+                    && matches!(ty(args[1]), IrTy::F32 | IrTy::F64)
+                    && let IrTy::Adt(adt, _) = rty
+                    && let Shape::Enum(vs) = &p.adts[adt.0].shape
+                    && vs.len() == 2
+                    && vs[0].0.name.ends_with("WgOk")
+                    && vs[1].0.name.ends_with("WgFail") =>
+                {
+                    let ok = Tag::from(vs[0].0.name.clone());
+                    let fail = Tag::from(vs[1].0.name.clone());
+                    seq(
+                        SeqInst::Filled(d as u32, r(args[0]), r(args[1]), ok, fail, at),
+                        &mut out,
+                    )?;
+                }
                 c::Op::Call {
                     target,
                     args,

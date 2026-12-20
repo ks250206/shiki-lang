@@ -11,6 +11,8 @@ mod cli_tools;
 mod cli_usage;
 #[path = "compatibility.rs"]
 mod compatibility;
+#[path = "dense.rs"]
+mod dense;
 #[path = "development.rs"]
 mod development;
 #[path = "eis.rs"]
@@ -37,6 +39,8 @@ mod local_views;
 mod native_fastpath;
 #[path = "notebook.rs"]
 mod notebook;
+#[path = "numeric_targets.rs"]
+mod numeric_targets;
 #[path = "phase0_combinators.rs"]
 mod phase0_combinators;
 #[path = "phase0_ergonomics.rs"]

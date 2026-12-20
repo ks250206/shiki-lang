@@ -1,4 +1,6 @@
 module std.signal
+
+import std.sparse
 import std.time as time
 
 // The unit names the result of raw * gain + offset. Stored samples stay raw.
@@ -292,10 +294,14 @@ fn basis(t: Array[F64], degree: Int) -> Result[Array[Polynomial], String] {
   if degree < 0 || degree > 8 || degree >= t.len() {
     return Err("expected polynomial degree 0..8 below sample count")
   }
+  orthogonal_basis(t, degree)
+}
+
+fn orthogonal_basis(t: Array[F64], degree: Int) -> Result[Array[Polynomial], String] {
   let mut modes: Array[Polynomial] = []
   let mut prev = t.iter().map(fn(x: F64) { 0.0 }).collect()
   let mut values = t.iter().map(fn(x: F64) { 1.0 }).collect()
-  let mut prev_powers = (0..<(degree + 1)).map(fn(i: Int) { 0.0 }).collect()
+  let mut prev_powers = Array.filled(degree + 1, 0.0)
   let mut powers = prev_powers
   powers[0] = 1.0
   let mut last = 1.0
@@ -346,7 +352,7 @@ fn polynomial(powers: Array[F64], x: F64, order: Int) -> F64 {
 }
 
 fn kernel(modes: Array[Polynomial], at: F64, order: Int, spacing: F64) -> Array[F64] {
-  let mut weights = (0..<modes[0].values.len()).map(fn(i: Int) { 0.0 }).collect()
+  let mut weights = Array.filled(modes[0].values.len(), 0.0)
   for p in modes {
     let mut factor = polynomial(p.powers, at, order) / p.norm_squared
     for k in 0..<order { factor = factor / spacing }
@@ -512,4 +518,351 @@ impl[T] TimeSeries[T] {
 
 impl[T] Signal[T] {
   pub fn len(self: Self) -> Int { self.series.values.len() }
+}
+
+pub struct Baseline {
+  pub background: Array[F64],
+  pub corrected: Array[F64],
+}
+
+pub struct SnipOptions {
+  pub decreasing: Bool = true,
+  pub lls: Bool = false,
+}
+
+/// Decreasing-window SNIP for evenly spaced samples, without the LLS transform.
+pub fn snip(y: Array[F64], half_window: Int) -> Result[Baseline, String] {
+  snip_with(y, half_window, SnipOptions { decreasing: true, lls: false })
+}
+
+/// SNIP with selectable window order and log-log-square-root count transform.
+pub fn snip_with(y: Array[F64], half_window: Int, options: SnipOptions) -> Result[Baseline, String] {
+  let decreasing = options.decreasing
+  let lls = options.lls
+  if y.len() < 3 || half_window < 1 || half_window > (y.len() - 1) / 2 {
+    return Err("SNIP needs a positive half-window fitting the sample")
+  }
+  if !y.iter().all(fn(v: F64) { v.is_finite() }) {
+    return Err("non-finite signal")
+  }
+  let mut shift = 0.0
+  if lls {
+    for v in y { shift = shift.max(-v) }
+  }
+  let offset = shift
+  let mut bg = if lls { y.iter().map(fn(v: F64) { (1.0 + (1.0 + (v + offset + 1.0).sqrt()).ln()).ln() }).collect() } else { y }
+  for step in 0..<half_window {
+    let p = if decreasing { half_window - step } else { step + 1 }
+    let previous = bg
+    for i in p..<(y.len() - p) {
+      let midpoint = 0.5 * previous[i - p] + 0.5 * previous[i + p]
+      if midpoint < previous[i] { bg[i] = midpoint }
+    }
+  }
+  let background = if lls { bg.iter().map(fn(v: F64) {
+    let z = (v.exp() - 1.0).exp() - 1.0
+    z * z - 1.0 - offset
+  }).collect() } else { bg }
+  let mut corrected: Array[F64] = []
+  for i in 0..<y.len() { corrected = corrected.push(y[i] - background[i]) }
+  if !corrected.iter().all(fn(v: F64) { v.is_finite() }) {
+    return Err("SNIP overflow")
+  }
+  Ok(Baseline { background: background, corrected: corrected })
+}
+
+pub struct HalfHeight {
+  pub left: F64,
+  pub right: F64,
+  pub width: F64,
+}
+
+fn crossing(x: Array[F64], y: Array[F64], i: Int, j: Int, level: F64) -> F64 {
+  x[i] + (x[j] - x[i]) * ((level - y[i]) / (y[j] - y[i]))
+}
+
+/// First half-height crossings on each side of a baseline-corrected maximum.
+pub fn fwhm(x: Array[F64], y: Array[F64], peak: Int) -> Result[HalfHeight, String] {
+  if x.len() != y.len() || peak <= 0 || peak >= x.len() - 1 {
+    return Err("expected paired samples and an interior peak")
+  }
+  for i in 0..<x.len() {
+    if !x[i].is_finite() || !y[i].is_finite() || (i > 0 && x[i] <= x[i - 1]) {
+      return Err("expected finite data and increasing coordinates")
+    }
+  }
+  let level = y[peak] * 0.5
+  if level <= 0.0 || y[peak] < y[peak - 1] || y[peak] < y[peak + 1] {
+    return Err("expected a positive maximum")
+  }
+  let mut a = peak
+  let mut b = peak
+  while a > 0 && y[a] > level { a -= 1 }
+  while b < y.len() - 1 && y[b] > level { b += 1 }
+  if y[a] > level || y[b] > level {
+    return Err("missing half-height crossing")
+  }
+  let left = crossing(x, y, a, a + 1, level)
+  let right = crossing(x, y, b, b - 1, level)
+  if !(right - left).is_finite() || right <= left {
+    return Err("unrepresentable width")
+  }
+  Ok(HalfHeight { left: left, right: right, width: right - left })
+}
+
+pub struct AslsOptions {
+  pub lambda: F64 = 1e5,
+  pub p: F64 = 0.01,
+  pub max_iterations: Int = 50,
+}
+
+/// Asymmetric least squares with a second-difference penalty on a uniform grid.
+/// Each row [1,-2,1] of D contributes one 3x3 block to lambda DᵀD.
+pub fn asls(y: Array[F64], options: AslsOptions) -> Result[Baseline, String] {
+  let lambda = options.lambda
+  let p = options.p
+  let max_iterations = options.max_iterations
+  let n = y.len()
+  if n < 3 || n > 16777216 || !(lambda.is_finite() && lambda > 0.0 && p > 0.0 && p < 1.0) || max_iterations < 1 {
+    return Err("expected n ≥ 3, λ > 0, 0 < p < 1 and a positive iteration limit")
+  }
+  let mut penalty = Array.filled(n, 0.0)
+  let mut first = Array.filled(n - 1, 0.0)
+  let second = Array.filled(n - 2, lambda)
+  for i in 0..<(n - 2) {
+    penalty[i] = penalty[i] + lambda
+    penalty[i + 1] = penalty[i + 1] + 4.0 * lambda
+    penalty[i + 2] = penalty[i + 2] + lambda
+    first[i] = first[i] - 2.0 * lambda
+    first[i + 1] = first[i + 1] - 2.0 * lambda
+  }
+  let mut weights = Array.filled(n, 1.0)
+  for _ in 0..<max_iterations {
+    let mut diagonal = penalty
+    let mut rhs = y
+    for i in 0..<n {
+      diagonal[i] = diagonal[i] + weights[i]
+      rhs[i] = y[i] * weights[i]
+    }
+    let bg = sparse.solve_pentadiagonal(diagonal, first, second, rhs)?
+    let mut stable = true
+    let mut corrected = y
+    for i in 0..<n {
+      corrected[i] = y[i] - bg[i]
+      if !corrected[i].is_finite() {
+        return Err("baseline overflow")
+      }
+      let w = if corrected[i] > 0.0 { p } else { 1.0 - p }
+      if w != weights[i] { stable = false }
+      weights[i] = w
+    }
+    if stable {
+      return Ok(Baseline { background: bg, corrected: corrected })
+    }
+  }
+  Err("AsLS weights did not converge")
+}
+pub fn otsu_threshold(data: Array[F64], bins: Int) -> Result[F64, String] {
+  if data.is_empty() || bins < 2 || bins > 1048576 {
+    return Err("invalid Otsu input")
+  }
+  let mut lo = data[0]
+  let mut hi = lo
+  for v in data {
+    if !v.is_finite() {
+      return Err("nonfinite intensity")
+    }
+    lo = lo.min(v)
+    hi = hi.max(v)
+  }
+  if lo == hi {
+    return Ok(lo)
+  }
+  if !(hi - lo).is_finite() {
+    return Err("intensity range overflow")
+  }
+  let mut hist = Array.filled(bins, 0.0)
+  let mut sum = 0.0
+  let steps = (bins - 1).to_f64()
+  for v in data {
+    let b = ((v - lo) / (hi - lo) * steps).round().to_int().unwrap_or(-1)
+    if b < 0 || b >= bins {
+      return Err("invalid intensity range")
+    }
+    hist[b] = hist[b] + 1.0
+    sum += b.to_f64()
+  }
+  let mut count = 0.0
+  let mut total = 0.0
+  let mut best = -1.0
+  let mut indices = 0.0
+  let mut ties = 0.0
+  for b in 0..<(bins - 1) {
+    count += hist[b]
+    total += b.to_f64() * hist[b]
+    let rest = data.len().to_f64() - count
+    if count == 0.0 || rest == 0.0 { continue }
+    let d = total / count - (sum - total) / rest
+    let v = count * rest * d * d
+    if v > best {
+      best = v
+      ties = 1.0
+      indices = b.to_f64() + 0.5
+    } else if (v - best).abs() <= 1e-12 * best {
+      indices += b.to_f64() + 0.5
+      ties += 1.0
+    }
+  }
+  Ok(lo + (hi - lo) * (indices / ties) / steps)
+}
+pub struct SavgolXyOptions {
+  pub window: Int = 5,
+  pub degree: Int = 2,
+  pub order: Int = 0,
+}
+
+/// Derivatives use the supplied x coordinates, including at the endpoints.
+pub fn savgol_filter_xy(x: Array[F64], y: Array[F64], options: SavgolXyOptions) -> Result[Array[F64], String] {
+  let window = options.window
+  let degree = options.degree
+  let deriv = options.order
+  if window < 1 || window > 1024 || window % 2 == 0 || window > x.len() || x.len() != y.len() || degree < 0 || degree >= window || deriv < 0 || deriv > degree {
+    return Err("invalid Savitzky-Golay window or derivative")
+  }
+  for i in 0..<x.len() {
+    if !x[i].is_finite() || !y[i].is_finite() || (i > 0 && x[i] <= x[i - 1]) {
+      return Err("expected increasing finite abscissas and finite values")
+    }
+  }
+  if window == 1 {
+    return Ok(y)
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<x.len() {
+    let start = (i - window / 2).max(0).min(x.len() - window)
+    let scale = (x[start + window - 1] - x[i]).max(x[i] - x[start])
+    if !scale.is_finite() {
+      return Err("window span overflow")
+    }
+    // Center the orthogonal polynomial basis at this observation. The
+    // derivative at zero needs no extrapolation, even in one-sided windows.
+    let mut t: Array[F64] = []
+    for j in start..<(start + window) { t = t.push((x[j] - x[i]) / scale) }
+    // At zero only the coefficient of t^deriv contributes. Project the
+    // samples directly onto the modes without building a kernel per point.
+    let mut v = 0.0
+    for mode in orthogonal_basis(t, degree)? {
+      let mut projection = 0.0
+      for j in 0..<window { projection += mode.values[j] * y[start + j] }
+      v += projection * mode.powers[deriv] / mode.norm_squared
+    }
+    for k in 0..<deriv { v *= (k + 1).to_f64() / scale }
+    if !v.is_finite() {
+      return Err("nonfinite Savitzky-Golay derivative")
+    }
+    out = out.push(v)
+  }
+  Ok(out)
+}
+
+pub struct ConnectedComponents2D {
+  pub labels: Array[Int], pub num_components: Int, pub areas: Array[Int],
+}
+
+fn dimensions(n: Int, rows: Int, cols: Int) -> Bool {
+  rows > 0 && cols > 0 && n / cols == rows && n % cols == 0
+}
+
+/// Labels start at one in row-major discovery order. Background has label zero.
+pub fn connected_components2d(mask: Array[Bool], rows: Int, cols: Int, connectivity8: Bool) -> Result[ConnectedComponents2D, String] {
+  if !dimensions(mask.len(), rows, cols) {
+    return Err("invalid mask dimensions")
+  }
+  let mut labels = Array.filled(mask.len(), 0)
+  let mut areas: Array[Int] = []
+  for start in 0..<mask.len() {
+    if !mask[start] || labels[start] != 0 { continue }
+    let label = areas.len() + 1
+    labels[start] = label
+    let mut queue = [start]
+    let mut head = 0
+    while head < queue.len() {
+      let p = queue[head]
+      head += 1
+      let x = p % cols
+      let y = p / cols
+      for dy in -1..=1 {
+        for dx in -1..=1 {
+          if !connectivity8 && dx != 0 && dy != 0 { continue }
+          if x + dx < 0 || x + dx >= cols || y + dy < 0 || y + dy >= rows { continue }
+          let k = p + dy * cols + dx
+          if mask[k] && labels[k] == 0 { labels[k] = label
+            queue = queue.push(k)
+          }
+        }
+      }
+    }
+    areas = areas.push(queue.len())
+  }
+  Ok(ConnectedComponents2D { labels: labels, num_components: areas.len(), areas: areas })
+}
+
+fn reflect(i: Int, n: Int) -> Int {
+  let k = ((i % (2 * n)) + 2 * n) % (2 * n)
+  if k < n { k } else { 2 * n - k - 1 }
+}
+fn blur_axis(data: Array[F64], n: Int, stride: Int, sigma: F64, truncate: F64) -> Result[Array[F64], String] {
+  let radius = (truncate * sigma).round().to_int().unwrap_or(-1)
+  if !(sigma > 0.0 && truncate > 0.0 && radius >= 0 && radius <= 1048576) {
+    return Err("invalid Gaussian width")
+  }
+  let mut weights: Array[F64] = []
+  let mut total = 0.0
+  for j in (-radius)..=radius {
+    let z = j.to_f64() / sigma
+    let w = (-0.5 * z * z).exp()
+    weights = weights.push(w)
+    total += w
+  }
+  let mut out = data
+  for i in 0..<data.len() {
+    let p = (i / stride) % n
+    let mut v = 0.0
+    for j in (-radius)..=radius {
+      let q = reflect(p + j, n)
+      v += data[i + (q - p) * stride] * (weights[j + radius] / total)
+    }
+    out[i] = v
+  }
+  Ok(out)
+}
+pub fn gaussian_filter1d(data: Array[F64], sigma: F64, truncate: F64) -> Result[Array[F64], String] {
+  if data.is_empty() || !data.iter().all(fn(x: F64) { x.is_finite() }) {
+    return Err("expected nonempty finite input")
+  }
+  blur_axis(data, data.len(), 1, sigma, truncate)
+}
+/// Row-major image with reflected boundaries, horizontal and vertical sigmas in pixels.
+pub fn gaussian_filter2d(data: Array[F64], rows: Int, cols: Int, sy: F64, sx: F64, truncate: F64) -> Result[Array[F64], String] {
+  if !dimensions(data.len(), rows, cols) || !data.iter().all(fn(x: F64) { x.is_finite() }) {
+    return Err("invalid image")
+  }
+  blur_axis(blur_axis(data, cols, 1, sx, truncate)?, rows, cols, sy, truncate)
+}
+/// Median of an odd h by w window with half-sample symmetric boundaries.
+pub fn median_filter2d(data: Array[F64], rows: Int, cols: Int, h: Int, w: Int) -> Result[Array[F64], String] {
+  if !dimensions(data.len(), rows, cols) || h <= 0 || w <= 0 || h % 2 == 0 || w % 2 == 0 || h > 1048576 / w || !data.iter().all(fn(x: F64) { x.is_finite() }) {
+    return Err("expected a finite image and an odd positive kernel with at most 1048576 samples")
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<data.len() {
+    let mut window: Array[F64] = []
+    for dy in (-(h / 2))..=(h / 2) {
+      for dx in (-(w / 2))..=(w / 2) {
+        window = window.push(data[reflect(i / cols + dy, rows) * cols + reflect(i % cols + dx, cols)])
+      }
+    }
+    out = out.push(window.sorted()[window.len() / 2])
+  }
+  Ok(out)
 }

@@ -54,6 +54,39 @@ impl Body<'_> {
         let o = &mut ops;
         let idx = || self.table.index(t).unwrap();
         match t {
+            IrTy::Octets => {
+                text(o, "[");
+                o.extend([
+                    Block(Empty),
+                    Loop(Empty),
+                    LocalGet(2),
+                    LocalGet(0),
+                    ArrayLen,
+                    I32GeU,
+                    BrIf(1),
+                    LocalGet(2),
+                    If(Empty),
+                ]);
+                text(o, ", ");
+                o.extend([
+                    End,
+                    I32Const(0),
+                    I32Const(0),
+                    LocalGet(0),
+                    LocalGet(2),
+                    ArrayGetU(idx()),
+                    I64ExtendI32U,
+                    Call(PRINT),
+                    LocalGet(2),
+                    I32Const(1),
+                    I32Add,
+                    LocalSet(2),
+                    Br(0),
+                    End,
+                    End,
+                ]);
+                text(o, "]");
+            }
             IrTy::Int | IrTy::Bool | IrTy::Unit => {
                 o.extend([
                     I32Const(0),
@@ -70,8 +103,8 @@ impl Body<'_> {
                 o.push(Call(PRINT));
             }
             // ADR 0288: the host formats both, quoting a nested char.
-            IrTy::F64 => o.extend([
-                I32Const(0),
+            IrTy::F32 | IrTy::F64 => o.extend([
+                I32Const(if *t == IrTy::F32 { -1 } else { 0 }),
                 I32Const(intrinsic::KIND_F64),
                 LocalGet(0),
                 I64ReinterpretF64,
@@ -150,7 +183,7 @@ impl Body<'_> {
                     o.push(LocalGet(2));
                 }
                 if let Some(e) = elem {
-                    o.push(ArrayGet(self.table.index(&IrTy::Array(e.clone())).unwrap()));
+                    o.push(self.array_read(self.table.index(&IrTy::Array(e.clone())).unwrap()));
                     if self.table.index(e).is_some() {
                         o.push(RefAsNonNull)
                     }

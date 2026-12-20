@@ -1,5 +1,12 @@
 module std.bytes
 import std.wire
+import std.octets
+
+pub type Bytes = octets.Bytes
+pub type ByteBuf = octets.ByteBuf
+
+fn from_string(text: String) -> Bytes { octets.Bytes.from_utf8(text) }
+fn buffer(width: Int) -> ByteBuf { octets.ByteBuf.with_capacity(width) }
 
 pub fn utf8(text: String) -> Result[Array[Int], String] { Ok(wire.utf8(text)) }
 pub fn from_utf8(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("utf-8"), data]) }
@@ -18,19 +25,6 @@ pub fn from_shift_jis(data: Array[Int]) -> Result[String, String] { wire.text("b
 pub fn to_shift_jis(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("shift_jis"), wire.utf8(text)]) }
 pub fn from_windows1252(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("windows-1252"), data]) }
 pub fn to_windows1252(text: String) -> Result[Array[Int], String] { wire.call("binary", "encode", [wire.utf8("windows-1252"), wire.utf8(text)]) }
-
-fn nibble(x: Int) -> Result[Int, String] {
-  if x >= 48 && x <= 57 {
-    return Ok(x - 48)
-  }
-  if x >= 65 && x <= 70 {
-    return Ok(x - 55)
-  }
-  if x >= 97 && x <= 102 {
-    return Ok(x - 87)
-  }
-  Err("invalid hexadecimal digit")
-}
 
 pub fn from_hex(text: String) -> Result[Array[Int], String] {
   let data = wire.utf8(text)
@@ -436,4 +430,40 @@ pub fn from_u8(data: Array[U8]) -> Array[Int] {
     out = out.push(Int.from(b))
   }
   out
+}
+
+pub fn from_array(xs: Array[Int]) -> Result[Bytes, String] { octets.Bytes.from_array(xs) }
+
+pub fn base64_bytes(data: Bytes) -> Result[String, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  wire.call_bytes("binary", "decode", [octets.Bytes.from_utf8("base64"), data])?.to_utf8()
+}
+pub fn from_base64_bytes(text: String) -> Result[Bytes, String] {
+  if text.byte_len() > 22369624 {
+    return Err("byte limit exceeded")
+  }
+  let data = wire.call_bytes("binary", "encode", [octets.Bytes.from_utf8("base64"), octets.Bytes.from_utf8(text)])?
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  Ok(data)
+}
+
+pub fn base64url_bytes(data: Bytes) -> Result[String, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  wire.call_bytes("binary", "decode", [octets.Bytes.from_utf8("base64url"), data])?.to_utf8()
+}
+pub fn from_base64url_bytes(text: String) -> Result[Bytes, String] {
+  if text.byte_len() > 22369624 {
+    return Err("byte limit exceeded")
+  }
+  let data = wire.call_bytes("binary", "encode", [octets.Bytes.from_utf8("base64url"), octets.Bytes.from_utf8(text)])?
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  Ok(data)
 }

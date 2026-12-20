@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  let b = ByteBuf.with_capacity(8192).extend_utf8("xyabc").to_bytes()
+  let x = b.slice(2, 5).unwrap()
+  let a = x.to_array()
+  println(x[5])
+  println(a[0])
+}

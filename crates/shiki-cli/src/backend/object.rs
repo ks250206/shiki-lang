@@ -55,16 +55,28 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str, bench: bool) -> Falli
 }
 
 pub fn build(
+    specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
     checked: &Checked<'_>,
     sources: &[(String, String)],
     output_name: impl FnOnce() -> Fallible<PathBuf>,
     output: Option<&str>,
     json: bool,
 ) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
-    emit(checked, sources, output_name, output, json, false, false)
+    emit(
+        specialized,
+        checked,
+        sources,
+        output_name,
+        output,
+        json,
+        false,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
+    specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
     checked: &Checked<'_>,
     sources: &[(String, String)],
     output_name: impl FnOnce() -> Fallible<PathBuf>,
@@ -73,14 +85,20 @@ pub(super) fn emit(
     quiet: bool,
     bench: bool,
 ) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
-    if !bench
+    if specialized.is_none()
+        && !bench
         && !pipeline::native_core()
         && let Some(reason) = checked.native_runner_requirement()
     {
         return Ok(Err(reason));
     }
-    let bytes = match native_codegen::object(checked, |frames, sites| table(sources, frames, sites))
-    {
+    let object = match specialized {
+        Some(core) => {
+            native_codegen::verified_object(core, |frames, sites| table(sources, frames, sites))
+        }
+        None => native_codegen::object(checked, |frames, sites| table(sources, frames, sites)),
+    };
+    let bytes = match object {
         Ok(bytes) => bytes,
         Err(Error::Unsupported(u)) => return Ok(Err(u)),
         Err(e) => return Err(err(format!("native object: {e:?}"))),

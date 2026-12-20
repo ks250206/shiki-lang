@@ -454,7 +454,113 @@ function aggregate(value, parts, span) {
   value[depth] = max + 1;
   return value;
 }
-function array(values, span) { return aggregate(values, values, span); }
+// Keep the normal JS Array protocol (including slice, map and iteration)
+// but store numeric elements in typed lanes. No complex objects are retained.
+// Synchronous scalar operations for the numeric Core prelude.
+function numericOp(ctx, name, args, span) {
+  const [a, b] = args;
+  const op = name.split(".")[1];
+  switch (name) {
+    case "value.eq": return equal(a, b);
+    case "value.cmp": return BigInt(compare(a, b, ctx, span));
+    case "value.text": return display(a);
+    case "value.nests": return (a?.[depth] ?? 0) < VALUE_LIMIT;
+    case "trap.text": {
+      const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
+      return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
+    }
+    case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
+    case "str.bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(new TextEncoder().encode(a).subarray(Number(b), Number(args[2])));
+    case "str.from_bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(Uint8Array.from(a, Number));
+    case "str.upper": return a.toUpperCase();
+    case "str.lower": return a.toLowerCase();
+    case "char.code": return BigInt(a.codePointAt(0));
+    case "char.from": return String.fromCodePoint(Number(a));
+    case "char.is_whitespace": return /\p{White_Space}/u.test(a);
+    case "int.to_f64": return Number(a);
+    case "int.unsigned_text": return BigInt.asUintN(64, a).toString();
+    case "f64.parses": return method(ctx, a, "to_f64", [], 0, span).tag === "Some";
+    // string_to_f64 has already checked the decimal syntax and range.
+    case "f64.parse": return Number(a);
+    case "f64.from_bits": return floatFromBits(a);
+    case "f64.bits": return BigInt.asIntN(64, floatBits(a));
+    case "f64.text": return numberText(a);
+    case "f64.fixed": return Number.isFinite(a) ? fixed(a, b) : numberText(a);
+    case "f64.exp_fixed": return Number.isFinite(a) ? scientificText(a, Number(b), "e") : numberText(a);
+    case "f64.exp_text":
+      return Number.isFinite(a)
+        ? (Object.is(a, -0) ? "-0e0" : a.toExponential().replace("e+", "e"))
+        : numberText(a);
+    case "f64.to_f32": return Math.fround(a);
+    case "f64.to_f16": return rounded("F16", a);
+    case "f64.to_bf16": return rounded("BF16", a);
+    // The Core prelude checks the range and wraps the truncated Int in Some.
+    case "f64.to_int": return BigInt(Math.trunc(a));
+    case "f64.neg": return negate(a, 0, span);
+    case "f64.add": case "f64.sub": case "f64.mul": case "f64.div": case "f64.rem":
+      return binary(a, {add:"+", sub:"-", mul:"*", div:"/", rem:"%"}[op], b, 0, span);
+    default:
+      if (name.startsWith("char.")) return charMethod(a, op, args.slice(1), span);
+      return method(ctx, a, op, args.slice(1), 0, span);
+  }
+}
+const numericLanes = Symbol("numeric lanes");
+function laneArray(lanes, width, size) {
+  const target = new Array(size);
+  target[depth] = 1;
+  const index = k => typeof k === "string" && String(k >>> 0) === k && k !== "4294967295";
+  return new Proxy(target, {
+    has(a, k) { return index(k) ? +k < a.length : k in a; },
+    get(a, k) {
+      if (k === numericLanes) return { lanes, width };
+      if (k === "slice") return (start = 0, end = a.length) => {
+        const bound = x => x < 0 ? Math.max(0, a.length + x) : Math.min(x, a.length);
+        const lo = bound(start), hi = Math.max(lo, bound(end));
+        return laneArray(lanes.slice(width * lo, width * hi), width, hi - lo);
+      };
+      if (!index(k)) return a[k];
+      if (+k >= a.length) return undefined;
+      return width === 1 ? lanes[k] : makeComplex(lanes[2 * k], lanes[2 * k + 1], undefined);
+    },
+    set(a, k, v) {
+      if (!index(k)) { a[k] = v; return true; }
+      const at = +k * width;
+      // Core also uses Number for F64. Keep its exact payload if a
+      // previously narrow array acquires its first wider scalar.
+      if (width === 1 && lanes instanceof Float32Array && !fitsBinary32(v))
+        lanes = new Float64Array(lanes);
+      if (at + width > lanes.length) {
+        const grown = new lanes.constructor(Math.max(8, lanes.length * 2, at + width));
+        grown.set(lanes);
+        lanes = grown;
+      }
+      if (width === 1) lanes[at] = v;
+      else { lanes[at] = v.re; lanes[at + 1] = v.im; }
+      if (+k >= a.length) a.length = +k + 1;
+      return true;
+    }
+  });
+}
+function fitsBinary32(x) { return typeof x === "number" && Object.is(x, Math.fround(x)); }
+function f32Array(xs) { return laneArray(Float32Array.from(xs), 1, xs.length); }
+function array(values, span) {
+  if (values[numericLanes]) return values;
+  if (typeof values[0] === "number" && values.every(x => typeof x === "number")) {
+    return values.every(fitsBinary32) ? f32Array(values) : laneArray(Float64Array.from(values), 1, values.length);
+  }
+  if (values[0]?.complex && values[0].unit === undefined &&
+      values.every(x => x?.complex && x.unit === undefined)) {
+    const lanes = new Float64Array(2 * values.length);
+    for (let i = 0; i < values.length; ++i) {
+      lanes[2 * i] = values[i].re;
+      lanes[2 * i + 1] = values[i].im;
+    }
+    return laneArray(lanes, 2, values.length);
+  }
+  return aggregate(values, values, span);
+}
 // `Map.from(pairs)` and `Set.from(items)`: the later of two equal keys wins
 // (ADR 0208).
 function mapFromPairs(pairs, span) {
@@ -545,6 +651,14 @@ function ownedMethod(ctx, v, op, args, span) {
   const [a, b] = args;
   if (plainArray(v) && (op === "push" || op === "concat" || op === "extend")) {
     v = own(v, x => x.slice(), span);
+    if (op === "push" && !v.length && typeof a === "number") {
+      v = laneArray(new Float32Array(4), 1, 0);
+      v[OWNED] = true;
+    }
+    if (op === "push" && !v.length && a?.complex && a.unit === undefined) {
+      v = laneArray(new Float64Array(8), 2, 0);
+      v[OWNED] = true;
+    }
     if (op === "push") { v.push(a); return deepen(v, a, span); }
     for (const item of a === v ? a.slice() : a) { v.push(item); deepen(v, item, span); }
     return v;
@@ -805,6 +919,78 @@ function assignPlace(value, path, item, span) {
   return array(copy, span);
 }
 function updateRecord(base, fields, span) { return record(base.name, { ...base.fields, ...fields }, span); }
+// An immutable Array[Int] view. Array methods use HasProperty as well
+// as Get. Keep the target empty so even a large view allocates no slots.
+// The normal update path slices the view into a fresh writable array.
+function byteArrayView(bytes) {
+  const index = key => typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < bytes.length;
+  return new Proxy([], {
+    get(target, key, receiver) {
+      if (key === "length") return bytes.length;
+      if (key === depth) return 1;
+      if (index(key)) return BigInt(bytes[key]);
+      return Reflect.get(target, key, receiver);
+    },
+    has(target, key) { return index(key) || Reflect.has(target, key); },
+  });
+}
+// ADR 0342. A builder owns the suffix after the last published prefix.
+// A saved prefix can be extended independently of its descendants.
+function denseBytes(op, [a, b, c], span) {
+  switch (op) {
+    case "value.eq": return equal(a, b);
+    case "value.cmp": {
+      if (a?.fields?.raw instanceof Uint8Array) {
+        const x = a.fields.raw, y = b.fields.raw;
+        for (let i = 0; i < Math.min(x.length, y.length); i++)
+          if (x[i] !== y[i]) return x[i] < y[i] ? -1n : 1n;
+        return BigInt(Math.sign(x.length - y.length));
+      }
+      return BigInt(Math.sign(compare(a, b)));
+    }
+    case "value.text": return display(a);
+    case "value.nests": return (a?.[depth] ?? 0) < VALUE_LIMIT;
+    case "trap.text": {
+      const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
+      return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
+    }
+    case "str.bytes": return new TextDecoder().decode(new TextEncoder().encode(a).slice(Number(b), Number(c)));
+    case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
+    case "str.from_bytes": return new TextDecoder().decode(Uint8Array.from(a, Number));
+    case "char.code": return BigInt(a.codePointAt(0));
+    case "char.from": return String.fromCodePoint(Number(a));
+    case "int.bit_and": return a & b;
+    case "int.bit_or": return a | b;
+    case "int.bit_xor": return a ^ b;
+    case "int.shl": return BigInt.asIntN(64, a << b);
+    case "int.shr": return a >> b;
+    case "dense.filled": return new Uint8Array(Number(a)).fill(Number(b));
+    case "dense.new": return { data: new Uint8Array(Number(a)), end: 0 };
+    case "dense.len": return BigInt(a.length);
+    case "dense.at": return BigInt((a.data ?? a)[Number(b)]);
+    case "dense.slice": return (a.data ?? a).subarray(Number(b), Number(c));
+    case "dense.push":
+    case "dense.extend": {
+      const n = Number(b), push = op === "dense.push";
+      const end = n + (push ? 1 : c.length);
+      if (n !== a.end || end > a.data.length) {
+        const data = new Uint8Array(Math.max(16, n * 2, end));
+        data.set(a.data.subarray(0, n));
+        a = { data, end: n };
+      }
+      if (push) a.data[n] = Number(c);
+      else a.data.set(c, n);
+      a.end = end;
+      return a;
+    }
+    case "dense.utf8": return new TextEncoder().encode(a);
+    case "dense.text": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
+    case "dense.array": return byteArrayView(a);
+    case "dense.pack": return Uint8Array.from(a, Number);
+    default: throw new Error("unsupported byte operation " + op);
+  }
+}
+
 function compare(a, b, ctx = hookRoot, span = "0:0:0") {
   // Standard Ord (ADR 0104): a source `cmp` orders nominal values.
   if (nominal(a)) return Number(callHook(ctx, a, "@cmp", [b], span));
@@ -823,6 +1009,7 @@ function compare(a, b, ctx = hookRoot, span = "0:0:0") {
   if (a instanceof Descending) return compare(b.key, a.key, ctx, span);
   // Callers use only the sign of the result.
   if (typeof a === "string") return textOrder(a, b);
+  if (typeof a === "number") return floatOrder(a, b);
   return a < b ? -1 : a > b ? 1 : 0;
 }
 // Orders of compare(sortable(x), sortable(y)) for arrays of one scalar
@@ -864,6 +1051,7 @@ function sortedCopy(ctx, v, span) {
   return copy.sort((x, y) => compare(sortable(x), sortable(y), ctx, span));
 }
 function equal(a, b) {
+  if (a instanceof Uint8Array) return a.length === b.length && a.every((x, i) => x === b[i]);
   if (typeof a !== "object") return a === b;
   if (a.complex) return Boolean(b.complex) && a.unit === b.unit && a.re === b.re && a.im === b.im;
   if (a.unit !== undefined) return a.unit === b.unit && a.value === b.value;
@@ -1296,6 +1484,7 @@ function showItems(out, items, each) {
   }
 }
 function showValue(out, value, shape) {
+  if (value instanceof Uint8Array) { out.push("[", value.join(", "), "]"); return; }
   if (value?.[dynValue]) value = value.value;
   if (value === undefined) return out.push("()");
   if (typeof value === "function") return out.push("<function>");

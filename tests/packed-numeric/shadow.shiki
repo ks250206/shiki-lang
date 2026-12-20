@@ -1,0 +1,8 @@
+struct Complex { value: Int }
+impl Complex {
+  pub fn zero() -> Self { Complex { value: 42 } }
+  pub fn exp(self: Self) -> Int { self.value }
+}
+fn main() effects { Console } {
+  println(Complex.zero().exp())
+}

@@ -162,7 +162,7 @@ function protocolModule(proto) {
   }
 }
 
-// Explicit per-module overrides for all 109 stdlib modules.
+// Per-module target overrides.
 // Modules not listed in OVERRIDES fall back to purePortable() ONLY if verified pure.
 const MODULE_OVERRIDES = {
   // ---- Bundled pure-Rust scientific / PRNG modules (NO Cargo features) ----
@@ -214,6 +214,12 @@ const MODULE_OVERRIDES = {
     interpreter: full('完全対応（Shiki 実装。`Ident.*` は暗黙に import）', 'Full support (Shiki implementation; `Ident.*` imports it implicitly)'),
   }),
 
+  // Numerical fixtures exercised by the WasmGC runner (ADR 0345).
+  special: purePortable({ wasm_gc: full('特殊関数に対応', 'Supports special functions') }),
+  fft: purePortable({ wasm_gc: full('実数・複素数の変換に対応', 'Supports real and complex transforms') }),
+  integrate: purePortable({ wasm_gc: full('数値積分に対応', 'Supports numerical quadrature') }),
+  autodiff: purePortable({ wasm_gc: full('前進モード自動微分に対応', 'Supports forward-mode differentiation') }),
+
   // ---- Pure modules with special notes ----
   dsp: purePortable({
     js: partial('一部対応（フィルタ・窓・畳み込み等は動作。配列の rfft/FFT メソッドは JS 未実装）', 'Partial (filters, windows & convolution work; array rfft/FFT methods unsupported on JS)'),
@@ -260,7 +266,13 @@ const MODULE_OVERRIDES = {
   i18n: cargoFeatureModule('calendar'),
   signal: cargoFeatureModule('calendar'),
   plot: cargoFeatureModule('plot', {
-    js: no('未対応（Plot.* SVG/PNG/PDF レンダリングは JS ターゲット未実装）', 'Unsupported (Plot.* rendering builtins are not lowered to JS)'),
+    js: partial('Scene の構築と SVG 出力に対応', 'Scene construction and SVG output are supported.'),
+    wasm_gc: partial('Scene の構築と SVG 出力に対応', 'Scene construction and SVG output are supported.'),
+  }),
+  'plot.export': purePortable({
+    js: partial('形式の選択に対応。バイナリ出力はホスト機能に依存します。', 'Format selection works. Binary output requires host codecs.'),
+    wasm_gc: partial('形式の選択に対応。バイナリ出力はホスト機能に依存します。', 'Format selection works. Binary output requires host codecs.'),
+    wasm: partial('バイナリ出力はホスト機能に依存します。', 'Binary output requires host codecs.'),
   }),
   xps: cargoFeatureModule('plot', {
     js: partial('一部対応（ピークフィッティング・バックグラウンド除去は動作。Plot 描画は JS 未実装）', 'Partial (peak fitting & background subtraction work; Plot rendering unsupported on JS)'),

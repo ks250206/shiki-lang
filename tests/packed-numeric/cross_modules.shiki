@@ -1,0 +1,49 @@
+import std.csv
+import std.eis
+import std.fft
+import std.linalg
+import std.ml
+import std.numpy
+import std.plot
+import std.plot.export
+import std.signal
+import std.special
+
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  let m = linalg.Matrix.from_tensor(t).unwrap()
+  assert m.to_flat() == [1.0, 2.0, 3.0, 4.0]
+  let scaler = ml.fit_scaler(m.to_rows(), ml.Standard).unwrap()
+  assert scaler.centers() == [2.0, 3.0] && scaler.scales() == [1.0, 1.0]
+  assert ml.fit_scaler([[3.0], [1.0], [2.0]], ml.Robust).unwrap().centers() == [2.0]
+
+  let axis = plot.Axis { label: "x", low: 0.0, high: 2.0, intervals: 2 }
+  let series = plot.line("L", ("s", [0.5, 1.5]), ("", [1.0, 2.0]))
+  let page = plot.scene("X", plot.nature_single(), [plot.tile(plot.axes(axis, axis, [plot.trace(series)]))]).unwrap()
+  assert page.to_svg().unwrap().contains("<svg")
+  assert export.format("x.EPS") == Ok(export.Eps)
+  assert (special.voigt_profile(1.0, 1.0, 1.0).unwrap() - 0.16579566268916646).abs() < 1e-12
+
+  let threshold = signal.otsu_threshold([0.0, 0.0, 1.0, 1.0], 4).unwrap()
+  assert (threshold - 0.5).abs() < 1e-12
+  let window = fft.kaiser_window(5, 2.0).unwrap()
+  assert window[2] == 1.0 && window[0] < window[2]
+
+  let (x, y) = csv.parse_xy_columns("x,y\n 1,2\n3,4 ", 0, 1).unwrap()
+  let matrix = linalg.from_rows([x, y]).unwrap()
+  assert (linalg.det(matrix).unwrap() + 2.0).abs() < 1e-12
+  assert ml.fit_scaler(matrix.to_rows(), ml.Standard).unwrap().centers() == [1.5, 3.5]
+
+  let a = numpy.NDArray.from_tensor(t).unwrap()
+  assert a.as_slice() == m.as_slice()
+  let samples: Array[F32] = [1.0f32, 2.0f32]
+  assert samples[1] == 2.0f32
+  let z: Complex[F64] = Complex(3.0, 4.0)
+  assert z.abs() == 5.0
+  // Numeric ordering puts NaNs last and distinguishes the signs of zero.
+  let ordered = [F64.NAN, 0.0, 1.0, -0.0, -1.0].sorted()
+  assert ordered[0] == -1.0 && ordered[4].is_nan()
+  assert 1.0 / ordered[1] == -F64.INFINITY && 1.0 / ordered[2] == F64.INFINITY
+  assert [2.0f32, -1.0f32].sorted() == [-1.0f32, 2.0f32]
+  println("ok")
+}

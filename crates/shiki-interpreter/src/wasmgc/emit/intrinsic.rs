@@ -276,6 +276,7 @@ impl Body<'_> {
             N::F64Sub => binary(self, F64Sub),
             N::F64Mul => binary(self, F64Mul),
             N::F64Div => binary(self, F64Div),
+            N::F64ToF32 => self.put([arg(self, 0), F32DemoteF64, F64PromoteF32]),
             N::F64Neg => self.put([arg(self, 0), F64Neg]),
             N::F64Abs => self.put([arg(self, 0), F64Abs]),
             N::F64Sqrt => self.put([arg(self, 0), F64Sqrt]),
@@ -283,6 +284,12 @@ impl Body<'_> {
             N::F64Ceil => self.put([arg(self, 0), F64Ceil]),
             N::F64Trunc => self.put([arg(self, 0), F64Trunc]),
             N::F64IsNan => self.put([arg(self, 0), arg(self, 0), F64Ne]),
+            N::F64IsInfinite => self.put([
+                arg(self, 0),
+                F64Abs,
+                F64Const(Ieee64::from(f64::INFINITY)),
+                F64Eq,
+            ]),
             N::F64IsFinite => self.put([
                 arg(self, 0),
                 F64Abs,
@@ -359,6 +366,13 @@ impl Body<'_> {
             }
             N::CharCode => self.put([arg(self, 0), I64ExtendI32U]),
             N::CharFrom => self.put([arg(self, 0), I32WrapI64]),
+            op if op.name().starts_with("dense.") && op != N::DenseExchange => {
+                let f = self.dense_helper(op);
+                for k in 0..i.arity() {
+                    self.put([arg(self, k)]);
+                }
+                self.put([Call(f)]);
+            }
             N::StrByte => self.put([
                 arg(self, 0),
                 arg(self, 1),
@@ -1308,7 +1322,7 @@ impl Body<'_> {
                 I32Const(0),
                 LocalGet(0),
                 LocalGet(1),
-                ArrayGet(arr_idx),
+                self.array_read(arr_idx),
                 Call(host_arg),
                 LocalGet(1),
                 I32Const(1),
@@ -1335,7 +1349,16 @@ impl Body<'_> {
         let (f, slot) = self.reserve_helper(
             vec![],
             vec![arr_val],
-            vec![(1, nullable(arr_val)), (2, I32)],
+            vec![
+                (
+                    1,
+                    ValType::Ref(RefType {
+                        nullable: true,
+                        heap_type: HeapType::Concrete(arr_idx),
+                    }),
+                ),
+                (2, I32),
+            ],
         );
         self.extra.named.insert(NAME, f);
         self.fill(
@@ -1411,14 +1434,19 @@ impl Body<'_> {
                     LocalGet(0),
                     LocalGet(0),
                     F64Ne,
-                    LocalGet(1),
-                    LocalGet(0),
-                    if i == N::F64Min { F64Lt } else { F64Gt },
-                    I32Or,
                     If(BlockType::Result(F64)),
                     LocalGet(1),
                     Else,
+                    LocalGet(1),
+                    LocalGet(1),
+                    F64Ne,
+                    If(BlockType::Result(F64)),
                     LocalGet(0),
+                    Else,
+                    LocalGet(0),
+                    LocalGet(1),
+                    if i == N::F64Min { F64Min } else { F64Max },
+                    End,
                     End,
                 ],
             ),
@@ -1491,6 +1519,210 @@ impl Body<'_> {
         f
     }
 
+    // ADR 0342. Storage values use GC packed bytes. A builder reserves
+    // four trailing bytes for its published length. A saved prefix that
+    // no longer ends there branches into a fresh array.
+    fn dense_helper(&mut self, i: N) -> u32 {
+        if let Some(&f) = self.extra.named.get(i.name()) {
+            return f;
+        }
+        let (args, result) = i.signature(&IrTy::Unit);
+        let t = self.table.index(&IrTy::Octets).unwrap();
+        let vt = self.table.value(&IrTy::Octets).unwrap();
+        let out = self.table.value(&result).unwrap();
+        let params = args.iter().map(|a| self.table.value(a).unwrap()).collect();
+        let copy = |dst, src| ArrayCopy {
+            array_type_index_dst: dst,
+            array_type_index_src: src,
+        };
+        let mut locals = vec![];
+        let body = match i {
+            N::DenseFilled => vec![
+                LocalGet(1),
+                I32WrapI64,
+                LocalGet(0),
+                I32WrapI64,
+                ArrayNew(t),
+            ],
+            N::DenseNew => vec![
+                LocalGet(0),
+                I32WrapI64,
+                I32Const(4),
+                I32Add,
+                ArrayNewDefault(t),
+            ],
+            N::DenseLen => vec![LocalGet(0), ArrayLen, I64ExtendI32U],
+            N::DenseAt => vec![
+                LocalGet(0),
+                LocalGet(1),
+                I32WrapI64,
+                ArrayGetU(t),
+                I64ExtendI32U,
+            ],
+            N::DenseText | N::DenseUtf8 => {
+                let dst = self.table.index(&result).unwrap();
+                let src = self.table.index(&args[0]).unwrap();
+                locals.push((1, nullable(out)));
+                vec![
+                    LocalGet(0),
+                    ArrayLen,
+                    ArrayNewDefault(dst),
+                    LocalTee(1),
+                    I32Const(0),
+                    LocalGet(0),
+                    I32Const(0),
+                    LocalGet(0),
+                    ArrayLen,
+                    copy(dst, src),
+                    LocalGet(1),
+                    RefAsNonNull,
+                ]
+            }
+            N::DenseSlice => {
+                locals.push((1, nullable(vt)));
+                vec![
+                    LocalGet(2),
+                    LocalGet(1),
+                    I64Sub,
+                    I32WrapI64,
+                    ArrayNewDefault(t),
+                    LocalTee(3),
+                    I32Const(0),
+                    LocalGet(0),
+                    LocalGet(1),
+                    I32WrapI64,
+                    LocalGet(3),
+                    ArrayLen,
+                    copy(t, t),
+                    LocalGet(3),
+                    RefAsNonNull,
+                ]
+            }
+            N::DenseArray => vec![LocalGet(0)],
+            N::DensePack => {
+                let dst = self.table.index(&result).unwrap();
+                let src = self.table.index(&args[0]).unwrap();
+                locals = vec![(1, nullable(out)), (1, I32)];
+                let mut o = vec![
+                    LocalGet(0),
+                    ArrayLen,
+                    ArrayNewDefault(dst),
+                    LocalSet(1),
+                    Block(Empty),
+                    Loop(Empty),
+                    LocalGet(2),
+                    LocalGet(0),
+                    ArrayLen,
+                    I32GeU,
+                    BrIf(1),
+                    LocalGet(1),
+                    LocalGet(2),
+                    LocalGet(0),
+                    LocalGet(2),
+                ];
+                o.extend([self.array_read(src), I32WrapI64]);
+                o.extend([
+                    ArraySet(dst),
+                    LocalGet(2),
+                    I32Const(1),
+                    I32Add,
+                    LocalSet(2),
+                    Br(0),
+                    End,
+                    End,
+                    LocalGet(1),
+                    RefAsNonNull,
+                ]);
+                o
+            }
+            N::DensePush | N::DenseExtend => {
+                // locals 3 result, 4 used, 5 total, 6 capacity.
+                locals = vec![(1, nullable(vt)), (3, I32)];
+                let mut o = vec![LocalGet(1), I32WrapI64, LocalTee(4)];
+                if i == N::DensePush {
+                    o.push(I32Const(1));
+                } else {
+                    o.extend([LocalGet(2), ArrayLen]);
+                }
+                o.extend([
+                    I32Add,
+                    LocalSet(5),
+                    LocalGet(0),
+                    ArrayLen,
+                    I32Const(4),
+                    I32Sub,
+                    LocalSet(6),
+                    I32Const(0),
+                ]);
+                for j in 0..4 {
+                    o.extend([
+                        LocalGet(0),
+                        LocalGet(6),
+                        I32Const(j),
+                        I32Add,
+                        ArrayGetU(t),
+                        I32Const(j * 8),
+                        I32Shl,
+                        I32Or,
+                    ]);
+                }
+                o.extend([
+                    LocalGet(4),
+                    I32Ne,
+                    LocalGet(5),
+                    LocalGet(6),
+                    I32GtU,
+                    I32Or,
+                    If(Empty),
+                    LocalGet(5),
+                    LocalGet(4),
+                    I32Add,
+                    I32Const(20),
+                    I32Add,
+                    ArrayNewDefault(t),
+                    LocalTee(3),
+                    I32Const(0),
+                    LocalGet(0),
+                    I32Const(0),
+                    LocalGet(4),
+                    copy(t, t),
+                    Else,
+                    LocalGet(0),
+                    LocalSet(3),
+                    End,
+                    LocalGet(3),
+                    LocalGet(4),
+                    LocalGet(2),
+                ]);
+                if i == N::DensePush {
+                    o.extend([I32WrapI64, ArraySet(t)]);
+                } else {
+                    o.extend([I32Const(0), LocalGet(2), ArrayLen, copy(t, t)]);
+                }
+                for j in 0..4 {
+                    o.extend([
+                        LocalGet(3),
+                        LocalGet(3),
+                        ArrayLen,
+                        I32Const(4 - j),
+                        I32Sub,
+                        LocalGet(5),
+                        I32Const(j * 8),
+                        I32ShrU,
+                        ArraySet(t),
+                    ]);
+                }
+                o.extend([LocalGet(3), RefAsNonNull]);
+                o
+            }
+            _ => unreachable!(),
+        };
+        let (f, slot) = self.reserve_helper(params, vec![out], locals);
+        self.extra.named.insert(i.name(), f);
+        self.fill(slot, body);
+        f
+    }
+
     /// `str.from_bytes(Array[Int])` and `str.bytes(s, start, end)`.
     fn string_helper(&mut self, i: N, operand: &IrTy) -> Result<u32, Unsupported> {
         let name = i.name();
@@ -1520,7 +1752,7 @@ impl Body<'_> {
                 LocalGet(2),
                 LocalGet(0),
                 LocalGet(2),
-                ArrayGet(a),
+                self.array_read(a),
                 I32WrapI64,
                 ArraySet(s),
                 LocalGet(2),
@@ -1570,7 +1802,7 @@ impl Body<'_> {
     fn element(&self, t: &IrTy, v: u32, k: u32) -> Vec<Instruction<'static>> {
         let idx = self.table.index(t).unwrap();
         match t {
-            IrTy::String => vec![LocalGet(v), LocalGet(k), ArrayGetU(idx)],
+            IrTy::Octets | IrTy::String => vec![LocalGet(v), LocalGet(k), ArrayGetU(idx)],
             IrTy::StrView => {
                 let s = self.table.index(&IrTy::String).unwrap();
                 vec![
@@ -1584,7 +1816,7 @@ impl Body<'_> {
                 ]
             }
             IrTy::Array(e) => {
-                let mut ops = vec![LocalGet(v), LocalGet(k), ArrayGet(idx)];
+                let mut ops = vec![LocalGet(v), LocalGet(k), self.array_read(idx)];
                 if self.table.index(e).is_some() {
                     ops.push(RefAsNonNull);
                 }
@@ -1599,7 +1831,7 @@ impl Body<'_> {
                     read(idx, 1),
                     LocalGet(k),
                     I32Add,
-                    ArrayGet(arr),
+                    self.array_read(arr),
                 ];
                 if self.table.index(e).is_some() {
                     ops.push(RefAsNonNull);
@@ -1629,7 +1861,7 @@ impl Body<'_> {
         Ok(match (t, eq) {
             (IrTy::Int, true) => vec![I64Eq],
             (IrTy::Unit | IrTy::Bool | IrTy::Char, true) => vec![I32Eq],
-            (IrTy::F64, true) => vec![F64Eq],
+            (IrTy::F32 | IrTy::F64, true) => vec![F64Eq],
             _ => {
                 let f = if eq {
                     self.equal(t, span)?
@@ -1759,7 +1991,7 @@ impl Body<'_> {
             ]
         };
         match t {
-            IrTy::Int | IrTy::Unit | IrTy::Bool | IrTy::Char | IrTy::F64 if eq => {
+            IrTy::Int | IrTy::Unit | IrTy::Bool | IrTy::Char | IrTy::F32 | IrTy::F64 if eq => {
                 o.extend([LocalGet(0), LocalGet(1)]);
                 o.extend(self.compare_parts(t, span, true)?);
             }
@@ -1767,7 +1999,7 @@ impl Body<'_> {
             IrTy::Unit | IrTy::Bool | IrTy::Char => o.extend(scalar_order(I32LtU, I32GtU)),
             // The evaluator's `cmp_f64`: NaNs last and equal, then the
             // numeric order with -0 before +0.
-            IrTy::F64 => {
+            IrTy::F32 | IrTy::F64 => {
                 let nan = |x: u32| [LocalGet(x), LocalGet(x), F64Ne];
                 let sign = |x: u32| {
                     [
@@ -1791,12 +2023,12 @@ impl Body<'_> {
                 o.extend(sign(0));
                 o.extend([I32Sub, End, End, End]);
             }
-            IrTy::String | IrTy::StrView | IrTy::Array(_) | IrTy::Slice(_) => {
+            IrTy::Octets | IrTy::String | IrTy::StrView | IrTy::Array(_) | IrTy::Slice(_) => {
                 let elem = match t {
                     IrTy::Array(e) | IrTy::Slice(e) => (**e).clone(),
                     _ => IrTy::Char,
                 };
-                let bytes = matches!(t, IrTy::String | IrTy::StrView);
+                let bytes = matches!(t, IrTy::Octets | IrTy::String | IrTy::StrView);
                 o.extend(self.length(t, 0));
                 o.push(LocalSet(3));
                 o.extend(self.length(t, 1));

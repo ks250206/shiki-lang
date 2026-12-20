@@ -1,0 +1,27 @@
+import std.uncertain as uncertainty
+import std.linalg as matrix
+
+fn uncertainty_summary() -> Result[Unit, String] {
+  let sum = fn(x: Array[F64]) { x[0] + x[1] }
+  let y = uncertainty.propagate_correlated(sum, [1.0, 2.0], matrix.from_rows([[1.0, -1.0], [-1.0, 1.0]])?)?
+  assert y.sigma == 0.0 && y.value == 3.0
+  assert uncertainty.propagate_correlated(sum, [1.0, 2.0], matrix.from_rows([[1.0, 2.0], [2.0, 1.0]])?).is_err()
+  let bs = uncertainty.bootstrap_statistic([1.0, 1.0], sum, uncertainty.SamplingOptions { samples: 32, seed: 1 })?
+  assert bs.ci_low == 2.0 && bs.ci_high == 2.0
+  let si = uncertainty.sobol_sensitivity(fn(x: Array[F64]) { x[0] }, [0.0, 0.0], [1.0, 1.0], uncertainty.SamplingOptions { samples: 256, seed: 12 })?
+  assert si.total_order[1] == 0.0 && (si.total_order[0] - 1.0).abs() < 0.2
+  Ok(())
+}
+
+fn invalid() {
+  let bad = fn(x: Array[F64]) { F64.INFINITY }
+  let opts = uncertainty.SamplingOptions { samples: 16, seed: 12 }
+  assert uncertainty.sobol_sensitivity(bad, [0.0], [1.0], opts).is_err()
+  assert uncertainty.bootstrap_statistic([], bad, opts).is_err()
+}
+
+fn main() effects { Console } {
+  uncertainty_summary().unwrap()
+  invalid()
+  println("ok")
+}

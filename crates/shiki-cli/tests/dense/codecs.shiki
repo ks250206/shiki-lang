@@ -1,0 +1,28 @@
+import std.bytes
+import std.compress
+import std.image
+
+fn main() effects { Console } {
+  let b = Bytes.from_array([0, 255, 128, 3]).unwrap()
+  println(bytes.hex_bytes(b).unwrap())
+  println(bytes.from_hex_bytes("00ff8003").unwrap() == b)
+  println(bytes.from_base64_bytes(bytes.base64_bytes(b).unwrap()).unwrap() == b)
+  println(bytes.from_base64url_bytes(bytes.base64url_bytes(b).unwrap()).unwrap() == b)
+  println(bytes.u16_from_be_bytes(bytes.u16_to_be_bytes(65535).unwrap()).unwrap())
+  println(bytes.i32_from_le_bytes(bytes.i32_to_le_bytes(-42).unwrap()).unwrap())
+  println(bytes.i64_from_be_bytes(bytes.i64_to_be_bytes(-12345)).unwrap())
+  println(bytes.index_of_bytes(b.concat(b), b.slice(1, 4).unwrap()).unwrap())
+  println(bytes.starts_with_bytes(b, b.slice(0, 2).unwrap()) && bytes.ends_with_bytes(b, b))
+  println(compress.gunzip_bytes(compress.gzip_bytes(b).unwrap()).unwrap() == b)
+  println(compress.unzlib_bytes(compress.zlib_bytes(b).unwrap()).unwrap() == b)
+  println(compress.inflate_bytes(compress.deflate_bytes(b).unwrap()).unwrap() == b)
+  println(compress.unzstd_bytes(compress.zstd_bytes(b).unwrap()).unwrap() == b)
+  println(compress.gunzip_bytes_limit(compress.gzip_bytes(b).unwrap(), 3).is_err())
+  let im = image.from_bytes(1, 1, image.Rgb8, b.slice(0, 3).unwrap()).unwrap()
+  let decoded = image.decode_bytes(image.png_bytes(im).unwrap()).unwrap()
+  let legacy = image.Image { height: 1, pixels: [0, 255, 128], width: 1 }
+  assert legacy.data == im.data && legacy.format == image.Rgb8
+  let qualified: bytes.Bytes = im.data
+  assert qualified == b.slice(0, 3).unwrap()
+  println(decoded.data == im.data)
+}

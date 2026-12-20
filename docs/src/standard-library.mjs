@@ -57,6 +57,7 @@ const MODULE_CATEGORY = {
   crypto: 'crypto', hash: 'crypto', ident: 'crypto', jwt: 'crypto', nanoid: 'crypto',
   otp: 'crypto', random: 'crypto', ulid: 'crypto', uuid: 'crypto',
   // math
+  autodiff: 'math', integrate: 'math', special: 'math',
   control: 'math', expr: 'math', geometry: 'math', interp: 'math', linalg: 'math',
   math: 'math', numeric: 'math', optimize: 'math', polynomial: 'math',
   sparse: 'math', stats: 'math', uncertain: 'math',
@@ -67,9 +68,9 @@ const MODULE_CATEGORY = {
   parquet: 'data_ml', prompt: 'data_ml', safetensors: 'data_ml', ui: 'data_ml', vector: 'data_ml',
   // science
   audio: 'science', color: 'science', constants: 'science', crystal: 'science',
-  battery: 'science', dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
+  battery: 'science', dsp: 'science', eis: 'science', fft: 'science', geo: 'science', hdf5: 'science',
   image: 'science', modbus: 'science', mqtt: 'science', netcdf: 'science', opcua: 'science',
-  pde: 'science', plot: 'science', scpi: 'science', signal: 'science',
+  pde: 'science', plot: 'science', 'plot.export': 'science', scpi: 'science', signal: 'science',
   spectroscopy: 'science', tiff: 'science', units: 'science', xps: 'science', zarr: 'science',
 }
 
@@ -81,30 +82,35 @@ const descriptions = {
   http: ['http-server', 'HTTP の要求・応答、JSON、バイナリ本文、ルーティングとミドルウェアを純粋な関数で扱います。'],
   web: ['http-server', 'HTTP/1.1 と HTTP/2 のクライアント、継続的な待受と同期・非同期ハンドラーによる応答。実行には CLI と通信許可が必要です。web.http3 は http3 機能を有効にした試作版で使えます。'],
   ai: ['gpu-inference', '語彙を使った分割、多頭注意、位置埋め込み、量子化モデルと top-k によるテキスト生成。'],
-  bytes: ['standard', 'UTF-8・16 進数・Base64 とバイト列の変換、Latin-1・Windows-1252・Shift_JIS の復号。各バイトは 0〜255 の Int です。'],
+  bytes: ['standard', '不変の Bytes と編集用の ByteBuf。UTF-8、16 進数、Base64、Array[Int] との相互変換。'],
   cli: ['cli-tools', '構造体と列挙型から cli.parse がコマンドの引数とヘルプを生成します。行単位の標準入力、端末の色・進捗表示、終了コードにも対応します。'],
   constants: ['science', '単位を持つボルツマン定数、ファラデー定数、気体定数、電気素量、アボガドロ定数など。'],
   columnar: ['data-science', 'Arrow と Parquet の読み書き。from_parquet・to_parquet は std.parquet で処理し、read・write は CLI で Python と PyArrow を起動する許可が必要です。'],
   crypto: ['crypto', 'HMAC、HKDF、AES-256-GCM、Ed25519、パスワードのハッシュと照合。CLI のインタプリタで使います。'],
   eventstore: ['eventstore', 'SQLite に版付きのイベントとスナップショットを保存し、射影を構築します。キーごとの文書も扱えます。'],
   data: ['data-science', 'CSV の列推定、欠損値を含む列と表の作成、選択、結合、グループ集計と JSON 変換。'],
-  battery: ['eis', '不等間隔の電流・電圧の測定値から充電量、放電量、入出力エネルギーを求めます。'],
-  eis: ['eis', '単位付きのインピーダンス、Nyquist・Bode データと等価回路の推定。残差や標準誤差も取得できます。'],
+  battery: ['eis', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.battery を使ってください。不等間隔の電流・電圧の測定値から充電量、放電量、入出力エネルギーを求めます。'],
+  eis: ['eis', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.eis を使ってください。単位付きのインピーダンス、Nyquist・Bode データと等価回路の推定。残差や標準誤差も取得できます。'],
   env: ['standard', '環境変数の読み取りと許可された変数の一覧。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],
   exact: ['standard', '多倍長整数、有理数、十進数、高精度浮動小数点数と区間演算。多倍長整数・有理数・十進数は演算子で計算し、数として表示します。丸め方は Rounding で選びます。'],
   hash: ['crypto', 'SHA-2、SHA-3、BLAKE3、xxHash、SipHash と互換性専用の MD5・SHA-1。方式を選ぶ digest、逐次処理の Hasher、HMAC も使えます。'],
   hdf5: ['timeseries', 'HDF5 で等間隔の信号を保存・復元。CLI で Python と h5py を起動する許可が必要です。'],
   i18n: ['localization', 'ロケールの選択、複数形を含む翻訳、数値・通貨・日時の地域別表示。'],
-  image: ['images', 'RGB 画像の切り抜き、拡大縮小、畳み込み、PNG と JPEG への変換。'],
+  image: ['images', 'Image は画素形式、Bytes、DPI を保持します。Gray8、Gray16、Rgb8、Rgba8、F32 の画像を扱います。'],
   ml: ['classification', '訓練と評価の分割、標準化、回帰と多クラス分類、元の単位の係数、評価指標とモデル保存。'],
   learn: ['classification', 'k-means++ と DBSCAN のクラスタリング、主成分分析、決定木・ランダムフォレスト・勾配ブースティングの回帰と分類、k 近傍法、混同行列・適合率・再現率・F1・ROC AUC。乱数は std.random の Rng で、全環境でビット単位に一致します。'],
   nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD・Adam・AdamW、畳み込みモデルの分類と平均二乗誤差による回帰の学習。uniform はシードから再現できる擬似乱数です。'],
+  special: ['numerics', 'ベッセル関数、Faddeeva 関数と Voigt 分布、逆誤差関数、フェルミ・ディラック積分、Boys 関数、直交多項式を計算します。'],
+  fft: ['fft', '多次元 FFT、離散コサイン・サイン変換、ヒルベルト変換、クラマース・クローニッヒ変換、チャープ Z 変換と周波数軸の生成。'],
+  integrate: ['numerics', 'ガウス求積、Clenshaw–Curtis 求積、長方形上の二重積分と Lebedev 球面求積。標本値による積分は座標 x、値 y の順に渡します。'],
+  autodiff: ['autodiff', '双対数による前進モード自動微分。ヤコビ行列とベクトルの積、勾配、グラフ彩色による疎なヤコビ行列を計算します。'],
   numeric: ['numerics', 'スプライン補間、シンプソン積分と無限区間にも使える適応型 Gauss–Kronrod 積分（quad）、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲・共分散・相関行列付きの非線形最小二乗（curve_fit / curve_fit_bounded）と CSR 形式の疎行列積。'],
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
   stats: ['numerics', '平均・分散・分位点、連続・離散確率分布の共通トレイト、t 検定・カイ二乗検定・分散分析・ノンパラメトリック検定・KS 検定、多重比較補正、KDE、ブートストラップ信頼区間、MCMC（Metropolis–Hastings・HMC）、相関と単回帰。'],
   sparse: ['pde', 'CSR・COO、帯行列、RCM・最小次数による並び替えと疎直接 Cholesky・LU 分解、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
   pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式の反復・疎直接解法、行列を組み立てないステンシル、風上差分の移流と非線形問題の陽的な時間発展。'],
-  plot: ['plot', '対数軸、誤差棒、帯、等高線、複数パネル。物理寸法と組版を指定した図を SVG、PDF、EPS、PNG、TIFF に出力できます。1 系列は 1〜65,536 点、1 図は 12 パネルまでで、超えるとどの系列・どの値が原因かを Err で示します。'],
+  'plot.export': ['plot', 'Scene から SVG、PDF、EPS、PNG、TIFF、JPEG、BMP を Bytes に出力します。ラスター画像は 72〜2400 dpi、最大 2400 万画素です。'],
+  plot: ['plot', 'Scene にパス、テキスト、画像とクリップを配置します。用紙は mm、描画座標は pt で指定し、最大 12 パネルを組み合わせます。'],
   process: ['async', '許可されたコマンドを実行し、終了コードが 0 のとき標準出力を返します。spawns と従来の processes に対応します。'],
   random: ['crypto', 'シードを固定して再現できる一様分布、正規分布、ベルヌーイ分布、指数分布、ポアソン分布、重み付き抽出、非復元抽出とシャッフル。状態を受け渡す生成器 Rng も使えます。暗号用の乱数には使えません。'],
   regex: ['standard', '正規表現の検索、番号・名前付きグループの抽出、分割と置換（`$1`・`${name}` の参照と関数による置換）。find は一致しないときに Ok(None) を返します。Match の start / end は String の chars や substring と同じ Unicode スカラー単位、byte_start / byte_end は UTF-8 のバイト位置です。入力は 16 MiB、一致は 1,048,576 件まで（WASM と Playground では 1 MiB と 65,536 件）。'],
@@ -137,9 +143,9 @@ const descriptions = {
   dsp: ['timeseries', 'Butterworth IIR・ゼロ位相フィルタ、畳み込み、窓関数、Welch PSD、STFT とリサンプリング。'],
   linalg: ['linear', '密行列の LU・Cholesky・QR・対称 Jacobi 固有値・一般非対称固有値（eig/eigvals）・SVD・擬似逆行列（pinv）・数値ランク・条件数、前進・後退代入と分解済み Cholesky 因子による求解、行列式、逆行列と最小二乗法。'],
   gp: ['gaussian-process', 'RBF・Matern カーネルのガウス過程回帰、対数周辺尤度によるハイパーパラメーター調整、EI・PI・UCB 獲得関数とラテン超方格から始める範囲付きベイズ最適化。'],
-  spectroscopy: ['eis', 'ピーク形状（Gaussian/Lorentzian/擬 Voigt/GL 積/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
-  xps: ['xps', 'XPS スペクトルの VAMAS・CSV 読み込み、Shirley・Tougaard 背景、ダブレットの当てはめ、相対感度係数による定量と図。'],
-  crystal: ['crystal', 'CIF の読み込み、230 空間群の対称操作と原子位置の展開、周期境界を含む原子間距離、消滅則と多重度つきの反射、構造因子と粉末回折強度。'],
+  spectroscopy: ['eis', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.spectroscopy を使ってください。ピーク形状（Gaussian/Lorentzian/擬 Voigt/GL 積/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
+  xps: ['xps', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.xps を使ってください。XPS スペクトルの VAMAS・CSV 読み込み、Shirley・Tougaard 背景、ダブレットの当てはめ、相対感度係数による定量と図。'],
+  crystal: ['crystal', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.crystal を使ってください。CIF の読み込み、230 空間群の対称操作と原子位置の展開、周期境界を含む原子間距離、消滅則と多重度つきの反射、構造因子と粉末回折強度。'],
   text: ['text', 'ケース変換、東アジア表示幅、折り返し、Levenshtein 距離、行差分と自然順比較。'],
   collections: ['next/collections', 'Union-Find、BitSet、上限付き LRU キャッシュ、RingBuffer と前方一致集合。'],
   order: ['next/arrays', 'sort_by_key・min_by_key・top_k_by_key などのキーを逆順にする Reverse。タプルと組み合わせて複数キー・降順に並べます。'],
@@ -156,7 +162,7 @@ const descriptions = {
   control: ['numerics', 'アンチワインドアップ付き PID 制御器、離散状態空間シミュレーションと 1 次元・多変量カルマンフィルタ。'],
   interp: ['numerics', '単調 PCHIP・Akima 補間、2 次元格子（双線形・双三次）、Chebyshev 近似と薄板スプライン RBF 補間。'],
   polynomial: ['numerics', '多項式の四則・除算・微積分、最小二乗当てはめ、実根（Brent）および複素全根（Durand–Kerner）探索。'],
-  color: ['plot', 'sRGB・HEX・HSL・OKLab 相互変換、WCAG コントラスト比、知覚均等混色と科学向けカラーマップ（Viridis/Plasma/Inferno/Cividis/Coolwarm）。'],
+  color: ['plot', '0〜1 の sRGB と非乗算アルファを持つ Rgba、色空間の変換と科学向けカラーマップ。'],
   geo: ['scientific-formats', '緯度経度（WGS84 球面）の Haversine 距離・方位角・目的地計算、Geohash 符号化・復号と GeoJSON 変換。WGS 84・GRS80 楕円体の EPSG 地図投影（UTM、Web メルカトル、横メルカトル、ランベルト正角円錐、アルベルス正積円錐、平面直角座標系）の順変換・逆変換。'],
   tiff: ['scientific-formats', '多ページ TIFF（II/MM、ストリップとタイル、非圧縮・Deflate・PackBits・LZW、8〜64 ビットの整数と浮動小数点、グレースケール・RGB・RGBA）の読み込みと書き出し、z スタックの集約。'],
   parquet: ['scientific-formats', 'Python なしの Parquet 読み書き。SNAPPY・GZIP、辞書符号化、v1/v2 データページ、欠損値を std.data の DataFrame と相互変換します。'],
@@ -414,12 +420,12 @@ export function catalog() {
 
     // Combine extracted guide examples with curated fallbacks.
     let examples = guideExamples.get(slug) || []
-    if (!examples.length && MODULE_EXAMPLES[slug]) {
+    if (MODULE_EXAMPLES[slug] && (!examples.length || ['bytes', 'image', 'plot'].includes(slug))) {
       examples = MODULE_EXAMPLES[slug].map(ex => ({
         ...ex,
         titleEn: ex.titleEn || EXAMPLE_TITLES_EN[ex.title] || `std.${slug} Example`,
         runnable: ex.runnable && isPlaygroundRunnable(ex.code),
-      }))
+      })).concat(examples)
     }
 
     return {
@@ -447,9 +453,14 @@ export function catalog() {
     }
   })
 
-  // Built-in receiver methods from Edition 2026 baseline.
+  // Keep the compatibility baseline frozen. Complex signatures are additions
+  // in ADR 0343, sourced from the compiler's public prelude.
+  const signatures = readFileSync(join(DOCS_CONTENT_ROOT, '../../../../compiler/signatures.shiki'), 'utf8')
+  const complex = Object.fromEntries(
+    [...signatures.matchAll(/"((?:Complex|Complex\[F64\])\.\w+) => (fn[^"]+)"/g)].map(([, name, type]) => [name, type]),
+  )
   const receivers = new Map()
-  for (const [fullName, type] of Object.entries(edition.methods)) {
+  for (const [fullName, type] of Object.entries({ ...edition.methods, ...complex })) {
     const receiver = fullName.match(/^\w+/)[0]
     if (!receivers.has(receiver)) receivers.set(receiver, [])
     receivers.get(receiver).push({

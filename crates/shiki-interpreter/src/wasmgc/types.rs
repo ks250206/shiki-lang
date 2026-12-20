@@ -7,7 +7,7 @@ pub(super) fn scalar(t: &IrTy) -> Option<ValType> {
     match t {
         IrTy::Unit | IrTy::Bool | IrTy::Char => Some(ValType::I32),
         IrTy::Int => Some(ValType::I64),
-        IrTy::F64 => Some(ValType::F64),
+        IrTy::F32 | IrTy::F64 => Some(ValType::F64),
         _ => None,
     }
 }
@@ -55,6 +55,7 @@ fn subtype(inner: CompositeInnerType) -> SubType {
 /// so a recursive field can refer to its enclosing type.
 #[derive(Default)]
 pub struct TypeTable {
+    pub(super) byte_views: bool,
     indices: BTreeMap<IrTy, u32>,
     definitions: Vec<SubType>,
     variants: BTreeMap<(IrTy, usize), u32>,
@@ -63,7 +64,22 @@ pub struct TypeTable {
 }
 impl TypeTable {
     pub fn build(v: &Verified<'_>) -> Result<Self, Unsupported> {
-        let mut table = Self::default();
+        let byte_views = v
+            .program()
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .any(|i| {
+                matches!(
+                    i.op,
+                    ir::core::Op::Intrinsic(ir::intrinsic::Intrinsic::DenseArray, _)
+                )
+            });
+        let mut table = Self {
+            byte_views,
+            ..Self::default()
+        };
         for f in &v.program().functions {
             let sig = &f.signature;
             for t in sig.params.iter().map(|p| &p.ty).chain([&sig.result]) {
@@ -85,7 +101,23 @@ impl TypeTable {
         self.indices.get(t).copied()
     }
     pub fn value(&self, t: &IrTy) -> Option<ValType> {
-        scalar(t).or_else(|| self.index(t).map(reference))
+        scalar(t).or_else(|| {
+            self.index(t).map(|i| {
+                // Allocation still uses the concrete i64 array type. Values may
+                // also point at a packed array published by dense.array.
+                if self.byte_views && matches!(t, IrTy::Array(e) if **e == IrTy::Int) {
+                    ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Abstract {
+                            shared: false,
+                            ty: AbstractHeapType::Array,
+                        },
+                    })
+                } else {
+                    reference(i)
+                }
+            })
+        })
     }
     pub fn variant(&self, t: &IrTy, k: usize) -> Option<u32> {
         self.variants.get(&(t.clone(), k)).copied()
@@ -156,7 +188,7 @@ impl TypeTable {
             },
         });
         let inner = match t {
-            Unit | Bool | Int | F64 | Char => unreachable!(),
+            Unit | Bool | Int | F32 | F64 | Char => unreachable!(),
             Tensor(..) => {
                 return Err(Unsupported {
                     span,
@@ -174,7 +206,7 @@ impl TypeTable {
             // `array.new_default` and initialize elements with `array.copy` /
             // `array.set`. Logical immutability is guaranteed by Core IR
             // codegen, which never mutates an array after construction.
-            String => CompositeInnerType::Array(ArrayType(FieldType {
+            String | Octets => CompositeInnerType::Array(ArrayType(FieldType {
                 element_type: StorageType::I8,
                 mutable: true,
             })),
@@ -260,6 +292,6 @@ impl TypeTable {
             },
         };
         self.definitions[i as usize] = subtype(inner);
-        Ok(reference(i))
+        Ok(self.value(t).unwrap())
     }
 }

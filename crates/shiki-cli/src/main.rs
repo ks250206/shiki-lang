@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #[cfg(not(target_family = "wasm"))]
 mod allocations;
 #[cfg(not(target_family = "wasm"))]
@@ -21,6 +22,7 @@ mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 mod notebook;
+mod numeric_methods;
 mod parallel;
 mod pipeline;
 #[cfg(target_family = "wasm")]
@@ -235,7 +237,7 @@ impl Project {
         } else {
             fallback()
         };
-        shiki_syntax::with_standard_module(module, result)
+        shiki_interpreter::with_standard_module(module, result)
     }
 
     /// The directory of the package's shiki.toml when the project is a
@@ -280,6 +282,20 @@ impl Project {
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
         match self.packages[from].deps.get(prefix) {
             Some(&dep) => (dep, module.into()),
+            // A bundled module has a single identity across the package graph.
+            // Otherwise nominal types and prelude intrinsics in dependencies
+            // acquire package-local names (e.g. science.std.csv.Options).
+            None if from != 0 && shiki_interpreter::standard_module(import).is_some() => {
+                let key = format!("{}.shiki", import.replace('.', "/"));
+                let overridden = [from, 0].into_iter().any(|id| {
+                    let package = &self.packages[id];
+                    match &package.snapshot {
+                        Some(files) => files.contains_key(&key),
+                        None => package.src.join(&key).try_exists().unwrap_or(true),
+                    }
+                });
+                (if overridden { from } else { 0 }, import.into())
+            }
             None => (from, import.into()),
         }
     }
@@ -311,7 +327,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
-       shiki doc [file.shiki|directory] [--format json]
+       shiki doc [file.shiki|directory|std.module] [--format json]
        shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
@@ -1436,10 +1452,9 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
     if source.is_empty() || Path::new(path).exists() {
         return None;
     }
-    shiki_syntax::STANDARD_MODULES
-        .iter()
+    shiki_interpreter::all_standard_modules()
         .find(|(_, text)| *text == source)
-        .map(|(name, _)| *name)
+        .map(|(name, _)| name)
 }
 
 /// A backend limit met inside a bundled standard module (SHK-B001) is
@@ -2303,11 +2318,10 @@ fn load_snapshot(
     }
     #[cfg(not(target_family = "wasm"))]
     let mut bindings = frontend::prepare_host(&inputs, &project.extra)?;
-    // Stage 0 still validates the library before handing its original
-    // snapshot to the Shiki component emitter. Project interpolations
+    // Preserve the original snapshot for the direct emitters. Project interpolations
     // for the frozen parser only, using the same lexer as Stage 2.
     #[cfg(not(target_family = "wasm"))]
-    if report.as_ref().is_some_and(|r| r.library.is_some()) && frontend::primary() == "stage0" {
+    if frontend::primary() == "stage0" {
         for (_, text) in &inputs {
             if text.contains("f\"")
                 && shiki_syntax::parse_syntax(text).is_err()
@@ -2332,7 +2346,13 @@ fn load_snapshot(
     }
     let mut translation_error = None;
     // `--target wasm-gc` links its prelude as a hidden module (ADR 0288).
+    use shiki_interpreter::bytes as octets;
+    let dense = inputs.iter().any(|(_, s)| octets::used(s));
+    let prelude = prelude || dense;
     let mut extra = project.extra.clone();
+    if dense && !modules.contains_key(&(0, octets::MODULE.to_owned())) {
+        extra.push(octets::MODULE.into());
+    }
     if prelude {
         extra.push(prelude::MODULE.into());
     }
@@ -2371,7 +2391,7 @@ fn load_snapshot(
                 );
                 #[cfg(not(target_family = "wasm"))]
                 if project.packages[package].registry
-                    || shiki_syntax::standard_module(module) == Some(content.as_str())
+                    || shiki_interpreter::standard_module(module) == Some(content.as_str())
                 {
                     r.virtual_files.insert(id);
                 }
@@ -2382,7 +2402,7 @@ fn load_snapshot(
             // The frozen syntax library must also load std.sync on its own.
             // Link the wrappers that require the extended prelude here.
             if module == "std.sync"
-                && shiki_syntax::standard_module(module) == Some(content.as_str())
+                && shiki_interpreter::standard_module(module) == Some(content.as_str())
             {
                 content.push_str(include_str!("sync_extensions.shiki.in"));
             }
@@ -2418,11 +2438,15 @@ fn load_snapshot(
     }
     let additional = report.map(|r| &mut r.additional);
     let mut program = translation_error.map_or(result, Err)?;
+    if dense {
+        octets::install(&mut program, sources);
+    }
     sync.install(&mut program, sources)?;
     parallel::prepare(&mut program, sources, prelude)?;
     // SIMD normalization type-checks the entire program, so nested task
     // operations must already be direct async calls (ADRs 0323 and 0328).
     let mut program = shiki_interpreter::prepare_host(program);
+    numeric_methods::prepare(&mut program, sources)?;
     if shiki_interpreter::simd::uses(&program) {
         let file = sources.len();
         sources.push((
@@ -2470,6 +2494,8 @@ fn execute(
     let library = cmd == "build"
         && bindings.is_none()
         && matches!(target, Some("wit" | "component" | "browser"));
+    let wasm_package =
+        matches!(cmd, "build" | "run") && matches!(target, Some("wasm" | "wasm-gc") | None);
     let mut diagnostics = LoadReport {
         library: library.then(Vec::new),
         ..Default::default()
@@ -2482,11 +2508,21 @@ fn execute(
         project,
         sources,
         wasmgc
+            || (matches!(target, None | Some("native" | "jit" | "js" | "interpreter"))
+                && matches!(cmd, "run" | "build")
+                && numeric_methods::needs_array_prelude(&entry))
             || target == Some("gpu")
                 && cfg!(feature = "gpu")
                 && pipeline::requested() != pipeline::Requested::Legacy,
         entry,
-        (all || watching || library || target == Some("wasip2")).then_some(&mut diagnostics),
+        (all || watching
+            || library
+            || wasm_package
+            || target == Some("wasip2")
+            || (cmd == "run"
+                && matches!(target, None | Some("jit" | "native" | "js" | "interpreter")))
+            || (cmd == "build" && matches!(target, Some("native" | "js"))))
+        .then_some(&mut diagnostics),
     );
     // Keep only physical inputs in the polling set. Hidden prelude
     // modules and generated default helpers do not exist on disk.
@@ -2645,9 +2681,79 @@ fn execute(
             _ => project.entry.clone(),
         })
     };
+    // The TIFF adapter imports std.numpy for Page.to_ndarray. Its presence
+    // in an export-only dependency graph does not require the numerical
+    // emitter, which resolves even unused host codecs. Keep explicit imports
+    // and the existing tensor checks on the numerical path.
+    #[cfg(not(target_family = "wasm"))]
+    let has_numeric_imports = || {
+        diagnostics.modules.iter().any(|m| m == "std.linalg")
+            || (diagnostics.modules.iter().any(|m| m == "std.numpy")
+                && (!diagnostics.modules.iter().any(|m| m == "std.plot.export")
+                    || diagnostics.modules.iter().zip(&diagnostics.original).any(
+                        |(name, (_, source))| {
+                            name != "std.tiff"
+                                && source.contains("std.numpy")
+                                && imports::parse_imports(source).is_ok_and(|imports| {
+                                    imports.iter().any(|i| i.path == "std.numpy")
+                                })
+                        },
+                    )))
+    };
     #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
-        let bytes = pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?;
+        let packed_lanes = sources.iter().any(|(p, _)| p == "<complex>")
+            || checked.typed_spans().any(|(_, t)| {
+                matches!(
+                    t,
+                    shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)
+                        | shiki_interpreter::Ty::Numeric(
+                            shiki_syntax::Numeric::Tensor(..) | shiki_syntax::Numeric::Complex(_)
+                        )
+                ) || matches!(
+                    t,
+                    shiki_interpreter::Ty::Array(e)
+                        if matches!(
+                            e.as_ref(),
+                            shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)
+                                | shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Complex(_))
+                        )
+                )
+            });
+        let numeric = has_numeric_imports() || packed_lanes;
+        let bytes = if packed_lanes
+            && bindings.is_none()
+            && pipeline::requested() != pipeline::Requested::Legacy
+        {
+            match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
+                Ok(bytes) => {
+                    pipeline::enter_direct(cmd, "wasm-gc");
+                    bytes
+                }
+                Err(e) => pipeline::wasmgc(cmd, &checked, false).map_err(|_| located(e))?,
+            }
+        } else if numeric
+            && bindings.is_none()
+            && pipeline::requested() != pipeline::Requested::Legacy
+        {
+            match pipeline::try_wasmgc(cmd, &checked, false) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
+                        Ok(bytes) => {
+                            pipeline::enter_direct(cmd, "wasm-gc");
+                            bytes
+                        }
+                        Err(e) => {
+                            pipeline::record_wasmgc_unsupported(cmd);
+                            return Err(located(e));
+                        }
+                    }
+                }
+            }
+        } else {
+            pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?
+        };
         if cmd == "run" {
             backend::wasmgc::run(&bytes).map_err(located)?;
         } else {
@@ -2666,6 +2772,38 @@ fn execute(
         }
         return Ok(ExitCode::SUCCESS);
     }
+    // Matrix and NDArray use const-generic shapes that the frozen seed
+    // cannot specialize. Compile the resolved package with the same Shiki
+    // monomorphizer as WasmGC, then use the selected Core backend.
+    #[cfg(not(target_family = "wasm"))]
+    let mut numeric = if (cmd == "run"
+        || (cmd == "build" && matches!(target, Some("native" | "js")) && bindings.is_none()))
+        && policy_file.is_none()
+        && pipeline::requested() != pipeline::Requested::Legacy
+        && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
+        && has_numeric_imports()
+        && (target == Some("jit")
+            || pipeline::requested() == pipeline::Requested::Core
+            || checked.typed_spans().any(|(_, t)| {
+                matches!(
+                    t,
+                    shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
+                )
+            })) {
+        Some(backend::numeric_core(&diagnostics.original, &diagnostics.modules).map_err(located)?)
+    } else {
+        None
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let (specialized, core_sources) = if let Some(package) = &mut numeric {
+        let config = shiki_interpreter::ir::opt::OptConfig::from_env()
+            .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
+        let verified = shiki_interpreter::ir::opt::verify_native(&mut package.core, &config)
+            .map_err(|_| Diagnostic::new("SHK-B001", Span::default(), "invalid numeric Core"))?;
+        (Some(verified), package.sources.as_slice())
+    } else {
+        (None, sources.as_slice())
+    };
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {
@@ -2703,8 +2841,15 @@ fn execute(
             // Cranelift first (ADR 0275, ADR 0277); a program it cannot
             // compile goes on to the Core IR to Rust path below (ADR 0270),
             // except an object-only output, which only Cranelift writes.
-            match backend::object::build(&checked, sources, output_name, output, json)
-                .map_err(located)?
+            match backend::object::build(
+                specialized.as_ref(),
+                &checked,
+                core_sources,
+                output_name,
+                output,
+                json,
+            )
+            .map_err(located)?
             {
                 Ok(()) => return Ok(ExitCode::SUCCESS),
                 Err(u)
@@ -2731,7 +2876,7 @@ fn execute(
     #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "test") && target == Some("jit") {
         let frontend = checked_at.time - start.time;
-        let compiled = match pipeline::jit(cmd, &checked) {
+        let compiled = match pipeline::jit(cmd, &checked, specialized.as_ref()) {
             Ok(Some(compiled)) => compiled,
             // The test hook of --pipeline core: the evaluator, recorded as
             // the fallback it is.
@@ -2805,6 +2950,24 @@ fn execute(
     // for the Phase 0 VM before anything runs, then run there alone. `auto`
     // reaches the evaluator below only when this rejected the program.
     if cmd == "run" && matches!(target, None | Some("interpreter")) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(verified) = &specialized {
+            let vm = shiki_interpreter::ir::compile(verified)
+                .map_err(|u| Diagnostic::new("SHK-B001", u.span, u.feature))?;
+            let main = vm
+                .function("main")
+                .or_else(|| vm.function("@::main"))
+                .ok_or_else(|| {
+                    Diagnostic::new("SHK-B001", Span::default(), "missing main function")
+                })?;
+            pipeline::enter_direct(cmd, "interpreter");
+            vm.run_entry(
+                main,
+                verified.program().functions[main.0].signature.item.span,
+            )
+            .map_err(located)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         match pipeline::interpreter(cmd, &checked, policy_file.is_some()) {
             Ok(Some(main)) => {
                 main.run().map_err(located)?;
@@ -2880,9 +3043,10 @@ fn execute(
             };
             let name = root.as_deref().and_then(package::manifest_name);
             return javascript::compile(
+                specialized.as_ref(),
                 &program,
                 &checked,
-                sources,
+                core_sources,
                 &named,
                 output,
                 mode,
@@ -2954,6 +3118,7 @@ fn execute(
         }
         #[cfg(not(target_family = "wasm"))]
         let result = backend::compile(
+            specialized.as_ref(),
             &checked,
             // The WASI emitter understands the original syntax. Seed-only
             // rewrites such as Http.post -> Http.request would change its
@@ -2961,7 +3126,7 @@ fn execute(
             if target == Some("wasip2") {
                 &diagnostics.original
             } else {
-                sources
+                core_sources
             },
             &diagnostics.modules,
             wasi_entry.as_deref(),

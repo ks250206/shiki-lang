@@ -325,3 +325,201 @@ pub fn hertz(u: UnitInfo, values: Array[F64]) -> Result[Array[Quantity[F64, Hert
   require(u, [0, 0, -1, 0, 0, 0, 0], "frequency")?
   Ok(values.iter().map(fn(x: F64) { Quantity[F64, Hertz](u.to_si(x)) }).collect())
 }
+
+pub struct Dimension {
+  pub length: Int,
+  pub mass: Int,
+  pub time: Int,
+  pub current: Int,
+  pub temperature: Int,
+  pub amount: Int,
+  pub luminous: Int,
+}
+
+pub fn dimensionless() -> Dimension {
+  Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn length_dim() -> Dimension { Dimension { length: 1, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn mass_dim() -> Dimension { Dimension { length: 0, mass: 1, time: 0, current: 0, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn time_dim() -> Dimension { Dimension { length: 0, mass: 0, time: 1, current: 0, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn current_dim() -> Dimension { Dimension { length: 0, mass: 0, time: 0, current: 1, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn temperature_dim() -> Dimension { Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 1, amount: 0, luminous: 0 } }
+
+pub fn amount_dim() -> Dimension { Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 0, amount: 1, luminous: 0 } }
+
+pub fn luminous_dim() -> Dimension { Dimension { length: 0, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminous: 1 } }
+
+pub fn energy_dim() -> Dimension { Dimension { length: 2, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn force_dim() -> Dimension { Dimension { length: 1, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn pressure_dim() -> Dimension { Dimension { length: -1, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn frequency_dim() -> Dimension { Dimension { length: 0, mass: 0, time: -1, current: 0, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn voltage_dim() -> Dimension { Dimension { length: 2, mass: 1, time: -3, current: -1, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn resistance_dim() -> Dimension { Dimension { length: 2, mass: 1, time: -3, current: -2, temperature: 0, amount: 0, luminous: 0 } }
+
+pub fn capacitance_dim() -> Dimension { Dimension { length: -2, mass: -1, time: 4, current: 2, temperature: 0, amount: 0, luminous: 0 } }
+
+impl Dimension {
+  pub fn mul(self: Self, b: Self) -> Self {
+    Dimension {
+      length: self.length + b.length,
+      mass: self.mass + b.mass,
+      time: self.time + b.time,
+      current: self.current + b.current,
+      temperature: self.temperature + b.temperature,
+      amount: self.amount + b.amount,
+      luminous: self.luminous + b.luminous,
+    }
+  }
+  pub fn div(self: Self, b: Self) -> Self {
+    Dimension {
+      length: self.length - b.length,
+      mass: self.mass - b.mass,
+      time: self.time - b.time,
+      current: self.current - b.current,
+      temperature: self.temperature - b.temperature,
+      amount: self.amount - b.amount,
+      luminous: self.luminous - b.luminous,
+    }
+  }
+  pub fn pow(self: Self, k: Int) -> Self {
+    Dimension {
+      length: self.length * k,
+      mass: self.mass * k,
+      time: self.time * k,
+      current: self.current * k,
+      temperature: self.temperature * k,
+      amount: self.amount * k,
+      luminous: self.luminous * k,
+    }
+  }
+  pub fn is_dimensionless(self: Self) -> Bool { self == dimensionless() }
+}
+
+pub struct DynamicQuantity {
+  pub value: F64,
+  pub dim: Dimension,
+}
+
+/// The stored value is in coherent SI units.
+pub fn dynamic_quantity(value: F64, dim: Dimension) -> DynamicQuantity { DynamicQuantity { value: value, dim: dim } }
+
+pub fn scalar(value: F64) -> DynamicQuantity { dynamic_quantity(value, dimensionless()) }
+
+impl DynamicQuantity {
+  pub fn to_meter(self: Self) -> Result[Quantity[F64, Meter], String] {
+    if self.dim != length_dim() { return Err("expected length") }
+    Ok(Quantity[F64, Meter](self.value))
+  }
+  pub fn to_second(self: Self) -> Result[Quantity[F64, Second], String] {
+    if self.dim != time_dim() { return Err("expected time") }
+    Ok(Quantity[F64, Second](self.value))
+  }
+  pub fn to_joule(self: Self) -> Result[Quantity[F64, Joule], String] {
+    if self.dim != energy_dim() { return Err("expected energy") }
+    Ok(Quantity[F64, Joule](self.value))
+  }
+  pub fn to_kelvin(self: Self) -> Result[Quantity[F64, Kelvin], String] {
+    if self.dim != temperature_dim() { return Err("expected temperature") }
+    Ok(Quantity[F64, Kelvin](self.value))
+  }
+  pub fn to_kilogram(self: Self) -> Result[Quantity[F64, Kilogram], String] {
+    if self.dim != mass_dim() { return Err("expected mass") }
+    Ok(Quantity[F64, Kilogram](self.value))
+  }
+  pub fn to_pascal(self: Self) -> Result[Quantity[F64, Pascal], String] {
+    if self.dim != pressure_dim() { return Err("expected pressure") }
+    Ok(Quantity[F64, Pascal](self.value))
+  }
+  pub fn to_volt(self: Self) -> Result[Quantity[F64, Volt], String] {
+    if self.dim != voltage_dim() { return Err("expected voltage") }
+    Ok(Quantity[F64, Volt](self.value))
+  }
+  pub fn to_ampere(self: Self) -> Result[Quantity[F64, Ampere], String] {
+    if self.dim != current_dim() { return Err("expected current") }
+    Ok(Quantity[F64, Ampere](self.value))
+  }
+  pub fn to_hertz(self: Self) -> Result[Quantity[F64, Hertz], String] {
+    if self.dim != frequency_dim() { return Err("expected frequency") }
+    Ok(Quantity[F64, Hertz](self.value))
+  }
+
+  pub fn scale(self: Self, k: F64) -> Self { dynamic_quantity(self.value * k, self.dim) }
+  pub fn mul(self: Self, b: Self) -> Self { dynamic_quantity(self.value * b.value, self.dim.mul(b.dim)) }
+  pub fn div(self: Self, b: Self) -> Result[Self, String] {
+    if b.value == 0.0 {
+      return Err("division by zero")
+    }
+    Ok(dynamic_quantity(self.value / b.value, self.dim.div(b.dim)))
+  }
+  pub fn add(self: Self, b: Self) -> Result[Self, String] {
+    if self.dim != b.dim {
+      return Err("unit mismatch")
+    }
+    Ok(dynamic_quantity(self.value + b.value, self.dim))
+  }
+  pub fn sub(self: Self, b: Self) -> Result[Self, String] { self.add(b.scale(-1.0)) }
+  pub fn in_unit(self: Self, unit: Self) -> Result[F64, String] {
+    if self.dim != unit.dim {
+      return Err("unit mismatch")
+    }
+    Ok(self.div(unit)?.value)
+  }
+}
+
+/// Apply the unit's scale and affine offset before storing an SI value.
+pub fn from_unit(value: F64, unit: UnitInfo) -> Result[DynamicQuantity, String] {
+  let d = unit.dims
+  if d.len() != 7 || unit.epoch.is_some() || !unit.to_si(value).is_finite() {
+    return Err("expected a finite quantity without an epoch")
+  }
+  Ok(dynamic_quantity(unit.to_si(value), Dimension {
+    mass: d[0], length: d[1], time: d[2], current: d[3],
+    temperature: d[4], amount: d[5], luminous: d[6],
+  }))
+}
+
+pub fn from_meter(value: Quantity[F64, Meter]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Meter), length_dim())
+}
+
+pub fn from_second(value: Quantity[F64, Second]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Second), time_dim())
+}
+
+pub fn from_joule(value: Quantity[F64, Joule]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Joule), energy_dim())
+}
+
+pub fn from_kelvin(value: Quantity[F64, Kelvin]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Kelvin), temperature_dim())
+}
+
+pub fn from_kilogram(value: Quantity[F64, Kilogram]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Kilogram), mass_dim())
+}
+
+pub fn from_pascal(value: Quantity[F64, Pascal]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Pascal), pressure_dim())
+}
+
+pub fn from_volt(value: Quantity[F64, Volt]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Volt), voltage_dim())
+}
+
+pub fn from_ampere(value: Quantity[F64, Ampere]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Ampere), current_dim())
+}
+
+pub fn from_hertz(value: Quantity[F64, Hertz]) -> DynamicQuantity {
+  dynamic_quantity(value.to(Hertz), frequency_dim())
+}

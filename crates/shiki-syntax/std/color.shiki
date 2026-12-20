@@ -315,3 +315,73 @@ pub fn coolwarm(t: F64) -> Result[Rgb, String] {
     (0.7057, 0.0156, 0.1502),
   ], t)
 }
+
+// Straight (unassociated) alpha in sRGB, with the same channel scale as Rgb.
+pub struct Rgba {
+  pub r: F64,
+  pub g: F64,
+  pub b: F64,
+  pub a: F64,
+  invariant r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite() && r >= 0.0 && r <= 1.0 && g >= 0.0 && g <= 1.0 && b >= 0.0 && b <= 1.0 && a >= 0.0 && a <= 1.0
+}
+
+pub fn rgba(r: F64, g: F64, b: F64, a: F64) -> Result[Rgba, String] {
+  Rgba.try_from(r, g, b, a)
+}
+
+impl Rgb {
+  pub fn to_rgba(self: Self, alpha: F64) -> Result[Rgba, String] {
+    rgba(self.r, self.g, self.b, alpha)
+  }
+}
+
+impl Rgba {
+  pub fn from_u8(r: Int, g: Int, b: Int, a: Int) -> Result[Rgba, String] {
+    if a < 0 || a > 255 {
+      return Err("alpha must be in 0..=255")
+    }
+    from_u8(r, g, b)?.to_rgba(a.to_f64() / 255.0)
+  }
+
+  pub fn to_rgb(self: Self) -> Rgb { Rgb.try_from(self.r, self.g, self.b).unwrap() }
+
+  pub fn to_u8(self: Self) -> (Int, Int, Int, Int) {
+    let (r, g, b) = self.to_rgb().to_u8()
+    (r, g, b, (self.a * 255.0).round().to_int().unwrap())
+  }
+
+  pub fn from_hex(raw: String) -> Result[Rgba, String] {
+    let s = if raw.starts_with("#") { raw.substring(1, raw.len()).unwrap_or("") } else { raw }
+    let n = s.len()
+    if n == 3 || n == 6 {
+      return from_hex(s)?.to_rgba(1.0)
+    }
+    if n != 4 && n != 8 {
+      return Err("expected #RGBA or #RRGGBBAA hex color")
+    }
+    let split = if n == 4 { 3 } else { 6 }
+    let rgb = from_hex(s.substring(0, split).unwrap())?
+    let cs = s.chars().collect()
+    let a = hex_byte(cs[split], cs[n - 1])?
+    rgb.to_rgba(a.to_f64() / 255.0)
+  }
+
+  pub fn to_hex(self: Self) -> String {
+    self.to_rgb().to_hex() + byte_to_hex(self.to_u8().3)
+  }
+
+  // Porter-Duff source-over on stored channels. Transparent black is
+  // the canonical result when the combined alpha is zero.
+  pub fn over(self: Self, dst: Self) -> Self {
+    let w = dst.a * (1.0 - self.a)
+    let a = self.a + w
+    if a == 0.0 {
+      return rgba(0.0, 0.0, 0.0, 0.0).unwrap()
+    }
+    rgba((self.r * self.a + dst.r * w) / a, (self.g * self.a + dst.g * w) / a, (self.b * self.a + dst.b * w) / a, a).unwrap()
+  }
+
+  pub fn lerp(self: Self, other: Self, t: F64) -> Result[Self, String] {
+    self.to_rgb().mix(other.to_rgb(), t)?.to_rgba(self.a + (other.a - self.a) * t)
+  }
+}

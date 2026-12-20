@@ -315,6 +315,8 @@ pub fn ty(t: &IrTy) -> String {
         IrTy::Int => "Int".into(),
         IrTy::Bool => "Bool".into(),
         IrTy::String => "String".into(),
+        IrTy::Octets => "Octets".into(),
+        IrTy::F32 => "F32".into(),
         IrTy::F64 => "F64".into(),
         IrTy::Char => "Char".into(),
         IrTy::StrView => "StrView".into(),

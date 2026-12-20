@@ -263,6 +263,7 @@ pub use policy::native_policy;
 
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
+    specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
     checked: &Checked<'_>,
     sources: &[(String, String)],
     modules: &[String],
@@ -291,8 +292,17 @@ pub fn compile(
     // Packaged compilers always use the embedded Stage 2 entrypoint.
     let parallel_prelude =
         sources.len() == 2 && sources[1].1 == shiki_interpreter::ir::prelude::PARALLEL;
-    if target == "wasip2" || target == "wasm" && (sources.len() == 1 || parallel_prelude) {
+    let numeric_package = target == "wasm"
+        && (sources.iter().any(|(p, _)| p == "<complex>")
+            || modules
+                .iter()
+                .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy")));
+    if numeric_package
+        || target == "wasip2"
+        || target == "wasm" && (sources.len() == 1 || parallel_prelude)
+    {
         if target == "wasm"
+            && !numeric_package
             && crate::pipeline::native_core()
             && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
         {
@@ -300,7 +310,11 @@ pub fn compile(
         }
         if let Some(mut command) = source_emitter("emit-wasi")? {
             let snapshot;
-            let input_text = if target == "wasip2" {
+            let input_text = if numeric_package {
+                command.arg("--package");
+                snapshot = numeric_snapshot(sources, modules)?;
+                &snapshot
+            } else if target == "wasip2" {
                 command.arg("--package");
                 snapshot = wasi_snapshot(sources, modules, true)?;
                 &snapshot
@@ -370,6 +384,7 @@ pub fn compile(
         output
     };
     object::emit(
+        specialized,
         checked,
         sources,
         || Ok(input.to_owned()),
@@ -503,48 +518,105 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))
 }
 
+/// Const-generic shape witnesses require the Shiki monomorphizer. Pass a
+/// closed package, never paths which the emitter would have to reopen.
+pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible<Vec<u8>> {
+    let mut command =
+        source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
+    command.args(["--package", "--gc"]);
+    let hex = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
+}
+
+/// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.
+/// The child emits only Core, leaving execution to the requested backend.
+pub fn numeric_core(
+    sources: &[(String, String)],
+    keys: &[String],
+) -> Fallible<shiki_compiler::compiler_host::UserCore> {
+    let mut command =
+        source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
+    command.args(["--package", "--core"]);
+    let request = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    shiki_compiler::compiler_host::user_core(&request).map_err(io)
+}
+
+fn numeric_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
+    let mut snapshot = wasi_snapshot(sources, keys, false)?;
+    snapshot.push_str("\0<prelude>\0\0<prelude>\0");
+    snapshot.push_str(shiki_interpreter::ir::prelude::SOURCE);
+    snapshot.push('\n');
+    snapshot.push_str(shiki_interpreter::ir::prelude::COMPLEX);
+    Ok(snapshot)
+}
+
 fn wasi_snapshot(
     sources: &[(String, String)],
     keys: &[String],
     providers: bool,
 ) -> Fallible<String> {
     use shiki_compiler::compiler_host::provider_source;
+    // Match cli.gather's preorder. The portable image facade drops std.nn
+    // and imports std.wire instead. Core file IDs must follow the reachable
+    // imports of these sources, including the implicit std.octets import.
+    // std.plot.export and std.signal also pull in hash and time. Use their
+    // portable facades before checking the whole numeric package.
+    let inputs: std::collections::HashMap<_, _> = keys
+        .iter()
+        .zip(sources)
+        .map(|(key, (path, text))| {
+            let (module, local) = key.split_once('\0').unwrap_or((key, ""));
+            (module, (local, path.as_str(), text.as_str()))
+        })
+        .collect();
     let mut fields = Vec::new();
     let mut modules = std::collections::HashSet::new();
-    let mut pending = Vec::new();
-    // Skip synthetic modules appended by the host after package resolution.
-    // The direct emitter installs its own prelude below.
-    for (key, (path, text)) in keys.iter().zip(sources) {
-        let (module, local) = key.split_once('\0').unwrap_or((key, ""));
-        let module = module.to_owned();
-        if text.contains('\0') {
-            return Err(err("invalid WASI source"));
-        }
-        if providers && provider_source(&module).is_some() {
-            pending.push(module);
-            continue;
-        }
-        modules.insert(module.clone());
-        fields.extend([module, local.to_owned(), path.clone(), text.clone()]);
-    }
-    // Provider facades can add imports (notably std.wire) that were absent
-    // from the original library. Send each dependency exactly once.
+    let mut pending = vec!["@".to_owned()];
     while let Some(module) = pending.pop() {
         if !modules.insert(module.clone()) {
             continue;
         }
-        let text = provider_source(&module).ok_or_else(|| err("missing WASI provider module"))?;
+        let portable = matches!(
+            module.as_str(),
+            "std.bytes"
+                | "std.compress"
+                | "std.image"
+                | "std.wire"
+                | "std.octets"
+                | "std.hash"
+                | "std.time"
+        );
+        let facade = if providers || portable {
+            provider_source(&module)
+        } else {
+            None
+        };
+        let (local, path, text) = if let Some(text) = facade {
+            ("", format!("{module}.shiki"), text)
+        } else {
+            let &(local, path, text) = inputs
+                .get(module.as_str())
+                .ok_or_else(|| err("missing WASI source"))?;
+            (local, path.to_owned(), text)
+        };
+        if text.contains('\0') {
+            return Err(err("invalid WASI source"));
+        }
+        if module != "std.octets"
+            && (text.contains("Bytes") || text.contains("ByteBuf"))
+            && shiki_syntax::lex_recovering(text).0.iter().any(|t| {
+                t.kind == shiki_syntax::Kind::Ident && matches!(t.text(text), "Bytes" | "ByteBuf")
+            })
+        {
+            pending.push("std.octets".to_owned());
+        }
         pending.extend(
             shiki_syntax::parse_imports(text)?
                 .into_iter()
+                .rev()
                 .map(|i| i.path),
         );
-        fields.extend([
-            module.clone(),
-            String::new(),
-            format!("{module}.shiki"),
-            text.to_owned(),
-        ]);
+        fields.extend([module, local.to_owned(), path, text.to_owned()]);
     }
     if providers {
         fields.extend([
@@ -666,6 +738,7 @@ const benchCall = loaded.instance.exports.main;"#.into()
         }
         let exe = root.join("bench.exe");
         object::emit(
+            None,
             checked,
             sources,
             || Ok(root.join("case.shiki")),

@@ -89,6 +89,111 @@ impl Packed {
     }
 }
 
+/// Width-specific buffers stay separate from the one-word VM registers.
+/// In particular a pair must never be read as two independent elements.
+#[derive(Clone, PartialEq)]
+pub enum Lanes {
+    F32(Vec<f32>),
+    Complex(Vec<[f64; 2]>),
+}
+
+pub struct Dense {
+    pub lanes: Lanes,
+    view: OnceLock<Box<[Value]>>,
+}
+impl Clone for Dense {
+    fn clone(&self) -> Self {
+        Self::new(self.lanes.clone())
+    }
+}
+impl Dense {
+    fn new(lanes: Lanes) -> Self {
+        Self {
+            lanes,
+            view: OnceLock::new(),
+        }
+    }
+    pub fn len(&self) -> usize {
+        match &self.lanes {
+            Lanes::F32(v) => v.len(),
+            Lanes::Complex(v) => v.len(),
+        }
+    }
+    pub fn charge(&self) -> usize {
+        match self.lanes {
+            Lanes::F32(_) => 8,
+            Lanes::Complex(_) => 16,
+        }
+    }
+    fn pair(v: &Value) -> Option<[f64; 2]> {
+        if let Value::Data(d) = v
+            && d.spec == shiki_syntax::Numeric::Complex(None)
+            && d.nodes.is_none()
+        {
+            Some([d.values[0], d.values[1]])
+        } else {
+            None
+        }
+    }
+    fn first(v: &Value, capacity: usize) -> Option<Self> {
+        let lanes = if matches!(v, Value::Lit(Literal::Narrow(shiki_syntax::Dtype::F32, _))) {
+            Lanes::F32(Vec::with_capacity(capacity))
+        } else {
+            Self::pair(v)?;
+            Lanes::Complex(Vec::with_capacity(capacity))
+        };
+        Some(Self::new(lanes))
+    }
+    fn accepts(&self, v: &Value) -> bool {
+        match self.lanes {
+            Lanes::F32(_) => matches!(v, Value::Lit(Literal::Narrow(shiki_syntax::Dtype::F32, _))),
+            Lanes::Complex(_) => Self::pair(v).is_some(),
+        }
+    }
+    fn put(&mut self, i: usize, v: Option<&Value>, insert: bool) {
+        fn write<T>(xs: &mut Vec<T>, i: usize, x: T, insert: bool) {
+            if insert {
+                xs.insert(i, x)
+            } else {
+                xs[i] = x;
+            }
+        }
+        self.view.take();
+        match &mut self.lanes {
+            Lanes::F32(xs) => write(
+                xs,
+                i,
+                match v {
+                    Some(Value::Lit(Literal::Narrow(_, x))) => *x as f32,
+                    None => 0.,
+                    _ => unreachable!("checked F32"),
+                },
+                insert,
+            ),
+            Lanes::Complex(xs) => write(
+                xs,
+                i,
+                v.map_or([0.; 2], |x| Self::pair(x).expect("checked complex")),
+                insert,
+            ),
+        }
+    }
+    pub fn item(&self, i: usize) -> Value {
+        match &self.lanes {
+            Lanes::F32(v) => Value::Lit(Literal::Narrow(shiki_syntax::Dtype::F32, v[i] as f64)),
+            Lanes::Complex(v) => {
+                crate::science::tracked(shiki_syntax::Numeric::Complex(None), v[i].to_vec(), None)
+            }
+        }
+    }
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Buffer {
+        Buffer::dense(match &self.lanes {
+            Lanes::F32(v) => Lanes::F32(v[range].to_vec()),
+            Lanes::Complex(v) => Lanes::Complex(v[range].to_vec()),
+        })
+    }
+}
+
 /// `Array[Option[T]]` as the present values and a validity bitmap (ADR
 /// 0329). `inner` holds every slot: a missing one keeps a placeholder (word
 /// 0 in a packed buffer, `()` among values) that is never read. `valid` has
@@ -231,9 +336,10 @@ impl Nullable {
             Err(()) => return Err(item),
         };
         let fits = match (&xs.inner, &payload) {
-            (Buffer::Nullable(_), _) => false,
+            (Buffer::Nullable(_) | Buffer::Bytes(_), _) => false,
             (_, None) => true,
             (Buffer::Packed(p), Some(x)) => Kind::scalar(x).is_some_and(|(k, _)| k == p.kind),
+            (Buffer::Dense(p), Some(x)) => p.accepts(x),
             (Buffer::Values(_), Some(_)) => true,
         };
         if !fits {
@@ -243,22 +349,28 @@ impl Nullable {
         n.view.take();
         let len = n.inner.len();
         let present = payload.is_some();
-        let x = match (&n.inner, payload) {
-            (Buffer::Packed(p), None) => p.kind.value(0),
-            (_, None) => Value::Lit(Literal::Unit),
-            (_, Some(x)) => x,
-        };
-        if index == len {
-            match &mut n.inner {
-                Buffer::Packed(p) => {
-                    let word = Kind::scalar(&x).expect("checked word").1;
-                    Arc::make_mut(p).push_word(word);
-                }
-                Buffer::Values(vs) => Arc::make_mut(vs).push(x),
-                Buffer::Nullable(_) => unreachable!("checked inner"),
-            }
+        if let Buffer::Dense(p) = &mut n.inner {
+            Arc::make_mut(p).put(index, payload.as_ref(), index == len);
         } else {
-            n.inner.replace(index, x);
+            let x = match (&n.inner, payload) {
+                (Buffer::Packed(p), None) => p.kind.value(0),
+                (_, None) => Value::Lit(Literal::Unit),
+                (_, Some(x)) => x,
+            };
+            if index == len {
+                match &mut n.inner {
+                    Buffer::Packed(p) => {
+                        let word = Kind::scalar(&x).expect("checked word").1;
+                        Arc::make_mut(p).push_word(word);
+                    }
+                    Buffer::Values(vs) => Arc::make_mut(vs).push(x),
+                    Buffer::Nullable(_) | Buffer::Bytes(_) | Buffer::Dense(_) => {
+                        unreachable!("checked inner")
+                    }
+                }
+            } else {
+                n.inner.replace(index, x);
+            }
         }
         match (&mut n.valid, present) {
             (Some(bits), _) => set_bit(bits, index, present),
@@ -275,7 +387,9 @@ impl Nullable {
 
 #[derive(Clone)]
 pub enum Buffer {
+    Bytes(Arc<crate::bytes::Dense>),
     Packed(Arc<Packed>),
+    Dense(Arc<Dense>),
     // A Vec, not a slice, so a uniquely owned array can grow in place.
     Values(Arc<Vec<Value>>),
     /// `Array[Option[T]]` as values and a validity bitmap (ADR 0329). Only
@@ -302,11 +416,48 @@ impl From<Vec<Value>> for Buffer {
                 view: OnceLock::new(),
             }));
         }
+        if let Some(buffer) = Self::try_dense(&values) {
+            return buffer;
+        }
         Self::Values(Arc::new(values))
     }
 }
 
 impl Buffer {
+    pub fn dense(lanes: Lanes) -> Self {
+        Self::Dense(Arc::new(Dense::new(lanes)))
+    }
+    fn try_dense(values: &[Value]) -> Option<Self> {
+        let first = values.first()?;
+        let nullable = option_payload(first).is_ok();
+        let sample = if nullable {
+            values
+                .iter()
+                .find_map(|x| option_payload(x).ok().flatten())?
+        } else {
+            first
+        };
+        let mut d = Dense::first(sample, values.len())?;
+        let mut valid = Validity::default();
+        for (i, x) in values.iter().enumerate() {
+            let value = if nullable {
+                option_payload(x).ok()?
+            } else {
+                Some(x)
+            };
+            if value.is_some_and(|x| !d.accepts(x)) {
+                return None;
+            }
+            valid.push(value.is_some());
+            d.put(i, value, true);
+        }
+        let buffer = Self::Dense(Arc::new(d));
+        if nullable {
+            Self::nullable(buffer, valid.finish())
+        } else {
+            Some(buffer)
+        }
+    }
     pub fn packed(kind: Kind, data: Vec<u64>) -> Self {
         if data.is_empty() {
             return Self::Values(Arc::new(Vec::new()));
@@ -322,7 +473,7 @@ impl Buffer {
     /// Only packed words and boxed values can hold the placeholders for
     /// missing slots. Let the Shiki body box a second layer of options.
     pub fn nullable(inner: Buffer, valid: Option<Vec<u64>>) -> Option<Self> {
-        if matches!(inner, Self::Nullable(_)) {
+        if matches!(inner, Self::Bytes(_) | Self::Nullable(_)) {
             return None;
         }
         if inner.is_empty() {
@@ -336,6 +487,8 @@ impl Buffer {
     }
     pub fn len(&self) -> usize {
         match self {
+            Self::Bytes(x) => x.bytes().len(),
+            Self::Dense(x) => x.len(),
             Self::Packed(x) => x.data.len(),
             Self::Values(x) => x.len(),
             Self::Nullable(x) => x.len(),
@@ -346,6 +499,8 @@ impl Buffer {
     }
     pub fn item(&self, index: usize) -> Value {
         match self {
+            Self::Bytes(x) => Kind::Int.value(x.bytes()[index] as u64),
+            Self::Dense(x) => x.item(index),
             Self::Packed(x) => x.kind.value(x.data[index]),
             Self::Values(x) => x[index].clone(),
             Self::Nullable(x) => x.item(index),
@@ -354,14 +509,22 @@ impl Buffer {
     /// Every item as a value, without caching a view.
     pub fn values_vec(&self) -> Vec<Value> {
         match self {
+            Self::Bytes(x) => x.values(),
             Self::Packed(x) => x.data.iter().map(|&w| x.kind.value(w)).collect(),
             Self::Values(x) => x.to_vec(),
+            Self::Dense(x) => (0..x.len()).map(|i| x.item(i)).collect(),
             Self::Nullable(x) => x.values(),
         }
     }
-    /// Store a nullable buffer as values, so that an operation without a
-    /// path of its own sees the representation it expects.
+    // Mutating the compatibility Array[Int] permits all signed words.
+    fn widen_bytes(&mut self) {
+        if let Self::Bytes(x) = self {
+            *self = Self::packed(Kind::Int, x.bytes().iter().map(|&b| u64::from(b)).collect());
+        }
+    }
+    /// Materialize compatibility storage before an operation that mutates it.
     pub fn unpack_nullable(&mut self) {
+        self.widen_bytes();
         if let Self::Nullable(x) = self {
             let values = match Arc::try_unwrap(std::mem::replace(
                 x,
@@ -385,6 +548,15 @@ impl Buffer {
         self.replace(index, item);
     }
     pub fn replace(&mut self, index: usize, item: Value) -> Value {
+        self.widen_bytes();
+        if let Self::Dense(xs) = self {
+            if xs.accepts(&item) {
+                let old = xs.item(index);
+                Arc::make_mut(xs).put(index, Some(&item), false);
+                return old;
+            }
+            *self = Self::Values(Arc::new(self.values_vec()));
+        }
         if let Self::Packed(xs) = self {
             let old = xs.kind.value(xs.data[index]);
             if let Some((kind, word)) = Kind::scalar(&item)
@@ -427,7 +599,19 @@ impl Buffer {
     }
 
     pub fn push_with_capacity(&mut self, item: Value, cap: usize) {
+        self.widen_bytes();
         match self {
+            Self::Bytes(_) => unreachable!("widened"),
+            Self::Dense(xs) => {
+                if xs.accepts(&item) {
+                    let i = xs.len();
+                    Arc::make_mut(xs).put(i, Some(&item), true);
+                } else {
+                    let mut v = self.values_vec();
+                    v.push(item);
+                    *self = Self::Values(Arc::new(v));
+                }
+            }
             Self::Packed(xs) => {
                 if let Some((kind, word)) = Kind::scalar(&item)
                     && kind == xs.kind
@@ -461,13 +645,27 @@ impl Buffer {
                         data,
                         view: OnceLock::new(),
                     }));
+                } else if let Some(d) = Self::try_dense(std::slice::from_ref(&item)) {
+                    *self = d;
                 } else {
                     let mut values = Vec::with_capacity(cap.max(1));
                     values.push(item);
                     *self = Self::Values(Arc::new(values));
                 }
             }
-            Self::Values(xs) => Arc::make_mut(xs).push(item),
+            Self::Values(xs) => {
+                let retry = option_payload(&item)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| Dense::first(v, 0).is_some())
+                    && xs
+                        .first()
+                        .is_some_and(|v| matches!(option_payload(v), Ok(None)));
+                Arc::make_mut(xs).push(item);
+                if retry && let Some(d) = Self::try_dense(xs) {
+                    *self = d;
+                }
+            }
         }
     }
 
@@ -476,6 +674,14 @@ impl Buffer {
     fn rearrange(&mut self, f: impl FnOnce(&mut dyn Rearrange)) {
         self.unpack_nullable();
         match self {
+            Self::Dense(xs) => {
+                let d = Arc::make_mut(xs);
+                d.view.take();
+                match &mut d.lanes {
+                    Lanes::F32(v) => f(v),
+                    Lanes::Complex(v) => f(v),
+                }
+            }
             Self::Packed(xs) => {
                 let packed = Arc::make_mut(xs);
                 packed.view.take();
@@ -485,6 +691,7 @@ impl Buffer {
                 let values: &mut Vec<Value> = Arc::make_mut(xs);
                 f(values);
             }
+            Self::Bytes(_) => unreachable!("unpacked"),
             Self::Nullable(_) => unreachable!("unpacked"),
         }
     }
@@ -511,6 +718,12 @@ impl Buffer {
 
     /// Insert before `index` (at most the length).
     pub fn insert(&mut self, index: usize, item: Value) {
+        if let Self::Dense(xs) = self
+            && xs.accepts(&item)
+        {
+            Arc::make_mut(xs).put(index, Some(&item), true);
+            return;
+        }
         if let Self::Packed(xs) = self
             && let Some((kind, word)) = Kind::scalar(&item)
             && kind == xs.kind
@@ -540,7 +753,16 @@ impl Buffer {
                 packed.view.take();
                 packed.data.truncate(len);
             }
+            Self::Dense(xs) => {
+                let d = Arc::make_mut(xs);
+                d.view.take();
+                match &mut d.lanes {
+                    Lanes::F32(v) => v.truncate(len),
+                    Lanes::Complex(v) => v.truncate(len),
+                }
+            }
             Self::Values(xs) => Arc::make_mut(xs).truncate(len),
+            Self::Bytes(x) => *x = Arc::new(x.slice(0, len.min(x.bytes().len()))),
             Self::Nullable(_) if len == 0 => *self = Self::Values(Arc::new(Vec::new())),
             Self::Nullable(xs) if len >= xs.len() => {}
             Self::Nullable(xs) => {
@@ -568,6 +790,21 @@ impl Buffer {
             *self = other.clone();
             return;
         }
+        if let (Self::Dense(xs), Self::Dense(ys)) = (&mut *self, other) {
+            let d = Arc::make_mut(xs);
+            d.view.take();
+            match (&mut d.lanes, &ys.lanes) {
+                (Lanes::F32(a), Lanes::F32(b)) => {
+                    a.extend_from_slice(b);
+                    return;
+                }
+                (Lanes::Complex(a), Lanes::Complex(b)) => {
+                    a.extend_from_slice(b);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let (Self::Packed(xs), Self::Packed(ys)) = (&mut *self, other)
             && xs.kind == ys.kind
         {
@@ -578,6 +815,9 @@ impl Buffer {
         }
         if let (Self::Nullable(xs), Self::Nullable(ys)) = (&mut *self, other)
             && match (&xs.inner, &ys.inner) {
+                (Self::Dense(a), Self::Dense(b)) => {
+                    std::mem::discriminant(&a.lanes) == std::mem::discriminant(&b.lanes)
+                }
                 (Self::Packed(a), Self::Packed(b)) => a.kind == b.kind,
                 (Self::Values(_), Self::Values(_)) => true,
                 _ => false,
@@ -599,11 +839,13 @@ impl Buffer {
         if let Self::Values(xs) = self {
             let dst = Arc::make_mut(xs);
             match other {
+                Self::Dense(ys) => dst.extend((0..ys.len()).map(|i| ys.item(i))),
                 Self::Values(ys) => dst.extend(ys.iter().cloned()),
                 Self::Packed(ys) => {
                     dst.reserve(ys.data.len());
                     dst.extend(ys.data.iter().map(|&w| ys.kind.value(w)));
                 }
+                Self::Bytes(ys) => dst.extend(ys.values()),
                 Self::Nullable(ys) => {
                     dst.reserve(ys.len());
                     dst.extend((0..ys.len()).map(|i| ys.item(i)));
@@ -669,9 +911,14 @@ impl PartialEq for Buffer {
                 .all(|(&w, val)| p.kind.value(w) == *val),
             (Self::Values(a), Self::Values(b)) => a == b,
             // Element by element, as values compare (a NaN equals nothing).
-            (Self::Nullable(_), _) | (_, Self::Nullable(_)) => {
-                (0..self.len()).all(|i| self.item(i) == other.item(i))
-            }
+            (Self::Bytes(a), Self::Bytes(b)) => a.bytes() == b.bytes(),
+            (Self::Dense(a), Self::Dense(b)) => a.lanes == b.lanes,
+            (Self::Bytes(_), _)
+            | (_, Self::Bytes(_))
+            | (Self::Dense(_), _)
+            | (_, Self::Dense(_))
+            | (Self::Nullable(_), _)
+            | (_, Self::Nullable(_)) => (0..self.len()).all(|i| self.item(i) == other.item(i)),
         }
     }
 }
@@ -684,6 +931,8 @@ impl Deref for Buffer {
             Self::Packed(xs) => xs
                 .view
                 .get_or_init(|| xs.data.iter().map(|&w| xs.kind.value(w)).collect()),
+            Self::Bytes(x) => x.view.get_or_init(|| x.values().into()),
+            Self::Dense(xs) => xs.view.get_or_init(|| self.values_vec().into()),
             Self::Nullable(xs) => xs.view.get_or_init(|| xs.values().into()),
         }
     }
@@ -711,6 +960,96 @@ pub fn offset(i: i64, len: usize, span: Span) -> Fallible<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_lanes_preserve_bits_snapshots_and_missing_slots() {
+        let span = Span::default();
+        let narrow = |x: f32| Value::Lit(Literal::Narrow(shiki_syntax::Dtype::F32, f64::from(x)));
+        let pair = |x: f64| {
+            crate::science::tracked(shiki_syntax::Numeric::Complex(None), vec![x, -x], None)
+        };
+        for values in [
+            vec![narrow(-0.), narrow(f32::from_bits(1))],
+            vec![pair(1.), pair(2.)],
+        ] {
+            let Value::Array(mut xs, _) = Value::array(values.clone(), span).unwrap() else {
+                unreachable!()
+            };
+            let Buffer::Dense(p) = &xs else {
+                panic!("boxed numeric array")
+            };
+            match &p.lanes {
+                Lanes::F32(v) => assert_eq!(
+                    v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    [0x80000000, 1]
+                ),
+                Lanes::Complex(v) => assert_eq!(v.as_slice(), [[1., -1.], [2., -2.]]),
+            }
+            let snapshot = crate::views::Window::whole(xs.clone());
+            let result = crate::science::fourier(&xs, "fft", span).unwrap();
+            assert!(
+                matches!(result,Value::Variant(ref tag,ref fields,_) if tag.as_str()=="Ok" && matches!(fields[0],Value::Array(Buffer::Dense(_),_)))
+            );
+            assert!(p.view.get().is_none());
+            xs.replace(0, values[1].clone());
+            xs.push(values[0].clone());
+            assert!(snapshot.item(0) == values[0] && xs.item(0) == values[1]);
+            assert!(matches!(snapshot.sub(1, 2).to_buffer(), Buffer::Dense(_)));
+            let mut options = Buffer::from(vec![Value::none(), some(values[0].clone())]);
+            options.replace(0, some(values[1].clone()));
+            options.push(Value::none());
+            assert!(
+                matches!(&options,Buffer::Nullable(n) if matches!(n.inner,Buffer::Dense(_)) && n.null_count()==1)
+            );
+            assert!(options.item(0) == some(values[1].clone()));
+        }
+        assert!(matches!(
+            Buffer::from(vec![crate::science::tracked(
+                shiki_syntax::Numeric::Complex(None),
+                vec![1., 2.],
+                Some(vec![0, 1])
+            )]),
+            Buffer::Values(_)
+        ));
+    }
+
+    #[test]
+    fn complex_method_without_cli_linking() {
+        let source = shiki_syntax::parse_file(
+            "fn main() effects { Console } { println(Complex(3.0, 4.0).sqrt()) }",
+            0,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        crate::check(&source).unwrap().run(&mut out).unwrap();
+        assert_eq!(out, b"Complex(2, 1)\n");
+    }
+
+    #[test]
+    fn tensor_data_and_slice_reuse_the_array_allocation() {
+        let span = Span::default();
+        let input = Value::packed_floats(vec![1., 2., 3., 4.]);
+        let Value::Array(Buffer::Packed(original), _) = &input else {
+            unreachable!()
+        };
+        let Value::Data(t) = crate::science::construct(
+            shiki_syntax::Numeric::Tensor(shiki_syntax::Dtype::F64, vec![2, 2]),
+            input.clone(),
+            false,
+            span,
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let Value::Array(Buffer::Packed(output), _) = t.method("data", &[], span).unwrap() else {
+            unreachable!()
+        };
+        let Value::Slice(slice, _) = t.method("as_slice", &[], span).unwrap() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(original, &output));
+        assert!(matches!(slice.buffer,Buffer::Packed(ref p) if Arc::ptr_eq(p,original)));
+    }
 
     #[test]
     fn unique_pushes_grow_in_place_and_shared_pushes_copy_once() {

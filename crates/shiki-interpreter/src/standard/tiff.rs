@@ -96,7 +96,8 @@ struct Page {
     compression: i64,
     planar: i64,
     tags: BTreeMap<u16, Entry>,
-    data: Vec<f64>,
+    // Canonical interleaved little-endian samples, including NaN payloads.
+    data: Vec<u8>,
 }
 
 fn uint_tag(tags: &BTreeMap<u16, Entry>, tag: u16) -> Option<u64> {
@@ -199,7 +200,10 @@ fn read_page(
     } else {
         let rows = uint_tag(&tags, 278)
             .unwrap_or(height as u64)
-            .clamp(1, height as u64) as usize;
+            .min(height as u64) as usize;
+        if rows == 0 {
+            return Err("invalid TIFF RowsPerStrip".into());
+        }
         (width, rows, list_tag(&tags, 273)?, list_tag(&tags, 279)?)
     };
     let across = width.div_ceil(seg_w);
@@ -213,7 +217,11 @@ fn read_page(
     if offsets.len() != segments || counts.len() != offsets.len() {
         return Err("TIFF strip or tile count mismatch".into());
     }
-    let mut out = vec![0.0; count];
+    let length = count
+        .checked_mul(bps)
+        .filter(|&n| n <= DECODED_LIMIT)
+        .ok_or("TIFF exceeds decoded size limit")?;
+    let mut out = vec![0u8; length];
     for (i, (&off, &len)) in offsets.iter().zip(&counts).enumerate() {
         let plane = i / (across * down);
         let k = i % (across * down);
@@ -248,8 +256,12 @@ fn read_page(
                 }
                 for s in 0..per_seg {
                     let at = ((y * seg_w + x) * per_seg + s) * bps;
-                    let v = dtype.float_at(&seg[at..at + bps])?;
-                    out[(gy * width + gx) * samples + plane + s] = v;
+                    let offset = ((gy * width + gx) * samples + plane + s) * bps;
+                    let dest = &mut out[offset..offset + bps];
+                    dest.copy_from_slice(&seg[at..at + bps]);
+                    if dtype.big {
+                        dest.reverse();
+                    }
                 }
             }
         }
@@ -420,7 +432,7 @@ fn lzw(raw: &[u8], expected: usize) -> Data<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn decode(data: &[u8], max_pages: i64) -> Data<V> {
+pub(crate) fn decode(data: &[u8], max_pages: i64, packed: bool) -> Data<V> {
     let max_pages = usize::try_from(max_pages)
         .ok()
         .filter(|&n| (1..=MAX_PAGES).contains(&n))
@@ -456,6 +468,11 @@ pub(crate) fn decode(data: &[u8], max_pages: i64) -> Data<V> {
             let kind = c.uint(2)? as u16;
             let count = c.uint(4)?;
             if let Some(e) = read_entry(&mut c, kind, count, &mut decoded)? {
+                if matches!(tag, 282 | 283)
+                    && (kind != 5 || e.numbers.len() != 1 || !e.numbers[0].is_finite())
+                {
+                    return Err("invalid TIFF resolution".into());
+                }
                 tags.insert(tag, e);
             }
         }
@@ -468,7 +485,7 @@ pub(crate) fn decode(data: &[u8], max_pages: i64) -> Data<V> {
     list(
         pages
             .into_iter()
-            .map(page_value)
+            .map(|p| page_value(p, packed))
             .collect::<Data<Vec<_>>>()?,
     )
 }
@@ -481,7 +498,7 @@ fn format_name(s: Sample) -> &'static str {
     }
 }
 
-fn page_value(p: Page) -> Data<V> {
+fn page_value(p: Page, packed: bool) -> Data<V> {
     let mut tags = Vec::new();
     for (tag, e) in &p.tags {
         let label = if e.kind == 2 {
@@ -513,7 +530,16 @@ fn page_value(p: Page) -> Data<V> {
         int_value(p.compression),
         int_value(p.planar),
         list(tags)?,
-        V::packed_floats(p.data),
+        if packed {
+            super::array(p.data)?
+        } else {
+            let dtype = Dtype {
+                kind: p.format,
+                size: p.bits / 8,
+                big: false,
+            };
+            V::packed_floats(dtype.unpack_floats(&p.data)?)
+        },
     ])
 }
 
@@ -578,7 +604,28 @@ fn packbits(data: &[u8], row: usize) -> Vec<u8> {
 }
 
 /// `pages`: Array[(width, height, samples, bits, format, description, data)].
-pub(crate) fn encode(pages: &V, compression: &str, big: bool) -> Data<V> {
+// Classic TIFF has two unsigned 32-bit words per RATIONAL.
+// Use the shortest decimal fraction that fits, down to one micro-DPI.
+fn resolution(dpi: f64) -> Data<Value> {
+    if !dpi.is_finite() || !(0.000001..=u32::MAX as f64).contains(&dpi) {
+        return Err("invalid TIFF resolution".into());
+    }
+    let mut denominator = 1u32;
+    while denominator < 1_000_000
+        && dpi * f64::from(denominator * 10) <= u32::MAX as f64
+        && (dpi * f64::from(denominator)).fract() != 0.0
+    {
+        denominator *= 10;
+    }
+    let numerator = (dpi * f64::from(denominator)).round() as u32;
+    let (mut a, mut b) = (numerator, denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Ok(Value::Rational(numerator / a, denominator / a))
+}
+
+pub(crate) fn encode(pages: &V, compression: &str, big: bool, packed: bool) -> Data<V> {
     let pages = items(pages);
     if pages.is_empty() || pages.len() > MAX_PAGES {
         return Err("expected 1..4096 TIFF pages".into());
@@ -634,15 +681,13 @@ pub(crate) fn encode(pages: &V, compression: &str, big: bool) -> Data<V> {
         if description.contains(&0) || description.len() > 65_536 {
             return Err("invalid TIFF description".into());
         }
-        let values = floats(&f[6])?;
         let expected = width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(samples))
             .ok_or("TIFF exceeds element limit")?;
-        if values.len() != expected {
-            return Err("TIFF data length does not match width × height × samples".into());
-        }
-        total += values.len();
+        total = total
+            .checked_add(expected)
+            .ok_or("TIFF exceeds element limit")?;
         if total > ELEMENT_LIMIT {
             return Err("TIFF exceeds element limit".into());
         }
@@ -651,18 +696,61 @@ pub(crate) fn encode(pages: &V, compression: &str, big: bool) -> Data<V> {
             size: bits as usize / 8,
             big,
         };
-        let raw = dtype.pack_floats(&values)?;
-        let row = width * samples * dtype.size;
-        let strip = match code {
-            1 => raw,
-            8 => deflate(&raw, Codec::Zlib)?,
-            _ => packbits(&raw, row),
+        let raw = if packed {
+            let mut bytes = super::common::byte_view(&f[6])?;
+            if bytes.len() != expected * dtype.size {
+                return Err("TIFF data length does not match width × height × samples".into());
+            }
+            if big && dtype.size > 1 {
+                for sample in bytes.to_mut().chunks_exact_mut(dtype.size) {
+                    sample.reverse();
+                }
+            }
+            bytes
+        } else {
+            let values = floats(&f[6])?;
+            if values.len() != expected {
+                return Err("TIFF data length does not match width × height × samples".into());
+            }
+            std::borrow::Cow::Owned(dtype.pack_floats(&values)?)
         };
-        out.align();
-        let strip_at = out.buf.len();
-        out.buf.extend_from_slice(&strip);
-        if out.buf.len() > BYTE_LIMIT {
-            return Err("TIFF exceeds byte limit".into());
+        let row = width * samples * dtype.size;
+        let (rows, x, y) = if f.len() > 7 {
+            (
+                dim(&f[7], "RowsPerStrip")?.min(height),
+                f[8].float().unwrap(),
+                f[9].float().unwrap(),
+            )
+        } else {
+            (height, 0.0, 0.0)
+        };
+        let (x, y, unit) = if x == 0.0 && y == 0.0 {
+            (Value::Rational(1, 1), Value::Rational(1, 1), 1)
+        } else {
+            (resolution(x)?, resolution(y)?, 2)
+        };
+        let mut offsets = Vec::new();
+        let mut counts = Vec::new();
+        for chunk in raw.chunks(row * rows) {
+            let encoded;
+            let strip = match code {
+                1 => chunk,
+                8 => {
+                    encoded = deflate(chunk, Codec::Zlib)?;
+                    &encoded
+                }
+                _ => {
+                    encoded = packbits(chunk, row);
+                    &encoded
+                }
+            };
+            out.align();
+            if out.buf.len() + strip.len() > BYTE_LIMIT {
+                return Err("TIFF exceeds byte limit".into());
+            }
+            offsets.push(out.buf.len() as u32);
+            counts.push(strip.len() as u32);
+            out.buf.extend_from_slice(strip);
         }
         let photometric: u16 = if samples >= 3 { 2 } else { 1 };
         let mut entries: Vec<(u16, Value)> = vec![
@@ -678,14 +766,14 @@ pub(crate) fn encode(pages: &V, compression: &str, big: bool) -> Data<V> {
             entries.push((270, Value::Ascii(d)));
         }
         entries.extend([
-            (273, Value::Long(vec![strip_at as u32])),
+            (273, Value::Long(offsets)),
             (277, Value::Short(vec![samples as u16])),
-            (278, Value::Long(vec![height as u32])),
-            (279, Value::Long(vec![strip.len() as u32])),
-            (282, Value::Rational(1, 1)),
-            (283, Value::Rational(1, 1)),
+            (278, Value::Long(vec![rows as u32])),
+            (279, Value::Long(counts)),
+            (282, x),
+            (283, y),
             (284, Value::Short(vec![1])),
-            (296, Value::Short(vec![1])),
+            (296, Value::Short(vec![unit])),
         ]);
         let extra = if photometric == 2 {
             samples - 3

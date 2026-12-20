@@ -1,5 +1,8 @@
 module std.uncertain
 
+import std.stats
+import std.math
+import std.linalg
 import std.random
 
 // GUM-style measurement value with standard uncertainty (1-sigma).
@@ -268,7 +271,7 @@ pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Ar
   for i in 0..<inputs.len() {
     let item = inputs[i]
     if item.sigma == 0.0 {
-      draws = draws.push((0..<samples).map(fn(k: Int) { item.value }).collect())
+      draws = draws.push(Array.filled(samples, item.value))
     } else {
       let stream_seed = seed ^ ((i + 1) * 2654435761)
       draws = draws.push(random.normal(stream_seed, samples, item.value, item.sigma)?)
@@ -280,11 +283,135 @@ pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Ar
   let mut mean = 0.0
   let mut m2 = 0.0
   for k in 0..<samples {
-    let point = (0..<inputs.len()).map(fn(i: Int) { columns[i][k] }).collect()
+    let mut point: Array[F64] = []
+    for i in 0..<inputs.len() { point = point.push(columns[i][k]) }
     let y = f(point)
     let delta = y - mean
     mean += delta / (k + 1).to_f64()
     m2 += delta * (y - mean)
   }
   Uncertain.try_from(mean, (m2 / (samples - 1).to_f64()).sqrt())
+}
+
+/// First-order propagation through a positive semidefinite covariance matrix.
+/// Compute the gradient by reverse mode, with no finite difference step.
+pub fn propagate_correlated(f: fn(Array[F64]) -> F64, x: Array[F64], covariance: linalg.Matrix) -> Result[Uncertain, String] {
+  let n = x.len()
+  if !covariance.is_square() || covariance.row_count() != n {
+    return Err("covariance dimensions do not match inputs")
+  }
+  let data = covariance.to_flat()
+  let mut scale = 0.0
+  for v in data {
+    if !v.is_finite() {
+      return Err("non-finite covariance")
+    }
+    scale = scale.max(v.abs())
+  }
+  if scale > 0.0 {
+    let divisor = scale
+    let normalized = linalg.from_flat(n, n, data.iter().map(fn(v: F64) { v / divisor }).collect())?
+    if normalized.sub(normalized.transpose()?)?.frobenius_norm() > 1.0e-12 {
+      return Err("asymmetric covariance")
+    }
+    let eigen = linalg.jacobi_eigen(normalized, 100 * n * n, 1.0e-14)?
+    for value in eigen.values {
+      if value < -1.0e-12 {
+        return Err("indefinite covariance")
+      }
+    }
+  }
+  let (y, grad) = x.value_and_grad(f)?
+  let variance = math.compensated_dot(grad, covariance.mul_vec(grad)?)?
+  new(y, variance.max(0.0).sqrt())
+}
+
+pub struct UncertaintySummary {
+  pub mean: F64, pub std_dev: F64, pub median: F64,
+  pub ci_low: F64, pub ci_high: F64,
+}
+fn summarize(xs: Array[F64]) -> Result[UncertaintySummary, String] {
+  Ok(UncertaintySummary { mean: stats.mean(xs)?, std_dev: stats.std(xs, 1)?, median: stats.median(xs)?, ci_low: stats.quantile(xs, 0.025)?, ci_high: stats.quantile(xs, 0.975)? })
+}
+
+pub struct SamplingOptions {
+  pub samples: Int = 1024,
+  pub seed: Int = 0,
+}
+
+pub fn bootstrap_statistic(data: Array[F64], f: fn(Array[F64]) -> F64, options: SamplingOptions) -> Result[UncertaintySummary, String] {
+  let resamples = options.samples
+  if data.len() == 0 || resamples < 2 || resamples > 1048576 {
+    return Err("expected a nonempty sample and 2..1048576 resamples")
+  }
+  for v in data {
+    if !v.is_finite() {
+      return Err("non-finite sample")
+    }
+  }
+  let mut rng = random.rng(options.seed)
+  let mut out: Array[F64] = []
+  for _ in 0..<resamples {
+    let (indices, next) = rng.fill_integers(data.len(), 0, data.len())?
+    rng = next
+    out = out.push(f(indices.iter().map(fn(i: Int) { data[i] }).collect()))
+  }
+  summarize(out)
+}
+
+pub struct SobolIndices { pub first_order: Array[F64], pub total_order: Array[F64], pub output_variance: F64 }
+/// Sobol sensitivity for independent uniform inputs. Use paired pseudorandom
+/// samples, a centered Saltelli first-order estimator and Jansen total effects.
+pub fn sobol_sensitivity(f: fn(Array[F64]) -> F64, lower: Array[F64], upper: Array[F64], options: SamplingOptions) -> Result[SobolIndices, String] {
+  let samples = options.samples
+  let d = lower.len()
+  if d == 0 || d > 524288 || upper.len() != d || samples < 2 || samples > 524288 {
+    return Err("invalid sampling dimensions")
+  }
+  for j in 0..<d {
+    if !(upper[j] > lower[j] && (upper[j] - lower[j]).is_finite()) {
+      return Err("invalid parameter bounds")
+    }
+  }
+  let mut first = Array.filled(d, 0.0)
+  let mut total = first
+  let mut rng = random.rng(options.seed)
+  let mut values: Array[F64] = []
+  let mut center = 0.0
+  let mut mean_delta = first
+  for i in 0..<samples {
+    let (u, next) = rng.fill_uniform(2 * d)?
+    rng = next
+    let mut a: Array[F64] = []
+    let mut b: Array[F64] = []
+    for j in 0..<d {
+      a = a.push(lower[j] + u[j] * (upper[j] - lower[j]))
+      b = b.push(lower[j] + u[j + d] * (upper[j] - lower[j]))
+    }
+    let ya = f(a)
+    let yb = f(b)
+    if !ya.is_finite() || !yb.is_finite() {
+      return Err("non-finite model evaluation")
+    }
+    // Online sample covariance of Y_B and each hybrid difference.
+    let count = (i + 1).to_f64()
+    let db = yb - center
+    center += db / count
+    values = values.push(ya).push(yb)
+    for j in 0..<d {
+      let mut combined = a
+      combined[j] = b[j]
+      let dy = f(combined) - ya
+      if !dy.is_finite() {
+        return Err("non-finite model evaluation")
+      }
+      mean_delta[j] = mean_delta[j] + (dy - mean_delta[j]) / count
+      first[j] = first[j] + db * (dy - mean_delta[j])
+      total[j] = total[j] + dy * dy
+    }
+  }
+  let variance = stats.variance(values, 0)?
+  let factor = if variance == 0.0 { 0.0 } else { 1.0 / variance / samples.to_f64() }
+  let unbiased = factor * samples.to_f64() / (samples - 1).to_f64()
+  Ok(SobolIndices { first_order: first.iter().map(fn(v: F64) { v * unbiased }).collect(), total_order: total.iter().map(fn(v: F64) { 0.5 * v * factor }).collect(), output_variance: variance })
 }

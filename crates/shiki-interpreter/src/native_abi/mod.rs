@@ -343,9 +343,10 @@ impl Repr {
             IrTy::Unit => Self::Unit,
             IrTy::Bool => Self::Number(Scalar::U8),
             IrTy::Int => Self::Number(Scalar::I64),
-            IrTy::String => Self::String,
+            IrTy::Octets | IrTy::String => Self::String,
             IrTy::Array(_) => Self::Array,
             IrTy::Slice(_) => Self::Slice,
+            IrTy::F32 => Self::Number(Scalar::F32),
             IrTy::F64 => Self::Number(Scalar::F64),
             IrTy::Char => Self::Number(Scalar::U32),
             IrTy::StrView => Self::StrView,
@@ -383,6 +384,7 @@ impl Repr {
                     _ => Self::BoxedAdt,
                 }
             }
+            IrTy::Tensor(dtype, _) if matches!(dtype.as_str(), "F32" | "F64") => Self::Array,
             IrTy::Tensor(..) | IrTy::Never | IrTy::Param(_) => return None,
         })
     }

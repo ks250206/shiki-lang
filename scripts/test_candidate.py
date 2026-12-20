@@ -57,6 +57,8 @@ class CandidateTest(unittest.TestCase):
             dep.update(source="registry+https://github.com/rust-lang/crates.io-index",
                        manifest_path=str(self.work / "Cargo.toml"))
         text = notices(deps)["THIRD-PARTY.txt"]
+        self.assertIn(b"Plate Sans Regular and Bold", text)
+        self.assertIn(b"SIL OPEN FONT LICENSE Version 1.1", text)
         self.assertIn(b"CC0 1.0 Universal", text)
         self.assertIn(b"Permission is hereby granted", text)
         deps[1]["repository"] = "unrelated"
@@ -324,6 +326,7 @@ class WasiTest(unittest.TestCase):
         (self.root / "Cargo.lock").write_bytes(b'[[package]]\nname="guest"\nversion="1"\n'
                                               b'source="registry"\nchecksum="locked"\n')
         for path in ("specification/edition-2026.json", "specification/CLDR-LICENSE.txt",
+                     "crates/shiki-syntax/std/plot/FONT-LICENSE.txt",
                      "share/doc/rust/COPYRIGHT-library.html", "share/doc/rust/licenses/Apache-2.0.txt"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_bytes(b"fixture")

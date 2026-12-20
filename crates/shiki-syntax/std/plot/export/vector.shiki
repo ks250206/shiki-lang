@@ -1,0 +1,165 @@
+module std.plot.export.vector
+import std.plot as s
+import std.plot.export.fonts
+import std.color
+import std.bytes
+import std.plot.export.flate
+
+fn n(x: F64) -> String { x.to_fixed(4).unwrap_or("0") }
+fn hex(i: Int) -> String { bytes.hex([i / 256, i % 256]).unwrap_or("0000") }
+fn ascii(x: String) -> bytes.Bytes { bytes.ByteBuf.new().extend_utf8(x).to_bytes() }
+fn rgb(c: color.Rgba, a: F64) -> String { n(1.0 - a * (1.0 - c.r)) + " " + n(1.0 - a * (1.0 - c.g)) + " " + n(1.0 - a * (1.0 - c.b)) }
+fn draw(shape: s.Shape, eps: Bool) -> String {
+  let mut ops: Array[String] = []
+  let stroke = shape.width > 0.0
+  let c = shape.ink
+  let op = if eps { " setrgbcolor" } else if stroke { " RG" } else { " rg" }
+  ops = ops.push(rgb(c, if eps { c.a } else { 1.0 }) + op)
+  if stroke {
+    let dash = shape.dash.iter().map(n).collect().join("\n")
+    ops = ops.push(n(shape.width) + " w [" + dash + "] 0 d")
+  }
+  for path in shape.contours {
+    for i in 0..<path.len() {
+      if i > 0 && i == path.len() - 1 && path[i] == path[0] { ops = ops.push("h") }
+      else { ops = ops.push(n(path[i].x) + " " + n(path[i].y) + if i == 0 { " m" } else { " l" }) }
+    }
+  }
+  ops = ops.push(if stroke { "S" } else { "f" })
+  ops.join("\n")
+}
+fn eps_tile(t: s.RasterTile) -> Result[String, String] {
+  let w = t.image.width.to_string()
+  let h = t.image.height.to_string()
+  let mut lines: Array[String] = []
+  let mut i = 0
+  while i < t.image.data.len() {
+    let end = (i + 36).min(t.image.data.len())
+    lines = lines.push(bytes.hex_bytes(t.image.data.slice(i, end)?)?)
+    i = end
+  }
+  // A Level 2 PostScript string holds at most 65535 bytes.
+  let chunk = if t.image.width > 21845 { 3 } else { 3 * t.image.width }
+  Ok("gsave " + n(t.x) + " " + n(t.y) + " translate " + n(t.w) + " " + n(t.h) + " scale " + w + " " + h + " 8 [" + w + " 0 0 " + h + " 0 0] {currentfile " + chunk.to_string() + " string readhexstring pop} false 3 colorimage\n" + lines.join("\n") + "\ngrestore")
+}
+/// PostScript has no alpha channel. Translucent colors are matted against
+/// white. Text uses the same outlines as the bitmap renderer.
+pub fn eps(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+  s.validate_scene(page)?
+  if faces.len() != 2 {
+    return Err("expected two font weights")
+  }
+  let box = n(page.width_pt()) + " " + n(page.height_pt())
+  let mut ops = ["%!PS-Adobe-3.0 EPSF-3.0", "%%BoundingBox: 0 0 " + page.width_pt().ceil().to_int().unwrap_or(0).to_string() + " " + page.height_pt().ceil().to_int().unwrap_or(0).to_string(), "%%HiResBoundingBox: 0 0 " + box, "%%LanguageLevel: 2\n%%EndComments", "save 15 dict begin", "/m {moveto} bind def /l {lineto} bind def /h {closepath} bind def", "/f {fill} bind def /S {stroke} bind def /w {setlinewidth} bind def /d {setdash} bind def", "0 " + n(page.height_pt()) + " translate 1 -1 scale 1 setlinecap 1 setlinejoin newpath"]
+  for mark in page.marks {
+    match mark {
+      s.Bitmap(t) => { ops = ops.push(eps_tile(t)?) },
+      s.Draw(shape) => { ops = ops.push(draw(shape, true)) },
+      s.Label(run) => {
+        for line in fonts.position(run, faces)? {
+          for glyph in fonts.outline(line) { ops = ops.push(draw(glyph, true)) }
+        }
+      },
+      s.Clip(r) => {
+        ops = ops.push("gsave " + n(r.x) + " " + n(r.y) + " " + n(r.w) + " " + n(r.h) + " rectclip")
+      },
+      s.EndClip => {
+        ops = ops.push("grestore")
+      },
+    }
+  }
+  Ok(ascii(ops.join("\n") + "\nend restore showpage\n%%EOF\n"))
+}
+fn stream(data: bytes.Bytes, props: String) -> bytes.Bytes {
+  ascii("<< /Length " + data.len().to_string() + " " + props + " >>\nstream\n").concat(data).concat(ascii("\nendstream"))
+}
+fn font_objects(face: fonts.Face, base: Int) -> Result[Array[bytes.Bytes], String] {
+  let mut widths: Array[String] = []
+  let mut glyphs: Array[fonts.Glyph] = []
+  for g in face.glyphs.sort_by_key(fn(g: fonts.Glyph) { g.id }) {
+    if glyphs.is_empty() || glyphs[glyphs.len() - 1].id != g.id { glyphs = glyphs.push(g) }
+  }
+  let suffix = if base == 5 { "R" } else { "B" }
+  let mut cmap = ["/CIDInit /ProcSet findresource begin 12 dict begin begincmap", "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def", "/CMapName /Plate-UCS-" + suffix + " def /CMapType 2 def", "1 begincodespacerange <0000> <FFFF> endcodespacerange"]
+  for i in 0..<glyphs.len() {
+    let g = glyphs[i]
+    widths = widths.push(g.id.to_string() + " [" + n(g.width * 1000.0) + "]")
+    if i % 96 == 0 { cmap = cmap.push((glyphs.len() - i).min(96).to_string() + " beginbfchar") }
+    cmap = cmap.push("<" + hex(g.id) + "> <" + hex(g.code) + ">")
+    if i % 96 == 95 || i + 1 == glyphs.len() { cmap = cmap.push("endbfchar") }
+  }
+  cmap = cmap.push("endcmap CMapName currentdict /CMap defineresource pop end end")
+  let ref = fn(k: Int) { (base + k).to_string() + " 0 R" }
+  let name = "/" + face.name
+  let font = ascii("<< /Type /Font /Subtype /Type0 /BaseFont " + name + " /Encoding /Identity-H /DescendantFonts [" + ref(1) + "] /ToUnicode " + ref(2) + " >>")
+  let cid = ascii("<< /Type /Font /Subtype /CIDFontType2 /BaseFont " + name + " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap /Identity /W [" + widths.join(" ") + "] /FontDescriptor " + ref(3) + " >>")
+  let desc = ascii("<< /Type /FontDescriptor /FontName " + name + " /Flags 32 /FontBBox [" + face.bounds + "] /ItalicAngle 0 /Ascent " + n(face.ascent) + " /Descent " + n(face.descent) + " /CapHeight " + n(face.ascent) + " /StemV 90 /FontFile2 " + ref(4) + " >>")
+  Ok([font, cid, stream(ascii(cmap.join("\n")), ""), desc, stream(face.packed, "/Filter /FlateDecode /Length1 " + face.length.to_string())])
+}
+fn show(run: fonts.Run) -> String {
+  let m = run.transform
+  let slant = if run.italic { 0.2 } else { 0.0 }
+  let tm = [m.a, m.b, -m.c + slant * m.a, -m.d + slant * m.b, m.x, m.y].iter().map(n).collect().join(" ")
+  let ids = run.glyphs.iter().map(fn(g: fonts.Glyph) { hex(g.id) }).collect().join("")
+  let face = if run.bold { "/B" } else { "/R" }
+  rgb(run.ink, 1.0) + " rg BT " + face + " " + n(run.size) + " Tf " + tm + " Tm <" + ids + "> Tj ET"
+}
+/// PDF 1.4 with embedded CID TrueType fonts, Unicode maps, transparency and
+/// point coordinates. Xref offsets count bytes including binary streams.
+pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+  s.validate_scene(page)?
+  if faces.len() != 2 {
+    return Err("expected two font weights")
+  }
+  let mut ops = ["1 0 0 -1 0 " + n(page.height_pt()) + " cm 1 J 1 j"]
+  let mut states: Array[String] = []
+  let mut alphas: Array[Int] = []
+  let mut images: Array[bytes.Bytes] = []
+  let mut resources: Array[String] = []
+  for mark in page.marks {
+    let mut commands: Array[(F64, String)] = []
+    match mark {
+      s.Draw(item) => { commands = commands.push((item.ink.a, draw(item, false))) },
+      s.Label(t) => {
+        for run in fonts.position(t, faces)? {
+          commands = commands.push((run.ink.a, show(run)))
+        }
+      },
+      s.Clip(r) => { ops = ops.push("q " + n(r.x) + " " + n(r.y) + " " + n(r.w) + " " + n(r.h) + " re W n") },
+      s.EndClip => { ops = ops.push("Q") },
+      s.Bitmap(t) => {
+        let key = "/Im" + images.len().to_string()
+        resources = resources.push(key + " " + (15 + images.len()).to_string() + " 0 R")
+        let props = "/Type /XObject /Subtype /Image /Width " + t.image.width.to_string() + " /Height " + t.image.height.to_string() + " /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /FlateDecode"
+        images = images.push(stream(flate.encode(t.image.data, 0)?, props))
+        ops = ops.push("q " + n(t.w) + " 0 0 " + n(-t.h) + " " + n(t.x) + " " + n(t.y + t.h) + " cm " + key + " Do Q")
+      },
+    }
+    for (alpha, command) in commands {
+      let a = (alpha * 1000.0).round().to_int().unwrap_or(1000)
+      if a == 1000 { ops = ops.push(command) }
+      else {
+        let key = "/A" + a.to_string()
+        if !alphas.contains(a) {
+          let v = n(a.to_f64() / 1000.0)
+          states = states.push(key + " << /ca " + v + " /CA " + v + " >>")
+          alphas = alphas.push(a)
+        }
+        ops = ops.push("q " + key + " gs " + command + " Q")
+      }
+    }
+  }
+  let content = flate.encode(ascii(ops.join("\n")), 0)?
+  let mut objects = [ascii("<< /Type /Catalog /Pages 2 0 R >>"), ascii("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"), ascii("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + n(page.width_pt()) + " " + n(page.height_pt()) + "] /Resources << /Font << /R 5 0 R /B 10 0 R >> /XObject << " + resources.join(" ") + " >> /ExtGState << " + states.join(" ") + " >> >> /Contents 4 0 R >>"), stream(content, "/Filter /FlateDecode")]
+  objects = objects.concat(font_objects(faces[0], 5)?).concat(font_objects(faces[1], 10)?).concat(images)
+  let size = (objects.len() + 1).to_string()
+  let mut out = ascii("%PDF-1.4\n%").to_buf().extend_array([226, 227, 207, 211, 10])?
+  let mut table = ["xref", "0 " + size, "0000000000 65535 f "]
+  for i in 0..<objects.len() {
+    let at = out.len().to_string()
+    table = table.push("0000000000".substring(0, 10 - at.len()).unwrap_or("") + at + " 00000 n ")
+    out = out.extend_utf8((i + 1).to_string() + " 0 obj\n").extend(objects[i]).extend_utf8("\nendobj\n")
+  }
+  let offset = out.len().to_string()
+  Ok(out.extend_utf8(table.join("\n") + "\ntrailer\n<< /Size " + size + " /Root 1 0 R >>\nstartxref\n" + offset + "\n%%EOF\n").to_bytes())
+}

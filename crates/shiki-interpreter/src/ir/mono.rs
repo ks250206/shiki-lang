@@ -73,7 +73,7 @@ pub fn monomorphize(
 
 /// [`monomorphize`], failing with a deferred error of lazy lowering when
 /// an instance of that function is reached.
-fn specialize(
+pub(super) fn specialize(
     p: &Program<hir::Function>,
     traits: &hir::Traits,
     roots: &[FnId],

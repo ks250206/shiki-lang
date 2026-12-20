@@ -327,6 +327,7 @@ fn package_dir(output: Option<&str>) -> Fallible<&Path> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
+    specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
     program: &Program,
     checked: &Checked<'_>,
     sources: &[(String, String)],
@@ -342,6 +343,9 @@ pub fn compile(
         "build"
     };
     let mut module = match crate::pipeline::prepare(command, "js", || {
+        if let Some(core) = specialized {
+            return core_js::emit(core, program, checked);
+        }
         // Embedded Stage 2 sends single-file JS directly to this driver.
         // The Stage 0 reference emitter retains the raw ADR 0298 output.
         core_js::generate(program, checked, crate::frontend::primary() == "stage2")

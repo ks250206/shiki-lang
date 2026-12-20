@@ -230,9 +230,9 @@ fn re_execution_repeats_results_and_traps_exactly() {
 
 #[test]
 fn unsupported_programs_are_rejected_before_execution() {
-    // Lowering refuses what Core cannot hold (a complex number) before anything
+    // Lowering refuses what Core cannot hold (a half-precision float) before anything
     // runs, even after a supported `Console` write (#468).
-    let src = "fn main() effects { Console } { println(1)\n println(Complex(1.5, 0.0)) }";
+    let src = "fn main() effects { Console } { println(1)\n println(1.5f16) }";
     let ast = parse(src).unwrap();
     assert!(prepare_main(&check(&ast).unwrap()).is_err());
     let missing = parse("fn f() -> Int { 1 }").unwrap();
@@ -569,7 +569,9 @@ fn f64_training_examples_complete_in_core_without_an_adapter() {
             |_, s| (0, s.into()),
             |_, module, _| match module {
                 prelude::MODULE => Ok(prelude::SOURCE.into()),
-                m if m.starts_with("std.") => Ok(shiki_syntax::standard_module(m).unwrap().into()),
+                m if m.starts_with("std.") => {
+                    Ok(shiki_interpreter::standard_module(m).unwrap().into())
+                }
                 _ => std::fs::read_to_string(folder.join(format!("{module}.shiki"))),
             },
         )

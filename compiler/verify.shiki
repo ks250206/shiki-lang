@@ -850,6 +850,7 @@ fn peek(c: Check, v: Int) -> Option[ir.Ty] {
 
 fn is_ordered(t: Option[ir.Ty]) -> Bool {
   match t {
+    Some(ir.Ty.F32) => true,
     Some(ir.Ty.F64) => true,
     Some(ir.Ty.Char) => true,
     _ => false,
@@ -870,6 +871,8 @@ fn kind_ty(k: String, any: ir.Ty) -> ir.Ty {
     ir.Ty.Char
   } else if k == "String" {
     ir.Ty.String
+  } else if k == "Octets" {
+    ir.Ty.Octets
   } else if k == "Bytes" {
     ir.Ty.Array(ir.Ty.Int)
   } else {
@@ -1108,6 +1111,23 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
     Some(k) => k,
     None => return uses(c, b, position, args),
   }
+  // F32 registers carry rounded F64 values. Arithmetic widens,
+  // then an explicit conversion rounds its result before a store.
+  if name == "f64.to_f32" && t == ir.Ty.F32 {
+    return args_against(c, b, position, args, [ir.Ty.F64], r)
+  }
+  if args.len() > 0 && peek(c, args[0]) == Some(ir.Ty.F32) {
+    if ["f64.is_infinite", "f64.is_finite", "f64.is_nan"].contains(name) {
+      return args_against(c, b, position, args, [ir.Ty.F32], r).concat(same(r, ir.Ty.Bool, t))
+    }
+    if name == "f64.neg" {
+      return args_against(c, b, position, args, [ir.Ty.F32], r).concat(same(r, ir.Ty.F32, t))
+    }
+    if ["f64.add", "f64.sub", "f64.mul", "f64.div", "f64.rem", "f64.to_f32"].contains(name) {
+      let ps = if name == "f64.to_f32" { [ir.Ty.F32] } else { [ir.Ty.F32, ir.Ty.F32] }
+      return args_against(c, b, position, args, ps, r).concat(same(r, ir.Ty.F64, t))
+    }
+  }
   let generic = kinds.get(0) == Some("Any")
   let first = match args.get(0) {
     Some(v) => peek(c, v),
@@ -1162,7 +1182,7 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
         let (left, us) = use_value(c, b, position, x)
         match left {
           Some(lt) => {
-            let scalar = lt == ir.Ty.Unit || lt == ir.Ty.Int || lt == ir.Ty.Bool || lt == ir.Ty.F64 || lt == ir.Ty.Char
+            let scalar = lt == ir.Ty.Unit || lt == ir.Ty.Int || lt == ir.Ty.Bool || lt == ir.Ty.F64 || lt == ir.Ty.F32 || lt == ir.Ty.Char
             let bad = if scalar { [] } else { shape(Some(x), "scalar", lt) }
             us.concat(bad).concat(expect(c, b, position, y, lt))
           },

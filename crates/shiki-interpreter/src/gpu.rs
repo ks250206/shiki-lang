@@ -206,13 +206,18 @@ impl Drop for Buffer {
 // Retain the creating queue so a returned value can outlive the active VM.
 struct Storage {
     len: usize,
-    host: OnceLock<Result<Vec<f64>, String>>,
+    host: OnceLock<Result<crate::science::HostValues, String>>,
     buffer: OnceLock<Arc<Buffer>>,
 }
 #[derive(Clone)]
 pub struct Values(Arc<Storage>);
 impl From<Vec<f64>> for Values {
     fn from(data: Vec<f64>) -> Self {
+        Self::from(crate::science::HostValues::from(data))
+    }
+}
+impl From<crate::science::HostValues> for Values {
+    fn from(data: crate::science::HostValues) -> Self {
         Self(Arc::new(Storage {
             len: data.len(),
             host: Ok(data).into(),
@@ -243,11 +248,26 @@ impl Values {
             upload()
         }
     }
+    pub fn packed(&self) -> Arc<crate::array::Packed> {
+        self.host_values()
+            .unwrap_or_else(|e| std::panic::resume_unwind(Box::new(ReadError(e))))
+            .packed()
+    }
     fn read(&self) -> Result<&[f64], String> {
+        self.host_values().map(|v| &v[..])
+    }
+    fn host_values(&self) -> Result<&crate::science::HostValues, String> {
         self.0
             .host
-            .get_or_init(|| self.0.buffer.get().expect("resident tensor").read())
-            .as_deref()
+            .get_or_init(|| {
+                self.0
+                    .buffer
+                    .get()
+                    .expect("resident tensor")
+                    .read()
+                    .map(Into::into)
+            })
+            .as_ref()
             .map_err(Clone::clone)
     }
 }

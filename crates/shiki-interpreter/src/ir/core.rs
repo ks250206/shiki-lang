@@ -427,28 +427,43 @@ pub fn check_portable_subset(p: &Program<Function>) -> Result<(), Unsupported> {
     check_subset::<false>(p, false)
 }
 
+/// JS has its own typed-array helpers. The small Rust emitter still
+/// defers these programs to the full standalone runtime.
+pub fn check_js_subset(p: &Program<Function>) -> Result<(), Unsupported> {
+    check_backend::<false, true>(p, false)
+}
+
 pub(crate) fn check_subset<const NATIVE: bool>(
     p: &Program<Function>,
     bootstrap: bool,
 ) -> Result<(), Unsupported> {
-    fn excluded<const NATIVE: bool>(t: &IrTy, bootstrap: bool) -> bool {
+    check_backend::<NATIVE, false>(p, bootstrap)
+}
+
+fn check_backend<const NATIVE: bool, const JS: bool>(
+    p: &Program<Function>,
+    bootstrap: bool,
+) -> Result<(), Unsupported> {
+    fn excluded<const NATIVE: bool, const JS: bool>(t: &IrTy, bootstrap: bool) -> bool {
         match t {
-            IrTy::Tensor(..) => true,
-            IrTy::F64 => !NATIVE && !bootstrap,
+            IrTy::Octets => !JS && !NATIVE,
+            IrTy::Tensor(dtype, _) => !NATIVE || !matches!(dtype.as_str(), "F32" | "F64"),
+            IrTy::F32 => !NATIVE,
+            IrTy::F64 => !NATIVE && !JS && !bootstrap,
             IrTy::Char => false,
-            IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE>(t, bootstrap),
+            IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE, JS>(t, bootstrap),
             IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => {
-                ts.iter().any(|t| excluded::<NATIVE>(t, bootstrap))
+                ts.iter().any(|t| excluded::<NATIVE, JS>(t, bootstrap))
             }
             IrTy::Function(ts, r, _) => {
-                excluded::<NATIVE>(r, bootstrap)
-                    || ts.iter().any(|t| excluded::<NATIVE>(t, bootstrap))
+                excluded::<NATIVE, JS>(r, bootstrap)
+                    || ts.iter().any(|t| excluded::<NATIVE, JS>(t, bootstrap))
             }
             _ => false,
         }
     }
     for a in &p.adts {
-        let bad = |f: &Field| excluded::<NATIVE>(&f.ty, bootstrap);
+        let bad = |f: &Field| excluded::<NATIVE, JS>(&f.ty, bootstrap);
         if match &a.shape {
             Shape::Record(fs) => fs.iter().any(bad),
             Shape::Enum(vs) => vs.iter().any(|(_, fs)| fs.iter().any(bad)),
@@ -461,11 +476,13 @@ pub(crate) fn check_subset<const NATIVE: bool>(
     }
     for f in &p.functions {
         let s = &f.signature;
-        if excluded::<NATIVE>(&s.result, bootstrap)
+        if excluded::<NATIVE, JS>(&s.result, bootstrap)
             || s.params
                 .iter()
-                .any(|v| excluded::<NATIVE>(&v.ty, bootstrap))
-            || f.captures.iter().any(|t| excluded::<NATIVE>(t, bootstrap))
+                .any(|v| excluded::<NATIVE, JS>(&v.ty, bootstrap))
+            || f.captures
+                .iter()
+                .any(|t| excluded::<NATIVE, JS>(t, bootstrap))
         {
             return Err(Unsupported {
                 span: s.item.span,
@@ -486,8 +503,9 @@ pub(crate) fn check_subset<const NATIVE: bool>(
                     });
                 }
                 if matches!(i.op, Op::Handle(..))
-                    || matches!(i.op,Op::Intrinsic(op,_) if op.scientific())
-                    || (!NATIVE && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none()))
+                    || matches!(i.op,Op::Intrinsic(op,_) if op.scientific() && !(NATIVE && op.name().starts_with("tensor.")))
+                    || (!NATIVE
+                        && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none() && !(JS && op.js_byte_helper())))
                 {
                     return Err(Unsupported {
                         span: i.result.span,
@@ -500,7 +518,7 @@ pub(crate) fn check_subset<const NATIVE: bool>(
                 .iter()
                 .chain(b.instructions.iter().map(|i| &i.result))
             {
-                if excluded::<NATIVE>(&d.ty, bootstrap) {
+                if excluded::<NATIVE, JS>(&d.ty, bootstrap) {
                     return Err(Unsupported {
                         span: d.span,
                         feature: "F64 or Char",

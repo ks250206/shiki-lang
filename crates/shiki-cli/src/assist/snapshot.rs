@@ -1,10 +1,8 @@
 //! A preview is a transaction on the exact source bytes used during inspection.
 //! The second link never calls the original (possibly filesystem) reader.
 use super::*;
-use shiki_interpreter::{Hole, check, inspect};
-use shiki_syntax::{
-    load, load_package, parse, parse_expression_with_imports, with_standard_module,
-};
+use shiki_interpreter::{Hole, check, inspect, with_standard_module};
+use shiki_syntax::{load, load_package, parse, parse_expression_with_imports};
 
 const ENTRY: &str = ".";
 

@@ -138,6 +138,25 @@ fn doc_covers_public_types_constants_and_every_package_module() {
     );
 }
 
+#[test]
+fn doc_hides_bundled_plot_export_internals_only() {
+    let dir = tempdir().unwrap();
+    let path = "std.plot.export.regular";
+    let out = cli(dir.path(), &["doc", path, "--format=json"], 1);
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["code"], "SHK-I001");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("private module")
+    );
+    cli(dir.path(), &["doc", "std.plot.export"], 0);
+    fs::write(dir.path().join(path), "pub fn local() {}").unwrap();
+    let doc = value(cli(dir.path(), &["doc", path, "--format=json"], 0));
+    assert_eq!(doc["functions"][0]["name"], "local");
+}
+
 /// A file with both `module` and `import` keeps every pub item: linking
 /// prefixes its names (`@::add`, `geo::shapes::Rect`), which is not the
 /// `@` of a hidden payload or an associated function (#249).

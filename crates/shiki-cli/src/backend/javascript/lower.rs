@@ -3121,7 +3121,7 @@ impl Lower<'_> {
                     site(span)
                 ));
             }
-            (Some(Ty::Array(_)), "as_slice" | "view") => {
+            (Some(Ty::Array(_)), "as_slice" | "as_view" | "view") => {
                 return Ok(format!(
                     "sliceMethod($ctx, {v}, {}, [{args}], {})",
                     quote(op),
@@ -3191,6 +3191,14 @@ impl Lower<'_> {
             return match op {
                 // Elementwise through the callback, rounded to the dtype (ADR 0165).
                 "to_string" => Ok(format!("display({v})")),
+                "as_slice" => Ok(format!(
+                    "sliceMethod($ctx, {v}.data, 'as_slice', [], {})",
+                    site(span)
+                )),
+                "with_data" => Ok(format!(
+                    "scientificMethod({v}, 'with_data', [{args}], {})",
+                    site(span)
+                )),
                 "map" => Ok(format!("tensorMap($ctx, {v}, {args}, {})", site(span))),
                 "value" | "is_finite" | "abs" | "real" | "imag" | "arg" | "conj" | "data"
                 | "shape" | "mean" | "sum" | "to_csv" | "transpose" | "matmul" | "solve"
@@ -3698,6 +3706,8 @@ impl Lower<'_> {
                 };
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
+                } else if let Some(op) = shiki_interpreter::bytes::intrinsic(name) {
+                    format!("denseBytes({},[{a}],{pos})", quote(op.name()))
                 } else if let Some(id) = self.reference(name, n.span) {
                     let callee = self.functions.get(name).map(|&i| &self.declarations[i]);
                     let target = if coop { format!("{id}$a") } else { id };
@@ -3939,6 +3949,10 @@ impl Lower<'_> {
             }
             // A use of an array const is built once (ADR 0168). Updates copy
             // it first: it never carries the OWNED mark.
+            Array(values) if matches!(self.checked.type_at(e.span), Some(Ty::Array(t)) if matches!(**t,Ty::Narrow(shiki_syntax::Dtype::F32))) =>
+            {
+                format!("f32Array([{}])", self.args(values)?)
+            }
             Array(values) if self.constant_arrays.contains(&e.span) => {
                 let next = self.constants.len();
                 let slot = *self.constants.entry(e.span).or_insert(next);

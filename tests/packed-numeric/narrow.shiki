@@ -1,0 +1,23 @@
+fn twice(a: Array[F32]) -> Array[F32] {
+  let mut b: Array[F32] = []
+  for x in a { b = b.push(x + x) }
+  b
+}
+
+fn main() effects { Console } {
+  let a = [1.25f32, 3.0.to_f32(), -4.5f32]
+  let b = twice(a)
+  assert b == [2.5.to_f32(), 6.0.to_f32(), (-9.0).to_f32()]
+  assert b.view(1, 3) == b.as_view().view(1, 3)
+  assert b[2] < b[1]
+  assert b[1].to_f64() == 6.0
+  let special = [F64.INFINITY.to_f32(), F64.NAN.to_f32(), a[0]]
+  assert special[0].is_infinite() && special[1].is_nan()
+  assert special[2].is_finite() && !special[2].is_infinite()
+  let filled = Array.filled(8, 1.0.to_f32())
+  let updated = filled.set(2, (-3.0).to_f32())
+  assert filled[2] == 1.0.to_f32()
+  assert updated[2] == (-3.0).to_f32()
+  assert updated.slice(0, 2).unwrap() == filled.slice(0, 2).unwrap()
+  println(b)
+}

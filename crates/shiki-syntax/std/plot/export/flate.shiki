@@ -1,0 +1,61 @@
+module std.plot.export.flate
+import std.bytes
+import std.compress
+
+// A PNG IDAT stream may exceed the byte limit of a single std.compress
+// call. Join independent DEFLATE blocks at byte-aligned empty stored blocks.
+// Check alignment using a final one-byte stored block, since compressors
+// choose different padding lengths. Fall back to a stored block if needed.
+fn block(z: bytes.Bytes, raw: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  let n = raw.len()
+  if z.at(2) % 2 == 1 {
+    let mut head = z.slice(2, z.len() - 4)?.to_array()
+    head[0] = head[0] - 1
+    for pad in [0, 1] {
+      let prefix = if pad == 0 { head } else { head.push(0) }
+      let body = prefix.concat([0, 0, 255, 255])
+      let test = body.concat([1, 1, 0, 254, 255, 71])
+      let unpacked = compress.inflate_bytes_limit(bytes.from_array(test)?, n + 1).unwrap_or(bytes.Bytes.empty())
+      if unpacked.len() == n + 1 && unpacked.at(n) == 71 {
+        return bytes.from_array(body)
+      }
+    }
+  }
+  Ok(bytes.from_array([0])?.concat(bytes.u16_to_le_bytes(n)?).concat(bytes.u16_to_le_bytes(65535 - n)?).concat(raw))
+}
+
+/// Write a zlib stream. Positive stride inserts a PNG filter byte per row.
+/// Raw PDF image and content streams have no row separators.
+pub fn encode(data: bytes.Bytes, stride: Int) -> Result[bytes.Bytes, String] {
+  if stride < 0 || (stride > 0 && data.len() % stride != 0) {
+    return Err("invalid scanline stride")
+  }
+  if stride == 0 && data.len() <= 524288 {
+    return compress.zlib_bytes(data)
+  }
+  let rows = if stride > 0 { data.len() / stride } else { 1 }
+  let mut out = bytes.ByteBuf.new().extend_array([120, 156])?
+  let mut a = 1
+  let mut b = 0
+  let mut buffer = bytes.ByteBuf.with_capacity(16384)
+  for j in 0..<rows {
+    let row = if stride == 0 { data } else { bytes.Bytes.filled(1, 0)?.concat(data.slice(j * stride, (j + 1) * stride)?) }
+    let mut k = 0
+    while k < row.len() {
+      let end = row.len().min(k + 16384 - buffer.len())
+      buffer = buffer.extend(row.slice(k, end)?)
+      k = end
+      if buffer.len() == 16384 || (j == rows - 1 && k == row.len()) {
+        let raw = buffer.to_bytes()
+        let z = compress.zlib_bytes(raw)?
+        // Adler-32 combination with the unit seed included only once.
+        let n = z.len()
+        b = (b + z.at(n - 4) * 256 + z.at(n - 3) + raw.len() * (a + 65520)) % 65521
+        a = (a + z.at(n - 2) * 256 + z.at(n - 1) + 65520) % 65521
+        out = out.extend(block(z, raw)?)
+        buffer = bytes.ByteBuf.with_capacity(16384)
+      }
+    }
+  }
+  Ok(out.extend_array([1, 0, 0, 255, 255])?.extend(bytes.u16_to_be_bytes(b)?).extend(bytes.u16_to_be_bytes(a)?).to_bytes())
+}

@@ -1,0 +1,383 @@
+module std.plot.export.bitmap
+import std.plot as s
+import std.plot.export.fonts
+import std.tiff
+import std.image
+import std.plot.export.flate
+import std.hash
+import std.bytes
+
+fn floor(x: F64) -> Int { x.floor().to_int().unwrap_or(0) }
+fn clamp(x: F64) -> F64 { x.max(0.0).min(1.0) }
+struct Segment { a: s.Point, b: s.Point }
+fn segments(shape: s.Shape) -> Result[Array[Segment], String] {
+  let mut result: Array[Segment] = []
+  let dash = shape.dash
+  for path in shape.contours {
+    let mut index = 0
+    let mut left = dash.get(0).unwrap_or(0.0)
+    for i in 1..<path.len() {
+      let a = path[i - 1]
+      let b = path[i]
+      if dash.is_empty() {
+        result = result.push(Segment { a: a, b: b })
+        continue
+      }
+      let x = b.x - a.x
+      let y = b.y - a.y
+      let len = (x * x + y * y).sqrt()
+      let mut pos = 0.0
+      while pos < len {
+        let step = left.min(len - pos)
+        if index % 2 == 0 {
+          if result.len() > 100000 {
+            return Err("too many dash segments")
+          }
+          let at = fn(t: F64) { s.Point { x: a.x + x * t / len, y: a.y + y * t / len } }
+          result = result.push(Segment { a: at(pos), b: at(pos + step) })
+        }
+        pos += step
+        left -= step
+        if left < 1e-9 {
+          index += 1
+          left = dash[index % dash.len()]
+        }
+      }
+    }
+  }
+  Ok(result)
+}
+/// Distance coverage for round strokes. Polygon fills use a non-zero winding
+/// scanline with fractional end pixels and four vertical samples per row.
+pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[image.Image, String] {
+  s.validate_scene(page)?
+  if faces.len() != 2 {
+    return Err("expected two font weights")
+  }
+  let scale = dpi.to_f64() / 72.0
+  let w = floor(page.width_mm * dpi.to_f64() / 25.4 + 0.5)
+  let h = floor(page.height_mm * dpi.to_f64() / 25.4 + 0.5)
+  if dpi < 72 || dpi > 2400 || w <= 0 || h <= 0 || w > 32768 || h > 32768 || h > 24000000 / w {
+    return Err("expected 72–2400 dpi and at most 24 MP")
+  }
+  // Expand the glyphs once. Restrict mutable sample storage to a strip:
+  // updating an Array[Int] view may widen it on a copy-on-write backend.
+  let mut marks: Array[s.Mark] = []
+  for mark in page.marks {
+    if let s.Label(t) = mark {
+      for run in fonts.position(t, faces)? {
+        for shape in fonts.outline(run) { marks = marks.push(s.Draw(shape)) }
+      }
+    } else { marks = marks.push(mark) }
+  }
+  let rows = (1048576 / (3 * w)).max(1)
+  let mut data = bytes.ByteBuf.with_capacity(w * h * 3)
+  let mut start = 0
+  while start < h {
+    let end = (start + rows).min(h)
+    data = data.extend(strip(marks, scale, w, start, end)?)
+    start = end
+  }
+  image.from_bytes(w, h, image.Rgb8, data.to_bytes())?.with_dpi(dpi.to_f64(), dpi.to_f64())
+}
+
+fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Result[bytes.Bytes, String] {
+  let mut pixels = bytes.Bytes.filled(w * (end - start) * 3, 255)?.to_array()
+  let mut left = 0
+  let mut right = w
+  let mut top = start
+  let mut bottom = end
+  let mut first = true
+  for mark in marks {
+    let shapes = match mark {
+      s.Draw(shape) => [shape],
+      s.Label(_) => return Err("expected outlined glyphs"),
+      s.Clip(r) => {
+        left = floor(r.x * scale + 0.5).max(0).min(w)
+        top = floor(r.y * scale + 0.5).max(start).min(end)
+        right = floor((r.x + r.w) * scale + 0.5).max(0).min(w)
+        bottom = floor((r.y + r.h) * scale + 0.5).max(start).min(end)
+        []
+      },
+      s.EndClip => {
+        left = 0
+        top = start
+        right = w
+        bottom = end
+        []
+      },
+      s.Bitmap(t) => {
+        first = false
+        let sx = t.image.width.to_f64() / (t.w * scale)
+        let sy = t.image.height.to_f64() / (t.h * scale)
+        let x0 = t.x * scale
+        let y0 = t.y * scale
+        let x1 = (t.x + t.w) * scale
+        let y1 = (t.y + t.h) * scale
+        let first_x = floor(x0).max(left)
+        let end_x = floor(x1.ceil()).min(right)
+        for y in floor(y0).max(top)..<floor(y1.ceil()).min(bottom) {
+          let dy = (y.to_f64() + 1.0).min(y1) - y.to_f64().max(y0)
+          let j = floor((y.to_f64() + 0.5 - t.y * scale) * sy).max(0).min(t.image.height - 1)
+          for x in first_x..<end_x {
+            let i = floor((x.to_f64() + 0.5 - t.x * scale) * sx).max(0).min(t.image.width - 1)
+            let dst = ((y - start) * w + x) * 3
+            let src = (j * t.image.width + i) * 3
+            if x > first_x && x + 1 < end_x && dy == 1.0 {
+              for c in 0..<3 { pixels[dst + c] = t.image.data.at(src + c) }
+            } else {
+              let coverage = dy * ((x.to_f64() + 1.0).min(x1) - x.to_f64().max(x0))
+              for c in 0..<3 {
+                let old = pixels[dst + c].to_f64()
+                pixels[dst + c] = floor(old + coverage * (t.image.data.at(src + c).to_f64() - old) + 0.5)
+              }
+            }
+          }
+        }
+        []
+      }
+    }
+    for shape in shapes {
+      let ink = shape.ink
+      if first && ink.r == 1.0 && ink.g == 1.0 && ink.b == 1.0 { continue }
+      first = false
+      let red = 255.0 * ink.r
+      let green = 255.0 * ink.g
+      let blue = 255.0 * ink.b
+      let rr = floor(red + 0.5)
+      let gg = floor(green + 0.5)
+      let bb = floor(blue + 0.5)
+      if shape.width > 0.0 {
+        let radius = 0.5 * shape.width * scale
+        let bound = radius + 0.5
+        for segment in segments(shape)? {
+          let x = scale * segment.a.x - 0.5
+          let y = scale * segment.a.y - 0.5
+          let u = scale * segment.b.x - 0.5
+          let v = scale * segment.b.y - 0.5
+          let dx = u - x
+          let dy = v - y
+          let inv = 1.0 / (dx * dx + dy * dy).max(1e-14)
+          let xmin = floor(x.min(u) - bound).max(left)
+          let xmax = floor(x.max(u) + bound).min(right - 1)
+          let ymin = floor(y.min(v) - bound).max(top)
+          let ymax = floor(y.max(v) + bound).min(bottom - 1)
+          let horizontal = dy.abs() <= 1e-10
+          let slope = if horizontal { 0.0 } else { dx / dy }
+          let half = bound * (1.0 + slope.abs())
+          for j in ymin..=ymax {
+            let py = j.to_f64() - y
+            let mid = x + py * slope
+            let lo = if horizontal { xmin } else { xmin.max(floor(mid - half)) }
+            let hi = if horizontal { xmax } else { xmax.min(floor(mid + half)) }
+            for i in lo..=hi {
+              let px = i.to_f64() - x
+              let t = clamp((px * dx + py * dy) * inv)
+              let a = px - t * dx
+              let b = py - t * dy
+              let dist = (a * a + b * b).sqrt()
+              let opacity = ink.a * clamp(bound - dist).min(2.0 * radius)
+              if opacity <= 0.0 { continue }
+              let k = ((j - start) * w + i) * 3
+              if opacity >= 1.0 {
+                pixels[k] = rr
+                pixels[k + 1] = gg
+                pixels[k + 2] = bb
+              } else {
+                let inva = 1.0 - opacity
+                pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
+                pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
+                pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
+              }
+            }
+          }
+        }
+      } else {
+        let mut edges: Array[(F64, F64, F64, F64, Int)] = []
+        let mut ymin = end
+        let mut ymax = 0
+        for path in shape.contours {
+          for i in 0..<path.len() {
+            let a = path[i]
+            let b = path[(i + 1) % path.len()]
+            if a.y == b.y { continue }
+            let up = a.y < b.y
+            let low = a.y.min(b.y) * scale
+            let high = a.y.max(b.y) * scale
+            ymin = ymin.min(floor(low))
+            ymax = ymax.max(floor(high))
+            edges = edges.push((low, high, (if up { a.x } else { b.x }) * scale, (b.x - a.x) / (b.y - a.y), if up { 1 } else { -1 }))
+          }
+        }
+        for j in ymin.max(top)..=ymax.min(bottom - 1) {
+          let mut changes: Array[(Int, F64)] = []
+          for sub in 0..<4 {
+            let y = j.to_f64() + (sub.to_f64() + 0.5) * 0.25
+            let mut hits: Array[(F64, Int)] = []
+            for e in edges { if y >= e.0 && y < e.1 { hits = hits.push((e.2 + (y - e.0) * e.3, e.4)) } }
+            let mut winding = 0
+            for hit in hits.sort_by_key(fn(z: (F64, Int)) { z.0 }) {
+              let before = winding
+              winding += hit.1
+              if before != 0 && winding != 0 { continue }
+              let x = hit.0.max(left.to_f64()).min(right.to_f64())
+              let ix = floor(x)
+              let delta = if winding == 0 { -0.25 } else { 0.25 }
+              let frac = x - ix.to_f64()
+              changes = changes.push((ix, delta * (1.0 - frac))).push((ix + 1, delta * frac))
+            }
+          }
+          let mut coverage = 0.0
+          let mut x = 0
+          for change in changes.sort_by_key(fn(z: (Int, F64)) { z.0 }) {
+            let opacity = ink.a * clamp(coverage)
+            if opacity > 0.0001 {
+              let inva = 1.0 - opacity
+              for i in x..<change.0.min(w) {
+                let k = ((j - start) * w + i) * 3
+                if opacity >= 0.9999 {
+                  pixels[k] = rr
+                  pixels[k + 1] = gg
+                  pixels[k + 2] = bb
+                } else {
+                  pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
+                  pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
+                  pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
+                }
+              }
+            }
+            x = change.0
+            coverage += change.1
+          }
+        }
+      }
+    }
+  }
+  bytes.from_array(pixels)
+}
+
+fn chunk(name: String, body: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  let payload = bytes.ByteBuf.new().extend_utf8(name).extend(body).to_bytes()
+  Ok(bytes.u32_to_be_bytes(body.len())?.concat(payload).concat(bytes.u32_to_be_bytes(hash.crc32(payload.to_array())?)?))
+}
+fn ppm(dpi: Int) -> Int { floor(dpi.to_f64() / 0.0254 + 0.5) }
+fn validate(im: image.Image, dpi: Int) -> Result[Unit, String] {
+  if dpi <= 0 || dpi > 65535 || im.format != image.Rgb8 || im.width <= 0 || im.height <= 0 || im.width > 24000000 / im.height || im.data.len() != im.width * im.height * 3 {
+    return Err("expected a complete RGB image and positive resolution")
+  }
+  Ok(())
+}
+
+pub fn png(im: image.Image, dpi: Int) -> Result[bytes.Bytes, String] {
+  validate(im, dpi)?
+  let d = bytes.u32_to_be(ppm(dpi))?
+  let hdr = bytes.u32_to_be(im.width)?.concat(bytes.u32_to_be(im.height)?).concat([8, 2, 0, 0, 0])
+  let mut out = bytes.ByteBuf.new().extend_array([137, 80, 78, 71, 13, 10, 26, 10])?
+  out = out.extend(chunk("IHDR", bytes.from_array(hdr)?)?).extend(chunk("pHYs", bytes.from_array(d.concat(d).push(1))?)?)
+  let data = flate.encode(im.data, im.width * 3)?
+  let mut k = 0
+  while k < data.len() {
+    let end = (k + 524288).min(data.len())
+    out = out.extend(chunk("IDAT", data.slice(k, end)?)?)
+    k = end
+  }
+  Ok(out.extend(chunk("IEND", bytes.Bytes.empty())?).to_bytes())
+}
+
+pub fn tif(im: image.Image, dpi: Int) -> Result[bytes.Bytes, String] {
+  validate(im, dpi)?
+  let rows = (524288 / (im.width * 3)).max(1)
+  tiff.encode_image(im.with_dpi(dpi.to_f64(), dpi.to_f64())?, tiff.Deflate, tiff.LittleEndian, rows)
+}
+
+fn le(n: Int) -> Array[Int] { bytes.u32_to_le(n).unwrap_or([]) }
+pub fn bmp(im: image.Image, dpi: Int) -> Result[bytes.Bytes, String] {
+  validate(im, dpi)?
+  let row = 3 * im.width
+  let pad = (4 - row % 4) % 4
+  let size = (row + pad) * im.height
+  let header = [66, 77].concat(le(size + 54)).concat(le(0)).concat(le(54)).concat(le(40)).concat(le(im.width)).concat(le(im.height)).concat([1, 0, 24, 0]).concat(le(0)).concat(le(size)).concat(le(ppm(dpi))).concat(le(ppm(dpi))).concat(le(0)).concat(le(0))
+  let mut out = bytes.ByteBuf.with_capacity(size + 54).extend_array(header)?
+  for y in 0..<im.height {
+    let off = row * (im.height - y - 1)
+    for x in 0..<im.width {
+      let k = off + 3 * x
+      out = out.push(im.data.at(k + 2))?.push(im.data.at(k + 1))?.push(im.data.at(k))?
+    }
+    for _i in 0..<pad { out = out.push(0)? }
+  }
+  Ok(out.to_bytes())
+}
+fn be(n: Int) -> Array[Int] { bytes.u16_to_be(n).unwrap_or([]) }
+/// Encode 8-row MCU strips with the standard RGB encoder and restart DC
+/// prediction between strips. Validate the encoder's JFIF and sampling mode.
+pub fn jpeg(im: image.Image, dpi: Int) -> Result[bytes.Bytes, String] {
+  validate(im, dpi)?
+  if im.width > 65535 || im.height > 65535 || dpi > 65535 {
+    return Err("JPEG dimensions or dpi exceed 16 bits")
+  }
+  // The native encoder accepts widths up to 4096. Pack consecutive MCUs
+  // across row boundaries so every restart interval but the last is full.
+  let mcus = (im.width + 7) / 8
+  let total = mcus * ((im.height + 7) / 8)
+  let group = mcus.min(512)
+  let mut out = bytes.ByteBuf.new()
+  let mut header: Array[Int] = []
+  let mut marker = 0
+  for strip in 0..<((total + group - 1) / group) {
+    let start_mcu = strip * group
+    let end = (start_mcu + group).min(total)
+    let mut rgb = bytes.ByteBuf.with_capacity((end - start_mcu) * 192)
+    for j in 0..<8 {
+      let mut at = start_mcu
+      while at < end {
+        let row = at / mcus
+        let x = at % mcus * 8
+        let y = (row * 8 + j).min(im.height - 1)
+        let next = end.min((row + 1) * mcus)
+        let width = (next - at) * 8
+        let w = width.min(im.width - x)
+        let k = (y * im.width + x) * 3
+        rgb = rgb.extend(im.data.slice(k, k + w * 3)?)
+        for _ in w..<width { rgb = rgb.extend(im.data.slice(k + 3 * w - 3, k + 3 * w)?) }
+        at = next
+      }
+    }
+    let data = image.jpeg_bytes(image.from_bytes((end - start_mcu) * 8, 8, image.Rgb8, rgb.to_bytes())?)?
+    let mut pos = 2
+    let mut frame = 0
+    while pos + 4 < data.len() && data.at(pos) == 255 && data.at(pos + 1) != 218 {
+      if data.at(pos + 1) == 192 { frame = pos }
+      pos += 2 + 256 * data.at(pos + 2) + data.at(pos + 3)
+    }
+    if frame == 0 || pos < 18 || frame + 17 >= pos || pos + 4 >= data.len() || data.at(pos + 1) != 218 || data.at(3) != 224 || data.at(frame + 11) != 17 || data.at(frame + 14) != 17 || data.at(frame + 17) != 17 {
+      return Err("JPEG encoder must supply JFIF 4:4:4")
+    }
+    let start = pos + 2 + 256 * data.at(pos + 2) + data.at(pos + 3)
+    if start > data.len() - 2 {
+      return Err("truncated JPEG scan")
+    }
+    let mut prefix = data.slice(0, pos)?.to_array()
+    prefix[13] = 1
+    prefix[14] = dpi / 256
+    prefix[15] = dpi % 256
+    prefix[16] = dpi / 256
+    prefix[17] = dpi % 256
+    prefix[frame + 5] = im.height / 256
+    prefix[frame + 6] = im.height % 256
+    prefix[frame + 7] = im.width / 256
+    prefix[frame + 8] = im.width % 256
+    if out.is_empty() {
+      header = prefix
+      out = out.extend_array(prefix)?.extend_array([255, 221, 0, 4])?.extend_array(be(group))?.extend(data.slice(pos, start)?)
+    } else {
+      if prefix != header {
+        return Err("JPEG tables vary between strips")
+      }
+      out = out.push(255)?.push(208 + marker % 8)?
+      marker += 1
+    }
+    out = out.extend(data.slice(start, data.len() - 2)?)
+  }
+  Ok(out.push(255)?.push(217)?.to_bytes())
+}

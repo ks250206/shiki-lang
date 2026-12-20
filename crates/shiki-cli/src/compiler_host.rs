@@ -106,7 +106,20 @@ pub fn finish_stage2() -> bool {
 
 pub fn provider_source(key: &str) -> Option<&'static str> {
     Some(match key {
-        "std.bytes" => include_str!("providers/bytes.shiki"),
+        "std.octets" => shiki_interpreter::bytes::prelude(),
+        "std.bytes" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let (_, dense) = shiki_interpreter::standard_module("std.bytes")
+                    .unwrap()
+                    .split_once("// ADR 0342. Dense byte algorithms.")
+                    .unwrap();
+                let (algorithms, _) = dense
+                    .split_once("// ADR 0342. Shared byte prelude.")
+                    .unwrap();
+                format!("{}{algorithms}", include_str!("providers/bytes.shiki"))
+            })
+        }
         "std.compress" => include_str!("providers/compress.shiki"),
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),
@@ -189,13 +202,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let key = &arg(0)?[10..];
             vec![
                 provider_source(key)
-                    .or_else(|| shiki_syntax::standard_module(key))
+                    .or_else(|| shiki_interpreter::standard_module(key))
                     .unwrap_or_default()
                     .into(),
             ]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
-            shiki_syntax::standard_module(&arg(0)?[5..])
+            shiki_interpreter::standard_module(&arg(0)?[5..])
                 .unwrap_or_default()
                 .into(),
         ],
@@ -264,7 +277,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0core-bench" => gpu::bench_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu" => gpu_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu-science" => science_service(&args[2..])?,
-        "Process.spawn" if arg(0)? == "\0jit" => execute_jit(arg(2)?, arg(3)? == "true")?,
+        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter") => {
+            execute_core(arg(2)?, arg(3)? == "true", arg(0)? == "\0jit")?
+        }
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
                 .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
@@ -305,6 +320,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0opt-disable" => {
             vec![std::env::var("SHIKI_OPT_DISABLE").unwrap_or_default()]
+        }
+        "Fs.read_text" if arg(0)? == "\0complex-prelude" => {
+            vec![shiki_interpreter::ir::prelude::COMPLEX.into()]
         }
         "Fs.read_text" if arg(0)? == "\0parallel-prelude" => {
             vec![shiki_interpreter::ir::prelude::PARALLEL.into()]
@@ -830,27 +848,59 @@ pub use gpu::sample_core;
 pub use gpu::{gpu_core, gpu_science};
 use gpu::{gpu_service, science_service};
 
-fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
-    let mut input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
+/// Spans refer to the emitter's file order and expanded prelude, which
+/// can differ from the seed's table after package specialization.
+pub struct UserCore {
+    pub core: crate::ir::Program<crate::ir::core::Function>,
+    pub sources: Vec<(String, String)>,
+}
+
+pub fn user_core(request: &str) -> io::Result<UserCore> {
+    let crate::Input { core, sources, .. } = user_input(request)?;
+    Ok(UserCore { core, sources })
+}
+
+fn user_input(request: &str) -> io::Result<crate::Input> {
+    let input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
     if !shiki_rt::check_abi(input.abi)
         || input.host_abi.is_some()
         || !matches!(input.profile, crate::Profile::User)
         || input.sources.len() != input.core.source_file_count
     {
-        return Err(io::Error::other("invalid JIT request"));
+        return Err(io::Error::other("invalid Core request"));
     }
-    shiki_interpreter::ir::verify(&input.core).map_err(|_| io::Error::other("invalid JIT Core"))?;
+    shiki_interpreter::ir::verify(&input.core)
+        .map_err(|_| io::Error::other("invalid user Core"))?;
+    Ok(input)
+}
+
+fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
+    let mut input = user_input(request)?;
     fold_float_text(&mut input.core);
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
     let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
-        .map_err(|_| io::Error::other("invalid JIT Core"))?;
-    let jit = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
-        .map_err(|e| io::Error::other(format!("JIT: {e:?}")))?;
-    let main = jit
-        .function("main")
-        .or_else(|| jit.function("@::main"))
-        .ok_or_else(|| io::Error::other("missing main function"))?;
-    if let Err(d) = jit.call(main, None) {
+        .map_err(|_| io::Error::other("invalid optimized Core"))?;
+    let outcome = if jit {
+        let code = shiki_interpreter::native_codegen::jit::compile_verified(&verified)
+            .map_err(|e| io::Error::other(format!("JIT: {e:?}")))?;
+        let main = code
+            .function("main")
+            .or_else(|| code.function("@::main"))
+            .ok_or_else(|| io::Error::other("missing main function"))?;
+        code.call(main, None).map(|_| ())
+    } else {
+        let vm = crate::ir::compile_with_config(&verified, &config)
+            .map_err(|e| io::Error::other(format!("interpreter: {e:?}")))?;
+        let main = vm
+            .function("main")
+            .or_else(|| vm.function("@::main"))
+            .ok_or_else(|| io::Error::other("missing main function"))?;
+        vm.run_entry(
+            main,
+            verified.program().functions[main.0].signature.item.span,
+        )
+    };
+    if let Err(d) = outcome {
         let mut result = status(false);
         let (path, text) = input.sources.get(d.span.file).cloned().unwrap_or_default();
         result[2] = if json {
@@ -1151,7 +1201,7 @@ pub(crate) fn js_runtime() -> String {
     s
 }
 
-fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
+pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
     data.as_bytes()
         .chunks(2)
         .map(|b| match b {

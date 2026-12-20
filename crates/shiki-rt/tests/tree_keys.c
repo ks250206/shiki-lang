@@ -2,6 +2,7 @@
 #include "../c/memory.c"
 #include "../c/utf8.c"
 #include "../c/math.c"
+#include "../c/numbers.c"
 #include "../c/io.c"
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {

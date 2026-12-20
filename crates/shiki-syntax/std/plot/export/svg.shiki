@@ -1,0 +1,441 @@
+module std.plot.export.svg
+import std.xml
+import std.bytes
+import std.image
+import std.color
+import std.color.{Rgba}
+import std.plot
+import std.plot.{Point, Matrix, Mark, Shape, Scene, Text, Span, RasterTile}
+
+struct Paint {
+  matrix: Matrix, font: String, fill: String, stroke: String, alpha: F64, fa: F64, sa: F64, width: F64, dash: Array[F64], size: F64, weight: Bool, italic: Bool, anchor: String, dy: F64
+}
+fn number(s: String) -> Result[F64, String] {
+  let x = s.to_f64().ok_or("expected number: " + s)?
+  if !(x.abs() <= 1e7) {
+    return Err("coordinate outside supported range")
+  }
+  Ok(x)
+}
+fn num(el: xml.Element, key: String, fallback: F64) -> Result[F64, String] {
+  match el.attr(key) { Some(s) => number(s), None => Ok(fallback) }
+}
+fn numbers(s: String) -> Result[Array[F64], String] {
+  let mut out: Array[F64] = []
+  for part in s.replace(",", " ").split_whitespace() { if part != "" { out = out.push(number(part)?) } }
+  Ok(out)
+}
+fn color_value(s: String, a: F64) -> Result[Rgba, String] {
+  let hex = match s { "white" => "#ffffff", "black" => "#000000", _ => s }
+  if !hex.starts_with("#") {
+    return Err("unsupported paint")
+  }
+  color.from_hex(hex)?.to_rgba(a)
+}
+fn transform(parent: Matrix, s: String) -> Result[Matrix, String] {
+  let mut m = parent
+  if !s.trim().is_empty() && !s.trim().ends_with(")") {
+    return Err("invalid transform")
+  }
+  for item in s.trim().replace("),", ")").split(")") {
+    let parts = item.trim().split("(")
+    if item.trim() == "" { continue }
+    if parts.len() != 2 {
+      return Err("invalid transform")
+    }
+    let op = parts[0].trim()
+    let n = numbers(parts[1])?
+    if op == "translate" && (n.len() == 2 || n.len() == 1) {
+      m = m.shift(n[0], n.get(1).unwrap_or(0.0))
+    } else if op == "rotate" && (n.len() == 1 || n.len() == 3) {
+      if n.len() == 3 { m = m.shift(n[1], n[2]) }
+      let theta = n[0] * 0.017453292519943295
+      m = Matrix { x: m.x, y: m.y, a: m.a * theta.cos() + m.c * theta.sin(), b: m.b * theta.cos() + m.d * theta.sin(), c: m.c * theta.cos() - m.a * theta.sin(), d: m.d * theta.cos() - m.b * theta.sin() }
+      if n.len() == 3 { m = m.shift(-n[1], -n[2]) }
+    } else {
+      return Err("unsupported transform " + item)
+    }
+  }
+  Ok(m)
+}
+fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
+  let mut style = parent
+  for attr in el.attrs {
+    let (key, v) = attr
+    match key {
+      "transform" => { style.matrix = transform(parent.matrix, v)? },
+      "fill" => { style.fill = v },
+      "stroke" => { style.stroke = v },
+      "fill-opacity" => { style.fa = number(v)? },
+      "stroke-opacity" => { style.sa = number(v)? },
+      "opacity" => { style.alpha = parent.alpha * number(v)? },
+      "stroke-width" => { style.width = number(v)? },
+      "stroke-dasharray" => { style.dash = if v == "none" { [] } else { numbers(v)? } },
+      "font-weight" => { style.weight = v == "bold" || v == "700" },
+      "font-family" => { style.font = v },
+      "font-style" => { style.italic = v == "italic" },
+      "font-size" => { style.size = if v.ends_with("%") { parent.size * number(v.replace("%", ""))? / 100.0 } else { number(v)? } },
+      "text-anchor" => { style.anchor = v },
+      "baseline-shift" => { style.dy = if v == "super" { -parent.size * 0.36 } else if v == "sub" { parent.size * 0.22 } else { -number(v)? } },
+      "href" => { if el.name != "image" || !v.starts_with("data:image/png;base64,") {
+        return Err("external resources not supported")
+      }
+      },
+      "style" | "clip-path" | "filter" | "mask" | "xlink:href" | "display" | "visibility" => return Err("unsupported SVG attribute " + key),
+      _ => (),
+    }
+  }
+  for val in style.dash { if val < 0.05 {
+    return Err("invalid dash")
+  }
+  }
+  for val in [style.alpha, style.fa, style.sa] { if val < 0.0 || val > 1.0 {
+    return Err("invalid opacity")
+  }
+  }
+  if style.size <= 0.0 || style.width < 0.0 {
+    return Err("invalid size")
+  }
+  Ok(style)
+}
+fn oval(m: Matrix, rx: F64, ry: F64) -> Array[Point] {
+  let n = if rx.max(ry) < 3.0 { 24 } else if rx.max(ry) < 15.0 { 48 } else { 160 }
+  let mut pts: Array[Point] = []
+  for i in 0..<n {
+    let t = 6.283185307179586 * i.to_f64() / n.to_f64()
+    pts = pts.push(m.apply(rx * t.cos(), ry * t.sin()))
+  }
+  pts.push(pts[0])
+}
+fn parse_path(m: Matrix, raw: String, limit: Int) -> Result[Array[Array[Point]], String] {
+  let mut remaining = limit
+  let mut s = raw.replace(",", " ")
+  for c in ["M", "L", "H", "V", "h", "v", "Z", "z", "A"] { s = s.replace(c, " " + c + " ") }
+  let words = s.split_whitespace()
+  if words.is_empty() {
+    return Err("empty path")
+  }
+  let mut parts: Array[Array[Point]] = []
+  let mut path: Array[Point] = []
+  let mut x = 0.0
+  let mut y = 0.0
+  let mut i = 0
+  let mut cmd = ""
+  while i < words.len() {
+    if words[i].to_f64().is_none() { cmd = words[i]
+      i += 1
+    }
+    // A half arc adds eleven samples plus its endpoint. Closing a path
+    // repeats the first point. Charge them before growing the contour.
+    remaining -= if cmd == "A" { 12 } else { 1 }
+    if remaining < 0 { return Err("SVG point limit exceeded") }
+    if cmd == "Z" || cmd == "z" {
+      if path.is_empty() {
+        return Err("close without point")
+      }
+      parts = parts.push(path.push(path[0]))
+      path = []
+      cmd = ""
+      continue
+    }
+    let u = number(words.get(i).ok_or("missing coordinate")?)?
+    i += 1
+    if cmd != "M" && path.is_empty() {
+      return Err("expected moveto")
+    }
+    match cmd {
+      "M" | "L" => {
+        if cmd == "M" && !path.is_empty() { parts = parts.push(path)
+          path = []
+        }
+        x = u
+        y = number(words.get(i).ok_or("expected y")?)?
+        i += 1
+        cmd = "L"
+      },
+      "H" => { x = u }, "V" => { y = u }, "h" => { x += u }, "v" => { y += u },
+      "A" => {
+        // std.plot's circle marker consists of two horizontal half arcs.
+        if i + 6 > words.len() || number(words[i])? != u || words[i + 1] != "0" || words[i + 2] != "1" || words[i + 3] != "0" || number(words[i + 5])? != y {
+          return Err("unsupported arc")
+        }
+        let end = number(words[i + 4])?
+        if ((x - end).abs() - 2.0 * u).abs() > 0.003 {
+          return Err("unsupported arc radius")
+        }
+        for j in 1..<12 {
+          let t = j.to_f64() * 3.141592653589793 / 12.0
+          path = path.push(m.apply((x + end + (x - end) * t.cos()) / 2.0, y + (end - x) * 0.5 * t.sin()))
+        }
+        x = end
+        i += 6
+      },
+      _ => return Err("unsupported path operation " + cmd),
+    }
+    path = path.push(m.apply(x, y))
+  }
+  if !path.is_empty() { parts = parts.push(path) }
+  Ok(parts)
+}
+
+struct Gradient { name: String, stops: Array[(F64, Rgba)] }
+fn shade(stops: Array[(F64, Rgba)], t: F64) -> Result[Rgba, String] {
+  if stops.is_empty() {
+    return Err("empty gradient")
+  }
+  for i in 1..<stops.len() {
+    let (u, a) = stops[i - 1]
+    let (v, b) = stops[i]
+    if v >= t {
+      let f = ((t - u) / (v - u)).max(0.0)
+      return a.lerp(b, f)
+    }
+  }
+  Ok(stops[stops.len() - 1].1)
+}
+fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradient], limit: Int) -> Result[(Array[Mark], Int), String] {
+  let mut remaining = limit
+  let mut result: Array[Mark] = []
+  let m = style.matrix
+  let mut contours: Array[Array[Point]] = []
+  let radial = style.fill.starts_with("url(")
+  let fill = !radial && style.fill != "none" && el.name != "line"
+  let stroke = style.stroke != "none" && style.width > 0.0
+  // Fill and stroke are separate marks. Even an unpainted path costs one
+  // traversal, so it cannot bypass the document's expansion limit.
+  let copies = if fill && stroke { 2 } else { 1 }
+  if radial && el.name != "circle" && el.name != "ellipse" {
+    return Err("radial fill requires an ellipse")
+  }
+  match el.name {
+    "image" => {
+      let src = el.attr("href").ok_or("missing embedded image")?
+      let im = image.decode(bytes.from_base64(src.substring(22, src.len()).ok_or("expected PNG")?)?)?
+      let dx = num(el, "width", 0.0)?
+      let dy = num(el, "height", 0.0)?
+      if m.a != 1.0 || m.b != 0.0 || dx <= 0.0 || dy <= 0.0 || el.attr("preserveAspectRatio") != Some("none") {
+        return Err("expected axis-aligned image with explicit dimensions")
+      }
+      return Ok(([plot.Bitmap(RasterTile { x: m.x + num(el, "x", 0.0)?, y: m.y + num(el, "y", 0.0)?, w: dx, h: dy, image: im })], remaining))
+    },
+    "circle" | "ellipse" => {
+      let center = m.shift(num(el, "cx", 0.0)?, num(el, "cy", 0.0)?)
+      let r = num(el, "r", 0.0)?
+      let a = num(el, "rx", r)?
+      let b = num(el, "ry", r)?
+      if a <= 0.0 || b <= 0.0 {
+        return Err("invalid ellipse")
+      }
+      if !radial || stroke { contours = [oval(center, a, b)] }
+      if radial {
+        for g in gradients {
+          if style.fill != "url(#" + g.name + ")" { continue }
+          // Nested ellipses converge on the highlight, never crossing the silhouette.
+          for i in 0..<32 {
+            let t = 1.0 - i.to_f64() / 32.0
+            let ink = shade(g.stops, t)?
+            let at = center.shift(-0.34 * a * (1.0 - t), -0.42 * b * (1.0 - t))
+            let ring = oval(at, a * t, b * t)
+            remaining -= ring.len()
+            if remaining < 0 { return Err("SVG point limit exceeded") }
+            result = result.push(plot.Draw(Shape { contours: [ring], ink: ink, width: 0.0, dash: [] }))
+          }
+        }
+        if result.is_empty() {
+          return Err("unknown gradient")
+        }
+      }
+    },
+    "rect" => {
+      let x = num(el, "x", 0.0)?
+      let y = num(el, "y", 0.0)?
+      let dx = if el.attr("width") == Some("100%") { w } else { num(el, "width", 0.0)? }
+      let dy = if el.attr("height") == Some("100%") { h } else { num(el, "height", 0.0)? }
+      if dx <= 0.0 || dy <= 0.0 {
+        return Err("invalid rectangle")
+      }
+      contours = [[m.apply(x, y), m.apply(x + dx, y), m.apply(x + dx, y + dy), m.apply(x, y + dy), m.apply(x, y)]]
+    },
+    "line" => { contours = [[m.apply(num(el, "x1", 0.0)?, num(el, "y1", 0.0)?), m.apply(num(el, "x2", 0.0)?, num(el, "y2", 0.0)?)]] },
+    "path" => { contours = parse_path(m, el.attr("d").ok_or("missing path")?, remaining / copies)? },
+    _ => return Err("unsupported SVG element " + el.name),
+  }
+  for path in contours { remaining -= copies * path.len() }
+  if remaining < 0 { return Err("SVG point limit exceeded") }
+  if fill {
+    result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.fill, style.alpha * style.fa)?, width: 0.0, dash: [] }))
+  }
+  if stroke {
+    result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.stroke, style.alpha * style.sa)?, width: style.width, dash: style.dash }))
+  }
+  Ok((result, remaining))
+}
+fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
+  let mut spans: Array[Span] = []
+  let transform = style.matrix.shift(num(el, "x", 0.0)?, num(el, "y", 0.0)?)
+  for child in el.children {
+    let (s, value) = match child {
+      xml.Text(v) => (style, v),
+      xml.El(span) => {
+        if span.name != "tspan" {
+          return Err("expected tspan")
+        }
+        (paint(span, style)?, span.text_content())
+      },
+    }
+    if s.fill == "none" { continue }
+    let span = Span { text: value, size: s.size, bold: s.weight, italic: s.italic, ink: color_value(s.fill, s.fa * s.alpha)?, rise: -s.dy }
+    // Plate Sans lacks U+207B. Imported journal axes spell inverse units
+    // with Unicode exponents. Keep their signs and digits on one baseline.
+    if !value.contains("⁻") {
+      spans = spans.push(span)
+      continue
+    }
+    let chars = value.chars().collect()
+    let mut plain = ""
+    let mut i = 0
+    while i < chars.len() {
+      if chars[i] == '⁻' && i + 1 < chars.len() && (chars[i + 1] == '¹' || chars[i + 1] == '²') {
+        if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
+        plain = ""
+        let power = if chars[i + 1] == '¹' { "−1" } else { "−2" }
+        spans = spans.push(Span { text: power, size: span.size * 0.72, rise: span.rise + span.size * 0.36, ..span })
+        i += 2
+      } else {
+        plain += chars[i].to_string()
+        i += 1
+      }
+    }
+    if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
+  }
+  Ok(plot.Label(Text { transform, font: style.font, anchor: style.anchor, spans }))
+}
+
+/// Optional bounded physical-size SVG subset. No scripts, CSS or remote resources.
+pub fn parse(svg: String) -> Result[Scene, String] {
+  parse_limited(svg, 65536, 1048576)
+}
+
+// Smaller budgets let callers of this internal module test exact boundaries.
+pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Scene, String] {
+  let mut remaining = max_points
+  if svg.byte_len() > 8388608 {
+    return Err("SVG exceeds 8 MiB")
+  }
+  let initial = Paint { matrix: plot.translate(0.0, 0.0), font: "Arial", fill: "black", stroke: "none", alpha: 1.0, fa: 1.0, sa: 1.0, width: 1.0, dash: [], size: 12.0, weight: false, italic: false, anchor: "start", dy: 0.0 }
+  let mut stack = [("", initial)]
+  let mut w = 0.0
+  let mut h = 0.0
+  let mut gradients: Array[Gradient] = []
+  let mut gradient_id = ""
+  let mut stops: Array[(F64, Rgba)] = []
+  let mut marks: Array[Mark] = []
+  let tokens = svg.trim().split("<")
+  if tokens[0] != "" {
+    return Err("expected SVG")
+  }
+  let mut i = 1
+  while i < tokens.len() {
+    let item = tokens[i]
+    i += 1
+    let end = item.find(">").ok_or("malformed tag")?
+    let tag = item.substring(0, end).unwrap_or("").trim()
+    let rest = item.substring(end + 1, item.len()).unwrap_or("")
+    let parent = stack[stack.len() - 1]
+    if tag.starts_with("/") {
+      if stack.len() == 1 || tag != "/" + parent.0 || !rest.trim().is_empty() {
+        return Err("mismatched SVG tag")
+      }
+      if tag == "/radialGradient" {
+        if stops.len() < 2 {
+          return Err("empty gradient")
+        }
+        gradients = gradients.push(Gradient { name: gradient_id, stops: stops })
+      }
+      stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+      continue
+    }
+    let leaf = tag.ends_with("/")
+    let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+    if parent.0 == "radialGradient" && (el.name != "stop" || !leaf) {
+      return Err("expected gradient stop")
+    }
+    if !leaf && (el.name == "text" || el.name == "title") {
+      if parent.0 == "" {
+        return Err("missing SVG root")
+      }
+      let mut parts = ["<" + item]
+      while i < tokens.len() {
+        let part = tokens[i]
+        parts = parts.push("<" + part)
+        i += 1
+        if part.split(">")[0].trim() == "/" + el.name { break }
+      }
+      let block = xml.parse(parts.join(""))?
+      if block.name == "text" {
+        if marks.len() >= max_marks { return Err("SVG mark limit exceeded") }
+        marks = marks.push(text_mark(block, paint(block, parent.1)?)?)
+      }
+      continue
+    }
+    if !rest.trim().is_empty() {
+      return Err("unexpected SVG text")
+    }
+    let style = paint(el, parent.1)?
+    if el.name == "svg" {
+      if w != 0.0 || parent.0 != "" || leaf {
+        return Err("invalid root")
+      }
+      let v = numbers(el.attr("viewBox").ok_or("expected viewBox")?)?
+      if v.len() != 4 || v[0] != 0.0 || v[1] != 0.0 {
+        return Err("expected zero-origin viewBox")
+      }
+      w = v[2]
+      h = v[3]
+      for pair in [("width", w), ("height", h)] {
+        let dim = el.attr(pair.0).ok_or("missing physical size")?
+        if !dim.ends_with("mm") || pair.1 <= 0.0 || pair.1 > 3402.0 || (number(dim.replace("mm", ""))? * 72.0 / 25.4 - pair.1).abs() > 0.01 {
+          return Err("expected size in mm and coordinates in pt")
+        }
+      }
+    } else if parent.0 == "" {
+      return Err("missing SVG root")
+    }
+    if leaf && (el.name == "text" || el.name == "title") { continue }
+    if !leaf {
+      if stack.len() > 64 {
+        return Err("SVG nesting too deep")
+      }
+      match el.name {
+        "svg" | "g" | "defs" => (),
+        "radialGradient" => {
+          stops = []
+          gradient_id = el.attr("id").ok_or("missing gradient id")?
+          if gradient_id.is_empty() || gradients.iter().any(fn(g: Gradient) { g.name == gradient_id }) {
+            return Err("invalid gradient id")
+          }
+        },
+        _ => return Err("unsupported container " + el.name),
+      }
+      stack = stack.push((el.name, style))
+    } else if el.name == "stop" && parent.0 == "radialGradient" {
+      let offset = el.attr("offset").ok_or("missing gradient offset")?
+      let t = if offset.ends_with("%") { number(offset.substring(0, offset.len() - 1).unwrap_or(""))? / 100.0 } else { number(offset)? }
+      if t < 0.0 || t > 1.0 || (!stops.is_empty() && stops[stops.len() - 1].0 >= t) {
+        return Err("unordered gradient")
+      }
+      stops = stops.push((t, color_value(el.attr("stop-color").unwrap_or(""), 1.0)?))
+    } else {
+      let (batch, left) = shape(el, style, w, h, gradients, remaining)?
+      if marks.len() + batch.len() > max_marks { return Err("SVG mark limit exceeded") }
+      remaining = left
+      for mark in batch { marks = marks.push(mark) }
+    }
+  }
+  if stack.len() != 1 || w == 0.0 || marks.is_empty() {
+    return Err("incomplete SVG")
+  }
+  let page = Scene { width_mm: w * 25.4 / 72.0, height_mm: h * 25.4 / 72.0, marks, title: "" }
+  plot.validate_scene(page)?
+  Ok(page)
+}

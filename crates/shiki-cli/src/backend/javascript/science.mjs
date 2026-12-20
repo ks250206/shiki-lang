@@ -13,11 +13,27 @@ function rounded(dtype, x) {
   return Math.sign(x) * (result >= 2 ** (limit + 1) ? Infinity : result);
 }
 
+// The nearest decimal may miss the wider upper interval at a power
+// of two. Try its neighbour at the same precision before adding a digit.
+function shortestF32(x) {
+  const a = Math.abs(x);
+  for (let n = 0; n < 9; n++) {
+    const text = a.toExponential(n);
+    const y = Number(text);
+    if (Math.fround(y) === a) return Math.sign(x) * y;
+    const [m, e] = text.split("e");
+    const up = Number((Number(m.replace(".", "")) + 1) + "e" + (Number(e) - n));
+    if (Math.fround(up) === a) return Math.sign(x) * up;
+  }
+  return x;
+}
+
 // Dtype::shortest: the shortest decimal that rounds back to x at the
 // width, using round-half-to-even (`scientificText`) to match Rust's
 // `Dtype::shortest` (#419).
 function dtypeShortest(dtype, x) {
   if (dtype === "F64" || !Number.isFinite(x) || x === 0) return x;
+  if (dtype === "F32") return shortestF32(x);
   for (let n = 0; n < 17; n++) {
     const y = Number(scientificText(x, n, "e"));
     if (rounded(dtype, y) === x) return y;
@@ -70,6 +86,23 @@ function construct([kind, dtype, shape], input, csv, span) {
   }
   if (values.length !== count) return bad("wrong row count");
   return variant("Ok", [tensor(dtype, shape, values)], span);
+}
+
+// Synchronous Core uses the same checked tensor kernels as the JS frontend.
+function hostTensor(ctx, name, [a, b], span, spec) {
+  const op = name.slice(7);
+  switch (op) {
+    case "from_array": return construct(["tensor", ...spec], a, false, span);
+    case "reshape": return construct(["tensor", ...spec], a.data, false, span);
+    case "ones": case "zeros": case "filled":
+      return tensor(...spec, Array(elementCount(spec[1])).fill(op === "filled" ? a : Number(op === "ones")));
+    case "item": return a.data[0];
+    case "neg": return tensor(...spec, a.data.map(x => -x));
+    case "add": case "sub": case "mul": case "div":
+      return scientificBinary(a, {add:"+", sub:"-", mul:"*", div:"/"}[op], b);
+    case "map": return tensorMap(ctx, a, b, span);
+    default: return scientificMethod(a, op, [b], span);
+  }
 }
 
 function displayTensor({dtype, shape, data}) {
@@ -280,7 +313,10 @@ function scientificMethod(v, op, [a], span) {
   const [m, k] = shape;
   switch (op) {
     case "shape": return array(shape.map(BigInt), span);
-    case "data": return array(data.slice(), span);
+    case "data": return array(data, span);
+    case "with_data":
+      if (a.length !== data.length) fail(span,"SHK-R008","tensor element count mismatch");
+      return tensor(dtype, shape, a);
     case "stop_gradient": return v;
     case "sum": case "mean": {
       const sum = data.reduce((x, y) => x + y, -0);
@@ -454,10 +490,17 @@ function fourierOp(xs, op, span) {
   const n = xs.length;
   if (n < 1 || n > 65536) return bad("FFT length must be from 1 to 65536");
   const inverse = op === "ifft";
-  const first = xs[0];
+  const { lanes, width } = xs[numericLanes] ?? {};
+  const first = lanes ? undefined : xs[0];
   const unit = first?.complex ? first.unit : (first?.unit !== undefined ? first.unit : undefined);
   const re = new Float64Array(n), im = new Float64Array(n);
   for (let i = 0; i < n; i++) {
+    if (lanes) {
+      re[i] = width === 1 ? lanes[i] : lanes[2 * i];
+      im[i] = width === 1 ? 0 : lanes[2 * i + 1];
+      if (!Number.isFinite(re[i]) || !Number.isFinite(im[i])) return bad("non-finite FFT input");
+      continue;
+    }
     const v = xs[i];
     const r = v?.complex ? v.re : (v?.unit !== undefined ? v.value : v);
     const m = v?.complex ? v.im : 0;
@@ -473,6 +516,11 @@ function fourierOp(xs, op, span) {
   if (op === "rfft") {
     im[0] = 0;
     if ((n & 1) === 0) im[n >> 1] = 0;
+  }
+  if (unit === undefined) {
+    const packed = new Float64Array(len * 2);
+    for (let i = 0; i < len; ++i) { packed[2 * i] = re[i]; packed[2 * i + 1] = im[i]; }
+    return variant("Ok", [laneArray(packed, 2, len)], span);
   }
   const out = new Array(len);
   for (let i = 0; i < len; i++) out[i] = makeComplex(re[i], im[i], unit);

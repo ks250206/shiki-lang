@@ -406,6 +406,14 @@ fn shiki() -> Command {
     Command::new(env!("CARGO_BIN_EXE_shiki"))
 }
 
+// A distribution binary defaults to its embedded Stage 2. Keep the Rust
+// reference independent of the frontend used to run the Shiki drivers.
+fn rust_backend() -> Command {
+    let mut command = shiki();
+    command.env("SHIKI_FRONTEND", "stage0");
+    command
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -455,7 +463,7 @@ fn main() effects {{ Console }} {{
         let ours = shiki().arg("run").arg(path).output().unwrap();
         assert!(ours.status.success(), "{name}: {ours:?}");
         let wasm = dir.join("out.wasm");
-        let rust = shiki()
+        let rust = rust_backend()
             .arg("build")
             .arg(entry)
             .args(["--target", "wasm-gc", "-o"])
@@ -672,7 +680,7 @@ fn positions_in_bounds(case: &Case, map: &str) {
 fn js(case: &Case, dir: &Path, ours: &str) -> &'static str {
     let rust = dir.join("rust");
     let entry = case.files[0].0;
-    let built = shiki()
+    let built = rust_backend()
         .args(["build", entry, "--target", "js", "--pipeline", "core", "-o"])
         .arg("out.mjs")
         .current_dir(&rust)
@@ -716,7 +724,7 @@ fn js(case: &Case, dir: &Path, ours: &str) -> &'static str {
 fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
     let rust = dir.join("rust");
     let entry = case.files[0].0;
-    let built = shiki()
+    let built = rust_backend()
         .args(["build", entry, "--target", "wasm-gc", "-o", "out.wasm"])
         .env("SHIKI_WASMGC_JS_STRING", "off")
         .current_dir(&rust)
@@ -758,7 +766,7 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
     }
     // The old pipeline end to end: `shiki run --target wasm-gc` renders the
     // same trap report as a file:line:column diagnostic.
-    let old = shiki()
+    let old = rust_backend()
         .args(["run", entry, "--target", "wasm-gc"])
         .env("SHIKI_WASMGC_JS_STRING", "off")
         .current_dir(&rust)
@@ -913,7 +921,7 @@ fn driver_stages() {
         assert!(out.status.success(), "{out:?}");
         text(&out.stdout)
     };
-    let built = shiki()
+    let built = rust_backend()
         .args([
             "build",
             "main.shiki",
@@ -944,7 +952,7 @@ fn driver_stages() {
         map.trim_end_matches('\n'),
         fs::read_to_string(root.join("out.mjs.map")).unwrap()
     );
-    let built = shiki()
+    let built = rust_backend()
         .args([
             "build",
             "main.shiki",

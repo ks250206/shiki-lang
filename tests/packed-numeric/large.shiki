@@ -1,0 +1,12 @@
+import std.linalg
+
+fn main() effects { Console } {
+  let a = linalg.identity(300).unwrap()
+  let b = a.add(a).unwrap().transpose().unwrap()
+  assert b.as_slice().len() == 90000
+  assert b.as_slice().view(89998, 90000)[1] == 2.0
+  let product = b.mul_vec(Array.filled(300, 2.0)).unwrap()
+  assert product.len() == 300
+  assert product[0] == 4.0 && product[299] == 4.0
+  println(b.as_slice().len())
+}

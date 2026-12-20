@@ -4,6 +4,29 @@ use crate::Ty;
 use Ty::{Array, Bool, Int, Iterator, Map, Set};
 use shiki_syntax::{Dtype, Numeric, Width};
 
+pub const COMPLEX_STATICS: &[&str] = &["zero", "one", "i", "from_real", "from_imag", "from_polar"];
+pub const COMPLEX_METHODS: &[&str] = &[
+    "exp",
+    "ln",
+    "sqrt",
+    "pow",
+    "pow_real",
+    "sin",
+    "cos",
+    "tan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asin",
+    "acos",
+    "atan",
+    "to_polar",
+    "norm_sq",
+    "inv",
+    "scale",
+    "approx_eq",
+];
+
 pub const METHODS: &[&str] = &[
     "abs",
     "abs_diff",
@@ -420,7 +443,9 @@ fn view_signature(ty: &Ty, name: &str) -> Option<(Vec<Ty>, Ty)> {
     let tuple = |a: Ty, b: Ty| Ty::Named(shiki_syntax::TUPLE.into(), vec![a, b]);
     let option = |t: Ty| Ty::Option(Box::new(t));
     Some(match (ty, name) {
-        (Array(t) | Ty::Slice(t), "as_slice") => (vec![], Ty::Slice(t.clone())),
+        (Array(t) | Ty::Slice(t), "as_slice") | (Array(t), "as_view") => {
+            (vec![], Ty::Slice(t.clone()))
+        }
         (Array(t) | Ty::Slice(t), "view") => (vec![Int, Int], Ty::Slice(t.clone())),
         (Ty::String | Ty::StrView, "as_view") => (vec![], Ty::StrView),
         (Ty::String | Ty::StrView, "view") => (vec![Int, Int], Ty::StrView),
@@ -535,6 +560,22 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
                 api.insert(format!("{ty}.{name}"), method.to_string());
             }
         }
+    }
+    let z = Ty::Numeric(Numeric::Complex(None));
+    for name in COMPLEX_METHODS {
+        let sig = signature(&z, name, |_| unreachable!()).expect("complex signature");
+        api.insert(format!("{z}.{name}"), sig.to_string());
+    }
+    for name in COMPLEX_STATICS {
+        let count = match *name {
+            "from_polar" => 2,
+            "from_real" | "from_imag" => 1,
+            _ => 0,
+        };
+        api.insert(
+            format!("Complex.{name}"),
+            Ty::pure_fn(vec![Ty::F64; count], Box::new(z.clone())).to_string(),
+        );
     }
     for element in [Ty::F64, Ty::Numeric(Numeric::Complex(None))] {
         let array = Array(Box::new(element));
@@ -776,6 +817,23 @@ pub(crate) fn factorization(a: &Ty, name: &str) -> Option<Ty> {
 
 pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) -> Option<Ty> {
     let (params, result) = match (ty, name) {
+        (Ty::Numeric(Numeric::Complex(None)), op) if COMPLEX_METHODS.contains(&op) => match op {
+            "pow" => (vec![ty.clone()], ty.clone()),
+            "pow_real" | "scale" => (vec![Ty::F64], ty.clone()),
+            "approx_eq" => (vec![ty.clone(), Ty::F64, Ty::F64], Bool),
+            "norm_sq" => (vec![], Ty::F64),
+            "to_polar" => (
+                vec![],
+                Ty::Named(shiki_syntax::TUPLE.into(), vec![Ty::F64; 2]),
+            ),
+            _ => (vec![], ty.clone()),
+        },
+        (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "with_data") => {
+            (vec![Array(Box::new(Ty::F64))], ty.clone())
+        }
+        (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "as_slice") => {
+            (vec![], Ty::Slice(Box::new(Ty::F64)))
+        }
         (Int, "abs") => (vec![], Int),
         (Int, "min" | "max" | "pow") => (vec![Int], Int),
         (Ty::F64, "to_int") => (vec![], Ty::Option(Box::new(Int))),
@@ -1895,6 +1953,7 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
         "Char" => &["from_int"],
         "Map" | "Set" | "SortedMap" | "SortedSet" => &["new", "from"],
         "Deque" => &["new"],
+        "Complex" => COMPLEX_STATICS,
         "EnumSet" => &["empty", "all", "single", "from_array"],
         "EnumMap" => &["from_fn", "filled"],
         "BinaryHeap" => &["new", "min", "max", "min_by_key", "max_by_key"],

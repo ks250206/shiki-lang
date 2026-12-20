@@ -1,0 +1,37 @@
+fn main() effects { Console } {
+  let word: Bytes = Bytes.from_utf8("東京")
+  let mut buf = ByteBuf.with_capacity(4)
+  for i in 0..<4096 { buf = buf.push(i % 256).unwrap() }
+  let snapshot = buf.to_bytes()
+  let a = buf.extend(word)
+  let b = buf.extend_utf8("different")
+  println(snapshot.len())
+  println(snapshot[4095])
+  println(a.to_bytes().slice(4096, 4102).unwrap().to_utf8().unwrap())
+  println(b.to_bytes().slice(4096, 4105).unwrap().to_utf8().unwrap())
+  println(buf.get(-1).is_none() && buf.get(4096).is_none())
+  println(buf.clear().is_empty() && buf.len() == 4096)
+  println(Bytes.filled(-1, 0).is_err() && Bytes.filled(2, 256).is_err())
+  println(Bytes.from_array([-1]).is_err() && buf.push(256).is_err())
+  println(buf.set(-1, 0).is_err() && buf.set(0, -1).is_err())
+  let pair = Bytes.from_array([0, 255]).unwrap()
+  let small = ByteBuf.from_bytes(pair).set(0, 1).unwrap().extend_array([2]).unwrap().to_bytes()
+  println(small)
+  println(pair.to_buf().to_bytes() == pair)
+  println(pair <= pair && pair != small && pair < small && small > pair && small >= pair)
+  println(pair != Bytes.from_array([0, 254]).unwrap())
+  println(Bytes.empty().is_empty() && pair.concat(word).get(2).unwrap() == 230)
+  println(pair.slice(2, 1).is_err() && pair.slice(-1, 2).is_err())
+  println(pair.get(2).is_none() && pair.iter().collect() == pair.to_array())
+  println(Bytes.from_array([192, 128]).unwrap().to_utf8().is_err())
+  println(Bytes.from_array([237, 160, 128]).unwrap().to_utf8().is_err())
+  println(Bytes.from_array([244, 144, 128, 128]).unwrap().to_utf8().is_err())
+  let mut copy = pair.to_array()
+  copy[0] = 256
+  println(pair[0] == 0 && copy[0] == 256)
+  println(Bytes.from_array([239, 187, 191, 65]).unwrap().to_utf8().unwrap() == "\u{feff}A")
+  println(Some(pair))
+  let mut sum = 0
+  for x in word { sum += x }
+  println(sum)
+}
