@@ -19,6 +19,30 @@ fn failure(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("SHK-B002", Span::default(), message)
 }
 
+/// Windows native callers can have Cranelift frames without SEH unwind
+/// information. Run the entire device session on a Rust stack with room
+/// for two 64 MiB evaluator reserves plus the driver and entry frames.
+#[cfg(any(windows, test))]
+fn on_worker<T: Send>(work: impl FnOnce() -> Fallible<T> + Send) -> Fallible<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(144 << 20)
+            .spawn_scoped(scope, work)
+            .map_err(|e| failure(format!("could not start GPU worker: {e}")))?
+            .join()
+            .map_err(|_| failure("GPU worker panicked"))?
+    })
+}
+
+/// Shared by native Core entries, science and benchmark services.
+pub fn with_device<T: Send>(work: impl FnOnce(&str) -> Fallible<T> + Send) -> Fallible<T> {
+    let run = || gpu::with_device(work).map_err(failure)?;
+    #[cfg(any(windows, test))]
+    return on_worker(run);
+    #[cfg(not(any(windows, test)))]
+    run()
+}
+
 pub struct Entry {
     executable: ir::Executable,
     main: ir::FnId,
@@ -55,7 +79,7 @@ impl Entry {
     }
 
     pub fn run(&self) -> Fallible<()> {
-        gpu::with_device(|_| self.executable.run_entry(self.main, self.span)).map_err(failure)?
+        with_device(|_| self.executable.run_entry(self.main, self.span))
     }
 }
 
@@ -115,6 +139,17 @@ pub unsafe extern "C" fn shiki_gpu_v1_run(image: *const u8, len: usize, json: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_worker_isolates_panics_and_borrows_compiled_entries() {
+        fn shareable<T: Send + Sync>() {}
+        shareable::<ir::Executable>();
+        shareable::<Entry>();
+        let caller = std::thread::current().id();
+        assert!(on_worker(|| Ok(std::thread::current().id() != caller)).unwrap());
+        let error = on_worker::<()>(|| panic!("driver panic")).unwrap_err();
+        assert_eq!(error.code, "SHK-B002");
+    }
 
     #[test]
     fn gpu_images_cannot_supply_wgsl_types_or_unbounded_shapes() {

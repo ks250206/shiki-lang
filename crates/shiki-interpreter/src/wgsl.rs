@@ -90,15 +90,18 @@ macro_rules! reduce {
             $prefix,
             r#"
     var value: Scalar = 0.0;
-    for (var j=lane; j<width; j+=64u) {
-        let i=start+j;
-        value += "#,
+    if (valid) {
+        for (var j=lane; j<width; j+=64u) {
+            let i=start+j;
+            value += "#,
             $update,
             r#";
+        }
     }
     let total = combine(lane,value,false);
-    "#,
-            $result
+    if (valid) { "#,
+            $result,
+            " }"
         ))
     };
 }
@@ -170,10 +173,10 @@ kernels! {
     TanhSlope => element!("let t=tensor_exp(-2.0*abs(a[i])); out[i]=4.0*t/((1.0+t)*(1.0+t));"), exp32!(), include_str!("exp64.wgsl");
     Sum => reduce!("","a[i]","if (lane==0u) { out[row]=total; }");
     Mean => reduce!("","a[i]","if (lane==0u) { out[row]=total/Scalar(width); }");
-    Max => row!("let peak = maximum(lane,start); if (lane==0u) { out[row] = peak; }");
+    Max => row!("let peak = maximum(lane,start,valid); if (valid && lane==0u) { out[row] = peak; }");
     SoftmaxGrad => reduce!("","a[i]*b[i]","for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=a[i]*(b[i]-total); }");
-    Softmax => reduce!("let peak = maximum(lane,start);","tensor_exp(a[i]-peak)","for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=tensor_exp(a[i]-peak)/total; }"), exp32!(), include_str!("exp64.wgsl");
-    MaxWeight => reduce!("let peak = maximum(lane,start);","select(Scalar(0.0),Scalar(1.0),a[i]==peak)","for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=select(Scalar(0.0),Scalar(1.0)/total,a[i]==peak); }");
+    Softmax => reduce!("let peak = maximum(lane,start,valid);","tensor_exp(a[i]-peak)","for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=tensor_exp(a[i]-peak)/total; }"), exp32!(), include_str!("exp64.wgsl");
+    MaxWeight => reduce!("let peak = maximum(lane,start,valid);","select(Scalar(0.0),Scalar(1.0),a[i]==peak)","for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=select(Scalar(0.0),Scalar(1.0)/total,a[i]==peak); }");
     Matmul => product!();
     AddBias => element!("out[i]=a[i]+b[i%arrayLength(&b)];");
     MatmulBias => product!("out[j]=products[next]+c[j%n];");

@@ -116,12 +116,11 @@ fn execute(
 
 #[cfg(feature = "gpu")]
 pub fn gpu_science(seed: u64) -> Result<(String, f64), Diagnostic> {
-    let err = |e| Diagnostic::new("SHK-B002", Span::default(), e);
-    shiki_interpreter::gpu::with_device(|name| {
-        shiki_interpreter::kernel_error(seed).map(|v| (name.to_string(), v))
+    shiki_gpu::with_device(|name| {
+        shiki_interpreter::kernel_error(seed)
+            .map(|v| (name.to_string(), v))
+            .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))
     })
-    .map_err(err)?
-    .map_err(err)
 }
 
 pub(super) fn science_service(args: &[&str]) -> io::Result<Vec<String>> {
@@ -204,14 +203,12 @@ pub fn sample_core(
     {
         use shiki_interpreter::gpu;
         gpu::check_core(&verified)?;
-        let fail = |e| Diagnostic::new("SHK-B002", Span::default(), e);
-        gpu::with_device(|_| {
+        shiki_gpu::with_device(|_| {
             sampler::sample(warmup, fixed, || {
                 call()?;
-                gpu::synchronize().map_err(fail)
+                gpu::synchronize().map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))
             })
         })
-        .map_err(fail)?
     }
     #[cfg(not(feature = "gpu"))]
     Err(unsupported("GPU support requires the gpu feature"))

@@ -34,8 +34,12 @@ struct Counters {
 }
 
 struct Session {
-    device: wgpu::Device,
+    // Fields drop in declaration order. Keep the DX12 libraries alive until
+    // the queue and device are gone, including for tensors returned to the host.
     queue: wgpu::Queue,
+    device: wgpu::Device,
+    _adapter: wgpu::Adapter,
+    _instance: wgpu::Instance,
     stats: Counters,
 }
 
@@ -43,9 +47,9 @@ type Pipeline = (wgpu::ComputePipeline, wgpu::BindGroupLayout);
 type Key = (&'static str, Vec<(&'static str, u32)>);
 
 struct Context {
-    session: Arc<Session>,
     modules: RefCell<HashMap<&'static str, wgpu::ShaderModule>>,
     pipelines: RefCell<HashMap<Key, Pipeline>>,
+    session: Arc<Session>,
 }
 
 pub fn telemetry() -> Telemetry {
@@ -114,6 +118,15 @@ pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
     }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
+        flags: wgpu::InstanceFlags::empty(),
+        backend_options: wgpu::BackendOptions {
+            dx12: wgpu::Dx12BackendOptions {
+                // Use the system compiler regardless of dxcompiler.dll on PATH.
+                shader_compiler: wgpu::Dx12Compiler::Fxc,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter =
@@ -131,6 +144,8 @@ pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
         ..Default::default()
     }))
     .map_err(|e| format!("no compatible WebGPU adapter: {e}"))?;
+    // Never let wgpu's default panic handler unwind through a native entry.
+    device.on_uncaptured_error(Arc::new(|_| {}));
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -139,13 +154,15 @@ pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
     }
 
     DEVICE.set(Some(Context {
-        session: Arc::new(Session {
-            device,
-            queue,
-            stats: Default::default(),
-        }),
         modules: Default::default(),
         pipelines: Default::default(),
+        session: Arc::new(Session {
+            queue,
+            device,
+            _adapter: adapter,
+            _instance: instance,
+            stats: Default::default(),
+        }),
     }));
     let _reset = Reset;
     let name = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
@@ -174,8 +191,8 @@ fn with_context<T>(f: impl FnOnce(&Context) -> Result<T, String>) -> Result<T, S
 
 struct ReadError(String);
 struct Buffer {
-    owner: Arc<Session>,
     raw: wgpu::Buffer,
+    owner: Arc<Session>,
     dtype: Dtype,
 }
 impl Drop for Buffer {
@@ -344,7 +361,10 @@ impl Context {
             return Ok(pair.clone());
         }
         let device = &self.session.device;
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // Backend compiler/linker failures are Internal, even for valid WGSL.
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = self
             .modules
             .borrow_mut()
@@ -371,7 +391,9 @@ impl Context {
             },
             cache: None,
         });
-        if let Some(err) = pollster::block_on(scope.pop()) {
+        // Pop every scope in reverse order before propagating any error.
+        let errors = [validation, internal, oom].map(|scope| pollster::block_on(scope.pop()));
+        if let Some(err) = errors.into_iter().flatten().next() {
             return Err(err.to_string());
         }
         self.session.stats.compilations.fetch_add(1, Relaxed);
@@ -610,6 +632,49 @@ pub(crate) fn attention(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a WebGPU adapter"]
+    fn reductions_handle_short_negative_rows_and_padded_dispatch() {
+        with_device(|_| {
+            // Only the first workgroup in the second dispatch row is valid.
+            let rows = 65_536;
+            let a = Values::from(vec![-3.0; rows * 2]);
+            for (shader, expected) in [
+                (Shader::Sum, -6.0),
+                (Shader::Mean, -3.0),
+                (Shader::Max, -3.0),
+            ] {
+                let result = run(Dtype::F32, shader, &[&a], &[2]).unwrap();
+                assert_eq!(result.len(), rows);
+                assert!(result.iter().all(|&x| x == expected), "{shader:?}");
+            }
+            for shader in [Shader::MaxWeight, Shader::Softmax] {
+                let result = run(Dtype::F32, shader, &[&a], &[2]).unwrap();
+                assert_eq!(result.len(), a.len());
+                assert!(result.iter().all(|&x| x == 0.5), "{shader:?}");
+            }
+            let probabilities = Values::from(vec![0.5; rows * 2]);
+            let grad = run(Dtype::F32, Shader::SoftmaxGrad, &[&probabilities, &a], &[2]).unwrap();
+            assert_eq!(grad.len(), a.len());
+            assert!(grad.iter().all(|&x| x == 0.0));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a WebGPU adapter"]
+    fn pipeline_errors_do_not_poison_the_session() {
+        with_device(|_| {
+            let err = with_context(|ctx| ctx.pipeline("invalid shader", &[])).unwrap_err();
+            assert!(!err.is_empty());
+            assert_eq!(telemetry().pipeline_compilations, 0);
+            let a = Values::from(vec![1.0]);
+            let result = run(Dtype::F32, Shader::Add, &[&a, &a], &[]).unwrap();
+            assert_eq!(&result[..], &[2.0]);
+        })
+        .unwrap();
+    }
 
     #[test]
     #[ignore = "requires a WebGPU adapter"]
