@@ -183,7 +183,7 @@ impl Body<'_> {
                     o.push(LocalGet(2));
                 }
                 if let Some(e) = elem {
-                    o.push(ArrayGet(self.table.index(&IrTy::Array(e.clone())).unwrap()));
+                    o.push(self.array_read(self.table.index(&IrTy::Array(e.clone())).unwrap()));
                     if self.table.index(e).is_some() {
                         o.push(RefAsNonNull)
                     }

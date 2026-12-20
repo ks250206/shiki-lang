@@ -1,6 +1,126 @@
 use super::*;
 
+/// Only emitted for modules containing dense.array. The copy helper
+/// receives a fresh i64 destination and either representation as source.
+pub(super) struct ByteViews {
+    ints: u32,
+    read: u32,
+    copy: u32,
+}
+
+impl ByteViews {
+    pub(super) fn emit(table: &TypeTable, extra: &mut Extra) -> Self {
+        let ty = IrTy::Array(Box::new(IrTy::Int));
+        let ints = table.index(&ty).unwrap();
+        // local.tee of a new array has the nullable local type.
+        let array = nullable(table.value(&ty).unwrap());
+        let bytes = table.index(&IrTy::Octets).unwrap();
+        let sig = extra.reserve();
+        extra.types.ty().function([array, I32], [I64]);
+        let mut getter = Function::new([]);
+        for op in [
+            LocalGet(0),
+            RefTestNonNull(HeapType::Concrete(bytes)),
+            If(Empty),
+            LocalGet(0),
+            cast(bytes),
+            LocalGet(1),
+            ArrayGetU(bytes),
+            I64ExtendI32U,
+            Return,
+            End,
+            LocalGet(0),
+            cast(ints),
+            LocalGet(1),
+            ArrayGet(ints),
+            End,
+        ] {
+            getter.instruction(&op);
+        }
+        let read = extra.helper(sig, getter);
+        let sig = extra.reserve();
+        extra.types.ty().function([array, I32, array, I32, I32], []);
+        let mut copier = Function::new([(1, I32)]);
+        for op in [
+            LocalGet(2),
+            RefTestNonNull(HeapType::Concrete(ints)),
+            If(Empty),
+            LocalGet(0),
+            cast(ints),
+            LocalGet(1),
+            LocalGet(2),
+            cast(ints),
+            LocalGet(3),
+            LocalGet(4),
+            ArrayCopy {
+                array_type_index_dst: ints,
+                array_type_index_src: ints,
+            },
+            Return,
+            End,
+            Block(Empty),
+            Loop(Empty),
+            LocalGet(5),
+            LocalGet(4),
+            I32GeU,
+            BrIf(1),
+            LocalGet(0),
+            cast(ints),
+            LocalGet(1),
+            LocalGet(5),
+            I32Add,
+            LocalGet(2),
+            cast(bytes),
+            LocalGet(3),
+            LocalGet(5),
+            I32Add,
+            ArrayGetU(bytes),
+            I64ExtendI32U,
+            ArraySet(ints),
+            LocalGet(5),
+            I32Const(1),
+            I32Add,
+            LocalSet(5),
+            Br(0),
+            End,
+            End,
+            End,
+        ] {
+            copier.instruction(&op);
+        }
+        Self {
+            ints,
+            read,
+            copy: extra.helper(sig, copier),
+        }
+    }
+}
+
 impl Body<'_> {
+    fn byte_views(&self, t: u32) -> Option<&ByteViews> {
+        self.extra.byte_views.as_ref().filter(|v| v.ints == t)
+    }
+
+    pub(super) fn array_read(&self, t: u32) -> Instruction<'static> {
+        self.byte_views(t).map_or(ArrayGet(t), |v| Call(v.read))
+    }
+
+    fn array_copy(&self, t: u32) -> Instruction<'static> {
+        self.byte_views(t).map_or(
+            ArrayCopy {
+                array_type_index_dst: t,
+                array_type_index_src: t,
+            },
+            |v| Call(v.copy),
+        )
+    }
+
+    fn writable(&mut self, t: u32) {
+        if self.byte_views(t).is_some() {
+            self.put([cast(t)]);
+        }
+    }
+
     fn view(&self, x: ValueId) -> bool {
         matches!(self.locals[&x].1, IrTy::Slice(_) | IrTy::StrView)
     }
@@ -156,7 +276,9 @@ impl Body<'_> {
                 } else {
                     self.put([I32Const(xs.len() as i32), ArrayNewDefault(t), LocalSet(dst)]);
                     for (i, x) in xs.iter().enumerate() {
-                        self.put([LocalGet(dst), I32Const(i as i32), self.get(*x), ArraySet(t)]);
+                        self.put([LocalGet(dst)]);
+                        self.writable(t);
+                        self.put([I32Const(i as i32), self.get(*x), ArraySet(t)]);
                     }
                     self.put([LocalGet(dst)]);
                 }
@@ -177,7 +299,7 @@ impl Body<'_> {
                     .table
                     .index(&IrTy::Array(Box::new(d.ty.clone())))
                     .unwrap();
-                self.put([self.get(i), I32WrapI64, I32Add, ArrayGet(t)]);
+                self.put([self.get(i), I32WrapI64, I32Add, self.array_read(t)]);
                 if self.table.index(&d.ty).is_some() {
                     self.put([RefAsNonNull]);
                 }
@@ -212,11 +334,10 @@ impl Body<'_> {
                 self.data(x);
                 self.start(x);
                 self.len(x);
-                let copy = || ArrayCopy {
-                    array_type_index_dst: t,
-                    array_type_index_src: t,
-                };
-                self.put([copy(), LocalGet(dst)]);
+                self.put([self.array_copy(t), LocalGet(dst)]);
+                if matches!(op, Op::Update { .. } | Op::Push(..)) {
+                    self.writable(t);
+                }
                 match *op {
                     Op::Update { index, value, .. } => self.put([
                         self.get(index),
@@ -234,7 +355,7 @@ impl Body<'_> {
                         self.data(y);
                         self.put([I32Const(0)]);
                         self.len(y);
-                        self.put([copy(), LocalGet(dst)]);
+                        self.put([self.array_copy(t), LocalGet(dst)]);
                     }
                     _ => {}
                 }

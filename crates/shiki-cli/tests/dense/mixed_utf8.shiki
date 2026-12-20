@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let a = [65, 66, 67]
+  println(Bytes.from_utf8(a).unwrap())
+  println(Bytes.from_utf8("ABC").len())
+  println(Bytes.from_utf8([256]).is_err() && Bytes.from_utf8([192, 128]).is_err())
+}

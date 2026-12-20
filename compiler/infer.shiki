@@ -1706,6 +1706,15 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     return Ok((st, Ty.TyDeque(item)))
   }
   let q = resolve.value_name(st.g, st.m, n.text)
+  // Edition 2026 also decodes integer arrays with Bytes.from_utf8.
+  // Resolve the owner first, then record the chosen declaration for Core.
+  if q == "std.octets.Bytes@from_utf8" && written.is_empty() && args.len() == 1 && argument(st, args[0]) == None {
+    let (st, input) = expr(st, args[0])?
+    let target = match res(st, input) { Ty.TyArray(_) => "std.octets.decode_array", _ => q }
+    let f = st.g.functions.get(target).unwrap()
+    let st = unify_at(st, f.params[0], input, st.arena[args[0]].span)?
+    return Ok((define(st, loc(st, n.span), f.decl), if input == Ty.TyNever { Ty.TyNever } else { f.result }))
+  }
   let sig = st.g.functions.get(q)
   // `I128.from(v)`: the built-in `From` conversion of a scalar (the trait
   // based conversions are checked with the traits, ADR 0294).

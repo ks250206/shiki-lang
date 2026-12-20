@@ -22,7 +22,7 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
       b = project(b, 0);
       continue;
     }
-    if (a.kind == ARRAY || a.kind == RECORD || a.kind == VARIANT) {
+    if (a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
       if (top == cap) {
         cap = cap ? 2 * cap : 8;
         Pair *next = realloc(stack, cap * sizeof(Pair));

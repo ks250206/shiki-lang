@@ -50,10 +50,10 @@ fn requires_host(tree: ast.Program) -> Bool {
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  await gather(entry, docs, Map.new(), false, false, false, true)
+  await gather(entry, docs, Map.new(), false, false, true)
 }
 
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, checking: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
   let cache = caching && await incremental.request(["enabled"]) == "yes"
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
@@ -62,7 +62,6 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
   let mut seen: Map[String, String] = Map.new()
   let mut host_syntax = false
-  let mut check_bytes = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
     let bundled = key.starts_with("std.")
@@ -81,9 +80,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
       }
-      // A byte program must see the same nominal type in portable
-      // signatures during check as it does during native and WASI builds.
-      let portable = providers || key == "std.octets" || check_bytes && ["std.bytes", "std.compress", "std.image", "std.wire"].contains(key)
+      // These portable modules share std.octets, including when a byte
+      // value is only inferred or reaches the entry through a dependency.
+      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire"].contains(key)
       let source = if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
@@ -112,7 +111,6 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       // The resolver appends the hidden import after the written ones.
       // Push it first on the DFS stack to keep source and module ids equal.
       if key != "std.octets" && resolve.uses_octets(source) {
-        if checking && !bundled { check_bytes = true }
         pending = pending.push(("std.octets", dir))
       }
       if entry != "-" {
@@ -487,10 +485,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let source = await testing.directory(root, primary)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
-      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false, false, true)?
+      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false, true)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, false, false, false, true)?
+      await gather(graph.entry, Map.new(), graph.roots, false, false, true)?
     }
     if targets == "native" && (await extended_host(package)) {
       return Ok(())
@@ -502,9 +500,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
       }
     }
-    // Test harnesses compile directly from the checked package. Link the
-    // same hidden kernels as build/run before lowering these test bodies.
-    let package = if package.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
+    // Tests lower once, without the build/run prelude retry. Include the
+    // collection and Result methods used by byte APIs and parallel kernels.
+    let package = if package.sources.iter().any(fn(pair: (String, String)) { pair.0 == "std.octets" || testing.uses_parallel(pair.1) }) {
       let lib = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
     } else { package }
@@ -652,8 +650,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let root = parent(entry)
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
-    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, true, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "check", action == "run" || backend == "gpu", !library)? }
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false, true)?
+  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }

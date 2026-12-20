@@ -124,7 +124,8 @@ int64_t shiki_rt_word(Frame *f, U id, U method) {
 }
 const int64_t *shiki_rt_seq(Frame *f, U id, size_t *len, size_t *stride) {
   Slot v = f->slots[id];
-  *len = v.u.len;
+  // The speculative word-at-a-time sum must fall back to normal indexing.
+  *len = v.kind == BYTE_ARRAY ? 0 : v.u.len;
   *stride = sizeof(Slot);
   return (const int64_t *)v.ptr;
 }
@@ -169,6 +170,11 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   // ADR 0342. A view owns a reference to the allocation, and ptr may
   // start inside it. No operation resizes a shared allocation.
   case 109: case 110: case 119: {
+    if (op == 119 && a.kind == BYTE_ARRAY) {
+      *out = retain(f, a);
+      out->kind = OCTETS;
+      return 0;
+    }
     size_t len = op == 119 ? a.u.len : (size_t)x;
     if (len > INT32_MAX) goto oom;
     h = allocate(f, len, 1);
@@ -178,7 +184,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (op == 110) h->text_len = 0;
     if (op == 119)
       for (size_t i = 0; i < len; i++)
-        bytes[i] = (unsigned char)((const Slot *)a.ptr)[i].word;
+        bytes[i] = (unsigned char)array_item(a, i).word;
     *out = zero;
     out->kind = OCTETS;
     out->owner = h;
@@ -242,19 +248,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->kind = op == 116 ? OCTETS : TEXT;
     return 0;
   case 118:
-    h = allocate(f, a.u.len, sizeof(Slot));
-    if (!h) goto oom;
-    h->len = a.u.len;
-    h->depth = 1;
-    for (size_t i = 0; i < h->len; i++) {
-      h->fields[i].kind = INTEGER;
-      h->fields[i].word = ((const unsigned char *)a.ptr)[i];
-    }
-    *out = zero;
-    out->kind = ARRAY;
-    out->owner = h;
-    out->ptr = h->fields;
-    out->u.len = h->len;
+    *out = retain(f, a);
+    out->kind = BYTE_ARRAY;
     return 0;
 #ifdef SHIKI_PROVIDERS
   case 120: {
@@ -285,7 +280,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (!input) goto oom;
     U status = 0;
     for (size_t i = 0; i < a.u.len; ++i) {
-      int64_t byte = ((const Slot *)a.ptr)[i].word;
+      int64_t byte = array_item(a, i).word;
       if ((uint64_t)byte > 255) status = 1;
       input[i] = (unsigned char)byte;
     }
@@ -330,12 +325,16 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     size_t left = op == TEXT ? (size_t)s->imm : a.u.len,
            right = op == 20 ? b.u.len : 0;
     *out = zero;
+    if (op == 21 && a.kind == BYTE_ARRAY) {
+      *out = retain(f, a);
+      return 0;
+    }
     if (op == 21 && a.kind == ARRAY) {
       h = allocate(f, left, sizeof(Slot));
       if (!h)
         goto oom;
       for (size_t i = 0; i < left; i++)
-        h->fields[i] = retain(f, ((const Slot *)a.ptr)[i]);
+        h->fields[i] = retain(f, array_item(a, i));
       h->depth = depth(a);
       h->len = left;
       out->kind = ARRAY;
@@ -440,7 +439,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 15:
     if ((uint64_t)y >= a.u.len)
       goto bounds;
-    *out = retain(f, ((const Slot *)a.ptr)[y]);
+    *out = retain(f, array_item(a, (size_t)y));
     return 0;
   case 16: {
     size_t len = length(a);
@@ -452,7 +451,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     size_t lo = offset(a, (size_t)y), hi = offset(a, (size_t)c.word);
     *out = retain(f, a);
-    out->ptr = (const char *)a.ptr + lo * (a.kind == TEXT ? 1 : sizeof(Slot));
+    out->ptr = (const char *)a.ptr + lo * (a.kind == ARRAY ? sizeof(Slot) : 1);
     out->u.len = hi - lo;
     return 0;
   }
@@ -468,8 +467,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       goto deep;
     n = a.u.len + (size_t)push;
     h = a.owner;
-    int rescan = !push && d < h->depth && depth(h->fields[at]) + 1 == h->depth;
-    if (s->imm && unique(h)) {
+    int rescan = a.kind == ARRAY && !push && d < h->depth && depth(h->fields[at]) + 1 == h->depth;
+    if (a.kind == ARRAY && s->imm && unique(h)) {
       if (n > h->capacity) {
         size_t cap = n + n / 2;
         if (cap < n || cap > SIZE_MAX / sizeof(Slot))
@@ -492,7 +491,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         goto oom;
       for (size_t i = 0; i < a.u.len; i++)
         if (i != at)
-          h->fields[i] = retain(f, a.owner->fields[i]);
+          h->fields[i] = retain(f, array_item(a, i));
       h->depth = depth(a);
     }
     h->fields[at] = moves && moves[s->n - 1] ? take(&r[s->ids[s->n - 1]])
@@ -674,7 +673,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       memcpy(bytes, (const unsigned char *)a.ptr + y, len);
     } else {
       for (size_t i = 0; i < len; ++i)
-        bytes[i] = (unsigned char)((const Slot *)a.ptr)[i].word;
+        bytes[i] = (unsigned char)array_item(a, i).word;
     }
     *out = zero;
     out->kind = TEXT;

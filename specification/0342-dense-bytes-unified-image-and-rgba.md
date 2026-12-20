@@ -4,10 +4,10 @@ Accepted for v0.8.0, phase 11.1, issue #559.
 
 ## Context
 
-An `Array[Int]` stores each integer in a 64-bit word. An RGB figure with
-nine million pixels therefore uses 216 MB for its samples. Every call to
-an array-based codec also has to check the byte range. A dense payload
-uses 27 MB for the same figure and establishes the range at construction.
+An RGB figure with nine million pixels has 27 million samples. Storing
+each sample in a 64-bit word uses 216 MB. The native runtime's general
+48-byte slots would take 1,296 MB. A dense payload uses 27 MB and
+establishes the byte range at construction.
 
 ## Byte values and ownership
 
@@ -32,6 +32,15 @@ copies the surrounding bytes. `clear` returns an empty builder.
 | JavaScript | A `Uint8Array` and `subarray` views. A builder tracks the end of the longest published prefix. |
 | WasmGC and WASI | A mutable packed i8 array with unsigned reads. Slices use `array.copy`. A builder uses the final four bytes of its allocation to track the published length. WASI copies packets into the provider's private linear memory at the call boundary. |
 
+`Bytes.to_array()` exposes the same payload as an immutable `Array[Int]`
+view in constant time and space. Indexing widens a single unsigned byte
+to an integer. Updating the array produces independent storage and
+supports integers outside the byte range. The native runtime tags the
+view separately from arrays of slots. JavaScript uses a proxy over an
+empty array to read from a `Uint8Array`. In WasmGC and WASI programs that
+create views, an integer array reference can hold a packed i8 array or a
+regular i64 array. Reads and copies select the corresponding operation.
+
 The one-byte footprint refers to the payload. Headers, offsets and unused
 builder capacity are separate. The storage tests check the allocation,
 sharing of slices, reuse of reserved capacity and detachment after freezing.
@@ -40,11 +49,14 @@ sharing of slices, reuse of reserved capacity and detachment after freezing.
 
 The public declarations live in `std.bytes`. The CLI qualifies unresolved
 names before the frozen Stage 0 checker runs. A local type or selected
-import takes precedence. The Stage 0 adapter distinguishes the legacy
-`Bytes.from_utf8(Array[Int])` leaf from the new `Bytes.from_utf8(String)`
+import takes precedence. Qualified constructors such as `bytes.Bytes.empty()`
+still refer to the imported type. Both frontends distinguish the legacy
+`Bytes.from_utf8(Array[Int])` decoder from the `Bytes.from_utf8(String)`
 constructor by argument type. The self-hosted compiler loads the shared
-declarations as a private `std.octets` module. It preserves depth-first
-source order even if a program shadows both names. Core represents
+declarations as a private `std.octets` module. All targets use the same
+types in `std.bytes`, `std.compress`, `std.image` and `std.wire`, even if
+the source only uses inferred byte values. The compiler preserves
+depth-first source order even if a program shadows both names. Core represents
 storage as `Octets` (binary tag 16) and uses `dense.*` intrinsics.
 
 Edition 2026 array functions retain their signatures. The byte-oriented
@@ -63,11 +75,12 @@ dimensions and the exact data length. Rows start at the upper left,
 with interleaved samples and no padding. Gray8 uses one byte, Gray16
 uses a little-endian unsigned 16-bit sample, Rgb8 and Rgba8 use channel
 order RGB and RGBA, and F32 uses a single little-endian IEEE binary32
-sample. The `data` field holds the bytes. The `pixels` field preserves
-the array API. The evaluator shares the dense storage until mutation.
-Backends that materialize the compatibility array pay for that extra
-allocation. Three-field RGB literals go through a record adapter to
-preserve field evaluation order.
+sample. The `data` field holds the bytes. For every format, `from_bytes`
+sets `pixels` to the shared integer array view of those same bytes.
+For Rgb8, `pixels` preserves the Edition 2026 RGB channel indexing.
+For Gray16 and F32, each element is one byte of a multi-byte sample.
+Three-field RGB literals go through a record adapter to preserve field
+evaluation order.
 
 `with_dpi(x, y)` accepts positive finite values. Both axes default to
 zero for unknown resolution, in which case `size_mm()` yields `None`.

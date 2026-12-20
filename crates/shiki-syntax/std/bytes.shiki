@@ -393,9 +393,6 @@ pub fn from_u8(data: Array[U8]) -> Array[Int] {
 // The array compatibility view shares the packed storage in the evaluator.
 pub fn from_array(xs: Array[Int]) -> Result[Bytes, String] { checked_array(xs) }
 
-pub fn hex_bytes(data: Bytes) -> Result[String, String] { hex(data.to_array()) }
-pub fn from_hex_bytes(text: String) -> Result[Bytes, String] { checked_array(from_hex(text)?) }
-
 pub fn base64_bytes(data: Bytes) -> Result[String, String] { base64(data.to_array()) }
 pub fn from_base64_bytes(text: String) -> Result[Bytes, String] { checked_array(from_base64(text)?) }
 
@@ -403,6 +400,46 @@ pub fn base64url_bytes(data: Bytes) -> Result[String, String] { base64url(data.t
 pub fn from_base64url_bytes(text: String) -> Result[Bytes, String] { checked_array(from_base64url(text)?) }
 
 // ADR 0342. Dense byte algorithms.
+fn nibble(x: Int) -> Result[Int, String] {
+  if x >= 48 && x <= 57 {
+    return Ok(x - 48)
+  }
+  if x >= 65 && x <= 70 {
+    return Ok(x - 55)
+  }
+  if x >= 97 && x <= 102 {
+    return Ok(x - 87)
+  }
+  Err("invalid hexadecimal digit")
+}
+
+pub fn hex_bytes(data: Bytes) -> Result[String, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  let digits = from_string("0123456789abcdef")
+  let mut out = buffer(data.len() * 2)
+  for i in 0..<data.len() {
+    let b = data.at(i)
+    out = out.push(digits.at(b / 16))?.push(digits.at(b % 16))?
+  }
+  out.to_bytes().to_utf8()
+}
+
+pub fn from_hex_bytes(text: String) -> Result[Bytes, String] {
+  let data = from_string(text)
+  if data.len() % 2 != 0 || data.len() > 33554432 {
+    return Err("invalid hex length")
+  }
+  let mut out = buffer(data.len() / 2)
+  for i in 0..<(data.len() / 2) {
+    let a = nibble(data.at(i * 2))?
+    let b = nibble(data.at(i * 2 + 1))?
+    out = out.push(16 * a + b)?
+  }
+  Ok(out.to_bytes())
+}
+
 pub fn slice_bytes(data: Bytes, start: Int, end: Int) -> Result[Bytes, String] { data.slice(start, end) }
 
 pub fn starts_with_bytes(data: Bytes, prefix: Bytes) -> Bool {
@@ -626,8 +663,7 @@ impl Bytes {
   }
   pub fn at(self: Self, index: Int) -> Int {
     if index < 0 || index >= self.len() {
-      let empty: Array[Int] = []
-      return empty[index]
+      return dense_array(self.raw)[index]
     }
     dense_at(self.raw, index)
   }
@@ -721,6 +757,14 @@ impl ByteBuf {
 }
 
 fn is_cont(b: Int) -> Bool { b >= 128 && b <= 191 }
+
+// Edition 2026 Bytes.from_utf8(Array[Int]) has a 16 MiB input limit.
+fn decode_array(data: Array[Int]) -> Result[String, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  decode(checked_array(data)?)
+}
 
 fn decode(data: Bytes) -> Result[String, String] {
   let n = data.len()

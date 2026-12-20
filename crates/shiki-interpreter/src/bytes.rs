@@ -188,12 +188,28 @@ pub fn install(program: &mut shiki_syntax::Program, sources: &[(String, String)]
                 e.kind = E::Call(function, vec![record]);
             }
             if let E::Method(owner, m, args) = &mut e.kind
-                && matches!(&owner.kind,E::Var(n) if n.text=="ByteBuf")
-                && resolve(m.span.file, "ByteBuf") == "std::bytes::ByteBuf"
-                && matches!(m.text.as_str(), "new" | "with_capacity" | "from_bytes")
+                && let E::Var(receiver) = &owner.kind
+                && let Some(target) = match receiver.text.as_str() {
+                    "ByteBuf"
+                        if resolve(m.span.file, "ByteBuf") == "std::bytes::ByteBuf"
+                            && matches!(
+                                m.text.as_str(),
+                                "new" | "with_capacity" | "from_bytes"
+                            ) =>
+                    {
+                        Some(format!("std::bytes::ByteBuf@{}", m.text))
+                    }
+                    // Qualified calls are already linked, independently of
+                    // a local type or selected import named Bytes.
+                    "std::bytes::Bytes" if m.text == "from_utf8" => {
+                        ambiguous = true;
+                        Some("std::bytes::Bytes@from_text".into())
+                    }
+                    _ => None,
+                }
             {
                 let name = Name {
-                    text: format!("std::bytes::ByteBuf@{}", m.text),
+                    text: target,
                     public: false,
                     span: Span {
                         end: m.span.end,
@@ -229,7 +245,10 @@ pub fn install(program: &mut shiki_syntax::Program, sources: &[(String, String)]
     }
     // The original Edition 2026 leaf has the inverse signature. Resolve
     // only an Array[Int] mismatch at this exact argument, including locals.
-    if ambiguous {
+    // The seed can stop at the first error in a compound expression.
+    // Retry only after permanently resolving at least one more call.
+    while ambiguous {
+        ambiguous = false;
         let errors = crate::diagnostics(program);
         for f in crate::simd::all_functions_mut(program) {
             crate::simd::walk(&mut f.body, &mut |e| {
@@ -241,6 +260,7 @@ pub fn install(program: &mut shiki_syntax::Program, sources: &[(String, String)]
                     })
                 {
                     n.name.text = "Bytes.from_utf8".into();
+                    ambiguous = true;
                 }
             });
         }

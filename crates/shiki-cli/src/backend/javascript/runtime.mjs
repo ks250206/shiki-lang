@@ -805,6 +805,21 @@ function assignPlace(value, path, item, span) {
   return array(copy, span);
 }
 function updateRecord(base, fields, span) { return record(base.name, { ...base.fields, ...fields }, span); }
+// An immutable Array[Int] view. Array methods use HasProperty as well
+// as Get. Keep the target empty so even a large view allocates no slots.
+// The normal update path slices the view into a fresh writable array.
+function byteArrayView(bytes) {
+  const index = key => typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < bytes.length;
+  return new Proxy([], {
+    get(target, key, receiver) {
+      if (key === "length") return bytes.length;
+      if (key === depth) return 1;
+      if (index(key)) return BigInt(bytes[key]);
+      return Reflect.get(target, key, receiver);
+    },
+    has(target, key) { return index(key) || Reflect.has(target, key); },
+  });
+}
 // ADR 0342. A builder owns the suffix after the last published prefix.
 // A saved prefix can be extended independently of its descendants.
 function denseBytes(op, [a, b, c], span) {
@@ -853,7 +868,7 @@ function denseBytes(op, [a, b, c], span) {
     }
     case "dense.utf8": return new TextEncoder().encode(a);
     case "dense.text": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
-    case "dense.array": return array(Array.from(a, BigInt), span);
+    case "dense.array": return byteArrayView(a);
     case "dense.pack": return Uint8Array.from(a, Number);
     default: throw new Error("unsupported byte operation " + op);
   }

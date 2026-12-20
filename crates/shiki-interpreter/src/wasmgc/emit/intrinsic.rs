@@ -1315,7 +1315,7 @@ impl Body<'_> {
                 I32Const(0),
                 LocalGet(0),
                 LocalGet(1),
-                ArrayGet(arr_idx),
+                self.array_read(arr_idx),
                 Call(host_arg),
                 LocalGet(1),
                 I32Const(1),
@@ -1342,7 +1342,16 @@ impl Body<'_> {
         let (f, slot) = self.reserve_helper(
             vec![],
             vec![arr_val],
-            vec![(1, nullable(arr_val)), (2, I32)],
+            vec![
+                (
+                    1,
+                    ValType::Ref(RefType {
+                        nullable: true,
+                        heap_type: HeapType::Concrete(arr_idx),
+                    }),
+                ),
+                (2, I32),
+            ],
         );
         self.extra.named.insert(NAME, f);
         self.fill(
@@ -1577,7 +1586,8 @@ impl Body<'_> {
                     RefAsNonNull,
                 ]
             }
-            N::DensePack | N::DenseArray => {
+            N::DenseArray => vec![LocalGet(0)],
+            N::DensePack => {
                 let dst = self.table.index(&result).unwrap();
                 let src = self.table.index(&args[0]).unwrap();
                 locals = vec![(1, nullable(out)), (1, I32)];
@@ -1598,11 +1608,7 @@ impl Body<'_> {
                     LocalGet(0),
                     LocalGet(2),
                 ];
-                if i == N::DensePack {
-                    o.extend([ArrayGet(src), I32WrapI64]);
-                } else {
-                    o.extend([ArrayGetU(src), I64ExtendI32U]);
-                }
+                o.extend([self.array_read(src), I32WrapI64]);
                 o.extend([
                     ArraySet(dst),
                     LocalGet(2),
@@ -1734,7 +1740,7 @@ impl Body<'_> {
                 LocalGet(2),
                 LocalGet(0),
                 LocalGet(2),
-                ArrayGet(a),
+                self.array_read(a),
                 I32WrapI64,
                 ArraySet(s),
                 LocalGet(2),
@@ -1798,7 +1804,7 @@ impl Body<'_> {
                 ]
             }
             IrTy::Array(e) => {
-                let mut ops = vec![LocalGet(v), LocalGet(k), ArrayGet(idx)];
+                let mut ops = vec![LocalGet(v), LocalGet(k), self.array_read(idx)];
                 if self.table.index(e).is_some() {
                     ops.push(RefAsNonNull);
                 }
@@ -1813,7 +1819,7 @@ impl Body<'_> {
                     read(idx, 1),
                     LocalGet(k),
                     I32Add,
-                    ArrayGet(arr),
+                    self.array_read(arr),
                 ];
                 if self.table.index(e).is_some() {
                     ops.push(RefAsNonNull);

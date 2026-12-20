@@ -358,7 +358,8 @@ impl Emitter<'_> {
                 v(args[0]),
                 op.xid_bit().unwrap()
             ),
-            Op::Handle(..) | Op::Intrinsic(..) | Op::Literal(Literal::F64(_)) => {
+            Op::Literal(Literal::F64(bits)) => format!("floatFromBits({}n)", *bits as i64),
+            Op::Handle(..) | Op::Intrinsic(..) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core JS operation",

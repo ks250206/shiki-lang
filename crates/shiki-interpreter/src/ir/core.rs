@@ -448,7 +448,7 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
         match t {
             IrTy::Octets => !JS && !NATIVE,
             IrTy::Tensor(..) => true,
-            IrTy::F64 => !NATIVE && !bootstrap,
+            IrTy::F64 => !NATIVE && !JS && !bootstrap,
             IrTy::Char => false,
             IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE, JS>(t, bootstrap),
             IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => {
