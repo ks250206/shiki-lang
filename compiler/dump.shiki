@@ -244,6 +244,7 @@ pub fn ty(t: ir.Ty) -> String {
     ir.Ty.Bool => "Bool",
     ir.Ty.String => "String",
     ir.Ty.Octets => "Octets",
+    ir.Ty.F32 => "F32",
     ir.Ty.F64 => "F64",
     ir.Ty.Char => "Char",
     ir.Ty.StrView => "StrView",

@@ -276,6 +276,7 @@ impl Body<'_> {
             N::F64Sub => binary(self, F64Sub),
             N::F64Mul => binary(self, F64Mul),
             N::F64Div => binary(self, F64Div),
+            N::F64ToF32 => self.put([arg(self, 0), F32DemoteF64, F64PromoteF32]),
             N::F64Neg => self.put([arg(self, 0), F64Neg]),
             N::F64Abs => self.put([arg(self, 0), F64Abs]),
             N::F64Sqrt => self.put([arg(self, 0), F64Sqrt]),
@@ -1427,14 +1428,19 @@ impl Body<'_> {
                     LocalGet(0),
                     LocalGet(0),
                     F64Ne,
-                    LocalGet(1),
-                    LocalGet(0),
-                    if i == N::F64Min { F64Lt } else { F64Gt },
-                    I32Or,
                     If(BlockType::Result(F64)),
                     LocalGet(1),
                     Else,
+                    LocalGet(1),
+                    LocalGet(1),
+                    F64Ne,
+                    If(BlockType::Result(F64)),
                     LocalGet(0),
+                    Else,
+                    LocalGet(0),
+                    LocalGet(1),
+                    if i == N::F64Min { F64Min } else { F64Max },
+                    End,
                     End,
                 ],
             ),
@@ -1849,7 +1855,7 @@ impl Body<'_> {
         Ok(match (t, eq) {
             (IrTy::Int, true) => vec![I64Eq],
             (IrTy::Unit | IrTy::Bool | IrTy::Char, true) => vec![I32Eq],
-            (IrTy::F64, true) => vec![F64Eq],
+            (IrTy::F32 | IrTy::F64, true) => vec![F64Eq],
             _ => {
                 let f = if eq {
                     self.equal(t, span)?
@@ -1979,7 +1985,7 @@ impl Body<'_> {
             ]
         };
         match t {
-            IrTy::Int | IrTy::Unit | IrTy::Bool | IrTy::Char | IrTy::F64 if eq => {
+            IrTy::Int | IrTy::Unit | IrTy::Bool | IrTy::Char | IrTy::F32 | IrTy::F64 if eq => {
                 o.extend([LocalGet(0), LocalGet(1)]);
                 o.extend(self.compare_parts(t, span, true)?);
             }
@@ -1987,7 +1993,7 @@ impl Body<'_> {
             IrTy::Unit | IrTy::Bool | IrTy::Char => o.extend(scalar_order(I32LtU, I32GtU)),
             // The evaluator's `cmp_f64`: NaNs last and equal, then the
             // numeric order with -0 before +0.
-            IrTy::F64 => {
+            IrTy::F32 | IrTy::F64 => {
                 let nan = |x: u32| [LocalGet(x), LocalGet(x), F64Ne];
                 let sign = |x: u32| {
                     [

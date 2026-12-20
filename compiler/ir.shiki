@@ -124,6 +124,8 @@ pub enum Ty {
   String,
   // IEEE 754 binary64 and Unicode scalar values (ADR 0288).
   F64,
+  // A rounded F64 scalar with binary32 collection storage (ADR 0343).
+  F32,
   Char,
   Param(Int),
   Adt(Int, Array[Ty]),
@@ -509,6 +511,8 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
 // verifier uses the same types after substituting tuple and Result ADTs.
 pub fn scientific_signatures() -> Array[(String, String)] {
   [
+    ("Linear.eig", "fn(Int, Array[F64], Bool) -> Result[(Array[F64], Array[F64], Array[F64], Array[F64]), String]"),
+    ("Linear.svd", "fn(Int, Int, Array[F64]) -> Result[(Array[F64], Array[F64], Array[F64]), String]"),
     ("Linear.solve", "fn(Array[Int], Array[F64], Array[Int], Array[F64]) -> Result[Array[F64], String]"),
     ("Linear.least_squares", "fn(Array[Int], Array[F64], Array[Int], Array[F64]) -> Result[Array[F64], String]"),
     ("Cnn.batch", "fn(Int, Array[Int], Array[F64]) -> Result[Unit, String]"),
@@ -919,6 +923,8 @@ fn ty(ts: Array[Tok], i: Int) -> Result[(Ty, Int), String] {
     return Ok((Ty.String, next))
   } else if w == "Octets" {
     return Ok((Ty.Octets, next))
+  } else if w == "F32" {
+    return Ok((Ty.F32, next))
   } else if w == "F64" {
     return Ok((Ty.F64, next))
   } else if w == "Char" {

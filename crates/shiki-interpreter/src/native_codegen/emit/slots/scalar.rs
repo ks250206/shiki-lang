@@ -11,6 +11,7 @@ const SLOTS: i64 = 32;
 const STRIDE: i64 = 48;
 const KIND: i32 = 8;
 const BYTE_ARRAY: i64 = 16;
+const FLOAT32: i64 = 122;
 const OWNER: i32 = 24;
 const PTR: i32 = 32;
 const LEN: i32 = 40;
@@ -35,6 +36,7 @@ pub(super) fn registers(
                 Repr::Number(Scalar::U8) => (I64, 2),
                 Repr::Number(Scalar::U32) => (I64, 35),
                 Repr::Number(Scalar::F64) => (F64, 79),
+                Repr::Number(Scalar::F32) => (F64, FLOAT32),
                 _ => return None,
             };
             Some((
@@ -81,7 +83,9 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Some(&reg) = self.regs.get(&id) {
             let value = self.load(id, 0, reg.ty);
             self.body.b.def_var(reg.var, value);
-            self.synced.insert(id);
+            if reg.kind != FLOAT32 {
+                self.synced.insert(id);
+            }
         }
     }
 
@@ -354,6 +358,8 @@ impl<M: Module> Slots<'_, '_, M> {
                 let (x, y) = (self.read(x), self.read(y));
                 self.compare(c, x, y)
             }
+            // Float buffers may use a four- or eight-byte physical stride.
+            Op::Index(..) if reg.ty == F64 => return Ok(None),
             Op::Index(x, index) => self.indexed(i, x, index, reg.ty, failure)?,
             Op::Intrinsic(Intrinsic::StrByte, ref args) => {
                 self.indexed(i, args[0], args[1], reg.ty, failure)?
@@ -370,7 +376,8 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::ByteLength(x) => self.load(x, LEN, I64),
             Op::Field(x, k) | Op::Capture(x, k) => {
                 let fields = self.load(x, PTR, I64);
-                let field = self.body.b.ins().iadd_imm_s(fields, STRIDE * k.0 as i64);
+                let stride = if self.complex.contains(&x) { 8 } else { STRIDE };
+                let field = self.body.b.ins().iadd_imm_s(fields, stride * k.0 as i64);
                 self.body
                     .b
                     .ins()

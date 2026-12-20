@@ -1,0 +1,341 @@
+// ADR 0343. Shared elementary operations for the host and Core backends.
+pub fn complex_zero() -> Complex[F64] { Complex(0.0, 0.0) }
+pub fn complex_one() -> Complex[F64] { Complex(1.0, 0.0) }
+pub fn complex_i() -> Complex[F64] { Complex(0.0, 1.0) }
+pub fn complex_from_real(x: F64) -> Complex[F64] { Complex(x, 0.0) }
+pub fn complex_from_imag(y: F64) -> Complex[F64] { Complex(0.0, y) }
+fn complex_component(magnitude: F64, factor: F64) -> F64 {
+  if factor == 0.0 && !magnitude.is_finite() && !magnitude.is_nan() { 0.0 } else { magnitude * factor }
+}
+pub fn complex_from_polar(r: F64, theta: F64) -> Complex[F64] { Complex(complex_component(r, theta.cos()), complex_component(r, theta.sin())) }
+pub fn complex_to_polar(z: Complex[F64]) -> (F64, F64) { (complex_abs(z), complex_arg(z)) }
+pub fn complex_norm_sq(z: Complex[F64]) -> F64 { z.real() * z.real() + z.imag() * z.imag() }
+pub fn complex_scale(z: Complex[F64], a: F64) -> Complex[F64] { Complex(a * z.real(), a * z.imag()) }
+pub fn complex_inv(z: Complex[F64]) -> Complex[F64] { complex_divide(complex_one(), z) }
+
+// Normalize before forming the denominator, even for subnormal inputs.
+pub fn complex_divide(z: Complex[F64], w: Complex[F64]) -> Complex[F64] {
+  let s = w.real().abs().max(w.imag().abs())
+  if s == 0.0 {
+    return Complex(z.real() / s, z.imag() / s)
+  }
+  let x = w.real() / s
+  let y = w.imag() / s
+  let d = x * x + y * y
+  let a = z.real() / d
+  let b = z.imag() / d
+  Complex((a * x + b * y) / s, (b * x - a * y) / s)
+}
+
+fn complex_near(a: F64, b: F64, rtol: F64, atol: F64) -> Bool {
+  a == b || (a.is_finite() && b.is_finite() && (a - b).abs() <= atol + rtol * a.abs().max(b.abs()))
+}
+
+fn complex_log_one_plus(x: F64) -> F64 {
+  let u = 1.0 + x
+  if u == 1.0 { x } else { u.ln() * (x / (u - 1.0)) }
+}
+
+pub fn complex_add(z: Complex[F64], w: Complex[F64]) -> Complex[F64] { Complex(z.real() + w.real(), z.imag() + w.imag()) }
+pub fn complex_sub(z: Complex[F64], w: Complex[F64]) -> Complex[F64] { Complex(z.real() - w.real(), z.imag() - w.imag()) }
+pub fn complex_mul(z: Complex[F64], w: Complex[F64]) -> Complex[F64] { Complex(z.real() * w.real() - z.imag() * w.imag(), z.real() * w.imag() + z.imag() * w.real()) }
+pub fn complex_neg(z: Complex[F64]) -> Complex[F64] { Complex(-z.real(), -z.imag()) }
+pub fn complex_conj(z: Complex[F64]) -> Complex[F64] { Complex(z.real(), -z.imag()) }
+pub fn complex_is_finite(z: Complex[F64]) -> Bool { z.real().is_finite() && z.imag().is_finite() }
+pub fn complex_arg(z: Complex[F64]) -> F64 { z.imag().atan2(z.real()) }
+pub fn complex_abs(z: Complex[F64]) -> F64 { complex_length(z.real(), z.imag()) }
+fn complex_length(x: F64, y: F64) -> F64 {
+  let s = x.abs().max(y.abs())
+  if s == 0.0 || !s.is_finite() {
+    return s
+  }
+  let a = x / s
+  let b = y / s
+  s * (a * a + b * b).sqrt()
+}
+
+pub fn complex_approx_eq(a: Complex[F64], b: Complex[F64], rtol: F64, atol: F64) -> Bool {
+  complex_near(a.real(), b.real(), rtol, atol) && complex_near(a.imag(), b.imag(), rtol, atol)
+}
+
+/// Principal square root, avoiding cancellation and overflow in |z| + |x|.
+pub fn complex_sqrt(z: Complex[F64]) -> Complex[F64] {
+  let x = z.real()
+  let y = z.imag()
+  let s = x.abs().max(y.abs())
+  if s == 0.0 {
+    return complex_zero()
+  }
+  let a = x.abs() / s
+  let u = s.sqrt() * (0.5 * (complex_length(a, y / s) + a)).sqrt()
+  if x >= 0.0 { Complex(u, y / (2.0 * u)) } else {
+    Complex(y.abs() / (2.0 * u), if y < 0.0 { -u } else { u })
+  }
+}
+
+pub fn complex_exp(z: Complex[F64]) -> Complex[F64] { complex_from_polar(z.real().exp(), z.imag()) }
+pub fn complex_ln(z: Complex[F64]) -> Complex[F64] {
+  let s = z.real().abs().max(z.imag().abs())
+  let log_r = if s > 1.0e150 || (s > 0.0 && s < 1.0e-150) { s.ln() + complex_length(z.real() / s, z.imag() / s).ln() } else { complex_abs(z).ln() }
+  Complex(log_r, complex_arg(z))
+}
+pub fn complex_pow(z: Complex[F64], exponent: Complex[F64]) -> Complex[F64] {
+  if complex_abs(exponent) == 0.0 {
+    return complex_one()
+  }
+  if complex_abs(z) == 0.0 {
+    if exponent.real() > 0.0 {
+      return complex_zero()
+    }
+    if exponent.real() < 0.0 && exponent.imag() == 0.0 {
+      return complex_from_real(F64.INFINITY)
+    }
+    return Complex(F64.NAN, F64.NAN)
+  }
+  complex_exp(complex_mul(exponent, complex_ln(z)))
+}
+pub fn complex_pow_real(z: Complex[F64], exponent: F64) -> Complex[F64] {
+  complex_from_polar(complex_abs(z).pow(exponent), complex_arg(z) * exponent)
+}
+
+pub fn complex_sin(z: Complex[F64]) -> Complex[F64] {
+  Complex(complex_component(complex_real_cosh(z.imag()), z.real().sin()), complex_component(complex_real_sinh(z.imag()), z.real().cos()))
+}
+pub fn complex_cos(z: Complex[F64]) -> Complex[F64] {
+  Complex(complex_component(complex_real_cosh(z.imag()), z.real().cos()), -complex_component(complex_real_sinh(z.imag()), z.real().sin()))
+}
+pub fn complex_tan(z: Complex[F64]) -> Complex[F64] {
+  if z.imag().abs() > 20.0 {
+    return complex_from_imag(if z.imag() < 0.0 { -1.0 } else { 1.0 })
+  }
+  complex_divide(complex_sin(z), complex_cos(z))
+}
+pub fn complex_sinh(z: Complex[F64]) -> Complex[F64] { Complex(complex_component(complex_real_sinh(z.real()), z.imag().cos()), complex_component(complex_real_cosh(z.real()), z.imag().sin())) }
+pub fn complex_cosh(z: Complex[F64]) -> Complex[F64] { Complex(complex_component(complex_real_cosh(z.real()), z.imag().cos()), complex_component(complex_real_sinh(z.real()), z.imag().sin())) }
+pub fn complex_tanh(z: Complex[F64]) -> Complex[F64] { complex_mul(complex_tan(complex_mul(complex_i(), z)), complex_from_imag(-1.0)) }
+
+pub fn complex_asin(z: Complex[F64]) -> Complex[F64] {
+  let x = z.real().abs()
+  let y = z.imag().abs()
+  let r = complex_length(x + 1.0, y)
+  let s = complex_length(x - 1.0, y)
+  let a = (0.5 * r + 0.5 * s).max(1.0)
+  let angle = if a > 1.0e8 { z.real().atan2(y) } else {
+    let delta = if x < 1.0 { a - x } else if y == 0.0 { 0.0 } else {
+      0.5 * (y / (r + x + 1.0) + y / (s + (x - 1.0))) * y
+    }
+    z.real().atan2((delta * (a + x)).sqrt())
+  }
+  let magnitude = if y < 1.0e-150 && x < 1.0 { y / ((1.0 - x) * (1.0 + x)).sqrt() } else if a > 1.0e8 { a.ln() + 0.6931471805599453 } else {
+    let d = if x < 1.0 {
+      0.5 * (y * y / (r + (1.0 + x)) + y * y / (s + (1.0 - x)))
+    } else { 0.5 * (x - 1.0 + s + y * y / (r + x + 1.0)) }
+    complex_log_one_plus(d + (d * (a + 1.0)).sqrt())
+  }
+  Complex(angle, if z.imag() < 0.0 { -magnitude } else { magnitude })
+}
+
+pub fn complex_acos(z: Complex[F64]) -> Complex[F64] { complex_sub(complex_from_real(0.5 * 3.141592653589793), complex_asin(z)) }
+pub fn complex_atan(z: Complex[F64]) -> Complex[F64] {
+  let x = z.real()
+  let y = z.imag()
+  let b = y.abs()
+  let h = complex_length(x, 1.0 - b)
+  let angle = if x.abs().max(b) > 1.0e150 {
+    if x < 0.0 { -1.5707963267948966 } else { 1.5707963267948966 }
+  } else { 0.5 * (2.0 * x).atan2((1.0 - b) * (1.0 + b) - x * x) }
+  let m = if h < 1.0e-150 { 0.5 * (complex_length(x, 1.0 + b).ln() - h.ln()) } else { 0.25 * complex_log_one_plus((b / h) * (4.0 / h)) }
+  Complex(angle, if y < 0.0 { -m } else { m })
+}
+
+// The portable Wasm backend supplies exp. Keep small arguments away
+// from the subtraction of nearly equal exponentials.
+fn complex_real_sinh(x: F64) -> F64 {
+  if x.abs() < 0.01 {
+    let t = x * x
+    return x * (1.0 + t * (1.0 / 6.0 + t * (1.0 / 120.0 + t / 5040.0)))
+  }
+  let y = (0.5 * x.abs()).exp()
+  let v = (0.5 * y) * y - (0.5 / y) / y
+  if x < 0.0 { -v } else { v }
+}
+
+fn complex_real_cosh(x: F64) -> F64 {
+  let y = (0.5 * x.abs()).exp()
+  (0.5 * y) * y + (0.5 / y) / y
+}
+
+// Core FFT scratch space is interleaved, even for the real transforms.
+// The Wasm emitters can bulk-copy both boundary conversions (ADR 0343).
+fn complex_scratch(n: Int) -> Array[F64] {
+  let mut data: Array[F64] = []
+  for _ in 0..<n { data = data.push(0.0) }
+  data
+}
+fn complex_unpack(input: Array[Complex[F64]]) -> Array[F64] {
+  let mut data: Array[F64] = []
+  for z in input { data = data.push(z.real()).push(z.imag()) }
+  data
+}
+fn complex_pack(input: Array[F64]) -> Array[Complex[F64]] {
+  let mut out: Array[Complex[F64]] = []
+  for i in 0..<(input.len() / 2) { out = out.push(Complex(input[2 * i], input[2 * i + 1])) }
+  out
+}
+
+// A fresh copy keeps the input immutable during bit reversal and butterflies.
+fn complex_radix(input: Array[F64], inverse: Bool) -> Array[F64] {
+  let n = input.len() / 2
+  let mut xs = input.as_slice().to_array()
+  let mut j = 0
+  for i in 1..<n {
+    let mut bit = n / 2
+    while j >= bit {
+      j -= bit
+      bit = bit / 2
+    }
+    j += bit
+    if i < j {
+      for k in 0..<2 {
+        let tmp = xs[2 * i + k]
+        xs[2 * i + k] = xs[2 * j + k]
+        xs[2 * j + k] = tmp
+      }
+    }
+  }
+  let sign = if inverse { 1.0 } else { -1.0 }
+  let scale = if inverse { 0.5 } else { 1.0 }
+  let mut width = 2
+  while width <= n {
+    let half = width / 2
+    for k in 0..<half {
+      let angle = sign * 6.283185307179586 * (k * (n / width)).to_f64() / n.to_f64()
+      let wr = if k == 0 { 1.0 } else if 4 * k == width { 0.0 } else { angle.cos() }
+      let wi = if k == 0 { 0.0 } else if 4 * k == width { sign } else { angle.sin() }
+      let mut i = 2 * k
+      while i < 2 * n {
+        let ar = xs[i] * scale
+        let ai = xs[i + 1] * scale
+        let xr = xs[i + width] * scale
+        let xi = xs[i + width + 1] * scale
+        let br = wr * xr - wi * xi
+        let bi = wr * xi + wi * xr
+        xs[i] = ar + br
+        xs[i + 1] = ai + bi
+        xs[i + width] = ar - br
+        xs[i + width + 1] = ai - bi
+        i += 2 * width
+      }
+    }
+    width *= 2
+  }
+  xs
+}
+
+// Non-power-of-two lengths use a scaled chirp convolution. No workspace
+// escapes until its final write, including the two independent zero arrays.
+fn complex_transform(input: Array[F64], inverse: Bool, half: Bool) -> Result[Array[Complex[F64]], String] {
+  let n = input.len() / 2
+  let mut scale = 0.0
+  for x in input {
+    if !x.is_finite() {
+      return Err("non-finite FFT input")
+    }
+    scale = scale.max(x.abs())
+  }
+  let mut size = 1
+  while size < n { size *= 2 }
+  let mut out: Array[F64] = []
+  if size == n {
+    out = complex_radix(input, inverse)
+  } else {
+    out = complex_scratch(2 * n)
+    if scale != 0.0 {
+      size *= 2
+      let mut kernel = complex_scratch(2 * size)
+      let mut signal = complex_scratch(2 * size)
+      let sign = if inverse { 1.0 } else { -1.0 }
+      for k in 0..<n {
+        let phase = k * k % (2 * n)
+        let theta = sign * 3.141592653589793 * phase.to_f64() / n.to_f64()
+        let wr = theta.cos()
+        let wi = theta.sin()
+        let r = input[2 * k] / scale
+        let i = input[2 * k + 1] / scale
+        out[2 * k] = wr
+        out[2 * k + 1] = wi
+        signal[2 * k] = r * wr - i * wi
+        signal[2 * k + 1] = r * wi + i * wr
+        kernel[2 * k] = wr
+        kernel[2 * k + 1] = -wi
+        if k > 0 {
+          kernel[2 * (size - k)] = wr
+          kernel[2 * (size - k) + 1] = -wi
+        }
+      }
+      signal = complex_radix(signal, false)
+      kernel = complex_radix(kernel, false)
+      for k in 0..<size {
+        let i = 2 * k
+        let r = signal[i] * kernel[i] - signal[i + 1] * kernel[i + 1]
+        signal[i + 1] = signal[i] * kernel[i + 1] + signal[i + 1] * kernel[i]
+        signal[i] = r
+      }
+      signal = complex_radix(signal, true)
+      let divisor = if inverse { n.to_f64() } else { 1.0 }
+      for k in 0..<n {
+        let i = 2 * k
+        let r = out[i] * signal[i] - out[i + 1] * signal[i + 1]
+        out[i + 1] = (out[i] * signal[i + 1] + out[i + 1] * signal[i]) / divisor * scale
+        out[i] = r / divisor * scale
+      }
+    }
+  }
+  for x in out {
+    if !x.is_finite() {
+      return Err("non-finite FFT result")
+    }
+  }
+  if half {
+    out[1] = 0.0
+    if n % 2 == 0 { out[n + 1] = 0.0 }
+    return Ok(complex_pack(out.view(0, 2 * (n / 2 + 1)).to_array()))
+  }
+  Ok(complex_pack(out))
+}
+
+pub fn complex_fft(xs: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] {
+  if xs.len() < 1 || xs.len() > 65536 {
+    return Err("FFT length must be from 1 to 65536")
+  }
+  complex_transform(complex_unpack(xs), false, false)
+}
+pub fn complex_ifft(xs: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] {
+  if xs.len() < 1 || xs.len() > 65536 {
+    return Err("FFT length must be from 1 to 65536")
+  }
+  complex_transform(complex_unpack(xs), true, false)
+}
+pub fn complex_real_fft(xs: Array[F64], half: Bool) -> Result[Array[Complex[F64]], String] {
+  if xs.len() < 1 || xs.len() > 65536 {
+    return Err("FFT length must be from 1 to 65536")
+  }
+  let mut input = complex_scratch(2 * xs.len())
+  for k in 0..<xs.len() { input[2 * k] = xs[k] }
+  complex_transform(input, false, half)
+}
+pub fn complex_f32_fft(xs: Array[F32], half: Bool) -> Result[Array[Complex[F64]], String] {
+  if xs.len() < 1 || xs.len() > 65536 {
+    return Err("FFT length must be from 1 to 65536")
+  }
+  let mut input = complex_scratch(2 * xs.len())
+  for k in 0..<xs.len() { input[2 * k] = xs[k].to_f64() }
+  complex_transform(input, false, half)
+}
+
+// Preserve the same snapshot semantics as subscript assignment in Core.
+pub fn array_set[T](items: Array[T], index: Int, value: T) -> Array[T] {
+  let mut result = items
+  result[index] = value
+  result
+}

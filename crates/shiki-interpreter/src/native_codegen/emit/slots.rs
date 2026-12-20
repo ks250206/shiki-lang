@@ -34,6 +34,7 @@ struct Slots<'a, 'b, M> {
     rc: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
     synced: BTreeSet<ValueId>,
+    complex: BTreeSet<ValueId>,
 }
 impl<M: Module> Body<'_, '_, M> {
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
@@ -495,6 +496,21 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut data = vec![];
         let mut imm = 0;
         let op = match &i.op {
+            // The verifier fixes the dimensions at this site. Keep this
+            // descriptor with the slot, independent of the shared data owner.
+            Op::Intrinsic(op, _) if op.name().starts_with("tensor.") => {
+                data.extend(&op.name().as_bytes()["tensor.".len()..]);
+                data.push(0);
+                if let IrTy::Tensor(dtype, axes) = &i.result.ty {
+                    let axes = axes
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    data.extend(format!("Tensor[{dtype}, {axes}]\0").as_bytes());
+                }
+                121
+            }
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidStart, _) => 80,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidContinue, _) => 81,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphabetic, _) => 54,
@@ -598,7 +614,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 {
                     data.push(b'@');
                 }
-                if adt.item.name != shiki_syntax::TUPLE {
+                if adt.item.name == "@Complex" {
+                    data.extend(b"@Complex");
+                } else if adt.item.name != shiki_syntax::TUPLE {
                     data.extend(name.as_bytes());
                 }
                 data.push(0);
@@ -904,6 +922,19 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let mut s = Slots {
         regs,
         synced: BTreeSet::new(),
+        complex: f
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                b.params
+                    .iter()
+                    .chain(b.instructions.iter().map(|i| &i.result))
+            })
+            .filter_map(|d| {
+                matches!(&d.ty, IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex")
+                    .then_some(d.id)
+            })
+            .collect(),
         body,
         frame: local,
         rc: plan.rc_elision,

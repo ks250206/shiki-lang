@@ -103,6 +103,8 @@ pub fn method(t: Ty, name: String) -> Option[Ty] {
   }
   let a = types.parts(t)
   let out = match name {
+    "as_slice" => Ty.TySlice(Ty.TyF64),
+    "with_data" => return Some(types.function([Ty.TyArray(Ty.TyF64)], t)),
     "data" => Ty.TyArray(Ty.TyF64),
     "shape" => Ty.TyArray(Ty.TyInt),
     "sum" | "mean" | "max" => Ty.TyF64,

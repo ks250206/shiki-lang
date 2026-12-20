@@ -447,7 +447,8 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
     fn excluded<const NATIVE: bool, const JS: bool>(t: &IrTy, bootstrap: bool) -> bool {
         match t {
             IrTy::Octets => !JS && !NATIVE,
-            IrTy::Tensor(..) => true,
+            IrTy::Tensor(dtype, _) => !NATIVE || !matches!(dtype.as_str(), "F32" | "F64"),
+            IrTy::F32 => !NATIVE,
             IrTy::F64 => !NATIVE && !JS && !bootstrap,
             IrTy::Char => false,
             IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE, JS>(t, bootstrap),
@@ -502,7 +503,7 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
                     });
                 }
                 if matches!(i.op, Op::Handle(..))
-                    || matches!(i.op,Op::Intrinsic(op,_) if op.scientific())
+                    || matches!(i.op,Op::Intrinsic(op,_) if op.scientific() && !(NATIVE && op.name().starts_with("tensor.")))
                     || (!NATIVE
                         && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none() && !(JS && op.js_byte_helper())))
                 {

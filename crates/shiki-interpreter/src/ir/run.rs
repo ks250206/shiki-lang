@@ -191,7 +191,16 @@ pub fn prepare_main_with_config(
     checked: &Checked<'_>,
     config: &super::opt::OptConfig,
 ) -> Result<CoreMain, Unsupported> {
-    let lowered = super::lower_checked_to_core(checked)?;
+    let lowered = if checked
+        .program
+        .functions
+        .iter()
+        .any(|f| f.name.text == super::prelude::function("complex_one"))
+    {
+        super::lower_checked_to_core_with(checked, super::Extensions { tests: true })?
+    } else {
+        super::lower_checked_to_core(checked)?
+    };
     let core = match verify(&lowered) {
         Ok(verified) => match super::opt::optimize(&verified, config) {
             Ok((optimized, _)) => optimized,

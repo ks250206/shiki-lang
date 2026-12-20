@@ -32,7 +32,7 @@ pub(crate) const BYTE_LIMIT: usize = if cfg!(target_family = "wasm") {
 };
 
 pub(crate) fn byte_view(v: &V) -> Data<std::borrow::Cow<'_, [u8]>> {
-    if let V::Array(crate::array::Buffer::Dense(d), _) = v {
+    if let V::Array(crate::array::Buffer::Bytes(d), _) = v {
         if d.bytes().len() > BYTE_LIMIT {
             return Err("byte limit exceeded".into());
         }
@@ -46,7 +46,7 @@ pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {
     if xs.len() > BYTE_LIMIT {
         return Err("byte limit exceeded".into());
     }
-    if let crate::array::Buffer::Dense(d) = xs {
+    if let crate::array::Buffer::Bytes(d) = xs {
         return Ok(d.bytes().to_vec());
     }
     let mut out = Vec::with_capacity(xs.len());
@@ -75,7 +75,7 @@ pub(crate) fn fixed_bytes<const N: usize>(v: &V, len_err: &str) -> Data<[u8; N]>
         let _ = bytes(v)?;
         return Err(len_err.into());
     }
-    if let crate::array::Buffer::Dense(d) = xs {
+    if let crate::array::Buffer::Bytes(d) = xs {
         return Ok(d.bytes().try_into().expect("length checked above"));
     }
     let mut out = [0u8; N];

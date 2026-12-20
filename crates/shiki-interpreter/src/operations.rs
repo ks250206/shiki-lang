@@ -267,10 +267,11 @@ fn integer_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<
 /// A copy of `range` of an array, keeping packed storage packed.
 fn sub_array(xs: &Buffer, range: std::ops::Range<usize>, span: Span) -> Result<Value, Diagnostic> {
     Ok(match xs {
-        Buffer::Dense(d) => Value::Array(
-            Buffer::Dense(std::sync::Arc::new(d.slice(range.start, range.end))),
+        Buffer::Bytes(d) => Value::Array(
+            Buffer::Bytes(std::sync::Arc::new(d.slice(range.start, range.end))),
             1,
         ),
+        Buffer::Dense(p) => Value::Array(p.slice(range), 1),
         Buffer::Packed(p) => Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1),
         Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
         Buffer::Nullable(n) => Value::array(range.map(|i| n.item(i)).collect(), span)?,
@@ -371,7 +372,9 @@ fn floats(xs: &Buffer) -> std::borrow::Cow<'_, [u64]> {
                 .map(|v| v.float().expect("checked F64 array").to_bits())
                 .collect()
         }
-        Buffer::Dense(_) | Buffer::Nullable(_) => unreachable!("checked F64 array"),
+        Buffer::Bytes(_) | Buffer::Dense(_) | Buffer::Nullable(_) => {
+            unreachable!("checked F64 array")
+        }
     }
 }
 
@@ -2119,6 +2122,8 @@ pub trait Operations: Sized {
             (Value::Array(xs, _), "slice") => {
                 let index = |n: usize| usize::try_from(args[n].integer()).ok();
                 let sliced = match (index(0).zip(index(1)), xs) {
+                    (Some((start, end)), Buffer::Dense(p)) => (start <= end && end <= p.len())
+                        .then(|| Value::Array(p.slice(start..end), 1)),
                     (Some((start, end)), Buffer::Packed(p)) => p
                         .data
                         .get(start..end)
@@ -2143,7 +2148,9 @@ pub trait Operations: Sized {
                         Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1)
                     }
                     Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
-                    Buffer::Dense(_) | Buffer::Nullable(_) => sub_array(xs, range, span)?,
+                    Buffer::Bytes(_) | Buffer::Dense(_) | Buffer::Nullable(_) => {
+                        sub_array(xs, range, span)?
+                    }
                 }
             }
             (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, args, span)?,

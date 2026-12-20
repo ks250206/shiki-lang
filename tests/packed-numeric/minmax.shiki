@@ -1,0 +1,9 @@
+fn main() effects { Console } {
+  println(Complex(F64.NAN, F64.INFINITY).abs().is_infinite())
+  println(Complex(F64.INFINITY, F64.NAN).abs().is_infinite())
+  println(F64.NAN.max(1.0))
+  println((1.0).max(F64.NAN))
+  assert F64.NAN.min(1.0) == 1.0
+  assert (1.0).min(F64.NAN) == 1.0
+  assert F64.NAN.max(F64.NAN).is_nan()
+}

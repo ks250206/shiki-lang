@@ -15,6 +15,7 @@ fn key(t: Ty) -> String {
     Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyOption(_) => "Option",
     Ty.TyResult(_, _) => "Result",
+    Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
     Ty.TyNamed(n, args) => if n == types.TUPLE { n + args.len().to_string() } else { n },
     _ => "",
   }
@@ -87,6 +88,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     // is selected from the source type before lowering to these carriers.
     Ty.TyFixed(w) if table.library && w.ends_with("128") => return Ok(ir.Ty.Adt(table.ids.get(types.TUPLE + "2").unwrap(), [ir.Ty.Int, ir.Ty.Int])),
     Ty.TyFixed(_) if table.library => return Ok(ir.Ty.Int),
+    Ty.TyNarrow("F32") => return Ok(ir.Ty.F32),
     Ty.TyNarrow(_) if table.library || table.bootstrap || table.native_user => return Ok(ir.Ty.F64),
     Ty.TyFixed("U64") if table.bootstrap || table.native_user => return Ok(ir.Ty.Int),
     Ty.TyF64 => return Ok(ir.Ty.F64),
@@ -171,6 +173,9 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
       fs = fs.push(ir.Field { item: generated(names[i]), ty })
     }
     return Ok(ir.Adt { module_id: 0, item: generated("@host::" + name), params: [], shape: ir.Shape.Record(fs) })
+  }
+  if name == "@Complex" {
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("0", 0), field("1", 0)]) })
   }
   if name == "Option" || name == "Result" {
     return Ok(builtin(name))

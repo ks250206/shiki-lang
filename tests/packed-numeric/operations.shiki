@@ -1,0 +1,11 @@
+import std.linalg.{Matrix}
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  let m = Matrix.from_tensor(t).unwrap()
+  println(t)
+  println(t.sum())
+  println(t.transpose())
+  println(t + t)
+  println(t.matmul(t))
+  println(m.to_tensor(t).unwrap())
+}

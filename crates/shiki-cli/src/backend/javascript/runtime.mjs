@@ -454,7 +454,96 @@ function aggregate(value, parts, span) {
   value[depth] = max + 1;
   return value;
 }
-function array(values, span) { return aggregate(values, values, span); }
+// Keep the normal JS Array protocol (including slice, map and iteration)
+// but store numeric elements in typed lanes. No complex objects are retained.
+// Synchronous scalar operations for the numeric Core prelude.
+function numericOp(ctx, name, args, span) {
+  const [a, b] = args;
+  const op = name.split(".")[1];
+  switch (name) {
+    case "value.eq": return equal(a, b);
+    case "value.cmp": return BigInt(compare(a, b, ctx, span));
+    case "value.text": return display(a);
+    case "value.nests": return (a?.[depth] ?? 0) < VALUE_LIMIT;
+    case "trap.text": {
+      const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
+      return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
+    }
+    case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
+    case "str.bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(new TextEncoder().encode(a).subarray(Number(b), Number(args[2])));
+    case "str.upper": return a.toUpperCase();
+    case "str.lower": return a.toLowerCase();
+    case "char.code": return BigInt(a.codePointAt(0));
+    case "char.from": return String.fromCodePoint(Number(a));
+    case "int.to_f64": return Number(a);
+    case "f64.from_bits": return floatFromBits(a);
+    case "f64.bits": return BigInt.asIntN(64, floatBits(a));
+    case "f64.text": return numberText(a);
+    case "f64.to_f32": return Math.fround(a);
+    // The Core prelude checks the range and wraps the truncated Int in Some.
+    case "f64.to_int": return BigInt(Math.trunc(a));
+    case "f64.neg": return negate(a, 0, span);
+    case "f64.add": case "f64.sub": case "f64.mul": case "f64.div": case "f64.rem":
+      return binary(a, {add:"+", sub:"-", mul:"*", div:"/", rem:"%"}[op], b, 0, span);
+    default: return method(ctx, a, op, args.slice(1), 0, span);
+  }
+}
+const numericLanes = Symbol("numeric lanes");
+function laneArray(lanes, width, size) {
+  const target = new Array(size);
+  target[depth] = 1;
+  const index = k => typeof k === "string" && String(k >>> 0) === k && k !== "4294967295";
+  return new Proxy(target, {
+    has(a, k) { return index(k) ? +k < a.length : k in a; },
+    get(a, k) {
+      if (k === numericLanes) return { lanes, width };
+      if (k === "slice") return (start = 0, end = a.length) => {
+        const bound = x => x < 0 ? Math.max(0, a.length + x) : Math.min(x, a.length);
+        const lo = bound(start), hi = Math.max(lo, bound(end));
+        return laneArray(lanes.slice(width * lo, width * hi), width, hi - lo);
+      };
+      if (!index(k)) return a[k];
+      if (+k >= a.length) return undefined;
+      return width === 1 ? lanes[k] : makeComplex(lanes[2 * k], lanes[2 * k + 1], undefined);
+    },
+    set(a, k, v) {
+      if (!index(k)) { a[k] = v; return true; }
+      const at = +k * width;
+      // Core also uses Number for F64. Keep its exact payload if a
+      // previously narrow array acquires its first wider scalar.
+      if (width === 1 && lanes instanceof Float32Array && !fitsBinary32(v))
+        lanes = new Float64Array(lanes);
+      if (at + width > lanes.length) {
+        const grown = new lanes.constructor(Math.max(8, lanes.length * 2, at + width));
+        grown.set(lanes);
+        lanes = grown;
+      }
+      if (width === 1) lanes[at] = v;
+      else { lanes[at] = v.re; lanes[at + 1] = v.im; }
+      if (+k >= a.length) a.length = +k + 1;
+      return true;
+    }
+  });
+}
+function fitsBinary32(x) { return typeof x === "number" && Object.is(x, Math.fround(x)); }
+function f32Array(xs) { return laneArray(Float32Array.from(xs), 1, xs.length); }
+function array(values, span) {
+  if (values[numericLanes]) return values;
+  if (typeof values[0] === "number" && values.every(x => typeof x === "number")) {
+    return values.every(fitsBinary32) ? f32Array(values) : laneArray(Float64Array.from(values), 1, values.length);
+  }
+  if (values[0]?.complex && values[0].unit === undefined &&
+      values.every(x => x?.complex && x.unit === undefined)) {
+    const lanes = new Float64Array(2 * values.length);
+    for (let i = 0; i < values.length; ++i) {
+      lanes[2 * i] = values[i].re;
+      lanes[2 * i + 1] = values[i].im;
+    }
+    return laneArray(lanes, 2, values.length);
+  }
+  return aggregate(values, values, span);
+}
 // `Map.from(pairs)` and `Set.from(items)`: the later of two equal keys wins
 // (ADR 0208).
 function mapFromPairs(pairs, span) {
@@ -545,6 +634,14 @@ function ownedMethod(ctx, v, op, args, span) {
   const [a, b] = args;
   if (plainArray(v) && (op === "push" || op === "concat" || op === "extend")) {
     v = own(v, x => x.slice(), span);
+    if (op === "push" && !v.length && typeof a === "number") {
+      v = laneArray(new Float32Array(4), 1, 0);
+      v[OWNED] = true;
+    }
+    if (op === "push" && !v.length && a?.complex && a.unit === undefined) {
+      v = laneArray(new Float64Array(8), 2, 0);
+      v[OWNED] = true;
+    }
     if (op === "push") { v.push(a); return deepen(v, a, span); }
     for (const item of a === v ? a.slice() : a) { v.push(item); deepen(v, item, span); }
     return v;

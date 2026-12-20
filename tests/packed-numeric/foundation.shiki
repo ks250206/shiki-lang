@@ -1,0 +1,20 @@
+import std.image
+import std.color
+import std.linalg.{Matrix}
+
+fn main() effects { Console } {
+  let raw: Bytes = Bytes.from_array([10, 20, 30]).unwrap()
+  let buf = ByteBuf.with_capacity(4).extend(raw).push(255).unwrap()
+  let im = image.from_bytes(1, 1, image.Rgba8, buf.to_bytes()).unwrap()
+  let px = im.pixels
+  let c: color.Rgba = color.Rgba.from_u8(px[0], px[1], px[2], px[3]).unwrap()
+  let samples: Array[F32] = [0.1f32, 0.2f32]
+  let z = Complex.from_polar(0.0, 0.0).exp()
+  let signal: Array[Complex[F64]] = [z, Complex.i()]
+  let bins = signal.fft().unwrap()
+  let m = Matrix.from_tensor(Tensor[F64, 1, 2]([c.a, bins[0].real()])).unwrap()
+  assert px == [10, 20, 30, 255] && c.to_u8().0 == 10
+  assert bins[0] == Complex(1.0, 1.0) && bins[1] == Complex(1.0, -1.0)
+  assert m.as_slice()[1] == 1.0
+  println(f"{im.data.len()} {samples[0]} {bins[0].imag()} {m.as_slice()[0]}")
+}

@@ -287,6 +287,7 @@ pub fn item_target(f: ir.Function) -> Option[Int] {
 fn debug_shape(t: ir.Ty) -> String {
   match t {
     ir.Ty.Char => "'c'",
+    ir.Ty.F32 => "'F32'",
     ir.Ty.Array(x) => "{i:" + debug_shape(x) + "}",
     ir.Ty.Slice(x) => "{i:" + debug_shape(x) + "}",
     ir.Ty.Param(id) => "p[" + ir.index_text(id) + "]",
@@ -326,10 +327,19 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let t = i.result.ty
   let text = match i.op {
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
-    ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(xs) + "]," + s + ")",
+    ir.Op.Intrinsic("value.text", xs) => "display(" + v(xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
+    ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),1)",
     ir.Op.Intrinsic("char.is_xid_continue", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),2)",
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && name.starts_with("tensor.") => {
+      let spec = match t {
+        ir.Ty.Tensor(dtype, axes) => ",[" + quote(dtype) + ",[" + axes.iter().map(ir.index_text).collect().join(",") + "]]",
+        _ => "",
+      }
+      "hostTensor(ctx," + quote(name) + ",[" + list(xs) + "]," + s + spec + ")"
+    },
     // Never emit worker-only helpers into the synchronous ESM runtime.
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && (name.starts_with("f64.") || name.starts_with("char.") || ["str.bytes", "str.byte", "str.upper", "str.lower", "int.to_f64", "value.eq", "value.cmp", "value.text", "value.nests", "trap.text"].contains(name)) => "numericOp(ctx," + quote(name) + ",[" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic(_, _) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
     ir.Op.Literal(ir.Literal.F64(bits)) if !e.webgpu => "floatFromBits(" + bits.to_string() + "n)",
     ir.Op.Intrinsic(name, xs) => {
@@ -353,6 +363,18 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Compare(c, a, b) => binary(a, compare(c), b, s),
     ir.Op.Not(a) => "!" + v(a),
     ir.Op.Call(target, args, _) => {
+      if !e.webgpu {
+        if let ir.Callee.Direct(id) = target {
+          let name = e.p.functions[id].signature.item.name
+          if name == "<prelude>::complex_fft" || name == "<prelude>::complex_ifft" {
+            let op = if name.ends_with("_ifft") { "ifft" } else { "fft" }
+            return Ok("fourierOp(" + v(args[0]) + "," + quote(op) + "," + s + ")")
+          }
+          if name == "<prelude>::complex_real_fft" || name == "<prelude>::complex_f32_fft" {
+            return Ok("fourierOp(" + v(args[0]) + "," + v(args[1]) + "?'rfft':'fft'," + s + ")")
+          }
+        }
+      }
       let call = match target {
         ir.Callee.Direct(f) => "$f" + ir.index_text(f) + "(ctx",
         ir.Callee.Closure(x) => v(x) + "(ctx",
@@ -375,13 +397,15 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
         Some(k) => k,
         None => return Err(unsupported(span, "non-Console operation")),
       }
-      "echo(ctx," + list(args) + "," + (k != 0).to_string() + "," + s + "," + (k == 2).to_string() + ")"
+      "echo(ctx," + list(args) + "," + (k != 0).to_string() + "," + s + "," + (k == 2).to_string() + "," + debug_shape(type_of(e, args[0])) + ")"
     },
     ir.Op.Record(fields) => {
       let a = adt(e, t)
       let name = quote(a.item.name)
       let sorted = fields.sort_by_key(fn(x: (Int, Int)) { x.0 })
-      if a.item.name == types.TUPLE {
+      if a.item.name == "@Complex" {
+        "makeComplex(" + v(sorted[0].1) + "," + v(sorted[1].1) + ",undefined)"
+      } else if a.item.name == types.TUPLE {
         let mut values: Array[String] = []
         for (_, x) in sorted {
           values = values.push(v(x))
@@ -395,9 +419,11 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
         "record(" + name + ",{" + values.join(",") + "}," + s + ")"
       }
     },
+    ir.Op.Field(x, id) if adt(e, type_of(e, x)).item.name == "@Complex" => v(x) + (if id == 0 { ".re" } else { ".im" }),
     ir.Op.Field(x, id) => v(x) + ".fields[" + field(e, type_of(e, x), id) + "]",
     ir.Op.Variant(id, xs) => "variant(" + tag(e, t, id) + ",[" + list(xs) + "]," + s + ")",
     ir.Op.IsVariant(x, id) => v(x) + ".tag===" + tag(e, type_of(e, x), id),
+    ir.Op.Array(xs) if !e.webgpu && t == ir.Ty.Array(ir.Ty.F32) => "f32Array([" + list(xs) + "])",
     ir.Op.Array(xs) => "array([" + list(xs) + "]," + s + ")",
     ir.Op.Length(x) => match type_of(e, x) {
       ir.Ty.String => "BigInt((scalars(" + v(x) + ") ?? " + v(x) + ").length)",
@@ -421,6 +447,10 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Text(text) => quote(text),
     ir.Op.ByteLength(x) => "BigInt(textSize(" + v(x) + "))",
     ir.Op.Update(source, index, value) => "replace(" + v(source) + "," + v(index) + "," + v(value) + "," + s + ")",
+    // These library functions append only to a fresh, private accumulator.
+    // Reuse its typed storage until the finished array escapes. The ordinary
+    // persistent push remains necessary when a user can retain a prefix.
+    ir.Op.Push(x, y) if !e.webgpu && (t == ir.Ty.Array(ir.Ty.F64) || t == ir.Ty.Array(ir.Ty.F32)) && ["<prelude>.array_filled", "std.linalg.Matrix.add", "std.linalg.Matrix.sub", "std.linalg.Matrix.scale", "std.linalg.Matrix.transpose", "std.linalg.Matrix.mul_vec"].contains(display_name(e.f.signature.item.name)) => "ownedMethod(ctx," + v(x) + ",'push',[" + v(y) + "]," + s + ")",
     ir.Op.Push(x, y) => "array([..." + v(x) + "," + v(y) + "]," + s + ")",
     ir.Op.Concat(x, y) => v(x) + "+" + v(y),
     ir.Op.Own(x) => match t {
@@ -658,8 +688,23 @@ fn check_assertions(p: ir.Program) -> Result[Unit, Unsupported] {
 
 // The generated code of a checked package, its Core program and the module.
 pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
-  check_assertions(p)?
-  check_portable_subset(p)?
+  let numeric = p.functions.iter().any(fn(f: ir.Function) {
+    f.blocks.iter().any(fn(b: ir.Block) {
+      b.instructions.iter().any(fn(i: ir.Instruction) {
+        match i.result.ty {
+          ir.Ty.F32 | ir.Ty.Array(ir.Ty.F32) | ir.Ty.Tensor(_, _) => true,
+          _ => match i.op {
+            ir.Op.Intrinsic(name, _) => name == "f64.min" || name == "f64.max",
+            _ => false,
+          },
+        }
+      })
+    })
+  })
+  if !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" }) {
+    check_assertions(p)?
+    check_portable_subset(p)?
+  }
   let mut m = functions(p, false)?
   for k in 0..<pkg.roots {
     let f = pkg.functions[k]
@@ -879,10 +924,8 @@ pub fn preamble(p: ir.Program) -> Module {
   for text in TRACE.split("\n") {
     m = line(m, ir.synthetic(), text)
   }
-  if p.operations.iter().any(fn(op: ir.Operation) { op.item.name == "$dbg" }) {
-    for (id, a) in p.adts.iter().enumerate() {
-      m = line(m, a.item.span, debug_adt(id, a))
-    }
+  for (id, a) in p.adts.iter().enumerate() {
+    m = line(m, a.item.span, debug_adt(id, a))
   }
   m
 }

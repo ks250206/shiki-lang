@@ -27,7 +27,7 @@ impl Dense {
         }
     }
     fn value(self) -> V {
-        V::Array(Buffer::Dense(Arc::new(self)), 1)
+        V::Array(Buffer::Bytes(Arc::new(self)), 1)
     }
 }
 pub(crate) fn dense(data: Vec<u8>) -> V {
@@ -54,7 +54,7 @@ pub(crate) fn run(op: &str, args: &[V], span: Span) -> Fallible<V> {
     let bad = || Diagnostic::new("SHK-R008", span, "invalid byte storage");
     let number = |i: usize| usize::try_from(args[i].integer()).map_err(|_| bad());
     let data = |i: usize| match &args[i] {
-        V::Array(Buffer::Dense(d), _) => Ok(d.as_ref()),
+        V::Array(Buffer::Bytes(d), _) => Ok(d.as_ref()),
         _ => Err(bad()),
     };
     let storage = || match &args[0] {
@@ -143,7 +143,7 @@ pub(crate) fn run(op: &str, args: &[V], span: Span) -> Fallible<V> {
             let V::Array(xs, _) = &args[0] else {
                 return Err(bad());
             };
-            if matches!(xs, Buffer::Dense(_)) {
+            if matches!(xs, Buffer::Bytes(_)) {
                 args[0].clone()
             } else {
                 dense((0..xs.len()).map(|i| xs.item(i).integer() as u8).collect())
@@ -158,7 +158,7 @@ mod tests {
     use super::*;
 
     fn packed(v: &V) -> &Dense {
-        let V::Array(Buffer::Dense(bytes), _) = v else {
+        let V::Array(Buffer::Bytes(bytes), _) = v else {
             panic!("not dense")
         };
         bytes

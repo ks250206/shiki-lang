@@ -143,6 +143,8 @@ pub enum IrTy {
     Environment(FnId),
     Tensor(String, Vec<usize>),
     Octets,
+    /// Rounded binary32, carried in a binary64 register (wire tag 17).
+    F32,
 }
 
 /// Concrete capabilities in stable order plus the optional rank-one tail.

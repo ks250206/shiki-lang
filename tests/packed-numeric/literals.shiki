@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let a = Array.filled(3, 0.1f32)
+  println(a.slice(0, 2).unwrap())
+}

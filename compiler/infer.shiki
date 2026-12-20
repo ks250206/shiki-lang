@@ -2320,6 +2320,14 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
       }
     },
     Some(ExprKind.Var(owner)) if find_local(st, owner.text) == None => {
+      if owner.text == "Complex" && resolve.complex_path(st.arena, e) && !st.generics.contains(owner.text) && resolve.type_name(st.g, st.m, owner.text) == None {
+        let md = st.g.modules[st.m]
+        if !md.aliases.contains_key(owner.text) && !md.selected.contains_key(owner.text) && !md.values.contains_key(owner.text) {
+          if let Some(sig) = st.g.statics.get("Complex." + n.text) {
+            return apply(st, n, sig, args, true)
+          }
+        }
+      }
       if owner.text == "Parallel" && resolve.parallel_path(st.arena, e) && !st.generics.contains(owner.text) && resolve.type_name(st.g, st.m, owner.text) == None {
         let md = st.g.modules[st.m]
         if !md.aliases.contains_key(owner.text) && !md.selected.contains_key(owner.text) && !md.values.contains_key(owner.text) {
@@ -2969,6 +2977,11 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       }
     }
   }
+  if t == units.complex(Ty.TyF64) {
+    if let Some((st, sig)) = builtin_method(st, t, n.text) {
+      return apply(st, n, sig, args, true)
+    }
+  }
   if let Some(sig) = units.method(t, n.text) {
     return apply(st, n, sig, args, true)
   }
@@ -2996,7 +3009,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   if let Some(v) = view {
     let signature = match (t, n.text) {
       (_, "view") => Some(types.function([Ty.TyInt, Ty.TyInt], v)),
-      (Ty.TySlice(_), "as_slice") | (Ty.TyStrView, "as_view") | (Ty.TyArray(_), "as_slice") | (Ty.TyString, "as_view") => Some(types.function([], v)),
+      (Ty.TySlice(_), "as_slice") | (Ty.TyStrView, "as_view") | (Ty.TyArray(_), "as_slice") | (Ty.TyArray(_), "as_view") | (Ty.TyString, "as_view") => Some(types.function([], v)),
       (Ty.TySlice(_), "len") | (Ty.TyStrView, "len") | (Ty.TyStrView, "byte_len") => Some(types.function([], Ty.TyInt)),
       (Ty.TySlice(_), "is_empty") | (Ty.TyStrView, "is_empty") => Some(types.function([], Ty.TyBool)),
       (Ty.TySlice(_), "slice") | (Ty.TyStrView, "slice") => Some(types.function([Ty.TyInt, Ty.TyInt], Ty.TyOption(t))),

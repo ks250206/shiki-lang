@@ -1,0 +1,48 @@
+fn main() effects { Console } {
+  let mut a = [Complex.one(), Complex.i()]
+  let old = a.as_view()
+  let first = a[0]
+  let copies = [first, first, a[1], a[1]]
+  assert copies == [Complex.one(), Complex.one(), Complex.i(), Complex.i()]
+  a = a.push(Complex(2.0, -3.0)).push(Complex.zero())
+  let v = a.view(1, 3)
+  a[0] = Complex.from_real(2.0)
+  a = a.set(1, Complex.from_imag(-1.0))
+  assert old[0] == Complex.one()
+  assert v[0] == Complex.i()
+  assert v[1].imag() == -3.0
+  assert a.slice(1, 3).unwrap() == [Complex(0.0, -1.0), Complex(2.0, -3.0)]
+  let mut sum = Complex.zero()
+  for z in a { sum = sum + z }
+  assert sum == Complex(4.0, -4.0)
+  assert a.fft().unwrap().ifft().unwrap() == a
+  let odd = a.push(Complex(1.0, 4.0))
+  let restored = odd.fft().unwrap().ifft().unwrap()
+  for k in 0..<odd.len() {
+    assert restored[k].approx_eq(odd[k], 1.0e-10, 1.0e-10)
+  }
+  assert odd.as_slice().to_array() == odd
+  let mut b = [1.0.to_f32(), 2.0.to_f32(), 3.0.to_f32()]
+  let before = b.as_slice()
+  b = b.push(4.0.to_f32())
+  b[0] = 16777217.0.to_f32()
+  assert b[0].to_f64() == 16777216.0
+  assert (b[0] + 1.0.to_f32()).to_f64() == 16777216.0
+  b = b.set(0, before[0])
+  let bins = b.rfft().unwrap()
+  assert bins[0].real() == 10.0
+  assert bins[1] == Complex(-2.0, 2.0)
+  assert b.fft().unwrap()[1] == bins[1]
+  let options = [Some(a[0]), None, Some(a[1])]
+  assert options[1].is_none()
+  assert options[2].unwrap() == a[1]
+  let floats = [Some(b[0]), None, Some(b[1])]
+  assert floats[2].unwrap().to_f64() == 2.0
+  let signal = Array.filled(1024, 1.0.to_f32())
+  let spectrum = signal.fft().unwrap()
+  let roundtrip = spectrum.ifft().unwrap()
+  assert roundtrip[0] == Complex.one() && roundtrip[1023] == Complex.one()
+  assert spectrum[0] == Complex.from_real(1024.0) && spectrum[1] == Complex.zero()
+  println(a)
+  println(b)
+}

@@ -124,6 +124,9 @@ static size_t logical_len(Slot v) {
   return width ? width * tree_size(v.owner->fields[0]) : v.u.len;
 }
 static Slot logical_field(Slot v, size_t i) {
+  if (real_storage(v)) return real_at(v, i);
+  if (pair_storage(v) && v.kind == ARRAY) return pair_at(v, i);
+  if (pair_storage(v) && v.kind == VARIANT) return pair_part(v, i);
   int width = tree_width(v);
   if (!width) return array_item(v, i);
   Slot t = v.owner->fields[0];
@@ -182,9 +185,11 @@ static int show(Sink *file, Slot root) {
         put_string("()", file);
         break;
 #ifdef SHIKI_BOOTSTRAP_TEXT
+      case FLOAT32:
       case FLOAT64: {
         unsigned char text[384];
-        size_t n = SHIKI_BOOTSTRAP_TEXT(v.word, text, sizeof text);
+        size_t n = v.kind == FLOAT32 ? decimal_text(v.word, text, sizeof text, 1, 0)
+                                     : SHIKI_BOOTSTRAP_TEXT(v.word, text, sizeof text);
         write_bytes(file, text, n);
         break;
       }
@@ -227,6 +232,20 @@ static int show(Sink *file, Slot root) {
       case NICHE_ERR:
         put_string("Err(", file);
         break;
+      case TENSOR: {
+        const char *name = (const char *)(intptr_t)v.word;
+        put_string(name, file);
+        put_string(" [", file);
+        for (size_t i = 0; i < v.u.len; ++i) {
+          if (i) put_string(", ", file);
+          unsigned char text[384];
+          size_t n = decimal_text(logical_field(v, i).word, text, sizeof text,
+                                  name[8] == '3', 1);
+          write_bytes(file, text, n);
+        }
+        put_byte(']', file);
+        break;
+      }
       case ARRAY:
         put_byte('[', file);
         break;
@@ -265,7 +284,7 @@ static int show(Sink *file, Slot root) {
         put_string(": ", file);
         c->name += strlen(c->name) + 1;
       }
-      Cursor child = {((const Slot *)v.ptr)[k], 0, NULL};
+      Cursor child = {logical_field(v, k), 0, NULL};
       stack[++top] = child;
       continue;
     }

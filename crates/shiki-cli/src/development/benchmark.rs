@@ -195,7 +195,8 @@ fn compiled(
         return shiki_compiler::compiler_host::sample_core(core, target, warmup, fixed);
     }
     if target == "jit" {
-        let jit = pipeline::jit("bench", &checked)?.ok_or_else(|| error("JIT unavailable"))?;
+        let jit =
+            pipeline::jit("bench", &checked, None)?.ok_or_else(|| error("JIT unavailable"))?;
         let main = jit
             .function("main")
             .or_else(|| jit.function("@::main"))

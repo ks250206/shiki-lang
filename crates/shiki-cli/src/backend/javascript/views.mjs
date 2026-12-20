@@ -49,7 +49,7 @@ function sliceMethod(ctx, v, op, args, span) {
   const some = x => variant("Some", [x], span);
   const none = () => variant("None", [], span);
   if (Array.isArray(v)) {
-    if (op === "as_slice") return new ShikiSlice(v, 0, v.length);
+    if (op === "as_slice" || op === "as_view") return new ShikiSlice(v, 0, v.length);
     const range = viewRange(a, b, v.length);
     return range ? new ShikiSlice(v, range[0], range[1]) : badView(a, b, v.length, span);
   }

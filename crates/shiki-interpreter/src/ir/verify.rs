@@ -271,6 +271,7 @@ fn ty_violations(
         | IrTy::Never
         | IrTy::Int
         | IrTy::Bool
+        | IrTy::F32
         | IrTy::F64
         | IrTy::Char
         | IrTy::String
@@ -661,7 +662,30 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         if i.structural() && super::intrinsic::opaque(&self.program.adts, &any) {
             self.shape(args.first().copied(), "value without functions", &any);
         }
-        let (params, out) = i.signature(&any);
+        // As in compiler/verify.shiki, arithmetic widens both operands.
+        // The explicit conversion also marks a widened F32 -> F64 value.
+        use super::intrinsic::Intrinsic as N;
+        let (mut params, mut out) = i.signature(&any);
+        if i == N::F64ToF32 && *ty == IrTy::F32 {
+            out = IrTy::F32;
+        } else if args.first().and_then(|v| self.peek(*v)) == Some(&IrTy::F32) {
+            match i {
+                N::F64Neg => {
+                    params[0] = IrTy::F32;
+                    out = IrTy::F32;
+                }
+                N::F64IsNan
+                | N::F64IsFinite
+                | N::F64IsInfinite
+                | N::F64ToF32
+                | N::F64Add
+                | N::F64Sub
+                | N::F64Mul
+                | N::F64Div
+                | N::F64Rem => params.fill(IrTy::F32),
+                _ => {}
+            }
+        }
         self.args_against(b, position, args, &params, r);
         self.same(r, &out, ty);
     }
@@ -759,14 +783,14 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             Op::Compare(c, x, y) => {
                 // Orderings take Ints; equality takes two scalars of one type.
                 // `F64` and `Char` order too (ADR 0288).
-                let ordered = |t: &IrTy| matches!(t, IrTy::F64 | IrTy::Char);
+                let ordered = |t: &IrTy| matches!(t, IrTy::F64 | IrTy::F32 | IrTy::Char);
                 if c.ordering() && !self.peek(*x).is_some_and(ordered) {
                     self.expect(b, position, *x, &IrTy::Int);
                     self.expect(b, position, *y, &IrTy::Int);
                 } else if let Some(left) = self.use_value(b, position, *x) {
                     if !matches!(
                         left,
-                        IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::Char
+                        IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::F32 | IrTy::Char
                     ) {
                         self.shape(Some(*x), "scalar", left);
                     }

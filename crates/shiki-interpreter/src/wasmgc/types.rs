@@ -7,7 +7,7 @@ pub(super) fn scalar(t: &IrTy) -> Option<ValType> {
     match t {
         IrTy::Unit | IrTy::Bool | IrTy::Char => Some(ValType::I32),
         IrTy::Int => Some(ValType::I64),
-        IrTy::F64 => Some(ValType::F64),
+        IrTy::F32 | IrTy::F64 => Some(ValType::F64),
         _ => None,
     }
 }
@@ -188,7 +188,7 @@ impl TypeTable {
             },
         });
         let inner = match t {
-            Unit | Bool | Int | F64 | Char => unreachable!(),
+            Unit | Bool | Int | F32 | F64 | Char => unreachable!(),
             Tensor(..) => {
                 return Err(Unsupported {
                     span,

@@ -1,0 +1,36 @@
+import std.linalg
+import std.numpy
+import std.linalg.{Matrix}
+import std.numpy.{NDArray}
+
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  let m = Matrix.from_tensor(t).unwrap()
+  let a = m.to_ndarray().unwrap()
+  let b = NDArray.from_tensor(t).unwrap()
+  assert a.as_slice() == b.as_slice()
+  assert t.as_slice() == m.as_slice()
+  assert Matrix.from_ndarray(a).unwrap().to_tensor(t).unwrap().data() == t.data()
+  assert a.to_tensor(t).unwrap().data() == t.data()
+  assert a.transpose().unwrap().as_slice().to_array() == [1.0, 3.0, 2.0, 4.0]
+  assert numpy.slice(a, 0, 1, 2, 1).unwrap().as_slice().to_array() == [3.0, 4.0]
+  let other = Tensor[F64, 1, 4]([1.0, 2.0, 3.0, 4.0])
+  assert m.to_tensor(other).is_err()
+  assert a.to_tensor(other).is_err()
+  let u = Tensor[F32, 2, 2]([16777217.0, 2.0, 3.0, 4.0])
+  assert u.as_slice()[0] == 16777216.0
+  assert Matrix.from_tensor_f32(u).unwrap().to_tensor_f32(u).unwrap().data() == u.data()
+  assert NDArray.from_tensor_f32(u).unwrap().to_tensor_f32(u).unwrap().data() == u.data()
+  let big = linalg.zeros(1024, 1024).unwrap()
+  assert big.as_slice().len() == 1048576
+  let flat = big.to_ndarray().unwrap()
+  let restored = Matrix.from_ndarray(flat).unwrap()
+  let last = restored.as_slice().view(1048574, 1048576)
+  assert last.len() == 2 && last[0] == 0.0 && last[1] == 0.0
+  let product = restored.mul_vec(Array.filled(1024, 3.0)).unwrap()
+  assert product.len() == 1024 && product[0] == 0.0 && product[1023] == 0.0
+  assert linalg.zeros(1025, 1024).is_err()
+  assert linalg.zeros(9223372036854775807, 2).is_err()
+  println(t)
+  println(m.to_flat())
+}

@@ -103,8 +103,8 @@ impl Body<'_> {
                 o.push(Call(PRINT));
             }
             // ADR 0288: the host formats both, quoting a nested char.
-            IrTy::F64 => o.extend([
-                I32Const(0),
+            IrTy::F32 | IrTy::F64 => o.extend([
+                I32Const(if *t == IrTy::F32 { -1 } else { 0 }),
                 I32Const(intrinsic::KIND_F64),
                 LocalGet(0),
                 I64ReinterpretF64,

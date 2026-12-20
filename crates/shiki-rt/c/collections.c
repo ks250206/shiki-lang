@@ -126,7 +126,7 @@ const int64_t *shiki_rt_seq(Frame *f, U id, size_t *len, size_t *stride) {
   Slot v = f->slots[id];
   // The speculative word-at-a-time sum must fall back to normal indexing.
   *len = v.kind == BYTE_ARRAY ? 0 : v.u.len;
-  *stride = sizeof(Slot);
+  *stride = lane_width(v);
   return (const int64_t *)v.ptr;
 }
 void shiki_rt_set_int(Frame *f, U id, int64_t word) {
@@ -134,6 +134,98 @@ void shiki_rt_set_int(Frame *f, U id, int64_t word) {
   f->slots[id] = zero;
   f->slots[id].kind = INTEGER;
   f->slots[id].word = word;
+}
+
+// A tensor slot borrows the immutable shape descriptor from its code site.
+// The owner and window are exactly those of its row-major Array[F64].
+static size_t tensor_axes(const char *name, size_t axes[8]) {
+  size_t rank = 0;
+  while ((name = strchr(name, ',')) != NULL && rank < 8)
+    axes[rank++] = (size_t)strtoull(++name, NULL, 10);
+  return rank;
+}
+static double tensor_lane(Slot v, size_t i) {
+  int64_t bits = is_real(v) ? v.word : logical_field(v, i).word;
+  double x;
+  memcpy(&x, &bits, sizeof x);
+  return x;
+}
+static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
+                       Slot *out, Slot a, Slot b) {
+  size_t axes[8] = {0}, dims[8] = {0};
+  size_t rank = a.kind == TENSOR ? tensor_axes((const char *)(intptr_t)a.word, axes) : 0;
+  if (!strcmp(op, "data")) {
+    *out = retain(f, a);
+    out->kind = ARRAY;
+    out->word = 0;
+    return 0;
+  }
+  if (!strcmp(op, "shape")) {
+    Header *h = allocate(f, rank, sizeof(Slot));
+    if (!h) goto oom;
+    h->depth = 1;
+    h->len = rank;
+    for (size_t i = 0; i < rank; ++i)
+      h->fields[i] = (Slot){.kind = INTEGER, .word = (int64_t)axes[i]};
+    *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = rank};
+    return 0;
+  }
+  if (!strcmp(op, "sum") || !strcmp(op, "mean") || !strcmp(op, "max") || !strcmp(op, "item")) {
+    int maximum = !strcmp(op, "max");
+    double x = maximum ? -INFINITY : -0.0;
+    for (size_t i = 0; i < a.u.len; ++i) {
+      double y = tensor_lane(a, i);
+      x = maximum ? fmax(x, y) : x + y;
+    }
+    if (!strcmp(op, "mean")) x /= (double)a.u.len;
+    *out = (Slot){.kind = FLOAT64};
+    memcpy(&out->word, &x, sizeof x);
+    return 0;
+  }
+  const char *name = op + strlen(op) + 1;
+  size_t count = 1, result_rank = tensor_axes(name, dims);
+  for (size_t i = 0; i < result_rank; ++i) count *= dims[i];
+  int narrow = name[8] == '3', input = !strcmp(op, "from_array");
+  if (input && a.u.len != count)
+    return report(ctx, s, 9, "SHK-R008 tensor element count mismatch");
+  if ((input && !narrow) || !strcmp(op, "reshape") || !strcmp(op, "stop_gradient")) {
+    *out = retain(f, a);
+    out->kind = TENSOR;
+    out->word = (intptr_t)name;
+    return 0;
+  }
+  Header *h = allocate(f, count, narrow ? sizeof(float) : sizeof(double));
+  if (!h) goto oom;
+  h->depth = 1;
+  h->descriptor = narrow ? narrow_lanes : wide_lanes;
+  for (size_t i = 0; i < count; ++i) {
+    double x;
+    if (!strcmp(op, "zeros") || !strcmp(op, "ones")) x = !strcmp(op, "ones");
+    else if (!strcmp(op, "transpose")) x = tensor_lane(a, (i % axes[0]) * axes[1] + i / axes[0]);
+    else if (!strcmp(op, "matmul")) {
+      x = 0.0;
+      for (size_t j = 0; j < axes[1]; ++j)
+        x += tensor_lane(a, i / dims[1] * axes[1] + j) * tensor_lane(b, j * dims[1] + i % dims[1]);
+    } else {
+      x = tensor_lane(a, i);
+      if (!strcmp(op, "add")) x += tensor_lane(b, i);
+      else if (!strcmp(op, "sub")) x -= tensor_lane(b, i);
+      else if (!strcmp(op, "mul")) x *= tensor_lane(b, i);
+      else if (!strcmp(op, "div")) x /= tensor_lane(b, i);
+      else if (!strcmp(op, "neg")) x = -x;
+      else if (!strcmp(op, "relu")) x = x <= 0 ? 0 : x;
+      else if (!strcmp(op, "sqrt")) x = sqrt(x);
+    }
+    int64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    if (narrow) bits = SHIKI_BOOTSTRAP_NUMBERS(62, bits, 0, 0, NULL, 0);
+    write_real(h, i, bits);
+  }
+  *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
+                .ptr = h->fields, .u.len = count};
+  return 0;
+oom:
+  return report(ctx, s, 7, "allocation failed");
 }
 
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
@@ -155,7 +247,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   size_t n = s->n;
   Header *h;
   char msg[864];
-  if ((op >= 82 && op <= 106) || (op >= 60 && op <= 78) || (op == 29 && a.kind == FLOAT64)) {
+  if ((op >= 82 && op <= 106) || (op >= 60 && op <= 78) || (op == 29 && is_real(a))) {
     *out = zero;
     out->kind = op == 60 || op == 77 ? INTEGER :
         op == 29 || op == 65 || op == 73 || op == 75 || op == 78 ? BOOLEAN : FLOAT64;
@@ -272,6 +364,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
 #endif
+  case TENSOR: return tensor_kernel(ctx, f, s, data, out, a, b);
   case 108: exit(x >= 0 && x <= 255 ? (int)x : 1);
 #ifdef SHIKI_PROVIDERS
   case 107: {
@@ -329,7 +422,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       *out = retain(f, a);
       return 0;
     }
-    if (op == 21 && a.kind == ARRAY) {
+    if (op == 21 && a.kind == ARRAY && (pair_storage(a) || real_storage(a))) {
+      h = allocate(f, left, lane_width(a));
+      if (!h) goto oom;
+      h->descriptor = a.owner->descriptor;
+      h->depth = a.owner->depth;
+      memcpy(h->fields, a.ptr, left * lane_width(a));
+      out->kind = ARRAY;
+    } else if (op == 21 && a.kind == ARRAY) {
       h = allocate(f, left, sizeof(Slot));
       if (!h)
         goto oom;
@@ -384,6 +484,45 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case VARIANT:
   case ENV:
   case DYN: {
+    // Scalar projections share the same two-word representation. Do not
+    // retain an element owner after copying its lanes into an array.
+    if (op == VARIANT && n == 2 && !strcmp(data, "@Complex") &&
+        a.kind == FLOAT64 && b.kind == FLOAT64) {
+      h = allocate(f, 1, sizeof(ComplexPair));
+      if (!h) goto oom;
+      h->depth = 1;
+      h->descriptor = complex_lanes;
+      *(ComplexPair *)h->fields = (ComplexPair){x, y};
+      *out = (Slot){.kind = VARIANT, .owner = h, .ptr = h->fields, .u.len = 2};
+      return 0;
+    }
+    if (op == ARRAY && n && is_real(a)) {
+      int narrow = 1;
+      for (size_t i = 0; i < n; ++i)
+        if (!fits_narrow(r[s->ids[i]].word)) { narrow = 0; break; }
+      h = allocate(f, n, narrow ? sizeof(float) : sizeof(double));
+      if (!h) goto oom;
+      h->descriptor = a.kind == FLOAT32 ? f32_lanes : narrow ? narrow_lanes : wide_lanes;
+      h->depth = 1;
+      for (size_t i = 0; i < n; ++i) write_real(h, i, r[s->ids[i]].word);
+      *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+      return 0;
+    }
+    if (op == ARRAY && n && a.kind == VARIANT && pair_storage(a)) {
+      h = allocate(f, n, sizeof(ComplexPair));
+      if (!h) goto oom;
+      h->depth = 2;
+      h->descriptor = complex_lanes;
+      for (size_t i = 0; i < n; ++i) {
+        Slot *v = &r[s->ids[i]];
+        ((ComplexPair *)h->fields)[i] = *(const ComplexPair *)v->ptr;
+      }
+      // A later operand can still refer to an earlier pair's owner.
+      for (size_t i = 0; moves && i < n; ++i)
+        if (moves[i]) release(f, &r[s->ids[i]]);
+      *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+      return 0;
+    }
     // WgTree caches only the maximum payload depth. WgMap adds
     // the collection level once, and prelude results are transparent.
     int tree = op == VARIANT && !strcmp(data, "@tree");
@@ -423,7 +562,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->word = s->imm;
     return 0;
   case 11:
-    *out = retain(f, a.owner->fields[s->imm]);
+    *out = retain(f, project(a, s->imm));
     return 0;
   case 12:
     *out = zero;
@@ -439,7 +578,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 15:
     if ((uint64_t)y >= a.u.len)
       goto bounds;
-    *out = retain(f, array_item(a, (size_t)y));
+    *out = retain(f, logical_field(a, (size_t)y));
     return 0;
   case 16: {
     size_t len = length(a);
@@ -451,7 +590,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     size_t lo = offset(a, (size_t)y), hi = offset(a, (size_t)c.word);
     *out = retain(f, a);
-    out->ptr = (const char *)a.ptr + lo * (a.kind == ARRAY ? sizeof(Slot) : 1);
+    out->ptr = (const char *)a.ptr + lo * (a.kind == TEXT ? 1 : lane_width(a));
     out->u.len = hi - lo;
     return 0;
   }
@@ -467,6 +606,41 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       goto deep;
     n = a.u.len + (size_t)push;
     h = a.owner;
+    if (real_storage(a) || pair_storage(a) ||
+        (!a.u.len && (is_real(item) || (item.kind == VARIANT && pair_storage(item))))) {
+      const int pair = item.kind == VARIANT;
+      ComplexPair value = {0};
+      if (pair) value = *(const ComplexPair *)item.ptr;
+      int narrow = !pair && (!a.u.len || single_lanes(h)) && fits_narrow(item.word);
+      size_t width = pair ? sizeof(ComplexPair) : narrow ? sizeof(float) : sizeof(double);
+      if (s->imm && width == lane_width(a) && unique(h) && a.ptr == h->fields) {
+        if (n > h->capacity) {
+          size_t cap = n + n / 2;
+          if (cap < n || cap > SIZE_MAX / width) goto oom;
+          void *next = realloc(h->fields, cap * width);
+          if (!next) goto oom;
+          h->fields = next;
+          h->capacity = cap;
+        }
+        if (moves && moves[0]) (void)take(&r[s->ids[0]]);
+        else (void)retain(f, a);
+      } else {
+        h = allocate(f, n, width);
+        if (!h) goto oom;
+        h->descriptor = pair ? complex_lanes : item.kind == FLOAT32 ? f32_lanes : narrow ? narrow_lanes : wide_lanes;
+        h->depth = pair ? 2 : 1;
+        if (width == lane_width(a)) {
+          memcpy(h->fields, a.ptr, a.u.len * width);
+        } else {
+          for (size_t i = 0; i < a.u.len; ++i) write_real(h, i, real_at(a, i).word);
+        }
+      }
+      if (pair) ((ComplexPair *)h->fields)[at] = value;
+      else write_real(h, at, item.word);
+      if (moves && moves[s->n - 1]) release(f, &r[s->ids[s->n - 1]]);
+      *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+      return 0;
+    }
     int rescan = a.kind == ARRAY && !push && d < h->depth && depth(h->fields[at]) + 1 == h->depth;
     if (a.kind == ARRAY && s->imm && unique(h)) {
       if (n > h->capacity) {

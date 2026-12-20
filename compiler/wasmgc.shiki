@@ -302,7 +302,7 @@ pub fn scalar(t: ir.Ty) -> Option[Val] {
     ir.Ty.Bool => Some(Val.I32),
     ir.Ty.Char => Some(Val.I32),
     ir.Ty.Int => Some(Val.I64),
-    ir.Ty.F64 => Some(Val.F64),
+    ir.Ty.F32 | ir.Ty.F64 => Some(Val.F64),
     _ => None,
   }
 }
@@ -370,7 +370,30 @@ fn append(t: Table, s: SubType) -> (Table, Int) {
   (Table { definitions: t.definitions.push(s), ..t }, i)
 }
 
+// ADR 0343. Only the compiler-owned record uses interleaved f64 lanes.
+// Array lengths, slice boundaries and all source indices count pairs.
+fn pair(p: ir.Program, t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Adt(id, _) => p.adts[id].item.name == "@Complex",
+    _ => false,
+  }
+}
+
+fn pairs(p: ir.Program, t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Array(e) => pair(p, e),
+    ir.Ty.Slice(e) => pair(p, e),
+    _ => false,
+  }
+}
+
 fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Table, Val), Unsupported] {
+  if let ir.Ty.Tensor(dtype, _) = ty {
+    if dtype == "F64" || dtype == "F32" {
+      let (t, carrier) = intern(p, start, ir.Ty.Array(ir.Ty.F64), span)?
+      return Ok((Table { indices: t.indices.insert(key(ty), index_of(t, ir.Ty.Array(ir.Ty.F64))), ..t }, carrier))
+    }
+  }
   if let Some(x) = value(start, ty) {
     return Ok((start, x))
   }
@@ -391,7 +414,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
     ir.Ty.Array(e) => {
       let (t2, x) = intern(p, t, e, span)?
       t = t2
-      Composite.CArray(FieldType { storage: Storage.SVal(nullable(x)), mutable: true })
+      Composite.CArray(FieldType { storage: Storage.SVal(if pair(p, e) { Val.F64 } else if e == ir.Ty.F32 { Val.F32 } else { nullable(x) }), mutable: true })
     },
     ir.Ty.Slice(e) => {
       let (t2, x) = intern(p, t, ir.Ty.Array(e), span)?
@@ -544,6 +567,12 @@ fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
     if n == name {
       return Some(([0, 1], [op]))
     }
+  }
+  if name == "f64.to_f32" {
+    return Some(([0], [0xb6, 0xbb]))
+  }
+  if name == "f64.is_infinite" {
+    return Some(([0], [0x99].concat(infinity).push(0x61)))
   }
   if name == "f64.is_nan" {
     return Some(([0, 0], [0x62]))
@@ -806,7 +835,7 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
     },
     ir.Ty.Array(e) => {
       ops = ops.concat(flat([DROP, i32c(1), lset(1)]))
-      if has_depth(e) {
+      if has_depth(e) && !pair(b.p, e) {
         ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i), AS_NON_NULL]))
         let (b2, inner) = depth_fn(b, e)
         b = b2
@@ -1082,7 +1111,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.Compare(c, x, y) => {
       match local_ty(b, x) {
-        ir.Ty.F64 => {
+        ir.Ty.F32 | ir.Ty.F64 => {
           b = put(get(get(b, x), y), [compare_op(c, true)])
         },
         _ => {
@@ -1173,13 +1202,44 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(b, [struct_new(vtable(b.t, ty)), struct_new(index_of(b.t, ty))])
     },
     ir.Op.Call(target, args, _) => {
+      // Private FFT boundaries. Both array types have the same mutable
+      // f64 element storage, but their source lengths count different units.
+      if in_prelude(b) && args.len() == 1 {
+        if let ir.Callee.Direct(id) = target {
+          let name = b.p.functions[id].signature.item.name
+          if name == "<prelude>::complex_scratch" {
+            return Ok(put(get(b, args[0]), [I32_WRAP, array_new_default(index_of(b.t, ty))]))
+          }
+          if name == "<prelude>::complex_unpack" || name == "<prelude>::complex_pack" {
+            let dest = index_of(b.t, ty)
+            let src = idx(b, args[0])
+            let dst = slot(b, d.id)
+            b = put(get(b, args[0]), [ARRAY_LEN, array_new_default(dest), ltee(dst), i32c(0)])
+            b = put(get(b, args[0]), [i32c(0)])
+            return Ok(put(get(b, args[0]), [ARRAY_LEN, gc(0x11), uleb(dest), uleb(src), raw_get(dst), AS_NON_NULL]))
+          }
+        }
+      }
       b = put(site(b, span, "", ""), [call(runtime_index(b.x, FRAME)), DROP])
       match target {
         ir.Callee.Direct(id) => {
-          for a in args {
-            b = get(b, a)
-          }
+          // The generic push loop copies the complete prefix on WasmGC.
+          // array.new fills all scalar lanes in one allocation. Invalid
+          // lengths take the checked prelude path for its exact diagnostic.
+          let callee = b.p.functions[id].signature.item.name
+          let fill = args.len() == 2 && callee == "<prelude>::array_filled" && [ir.Ty.F32, ir.Ty.F64].contains(local_ty(b, args[1]))
+          if fill { b = put(get(b, args[0]), [i64c(16777216), I64_GT_U, IF]) }
+          for a in args { b = get(b, a) }
           b = put(b, [call(b.x.fn_base + id)])
+          if fill {
+            let dst = slot(b, d.id)
+            let elem = local_ty(b, args[1])
+            let array = index_of(b.t, ir.Ty.Array(elem))
+            b = get(put(b, [lset(dst), ELSE, i32c(0), i32c(1)]), args[1])
+            if elem == ir.Ty.F32 { b = put(b, [[0xb6]]) }
+            b = put(get(b, args[0]), [I32_WRAP, gc(0x06), uleb(array), struct_new(variant_index(b.t, ty, 0)), lset(dst), END])
+            b = lget(b, dst)
+          }
         },
         ir.Callee.Closure(x) => {
           let t = idx(b, x)
@@ -1243,6 +1303,43 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
     ir.Op.Intrinsic(name, xs) => {
+      // minNum/maxNum: raw Wasm min/max propagate a single NaN.
+      // Keep their signed-zero semantics when both operands are numbers.
+      if name == "f64.min" || name == "f64.max" {
+        let a = xs[0]
+        let z = xs[1]
+        b = put(get(get(b, a), a), [[0x62, 0x04, 0x7c]])
+        b = put(get(b, z), [ELSE])
+        b = put(get(get(b, z), z), [[0x62, 0x04, 0x7c]])
+        b = put(get(b, a), [ELSE])
+        return Ok(put(get(get(b, a), z), [[if name == "f64.min" { 0xa4 } else { 0xa5 }], END, END]))
+      }
+      if name == "tensor.data" || name == "tensor.reshape" {
+        return Ok(get(b, xs[0]))
+      }
+      if name == "tensor.shape" {
+        if let ir.Ty.Tensor(_, axes) = local_ty(b, xs[0]) {
+          for axis in axes { b = put(b, [i64c(axis)]) }
+          return Ok(put(b, [gc(0x08), uleb(index_of(b.t, ty)), uleb(axes.len())]))
+        }
+      }
+      if name == "tensor.from_array" {
+        if let ir.Ty.Tensor(dtype, axes) = ty {
+          let mut count = 1
+          for axis in axes { count *= axis }
+          b = put(get(b, xs[0]), [ARRAY_LEN, i32c(count), I32_NE, IF])
+          b = put(trap(b, span, "SHK-R008", "tensor element count mismatch"), [END])
+          if dtype == "F64" {
+            return Ok(get(b, xs[0]))
+          }
+          let arr = index_of(b.t, ty)
+          let ref_ty = value_of(b.t, ty)
+          let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
+          let code = flat([raw_get(0), ARRAY_LEN, array_new_default(arr), lset(1), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(1), raw_get(2), raw_get(0), raw_get(2), array_get(arr), [0xb6, 0xbb], array_set(arr), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(1), AS_NON_NULL, END])
+          let (next, helper) = add_helper(x, sig, [(1, nullable(ref_ty)), (1, Val.I32)], code)
+          return Ok(put(get(Body { x: next, ..b }, xs[0]), [call(helper)]))
+        }
+      }
       if b.x.library {
         if let Some((width, op)) = ir.component_integer(name) {
           return Ok(fixed_helper(b, name, xs, ty, width, op))
@@ -1353,7 +1450,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         for x in xs { b = get(b, x) }
         return Ok(put(b, [call(helper)]))
       }
-      if b.x.wasi && ["f64.round", "f64.atan2", "f64.sin", "f64.cos", "f64.tan", "f64.exp", "f64.ln", "f64.pow"].contains(name) {
+      if ["f64.round", "f64.atan2", "f64.sin", "f64.cos", "f64.tan", "f64.exp", "f64.ln", "f64.pow"].contains(name) {
         let mut id = b.x.named.get(name).unwrap_or(-1)
         if id < 0 {
           let (x, sig) = add_type(b.x, func_type([Val.F64, Val.F64], [Val.F64]))
@@ -1671,7 +1768,9 @@ fn start_of(b: Body, x: Int) -> Body {
 
 fn len_of(b: Body, x: Int) -> Body {
   let got = get(b, x)
-  if is_view(b, x) { put(got, [read(idx(b, x), 2)]) } else { put(got, [ARRAY_LEN]) }
+  if is_view(b, x) { put(got, [read(idx(b, x), 2)]) } else if pairs(b.p, local_ty(b, x)) {
+    put(got, [ARRAY_LEN, i32c(1), [0x76]])
+  } else { put(got, [ARRAY_LEN]) }
 }
 
 // Walk the byte span once. Both boundaries default to the end, so even the
@@ -1742,6 +1841,43 @@ fn bounds(start: Body, x: Int, a: Int, upper: Option[Int], span: ir.Span) -> Bod
   put(b, [I64_EXTEND_U, call(runtime_index(b.x, TRAP)), THROW0, END])
 }
 
+// The helpers are shared by indexing, mutation and display. A scalar
+// escapes as the ordinary record. The array itself retains no records.
+fn pair_access(b: Body, e: ir.Ty, store: Bool) -> (Body, Int) {
+  let name = if store { "pair.set" } else { "pair.get" }
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let array = ir.Ty.Array(e)
+  let a = index_of(b.t, array)
+  let z = index_of(b.t, e)
+  let params = [value_of(b.t, array), Val.I32]
+  let value = value_of(b.t, e)
+  let (x, sig) = add_type(b.x, if store { func_type(params.push(value), []) } else { func_type(params, [value]) })
+  let mut code = if store { [] } else { i32c(0) }
+  for k in 0..<2 {
+    code = code.concat(flat([raw_get(0), raw_get(1), i32c(1), [0x74], i32c(k), I32_ADD]))
+    code = code.concat(if store { flat([raw_get(2), read(z, k + 1), array_set(a)]) } else { array_get(a) })
+  }
+  if !store { code = code.concat(struct_new(z)) }
+  let (y, id) = add_helper(x, sig, [], code.concat(END))
+  (Body { x: Extra { named: y.named.insert(name, id), ..y }, ..b }, id)
+}
+
+fn lane_count(b: Body, t: ir.Ty) -> Body {
+  if pairs(b.p, t) { put(b, [i32c(1), [0x74]]) } else { b }
+}
+
+fn write_item(b: Body, array: ir.Ty, x: Int) -> Body {
+  if pair(b.p, local_ty(b, x)) {
+    let (next, set) = pair_access(b, local_ty(b, x), true)
+    return put(get(next, x), [call(set)])
+  }
+  let b = get(b, x)
+  let b = if local_ty(b, x) == ir.Ty.F32 { put(b, [[0xb6]]) } else { b }
+  put(b, [array_set(index_of(b.t, array))])
+}
+
 fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
   let dst = slot(start, d.id)
   let span = d.span
@@ -1755,7 +1891,13 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
     },
     ir.Op.Array(xs) => {
       let t = index_of(b.t, d.ty)
-      if xs.len() <= 256 {
+      if pairs(b.p, d.ty) || d.ty == ir.Ty.Array(ir.Ty.F32) {
+        b = put(lane_count(put(b, [i32c(xs.len())]), d.ty), [array_new_default(t), lset(dst)])
+        for (i, x) in xs.iter().enumerate() {
+          b = write_item(put(lget(b, dst), [i32c(i)]), d.ty, x)
+        }
+        b = lget(b, dst)
+      } else if xs.len() <= 256 {
         for x in xs {
           b = get(b, x)
         }
@@ -1781,7 +1923,12 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       b = bounds(b, x, i, None, span)
       b = start_of(data_of(b, x), x)
       let t = index_of(b.t, ir.Ty.Array(d.ty))
+      if pair(b.p, d.ty) {
+        let (next, load) = pair_access(b, d.ty, false)
+        return put(get(next, i), [I32_WRAP, I32_ADD, call(load)])
+      }
       b = put(get(b, i), [I32_WRAP, I32_ADD, read_element(b, t)])
+      if d.ty == ir.Ty.F32 { b = put(b, [[0xbb]]) }
       if index(b.t, d.ty).is_some() {
         b = put(b, [AS_NON_NULL])
       }
@@ -1793,7 +1940,15 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       b = put(b, [I32_SUB, struct_new(t)])
     },
     ir.Op.Update(x, i, v) => {
-      b = copy_op(bounds(b, x, i, None, span), o, x, dst, d)
+      b = bounds(b, x, i, None, span)
+      // Only these sealed prelude kernels own all their written buffers.
+      // complex_radix begins with a copy, the other three allocate fresh
+      // scratch space. Never elide a copy in a user function or view.
+      if in_prelude(b) && d.ty == ir.Ty.Array(ir.Ty.F64) && ["<prelude>::complex_radix", "<prelude>::complex_transform", "<prelude>::complex_real_fft", "<prelude>::complex_f32_fft"].contains(b.f.signature.item.name) {
+        b = write_item(put(get(get(b, x), i), [I32_WRAP]), d.ty, v)
+        return get(b, x)
+      }
+      b = copy_op(b, o, x, dst, d)
     },
     ir.Op.Push(x, _) => {
       b = copy_op(b, o, x, dst, d)
@@ -1834,22 +1989,23 @@ fn copy_op(start: Body, o: ir.Op, x: Int, dst: Int, d: ir.Definition) -> Body {
     },
     _ => {},
   }
-  b = put(b, [array_new_default(t), ltee(dst), i32c(0)])
-  b = len_of(start_of(data_of(b, x), x), x)
+  b = put(lane_count(b, d.ty), [array_new_default(t), ltee(dst), i32c(0)])
+  b = lane_count(start_of(data_of(b, x), x), d.ty)
+  b = lane_count(len_of(b, x), d.ty)
   b = lget(put(b, [copy_elements(b, t)]), dst)
   match o {
     ir.Op.Update(_, i, v) => {
       if byte_view(b.t, t) { b = put(b, [cast(t)]) }
-      b = put(get(put(get(b, i), [I32_WRAP]), v), [array_set(t)])
+      b = write_item(put(get(b, i), [I32_WRAP]), d.ty, v)
       b = lget(b, dst)
     },
     ir.Op.Push(_, v) => {
       if byte_view(b.t, t) { b = put(b, [cast(t)]) }
-      b = put(get(len_of(b, x), v), [array_set(t)])
+      b = write_item(len_of(b, x), d.ty, v)
       b = lget(b, dst)
     },
     ir.Op.Concat(_, y) => {
-      b = len_of(put(data_of(len_of(b, x), y), [i32c(0)]), y)
+      b = lane_count(len_of(put(data_of(lane_count(len_of(b, x), d.ty), y), [i32c(0)]), y), d.ty)
       b = lget(put(b, [copy_elements(b, t)]), dst)
     },
     _ => {},
@@ -1928,7 +2084,7 @@ fn scalar_eq(t: ir.Ty) -> Array[Int] {
     ir.Ty.Unit => I32_EQ,
     ir.Ty.Bool => I32_EQ,
     ir.Ty.Char => I32_EQ,
-    ir.Ty.F64 => [0x61],
+    ir.Ty.F32 | ir.Ty.F64 => [0x61],
     _ => [],
   }
 }
@@ -1957,7 +2113,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   let (x2, id) = add_helper(x1, sig, [(5, Val.I32)], [])
   let mut b = Body { x: Extra { named: x2.named.insert(name, id), ..x2 }, ..start }
   let mut o: Array[Int] = []
-  if !scalar_eq(t).is_empty() && (eq || t != ir.Ty.F64) {
+  if !scalar_eq(t).is_empty() && (eq || (t != ir.Ty.F64 && t != ir.Ty.F32)) {
     let lt = if t == ir.Ty.Int { I64_LT_S } else { I32_LT_U }
     let gt = if t == ir.Ty.Int { I64_GT_S } else { I32_GT_U }
     o = flat([raw_get(0), raw_get(1), if eq { scalar_eq(t) } else { flat([lt, IF_I32, i32c(-1), ELSE, raw_get(0), raw_get(1), gt, END]) }])
@@ -1968,10 +2124,31 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     if eq { o = o.concat(I32_EQZ) }
   } else if let ir.Ty.Array(part) = t {
     let a = index_of(b.t, t)
-    let (next, compare) = compare_part(b, part, eq, span)?
+    // Compare both words directly without materializing either record.
+    let (next, compare) = compare_part(b, if pair(b.p, part) { ir.Ty.F64 } else { part }, eq, span)?
     b = next
     let j = raw_get(2)
-    o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, read_element(b, a), raw_get(1), j, read_element(b, a), compare, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)])
+    let load = if part == ir.Ty.F32 { read_element(b, a).push(0xbb) } else { read_element(b, a) }
+    o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, load, raw_get(1), j, load, compare, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)])
+    o = o.concat(if eq { I32_EQ } else { flat([I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END]) })
+  } else if let ir.Ty.Slice(part) = t {
+    let base = index_of(b.t, t)
+    let array = index_of(b.t, ir.Ty.Array(part))
+    let (next, compare) = compare_part(b, part, eq, span)?
+    b = next
+    let mut load = read_element(b, array)
+    if part == ir.Ty.F32 { load = load.push(0xbb) }
+    if pair(b.p, part) {
+      let (next, reader) = pair_access(b, part, false)
+      b = next
+      load = call(reader)
+    }
+    for i in 0..<2 { o = o.concat(flat([raw_get(i), read(base, 2), lset(3 + i)])) }
+    o = o.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), raw_get(4), I32_GE_U, br_if(1)]))
+    for i in 0..<2 {
+      o = o.concat(flat([raw_get(i), read(base, 0), raw_get(i), read(base, 1), raw_get(2), I32_ADD, load]))
+    }
+    o = o.concat(flat([compare, raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)]))
     o = o.concat(if eq { I32_EQ } else { flat([I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END]) })
   } else if !tree_label(b, t).is_empty() {
     if let ir.Ty.Adt(a, args) = t {
@@ -2050,8 +2227,16 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       o = flat([i32c(0), i32c(2), raw_get(0), I64_EXTEND_U, call(runtime_index(b.x, PRINT))])
     },
     // ADR 0288: the host formats both, quoting a nested char.
-    ir.Ty.F64 => {
-      o = flat([i32c(0), i32c(7), raw_get(0), I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
+    ir.Ty.F32 | ir.Ty.F64 => {
+      o = flat([i32c(if t == ir.Ty.F32 { -1 } else { 0 }), i32c(7), raw_get(0), I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
+    },
+    ir.Ty.Tensor(dtype, axes) => {
+      // Print the checked shape even though the GC carrier is an array.
+      let mode = if dtype == "F32" { -3 } else { -2 }
+      let label = "Tensor[" + dtype + ", " + axes.iter().map(ir.index_text).collect().join(", ") + "] ["
+      o = flat([text(b.x, label), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END,
+        i32c(mode), i32c(7), raw_get(0), raw_get(2), array_get(base), I64_REINTERPRET, call(runtime_index(b.x, PRINT)),
+        raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "]")])
     },
     ir.Ty.Char => {
       o = flat([raw_get(1), i32c(8), raw_get(0), I64_EXTEND_U, call(runtime_index(b.x, PRINT))])
@@ -2161,7 +2346,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
         Some(_) => text(b.x, "["),
         None => flat([if b.x.wasi { raw_get(1) } else { i32c(0) }, i32c(6), i64c(0), call(runtime_index(b.x, PRINT))]),
       }
-      o = o.concat(flat([i32c(0), lset(2), raw_get(0), if view { read(base, 2) } else { ARRAY_LEN }, lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1)]))
+      o = o.concat(flat([i32c(0), lset(2), raw_get(0), if view { read(base, 2) } else if pairs(b.p, t) { flat([ARRAY_LEN, i32c(1), [0x76]]) } else { ARRAY_LEN }, lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1)]))
       o = match element {
         Some(_) => o.concat(flat([raw_get(2), IF, text(b.x, ", "), END])),
         None => o.concat(flat([i32c(0), i32c(3)])),
@@ -2174,9 +2359,14 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       }
       match element {
         Some(e) => {
-          o = o.concat(read_element(b, index_of(b.t, ir.Ty.Array(e))))
-          if index(b.t, e).is_some() {
-            o = o.concat(AS_NON_NULL)
+          if pair(b.p, e) {
+            let (next, load) = pair_access(b, e, false)
+            b = next
+            o = o.concat(call(load))
+          } else {
+            o = o.concat(read_element(b, index_of(b.t, ir.Ty.Array(e))))
+            if e == ir.Ty.F32 { o = o.push(0xbb) }
+            if index(b.t, e).is_some() { o = o.concat(AS_NON_NULL) }
           }
           let (b2, show) = printer(b, e, span)?
           b = b2
@@ -3176,7 +3366,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   let (c, pair) = add_type(b, func_type([i, i], [i]))
   let (d, integer) = add_type(c, func_type([Val.I64], []))
   let (e, flag) = add_type(d, func_type([], [i]))
-  let (x, float_ty) = add_type(e, func_type([Val.F64], []))
+  let (x, float_ty) = add_type(e, func_type([Val.F64, i], []))
   let m = "wasi_snapshot_preview1"
   let mut entries = flat([import_entry(m, "fd_write", write_ty), import_entry(m, "proc_exit", action), import_entry(m, "environ_sizes_get", pair), import_entry(m, "environ_get", pair)])
   let mut next = x
@@ -3238,7 +3428,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   }
   let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(2, i)], env))
-  code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (1, i)], wasi_float(offset)))
+  code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (2, i)], wasi_float(offset)))
   // The Component adapter reuses pages above the guest's highest reserved
   // page (zero-based, word 120). Its transient allocations can grow memory
   // before the guest reaches those pages, so memory.size alone is insufficient.
@@ -3269,7 +3459,7 @@ fn wasi_print(offset: Int) -> Array[Int] {
   }
   let byte = flat([word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, c, i32c(8), I32_EQ, IF, literal_bytes(offset, "\\b"), RETURN, END, c, i32c(12), I32_EQ, IF, literal_bytes(offset, "\\f"), RETURN, END, control, RETURN, END, END, c, call(8 + offset)])
   let flush = flat([mode, IF, literal_bytes(offset, "\n"), END, i32c(1), mode, i32c(2), I32_EQ, I32_ADD, call(10 + offset)])
-  let cases = [flat([v, call(9 + offset)]), flat([c, IF, literal_bytes(offset, "true"), ELSE, literal_bytes(offset, "false"), END]), literal_bytes(offset, "()"), byte, quoted.concat(assign_word(32, 0)), flush, flat([quoted, i32c(32), mode, STORE32]), flat([v, [0xbf], call(12 + offset)]), utf.concat(quote), assign_word(16, 128)]
+  let cases = [flat([v, call(9 + offset)]), flat([c, IF, literal_bytes(offset, "true"), ELSE, literal_bytes(offset, "false"), END]), literal_bytes(offset, "()"), byte, quoted.concat(assign_word(32, 0)), flush, flat([quoted, i32c(32), mode, STORE32]), flat([v, [0xbf], mode, call(12 + offset)]), utf.concat(quote), assign_word(16, 128)]
   for (k, body) in cases.iter().enumerate() {
     out = out.concat(flat([tag, i32c(k), I32_EQ, IF, body, RETURN, END]))
   }
@@ -3280,23 +3470,52 @@ fn double(bits: Int) -> Array[Int] { [0x44].concat(le64(bits)) }
 
 fn wasi_float(offset: Int) -> Array[Int] {
   let v = raw_get(0)
+  // -1 denotes F32, -2 and -3 are tensor debug formats (F64, F32).
+  let mode = raw_get(1)
+  let debug = flat([mode, i32c(-1), [0x48]])
+  let narrow = flat([mode, i32c(1), I32_AND])
+  let suffix = flat([debug, IF, literal_bytes(offset, ".0"), END])
   let ten = double(4621819117588971520)
   let zero = double(0)
   let special = flat([v, v, [0x62], IF, literal_bytes(offset, "NaN"), RETURN, END, v, I64_REINTERPRET, i64c(0), I64_LT_S, IF, literal_bytes(offset, "-"), v, [0x99], lset(0), END, v, double(9218868437227405312), [0x61], IF, literal_bytes(offset, "inf"), RETURN, END])
-  let scale = raw_get(3)
-  let digits = raw_get(1)
-  let places = raw_get(2)
+  let scale = raw_get(4)
+  let digits = raw_get(2)
+  let places = raw_get(3)
   let limit = fp(10000000000000000.0)
   // Work in a bounded range. Find the first rounded decimal that
   // converts back to the input, then place the decimal point.
-  let normalize = flat([v, zero, [0x61], IF, literal_bytes(offset, "0"), RETURN, END, LOOP, v, limit, [0x66], IF, v, ten, [0xa3], lset(0), places, i32c(1), I32_SUB, lset(2), br(1), END, v, fp(0.0001), [0x63], IF, v, ten, [0xa2], lset(0), places, i32c(1), I32_ADD, lset(2), br(1), END, END])
-  let rounded = flat([fp(1.0), lset(3), BLOCK, LOOP, v, scale, [0xa2, 0x9e, 0xb0], ltee(1), [0xb9], scale, [0xa3], v, [0x61], br_if(1), digits, i64c(1000000000000000), I64_GE_U, br_if(1), scale, ten, [0xa2], lset(3), places, i32c(1), I32_ADD, lset(2), br(0), END, END])
+  let normalize = flat([LOOP, v, limit, [0x66], IF, v, ten, [0xa3], lset(0), places, i32c(1), I32_SUB, lset(3), br(1), END, v, fp(0.0001), [0x63], IF, v, ten, [0xa2], lset(0), places, i32c(1), I32_ADD, lset(3), br(1), END, END])
+  let rounded = flat([fp(1.0), lset(4), BLOCK, LOOP, v, scale, [0xa2, 0x9e, 0xb0], ltee(2), [0xb9], scale, [0xa3], v, [0x61], br_if(1), digits, i64c(1000000000000000), I64_GE_U, br_if(1), scale, ten, [0xa2], lset(4), places, i32c(1), I32_ADD, lset(3), br(0), END, END])
+  // For binary32 test the decimal on the original binary32 grid.
+  // Start at one significant digit, including for large integers. There
+  // are at most nine digits, well inside the precision of the F64 scratch.
+  // Keep positive powers of ten. Multiplying by a rounded reciprocal
+  // can move an integer at an exact binary32 midpoint to the wrong side.
+  let integer = flat([places, i32c(0), [0x48]])
+  let scaled = flat([integer, [0x04, 0x7c], v, scale, [0xa3], ELSE, v, scale, [0xa2], END])
+  let init = flat([fp(1.0), lset(4), BLOCK, LOOP,
+    scaled, ten, [0x66], IF, scale, ten, [0xa2], lset(4), places, i32c(1), I32_SUB, lset(3), br(1), END,
+    scaled, fp(1.0), [0x63], IF, scale, ten, [0xa2], lset(4), places, i32c(1), I32_ADD, lset(3), br(1), END, END, END])
+  let advance = flat([integer, [0x04, 0x7c], scale, ten, [0xa3], ELSE, scale, ten, [0xa2], END, lset(4), places, i32c(1), I32_ADD, lset(3)])
+  let round_trip = flat([integer, [0x04, 0x7c], digits, [0xb9], scale, [0xa2], ELSE, digits, [0xb9], scale, [0xa3], END, [0xb6, 0xbb], v, [0x61], br_if(1)])
+  // The upper interval can be wider at powers of two. Try its
+  // neighbour too, before increasing the number of significant digits.
+  let short = flat([init, BLOCK, LOOP, scaled, fp(0.5), [0xa0, 0xb0], lset(2), round_trip,
+    digits, i64c(1), I64_ADD, lset(2), round_trip, advance, br(0), END, END,
+    // A value just below a power of ten can round up to 10.
+    digits, i64c(10), I64_EQ, IF, i64c(1), lset(2), places, i32c(1), I32_SUB, lset(3), END])
   // Store the least significant digits in reverse order in scratch.
-  let reversed = flat([i32c(64), lset(4), LOOP, raw_get(4), digits, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, STORE8, raw_get(4), i32c(1), I32_ADD, lset(4), digits, i64c(10), [0x80], ltee(1), I64_EQZ, I32_EQZ, br_if(0), END, raw_get(4), i32c(64), I32_SUB, lset(4)])
-  let pos = raw_get(4)
-  let prefix = flat([places, pos, [0x4e], IF, literal_bytes(offset, "0."), BLOCK, LOOP, places, pos, I32_EQ, br_if(1), literal_bytes(offset, "0"), places, i32c(1), I32_SUB, lset(2), br(0), END, END, i32c(0), lset(2), END])
-  let emit = flat([LOOP, pos, places, I32_EQ, IF, literal_bytes(offset, "."), END, pos, i32c(1), I32_SUB, ltee(4), i32c(64), I32_ADD, LOAD8, call(8 + offset), pos, br_if(0), END, BLOCK, LOOP, places, i32c(0), [0x4e], br_if(1), literal_bytes(offset, "0"), places, i32c(1), I32_ADD, lset(2), br(0), END, END, END])
-  flat([special, normalize, rounded, reversed, prefix, emit])
+  let reversed = flat([i32c(64), lset(5), LOOP, raw_get(5), digits, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, STORE8, raw_get(5), i32c(1), I32_ADD, lset(5), digits, i64c(10), [0x80], ltee(2), I64_EQZ, I32_EQZ, br_if(0), END, raw_get(5), i32c(64), I32_SUB, lset(5)])
+  let pos = raw_get(5)
+  let scientific = flat([debug, pos, places, I32_SUB, i32c(-3), [0x48], pos, places, I32_SUB, i32c(16), [0x4a], I32_OR, I32_AND, IF,
+    pos, places, I32_SUB, i32c(1), I32_SUB, lset(6), pos, i32c(1), I32_SUB, lset(3), END])
+  let prefix = flat([places, pos, [0x4e], IF, literal_bytes(offset, "0."), BLOCK, LOOP, places, pos, I32_EQ, br_if(1), literal_bytes(offset, "0"), places, i32c(1), I32_SUB, lset(3), br(0), END, END, i32c(0), lset(3), END])
+  let emit = flat([LOOP, pos, places, I32_EQ, IF, literal_bytes(offset, "."), END, pos, i32c(1), I32_SUB, ltee(5), i32c(64), I32_ADD, LOAD8, call(8 + offset), pos, br_if(0), END, BLOCK, LOOP, places, i32c(0), [0x4e], br_if(1), literal_bytes(offset, "0"), places, i32c(1), I32_ADD, lset(3), br(0), END, END])
+  let exponent = flat([raw_get(6), IF, literal_bytes(offset, "e"), raw_get(6), [0xac], call(9 + offset), RETURN, END])
+  flat([special, v, zero, [0x61], IF, literal_bytes(offset, "0"), suffix, RETURN, END,
+    narrow, IF, short, ELSE, normalize, rounded, END, reversed, scientific,
+    debug, places, i32c(0), [0x4c], I32_AND, lset(1), prefix, emit, exponent, mode, IF,
+    v, [0x9d], v, [0x61], IF, literal_bytes(offset, ".0"), END, END, END])
 }
 
 pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int) -> Result[Array[Int], String] {

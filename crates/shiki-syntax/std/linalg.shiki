@@ -1,11 +1,15 @@
 module std.linalg
 
+import std.numpy
+
+const MAX_ELEMENTS: Int = 1048576
+
 // Dense row-major matrix with validated dimensions.
 pub struct Matrix {
   rows: Int,
   cols: Int,
   data: Array[F64],
-  invariant rows > 0 && cols > 0 && data.len() == rows * cols
+  invariant rows > 0 && cols > 0 && rows <= MAX_ELEMENTS / cols && data.len() == rows * cols
 }
 
 pub struct LuFactor {
@@ -28,7 +32,7 @@ pub struct Eigen {
 }
 
 pub fn from_flat(rows: Int, cols: Int, data: Array[F64]) -> Result[Matrix, String] {
-  if rows <= 0 || cols <= 0 || rows * cols > 65536 || data.len() != rows * cols {
+  if rows <= 0 || cols <= 0 || rows > MAX_ELEMENTS / cols || data.len() != rows * cols {
     return Err("invalid matrix dimensions")
   }
   Matrix.try_from(rows, cols, data)
@@ -40,8 +44,8 @@ pub fn from_rows(rows: Array[Array[F64]]) -> Result[Matrix, String] {
   }
   let r = rows.len()
   let c = rows[0].len()
-  if r * c > 65536 {
-    return Err("matrix exceeds 65536 elements")
+  if r > MAX_ELEMENTS / c {
+    return Err("matrix exceeds 1048576 elements")
   }
   let mut flat: Array[F64] = []
   for row in rows {
@@ -54,36 +58,70 @@ pub fn from_rows(rows: Array[Array[F64]]) -> Result[Matrix, String] {
 }
 
 pub fn zeros(rows: Int, cols: Int) -> Result[Matrix, String] {
-  if rows <= 0 || cols <= 0 || rows * cols > 65536 {
+  if rows <= 0 || cols <= 0 || rows > MAX_ELEMENTS / cols {
     return Err("invalid matrix dimensions")
   }
-  let mut data: Array[F64] = []
-  for _ in 0..<(rows * cols) { data = data.push(0.0) }
+  let data = Array.filled(rows * cols, 0.0)
   Matrix.try_from(rows, cols, data)
 }
 
 pub fn identity(n: Int) -> Result[Matrix, String] {
-  if n <= 0 || n * n > 65536 {
+  if n <= 0 || n > MAX_ELEMENTS / n {
     return Err("invalid identity size")
   }
-  let mut data: Array[F64] = []
-  for _ in 0..<(n * n) { data = data.push(0.0) }
+  let mut data = Array.filled(n * n, 0.0)
   for i in 0..<n { data[i * n + i] = 1.0 }
   Matrix.try_from(n, n, data)
 }
 
 pub fn diagonal(diag: Array[F64]) -> Result[Matrix, String] {
   let n = diag.len()
-  if n == 0 || n * n > 65536 {
+  if n == 0 || n > MAX_ELEMENTS / n {
     return Err("invalid diagonal size")
   }
-  let mut data: Array[F64] = []
-  for _ in 0..<(n * n) { data = data.push(0.0) }
+  let mut data = Array.filled(n * n, 0.0)
   for i in 0..<n { data[i * n + i] = diag[i] }
   Matrix.try_from(n, n, data)
 }
 
 impl Matrix {
+  pub fn from_tensor[const R: Nat, const C: Nat](t: Tensor[F64, R, C]) -> Result[Self, String] {
+    let axes = t.shape()
+    from_flat(axes[0], axes[1], t.data())
+  }
+
+  pub fn to_tensor[const R: Nat, const C: Nat](self: Self, like: Tensor[F64, R, C]) -> Result[Tensor[F64, R, C], String] {
+    if like.shape() != [self.rows, self.cols] {
+      return Err("tensor shape mismatch")
+    }
+    Ok(like.with_data(self.data))
+  }
+
+  pub fn from_tensor_f32[const R: Nat, const C: Nat](t: Tensor[F32, R, C]) -> Result[Self, String] {
+    let axes = t.shape()
+    from_flat(axes[0], axes[1], t.data())
+  }
+
+  pub fn to_tensor_f32[const R: Nat, const C: Nat](self: Self, like: Tensor[F32, R, C]) -> Result[Tensor[F32, R, C], String] {
+    if like.shape() != [self.rows, self.cols] {
+      return Err("tensor shape mismatch")
+    }
+    Ok(like.with_data(self.data))
+  }
+
+  pub fn as_slice(self: Self) -> Slice[F64] { self.data.as_slice() }
+
+  pub fn from_ndarray(a: numpy.NDArray) -> Result[Self, String] {
+    if a.shape.len() != 2 {
+      return Err("expected rank two")
+    }
+    from_flat(a.shape[0], a.shape[1], a.to_values())
+  }
+
+  pub fn to_ndarray(self: Self) -> Result[numpy.NDArray, String] {
+    numpy.array(self.data, [self.rows, self.cols])
+  }
+
   @no_alloc
   pub fn row_count(self: Self) -> Int { self.rows }
   @no_alloc
@@ -185,6 +223,9 @@ impl Matrix {
     let m = self.rows
     let p = self.cols
     let q = other.cols
+    if m > MAX_ELEMENTS / q {
+      return Err("matrix product exceeds 1048576 elements")
+    }
     let ad = self.data
     let bd = other.data
     let mut out: Array[F64] = []
@@ -248,6 +289,9 @@ fn all_finite(xs: Array[F64]) -> Bool {
 
 // Partial-pivoting LU factorization (P * A = L * U).
 pub fn lu(a: Matrix) -> Result[LuFactor, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
   if a.rows != a.cols {
     return Err("LU requires a square matrix")
   }
@@ -402,8 +446,7 @@ pub fn inv(a: Matrix) -> Result[Matrix, String] {
   let piv = f.pivots
   let ld = f.l.data
   let ud = f.u.data
-  let mut data: Array[F64] = []
-  for _ in 0..<(n * n) { data = data.push(0.0) }
+  let mut data = Array.filled(n * n, 0.0)
   let mut y: Array[F64] = []
   let mut x: Array[F64] = []
   for _ in 0..<n {
@@ -442,6 +485,9 @@ pub fn inv(a: Matrix) -> Result[Matrix, String] {
 
 // Cholesky factorization A = L * L^T for symmetric positive-definite matrices.
 pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
   if a.rows != a.cols {
     return Err("Cholesky requires a square matrix")
   }
@@ -646,6 +692,9 @@ fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64
 
 // Thin Householder QR factorization for m >= n matrices.
 pub fn qr(a: Matrix) -> Result[QrFactor, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
   let m = a.rows
   let n = a.cols
   if m < n {
@@ -756,6 +805,9 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
 // Cyclic Jacobi eigenvalue decomposition for real symmetric matrices.
 // Eigenvalues are returned in descending order with matching eigenvector columns.
 pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
   if a.rows != a.cols {
     return Err("jacobi_eigen requires a square matrix")
   }
@@ -966,6 +1018,9 @@ impl ComplexEigen {
 // diagonal balancing, Householder upper Hessenberg reduction, and Francis
 // implicit double-shift QR iteration.
 pub fn eigvals(a: Matrix) -> Result[Array[Complex[F64]], String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
   if a.rows != a.cols {
     return Err("eigvals requires a square matrix")
   }
@@ -980,6 +1035,9 @@ pub fn eigvals(a: Matrix) -> Result[Array[Complex[F64]], String] {
 
 // Eigenvalues and right eigenvectors of a general real square matrix.
 pub fn eig(a: Matrix) -> Result[ComplexEigen, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
   if a.rows != a.cols {
     return Err("eig requires a square matrix")
   }
@@ -1038,6 +1096,9 @@ fn validate_svd_tolerance(tol: SvdTolerance) -> Result[Unit, String] {
 }
 
 pub fn svd(a: Matrix) -> Result[SvdFactor, String] {
+  if a.data.len() > 65536 {
+    return Err("dense factorization exceeds 65536 elements")
+  }
   let m = a.rows
   let n = a.cols
   let k = if m < n { m } else { n }

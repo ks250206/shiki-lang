@@ -45,6 +45,7 @@ import format as fmt
 import comptime
 import check
 import lower
+import core_bin
 import core_js
 import wasmgc
 import component
@@ -53,6 +54,9 @@ import resolve
 
 fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)]) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
+    if args.get(2) == Some("--gc") {
+      return wasmgc.generate(sources, "")
+    }
     return wasmgc.generate_wasi(sources, files, files, "")
   }
   testing.wasi_bench(sources, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "")
@@ -65,7 +69,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     None => "lex",
   }
   if ["help", "--help", "-h"].contains(stage) || ["-h", "--help"].contains(args.get(1).unwrap_or("")) {
-    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target native|jit|js|wasm-gc|wasm|wasip2|wit|component|browser|gpu  --webgpu  -o FILE  --locked  --no-cache  --no-dbg\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
+    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target interpreter|native|jit|js|wasm-gc|wasm|wasip2|wit|component|browser|gpu  --webgpu  -o FILE  --locked  --no-cache  --no-dbg\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
     return Ok(())
   }
   if stage == "--version" || stage == "-V" {
@@ -159,6 +163,12 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       }
       sources = sources.push((if local == "" { key } else { key + "\0" + local }, text))
       files = files.push((parts[4 * i + 2], text))
+    }
+    if args.get(2) == Some("--core") {
+      let lib = ("<prelude>", prelude + "\n" + lower.FORMAT_PRELUDE)
+      let program = lower.native_user(sources.push(lib), []).map_err(fn(d) { d.message })?
+      print(core_bin.request(program, files.push(lib), false))
+      return Ok(())
     }
     let mut result = emit_snapshot(args, sources, files)
     if let Err(d) = result {

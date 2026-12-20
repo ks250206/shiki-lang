@@ -250,6 +250,7 @@ pub const JIT_BACKEND: &str = "jit_backend_error";
 pub fn jit(
     command: &str,
     checked: &shiki_interpreter::Checked<'_>,
+    specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
 ) -> Result<Option<shiki_interpreter::native_codegen::jit::Jit>, Diagnostic> {
     use shiki_interpreter::native_codegen::jit::{self, Rejection};
     match requested() {
@@ -265,7 +266,7 @@ pub fn jit(
         Requested::Core if forced_legacy() => return Ok(None),
         _ => {}
     }
-    match jit::compile(checked) {
+    match specialized.map_or_else(|| jit::compile(checked), jit::compile_verified) {
         Ok(compiled) => Ok(Some(compiled)),
         Err(Rejection::Unsupported(u)) => {
             record(command, "jit", "unsupported", Some(JIT_UNSUPPORTED));

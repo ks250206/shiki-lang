@@ -15,7 +15,7 @@ pub(crate) fn checked_array(
     let V::Array(xs, _) = value else {
         unreachable!("checked Array[Int]")
     };
-    let raw = if matches!(xs, Buffer::Dense(_)) {
+    let raw = if matches!(xs, Buffer::Bytes(_)) {
         value.clone()
     } else {
         let mut data = Vec::with_capacity(xs.len());

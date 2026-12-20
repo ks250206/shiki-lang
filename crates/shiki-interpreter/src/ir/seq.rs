@@ -51,7 +51,9 @@ pub(super) fn method(receiver: &IrTy, name: &str, arity: usize) -> Option<SeqOp>
     Some(match (receiver, name, arity) {
         (Array(_) | Slice(_) | String | StrView, "len", 0) => SeqOp::Length,
         (String | StrView, "byte_len", 0) => SeqOp::ByteLength,
-        (Array(_) | Slice(_), "as_slice", 0) | (String | StrView, "as_view", 0) => SeqOp::View,
+        (Array(_) | Slice(_), "as_slice", 0)
+        | (Array(_), "as_view", 0)
+        | (String | StrView, "as_view", 0) => SeqOp::View,
         (Array(_) | Slice(_) | String | StrView, "view", 2) => SeqOp::View,
         (Array(_), "push", 1) => SeqOp::Push,
         (Slice(_), "to_array", 0) | (StrView, "to_string", 0) => SeqOp::Own,
@@ -91,6 +93,7 @@ fn leaves(adts: &[Adt], ty: &IrTy, names: &mut Vec<AdtId>) -> bool {
         | IrTy::Int
         | IrTy::Bool
         | IrTy::Tensor(..)
+        | IrTy::F32
         | IrTy::F64
         | IrTy::Char
         | IrTy::String

@@ -57,7 +57,8 @@ impl Window {
             return self.buffer.clone();
         }
         match &self.buffer {
-            Buffer::Dense(d) => Buffer::Dense(Arc::new(d.slice(self.lo, self.hi))),
+            Buffer::Bytes(d) => Buffer::Bytes(Arc::new(d.slice(self.lo, self.hi))),
+            Buffer::Dense(p) => p.slice(self.lo..self.hi),
             Buffer::Packed(p) => Buffer::packed(p.kind, p.data[self.lo..self.hi].to_vec()),
             Buffer::Values(v) => Buffer::Values(Arc::new(v[self.lo..self.hi].to_vec())),
             Buffer::Nullable(n) => {
@@ -305,7 +306,7 @@ pub fn is_method(op: &str) -> bool {
 pub fn handles(base: &Value, op: &str) -> bool {
     match base {
         Value::Slice(..) | Value::StrView(_) => METHODS.contains(&op),
-        Value::Array(..) => matches!(op, "as_slice" | "view"),
+        Value::Array(..) => matches!(op, "as_slice" | "as_view" | "view"),
         Value::Lit(Literal::String(_)) => matches!(op, "as_view" | "view"),
         _ => false,
     }
@@ -333,7 +334,7 @@ pub fn method(base: &Value, op: &str, args: &[Value], span: Span) -> Fallible<Va
         Value::Array(xs, depth) => {
             let window = Window::whole(xs.clone());
             match op {
-                "as_slice" => Ok(Value::Slice(window, *depth)),
+                "as_slice" | "as_view" => Ok(Value::Slice(window, *depth)),
                 _ => {
                     let (lo, hi) =
                         range(args, window.len()).ok_or_else(|| bad_range(args, xs.len(), span))?;

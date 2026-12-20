@@ -31,3 +31,6 @@ pub fn function(f: &str) -> String {
 pub fn name(t: &str) -> String {
     format!("{PATH}::Wg{t}")
 }
+
+/// Shared functions for the numeric method bridge (ADR 0343).
+pub const COMPLEX: &str = include_str!("complex.shiki");
