@@ -237,6 +237,16 @@ fn main() effects { Console } {
         .unwrap();
     assert!(!clif.is_empty() && text.ends_with(&clif));
     assert!(text.contains(" = call %shiki_rt_value("));
+    for op in [
+        "; ssa.i64",
+        " = sadd_overflow cold R001",
+        " = load.index cold bounds",
+        "; sync v",
+        "; reload.i64",
+        "; brif v",
+    ] {
+        assert!(text.contains(op), "missing hybrid plan operation {op}");
+    }
     assert_eq!(
         text.as_bytes(),
         invoke(&["build", "main.shiki", "--emit", "clif"])

@@ -253,7 +253,6 @@ struct Runtime {
     poll: Option<FuncId>,
     /// Imported lazily on the first SIMD-lowered sequence loop.
     seq: Option<FuncId>,
-    set_int: Option<FuncId>,
 }
 
 fn import(m: &mut impl Module, name: &str) -> Result<FuncId, Error> {
@@ -328,7 +327,6 @@ fn generate_internal<M: Module>(
         trap: import(m, "shiki_rt_trap")?,
         poll: None,
         seq: None,
-        set_int: None,
     };
     let mut out = Generated::default();
     let funcs = &program.program().functions;

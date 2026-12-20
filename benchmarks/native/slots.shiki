@@ -1,0 +1,16 @@
+import std.bench
+struct Input { title: String, data: Array[Int] }
+fn mix(s: Input, n: Int) -> Int {
+  let base = s.data[0] + s.title.len()
+  let mut i = 0
+  let mut sum = 0
+  while i < n {
+    sum += (i * 3 + base) % 101
+    i += 1
+  }
+  sum + s.data[1]
+}
+fn main() {
+  let s = Input { title: "slots", data: [2, 7] }
+  let observed = bench.black_box(mix(s, 10000))
+}

@@ -8,6 +8,9 @@ use crate::ir::{
 };
 use abi::Action;
 use cranelift_module::FuncOrDataId;
+
+mod scalar;
+
 pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Error> {
     for name in [
         "shiki_rt_frame",
@@ -20,14 +23,13 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
     }
     Ok(())
 }
-/// `shiki_rt_word` method selector returning `owner != NULL` for a slot.
-const NICHE_PRESENT: u32 = u32::MAX - 1;
-/// Variant index of `Some` in the builtin `Option` (`None` is 0).
-const NICHE_SOME_VARIANT: usize = 1;
+
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     frame: Value,
     rc: bool,
+    regs: BTreeMap<ValueId, scalar::Register>,
+    synced: BTreeSet<ValueId>,
 }
 impl<M: Module> Body<'_, '_, M> {
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
@@ -126,22 +128,14 @@ impl<M: Module> Slots<'_, '_, M> {
             .helper("shiki_rt_word", &[self.frame, id, k])
             .unwrap()
     }
-    fn write_int_slot(&mut self, set_int_fn: FuncId, v: ValueId, word: Value) {
-        let id = self.body.number(v.0);
-        let r = self
-            .body
-            .m
-            .declare_func_in_func(set_int_fn, self.body.b.func);
-        self.body.b.ins().call(r, &[self.frame, id, word]);
-    }
     fn emit_simd_sum_prologue(
         &mut self,
         cand: &simd::SimdSumLoop,
         failure: Block,
     ) -> Result<(), Error> {
         let normal_header = self.body.b.create_block();
-        let i0 = self.word(cand.param_i, u32::MAX);
-        let acc0 = self.word(cand.param_acc, u32::MAX);
+        let i0 = self.read(cand.param_i);
+        let acc0 = self.read(cand.param_acc);
         let seq_fn = match self.body.rt.seq {
             Some(id) => id,
             None => *self
@@ -149,14 +143,6 @@ impl<M: Module> Slots<'_, '_, M> {
                 .rt
                 .seq
                 .insert(import(self.body.m, "shiki_rt_seq")?),
-        };
-        let set_int_fn = match self.body.rt.set_int {
-            Some(id) => id,
-            None => *self
-                .body
-                .rt
-                .set_int
-                .insert(import(self.body.m, "shiki_rt_set_int")?),
         };
         let poll_fn = match self.body.rt.poll {
             Some(id) => id,
@@ -261,8 +247,8 @@ impl<M: Module> Slots<'_, '_, M> {
             .brif(poll_status, vec_abort, &[], vec_body, &[]);
 
         self.body.b.switch_to_block(vec_abort);
-        self.write_int_slot(set_int_fn, cand.param_i, cur_i);
-        self.write_int_slot(set_int_fn, cand.param_acc, cur_acc);
+        self.define(cand.param_i, cur_i);
+        self.define(cand.param_acc, cur_acc);
         self.body.b.ins().jump(failure, &[]);
 
         self.body.b.switch_to_block(vec_body);
@@ -314,8 +300,8 @@ impl<M: Module> Slots<'_, '_, M> {
             .jump(vec_done, &[fail_i.into(), fail_acc.into()]);
 
         self.body.b.switch_to_block(vec_done);
-        self.write_int_slot(set_int_fn, cand.param_i, out_i);
-        self.write_int_slot(set_int_fn, cand.param_acc, out_acc);
+        self.define(cand.param_i, out_i);
+        self.define(cand.param_acc, out_acc);
         self.body.b.ins().jump(normal_header, &[]);
 
         self.body.b.switch_to_block(normal_header);
@@ -327,8 +313,8 @@ impl<M: Module> Slots<'_, '_, M> {
         failure: Block,
     ) -> Result<(), Error> {
         let normal_header = self.body.b.create_block();
-        let i0 = self.word(cand.param_i, u32::MAX);
-        let acc0 = self.word(cand.param_acc, u32::MAX);
+        let i0 = self.read(cand.param_i);
+        let acc0 = self.read(cand.param_acc);
         let seq_fn = match self.body.rt.seq {
             Some(id) => id,
             None => *self
@@ -336,14 +322,6 @@ impl<M: Module> Slots<'_, '_, M> {
                 .rt
                 .seq
                 .insert(import(self.body.m, "shiki_rt_seq")?),
-        };
-        let set_int_fn = match self.body.rt.set_int {
-            Some(id) => id,
-            None => *self
-                .body
-                .rt
-                .set_int
-                .insert(import(self.body.m, "shiki_rt_set_int")?),
         };
         let poll_fn = match self.body.rt.poll {
             Some(id) => id,
@@ -438,8 +416,8 @@ impl<M: Module> Slots<'_, '_, M> {
             .brif(poll_status, sc_abort, &[], sc_body, &[]);
 
         self.body.b.switch_to_block(sc_abort);
-        self.write_int_slot(set_int_fn, cand.param_i, cur_i);
-        self.write_int_slot(set_int_fn, cand.param_acc, cur_acc);
+        self.define(cand.param_i, cur_i);
+        self.define(cand.param_acc, cur_acc);
         self.body.b.ins().jump(failure, &[]);
 
         self.body.b.switch_to_block(sc_body);
@@ -465,8 +443,8 @@ impl<M: Module> Slots<'_, '_, M> {
             .jump(sc_loop, &[next_i.into(), sum.into()]);
 
         self.body.b.switch_to_block(sc_done);
-        self.write_int_slot(set_int_fn, cand.param_i, out_i);
-        self.write_int_slot(set_int_fn, cand.param_acc, out_acc);
+        self.define(cand.param_i, out_i);
+        self.define(cand.param_acc, out_acc);
         self.body.b.ins().jump(normal_header, &[]);
 
         self.body.b.switch_to_block(normal_header);
@@ -508,19 +486,11 @@ impl<M: Module> Slots<'_, '_, M> {
         i: &Instruction,
         step: &abi::Step,
         repr: Repr,
-        operand_repr: Option<Repr>,
+        mut args: Vec<ValueId>,
     ) -> Result<Value, Error> {
-        let mut args = ir::seq::operands(&i.op);
         let mut data = vec![];
         let mut imm = 0;
         let op = match &i.op {
-            Op::Literal(Literal::F64(bits)) => {
-                imm = *bits as i64;
-                79
-            }
-            Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitAnd, _) => 51,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitOr, _) => 52,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::IntBitXor, _) => 53,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidStart, _) => 80,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidContinue, _) => 81,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphabetic, _) => 54,
@@ -529,21 +499,12 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsUppercase, _) => 57,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsLowercase, _) => 58,
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntUnsignedText, _) => 59,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Bits, _) => 60,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _) => 107,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64FromBits, _) => 61,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF32, _) => 62,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF16, _) => 63,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToBF16, _) => 64,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsInfinite, _) => 65,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Add, _) => 66,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sub, _) => 67,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Mul, _) => 68,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Div, _) => 69,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Rem, _) => 70,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Neg, _) => 71,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Abs, _) => 82,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sqrt, _) => 83,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Floor, _) => 84,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Ceil, _) => 85,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Round, _) => 86,
@@ -571,19 +532,8 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsFinite, _) => 73,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Parse, _) => 74,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Parses, _) => 75,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::IntToF64, _) => 76,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToInt, _) => 77,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsNan, _) => 78,
-            Op::Literal(Literal::Char(c)) => {
-                imm = i64::from(u32::from(*c));
-                35
-            }
-            Op::Intrinsic(ir::intrinsic::Intrinsic::CharCode, _) => 36,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharFrom, _) => 37,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsWhitespace, _) => 38,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::IntShl, _) => 39,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::IntShr, _) => 40,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::StrByte, _) => 41,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueEq, _) => 42,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueCmp, _) => 43,
             Op::Intrinsic(
@@ -601,15 +551,6 @@ impl<M: Module> Slots<'_, '_, M> {
                     span: i.result.span,
                     feature: "native operation",
                 }));
-            }
-            Op::Literal(Literal::Unit) => 0,
-            Op::Literal(Literal::Int(x)) => {
-                imm = *x;
-                1
-            }
-            Op::Literal(Literal::Bool(x)) => {
-                imm = i64::from(*x);
-                2
             }
             Op::Text(x) => {
                 data.extend(x.as_bytes());
@@ -713,17 +654,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 imm = k.0 as i64;
                 11
             }
-            Op::IsVariant(_, k) if operand_repr == Some(Repr::NicheOption) => {
-                // `Some` is variant 1 of the builtin `Option` (ABI-verified).
-                imm = i64::from(k.0 == NICHE_SOME_VARIANT);
-                34
-            }
-            Op::IsVariant(_, k) => {
-                imm = k.0 as i64;
-                12
-            }
             Op::Length(_) => 13,
-            Op::ByteLength(_) => 14,
             Op::Index(..) => 15,
             Op::View { .. } => 16,
             Op::Update { source, .. } | Op::Push(source, _) => {
@@ -766,17 +697,17 @@ impl<M: Module> Slots<'_, '_, M> {
                 20
             }
             Op::Own(..) => 21,
-            Op::CheckedAdd(..) => 22,
-            Op::CheckedSub(..) => 23,
-            Op::CheckedMul(..) => 24,
-            Op::CheckedDiv(..) => 25,
-            Op::CheckedRem(..) => 26,
-            Op::CheckedNeg(..) => 27,
-            Op::Not(..) => 28,
-            Op::Compare(k, ..) => {
-                imm = *k as i64;
-                29
-            }
+            Op::Literal(_)
+            | Op::IsVariant(..)
+            | Op::ByteLength(_)
+            | Op::CheckedAdd(..)
+            | Op::CheckedSub(..)
+            | Op::CheckedMul(..)
+            | Op::CheckedDiv(..)
+            | Op::CheckedRem(..)
+            | Op::CheckedNeg(..)
+            | Op::Not(..)
+            | Op::Compare(..) => unreachable!("inline scalar"),
             Op::Call { .. } => unreachable!(),
         };
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
@@ -826,6 +757,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
 ) -> Result<(), Error> {
     let f = &p.functions[n];
     let ptr = m.isa().pointer_type();
+    if ptr != I64 {
+        return Err(reject(f.signature.item.span, "64-bit slot layout required"));
+    }
     let offset = rt.layout.frame_offset;
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
@@ -898,7 +832,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
         .unwrap();
     let oom = body.b.create_block();
-    body.b.ins().brif(local, blocks[0], &[], oom, &[]);
+    let ready = body.b.create_block();
+    body.b.ins().brif(local, ready, &[], oom, &[]);
     body.b.switch_to_block(oom);
     if !wrapper {
         let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
@@ -910,12 +845,21 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
+    let regs = scalar::registers(&mut body.b, plan);
     let mut s = Slots {
+        regs,
+        synced: BTreeSet::new(),
         body,
         frame: local,
         rc: plan.rc_elision,
     };
+    s.body.b.switch_to_block(ready);
+    for &id in &params {
+        s.reload(id);
+    }
+    s.body.b.ins().jump(blocks[0], &[]);
     for (bi, block) in f.blocks.iter().enumerate() {
+        s.synced.clear();
         s.body.b.switch_to_block(blocks[bi]);
         if insert {
             let code = s
@@ -949,8 +893,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let bp = &plan.blocks[bi];
         for (inst, step) in block.instructions.iter().zip(&bp.steps) {
             let d = &inst.result;
+            if let Some(value) = s.inline(inst, plan, failure)? {
+                // Scalar operations consume only immediates and borrowed projections.
+                debug_assert!(!step.args.iter().any(|a| matches!(a, Action::Move(_))));
+                s.define(d.id, value);
+                continue;
+            }
+            let args = ir::seq::operands(&inst.op);
+            s.sync(&args);
             let code = if let Op::Call { target, .. } = &inst.op {
-                let args = ir::seq::operands(&inst.op);
                 // Per-argument caller transfer: 0 retains, 1 moves the slot
                 // (only its last occurrence), 2 is a Borrow pinned by the
                 // caller for the whole call. The dispatch pin precedes the
@@ -1000,13 +951,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let code = match target {
                     Callee::Direct(id) => s.body.status(out.functions[id.0], &argv),
                     _ => {
-                        let slot = match target {
+                        let index = match target {
                             Callee::Dyn { method, .. } => {
-                                p.functions[method.0].declaration.unwrap().1 as u32
+                                let slot = p.functions[method.0].declaration.unwrap().1 as u32;
+                                s.word(args[0], slot)
                             }
-                            _ => u32::MAX,
+                            _ => s.tag(args[0], Repr::Closure),
                         };
-                        let index = s.word(args[0], slot);
                         let table = s.body.function_table(&out.functions)?;
                         let b = &mut s.body.b;
                         let signature = b.func.signature.clone();
@@ -1048,12 +999,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
                 code
             } else {
-                let operand_repr = ir::seq::operands(&inst.op)
-                    .first()
-                    .and_then(|v| plan.values.get(v).copied());
-                s.value(p, inst, step, plan.values[&d.id], operand_repr)?
+                s.value(p, inst, step, plan.values[&d.id], args)?
             };
             s.check(code, failure);
+            s.reload(d.id);
             // Calls and masked aggregates already cleared every moved slot.
             // Push and Update keep the drop: their copy fallback leaves the
             // consumed source in place.
@@ -1097,6 +1046,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let mut edges = vec![];
         match &t.kind {
             Exit::Return(v) => {
+                s.sync(&[*v]);
                 let zero = s.body.number(0);
                 let id = s.body.number(v.0);
                 let take = s
@@ -1130,6 +1080,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     })
                 });
                 if let Some((k, x, y)) = comparison {
+                    s.sync(&[x, y]);
                     let site = s.body.site(t.span, 0, k as i64, &[x, y], &[])?;
                     s.operation(site, 31);
                 } else {
@@ -1158,7 +1109,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 then_,
                 else_,
             } => {
-                let cond = s.word(*condition, u32::MAX);
+                let cond = s.read(*condition);
                 let a = s.body.b.create_block();
                 let b = s.body.b.create_block();
                 edges.extend([(a, then_, None), (b, else_, None)]);
@@ -1169,17 +1120,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 cases,
                 default,
             } => {
-                let tag = if plan.values.get(value) == Some(&Repr::NicheOption) {
-                    // Discriminant of a null-pointer niche option comes from
-                    // `owner != NULL` alone: there is no tag to read.
-                    let present = s.word(*value, NICHE_PRESENT);
-                    let b = &mut s.body.b;
-                    let some = b.ins().iconst(I64, NICHE_SOME_VARIANT as i64);
-                    let none = b.ins().iconst(I64, 0);
-                    b.ins().select(present, some, none)
-                } else {
-                    s.word(*value, u32::MAX)
-                };
+                let tag = s.tag(*value, plan.values[value]);
                 for case in cases {
                     let yes = s.body.b.create_block();
                     let no = s.body.b.create_block();
@@ -1211,16 +1152,30 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let code = s.body.status(id, &[ctx]);
                 s.check(code, failure);
             }
-            let dst: Vec<_> = f.blocks[e.target.0].params.iter().map(|p| p.id).collect();
-            let payload = dst.len() - e.args.len();
+            // Keep the entire switch projection prefix in field order for
+            // project(v, i). Remaining scalar arguments use SSA parallel copies.
+            let params = &f.blocks[e.target.0].params;
+            let payload = params.len() - e.args.len();
             let mut src = vec![selector.unwrap_or(ValueId(0)); payload];
-            src.extend(&e.args);
-            let moves: Vec<_> = src
-                .iter()
-                .enumerate()
-                .map(|(i, v)| u8::from(i >= payload && transfer.args.contains(&Action::Move(*v))))
-                .collect();
+            let mut dst: Vec<_> = params[..payload].iter().map(|p| p.id).collect();
+            let mut moves = vec![0; payload];
+            let mut copies = Vec::new();
+            for (&v, param) in e.args.iter().zip(&params[payload..]) {
+                if s.regs.contains_key(&param.id) {
+                    copies.push((param.id, s.read(v)));
+                } else {
+                    src.push(v);
+                    dst.push(param.id);
+                    moves.push(u8::from(transfer.args.contains(&Action::Move(v))));
+                }
+            }
             s.transfer(&src, &dst, payload, &dead(e.target), &moves)?;
+            for &id in &dst[..payload] {
+                s.reload(id);
+            }
+            for (id, value) in copies {
+                s.define(id, value);
+            }
             s.body.b.ins().jump(blocks[e.target.0], &[]);
         }
         s.body.b.switch_to_block(failure);

@@ -338,3 +338,42 @@ fn unsupported_before_declaration() {
     assert!(matches!(err,native_codegen::Error::Unsupported(e) if e.span==span));
     assert!(m.get_name("shiki_rt_enter").is_none());
 }
+
+#[test]
+fn mixed_scalar_loop_has_no_value_word_or_edge_relocations() {
+    // The aggregate stays live through every edge. Its length and the F64
+    // recurrence are total, so even cold paths need no value-helper call.
+    let ast = parse(
+        "fn count(xs: Array[Int], start: F64, end: F64) -> F64 {
+            let mut x = start
+            while x < end { x += 0.5 }
+            x + xs.len().to_f64()
+        }",
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let mut module = object_module();
+    let code = native_codegen::generate(&mut module, &ir::verify(&core).unwrap()).unwrap();
+    assert!(code.clif.contains("fcmp") && code.clif.contains("fadd"));
+    let bytes = module.finish().emit().unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let mut refs = Vec::new();
+    for (_, r) in file.sections().flat_map(|s| s.relocations()) {
+        if let RelocationTarget::Symbol(id) = r.target() {
+            refs.push(
+                file.symbol_by_index(id)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .trim_start_matches('_'),
+            );
+        }
+    }
+    for required in ["shiki_rt_frame", "shiki_rt_finish", "shiki_rt_poll"] {
+        assert!(refs.contains(&required), "{refs:?}");
+    }
+    for redundant in ["shiki_rt_value", "shiki_rt_word", "shiki_rt_edge"] {
+        assert!(!refs.contains(&redundant), "{refs:?}");
+    }
+}

@@ -1,0 +1,8 @@
+fn advance(xs: Array[Int], label: String) -> Int effects { Console } {
+  let n = xs[0] + 1
+  println(label)
+  xs[1] + n
+}
+fn main() effects { Console } {
+  println(advance([0, Int.MAX], "overflow"))
+}

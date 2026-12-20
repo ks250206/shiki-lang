@@ -91,3 +91,18 @@ pub fn slot(p: ir.Program, t: ir.Ty) -> Result[Slot, String] {
 pub fn mode(s: Slot, local: Bool) -> String {
   if !s.heap { "Immediate" } else if local { "Borrow" } else { "Own" }
 }
+
+// ADR 0333. Keep the public Slot spelling above for calls and ownership.
+// Only primitive values may cross ordinary block edges without a Slot.
+// EnumTag still carries a descriptor for display and aggregate packing.
+pub fn storage(s: Slot) -> String {
+  if s.kind == "Number" && s.words == "f64" {
+    return "f64"
+  }
+  if s.kind == "Number" || s.kind == "Unit" {
+    return "i64"
+  }
+  s.kind
+}
+
+pub fn register(kind: String) -> Bool { kind == "i64" || kind == "f64" }

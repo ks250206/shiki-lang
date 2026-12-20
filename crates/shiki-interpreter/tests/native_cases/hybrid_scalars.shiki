@@ -1,0 +1,13 @@
+struct Scalar { flag: Bool, letter: Char, scale: F64, value: Int }
+fn show(s: Scalar) effects { Console } {
+  let nan = s.scale / s.scale
+  println([nan != nan, nan == nan, nan < 1.0, nan <= 1.0, nan > 1.0, nan >= 1.0])
+  println([s.letter < '界', s.letter == '式', s.flag, !s.flag, nan.is_nan()])
+  println([s.letter, 'Z'])
+  println([s.scale, -s.scale])
+  println([s.value ^ -1, s.value ^ 7, s.value & 9, s.value | 8])
+  println([(), ()])
+}
+fn main() effects { Console } {
+  show(Scalar { flag: true, letter: '式', scale: 0.0, value: -13 })
+}
