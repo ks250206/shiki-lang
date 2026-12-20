@@ -57,6 +57,7 @@ const MODULE_CATEGORY = {
   crypto: 'crypto', hash: 'crypto', ident: 'crypto', jwt: 'crypto', nanoid: 'crypto',
   otp: 'crypto', random: 'crypto', ulid: 'crypto', uuid: 'crypto',
   // math
+  autodiff: 'math', integrate: 'math', special: 'math',
   control: 'math', expr: 'math', geometry: 'math', interp: 'math', linalg: 'math',
   math: 'math', numeric: 'math', optimize: 'math', polynomial: 'math',
   sparse: 'math', stats: 'math', uncertain: 'math',
@@ -67,7 +68,7 @@ const MODULE_CATEGORY = {
   parquet: 'data_ml', prompt: 'data_ml', safetensors: 'data_ml', ui: 'data_ml', vector: 'data_ml',
   // science
   audio: 'science', color: 'science', constants: 'science', crystal: 'science',
-  battery: 'science', dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
+  battery: 'science', dsp: 'science', eis: 'science', fft: 'science', geo: 'science', hdf5: 'science',
   image: 'science', modbus: 'science', mqtt: 'science', netcdf: 'science', opcua: 'science',
   pde: 'science', plot: 'science', scpi: 'science', signal: 'science',
   spectroscopy: 'science', tiff: 'science', units: 'science', xps: 'science', zarr: 'science',
@@ -99,6 +100,10 @@ const descriptions = {
   ml: ['classification', '訓練と評価の分割、標準化、回帰と多クラス分類、元の単位の係数、評価指標とモデル保存。'],
   learn: ['classification', 'k-means++ と DBSCAN のクラスタリング、主成分分析、決定木・ランダムフォレスト・勾配ブースティングの回帰と分類、k 近傍法、混同行列・適合率・再現率・F1・ROC AUC。乱数は std.random の Rng で、全環境でビット単位に一致します。'],
   nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD・Adam・AdamW、畳み込みモデルの分類と平均二乗誤差による回帰の学習。uniform はシードから再現できる擬似乱数です。'],
+  special: ['numerics', 'ベッセル関数、Faddeeva 関数と Voigt 分布、逆誤差関数、フェルミ・ディラック積分、Boys 関数、直交多項式を計算します。'],
+  fft: ['fft', '多次元 FFT、離散コサイン・サイン変換、ヒルベルト変換、クラマース・クローニッヒ変換、チャープ Z 変換と周波数軸の生成。'],
+  integrate: ['numerics', 'ガウス求積、Clenshaw–Curtis 求積、長方形上の二重積分と Lebedev 球面求積。標本値による積分は座標 x、値 y の順に渡します。'],
+  autodiff: ['autodiff', '双対数による前進モード自動微分。ヤコビ行列とベクトルの積、勾配、グラフ彩色による疎なヤコビ行列を計算します。'],
   numeric: ['numerics', 'スプライン補間、シンプソン積分と無限区間にも使える適応型 Gauss–Kronrod 積分（quad）、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲・共分散・相関行列付きの非線形最小二乗（curve_fit / curve_fit_bounded）と CSR 形式の疎行列積。'],
   numpy: ['data-science', '多次元配列、転置、スライス、ブロードキャスト、行列積、単項演算と軸別集計。添字は 0 から始まります。'],
   stats: ['numerics', '平均・分散・分位点、連続・離散確率分布の共通トレイト、t 検定・カイ二乗検定・分散分析・ノンパラメトリック検定・KS 検定、多重比較補正、KDE、ブートストラップ信頼区間、MCMC（Metropolis–Hastings・HMC）、相関と単回帰。'],

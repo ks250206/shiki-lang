@@ -1,0 +1,379 @@
+module std.fft
+
+import std.special
+import std.math
+import std.numeric
+import std.dsp
+
+// Use the same domains, errors and argument order as std.dsp.
+pub fn hann_window(n: Int) -> Result[Array[F64], String] { dsp.hann_window(n) }
+pub fn hamming_window(n: Int) -> Result[Array[F64], String] { dsp.hamming_window(n) }
+pub fn blackman_window(n: Int) -> Result[Array[F64], String] { dsp.blackman_window(n) }
+
+/// Use the native Shiki transforms along each axis. The last axis is contiguous.
+pub fn fft(x: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] { x.fft() }
+pub fn ifft(x: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] { x.ifft() }
+pub fn rfft(x: Array[F64]) -> Result[Array[Complex[F64]], String] { x.rfft() }
+
+fn tabulate[T](n: Int, f: fn(Int) -> T) -> Array[T] {
+  let mut out: Array[T] = []
+  for k in 0..<n { out = out.push(f(k)) }
+  out
+}
+
+pub fn irfft(x: Array[Complex[F64]], n: Int) -> Result[Array[F64], String] {
+  if n <= 0 || n > 65536 || x.len() != n / 2 + 1 {
+    return Err("unexpected one-sided spectrum length")
+  }
+  let mut full = x
+  for k in (n / 2 + 1)..<n { full = full.push(x[n - k].conj()) }
+  let mut out: Array[F64] = []
+  for z in full.ifft()? { out = out.push(z.real()) }
+  Ok(out)
+}
+
+pub fn next_pow2(n: Int) -> Result[Int, String] {
+  let mut p = 1
+  while p < n {
+    if p > Int.MAX / 2 {
+      return Err("power of two out of range")
+    }
+    p *= 2
+  }
+  Ok(p)
+}
+
+pub fn fftshift[T](x: Array[T]) -> Array[T] {
+  let n = x.len()
+  tabulate(n, fn(i: Int) { x[(i + (n + 1) / 2) % n] })
+}
+
+pub fn ifftshift[T](x: Array[T]) -> Array[T] {
+  let n = x.len()
+  tabulate(n, fn(i: Int) { x[(i + n / 2) % n] })
+}
+
+fn frequencies(n: Int, d: F64, real: Bool) -> Result[Array[F64], String] {
+  if n <= 0 || n > 65536 || !(d > 0.0 && d.is_finite()) {
+    return Err("invalid sample count or spacing")
+  }
+  let stop = if real { n / 2 + 1 } else { n }
+  Ok(tabulate(stop, fn(k: Int) {
+    let index = if real || k <= (n - 1) / 2 { k } else { k - n }
+    index.to_f64() / n.to_f64() / d
+  }))
+}
+
+/// Signed DFT frequencies in cycles per unit for sample spacing d.
+pub fn fftfreq(n: Int, d: F64) -> Result[Array[F64], String] { frequencies(n, d, false) }
+/// Nonnegative real-transform frequencies including Nyquist for even n.
+pub fn rfftfreq(n: Int, d: F64) -> Result[Array[F64], String] { frequencies(n, d, true) }
+
+/// Analytic signal with x as the real part and its Hilbert transform as the imaginary part.
+pub fn hilbert(x: Array[F64]) -> Result[Array[Complex[F64]], String] {
+  let half = x.rfft()?
+  let n = x.len()
+  let spectrum = tabulate(n, fn(k: Int) {
+    if k == 0 || 2 * k == n { half[k] }
+    else if 2 * k < n { half[k].scale(2.0) }
+    else { Complex(0.0, 0.0) }
+  })
+  spectrum.ifft()
+}
+
+// A plane is a nonempty rectangle of packed rows. Check the original width
+// before an rFFT, since even and odd widths can have the same half-width.
+fn width[T](x: Array[Array[T]]) -> Result[Int, String] {
+  if x.is_empty() || x[0].is_empty() {
+    return Err("empty plane")
+  }
+  for row in x {
+    if row.len() != x[0].len() {
+      return Err("ragged plane")
+    }
+  }
+  Ok(x[0].len())
+}
+
+fn transpose(x: Array[Array[Complex[F64]]]) -> Array[Array[Complex[F64]]] {
+  let mut out: Array[Array[Complex[F64]]] = []
+  for j in 0..<x[0].len() {
+    let mut column: Array[Complex[F64]] = []
+    for row in x { column = column.push(row[j]) }
+    out = out.push(column)
+  }
+  out
+}
+
+fn transform_rows(x: Array[Array[Complex[F64]]], inverse: Bool) -> Result[Array[Array[Complex[F64]]], String] {
+  let mut out: Array[Array[Complex[F64]]] = []
+  for row in x { out = out.push(if inverse { row.ifft()? } else { row.fft()? }) }
+  Ok(out)
+}
+
+fn transform_columns(x: Array[Array[Complex[F64]]], inverse: Bool) -> Result[Array[Array[Complex[F64]]], String] {
+  Ok(transpose(transform_rows(transpose(x), inverse)?))
+}
+
+/// Transform each row and then each column of a rectangular plane.
+pub fn fft2(x: Array[Array[Complex[F64]]]) -> Result[Array[Array[Complex[F64]]], String] {
+  width(x)?
+  transform_columns(transform_rows(x, false)?, false)
+}
+
+pub fn ifft2(x: Array[Array[Complex[F64]]]) -> Result[Array[Array[Complex[F64]]], String] {
+  width(x)?
+  transform_columns(transform_rows(x, true)?, true)
+}
+
+/// Keep bins 0 through floor(width / 2) on the final axis only.
+pub fn rfft2(x: Array[Array[F64]]) -> Result[Array[Array[Complex[F64]]], String] {
+  width(x)?
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for row in x { rows = rows.push(row.rfft()?) }
+  transform_columns(rows, false)
+}
+
+/// Restore the column axis before applying Hermitian symmetry within each row.
+pub fn irfft2(x: Array[Array[Complex[F64]]], n: Int) -> Result[Array[Array[F64]], String] {
+  if n <= 0 || n > 65536 || width(x)? != n / 2 + 1 {
+    return Err("invalid half plane")
+  }
+  let mut out: Array[Array[F64]] = []
+  for row in transform_columns(x, true)? { out = out.push(irfft(row, n)?) }
+  Ok(out)
+}
+
+fn check_volume[T](x: Array[Array[Array[T]]]) -> Result[Unit, String] {
+  if x.is_empty() {
+    return Err("empty volume")
+  }
+  let w = width(x[0])?
+  for plane in x {
+    if plane.len() != x[0].len() || width(plane)? != w {
+      return Err("ragged volume")
+    }
+  }
+  Ok(())
+}
+
+// Each depth/width slice is a plane whose columns run along the first axis.
+fn transform_depth(x: Array[Array[Array[Complex[F64]]]], inverse: Bool) -> Result[Array[Array[Array[Complex[F64]]]], String] {
+  let mut slices: Array[Array[Array[Complex[F64]]]] = []
+  for i in 0..<x[0].len() {
+    let mut rows: Array[Array[Complex[F64]]] = []
+    for plane in x { rows = rows.push(plane[i]) }
+    slices = slices.push(transform_columns(rows, inverse)?)
+  }
+  let mut out: Array[Array[Array[Complex[F64]]]] = []
+  for k in 0..<x.len() {
+    let mut plane: Array[Array[Complex[F64]]] = []
+    for section in slices { plane = plane.push(section[k]) }
+    out = out.push(plane)
+  }
+  Ok(out)
+}
+
+pub fn fft3(x: Array[Array[Array[Complex[F64]]]]) -> Result[Array[Array[Array[Complex[F64]]]], String] {
+  check_volume(x)?
+  let mut planes: Array[Array[Array[Complex[F64]]]] = []
+  for p in x { planes = planes.push(fft2(p)?) }
+  transform_depth(planes, false)
+}
+
+pub fn ifft3(x: Array[Array[Array[Complex[F64]]]]) -> Result[Array[Array[Array[Complex[F64]]]], String] {
+  check_volume(x)?
+  let mut planes: Array[Array[Array[Complex[F64]]]] = []
+  for p in x { planes = planes.push(ifft2(p)?) }
+  transform_depth(planes, true)
+}
+
+pub fn rfft3(x: Array[Array[Array[F64]]]) -> Result[Array[Array[Array[Complex[F64]]]], String] {
+  check_volume(x)?
+  let mut planes: Array[Array[Array[Complex[F64]]]] = []
+  for p in x { planes = planes.push(rfft2(p)?) }
+  transform_depth(planes, false)
+}
+
+pub fn irfft3(x: Array[Array[Array[Complex[F64]]]], n: Int) -> Result[Array[Array[Array[F64]]], String] {
+  check_volume(x)?
+  let mut out: Array[Array[Array[F64]]] = []
+  for p in transform_depth(x, true)? { out = out.push(irfft2(p, n)?) }
+  Ok(out)
+}
+
+/// Type II cosine transform using the even extension and a half-sample phase.
+pub fn dct(x: Array[F64], ortho: Bool) -> Result[Array[F64], String] {
+  let n = x.len()
+  if n < 1 || n > 32768 {
+    return Err("expected 1..32768 samples")
+  }
+  let extension = x.concat(x.reverse())
+  let bins = extension.rfft()?
+  Ok(tabulate(n, fn(k: Int) {
+    let phase = -math.pi() * k.to_f64() / (2.0 * n.to_f64())
+    let gain = if !ortho { 1.0 } else if k == 0 { (4.0 * n.to_f64()).sqrt() } else { (2.0 * n.to_f64()).sqrt() }
+    (bins[k] * Complex(0.0, phase).exp()).real() / gain
+  }))
+}
+
+pub fn idct(y: Array[F64], ortho: Bool) -> Result[Array[F64], String] {
+  let n = y.len()
+  if n < 1 || n > 32768 {
+    return Err("expected 1..32768 coefficients")
+  }
+  let bins = tabulate(n, fn(k: Int) {
+    let phase = math.pi() * k.to_f64() / (2.0 * n.to_f64())
+    let gain = if !ortho { 1.0 } else if k == 0 { (4.0 * n.to_f64()).sqrt() } else { (2.0 * n.to_f64()).sqrt() }
+    Complex(0.0, phase).exp().scale(y[k] * gain)
+  })
+  let full = irfft(bins.push(Complex(0.0, 0.0)), 2 * n)?
+  Ok(full[0..<n])
+}
+
+fn alternate(x: Array[F64]) -> Array[F64] {
+  tabulate(x.len(), fn(i: Int) { if i % 2 == 0 { x[i] } else { -x[i] } })
+}
+
+pub fn dst(x: Array[F64], ortho: Bool) -> Result[Array[F64], String] { Ok(dct(alternate(x), ortho)?.reverse()) }
+pub fn idst(y: Array[F64], ortho: Bool) -> Result[Array[F64], String] { Ok(alternate(idct(y.reverse(), ortho)?)) }
+
+/// Compute offset + (2/π) PV ∫ w imaginary(w) / (w² - x²) dw on a
+/// strictly monotone nonnegative frequency grid. Subtract the pole before
+/// quadrature and integrate its constant coefficient analytically.
+pub fn kramers_kronig(x: Array[F64], imaginary: Array[F64], offset: F64) -> Result[Array[F64], String] {
+  let n = x.len()
+  if n < 2 || n != imaginary.len() || !offset.is_finite() {
+    return Err("invalid spectral samples")
+  }
+  let descending = x[0] > x[n - 1]
+  let xs = if descending { x.reverse() } else { x }
+  let y = if descending { imaginary.reverse() } else { imaginary }
+  if xs[0] < 0.0 {
+    return Err("negative frequency")
+  }
+  let slope = numeric.gradient(xs, y)?
+  let mut output: Array[F64] = []
+  for i in 0..<n {
+    let e = xs[i]
+    let mut integral = 0.0
+    for j in 0..<n {
+      let weight = 0.5 * (xs[(j + 1).min(n - 1)] - xs[(j - 1).max(0)])
+      let v = if i == j {
+        if e == 0.0 { slope[i] } else { slope[i] * 0.5 }
+      } else {
+        (xs[j] / (xs[j] + e)) * ((y[j] - y[i]) / (xs[j] - e))
+      }
+      integral += weight * v
+    }
+    let a = if i == 0 { (e - (xs[1] - e)).max(0.0) } else { xs[0] }
+    let b = if i == n - 1 { e + (e - xs[i - 1]) } else { xs[n - 1] }
+    let edge = if e == a || y[i] == 0.0 { 0.0 } else {
+      y[i] * (((b - e) / (e - a)).ln() + ((b + e) / (e + a)).ln())
+    }
+    let value = offset + (2.0 * integral + edge) / math.pi()
+    if !value.is_finite() {
+      return Err("non-finite principal value")
+    }
+    output = output.push(value)
+  }
+  Ok(if descending { output.reverse() } else { output })
+}
+
+fn split(x: Array[Complex[F64]]) -> (Array[F64], Array[F64]) {
+  (x.iter().map(fn(z: Complex[F64]) { z.real() }).collect(), x.iter().map(fn(z: Complex[F64]) { z.imag() }).collect())
+}
+fn combine(re: Array[F64], im: Array[F64]) -> Result[Array[Complex[F64]], String] {
+  if re.len() != im.len() {
+    return Err("mismatched component lengths")
+  }
+  Ok(tabulate(re.len(), fn(i: Int) { Complex(re[i], im[i]) }))
+}
+pub fn fft_split(re: Array[F64], im: Array[F64]) -> Result[(Array[F64], Array[F64]), String] {
+  Ok(split(combine(re, im)?.fft()?))
+}
+pub fn ifft_split(re: Array[F64], im: Array[F64]) -> Result[(Array[F64], Array[F64]), String] {
+  Ok(split(combine(re, im)?.ifft()?))
+}
+pub fn rfft_split(x: Array[F64]) -> Result[(Array[F64], Array[F64]), String] { Ok(split(x.rfft()?)) }
+pub fn irfft_split(re: Array[F64], im: Array[F64], n: Int) -> Result[Array[F64], String] { irfft(combine(re, im)?, n) }
+
+pub fn kaiser_window(n: Int, beta: F64) -> Result[Array[F64], String] {
+  if n < 0 || n > 65536 || !beta.is_finite() {
+    return Err("invalid window")
+  }
+  if n == 1 {
+    return Ok([1.0])
+  }
+  let b = beta.abs()
+  let denom = special.i0e(b)
+  Ok(tabulate(n, fn(i: Int) {
+    let t = 2.0 * i.to_f64() / (n - 1).to_f64() - 1.0
+    let v = b * (1.0 - t * t).sqrt()
+    (v - b).exp() * special.i0e(v) / denom
+  }))
+}
+
+/// Chirp Z transform along z[k] = a / w^k. Use a Bluestein convolution
+/// so that zoomed spectra also use the built-in FFT kernel.
+pub fn czt(x: Array[Complex[F64]], m: Int, w: Complex[F64], a: Complex[F64]) -> Result[Array[Complex[F64]], String] {
+  let n = x.len()
+  if n == 0 {
+    return Ok([])
+  }
+  if m <= 0 || m > 65536 || n > 65537 - m || !w.is_finite() || !a.is_finite() || w.abs() == 0.0 || a.abs() == 0.0 {
+    return Err("invalid contour or convolution size")
+  }
+  let size = next_pow2(m + n - 1)?
+  let angle = w.arg()
+  let log_r = if (w.abs() - 1.0).abs() < 1.0e-15 { 0.0 } else { w.abs().ln() }
+  let chirp = fn(k: Int) {
+    let t = 0.5 * k.to_f64() * k.to_f64()
+    Complex(log_r * t, angle * t).exp()
+  }
+  let mut lhs: Array[Complex[F64]] = []
+  let mut rhs: Array[Complex[F64]] = []
+  let mut power = Complex(1.0, 0.0)
+  for k in 0..<size {
+    if k < n {
+      lhs = lhs.push(x[k] * power * chirp(k))
+      power = power / a
+    } else { lhs = lhs.push(Complex(0.0, 0.0)) }
+    let j = if k < m { k } else { size - k }
+    rhs = rhs.push(if k < m || j < n { chirp(j).inv() } else { Complex(0.0, 0.0) })
+  }
+  let p = lhs.fft()?
+  let q = rhs.fft()?
+  let convolution = tabulate(size, fn(k: Int) { p[k] * q[k] }).ifft()?
+  let output = tabulate(m, fn(k: Int) { convolution[k] * chirp(k) })
+  for z in output {
+    if !z.is_finite() {
+      return Err("chirp contour overflow")
+    }
+  }
+  Ok(output)
+}
+
+/// Immutable transform size. The runtime owns twiddle tables and work buffers.
+pub struct FftPlan { pub length: Int, invariant length > 0 && length <= 65536 }
+impl FftPlan {
+  pub fn new(n: Int) -> Result[Self, String] { FftPlan.try_from(n) }
+  pub fn forward(self: Self, x: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] {
+    if x.len() != self.length {
+      return Err("plan length mismatch")
+    }
+    x.fft()
+  }
+  pub fn inverse(self: Self, x: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] {
+    if x.len() != self.length {
+      return Err("plan length mismatch")
+    }
+    x.ifft()
+  }
+  pub fn transform_split(self: Self, re: Array[F64], im: Array[F64], inverse: Bool) -> Result[(Array[F64], Array[F64]), String] {
+    if re.len() != self.length {
+      return Err("plan length mismatch")
+    }
+    if inverse { ifft_split(re, im) } else { fft_split(re, im) }
+  }
+}

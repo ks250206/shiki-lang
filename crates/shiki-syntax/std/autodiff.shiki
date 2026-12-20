@@ -1,0 +1,192 @@
+module std.autodiff
+
+// Forward mode propagates explicit Dual tangents through ordinary Shiki code.
+// Use Array[F64].grad, value_and_grad and hvp for the built-in reverse-mode
+// tape and Hessian-vector products. These forward sweeps require no tape.
+
+import std.linalg
+import std.numeric
+import std.math
+
+/// Value and tangent for a single forward-mode sweep. Use the built-in
+/// grad, value_and_grad or hvp on ordinary values for reverse mode or
+/// Hessian-vector products. Dual operations do not record a tape.
+pub struct Dual { pub val: F64, pub der: F64 }
+impl Dual {
+  pub fn new(x: F64, dx: F64) -> Self { Dual { val: x, der: dx } }
+  pub fn const_val(x: F64) -> Self { Dual.new(x, 0.0) }
+  pub fn var_val(x: F64) -> Self { Dual.new(x, 1.0) }
+  pub fn add(self: Self, b: Self) -> Self { Dual.new(self.val + b.val, self.der + b.der) }
+  pub fn sub(self: Self, b: Self) -> Self { Dual.new(self.val - b.val, self.der - b.der) }
+  pub fn scale(self: Self, k: F64) -> Self { Dual.new(self.val * k, self.der * k) }
+  pub fn mul(self: Self, b: Self) -> Self { Dual.new(self.val * b.val, self.val * b.der + self.der * b.val) }
+  pub fn div(self: Self, b: Self) -> Self {
+    let y = self.val / b.val
+    Dual.new(y, (self.der - y * b.der) / b.val)
+  }
+  pub fn sin(self: Self) -> Self { Dual.new(self.val.sin(), self.der * self.val.cos()) }
+  pub fn cos(self: Self) -> Self { Dual.new(self.val.cos(), -self.der * self.val.sin()) }
+  pub fn tan(self: Self) -> Self {
+    let t = self.val.tan()
+    Dual.new(t, self.der * (1.0 + t * t))
+  }
+  pub fn tanh(self: Self) -> Self {
+    let s = math.sigmoid(-2.0 * self.val.abs())
+    let t = if self.val < 0.0 { 2.0 * s - 1.0 } else { 1.0 - 2.0 * s }
+    Dual.new(t, 4.0 * self.der * s * (1.0 - s))
+  }
+  pub fn exp(self: Self) -> Self {
+    let y = self.val.exp()
+    Dual.new(y, self.der * y)
+  }
+  pub fn ln(self: Self) -> Self { Dual.new(self.val.ln(), self.der / self.val) }
+  pub fn sqrt(self: Self) -> Self {
+    let y = self.val.sqrt()
+    if self.der == 0.0 && y.is_finite() {
+      return Dual.const_val(y)
+    }
+    Dual.new(y, self.der / (2.0 * y))
+  }
+  pub fn pow_const(self: Self, p: F64) -> Self { self.pow(p) }
+  pub fn pow(self: Self, p: F64) -> Self {
+    if p == 0.0 {
+      return Dual.const_val(1.0)
+    }
+    let y = self.val.pow(p)
+    if self.der == 0.0 && y.is_finite() {
+      return Dual.const_val(y)
+    }
+    Dual.new(y, self.der * p * self.val.pow(p - 1.0))
+  }
+}
+
+/// Return f(x) and its derivative using a unit tangent.
+pub fn forward_diff(f: fn(Dual) -> Dual, x: F64) -> (F64, F64) {
+  let y = f(Dual.var_val(x))
+  (y.val, y.der)
+}
+
+fn basis(n: Int, j: Int) -> Array[F64] {
+  let mut v: Array[F64] = []
+  for i in 0..<n { v = v.push(if i == j { 1.0 } else { 0.0 }) }
+  v
+}
+
+/// Return f(x) and the Jacobian-vector product J(x)v in one forward sweep.
+pub fn jvp(f: fn(Array[Dual]) -> Array[Dual], x: Array[F64], v: Array[F64]) -> Result[(Array[F64], Array[F64]), String] {
+  if x.len() != v.len() {
+    return Err("tangent length mismatch")
+  }
+  let mut input: Array[Dual] = []
+  for i in 0..<x.len() { input = input.push(Dual.new(x[i], v[i])) }
+  let mut values: Array[F64] = []
+  let mut tangents: Array[F64] = []
+  for u in f(input) {
+    values = values.push(u.val)
+    tangents = tangents.push(u.der)
+  }
+  Ok((values, tangents))
+}
+
+/// Compute one column per sweep. Matrix rows correspond to output values.
+pub fn forward_jacobian(f: fn(Array[Dual]) -> Array[Dual], x: Array[F64]) -> Result[(Array[F64], linalg.Matrix), String] {
+  let mut value: Array[F64] = []
+  let mut columns: Array[Array[F64]] = []
+  for j in 0..<x.len() {
+    let (y, dy) = jvp(f, x, basis(x.len(), j))?
+    value = y
+    columns = columns.push(dy)
+  }
+  Ok((value, linalg.from_rows(columns)?.transpose()?))
+}
+
+/// Return a scalar value and its gradient by seeding one input at a time.
+pub fn forward_gradient(f: fn(Array[Dual]) -> Dual, x: Array[F64]) -> Result[(F64, Array[F64]), String] {
+  let (value, j) = forward_jacobian(fn(p: Array[Dual]) { [f(p)] }, x)?
+  Ok((value[0], j.to_flat()))
+}
+
+/// Color columns so that no two entries in a row share a seed.
+pub fn graph_color_columns(n: Int, pattern: Array[Array[Int]]) -> Result[(Int, Array[Int]), String] {
+  if n < 0 {
+    return Err("invalid column count")
+  }
+  let mut incident: Array[Array[Int]] = []
+  for _ in 0..<n { incident = incident.push([]) }
+  for i in 0..<pattern.len() {
+    for j in pattern[i] {
+      if j < 0 || j >= n || incident[j].contains(i) {
+        return Err("invalid sparsity pattern")
+      }
+      incident[j] = incident[j].push(i)
+    }
+  }
+  let mut colors: Array[Int] = []
+  let mut size = 0
+  for j in 0..<n {
+    let mut blocked: Array[Bool] = []
+    for _ in 0..<size { blocked = blocked.push(false) }
+    for row in incident[j] {
+      for k in pattern[row] { if k < j { blocked[colors[k]] = true } }
+    }
+    let mut color = 0
+    while color < size && blocked[color] { color += 1 }
+    colors = colors.push(color)
+    size = size.max(color + 1)
+  }
+  Ok((size, colors))
+}
+
+/// Compressed sparse rows. The arrays can also be passed to std.sparse.csr
+/// on hosts with the Linear solvers. No solver is required for a JVP.
+pub struct SparseJacobian {
+  pub rows: Int,
+  pub cols: Int,
+  pub offsets: Array[Int],
+  pub columns: Array[Int],
+  pub values: Array[F64],
+}
+
+impl SparseJacobian {
+  pub fn mul_vec(self: Self, v: Array[F64]) -> Result[Array[F64], String] {
+    if v.len() != self.cols {
+      return Err("tangent length mismatch")
+    }
+    numeric.csr_mul(self.offsets, self.columns, self.values, v)
+  }
+}
+
+/// Supply every possible nonzero column index once per row. Columns in a
+/// row have distinct colors, so a single JVP recovers one entry per row.
+pub fn sparse_jacobian(f: fn(Array[Dual]) -> Array[Dual], x: Array[F64], pattern: Array[Array[Int]]) -> Result[(Array[F64], SparseJacobian), String] {
+  let (size, colors) = graph_color_columns(x.len(), pattern)?
+  if x.is_empty() || pattern.is_empty() {
+    return Err("expected a nonempty Jacobian")
+  }
+  let mut offsets = [0]
+  let mut columns: Array[Int] = []
+  let mut values: Array[F64] = []
+  for row in pattern {
+    for j in row {
+      columns = columns.push(j)
+      values = values.push(0.0)
+    }
+    offsets = offsets.push(columns.len())
+  }
+  let mut value: Array[F64] = []
+  for c in 0..<size {
+    let mut seed: Array[F64] = []
+    for v in colors { seed = seed.push(if v == c { 1.0 } else { 0.0 }) }
+    let (y, dy) = jvp(f, x, seed)?
+    if y.len() != pattern.len() {
+      return Err("sparsity pattern has wrong row count")
+    }
+    value = y
+    for i in 0..<pattern.len() {
+      for k in offsets[i]..<offsets[i + 1] {
+        if colors[columns[k]] == c { values[k] = dy[i] }
+      }
+    }
+  }
+  Ok((value, SparseJacobian { rows: pattern.len(), cols: x.len(), offsets, columns, values }))
+}

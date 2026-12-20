@@ -569,7 +569,9 @@ fn f64_training_examples_complete_in_core_without_an_adapter() {
             |_, s| (0, s.into()),
             |_, module, _| match module {
                 prelude::MODULE => Ok(prelude::SOURCE.into()),
-                m if m.starts_with("std.") => Ok(shiki_syntax::standard_module(m).unwrap().into()),
+                m if m.starts_with("std.") => {
+                    Ok(shiki_interpreter::standard_module(m).unwrap().into())
+                }
                 _ => std::fs::read_to_string(folder.join(format!("{module}.shiki"))),
             },
         )

@@ -162,7 +162,7 @@ function protocolModule(proto) {
   }
 }
 
-// Explicit per-module overrides for all 109 stdlib modules.
+// Per-module target overrides.
 // Modules not listed in OVERRIDES fall back to purePortable() ONLY if verified pure.
 const MODULE_OVERRIDES = {
   // ---- Bundled pure-Rust scientific / PRNG modules (NO Cargo features) ----
@@ -213,6 +213,12 @@ const MODULE_OVERRIDES = {
   ident: purePortable({
     interpreter: full('完全対応（Shiki 実装。`Ident.*` は暗黙に import）', 'Full support (Shiki implementation; `Ident.*` imports it implicitly)'),
   }),
+
+  // Numerical fixtures exercised by the WasmGC runner (ADR 0345).
+  special: purePortable({ wasm_gc: full('特殊関数に対応', 'Supports special functions') }),
+  fft: purePortable({ wasm_gc: full('実数・複素数の変換に対応', 'Supports real and complex transforms') }),
+  integrate: purePortable({ wasm_gc: full('数値積分に対応', 'Supports numerical quadrature') }),
+  autodiff: purePortable({ wasm_gc: full('前進モード自動微分に対応', 'Supports forward-mode differentiation') }),
 
   // ---- Pure modules with special notes ----
   dsp: purePortable({

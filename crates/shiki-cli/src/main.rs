@@ -237,7 +237,7 @@ impl Project {
         } else {
             fallback()
         };
-        shiki_syntax::with_standard_module(module, result)
+        shiki_interpreter::with_standard_module(module, result)
     }
 
     /// The directory of the package's shiki.toml when the project is a
@@ -313,7 +313,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
-       shiki doc [file.shiki|directory] [--format json]
+       shiki doc [file.shiki|directory|std.module] [--format json]
        shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
@@ -1438,10 +1438,9 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
     if source.is_empty() || Path::new(path).exists() {
         return None;
     }
-    shiki_syntax::STANDARD_MODULES
-        .iter()
+    shiki_interpreter::all_standard_modules()
         .find(|(_, text)| *text == source)
-        .map(|(name, _)| *name)
+        .map(|(name, _)| name)
 }
 
 /// A backend limit met inside a bundled standard module (SHK-B001) is
@@ -2378,7 +2377,7 @@ fn load_snapshot(
                 );
                 #[cfg(not(target_family = "wasm"))]
                 if project.packages[package].registry
-                    || shiki_syntax::standard_module(module) == Some(content.as_str())
+                    || shiki_interpreter::standard_module(module) == Some(content.as_str())
                 {
                     r.virtual_files.insert(id);
                 }
@@ -2389,7 +2388,7 @@ fn load_snapshot(
             // The frozen syntax library must also load std.sync on its own.
             // Link the wrappers that require the extended prelude here.
             if module == "std.sync"
-                && shiki_syntax::standard_module(module) == Some(content.as_str())
+                && shiki_interpreter::standard_module(module) == Some(content.as_str())
             {
                 content.push_str(include_str!("sync_extensions.shiki.in"));
             }
