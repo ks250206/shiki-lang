@@ -191,11 +191,11 @@ pub fn uses_octets(source: String) -> Bool {
 }
 
 fn with_octets(program: Program) -> Program {
-  let (types, _) = declared(program)
+  let (declared_types, _) = declared(program)
   let zero = Span { start: 0, end: 0 }
   let mut names: Array[Name] = []
   for text in signatures.octet_types() {
-    if types.contains_key(text) || program.imports.iter().any(fn(i: ast.Import) { i.alias.text == text || i.names.iter().any(fn(n: Name) { n.text == text }) }) { continue }
+    if declared_types.contains_key(text) || program.imports.iter().any(fn(i: ast.Import) { i.alias.text == text || i.names.iter().any(fn(n: Name) { n.text == text }) }) { continue }
     names = names.push(Name { text, span: zero })
   }
   // When both names are shadowed the alias stays inaccessible, but the
