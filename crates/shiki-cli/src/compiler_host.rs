@@ -47,12 +47,51 @@ pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::C
 }
 
 /// Virtual file shared by compiler hosts. NUL cannot name a physical file.
-pub const PRELUDE: &str = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
+pub const PRELUDE: &str = shiki_interpreter::ir::prelude::SOURCE;
 
-// The embedded compiler runs once, on the CLI's large-stack worker.
+/// Wasmtime starts with an empty guest environment. Forward only the
+/// explicit opt-out, including when running an already compiled artifact.
+pub fn wasi_debug_args() -> impl Iterator<Item = &'static str> {
+    (std::env::var("SHIKI_NO_DBG").as_deref() == Ok("1"))
+        .then_some(["--env", "SHIKI_NO_DBG=1"])
+        .into_iter()
+        .flatten()
+}
+
+// Requests run serially on the CLI's large-stack worker.
 thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn begin_preparation(input: Vec<String>) {
+    TRANSLATIONS.with_borrow_mut(|map| map.clear());
+    HOST_INPUT.set(input);
+    HOST_DIAGNOSTICS.take();
+}
+
+pub fn write_preparation(marker: &Path) -> io::Result<()> {
+    let input = HOST_INPUT.take();
+    if !input.is_empty() {
+        fs::write(marker.with_extension("inputs"), serde_json::to_vec(&input)?)?;
+    }
+    Ok(())
+}
+
+pub fn read_preparation(marker: &Path) -> io::Result<()> {
+    let diagnostics = marker.with_extension("diagnostics");
+    if diagnostics.is_file() {
+        HOST_DIAGNOSTICS.set(fs::read_to_string(diagnostics)?);
+    }
+    Ok(())
+}
+
+pub fn finish_preparation() -> String {
+    HOST_INPUT.take();
+    HOST_DIAGNOSTICS.take()
 }
 
 pub fn set_stage2_args(args: Vec<String>) {
@@ -78,6 +117,16 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
+}
+
+// Key by exact input, so a file changed after preflight cannot pick up
+// another revision's translation.
+pub fn host_source(source: String) -> String {
+    TRANSLATIONS.with_borrow(|map| map.get(&source).cloned().unwrap_or(source))
+}
+
+pub fn register_source(original: String, translated: String) {
+    TRANSLATIONS.with_borrow_mut(|map| map.insert(original, translated));
 }
 
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
@@ -111,6 +160,25 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Cli.read_frame" => {
             io::Write::flush(&mut io::stdout())?;
             vec![frame::read(io::stdin().lock())?]
+        }
+        "Fs.list" if arg(0)? == "\0host-input" => {
+            if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF")
+                && STAGE2_ARGS.with_borrow(Option::is_none)
+            {
+                serde_json::from_slice(&fs::read(Path::new(&marker).with_extension("inputs"))?)?
+            } else {
+                HOST_INPUT.take()
+            }
+        }
+        "Fs.write_text" if arg(0)? == "\0host-diagnostics" => {
+            if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF")
+                && STAGE2_ARGS.with_borrow(Option::is_none)
+            {
+                fs::write(Path::new(&marker).with_extension("diagnostics"), arg(1)?)?;
+            } else {
+                HOST_DIAGNOSTICS.set(arg(1)?.into());
+            }
+            vec![]
         }
         "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false)?,
         "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true)?,
@@ -223,8 +291,28 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)? == "\0opt-disable" => {
             vec![std::env::var("SHIKI_OPT_DISABLE").unwrap_or_default()]
         }
+        "Fs.read_text" if arg(0)? == "\0parallel-prelude" => {
+            vec![shiki_interpreter::ir::prelude::PARALLEL.into()]
+        }
         "Fs.read_text" if arg(0)? == "\0prelude" => vec![PRELUDE.into()],
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
+        "Fs.write_text" if arg(0)?.starts_with("\0host-source:") => {
+            let source = arg(0)?.strip_prefix("\0host-source:").unwrap();
+            // Proof verification runs inside this host even when the
+            // interpreter receives its copy through the handoff file.
+            register_source(source.into(), arg(1)?.into());
+            if STAGE2_ARGS.with(|slot| slot.borrow().is_none())
+                && let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF")
+            {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(Path::new(&marker).with_extension("sources"))?;
+                writeln!(file, "{}", serde_json::to_string(&(source, arg(1)?))?)?;
+            }
+            vec![]
+        }
         "Fs.write_text" => {
             fs::write(arg(0)?, arg(1)?)?;
             vec![]
@@ -542,6 +630,9 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
     Ok(rows)
 }
 
+#[path = "builtin_args.rs"]
+mod builtin_args;
+
 fn verify(args: &[&str]) -> io::Result<bool> {
     let [ms, json, filter, vc, rest @ ..] = args else {
         return Err(io::Error::other("invalid proof request"));
@@ -576,6 +667,13 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     }
     // vc1 is an index, never executable SMT. Regenerate queries from the
     // supplied snapshot, with no filesystem reload between check and solve.
+    // Validate vc1 against the original offsets above, then reparse the
+    // same Stage 2 translations as the interpreter, including imports.
+    for (path, source) in &mut sources {
+        *source = host_source(std::mem::take(source));
+        builtin_args::translate(source).map_err(|d| io::Error::other(d.message))?;
+        *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
+    }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
     // Each qualified submodule keeps its package-local declaration.
     // Use the snapshot index as its nonzero namespace in the Rust linker.
@@ -603,6 +701,7 @@ fn verify(args: &[&str]) -> io::Result<bool> {
         },
     )
     .map_err(|d| io::Error::other(d.message))?;
+    let program = shiki_interpreter::prepare_host(program);
     let checked = shiki_interpreter::check(&program).map_err(|d| io::Error::other(d.message))?;
     let ms = ms.parse().map_err(io::Error::other)?;
     Ok(crate::prove::run(
@@ -642,6 +741,57 @@ fn diagnostic(
     value.to_string()
 }
 
+// The user JIT excludes floating-point slots. Specialize known formatting
+// operands before code generation, without enabling compiler-host operations.
+// A live numeric use keeps its definition and the normal subset check.
+fn fold_float_text(program: &mut crate::ir::Program<crate::ir::core::Function>) {
+    use crate::ir::{Literal, core::Op, intrinsic::Intrinsic};
+    for function in &mut program.functions {
+        let mut constants = std::collections::HashMap::new();
+        let mut changed = false;
+        for inst in function.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+            match &inst.op {
+                Op::Literal(literal) => {
+                    constants.insert(inst.result.id, *literal);
+                }
+                Op::Intrinsic(Intrinsic::F64Neg, args) => {
+                    if let Some(&Literal::F64(bits)) = constants.get(&args[0]) {
+                        constants.insert(
+                            inst.result.id,
+                            Literal::F64((-f64::from_bits(bits)).to_bits()),
+                        );
+                    }
+                }
+                Op::Intrinsic(op, args)
+                    if matches!(op, Intrinsic::F64Fixed | Intrinsic::ValueText) =>
+                {
+                    let Some(Literal::F64(bits)) = constants.get(&args[0]) else {
+                        continue;
+                    };
+                    let value = f64::from_bits(*bits);
+                    let text = if *op == Intrinsic::ValueText {
+                        value.to_string()
+                    } else {
+                        let Some(&Literal::Int(digits @ 0..=18)) = constants.get(&args[1]) else {
+                            continue;
+                        };
+                        if !value.is_finite() {
+                            continue;
+                        }
+                        format!("{value:.prec$}", prec = digits as usize)
+                    };
+                    inst.op = Op::Text(text);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            crate::ir::opt::dce::eliminate_function_dead_values(function);
+        }
+    }
+}
+
 fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
     let mut input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
     if !shiki_rt::check_abi(input.abi)
@@ -651,6 +801,8 @@ fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
     {
         return Err(io::Error::other("invalid JIT request"));
     }
+    shiki_interpreter::ir::verify(&input.core).map_err(|_| io::Error::other("invalid JIT Core"))?;
+    fold_float_text(&mut input.core);
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
     let verified = shiki_interpreter::ir::opt::verify_native(&mut input.core, &config)
         .map_err(|_| io::Error::other("invalid JIT Core"))?;
@@ -666,7 +818,8 @@ fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
         result[2] = if json {
             diagnostic(d.code, &d.message, &path, &text, d.span.start, d.span.end)
         } else {
-            format!("{} {}", d.code, d.message)
+            let (line, column) = crate::lines::line_column(&text, d.span.start);
+            format!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message)
         } + "\n";
         return Ok(result);
     }
@@ -760,6 +913,7 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     "-W",
                     "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
                 ]);
+                command.args(wasi_debug_args());
                 if json {
                     command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
                 }
@@ -808,11 +962,20 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             .first()
             .ok_or_else(|| io::Error::other("invalid WasmGC trap report"))?;
         result[0] = "1".into();
+        let files: Vec<(String, String)> = if sources.is_empty() {
+            vec![]
+        } else {
+            serde_json::from_str(sources)?
+        };
+        let (path, text) = files.get(*file).cloned().unwrap_or_default();
         if json {
-            let files: Vec<(String, String)> = serde_json::from_str(sources)?;
-            let (path, text) = files.get(*file).cloned().unwrap_or_default();
             result[2].push_str(&diagnostic(code, message, &path, &text, *start, *end));
             result[2].push('\n');
+        } else if !text.is_empty() {
+            let (line, column) = crate::lines::line_column(&text, *start);
+            result[2].push_str(&format!(
+                "{path}:{line}:{column}: error[{code}]: {message}\n"
+            ));
         } else {
             result[2].push_str(&format!("{code} {file}:{start}:{end} {message}\n"));
         }

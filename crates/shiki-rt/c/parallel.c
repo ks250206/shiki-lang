@@ -1,0 +1,191 @@
+// ADR 0327. A kernel is a compiled Core function, with the same slot ABI
+// as any other direct call. It processes an integral number of 256-item
+// leaves (except the final tail) and returns an array in source order.
+#ifdef SHIKI_PARALLEL
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <pthread.h>
+#endif
+
+typedef U (*Kernel)(Context *, Frame *, const Site *, int64_t *, Counts *);
+typedef struct {
+    Kernel kernel;
+    Context ctx;
+    Counts counts;
+    const U *prefix;
+    Frame *root;
+    Pending trap;
+    U status;
+#ifndef _WIN32
+    pthread_t thread;
+    int started;
+#endif
+} Worker;
+
+static void run_range(Worker *w) {
+    // A failed spawn executes here on the caller. Preserve its TLS too.
+    Pending previous = pending;
+    pending = (Pending){0};
+    // The leaf writes its own caller at depth - 1. A synchronous fallback
+    // may update that entry while the other workers copy the prefix.
+    if (callers != w->prefix && w->ctx.depth > 1)
+        memcpy(callers, w->prefix, (w->ctx.depth - 1) * sizeof(U));
+    // Compiled failure edges release frames and return a nonzero status.
+    // Never unwind through generated code (it has no Windows unwind tables).
+    in_worker = 1;
+    // Pass both arguments by retain. The worker keeps its own pins.
+    const struct {
+        int64_t imm;
+        Span span;
+        U dst, n, ids[2];
+        unsigned char moves[2];
+    } call = {0, {0}, 2, 2, {0, 1}, {0}};
+    w->status = w->kernel(&w->ctx, w->root, (const Site *)&call, NULL, &w->counts);
+    in_worker = 0;
+    w->trap = pending;
+    pending = previous;
+    failed = 0;
+}
+
+#ifdef _WIN32
+static unsigned __stdcall array_thread(void *arg) {
+    run_range(arg);
+    return 0;
+}
+#else
+static void *array_thread(void *arg) {
+    run_range(arg);
+    return NULL;
+}
+#endif
+
+static size_t join_ranges(Worker *workers, size_t width) {
+#ifdef _WIN32
+    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+    DWORD count = 0;
+    for (size_t i = 0; i < width; ++i) {
+        uintptr_t h = _beginthreadex(NULL, 16 << 20, array_thread, workers + i,
+                                     STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (h) handles[count++] = (HANDLE)h;
+        else run_range(workers + i);
+    }
+    if (count && WaitForMultipleObjects(count, handles, TRUE, INFINITE) == WAIT_FAILED)
+        for (DWORD i = 0; i < count; ++i) WaitForSingleObject(handles[i], INFINITE);
+    for (DWORD i = 0; i < count; ++i) CloseHandle(handles[i]);
+    return count;
+#else
+    pthread_attr_t attr;
+    int init = !pthread_attr_init(&attr);
+    if (init) pthread_attr_setstacksize(&attr, 16 << 20);
+    for (size_t i = 0; i < width; ++i) {
+        Worker *w = workers + i;
+        w->started = !pthread_create(&w->thread, init ? &attr : NULL, array_thread, w);
+        if (!w->started) run_range(w);
+    }
+    if (init) pthread_attr_destroy(&attr);
+    size_t count = 0;
+    for (size_t i = 0; i < width; ++i) {
+        if (workers[i].started) {
+            pthread_join(workers[i].thread, NULL);
+            ++count;
+        }
+    }
+    return count;
+#endif
+}
+
+U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
+                    Kernel kernel, Counts *counts) {
+    Slot xs = parent->slots[call->ids[0]], f = parent->slots[call->ids[1]];
+    size_t n = xs.u.len;
+    if (in_worker || failed || n < 512)
+        return kernel(ctx, parent, call, NULL, counts);
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    long cpus = (long)info.dwNumberOfProcessors;
+#else
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    size_t blocks = (n + 255) / 256;
+    size_t width = cpus > 64 ? 64 : cpus > 1 ? (size_t)cpus : 1;
+    if (width > blocks) width = blocks;
+    Worker *workers = width > 1 ? calloc(width, sizeof(Worker)) : NULL;
+    if (!workers) return kernel(ctx, parent, call, NULL, counts);
+
+    // Prepare independent frame chains before starting any worker. Shared
+    // immutable descendants use atomic RC and the normal copy-on-write path.
+    U status = 0;
+    for (size_t i = 0; i < width; ++i) {
+        Worker *w = workers + i;
+        size_t start = (i * blocks / width) * 256;
+        size_t end = i + 1 == width ? n : ((i + 1) * blocks / width) * 256;
+        w->kernel = kernel;
+        w->ctx = *ctx;
+        w->ctx.user = &w->counts;
+        w->prefix = callers;
+        Site params = {3, call->span, 0, 0};
+        w->root = shiki_rt_frame(ctx, NULL, NULL, &w->counts, &params);
+        if (!w->root) { status = 1; break; }
+        Header *h = allocate(w->root, end - start, sizeof(Slot));
+        if (!h) { status = report(ctx, call, 7, "allocation failed"); break; }
+        h->len = end - start;
+        h->depth = depth(xs);
+        for (size_t j = start; j < end; ++j)
+            h->fields[j - start] = retain(w->root, ((const Slot *)xs.ptr)[j]);
+        w->root->slots[0] = (Slot){.kind=ARRAY, .owner=h, .ptr=h->fields, .u.len=h->len};
+        w->root->slots[1] = retain(w->root, f);
+    }
+    if (!status) {
+        size_t joined = join_ranges(workers, width);
+        if (getenv("SHIKI_NATIVE_COUNTS"))
+            fprintf(stderr, "parallel_workers=%zu\n", joined);
+        size_t len = 0;
+        U d = 1;
+        // Every thread has stopped. First failing range wins, irrespective
+        // of completion time. Keep its owned message and frame snapshot.
+        for (size_t i = 0; i < width; ++i) {
+            Worker *w = workers + i;
+            if (w->status) {
+                pending = w->trap;
+                w->trap.message = NULL;
+                failed = status = 1;
+                break;
+            }
+            Slot part = w->root->slots[2];
+            len += part.u.len;
+            if (depth(part) > d) d = depth(part);
+        }
+        if (!status) {
+            Header *h = allocate(parent, len, sizeof(Slot));
+            if (!h) status = report(ctx, call, 7, "allocation failed");
+            else {
+                h->depth = d;
+                for (size_t i = 0; i < width; ++i) {
+                    Slot part = workers[i].root->slots[2];
+                    for (size_t j = 0; j < part.u.len; ++j)
+                        h->fields[h->len++] = retain(parent, ((const Slot *)part.ptr)[j]);
+                }
+                parent->slots[call->dst] = (Slot){.kind=ARRAY, .owner=h, .ptr=h->fields, .u.len=len};
+            }
+        }
+    }
+    for (size_t i = 0; i < width; ++i) {
+        Worker *w = workers + i;
+        free(w->trap.message);
+        if (w->root) shiki_rt_finish(w->root, NULL, NULL, NULL, UINT32_MAX, 0);
+        if (counts) {
+            counts->alloc_count += w->counts.alloc_count;
+            counts->free_count += w->counts.free_count;
+            counts->retain_count += w->counts.retain_count;
+            counts->release_count += w->counts.release_count;
+        }
+    }
+    free(workers);
+    const unsigned char *moves = (const unsigned char *)(call->ids + call->n);
+    for (U i = 0; i < call->n; ++i)
+        if (moves[i] == 1) release(parent, &parent->slots[call->ids[i]]);
+    return status;
+}
+#endif

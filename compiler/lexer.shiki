@@ -23,7 +23,13 @@ pub enum Kind {
   // A loop label such as `'outer` (ADR 0099).
   Label,
   Symbol,
+  DotEq,
   Eof,
+  // Each segment includes its delimiters, including the preceding field's spec.
+  FStart,
+  FMiddle,
+  FEnd,
+  FPlain,
 }
 
 // `start` and `end` are UTF-8 byte offsets, as `shiki_syntax::Span`.
@@ -303,6 +309,85 @@ fn pair(cs: Array[Char], pos: Int, seconds: String) -> Int {
   if pos < cs.len() && seconds.contains(cs[pos].to_string()) { 2 } else { 1 }
 }
 
+// Only for parser-generated templates, with sequential, balanced fields.
+pub fn field_specs(text: String) -> Array[String] {
+  let cs = text.chars().collect()
+  let mut specs: Array[String] = []
+  let mut i = 0
+  while i < cs.len() {
+    if cs[i] != '{' { i += 1
+      continue
+    }
+    i += 1
+    if is(cs, i, '{') { i += 1
+      continue
+    }
+    if is(cs, i, ':') { i += 1 }
+    let from = i
+    while i < cs.len() && cs[i] != '}' { i += 1 }
+    specs = specs.push(slice(cs, from, i))
+    i += 1
+  }
+  specs
+}
+
+pub fn valid_spec(spec: String) -> Bool {
+  if ["x", "X", "o", "b"].contains(spec) {
+    return true
+  }
+  let precision = spec.starts_with(".")
+  let prefix = precision || spec.starts_with("<") || spec.starts_with(">")
+  let end = if precision && spec.ends_with("f") { spec.len() - 1 } else { spec.len() }
+  let digits = spec.substring(if prefix { 1 } else { 0 }, end).unwrap_or("")
+  let limit = if precision { 18 } else { 1048576 }
+  !digits.is_empty() && digits.chars().all(fn(c: Char) { c.is_ascii_digit() }) && digits.to_int().unwrap_or(limit + 1) <= limit
+}
+
+fn field_error(source: Source, start: Int, end: Int, message: String) -> Diagnostic {
+  Diagnostic { code: "SHK-P001", start: source.offsets[start], end: source.offsets[end], message }
+}
+
+// Scan only literal text here. Inside a field the normal lexer handles
+// comments, quoted braces, character literals and nested interpolations.
+fn segment(source: Source, start: Int) -> Result[(Kind, Int), Diagnostic] {
+  let cs = source.chars
+  let first = cs[start] == 'f'
+  let mut i = start + 1
+  if cs[start] == ':' {
+    while i < cs.len() && cs[i] != '}' && cs[i] != '"' && !is_line_break(cs[i]) { i += 1 }
+    if !is(cs, i, '}') || !valid_spec(slice(cs, start + 1, i)) {
+      return Err(field_error(source, start, i, "invalid interpolation format specifier"))
+    }
+    i += 1
+  } else if first { i += 1 }
+  while i < cs.len() && !is_line_break(cs[i]) {
+    let c = cs[i]
+    i += 1
+    if c == '"' {
+      return Ok((if first { Kind.FPlain } else { Kind.FEnd }, i))
+    }
+    if c == '{' || c == '}' {
+      if is(cs, i, c) { i += 1 }
+      else if c == '{' {
+        return Ok((if first { Kind.FStart } else { Kind.FMiddle }, i))
+      }
+      else {
+        return Err(field_error(source, i - 1, i, "unmatched '}' in interpolated string; use '}}'"))
+      }
+    } else if c == '\\' && i < cs.len() {
+      if cs[i] == 'u' && is(cs, i + 1, '{') {
+        i += 2
+        while i < cs.len() && cs[i].is_ascii_hexdigit() { i += 1 }
+        if !is(cs, i, '}') {
+          return Err(field_error(source, start, i, "invalid Unicode escape"))
+        }
+      }
+      i += 1
+    }
+  }
+  Err(field_error(source, start, i, "unterminated interpolated string"))
+}
+
 pub fn lex(text: String) -> Lexed {
   let source = source_of(text)
   let cs = source.chars
@@ -313,6 +398,9 @@ pub fn lex(text: String) -> Lexed {
   let mut diagnostics: Array[Diagnostic] = []
   let mut pos = 0
   let mut after_dot = false
+  let mut fields: Array[(Int, Int)] = []
+  let mut nesting = 0
+  let mut after_label = false
   while pos < n {
     let start = pos
     let c = cs[start]
@@ -359,6 +447,20 @@ pub fn lex(text: String) -> Lexed {
         }
       }
       kind = Kind.Trivia
+    } else if c == 'f' && is(cs, pos, '"') || !fields.is_empty() && fields.last().unwrap().1 == nesting && (c == '}' || c == ':' && !after_label && !is(cs, pos, ':')) {
+      match segment(source, start) {
+        Err(d) => {
+          diagnostics = diagnostics.push(d)
+          fields = []
+          break
+        },
+        Ok((k, end)) => {
+          kind = k
+          pos = end
+          if c != 'f' { fields = fields[0..<fields.len() - 1] }
+          if k == Kind.FStart || k == Kind.FMiddle { fields = fields.push((pos - 1, nesting)) }
+        },
+      }
     } else if c == 'r' && raw_string_start(cs, pos).is_some() {
       // `r"..."`, `r#"..."#` and `r"""..."""`: raw text (ADR 0099).
       let hashes = raw_string_start(cs, pos).unwrap_or(0)
@@ -467,6 +569,7 @@ pub fn lex(text: String) -> Lexed {
       }
     } else if "()[]{};,^~?@".contains(c.to_string()) {
       kind = Kind.Symbol
+      if c == '(' || c == '[' || c == '{' { nesting += 1 } else if c == ')' || c == ']' || c == '}' { nesting -= 1 }
     } else if c == '=' {
       if is(cs, pos, '=') && is(cs, pos + 1, '>') {
         pos += 2
@@ -477,7 +580,8 @@ pub fn lex(text: String) -> Lexed {
       if is(cs, pos, '.') && (is(cs, pos + 1, '<') || is(cs, pos + 1, '=')) {
         pos += 2
       } else {
-        pos = start + pair(cs, pos, ".")
+        pos = start + pair(cs, pos, ".=")
+        if is(cs, start + 1, '=') { kind = Kind.DotEq }
       }
     } else if c == '-' {
       pos = start + pair(cs, pos, ">=")
@@ -499,6 +603,7 @@ pub fn lex(text: String) -> Lexed {
       error_end = pos
       error_message = "unexpected character"
     }
+    if error_end >= 0 && !fields.is_empty() && c == '"' { break }
     if error_end >= 0 {
       diagnostics = diagnostics.push(Diagnostic {
         code: "SHK-L001",
@@ -513,9 +618,13 @@ pub fn lex(text: String) -> Lexed {
       }
     }
     if kind != Kind.Trivia && kind != Kind.Newline {
+      after_label = kind == Kind.Label
       after_dot = pos == start + 1 && c == '.'
     }
     tokens = tokens.push(Token { kind, start: off[start], end: off[pos], first: start, last: pos })
+  }
+  if let Some((open, _)) = fields.last() {
+    diagnostics = diagnostics.push(field_error(source, open, open + 1, "unclosed '{' in interpolated string"))
   }
   tokens = tokens.push(Token { kind: Kind.Eof, start: off[pos], end: off[pos], first: pos, last: pos })
   Lexed { source, tokens, diagnostics }
@@ -595,7 +704,9 @@ fn dedent(body: String) -> String {
 const ESCAPES: String = "use \\n, \\r, \\t, \\0, \\\\, \\\", \\' or \\u{hex}"
 
 // The escapes of a String or Char body, or the message of the first bad one.
-fn unescape(inner: String) -> Result[String, String] {
+fn unescape(inner: String) -> Result[String, String] { decode_escapes(inner, false) }
+
+fn decode_escapes(inner: String, interpolation: Bool) -> Result[String, String] {
   if !inner.contains("\\") {
     return Ok(inner)
   }
@@ -625,6 +736,9 @@ fn unescape(inner: String) -> Result[String, String] {
       out += "\u{0}"
     } else if e == '\\' || e == '"' || e == '\'' {
       out += e.to_string()
+    } else if interpolation && e == 'x' && i + 1 < cs.len() && cs[i].is_ascii_hexdigit() && cs[i + 1].is_ascii_hexdigit() {
+      out += Char.from_int(Int.parse_radix(slice(cs, i, i + 2), 16).unwrap()).unwrap().to_string()
+      i += 2
     } else if e == 'u' && i < cs.len() && cs[i] == '{' {
       i += 1
       let mut hex = ""
@@ -656,6 +770,75 @@ fn unescape(inner: String) -> Result[String, String] {
     }
   }
   Ok(out)
+}
+
+// Decode brace pairs before escapes so \u{7b} remains literal text.
+pub fn interpolation_part(source: Source, t: Token) -> Result[(String, String), Diagnostic] {
+  let cs = source.chars
+  let mut from = t.first + 1
+  let mut spec = ""
+  if cs[t.first] == ':' {
+    while from < t.last && cs[from] != '}' { from += 1 }
+    spec = slice(cs, t.first + 1, from)
+    from += 1
+  } else if cs[t.first] == 'f' { from += 1 }
+  let raw = slice(cs, from, t.last - 1).replace("{{", "{").replace("}}", "}")
+  match decode_escapes(raw, true) {
+    Ok(s) => Ok((spec, s)),
+    Err(message) => Err(field_error(source, from, t.last - 1, message)),
+  }
+}
+
+pub fn template_part(spec: String, part: String, first: Bool) -> String {
+  let field = if first { "" } else if spec == "" { "{}" } else { "{:" + spec + "}" }
+  field + part.replace("{", "{{").replace("}", "}}")
+}
+
+// A bare format call can resolve to a user function or local. Render each
+// field through the receiver instead, evaluating it once in the caller.
+fn host_field(spec: String) -> String {
+  if spec == "" {
+    return ".to_string()"
+  }
+  if spec.starts_with("0") || spec.starts_with(".") || ["x", "X", "b", "o"].contains(spec) {
+    return ".format(\"" + spec + "\").unwrap()"
+  }
+  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
+  let pad = if spec.starts_with("<") { "pad_end" } else { "pad_start" }
+  ".to_string()." + pad + "(" + width.to_string() + ", ' ')"
+}
+
+pub fn host_source(source: String) -> Result[String, Diagnostic] {
+  if !source.contains("f\"") {
+    return Ok(source)
+  }
+  let l = lex(source)
+  if !l.diagnostics.is_empty() {
+    return Err(l.diagnostics[0])
+  }
+  if !l.tokens.iter().any(fn(t: Token) { t.kind == Kind.FStart || t.kind == Kind.FPlain }) {
+    return Ok(source)
+  }
+  let mut parts: Array[String] = []
+  for t in l.tokens {
+    if t.kind != Kind.FStart && t.kind != Kind.FPlain && t.kind != Kind.FMiddle && t.kind != Kind.FEnd {
+      parts = parts.push(text(l.source, t))
+      continue
+    }
+    let (spec, part) = interpolation_part(l.source, t)?
+    let literal = "\"" + escape(part).replace("\"", "\\\"") + "\""
+    if t.kind == Kind.FPlain {
+      parts = parts.push(literal)
+    } else if t.kind == Kind.FStart {
+      // Stage 0 reads adjacent ??( as postfix operators followed by a call.
+      let open = if t.first > 0 && l.source.chars[t.first - 1] == '?' { " (" } else { "(" }
+      parts = parts.push(open + literal + " + (")
+    } else {
+      let suffix = if t.kind == Kind.FEnd { ")" } else { " + (" }
+      parts = parts.push(")" + host_field(spec) + " + " + literal + suffix)
+    }
+  }
+  Ok(parts.join(""))
 }
 
 fn decode_text(token: Token, s: String) -> Result[Literal, String] {
@@ -970,6 +1153,15 @@ pub fn describe(text: String) -> Array[String] {
   assert lexed.diagnostics.is_empty()
 }
 
+@test fn reassignment_requires_adjacent_tokens() {
+  let l = lex(".= . = ..=")
+  let t = l.tokens
+  assert t[0].kind == Kind.DotEq
+  assert text(l.source, t[2]) == "."
+  assert text(l.source, t[4]) == "="
+  assert text(l.source, t[6]) == "..="
+}
+
 @test fn operators_take_the_longest_match() {
   let words = lex("a ..= b ..< c ==> d |> e ?. f ?? g <<= h").tokens
   let texts = words.iter().filter(fn(t: Token) { t.kind == Kind.Symbol }).map(fn(t: Token) { t.end - t.start }).collect()
@@ -1008,4 +1200,19 @@ pub fn fixed_bound(name: String, member: String) -> Option[Literal] {
     }
   }
   None
+}
+
+@test
+fn interpolation_host_translation() {
+  let s = r#"f"{{x}}=\x41\u{7b} {f"{x:04}"}""#
+  assert host_source(s).unwrap() == r#"("{x}=A{ " + (("" + (x).format("04").unwrap() + "")).to_string() + "")"#
+  assert host_source(r#""f\"{x}""#).unwrap() == r#""f\"{x}""#
+}
+
+@test
+fn interpolation_host_coalesce() {
+  let fallback = r#"("fallback=" + (x).to_string() + "")"#
+  assert host_source(r#"a??f"fallback={x}""#).unwrap() == "a?? " + fallback
+  assert host_source(r#"a??f"plain""#).unwrap() == r#"a??"plain""#
+  assert host_source(r#"(Some("ok"))??f"fallback={x}""#).unwrap() == r#"(Some("ok"))?? "# + fallback
 }

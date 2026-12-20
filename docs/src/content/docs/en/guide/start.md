@@ -64,3 +64,44 @@ fn main() effects { Console } {
 
 Binding the name `a` again leaves the value captured by `first` unchanged.
 You can also call the returned function immediately with `make_adder(10)(1)`.
+
+## Named arguments and defaults
+
+A trailing parameter can have a default. Supply positional arguments first,
+then name the remaining arguments in any order. When a variable has the same
+name as its parameter, `host:` is short for `host: host`.
+
+```text title="address.shiki"
+fn address(host: String, port: Int = 80) -> String {
+  f"{host}:{port}"
+}
+
+fn main() effects { Console } {
+  let host = "localhost"
+  println(address(host:))             // localhost:80
+  println(address(host, port: 8080))  // localhost:8080
+}
+```
+
+Each omitted default is evaluated afresh. Defaults must be pure and cannot
+refer to other parameters. Explicit arguments run from left to right as written.
+
+## Reassigning a value and tracing an expression
+
+With `let mut xs = [1]`, the statement `xs .= push(2)` assigns the result of
+`xs.push(2)` back to `xs`. A previous copy of the array still contains only
+`1`. The same rule applies to a method that returns an updated record.
+
+Use `dbg!(xs.len())` to print the file, line, expression and value to stderr.
+The expression runs once and returns its value, so the trace adds no
+`Console` requirement. Pass `--no-dbg` to omit traces or set
+`SHIKI_NO_DBG=1` when running a compiled program. For a standalone WASI
+module, use `wasmtime run --env SHIKI_NO_DBG=1 app.wasm`.
+
+## Passing a trait object to a supertrait parameter
+
+Given `trait Sub: Base`, a function with an `item: dyn Base` parameter
+accepts a `dyn Sub` argument, including in a named call such as
+`describe(item: service)`. Dispatch still uses the concrete implementation.
+The conversion can drop `Send` or `Sync` guarantees but cannot add them.
+It does not convert an entire `Array[dyn Sub]` into an `Array[dyn Base]`.

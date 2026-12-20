@@ -1,0 +1,34 @@
+fn now() -> Result[Int, String] { Ok(0) }
+fn nanos() -> Result[Int, String] { Ok(0) }
+fn sleep(ms: Int) -> Result[Unit, String] { Ok(()) }
+async fn recv() -> Result[Result[Option[String], String], String] effects { Async, Clock } {
+  let ch = (await Channel.new(1)).unwrap()
+  await Task.timeout(50, Channel.recv(ch))
+}
+async fn send() -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  let ch = (await Channel.new(1)).unwrap()
+  (await Channel.send(ch, "full")).unwrap()
+  await Task.timeout(50, Channel.send(ch, "blocked"))
+}
+async fn lock() -> (Result[Result[Option[String], String], String], Result[Result[Result[Option[String], String], String], String]) effects { Async, Clock } {
+  let m = (await Mutex.new()).unwrap()
+  let ch = (await Channel.new(1)).unwrap()
+  await Task.zip(Mutex.with(m, Channel.recv(ch)), Task.timeout(50, Mutex.with(m, Channel.recv(ch))))
+}
+// The waiter may report the deadlock on the lock, or acquire it after the
+// holder fails and report it on the channel. Either way it fails at once.
+fn waited(r: Result[Result[Result[Option[String], String], String], String]) -> String {
+  match r {
+    Ok(Ok(Err(e))) => e,
+    Ok(Err(e)) => e,
+    Err(e) => e,
+    Ok(Ok(Ok(_))) => "received",
+  }
+}
+async fn main() effects { Async, Console } {
+  println(await Clock.handle(recv(), now, nanos, sleep))
+  println(await Clock.handle(send(), now, nanos, sleep))
+  let (held, waiter) = await Clock.handle(lock(), now, nanos, sleep)
+  println(held)
+  println(waited(waiter))
+}

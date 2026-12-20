@@ -50,6 +50,69 @@ fn main() -> Result[Unit, String] effects { Console } {
 (5, 4)
 ```
 
+## Compute in SIMD lanes
+
+`Simd[T, N]` is a value that computes `N` elements (lanes) at once. `T` is one of `F32`, `F64`, `I8` to `I64`, `U8` to `U64`, `Int` or `Bool`, and `N` is a power of two from 1 to 64. `N` can be an integer literal or a `const`. Anything else is `SHK-T002`.
+
+```shiki
+fn dot(xs: Array[F64], ys: Array[F64]) -> F64 {
+  let mut acc: Simd[F64, 4] = Simd.splat(0.0)
+  let mut i = 0
+  while i + 4 <= xs.len() {
+    let a: Simd[F64, 4] = Simd.load(xs, i)
+    let b: Simd[F64, 4] = Simd.load(ys, i)
+    acc = a.fma(b, acc)
+    i += 4
+  }
+  let mut total = acc.reduce_add()
+  while i < xs.len() {
+    total = total + xs[i] * ys[i]
+    i += 1
+  }
+  total
+}
+
+fn main() effects { Console } {
+  let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+  println(dot(xs, xs))
+  let v: Simd[F32, 8] = Simd.splat(1.5f32)
+  let w = Simd.splat[F32, 8](0.25f32)
+  println(v * w + v)
+  let m = v.lanes_gt(w)
+  println(m.all())
+  println(Simd.select(m, w, v).reduce_add())
+  let k: Simd[Int, 4] = Simd.load([1, 2, 3, 4, 5], 1)
+  println(k * k)
+  println(Simd.store([0, 0, 0, 0, 0, 0], 2, k))
+  let r: Result[Simd[I32, 4], String] = Simd.from_array([1, 2, 3])
+  println(r)
+}
+```
+
+```text title="Output"
+285
+[1.875, 1.875, 1.875, 1.875, 1.875, 1.875, 1.875, 1.875]
+true
+2
+[4, 9, 16, 25]
+[0, 0, 2, 3, 4, 5]
+Err("Simd.from_array expected 4 lanes, got 3")
+```
+
+- Create: `Simd.splat(x)`, `Simd.load(xs, offset)` and `Simd.from_array(xs)` (`Err` when the length differs). Give the type with an annotation or as `Simd.splat[F32, 8](x)`.
+- Write back: `v.store(xs, offset)` and `Simd.store(xs, offset, v)` return the updated array. An array that nothing else shares is updated in place. `load` and `store` out of bounds are `SHK-R007`.
+- Arithmetic: `+ - * /`, unary `-`, `fma`, `min`, `max`, `abs` and `sqrt` work lane by lane. Integer lanes stop on overflow and division by zero with `SHK-R001` and `SHK-R002`, as scalars do.
+- Comparison: `lanes_eq`, `lanes_ne`, `lanes_lt`, `lanes_le`, `lanes_gt` and `lanes_ge` return a `Simd[Bool, N]` mask. Masks have `and`, `or`, `xor`, `not`, `any`, `all` and `Simd.select(mask, a, b)`. `==` tells whether every lane is equal.
+- Read: `v[i]`, `len()`, `to_array()` and `replace(i, x)`. `reduce_add`, `reduce_mul`, `reduce_min` and `reduce_max` fold from lane 0 upward.
+
+`fma(b, c)` computes `a * b + c` with two roundings, one for the product and one for the sum. Fused multiply-add (one rounding) is not available on every CPU, so it is not used. Results therefore match bit for bit on every target. `F32` lanes compute in `F64` and round once, as scalar `F32` operations do.
+
+Native executables run `F64`, `Int` and `Bool` lane operations as batch loops in the C runtime, which the C compiler turns into hardware SIMD instructions. Lanes do not mix with scalars (`v * 2.0`). Write `Simd.splat(2.0)`.
+
+## Work with missing values
+
+In [`std.data`](../../reference/std/data/), `Series[T].values` is an `Array[Option[T]]`. Use `None` for a missing value. The interpreter, native and WASI runtimes can store values separately from a validity bitmap and omit the bitmap when all values are present. Missing keys never form groups or match in joins. JavaScript follows the same rules ([ADR 0329](https://github.com/ks250206/shiki-lang/blob/main/specification/0329-packed-nullable-arrays-and-columnar-std-data.md)).
+
 ## Scientific Standard Library Highlights
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)

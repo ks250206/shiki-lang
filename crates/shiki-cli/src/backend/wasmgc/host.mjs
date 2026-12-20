@@ -288,7 +288,8 @@ export function createHost(options = {}) {
       if (type === 5) {
         const text = output + (op ? "\n" : "");
         output = "";
-        if (op === 2) writeErr(text); else writeOut(text);
+        if (op === 3 && globalThis.process?.env?.SHIKI_NO_DBG === "1") return;
+        if (op === 2 || op === 3) writeErr(text); else writeOut(text);
       }
       if (type === 7) {
         view.setBigInt64(0, value);

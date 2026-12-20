@@ -167,7 +167,7 @@ impl Server {
                 .filter(|t| t.kind == Kind::Ident)
                 .map_or("", |t| t.text(prefix));
             if let Ok(project) = self.project(path)
-                && let Ok(imports) = shiki_syntax::parse_imports(prefix)
+                && let Ok(imports) = crate::imports::parse_imports(prefix)
                 && let Some(import) = imports.iter().find(|i| i.alias.text == receiver)
             {
                 let (id, name) = project.resolve(0, &import.path);

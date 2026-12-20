@@ -66,7 +66,7 @@ jobs:
           rustup target add wasm32-wasip1 --toolchain stable
           cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
-      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
+      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost-bootstrap:
@@ -156,7 +156,7 @@ jobs:
       - run: chmod +x target/selfhost-bootstrap/stage1
       - run: |
           ulimit -s 65536 || true
-          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^selfhost_/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
+          SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^(selfhost_|portable_simd$|parallel_array$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
 
@@ -192,7 +192,7 @@ jobs:
           cargo +stable build --locked --release -p shiki-providers
           cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
-      - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$)/))'
+      - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$)/))'
       - run: cargo +stable test --workspace --locked --doc
       - run: cargo +stable test --locked -p shiki-rt --all-features
 
@@ -371,8 +371,29 @@ jobs:
           path: audit.json
           if-no-files-found: error
 
-  package-linux:
+  wasi-artifacts:
     needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: rustup target add wasm32-wasip1
+      - run: python scripts/candidate.py --export-wasi-dir dist/wasi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-wasi-artifacts
+          path: dist/wasi/*
+          if-no-files-found: error
+
+  package-linux:
+    needs: [scope, wasi-artifacts]
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
@@ -387,9 +408,11 @@ jobs:
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
       - run: python -B scripts/test_cleanroom_e2e.py
-      - name: Add wasm32-wasip1 target
-        run: rustup target add wasm32-wasip1
-      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: dist/wasi
+      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu --wasi-dir dist/wasi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
@@ -486,7 +509,7 @@ jobs:
           if-no-files-found: error
 
   candidate:
-    needs: scope
+    needs: [scope, wasi-artifacts]
     if: needs.scope.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
@@ -511,11 +534,15 @@ jobs:
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
       - run: python -B scripts/test_cleanroom_e2e.py
-      - run: rustup target add wasm32-wasip1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: dist/wasi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - name: Install Wasmtime
+      - &install-desktop-wasmtime
+        name: Install Wasmtime
         shell: bash
         run: |
           base=https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0
@@ -529,7 +556,7 @@ jobs:
             curl -fsSL "$base/$name.tar.xz" | tar -xJ
             echo "$PWD/$name" >> "$GITHUB_PATH"
           fi
-      - run: python scripts/candidate.py --target ${{ matrix.target }}
+      - run: python scripts/candidate.py --target ${{ matrix.target }} --wasi-dir dist/wasi
       - name: Test the ZIP offline
         shell: bash
         run: |
@@ -571,6 +598,13 @@ jobs:
       - run: cargo test --locked -p shiki-interpreter --test native_clif --test native_jit
       # shiki run/test --target jit and C99 object dev link on each host ABI (ADR 0274, ADR 0275).
       - run: cargo test --locked -p shiki-cli --test jit --test native_object --test selfhost_link
+      - *install-desktop-wasmtime
+      - name: Build the WASI runner for portable SIMD tests
+        shell: bash
+        run: |
+          rustup target add wasm32-wasip1
+          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
+      - run: cargo test --locked -p shiki-cli --test portable_simd --test parallel_array
 
   transports:
     needs: scope
@@ -778,7 +812,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
       && needs.scope.outputs.docs_only != 'true'
-    needs: [scope, rust, selfhost-bootstrap, selfhost, package-linux, candidate-linux, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
+    needs: [scope, rust, selfhost-bootstrap, selfhost, wasi-artifacts, package-linux, candidate-linux, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
     runs-on: ubuntu-latest
     permissions:
       pages: write

@@ -234,7 +234,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       h = a.owner;
       size_t total = left + right;
       if (op == 20 && (s->imm || (moves && moves[0])) && !a.borrowed &&
-          h && h->strong == 1 && a.ptr == h->fields && left == h->text_len) {
+          h && unique(h) && a.ptr == h->fields && left == h->text_len) {
         // Save a self/view offset before realloc invalidates either pointer.
         int alias = right && b.owner == h;
         size_t off = alias ? (size_t)((const char *)b.ptr - (char *)h->fields) : 0;
@@ -358,7 +358,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     n = a.u.len + (size_t)push;
     h = a.owner;
     int rescan = !push && d < h->depth && depth(h->fields[at]) + 1 == h->depth;
-    if (s->imm && h->strong == 1) {
+    if (s->imm && unique(h)) {
       if (n > h->capacity) {
         size_t cap = n + n / 2;
         if (cap < n || cap > SIZE_MAX / sizeof(Slot))
@@ -405,10 +405,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
   case 19: {
-    FILE *file = s->imm == 2 ? stderr : stdout;
+    if (s->imm == 3) {
+      const char *disabled = getenv("SHIKI_NO_DBG");
+      if (disabled && !strcmp(disabled, "1"))
+        return 0;
+    }
+    FILE *file = s->imm >= 2 ? stderr : stdout;
     Sink sink = {.ctx = ctx, .stream = file};
     errno = 0;
-    if (!show(&sink, a))
+    if (!show(&sink, a) || (s->imm == 3 && n == 2 && !show(&sink, b)))
       goto oom;
     if (s->imm)
       put_byte('\n', &sink);

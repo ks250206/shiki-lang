@@ -15,11 +15,23 @@ use std::{
 mod browser;
 mod generator;
 mod numeric;
+mod parallel;
 pub(crate) use numeric::core_ir::CoreVm;
 
 type Scope = HashMap<String, Value>;
 type Env = Vec<ScopeFrame>;
 type Eval = Result<Value, Exit>;
+
+fn debug_value(label: Value, value: Option<Value>) -> Value {
+    if std::env::var("SHIKI_NO_DBG").as_deref() != Ok("1") {
+        if let Some(v) = &value {
+            eprintln!("{label}{v}");
+        } else {
+            eprintln!("{label}");
+        }
+    }
+    value.unwrap_or(UNIT)
+}
 const UNIT: Value = Value::Lit(Literal::Unit);
 
 const SMALL_SCOPE_LIMIT: usize = 8;
@@ -1441,6 +1453,9 @@ fn value_bytes(val: &Value, budget: &mut usize) -> bool {
             match b {
                 crate::array::Buffer::Values(xs) => xs.iter().all(|v| value_bytes(v, budget)),
                 crate::array::Buffer::Packed(_) => true,
+                crate::array::Buffer::Nullable(n) => {
+                    (0..n.len()).all(|i| value_bytes(&n.item(i), budget))
+                }
             }
         }
         Value::Map(m, _) => {
@@ -1697,6 +1712,14 @@ impl<'a> Vm<'a> {
         mut args: Vec<Value>,
         call_span: Span,
     ) -> Fallible<Value> {
+        // A columnar kernel of std.data runs on the host (ADR 0329). Compile
+        // time evaluation keeps the Shiki bodies, whose steps its fuel counts.
+        if f.name.text.starts_with("std::data::")
+            && self.fuel.is_none()
+            && let Some(result) = crate::columnar::call(&f.name.text, &args, call_span)
+        {
+            return result;
+        }
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
         // A built-in written in Shiki takes no frame (ADR 0291).
@@ -2204,6 +2227,48 @@ impl<'a> Vm<'a> {
 }
 
 impl Vm<'_> {
+    fn substitute(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Fallible<Value> {
+        let invalid = |message: String| {
+            Value::variant(
+                "Err",
+                vec![Value::Lit(Literal::String(message.into()))],
+                span,
+            )
+        };
+        let sleep = (operation == "Task.sleep").then(|| args[0].integer());
+        let count = (operation == "Random.bytes").then(|| args[0].integer());
+        if count.is_some_and(|n| !(0..=65_536).contains(&n)) {
+            return invalid("expected a random byte count of 0..65536".into());
+        }
+        let value = match self.perform(operation, args, span) {
+            Ok(value) => value,
+            Err(Exit::Trap(error)) => return Err(error),
+            _ => unreachable!("checked host handler"),
+        };
+        if let Some(ms) = sleep
+            && matches!(&value, Value::Variant(tag, _, _) if tag == "Ok")
+        {
+            #[cfg(not(target_family = "wasm"))]
+            self.control.advance(ms);
+            #[cfg(target_family = "wasm")]
+            crate::portable::advance_clock(ms);
+        }
+        // Array[Int] alone cannot enforce the byte contract.
+        if matches!(operation, "Random.bytes" | "Fs.read_bytes")
+            && let Value::Variant(tag, fields, _) = &value
+            && tag == "Ok"
+        {
+            let bytes = match crate::standard::bytes(&fields[0]) {
+                Ok(bytes) => bytes,
+                Err(message) => return invalid(message),
+            };
+            if count.is_some_and(|n| bytes.len() != n as usize) {
+                return invalid("random byte count mismatch".into());
+            }
+        }
+        Ok(value)
+    }
+
     fn perform(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Eval {
         let Some(index) = self
             .handlers
@@ -2231,6 +2296,13 @@ impl Vm<'_> {
 
     fn method_slice(&mut self, base: Value, name: &Name, args: &mut [Value], span: Span) -> Eval {
         let op = name.text.as_str();
+        if matches!(base, Value::Array(..))
+            && let Some(op) = crate::parallel::operation(op)
+        {
+            let mut inputs = vec![base];
+            inputs.extend_from_slice(args);
+            return Ok(self.array_job(op, &inputs, span)?);
+        }
         if op == "handle"
             && let Value::NamedFn(operation) = &base
             && self.globals.operations.contains_key(operation)
@@ -2986,7 +3058,16 @@ impl Vm<'_> {
             && !n.text.starts_with('@')
             && let Some(sig) = self.globals.functions.get(&n.text)
         {
-            return Ok(self.invoke_at(sig.function, args, span)?);
+            let function = sig.function;
+            let mut args = args;
+            // A portable SIMD kernel (ADR 0328) on flat lanes.
+            if n.text.starts_with(crate::simd::KERNEL_PREFIX)
+                && self.fuel.is_none()
+                && let Some(v) = crate::simd::evaluate(&n.text, &mut args)
+            {
+                return Ok(v);
+            }
+            return Ok(self.invoke_at(function, args, span)?);
         }
         self.call_builtin(n, args, span)
     }
@@ -3216,6 +3297,11 @@ impl Vm<'_> {
             Unary(op, v) if op == "await" => self.await_task(v, env),
             Unary(op, v) => self.unary_expr(op, v, span, env),
             Binary(op, l, r) => self.binary_expr(op, l, r, span, env),
+            Block(..) if let Some((label, arg)) = crate::debug_block(&expr.kind) => {
+                let label = self.expr(label, env)?;
+                let value = arg.map(|v| self.expr(v, env)).transpose()?;
+                Ok(debug_value(label, value))
+            }
             Block(stmts, tail) => self.block(stmts, tail.as_deref(), env),
             If(cond, yes, no) => {
                 if self.expr(cond, env)?.truth() {

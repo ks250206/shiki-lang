@@ -52,6 +52,21 @@ fn handles_unstructured_test_failures() {
   }
 }
 
+pub fn uses_parallel(source: String) -> Bool {
+  if !source.contains("par_") && !source.contains("Parallel") {
+    return false
+  }
+  let tree = match parser.parse_syntax(source) { Ok(t) => t, Err(_) => return false, }
+  for node in tree.arena {
+    match node.kind {
+      ast.Syntax.Expr(ast.ExprKind.Method(n)) if ["par_map", "par_filter", "par_reduce"].contains(n.text) => return true,
+      _ if resolve.parallel_path(tree.arena, node) => return true,
+      _ => (),
+    }
+  }
+  false
+}
+
 pub fn needs_host(source: String) -> Bool {
   let tree = match parser.parse_syntax(source) {
     Ok(t) => t,
@@ -86,7 +101,7 @@ pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "missing WASI benchmark " + name))
 }
 
-pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, trace_files: Array[(String, String)]) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
   let p = match hir.package(checked, false) {
     Ok(value) => value,
     Err(d) => {
@@ -97,7 +112,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
     },
   }
   let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
-  let program = match lower.core(hir.Package { functions, ..p }) {
+  let program = match lower.core(hir.Package { trace_files, functions, ..p }) {
     Ok(value) => value,
     Err(d) => {
       if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {

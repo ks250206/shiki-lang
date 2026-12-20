@@ -1,0 +1,46 @@
+// ADR 0327. Native can split these first three calls at any multiple of
+// 256 and concatenate the arrays in order. The upper tree always runs
+// on the caller. All serial backends execute these same Core functions.
+
+pub fn array_par_map[T, U](xs: Array[T], f: fn(T) -> U) -> Array[U] {
+  let mut out: Array[U] = []
+  for x in xs { out = out.push(f(x)) }
+  out
+}
+
+pub fn array_par_filter[T](xs: Array[T], f: fn(T) -> Bool) -> Array[T] {
+  let mut out: Array[T] = []
+  for x in xs { if f(x) { out = out.push(x) } }
+  out
+}
+
+fn array_par_partials[T](xs: Array[T], f: fn(T, T) -> T) -> Array[T] {
+  let mut level: Array[T] = []
+  let mut i = 0
+  while i < xs.len() {
+    let end = if i + 256 < xs.len() { i + 256 } else { xs.len() }
+    let mut acc = xs[i]
+    i += 1
+    while i < end {
+      acc = f(acc, xs[i])
+      i += 1
+    }
+    level = level.push(acc)
+  }
+  level
+}
+
+pub fn array_par_reduce[T](xs: Array[T], init: T, f: fn(T, T) -> T) -> T {
+  let mut level = array_par_partials(xs, f)
+  while level.len() > 1 {
+    let mut next: Array[T] = []
+    let mut i = 0
+    while i < level.len() {
+      let left = level[i]
+      next = next.push(if i + 1 < level.len() { f(left, level[i + 1]) } else { left })
+      i += 2
+    }
+    level = next
+  }
+  if level.len() == 0 { init } else { f(init, level[0]) }
+}

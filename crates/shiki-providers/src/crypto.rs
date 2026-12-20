@@ -81,7 +81,7 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
             });
             Some(vec![valid as u8])
         }
-        _ => None,
+        _ => shiki_jose::run(op, args),
     }
 }
 

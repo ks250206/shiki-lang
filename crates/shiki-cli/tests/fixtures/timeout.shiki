@@ -1,0 +1,53 @@
+effect Price() -> Int
+fn failed(ms: Int) -> Result[Unit, String] { Err("no sleep") }
+async fn twice() -> Int effects { Async, Clock, Console } {
+  defer { println("outer cleanup") }
+  errdefer { println("cancelled") }
+  let _ = await Task.sleep(3)
+  let _ = await Task.sleep(5)
+  1
+}
+async fn buy() -> Int effects { Async, Price } { Price() }
+fn now() -> Result[Int, String] { Ok(1) }
+fn nanos() -> Result[Int, String] { Ok(0) }
+fn sleep(ms: Int) -> Result[Unit, String] { Ok(()) }
+async fn work(ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("clean") }
+  let _ = await Task.sleep(ms)
+  println("done")
+  ms
+}
+async fn test_it() effects { Async, Clock, Console } {
+  let t = 100000
+  println(await Task.join(Task.timeout(60000, work(t)), Task.timeout(200000, work(t))))
+  println(await Task.join([Task.timeout(10, work(1)), Task.timeout(20, work(2))]))
+  println(await Task.timeout(200000, Task.timeout(60000, work(300000))))
+  println(await Task.timeout(60000, Task.timeout(200000, work(t))))
+  println(await Task.all([1, 2], 2, fn(i) { Task.timeout(2, work(i)) }))
+  println(await Task.zip(Task.timeout(-1, work(0)), Task.timeout(0, work(1))))
+  println(await Task.timeout(100, Task.join(Task.timeout(5, work(10)), Task.timeout(20, work(10)))))
+  let m = (await Mutex.new()).unwrap()
+  let s = (await Semaphore.new(1)).unwrap()
+  println(await Mutex.with(m, Task.timeout(1, work(1))))
+  println(await Mutex.with(m, Task.timeout(2, work(1))))
+  println(await Semaphore.with(s, Task.timeout(1, work(1))))
+  println(await Semaphore.with(s, Task.timeout(2, work(1))))
+}
+async fn winner() -> Int effects { Async } { 12 }
+async fn loser() -> Int effects { Async, Clock } {
+  let _ = await Task.sleep(5000)
+  0
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.select(Task.timeout(1000, winner()), Task.timeout(10000, loser())))
+  println(await Task.timeout(Int.MAX, winner()))
+  println(await Clock.handle(Task.timeout(60000, work(10)), now, nanos, sleep))
+  await Clock.handle(test_it(), now, nanos, sleep)
+  println(await Clock.handle(Task.timeout(60000, work(100000)), now, nanos, sleep))
+  println(await Clock.handle(Task.timeout(60000, Task.sleep(100000)), now, nanos, sleep))
+  println(await Price.handle(Task.timeout(2000, buy()), fn() { 12 }))
+  println(await Clock.handle(Task.timeout(8, twice()), now, now, sleep))
+  println(await Clock.handle(Task.timeout(9, twice()), now, now, sleep))
+  println(await Clock.handle(Task.timeout(1, Task.sleep(100000)), now, now, failed))
+  println(await Clock.handle(Task.timeout(1, Clock.handle(Task.sleep(100000), now, now, sleep)), now, now, sleep))
+}

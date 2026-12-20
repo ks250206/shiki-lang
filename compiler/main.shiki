@@ -56,12 +56,15 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     None => "lex",
   }
   if ["help", "--help", "-h"].contains(stage) || ["-h", "--help"].contains(args.get(1).unwrap_or("")) {
-    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target native|jit|js|wasm-gc|wasm  -o FILE  --locked  --no-cache\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
+    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target native|jit|js|wasm-gc|wasm  -o FILE  --locked  --no-cache  --no-dbg\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
     return Ok(())
   }
   if stage == "--version" || stage == "-V" {
     println("shiki " + await Fs.read_text("\0version")?)
     return Ok(())
+  }
+  if stage == "prepare-host" {
+    return await cli.host_request()
   }
   if stage == "lsp" {
     return await lsp.serve()
@@ -110,12 +113,18 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     return Ok(())
   }
   if stage == "emit-wasi" {
-    let sources = [("@", source)]
-    let files = [(args.get(1).unwrap_or("main.shiki"), source)]
-    match wasmgc.generate_wasi(sources, files, "") {
+    let mut sources = [("@", source)]
+    let mut files = [(args.get(1).unwrap_or("main.shiki"), source)]
+    // A Stage 0 source checkout has no virtual compiler-host file system.
+    if args.get(2) == Some("--parallel-prelude") && args.len() == 4 {
+      let extra = ("<prelude>", args[3])
+      sources = sources.push(extra)
+      files = files.push(extra)
+    }
+    match wasmgc.generate_wasi(sources, files, files, "") {
       Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
-        let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), "") {
+        let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude), files, "") {
           Ok(bytes) => print(wasmgc.hex(bytes)),
           Err(e) => return Err(e.message),
         }

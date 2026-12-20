@@ -166,7 +166,7 @@ async fn query(pkg: cli.Package, method: String, pos: Value) -> Option[String] e
       if token.end == point { cursor = point - 1 }
     }
   }
-  let c = match await incremental.checked(pkg.sources, pkg.parsed, if pkg.cache { "lsp" } else { "" }, false) { Ok(v) => v, Err(_) => return None }
+  let c = match await incremental.prepare(pkg.sources, pkg.parsed, if pkg.cache { "lsp" } else { "" }) { Ok((v, _)) => v, Err(_) => return None }
   let mut best = 2147483648
   let mut answer: Option[String] = None
   for (site, target) in c.defs {
@@ -215,7 +215,7 @@ async fn publish(docs: Map[String, String], versions: Map[String, Int], previous
     if !messages.contains_key(path) { messages = messages.insert(path, []) }
     let pkg = match await cli.overlay(path, docs) {
       Ok(p) => p,
-      Err(_) => cli.Package { parsed: Map.new(), cache: false, files: [(path, source)], sources: [("@", source)] },
+      Err(_) => cli.Package { host_syntax: false, trace_files: [], parsed: Map.new(), cache: false, files: [(path, source)], sources: [("@", source)] },
     }
     let mut broken = false
     for (file, body) in pkg.files {
@@ -228,7 +228,7 @@ async fn publish(docs: Map[String, String], versions: Map[String, Int], previous
       }
     }
     if !broken {
-      if let Err(d) = await incremental.checked(pkg.sources, pkg.parsed, if pkg.cache { "lsp" } else { "" }, false) {
+      if let Err(d) = await incremental.prepare(pkg.sources, pkg.parsed, if pkg.cache { "lsp" } else { "" }) {
         if d.at.file < 0 || d.at.file >= pkg.files.len() { continue }
         let (file, body) = pkg.files[d.at.file]
         let item = diagnostic(lexer.source_of(body), d.code, d.message, d.at.start, d.at.end)

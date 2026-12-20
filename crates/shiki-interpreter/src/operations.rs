@@ -269,6 +269,7 @@ fn sub_array(xs: &Buffer, range: std::ops::Range<usize>, span: Span) -> Result<V
     Ok(match xs {
         Buffer::Packed(p) => Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1),
         Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
+        Buffer::Nullable(n) => Value::array(range.map(|i| n.item(i)).collect(), span)?,
     })
 }
 
@@ -366,6 +367,7 @@ fn floats(xs: &Buffer) -> std::borrow::Cow<'_, [u64]> {
                 .map(|v| v.float().expect("checked F64 array").to_bits())
                 .collect()
         }
+        Buffer::Nullable(_) => unreachable!("checked F64 array"),
     }
 }
 
@@ -2137,6 +2139,7 @@ pub trait Operations: Sized {
                         Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1)
                     }
                     Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
+                    Buffer::Nullable(_) => sub_array(xs, range, span)?,
                 }
             }
             (Value::Array(xs, _), "reachable") => crate::graph::reachable(xs, args, span)?,
@@ -2894,6 +2897,45 @@ pub trait Operations: Sized {
                     pairs.extend(hooked);
                     best_by_hooks(self, op, k, pairs, span)?
                 }
+            }
+            (Value::Iterator(p, depth), "next") => {
+                let mut head = None;
+                self.traverse(p, span, |_, v| {
+                    head = Some(v);
+                    Ok(true)
+                })?;
+                // A snapshot is a recipe. Coalesce successive advances so that
+                // the recipe's depth stays bounded even on infinite inputs.
+                let mut tail = (**p).clone();
+                let suffix = if tail.stages.is_empty() && head.is_some() {
+                    match &p.source {
+                        Source::Array(xs) => {
+                            let mut window = crate::views::Window::whole(xs.clone());
+                            window.lo += 1;
+                            Some(Source::Window(window))
+                        }
+                        Source::Window(w) => Some(Source::Window(w.sub(1, w.len()))),
+                        source => source.jump("skip", 1),
+                    }
+                } else {
+                    None
+                };
+                if let Some(source) = suffix {
+                    tail.source = source;
+                } else if head.is_some() {
+                    match tail.stages.last_mut() {
+                        Some(Stage::Skip(n)) if *n < u64::MAX => *n += 1,
+                        _ => tail.stages.push(Stage::Skip(1)),
+                    }
+                }
+                Value::tagged_array(
+                    TUPLE_TAG,
+                    [
+                        optional(head, span)?,
+                        Value::Iterator(Arc::new(tail), *depth),
+                    ],
+                    span,
+                )?
             }
             (Value::Iterator(p, _), "nth")
                 if p.stages.is_empty()

@@ -1,0 +1,477 @@
+//! Portable explicit SIMD types `Simd[T, N]` (ADR 0328, #452): every target
+//! prints the same bytes, traps with the same diagnostic, and the native
+//! backend runs the lanes on packed hardware vectors.
+#![cfg(not(target_family = "wasm"))]
+
+use std::{fs, path::Path, process::Command, time::Instant};
+use tempfile::tempdir;
+
+fn shiki_command() -> Command {
+    let mut command = Command::new(
+        std::env::var_os("SHIKI_TEST_CLI").unwrap_or_else(|| env!("CARGO_BIN_EXE_shiki").into()),
+    );
+    command
+        .env("RUSTC", "/nonexistent/rustc")
+        .env("CARGO", "/nonexistent/cargo");
+    command
+}
+
+fn write(dir: &Path, name: &str, source: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, source).unwrap();
+    path
+}
+
+/// Every lane type and operation of the surface, including `F32` and
+/// fixed-width lanes, which the Core-only backends (`jit`, `wasm-gc`) do
+/// not lower, as for scalar programs of those types.
+const FULL: &str = r#"const LANES: Int = 8
+
+fn dot(xs: Array[F64], ys: Array[F64]) -> F64 {
+  let mut acc: Simd[F64, 4] = Simd.splat(0.0)
+  let mut i = 0
+  while i + 4 <= xs.len() {
+    let a: Simd[F64, 4] = Simd.load(xs, i)
+    let b: Simd[F64, 4] = Simd.load(ys, i)
+    acc = a.fma(b, acc)
+    i += 4
+  }
+  acc.reduce_add()
+}
+
+fn main() effects { Console } {
+  let v: Simd[F32, LANES] = Simd.splat(1.5f32)
+  let w = Simd.splat[F32, 8](0.25f32)
+  let s = v + w * v - w / v
+  println(s)
+  println(s.reduce_add())
+  println((-s).abs().sqrt())
+  println(v.min(w).max(Simd.splat(0.5f32)))
+  let m = v.lanes_gt(w)
+  println(m.all())
+  println(m.not().any())
+  println(Simd.select(m, w, v))
+  let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+  println(dot(xs, xs))
+  let mut out = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  let q: Simd[F64, 4] = Simd.load(xs, 2)
+  out = q.store(out, 1)
+  println(out)
+  out = Simd.store(out, 2, Simd.fma(q, q, q))
+  println(out)
+  println(q[1])
+  println(q.len())
+  println(q.replace(0, 9.0).to_array())
+  let u: Simd[U8, 16] = Simd.splat(7)
+  println((u * u).reduce_max())
+  let i: Simd[I16, 4] = Simd.load([1i16, -2i16, 3i16, -4i16], 0)
+  println(i.abs().reduce_mul())
+  println(i.lanes_lt(Simd.splat(0i16)).and(i.lanes_ne(Simd.splat(-4i16))))
+  let r: Result[Simd[I32, 4], String] = Simd.from_array([1, 2, 3])
+  println(r)
+  let ok: Result[Simd[I64, 2], String] = Simd.from_array([5, 6])
+  println(ok)
+  let mut z: Simd[Int, 2] = Simd.splat(1)
+  z += Simd.splat(2)
+  println(z)
+  println(z == Simd.splat(3))
+  println(Simd.splat[F64, 2](0.0 / 0.0).reduce_min())
+}
+"#;
+
+const FULL_OUTPUT: &str = "\
+[1.7083334, 1.7083334, 1.7083334, 1.7083334, 1.7083334, 1.7083334, 1.7083334, 1.7083334]
+13.666666
+[1.3070322, 1.3070322, 1.3070322, 1.3070322, 1.3070322, 1.3070322, 1.3070322, 1.3070322]
+[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+true
+false
+[0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25]
+204
+[0, 3, 4, 5, 6, 0]
+[0, 3, 12, 20, 30, 42]
+4
+4
+[9, 4, 5, 6]
+49
+24
+[false, true, false, false]
+Err(\"Simd.from_array expected 4 lanes, got 3\")
+Ok([5, 6])
+[3, 3]
+true
+NaN
+";
+
+/// `F64`, `Int` and `Bool` lanes: lowered to Core IR on every backend.
+const CORE: &str = r#"fn dot(xs: Array[F64], ys: Array[F64]) -> F64 {
+  let mut acc: Simd[F64, 4] = Simd.splat(0.0)
+  let mut i = 0
+  while i + 4 <= xs.len() {
+    let a: Simd[F64, 4] = Simd.load(xs, i)
+    let b: Simd[F64, 4] = Simd.load(ys, i)
+    acc = a.fma(b, acc)
+    i += 4
+  }
+  acc.reduce_add()
+}
+
+fn main() effects { Console } {
+  let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.5]
+  println(dot(xs, xs))
+  let k: Simd[Int, 4] = Simd.load([1, 2, 3, 4], 0)
+  let m = k.lanes_ge(Simd.splat(3))
+  println(Simd.select(m, k, -k))
+  println((k * k).reduce_add())
+  println(m.any())
+  println(m.or(m.not()).all())
+  let f: Simd[F64, 2] = Simd.splat(2.0)
+  println((f.sqrt() * f.sqrt() - f).abs().reduce_max() < 0.000001)
+  println((f / Simd.splat(0.0)).to_array())
+  println(Simd.store([0, 0, 0, 0, 0], 1, k))
+  // (1 + 2^-27) * (1 - 2^-27) rounds to 1. A fused operation gives -2^-54.
+  let a = Simd.splat[F64, 2](1.0000000074505806)
+  let b = Simd.splat[F64, 2](0.9999999925494194)
+  println(a.fma(b, Simd.splat(-1.0))[0] == 0.0)
+}
+"#;
+
+const CORE_OUTPUT: &str = "\
+212.25
+[-1, -2, 3, 4]
+30
+true
+true
+true
+[inf, inf]
+[0, 1, 2, 3, 4]
+true
+";
+
+fn run(path: &Path, target: &str) -> std::process::Output {
+    shiki_command()
+        .arg("run")
+        .arg(path)
+        .args(["--target", target])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn every_lane_type_agrees_on_every_target_that_lowers_it() {
+    let dir = tempdir().unwrap();
+    let path = write(dir.path(), "full.shiki", FULL);
+    for target in ["interpreter", "native", "wasm", "js"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            FULL_OUTPUT,
+            "{target}"
+        );
+        assert!(out.stderr.is_empty(), "{target}: {out:?}");
+    }
+}
+
+#[test]
+fn simd_typing_accepts_nested_timeouts() {
+    let dir = tempdir().unwrap();
+    let source = r#"fn now() -> Result[Int, String] { Ok(0) }
+fn sleep(ms: Int) -> Result[Unit, String] { Ok(()) }
+async fn work(x: Int) -> Int effects { Async } {
+  let v: Simd[Int, 4] = Simd.splat(x)
+  v.reduce_add()
+}
+async fn main() effects { Async, Console } {
+  println(await Clock.handle(Task.timeout(200, Task.timeout(100, work(3))), now, now, sleep))
+}
+"#;
+    let path = write(dir.path(), "nested.shiki", source);
+    for target in ["interpreter", "native", "wasm", "js"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, b"Ok(Ok(12))\n", "{target}");
+        assert!(out.stderr.is_empty(), "{target}: {out:?}");
+    }
+}
+
+#[test]
+fn core_lanes_agree_on_all_six_targets() {
+    let dir = tempdir().unwrap();
+    let path = write(dir.path(), "core.shiki", CORE);
+    for target in ["interpreter", "native", "jit", "wasm", "wasm-gc", "js"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            CORE_OUTPUT,
+            "{target}"
+        );
+        assert!(out.stderr.is_empty(), "{target}: {out:?}");
+    }
+}
+
+/// NaN lanes follow the scalar methods (`F64.min` ignores a NaN operand)
+/// and make `==` false; `Int` lane methods lower to Core comparisons.
+const NAN: &str = r#"fn twice(v: Simd[F64, 2]) -> Simd[F64, 2] {
+  v + v
+}
+fn main() effects { Console } {
+  let n = 0.0 / 0.0
+  let a: Simd[F64, 2] = Simd.load([n, 1.0], 0)
+  let b: Simd[F64, 2] = Simd.load([1.0, n], 0)
+  println(a.min(b))
+  println(a.max(b))
+  println(b.reduce_min())
+  println(a.reduce_max())
+  println(twice(a) == twice(a))
+  let c = a
+  println(c[1] + a[1])
+  let k: Simd[Int, 4] = Simd.load([4, -3, 2, 9], 0)
+  println(k.min(Simd.splat(0)).reduce_min())
+  println(k.abs().reduce_max())
+  println(k / Simd.splat(2))
+}
+"#;
+
+#[test]
+fn nan_lanes_and_int_methods_agree_on_all_six_targets() {
+    let dir = tempdir().unwrap();
+    let path = write(dir.path(), "nan.shiki", NAN);
+    for target in ["interpreter", "native", "jit", "wasm", "wasm-gc", "js"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "[1, 1]\n[1, 1]\n1\n1\nfalse\n2\n-3\n9\n[2, -1, 1, 4]\n",
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn lane_traps_are_the_scalar_traps_on_every_target() {
+    let dir = tempdir().unwrap();
+    let cases = [
+        (
+            "overflow.shiki",
+            "fn main() effects { Console } {\n  let a: Simd[Int, 4] = Simd.splat(9223372036854775807)\n  println((a + Simd.splat(1)).reduce_add())\n}\n",
+            "SHK-R001",
+        ),
+        (
+            "bounds.shiki",
+            "fn main() effects { Console } {\n  let a: Simd[F64, 4] = Simd.load([1.0, 2.0, 3.0], 0)\n  println(a)\n}\n",
+            "SHK-R007",
+        ),
+        (
+            "store.shiki",
+            "fn main() effects { Console } {\n  let a: Simd[Int, 2] = Simd.splat(1)\n  println(a.store([0, 0], 1))\n}\n",
+            "SHK-R007",
+        ),
+    ];
+    for (name, source, code) in cases {
+        let path = write(dir.path(), name, source);
+        let mut first = None;
+        for target in ["interpreter", "native", "jit", "wasm", "wasm-gc", "js"] {
+            let out = run(&path, target);
+            assert!(!out.status.success(), "{name} {target}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let line = stderr.lines().next().unwrap_or_default().to_owned();
+            assert!(line.contains(code), "{name} {target}: {stderr}");
+            assert_eq!(
+                first.get_or_insert_with(|| line.clone()),
+                &line,
+                "{name} {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn user_functions_named_like_kernels_keep_their_own_signatures_and_bodies() {
+    let dir = tempdir().unwrap();
+    let unary = "fn __simd_add_Int(a: Array[Int]) -> Int { a.len() }";
+    let binary = "fn __simd_add_Int(a: Array[Int], b: Array[Int]) -> Array[Int] { [999] }";
+    for (local, imported, calls) in [
+        (
+            unary,
+            binary,
+            "println(__simd_add_Int(xs))\n  println(other.__simd_add_Int(xs, xs))",
+        ),
+        (
+            binary,
+            unary,
+            "println(other.__simd_add_Int(xs))\n  println(__simd_add_Int(xs, xs))",
+        ),
+    ] {
+        write(
+            dir.path(),
+            "other.shiki",
+            &format!("pub {imported}\npub fn __simd_splat(x: Int, n: Int) -> Int {{ x - n }}\n"),
+        );
+        for (lanes, suffix) in [
+            ("", ""),
+            (
+                "let v = Simd.splat[Int, 2](4)\n  println(v + v)",
+                "[8, 8]\n",
+            ),
+        ] {
+            let source = format!(
+                r#"import other
+{local}
+fn __simd_splat(x: Int, n: Int) -> Int {{ x + n }}
+fn main() effects {{ Console }} {{
+  let xs = [1, 2, 3]
+  {calls}
+  println(__simd_splat(7, 2))
+  println(other.__simd_splat(7, 2))
+  {lanes}
+}}
+"#
+            );
+            let path = write(dir.path(), "main.shiki", &source);
+            for target in ["interpreter", "native", "jit", "js", "wasm", "wasm-gc"] {
+                let out = run(&path, target);
+                assert!(out.status.success(), "{target} {source}: {out:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    format!("3\n[999]\n9\n5\n{suffix}"),
+                    "{target} {source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_static_lane_counts_are_checked_with_and_without_all() {
+    let dir = tempdir().unwrap();
+    for call in [
+        "Simd.splat[Int, 3](42)",
+        "{ let x: Simd[Int, 2] = Simd.splat[Int, 3](42); x }",
+        "Simd.splat[Int, 0](1)",
+        "Simd.splat[F64, 128](1.5)",
+        "Simd.load[Int, 3]([1, 2, 3], 0)",
+        "Simd.from_array[Int, 3]([1, 2, 3])",
+    ] {
+        let path = write(
+            dir.path(),
+            "bad.shiki",
+            &format!("fn main() {{ let v = {call} }}\n"),
+        );
+        for flags in [&[][..], &["--all"][..]] {
+            let out = shiki_command()
+                .arg("check")
+                .arg(&path)
+                .args(flags)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success()
+                    && stderr.contains("SHK-T002")
+                    && stderr.contains("power of two"),
+                "{call} {flags:?}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_lane_types_and_counts_are_type_errors() {
+    let dir = tempdir().unwrap();
+    let cases = [
+        (
+            "let v: Simd[String, 4] = Simd.splat(\"a\")",
+            "SHK-T002",
+            "not String",
+        ),
+        (
+            "let v: Simd[F64, 3] = Simd.splat(1.0)",
+            "SHK-T002",
+            "power of two",
+        ),
+        ("let v: Simd[F64, 0] = Simd.splat(1.0)", "SHK-T002", "not 0"),
+        (
+            "let v: Simd[F64, 128] = Simd.splat(1.0)",
+            "SHK-T002",
+            "not 128",
+        ),
+        (
+            "let v: Simd[Bool, 4] = Simd.splat(true)\n  let w = v + v",
+            "SHK-T001",
+            "numeric lanes",
+        ),
+        (
+            "let v: Simd[U8, 4] = Simd.splat(1)\n  let w = -v",
+            "SHK-T001",
+            "signed",
+        ),
+        (
+            "let v: Simd[F64, 4] = Simd.splat(1.0)\n  let w: Simd[F64, 8] = v",
+            "SHK-T001",
+            "",
+        ),
+    ];
+    for (i, (body, code, text)) in cases.into_iter().enumerate() {
+        let path = write(
+            dir.path(),
+            &format!("bad{i}.shiki"),
+            &format!("fn main() effects {{ Console }} {{\n  {body}\n}}\n"),
+        );
+        let out = shiki_command().arg("check").arg(&path).output().unwrap();
+        assert!(!out.status.success(), "{body}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(code) && stderr.contains(text),
+            "{body}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_program_may_declare_its_own_simd() {
+    let dir = tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "own.shiki",
+        "struct Simd { x: Int }\nfn main() effects { Console } {\n  println(Simd { x: 3 }.x)\n}\n",
+    );
+    let out = run(&path, "interpreter");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"3\n");
+}
+
+/// The ADR 0328 benchmark: the same dot product, scalar and in lanes, as
+/// native executables. Timing is printed, not asserted; the results must
+/// be identical.
+#[test]
+fn native_dot_product_benchmark() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/simd");
+    let dir = tempdir().unwrap();
+    let mut outputs = vec![];
+    for name in [
+        "dot_scalar",
+        "dot_simd_f64x4",
+        "dot_simd_f64x8",
+        "dot_simd_f32x8",
+    ] {
+        let exe = dir.path().join(name);
+        let out = shiki_command()
+            .arg("build")
+            .arg(root.join(format!("{name}.shiki")))
+            .args(["--target", "native", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        let start = Instant::now();
+        let out = Command::new(&exe).output().unwrap();
+        let elapsed = start.elapsed();
+        assert!(out.status.success(), "{name}: {out:?}");
+        eprintln!("{name}: {elapsed:?}");
+        outputs.push(out.stdout);
+    }
+    assert_eq!(outputs[0], b"16380625\n");
+    assert!(outputs.iter().all(|o| o == &outputs[0]), "{outputs:?}");
+}

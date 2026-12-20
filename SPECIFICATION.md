@@ -60,7 +60,7 @@ Shiki は、MoonBit に着想を得た静的型付き・式指向の汎用言語
 - コメント: `//` 行コメント、`/* ... */` 入れ子可能、`///` ドキュメント。文字列中ではコメント開始を認識しない。
 - 文の区切り: 括弧外の改行または semicolon。行が文法的に継続を要求する場合は改行を無視する。後置呼び出し等の改行曖昧性を避けるため、formatter が正規形を生成する。ブロック末尾のセミコロンなし式が値。セミコロン付き式は Unit を返す。効果を持たない式（`xs.push(1)`、`a + b`、純粋な関数の呼び出しなど）を文として値を捨てると `SHK-T015` で、`Unit` を返す呼び出し、効果を持つ呼び出し、宣言済みの関数とメソッドの呼び出しは対象外（[ADR 0122](specification/0122-discarded-values.md)）。
 - リテラル: 10/2/8/16 進整数、桁区切り underscore、指数付き浮動小数点、型サフィックス（例 `42i64`, `1.0f32`, `1.0bf16`）、bool、UTF-8 String、Unicode scalar Char、Byte、raw string、バイト列。デフォルト整数 Int、浮動 F64（文脈型がある場合はその型）。範囲外リテラルはエラー。
-- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。`"""..."""` は改行を含められる複数行文字列で、開始直後の改行、終わりの `"""` だけの行、共通の字下げを除く。`r"..."`、`r#"..."#`（`#` は 0〜255 個）はエスケープを処理しない生文字列で、`r"""..."""` は複数行の生文字列（[ADR 0099](specification/0099-syntax-completion.md)）。文字列補間は採用せず、`format` を使う。
+- 文字列: ダブルクォート、一般的なエスケープ、`\u{...}`。Char はシングルクォート。`"""..."""` は改行を含められる複数行文字列で、開始直後の改行、終わりの `"""` だけの行、共通の字下げを除く。`r"..."`、`r#"..."#`（`#` は 0〜255 個）はエスケープを処理しない生文字列で、`r"""..."""` は複数行の生文字列（[ADR 0099](specification/0099-syntax-completion.md)）。文字列補間 `f"{expr}"` の各式は左から一度ずつ評価し、表示形式を指定できる。波括弧は `{{` と `}}` で表す（[ADR 0318](specification/0318-string-interpolation.md)）。
 - ラベル: `'名前` は `for`・`while`・`loop` に付けるラベルで、`'a'` のように 1 文字の後に `'` が続く場合は Char。
 - 可視性: private が既定、`pub` を明示。トップレベル実行文は Notebook / REPL に限定。
 - 識別子規約: 型・コンストラクタ UpperCamelCase、値・モジュール snake_case（lint で検査）。
@@ -86,7 +86,7 @@ fn_decl       = [ "async" | "ghost" | "lemma" ], "fn", ident, [ generics ],
 generics      = "[", generic, { ",", generic }, "]" ;
 generic       = ident, [ ":", type ] ;
 params        = param, { ",", param }, [ "," ] ;
-param         = [ "local" ], ( ident | single_pattern ), ":", type ;   (* local は文脈キーワード *)
+param         = [ "local" ], ( ident | single_pattern ), ":", type, [ "=", expr ] ;   (* local は文脈キーワード *)
 effect_clause = "effects", "{", [ path, { ",", path }, [ "|", ident ] ], "}" ;
 contract      = ( "requires" | "ensures" | "decreases" ), expr, sep
               | "modifies", path, { ",", path }, sep ;
@@ -112,7 +112,7 @@ type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
               | "(", [ type, { ",", type } ], ")"
               | [ "async" ], "fn", "(", [ type, { ",", type } ], ")", "->", type,
                 [ effect_clause ]   (* async は引数の型だけ *)
-              | "dyn", path, { "+", ( "Send" | "Sync" ) } ;
+              | "dyn", path, [ "[", type, { ",", type }, "]" ], { "+", ( "Send" | "Sync" ) } ;
 type_arg      = type | const_expr ;
 block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
@@ -121,13 +121,15 @@ statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
               | "ghost", "let", ident, "=", expr
               | "assert", expr | fn_decl | const_decl | assignment | expr ;
 assignment    = ident, { ".", ( ident | integer_literal ) | "[", expr, "]" },
-                ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ), expr ;
+                ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" | ".=" ), expr ;
+                (* .= の右辺はメソッド呼び出しで始まる *)
 expr          = prefix_expr, { infix_op, prefix_expr } ;
 prefix_expr   = { "-" | "!" | "~" | "await" }, postfix_expr ;
-postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
+postfix_expr  = primary, { "(" , [ call_args ], ")" | ".", ident
                         | "[", expr, "]" | "[", type, { ",", type }, "]"
                         | "?" } ;   (* 型の並びは総称の関数・型・メソッドの後だけ *)
 primary       = literal | path | tuple | array | struct_literal | block
+              | interpolated_string | "dbg", "!", "(", [ args ], ")"
               | if_expr | match_expr | loop_expr | closure | hole | quantifier
               | "break", [ label ], [ expr ] | "continue", [ label ]
               | "return", [ expr ] ;
@@ -161,13 +163,15 @@ closure       = [ "async" ], "fn", "(", [ closure_param, { ",", closure_param } 
 closure_param = ( ident | single_pattern ), [ ":", type ] ;
 struct_literal = path, "{", { ident, [ ":", expr ], sep },
                  [ "..", expr, [ sep ] ], "}" ;
+call_args     = args | [ expr, { ",", expr }, "," ], named_arg, { ",", named_arg }, [ "," ] ;
+named_arg     = ident, ":", [ expr ] ;
 args          = expr, { ",", expr }, [ "," ] ;
 sep           = ";" | NEWLINE | "," ;
 ~~~
 
 `if let P = v && c` と `while let P = v && c` は、値の後の最初の `&&` 以降を、パターンで束縛した名前が見えるガードとして読む。`&&` の直後に `let` を書くと次のパターンを続け（`if let Some(x) = a && x > 0 && let Some(y) = b`、先頭は真偽値の条件でもよい）、前の `let` の名前は後の条件と本体で使える。行頭の `.名前` と `.数字` は前の行の式を続けるメソッド呼び出しかフィールドの参照で、前置の `await` は最初の後置 `?` の手前までを対象にする（`await f()?` は `(await f())?`）。`match` の腕には `=> yield 値` を書ける。関数の引数とローカル変数は、その範囲でモジュールの別名を隠せる（[ADR 0193](specification/0193-chains-await-let-chains-and-alias-shadowing.md)）。添字 `xs[lo..<hi]`・`xs[lo..=hi]` は配列と文字列の部分列で、範囲外は実行時エラーになる。`struct P(Int, Int)` のフィールド名は `0`、`1`、…で、`P(1, 2)` が構築、`P(x, y)` がパターンになる。`struct U` はフィールドのない構造体で、`U` が値とパターンになる。関数本体の `const` はそのブロックの終わりまで有効な定数である（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
 
-EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。同じ規則で、総称関数の値 `id[String]`、利用者の型のメソッドの型引数 `b.map[String](f)`、型引数を付けた型の関連関数 `Box[U8].of(200)` を書ける（[ADR 0150](specification/0150-explicit-type-arguments-and-builder-hints.md)）。型引数はカンマで区切って複数書け（`pair[Int, String](1, "a")`、`let g = pair[Int, String]`、`Pair[Int, String].of(1, "a")`、`p.map2[A, B](f, g)`）、すべて書くかすべて省略する。`_` は型引数に書けない。角括弧の中がすべて型で、左側が総称の関数・型・メソッドのときだけ型引数の並びで、それ以外の `a[i, j]` は添字として 1 つの式を要求する。標準の型のメソッドにもメソッド自身の型引数を書け（`xs.iter().map[String](f)`、`fold[Int](0, f)`、`opt.map[Int](f)`、`res.map_err[String](f)`）、書いた型で検査する（[ADR 0169](specification/0169-type-argument-lists-and-standard-methods.md)）。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
+EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。同じ規則で、総称関数の値 `id[String]`、利用者の型のメソッドの型引数 `b.map[String](f)`、型引数を付けた型の関連関数 `Box[U8].of(200)` を書ける（[ADR 0150](specification/0150-explicit-type-arguments-and-builder-hints.md)）。型引数はカンマで区切って複数書け（`pair[Int, String](1, "a")`、`let g = pair[Int, String]`、`Pair[Int, String].of(1, "a")`、`p.map2[A, B](f, g)`）、すべて書くかすべて省略する。`_` は型引数に書けない。角括弧の中がすべて型で、左側が総称の関数・型・メソッドのときだけ型引数の並びで、それ以外の `a[i, j]` は添字として 1 つの式を要求する。標準の型のメソッドにもメソッド自身の型引数を書け（`xs.iter().map[String](f)`、`fold[Int](0, f)`、`opt.map[Int](f)`、`res.map_err[String](f)`）、書いた型で検査する（[ADR 0169](specification/0169-type-argument-lists-and-standard-methods.md)）。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。型付きデコーダーやコレクションの構築では `Json.decode[Config](s)` や `Map.new[String, Int]()` のように型引数を明示できる（[ADR 0320](specification/0320-explicit-type-arguments-on-builtin-polymorphic-calls.md)）。
 
 v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。複数ファイルの名前解決、公開範囲、メソッド、`[T: Trait]` 制約は [ADR 0003](specification/0003-modules-traits-playground.md) に従う。開発版では `import` を宣言の前にまとめ、単体ファイルの場合は実行の起点となるファイルのディレクトリからパスを解決する。パッケージ単位の解決は第12節による。
 
@@ -253,7 +257,7 @@ fn main() effects { Console } {
 | 文字・バイト | Char, Byte, String, Bytes |
 | 基本積型 | Tuple, struct |
 | 基本和型 | enum, Option[T], Result[T,E] |
-| 集合・配列 | Array[T], Map[K,V], Set[T], EnumSet[E], EnumMap[E,T], Iterator[T], Stream[T] |
+| 集合・配列 | Array[T], Map[K,V], Set[T], EnumSet[E], EnumMap[E,T], Iterator[T], Stream[T], AsyncStream[T] |
 | 時間・識別 | Date, Timestamp, Duration, UUID |
 | 論理 | Prop, Proof[P]（証明領域）、型レベル Nat |
 
@@ -266,7 +270,7 @@ Int の既定幅はターゲットに依存させない。仕様論理におけ�
 - パラメトリック多相と制約付きジェネリクス。値制限または同等の健全性規則で、可変参照と多相化の不健全な組み合わせを排除。暗黙数値昇格、真偽値への暗黙変換、null、動的 any を禁止。
 - 型エイリアス `type X = T` は透過的、`newtype X = T` は名目的で明示構築・展開が必要。`newtype` の基底型はスカラーのほか `Array[T]`・`Option[T]`・タプルなどの組み込み型でもよい。透過的な別名は述語を検査できないため `type X = T where ...` は構文エラーとし、`newtype` を案内する。where 付き宣言は refinement 型を表し、生成時に不変条件を確立する。Refinement の暗黙の基底型への忘却は許容し、逆方向には証明または検査が必要。
 - 定数ジェネリクス（Nat, Bool 等）、Phantom Type、Type State、関連型、sealed ADT。依存型は型レベルの値制約・索引型から開始し、完全な依存関数型・依存対は証明層で段階導入する。
-- ユーザー定義 Union は原則 ADT で表現し、暗黙の無タグ union は採用しない。種類が開いた異なる型の値を 1 つの配列やフィールドで扱うには、型消去を明示するトレイトオブジェクト `dyn Trait`（`+ Send`、`+ Sync` で約束を追加）を使う。`dyn` は型の位置でトレイト名が続く場合だけの文脈依存の語で、予約語ではない。オブジェクト安全なトレイト（関連型を持たず、`Self` を受け取り側以外の引数と戻り値に使わない）に限り、実装する型の値は期待される型が `dyn Trait` の場所（注釈付き `let`、引数、戻り値、フィールド、配列の要素、分岐）でだけ暗黙に変換される。入れ物の共変性、ダウンキャスト、アフィン型の値の格納、等価・順序・直列化はない。詳細は [ADR 0080](specification/0080-dyn-trait.md)。
+- ユーザー定義 Union は原則 ADT で表現し、暗黙の無タグ union は採用しない。種類が開いた異なる型の値を 1 つの配列やフィールドで扱うには、型消去を明示するトレイトオブジェクト `dyn Trait`（`+ Send`、`+ Sync` で約束を追加）を使う。`dyn` は型の位置でトレイト名が続く場合だけの文脈依存の語で、予約語ではない。オブジェクト安全なトレイト（関連型を持たず、`Self` を受け取り側以外の引数と戻り値に使わない）に限り、実装する型の値は期待される型が `dyn Trait` の場所（注釈付き `let`、引数、戻り値、フィールド、配列の要素、分岐）でだけ暗黙に変換される。入れ物の共変性、ダウンキャスト、アフィン型の値の格納、等価・順序・直列化はない。詳細は [ADR 0080](specification/0080-dyn-trait.md)。`trait Sub: Base` のとき、`dyn Base` が期待される場所に `dyn Sub` を渡せる。変換で `Send` や `Sync` の保証は追加できない（[ADR 0322](specification/0322-trait-object-supertrait-upcasting.md)）。
 - 型クラス探索は一貫性（coherence）を保証し、同じ制約に複数の適用候補がある場合はコンパイルエラー。
 - ユーザーが要求した証明不能な型制約は、推測で受理しない。
 
@@ -305,7 +309,7 @@ Array は長さ可変の値セマンティクスを持つ統一シーケンス�
 
 ## 4. 関数・データ・モジュール
 
-関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは捕捉する変数を作成時の値として捕捉する。`let mut` の変数も捕捉でき、後からの代入はクロージャ内の値に影響せず、クロージャ内から捕捉した変数へ代入すると `SHK-T004` になる（[ADR 0139](specification/0139-closure-capture-by-value.md)）。ブロックの中で `fn name(...) { ... }` と宣言した関数はそのブロック全体（宣言の前を含む）から呼べ、局所変数を捕捉しない（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
+関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは捕捉する変数を作成時の値として捕捉する。`let mut` の変数も捕捉でき、後からの代入はクロージャ内の値に影響せず、クロージャ内から捕捉した変数へ代入すると `SHK-T004` になる（[ADR 0139](specification/0139-closure-capture-by-value.md)）。ブロックの中で `fn name(...) { ... }` と宣言した関数はそのブロック全体（宣言の前を含む）から呼べ、局所変数を捕捉しない（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。関数呼び出しでは位置引数の後に名前付き引数を置ける。`key:` は `key: key` の略記。明示した式は記述順に評価し、省略した引数には宣言元の純粋な既定式を使う（[ADR 0319](specification/0319-named-and-default-function-arguments.md)）。
 
 ~~~shiki
 struct Point[T] {
@@ -367,6 +371,8 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 
 実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。処理系は局所変数を最後に読む箇所で値を移動し、ほかに持ち主のない配列・Map・Set・キュー・構造体を上書き更新する（`push`、`insert`、フィールドや要素への代入、更新構文）。最後の使用は関数ごとの生存解析で推論し、分岐、ループの次の反復、クロージャーの捕捉、`defer`、事後条件、関数やタスクへの引数を考慮する。コピーの要否は実行時の参照の数で決まるので、推論は性能だけに影響する。解放が観測できる値（クロージャー、イテレーター、リソース、型引数）は移動せず、有効範囲の終わりまで保持する。ただし、実装がどれもデータの構造体・列挙型であるソースのトレイトで制約した型引数はデータとして移動する（[ADR 0247](specification/0247-plain-type-parameters-and-native-variants.md)）。一意性の注釈はユーザーのコードにも標準ライブラリにも設けない。`shiki build --target native --explain` は更新がコピーになる箇所と理由を `SHK-B005` で示す（[ADR 0105](specification/0105-uniqueness-inference.md)）。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
 
+`xs .= push(v)` は `xs = xs.push(v)` と同じ再代入を表す。`dbg!(expr)` は式を一度評価して標準エラー出力に記録し、元の値を返す。式自体のエフェクトは変わらない（[ADR 0321](specification/0321-reassignment-method-sugar-and-effect-transparent-dbg.md)）。
+
 決定論的リソース管理には `using`/ `defer`（0048）またはスコープ付き API を用いる。解放は正常終了・エラー伝播・キャンセルで実行する。二重 close/use-after-close を防ぐため、リソースに限定してアフィン型（消費は高々一度）を使う。GC と型によるリソース管理は共存する。
 
 ### 5.3 数値 failure
@@ -424,6 +430,14 @@ Effect は何をするかを示す静的契約であり権限そのものでは�
 ### 6.3 非同期・並行性
 
 async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn で開始する（関数本体の副作用はその時点で発生）。型注釈の結果 T は await 後の型。Task を無制限に複製して同じ操作を二重実行しない。アフィンな Task/JoinHandle を推奨。構造化並行性を既定とし、親 scope は子タスク終了を待ち、失敗・キャンセル時に子をキャンセルして後始末する。タイムアウト、deadline、Channel、select、Semaphore、Mutex、Atomic、backpressure を提供する。`Task.join` は同じ型の結果を配列で、`Task.zip` は型の異なる結果をタプルで返す。`Task.all(items, limit, worker)` は要素ごとのタスクを最大 `limit` 個ずつの組で順に待ち、結果を要素の順の配列で返す。`worker` は名前付きの `async fn`、非同期クロージャー、または引数の位置に直接書いた、本体が非同期呼び出し1つのクロージャーで、後者は組を始める直前に要素ごとに適用してタスクの引数だけを評価する。保留中のタスクは値にならない（[ADR 0170](specification/0170-task-all-worker-closures.md)）。このクロージャーも引数をパターンで分解できる（[ADR 0223](specification/0223-task-all-worker-patterns.md)）。`async fn(x: T) -> R effects { Async, ... } { ... }` は非同期クロージャーで、値は async コールバックの型 `async fn(T) -> R effects { ... }` の関数になり、呼び出しは async コールバックと同じく `await` かスコープ付きのタスク操作に直接渡す。取り込みは同期のクロージャーと同じく作った時点の値の複製で、Send でなければならない。関数の本体にも `async fn` を宣言できる（[ADR 0199](specification/0199-async-closures-and-nested-async-functions.md)）。固有の `impl` と `trait` のメソッドも `async fn` にでき、`await x.m(...)` か `Task.join` などの引数に直接書く。トレイトの実装は宣言と同じく同期か非同期で、制約と `dyn` からも呼べる。`self` のない非同期のトレイトの関数は宣言できない（[ADR 0200](specification/0200-async-methods.md)）。`web.serve_async`・`web.serve_concurrent` のハンドラーの状態は非同期クロージャーで取り込み、`std.http` の `route_async`・`route_params_async`・`wrap_async` は要求を受け取って async コールバックを組み合わせる（[ADR 0201](specification/0201-async-routes-and-handler-state.md)）。タスク群の出力は引数の順に並び、先頭の終わっていないタスクの出力は実行中に書き出す（[ADR 0166](specification/0166-invariant-literals-task-zip-and-readable-counterexamples.md)）。チャネル・ロックの待ちと `Task.sleep` の上限は `max(10000, timeout_ms)` ミリ秒で、すべてのタスクがチャネル・ロック・子タスクを待って進めないときは待ちが `Err("deadlock: …")` で即座に終わる（[ADR 0136](specification/0136-wait-limits-and-deadlock-detection.md)）。ネイティブと WASM の AOT は 1 つのスレッドでタスクを順に進め、チャネル・`Mutex`・`Semaphore`・`Atomic` を同じ上限・文言・許可の順序・デッドロックの報告で動かす（[ADR 0181](specification/0181-aot-channels.md)、[ADR 0186](specification/0186-aot-locks-and-atomics.md)）。detached task は明示的な権限付き API に限定。
+
+`Task.timeout(ms, task)` はほかのタスク操作に直接渡せる。入れ子の期限はそれぞれ `Result` を返し、内側だけが切れれば `Ok(Err("timeout"))` となる（[ADR 0323](specification/0323-composable-task-timeout.md)）。`Clock.handle` の中で開始した期限は、同じ時計で `Task.sleep(n)` が成功するたびに仮想時間で進む。JavaScript でも時計・乱数・ファイル読み取り・HTTP・データベースの操作をハンドラーで差し替えられる（[ADR 0324](specification/0324-js-builtin-effect-handlers-and-virtual-clock-timeouts.md)）。
+
+`Iterator[T].next()` は `(Option[T], Iterator[T])` を返し、元の位置は再利用できる。効果を伴う `Stream[T]` と `async generator fn` が返す `AsyncStream[T]` は一度だけ走査し、`next()` と `await s.next()` はそれぞれ `Option[T]` を返す（[ADR 0325](specification/0325-effectful-async-generators-and-explicit-iter-cursor.md)）。
+
+`Channel.try_send` と `Channel.try_recv` は空きや値を待たない。`Channel.select_from` は指定位置から巡回し、受信した元の添字を返す。`Watch[T]` は最新の値と世代を保持し、`Broadcast[T]` は購読ごとに読み取り位置を管理して、上書きで失った件数を `Lagged(k)` で通知する（[ADR 0326](specification/0326-nonblocking-channels-fair-select-watch-and-broadcast.md)）。
+
+`Array[T]` の `par_map` と `par_filter` は入力順を保つ。`par_reduce` は 256 要素ごとに左から畳み込み、隣り合う部分結果を対にして結合し、最後に初期値と結合する。空配列では初期値を返す。コールバックは同期かつ純粋で、要素・結果・捕捉する値には `Send` と再利用可能性を要求する（[ADR 0327](specification/0327-deterministic-data-parallel-array-operations.md)）。
 
 共有可変値へのデータ競合を safe code で禁止し、Send/Sync 相当の trait と検査済み同期プリミティブを用いる。同期メモリモデルは初期版 sequential consistency の Atomics を既定とし、弱い順序は後期 RFC。await を跨ぐ排他借用・lock 保持は静的制限または lint。キャンセルは協調的、任意の瞬間の強制割り込みではない。ブラウザ・WASI の並列機能の有無によりシングルスレッド scheduler にフォールバック可能。デッドロック自由性は一般には保証せず、別の検証対象とする。
 
@@ -556,7 +570,7 @@ fn main() effects { Console } {
 - DType: 整数、F16/BF16/F32/F64、complex、必要に応じ量子化型。Device: CPU、GPU backend、device id。CPU は contiguous row-major を既定、stride/transpose/view を明示。broadcast は静的計算可能なら型で、そうでなければ実行時検査。reshape は要素数一致を要求。
 - v1.9 開発版では 1 次元の FFT・逆 FFT と [単位付きの信号解析例](examples/fft/signal.shiki) を実装した。正規化、長さ、丸めの規則は [ADR 0022](specification/0022-fourier.md) に従う。
 - v1.10 開発版では、密行列の連立方程式と最小二乗法を CPU で実行する。[ADR 0023](specification/0023-linear-systems.md) に形状、数値ランク、丸めの規則を記す。
-- SIMD は Simd[T,N] とターゲット feature dispatch、scalar fallback。CPU BLAS/LAPACK、疎行列 CSR/CSC/COO、FFT、線形代数（分解・固有値・連立方程式）、ODE、最適化（勾配法、焼きなまし、ベイズ最適化等）、統計、補間、曲線フィッティング。
+- SIMD は可搬な明示 SIMD 型 `Simd[T, N]`（[ADR 0328](specification/0328-portable-explicit-simd-types.md)）。全ターゲットで同じ結果になり、ネイティブでは C ランタイムがハードウェア SIMD 命令を使う。CPU BLAS/LAPACK、疎行列 CSR/CSC/COO、FFT、線形代数（分解・固有値・連立方程式）、ODE、最適化（勾配法、焼きなまし、ベイズ最適化等）、統計、補間、曲線フィッティング。
 - v1.11 開発版では純粋な関数について、F64 とその配列を入力とするスカラー損失の逆モード自動微分を実装した。微分不能点と停止規則は [ADR 0024](specification/0024-autodiff.md) に従う。`grad`・`value_and_grad`・`hvp` の入力は、`F64`・`Array[F64]`・テンソルを入れ子にしたタプルと構造体（不変条件と非公開フィールドを持たないもの）にもでき、勾配は同じ形で返す。`t.map(f)` はテンソルの各要素に `F64` の純粋な関数を適用して精度 `D` に丸め、勾配も要素ごとに伝える（[ADR 0165](specification/0165-tensor-map-and-structured-gradients.md)）。
 - v1.12 開発版では静的形状のテンソル、行列積と勾配を扱う。規則と GPU 対応範囲は [ADR 0025](specification/0025-tensor-grad.md) を参照。
 - v1.13 開発版は純粋な Shiki の [標準モジュール](specification/0026-standard-modules.md) で学習、数値計算、回帰を提供する。
@@ -621,6 +635,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.time, std.uuid, std.ulid, std.nanoid | Date、UTC Timestamp、Duration、timezone、UUID（v3/v4/v5/v7、nil/max）、ULID（単調生成）、nanoid |
 | std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
+| std.jwt | RS256・ES256 の署名と検証、JWKS からの鍵選択。鍵の種類・曲線・用途・アルゴリズムと指定された `kid` に一致する鍵が一つのときだけ検証する。`exp` の必須化、未来の `iat` の拒否、発行後の最大経過時間を指定できる（[ADR 0331](specification/0331-jwt-rs256-es256-jwks-and-claim-policies.md)） |
 | std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
 | std.ui | Notebook のウィジェット（既定値を返す純粋関数）と表・画像・Markdown 出力（[ADR 0101](specification/0101-interactive-notebook.md)） |
@@ -650,7 +665,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.notebook | リアクティブセル、可視化、UI widget |
 | std.ffi | 明示的な外部関数、WIT、handle |
 
-JSON/YAML/TOML/CSV の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。形式非依存の `@serde(...)` 属性により、JSON・TOML・YAML・CSV の全 4 形式で `rename`・`rename_all`・`default`（`Default` トレイトおよび既定関数）・`skip`・`skip_if_none`・`flatten`・`with`/`serialize`/`deserialize`・`allow_unknown_fields`/`deny_unknown_fields`・列挙型のタグ表現（外部・内部・隣接・タグなし・単位文字列）・物理量 `Quantity`（単位付き形式および `@serde(unit = "...")`）を統一的に指定できる（[ADR 0112](specification/0112-unified-serde-attributes.md)）。従来の JSON 専用の `@json(rename = "key", default = リテラル)`、`Json.decode_lenient`、`Json.encode_declared`（[ADR 0078](specification/0078-json-codec.md)）および CSV 専用の `@csv("...")`（[ADR 0079](specification/0079-csv-stream.md)）は形式固有の上書きとして互換性を保つ。再帰型（入れ子 128 段まで）、構造体のフィールドの `Option[Option[T]]`（キーなしが `None`、`null` が `Some(None)`）、不変条件のある構造体の書き出し、`Json.encode_pretty` を扱う（[ADR 0205](specification/0205-recursive-and-pretty-data.md)）。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。`time.format_with` と `time.parse_with` は限定した strftime 形式の指定子で時点を表示・解析し、`parse_with` はオフセットのない文字列を `Local` として解決する。秒の小数は 1〜9 桁を受け付けてミリ秒に切り捨て、扱える時点は 0000-01-01T00:00:00Z〜9999-12-30T22:00:00.999Z とする。`std.url` は userinfo、`file:///`、`mailto:` などの不透明な URL を受け付けてドットセグメントを取り除き、YAML は `String` を受ける位置の引用符のない値を書いたとおりの文字列として読む。`std.numpy` の配列は 1,048,576 要素までとする（[ADR 0144](specification/0144-std-module-limits-time-url-yaml.md)）。`std.data` の表の大きさは入力で決まり、結合の結果は左右の行数の和か 1,048,576 セルの多いほうまでとする（[ADR 0246](specification/0246-std-data-size-bounds.md)）。UUID は RFC 9562 準拠の parse/format と v3/v4/v5/v7・nil・max。ULID と nanoid は時刻と乱数を引数で受け取る純粋な構築関数と、Clock・Random 効果を宣言する生成関数を分け、nanoid は棄却法で剰余の偏りを避ける。MD5・SHA-1 は互換性専用としてセキュリティ用途を警告する。逐次ハッシュの状態は不変値で、合計長の上限を超える前に Err を返す。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
+JSON/YAML/TOML/CSV の型付き変換は、未知フィールド・欠落・重複・型不一致・深さ・サイズの policy を明示し、Result を返す。形式非依存の `@serde(...)` 属性により、JSON・TOML・YAML・CSV の全 4 形式で `rename`・`rename_all`・`default`（`Default` トレイトおよび既定関数）・`skip`・`skip_if_none`・`flatten`・`with`/`serialize`/`deserialize`・`allow_unknown_fields`/`deny_unknown_fields`・列挙型のタグ表現（外部・内部・隣接・タグなし・単位文字列）・物理量 `Quantity`（単位付き形式および `@serde(unit = "...")`）を統一的に指定できる（[ADR 0112](specification/0112-unified-serde-attributes.md)）。従来の JSON 専用の `@json(rename = "key", default = リテラル)`、`Json.decode_lenient`、`Json.encode_declared`（[ADR 0078](specification/0078-json-codec.md)）および CSV 専用の `@csv("...")`（[ADR 0079](specification/0079-csv-stream.md)）は形式固有の上書きとして互換性を保つ。再帰型（入れ子 128 段まで）、構造体のフィールドの `Option[Option[T]]`（キーなしが `None`、`null` が `Some(None)`）、不変条件のある構造体の書き出し、`Json.encode_pretty` を扱う（[ADR 0205](specification/0205-recursive-and-pretty-data.md)）。Date は暦日、Timestamp は UTC instant、Duration は時間差（暦月は別 Period）。タイムゾーン変換と DST 曖昧時刻の扱いは Result。`time.format_with` と `time.parse_with` は限定した strftime 形式の指定子で時点を表示・解析し、`parse_with` はオフセットのない文字列を `Local` として解決する。秒の小数は 1〜9 桁を受け付けてミリ秒に切り捨て、扱える時点は 0000-01-01T00:00:00Z〜9999-12-30T22:00:00.999Z とする。`std.url` は userinfo、`file:///`、`mailto:` などの不透明な URL を受け付けてドットセグメントを取り除き、YAML は `String` を受ける位置の引用符のない値を書いたとおりの文字列として読む。`std.numpy` の配列は 1,048,576 要素までとする（[ADR 0144](specification/0144-std-module-limits-time-url-yaml.md)）。`std.data` の表の大きさは入力で決まり、結合の結果は左右の行数の和か 1,048,576 セルの多いほうまでとする（[ADR 0246](specification/0246-std-data-size-bounds.md)）。インタープリター・ネイティブ・WASI では、`std.data` の列（`Array[Option[T]]`）を値と有効ビットに詰めて持ち、集計・結合・絞り込みなどの重いループをホストで実行する。結果は JavaScript が実行する `data.shiki` の本体と同じである（[ADR 0329](specification/0329-packed-nullable-arrays-and-columnar-std-data.md)）。UUID は RFC 9562 準拠の parse/format と v3/v4/v5/v7・nil・max。ULID と nanoid は時刻と乱数を引数で受け取る純粋な構築関数と、Clock・Random 効果を宣言する生成関数を分け、nanoid は棄却法で剰余の偏りを避ける。MD5・SHA-1 は互換性専用としてセキュリティ用途を警告する。逐次ハッシュの状態は不変値で、合計長の上限を超える前に Err を返す。自作暗号を標準実装にしない。SQL はパラメータ束縛を既定とし、文字列補間で SQL を生成しない。スキーマから静的型を生成し、DB の実際のスキーマとの差は migration/schema hash により確認。Process は shell を既定で起動しない。タイムアウト、サイズ制限、cancel、監査を提供。Wasm ではホスト capability がない場合は明示エラーまたはビルド時拒否。
 
 ### 9.2 AI ネイティブ実行
 
@@ -764,7 +779,7 @@ v0.3 開発版は、型検査済みの関数から Rust を生成し、rustc の
 - C ABI: repr(C) と明示的な固定幅スカラー/ポインタ/長さ。Shiki の内部 GC オブジェクト layout を直接公開しない。handles、pinning、ownership/free 関数、thread affinity を定義。外部ポインタは unsafe の範囲に閉じ、checked wrapper を推奨。
 - Wasm Component Model: WIT の record/variant/list/result/resource 等へ写像。内部型の表現と canonical ABI を分離。Refinement は受信境界で再検査する。例外/host error を Result に変換し、未対応型はコンパイル拒否。
 - JS interop: JS undefined/null を明示 Option に変換、number の精度を検査、Promise を Task に写像。DOM は host bindings。
-- Python、Rust、C# 等との連携は公式 binding generator を後期検討。科学データは Arrow/DLPack 等の既存プロトコルの採用を検討し、ライフタイム・デバイス同期・型を保証する。
+- TypeScript・Python・Rust・C#・WIT の境界型は、公開関数の検査済みシグネチャから生成する。固定幅整数、半精度浮動小数点数、タプル、マップ、集合、構造体、列挙型の変換規則は [ADR 0330](specification/0330-cross-target-ffi-boundary-type-unification.md) に従う。科学データは Arrow/DLPack 等の既存プロトコルの採用を検討し、ライフタイム・デバイス同期・型を保証する。
 - ABI v1.0 以前は変更可能。バージョンと target を明示し、不整合な module を拒否。FFI を verified code で使用する場合は信頼する仕様と実装の対応が別途必要。
 
 ## 11. 公式ツールとノートブック
@@ -934,6 +949,28 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | v1.42 | [埋め込み、再順位付け、ストリームとツール要求](specification/0056-ai.md) |
 | v1.43 | [量子化と GPU 推論](specification/0057-inference.md) |
 | v1.44 | [C# バインディング](specification/0058-csharp.md) |
+
+### Phase 8（0.7.0）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0318](specification/0318-string-interpolation.md) | 文字列補間 |
+| [ADR 0319](specification/0319-named-and-default-function-arguments.md) | 名前付き引数とデフォルト引数 |
+| [ADR 0320](specification/0320-explicit-type-arguments-on-builtin-polymorphic-calls.md) | 組み込み多相関数の明示的型引数 |
+| [ADR 0321](specification/0321-reassignment-method-sugar-and-effect-transparent-dbg.md) | メソッドによる再代入と `dbg!` |
+| [ADR 0322](specification/0322-trait-object-supertrait-upcasting.md) | トレイトオブジェクトの上位トレイトへの変換 |
+| [ADR 0323](specification/0323-composable-task-timeout.md) | タスク式としての `Task.timeout` |
+| [ADR 0324](specification/0324-js-builtin-effect-handlers-and-virtual-clock-timeouts.md) | JavaScript のホスト効果ハンドラーと仮想時刻 |
+| [ADR 0325](specification/0325-effectful-async-generators-and-explicit-iter-cursor.md) | 効果を伴うジェネレーター、非同期ジェネレーターと `Iterator.next` |
+| [ADR 0326](specification/0326-nonblocking-channels-fair-select-watch-and-broadcast.md) | 非ブロッキングチャネル、公平な選択、`Watch` と `Broadcast` |
+| [ADR 0327](specification/0327-deterministic-data-parallel-array-operations.md) | 入力順と畳み込み順が決まった配列の並列演算 |
+| [ADR 0328](specification/0328-portable-explicit-simd-types.md) | 移植可能な明示的 SIMD 型 `Simd[T, N]` |
+| [ADR 0329](specification/0329-packed-nullable-arrays-and-columnar-std-data.md) | 欠損値を持つ配列の格納形式と `std.data` の列指向処理 |
+| [ADR 0330](specification/0330-cross-target-ffi-boundary-type-unification.md) | ターゲット間の FFI 境界型の統一 |
+| [ADR 0331](specification/0331-jwt-rs256-es256-jwks-and-claim-policies.md) | JWT の RS256・ES256 署名、JWKS とクレーム検証 |
+| [ADR 0332](specification/0332-stage2-core-optimization-and-runtime-cache.md) | Stage 2 の Core 最適化とランタイムオブジェクトのキャッシュ |
+| [ADR 0333](specification/0333-native-slots-hybrid-ssa.md) | ネイティブ Slots モードのハイブリッド SSA |
+| [ADR 0334](specification/0334-binary-core-and-incremental-cache.md) | バイナリ Core とモジュール単位の増分キャッシュ |
 
 ## 15. 保留事項
 

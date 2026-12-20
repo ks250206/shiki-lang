@@ -2,7 +2,35 @@
 //! closures, contracts, generators and operations still use the synchronous VM.
 use super::*;
 use crate::portable::{self, Job, Output};
-use std::{future::Future, pin::Pin};
+use std::{
+    cell::RefCell,
+    future::{Future, poll_fn},
+    pin::Pin,
+};
+
+// The WASI scheduler can interleave sibling jobs on the same thread. Install
+// callbacks only for the child's poll, after evaluating all task arguments.
+thread_local! {
+    static HANDLERS: RefCell<Vec<(String, Value)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn handled(frames: Vec<(String, Value)>, mut job: Job<'_>) -> Job<'_> {
+    let clock = frames.iter().any(|(op, _)| op == "Task.sleep");
+    Box::pin(poll_fn(move |cx| {
+        let base = HANDLERS.with_borrow_mut(|stack| {
+            let base = stack.len();
+            stack.extend(frames.iter().cloned());
+            base
+        });
+        let result = if clock {
+            portable::with_clock(|| job.as_mut().poll(cx))
+        } else {
+            job.as_mut().poll(cx)
+        };
+        HANDLERS.with_borrow_mut(|stack| stack.truncate(base));
+        result
+    }))
+}
 
 type Suspended<'a, T> = Pin<Box<dyn Future<Output = Result<T, Exit>> + 'a>>;
 
@@ -30,7 +58,7 @@ impl Checked<'_> {
             depth: 0,
             expr_depth: 0,
             console: vec![],
-            handlers: vec![],
+            handlers: HANDLERS.with_borrow(Clone::clone),
             measures: vec![],
             numeric_cache: Default::default(),
             constants: Default::default(),
@@ -134,7 +162,7 @@ impl<'a> Vm<'a> {
                         widgets: None,
                         out: &mut Output,
                         console: vec![],
-                        handlers: vec![],
+                        handlers: HANDLERS.with_borrow(Clone::clone),
                         numeric_cache: Default::default(),
                         constants: Default::default(),
                         resolved: Default::default(),
@@ -146,6 +174,13 @@ impl<'a> Vm<'a> {
                     .await
                 }) as Job<'a>);
             }
+            if let ExprKind::Method(base, _, args) = &expr.kind
+                && let ExprKind::Var(op) = &base.kind
+            {
+                let task = self.prepare(&args[0], env).await?;
+                let callback = self.suspend(&args[1], env).await?;
+                return Ok(handled(vec![(op.text.clone(), callback)], task));
+            }
             let ExprKind::Call(name, args) = &expr.kind else {
                 return Err(Diagnostic::new(
                     "SHK-B001",
@@ -154,6 +189,16 @@ impl<'a> Vm<'a> {
                 )
                 .into());
             };
+            if let Some(operations) = crate::host_operations(&name.text) {
+                let task = self.prepare(&args[0], env).await?;
+                let callbacks = self.arguments(&args[1..], env).await?;
+                let frames = operations
+                    .iter()
+                    .map(|op| op.to_string())
+                    .zip(callbacks)
+                    .collect();
+                return Ok(handled(frames, task));
+            }
             let job: Job<'a> = match name.text.as_str() {
                 "Task.join" | "Task.select" | "Task.zip" => {
                     let mut jobs = vec![];
@@ -191,7 +236,7 @@ impl<'a> Vm<'a> {
                                 // `Output` has no state: leaking it allocates nothing.
                                 out: Box::leak(Box::new(Output)),
                                 console: vec![],
-                                handlers: vec![],
+                                handlers: HANDLERS.with_borrow(Clone::clone),
                                 numeric_cache: Default::default(),
                                 constants: Default::default(),
                                 resolved: Default::default(),
@@ -260,9 +305,62 @@ impl<'a> Vm<'a> {
                     let ms = self.suspend(&args[0], env).await?.integer();
                     portable::timeout(ms, self.prepare(&args[1], env).await?, span)
                 }
-                "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
-                    portable::clock(&name.text, self.arguments(args, env).await?, span)
+                "Task.sleep"
+                | "Clock.now_millis"
+                | "Clock.monotonic_nanos"
+                | "Fs.read_text"
+                | "Fs.read_bytes"
+                | "Http.get"
+                | "Http.request"
+                | "Uuid.v4"
+                | "Random.bytes" => {
+                    let op = name.text.clone();
+                    let args = self.arguments(args, env).await?;
+                    let (captures, depth, measures) =
+                        (self.captures, self.depth, self.measures.clone());
+                    Box::pin(async move {
+                        portable::check(span)?;
+                        let handlers = HANDLERS.with_borrow(Clone::clone);
+                        if handlers.iter().any(|(key, _)| *key == op) {
+                            return Vm {
+                                globals,
+                                captures,
+                                depth,
+                                measures,
+                                handlers,
+                                expr_depth: 0,
+                                cells: None,
+                                widgets: None,
+                                out: &mut Output,
+                                console: vec![],
+                                numeric_cache: Default::default(),
+                                constants: Default::default(),
+                                resolved: Default::default(),
+                                envs: Vec::new(),
+                                fuel: None,
+                                call_stack: Vec::new(),
+                            }
+                            .substitute(&op, args, span);
+                        }
+                        if matches!(
+                            op.as_str(),
+                            "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos"
+                        ) {
+                            portable::clock(&op, args, span).await
+                        } else {
+                            Err(Diagnostic::new(
+                                "SHK-B001",
+                                span,
+                                format!("{op} requires the native interpreter"),
+                            ))
+                        }
+                    })
                 }
+                s if crate::sync_api::operation(s).is_some() => portable::channel(
+                    &crate::sync_api::operation(s).unwrap(),
+                    self.arguments(args, env).await?,
+                    span,
+                ),
                 // Cooperative channels (ADR 0181).
                 "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
                 | "Channel.close" => {
@@ -292,7 +390,7 @@ impl<'a> Vm<'a> {
                             widgets: None,
                             out: Box::leak(Box::new(Output)),
                             console: vec![],
-                            handlers: vec![],
+                            handlers: HANDLERS.with_borrow(Clone::clone),
                             numeric_cache: Default::default(),
                             constants: Default::default(),
                             resolved: Default::default(),
@@ -334,7 +432,7 @@ impl<'a> Vm<'a> {
                                 widgets: None,
                                 out: &mut Output,
                                 console: vec![],
-                                handlers: vec![],
+                                handlers: HANDLERS.with_borrow(Clone::clone),
                                 numeric_cache: Default::default(),
                                 constants: Default::default(),
                                 resolved: Default::default(),
@@ -373,7 +471,7 @@ impl<'a> Vm<'a> {
                             widgets: None,
                             out: &mut Output,
                             console: vec![],
-                            handlers: vec![],
+                            handlers: HANDLERS.with_borrow(Clone::clone),
                             numeric_cache: Default::default(),
                             constants: Default::default(),
                             resolved: Default::default(),
@@ -746,6 +844,14 @@ impl<'a> Vm<'a> {
                             span,
                         )?,
                     }
+                }
+                Block(..) if let Some((label, arg)) = crate::debug_block(&expr.kind) => {
+                    let label = self.suspend(label, env).await?;
+                    let value = match arg {
+                        Some(arg) => Some(self.suspend(arg, env).await?),
+                        None => None,
+                    };
+                    debug_value(label, value)
                 }
                 Block(stmts, tail) => self.async_block(stmts, tail.as_deref(), env).await?,
                 If(cond, yes, no) => {

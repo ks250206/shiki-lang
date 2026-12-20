@@ -1,0 +1,35 @@
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let a = await Channel.new[Int](1)?
+  let b = await Channel.new[Int](1)?
+  println(await Channel.try_recv(a))
+  println(await Channel.try_send(a, 1))
+  println(await Channel.try_send(a, 2))
+  println(await Channel.len(a))
+  println(await Channel.try_send(b, 3))
+  println(await Channel.select_from([a, b], -1))
+  (await Channel.close(a))?
+  println(await Channel.is_closed(a))
+  println(await Channel.try_recv(a))
+  println(await Channel.try_recv(a))
+  let w = await Watch.new(1)?
+  println(await Watch.version(w))
+  println(await Watch.get(w))
+  (await Watch.send(w, 2))?
+  (await Watch.send(w, 3))?
+  (await Watch.close(w))?
+  println(await Watch.changed(w, 0))
+  println(await Watch.changed(w, 2))
+  println(await Watch.is_closed(w))
+  let bus = await Broadcast.new[Int](1)?
+  let rx = await Broadcast.subscribe(bus)?
+  println(await Broadcast.try_recv(rx))
+  println(await Broadcast.send(bus, 1))
+  let late = await Broadcast.subscribe(bus)?
+  println(await Broadcast.send(bus, 4))
+  (await Broadcast.close(bus))?
+  println(await Broadcast.recv(rx))
+  println(await Broadcast.recv(rx))
+  println(await Broadcast.recv(late))
+  println(await Broadcast.try_recv(late))
+  Ok(())
+}

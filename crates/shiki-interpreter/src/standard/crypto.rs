@@ -102,6 +102,23 @@ fn aes_gcm(seal: bool, a: &[V]) -> Data<V> {
 
 fn compute(name: &str, a: &[V]) -> Data<V> {
     match name {
+        "Crypto.rs256_sign"
+        | "Crypto.es256_sign"
+        | "Crypto.rs256_verify"
+        | "Crypto.es256_verify" => {
+            let inputs = a
+                .iter()
+                .map(|v| input(v, 0, LIMIT))
+                .collect::<Data<Vec<_>>>()?;
+            let args = inputs.iter().map(|v| v.as_slice()).collect::<Vec<_>>();
+            let bytes =
+                shiki_jose::run(&name[7..], &args).ok_or("invalid JOSE key or signature")?;
+            if name.ends_with("_verify") {
+                Ok(V::Lit(L::Bool(bytes == [1])))
+            } else {
+                output(&bytes)
+            }
+        }
         "Crypto.hmac_sha256" | "Crypto.hmac_sha256_verify" => {
             let key = input(&a[0], 1, LIMIT)?;
             let msg = input(&a[1], 0, LIMIT)?;

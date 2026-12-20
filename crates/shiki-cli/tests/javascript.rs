@@ -366,7 +366,7 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
     };
     for source in [
         "pub fn id[T](x: T) -> T { x }",
-        "pub fn samples(x: Map[Int, Int]) -> Int { x.len() }",
+        "pub struct Token { secret: Int } pub fn echo(x: Token) -> Token { x }",
         "async fn main() effects { Async, Network } { let x = await Tcp.exchange(\"127.0.0.1:9\", \"\"); }",
         "async fn main() effects { Async, Environment } { let p = await Sys.platform(); }",
         "async fn main() effects { Async, Process } { let s = await Signal.next(); }",

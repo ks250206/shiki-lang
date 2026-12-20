@@ -74,3 +74,87 @@ fn columnar_round_trip() {
         .unwrap();
     assert!(!result.status.success(), "adapter must never replace files");
 }
+
+/// The columnar kernels of `std.data` (ADR 0329) against its Shiki bodies.
+/// `fixtures/data-columnar.out` is the output of the pure Shiki
+/// implementation; the interpreter, the native and WASI bundles that embed
+/// it and the JavaScript that runs the bodies must all print it.
+#[test]
+fn columnar_kernels_match_the_shiki_bodies_on_every_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("columnar.shiki");
+    fs::write(&source, include_str!("fixtures/data-columnar.shiki")).unwrap();
+    let expected = include_str!("fixtures/data-columnar.out").replace("\r\n", "\n");
+    let shiki = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        command.current_dir(dir.path());
+        command
+    };
+    let check = |what: &str, out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{what}");
+    };
+    for target in ["interpreter", "native", "wasm", "js"] {
+        let out = shiki()
+            .args(["run", "columnar.shiki", "--target", target])
+            .output()
+            .unwrap();
+        check(target, out);
+    }
+    // The published native bundle runs the embedded interpreter.
+    let built = shiki()
+        .args([
+            "build",
+            "columnar.shiki",
+            "--target",
+            "native",
+            "-o",
+            "columnar.bin",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "build native: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    check(
+        "native bundle",
+        Command::new(dir.path().join("columnar.bin"))
+            .output()
+            .unwrap(),
+    );
+    // So does the WASI bundle, where its runner and Wasmtime are present.
+    let runner =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/wasm32-wasip1/release/shiki.wasm");
+    if runner.is_file() && Command::new("wasmtime").arg("--version").output().is_ok() {
+        let built = shiki()
+            .args([
+                "build",
+                "columnar.shiki",
+                "--target",
+                "wasm",
+                "-o",
+                "columnar.wasm",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "build wasm: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        check(
+            "wasi bundle",
+            Command::new("wasmtime")
+                .current_dir(dir.path())
+                .args(["run", "columnar.wasm"])
+                .output()
+                .unwrap(),
+        );
+    }
+}

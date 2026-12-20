@@ -95,6 +95,7 @@ fn identity() -> Option<&'static Sha256> {
         // unchanged workspace version, and the host-provided prelude.
         field(&mut h, &fs::read(env::current_exe().ok()?).ok()?);
         field(&mut h, crate::compiler_host::PRELUDE.as_bytes());
+        field(&mut h, shiki_interpreter::ir::prelude::PARALLEL.as_bytes());
         // A standalone compiler can load a newer companion library. Source
         // maps include the host runtime line count, even with the same ABI.
         field(&mut h, crate::compiler_host::js_runtime().as_bytes());

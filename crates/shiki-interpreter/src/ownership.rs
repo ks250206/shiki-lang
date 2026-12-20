@@ -133,6 +133,27 @@ pub fn measure(
                 8
             }
             Value::Array(crate::array::Buffer::Packed(xs), _) => xs.data.len().saturating_mul(9),
+            // As the boxed `Some(x)` / `None` values would be charged: one
+            // slot per item, one per payload and the payloads themselves.
+            Value::Array(crate::array::Buffer::Nullable(n), _) => {
+                let present = n.len() - n.null_count();
+                if n.len() <= LIMIT {
+                    match &n.inner {
+                        crate::array::Buffer::Values(items) => pending.extend(
+                            items
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| n.is_present(*i))
+                                .map(|(_, value)| (value, depth + 2)),
+                        ),
+                        crate::array::Buffer::Packed(_) => bytes += present.saturating_mul(8),
+                        crate::array::Buffer::Nullable(_) => {
+                            return Err("value cannot be transferred");
+                        }
+                    }
+                }
+                n.len() + present
+            }
             Value::Array(crate::array::Buffer::Values(items), _) => {
                 if items.len() <= LIMIT {
                     pending.extend(items.iter().map(|value| (value, depth + 1)));

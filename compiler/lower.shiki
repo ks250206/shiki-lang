@@ -493,14 +493,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       if s.current < 0 {
         return Ok(s)
       }
-      let mut ty = mono.close(cx.p, inferred(cx, rhs)?, at)?
-      if c.len() == 2 {
-        if let Syntax.Annotation(a) = cx.arena[c[0]].kind {
-          let expected = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
-          if let types.Ty.TyDyn(_) = expected { ty = mono.close(cx.p, expected, at)? }
-        }
-      }
-      let (s, value) = coerce(cx, s, rhs, value, ty)?
+      let ty = mono.close(cx.p, match cx.p.coercions.get(hir.key(site(cx, rhs))) { Some((_, _, target)) => target, None => inferred(cx, rhs)? }, at)?
       let span = hir.span(cx.file, n.span)
       let key = hir.key(span)
       let (s, value) = if cx.arena[rhs].kind == Syntax.Expr(ExprKind.Try) || s.locals.iter().any(fn(l: Binding) { l.value == value }) {
@@ -586,16 +579,22 @@ fn body(cx: Context, initial: State, at: ir.Span, c: Array[Int]) -> Out {
   Ok((State { locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..s }, tail))
 }
 
-fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic: String) -> Out {
+fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic: String, result: Ty) -> Out {
   let ids = cfg.carried(s)
   let yes = s.blocks.len()
   let right = site(cx, rhs)
   let s = cfg.block(s, right, [])
   let dest = yes + 1
-  let s = cfg.join(s, at, Some(Ty.Bool), ids)
-  let decided = cfg.edge(s, dest, [cond], ids)
+  let s = cfg.join(s, at, Some(result), ids)
   let run = cfg.plain(yes)
-  let exit = if logic == "&&" { Exit.Branch(cond, run, decided) } else { Exit.Branch(cond, decided, run) }
+  let exit = if logic == "??" {
+    // Switch supplies the Some payload as the first join parameter.
+    let some = cfg.edge(s, dest, [], ids)
+    Exit.Switch(cond, [ir.SwitchCase { variant: 0, edge: run }, ir.SwitchCase { variant: 1, edge: some }], None)
+  } else {
+    let decided = cfg.edge(s, dest, [cond], ids)
+    if logic == "&&" { Exit.Branch(cond, run, decided) } else { Exit.Branch(cond, decided, run) }
+  }
   let s = cfg.finish(s, at, exit)
   let (mut_state, v) = expr(cx, State { current: yes, ..s }, rhs)?
   let next = if mut_state.current < 0 { mut_state } else { cfg.finish(mut_state, right, Exit.Jump(cfg.edge(mut_state, dest, [v], ids))) }
@@ -608,8 +607,15 @@ fn branch(cx: Context, s: State, id: Int, c: Array[Int], logic: String) -> Out {
   if s.current < 0 {
     return Ok((s, -1))
   }
+  if logic == "??" {
+    let result = inferred(cx, id)?
+    if inferred(cx, c[0])? != types.Ty.TyOption(result) {
+      return Err(hir.reject(at, "option-preserving ??"))
+    }
+    return short_circuit(cx, s, at, cond, c[1], logic, mono.close(cx.p, result, at)?)
+  }
   if logic != "" {
-    return short_circuit(cx, s, at, cond, c[1], logic)
+    return short_circuit(cx, s, at, cond, c[1], logic, Ty.Bool)
   }
   let ids = cfg.carried(s)
   let yes = s.blocks.len()
@@ -907,7 +913,7 @@ fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
       let tag = match name.split_once(".") {
         Some(_) => {
           let parts = name.split(".")
-          let owner = parts[parts.len() - 2]
+          let owner = parts[parts.len() - 2].split("::").last().unwrap()
           let declared = cx.p.table.items[index].item.name
           if declared != owner && !declared.ends_with("::" + owner) {
             return None
@@ -916,7 +922,7 @@ fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
         },
         None => name,
       }
-      let label = tag.split("@").last().unwrap()
+      let label = tag.split("::").last().unwrap().split("@").last().unwrap()
       for i in 0..<vs.len() {
         if vs[i].item.name.split("::").last().unwrap().split("@").last().unwrap() == label {
           return Some(i)
@@ -998,11 +1004,39 @@ fn declarations(cx: Context, s: State, tr: Int, at: ir.Span) -> Out {
   Ok((State { jobs, ..s }, first))
 }
 
-fn dispatch(cx: Context, s: State, receiver: types.Ty, name: String, vs: Array[Int], t: Ty, at: ir.Span) -> Out {
+fn dispatch(cx: Context, s: State, receiver: types.Ty, name: String, vs: Array[Int], t: Ty, at: ir.Span) -> Out { dispatch_in(cx, s, receiver, name, "", vs, t, at) }
+
+// `Left.tag(x)` on a trait object picks the slot Left declares (ADR 0160).
+fn trait_receiver(cx: Context, c: Array[Int]) -> String {
+  if c.len() < 2 {
+    return ""
+  }
+  let owner = match cx.arena[c[0]].kind {
+    Syntax.Expr(ExprKind.Var(n)) => n,
+    _ => return "",
+  }
+  for m in 0..<cx.p.g.modules.len() {
+    if cx.p.g.modules[m].file != cx.file { continue }
+    let q = match resolve.type_name(cx.p.g, m, owner.text) {
+      Some(q) => q,
+      None => return "",
+    }
+    if !cx.p.table.traits.contains_key(q) {
+      return ""
+    }
+    return match inferred(cx, c[1]) {
+      Ok(types.Ty.TyDyn(_)) => q,
+      _ => "",
+    }
+  }
+  ""
+}
+
+fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: String, vs: Array[Int], t: Ty, at: ir.Span) -> Out {
   if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
     let slots = cx.p.slots[tr]
     for j in 0..<slots.len() {
-      if slots[j].name.text != name { continue }
+      if slots[j].name.text != name || (owner != "" && cx.p.owners[tr][j].0 != owner) { continue }
       let (next, first) = declarations(cx, s, tr, at)?
       return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], ir.pure()))
     }
@@ -1020,13 +1054,14 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
     if mono.close(cx.p, receiver, at)? == ty {
       return Ok((s, v))
     }
-    for (name, index) in cx.p.table.traits.entries() {
+    for (_, index) in cx.p.table.traits.entries() {
       if index != tr { continue }
       let (start, _) = declarations(cx, s, tr, at)?
       let mut next = start
       let mut methods: Array[Int] = []
       for slot in cx.p.slots[tr] {
-        let (state, i) = method(cx, next, receiver, slot.name.text, name, at)?
+        let (owner, _) = cx.p.owners[tr][methods.len()]
+        let (state, i) = method(cx, next, receiver, slot.name.text, owner, at)?
         next = state
         methods = methods.push(i)
       }
@@ -1039,7 +1074,8 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
 
 fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
   let proto = p.slots[tr][slot]
-  let file = p.traits[tr].span.file
+  let (_, home) = p.owners[tr][slot]
+  let file = p.g.modules[home].file
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
   if !proto.effect_row.labels.is_empty() {
@@ -1048,10 +1084,10 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let mut params: Array[ir.Param] = []
   for a in proto.params {
     let param = ir.Named { name: a.name.text, span: hir.span(file, a.name.span) }
-    let ty = if params.is_empty() { Ty.Dyn(tr, []) } else { mono.close(p, resolve.lower(p.g, file, [], a.annotation.unwrap())?, at)? }
+    let ty = if params.is_empty() { Ty.Dyn(tr, []) } else { mono.close(p, resolve.lower(p.g, home, [], a.annotation.unwrap())?, at)? }
     params = params.push(ir.Param { item: param, ty, is_local: a.borrowed })
   }
-  let result = match proto.result { Some(r) => mono.close(p, resolve.lower(p.g, file, [], r)?, at)?, None => Ty.Unit }
+  let result = match proto.result { Some(r) => mono.close(p, resolve.lower(p.g, home, [], r)?, at)?, None => Ty.Unit }
   let signature = ir.Signature { module_id: p.method_module, item, params, result, row: ir.pure() }
   Ok(ir.Function { kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
 }
@@ -1064,14 +1100,17 @@ fn prelude_method(t: types.Ty, member: String) -> String {
 }
 
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
-  cx.p.table.ids.contains_key("<prelude>.WgOr") && cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && cx.p.g.functions.contains_key("<prelude>." + prelude_method(t, member))
+  cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" && cx.p.g.functions.contains_key("<prelude>." + prelude_method(t, member))
 }
 
-fn prelude_call(cx: Context, s: State, id: Int, name: String, vs: Array[Int]) -> Out {
+fn prelude_call(cx: Context, s: State, id: Int, children: Array[Int], name: String, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let mut args: Array[types.Ty] = []
-  for child in cx.arena[id].children { args = args.push(inferred(cx, child)?) }
+  for child in children {
+    if let Syntax.Annotation(_) = cx.arena[child].kind { continue }
+    args = args.push(inferred(cx, child)?)
+  }
   prelude_apply(cx, s, at, name, args, vs, result)
 }
 
@@ -1111,6 +1150,58 @@ fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[t
   Err(hir.reject(at, "prelude " + name))
 }
 
+// Extend the user prelude with sign-aware zero padding. Doubling the fill
+// keeps the number of concatenations logarithmic even on immutable targets.
+pub const FORMAT_PRELUDE: String = r"""
+  pub fn format_zero(s: String, width: Int) -> String {
+    let mut remaining = width - s.len()
+    if remaining <= 0 { return s }
+    let mut padding = ""
+    let mut fill = "0"
+    while remaining > 0 {
+      if remaining % 2 == 1 { padding += fill }
+      remaining = remaining / 2
+      if remaining > 0 { fill = fill + fill }
+    }
+    if s.byte_len() > 0 && intrinsic_str_byte(s, 0) == 45 {
+      return "-" + padding + intrinsic_str_bytes(s, 1, s.byte_len())
+    }
+    padding + s
+  }
+  """
+
+fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) -> Out {
+  if spec == "" {
+    return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
+  }
+  if spec.starts_with(".") {
+    let digits = spec[1..<spec.len()].replace("f", "").to_int().unwrap()
+    let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
+    return emit(cx, s, at, Ty.String, Op.Intrinsic("f64.fixed", [value, n]))
+  }
+  if !cx.p.table.ids.contains_key("<prelude>.WgOr") {
+    return Err(hir.reject(at, "method to_string_radix or padding"))
+  }
+  let radix = match spec { "x" | "X" => 16, "o" => 8, "b" => 2, _ => 0 }
+  if radix != 0 {
+    let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(radix)))
+    let (s, text) = prelude_apply(cx, s, at, "int_to_string_radix", [types.Ty.TyInt, types.Ty.TyInt], [value, n], types.Ty.TyString)?
+    if spec == "X" {
+      return emit(cx, s, at, Ty.String, Op.Intrinsic("str.upper", [text]))
+    }
+    return Ok((s, text))
+  }
+  let width = spec.replace("<", "").replace(">", "").to_int().unwrap()
+  let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))?
+  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(width)))
+  if spec.starts_with("0") && cx.p.by_name.contains_key("<prelude>.format_zero") {
+    return prelude_apply(cx, s, at, "format_zero", [types.Ty.TyString, types.Ty.TyInt], [text, n], types.Ty.TyString)
+  }
+  let (s, fill) = cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(if spec.starts_with("0") { 48 } else { 32 })))
+  let method = if spec.starts_with("<") { "string_pad_end" } else { "string_pad_start" }
+  prelude_apply(cx, s, at, method, [types.Ty.TyString, types.Ty.TyInt, types.Ty.TyChar], [text, n, fill], types.Ty.TyString)
+}
+
 // Arguments are already SSA values. Repeated positional placeholders
 // must not re-evaluate them.
 fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
@@ -1138,6 +1229,10 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
         digits += chars[i].to_string()
         i += 1
       }
+      let (digits, spec) = digits.split_once(":").unwrap_or((digits, ""))
+      if spec != "" && !lexer.valid_spec(spec) {
+        return Err(hir.reject(at, "format specifier"))
+      }
       let index = if digits == "" { next_arg } else { digits.to_int().unwrap_or(-1) + 1 }
       if index < 1 || index >= vs.len() || i >= chars.len() {
         return Err(hir.reject(at, "format placeholder"))
@@ -1146,7 +1241,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
       i += 1
       let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
       let (b, prefix) = emit(cx, a, at, Ty.String, Op.Concat(out, literal))?
-      let (d, arg) = emit(cx, b, at, Ty.String, Op.Intrinsic("value.text", [vs[index]]))?
+      let (d, arg) = render_field(cx, b, at, vs[index], spec)?
       let (e, value) = emit(cx, d, at, Ty.String, Op.Concat(prefix, arg))?
       out = value
       s = e
@@ -1161,6 +1256,20 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if n.text.starts_with("$dbg:") {
+    let mut next = s
+    if cx.file < cx.p.trace_files.len() {
+      let (path, _) = cx.p.trace_files[cx.file]
+      let label = "[" + path + n.text.substring(4, n.text.len()).unwrap()
+      let (ready, prefix) = cfg.emit(s, at, Ty.String, Op.Text(label))
+      let (done, _) = emit(cx, ready, at, Ty.Unit, Op.Perform(3 + cx.p.table.operations.len(), [prefix].concat(vs)))?
+      next = done
+    }
+    if vs.is_empty() {
+      return unit_value(next, at)
+    }
+    return Ok((next, vs[0]))
+  }
   if cx.p.g.modules[cx.file].path == "std.wire" {
     let intrinsic = match n.text {
       "exchange" => "provider.call",
@@ -1206,6 +1315,10 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       if f.asynchronous || f.function.extern_c {
         return Err(hir.reject(at, "call requires immediate await"))
       }
+      // Render digits and padding as scalars without constructing a byte array.
+      if !cx.p.table.bootstrap && f.name == "<prelude>.char_to_string" {
+        return emit(cx, s, at, ty, Op.Intrinsic("value.text", vs))
+      }
       if f.name.starts_with("<prelude>.intrinsic_") {
         let raw = f.function.signature.name.text
         if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
@@ -1224,7 +1337,15 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, at)?))
     }
   }
-  if target.is_none() && n.text == "format" && !vs.is_empty() {
+  if target.is_none() && n.text.ends_with("@default") && vs.is_empty() {
+    match ty {
+      Ty.Int => return literal(s, at, lexer.Literal.Int(0)),
+      Ty.Bool => return literal(s, at, lexer.Literal.Bool(false)),
+      Ty.String => return literal(s, at, lexer.Literal.Text("")),
+      _ => (),
+    }
+  }
+  if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
     return formatted(cx, s, id, vs)
   }
   let names = ["print", "println", "eprintln"]
@@ -1236,7 +1357,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   if cx.p.table.ids.contains_key("<prelude>.WgOr") && target.is_none() {
     if let Some((owner, member)) = n.text.split_once(".") {
       if ["Map", "Set", "Array", "Char", "String", "Int"].contains(owner) {
-        return prelude_call(cx, s, id, owner.to_lower() + "_" + member, vs)
+        return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
     }
   }
@@ -1492,7 +1613,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
       let (next, literal) = cfg.emit(s, pat, Ty.String, Op.Text(text))
       let (next, eq) = emit(cx, next, pat, Ty.Bool, Op.Intrinsic("value.eq", [col.id, literal]))?
       let (next, cond) = match a.guard {
-        Some(g) => short_circuit(cx, next, at, eq, g, "&&")?,
+        Some(g) => short_circuit(cx, next, at, eq, g, "&&", Ty.Bool)?,
         None => (next, eq),
       }
       if !more {
@@ -1799,10 +1920,27 @@ fn slice_value(cx: Context, s: State, at: ir.Span, t: Ty, vs: Array[Int]) -> Out
 }
 
 fn expr(cx: Context, initial: State, id: Int) -> Out {
+  let (s, v) = raw_expr(cx, initial, id)?
+  if s.current >= 0 && !cx.p.coercions.is_empty() {
+    let at = site(cx, id)
+    if let Some((_, _, target)) = cx.p.coercions.get(hir.key(at)) {
+      return coerce(cx, s, id, v, mono.close(cx.p, target, at)?)
+    }
+  }
+  Ok((s, v))
+}
+
+fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let e = cx.arena[id]
   let c = e.children
   let at = site(cx, id)
   let k = match e.kind { Syntax.Expr(k) => k, _ => return Err(hir.reject(at, "expression")) }
+  // Only a namespace lacks a receiver value. Preserve typed locals and
+  // resolved methods, and lower Parallel.map(xs, f) exactly as xs.par_map(f).
+  let (k, c) = match k {
+    ExprKind.Method(n) if resolve.parallel_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Method(ast.Name { text: "par_" + n.text, ..n }), c[1..<c.len()]),
+    _ => (k, c),
+  }
   match k {
     ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.native_user) => return awaited(cx, initial, id, c[0]),
     ExprKind.Block => return body(cx, initial, at, c),
@@ -1859,9 +1997,24 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       let (s, b) = expr(cx, s, c[2])?
       return emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Handle(index, a, b))
     },
+    ExprKind.Method(n) if trait_receiver(cx, c) != "" => {
+      let owner = trait_receiver(cx, c)
+      let t = mono.close(cx.p, inferred(cx, id)?, at)?
+      let mut s = initial
+      let mut vs: Array[Int] = []
+      for child in c[1..<c.len()] {
+        let (next, v) = expr(cx, s, child)?
+        if next.current < 0 {
+          return Ok((next, -1))
+        }
+        s = next
+        vs = vs.push(v)
+      }
+      return dispatch_in(cx, s, inferred(cx, c[1])?, n.text, owner, vs, t, at)
+    },
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
-    ExprKind.Binary(op) if op == "&&" || op == "||" => return branch(cx, initial, id, c, op),
+    ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => return branch(cx, initial, id, c, op),
     ExprKind.For(spec) if c.len() == 3 => return iterate(cx, initial, at, c, spec.label),
     ExprKind.Loop(spec) if c.len() == 2 => return forever(cx, initial, id, c[1], spec.label),
     ExprKind.While(spec) if c.len() == 2 => return repeat(cx, initial, at, c, spec.label),
@@ -1899,7 +2052,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     } else if vs.len() < fields.len() { fields[vs.len()] } else {
       match (k, t) { (ExprKind.Array, Ty.Array(item)) => item, _ => Ty.Unit }
     }
-    let (state, value) = coerce(cx, next, child, v, target)?
+    let (state, value) = if cx.p.coercions.contains_key(hir.key(site(cx, child))) { (next, v) } else { coerce(cx, next, child, v, target)? }
     s = state
     vs = vs.push(value)
   }
@@ -2000,7 +2153,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Index => return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1])),
     ExprKind.Method(n) => match n.text {
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
-      _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, prelude_method(inferred(cx, c[0])?, n.text), vs),
+      _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
       "slice" if vs.len() == 3 => return slice_value(cx, s, at, t, vs),
       "as_slice" | "as_view" => {
         let (next, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
@@ -2012,7 +2165,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
       "push" if vs.len() == 2 => Op.Push(vs[0], vs[1]),
       "view" if vs.len() == 3 => Op.View(vs[0], vs[1], vs[2]),
       "to_array" => Op.Own(vs[0]),
-      "to_upper" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
+      "to_upper" | "to_uppercase" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),
       "to_bits" if (cx.p.table.bootstrap || cx.p.table.native_user) && inferred(cx, c[0])? == types.Ty.TyF64 => Op.Intrinsic("f64.bits", vs),
@@ -2233,6 +2386,17 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
     }
     return Err(Problem { message, ..errors[0] })
   }
+  // Keep existing operation numbers and omit the debug entry in programs
+  // without traces, including the compiler itself.
+  let trace = 3 + p.table.operations.len()
+  if !p.trace_files.is_empty() && uses_trace(functions, trace) {
+    if operations.is_empty() {
+      for name in ["Console.print", "Console.println", "Console.eprintln"] {
+        operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
+      }
+    }
+    operations = operations.push(ir.Operation { item: ir.Named { name: "$dbg", span: ir.synthetic() }, signature: None })
+  }
   let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, adts: p.table.items }
   // Standard modules can introduce trailing record types used only by
   // unrequested functions. Drop that suffix only if all Core references
@@ -2254,11 +2418,11 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
 
 // Native user programs can sequence direct awaits, but must never import
 // compiler services. Build a fresh operation table for the user ABI.
-pub fn native_user(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
-  native_checked(check.check_package(sources)?)
+pub fn native_user(sources: Array[(String, String)], trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  native_checked(check.check_package(sources)?, trace_files)
 }
 
-pub fn native_checked(c: infer.Checked) -> Result[ir.Program, Problem] {
+pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
   let p = hir.package(c, true)?
   let mut operations: Map[String, Int] = Map.new()
   operations = operations.insert("Cli.exit", 3)
@@ -2268,7 +2432,22 @@ pub fn native_checked(c: infer.Checked) -> Result[ir.Program, Problem] {
     }
   }
   let table = shapes.Table { bootstrap: false, native_user: true, operations, ..p.table }
-  reachable(hir.Package { table, ..p }, "main")
+  reachable(hir.Package { table, trace_files, ..p }, "main")
+}
+
+fn uses_trace(functions: Array[ir.Function], trace: Int) -> Bool {
+  for f in functions {
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Perform(k, _) = i.op {
+          if k == trace {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
 }
 
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
@@ -2276,16 +2455,21 @@ pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] 
 }
 
 pub fn package_with(sources: Array[(String, String)], bootstrap: Bool) -> Result[ir.Program, Problem] {
+  configured(sources, bootstrap, [])
+}
+
+pub fn configured(sources: Array[(String, String)], bootstrap: Bool, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
   let c = match check.check_package(sources) {
     Ok(c) => c,
     Err(d) if bootstrap && d.code == "SHK-E002" => return Err(Problem { code: "SHK-B001", ..d }),
     Err(d) => return Err(d),
   }
-  from_checked(c, bootstrap)
+  from_checked(c, bootstrap, trace_files)
 }
 
-pub fn from_checked(c: infer.Checked, bootstrap: Bool) -> Result[ir.Program, Problem] {
-  core(hir.package(c, bootstrap)?)
+pub fn from_checked(c: infer.Checked, bootstrap: Bool, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  let p = hir.package(c, bootstrap)?
+  core(hir.Package { trace_files, ..p })
 }
 
 pub fn describe(sources: Array[(String, String)]) -> String {

@@ -304,6 +304,28 @@ impl Op {
 }
 
 impl Function {
+    /// The compiler-owned leaf kernels of ADR 0327 have the same slot
+    /// convention: (Array, pure closure) -> Array. The upper reduction tree
+    /// is an ordinary caller and must never be partitioned.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn parallel_leaf(&self) -> bool {
+        let s = &self.signature;
+        let Some((module, name)) = s.item.name.rsplit_once("::") else {
+            return false;
+        };
+        matches!(module, "<prelude>" | super::prelude::PATH)
+            && matches!(
+                name,
+                "array_par_map" | "array_par_filter" | "array_par_partials"
+            )
+            && self.instance.is_some()
+            && s.effects == Effects::default()
+            && matches!(s.params.as_slice(), [xs, f]
+                if matches!(xs.ty, IrTy::Array(_))
+                    && matches!(&f.ty, IrTy::Function(_, _, row) if *row == Effects::default()))
+            && matches!(s.result, IrTy::Array(_))
+    }
+
     /// Elide the synthetic forwarding frame for named function values. Check
     /// the complete adapter shape, since callers can also construct Core by hand.
     pub fn item_target(&self) -> Option<FnId> {

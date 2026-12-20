@@ -52,7 +52,7 @@ fn embedded(args: Vec<String>) -> Option<u8> {
     ));
     set_stage2_args(args);
     // SAFETY: the linked compiler and its runtime come from the same capture.
-    // The CLI invokes this non-reentrant startup exactly once per process.
+    // Requests, including watch rebuilds and LSP queries, are serialized.
     let status = unsafe { shiki_stage2_entry() };
     let handoff = finish_stage2();
     if status == 0 && handoff {
@@ -69,6 +69,7 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
         let result = (|| -> std::io::Result<_> {
             let dir = tempfile::tempdir()?;
             let marker = dir.path().join("host-backend");
+            shiki_compiler::compiler_host::write_preparation(&marker)?;
             let mut cmd = std::process::Command::new(binary);
             if shiki_compiler::incremental::disabled() {
                 cmd.env("SHIKI_NO_CACHE", "1");
@@ -78,6 +79,14 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
                 .env_remove("SHIKI_STAGE2_BIN")
                 .env("SHIKI_STAGE2_HANDOFF", &marker)
                 .status()?;
+            shiki_compiler::compiler_host::read_preparation(&marker)?;
+            let translations = marker.with_extension("sources");
+            if status.success() && translations.is_file() {
+                for line in std::fs::read_to_string(translations)?.lines() {
+                    let (original, translated) = serde_json::from_str(line)?;
+                    shiki_compiler::compiler_host::register_source(original, translated);
+                }
+            }
             Ok(if status.success() && marker.is_file() {
                 None
             } else {
@@ -93,6 +102,98 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
     return embedded(args).map(ExitCode::from);
     #[cfg(not(shiki_embedded_stage2))]
     None
+}
+
+// Run the same Stage 2 source passes for commands owned by the host.
+// Never reuse a prior request: an imported default can change even when
+// the caller's bytes (the translation lookup key) have not.
+pub fn prepare_host(
+    files: &[(String, String)],
+    extra: &[String],
+) -> shiki_syntax::Fallible<Vec<shiki_syntax::Diagnostic>> {
+    use shiki_compiler::compiler_host;
+    use shiki_syntax::{Diagnostic, Span};
+    let needed = primary() == "stage2"
+        && files.iter().any(|(_, s)| {
+            s.contains("f\"") || s.contains("dyn") || shiki_syntax::parse_syntax(s).is_err()
+        });
+    if !needed {
+        compiler_host::begin_preparation(Vec::new());
+        return Ok(Vec::new());
+    }
+    let mut input: Vec<_> = files
+        .iter()
+        .flat_map(|(key, text)| [key.clone(), text.clone()])
+        .collect();
+    // Like the directory driver, import otherwise unreachable package
+    // modules through a virtual root. Visit the real entry first, keeping
+    // the host's file order and every byte of the original documents.
+    if !extra.is_empty() {
+        let source = &files[0].1;
+        let tokens = shiki_syntax::lex_recovering(source).0;
+        let mut words = tokens
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+                )
+            })
+            .map(|t| t.text(source));
+        let mut entry = "__shikiEntry".to_owned();
+        if words.next() == Some("module") {
+            entry = words.next().unwrap_or("").to_owned();
+            while words.next() == Some(".") {
+                entry.push('.');
+                entry.push_str(words.next().unwrap_or(""));
+            }
+        }
+        let mut root = format!("import {entry} as entry0\n");
+        for (i, name) in extra.iter().enumerate() {
+            root.push_str(&format!("import {name} as extra{i}\n"));
+        }
+        input[0] = entry;
+        input.splice(..0, ["@".into(), root]);
+    }
+    compiler_host::begin_preparation(input);
+    let result = invoke(vec!["prepare-host".into()]);
+    let messages = compiler_host::finish_preparation();
+    let failure = || {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "Stage 2 host preparation failed",
+        )
+    };
+    if result != Some(ExitCode::SUCCESS) {
+        return Err(failure());
+    }
+    if messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    type Message = (String, usize, usize, usize, String);
+    let messages: Vec<Message> = serde_json::from_str(&messages).map_err(|_| failure())?;
+    messages
+        .into_iter()
+        .map(|(code, file, start, end, message)| {
+            let code = match code.as_str() {
+                "SHK-T001" => "SHK-T001",
+                "SHK-T002" => "SHK-T002",
+                _ => return Err(failure()),
+            };
+            let file = file
+                .checked_sub(usize::from(!extra.is_empty()))
+                .ok_or_else(failure)?;
+            if files
+                .get(file)
+                .and_then(|(_, s)| s.get(start..end))
+                .is_none()
+            {
+                return Err(failure());
+            }
+            Ok(Diagnostic::new(code, Span { file, start, end }, message))
+        })
+        .collect()
 }
 
 // Normalize before dispatch so the host receives the same options on handoff.
@@ -117,6 +218,57 @@ pub fn normalize(args: &mut Vec<String>) {
         }
         i += if takes_value(&args[i]) { 2 } else { 1 };
     }
+}
+
+pub fn debug_options(args: &mut Vec<String>) {
+    if args.first().is_some_and(|s| s == "prove") {
+        let _ = crate::NO_DBG.set(true);
+        return;
+    }
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("run" | "test" | "bench" | "build")
+    ) {
+        return;
+    }
+    let mut flags = args.iter().skip(1).take_while(|s| *s != "--");
+    let mut path = Path::new(".");
+    let mut off = env::var("SHIKI_NO_DBG").as_deref() == Ok("1");
+    let mut explicit = false;
+    while let Some(s) = flags.next() {
+        if s == "--no-dbg" {
+            explicit = true;
+        } else if takes_value(s) {
+            flags.next();
+        } else if !s.starts_with('-') {
+            path = Path::new(s);
+        }
+    }
+    let absolute = std::path::absolute(path);
+    let path = absolute.as_deref().unwrap_or(path);
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("."))
+    };
+    if let Some(manifest) = dir
+        .ancestors()
+        .map(|p| p.join("shiki.toml"))
+        .find(|p| p.is_file())
+        && let Ok(text) = std::fs::read_to_string(manifest)
+        && let Ok(doc) = text.parse::<toml_edit::DocumentMut>()
+        && doc
+            .get("build")
+            .and_then(|b| b.get("debug_trace"))
+            .and_then(|b| b.as_bool())
+            == Some(false)
+    {
+        off = true;
+    }
+    if off && !explicit {
+        args.insert(1, "--no-dbg".into());
+    }
+    let _ = crate::NO_DBG.set(off || explicit);
 }
 
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
@@ -168,10 +320,9 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             }
             "--target" => target = Some(value),
             "--format" => json = value == "json",
-            "--timeout-ms" if cmd == "test" => return None,
-            "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms" | "--cc"
-            | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix" | "--iterations"
-            | "--warmup" | "--baseline" => (),
+            "--no-dbg" | "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms"
+            | "--cc" | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix"
+            | "--iterations" | "--warmup" | "--baseline" => (),
             "--suite" | "--all" | "--watch" => return None,
             "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed"
             | "--release" | "--explain" | "--proof-terms" | "--emit-lean"
@@ -206,13 +357,12 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     // Use the shared checked driver for ordinary source files. It invokes
     // Cranelift and the embedded WASI emitter directly. Package builds,
     // provider substitution and compiler-specific output still need the
-    // Stage 2 package driver. Never preflight a host-only command twice.
+    // Stage 2 package driver. Host routes need the Stage 2 translations
+    // before the frozen parser can consume the entry and its imports.
     #[cfg(any(shiki_embedded_stage2, test))]
     if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
-        if host {
-            return None;
-        }
-        if target == Some("wasm")
+        if !host
+            && target == Some("wasm")
             && !policy
             && flags.len() == args.len() - 1
             && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
@@ -223,7 +373,8 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         {
             return None;
         }
-        if matches!(target, Some("native" | "js") | None)
+        if !host
+            && matches!(target, Some("native" | "js") | None)
             && !flags.iter().any(|f| {
                 matches!(
                     f.as_str(),
@@ -238,17 +389,31 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             })
             && Path::new(path).is_file()
         {
-            let imports = std::fs::read_to_string(path)
-                .ok()
-                .and_then(|s| shiki_syntax::parse_imports(&s).ok())
-                .unwrap_or_default();
-            if target == Some("js")
-                || !imports
-                    .iter()
-                    .any(|i| shiki_compiler::compiler_host::provider_source(&i.path).is_some())
+            let source = std::fs::read_to_string(path).unwrap_or_default();
+            let imports = crate::imports::parse_imports(&source).unwrap_or_default();
+            // Keep parallel programs on the embedded compiler's Core route.
+            // This is only a routing hint. Both checkers resolve the receiver.
+            if !source.contains("par_")
+                && !source.contains("Parallel")
+                && (target == Some("js")
+                    || !imports
+                        .iter()
+                        .any(|i| shiki_compiler::compiler_host::provider_source(&i.path).is_some()))
             {
-                return None;
+                host = true;
             }
+        }
+        // Keep Phase 7's fast path for ordinary, standalone Stage 0 input.
+        // Any import can supply defaults or a derived trait.
+        if host
+            && Path::new(path).is_file()
+            && let Ok(text) = std::fs::read_to_string(path)
+            && !text.contains("dyn")
+            && !text.contains("f\"")
+            && !text.contains("import")
+            && shiki_syntax::parse_syntax(&text).is_ok()
+        {
+            return None;
         }
     }
     if !host {
@@ -303,13 +468,35 @@ mod tests {
             "check --watch f.shiki",
             "run --watch f.shiki",
             "test --watch f.shiki",
-            "test --timeout-ms 10 file.shiki",
-            "test --timeout-ms=20 file.shiki",
             "run --bogus",
             "run --policy",
             "prove --trust",
         ] {
             assert_eq!(route(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn timed_tests_reach_stage2_before_host_execution() {
+        for flag in ["--timeout-ms 10", "--timeout-ms=10"] {
+            let (args, preflight) = route(&format!("test {flag} file.shiki")).unwrap();
+            assert!(!preflight);
+            assert_eq!(args, ["test", "--timeout-ms", "10", "file.shiki"]);
+        }
+    }
+
+    #[test]
+    fn bindings_preflight_the_entry_then_use_the_host() {
+        for flags in [
+            "--target js --bindings typescript",
+            "--bindings=python",
+            "--bindings rust",
+            "--bindings csharp",
+            "--target=wit",
+        ] {
+            let (args, preflight) = route(&format!("build {flags} -o out lib.shiki")).unwrap();
+            assert!(preflight);
+            assert_eq!(args, ["check", "lib.shiki"]);
         }
     }
 

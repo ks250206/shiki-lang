@@ -22,3 +22,81 @@ impl Timestamp {
     format(self, zone)
   }
 }
+
+pub struct Duration {
+  pub millis: Int,
+}
+
+pub struct DateParts {
+  pub year: Int,
+  pub month: Int,
+  pub day: Int,
+}
+
+pub struct DateTimeParts {
+  pub year: Int,
+  pub month: Int,
+  pub day: Int,
+  pub hour: Int,
+  pub minute: Int,
+  pub second: Int,
+  pub millis: Int,
+}
+
+pub struct Date { pub iso: String }
+
+pub fn is_leap_year(year: Int) -> Bool {
+  (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: Int, month: Int) -> Result[Int, String] {
+  if month < 1 || month > 12 {
+    return Err("month out of range")
+  }
+  if month == 2 {
+    return Ok(if is_leap_year(year) { 29 } else { 28 })
+  }
+  if month == 4 || month == 6 || month == 9 || month == 11 {
+    return Ok(30)
+  }
+  Ok(31)
+}
+
+fn pad_digits(n: Int, width: Int) -> String {
+  n.to_string().pad_start(width, "0")
+}
+
+pub fn from_ymd(year: Int, month: Int, day: Int) -> Result[Date, String] {
+  if year < 0 || year > 9999 {
+    return Err("year out of RFC 3339 range")
+  }
+  let max_day = days_in_month(year, month)?
+  if day < 1 || day > max_day {
+    return Err("day out of range")
+  }
+  Ok(Date { iso: pad_digits(year, 4) + "-" + pad_digits(month, 2) + "-" + pad_digits(day, 2) })
+}
+
+pub fn from_millis(value: Int) -> Result[Timestamp, String] {
+  let valid = wire.text("calendar", "format", [wire.utf8(value.to_string())])?
+  Ok(Timestamp { millis: value })
+}
+
+pub fn add(t: Timestamp, delta: Duration) -> Result[Timestamp, String] {
+  from_millis(t.millis.checked_add(delta.millis).ok_or("timestamp overflow")?)
+}
+
+pub fn weekday(d: Date) -> Result[Int, String] {
+  let midnight = parse(d.iso + "T00:00:00Z")?
+  let count = midnight.millis / 86400000
+  Ok(((count + 3) % 7 + 7) % 7 + 1)
+}
+
+pub fn parts_in_zone(t: Timestamp, zone: String) -> Result[DateTimeParts, String] {
+  let parts = format_with(t, "%Y-%m-%d-%H-%M-%S", zone)?.split("-")
+  Ok(DateTimeParts {
+    year: parts[0].to_int().unwrap(), month: parts[1].to_int().unwrap(), day: parts[2].to_int().unwrap(),
+    hour: parts[3].to_int().unwrap(), minute: parts[4].to_int().unwrap(), second: parts[5].to_int().unwrap(),
+    millis: (t.millis % 1000 + 1000) % 1000,
+  })
+}

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "backend": "interpreter",
   "features": [
     ["Frontend", "supported", "Lossless UTF-8 CST, Unicode names, byte spans and diagnostic recovery"],

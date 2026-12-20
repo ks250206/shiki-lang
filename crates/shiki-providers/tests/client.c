@@ -133,6 +133,17 @@ int main(void) {
     ERROR(formats,S("parse"),S("toml"),S("a = [2024-01-01]"));
     expect(CALL(formats,S("parse"),S("toml"),S("a = \"2024-01-01\"")),S("{\"a\":\"2024-01-01\"}"));
     format(S("json")); format(S("toml")); format(S("yaml"));
+    expect(CALL(binary,S("decode"),S("latin1-strict"),S("\x80")),S("\xc2\x80"));
+    expect(CALL(binary,S("encode"),S("latin1-strict"),S("\xc2\x80")),S("\x80"));
+    ERROR(binary,S("encode"),S("latin1-strict"),S("あ"));
+    expect(CALL(binary,S("decode"),S("base64"),S("\xff")),S("/w=="));
+    expect(CALL(binary,S("encode"),S("base64url"),S("_w")),S("\xff"));
+    ERROR(binary,S("encode"),S("base64url"),S("_w=="));
+    ERROR(binary,S("encode"),S("base64"),S("/w"));
+    expect(CALL(binary,S("encode"),S("f32be"),S("1.5")),S("\x3f\xc0\0\0"));
+    expect(CALL(binary,S("decode"),S("f64le"),S("\0\0\0\0\0\0\xf4\xbf")),S("-1.25"));
+    ERROR(binary,S("encode"),S("f32le"),S("1e50"));
+    ERROR(binary,S("decode"),S("f64be"),S("\0"));
     expect(CALL(binary,S("encode"),S("shift_jis"),S("あ")),S("\x82\xa0"));
     expect(CALL(binary,S("decode"),S("shift_jis"),S("\x82\xa0")),S("あ"));
     expect(CALL(binary,S("encode"),S("utf-16be"),S("あ")),S("\x30\x42"));

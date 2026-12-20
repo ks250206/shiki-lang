@@ -5,6 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#if defined(SHIKI_PARALLEL) || defined(SHIKI_BENCH)
+// winnt.h typedefs BOOLEAN, also a slot tag.
+#define BOOLEAN WinBoolean
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#undef BOOLEAN
+#undef TEXT
+#endif
 #include <io.h>
 #include <fcntl.h>
 #define terminal() _isatty(2)
@@ -26,11 +34,22 @@ extern const struct {
 extern U shiki_program_main(Context *, int64_t *);
 
 #define table shiki_program_frames
-static U callers[DEPTH];
-static U timeout_ms, ticks, entry;
+#ifdef SHIKI_PARALLEL
+#ifdef _MSC_VER
+#define SHIKI_TLS __declspec(thread)
+#else
+#define SHIKI_TLS __thread
+#endif
+static SHIKI_TLS int in_worker;
+#else
+#define SHIKI_TLS
+#endif
+static SHIKI_TLS U callers[DEPTH], ticks;
+static U timeout_ms, entry;
 static clock_t started;
 U shiki_rt_poll(Context *);
-static int json, trace, full, failed;
+static int json, trace, full;
+static SHIKI_TLS int failed;
 static const char *str(U offset) { return (const char *)&table + offset; }
 
 static void put_json_str(const char *s, size_t n) {
@@ -69,13 +88,14 @@ static const char *diagnostic_code(U trap_code) {
 
 // Keep the first diagnostic across cleanup calls. Their own call sites can
 // overwrite callers[], and a bounds message lives only for the duration of trap.
-static struct {
+typedef struct {
     U count, frames[LIMIT];
     const char *code;
     const Location *loc;
     char *message;
     size_t len;
-} pending;
+} Pending;
+static SHIKI_TLS Pending pending;
 
 static U fail(U count, U id, const Location *loc, const char *code, const char *msg, size_t len) {
     if (failed) return 1;
@@ -198,14 +218,11 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
 
 #ifdef SHIKI_BENCH
 #ifdef _WIN32
-// Avoid <windows.h>: <winnt.h> defines BOOLEAN, colliding with Slot Kind.
-__declspec(dllimport) int __stdcall QueryPerformanceFrequency(int64_t *);
-__declspec(dllimport) int __stdcall QueryPerformanceCounter(int64_t *);
 static int64_t bench_now(void) {
-    int64_t t = 0, hz = 1;
+    LARGE_INTEGER t, hz;
     QueryPerformanceFrequency(&hz);
     QueryPerformanceCounter(&t);
-    return (int64_t)((double)t * 1e9 / (double)hz);
+    return (int64_t)((double)t.QuadPart * 1e9 / (double)hz.QuadPart);
 }
 #else
 static int64_t bench_now(void) {

@@ -23,7 +23,10 @@ pub type Job<'a> = Pin<Box<dyn Future<Output = Fallible<Value>> + 'a>>;
 struct State {
     limit: Option<Instant>,
     cleaning: bool,
+    // The cancellation chain and the virtual timers active when the
+    // current cleanup began. Both are shielded from it.
     cleaning_chain: Option<usize>,
+    cleaning_timers: Option<usize>,
     cooperative: bool,
     buffered: bool,
     console_base: usize,
@@ -41,6 +44,7 @@ thread_local! {
             limit: None,
             cleaning: false,
             cleaning_chain: None,
+            cleaning_timers: None,
             cooperative: false,
             buffered: false,
             console_base: 0,
@@ -55,6 +59,8 @@ thread_local! {
     static CONSOLE_SINK: Cell<Option<fn(&str, Span) -> Fallible<bool>>> = const { Cell::new(None) };
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     static HAS_LIMIT: Cell<bool> = const { Cell::new(false) };
+    static CLOCK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static TIMERS: RefCell<Vec<VirtualTimer>> = const { RefCell::new(Vec::new()) };
     static CANCEL_CHAIN: RefCell<Vec<Arc<OnceLock<Instant>>>> = const { RefCell::new(Vec::new()) };
     static BROWSER: Cell<bool> = const { Cell::new(false) };
     // Channel bookkeeping of one poll of the root (ADR 0181): completed
@@ -266,24 +272,30 @@ pub async fn checkpoint(span: Span) -> Fallible<()> {
     check(span)
 }
 
-pub struct Cleanup(bool);
+/// The boundaries an outermost cleanup replaced, restored when it ends. A
+/// virtual timeout inside an enclosing cleanup inherits that boundary.
+pub struct Cleanup(Option<(Option<usize>, Option<usize>)>);
 pub fn cleanup() -> Cleanup {
     let chain_len = CANCEL_CHAIN.with_borrow(|c| c.len());
+    let timers_len = TIMERS.with_borrow(|t| t.len());
     CURRENT.with_borrow_mut(|s| {
-        let outer = !std::mem::replace(&mut s.cleaning, true);
-        if outer {
-            s.limit = s.limit.map(|n| n + Duration::from_millis(250));
-            s.cleaning_chain = Some(chain_len);
+        if std::mem::replace(&mut s.cleaning, true) {
+            return Cleanup(None);
         }
-        Cleanup(outer)
+        s.limit = s.limit.map(|n| n + Duration::from_millis(250));
+        let saved = (s.cleaning_chain, s.cleaning_timers);
+        s.cleaning_chain = Some(chain_len);
+        s.cleaning_timers = Some(timers_len);
+        Cleanup(Some(saved))
     })
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if self.0 {
+        if let Some((chain, timers)) = self.0 {
             CURRENT.with_borrow_mut(|s| {
                 s.cleaning = false;
-                s.cleaning_chain = None;
+                s.cleaning_chain = chain;
+                s.cleaning_timers = timers;
                 s.limit = s.limit.map(|n| n - Duration::from_millis(250));
             });
         }
@@ -688,11 +700,103 @@ pub fn clock(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
     })
 }
 
+// Installed only during a poll. A sibling with its own Clock.handle must
+// neither inherit this clock nor advance deadlines belonging to it.
+struct VirtualTimer {
+    depth: usize,
+    remaining: u64,
+    cancelled: Arc<OnceLock<Instant>>,
+}
+
+#[allow(dead_code)] // generated AOT runtime
+pub fn with_clock<T>(poll: impl FnOnce() -> T) -> T {
+    let depth = CLOCK_DEPTH.get();
+    CLOCK_DEPTH.set(depth + 1);
+    let result = poll();
+    CLOCK_DEPTH.set(depth);
+    result
+}
+
+#[allow(dead_code)] // generated AOT runtime
+pub fn advance_clock(ms: i64) {
+    let depth = CLOCK_DEPTH.get();
+    let skip = CURRENT.with_borrow(|s| s.cleaning_timers.unwrap_or(0));
+    TIMERS.with_borrow_mut(|timers| {
+        let step = timers
+            .iter()
+            .skip(skip)
+            .filter(|t| t.depth == depth)
+            .fold(ms.max(0) as u64, |step, t| step.min(t.remaining));
+        for timer in timers.iter_mut().skip(skip).filter(|t| t.depth == depth) {
+            timer.remaining -= step;
+            if timer.remaining == 0 {
+                timer.cancelled.get_or_init(Instant::now);
+            }
+        }
+    });
+}
+
+async fn virtual_timeout(ms: u64, mut job: Job<'_>, span: Span) -> Fallible<Value> {
+    // A cancelled parent wins over an expired timer, as on the host.
+    check(span)?;
+    if ms == 0 {
+        return outcome(Err("timeout"), span);
+    }
+    let cancelled = Arc::new(OnceLock::new());
+    let mut timer = Some(VirtualTimer {
+        depth: CLOCK_DEPTH.get(),
+        remaining: ms,
+        cancelled: cancelled.clone(),
+    });
+    // Like a real timeout, the body starts a cleanup scope of its own, kept
+    // across polls: a `defer` inside it shields this timer. Scopes outside
+    // an enclosing cleanup stay shielded, as in JavaScript.
+    let mut cleaning = None;
+    let result = poll_fn(|cx| {
+        TIMERS.with_borrow_mut(|timers| timers.push(timer.take().unwrap()));
+        CANCEL_CHAIN.with_borrow_mut(|chain| chain.push(cancelled.clone()));
+        let outer = CURRENT.with_borrow_mut(|s| {
+            let outer = (s.cleaning, s.cleaning_chain, s.cleaning_timers);
+            (s.cleaning, s.cleaning_chain, s.cleaning_timers) =
+                cleaning.unwrap_or((false, outer.1, outer.2));
+            outer
+        });
+        let previous = HAS_LIMIT.replace(true);
+        let result = job.as_mut().poll(cx);
+        HAS_LIMIT.set(previous);
+        CURRENT.with_borrow_mut(|s| {
+            cleaning = Some((s.cleaning, s.cleaning_chain, s.cleaning_timers));
+            (s.cleaning, s.cleaning_chain, s.cleaning_timers) = outer;
+        });
+        CANCEL_CHAIN.with_borrow_mut(|chain| chain.pop());
+        timer = TIMERS.with_borrow_mut(|timers| timers.pop());
+        result
+    })
+    .await;
+    if let Err(error) = &result
+        && error.code != "SHK-R009"
+    {
+        return result;
+    }
+    check(span)?;
+    if cancelled.get().is_some() {
+        outcome(Err("timeout"), span)
+    } else {
+        outcome(Ok(result?), span)
+    }
+}
+
 pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
     Box::pin(async move {
         let Ok(ms) = u64::try_from(ms) else {
             return outcome(Err("negative timeout"), span);
         };
+        if ms > i64::MAX as u64 / 1_000_000 {
+            return outcome(Err("invalid timeout"), span);
+        }
+        if CLOCK_DEPTH.get() != 0 {
+            return virtual_timeout(ms, job, span).await;
+        }
         let Some(end) = Instant::now().checked_add(Duration::from_millis(ms)) else {
             return outcome(Err("invalid timeout"), span);
         };
@@ -712,14 +816,14 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
                     inner_limit = inner_limit.map(|l| l.min(cap));
                 }
                 (s.limit, s.cleaning, s.cleaning_chain) = (inner_limit, cleaning, cleaning_chain);
-                HAS_LIMIT.set(s.limit.is_some());
+                HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
                 outer
             });
             let result = job.as_mut().poll(cx);
             CURRENT.with_borrow_mut(|s| {
                 (inner_limit, cleaning, cleaning_chain) = (s.limit, s.cleaning, s.cleaning_chain);
                 (s.limit, s.cleaning, s.cleaning_chain) = outer;
-                HAS_LIMIT.set(s.limit.is_some());
+                HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
             });
             result
         })
@@ -827,7 +931,7 @@ fn run_parallel_batch(
         let prev_chain = CANCEL_CHAIN.with_borrow_mut(|c| std::mem::replace(c, chain));
         CURRENT.with_borrow_mut(|s| {
             std::mem::swap(s, &mut state);
-            HAS_LIMIT.set(s.limit.is_some());
+            HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
         });
         let res = if parent_chain.iter().any(|p| p.get().is_some()) || cancel.get().is_some() {
             Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
@@ -836,7 +940,7 @@ fn run_parallel_batch(
         };
         CURRENT.with_borrow_mut(|s| {
             std::mem::swap(s, &mut state);
-            HAS_LIMIT.set(s.limit.is_some());
+            HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
         });
         CANCEL_CHAIN.with_borrow_mut(|c| *c = prev_chain);
         if let Err(ref e) = res
@@ -1141,12 +1245,12 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                 });
                 CURRENT.with_borrow_mut(|s| {
                     std::mem::swap(s, state);
-                    HAS_LIMIT.set(s.limit.is_some());
+                    HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
                 });
                 let result = job.as_mut().poll(cx);
                 CURRENT.with_borrow_mut(|s| {
                     std::mem::swap(s, state);
-                    HAS_LIMIT.set(s.limit.is_some());
+                    HAS_LIMIT.set(s.limit.is_some() || TIMERS.with_borrow(|t| !t.is_empty()));
                 });
                 if let Poll::Ready(result) = result {
                     first.get_or_insert(i);
@@ -1281,6 +1385,7 @@ impl Item {
             data.downcast_ref::<Channel>()
                 .map(|c| c.node.0)
                 .or_else(|| data.downcast_ref::<StateCell>().map(|c| c.node.0))
+                .or_else(|| crate::pubsub::node::<Node>(data))
         })?;
         Ok(Self {
             value: value.clone(),
@@ -1398,6 +1503,34 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
         check(span)?;
         let unit = Value::Lit(Literal::Unit);
         let result = match name.as_str() {
+            op if op.starts_with("Watch.") || op.starts_with("Broadcast.") => {
+                wait_for(|| crate::pubsub::attempt(op, &args, Node::new)).await
+            }
+            "Channel.len" => Ok(Value::Lit(Literal::Int(
+                channel_of(&args[0]).queue().items.len() as i64,
+            ))),
+            "Channel.is_closed" => Ok(Value::Lit(Literal::Bool(
+                channel_of(&args[0]).queue().closed,
+            ))),
+            "Channel.try_send" => {
+                let target = channel_of(&args[0]);
+                Item::new(&args[1])
+                    .and_then(|item| target.try_send(&mut Some(item)))
+                    .map(|sent| {
+                        if sent {
+                            PROGRESS.set(PROGRESS.get() + 1)
+                        }
+                        Value::Lit(Literal::Bool(sent))
+                    })
+            }
+            "Channel.try_recv" => match channel_of(&args[0]).try_receive() {
+                Some(None) => Err("channel closed".into()),
+                Some(Some(v)) => {
+                    PROGRESS.set(PROGRESS.get() + 1);
+                    Value::variant("Some", vec![v], span).map_err(|e| e.message)
+                }
+                None => Value::variant("None", vec![], span).map_err(|e| e.message),
+            },
             "Channel.new" => match args[0].integer() {
                 n @ 1..=1024 => Ok(Value::Handle(
                     "Channel",
@@ -1430,8 +1563,13 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                     Err(e) => Err(e),
                 }
             }
-            "Channel.recv" | "Channel.select" => {
-                let select = name == "Channel.select";
+            "Channel.recv" | "Channel.select" | "Channel.select_from" => {
+                let select = name != "Channel.recv";
+                let start = if name == "Channel.select_from" {
+                    args[1].integer()
+                } else {
+                    0
+                };
                 let channels: Vec<_> = if select {
                     let Value::Array(items, _) = &args[0] else {
                         unreachable!("checked channel array")
@@ -1443,10 +1581,11 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                 if (1..=32).contains(&channels.len()) {
                     let queues: Vec<_> = channels.iter().map(channel_of).collect();
                     match wait_for(|| {
-                        Ok(queues
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, q)| q.try_receive().map(|item| (i, item))))
+                        let first = start.rem_euclid(queues.len() as i64) as usize;
+                        Ok((0..queues.len()).find_map(|offset| {
+                            let i = (first + offset) % queues.len();
+                            queues[i].try_receive().map(|item| (i, item))
+                        }))
                     })
                     .await
                     {
@@ -1725,4 +1864,22 @@ pub fn update<'a>(
             Err(message) => outcome(Err(&message), span),
         }
     })
+}
+
+impl crate::pubsub::Storage for Node {
+    type Item = Item;
+    fn id(&self) -> usize {
+        self.0
+    }
+    fn store(&self, value: &Value) -> Result<Item, String> {
+        let item = Item::new(value)?;
+        OWNERS.with_borrow_mut(|graph| graph.attach(self.0, &item.targets))?;
+        Ok(item)
+    }
+    fn remove(&self, item: &Item) {
+        OWNERS.with_borrow_mut(|graph| graph.detach(self.0, &item.targets))
+    }
+    fn read(item: &Item) -> (&Value, usize) {
+        (&item.value, item.bytes)
+    }
 }

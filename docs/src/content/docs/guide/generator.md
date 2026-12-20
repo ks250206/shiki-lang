@@ -34,6 +34,12 @@ done
 
 同じ `series` に対して `first()` を呼ぶと、新しい走査が始まります。もう一度 1 が返るのはそのためです。終了条件のない列には、`collect()` の前に `take` などで上限を設けましょう。
 
+## 次の値を一つだけ読む
+
+`let (item, rest) = series.next()` は最初の値 `Some(1)` と残りの列を返します。`rest.next().0` は `Some(4)`、元の `series.next().0` は再び `Some(1)` です。
+
+処理に効果がある場合は `generator fn` の戻り値を `Stream[T]` にします。チャネルなどの待機を含む場合は `async generator fn` で `AsyncStream[T]` を返します。いずれもローカル変数に束縛し、`s.next()` または `await s.next()` で一度ずつ進めます。終了時の値は `None` です。残りを集めるには `collect()`、途中で後始末をするには `close()` を使い、非同期の場合はどちらにも `await` を付けます。
+
 ## 途中で列を終える
 
 `return` でその走査を終えられます。次の例では負の値を見つけた時点で読み取りを終えます。
@@ -55,7 +61,7 @@ fn main() effects { Console } {
 [7, 3]
 ```
 
-`generator fn` は純粋な関数です。引数と要素には複製できる型を使います。`yield` は文として書き、`if` や `match` の分岐、`while` や `for` の中にも置けます。`match` の腕では `return` や `break` と同じく、波括弧なしで `Some(x) => yield x,` と書けます。代入の右辺、条件式、クロージャ、後始末の中では使えません。
+`Iterator[T]` を返す `generator fn` は純粋な関数です。引数と要素には複製できる型を使います。`yield` は文として書き、`if` や `match` の分岐、`while` や `for` の中にも置けます。`match` の腕では `return` や `break` と同じく、波括弧なしで `Some(x) => yield x,` と書けます。代入の右辺、条件式、クロージャ、後始末の中では使えません。
 
 ```shiki
 enum Token { Word(String), Number(Int), Space }

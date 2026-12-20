@@ -445,6 +445,20 @@ match fmt.format_source(s) {
                 literal::escape(&d.message)
             )),
         }
+        // ADR 0319 accepts punning and pure defaults. The second colon
+        // in a malformed named argument is now the offending token.
+        let want = match s.as_str() {
+            "fn f() { foo(a:) }" => "Primary 9 17\nBlock 7 18\nFunction 0 18\nProgram 0 18\nok\n",
+            "fn f() { foo(a: b: c) }" => {
+                "Error 9 22\nBlock 7 23\nFunction 0 23\nProgram 0 23\n\
+                ! SHK-P001 17 18 expected ','\n! SHK-P001 17 18 expected ','\n"
+            }
+            "fn f(x: Int = comptime { 1 }) -> Int { x }" => {
+                "Type 8 12\nPrimary 25 27\nBlock 23 28\n\
+                Primary 14 28\nType 33 37\nPrimary 39 41\nBlock 37 42\nFunction 0 42\nProgram 0 42\nok\n"
+            }
+            _ => &want,
+        };
         if got != want {
             failures.push(format!("{s:?}\nwant {want}got {got}"));
         }

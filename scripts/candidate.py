@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,9 @@ SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "exa
            "examples/plot/main.shiki", "examples/plot/chart.shiki",
            "examples/plot/save.shiki", "examples/plot/notebook.shiki")
 BASELINE = "specification/edition-2026.json"
+WASI_MODULES = ("shiki_providers.wasm", "shiki.wasm")
+WASI_PACKAGES = "wasi-packages.json"
+PACKAGE_FIELDS = ("name", "version", "source")
 
 
 def require(ok, message):
@@ -85,20 +89,82 @@ def run(*args, cwd=ROOT):
                           encoding="utf-8", timeout=180).stdout
 
 
-def build(target, provider_ids=()):
-    """Cargo metadata alone unifies features from the workspace's dev dependencies."""
+def cargo_artifacts(*args, env=None):
     output = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", "shiki-cli",
-         "--message-format=json-render-diagnostics"],
-        stdout=subprocess.PIPE, cwd=ROOT, check=True, timeout=1800,
+        ["cargo", "build", "--release", "--locked", "-p", *args, "--message-format=json-render-diagnostics"],
+        stdout=subprocess.PIPE, cwd=ROOT, env=env, check=True, timeout=1800,
     )
-    artifacts = [json.loads(line) for line in output.stdout.splitlines()]
-    built = {a["package_id"] for a in artifacts if a["reason"] == "compiler-artifact"}
+    return [a for a in map(json.loads, output.stdout.splitlines()) if a["reason"] == "compiler-artifact"]
+
+
+def cargo_packages():
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1"))
+    return {p["id"]: p for p in metadata["packages"]}
+
+
+def build_wasi():
+    # Reserve enough guest stack for the evaluator before embedding the runner.
+    runner_env = dict(os.environ, CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS=
+                      "-C link-arg=-zstack-size=33554432 -C strip=symbols")
+    artifacts = cargo_artifacts("shiki-providers", "--target", "wasm32-wasip1")
+    artifacts += cargo_artifacts("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1", env=runner_env)
+    return {a["package_id"] for a in artifacts}
+
+
+def copy_wasi(source, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    if source.samefile(destination):
+        return
+    for name in WASI_MODULES:
+        # Cargo can hard-link release outputs to its cached build artifacts.
+        (destination / name).unlink(missing_ok=True)
+        shutil.copyfile(source / name, destination / name)
+
+
+def export_wasi(release, directory):
+    ids = build_wasi()
+    packages = cargo_packages()
+    # Workspace IDs contain absolute checkout paths. Only external crates need notices.
+    records = [{key: packages[pid][key] for key in PACKAGE_FIELDS}
+               for pid in sorted(ids) if packages[pid]["source"] is not None]
+    copy_wasi(release, directory)
+    (directory / WASI_PACKAGES).write_bytes(encode(records))
+
+
+def stage_wasi(directory, release, packages):
+    for name in (*WASI_MODULES, WASI_PACKAGES):
+        path = directory / name
+        require(path.is_file() and path.stat().st_size, f"missing or empty WASI artifact: {path}")
+    records = json.loads((directory / WASI_PACKAGES).read_bytes())
+    require(isinstance(records, list) and records, "expected a non-empty WASI package list")
+    by_key = {tuple(p[k] for k in PACKAGE_FIELDS): pid for pid, p in packages.items()
+              if p["source"] is not None}
+    ids = set()
+    for record in records:
+        require(isinstance(record, dict) and record.keys() == set(PACKAGE_FIELDS)
+                and all(isinstance(v, str) and v for v in record.values()), "invalid WASI package record")
+        key = tuple(record[k] for k in PACKAGE_FIELDS)
+        require(key in by_key, f"WASI package missing from locked metadata: {key}")
+        ids.add(by_key[key])
+    # notices() reads license files from the local registry, even for WASI-only crates.
+    directories = {Path(packages[pid]["manifest_path"]).parent for pid in ids}
+    if any(not path.is_dir() for path in directories):
+        run("cargo", "fetch", "--locked", "--target", "wasm32-wasip1")
+        for path in directories:
+            require(path.is_dir(), f"missing WASI package directory: {path}")
+    copy_wasi(directory, release)
+    return ids
+
+
+def build(target, provider_ids=(), packages=None):
+    """Cargo metadata alone unifies features from the workspace's dev dependencies."""
+    artifacts = cargo_artifacts("shiki-cli")
+    built = {a["package_id"] for a in artifacts}
     built.update(provider_ids)
     executables = [Path(a["executable"]) for a in artifacts if a.get("executable")]
     require(len(executables) == 1 and executables[0].name == EXE, "expected a single CLI")
-    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1"))
-    packages = {p["id"]: p for p in metadata["packages"]}
+    if packages is None:
+        packages = cargo_packages()
     dependencies = [packages[p] for p in sorted(built) if packages[p]["source"]]
     return executables[0], dependencies
 
@@ -320,7 +386,7 @@ def smoke(work, version, target):
         html = cli("notebook", "examples/plot/notebook.shiki", "--html")
         require("renderNotebook" in html and "histogram" in html, "missing notebook plot")
 
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as pool:
+    with ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 4) * 2)) as pool:
         tasks = [pool.submit(cli, "check", path) for path in checks]
         tasks.extend(pool.submit(verify_run, path, expected) for path, expected in runs)
         tasks.extend(pool.submit(test) for test in (proof, notebook, docs, plot, plot_notebook))
@@ -363,8 +429,7 @@ def prepare_stage2(work):
 
     raise_stack_limit()
     cargo = ["cargo", "build", "--release", "--locked", "-p", "shiki-cli"]
-    subprocess.run([*cargo, "--bin", "shiki", "--example", "stage1"], cwd=ROOT, check=True)
-    subprocess.run([*cargo, "--lib"], cwd=ROOT, check=True)
+    subprocess.run([*cargo, "--lib", "--example", "stage1"], cwd=ROOT, check=True)
     base = Path(json.loads(run("cargo", "metadata", "--no-deps", "--locked",
                                "--format-version", "1"))["target_directory"]) / "release"
     suffix = Path(EXE).suffix
@@ -380,39 +445,39 @@ def prepare_stage2(work):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--target")
+    mode.add_argument("--export-wasi-dir", type=Path, help="build only the portable WASI artifacts")
+    parser.add_argument("--wasi-dir", type=Path, help="reuse WASI artifacts (default: SHIKI_PREBUILT_WASI_DIR)")
     parser.add_argument("--output", type=Path, default=ROOT / "target/candidate")
     args = parser.parse_args()
-    version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
+    if args.export_wasi_dir and args.wasi_dir:
+        parser.error("--wasi-dir requires --target")
     revision = run("git", "rev-parse", "HEAD").strip()
     require(os.environ.get("GITHUB_SHA", revision) == revision, "unexpected checkout")
+    os.environ.pop("SHIKI_STAGE2_DIR", None)
+    os.environ.pop("SHIKI_PROVIDERS_DIR", None)
+    target_dir = Path(json.loads(run("cargo", "metadata", "--locked", "--no-deps",
+                                     "--format-version", "1"))["target_directory"])
+    release = target_dir / "wasm32-wasip1/release"
+    if args.export_wasi_dir:
+        export_wasi(release, args.export_wasi_dir)
+        return
+
+    version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
     host = next(s.removeprefix("host: ") for s in run("rustc", "-vV").splitlines()
                 if s.startswith("host: "))
     require(host == args.target, f"expected {args.target}, got {host}")
     files = {p: (ROOT / p).read_bytes() for p in (*SAMPLES, BASELINE, "LICENSE")}
-    os.environ.pop("SHIKI_STAGE2_DIR", None)
-    base = ["cargo", "build", "--locked", "--release", "-p", "shiki-providers"]
-    provider_ids = set()
-    for flags in [[], ["--target", "wasm32-wasip1"]]:
-        messages = subprocess.run([*base, *flags, "--message-format=json-render-diagnostics"],
-                                  cwd=ROOT, check=True, stdout=subprocess.PIPE, timeout=1800).stdout
-        provider_ids.update(a["package_id"] for a in map(json.loads, messages.splitlines())
-                            if a["reason"] == "compiler-artifact")
-    # Reserve enough guest stack for the evaluator before embedding the runner.
-    runner_env = dict(os.environ, CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS=
-                      "-C link-arg=-zstack-size=33554432 -C strip=symbols")
-    messages = subprocess.run([*base[:-1], "shiki-cli", "--bin", "shiki",
-                               "--target", "wasm32-wasip1", "--message-format=json-render-diagnostics"],
-                              cwd=ROOT, env=runner_env, check=True, stdout=subprocess.PIPE,
-                              timeout=1800).stdout
-    provider_ids.update(a["package_id"] for a in map(json.loads, messages.splitlines())
-                        if a["reason"] == "compiler-artifact")
-    os.environ["SHIKI_PROVIDERS_DIR"] = json.loads(run("cargo", "metadata", "--locked", "--no-deps",
-                                                        "--format-version", "1"))["target_directory"]
+    wasi_dir = args.wasi_dir or os.environ.get("SHIKI_PREBUILT_WASI_DIR")
+    packages = cargo_packages() if wasi_dir else None
+    provider_ids = stage_wasi(Path(wasi_dir), release, packages) if wasi_dir else build_wasi()
+    provider_ids.update(a["package_id"] for a in cargo_artifacts("shiki-providers"))
+    os.environ["SHIKI_PROVIDERS_DIR"] = str(target_dir)
     with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:
         os.environ["SHIKI_STAGE2_DIR"] = str(prepare_stage2(Path(tmp)))
         try:
-            cli, dependencies = build(host, provider_ids)
+            cli, dependencies = build(host, provider_ids, packages)
         finally:
             del os.environ["SHIKI_STAGE2_DIR"]
     files[EXE] = cli.read_bytes()

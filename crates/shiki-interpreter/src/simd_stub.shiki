@@ -1,0 +1,69 @@
+// ADR 0328. The typing view of `Simd[T, N]` that the frozen checker sees in
+// the first pass of `simd::normalize`. Every body is a stub: the second
+// pass replaces each use by a portable lane kernel over `Array[T]`.
+pub struct Simd[T, const N: Nat] { lanes: Vector[T, N] }
+
+impl[T, const N: Nat] Simd[T, N] {
+  pub fn iota() -> Simd[T, N] { panic("simd") }
+  pub fn splat(x: T) -> Simd[T, N] { panic("simd") }
+  pub fn load(xs: Array[T], offset: Int) -> Simd[T, N] { panic("simd") }
+  pub fn from_array(xs: Array[T]) -> Result[Simd[T, N], String] { panic("simd") }
+  pub fn select(mask: Simd[Bool, N], a: Simd[T, N], b: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn store_static(xs: Array[T], offset: Int, v: Simd[T, N]) -> Array[T] { panic("simd") }
+  pub fn fma_static(a: Simd[T, N], b: Simd[T, N], c: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn len(self: Self) -> Int { panic("simd") }
+  pub fn to_array(self: Self) -> Array[T] { panic("simd") }
+  pub fn replace(self: Self, index: Int, value: T) -> Simd[T, N] { panic("simd") }
+  pub fn store(self: Self, xs: Array[T], offset: Int) -> Array[T] { panic("simd") }
+  pub fn fma(self: Self, b: Simd[T, N], c: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn min(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn max(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn abs(self: Self) -> Simd[T, N] { panic("simd") }
+  pub fn sqrt(self: Self) -> Simd[T, N] { panic("simd") }
+  pub fn lanes_eq(self: Self, other: Simd[T, N]) -> Simd[Bool, N] { panic("simd") }
+  pub fn lanes_ne(self: Self, other: Simd[T, N]) -> Simd[Bool, N] { panic("simd") }
+  pub fn lanes_lt(self: Self, other: Simd[T, N]) -> Simd[Bool, N] { panic("simd") }
+  pub fn lanes_le(self: Self, other: Simd[T, N]) -> Simd[Bool, N] { panic("simd") }
+  pub fn lanes_gt(self: Self, other: Simd[T, N]) -> Simd[Bool, N] { panic("simd") }
+  pub fn lanes_ge(self: Self, other: Simd[T, N]) -> Simd[Bool, N] { panic("simd") }
+  pub fn and(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn or(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn xor(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+  pub fn not(self: Self) -> Simd[T, N] { panic("simd") }
+  pub fn any(self: Self) -> Bool { panic("simd") }
+  pub fn all(self: Self) -> Bool { panic("simd") }
+  pub fn reduce_add(self: Self) -> T { panic("simd") }
+  pub fn reduce_mul(self: Self) -> T { panic("simd") }
+  pub fn reduce_min(self: Self) -> T { panic("simd") }
+  pub fn reduce_max(self: Self) -> T { panic("simd") }
+}
+
+impl[T, const N: Nat] Add for Simd[T, N] {
+  type Output = Simd[T, N]
+  pub fn add(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+}
+
+impl[T, const N: Nat] Sub for Simd[T, N] {
+  type Output = Simd[T, N]
+  pub fn sub(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+}
+
+impl[T, const N: Nat] Mul for Simd[T, N] {
+  type Output = Simd[T, N]
+  pub fn mul(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+}
+
+impl[T, const N: Nat] Div for Simd[T, N] {
+  type Output = Simd[T, N]
+  pub fn div(self: Self, other: Simd[T, N]) -> Simd[T, N] { panic("simd") }
+}
+
+impl[T, const N: Nat] Neg for Simd[T, N] {
+  type Output = Simd[T, N]
+  pub fn neg(self: Self) -> Simd[T, N] { panic("simd") }
+}
+
+impl[T, const N: Nat] Index[Int] for Simd[T, N] {
+  type Output = T
+  pub fn index(self: Self, i: Int) -> T { panic("simd") }
+}

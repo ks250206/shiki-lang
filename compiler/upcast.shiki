@@ -1,0 +1,306 @@
+module upcast
+
+import ast
+import ast.{Name, Span, TypeExpr, TypeKind, Program, Syntax, ExprKind, Prototype, Trait}
+import infer
+import lexer
+import resolve
+import types.{Ty}
+
+// Reify a checked projection using ordinary implementations. The source
+// object stays intact and each target slot calls the corresponding method
+// through the source table. This also works in the frozen interpreter.
+//
+// The generated code lives in the module that needs the projection, so
+// every trait and type it names is spelled the way that module can write
+// it: a local or selected name, an import alias, or a fresh alias whose
+// import is added after the module's own imports.
+struct Scope { m: Int, prefix: String, imports: Array[(String, String)] }
+
+fn module_of(c: infer.Checked, file: Int) -> Int {
+  for m in 0..<c.g.modules.len() {
+    if c.g.modules[m].file == file {
+      return m
+    }
+  }
+  0
+}
+
+// How module `s.m` writes the declaration the checker calls `q`.
+fn spell(c: infer.Checked, s: Scope, q: String) -> (Scope, String) {
+  let here = c.g.modules[s.m]
+  for h in 0..<c.g.modules.len() {
+    let md = c.g.modules[h]
+    if !q.starts_with(md.prefix) { continue }
+    let raw = q.substring(md.prefix.len(), q.len()).unwrap()
+    if !md.types.contains_key(raw) { continue }
+    if h == s.m {
+      return (s, raw)
+    }
+    if here.selected.get(raw) == Some(md.path) && !here.types.contains_key(raw) {
+      return (s, raw)
+    }
+    for (alias, path) in here.aliases.entries() {
+      if path == md.path && !alias.starts_with("%") {
+        return (s, alias + "." + raw)
+      }
+    }
+    for (path, alias) in s.imports {
+      if path == md.path {
+        return (s, alias + "." + raw)
+      }
+    }
+    let alias = s.prefix + s.imports.len().to_string()
+    return (Scope { imports: s.imports.push((md.path, alias)), ..s }, alias + "." + raw)
+  }
+  (s, q)
+}
+
+fn spell_dyn(c: infer.Checked, s: Scope, bounds: String) -> (Scope, String) {
+  let mut scope = s
+  let mut out: Array[String] = []
+  for b in bounds.split(" + ") {
+    let (next, text) = spell(c, scope, b)
+    scope = next
+    out = out.push(text)
+  }
+  (scope, out.join(" + "))
+}
+
+fn written(t: TypeExpr) -> Array[Name] {
+  let mut out: Array[Name] = []
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      out = out.push(n)
+      for a in args { out = out.concat(written(a)) }
+    },
+    TypeKind.Tuple(args) => {
+      for a in args { out = out.concat(written(a)) }
+    },
+    TypeKind.Function(args, result, _, _) => {
+      for a in args { out = out.concat(written(a)) }
+      out = out.concat(written(result))
+    },
+    TypeKind.Dyn(bounds) => { out = bounds },
+    _ => (),
+  }
+  out
+}
+
+// A type written in module `home`, respelled for the scope.
+fn retype(c: infer.Checked, s: Scope, home: Int, src: lexer.Source, t: TypeExpr) -> (Scope, String) {
+  let mut scope = s
+  let names = written(t)
+  let mut out = ""
+  let mut skip = -1
+  for i in 0..<src.chars.len() {
+    let at = src.offsets[i]
+    if at >= t.span.end { break }
+    if at < t.span.start || at < skip { continue }
+    let mut replaced = false
+    for n in names {
+      if !replaced && n.span.start == at {
+        match resolve.type_name(c.g, home, n.text) {
+          Some(q) => {
+            let (next, text) = spell(c, scope, q)
+            scope = next
+            out += text
+            skip = n.span.end
+            replaced = true
+          },
+          None => (),
+        }
+      }
+    }
+    if !replaced { out += src.chars[i].to_string() }
+  }
+  (scope, out)
+}
+
+// A trait and the traits above it, each once, with their modules.
+fn family(c: infer.Checked, head: String) -> Array[(String, Int, Trait)] {
+  let mut names = [head]
+  let mut out: Array[(String, Int, Trait)] = []
+  let mut index = 0
+  while index < names.len() {
+    for home in 0..<c.g.modules.len() {
+      let md = c.g.modules[home]
+      for tr in md.program.traits {
+        if md.prefix + tr.name.text != names[index] { continue }
+        out = out.push((names[index], home, tr))
+        for parent in tr.supers {
+          let q = resolve.canonical(c.g, home, parent.text)
+          if !names.contains(q) { names = names.push(q) }
+        }
+      }
+    }
+    index += 1
+  }
+  out
+}
+
+// Parameters get fresh names, so a `_` parameter or one that shadows a
+// trait alias cannot change the forwarded call. A method name that
+// several traits of the source object declare is called through its trait
+// (ADR 0160).
+fn forward(c: infer.Checked, s: Scope, home: Int, src: lexer.Source, method: Prototype, qualifier: String) -> (Scope, String) {
+  let mut scope = s
+  let mut params: Array[String] = []
+  let mut args: Array[String] = []
+  for p in method.params {
+    let borrowed = if p.borrowed { "local " } else { "" }
+    if params.is_empty() {
+      params = params.push(borrowed + "self: Self")
+    } else {
+      let (next, ty) = retype(c, scope, home, src, p.annotation.unwrap())
+      scope = next
+      let arg = "__arg" + args.len().to_string()
+      params = params.push(borrowed + arg + ": " + ty)
+      args = args.push(arg)
+    }
+  }
+  let mut signature = "fn " + method.name.text + "(" + params.join(", ") + ")"
+  if let Some(t) = method.result {
+    let (next, ty) = retype(c, scope, home, src, t)
+    scope = next
+    signature += " -> " + ty
+  }
+  if !method.effect_row.labels.is_empty() {
+    signature += " effects { " + method.effect_row.labels.iter().map(fn(n: Name) { n.text }).collect().join(", ") + " }"
+  }
+  let call = if qualifier == "" { "self.inner." + method.name.text + "(" + args.join(", ") + ")" } else { qualifier + "." + method.name.text + "(" + ["self.inner"].concat(args).join(", ") + ")" }
+  (scope, signature + " { " + call + " }\n")
+}
+
+fn adapter(c: infer.Checked, files: Array[(String, String)], s: Scope, name: String, from: String, to: String) -> (Scope, String) {
+  let (scope, source) = spell_dyn(c, s, from)
+  let (scope, target) = spell_dyn(c, scope, to)
+  let mut scope = scope
+  let mut code = "\nstruct " + name + " { inner: dyn " + source + " }\n"
+  let available = family(c, from.split(" + ")[0])
+  for (q, home, tr) in family(c, to.split(" + ")[0]) {
+    let src = lexer.source_of(files[c.g.modules[home].file].1)
+    let (next, interface) = spell(c, scope, q)
+    scope = next
+    code += "impl " + interface + " for " + name + " {\n"
+    for method in tr.methods {
+      let mut owners = 0
+      for (_, _, other) in available {
+        if other.methods.iter().any(fn(p: Prototype) { p.name.text == method.name.text }) { owners += 1 }
+      }
+      let (next, text) = forward(c, scope, home, src, method, if owners > 1 { interface } else { "" })
+      scope = next
+      code += text
+    }
+    code += "}\n"
+  }
+  (scope, code + "fn project" + name + "(x: dyn " + source + ") -> dyn " + target + " { " + name + " { inner: x } }\n")
+}
+
+// Struct literal fields written `S { inner }`: the start of each such
+// value, with its field name.
+fn shorthands(program: Program, src: lexer.Source) -> Map[Int, String] {
+  let mut index: Map[Int, Int] = Map.new()
+  for i in 0..<src.offsets.len() { index = index.insert(src.offsets[i], i) }
+  let mut fields: Map[Int, String] = Map.new()
+  for e in program.arena {
+    match e.kind {
+      Syntax.Expr(ExprKind.Record(_, _, _, _)) => {
+        for id in e.children {
+          match program.arena[id].kind {
+            Syntax.Expr(ExprKind.Var(n)) => {
+              let mut k = index.get(n.span.start).unwrap_or(0) - 1
+              while k >= 0 && src.chars[k].is_whitespace() { k -= 1 }
+              if k >= 0 && (src.chars[k] == '{' || src.chars[k] == ',') { fields = fields.insert(n.span.start, n.text) }
+            },
+            _ => (),
+          }
+        }
+      },
+      _ => (),
+    }
+  }
+  fields
+}
+
+// After the module header and imports: a new import must come first.
+fn import_site(source: String) -> Int {
+  let mut pos = 0
+  let mut at = 0
+  let mut depth = 0
+  for line in source.split("\n") {
+    let t = line.trim()
+    let next = pos + line.byte_len() + 1
+    if depth > 0 || t.starts_with("import ") || t.starts_with("pub import ") || t.starts_with("module ") {
+      depth += line.chars().filter(fn(ch: Char) { ch == '{' }).count() - line.chars().filter(fn(ch: Char) { ch == '}' }).count()
+      at = next
+    } else if !(t == "" || t.starts_with("//")) {
+      break
+    }
+    pos = next
+  }
+  at
+}
+
+pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> String {
+  let source = files[file].1
+  let mut prefix = "ShikiProjection"
+  while source.contains(prefix) { prefix += "X" }
+  let mut aliases = "shiki_upcast_"
+  while source.contains(aliases) { aliases += "x" }
+  let m = module_of(c, file)
+  let src = lexer.source_of(source)
+  let mut scope = Scope { m, prefix: aliases, imports: [] }
+  let mut fields: Option[Map[Int, String]] = None
+  let mut blocks: Set[Int] = Set.new()
+  for i in 0..<src.chars.len() {
+    if src.chars[i] == '{' { blocks = blocks.insert(src.offsets[i]) }
+  }
+  let mut names: Map[String, String] = Map.new()
+  let mut edits: Map[Int, String] = Map.new()
+  let mut extra = ""
+  for (_, (site, a, b)) in c.coercions.entries().collect().sort_by_key(fn(e: (Int, (resolve.Loc, Ty, Ty))) { e.0 }) {
+    if site.file != file { continue }
+    match (a, b) {
+      (Ty.TyDyn(from), Ty.TyDyn(to)) => {
+        let pair = from + ">" + to
+        if !names.contains_key(pair) {
+          let name = prefix + names.len().to_string()
+          names = names.insert(pair, name)
+          let (next, code) = adapter(c, files, scope, name, from, to)
+          scope = next
+          extra += code
+        }
+        if fields == None { fields = Some(shorthands(c.g.modules[m].program, src)) }
+        let field = match fields.unwrap().get(site.start) {
+          Some(n) => n + ": ",
+          None => "",
+        }
+        // `else { x }` must stay a block.
+        let (open, close) = if blocks.contains(site.start) { ("{ ", " }") } else { ("", "") }
+        edits = edits.insert(site.start, field + open + "project" + names.get(pair).unwrap() + "(" + edits.get(site.start).unwrap_or(""))
+        edits = edits.insert(site.end, ")" + close + edits.get(site.end).unwrap_or(""))
+      },
+      _ => (),
+    }
+  }
+  if extra == "" {
+    return source
+  }
+  if !scope.imports.is_empty() {
+    let at = import_site(source)
+    let mut text = ""
+    for (path, alias) in scope.imports { text += "import " + path + " as " + alias + "\n" }
+    if at > source.byte_len() {
+      edits = edits.insert(source.byte_len(), edits.get(source.byte_len()).unwrap_or("") + "\n" + text)
+    } else {
+      edits = edits.insert(at, text + edits.get(at).unwrap_or(""))
+    }
+  }
+  let mut out = ""
+  for (at, ch) in source.char_byte_indices() {
+    if let Some(edit) = edits.get(at) { out += edit }
+    out += ch.to_string()
+  }
+  out + edits.get(source.byte_len()).unwrap_or("") + extra
+}

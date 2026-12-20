@@ -11,7 +11,7 @@ fn label(s: String) -> Bool {
 
 fn unary(s: String) -> Bool {
   label(s) || match s {
-    "" | "(" | "[" | "{" | "," | ";" | ":" | "=" | "+" | "-" | "*" | "**" | "/" | "%" | "!" | "~" | "&&" | "||" | "|" | "&" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "..<" | "..=" | "|>" | "=>" | "==>" | "if" | "while" | "break" | "return" | "yield" | "in" | "match" | "assert" | "requires" | "ensures" | "invariant" | "decreases" => true,
+    "" | "(" | "[" | "{" | "," | ";" | ":" | "=" | ".=" | "+" | "-" | "*" | "**" | "/" | "%" | "!" | "~" | "&&" | "||" | "|" | "&" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "..<" | "..=" | "|>" | "=>" | "==>" | "if" | "while" | "break" | "return" | "yield" | "in" | "match" | "assert" | "requires" | "ensures" | "invariant" | "decreases" => true,
     _ => false,
   }
 }
@@ -100,7 +100,7 @@ fn binary(ts: Array[Token], ws: Array[String], i: Int, end: Int) -> Bool {
       "else" | "as" | "is" | "in" | "where" | "requires" | "ensures" | "invariant" | "decreases" => false,
       _ => true,
     },
-    Kind.Int | Kind.Float | Kind.String | Kind.Char => true,
+    Kind.Int | Kind.Float | Kind.String | Kind.Char | Kind.FStart | Kind.FPlain => true,
     Kind.Symbol => match ws[j] {
       "!" | "~" => true,
       "(" | "[" => spaced || ts[j].start > ts[i + 1].end,
@@ -207,7 +207,7 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
       if breaks > 0 || pieces.is_empty() || (head == "pub" && w == "import" && p == "pub") { head = w }
     }
     kept = kept.push(w)
-    let tight = selection && (p == "{" || w == "}")
+    let tight = selection && (p == "{" || w == "}") || t.kind == Kind.FMiddle || t.kind == Kind.FEnd
     if w == "{" && p == "." && head == "import" { selection = true }
     else if w == "}" { selection = false }
     if stack.is_empty() && !comment {
@@ -281,12 +281,12 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
         _ => true,
       }
       before = code
-      code = w
+      code = if t.kind == Kind.FStart || t.kind == Kind.FMiddle { "(" } else { w }
       end = t.end
     }
     pieces = pieces.push(w)
     last_comment = comment
-    p = w
+    p = if t.kind == Kind.FStart || t.kind == Kind.FMiddle { "(" } else { w }
     breaks = 0
   }
   if pieces.is_empty() {
@@ -316,6 +316,9 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
 
 @test
 fn spacing() {
+  let formatted = format_source("fn f(){xs.=push(1).push(2)}").unwrap()
+  assert formatted == "fn f() { xs .= push(1).push(2) }\n"
+  assert format_source(formatted).unwrap() == formatted
   assert format_source("fn f(){1+2}").unwrap() == "fn f() { 1 + 2 }\n"
 }
 
@@ -324,4 +327,30 @@ fn rejects_invalid_literals() {
   for s in [r#"fn f() { "\q" }"#, r#"fn f() { "\|" }"#, "const N: Int = 9223372036854775808"] {
     assert match format_source(s) { Err(d) => d.code == "SHK-L002", Ok(_) => false }
   }
+}
+
+@test
+fn interpolation_spacing() {
+  let src = r#"fn f(){f"{{x}} {a+b*2:04} {f"inner={x-1}"}"}"#
+  let formatted = format_source(src).unwrap()
+  assert formatted.trim() == r#"fn f() { f"{{x}} {a + b * 2:04} {f"inner={x - 1}"}" }"#
+  assert format_source(formatted).unwrap() == formatted
+  for rhs in [r#"f"fallback={x}""#, r#"f"plain""#] {
+    let line = "fn f() { a ?? " + rhs + " }\n"
+    assert format_source(line).unwrap() == line
+  }
+}
+
+@test
+fn argument_spacing() {
+  let src = "fn f(x:Int,y:Int=2)->Int{x+y}\nfn g(x:Int)->Int{f(y:3,x:)}"
+  let formatted = format_source(src).unwrap()
+  assert formatted == "fn f(x: Int, y: Int = 2) -> Int { x + y }\nfn g(x: Int) -> Int { f(y: 3, x:) }\n"
+  assert format_source(formatted).unwrap() == formatted
+}
+
+@test
+fn async_generator_spacing() {
+  let source = "async generator fn items() -> AsyncStream[Int] effects { Async } {\n  yield 1\n}\n"
+  assert format_source(source).unwrap() == source
 }

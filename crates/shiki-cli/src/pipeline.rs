@@ -161,7 +161,9 @@ pub fn interpreter(
     if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
         return Ok(None);
     }
-    if requested == Requested::Auto && shiki_interpreter::ir::has_async_main(checked) {
+    if requested == Requested::Auto
+        && (shiki_interpreter::ir::has_async_main(checked) || checked.has_parallel_arrays())
+    {
         let _ = FALLBACK.set(CORE_UNSUPPORTED);
         return Ok(None);
     }

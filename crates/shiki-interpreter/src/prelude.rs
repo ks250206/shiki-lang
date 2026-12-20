@@ -84,6 +84,7 @@ pub const METHODS: &[&str] = &[
     "find",
     "find_map",
     "first",
+    "next",
     "flat_map",
     "flatten",
     "floor",
@@ -187,6 +188,9 @@ pub const METHODS: &[&str] = &[
     "pad_end",
     "pad_start",
     "parent",
+    "par_filter",
+    "par_map",
+    "par_reduce",
     "partition",
     "peek",
     "pop",
@@ -1037,7 +1041,18 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             )
         }
         (Iterator(t), "counts") => (vec![], Map(t.clone(), Box::new(Int))),
-        (Array(t), "retain") => (
+        (Array(t), "par_map") => {
+            let u = Box::new(fresh("U"));
+            (vec![Ty::pure_fn(vec![*t.clone()], u.clone())], Array(u))
+        }
+        (Array(t), "par_reduce") => (
+            vec![
+                *t.clone(),
+                Ty::pure_fn(vec![*t.clone(), *t.clone()], t.clone()),
+            ],
+            *t.clone(),
+        ),
+        (Array(t), "par_filter" | "retain") => (
             vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))],
             ty.clone(),
         ),
@@ -1502,6 +1517,13 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             };
             (vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))], result)
         }
+        (Iterator(t), "next") => (
+            vec![],
+            Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![Ty::Option(t.clone()), ty.clone()],
+            ),
+        ),
         (Iterator(t), "first" | "last") => (vec![], Ty::Option(t.clone())),
         (Iterator(_), "count") => (vec![], Int),
         (Iterator(t), "reduce") => (
@@ -1769,6 +1791,10 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "aes256gcm_open",
             "ed25519_public",
             "ed25519_sign",
+            "rs256_sign",
+            "rs256_verify",
+            "es256_sign",
+            "es256_verify",
             "ed25519_verify",
             "password_hash",
             "password_verify",

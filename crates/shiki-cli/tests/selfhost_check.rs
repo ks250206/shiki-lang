@@ -128,7 +128,9 @@ fn main() effects {{ Console }} {{
     );
     let path = dir.path().join("main.shiki");
     std::fs::write(&path, driver).unwrap();
+    // The driver runs compiler/check.shiki itself: skip the Stage 2 preflight.
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_FRONTEND", "stage0")
         .arg("run")
         .arg(&path)
         .output()
@@ -2176,7 +2178,7 @@ fn testing_signatures() {
 fn associated_calls_and_collections() {
     assert_same(&[
         "trait Show {} struct NoShow {} impl[T: Show] Show for Array[T] {} fn f(a: Array[NoShow]) -> dyn Show { a }",
-        "fn f() -> Map[Int, String] { Map[Int, String].new() }",
+        "fn f() -> Map[Int, String] { Map.new() }",
         "fn f() -> Set[Int] { [1].iter().collect() }",
         r#"fn f() -> Map[Int, String] { [(1, "a")].iter().collect() }"#,
         "fn f() -> Array[Int] { [1].iter().collect[Array[Int]]() }",
@@ -2596,4 +2598,45 @@ fn phase_6_2_scientific_trait_bounds() {
         ));
     }
     assert_same(&cases.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+// ADR 0320 extends the frozen reference. Check the inferred call types
+// directly, including the receiver spelling formerly rejected by Stage 0.
+#[test]
+fn builtin_type_arguments() {
+    for (source, expected) in [
+        ("fn f() { let q = Deque.from[U8]([1]) }", "Deque[U8]"),
+        ("fn f() { let a = Array.filled[U8](2, 1) }", "Array[U8]"),
+        (
+            r#"struct Soa[A, B] { a: A, b: B } impl[A, B] Soa[A, B] { fn new(a: A, b: B) -> Self { Soa { a, b } } } fn f() { let s = Soa.new[Int, String](1, "hi") }"#,
+            "Soa[Int, String]",
+        ),
+        (
+            "fn f() -> Map[Int, String] { Map[Int, String].new() }",
+            "Map[Int, String]",
+        ),
+        (
+            "fn f() { let m = Map.new[Int, String]() }",
+            "Map[Int, String]",
+        ),
+        (
+            "fn f(s: String) { let r = Json.decode[Array[Int]](s) }",
+            "Result[Array[Int], String]",
+        ),
+        (
+            "struct R { x: Int } fn f(s: String) { let r = Csv.decode[R](s) }",
+            "Result[Array[R], String]",
+        ),
+    ] {
+        let output = run(&[vec![("@".into(), source.into())]]);
+        let got = frame(&mut output.as_str());
+        let start = source.rfind(" { ").unwrap() + 3;
+        let start = start + source[start..].find(" = ").map_or(0, |i| i + 3);
+        let end = source.len() - 2;
+        assert!(
+            got.lines()
+                .any(|line| line == format!("type 0:{start}:{end} {expected}")),
+            "{source}: {got}"
+        );
+    }
 }

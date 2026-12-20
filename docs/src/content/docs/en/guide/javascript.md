@@ -34,3 +34,11 @@ shiki build src/lib.shiki --bindings csharp -o dist/lib.cs
 ```
 
 See the [Target & Environment Support Matrix](../../reference/targets/) for per-module availability.
+
+## Passing structured values
+
+For a public struct `User`, TypeScript emits `UserInput` for arguments and a readonly `User` interface for results. An integer field accepts safe integers or bigints and returns a bigint. Nested records also run their Shiki invariants. Enum cases use a `tag`, with a `value` for data. For example, `Pair(Int, Int)` returns `{ tag: "Pair", value: [1n, 2n] }`. A named payload uses an object in `value`.
+
+Pass JavaScript `Map` and `Set` instances. The binding copies them, checks their elements and applies Shiki structural key equality. Returned copies have TypeScript types `ReadonlyMap` and `ReadonlySet`. Native bindings and WIT use sequences of pairs for maps and sequences of elements for sets.
+
+A tuple such as `(U8, I128)` becomes `tuple[int, int]` in Python, `(u8, i128)` in Rust and `(byte, Int128)` in C#. Python rejects out-of-range integers before calling the library. WIT uses `tuple<u64, u64>` for both 128-bit types, low word first, with two’s complement for signed values. Shiki rounds `F16` and `BF16` on entry from Python floats, Rust and WIT `f32`, or C# `float`. See the [full mapping in ADR 0330](https://github.com/ks250206/shiki-lang/blob/main/specification/0330-cross-target-ffi-boundary-type-unification.md).

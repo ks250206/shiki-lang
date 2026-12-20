@@ -1,0 +1,17 @@
+struct Row { id: Int, title: String }
+fn fake(op: String, db: String, sql: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  Ok((1, ["title", "id"], [[Some(sql), Some("17")]]))
+}
+async fn main() effects { Async, Console } {
+  println(await Db.handle(
+    Task.join(Task.timeout(50, Db.execute("db", "one", ())), Task.timeout(50, Db.execute("db", "two", ()))),
+    fake
+  ))
+  let rows: Array[Result[Result[Array[Row], String], String]] = await Db.handle(
+    Task.join(Task.timeout(50, Db.query("db", "hello", ())), Task.timeout(50, Db.query("db", "world", ()))),
+    fake
+  )
+  println(rows)
+  let m = (await Mutex.new()).unwrap()
+  println(await Db.handle(Mutex.with(m, Task.timeout(50, Db.execute("db", "locked", ()))), fake))
+}

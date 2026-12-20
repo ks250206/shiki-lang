@@ -1,0 +1,40 @@
+struct Watch[T] { token: Channel[Int] }
+struct Broadcast[T] { token: Channel[Int] }
+struct BroadcastReceiver[T] { token: Channel[Int] }
+enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }
+
+async fn try_send[T: Send](ch: Channel[T], value: T) -> Result[Bool, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn try_recv[T: Send](ch: Channel[T]) -> Result[Option[T], String] effects { Async } { Err("unavailable sync operation") }
+
+async fn len[T: Send](ch: Channel[T]) -> Result[Int, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn is_closed[T: Send](ch: Channel[T]) -> Result[Bool, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn select_from[T: Send](channels: Array[Channel[T]], start: Int) -> Result[(Int, Option[T]), String] effects { Async } { Err("unavailable sync operation") }
+
+async fn watch[T: Send + Sync](initial: T) -> Result[Watch[T], String] effects { Async } { Err("unavailable sync operation") }
+
+async fn watch_get[T: Send + Sync](w: Watch[T]) -> Result[T, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn watch_version[T: Send + Sync](w: Watch[T]) -> Result[Int, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn watch_send[T: Send + Sync](w: Watch[T], value: T) -> Result[Unit, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn watch_close[T: Send + Sync](w: Watch[T]) -> Result[Unit, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn watch_is_closed[T: Send + Sync](w: Watch[T]) -> Result[Bool, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn watch_changed[T: Send + Sync](w: Watch[T], seen: Int) -> Result[Option[(Int, T)], String] effects { Async } { Err("unavailable sync operation") }
+
+async fn broadcast[T: Send + Sync](capacity: Int) -> Result[Broadcast[T], String] effects { Async } { Err("unavailable sync operation") }
+
+async fn broadcast_subscribe[T: Send + Sync](b: Broadcast[T]) -> Result[BroadcastReceiver[T], String] effects { Async } { Err("unavailable sync operation") }
+
+async fn broadcast_send[T: Send + Sync](b: Broadcast[T], value: T) -> Result[Int, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn broadcast_close[T: Send + Sync](b: Broadcast[T]) -> Result[Unit, String] effects { Async } { Err("unavailable sync operation") }
+
+async fn broadcast_recv[T: Send + Sync](rx: BroadcastReceiver[T]) -> Result[BroadcastRecv[T], String] effects { Async } { Err("unavailable sync operation") }
+
+async fn broadcast_try_recv[T: Send + Sync](rx: BroadcastReceiver[T]) -> Result[Option[BroadcastRecv[T]], String] effects { Async } { Err("unavailable sync operation") }

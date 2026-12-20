@@ -11,6 +11,7 @@ import ast
 
 pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int }
 pub struct Package {
+  pub trace_files: Array[(String, String)],
   pub g: resolve.Globals,
   pub order: Array[Int],
   pub roots: Int,
@@ -19,6 +20,8 @@ pub struct Package {
   pub method_module: Int,
   pub methods: Array[Method],
   pub traits: Array[ir.Named],
+  pub coercions: Map[Int, (resolve.Loc, types.Ty, types.Ty)],
+  pub owners: Array[Array[(String, Int)]],
   pub slots: Array[Array[ast.Prototype]],
   pub spans: Map[Int, ir.Span],
   pub table: shapes.Table,
@@ -61,26 +64,70 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
   let order = if [PRELUDE, "<prelude>"].contains(c.g.modules.last().unwrap().path) { deps.push(c.g.modules.len() - 1) } else { deps }
   for home in order {
     let m = c.g.modules[home]
-    arenas = arenas.insert(m.file, m.program.arena)
+    // Preserve Owner[T].member in source for the host. Only Core needs
+    // the resolved associated function as a direct call with annotations.
+    let mut arena = m.program.arena
+    if !c.associated.is_empty() {
+      for (id, e) in m.program.arena.iter().enumerate() {
+        let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Method(n)) => n, _ => continue }
+        let written = match c.associated.get(resolve.packed(resolve.at(m.file, n.span))) { Some(ts) => ts, None => continue }
+        let mut args: Array[Int] = []
+        for t in written {
+          args = args.push(arena.len())
+          arena = arena.push(ast.Expr { kind: ast.Syntax.Annotation(t), span: t.span, children: [] })
+        }
+        arena[id] = ast.Expr { kind: ast.Syntax.Expr(ast.ExprKind.Call(n)), children: args.concat(e.children[1..<e.children.len()]), ..e }
+      }
+    }
+    arenas = arenas.insert(m.file, arena)
     for f in m.program.functions {
       if !ids.contains_key(m.file) {
         ids = ids.insert(m.file, modules.len())
         let name = if shapes.single_file(c.g, home) { m.program.module_name.unwrap_or("main") } else { m.path }
         modules = modules.push(ir.Named { name, span: span(m.file, f.signature.name.span) })
       }
-      functions = functions.push(c.g.functions.get(m.prefix + f.signature.name.text).unwrap())
+      let sig = c.g.functions.get(m.prefix + f.signature.name.text).unwrap()
+      // The interpreter appends runtime type witnesses. Core specializes
+      // these functions and passes only their declared operands.
+      let mut count = sig.params.len()
+      while count > 0 && f.signature.params[count - 1].name.text.starts_with("@") { count -= 1 }
+      functions = functions.push(resolve.FnSig { params: sig.params[0..<count], ..sig })
     }
   }
   let roots = functions.len()
   let mut methods: Array[Method] = []
   let mut traits: Array[ir.Named] = []
+  let mut owners: Array[Array[(String, Int)]] = []
   let mut slots: Array[Array[ast.Prototype]] = []
   for home in order {
     let m = c.g.modules[home]
     for tr in m.program.traits {
       let name = shapes.qualified(c.g, home, tr.name.text)
       traits = traits.push(ir.Named { name, span: span(m.file, tr.name.span) })
-      slots = slots.push(tr.methods)
+      // Keep each inherited declaration paired with its defining trait.
+      let mut family = [m.prefix + tr.name.text]
+      let mut methods: Array[ast.Prototype] = []
+      let mut origins: Array[(String, Int)] = []
+      let mut k = 0
+      while k < family.len() {
+        for h in order {
+          let md = c.g.modules[h]
+          for item in md.program.traits {
+            if md.prefix + item.name.text != family[k] { continue }
+            for proto in item.methods {
+              methods = methods.push(proto)
+              origins = origins.push((family[k], h))
+            }
+            for parent in item.supers {
+              let q = resolve.canonical(c.g, h, parent.text)
+              if !family.contains(q) { family = family.push(q) }
+            }
+          }
+        }
+        k += 1
+      }
+      slots = slots.push(methods)
+      owners = owners.push(origins)
     }
     for imp in m.program.impls {
       let owner = resolve.canonical(c.g, home, resolve.head(imp.target))
@@ -136,7 +183,7 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

@@ -592,6 +592,11 @@ pub const SYMBOLS: &[Symbol] = &[
         result: Some(U32),
     },
     Symbol {
+        name: "shiki_rt_parallel",
+        args: &[Ptr, Ptr, Ptr, Ptr, Ptr],
+        result: Some(U32),
+    },
+    Symbol {
         name: "shiki_rt_frame",
         args: &[Ptr, Ptr, Ptr, Ptr, Ptr],
         result: Some(Ptr),
@@ -625,6 +630,12 @@ pub const SYMBOLS: &[Symbol] = &[
         name: "shiki_rt_set_int",
         args: &[Ptr, U32, Scalar::I64],
         result: None,
+    },
+    // ADR 0328: the packed lanes of one portable `#simd_*` kernel.
+    Symbol {
+        name: "shiki_rt_simd",
+        args: &[Ptr, Ptr, Ptr, U32],
+        result: Some(U32),
     },
 ];
 

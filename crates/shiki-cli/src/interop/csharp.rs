@@ -70,7 +70,9 @@ fn export(
             write!(native, "a{i}: *const {rust}, n{i}: usize, ").unwrap();
             write!(delegate, "[In] {wire}[] a{i}, nuint n{i}, ").unwrap();
             writeln!(decode, "let a{i} = copy_input(a{i}, n{i})?;").unwrap();
-            writeln!(prepare, "        ArgumentNullException.ThrowIfNull(a{i});").unwrap();
+            if types::is_reference_type(t) {
+                writeln!(prepare, "        ArgumentNullException.ThrowIfNull(a{i});").unwrap();
+            }
             if composite(t) {
                 let id = codecs.id(t);
                 writeln!(prepare, "        byte[] b{i} = Encode(a{i}, Write{id});").unwrap();
@@ -208,6 +210,8 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], path: &Path) -> F
     source.push_str(include_str!("foreign.rs.in"));
     source.push_str(include_str!("csharp.rs.in"));
     source.push_str(include_str!("wire.rs.in"));
+    source.push_str("pub type HostHalf = f32;\n");
+    tuples(&mut source, api, &defs, true);
     source.push_str("mod api {\n");
     native_types(&mut source, &defs, true);
     source.push_str("}\n");

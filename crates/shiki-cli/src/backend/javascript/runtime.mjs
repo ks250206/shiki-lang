@@ -114,6 +114,11 @@ function begin(ctx, fn, value, span) {
   ctx.measure = decrease(value, previous?.measure, span);
   ctx.fn = fn;
 }
+function debugTrace(label, value, shape) {
+  if (globalThis.process?.env?.SHIKI_NO_DBG !== "1")
+    writeError(label + (arguments.length > 1 ? display(value, shape) : "") + "\n");
+  return value;
+}
 function echo(ctx, value, newline, span, error = false, shape = undefined) {
   try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
   catch (e) {
@@ -296,19 +301,38 @@ async function runJob(ctx, [fn, args], span) {
   check(ctx, span);
   return resumed(ctx, await fn(ctx, ...args), span);
 }
+// Each virtual deadline tracks elapsed sleep on its own clock. Stop at the
+// first deadline so a longer parent survives a shorter child's expiry.
+function advanceClock(ctx, ms) {
+  const frame = ctx.operations.get("Task.sleep");
+  const active = [];
+  for (let s = ctx.scope; s; s = s.parent) {
+    if (s.grace) break;
+    if (s.frame === frame && s.end === undefined) {
+      active.push(s);
+      if (s.remaining < ms) ms = s.remaining;
+    }
+  }
+  for (const s of active) if ((s.remaining -= ms) === 0n) stop(s);
+}
 // `Task.timeout(ms, task)`: Ok(value) or Err("timeout") when the task did
 // not finish in time. Only the deadline of this scope becomes an Err.
 async function timeout(ctx, ms, job, span) {
   if (ms < 0n) return variant("Err", ["negative timeout"], span);
-  const end = clock() + Number(ms);
+  if (ms > 9223372036854775807n / 1000000n) return variant("Err", ["invalid timeout"], span);
+  const frame = ctx.operations?.get("Task.sleep");
+  const scope = frame
+    ? { parent: ctx.scope, frame, remaining: ms, waiters: new Set() }
+    : { parent: ctx.scope, end: clock() + Number(ms) };
+  if (frame && ms === 0n) stop(scope);
   let value, error;
-  try { value = await runJob({ ...ctx, scope: { parent: ctx.scope, end } }, job, span); }
+  try { value = await runJob({ ...ctx, scope }, job, span); }
   catch (e) {
     if (e?.code !== "SHK-R009") throw e;
     error = e;
   }
   check(ctx, span);
-  if (clock() >= end) return variant("Err", ["timeout"], span);
+  if (scope.end !== undefined && clock() >= scope.end) return variant("Err", ["timeout"], span);
   if (error !== undefined) throw error;
   return variant("Ok", [value], span);
 }
@@ -1994,6 +2018,26 @@ function arrayMethod(ctx, v, op, args, span, some, none) {
         if (compare(sortable(v[i - 1]), sortable(v[i]), ctx, span) > 0) return false;
       return true;
     case "flatten": return array(v.flat(), span);
+    // ADR 0327.
+    case "par_map": return array(v.map(x => invoke(ctx, a, span, x)), span);
+    case "par_reduce": {
+      const combine = (x, y) => invoke(ctx, args[1], span, x, y);
+      let level = [];
+      for (let start = 0; start < v.length; start += 256) {
+        let acc = v[start];
+        for (let i = start + 1; i < Math.min(start + 256, v.length); ++i)
+          acc = combine(acc, v[i]);
+        level.push(acc);
+      }
+      while (level.length > 1) {
+        const next = [];
+        for (let i = 0; i < level.length; i += 2)
+          next.push(i + 1 < level.length ? combine(level[i], level[i + 1]) : level[i]);
+        level = next;
+      }
+      return level.length ? combine(a, level[0]) : a;
+    }
+    case "par_filter":
     // ADR 0143.
     case "retain": return array(v.filter(x => invoke(ctx, a, span, x)), span);
     case "starts_with": case "ends_with": {
@@ -2202,7 +2246,7 @@ function method(ctx, v, op, args, bits, span) {
     v = array(soaRows(v, span), span);
   }
   if (plainArray(v) && ["pop", "insert", "remove_at", "swap", "rotate_left", "rotate_right", "fill", "split_at", "is_sorted", "flatten",
-    "set", "retain", "starts_with", "ends_with", "last_index_of", "chunks_exact", "dedup_by_key", "unique_by_key", "join"].includes(op))
+    "set", "retain", "par_map", "par_filter", "par_reduce", "starts_with", "ends_with", "last_index_of", "chunks_exact", "dedup_by_key", "unique_by_key", "join"].includes(op))
     return arrayMethod(ctx, v, op, args, span, some, none);
   if (v instanceof Set && ["union", "intersection", "difference", "symmetric_difference", "is_subset", "is_superset", "is_disjoint", "to_array"].includes(op))
     return setMethod(v, op, a, span);
@@ -2578,6 +2622,26 @@ function method(ctx, v, op, args, bits, span) {
       for (const item of iterable(v, ctx)) if (i++ === a) return some(item);
       return none();
     }
+    case "next": {
+      if (v.snapshotArray) {
+        const xs = v.snapshotArray, i = v.snapshotIndex;
+        if (i === xs.length) return variant("@tuple", [none(), v], span);
+        const tail = {
+          [depth]: v[depth], limit: BigInt(xs.length - i - 1),
+          snapshotArray: xs, snapshotIndex: i + 1,
+          *iterate() { for (let j = i + 1; j < xs.length; j++) yield xs[j]; },
+          *backward() { for (let j = xs.length; j > i + 1;) yield xs[--j]; }
+        };
+        return variant("@tuple", [some(xs[i]), tail], span);
+      }
+      const head = method(ctx, v, "first", [], bits, span);
+      if (head.tag === "None") return variant("@tuple", [head, v], span);
+      const source = v.snapshotSource ?? v, offset = (v.snapshotOffset ?? 0n) + 1n;
+      const tail = method(ctx, source, "skip", [offset], bits, span);
+      tail.snapshotSource = source;
+      tail.snapshotOffset = offset;
+      return variant("@tuple", [head, tail], span);
+    }
     case "first": case "last": case "reduce": {
       let result, found = false;
       for (const x of iterable(v, ctx)) {
@@ -2589,6 +2653,7 @@ function method(ctx, v, op, args, bits, span) {
       return found ? some(result) : none();
     }
     case "entries": case "iter": case "keys": case "values": return {
+      snapshotArray: op === "iter" && Array.isArray(v) ? v : undefined, snapshotIndex: 0,
       [depth]: v[depth], limit: op === "entries" ? undefined : BigInt(v.length ?? v.size),
       backward: Array.isArray(v) ? function*() {
         for (let i = v.length; i > 0;) yield v[--i];
@@ -2822,6 +2887,48 @@ function method(ctx, v, op, args, bits, span) {
 // The sole import mechanism is a typed callback passed to a public function.
 // Data and callbacks are copied/wrapped in both directions. Internal tagged
 // values, array buffers and the call context never escape to JavaScript.
+const bindingTypes = new Map();
+const bindingPath = new WeakSet();
+function fromNamed(path, value) {
+  const schema = bindingTypes.get(path);
+  if (!value || typeof value !== "object" || Array.isArray(value) || bindingPath.has(value))
+    throw new TypeError("invalid Shiki " + path);
+  bindingPath.add(value);
+  try {
+    if (schema.fields) {
+      const fields = Object.create(null), args = [];
+      for (const [key, field, type] of schema.fields) {
+        if (!Object.hasOwn(value, key)) throw new TypeError("missing " + path + "." + key);
+        fields[field] = fromJS(type, value[key]);
+        args.push(fields[field]);
+      }
+      if (!schema.ctor) return record(path, fields, "argument");
+      const result = schema.ctor(root(), ...args);
+      if (result.tag !== "Ok") throw new TypeError(path + " constructor rejected input");
+      return result.fields[0];
+    }
+    const tag = Object.hasOwn(value, "tag") && value.tag;
+    const entry = schema.cases.find(([name]) => name === tag);
+    if (!entry || Object.hasOwn(value, "value") !== (entry[2].length !== 0))
+      throw new TypeError("invalid case of " + path);
+    const [, linked, types] = entry;
+    const args = types.length === 0 ? [] : types.length === 1 ? [value.value] : value.value;
+    if (!Array.isArray(args) || args.length !== types.length)
+      throw new TypeError("invalid payload of " + tag);
+    return variant(linked, types.map((t, i) => fromJS(t, args[i])), "argument");
+  } finally {
+    bindingPath.delete(value);
+  }
+}
+function toNamed(path, value) {
+  const schema = bindingTypes.get(path);
+  if (schema.fields)
+    return Object.fromEntries(schema.fields.map(([key, field, t]) => [key, toJS(t, value.fields[field])]));
+  const [tag, , types] = schema.cases.find(([, linked]) => linked === value.tag);
+  if (!types.length) return { tag };
+  const args = types.map((t, i) => toJS(t, value.fields[i]));
+  return { tag, value: types.length === 1 ? args[0] : args };
+}
 function fromJS(type, value) {
   if (typeof type === "number") {
     if (typeof value === "number") {
@@ -2861,6 +2968,14 @@ function fromJS(type, value) {
         return construct(type, Array.from({length: data.length}, (_, i) => fromJS("F64", data[i])), false, "argument");
       break;
     }
+    case "named": return fromNamed(type[1], value);
+    case "map": {
+      const pairs = Array.from(Map.prototype.entries.call(value), ([k, v]) =>
+        ({ fields: [fromJS(type[1], k), fromJS(type[2], v)] }));
+      return mapFromPairs(pairs, "argument");
+    }
+    case "set":
+      return setFromItems(Array.from(Set.prototype.values.call(value), k => fromJS(type[1], k)), "argument");
     case "iterator": case "array":
       if (Array.isArray(value)) {
         const copy = array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
@@ -2900,6 +3015,9 @@ function toJS(type, value) {
     case "iterator": return { *[Symbol.iterator]() {
       for (const item of iterable(value, root())) yield toJS(type[1], item);
     }};
+    case "named": return toNamed(type[1], value);
+    case "map": return new Map(Array.from(value, ([k, v]) => [toJS(type[1], k), toJS(type[2], v)]));
+    case "set": return new Set(Array.from(value, k => toJS(type[1], k)));
     case "array": return value.map(x => toJS(type[1], x));
     case "tuple": return type[1].map((t,i) => toJS(t, value.fields[i]));
     case "option": case "result":

@@ -637,7 +637,7 @@ fn value_op(
             let j = offset(w[i as usize] as i64, xs.len(), span)?;
             let item = match xs {
                 Buffer::Values(items) => field_of(&items[j], &t.fields[f as usize]).clone(),
-                Buffer::Packed(_) => unreachable!("typed record"),
+                Buffer::Packed(_) | Buffer::Nullable(_) => unreachable!("typed record"),
             };
             put(w, a, v, d, item);
         }
@@ -1268,6 +1268,9 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
             (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
                 elements_fit(vs, *t, shapes, globals)
             }
+            (Shape::List(t), Value::Array(Buffer::Nullable(n), _)) => {
+                items_fit((0..n.len()).map(|i| n.item(i)), *t, shapes, globals)
+            }
             _ => false,
         },
     }
@@ -1282,6 +1285,25 @@ fn elements_fit(vs: &[Value], ty: Type, shapes: &[Shape], globals: &Globals) -> 
             return false;
         }
         if pins(x, ty, shapes, globals) {
+            return true;
+        }
+    }
+    true
+}
+
+/// [`elements_fit`] for the items of a nullable buffer (ADR 0329), made
+/// one at a time.
+fn items_fit(
+    items: impl Iterator<Item = Value>,
+    ty: Type,
+    shapes: &[Shape],
+    globals: &Globals,
+) -> bool {
+    for x in items {
+        if !fits(&x, ty, shapes, globals) {
+            return false;
+        }
+        if pins(&x, ty, shapes, globals) {
             return true;
         }
     }
@@ -1319,6 +1341,11 @@ fn pins(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
             (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
                 !globals.may_be_object("Array")
                     && vs.first().is_some_and(|x| pins(x, *t, shapes, globals))
+            }
+            (Shape::List(t), Value::Array(Buffer::Nullable(n), _)) => {
+                !globals.may_be_object("Array")
+                    && !n.is_empty()
+                    && pins(&n.item(0), *t, shapes, globals)
             }
             _ => false,
         },
@@ -2174,6 +2201,16 @@ impl<'e> Compiler<'e> {
                 }
                 _ => return None,
             },
+            Value::Array(Buffer::Nullable(n), _) if !n.is_empty() => {
+                match self.part_type(&n.item(0))? {
+                    t @ Val(_)
+                        if items_fit((0..n.len()).map(|i| n.item(i)), t, &self.shapes, globals) =>
+                    {
+                        self.shape(Shape::List(t))
+                    }
+                    _ => return None,
+                }
+            }
             _ => return None,
         })
     }
@@ -2471,6 +2508,8 @@ impl<'e> Compiler<'e> {
         let globals = self.globals;
         let ghost = |e: &Expr| globals.ghost_clause(e);
         self.functions
+            // A kernel of std.data runs on the host (ADR 0329).
+            && !crate::columnar::is_kernel(&f.name.text)
             && !f.asynchronous
             && !f.extern_c
             && !f.generator
@@ -2817,6 +2856,10 @@ impl<'e> Compiler<'e> {
     fn statement(&mut self, stmt: &'e Statement) -> Option<()> {
         match stmt {
             Statement::Let { name, value, .. } => {
+                // A trace binding needs the evaluator's stderr writer.
+                if name.text.starts_with("__shiki_dbg_v") {
+                    return None;
+                }
                 if name.text == "_" {
                     let r = self.expr(value)?;
                     self.done(r);
@@ -5119,6 +5162,8 @@ pub(super) fn sort_by_compiled(
         _ => None,
     };
     match xs {
+        // Rare enough to leave to the evaluator's comparisons.
+        Buffer::Nullable(_) => None,
         Buffer::Packed(p) => {
             let sample = p.kind.value(p.data[0]);
             let sample_args = [sample.clone(), sample];

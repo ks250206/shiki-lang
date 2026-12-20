@@ -180,6 +180,10 @@ fn check_with(
                     Op::Perform(op, args)
                         if program.program().operations[op.0].item.name == "Cli.exit"
                             && args.len() == 1 => {}
+                    Op::Perform(op, args)
+                        if program.program().operations[op.0].item.name == "$dbg"
+                            && matches!(args.len(), 1 | 2)
+                            && i.result.ty == IrTy::Unit => {}
                     Op::Perform(_, args) if args.len() != 1 || i.result.ty != IrTy::Unit => {
                         return Err(reject(i.result.span, "native perform"));
                     }
@@ -636,6 +640,11 @@ fn emit_verified_object(
         return Err(reject(sig.item.span, "main parameters"));
     }
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
+    // Only native objects import the scheduler. In-process JITs execute
+    // the same verified kernels with the ordinary direct call convention.
+    if !bootstrap && core.functions.iter().any(ir::core::Function::parallel_leaf) {
+        import(&mut m, "shiki_rt_parallel")?;
+    }
     let generated = generate_internal(&mut m, verified, config, rc_elision, bootstrap, loop_mode)?;
     if let Some(text) = clif {
         text.push_str(&generated.clif);

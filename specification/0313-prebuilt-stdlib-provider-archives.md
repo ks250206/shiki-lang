@@ -69,6 +69,7 @@ Wasm オブジェクトのアーカイブは WASI Preview 1 の libc と最終�
 | exact | `new(interval,lo,hi)`、`add/sub/mul/div(interval,lo1,hi1,lo2,hi2)` は有限の binary64 端点を取り、外向きに丸めた JSON 配列 `[lo,hi]` を返す。逆順の端点、0 を含む除数区間、有限値で囲めない結果はエラー。 |
 | formats | `parse(format,text)` は json・toml・yaml を共通の JSON 値に変換する。キーを再帰的にソートした空白なしの UTF-8 JSON を用いる。`serialize(format,json)` は逆方向。対象形式で表現できる値を使う。入力・出力は各 4 MiB まで。YAML は単一文書、深さ 48、262144 ノードまで。アンカー・別名・マージキー・非有限数を拒否。TOML は非有限数と日時型を拒否し、日時は引用符付き文字列で渡す。コメントや元のレイアウトは保持しない。 |
 | binary | `encode(label,text)` と `decode(label,bytes)` は encoding_rs のラベルを使用。UTF-8、Shift_JIS、EUC-JP、ISO-2022-JP、UTF-16LE/BE、Windows-1252 など。BOM の付加・除去や不正データの置換は行わない。 |
+| binary | `std.bytes` 用に `latin1-strict`（C1 制御文字を保持）、`base64`（パディングあり）、`base64url`（パディングなし）、`f32be`、`f32le`、`f64be`、`f64le` にも対応。`encode` は文字列をバイト列に、`decode` はバイト列を文字列に変換する。浮動小数点数は十進文字列と IEEE 754 バイト列を相互変換する。 |
 
 ## リンク検証
 

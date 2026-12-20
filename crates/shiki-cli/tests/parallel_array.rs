@@ -1,0 +1,640 @@
+//! ADR 0327. Exercise actual command routes, including the embedded frontend.
+use std::process::{Command, Output};
+
+fn command(stage0: bool) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cmd.env("RUSTC", "/nonexistent/rustc")
+        .env("CARGO", "/nonexistent/cargo")
+        .env("SHIKI_EXCERPT", "1");
+    if stage0 {
+        cmd.env("SHIKI_FRONTEND", "stage0");
+    } else {
+        cmd.env_remove("SHIKI_FRONTEND");
+    }
+    cmd
+}
+
+fn invoke(source: &str, args: &[&str]) -> Output {
+    frontend(source, args, false)
+}
+
+fn frontend(source: &str, args: &[&str], stage0: bool) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    std::fs::write(&path, source).unwrap();
+    command(stage0).args(args).arg(path).output().unwrap()
+}
+
+const SHADOW: &str = r#"struct Parallel { n: Int }
+impl Parallel { fn map(xs: Array[Int], f: fn(Int) -> Int) -> Int { f(xs.len()) } }
+fn main() effects { Console } { println(Parallel.map([1, 2, 3], fn(x) { x * 10 })) }
+"#;
+
+#[test]
+fn namespace_respects_types_imports_and_bindings() {
+    let enumeration = r#"enum Parallel { One, Two }
+impl Parallel {
+  fn filter(x: Int) -> Int { x + 1 }
+  fn reduce() -> Int { 4 }
+}
+fn main() effects { Console } { println(Parallel.filter(Parallel.reduce())) }
+"#;
+    let local = r#"struct Receiver { n: Int }
+impl Receiver { fn map(self: Receiver, x: Int) -> Int { x + self.n } }
+fn main() effects { Console } {
+  let Parallel = Receiver { n: Parallel.map([12], fn(x) { x * 2 })[0] }
+  println(Parallel.map(6))
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.shiki");
+    std::fs::write(
+        dir.path().join("helper.shiki"),
+        "module helper\npub struct Parallel { n: Int }\nimpl Parallel { pub fn map(x: Int) -> Int { x + 1 } }\npub fn map(x: Int) -> Int { x + 2 }\n",
+    ).unwrap();
+    for stage0 in [true, false] {
+        assert_eq!(success(frontend(SHADOW, &["run"], stage0)), b"30\n");
+        let missing = SHADOW
+            .lines()
+            .filter(|line| !line.starts_with("impl "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = frontend(&missing, &["check"], stage0);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("Parallel"));
+        assert_eq!(success(frontend(enumeration, &["run"], stage0)), b"5\n");
+        assert_eq!(success(frontend(local, &["run"], stage0)), b"30\n");
+        for (import, expected) in [("helper.{Parallel}", "6\n"), ("helper as Parallel", "7\n")] {
+            std::fs::write(&entry, format!("import {import}\nfn main() effects {{ Console }} {{ println(Parallel.map(5)) }}\n")).unwrap();
+            let out = command(stage0).arg("run").arg(&entry).output().unwrap();
+            assert_eq!(success(out), expected.as_bytes());
+        }
+    }
+}
+
+#[test]
+#[ignore = "wall-clock regression check for a release build on a multi-CPU host"]
+fn interpreter_worker_stack_headroom() {
+    if cfg!(debug_assertions) || std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return;
+    }
+    // The array allocation keeps this callback on the general evaluator path.
+    let source = r#"fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<65536 { xs = xs.push(i) }
+  let ys = xs.par_map(fn(i) {
+    let pair = [i, i + 1]
+    pair[1]
+  })
+  println(ys[65535])
+}
+"#;
+    let start = std::time::Instant::now();
+    assert_eq!(
+        success(invoke(source, &["run", "--target", "interpreter"])),
+        b"65536\n"
+    );
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+}
+
+const PROGRAM: &str = r#"
+fn compute(xs: Array[Int]) -> Int {
+  let bias = 1
+  let ys = xs.par_map(fn(x) { x + bias }).par_filter(fn(x) { x % 2 == 0 })
+  ys.par_reduce(7, fn(a, b) { a - b })
+}
+fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  println(compute(xs))
+  for i in 0..<10001 {
+    xs = xs.push(i)
+    if i == 0 || i == 16 { println(compute(xs)) }
+  }
+  println(compute(xs))
+  let mut words: Array[String] = []
+  for i in 0..<513 { words = words.push("x") }
+  println(words.par_reduce("!", fn(a, b) { a + "(" + b + ")" }))
+  println(Parallel.reduce(Parallel.filter(Parallel.map([2, 5, 4], fn(x) { x * 2 }), fn(x) { x > 5 }), 0, fn(a, b) { a * 10 + b }))
+}
+"#;
+
+fn verify(target: &[&str]) {
+    let output = invoke(PROGRAM, target);
+    assert!(
+        output.status.success(),
+        "{target:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let leaf = format!("x{}", "(x)".repeat(255));
+    let expected = format!("7\n7\n75\n1214527\n!({leaf}({leaf})(x))\n108\n");
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
+fn ordered_and_fixed_tree() {
+    verify(&["run"]);
+}
+
+#[test]
+fn host_test_and_named_callback() {
+    let out = invoke(
+        r#"
+fn twice(x: Int) -> Int { x * 2 }
+
+@test
+fn array_test() {
+  assert [3, 2, 1].par_map(twice) == [6, 4, 2]
+}
+"#,
+        &["test"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn parallel_diagnostics() {
+    for (body, code) in [
+        ("xs.par_map(fn(x) { println(x)\nx })", "SHK-E001"),
+        ("xs.par_map(fn(x) { let v = cell\nx })", "SHK-T007"),
+        ("xs.par_map(fn(x) { cell })", "SHK-T007"),
+    ] {
+        let source = format!(
+            "fn f(xs: Array[Int]) effects {{ State, Console }} {{\nlet cell = Cell.new(1)\nlet result = {body}\n}}"
+        );
+        let out = invoke(&source, &["check"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(code),
+            "{body}: {error}"
+        );
+    }
+}
+
+// Both sites trap with SHK-R002. The source location distinguishes
+// element 2 from element 4 and all the later, independently failing leaves.
+const TRAP: &str = r#"fn main() effects { Console } {
+  let mut xs = [10, 20, 0, 30, 0]
+  let mut indices: Array[Int] = []
+  for i in 0..<4096 {
+    indices = indices.push(i)
+    if i >= 5 { xs = xs.push(0) }
+  }
+  let ys = indices.par_map(fn(i) {
+    if i >= 4 { return 200 / xs[i] }
+    100 / xs[i]
+  })
+  println(ys.len())
+}
+"#;
+
+fn trap(target: &[&str]) {
+    let output = invoke(TRAP, target);
+    let error = String::from_utf8_lossy(&output.stderr);
+    let line = TRAP.lines().position(|s| s.contains("100 / xs")).unwrap() + 1;
+    assert!(
+        !output.status.success()
+            && error.contains("SHK-R002")
+            && error.contains(&format!(":{line}:5:")),
+        "{target:?}: {error}"
+    );
+}
+
+#[test]
+fn earliest_trap() {
+    for _ in 0..3 {
+        trap(&["run"]);
+    }
+}
+
+const CAPTURED_ARRAYS: &str = r#"fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<4097 { xs = xs.push(i) }
+  let shared = [10, 20]
+  let rows = [[1, 2, 3], [4, 5]]
+  let ys = xs.par_map(fn(i) {
+    let mut local = shared
+    local = local.push(i)
+    let row = rows[i % 2].par_map(fn(x) { x + i })
+    local[2] + row[0]
+  })
+  println(ys[0])
+  println(ys[4096])
+  println(shared.len())
+}
+"#;
+
+#[test]
+#[ignore = "requires Node and the WASI and native toolchains"]
+fn cross_target() {
+    verify(&["run", "--target", "js", "--pipeline", "legacy"]);
+    for name in ["interpreter", "native", "jit", "js", "wasm", "wasm-gc"] {
+        let args = ["run", "--target", name];
+        verify(&args);
+        trap(&args);
+        assert_eq!(success(invoke(BOXED, &args)), b"42\n8\n");
+        assert_eq!(success(invoke(CAPTURED_ARRAYS, &args)), b"1\n8193\n2\n");
+        assert_eq!(success(invoke(SIMD_CALLBACK, &args)), b"28\n");
+        let out = invoke(RACE, &args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("SHK-R002") && error.contains(":9:14:"),
+            "{name}: {error}"
+        );
+    }
+}
+
+const SIMD_CALLBACK: &str = r#"fn main() effects { Console } {
+  let xs = Parallel.map([2, 3, 4], fn(x) { Simd.splat[Int, 4](x).reduce_add() })
+  println(xs.par_filter(fn(x) { x > 8 }).par_reduce(0, fn(a, b) { a + b }))
+}
+"#;
+
+const GENERIC: &str = r#"fn par_id[T: Send](xs: Array[T]) -> Array[T] { xs.par_map(fn(x) { x }) }
+fn main() effects { Console } { println(par_id([3, 7])[1]) }
+"#;
+
+const BOXED: &str = r#"struct Boxed { v: Int }
+impl Boxed {
+  fn par_map(self: Boxed, f: fn(Int) -> Int) -> Int { f(self.v) }
+}
+fn main() effects { Console } {
+  let b = Boxed { v: 41 }
+  println(b.par_map(fn(x) { x + 1 }))
+  println([4].par_map(fn(x) { x * 2 })[0])
+}
+"#;
+
+const MULTILINE: &str = r#"fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let ys = xs
+    .par_map(fn(x) { x + 1 })
+    .par_filter(fn(x) { x > 0 })
+  let z = 1 / 0
+  println(z + ys.len())
+}
+"#;
+
+const AFFINE_CAPTURE: &str = r#"affine struct Tok { id: Int }
+fn consume(t: Tok) -> Int { t.id }
+fn f(xs: Array[Int]) -> Array[Int] {
+  let t = Tok { id: 1 }
+  xs.par_map(fn(x) { consume(t) + x })
+}
+"#;
+
+const AFFINE_RESULT: &str = r#"affine struct Tok { id: Int }
+fn f(xs: Array[Int]) -> Array[Tok] {
+  xs.par_map(fn(x) { Tok { id: x } })
+}
+"#;
+
+const BAD_CAPTURES: &str = r#"fn f(xs: Array[Int]) effects { State } {
+  let cell = Cell.new(1)
+  let a = xs.par_map(fn(x) { let c = cell
+    x })
+  let b = xs.par_filter(fn(x) { let d = cell
+    x > 0 })
+}
+"#;
+
+const RACE: &str = r#"fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<512 { xs = xs.push(i) }
+  let ys = xs.par_map(fn(i) {
+    if i == 256 { return 200 / (i - 256) }
+    if i == 0 {
+      let mut k = 0
+      while k < 200000 { k += 1 }
+      return 100 / (k - 200000)
+    }
+    i
+  })
+  println(ys.len())
+}
+"#;
+
+fn success(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn transfer_bounds_and_affinity() {
+    for stage0 in [true, false] {
+        for source in [AFFINE_CAPTURE, AFFINE_RESULT] {
+            let out = frontend(source, &["check"], stage0);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains("SHK-T013"),
+                "{error}"
+            );
+        }
+        success(frontend(GENERIC, &["check"], stage0));
+        assert_eq!(success(frontend(GENERIC, &["run"], stage0)), b"7\n");
+    }
+}
+
+#[test]
+fn all_reports_each_non_send_capture() {
+    let out = invoke(BAD_CAPTURES, &["check", "--all"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert_eq!(error.matches("SHK-T007").count(), 2, "{error}");
+}
+
+#[test]
+fn all_checks_parallel_captures_alongside_simd_lane_counts() {
+    for lanes in [3, 4] {
+        let source = format!("{BAD_CAPTURES}fn lanes() {{ let v = Simd.splat[Int, {lanes}](42) }}");
+        let out = invoke(&source, &["check", "--all"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert_eq!(error.matches("SHK-T007").count(), 2, "{error}");
+        assert_eq!(error.contains("power of two"), lanes == 3, "{error}");
+    }
+}
+
+#[test]
+fn all_combines_effect_and_transfer_diagnostics() {
+    let source = r#"async fn later(x: Int) -> Int effects { Async } { x }
+affine struct Tok { id: Int }
+fn f(xs: Array[Int]) effects { State, Console } {
+  let cell = Cell.new(1)
+  let a = xs.par_map(fn(x) { let c = cell
+    x })
+  let b = xs.par_filter(fn(x) { println(x)
+    x > 0 })
+  let c = xs.par_map(fn(x) { Tok { id: x } })
+}
+fn bad_tail(xs: Array[Int]) -> Array[Int] {
+  xs.par_map(fn(x) { later(x) })
+}
+"#;
+    let out = invoke(source, &["check", "--all"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    for code in ["SHK-T007", "SHK-E001", "SHK-T013", "SHK-E002"] {
+        assert_eq!(error.matches(code).count(), 1, "{error}");
+    }
+}
+
+#[test]
+fn shadowed_item_does_not_hide_captures() {
+    let source = r#"fn run(x: Int) -> Int { x }
+fn f(xs: Array[Int]) effects { State } {
+  let cell = Cell.new(1)
+  let run = fn(x: Int) { let captured = cell
+    x }
+  let ys = xs.par_map(run)
+}
+"#;
+    for stage0 in [true, false] {
+        let out = frontend(source, &["check"], stage0);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("SHK-T007"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn namespace_in_generic_defaults_and_impls() {
+    let source = r#"const PRIMES: Array[Int] = [2, 3, 5, 7]
+struct Picker {}
+trait Pick[T] {
+  fn pick(self: Self, i: Int, d: T) -> (Int, T) { (Parallel.map(PRIMES, fn(x) { x + 1 })[i], d) }
+}
+impl Pick[Int] for Picker {}
+impl Pick[String] for Picker {}
+impl Picker {
+  fn total(self: Picker) -> Int { Parallel.reduce(PRIMES, 0, fn(a, b) { a + b }) }
+}
+fn main() effects { Console } {
+  let p = Picker {}
+  println(Pick[Int].pick(p, 1, 10))
+  println(Pick[String].pick(p, 2, "ok"))
+  println(p.total())
+}
+"#;
+    for stage0 in [true, false] {
+        assert_eq!(
+            success(frontend(source, &["run"], stage0)),
+            b"(4, 10)\n(6, \"ok\")\n17\n"
+        );
+    }
+}
+
+#[test]
+fn receiver_resolution_and_user_spans() {
+    for stage0 in [true, false] {
+        assert_eq!(success(frontend(BOXED, &["run"], stage0)), b"42\n8\n");
+        let text = frontend(MULTILINE, &["run"], stage0);
+        let message = String::from_utf8_lossy(&text.stderr);
+        assert!(
+            message.contains("let z = 1 / 0") && !message.contains("__shiki_par_"),
+            "{message}"
+        );
+        let out = frontend(MULTILINE, &["run", "--format=json"], stage0);
+        let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(!out.status.success());
+        assert_eq!(d["code"], "SHK-R002");
+        assert_eq!(d["line"], 6);
+        assert_eq!(d["column"], 11);
+        assert_eq!(d["span"]["startByte"], MULTILINE.find("1 / 0").unwrap());
+        assert!(!d.to_string().contains("__shiki_par_"));
+    }
+}
+
+#[test]
+fn native_workers_join_before_propagating_the_first_trap() {
+    use object::Object;
+    #[cfg(unix)]
+    use object::ObjectSymbol;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("race.shiki");
+    let app = dir.path().join("race.exe");
+    std::fs::write(&entry, RACE).unwrap();
+    success(
+        command(false)
+            .arg("build")
+            .arg(&entry)
+            .args(["--target", "native", "-o"])
+            .arg(&app)
+            .output()
+            .unwrap(),
+    );
+    let bytes = std::fs::read(&app).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    #[cfg(unix)]
+    assert!(
+        file.symbols()
+            .chain(file.dynamic_symbols())
+            .any(|s| s.name().is_ok_and(|n| n.contains("pthread_create")))
+    );
+    #[cfg(windows)]
+    assert!(
+        file.imports()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s.name(), b"_beginthreadex" | b"WaitForMultipleObjects"))
+    );
+    for _ in 0..5 {
+        let out = Command::new(&app)
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .env("SHIKI_BACKTRACE", "full")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && error.contains("race.shiki:9:14: error[SHK-R002]")
+                && error.contains("stack backtrace:"),
+            "{error}"
+        );
+        let (allocated, freed) = error
+            .lines()
+            .find_map(|line| line.strip_prefix("alloc_count="))
+            .and_then(|line| line.split_once(" free_count="))
+            .unwrap_or_else(|| panic!("{error}"));
+        assert_ne!(allocated, "0", "{error}");
+        assert_eq!(allocated, freed, "{error}");
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            assert!(error.contains("parallel_workers=2"), "{error}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Wasmtime, Node and a native C compiler"]
+fn generic_cross_target() {
+    for stage0 in [true, false] {
+        for target in ["interpreter", "native", "jit", "js", "wasm", "wasm-gc"] {
+            let args = ["run", "--target", target];
+            assert_eq!(success(frontend(SHADOW, &args, stage0)), b"30\n");
+            assert_eq!(success(frontend(GENERIC, &args, stage0)), b"7\n");
+            let out = frontend(MULTILINE, &args, stage0);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains("SHK-R002") && error.contains(":6:11:"),
+                "{target} {stage0}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an embedded compiler or SHIKI_STAGE2_BIN"]
+fn stage2_direct_builds() {
+    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+        eprintln!("skipping direct builds because Stage 2 is unavailable");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.shiki");
+    std::fs::write(&entry, PROGRAM).unwrap();
+    let request = |source: &str| -> serde_json::Value {
+        let bytes = success(invoke(
+            source,
+            &["build", "--target", "native", "--emit", "core-json"],
+        ));
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let small = request(GENERIC);
+    assert_eq!(
+        small["sources"][1][1],
+        shiki_interpreter::ir::prelude::PARALLEL
+    );
+    let mixed = request(
+        "fn main() effects { Console } { println([1, 2].par_map(fn(x) { x + 1 }).reverse()) }",
+    );
+    assert_eq!(mixed["sources"].as_array().unwrap().len(), 2);
+    // The full user prelude includes the interpolation helpers (ADR 0318).
+    // A retry must replace the small kernels with the ordinary full source.
+    let collections = request("fn main() effects { Console } { println([1, 2].reverse()) }");
+    assert_eq!(mixed["sources"][1], collections["sources"][1]);
+    let format = mixed["sources"][1][1]
+        .as_str()
+        .unwrap()
+        .strip_prefix(shiki_interpreter::ir::prelude::SOURCE)
+        .expect("full collection and parallel prelude");
+    assert!(format.starts_with("\npub fn format_zero("));
+    let core = String::from_utf8(success(
+        command(false)
+            .arg("build")
+            .arg(&entry)
+            .args(["--target", "native", "--emit", "core"])
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    for method in ["map", "filter", "reduce", "partials"] {
+        assert!(
+            core.contains(&format!("<prelude>::array_par_{method}")),
+            "{method}"
+        );
+    }
+    for (target, name) in [
+        ("native", "app.exe"),
+        ("wasm", "app.wasm"),
+        ("wasm-gc", "gc.wasm"),
+        ("js", "app.mjs"),
+    ] {
+        let output = dir.path().join(name);
+        success(
+            command(false)
+                .arg("build")
+                .arg(&entry)
+                .args(["--target", target, "-o"])
+                .arg(&output)
+                .output()
+                .unwrap(),
+        );
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(!bytes.is_empty());
+        if target.starts_with("wasm") {
+            assert!(bytes.starts_with(b"\0asm"));
+            assert!(!bytes.windows(12).any(|s| s == b"SHIKI_BUNDLE"));
+        }
+    }
+    verify(&["run", "--target", "jit"]);
+}
+
+#[test]
+fn native_simd_callback_reloads_scalars_and_releases_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.shiki");
+    let app = dir.path().join("app.exe");
+    std::fs::write(&entry, SIMD_CALLBACK).unwrap();
+    success(
+        command(false)
+            .arg("build")
+            .arg(&entry)
+            .args(["--target", "native", "-o"])
+            .arg(&app)
+            .output()
+            .unwrap(),
+    );
+    let out = Command::new(app)
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"28\n");
+    let error = String::from_utf8_lossy(&out.stderr);
+    let (alloc, free) = error
+        .lines()
+        .find_map(|line| line.strip_prefix("alloc_count="))
+        .and_then(|line| line.split_once(" free_count="))
+        .unwrap_or_else(|| panic!("{error}"));
+    assert_ne!(alloc, "0");
+    assert_eq!(alloc, free, "{error}");
+}

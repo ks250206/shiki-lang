@@ -155,7 +155,7 @@ impl<'a> Machine<'a> {
                     Unary(op, value) if op == "yield" => {
                         return vm.expr(value, &mut self.env).map(Some);
                     }
-                    Block(stmts, tail) => {
+                    Block(stmts, tail) if crate::debug_block(&e.kind).is_none() => {
                         self.scope(ScopeFrame::new());
                         self.frames.push(Frame::Block(stmts, tail.as_deref()));
                     }

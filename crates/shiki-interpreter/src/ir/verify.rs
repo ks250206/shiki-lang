@@ -809,7 +809,7 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                         self.use_value(b, position, v);
                     }
                 }
-                if self.effect_known(*op) {
+                if self.effect_known(*op) && self.program.operations[op.0].item.name != "$dbg" {
                     self.declared_by_caller(*op);
                 }
             }

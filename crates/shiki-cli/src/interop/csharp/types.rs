@@ -5,7 +5,24 @@ use super::*;
 pub(super) fn composite(ty: &Ty) -> bool {
     match ty {
         Ty::Array(t) => !matches!(**t, Ty::Int | Ty::F64 | Ty::Narrow(Dtype::F32)),
-        Ty::Named(..) | Ty::Option(_) | Ty::Result(..) => true,
+        Ty::Fixed(_)
+        | Ty::Narrow(Dtype::F16 | Dtype::BF16)
+        | Ty::Map(..)
+        | Ty::Set(_)
+        | Ty::Named(..)
+        | Ty::Option(_)
+        | Ty::Result(..) => true,
+        _ => false,
+    }
+}
+
+// The wire ABI also uses byte buffers for value types such as ValueTuple.
+pub(super) fn is_reference_type(ty: &Ty) -> bool {
+    match ty {
+        Ty::String | Ty::Array(_) | Ty::Map(..) | Ty::Set(_) | Ty::Option(_) | Ty::Result(..) => {
+            true
+        }
+        Ty::Named(name, _) => name != TUPLE,
         _ => false,
     }
 }
@@ -15,12 +32,26 @@ pub(super) fn managed(ty: &Ty) -> String {
         Ty::Unit => "Unit".into(),
         Ty::Int => "long".into(),
         Ty::F64 => "double".into(),
-        Ty::Narrow(Dtype::F32) => "float".into(),
+        Ty::Fixed(w) => match w {
+            Width::I8 => "sbyte",
+            Width::I16 => "short",
+            Width::I32 => "int",
+            Width::I128 => "global::System.Int128",
+            Width::U8 => "byte",
+            Width::U16 => "ushort",
+            Width::U32 => "uint",
+            Width::U64 => "ulong",
+            Width::U128 => "global::System.UInt128",
+        }
+        .into(),
+        Ty::Named(n, ts) if n == TUPLE => tuple(ts, managed),
+        Ty::Map(k, v) => format!("({}, {})[]", managed(k), managed(v)),
+        Ty::Narrow(_) => "float".into(),
         Ty::Bool => "bool".into(),
         Ty::Char => "Rune".into(),
         Ty::String => "string".into(),
-        Ty::Named(name, _) => local(name).into(),
-        Ty::Array(t) => format!("{}[]", managed(t)),
+        Ty::Named(name, _) => local(name),
+        Ty::Set(t) | Ty::Array(t) => format!("{}[]", managed(t)),
         Ty::Option(t) => format!("Option<{}>", managed(t)),
         Ty::Result(ok, err) => format!("Result<{}, {}>", managed(ok), managed(err)),
         _ => unreachable!("validated composite"),
@@ -190,7 +221,18 @@ impl Codecs {
         match ty {
             Ty::Int => scalar("ReadInt64"),
             Ty::F64 => scalar("ReadDouble"),
-            Ty::Narrow(Dtype::F32) => scalar("ReadSingle"),
+            Ty::Fixed(Width::I128 | Width::U128) => (
+                "w.Write(unchecked((ulong)v)); w.Write(unchecked((ulong)(v >> 64)));".into(),
+                format!("unchecked(({name})r.ReadUInt64() | (({name})r.ReadUInt64() << 64))"),
+            ),
+            Ty::Fixed(Width::I8) => scalar("ReadSByte"),
+            Ty::Fixed(Width::U8) => scalar("ReadByte"),
+            Ty::Fixed(w) => scalar(&format!(
+                "Read{}Int{}",
+                if w.suffix().starts_with('u') { "U" } else { "" },
+                &w.suffix()[1..]
+            )),
+            Ty::Narrow(_) => scalar("ReadSingle"),
             Ty::Bool => scalar("ReadBoolean"),
             Ty::Char => (
                 "w.Write((uint)v.Value);".into(),
@@ -201,7 +243,24 @@ impl Codecs {
                 format!("{check} var b = Utf8.GetBytes(v); w.Write((uint)b.Length); w.Write(b);"),
                 "Utf8.GetString(r.ReadBytes(checked((int)r.ReadUInt32())))".into(),
             ),
-            Ty::Array(t) => {
+            Ty::Named(n, ts) if n == TUPLE => {
+                let mut write = String::new();
+                let mut read = Vec::new();
+                for (i, t) in ts.iter().enumerate() {
+                    let id = self.id(t);
+                    write!(write, "Write{id}(w, v.Item{}); ", i + 1).unwrap();
+                    read.push(format!("Read{id}(r)"));
+                }
+                (write, format!("({})", read.join(", ")))
+            }
+            Ty::Map(k, v) => self.codec(
+                &Ty::Array(Box::new(Ty::Named(
+                    TUPLE.into(),
+                    vec![*k.clone(), *v.clone()],
+                ))),
+                defs,
+            ),
+            Ty::Set(t) | Ty::Array(t) => {
                 let id = self.id(t);
                 (
                     format!(

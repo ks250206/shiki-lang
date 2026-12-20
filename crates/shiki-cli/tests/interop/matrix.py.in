@@ -1,0 +1,34 @@
+import math
+import matrix as m
+
+bits = [8, 16, 32, 64, 128]
+lo = tuple([-(1 << (b-1)) for b in bits] + [0]*5)
+hi = tuple([(1 << (b-1))-1 for b in bits] + [(1 << b)-1 for b in bits])
+for row, delta in [(lo, -1), (hi, 1)]:
+    assert m.widths(row) == row
+    for i in range(10):
+        try:
+            m.widths(row[:i] + (row[i]+delta,) + row[i+1:])
+        except (TypeError, OverflowError):
+            continue
+        raise AssertionError(i)
+for bad in [True, 1.0, -1, 256]:
+    try:
+        m.byte(bad)
+    except (TypeError, OverflowError):
+        continue
+    raise AssertionError(bad)
+assert m.wide(lo[4]) == lo[4] and m.unsigned(hi[9]) == hi[9]
+assert m.halves((1.0+2**-11, 1.0+2**-8)) == (1.0, 1.0)
+assert m.halves((1.0+2**-11+2**-40, 1.0+2**-8+2**-40)) == (1.0+2**-10, 1.0+2**-7)
+assert m.halves((2**-24, 2**-133)) == (2**-24, 2**-133)
+assert all(math.isnan(v) for v in m.halves((math.nan, math.nan)))
+assert m.halves((math.inf, -math.inf)) == (math.inf, -math.inf)
+assert all(math.copysign(1, v) == -1 for v in m.halves((-0.0, -0.0)))
+packet = m.Packet([(-1, (1.5, 2.0))], [("g", ([2, 2, 1], hi[9]))])
+out = m.relay(m.Ok(m.Some(m.Message.Data(packet))))
+assert out.value.value.values[0].groups == [("g", ([1, 2], hi[9]))]
+for x in [m.Err((-1, "error")), m.Ok(m.Some(m.Message.Pair((255, hi[8]))))]:
+    assert m.relay(x) == x
+x = m.Ok(m.Some(m.Message.Label(m.MessageLabel("k", (-128, 255)))))
+assert m.relay(x) == x

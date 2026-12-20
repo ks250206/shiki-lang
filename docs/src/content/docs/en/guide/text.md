@@ -34,6 +34,27 @@ None
 2. `trim()` removes surrounding whitespace. `to_int()` reads a decimal integer with an optional leading `+` or `-`. Empty fields, digit separators and out-of-range values give `None`.
 3. `checked_add` returns the sum as an `Option[Int]`. At either [`?`](../errors/), a `None` immediately returns `None` from `total`.
 
+## String interpolation
+
+Put an expression inside `{...}` in an `f"..."` string. Shiki evaluates the fields once each, from left to right. Write `{{` and `}}` for literal braces. Ordinary and raw strings keep braces as written.
+
+```text title="interpolation.shiki"
+fn main() effects { Console } {
+  let name = "Ada"
+  let items = [2, 5]
+  let price = 3.5
+  println(f"{{{name}}} count={items.len()} sum={items[0] + items[1]}")
+  println(f"id={7:04} hex={255:x} price={price:.2f}")
+}
+```
+
+```text
+{Ada} count=2 sum=7
+id=0007 hex=ff price=3.50
+```
+
+Fields require `Display`. Add `@derive(Display)` to a struct to show its value. Use `:.2f` for two decimal places on an `F64`, `:x`, `:X`, `:o` or `:b` for integer bases, and `:>8` or `:<8` to align a value in eight columns. You can nest expressions, as in `f"outer={f"inner={name}"}"`.
+
 ## Multiline and raw strings
 
 Enclose multiline text in `"""`. Shiki drops the newline immediately after the opening delimiter, omits the line containing only the closing delimiter and removes common indentation. Raw strings such as `r"..."` preserve backslashes. Add hashes around the quotes, as in `r#"..."#`, to include double quotes in the string.

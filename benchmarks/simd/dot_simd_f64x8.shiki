@@ -1,0 +1,30 @@
+// ADR 0328 benchmark: the same dot product with Simd[F64, 8] lanes.
+fn data(n: Int, seed: Int) -> Array[F64] {
+  let mut xs: Array[F64] = []
+  for i in 0..<n {
+    xs = xs.push(((i * 7 + seed) % 13).to_f64() * 0.25)
+  }
+  xs
+}
+
+fn dot(xs: Array[F64], ys: Array[F64]) -> F64 {
+  let mut acc: Simd[F64, 8] = Simd.splat(0.0)
+  let mut i = 0
+  while i + 8 <= xs.len() {
+    let a: Simd[F64, 8] = Simd.load(xs, i)
+    let b: Simd[F64, 8] = Simd.load(ys, i)
+    acc = a.fma(b, acc)
+    i += 8
+  }
+  acc.reduce_add()
+}
+
+fn main() effects { Console } {
+  let xs = data(4096, 1)
+  let ys = data(4096, 5)
+  let mut total = 0.0
+  for r in 0..<2000 {
+    total = total + dot(xs, ys)
+  }
+  println(total)
+}

@@ -86,6 +86,24 @@ typedef struct {
   U ids[];
 } Site;
 
+// Parallel programs share immutable payloads only. Every worker owns its
+// slots and pins shared headers. An in-place update still requires the
+// unique owner, including when a callback returns an input or a capture.
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+#include <intrin.h>
+#define inc_ref(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
+#define dec_ref(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
+#define unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
+#elif defined(SHIKI_PARALLEL)
+#define inc_ref(h) __atomic_add_fetch(&(h)->strong, 1, __ATOMIC_RELAXED)
+#define dec_ref(h) __atomic_sub_fetch(&(h)->strong, 1, __ATOMIC_ACQ_REL)
+#define unique(h) (__atomic_load_n(&(h)->strong, __ATOMIC_ACQUIRE) == 1)
+#else
+#define inc_ref(h) (++(h)->strong)
+#define dec_ref(h) (--(h)->strong)
+#define unique(h) ((h)->strong == 1)
+#endif
+
 static Slot take(Slot *src) {
   Slot v = *src;
   memset(src, 0, sizeof(*src));
@@ -94,7 +112,7 @@ static Slot take(Slot *src) {
 static Slot retain(Frame *f, Slot v) {
   v.borrowed = 0;
   if (v.owner) {
-    ++v.owner->strong;
+    inc_ref(v.owner);
     if (f->counts)
       ++f->counts->retain_count;
   }
@@ -105,7 +123,7 @@ static void release(Frame *f, Slot *v) {
   if (h && f->counts)
     ++f->counts->release_count;
   memset(v, 0, sizeof(*v));
-  if (!h || --h->strong)
+  if (!h || dec_ref(h))
     return;
   while (h) {
     Header *next = h->pending;
@@ -113,7 +131,7 @@ static void release(Frame *f, Slot *v) {
       Header *child = h->fields[i - 1].owner;
       if (child && f->counts)
         ++f->counts->release_count;
-      if (child && !--child->strong) {
+      if (child && !dec_ref(child)) {
         child->pending = next;
         next = child;
       }
