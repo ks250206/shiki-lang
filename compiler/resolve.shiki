@@ -318,7 +318,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
         Syntax.Expr(ExprKind.Var(v)) => (v.text, n.text, Span { start: v.span.start, end: n.span.end }, 1),
         _ => continue,
       },
-      Syntax.Expr(ExprKind.Call(n)) => match n.text.split_once(".") {
+      Syntax.Expr(ExprKind.Call(n)) => match n.text.split_once(if n.text.contains("@") { "@" } else { "." }) {
         // Uppercase members may be shared variant tags, also keyed by @.
         Some((v, member)) if member.get(0).is_some_and(fn(c: Char) { !c.is_uppercase() }) => (v, member, n.span, 0),
         _ => continue,

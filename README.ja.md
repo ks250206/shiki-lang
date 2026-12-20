@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[0.8.0 のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[0.9.0 のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
 

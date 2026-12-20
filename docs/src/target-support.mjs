@@ -266,7 +266,13 @@ const MODULE_OVERRIDES = {
   i18n: cargoFeatureModule('calendar'),
   signal: cargoFeatureModule('calendar'),
   plot: cargoFeatureModule('plot', {
-    js: no('未対応（Plot.* SVG/PNG/PDF レンダリングは JS ターゲット未実装）', 'Unsupported (Plot.* rendering builtins are not lowered to JS)'),
+    js: partial('Scene の構築と SVG 出力に対応', 'Scene construction and SVG output are supported.'),
+    wasm_gc: partial('Scene の構築と SVG 出力に対応', 'Scene construction and SVG output are supported.'),
+  }),
+  'plot.export': purePortable({
+    js: partial('形式の選択に対応。バイナリ出力はホスト機能に依存します。', 'Format selection works. Binary output requires host codecs.'),
+    wasm_gc: partial('形式の選択に対応。バイナリ出力はホスト機能に依存します。', 'Format selection works. Binary output requires host codecs.'),
+    wasm: partial('バイナリ出力はホスト機能に依存します。', 'Binary output requires host codecs.'),
   }),
   xps: cargoFeatureModule('plot', {
     js: partial('一部対応（ピークフィッティング・バックグラウンド除去は動作。Plot 描画は JS 未実装）', 'Partial (peak fitting & background subtraction work; Plot rendering unsupported on JS)'),

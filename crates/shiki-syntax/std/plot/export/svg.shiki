@@ -268,7 +268,29 @@ fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
       },
     }
     if s.fill == "none" { continue }
-    spans = spans.push(Span { text: value, size: s.size, bold: s.weight, italic: s.italic, ink: color_value(s.fill, s.fa * s.alpha)?, rise: -s.dy })
+    let span = Span { text: value, size: s.size, bold: s.weight, italic: s.italic, ink: color_value(s.fill, s.fa * s.alpha)?, rise: -s.dy }
+    // Plate Sans lacks U+207B. Imported journal axes spell inverse units
+    // with Unicode exponents. Keep their signs and digits on one baseline.
+    if !value.contains("⁻") {
+      spans = spans.push(span)
+      continue
+    }
+    let chars = value.chars().collect()
+    let mut plain = ""
+    let mut i = 0
+    while i < chars.len() {
+      if chars[i] == '⁻' && i + 1 < chars.len() && (chars[i + 1] == '¹' || chars[i + 1] == '²') {
+        if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
+        plain = ""
+        let power = if chars[i + 1] == '¹' { "−1" } else { "−2" }
+        spans = spans.push(Span { text: power, size: span.size * 0.72, rise: span.rise + span.size * 0.36, ..span })
+        i += 2
+      } else {
+        plain += chars[i].to_string()
+        i += 1
+      }
+    }
+    if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
   }
   Ok(plot.Label(Text { transform, font: style.font, anchor: style.anchor, spans }))
 }

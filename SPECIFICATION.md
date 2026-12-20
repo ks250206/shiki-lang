@@ -566,6 +566,9 @@ fn main() effects { Console } {
 
 ### 8.3 Array / Tensor / GPU
 
+- `Bytes` は不変のバイト列で、`ByteBuf` で連結・編集する。`Bytes.from_utf8(text)` で符号化し、`b.to_utf8()` で検証して復号する。従来の `Array[Int]` との変換では各値を 0〜255 に制限する（[ADR 0342](specification/0342-dense-bytes-unified-image-and-rgba.md)）。
+- `Array[F32]` は単精度、通常の `Array[Complex[F64]]` は実部・虚部の順に連続格納できる。添字とスライスの長さは要素単位で数える。`Complex.from_polar(r, theta)`、`z.sqrt()`、`z.exp()`、`z.to_polar()` などを提供する。単位や微分情報を持つ値は情報を保持する。
+- `Matrix`、`NDArray`、`Tensor` は連続した行優先データを `as_slice()` で共有できる。変更時には共有元を保持する。非連続の配列、デバイスからの転送、型変換ではコピーを伴うことがある。`to_tensor(template)` は行数と列数を別々に照合する（[ADR 0343](specification/0343-packed-numeric-storage-and-complex-methods.md)）。
 - Vector[T,N]、Matrix[T,M,N]、Tensor[T,Shape]。Shape は型レベル Nat のリスト。動的 shape は existential/dynamic tensor と Result による検査を提供。以下の形状引数の短縮表記は仕様案。
 - DType: 整数、F16/BF16/F32/F64、complex、必要に応じ量子化型。Device: CPU、GPU backend、device id。CPU は contiguous row-major を既定、stride/transpose/view を明示。broadcast は静的計算可能なら型で、そうでなければ実行時検査。reshape は要素数一致を要求。
 - v1.9 開発版では 1 次元の FFT・逆 FFT と [単位付きの信号解析例](examples/fft/signal.shiki) を実装した。正規化、長さ、丸めの規則は [ADR 0022](specification/0022-fourier.md) に従う。
@@ -649,8 +652,9 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.proof.int, std.proof.array | `shiki prove` が証明した整数と配列の補題・ghost fn（[ADR 0094](specification/0094-verified-stdlib-contracts.md)） |
 | std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法・ステンシル・風上移流（[ADR 0090](specification/0090-fast-closures-and-stencils.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
-| std.optimize, std.gp, std.signal, std.autodiff | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)）、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
-| std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |
+| std.optimize, std.gp, std.signal | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)）、ガウス過程回帰・ベイズ最適化、信号処理、画像の平滑化と連結成分のラベル付け |
+| std.geometry | 2 次元・3 次元の凸包、回転行列、四元数、剛体変換 |
+| std.data | DataFrame、Arrow、Parquet、HDF5 |
 | std.tiff, std.parquet, std.netcdf, std.zarr | 多ページ TIFF、Parquet（std.data と std.columnar に接続）、NetCDF classic、Zarr v2/v3 の純粋な読み書き（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
 | std.msgpack, std.protobuf | MessagePack、Protocol Buffers のワイヤー形式と `.proto` スキーマ（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
 | std.geo | 緯度経度、Geohash、GeoJSON、WGS 84・GRS80 楕円体と EPSG 地図投影（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
@@ -658,8 +662,11 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.test, std.log, std.trace | testing、property test、structured log、trace |
 | std.ai, std.mcp | LLM、embedding、tool calling、MCP |
 | std.vector | ベクトル演算、厳密・HNSW 近似検索、チャンク分割、BM25、RRF（[ADR 0077](specification/0077-vector-search.md)） |
-| std.plot | 単位付き座標軸、静的な図の出力、Notebook と Playground での対話的な可視化 |
-| std.image | 画像の読み書き、色変換、リサイズ、畳み込み、Tensor 変換 |
+| std.special, std.fft | 特殊関数・Voigt 分布・直交多項式、実数・複素数の多次元 FFT、周波数軸と Hilbert 変換 |
+| std.integrate, std.autodiff | 標本列の積分（座標 x、値 y の順）、Gauss 求積、球面積分、双対数の前進モード、ヤコビ行列と疎な微分 |
+| std.plot, std.plot.export | 単位付き座標軸、論文用レイアウト、パス・テキスト・画像・クリップを保持する共通の `Scene`。用紙寸法は mm、描画座標は pt。`encode(scene, kind, dpi)` は SVG・PDF・EPS・PNG・TIFF・JPEG・BMP を `Result[bytes.Bytes, String]` で返す |
+| std.crystal, std.xps, std.eis, std.battery, std.spectroscopy | 0.9.0 で非推奨。Edition 2026 では維持し、各分野の解析は [shiki-ext/matlib](https://github.com/ks250206/shiki-ext/tree/main/matlib) に移行する（[ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md)） |
+| std.image, std.color | 共通の `Image` が Gray8・Gray16・Rgb8・Rgba8・F32 の画素形式、バイト列と DPI を保持する。`Rgba` は各成分が 0〜1 の sRGB と非乗算アルファを表す |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
 | std.learn | k-means・DBSCAN、PCA、決定木・ランダムフォレスト・勾配ブースティング（回帰・分類）、k 近傍法、混同行列・適合率・再現率・F1・ROC AUC。std.random の Rng で再現可能 |
 | std.notebook | リアクティブセル、可視化、UI widget |
@@ -999,6 +1006,17 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0339](specification/0339-prebuilt-wgpu-provider-archive.md) | 固定 WGSL カーネルの事前ビルドと GPU 単体実行ファイル |
 | [ADR 0340](specification/0340-webgpu-js-and-wasmgc-shared-wgsl.md) | JS・WasmGC の WebGPU 実行とネイティブ GPU との WGSL 共有 |
 | [ADR 0341](specification/0341-gpu-residency-fusion-and-bench.md) | GPU テンソル常駐・固定カーネル融合とベンチマーク |
+
+### Phase 11（0.9.0）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0342](specification/0342-dense-bytes-unified-image-and-rgba.md) | 密なバイト列・共通画像型と RGBA |
+| [ADR 0343](specification/0343-packed-numeric-storage-and-complex-methods.md) | 数値配列の連続格納・共有ビューと複素数演算 |
+| [ADR 0344](specification/0344-science-core-std-unification.md) | 科学計算の標準ライブラリへの統合 |
+| [ADR 0345](specification/0345-std-special-fft-integrate-autodiff.md) | 特殊関数・FFT・数値積分・前進モード自動微分 |
+| [ADR 0346](specification/0346-std-plot-scene-ir-and-export.md) | 論文図の Scene 中間表現と出力形式 |
+| [ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md) | 材料モジュールの段階廃止と shiki-ext への移行 |
 
 ## 15. 保留事項
 

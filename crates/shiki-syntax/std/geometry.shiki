@@ -50,6 +50,13 @@ pub fn bbox3(min: Vec3, max: Vec3) -> Result[BBox3, String] {
 }
 
 impl Vec2 {
+  pub fn new(x: F64, y: F64) -> Self { Vec2 { x: x, y: y } }
+  pub fn zero() -> Self { Vec2.new(0.0, 0.0) }
+  pub fn unit_x() -> Self { Vec2.new(1.0, 0.0) }
+  pub fn unit_y() -> Self { Vec2.new(0.0, 1.0) }
+  pub fn to_array(self: Self) -> Array[F64] { [self.x, self.y] }
+  pub fn approx_eq(self: Self, b: Self, rtol: F64, atol: F64) -> Bool { math.all_close(self.to_array(), b.to_array(), math.CloseOptions { rel_tol: rtol, abs_tol: atol }).unwrap_or(false) }
+  pub fn lerp(self: Self, b: Self, t: F64) -> Self { self.scale(1.0 - t).add(b.scale(t)) }
   pub fn add(self: Self, other: Self) -> Self {
     Vec2 { x: self.x + other.x, y: self.y + other.y }
   }
@@ -104,6 +111,23 @@ impl Vec2 {
 }
 
 impl Vec3 {
+  pub fn new(x: F64, y: F64, z: F64) -> Self { Vec3 { x: x, y: y, z: z } }
+  pub fn zero() -> Self { Vec3.new(0.0, 0.0, 0.0) }
+  pub fn unit_x() -> Self { Vec3.new(1.0, 0.0, 0.0) }
+  pub fn unit_y() -> Self { Vec3.new(0.0, 1.0, 0.0) }
+  pub fn unit_z() -> Self { Vec3.new(0.0, 0.0, 1.0) }
+  pub fn approx_eq(self: Self, b: Self, rtol: F64, atol: F64) -> Bool { math.all_close(self.to_array(), b.to_array(), math.CloseOptions { rel_tol: rtol, abs_tol: atol }).unwrap_or(false) }
+  pub fn lerp(self: Self, b: Self, t: F64) -> Self { self.scale(1.0 - t).add(b.scale(t)) }
+  pub fn angle(self: Self, b: Self) -> Result[F64, String] {
+    let u = self.normalize()?
+    let v = b.normalize()?
+    Ok(u.cross(v).norm().atan2(u.dot(v)))
+  }
+  pub fn project(self: Self, b: Self) -> Result[Self, String] {
+    let axis = b.normalize()?
+    Ok(axis.scale(self.dot(axis)))
+  }
+  pub fn triple_product(self: Self, b: Self, c: Self) -> F64 { self.dot(b.cross(c)) }
   pub fn to_array(self: Self) -> Array[F64] { [self.x, self.y, self.z] }
 
   pub fn add(self: Self, other: Self) -> Self {
@@ -314,27 +338,30 @@ pub fn segments_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Bool {
 
 // Andrew's monotone chain convex hull (returns vertices in counter-clockwise order).
 pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
+  convex_hull_2d(points).iter().map(fn(i: Int) { points[i] }).collect()
+}
+
+/// Counterclockwise hull indices. Keep the first input index at each location.
+pub fn convex_hull_2d(points: Array[Vec2]) -> Array[Int] {
   let n = points.len()
-  if n <= 1 {
-    return points
-  }
-  let sorted_all = points.sort_by_key(fn(p: Vec2) { p.y + 0.0 }).sort_by_key(fn(p: Vec2) { p.x + 0.0 })
-  let mut sorted: Array[Vec2] = [sorted_all[0]]
+  if n == 0 { return [] }
+  let sorted_all = (0..<n).map(fn(i: Int) { i }).collect().sort_by_key(fn(i: Int) { points[i].y + 0.0 }).sort_by_key(fn(i: Int) { points[i].x + 0.0 })
+  let mut sorted: Array[Int] = [sorted_all[0]]
   for i in 1..<sorted_all.len() {
-    let prev = sorted[sorted.len() - 1]
-    let cur = sorted_all[i]
+    let prev = points[sorted[sorted.len() - 1]]
+    let cur = points[sorted_all[i]]
     if cur.x != prev.x || cur.y != prev.y {
-      sorted = sorted.push(cur)
+      sorted = sorted.push(sorted_all[i])
     }
   }
   let m = sorted.len()
   if m <= 1 {
     return sorted
   }
-  let mut lower: Array[Vec2] = []
+  let mut lower: Array[Int] = []
   let mut lk = 0
   for p in sorted {
-    while lk >= 2 && orient(lower[lk - 2], lower[lk - 1], p) <= 0.0 {
+    while lk >= 2 && orient(points[lower[lk - 2]], points[lower[lk - 1]], points[p]) <= 0.0 {
       lk -= 1
     }
     if lk < lower.len() {
@@ -344,12 +371,12 @@ pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
     }
     lk += 1
   }
-  let mut upper: Array[Vec2] = []
+  let mut upper: Array[Int] = []
   let mut uk = 0
   let mut i = m - 1
   while i >= 0 {
     let p = sorted[i]
-    while uk >= 2 && orient(upper[uk - 2], upper[uk - 1], p) <= 0.0 {
+    while uk >= 2 && orient(points[upper[uk - 2]], points[upper[uk - 1]], points[p]) <= 0.0 {
       uk -= 1
     }
     if uk < upper.len() {
@@ -360,7 +387,7 @@ pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
     uk += 1
     i -= 1
   }
-  let mut hull: Array[Vec2] = []
+  let mut hull: Array[Int] = []
   for j in 0..<(lk - 1) { hull = hull.push(lower[j]) }
   for j in 0..<(uk - 1) { hull = hull.push(upper[j]) }
   hull
@@ -485,6 +512,16 @@ pub fn mat3_identity() -> Mat3 { mat3_diagonal(1.0, 1.0, 1.0) }
 pub fn mat3_from_cols(a: Vec3, b: Vec3, c: Vec3) -> Mat3 { mat3_from_rows(a, b, c).transpose() }
 
 impl Mat3 {
+  pub fn from_rows(a: Vec3, b: Vec3, c: Vec3) -> Self { mat3_from_rows(a, b, c) }
+  pub fn new(a: F64, b: F64, c: F64, d: F64, e: F64, f: F64, g: F64, h: F64, i: F64) -> Self { mat3(a, b, c, d, e, f, g, h, i) }
+  pub fn diag(x: F64, y: F64, z: F64) -> Self { mat3_diagonal(x, y, z) }
+  pub fn zero() -> Self { mat3_zero() }
+  pub fn identity() -> Self { mat3_identity() }
+  pub fn from_cols(a: Vec3, b: Vec3, c: Vec3) -> Self { mat3_from_cols(a, b, c) }
+  pub fn mul(self: Self, b: Self) -> Self { self.matmul(b) }
+  pub fn approx_eq(self: Self, b: Self, rtol: F64, atol: F64) -> Bool {
+    self.is_close(b, math.CloseOptions { rel_tol: rtol, abs_tol: atol }).unwrap_or(false)
+  }
   pub fn transpose(self: Self) -> Self {
     mat3(self.a.x, self.b.x, self.c.x, self.a.y, self.b.y, self.c.y, self.a.z, self.b.z, self.c.z)
   }

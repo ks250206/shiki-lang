@@ -254,6 +254,8 @@ def notices(dependencies):
                  "https://github.com/WebAssembly/wasi-libc\n"
                  "MIT / Apache-2.0 WITH LLVM-exception / BSD-2-Clause\n"
                  "See https://github.com/WebAssembly/wasi-libc/blob/main/LICENSE")
+    texts.extend(["\n=== Plate Sans Regular and Bold (Liberation Fonts, SIL OFL 1.1) ===\n",
+                  (ROOT / "crates/shiki-syntax/std/plot/FONT-LICENSE.txt").read_text(encoding="utf-8")])
     texts.extend(["\n=== Unicode CLDR 46 ===\n", (ROOT / "specification/CLDR-LICENSE.txt").read_text(encoding="utf-8")])
     return {
         "dependencies.json": encode(inventory),

@@ -9,6 +9,21 @@ export const BUILTIN_CATEGORIES = [
 ]
 
 export const BUILTIN_META = {
+  Complex: {
+    category: 'numbers',
+    guide: 'guide/fft',
+    description: 'Complex[F64] の構築、極座標変換、べき乗、主平方根、三角関数と成分ごとの近似比較。',
+    examples: [{
+      title: '複素数を実数倍する',
+      titleEn: 'Scale a complex number',
+      code: `fn main() effects { Console } {
+  let z = Complex(0.0, 1.0).scale(3.0)
+  println(z.norm_sq() == 9.0)
+}`,
+      output: `true`,
+      runnable: true,
+    }],
+  },
   Array: {
     category: 'collections',
     guide: 'next/arrays',
@@ -591,6 +606,51 @@ fn main() effects { State, Console } {
 
 // Curated examples for std.* modules that do not yet appear in guide/*.md
 export const MODULE_EXAMPLES = {
+  bytes: [{
+    title: 'UTF-8 をバッファに追記する',
+    titleEn: 'Append UTF-8 to a byte buffer',
+    code: `import std.bytes
+fn main() effects { Console } {
+  let b = bytes.ByteBuf.new().extend_utf8("abc").to_bytes()
+  println(b.to_array())
+}`,
+    output: `[97, 98, 99]`,
+    runnable: true,
+  }],
+  image: [{
+    title: 'RGBA 画素のアルファ値を読む',
+    titleEn: 'Read the alpha byte of an RGBA pixel',
+    code: `import std.image
+import std.bytes
+fn main() effects { Console } {
+  let data = bytes.from_array([30, 80, 120, 128]).unwrap()
+  let pixel = image.from_bytes(1, 1, image.Rgba8, data).unwrap()
+  println(pixel.data.to_array()[3])
+}`,
+    output: `128`,
+    runnable: true,
+  }],
+  plot: [{
+    title: '用紙の幅をポイントに換算する',
+    titleEn: 'Convert page width to points',
+    code: `import std.plot
+fn main() effects { Console } {
+  let page = plot.Scene { width_mm: 25.4, height_mm: 25.4, title: "Sample", marks: [] }
+  println(page.width_pt().round().to_int().unwrap())
+}`,
+    output: `72`,
+    runnable: true,
+  }],
+  'plot.export': [{
+    title: '出力形式を拡張子から選ぶ',
+    titleEn: 'Choose an encoder by file extension',
+    code: `import std.plot.export as output
+fn main() effects { Console } {
+  println(output.format("figure.tif").unwrap() == output.Tiff)
+}`,
+    output: `true`,
+    runnable: true,
+  }],
   special: [{
     title: '誤差関数の逆関数',
     titleEn: 'Invert the error function',
@@ -717,6 +777,20 @@ fn main() -> Result[Unit, String] effects { Console } {
     },
   ],
   color: [
+    {
+      title: '半透明の赤を青に重ねる',
+      titleEn: 'Composite translucent red over blue',
+      code: `import std.color
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let red = color.Rgba.from_hex("#ff000080")?
+  let blue = color.Rgba.from_hex("#0000ff")?
+  println(red.over(blue).to_hex())
+  Ok(())
+}`,
+      output: `#80007fff`,
+      runnable: true,
+    },
     {
       title: 'HEX 解析・コントラスト比・Viridis カラーマップ',
       code: `import std.color

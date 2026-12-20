@@ -1,5 +1,8 @@
 module std.xps
 
+// Deprecated in 0.9.0. Retained throughout Edition 2026.
+// Migrate to matlib.xps in shiki-ext/matlib (ADR 0347).
+
 // X-ray photoelectron spectra on a binding-energy axis (ADR 0070): reading
 // VAMAS and CSV text, backgrounds, singlet and doublet peak models, curve
 // fitting, quantification and a fit plot. Every function is pure; the caller

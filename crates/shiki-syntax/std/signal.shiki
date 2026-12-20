@@ -760,3 +760,105 @@ pub fn savgol_filter_xy(x: Array[F64], y: Array[F64], options: SavgolXyOptions) 
   }
   Ok(out)
 }
+
+pub struct ConnectedComponents2D {
+  pub labels: Array[Int], pub num_components: Int, pub areas: Array[Int],
+}
+
+fn dimensions(n: Int, rows: Int, cols: Int) -> Bool {
+  rows > 0 && cols > 0 && n / cols == rows && n % cols == 0
+}
+
+/// Labels start at one in row-major discovery order. Background has label zero.
+pub fn connected_components2d(mask: Array[Bool], rows: Int, cols: Int, connectivity8: Bool) -> Result[ConnectedComponents2D, String] {
+  if !dimensions(mask.len(), rows, cols) {
+    return Err("invalid mask dimensions")
+  }
+  let mut labels = (0..<mask.len()).map(fn(i: Int) { 0 }).collect()
+  let mut areas: Array[Int] = []
+  for start in 0..<mask.len() {
+    if !mask[start] || labels[start] != 0 { continue }
+    let label = areas.len() + 1
+    labels[start] = label
+    let mut queue = [start]
+    let mut head = 0
+    while head < queue.len() {
+      let p = queue[head]
+      head += 1
+      let x = p % cols
+      let y = p / cols
+      for dy in -1..=1 {
+        for dx in -1..=1 {
+          if !connectivity8 && dx != 0 && dy != 0 { continue }
+          if x + dx < 0 || x + dx >= cols || y + dy < 0 || y + dy >= rows { continue }
+          let k = p + dy * cols + dx
+          if mask[k] && labels[k] == 0 { labels[k] = label
+            queue = queue.push(k)
+          }
+        }
+      }
+    }
+    areas = areas.push(queue.len())
+  }
+  Ok(ConnectedComponents2D { labels: labels, num_components: areas.len(), areas: areas })
+}
+
+fn reflect(i: Int, n: Int) -> Int {
+  let k = ((i % (2 * n)) + 2 * n) % (2 * n)
+  if k < n { k } else { 2 * n - k - 1 }
+}
+fn blur_axis(data: Array[F64], n: Int, stride: Int, sigma: F64, truncate: F64) -> Result[Array[F64], String] {
+  let radius = (truncate * sigma).round().to_int().unwrap_or(-1)
+  if !(sigma > 0.0 && truncate > 0.0 && radius >= 0 && radius <= 1048576) {
+    return Err("invalid Gaussian width")
+  }
+  let mut weights: Array[F64] = []
+  let mut total = 0.0
+  for j in (-radius)..=radius {
+    let z = j.to_f64() / sigma
+    let w = (-0.5 * z * z).exp()
+    weights = weights.push(w)
+    total += w
+  }
+  let mut out = data
+  for i in 0..<data.len() {
+    let p = (i / stride) % n
+    let mut v = 0.0
+    for j in (-radius)..=radius {
+      let q = reflect(p + j, n)
+      v += data[i + (q - p) * stride] * (weights[j + radius] / total)
+    }
+    out[i] = v
+  }
+  Ok(out)
+}
+pub fn gaussian_filter1d(data: Array[F64], sigma: F64, truncate: F64) -> Result[Array[F64], String] {
+  if data.is_empty() || !data.iter().all(fn(x: F64) { x.is_finite() }) {
+    return Err("expected nonempty finite input")
+  }
+  blur_axis(data, data.len(), 1, sigma, truncate)
+}
+/// Row-major image with reflected boundaries, horizontal and vertical sigmas in pixels.
+pub fn gaussian_filter2d(data: Array[F64], rows: Int, cols: Int, sy: F64, sx: F64, truncate: F64) -> Result[Array[F64], String] {
+  if !dimensions(data.len(), rows, cols) || !data.iter().all(fn(x: F64) { x.is_finite() }) {
+    return Err("invalid image")
+  }
+  blur_axis(blur_axis(data, cols, 1, sx, truncate)?, rows, cols, sy, truncate)
+}
+/// Median of an odd h by w window with half-sample symmetric boundaries.
+pub fn median_filter2d(data: Array[F64], rows: Int, cols: Int, h: Int, w: Int) -> Result[Array[F64], String] {
+  if !dimensions(data.len(), rows, cols) || h <= 0 || w <= 0 || h % 2 == 0 || w % 2 == 0 || h > 1048576 / w || !data.iter().all(fn(x: F64) { x.is_finite() }) {
+    return Err("expected a finite image and an odd positive kernel with at most 1048576 samples")
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<data.len() {
+    let mut window: Array[F64] = []
+    for dy in (-(h / 2))..=(h / 2) {
+      for dx in (-(w / 2))..=(w / 2) {
+        window = window.push(data[reflect(i / cols + dy, rows) * cols + reflect(i % cols + dx, cols)])
+      }
+    }
+    out = out.push(window.sorted()[window.len() / 2])
+  }
+  Ok(out)
+}

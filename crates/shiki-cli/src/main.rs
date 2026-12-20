@@ -282,6 +282,20 @@ impl Project {
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
         match self.packages[from].deps.get(prefix) {
             Some(&dep) => (dep, module.into()),
+            // A bundled module has a single identity across the package graph.
+            // Otherwise nominal types and prelude intrinsics in dependencies
+            // acquire package-local names (e.g. science.std.csv.Options).
+            None if from != 0 && shiki_interpreter::standard_module(import).is_some() => {
+                let key = format!("{}.shiki", import.replace('.', "/"));
+                let overridden = [from, 0].into_iter().any(|id| {
+                    let package = &self.packages[id];
+                    match &package.snapshot {
+                        Some(files) => files.contains_key(&key),
+                        None => package.src.join(&key).try_exists().unwrap_or(true),
+                    }
+                });
+                (if overridden { from } else { 0 }, import.into())
+            }
             None => (from, import.into()),
         }
     }

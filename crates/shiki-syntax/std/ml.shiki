@@ -997,6 +997,11 @@ pub fn fit_scaler(rows: Array[Array[F64]], mode: Scaling) -> Result[FeatureScale
 }
 
 impl FeatureScaler {
+  /// Fitted locations in input column order, before the output offset.
+  pub fn centers(self: Self) -> Array[F64] { self.columns.iter().map(fn(c: Scaler) { c.mean }).collect() }
+  /// Divisors used for each input column, including 1 for constant columns.
+  pub fn scales(self: Self) -> Array[F64] { self.columns.iter().map(fn(c: Scaler) { c.scale }).collect() }
+
   fn apply(self: Self, x: Array[F64], inverse: Bool) -> Result[Array[F64], String] {
     if x.len() != self.columns.len() {
       return Err("wrong feature count")

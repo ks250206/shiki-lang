@@ -244,7 +244,7 @@ pub fn install(program: &mut shiki_syntax::Program, sources: &[(String, String)]
         });
     }
     // The original Edition 2026 leaf has the inverse signature. Resolve
-    // only an Array[Int] mismatch at this exact argument, including locals.
+    // only an Array[Int] or empty array mismatch at this exact argument, including locals.
     // The seed can stop at the first error in a compound expression.
     // Retry only after permanently resolving at least one more call.
     while ambiguous {
@@ -256,7 +256,12 @@ pub fn install(program: &mut shiki_syntax::Program, sources: &[(String, String)]
                     && n.text == "std::bytes::Bytes@from_text"
                     && let [arg] = &args[..]
                     && errors.iter().any(|d| {
-                        d.span == arg.span && d.message == "expected String, found Array[Int]"
+                        d.span == arg.span
+                            && matches!(
+                                d.message.as_str(),
+                                "expected String, found Array[Int]"
+                                    | "expected String, found Array[_]"
+                            )
                     })
                 {
                     n.name.text = "Bytes.from_utf8".into();

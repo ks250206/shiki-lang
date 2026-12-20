@@ -841,9 +841,16 @@ fn describe(module: &str, src: &str) -> Value {
     let imports = p
         .imports
         .iter()
+        .filter(|i| public_module(&i.path))
         .map(|i| (&i.alias.text, &i.path))
         .collect::<BTreeMap<_, _>>();
     json!({"entries": entries, "imports": imports, "doc": module_doc(&lines)})
+}
+
+// Export codecs and font tables are implementation details. Keep them
+// out of module navigation and the cross-links on the public exporter.
+fn public_module(name: &str) -> bool {
+    !name.starts_with("std.plot.export.")
 }
 
 /// Every bundled source with its module name: `std/math.shiki` is `std.math`
@@ -853,18 +860,14 @@ fn standard_files() -> Vec<String> {
         for file in fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
             let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
-            // The CLI appends this fragment to std.sync. It has no module of its own.
-            if prefix == "std" && stem == "sync_extensions" {
-                continue;
-            }
+            let name = format!("{prefix}.{stem}");
             if path.is_dir() {
-                walk(&path, &format!("{prefix}.{stem}"), out);
-            } else if path.extension().is_some_and(|ext| ext == "shiki") {
-                // The CLI appends this fragment to std.sync. It has no module of its own.
-                if prefix == "std" && stem == "sync_extensions" {
-                    continue;
-                }
-                out.push(format!("{prefix}.{stem}"));
+                walk(&path, &name, out);
+            } else if path.extension().is_some_and(|ext| ext == "shiki")
+                && name != "std.sync_extensions"
+                && public_module(&name)
+            {
+                out.push(name);
             }
         }
     }
@@ -929,7 +932,19 @@ fn keeps_overloads_effects_and_public_fields() {
         entry["name"] == "forward_diff" && entry["doc"].as_str().unwrap().starts_with("Return f(x)")
     }));
     let names = standard_files();
-    assert_eq!(names.len(), extra_std::all_standard_modules().count());
+    let mut public: Vec<_> = extra_std::all_standard_modules()
+        .map(|(name, _)| name)
+        .filter(|name| public_module(name))
+        .collect();
+    public.sort_unstable();
+    assert_eq!(names, public);
+    assert!(
+        module("std.plot.export")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "encode")
+    );
     let lemmas = module("std.proof.int");
     let lemma = lemmas
         .as_array()
