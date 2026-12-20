@@ -3,6 +3,19 @@
 //! reference generator can use it without a dependency cycle.
 use std::io;
 
+macro_rules! plot_module {
+    ($suffix:literal) => {
+        (
+            concat!("std.plot.export.", $suffix),
+            include_str!(concat!(
+                "../../shiki-syntax/std/plot/export/",
+                $suffix,
+                ".shiki"
+            )),
+        )
+    };
+}
+
 pub const EXTRA_STANDARD_MODULES: &[(&str, &str)] = &[
     (
         "std.special",
@@ -17,6 +30,18 @@ pub const EXTRA_STANDARD_MODULES: &[(&str, &str)] = &[
         "std.autodiff",
         include_str!("../../shiki-syntax/std/autodiff.shiki"),
     ),
+    (
+        "std.plot.export",
+        include_str!("../../shiki-syntax/std/plot/export.shiki"),
+    ),
+    plot_module!("bitmap"),
+    plot_module!("flate"),
+    plot_module!("vector"),
+    plot_module!("fonts"),
+    plot_module!("truetype"),
+    plot_module!("regular"),
+    plot_module!("bold"),
+    plot_module!("svg"),
 ];
 
 pub fn all_standard_modules() -> impl Iterator<Item = (&'static str, &'static str)> {

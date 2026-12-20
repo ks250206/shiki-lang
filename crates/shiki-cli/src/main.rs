@@ -2667,12 +2667,28 @@ fn execute(
             _ => project.entry.clone(),
         })
     };
+    // The TIFF adapter imports std.numpy for Page.to_ndarray. Its presence
+    // in an export-only dependency graph does not require the numerical
+    // emitter, which resolves even unused host codecs. Keep explicit imports
+    // and the existing tensor checks on the numerical path.
+    #[cfg(not(target_family = "wasm"))]
+    let has_numeric_imports = || {
+        diagnostics.modules.iter().any(|m| m == "std.linalg")
+            || (diagnostics.modules.iter().any(|m| m == "std.numpy")
+                && (!diagnostics.modules.iter().any(|m| m == "std.plot.export")
+                    || diagnostics.modules.iter().zip(&diagnostics.original).any(
+                        |(name, (_, source))| {
+                            name != "std.tiff"
+                                && source.contains("std.numpy")
+                                && imports::parse_imports(source).is_ok_and(|imports| {
+                                    imports.iter().any(|i| i.path == "std.numpy")
+                                })
+                        },
+                    )))
+    };
     #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
-        let numeric = diagnostics
-            .modules
-            .iter()
-            .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy"))
+        let numeric = has_numeric_imports()
             || sources.iter().any(|(p, _)| p == "<complex>")
             || checked.typed_spans().any(|(_, t)| {
                 matches!(t, shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))) || matches!(t, shiki_interpreter::Ty::Array(e) if matches!(e.as_ref(), shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)))
@@ -2715,10 +2731,7 @@ fn execute(
         && policy_file.is_none()
         && pipeline::requested() != pipeline::Requested::Legacy
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
-        && diagnostics
-            .modules
-            .iter()
-            .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy"))
+        && has_numeric_imports()
         && (target == Some("jit")
             || pipeline::requested() == pipeline::Requested::Core
             || checked.typed_spans().any(|(_, t)| {

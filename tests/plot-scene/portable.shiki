@@ -1,0 +1,11 @@
+import std.plot
+import std.plot.export
+fn main() effects { Console } {
+  let a = plot.Axis { label: "x", low: 0.0, high: 2.0, intervals: 2 }
+  let series = plot.line("L", ("s", [0.5, 1.5]), ("", [1.0, 2.0]))
+  let page = plot.scene("X", plot.nature_single(), [plot.tile(plot.axes(a, a, [plot.trace(series)]))]).unwrap()
+  println(page.width_mm)
+  println(page.to_svg().unwrap().len())
+  println(export.format("x.eps").is_ok())
+  println(page.marks.len())
+}

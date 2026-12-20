@@ -269,3 +269,28 @@ fn print_exports_embed_fonts_and_preserve_physical_size() {
         }
     }
 }
+
+#[test]
+fn scene_geometry_escaping_and_font_limits() {
+    let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
+        .args([
+            "run",
+            "plot_scene.shiki",
+            "--frontend",
+            "stage0",
+            "--target",
+            "interpreter",
+            "--no-cache",
+        ])
+        .env("RUSTC", "/nonexistent/rustc")
+        .env("CARGO", "/nonexistent/cargo")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

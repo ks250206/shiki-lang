@@ -957,7 +957,8 @@ impl Checked<'_> {
         // Only modules with external standalone dependencies need Cargo features.
         // The pure-Rust format codecs only need flate2, which `compress` enables.
         let mut features: Vec<&'static str> = self
-            .runtime
+            .runtime_modules(false)
+            .standard
             .iter()
             .map(|&name| {
                 if name == "sciformat" {
@@ -1255,8 +1256,32 @@ impl Checked<'_> {
     /// the codec runtime and file access (ADR 0183).
     fn runtime_modules(&self, wasm: bool) -> Modules {
         let files = self.runtime.contains("files") && !wasm;
+        let mut standard = self.runtime.clone();
+        // Scene imports the byte and image types even for the Edition 2026
+        // plotting APIs. Retain their host codecs only for reachable calls.
+        // Library builds without an entry must keep all exported roots.
+        if self
+            .program
+            .structs
+            .iter()
+            .any(|s| s.name.text == "std::plot::Scene")
+            && self
+                .program
+                .functions
+                .iter()
+                .any(|f| matches!(f.name.text.as_str(), "main" | "@::main"))
+        {
+            standard.remove("binary");
+            standard.remove("raster");
+            compute_always_answered(self.program, self, |name, _| {
+                if let Some(feature @ ("binary" | "raster")) = crate::standard::runtime(&name.text)
+                {
+                    standard.insert(feature);
+                }
+            });
+        }
         Modules {
-            standard: self.runtime.iter().copied().collect(),
+            standard,
             codec: !self.globals.codecs.is_empty() || files,
             files,
             entropy: self.runtime.contains("entropy"),
