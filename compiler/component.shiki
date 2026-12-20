@@ -116,7 +116,7 @@ fn wit(g: resolve.Globals, initial: World, ty: Ty, depth: Int) -> Result[(World,
         body = "record " + name + " {\n"
         for f in r.fields {
           if f.visibility != ast.Visibility.Public && f.name != "@inner" && !n.contains("@") {
-            return Err(reject("private boundary field " + f.name))
+            return Err(reject("boundary record " + local + " has private fields"))
           }
           let key = if f.name == "@inner" { "value" } else { f.name }
           let label = kebab(key)
