@@ -110,7 +110,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.bytes" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {
-                let (_, dense) = shiki_syntax::standard_module("std.bytes")
+                let (_, dense) = shiki_interpreter::standard_module("std.bytes")
                     .unwrap()
                     .split_once("// ADR 0342. Dense byte algorithms.")
                     .unwrap();
@@ -202,13 +202,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let key = &arg(0)?[10..];
             vec![
                 provider_source(key)
-                    .or_else(|| shiki_syntax::standard_module(key))
+                    .or_else(|| shiki_interpreter::standard_module(key))
                     .unwrap_or_default()
                     .into(),
             ]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
-            shiki_syntax::standard_module(&arg(0)?[5..])
+            shiki_interpreter::standard_module(&arg(0)?[5..])
                 .unwrap_or_default()
                 .into(),
         ],

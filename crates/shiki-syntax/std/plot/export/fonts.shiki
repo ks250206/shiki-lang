@@ -1,0 +1,94 @@
+module std.plot.export.fonts
+import std.bytes
+import std.compress
+import std.plot
+import std.plot.{Matrix, Point, Shape, Text}
+import std.color.{Rgba}
+import std.plot.export.regular
+import std.plot.export.bold
+
+// Font-specific glyph ids and outlines never enter the public display list.
+pub struct Glyph { pub code: Int, pub id: Int, pub width: F64, pub contours: String }
+pub struct Run { pub transform: Matrix, pub size: F64, pub bold: Bool, pub italic: Bool, pub glyphs: Array[Glyph], pub ink: Rgba }
+pub fn alphabet(strong: Bool) -> Result[Array[Glyph], String] {
+  let packed = if strong { bold.glyphs() } else { regular.glyphs() }
+  let data = compress.unzlib_bytes_limit(bytes.from_base64_bytes(packed)?, 1048576)?.to_utf8()?
+  let mut result: Array[Glyph] = []
+  for row in data.split("\n") {
+    let a = row.split("|")
+    result = result.push(Glyph { code: a[0].to_int().unwrap_or(0), id: a[1].to_int().unwrap_or(0), width: a[2].to_f64().unwrap_or(0.0) / 2048.0, contours: a[3] })
+  }
+  Ok(result)
+}
+fn lookup(face: Array[Glyph], code: Int) -> Result[Glyph, String] {
+  let mut lo = 0
+  let mut hi = face.len()
+  while lo < hi {
+    let i = (lo + hi) / 2
+    if face[i].code == code {
+      return Ok(face[i])
+    }
+    if face[i].code < code { lo = i + 1 } else { hi = i }
+  }
+  Err("glyph not in Plate Sans: " + code.to_char().unwrap_or('?').to_string())
+}
+pub fn outline(run: Run) -> Array[Shape] {
+  let mut result: Array[Shape] = []
+  let mut x = 0.0
+  let k = run.size / 2048.0
+  for glyph in run.glyphs {
+    let mut paths: Array[Array[Point]] = []
+    if glyph.contours != "" {
+      for path in glyph.contours.split(";") {
+        let v = path.split(" ")
+        let mut points: Array[Point] = []
+        for i in 0..<(v.len() / 2) {
+          let y = v[2 * i + 1].to_f64().unwrap_or(0.0) * k
+          let u = x + v[2 * i].to_f64().unwrap_or(0.0) * k
+          points = points.push(run.transform.apply(if run.italic { u + 0.2 * y } else { u }, -y))
+        }
+        paths = paths.push(points.push(points[0]))
+      }
+      result = result.push(Shape { contours: paths, ink: run.ink, width: 0.0, dash: [] })
+    }
+    x += glyph.width * run.size
+  }
+  result
+}
+pub struct Face { pub name: String, pub packed: bytes.Bytes, pub length: Int, pub glyphs: Array[Glyph], pub bounds: String, pub ascent: F64, pub descent: F64 }
+pub fn bundled(strong: Bool) -> Result[Face, String] {
+  let data = bytes.from_base64_bytes(if strong { bold.font() } else { regular.font() })?
+  Ok(Face { name: if strong { "PlateSans-Bold" } else { "PlateSans-Regular" }, packed: data, length: compress.unzlib_bytes(data)?.len(), glyphs: alphabet(strong)?, bounds: "-550 -310 1400 1050", ascent: 905.0, descent: -212.0 })
+}
+
+pub fn defaults() -> Result[Array[Face], String] { Ok([bundled(false)?, bundled(true)?]) }
+
+pub fn characters(page: plot.Scene, bold: Bool) -> String {
+  let mut values: Array[String] = []
+  for mark in page.marks {
+    if let plot.Label(t) = mark {
+      for span in t.spans {
+        if span.bold == bold { values = values.push(span.text) }
+      }
+    }
+  }
+  values.join("")
+}
+
+pub fn position(t: Text, faces: Array[Face]) -> Result[Array[Run], String] {
+  let mut runs: Array[Run] = []
+  let mut width = 0.0
+  for span in t.spans {
+    let face = faces[if span.bold { 1 } else { 0 }]
+    let at = t.transform.shift(width, -span.rise)
+    let mut glyphs: Array[Glyph] = []
+    for ch in span.text.chars() {
+      let glyph = lookup(face.glyphs, ch.to_int())?
+      glyphs = glyphs.push(glyph)
+      width += glyph.width * span.size
+    }
+    runs = runs.push(Run { transform: at, size: span.size, bold: span.bold, italic: span.italic, glyphs, ink: span.ink })
+  }
+  let dx = match t.anchor { "middle" => -0.5 * width, "end" => -width, _ => 0.0 }
+  Ok(runs.iter().map(fn(r: Run) { Run { transform: r.transform.shift(dx, 0.0), size: r.size, glyphs: r.glyphs, italic: r.italic, bold: r.bold, ink: r.ink } }).collect())
+}

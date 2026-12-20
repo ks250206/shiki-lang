@@ -2,6 +2,7 @@ module std.tiff
 
 import std.numpy as np
 import std.bytes
+import std.compress
 import std.image as raster
 
 // Classic TIFF (ADR 0100). Reading: little- (II) and big-endian (MM) files,
@@ -215,7 +216,54 @@ pub fn to_image(page: Page) -> Result[raster.Image, String] {
   make_image(page, format, data)
 }
 
+// Dense, strip-at-a-time RGB8 writer for print-sized pages (ADR 0346).
+// The general scientific codec intentionally caps decoded sample counts.
+// A strip here fits a bounded zlib call even on the portable provider.
+fn directory_entry(tag: Int, kind: Int, count: Int, value: Int) -> Result[bytes.Bytes, String] {
+  Ok(bytes.u16_to_le_bytes(tag)?.concat(bytes.u16_to_le_bytes(kind)?).concat(bytes.u32_to_le_bytes(count)?).concat(bytes.u32_to_le_bytes(value)?))
+}
+
+fn rgb_strips(im: raster.Image, rows_per_strip: Int) -> Result[bytes.Bytes, String] {
+  if im.width <= 0 || im.height <= 0 || im.width > 65536 || im.height > 65536 || im.width * im.height > 24000000 || im.data.len() != im.width * im.height * 3 || rows_per_strip < 1 || rows_per_strip > 65536 {
+    return Err("invalid RGB image or RowsPerStrip")
+  }
+  let stride = im.width * 3
+  let rows = rows_per_strip.min(im.height)
+  let count = (im.height + rows - 1) / rows
+  // 13 sorted IFD entries, next IFD, BitsPerSample, then two rationals.
+  let bits = 8 + 2 + 13 * 12 + 4
+  let offsets = bits + 6 + 16
+  let start = offsets + count * 8
+  let mut data = bytes.ByteBuf.new()
+  let mut locations = bytes.ByteBuf.with_capacity(count * 4)
+  let mut lengths = bytes.ByteBuf.with_capacity(count * 4)
+  for i in 0..<count {
+    let raw = im.data.slice(i * stride * rows, ((i + 1) * stride * rows).min(im.data.len()))?
+    let strip = compress.zlib_bytes(raw)?
+    locations = locations.extend(bytes.u32_to_le_bytes(start + data.len())?)
+    lengths = lengths.extend(bytes.u32_to_le_bytes(strip.len())?)
+    data = data.extend(strip)
+  }
+  let mut header = bytes.ByteBuf.with_capacity(start).extend_array([73, 73, 42, 0, 8, 0, 0, 0, 13, 0])?
+  for (tag, kind, n, v) in [
+    (256, 4, 1, im.width), (257, 4, 1, im.height), (258, 3, 3, bits),
+    (259, 3, 1, 8), (262, 3, 1, 2), (273, 4, count, if count == 1 { start } else { offsets }),
+    (277, 3, 1, 3), (278, 4, 1, rows), (279, 4, count, if count == 1 { data.len() } else { offsets + 4 * count }),
+    (282, 5, 1, bits + 6), (283, 5, 1, bits + 14), (284, 3, 1, 1), (296, 3, 1, 2)
+  ] {
+    header = header.extend(directory_entry(tag, kind, n, v)?)
+  }
+  header = header.extend_array([0, 0, 0, 0, 8, 0, 8, 0, 8, 0])?
+  for dpi in [im.dpi_x, im.dpi_y] {
+    header = header.extend(bytes.u32_to_le_bytes(dpi.to_int().ok_or("invalid TIFF resolution")?)?).extend(bytes.u32_to_le_bytes(1)?)
+  }
+  Ok(header.extend(locations.to_bytes()).extend(lengths.to_bytes()).extend(data.to_bytes()).to_bytes())
+}
+
 pub fn encode_image(im: raster.Image, compression: Compression, order: ByteOrder, rows_per_strip: Int) -> Result[bytes.Bytes, String] {
+  if im.format == raster.Rgb8 && compression == Deflate && order == LittleEndian && im.dpi_x > 0.0 && im.dpi_y > 0.0 && im.dpi_x == im.dpi_x.round() && im.dpi_y == im.dpi_y.round() && im.width > 0 && im.width <= 65536 && rows_per_strip > 0 && rows_per_strip <= 524288 / (im.width * 3) {
+    return rgb_strips(im, rows_per_strip)
+  }
   let (samples, bits, format, _) = raster_layout(im.format)
   let (method, big) = settings(compression, order)
   let page = (im.width, im.height, samples, bits, format_name(format), "", im.data.to_array(), rows_per_strip, im.dpi_x, im.dpi_y)

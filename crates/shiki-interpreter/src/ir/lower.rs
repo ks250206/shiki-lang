@@ -60,7 +60,15 @@ pub fn lower_checked_to_core_with(
 ) -> Result<Program<core::Function>> {
     // Hidden byte declarations share a module with Edition 2026 host
     // codecs. Only queue those helpers if a user root actually calls them.
-    if crate::bytes::has_user_values(checked) {
+    // Plot uses these types transitively through Image. Its publication
+    // adapters and optional codecs must not become implicit program roots.
+    if crate::bytes::has_user_values(checked)
+        || checked
+            .program
+            .structs
+            .iter()
+            .any(|s| s.name.text == "std::plot::Scene")
+    {
         let (hir, traits, deferred) = lower_hir(checked, true, extensions)?;
         let roots = super::roots(&hir, &traits)
             .into_iter()

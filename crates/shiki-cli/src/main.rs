@@ -237,7 +237,7 @@ impl Project {
         } else {
             fallback()
         };
-        shiki_syntax::with_standard_module(module, result)
+        shiki_interpreter::with_standard_module(module, result)
     }
 
     /// The directory of the package's shiki.toml when the project is a
@@ -313,7 +313,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
-       shiki doc [file.shiki|directory] [--format json]
+       shiki doc [file.shiki|directory|std.module] [--format json]
        shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
@@ -1438,8 +1438,7 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
     if source.is_empty() || Path::new(path).exists() {
         return None;
     }
-    shiki_syntax::STANDARD_MODULES
-        .iter()
+    shiki_interpreter::all_standard_modules()
         .find(|(_, text)| *text == source)
         .map(|(name, _)| *name)
 }
@@ -2378,7 +2377,7 @@ fn load_snapshot(
                 );
                 #[cfg(not(target_family = "wasm"))]
                 if project.packages[package].registry
-                    || shiki_syntax::standard_module(module) == Some(content.as_str())
+                    || shiki_interpreter::standard_module(module) == Some(content.as_str())
                 {
                     r.virtual_files.insert(id);
                 }
@@ -2389,7 +2388,7 @@ fn load_snapshot(
             // The frozen syntax library must also load std.sync on its own.
             // Link the wrappers that require the extended prelude here.
             if module == "std.sync"
-                && shiki_syntax::standard_module(module) == Some(content.as_str())
+                && shiki_interpreter::standard_module(module) == Some(content.as_str())
             {
                 content.push_str(include_str!("sync_extensions.shiki.in"));
             }
@@ -2668,12 +2667,28 @@ fn execute(
             _ => project.entry.clone(),
         })
     };
+    // The TIFF adapter imports std.numpy for Page.to_ndarray. Its presence
+    // in an export-only dependency graph does not require the numerical
+    // emitter, which resolves even unused host codecs. Keep explicit imports
+    // and the existing tensor checks on the numerical path.
+    #[cfg(not(target_family = "wasm"))]
+    let has_numeric_imports = || {
+        diagnostics.modules.iter().any(|m| m == "std.linalg")
+            || (diagnostics.modules.iter().any(|m| m == "std.numpy")
+                && (!diagnostics.modules.iter().any(|m| m == "std.plot.export")
+                    || diagnostics.modules.iter().zip(&diagnostics.original).any(
+                        |(name, (_, source))| {
+                            name != "std.tiff"
+                                && source.contains("std.numpy")
+                                && imports::parse_imports(source).is_ok_and(|imports| {
+                                    imports.iter().any(|i| i.path == "std.numpy")
+                                })
+                        },
+                    )))
+    };
     #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
-        let numeric = diagnostics
-            .modules
-            .iter()
-            .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy"))
+        let numeric = has_numeric_imports()
             || sources.iter().any(|(p, _)| p == "<complex>")
             || checked.typed_spans().any(|(_, t)| {
                 matches!(t, shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))) || matches!(t, shiki_interpreter::Ty::Array(e) if matches!(e.as_ref(), shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)))
@@ -2716,10 +2731,7 @@ fn execute(
         && policy_file.is_none()
         && pipeline::requested() != pipeline::Requested::Legacy
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
-        && diagnostics
-            .modules
-            .iter()
-            .any(|m| matches!(m.as_str(), "std.linalg" | "std.numpy"))
+        && has_numeric_imports()
         && (target == Some("jit")
             || pipeline::requested() == pipeline::Requested::Core
             || checked.typed_spans().any(|(_, t)| {

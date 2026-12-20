@@ -1,6 +1,10 @@
 //! Shiki reference implementation. Execution is only exposed on checked programs.
 // GPU-backed numeric buffers participate in Send/Sync checks for scoped workers.
 #![recursion_limit = "256"]
+mod extra_std;
+pub use extra_std::{
+    EXTRA_STANDARD_MODULES, all_standard_modules, standard_module, with_standard_module,
+};
 mod affine;
 mod array;
 mod autodiff;

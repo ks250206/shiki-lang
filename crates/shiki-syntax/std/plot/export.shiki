@@ -1,0 +1,86 @@
+module std.plot.export
+import std.plot
+import std.plot.export.bitmap
+import std.plot.export.vector
+import std.plot.export.svg
+import std.plot.export.fonts
+import std.plot.export.truetype
+import std.image
+import std.bytes
+
+pub enum ExportFormat { Svg, Pdf, Eps, Png, Tiff, Jpeg, Bmp }
+pub fn format(path: String) -> Result[ExportFormat, String] {
+  let components = path.to_lower().split("/")
+  let parts = components[components.len() - 1].split(".")
+  if parts.len() < 2 || (parts.len() == 2 && parts[0].is_empty()) {
+    return Err("missing filename extension")
+  }
+  match parts[parts.len() - 1] {
+    "svg" => Ok(Svg), "pdf" => Ok(Pdf), "eps" => Ok(Eps), "png" => Ok(Png), "tif" => Ok(Tiff), "tiff" => Ok(Tiff), "jpg" => Ok(Jpeg), "jpeg" => Ok(Jpeg), "bmp" => Ok(Bmp), _ => Err("unknown output format")
+  }
+}
+
+/// Parse a restricted external SVG with dimensions in mm and a viewBox in pt.
+pub fn parse_svg(source: String) -> Result[plot.Scene, String] { svg.parse(source) }
+
+/// Render to opaque RGB8 at 72..2400 dpi, up to 24 million pixels.
+pub fn rasterize(page: plot.Scene, dpi: Int) -> Result[image.Image, String] {
+  bitmap.rasterize(page, dpi, fonts.defaults()?)
+}
+
+/// Encode an existing RGB8 raster, reusing it across multiple output formats.
+pub fn encode_image(im: image.Image, kind: ExportFormat) -> Result[bytes.Bytes, String] {
+  let dpi = im.dpi_x.round().to_int().ok_or("invalid DPI")?
+  if dpi < 1 || dpi > 65535 || im.dpi_x != im.dpi_y {
+    return Err("expected square pixels with positive DPI")
+  }
+  match kind {
+    Png => bitmap.png(im, dpi),
+    Bmp => bitmap.bmp(im, dpi),
+    Tiff => bitmap.tif(im, dpi),
+    Jpeg => bitmap.jpeg(im, dpi),
+    _ => Err("expected a bitmap format"),
+  }
+}
+
+fn render(page: plot.Scene, kind: ExportFormat, dpi: Int, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
+  match kind {
+    Pdf => vector.pdf(page, faces),
+    Eps => vector.eps(page, faces),
+    _ => encode_image(bitmap.rasterize(page, dpi, faces)?, kind),
+  }
+}
+
+/// Direct Scene export. Vector formats use page geometry and ignore DPI.
+pub fn encode(page: plot.Scene, kind: ExportFormat, dpi: Int) -> Result[bytes.Bytes, String] {
+  if kind == Svg {
+    return Ok(bytes.ByteBuf.new().extend_utf8(plot.scene_svg(page)?).to_bytes())
+  }
+  if kind == Pdf {
+    return pdf(page)
+  }
+  render(page, kind, dpi, fonts.defaults()?)
+}
+
+/// Use explicitly supplied embeddable static TrueType programs for both weights.
+pub fn with_fonts(page: plot.Scene, kind: ExportFormat, dpi: Int, regular: bytes.Bytes, bold: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  if kind == Svg {
+    return Err("set the SVG font family on the scene")
+  }
+  plot.validate_scene(page)?
+  let normal = truetype.load(regular, fonts.characters(page, false))?
+  let strong = truetype.load(bold, fonts.characters(page, true))?
+  render(page, kind, dpi, [normal, strong])
+}
+
+pub fn pdf(page: plot.Scene) -> Result[bytes.Bytes, String] {
+  plot.validate_scene(page)?
+  let regular = truetype.subset(false, fonts.characters(page, false))?
+  let bold = truetype.subset(true, fonts.characters(page, true))?
+  vector.pdf(page, [regular, bold])
+}
+pub fn eps(page: plot.Scene) -> Result[bytes.Bytes, String] { vector.eps(page, fonts.defaults()?) }
+pub fn png(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.png(rasterize(page, dpi)?, dpi) }
+pub fn tiff(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.tif(rasterize(page, dpi)?, dpi) }
+pub fn jpeg(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.jpeg(rasterize(page, dpi)?, dpi) }
+pub fn bmp(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.bmp(rasterize(page, dpi)?, dpi) }
