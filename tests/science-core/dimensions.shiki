@@ -1,0 +1,19 @@
+import std.units
+
+fn dynamic() -> Result[Unit, String] {
+  let length = units.dynamic_quantity(2.0, units.length_dim())
+  let duration = units.dynamic_quantity(4.0, units.time_dim())
+  assert length.add(duration).is_err()
+  assert length.div(duration)?.value == 0.5
+  assert length.div(duration)?.dim == units.length_dim().div(units.time_dim())
+  assert length.mul(length).dim == units.length_dim().pow(2)
+  assert length.sub(length)?.value == 0.0
+  assert units.scalar(1.0).dim.is_dimensionless()
+  assert length.div(units.scalar(0.0)).is_err()
+  Ok(())
+}
+
+fn main() effects { Console } {
+  dynamic().unwrap()
+  println("ok")
+}

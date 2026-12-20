@@ -700,7 +700,8 @@ pub fn pca(rows: Array[Array[F64]], components: Int) -> Result[Pca, String] {
   let mut variance: Array[F64] = []
   let mut ratio: Array[F64] = []
   for c in 0..<components {
-    let mut v: Array[F64] = (0..<d).map(fn(f: Int) { vectors[f * d + c] }).collect()
+    let mut v: Array[F64] = []
+    for f in 0..<d { v = v.push(vectors[f * d + c]) }
     let mut top = 0
     for f in 1..<d {
       if v[f].abs() > v[top].abs() { top = f }
@@ -734,6 +735,10 @@ pub fn pca(rows: Array[Array[F64]], components: Int) -> Result[Pca, String] {
 }
 
 impl Pca {
+  pub fn transform_row(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
+    self.transform(row)
+  }
+
   // Coordinates of `row` along each component.
   pub fn transform(self: Self, row: Array[F64]) -> Result[Array[F64], String] {
     let d = self.mean.len()

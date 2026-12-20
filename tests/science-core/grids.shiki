@@ -1,0 +1,73 @@
+import std.math
+import std.vector
+
+fn cancellation() {
+  assert math.compensated_sum([1.0e16, 1.0, -1.0e16]) == Ok(1.0)
+  assert math.rms([1.0e300, -1.0e300]) == Ok(1.0e300)
+}
+
+fn grids_and_sums() -> Result[Unit, String] {
+  assert vector.dot([1e16, 1.0, -1e16], [1.0, 1.0, 1.0])? == 1.0
+  assert vector.dot([1.0], []).is_err()
+  assert math.compensated_sum([1e308, 1e308]).is_err()
+  assert math.rms([]).is_err()
+  assert math.linspace_with(-1e308, 1e308, 2, false)? == [-1e308, 0.0]
+  assert math.linspace_with(2.0, 3.0, 1, false)? == [2.0]
+  assert math.linspace(-1e308, 1e308, 3)? == [-1e308, 0.0, 1e308]
+  assert math.logspace_base(0.0, 3.0, 4, 2.0)? == [1.0, 2.0, 4.0, 8.0]
+  assert math.logspace_base(1.0, 2.0, 3, -2.0).is_err()
+  assert !math.all_close([-1e308], [1e308], math.default_close_options())?
+  Ok(())
+}
+
+fn empty_grid() -> Result[Unit, String] {
+  assert math.linspace_with(1.0, 2.0, 0, false)?.is_empty()
+  assert math.linspace_with(1.0, 2.0, -1, false).is_err()
+  Ok(())
+}
+
+fn descending_grid() -> Result[Unit, String] {
+  assert math.linspace_with(3.0, 0.0, 3, false)? == [3.0, 2.0, 1.0]
+  assert math.linspace_with(3.0, 0.0, 3, true)? == [3.0, 1.5, 0.0]
+  Ok(())
+}
+
+fn close_options() -> Result[Unit, String] {
+  let opts = math.CloseOptions { rel_tol: 0.0, abs_tol: 1e-5 }
+  assert math.all_close([0.0], [1e-6], opts)?
+  assert !math.all_close([0.0], [], opts)?
+  assert math.all_close([], [], math.CloseOptions { rel_tol: -1.0, abs_tol: 0.0 }).is_err()
+  Ok(())
+}
+
+fn scaled_norm() -> Result[Unit, String] {
+  assert math.rms([0.0, 0.0])? == 0.0
+  assert math.rms([1e-280, -1e-280])? == 1e-280
+  assert math.rms([F64.INFINITY]).is_err()
+  Ok(())
+}
+
+fn grid_overflow() -> Result[Unit, String] {
+  assert math.logspace_base(0.0, 2000.0, 2, 2.0).is_err()
+  assert math.logspace_base(0.0, 1.0, 2, 1.0)? == [1.0, 1.0]
+  Ok(())
+}
+
+fn signed_cancellation() -> Result[Unit, String] {
+  assert math.compensated_sum([1.0, -1e16, 1e16])? == 1.0
+  assert vector.dot([1.0, 1.0, 1.0], [1e16, -1.0, -1e16])? == -1.0
+  assert vector.dot([1e308], [1e308]).is_err()
+  Ok(())
+}
+
+fn main() effects { Console } {
+  cancellation()
+  grids_and_sums().unwrap()
+  empty_grid().unwrap()
+  descending_grid().unwrap()
+  close_options().unwrap()
+  scaled_norm().unwrap()
+  grid_overflow().unwrap()
+  signed_cancellation().unwrap()
+  println("ok")
+}

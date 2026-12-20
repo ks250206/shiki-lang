@@ -1,5 +1,8 @@
 module std.graph
 
+import std.linalg
+import std.math
+
 pub struct Edge {
   pub from: Int,
   pub to: Int,
@@ -760,4 +763,140 @@ impl ShortestPaths {
   pub fn reconstruct_path(self: Self, start: Int, goal: Int) -> Result[Option[Array[Int]], String] {
     reconstruct_path(self, start, goal)
   }
+}
+
+/// A* with reopening. The heuristic must be admissible, nonnegative and zero at the goal.
+pub fn astar(g: Graph, start: Int, goal: Int, heuristic: fn(Int) -> F64) -> Result[Option[(F64, Array[Int])], String] {
+  let n = node_count(g)
+  if start < 0 || start >= n || goal < 0 || goal >= n {
+    return Err("invalid endpoint")
+  }
+  let mut h: Array[F64] = []
+  let mut cost: Array[F64] = []
+  let mut prev: Array[Int] = []
+  let mut active: Array[Bool] = []
+  for i in 0..<n {
+    let estimate = heuristic(i)
+    if !estimate.is_finite() || estimate < 0.0 || (i == goal && estimate != 0.0) {
+      return Err("invalid heuristic")
+    }
+    for edge in neighbors(g, i)? {
+      let (_, w) = edge
+      if w < 0.0 {
+        return Err("negative edge weight")
+      }
+    }
+    h = h.push(estimate)
+    cost = cost.push(if i == start { 0.0 } else { -1.0 })
+    prev = prev.push(-1)
+    active = active.push(i == start)
+  }
+  while true {
+    let mut u = -1
+    for i in 0..<n {
+      if active[i] && (u < 0 || cost[i] + h[i] < cost[u] + h[u]) { u = i }
+    }
+    if u < 0 {
+      return Ok(None)
+    }
+    if u == goal {
+      let mut path = [u]
+      while u != start {
+        u = prev[u]
+        path = path.push(u)
+      }
+      return Ok(Some((cost[goal], path.reverse())))
+    }
+    active[u] = false
+    for edge in neighbors(g, u)? {
+      let (v, w) = edge
+      let candidate = cost[u] + w
+      if !(candidate + h[v]).is_finite() {
+        return Err("path cost overflow")
+      }
+      if cost[v] < 0.0 || candidate < cost[v] {
+        cost[v] = candidate
+        prev[v] = u
+        active[v] = true
+      }
+    }
+  }
+  Ok(None)
+}
+
+pub struct AssignmentResult {
+  pub row_ind: Array[Int],
+  pub col_ind: Array[Int],
+  pub total_cost: F64,
+}
+
+/// Rectangular Hungarian algorithm. Return the smaller dimension's worth of
+/// matches, with indices in the original orientation and in increasing row order.
+pub fn linear_sum_assignment(cost: linalg.Matrix, maximize: Bool) -> Result[AssignmentResult, String] {
+  let transposed = cost.row_count() > cost.col_count()
+  let a = if transposed { cost.transpose()? } else { cost }
+  let n = a.row_count()
+  let m = a.col_count()
+  let data = a.to_flat()
+  let sign = if maximize { -1.0 } else { 1.0 }
+  let mut u: Array[F64] = []
+  let mut p: Array[Int] = []
+  let mut empty: Array[Bool] = []
+  for _ in 0..=m {
+    u = u.push(0.0)
+    p = p.push(0)
+    empty = empty.push(false)
+  }
+  let mut v = u
+  let mut way = p
+  for i in 1..=n {
+    p[0] = i
+    let mut j = 0
+    let mut seen = empty
+    let mut slack = v
+    while p[j] != 0 {
+      seen[j] = true
+      let row = p[j]
+      let mut next = 0
+      for k in 1..=m {
+        if !seen[k] {
+          let reduced = sign * data[(row - 1) * m + k - 1] - u[row] - v[k]
+          if !reduced.is_finite() {
+            return Err("invalid reduced cost")
+          }
+          if j == 0 || reduced < slack[k] {
+            slack[k] = reduced
+            way[k] = j
+          }
+          if next == 0 || slack[k] < slack[next] { next = k }
+        }
+      }
+      let delta = slack[next]
+      for k in 0..=m {
+        if seen[k] {
+          u[p[k]] = u[p[k]] + delta
+          v[k] = v[k] - delta
+        } else { slack[k] = slack[k] - delta }
+      }
+      j = next
+    }
+    while j != 0 {
+      p[j] = p[way[j]]
+      j = way[j]
+    }
+  }
+  let mut rows: Array[Int] = []
+  let mut cols: Array[Int] = []
+  let mut terms: Array[F64] = []
+  let mut by_row = p
+  for j in 1..=m { by_row[p[j]] = j }
+  for r in 1..=cost.row_count() {
+    let c = if transposed { p[r] } else { by_row[r] }
+    if c > 0 {
+      rows = rows.push(r - 1)
+      cols = cols.push(c - 1)
+      terms = terms.push(cost.get(r - 1, c - 1).unwrap_or(0.0))
+    }
+  }
+  Ok(AssignmentResult { row_ind: rows, col_ind: cols, total_cost: math.compensated_sum(terms)? })
 }

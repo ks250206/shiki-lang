@@ -1,5 +1,8 @@
 module std.geometry
 
+import std.linalg
+import std.math
+
 pub struct Vec2 {
   pub x: F64,
   pub y: F64,
@@ -101,6 +104,8 @@ impl Vec2 {
 }
 
 impl Vec3 {
+  pub fn to_array(self: Self) -> Array[F64] { [self.x, self.y, self.z] }
+
   pub fn add(self: Self, other: Self) -> Self {
     Vec3 { x: self.x + other.x, y: self.y + other.y, z: self.z + other.z }
   }
@@ -458,4 +463,277 @@ pub fn nearest_point(points: Array[Vec3], query: Vec3) -> Option[Int] {
     }
   }
   Some(best_i)
+}
+
+pub struct Mat3 {
+  pub a: Vec3,
+  pub b: Vec3,
+  pub c: Vec3,
+}
+pub fn mat3_from_rows(a: Vec3, b: Vec3, c: Vec3) -> Mat3 { Mat3 { a: a, b: b, c: c } }
+
+pub fn mat3(a: F64, b: F64, c: F64, d: F64, e: F64, f: F64, g: F64, h: F64, i: F64) -> Mat3 {
+  mat3_from_rows(vec3(a, b, c), vec3(d, e, f), vec3(g, h, i))
+}
+
+pub fn mat3_diagonal(x: F64, y: F64, z: F64) -> Mat3 { mat3(x, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, z) }
+
+pub fn mat3_zero() -> Mat3 { mat3_diagonal(0.0, 0.0, 0.0) }
+
+pub fn mat3_identity() -> Mat3 { mat3_diagonal(1.0, 1.0, 1.0) }
+
+pub fn mat3_from_cols(a: Vec3, b: Vec3, c: Vec3) -> Mat3 { mat3_from_rows(a, b, c).transpose() }
+
+impl Mat3 {
+  pub fn transpose(self: Self) -> Self {
+    mat3(self.a.x, self.b.x, self.c.x, self.a.y, self.b.y, self.c.y, self.a.z, self.b.z, self.c.z)
+  }
+  pub fn to_matrix(self: Self) -> Result[linalg.Matrix, String] {
+    linalg.from_rows([self.a.to_array(), self.b.to_array(), self.c.to_array()])
+  }
+  pub fn row(self: Self, i: Int) -> Option[Vec3] { [self.a, self.b, self.c].get(i) }
+  pub fn col(self: Self, i: Int) -> Option[Vec3] { self.transpose().row(i) }
+  pub fn trace(self: Self) -> F64 { self.a.x + self.b.y + self.c.z }
+  pub fn det(self: Self) -> F64 { self.a.dot(self.b.cross(self.c)) }
+  pub fn frobenius_norm(self: Self) -> F64 { self.a.norm().hypot(self.b.norm()).hypot(self.c.norm()) }
+  pub fn scale(self: Self, k: F64) -> Self { mat3_from_rows(self.a.scale(k), self.b.scale(k), self.c.scale(k)) }
+  pub fn mul_vec3(self: Self, v: Vec3) -> Vec3 { vec3(self.a.dot(v), self.b.dot(v), self.c.dot(v)) }
+  pub fn matmul(self: Self, b: Self) -> Self {
+    let t = b.transpose()
+    mat3_from_cols(self.mul_vec3(t.a), self.mul_vec3(t.b), self.mul_vec3(t.c))
+  }
+  pub fn inv(self: Self) -> Result[Self, String] {
+    let m = linalg.inv(self.to_matrix()?)?.to_flat()
+    Ok(mat3(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]))
+  }
+  pub fn solve(self: Self, v: Vec3) -> Result[Vec3, String] {
+    let x = linalg.solve(self.to_matrix()?, v.to_array())?
+    Ok(vec3(x[0], x[1], x[2]))
+  }
+  pub fn is_close(self: Self, b: Self, opts: math.CloseOptions) -> Result[Bool, String] {
+    math.all_close(self.to_matrix()?.to_flat(), b.to_matrix()?.to_flat(), opts)
+  }
+}
+pub fn spherical_to_cartesian(radius: F64, theta: F64, phi: F64) -> Vec3 {
+  cylindrical_to_cartesian(radius * theta.sin(), phi, radius * theta.cos())
+}
+pub fn cartesian_to_spherical(v: Vec3) -> (F64, F64, F64) {
+  let rho = math.hypot(v.x, v.y)
+  if v.norm() == 0.0 {
+    return (0.0, 0.0, 0.0)
+  }
+  (v.norm(), rho.atan2(v.z), v.y.atan2(v.x))
+}
+pub fn cylindrical_to_cartesian(rho: F64, phi: F64, z: F64) -> Vec3 {
+  vec3(rho * phi.cos(), rho * phi.sin(), z)
+}
+pub fn cartesian_to_cylindrical(v: Vec3) -> (F64, F64, F64) {
+  (math.hypot(v.x, v.y), v.y.atan2(v.x), v.z)
+}
+
+pub fn quaternion(w: F64, x: F64, y: F64, z: F64) -> Quaternion { Quaternion { w: w, x: x, y: y, z: z } }
+pub fn identity_quaternion() -> Quaternion { quaternion(1.0, 0.0, 0.0, 0.0) }
+pub fn inverse_quaternion(q: Quaternion) -> Result[Quaternion, String] {
+  let u = q.normalize()?.conjugate()
+  // Recover 1 / |q| from the largest component even when |q| overflows.
+  let scale = q.w.abs().max(q.x.abs()).max(q.y.abs()).max(q.z.abs())
+  let factor = u.w.abs().max(u.x.abs()).max(u.y.abs()).max(u.z.abs())
+  let v = quaternion(u.w * factor / scale, u.x * factor / scale, u.y * factor / scale, u.z * factor / scale)
+  if !v.w.is_finite() || !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+    return Err("quaternion inverse overflow")
+  }
+  Ok(v)
+}
+pub fn from_euler_zyx(yaw: F64, pitch: F64, roll: F64) -> Quaternion {
+  let z = quaternion((0.5 * yaw).cos(), 0.0, 0.0, (0.5 * yaw).sin())
+  let y = quaternion((0.5 * pitch).cos(), 0.0, (0.5 * pitch).sin(), 0.0)
+  let x = quaternion((0.5 * roll).cos(), (0.5 * roll).sin(), 0.0, 0.0)
+  z.mul(y).mul(x)
+}
+pub fn to_rotation_matrix(q: Quaternion) -> Result[Mat3, String] {
+  let v = q.normalize()?
+  let x = v.x
+  let y = v.y
+  let z = v.z
+  let w = v.w
+  Ok(mat3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y),
+    2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+    2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)))
+}
+
+pub fn from_rotation_matrix(r: Mat3) -> Result[Quaternion, String] {
+  if !(r.det() > 0.0) || !r.transpose().matmul(r).is_close(mat3_identity(), math.CloseOptions { rel_tol: 1.0e-8, abs_tol: 1.0e-8 })? {
+    return Err("expected a proper rotation")
+  }
+  let a = r.a
+  let b = r.b
+  let c = r.c
+  let q = if r.trace() > 0.0 {
+    quaternion(1.0 + r.trace(), c.y - b.z, a.z - c.x, b.x - a.y)
+  } else if a.x >= b.y && a.x >= c.z {
+    quaternion(c.y - b.z, 1.0 + a.x - b.y - c.z, a.y + b.x, a.z + c.x)
+  } else if b.y >= c.z {
+    quaternion(a.z - c.x, a.y + b.x, 1.0 - a.x + b.y - c.z, b.z + c.y)
+  } else {
+    quaternion(b.x - a.y, a.z + c.x, b.z + c.y, 1.0 - a.x - b.y + c.z)
+  }
+  q.normalize()
+}
+pub fn rodrigues_rotation(axis: Vec3, angle: F64) -> Result[Mat3, String] {
+  to_rotation_matrix(quaternion_from_axis_angle(axis, angle)?)
+}
+pub fn slerp(start: Quaternion, end: Quaternion, t: F64) -> Result[Quaternion, String] {
+  let a = start.normalize()?
+  let b = end.normalize()?
+  let dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+  let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+  let cosine = dot.abs().min(1.0)
+  let theta = ((1.0 - cosine) * (1.0 + cosine)).sqrt().atan2(cosine)
+  let u = if theta < 1.0e-7 { 1.0 - t } else { ((1.0 - t) * theta).sin() / theta.sin() }
+  let v = sign * (if theta < 1.0e-7 { t } else { (t * theta).sin() / theta.sin() })
+  quaternion(u * a.w + v * b.w, u * a.x + v * b.x, u * a.y + v * b.y, u * a.z + v * b.z).normalize()
+}
+
+pub struct Transform3D { pub rotation: Quaternion, pub translation: Vec3 }
+pub fn identity_transform() -> Transform3D { Transform3D { rotation: quaternion(1.0, 0.0, 0.0, 0.0), translation: vec3(0.0, 0.0, 0.0) } }
+
+pub fn transform3d(q: Quaternion, t: Vec3) -> Result[Transform3D, String] {
+  if !t.norm().is_finite() {
+    return Err("non-finite translation")
+  }
+  Ok(Transform3D { rotation: q.normalize()?, translation: t })
+}
+
+impl Transform3D {
+  pub fn apply(self: Self, v: Vec3) -> Result[Vec3, String] { Ok(self.rotation.rotate_vec3(v)?.add(self.translation)) }
+  /// Apply b first, then self.
+  pub fn compose(self: Self, b: Self) -> Result[Self, String] {
+    transform3d(self.rotation.mul(b.rotation), self.apply(b.translation)?)
+  }
+  pub fn inverse(self: Self) -> Result[Self, String] {
+    let q = self.rotation.normalize()?.conjugate()
+    transform3d(q, q.rotate_vec3(self.translation.scale(-1.0))?)
+  }
+}
+/// Original indices of the lower convex envelope of y(x), in increasing x.
+/// For coincident abscissae keep the lowest ordinate.
+pub fn lower_hull(x: Array[F64], y: Array[F64]) -> Result[Array[Int], String] {
+  if x.len() != y.len() {
+    return Err("length mismatch")
+  }
+  for i in 0..<x.len() {
+    if !(x[i].is_finite() && y[i].is_finite()) {
+      return Err("non-finite point")
+    }
+  }
+  let mut ids: Array[Int] = []
+  for i in 0..<x.len() { ids = ids.push(i) }
+  let order = ids.sort_by(fn(i: Int, j: Int) {
+    if x[i] < x[j] { -1 } else if x[i] > x[j] { 1 } else { 0 }
+  })
+  let mut stack = order
+  let mut n = 0
+  for i in order {
+    if n > 0 && x[i] == x[stack[n - 1]] {
+      if y[i] >= y[stack[n - 1]] { continue }
+      n -= 1
+    }
+    while n >= 2 {
+      let a = stack[n - 2]
+      let b = stack[n - 1]
+      let cross = (x[b] - x[a]) * (y[i] - y[a]) - (y[b] - y[a]) * (x[i] - x[a])
+      if !cross.is_finite() {
+        return Err("orientation overflow")
+      }
+      if cross > 0.0 { break }
+      n -= 1
+    }
+    stack[n] = i
+    n += 1
+  }
+  Ok(stack.slice(0, n).unwrap_or([]))
+}
+
+pub struct ConvexHull3D {
+  pub vertices: Array[Int], pub faces: Array[(Int, Int, Int)], pub area: F64, pub volume: F64,
+}
+fn normal(points: Array[Vec3], face: (Int, Int, Int)) -> Vec3 {
+  let (i, j, k) = face
+  points[j].sub(points[i]).cross(points[k].sub(points[i]))
+}
+fn oriented(points: Array[Vec3], p: Vec3, i: Int, j: Int, k: Int) -> (Int, Int, Int) {
+  if normal(points, (i, j, k)).dot(p.sub(points[i])) > 0.0 { (i, k, j) } else { (i, j, k) }
+}
+/// Incremental hull. The initial tetrahedron's centroid stays inside every update.
+pub fn convex_hull_3d(points: Array[Vec3]) -> Result[ConvexHull3D, String] {
+  if points.len() < 4 || !points.iter().all(fn(p: Vec3) { p.norm().is_finite() }) {
+    return Err("need four finite, noncoplanar points")
+  }
+  let origin = points[0]
+  let mut scale = 0.0
+  let mut b = 0
+  for i in 1..<points.len() {
+    let d = points[i].distance(origin)
+    if d > scale { b = i
+      scale = d
+    }
+  }
+  if !(scale > 0.0 && scale.is_finite()) {
+    return Err("degenerate point range")
+  }
+  let ps = points.iter().map(fn(p: Vec3) { p.sub(origin).scale(1.0 / scale) }).collect()
+  let mut c = 0
+  let mut height = 0.0
+  for i in 1..<ps.len() {
+    let h = ps[i].cross(ps[b]).norm()
+    if h > height { c = i
+      height = h
+    }
+  }
+  let n = ps[b].cross(ps[c]).normalize()?
+  let mut d = 0
+  let mut depth = 0.0
+  for i in 1..<ps.len() {
+    let h = ps[i].dot(n).abs()
+    if h > depth { d = i
+      depth = h
+    }
+  }
+  if depth < 1e-12 {
+    return Err("coplanar points")
+  }
+  let center = ps[b].add(ps[c]).add(ps[d]).scale(0.25)
+  let mut faces = [oriented(ps, center, 0, b, c), oriented(ps, center, 0, b, d), oriented(ps, center, 0, c, d), oriented(ps, center, b, c, d)]
+  for i in 1..<ps.len() {
+    if i == b || i == c || i == d { continue }
+    let mut next: Array[(Int, Int, Int)] = []
+    let mut edges: Array[(Int, Int)] = []
+    for f in faces {
+      let u = normal(ps, f)
+      if u.dot(ps[i].sub(ps[f.0])) <= 1e-12 * u.norm() {
+        next = next.push(f)
+      } else {
+        edges = edges.push((f.0, f.1)).push((f.1, f.2)).push((f.2, f.0))
+      }
+    }
+    for pair in edges {
+      if !edges.contains((pair.1, pair.0)) {
+        next = next.push(oriented(ps, center, pair.0, pair.1, i))
+      }
+    }
+    faces = next
+  }
+  let mut vertices: Array[Int] = []
+  let mut area = 0.0
+  let mut volume = 0.0
+  for face in faces {
+    let u = normal(ps, face)
+    area += 0.5 * u.norm() * scale * scale
+    volume += u.dot(ps[face.0].sub(center)) * scale * scale * scale / 6.0
+    for k in [face.0, face.1, face.2] { if !vertices.contains(k) { vertices = vertices.push(k) } }
+  }
+  if !(volume > 0.0 && volume.is_finite() && area.is_finite()) {
+    return Err("invalid hull volume or area")
+  }
+  Ok(ConvexHull3D { vertices: vertices, faces: faces, area: area, volume: volume })
 }

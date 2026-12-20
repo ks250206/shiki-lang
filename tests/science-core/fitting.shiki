@@ -1,0 +1,92 @@
+import std.numeric
+import std.linalg as matrix
+
+fn bounded_lm() -> Result[Unit, String] {
+  assert numeric.parameter(3.0, 0.0, 1.0).is_err()
+  let p = numeric.parameter(0.5, 0.0, 5.0)?
+  let f = fn(x: Array[F64]) -> Result[Array[F64], String] { Ok([x[0] * x[0] - 4.0, x[0] - 2.0]) }
+  let fit = numeric.levenberg_marquardt(f, [p], numeric.LmOptions { max_iterations: 60, max_evaluations: 300, tolerance: 1e-10 })?
+  assert fit.converged && (fit.values[0] - 2.0).abs() < 1.0e-9
+  let edge = numeric.levenberg_marquardt(f, [numeric.parameter(0.1, 0.0, 1.5)?], numeric.LmOptions { max_iterations: 60, max_evaluations: 300, tolerance: 1e-10 })?
+  assert edge.converged && edge.values[0] == 1.5 && edge.standard_errors == None
+  let limited = numeric.levenberg_marquardt(f, [p], numeric.LmOptions { max_iterations: 1, max_evaluations: 3, tolerance: 1e-10 })?
+  assert !limited.converged && limited.evaluations == 3
+  Ok(())
+}
+
+fn constrained_linear_fit() -> Result[Unit, String] {
+  let a = matrix.from_rows([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]])?
+  let fit = numeric.nnls(a, [-1.0, 1.0, 3.0], [0])?
+  assert fit.residual_norm < 1.0e-12 && (fit.x[0] + 1.0).abs() < 1.0e-12
+  let bounded = numeric.nnls(a, [-1.0, 1.0, 3.0], [])?
+  assert bounded.x[0] == 0.0 && (bounded.x[1] - 1.4).abs() < 1.0e-12
+  Ok(())
+}
+
+fn covariance_at_budget() -> Result[Unit, String] {
+  let f = fn(x: Array[F64]) -> Result[Array[F64], String] { Ok([x[0] - 1.0, 1.0]) }
+  let p = numeric.parameter(1.0000001, 0.0, 2.0)?
+  let fit = numeric.levenberg_marquardt(f, [p], numeric.LmOptions { max_iterations: 1, max_evaluations: 4, tolerance: 1e-10 })?
+  assert fit.converged && fit.standard_errors.is_some()
+  Ok(())
+}
+
+fn tied_nnls_departures_and_damped_stall() -> Result[Unit, String] {
+  let a = matrix.from_rows([[5.0, 0.0, 1.0], [0.0, 5.0, 1.0], [0.0, 0.0, 0.5]])?
+  let fit = numeric.nnls(a, [1.0, 1.0, 1.0], [])?
+  assert fit.x[0] == 0.0 && fit.x[1] == 0.0 && (fit.x[2] - 10.0 / 9.0).abs() < 1e-12
+  let f = fn(x: Array[F64]) -> Result[Array[F64], String] {
+    Ok([if x[0].abs() <= 1e-11 { 1.0 + x[0] } else { 2.0 }])
+  }
+  let p = numeric.parameter(0.0, -1.0, 1.0)?
+  let stalled = numeric.levenberg_marquardt(f, [p], numeric.LmOptions { max_iterations: 16, max_evaluations: 40, tolerance: 1e-10 })?
+  assert !stalled.converged && stalled.cost < 0.5
+  Ok(())
+}
+
+fn scaled_fit() -> Result[Unit, String] {
+  let residual = fn(p: Array[F64]) -> Result[Array[F64], String] {
+    let a = p[0] * 1.0e8 - 2.0
+    let b = p[1] * 1.0e-8 - 3.0
+    Ok([a + b, a - b, a + 2.0 * b])
+  }
+  let params = [numeric.parameter(1e-8, 0.0, 1.0)?, numeric.parameter(1e8, 0.0, 1e9)?]
+  let fit = numeric.levenberg_marquardt(residual, params, numeric.LmOptions { max_iterations: 200, max_evaluations: 10000, tolerance: 1e-10 })?
+  assert fit.converged && fit.cost < 1e-20
+  assert (fit.values[0] * 1e8 - 2.0).abs() < 1e-10
+  assert (fit.values[1] * 1e-8 - 3.0).abs() < 1e-10
+  let invalid = fn(p: Array[F64]) -> Result[Array[F64], String] { Ok([p[0]]) }
+  assert numeric.levenberg_marquardt(invalid, params, numeric.LmOptions { max_iterations: 200, max_evaluations: 10000, tolerance: 1e-10 }).is_err()
+  let changing = fn(p: Array[F64]) -> Result[Array[F64], String] {
+    Ok(if p[0] == 1e-8 { [p[0], p[1]] } else { [p[0]] })
+  }
+  assert numeric.levenberg_marquardt(changing, params, numeric.LmOptions { max_iterations: 200, max_evaluations: 10000, tolerance: 1e-10 }).is_err()
+  let tied = matrix.from_rows([[1.0, 1.0], [2.0, 2.0]])?
+  assert numeric.nnls(tied, [1.0, 2.0], [])?.residual_norm < 1e-10
+  assert numeric.nnls(tied, [1.0, 2.0], [2]).is_err()
+  Ok(())
+}
+
+fn almost_dependent() -> Result[Unit, String] {
+  let residual = fn(p: Array[F64]) -> Result[Array[F64], String] {
+    let a = p[0] - 1.0
+    let b = p[1] - 2.0
+    Ok([a + b, a + 1.0000001 * b, a + 0.9999999 * b])
+  }
+  let par = numeric.parameter(0.5, 0.0, 3.0).unwrap()
+  let options = numeric.LmOptions { max_iterations: 100, max_evaluations: 500, tolerance: 1e-10 }
+  let fit = numeric.levenberg_marquardt(residual, [par, par], options)?
+  assert fit.converged && fit.cost < 1e-25
+  assert (fit.values[0] - 1.0).abs() < 1e-8 && (fit.values[1] - 2.0).abs() < 1e-8
+  Ok(())
+}
+
+fn main() effects { Console } {
+  bounded_lm().unwrap()
+  constrained_linear_fit().unwrap()
+  covariance_at_budget().unwrap()
+  tied_nnls_departures_and_damped_stall().unwrap()
+  scaled_fit().unwrap()
+  almost_dependent().unwrap()
+  println("ok")
+}

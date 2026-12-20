@@ -1,6 +1,7 @@
 module std.linalg
 
 import std.numpy
+import std.math
 
 const MAX_ELEMENTS: Int = 1048576
 
@@ -1215,4 +1216,328 @@ pub fn cond_with(a: Matrix, tol: SvdTolerance) -> Result[F64, String] {
     return Ok(1.0 / 0.0)
   }
   Ok(s_max / s_min)
+}
+
+pub struct ComplexMatrix {
+  m: Int, n: Int, data: Array[Complex[F64]],
+}
+pub fn complex_from_rows(rows: Array[Array[Complex[F64]]]) -> Result[ComplexMatrix, String] {
+  if rows.len() == 0 || rows[0].len() == 0 {
+    return Err("empty matrix")
+  }
+  let n = rows[0].len()
+  if rows.len() > MAX_ELEMENTS / n { return Err("complex matrix too large") }
+  let mut data: Array[Complex[F64]] = []
+  for r in rows {
+    if r.len() != n {
+      return Err("ragged matrix")
+    }
+    for v in r {
+      if !v.is_finite() {
+        return Err("non-finite entry")
+      }
+      data = data.push(v)
+    }
+  }
+  Ok(ComplexMatrix { m: rows.len(), n: n, data: data })
+}
+
+pub fn complex_from_real(x: Matrix) -> ComplexMatrix {
+  ComplexMatrix { m: x.row_count(), n: x.col_count(), data: x.to_flat().iter().map(fn(v: F64) { Complex(v, 0.0) }).collect() }
+}
+
+pub fn complex_from_real_imag(re: Matrix, im: Matrix) -> Result[ComplexMatrix, String] {
+  if re.row_count() != im.row_count() || re.col_count() != im.col_count() {
+    return Err("shape mismatch")
+  }
+  let a = re.to_flat()
+  let b = im.to_flat()
+  let mut data: Array[Complex[F64]] = []
+  for i in 0..<a.len() { data = data.push(Complex(a[i], b[i])) }
+  Ok(ComplexMatrix { m: re.row_count(), n: re.col_count(), data: data })
+}
+
+pub fn complex_identity(n: Int) -> Result[ComplexMatrix, String] { Ok(complex_from_real(identity(n)?)) }
+
+pub fn complex_zeros(m: Int, n: Int) -> Result[ComplexMatrix, String] { Ok(complex_from_real(zeros(m, n)?)) }
+
+impl ComplexMatrix {
+  pub fn rows(self: Self) -> Int { self.m }
+  pub fn cols(self: Self) -> Int { self.n }
+  pub fn raw_re(self: Self) -> Array[F64] { self.data.iter().map(fn(z: Complex[F64]) { z.real() }).collect() }
+  pub fn raw_im(self: Self) -> Array[F64] { self.data.iter().map(fn(z: Complex[F64]) { z.imag() }).collect() }
+  pub fn real_part(self: Self) -> Result[Matrix, String] { from_flat(self.m, self.n, self.raw_re()) }
+  pub fn imag_part(self: Self) -> Result[Matrix, String] { from_flat(self.m, self.n, self.raw_im()) }
+  pub fn get(self: Self, i: Int, j: Int) -> Option[Complex[F64]] {
+    if i < 0 || i >= self.m || j < 0 || j >= self.n { None } else { Some(self.data[i * self.n + j]) }
+  }
+  pub fn with_set(self: Self, i: Int, j: Int, x: Complex[F64]) -> Result[Self, String] {
+    if self.get(i, j) == None || !x.is_finite() {
+      return Err("invalid entry")
+    }
+    let mut d = self.data
+    d[i * self.n + j] = x
+    Ok(ComplexMatrix { m: self.m, n: self.n, data: d })
+  }
+  pub fn transpose(self: Self) -> Self {
+    let mut d: Array[Complex[F64]] = []
+    for i in 0..<self.data.len() { d = d.push(self.data[(i % self.m) * self.n + i / self.m]) }
+    ComplexMatrix { m: self.n, n: self.m, data: d }
+  }
+  pub fn conj(self: Self) -> Self {
+    ComplexMatrix { m: self.m, n: self.n, data: self.data.iter().map(fn(z: Complex[F64]) { z.conj() }).collect() }
+  }
+  pub fn adjoint(self: Self) -> Self { self.transpose().conj() }
+  pub fn is_hermitian(self: Self, tol: F64) -> Bool {
+    if self.m != self.n || !(tol >= 0.0 && tol.is_finite()) {
+      return false
+    }
+    for i in 0..<self.m {
+      for j in 0..=i {
+        if !((self.data[i * self.n + j] - self.data[j * self.n + i].conj()).abs() <= tol) {
+          return false
+        }
+      }
+    }
+    true
+  }
+  pub fn add(self: Self, b: Self) -> Result[Self, String] {
+    if self.m != b.m || self.n != b.n {
+      return Err("shape mismatch")
+    }
+    let mut d: Array[Complex[F64]] = []
+    for i in 0..<self.data.len() { d = d.push(self.data[i] + b.data[i]) }
+    Ok(ComplexMatrix { m: self.m, n: self.n, data: d })
+  }
+  pub fn sub(self: Self, b: Self) -> Result[Self, String] { self.add(b.scale_real(-1.0)) }
+  pub fn scale(self: Self, k: Complex[F64]) -> Self {
+    ComplexMatrix { m: self.m, n: self.n, data: self.data.iter().map(fn(z: Complex[F64]) { z * k }).collect() }
+  }
+  pub fn scale_real(self: Self, k: F64) -> Self { self.scale(Complex(k, 0.0)) }
+  pub fn trace(self: Self) -> Result[Complex[F64], String] {
+    if self.m != self.n {
+      return Err("expected square matrix")
+    }
+    let mut value = Complex(0.0, 0.0)
+    for i in 0..<self.n { value = value + self.data[i * self.n + i] }
+    Ok(value)
+  }
+  pub fn frobenius_norm(self: Self) -> F64 {
+    let mut norm = 0.0
+    for v in self.data { norm = math.hypot(norm, v.abs()) }
+    norm
+  }
+  pub fn mul_vec(self: Self, x: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] {
+    if x.len() != self.n {
+      return Err("shape mismatch")
+    }
+    let mut result: Array[Complex[F64]] = []
+    for i in 0..<self.m {
+      let mut y = Complex(0.0, 0.0)
+      for j in 0..<self.n { y = y + self.data[i * self.n + j] * x[j] }
+      result = result.push(y)
+    }
+    Ok(result)
+  }
+  pub fn matmul(self: Self, b: Self) -> Result[Self, String] {
+    if self.n != b.m {
+      return Err("shape mismatch")
+    }
+    if self.m > MAX_ELEMENTS / b.n { return Err("complex matrix too large") }
+    let t = b.transpose()
+    let mut cols: Array[Array[Complex[F64]]] = []
+    for i in 0..<t.m { cols = cols.push(self.mul_vec(t.data.slice(i * t.n, (i + 1) * t.n).unwrap_or([]))?) }
+    Ok(complex_from_rows(cols)?.transpose())
+  }
+}
+
+/// Reuse a single LU factorization for all columns of b.
+pub fn solve_matrix(a: Matrix, b: Matrix) -> Result[Matrix, String] {
+  let f = lu(a)?
+  let mut cols: Array[Array[F64]] = []
+  for col in b.transpose()?.to_rows() { cols = cols.push(lu_solve(f, col)?) }
+  from_rows(cols)?.transpose()
+}
+
+/// Scaling and squaring with a diagonal [13/13] Padé approximant.
+/// Evaluate the even and odd polynomials in A², A⁴ and A⁶.
+pub fn expm(a: Matrix) -> Result[Matrix, String] {
+  if !a.is_square() || !all_finite(a.data) { return Err("expected a finite square matrix") }
+  let mut x = a
+  let mut count = 0
+  while x.frobenius_norm() > 5.371920351148152 {
+    x = x.scale(0.5)?
+    count += 1
+  }
+  let eye = identity(a.rows)?
+  let x2 = x.matmul(x)?
+  let x4 = x2.matmul(x2)?
+  let x6 = x4.matmul(x2)?
+  let odd = x6.add(x4.scale(16380.0)?)?.add(x2.scale(40840800.0)?)?
+  let even = x6.scale(182.0)?.add(x4.scale(960960.0)?)?.add(x2.scale(1323241920.0)?)?
+  let u = x.matmul(x6.matmul(odd)?.add(x6.scale(33522128640.0)?)?
+    .add(x4.scale(10559470521600.0)?)?.add(x2.scale(1187353796428800.0)?)?
+    .add(eye.scale(32382376266240000.0)?)?)?
+  let v = x6.matmul(even)?.add(x6.scale(670442572800.0)?)?
+    .add(x4.scale(129060195264000.0)?)?.add(x2.scale(7771770303897600.0)?)?
+    .add(eye.scale(64764752532480000.0)?)?
+  let mut result = solve_matrix(v.sub(u)?, v.add(u)?)?
+  for _ in 0..<count { result = result.matmul(result)? }
+  if !all_finite(result.data) { return Err("matrix exponential overflow") }
+  Ok(result)
+}
+
+pub fn polar(a: Matrix) -> Result[(Matrix, Matrix), String] {
+  let f = svd(a)?
+  let q = f.u.matmul(f.vt)?
+  let h = f.vt.transpose()?.matmul(diagonal(f.s)?)?.matmul(f.vt)?
+  Ok((q, h))
+}
+
+// A+iB acts on [x,y] by [[A,-B],[B,A]]. Use this isometry to reuse
+// the standard real solvers, preserving singular values in equal pairs.
+fn block(a: ComplexMatrix) -> Result[Matrix, String] {
+  if a.data.len() > MAX_ELEMENTS / 4 { return Err("complex block matrix too large") }
+  let m = a.rows()
+  let n = a.cols()
+  let mut entries: Array[F64] = []
+  for i in 0..<(2 * m) {
+    for j in 0..<(2 * n) {
+      let k = (i % m) * n + j % n
+      let v = if (i < m) == (j < n) { a.data[k].real() } else if i < m { -a.data[k].imag() } else { a.data[k].imag() }
+      entries = entries.push(v)
+    }
+  }
+  from_flat(2 * m, 2 * n, entries)
+}
+fn unblock(b: Matrix) -> Result[ComplexMatrix, String] {
+  let m = b.row_count() / 2
+  let n = b.col_count() / 2
+  let a = b.to_flat()
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for i in 0..<m {
+    let mut row: Array[Complex[F64]] = []
+    for j in 0..<n { row = row.push(Complex(a[2 * n * i + j], a[2 * n * (i + m) + j])) }
+    rows = rows.push(row)
+  }
+  complex_from_rows(rows)
+}
+pub fn solve_complex_matrix(a: ComplexMatrix, b: ComplexMatrix) -> Result[ComplexMatrix, String] {
+  unblock(solve_matrix(block(a)?, block(b)?)?)
+}
+pub fn solve_complex(a: ComplexMatrix, b: Array[Complex[F64]]) -> Result[Array[Complex[F64]], String] {
+  if a.rows() != b.len() {
+    return Err("right-hand side length mismatch")
+  }
+  let mut rhs = b.iter().map(fn(z: Complex[F64]) { z.real() }).collect()
+  for z in b { rhs = rhs.push(z.imag()) }
+  let x = solve(block(a)?, rhs)?
+  let mut out: Array[Complex[F64]] = []
+  for i in 0..<b.len() { out = out.push(Complex(x[i], x[i + b.len()])) }
+  Ok(out)
+}
+pub fn inv_complex(a: ComplexMatrix) -> Result[ComplexMatrix, String] { unblock(inv(block(a)?)?) }
+pub fn pinv_complex(a: ComplexMatrix, cutoff: F64) -> Result[ComplexMatrix, String] {
+  unblock(pinv_with(block(a)?, rcond(cutoff)?)?)
+}
+pub fn lstsq_complex(a: ComplexMatrix, b: Array[Complex[F64]], cutoff: F64) -> Result[Array[Complex[F64]], String] {
+  pinv_complex(a, cutoff)?.mul_vec(b)
+}
+// The real SVD can pair null vectors inconsistently with multiplication
+// by i. Complete the partial isometry in complex space instead.
+fn complement(q: ComplexMatrix, count: Int) -> Result[ComplexMatrix, String] {
+  let mut p = complex_identity(q.rows())?.sub(q.matmul(q.adjoint())?)?
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for _ in 0..<count {
+    let mut pivot = 0
+    for i in 1..<p.rows() {
+      if p.get(i, i).unwrap().real() > p.get(pivot, pivot).unwrap().real() { pivot = i }
+    }
+    let norm = p.get(pivot, pivot).unwrap().real().sqrt()
+    let mut row: Array[Complex[F64]] = []
+    for j in 0..<p.cols() { row = row.push(p.get(pivot, j).unwrap().scale(1.0 / norm)) }
+    rows = rows.push(row)
+    let v = complex_from_rows([row])?
+    p = p.sub(v.adjoint().matmul(v)?)?
+  }
+  complex_from_rows(rows)
+}
+pub fn polar_complex(a: ComplexMatrix) -> Result[(ComplexMatrix, ComplexMatrix), String] {
+  let f = svd(block(a)?)?
+  let tol = F64.EPSILON * a.rows().max(a.cols()).to_f64() * f.s[0]
+  let mut mask: Array[F64] = []
+  let mut missing = 0
+  for i in 0..<a.rows().min(a.cols()) {
+    let keep = f.s[2 * i] > tol
+    if !keep { missing += 1 }
+    let v = if keep { 1.0 } else { 0.0 }
+    mask = mask.push(v).push(v)
+  }
+  let mut q = unblock(f.u.matmul(diagonal(mask)?)?.matmul(f.vt)?)?
+  let h = unblock(f.vt.transpose()?.matmul(diagonal(f.s)?)?.matmul(f.vt)?)?
+  if missing > 0 {
+    let left = complement(q, missing)?
+    let right = complement(q.adjoint(), missing)?
+    q = q.add(left.adjoint().matmul(right)?)?
+  }
+  Ok((q, h))
+}
+
+pub fn cholesky_complex(a: ComplexMatrix) -> Result[ComplexMatrix, String] {
+  if !a.is_hermitian(1.0e-12 * a.frobenius_norm()) {
+    return Err("expected Hermitian matrix")
+  }
+  let n = a.rows()
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for i in 0..<n {
+    let mut r = Array.filled(n, Complex(0.0, 0.0))
+    for j in 0..=i {
+      let mut z = a.get(i, j).unwrap()
+      for k in 0..<j {
+        let other = if j == i { r[k] } else { rows[j][k] }
+        z = z - r[k] * other.conj()
+      }
+      if i == j {
+        if z.real() <= 0.0 {
+          return Err("not positive definite")
+        }
+        r[j] = Complex(z.real().sqrt(), 0.0)
+      } else { r[j] = z / rows[j][j] }
+    }
+    rows = rows.push(r)
+  }
+  complex_from_rows(rows)
+}
+pub fn det_complex(a: ComplexMatrix) -> Result[Complex[F64], String] {
+  let n = a.rows()
+  if n != a.cols() {
+    return Err("expected square matrix")
+  }
+  let mut rows: Array[Array[Complex[F64]]] = []
+  for i in 0..<n { rows = rows.push(a.data.slice(i * n, (i + 1) * n).unwrap()) }
+  let mut product = Complex(1.0, 0.0)
+  for k in 0..<n {
+    let mut pivot = k
+    for i in (k + 1)..<n { if rows[i][k].abs() > rows[pivot][k].abs() { pivot = i } }
+    if rows[pivot][k].abs() == 0.0 {
+      return Ok(Complex(0.0, 0.0))
+    }
+    if pivot != k {
+      let old = rows[k]
+      rows[k] = rows[pivot]
+      rows[pivot] = old
+      product = product.scale(-1.0)
+    }
+    product = product * rows[k][k]
+    for i in (k + 1)..<n {
+      let mut r = rows[i]
+      let ratio = r[k] / rows[k][k]
+      for j in (k + 1)..<n { r[j] = r[j] - ratio * rows[k][j] }
+      rows[i] = r
+    }
+  }
+  if !product.is_finite() {
+    return Err("determinant overflow")
+  }
+  Ok(product)
 }

@@ -1,0 +1,8 @@
+import std.data
+
+fn main() effects { Console } {
+  let frame = data.read_csv_with("a\tb\n\t2\n3\t4\n", '\t', '.').unwrap()
+  assert frame.ints("a").unwrap().values == [None, Some(3)]
+  assert frame.ints("b").unwrap().values == [Some(2), Some(4)]
+  println("ok")
+}

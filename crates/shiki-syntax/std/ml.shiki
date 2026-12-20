@@ -1,5 +1,7 @@
 module std.ml
 
+import std.math
+
 pub struct Split {
   pub train: Array[Int],
   pub test: Array[Int],
@@ -913,6 +915,7 @@ pub fn fit_softmax_with(rows: Array[Array[F64]], labels: Array[Int], classes: In
 }
 
 impl Scaler {
+  pub fn inverse_transform(self: Self, x: F64) -> F64 { self.mean + x * self.scale }
   pub fn transform(self: Self, x: F64) -> F64 { transform(self, x) }
 }
 
@@ -937,4 +940,87 @@ impl Classifier {
   pub fn class_coefficients(self: Self, k: Int) -> Result[Coefficients, String] { class_coefficients(self, k) }
   pub fn original_class_coefficients(self: Self, k: Int) -> Result[Coefficients, String] { original_class_coefficients(self, k) }
   pub fn to_json(self: Self) -> Result[String, String] { encode_classifier(self) }
+}
+
+pub enum Scaling { Standard, Robust, MinMax(F64, F64) }
+pub struct FeatureScaler { columns: Array[Scaler], offset: F64 }
+// Quartiles of a nonempty sorted column with linear interpolation.
+fn quartile(values: Array[F64], k: Int) -> F64 {
+  let pos = (values.len() - 1) * k
+  let i = pos / 4
+  let next = (i + 1).min(values.len() - 1)
+  math.lerp(values[i], values[next], (pos % 4).to_f64() / 4.0)
+}
+
+/// Rows use the same feature layout as fit_linear and fit_softmax.
+/// Standard uses population variance. Robust uses the median and IQR.
+pub fn fit_scaler(rows: Array[Array[F64]], mode: Scaling) -> Result[FeatureScaler, String] {
+  if rows.is_empty() || rows[0].is_empty() || rows.len() > 1048576 / rows[0].len() {
+    return Err("invalid feature matrix size")
+  }
+  let width = rows[0].len()
+  for row in rows {
+    if row.len() != width { return Err("ragged feature matrix") }
+  }
+  let mut columns: Array[Scaler] = []
+  let mut offset = 0.0
+  for j in 0..<width {
+    let mut col: Array[F64] = []
+    let mut low = rows[0][j]
+    let mut high = low
+    for row in rows {
+      let value = row[j]
+      if !value.is_finite() { return Err("non-finite feature") }
+      low = low.min(value)
+      high = high.max(value)
+      col = col.push(value)
+    }
+    let (c, s) = match mode {
+      Standard => {
+        let model = if low == high { Scaler { mean: low, scale: 1.0 } } else { scaler(col)? }
+        (model.mean, model.scale)
+      },
+      Robust => {
+        let ordered = col.sorted()
+        (quartile(ordered, 2), quartile(ordered, 3) - quartile(ordered, 1))
+      },
+      MinMax(a, b) => {
+        if !(b > a && (b - a).is_finite()) { return Err("invalid target interval") }
+        offset = a
+        (low, (high - low) / (b - a))
+      },
+    }
+    if !s.is_finite() { return Err("scale overflow") }
+    columns = columns.push(Scaler { mean: c, scale: if s == 0.0 { 1.0 } else { s } })
+  }
+  Ok(FeatureScaler { columns: columns, offset: offset })
+}
+
+impl FeatureScaler {
+  fn apply(self: Self, x: Array[F64], inverse: Bool) -> Result[Array[F64], String] {
+    if x.len() != self.columns.len() {
+      return Err("wrong feature count")
+    }
+    let mut result: Array[F64] = []
+    for i in 0..<x.len() {
+      let column = self.columns[i]
+      let v = if inverse { column.inverse_transform(x[i] - self.offset) } else { column.transform(x[i]) + self.offset }
+      if !v.is_finite() {
+        return Err("non-finite feature")
+      }
+      result = result.push(v)
+    }
+    Ok(result)
+  }
+  pub fn transform_row(self: Self, x: Array[F64]) -> Result[Array[F64], String] { self.apply(x, false) }
+  pub fn transform(self: Self, x: Array[Array[F64]]) -> Result[Array[Array[F64]], String] {
+    let mut rows: Array[Array[F64]] = []
+    for row in x { rows = rows.push(self.apply(row, false)?) }
+    Ok(rows)
+  }
+  pub fn inverse_transform(self: Self, x: Array[Array[F64]]) -> Result[Array[Array[F64]], String] {
+    let mut rows: Array[Array[F64]] = []
+    for row in x { rows = rows.push(self.apply(row, true)?) }
+    Ok(rows)
+  }
 }

@@ -1,0 +1,25 @@
+import std.numeric
+
+fn curve() -> Result[Unit, String] {
+  let line = fn(v: F64, p: Array[F64]) { p[0] * v + p[1] }
+  let x = [0.0, 1.0, 2.0, 3.0]
+  let y = [1.0, 3.1, 4.9, 7.0]
+  let fit = numeric.curve_fit(line, x, y, [0.0, 0.0])?
+  assert (fit.params[0] - 1.98).abs() < 1e-8
+  assert (fit.params[1] - 1.03).abs() < 1e-8
+  assert (fit.covariance[0][0] - 0.0018).abs() < 1e-9
+  assert fit.correlation()[0][1] < -0.8 && fit.standard_errors()[0] > 0.0
+  let options = numeric.FitOptions {
+    lower: [0.0, 0.0], upper: [1.5, 10.0], vary: [true, false],
+    sigma: [1.0, 1.0, 2.0, 1.0], max_iterations: 100, tolerance: 1e-10,
+  }
+  let capped = numeric.curve_fit_with(line, x, y, [0.0, 1.0], options)?
+  assert capped.params == [1.5, 1.0] && capped.errors[1] == 0.0
+  assert capped.correlation()[0][1] == 0.0
+  Ok(())
+}
+
+fn main() effects { Console } {
+  curve().unwrap()
+  println("ok")
+}

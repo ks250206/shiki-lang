@@ -1,5 +1,6 @@
 module std.gp
 
+import std.math
 import std.linalg
 import std.random
 
@@ -1427,4 +1428,65 @@ fn ei_core(z: F64) -> F64 {
     return (normal_pdf(z) * (1.0 - t * mills)).max(0.0)
   }
   (z * normal_cdf(z) + normal_pdf(z)).max(0.0)
+}
+
+pub struct SparseGaussianProcess {
+  inducing: Array[Array[F64]], kernel: Kernel, mean: F64, weights: Array[F64], prior: linalg.Matrix, posterior: linalg.Matrix,
+}
+fn correlations(kernel: Kernel, points: Array[Array[F64]], x: Array[F64]) -> Result[Array[F64], String] {
+  let mut k: Array[F64] = []
+  for point in points { k = k.push(kernel.covariance(point, x)?) }
+  Ok(k)
+}
+/// FITC in whitened inducing coordinates. Noise is the observation variance.
+pub fn fit_sparse(x: Array[Array[F64]], y: Array[F64], inducing: Array[Array[F64]], kernel: Kernel, noise: F64) -> Result[SparseGaussianProcess, String] {
+  let m = inducing.len()
+  if x.is_empty() || x.len() != y.len() || m < 1 || m > 256 || !(noise > 0.0 && noise.is_finite()) {
+    return Err("invalid sparse GP data or noise")
+  }
+  check_point(y)?
+  if x[0].is_empty() { return Err("empty feature vector") }
+  let mean = safe_mean(y)
+  let mut cov: Array[Array[F64]] = []
+  for i in 0..<m {
+    let mut row = correlations(kernel, inducing, inducing[i])?
+    row[i] = row[i] * (1.0 + 1e-10)
+    cov = cov.push(row)
+  }
+  let prior = linalg.cholesky(linalg.from_rows(cov)?)?
+  let mut a = linalg.identity(m)?.to_flat()
+  let mut b = Array.filled(m, 0.0)
+  for i in 0..<x.len() {
+    let u = linalg.solve_lower(prior, correlations(kernel, inducing, x[i])?)?
+    // FITC keeps the diagonal of Kxx - Qxx in the training covariance.
+    let variance = noise + (kernel.variance - math.compensated_dot(u, u)?).max(0.0)
+    for j in 0..<m {
+      b[j] = b[j] + u[j] * (y[i] - mean) / variance
+      for k in 0..<m { a[j * m + k] = a[j * m + k] + u[j] * u[k] / variance }
+    }
+  }
+  let posterior = linalg.cholesky(linalg.from_flat(m, m, a)?)?
+  let weights = linalg.cholesky_solve(posterior, b)?
+  Ok(SparseGaussianProcess { inducing: inducing, kernel: kernel, mean: mean, weights: weights, prior: prior, posterior: posterior })
+}
+
+impl SparseGaussianProcess {
+  /// Posterior mean and latent standard deviation.
+  pub fn predict_one(self: Self, x: Array[F64]) -> Result[(F64, F64), String] {
+    let u = linalg.solve_lower(self.prior, correlations(self.kernel, self.inducing, x)?)?
+    let v = linalg.solve_lower(self.posterior, u)?
+    let mean = self.mean + math.compensated_dot(self.weights, u)?
+    let variance = self.kernel.covariance(x, x)? - math.compensated_dot(u, u)? + math.compensated_dot(v, v)?
+    Ok((mean, variance.max(0.0).sqrt()))
+  }
+  pub fn predict(self: Self, x: Array[Array[F64]]) -> Result[(Array[F64], Array[F64]), String] {
+    let mut mean: Array[F64] = []
+    let mut deviation: Array[F64] = []
+    for point in x {
+      let (a, b) = self.predict_one(point)?
+      mean = mean.push(a)
+      deviation = deviation.push(b)
+    }
+    Ok((mean, deviation))
+  }
 }
