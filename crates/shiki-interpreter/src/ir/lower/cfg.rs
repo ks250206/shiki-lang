@@ -47,6 +47,7 @@ fn basic(t: &IrTy, adts: &[Adt]) -> bool {
         IrTy::Int
         | IrTy::Bool
         | IrTy::Unit
+        | IrTy::Tensor(..)
         | IrTy::F64
         | IrTy::Char
         | IrTy::String

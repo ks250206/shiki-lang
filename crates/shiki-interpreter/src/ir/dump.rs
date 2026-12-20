@@ -326,6 +326,14 @@ pub fn ty(t: &IrTy) -> String {
         IrTy::Array(t) => format!("Array[{}]", ty(t)),
         IrTy::Slice(t) => format!("Slice[{}]", ty(t)),
         IrTy::Function(ps, r, e) => format!("fn({}) -> {} {}", list(ps), ty(r), effects(e)),
+        IrTy::Tensor(dtype, dims) => format!(
+            "Tensor[{}, {}]",
+            dtype,
+            dims.iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         IrTy::Environment(f) => format!("env f{}", f.0),
     }
 }

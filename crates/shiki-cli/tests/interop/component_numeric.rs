@@ -1,0 +1,104 @@
+use super::*;
+
+// Keep a compile + validation gate even on builders without a Wasm runtime.
+#[test]
+fn component_checks_fixed_carriers() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("numbers.shiki"),
+        r#"
+pub fn product(a: I128, b: I128) -> I128 { a * b }
+pub fn quotient(a: U128, b: U128) -> U128 { a / b }
+pub fn label(a: U64) -> String { (a + 1u64).to_string() }
+pub fn bits(a: U8) -> U8 { ~a << 1u8 }
+pub fn half(a: F64) -> F16 { a.to_f16() }
+"#,
+    )
+    .unwrap();
+    success(cli(dir, &["numbers.shiki", "--target", "component"]));
+    let bytes = fs::read(dir.join("numbers.component.wasm")).unwrap();
+    assert!(matches!(
+        wit_component::decode(&bytes).unwrap(),
+        wit_component::DecodedWasm::Component(..)
+    ));
+}
+
+#[test]
+#[ignore = "requires Wasmtime Python component bindings"]
+fn component_numeric_abi_both_frontends() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("numbers.py"), include_str!("component_numeric.py")).unwrap();
+    run(
+        dir,
+        "python3",
+        &["-B", "numbers.py", env!("CARGO_BIN_EXE_shiki")],
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn raw_library_ranges_both_frontends() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("text.shiki"),
+        "pub fn echo(s: String) -> String { s }",
+    )
+    .unwrap();
+    fs::write(dir.join("gc.shiki"), r#"
+pub fn echo(s: String) -> String { s }
+pub fn words(s: Array[U64]) -> Array[U64] { s }
+pub fn many(a: String, b: String, c: String, d: String, e: String, f: String, g: String, h: String, i: String) -> String { a }
+"#).unwrap();
+    fs::write(
+        dir.join("raw.mjs"),
+        r#"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+for (const name of ["text", "gc"]) {
+  const { instantiate, url } = await import("./" + name + ".mjs");
+  const bytes = readFileSync(url);
+  assert.equal(instantiate(bytes).echo(""), "");
+  const mod = new WebAssembly.Module(bytes);
+  const fresh = () => new WebAssembly.Instance(mod).exports;
+  const trap = f => assert.throws(() => f(fresh()), WebAssembly.RuntimeError);
+  const w = fresh();
+  assert.equal(w.cabi_realloc(0, 0, 1, 0), 32);
+  for (const p of [0, 32, w.memory.buffer.byteLength]) {
+    const result = w.echo(p, 0);
+    assert.equal(new DataView(w.memory.buffer).getUint32(result + 4, true), 0);
+    w.cabi_post_echo(result);
+  }
+  for (const [p, n] of [[1000000, 0], [0, 4], [31, 1], [65535, 2], [-1, 2]]) {
+    trap(w => w.echo(p, n));
+  }
+  if (name === "gc") {
+    trap(w => w.words(0, 1));
+    trap(w => w.words(24, 1));
+    trap(w => w.words(65544, 0));
+    trap(w => w.many(0));
+    trap(w => w.many(28));
+    trap(w => w.many(65532));
+    // The record is valid but its first nested string points into the header.
+    trap(w => {
+      const p = w.cabi_realloc(0, 0, 4, 72);
+      new DataView(w.memory.buffer).setUint32(p + 4, 1, true);
+      w.many(p);
+    });
+  }
+}
+"#,
+    )
+    .unwrap();
+    for frontend in [&[][..], &["--frontend", "stage0"][..]] {
+        for input in ["text.shiki", "gc.shiki"] {
+            success(cli(
+                dir,
+                &[&[input, "--target", "browser"][..], frontend].concat(),
+            ));
+        }
+        run(dir, "node", &["raw.mjs"]);
+    }
+}

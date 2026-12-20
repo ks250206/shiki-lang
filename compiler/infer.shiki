@@ -39,6 +39,7 @@ pub struct St {
   pub conversions: Array[(Name, Ty, Bool)],
   pub codec_bounds: Array[(Name, Ty)],
   pub coercions: Map[Int, (Loc, Ty, Ty)],
+  pub pattern_types: Map[Int, Ty],
   pub pending: Array[(Loc, Ty)],
   pub hint: Option[Ty],
   pub result: Ty,
@@ -853,8 +854,13 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
       Ok((St { contract: st.contract, locals: st.locals, ..next }, Ty.TyBool))
     },
     ExprKind.Construct(text, csv) => {
-      let input = c[0]
+      let constructor = tensor.constructor(text)
+      let count = if constructor == "zeros" || constructor == "ones" { 0 } else { 1 }
+      if c.len() != count {
+        return Err(fail(st, e.span, "SHK-T009", "wrong number of constructor arguments"))
+      }
       if text.starts_with("Quantity[") {
+        let input = c[0]
         if csv {
           return Err(fail(st, e.span, "SHK-T009", "CSV requires a rank-2 tensor"))
         }
@@ -865,6 +871,14 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
       let size = types.shape_size(t)
       if size == 0 {
         return Err(fail(st, e.span, "SHK-T009", "expected 1–8 positive dimensions and at most 1048576 elements"))
+      }
+      if count == 0 {
+        return Ok((st, t))
+      }
+      let input = c[0]
+      if constructor == "filled" {
+        let (st, _) = expect(st, input, Ty.TyF64)?
+        return Ok((st, t))
       }
       if csv {
         if types.parts(t).len() != 3 {
@@ -1297,6 +1311,11 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Https.request" | "Http3.request" => ("Network", "fn(String, String, String, String, Array[(String, String)], Array[Int]) -> (Int, Array[(String, String)], Array[Int])"),
     "WebRtc.loopback" => ("Network", "fn(String, String, Array[String]) -> Array[String]"),
     "WebRtc.loopback_bytes" => ("Network", "fn(String, String, Array[Array[Int]]) -> Array[Array[Int]]"),
+    "Dns.resolve" => ("Network", "fn(String, Int) -> Array[String]"),
+    "Udp.bind" => ("Network", "fn(String) -> UdpSocket"),
+    "Udp.close" => ("Network", "fn(UdpSocket) -> Unit"),
+    "Udp.recv_from" => ("Network", "fn(UdpSocket) -> (String, Array[Int])"),
+    "Http.post" => ("Network", "fn(String, String, Array[(String, String)], Array[Int]) -> (Int, Array[(String, String)], Array[Int])"),
     "Tcp.connect" => ("Network", "fn(String) -> TcpStream"),
     "Tcp.chunks" => ("Network", "fn(TcpStream, Int) -> TcpChunks"),
     "Tcp.next" => ("Network", "fn(TcpChunks) -> Option[Array[Int]]"),
@@ -1321,7 +1340,7 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Fs.read_bytes" => ("FileSystem", "fn(String) -> Array[Int]"),
     "Fs.write_text" | "Fs.replace_text" => ("FileSystem", "fn(String, String) -> Unit"),
     "Fs.write_bytes" | "Fs.replace_bytes" => ("FileSystem", "fn(String, Array[Int]) -> Unit"),
-    "Fs.create_dir" | "Fs.remove_temp" => ("FileSystem", "fn(String) -> Unit"),
+    "Fs.create_dir" | "Fs.remove" | "Fs.remove_temp" => ("FileSystem", "fn(String) -> Unit"),
     "Fs.list" => ("FileSystem", "fn(String) -> Array[String]"),
     "Env.get" => ("Environment", "fn(String) -> Option[String]"),
     "Sys.hostname" | "Sys.cwd" | "Sys.temp_dir" => ("Environment", "fn() -> String"),
@@ -1577,6 +1596,16 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if count == 0 && !written.is_empty() && !st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) {
     return Err(fail(st, n.span, "SHK-T002", "type arguments require a declared generic function"))
+  }
+  if n.text.starts_with("WebFormat.") {
+    let sig = match n.text {
+      "WebFormat.query" => "fn(String) -> Result[Array[(String, String)], String]",
+      "WebFormat.cookie" => "fn(String, String) -> Result[String, String]",
+      "WebFormat.decode" => "fn(String) -> Result[String, String]",
+      "WebFormat.form" => "fn(String, Array[Int], Int) -> Result[Array[(String, String, String, Array[Int])], String]",
+      _ => return Err(unknown(st, n)),
+    }
+    return apply(st, n, types.parse(sig), args, false)
   }
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
@@ -2815,6 +2844,26 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     return Ok((st, if width == Ty.TyNever || pad == Ty.TyNever { Ty.TyNever } else { Ty.TyString }))
   }
   if tensor.is_tensor(t) {
+    if n.text == "reshape" {
+      arity(st, n, 1, args.len())?
+      let error = fail(st, n.span, "SHK-T009", "reshape requires literal axes with the same element count")
+      if !is_array_literal(st, args[0]) {
+        return Err(error)
+      }
+      let mut axes = [types.parts(t)[0]]
+      for axis in st.arena[args[0]].children {
+        match kind_of(st, axis) {
+          Some(ExprKind.Lit(lexer.Literal.Int(k))) => { axes = axes.push(Ty.TyOther(k.to_string())) },
+          _ => return Err(error),
+        }
+      }
+      let out = Ty.TyNamed("Tensor", axes)
+      if types.shape_size(out) == 0 || types.shape_size(out) != types.shape_size(t) {
+        return Err(error)
+      }
+      let (st, _) = expect(st, args[0], Ty.TyArray(Ty.TyInt))?
+      return Ok((st, out))
+    }
     if ["matmul", "solve", "least_squares"].contains(n.text) {
       arity(st, n, 1, args.len())?
       let (st, b) = expr(st, args[0])?
@@ -3330,7 +3379,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     Ty.TyFixed(w) => w.starts_with("I"),
     Ty.TyNever => true,
     Ty.TyVar(_) => op == "-",
-    Ty.TyNamed(_, _) => units.dim(leaf) != "" || units.is_complex(leaf),
+    Ty.TyNamed(_, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf),
     _ => false,
   }
   if !negatable && candidates(st, t).contains("Neg") {
@@ -3573,13 +3622,16 @@ fn task(st: St, v: Int) -> Out {
         return apply(st, n, types.function([database, Ty.TyString, input], Ty.TyResult(result, Ty.TyString)), args, false)
       }
       if n.text.starts_with("Ai.") { require_label(st, "LLM", n.span)? }
-      if n.text == "Tcp.send" || n.text == "WebSocket.send" {
+      if n.text == "Udp.send_to" || n.text == "Tcp.send" || n.text == "WebSocket.send" {
         require_label(st, "Network", n.span)?
-        arity(st, n, 2, args.len())?
-        let socket = if n.text == "Tcp.send" { "TcpStream" } else { "WebSocket" }
+        let udp = n.text == "Udp.send_to"
+        arity(st, n, if udp { 3 } else { 2 }, args.len())?
+        let socket = if udp { "UdpSocket" } else if n.text == "Tcp.send" { "TcpStream" } else { "WebSocket" }
         let (st, _) = expect(st, args[0], Ty.TyNamed(socket, []))?
-        let (st, t) = expr(st, args[1])?
-        let st = if t == Ty.TyString { st } else { unify_at(st, Ty.TyArray(Ty.TyInt), t, st.arena[args[1]].span)? }
+        let st = if udp { expect(st, args[1], Ty.TyString)?.0 } else { st }
+        let data = args[args.len() - 1]
+        let (st, t) = expr(st, data)?
+        let st = if t == Ty.TyString { st } else { unify_at(st, Ty.TyArray(Ty.TyInt), t, st.arena[data].span)? }
         return Ok((st, Ty.TyResult(Ty.TyUnit, Ty.TyString)))
       }
       if ["Wit.call", "Wit.call_unit", "Sql.transaction", "Sql.query", "Ai.tool", "Ai.generate"].contains(n.text) {
@@ -4589,7 +4641,17 @@ fn pattern(st: St, id: Int, t: Ty, names: Set[String]) -> Result[(St, Set[String
       let st = bind(st, n, t, false)
       pattern(st, c[0], t, names.insert(n.text))
     },
-    Pattern.Lit(v) => Ok((literal_pattern(st, v, t, e.span)?, names)),
+    Pattern.Lit(v) => {
+      let st = literal_pattern(st, v, t, e.span)?
+      // A plain digit pattern inherits the subject's width. Preserve it
+      // for library lowering, outside the expression and binding spans
+      // exposed by the checker.
+      if let Ty.TyFixed(w) = res(st, t) {
+        let key = resolve.packed(loc(st, e.span))
+        return Ok((St { pattern_types: st.pattern_types.insert(key, Ty.TyFixed(w)), ..st }, names))
+      }
+      Ok((st, names))
+    },
     Pattern.Constant(n) => Ok((st, names)),
     Pattern.Tuple => if c.is_empty() { Ok((unify_at(st, t, Ty.TyUnit, e.span)?, names)) } else { variant_pattern(st, Name { text: types.TUPLE, span: e.span }, c, t, names, e.span) },
     Pattern.Variant(n) => if n.text.starts_with(".") { implicit_pattern(st, n, c, t, names, e.span) } else { variant_pattern(st, n, c, t, names, e.span) },
@@ -5192,7 +5254,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   finish(st)
 }
 
-pub struct Checked { pub associated: Map[Int, Array[TypeExpr]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+pub struct Checked { pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -5209,7 +5271,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { lenient, problems: [], associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  let mut st = St { lenient, problems: [], pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -5317,5 +5379,5 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
   for (_, d) in st.defs.iter() { defs = defs.push(d) }
   let mut out: Array[(Loc, Ty)] = []
   for (_, t) in st.types.iter() { out = out.push(t) }
-  Ok((Checked { associated: st.associated, calls: st.calls, coercions: st.coercions, g, defs, types: out }, problems.concat(st.problems)))
+  Ok((Checked { pattern_types: st.pattern_types, associated: st.associated, calls: st.calls, coercions: st.coercions, g, defs, types: out }, problems.concat(st.problems)))
 }

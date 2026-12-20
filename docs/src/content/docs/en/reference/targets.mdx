@@ -1,12 +1,12 @@
 ---
 title: Target & Environment Support Matrix
-description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1), Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 109 stdlib modules and 29 built-in types.
+description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1 and WASI 0.2), GPU, WebGPU, Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 110 stdlib modules and 29 built-in types.
 ---
 
 import { Aside } from '@astrojs/starlight/components'
 import TargetMatrix from '../../../../TargetMatrix.astro'
 
-Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **109-module compatibility matrix**.
+Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **110-module compatibility matrix**.
 
 ## Targets Overview
 
@@ -15,23 +15,123 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | **Interpreter (CLI)** | `shiki run` (default) | Direct evaluating VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Full language & every host effect (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) |
 | **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Cranelift and a C linker for Core, a bundled runner for full-runtime programs. No Cargo or rustc required. |
 | **Cranelift JIT** | `--target jit` for `shiki run` / `shiki test` | In-process machine code | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Core IR including aggregates, views, closures, Console and plain tests. Unsupported inputs report `SHK-B001` ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)) |
-| **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Bundled programs also run in Node WASI. No `Fs`, `Env` or network grants. |
+| **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Bundled programs also run in Node WASI. Direct commands can use granted directories and environment names. |
+| **WASI 0.2 component** | `--target wasip2` | Single `.wasm` Component | Wasmtime 51+ | Direct command or HTTP handler, bundled providers and policy-controlled networking. |
 | **Wasm-GC** | `--target wasm-gc` | `.wasm` + portable ES host | Node.js 24+, modern browsers, Cloudflare Workers, Deno, Bun | Experimental Core with scalars, `F64`, `Char`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup and Console; `wasm:js-string` (ON / auto polyfill / UTF-8 bridge OFF) and capability-gated `Json`, `Regex` and `Crypto` host boundaries; unmodified `std.geometry`, `std.graph`, `std.units`, `std.fsm`, `std.markdown`, `std.schema`, `std.serde`, `std.regex`, and `std.crypto` ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)) |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | ES Modules (`.mjs` + `.d.ts`) | Node.js 24.2+, Deno, Bun, Browser | Pure compute, `Json`/`Csv`/`Toml`/`Yaml`, `exact`, `regex`, `time`, `hash`, `crypto`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, basic Node.js `Fs`/`Http.get`/`Cli.args` |
+| **[GPU](#gpu)** | `--target gpu` | Core VM / standalone binary | Metal, Vulkan, DX12 | GPU-enabled CLI and prebuilt provider for standalone builds |
+| **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES module / Wasm-GC + ES host | WebGPU with module workers and shared memory | Stage 2 Tensor, reverse-mode autodiff and inference |
 | **Playground** | Browser Wasm Interpreter | In-browser Shiki VM | Modern browsers | Pure compute plus `Plot`, `Image`, `Compress`, `Regex`, `Time`, `Exact` (no host I/O or `std.crypto` family) |
-| **Browser / Component / FFI** | `--target browser` / `component` / `wit`, `--bindings python \| rust \| csharp` | Single-file library exports (`.mjs`, `.component.wasm`, `.py`, `.rs`, `.cs`) | Browsers, Wasm Component hosts, Python / Rust / .NET | Exports standalone pure & bundled-Rust modules (linear algebra, PRNG, stats, JSON) without Cargo runtime features |
+| **Browser / Component** | `--target browser` / `component` / `wit` | ES loader + Wasm, a component or its WIT | Modern browsers, Node.js 24+, Wasmtime 51+ | Direct Shiki Core Wasm and Canonical ABI. Builds offline without rustc or Cargo. |
+| **Native FFI** | `--bindings python \| rust \| csharp` | Native library and bindings | Python / Rust / .NET | Requires stable Rust and a native linker. |
 
 Stage 2 runs eight Core IR passes before generating native, JIT, Core JS, WasmGC or direct WASI code. Each pass must produce valid IR. Set `SHIKI_OPT_DISABLE=all` for a baseline, or name specific passes, for example `SHIKI_OPT_DISABLE=inline,const-fold`. Transformations preserve call-depth checks, checked arithmetic and cleanup order. [ADR 0332](https://github.com/ks250206/shiki-lang/blob/main/specification/0332-stage2-core-optimization-and-runtime-cache.md) records the safety conditions and measurements.
 
 <Aside type="caution" title="Call Depth & Stack Limits (SHK-R005)">
   - **Interpreter / Native / JS (`shiki run --target js`)**: call depth limit **10,000**, value nesting limit **100,000** (1 GiB stack for CLI & native binaries; 256 MiB worker for `shiki run --target js`).
   - **WASM (`--target wasm`)**: call depth limit **10,000**, value nesting limit **10,000**. When running a built `.wasm` externally, allocate at least 8 MiB of host stack (e.g., `wasmtime run -W max-wasm-stack=8388608`).
-  - **Playground / Browser / Component (`wasm32-unknown-unknown`)**: call depth limit **512**, value nesting limit **512** (per the target-specific constants in `crates/shiki-interpreter/src/lib.rs`).
+  - **Playground**: call depth limit **512**, value nesting limit **512** (per the target-specific constants in `crates/shiki-interpreter/src/lib.rs`).
 </Aside>
 
-## Four-Target Differential Conformance
+## GPU
 
-In CI, `scripts/conformance.py` (ADR 0257) compares **`interpreter`**, **`native`**, **`wasm`**, and **`js`** for exact byte-for-byte parity across stdout, exit status, effect ordering, and `--format=json` runtime diagnostics (code, line/column, and UTF-8 `startByte`/`endByte` spans). For JavaScript, it verifies both `shiki run --target js` and built ESM library modules (`shiki build --target js`), confirming that a bare `import` has no side effects while explicitly invoking `await mod.main()` produces identical oracle output and trap spans.
+Keep `lib/shiki/<target>/libshiki_gpu.a` (`shiki_gpu.lib` on Windows) beside the CLI in the extracted directory tree. `shiki build --target gpu` links this archive with the system C toolchain. The resulting program runs without the archive or Cargo.
+
+In v0.8.0, a GPU-enabled CLI runs verified Core on a WebGPU adapter through wgpu. The same runtime powers an executable built with the prebuilt GPU provider. Use F32 on Metal. F64 requires SHADER_F64. A missing adapter or a missing F64 feature for an F64 kernel reports `SHK-B002`.
+
+Intermediate tensors stay on the device. Reading values with `.data()`, formatting a tensor or recording a primal for differentiation can transfer data to the host. Reading the shape alone does not. Pipelines are cached per session. Adjacent single-use operations such as `x.matmul(w).add_bias(b).relu()` and `(x + y).tanh()` can share a dispatch. The GPU-only pass leaves JS and WasmGC programs unchanged.
+
+```sh
+shiki run examples/tensor_grad.shiki --target gpu
+shiki build examples/tensor_grad.shiki --target gpu -o model
+shiki bench benchmarks/gpu/chain.shiki --target cpu,gpu --format json
+SHIKI_OPT_DISABLE=tensor_fusion shiki bench benchmarks/gpu/attention.shiki --target gpu
+```
+
+[ADR 0341](https://github.com/ks250206/shiki-lang/blob/main/specification/0341-gpu-residency-fusion-and-bench.md)
+
+## WebGPU
+
+Build with a Stage 2 CLI. Both targets share the native GPU's fixed WGSL kernels for matrix products, elementwise operations, row reductions, softmax, reverse-mode gradients, multi-head attention and INT8 inference. Use `F32` for portability. The compiler needs no GPU or Cargo `gpu` feature.
+
+```sh
+shiki build examples/tensor_grad.shiki --target js --webgpu -o model.mjs
+shiki build examples/tensor_grad.shiki --target wasm-gc --webgpu -o model.wasm
+```
+
+Serve the files together from the same secure origin (HTTPS or localhost). Enable module workers and send the following headers on the page so `crossOriginIsolated` is true and `SharedArrayBuffer` is available. Use either entry point in a module script. Importing alone does not request a device.
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+```js
+import { main } from "./model.mjs"
+import { run } from "./model.wasm.mjs"
+
+const output = { stdout: text => console.log(text) }
+try {
+  await main(output)
+  // Wasm-GC alternative
+  // await run(await (await fetch("./model.wasm")).arrayBuffer(), output)
+} catch (error) {
+  if (error.code !== "SHK-B002") throw error
+  console.error(error.message)
+}
+```
+
+For Node.js 24.2+ with a WebGPU provider, use `shiki run examples/tensor_grad.shiki --target js --webgpu` or substitute `wasm-gc`. A missing `navigator.gpu`, a null adapter, or an `F64` Tensor without `shader-f64` produces `SHK-B002`. There is no implicit precision change or automatic retry. To run on CPU, use `shiki run examples/tensor_grad.shiki --target interpreter` or rebuild without `--webgpu` where the CPU backend supports the program. Playground runs on CPU. This mode takes a program entry point and does not support `--bindings typescript`, `--policy`, or guest arguments.
+
+## Typed Wasm libraries
+
+The entry module's pure, synchronous, non-generic `pub fn` declarations define the WIT world `library`. The embedded Stage 2 compiler generates the same import-free Core Wasm and Canonical ABI wrappers for both binary targets. The host validates the component before writing the output. The browser loader and the component host copy strings and lists before post-return. Execution requires Wasm GC, function references and exceptions.
+
+Use scalar values, strings, lists, tuples, maps, sets, records, variants, `Option` and `Result` at the boundary. Function bodies must lower to freestanding Core. Host effects, external providers and tensors are outside this subset. [ADR 0336](https://github.com/ks250206/shiki-lang/blob/main/specification/0336-pure-shiki-canonical-abi-components.md) describes memory ownership and numeric conversions.
+
+```sh
+shiki build examples/interop/reading.shiki --target wit -o reading.wit
+shiki build examples/interop/reading.shiki --target component -o reading.component.wasm
+shiki build examples/interop/reading.shiki --target browser -o reading.mjs
+```
+
+## Run a WASI 0.2 command
+
+Use `wasip2` for an executable that exports `wasi:cli/run@0.2.0`. Use `component` for a library with user-defined WIT exports. The distributed compiler builds commands offline without Cargo or rustc, including programs that use the bundled providers for `std.crypto`, `std.regex`, `std.time`, `std.compress` and `std.bytes`. The `auto` and `core` pipelines both use the direct emitter. Programs outside its subset and requests for `--pipeline legacy` fail with `SHK-B001`.
+
+```sh
+shiki build main.shiki --target wasip2 -o app.wasm
+wasmtime run -W gc=y,function-references=y,exceptions=y app.wasm hello
+shiki run main.shiki --target wasip2 --policy policy.json --timeout-ms 5000 -- hello
+shiki bench main.shiki --target wasip2 --policy policy.json --iterations 10
+```
+
+An example `policy.json` grants read access to an existing directory relative to the policy file, one environment name and clocks.
+
+```json
+{"read_root":"data","environment":["LANG"],"clock":true}
+```
+
+Use `create_root` for new files and directories, `modify_root` for rename and removal, and `"random": true` for `Random.bytes`. Build checks a supplied policy. File roots, environment values and clock and random permissions stay outside the artifact. Pass the policy again to run or bench. A standalone runtime must supply its own preopens and grant variables. Standard streams and arguments are available without a policy. Published commands report success or failure. `shiki run` preserves numeric exit codes through Wasmtime's `cli-exit-with-code` extension. See [ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md).
+
+## Serve a WASI 0.2 HTTP component
+
+The component uses `wasi:http@0.2.0` for HTTP and `wasi:sockets@0.2.0` for TCP, UDP and DNS.
+
+With a public `handle` and no `main`, the same target exports `wasi:http/incoming-handler@0.2.0`. The host owns the listener. See the [handler and policy examples](../http/#wasi-02-http-handlers).
+
+```sh
+shiki build handler.shiki --target wasip2 -o handler.wasm
+wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm
+```
+
+Outbound operations require `Async` and `Network`. Build and run embed the destinations allowed by `--policy` in the guest. Rebuild after changing them. The default denies all destinations. Standalone hosts must also enable the required services, for example `wasmtime run -S http,inherit-network,allow-ip-name-lookup app.wasm` for a command using all three. Only grant ambient network access to trusted output. See [ADR 0337](https://github.com/ks250206/shiki-lang/blob/main/specification/0337-wasi-http-and-sockets-components.md).
+
+## Differential conformance
+
+Run `python3 scripts/conformance.py` with an embedded Stage 2 CLI to test the direct backends. The suite builds standalone `wasm` and `wasip2` artifacts and checks their output, status and diagnostics with Wasmtime. The separate `--backends-only` migration suite retains its four original targets.
+
+In CI, `scripts/conformance.py --backends-only` (ADR 0257) compares **`interpreter`**, **`native`**, **`wasm`**, and **`js`** for exact byte-for-byte parity across stdout, exit status, effect ordering, and `--format=json` runtime diagnostics (code, line/column, and UTF-8 `startByte`/`endByte` spans). For JavaScript, it verifies both `shiki run --target js` and built ESM library modules (`shiki build --target js`), confirming that a bare `import` has no side effects while explicitly invoking `await mod.main()` produces identical oracle output and trap spans.
 
 - **Core oracle (286 values × 4 targets)**: checked 64-bit integer arithmetic, UTF-8 character/byte lengths and indexing, and iterator combinators.
 - **BOM, CRLF & multibyte UTF-8**: inputs combining `\ufeff`, `\r\n`, Japanese (`"式"`), and 4-byte emoji (`"🍎"`) on the same line before `SHK-R001` (checked arithmetic overflow) and `SHK-R002` (integer division/remainder by zero), validating effect order and exact UTF-8 byte spans.
@@ -54,7 +154,7 @@ Epic #455 moves each backend onto the shared Core IR one target at a time. So th
 
 `SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged.
 
-The interpreter executes verified Core on the Phase 0 VM (ADR 0263). Native and WASI command programs compile reachable Core functions to Rust (ADR 0270), and JavaScript compiles verified Core to ES modules, including TypeScript packages (ADR 0271). All four paths support checked integer arithmetic, guarded matches, generic functions, closures, views and cleanup blocks. A trap after selection keeps the `core` route. Unsupported programs such as an `F64` comparison record `core_unsupported`. Interpreter runs with a policy use the legacy evaluator under auto. Non-JS bindings, Component/Browser/WIT targets, and MIR still report `core_pipeline_not_wired` under strict Core.
+The interpreter executes verified Core on the Phase 0 VM (ADR 0263). Direct WASI commands lower reachable Core functions to WasmGC (ADRs 0311 and 0335), and JavaScript compiles verified Core to ES modules, including TypeScript packages (ADR 0271). All four paths support checked integer arithmetic, guarded matches, generic functions, closures, views and cleanup blocks. A trap after selection keeps the `core` route. Unsupported programs such as an `F64` comparison record `core_unsupported`. Interpreter runs with a policy use the legacy evaluator under auto. WIT, component and browser builds support strict Core. Non-JS bindings and MIR still report `core_pipeline_not_wired` under strict Core.
 
 The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Use `shiki build --target native --pipeline core` for this development backend; a program outside its range is built through the Core IR to Rust path (ADR 0270) instead. Default native builds and `--release` keep Rust/LLVM. WASI is unchanged. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
 
@@ -68,28 +168,28 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 
 ## Host Capabilities & Effects by Target
 
-| Capability / Effect | Interpreter | Native AOT | WASM (WASI P1) | Wasm-GC | JavaScript | Playground | Browser / Component |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ⚠️ (13 prelude types) | ✅ | ✅ | ✅ |
-| `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (pure exports) |
-| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ⚠️ (sync exports) |
-| `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
-| `Atomic` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
-| `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ⚠️ (`shiki:json`, dynamic `Value`) | ✅ | ✅ | ✅ |
-| `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`formats`) |
-| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`calendar`) |
-| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo features) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
-| `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
-| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
-| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
-| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ❌ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ❌ (ADR 0209) | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
-| `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Capability / Effect | Interpreter | Native AOT | WASM (WASI P1) | WASI P2 | Wasm-GC | JavaScript | Playground | Browser / Component |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (13 prelude types) | ✅ | ✅ | ⚠️ (Core) |
+| `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (pure exports) |
+| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ⚠️ (await) | ❌ | ✅ | ✅ | ⚠️ (sync exports) |
+| `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| `Atomic` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ⚠️ (`shiki:json`, dynamic `Value`) | ✅ | ✅ | ❌ |
+| `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ (`formats`) |
+| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ❌ | ✅ | ✅ | ❌ (`calendar`) |
+| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo features) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ⚠️ (`std.crypto`) | ⚠️ (`std.crypto`) | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
+| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
+| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`--policy`) | ⚠️ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`Env.get`) | ⚠️ (`Env.get`) | ❌ | ❌ | ❌ | ❌ |
+| `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ❌ (ADR 0209) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
+| `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ## Verifying JWTs
 
@@ -111,7 +211,7 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 
 ## Built-in Types (All 29 Types)
 
-All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are **supported on every Shiki target except `wasm-gc`** (only specialized CNN/FFT `Tensor` ops are unsupported on JS). On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with `wasm:js-string` (native ON, automatic polyfill, or UTF-8 bridge OFF) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
+All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are available on the interpreter and full-runtime targets (only specialized CNN/FFT `Tensor` ops are unsupported on JS). On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with `wasm:js-string` (native ON, automatic polyfill, or UTF-8 bridge OFF) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
 
 ## Explicit SIMD (`Simd[T, N]`)
 

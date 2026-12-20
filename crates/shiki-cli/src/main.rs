@@ -297,21 +297,23 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasm-gc|native|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasip2|wasm-gc|native|gpu|js|wit|component|browser|core-ir] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
+       shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
-       shiki run [file.shiki|directory] [--target interpreter|jit|wasm|wasm-gc|native|gpu|js]
+       shiki run [file.shiki|directory] [--target interpreter|jit|wasm|wasip2|wasm-gc|native|gpu|js] [--timeout-ms N]
+       shiki run [file.shiki|directory] --target js|wasm-gc --webgpu
        shiki test [file.shiki|directory] --target jit
        shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory] [--format json]
        shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
-                   [--target interpreter|jit|native|wasm|wasm-gc|js] (comma-separated targets allowed)
+                   [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
        shiki explain CODE [--format json]
@@ -572,10 +574,10 @@ fn command() -> ExitCode {
                 input.args = args.collect();
                 if !matches!(
                     target.as_deref(),
-                    None | Some("interpreter" | "js" | "native")
+                    None | Some("interpreter" | "js" | "native" | "wasip2")
                 ) {
                     return usage_error(
-                        "program arguments after -- are only supported by the interpreter, js and native targets",
+                        "program arguments after -- are only supported by the interpreter, js, native and wasip2 targets",
                     );
                 }
                 break;
@@ -772,7 +774,7 @@ fn command() -> ExitCode {
     }
     let routed_command = matches!(
         (positional.first().map(String::as_str), target.as_deref()),
-        (Some("run" | "build"), _) | (Some("test"), Some("jit"))
+        (Some("run" | "build"), _) | (Some("test"), Some("jit")) | (Some("science"), Some("gpu"))
     );
     if pipeline_flag.is_some() && !routed_command {
         return usage_error(
@@ -782,6 +784,17 @@ fn command() -> ExitCode {
     // ADR 0262: the flag wins over SHIKI_PIPELINE; both default to auto.
     if routed_command && let Err((option, value)) = pipeline::select(pipeline_flag.as_deref()) {
         return invalid_value(option, Some(&value), pipeline::Requested::VALUES);
+    }
+    if target.as_deref() == Some("gpu")
+        && pipeline::requested() == pipeline::Requested::Legacy
+        && matches!(
+            positional.first().map(String::as_str),
+            Some("science" | "build")
+        )
+    {
+        let cmd = &positional[0];
+        let entry = positional.get(1).unwrap_or(cmd);
+        return report(entry, "", pipeline::reject_gpu_legacy(cmd), json);
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
@@ -811,11 +824,12 @@ fn command() -> ExitCode {
             (first, target.as_deref()),
             (Some("run" | "profile"), None | Some("interpreter" | "js"))
                 | (Some("run"), Some("native" | "wasm"))
+                | (Some("run" | "build"), Some("wasip2"))
                 | (Some("check"), None)
         )
     {
         return usage_error(
-            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, and by shiki run --target native or wasm",
+            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, by shiki run --target native or wasm, and by shiki run or build --target wasip2",
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -897,6 +911,9 @@ fn command() -> ExitCode {
     if (proof.emit || proof.terms || proof.replay.is_some())
         && positional.first().is_none_or(|c| c != "prove")
         || timeout.is_some()
+            && !(positional.first().is_some_and(|c| c == "run")
+                && target.as_deref() == Some("wasip2")
+                && timeout != Some(0))
             && positional
                 .first()
                 .is_none_or(|c| c != "prove" && c != "test")
@@ -1271,29 +1288,10 @@ fn environment() -> Vec<serde_json::Value> {
             "--target js and wasm-gc need Node.js 24.2 or later",
         ),
     });
-    // This optional interop target is managed by rustup. Doctor must not
-    // launch a compiler just to report the installed targets.
-    let unknown = std::process::Command::new("rustup")
-        .args(["target", "list", "--installed"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .filter(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|t| t == "wasm32-unknown-unknown")
-        })
-        .map(|_| "installed".to_owned());
     rows.push(row(
         "wasmtime",
         tool_version("wasmtime", &["--version"]),
-        "install Wasmtime for shiki run --target wasm",
-    ));
-    rows.push(row(
-        "wasm32-unknown-unknown",
-        unknown,
-        "--target component and browser need it; run rustup target add wasm32-unknown-unknown",
+        "install Wasmtime for shiki run --target wasm or wasip2",
     ));
     rows
 }
@@ -2216,6 +2214,9 @@ fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
 // modules. Watch compares disk bytes, and the LSP publishes original spans.
 #[derive(Default)]
 struct LoadReport {
+    // Import keys in linker file order, including package-local names.
+    modules: Vec<String>,
+    library: Option<Vec<(String, String)>>,
     original: Vec<(String, String)>,
     #[cfg(not(target_family = "wasm"))]
     virtual_files: std::collections::BTreeSet<usize>,
@@ -2302,11 +2303,27 @@ fn load_snapshot(
     }
     #[cfg(not(target_family = "wasm"))]
     let mut bindings = frontend::prepare_host(&inputs, &project.extra)?;
+    // Stage 0 still validates the library before handing its original
+    // snapshot to the Shiki component emitter. Project interpolations
+    // for the frozen parser only, using the same lexer as Stage 2.
+    #[cfg(not(target_family = "wasm"))]
+    if report.as_ref().is_some_and(|r| r.library.is_some()) && frontend::primary() == "stage0" {
+        for (_, text) in &inputs {
+            if text.contains("f\"")
+                && shiki_syntax::parse_syntax(text).is_err()
+                && let Some(cmd) = backend::source_emitter("emit-library-source")?
+            {
+                let translated = backend::emit_snapshot(cmd, text)?;
+                shiki_compiler::compiler_host::register_source(text.clone(), translated);
+            }
+        }
+    }
     #[cfg(target_family = "wasm")]
     let mut bindings = Vec::<Diagnostic>::new();
     let mut ids = vec![None; inputs.len()];
     ids[0] = Some(0);
     if let Some(r) = report.as_deref_mut() {
+        r.modules.push("@".into());
         r.original.push((sources[0].0.clone(), source.clone()));
     }
     if let Err(d) = adapt_module(&project.entry, &mut source) {
@@ -2331,6 +2348,9 @@ fn load_snapshot(
         |package, module, id| {
             if prelude && package == 0 && module == prelude::MODULE {
                 debug_assert_eq!(id, sources.len());
+                if let Some(r) = report.as_deref_mut() {
+                    r.modules.push(module.into());
+                }
                 sources.push((format!("<{module}>"), prelude::SOURCE.into()));
                 return Ok(prelude::SOURCE.into());
             }
@@ -2344,6 +2364,11 @@ fn load_snapshot(
                     .map_err(|e| project.not_found(package, module, &path, e))?
             };
             if let Some(r) = report.as_deref_mut() {
+                r.modules.push(
+                    modules
+                        .get(&(package, module.to_owned()))
+                        .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
+                );
                 #[cfg(not(target_family = "wasm"))]
                 if project.packages[package].registry
                     || shiki_syntax::standard_module(module) == Some(content.as_str())
@@ -2385,6 +2410,11 @@ fn load_snapshot(
             sources[first.span.file].1 = inputs[index].1.clone();
         }
         return Err(first);
+    }
+    if let Some(r) = report.as_deref_mut()
+        && r.library.is_some()
+    {
+        r.library = Some(inputs);
     }
     let additional = report.map(|r| &mut r.additional);
     let mut program = translation_error.map_or(result, Err)?;
@@ -2437,7 +2467,13 @@ fn execute(
         && NO_DBG.get() != Some(&true)
         && entry.contains("dbg"))
     .then(|| entry.clone());
-    let mut diagnostics = LoadReport::default();
+    let library = cmd == "build"
+        && bindings.is_none()
+        && matches!(target, Some("wit" | "component" | "browser"));
+    let mut diagnostics = LoadReport {
+        library: library.then(Vec::new),
+        ..Default::default()
+    };
     #[cfg(not(target_family = "wasm"))]
     let watching = tests.watch;
     #[cfg(target_family = "wasm")]
@@ -2445,9 +2481,12 @@ fn execute(
     let result = load_entry(
         project,
         sources,
-        wasmgc,
+        wasmgc
+            || target == Some("gpu")
+                && cfg!(feature = "gpu")
+                && pipeline::requested() != pipeline::Requested::Legacy,
         entry,
-        (all || watching).then_some(&mut diagnostics),
+        (all || watching || library || target == Some("wasip2")).then_some(&mut diagnostics),
     );
     // Keep only physical inputs in the polling set. Hidden prelude
     // modules and generated default helpers do not exist on disk.
@@ -2520,6 +2559,31 @@ fn execute(
     };
     #[cfg(not(target_family = "wasm"))]
     let loaded = allocations::Sample::now();
+    // Diagnose command-only effects before the frozen seed tries to resolve
+    // operations such as Process.exit that only the direct emitter knows.
+    #[cfg(not(target_family = "wasm"))]
+    if target == Some("wasip2")
+        && !program
+            .functions
+            .iter()
+            .any(|f| matches!(f.name.text.as_str(), "main" | "@::main"))
+        && let Some(handler) = program
+            .functions
+            .iter()
+            .find(|f| matches!(f.name.text.as_str(), "handle" | "@::handle"))
+        && let Some(label) = handler
+            .effects
+            .labels
+            .iter()
+            .find(|s| matches!(s.as_str(), "FileSystem" | "Environment" | "Process"))
+    {
+        pipeline::wasip2_unsupported(cmd);
+        return Err(located(Diagnostic::new(
+            "SHK-B001",
+            handler.name.span,
+            format!("unsupported WASI HTTP proxy effect {label}"),
+        )));
+    }
     let checked = match shiki_interpreter::check(&program) {
         Ok(checked) => checked,
         Err(first) => {
@@ -2750,13 +2814,43 @@ fn execute(
             Err(d) => return Ok(report_with_sources(sources, located(d), json)),
         }
     }
-    if cmd == "run" && target == Some("gpu") {
+    if matches!(cmd, "run" | "build") && target == Some("gpu") {
         #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
         {
-            pipeline::enter_legacy(cmd, "gpu");
-            shiki_interpreter::gpu::with_device(|_| checked.run(&mut io::stdout().lock()))
-                .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))?
-                .map_err(located)?;
+            if pipeline::requested() == pipeline::Requested::Legacy && cmd == "run" {
+                pipeline::enter_legacy(cmd, "gpu");
+                shiki_interpreter::gpu::with_device(|_| checked.run(&mut io::stdout().lock()))
+                    .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))?
+                    .map_err(located)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            if policy_file.is_some() || bindings.is_some() {
+                return Err(Diagnostic::new(
+                    "SHK-B001",
+                    Span::default(),
+                    "unsupported GPU options",
+                ));
+            }
+            let program =
+                shiki_interpreter::ir::lower_reachable(&checked, &["main"]).map_err(|u| {
+                    located(Diagnostic::new(
+                        "SHK-B001",
+                        u.span,
+                        format!("unsupported GPU Core {}", u.feature),
+                    ))
+                })?;
+            let destination = if cmd == "build" {
+                Some(match output {
+                    Some(p) => PathBuf::from(p),
+                    None => output_name()?.with_extension(std::env::consts::EXE_EXTENSION),
+                })
+            } else {
+                None
+            };
+            shiki_compiler::compiler_host::gpu_core(program, destination.as_deref(), || {
+                pipeline::enter_direct(cmd, "gpu")
+            })
+            .map_err(located)?;
             return Ok(ExitCode::SUCCESS);
         }
         #[cfg(not(all(feature = "gpu", not(target_family = "wasm"))))]
@@ -2802,6 +2896,10 @@ fn execute(
         if cmd == "build"
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
+            if let Some(inputs) = diagnostics.library {
+                return interop::component(&inputs, &named, target.unwrap(), output, json)
+                    .map(|_| ExitCode::SUCCESS);
+            }
             return interop::build(
                 &program,
                 &checked,
@@ -2821,7 +2919,11 @@ fn execute(
         // native or WASI program takes (ADR 0183, ADR 0188).
         #[cfg(not(target_family = "wasm"))]
         if let Some(p) = policy_file
-            && let Err(e) = backend::native_policy(p, target.unwrap_or("native"))
+            && let Err(e) = if target == Some("wasip2") {
+                shiki_compiler::compiler_host::wasi_policy::arguments(p).map(drop)
+            } else {
+                backend::native_policy(p, target.unwrap_or("native"))
+            }
         {
             let d = Diagnostic::new("SHK-I005", Span::default(), e);
             return Ok(report(p, "", d, json));
@@ -2853,7 +2955,15 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         let result = backend::compile(
             &checked,
-            sources,
+            // The WASI emitter understands the original syntax. Seed-only
+            // rewrites such as Http.post -> Http.request would change its
+            // operation names and source spans.
+            if target == Some("wasip2") {
+                &diagnostics.original
+            } else {
+                sources
+            },
+            &diagnostics.modules,
             wasi_entry.as_deref(),
             cmd == "run",
             target.unwrap_or("wasm"),
@@ -2861,11 +2971,15 @@ fn execute(
             &named,
             json,
             policy_file,
+            tests.timeout_ms,
             &input.args,
         );
         #[cfg(not(target_family = "wasm"))]
         {
             let backend = target.unwrap_or("wasm");
+            if backend == "wasip2" && matches!(&result, Err(d) if d.code == "SHK-B001") {
+                pipeline::wasip2_unsupported(cmd);
+            }
             if !matches!(backend, "native" | "wasm")
                 || !matches!(&result, Err(d) if d.code == "SHK-B001")
                 || output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj"))
@@ -3123,11 +3237,10 @@ fn science(target: &str, seed: u64, json_output: bool) -> Fallible<()> {
             shiki_interpreter::kernel_error(seed).map_err(err)?,
         ),
         #[cfg(feature = "gpu")]
-        "gpu" => shiki_interpreter::gpu::with_device(|name| {
-            shiki_interpreter::kernel_error(seed).map(|v| (name.to_string(), v))
-        })
-        .map_err(err)?
-        .map_err(err)?,
+        "gpu" => {
+            pipeline::enter_direct("science", "gpu");
+            shiki_compiler::compiler_host::gpu_science(seed)?
+        }
         _ => {
             return Err(Diagnostic::new(
                 "SHK-B001",

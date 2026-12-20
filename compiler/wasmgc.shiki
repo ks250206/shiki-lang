@@ -25,6 +25,7 @@ import core_js
 import async_sm
 import sourcemap
 import shapes
+import types as source_types
 
 const FRAME: Int = 0
 const TRAP: Int = 1
@@ -109,16 +110,16 @@ pub fn bytes(s: String) -> Array[Int] {
   out
 }
 
-fn name(s: String) -> Array[Int] {
+pub fn name(s: String) -> Array[Int] {
   let b = bytes(s)
   uleb(b.len()).concat(b)
 }
 
-fn vector(count: Int, body: Array[Int]) -> Array[Int] {
+pub fn vector(count: Int, body: Array[Int]) -> Array[Int] {
   uleb(count).concat(body)
 }
 
-fn section(id: Int, body: Array[Int]) -> Array[Int] {
+pub fn section(id: Int, body: Array[Int]) -> Array[Int] {
   [id].concat(uleb(body.len())).concat(body)
 }
 
@@ -165,6 +166,7 @@ pub fn hex(bs: Array[Int]) -> String {
 pub enum Val {
   I32,
   I64,
+  F32,
   F64,
   // Nullable, concrete type index.
   Ref(Bool, Int),
@@ -176,6 +178,7 @@ fn enc_val(v: Val) -> Array[Int] {
   match v {
     Val.I32 => [0x7f],
     Val.I64 => [0x7e],
+    Val.F32 => [0x7d],
     Val.F64 => [0x7c],
     Val.Ref(n, i) => [if n { 0x63 } else { 0x64 }].concat(sleb(i)),
     Val.AnyStruct => [0x6b],
@@ -287,7 +290,7 @@ fn enc_subtype(s: SubType) -> Array[Int] {
   out.concat(enc_composite(s.composite))
 }
 
-fn func_type(params: Array[Val], results: Array[Val]) -> Array[Int] {
+pub fn func_type(params: Array[Val], results: Array[Val]) -> Array[Int] {
   enc_composite(Composite.CFunc(params, results))
 }
 
@@ -322,7 +325,7 @@ fn index(t: Table, ty: ir.Ty) -> Option[Int] {
   t.indices.get(key(ty))
 }
 
-fn index_of(t: Table, ty: ir.Ty) -> Int {
+pub fn index_of(t: Table, ty: ir.Ty) -> Int {
   t.indices.get(key(ty)).unwrap_or(-1)
 }
 
@@ -333,11 +336,11 @@ fn value(t: Table, ty: ir.Ty) -> Option[Val] {
   }
 }
 
-fn value_of(t: Table, ty: ir.Ty) -> Val {
+pub fn value_of(t: Table, ty: ir.Ty) -> Val {
   value(t, ty).unwrap_or(Val.I32)
 }
 
-fn variant_index(t: Table, ty: ir.Ty, k: Int) -> Int {
+pub fn variant_index(t: Table, ty: ir.Ty, k: Int) -> Int {
   t.variants.get(key(ty) + "#" + k.to_string()).unwrap_or(-1)
 }
 
@@ -371,6 +374,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   let mut t = Table { indices: reserved.indices.insert(key(ty), i), ..reserved }
   let env = Val.AnyStruct
   let inner = match ty {
+    ir.Ty.Tensor(_, _) => return Err(unsupported(span, "tensor")),
     ir.Ty.Never => return Err(unsupported(span, "uninhabited or unresolved type")),
     ir.Ty.Param(_) => return Err(unsupported(span, "uninhabited or unresolved type")),
     // Array storage is physically mutable so `Concat`, `Update`, `Push`
@@ -503,7 +507,7 @@ pub fn build(p: ir.Program) -> Result[Table, Unsupported] {
 
 // ---- instructions ------------------------------------------------------------
 
-fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
+pub fn i32c(n: Int) -> Array[Int] { [0x41].concat(sleb(n)) }
 
 // The operand count and instructions of an intrinsic that needs no host
 // import or helper; host-backed intrinsics stay outside the port.
@@ -532,25 +536,25 @@ fn plain_intrinsic(name: String) -> Option[(Array[Int], Array[Int])] {
   }
   None
 }
-fn i64c(n: Int) -> Array[Int] { [0x42].concat(sleb(n)) }
-fn call(f: Int) -> Array[Int] { [0x10].concat(uleb(f)) }
+pub fn i64c(n: Int) -> Array[Int] { [0x42].concat(sleb(n)) }
+pub fn call(f: Int) -> Array[Int] { [0x10].concat(uleb(f)) }
 fn return_call(f: Int) -> Array[Int] { [0x12].concat(uleb(f)) }
 fn call_ref(t: Int) -> Array[Int] { [0x14].concat(uleb(t)) }
-fn lset(i: Int) -> Array[Int] { [0x21].concat(uleb(i)) }
-fn ltee(i: Int) -> Array[Int] { [0x22].concat(uleb(i)) }
-fn raw_get(i: Int) -> Array[Int] { [0x20].concat(uleb(i)) }
+pub fn lset(i: Int) -> Array[Int] { [0x21].concat(uleb(i)) }
+pub fn ltee(i: Int) -> Array[Int] { [0x22].concat(uleb(i)) }
+pub fn raw_get(i: Int) -> Array[Int] { [0x20].concat(uleb(i)) }
 fn gget(i: Int) -> Array[Int] { [0x23].concat(uleb(i)) }
 fn gset(i: Int) -> Array[Int] { [0x24].concat(uleb(i)) }
 fn br(d: Int) -> Array[Int] { [0x0c].concat(uleb(d)) }
 fn br_if(d: Int) -> Array[Int] { [0x0d].concat(uleb(d)) }
 fn gc(op: Int) -> Array[Int] { [0xfb].concat(uleb(op)) }
-fn read(t: Int, k: Int) -> Array[Int] { gc(2).concat(uleb(t)).concat(uleb(k)) }
-fn struct_new(t: Int) -> Array[Int] { gc(0).concat(uleb(t)) }
-fn cast(t: Int) -> Array[Int] { gc(0x16).concat(sleb(t)) }
-fn array_get(t: Int) -> Array[Int] { gc(0x0b).concat(uleb(t)) }
-fn array_get_u(t: Int) -> Array[Int] { gc(0x0d).concat(uleb(t)) }
-fn array_set(t: Int) -> Array[Int] { gc(0x0e).concat(uleb(t)) }
-fn array_new_default(t: Int) -> Array[Int] { gc(0x07).concat(uleb(t)) }
+pub fn read(t: Int, k: Int) -> Array[Int] { gc(2).concat(uleb(t)).concat(uleb(k)) }
+pub fn struct_new(t: Int) -> Array[Int] { gc(0).concat(uleb(t)) }
+pub fn cast(t: Int) -> Array[Int] { gc(0x16).concat(sleb(t)) }
+pub fn array_get(t: Int) -> Array[Int] { gc(0x0b).concat(uleb(t)) }
+pub fn array_get_u(t: Int) -> Array[Int] { gc(0x0d).concat(uleb(t)) }
+pub fn array_set(t: Int) -> Array[Int] { gc(0x0e).concat(uleb(t)) }
+pub fn array_new_default(t: Int) -> Array[Int] { gc(0x07).concat(uleb(t)) }
 fn array_copy(t: Int) -> Array[Int] { gc(0x11).concat(uleb(t)).concat(uleb(t)) }
 fn ref_func(f: Int) -> Array[Int] { [0xd2].concat(uleb(f)) }
 
@@ -592,7 +596,7 @@ const I32_WRAP: Array[Int] = [0xa7]
 const I64_EXTEND_U: Array[Int] = [0xad]
 const I64_REINTERPRET: Array[Int] = [0xbd]
 
-fn flat(ops: Array[Array[Int]]) -> Array[Int] {
+pub fn flat(ops: Array[Array[Int]]) -> Array[Int] {
   let mut out: Array[Int] = []
   for o in ops {
     out = out.concat(o)
@@ -609,6 +613,7 @@ pub struct Helper {
 }
 
 pub struct Extra {
+  pub library: Bool,
   pub wasi: Bool,
   pub syscalls: Array[String],
   pub diagnostics: Array[(ir.Span, String, String)],
@@ -629,12 +634,12 @@ pub struct Extra {
   pub trees: Map[Int, (Int, Int)],
 }
 
-fn add_type(x: Extra, entry: Array[Int]) -> (Extra, Int) {
+pub fn add_type(x: Extra, entry: Array[Int]) -> (Extra, Int) {
   let id = x.next
   (Extra { types: x.types.concat(entry), type_count: x.type_count + 1, next: x.next + 1, ..x }, id)
 }
 
-fn add_helper(x: Extra, sig: Int, locals: Array[(Int, Val)], code: Array[Int]) -> (Extra, Int) {
+pub fn add_helper(x: Extra, sig: Int, locals: Array[(Int, Val)], code: Array[Int]) -> (Extra, Int) {
   let id = x.first + x.helpers.len()
   (Extra { helpers: x.helpers.push(Helper { sig, locals, code }), ..x }, id)
 }
@@ -1099,6 +1104,8 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         return Ok(put(b, [i32c(0)]))
       }
       if b.x.wasi && ["Cli.exit", "Process.exit"].contains(b.p.operations[id].item.name) {
+        b = put(get(b, args[0]), [i64c(255), I64_GT_U, IF])
+        b = put(trap(b, span, "SHK-R011", "exit code must be 0..255"), [END])
         return Ok(put(get(b, args[0]), [I32_WRAP, call(1), UNREACHABLE]))
       }
       if b.x.wasi && console_kind(b.p.operations[id].item.name).is_none() {
@@ -1120,6 +1127,35 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "effect")),
     ir.Op.Intrinsic(name, xs) => {
+      if b.x.library {
+        if let Some((width, op)) = ir.component_integer(name) {
+          return Ok(fixed_helper(b, name, xs, ty, width, op))
+        }
+        if name == "int.shl" || name == "int.shr" {
+          b = guard(put(get(b, xs[1]), [i64c(64), I64_GE_U]), span)
+        }
+        if ["f64.to_f16", "f64.to_bf16", "f64.to_f32"].contains(name) {
+          let (next, id) = round_helper(b.x, name)
+          return Ok(put(get(Body { x: next, ..b }, xs[0]), [call(id)]))
+        }
+        if name == "int.unsigned_text" || name == "f64.rem" {
+          let mut id = b.x.named.get(name).unwrap_or(-1)
+          if id < 0 {
+            let (next, index) = if name == "int.unsigned_text" {
+              let st = value_of(b.t, ir.Ty.String)
+              let (x, sig) = add_type(b.x, func_type([Val.I64], [st]))
+              add_helper(x, sig, [(1, Val.I64), (1, Val.I32), (1, nullable(st))], unsigned_decimal(index_of(b.t, ir.Ty.String)))
+            } else {
+              let (x, sig) = add_type(b.x, func_type([Val.F64, Val.F64], [Val.F64]))
+              add_helper(x, sig, [(2, Val.F64)], float_remainder())
+            }
+            id = index
+            b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
+          }
+          for v in xs { b = get(b, v) }
+          return Ok(put(b, [call(id)]))
+        }
+      }
       if name == "value.nests" {
         let t = local_ty(b, xs[0])
         if !has_depth(t) {
@@ -1226,6 +1262,246 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     },
   }
   Ok(b)
+}
+
+// ---- canonical library numbers (ADR 0336) ---------------------------------
+
+const NUMERIC_TRAP: Array[Int] = [0x04, 0x40, 0, 11]
+const I64_LT_U: Array[Int] = [0x54]
+const I64_SHL: Array[Int] = [0x86]
+const I64_SHR_U: Array[Int] = [0x88]
+
+fn fixed_word(width: String, op: String) -> Array[Int] {
+  let signed = width.starts_with("I")
+  let bits = width[1..<width.len()].to_int().unwrap()
+  let bias = if bits == 64 { i64c(MIN).push(0x85) } else { [] }
+  let a = raw_get(0).concat(bias)
+  let b = raw_get(1).concat(bias)
+  let mut check: Array[Int] = []
+  if op == "<<" || op == ">>" {
+    check = flat([b, i64c(bits), I64_GE_U, NUMERIC_TRAP])
+  } else if signed && (op == "/" || op == "%") {
+    // rem_s itself does not trap on MIN % -1.
+    check = flat([a, i64c(-1 << (bits - 1)), I64_EQ, b, i64c(-1), I64_EQ, I32_AND, NUMERIC_TRAP])
+  } else if bits == 64 {
+    check = match op {
+      "+" => flat([a, b, I64_ADD, a, I64_LT_U, NUMERIC_TRAP]),
+      "-" => flat([a, b, I64_LT_U, NUMERIC_TRAP]),
+      "*" => flat([b, I64_EQZ, IF, ELSE, a, i64c(-1), b, [0x80], I64_GT_U, NUMERIC_TRAP, END]),
+      _ => [],
+    }
+  }
+  let calc = match op {
+    "neg" => flat([i64c(0), a, I64_SUB]),
+    "~" => flat([a, i64c(-1), [0x85]]),
+    _ => flat([a, b, [match op {
+      "+" => 0x7c, "-" => 0x7d, "*" => 0x7e,
+      "/" => if signed { 0x7f } else { 0x80 },
+      "%" => if signed { 0x81 } else { 0x82 },
+      "&" => 0x83, "|" => 0x84, "^" => 0x85, "<<" => 0x86,
+      _ => if signed { 0x87 } else { 0x88 },
+    }]]),
+  }
+  if bits == 64 {
+    return flat([check, calc, bias, END])
+  }
+  // Every narrow product fits in a 64-bit word, including U32.MAX^2.
+  // Only bit operations truncate. Arithmetic must survive extension intact.
+  let shift = i64c(64 - bits)
+  let extended = flat([calc, shift, I64_SHL, shift, [if signed { 0x87 } else { 0x88 }]])
+  if ["+", "-", "*", "/", "neg"].contains(op) {
+    return flat([check, extended, calc, I64_NE, NUMERIC_TRAP, calc, END])
+  }
+  flat([check, extended, END])
+}
+
+// Wide helpers use adjacent i64 locals, high first. Inputs a and b start
+// at 2 and 4, the accumulator at 6. All are unbiased two's-complement.
+fn negate_pair(h: Int) -> Array[Int] {
+  flat([i64c(0), raw_get(h), I64_SUB, raw_get(h + 1), I64_EQZ, I32_EQZ, I64_EXTEND_U, I64_SUB, lset(h),
+    i64c(0), raw_get(h + 1), I64_SUB, lset(h + 1)])
+}
+
+fn add_pair(a: Int, b: Int, sub: Bool) -> Array[Int] {
+  let step = if sub { I64_SUB } else { I64_ADD }
+  let lo = flat([raw_get(a + 1), raw_get(b + 1), step])
+  let carry = if sub { flat([raw_get(a + 1), raw_get(b + 1), I64_LT_U]) } else { flat([lo, raw_get(a + 1), I64_LT_U]) }
+  flat([raw_get(a), raw_get(b), step, carry, I64_EXTEND_U, step, lo])
+}
+
+fn less_pair(a: Int, b: Int) -> Array[Int] {
+  flat([raw_get(a), raw_get(b), I64_LT_U, raw_get(a), raw_get(b), I64_EQ,
+    raw_get(a + 1), raw_get(b + 1), I64_LT_U, I32_AND, I32_OR])
+}
+
+// Shift by 0..127. Wasm masks counts modulo 64, so zero and the
+// whole-word case have to be handled separately.
+fn shift_pair(h: Int, n: Array[Int], left: Bool, signed: Bool) -> Array[Int] {
+  let hi = raw_get(h)
+  let lo = raw_get(h + 1)
+  let shr = if signed { [0x87] } else { I64_SHR_U }
+  let back = flat([i64c(64), n, I64_SUB])
+  let fill = if signed { flat([hi, i64c(63), shr]) } else { i64c(0) }
+  let large = if left { flat([lo, n, I64_SHL, i64c(0)]) } else { flat([fill, hi, n, shr]) }
+  let small = if left {
+    flat([hi, n, I64_SHL, lo, back, I64_SHR_U, [0x84], lo, n, I64_SHL])
+  } else {
+    flat([hi, n, shr, lo, n, I64_SHR_U, hi, back, I64_SHL, [0x84]])
+  }
+  flat([n, I64_EQZ, I32_EQZ, IF, n, i64c(64), I64_GE_U, IF, large, lset(h + 1), lset(h),
+    ELSE, small, lset(h + 1), lset(h), END, END])
+}
+
+fn wide_product() -> Array[Int] {
+  // Shift and add unsigned magnitudes. A carry out of either the
+  // accumulator or a still-needed multiplicand exceeds 128 bits.
+  flat([BLOCK, LOOP, raw_get(4), raw_get(5), [0x84], I64_EQZ, br_if(1),
+    raw_get(5), i64c(1), [0x83, 0xa7], IF,
+    add_pair(6, 2, false), lset(9), lset(8), less_pair(8, 6), NUMERIC_TRAP,
+    raw_get(8), lset(6), raw_get(9), lset(7), END,
+    shift_pair(4, i64c(1), false, false), raw_get(4), raw_get(5), [0x84], I64_EQZ, br_if(1),
+    raw_get(2), i64c(0), I64_LT_S, NUMERIC_TRAP, shift_pair(2, i64c(1), true, false), br(0), END, END])
+}
+
+fn wide_division(rem: Bool) -> Array[Int] {
+  // Restoring division. Consume the dividend from the top, replacing
+  // each consumed bit by one quotient bit. The remainder fits because
+  // it never exceeds the prefix of the dividend consumed so far.
+  let quotient = if rem { [] } else { flat([raw_get(2), lset(6), raw_get(3), lset(7)]) }
+  flat([raw_get(4), raw_get(5), [0x84], I64_EQZ, NUMERIC_TRAP, i32c(128), lset(11), LOOP,
+    shift_pair(6, i64c(1), true, false), raw_get(7), raw_get(2), i64c(63), I64_SHR_U, [0x84], lset(7),
+    shift_pair(2, i64c(1), true, false), less_pair(6, 4), I32_EQZ, IF,
+    add_pair(6, 4, true), lset(7), lset(6), raw_get(3), i64c(1), [0x84], lset(3), END,
+    raw_get(11), i32c(1), I32_SUB, ltee(11), br_if(0), END, quotient])
+}
+
+fn fixed_pair(t: Int, signed: Bool, op: String) -> Array[Int] {
+  let bias = i64c(MIN).push(0x85)
+  let high = if signed { [] } else { bias }
+  let mut code: Array[Int] = []
+  for i in 0..<(if op == "~" || op == "neg" { 1 } else { 2 }) {
+    code = code.concat(flat([raw_get(i), read(t, 1), high, lset(2 + i * 2), raw_get(i), read(t, 2), bias, lset(3 + i * 2)]))
+  }
+  let a = raw_get(2)
+  let b = raw_get(4)
+  let r = raw_get(6)
+  let min_a = flat([a, i64c(MIN), I64_EQ, raw_get(3), I64_EQZ, I32_AND])
+  if op == "+" || op == "-" {
+    let sub = op == "-"
+    code = code.concat(flat([add_pair(2, 4, sub), lset(7), lset(6)]))
+    // Signed overflow iff the operand signs agree (differ for sub)
+    // and the result sign changed. Unsigned uses carry or borrow.
+    let overflow = if signed {
+      flat([a, b, [0x85], i64c(0), if sub { I64_LT_S } else { [0x59] },
+        a, r, [0x85], i64c(0), I64_LT_S, I32_AND])
+    } else if sub { less_pair(2, 4) } else { less_pair(6, 2) }
+    code = code.concat(overflow).concat(NUMERIC_TRAP)
+  } else if op == "neg" {
+    code = code.concat(flat([min_a, NUMERIC_TRAP, negate_pair(2), a, lset(6), raw_get(3), lset(7)]))
+  } else if op == "<<" || op == ">>" {
+    let n = raw_get(5)
+    code = code.concat(flat([b, I64_EQZ, I32_EQZ, n, i64c(128), I64_GE_U, I32_OR, NUMERIC_TRAP,
+      shift_pair(2, n, op == "<<", signed), a, lset(6), raw_get(3), lset(7)]))
+  } else if ["~", "&", "|", "^"].contains(op) {
+    let bit = match op { "&" => 0x83, "|" => 0x84, _ => 0x85 }
+    for i in 0..<2 {
+      code = code.concat(flat([raw_get(2 + i), if op == "~" { i64c(-1) } else { raw_get(4 + i) }, [bit], lset(6 + i)]))
+    }
+  } else {
+    if signed {
+      if op != "*" {
+        code = code.concat(flat([min_a, b, raw_get(5), [0x83], i64c(-1), I64_EQ, I32_AND, NUMERIC_TRAP]))
+      }
+      let sign = if op == "%" { a } else { flat([a, b, [0x85]]) }
+      code = code.concat(flat([sign, i64c(0), I64_LT_S, lset(10), a, i64c(0), I64_LT_S, IF, negate_pair(2), END,
+        b, i64c(0), I64_LT_S, IF, negate_pair(4), END]))
+    }
+    code = code.concat(if op == "*" { wide_product() } else { wide_division(op == "%") })
+    if signed {
+      // Magnitude 2^127 is allowed only for a negative result.
+      code = code.concat(flat([r, i64c(0), I64_LT_S, IF, r, i64c(MIN), I64_NE, raw_get(7), I64_EQZ, I32_EQZ,
+        I32_OR, raw_get(10), I32_EQZ, I32_OR, NUMERIC_TRAP, END, raw_get(10), IF, negate_pair(6), END]))
+    }
+  }
+  flat([code, i32c(1), r, high, raw_get(7), bias, struct_new(t), END])
+}
+
+fn fixed_helper(b: Body, name: String, xs: Array[Int], ty: ir.Ty, width: String, op: String) -> Body {
+  let mut ready = b
+  let mut id = b.x.named.get(name).unwrap_or(-1)
+  if id < 0 {
+    let val = value_of(b.t, ty)
+    let (x, sig) = add_type(b.x, func_type(if xs.len() == 1 { [val] } else { [val, val] }, [val]))
+    let wide = width.ends_with("128")
+    let locals = if wide { [(10 - xs.len(), Val.I64), (2, Val.I32)] } else { [] }
+    let code = if wide { fixed_pair(index_of(b.t, ty), width == "I128", op) } else { fixed_word(width, op) }
+    let (next, index) = add_helper(x, sig, locals, code)
+    id = index
+    ready = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
+  }
+  for v in xs { ready = get(ready, v) }
+  put(ready, [call(id)])
+}
+
+// f64 -> binary16 or bfloat16 directly. For normals add half a unit
+// minus one plus the retained low bit before discarding 42/45 bits.
+// This includes every sticky bit. Subnormals have a constant grid,
+// so exact power-of-two scaling and f64.nearest implement the same rule.
+fn round_body(name: String) -> Array[Int] {
+  let v = raw_get(0)
+  let nan = flat([v, v, [0x62], IF, double(0x7ff8000000000000), [0x0f], END])
+  if name == "f64.to_f32" {
+    return flat([nan, v, [0xb6, 0xbb], END])
+  }
+  let bf = name == "f64.to_bf16"
+  let drop = if bf { 45 } else { 42 }
+  let limit = if bf { 127 } else { 15 }
+  let bits = raw_get(1)
+  let unit = double((1024 - limit - (52 - drop)) << 52)
+  let scale = 1 << drop
+  flat([nan, v, [0x99], I64_REINTERPRET, ltee(1), i64c((1024 - limit) << 52), I64_LT_U, IF,
+    v, unit, [0xa3, 0x9e], unit, [0xa2, 0x0f], END,
+    bits, i64c(scale / 2 - 1), I64_ADD, bits, i64c(drop), I64_SHR_U, i64c(1), [0x83], I64_ADD,
+    i64c(0 - scale), [0x83], ltee(1), i64c((1024 + limit) << 52), I64_GE_U, IF,
+    i64c(0x7ff0000000000000), lset(1), END, bits, [0xbf], v, [0xa6], END])
+}
+
+pub fn round_helper(x: Extra, name: String) -> (Extra, Int) {
+  if let Some(id) = x.named.get(name) {
+    return (x, id)
+  }
+  let (x, sig) = add_type(x, func_type([Val.F64], [Val.F64]))
+  let (next, id) = add_helper(x, sig, [(1, Val.I64)], round_body(name))
+  (Extra { named: next.named.insert(name, id), ..next }, id)
+}
+
+// Exact truncated remainder, including extreme exponent ratios where
+// trunc(x / y) * y would lose bits or overflow. Subtract only when the
+// operands are within a factor of two. Preserve the dividend's zero sign.
+fn float_remainder() -> Array[Int] {
+  let a = raw_get(0)
+  let b = raw_get(1)
+  let r = raw_get(2)
+  let d = raw_get(3)
+  flat([a, [0x99], ltee(2), double(0x7ff0000000000000), [0x63, 0x45],
+    b, [0x99], ltee(3), double(0), [0x64, 0x45, 0x72], IF, double(0x7ff8000000000000), [0x0f], END,
+    BLOCK, LOOP, d, d, [0xa0], r, [0x64], br_if(1), d, d, [0xa0], lset(3), br(0), END, END,
+    BLOCK, LOOP, r, d, [0x66], IF, r, d, [0xa1], lset(2), END,
+    d, b, [0x99, 0x61], br_if(1), d, double(0x3fe0000000000000), [0xa2], lset(3), br(0), END, END,
+    r, a, [0xa6], END])
+}
+
+// Build a GC byte string locally. A library has no host print import.
+fn unsigned_decimal(t: Int) -> Array[Int] {
+  let n = raw_get(0)
+  let tmp = raw_get(1)
+  let count = raw_get(2)
+  let text = raw_get(3)
+  flat([n, lset(1), LOOP, count, i32c(1), I32_ADD, lset(2),
+    tmp, i64c(10), [0x80], ltee(1), I64_EQZ, I32_EQZ, br_if(0), END,
+    count, array_new_default(t), lset(3), LOOP, text, count, i32c(1), I32_SUB, ltee(2),
+    n, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, array_set(t),
+    n, i64c(10), [0x80], lset(0), count, br_if(0), END, text, AS_NON_NULL, END])
 }
 
 fn checked_add_sub(start: Body, x: Int, y: Int, add: Bool, span: ir.Span) -> Body {
@@ -1563,7 +1839,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     let lt = if t == ir.Ty.Int { I64_LT_S } else { I32_LT_U }
     let gt = if t == ir.Ty.Int { I64_GT_S } else { I32_GT_U }
     o = flat([raw_get(0), raw_get(1), if eq { scalar_eq(t) } else { flat([lt, IF_I32, i32c(-1), ELSE, raw_get(0), raw_get(1), gt, END]) }])
-  } else if t == ir.Ty.String && b.x.wasi {
+  } else if t == ir.Ty.String && (b.x.wasi || b.x.library) {
     let a = index_of(b.t, t)
     let j = raw_get(2)
     o = flat([raw_get(0), ARRAY_LEN, lset(3), raw_get(1), ARRAY_LEN, lset(4), BLOCK, LOOP, j, raw_get(3), I32_GE_U, br_if(1), j, raw_get(4), I32_GE_U, br_if(1), raw_get(0), j, array_get_u(a), raw_get(1), j, array_get_u(a), I32_SUB, ltee(5), IF, raw_get(5), i32c(0), [0x48], IF_I32, i32c(-1), ELSE, i32c(1), END, RETURN, END, j, i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4), I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END])
@@ -2163,7 +2439,7 @@ fn runs(types: Array[Val]) -> Array[(Int, Val)] {
   out
 }
 
-fn body_bytes(locals: Array[(Int, Val)], code: Array[Int]) -> Array[Int] {
+pub fn body_bytes(locals: Array[(Int, Val)], code: Array[Int]) -> Array[Int] {
   let mut out = uleb(locals.len())
   for (n, v) in locals {
     out = out.concat(uleb(n)).concat(enc_val(v))
@@ -2375,37 +2651,71 @@ pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
 }
 
 fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench: Array[Int]) -> Result[Array[Int], Unsupported] {
-  let mut main = -1
+  let obj = object(p, wasi, bench, false)?
+  let (x, main) = if obj.x.syscalls.contains("shiki_incoming") { http_wrapper(p, obj)? } else { main_wrapper(p, obj.main, obj.t, obj.x, obj.ty_exn)? }
+  Ok(assemble(obj, x, files, bench, main, []))
+}
+
+// Library adapters share the program's GC type group, function indices
+// and helpers. They supply their own exports before sealing the sections.
+pub struct Object {
+  pub t: Table,
+  pub x: Extra,
+  main: Int,
+  entry: ir.Span,
+  ty_exn: Int,
+  imports: Array[Int],
+  funcs: Array[Int],
+  count: Int,
+  code: Array[Int],
+  sinks: Array[Val],
+}
+
+pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Result[Object, Unsupported] {
+  let mut main = if library { 0 } else { -1 }
   for (i, f) in p.functions.iter().enumerate() {
     let n = f.signature.item.name
     if main < 0 && (n == "main" || n == "@::main") {
       main = i
     }
   }
+  let proxy = wasi && main < 0
+  if proxy {
+    for (i, f) in p.functions.iter().enumerate() {
+      if ["handle", "@::handle"].contains(f.signature.item.name) { main = i }
+    }
+  }
   if main < 0 {
     return Err(unsupported(ir.Span { file: 0, start: 0, end: 0 }, "missing main"))
   }
   let entry = p.functions[main].signature
-  if !entry.params.is_empty() {
+  if !library && !proxy && !entry.params.is_empty() {
     return Err(unsupported(entry.item.span, "main parameters"))
   }
   let initial = build(p)?
   let t = if wasi { intern(p, initial, ir.Ty.String, entry.item.span)?.0 } else { initial }
   let mut syscalls: Array[String] = if bench.is_empty() { [] } else { ["clock_time_get"] }
+  if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
   let mut math = false
   let mut take = false
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
         if let ir.Op.Perform(id, _) = inst.op {
-          let required = match p.operations[id].item.name {
+          let op = p.operations[id].item.name
+          if proxy && (op.starts_with("Fs.") || ["Env.get", "Cli.args", "Cli.stdin", "Cli.exit", "Process.exit"].contains(op)) {
+            return Err(unsupported(inst.result.span, "HTTP proxy operation " + op))
+          }
+          let required = match op {
             "Fs.read_text" => ["path_open", "fd_read", "fd_close"],
             "Fs.write_text" => ["path_open", "fd_close"],
             "Fs.list" => ["path_open", "fd_readdir", "fd_close"],
             "Fs.exists" | "Fs.metadata" => ["path_filestat_get"],
             "Fs.rename" => ["path_rename"],
             "Fs.create_dir" => ["path_create_directory"],
+            "Fs.remove" => ["path_filestat_get", "path_remove_directory", "path_unlink_file"],
             "Cli.stdin" => ["fd_read"],
+            "Http.request" | "Http.get" | "Http.post" | "Tcp.exchange" | "Dns.resolve" | "Udp.bind" | "Udp.send_to" | "Udp.recv_from" | "Udp.close" => ["shiki_" + op],
             "Cli.args" => ["args_sizes_get", "args_get"],
             "Clock.monotonic_nanos" | "Clock.now_millis" => ["clock_time_get"],
             "Random.bytes" => ["random_get"],
@@ -2426,11 +2736,14 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
       }
     }
   }
+  if library && (math || take) {
+    return Err(unsupported(entry.item.span, "host text or math import"))
+  }
   if wasi && math {
     return Err(unsupported(entry.item.span, "Unicode XID"))
   }
   let fn_base = if wasi { 14 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
-  let mut x = Extra { wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -2452,14 +2765,17 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
   let mut funcs: Array[Int] = []
   let mut nfuncs = 0
   let mut code: Array[Int] = []
-  let mut ncode = 0
-  if wasi {
+  if library {
+    imports = [0]
+    funcs = flat([uleb(ty_frame), uleb(ty_trap), uleb(ty_print)])
+    code = flat([body_bytes([], frame_depth()), body_bytes([], [0, 11]), body_bytes([], [0, 11])])
+    nfuncs = 3
+  } else if wasi {
     let (next, im, fs, bodies) = wasi_runtime(x, ty_frame, ty_trap, ty_print, index_of(t, ir.Ty.String))
     imports = im
     funcs = fs
     code = bodies
     nfuncs = fn_base - 4 - syscalls.len()
-    ncode = nfuncs
     x = next
   }
   let mut sinks: Array[Val] = []
@@ -2482,10 +2798,19 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
     let (x6, body) = compile(p, f, t, x5, sink)?
     x = x6
     code = code.concat(body)
-    ncode += 1
   }
-  let (x7, main_export) = main_wrapper(p, main, t, x, ty_exn)?
-  x = x7
+  Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, code, sinks })
+}
+
+pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench: Array[Int], main_export: Int, library_exports: Array[Int]) -> Array[Int] {
+  let mut x = start
+  let t = obj.t
+  let wasi = x.wasi
+  let mut nfuncs = obj.count
+  let mut funcs = obj.funcs
+  let mut code = obj.code
+  let sinks = obj.sinks
+  let ty_exn = obj.ty_exn
   let mut elements: Array[Int] = []
   let mut nelements = 0
   if !x.declared.is_empty() {
@@ -2500,7 +2825,6 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
     funcs = funcs.concat(uleb(h.sig))
     nfuncs += 1
     code = code.concat(body_bytes(h.locals, h.code))
-    ncode += 1
   }
   let mut globals: Array[Int] = []
   let mut nglobals = 0
@@ -2519,6 +2843,7 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
     let init = match ty {
       Val.I32 => i32c(0),
       Val.I64 => i64c(0),
+      Val.F32 => [0x43, 0, 0, 0, 0],
       Val.F64 => [0x44, 0, 0, 0, 0, 0, 0, 0, 0],
       Val.Ref(_, index) => [0xd0].concat(sleb(index)),
       Val.AnyStruct => [0xd0, 0x6b],
@@ -2527,13 +2852,16 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
     nglobals += 1
   }
   let mut exports = vector(1, name("main").push(0).concat(uleb(main_export)))
-  if wasi {
-    exports = vector(2, name("memory").concat([2, 0]).concat(name("_start")).push(0).concat(uleb(nfuncs + 4 + syscalls.len())))
-    let (next, start) = wasi_start(x, files, index_of(t, ir.Ty.String), entry.item.span, main_export, main_export == main + fn_base, bench)
+  if !library_exports.is_empty() {
+    exports = library_exports
+  } else if x.syscalls.contains("shiki_incoming") {
+    exports = vector(2, name("memory").concat([2, 0]).concat(name("_start")).push(0).concat(uleb(main_export)))
+  } else if wasi {
+    exports = vector(2, name("memory").concat([2, 0]).concat(name("_start")).push(0).concat(uleb(nfuncs + 4 + x.syscalls.len())))
+    let (next, start) = wasi_start(x, files, index_of(t, ir.Ty.String), obj.entry, main_export, main_export == obj.main + x.fn_base, bench)
     x = next
     funcs = funcs.concat(uleb(ty_exn))
     code = code.concat(body_bytes(if bench.is_empty() { [] } else { [(3, Val.I32), (11, Val.I64)] }, start))
-    ncode += 1
     nfuncs += 1
   }
   let mut types: Array[Int] = []
@@ -2555,18 +2883,18 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
   let sites = bytes("[" + x.sites.join(",") + "]")
   let mut out = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
   out = out.concat(section(1, vector(ntypes, types)))
-  out = out.concat(section(2, imports))
+  out = out.concat(section(2, obj.imports))
   out = out.concat(section(3, vector(nfuncs, funcs)))
-  if wasi { out = out.concat(section(5, [1, 0, 1])) }
+  if wasi || !library_exports.is_empty() { out = out.concat(section(5, [1, 0, 1])) }
   out = out.concat(section(13, tags))
   out = out.concat(section(6, vector(nglobals, globals)))
   out = out.concat(section(7, exports))
   out = out.concat(section(9, vector(nelements, elements)))
   out = out.concat(section(12, uleb(x.data.len())))
-  out = out.concat(section(10, vector(ncode, code)))
+  out = out.concat(section(10, vector(nfuncs, code)))
   out = out.concat(section(11, vector(x.data.len(), data)))
   out = out.concat(section(0, name("shiki.sites").concat(sites)))
-  Ok(out)
+  out
 }
 
 fn reject(u: Unsupported) -> resolve.Problem {
@@ -2586,7 +2914,7 @@ fn assertion_prelude() -> String {
   source += " ".repeat(8988 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
   source += " ".repeat(9817 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
   source += " ".repeat(14592 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(48991 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(49161 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 
@@ -2622,6 +2950,24 @@ pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[
 }
 
 pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+  if wasi && !checked.g.functions.contains_key("main") && !checked.g.functions.contains_key("@::main") {
+    if let Some(f) = checked.g.functions.get("handle") {
+      let req = source_types.Ty.TyNamed("std.http.Request", [])
+      let res = source_types.Ty.TyNamed("std.http.Response", [])
+      let str = source_types.Ty.TyString
+      if f.function.visibility != ast.Visibility.Public || !f.generics.is_empty() || (f.params != [req] && f.params != [req, str, str]) || (f.result != res && f.result != source_types.Ty.TyResult(res, str)) {
+        return Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "expected pub fn handle(req: http.Request) -> http.Response"))
+      }
+      for label in f.row.labels {
+        if ["FileSystem", "Environment", "Process"].contains(label) {
+          return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP proxy effect " + label))
+        }
+      }
+      let pkg = hir.Package { trace_files, ..wasi_package(checked)? }
+      let program = lower.reachable(pkg, "handle")?
+      return module_bytes(core_opt.optimize(program, disabled)?, true, files, []).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
+    }
+  }
   let p = match async_sm.async_main(checked) {
     Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main") {
       Ok(program) => program,
@@ -2689,6 +3035,11 @@ fn literal_bytes(offset: Int, s: String) -> Array[Int] {
 
 // 0..12 ciovec + nwritten, 16 cursor, 20 fault, 24 depth, 28 JSON,
 // 32 quote mode, 112 debug suppression. The byte buffer beginning at 128 grows on demand.
+fn frame_depth() -> Array[Int] {
+  let a0 = raw_get(0)
+  flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
+}
+
 fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: Int) -> (Extra, Array[Int], Array[Int], Array[Int]) {
   let offset = start.syscalls.len()
   let i = Val.I32
@@ -2708,7 +3059,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
       "path_open" => [i, i, i, i, i, Val.I64, Val.I64, i, i],
       "fd_close" => [i],
       "path_filestat_get" => [i, i, i, i, i],
-      "path_create_directory" => [i, i, i],
+      "path_create_directory" | "path_remove_directory" | "path_unlink_file" => [i, i, i],
       "path_rename" => [i, i, i, i, i, i],
       "fd_readdir" => [i, i, i, Val.I64, i],
       _ => [],
@@ -2732,7 +3083,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   for sig in [frame, trap_ty, print_ty, take_ty, action, integer, action, flag, float_ty, action] { funcs = funcs.concat(uleb(sig)) }
   let a0 = raw_get(0)
   let a1 = raw_get(1)
-  let depth = flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
+  let depth = frame_depth()
   let mut code = body_bytes([], depth)
   code = code.concat(body_bytes([], flat([word(124), IF, RETURN, END, assign_word(124, 1), i32c(20), a0, STORE32, i32c(40), a1, [0x37, 3, 0], i32c(48), raw_get(2), [0x37, 3, 0], i32c(56), raw_get(3), [0x37, 3, 0], END])))
   code = code.concat(body_bytes([(2, i)], wasi_print(offset)))
@@ -2761,7 +3112,10 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   let env = flat([i32c(0), i32c(4), call(2), fail, word(0), i32c(4), [0x6c], i32c(128), I32_ADD, ltee(0), word(4), I32_ADD, i32c(32), I32_ADD, call(13 + offset), word(0), IF, i32c(128), a0, call(3), fail, END, BLOCK, LOOP, a0, i32c(128), I32_EQ, br_if(1), a0, i32c(4), I32_SUB, ltee(0), LOAD32, lset(1), flags, br(0), END, END, word(28), END])
   code = code.concat(body_bytes([(2, i)], env))
   code = code.concat(body_bytes([(1, Val.I64), (1, i), (1, Val.F64), (1, i)], wasi_float(offset)))
-  let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
+  // The Component adapter reuses pages above the guest's highest reserved
+  // page (zero-based, word 120). Its transient allocations can grow memory
+  // before the guest reaches those pages, so memory.size alone is insufficient.
+  let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), word(120), I32_GT_U, IF, i32c(120), a0, STORE32, END, a0, [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
   (next, imports, funcs, code.concat(body_bytes([], reserve)))
 }
 
@@ -3045,7 +3399,7 @@ fn wasi_error(b: Body, ty: ir.Ty, message: String) -> (Body, Array[Int]) {
 
 // Validate the entire read buffer, including scalars split across fd_read calls.
 // Local 1 is the cursor and local 2 holds the leading byte.
-fn wasi_utf8() -> Array[Int] {
+pub fn wasi_utf8() -> Array[Int] {
   let j = raw_get(1)
   let lead = raw_get(2)
   let step = flat([j, i32c(1), I32_ADD, lset(1)])
@@ -3088,7 +3442,7 @@ fn wasi_fs(start: Body, name: String, args: Array[Int], ty: ir.Ty, payload: ir.T
   let write = name == "Fs.write_text"
   let rename = name == "Fs.rename"
   let list = name == "Fs.list"
-  let root = word(if write || name == "Fs.create_dir" { 100 } else if rename { 104 } else { 96 })
+  let root = word(if write || name == "Fs.create_dir" { 100 } else if rename || name == "Fs.remove" { 104 } else { 96 })
   let grow = call(runtime_index(x, 9))
   let fail = flat([IF, failed, END])
   let close = flat([word(12), syscall(x, "fd_close"), DROP])
@@ -3123,6 +3477,13 @@ fn wasi_fs(start: Body, name: String, args: Array[Int], ty: ir.Ty, payload: ir.T
       }
       code = code.concat(flat([END, END, END, i32c(0), word(12), call(string), i32c(160), [0x29, 3, 0], i32c(176), [0x29, 3, 0], i64c(1000000), I64_DIV_S, struct_new(index_of(b.t, payload))]))
     }
+  } else if name == "Fs.remove" {
+    // Preserve the path across the no-follow stat. Only regular files and
+    // empty directories may be removed under the modify grant.
+    let stat = flat([second, i32c(7), I32_ADD, i32c(-8), I32_AND])
+    let path = flat([root, i32c(128), n])
+    code = code.concat(flat([stat, i32c(64), I32_ADD, grow, root, i32c(0), i32c(128), n, stat, syscall(x, "path_filestat_get"), fail, stat, i32c(16), I32_ADD, LOAD8, set_j]))
+    code = code.concat(flat([j, i32c(3), I32_EQ, IF, path, syscall(x, "path_remove_directory"), fail, ELSE, j, i32c(4), I32_NE, fail, path, syscall(x, "path_unlink_file"), fail, END, i32c(0)]))
   } else if rename {
     code = code.concat(flat([root, i32c(128), n, root, second, raw_get(1), ARRAY_LEN, syscall(x, "path_rename"), fail, i32c(0)]))
   } else if name == "Fs.create_dir" {
@@ -3160,6 +3521,147 @@ fn wasi_fs(start: Body, name: String, args: Array[Int], ty: ir.Ty, payload: ir.T
   Ok(put(result, [call(id)]))
 }
 
+// ADR 0337. The adapter exchanges 8-byte slots in memory zero. Scalars
+// occupy one slot, strings and lists use pointer/length, and records
+// concatenate their fields. Only Array[Int] is packed into bytes.
+fn network_codec(start: Body, ty: ir.Ty, lift: Bool, span: ir.Span) -> Result[(Body, Int), Unsupported] {
+  let cache = "network:" + lift.to_string() + ":" + key(ty)
+  if let Some(id) = start.x.named.get(cache) {
+    return Ok((start, id))
+  }
+  let mut b = start
+  let v = value_of(b.t, ty)
+  let t = index_of(b.t, ty)
+  let addr = raw_get(0)
+  let value = raw_get(1)
+  let mut locals: Array[(Int, Val)] = []
+  let mut code: Array[Int] = []
+  match ty {
+    ir.Ty.Int => { code = if lift { flat([addr, [0x29, 3, 0]]) } else { flat([addr, value, [0x37, 3, 0]]) } },
+    ir.Ty.Unit => { code = i32c(0) },
+    ir.Ty.Adt(id, args) => {
+      let fields = match b.p.adts[id].shape {
+        ir.Shape.Record(fs) => fs,
+        _ => return Err(unsupported(span, "network variant")),
+      }
+      if lift { code = i32c(3) }
+      for (i, field) in fields.iter().enumerate() {
+        let (next, codec) = network_codec(b, verify.subst(field.ty, args), lift, span)?
+        b = next
+        code = code.concat(flat([addr, i32c(i * 8), I32_ADD]))
+        if !lift { code = code.concat(flat([value, read(t, i + 1)])) }
+        code = code.concat(call(codec))
+      }
+      if lift { code = code.concat(struct_new(t)) }
+    },
+    _ => {
+      let text = ty == ir.Ty.String
+      let item = match ty {
+        ir.Ty.String => ir.Ty.Int,
+        ir.Ty.Array(e) => e,
+        _ => return Err(unsupported(span, "network list")),
+      }
+      let stride = if item == ir.Ty.Int { 1 } else if item == ir.Ty.String { 8 } else { 16 }
+      let ptr = raw_get(2)
+      let len = raw_get(3)
+      let j = raw_get(4)
+      if lift {
+        locals = [(1, nullable(v)), (3, Val.I32)]
+        code = flat([addr, LOAD32, lset(2), addr, [0x28, 2, 4], ltee(3), array_new_default(t), lset(1)])
+        if text {
+          let (x, sig) = add_type(b.x, func_type([Val.I32], [Val.I32]))
+          let (next, valid) = add_helper(x, sig, [(2, Val.I32)], wasi_utf8())
+          b = Body { x: next, ..b }
+          code = code.concat(flat([i32c(0), ptr, len, I32_ADD, STORE32, ptr, call(valid), I32_EQZ, IF, assign_word(12, 1), END]))
+        }
+      } else {
+        locals = [(3, Val.I32)]
+        // The canonical header-pair list has alignment four.
+        let align = if stride == 1 { [] } else { flat([word(16), i32c(-4), I32_GT_U, IF, UNREACHABLE, END, i32c(3), I32_ADD, i32c(-4), I32_AND]) }
+        code = flat([addr, word(16), align, ltee(2), STORE32, addr, value, ARRAY_LEN, ltee(3), [0x36, 2, 4], len, i32c(268435455), I32_GT_U, IF, UNREACHABLE, END, i32c(16), ptr, len, i32c(stride), [0x6c], I32_ADD, STORE32, word(16), ptr, I32_LT_U, IF, UNREACHABLE, END, word(16), call(runtime_index(b.x, 9))])
+      }
+      code = code.concat(flat([BLOCK, LOOP, j, len, I32_GE_U, br_if(1)]))
+      if lift { code = code.concat(flat([value, j])) }
+      code = code.concat(flat([ptr, j, i32c(stride), [0x6c], I32_ADD]))
+      if stride == 1 {
+        if lift {
+          code = code.concat(LOAD8)
+          if !text { code = code.concat(I64_EXTEND_U) }
+        } else {
+          if !text { code = code.concat(flat([value, j, array_get(t), i64c(255), I64_GT_U, IF, assign_word(12, 1), END])) }
+          code = code.concat(flat([value, j, if text { array_get_u(t) } else { array_get(t).concat(I32_WRAP) }, STORE8]))
+        }
+      } else {
+        let (next, codec) = network_codec(b, item, lift, span)?
+        b = next
+        if !lift { code = code.concat(flat([value, j, array_get(t), AS_NON_NULL])) }
+        code = code.concat(call(codec))
+      }
+      if lift { code = code.concat(array_set(t)) }
+      code = code.concat(flat([j, i32c(1), I32_ADD, lset(4), br(0), END, END]))
+      if lift { code = code.concat(flat([value, AS_NON_NULL])) }
+    },
+  }
+  let signature = if lift { func_type([Val.I32], [v]) } else { func_type([Val.I32, v], []) }
+  let (x, sig) = add_type(b.x, signature)
+  let (next, id) = add_helper(x, sig, locals, code.concat(END))
+  Ok((Body { x: Extra { named: next.named.insert(cache, id), ..next }, ..b }, id))
+}
+
+fn network_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, payload: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
+  let (a, denied) = wasi_error(start, ty, "permission denied: " + name)
+  let (ready, failure) = wasi_error(a, ty, "network operation failed: " + name)
+  let failed = assign_word(12, 0).concat(failure)
+  let mut b = ready
+  let mut params: Array[Val] = []
+  let mut code = flat([assign_word(12, 0), assign_word(16, 192)])
+  for (i, arg) in args.iter().enumerate() {
+    let t = local_ty(b, arg)
+    params = params.push(value_of(b.t, t))
+    let (next, codec) = network_codec(b, t, false, span)?
+    b = next
+    code = code.concat(flat([i32c(128 + i * 8), raw_get(i), call(codec)]))
+  }
+  let (next, lift) = network_codec(b, payload, true, span)?
+  let (x, sig) = add_type(next.x, func_type(params, [value_of(b.t, ty)]))
+  let ret = args.len()
+  code = code.concat(flat([assign_word(16, 128), word(12), IF, failed, END, i32c(128), i32c(0), syscall(x, "shiki_" + name), ltee(ret), i32c(1), I32_EQ, IF, denied, END, raw_get(ret), I32_EQZ, IF, failed, END, i32c(0), i32c(4), raw_get(ret), call(lift), word(12), IF, failed, END, struct_new(variant_index(b.t, ty, 0)), END]))
+  let (done, id) = add_helper(x, sig, [(1, Val.I32)], code)
+  b = Body { x: done, ..start }
+  for arg in args { b = get(b, arg) }
+  Ok(put(b, [call(id)]))
+}
+
+// The proxy entry consumes the incoming request before user code runs.
+// No adapter allocations remain live across a nested outbound call.
+fn http_wrapper(p: ir.Program, obj: Object) -> Result[(Extra, Int), Unsupported] {
+  let f = p.functions[obj.main]
+  let mut b = Body { p, f, t: obj.t, x: obj.x, locals: Map.new(), pc: 0, refs: [], handler: false, out: [] }
+  // Each request starts with fresh scratch and receives the proxy's Random
+  // and Clock grants directly from the adapter, without a CLI environment.
+  let mut code = flat([assign_word(12, 0), assign_word(16, 128), assign_word(120, 0), assign_word(36, 128), BLOCK, i32c(88), i32c(92), syscall(b.x, "shiki_incoming"), ltee(0), I32_EQZ, br_if(0), i32c(128)])
+  for (i, param) in f.signature.params.iter().enumerate() {
+    let (next, lift) = network_codec(b, param.ty, true, obj.entry)?
+    b = next
+    code = code.concat(flat([raw_get(0), i32c(if i == 0 { 0 } else { 24 + i * 8 }), I32_ADD, call(lift)]))
+  }
+  code = code.concat(flat([word(12), br_if(0), call(obj.main + b.x.fn_base)]))
+  let result = f.signature.result
+  let mut locals = [(1, Val.I32)]
+  let mut response = result
+  if let ir.Ty.Adt(id, args) = result {
+    if p.adts[id].item.name == "Result" {
+      response = args[0]
+      locals = locals.push((1, nullable(value_of(obj.t, result))))
+      let ok = variant_index(obj.t, result, 0)
+      code = code.concat(flat([ltee(1), read(index_of(obj.t, result), 0), br_if(0), raw_get(1), cast(ok), read(ok, 2)]))
+    }
+  }
+  let (next, lower) = network_codec(b, response, false, obj.entry)?
+  code = code.concat(flat([assign_word(16, 192), assign_word(12, 0), call(lower), word(12), br_if(0), i32c(128), i32c(0), syscall(b.x, "shiki_respond"), DROP, END, END]))
+  Ok(add_helper(next.x, obj.ty_exn, locals, code))
+}
+
 fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
   let payload = match ty {
     ir.Ty.Adt(id, ts) if start.p.adts[id].item.name == "Result" => ts[0],
@@ -3168,8 +3670,11 @@ fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.
   let mut b = put(start, [i32c(0), i32c(2)])
   let fail = flat([IF, i32c(1), call(1), UNREACHABLE, END])
   let grow = call(runtime_index(b.x, 9))
-  if ["Fs.read_text", "Fs.write_text", "Fs.exists", "Fs.metadata", "Fs.rename", "Fs.create_dir", "Fs.list"].contains(name) {
+  if ["Fs.read_text", "Fs.write_text", "Fs.exists", "Fs.metadata", "Fs.rename", "Fs.create_dir", "Fs.remove", "Fs.list"].contains(name) {
     return wasi_fs(start, name, args, ty, payload, span)
+  }
+  if b.x.syscalls.contains("shiki_" + name) {
+    return network_effect(start, name, args, ty, payload, span)
   }
   if name == "Cli.stdin" {
     let (next, string) = wasi_string(b)
@@ -3290,4 +3795,87 @@ fn diagnostic_value(offset: Int, string: Int, msg: String, structured: Bool) -> 
   let mut out = flat([literal_bytes(offset, msg + " "), i32c(40), [0x29, 3, 0], call(9 + offset)])
   if msg == "view" { out = out.concat(flat([literal_bytes(offset, "..<"), i32c(48), [0x29, 3, 0], call(9 + offset)])) }
   out.concat(flat([literal_bytes(offset, " out of bounds for length "), i32c(56), [0x29, 3, 0], call(9 + offset)]))
+}
+
+// ADR 0340. WebGPU values (including tracked scalars) are opaque externrefs.
+// Control flow and SSA storage remain in Wasm. Imports are statically emitted
+// expressions, never source strings evaluated by the portable host.
+fn web_call(index: Int, test: Bool) -> Array[Int] {
+  flat([i32c(index), raw_get(0), raw_get(2), call(if test { 1 } else { 0 })])
+}
+
+fn web_jump(index: Int, to: ir.Edge, depth: Int) -> Array[Int] {
+  flat([web_call(index, false), [0x1a], i32c(to.target), lset(1), br(depth)])
+}
+
+pub fn web_program(p: ir.Program) -> Result[(Array[Int], String), resolve.Problem] {
+  let entry = core_js.web_entry(p)?
+  // type 0 = mutable externref array. Imports apply/test, exports get/set
+  // and one function per closed Core instance.
+  let types = [6, 0x5e, 0x6f, 1,
+    0x60, 3, 0x7f, 0x6f, 0x63, 0, 1, 0x6f,
+    0x60, 3, 0x7f, 0x6f, 0x63, 0, 1, 0x7f,
+    0x60, 2, 0x63, 0, 0x7f, 1, 0x6f,
+    0x60, 3, 0x63, 0, 0x7f, 0x6f, 0,
+    0x60, 1, 0x6f, 1, 0x6f]
+  let ns = name("shiki:webgpu")
+  let imports = flat([[2], ns, name("apply"), [0, 1], ns, name("test"), [0, 2]])
+  let mut funcs = [3, 4]
+  let mut exports = flat([name("get"), [0, 2], name("set"), [0, 3]])
+  let getter = flat([[0], raw_get(0), raw_get(1), array_get(0), END])
+  let setter = flat([[0], raw_get(0), raw_get(1), raw_get(2), array_set(0), END])
+  let mut bodies = [vector(getter.len(), getter), vector(setter.len(), setter)]
+  let mut hooks: Array[String] = []
+  let mut js = core_js.preamble(p).code
+  for (id, f) in p.functions.iter().enumerate() {
+    if f.declaration.is_some() { continue }
+    let frame = core_js.web_frame(p, f)?
+    let key = "$f" + ir.index_text(id)
+    let site = core_js.site(f.signature.item.span)
+    js += "function " + key + "(parent,...args){ const ctx=enter(parent," + site + "); ctx.args=args; try {return webInstance." + key + "(ctx)} finally {leave(parent)} }\n"
+    exports = flat([exports, name(key), [0], uleb(funcs.len() + 2)])
+    funcs = funcs.push(5)
+    let mut count = 0
+    for block in f.blocks {
+      for param in block.params { count = count.max(param.id + 1) }
+      for inst in block.instructions { count = count.max(inst.result.id + 1) }
+    }
+    // Local 0 is the context, 1 the block number, 2 the register array.
+    let mut parts = [[2, 1, 0x7f, 1, 0x63, 0], i32c(count), array_new_default(0), lset(2), web_call(hooks.len(), false), [0x1a], LOOP]
+    hooks = hooks.push("(ctx,r)=>{const args=ctx.args;" + frame.init + "}")
+    for (n, b) in f.blocks.iter().enumerate() {
+      if b.unwind.is_some() {
+        return Err(reject(unsupported(b.span, "defer in a WebGPU worker")))
+      }
+      parts = parts.concat([raw_get(1), i32c(n), I32_EQ, IF])
+      for (k, i) in b.instructions.iter().enumerate() {
+        parts = parts.concat([raw_get(2), i32c(i.result.id), web_call(hooks.len(), false), array_set(0)])
+        hooks = hooks.push("(ctx,r)=>(" + frame.expressions[n][k] + ")")
+      }
+      let at = hooks.len()
+      for expression in frame.exits[n] {
+        hooks = hooks.push("(ctx,r)=>{" + expression + "}")
+      }
+      match b.terminator.unwrap().kind {
+        ir.Exit.Return(x) => { parts = parts.concat([raw_get(2), i32c(x), array_get(0), RETURN]) },
+        ir.Exit.Jump(to) => { parts = parts.push(web_jump(at, to, 1)) },
+        ir.Exit.TailJump(to) => { parts = parts.push(web_jump(at, to, 1)) },
+        ir.Exit.Branch(_, yes, no) => { parts = parts.concat([web_call(at, true), IF, web_jump(at + 1, yes, 2), END, web_jump(at + 2, no, 1)]) },
+        ir.Exit.Switch(_, cases, other) => {
+          for (j, c) in cases.iter().enumerate() {
+            parts = parts.concat([web_call(at + 2 * j, true), IF, web_jump(at + 2 * j + 1, c.edge, 2), END])
+          }
+          if let Some(to) = other { parts = parts.push(web_jump(at + 2 * cases.len(), to, 1)) }
+        },
+        ir.Exit.Trap(_, _) => { parts = parts.push(web_call(at, false)).push([0x1a]) },
+        _ => {},
+      }
+      parts = parts.push(UNREACHABLE).push(END)
+    }
+    let body = flat(parts.concat([END, UNREACHABLE, END]))
+    bodies = bodies.push(vector(body.len(), body))
+  }
+  let wasm = flat([[0, 97, 115, 109, 1, 0, 0, 0], section(1, types), section(2, imports), section(3, vector(funcs.len(), funcs)), section(7, vector(funcs.len(), exports)), section(10, vector(funcs.len(), flat(bodies)))])
+  js += "const webHooks=[\n" + hooks.join(",\n") + "];\nfunction webEntry(ctx){return $f" + ir.index_text(entry) + "(ctx)}\n"
+  Ok((wasm, js))
 }

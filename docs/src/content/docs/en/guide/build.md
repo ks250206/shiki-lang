@@ -11,7 +11,33 @@ Shiki compiles the same checked source code to multiple targets with identical o
 
 The distributed CLI builds both targets offline without Cargo or rustc. For Core programs, Cranelift links native objects with `shiki-rt` and any required providers. Stage 2 emits WASI Preview 1 modules directly. Use Wasmtime 51 or later with GC, function references and exceptions enabled.
 
-For checked programs outside Core, such as automatic differentiation or typed JSON, TOML and YAML decoding, the default pipeline can package a prebuilt runner. The executable or module contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. Explicit library bindings and component builds have separate tool requirements.
+For checked programs outside Core, such as automatic differentiation or typed JSON, TOML and YAML decoding, the default pipeline can package a prebuilt runner. The executable or module contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
+
+## Serve an HTTP handler with Wasmtime
+
+Define a public `handle` and omit `main`. Wasmtime 51 accepts connections and passes requests to the component. The guest needs no listen permission. The distributed CLI builds it without a Rust toolchain.
+
+```shiki title="handler.shiki"
+import std.http
+
+pub fn handle(req: http.Request) -> http.Response {
+  if req.method == "POST" && req.path == "/echo" {
+    return http.Response { status: 201, headers: [("x-mode", "echo")], body: req.body }
+  }
+  http.empty(404)
+}
+```
+
+```sh
+shiki build handler.shiki --target wasip2 -o handler.wasm
+wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm
+```
+
+In another terminal run `curl -i --data-binary '雪' http://127.0.0.1:8080/echo`. Expect status 201, the header `x-mode: echo` and the body `雪`. The path includes the query, so `/echo?x=1` returns 404 in this example. See [HTTP handlers and outbound grants](../../reference/http/#wasi-02-http-handlers) to forward a request.
+
+## GPU and WebGPU
+
+Keep the ZIP directory structure intact so the linker can find the GPU provider. Use `shiki build model.shiki --target gpu -o model` for a standalone executable. For the browser, choose [WebGPU](../../reference/targets/#webgpu) with `--target js --webgpu` or `--target wasm-gc --webgpu`. Compare annotated benchmarks with `shiki bench model.shiki --target cpu,gpu`.
 
 ## Running Across Four Core Targets
 
@@ -73,7 +99,7 @@ cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/se
 
 ## Native and WASI tool requirements
 
-Use the distributed Stage 2 CLI. Native builds emit a Cranelift object and link the bundled C99 runtime with the system C driver. WASI builds emit a single Preview 1 module. Run it with Wasmtime using GC, function references and exceptions.
+Use the distributed Stage 2 CLI. Native builds emit a Cranelift object and link the bundled C99 runtime with the system C driver. `--target wasm` emits a Preview 1 module and `--target wasip2` emits a WASI 0.2 component. Run it with Wasmtime using GC, function references and exceptions.
 
 ~~~sh
 shiki build hello.shiki --target wasm -o hello.wasm

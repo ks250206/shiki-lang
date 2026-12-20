@@ -4,6 +4,9 @@ import core_json
 import wire_json as serde
 import wire_json.{Value}
 
+// Both command formats use the same in-guest monotonic sampling loop.
+pub fn is_wasi(target: String) -> Bool { target == "wasm" || target == "wasip2" }
+
 pub fn read_baseline(text: String) -> Result[Map[String, F64], String] {
   let doc = serde.parse_json(text)?
   let invalid = "invalid benchmark baseline"
@@ -20,7 +23,7 @@ pub fn read_baseline(text: String) -> Result[Map[String, F64], String] {
     if !median.is_finite() || median <= 0.0 {
       return Err(invalid)
     }
-    if engine == "native" { base = base.insert(name, median) }
+    base = base.insert(engine + ":" + name, median)
   }
   Ok(base)
 }
@@ -32,8 +35,12 @@ pub async fn measure(exe: String, name: String, json: Bool, fixed: Int, warmup: 
   if output.code != 0 {
     return Err(output.stderr.trim())
   }
-  let fields = output.stdout.trim().split("\n").last().unwrap_or("").split(" ")
-  let invalid = "invalid native benchmark samples"
+  summarize(output.stdout, "native", name, json, warmup, previous)
+}
+
+pub fn summarize(stdout: String, target: String, name: String, json: Bool, warmup: Int, previous: Option[F64]) -> Result[String, String] {
+  let fields = stdout.trim().split("\n").last().unwrap_or("").split(" ")
+  let invalid = "invalid benchmark samples"
   if fields.len() != 11 {
     return Err(invalid)
   }
@@ -64,7 +71,7 @@ pub async fn measure(exe: String, name: String, json: Bool, fixed: Int, warmup: 
     change = ",\"baselineMedianNs\":" + old.to_string() + ",\"deltaPercent\":" + percent + ",\"regression\":" + if median > old { "true" } else { "false" }
   }
   if !json {
-    return Ok(format("native {} {} {} 10 {} {} {} {} {} {} {}", name, n, warmup, lo, mean, median, hi, hi, rate, label))
+    return Ok(format("{} {} {} {} 10 {} {} {} {} {} {} {}", target, name, n, warmup, lo, mean, median, hi, hi, rate, label))
   }
-  Ok("{\"name\":" + core_json.quote(name) + ",\"target\":\"native\",\"iterations\":" + n.to_string() + ",\"warmup\":" + warmup.to_string() + ",\"samples\":10,\"minNs\":" + lo.to_string() + ",\"meanNs\":" + mean.to_string() + ",\"medianNs\":" + median.to_string() + ",\"p95Ns\":" + hi.to_string() + ",\"maxNs\":" + hi.to_string() + ",\"opsPerSec\":" + rate.to_string() + change + "}")
+  Ok("{\"name\":" + core_json.quote(name) + ",\"target\":" + core_json.quote(target) + ",\"iterations\":" + n.to_string() + ",\"warmup\":" + warmup.to_string() + ",\"samples\":10,\"minNs\":" + lo.to_string() + ",\"meanNs\":" + mean.to_string() + ",\"medianNs\":" + median.to_string() + ",\"p95Ns\":" + hi.to_string() + ",\"maxNs\":" + hi.to_string() + ",\"opsPerSec\":" + rate.to_string() + change + "}")
 }

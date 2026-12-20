@@ -74,10 +74,11 @@ pub(super) fn run(
                     }
                     Ok::<_, Diagnostic>(())
                 })?
-            } else if target == "wasm" && crate::frontend::primary() == "stage2" {
-                wasi(project, case, o)?
+            } else if matches!(target, "wasm" | "wasip2") && crate::frontend::primary() == "stage2"
+            {
+                wasi(project, case, o, target)?
             } else {
-                compiled(project, case, target, warmup, fixed)?
+                compiled(project, case, target, warmup, fixed, o.policy.as_deref())?
             };
             let mut ns: Vec<_> = times.iter().map(|&t| t as f64 / n as f64).collect();
             ns.sort_by(f64::total_cmp);
@@ -138,15 +139,33 @@ fn compiled(
     target: &str,
     warmup: usize,
     fixed: usize,
+    policy: Option<&str>,
 ) -> Fallible<(usize, Vec<u64>)> {
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
-    let mut program = load(project, &mut sources, target == "wasm-gc")?;
-    if target == "wasm" {
+    let mut report = LoadReport::default();
+    let mut program = load_entry(
+        project,
+        &mut sources,
+        target == "wasm-gc",
+        read_entry(project)?,
+        matches!(target, "wasm" | "wasip2").then_some(&mut report),
+    )?;
+    if let Some(d) = report.bindings.into_iter().next() {
+        return Err(d);
+    }
+    if matches!(target, "wasm" | "wasip2") {
         if case.is_some_and(TestCase::has_hooks) {
             return Err(error("compiled benchmarks do not support hooks"));
         }
         return backend::wasi_benchmark(
-            &sources,
+            &report.modules,
+            if target == "wasip2" {
+                &report.original
+            } else {
+                &sources
+            },
+            target,
+            policy,
             case.map_or("", |c| c.name.as_str()),
             warmup,
             fixed,
@@ -170,6 +189,11 @@ fn compiled(
         }
     }
     let checked = shiki_interpreter::check(&program)?;
+    if matches!(target, "gpu" | "cpu") {
+        let core = shiki_interpreter::ir::lower_reachable(&checked, &["main"])
+            .map_err(|e| Diagnostic::new("SHK-B001", e.span, e.feature))?;
+        return shiki_compiler::compiler_host::sample_core(core, target, warmup, fixed);
+    }
     if target == "jit" {
         let jit = pipeline::jit("bench", &checked)?.ok_or_else(|| error("JIT unavailable"))?;
         let main = jit
@@ -189,7 +213,12 @@ fn compiled(
 
 // Run the compiler in a fresh process for each case. Embedded Stage 2
 // consumes its argv once, and its stdout belongs to the samples protocol.
-fn wasi(project: &Project, case: Option<&TestCase>, o: &Options) -> Fallible<(usize, Vec<u64>)> {
+fn wasi(
+    project: &Project,
+    case: Option<&TestCase>,
+    o: &Options,
+    target: &str,
+) -> Fallible<(usize, Vec<u64>)> {
     if case.is_some_and(TestCase::has_hooks) {
         return Err(error("compiled benchmarks do not support hooks"));
     }
@@ -199,7 +228,7 @@ fn wasi(project: &Project, case: Option<&TestCase>, o: &Options) -> Fallible<(us
         .arg(&project.entry)
         .args([
             "--target",
-            "wasm",
+            target,
             "--wasi-bench",
             case.map_or("", |c| c.name.as_str()),
         ])

@@ -52,7 +52,15 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
                 for t in targets.split(',') {
                     if !matches!(
                         t,
-                        "interpreter" | "jit" | "native" | "wasm" | "wasm-gc" | "js"
+                        "cpu"
+                            | "gpu"
+                            | "interpreter"
+                            | "jit"
+                            | "native"
+                            | "wasm"
+                            | "wasip2"
+                            | "wasm-gc"
+                            | "js"
                     ) || !seen.insert(t)
                     {
                         return None;
@@ -106,7 +114,9 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         return usage();
     };
     if let Some(path) = &opts.policy {
-        if opts.targets.as_deref() != Some("wasm") || crate::frontend::primary() != "stage2" {
+        if opts.targets.as_deref() != Some("wasip2")
+            && (opts.targets.as_deref() != Some("wasm") || crate::frontend::primary() != "stage2")
+        {
             return usage();
         }
         if let Err(message) = shiki_compiler::compiler_host::wasi_policy::arguments(path) {

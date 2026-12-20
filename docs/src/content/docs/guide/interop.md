@@ -3,7 +3,7 @@ title: Wasm・Python・Rust から Shiki を呼ぶ
 description: 測定値を補正するブラウザ用ライブラリ、WIT と Wasm コンポーネント、NumPy とテンソルを交換する Python・Rust バインディングを生成します。
 ---
 
-測定値の処理を Shiki に書き、ブラウザや Python から関数として呼び出せます。ライブラリの入口はファイルに書いた `pub fn` です。`main` は不要です。ここではリポジトリのルートで、ネイティブ版の `shiki` と Rust の安定版を使います。
+測定値の処理を Shiki に書き、ブラウザや Python から関数として呼び出せます。ライブラリの入口はファイルに書いた `pub fn` です。`main` は不要です。リポジトリのルートで配布版の `shiki` を使います。`wit`・`component`・`browser` の生成には Rust ツールチェーンもネットワーク接続も不要です。Python・Rust・C# のネイティブバインディングを生成する場合は安定版 Rust とリンカーを用意してください。
 
 ## ブラウザで測定値を補正する
 
@@ -20,12 +20,11 @@ pub fn calibrate(samples: Array[F64], bias: F64) -> Array[F64] {
 ```
 
 ```sh
-rustup target add wasm32-unknown-unknown
 mkdir -p out
 shiki build examples/interop/calibration.shiki --target browser -o out/calibration.mjs
 ```
 
-`out` に ES モジュールと `shiki-….wasm` ができます。2つを同じ場所に配信します。次のコードを同じディレクトリの HTML の `<script type="module">` に書き、HTTP 経由で開きます。
+`out` に ES モジュールと `shiki-….wasm` ができます。2つを同じ場所に配信します。Wasm はホストから何もインポートしません。実行には Wasm GC・関数参照・例外処理に対応したブラウザが必要です。次のコードを同じディレクトリの HTML の `<script type="module">` に書き、HTTP 経由で開きます。
 
 ```js
 import { instantiate, url } from "./calibration.mjs";
@@ -68,7 +67,9 @@ world library {
 }
 ```
 
-`--target component` は Component Model に対応したホストから呼ぶ形式です。ここでは Python 3.11 以降の仮想環境で Wasmtime と、次の例で使う NumPy を準備します。
+`--target component` は、この WIT の関数を公開するライブラリです。Shiki がブラウザ版と共通の Core Wasm と Canonical ABI の変換処理を直接生成し、コンポーネントを検証してから書き出します。WASI のコマンドを作るには `--target wasip2` を使います。
+
+ここでは Python 3.11 以降の仮想環境で Wasmtime と、次の例で使う NumPy を準備します。
 
 ```sh
 python3 -m pip install wasmtime==51.0.0 numpy==2.3.5
@@ -205,7 +206,7 @@ Python と Rust のテンソル連携は、同期済みの CPU デバイス `(1,
 
 ## 公開できる範囲
 
-入口の公開関数は、型引数がなく、同期的で、効果を持たないものに限ります。名前は英小文字で始まる ASCII の `snake_case` にすると全形式で使えます。WIT では `_` を `-` に変換します。インポートしたモジュールの関数は公開されません。非同期関数や Cargo の追加実行時機能を含むプログラムは対象外です。
+入口の公開関数は、型引数がなく、同期的で、効果を持たないものに限ります。名前は英小文字で始まる ASCII の `snake_case` にすると全形式で使えます。WIT では `_` を `-` に変換します。インポートしたモジュールの関数は公開されません。Wasm ライブラリの関数本体は、ホスト呼び出しなしで Core Wasm に変換できる範囲に限ります。テンソルや外部プロバイダへの依存は扱えません。[ADR 0336](https://github.com/ks250206/shiki-lang/blob/main/specification/0336-pure-shiki-canonical-abi-components.md) に詳細があります。
 
 | 出力 | 主な境界型 |
 | --- | --- |

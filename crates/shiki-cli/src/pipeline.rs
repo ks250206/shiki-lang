@@ -106,7 +106,10 @@ pub fn requested() -> Requested {
 /// [`jit`].
 fn core_support(command: &str, target: &str) -> Result<(), &'static str> {
     if command == "run" && target == "interpreter"
-        || matches!(command, "run" | "build") && matches!(target, "native" | "wasm" | "js")
+        || matches!(command, "run" | "build")
+            && matches!(target, "native" | "wasm" | "wasip2" | "js")
+        || command == "build" && matches!(target, "wit" | "component" | "browser")
+        || matches!(command, "run" | "build" | "science") && target == "gpu"
         || target == "jit"
     {
         Ok(())
@@ -222,8 +225,16 @@ pub fn prepare<T>(
 #[cfg(not(target_family = "wasm"))]
 pub const JIT_UNSUPPORTED: &str = CORE_UNSUPPORTED;
 /// Why a Core-only target refused `--pipeline legacy`.
-#[cfg(not(target_family = "wasm"))]
 pub const LEGACY_UNSUPPORTED: &str = "legacy_pipeline_unsupported";
+
+pub fn reject_gpu_legacy(command: &str) -> Diagnostic {
+    record(command, "gpu", "unsupported", Some(LEGACY_UNSUPPORTED));
+    Diagnostic::new(
+        "SHK-B001",
+        Span::default(),
+        format!("--pipeline legacy is not supported for {command} --target gpu"),
+    )
+}
 /// Cranelift failed on a program it accepted: a compiler bug, never a
 /// reason to fall back.
 #[cfg(not(target_family = "wasm"))]
@@ -383,6 +394,7 @@ fn record(command: &str, target: &str, route: &str, reason: Option<&str>) {
         "target": target,
         "requestedPipeline": requested().name(),
         "actualRoute": route,
+        "route": route,
         "reason": reason,
     });
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -424,6 +436,16 @@ pub fn jit_unsupported(command: &str) {
 #[cfg(not(target_family = "wasm"))]
 pub fn enter_direct(command: &str, target: &str) {
     record(command, target, "core", None);
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn wasip2_unsupported(command: &str) {
+    let reason = if use_runner() {
+        LEGACY_UNSUPPORTED
+    } else {
+        CORE_UNSUPPORTED
+    };
+    record(command, "wasip2", "unsupported", Some(reason));
 }
 
 #[cfg(not(target_family = "wasm"))]

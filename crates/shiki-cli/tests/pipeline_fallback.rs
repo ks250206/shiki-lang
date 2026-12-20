@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 use tempfile::tempdir;
 
-const PROGRAM: &str = "fn add_one(x: Int) -> Int {\n  x + 1\n}\nfn main() effects { Console } {\n  println(if add_one(1) == 2 && 0.5 < 1.0 { \"式\" } else { \"no\" })\n}\n";
+const PROGRAM: &str = "fn add_one(x: Int) -> Int {\n  x + 1\n}\nfn main() effects { Console } {\n  println(if add_one(1) == 2 && Complex(0.5, 0.0) == Complex(0.5, 0.0) { \"式\" } else { \"no\" })\n}\n";
 
 struct Run {
     status: i32,

@@ -1158,8 +1158,8 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
         }
       }
     }
-    if w == "Tensor" && p.w[end + 1] == "." && p.w[end + 2] != "from_csv" {
-      return invalid(p, end + 3, "expected from_csv")
+    if w == "Tensor" && p.w[end + 1] == "." && !["from_csv", "from_array", "zeros", "ones", "filled"].contains(p.w[end + 2]) {
+      return invalid(p, end + 3, "expected tensor constructor")
     }
     if w == "Tensor" && i + 3 < end {
       if !["F16", "BF16", "F32", "F64"].contains(p.w[i + 1]) {
@@ -4192,7 +4192,7 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         kind = Syntax.Expr(ExprKind.Method(Name { text: "@" + p.w[start - 2], ..name(p, start - 2) }))
       }
     }
-    if n.tag == "Construct" && children.len() == 1 {
+    if n.tag == "Construct" && (p.w[a] == "Tensor" || children.len() == 1) {
       let end = p.close[a + 1]
       let method = if p.w[end + 1] == "." { p.w[end + 2] } else { "" }
       let mut scale = 1.0
@@ -4216,7 +4216,8 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Binary(op)), children: children.push(arena.len() - 1) })
         children = [arena.len() - 1]
       }
-      kind = Syntax.Expr(ExprKind.Construct(p.w[a] + "[" + args.join(", ") + "]", method == "from_csv"))
+      let suffix = if p.w[a] == "Tensor" && ["zeros", "ones", "filled"].contains(method) { "." + method } else { "" }
+      kind = Syntax.Expr(ExprKind.Construct(p.w[a] + "[" + args.join(", ") + "]" + suffix, method == "from_csv"))
     }
     if n.tag == "Index" && children.len() > 2 {
       let open = index(p, arena[children[0]].span.end)

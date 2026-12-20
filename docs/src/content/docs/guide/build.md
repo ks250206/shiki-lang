@@ -23,7 +23,11 @@ fn main() effects { Console } {
 
 配布版 CLI では、どちらも Cargo や rustc を使わずオフラインでビルドできます。Core のネイティブ出力は Cranelift で生成し、`shiki-rt` と必要なプロバイダーをリンクします。WASI Preview 1 は Stage 2 が直接生成します。実行には GC・関数参照・例外を有効にした Wasmtime 51 以降を使用します。
 
-自動微分や型付き JSON・TOML・YAML デコードなど、型検査を通過した Core 範囲外のプログラムには、既定でビルド済みの実行系を同梱できます。成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。ネイティブ版は `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。ライブラリのバインディングやコンポーネントの生成には別のツールが必要な場合があります。
+自動微分や型付き JSON・TOML・YAML デコードなど、型検査を通過した Core 範囲外のプログラムには、既定でビルド済みの実行系を同梱できます。成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。ネイティブ版は `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
+
+## GPU と WebGPU
+
+リンカーが GPU プロバイダを見つけられるよう、ZIP 展開時のディレクトリ構成を保ちます。単体実行ファイルには `shiki build model.shiki --target gpu -o model` を使います。ブラウザ向けの [WebGPU](../../reference/targets/#webgpu) には `--target js --webgpu` または `--target wasm-gc --webgpu` を指定します。`@bench` の付いた関数は `shiki bench model.shiki --target cpu,gpu` で比較できます。
 
 ## 4つの方法で実行する
 
@@ -96,7 +100,7 @@ cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/se
 
 ## Native と WASI の実行環境
 
-配布版の Stage 2 は Native 向けに Cranelift でオブジェクトを生成し、システムの C コンパイラで同梱の C99 ランタイムをリンクします。WASI 向けには Preview 1 モジュールを直接生成します。
+配布版の Stage 2 は Native 向けに Cranelift でオブジェクトを生成し、システムの C コンパイラで同梱の C99 ランタイムをリンクします。`--target wasm` は Preview 1 モジュールを、`--target wasip2` は WASI 0.2 コンポーネントを直接生成します。
 
 ~~~sh
 shiki build hello.shiki --target wasm -o hello.wasm

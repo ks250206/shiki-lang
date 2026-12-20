@@ -1,4 +1,4 @@
-//! A closed schema shared by the native and component adapters. Source
+//! A closed schema shared by the native adapters. Source
 //! spellings are for the host, linked names are retained for dispatch.
 use super::*;
 
@@ -147,16 +147,15 @@ fn visit(
     }
 }
 
-pub(super) fn enum_case(tag: &str, args: Vec<String>, wasm: bool) -> String {
+pub(super) fn enum_case(tag: &str, args: Vec<String>) -> String {
     match args.len() {
         0 => tag.into(),
         1 => format!("{tag}({})", args[0]),
-        _ if wasm => format!("{tag}(({}))", args.join(",")),
         _ => format!("{tag}({})", args.join(",")),
     }
 }
 
-pub(super) fn emit_bridge(source: &mut String, adt: &Adt, wasm: bool) {
+pub(super) fn emit_bridge(source: &mut String, adt: &Adt) {
     let Ty::Named(path, _) = &adt.ty else {
         unreachable!()
     };
@@ -213,7 +212,7 @@ pub(super) fn emit_bridge(source: &mut String, adt: &Adt, wasm: bool) {
                     .map(|(a, t)| format!("crate::Bridge::<{}>::into_value({a})", marker(t)))
                     .collect::<Vec<_>>()
                     .join(",");
-                let pat = enum_case(tag, args, wasm);
+                let pat = enum_case(tag, args);
                 writeln!(lower,"Self::{pat} => crate::must(crate::V::variant({linked:?},vec![{values}],crate::Span::default())),").unwrap();
                 let args = (0..fields.len())
                     .map(|i| {
@@ -223,7 +222,7 @@ pub(super) fn emit_bridge(source: &mut String, adt: &Adt, wasm: bool) {
                         )
                     })
                     .collect();
-                let ctor = enum_case(tag, args, wasm);
+                let ctor = enum_case(tag, args);
                 writeln!(
                     lift,
                     "if crate::variant(&value,{linked:?}) {{ return Self::{ctor} }}"
@@ -268,18 +267,15 @@ pub(super) fn native_types(source: &mut String, defs: &[Adt], wire: bool) {
                 read.push_str("match <u32 as crate::Wire>::read(input)? {");
                 write.push_str("match self {");
                 for (i, (tag, fields)) in cases.iter().enumerate() {
-                    let ty = enum_case(tag, fields.iter().map(rust_type).collect(), false);
+                    let ty = enum_case(tag, fields.iter().map(rust_type).collect());
                     writeln!(source, "{ty},").unwrap();
-                    let decode = enum_case(
-                        tag,
-                        vec!["crate::Wire::read(input)?".into(); fields.len()],
-                        false,
-                    );
+                    let decode =
+                        enum_case(tag, vec!["crate::Wire::read(input)?".into(); fields.len()]);
                     writeln!(read, "{i} => Ok(Self::{decode}),").unwrap();
                     let values = (0..fields.len())
                         .map(|j| format!("x{j}"))
                         .collect::<Vec<_>>();
-                    let pat = enum_case(tag, values.clone(), false);
+                    let pat = enum_case(tag, values.clone());
                     writeln!(write, "Self::{pat} => {{ crate::Wire::write(&{i}u32,out)?;").unwrap();
                     for value in values {
                         writeln!(write, "crate::Wire::write({value},out)?;").unwrap();
@@ -291,7 +287,7 @@ pub(super) fn native_types(source: &mut String, defs: &[Adt], wire: bool) {
             }
         }
         source.push_str("}\n");
-        emit_bridge(source, adt, false);
+        emit_bridge(source, adt);
         if wire {
             writeln!(
                 source,

@@ -92,6 +92,8 @@ mod science;
 mod tensor;
 mod value;
 mod views;
+#[cfg(not(target_family = "wasm"))]
+pub mod wgsl;
 pub use eval::{
     CacheStats, Cell, MAX_CELLS, Notebook, NotebookOptions, Session, TestOptions, Widget,
     WidgetInput,
@@ -155,36 +157,34 @@ pub mod gpu;
 
 #[cfg(not(target_family = "wasm"))]
 pub fn kernel_error(seed: u64) -> Result<f64, String> {
-    use science::Data;
-    use shiki_syntax::{Dtype, Numeric, Span};
-    use value::Value;
+    use ir::intrinsic::Intrinsic;
     let mut state = seed;
-    let mut tensor = || Data {
-        nodes: None,
-        spec: Numeric::Tensor(Dtype::F32, vec![1027]),
-        values: (0..1027)
+    let mut tensor = || {
+        (0..1027)
             .map(|_| {
                 state = state
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
                 f64::from(((state >> 32) as u32 as f32) / (u32::MAX as f32) * 2.0 - 1.0)
             })
-            .collect(),
+            .collect::<Vec<_>>()
     };
     let (a, b) = (tensor(), tensor());
     let mut max = 0_f64;
-    for op in ["+", "-", "*"] {
-        let Value::Data(out) = a.binary(op, &b, Span::default()).map_err(|d| d.message)? else {
-            unreachable!()
-        };
-        if out.values.len() != a.values.len() {
+    for op in [
+        Intrinsic::TensorAdd,
+        Intrinsic::TensorSub,
+        Intrinsic::TensorMul,
+    ] {
+        let out = ir::scientific::sample(op, &a, &b)?;
+        if out.len() != a.len() {
             return Err("invalid kernel output length".into());
         }
-        for ((&x, &y), &got) in a.values.iter().zip(&b.values).zip(&out.values) {
+        for ((&x, &y), &got) in a.iter().zip(&b).zip(&out) {
             let (x, y) = (x as f32, y as f32);
             let reference = match op {
-                "+" => x + y,
-                "-" => x - y,
+                Intrinsic::TensorAdd => x + y,
+                Intrinsic::TensorSub => x - y,
                 _ => x * y,
             };
             let error = (got - f64::from(reference)).abs();

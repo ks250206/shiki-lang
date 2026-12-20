@@ -92,6 +92,10 @@ name = "async"
 path = "tests/async.rs"
 
 [[test]]
+name = "autodiff"
+path = "tests/autodiff.rs"
+
+[[test]]
 name = "cnn"
 path = "tests/cnn.rs"
 

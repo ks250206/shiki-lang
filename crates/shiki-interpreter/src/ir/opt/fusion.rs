@@ -237,3 +237,53 @@ pub(super) fn run(p: &mut Program<Function>) -> bool {
     }
     changed
 }
+
+// ADR 0341. Only adjacent, singly consumed instructions in one block.
+// Do not skip a call, a trap, a cleanup edge, or an observation of the
+// producer. Scalar broadcasts use the original rounding and AD path.
+pub(super) fn tensors(program: &mut Program<Function>) {
+    use crate::ir::{IrTy, intrinsic::Intrinsic::*};
+    for f in &mut program.functions {
+        let uses = dce::compute_use_counts(&f.blocks);
+        let tensors: BTreeSet<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                b.params
+                    .iter()
+                    .chain(b.instructions.iter().map(|i| &i.result))
+            })
+            .filter(|v| matches!(&v.ty, IrTy::Tensor(..)))
+            .map(|v| v.id)
+            .collect();
+        for b in &mut f.blocks {
+            let mut out: Vec<Instruction> = Vec::with_capacity(b.instructions.len());
+            for mut i in std::mem::take(&mut b.instructions) {
+                if let Some(prev) = out.last()
+                    && let (Op::Intrinsic(first, x), Op::Intrinsic(next, y)) = (&prev.op, &i.op)
+                    && y.first() == Some(&prev.result.id)
+                    && uses[prev.result.id.0] == 1
+                    && x.iter().chain(y).all(|v| tensors.contains(v))
+                {
+                    let fused = match (first, next) {
+                        (TensorMatmul, TensorAddBias) => Some(TensorMatmulBias),
+                        (TensorMatmulBias, TensorRelu) => Some(TensorMatmulBiasRelu),
+                        (TensorMatmulBias, TensorTanh) => Some(TensorMatmulBiasTanh),
+                        (TensorAdd, TensorRelu) => Some(TensorAddRelu),
+                        (TensorAdd, TensorTanh) => Some(TensorAddTanh),
+                        (TensorMul, TensorAdd) => Some(TensorMulAdd),
+                        (TensorMulAdd, TensorRelu) => Some(TensorMulAddRelu),
+                        _ => None,
+                    };
+                    if let Some(op) = fused {
+                        i.op = Op::Intrinsic(op, x.iter().chain(&y[1..]).copied().collect());
+                        out.pop();
+                    }
+                }
+                out.push(i);
+            }
+            b.instructions = out;
+        }
+        super::compact_function(f);
+    }
+}

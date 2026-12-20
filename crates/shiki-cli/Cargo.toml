@@ -16,6 +16,7 @@ name = "shiki"
 path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+shiki-gpu = { path = "../shiki-gpu", optional = true }
 shiki-rt = { workspace = true, features = ["io"] }
 object = { version = "0.40", default-features = false, features = ["read"] }
 lsp-server = "0.7"
@@ -33,8 +34,8 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 wasmparser = { version = "0.245.1", default-features = false, features = ["std", "validate", "features", "simd"] }
 wasm-encoder = { version = "0.245.1", features = ["wasmparser"] }
 wit-component = "0.245.1"
-wit-bindgen-core = "0.54"
-wit-bindgen-rust = "0.54"
+wit-parser = "0.245.1"
+wat = { version = "1.264", default-features = false }
 
 # The RustCrypto crates of the generated program runtime (ADR 0182), so that
 # the audited workspace lockfile pins them (ADR 0030, scripts/audit.py).
@@ -52,7 +53,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"
 [features]
 http3 = ["shiki-interpreter/http3"]
 webrtc = ["shiki-interpreter/webrtc"]
-gpu = ["shiki-interpreter/gpu"]
+gpu = ["shiki-interpreter/gpu", "dep:shiki-gpu"]
 
 [[test]]
 name = "suite"
@@ -129,6 +130,14 @@ path = "tests/proof.rs"
 [[test]]
 name = "proof_terms"
 path = "tests/proof_terms.rs"
+
+[[test]]
+name = "gpu_core_stage2"
+path = "tests/gpu_core_stage2.rs"
+
+[[test]]
+name = "neural"
+path = "tests/neural.rs"
 
 [[test]]
 name = "science"
@@ -228,6 +237,7 @@ path = "tests/selfhost_named_args.rs"
 
 [build-dependencies]
 cc = "1"
+wat = { version = "1.264", default-features = false }
 
 [[test]]
 name = "selfhost_wasmgc"
@@ -256,3 +266,15 @@ path = "tests/sync_channels_watch_broadcast.rs"
 [[test]]
 name = "selfhost_phase8_2"
 path = "tests/selfhost_phase8_2.rs"
+
+[[test]]
+name = "wasip2"
+path = "tests/wasip2.rs"
+
+[[test]]
+name = "wasi_http_sockets"
+path = "tests/wasi_http_sockets.rs"
+
+[[test]]
+name = "webgpu_conformance"
+path = "tests/webgpu_conformance.rs"

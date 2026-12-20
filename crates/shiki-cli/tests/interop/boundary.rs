@@ -15,7 +15,7 @@ fn matrix(args: &[&str]) -> tempfile::TempDir {
 fn wit_boundary_types_are_resolvable() {
     let dir = matrix(&["--target", "wit"]);
     let wit = fs::read_to_string(dir.path().join("matrix.wit")).unwrap();
-    wit_bindgen_core::wit_parser::Resolve::default()
+    wit_parser::Resolve::default()
         .push_str("matrix.wit", &wit)
         .unwrap();
     for part in [
@@ -121,7 +121,7 @@ fn csharp_widths_halves_and_tuples() {
 }
 
 #[test]
-#[ignore = "requires wasm32-unknown-unknown and Wasmtime"]
+#[ignore = "requires Wasmtime"]
 fn component_widths_halves_and_tuples() {
     let tmp = matrix(&["--target", "component"]);
     let dir = tmp.path();
@@ -130,7 +130,7 @@ fn component_widths_halves_and_tuples() {
 }
 
 #[test]
-#[ignore = "requires wasm32-unknown-unknown and Node.js"]
+#[ignore = "requires Node.js"]
 fn browser_widths_halves_and_tuples() {
     let tmp = matrix(&["--target", "browser"]);
     let dir = tmp.path();
@@ -146,6 +146,20 @@ const row = [-128, -32768, -2147483648, -(2n**63n), [0n, 2n**63n],
              255, 65535, 4294967295, max, [max, max]];
 assert.deepEqual(api.widths(row), row);
 assert.deepEqual(api.halves([1 + 2**-11, 1 + 2**-8]), [1, 1]);
+assert.deepEqual(api.halves([1 + 3*2**-11, 1 + 3*2**-8]), [1 + 2**-9, 1 + 2**-6]);
+assert.deepEqual(api.halves([2**-25, 2**-134]), [0, 0]);
+assert.deepEqual(api.halves([3*2**-25, 3*2**-134]), [2**-23, 2**-132]);
+assert.deepEqual(api.halves([-0, -0]), [-0, -0]);
+assert.deepEqual(api.halves([65520, -Infinity]), [Infinity, -Infinity]);
+assert.ok(api.halves([NaN, NaN]).every(Number.isNaN));
+const packet = groups => ({ tag: "ok", value: { tag: "some", value: {
+  tag: "Data", value: { samples: [[-128, [1, 2]]], groups },
+} } });
+const earlier = [new Uint16Array([12]), [1n, 2n]];
+const later = [new Uint16Array([9, 4, 9]), [max, 0n]];
+const canonical = [new Uint16Array([4, 9]), [max, 0n]];
+assert.deepEqual(api.relay(packet([["b", earlier], ["a", earlier], ["b", later]])),
+                 packet([["a", earlier], ["b", canonical]]));
 assert.throws(() => api.byte(256), TypeError);
 assert.throws(() => api.unsigned([0n, -1n]), TypeError);
 "#,

@@ -2485,16 +2485,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
-name = "prettyplease"
-version = "0.2.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
-dependencies = [
- "proc-macro2",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "primefield"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3130,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -3148,6 +3138,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shiki-gpu",
  "shiki-interpreter",
  "shiki-rt",
  "shiki-syntax",
@@ -3157,14 +3148,23 @@ dependencies = [
  "url",
  "wasm-encoder 0.245.1",
  "wasmparser 0.245.1",
- "wit-bindgen-core",
- "wit-bindgen-rust",
+ "wat",
  "wit-component",
+ "wit-parser",
+]
+
+[[package]]
+name = "shiki-gpu"
+version = "0.8.0"
+dependencies = [
+ "serde_json",
+ "shiki-interpreter",
+ "shiki-syntax",
 ]
 
 [[package]]
 name = "shiki-interpreter"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-jose"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "p256",
  "rsa",
@@ -3244,7 +3244,7 @@ dependencies = [
 
 [[package]]
 name = "shiki-providers"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -3271,11 +3271,11 @@ dependencies = [
 
 [[package]]
 name = "shiki-rt"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "shiki-syntax"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4541,33 +4541,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "wit-bindgen-core"
-version = "0.54.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99cdef5ccf0b0e9bf30868d6f9c5ed116c84ae95f84ba29d2216d3e922de3963"
-dependencies = [
- "anyhow",
- "heck",
- "wit-parser",
-]
-
-[[package]]
-name = "wit-bindgen-rust"
-version = "0.54.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e76541e2f37ac1729db85765729daa0f3c2b5975d66699114d107525f6d6c8d5"
-dependencies = [
- "anyhow",
- "heck",
- "indexmap",
- "prettyplease",
- "syn 2.0.119",
- "wasm-metadata",
- "wit-bindgen-core",
- "wit-component",
-]
 
 [[package]]
 name = "wit-component"

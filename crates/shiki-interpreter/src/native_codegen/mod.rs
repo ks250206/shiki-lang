@@ -35,6 +35,10 @@ fn optimize_native(
 }
 
 mod emit;
+#[cfg(feature = "gpu")]
+mod gpu;
+#[cfg(feature = "gpu")]
+pub use gpu::gpu_object;
 pub mod jit;
 
 const X64_MSVC: &str = "x86_64-pc-windows-msvc";

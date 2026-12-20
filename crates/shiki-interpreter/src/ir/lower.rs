@@ -110,6 +110,9 @@ impl Adts<'_> {
             Ty::F64 => IrTy::F64,
             // ADR 0288: a quantity is a record of its F64 magnitude in SI base
             // units, one ADT per printed unit.
+            Ty::Numeric(ast::Numeric::Tensor(dtype, axes)) => {
+                IrTy::Tensor(format!("{dtype:?}"), axes.clone())
+            }
             Ty::Numeric(shiki_syntax::Numeric::Quantity(d)) => IrTy::Adt(self.quantity(d), vec![]),
             Ty::Char => IrTy::Char,
             // Collections and iterators are prelude structs (ADR 0288).
@@ -1518,6 +1521,21 @@ impl<'a> Builder<'a, '_> {
             return Ok(H::Seq(op, vec![input, self.expr(callback, scope)?]));
         }
         let recv = self.expr(receiver, scope)?;
+        let scientific = if matches!(recv.ty, IrTy::Tensor(..)) {
+            N::from_name(&format!("tensor.{}", name.text))
+        } else {
+            None
+        };
+        if let Some(op) = scientific.or_else(|| {
+            N::from_name(&format!("ad.{}", name.text))
+                .filter(|_| self.checked.definition(name.span).is_none())
+        }) {
+            let mut operands = vec![recv];
+            for a in args {
+                operands.push(self.expr(a, scope)?);
+            }
+            return Ok(H::Intrinsic(op, operands));
+        }
         if self.is_quantity(&recv.ty) {
             return self.quantity_method(span, recv, name, args, scope);
         }
@@ -1930,6 +1948,9 @@ impl<'a> Builder<'a, '_> {
             }
             A::Unary(op, x) if op == "-" || op == "!" => {
                 let x = self.expr(x, scope)?;
+                if op == "-" && matches!(x.ty, IrTy::Tensor(..)) {
+                    return Ok(self.made(span, checked_ty?, H::Intrinsic(N::TensorNeg, vec![x])));
+                }
                 if op == "-" && self.is_quantity(&x.ty) {
                     let ty = x.ty.clone();
                     let h = H::Intrinsic(N::F64Neg, vec![self.magnitude(x)]);
@@ -2115,6 +2136,22 @@ impl<'a> Builder<'a, '_> {
                 };
                 H::Trap(Box::new(text))
             }
+            A::Call(n, args)
+                if self.checked.definition(n.span).is_none()
+                    && let Some(op) = N::from_name(&n.text).filter(|op| {
+                        op.scientific()
+                            && (op.name() != "Json.encode"
+                                || args.first().is_some_and(|x| {
+                                    !matches!(self.checked.type_at(x.span), Some(Ty::String))
+                                }))
+                    }) =>
+            {
+                let operands = args
+                    .iter()
+                    .map(|x| self.expr(x, scope))
+                    .collect::<Result<_>>()?;
+                H::Intrinsic(op, operands)
+            }
             // `Json.parse_value(text)` and `Json.encode(s: String)` (ADR 0290).
             A::Call(n, args)
                 if self.checked.definition(n.span).is_none()
@@ -2247,6 +2284,9 @@ impl<'a> Builder<'a, '_> {
             }
             A::Method(receiver, name, args) => self.method(span, receiver, name, args, scope)?,
             // `Quantity[F64, U](x)`: the parser has scaled `x` to SI units.
+            A::Construct(ast::Numeric::Tensor(..), x, false) => {
+                H::Intrinsic(N::TensorFromArray, vec![self.expr(x, scope)?])
+            }
             A::Construct(shiki_syntax::Numeric::Quantity(_), x, _) => {
                 let ty = checked_ty.clone().unwrap_or(IrTy::F64);
                 let x = self.construct_input(x, span, scope)?;
@@ -3695,6 +3735,17 @@ impl<'a> Builder<'a, '_> {
     }
 
     fn binary(&mut self, op: &str, a: Expr, b: Expr, span: Span) -> Result<H> {
+        if (matches!(a.ty, IrTy::Tensor(..)) || matches!(b.ty, IrTy::Tensor(..)))
+            && let Some(i) = match op {
+                "+" => Some(N::TensorAdd),
+                "-" => Some(N::TensorSub),
+                "*" => Some(N::TensorMul),
+                "/" => Some(N::TensorDiv),
+                _ => None,
+            }
+        {
+            return Ok(H::Intrinsic(i, vec![a, b]));
+        }
         // A range as a value is an iterator (ADR 0288).
         if (op == "..<" || op == "..=") && a.ty == IrTy::Int && b.ty == IrTy::Int {
             let name = if op == "..<" {

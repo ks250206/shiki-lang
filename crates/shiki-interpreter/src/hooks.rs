@@ -166,6 +166,14 @@ pub(crate) fn structural(a: &Value, b: &Value) -> Ordering {
     }
 }
 
+// Hash and compare immutable Tensor contents, never their device handles.
+// Equal signed zeros must contribute identical words.
+fn tensor_words(data: &crate::science::Data) -> impl Iterator<Item = u64> + '_ {
+    data.values
+        .iter()
+        .map(|&x| if x == 0. { 0 } else { x.to_bits() })
+}
+
 fn structural_order(a: &Value, b: &Value) -> Ordering {
     fn all(
         xs: impl ExactSizeIterator<Item = Value>,
@@ -196,6 +204,15 @@ fn structural_order(a: &Value, b: &Value) -> Ordering {
         ),
         (Value::Lit(Literal::Unit), Value::Lit(Literal::Unit)) => Ordering::Equal,
         (Value::Lit(_), Value::Lit(_)) => order(a, b),
+        (Value::Data(x), Value::Data(y))
+            if matches!(x.spec, shiki_syntax::Numeric::Tensor(..))
+                && matches!(y.spec, shiki_syntax::Numeric::Tensor(..)) =>
+        {
+            x.spec
+                .to_string()
+                .cmp(&y.spec.to_string())
+                .then_with(|| tensor_words(x).cmp(tensor_words(y)))
+        }
         // Not hashable: only reached by an unchecked comparison.
         _ => Ordering::Equal,
     }
@@ -238,6 +255,13 @@ fn canonical_text(v: &Value, out: &mut String) {
             out.push('[');
             for i in 0..xs.len() {
                 canonical(&xs.item(i), out);
+            }
+            out.push(']');
+        }
+        Value::Data(d) if matches!(d.spec, shiki_syntax::Numeric::Tensor(..)) => {
+            write!(out, "{}[", d.spec).unwrap();
+            for word in tensor_words(d) {
+                write!(out, "{word:016x}").unwrap();
             }
             out.push(']');
         }
@@ -707,6 +731,13 @@ fn structural_hash_inner<H: Hasher>(v: &Value, state: &mut H) {
                     };
                     state.write_u64(bits);
                 }
+            }
+        }
+        Value::Data(d) if matches!(d.spec, shiki_syntax::Numeric::Tensor(..)) => {
+            state.write_u8(5);
+            d.spec.to_string().hash(state);
+            for word in tensor_words(d) {
+                state.write_u64(word);
             }
         }
         _ => state.write_u8(4),

@@ -273,19 +273,35 @@ fn ascii_lower(text: String) -> String {
   bytes.from_utf8(raw).unwrap_or(text)
 }
 
+// RFC 9110 field names use ASCII case folding even when a caller
+// supplies non-ASCII text. Avoid Unicode case conversions on the wire.
+fn field_matches(name: String, key: String, key_bytes: Array[Int]) -> Bool {
+  if name == key {
+    return true
+  }
+  if name.byte_len() != key.byte_len() {
+    return false
+  }
+  let raw = bytes.utf8(name).unwrap_or([])
+  if raw.len() != key_bytes.len() || raw.is_empty() {
+    return false
+  }
+  for i in 0..<raw.len() {
+    if raw[i] == key_bytes[i] { continue }
+    let a = if raw[i] >= 65 && raw[i] <= 90 { raw[i] + 32 } else { raw[i] }
+    let b = if key_bytes[i] >= 65 && key_bytes[i] <= 90 { key_bytes[i] + 32 } else { key_bytes[i] }
+    if a != b {
+      return false
+    }
+  }
+  true
+}
+
 pub fn header_values(headers: Array[(String, String)], name: String) -> Array[String] {
-  let name_ascii = name.is_ascii()
-  let key = if name_ascii { "" } else { ascii_lower(name) }
+  let key = bytes.utf8(name).unwrap_or([])
   let mut result: Array[String] = []
   for pair in headers {
-    let matched = if name_ascii && pair.0.is_ascii() {
-      pair.0.eq_ignore_case(name)
-    } else if name_ascii {
-      ascii_lower(pair.0) == ascii_lower(name)
-    } else {
-      ascii_lower(pair.0) == key
-    }
-    if matched {
+    if field_matches(pair.0, name, key) {
       result = result.push(pair.1)
     }
   }
@@ -664,17 +680,9 @@ pub fn with_json_body(req: Request, encoded: String) -> Result[Request, String] 
 }
 
 pub fn header(headers: Array[(String, String)], name: String) -> Option[String] {
-  let name_ascii = name.is_ascii()
-  let key = if name_ascii { "" } else { ascii_lower(name) }
+  let key = bytes.utf8(name).unwrap_or([])
   for pair in headers {
-    let matched = if name_ascii && pair.0.is_ascii() {
-      pair.0.eq_ignore_case(name)
-    } else if name_ascii {
-      ascii_lower(pair.0) == ascii_lower(name)
-    } else {
-      ascii_lower(pair.0) == key
-    }
-    if matched {
+    if field_matches(pair.0, name, key) {
       return Some(pair.1)
     }
   }

@@ -16,10 +16,9 @@ mod mono;
 pub mod opt;
 mod pattern;
 pub mod prelude;
+pub(crate) mod scientific;
 
-/// The name prefix of the record ADT of a quantity, followed by the unit
-/// it prints (ADR 0288).
-pub const QUANTITY: &str = "@quantity:";
+pub use crate::value::QUANTITY;
 mod run;
 pub mod seq;
 mod verify;
@@ -142,6 +141,7 @@ pub enum IrTy {
     StrView,
     Function(Vec<IrTy>, Box<IrTy>, Effects),
     Environment(FnId),
+    Tensor(String, Vec<usize>),
 }
 
 /// Concrete capabilities in stable order plus the optional rank-one tail.

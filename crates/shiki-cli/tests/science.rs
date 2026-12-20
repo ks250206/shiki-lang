@@ -262,7 +262,7 @@ fn matrix_and_reverse_products_match_cpu_across_workgroups() {
     let gpu = sample(src, "gpu");
     if !gpu.status.success() {
         let d: Value = serde_json::from_slice(&gpu.stderr).unwrap();
-        assert_eq!(d["code"], "SHK-B001");
+        assert_eq!(d["code"], "SHK-B002");
         assert!(d["message"].as_str().unwrap().contains("SHADER_F64"));
         assert!(std::env::var_os("SHIKI_REQUIRE_GPU_F64").is_none(), "{d}");
         return;
@@ -323,7 +323,7 @@ fn tensor_layers_and_gradients_agree_with_cpu() {
             && std::env::var_os("SHIKI_REQUIRE_GPU_F64").is_none()
         {
             let d: Value = serde_json::from_slice(&gpu.stderr).unwrap();
-            assert_eq!(d["code"], "SHK-B001");
+            assert_eq!(d["code"], "SHK-B002");
             assert!(d["message"].as_str().unwrap().contains("SHADER_F64"));
             continue;
         }
@@ -372,7 +372,7 @@ fn tensor_layers_refuse_an_adapter_without_shader_f64() {
         let out = sample_on(&src, "gpu", true);
         assert!(!out.status.success(), "{expr}");
         let d: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(d["code"], "SHK-B001");
+        assert_eq!(d["code"], "SHK-B002");
         assert!(d["message"].as_str().unwrap().contains("SHADER_F64"), "{d}");
     }
     assert!(

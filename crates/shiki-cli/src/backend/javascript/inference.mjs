@@ -1,6 +1,6 @@
 // CPU implementation of the bounded std.ai primitives. Inputs have already
 // passed the Shiki type checker. Dimensions and numerical ranges are dynamic.
-function localInference(op, args, span) {
+function localInference(op, args, span, device = null) {
   const ok = value => variant("Ok", [value], span);
   const err = message => variant("Err", [message], span);
   if (op === "Ai.quantize_i8") {
@@ -47,19 +47,22 @@ function localInference(op, args, span) {
       if (scale <= 0 || !Number.isFinite(scale * 127) || xs.length !== Math.ceil(size / 4))
         return err("invalid INT8 scale or word count");
       const values = [];
+      let index = 0;
       for (const word of xs) {
         if (word < 0n || word > 0xffffffffn) return err("invalid packed INT8 word");
         for (let j = 0; j < 4; ++j) {
           const q = (Number(word) << (24 - 8 * j)) >> 24;
-          if (q === -128 || (values.length >= size && q !== 0))
+          if (q === -128 || (index >= size && q !== 0))
             return err("invalid INT8 weight or padding");
-          if (values.length < size) values.push(q * scale);
+          if (index++ < size && !device) values.push(q * scale);
         }
       }
       matrices.push(values);
     }
   }
 
+  // Keep signed INT8 words packed all the way to inference.wgsl.
+  if (device) return device(op, args, ids, ok, err, span);
   const [embedding, projection] = matrices;
   const last = ids.at(-1) * width;
   const scores = ids.map(id => {

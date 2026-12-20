@@ -759,6 +759,17 @@ Native・JIT の Slots モードでは複合値が混在する関数でも、ス
 
 Stage 2 はバイナリ Core をメモリ上でホストに渡す。モジュール別の型検査結果と全入力に基づく Core の再利用条件、無効化、測定結果を [ADR 0334](specification/0334-binary-core-and-incremental-cache.md) に記す。
 
+`--target wasip2` は、Shiki が直接出力する WASI コマンドと必要な標準ライブラリをリンクし、WASI 0.2 の Component に変換する。利用者のビルドに rustc・Cargo は不要。権限、終了状態、実行条件は [ADR 0335](specification/0335-wasip2-direct-component-target.md) に記す。
+
+`--target component` と `--target browser` は、純粋な同期関数の WIT と Canonical ABI を Shiki で直接生成する。ビルドに rustc・Cargo は不要。型の変換、メモリの所有権、測定結果は [ADR 0336](specification/0336-pure-shiki-canonical-abi-components.md) に記す。
+
+`--target wasip2` で `main` の代わりに `pub fn handle` を公開すると `wasi:http/incoming-handler@0.2.0` を生成する。HTTP・TCP・UDP・DNS の送信先はビルド時のポリシーで制限する。[ADR 0337](specification/0337-wasi-http-and-sockets-components.md) を参照。
+
+Tensor と自動微分、量子化推論、CNN の Core 命令と Stage 2 の `--target gpu` 経路は [ADR 0338](specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照。
+GPU 単体実行ファイルと配布用 C ABI プロバイダは [ADR 0339](specification/0339-prebuilt-wgpu-provider-archive.md) を参照。
+JS と WasmGC で同じ WGSL を実行する `--webgpu` は [ADR 0340](specification/0340-webgpu-js-and-wasmgc-shared-wgsl.md) を参照。
+v0.8.0 の GPU テンソル常駐、カーネル融合、CPU との比較測定は [ADR 0341](specification/0341-gpu-residency-fusion-and-bench.md) を参照。
+
 v0.3 開発版は、型検査済みの関数から Rust を生成し、rustc の MIR と LLVM を介してホスト向け実行ファイルと WASI Preview 1 の Wasm を出力する。`shiki build --target mir` で実行 IR を確認できる。[ADR 0006](specification/0006-backends.md) に ABI、メモリ管理、実行条件を記す。生成するのはエントリ（JavaScript では公開した関数も）から到達する関数と `impl` のメソッドだけで、どこからも呼ばれない関数は型検査するが生成しない（[ADR 0211](specification/0211-lower-only-reachable-functions.md)）。
 
 | ターゲット | 対象・制限 |
@@ -968,9 +979,26 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0329](specification/0329-packed-nullable-arrays-and-columnar-std-data.md) | 欠損値を持つ配列の格納形式と `std.data` の列指向処理 |
 | [ADR 0330](specification/0330-cross-target-ffi-boundary-type-unification.md) | ターゲット間の FFI 境界型の統一 |
 | [ADR 0331](specification/0331-jwt-rs256-es256-jwks-and-claim-policies.md) | JWT の RS256・ES256 署名、JWKS とクレーム検証 |
+
+### Phase 9（0.8.0）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
 | [ADR 0332](specification/0332-stage2-core-optimization-and-runtime-cache.md) | Stage 2 の Core 最適化とランタイムオブジェクトのキャッシュ |
 | [ADR 0333](specification/0333-native-slots-hybrid-ssa.md) | ネイティブ Slots モードのハイブリッド SSA |
 | [ADR 0334](specification/0334-binary-core-and-incremental-cache.md) | バイナリ Core とモジュール単位の増分キャッシュ |
+| [ADR 0335](specification/0335-wasip2-direct-component-target.md) | WASI 0.2 コマンドコンポーネントの直接生成 |
+| [ADR 0336](specification/0336-pure-shiki-canonical-abi-components.md) | Shiki による WIT ライブラリの Canonical ABI 直接生成 |
+| [ADR 0337](specification/0337-wasi-http-and-sockets-components.md) | WASI 0.2 の HTTP ハンドラーと送信先を制限したソケット |
+
+### Phase 10（0.8.0）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0338](specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) | Tensor・自動微分・推論の Core IR と Stage 2 の GPU 実行 |
+| [ADR 0339](specification/0339-prebuilt-wgpu-provider-archive.md) | 固定 WGSL カーネルの事前ビルドと GPU 単体実行ファイル |
+| [ADR 0340](specification/0340-webgpu-js-and-wasmgc-shared-wgsl.md) | JS・WasmGC の WebGPU 実行とネイティブ GPU との WGSL 共有 |
+| [ADR 0341](specification/0341-gpu-residency-fusion-and-bench.md) | GPU テンソル常駐・固定カーネル融合とベンチマーク |
 
 ## 15. 保留事項
 

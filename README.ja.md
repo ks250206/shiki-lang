@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[0.7.0 のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[0.8.0 のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
 
@@ -108,7 +108,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
-| [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | MIR、ネイティブ・WASI のジェネレーター、defer と単一スレッドのタスク、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
+| [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | ネイティブ、WASI Preview 1 モジュール、WASI 0.2 コマンドコンポーネント（--target wasip2）、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | JSON・TOML・YAML・CSV 共通の `@serde(...)` 属性（改名・既定値・省略・平坦化・カスタム変換・列挙型タグ表現・物理量単位）、CSV 方言とファイル逐次読み込み（`std.csv`）、JSON 固有の上書きと未知キー読み飛ばし | JSON・TOML・YAML・CSV の往復変換、不正入力の拒否、ターゲット間のレコード一致を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI・組立単位、接頭辞と温度の換算、物理定数、複素数、形状検査付き CPU テンソル | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |
@@ -129,7 +129,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [計算カーネル](crates/shiki-cli/tests/science.rs) | `supported` | CPU・WebGPU の行列積、要素演算、活性化関数、縮約、ソフトマックスと勾配。F32 と機器依存の F64 | F64精度と未対応演算の拒否を検査 |
 | [JavaScript 出力](crates/shiki-cli/tests/javascript.rs) | `supported` | ES モジュール、検査付き BigInt 演算、ジェネレーター、SI 量、テンソル、権限に従う Node.js 入出力とソースマップ | Node.js で結果・トラップ・ソース位置を照合 |
 | [TypeScript 連携](crates/shiki-cli/tests/javascript.rs) | `supported` | v1.20 npm パッケージ・型宣言・同期コールバック・Promise の公開 | ローカルで導入し利用側を型検査して実行 |
-| [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | WIT の record・variant、コンポーネント、入れ子の配列・Option・Result とブラウザ連携 | Wasmtime と JavaScript で生成物とエラー処理を検査 |
+| [Wasm 連携](crates/shiki-cli/tests/interop.rs) | `supported` | WIT の record・variant・タプル・入れ子のコレクションに対応し、rustc・Cargo なしでコンポーネントとブラウザ用ライブラリの Canonical ABI を直接生成 | Wasmtime と JavaScript でインポートがないこと、値の往復・トラップ・メモリの再利用を検査 |
 | [型の拡張](crates/shiki-interpreter/tests/type_system.rs) | `supported` | v1.22 透過的な型別名・関連型・Nat による定数次元 | 別名の展開・関連型の解決・行列の次元不一致を検査 |
 | [並行処理と同期](crates/shiki-interpreter/tests/concurrency.rs) | `supported` | Send 制約付き型付きチャネルと選択、値を保護する Mutex、セマフォ、Int・Bool・F64 のアトミック変数 | 中止時の資源解放と加算の範囲を検査 |
 | [Web サーバー](crates/shiki-interpreter/tests/web.rs) | `supported` | TLS 付き HTTP/1.1・HTTP/2、接続元の許可、非同期ハンドラー、フォーム、HTML エスケープ、署名付き Cookie、静的ファイルと WebSocket | 証明書・接続先の権限・時間切れからの復帰を検査 |

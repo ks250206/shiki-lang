@@ -11,6 +11,7 @@ import hir
 import shapes
 import mono
 import types
+import tensor
 import resolve
 import resolve.{Problem}
 import check
@@ -35,6 +36,17 @@ fn site(cx: Context, id: Int) -> ir.Span { hir.span(cx.file, cx.arena[id].span) 
 
 fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   let at = site(cx, id)
+  // Refinement constructors assign one synthetic span to the parameter,
+  // checked record and Result arms. Use the signature for the outer nodes.
+  if cx.p.table.library {
+    let f = cx.p.functions[cx.source]
+    if f.name.ends_with("@try_from") && at.start == f.decl.start && at.end == f.decl.end {
+      match cx.arena[id].kind {
+        Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Call(_)) => return Ok(types.substitute(f.result, cx.names, cx.args)),
+        _ => {},
+      }
+    }
+  }
   match cx.p.types.get(hir.key(at)) {
     Some(t) => Ok(types.substitute(t, cx.names, cx.args)),
     None => Err(hir.reject(at, "missing type")),
@@ -63,6 +75,39 @@ fn literal(s: State, at: ir.Span, l: lexer.Literal) -> Out {
     lexer.Literal.Float(x) => cfg.emit(s, at, Ty.F64, Op.Literal(Literal.F64(ir.unsigned(x.to_bits().to_string()).unwrap()))),
     _ => return Err(hir.reject(at, "literal")),
   })
+}
+
+// The lexer already checked the decimal magnitude against its width.
+// Form two's complement in 32-bit limbs so no intermediate overflows Int.
+fn library_number(cx: Context, s: State, at: ir.Span, width: String, text: String) -> Out {
+  if !width.ends_with("128") {
+    let number = if width == "U64" { ir.unsigned(text).ok() } else { text.to_int() }
+    let bits = number.ok_or(hir.reject(at, "integer literal"))?
+    return literal(s, at, lexer.Literal.Int(if width == "U64" { bits ^ Int.MIN } else { bits }))
+  }
+  let radix = 4294967296
+  let mut limbs = [0, 0, 0, 0]
+  for digit in text.strip_prefix("-").unwrap_or(text).chars() {
+    let mut carry = digit.to_int() - 48
+    for i in 0..<4 {
+      let value = limbs[i] * 10 + carry
+      limbs[i] = value % radix
+      carry = value / radix
+    }
+  }
+  if text.starts_with("-") {
+    let mut carry = 1
+    for i in 0..<4 {
+      let value = radix - 1 - limbs[i] + carry
+      limbs[i] = value % radix
+      carry = value / radix
+    }
+  }
+  let low = (limbs[0] | (limbs[1] << 32)) ^ Int.MIN
+  let high = (limbs[2] | (limbs[3] << 32)) ^ (if width == "U128" { Int.MIN } else { 0 })
+  let (s, a) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(high)))
+  let (s, b) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(low)))
+  emit(cx, s, at, mono.close(cx.p, types.Ty.TyFixed(width), at)?, Op.Record([(0, a), (1, b)]))
 }
 
 // Pop before lowering a cleanup so faults in it see only outer handlers.
@@ -115,8 +160,65 @@ fn emit(cx: Context, s: State, at: ir.Span, t: Ty, op: Op) -> Out {
   Ok(cfg.emit(ready, at, t, op))
 }
 
+fn is_tensor(t: Ty) -> Bool { match t { Ty.Tensor(_, _) => true, _ => false } }
+
+// Array relational operators are elementwise (ADR 0107). Only a
+// structural comparison such as a sort key uses lexicographic order.
+// Evaluate both operands once, including when broadcasting a scalar.
+fn array_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int, left: types.Ty, right: types.Ty) -> Out {
+  let item = match t { Ty.Array(e) => e, _ => return Err(hir.reject(at, "array result")) }
+  let x = match left { types.Ty.TyArray(e) => Some(e), _ => None }
+  let y = match right { types.Ty.TyArray(e) => Some(e), _ => None }
+  let (s, len) = cfg.emit(s, at, Ty.Int, Op.Length(if x.is_some() { a } else { b }))
+  let mut s = s
+  if x.is_some() && y.is_some() {
+    let (s1, other) = cfg.emit(s, at, Ty.Int, Op.Length(b))
+    let (s2, same) = cfg.emit(s1, at, Ty.Bool, Op.Compare("eq", len, other))
+    let ok = s2.blocks.len()
+    let next = cfg.finish(cfg.block(cfg.block(s2, at, []), at, []), at, Exit.Branch(same, cfg.plain(ok), cfg.plain(ok + 1)))
+    let failed = protect(cx, State { current: ok + 1, ..next }, at)?
+    s = State { current: ok, ..cfg.finish(failed, at, Exit.Trap("SHK-R007", "array lengths differ")) }
+  }
+  let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+  let (s, one) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(1)))
+  let (s, empty) = emit(cx, s, at, t, Op.Array([]))?
+  let header = s.blocks.len()
+  let i = s.next
+  let acc = i + 1
+  let s = cfg.block(s, at, [ir.Definition { id: i, ty: Ty.Int, span: at }, ir.Definition { id: acc, ty: t, span: at }])
+  let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: header, args: [zero, empty] }))
+  let (s, more) = cfg.emit(State { current: header, ..s }, at, Ty.Bool, Op.Compare("lt", i, len))
+  let run = header + 1
+  let done = run + 1
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(more, cfg.plain(run), cfg.plain(done)))
+  let s = State { current: run, ..s }
+  let (s, u) = if let Some(e) = x { emit(cx, s, at, mono.close(cx.p, e, at)?, Op.Index(a, i))? } else { (s, a) }
+  let (s, v) = if let Some(e) = y { emit(cx, s, at, mono.close(cx.p, e, at)?, Op.Index(b, i))? } else { (s, b) }
+  let (s, value) = match item {
+    Ty.Array(_) => array_binary(cx, s, at, item, op, u, v, x.unwrap_or(left), y.unwrap_or(right))?,
+    _ => scalar_binary(cx, s, at, item, op, x.unwrap_or(left), [u, v])?,
+  }
+  let (s, updated) = emit(cx, s, at, t, Op.Push(acc, value))?
+  let (s, next) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(i, one))?
+  let end = cfg.finish(s, at, Exit.Jump(ir.Edge { target: header, args: [next, updated] }))
+  Ok((State { current: done, ..end }, acc))
+}
+
 fn binary_expr(cx: Context, s: State, at: ir.Span, t: Ty, op: String, c: Array[Int], vs: Array[Int]) -> Out {
   let receiver = inferred(cx, c[0])?
+  if cx.p.table.library && ["+", "-", "*", "/", "<", ">", "<=", ">="].contains(op) {
+    if let Ty.Array(_) = t {
+      return array_binary(cx, s, at, t, op, vs[0], vs[1], receiver, inferred(cx, c[1])?)
+    }
+  }
+  scalar_binary(cx, s, at, t, op, receiver, vs)
+}
+
+fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver: types.Ty, vs: Array[Int]) -> Out {
+  if let Ty.Tensor(_, _) = t {
+    let name = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", _ => return Err(hir.reject(at, "tensor operator")) }
+    return emit(cx, s, at, t, Op.Intrinsic("tensor." + name, vs))
+  }
   if let types.Ty.TyNamed(_, _) = receiver {
     let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "" }
     if member != "" {
@@ -138,7 +240,7 @@ fn binary_expr(cx: Context, s: State, at: ir.Span, t: Ty, op: String, c: Array[I
       return binary(cx, next, at, t, op, order, zero)
     }
   }
-  binary(cx, s, at, t, op, vs[0], vs[1])
+  typed_binary(cx, s, at, t, op, vs[0], vs[1], receiver)
 }
 
 // A synthetic let binding needs a distinct SSA value for a local read.
@@ -267,6 +369,23 @@ fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, 
   Ok(cfg.finish(next, at, Exit.Jump(ir.Edge { target: next.ret, args: [value] })))
 }
 
+// Comparisons use the order-preserving carriers directly, including
+// structural comparison of the high-first wide tuple. Compound assignments
+// must apply the same checks and rounding as ordinary binary expressions.
+fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int, source: types.Ty) -> Out {
+  if cx.p.table.library && t != Ty.Bool {
+    match source {
+      types.Ty.TyFixed(w) if w != "I64" => return emit(cx, s, at, t, Op.Intrinsic("component." + w + "." + op, [a, b])),
+      types.Ty.TyNarrow(w) => {
+        let (next, value) = binary(cx, s, at, t, op, a, b)?
+        return emit(cx, next, at, t, Op.Intrinsic("f64.to_" + w.to_lower(), [value]))
+      },
+      _ => {},
+    }
+  }
+  binary(cx, s, at, t, op, a, b)
+}
+
 fn binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int) -> Out {
   let kind = match op {
     "+" if t == Ty.String => Op.Concat(a, b),
@@ -388,7 +507,7 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
   if s.current < 0 {
     return Ok(s)
   }
-  let (start, result) = if op == "=" { (s, rhs) } else { binary(cx, s, site(cx, root), ty, op[0..<op.len() - 1], prior, rhs)? }
+  let (start, result) = if op == "=" { (s, rhs) } else { typed_binary(cx, s, site(cx, root), ty, op[0..<op.len() - 1], prior, rhs, inferred(cx, c[1])?)? }
   let mut s = start
   let mut value = result
   for j in 0..<steps.len() {
@@ -455,7 +574,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
   if next.current < 0 {
     return Ok(next)
   }
-  let (next, result) = if op == "=" { (next, rhs) } else { binary(cx, next, site(cx, root), ty, op[0..<op.len() - 1], base, rhs)? }
+  let (next, result) = if op == "=" { (next, rhs) } else { typed_binary(cx, next, site(cx, root), ty, op[0..<op.len() - 1], base, rhs, inferred(cx, c[1])?)? }
   state = next
   let mut value = result
   for (container, parent, j) in parents.iter().rev() {
@@ -526,7 +645,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       let old = s.locals[i]
       let (s, v) = expr(cx, s, c[1])?
       let (s, value) = if op != "=" {
-        binary(cx, s, lhs, old.ty, op[0..<op.len() - 1], old.value, v)?
+        typed_binary(cx, s, lhs, old.ty, op[0..<op.len() - 1], old.value, v, inferred(cx, c[1])?)?
       } else if s.current >= 0 && s.locals.iter().any(fn(l: Binding) { l.value == v }) {
         // A read aliases another binding: give the target its own value.
         let dest = s.blocks.len()
@@ -915,7 +1034,8 @@ fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
           let parts = name.split(".")
           let owner = parts[parts.len() - 2].split("::").last().unwrap()
           let declared = cx.p.table.items[index].item.name
-          if declared != owner && !declared.ends_with("::" + owner) {
+          let imported = cx.p.g.modules[cx.file].aliases.get(owner)
+          if declared != owner && !declared.ends_with("::" + owner) && !declared.starts_with(imported.unwrap_or("?") + "::") {
             return None
           }
           parts[parts.len() - 1]
@@ -1170,6 +1290,12 @@ pub const FORMAT_PRELUDE: String = r"""
   }
   """
 
+fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
+  let (s, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MIN)))
+  let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_xor", [value, mask]))
+  emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [bits]))
+}
+
 fn render_field(cx: Context, s: State, at: ir.Span, value: Int, spec: String) -> Out {
   if spec == "" {
     return emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [value]))
@@ -1241,7 +1367,9 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
       i += 1
       let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
       let (b, prefix) = emit(cx, a, at, Ty.String, Op.Concat(out, literal))?
-      let (d, arg) = render_field(cx, b, at, vs[index], spec)?
+      let (d, arg) = if cx.p.table.library && spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyFixed("U64") {
+        unsigned_text(cx, b, at, vs[index])?
+      } else { render_field(cx, b, at, vs[index], spec)? }
       let (e, value) = emit(cx, d, at, Ty.String, Op.Concat(prefix, arg))?
       out = value
       s = e
@@ -1256,6 +1384,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if ir.scientific(n.text).is_some() {
+    return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
+  }
   if n.text.starts_with("$dbg:") {
     let mut next = s
     if cx.file < cx.p.trace_files.len() {
@@ -1485,9 +1616,16 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
   let head = pattern(cx, id)
   if let ast.Pattern.Lit(l) = head {
     let mut cond = d.id
-    if d.ty == Ty.Int || d.ty == Ty.Char || d.ty == Ty.String {
-      let (next, v) = literal(s, at, l)?
-      let op = if d.ty == Ty.String { Op.Intrinsic("value.eq", [d.id, v]) } else { Op.Compare("eq", d.id, v) }
+    let width = if cx.p.table.library {
+      match cx.p.types.get(hir.key(at)) { Some(types.Ty.TyFixed(w)) => w, _ => "" }
+    } else { "" }
+    if d.ty == Ty.Int || d.ty == Ty.Char || d.ty == Ty.String || width != "" {
+      let (next, v) = match l {
+        lexer.Literal.Int(n) if width != "" => library_number(cx, s, at, width, n.to_string())?,
+        lexer.Literal.Fixed(w, text) if cx.p.table.library => library_number(cx, s, at, w, text)?,
+        _ => literal(s, at, l)?,
+      }
+      let op = if d.ty == Ty.String || width.ends_with("128") { Op.Intrinsic("value.eq", [d.id, v]) } else { Op.Compare("eq", d.id, v) }
       let (end, eq) = emit(cx, next, at, Ty.Bool, op)?
       s = end
       cond = eq
@@ -1946,10 +2084,25 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Block => return body(cx, initial, at, c),
     ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
+    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.library => return library_number(cx, initial, at, w, x),
+    ExprKind.Lit(lexer.Literal.Narrow(_, x)) if cx.p.table.library => return literal(initial, at, lexer.Literal.Float(x)),
+    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.library => {
+      if let types.Ty.TyFixed(w) = inferred(cx, id)? {
+        return library_number(cx, initial, at, w, x.to_string())
+      }
+      return literal(initial, at, lexer.Literal.Int(x))
+    },
     ExprKind.Lit(l) => return literal(initial, at, l),
     ExprKind.Closure(_, _, _, _, false, _) => return lift(cx, initial, id, -1),
     ExprKind.Var(n) => {
       let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      // The synthetic self parameter of a refinement has the same
+      // declaration span as its constructor. Prefer the lexical binding.
+      if cx.p.table.library && n.text == "self" {
+        if let Ok(i) = lookup(cx, initial, n) {
+          return Ok((initial, initial.locals[i].value))
+        }
+      }
       if let Some(source) = cx.p.by_decl.get(target.unwrap_or(-1)) {
         for i in 0..<initial.jobs.len() {
           let job = initial.jobs[i]
@@ -1973,6 +2126,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         }
       }
       if target.is_none() {
+        if cx.p.table.library {
+          if let Some((name, member)) = n.text.split_once(".") {
+            if let Some(lexer.Literal.Fixed(w, x)) = lexer.fixed_bound(name, member) {
+              return library_number(cx, initial, at, w, x)
+            }
+          }
+        }
         if n.text == "Int.MIN" || n.text == "Int.MAX" {
           return literal(initial, at, lexer.Literal.Int(if n.text == "Int.MIN" { Int.MIN } else { Int.MAX }))
         }
@@ -1982,6 +2142,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
             for con in m.program.consts {
               if m.prefix + con.name.text != q { continue }
               if let Syntax.Expr(ExprKind.Lit(l)) = m.program.arena[con.value].kind {
+                if cx.p.table.library {
+                  if let lexer.Literal.Fixed(w, x) = l {
+                    return library_number(cx, initial, at, w, x)
+                  }
+                  if let lexer.Literal.Narrow(_, x) = l {
+                    return literal(initial, at, lexer.Literal.Float(x))
+                  }
+                }
                 return literal(initial, at, l)
               }
             }
@@ -2056,32 +2224,24 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     s = state
     vs = vs.push(value)
   }
+  if cx.p.table.library {
+    if let ExprKind.Unary(u) = k {
+      if let types.Ty.TyFixed(w) = inferred(cx, id)? {
+        if w != "I64" && (u == "~" || u == "-") {
+          let op = if u == "~" { "~" } else { "neg" }
+          return emit(cx, s, at, t, Op.Intrinsic("component." + w + "." + op, vs))
+        }
+      }
+    }
+  }
   let op = match k {
-    ExprKind.Binary(op) => {
-      let receiver = inferred(cx, c[0])?
-      if let types.Ty.TyNamed(_, _) = receiver {
-        let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "" }
-        if member != "" {
-          return dispatch(cx, s, receiver, member, vs, t, at)
-        }
-      }
-      let operand = mono.close(cx.p, receiver, at)?
-      if operand != Ty.Int && operand != Ty.Char && operand != Ty.F64 {
-        if (op == "==" || op == "!=") && operand != Ty.Unit && operand != Ty.Bool {
-          let (state, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", vs))?
-          if op == "==" {
-            return Ok((state, eq))
-          }
-          return emit(cx, state, at, Ty.Bool, Op.Not(eq))
-        }
-        if ["<", ">", "<=", ">="].contains(op) {
-          let (state, order) = emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))?
-          let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
-          return binary(cx, next, at, t, op, order, zero)
-        }
-      }
-      return binary(cx, s, at, t, op, vs[0], vs[1])
-    },
+    // Native and device programs use the range prelude for tensor inputs.
+    // The portable closure iterator walks every element, so leave ranges
+    // to the runner there for full-width counts and overflow diagnostics.
+    ExprKind.Binary(op) if cx.p.table.native_user && (op == "..<" || op == "..=") => return prelude_call(cx, s, id, c, if op == "..<" { "range_exclusive" } else { "range_inclusive" }, vs),
+    ExprKind.Binary(op) => return binary_expr(cx, s, at, t, op, c, vs),
+    ExprKind.Construct(text, false) if text.starts_with("Tensor[") => Op.Intrinsic("tensor." + tensor.constructor(text), vs),
+    ExprKind.Unary("-") if is_tensor(t) => Op.Intrinsic("tensor.neg", vs),
     ExprKind.Unary("~") => {
       let (next, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(-1)))
       return emit(cx, next, at, Ty.Int, Op.Intrinsic("int.bit_xor", [vs[0], mask]))
@@ -2151,8 +2311,18 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Field(n) => Op.Field(vs[0], field_index(cx, mono.close(cx.p, inferred(cx, c[0])?, at)?, n.text, at)?),
     ExprKind.Index => return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1])),
+    ExprKind.Method(n) if ir.scientific("ad." + n.text).is_some() && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Intrinsic("ad." + n.text, vs),
+    ExprKind.Method(n) if ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
     ExprKind.Method(n) => match n.text {
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
+      "is_empty" if cx.p.table.library && ["Array", "String"].contains(types.head(inferred(cx, c[0])?)) => {
+        let op = if inferred(cx, c[0])? == types.Ty.TyString { Op.ByteLength(vs[0]) } else { Op.Length(vs[0]) }
+        let (s, length) = cfg.emit(s, at, Ty.Int, op)
+        let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+        return emit(cx, s, at, Ty.Bool, Op.Compare("eq", length, zero))
+      },
+      "to_string" if cx.p.table.library && inferred(cx, c[0])? == types.Ty.TyFixed("U64") => return unsigned_text(cx, s, at, vs[0]),
+      "to_f64" if cx.p.table.library && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
       _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, prelude_method(inferred(cx, c[0])?, n.text), vs),
       "slice" if vs.len() == 3 => return slice_value(cx, s, at, t, vs),
       "as_slice" | "as_view" => {
@@ -2340,6 +2510,11 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
   if root.is_some() && jobs.is_empty() {
     return Err(hir.reject(ir.synthetic(), "missing root"))
   }
+  instances(p, jobs)
+}
+
+pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, Problem] {
+  let mut jobs = roots
   if jobs.len() > 4096 {
     return Err(hir.reject(ir.synthetic(), "instance limit"))
   }

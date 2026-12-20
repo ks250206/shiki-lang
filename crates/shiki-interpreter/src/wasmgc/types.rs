@@ -157,6 +157,12 @@ impl TypeTable {
         });
         let inner = match t {
             Unit | Bool | Int | F64 | Char => unreachable!(),
+            Tensor(..) => {
+                return Err(Unsupported {
+                    span,
+                    feature: "tensor",
+                });
+            }
             Never | Param(_) => {
                 return Err(Unsupported {
                     span,

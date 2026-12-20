@@ -20,6 +20,12 @@ fn failure(status: Int) -> String {
   }
 }
 
+// The GPU service stages a Cranelift entry and the matching prebuilt
+// provider. The trusted linker owns the temporary directory and publication.
+pub async fn gpu(source: String, out: String, cc: String, target: String, prefix: String, json: Bool, pipeline: String) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
+  await invoke(source, ["link", out, cc, target, prefix, "gpu", json.to_string(), pipeline])
+}
+
 async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
   let out = args.get(1).ok_or("SHK-B002 missing output")?
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
@@ -42,7 +48,13 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   if mode == "clif" { await Fs.write_text(dir + "/emit-clif", "")? }
   // The interpreted link_core adapter has only the original C grant.
   // Trusted compiler stages lend the complete buffer to the host instead.
-  let result = if args.len() < 7 {
+  let result = if mode == "gpu" {
+    let output = await Process.spawn("\0gpu", [source, "build", dir, args[6], args[7]], "", [], "")?
+    if output.code != 0 {
+      return Err(output.stderr.trim())
+    }
+    Ok(0)
+  } else if args.len() < 7 {
     await Fs.write_text(dir + "/core.json", source)?
     await shiki_emit_v1(scalars(dir))
   } else {
@@ -93,7 +105,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
       compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-O3", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
       if platform == "linux" { flags = flags.push("-Wl,-rpath,$ORIGIN") }
     }
-    if has_providers && platform == "msvc" { compile = compile.push("-fms-runtime-lib=dll") }
+    if (has_providers || mode == "gpu") && platform == "msvc" { compile = compile.push("-fms-runtime-lib=dll") }
     match await Process.spawn(cc, compile, "", vars, cwd) {
       Err(message) => return Err("SHK-B002 cannot run " + cc + ": " + message),
       Ok(output) => if output.code != 0 {
@@ -104,14 +116,19 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     if args.get(3) == Some("msvc") { flags = flags.push("-Wl,/STACK:16777216") }
     if has_providers && platform == "msvc" { flags = flags.push("-fms-runtime-lib=dll") }
   }
-  if has_providers {
+  if mode == "gpu" {
+    // The host supplies archive then native-static-libs for Metal, Vulkan
+    // or DX12. Stage 0 uses the same list, without shell expansion.
+    let libs = await Fs.read_text(dir + "/gpu.flags")?
+    flags = flags.concat(libs.split(" "))
+  } else if has_providers {
     flags = flags.push(if cwd == "" { dir + "/" + archive } else { archive })
     if platform == "linux" { flags = flags.concat(["-Wl,--gc-sections", "-ldl", "-lpthread"]) }
     if platform == "macos" { flags = flags.push("-Wl,-dead_strip") }
     if platform == "msvc" { flags = flags.concat(["-Wl,/OPT:REF", "-Wl,/NODEFAULTLIB:libcmt", "-lmsvcrt", "-llegacy_stdio_definitions", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lsynchronization", "-lbcrypt", "-ladvapi32"]) }
   }
   if platform == "linux" && !has_providers && (await Fs.exists(dir + "/parallel")?) { flags = flags.push("-lpthread") }
-  if platform == "linux" { flags = flags.push("-lm") }
+  if platform == "linux" && mode != "gpu" { flags = flags.push("-lm") }
   if args.len() == 10 { flags = flags.push("--compiler-host=" + args[9]) }
   match await Process.spawn(cc, flags, "", vars, cwd) {
     Err(message) => return Err("SHK-B002 cannot run " + cc + ": " + message),

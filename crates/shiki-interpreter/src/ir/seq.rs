@@ -90,6 +90,7 @@ fn leaves(adts: &[Adt], ty: &IrTy, names: &mut Vec<AdtId>) -> bool {
         | IrTy::Never
         | IrTy::Int
         | IrTy::Bool
+        | IrTy::Tensor(..)
         | IrTy::F64
         | IrTy::Char
         | IrTy::String

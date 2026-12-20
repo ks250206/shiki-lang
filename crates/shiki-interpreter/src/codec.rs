@@ -699,7 +699,7 @@ pub(crate) fn quantity_value(dim: Dimension, si: f64) -> Data<V> {
     }
     Ok(V::Data(Arc::new(crate::science::Data {
         spec: Numeric::Quantity(dim),
-        values: vec![si],
+        values: crate::science::storage(vec![si]),
         nodes: None,
     })))
 }
@@ -1974,7 +1974,7 @@ fn charge_bytes(total: &mut usize, add: usize) -> Data<()> {
     }
 }
 
-fn quote(text: &str, out: &mut String) -> Data<()> {
+pub(crate) fn quote(text: &str, out: &mut String) -> Data<()> {
     if text.len() > MAX_BYTES {
         return Err("output exceeds 16 MiB".into());
     }

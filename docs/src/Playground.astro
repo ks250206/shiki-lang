@@ -90,6 +90,7 @@ const L = isEn
       localNote: 'Code executes locally in your browser via WebAssembly — nothing is uploaded.',
       runShortcut: ' to run',
       envSummary: 'Runtime environment & limits',
+      webgpu: 'Playground uses the CPU. Use the local CLI for WASI 0.2 commands, typed components and GPU programs. JS and Wasm-GC builds support --webgpu.',
       envP1: 'Runs the same Shiki compiler & interpreter in WebAssembly. Checks main.shiki and its local imports. Programs have a 3s timeout and 64 KiB source/output limit; Notebooks have a 10s timeout, 512 KiB total source, and 2 MiB cell output limit (64 MiB Wasm memory). Equality proofs work in browser; LSP and Z3 verification require the local CLI.',
       envP2: 'Format (Shift + Alt + F) formats the active file. Undo with Ctrl / ⌘ + Z. Press Ctrl + Space for keyword and type completions.',
       envP3: 'Edits persist while switching samples; reloading the page resets everything.',
@@ -117,6 +118,7 @@ const L = isEn
       localNote: 'コードはブラウザ内で処理され、外部に送信されません。',
       runShortcut: ' で実行',
       envSummary: '実行環境と制限',
+      webgpu: 'Playground は CPU で実行します。WASI 0.2 コマンド、型付きコンポーネント、GPU プログラムにはローカル CLI を使います。JS と Wasm-GC では --webgpu を指定できます。',
       envP1: 'CLI と同じ開発版の処理系を WebAssembly で実行します。main.shiki とその依存ファイルを型検査します。プログラムは最長 3 秒、ソースと出力は各 64 KiB までです。Notebook は最長 10 秒、ソースは合計 512 KiB、セルの応答は合計 2 MiB までです。Wasm メモリはどちらも 64 MiB です。自然数の等式の証明を検査できます。LSP と Z3 による検証にはローカルの CLI が必要です。',
       envP2: '「整形」（Shift + Alt + F）は開いているファイルにだけ適用されます。Ctrl / ⌘ + Z で元に戻せます。Ctrl + Space でキーワードや組み込み型の候補を表示します。',
       envP3: 'サンプルを切り替えても編集内容は残ります。ページを再読み込みするとすべて初期状態に戻ります。',
@@ -254,6 +256,7 @@ const samples = [
   <details>
     <summary>{L.envSummary}</summary>
     <p>{L.envP1}</p>
+    <p>{L.webgpu} <a href={`${base}${langPrefix}reference/targets/#webgpu`}>WebGPU</a></p>
     <p>{L.envP2}</p>
     <p>{L.envP3}</p>
   </details>

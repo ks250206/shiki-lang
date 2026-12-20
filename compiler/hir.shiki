@@ -56,6 +56,10 @@ fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
 }
 
 pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
+  configured(c, bootstrap, false)
+}
+
+pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
@@ -167,7 +171,7 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
       if name == modules[i].name { ids = ids.insert(m.file, i) }
     }
   }
-  let mut ts: Map[Int, types.Ty] = Map.new()
+  let mut ts: Map[Int, types.Ty] = if library { c.pattern_types } else { Map.new() }
   for (l, t) in c.types { ts = ts.insert(resolve.packed(l), t) }
   let mut ds: Map[Int, Int] = Map.new()
   let mut spans: Map[Int, ir.Span] = Map.new()
@@ -183,7 +187,7 @@ pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Pro
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

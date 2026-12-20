@@ -11,9 +11,13 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | :--- | :--- |
 | `shiki new NAME [--lib]` / `shiki init [--name NAME]` | Create or initialize a Shiki package |
 | `shiki check [PATH] [--all] [--policy FILE] [--profile strict] [--watch]` | Static type, effect, contract, and SQL policy checking |
+| `shiki build app.shiki --target wasip2` | Emit a WASI 0.2 command or HTTP handler |
+| `shiki run app.shiki --target wasip2 --timeout-ms 5000` | Run a command with Wasmtime 51+ and a five-second timeout |
+| `shiki build model.shiki --target gpu` | Link a standalone executable with the packaged GPU provider |
+| `shiki build model.shiki --target js --webgpu` | Generate a WebGPU program for JS or use `--target wasm-gc --webgpu` for WasmGC |
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
 | `shiki run file.shiki --target wasm-gc` | Run in Node.js 24+ with `auto` or `core`. Unsupported programs and `legacy` produce `SHK-B001` |
-| `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|wasm-gc\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
+| `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|wasip2\|wasm-gc\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
 | `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, Core IR, or Python/Rust/C# FFI |
 | `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
@@ -47,13 +51,19 @@ import std.bench
 shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
 shiki bench main.shiki --target interpreter,jit --baseline base.json
 shiki bench main.shiki --target native --warmup 5 --iterations 100
+shiki bench benchmarks/gpu/mlp.shiki --target gpu
+shiki bench benchmarks/gpu/chain.shiki --target cpu,gpu --format json
 ```
 
-Choose one or more comma-separated targets from `interpreter` (default), `jit`, `native`, `wasm`, `wasm-gc` and `js`. After `--warmup N` calls (0–10000, default 3), each case calibrates its own batch size toward 1 ms. Set `--iterations N` (1–10000) to fix calls per sample. The ten timed samples exclude calibration, compilation and process startup.
+In v0.8.0, `cpu` selects the CPU Core VM. A GPU-enabled Stage 2 CLI can measure `gpu` and `cpu,gpu` offline. Each GPU iteration waits for completion, even when the result only goes to `bench.black_box`. Use `SHIKI_OPT_DISABLE=tensor_fusion` to time separate dispatches. Comparisons require code supported by every selected target. A missing GPU adapter reports `SHK-B002`.
+
+Use `--target cpu,gpu` for the examples in `benchmarks/gpu/`. They use Stage 2 constructors such as `.filled()` and `.ones()`. For `interpreter,gpu`, construct tensors from arrays, for example `Tensor[F32, 2]([1.0, -2.0])`. Use `native,gpu` for shared operations such as scalar arithmetic. Native AOT does not support tensors.
+
+Choose one or more comma-separated targets from `interpreter` (default), `cpu`, `gpu`, `jit`, `native`, `wasm`, `wasip2`, `wasm-gc` and `js`. After `--warmup N` calls (0–10000, default 3), each case calibrates its own batch size toward 1 ms. Set `--iterations N` (1–10000) to fix calls per sample. The ten timed samples exclude calibration, compilation and process startup.
 
 JSON contains `schemaVersion` 1, `target` and `benchmarks`. Each row gives `target`, `name`, `warmup`, `iterations`, `samples`, per-call `minNs`, `meanNs`, `medianNs`, `p95Ns`, `maxNs` and `opsPerSec`. A matching target and name in `--baseline FILE.json` adds `baselineMedianNs`, `deltaPercent` and `regression`. A positive delta means slower execution and does not fail the command.
 
-Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1/2 time native calls in one process by default. Other targets and comparisons require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`. Only run trusted inputs.
+Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1/2 time native calls in one process by default. For a standalone stage binary, targets outside `native`, `cpu`, `gpu` and the CPU/GPU pair require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`. Only run trusted inputs.
 
 Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diagnostics, go-to-definition and hover. Unsaved buffers take precedence and incremental edits use UTF-16 positions. The interpreter needs read access for dependencies on disk. [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
 

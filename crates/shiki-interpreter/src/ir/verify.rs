@@ -275,6 +275,14 @@ fn ty_violations(
         | IrTy::Char
         | IrTy::String
         | IrTy::StrView => {}
+        IrTy::Tensor(..) => {
+            if super::scientific::spec(ty).is_none() {
+                out.push(ViolationKind::ShapeMismatch {
+                    expected: "valid tensor dtype and shape",
+                    found: ty.clone(),
+                });
+            }
+        }
         IrTy::Param(p) => match scope {
             None => out.push(ViolationKind::OpenType),
             Some(n) if p.0 >= n => out.push(ViolationKind::UnknownTypeParam(*p)),
@@ -632,6 +640,19 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         result: ValueId,
     ) {
         let r = Some(result);
+        if i.scientific() {
+            let types: Vec<_> = args
+                .iter()
+                .filter_map(|v| self.use_value(b, position, *v))
+                .collect();
+            if self.arity(r, i.arity(), args.len())
+                && types.len() == args.len()
+                && !super::scientific::valid(&self.program.adts, i, &types, ty)
+            {
+                self.shape(r, "scientific intrinsic signature", ty);
+            }
+            return;
+        }
         let any = match args.first().and_then(|v| self.peek(*v)) {
             Some(t) if i.generic() => t.clone(),
             _ => IrTy::Unit,

@@ -833,6 +833,35 @@ if (isMainThread) {{
 }
 
 #[test]
+fn assertion_prelude_matches_utf8_offsets() {
+    let prelude = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
+    let (_, body) = include_str!("../../../compiler/wasmgc.shiki")
+        .split_once("fn assertion_prelude() -> String {")
+        .unwrap();
+    let (body, _) = body.split_once("\n}").unwrap();
+    let mut count = 0;
+    let mut end = 0;
+    for line in body
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("source +="))
+    {
+        let (offset, literal) = line
+            .strip_prefix("source += \" \".repeat(")
+            .unwrap()
+            .split_once(" - source.byte_len()) + ")
+            .unwrap();
+        let offset = offset.parse::<usize>().unwrap();
+        let snippet: String = serde_json::from_str(literal).unwrap();
+        assert!(offset >= end, "overlapping prelude snippets at {offset}");
+        assert_eq!(prelude.find(&snippet), Some(offset), "{snippet}");
+        end = offset + snippet.len();
+        count += 1;
+    }
+    assert_eq!(count, 10);
+}
+
+#[test]
 fn differential() {
     let dir = tempfile::tempdir().unwrap();
     let compiler = dir.path().join("compiler");

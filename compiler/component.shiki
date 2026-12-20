@@ -1,0 +1,889 @@
+module component
+
+// ADR 0336. Keep source types until after canonical layout. In particular
+// WIT cannot distinguish a list from a set, or F16 and BF16 from F32.
+import ast
+import check
+import parser
+import hir
+import infer
+import ir
+import lower
+import mono
+import resolve
+import types
+import types.{Ty}
+import wasmgc
+import wasmgc.{Val, Extra, flat, raw_get, lset, ltee, i32c, i64c, call, read, cast, struct_new, array_get, array_get_u, array_set, array_new_default, uleb}
+
+fn reject(message: String) -> resolve.Problem {
+  resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
+}
+
+fn kebab(name: String) -> String {
+  name.split("_").iter().filter(fn(s: String) { s != "" }).collect().join("-").to_lower()
+}
+
+fn valid(name: String, upper: Bool) -> Bool {
+  let mut first = true
+  for c in name.chars() {
+    let capital = 'A' <= c && c <= 'Z'
+    let lower = 'a' <= c && c <= 'z'
+    if first && !(if upper { capital } else { lower }) {
+      return false
+    }
+    if !capital && !lower && c != '_' && !(c >= '0' && c <= '9') {
+      return false
+    }
+    first = false
+  }
+  !first
+}
+
+fn type_name(name: String) -> Result[String, resolve.Problem] {
+  if !valid(name, true) || name.contains("_") || name == "Self" {
+    return Err(reject("unsupported WIT name " + name))
+  }
+  let mut out = ""
+  for c in name.chars() {
+    if c >= 'A' && c <= 'Z' && out != "" { out += "-" }
+    out += c.to_string().to_lower()
+  }
+  Ok(out)
+}
+
+fn labels(ps: Array[ast.Param]) -> Array[String] {
+  let mut used: Set[String] = Set.new()
+  let mut out: Array[String] = []
+  for p in ps {
+    let mut name = kebab(p.name.text)
+    if name != "" {
+      if name.substring(0, 1).unwrap().to_int().is_some() { name = "p-" + name }
+      let base = name
+      let mut i = 2
+      while used.contains(name) {
+        name = base + "-" + i.to_string()
+        i += 1
+      }
+      used = used.insert(name)
+    }
+    out = out.push(name)
+  }
+  // Reserve explicit names before assigning labels to wildcard arguments.
+  for i in 0..<out.len() {
+    if out[i] == "" {
+      let mut j = i
+      while used.contains("arg" + j.to_string()) { j += 1 }
+      out[i] = "arg" + j.to_string()
+      used = used.insert(out[i])
+    }
+  }
+  out
+}
+
+struct World {
+  definitions: String,
+  named: Map[String, Ty],
+}
+
+fn wit(g: resolve.Globals, initial: World, ty: Ty, depth: Int) -> Result[(World, String), resolve.Problem] {
+  if depth >= 24 {
+    return Err(reject("recursive or deeply nested WIT type"))
+  }
+  let mut world = initial
+  let mut parts: Array[String] = []
+  match ty {
+    Ty.TyNamed(n, args) if n != types.TUPLE => {
+      let local = n.split(".").last().unwrap().replace("@", "")
+      if ["Guest", "Vec", "Dtype", "Bridge", "Wire", "Some", "None", "Ok", "Err"].contains(local) {
+        return Err(reject("reserved WIT name " + local))
+      }
+      let name = "%" + type_name(local)?
+      if let Some(previous) = world.named.get(name) {
+        if previous != ty {
+          return Err(reject("ambiguous boundary type " + local))
+        }
+        return Ok((world, name))
+      }
+      let mut body = ""
+      if let Some(r) = g.records.get(n) {
+        if r.source.visibility != ast.Visibility.Public && !n.contains("@") {
+          return Err(reject("private boundary record " + local))
+        }
+        if r.fields.is_empty() {
+          return Err(reject("empty WIT record"))
+        }
+        body = "record " + name + " {\n"
+        for f in r.fields {
+          if f.visibility != ast.Visibility.Public && f.name != "@inner" && !n.contains("@") {
+            return Err(reject("boundary record " + local + " has private fields"))
+          }
+          let key = if f.name == "@inner" { "value" } else { f.name }
+          let label = kebab(key)
+          if !valid(key, false) || label.replace("-", "_") != key || ["gen", "self", "super", "crate"].contains(key) {
+            return Err(reject("unsupported WIT field " + key))
+          }
+          let (next, item) = wit(g, world, types.substitute(f.ty, r.generics, args), depth + 1)?
+          world = next
+          body += "%" + label + ": " + item + ",\n"
+        }
+      } else if let Some(e) = g.enums.get(n) {
+        if e.source.visibility != ast.Visibility.Public {
+          return Err(reject("private boundary enum " + local))
+        }
+        body = "variant " + name + " {\n"
+        for tag in e.tags {
+          body += "%" + type_name(tag.split("@").last().unwrap())?
+          let mut items: Array[String] = []
+          for field in g.variants.get(n + "." + tag).unwrap().fields {
+            let (next, item) = wit(g, world, types.substitute(field, e.generics, args), depth + 1)?
+            world = next
+            items = items.push(item)
+          }
+          if items.len() == 1 { body += "(" + items[0] + ")" }
+          if items.len() > 1 { body += "(tuple<" + items.join(", ") + ">)" }
+          body += ",\n"
+        }
+      } else {
+        return Err(reject("unsupported WIT type " + n))
+      }
+      world = World { named: world.named.insert(name, ty), definitions: world.definitions + body + "}\n" }
+      return Ok((world, name))
+    },
+    _ => {},
+  }
+  for t in types.parts(ty) {
+    if t == Ty.TyUnit {
+      if let Ty.TyResult(_, _) = ty {
+        parts = parts.push("_")
+        continue
+      }
+    }
+    let (next, item) = wit(g, world, t, depth + 1)?
+    world = next
+    parts = parts.push(item)
+  }
+  let text = match ty {
+    Ty.TyInt => "s64",
+    Ty.TyBool => "bool",
+    Ty.TyF64 => "f64",
+    Ty.TyChar => "char",
+    Ty.TyString => "string",
+    Ty.TyNarrow(_) => "f32",
+    Ty.TyFixed(w) => if w.ends_with("128") { "tuple<u64, u64>" } else { w.to_lower().replace("i", "s") },
+    Ty.TyNamed(_, _) => "tuple<" + parts.join(", ") + ">",
+    Ty.TyArray(_) => "list<" + parts[0] + ">",
+    Ty.TySet(_) => "list<" + parts[0] + ">",
+    Ty.TyMap(_, _) => "list<tuple<" + parts.join(", ") + ">>",
+    Ty.TyOption(_) => "option<" + parts[0] + ">",
+    Ty.TyResult(_, _) => if parts[1] != "_" { "result<" + parts.join(", ") + ">" } else if parts[0] == "_" { "result" } else { "result<" + parts[0] + ">" },
+    _ => return Err(reject("unsupported WIT boundary type " + types.show(ty))),
+  }
+  Ok((world, text))
+}
+
+// Parse only the built-in signatures used by this library. Keep source
+// mappings and the complete suggestion table on the diagnostic path.
+pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program]) -> Result[infer.Checked, resolve.Problem] {
+  for (_, source) in sources {
+    if parser.specialize_objects(source) != source {
+      return check.check_package(sources)
+    }
+  }
+  let modules = resolve.load_with(sources, parsed)?
+  let g = resolve.library_globals(modules)?
+  match infer.check(g) {
+    Ok(c) => Ok(check.finish(sources, c)?.0),
+    Err(_) => check.check_package(sources),
+  }
+}
+
+// First line preserves the exact Shiki spellings for the browser loader.
+pub fn describe(c: infer.Checked) -> Result[String, resolve.Problem] {
+  let m = c.g.modules[0]
+  let mut world = World { definitions: "", named: Map.new() }
+  let mut names: Array[String] = []
+  let mut exports = ""
+  let mut used: Set[String] = Set.new()
+  for f in m.program.functions {
+    let key = f.signature.name.text
+    if f.visibility != ast.Visibility.Public || f.test || hir.is_ghost(f) || key.contains("@") || c.g.records.contains_key(m.prefix + key) { continue }
+    let sig = c.g.functions.get(m.prefix + key).unwrap()
+    let name = kebab(key)
+    if !valid(key, false) || ["gen", "cabi-realloc", "memory"].contains(name) || used.contains(name) || !sig.generics.is_empty() || sig.asynchronous || !types.is_empty_row(sig.row) {
+      return Err(reject("invalid library export " + key + ", expected a unique pure synchronous non-generic function"))
+    }
+    used = used.insert(name)
+    names = names.push(key)
+    let keys = labels(f.signature.params)
+    let mut params: Array[String] = []
+    for (i, t) in sig.params.iter().enumerate() {
+      let (next, item) = wit(c.g, world, t, 0)?
+      world = next
+      params = params.push("%" + keys[i] + ": " + item)
+    }
+    exports += "export %" + name + ": func(" + params.join(", ") + ")"
+    if sig.result != Ty.TyUnit {
+      let (next, item) = wit(c.g, world, sig.result, 0)?
+      world = next
+      exports += " -> " + item
+    }
+    exports += ";\n"
+  }
+  if names.is_empty() {
+    return Err(reject("expected at least one pub fn in the entry module"))
+  }
+  Ok(names.join(" ") + "\npackage shiki:library;\nworld library {\n" + world.definitions + exports + "}\n")
+}
+
+// Rows from wit-parser. Fields of a variant use the shared payload offset.
+// A multi-argument case has one synthetic tuple in WIT, N fields in Core.
+struct Layout {
+  size: Int, alignment: Int, width: Int, tag: Int,
+  fields: Array[(Int, String)],
+}
+
+fn fields(row: Array[String], start: Int) -> Array[(Int, String)] {
+  let mut out: Array[(Int, String)] = []
+  let mut i = start
+  while i < row.len() {
+    out = out.push((row[i].to_int().unwrap(), row[i + 1]))
+    i += 2
+  }
+  out
+}
+
+fn layout(rows: Array[Layout], key: String) -> Layout {
+  if let Some(index) = key.to_int() {
+    return rows[index]
+  }
+  let size = match key {
+    "-" => 0,
+    "s8" | "u8" | "bool" => 1,
+    "s16" | "u16" => 2,
+    "s64" | "u64" | "f64" | "string" => 8,
+    _ => 4,
+  }
+  Layout { size, alignment: if key == "string" { 4 } else { size }, width: if key == "string" { 2 } else if key == "-" { 0 } else { 1 }, tag: 0, fields: [] }
+}
+
+struct Node {
+  ty: ir.Ty, kind: String, area: Layout,
+  cases: Array[Array[(Int, Int)]],
+  // Record constructor or the specialized collection operations.
+  methods: Array[Int],
+}
+
+struct Plan {
+  jobs: Array[mono.Job],
+  nodes: Array[Node],
+  ids: Map[String, Int],
+}
+
+fn request(p: hir.Package, plan: Plan, name: String, args: Array[Ty]) -> Result[(Plan, Int), resolve.Problem] {
+  let id = p.by_name.get(name).ok_or(hir.reject(ir.synthetic(), "method " + name))?
+  let (jobs, index) = mono.request_instance(plan.jobs, id, args, ir.synthetic())?
+  Ok((Plan { jobs, ..plan }, index))
+}
+
+fn register(p: hir.Package, rows: Array[Layout], initial: Plan, ty: Ty, key: String) -> Result[(Plan, Int), resolve.Problem] {
+  let identity = types.show(ty)
+  if let Some(id) = initial.ids.get(identity) {
+    return Ok((initial, id))
+  }
+  let mut plan = initial
+  let area = layout(rows, key)
+  let mut kind = key
+  let mut methods: Array[Int] = []
+  let mut groups: Array[Array[Ty]] = []
+  let mut members: Array[Ty] = []
+  match ty {
+    Ty.TyFixed(w) if w.ends_with("128") => {
+      kind = w
+      members = [Ty.TyInt, Ty.TyInt]
+    },
+    Ty.TyFixed("U64") => { kind = "U64" },
+    Ty.TyNarrow(n) => { kind = n },
+    Ty.TyArray(t) => {
+      kind = "list"
+      members = [t]
+    },
+    Ty.TySet(_) | Ty.TyMap(_, _) => {
+      let args = types.parts(ty)
+      let map = args.len() == 2
+      kind = if map { "map" } else { "set" }
+      members = [if map { types.tuple(args) } else { args[0] }]
+      for op in ["new", if map { "put" } else { "insert" }, "items"] {
+        let (next, method) = request(p, plan, "<prelude>." + kind + "_" + op, args)?
+        plan = next
+        methods = methods.push(method)
+      }
+    },
+    Ty.TyOption(t) => { groups = [[], [t]] },
+    Ty.TyResult(ok, err) => { groups = [[ok], [err]] },
+    Ty.TyNamed(n, args) => {
+      if n == types.TUPLE {
+        kind = "record"
+        members = args
+      } else if let Some(r) = p.g.records.get(n) {
+        kind = "record"
+        for f in r.fields { members = members.push(types.substitute(f.ty, r.generics, args)) }
+        if p.by_name.contains_key(n + "@try_from") {
+          let (next, ctor) = request(p, plan, n + "@try_from", args)?
+          plan = next
+          methods = [ctor]
+        }
+      } else {
+        let e = p.g.enums.get(n).unwrap()
+        for tag in e.tags {
+          let mut payload: Array[Ty] = []
+          for t in p.g.variants.get(n + "." + tag).unwrap().fields {
+            payload = payload.push(types.substitute(t, e.generics, args))
+          }
+          groups = groups.push(payload)
+        }
+      }
+    },
+    _ => {},
+  }
+  if area.tag != 0 { kind = "variant" } else { groups = [members] }
+  let mut cases: Array[Array[(Int, Int)]] = []
+  for (k, group) in groups.iter().enumerate() {
+    let mut parts: Array[(Int, Int)] = []
+    let mut base = 0
+    let mut offsets = area.fields
+    if area.tag != 0 {
+      let (offset, payload) = area.fields[k]
+      offsets = [(offset, payload)]
+      if group.len() > 1 {
+        base = offset
+        offsets = layout(rows, payload).fields
+      }
+    }
+    for (i, member) in group.iter().enumerate() {
+      let (offset, child) = offsets[i]
+      let (next, id) = register(p, rows, plan, member, child)?
+      plan = next
+      parts = parts.push((base + offset, id))
+    }
+    cases = cases.push(parts)
+  }
+  let node = Node { ty: mono.close(p, ty, ir.synthetic())?, area, kind, methods, cases }
+  let id = plan.nodes.len()
+  Ok((Plan { nodes: plan.nodes.push(node), ids: plan.ids.insert(identity, id), ..plan }, id))
+}
+
+fn slot(name: String) -> Val {
+  match name { "i64" => Val.I64, "f32" => Val.F32, "f64" => Val.F64, _ => Val.I32 }
+}
+
+struct Export {
+  name: String, function: Int, slots: Array[Val], results: Array[Val],
+  size: Int, alignment: Int, indirect: Bool, retptr: Bool,
+  params: Array[(Int, Int)], result: Int,
+}
+
+fn bind(p: hir.Package, text: String) -> Result[(Plan, Array[Export]), resolve.Problem] {
+  let mut rows: Array[Layout] = []
+  let mut plan = Plan { nodes: [], ids: Map.new(), jobs: [] }
+  let mut exports: Array[Export] = []
+  for line in text.split("\n") {
+    if line == "" { continue }
+    let row = line.split(" ")
+    if row[0] != "fn" {
+      rows = rows.push(Layout { size: row[0].to_int().unwrap(), alignment: row[1].to_int().unwrap(), width: row[2].to_int().unwrap(), tag: row[3].to_int().unwrap(), fields: fields(row, 5) })
+      continue
+    }
+    let key = p.g.modules[0].prefix + row[1]
+    let f = p.g.functions.get(key).ok_or(reject("missing export " + key))?
+    let (start, function) = request(p, plan, key, [])?
+    plan = start
+    let mut params: Array[(Int, Int)] = []
+    for (i, (offset, item)) in fields(row, 9).iter().enumerate() {
+      let (next, id) = register(p, rows, plan, f.params[i], item)?
+      plan = next
+      params = params.push((offset, id))
+    }
+    let (end, result) = register(p, rows, plan, f.result, row[6])?
+    plan = end
+    let mut slots: Array[Val] = []
+    if row[8] != "-" {
+      for name in row[8].split(",") { slots = slots.push(slot(name)) }
+    }
+    let results = if row[7] == "-" { [] } else { [slot(row[7])] }
+    exports = exports.push(Export { name: row[2], function, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result })
+  }
+  Ok((plan, exports))
+}
+
+const END: Array[Int] = [0x0b]
+const IF: Array[Int] = [4, 0x40]
+const FAIL: Array[Int] = [4, 0x40, 0, 11]
+const LOAD: Array[Int] = [0x28, 2, 0]
+const STORE: Array[Int] = [0x36, 2, 0]
+const NON_NULL: Array[Int] = [0xd4]
+const LENGTH: Array[Int] = [0xfb, 0x0f]
+const RESET: Array[Int] = [0x41, 8, 0x41, 0, 0x36, 2, 0]
+
+fn address(base: Array[Int], offset: Int) -> Array[Int] {
+  if offset == 0 { base } else { flat([base, i32c(offset), [0x6a]]) }
+}
+
+fn helper(x: Extra, params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], code: Array[Int]) -> (Extra, Int) {
+  let (next, sig) = wasmgc.add_type(x, wasmgc.func_type(params, results))
+  wasmgc.add_helper(next, sig, locals, code)
+}
+
+// One synchronous invocation owns the arena. Word 8 holds the high water
+// mark relative to 32, leaving the UTF-8 end and frame depth words private.
+// Keep arithmetic wide up to memory.grow, including the page round-up.
+fn realloc() -> Array[Int] {
+  let old = raw_get(0)
+  let len = raw_get(1)
+  let align = raw_get(2)
+  let size = raw_get(3)
+  let ptr = raw_get(4)
+  let end = raw_get(5)
+  let pages = raw_get(6)
+  let top = flat([i32c(8), LOAD, [0xad], i64c(32), [0x7c]])
+  let mask = flat([align, [0xad], i64c(1), [0x7d]])
+  let mut code = flat([align, [0x45], FAIL, align, align, i32c(1), [0x6b, 0x71], FAIL])
+  // Resize the last allocation in place. Other old blocks die with
+  // their siblings at the end of the lift or in cabi_post_*.
+  code = code.concat(flat([len, IF, old, i32c(32), [0x49], FAIL, old, [0xad], len, [0xad, 0x7c], top, [0x56], FAIL,
+    old, len, [0x6a], top, [0xa7, 0x46], old, align, i32c(1), [0x6b, 0x71, 0x45, 0x71], IF, i32c(8), old, i32c(32), [0x6b], STORE, END, END]))
+  code = code.concat(flat([size, [0x45], IF, align, i32c(32), align, i32c(32), [0x4b, 0x1b, 0x0f], END,
+    top, mask, [0x7c], i64c(0), align, [0xad, 0x7d, 0x83], ltee(4),
+    size, [0xad, 0x7c], ltee(5), i64c(4294967295), [0x56], FAIL,
+    end, i64c(65535), [0x7c], i64c(16), [0x88, 0xa7], ltee(6), [0x3f, 0, 0x4b], IF,
+    pages, [0x3f, 0, 0x6b, 0x40, 0], i32c(-1), [0x46], FAIL, END,
+    i32c(8), end, [0xa7], i32c(32), [0x6b], STORE,
+    len, IF, ptr, [0xa7], old, size, len, size, len, [0x49, 0x1b, 0xfc, 10, 0, 0], END,
+    ptr, [0xa7], END]))
+  code
+}
+
+fn alloc(id: Int, alignment: Int, size: Array[Int]) -> Array[Int] {
+  flat([i32c(0), i32c(0), i32c(alignment), size, call(id)])
+}
+
+// Validate before touching the UTF-8 cursor or following an indirect
+// pointer. Empty slices may point one past memory, never beyond it.
+fn check_range(ptr: Array[Int], bytes: Array[Int]) -> Array[Int] {
+  flat([bytes, IF, ptr, i32c(32), [0x49], FAIL, END,
+    ptr, [0xad], bytes, [0xad, 0x7c, 0x3f, 0, 0xad], i64c(16), [0x86, 0x56], FAIL])
+}
+
+fn load_int(size: Int, signed: Bool) -> Array[Int] {
+  match size {
+    1 => [if signed { 0x2c } else { 0x2d }, 0, 0],
+    2 => [if signed { 0x2e } else { 0x2f }, 1, 0],
+    8 => [0x29, 3, 0],
+    _ => LOAD,
+  }
+}
+
+fn store_int(size: Int) -> Array[Int] {
+  match size {
+    1 => [0x3a, 0, 0],
+    2 => [0x3b, 1, 0],
+    8 => [0x37, 3, 0],
+    _ => STORE,
+  }
+}
+
+fn scalar_load(n: Node) -> Array[Int] {
+  match n.kind {
+    "F16" | "BF16" | "F32" => [0x2a, 2, 0],
+    "f64" => [0x2b, 3, 0],
+    _ => load_int(n.area.size, n.kind.starts_with("s")),
+  }
+}
+
+fn scalar_store(n: Node) -> Array[Int] {
+  match n.kind {
+    "F16" | "BF16" | "F32" => [0x38, 2, 0],
+    "f64" => [0x39, 3, 0],
+    _ => store_int(n.area.size),
+  }
+}
+
+struct Context {
+  table: wasmgc.Table, program: ir.Program, nodes: Array[Node],
+  base: Int, alloc: Int, utf8: Int, f16: Int, bf16: Int,
+  lift: Array[Int], lower: Array[Int],
+}
+
+fn round(c: Context, n: Node) -> Array[Int] {
+  match n.kind { "F16" => call(c.f16), "BF16" => call(c.bf16), _ => [] }
+}
+
+fn scalar(c: Context, n: Node, lift: Bool) -> Array[Int] {
+  let addr = raw_get(0)
+  let value = raw_get(1)
+  if n.kind == "-" {
+    return if lift { i32c(0).concat(END) } else { END }
+  }
+  let narrow = ["F16", "BF16", "F32"].contains(n.kind)
+  if lift {
+    let get = addr.concat(scalar_load(n))
+    let check = match n.kind {
+      "bool" => flat([get, i32c(1), [0x4b], FAIL]),
+      "char" => flat([get, i32c(0x10ffff), [0x4b], FAIL, get, i32c(0xd800), [0x6b], i32c(0x800), [0x49], FAIL]),
+      _ => [],
+    }
+    let extend = if n.kind == "U64" { i64c(Int.MIN).push(0x85) } else if narrow { [0xbb].concat(round(c, n)) } else if n.ty == ir.Ty.Int && n.area.size < 8 { [if n.kind.starts_with("s") { 0xac } else { 0xad }] } else { [] }
+    return flat([check, get, extend, END])
+  }
+  let mut code: Array[Int] = []
+  if n.ty == ir.Ty.Int && n.area.size < 8 {
+    let bits = 8 * n.area.size
+    let shift = i64c(64 - bits)
+    let limit = if n.kind.starts_with("s") { 0x87 } else { 0x88 }
+    code = flat([value, shift, [0x86], shift, [limit], value, [0x52], FAIL, addr, value, [0xa7]])
+  } else if narrow {
+    code = flat([addr, value, round(c, n), [0xb6]])
+  } else if n.kind == "U64" {
+    code = flat([addr, value, i64c(Int.MIN), [0x85]])
+  } else { code = flat([addr, value]) }
+  flat([code, scalar_store(n), END])
+}
+
+// Helpers accept an address and either produce a GC value or consume
+// one. No references to canonical memory survive a successful lift.
+fn aggregate(c: Context, n: Node, lift: Bool) -> Array[Int] {
+  let addr = raw_get(0)
+  let value = raw_get(1)
+  let base = wasmgc.index_of(c.table, n.ty)
+  let variant = n.area.tag != 0
+  let tag = if lift { addr.concat(load_int(n.area.tag, false)) } else { value.concat(read(base, 0)) }
+  let mut out: Array[Int] = []
+  if variant && !lift { out = flat([addr, tag, store_int(n.area.tag)]) }
+  for (k, group) in n.cases.iter().enumerate() {
+    let target = if variant { wasmgc.variant_index(c.table, n.ty, k) } else { base }
+    let mut body: Array[Int] = []
+    if variant { body = flat([tag, i32c(k), [0x46], IF]) }
+    if lift && n.methods.is_empty() {
+      if variant { body = body.concat(i32c(k)) }
+      body = body.concat(i32c(1))
+    }
+    // WIT puts the low word first. In Core, compare high words first
+    // and flip the sign bit of unsigned words for signed Int ordering.
+    let wide = n.kind.ends_with("128")
+    for i in 0..<group.len() {
+      let (offset, child) = group[if wide { 1 - i } else { i }]
+      let bias = if wide && (i == 1 || n.kind == "U128") { i64c(Int.MIN).push(0x85) } else { [] }
+      body = body.concat(address(addr, offset))
+      if lift {
+        body = body.concat(call(c.lift[child])).concat(bias)
+      } else {
+        body = body.concat(value)
+        if variant { body = body.concat(cast(target)) }
+        body = body.concat(read(target, i + if variant { 2 } else { 1 })).concat(bias).concat(call(c.lower[child]))
+      }
+    }
+    if lift {
+      if n.methods.is_empty() {
+        body = body.concat(struct_new(target))
+      } else {
+        // try_from returns Result[Record, String]. A failed refinement
+        // must trap before even an unused argument reaches the export.
+        let ctor = n.methods[0]
+        let result = c.program.functions[ctor].signature.result
+        let ok = wasmgc.variant_index(c.table, result, 0)
+        body = body.concat(flat([call(c.base + ctor), ltee(1), read(wasmgc.index_of(c.table, result), 0), FAIL, value, cast(ok), read(ok, 2)]))
+      }
+    }
+    if variant { body = body.concat([0x0f, 11]) }
+    out = out.concat(body)
+  }
+  if variant { out = out.push(0) }
+  out.concat(END)
+}
+
+fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
+  let text = n.kind == "string"
+  let collection = !n.methods.is_empty()
+  let item = if text { -1 } else { n.cases[0][0].1 }
+  let stride = if text { 1 } else { c.nodes[item].area.size }
+  let align = if text { 1 } else { c.nodes[item].area.alignment }
+  let items = if collection { c.program.functions[n.methods[2]].signature.result } else { n.ty }
+  let index = wasmgc.index_of(c.table, items)
+  let ptr = raw_get(2)
+  let count = raw_get(3)
+  let i = raw_get(4)
+  let array = raw_get(5)
+  let addr = raw_get(0)
+  let value = raw_get(1)
+  let mut locals = [(if lift { 4 } else { 3 }, Val.I32), (1, wasmgc.nullable(wasmgc.value_of(c.table, if lift { n.ty } else { items })))]
+  let bytes = flat([count, i32c(stride), [0x6c]])
+  let mut code: Array[Int] = []
+  if lift {
+    code = flat([addr, LOAD, lset(2), addr, [0x28, 2, 4], lset(3),
+      ptr, i32c(align - 1), [0x71], FAIL,
+      count, i32c(2147483647 / stride), [0x4b], FAIL,
+      check_range(ptr, bytes)])
+    if text {
+      code = code.concat(flat([i32c(0), ptr, count, [0x6a], STORE, ptr, call(c.utf8), [0x45], FAIL]))
+    }
+    code = code.concat(if collection { call(c.base + n.methods[0]) } else { count.concat(array_new_default(index)) }).concat(lset(5))
+  } else {
+    code = flat([value, if collection { call(c.base + n.methods[2]) } else { [] }, ltee(5), LENGTH, ltee(3),
+      i32c(2147483647 / stride), [0x4b], FAIL,
+      addr, alloc(c.alloc, align, bytes), ltee(2), STORE, addr, count, [0x36, 2, 4]])
+  }
+  code = code.concat(flat([[2, 0x40, 3, 0x40], i, count, [0x4f, 0x0d, 1]]))
+  if lift {
+    code = code.concat(array)
+    if collection {
+      code = code.concat(NON_NULL)
+      if n.kind == "map" {
+        // Insert in host order. A later equivalent key replaces its value.
+        for (offset, id) in c.nodes[item].cases[0] {
+          code = code.concat(address(ptr, offset)).concat(call(c.lift[id]))
+        }
+      } else { code = code.concat(ptr).concat(call(c.lift[item])) }
+      code = code.concat(call(c.base + n.methods[1])).concat(lset(5))
+    } else {
+      code = code.concat(flat([i, ptr, if text { [0x2d, 0, 0] } else { call(c.lift[item]) }, array_set(index)]))
+    }
+  } else {
+    code = code.concat(flat([ptr, array, i]))
+    if text { code = code.concat(array_get_u(index)).concat([0x3a, 0, 0]) } else {
+      code = code.concat(array_get(index))
+      if wasmgc.scalar(c.nodes[item].ty).is_none() { code = code.concat(NON_NULL) }
+      code = code.concat(call(c.lower[item]))
+    }
+  }
+  code = code.concat(flat([address(ptr, stride), lset(2), address(i, 1), lset(4), [0x0c, 0, 11, 11]]))
+  if lift { code = code.concat(array).concat(NON_NULL) }
+  (locals, code.concat(END))
+}
+
+fn conversion(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
+  if ["list", "string", "set", "map"].contains(n.kind) {
+    return sequence(c, n, lift)
+  }
+  if n.kind == "variant" || n.kind == "record" || n.kind.ends_with("128") {
+    let mut locals: Array[(Int, Val)] = []
+    if lift && !n.methods.is_empty() {
+      let result = c.program.functions[n.methods[0]].signature.result
+      locals = [(1, wasmgc.nullable(wasmgc.value_of(c.table, result)))]
+    }
+    return (locals, aggregate(c, n, lift))
+  }
+  ([], scalar(c, n, lift))
+}
+
+// Store the active flat slots in canonical memory. This lets flat and
+// indirect calls share one recursive lift, including every validation.
+fn unpack(slots: Array[Val], i: Int, wanted: Val) -> Array[Int] {
+  let actual = slots[i]
+  let mut code = raw_get(i)
+  if actual == wanted {
+    return code
+  }
+  if wanted == Val.F64 {
+    return code.push(0xbf)
+  }
+  if actual == Val.I64 { code = code.push(0xa7) }
+  if wanted == Val.F32 { code = code.push(0xbe) }
+  code
+}
+
+fn spill(c: Context, slots: Array[Val], start: Int, addr: Array[Int], id: Int) -> Array[Int] {
+  let n = c.nodes[id]
+  if n.kind == "-" {
+    return []
+  }
+  if ["list", "string", "set", "map"].contains(n.kind) {
+    return flat([addr, unpack(slots, start, Val.I32), STORE, addr, unpack(slots, start + 1, Val.I32), [0x36, 2, 4]])
+  }
+  if n.kind != "record" && n.kind != "variant" && !n.kind.ends_with("128") {
+    let wanted = match n.kind {
+      "F16" | "BF16" | "F32" => Val.F32, "f64" => Val.F64, "s64" | "u64" | "U64" => Val.I64, _ => Val.I32,
+    }
+    let value = unpack(slots, start, wanted)
+    let check = if n.kind == "bool" { flat([value, i32c(1), [0x4b], FAIL]) } else { [] }
+    return flat([check, addr, value, scalar_store(n)])
+  }
+  let variant = n.area.tag != 0
+  let mut code: Array[Int] = []
+  if variant {
+    let tag = unpack(slots, start, Val.I32)
+    code = flat([tag, i32c(n.cases.len()), [0x4f], FAIL, addr, tag, store_int(n.area.tag)])
+  }
+  for (k, group) in n.cases.iter().enumerate() {
+    let mut at = start
+    if variant {
+      code = code.concat(flat([unpack(slots, start, Val.I32), i32c(k), [0x46], IF]))
+      at += 1
+    }
+    for (offset, child) in group {
+      code = code.concat(spill(c, slots, at, address(addr, offset), child))
+      at += c.nodes[child].area.width
+    }
+    if variant { code = code.concat(END) }
+  }
+  code
+}
+
+fn direct(c: Context, id: Int) -> Array[Int] {
+  let n = c.nodes[id]
+  if n.area.tag != 0 {
+    return load_int(n.area.tag, false)
+  }
+  if n.kind == "record" {
+    return direct(c, n.cases[0][0].1)
+  }
+  scalar_load(n)
+}
+
+fn wrapper(c: Context, f: Export) -> Array[Int] {
+  let local = f.slots.len()
+  let ptr = raw_get(local)
+  let mut code: Array[Int] = []
+  if f.indirect {
+    code = flat([raw_get(0), ltee(local), i32c(f.alignment - 1), [0x71], FAIL,
+      check_range(ptr, i32c(f.size))])
+  } else if !f.params.is_empty() {
+    code = alloc(c.alloc, 8, i32c(f.size)).concat(lset(local))
+    let mut i = 0
+    for (offset, id) in f.params {
+      code = code.concat(spill(c, f.slots, i, address(ptr, offset), id))
+      i += c.nodes[id].area.width
+    }
+  }
+  for (offset, id) in f.params {
+    code = code.concat(address(ptr, offset)).concat(call(c.lift[id]))
+  }
+  code = code.concat(RESET).concat(call(c.base + f.function))
+  if f.results.is_empty() {
+    return code.concat([0x1a, 11])
+  }
+  let area = c.nodes[f.result].area
+  code = code.concat(flat([lset(local + 1), alloc(c.alloc, area.alignment, i32c(area.size)), ltee(local), raw_get(local + 1)]))
+  if wasmgc.scalar(c.nodes[f.result].ty).is_none() { code = code.concat(NON_NULL) }
+  code = code.concat(call(c.lower[f.result])).concat(ptr)
+  if !f.retptr { code = code.concat(direct(c, f.result)).concat(RESET) }
+  code.concat(END)
+}
+
+fn export_bytes(name: String, index: Int) -> Array[Int] {
+  wasmgc.name(name).push(0).concat(uleb(index))
+}
+
+// The native WIT importer uses Wasmi, which has no Wasm GC. Straight-line
+// string operations can keep every SSA value as two i32 locals until post-
+// return. No imports or intermediate GC objects are needed for this subset.
+fn text_body(f: ir.Function) -> Option[Array[Int]] {
+  if f.blocks.len() != 1 || f.signature.result != ir.Ty.String {
+    return None
+  }
+  let b = f.blocks[0]
+  let mut code: Array[Int] = []
+  for p in b.params {
+    if p.ty != ir.Ty.String {
+      return None
+    }
+    let ptr = raw_get(2 * p.id)
+    let len = raw_get(2 * p.id + 1)
+    code = code.concat(flat([len, i32c(2147483647), [0x4b], FAIL, check_range(ptr, len),
+      i32c(0), ptr, len, [0x6a], STORE, ptr, call(2), [0x45], FAIL]))
+  }
+  let mut next = 2 * b.params.len()
+  for inst in b.instructions {
+    let local = inst.result.id * 2
+    if local != next || inst.result.ty != ir.Ty.String {
+      return None
+    }
+    next += 2
+    match inst.op {
+      ir.Op.Text(s) if s.byte_len() <= 256 => {
+        let bytes = wasmgc.bytes(s)
+        code = code.concat(flat([i32c(bytes.len()), lset(local + 1), alloc(0, 1, raw_get(local + 1)), lset(local)]))
+        for (i, byte) in bytes.iter().enumerate() {
+          code = code.concat(flat([raw_get(local), i32c(byte), [0x3a, 0], uleb(i)]))
+        }
+      },
+      ir.Op.Concat(a, b) => {
+        let len = raw_get(a * 2 + 1)
+        let other = raw_get(b * 2 + 1)
+        code = code.concat(flat([len, other, [0x6a], ltee(local + 1), i32c(2147483647), [0x4b], FAIL,
+          alloc(0, 1, raw_get(local + 1)), ltee(local), raw_get(a * 2), len, [0xfc, 10, 0, 0],
+          raw_get(local), len, [0x6a], raw_get(b * 2), other, [0xfc, 10, 0, 0]]))
+      },
+      _ => return None,
+    }
+  }
+  let value = match b.terminator?.kind { ir.Exit.Return(v) => v, _ => return None }
+  code = code.concat(flat([alloc(0, 4, i32c(8)), ltee(next), raw_get(2 * value), STORE,
+    raw_get(next), raw_get(2 * value + 1), [0x36, 2, 4], raw_get(next), END]))
+  Some(wasmgc.body_bytes([(next + 1 - 2 * b.params.len(), Val.I32)], code))
+}
+
+fn text_library(program: ir.Program, exports: Array[Export]) -> Option[Array[Int]] {
+  let mut bodies: Array[Int] = []
+  for f in exports {
+    if f.indirect {
+      return None
+    }
+    bodies = bodies.concat(text_body(program.functions[f.function])?)
+  }
+  let i = Val.I32
+  let mut signatures = flat([wasmgc.func_type([i, i, i, i], [i]), wasmgc.func_type([i], []), wasmgc.func_type([i], [i])])
+  let mut funcs = [0, 1, 2]
+  let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", 0))
+  for (j, f) in exports.iter().enumerate() {
+    signatures = signatures.concat(wasmgc.func_type(f.slots, f.results))
+    funcs = funcs.concat(uleb(3 + j))
+    names = names.concat(export_bytes(f.name, 3 + j)).concat(export_bytes("cabi_post_" + f.name, 1))
+  }
+  let code = flat([wasmgc.body_bytes([(2, Val.I64), (1, i)], realloc()),
+    wasmgc.body_bytes([], RESET.concat(END)), wasmgc.body_bytes([(2, i)], wasmgc.wasi_utf8()), bodies])
+  let count = exports.len() + 3
+  Some(flat([[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0], wasmgc.section(1, wasmgc.vector(count, signatures)),
+    wasmgc.section(3, wasmgc.vector(count, funcs)), wasmgc.section(5, [1, 0, 1]),
+    wasmgc.section(7, wasmgc.vector(2 + 2 * exports.len(), names)), wasmgc.section(10, wasmgc.vector(count, code))]))
+}
+
+pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
+  let p = hir.configured(checked, false, true)?
+  let (plan, exports) = bind(p, text)?
+  let program = lower.instances(p, plan.jobs)?
+  if let Some(bytes) = text_library(program, exports) {
+    return Ok(bytes)
+  }
+  let obj = wasmgc.object(program, false, [], true).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
+  let i = Val.I32
+  let (a, allocator) = helper(obj.x, [i, i, i, i], [i], [(2, Val.I64), (1, i)], realloc())
+  let (b, post) = helper(a, [i], [], [], RESET.concat(END))
+  let (d, utf8) = helper(b, [i], [i], [(2, i)], wasmgc.wasi_utf8())
+  let (e, f16) = wasmgc.round_helper(d, "f64.to_f16")
+  let (start, bf16) = wasmgc.round_helper(e, "f64.to_bf16")
+  let mut c = Context { table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [] }
+  let mut x = start
+  for n in plan.nodes {
+    let t = wasmgc.value_of(obj.t, n.ty)
+    let (locals, code) = conversion(c, n, true)
+    let (next, lift) = helper(x, [i], [t], locals, code)
+    let (locals, code) = conversion(c, n, false)
+    let (last, lower) = helper(next, [i, t], [], locals, code)
+    x = last
+    c = Context { lift: c.lift.push(lift), lower: c.lower.push(lower), ..c }
+  }
+  let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", allocator))
+  let mut count = 2
+  for f in exports {
+    let result = wasmgc.value_of(obj.t, plan.nodes[f.result].ty)
+    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wrapper(c, f))
+    x = next
+    names = names.concat(export_bytes(f.name, index))
+    count += 1
+    if f.retptr {
+      names = names.concat(export_bytes("cabi_post_" + f.name, post))
+      count += 1
+    }
+  }
+  Ok(wasmgc.assemble(obj, x, [], [], 0, wasmgc.vector(count, names)))
+}

@@ -14,10 +14,11 @@ maturity. The compiler version is independent of the source edition and ABI.
 | --- | --- | --- |
 | 6 | 0.5.0 | Retrospective baseline for the self-hosted `compiler/*.shiki` Stage 2 primary pipeline and frozen Stage 0 seed (ADR 0310). |
 | 7 | 0.6.0 | Eliminate runtime dependencies on rustc and Cargo, emit WASI Preview 1 directly, prebuild standard library providers and optimize runtime and self-hosting hot paths. |
-| 8 | 0.7.0 | Current milestone. Language ergonomics, async streams, data parallelism and SIMD, and completion of FFI support. |
+| 8 | 0.7.0 | Language ergonomics, async streams, data parallelism and SIMD, and completion of FFI support. |
+| 9 and 10 | 0.8.0 | Current milestone. Optimize Core and incremental compilation, emit WASI 0.2 commands, typed components, HTTP handlers and sockets, and run tensor programs on GPU and WebGPU with prebuilt GPU providers and CPU/GPU benchmarks (ADRs 0332–0341). |
 
 Milestones describe phase scope. Consult the support table for implementation
-status. Reserve 1.0.0 for after 0.7.0, once real-world ecosystem use has
+status. Reserve 1.0.0 for after 0.8.0, once real-world ecosystem use has
 validated the toolchain, the specification is stable, and security and
 compatibility audits have been completed.
 

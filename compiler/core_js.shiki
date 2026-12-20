@@ -146,9 +146,19 @@ pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
 }
 
 struct Emitter {
+  webgpu: Bool,
   p: ir.Program,
   f: ir.Function,
   types: Map[Int, ir.Ty],
+}
+
+fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool) -> Emitter {
+  let mut ts: Map[Int, ir.Ty] = Map.new()
+  for b in f.blocks {
+    for d in b.params { ts = ts.insert(d.id, d.ty) }
+    for i in b.instructions { ts = ts.insert(i.result.id, i.result.ty) }
+  }
+  Emitter { p, f, webgpu, types: ts }
 }
 
 fn adt(e: Emitter, t: ir.Ty) -> ir.Adt {
@@ -316,8 +326,17 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),1)",
     ir.Op.Intrinsic("char.is_xid_continue", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),2)",
-    ir.Op.Intrinsic(_, _) => return Err(unsupported(span, "Core JS operation")),
-    ir.Op.Literal(ir.Literal.F64(_)) => return Err(unsupported(span, "Core JS operation")),
+    // Never emit worker-only helpers into the synchronous ESM runtime.
+    ir.Op.Intrinsic(_, _) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Literal(ir.Literal.F64(_)) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Intrinsic(name, xs) => {
+      let spec = match t {
+        ir.Ty.Tensor(dtype, axes) => ",[" + quote(dtype) + ",[" + axes.iter().map(ir.index_text).collect().join(",") + "]]",
+        _ => "",
+      }
+      "webIntrinsic(ctx," + quote(name) + ",[" + list(xs) + "]," + s + spec + ")"
+    },
+    ir.Op.Literal(ir.Literal.F64(bits)) => "webFloat(" + bits.to_string() + "n)",
     ir.Op.Literal(ir.Literal.Char(c)) => "String.fromCodePoint(" + c.to_string() + ")",
     ir.Op.Literal(ir.Literal.Unit) => "undefined",
     ir.Op.Literal(ir.Literal.Int(n)) => n.to_string() + "n",
@@ -499,7 +518,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
       ir.Exit.Resume => {
         m = line(m, ts, "throw pending;")
       },
-      // Core JS takes unoptimized Core, which has no tail edge (ADR 0281).
+      ir.Exit.TailJump(to) if e.webgpu => { m = edge(e, m, ts, to, "") },
       ir.Exit.TailJump(_) => return Err(unsupported(ts, "tail jump")),
     }
   }
@@ -638,32 +657,7 @@ fn check_assertions(p: ir.Program) -> Result[Unit, Unsupported] {
 pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
   check_assertions(p)?
   check_portable_subset(p)?
-  let mut m = Module { code: "", positions: [], exports: [], main: None }
-  // A single helper shared by all frames. Preserve the original stack even
-  // when a cleanup subsequently calls another function.
-  for text in TRACE.split("\n") {
-    m = line(m, ir.synthetic(), text)
-  }
-  if p.operations.iter().any(fn(op: ir.Operation) { op.item.name == "$dbg" }) {
-    for (id, a) in p.adts.iter().enumerate() {
-      m = line(m, a.item.span, debug_adt(id, a))
-    }
-  }
-  for (id, f) in p.functions.iter().enumerate() {
-    if f.declaration.is_some() {
-      continue
-    }
-    let mut ts: Map[Int, ir.Ty] = Map.new()
-    for b in f.blocks {
-      for d in b.params {
-        ts = ts.insert(d.id, d.ty)
-      }
-      for i in b.instructions {
-        ts = ts.insert(i.result.id, i.result.ty)
-      }
-    }
-    m = function(Emitter { p, f, types: ts }, m, id)?
-  }
+  let mut m = functions(p, false)?
   for k in 0..<pkg.roots {
     let f = pkg.functions[k]
     let full = f.name
@@ -803,4 +797,96 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   let fast = generate(sources, sources, "main.mjs", 0, "").unwrap()
   assert fast.0 != plain.0
   assert fast.0.contains("42n")
+}
+
+// ADR 0340. Only a verified, reachable user main is a WebGPU entry point.
+// Both emitters share the scalar runtime, AD tape and scientific intrinsics.
+pub fn web_entry(p: ir.Program) -> Result[Int, resolve.Problem] {
+  for (id, f) in p.functions.iter().enumerate() {
+    if ["main", "@::main"].contains(f.signature.item.name) && f.signature.params.is_empty() {
+      return Ok(id)
+    }
+  }
+  Err(reject(unsupported(ir.synthetic(), "WebGPU requires main()")))
+}
+
+pub fn web_program(p: ir.Program) -> Result[String, resolve.Problem] {
+  let entry = web_entry(p)?
+  let m = functions(p, true).map_err(reject)?
+  Ok(m.code + "function webEntry(ctx) { return $f" + ir.index_text(entry) + "(ctx); }\n")
+}
+
+fn functions(p: ir.Program, webgpu: Bool) -> Result[Module, Unsupported] {
+  let mut m = preamble(p)
+  for (id, f) in p.functions.iter().enumerate() {
+    if f.declaration.is_some() {
+      continue
+    }
+    m = function(emitter(p, f, webgpu), m, id)?
+  }
+  Ok(m)
+}
+
+// WasmGC keeps its SSA registers in a GC array. Its companion ESM uses
+// the same statically compiled expressions with an accessor for that array.
+pub struct WebFrame {
+  pub init: String,
+  pub expressions: Array[Array[String]],
+  pub exits: Array[Array[String]],
+}
+
+pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Problem] {
+  let e = emitter(p, f, true)
+  let empty = Module { code: "", positions: [], exports: [], main: None }
+  let mut expressions: Array[Array[String]] = []
+  let mut exits: Array[Array[String]] = []
+  for b in f.blocks {
+    let mut ops: Array[String] = []
+    for i in b.instructions {
+      ops = ops.push(expr(e, i).map_err(reject)?)
+    }
+    expressions = expressions.push(ops)
+    let t = b.terminator.unwrap()
+    let transfer = fn(to: ir.Edge, prefix: String) {
+      copy(e, empty, t.span, to.target, prefix + list(to.args)).code
+    }
+    let mut end: Array[String] = []
+    match t.kind {
+      ir.Exit.Jump(to) => { end = [transfer(to, "")] },
+      ir.Exit.TailJump(to) => { end = [transfer(to, "")] },
+      ir.Exit.Branch(x, yes, no) => { end = ["return " + v(x), transfer(yes, ""), transfer(no, "")] },
+      ir.Exit.Switch(x, cases, other) => {
+        for c in cases {
+          end = end.push("return " + v(x) + ".tag===" + tag(e, type_of(e, x), c.variant)).push(transfer(c.edge, "..." + v(x) + ".fields,"))
+        }
+        if let Some(to) = other { end = end.push(transfer(to, "")) }
+      },
+      ir.Exit.Trap(code, message) => { end = ["fail(" + site(t.span) + "," + quote(code) + "," + quote(message) + ")"] },
+      _ => {},
+    }
+    exits = exits.push(end)
+  }
+  Ok(WebFrame { init: copy(e, empty, f.signature.item.span, 0, "...args").code, expressions, exits })
+}
+
+pub fn preamble(p: ir.Program) -> Module {
+  let mut m = Module { code: "", positions: [], exports: [], main: None }
+  // A single helper shared by all frames. Preserve the original stack even
+  // when a cleanup subsequently calls another function.
+  for text in TRACE.split("\n") {
+    m = line(m, ir.synthetic(), text)
+  }
+  if p.operations.iter().any(fn(op: ir.Operation) { op.item.name == "$dbg" }) {
+    for (id, a) in p.adts.iter().enumerate() {
+      m = line(m, a.item.span, debug_adt(id, a))
+    }
+  }
+  m
+}
+
+@test fn web_helpers_are_only_used_in_the_worker() {
+  let sources = [("@", "fn main() effects { Console } { println(1.25) }")]
+  let p = lower.native_user(sources, []).unwrap()
+  assert functions(p, false).is_err()
+  assert web_program(p).unwrap().contains("webFloat(")
 }

@@ -35,8 +35,6 @@ mod local_packages;
 mod local_views;
 #[path = "native_fastpath.rs"]
 mod native_fastpath;
-#[path = "neural.rs"]
-mod neural;
 #[path = "notebook.rs"]
 mod notebook;
 #[path = "phase0_combinators.rs"]

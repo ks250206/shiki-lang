@@ -3,12 +3,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from candidate import pack
-from cleanroom_e2e import (EXE, ROOT, RUST, WINDOWS, environment, frame, rust_free,
+from cleanroom_e2e import (EXE, ROOT, RUST, WINDOWS, environment, frame, gpu_result, rust_free,
                            unpack, verify_lsp)
 
 
@@ -71,6 +72,20 @@ class Cleanroom(unittest.TestCase):
         pack(path, {**files, "../escape": b"", "manifest.json": json.dumps(manifest).encode()})
         with self.assertRaisesRegex(ValueError, "unsafe"):
             unpack(path, self.work, None)
+
+    def test_gpu_execution_requires_cpu_parity_or_an_adapter_error(self):
+        def result(code, stdout=b"", reason="no compatible WebGPU adapter: disabled"):
+            return subprocess.CompletedProcess([], code, stdout, json.dumps(
+                {"code": "SHK-B002", "message": reason}).encode())
+
+        self.assertTrue(gpu_result(result(0, b"42\n"), b"42\n"))
+        self.assertFalse(gpu_result(result(1), b"42\n", disabled=True))
+        self.assertFalse(gpu_result(result(1, reason="no compatible WebGPU adapter: none"), b"42\n"))
+        for failure in (result(0, b"4\n"), result(-11), result(1, b"partial"), result(1, reason="shader")):
+            with self.assertRaises(ValueError):
+                gpu_result(failure, b"42\n")
+        with self.assertRaises(ValueError):
+            gpu_result(result(0, b"42\n"), b"42\n", disabled=True)
 
     def test_lsp(self):
         caps = dict(hoverProvider=True, definitionProvider=True, completionProvider={},

@@ -12,6 +12,25 @@ use shiki_syntax::{Diagnostic, Fallible, Span};
 pub struct Executable {
     vm: crate::eval::CoreVm,
     names: Vec<String>,
+    entry_results: Vec<EntryResult>,
+}
+
+enum EntryResult {
+    Result,
+    Option,
+    Other,
+}
+
+fn entry_result(adts: &[super::Adt], ty: &IrTy) -> EntryResult {
+    let IrTy::Adt(id, args) = ty else {
+        return EntryResult::Other;
+    };
+    let adt = &adts[id.0];
+    match (adt.item.name.as_str(), args.as_slice()) {
+        ("Result", [_, _]) => EntryResult::Result,
+        ("Option", [_]) => EntryResult::Option,
+        _ => EntryResult::Other,
+    }
 }
 
 /// Compile verified Core IR to Phase 0 VM instructions. Pure: nothing runs.
@@ -28,6 +47,12 @@ pub fn compile_with_config(
             verified,
             config.is_enabled(super::opt::OptPass::BoundsCheckElim),
         )?,
+        entry_results: verified
+            .program()
+            .functions
+            .iter()
+            .map(|f| entry_result(&verified.program().adts, &f.signature.result))
+            .collect(),
         names: verified
             .program()
             .functions
@@ -74,10 +99,29 @@ impl Executable {
     ) -> Fallible<Literal> {
         Ok(match self.run(f, args, out)? {
             crate::value::Value::Lit(shiki_syntax::Literal::Int(i)) => Literal::Int(i),
+            crate::value::Value::Lit(shiki_syntax::Literal::Float(x)) => Literal::F64(x.to_bits()),
             crate::value::Value::Lit(shiki_syntax::Literal::Char(c)) => Literal::Char(c),
             crate::value::Value::Lit(shiki_syntax::Literal::Bool(b)) => Literal::Bool(b),
             _ => Literal::Unit,
         })
+    }
+
+    /// Execute a verified synchronous entry, preserving the CLI contract
+    /// for a failed Result or Option returned by main (ADR 0114).
+    pub fn run_entry(&self, f: FnId, span: Span) -> Fallible<()> {
+        use crate::value::Value;
+        let Value::Variant(tag, fields, _) = self.run(f, &[], &mut stdio)? else {
+            return Ok(());
+        };
+        match (&self.entry_results[f.0], tag.as_str(), fields.as_ref()) {
+            (EntryResult::Result, "Err", [err]) => {
+                Err(Diagnostic::new("SHK-R011", span, err.to_string()))
+            }
+            (EntryResult::Option, "None", []) => {
+                Err(Diagnostic::new("SHK-R011", span, "main returned None"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Call `f` and show its value as `println` shows it on the evaluator:
@@ -86,7 +130,7 @@ impl Executable {
         Ok(self.run(f, args, &mut stdio)?.to_string())
     }
 
-    fn run(
+    pub(super) fn run(
         &self,
         f: FnId,
         args: &[Literal],
@@ -105,6 +149,7 @@ impl Executable {
                     (t, a),
                     (IrTy::Unit, Literal::Unit)
                         | (IrTy::Int, Literal::Int(_))
+                        | (IrTy::F64, Literal::F64(_))
                         | (IrTy::Bool, Literal::Bool(_))
                         | (IrTy::Char, Literal::Char(_))
                 )

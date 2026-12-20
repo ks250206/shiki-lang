@@ -388,7 +388,7 @@ fn denied_permissions_and_unsupported_run_options_say_what_to_pass() {
     for (args, message) in [
         (
             vec!["run", file, "--target", "wasm", "--", "a", "b"],
-            "error: program arguments after -- are only supported by the interpreter, js and native targets\n",
+            "error: program arguments after -- are only supported by the interpreter, js, native and wasip2 targets\n",
         ),
         (
             vec!["run", file, "--stdin", "--target", "native"],
@@ -756,7 +756,6 @@ fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
             t["name"].as_str().unwrap().to_owned()
         })
         .collect();
-    // component and browser builds need wasm32-unknown-unknown too.
     assert_eq!(
         names,
         [
@@ -769,7 +768,6 @@ fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
             },
             "node",
             "wasmtime",
-            "wasm32-unknown-unknown"
         ]
     );
     assert!(!report["features"].as_array().unwrap().is_empty());

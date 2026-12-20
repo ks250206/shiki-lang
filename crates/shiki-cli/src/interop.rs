@@ -15,7 +15,6 @@ use adt::*;
 mod csharp;
 mod direct;
 mod native;
-mod wasm;
 
 fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("SHK-B001", span, message)
@@ -164,14 +163,10 @@ fn library(checked: &Checked<'_>) -> Fallible<String> {
 }
 
 // Use only compiler-owned sources, never a consumer's manifest or build scripts.
-fn compile(source: &str, wasm: bool) -> Fallible<Vec<u8>> {
+fn compile(source: &str) -> Fallible<Vec<u8>> {
     let dir = tempfile::tempdir().map_err(error)?;
     let path = dir.path();
-    let ext = if wasm {
-        "wasm"
-    } else {
-        std::env::consts::DLL_EXTENSION
-    };
+    let ext = std::env::consts::DLL_EXTENSION;
     let artifact = path.join("library").with_extension(ext);
     fs::write(path.join("library.rs"), source).map_err(error)?;
     let mut rustc = Command::new("rustc");
@@ -185,15 +180,7 @@ fn compile(source: &str, wasm: bool) -> Fallible<Vec<u8>> {
             "--remap-path-prefix",
         ])
         .arg(format!("{}=/shiki", path.display()));
-    if wasm {
-        rustc.args([
-            "--target=wasm32-unknown-unknown",
-            "-Cpanic=abort",
-            "-Clink-arg=-zstack-size=16777216",
-        ]);
-    } else {
-        rustc.arg("-Cpanic=unwind");
-    }
+    rustc.arg("-Cpanic=unwind");
     let result = rustc.arg("-o").arg(&artifact).output().map_err(error)?;
     if !result.status.success() {
         return Err(error(format!(
@@ -231,9 +218,6 @@ pub fn build(
     json: bool,
 ) -> Fallible<()> {
     let ext = match (target, bindings) {
-        ("wit", None) => "wit",
-        ("component", None) => "component.wasm",
-        ("browser", None) => "mjs",
         ("native", Some("python")) => "py",
         ("native", Some("rust")) => "rs",
         ("native", Some("csharp")) => "cs",
@@ -258,7 +242,7 @@ pub fn build(
     let (bytes, sidecar) = match bindings {
         Some("csharp") => csharp::build(checked, &api, &path)?,
         Some(language) => native::build(checked, &api, language == "python")?,
-        None => wasm::build(checked, &api, target)?,
+        None => unreachable!(),
     };
     // Content-addressed sidecars let an existing loader keep using its matching
     // binary until the replacement loader has been completely written.
@@ -290,4 +274,65 @@ type Artifact = (Vec<u8>, Option<(String, Vec<u8>)>);
 
 fn binary_name(bytes: &[u8], extension: &str) -> String {
     format!("shiki-{:x}.{extension}", Sha256::digest(bytes))
+}
+
+// A source checkout interprets the same two Shiki passes. No consumer
+// manifest or compiler process is involved in the embedded Stage 2 path.
+pub fn component(
+    sources: &[(String, String)],
+    input: &Path,
+    target: &str,
+    output: Option<&str>,
+    json: bool,
+) -> Fallible<()> {
+    use crate::backend::{emit_snapshot, source_emitter};
+    use shiki_compiler::compiler_host::{PRELUDE, component};
+    let ext = match target {
+        "wit" => "wit",
+        "browser" => "mjs",
+        _ => "component.wasm",
+    };
+    let path = output.map_or_else(|| input.with_extension(ext), Into::into);
+    if path == input {
+        return Err(error("refusing to overwrite source"));
+    }
+    crate::pipeline::enter_direct("build", target);
+    // Preserve the loader's qualified names, including implicit modules,
+    // and the original text before host-only source transformations.
+    let mut fields = Vec::new();
+    for (key, source) in sources {
+        if source.contains('\0') {
+            return Err(error("invalid library source"));
+        }
+        let (name, local) = key.split_once('\0').unwrap_or((key, ""));
+        fields.extend([name, local, source]);
+    }
+    let snapshot = fields.join("\0");
+    let emit = |stage: &str, data: &str| {
+        let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
+        emit_snapshot(command, data)
+    };
+    let description = emit("emit-wit", &snapshot)?;
+    let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
+    let hex = if target == "wit" {
+        String::new()
+    } else {
+        let layout = component::layout(&description).map_err(invalid)?;
+        emit(
+            "emit-component",
+            &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+        )?
+    };
+    print!(
+        "{}",
+        component::publish_library(
+            target,
+            path.to_str().ok_or_else(|| error("invalid library path"))?,
+            &description,
+            &hex,
+            json
+        )
+        .map_err(if target == "wit" { invalid } else { error })?
+    );
+    Ok(())
 }

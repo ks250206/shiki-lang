@@ -237,3 +237,241 @@ fn main() -> Result[Unit,String] effects { Console } {
     })
     .unwrap();
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+fn shared_catalogue_validates_and_auto_layout_matches_web_bindings() {
+    use wgpu::naga::{
+        front::wgsl,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    let catalogue = shiki_interpreter::wgsl::catalogue();
+    assert_eq!(catalogue.len(), 58);
+    for (name, source) in catalogue {
+        let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(module.entry_points.len(), 1);
+        assert_eq!(module.entry_points[0].name, "kernel");
+        let entry = info.get_entry_point(0);
+        let mut bindings = Vec::new();
+        for (id, global) in module.global_variables.iter() {
+            if let Some(binding) = &global.binding
+                && !entry[id].is_empty()
+            {
+                assert_eq!(binding.group, 0);
+                bindings.push(binding.binding);
+            }
+        }
+        let op = name.rsplit('.').next().unwrap();
+        let binary = matches!(
+            op,
+            "Matmul"
+                | "AddBias"
+                | "AddRelu"
+                | "AddTanh"
+                | "Add"
+                | "Sub"
+                | "Mul"
+                | "RowMul"
+                | "Div"
+                | "SoftmaxGrad"
+                | "Attention"
+                | "Inference"
+        );
+        assert_eq!(
+            bindings,
+            if op.starts_with("MatmulBias") || op.starts_with("MulAdd") {
+                vec![0, 1, 2, 3]
+            } else if binary {
+                vec![0, 1, 2]
+            } else {
+                vec![0, 2]
+            },
+            "{name}"
+        );
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn executable(src: &str, disable: &str) -> shiki_interpreter::ir::Executable {
+    use shiki_interpreter::ir;
+    let ast = shiki_syntax::parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core(&checked).unwrap();
+    let config = ir::opt::OptConfig::from_disable_list(disable).unwrap();
+    let verified = ir::opt::verify_gpu(&mut core, &config).unwrap();
+    ir::compile_with_config(&verified, &config).unwrap()
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
+fn resident_fusion_observation_and_shared_inputs() {
+    use shiki_interpreter::gpu::{telemetry, with_device};
+    let source = r#"
+fn layer() -> Tensor[F32, 2, 2] {
+  let x = Tensor[F32, 2, 2]([1.0, -2.0, 3.0, 4.0])
+  let w = Tensor[F32, 2, 2]([1.0, 0.0, 0.0, 1.0])
+  let bias = Tensor[F32, 2]([1.0, -1.0])
+  let z = x.matmul(w).add_bias(bias).relu()
+  let y = (z * w + x).relu()
+  (y + w).tanh()
+}
+"#;
+    let fused = executable(source, "");
+    let plain = executable(source, "tensor_fusion");
+    with_device(|_| {
+        let entry = fused.function("layer").unwrap();
+        let result = fused.call_shown(entry, &[]).unwrap();
+        let stats = telemetry();
+        assert_eq!(stats.host_to_device_uploads, 3, "{stats:?}");
+        assert_eq!(stats.device_to_host_readbacks, 1);
+        assert_eq!(stats.kernel_dispatches, 3);
+        assert_eq!(stats.pipeline_compilations, 3);
+        assert_eq!(stats.live_device_buffers, 0);
+        assert_eq!(fused.call_shown(entry, &[]).unwrap(), result);
+        assert_eq!(telemetry().pipeline_compilations, 3);
+        assert_eq!(
+            plain
+                .call_shown(plain.function("layer").unwrap(), &[])
+                .unwrap(),
+            result
+        );
+        assert_eq!(telemetry().kernel_dispatches, 14);
+        assert_eq!(telemetry().device_to_host_readbacks, 3);
+        assert_eq!(telemetry().live_device_buffers, 0);
+        let s = r#"fn main() effects { Console } {
+  let x = Tensor[F32, 2]([1.0, -2.0])
+  let y = (x + x).relu()
+  let z = y
+  println(y.shape())
+  println(y.data())
+  println(z)
+  println(y == Tensor[F32, 2]([2.0, 0.0]))
+  println(x.data())
+}"#;
+        let before = telemetry();
+        let out = run(s);
+        assert!(out.contains("true") && out.ends_with("[1, -2]\n"), "{out}");
+        assert_eq!(
+            telemetry().device_to_host_readbacks - before.device_to_host_readbacks,
+            1
+        );
+        assert_eq!(telemetry().live_device_buffers, 0);
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
+fn training_and_trap_release_every_buffer() {
+    use shiki_interpreter::gpu::{telemetry, with_device};
+    let train = executable(
+        r#"
+fn loss(p: Tensor[F32, 2, 2]) -> F64 {
+  let b = Tensor[F32, 2]([1.0, -1.0])
+  let y = p.matmul(p).add_bias(b).relu()
+  (y * y).sum()
+}
+fn step() -> Result[Tensor[F32, 2, 2], String] {
+  let p = Tensor[F32, 2, 2]([1.0, 0.0, 0.0, 1.0])
+  p.grad(loss)
+}
+fn fail(i: Int) -> F64 {
+  let p = Tensor[F32, 2]([1.0, 2.0])
+  let y = p.relu()
+  let n = 1 / i
+  if n > 0 { y.sum() } else { 0.0 }
+}
+"#,
+        "",
+    );
+    let step = train.function("step").unwrap();
+    let fail = train.function("fail").unwrap();
+    let reference = train.call_shown(step, &[]).unwrap();
+    assert!(reference.starts_with("Ok("), "{reference}");
+    with_device(|_| {
+        for i in 0..210 {
+            assert_eq!(train.call_shown(step, &[]).unwrap(), reference);
+            assert_eq!(telemetry().live_device_buffers, 0, "iteration {i}");
+            assert!(
+                train
+                    .call(fail, &[shiki_interpreter::ir::Literal::Int(0)])
+                    .is_err()
+            );
+            assert_eq!(telemetry().live_device_buffers, 0, "trap {i}");
+        }
+        assert!(telemetry().kernel_dispatches >= 420);
+        assert!(telemetry().pipeline_compilations < 20);
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_rewrites_preserve_cpu_results_and_shared_producers() {
+    let source = ROUNDING_CASES;
+    for dtype in ["F32", "F64"] {
+        let src = source.replace("F32", dtype);
+        let fused = executable(&src, "");
+        let plain = executable(&src, "fusion");
+        for name in ["shared", "dense", "rounded"] {
+            let actual = fused
+                .call_shown(fused.function(name).unwrap(), &[])
+                .unwrap();
+            let expected = plain
+                .call_shown(plain.function(name).unwrap(), &[])
+                .unwrap();
+            assert_eq!(actual, expected, "{dtype} {name}");
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+const ROUNDING_CASES: &str = r#"
+fn shared() -> Tensor[F32, 2] {
+  let a = Tensor[F32, 2]([1.0, -2.0])
+  let b = a * a
+  let c = b + a
+  c.relu() + b
+}
+fn dense() -> Tensor[F32, 2, 2] {
+  let a = Tensor[F32, 2, 2]([1.0, 2.0, 3.0, -4.0])
+  let b = Tensor[F32, 2]([1.0, -1.0])
+  a.matmul(a).add_bias(b).tanh()
+}
+fn rounded() -> Tensor[F32, 1] {
+  let a = Tensor[F32, 1]([1.0000001192092896])
+  let c = Tensor[F32, 1]([-1.000000238418579])
+  a * a + c
+}
+"#;
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a WebGPU adapter, including software Vulkan in CI"]
+fn fused_product_rounds_before_addition_on_device() {
+    shiki_interpreter::gpu::with_device(|_| {
+        for dtype in ["F32", "F64"] {
+            if dtype == "F64" && std::env::var_os("SHIKI_REQUIRE_GPU_F64").is_none() {
+                continue;
+            }
+            let src = ROUNDING_CASES.replace("F32", dtype);
+            let fused = executable(&src, "");
+            let plain = executable(&src, "tensor_fusion");
+            for name in ["rounded", "dense", "shared"] {
+                let actual = fused
+                    .call_shown(fused.function(name).unwrap(), &[])
+                    .unwrap();
+                let expected = plain
+                    .call_shown(plain.function(name).unwrap(), &[])
+                    .unwrap();
+                assert_eq!(actual, expected, "{dtype} {name}");
+            }
+        }
+    })
+    .unwrap()
+}

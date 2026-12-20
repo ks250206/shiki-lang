@@ -40,6 +40,10 @@ import std.bench
 shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
 shiki bench main.shiki --target interpreter,jit --baseline base.json
 shiki bench main.shiki --target native --warmup 5 --iterations 100
+shiki bench benchmarks/gpu/mlp.shiki --target gpu
+shiki bench benchmarks/gpu/chain.shiki --target cpu,gpu --format json
 ```
 
-Stage 1/2 time native calls in one process by default. Other targets and comparisons require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`.
+In v0.8.0, `cpu` selects the CPU Core VM. A GPU-enabled Stage 2 CLI can measure `gpu` and `cpu,gpu` offline. Each GPU iteration waits for completion, even when the result only goes to `bench.black_box`. Use `SHIKI_OPT_DISABLE=tensor_fusion` to time separate dispatches. Comparisons require code supported by every selected target. A missing GPU adapter reports `SHK-B002`.
+
+Stage 1/2 time native calls in one process by default. For a standalone stage binary, targets outside `native`, `cpu`, `gpu` and the CPU/GPU pair require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`.

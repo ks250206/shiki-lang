@@ -851,6 +851,10 @@ fn standard_files() -> Vec<String> {
             if path.is_dir() {
                 walk(&path, &format!("{prefix}.{stem}"), out);
             } else if path.extension().is_some_and(|ext| ext == "shiki") {
+                // The CLI appends this fragment to std.sync. It has no module of its own.
+                if prefix == "std" && stem == "sync_extensions" {
+                    continue;
+                }
                 out.push(format!("{prefix}.{stem}"));
             }
         }

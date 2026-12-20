@@ -264,6 +264,7 @@ pub fn ty(t: ir.Ty) -> String {
     ir.Ty.Array(e) => "Array[" + ty(e) + "]",
     ir.Ty.Slice(e) => "Slice[" + ty(e) + "]",
     ir.Ty.Function(ps, r, e) => "fn(" + list(ps) + ") -> " + ty(r) + " " + row(e),
+    ir.Ty.Tensor(d, axes) => "Tensor[" + d + ", " + axes.iter().map(fn(n: Int) { n.to_string() }).collect().join(", ") + "]",
     ir.Ty.Environment(f) => "env f" + ir.index_text(f),
   }
 }

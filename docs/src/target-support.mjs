@@ -3,7 +3,7 @@
 //   - crates/shiki-interpreter/src/backend.rs (native / wasm / runtime_features / lower_library)
 //   - crates/shiki-interpreter/src/standard.rs (runtime feature mapping & wasm crypto guard)
 //   - crates/shiki-cli/src/backend/javascript/lower.rs (JS / TS backend lowering)
-//   - crates/shiki-cli/src/interop.rs (browser / component / Python / Rust / C# bindings)
+//   - compiler/component.shiki and crates/shiki-cli/src/interop/wasm.rs (typed Wasm libraries)
 //   - crates/shiki-syntax/std/*.shiki (transitive imports and host/builtin calls)
 
 export const TARGET_COLUMNS = [
@@ -26,10 +26,16 @@ export const TARGET_COLUMNS = [
     flag: '--target wasm',
   },
   {
+    id: 'wasip2',
+    label: { ja: 'WASI 0.2 コンポーネント', en: 'WASI 0.2 component' },
+    short: { ja: 'WASI P2', en: 'WASI P2' },
+    flag: '--target wasip2',
+  },
+  {
     id: 'wasm_gc',
     label: { ja: 'Wasm-GC', en: 'Wasm-GC' },
     short: { ja: 'Wasm-GC', en: 'Wasm-GC' },
-    flag: '—',
+    flag: '--target wasm-gc',
   },
   {
     id: 'js',
@@ -53,14 +59,14 @@ export const TARGET_COLUMNS = [
 
 const WASM_GC_NO = {
   status: 'no',
-  ja: '未対応（Shiki は線形メモリ WASI Preview 1 / Component Model を対象とします）',
-  en: 'Unsupported (Shiki targets linear-memory WASI Preview 1 & Component Model)',
+  ja: 'Wasm-GC の対応範囲外',
+  en: 'Outside the supported Wasm-GC subset',
 }
 
 const NO_CARGO_LIB = (feat) => ({
   status: 'no',
-  ja: `未対応（ライブラリ出力 --target browser / component / FFI は Cargo ランタイム機能 ${feat} を含むモジュールを拒否します）`,
-  en: `Unsupported (library exports --target browser / component / FFI reject Cargo runtime feature ${feat})`,
+  ja: `未対応（Wasm ライブラリに ${feat} プロバイダはありません）`,
+  en: `Unsupported (Wasm libraries have no ${feat} provider)`,
 })
 
 function full(ja, en) {
@@ -82,7 +88,7 @@ function purePortable(extra = {}) {
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（ESM / TypeScript 型生成対応）', 'Full support (ESM & TypeScript bindings)'),
     playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
-    browser: full('完全対応（--target browser / component / FFI 出力可）', 'Full support (--target browser / component / FFI)'),
+    browser: partial('一部対応（ホスト呼び出しのない Core と WIT 境界型）', 'Partial (freestanding Core and WIT boundary types)'),
     ...extra,
   }
 }
@@ -96,7 +102,7 @@ function bundledPortable(extra = {}) {
     wasm_gc: WASM_GC_NO,
     js: full('完全対応（JS ランタイムに同梱）', 'Full support (bundled in JS runtime)'),
     playground: full('完全対応（Playground で実行可能）', 'Full support (runs in Playground)'),
-    browser: full('完全対応（--target browser / component / FFI 出力可）', 'Full support (--target browser / component / FFI)'),
+    browser: no('未対応（組み込み Rust ランタイムが必要）', 'Unsupported (requires the bundled Rust runtime)'),
     ...extra,
   }
 }
@@ -195,7 +201,8 @@ const MODULE_OVERRIDES = {
     js: partial('一部対応（回帰・指標は動作。fit_classifier は Cnn.softmax_fit を使うため JS 未対応）', 'Partial (regression & metrics work; fit_classifier uses Cnn.softmax_fit which is unsupported on JS)'),
   }),
   ai: bundledPortable({
-    js: partial('一部対応（quantize_i8 / logits / logits_i8 と純粋ヘルパーは動作。Ai.multi_head は JS 未実装）', 'Partial (quantize_i8 / logits / logits_i8 & pure helpers work; Ai.multi_head unsupported on JS)'),
+    js: partial('量子化と logits に対応。multi_head の実行には --webgpu が必要', 'Quantization and logits supported. Use --webgpu for multi_head.'),
+    wasm_gc: partial('--webgpu で multi_head・logits・INT8 推論に対応', 'Use --webgpu for multi_head, logits and INT8 inference.'),
   }),
   // WebFormat is std.webformat, one Shiki implementation for every target (ADR 0291).
   url: purePortable(),
@@ -283,7 +290,7 @@ const MODULE_OVERRIDES = {
   crypto: {
     interpreter: full('完全対応（Random.bytes を使う鍵・ノンス生成は --policy random:true 要）', 'Full support (key/nonce generation via Random.bytes requires policy random:true)'),
     native: full('完全対応（同梱: crypto）', 'Full support (bundled: crypto)'),
-    wasm: no('未対応（WASM ビルドでは std.crypto はネイティブ処理系を要求します）', 'Unsupported (WASM builds reject std.crypto and require native runtime)'),
+    wasm: partial('一部対応（直接出力で同梱の暗号プロバイダを使用）', 'Partial (bundled crypto provider on the direct backend)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（crypto.mjs で暗号プリミティブは動作。Random.bytes は非対応のため呼び出し側で鍵/ノンスを渡す）', 'Partial (crypto primitives work via crypto.mjs; Random.bytes unsupported so pass keys/nonces explicitly)'),
     playground: no('未対応（ブラウザ WASM ビルドでは std.crypto は利用不可）', 'Unsupported (std.crypto is disabled in the browser WASM build)'),
@@ -327,7 +334,7 @@ const MODULE_OVERRIDES = {
   fs: {
     interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
     native: full('完全対応（--policy 必須・同梱: files）', 'Full support (requires --policy & bundled: files)'),
-    wasm: no('未対応（WASI モジュールはホスト FS にアクセスしません）', 'Unsupported (WASI builds do not access host filesystem)'),
+    wasm: partial('一部対応（直接出力で許可したルートのみ）', 'Partial (granted roots on the direct backend)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob unsupported)'),
     playground: no('未対応（ブラウザ Playground にはホスト FS なし）', 'Unsupported (no host filesystem in Playground)'),
@@ -336,7 +343,7 @@ const MODULE_OVERRIDES = {
   env: {
     interpreter: full('完全対応（--policy の environment 権限必須）', 'Full support (requires environment grant in --policy)'),
     native: full('完全対応（--policy 必須・同梱: environment）', 'Full support (requires --policy & bundled: environment)'),
-    wasm: no('未対応（WASI モジュールはホスト環境変数を読めません）', 'Unsupported (WASI builds cannot read host env vars)'),
+    wasm: partial('一部対応（直接出力で許可した名前の Env.get）', 'Partial (Env.get for granted names on the direct backend)'),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（effect Environment は JS ターゲット未実装）', 'Unsupported (effect Environment is not lowered to JS)'),
     playground: no('未対応（ブラウザ Playground に環境変数なし）', 'Unsupported (no host env vars in Playground)'),
@@ -347,7 +354,7 @@ const MODULE_OVERRIDES = {
   cli: {
     interpreter: full('完全対応（型付き引数解析 cli.parse・補完・終了コード）', 'Full support (typed arg parsing cli.parse, completions, exit codes)'),
     native: partial('一部対応（Cli.args / stderr / exit は対応。cli.parse はインタプリタ専用: ADR 0209）', 'Partial (Cli.args / stderr / exit work; cli.parse is interpreter-only per ADR 0209)'),
-    wasm: no('未対応', 'Unsupported'),
+    wasm: partial('一部対応（直接出力の引数・標準入出力・終了状態）', 'Partial (arguments, standard streams and exit on the direct backend)'),
     wasm_gc: WASM_GC_NO,
     js: partial('一部対応（Node.js で Cli.args のみ。cli.parse は未実装）', 'Partial (Node.js Cli.args only; cli.parse unsupported)'),
     playground: no('未対応', 'Unsupported'),
@@ -397,20 +404,41 @@ const MODULE_OVERRIDES = {
   scpi: protocolModule('SCPI'),
 }
 
+// Direct commands have no bundled interpreter fallback. A module can
+// use the operations that the Core emitter and its provider facades lower.
+const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）', 'Partial (directly supported Core operations)')
+const COMMAND_MODULES = {
+  net: no('std.net の代わりに Dns.resolve、Tcp.exchange、Udp の組み込み操作を直接呼び出します', 'Use the Dns.resolve, Tcp.exchange and Udp builtins directly. The std.net wrappers are unavailable.'),
+  http: partial('一部対応（Request・Response・ヘッダー・HTTP ハンドラー）', 'Partial (Request, Response, headers and HTTP handlers)'),
+  fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除）', 'Partial (read, create, list, rename and remove under granted roots)'),
+  env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
+  cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
+  crypto: partial('一部対応（同梱の暗号プロバイダ）', 'Partial (bundled crypto provider)'),
+}
+
 export function moduleTargetSupport(slug) {
-  return MODULE_OVERRIDES[slug] ?? purePortable()
+  const support = MODULE_OVERRIDES[slug] ?? purePortable()
+  const wasip2 = COMMAND_MODULES[slug] ?? (support.wasm.status === 'no' ? support.wasm : DIRECT_WASI)
+  return { ...support, wasip2 }
 }
 
 export function builtinTargetSupport(typeName) {
+  const wasip2 = typeName === 'Tensor'
+    ? no('テンソルの GPU 実行には --target gpu または --webgpu を使います', 'Use --target gpu or --webgpu for GPU tensors.')
+    : DIRECT_WASI
+  return { ...builtinSupport(typeName), wasip2 }
+}
+
+function builtinSupport(typeName) {
   if (typeName === 'Tensor') {
     return {
       interpreter: full('完全対応（CPU / 自動微分対応）', 'Full support (CPU & autodiff)'),
       native: full('完全対応（BLAS / LLVM 最適化経路あり）', 'Full support (with optimized numeric kernels)'),
       wasm: full('完全対応（CPU WASI P1）', 'Full support (CPU WASI P1)'),
-      wasm_gc: WASM_GC_NO,
-      js: partial('一部対応（基本テンソル演算・自動微分に対応。一部線形代数/CNN/FFT 操作は非対応）', 'Partial (core tensor ops & autodiff; some linear/CNN/FFT ops unsupported)'),
+      wasm_gc: partial('--webgpu で行列積・要素演算・行集約・自動微分に対応', 'Use --webgpu for matmul, elementwise ops, row reductions and autodiff.'),
+      js: partial('基本演算・自動微分に対応。--webgpu で GPU 実行可。CNN・FFT などは対象外', 'Core tensor ops and autodiff, optionally with --webgpu. Excludes CNN and FFT.'),
       playground: full('完全対応（ブラウザ CPU Wasm で動作）', 'Full support (runs on browser CPU Wasm)'),
-      browser: full('完全対応（--target browser / component / FFI 出力可）', 'Full support (--target browser / component / FFI)'),
+      browser: no('未対応（Tensor は WIT 境界型の対象外）', 'Unsupported (Tensor has no WIT representation)'),
     }
   }
   if (typeName === 'Cell') {
@@ -420,7 +448,7 @@ export function builtinTargetSupport(typeName) {
       wasm: full('完全対応（State エフェクト）', 'Full support (State effect)'),
       js: full('完全対応（State エフェクト）', 'Full support (State effect)'),
       playground: full('完全対応（State エフェクト）', 'Full support (State effect)'),
-      browser: full('完全対応（State エフェクト・ライブラリ出力可）', 'Full support (State effect; library exportable)'),
+      browser: no('未対応（State は公開不可）', 'Unsupported (cannot export the State effect)'),
     })
   }
   return purePortable()

@@ -133,6 +133,7 @@ pub enum Ty {
   StrView,
   Function(Array[Ty], Ty, Effects),
   Environment(Int),
+  Tensor(String, Array[Int]),
 }
 
 pub struct Field {
@@ -366,7 +367,10 @@ pub fn behavior(op: Op) -> Behavior {
     Op.MakeDyn(_, _) => Behavior.Resource,
     // `trap.text` records the text of the trap that follows it.
     Op.Intrinsic(name, _) => {
-      if name == "trap.text" {
+      if name.starts_with("component.") {
+        return Behavior.Trap
+      }
+      if name == "trap.text" || scientific(name).is_some() {
         return Behavior.Effect
       }
       match intrinsic(name) {
@@ -376,6 +380,19 @@ pub fn behavior(op: Op) -> Behavior {
     },
     _ => Behavior.Total,
   }
+}
+
+// Private to the verified library -> WasmGC path. These never enter the
+// portable intrinsic table, text reader or Core interchange formats.
+pub fn component_integer(name: String) -> Option[(String, String)] {
+  let (width, op) = name.strip_prefix("component.")?.split_once(".")?
+  if !["I8", "U8", "I16", "U16", "I32", "U32", "U64", "I128", "U128"].contains(width) {
+    return None
+  }
+  if !["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "~", "neg"].contains(op) {
+    return None
+  }
+  Some((width, op))
 }
 
 // `Intrinsic` (ADR 0288): every primitive operation by its dump name, in
@@ -475,7 +492,76 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
   ]
 }
 
+// Public std wrappers are checked against these signatures. The Core
+// verifier uses the same types after substituting tuple and Result ADTs.
+pub fn scientific_signatures() -> Array[(String, String)] {
+  [
+    ("Linear.solve", "fn(Array[Int], Array[F64], Array[Int], Array[F64]) -> Result[Array[F64], String]"),
+    ("Linear.least_squares", "fn(Array[Int], Array[F64], Array[Int], Array[F64]) -> Result[Array[F64], String]"),
+    ("Cnn.batch", "fn(Int, Array[Int], Array[F64]) -> Result[Unit, String]"),
+    ("Cnn.initialize", "fn(Int, Array[Int], Array[Int], Int) -> Result[Array[F64], String]"),
+    ("Cnn.validate", "fn(Int, Array[Int], Array[Int], Array[F64]) -> Result[Unit, String]"),
+    ("Cnn.forward", "fn(Int, Array[Int], Array[Int], Array[F64], Array[F64]) -> Result[(Array[Int], Array[F64]), String]"),
+    ("Cnn.backward", "fn(Int, Array[Int], Array[Int], Array[F64], Array[F64], Array[Int]) -> Result[(F64, Array[F64], Array[F64]), String]"),
+    ("Cnn.backward_mse", "fn(Int, Array[Int], Array[Int], Array[F64], Array[F64], Array[F64]) -> Result[(F64, Array[F64], Array[F64]), String]"),
+    ("Cnn.train", "fn(Int, Array[Int], Array[Int], Array[F64], Array[F64], Array[Int], Array[F64], Array[Int], Array[Int], F64) -> Result[(Array[F64], Array[F64], Array[F64]), String]"),
+    ("Cnn.train_regression", "fn(Int, Array[Int], Array[Int], Array[F64], Array[F64], Array[F64], Array[F64], Array[F64], Array[Int], F64) -> Result[(Array[F64], Array[F64], Array[F64]), String]"),
+    ("Cnn.cross_entropy", "fn(Int, Array[Int], Array[F64], Array[Int]) -> Result[(F64, Array[F64]), String]"),
+    ("Cnn.onnx", "fn(Int, Array[Int]) -> Result[(Array[Int], Array[Int], Array[F64], Int), String]"),
+    ("Ai.quantize_i8", "fn(Array[F64]) -> Result[(Array[Int], F64), String]"),
+    ("Ai.multi_head", "fn(Array[F64], Array[F64], Array[F64], Int, Int, Int, Bool) -> Result[Array[F64], String]"),
+    ("Ai.logits", "fn(Array[F64], Array[F64], Int, Int, Array[Int]) -> Result[Array[F64], String]"),
+    ("Ai.logits_i8", "fn(Array[Int], Array[Int], Int, Int, Array[Int], F64, F64) -> Result[Array[F64], String]"),
+    ("Safetensors.save_cnn", "fn(String, Array[F64]) -> Result[Array[Int], String]"),
+    ("Safetensors.load_cnn", "fn(Array[Int]) -> Result[(String, Array[F64]), String]"),
+    ("Safetensors.load", "fn(Array[Int], String) -> Result[(String, Array[Int], Array[F64]), String]"),
+    ("Random.uniform", "fn(Int, Int) -> Result[Array[F64], String]"),
+    ("Random.integers", "fn(Int, Int, Int, Int) -> Result[Array[Int], String]"),
+    ("Random.normal", "fn(Int, Int, F64, F64) -> Result[Array[F64], String]"),
+    ("Random.bernoulli", "fn(Int, Int, F64) -> Result[Array[Bool], String]"),
+    ("Random.sample_indices", "fn(Int, Int, Int) -> Result[Array[Int], String]"),
+    ("Random.next_u64", "fn(Int) -> Result[(Int, Int), String]"),
+    ("Random.next_f64", "fn(Int) -> Result[(F64, Int), String]"),
+    ("Random.next_int", "fn(Int, Int, Int) -> Result[(Int, Int), String]"),
+    ("Random.next_range", "fn(Int, F64, F64) -> Result[(F64, Int), String]"),
+    ("Random.next_normal", "fn(Int, F64, F64) -> Result[(F64, Int), String]"),
+    ("Random.next_bernoulli", "fn(Int, F64) -> Result[(Bool, Int), String]"),
+    ("Random.next_exponential", "fn(Int, F64) -> Result[(F64, Int), String]"),
+    ("Random.next_poisson", "fn(Int, F64) -> Result[(Int, Int), String]"),
+    ("Random.next_weighted", "fn(Int, Array[F64]) -> Result[(Int, Int), String]"),
+    ("Random.fill_uniform", "fn(Int, Int) -> Result[(Array[F64], Int), String]"),
+    ("Random.fill_integers", "fn(Int, Int, Int, Int) -> Result[(Array[Int], Int), String]"),
+    ("Random.fill_normal", "fn(Int, Int, F64, F64) -> Result[(Array[F64], Int), String]"),
+    ("Random.fill_bernoulli", "fn(Int, Int, F64) -> Result[(Array[Bool], Int), String]"),
+    ("Random.fill_exponential", "fn(Int, Int, F64) -> Result[(Array[F64], Int), String]"),
+    ("Random.fill_poisson", "fn(Int, Int, F64) -> Result[(Array[Int], Int), String]"),
+    ("Random.fill_weighted", "fn(Int, Int, Array[F64]) -> Result[(Array[Int], Int), String]"),
+    ("Random.fill_sample_indices", "fn(Int, Int, Int) -> Result[(Array[Int], Int), String]"),
+  ]
+}
+
+// Dependent signatures include dimensions, tuple layouts and callback rows.
+pub fn scientific(name: String) -> Option[Int] {
+  match name {
+    "tensor.add_relu" | "tensor.add_tanh" => Some(2),
+    "tensor.matmul_bias" | "tensor.matmul_bias_relu" | "tensor.matmul_bias_tanh" | "tensor.mul_add" | "tensor.mul_add_relu" => Some(3),
+    "tensor.zeros" | "tensor.ones" => Some(0),
+    "tensor.from_array" | "tensor.filled" | "tensor.reshape" | "tensor.item" | "tensor.data" | "tensor.shape" | "tensor.sum" | "tensor.max" | "tensor.mean" | "tensor.row_sum" | "tensor.row_mean" | "tensor.row_max" | "tensor.softmax" | "tensor.transpose" | "tensor.relu" | "tensor.tanh" | "tensor.exp" | "tensor.log" | "tensor.sqrt" | "tensor.stop_gradient" | "tensor.neg" | "Json.encode" | "Json.decode" | "Ai.quantize_i8" | "Safetensors.load_cnn" | "Random.next_u64" | "Random.next_f64" => Some(1),
+    "tensor.matmul" | "tensor.add_bias" | "tensor.map" | "tensor.add" | "tensor.sub" | "tensor.mul" | "tensor.div" | "tensor.least_squares" | "tensor.solve" | "ad.grad" | "ad.value_and_grad" | "ad.second_derivative" | "Cnn.onnx" | "Safetensors.save_cnn" | "Safetensors.load" | "Random.uniform" | "Random.next_bernoulli" | "Random.next_exponential" | "Random.next_poisson" | "Random.next_weighted" | "Random.fill_uniform" => Some(2),
+    "ad.hvp" | "Cnn.batch" | "Random.bernoulli" | "Random.sample_indices" | "Random.next_int" | "Random.next_range" | "Random.next_normal" | "Random.fill_bernoulli" | "Random.fill_exponential" | "Random.fill_poisson" | "Random.fill_weighted" | "Random.fill_sample_indices" => Some(3),
+    "Cnn.initialize" | "Cnn.validate" | "Cnn.cross_entropy" | "Random.integers" | "Random.normal" | "Random.fill_integers" | "Random.fill_normal" => Some(4),
+    "Cnn.forward" | "Ai.logits" => Some(5),
+    "Cnn.backward" | "Cnn.backward_mse" => Some(6),
+    "Ai.multi_head" | "Ai.logits_i8" => Some(7),
+    "Cnn.train" | "Cnn.train_regression" => Some(10),
+    _ => None,
+  }
+}
+
 pub fn intrinsic(name: String) -> Option[(Array[String], String, Bool)] {
+  if let Some(n) = scientific(name) {
+    return Some((Array.filled(n, "Dynamic"), "Dynamic", true))
+  }
   for (n, params, result, allocates) in intrinsics() {
     if n == name {
       return Some((params, result, allocates))
@@ -822,6 +908,16 @@ fn ty(ts: Array[Tok], i: Int) -> Result[(Ty, Int), String] {
     return Ok((Ty.F64, next))
   } else if w == "Char" {
     return Ok((Ty.Char, next))
+  } else if w == "Tensor" {
+    let (dtype, start) = word(ts, sym(ts, next, "[")?)?
+    let mut i = start
+    let mut dims: Array[Int] = []
+    while !is_sym(ts, i, "]") {
+      let (axis, pos) = number(ts, sym(ts, i, ",")?)?
+      dims = dims.push(axis)
+      i = pos
+    }
+    return Ok((Ty.Tensor(dtype, dims), i + 1))
   } else if w == "StrView" {
     return Ok((Ty.StrView, next))
   } else if w == "Array" || w == "Slice" {

@@ -63,6 +63,13 @@ fn ty(s: &str) -> IrTy {
             let (r, e) = rest.rsplit_once(" !").unwrap();
             IrTy::Function(types(ps), Box::new(ty(r)), row(&format!("!{e}")))
         }
+        _ if s.starts_with("Tensor[") => {
+            let mut parts = s[7..s.len() - 1].split(", ");
+            IrTy::Tensor(
+                parts.next().unwrap().into(),
+                parts.map(|n| n.parse().unwrap()).collect(),
+            )
+        }
         _ if s.starts_with("Array[") => IrTy::Array(Box::new(ty(&s[6..s.len() - 1]))),
         _ if s.starts_with("Slice[") => IrTy::Slice(Box::new(ty(&s[6..s.len() - 1]))),
         _ if s.starts_with('T') => IrTy::Param(TypeParamId(idx(s))),

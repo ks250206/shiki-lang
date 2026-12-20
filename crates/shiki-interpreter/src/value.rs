@@ -1333,6 +1333,18 @@ impl fmt::Display for Nested<'_> {
     }
 }
 
+/// The name prefix of the record ADT of a quantity, followed by the unit
+/// it prints (ADR 0288).
+pub const QUANTITY: &str = "@quantity:";
+
+fn write_magnitude(f: &mut fmt::Formatter<'_>, x: f64) -> fmt::Result {
+    if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
+        write!(f, "{x:e}")
+    } else {
+        write!(f, "{x}")
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1357,12 +1369,7 @@ impl Value {
                     Ok(())
                 }
                 shiki_syntax::Numeric::Quantity(unit) => {
-                    let x = d.values[0];
-                    if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
-                        write!(f, "{x:e}")?;
-                    } else {
-                        write!(f, "{x}")?;
-                    }
+                    write_magnitude(f, d.values[0])?;
                     // A ratio of like quantities is a plain number.
                     if unit.exponents == [0; 7] {
                         Ok(())
@@ -1504,7 +1511,7 @@ impl Value {
             }
             // A struct-like variant shows its hidden payload struct
             // `E@V` as `V { .. }` (ADR 0120).
-            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if name.rsplit("::").next().unwrap().contains('@')) => {
+            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if !name.starts_with(QUANTITY) && name.rsplit("::").next().unwrap().contains('@')) => {
                 args[0].fmt(f)
             }
             Self::Variant(tag, args, _) => {
@@ -1528,6 +1535,16 @@ impl Value {
                 f.write_str(exact_text(fields))
             }
             Self::Record(name, fields, _) => {
+                // Core represents a quantity by its SI value and a unit label (ADR 0288).
+                if let Some(unit) = name.strip_prefix(QUANTITY)
+                    && let Some(x) = fields.get("value").and_then(Self::float)
+                {
+                    write_magnitude(f, x)?;
+                    if !unit.is_empty() {
+                        write!(f, " {unit}")?;
+                    }
+                    return Ok(());
+                }
                 let name = name.rsplit("::").next().unwrap();
                 let name = name.rsplit('@').next().unwrap();
                 // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
@@ -2480,7 +2497,7 @@ impl Value {
             let one = shiki_syntax::Dimension::named("One").expect("unit One");
             let scalar = crate::science::Data {
                 spec: shiki_syntax::Numeric::Quantity(one),
-                values: vec![*x],
+                values: crate::science::storage(vec![*x]),
                 nodes: None,
             };
             return scalar.binary(op, d, span);

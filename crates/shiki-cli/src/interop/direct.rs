@@ -126,12 +126,12 @@ pub(super) fn compile_library(
 ) -> Fallible<Vec<u8>> {
     // Checked constructors must validate the incoming record before use.
     if defs.iter().any(|d| d.checked) || cfg!(target_endian = "big") {
-        return compile(rust, false);
+        return compile(rust);
     }
     let mut source = String::from(include_str!("direct.c"));
     for (i, f) in api.iter().enumerate() {
         let Some(code) = adapter(f, i, defs, cs) else {
-            return compile(rust, false);
+            return compile(rust);
         };
         source.push_str(&code);
     }

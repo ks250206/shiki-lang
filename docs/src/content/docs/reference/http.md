@@ -122,3 +122,35 @@ UDP は TCP の `network` とは別に、待受アドレスごとに通信相手
 ```
 
 `Https.get` は許可したアドレスへ直接接続し、`name` を証明書と照合します。DNS を使う場合も、名前解決だけでは新しい接続先は許可されません。[独自 CA と接続先を指定する例](../../guide/concurrency/)を参照してください。
+
+## WASI 0.2 の HTTP ハンドラー
+
+[`--target wasip2` でビルドする例](../../guide/http-server/) の公開関数 `handle(req: http.Request)` は、後ろに `scheme: String, authority: String` を追加できます。値がない場合は空文字列です。戻り値は `http.Response` または `Result[http.Response, String]` で、`Err` は本文のない 500 になります。ヘッダー値は UTF-8 です。アダプターはホストのメモリ制限内で最大 16 MiB の入力を蓄え、応答のバイト配列を最大 4096 バイトずつストリームに書き込みます。
+
+次の例ではポート 9000 で動く HTTP サーバーに、メソッド、クエリを含むパス、本文を転送します。元のヘッダーは転送しません。
+
+```shiki title="relay.shiki"
+import std.http
+
+pub async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let (status, headers, body) = await Http.request("127.0.0.1:9000", req.method, req.path, [], req.body)?
+  Ok(http.Response { status: status, headers: [], body: body })
+}
+```
+
+```json title="policy.json"
+{"network":["127.0.0.1:9000"]}
+```
+
+```sh
+shiki build relay.shiki --target wasip2 --policy policy.json -o relay.wasm
+wasmtime serve -S common --addr 127.0.0.1:8080 relay.wasm
+```
+
+外部通信には `await` と `Async`・`Network` の宣言が必要です。`build --policy` と `run --policy` は許可した送信先をゲストに埋め込みます。変更後は再ビルドしてください。指定しなければすべて拒否し、操作名に応じて `Err("permission denied: Http.request")` などを返します。
+
+- `Http.get(address, path)` は UTF-8 テキスト、`Http.request(address, method, path, headers, body)` と `Http.post(address, path, headers, body)` はステータス、ヘッダーの組、本文のバイト列を返します。平文 HTTP を使い、リダイレクトは追いません。HTTP 専用の `{"http":["api.example.org:80"]}` はホスト名とポートを完全一致で許可し、ホスト側の名前解決を信頼します。
+- `Tcp.exchange(address, text)` は最大 64 KiB を送って送信側を閉じ、EOF まで読みます。TCP と HTTP には `network` で数値の IP とポートを指定できます。`Dns.resolve(name, port)` はさらに `dns` に `"localhost"` などの名前が必要で、`network` にある宛先だけを返します。
+- `Udp.bind(address)`、`Udp.send_to(socket, peer, bytes)`、`Udp.recv_from(socket)`、`Udp.close(socket)` には `{"udp":[{"bind":"127.0.0.1:0","peers":["127.0.0.1:9001"]}]}` のように別の権限を与えます。ポート 0 は空きポートを選びます。インスタンスごとに同時に使えるソケットは 1 個です。許可していない相手からの受信は破棄します。
+
+ソケットは HTTP プロキシの標準インターフェースに含まれません。信頼できる成果物でソケットと DNS を使う場合は `wasmtime serve -S common,inherit-network,allow-ip-name-lookup` で有効にします。コマンドの場合は [ターゲットの対応範囲](../targets/) を参照してください。

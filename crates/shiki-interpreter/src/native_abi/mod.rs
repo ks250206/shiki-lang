@@ -383,7 +383,7 @@ impl Repr {
                     _ => Self::BoxedAdt,
                 }
             }
-            IrTy::Never | IrTy::Param(_) => return None,
+            IrTy::Tensor(..) | IrTy::Never | IrTy::Param(_) => return None,
         })
     }
 

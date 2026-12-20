@@ -230,9 +230,9 @@ fn re_execution_repeats_results_and_traps_exactly() {
 
 #[test]
 fn unsupported_programs_are_rejected_before_execution() {
-    // Lowering refuses what Core cannot hold (an F64) before anything
+    // Lowering refuses what Core cannot hold (a complex number) before anything
     // runs, even after a supported `Console` write (#468).
-    let src = "fn main() effects { Console } { println(1)\n println(1.5) }";
+    let src = "fn main() effects { Console } { println(1)\n println(Complex(1.5, 0.0)) }";
     let ast = parse(src).unwrap();
     assert!(prepare_main(&check(&ast).unwrap()).is_err());
     let missing = parse("fn f() -> Int { 1 }").unwrap();
@@ -499,4 +499,151 @@ fn unknown_function_ids_are_rejected_without_panicking() {
     let d = exe.call(FnId(99), &[]).unwrap_err();
     assert_eq!(d.code, "SHK-T001");
     assert!(d.message.contains("unknown function"), "{}", d.message);
+}
+
+#[test]
+fn tensor_shapes_and_callback_signatures_are_verified_before_execution() {
+    use intrinsic::Intrinsic as N;
+    let mut program = lowered(
+        r#"
+fn main() effects { Console } {
+  let x = Tensor[F32, 2]([1.0, 2.0])
+  println(x.grad(fn(t: Tensor[F32, 2]) { (t * t).sum() }))
+  let k = 2.0
+  println(3.0.hvp(fn(t: F64) { k * t * t * t }, 0.5))
+}
+"#,
+    );
+    let exe = compile(&verify(&program).unwrap()).unwrap();
+    let mut output = String::new();
+    exe.call_with(exe.function("main").unwrap(), &[], &mut |_, s| {
+        output.push_str(s);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(output, "Ok(Tensor[F32, 2] [2.0, 4.0])\nOk(18)\n");
+    let instr = |name| {
+        program
+            .functions
+            .iter()
+            .enumerate()
+            .find_map(|(f, fun)| {
+                fun.blocks.iter().enumerate().find_map(|(b, block)| {
+                    block
+                        .instructions
+                        .iter()
+                        .position(|i| matches!(&i.op, Op::Intrinsic(n,_) if *n==name))
+                        .map(|i| (f, b, i))
+                })
+            })
+            .unwrap()
+    };
+    let (f, b, i) = instr(N::AdGrad);
+    let (tf, tb, ti) = instr(N::TensorMul);
+    let swap_args = |p: &mut Program<core::Function>| {
+        let Op::Intrinsic(_, args) = &mut p.functions[f].blocks[b].instructions[i].op else {
+            unreachable!()
+        };
+        args.swap(0, 1);
+    };
+    swap_args(&mut program);
+    assert!(verify(&program).is_err());
+    swap_args(&mut program);
+    let result = &mut program.functions[tf].blocks[tb].instructions[ti].result;
+    result.ty = IrTy::Tensor("F32".into(), vec![1, 2]);
+    assert!(verify(&program).is_err());
+}
+
+#[test]
+fn f64_training_examples_complete_in_core_without_an_adapter() {
+    // Metal cannot execute F64 matmul. Exercise the complete training,
+    // least-squares and checkpoint paths on the same VM with CPU kernels.
+    for example in ["autodiff", "neural"] {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(example);
+        let source = std::fs::read_to_string(folder.join("main.shiki")).unwrap();
+        let ast = shiki_syntax::load_package_with(
+            &source,
+            &[prelude::MODULE.into()],
+            |_, s| (0, s.into()),
+            |_, module, _| match module {
+                prelude::MODULE => Ok(prelude::SOURCE.into()),
+                m if m.starts_with("std.") => Ok(shiki_syntax::standard_module(m).unwrap().into()),
+                _ => std::fs::read_to_string(folder.join(format!("{module}.shiki"))),
+            },
+        )
+        .unwrap();
+        let checked = check(&ast).unwrap();
+        let mut expected = vec![];
+        checked.run(&mut expected).unwrap();
+        let mut program = lower_reachable(&checked, &["main"]).unwrap();
+        let verified = opt::verify_native(&mut program, &opt::OptConfig::default()).unwrap();
+        let exe = compile(&verified).unwrap();
+        let mut actual = String::new();
+        exe.call_with(exe.function("@::main").unwrap(), &[], &mut |_, s| {
+            actual.push_str(s);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!actual.contains("Err("), "{actual}");
+        assert_eq!(actual.as_bytes(), expected, "{example}");
+    }
+}
+
+#[test]
+fn entry_checks_the_declared_return_type_before_interpreting_variant_tags() {
+    // Stage 0 reserves these spellings. Produce the same valid Core as
+    // Stage 2 by renaming the declared variant after lowering.
+    for (source, tag) in [
+        (
+            "enum MyRes { Bad, Good }\nfn entry() -> MyRes { MyRes.Bad }",
+            "Err",
+        ),
+        (
+            "enum Choice { Empty, Full(Int) }\nfn entry() -> Choice { Choice.Empty }",
+            "None",
+        ),
+        (
+            "enum Other { Bad(String) }\nfn entry() -> Other { Other.Bad(\"fine\") }",
+            "Err",
+        ),
+    ] {
+        let mut core = lowered(source);
+        let IrTy::Adt(id, _) = &core.functions[0].signature.result else {
+            panic!()
+        };
+        let Shape::Enum(variants) = &mut core.adts[id.0].shape else {
+            panic!()
+        };
+        variants[0].0.name = tag.into();
+        let exe = compile(&verify(&core).unwrap()).unwrap();
+        exe.run_entry(exe.function("entry").unwrap(), Span::default())
+            .unwrap();
+    }
+    for source in [
+        "fn main() -> Option[Int] { None }",
+        "fn main() -> Result[Int,Int] { Err(42) }",
+    ] {
+        let exe = executable(source);
+        let d = exe
+            .run_entry(exe.function("main").unwrap(), Span::default())
+            .unwrap_err();
+        assert_eq!(d.code, "SHK-R011");
+    }
+}
+
+#[test]
+fn core_displays_quantities_like_the_evaluator_even_in_variants() {
+    let src = "
+        fn resistance() -> Quantity[F64, Ohm] {
+            Quantity[F64, Volt](5.0) / Quantity[F64, Ampere](2.0)
+        }
+        fn tiny() -> Option[Quantity[F64, Volt]] { Some(Quantity[F64, Volt](1e-8)) }
+    ";
+    let exe = executable(src);
+    for name in ["resistance", "tiny"] {
+        let actual = exe.call_shown(exe.function(name).unwrap(), &[]).unwrap();
+        assert_eq!(actual, legacy_value(src, &format!("{name}()")));
+    }
 }
