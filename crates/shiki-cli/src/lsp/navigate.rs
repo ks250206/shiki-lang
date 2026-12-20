@@ -189,7 +189,7 @@ impl<'a> Index<'a> {
         for (file, (_, text)) in files.iter().enumerate() {
             let mut own = vec![];
             let mut public = vec![];
-            for i in shiki_syntax::parse_imports(text).unwrap_or_default() {
+            for i in crate::imports::parse_imports(text).unwrap_or_default() {
                 let target = module_file(file, &i.path)
                     .and_then(|uri| files.iter().position(|(u, _)| *u == uri));
                 public.extend(

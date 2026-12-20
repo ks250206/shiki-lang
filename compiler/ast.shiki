@@ -501,3 +501,16 @@ pub fn describe_program(program: Program) -> Array[String] {
 pub fn describe(program: Program) -> Array[String] {
   describe_tree(program.cst).concat(["--"]).concat(describe_program(program))
 }
+
+// ADR 0320. These constructors take the type parameters of their owner.
+pub fn constructor_arity(path: String) -> Int {
+  match path {
+    "Map.new" | "Map.from" | "SortedMap.new" | "SortedMap.from" | "EnumMap.filled" | "EnumMap.from_fn" => 2,
+    "Set.new" | "Set.from" | "SortedSet.new" | "SortedSet.from" | "Deque.new" | "Deque.from" => 1,
+    "EnumSet.empty" | "EnumSet.all" | "EnumSet.single" | "EnumSet.from_array" => 1,
+    "Array.filled" | "Array.from_fn" | "Cell.new" => 1,
+    "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => 1,
+    "BinaryHeap.new" | "BinaryHeap.min" | "BinaryHeap.max" | "BinaryHeap.min_by_key" | "BinaryHeap.max_by_key" => 1,
+    _ => 0,
+  }
+}

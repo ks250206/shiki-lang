@@ -16,8 +16,10 @@ pub(super) struct Adt {
     tags: Vec<String>,
 }
 
-pub(super) fn local(name: &str) -> &str {
-    name.rsplit("::").next().unwrap()
+pub(super) fn local(name: &str) -> String {
+    // A named enum payload is lowered to a hidden Owner@Case record.
+    // Use OwnerCase and let the usual ambiguity check catch collisions.
+    name.rsplit("::").next().unwrap().replace('@', "")
 }
 
 fn ident(name: &str, upper: bool) -> bool {
@@ -55,19 +57,24 @@ fn visit(
     }
     match ty {
         Ty::Int
+        | Ty::Fixed(_)
         | Ty::Bool
         | Ty::String
         | Ty::Char
         | Ty::F64
-        | Ty::Narrow(Dtype::F32)
+        | Ty::Narrow(Dtype::F32 | Dtype::F16 | Dtype::BF16)
         | Ty::Unit => Ok(()),
-        Ty::Array(t) | Ty::Option(t) => visit(checked, f, t, defs, stack, depth + 1),
-        Ty::Result(ok, err) => {
+        Ty::Named(n, ts) if n == TUPLE => ts
+            .iter()
+            .try_for_each(|t| visit(checked, f, t, defs, stack, depth + 1)),
+        Ty::Set(t) | Ty::Array(t) | Ty::Option(t) => visit(checked, f, t, defs, stack, depth + 1),
+        Ty::Map(ok, err) | Ty::Result(ok, err) => {
             visit(checked, f, ok, defs, stack, depth + 1)?;
             visit(checked, f, err, defs, stack, depth + 1)
         }
         Ty::Named(path, _) => {
             let name = local(path);
+            let name = name.as_str();
             if let Some(prev) = defs.iter().find(|d| d.name == name) {
                 return if prev.ty == *ty {
                     Ok(())
@@ -160,9 +167,10 @@ pub(super) fn emit_bridge(source: &mut String, adt: &Adt, wasm: bool) {
         AdtKind::Record(fields) => {
             let mut inputs = Vec::new();
             lift.push_str("Self {");
-            for (key, _) in fields {
+            for (key, t) in fields {
+                let m = marker(t);
                 let field = if adt.inner { "@inner" } else { key };
-                let input = format!("crate::Bridge::into_value(self.r#{key})");
+                let input = format!("crate::Bridge::<{m}>::into_value(self.r#{key})");
                 inputs.push(if adt.checked {
                     input
                 } else {
@@ -170,7 +178,7 @@ pub(super) fn emit_bridge(source: &mut String, adt: &Adt, wasm: bool) {
                 });
                 write!(
                     lift,
-                    "r#{key}: crate::Bridge::from_value(crate::field(value.clone(),{field:?})),"
+                    "r#{key}: crate::Bridge::<{m}>::from_value(crate::field(value.clone(),{field:?})),"
                 )
                 .unwrap();
             }
@@ -201,13 +209,19 @@ pub(super) fn emit_bridge(source: &mut String, adt: &Adt, wasm: bool) {
                     .collect::<Vec<_>>();
                 let values = args
                     .iter()
-                    .map(|a| format!("crate::Bridge::into_value({a})"))
+                    .zip(fields)
+                    .map(|(a, t)| format!("crate::Bridge::<{}>::into_value({a})", marker(t)))
                     .collect::<Vec<_>>()
                     .join(",");
                 let pat = enum_case(tag, args, wasm);
                 writeln!(lower,"Self::{pat} => crate::must(crate::V::variant({linked:?},vec![{values}],crate::Span::default())),").unwrap();
                 let args = (0..fields.len())
-                    .map(|i| format!("crate::Bridge::from_value(crate::part(&value,{i}).clone())"))
+                    .map(|i| {
+                        format!(
+                            "crate::Bridge::<{}>::from_value(crate::part(&value,{i}).clone())",
+                            marker(&fields[i])
+                        )
+                    })
                     .collect();
                 let ctor = enum_case(tag, args, wasm);
                 writeln!(
@@ -287,6 +301,63 @@ pub(super) fn native_types(source: &mut String, defs: &[Adt], wire: bool) {
             }}"
             )
             .unwrap();
+        }
+    }
+}
+
+// Generate only the tuple arities the schema actually uses. A map's wire
+// representation is a list of pairs even when there are no explicit tuples.
+pub(super) fn tuples(source: &mut String, api: &[Export<'_>], defs: &[Adt], wire: bool) {
+    use std::collections::BTreeSet;
+    fn collect(t: &Ty, arities: &mut BTreeSet<usize>) {
+        match t {
+            Ty::Named(n, ts) if n == TUPLE => {
+                arities.insert(ts.len());
+                for t in ts {
+                    collect(t, arities);
+                }
+            }
+            Ty::Array(x) | Ty::Set(x) | Ty::Option(x) => collect(x, arities),
+            Ty::Map(x, y) | Ty::Result(x, y) => {
+                if matches!(t, Ty::Map(..)) {
+                    arities.insert(2);
+                }
+                collect(x, arities);
+                collect(y, arities);
+            }
+            _ => (),
+        }
+    }
+    let mut arities = BTreeSet::new();
+    for f in api {
+        for t in f.params.iter().chain([f.result]) {
+            collect(t, &mut arities);
+        }
+    }
+    for d in defs {
+        match &d.kind {
+            AdtKind::Record(fields) => {
+                for (_, t) in fields {
+                    collect(t, &mut arities);
+                }
+            }
+            AdtKind::Enum(cases) => {
+                for (_, ts) in cases {
+                    for t in ts {
+                        collect(t, &mut arities);
+                    }
+                }
+            }
+        }
+    }
+    for n in arities {
+        let args = (0..n)
+            .map(|i| format!("{i} T{i} M{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(source, "tuple_bridge!({args});").unwrap();
+        if wire {
+            writeln!(source, "tuple_wire!({args});").unwrap();
         }
     }
 }

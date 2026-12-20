@@ -18,11 +18,15 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
         "shiki_rt_word",
         "shiki_rt_value",
         "shiki_rt_edge",
+        "shiki_rt_simd",
     ] {
         import(m, name)?;
     }
     Ok(())
 }
+
+/// `shiki_rt_simd`: no packed result, run the portable kernel body.
+const SIMD_FALLBACK: u32 = 0xffff_fff0;
 
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
@@ -687,6 +691,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 }
                 imm = ir::CONSOLE
                     .iter()
+                    .chain(["$dbg"].iter())
                     .position(|s| *s == p.operations[k.0].item.name)
                     .unwrap() as i64;
                 19
@@ -821,10 +826,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         && matches!(f.blocks[0].params.as_slice(), [xs, at, x]
             if xs.ty == f.signature.result && at.ty == ir::IrTy::Int
             && matches!(&xs.ty, ir::IrTy::Array(item) if **item == x.ty));
+    // ADR 0328: a portable lane kernel first tries the packed runtime
+    // lanes. Its verified body runs only when a lane would trap.
+    let kernel = if insert {
+        None
+    } else {
+        crate::simd::native_kernel(&f.signature.item.name, params.len())
+    };
+    let extra = insert || kernel.is_some();
     let spec = body.site(
         f.signature.item.span,
-        if insert { size } else { 0 },
-        (size + usize::from(insert)) as i64,
+        if extra { size } else { 0 },
+        (size + usize::from(extra)) as i64,
         &params,
         &borrows,
     )?;
@@ -832,14 +845,44 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
         .unwrap();
     let oom = body.b.create_block();
+    // The frame already contains the caller's synchronized operands.
+    // Only the portable path needs to load them into SSA registers.
     let ready = body.b.create_block();
-    body.b.ins().brif(local, ready, &[], oom, &[]);
+    let entry = if kernel.is_some() {
+        body.b.create_block()
+    } else {
+        ready
+    };
+    body.b.ins().brif(local, entry, &[], oom, &[]);
     body.b.switch_to_block(oom);
     if !wrapper {
         let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
         body.b.ins().call(leave, &[ctx, previous]);
     }
     body.b.ins().return_(&[one]);
+    if let Some(code) = kernel {
+        body.b.switch_to_block(entry);
+        let op = body.number(code as usize);
+        let status = body
+            .helper("shiki_rt_simd", &[ctx, local, spec, op])
+            .unwrap();
+        let fallback = body
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, SIMD_FALLBACK as i64);
+        let packed = body.b.create_block();
+        body.b.ins().brif(fallback, ready, &[], packed, &[]);
+        body.b.switch_to_block(packed);
+        let dst = body.number(size);
+        let zero = body.number(0);
+        body.b.ins().brif(
+            status,
+            exit,
+            &[status.into(), none.into(), zero.into()],
+            exit,
+            &[status.into(), dst.into(), one.into()],
+        );
+    }
     let simd_candidates = if loop_mode != LoopMode::SlotBaseline {
         simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
     } else {
@@ -949,6 +992,19 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
+                    Callee::Direct(id)
+                        if p.functions[id.0].parallel_leaf()
+                            && s.body.m.get_name("shiki_rt_parallel").is_some() =>
+                    {
+                        let leaf = s
+                            .body
+                            .m
+                            .declare_func_in_func(out.functions[id.0], s.body.b.func);
+                        let address = s.body.b.ins().func_addr(ptr, leaf);
+                        s.body
+                            .helper("shiki_rt_parallel", &[ctx, local, spec, address, counts])
+                            .unwrap()
+                    }
                     Callee::Direct(id) => s.body.status(out.functions[id.0], &argv),
                     _ => {
                         let index = match target {

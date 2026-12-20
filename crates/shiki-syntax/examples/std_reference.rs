@@ -844,6 +844,10 @@ fn standard_files() -> Vec<String> {
         for file in fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
             let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            // The CLI appends this fragment to std.sync. It has no module of its own.
+            if prefix == "std" && stem == "sync_extensions" {
+                continue;
+            }
             if path.is_dir() {
                 walk(&path, &format!("{prefix}.{stem}"), out);
             } else if path.extension().is_some_and(|ext| ext == "shiki") {

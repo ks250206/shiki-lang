@@ -566,6 +566,21 @@ pub fn function(
     }
 }
 
+// Generated names include the defining file and parameter byte offset.
+// The normalizer adds underscores when its prefix occurs in user code.
+fn argument_helper(qualified: &str) -> bool {
+    let name = qualified.rsplit("::").next().unwrap_or(qualified);
+    let Some(suffix) = name.strip_prefix("__shikiArg") else {
+        return false;
+    };
+    let Some(id) = suffix.trim_start_matches('_').strip_prefix("defaultArg") else {
+        return false;
+    };
+    id.split_once('_').is_some_and(|(file, offset)| {
+        file.parse::<usize>().is_ok() && offset.parse::<usize>().is_ok()
+    })
+}
+
 /// A function of a built-in namespace written in Shiki (ADR 0291), such as
 /// `std::webformat::encode`. The program did not write it, and a built-in
 /// is no proof obligation of its caller, as before the move.
@@ -633,7 +648,9 @@ pub fn run(
                 .flat_map(|i| &i.methods),
         )
     {
-        if filter.is_some_and(|pattern| !f.name.text.contains(pattern)) {
+        if argument_helper(&f.name.text)
+            || filter.is_some_and(|pattern| !f.name.text.contains(pattern))
+        {
             continue;
         }
         // Layout conversions (ADR 0108) have no source text to report.

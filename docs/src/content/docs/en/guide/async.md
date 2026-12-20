@@ -59,6 +59,16 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 
 See [HTTP & Networking Reference](../../reference/http/) and [`std.http` API Reference](../../reference/std/http/).
 
+## Deadlines, cursors and subscriptions
+
+In `await Task.timeout(200, Task.timeout(20, work()))`, an inner timeout returns `Ok(Err("timeout"))`. If the outer deadline expires first or both expire together, the result is `Err("timeout")`. Each child of `Task.join` or `Task.zip` can have its own timeout.
+
+Inside `Clock.handle`, a successful `Task.sleep(n)` advances deadlines on that clock by up to `n` milliseconds, stopping at the first deadline. A failed sleep leaves the clock unchanged. JavaScript supports handlers for clocks, randomness, file reads, HTTP and database calls.
+
+- `let (item, rest) = it.next()` reads an iterator snapshot. The original iterator remains reusable. A single-pass `Stream[T]` advances with `s.next()`. An `async generator fn` returns an `AsyncStream[T]` that advances with `await s.next()`. Both return `None` at exhaustion.
+- `Channel.try_send` and `Channel.try_recv` make one attempt. On an open channel, a full queue gives `Ok(false)` and an empty queue gives `Ok(None)`. Pass the previous index plus one to `Channel.select_from(channels, start)` to rotate among ready inputs.
+- `Watch.changed(w, seen)` reports the latest generation and value. Each `Broadcast.subscribe(bus)` creates a cursor. A slow subscriber receives `Lagged(k)` before the next retained item if the ring overwrote `k` unread messages.
+
 ## Waiting and cancellation on Core VM and WasmGC
 
 Run either command from the repository root. Both print `Some("A")`, `Some("B")`, then `None`.
@@ -70,11 +80,6 @@ shiki run examples/concurrency.shiki --target wasm-gc
 
 The compiler expands straight-line async functions into at most 32 frames and 128 temporary slots. It supports direct await, join, select, timeout, Channel.new with a literal capacity of 1–1024 and `?`, send, recv and close. Structured calls start children. There is no standalone Task.spawn. An empty channel with a waiting peer transfers directly and marks both frames ready together. Zero capacity remains outside this subset. Cancellation removes pending waits and runs registered defer and errdefer actions in reverse order.
 
-| Proposal | Executable today | Remaining work |
-| --- | --- | --- |
-| #328 | timeout around join, select or a direct call | Type checking for deeper direct nesting, Mutex.with release and Clock.handle integration |
-| #329 | Console and logical sleep/timeout deadlines. Time advances to the next deadline when all tasks wait. | JS and WasmGC host effect handlers and a timer shared with Clock.handle |
-| #330 | Saved await continuations and locals | Stream, yield and cursor .next() syntax, types and resumption |
-| #445 | FIFO buffering, direct handoff and Task.select loser cancellation | Nonblocking operations, fair selection and subscription state for Watch and Broadcast |
+Core VM and WasmGC support nested timeouts in a closed task tree and synchronization with statically known handles and capacities. Their logical clock advances to the next deadline when all tasks wait. Use the regular CLI for dynamic host handlers and resumable streams.
 
 Use the default interpreter (auto) for wall-clock waits. Explicit Core and WasmGC reject unsupported syntax before execution. See [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md).

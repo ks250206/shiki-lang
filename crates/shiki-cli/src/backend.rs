@@ -58,8 +58,8 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
         .split_once(": error[")?;
     let (code, msg) = rest.split_once("]: ")?;
     let code = [
-        "SHK-E001", "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006",
-        "SHK-R007", "SHK-R008", "SHK-R009", "SHK-R011", "SHK-R012",
+        "SHK-B001", "SHK-E001", "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005",
+        "SHK-R006", "SHK-R007", "SHK-R008", "SHK-R009", "SHK-R011", "SHK-R012",
     ]
     .into_iter()
     .find(|x| *x == code)?;
@@ -259,6 +259,7 @@ pub use policy::native_policy;
 pub fn compile(
     checked: &Checked<'_>,
     sources: &[(String, String)],
+    wasi_entry: Option<&str>,
     run: bool,
     target: &str,
     output: Option<&str>,
@@ -276,7 +277,9 @@ pub fn compile(
     }
     // Source checkouts can run the same direct emitter under Stage 0.
     // Packaged compilers always use the embedded Stage 2 entrypoint.
-    if target == "wasm" && sources.len() == 1 {
+    let parallel_prelude =
+        sources.len() == 2 && sources[1].1 == shiki_interpreter::ir::prelude::PARALLEL;
+    if target == "wasm" && (sources.len() == 1 || parallel_prelude) {
         if crate::pipeline::native_core()
             && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
         {
@@ -287,7 +290,7 @@ pub fn compile(
         if cfg!(shiki_embedded_stage2) || driver.is_file() {
             let mut command = Command::new(std::env::current_exe().map_err(io)?);
             #[cfg(shiki_embedded_stage2)]
-            command.arg("emit-wasi");
+            command.env_remove("SHIKI_FRONTEND").arg("emit-wasi");
             #[cfg(not(shiki_embedded_stage2))]
             command.arg("run").arg(driver).args([
                 "--target",
@@ -297,6 +300,10 @@ pub fn compile(
                 "emit-wasi",
             ]);
             command.arg(&sources[0].0);
+            #[cfg(not(shiki_embedded_stage2))]
+            if parallel_prelude {
+                command.args(["--parallel-prelude", &sources[1].1]);
+            }
             #[cfg(shiki_embedded_stage2)]
             command.arg("--prelude");
             let mut child = command
@@ -312,7 +319,7 @@ pub fn compile(
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(sources[0].1.as_bytes());
+                .write_all(wasi_entry.unwrap_or(&sources[0].1).as_bytes());
             let result = child.wait_with_output().map_err(io)?;
             if !result.status.success() {
                 return Err(Diagnostic::new(
@@ -446,6 +453,12 @@ fn runtime_error_decodes_effect_and_cancellation_codes_278() {
     );
     assert_eq!(e001.message, "unhandled operation Ask");
 
+    // A JavaScript host operation without a client traps once, without
+    // a second SHK-B002 wrapper.
+    let b001 = runtime_error("0:5:9: error[SHK-B001]: Http.request requires a handler\n").unwrap();
+    assert_eq!(b001.code, "SHK-B001");
+    assert_eq!(b001.message, "Http.request requires a handler");
+
     let r009 = runtime_error("1:10:20: error[SHK-R009]: task cancelled\n").unwrap();
     assert_eq!(r009.code, "SHK-R009");
     assert_eq!(
@@ -534,6 +547,7 @@ pub fn wasi_benchmark(
             "-W",
             "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
         ])
+        .args(shiki_compiler::compiler_host::wasi_debug_args())
         .arg(guest)
         .output()
         .map_err(io)?;

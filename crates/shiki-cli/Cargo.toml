@@ -119,6 +119,10 @@ name = "portable_standard"
 path = "tests/portable_standard.rs"
 
 [[test]]
+name = "portable_simd"
+path = "tests/portable_simd.rs"
+
+[[test]]
 name = "proof"
 path = "tests/proof.rs"
 
@@ -143,8 +147,28 @@ name = "selfhost_comptime"
 path = "tests/selfhost_comptime.rs"
 
 [[test]]
+name = "parallel_array"
+path = "tests/parallel_array.rs"
+
+[[test]]
 name = "selfhost_check"
 path = "tests/selfhost_check.rs"
+
+[[test]]
+name = "selfhost_builtin_type_args"
+path = "tests/selfhost_builtin_type_args.rs"
+
+[[test]]
+name = "selfhost_reassignment_and_dbg"
+path = "tests/selfhost_reassignment_and_dbg.rs"
+
+[[test]]
+name = "selfhost_phase8_1"
+path = "tests/selfhost_phase8_1.rs"
+
+[[test]]
+name = "selfhost_dyn_upcast"
+path = "tests/selfhost_dyn_upcast.rs"
 
 [[test]]
 name = "core_js"
@@ -194,6 +218,14 @@ path = "tests/selfhost_bootstrap.rs"
 name = "selfhost_cli"
 path = "tests/selfhost_cli.rs"
 
+[[test]]
+name = "selfhost_interpolation"
+path = "tests/selfhost_interpolation.rs"
+
+[[test]]
+name = "selfhost_named_args"
+path = "tests/selfhost_named_args.rs"
+
 [build-dependencies]
 cc = "1"
 
@@ -208,3 +240,19 @@ path = "tests/selfhost_bench.rs"
 [[test]]
 name = "selfhost_incremental"
 path = "tests/selfhost_incremental.rs"
+
+[[test]]
+name = "timeout_and_virtual_clock"
+path = "tests/timeout_and_virtual_clock.rs"
+
+[[test]]
+name = "streams_and_iter_next"
+path = "tests/streams_and_iter_next.rs"
+
+[[test]]
+name = "sync_channels_watch_broadcast"
+path = "tests/sync_channels_watch_broadcast.rs"
+
+[[test]]
+name = "selfhost_phase8_2"
+path = "tests/selfhost_phase8_2.rs"

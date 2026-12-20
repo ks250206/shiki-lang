@@ -8,3 +8,21 @@ pub fn sha256_text(text: String) -> Result[String, String] { sha256(wire.utf8(te
 pub fn sha512_bytes(data: Array[Int]) -> Result[Array[Int], String] { wire.call("crypto", "sha512", [data]) }
 pub fn sha512(data: Array[Int]) -> Result[String, String] { bytes.hex(sha512_bytes(data)?) }
 pub fn sha512_text(text: String) -> Result[String, String] { sha512(wire.utf8(text)) }
+
+// IEEE CRC-32 for the ZIP records in std.archive.
+pub fn crc32(data: Array[Int]) -> Result[Int, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  let mut crc = 4294967295
+  for b in data {
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
+    crc = crc ^ b
+    for _ in 0..<8 {
+      crc = if (crc & 1) == 1 { (crc >> 1) ^ 3988292384 } else { crc >> 1 }
+    }
+  }
+  Ok(crc ^ 4294967295)
+}

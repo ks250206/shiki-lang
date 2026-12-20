@@ -1,0 +1,31 @@
+// ADR 0328 benchmark: the dot product with Simd[F32, 8] lanes. Every
+// partial sum is exact in F32, so the total matches the F64 programs.
+fn data(n: Int, seed: Int) -> Array[F32] {
+  let mut xs: Array[F32] = []
+  for i in 0..<n {
+    xs = xs.push((((i * 7 + seed) % 13).to_f64() * 0.25).to_f32())
+  }
+  xs
+}
+
+fn dot(xs: Array[F32], ys: Array[F32]) -> F32 {
+  let mut acc: Simd[F32, 8] = Simd.splat(0.0f32)
+  let mut i = 0
+  while i + 8 <= xs.len() {
+    let a: Simd[F32, 8] = Simd.load(xs, i)
+    let b: Simd[F32, 8] = Simd.load(ys, i)
+    acc = a.fma(b, acc)
+    i += 8
+  }
+  acc.reduce_add()
+}
+
+fn main() effects { Console } {
+  let xs = data(4096, 1)
+  let ys = data(4096, 5)
+  let mut total = 0.0
+  for r in 0..<2000 {
+    total = total + dot(xs, ys).to_f64()
+  }
+  println(total)
+}

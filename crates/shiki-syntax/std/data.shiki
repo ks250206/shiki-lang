@@ -17,7 +17,7 @@ pub struct Series[T] {
 }
 
 pub fn series[T](name: String, values: Array[T]) -> Series[T] {
-  Series { name: name, nullable: false, values: values.iter().map(fn(x: T) { Some(x) }).collect() }
+  Series { name: name, nullable: false, values: all_present(values) }
 }
 
 pub fn nullable[T](name: String, values: Array[Option[T]]) -> Series[T] {
@@ -50,12 +50,8 @@ fn field[T](s: Series[T], dtype: String, n: Int) -> Result[Field, String] {
   if s.values.len() != n {
     return Err("column length mismatch: " + s.name)
   }
-  if !s.nullable {
-    for v in s.values {
-      if v.is_none() {
-        return Err("null in required column: " + s.name)
-      }
-    }
+  if !s.nullable && any_missing(s.values) {
+    return Err("null in required column: " + s.name)
   }
   Ok(Field { name: s.name, dtype: dtype, nullable: s.nullable })
 }
@@ -113,10 +109,8 @@ pub fn frame(columns: Array[Column]) -> Result[DataFrame, String] {
       Strings(s) => field(s, "String", n)?,
       Ints(s) => field(s, "Int", n)?,
       Floats(s) => {
-        for v in s.values {
-          if !v.unwrap_or(0.0).is_finite() {
-            return Err("non-finite value: " + s.name)
-          }
+        if !all_finite(s.values) {
+          return Err("non-finite value: " + s.name)
         }
         field(s, "F64", n)?
       },
@@ -323,9 +317,7 @@ pub fn select(df: DataFrame, names: Array[String]) -> Result[DataFrame, String] 
 }
 
 fn take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
-  let mut values: Array[Option[T]] = []
-  for i in indices { values = values.push(s.values[i]) }
-  Series { name: s.name, nullable: s.nullable, values: values }
+  Series { name: s.name, nullable: s.nullable, values: take_values(s.values, indices) }
 }
 
 fn gather(c: Column, indices: Array[Int]) -> Column {
@@ -341,10 +333,7 @@ pub fn filter(df: DataFrame, mask: Array[Bool]) -> Result[DataFrame, String] {
   if mask.len() != df.rows {
     return Err("filter length mismatch")
   }
-  let mut indices: Array[Int] = []
-  for i in 0..<df.rows {
-    if mask[i] { indices = indices.push(i) }
-  }
+  let indices = mask_indices(mask)
   let mut cols: Array[Column] = []
   for c in df.columns { cols = cols.push(gather(c, indices)) }
   trusted_frame(cols)
@@ -370,12 +359,7 @@ fn keys(df: DataFrame, name: String) -> Result[Array[Option[String]], String] {
 }
 
 fn outer_take[T](s: Series[T], indices: Array[Int]) -> Series[T] {
-  let mut values: Array[Option[T]] = []
-  for i in indices {
-    let v = if i < 0 { None } else { s.values[i] }
-    values = values.push(v)
-  }
-  nullable(s.name, values)
+  nullable(s.name, outer_take_values(s.values, indices))
 }
 
 fn outer_gather(c: Column, indices: Array[Int]) -> Column {
@@ -420,126 +404,28 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
   if !right_ok {
     return Err("expected String or Int key")
   }
+  let same = match (lc, rc) {
+    (Strings(_), Strings(_)) => true,
+    (Ints(_), Ints(_)) => true,
+    _ => false,
+  }
+  if !same {
+    return Err("join key type mismatch")
+  }
   let width = left.schema.len() + right.schema.len() - 1
-  let mut li: Array[Int] = []
-  let mut ri: Array[Int] = []
-  // Whether every left row gave exactly one result row, in order.
-  let mut aligned = true
-  match (lc, rc) {
-    (Strings(ls), Strings(rs)) => {
-      if width > 64 {
-        return Err("too many joined columns")
-      }
-      for f in right.schema {
-        if f.name != key && column(left, f.name).is_ok() {
-          return Err("duplicate column: " + f.name)
-        }
-      }
-      let a = ls.values
-      let b = rs.values
-      let mut index: Map[String, (Int, Int)] = Map.new()
-      let mut next: Array[Int] = []
-      for _ in 0..<b.len() { next = next.push(-1) }
-      for j in 0..<b.len() {
-        let i = b.len() - j - 1
-        match b[i] {
-          Some(k) => {
-            let (head, size) = index.get(k).unwrap_or((-1, 0))
-            next[i] = head
-            index = index.insert(k, (i, size + 1))
-          },
-          None => (),
-        }
-      }
-      let mut n = 0
-      let cap = join_rows(left, right, width)
-      for value in a {
-        let matches = match value {
-          Some(k) => index.get(k).unwrap_or((-1, 0)).1,
-          None => 0,
-        }
-        n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap {
-          return Err("join exceeds " + cap.to_string() + " rows")
-        }
-      }
-      for i in 0..<a.len() {
-        let before = li.len()
-        match a[i] {
-          Some(k) => {
-            let mut j = index.get(k).unwrap_or((-1, 0)).0
-            while j >= 0 {
-              li = li.push(i)
-              ri = ri.push(j)
-              j = next[j]
-            }
-          },
-          None => (),
-        }
-        if outer && before == li.len() {
-          li = li.push(i)
-          ri = ri.push(-1)
-        }
-        if li.len() != before + 1 { aligned = false }
-      }
-    },
-    (Ints(ls), Ints(rs)) => {
-      if width > 64 {
-        return Err("too many joined columns")
-      }
-      for f in right.schema {
-        if f.name != key && column(left, f.name).is_ok() {
-          return Err("duplicate column: " + f.name)
-        }
-      }
-      let a = ls.values
-      let b = rs.values
-      let mut index: Map[Int, (Int, Int)] = Map.new()
-      let mut next: Array[Int] = []
-      for _ in 0..<b.len() { next = next.push(-1) }
-      for j in 0..<b.len() {
-        let i = b.len() - j - 1
-        match b[i] {
-          Some(k) => {
-            let (head, size) = index.get(k).unwrap_or((-1, 0))
-            next[i] = head
-            index = index.insert(k, (i, size + 1))
-          },
-          None => (),
-        }
-      }
-      let mut n = 0
-      let cap = join_rows(left, right, width)
-      for value in a {
-        let matches = match value {
-          Some(k) => index.get(k).unwrap_or((-1, 0)).1,
-          None => 0,
-        }
-        n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap {
-          return Err("join exceeds " + cap.to_string() + " rows")
-        }
-      }
-      for i in 0..<a.len() {
-        let before = li.len()
-        match a[i] {
-          Some(k) => {
-            let mut j = index.get(k).unwrap_or((-1, 0)).0
-            while j >= 0 {
-              li = li.push(i)
-              ri = ri.push(j)
-              j = next[j]
-            }
-          },
-          None => (),
-        }
-        if outer && before == li.len() {
-          li = li.push(i)
-          ri = ri.push(-1)
-        }
-        if li.len() != before + 1 { aligned = false }
-      }
-    },
+  if width > 64 {
+    return Err("too many joined columns")
+  }
+  for f in right.schema {
+    if f.name != key && column(left, f.name).is_ok() {
+      return Err("duplicate column: " + f.name)
+    }
+  }
+  let cap = join_rows(left, right, width)
+  // `aligned`: every left row gave exactly one result row, in order.
+  let (li, ri, aligned) = match (lc, rc) {
+    (Strings(ls), Strings(rs)) => string_join_index(ls.values, rs.values, outer, cap)?,
+    (Ints(ls), Ints(rs)) => int_join_index(ls.values, rs.values, outer, cap)?,
     _ => return Err("join key type mismatch"),
   }
   // When every left row gave one result row (each key at most once on the
@@ -600,22 +486,12 @@ pub fn head(df: DataFrame, n: Int) -> Result[DataFrame, String] {
   if n >= df.rows {
     return Ok(df)
   }
-  let mut ids: Array[Int] = []
-  for i in 0..<n { ids = ids.push(i) }
-  ordered(df, ids)
+  ordered(df, first_indices(n))
 }
 
 fn sorted_strings(s: Series[String], descending: Bool) -> Array[Int] {
-  let n = s.values.len()
-  let mut present: Array[Int] = []
-  let mut nulls: Array[Int] = []
-  if !s.nullable {
-    for i in 0..<n { present = present.push(i) }
-  } else {
-    for i in 0..<n {
-      if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
-    }
-  }
+  let (present_rows, nulls) = split_missing(s.values)
+  let mut present = present_rows
   if descending { present = present.reverse() }
   present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or("") })
   if descending { present = present.reverse() }
@@ -623,16 +499,8 @@ fn sorted_strings(s: Series[String], descending: Bool) -> Array[Int] {
 }
 
 fn sorted_ints(s: Series[Int], descending: Bool) -> Array[Int] {
-  let n = s.values.len()
-  let mut present: Array[Int] = []
-  let mut nulls: Array[Int] = []
-  if !s.nullable {
-    for i in 0..<n { present = present.push(i) }
-  } else {
-    for i in 0..<n {
-      if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
-    }
-  }
+  let (present_rows, nulls) = split_missing(s.values)
+  let mut present = present_rows
   if descending { present = present.reverse() }
   present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0) })
   if descending { present = present.reverse() }
@@ -640,16 +508,8 @@ fn sorted_ints(s: Series[Int], descending: Bool) -> Array[Int] {
 }
 
 fn sorted_floats(s: Series[F64], descending: Bool) -> Array[Int] {
-  let n = s.values.len()
-  let mut present: Array[Int] = []
-  let mut nulls: Array[Int] = []
-  if !s.nullable {
-    for i in 0..<n { present = present.push(i) }
-  } else {
-    for i in 0..<n {
-      if s.values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
-    }
-  }
+  let (present_rows, nulls) = split_missing(s.values)
+  let mut present = present_rows
   if descending { present = present.reverse() }
   present = present.sort_by_key(fn(i: Int) { s.values[i].unwrap_or(0.0) + 0.0 })
   if descending { present = present.reverse() }
@@ -734,53 +594,14 @@ pub struct Groups {
 }
 
 pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
-  let rows = df.rows
   match column(df, key)? {
     Strings(s) => {
-      let vals = s.values
-      let mut index: Map[String, Int] = Map.new()
-      let mut first_vals: Array[Option[String]] = []
-      let mut buckets: Array[Int] = []
-      for i in 0..<rows {
-        match vals[i] {
-          Some(k) => {
-            match index.get(k) {
-              Some(b) => { buckets = buckets.push(b) },
-              None => {
-                let b = first_vals.len()
-                index = index.insert(k, b)
-                first_vals = first_vals.push(Some(k))
-                buckets = buckets.push(b)
-              },
-            }
-          },
-          None => { buckets = buckets.push(-1) },
-        }
-      }
+      let (first_vals, buckets) = string_groups(s.values)
       let key_column = Strings(Series { name: key, nullable: false, values: first_vals })
       Ok(Groups { source: df, key: key_column, buckets: buckets, size: first_vals.len() })
     },
     Ints(s) => {
-      let vals = s.values
-      let mut index: Map[Int, Int] = Map.new()
-      let mut first_vals: Array[Option[Int]] = []
-      let mut buckets: Array[Int] = []
-      for i in 0..<rows {
-        match vals[i] {
-          Some(k) => {
-            match index.get(k) {
-              Some(b) => { buckets = buckets.push(b) },
-              None => {
-                let b = first_vals.len()
-                index = index.insert(k, b)
-                first_vals = first_vals.push(Some(k))
-                buckets = buckets.push(b)
-              },
-            }
-          },
-          None => { buckets = buckets.push(-1) },
-        }
-      }
+      let (first_vals, buckets) = int_groups(s.values)
       let key_column = Ints(Series { name: key, nullable: false, values: first_vals })
       Ok(Groups { source: df, key: key_column, buckets: buckets, size: first_vals.len() })
     },
@@ -820,110 +641,25 @@ fn count_present[T](g: Groups, s: Series[T], name: String) -> Column {
   if !s.nullable {
     return row_counts(g, name)
   }
-  let mut counts = zeros(g.size)
-  let vals = s.values
-  let buckets = g.buckets
-  for i in 0..<buckets.len() {
-    let j = buckets[i]
-    if j >= 0 && vals[i].is_some() { counts[j] += 1 }
-  }
-  Ints(series(name, counts))
+  Ints(series(name, present_counts(s.values, g.buckets, g.size)))
 }
 
 fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String) -> Result[Column, String] {
-  let c = column(g.source, name)?
-  let sz = g.size
-  let rows = g.source.rows
-  let buckets = g.buckets
-  match c {
+  match column(g.source, name)? {
     Ints(s) => {
       if op == Count {
         return Ok(count_present(g, s, output_name))
       }
-      let vals = s.values
       if op == Mean {
-        let mut counts = zeros(sz)
-        let mut real: Array[Option[F64]] = []
-        for _ in 0..<sz { real = real.push(None) }
-        for i in 0..<rows {
-          let j = buckets[i]
-          if j < 0 { continue }
-          match vals[i] {
-            None => continue,
-            Some(v) => {
-              let x = v.to_f64()
-              counts[j] += 1
-              let old = real[j].unwrap_or(x)
-              let n = counts[j].to_f64()
-              let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
-              real[j] = Some(avg)
-            },
-          }
-        }
-        return Ok(Floats(nullable(output_name, real)))
+        return Ok(Floats(nullable(output_name, int_means(s.values, g.buckets, g.size))))
       }
-      let mut whole: Array[Option[Int]] = []
-      for _ in 0..<sz { whole = whole.push(None) }
-      for i in 0..<rows {
-        let j = buckets[i]
-        if j < 0 { continue }
-        match vals[i] {
-          None => continue,
-          Some(v) => {
-            if op == Sum {
-              whole[j] = Some(whole[j].unwrap_or(0).checked_add(v).ok_or("integer sum overflow")?)
-            } else {
-              let old = whole[j].unwrap_or(v)
-              if (op == Max && v > old) || (op == Min && v < old) { whole[j] = Some(v) }
-              else { whole[j] = Some(old) }
-            }
-          },
-        }
-      }
-      Ok(Ints(nullable(output_name, whole)))
+      Ok(Ints(nullable(output_name, int_totals(s.values, g.buckets, g.size, op)?)))
     },
     Floats(s) => {
       if op == Count {
         return Ok(count_present(g, s, output_name))
       }
-      let vals = s.values
-      let mut real: Array[Option[F64]] = []
-      for _ in 0..<sz { real = real.push(None) }
-      if op == Mean {
-        let mut counts = zeros(sz)
-        for i in 0..<rows {
-          let j = buckets[i]
-          if j < 0 { continue }
-          match vals[i] {
-            None => continue,
-            Some(x) => {
-              counts[j] += 1
-              let old = real[j].unwrap_or(x)
-              let n = counts[j].to_f64()
-              let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
-              real[j] = Some(avg)
-            },
-          }
-        }
-        return Ok(Floats(nullable(output_name, real)))
-      }
-      for i in 0..<rows {
-        let j = buckets[i]
-        if j < 0 { continue }
-        match vals[i] {
-          None => continue,
-          Some(x) => {
-            if op == Sum {
-              real[j] = Some(real[j].unwrap_or(0.0) + x)
-            } else {
-              let old = real[j].unwrap_or(x)
-              if (op == Max && x > old) || (op == Min && x < old) { real[j] = Some(x) }
-              else { real[j] = Some(old) }
-            }
-          },
-        }
-      }
-      Ok(Floats(nullable(output_name, real)))
+      Ok(Floats(nullable(output_name, float_totals(s.values, g.buckets, g.size, op))))
     },
     _ => Err("expected Int or F64 measure"),
   }
@@ -931,11 +667,7 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
 
 // Count every row with a present key, including rows with missing measures.
 fn row_counts(g: Groups, name: String) -> Column {
-  let mut counts = zeros(g.size)
-  for j in g.buckets {
-    if j >= 0 { counts[j] += 1 }
-  }
-  Ints(series(name, counts))
+  Ints(series(name, bucket_counts(g.buckets, g.size)))
 }
 
 pub fn count_rows(g: Groups, name: String) -> Result[DataFrame, String] {
@@ -1359,28 +1091,361 @@ pub fn agg(g: Groups, specs: Array[(String, Aggregate)]) -> Result[DataFrame, St
   frame(columns)
 }
 
+// ---- Columnar kernels (ADR 0329) ----
+// The heavy loops of the operations above. Each body defines its result,
+// and JavaScript runs it as written. The interpreter, and the native and
+// WASI programs that embed it, run the same steps over their packed
+// columns in one pass without making a value per cell; the results are the
+// same, including the order of rows and groups and every error.
+
+fn all_present[T](values: Array[T]) -> Array[Option[T]] {
+  values.iter().map(fn(x: T) { Some(x) }).collect()
+}
+
+fn any_missing[T](values: Array[Option[T]]) -> Bool {
+  for v in values {
+    if v.is_none() { return true }
+  }
+  false
+}
+
+fn missing_count[T](values: Array[Option[T]]) -> Int {
+  let mut n = 0
+  for v in values {
+    if v.is_none() { n += 1 }
+  }
+  n
+}
+
+fn all_finite(values: Array[Option[F64]]) -> Bool {
+  for v in values {
+    if !v.unwrap_or(0.0).is_finite() { return false }
+  }
+  true
+}
+
+fn present_values[T](values: Array[Option[T]]) -> Option[Array[T]] {
+  let mut out: Array[T] = []
+  for v in values {
+    match v {
+      Some(x) => { out = out.push(x) },
+      None => return None,
+    }
+  }
+  Some(out)
+}
+
+fn take_values[T](values: Array[Option[T]], indices: Array[Int]) -> Array[Option[T]] {
+  let mut out: Array[Option[T]] = []
+  for i in indices { out = out.push(values[i]) }
+  out
+}
+
+// A negative index is a missing value (an unmatched row of a left join).
+fn outer_take_values[T](values: Array[Option[T]], indices: Array[Int]) -> Array[Option[T]] {
+  let mut out: Array[Option[T]] = []
+  for i in indices {
+    let v = if i < 0 { None } else { values[i] }
+    out = out.push(v)
+  }
+  out
+}
+
+fn mask_indices(mask: Array[Bool]) -> Array[Int] {
+  let mut indices: Array[Int] = []
+  for i in 0..<mask.len() {
+    if mask[i] { indices = indices.push(i) }
+  }
+  indices
+}
+
+fn first_indices(n: Int) -> Array[Int] {
+  let mut ids: Array[Int] = []
+  for i in 0..<n { ids = ids.push(i) }
+  ids
+}
+
+// The rows with a value and the rows without one, each in order.
+fn split_missing[T](values: Array[Option[T]]) -> (Array[Int], Array[Int]) {
+  let mut present: Array[Int] = []
+  let mut nulls: Array[Int] = []
+  for i in 0..<values.len() {
+    if values[i].is_some() { present = present.push(i) } else { nulls = nulls.push(i) }
+  }
+  (present, nulls)
+}
+
+// The keys in the order they first appear, and the group of each row (-1
+// for a missing key).
+fn string_groups(vals: Array[Option[String]]) -> (Array[Option[String]], Array[Int]) {
+  let mut index: Map[String, Int] = Map.new()
+  let mut first_vals: Array[Option[String]] = []
+  let mut buckets: Array[Int] = []
+  for i in 0..<vals.len() {
+    match vals[i] {
+      Some(k) => {
+        match index.get(k) {
+          Some(b) => { buckets = buckets.push(b) },
+          None => {
+            let b = first_vals.len()
+            index = index.insert(k, b)
+            first_vals = first_vals.push(Some(k))
+            buckets = buckets.push(b)
+          },
+        }
+      },
+      None => { buckets = buckets.push(-1) },
+    }
+  }
+  (first_vals, buckets)
+}
+
+fn int_groups(vals: Array[Option[Int]]) -> (Array[Option[Int]], Array[Int]) {
+  let mut index: Map[Int, Int] = Map.new()
+  let mut first_vals: Array[Option[Int]] = []
+  let mut buckets: Array[Int] = []
+  for i in 0..<vals.len() {
+    match vals[i] {
+      Some(k) => {
+        match index.get(k) {
+          Some(b) => { buckets = buckets.push(b) },
+          None => {
+            let b = first_vals.len()
+            index = index.insert(k, b)
+            first_vals = first_vals.push(Some(k))
+            buckets = buckets.push(b)
+          },
+        }
+      },
+      None => { buckets = buckets.push(-1) },
+    }
+  }
+  (first_vals, buckets)
+}
+
+fn bucket_counts(buckets: Array[Int], size: Int) -> Array[Int] {
+  let mut counts = zeros(size)
+  for j in buckets {
+    if j >= 0 { counts[j] += 1 }
+  }
+  counts
+}
+
+fn present_counts[T](vals: Array[Option[T]], buckets: Array[Int], size: Int) -> Array[Int] {
+  let mut counts = zeros(size)
+  for i in 0..<buckets.len() {
+    let j = buckets[i]
+    if j >= 0 && vals[i].is_some() { counts[j] += 1 }
+  }
+  counts
+}
+
+// A running mean that stays finite: the old mean shrinks before a value of
+// the other sign is added.
+fn int_means(vals: Array[Option[Int]], buckets: Array[Int], size: Int) -> Array[Option[F64]] {
+  let mut counts = zeros(size)
+  let mut real: Array[Option[F64]] = []
+  for _ in 0..<size { real = real.push(None) }
+  for i in 0..<buckets.len() {
+    let j = buckets[i]
+    if j < 0 { continue }
+    match vals[i] {
+      None => continue,
+      Some(v) => {
+        let x = v.to_f64()
+        counts[j] += 1
+        let old = real[j].unwrap_or(x)
+        let n = counts[j].to_f64()
+        let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
+        real[j] = Some(avg)
+      },
+    }
+  }
+  real
+}
+
+// Sum, Min or Max of each group.
+fn int_totals(vals: Array[Option[Int]], buckets: Array[Int], size: Int, op: Aggregate) -> Result[Array[Option[Int]], String] {
+  let mut whole: Array[Option[Int]] = []
+  for _ in 0..<size { whole = whole.push(None) }
+  for i in 0..<buckets.len() {
+    let j = buckets[i]
+    if j < 0 { continue }
+    match vals[i] {
+      None => continue,
+      Some(v) => {
+        if op == Sum {
+          whole[j] = Some(whole[j].unwrap_or(0).checked_add(v).ok_or("integer sum overflow")?)
+        } else {
+          let old = whole[j].unwrap_or(v)
+          if (op == Max && v > old) || (op == Min && v < old) { whole[j] = Some(v) }
+          else { whole[j] = Some(old) }
+        }
+      },
+    }
+  }
+  Ok(whole)
+}
+
+// Sum, Min, Max or Mean of each group.
+fn float_totals(vals: Array[Option[F64]], buckets: Array[Int], size: Int, op: Aggregate) -> Array[Option[F64]] {
+  let mut real: Array[Option[F64]] = []
+  for _ in 0..<size { real = real.push(None) }
+  if op == Mean {
+    let mut counts = zeros(size)
+    for i in 0..<buckets.len() {
+      let j = buckets[i]
+      if j < 0 { continue }
+      match vals[i] {
+        None => continue,
+        Some(x) => {
+          counts[j] += 1
+          let old = real[j].unwrap_or(x)
+          let n = counts[j].to_f64()
+          let avg = if (x < 0.0) != (old < 0.0) { old * (1.0 - 1.0 / n) + x / n } else { old + (x - old) / n }
+          real[j] = Some(avg)
+        },
+      }
+    }
+    return real
+  }
+  for i in 0..<buckets.len() {
+    let j = buckets[i]
+    if j < 0 { continue }
+    match vals[i] {
+      None => continue,
+      Some(x) => {
+        if op == Sum {
+          real[j] = Some(real[j].unwrap_or(0.0) + x)
+        } else {
+          let old = real[j].unwrap_or(x)
+          if (op == Max && x > old) || (op == Min && x < old) { real[j] = Some(x) }
+          else { real[j] = Some(old) }
+        }
+      },
+    }
+  }
+  real
+}
+
+// The left and right row of each result row (-1 for no right row), in
+// left order and then right order, and whether every left row gave exactly
+// one result row. A missing key matches nothing. The matches are counted
+// before any row is made.
+fn string_join_index(a: Array[Option[String]], b: Array[Option[String]], outer: Bool, cap: Int) -> Result[(Array[Int], Array[Int], Bool), String] {
+  let mut li: Array[Int] = []
+  let mut ri: Array[Int] = []
+  let mut aligned = true
+  let mut index: Map[String, (Int, Int)] = Map.new()
+  let mut next: Array[Int] = []
+  for _ in 0..<b.len() { next = next.push(-1) }
+  for j in 0..<b.len() {
+    let i = b.len() - j - 1
+    match b[i] {
+      Some(k) => {
+        let (head, size) = index.get(k).unwrap_or((-1, 0))
+        next[i] = head
+        index = index.insert(k, (i, size + 1))
+      },
+      None => (),
+    }
+  }
+  let mut n = 0
+  for value in a {
+    let matches = match value {
+      Some(k) => index.get(k).unwrap_or((-1, 0)).1,
+      None => 0,
+    }
+    n += if matches == 0 && outer { 1 } else { matches }
+    if n > cap {
+      return Err("join exceeds " + cap.to_string() + " rows")
+    }
+  }
+  for i in 0..<a.len() {
+    let before = li.len()
+    match a[i] {
+      Some(k) => {
+        let mut j = index.get(k).unwrap_or((-1, 0)).0
+        while j >= 0 {
+          li = li.push(i)
+          ri = ri.push(j)
+          j = next[j]
+        }
+      },
+      None => (),
+    }
+    if outer && before == li.len() {
+      li = li.push(i)
+      ri = ri.push(-1)
+    }
+    if li.len() != before + 1 { aligned = false }
+  }
+  Ok((li, ri, aligned))
+}
+
+fn int_join_index(a: Array[Option[Int]], b: Array[Option[Int]], outer: Bool, cap: Int) -> Result[(Array[Int], Array[Int], Bool), String] {
+  let mut li: Array[Int] = []
+  let mut ri: Array[Int] = []
+  let mut aligned = true
+  let mut index: Map[Int, (Int, Int)] = Map.new()
+  let mut next: Array[Int] = []
+  for _ in 0..<b.len() { next = next.push(-1) }
+  for j in 0..<b.len() {
+    let i = b.len() - j - 1
+    match b[i] {
+      Some(k) => {
+        let (head, size) = index.get(k).unwrap_or((-1, 0))
+        next[i] = head
+        index = index.insert(k, (i, size + 1))
+      },
+      None => (),
+    }
+  }
+  let mut n = 0
+  for value in a {
+    let matches = match value {
+      Some(k) => index.get(k).unwrap_or((-1, 0)).1,
+      None => 0,
+    }
+    n += if matches == 0 && outer { 1 } else { matches }
+    if n > cap {
+      return Err("join exceeds " + cap.to_string() + " rows")
+    }
+  }
+  for i in 0..<a.len() {
+    let before = li.len()
+    match a[i] {
+      Some(k) => {
+        let mut j = index.get(k).unwrap_or((-1, 0)).0
+        while j >= 0 {
+          li = li.push(i)
+          ri = ri.push(j)
+          j = next[j]
+        }
+      },
+      None => (),
+    }
+    if outer && before == li.len() {
+      li = li.push(i)
+      ri = ri.push(-1)
+    }
+    if li.len() != before + 1 { aligned = false }
+  }
+  Ok((li, ri, aligned))
+}
+
 impl[T] Series[T] {
   pub fn len(self: Self) -> Int { self.values.len() }
   pub fn is_empty(self: Self) -> Bool { self.values.is_empty() }
 
-  pub fn null_count(self: Self) -> Int {
-    let mut n = 0
-    for v in self.values {
-      if v.is_none() { n += 1 }
-    }
-    n
-  }
+  pub fn null_count(self: Self) -> Int { missing_count(self.values) }
 
   // All values in order, or `Err` if any value is missing.
   pub fn to_values(self: Self) -> Result[Array[T], String] {
-    let mut out: Array[T] = []
-    for v in self.values {
-      match v {
-        Some(x) => { out = out.push(x) },
-        None => return Err("null in column: " + self.name),
-      }
+    match present_values(self.values) {
+      Some(out) => Ok(out),
+      None => Err("null in column: " + self.name),
     }
-    Ok(out)
   }
 }
 

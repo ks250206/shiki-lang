@@ -175,13 +175,14 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for project in &projects {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
-        let result = load(project, &mut sources, false).and_then(|program| {
+        let result = read_entry(project).and_then(|original| {
+            let program = load_entry(project, &mut sources, false, original.clone(), None)?;
             let checked = shiki_interpreter::check(&program)?;
             let src = &sources[0].1;
             match cmd.as_str() {
                 "lint" => lint(
                     project,
-                    src,
+                    (src, &original),
                     &program,
                     &checked,
                     &opts,
@@ -1208,7 +1209,7 @@ fn apply_lint_fixes(src: &str, list: &[Finding]) -> String {
 
 fn lint(
     project: &Project,
-    src: &str,
+    (src, original): (&str, &str),
     p: &Program,
     checked: &Checked<'_>,
     o: &Options,
@@ -1218,10 +1219,11 @@ fn lint(
     let mut warnings = vec![];
     let mut suppressed = vec![];
     // Line starts found once for every warning (ADR 0213).
-    let lines = super::Lines::new(src);
+    let lines = super::Lines::new(original);
     let found = findings(src, p, checked);
     for f in &found {
-        let mut record = warning(&lines, f.span, f.code, f.message.clone());
+        let span = host_source::original_span(src, original, f.span);
+        let mut record = warning(&lines, span, f.code, f.message.clone());
         if let Some(why) = &f.suppressed {
             record["reason"] = json!(why);
             suppressed.push(record)
@@ -1229,8 +1231,14 @@ fn lint(
             warnings.push(record)
         }
     }
-    let formatted = format_source(src)?;
-    if o.fix {
+    // Seed formatting and fix offsets are only valid for untranslated
+    // source. Never diagnose or write the layout of generated helpers.
+    let formatted = if original == src {
+        format_source(src)?
+    } else {
+        src.to_owned()
+    };
+    if o.fix && original == src {
         // Iterate apply -> re-lint up to 8 passes so overlapping edits (e.g.
         // multiple unused items in one selected import list) finish in one run (#405).
         let mut current = src.to_owned();
@@ -1244,7 +1252,8 @@ fn lint(
                 break;
             };
             let mut check_files = vec![(path.display().to_string(), String::new())];
-            let Ok(fresh) = super::load_source(project, &mut check_files, formatted_step, false)
+            let Ok(fresh) =
+                super::load_source(project, &mut check_files, formatted_step, false, None)
             else {
                 break;
             };
@@ -1262,7 +1271,7 @@ fn lint(
         if next != src {
             // Check the complete replacement with the same package graph before writing.
             let mut again = vec![(path.display().to_string(), String::new())];
-            let fresh = super::load_source(project, &mut again, next, false)?;
+            let fresh = super::load_source(project, &mut again, next, false, None)?;
             let rechecked = shiki_interpreter::check(&fresh)?;
             if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(src) {
                 return Err(Diagnostic::new(
@@ -1278,7 +1287,14 @@ fn lint(
                 json: o.json,
                 ..Default::default()
             };
-            return lint(project, &again[0].1, &fresh, &rechecked, &opts, collect);
+            return lint(
+                project,
+                (&again[0].1, &again[0].1),
+                &fresh,
+                &rechecked,
+                &opts,
+                collect,
+            );
         }
     } else if formatted != src {
         let all = Span {
@@ -1851,7 +1867,15 @@ fn bench_arrays(o: &Options) -> ExitCode {
     let mut cases = vec![];
     for (name, source) in ARRAYS {
         let mut output = vec![];
-        let result = shiki_syntax::parse(source).and_then(|program| {
+        let mut sources = vec![(name.to_owned(), String::new())];
+        let result = load_source(
+            &Project::file(name),
+            &mut sources,
+            source.into(),
+            false,
+            None,
+        )
+        .and_then(|program| {
             let checked = shiki_interpreter::check(&program)?;
             measure(&checked, o.iterations.unwrap_or(1), &mut output)
         });

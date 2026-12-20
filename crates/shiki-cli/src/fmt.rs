@@ -1,4 +1,4 @@
-use shiki_syntax::format_source;
+use shiki_syntax::{Fallible, format_source, lex};
 use std::{
     fs,
     io::{self, Read},
@@ -32,6 +32,75 @@ fn files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// The frozen formatter knows compound assignment spacing. Mask each
+// reassignment as += and restore by operator ordinal, so real += operators,
+// comments and string literals stay intact even when whitespace changes.
+fn format_stage0(source: &str) -> Fallible<String> {
+    if !source.contains(".=") {
+        return format_source(source);
+    }
+    let mut masked = source.to_owned();
+    let mut assignments = Vec::new();
+    for t in lex(source)? {
+        match t.text(source) {
+            "+=" => assignments.push(false),
+            "." if source[t.span.start..].starts_with(".=") => {
+                assignments.push(true);
+                masked.replace_range(t.span.start..t.span.end, "+");
+            }
+            _ => {}
+        }
+    }
+    if !assignments.contains(&true) {
+        return format_source(source);
+    }
+    // A plain compound assignment would also accept a non-method RHS.
+    shiki_syntax::module_info(&crate::host_source::prepare_host(
+        "",
+        source.to_owned(),
+        false,
+    ))?;
+    let mut output = format_source(&masked)?;
+    let mut restore = assignments.into_iter();
+    for t in lex(&output)? {
+        if t.text(&output) == "+=" && restore.next() == Some(true) {
+            output.replace_range(t.span.start..t.span.end, ".=");
+        }
+    }
+    Ok(output)
+}
+
+// Stage 0 accepts either modifier alone. Preserve async as a unique inline
+// comment while formatting the generator, without touching strings or trivia.
+fn format_host(source: &str) -> shiki_syntax::Fallible<String> {
+    if !source.contains("generator") || !source.contains("async") {
+        return format_stage0(source);
+    }
+    let tokens = shiki_syntax::lex(source)?
+        .into_iter()
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut marker = "/*async*/".to_owned();
+    while source.contains(&marker) {
+        marker.insert(2, '_');
+    }
+    let mut masked = source.to_owned();
+    for trio in tokens.windows(3).rev() {
+        if trio[0].text(source) == "async"
+            && trio[1].text(source) == "generator"
+            && trio[2].text(source) == "fn"
+        {
+            masked.replace_range(trio[0].span.start..trio[0].span.end, &marker);
+        }
+    }
+    Ok(format_stage0(&masked)?.replace(&marker, "async"))
 }
 
 fn run(args: &[&str]) -> Result<bool, String> {
@@ -83,7 +152,7 @@ fn run(args: &[&str]) -> Result<bool, String> {
         } else {
             source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let output = format_source(&source).map_err(|e| {
+        let output = format_host(&source).map_err(|e| {
             let (line, col) = crate::line_column(&source, e.span.start);
             format!(
                 "{}:{line}:{col}: error[{}]: {}",

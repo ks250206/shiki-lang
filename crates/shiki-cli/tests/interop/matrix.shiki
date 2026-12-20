@@ -1,0 +1,12 @@
+pub fn widths(x: (I8, I16, I32, I64, I128, U8, U16, U32, U64, U128)) -> (I8, I16, I32, I64, I128, U8, U16, U32, U64, U128) { x }
+pub fn halves(x: (F16, BF16)) -> (F16, BF16) { x }
+pub fn byte(x: U8) -> U8 { x }
+pub fn wide(x: I128) -> I128 { x }
+pub fn unsigned(x: U128) -> U128 { x }
+
+pub struct Packet {
+  pub samples: Array[(I8, (F16, BF16))]
+  pub groups: Map[String, (Set[U16], U128)]
+}
+pub enum Message { Empty, Data(Packet), Pair((U8, U64)), Label { key: String, bounds: (I8, U8) } }
+pub fn relay(x: Result[Option[Message], (I32, String)]) -> Result[Option[Message], (I32, String)] { x }

@@ -1,0 +1,13 @@
+import std.time
+struct Row { at: time.Timestamp }
+fn fake(op: String, db: String, sql: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  Ok((1, ["at"], [[Some(sql)]]))
+}
+async fn one(s: String) -> Result[Array[Row], String] effects { Async } {
+  await Db.handle(Db.query("db", s, ()), fake)
+}
+async fn main() effects { Async, Console } {
+  for s in ["2024-01-02 03:04:05+09", "2024-01-02 03:04:05-05", "2024-01-02 03:04:05+0900", "2024-01-02T03:04:05+09:30", "2024-01-02 03:04:05.6789", "2024-01-02 03:04:05+9", "2024-02-30 00:00:00"] {
+    println(await one(s))
+  }
+}

@@ -87,6 +87,14 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 
 キュー全体の上限は型付きでも 64 KiB です。文字列は UTF-8 のバイト数、数値などのスカラーとハンドルは各8バイト、配列や構造体では中身に加えて要素やフィールドごとに1バイトを数えます。1件だけで上限を超えると `Err` を返します。チャネルや値を持つロックを入れ子にするときは、循環参照や深すぎる参照を作る操作も `Err` になります。
 
+## 待たずに試す操作と購読
+
+開いているチャネルが満杯なら `await Channel.try_send(ch, value)` は `Ok(false)`、空なら `await Channel.try_recv(ch)` は `Ok(None)` を返します。送信の成否にかかわらず値の所有権は移ります。閉じた後も残りを受信でき、空になると `try_recv` は `Err("channel closed")` を返します。`Channel.len` と `Channel.is_closed` は呼び出し時点の状態を返します。
+
+複数のキューを順番に読むには、`Channel.select_from(channels, start)` の受信結果の添字に 1 を加えて次の `start` に渡します。末尾に達すると先頭に戻ります。
+
+最新の状態だけが必要なら `Watch.changed(w, seen)` で新しい世代と値を読み、受け取った世代を次の `seen` にします。更新を順に受け取るには購読者ごとに `Broadcast.subscribe(bus)` を呼びます。読み取りが遅れて未読の値が上書きされると、次に残っている値を読む前に `Lagged(k)` で失った件数がわかります。
+
 ## 件数が実行時に決まるタスクをまとめて待つ
 
 `Task.join` は書いた数だけタスクを受け取ります。配列の要素ごとに同じ処理を走らせる場合は `await Task.all(items, limit, worker)` を使います。`worker` は引数1個の名前付き `async fn`、[非同期クロージャー](#値を取り込む非同期の関数)、または後述のクロージャーで、各要素を一度ずつ受け取ります。`limit` は同時に動かすタスクの上限で、1〜32を指定します。範囲外の値は実行時に `SHK-R005` で停止します。

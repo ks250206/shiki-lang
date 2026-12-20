@@ -5,11 +5,38 @@ mod autodiff;
 mod basics;
 mod bulk;
 mod check;
+mod task_lowering;
+pub use task_lowering::prepare_host;
+/// Operations bound by a task handler, in callback argument order.
+pub fn host_operations(name: &str) -> Option<&'static [&'static str]> {
+    check::effects::substitutions(name)
+}
+
 mod cli;
 mod codec;
+mod columnar;
 mod coverage;
 mod cursor;
 mod eval;
+
+/// The Stage 0 adapter wraps a trace in an identity block with a fresh
+/// label binding. The tail can have any type, including an affine type.
+pub fn debug_block(
+    kind: &shiki_syntax::ExprKind,
+) -> Option<(&shiki_syntax::Expr, Option<&shiki_syntax::Expr>)> {
+    use shiki_syntax::{ExprKind, Literal, Statement};
+    let ExprKind::Block(ss, tail) = kind else {
+        return None;
+    };
+    let [Statement::Let { name, value, .. }] = ss.as_slice() else {
+        return None;
+    };
+    let id = name.text.strip_prefix("__shiki_dbg_v")?;
+    (id.len() == 16
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(value.kind, ExprKind::Lit(Literal::String(_))))
+    .then_some((value, tail.as_deref()))
+}
 mod fmath;
 #[cfg(not(target_family = "wasm"))]
 pub mod gc;
@@ -39,10 +66,15 @@ pub use hooks::{is_hook, qualified as is_qualified};
 mod atomic;
 mod operations;
 mod ownership;
+mod parallel;
+mod parallel_check;
 #[cfg(target_family = "wasm")]
 mod portable;
+mod pubsub;
 mod queue;
+pub mod simd;
 mod soa;
+pub mod sync_api;
 #[cfg(target_family = "wasm")]
 pub use portable::poll_playground;
 pub mod prelude;
@@ -51,7 +83,8 @@ mod types;
 mod uniqueness;
 pub use uniqueness::{CopyNote, CopyReason};
 
-pub use check::{Checked, Hole, check, diagnostics, handler_shape, inspect, worker_body};
+pub use check::{Checked, Hole, handler_shape, inspect, worker_body};
+pub use parallel_check::{check, collect_diagnostics, diagnostics};
 pub use types::{Markers, Ty, display_name};
 mod graph;
 mod linear;

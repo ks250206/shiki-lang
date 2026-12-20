@@ -39,6 +39,14 @@ fn main() effects { Console } {
 (12.56, 12)
 ```
 
+## Choosing a decode type
+
+Use `Json.decode[Config](text)?` inside a function returning a compatible
+`Result`, or match directly on `Json.decode[Config](text)`. You can omit
+`[Config]` when the surrounding code supplies the type. TOML and YAML follow
+the same rule. For CSV, specify the row type. `Csv.decode[Row](text)` returns
+`Result[Array[Row], String]`, and `Csv.encode[Row](rows)` accepts an array.
+
 ## Checked Records (`newtype ... where` & `invariant`)
 
 Attach predicates directly to types so invalid states cannot be constructed without passing `Type.try_from(...)`:
@@ -56,3 +64,26 @@ fn main() effects { Console } {
 true
 true
 ```
+
+## Parallel array operations
+
+`par_map` preserves input positions and `par_filter` preserves the order of
+matches. This pure function returns 20 for `[1, 2, 3, 4]`.
+
+```shiki
+fn even_squares(xs: Array[Int]) -> Int {
+  let evens = xs.par_filter(fn(x) { x % 2 == 0 })
+  evens.par_map(fn(x) { x * x }).par_reduce(0, fn(a, b) { a + b })
+}
+```
+
+Use a pure function or inline closure. Elements, results and captures
+must be reusable and `Send`. No `await` is needed.
+The equivalent calls are `Parallel.map(xs, f)`, `Parallel.filter(xs, p)`
+and `Parallel.reduce(xs, init, op)`.
+
+Reduction left-folds blocks of 256 items, then combines neighboring
+partials in pairs, carrying an odd last item to the next level. It calls
+`op(init, root)` once at the end and returns `init` for empty input.
+Subtraction and other non-associative operations can differ from a
+sequential left fold.

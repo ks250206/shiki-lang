@@ -137,6 +137,7 @@ struct Machine<'a> {
     receives: Vec<(String, Wait, String)>,
     timers: String,
     capacities: HashMap<String, usize>,
+    receivers: HashMap<String, String>,
 }
 
 fn initial(t: &Ty) -> Option<String> {
@@ -154,6 +155,7 @@ fn initial(t: &Ty) -> Option<String> {
             initial(x)?;
             "[]".into()
         }
+        Ty::Named(n, _) if n == "BroadcastRecv" => "Closed".into(),
         Ty::Named(n, ts) if n == shiki_syntax::TUPLE && ts.len() == 2 => {
             format!("({}, {})", initial(&ts[0])?, initial(&ts[1])?)
         }
@@ -186,6 +188,7 @@ impl<'a> Machine<'a> {
             receives: vec![],
             timers: String::new(),
             capacities: HashMap::new(),
+            receivers: HashMap::new(),
         }
     }
     fn slot(&mut self, t: &Ty) -> Option<String> {
@@ -284,7 +287,7 @@ impl<'a> Machine<'a> {
                     value,
                     ..
                 } => {
-                    let val = if let Some(q) = self.channel(value) {
+                    let val = if let Some(q) = self.channel(&mut f, value) {
                         q
                     } else {
                         let val = self.expr(&mut f, value)?;
@@ -330,7 +333,7 @@ impl<'a> Machine<'a> {
         };
         Some(self.finish(f, &value, t))
     }
-    fn channel(&mut self, e: &Expr) -> Option<String> {
+    fn channel(&mut self, f: &mut Frame, e: &Expr) -> Option<String> {
         let E::Try(a) = &e.kind else { return None };
         let E::Unary(op, call) = &a.kind else {
             return None;
@@ -338,16 +341,45 @@ impl<'a> Machine<'a> {
         let E::Call(n, args) = &call.kind else {
             return None;
         };
-        if op != "await" || n.text != "Channel.new" {
+        if op != "await" {
             return None;
+        }
+        let operation = crate::sync_api::operation(&n.text);
+        let name = operation.as_deref().unwrap_or(&n.text);
+        let q = format!("queue{}", self.capacities.len());
+        if name == "Broadcast.subscribe" {
+            let topic = operand(&f.env, &args[0])?;
+            self.capacities.get(&topic)?;
+            let rx = format!("cursor{}", self.receivers.len());
+            self.slots += &format!("let mut {rx} = 0; ");
+            f.body += &format!("{rx} = {topic}tail; {topic}count += 1; ");
+            self.receivers.insert(rx.clone(), topic);
+            return Some(rx);
+        }
+        let ty = self.checked.types.get(&e.span)?;
+        let payload = match (name, ty) {
+            ("Channel.new", Ty::Shared("Channel", t)) => t.as_ref(),
+            ("Watch.new" | "Broadcast.new", Ty::Named(_, ts)) => ts.first()?,
+            _ => return None,
+        };
+        if name == "Watch.new" {
+            let value = operand(&f.env, &args[0])?;
+            self.slots += &format!(
+                "let mut {q}: {payload} = {}; let mut {q}tail = 0; let mut {q}closed = false; ",
+                initial(payload)?
+            );
+            f.body += &format!("{q} = {value}; ");
+            self.capacities.insert(q.clone(), 1);
+            self.texts.push("watch closed".into());
+            return Some(q);
         }
         let E::Lit(L::Int(cap @ 1..=1024)) = args[0].kind else {
             return None;
         };
-        let Ty::Shared("Channel", payload) = self.checked.types.get(&e.span)? else {
-            return None;
-        };
-        let q = format!("queue{}", self.capacities.len());
+        if name == "Broadcast.new" {
+            self.texts.push("broadcast closed".into());
+            self.slots += &format!("let mut {q}tail = 0; let mut {q}count = 0; ");
+        }
         let values = vec![initial(payload)?; cap as usize].join(",");
         self.slots += &format!(
             "let mut {q}: Array[{payload}] = [{values}]; let mut {q}head = 0; let mut {q}len = 0; let mut {q}closed = false;\n"
@@ -387,23 +419,27 @@ impl<'a> Machine<'a> {
         let E::Call(n, args) = &e.kind else {
             return None;
         };
-        if let Some(sig) = self.checked.globals.functions.get(&n.text) {
+        let resource = crate::sync_api::operation(&n.text).is_some();
+        if !resource && let Some(sig) = self.checked.globals.functions.get(&n.text) {
             let args = args
                 .iter()
                 .map(|a| operand(env, a))
                 .collect::<Option<Vec<_>>>()?;
             return self.function(sig.function, args);
         }
-        if !matches!(
-            n.text.as_str(),
-            "Channel.send"
-                | "Channel.recv"
-                | "Channel.close"
-                | "Task.sleep"
-                | "Task.join"
-                | "Task.select"
-                | "Task.timeout"
-        ) {
+        if !resource
+            && !matches!(
+                n.text.as_str(),
+                "Channel.send"
+                    | "Channel.recv"
+                    | "Channel.close"
+                    | "Task.sleep"
+                    | "Task.join"
+                    | "Task.zip"
+                    | "Task.select"
+                    | "Task.timeout"
+            )
+        {
             return None;
         }
         let mut child = self.frame(t)?;
@@ -440,10 +476,106 @@ impl<'a> Machine<'a> {
             })
             .collect()
     }
+    // Recheck in rotated order on every sweep. A negative pc is the
+    // registration, so cancellation revokes it before any queue is claimed.
+    fn sync_task(
+        &mut self,
+        f: &mut Frame,
+        name: &str,
+        args: &[Expr],
+        dst: &str,
+        t: &Ty,
+    ) -> Option<()> {
+        let wait = f.suspend("");
+        let ready = format!("claimed = true; {}", wait.resume());
+        let body = if name == "Channel.select_from" {
+            let E::Array(channels) = &args[0].kind else {
+                return None;
+            };
+            let count = channels.len();
+            if !(1..=32).contains(&count) {
+                self.texts.push("expected 1..32 channels".into());
+                format!("{dst} = Err(\"expected 1..32 channels\"); {ready}")
+            } else {
+                let start = pure(&f.env, &args[1])?;
+                let mut scan = format!(
+                    "let mut offset = 0; while !claimed && offset < {count} {{ let index = ((({start}) % {count} + {count}) + offset) % {count}; "
+                );
+                for (i, ch) in channels.iter().enumerate() {
+                    let q = operand(&f.env, ch)?;
+                    let cap = self.capacities.get(&q)?;
+                    scan += &format!(
+                        "if index == {i} {{ if {q}len > 0 {{ {dst} = Ok(({i}, Some({q}[{q}head]))); {q}head = ({q}head + 1) % {cap}; {q}len -= 1; {ready} }} else if {q}closed {{ {dst} = Ok(({i}, None)); {ready} }} }}; "
+                    );
+                }
+                scan + "offset += 1; }"
+            }
+        } else {
+            let handle = operand(&f.env, &args[0])?;
+            let q = self.receivers.get(&handle).unwrap_or(&handle);
+            let cap = self.capacities.get(q)?;
+            let arg = || operand(&f.env, args.get(1)?);
+            let result = match name {
+                "Channel.len" => format!("Ok({q}len)"),
+                "Channel.is_closed" | "Watch.is_closed" => format!("Ok({q}closed)"),
+                "Channel.try_send" => format!(
+                    "if {q}closed {{ Err(\"channel closed\") }} else if {q}len == {cap} {{ Ok(false) }} else {{ {q}[({q}head + {q}len) % {cap}] = {}; {q}len += 1; Ok(true) }}",
+                    arg()?
+                ),
+                "Channel.try_recv" => format!(
+                    "if {q}len > 0 {{ let item = {q}[{q}head]; {q}head = ({q}head + 1) % {cap}; {q}len -= 1; Ok(Some(item)) }} else if {q}closed {{ Err(\"channel closed\") }} else {{ Ok(None) }}"
+                ),
+                "Watch.get" => format!("Ok({q})"),
+                "Watch.version" => format!("Ok({q}tail)"),
+                "Watch.close" | "Broadcast.close" => format!("{{ {q}closed = true; Ok(()) }}"),
+                "Watch.send" => format!(
+                    "if {q}closed {{ Err(\"watch closed\") }} else {{ {q} = {}; {q}tail += 1; Ok(()) }}",
+                    arg()?
+                ),
+                "Watch.changed" => format!(
+                    "if {q}tail > {} {{ Ok(Some(({q}tail, {q}))) }} else {{ Ok(None) }}",
+                    arg()?
+                ),
+                "Broadcast.send" => format!(
+                    "if {q}closed {{ Err(\"broadcast closed\") }} else {{ {q}[{q}tail % {cap}] = {}; {q}tail += 1; Ok({q}count) }}",
+                    arg()?
+                ),
+                "Broadcast.recv" | "Broadcast.try_recv" => {
+                    let read = format!(
+                        "if {handle} < {q}tail - {cap} {{ let skipped = {q}tail - {cap} - {handle}; {handle} += skipped; Lagged(skipped) }} else if {handle} < {q}tail {{ let item = {q}[{handle} % {cap}]; {handle} += 1; Item(item) }} else {{ Closed }}"
+                    );
+                    if name == "Broadcast.recv" {
+                        format!("Ok({read})")
+                    } else {
+                        format!(
+                            "if {handle} < {q}tail || {q}closed {{ Ok(Some({read})) }} else {{ Ok(None) }}"
+                        )
+                    }
+                }
+                _ => return None,
+            };
+            let done = format!("let answer: {t} = {result}; {dst} = answer; {ready}");
+            match name {
+                "Watch.changed" => format!("if {q}tail > {} || {q}closed {{ {done} }}", arg()?),
+                "Broadcast.recv" => format!("if {handle} < {q}tail || {q}closed {{ {done} }}"),
+                _ => done,
+            }
+        };
+        self.io += &format!("if !claimed && {} {{ {body} }}\n", wait.queued());
+        self.blocked += &format!(
+            "if {} {{ {dst} = Err(\"deadlock: every task is waiting on a channel or lock\"); {} }}\n",
+            wait.queued(),
+            wait.resume()
+        );
+        Some(())
+    }
     fn task(&mut self, f: &mut Frame, e: &Expr, t: &Ty, dst: &str) -> Option<()> {
         let E::Call(n, args) = &e.kind else {
             return None;
         };
+        if let Some(name) = crate::sync_api::operation(&n.text) {
+            return self.sync_task(f, &name, args, dst, t);
+        }
         match n.text.as_str() {
             "Channel.send" | "Channel.recv" | "Channel.close" => {
                 let q = pure(&f.env, &args[0])?;
@@ -477,22 +609,23 @@ impl<'a> Machine<'a> {
                     _ => {}
                 }
             }
-            "Task.join" | "Task.select" => {
-                let (item, join) = match t {
-                    Ty::Array(x) => (&**x, true),
-                    Ty::Named(_, ts) => (ts.get(1)?, false),
-                    _ => return None,
-                };
+            "Task.join" | "Task.zip" | "Task.select" => {
                 let mut ids = vec![];
                 let mut start = String::new();
-                for a in args {
+                for (index, a) in args.iter().enumerate() {
+                    let item = match t {
+                        Ty::Array(x) => &**x,
+                        Ty::Named(_, ts) if n.text == "Task.zip" => ts.get(index)?,
+                        Ty::Named(_, ts) => ts.get(1)?,
+                        _ => return None,
+                    };
                     let id = self.spawn(&f.env, a, item)?;
                     start += &format!("pc{id} = 1; ");
                     ids.push(id);
                 }
                 let wait = f.suspend(&start);
                 let ready = wait.resume();
-                if join {
+                if n.text != "Task.select" {
                     let done = ids
                         .iter()
                         .map(|i| format!("pc{i} == -1"))
@@ -503,8 +636,13 @@ impl<'a> Machine<'a> {
                         .map(|i| format!("result{i}"))
                         .collect::<Vec<_>>()
                         .join(",");
+                    let result = if n.text == "Task.zip" {
+                        format!("({values})")
+                    } else {
+                        format!("[{values}]")
+                    };
                     self.groups += &format!(
-                        "if {} && {done} {{ {dst} = [{values}]; {ready} }}\n",
+                        "if {} && {done} {{ {dst} = {result}; {ready} }}\n",
                         wait.queued()
                     );
                 } else {
@@ -518,9 +656,12 @@ impl<'a> Machine<'a> {
                 }
             }
             "Task.timeout" | "Task.sleep" => {
-                let E::Lit(L::Int(ms @ 0..=600000)) = args[0].kind else {
+                // A lifted timeout forwards the caller's literal via a
+                // parameter. Preserve the closed subset's duration bound.
+                let ms = operand(&f.env, &args[0])?.parse::<u32>().ok()?;
+                if ms > 600000 {
                     return None;
-                };
+                }
                 let deadline = self.slot(&Ty::Int)?;
                 let mut start = format!("{deadline} = now + {ms}; ");
                 let mut expired = "Ok(())".to_string();
@@ -597,7 +738,11 @@ impl<'a> Machine<'a> {
         // Keep the trap path out of the dispatch CFG. Inlining every
         // registration on each unwind edge can exhaust the engine's JIT.
         // Each helper takes a snapshot of the frame slots at trap time.
-        let mut helpers = String::new();
+        let mut helpers = if self.receivers.is_empty() {
+            String::new()
+        } else {
+            "enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }\n".into()
+        };
         let mut traps = String::new();
         if self.may_trap {
             let args = (0..self.slot_types.len())
@@ -724,6 +869,7 @@ fn pure(env: &Env, e: &Expr) -> Option<String> {
         E::Var(n) => env.get(&n.text)?.clone(),
         E::Lit(L::Unit) => "()".into(),
         E::Lit(L::Int(i)) => i.to_string(),
+        E::Unary(op, x) if op == "-" => format!("(-{})", pure(env, x)?),
         E::Lit(L::Bool(b)) => b.to_string(),
         E::Lit(L::String(s)) => format!("{:?}", s.as_str()),
         E::Index(a, b) => format!("{}[{}]", pure(env, a)?, pure(env, b)?),

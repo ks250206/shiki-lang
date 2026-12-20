@@ -79,7 +79,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo 機能) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ❌ | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
@@ -91,9 +91,37 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
+## JWT の検証
+
+インタープリター、Native、WASI で `std.jwt` の RS256、ES256、EdDSA を検証できます。
+信頼する発行者から取得した JSON を `jwt.parse_jwks(json)?` に渡します。
+`jwt.decode_header(token)?.kid` は未検証です。署名鍵は鍵種別、曲線、`alg`、`use`、指定された `kid` で絞り込み、1 本に決まる場合だけ使います。
+下の例では有効期限と発行時刻を必須にし、発行から 600 秒まで許可します。
+
+```shiki
+import std.jwt
+
+fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, String] {
+  let keys = jwt.parse_jwks(json)?
+  let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
+  jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))
+}
+```
+
 ## 組み込み型（全 29 型）の対応
 
 `Array`、`Iterator`、`String`、`Char`、`Map`、`Set`、`Deque`、`BinaryHeap`、`EnumMap`、`EnumSet`、`Option`、`Result`、`Bool`、`Cell`、`Int`、`F64`、`F32`、`F16`、`BF16`、`Tensor`、固定幅整数（`I8`〜`I128`, `U8`〜`U128`）の全 29 組み込み型と 978 組み込みメソッドは、**`wasm-gc` を除くすべてのターゲットで対応**しています（`Tensor` の一部 CNN/FFT 操作のみ JS 未対応）。`wasm-gc` では `Int`・`Bool`・`F64`・`Char`・`String`・`Array`・`Option`・`Result`・`Map`・`Set`・`Deque`・`BinaryHeap`・`Iterator` を組み込みプレリュードで扱い（イテレータはインタプリタと同じく遅延評価です）、`std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、機能別権限付きの `shiki:json`・`shiki:regex`・`shiki:crypto` ホスト境界と `wasm:js-string`（ON / 自動ポリフィル / UTF-8 橋渡し OFF）経由で無変更の `std.schema`・`std.serde`・`std.regex`・`std.crypto` を実行できます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。なお `wasm-gc` の `Regex` はホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。
+
+## 明示 SIMD（`Simd[T, N]`）の対応
+
+[`Simd[T, N]`](../../guide/science/#simd-でまとめて計算する) は、どのターゲットでも同じ出力と同じ診断になります（[ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)）。
+
+| レーン型 | インタプリタ | ネイティブ AOT | JIT | WASM (WASI P1) | Wasm-GC | JavaScript |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `F64`・`Int`・`I64`・`Bool` | ✅（一括ループ） | ✅（C ランタイムのハードウェア SIMD） | ✅ | ✅ | ✅ | ✅ |
+| `F32`・`I8`〜`I32`・`U8`〜`U64` | ✅（`F32` は一括ループ） | ✅（同梱の実行系） | ❌ `SHK-B001` | ✅ | ❌ `SHK-B001` | ✅ |
+
+JIT と Wasm-GC は Core IR だけを使うため、スカラーの `F32` や固定幅整数と同じく `SHK-B001` になります。整数レーンのトラップ位置は、レーン演算を定義する `<simd>` の行で報告されます。呼び出し元はバックトレースに表示されます。
 
 ## 全 109 標準モジュールのターゲット対応表
 

@@ -1,0 +1,35 @@
+fn now() -> Result[Int, String] { Ok(42) }
+fn sleep(ms: Int) -> Result[Unit, String] { Ok(()) }
+fn label(value: Int, prefix: String = "v") -> String { f"{prefix}={value}" }
+
+async generator fn events(ch: Channel[Int]) -> AsyncStream[String] effects { Async, Console, Clock } {
+  let value = (await Channel.recv(ch)).unwrap().unwrap()
+  yield dbg!(label(value: value))
+  let _ = await Task.sleep(100000)
+  yield "late"
+}
+
+async fn read() -> Int effects { Async, Console, Clock } {
+  let (head, rest) = [7, 9].iter().next()
+  let w = (await Watch.new(head.unwrap())).unwrap()
+  let bus = (await Broadcast.new[Int](2)).unwrap()
+  let rx = (await Broadcast.subscribe(bus)).unwrap()
+  let ch = (await Channel.new[Int](1)).unwrap()
+  let sent = (await Channel.try_send(ch, (await Watch.get(w)).unwrap())).unwrap()
+  println(f"sent={sent}")
+  let (index, item) = (await Channel.select_from([ch], 0)).unwrap()
+  let _ = await Broadcast.send(bus, item.unwrap())
+  println(await Broadcast.recv(rx))
+  let _ = await Watch.send(w, rest.next().0.unwrap())
+  let _ = await Channel.try_send(ch, (await Watch.get(w)).unwrap())
+  let s = events(ch: ch)
+  let mut labels: Array[String] = []
+  labels .= push((await s.next()).unwrap())
+  println(labels[0])
+  println(await s.next())
+  index
+}
+
+async fn main() effects { Async, Console } {
+  println(await Clock.handle(Task.timeout(200000, Task.timeout(60000, read())), now, now, sleep))
+}

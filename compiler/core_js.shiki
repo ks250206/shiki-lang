@@ -270,6 +270,44 @@ pub fn item_target(f: ir.Function) -> Option[Int] {
   }
 }
 
+// Match the host Core emitter. Lazy fields let recursive declarations
+// describe nested Char values without unfolding an infinite shape.
+fn debug_shape(t: ir.Ty) -> String {
+  match t {
+    ir.Ty.Char => "'c'",
+    ir.Ty.Array(x) => "{i:" + debug_shape(x) + "}",
+    ir.Ty.Slice(x) => "{i:" + debug_shape(x) + "}",
+    ir.Ty.Param(id) => "p[" + ir.index_text(id) + "]",
+    ir.Ty.Adt(id, args) => "$debug" + ir.index_text(id) + "(" + args.iter().map(debug_shape).collect().join(",") + ")",
+    _ => "0",
+  }
+}
+
+fn debug_adt(id: Int, a: ir.Adt) -> String {
+  let mut parts: Array[String] = []
+  let key = match a.shape {
+    ir.Shape.Record(_) if a.item.name == types.TUPLE => {
+      parts = parts.push("'@tuple':p")
+      "v"
+    },
+    ir.Shape.Record(fs) => {
+      for f in fs {
+        parts = parts.push("[" + quote(f.item.name) + "]:" + debug_shape(f.ty))
+      }
+      "f"
+    },
+    ir.Shape.Enum(vs) => {
+      for variant in vs {
+        let name = quote(variant.item.name.split("::").last().unwrap())
+        let args = variant.fields.iter().map(fn(f: ir.Field) { debug_shape(f.ty) }).collect().join(",")
+        parts = parts.push("[" + name + "]:[" + args + "]")
+      }
+      "v"
+    },
+  }
+  "function $debug" + ir.index_text(id) + "(...p){return {get " + key + "(){return {" + parts.join(",") + "}}}}"
+}
+
 fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let span = i.result.span
   let s = site(span)
@@ -307,6 +345,10 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       call + "," + list(args) + ")"
     },
     ir.Op.Perform(id, args) => {
+      if e.p.operations[id].item.name == "$dbg" {
+        let shape = if args.len() > 1 { "," + debug_shape(type_of(e, args[1])) } else { "" }
+        return Ok("debugTrace(" + list(args) + shape + ")")
+      }
       let k = match console(e.p.operations[id].item.name) {
         Some(k) => k,
         None => return Err(unsupported(span, "non-Console operation")),
@@ -602,6 +644,11 @@ pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
   for text in TRACE.split("\n") {
     m = line(m, ir.synthetic(), text)
   }
+  if p.operations.iter().any(fn(op: ir.Operation) { op.item.name == "$dbg" }) {
+    for (id, a) in p.adts.iter().enumerate() {
+      m = line(m, a.item.span, debug_adt(id, a))
+    }
+  }
   for (id, f) in p.functions.iter().enumerate() {
     if f.declaration.is_some() {
       continue
@@ -635,7 +682,7 @@ pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
         ir.FunctionKind.Plain => true,
         _ => false,
       }
-      if found < 0 && (g.signature.item.name == full || g.signature.item.name == "@::" + full) && g.signature.module_id == 0 && g.declaration.is_none() && g.instance.is_none() && plain {
+      if found < 0 && (g.signature.item.name == full || g.signature.item.name == "@::" + full) && g.signature.module_id == pkg.ids.get(f.home).unwrap() && g.declaration.is_none() && g.instance.is_none() && plain {
         found = i
       }
     }
@@ -657,10 +704,14 @@ fn reject(u: Unsupported) -> resolve.Problem {
 // module names and texts `lower.package` takes, `files` the path and text
 // of each file id.
 pub fn generate(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int, disabled: String) -> Result[(String, String), resolve.Problem] {
-  generate_checked(check.check_package(sources)?, files, file, runtime_lines, disabled)
+  configured(sources, files, file, runtime_lines, files, disabled)
 }
 
-pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, disabled: String) -> Result[(String, String), resolve.Problem] {
+pub fn configured(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String) -> Result[(String, String), resolve.Problem] {
+  generate_checked(check.check_package(sources)?, files, file, runtime_lines, trace_files, disabled)
+}
+
+pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String) -> Result[(String, String), resolve.Problem] {
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
   }
@@ -673,7 +724,7 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
       exports = exports.insert(f.name).insert("@::" + f.name)
     }
   }
-  let p = core_opt.optimize_with_exports(lower.core(pkg)?, disabled, exports)?
+  let p = core_opt.optimize_with_exports(lower.core(hir.Package { trace_files, ..pkg })?, disabled, exports)?
   let m = match emit(pkg, p) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),

@@ -308,6 +308,14 @@ async fn main() effects { Async, Process, Console } {
 
 `timeout_ms` が 10000 より大きいときは、`Task.sleep` とチャネル・ロックの待ちの上限もその値まで延びます（[待ち時間の上限とデッドロック](../concurrency/#待ち時間の上限とデッドロック)）。`receive_limit` は TCP の読み取り、HTTP 本文、WebSocket メッセージ、子プロセスの標準出力と標準エラーに個別に適用します。超過やタイムアウトは `Err` になり、子プロセスは停止して終了を待ちます。`Task.timeout` による短い期限も引き続き有効です。HTTP ヘッダーや送信データ、ファイルの上限は別です。`body_limit` を指定すると、HTTP サーバーの受信と送信、HTTP クライアントの送信の本文はこの上限になります（[HTTP サーバー](../http-server/)）。
 
+## 期限とデータの受け渡し
+
+`await Task.timeout(200, Task.timeout(20, work()))` では、内側だけが期限切れになると `Ok(Err("timeout"))` が返ります。外側が先か同時なら `Err("timeout")` です。`Task.join` や `Task.zip` の各引数にも個別の期限を付けられます。
+
+- [時計を差し替える](../host-effects/)と、成功した `Task.sleep(n)` で仮想時間を進められます。JavaScript でも `Clock.handle`、`Random.handle`、ファイル読み取り、HTTP、データベースのハンドラーを使えます。
+- [ジェネレータ](../generator/)から一度ずつ受け取るには `Stream[T]`、待機を伴う場合は `AsyncStream[T]` と `await s.next()` を使います。
+- [チャネル](../concurrency/)の空きを待たずに試すには `Channel.try_send`、最新値の共有には `Watch`、購読者ごとに順番に届けるには `Broadcast` を使います。
+
 ## Core VM と WasmGC の待機とキャンセル
 
 リポジトリのルートで次の両方を試せます。どちらも `Some("A")`、`Some("B")`、`None` の順に表示します。
@@ -319,11 +327,6 @@ shiki run examples/concurrency.shiki --target wasm-gc
 
 直線的な async 関数を最大32フレーム、補助スロット128個まで展開します。直接の await、join、select、timeout と、容量が整数リテラルの Channel.new（1〜1024、`?` で展開）、send、recv、close が対象です。子の起動は構造化された呼び出しに含まれ、独立した Task.spawn はありません。空のキューに相手が待っている場合はバッファを経由せず、両者を一度に再開可能にします。容量0の作成は従来どおり対象外です。キャンセルは未確定の待機を取り消し、登録済みの defer と errdefer を逆順に実行します。
 
-| 提案 | 実行できる範囲 | 今後必要な処理 |
-| --- | --- | --- |
-| #328 | timeout の内側の join、select、直接呼び出し | 多重の直接ネストの型検査、Mutex.with の解放、Clock.handle の対応 |
-| #329 | Console と論理時間の sleep・timeout。全員が待つと次の期限へ進む | JS・WasmGC のホスト効果ハンドラー、Clock.handle と共有するタイマー |
-| #330 | await の継続とローカル値の保存 | Stream、yield とカーソルの .next() の構文・型・再開処理 |
-| #445 | FIFO バッファ、直接転送、Task.select の敗者取り消し | 非ブロッキング操作、公平な選択、Watch と Broadcast の購読状態 |
+Core VM と WasmGC では、閉じたタスクの木に収まる期限の入れ子と、容量やチャネルの組がコンパイル時に決まる同期操作を使えます。論理時計は全員が待つと次の期限に進みます。動的なホスト効果の差し替えやストリームの再開には通常の CLI を使います。
 
 実時間が必要な場合は通常のインタープリター（auto）を使ってください。対応外の構文は明示的な Core と WasmGC では実行前に拒否します。詳細は [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md) を参照してください。

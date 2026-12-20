@@ -10,11 +10,14 @@ import bench
 import ast
 import incremental
 import infer
+import check
+import async_sm
 import core_json
 import core_bin
 import dump
 import format as fmt
 import link
+import lexer
 import lower
 import native_clif
 import parser
@@ -30,8 +33,16 @@ fn parent(path: String) -> String {
 pub struct Package {
   pub parsed: Map[String, ast.Program],
   pub cache: Bool,
+  pub host_syntax: Bool,
   pub sources: Array[(String, String)],
   pub files: Array[(String, String)],
+  pub trace_files: Array[(String, String)],
+}
+
+// Cache only module-local decisions. A declaration in a later module
+// can shadow a host type used by an earlier one.
+fn requires_host(tree: ast.Program) -> Bool {
+  tree.functions.iter().any(fn(f: ast.Function) { f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) })
 }
 
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
@@ -45,8 +56,10 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
+  let mut trace_files: Array[(String, String)] = []
   let mut pending = [("@", roots.get("src:").unwrap_or(parent(entry)))]
   let mut seen: Map[String, String] = Map.new()
+  let mut host_syntax = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
     let bundled = key.starts_with("std.")
@@ -69,13 +82,15 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner && key.contains(".") { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
+      trace_files = trace_files.push((path, source))
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
       let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
       let saved = await incremental.read("imports " + key, digest)
       let imports = if saved != "" {
+        if saved.starts_with("host") { host_syntax = true }
         saved.split("\0").iter().skip(1).collect()
       } else {
-        let tree = match parser.parse_syntax(source) {
+        let tree = match parser.parse_syntax(parser.specialize_objects(source)) {
           Ok(t) => t,
           Err(_) => if docs.is_empty() {
             break
@@ -83,7 +98,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         }
         parsed = parsed.insert(key, tree)
         let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
-        if cache { await incremental.write(digest, ["imports"].concat(paths).join("\0")) }
+        let host = requires_host(tree)
+        if host { host_syntax = true }
+        if cache { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
         paths
       }
       if entry != "-" {
@@ -91,7 +108,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
     }
   }
-  Ok(Package { sources, files, parsed, cache })
+  Ok(Package { sources, files, parsed, cache, host_syntax, trace_files })
 }
 
 fn problem(d: resolve.Problem) -> String { d.code + " " + resolve.key(d.at) + " " + d.message }
@@ -119,15 +136,150 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
   Ok(())
 }
 
+// Register all modules before any backend handoff. The host uses these
+// only when it must reparse a program, never to rewrite a file on disk.
+async fn prepare_host(sources: Array[(String, String)], normalized: Array[(String, String)]) -> Result[Bool, String] effects { Async, FileSystem } {
+  let mut changed = false
+  for (i, (_, source)) in sources.iter().enumerate() {
+    // Leave malformed input to check_package for original byte spans and JSON.
+    let translated = match lexer.host_source(normalized[i].1) { Ok(s) => s, Err(_) => continue }
+    if translated != source && (await Fs.read_text("\0version")).is_ok() {
+      changed = true
+      await Fs.write_text("\0host-source:" + source, translated)?
+    }
+  }
+  Ok(changed)
+}
+
+// The host supplies a single in-memory snapshot, including editor buffers.
+pub async fn host_request() -> Result[Unit, String] effects { Async, FileSystem } {
+  let input = await Fs.list("\0host-input")?
+  let mut sources: Array[(String, String)] = []
+  for i in 0..<(input.len() / 2) { sources = sources.push((input[2 * i], input[2 * i + 1])) }
+  await translate_host(sources)?
+  Ok(())
+}
+
+async fn translate_host(sources: Array[(String, String)]) -> Result[Bool, String] effects { Async, FileSystem } {
+  let (normalized, problems) = check.host_sources(sources)
+  await register_host(sources, normalized, problems)
+}
+
+async fn register_host(sources: Array[(String, String)], normalized: Array[(String, String)], problems: Array[resolve.Problem]) -> Result[Bool, String] effects { Async, FileSystem } {
+  let changed = await prepare_host(sources, normalized)?
+  if !problems.is_empty() {
+    let mut lines: Array[String] = []
+    for p in problems {
+      lines = lines.push("[" + sourcemap.quote(p.code) + "," + p.at.file.to_string() + "," + p.at.start.to_string() + "," + p.at.end.to_string() + "," + sourcemap.quote(p.message) + "]")
+    }
+    await Fs.write_text("\0host-diagnostics", "[" + lines.join(",") + "]")?
+  }
+  Ok(changed)
+}
+
+// The seed cannot diagnose a failed Stage 2 rewrite. In particular, a
+// diagnostic against a projected object or interpolated string would use
+// byte offsets in generated code. Keep the original location instead.
+fn stage2_syntax(source: String) -> Bool {
+  // The seed accepts ordinary trait objects. Only specialization rewrites them here.
+  if parser.specialize_objects(source) != source {
+    return true
+  }
+  let program = match parser.parse_syntax(source) { Ok(p) => p, Err(_) => return false }
+  for e in program.arena {
+    if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+      if n.text == "@interpolate" || n.text.starts_with("@argument:") {
+        return true
+      }
+    }
+  }
+  let mut functions = program.functions
+  for item in program.impls { functions = functions.concat(item.methods) }
+  for f in functions {
+    for param in f.signature.params {
+      if param.default_value != None {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// ADR 0326. The host owns the nominal subscription prelude and the
+// move analysis for affine channel payloads. Match identifier tokens so a
+// comment or string in the compiler itself cannot request a handoff.
+fn needs_host(pkg: Package) -> Bool {
+  if pkg.host_syntax {
+    return true
+  }
+  let mut used: Set[String] = Set.new()
+  let mut declared: Set[String] = Set.new()
+  let names = ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"]
+  for (name, source) in pkg.sources {
+    if name == "std.sync" {
+      return true
+    }
+    if !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
+    let input = lexer.lex(source)
+    let mut previous = ""
+    for token in input.tokens {
+      if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
+      let word = lexer.text(input.source, token)
+      if token.kind == lexer.Kind.Ident && names.contains(word) {
+        if previous == "struct" || previous == "enum" || previous == "type" {
+          declared = declared.insert(word)
+        }
+        used = used.insert(word)
+      }
+      previous = word
+    }
+  }
+  let broadcast = ["Broadcast", "BroadcastReceiver", "BroadcastRecv"]
+  (used.contains("Channel") && used.contains("affine")) || (used.contains("Simd") && !declared.contains("Simd")) || (used.contains("Watch") && !declared.contains("Watch")) || (broadcast.iter().any(fn(n: String) { used.contains(n) }) && !broadcast.iter().any(fn(n: String) { declared.contains(n) }))
+}
+
+// Host-only packages still need declaration binding and interpolation
+// before the frozen parser can lower stream cursors and sync operations.
+async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
+  if !needs_host(pkg) {
+    return false
+  }
+  if (await translate_host(pkg.sources)).is_err() {
+    return false
+  }
+  (await Fs.read_text("\0host-backend")).is_ok()
+}
+
 // ADR 0310. The standalone compiler lacks this virtual host service. Ask
 // only at a compile-time boundary, before running a test or user program.
-async fn handoff(d: resolve.Problem, _pkg: Package) -> Bool effects { Async, FileSystem } {
+async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
   // The full checker resolves traits, host effects and generic decoders that
   // the bootstrap checker cannot yet model. The host rechecks the whole
   // package before compiling it or considering a runner.
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002"
   if d.code == "SHK-I002" && (d.message.contains("imported macros") || d.message.contains("imported constants")) { host = true }
-  host && (await Fs.read_text("\0host-backend")).is_ok()
+  if !host {
+    return false
+  }
+  let (normalized, problems) = check.host_sources(pkg.sources)
+  if d.code != "SHK-B001" && d.code != "SHK-I002" {
+    if d.message.contains("dyn ") {
+      return false
+    }
+    let file = d.at.file
+    if file >= 0 && file < pkg.sources.len() {
+      let source = pkg.sources[file].1
+      if !problems.is_empty() || normalized[file].1 != source || stage2_syntax(source) {
+        return false
+      }
+    }
+  }
+  // Host-only intrinsics can prevent checking a library body. Retain
+  // bindings from the other functions before delegating to the seed.
+  if (await register_host(pkg.sources, normalized, problems)).is_err() {
+    return false
+  }
+  (await Fs.read_text("\0host-backend")).is_ok()
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
@@ -196,21 +348,25 @@ async fn extended_test() -> Result[Unit, String] effects { Async, FileSystem } {
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
   let mut args = [action]
+  let mut trace = true
   let mut policy = ""
   let mut has_policy = false
   let mut locked = false
   let mut argv: Array[String] = []
+  let mut extended = false
   let mut k = 1
   while k < raw.len() {
     let flag = raw[k]
     k += 1
     if action == "test" && (flag == "--timeout-ms" || flag.starts_with("--timeout-ms=")) {
-      return await extended_test()
+      extended = true
+      if flag == "--timeout-ms" { k += 1 }
+      continue
     }
     if flag == "--" && action == "run" {
       argv = raw.iter().skip(k).collect()
       break
-    } else if flag == "--locked" { locked = true } else if flag == "--policy" {
+    } else if flag == "--no-dbg" { trace = false } else if flag == "--locked" { locked = true } else if flag == "--policy" {
       if has_policy {
         return Err("error: duplicate --policy")
       }
@@ -296,14 +452,23 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots, false, false)?
     }
+    if await extended_host(package) {
+      return Ok(())
+    }
     if action == "test" {
       for (_, source) in package.sources {
         if testing.needs_host(source) {
-          return await extended_test()
+          extended = true
         }
       }
     }
-    let checked = match await incremental.checked(package.sources, package.parsed, if package.cache { action } else { "" }, false) {
+    // Test harnesses compile directly from the checked package. Link the
+    // same hidden kernels as build/run before lowering these test bodies.
+    let package = if package.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
+      let lib = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+      Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
+    } else { package }
+    let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
       Ok(c) => c,
       Err(d) => {
         if await handoff(d, package) {
@@ -312,7 +477,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(diagnostic(d, package.files, path, json))
       },
     }
-    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary) {
+    await prepare_host(package.sources, normalized)?
+    if extended {
+      return await extended_test()
+    }
+    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary, if trace { package.trace_files } else { [] }) {
       Ok(value) => value,
       Err(message) => {
         if message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
@@ -425,15 +594,34 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false)?
   } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || backend == "wasm") && action != "check" && !bootstrap, action == "run")? }
+  if !bootstrap && (await extended_host(pkg)) {
+    return Ok(())
+  }
+  let trace_files = if trace { pkg.trace_files } else { [] }
   let disabled = if ["wasm", "wasm-gc", "js"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
   let key = if pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
-    await incremental.graph(pkg.sources, pkg.files, [scope, disabled, if backend == "js" { out } else { "" }])
+    await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else { "" }])
   } else { "" }
-  let cached = await incremental.read("graph " + action, key)
-  let checked: Option[infer.Checked] = if !bootstrap && cached == "" {
-    match await incremental.checked(pkg.sources, pkg.parsed, scope, action == "check") {
-      Ok(c) => Some(c),
+  let saved = await incremental.read("graph " + action, key)
+  // Host preflight runs as "check" and a WASI module may still require
+  // host lowering at validation. Restore translations in each new process.
+  let replay = saved.starts_with("host\0")
+  let cached = if replay { saved.split_once("\0").unwrap().1 } else { saved }
+  let mut translated = false
+  let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
+    match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
+      Ok((checked, normalized)) => {
+        translated = await prepare_host(pkg.sources, normalized)?
+        if backend == "jit" && action == "run" {
+          if let Some(main) = async_sm.async_main(checked) {
+            if let Ok(program) = async_sm.specialize(checked, main) {
+              return await service("\0jit", [core_bin.request(program, pkg.files, false), json.to_string()])
+            }
+          }
+        }
+        Some(checked)
+      },
       Err(d) => {
         if await handoff(d, pkg) {
           return Ok(())
@@ -449,7 +637,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
       Ok(bs) => bs,
       Err(d) if needs_prelude(d) => {
-        let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
+        let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
         testing.wasi_bench(pkg.sources.push(prelude), pkg.files.push(prelude), sample[0], warmup, iterations, disabled).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
       Err(d) => return Err(diagnostic(d, pkg.files, entry, json)),
@@ -460,7 +648,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)
   }
   if action == "check" {
-    if cached == "" { await incremental.write(key, "ok") }
+    if cached == "" { await incremental.write(key, if translated { "host\0ok" } else { "ok" }) }
     return Ok(())
   }
   if action == "build" && out == "" && emit == "exe" && !bootstrap {
@@ -470,6 +658,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
     return Err("SHK-B002 refusing source or ambiguous output path")
   }
+  // Try the four array kernels first. Retry from the original package
+  // with the full prelude if other collection operations also need it.
+  let initial = if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
+    let lib = ("<prelude>", await Fs.read_text("\0parallel-prelude")?)
+    Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
+  } else { pkg }
+  let checked = if initial.sources.len() != pkg.sources.len() && cached == "" {
+    match await incremental.prepare(initial.sources, initial.parsed, scope) {
+      Ok((c, _)) => Some(c),
+      Err(d) => return Err(diagnostic(d, initial.files, entry, json)),
+    }
+  } else { checked }
   if backend == "js" || backend == "wasm-gc" || backend == "wasm" {
     let mut data = ""
     let mut map = ""
@@ -483,11 +683,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let file = if out == "" { "program.mjs" } else { out.replace("\\", "/").split("/").last().unwrap() }
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
-      let (code, mapping) = match core_js.generate_checked(checked.unwrap(), pkg.files, file, lines, disabled) {
+      let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
         Ok(pair) => pair,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          match core_js.generate(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, disabled) {
+          let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+          match core_js.configured(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, trace_files, disabled) {
             Ok(value) => value,
             Err(e) => {
               if await handoff(e, pkg) {
@@ -507,12 +707,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = code
       map = mapping
     } else {
-      let generated = wasmgc.generate_checked(checked.unwrap(), backend == "wasm", if backend == "wasm" { pkg.files } else { [] }, disabled)
+      let generated = wasmgc.generate_checked(checked.unwrap(), backend == "wasm", if backend == "wasm" { initial.files } else { [] }, trace_files, disabled)
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
-          let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
-          let retry = if backend == "wasm" { wasmgc.generate_wasi(pkg.sources.push(prelude), pkg.files.push(prelude), disabled) } else { wasmgc.generate(pkg.sources.push(prelude), disabled) }
+          let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+          let retry = wasmgc.generate_mode(pkg.sources.push(prelude), backend == "wasm", if backend == "wasm" { pkg.files.push(prelude) } else { [] }, trace_files, disabled)
           match retry {
             Ok(value) => value,
             Err(e) => {
@@ -532,29 +732,32 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       data = wasmgc.hex(bytes)
     }
-    if key != "" && cached == "" && !data.contains("\0") { await incremental.write(key, data + "\0" + map) }
-    return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if json && backend == "wasm-gc" { core_json.source_list(pkg.files) } else { "" }].concat(argv))
+    if key != "" && cached == "" && !data.contains("\0") {
+      let marker = if backend == "wasm" && translated { "host\0" } else { "" }
+      await incremental.write(key, marker + data + "\0" + map)
+    }
+    return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if backend == "wasm-gc" && action == "run" { core_json.source_list(pkg.files) } else { "" }].concat(argv))
   }
   if prefix == "" { prefix = parent(out) + ".shiki" }
   let mut request = cached
   let mut plan = ""
   if cached == "" {
-    let mut files = pkg.files
+    let mut files = initial.files
     let lowered = if bootstrap {
       let prelude = await Fs.read_text("\0prelude")?
       files = files.push(("<prelude>", prelude))
-      match await incremental.checked(pkg.sources.push(("<prelude>", prelude)), pkg.parsed, scope, false) {
-        Ok(c) => lower.from_checked(c, true),
+      match await incremental.prepare(pkg.sources.push(("<prelude>", prelude)), pkg.parsed, scope) {
+        Ok((c, _)) => lower.from_checked(c, true, []),
         Err(d) if d.code == "SHK-E002" => return Err(problem(resolve.Problem { code: "SHK-B001", ..d })),
         Err(d) => return Err(problem(d)),
       }
-    } else { match if backend == "native" { lower.native_checked(checked.unwrap()) } else { lower.from_checked(checked.unwrap(), false) } {
+    } else { match if backend == "native" { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
       Ok(p) => Ok(p),
       Err(d) if needs_prelude(d) => {
-        let prelude = await Fs.read_text("\0prelude")?
-        files = files.push(("<prelude>", prelude))
+        let prelude = await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE
+        files = pkg.files.push(("<prelude>", prelude))
         let sources = pkg.sources.push(("<prelude>", prelude))
-        if backend == "native" { lower.native_user(sources) } else { lower.package(sources) }
+        if backend == "native" { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) }
       },
       Err(d) => Err(d),
     }
@@ -605,7 +808,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         },
       }
     }
-    await incremental.write(key, request)
   }
   if action == "run" {
     let dir = await Fs.create_temp_dir(prefix)?
@@ -616,6 +818,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if await link.build_or_handoff(request, ["link", exe, cc, target, prefix, emit, plan], !bootstrap)? {
       return Ok(())
     }
+    if cached == "" { await incremental.write(key, request) }
     let mut flags: Array[String] = []
     if json { flags = flags.push("--format=json") }
     if has_policy { flags = flags.push("--policy").push(policy) }
@@ -638,6 +841,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if save == "" { options = options.push("").push("") }
     options = options.push(host)
   }
-  let _ = await link.build_or_handoff(request, options, !bootstrap)?
+  let handed = await link.build_or_handoff(request, options, !bootstrap)?
+  if !handed && cached == "" { await incremental.write(key, request) }
   Ok(())
 }

@@ -189,6 +189,13 @@ fn concurrent_writers_and_corruption() {
 fn capture_matches_public_dumps() {
     let tmp = fixture();
     let dir = tmp.path();
+    // Exercise both the effect and the compiler-owned parallel call through
+    // the binary bridge, including a capture of a scalar computed by the caller.
+    fs::write(
+        dir.join("main.shiki"),
+        "import dep\nfn main() effects { Console } { let n = dep.answer(); let ys = [1, 2].par_map(fn(x) { x + n }); dbg!(ys); println(n) }\n",
+    )
+    .unwrap();
     fs::write(dir.join("dep.shiki"),"module dep\npub fn answer() -> Int { let s = \"式🙂\\0\"; let a = -9223372036854775808; let b = 1.25; let c = '🙂'; 7 }\n").unwrap();
     trace(
         dir,
@@ -214,7 +221,12 @@ fn capture_matches_public_dumps() {
         json(&dump("core-json")),
         json(&fs::read(dir.join("saved/core.json")).unwrap())
     );
-    assert_eq!(dump("core"), fs::read(dir.join("saved/core.txt")).unwrap());
+    let core = dump("core");
+    assert_eq!(core, fs::read(dir.join("saved/core.txt")).unwrap());
+    let text = String::from_utf8(core).unwrap();
+    assert!(text.contains("$dbg") && text.contains("<prelude>::array_par_map"));
+    let source = fs::read_to_string(dir.join("saved/runtime.c")).unwrap();
+    assert!(source.starts_with("#define SHIKI_PARALLEL 1\n"));
 }
 
 #[test]
@@ -279,4 +291,57 @@ fn transitive_generic_body_and_pipeline_invalidate_the_context() {
         .output()
         .unwrap());
     assert!(log.contains("miss graph check"), "{log}");
+}
+
+#[test]
+fn default_arguments_and_unused_traces_survive_partial_rechecks() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "import dep\nfn main() effects { Console } { let x = dep.answer(); dbg!(x); println(x) }\n",
+    )
+    .unwrap();
+    let run = |disabled: bool, value: i32| {
+        let mut c = cmd(dir, &["run", "main.shiki", "--target", "native"]);
+        if disabled {
+            c.arg("--no-dbg");
+        }
+        let out = c.output().unwrap();
+        assert_eq!(out.stdout, format!("{value}\n").as_bytes(), "{out:?}");
+        let log = ok(out);
+        assert_eq!(log.contains(&format!("x = {value}\n")), !disabled, "{log}");
+        log
+    };
+    for (default, body, value) in [(7, "x", 7), (7, "x + 1", 8), (9, "x + 1", 10)] {
+        fs::write(
+            dir.join("dep.shiki"),
+            format!("module dep\npub fn answer(x: Int = {default}) -> Int {{ {body} }}\n"),
+        )
+        .unwrap();
+        assert!(run(false, value).contains("miss graph run"));
+        assert!(run(false, value).contains("hit graph run"));
+        assert!(run(true, value).contains("miss graph run"));
+        assert!(run(true, value).contains("hit graph run"));
+    }
+}
+
+#[test]
+fn cached_imports_preserve_generator_handoff() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("dep.shiki"),
+        "module dep\npub fn answer() -> Int { 7 }\npub generator fn values() -> Iterator[Int] { yield 7 }\n",
+    )
+    .unwrap();
+    for pass in ["miss", "hit"] {
+        let marker = dir.join(pass);
+        let log = ok(cmd(dir, &["check", "main.shiki"])
+            .env("SHIKI_STAGE2_HANDOFF", &marker)
+            .output()
+            .unwrap());
+        assert!(marker.is_file(), "{log}");
+        assert!(log.contains(&format!("{pass} imports dep ")), "{log}");
+    }
 }

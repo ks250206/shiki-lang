@@ -3,6 +3,8 @@ module incremental
 // ADR 0334. No cache state is needed by the pure checker or the interpreted
 // link adapter. The trusted compiler host supplies hashing and atomic I/O.
 import ast
+import check
+import parser
 import infer
 import lexer
 import resolve
@@ -36,10 +38,11 @@ pub async fn source_key(path: String, source: String) -> String effects { Async,
   await request(["key", "imports", path, source])
 }
 
-pub async fn graph(sources: Array[(String, String)], files: Array[(String, String)], scope: Array[String]) -> String effects { Async, Process } {
+pub async fn graph(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], scope: Array[String]) -> String effects { Async, Process } {
   let mut parts = ["key", "graph"].concat(scope)
   for i in 0..<sources.len() {
     parts = parts.push(sources[i].0).push(files[i].0).push(sources[i].1)
+    if !trace_files.is_empty() { parts = parts.push(trace_files[i].0) }
   }
   await request(parts)
 }
@@ -191,7 +194,19 @@ fn unpack(file: Int, data: String, d: Declarations) -> Tables {
   Tables { defs, types }
 }
 
-pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, validate_only: Bool) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+// Specialized objects have a different coordinate system. Use the mapped
+// diagnostics and normalization of the full checker for those packages.
+pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, Array[(String, String)]), resolve.Problem] effects { Async, Process } {
+  for (_, source) in sources {
+    if parser.specialize_objects(source) != source {
+      return check.prepare(sources)
+    }
+  }
+  let c = await checked(sources, parsed, scope)?
+  check.finish(sources, c)
+}
+
+pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
   let g = resolve.globals(resolve.load_with(sources, parsed)?)?
   if scope == "" || sources.len() != g.modules.len() {
     return infer.check(g)
@@ -228,6 +243,12 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
     saved = saved.push(data)
   }
   let (fresh, _) = infer.check_missing(g, false, hits)?
+  // These plans carry source spans, argument expressions and coercions
+  // beyond the defs/types payload. Recompute only their owning modules.
+  let mut plans: Set[Int] = Set.new()
+  for call in fresh.calls { plans = plans.insert(call.site.file) }
+  for (_, value) in fresh.coercions.iter() { plans = plans.insert(value.0.file) }
+  for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49) }
   let d = declarations(g)
   let mut defs: Array[(Loc, Loc)] = []
   let mut types: Array[(Loc, Ty)] = []
@@ -238,24 +259,22 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   for m in g.modules {
     let i = m.file
     if hits.contains(i) {
-      if !validate_only {
-        let restored = unpack(i, saved[i], d)
-        defs = defs.concat(restored.defs)
-        types = types.concat(restored.types)
-      }
+      let restored = unpack(i, saved[i], d)
+      defs = defs.concat(restored.defs)
+      types = types.concat(restored.types)
     } else {
       let start_a = a
       let start_b = b
       while a < fresh.defs.len() && fresh.defs[a].0.file == i { a += 1 }
       while b < fresh.types.len() && fresh.types[b].0.file == i { b += 1 }
       let table = Tables { defs: fresh.defs[start_a..<a], types: fresh.types[start_b..<b] }
-      let data = pack(table, d)
-      if data != "" { await write(keys[i], data) }
-      if !validate_only {
-        defs = defs.concat(table.defs)
-        types = types.concat(table.types)
+      if !plans.contains(i) {
+        let data = pack(table, d)
+        if data != "" { await write(keys[i], data) }
       }
+      defs = defs.concat(table.defs)
+      types = types.concat(table.types)
     }
   }
-  Ok(infer.Checked { g, defs, types })
+  Ok(infer.Checked { defs, types, ..fresh })
 }

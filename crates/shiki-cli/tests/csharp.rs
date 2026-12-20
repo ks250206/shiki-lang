@@ -66,6 +66,23 @@ fn public_surface_and_companion_match_the_build_report() {
 }
 
 #[test]
+fn null_guards_follow_managed_types_even_when_all_arguments_use_buffers() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("mixed.shiki"),
+        "pub fn mixed(x: I16, y: F16, z: BF16, p: (Int, Int), s: String, xs: Array[I8], opt: Option[Int]) -> I16 { x }",
+    )
+    .unwrap();
+    success(build(dir, "mixed.shiki", &[]));
+    let source = fs::read_to_string(dir.join("mixed.cs")).unwrap();
+    for i in 0..7 {
+        let guard = format!("ArgumentNullException.ThrowIfNull(a{i});");
+        assert_eq!(source.contains(&guard), i >= 4, "{guard}");
+    }
+}
+
+#[test]
 fn unsupported_signatures_and_targets_preserve_existing_files() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
@@ -74,11 +91,7 @@ fn unsupported_signatures_and_targets_preserve_existing_files() {
         "fn private_fn() {}",
         "pub fn id[T](x: T) -> T { x }",
         "pub fn log() effects { Console } { println(42) }",
-        "pub fn identity(x: Option[Set[Int]]) -> Option[Set[Int]] { x }",
-        "pub fn sets(xs: Array[Set[Int]]) -> Array[Set[Int]] { xs }",
         "pub fn matrix(x: Tensor[F32, 2]) -> Tensor[F32, 2] { x }",
-        "pub fn narrow(x: F16) -> F16 { x }",
-        "pub fn answer() -> Result[Int, Set[Int]] { Ok(1) }",
     ] {
         fs::write(dir.join("input.shiki"), source).unwrap();
         let out = build(dir, "input.shiki", &["-o", "keep.cs"]);

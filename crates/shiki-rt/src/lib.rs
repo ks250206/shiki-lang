@@ -70,15 +70,26 @@ pub mod io {
                 "typedef struct { U code; const char *upper, *lower; } CaseMapping;\n",
                 include_str!(concat!(env!("OUT_DIR"), "/case.inc")),
                 include_str!("../c/values.c"),
-                include_str!("../c/collections.c")
+                include_str!("../c/collections.c"),
+                include_str!("../c/simd.c")
             )
         };
     }
     pub const fn jit_source() -> &'static str {
-        concat!("#define SHIKI_JIT\n", values!())
+        // The JIT runs the Core kernels serially. Only native objects
+        // importing shiki_rt_parallel enable the SHIKI_PARALLEL workers.
+        concat!(
+            "#define SHIKI_JIT\n",
+            values!(),
+            include_str!("../c/parallel.c")
+        )
     }
     pub const fn c_runtime_source() -> &'static str {
-        concat!(values!(), include_str!("../c/startup.c"))
+        concat!(
+            values!(),
+            include_str!("../c/startup.c"),
+            include_str!("../c/parallel.c")
+        )
     }
 }
 #[cfg(feature = "io")]

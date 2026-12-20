@@ -1,0 +1,80 @@
+// Disposable test keys and independent Python cryptography signatures.
+import std.jwt
+import std.crypto
+import std.bytes
+
+fn main() effects { Console } {
+  let der = bytes.from_base64url("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrkh-Hzxp5tOIUVRdrMLpGD0WCxSDREpGrdP81gLT3xrTkN_VUn5Qk04cO49dO0SrTu95irgVywzdbXTDbBrIaWX-mjtJ-hIz7hcDtmcR0REyo0TbETf8xohlS1q0Yy_4ReTDS7VdT_24J4KRPP0Olcp-kLq4CcnO07ev3QxF5PZtMLi29hMJ2xcppBDyoAH8ApUADzQU9sVcgoE61hLCKzLB_Oq1ELwpBLOSw2Cio3zxgvoUA1Gr_aVQ1zxAJ6xFpdgH3wr1F_3ImqJIt4Et1yRexQMvg00YCBIXdUDbCsYjPVE91h6Htm2pN-jlXHa2Trk9ShCRLH821dISAX5zvAgMBAAECggEAMhhi03Uhnlq1zkkAIwChyvYHjkS_rbwVw3HQWI9hh51B0QcTv2cuysfmfe8BvVYugo8uwjJcjeM5JRijPLiKRU5PitLV3DIYthIaQGXu6iHNHlej_ZJmilfxu_HJrd1WLETuABBjuLdyqjio0SjAOC0tNrOYhEdlyHTVuqcfEX5zrdEC8N2MJydUqlQR1E0FYcMS5JTPS4mVGkIZuk9GBicBg_DEHcqlCk3o-i5OqySLWquH549P3dworvTWgu69GS8RfoH_zJk2H6S1cTOd8aki60ffX9yWCMkteHXds_4v0IkYRv2pxAqMQYnE1BtPxb7tNY9B2bv-uV4J07z_tQKBgQDs12rZwqA9MAoxbDvwPGNwYSKzwSRLoLRlt8i1jot_RHyc3YvAiQwr3qZwC1tt0Cp-8MkrSaDVTTDsMqIbdyJhsHtH_ADrNptCWOz9n2l7N615Kxbi--NHjGB1U2Fa7059sFqQvK724uIyq9CBRGvKtjy4STFZz-RWpsOnO6L7WwKBgQC5cw-4o8zcYuGDmaIDtFi0fx1z78Vxc-6IYPrPYCbyytuQIyCzE5i4XU7wUGJbSveOzfLys6IfrWrNOxwh8ukCBtokLd2TjH-HackvUwRXHKr1r0Vwrj9jhU-Jh7N4aC554HQSYBGkjPoVqH2VIXFKcg9w3Jf1NHu8H-RO0dHc_QKBgFpTJXr7EOWFBr4miw1p2nqncPag-FinZ2VLnA4x2N2mnuesTnoVSkEI3uzoR-wvcaWL6wzJPb9bewb5oH1dCA29oqanYypRXxEEnQ102GOXrl8Boe7bJajJzpewPvbRQVwJ_-AnNYsOqDmu8Qv7rihXK_0UXO_lqy2o2AFVayj1AoGAKDlb1Jm6yqar8YZ2TMVmZCgaNFZyhgw2VeBrJmXdrNXxT88-vXjnrD2Y7KkS3GhjT9c99gSeiq5rtv42OOrePXFNCYHlSKa11qJMX_Zqv5ZZQpb0wd8ZorV8rgEAHYLDae4UXxP1X7KwX9g-_QTW9OXOkZVXZHkwyXpFZA9ArOUCgYEAygllp-UGdFOGoDTGaFOphR-Uzv1tHD9Wnhpe8srhmtuWSkILAQKk9ECzPtasVr-sdz3SKlul0buD5o4dSM0X9nKdf-jK8ikucJMeW3_D_6BUJP2bX7_Q3O2q3wdfy4SBLcMxVJFL2PGhQqofxaVS9UXV27kJHG6n2kij39Qflls").unwrap()
+  let n = bytes.from_base64url("q5Ifh88aebTiFFUXazC6Rg9FgsUg0RKRq3T_NYC098a05Df1VJ-UJNOHDuPXTtEq07veYq4FcsM3W10w2wayGll_po7SfoSM-4XA7ZnEdERMqNE2xE3_MaIZUtatGMv-EXkw0u1XU_9uCeCkTz9DpXKfpC6uAnJztO3r90MReT2bTC4tvYTCdsXKaQQ8qAB_AKVAA80FPbFXIKBOtYSwisywfzqtRC8KQSzksNgoqN88YL6FANRq_2lUNc8QCesRaXYB98K9Rf9yJqiSLeBLdckXsUDL4NNGAgSF3VA2wrGIz1RPdYeh7ZtqTfo5Vx2tk65PUoQkSx_NtXSEgF-c7w").unwrap()
+  let pk = bytes.from_base64url("BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU").unwrap()
+  let scalar = bytes.from_base64url("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE").unwrap()
+  let rs = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogIm5ldyIsICJ0eXAiOiAiSldUIn0.e30.gPK7ynqduQXkL2ZpKtBX__YbuLG-Hy2Cya8hYYCnY_CBdIFAipbg59NKxSOq9NgsiJ49KxreAzEEzAFuxXF5JtlAci3CS0Auh-HC6-DsEpC3qCh5LMatoHMvyWMFy5MnSD_2Z_3gkZYqauD8y2Zpf7gzbJzDQDAuXiSWTm8dKYs9tqp7KaTFB8oiI81NPprvzmZfuTrJFOKbqarHf21WD57r3PoEU8H0V_nSwX7M_hHq4tzhhhQjoow46pPWhV7oe3qx6Q-i5EfdVlZCxy6C6lhfr3QiRCrto07Fwrs42hEkw7CTLmhK_ZU9ihYuRMGVZj8peWzhi0cmqP7CK68ACw"
+  let es = "eyJhbGciOiAiRVMyNTYiLCAia2lkIjogIm5ldyIsICJ0eXAiOiAiSldUIn0.e30.__wr-0hE79Kx-tWCJo5THp7hK5cq2A8MVGibyjScr66qwmvXq_gCLBJ543J_TvhHE1CKg1_v0lgwPqn91a9jGA"
+  let rsa_key = "{\"kty\": \"RSA\", \"kid\": \"new\", \"n\": \"q5Ifh88aebTiFFUXazC6Rg9FgsUg0RKRq3T_NYC098a05Df1VJ-UJNOHDuPXTtEq07veYq4FcsM3W10w2wayGll_po7SfoSM-4XA7ZnEdERMqNE2xE3_MaIZUtatGMv-EXkw0u1XU_9uCeCkTz9DpXKfpC6uAnJztO3r90MReT2bTC4tvYTCdsXKaQQ8qAB_AKVAA80FPbFXIKBOtYSwisywfzqtRC8KQSzksNgoqN88YL6FANRq_2lUNc8QCesRaXYB98K9Rf9yJqiSLeBLdckXsUDL4NNGAgSF3VA2wrGIz1RPdYeh7ZtqTfo5Vx2tk65PUoQkSx_NtXSEgF-c7w\", \"e\": \"AQAB\"}"
+  let ec_key = "{\"kty\": \"EC\", \"kid\": \"new\", \"crv\": \"P-256\", \"x\": \"axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY\", \"y\": \"T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\", \"alg\": \"ES256\", \"use\": \"sig\"}"
+  assert jwt.decode_header("eyJhbGciOiJFUzI1NiIsImtpZCI6MX0.e30.AA").is_err()
+  assert jwt.decode_header("eyJhbGciOiJFUzI1NiIsInR5cCI6ZmFsc2V9.e30.AA").is_err()
+  assert jwt.decode_header("eyJhbGciOiJFUzI1NiIsImtpZCI6ImEiLCJraWQiOiJiIn0.e30.AA").is_err()
+  assert jwt.decode_header("eyJhbGciOiJFUzI1NiIsImFsZyI6IkhTMjU2In0.e30.AA").is_err()
+  let opts = jwt.VerifyOptions.try_from(100, 1, None, None).unwrap()
+  let c = jwt.empty_claims()
+  let e = [1, 0, 1]
+  assert jwt.VerifyOptions.try_from(100, -1, None, None).is_err()
+  assert jwt.decode_header("eyJhbGciOiJub25lIn0.e30.").is_err()
+  let h = jwt.decode_header(es).unwrap()
+  assert h.kid == Some("new") && h.typ == Some("JWT")
+  assert jwt.decode_unverified(es).unwrap().header == h
+  assert jwt.verify_rs256(n, e, rs, opts).is_ok()
+  assert jwt.verify_es256(pk, es, opts).is_ok()
+  let issued = jwt.sign_rs256(der, c).unwrap()
+  assert jwt.verify_rs256(n, e, issued, opts).is_ok()
+  let signed = jwt.sign_es256(scalar, c).unwrap()
+  assert jwt.verify_es256(pk, signed, opts).is_ok()
+  let parts = es.split(".")
+  let forged = parts[0] + "." + parts[1] + "." + bytes.base64url(Array.filled(64, 1)).unwrap()
+  assert jwt.verify_es256(pk, forged, opts).is_err()
+  let old = ec_key.replace("new", "old")
+  let keys = jwt.parse_jwks("{\"keys\":[" + old + "," + ec_key + "," + rsa_key + "]}").unwrap()
+  assert jwt.verify_with_jwks(keys, es, opts).is_ok()
+  assert jwt.verify_with_jwks(keys, rs, opts).is_ok()
+  assert jwt.verify_with_jwks(keys, issued, opts).is_ok()
+  assert jwt.verify_with_jwks(keys, signed, opts).is_err()
+  for bad in [old, ec_key.replace("sig", "enc"), ec_key.replace("ES256", "RS256")] {
+    let rejected = jwt.parse_jwks("{\"keys\":[" + bad + "]}").unwrap()
+    assert jwt.verify_with_jwks(rejected, es, opts) == Err("no matching JWK for kid: new")
+  }
+  let ed = jwt.sign_ed25519(scalar, c).unwrap()
+  let x = bytes.base64url(crypto.ed25519_public(scalar).unwrap()).unwrap()
+  let okp = jwt.parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + x + "\"}]}").unwrap()
+  assert jwt.verify_with_jwks(okp, ed, opts).is_ok()
+  let hs = jwt.sign_hs256(scalar, c).unwrap()
+  assert jwt.verify_hs256(scalar, hs, opts).is_ok()
+  assert jwt.verify_rs256(n, e, hs, opts).is_err()
+  assert jwt.verify_es256(pk, hs, opts).is_err()
+  assert jwt.verify_with_jwks(keys, hs, opts).is_err()
+  assert jwt.verify_es256(pk, es.replace(".e30.", ".eyJhIjoxfQ."), opts).is_err()
+  assert jwt.verify_rs256(n, e, rs.replace(".e30.", ".eyJhIjoxfQ."), opts).is_err()
+  assert jwt.verify_es256([4].concat(Array.filled(64, 0)), es, opts).is_err()
+  assert crypto.es256_verify(pk, [], Array.filled(64, 0)) != Ok(true)
+  assert crypto.rs256_verify(Array.filled(128, 255), e, [], Array.filled(128, 1)).is_err()
+  assert crypto.rs256_verify(n, e, [], n).is_err()
+  assert crypto.rs256_verify(n, [1], [], Array.filled(256, 1)).is_err()
+  assert crypto.rs256_verify(n, [2], [], Array.filled(256, 1)).is_err()
+  assert jwt.verify_hs256(scalar, hs, jwt.with_require_exp(opts, true)) == Err("JWT missing required exp claim")
+  let limit = jwt.with_max_age(opts, 10)
+  assert jwt.verify_hs256(scalar, hs, limit).is_err()
+  assert jwt.verify_hs256(scalar, hs, jwt.with_max_age(opts, -1)).is_err()
+  let ancient = jwt.sign_hs256(scalar, jwt.Claims { iat: Some(Int.MIN), ..c }).unwrap()
+  let newest = jwt.sign_hs256(scalar, jwt.Claims { iat: Some(Int.MAX), ..c }).unwrap()
+  let extreme = jwt.with_max_age(jwt.verify_options(Int.MAX).unwrap(), Int.MAX)
+  assert jwt.verify_hs256(scalar, ancient, extreme).is_err()
+  assert jwt.verify_hs256(scalar, newest, extreme).is_ok()
+  let strict = jwt.with_reject_future_iat(opts, true)
+  for t in [88, 89, 101, 102] {
+    let timed = jwt.sign_hs256(scalar, jwt.Claims { iat: Some(t), exp: Some(120), ..c }).unwrap()
+    assert jwt.verify_hs256(scalar, timed, opts).is_ok()
+    assert jwt.verify_hs256(scalar, timed, strict).is_ok() == (t <= 101)
+    assert jwt.verify_hs256(scalar, timed, limit).is_ok() == (t >= 89 && t <= 101)
+  }
+  println("jwt ok")
+}

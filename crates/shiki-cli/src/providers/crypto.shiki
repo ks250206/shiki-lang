@@ -58,3 +58,21 @@ pub fn aes256gcm_seal_with(plaintext: Array[Int], aead: AeadKey, nonce: Array[In
 pub fn aes256gcm_open_with(ciphertext: Array[Int], aead: AeadKey, nonce: Array[Int]) -> Result[Array[Int], String] {
   wire.call("crypto", "aes256gcm_open", [aead.key, nonce, aead.aad, ciphertext])
 }
+
+pub fn rs256_sign(private_der: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "rs256_sign", [private_der, message])
+}
+
+pub fn rs256_verify(n: Array[Int], e: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
+  let result = wire.call("crypto", "rs256_verify", [n, e, message, signature])?
+  Ok(result[0] == 1)
+}
+
+pub fn es256_sign(scalar: Array[Int], message: Array[Int]) -> Result[Array[Int], String] {
+  wire.call("crypto", "es256_sign", [scalar, message])
+}
+
+pub fn es256_verify(public_key: Array[Int], message: Array[Int], signature: Array[Int]) -> Result[Bool, String] {
+  let result = wire.call("crypto", "es256_verify", [public_key, message, signature])?
+  Ok(result[0] == 1)
+}

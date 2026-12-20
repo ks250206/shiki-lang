@@ -97,7 +97,7 @@ async fn main() effects { Async, Console } {
 [Ok(100), Ok(100)]
 ```
 
-`Async` は残ります。`Clock.handle` は順に `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` に対応します。テストの `sleep` がすぐに `Ok(())` を返しても、`Task.timeout` の期限やキャンセルには実際の時計を使います。
+`Async` は残ります。`Clock.handle` は順に `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` に対応します。同じハンドラー内で開始した `Task.timeout` の期限は、`Task.sleep(n)` が成功すると実時間を待たずに最初の期限まで最大 `n` ミリ秒進みます。失敗した場合は進みません。入れ子の `Clock.handle` はそれぞれ独立した時計を持ちます。
 
 タスクのハンドラーには名前付き関数かその場で書いたクロージャを使います。ワーカーにも設定を渡すので、キャプチャする値には `Send` と `Sync` が必要です。タスクを準備するときに評価される引数は差し替えの範囲外です。
 

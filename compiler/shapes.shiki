@@ -71,7 +71,7 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
 
 pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   match t {
-    Ty.TyDyn(n) if table.traits.contains_key(n) => return Ok(ir.Ty.Dyn(table.traits.get(n).unwrap(), [])),
+    Ty.TyDyn(n) if table.traits.contains_key(n.split(" + ")[0]) => return Ok(ir.Ty.Dyn(table.traits.get(n.split(" + ")[0]).unwrap(), [])),
     Ty.TyInt => return Ok(ir.Ty.Int),
     Ty.TyUnit => return Ok(ir.Ty.Unit),
     Ty.TyBool => return Ok(ir.Ty.Bool),
@@ -209,7 +209,7 @@ pub fn collect(bootstrap: Bool, g: resolve.Globals, order: Array[Int], modules: 
     for op in m.program.operations { operations = operations.insert(op.name.text, operations.len() + 3) }
   }
   let mut table = Table { native_user: false, wasi: false, bootstrap, operations, traits, ids: Map.new(), items: [] }
-  if resolve.module_by_path(g, "<prelude>").is_some() {
+  if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", 0), ..table }
   }
   for home in order {

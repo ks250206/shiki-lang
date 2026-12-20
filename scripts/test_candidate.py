@@ -1,12 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import tempfile
 import threading
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from candidate import EXE, build, pack, smoke, target_dependencies, unpack
+from candidate import EXE, build, main, pack, prepare_stage2, smoke, stage_wasi, target_dependencies, unpack
 
 
 class CandidateTest(unittest.TestCase):
@@ -51,10 +53,25 @@ class CandidateTest(unittest.TestCase):
                          {f"{crate}-{target}" for crate in ("shiki-cli", "shiki-providers")
                           for target in ("host", "wasm32-wasip1")})
 
-    @patch("candidate.os.cpu_count", return_value=2)
+    @patch("selfhost_determinism.raise_stack_limit")
+    @patch("selfhost_determinism.capture")
+    @patch("candidate.run")
+    @patch("candidate.subprocess.run")
+    def test_prepare_stage2_builds_only_library_and_example(self, run, metadata, capture, stack):
+        metadata.return_value = json.dumps({"target_directory": str(self.work)})
+        self.assertEqual(prepare_stage2(self.work), self.work / "stage2/artifacts")
+        stage1 = "stage1" + Path(EXE).suffix
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            ["cargo", "build", "--release", "--locked", "-p", "shiki-cli", "--lib", "--example", "stage1"],
+            [self.work / "release/examples" / stage1, self.work / stage1],
+        ])
+        self.assertEqual(capture.call_args.args[0].compiler, self.work / stage1)
+
+    @patch("candidate.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
+    @patch("candidate.os.cpu_count", return_value=4)
     @patch("candidate.subprocess.run")
     @patch("candidate.run")
-    def test_smoke_joins_parallel_checks_before_writing_reports(self, run, trap, cpu):
+    def test_smoke_joins_parallel_checks_before_writing_reports(self, run, trap, cpu, pool):
         trap.return_value.returncode = 1
         trap.return_value.stderr = b'{"code":"SHK-R002"}'
         pair = threading.Barrier(2, timeout=5)
@@ -78,6 +95,7 @@ class CandidateTest(unittest.TestCase):
         run.side_effect = probe
         with self.assertRaisesRegex(ValueError, "parallel check failed"):
             smoke(self.work, "1", "host")
+        pool.assert_called_once_with(max_workers=8)
         self.assertTrue(completed.is_set())
         self.assertFalse((self.work / "reports").exists())
 
@@ -105,6 +123,151 @@ class CandidateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "member mismatch"):
             unpack(self.zip, self.files, self.work)
         self.assertFalse((self.work / EXE).exists())
+
+
+class WasiTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.target = self.root / "custom-target"
+        self.release = self.target / "wasm32-wasip1/release"
+        self.bundle = self.root / "wasi"
+        self.modules = {"shiki.wasm": b"runner", "shiki_providers.wasm": b"providers"}
+        self.record = dict(name="guest", version="1", source="registry")
+        self.cache = self.root / "registry/guest"
+        self.package = dict(self.record, license="MIT", repository=None,
+                            manifest_path=str(self.cache / "Cargo.toml"))
+        self.enterContext(patch.dict(os.environ, GITHUB_SHA="revision", SHIKI_PREBUILT_WASI_DIR=""))
+
+    def write_bundle(self):
+        self.bundle.mkdir()
+        for name, data in self.modules.items():
+            (self.bundle / name).write_bytes(data)
+        (self.bundle / "wasi-packages.json").write_text(json.dumps([self.record]), encoding="utf-8")
+
+    @patch("candidate.cargo_artifacts")
+    @patch("candidate.run")
+    def test_export_builds_both_modules_and_only_records_external_artifacts(self, run, artifacts):
+        self.release.mkdir(parents=True)
+        for name, data in self.modules.items():
+            (self.release / name).write_bytes(data)
+        workspace = "path+file:///home/runner/work/shiki#shiki-cli@1"
+        runner = dict(self.record, name="runner")
+        run.side_effect = ["revision", json.dumps({"target_directory": str(self.target)}),
+                           json.dumps({"packages": [{"id": workspace, "source": None},
+                                                    dict(self.record, id="linux-guest"),
+                                                    dict(runner, id="linux-runner"),
+                                                    dict(self.record, id="dev", name="dev")]})]
+        artifacts.side_effect = [[{"package_id": "linux-guest"}],
+                                 [{"package_id": workspace}, {"package_id": "linux-guest"},
+                                  {"package_id": "linux-runner"}]]
+        with patch("sys.argv", ["candidate.py", "--export-wasi-dir", str(self.bundle)]):
+            main()
+        provider_call, runner_call = artifacts.call_args_list
+        self.assertEqual(provider_call, call("shiki-providers", "--target", "wasm32-wasip1"))
+        self.assertEqual(runner_call.args, ("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1"))
+        self.assertEqual(runner_call.kwargs["env"]["CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS"],
+                         "-C link-arg=-zstack-size=33554432 -C strip=symbols")
+        self.assertEqual(json.loads((self.bundle / "wasi-packages.json").read_bytes()), [self.record, runner])
+        for name, data in self.modules.items():
+            self.assertEqual((self.bundle / name).read_bytes(), data)
+
+    def prepare_checkout(self):
+        (self.root / EXE).write_bytes(b"binary")
+        (self.root / "LICENSE").write_bytes(b"license")
+        (self.root / "capabilities.json").write_bytes(b'{"version":"1"}')
+        (self.root / "Cargo.lock").write_bytes(b'[[package]]\nname="guest"\nversion="1"\n'
+                                              b'source="registry"\nchecksum="locked"\n')
+        for path in ("specification/edition-2026.json", "specification/CLDR-LICENSE.txt",
+                     "share/doc/rust/COPYRIGHT-library.html", "share/doc/rust/licenses/Apache-2.0.txt"):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_bytes(b"fixture")
+
+        self.enterContext(patch("candidate.ROOT", self.root))
+        self.enterContext(patch("candidate.SAMPLES", ()))
+        self.enterContext(patch("candidate.prepare_stage2", return_value=self.root / "stage2"))
+        self.enterContext(patch("candidate.smoke"))
+        self.enterContext(patch("builtins.print"))
+
+    @patch("candidate.cargo_artifacts")
+    @patch("candidate.run")
+    def test_prebuilt_resolves_local_ids_and_packages_licenses(self, run, artifacts):
+        self.prepare_checkout()
+        self.write_bundle()
+        workspace = "path+file:///D:/a/shiki#shiki-cli@1"
+        packages = [{"id": workspace, "source": None}, dict(self.package, id="windows-guest"),
+                    dict(self.package, id="other-source", source="other")]
+
+        def command(*args):
+            if args[:2] == ("cargo", "metadata"):
+                return json.dumps({"target_directory": str(self.target), "packages": packages})
+            if args[:2] == ("cargo", "fetch"):
+                self.cache.mkdir(parents=True)
+                (self.cache / "LICENSE").write_bytes(b"Guest license text")
+                return ""
+            return {("git", "rev-parse", "HEAD"): "revision", ("rustc", "-vV"): "host: host",
+                    ("rustc", "--version"): "rustc 1", ("rustc", "--print", "sysroot"): str(self.root)}[args]
+
+        run.side_effect = command
+        argv = ["candidate.py", "--target", "host", "--output", str(self.root)]
+        for flags, default in [(["--wasi-dir", str(self.bundle)], "ignored"), ([], str(self.bundle))]:
+            with self.subTest(flags=flags), patch("sys.argv", argv + flags), \
+                    patch.dict(os.environ, SHIKI_PREBUILT_WASI_DIR=default):
+                artifacts.reset_mock()
+                artifacts.side_effect = [[{"package_id": workspace}],
+                                         [{"package_id": workspace, "executable": str(self.root / EXE)}]]
+                main()
+                self.assertEqual(artifacts.call_args_list, [call("shiki-providers"), call("shiki-cli")])
+                self.assertEqual(os.environ["SHIKI_PROVIDERS_DIR"], str(self.target))
+                for name, data in self.modules.items():
+                    self.assertEqual((self.release / name).read_bytes(), data)
+                with zipfile.ZipFile(self.root / "shiki-1-host.zip") as archive:
+                    inventory = json.loads(archive.read("shiki-1-host/dependencies.json"))
+                    self.assertEqual(inventory, [dict(self.record, license="MIT", repository=None, checksum="locked")])
+                    self.assertIn(b"Guest license text", archive.read("shiki-1-host/THIRD-PARTY.txt"))
+        self.assertEqual([c for c in run.call_args_list if c.args[:2] == ("cargo", "fetch")],
+                         [call("cargo", "fetch", "--locked", "--target", "wasm32-wasip1")])
+
+    @patch("candidate.cargo_artifacts")
+    @patch("candidate.run")
+    def test_default_build_compiles_wasi_locally(self, run, artifacts):
+        self.prepare_checkout()
+        self.cache.mkdir(parents=True)
+        (self.cache / "LICENSE").write_bytes(b"Guest license text")
+        packages = [dict(self.package, id="guest"), {"id": "cli", "source": None}]
+        metadata = json.dumps({"target_directory": str(self.target), "packages": packages})
+        run.side_effect = ["revision", metadata, "host: host", metadata, str(self.root), "rustc 1"]
+        artifacts.side_effect = [[{"package_id": "guest"}], [], [],
+                                 [{"package_id": "cli", "executable": str(self.root / EXE)}]]
+        with patch("sys.argv", ["candidate.py", "--target", "host", "--output", str(self.root)]):
+            main()
+        self.assertEqual([c.args for c in artifacts.call_args_list if "--target" in c.args], [
+            ("shiki-providers", "--target", "wasm32-wasip1"),
+            ("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1"),
+        ])
+
+    def test_rejects_incomplete_or_unmatched_bundle_before_staging(self):
+        self.write_bundle()
+        for name in (*self.modules, "wasi-packages.json"):
+            path = self.bundle / name
+            data = path.read_bytes()
+            path.unlink()
+            for missing in (True, False):
+                if not missing:
+                    path.touch()
+                with self.subTest(name=name, missing=missing), self.assertRaisesRegex(ValueError, name):
+                    stage_wasi(self.bundle, self.release, {})
+            path.write_bytes(data)
+        for field in self.record:
+            packages = {"local": dict(self.package, **{field: "different"})}
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "locked metadata"):
+                stage_wasi(self.bundle, self.release, packages)
+        for invalid in ([], [None], [dict(self.record, id="linux-guest")], [dict(self.record, source=None)]):
+            (self.bundle / "wasi-packages.json").write_text(json.dumps(invalid), encoding="utf-8")
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "WASI package"):
+                stage_wasi(self.bundle, self.release, {})
+        self.assertFalse(self.release.exists())
 
 
 if __name__ == "__main__":

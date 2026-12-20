@@ -741,6 +741,11 @@ fn has_depth(t: ir.Ty) -> Bool {
 }
 
 fn in_prelude(b: Body) -> Bool {
+  // Parallel kernels construct user arrays. Keep the ordinary value-depth
+  // guards on their pushes, just as for an explicit loop at the call site.
+  if b.f.signature.item.name.contains("::array_par_") {
+    return false
+  }
   match b.p.modules.get(b.f.signature.module_id) {
     Some(m) => m.name == PRELUDE || m.name == "<prelude>",
     None => false,
@@ -1081,6 +1086,18 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(b, [i32c(-1), call(runtime_index(b.x, FRAME)), DROP])
     },
     ir.Op.Perform(id, args) => {
+      if b.p.operations[id].item.name == "$dbg" {
+        // The arguments have already been evaluated. Skip just the display
+        // and fd 2 write when the guest environment disables diagnostics.
+        if b.x.wasi { b = put(b, [word(112), I32_EQZ, IF]) }
+        for arg in args {
+          let (next, show) = printer(b, local_ty(b, arg), span)?
+          b = put(get(next, arg), [i32c(0), call(show)])
+        }
+        b = put(b, [i32c(if b.x.wasi { 2 } else { 3 }), i32c(5), i64c(0), call(runtime_index(b.x, PRINT))])
+        if b.x.wasi { b = put(b, [assign_word(108, 0), END]) }
+        return Ok(put(b, [i32c(0)]))
+      }
       if b.x.wasi && ["Cli.exit", "Process.exit"].contains(b.p.operations[id].item.name) {
         return Ok(put(get(b, args[0]), [I32_WRAP, call(1), UNREACHABLE]))
       }
@@ -1117,6 +1134,19 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let result = put(get(get(ready, xs[0]), xs[1]), [call(f)])
         return Ok(if eq { result } else { put(result, [[0xac]]) })
       }
+      // Fixed precision and Unicode case conversion require the WasmGC
+      // host. Let the prebuilt WASI runner handle these operations.
+      if b.x.wasi && (name == "str.upper" || name == "f64.fixed") {
+        return Err(unsupported(span, "intrinsic " + name))
+      }
+      // ADR 0288 host.print type 7 uses operation 2 + precision.
+      if name == "f64.fixed" {
+        let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
+        let mode = put(get(capture, xs[1]), [I32_WRAP, i32c(2), I32_ADD, i32c(7)])
+        let printed = put(get(mode, xs[0]), [I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
+        let (ready, take) = string_helper(printed, "take")
+        return Ok(put(ready, [call(take)]))
+      }
       if b.x.wasi && (name == "f64.parse" || name == "f64.parses") {
         let mut id = b.x.named.get("decimal_parser").unwrap_or(-1)
         if id < 0 {
@@ -1129,14 +1159,15 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         if name == "f64.parses" { b = put(b, [[0x99], double(9218868437227405312), [0x65]]) }
         return Ok(b)
       }
-      if name == "trap.text" || name == "value.text" || b.x.wasi && name == "f64.text" {
+      if name == "trap.text" || name == "value.text" || name == "str.upper" || b.x.wasi && name == "f64.text" {
         let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
         let (next, show) = printer(capture, local_ty(b, xs[0]), span)?
         let printed = put(get(next, xs[0]), [i32c(0), call(show)])
         if name == "trap.text" {
           return Ok(put(printed, [i32c(0), i32c(11), i64c(0), call(runtime_index(b.x, PRINT)), i32c(0)]))
         }
-        let (ready, take) = string_helper(printed, "take")
+        let converted = if name == "str.upper" { put(printed, [i32c(0), i32c(10), i64c(0), call(runtime_index(b.x, PRINT))]) } else { printed }
+        let (ready, take) = string_helper(converted, "take")
         return Ok(put(ready, [call(take), if b.x.wasi { assign_word(16, 128) } else { [] }]))
       }
       if name == "char.is_xid_start" || name == "char.is_xid_continue" {
@@ -2384,7 +2415,9 @@ fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench
         }
         if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
-        if let ir.Op.Intrinsic("value.text", _) = inst.op { take = true }
+        if let ir.Op.Intrinsic(name, _) = inst.op {
+          if name == "value.text" || name == "str.upper" || name == "f64.fixed" { take = true }
+        }
         if let ir.Op.Intrinsic("provider.call", _) = inst.op {
           if wasi && !syscalls.contains("shiki_provider_v1_alloc") {
             syscalls = syscalls.concat(["shiki_provider_v1_alloc", "shiki_provider_v1_exchange", "shiki_provider_v1_release"])
@@ -2577,25 +2610,28 @@ fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.P
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
 pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, false, [], disabled)
+  generate_mode(sources, false, [], [], disabled)
 }
 
-pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, true, files, disabled)
+pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+  generate_mode(sources, true, files, trace_files, disabled)
 }
 
-fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_checked(check.check_package(sources)?, wasi, files, disabled)
+pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled)
 }
 
-pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
   let p = match async_sm.async_main(checked) {
-    Some(main) if wasi => match lower.reachable(wasi_package(checked)?, "main") {
+    Some(main) if wasi => match lower.reachable(hir.Package { trace_files, ..wasi_package(checked)? }, "main") {
       Ok(program) => program,
       Err(_) => async_sm.specialize(checked, main)?,
     },
     Some(main) => async_sm.specialize(checked, main)?,
-    None => lower.reachable(portable(checked, false)?, "main")?,
+    None => {
+      let pkg = portable(checked, false)?
+      lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
+    },
   }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
     Ok(bs) => Ok(bs),
@@ -2652,7 +2688,7 @@ fn literal_bytes(offset: Int, s: String) -> Array[Int] {
 }
 
 // 0..12 ciovec + nwritten, 16 cursor, 20 fault, 24 depth, 28 JSON,
-// 32 quote mode. The byte buffer beginning at 128 grows on demand.
+// 32 quote mode, 112 debug suppression. The byte buffer beginning at 128 grows on demand.
 fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: Int) -> (Extra, Array[Int], Array[Int], Array[Int]) {
   let offset = start.syscalls.len()
   let i = Val.I32
@@ -2711,7 +2747,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   let flush = flat([i32c(0), word(36), STORE32, BLOCK, LOOP, word(0), word(16), I32_GE_U, br_if(1), i32c(4), word(16), word(0), I32_SUB, STORE32, a0, i32c(0), i32c(1), i32c(8), call(0), write_fail, word(8), I32_EQZ, write_fail, i32c(0), word(0), word(8), I32_ADD, STORE32, br(0), END, END, assign_word(16, 128), END])
   code = code.concat(body_bytes([], flush))
   let mut flags: Array[Int] = []
-  let mut tokens = [("SHIKI_DIAGNOSTIC_FORMAT=json", 28, 1), ("SHIKI_WASI_RANDOM=1", 88, 1), ("SHIKI_WASI_CLOCK=1", 92, 1)]
+  let mut tokens = [("SHIKI_DIAGNOSTIC_FORMAT=json", 28, 1), ("SHIKI_WASI_RANDOM=1", 88, 1), ("SHIKI_WASI_CLOCK=1", 92, 1), ("SHIKI_NO_DBG=1", 112, 1)]
   for (name, address) in [("READ", 96), ("CREATE", 100), ("MODIFY", 104)] {
     for fd in 3..<6 { tokens = tokens.push(("SHIKI_WASI_" + name + "=" + fd.to_string(), address, fd)) }
   }
@@ -3208,6 +3244,7 @@ pub fn wasi_package(checked: infer.Checked) -> Result[hir.Package, resolve.Probl
   let mut operations: Map[String, Int] = Map.new()
   let table = shapes.Table { wasi: true, ..p.table }
   let added = shapes.imports(table).len() - shapes.host_operations().len()
+  for (index, (_, name)) in shapes.imports(table).iter().enumerate() { operations = operations.insert(name, index + 3) }
   for name in p.table.operations {
     let index = p.table.operations.get(name).unwrap()
     operations = operations.insert(name, if index >= 3 + shapes.host_operations().len() { index + added } else { index })

@@ -5,6 +5,22 @@ fn main() {
         .split(',')
         .any(|f| f == "wasm");
     if !is_wasm {
+        // Track both JIT and native runtime sources, including optional workers.
+        for file in [
+            "shiki_rt.h",
+            "memory.c",
+            "utf8.c",
+            "math.c",
+            "numbers.c",
+            "io.c",
+            "values.c",
+            "collections.c",
+            "simd.c",
+            "startup.c",
+            "parallel.c",
+        ] {
+            println!("cargo:rerun-if-changed=../shiki-rt/c/{file}");
+        }
         let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("values.c");
         std::fs::write(&path, shiki_rt::jit_source()).unwrap();
         // ADR 0310: the embedded AOT runtime has the same public symbols,
@@ -20,12 +36,15 @@ fn main() {
             "edge",
             "seq",
             "set_int",
+            "simd",
         ] {
             build.define(
                 &format!("shiki_rt_{suffix}"),
                 format!("shiki_jit_rt_{suffix}").as_str(),
             );
         }
+        // ADR 0328: `a * b + c` lanes round twice on every target.
+        build.flag_if_supported("-ffp-contract=off");
         build
             .define(
                 "SHIKI_EXPECTED_ABI",

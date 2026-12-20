@@ -1479,9 +1479,18 @@ fn shiki_command() -> Command {
 
 #[test]
 fn prebuilt_provider_calls_match_the_interpreter() {
+    check_provider_fixture(include_str!("fixtures/providers.shiki"));
+}
+
+#[test]
+fn jwt_providers_match_the_interpreter() {
+    check_provider_fixture(include_str!("fixtures/jwt.shiki"));
+}
+
+fn check_provider_fixture(source: &str) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("providers.shiki");
-    fs::write(&path, include_str!("fixtures/providers.shiki")).unwrap();
+    fs::write(&path, source).unwrap();
     let run = |target: &str| {
         shiki_command()
             .arg("run")

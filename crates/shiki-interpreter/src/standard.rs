@@ -280,9 +280,13 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Random.fill_sample_indices" => (vec![Int, Int, Int], pair(Array(Box::new(Int)))),
         "Crypto.hmac_sha256"
         | "Crypto.hmac_sha512"
+        | "Crypto.rs256_sign"
+        | "Crypto.es256_sign"
         | "Crypto.ed25519_sign"
         | "Crypto.password_hash" => (vec![bytes(), bytes()], bytes()),
-        "Crypto.hmac_sha256_verify"
+        "Crypto.rs256_verify" => (vec![bytes(), bytes(), bytes(), bytes()], Bool),
+        "Crypto.es256_verify"
+        | "Crypto.hmac_sha256_verify"
         | "Crypto.hmac_sha512_verify"
         | "Crypto.ed25519_verify"
         | "Crypto.password_verify" => (vec![bytes(), bytes(), bytes()], Bool),

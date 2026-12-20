@@ -203,6 +203,15 @@ fn generate_mode(
             bindings::export(&mut lower.module, checked, f, &id, name)?;
         }
     }
+    for (path, span) in std::mem::take(&mut lower.module.binding_ctors) {
+        let id = lower
+            .reference(&format!("{path}@try_from"), span)
+            .ok_or_else(|| unsupported(span, "missing boundary constructor"))?;
+        lower.module.line(
+            span,
+            format!("bindingTypes.get({}).ctor = {id};", quote(&path)),
+        );
+    }
     // Methods in imported modules follow the same rule: an `impl` there may
     // also wrap host operations this target cannot run, so lower a method only
     // once emitted code calls it. Methods of the program itself are lowered.
@@ -289,7 +298,11 @@ fn generate_mode(
     }
     // A program whose only conversions are generic (ADR 0204) has the
     // table of named shapes and no shape of its own.
-    if lower.codecs > 0 || lower.codec_table.is_some() {
+    let database = lower.module.code.contains("dbTask.bind(");
+    if database {
+        lower.module.code.push_str(include_str!("db.mjs"));
+    }
+    if database || lower.codecs > 0 || lower.codec_table.is_some() {
         let names = (0..lower.codecs)
             .map(|i| format!("$codec{i}"))
             .collect::<Vec<_>>()
@@ -1772,7 +1785,14 @@ impl Lower<'_> {
         if let Some(effect) = f.effects.labels.iter().find(|s| {
             !matches!(
                 s.as_str(),
-                "Async" | "Console" | "FileSystem" | "Network" | "Clock" | "State"
+                "Async"
+                    | "Console"
+                    | "FileSystem"
+                    | "Network"
+                    | "Clock"
+                    | "Random"
+                    | "Database"
+                    | "State"
             ) && !self.operations.contains(s.as_str())
         }) {
             return Err(unsupported(span, format!("effect {effect}")));
@@ -2510,6 +2530,23 @@ impl Lower<'_> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
         }
+        if let Some(op) = shiki_interpreter::sync_api::operation(&n.text) {
+            self.sync = true;
+            let shape = match op.as_str() {
+                "Watch.new" => {
+                    self.message_shape(args.first().and_then(|a| self.checked.type_at(a.span)))
+                }
+                "Watch.send" | "Broadcast.send" | "Channel.try_send" => {
+                    self.message_shape(args.get(1).and_then(|a| self.checked.type_at(a.span)))
+                }
+                _ => "0".into(),
+            };
+            return Ok(format!(
+                "channelTask.bind(null, {}, {}, {shape})",
+                quote(&op),
+                site(n.span)
+            ));
+        }
         if let Some(id) = self.reference(&n.text, n.span) {
             // A generic async function receives the shapes of its
             // instantiation after its arguments, as in a direct call: a
@@ -2524,6 +2561,18 @@ impl Lower<'_> {
             });
         }
         match n.text.as_str() {
+            "Db.query" | "Db.query_in" | "Db.execute" | "Db.execute_in" | "Db.begin"
+            | "Db.commit" | "Db.rollback" => {
+                let shape = self
+                    .checked
+                    .codec_javascript(n.span, &mut |_| "undefined".into())
+                    .unwrap_or_else(|| "null".into());
+                Ok(format!(
+                    "dbTask.bind(null, {}, {shape}, {})",
+                    quote(&n.text),
+                    site(n.span)
+                ))
+            }
             "Fs.read_text"
             | "Fs.read_bytes"
             | "Fs.list"
@@ -2533,6 +2582,9 @@ impl Lower<'_> {
             | "Fs.replace_bytes"
             | "Fs.create_dir"
             | "Http.get"
+            | "Http.request"
+            | "Uuid.v4"
+            | "Random.bytes"
             | "Cli.args"
             | "Task.sleep"
             | "Clock.now_millis"
@@ -2708,6 +2760,18 @@ impl Lower<'_> {
             return Err(unsupported(e.span, "task expression"));
         };
         let pos = site(e.span);
+        if let Some(ops) = shiki_interpreter::host_operations(&n.text) {
+            self.host = true;
+            let job = self.job(&args[0])?;
+            let mut frames = vec![];
+            for (op, handler) in ops.iter().zip(&args[1..]) {
+                frames.push(format!("[{}, {}]", quote(op), self.expr(handler)?));
+            }
+            return Ok(format!(
+                "[handleHost, [{pos}, {job}, [{}]]]",
+                frames.join(", ")
+            ));
+        }
         match n.text.as_str() {
             "Console.capture" | "Console.handle" => {
                 let job = self.job(&args[0])?;
@@ -2768,7 +2832,7 @@ impl Lower<'_> {
         }
         let pos = site(e.span);
         let mark = self.temps.len();
-        let direct = matches!(&e.kind, ExprKind::Call(n, _) if !matches!(
+        let direct = matches!(&e.kind, ExprKind::Call(n, _) if shiki_interpreter::host_operations(&n.text).is_none() && !matches!(
             n.text.as_str(),
             "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
                 | "Mutex.with" | "Semaphore.with" | "Console.capture" | "Console.handle"
@@ -3218,6 +3282,7 @@ impl Lower<'_> {
             | "is_empty"
             | "get"
             | "first"
+            | "next"
             | "last"
             | "join"
             | "push"
@@ -3404,7 +3469,7 @@ impl Lower<'_> {
             | "exp2" | "ln_1p" | "exp_m1" | "asinh" | "acosh" | "atanh" | "log" | "copysign"
             | "mul_add" | "is_sign_negative" | "is_sign_positive"
             // More collection, text and Option/Result methods (ADR 0143, #446).
-            | "or" | "map_while" | "counts" | "retain" | "last_index_of" | "chunks_exact"
+            | "or" | "map_while" | "counts" | "retain" | "par_map" | "par_filter" | "par_reduce" | "last_index_of" | "chunks_exact"
             | "dedup_by_key" | "unique_by_key" | "contains_value" | "char_byte_indices" | "char_indices" | "rsplit"
             | "trim_start_matches" | "trim_end_matches" | "transpose" | "map_or_else" | "and"
             | "expect_err" | "try_for_each" | "rposition" | "intersperse" => Ok(format!(
@@ -4076,6 +4141,18 @@ impl Lower<'_> {
                         quote(op)
                     ),
                 )
+            }
+            Block(..) if let Some((loc, arg)) = shiki_interpreter::debug_block(&e.kind) => {
+                let label = self.expr(loc)?;
+                if let Some(arg) = arg {
+                    let value = self.expr(arg)?;
+                    let shape = self
+                        .shape(self.checked.type_at(arg.span))
+                        .unwrap_or_else(|| "0".into());
+                    format!("debugTrace({label},{value},{shape})")
+                } else {
+                    format!("debugTrace({label})")
+                }
             }
             Block(stmts, tail) => {
                 let saved = self.locals.clone();

@@ -42,6 +42,8 @@ enum Optimization {
 
 pub mod compiler_host;
 mod core_bin;
+pub mod host_source;
+mod imports;
 pub mod incremental;
 mod provider_link;
 pub mod runtime_cache;
@@ -175,7 +177,7 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
             "Console.print" | "Console.println" | "Console.eprintln" | "Cli.exit"
         );
         let allowed = native_codegen::COMPILER_HOST.contains(&name);
-        if !(console || host.is_some() && allowed) {
+        if !(console || name == "$dbg" || host.is_some() && allowed) {
             return Err((3, format!("unsupported operation: {name}")));
         }
     }
@@ -217,7 +219,7 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
         };
         (3, reason)
     })?;
-    validation::validate(&bytes).map_err(|e| (4, e))?;
+    let parallel = validation::validate(&bytes).map_err(|e| (4, e))?;
     if let Some(text) = clif {
         write(dir, "program.clif", text.as_bytes())?;
     }
@@ -322,6 +324,10 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     });
     let source = shiki_rt::c_runtime_source();
     let mut prefix = String::new();
+    if parallel {
+        prefix.push_str("#define SHIKI_PARALLEL 1\n");
+        write(dir, "parallel", b"")?;
+    }
     if providers {
         prefix.push_str("#define SHIKI_PROVIDERS 1\n");
     }

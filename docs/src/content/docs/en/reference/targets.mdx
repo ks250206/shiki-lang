@@ -79,7 +79,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ⚠️ (`shiki:regex`, `Bytes.utf8`) | ✅ | ✅ | ❌ (Cargo features) |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ❌ | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ⚠️ (`shiki:crypto`, pure JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
@@ -91,9 +91,38 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
+## Verifying JWTs
+
+The interpreter, native and WASI targets support RS256, ES256 and EdDSA in `std.jwt`.
+Pass JSON from a trusted issuer to `jwt.parse_jwks(json)?`.
+Treat `jwt.decode_header(token)?.kid` as unverified. Exactly one signing key must match
+the key type, curve, optional `alg` and `use`, and any supplied `kid`.
+This example requires both expiration and issuance times and allows a maximum age of 600 seconds.
+
+```shiki
+import std.jwt
+
+fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, String] {
+  let keys = jwt.parse_jwks(json)?
+  let opts = jwt.with_require_exp(jwt.verify_options(now)?, true)
+  jwt.verify_with_jwks(keys, token, jwt.with_max_age(opts, 600))
+}
+```
+
 ## Built-in Types (All 29 Types)
 
 All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are **supported on every Shiki target except `wasm-gc`** (only specialized CNN/FFT `Tensor` ops are unsupported on JS). On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with `wasm:js-string` (native ON, automatic polyfill, or UTF-8 bridge OFF) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
+
+## Explicit SIMD (`Simd[T, N]`)
+
+[`Simd[T, N]`](../../guide/science/#compute-in-simd-lanes) prints the same output and reports the same diagnostics on every target ([ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)).
+
+| Lane type | Interpreter | Native AOT | JIT | WASM (WASI P1) | Wasm-GC | JavaScript |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `F64`, `Int`, `I64`, `Bool` | ✅ (batch loops) | ✅ (hardware SIMD in the C runtime) | ✅ | ✅ | ✅ | ✅ |
+| `F32`, `I8` to `I32`, `U8` to `U64` | ✅ (batch loops for `F32`) | ✅ (bundled runtime) | ❌ `SHK-B001` | ✅ | ❌ `SHK-B001` | ✅ |
+
+JIT and Wasm-GC use Core IR only, so these lanes are `SHK-B001`, as scalar `F32` and fixed-width integers are. An integer lane trap is reported at the line of `<simd>` that defines the lane operation. The caller appears in the backtrace.
 
 ## All 109 Standard Library Modules
 

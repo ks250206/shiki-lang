@@ -110,6 +110,7 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     if platform == "macos" { flags = flags.push("-Wl,-dead_strip") }
     if platform == "msvc" { flags = flags.concat(["-Wl,/OPT:REF", "-Wl,/NODEFAULTLIB:libcmt", "-lmsvcrt", "-llegacy_stdio_definitions", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lsynchronization", "-lbcrypt", "-ladvapi32"]) }
   }
+  if platform == "linux" && !has_providers && (await Fs.exists(dir + "/parallel")?) { flags = flags.push("-lpthread") }
   if platform == "linux" { flags = flags.push("-lm") }
   if args.len() == 10 { flags = flags.push("--compiler-host=" + args[9]) }
   match await Process.spawn(cc, flags, "", vars, cwd) {

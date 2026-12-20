@@ -55,6 +55,54 @@ pub(super) fn generate(
     emit(&verified, ast, checked)
 }
 
+// Char and String both use JS strings. Reconstruct the display shape from
+// closed Core types, delaying field expansion for recursive declarations.
+fn debug_shape(t: &IrTy) -> String {
+    match t {
+        IrTy::Char => "'c'".into(),
+        IrTy::Array(x) | IrTy::Slice(x) => format!("{{i:{}}}", debug_shape(x)),
+        IrTy::Param(id) => format!("p[{}]", id.0),
+        IrTy::Adt(id, args) => format!(
+            "$debug{}({})",
+            id.0,
+            args.iter().map(debug_shape).collect::<Vec<_>>().join(",")
+        ),
+        _ => "0".into(),
+    }
+}
+
+fn debug_adt(id: usize, adt: &ir::Adt) -> String {
+    let mut parts = Vec::new();
+    let key = match &adt.shape {
+        Shape::Record(_) if adt.item.name == shiki_syntax::TUPLE => {
+            parts.push("'@tuple':p".into());
+            "v"
+        }
+        Shape::Record(fs) => {
+            for f in fs {
+                parts.push(format!("[{}]:{}", quote(&f.item.name), debug_shape(&f.ty)));
+            }
+            "f"
+        }
+        Shape::Enum(vs) => {
+            for (name, fs) in vs {
+                let tag = quote(name.name.rsplit("::").next().unwrap());
+                let args = fs
+                    .iter()
+                    .map(|f| debug_shape(&f.ty))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                parts.push(format!("[{tag}]:[{args}]"));
+            }
+            "v"
+        }
+    };
+    format!(
+        "function $debug{id}(...p){{return {{get {key}(){{return {{{}}}}}}}}}",
+        parts.join(",")
+    )
+}
+
 fn emit(
     verified: &ir::Verified<'_>,
     ast: &Program,
@@ -73,6 +121,11 @@ fn emit(
             },
             line,
         );
+    }
+    if p.operations.iter().any(|op| op.item.name == "$dbg") {
+        for (id, adt) in p.adts.iter().enumerate() {
+            m.line(adt.item.span, debug_adt(id, adt));
+        }
     }
     for (id, f) in p.functions.iter().enumerate() {
         if f.declaration.is_some() {
@@ -119,6 +172,21 @@ fn emit(
             }
             return Ok(Err(d));
         }
+    }
+    for (path, span) in std::mem::take(&mut m.binding_ctors) {
+        let ctor = format!("{path}@try_from");
+        let id = p
+            .functions
+            .iter()
+            .position(|g| g.signature.item.name == ctor && g.declaration.is_none())
+            .ok_or(Unsupported {
+                span,
+                feature: "boundary constructor",
+            })?;
+        m.line(
+            span,
+            format!("bindingTypes.get({}).ctor = $f{id};", quote(&path)),
+        );
     }
     Ok(Ok(m))
 }
@@ -329,6 +397,13 @@ impl Emitter<'_> {
                     }
                 };
                 format!("{call},{})", list(args))
+            }
+            Op::Perform(id, args) if self.p.operations[id.0].item.name == "$dbg" => {
+                let shape = args
+                    .get(1)
+                    .map(|x| format!(",{}", debug_shape(self.types[x])))
+                    .unwrap_or_default();
+                format!("debugTrace({}{shape})", list(args))
             }
             Op::Perform(id, args) => {
                 let Some(k) = ir::CONSOLE

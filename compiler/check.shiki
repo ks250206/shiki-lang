@@ -8,7 +8,11 @@ module check
 // one `type span Ty` line per typed span, both sorted by span, or the first
 // diagnostic. A span is `file:start:end` (UTF-8 byte offsets).
 
+import arguments
+import ast
 import lexer
+import parser
+import upcast
 import types
 import resolve
 import resolve.{Loc, Problem}
@@ -16,13 +20,132 @@ import infer
 import solver
 
 pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, Problem] {
-  let modules = resolve.load(sources)?
-  let g = resolve.globals(modules)?
-  infer.check(g)
+  let (checked, _) = prepare(sources)?
+  Ok(checked)
 }
 
-// `check_package` that skips the functions that fail and lists their
-// problems first, as `! ...` lines (a debugging aid).
+pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+  let mut specialized: Array[(String, String)] = []
+  let mut sites: Array[Array[(Int, Int, Int)]] = []
+  for (key, text) in sources {
+    let (code, moved) = parser.specialize_mapped(text)
+    specialized = specialized.push((key, code))
+    sites = sites.push(moved)
+  }
+  // Report a problem where the source as written has it.
+  let shifts = sites
+  let written = fn(p: Problem) {
+    if p.at.file < 0 || p.at.file >= shifts.len() || shifts[p.at.file].is_empty() { p } else {
+      let moved = shifts[p.at.file]
+      let limit = sources[p.at.file].1.byte_len()
+      Problem { at: Loc { file: p.at.file, start: parser.unspecialize(moved, p.at.start, limit), end: parser.unspecialize(moved, p.at.end, limit) }, ..p }
+    }
+  }
+  let modules = resolve.load(specialized).map_err(written)?
+  let g = resolve.globals(modules).map_err(written)?
+  let checked = infer.check(g).map_err(written)?
+  finish(specialized, checked)
+}
+
+pub fn finish(specialized: Array[(String, String)], checked: infer.Checked) -> Result[(infer.Checked, Array[(String, String)]), Problem] {
+  // Each pass must consume the exact text used for its byte spans. Bind names
+  // before projecting dyn arguments, then check the generated positional calls.
+  let normalized = arguments.normalize(specialized, checked)
+  let bound = if normalized == specialized { checked } else { recheck(normalized, checked)? }
+  let result = project(normalized, bound)
+  if result == normalized { Ok((bound, normalized)) } else { Ok((recheck(result, bound)?, result)) }
+}
+
+// Explicit arguments stay in evaluation order. Default expressions move
+// to helper functions at the end of the module, in declaration order.
+fn traces(program: ast.Program) -> Array[(Int, ast.Name)] {
+  let mut calls: Array[(Int, ast.Name)] = []
+  for (i, e) in program.arena.iter().enumerate() {
+    if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+      if n.text.starts_with("$dbg:") { calls = calls.push((i, n)) }
+    }
+  }
+  if calls.len() < 2 {
+    return calls
+  }
+  let mut defaults: Array[ast.Span] = []
+  let mut functions = program.functions
+  for item in program.impls { functions = functions.concat(item.methods) }
+  for f in functions {
+    for param in f.signature.params {
+      if let Some(id) = param.default_value { defaults = defaults.push(program.arena[id].span) }
+    }
+  }
+  calls.sort_by_key(fn(call: (Int, ast.Name)) {
+    let at = call.1.span.start
+    let mut group = 0
+    for (i, span) in defaults.iter().enumerate() {
+      if at >= span.start && at < span.end { group = i + 1 }
+    }
+    (group, at, call.0)
+  })
+}
+
+fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[infer.Checked, Problem] {
+  let mut modules = resolve.load(sources)?
+  // The rewritten AST supplies executable expressions and spans. Keep
+  // diagnostic labels from the source, including nested and multi-value calls.
+  for (i, md) in modules.iter().enumerate() {
+    let before = match original.g.modules.iter().find(fn(m: resolve.Module) { m.path == md.path }) { Some(m) => traces(m.program), None => continue }
+    if before.is_empty() { continue }
+    let after = traces(md.program)
+    if before.len() != after.len() { continue }
+    let mut arena = md.program.arena
+    for (j, (id, n)) in after.iter().enumerate() {
+      let label = ast.Name { text: before[j].1.text, ..n }
+      arena[id] = ast.Expr { kind: ast.Syntax.Expr(ast.ExprKind.Call(label)), ..arena[id] }
+    }
+    modules[i] = resolve.Module { program: ast.Program { arena, ..md.program }, ..md }
+  }
+  infer.check(resolve.globals(modules)?)
+}
+
+fn project(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
+  if !c.coercions.entries().any(fn(e: (Int, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
+    return files
+  }
+  let mut result: Array[(String, String)] = []
+  for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
+  result
+}
+
+// Only forward errors that positional seed syntax can no longer express.
+// Host intrinsics and remaining type errors are checked by the host.
+fn binding_problem(p: Problem) -> Bool {
+  if p.code == "SHK-T001" && p.message.starts_with("expected dyn ") && p.message.contains(", found dyn ") {
+    return true
+  }
+  p.code == "SHK-T002" && ["unknown parameter '", "duplicate argument '", "missing required argument '", "too many positional arguments", "named arguments require"].iter().any(fn(prefix: String) { p.message.starts_with(prefix) })
+}
+
+pub fn host_sources(sources: Array[(String, String)]) -> (Array[(String, String)], Array[Problem]) {
+  let files = sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_objects(pair.1)) }).collect()
+  let (c, errors) = match check_lenient(files) { Ok(pair) => pair, Err(_) => return (files, []) }
+  let mut problems: Array[Problem] = []
+  for p in errors {
+    if !binding_problem(p) { continue }
+    let i = p.at.file
+    let source = sources[i].1
+    if source == files[i].1 { problems = problems.push(p) } else {
+      let (_, moved) = parser.specialize_mapped(source)
+      let start = parser.unspecialize(moved, p.at.start, source.byte_len())
+      let end = parser.unspecialize(moved, p.at.end, source.byte_len())
+      problems = problems.push(Problem { at: Loc { file: i, start, end }, ..p })
+    }
+  }
+  let bound = arguments.normalize(files, c)
+  if bound == files {
+    return (project(files, c), problems)
+  }
+  match check_lenient(bound) { Ok((checked, _)) => (project(bound, checked), problems), Err(_) => (bound, problems) }
+}
+
+// Best-effort body inference for host translation and differential tests.
 pub fn check_lenient(sources: Array[(String, String)]) -> Result[(infer.Checked, Array[Problem]), Problem] {
   let modules = resolve.load(sources)?
   let g = resolve.globals(modules)?
@@ -81,6 +204,16 @@ fn reports_the_first_problem() {
 }
 
 @test
+fn explicit_const_arguments_and_direct_dyn_dispatch() {
+  let frame = "struct Frame[const N: Nat] { v: Vector[Int, N] } impl[const N: Nat] Frame[N] { fn of(v: Vector[Int, N]) -> Frame[N] { Frame { v } } }"
+  assert check_package([("@", frame + " fn f(v: Vector[Int, 2]) -> Frame[2] { Frame[2].of(v) }")]).is_ok()
+  let box = "struct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Box[T] { Box { v } } }"
+  assert check_package([("@", box + " fn f(v: Simd[Int, 4]) -> Box[Simd[Int, 4]] { Box[Simd[Int, 4]].of(v) }")]).is_ok()
+  let generic = "trait Id { fn id[T](self: Self, x: T) -> T }"
+  assert check_package([("@", generic + " fn f(v: dyn Id) -> Int { v.id(42) }")]).is_ok()
+}
+
+@test
 fn checks_imports_and_visibility() {
   let geo = ("geo", "module geo\npub fn origin() -> Int { 0 }\nfn hidden() -> Int { 1 }\n")
   let ok = describe(check_package([("@", "import geo\nfn f() -> Int { geo.origin() }\n"), geo]))
@@ -91,8 +224,7 @@ fn checks_imports_and_visibility() {
 
 // Explicit proof tooling entry point. Never invoked by check_package.
 pub fn obligations(sources: Array[(String, String)]) -> Result[Array[solver.Obligation], Problem] {
-  let modules = resolve.load(sources)?
-  let _ = infer.check(resolve.globals(modules)?)?
+  let modules = check_package(sources)?.g.modules
   let mut out: Array[solver.Obligation] = []
   for md in modules { out = out.concat(solver.obligations(md.program, md.file)) }
   Ok(out)
@@ -108,4 +240,80 @@ fn extracts_checked_obligations() {
   assert items[2].kind == "assert"
   assert solver.encode(items[0]).starts_with("vc1 0 3 requires ")
   assert obligations([("@", "fn f() requires 1 {}")]).is_err()
+}
+
+@test
+fn interpolation_types() {
+  let valid = r#"fn f(x: Int) -> String { f"{{x}}={x:04} {f"{x + 1}"}" }"#
+  assert check_package([("@", valid)]).is_ok()
+  for src in [
+    "fn format(s: String) -> Int { 99 }\n" + r#"fn f() -> String { f"plain" }"#,
+    r#"fn f(format: Int) -> String { f"{format:04}" }"#,
+    r#"fn f(a: Option[String]) -> String { a ?? f"{-3.5:06}" }"#,
+    r#"fn f() -> String { f"{'a: loop { break 'a 42 }:04}" }"#,
+    r#"fn f() -> String { f"{"hi":>04} {"hi":<04}" }"#,
+  ] {
+    assert check_package([("@", src)]).is_ok()
+  }
+  for prefix in ["foo", "(g)", "obj.method", "Type.assoc", "Variant"] {
+    let src = "fn f() { let y = " + prefix + r#" f"a={1}" }"#
+    assert describe(check_package([("@", src)]))[0].starts_with("! SHK-P001")
+  }
+  for (field, code) in [(r#"f"{}""#, "SHK-P001"), (r#"f"{1""#, "SHK-P001"), (r#"f"}""#, "SHK-P001"), (r#"f"{1:q}""#, "SHK-P001"), (r#"f"{NoShow {}}""#, "SHK-T007"), (r#"f"{"str":.2f}""#, "SHK-T001"), (r#"f"{missing}""#, "SHK-N001")] {
+    let src = "struct NoShow {}\nfn f() -> String { " + field + " }"
+    assert describe(check_package([("@", src)]))[0].starts_with("! " + code)
+  }
+}
+
+@test
+fn argument_binding() {
+  let lib = ("lib", "module lib\nfn port() -> Int { 42 }\npub fn connect(a: Int, b: Int = port()) -> Int { a - b }")
+  let src = "import lib\nfn f(a: Int) -> Int { lib.connect(b: lib.connect(a:), a:) }"
+  let (_, sources) = prepare([("@", src), lib]).unwrap()
+  assert sources[0].1.contains("let __shikiArg0 = lib.connect(a, lib.__shikiArgdefaultArg")
+  assert sources[0].1.contains("lib.connect(__shikiArg1, __shikiArg0)")
+  assert check_package([("@", "import lib.{connect}\nfn f() -> Int { connect(3) }"), lib]).is_ok()
+  assert check_package([("@", "fn pad[T](xs: Array[T], extra: Array[T] = []) -> Int { xs.len() + extra.len() }\nfn f() -> Int { pad[Int](xs: [1]) }")]).is_ok()
+}
+
+@test
+fn argument_errors() {
+  for src in [
+    "fn f(x: Int = false) {}",
+    "fn f(x: Int, y: Int = x) {}",
+    "fn f(x: Int = y, y: Int = 1) {}",
+    "fn f(x: Int = 1, y: Int) {}",
+    "fn f(x: Unit = println(1)) effects { Console } {}",
+    "fn f(x: Int) { f(x: 1, 2) }",
+    "fn f(x: Int) { f(y: 1) }",
+    "fn f(x: Int) { f(1, x: 1) }",
+    "fn f(x: Int) { f(x: 1, x: 1) }",
+    "fn f(x: Int, y: Int) { f(y: 1) }",
+    "fn f(g: fn(Int) -> Int) { let a = g(x: 1) }",
+    "trait T { fn f(self: Self, x: Int = 1) }",
+    "fn f() { let g = fn(x: Int = 1) { x } }",
+  ] {
+    assert check_package([("@", src)]).is_err()
+  }
+}
+
+@test
+fn sync_handles_have_no_structural_equality() {
+  let source = "struct Holder { w: Watch[Int] }\nasync fn f() -> Result[Bool, String] effects { Async } {\n  let w = (await Watch.new(1))?\n  let b = (await Broadcast.new[Int](1))?\n  let r = (await Broadcast.subscribe(b))?\n"
+  for (value, ty) in [("w", "Watch[Int]"), ("b", "Broadcast[Int]"), ("r", "BroadcastReceiver[Int]"), ("Holder { w }", "Holder")] {
+    for op in ["==", "!="] {
+      let d = check_package([("@", source + "  Ok(" + value + " " + op + " " + value + ")\n}")]).unwrap_err()
+      assert d.code == "SHK-T001"
+      assert d.message == "operator 'equality' is not defined for " + ty
+    }
+  }
+  let transfer = "  let ch = (await Channel.new[Watch[Int]](1))?\n  (await Channel.try_send(ch, w))?\n  let _ = await Watch.new((w, b, r))\n  Ok(1 == 1)\n}"
+  assert check_package([("@", source + transfer)]).is_ok()
+  let late = "fn f() { let v = None; let same = v == v; let x: Option[Watch[Int]] = v }"
+  assert check_package([("@", late)]).unwrap_err().code == "SHK-T001"
+  let local = "struct Watch { t: Int }\nimpl Watch { fn sample(t: Int) -> Watch { Watch { t } } }\nfn f() -> Bool { Watch.sample(1) == Watch.sample(1) }"
+  assert check_package([("@", local)]).is_ok()
+  let tree = "enum Tree[T] { Leaf(T), Branch(Array[Tree[T]]) }\nfn eq(t: Tree[Int]) -> Bool { t == t }"
+  assert check_package([("@", tree)]).is_ok()
+  assert check_package([("@", tree.replace("Tree[Int]", "Tree[Broadcast[Int]]"))]).unwrap_err().code == "SHK-T001"
 }

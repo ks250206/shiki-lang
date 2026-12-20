@@ -2,7 +2,7 @@
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use shiki_interpreter::{Checked, Ty};
-use shiki_syntax::{Diagnostic, Dtype, Fallible, Function, Numeric, Program, Span};
+use shiki_syntax::{Diagnostic, Dtype, Fallible, Function, Numeric, Program, Span, TUPLE, Width};
 use std::{
     fmt::{Display, Write as _},
     fs,
@@ -42,12 +42,16 @@ impl Export<'_> {
             .join(", ")
     }
     fn call(&self) -> String {
-        let args = (0..self.params.len())
-            .map(|i| format!("a{i}.into_value()"))
+        let args = self
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("crate::Bridge::<{}>::into_value(a{i})", marker(t)))
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "Bridge::from_value(dispatch({:?}, vec![{args}], 0))",
+            "crate::Bridge::<{}>::from_value(dispatch({:?}, vec![{args}], 0))",
+            marker(self.result),
             self.function.name.text
         )
     }
@@ -59,10 +63,37 @@ impl Export<'_> {
     }
 }
 
+// A Rust representation can carry several Shiki types (e.g. f32 and both
+// halves, or lists and sets). Keep that distinction in a zero-cost marker.
+fn marker(t: &Ty) -> String {
+    match t {
+        Ty::Narrow(Dtype::F16 | Dtype::BF16) | Ty::Fixed(Width::I128 | Width::U128) => {
+            format!("crate::As{t}")
+        }
+        Ty::Array(x) => format!("Vec<{}>", marker(x)),
+        Ty::Set(x) => format!("crate::AsSet<{}>", marker(x)),
+        Ty::Map(k, v) => format!("crate::AsMap<{}, {}>", marker(k), marker(v)),
+        Ty::Result(k, v) => format!("Result<{}, {}>", marker(k), marker(v)),
+        Ty::Option(x) => format!("Option<{}>", marker(x)),
+        Ty::Named(n, ts) if n == TUPLE => tuple(ts, marker),
+        _ => "()".into(),
+    }
+}
+
+fn tuple(ts: &[Ty], render: fn(&Ty) -> String) -> String {
+    format!("({})", ts.iter().map(render).collect::<Vec<_>>().join(", "))
+}
+
 fn rust_type(t: &Ty) -> String {
     match t {
         Ty::Unit => "()".into(),
         Ty::Int => "i64".into(),
+        Ty::Fixed(Width::I128 | Width::U128) => format!("crate::Host{t}"),
+        Ty::Fixed(w) => w.suffix().into(),
+        Ty::Narrow(Dtype::F16 | Dtype::BF16) => "crate::HostHalf".into(),
+        Ty::Named(n, ts) if n == TUPLE => tuple(ts, rust_type),
+        Ty::Set(x) => format!("Vec<{}>", rust_type(x)),
+        Ty::Map(k, v) => format!("Vec<({}, {})>", rust_type(k), rust_type(v)),
         Ty::F64 => "f64".into(),
         Ty::Narrow(Dtype::F32) => "f32".into(),
         Ty::Bool => "bool".into(),
@@ -71,7 +102,7 @@ fn rust_type(t: &Ty) -> String {
         Ty::Array(x) => format!("Vec<{}>", rust_type(x)),
         Ty::Option(x) => format!("Option<{}>", rust_type(x)),
         Ty::Result(x, y) => format!("Result<{}, {}>", rust_type(x), rust_type(y)),
-        Ty::Named(name, _) => local(name).into(),
+        Ty::Named(name, _) => local(name),
         Ty::Numeric(Numeric::Tensor(..)) => "dlpack::Tensor".into(),
         _ => unreachable!("validated export"),
     }

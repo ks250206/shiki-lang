@@ -533,6 +533,12 @@ impl Scope<'_, '_> {
     fn obligations(&self, bounds: &[(ast::Name, ast::Name)]) -> Result<Vec<hir::Obligation>> {
         bounds
             .iter()
+            // Sealed transfer markers have no dispatch slots. The source
+            // checker has already discharged the concrete obligations.
+            .filter(|(_, bound)| {
+                !matches!(bound.text.as_str(), "Send" | "Sync")
+                    || self.traits.contains_key(&bound.text)
+            })
             .map(|(param, bound)| {
                 Ok(hir::Obligation {
                     span: bound.span,
@@ -1942,6 +1948,64 @@ impl<'a> Builder<'a, '_> {
                     return Err(unsupported(span, "operand type"));
                 }
                 H::Unary(op, Box::new(x))
+            }
+            A::Block(..) if let Some((loc, arg)) = crate::debug_block(&node.kind) => {
+                console(self.operations);
+                let op = {
+                    let mut ops = self.operations.borrow_mut();
+                    let id = ops
+                        .iter()
+                        .position(|o| o.item.name == "$dbg")
+                        .unwrap_or_else(|| {
+                            ops.push(Operation {
+                                item: synthetic("$dbg"),
+                                signature: None,
+                            });
+                            ops.len() - 1
+                        });
+                    EffectOpId(id)
+                };
+                let label = self.expr(loc, scope)?;
+                if let Some(arg) = arg {
+                    let block = self.child_scope(scope, span);
+                    let value = self.expr(arg, block)?;
+                    let local = self.frame.locals.bind(hir::Local {
+                        item: synthetic("$trace"),
+                        ty: ty.clone(),
+                        scope: block,
+                        local: false,
+                        affine: false,
+                        mutable: false,
+                    });
+                    self.origins.insert(local, value.origins.clone());
+                    let read = self.made(span, ty.clone(), H::Read(local));
+                    let pat = hir::Pattern {
+                        span,
+                        ty: ty.clone(),
+                        kind: hir::PatternKind::Bind(local),
+                    };
+                    let trace = self.made(
+                        span,
+                        IrTy::Unit,
+                        H::Perform(op, vec![label, self.made(span, ty.clone(), H::Read(local))]),
+                    );
+                    H::Block(
+                        block,
+                        vec![
+                            hir::Statement {
+                                span,
+                                kind: hir::StatementKind::Let(pat, value),
+                            },
+                            hir::Statement {
+                                span,
+                                kind: hir::StatementKind::Eval(trace),
+                            },
+                        ],
+                        Box::new(read),
+                    )
+                } else {
+                    H::Perform(op, vec![label])
+                }
             }
             A::Block(ss, tail) => {
                 let child = self.child_scope(scope, span);

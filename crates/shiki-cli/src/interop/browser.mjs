@@ -2,11 +2,17 @@
 const scalars = {
   bool: { kind: "bool", size: 1, align: 1, data: "Uint8" },
   char: { kind: "char", size: 4, align: 4, data: "Uint32" },
-  s64: { kind: "s64", size: 8, align: 8, data: "BigInt64", array: BigInt64Array },
   f32: { kind: "f32", size: 4, align: 4, data: "Float32", array: Float32Array },
   f64: { kind: "f64", size: 8, align: 8, data: "Float64", array: Float64Array },
   string: { kind: "string", size: 8, align: 4 },
 };
+for (const size of [1, 2, 4, 8]) {
+  for (const signed of [false, true]) {
+    const kind = (signed ? "s" : "u") + size * 8;
+    const data = (size === 8 ? "Big" : "") + (signed ? "Int" : "Uint") + size * 8;
+    scalars[kind] = { kind, size, align: size, data, array: globalThis[data + "Array"] };
+  }
+}
 const type = id => typeof id === "string" ? scalars[id] : schema.types[id];
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -35,6 +41,10 @@ function extent(n, stride) {
 function snapshot(t, v) {
   switch (t.kind) {
     case "bool": if (typeof v === "boolean") return Number(v); break;
+    case "s8": case "s16": case "s32": case "u8": case "u16": case "u32":
+      if (Number.isInteger(v) && new t.array([v])[0] === v) return v;
+      break;
+    case "u64": if (typeof v === "bigint" && BigInt.asUintN(64, v) === v) return v; break;
     case "s64": if (typeof v === "bigint" && BigInt.asIntN(64, v) === v) return v; break;
     case "f32": case "f64": if (typeof v === "number") return v; break;
     case "string": if (typeof v === "string" && v.isWellFormed()) return encoder.encode(v); break;
@@ -161,6 +171,8 @@ function lift(memory, t, address, direct) {
     }
     default: {
       const v = address === null ? direct : memory["get" + t.data](address, true);
+      if (t.kind === "u64") return BigInt.asUintN(64, v);
+      if (t.kind === "u32") return v >>> 0;
       if (t.kind === "bool") return Boolean(v);
       if (t.kind === "char") return String.fromCodePoint(v);
       return v;

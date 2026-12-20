@@ -101,7 +101,7 @@ fn incompatible_exports_fail_closed_before_replacing_files() {
             "python",
         ),
         (
-            "pub fn echo(x: Set[Int]) -> Set[Int] { x }",
+            "pub fn echo(x: Iterator[Int]) -> Iterator[Int] { x }",
             "--bindings",
             "python",
         ),
@@ -280,3 +280,6 @@ fn variants_shared_by_two_enums_cross_the_boundary_as_written() {
 
 #[path = "interop/wasm_adt.rs"]
 mod wasm_adt;
+
+#[path = "interop/boundary.rs"]
+mod boundary;

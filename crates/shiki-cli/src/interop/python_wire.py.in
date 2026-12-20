@@ -1,7 +1,7 @@
 from dataclasses import dataclass as _dataclass
 from io import BytesIO as _BytesIO
 import struct as _struct
-from typing import Generic as _Generic, TypeVar as _TypeVar, Optional as _Optional, Union as _Union
+from typing import Callable as _Callable, Generic as _Generic, TypeVar as _TypeVar, Optional as _Optional, Union as _Union
 
 
 _T = _TypeVar("_T")
@@ -47,7 +47,15 @@ def _count(value):
 
 def _write(out, t, value):
     kind = t if _b.type(t) is _b.str else t[0]
-    if kind in _format:
+    if kind == "fixed" and _b.type(value) is _b.int:
+        out.write(value.to_bytes(_b.int(t[1][1:]) // 8, "little", signed=t[1][0] == "i"))
+    elif kind == "half" and _b.type(value) is _b.float:
+        # Preserve binary64 until Dtype.round, including near-midpoint inputs.
+        out.write(_struct.pack("<d", value))
+    elif kind == "tuple" and _b.type(value) is _b.tuple and _b.len(value) == _b.len(t[1]):
+        for ty, item in _b.zip(t[1], value):
+            _write(out, ty, item)
+    elif kind in _format:
         val = _argument(t, value, [])
         if kind == "f32":
             val = _c.c_float(val).value
@@ -97,6 +105,12 @@ def _read(data, t):
         return _struct.unpack("<I", data.read(4))[0]
 
     kind = t if _b.type(t) is _b.str else t[0]
+    if kind == "fixed":
+        return _b.int.from_bytes(data.read(_b.int(t[1][1:]) // 8), "little", signed=t[1][0] == "i")
+    if kind == "half":
+        return _struct.unpack("<d", data.read(8))[0]
+    if kind == "tuple":
+        return _b.tuple(_read(data, ty) for ty in t[1])
     if kind in _format:
         fmt = _format[kind]
         return _struct.unpack(fmt, data.read(_struct.calcsize(fmt)))[0]

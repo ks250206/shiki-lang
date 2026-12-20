@@ -170,12 +170,10 @@ pub(super) fn host_needs(
         for b in &f.blocks {
             for i in &b.instructions {
                 match &i.op {
-                    Op::Perform(_, args) if args.len() == 1 => {
-                        if let Some(ty) = def_tys.get(&args[0])
-                            && contains_string(p, ty)
-                        {
-                            prints_string = true;
-                        }
+                    Op::Perform(_, args) => {
+                        prints_string |= args
+                            .iter()
+                            .any(|arg| def_tys.get(arg).is_some_and(|ty| contains_string(p, ty)));
                     }
                     Op::Intrinsic(k, args) => {
                         n.math |= matches!(

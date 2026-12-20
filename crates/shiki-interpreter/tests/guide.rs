@@ -4,6 +4,15 @@ use shiki_interpreter::check;
 use shiki_syntax::load;
 use std::{fs, path::Path};
 
+/// Portable SIMD types (ADR 0328) are lowered after loading, as `shiki`
+/// does; the kernels get a file id past every loaded module.
+fn simd(program: &mut shiki_syntax::Program) -> shiki_syntax::Fallible<()> {
+    if shiki_interpreter::simd::uses(program) {
+        shiki_interpreter::simd::normalize(program, 1 << 20)?;
+    }
+    Ok(())
+}
+
 /// `fence` is "```" for the documentation pages and "~~~" for SPECIFICATION.md.
 fn verify_page(path: &Path, fence: &str) -> usize {
     let opener_tag = format!("{fence}shiki");
@@ -27,13 +36,14 @@ fn verify_page(path: &Path, fence: &str) -> usize {
             source.push_str(s);
             source.push('\n');
         }
-        let program = load(&source, |path, _| {
+        let mut program = load(&source, |path, _| {
             modules
                 .get(path)
                 .cloned()
                 .ok_or(std::io::ErrorKind::NotFound.into())
         })
         .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        simd(&mut program).unwrap_or_else(|e| panic!("{location}: {e:?}"));
         // A fence titled "<package>/src/lib.shiki" defines that package's entry point.
         let library = opener
             .strip_prefix(opener_tag.as_str())
@@ -187,8 +197,9 @@ fn std_reference_examples() {
             continue;
         }
         let title = code.lines().next().unwrap_or_default().to_owned();
-        let program = load(&code, |_, _| Err(std::io::ErrorKind::NotFound.into()))
+        let mut program = load(&code, |_, _| Err(std::io::ErrorKind::NotFound.into()))
             .unwrap_or_else(|e| panic!("{title}: {e:?}"));
+        simd(&mut program).unwrap_or_else(|e| panic!("{title}: {e:?}"));
         let checked = check(&program).unwrap_or_else(|e| panic!("{code}\n{e:?}"));
         let mut output = vec![];
         checked

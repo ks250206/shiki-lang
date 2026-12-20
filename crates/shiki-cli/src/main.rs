@@ -4,6 +4,7 @@ mod allocations;
 mod assist;
 #[cfg(not(target_family = "wasm"))]
 mod backend;
+mod builtin_args;
 mod bundle;
 #[cfg(not(target_family = "wasm"))]
 mod compat;
@@ -12,6 +13,7 @@ mod development;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod frontend;
+mod imports;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
 #[cfg(not(target_family = "wasm"))]
@@ -19,6 +21,7 @@ mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 mod notebook;
+mod parallel;
 mod pipeline;
 #[cfg(target_family = "wasm")]
 mod playground;
@@ -28,6 +31,7 @@ mod plot_export;
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
+mod streams;
 mod testing;
 #[cfg(not(target_family = "wasm"))]
 mod wit_bindings;
@@ -281,10 +285,10 @@ impl Project {
     }
 }
 
-const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --watch] [-- ARG...]
+const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--stdin | --watch] [-- ARG...]
        shiki check [file.shiki|directory] [--all] [--watch] [--policy FILE] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
-       shiki test [file.shiki|directory] [--filter TEXT] [--failed] [-u|--update-snapshots]
+       shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--failed] [-u|--update-snapshots]
                  [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked
@@ -293,7 +297,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--target wasm|wasm-gc|native|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasm-gc|native|js|wit|component|browser|core-ir] [-o FILE]
        shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
@@ -306,7 +310,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory] [--format json]
-       shiki bench [file.shiki|directory|--suite arrays] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
+       shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target interpreter|jit|native|wasm|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
@@ -386,6 +390,9 @@ struct ProofOptions {
 fn broken_pipe(message: &str) -> bool {
     message.contains("Broken pipe") || message.contains("os error 32") || message.contains("EPIPE")
 }
+
+mod host_source;
+static NO_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
@@ -489,8 +496,18 @@ fn command() -> ExitCode {
         shiki_compiler::incremental::options(&mut argv);
     }
     #[cfg(not(target_family = "wasm"))]
+    frontend::debug_options(&mut argv);
+    #[cfg(not(target_family = "wasm"))]
     if let Some(code) = frontend::dispatch(&argv) {
         return code;
+    }
+    if NO_DBG.get() == Some(&true)
+        && let Some(i) = argv
+            .iter()
+            .take_while(|s| *s != "--")
+            .position(|s| s == "--no-dbg")
+    {
+        argv.remove(i);
     }
     let mut args = argv.into_iter().peekable();
     #[cfg(not(target_family = "wasm"))]
@@ -1922,7 +1939,10 @@ fn collect_diagnostics(
     sources: &[(String, String)],
 ) -> Vec<Diagnostic> {
     match result {
-        Ok(program) => shiki_interpreter::diagnostics(&program),
+        Ok(program) => shiki_interpreter::collect_diagnostics(program),
+        // Semantic failures (notably SIMD validation) already ran the
+        // parser successfully. Re-parsing here can add unrelated errors.
+        Err(d) if d.code.starts_with("SHK-T") => vec![d],
         Err(d) => {
             let file = d.span.file;
             let (_, mut errors) = shiki_syntax::parse_recovering(&sources[file].1, file);
@@ -1940,12 +1960,25 @@ fn load(
     sources: &mut Vec<(String, String)>,
     prelude: bool,
 ) -> Fallible<shiki_syntax::Program> {
-    let source = match &project.source {
-        Some(source) => source.clone(),
+    load_entry(project, sources, prelude, read_entry(project)?, None)
+}
+
+fn read_entry(project: &Project) -> Fallible<String> {
+    match &project.source {
+        Some(source) => Ok(source.clone()),
         None => fs::read_to_string(&project.entry)
-            .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?,
-    };
-    let result = load_source(project, sources, source, prelude);
+            .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string())),
+    }
+}
+
+fn load_entry(
+    project: &Project,
+    sources: &mut Vec<(String, String)>,
+    prelude: bool,
+    source: String,
+    additional: Option<&mut LoadReport>,
+) -> Fallible<shiki_syntax::Program> {
+    let result = load_source(project, sources, source, prelude, additional);
     #[cfg(not(target_family = "wasm"))]
     if project.loose {
         return result.map_err(|mut d| {
@@ -2159,20 +2192,135 @@ fn open_project(
     Ok(project)
 }
 
+// Resolve the exact Stage 2 snapshot before any byte-changing host pass.
+// Entry points and imported modules must go through the same sequence.
+fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
+    let trace = NO_DBG.get() != Some(&true);
+    let original = (trace && source.contains("dbg")).then(|| source.clone());
+    #[cfg(not(target_family = "wasm"))]
+    {
+        *source = shiki_compiler::compiler_host::host_source(std::mem::take(source));
+    }
+    builtin_args::translate(source)?;
+    *source = host_source::prepare_translated(
+        &path.display().to_string(),
+        std::mem::take(source),
+        trace,
+        original.as_deref(),
+    );
+    // Keep the translated text available for diagnostics if a cursor is invalid.
+    streams::lower(source)
+}
+
+// Keep the text the caller supplied separate from the seed's rewritten
+// modules. Watch compares disk bytes, and the LSP publishes original spans.
+#[derive(Default)]
+struct LoadReport {
+    original: Vec<(String, String)>,
+    #[cfg(not(target_family = "wasm"))]
+    virtual_files: std::collections::BTreeSet<usize>,
+    bindings: Vec<Diagnostic>,
+    additional: Vec<Diagnostic>,
+}
+
+impl LoadReport {
+    fn merge(self, mut errors: Vec<Diagnostic>, files: &mut [(String, String)]) -> Vec<Diagnostic> {
+        errors.extend(self.additional);
+        for d in &mut errors {
+            if let Some((_, original)) = self.original.get(d.span.file) {
+                d.span = host_source::original_span(&files[d.span.file].1, original, d.span);
+            }
+        }
+        for (file, original) in files.iter_mut().zip(self.original) {
+            file.1 = original.1;
+        }
+        errors.extend(self.bindings);
+        errors.sort_by_key(|d| d.span);
+        errors.dedup_by_key(|d| (d.span, d.code));
+        errors
+    }
+}
+
 fn load_source(
     project: &Project,
     sources: &mut Vec<(String, String)>,
     source: String,
     prelude: bool,
+    report: Option<&mut LoadReport>,
+) -> Fallible<shiki_syntax::Program> {
+    load_snapshot(project, sources, source, prelude, report, |path| {
+        fs::read_to_string(path)
+    })
+}
+
+fn load_snapshot(
+    project: &Project,
+    sources: &mut Vec<(String, String)>,
+    mut source: String,
+    prelude: bool,
+    mut report: Option<&mut LoadReport>,
+    read: impl Fn(&Path) -> io::Result<String>,
 ) -> Fallible<shiki_syntax::Program> {
     use shiki_interpreter::ir::prelude;
+    // Resolve imports once, in the same preorder as the linker. Do not
+    // reopen a file between declaration discovery and translation.
+    let mut sync = shiki_interpreter::sync_api::Prelude::default();
+    let mut inputs = vec![("@".to_owned(), source.clone())];
+    let mut modules = BTreeMap::new();
+    let mut pending: Vec<_> = project
+        .extra
+        .iter()
+        .rev()
+        .map(|name| (0, name.clone()))
+        .collect();
+    let mut package = 0;
+    loop {
+        let text = &inputs.last().unwrap().1;
+        sync.declare(text);
+        if let Ok(imports) = crate::imports::parse_imports(text) {
+            pending.extend(imports.into_iter().rev().map(|i| (package, i.path)));
+        }
+        let Some((id, name, module)) =
+            std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
+                let (id, module) = project.resolve(from, &name);
+                (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
+            })
+        else {
+            break;
+        };
+        let path = project.module_file(id, &module);
+        let content = project.read_module(id, &module, || read(&path));
+        let Ok(content) = content else { break };
+        let key = if name == module {
+            name
+        } else {
+            format!("{name}\0{module}")
+        };
+        modules.insert((id, module), inputs.len());
+        inputs.push((key, content));
+        package = id;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    let mut bindings = frontend::prepare_host(&inputs, &project.extra)?;
+    #[cfg(target_family = "wasm")]
+    let mut bindings = Vec::<Diagnostic>::new();
+    let mut ids = vec![None; inputs.len()];
+    ids[0] = Some(0);
+    if let Some(r) = report.as_deref_mut() {
+        r.original.push((sources[0].0.clone(), source.clone()));
+    }
+    if let Err(d) = adapt_module(&project.entry, &mut source) {
+        sources[0].1 = source;
+        return Err(d);
+    }
+    let mut translation_error = None;
     // `--target wasm-gc` links its prelude as a hidden module (ADR 0288).
     let mut extra = project.extra.clone();
     if prelude {
         extra.push(prelude::MODULE.into());
     }
     let result = shiki_syntax::load_package_with(
-        &source,
+        &sync.prepare(&source),
         &extra,
         |from, name| {
             if prelude && name == prelude::MODULE {
@@ -2187,16 +2335,77 @@ fn load_source(
                 return Ok(prelude::SOURCE.into());
             }
             let path = project.module_file(package, module);
-            let content = project
-                .read_module(package, module, || fs::read_to_string(&path))
-                .map_err(|e| project.not_found(package, module, &path, e))?;
+            let mut content = if let Some(&index) = modules.get(&(package, module.to_owned())) {
+                ids[index] = Some(id);
+                inputs[index].1.clone()
+            } else {
+                project
+                    .read_module(package, module, || read(&path))
+                    .map_err(|e| project.not_found(package, module, &path, e))?
+            };
+            if let Some(r) = report.as_deref_mut() {
+                #[cfg(not(target_family = "wasm"))]
+                if project.packages[package].registry
+                    || shiki_syntax::standard_module(module) == Some(content.as_str())
+                {
+                    r.virtual_files.insert(id);
+                }
+                r.original
+                    .push((path.display().to_string(), content.clone()));
+            }
             debug_assert_eq!(id, sources.len());
+            // The frozen syntax library must also load std.sync on its own.
+            // Link the wrappers that require the extended prelude here.
+            if module == "std.sync"
+                && shiki_syntax::standard_module(module) == Some(content.as_str())
+            {
+                content.push_str(include_str!("sync_extensions.shiki.in"));
+            }
+            if let Err(mut d) = adapt_module(&path, &mut content) {
+                d.span.file = id;
+                translation_error.get_or_insert(d);
+            }
             sources.push((path.display().to_string(), content.clone()));
-            Ok(content)
+            Ok(sync.prepare(&content))
         },
     );
     sources[0].1 = source;
-    result
+    bindings.retain_mut(|d| {
+        if let Some(id) = ids[d.span.file] {
+            d.span.file = id;
+            true
+        } else {
+            false
+        }
+    });
+    if let Some(r) = report.as_deref_mut() {
+        r.bindings = bindings;
+    } else if let Some(first) = bindings.into_iter().next() {
+        if let Some(index) = ids.iter().position(|&id| id == Some(first.span.file)) {
+            sources[first.span.file].1 = inputs[index].1.clone();
+        }
+        return Err(first);
+    }
+    let additional = report.map(|r| &mut r.additional);
+    let mut program = translation_error.map_or(result, Err)?;
+    sync.install(&mut program, sources)?;
+    parallel::prepare(&mut program, sources, prelude)?;
+    // SIMD normalization type-checks the entire program, so nested task
+    // operations must already be direct async calls (ADRs 0323 and 0328).
+    let mut program = shiki_interpreter::prepare_host(program);
+    if shiki_interpreter::simd::uses(&program) {
+        let file = sources.len();
+        sources.push((
+            shiki_interpreter::simd::SOURCE_NAME.into(),
+            shiki_interpreter::simd::STUB_SOURCE.into(),
+        ));
+        if let Some(kernels) =
+            shiki_interpreter::simd::normalize_with_diagnostics(&mut program, file, additional)?
+        {
+            sources[file].1 = kernels;
+        }
+    }
+    Ok(program)
 }
 
 fn execute(
@@ -2220,7 +2429,35 @@ fn execute(
     #[cfg(not(target_family = "wasm"))]
     let start = allocations::Sample::now();
     let wasmgc = matches!(cmd, "run" | "build") && target == Some("wasm-gc");
-    let result = load(project, sources, wasmgc);
+    // The direct emitter understands dbg! itself. Keep the exact input
+    // before the host lowers it to a private block for the frozen parser.
+    let entry = read_entry(project)?;
+    #[cfg(not(target_family = "wasm"))]
+    let wasi_entry = (matches!(target, Some("wasm") | None)
+        && NO_DBG.get() != Some(&true)
+        && entry.contains("dbg"))
+    .then(|| entry.clone());
+    let mut diagnostics = LoadReport::default();
+    #[cfg(not(target_family = "wasm"))]
+    let watching = tests.watch;
+    #[cfg(target_family = "wasm")]
+    let watching = false;
+    let result = load_entry(
+        project,
+        sources,
+        wasmgc,
+        entry,
+        (all || watching).then_some(&mut diagnostics),
+    );
+    // Keep only physical inputs in the polling set. Hidden prelude
+    // modules and generated default helpers do not exist on disk.
+    let mut translated;
+    let sources = if watching {
+        translated = std::mem::replace(sources, diagnostics.original.clone());
+        &mut translated
+    } else {
+        sources
+    };
     if all {
         let mut status = ExitCode::SUCCESS;
         let mut diags = Vec::new();
@@ -2248,7 +2485,7 @@ fn execute(
                             }
                         }
                     }
-                    Err(_) => diags = shiki_interpreter::diagnostics(&program),
+                    Err(_) => diags = shiki_interpreter::collect_diagnostics(program),
                 },
                 Err(d) => diags = collect_diagnostics(Err(d), sources),
             }
@@ -2259,12 +2496,15 @@ fn execute(
         {
             diags = collect_diagnostics(result, sources);
         }
-        for mut d in diags {
+        for mut d in diagnostics.merge(diags, sources) {
             d.message = project.user_names(&d.message);
             let (path, source) = &sources[d.span.file];
             status = report(path, source, d, json);
         }
         return Ok(status);
+    }
+    if let Some(d) = diagnostics.bindings.into_iter().next() {
+        return Err(d);
     }
     let program = result?;
     // A runtime error in a moved copy of source text (ADR 0161) is
@@ -2614,6 +2854,7 @@ fn execute(
         let result = backend::compile(
             &checked,
             sources,
+            wasi_entry.as_deref(),
             cmd == "run",
             target.unwrap_or("wasm"),
             output,

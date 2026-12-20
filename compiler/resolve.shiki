@@ -163,6 +163,8 @@ fn declared(p: Program) -> (Map[String, Visibility], Map[String, Visibility]) {
   for s in p.structs { kinds = kinds.insert(s.name.text, s.visibility) }
   for e in p.enums {
     kinds = kinds.insert(e.name.text, e.visibility)
+    // Shared tags already carry Enum@Tag. Only unique tags are exported
+    // under their short name, with the declaring enum's visibility.
     for v in e.variants { values = values.insert(v.name.text, e.visibility) }
   }
   for a in p.aliases { kinds = kinds.insert(a.name.text, a.visibility) }
@@ -247,35 +249,36 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     aliases = aliases.insert(imp.alias.text, imp.path)
     for n in imp.names { selected = selected.insert(n.text, imp.path) }
   }
-  // Resolve imported associated functions after their modules have been
-  // loaded (ADR 0119). The parser sees geo.P.new as a method on geo.P.
+  // ADR 0119. Imported associated functions can look like methods or
+  // built-in calls (e.g. a selected Watch.new). Only a method has a
+  // receiver child. Keep the written owner for origin() to qualify.
   let mut arena = program.arena
   for (index, node) in program.arena.iter().enumerate() {
-    match node.kind {
-      Syntax.Expr(ExprKind.Method(method)) => match arena[node.children[0]].kind {
-        Syntax.Expr(ExprKind.Var(owner)) => {
-          let (dep, raw) = match owner.text.split_once("::") {
-            Some((alias, name)) => (aliases.get(alias), name),
-            None => (selected.get(owner.text), owner.text),
-          }
-          match dep {
-            Some(key) => {
-              let home = module_at(l, l.ids.get(key).unwrap())
-              let visibility = home.values.get(raw + "@" + method.text)
-              if home.types.contains_key(raw) && visibility.is_some() {
-                let callee = Name { text: owner.text + "@" + method.text, span: Span { start: owner.span.start, end: method.span.end } }
-                if visibility == Some(Visibility.Private) || home.types.get(raw) == Some(Visibility.Private) {
-                  return Err(problem("SHK-N004", at(file, callee.span), "'" + owner.text.replace("::", ".") + "." + method.text + "' is private"))
-                }
-                arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[1..<node.children.len()], ..node }
-              }
-            },
-            None => (),
-          }
-        },
-        _ => (),
+    let (owner, method, site, first) = match node.kind {
+      Syntax.Expr(ExprKind.Method(n)) => match arena[node.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(v)) => (v.text, n.text, Span { start: v.span.start, end: n.span.end }, 1),
+        _ => continue,
       },
-      _ => (),
+      Syntax.Expr(ExprKind.Call(n)) => match n.text.split_once(".") {
+        // Uppercase members may be shared variant tags, also keyed by @.
+        Some((v, member)) if member.get(0).is_some_and(fn(c: Char) { !c.is_uppercase() }) => (v, member, n.span, 0),
+        _ => continue,
+      },
+      _ => continue,
+    }
+    let (dep, raw) = match owner.split_once("::") {
+      Some((alias, name)) => (aliases.get(alias), name),
+      None => (selected.get(owner), owner),
+    }
+    let key = match dep { Some(path) => path, None => continue }
+    let home = module_at(l, l.ids.get(key).unwrap())
+    let visibility = home.values.get(raw + "@" + method)
+    if home.types.contains_key(raw) && visibility.is_some() {
+      if visibility == Some(Visibility.Private) || home.types.get(raw) == Some(Visibility.Private) {
+        return Err(problem("SHK-N004", at(file, site), "'" + owner.replace("::", ".") + "." + method + "' is private"))
+      }
+      let callee = Name { text: owner + "@" + method, span: site }
+      arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[first..<node.children.len()], ..node }
     }
   }
   let program = Program { arena, ..program }
@@ -472,14 +475,16 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
   let c = e.children
   if let Syntax.Expr(ExprKind.Method(_)) = e.kind {
     let base = arena[c[0]]
-    if let Syntax.Expr(ExprKind.Index) = base.kind {
-      if let Syntax.Expr(ExprKind.Var(n)) = arena[base.children[0]].kind {
-        if type_receiver(l, file, locals, n) {
-          linked(l, file, n, "type")?
-          linked_argument(l, file, arena, base.children[1])?
-          linked_children(l, file, arena, c[1..<c.len()], locals)?
-          return Ok(locals)
-        }
+    // Both dm.Left.tag(x) and dm.Box[T].make(x) name a type.
+    // Only an indexed receiver also needs its type arguments linked.
+    let indexed = base.kind == Syntax.Expr(ExprKind.Index)
+    let owner = if indexed { arena[base.children[0]] } else { base }
+    if let Syntax.Expr(ExprKind.Var(n)) = owner.kind {
+      if (indexed || n.text.contains("::")) && type_receiver(l, file, locals, n) {
+        linked(l, file, n, "type")?
+        if indexed { linked_argument(l, file, arena, base.children[1])? }
+        linked_children(l, file, arena, c[1..<c.len()], locals)?
+        return Ok(locals)
       }
     }
   }
@@ -710,6 +715,18 @@ pub fn origin(g: Globals, m: Int, text: String) -> (Int, String) {
   }
 }
 
+// Keep Parallel as a receiver until imports, associated functions and
+// local bindings have been resolved. Only the bare namespace is special.
+pub fn parallel_path(arena: Array[ast.Expr], e: ast.Expr) -> Bool {
+  match e.kind {
+    Syntax.Expr(ExprKind.Method(n)) if ["map", "filter", "reduce"].contains(n.text) => match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(owner)) => owner.text == "Parallel",
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
 // The checker's name of a type written in `m`, if a module declares it.
 pub fn type_name(g: Globals, m: Int, text: String) -> Option[String] {
   let (owner, raw) = origin(g, m, text)
@@ -752,6 +769,12 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
     return None
   }
   let (home, raw) = origin(g, m, text)
+  if !g.modules[home].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == raw }) {
+    // A built-in supertrait. Only the marker traits and Display/Error
+    // keep a dyn table without Self in a parameter or result.
+    let reason = builtin_objection(q)
+    return if reason.is_empty() { None } else { Some(reason) }
+  }
   for t in g.modules[home].program.traits {
     if t.name.text != raw { continue }
     if !t.associated.is_empty() {
@@ -760,6 +783,11 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
     for member in t.methods {
       if member.params.is_empty() || member.params[0].name.text != "self" {
         return Some("'" + member.name.text + "' is an associated function without self")
+      }
+      // Direct dyn calls erase method parameters (ADR 0162). A projected
+      // supertrait needs a forwarding method, which cannot be generic (ADR 0322).
+      if !seen.is_empty() && !member.generics.is_empty() {
+        return Some("method '" + member.name.text + "' is generic")
       }
       for p in member.params[1..<member.params.len()] {
         if let Some(ty) = p.annotation {
@@ -782,6 +810,28 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
     }
   }
   None
+}
+
+fn builtin_objection(q: String) -> String {
+  match q {
+    "Eq" => "method 'eq' takes Self in a parameter other than self",
+    "Hash" => "Hash requires Eq, which is not object-safe",
+    "Ord" => "method 'cmp' takes Self in a parameter other than self",
+    "Default" => "method 'default' returns Self",
+    "From" => "method 'from' returns Self",
+    "TryFrom" => "it declares the associated type 'Error'",
+    "Parse" => "it declares the associated type 'Error'",
+    "Iterator" => "it declares the associated type 'Item'",
+    "IntoIterator" => "it declares the associated type 'Item'",
+    "Add" => "it declares the associated type 'Output'",
+    "Sub" => "it declares the associated type 'Output'",
+    "Mul" => "it declares the associated type 'Output'",
+    "Div" => "it declares the associated type 'Output'",
+    "Rem" => "it declares the associated type 'Output'",
+    "Neg" => "it declares the associated type 'Output'",
+    "Index" => "it declares the associated type 'Output'",
+    _ => "",
+  }
 }
 
 fn mentions_self(t: TypeExpr) -> Bool {
@@ -818,28 +868,15 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
       }
       let known = g.modules[home].program.traits.iter().any(fn(t: ast.Trait) { t.name.text == raw })
-      if !known {
-        let reason = match q {
-          "Display" | "Error" => "",
-          "Eq" => "method 'eq' takes Self in a parameter other than self",
-          "Hash" => "Hash requires Eq, which is not object-safe",
-          "Ord" => "method 'cmp' takes Self in a parameter other than self",
-          "Default" => "method 'default' returns Self",
-          "From" => "method 'from' returns Self",
-          "TryFrom" | "Parse" => "it declares the associated type 'Error'",
-          "Iterator" | "IntoIterator" => "it declares the associated type 'Item'",
-          "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Index" => "it declares the associated type 'Output'",
-          "Send" | "Sync" => return Err(problem("SHK-T007", at(file, n.span), "dyn requires a declared trait; Send and Sync can only follow it")),
-          _ => {
-            if g.modules[home].types.contains_key(raw) {
-              return Err(problem("SHK-T007", at(file, n.span), "dyn requires a trait, found type '" + q + "'"))
-            }
-            return Err(problem("SHK-N001", at(file, n.span), "unknown trait '" + q + "'"))
-          },
+      // dyn_objection has rejected the built-in traits without a table.
+      if !known && q != "Display" && q != "Error" {
+        if q == "Send" || q == "Sync" {
+          return Err(problem("SHK-T007", at(file, n.span), "dyn requires a declared trait; Send and Sync can only follow it"))
         }
-        if !reason.is_empty() {
-          return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
+        if g.modules[home].types.contains_key(raw) {
+          return Err(problem("SHK-T007", at(file, n.span), "dyn requires a trait, found type '" + q + "'"))
         }
+        return Err(problem("SHK-N001", at(file, n.span), "unknown trait '" + q + "'"))
       }
       let mut markers: Array[String] = []
       for b in bounds[1..<bounds.len()] {
@@ -945,6 +982,8 @@ fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr])
   Ok(out)
 }
 
+pub fn subscription_handle(name: String) -> Bool { ["Watch", "Broadcast", "BroadcastReceiver"].contains(name) }
+
 // A built-in type of a name that no module declares, after the prelude
 // and standard types of `Globals::lower_type`: each takes its exact count
 // of type arguments; an undeclared name is unknown.
@@ -953,10 +992,26 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if count == 0 && layout.endian(text) {
     return Ok(types.named(text[0..<text.len() - 2], []))
   }
+  // Keep producer signatures available for argument binding. The host
+  // validates ownership, effects and the supported suspension points.
+  if subscription_handle(text) || (text == "Stream" || text == "AsyncStream") && g.modules[m].program.functions.iter().any(fn(f: ast.Function) { f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) }) {
+    if count != 1 {
+      return Err(argument_count(site, text))
+    }
+    return Ok(Ty.TyNamed(text, lower_all(g, m, generics, args)?))
+  }
+  if text == "Simd" && !g.modules.iter().any(fn(md: Module) { md.types.contains_key(text) }) {
+    if count != 2 {
+      return Err(argument_count(site, text))
+    }
+    let lane = lower(g, m, generics, args[0])?
+    let width = axis(g, m, generics, args[1])?
+    return Ok(Ty.TyNamed(text, [lane, width]))
+  }
   if text == "Channel" && count == 0 {
     return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
   }
-  if count == 0 && ["Mutex", "Semaphore", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
+  if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
     return Ok(Ty.TyNamed(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")
@@ -1044,7 +1099,8 @@ pub fn generic_names(params: Array[ast.TypeParam]) -> Array[String] {
 
 pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.Function) -> Result[FnSig, Problem] {
   let s = f.signature
-  let generics = outer.concat(generic_names(s.generics))
+  // Inherent methods already carry the impl parameters on the prototype.
+  let generics = outer.concat(generic_names(s.generics).iter().filter(fn(key: String) { !outer.contains(key) }).collect())
   let mut params: Array[Ty] = []
   let mut seen: Set[String] = Set.new()
   for p in s.params {

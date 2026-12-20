@@ -24,7 +24,19 @@ use literal::{describe_literal, escape};
 fn describe(source: &str) -> Vec<String> {
     let (tokens, diagnostics) = lex_recovering(source);
     let mut out = Vec::new();
-    for token in tokens {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        // ADR 0321 joins exactly two adjacent seed symbols. Trivia, ..=
+        // and occurrences in strings/comments keep their seed spans.
+        if token.text(source) == "."
+            && let Some(eq) = tokens.peek()
+            && eq.span.start == token.span.end
+            && eq.text(source) == "="
+        {
+            out.push(format!("DotEq {} {}", token.span.start, eq.span.end));
+            tokens.next();
+            continue;
+        }
         let mut line = format!("{:?} {} {}", token.kind, token.span.start, token.span.end);
         if matches!(
             token.kind,
@@ -383,9 +395,18 @@ fn random_cases(count: usize, seed: u64) -> Vec<(String, String)> {
     (0..count)
         .map(|i| {
             let len = next(24);
-            let text: String = (0..len)
+            let mut text: String = (0..len)
                 .map(|_| alphabet[next(alphabet.len())].as_str())
                 .collect();
+            // The seed has no interpolation mode. Keep the same random
+            // input lengths and quote boundaries for the shared grammar.
+            if text.contains("f\"") {
+                for token in lex_recovering(&text).0 {
+                    if token.text(&text) == "f" && text[token.span.end..].starts_with('"') {
+                        text.replace_range(token.span.start..token.span.end, "g");
+                    }
+                }
+            }
             (format!("random #{i}: {}", text.escape_debug()), text)
         })
         .collect()
@@ -394,6 +415,21 @@ fn random_cases(count: usize, seed: u64) -> Vec<(String, String)> {
 #[test]
 fn random_inputs_match() {
     check(&random_cases(1500, 0x5348_4b49));
+}
+
+#[test]
+fn phase_8_lexical_boundaries() {
+    check(&named(&["xs.=push(1)", ". = ..= .=", r#"".=" /* .= */"#]));
+    // The Stage 2-only segments have no corresponding seed token.
+    let dir = driver(&named(&[r#"f"é{x}""#, r#"f"""#, r#"f"é"#]));
+    let main = dir.path().join("main.shiki");
+    let actual = shiki(&["run", main.to_str().unwrap()]);
+    assert_eq!(
+        actual,
+        "# 0\nFStart 0 5\nIdent 5 6\nFEnd 6 8\nEof 8 8\n\
+         # 1\nFPlain 0 3\nEof 3 3\n\
+         # 2\nEof 1 1\n! SHK-P001 0 4 unterminated interpolated string\n"
+    );
 }
 
 #[test]

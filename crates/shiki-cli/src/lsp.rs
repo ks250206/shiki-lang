@@ -2,7 +2,7 @@
 use crate::{Project, package};
 use lsp_server::{Message, Notification, Response};
 use serde_json::{Value, json};
-use shiki_syntax::{Diagnostic, Fallible, Kind, Program, Span, format_source, lex, load_package};
+use shiki_syntax::{Diagnostic, Fallible, Kind, Program, Span, format_source, lex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -226,6 +226,15 @@ impl Server {
         self.program_source(entry, &self.docs[entry].text, files)
     }
     fn program_source(&self, entry: &Path, source: &str, files: &mut Sources) -> Fallible<Program> {
+        self.snapshot(entry, source, files, &mut crate::LoadReport::default())
+    }
+    fn snapshot(
+        &self,
+        entry: &Path,
+        source: &str,
+        files: &mut Sources,
+        report: &mut crate::LoadReport,
+    ) -> Fallible<Program> {
         files.push((uri(entry), source.to_owned()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
@@ -234,28 +243,31 @@ impl Server {
                 format!("{}: {}", e.file.display(), e.message),
             )
         })?;
-        load_package(
-            source,
-            |from, name| project.resolve(from, name),
-            |package, module, id| {
-                let path = project.module_file(package, module);
-                let content = project.read_module(package, module, || self.read(&path))?;
-                debug_assert_eq!(files.len(), id);
-                let location = if project.packages[package].registry
-                    || shiki_syntax::standard_module(module) == Some(content.as_str())
-                {
-                    use sha2::{Digest, Sha256};
-                    format!(
-                        "shiki-source:/{:x}.shiki",
-                        Sha256::digest(content.as_bytes())
-                    )
-                } else {
-                    uri(&path)
-                };
-                files.push((location, content.clone()));
-                Ok(content)
-            },
-        )
+        let result = crate::load_snapshot(
+            &project,
+            files,
+            source.to_owned(),
+            false,
+            Some(report),
+            |path| self.read(path),
+        );
+        for (id, (location, text)) in files.iter_mut().enumerate().skip(1) {
+            let path = Path::new(location);
+            let original = report
+                .original
+                .get(id)
+                .map_or(text.as_str(), |(_, s)| s.as_str());
+            *location = if !path.is_absolute() || report.virtual_files.contains(&id) {
+                use sha2::{Digest, Sha256};
+                format!(
+                    "shiki-source:/{:x}.shiki",
+                    Sha256::digest(original.as_bytes())
+                )
+            } else {
+                uri(path)
+            };
+        }
+        result
     }
     fn publish(&mut self, output: &mut impl Write) -> io::Result<()> {
         let mut messages = BTreeMap::<String, Vec<Value>>::new();
@@ -264,10 +276,14 @@ impl Server {
             versions.insert(uri(path), doc.version);
             messages.entry(uri(path)).or_default();
             let mut files = vec![];
-            let result = self.program(path, &mut files);
-            let key = if result.is_ok() && !shiki_compiler::incremental::disabled() {
+            let mut report = crate::LoadReport::default();
+            let result = self.snapshot(path, &doc.text, &mut files, &mut report);
+            let key = if result.is_ok()
+                && report.bindings.is_empty()
+                && !shiki_compiler::incremental::disabled()
+            {
                 let mut fields = vec!["editor"];
-                for (name, source) in &files {
+                for (name, source) in &report.original {
                     fields.extend([name.as_str(), source.as_str()]);
                 }
                 shiki_compiler::incremental::key(&fields)
@@ -284,14 +300,16 @@ impl Server {
                 continue;
             }
             // A document that checks shows its lint warnings instead.
-            if let Ok(program) = &result
+            if report.bindings.is_empty()
+                && let Ok(program) = &result
                 && let Ok(checked) = shiki_interpreter::check(program)
             {
                 let list = messages.entry(uri(path)).or_default();
                 let start = list.len();
-                let lines = Positions::new(&files[0].1);
-                for f in crate::development::findings(&files[0].1, program, &checked) {
+                let lines = Positions::new(&doc.text);
+                for mut f in crate::development::findings(&files[0].1, program, &checked) {
                     if f.suppressed.is_none() {
+                        f.span = crate::host_source::original_span(&files[0].1, &doc.text, f.span);
                         list.push(actions::diagnostic(&lines, &f));
                     }
                 }
@@ -301,8 +319,9 @@ impl Server {
                 }
                 continue;
             }
+            let errors = report.merge(crate::collect_diagnostics(result, &files), &mut files);
             let lines: Vec<Positions> = files.iter().map(|(_, s)| Positions::new(s)).collect();
-            for d in crate::collect_diagnostics(result, &files) {
+            for d in errors {
                 let file = &files[d.span.file].0;
                 let list = messages.entry(file.clone()).or_default();
                 let item = json!({"source":"Shiki","severity":1,"code":d.code,"message":d.message,"range":lines[d.span.file].range(d.span)});

@@ -85,7 +85,7 @@ pub(super) fn emit(
         Err(Error::Unsupported(u)) => return Ok(Err(u)),
         Err(e) => return Err(err(format!("native object: {e:?}"))),
     };
-    validation::validate(&bytes).map_err(err)?;
+    let parallel = validation::validate(&bytes).map_err(err)?;
     pipeline::enter_direct(if quiet { "run" } else { "build" }, "native");
     let input = output_name()?;
     let path = output.map_or_else(
@@ -105,7 +105,11 @@ pub(super) fn emit(
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
-        let rt = runtime(dir.path(), &cc, checked.main_runtime_prefix(), bench)?;
+        let mut prefix = checked.main_runtime_prefix().to_owned();
+        if parallel {
+            prefix.push_str("#define SHIKI_PARALLEL 1\n");
+        }
+        let rt = runtime(dir.path(), &cc, &prefix, bench)?;
         let exe = dir.path().join("program.exe");
         let mut cmd = Command::new(cc);
         if cfg!(target_env = "msvc") {
@@ -113,6 +117,9 @@ pub(super) fn emit(
         }
         cmd.arg(obj).arg(rt);
         if cfg!(unix) {
+            if parallel {
+                cmd.arg("-pthread");
+            }
             cmd.arg("-lm");
         }
         driver(cmd.arg("-o").arg(&exe))?;

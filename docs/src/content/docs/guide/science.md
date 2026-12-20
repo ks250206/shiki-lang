@@ -191,6 +191,69 @@ true
 
 `F16` と `BF16` はソフトウェアで丸めます。GPU の行列積と要素ごとの演算にこの2精度を指定すると `SHK-B001` になります。
 
+## SIMD でまとめて計算する
+
+`Simd[T, N]` は `N` 個の要素（レーン）をまとめて計算する値です。`T` は `F32`、`F64`、`I8`〜`I64`、`U8`〜`U64`、`Int`、`Bool` のいずれかで、`N` は 1 から 64 までの 2 のべき乗です。`N` には整数リテラルか `const` を書けます。それ以外は `SHK-T002` になります。
+
+```shiki
+fn dot(xs: Array[F64], ys: Array[F64]) -> F64 {
+  let mut acc: Simd[F64, 4] = Simd.splat(0.0)
+  let mut i = 0
+  while i + 4 <= xs.len() {
+    let a: Simd[F64, 4] = Simd.load(xs, i)
+    let b: Simd[F64, 4] = Simd.load(ys, i)
+    acc = a.fma(b, acc)
+    i += 4
+  }
+  let mut total = acc.reduce_add()
+  while i < xs.len() {
+    total = total + xs[i] * ys[i]
+    i += 1
+  }
+  total
+}
+
+fn main() effects { Console } {
+  let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+  println(dot(xs, xs))
+  let v: Simd[F32, 8] = Simd.splat(1.5f32)
+  let w = Simd.splat[F32, 8](0.25f32)
+  println(v * w + v)
+  let m = v.lanes_gt(w)
+  println(m.all())
+  println(Simd.select(m, w, v).reduce_add())
+  let k: Simd[Int, 4] = Simd.load([1, 2, 3, 4, 5], 1)
+  println(k * k)
+  println(Simd.store([0, 0, 0, 0, 0, 0], 2, k))
+  let r: Result[Simd[I32, 4], String] = Simd.from_array([1, 2, 3])
+  println(r)
+}
+```
+
+```text title="実行結果"
+285
+[1.875, 1.875, 1.875, 1.875, 1.875, 1.875, 1.875, 1.875]
+true
+2
+[4, 9, 16, 25]
+[0, 0, 2, 3, 4, 5]
+Err("Simd.from_array expected 4 lanes, got 3")
+```
+
+- 作成：`Simd.splat(x)`、`Simd.load(xs, offset)`、`Simd.from_array(xs)`（長さが違えば `Err`）。型は注釈か `Simd.splat[F32, 8](x)` で指定します。
+- 書き戻し：`v.store(xs, offset)` と `Simd.store(xs, offset, v)` は更新後の配列を返します。配列を他で共有していなければその場で書き換えます。範囲外の `load` と `store` は `SHK-R007` です。
+- 演算：`+ - * /`、単項 `-`、`fma`、`min`、`max`、`abs`、`sqrt` はレーンごとに計算します。整数レーンのオーバーフローとゼロ除算はスカラーと同じく `SHK-R001` と `SHK-R002` で止まります。
+- 比較：`lanes_eq`、`lanes_ne`、`lanes_lt`、`lanes_le`、`lanes_gt`、`lanes_ge` は `Simd[Bool, N]` のマスクを返します。マスクには `and`、`or`、`xor`、`not`、`any`、`all` と `Simd.select(mask, a, b)` を使えます。`==` は全レーンが等しいかを返します。
+- 取り出し：`v[i]`、`len()`、`to_array()`、`replace(i, x)`。`reduce_add`、`reduce_mul`、`reduce_min`、`reduce_max` はレーン 0 から順に畳み込みます。
+
+`fma(b, c)` は `a * b + c` を積と和で 2 回丸めます。融合積和（1 回の丸め）は CPU によって有無が違うため使いません。そのため、すべてのターゲットで結果がビット単位で一致します。`F32` レーンは `F32` のスカラー演算と同じく `F64` で計算して 1 回丸めます。
+
+ネイティブ実行ファイルでは `F64`・`Int`・`Bool` レーンの演算を C ランタイムの一括ループで処理し、C コンパイラがハードウェアの SIMD 命令に変換します。スカラー値との混在演算（`v * 2.0`）はできません。`Simd.splat(2.0)` と書きます。
+
+## 欠損値を含む列を扱う
+
+[`std.data`](../../reference/std/data/) の `Series[T].values` は `Array[Option[T]]` です。欠損値は `None` で表します。インタープリター、Native、WASI では、値と各行の有効ビットを分けて保持でき、欠損がなければビット列も省けます。欠損したキーはグループを作らず、結合時にはどのキーとも一致しません。JavaScript でも同じ規則で処理します（[ADR 0329](https://github.com/ks250206/shiki-lang/blob/main/specification/0329-packed-nullable-arrays-and-columnar-std-data.md)）。
+
 ## 数値 CSV を読み書きする
 
 `from_csv` はヘッダーなしの有限数値を読み、`Result` を返します。列数が違う場合や数値以外のセルがある場合は `Err` になります。引用符や欠損値を含む CSV は対象外です。

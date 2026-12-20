@@ -104,3 +104,43 @@ fn main() effects { Console } {
 
 同じ名前の `a` をもう一度束縛しても、`first` が使う値は 10 のままです。
 `make_adder(10)(1)` と書くと、返された関数をその場で呼び出せます。
+
+## 名前付き引数とデフォルト引数
+
+末尾の引数には既定値を指定できます。位置で渡す引数を先に書けば、
+残りは名前を指定して好きな順に渡せます。変数名と引数名が同じなら
+`host: host` を `host:` と省略できます。
+
+```text title="address.shiki"
+fn address(host: String, port: Int = 80) -> String {
+  f"{host}:{port}"
+}
+
+fn main() effects { Console } {
+  let host = "localhost"
+  println(address(host:))             // localhost:80
+  println(address(host, port: 8080))  // localhost:8080
+}
+```
+
+明示した引数は書いた順に左から評価します。省略した引数の既定式は
+呼び出しのたびに評価されます。既定式には他の引数を参照しない純粋な式を使います。
+
+## メソッドの結果を再代入する・式の値を確認する
+
+`let mut xs = [1]` に対して `xs .= push(2)` と書くと、`xs.push(2)` の結果を
+`xs` に再代入します。先に保存しておいた配列の要素は `1` のままです。
+更新したレコードを返すメソッドにも同じ書き方が使えます。
+
+`dbg!(xs.len())` はファイル名、行番号、式と値を標準エラー出力に書きます。
+式は一度だけ評価され、その値が返ります。表示のために `Console` を追加する
+必要はありません。`--no-dbg` で出力を省くか、実行時に `SHIKI_NO_DBG=1` を
+指定します。WASI モジュールを直接起動する場合は
+`wasmtime run --env SHIKI_NO_DBG=1 app.wasm` とします。
+
+## スーパートレイトを受け取る関数に渡す
+
+`trait Sub: Base` と宣言した場合、`item: dyn Base` を受け取る関数に
+`dyn Sub` の値を渡せます。`describe(item: service)` のように名前を指定しても、
+元の具体型の実装が呼び出されます。`Send` や `Sync` の保証は外せますが、
+追加はできません。`Array[dyn Sub]` 全体を `Array[dyn Base]` に変換することもできません。

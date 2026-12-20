@@ -7,7 +7,7 @@ use std::{
         OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const WORKER_LIMIT: &str = "join worker limit exceeded";
@@ -42,6 +42,7 @@ enum Job {
         select: bool,
         tuple: bool,
     },
+    Timeout(i64, Box<Task>),
     Guarded(Value, Box<Task>),
     Update(Value, Value),
     Handled(Box<Task>, Vec<(String, Value)>),
@@ -118,6 +119,11 @@ impl Vm<'_> {
                 select: n.text == "Task.select",
                 tuple: n.text == "Task.zip",
             }
+        } else if n.text == "Task.timeout" {
+            Job::Timeout(
+                self.expr(&args[0], env)?.integer(),
+                Box::new(self.prepare(&args[1], env)?),
+            )
         } else if matches!(n.text.as_str(), "Mutex.with" | "Semaphore.with") {
             let gate = self.expr(&args[0], env)?;
             if Cell::from_handle(&gate).is_some() {
@@ -205,35 +211,6 @@ impl Vm<'_> {
         }
     }
 
-    fn substitute(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Fallible<Value> {
-        let count = (operation == "Random.bytes").then(|| args[0].integer());
-        if count.is_some_and(|n| !(0..=65_536).contains(&n)) {
-            return crate::host::outcome(
-                Err("expected a random byte count of 0..65536".into()),
-                span,
-            );
-        }
-        let value = match self.perform(operation, args, span) {
-            Ok(value) => value,
-            Err(Exit::Trap(error)) => return Err(error),
-            _ => unreachable!("checked host handler"),
-        };
-        // Array[Int] alone cannot enforce the byte contract.
-        if matches!(operation, "Random.bytes" | "Fs.read_bytes")
-            && let Value::Variant(tag, fields, _) = &value
-            && tag == "Ok"
-        {
-            let bytes = match crate::standard::bytes(&fields[0]) {
-                Ok(bytes) => bytes,
-                Err(message) => return crate::host::outcome(Err(message), span),
-            };
-            if count.is_some_and(|n| bytes.len() != n as usize) {
-                return crate::host::outcome(Err("random byte count mismatch".into()), span);
-            }
-        }
-        Ok(value)
-    }
-
     /// A `Db.*` call inside `Db.handle` (ADR 0102). The handler receives
     /// text parameters and answers with text cells, which decode into the
     /// declared row type exactly like a PostgreSQL reply.
@@ -272,11 +249,17 @@ impl Vm<'_> {
                 select,
                 tuple,
             } => self.group(tasks, select, tuple, t.span)?,
+            Job::Timeout(ms, task) => self.timeout(ms, *task, t.span)?,
             Job::Handled(task, handlers) => {
+                let outer = self.control.clock_depth;
+                if handlers.iter().any(|(name, _)| name == "Task.sleep") {
+                    self.control.clock_depth += 1;
+                }
                 let base = self.handlers.len();
                 self.handlers.extend(handlers);
                 let result = self.start(*task);
                 self.handlers.truncate(base);
+                self.control.clock_depth = outer;
                 result?
             }
             Job::Console { task, handler } => {
@@ -326,7 +309,9 @@ impl Vm<'_> {
                 Err(_) => unreachable!("checked async closure"),
             },
             Job::Call { callee, args } => {
-                if let Some(sig) = self.globals.functions.get(&callee.text) {
+                if let Some(op) = crate::sync_api::operation(&callee.text) {
+                    crate::host::outcome(self.policy.call(&self.control, &op, &args, None), t.span)?
+                } else if let Some(sig) = self.globals.functions.get(&callee.text) {
                     self.invoke_at(sig.function, args, t.span)?
                 } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {
                     self.substitute(&callee.text, args, t.span)?
@@ -453,54 +438,43 @@ impl Vm<'_> {
             };
             return Ok(crate::host::outcome(result, expr.span)?);
         }
-        if let ExprKind::Call(n, args) = &expr.kind
-            && n.text == "Task.timeout"
-        {
-            let ms = self.expr(&args[0], env)?.integer();
-            let task = self.prepare(&args[1], env)?;
-            let signal = task.waits_for_signal();
-            let Ok(ms) = u64::try_from(ms) else {
-                return Ok(crate::host::outcome(
-                    Err("negative timeout".into()),
-                    expr.span,
-                )?);
-            };
-            let now = Instant::now();
-            let Some(end) = now.checked_add(Duration::from_millis(ms)) else {
-                return Ok(crate::host::outcome(
-                    Err("invalid timeout".into()),
-                    expr.span,
-                )?);
-            };
-            self.control.deadlines.push(Deadline::new(end));
-            let depth = self.depth;
-            let measures = self.measures.len();
-            let value = self.start(task);
-            self.depth = depth;
-            self.measures.truncate(measures);
-            self.control.deadlines.pop();
-            let result = match value {
-                // Only the deadline installed by this scope becomes Err(timeout).
-                Err(e) if e.code != "SHK-R009" => return Err(e.into()),
-                value if self.control.cancelled() => {
-                    if let Ok(value) = &value {
-                        discard(signal, value);
-                    }
-                    return Err(Diagnostic::new("SHK-R009", expr.span, "task cancelled").into());
+        let task = self.prepare(expr, env)?;
+        Ok(self.start(task)?)
+    }
+
+    fn timeout(&mut self, ms: i64, task: Task, span: Span) -> Fallible<Value> {
+        let signal = task.waits_for_signal();
+        let Ok(ms) = u64::try_from(ms) else {
+            return crate::host::outcome(Err("negative timeout".into()), span);
+        };
+        let Some(deadline) = self.control.deadline(ms) else {
+            return crate::host::outcome(Err("invalid timeout".into()), span);
+        };
+        self.control.deadlines.push(deadline.clone());
+        let depth = self.depth;
+        let measures = self.measures.len();
+        let value = self.start(task);
+        self.depth = depth;
+        self.measures.truncate(measures);
+        self.control.deadlines.pop();
+        let result = match value {
+            // Only the deadline installed by this scope becomes Err(timeout).
+            Err(e) if e.code != "SHK-R009" => return Err(e),
+            value if self.control.cancelled() => {
+                if let Ok(value) = &value {
+                    discard(signal, value);
                 }
-                value if Instant::now() >= end => {
-                    if let Ok(value) = &value {
-                        discard(signal, value);
-                    }
-                    Err("timeout".into())
+                return Err(Diagnostic::new("SHK-R009", span, "task cancelled"));
+            }
+            value if deadline.expired() => {
+                if let Ok(value) = &value {
+                    discard(signal, value);
                 }
-                other => Ok(other?),
-            };
-            Ok(crate::host::outcome(result, expr.span)?)
-        } else {
-            let task = self.prepare(expr, env)?;
-            Ok(self.start(task)?)
-        }
+                Err("timeout".into())
+            }
+            other => Ok(other?),
+        };
+        crate::host::outcome(result, span)
     }
 
     fn group(
