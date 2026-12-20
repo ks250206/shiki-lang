@@ -115,7 +115,9 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     _ => (),
   }
   if let Some(id) = table.ids.get(key(t)) {
-    if units.dim(t) != "" { return Ok(ir.Ty.Adt(id, [])) }
+    if units.dim(t) != "" {
+      return Ok(ir.Ty.Adt(id, []))
+    }
     let mut args: Array[ir.Ty] = []
     for a in types.parts(t) { args = args.push(lower(table, a, generics, at)?) }
     return Ok(ir.Ty.Adt(id, args))
