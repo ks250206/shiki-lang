@@ -23,6 +23,35 @@
 #define SIMD_CHUNK 64
 #define SIMD_LIMIT ((size_t)1 << 20)
 
+static int simd_add_overflow(int64_t x, int64_t y, int64_t *out) {
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(SHIKI_PORTABLE_OVERFLOW)
+  return __builtin_add_overflow(x, y, out);
+#else
+  int64_t z = (int64_t)((uint64_t)x + (uint64_t)y);
+  *out = z;
+  return ((x ^ z) & (y ^ z)) < 0;
+#endif
+}
+static int simd_sub_overflow(int64_t x, int64_t y, int64_t *out) {
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(SHIKI_PORTABLE_OVERFLOW)
+  return __builtin_sub_overflow(x, y, out);
+#else
+  int64_t z = (int64_t)((uint64_t)x - (uint64_t)y);
+  *out = z;
+  return ((x ^ y) & (x ^ z)) < 0;
+#endif
+}
+static int simd_mul_overflow(int64_t x, int64_t y, int64_t *out) {
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(SHIKI_PORTABLE_OVERFLOW)
+  return __builtin_mul_overflow(x, y, out);
+#else
+  uint64_t u = (uint64_t)x, v = (uint64_t)y;
+  uint64_t ax = x < 0 ? 0 - u : u, ay = y < 0 ? 0 - v : v;
+  *out = (int64_t)(u * v);
+  return ay && ax > ((uint64_t)INT64_MAX + ((x < 0) != (y < 0))) / ay;
+#endif
+}
+
 enum {
   SIMD_ADD = 1, SIMD_SUB, SIMD_MUL, SIMD_DIV, SIMD_FMA, SIMD_MIN, SIMD_MAX,
   SIMD_NEG, SIMD_ABS, SIMD_SQRT, SIMD_EQ, SIMD_NE, SIMD_LT, SIMD_LE, SIMD_GT,
@@ -174,10 +203,10 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
     for (size_t i = 1; i < n; ++i) {
       int64_t x = a[i].word;
       if (op == SIMD_RADD) {
-        if (__builtin_add_overflow(acc, x, &acc))
+        if (simd_add_overflow(acc, x, &acc))
           return SIMD_FALLBACK;
       } else if (op == SIMD_RMUL) {
-        if (__builtin_mul_overflow(acc, x, &acc))
+        if (simd_mul_overflow(acc, x, &acc))
           return SIMD_FALLBACK;
       } else if (op == SIMD_RMIN) {
         acc = x < acc ? x : acc;
@@ -212,14 +241,14 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
       z[i] = c ? c[base + i].word : 0;
     }
     switch (op) {
-    case SIMD_ADD: for (i = 0; i < k; ++i) bad |= __builtin_add_overflow(x[i], y[i], &p[i]); break;
-    case SIMD_SUB: for (i = 0; i < k; ++i) bad |= __builtin_sub_overflow(x[i], y[i], &p[i]); break;
-    case SIMD_MUL: for (i = 0; i < k; ++i) bad |= __builtin_mul_overflow(x[i], y[i], &p[i]); break;
+    case SIMD_ADD: for (i = 0; i < k; ++i) bad |= simd_add_overflow(x[i], y[i], &p[i]); break;
+    case SIMD_SUB: for (i = 0; i < k; ++i) bad |= simd_sub_overflow(x[i], y[i], &p[i]); break;
+    case SIMD_MUL: for (i = 0; i < k; ++i) bad |= simd_mul_overflow(x[i], y[i], &p[i]); break;
     case SIMD_FMA:
       for (i = 0; i < k; ++i) {
         int64_t t;
-        bad |= __builtin_mul_overflow(x[i], y[i], &t);
-        bad |= __builtin_add_overflow(t, z[i], &p[i]);
+        bad |= simd_mul_overflow(x[i], y[i], &t);
+        bad |= simd_add_overflow(t, z[i], &p[i]);
       }
       break;
     case SIMD_DIV:
