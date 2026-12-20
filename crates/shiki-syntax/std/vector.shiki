@@ -1,5 +1,6 @@
 module std.vector
 
+import std.math
 import std.order
 
 // Vector search and retrieval building blocks for RAG, in portable Shiki.
@@ -63,12 +64,6 @@ fn finite_result(x: F64) -> Result[F64, String] {
   if x.is_finite() { Ok(x) } else { Err("vector arithmetic overflowed") }
 }
 
-fn raw_dot(a: Array[F64], b: Array[F64]) -> F64 {
-  let mut s = 0.0
-  for i in 0..<a.len() { s += a[i] * b[i] }
-  s
-}
-
 fn max_abs(a: Array[F64]) -> F64 {
   let mut m = 0.0
   for x in a {
@@ -94,7 +89,7 @@ fn scaled_norm(a: Array[F64]) -> F64 {
 
 pub fn dot(a: Array[F64], b: Array[F64]) -> Result[F64, String] {
   check_pair(a, b)?
-  finite_result(raw_dot(a, b))
+  math.compensated_dot(a, b).map_err(fn(e: String) { "vector arithmetic overflowed" })
 }
 
 pub fn l2_squared(a: Array[F64], b: Array[F64]) -> Result[F64, String] {

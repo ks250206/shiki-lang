@@ -1,5 +1,8 @@
 module std.numeric
 
+import std.math
+import std.linalg
+
 pub macro min_int(left: Int, right: Int) -> Int {
   if left < right { left } else { right }
 }
@@ -685,9 +688,9 @@ pub struct CurveFit {
 // Unbounded, all parameters free, unit weights.
 pub fn fit_options(count: Int) -> FitOptions {
   FitOptions {
-    lower: (0..<count).map(fn(i: Int) { -1.0e308 }).collect(),
-    upper: (0..<count).map(fn(i: Int) { 1.0e308 }).collect(),
-    vary: (0..<count).map(fn(i: Int) { true }).collect(),
+    lower: Array.filled(count, -1.0e308),
+    upper: Array.filled(count, 1.0e308),
+    vary: Array.filled(count, true),
     sigma: [],
     max_iterations: 200,
     tolerance: 1.0e-10,
@@ -715,7 +718,7 @@ pub fn fit_options_bounded(lower: Array[F64], upper: Array[F64]) -> Result[FitOp
   Ok(FitOptions {
     lower: lower,
     upper: upper,
-    vary: (0..<count).map(fn(_i: Int) { true }).collect(),
+    vary: Array.filled(count, true),
     sigma: [],
     max_iterations: 200,
     tolerance: 1.0e-10,
@@ -839,11 +842,6 @@ fn apply_flat(n: Int, m: Array[F64], pivots: Array[Int], b: Array[F64]) -> Resul
   Ok(z)
 }
 
-fn solve_flat(n: Int, a: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {
-  let (lu, pivots) = factor_flat(n, a)?
-  apply_flat(n, lu, pivots, b)
-}
-
 fn clip(p: Array[F64], options: FitOptions) -> Array[F64] {
   let lo = options.lower
   let hi = options.upper
@@ -852,18 +850,16 @@ fn clip(p: Array[F64], options: FitOptions) -> Array[F64] {
   out
 }
 
-fn weighted_residuals(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], w: Array[F64], p: Array[F64]) -> (F64, Array[F64], Array[F64]) {
-  let mut s = 0.0
+fn weighted_residuals(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], w: Array[F64], p: Array[F64]) -> (Array[F64], Array[F64]) {
   let mut wr: Array[F64] = []
   let mut rr: Array[F64] = []
   for i in 0..<x.len() {
     let raw = y[i] - model(x[i], p)
     let r = raw / w[i]
-    s += r * r
     rr = rr.push(raw)
     wr = wr.push(r)
   }
-  (s, wr, rr)
+  (wr, rr)
 }
 
 // Rows of the weighted Jacobian restricted to the free parameters, stored flat (n x k).
@@ -874,32 +870,366 @@ fn jacobian(model: fn(F64, Array[F64]) -> F64, x: Array[F64], w: Array[F64], p: 
     let xi = x[i]
     let wi = w[i]
     let g = p.grad(fn(q: Array[F64]) { model(xi, q) })?
-    for u in 0..<k { flat = flat.push(g[free[u]] / wi) }
+    for u in 0..<k { flat = flat.push(-g[free[u]] / wi) }
   }
   Ok(flat)
 }
 
-fn normal(jac: Array[F64], n: Int, k: Int, wr: Array[F64]) -> (Array[F64], Array[F64]) {
-  let mut a: Array[F64] = []
-  for _ in 0..<(k * k) { a = a.push(0.0) }
-  let mut g: Array[F64] = []
-  for _ in 0..<k { g = g.push(0.0) }
+pub struct Parameter {
+  pub initial: F64,
+  pub lower: F64,
+  pub upper: F64,
+  invariant lower.is_finite() && upper.is_finite() && lower < upper && lower <= initial && initial <= upper
+}
+
+pub fn parameter(initial: F64, lower: F64, upper: F64) -> Result[Parameter, String] {
+  Parameter.try_from(initial, lower, upper)
+}
+
+pub struct LeastSquaresResult {
+  pub values: Array[F64],
+  pub residuals: Array[F64],
+  pub cost: F64,
+  pub iterations: Int,
+  pub evaluations: Int,
+  pub converged: Bool,
+  pub standard_errors: Option[Array[F64]],
+}
+
+pub struct LmOptions {
+  pub max_iterations: Int = 200,
+  pub max_evaluations: Int = 10000,
+  pub tolerance: F64 = 1.0e-10,
+}
+
+// Stream rows through Givens rotations. Start with [sqrt(lambda) I | 0]
+// and append [J D^-1 | -r], where D contains the column norms. This avoids
+// forming either J^T J or an m-by-m Q, even for long residual vectors.
+fn fit_qr(jac: Array[F64], residuals: Array[F64], scales: Array[F64], held: Array[Bool], damping: F64) -> Result[Array[F64], String] {
+  let n = scales.len()
+  let stride = n + 1
+  let mut upper = Array.filled(n * stride, 0.0)
+  for j in 0..<n { upper[j * stride + j] = damping.sqrt() }
+  let mut row = Array.filled(stride, 0.0)
+  for i in 0..<residuals.len() {
+    for j in 0..<n {
+      row[j] = if held[j] { 0.0 } else { jac[i * n + j] / scales[j] }
+    }
+    row[n] = -residuals[i]
+    for j in 0..<n {
+      if row[j] == 0.0 { continue }
+      let start = j * stride
+      let a = upper[start + j]
+      let radius = math.hypot(a, row[j])
+      let c = a / radius
+      let s = row[j] / radius
+      upper[start + j] = radius
+      for k in (j + 1)..<stride {
+        let u = upper[start + k]
+        upper[start + k] = c * u + s * row[k]
+        row[k] = c * row[k] - s * u
+      }
+    }
+  }
+  for j in 0..<n {
+    if !(upper[j * stride + j] > F64.EPSILON * n.to_f64()) {
+      return Err("singular normal matrix")
+    }
+  }
+  Ok(upper)
+}
+
+fn back_substitute(upper: Array[F64], rhs: Array[F64]) -> Result[Array[F64], String] {
+  let n = rhs.len()
+  let mut x = rhs
+  for k in 0..<n {
+    let i = n - 1 - k
+    let start = i * (n + 1)
+    let mut v = rhs[i]
+    for j in (i + 1)..<n { v -= upper[start + j] * x[j] }
+    x[i] = number(v / upper[start + i])?
+  }
+  Ok(x)
+}
+
+fn column_norms(jac: Array[F64], n: Int) -> Result[Array[F64], String] {
+  let mut scales = Array.filled(n, 0.0)
+  for i in 0..<jac.len() {
+    let j = i % n
+    scales[j] = math.hypot(scales[j], jac[i])
+  }
+  for j in 0..<n {
+    if !scales[j].is_finite() { return Err("invalid Jacobian") }
+    if scales[j] == 0.0 { scales[j] = 1.0 }
+  }
+  Ok(scales)
+}
+
+// s² D^-1 R^-1 R^-T D^-1 from the final undamped, scaled Jacobian.
+fn fit_covariance(jac: Array[F64], residuals: Array[F64], n: Int, variance: F64) -> Result[Array[Array[F64]], String] {
+  let scales = column_norms(jac, n)?
+  let held = Array.filled(n, false)
+  let upper = fit_qr(jac, residuals, scales, held, 0.0)?
+  let mut columns: Array[Array[F64]] = []
+  for j in 0..<n {
+    let mut unit: Array[F64] = []
+    for i in 0..<n { unit = unit.push(if i == j { 1.0 } else { 0.0 }) }
+    columns = columns.push(back_substitute(upper, unit)?)
+  }
+  let mut covariance: Array[Array[F64]] = []
+  let se = variance.sqrt()
   for i in 0..<n {
-    let r = wr[i]
-    let base = i * k
-    for u in 0..<k {
-      let ju = jac[base + u]
-      g[u] += ju * r
-      let row_u = u * k
-      for v in u..<k { a[row_u + v] += ju * jac[base + v] }
+    let mut row: Array[F64] = []
+    for j in 0..<n {
+      let mut value = 0.0
+      for col in columns { value += (col[i] * se / scales[i]) * (col[j] * se / scales[j]) }
+      row = row.push(number(value)?)
+    }
+    covariance = covariance.push(row)
+  }
+  Ok(covariance)
+}
+
+struct FitState {
+  values: Array[F64],
+  residuals: Array[F64],
+  cost: F64,
+  jac: Array[F64],
+  iterations: Int,
+  evaluations: Int,
+  converged: Bool,
+}
+
+fn lm_core(
+  residual: fn(Array[F64]) -> Result[Array[F64], String],
+  derivative: fn(Array[F64], Int) -> Result[Array[F64], String],
+  initial: Array[F64], lower: Array[F64], upper: Array[F64],
+  options: LmOptions, derivative_evals: Int,
+) -> Result[FitState, String] {
+  let n = initial.len()
+  let mut x = initial
+  let mut r = residual(x)?
+  let m = r.len()
+  if n + 1 > 16777216 / n || m > 16777216 / n { return Err("Jacobian exceeds the array limit") }
+  if m < n { return Err("underdetermined fit") }
+  let mut cost = 0.5 * math.compensated_dot(r, r)?
+  // Allow one roundoff-sized residual per observation. For nearly exact
+  // fits, the relative gradient need not vanish once rounding dominates.
+  let roundoff = F64.EPSILON * F64.EPSILON * m.to_f64() * cost
+  let mut damping = 0.001
+  let mut evaluations = 1
+  let mut iterations = 0
+  let mut converged = false
+  let mut jac: Array[F64] = []
+  while evaluations <= options.max_evaluations - derivative_evals {
+    jac = derivative(x, m)?
+    evaluations += derivative_evals
+    let scales = column_norms(jac, n)?
+    let mut held: Array[Bool] = []
+    let mut grad = 0.0
+    for j in 0..<n {
+      let mut g = 0.0
+      for i in 0..<m { g += (jac[i * n + j] / scales[j]) * r[i] }
+      let blocked = (x[j] <= lower[j] && g >= 0.0) || (x[j] >= upper[j] && g <= 0.0)
+      held = held.push(blocked)
+      if !blocked { grad = grad.max(g.abs()) }
+    }
+    if converged || grad <= options.tolerance * (2.0 * cost).sqrt() {
+      converged = true
+      break
+    }
+    let mut accepted = false
+    let mut probing = false
+    let mut saved_cost = cost
+    let mut saved_values = x
+    let mut saved_residuals = r
+    while iterations < options.max_iterations && evaluations < options.max_evaluations && damping < 1.0e16 {
+      iterations += 1
+      // A nearly dependent direction can be hidden by damping. Check a
+      // lightly regularized step before declaring a small gain stationary.
+      let penalty = if probing { 1.0e-24 } else { damping }
+      let qr = fit_qr(jac, r, scales, held, penalty)?
+      let mut rhs: Array[F64] = []
+      for i in 0..<n { rhs = rhs.push(qr[i * (n + 1) + n]) }
+      let delta = back_substitute(qr, rhs)?
+      let mut trial = x
+      for j in 0..<n {
+        trial[j] = (x[j] + delta[j] / scales[j]).clamp(lower[j], upper[j])
+      }
+      let next = residual(trial)?
+      evaluations += 1
+      if next.len() != m { return Err("residual length changed") }
+      let value = 0.5 * math.compensated_dot(next, next).unwrap_or(F64.INFINITY)
+      let small = (cost - value).abs() <= options.tolerance * cost
+      let stationary = grad <= options.tolerance.sqrt() * (2.0 * cost).sqrt()
+      if small && stationary && !probing && damping > 1.0e-24 &&
+        iterations < options.max_iterations && evaluations < options.max_evaluations {
+        if value < cost {
+          saved_values = trial
+          saved_residuals = next
+          saved_cost = value
+        }
+        probing = true
+        continue
+      }
+      if probing && saved_cost < cost && value >= saved_cost {
+        // A more aggressive step can overshoot. Keep the better of the two
+        // evaluated points, including when this exhausts the evaluation budget.
+        x = saved_values
+        r = saved_residuals
+        cost = saved_cost
+        converged = true
+        accepted = true
+        break
+      }
+      if value < cost {
+        // Tiny gain alone can signal a heavily damped stall (science PR 2).
+        converged = value <= roundoff || (small && stationary)
+        x = trial
+        r = next
+        cost = value
+        damping = (penalty / 3.0).max(1e-24)
+        accepted = true
+        break
+      }
+      if probing {
+        if small { converged = true }
+        break
+      }
+      damping *= 10.0
+    }
+    if !accepted {
+      if damping >= 1.0e16 && grad <= options.tolerance.sqrt() * (2.0 * cost).sqrt() {
+        converged = true
+      }
+      break
     }
   }
-  for u in 0..<k {
-    for v in 0..<u {
-      a[u * k + v] = a[v * k + u]
+  Ok(FitState {
+    values: x, residuals: r, cost: cost, jac: jac,
+    iterations: iterations, evaluations: evaluations, converged: converged,
+  })
+}
+
+/// Box-constrained residual minimization. Cost is half the sum of squares.
+/// Each finite-difference Jacobian uses two residual calls per parameter.
+pub fn levenberg_marquardt(residual: fn(Array[F64]) -> Result[Array[F64], String], params: Array[Parameter], options: LmOptions) -> Result[LeastSquaresResult, String] {
+  let n = params.len()
+  if n == 0 || options.max_iterations < 1 || options.max_evaluations < 2 * n + 1 || !(options.tolerance > 0.0 && options.tolerance.is_finite()) {
+    return Err("empty model or invalid LM options")
+  }
+  let initial = params.iter().map(fn(p: Parameter) { p.initial }).collect()
+  let lower = params.iter().map(fn(p: Parameter) { p.lower }).collect()
+  let upper = params.iter().map(fn(p: Parameter) { p.upper }).collect()
+  let derivative = fn(x: Array[F64], m: Int) -> Result[Array[F64], String] {
+    let mut jac = Array.filled(n * m, 0.0)
+    for j in 0..<n {
+      let h = 6.055454452393343e-6 * x[j].abs().max(1.0e-6)
+      let mut low = x
+      let mut high = x
+      low[j] = (x[j] - h).max(lower[j])
+      high[j] = (x[j] + h).min(upper[j])
+      let step = high[j] - low[j]
+      if !(step > 0.0 && step.is_finite()) { return Err("invalid differentiation step") }
+      let a = residual(low)?
+      let b = residual(high)?
+      if a.len() != m || b.len() != m { return Err("residual length changed") }
+      for i in 0..<m { jac[i * n + j] = (b[i] - a[i]) / step }
+    }
+    Ok(jac)
+  }
+  let state = lm_core(residual, derivative, initial, lower, upper, options, 2 * n)?
+  let m = state.residuals.len()
+  let mut interior = true
+  for j in 0..<n {
+    if state.values[j] == lower[j] || state.values[j] == upper[j] { interior = false }
+  }
+  let mut errors: Option[Array[F64]] = None
+  if state.converged && interior && m > n {
+    if let Ok(cov) = fit_covariance(state.jac, state.residuals, n, 2.0 * state.cost / (m - n).to_f64()) {
+      let mut se: Array[F64] = []
+      for i in 0..<n { se = se.push(cov[i][i].sqrt()) }
+      errors = Some(se)
     }
   }
-  (a, g)
+  Ok(LeastSquaresResult {
+    values: state.values, residuals: state.residuals, cost: state.cost,
+    iterations: state.iterations, evaluations: state.evaluations,
+    converged: state.converged, standard_errors: errors,
+  })
+}
+
+pub struct NnlsResult { pub x: Array[F64], pub residual_norm: F64, pub iterations: Int }
+
+/// Lawson–Hanson active-set method with optional unrestricted columns.
+/// A passive subproblem must have full column rank.
+pub fn nnls(matrix: linalg.Matrix, b: Array[F64], free: Array[Int]) -> Result[NnlsResult, String] {
+  let n = matrix.col_count()
+  let m = matrix.row_count()
+  if m != b.len() || m < n {
+    return Err("invalid NNLS dimensions")
+  }
+  for i in free {
+    if i < 0 || i >= n { return Err("invalid free column") }
+  }
+  let mut active: Array[Bool] = []
+  for i in 0..<n { active = active.push(free.contains(i)) }
+  let mut x = Array.filled(n, 0.0)
+  let rows = matrix.to_rows()
+  let transposed = matrix.transpose()?
+  let tolerance = 32.0 * F64.EPSILON * m.to_f64() * matrix.frobenius_norm() * math.compensated_dot(b, b)?.sqrt()
+  let mut blocked: Array[Int] = []
+  for iter in 0..<(10 * n + 1) {
+    let mut indices: Array[Int] = []
+    for i in 0..<n { if active[i] { indices = indices.push(i) } }
+    if indices.len() > 0 {
+      let cols = indices
+      let reduced = rows.iter().map(fn(row: Array[F64]) { cols.iter().map(fn(i: Int) { row[i] }).collect() }).collect()
+      let candidate = linalg.least_squares(linalg.from_rows(reduced)?, b)?
+      let mut alpha = 1.0
+      let mut leaving = -1
+      for j in 0..<cols.len() {
+        let i = cols[j]
+        if !free.contains(i) && candidate[j] <= 0.0 {
+          let a = if x[i] == 0.0 { 0.0 } else { x[i] / (x[i] - candidate[j]) }
+          if a <= alpha {
+            alpha = a
+            leaving = i
+          }
+        }
+      }
+      let mut changed = false
+      for j in 0..<cols.len() {
+        let i = cols[j]
+        if candidate[j] != x[i] && alpha > 0.0 { changed = true }
+        x[i] = (1.0 - alpha) * x[i] + alpha * candidate[j]
+      }
+      if changed { blocked = [] }
+      if leaving >= 0 {
+        if alpha == 0.0 { blocked = blocked.push(leaving) } else { blocked = [] }
+        for i in cols {
+          if !free.contains(i) && (i == leaving || x[i] <= 0.0) {
+            x[i] = 0.0
+            active[i] = false
+          }
+        }
+        continue
+      }
+    }
+    let model = matrix.mul_vec(x)?
+    let mut r: Array[F64] = []
+    for i in 0..<m { r = r.push(b[i] - model[i]) }
+    let dual = transposed.mul_vec(r)?
+    let mut entering = -1
+    for j in 0..<n {
+      if !active[j] && !blocked.contains(j) && dual[j] > tolerance && (entering < 0 || dual[j] > dual[entering]) { entering = j }
+    }
+    if entering < 0 {
+      return Ok(NnlsResult { x: x, residual_norm: math.compensated_dot(r, r)?.sqrt(), iterations: iter })
+    }
+    active[entering] = true
+  }
+  Err("NNLS active set did not converge")
 }
 
 pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array[F64], initial: Array[F64], options: FitOptions) -> Result[CurveFit, String] {
@@ -950,132 +1280,50 @@ pub fn curve_fit_with(model: fn(F64, Array[F64]) -> F64, x: Array[F64], y: Array
   if n <= k {
     return Err("expected more samples than free parameters")
   }
-  let mut p = clip(initial, options)
-  let (ssr0, wr0, rr0) = weighted_residuals(model, x, y, w, p)
-  let mut ssr = ssr0
-  let mut wr = wr0
-  let mut rr = rr0
-  if !ssr.is_finite() {
-    return Err("non-finite residual at the initial parameters")
+  let pinned = clip(initial, options)
+  let indices = free
+  let weights = w
+  let expand = fn(values: Array[F64]) {
+    let mut full = pinned
+    for j in 0..<k { full[indices[j]] = values[j] }
+    full
   }
-  // The step scales lambda by diag(J'J) below. Scaling twice would make
-  // convergence depend on the units of the measurement uncertainties.
-  let mut lambda = 1.0e-3
-  let mut iterations = 0
-  let mut done = false
-  let mut last_a: Array[F64] = []
-  let mut has_normal = false
-  while !done {
-    let jac = jacobian(model, x, w, p, free)?
-    let (a, g) = normal(jac, n, k, wr)
-    last_a = a
-    has_normal = true
-    let mut accepted = false
-    while !accepted && !done {
-      iterations += 1
-      if iterations > options.max_iterations {
-        return Err("fit did not converge within " + options.max_iterations.to_string() + " iterations")
-      }
-      // Marquardt scaling: damp each direction by its own curvature.
-      // A parameter on a bound whose descent direction points outward is
-      // held for this step, so the others still reach their optimum.
-      let mut damped = a
-      let mut rhs = g
-      for u in 0..<k {
-        let j = free[u]
-        let held = (p[j] <= options.lower[j] && g[u] < 0.0) || (p[j] >= options.upper[j] && g[u] > 0.0)
-        if held {
-          for v in 0..<k {
-            damped[u * k + v] = 0.0
-            damped[v * k + u] = 0.0
-          }
-          damped[u * k + u] = 1.0
-          rhs[u] = 0.0
-        } else {
-          let diag = a[u * k + u]
-          damped[u * k + u] = diag + lambda * if diag > 0.0 { diag } else { 1.0 }
-        }
-      }
-      let step = solve_flat(k, damped, rhs)
-      match step {
-        Err(_e) => { lambda *= 10.0 },
-        Ok(delta) => {
-          let mut trial = p
-          for u in 0..<k { trial[free[u]] = p[free[u]] + delta[u] }
-          trial = clip(trial, options)
-          let (next, next_wr, next_rr) = weighted_residuals(model, x, y, w, trial)
-          if next.is_finite() && next <= ssr {
-            let mut moved = 0.0
-            for u in 0..<k {
-              let j = free[u]
-              moved = moved.max((trial[j] - p[j]).abs() / (p[j].abs() + options.tolerance))
-            }
-            let gain = ssr - next
-            p = trial
-            ssr = next
-            wr = next_wr
-            rr = next_rr
-            has_normal = false
-            lambda = (lambda / 10.0).max(1.0e-15)
-            accepted = true
-            if gain <= options.tolerance * ssr || moved <= options.tolerance {
-              done = true
-            }
-          } else {
-            lambda *= 10.0
-          }
-        },
-      }
-      if !accepted && lambda > 1.0e16 {
-        // No downhill step remains at machine precision: a stationary point.
-        done = true
-      }
-    }
+  let residual = fn(values: Array[F64]) -> Result[Array[F64], String] {
+    let (wr, _) = weighted_residuals(model, x, y, weights, expand(values))
+    Ok(wr)
   }
-  if !has_normal {
-    let jac = jacobian(model, x, w, p, free)?
-    let (a, _g) = normal(jac, n, k, wr)
-    last_a = a
+  // Keep reverse-mode derivatives for curve fitting, including sigma weights.
+  let derivative = fn(values: Array[F64], m: Int) -> Result[Array[F64], String] {
+    jacobian(model, x, weights, expand(values), indices)
   }
-  let dof = (n - k).to_f64()
-  let scale = ssr / dof
-  // Columns of the inverse normal matrix give the covariance of free parameters.
+  let start = indices.iter().map(fn(i: Int) { pinned[i] }).collect()
+  let lower = indices.iter().map(fn(i: Int) { options.lower[i] }).collect()
+  let upper = indices.iter().map(fn(i: Int) { options.upper[i] }).collect()
+  let budget = LmOptions {
+    max_iterations: options.max_iterations, max_evaluations: options.max_iterations + 1,
+    tolerance: options.tolerance,
+  }
+  let state = lm_core(residual, derivative, start, lower, upper, budget, 0)?
+  if !state.converged {
+    return Err("fit did not converge within " + options.max_iterations.to_string() + " iterations")
+  }
+  let p = expand(state.values)
+  let iterations = state.iterations
+  let ssr = 2.0 * state.cost
+  let scale = ssr / (n - k).to_f64()
+  let cov = fit_covariance(state.jac, state.residuals, k, scale)
+    .map_err(fn(e: String) { "parameters are not identifiable: " + e })?
   let mut covariance: Array[Array[F64]] = []
-  for _ in 0..<count {
-    let mut row: Array[F64] = []
-    for _ in 0..<count { row = row.push(0.0) }
-    covariance = covariance.push(row)
-  }
-  let (last_lu, last_pivots) = factor_flat(k, last_a).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
-  for u in 0..<k {
-    let mut unit: Array[F64] = []
-    for i in 0..<k {
-      let e = if i == u { 1.0 } else { 0.0 }
-      unit = unit.push(e)
-    }
-    let column = apply_flat(k, last_lu, last_pivots, unit).map_err(fn(e: String) { "parameters are not identifiable: " + e })?
-    for v in 0..<k {
-      let rv = free[v]
-      let mut line = covariance[rv]
-      line[free[u]] = column[v] * scale
-      covariance[rv] = line
-    }
-  }
-  // Rounding in the column solves leaves a tiny asymmetry; average it out.
-  for i in 0..<count {
-    for j in 0..<i {
-      let average = 0.5 * (covariance[i][j] + covariance[j][i])
-      let mut row = covariance[i]
-      row[j] = average
-      covariance[i] = row
-      let mut col = covariance[j]
-      col[i] = average
-      covariance[j] = col
-    }
+  let zero = Array.filled(count, 0.0)
+  for _ in 0..<count { covariance = covariance.push(zero) }
+  for i in 0..<k {
+    let mut row = zero
+    for j in 0..<k { row[indices[j]] = cov[i][j] }
+    covariance[indices[i]] = row
   }
   let mut errors: Array[F64] = []
   for i in 0..<count { errors = errors.push(covariance[i][i].max(0.0).sqrt()) }
-  let residuals = rr
+  let (_, residuals) = weighted_residuals(model, x, y, weights, p)
   let mut mean = 0.0
   for i in 0..<n { mean += (y[i] - mean) / (i + 1).to_f64() }
   let mut total = 0.0

@@ -1,0 +1,120 @@
+import std.geometry as geo
+import std.graph
+import std.interp
+import std.linalg as la
+import std.math
+
+fn complex_parts() -> Result[Unit, String] {
+  let x = la.from_rows([[2.0, -3.0]])?
+  let z = la.complex_from_real_imag(x, x)?
+  assert z.get(0, 1) == Some(Complex(-3.0, -3.0))
+  assert la.complex_from_real_imag(x, x.transpose()?).is_err()
+  Ok(())
+}
+
+fn rectangular_solve() -> Result[Unit, String] {
+  let z = la.complex_zeros(1, 2)?
+  assert la.solve_complex(z, [Complex.i()]).is_err()
+  assert la.det_complex(z).is_err()
+  assert la.solve_matrix(la.identity(2)?, la.identity(1)?).is_err()
+  Ok(())
+}
+
+fn multiple_rhs() -> Result[Unit, String] {
+  let a = la.from_rows([[0.0, 1.0], [2.0, 3.0]])?
+  let b = la.from_rows([[1.0, 3.0, 5.0], [7.0, 11.0, 13.0]])?
+  assert a.matmul(la.solve_matrix(a, b)?)?.sub(b)?.frobenius_norm() < 1e-12
+  Ok(())
+}
+
+fn diagonal_exponential() -> Result[Unit, String] {
+  let e = la.expm(la.from_rows([[32.0, 0.0], [0.0, -32.0]])?)?
+  assert (e.get(0, 0).unwrap() / 32.0.exp() - 1.0).abs() < 1e-12
+  assert (e.get(1, 1).unwrap() * 32.0.exp() - 1.0).abs() < 1e-12
+  Ok(())
+}
+
+fn solve_three_axes() -> Result[Unit, String] {
+  let m = geo.mat3_diagonal(2.0, 4.0, 8.0)
+  let v = geo.vec3(1.0, 2.0, 4.0)
+  assert m.solve(v)? == geo.vec3(0.5, 0.5, 0.5)
+  assert geo.mat3_zero().solve(v).is_err()
+  Ok(())
+}
+
+fn matching_negative_costs() -> Result[Unit, String] {
+  let a = la.from_rows([[-8.0, -5.0], [-7.0, -1.0], [2.0, 4.0]])?
+  let solution = graph.linear_sum_assignment(a, false)?
+  assert solution.col_ind == [1, 0] && solution.total_cost == -12.0
+  Ok(())
+}
+
+fn inadmissible_values() -> Result[Unit, String] {
+  let g = graph.directed(2)?.add_edge(0, 1, 2.0)?
+  assert graph.astar(g, 0, 1, fn(i: Int) { if i == 0 { F64.INFINITY } else { 0.0 } }).is_err()
+  Ok(())
+}
+
+fn bezier_midpoint() -> Result[Unit, String] {
+  let w = interp.bspline_basis_row(0.5, 4, 3)?
+  assert w == [0.125, 0.375, 0.375, 0.125]
+  assert interp.bspline([1.0, 2.0, 3.0, 4.0], 0.5, 3)? == 2.5
+  Ok(())
+}
+
+fn invalid_knots() {
+  assert interp.bspline_basis_row(F64.INFINITY, 3, 1).is_err()
+  assert interp.bspline_basis_row(0.0, 0, 0).is_err()
+  assert interp.bspline_basis_row(0.5, 3, -1).is_err()
+}
+
+fn zero_quaternion() {
+  let zero = geo.quaternion(0.0, 0.0, 0.0, 0.0)
+  assert geo.slerp(zero, geo.identity_quaternion(), 0.5).is_err()
+  assert geo.to_rotation_matrix(zero).is_err()
+  assert geo.transform3d(zero, geo.vec3(1.0, 2.0, 3.0)).is_err()
+}
+
+fn composition_order() -> Result[Unit, String] {
+  let origin = geo.vec3(0.0, 0.0, 0.0)
+  let turn = geo.transform3d(geo.from_euler_zyx(math.pi(), 0.0, 0.0), origin)?
+  let shift = geo.transform3d(geo.identity_quaternion(), geo.vec3(2.0, 0.0, 0.0))?
+  assert turn.compose(shift)?.apply(origin)?.distance(geo.vec3(-2.0, 0.0, 0.0)) < 1e-12
+  assert shift.compose(turn)?.apply(origin)?.distance(geo.vec3(2.0, 0.0, 0.0)) < 1e-12
+  Ok(())
+}
+
+fn negative_exponents() -> Result[Unit, String] {
+  let values = math.logspace_base(1.0, -2.0, 4, 2.0)?
+  assert math.all_close(values, [2.0, 1.0, 0.5, 0.25], math.default_close_options())?
+  Ok(())
+}
+
+fn invalid_grids() {
+  assert math.linspace_with(0.0, F64.INFINITY, 2, false).is_err()
+  assert math.logspace_base(0.0, 1.0, 3, 0.0).is_err()
+}
+
+fn polar_axes() {
+  let (r, theta, _) = geo.cartesian_to_spherical(geo.vec3(0.0, 0.0, -5.0))
+  assert r == 5.0 && (theta - math.pi()).abs() < 1e-12
+  assert geo.cylindrical_to_cartesian(0.0, 2.0, 3.0) == geo.vec3(0.0, 0.0, 3.0)
+}
+
+fn main() effects { Console } {
+  complex_parts().unwrap()
+  rectangular_solve().unwrap()
+  multiple_rhs().unwrap()
+  diagonal_exponential().unwrap()
+  solve_three_axes().unwrap()
+  matching_negative_costs().unwrap()
+  inadmissible_values().unwrap()
+  bezier_midpoint().unwrap()
+  invalid_knots()
+  zero_quaternion()
+  composition_order().unwrap()
+  negative_exponents().unwrap()
+  invalid_grids()
+  polar_axes()
+  println("ok")
+}

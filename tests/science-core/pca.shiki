@@ -1,0 +1,14 @@
+import std.learn
+
+fn projection() -> Result[Unit, String] {
+  let rows = [[1.0, 2.0], [2.0, 4.0], [10.0, 20.0], [11.0, 22.0]]
+  let pca = learn.pca(rows, 1)?
+  assert pca.transform_row(rows[0])? == pca.transform_rows(rows)?[0]
+  assert pca.transform_row([1.0]).is_err()
+  Ok(())
+}
+
+fn main() effects { Console } {
+  projection().unwrap()
+  println("ok")
+}

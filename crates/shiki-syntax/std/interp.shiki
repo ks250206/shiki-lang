@@ -422,3 +422,48 @@ impl Rbf2D {
     Ok(acc)
   }
 }
+
+/// Cox–de Boor basis on [0, 1] with open uniform knots.
+pub fn bspline_basis_row(u: F64, m: Int, degree: Int) -> Result[Array[F64], String] {
+  if m > 1048576 || degree < 0 || degree >= m || !(u >= 0.0 && u <= 1.0) {
+    return Err("invalid B-spline dimensions or coordinate")
+  }
+  if u == 1.0 {
+    let mut end = Array.filled(m, 0.0)
+    end[m - 1] = 1.0
+    return Ok(end)
+  }
+  let mut knots: Array[F64] = []
+  for i in 0..=(m + degree) {
+    knots = knots.push((i - degree).max(0).min(m - degree).to_f64() / (m - degree).to_f64())
+  }
+  let mut row: Array[F64] = []
+  for i in 0..<(m + degree) {
+    row = row.push(if knots[i] <= u && u < knots[i + 1] { 1.0 } else { 0.0 })
+  }
+  for d in 1..=degree {
+    let mut next: Array[F64] = []
+    for i in 0..<(m + degree - d) {
+      let l = knots[i + d] - knots[i]
+      let r = knots[i + d + 1] - knots[i + 1]
+      let a = if l > 0.0 { (u - knots[i]) * row[i] / l } else { 0.0 }
+      let b = if r > 0.0 { (knots[i + d + 1] - u) * row[i + 1] / r } else { 0.0 }
+      next = next.push(a + b)
+    }
+    row = next
+  }
+  Ok(row)
+}
+pub fn bspline_basis_matrix(x: Array[F64], m: Int, degree: Int) -> Result[linalg.Matrix, String] {
+  if m < 1 || x.is_empty() || x.len() > 1048576 / m {
+    return Err("invalid B-spline matrix size")
+  }
+  let mut rows: Array[Array[F64]] = []
+  for u in x { rows = rows.push(bspline_basis_row(u, m, degree)?) }
+  linalg.from_rows(rows)
+}
+
+/// Evaluate the open uniform spline with the supplied control ordinates.
+pub fn bspline(control: Array[F64], u: F64, degree: Int) -> Result[F64, String] {
+  math.compensated_dot(control, bspline_basis_row(u, control.len(), degree)?)
+}

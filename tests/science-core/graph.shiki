@@ -1,0 +1,85 @@
+import std.graph
+import std.linalg as matrix
+import std.interp as spl
+
+fn path_and_tree() -> Result[Unit, String] {
+  let g = graph.undirected(4)?.add_edge(0, 1, 4.0)?.add_edge(0, 2, 1.0)?.add_edge(2, 1, 1.0)?.add_edge(1, 3, 2.0)?
+  let h = [3.0, 2.0, 2.0, 0.0]
+  let (cost, path) = graph.astar(g, 0, 3, fn(i: Int) { h[i] })?.unwrap_or((-1.0, []))
+  assert cost == 4.0 && path == [0, 2, 1, 3]
+  assert graph.astar(graph.directed(2)?, 0, 1, fn(_: Int) { 0.0 })? == None
+  Ok(())
+}
+
+fn assignment() -> Result[Unit, String] {
+  let a = matrix.from_rows([[4.0, 1.0, 3.0], [2.0, 0.0, 5.0]])?
+  let min_cost = graph.linear_sum_assignment(a, false)?
+  assert min_cost.total_cost == 3.0 && min_cost.col_ind == [1, 0]
+  let max_cost = graph.linear_sum_assignment(a.transpose()?, true)?
+  assert max_cost.total_cost == 9.0 && max_cost.row_ind == [0, 2]
+  Ok(())
+}
+
+fn partition_of_unity() -> Result[Unit, String] {
+  let x = [0.0, 0.1, 0.5, 0.95, 1.0]
+  let rows = spl.bspline_basis_matrix(x, 7, 3)?.to_rows()
+  assert rows[0][0] == 1.0 && rows[4][6] == 1.0
+  for row in rows {
+    let mut sum = 0.0
+    for v in row { sum += v }
+    assert (sum - 1.0).abs() < 1e-12
+  }
+  assert spl.bspline([0.0, 2.0], x[2], 1)? == 1.0
+  Ok(())
+}
+
+fn invalid() -> Result[Unit, String] {
+  let g = graph.directed(2)?.add_edge(0, 1, -1.0)?
+  assert graph.astar(g, 0, 1, fn(_: Int) { 0.0 }).is_err()
+  assert graph.astar(graph.directed(2)?, 0, 1, fn(_: Int) { 1.0 }).is_err()
+  assert spl.bspline_basis_row(0.0, 3, 3).is_err()
+  assert spl.bspline_basis_matrix([0.0, 1.0], 1048576, 1).is_err()
+  assert spl.bspline([1.0, 2.0], 2.0, 1).is_err()
+  Ok(())
+}
+
+fn reopen() -> Result[Unit, String] {
+  let g = graph.directed(4)?.add_edge(0, 1, 3.0)?.add_edge(0, 2, 1.0)?.add_edge(2, 1, 1.0)?.add_edge(1, 3, 4.0)?
+  let h = [0.0, 0.0, 5.0, 0.0]
+  let answer = graph.astar(g, 0, 3, fn(i: Int) { h[i] })?.unwrap()
+  assert answer == (6.0, [0, 2, 1, 3])
+  Ok(())
+}
+
+fn trivial_path() -> Result[Unit, String] {
+  let g = graph.directed(1)?
+  assert graph.astar(g, 0, 0, fn(_: Int) { 0.0 })? == Some((0.0, [0]))
+  assert graph.astar(g, 0, 1, fn(_: Int) { 0.0 }).is_err()
+  Ok(())
+}
+
+fn tied_assignment() -> Result[Unit, String] {
+  let cost = matrix.from_rows([[1.0, 1.0], [1.0, 1.0]])?
+  let solution = graph.linear_sum_assignment(cost, false)?
+  assert solution.total_cost == 2.0 && solution.col_ind[0] != solution.col_ind[1]
+  Ok(())
+}
+
+fn piecewise_constant() -> Result[Unit, String] {
+  assert spl.bspline([2.0, 3.0], 0.0, 0)? == 2.0
+  assert spl.bspline([2.0, 3.0], 0.5, 0)? == 3.0
+  assert spl.bspline([2.0, 3.0], 1.0, 0)? == 3.0
+  Ok(())
+}
+
+fn main() effects { Console } {
+  path_and_tree().unwrap()
+  assignment().unwrap()
+  partition_of_unity().unwrap()
+  invalid().unwrap()
+  reopen().unwrap()
+  trivial_path().unwrap()
+  tied_assignment().unwrap()
+  piecewise_constant().unwrap()
+  println("ok")
+}

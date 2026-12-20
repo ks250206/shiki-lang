@@ -1,0 +1,29 @@
+import std.gp
+import std.math
+
+fn sparse_prediction() -> Result[Unit, String] {
+  let x = [[0.0], [1.0], [2.0], [3.0]]
+  let y = [0.0, 1.0, 1.0, 0.0]
+  let kernel = gp.rbf(1.0, 1.0)?
+  let model = gp.fit_sparse(x, y, x, kernel, 1e-5)?
+  let (means, dev) = model.predict(x)?
+  assert math.all_close(means, y, math.CloseOptions { abs_tol: 1e-4, rel_tol: 1e-4 })? && dev[0] < 0.01
+  let (_, far) = model.predict_one([10.0])?
+  assert far > 0.99
+  assert gp.fit_sparse(x, y, [], kernel, 1e-5).is_err()
+  // One inducing point. The second observation has conditional variance
+  // 1 - exp(-1), so it receives less weight than under DTC.
+  let sparse = gp.fit_sparse([[0.0], [1.0]], [-1.0, 1.0], [[0.0]], kernel, 0.1)?
+  let (pred, sd) = sparse.predict_one([0.0])?
+  let k = (-0.5).exp()
+  let d = 1.1 - k * k
+  let a = 11.0 + k * k / d
+  assert (pred - (-10.0 + k / d) / a).abs() < 1e-8
+  assert (sd - (1.0 / a).sqrt()).abs() < 1e-8
+  Ok(())
+}
+
+fn main() effects { Console } {
+  sparse_prediction().unwrap()
+  println("ok")
+}

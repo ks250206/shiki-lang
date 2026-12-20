@@ -191,3 +191,90 @@ pub async fn read_all(path: String, opts: Options, limit: Int) -> Result[Array[A
     }
   }
 }
+
+// Accept decimal points, scientific notation and common instrument delimiters.
+// Empty fields stay in place so missing data cannot shift a column.
+fn numeric_fields(line: String) -> Array[String] {
+  let raw = line.replace("﻿", "").replace("\r", "")
+  let t = raw.trim()
+  if t.starts_with("#") || t.starts_with("//") || t.starts_with("%") {
+    return []
+  }
+  if t.contains(",") {
+    return t.split(",")
+  }
+  if t.contains(";") {
+    return t.split(";")
+  }
+  if raw.contains("\t") {
+    return raw.split("\t")
+  }
+  t.split_whitespace()
+}
+
+fn number(cell: String) -> Option[F64] {
+  let value = cell.trim().replace("D", "E").replace("d", "e").to_f64()?
+  if value.is_finite() { Some(value) } else { None }
+}
+
+pub fn parse_xy_columns(text: String, x_col: Int, y_col: Int) -> Result[(Array[F64], Array[F64]), String] {
+  if x_col < 0 || y_col < 0 {
+    return Err("negative column index")
+  }
+  let mut x: Array[F64] = []
+  let mut y: Array[F64] = []
+  for line in text.lines() {
+    let row = numeric_fields(line)
+    if row.len() > x_col.max(y_col) {
+      match (number(row[x_col]), number(row[y_col])) {
+        (Some(a), Some(b)) => {
+          x = x.push(a)
+          y = y.push(b)
+        },
+        _ => (),
+      }
+    }
+  }
+  if x.len() < 2 {
+    return Err("expected two or more numeric rows")
+  }
+  Ok((x, y))
+}
+
+/// Return the most frequent complete row width as column-major data.
+pub fn parse_numeric_columns(text: String, min_cols: Int) -> Result[Array[Array[F64]], String] {
+  if min_cols < 1 {
+    return Err("expected positive column count")
+  }
+  let mut rows: Array[Array[F64]] = []
+  let mut counts: Array[Int] = []
+  let mut best = 0
+  let mut width = 0
+  for line in text.lines() {
+    let cells = numeric_fields(line)
+    if cells.len() >= min_cols {
+      let mut row: Array[F64] = []
+      for cell in cells {
+        match number(cell) {
+          Some(v) => { row = row.push(v) },
+          None => break,
+        }
+      }
+      if row.len() == cells.len() {
+        rows = rows.push(row)
+        while counts.len() <= row.len() { counts = counts.push(0) }
+        counts[row.len()] = counts[row.len()] + 1
+        if counts[row.len()] > best || (counts[row.len()] == best && row.len() > width) {
+          width = row.len()
+          best = counts[width]
+        }
+      }
+    }
+  }
+  if best < 1 {
+    return Err("no numeric rows")
+  }
+  let size = width
+  let selected = rows.iter().filter(fn(row: Array[F64]) { row.len() == size }).collect()
+  Ok((0..<size).map(fn(i: Int) { selected.iter().map(fn(r: Array[F64]) { r[i] }).collect() }).collect())
+}

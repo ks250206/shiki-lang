@@ -830,6 +830,10 @@ pub fn primes_up_to(n: Int) -> Result[Array[Int], String] {
 }
 
 pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String] {
+  linspace_with(start, stop, count, true)
+}
+
+pub fn linspace_with(start: F64, stop: F64, count: Int, endpoint: Bool) -> Result[Array[F64], String] {
   if !start.is_finite() || !stop.is_finite() {
     return Err("non-finite linspace endpoint")
   }
@@ -842,49 +846,34 @@ pub fn linspace(start: F64, stop: F64, count: Int) -> Result[Array[F64], String]
   if count == 1 {
     return Ok([start])
   }
-  let denom = (count - 1).to_f64()
-  let opposite = (start < 0.0) != (stop < 0.0)
-  let span = if opposite { 0.0 } else { stop - start }
-  let last = count - 1
-  Ok((0..<count).map(fn(i: Int) {
-    if i == last {
-      stop
-    } else {
-      let t = i.to_f64() / denom
-      if opposite { (1.0 - t) * start + t * stop } else { start + span * t }
-    }
-  }).collect())
+  let denom = if endpoint { (count - 1).to_f64() } else { count.to_f64() }
+  let mut grid: Array[F64] = []
+  for i in 0..<count {
+    let v = if endpoint && i == count - 1 { stop } else { lerp(start, stop, i.to_f64() / denom) }
+    grid = grid.push(v)
+  }
+  Ok(grid)
 }
 
 pub fn logspace(start_exp: F64, stop_exp: F64, count: Int) -> Result[Array[F64], String] {
   if start_exp < -300.0 || start_exp > 300.0 || stop_exp < -300.0 || stop_exp > 300.0 {
     return Err("logspace exponent out of range")
   }
-  if !start_exp.is_finite() || !stop_exp.is_finite() {
-    return Err("non-finite linspace endpoint")
+  logspace_base(start_exp, stop_exp, count, 10.0)
+}
+
+pub fn logspace_base(start: F64, stop: F64, n: Int, base: F64) -> Result[Array[F64], String] {
+  if !base.is_finite() || base <= 0.0 {
+    return Err("expected a positive base")
   }
-  if count < 0 || count > 65536 {
-    return Err("invalid linspace count")
+  let grid = linspace(start, stop, n)?
+  let mut values: Array[F64] = []
+  for x in grid {
+    let y = base.pow(x)
+    if !y.is_finite() { return Err("logspace overflow") }
+    values = values.push(y)
   }
-  if count == 0 {
-    return Ok([])
-  }
-  if count == 1 {
-    return Ok([(10.0).pow(start_exp)])
-  }
-  let denom = (count - 1).to_f64()
-  let opposite = (start_exp < 0.0) != (stop_exp < 0.0)
-  let span = if opposite { 0.0 } else { stop_exp - start_exp }
-  let last = count - 1
-  Ok((0..<count).map(fn(i: Int) {
-    let e_val = if i == last {
-      stop_exp
-    } else {
-      let t = i.to_f64() / denom
-      if opposite { (1.0 - t) * start_exp + t * stop_exp } else { start_exp + span * t }
-    }
-    (10.0).pow(e_val)
-  }).collect())
+  Ok(values)
 }
 
 // Named tolerance options (ADR 0067) to prevent swapping `rel_tol` (>= 0) and `abs_tol` (>= 0).
@@ -894,9 +883,81 @@ pub struct CloseOptions {
 }
 
 pub fn default_close_options() -> CloseOptions {
-  CloseOptions { .. }
+  CloseOptions { rel_tol: 1e-9, abs_tol: 0.0 }
 }
 
 pub fn is_close_with(a: F64, b: F64, opts: CloseOptions) -> Result[Bool, String] {
   is_close(a, b, opts.rel_tol, opts.abs_tol)
+}
+
+/// Maximum-component scaling keeps the intermediate squares in [0, 1].
+pub fn hypot(x: F64, y: F64) -> F64 {
+  if x.abs() == F64.INFINITY || y.abs() == F64.INFINITY { return F64.INFINITY }
+  if x.is_nan() || y.is_nan() { return F64.NAN }
+  let scale = x.abs().max(y.abs())
+  if scale == 0.0 { return 0.0 }
+  let r = x.abs().min(y.abs()) / scale
+  scale * (1.0 + r * r).sqrt()
+}
+
+/// Neumaier summation also retains the correction when |x| exceeds |sum|.
+pub fn compensated_sum(values: Array[F64]) -> Result[F64, String] {
+  accumulate(values, [])
+}
+
+// An empty second input selects summation. No intermediate product array.
+fn accumulate(values: Array[F64], factors: Array[F64]) -> Result[F64, String] {
+  let mut sum = 0.0
+  let mut correction = 0.0
+  for i in 0..<values.len() {
+    let x = if factors.is_empty() { values[i] } else { values[i] * factors[i] }
+    let next = sum + x
+    if sum.abs() >= x.abs() {
+      correction += (sum - next) + x
+    } else {
+      correction += (x - next) + sum
+    }
+    sum = next
+  }
+  if !(sum + correction).is_finite() {
+    return Err("non-finite sum")
+  }
+  Ok(sum + correction)
+}
+
+/// Sum pairwise products with Neumaier compensation. Each product must be finite.
+pub fn compensated_dot(x: Array[F64], y: Array[F64]) -> Result[F64, String] {
+  if x.len() != y.len() {
+    return Err("dot requires equal lengths")
+  }
+  accumulate(x, y)
+}
+
+/// Scale the values before computing the norm to avoid squaring large values.
+pub fn rms(values: Array[F64]) -> Result[F64, String] {
+  if values.len() == 0 {
+    return Err("empty sample")
+  }
+  let mut scale = 0.0
+  for v in values {
+    if !v.is_finite() {
+      return Err("non-finite sample")
+    }
+    if v.abs() > scale { scale = v.abs() }
+  }
+  if scale == 0.0 {
+    return Ok(0.0)
+  }
+  let mut scaled: Array[F64] = []
+  for x in values { scaled = scaled.push(x / scale) }
+  Ok(scale * (compensated_dot(scaled, scaled)? / values.len().to_f64()).sqrt())
+}
+
+pub fn all_close(a: Array[F64], b: Array[F64], opts: CloseOptions) -> Result[Bool, String] {
+  is_close_with(0.0, 0.0, opts)?
+  if a.len() != b.len() { return Ok(false) }
+  for i in 0..<a.len() {
+    if !is_close_with(a[i], b[i], opts)? { return Ok(false) }
+  }
+  Ok(true)
 }

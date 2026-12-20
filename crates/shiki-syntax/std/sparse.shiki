@@ -212,3 +212,44 @@ impl LuFactor {
     if self.nnz_a == 0 { 0.0 } else { self.nnz_lu.to_f64() / self.nnz_a.to_f64() }
   }
 }
+
+/// Solve a symmetric positive definite pentadiagonal system by banded Cholesky.
+/// first[i] = A[i+1,i], second[i] = A[i+2,i]. Reuse the three bands for L.
+pub fn solve_pentadiagonal(diagonal: Array[F64], first: Array[F64], second: Array[F64], rhs: Array[F64]) -> Result[Array[F64], String] {
+  let n = diagonal.len()
+  if n < 3 || first.len() != n - 1 || second.len() != n - 2 || rhs.len() != n {
+    return Err("expected bands of size n, n-1, n-2 and n right-hand values")
+  }
+  let mut d = diagonal
+  let mut a = first
+  let mut b = second
+  let mut x = rhs
+  for i in 0..<n {
+    if i > 1 {
+      b[i - 2] = b[i - 2] / d[i - 2]
+      a[i - 1] = a[i - 1] - b[i - 2] * a[i - 2]
+      d[i] = d[i] - b[i - 2] * b[i - 2]
+      x[i] = x[i] - b[i - 2] * x[i - 2]
+    }
+    if i > 0 {
+      a[i - 1] = a[i - 1] / d[i - 1]
+      d[i] = d[i] - a[i - 1] * a[i - 1]
+      x[i] = x[i] - a[i - 1] * x[i - 1]
+    }
+    if !d[i].is_finite() || d[i] <= 0.0 {
+      return Err("matrix is not positive definite")
+    }
+    d[i] = d[i].sqrt()
+    x[i] = x[i] / d[i]
+  }
+  for j in 0..<n {
+    let i = n - j - 1
+    if i + 1 < n { x[i] = x[i] - a[i] * x[i + 1] }
+    if i + 2 < n { x[i] = x[i] - b[i] * x[i + 2] }
+    x[i] = x[i] / d[i]
+    if !x[i].is_finite() {
+      return Err("non-finite solution")
+    }
+  }
+  Ok(x)
+}

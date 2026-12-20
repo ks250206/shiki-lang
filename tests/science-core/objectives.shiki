@@ -1,0 +1,19 @@
+import std.optimize
+
+fn objectives() -> Result[Unit, String] {
+  let obj = [[1.0, 2.0], [2.0, 1.0], [3.0, 3.0]]
+  assert optimize.hypervolume_2d(obj, [4.0, 4.0])? == 8.0
+  assert optimize.pareto_indices(obj, [false, false])? == [0, 1]
+  assert optimize.pareto_indices(obj, [true, true])? == [2]
+  let (x, y) = optimize.pareto_front([[1.0], [2.0], [3.0]], obj)?
+  assert x.len() == 2 && x[0] == [1.0] && x[1] == [2.0]
+  assert y.len() == 2 && y[0] == [1.0, 2.0] && y[1] == [2.0, 1.0]
+  assert optimize.pareto_indices([[1.0], [1.0]], [true])? == [0, 1]
+  assert optimize.hypervolume_2d(obj, [4.0]).is_err()
+  Ok(())
+}
+
+fn main() effects { Console } {
+  objectives().unwrap()
+  println("ok")
+}
