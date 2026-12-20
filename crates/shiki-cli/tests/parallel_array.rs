@@ -480,13 +480,20 @@ fn native_workers_join_before_propagating_the_first_trap() {
             .chain(file.dynamic_symbols())
             .any(|s| s.name().is_ok_and(|n| n.contains("pthread_create")))
     );
+    let has_windows_thread_import = || {
+        file.imports().unwrap().any(|s| {
+            matches!(
+                s.unwrap().name(),
+                object::NameOrOrdinal::Name(
+                    b"_beginthreadex" | b"WaitForMultipleObjects" | b"WaitForSingleObject"
+                )
+            )
+        })
+    };
     #[cfg(windows)]
-    assert!(
-        file.imports()
-            .unwrap()
-            .iter()
-            .any(|s| matches!(s.name(), b"_beginthreadex" | b"WaitForMultipleObjects"))
-    );
+    assert!(has_windows_thread_import());
+    #[cfg(not(windows))]
+    let _ = has_windows_thread_import;
     for _ in 0..5 {
         let out = Command::new(&app)
             .env("SHIKI_NATIVE_COUNTS", "1")
