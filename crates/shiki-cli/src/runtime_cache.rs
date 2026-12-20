@@ -56,7 +56,10 @@ fn field(h: &mut Sha256, data: &[u8]) {
     h.update(data);
 }
 
-fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
+pub(crate) fn directory(name: &str) -> Option<PathBuf> {
+    if crate::incremental::disabled() {
+        return None;
+    }
     let base = env::var_os("SHIKI_CACHE_DIR")
         .map(PathBuf::from)
         .or_else(base_directory)?;
@@ -64,7 +67,7 @@ fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
         return None;
     }
     create_private(&base)?;
-    let root = base.join("dev-rt-v1");
+    let root = base.join(name);
     if !private(&base) {
         return None;
     }
@@ -73,6 +76,11 @@ fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
         return None;
     }
 
+    Some(root)
+}
+
+fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
+    let root = directory("dev-rt-v1")?;
     let cc = Path::new(command.get_program());
     let driver = if cc.components().count() > 1 {
         cc.to_owned()

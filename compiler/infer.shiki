@@ -4706,14 +4706,22 @@ pub fn check(g: Globals) -> Result[Checked, Problem] {
 // `check`, or with `lenient` every function that fails is skipped and its
 // first problem collected (a debugging aid for the differential test).
 pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]), Problem] {
+  check_missing(g, lenient, Set.new())
+}
+
+// Globals and package-wide checks always see the current graph. Only
+// complete, previously successful module tables can skip body inference.
+pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
   let mut st = St { g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
+    if hits.contains(r.home) { continue }
     for f in r.fields { st = define(st, f.decl, f.decl) }
   }
   for m in 0..<g.modules.len() {
+    if hits.contains(m) { continue }
     let prefix = g.modules[m].prefix
     let md = g.modules[m]
     st = St { m, file: md.file, arena: md.program.arena, ..st }
@@ -4770,6 +4778,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
     }
   }
   for m in 0..<g.modules.len() {
+    if hits.contains(m) { continue }
     for i in g.modules[m].program.impls {
       let owner = match i.target.kind {
         TypeKind.Named(n, _) => resolve.type_name(g, m, n.text).unwrap_or(n.text),

@@ -1,0 +1,196 @@
+module core_bin
+
+// ADR 0334. Positional records and variant ordinals follow Rust's Core
+// declarations. The host borrows this UTF-8 compatible binary buffer, NULs
+// included. Only string payloads use the top bit of a byte.
+import ir
+
+fn byte(n: Int) -> String { Char.from_int(n).unwrap().to_string() }
+
+// Six payload bits, least significant group first, bit 6 = more.
+// Preserve the full bit pattern of signed Int and F64 literals.
+fn num(n: Int) -> String {
+  if n >= 0 && n < 64 {
+    return byte(n)
+  }
+  let mut v = if n < 0 { n - Int.MIN } else { n }
+  let mut out = ""
+  if n < 0 {
+    for _ in 0..<10 { out += byte(64 + v % 64)
+      v = v / 64
+    }
+    return out + byte(8 + v)
+  }
+  while v >= 64 {
+    out += byte(64 + v % 64)
+    v = v / 64
+  }
+  out + byte(v)
+}
+
+fn flag(v: Bool) -> String { if v { "\u{1}" } else { "\0" } }
+fn text(s: String) -> String { num(s.byte_len()) + s }
+fn optional(x: Option[Int]) -> String { match x { None => "\0", Some(n) => "\u{1}" + num(n), } }
+fn ints(xs: Array[Int]) -> String { num(xs.len()) + xs.iter().map(num).collect().join("") }
+fn pair(p: (Int, Int)) -> String { num(p.0) + num(p.1) }
+fn span(s: ir.Span) -> String { num(s.file) + num(s.start) + num(s.end) }
+fn named(n: ir.Named) -> String { text(n.name) + span(n.span) }
+fn names(xs: Array[ir.Named]) -> String { num(xs.len()) + xs.iter().map(named).collect().join("") }
+fn row(r: ir.Effects) -> String { ints(ir.ascending(r.operations)) + optional(r.tail) }
+
+fn many(xs: Array[ir.Ty]) -> String { num(xs.len()) + xs.iter().map(ty).collect().join("") }
+fn ty(t: ir.Ty) -> String {
+  match t {
+    ir.Ty.Unit => "\0",
+    ir.Ty.Never => "\u{1}",
+    ir.Ty.Int => "\u{2}",
+    ir.Ty.Bool => "\u{3}",
+    ir.Ty.String => "\u{4}",
+    ir.Ty.F64 => "\u{5}",
+    ir.Ty.Char => "\u{6}",
+    ir.Ty.Param(a) => byte(7) + num(a),
+    ir.Ty.Adt(a, b) => byte(8) + num(a) + many(b),
+    ir.Ty.Dyn(a, b) => byte(9) + num(a) + many(b),
+    ir.Ty.Array(a) => byte(10) + ty(a),
+    ir.Ty.Slice(a) => byte(11) + ty(a),
+    ir.Ty.StrView => byte(12),
+    ir.Ty.Function(a, b, c) => byte(13) + many(a) + ty(b) + row(c),
+    ir.Ty.Environment(a) => byte(14) + num(a),
+  }
+}
+
+fn fields(xs: Array[ir.Field]) -> String {
+  num(xs.len()) + xs.iter().map(fn(x: ir.Field) { named(x.item) + ty(x.ty) }).collect().join("")
+}
+fn adt(x: ir.Adt) -> String {
+  let body = match x.shape {
+    ir.Shape.Record(fs) => "\0" + fields(fs),
+    ir.Shape.Enum(vs) => byte(1) + num(vs.len()) + vs.iter().map(fn(v: ir.Variant) { named(v.item) + fields(v.fields) }).collect().join(""),
+  }
+  num(x.module_id) + named(x.item) + names(x.params) + body
+}
+fn signature(s: ir.Signature) -> String {
+  let params = s.params.iter().map(fn(p: ir.Param) { named(p.item) + ty(p.ty) + flag(p.is_local) }).collect().join("")
+  num(s.module_id) + named(s.item) + num(s.params.len()) + params + ty(s.result) + row(s.row)
+}
+
+fn literal(x: ir.Literal) -> String {
+  match x {
+    ir.Literal.Unit => "\0",
+    ir.Literal.Int(a) => byte(1) + num(a),
+    ir.Literal.Bool(a) => byte(2) + flag(a),
+    ir.Literal.F64(a) => byte(3) + num(a),
+    ir.Literal.Char(a) => byte(4) + num(a),
+  }
+}
+fn callee(x: ir.Callee) -> String {
+  match x {
+    ir.Callee.Direct(a) => "\0" + num(a),
+    ir.Callee.Closure(a) => byte(1) + num(a),
+    ir.Callee.Dyn(a, b) => byte(2) + num(a) + num(b),
+  }
+}
+fn comparison(s: String) -> String {
+  byte(match s { "eq" => 0, "ne" => 1, "lt" => 2, "le" => 3, "gt" => 4, _ => 5, })
+}
+
+fn op(x: ir.Op) -> String {
+  match x {
+    ir.Op.Literal(a) => "\0" + literal(a),
+    ir.Op.CheckedAdd(a, b) => byte(1) + pair((a, b)),
+    ir.Op.CheckedDiv(a, b) => byte(2) + pair((a, b)),
+    ir.Op.CheckedSub(a, b) => byte(3) + pair((a, b)),
+    ir.Op.CheckedMul(a, b) => byte(4) + pair((a, b)),
+    ir.Op.CheckedRem(a, b) => byte(5) + pair((a, b)),
+    ir.Op.CheckedNeg(a) => byte(6) + num(a),
+    ir.Op.Compare(a, b, c) => byte(7) + comparison(a) + pair((b, c)),
+    ir.Op.Not(a) => byte(8) + num(a),
+    ir.Op.Call(a, b, c) => byte(9) + callee(a) + ints(b) + row(c),
+    ir.Op.Handle(a, b, c) => byte(10) + num(a) + pair((b, c)),
+    ir.Op.Perform(a, b) => byte(11) + num(a) + ints(b),
+    ir.Op.Record(a) => byte(12) + num(a.len()) + a.iter().map(pair).collect().join(""),
+    ir.Op.Field(a, b) => byte(13) + pair((a, b)),
+    ir.Op.Variant(a, b) => byte(14) + num(a) + ints(b),
+    ir.Op.IsVariant(a, b) => byte(15) + pair((a, b)),
+    ir.Op.Array(a) => byte(16) + ints(a),
+    ir.Op.Length(a) => byte(17) + num(a),
+    ir.Op.Index(a, b) => byte(18) + pair((a, b)),
+    ir.Op.View(a, b, c) => byte(19) + num(a) + pair((b, c)),
+    ir.Op.Text(a) => byte(20) + text(a),
+    ir.Op.ByteLength(a) => byte(21) + num(a),
+    ir.Op.Update(a, b, c) => byte(22) + num(a) + pair((b, c)),
+    ir.Op.Push(a, b) => byte(23) + pair((a, b)),
+    ir.Op.Concat(a, b) => byte(24) + pair((a, b)),
+    ir.Op.Own(a) => byte(25) + num(a),
+    ir.Op.Environment(a, b) => byte(26) + num(a) + ints(b),
+    ir.Op.Capture(a, b) => byte(27) + pair((a, b)),
+    ir.Op.Closure(a, b) => byte(28) + pair((a, b)),
+    ir.Op.MakeDyn(a, b) => byte(29) + num(a) + ints(b),
+    ir.Op.Intrinsic(a, b) => byte(30) + text(a) + ints(b),
+  }
+}
+
+fn edge(e: ir.Edge) -> String { num(e.target) + ints(e.args) }
+fn exit_kind(x: ir.Exit) -> String {
+  match x {
+    ir.Exit.Return(a) => "\0" + num(a),
+    ir.Exit.Jump(a) => byte(1) + edge(a),
+    ir.Exit.TailJump(a) => byte(2) + edge(a),
+    ir.Exit.Branch(a, b, c) => byte(3) + num(a) + edge(b) + edge(c),
+    ir.Exit.Switch(a, b, c) => {
+      let cases = b.iter().map(fn(v: ir.SwitchCase) { num(v.variant) + edge(v.edge) }).collect().join("")
+      byte(4) + num(a) + num(b.len()) + cases + match c { Some(e) => byte(1) + edge(e), None => "\0", }
+    },
+    ir.Exit.Trap(a, b) => byte(5) + text(a) + text(b),
+    ir.Exit.Unreachable => byte(6),
+    ir.Exit.Resume => byte(7),
+  }
+}
+
+fn definition(d: ir.Definition) -> String { num(d.id) + ty(d.ty) + span(d.span) }
+fn function(f: ir.Function) -> String {
+  let kind = match f.kind { ir.FunctionKind.Plain => "\0", ir.FunctionKind.Lambda => "\u{1}\0", ir.FunctionKind.FunctionItem => "\u{1}\u{1}", }
+  let decl = match f.declaration { None => "\0", Some(d) => byte(1) + pair(d), }
+  let instance = match f.instance { None => "\0", Some(i) => byte(1) + num(i.source) + many(i.types), }
+  let mut next = 0
+  let mut chunks = [signature(f.signature), "\0", kind, decl, num(f.blocks.len())]
+  for b in f.blocks {
+    chunks = chunks.push(span(b.span) + num(b.params.len()))
+    for d in b.params {
+      if d.id >= next { next = d.id + 1 }
+      chunks = chunks.push(definition(d))
+    }
+    chunks = chunks.push(num(b.instructions.len()))
+    for i in b.instructions {
+      if i.result.id >= next { next = i.result.id + 1 }
+      chunks = chunks.push(definition(i.result) + op(i.op))
+    }
+    chunks = chunks.push(match b.terminator { None => "\0", Some(t) => byte(1) + span(t.span) + exit_kind(t.kind), })
+    chunks = chunks.push(optional(b.unwind))
+  }
+  chunks.push(instance).push(many(f.captures)).push(num(next)).join("")
+}
+
+pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool) -> String {
+  let profile = if bootstrap { "\u{1}\u{1}\u{1}" } else { "\0\0" }
+  let mut chunks = ["SHKC\u{1}", num(3), profile, "\0", num(sources.len())]
+  for (path, source) in sources { chunks = chunks.push(text(path) + text(source)) }
+  chunks = chunks.push(num(p.source_file_count)).push(names(p.modules)).push(names(p.traits)).push(num(p.operations.len()))
+  for item in p.operations {
+    chunks = chunks.push(named(item.item))
+    chunks = chunks.push(match item.signature { None => "\0", Some((args, result)) => byte(1) + many(args) + ty(result), })
+  }
+  chunks = chunks.push(num(p.adts.len()))
+  for a in p.adts { chunks = chunks.push(adt(a)) }
+  chunks = chunks.push(num(p.functions.len()))
+  for f in p.functions { chunks = chunks.push(function(f)) }
+  chunks.join("")
+}
+
+@test
+fn varints() {
+  assert num(63) == "?"
+  assert num(64) == "@\u{1}"
+  assert num(Int.MIN) == "@@@@@@@@@@\u{8}"
+  assert num(-1) == "\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{f}"
+}

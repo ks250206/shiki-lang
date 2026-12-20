@@ -76,7 +76,9 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 Native と JIT の Cranelift 最適化は既定で `speed` です。比較測定には `SHIKI_CRANELIFT_OPT_LEVEL=none` または `speed_and_size` を指定できます。コンパイラの自己ビルドと `--save-temps` では再現性のため既定値を使います。
 
-C ランタイムは `-O3` でコンパイルします。利用する標準ライブラリに応じた定義を含むソース、ターゲット、C ドライバ、コンパイル引数が変わると、別のキャッシュ項目を使います。キャッシュが書き込めない場合もビルドを続行し、キャッシュを使った場合も `--save-temps` の指定先には `runtime.c` と `runtime.o` の両方を保存します。
+C ランタイムは `-O3` でコンパイルします。利用する標準ライブラリに応じた定義を含むソース、ターゲット、C ドライバ、コンパイル引数が変わると、別のキャッシュ項目を使います。キャッシュが書き込めない場合もビルドを続行します。ランタイムを再利用した場合も `--save-temps` の指定先には `runtime.c` と `runtime.o` の両方を保存します。
+
+Stage 2 のビルドでモジュールの再利用を調べるには `SHIKI_CACHE_TRACE=1` を設定します。比較用にキャッシュを無効にする場合は `shiki build square.shiki --no-cache` を使います。保存先などは [CLI リファレンス](../../reference/cli/#インクリメンタルビルド) を参照してください。
 
 Apple M4 Max、macOS 27.2.1 で小規模例を各 25 回測定しました。CLI 起動からリンク完了までの中央値（p95）は空キャッシュで 99.5 ms（163.0 ms）、再利用時で 64.1 ms（123.3 ms）でした。[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) に再現手順があります。
 

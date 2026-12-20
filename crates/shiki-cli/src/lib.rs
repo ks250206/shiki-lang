@@ -11,7 +11,7 @@ mod validation;
 use shiki_interpreter::{ir, native_codegen};
 use std::{fs, path::Path};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     abi: u32,
@@ -25,7 +25,7 @@ struct Input {
     core: ir::Program<ir::core::Function>,
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Profile {
     #[default]
@@ -33,7 +33,7 @@ enum Profile {
     CompilerBootstrap,
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 enum Optimization {
     #[default]
     #[serde(rename = "default-v1")]
@@ -41,6 +41,8 @@ enum Optimization {
 }
 
 pub mod compiler_host;
+mod core_bin;
+pub mod incremental;
 mod provider_link;
 pub mod runtime_cache;
 
@@ -128,7 +130,27 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> Result<(), Failure> {
 
 fn emit(dir: &Path) -> Result<(), Failure> {
     let data = fs::read(dir.join("core.json")).map_err(|e| (5, format!("core.json: {e}")))?;
-    let mut input: Input = serde_json::from_slice(&data).map_err(|e| (1, e.to_string()))?;
+    let input = serde_json::from_slice(&data).map_err(|e| (1, e.to_string()))?;
+    emit_input(dir, input)
+}
+
+// Called with a borrowed HostText slice, never a path to an IR file.
+fn emit_binary(dir: &Path, data: &[u8]) -> i64 {
+    emit_status(dir, || {
+        let input = core_bin::decode(data).map_err(|e| (1, e.to_string()))?;
+        if dir.join("capture").is_file() {
+            write(
+                dir,
+                "core.json",
+                &serde_json::to_vec(&input).map_err(|e| (1, e.to_string()))?,
+            )?;
+            write(dir, "core.txt", ir::dump_core(&input.core).as_bytes())?;
+        }
+        emit_input(dir, input)
+    })
+}
+
+fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     if !shiki_rt::check_abi(input.abi) {
         return Err((
             4,
@@ -337,7 +359,14 @@ pub unsafe extern "C" fn shiki_emit_v1(path: *const i64, n: usize) -> i64 {
         return 1;
     };
     let dir = Path::new(&path);
-    match std::panic::catch_unwind(|| emit(dir))
+    emit_status(dir, || emit(dir))
+}
+
+fn emit_status(
+    dir: &Path,
+    action: impl FnOnce() -> Result<(), Failure> + std::panic::UnwindSafe,
+) -> i64 {
+    match std::panic::catch_unwind(action)
         .unwrap_or_else(|_| Err((6, "internal compiler panic".into())))
     {
         Ok(()) => 0,

@@ -204,3 +204,7 @@ path = "tests/selfhost_wasmgc.rs"
 [[test]]
 name = "selfhost_bench"
 path = "tests/selfhost_bench.rs"
+
+[[test]]
+name = "selfhost_incremental"
+path = "tests/selfhost_incremental.rs"

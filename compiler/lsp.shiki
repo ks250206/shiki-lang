@@ -2,7 +2,7 @@ module lsp
 
 import core_json
 
-import check
+import incremental
 import cli
 import lexer
 import parser
@@ -153,7 +153,7 @@ fn reject(id: Value, code: Int, message: String) effects { Console } {
   send("{\"jsonrpc\":\"2.0\",\"id\":" + serde.stringify_json(id) + ",\"error\":{\"code\":" + code.to_string() + ",\"message\":" + quote(message) + "}}")
 }
 
-fn query(pkg: cli.Package, method: String, pos: Value) -> Option[String] {
+async fn query(pkg: cli.Package, method: String, pos: Value) -> Option[String] effects { Async, Process } {
   let s = lexer.source_of(pkg.files[0].1)
   let point = s.offsets[index(s, pos)?]
   let tokens = lexer.lex(pkg.files[0].1).tokens
@@ -166,7 +166,7 @@ fn query(pkg: cli.Package, method: String, pos: Value) -> Option[String] {
       if token.end == point { cursor = point - 1 }
     }
   }
-  let c = match check.check_package(pkg.sources) { Ok(v) => v, Err(_) => return None }
+  let c = match await incremental.checked(pkg.sources, pkg.parsed, if pkg.cache { "lsp" } else { "" }, false) { Ok(v) => v, Err(_) => return None }
   let mut best = 2147483648
   let mut answer: Option[String] = None
   for (site, target) in c.defs {
@@ -209,13 +209,13 @@ fn hover(s: lexer.Source, at: resolve.Loc, label: String) -> String {
   "{\"contents\":{\"kind\":\"plaintext\",\"value\":" + quote(label) + "},\"range\":" + bounds(s, at.start, at.end) + "}"
 }
 
-async fn publish(docs: Map[String, String], versions: Map[String, Int], previous: Array[String]) -> Result[Array[String], String] effects { Console, FileSystem, Async } {
+async fn publish(docs: Map[String, String], versions: Map[String, Int], previous: Array[String]) -> Result[Array[String], String] effects { Console, FileSystem, Async, Process } {
   let mut messages: Map[String, Array[String]] = Map.new()
   for (path, source) in docs.iter() {
     if !messages.contains_key(path) { messages = messages.insert(path, []) }
     let pkg = match await cli.overlay(path, docs) {
       Ok(p) => p,
-      Err(_) => cli.Package { files: [(path, source)], sources: [("@", source)] },
+      Err(_) => cli.Package { parsed: Map.new(), cache: false, files: [(path, source)], sources: [("@", source)] },
     }
     let mut broken = false
     for (file, body) in pkg.files {
@@ -228,7 +228,7 @@ async fn publish(docs: Map[String, String], versions: Map[String, Int], previous
       }
     }
     if !broken {
-      if let Err(d) = check.check_package(pkg.sources) {
+      if let Err(d) = await incremental.checked(pkg.sources, pkg.parsed, if pkg.cache { "lsp" } else { "" }, false) {
         if d.at.file < 0 || d.at.file >= pkg.files.len() { continue }
         let (file, body) = pkg.files[d.at.file]
         let item = diagnostic(lexer.source_of(body), d.code, d.message, d.at.start, d.at.end)
@@ -248,7 +248,7 @@ async fn publish(docs: Map[String, String], versions: Map[String, Int], previous
   Ok(paths)
 }
 
-pub async fn serve() -> Result[Unit, String] effects { Console, FileSystem, Async } {
+pub async fn serve() -> Result[Unit, String] effects { Console, FileSystem, Async, Process } {
   let mut docs: Map[String, String] = Map.new()
   let mut versions: Map[String, Int] = Map.new()
   let mut previous: Array[String] = []
@@ -287,7 +287,7 @@ pub async fn serve() -> Result[Unit, String] effects { Console, FileSystem, Asyn
         result = "{\"capabilities\":{\"textDocumentSync\":2,\"definitionProvider\":true,\"hoverProvider\":true}}"
       } else if method == "shutdown" { stopped = true } else if method == "textDocument/definition" || method == "textDocument/hover" {
         if docs.contains_key(path) {
-          if let Ok(pkg) = await cli.overlay(path, docs) { result = query(pkg, method, field(params, "position")).unwrap_or("null") }
+          if let Ok(pkg) = await cli.overlay(path, docs) { result = (await query(pkg, method, field(params, "position"))).unwrap_or("null") }
         }
       } else {
         reject(id, -32601, "Method not found")

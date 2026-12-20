@@ -89,9 +89,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             .ok_or_else(|| io::Error::other("missing host argument"))
     };
     Ok(match name {
-        "Cli.args" => STAGE2_ARGS
-            .with(|slot| slot.borrow().clone())
-            .unwrap_or_else(|| std::env::args().skip(1).collect()),
+        "Cli.args" => {
+            let mut args = STAGE2_ARGS
+                .with(|slot| slot.borrow().clone())
+                .unwrap_or_else(|| std::env::args().skip(1).collect());
+            crate::incremental::options(&mut args);
+            args
+        }
         "Fs.read_text"
             if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.borrow().is_some()) =>
         {
@@ -166,6 +170,17 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
         "Process.spawn" if arg(0)? == "\0artifact" => artifact(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0cache" => {
+            vec![
+                "0".into(),
+                crate::incremental::request(&args[2..]),
+                String::new(),
+            ]
+        }
+        "Process.spawn" if arg(0)? == "\0emit-bin" => {
+            let code = crate::emit_binary(Path::new(arg(2)?), arg(3)?.as_bytes());
+            vec![code.to_string(), String::new(), String::new()]
+        }
         "Process.spawn" if arg(0)? == "\0jit" => execute_jit(arg(2)?, arg(3)? == "true")?,
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
@@ -628,7 +643,7 @@ fn diagnostic(
 }
 
 fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
-    let mut input: crate::Input = serde_json::from_str(request)?;
+    let mut input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
     if !shiki_rt::check_abi(input.abi)
         || input.host_abi.is_some()
         || !matches!(input.profile, crate::Profile::User)
@@ -863,7 +878,7 @@ pub(crate) fn strip_esm_export(src: &str) -> &str {
     }
 }
 
-fn js_runtime() -> String {
+pub(crate) fn js_runtime() -> String {
     let mut s = concat!(
         include_str!("backend/javascript/runtime.mjs"),
         include_str!("backend/javascript/basics.mjs"),

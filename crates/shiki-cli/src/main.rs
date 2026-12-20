@@ -325,6 +325,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki profile [file.shiki|directory] [--policy FILE]
        shiki abi [artifact --metadata FILE [--compatible]]
        shiki compat [--against FILE] [--format json]
+       Cache option for check/run/test/build/bench/lsp: --no-cache
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
        shiki kernel FILE [--emit-certificate | --certificate JSON]
@@ -483,7 +484,10 @@ fn command() -> ExitCode {
         return code;
     }
     #[cfg(not(target_family = "wasm"))]
-    frontend::normalize(&mut argv);
+    {
+        frontend::normalize(&mut argv);
+        shiki_compiler::incremental::options(&mut argv);
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Some(code) = frontend::dispatch(&argv) {
         return code;

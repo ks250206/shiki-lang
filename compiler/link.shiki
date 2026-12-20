@@ -36,12 +36,21 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
   defer {
     let _ = await Fs.remove_temp(dir)
   }
-  (await Fs.write_text(dir + "/core.json", source))?
   let cc = args.get(2).ok_or("SHK-B002 missing linker")?
   let mode = if args.len() >= 7 { args[5] } else { "exe" }
   if args.len() >= 9 { await Fs.write_text(dir + "/deterministic", "")? }
   if mode == "clif" { await Fs.write_text(dir + "/emit-clif", "")? }
-  match await shiki_emit_v1(scalars(dir)) {
+  // The interpreted link_core adapter has only the original C grant.
+  // Trusted compiler stages lend the complete buffer to the host instead.
+  let result = if args.len() < 7 {
+    await Fs.write_text(dir + "/core.json", source)?
+    await shiki_emit_v1(scalars(dir))
+  } else {
+    if args.len() >= 9 && args[7] != "" { await Fs.write_text(dir + "/capture", "")? }
+    let output = await Process.spawn("\0emit-bin", [dir, source], "", [], "")?
+    Ok(output.code)
+  }
+  match result {
     Err(message) => return Err("SHK-B002 compiler FFI: " + message),
     Ok(status) => if status != 0 {
       let reason = match await Fs.read_text(dir + "/error.txt") {
@@ -118,7 +127,6 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
     if await Fs.exists(args[7])? {
       return Err("SHK-B002 capture directory already exists")
     }
-    (await Fs.write_text(dir + "/core.txt", args[8]))?
     (await Fs.rename(dir, args[7]))?
     return await Fs.rename(args[7] + "/program.exe", out)
   }

@@ -657,7 +657,10 @@ fn reject(u: Unsupported) -> resolve.Problem {
 // module names and texts `lower.package` takes, `files` the path and text
 // of each file id.
 pub fn generate(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int, disabled: String) -> Result[(String, String), resolve.Problem] {
-  let checked = check.check_package(sources)?
+  generate_checked(check.check_package(sources)?, files, file, runtime_lines, disabled)
+}
+
+pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, disabled: String) -> Result[(String, String), resolve.Problem] {
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
   }

@@ -56,7 +56,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     None => "lex",
   }
   if ["help", "--help", "-h"].contains(stage) || ["-h", "--help"].contains(args.get(1).unwrap_or("")) {
-    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target native|jit|js|wasm-gc|wasm  -o FILE  --locked\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
+    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target native|jit|js|wasm-gc|wasm  -o FILE  --locked  --no-cache\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
     return Ok(())
   }
   if stage == "--version" || stage == "-V" {

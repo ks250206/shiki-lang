@@ -2585,7 +2585,10 @@ pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, Str
 }
 
 fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  let checked = check.check_package(sources)?
+  generate_checked(check.check_package(sources)?, wasi, files, disabled)
+}
+
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
   let p = match async_sm.async_main(checked) {
     Some(main) if wasi => match lower.reachable(wasi_package(checked)?, "main") {
       Ok(program) => program,

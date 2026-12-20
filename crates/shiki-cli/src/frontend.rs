@@ -69,7 +69,11 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
         let result = (|| -> std::io::Result<_> {
             let dir = tempfile::tempdir()?;
             let marker = dir.path().join("host-backend");
-            let status = std::process::Command::new(binary)
+            let mut cmd = std::process::Command::new(binary);
+            if shiki_compiler::incremental::disabled() {
+                cmd.env("SHIKI_NO_CACHE", "1");
+            }
+            let status = cmd
                 .args(args)
                 .env_remove("SHIKI_STAGE2_BIN")
                 .env("SHIKI_STAGE2_HANDOFF", &marker)
@@ -92,37 +96,7 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
 }
 
 // Normalize before dispatch so the host receives the same options on handoff.
-fn takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--target"
-            | "--format"
-            | "-o"
-            | "--filter"
-            | "--timeout-ms"
-            | "--cc"
-            | "--save-temps"
-            | "--emit"
-            | "--target-env"
-            | "--staging-prefix"
-            | "--iterations"
-            | "--warmup"
-            | "--baseline"
-            | "--profile"
-            | "--pipeline"
-            | "--bindings"
-            | "--registry"
-            | "--policy"
-            | "--seed"
-            | "--coverage-lcov"
-            | "--junit"
-            | "--trust"
-            | "--solver"
-            | "--certificate"
-            | "--suite"
-            | "--compiler-host"
-    )
-}
+use shiki_compiler::incremental::takes_value;
 
 pub fn normalize(args: &mut Vec<String>) {
     if !matches!(
@@ -185,6 +159,8 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         };
         match flag.as_str() {
             "--policy" => policy = true,
+            "--profile" if cmd == "build" && value == "compiler-bootstrap" => (),
+            "--compiler-host" if cmd == "build" => (),
             "--wasi-bench" if cmd == "run" => {
                 iter.next()?;
                 iter.next()?;

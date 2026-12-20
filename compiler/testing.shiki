@@ -8,6 +8,7 @@ import async_sm
 import wasmgc
 import infer
 import core_json
+import core_bin
 import hir
 import ir
 import lexer
@@ -127,7 +128,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
         let mut status = "skipped"
         let mut duration = ""
         if name.contains(pattern.unwrap_or("")) {
-          let request = core_json.request(harness(program, m.file, id.span.start), files, false)
+          let request = core_bin.request(harness(program, m.file, id.span.start), files, false)
           if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", action, ""], !started)? {
             return Ok(true)
           }
