@@ -258,10 +258,14 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
   // package before compiling it or considering a runner.
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002"
   if d.code == "SHK-I002" && (d.message.contains("imported macros") || d.message.contains("imported constants")) { host = true }
-  if !host { return false }
+  if !host {
+    return false
+  }
   let (normalized, problems) = check.host_sources(pkg.sources)
   if d.code != "SHK-B001" && d.code != "SHK-I002" {
-    if d.message.contains("dyn ") { return false }
+    if d.message.contains("dyn ") {
+      return false
+    }
     let file = d.at.file
     if file >= 0 && file < pkg.sources.len() {
       let source = pkg.sources[file].1
