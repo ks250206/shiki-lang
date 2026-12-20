@@ -18,14 +18,19 @@ shiki run src/app.shiki --target js
 
 ## Browser Wasm & Wasm Component Model (WIT)
 
+The distributed CLI builds these libraries offline without rustc, Cargo or a Rust Wasm target. Export pure, synchronous, non-generic `pub fn` declarations from the entry module. Shiki emits the Core Wasm and Canonical ABI conversions directly. The library has no WASI imports.
+
 ```sh
-rustup target add wasm32-unknown-unknown
 shiki build src/lib.shiki --target browser -o dist/web.mjs
 shiki build src/lib.shiki --target component -o dist/api.component.wasm
 shiki build src/lib.shiki --target wit -o dist/api.wit
 ```
 
+Serve the browser loader beside its generated `shiki-….wasm` file. Use a browser with Wasm GC, function references and exceptions, or Node.js 24+. For a component host such as Wasmtime 51, use the `library` world in `api.wit`. Call the host's post-return API after copying each result if the host exposes that step.
+
 ## Native FFI Bindings (Python, Rust, C#)
+
+Generating native bindings requires stable Rust and a native linker.
 
 ```sh
 shiki build src/lib.shiki --bindings python -o dist/lib.py

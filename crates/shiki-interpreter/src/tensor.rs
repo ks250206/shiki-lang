@@ -11,6 +11,7 @@ pub(super) enum Kernel {
     Relu,
     Tanh,
     Exp,
+    Log,
     Sqrt,
     Sum,
     Mean,
@@ -82,6 +83,7 @@ pub(super) fn compute(
                 Relu => x,
                 Tanh => crate::fmath::tanh(x),
                 Exp => crate::fmath::exp(x),
+                Log => crate::fmath::log(x),
                 Sqrt => x.sqrt(),
                 ReluSlope => {
                     if x > 0. {

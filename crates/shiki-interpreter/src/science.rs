@@ -9,10 +9,21 @@ use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Numeric, Span};
 use std::sync::Arc;
 
+#[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+use crate::gpu::Values;
+#[cfg(not(all(feature = "gpu", not(target_family = "wasm"))))]
+type Values = Vec<f64>;
+
+pub(super) fn storage(values: Vec<f64>) -> Values {
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+    let values = values.into();
+    values
+}
+
 #[derive(Clone)]
 pub struct Data {
     pub spec: Numeric,
-    pub values: Vec<f64>,
+    pub values: Values,
     pub nodes: Option<Vec<usize>>,
 }
 
@@ -115,7 +126,7 @@ pub(super) fn tracked(spec: Numeric, mut values: Vec<f64>, nodes: Option<Vec<usi
     }
     V::Data(Arc::new(Data {
         spec,
-        values,
+        values: storage(values),
         nodes,
     }))
 }
@@ -299,6 +310,22 @@ fn divide(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
 }
 
 impl Data {
+    pub(crate) fn reshape(&self, spec: Numeric) -> V {
+        V::Data(Arc::new(Self {
+            spec,
+            ..self.clone()
+        }))
+    }
+
+    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+    pub(crate) fn resident(spec: Numeric, values: Values) -> V {
+        V::Data(Arc::new(Self {
+            spec,
+            values,
+            nodes: None,
+        }))
+    }
+
     /// A tensor of this shape from F64 elements, tracked or not, rounded
     /// to the tensor's dtype.
     pub(crate) fn with_elements(&self, values: Vec<V>) -> V {
@@ -319,7 +346,11 @@ impl Data {
         #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
         if crate::gpu::active() && !crate::gpu::supports(*dtype) {
             return Err(Diagnostic::new(
-                "SHK-B001",
+                if *dtype == Dtype::F64 {
+                    "SHK-B002"
+                } else {
+                    "SHK-B001"
+                },
                 span,
                 "GPU tensor operations require F32 or F64 (F64 requires SHADER_F64)",
             ));
@@ -329,6 +360,34 @@ impl Data {
         } else {
             self.values.len()
         };
+        #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+        if crate::gpu::active() {
+            let v = crate::gpu::kernel(*dtype, op, &self.values, rhs.map(|b| &b.values), width)
+                .map_err(|e| Diagnostic::new("SHK-B002", span, e))?;
+            // Tracked operations save a finite primal on the host, but the
+            // next dispatch can still bind the original device allocation.
+            let nodes = if self.nodes.is_some() || rhs.is_some_and(|b| b.nodes.is_some()) {
+                ad::layer(op, self, rhs, &v, width)
+            } else {
+                None
+            };
+            if op.reduction() && !rows {
+                return Ok(match nodes {
+                    Some(ids) => V::Tracked(v[0], ids[0]),
+                    None => float(v[0]),
+                });
+            }
+            let spec = if op.reduction() {
+                Numeric::Tensor(*dtype, vec![shape[0]])
+            } else {
+                self.spec.clone()
+            };
+            return Ok(V::Data(Arc::new(Self {
+                spec,
+                values: v,
+                nodes,
+            })));
+        }
         let v = tensor::compute(
             *dtype,
             op,
@@ -570,20 +629,35 @@ impl Data {
         Ok(match op {
             "data" => {
                 if self.nodes.is_none() {
-                    V::packed_floats(v.clone())
+                    V::packed_floats(v.to_vec())
                 } else {
                     V::array((0..v.len()).map(|i| self.element(i)).collect(), s)?
                 }
             }
-            "stop_gradient" => data(self.spec.clone(), v.clone()),
+            "stop_gradient" => V::Data(Arc::new(Self {
+                spec: self.spec.clone(),
+                values: v.clone(),
+                nodes: None,
+            })),
             "add_bias" => {
                 let V::Data(b) = &args[0] else { unreachable!() };
                 if self.nodes.is_none() && b.nodes.is_none() {
+                    #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+                    if crate::gpu::active() {
+                        let values = crate::gpu::run(
+                            *dt,
+                            crate::wgsl::Shader::AddBias,
+                            &[v, &b.values],
+                            &[],
+                        )
+                        .map_err(|e| Diagnostic::new("SHK-B002", s, e))?;
+                        return Ok(Self::resident(self.spec.clone(), values));
+                    }
                     let cols = shape[1];
-                    let bias = &b.values;
+                    let bias = b.values.iter();
                     let mut out = vec![0.0; v.len()];
                     for (dst_row, src_row) in out.chunks_exact_mut(cols).zip(v.chunks_exact(cols)) {
-                        for ((d, &x), &bv) in dst_row.iter_mut().zip(src_row).zip(bias) {
+                        for ((d, &x), &bv) in dst_row.iter_mut().zip(src_row).zip(bias.clone()) {
                             *d = x + bv;
                         }
                     }
@@ -599,6 +673,7 @@ impl Data {
             "relu" => return self.kernel(Kernel::Relu, None, false, s),
             "tanh" => return self.kernel(Kernel::Tanh, None, false, s),
             "exp" => return self.kernel(Kernel::Exp, None, false, s),
+            "log" => return self.kernel(Kernel::Log, None, false, s),
             "sqrt" => return self.kernel(Kernel::Sqrt, None, false, s),
             "softmax" => return self.kernel(Kernel::Softmax, None, true, s),
             "sum" | "row_sum" => return self.kernel(Kernel::Sum, None, op == "row_sum", s),
@@ -666,7 +741,11 @@ impl Data {
                 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
                 if crate::gpu::active() && (op != "matmul" || !crate::gpu::supports(*dt)) {
                     return Err(Diagnostic::new(
-                        "SHK-B001",
+                        if op == "matmul" && *dt == Dtype::F64 {
+                            "SHK-B002"
+                        } else {
+                            "SHK-B001"
+                        },
                         s,
                         format!(
                             "unsupported GPU {op} with {dt:?} (F64 matmul requires SHADER_F64)"
@@ -695,6 +774,21 @@ impl Data {
                 // size only becomes known after type argument substitution.
                 let result = Numeric::tensor(*dt, vec![m, n], s)?;
                 let dims = [m, k, n];
+                #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+                if crate::gpu::active() {
+                    let values =
+                        crate::gpu::run(*dt, crate::wgsl::Shader::Matmul, &[v, &rhs.values], &dims)
+                            .map_err(|e| Diagnostic::new("SHK-B002", s, e))?;
+                    let nodes = ad::product(self, rhs, dims);
+                    if nodes.is_some() {
+                        ad::check_tensor(&values)
+                    }
+                    return Ok(V::Data(Arc::new(Self {
+                        spec: result,
+                        values,
+                        nodes,
+                    })));
+                }
                 let out = matmul(*dt, v, &rhs.values, dims)
                     .map_err(|e| Diagnostic::new("SHK-B002", s, e))?;
                 let nodes = ad::product(self, rhs, dims);

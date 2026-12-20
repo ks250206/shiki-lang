@@ -1,0 +1,30 @@
+import std.ai as ai
+import std.numpy as np
+
+fn loss(p: Tensor[F32, 2, 3]) -> F64 {
+  let b = Tensor[F32, 3, 2]([1.0, 0.0, 0.0, 1.0, 1.0, 2.0])
+  let x = p.matmul(b).add_bias(Tensor[F32, 2]([1.0, -1.0])).relu()
+  (x * x).mean()
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let x = Tensor[F32, 2, 3]([1.0, -2.0, 3.0, 4.0, 5.0, 6.0])
+  println(x.matmul(x.transpose()).data())
+  println(((x + 1.0) * x - x).data())
+  println(x.row_sum().data())
+  println(x.row_max().data())
+  println(x.row_mean().data())
+  println(x.softmax().data())
+  let pair = x.value_and_grad(loss)?
+  println([pair.0])
+  println(pair.1.data())
+  println(x.grad(fn(t: Tensor[F32, 2, 3]) { (t.softmax() * t).sum() })?.data())
+  let tokens = ai.tokenizer(["a", "b", "c"])?
+  let e = np.array([1.0, 0.0, 0.0, 1.0, -1.0, 1.0], [3, 2])?
+  let p = np.array([-1.0, 2.0, 0.0, 0.0, -1.0, 2.0], [2, 3])?
+  println(np.values(ai.multi_head(e, e, e, 2, true)?))
+  let model = ai.model(tokens, e, p)?
+  println(ai.logits(model, [0, 1, 2])?)
+  println(ai.quantized_logits(ai.quantize(model)?, [0, 1, 2])?)
+  Ok(())
+}

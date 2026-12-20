@@ -1,4 +1,18 @@
 fn main() {
+    // Assemble the adapter once when building the host CLI. wit-component
+    // eliminates the unused exit import along with other unused functions.
+    if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("wasm") {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        println!("cargo:rerun-if-changed=src/backend/wasip2/adapter.wat");
+        let source = include_str!("src/backend/wasip2/adapter.wat");
+        let export = r#"(export "proc_exit" (func $exit-status))"#;
+        assert!(source.contains(export), "missing WASI command exit export");
+        for (name, exit) in [("command", "$exit-status"), ("run", "$exit-code")] {
+            let wat = source.replace(export, &format!(r#"(export "proc_exit" (func {exit}))"#));
+            let wasm = wat::parse_str(wat).expect("invalid WASI command adapter");
+            std::fs::write(out.join(format!("{name}.wasm")), wasm).unwrap();
+        }
+    }
     println!("cargo:rerun-if-env-changed=SHIKI_PROVIDERS_DIR");
     println!("cargo:rustc-check-cfg=cfg(shiki_providers)");
     if let Some(dir) = std::env::var_os("SHIKI_PROVIDERS_DIR") {

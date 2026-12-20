@@ -9,6 +9,7 @@ module resolve
 // an import first reaches it. A declaration of an imported module is named
 // `path.Name`, one of the entry `Name`, which is how `Ty` displays them.
 
+import ir
 import lexer
 import layout
 import ast
@@ -1011,7 +1012,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if text == "Channel" && count == 0 {
     return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
   }
-  if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
+  if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "UdpSocket", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
     return Ok(Ty.TyNamed(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")
@@ -1118,7 +1119,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
 }
 
 // The built-in method table, by method name, and the static functions.
-fn builtin_table() -> (Map[String, Array[Builtin]], Map[String, Ty]) {
+fn builtin_table(used: Option[Set[String]]) -> (Map[String, Array[Builtin]], Map[String, Ty]) {
   let mut methods: Map[String, Array[Builtin]] = Map.new()
   let mut statics: Map[String, Ty] = Map.new()
   let fixed = ["Array.filled", "Array.from_fn", "Int.parse_radix", "F64.from_bits", "Char.from_int", "Cell.new"]
@@ -1130,14 +1131,17 @@ fn builtin_table() -> (Map[String, Array[Builtin]], Map[String, Ty]) {
     }
     let receiver = name.substring(0, dot).unwrap()
     let method = name.substring(dot + 1, name.len()).unwrap()
-    let signature = types.parse(sig)
     if fixed.contains(name) || !sig.starts_with("fn(") {
-      statics = statics.insert(name, signature)
+      statics = statics.insert(name, types.parse(sig))
       continue
     }
-    let entry = Builtin { receiver: types.parse(receiver), signature }
+    if let Some(names) = used {
+      if !names.contains(method) { continue }
+    }
+    let entry = Builtin { receiver: types.parse(receiver), signature: types.parse(sig) }
     methods = methods.insert(method, methods.get(method).unwrap_or([]).push(entry))
   }
+  for (name, signature) in ir.scientific_signatures() { statics = statics.insert(name, types.parse(signature)) }
   (methods, statics)
 }
 
@@ -1398,7 +1402,27 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
 // every module, then of the aliases, the type parameters, the alias
 // targets, the struct fields, the variants, the impls and the functions.
 pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
-  let (builtins, statics) = builtin_table()
+  collect_globals(modules, None)
+}
+
+// A library has no implicit entry point. Look up all overloads of each
+// method present after expansion, including methods used by the prelude.
+// The full table remains available for diagnostics and completion.
+pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
+  let mut names: Set[String] = Set.new()
+  for m in modules {
+    for node in m.program.arena {
+      if let Syntax.Expr(ExprKind.Method(n)) = node.kind {
+        names = names.insert(n.text)
+        if parallel_path(m.program.arena, node) { names = names.insert("par_" + n.text) }
+      }
+    }
+  }
+  collect_globals(modules, Some(names))
+}
+
+fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
+  let (builtins, statics) = builtin_table(used)
   let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()

@@ -16,7 +16,12 @@ pub fn sized(t: Ty) -> Bool {
   match t { Ty.TyNamed("Vector", a) => a.len() == 2, Ty.TyNamed("Matrix", a) => a.len() == 3, _ => false }
 }
 
+pub fn constructor(text: String) -> String {
+  match text.split_once("].") { Some((_, member)) => member, None => "from_array" }
+}
+
 pub fn construct(text: String) -> Ty {
+  let text = match text.split_once("].") { Some((base, _)) => base + "]", None => text }
   let parts = text.substring(7, text.len() - 1).unwrap().split(", ")
   let mut args = [types.named(parts[0], [])]
   for i in 1..<parts.len() { args = args.push(Ty.TyOther(parts[i])) }
@@ -101,6 +106,8 @@ pub fn method(t: Ty, name: String) -> Option[Ty] {
     "data" => Ty.TyArray(Ty.TyF64),
     "shape" => Ty.TyArray(Ty.TyInt),
     "sum" | "mean" | "max" => Ty.TyF64,
+    "item" if types.shape_size(t) == 1 => Ty.TyF64,
+    "log" => t,
     "exp" | "sqrt" | "softmax" | "relu" | "tanh" | "stop_gradient" => t,
     "map" => return Some(types.function([types.function([Ty.TyF64], Ty.TyF64)], t)),
     "add_bias" if a.len() == 3 => return Some(types.function([Ty.TyNamed("Tensor", [a[0], a[2]])], t)),

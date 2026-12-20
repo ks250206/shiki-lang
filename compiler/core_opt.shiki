@@ -704,6 +704,7 @@ pub fn disabled(spec: String) -> Result[Set[String], resolve.Problem] {
     let name = match token.trim().to_lower() {
       "none" => "",
       "rc-elision" => "",
+      "tensor_fusion" | "tensor-fusion" => "",
       "tco" => "tail-rec",
       "fusion" => "iterator-fusion",
       "bce" => "bounds-check-elim",
@@ -780,8 +781,76 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
   assert !deletable(Op.Perform(0, []))
   assert !deletable(Op.Call(Callee.Direct(1), [0], ir.pure()))
   assert !deletable(Op.Intrinsic("trap.text", [0]))
+  for name in ["tensor.matmul", "ad.grad", "Ai.logits_i8", "Cnn.train", "Safetensors.load"] {
+    assert !deletable(Op.Intrinsic(name, [0]))
+  }
   assert !deletable(Op.Index(0, 1))
   assert disabled("all").unwrap().len() == 8
   assert disabled("inline,tco,fusion,bce,const_fold,dce,escape").unwrap().len() == 8
   assert disabled("not-a-pass").is_err()
+}
+
+// ADR 0341. This pass is called only for verified GPU Core. It folds an
+// adjacent single-use producer into the next consumer, retaining its result.
+fn tensor_pair(a: Instruction, b: Instruction, counts: Ids, tensors: Set[Int]) -> Option[Instruction] {
+  if counts.get(a.result.id) != Some(1) {
+    return None
+  }
+  let (first, x) = match a.op { Op.Intrinsic(n, vs) => (n, vs), _ => return None }
+  let (second, y) = match b.op { Op.Intrinsic(n, vs) => (n, vs), _ => return None }
+  if y.first() != Some(a.result.id) || !x.concat(y).iter().all(fn(v: Int) { tensors.contains(v) }) {
+    return None
+  }
+  let op = match (first, second) {
+    ("tensor.matmul", "tensor.add_bias") => "tensor.matmul_bias",
+    ("tensor.matmul_bias", "tensor.relu") => "tensor.matmul_bias_relu",
+    ("tensor.matmul_bias", "tensor.tanh") => "tensor.matmul_bias_tanh",
+    ("tensor.add", "tensor.relu") => "tensor.add_relu",
+    ("tensor.add", "tensor.tanh") => "tensor.add_tanh",
+    ("tensor.mul", "tensor.add") => "tensor.mul_add",
+    ("tensor.mul_add", "tensor.relu") => "tensor.mul_add_relu",
+    _ => return None,
+  }
+  Some(Instruction { op: Op.Intrinsic(op, x.concat(y.iter().skip(1).collect())), ..b })
+}
+
+fn tensor_fusion(f: Function) -> Function {
+  let counts = uses(f)
+  let mut tensors: Set[Int] = Set.new()
+  for b in f.blocks {
+    for d in b.params.concat(b.instructions.iter().map(fn(i: Instruction) { i.result }).collect()) {
+      if let ir.Ty.Tensor(_, _) = d.ty { tensors = tensors.insert(d.id) }
+    }
+  }
+  let mut blocks: Array[Block] = []
+  for b in f.blocks {
+    let mut pending: Option[Instruction] = None
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      if let Some(prev) = pending {
+        if let Some(pair) = tensor_pair(prev, i, counts, tensors) {
+          pending = Some(pair)
+          continue
+        }
+        instructions = instructions.push(prev)
+      }
+      pending = Some(i)
+    }
+    if let Some(last) = pending { instructions = instructions.push(last) }
+    blocks = blocks.push(Block { instructions, ..b })
+  }
+  compact(Function { blocks, ..f }, Map.new(), Map.new())
+}
+
+pub fn gpu(input: Program, spec: String) -> Result[Program, resolve.Problem] {
+  let _ = disabled(spec)?
+  certify(input)?
+  for token in spec.split(",") {
+    if ["all", "*", "fusion", "tensor-fusion", "tensor_fusion"].contains(token.trim().to_lower()) {
+      return Ok(input)
+    }
+  }
+  let output = Program { functions: input.functions.iter().map(tensor_fusion).collect(), ..input }
+  certify(output)?
+  Ok(output)
 }

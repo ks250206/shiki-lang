@@ -12,6 +12,10 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
 | `shiki check file.shiki --policy policy.json` | `Db.*` の呼び出しを実行ポリシーのデータベースと文に照合（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)） |
 | `shiki check file.shiki --all` | [独立した複数のエラーをまとめて報告](../../guide/tools/#複数の誤りをまとめて調べる) |
+| `shiki build app.shiki --target wasip2` | WASI 0.2 のコマンドまたは HTTP ハンドラーを生成 |
+| `shiki run app.shiki --target wasip2 --timeout-ms 5000` | Wasmtime 51 以降でコマンドを実行し、5 秒でタイムアウト |
+| `shiki build model.shiki --target gpu` | 同梱の GPU プロバイダをリンクして単体実行ファイルを生成 |
+| `shiki build model.shiki --target js --webgpu` | WebGPU 用 JS を生成。WasmGC には `--target wasm-gc --webgpu` を指定 |
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | ADT、配列、文字列、ビュー、クロージャ、`dyn` 呼び出しを含む Core から WebAssembly を直接生成・検証 |
 | `shiki run file.shiki --target wasm-gc` | Node.js 24+ で実行。`auto` と `core` に対応し、未対応のプログラムと `legacy` は `SHK-B001` |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
@@ -100,13 +104,19 @@ import std.bench
 shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
 shiki bench main.shiki --target interpreter,jit --baseline base.json
 shiki bench main.shiki --target native --warmup 5 --iterations 100
+shiki bench benchmarks/gpu/mlp.shiki --target gpu
+shiki bench benchmarks/gpu/chain.shiki --target cpu,gpu --format json
 ```
 
-`--target` は `interpreter`（既定）、`jit`、`native`、`wasm`、`wasm-gc`、`js` から選び、カンマ区切りで比較できます。`--warmup N`（0〜10000、既定 3）の予備実行後、関数ごとに約 1 ms を目安に反復数を調整します。`--iterations N`（1〜10000）で 1 サンプルの回数を固定できます。10 サンプルの測定に調整、コンパイル、プロセス起動は含みません。
+v0.8.0 の `cpu` は CPU 上の Core VM を指定します。GPU 対応の Stage 2 CLI では `gpu` と `cpu,gpu` をオフラインで測定できます。結果を `bench.black_box` に渡すだけでも、各反復の終了時に GPU の完了を待ちます。`SHIKI_OPT_DISABLE=tensor_fusion` で融合を無効化できます。比較には全対象が扱えるコードを使ってください。GPU アダプタがなければ `SHK-B002` を返します。
+
+付属の `benchmarks/gpu/` は Stage 2 の `.filled()` や `.ones()` を使うため、CPU との比較には `--target cpu,gpu` を指定します。`interpreter,gpu` では両方が読める `Tensor[F32, 2]([1.0, -2.0])` のような配列からの構築を使ってください。`native,gpu` は両方が扱えるスカラー演算などに使えます。Native AOT は Tensor に対応していません。
+
+`--target` は `interpreter`（既定）、`cpu`、`gpu`、`jit`、`native`、`wasm`、`wasip2`、`wasm-gc`、`js` から選び、カンマ区切りで比較できます。`--warmup N`（0〜10000、既定 3）の予備実行後、関数ごとに約 1 ms を目安に反復数を調整します。`--iterations N`（1〜10000）で 1 サンプルの回数を固定できます。10 サンプルの測定に調整、コンパイル、プロセス起動は含みません。
 
 JSON は `schemaVersion` 1、`target`、`benchmarks` を返します。各行に `target`、`name`、`warmup`、`iterations`、`samples`、1 回あたりの `minNs`、`meanNs`、`medianNs`、`p95Ns`、`maxNs` と `opsPerSec` が入ります。`--baseline FILE.json` とターゲット・関数名が一致すると `baselineMedianNs`、`deltaPercent`、`regression` を追加します。変化率が正なら低速化ですが、終了コードは変わりません。
 
-`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1/2 は既定で native を同一プロセス内で反復します。他のターゲットや比較には Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。信頼できる入力に限定してください。
+`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1/2 は既定で native を同一プロセス内で反復します。単体の Stage では native、cpu、gpu、cpu と gpu の比較以外に Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。信頼できる入力に限定してください。
 
 `./stage1 lsp` または `shiki run compiler/main.shiki -- lsp` は標準入出力で診断、定義ジャンプ、ホバーを提供します。編集中の内容を優先し、UTF-16 位置で差分編集を受け取ります。インタープリターからディスク上の依存ファイルを読むには読み取り権限が必要です。 [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
 

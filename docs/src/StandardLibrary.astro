@@ -173,6 +173,7 @@ const kindLabel = (kind: string) => {
         <button type="button" class="cat-pill target-filter active" data-target-filter="all" aria-pressed="true">{L.allTargets}</button>
         <button type="button" class="cat-pill target-filter" data-target-filter="native" aria-pressed="false">Native</button>
         <button type="button" class="cat-pill target-filter" data-target-filter="wasm" aria-pressed="false">WASM (WASI P1)</button>
+        <button type="button" class="cat-pill target-filter" data-target-filter="wasip2" aria-pressed="false">WASI P2</button>
         <button type="button" class="cat-pill target-filter" data-target-filter="js" aria-pressed="false">JS / TS</button>
         <button type="button" class="cat-pill target-filter" data-target-filter="playground" aria-pressed="false">Playground</button>
         <button type="button" class="cat-pill target-filter" data-target-filter="browser" aria-pressed="false">Browser / Component</button>
@@ -214,6 +215,7 @@ const kindLabel = (kind: string) => {
                 data-category={group.category}
                 data-t-native={group.targets.native.status}
                 data-t-wasm={group.targets.wasm.status}
+                data-t-wasip2={group.targets.wasip2.status}
                 data-t-js={group.targets.js.status}
                 data-t-playground={group.targets.playground.status}
                 data-t-browser={group.targets.browser.status}
@@ -237,6 +239,7 @@ const kindLabel = (kind: string) => {
                     <i class={`t-chip t-${group.targets.interpreter.status}`} title={group.targets.interpreter[lang]}>CLI</i>
                     <i class={`t-chip t-${group.targets.native.status}`} title={group.targets.native[lang]}>Native</i>
                     <i class={`t-chip t-${group.targets.wasm.status}`} title={group.targets.wasm[lang]}>WASM</i>
+                    <i class={`t-chip t-${group.targets.wasip2.status}`} title={group.targets.wasip2[lang]}>WASI P2</i>
                     <i class={`t-chip t-${group.targets.js.status}`} title={group.targets.js[lang]}>JS</i>
                   </div>
                   <div class="card-foot">
@@ -413,7 +416,7 @@ const kindLabel = (kind: string) => {
           }
           if (activeTarget !== 'all' && cat.category !== null) {
             const st = group.getAttribute(`data-t-${activeTarget}`)
-            if (st !== 'yes' && st !== 'partial') {
+            if (st !== 'full' && st !== 'partial') {
               group.hidden = true
               continue
             }

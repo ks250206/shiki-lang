@@ -46,6 +46,7 @@ const catMap = new Map(data.categories.map((c: any) => [c.id, isEn ? c.titleEn :
       <button type="button" class="cat-pill active" data-tm-target="all">{L.all} ({data.groups.length})</button>
       <button type="button" class="cat-pill" data-tm-target="native">Native</button>
       <button type="button" class="cat-pill" data-tm-target="wasm">WASM (WASI P1)</button>
+      <button type="button" class="cat-pill" data-tm-target="wasip2">WASI P2</button>
       <button type="button" class="cat-pill" data-tm-target="js">JS / TS</button>
       <button type="button" class="cat-pill" data-tm-target="playground">Playground</button>
       <button type="button" class="cat-pill" data-tm-target="browser">Browser / Component</button>
@@ -70,6 +71,7 @@ const catMap = new Map(data.categories.map((c: any) => [c.id, isEn ? c.titleEn :
             data-desc={(isEn ? g.descriptionEn : g.description).toLowerCase()}
             data-native={g.targets.native.status}
             data-wasm={g.targets.wasm.status}
+            data-wasip2={g.targets.wasip2.status}
             data-js={g.targets.js.status}
             data-playground={g.targets.playground.status}
             data-browser={g.targets.browser.status}
@@ -106,7 +108,7 @@ const catMap = new Map(data.categories.map((c: any) => [c.id, isEn ? c.titleEn :
         const textOk = !q || row.dataset.mod!.includes(q) || row.dataset.desc!.includes(q)
         const targetOk =
           activeTarget === 'all' ||
-          row.dataset[activeTarget] === 'yes' ||
+          row.dataset[activeTarget] === 'full' ||
           row.dataset[activeTarget] === 'partial'
         row.hidden = !(textOk && targetOk)
       }

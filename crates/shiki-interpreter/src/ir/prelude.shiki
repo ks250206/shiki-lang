@@ -741,6 +741,10 @@ fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
   src
 }
 
+pub fn array_slice[T](xs: Array[T], lo: Int, hi: Int) -> Option[Array[T]] {
+  if lo < 0 || hi < lo || hi > xs.len() { None } else { Some(xs.view(lo, hi).to_array()) }
+}
+
 pub fn array_is_empty[T](xs: Array[T]) -> Bool { xs.len() == 0 }
 
 pub fn array_contains[T](xs: Array[T], x: T) -> Bool {

@@ -93,7 +93,7 @@ impl fmt::Display for UnknownOptPass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, dce, all, or none)",
+            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, dce, all, or none)",
             self.token
         )
     }
@@ -129,6 +129,8 @@ impl FromStr for OptPass {
 pub struct OptConfig {
     /// Native ABI pass, outside the Core pass list.
     pub rc_elision: bool,
+    /// GPU-only lowering, outside the portable pass list.
+    pub tensor_fusion: bool,
     inline: bool,
     tail_rec: bool,
     iterator_fusion: bool,
@@ -151,6 +153,7 @@ impl OptConfig {
     pub const fn all() -> Self {
         Self {
             rc_elision: true,
+            tensor_fusion: true,
             inline: true,
             tail_rec: true,
             iterator_fusion: true,
@@ -166,6 +169,7 @@ impl OptConfig {
     pub const fn none() -> Self {
         Self {
             rc_elision: false,
+            tensor_fusion: false,
             inline: false,
             tail_rec: false,
             iterator_fusion: false,
@@ -232,6 +236,15 @@ impl OptConfig {
             return Ok(());
         }
         match trimmed.to_ascii_lowercase().as_str() {
+            "tensor_fusion" | "tensor-fusion" => {
+                self.tensor_fusion = false;
+                Ok(())
+            }
+            "fusion" => {
+                self.tensor_fusion = false;
+                self.iterator_fusion = false;
+                Ok(())
+            }
             "rc-elision" => {
                 self.rc_elision = false;
                 Ok(())
@@ -395,6 +408,18 @@ pub fn verify_native<'p>(
                 run_single_pass(pass, program);
             }
         }
+    }
+    verify(program)
+}
+
+/// Only the GPU VM and its standalone image consume fused intrinsics.
+pub fn verify_gpu<'p>(
+    program: &'p mut Program<core::Function>,
+    config: &OptConfig,
+) -> Result<Verified<'p>, Vec<Violation>> {
+    verify_native(program, config)?;
+    if config.tensor_fusion {
+        fusion::tensors(program);
     }
     verify(program)
 }

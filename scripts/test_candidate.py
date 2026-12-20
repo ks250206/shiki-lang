@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 
-from candidate import EXE, build, main, pack, prepare_stage2, smoke, stage_wasi, target_dependencies, unpack
+from candidate import EXE, build, main, notices, pack, prepare_stage2, smoke, stage_wasi, target_dependencies, unpack
 
 
 class CandidateTest(unittest.TestCase):
@@ -36,8 +36,30 @@ class CandidateTest(unittest.TestCase):
             {"id": "provider-only", "source": "registry"},
         ]})
         cli, dependencies = build("host", {"normal", "provider-only"})
+        self.assertIn("gpu", cargo.call_args.args[0])
         self.assertEqual(cli, Path(EXE))
         self.assertEqual([p["id"] for p in dependencies], ["normal", "provider-only"])
+
+    @patch("candidate.run")
+    def test_locked_gpu_notices_cover_crates_without_packaged_text(self, run):
+        rust = self.work / "share/doc/rust"
+        (rust / "licenses").mkdir(parents=True)
+        (rust / "licenses/Apache-2.0.txt").touch()
+        (rust / "COPYRIGHT-library.html").touch()
+        run.return_value = str(self.work)
+        deps = [
+            dict(name="hexf-parse", version="0.2.1", license="CC0-1.0", repository="https://github.com/lifthrasiir/hexf"),
+            dict(name="objc2", version="0.6.5", license="MIT", repository="https://github.com/madsmtm/objc2"),
+        ]
+        for dep in deps:
+            dep.update(source="registry+https://github.com/rust-lang/crates.io-index",
+                       manifest_path=str(self.work / "Cargo.toml"))
+        text = notices(deps)["THIRD-PARTY.txt"]
+        self.assertIn(b"CC0 1.0 Universal", text)
+        self.assertIn(b"Permission is hereby granted", text)
+        deps[1]["repository"] = "unrelated"
+        with self.assertRaisesRegex(ValueError, "missing license text"):
+            notices(deps)
 
     @patch("candidate.run")
     def test_preview_covers_runner_and_both_providers(self, cargo):
@@ -51,7 +73,7 @@ class CandidateTest(unittest.TestCase):
         cargo.side_effect = output
         self.assertEqual({p["name"] for p in target_dependencies("host")},
                          {f"{crate}-{target}" for crate in ("shiki-cli", "shiki-providers")
-                          for target in ("host", "wasm32-wasip1")})
+                          for target in ("host", "wasm32-wasip1")} | {"shiki-gpu-host"})
 
     @patch("selfhost_determinism.raise_stack_limit")
     @patch("selfhost_determinism.capture")
@@ -174,6 +196,9 @@ class WasiTest(unittest.TestCase):
             self.assertEqual((self.bundle / name).read_bytes(), data)
 
     def prepare_checkout(self):
+        (self.target / "release").mkdir(parents=True)
+        for name in ("gpu", "providers"):
+            (self.target / "release" / f"libshiki_{name}.a").write_bytes(b"!<arch>\n" + name.encode())
         (self.root / EXE).write_bytes(b"binary")
         (self.root / "LICENSE").write_bytes(b"license")
         (self.root / "capabilities.json").write_bytes(b'{"version":"1"}')
@@ -215,14 +240,18 @@ class WasiTest(unittest.TestCase):
             with self.subTest(flags=flags), patch("sys.argv", argv + flags), \
                     patch.dict(os.environ, SHIKI_PREBUILT_WASI_DIR=default):
                 artifacts.reset_mock()
-                artifacts.side_effect = [[{"package_id": workspace}],
+                artifacts.side_effect = [[{"package_id": workspace}], [{"package_id": "windows-guest"}],
                                          [{"package_id": workspace, "executable": str(self.root / EXE)}]]
                 main()
-                self.assertEqual(artifacts.call_args_list, [call("shiki-providers"), call("shiki-cli")])
+                self.assertEqual(artifacts.call_args_list, [
+                    call("shiki-providers"), call("shiki-gpu"), call("shiki-cli", "--features", "gpu")])
                 self.assertEqual(os.environ["SHIKI_PROVIDERS_DIR"], str(self.target))
                 for name, data in self.modules.items():
                     self.assertEqual((self.release / name).read_bytes(), data)
                 with zipfile.ZipFile(self.root / "shiki-1-host.zip") as archive:
+                    for name in ("gpu", "providers"):
+                        data = archive.read(f"shiki-1-host/lib/shiki/host/libshiki_{name}.a")
+                        self.assertEqual(data, b"!<arch>\n" + name.encode())
                     inventory = json.loads(archive.read("shiki-1-host/dependencies.json"))
                     self.assertEqual(inventory, [dict(self.record, license="MIT", repository=None, checksum="locked")])
                     self.assertIn(b"Guest license text", archive.read("shiki-1-host/THIRD-PARTY.txt"))
@@ -238,7 +267,7 @@ class WasiTest(unittest.TestCase):
         packages = [dict(self.package, id="guest"), {"id": "cli", "source": None}]
         metadata = json.dumps({"target_directory": str(self.target), "packages": packages})
         run.side_effect = ["revision", metadata, "host: host", metadata, str(self.root), "rustc 1"]
-        artifacts.side_effect = [[{"package_id": "guest"}], [], [],
+        artifacts.side_effect = [[], [], [], [{"package_id": "guest"}],
                                  [{"package_id": "cli", "executable": str(self.root / EXE)}]]
         with patch("sys.argv", ["candidate.py", "--target", "host", "--output", str(self.root)]):
             main()

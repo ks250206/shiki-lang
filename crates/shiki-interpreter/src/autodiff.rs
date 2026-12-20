@@ -565,9 +565,9 @@ impl Layer {
             Sub => fill(if right { -1. } else { 1. }),
             Mul => {
                 if right {
-                    a.clone()
+                    a.to_vec()
                 } else {
-                    b().clone()
+                    b().to_vec()
                 }
             }
             Div if right => self.run(Div, &self.run(Mul, &self.output, &fill(-1.))?, b())?,
@@ -575,6 +575,7 @@ impl Layer {
             Relu => self.run(ReluSlope, a, &[])?,
             Tanh => self.run(TanhSlope, a, &[])?,
             Exp => self.output.clone(),
+            Log => self.run(Div, &fill(1.), a)?,
             Sqrt => self.run(SqrtSlope, &self.output, &[])?,
             Max => self.run(MaxWeight, a, &[])?,
             _ => unreachable!("non-diagonal layer"),
@@ -634,6 +635,7 @@ impl Layer {
                 self.run(Div, &neg(&num)?, &b.values)?
             }
             Exp => dy.to_vec(),
+            Log => neg(&self.run(Mul, slope, dy)?)?,
             Sqrt => self.run(Mul, slope, &neg(&self.run(Div, dy, &self.output)?)?)?,
             Tanh => self.run(Mul, &self.run(Mul, &self.output, dy)?, &vec![-2.; dy.len()])?,
             _ => return Ok(None),
@@ -675,6 +677,24 @@ impl Layer {
                     for i in start..start + self.width {
                         accumulate(parents, ids[i], dx[i])?;
                     }
+                }
+            }
+            return Ok(());
+        }
+        // The finite saved primal determines which branches receive an
+        // adjoint. Keep the slope buffer on the device until multiplication.
+        #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+        if self.op == Relu && change.is_none() && crate::gpu::active() {
+            let Numeric::Tensor(dt, _) = self.a.spec else {
+                unreachable!()
+            };
+            let slope = crate::gpu::kernel(dt, ReluSlope, &self.a.values, None, self.width)
+                .map_err(|_| "GPU tensor operation failed")?;
+            let dx = crate::gpu::kernel(dt, Mul, &slope, Some(&g.into()), self.width)
+                .map_err(|_| "GPU tensor operation failed")?;
+            for (i, &id) in self.a.nodes.as_ref().unwrap().iter().enumerate() {
+                if incoming[i].is_some() && self.a.values[i] > 0.0 {
+                    accumulate(parents, id, dx[i])?;
                 }
             }
             return Ok(());
@@ -1065,6 +1085,18 @@ pub(super) fn differentiate<M: Operations>(
     op: &str,
     span: Span,
 ) -> Result<V, M::Error> {
+    differentiate_with(base, args, op, span, |point| {
+        vm.apply(&args[0], vec![point], span)
+    })
+}
+
+pub(super) fn differentiate_with<E: From<shiki_syntax::Diagnostic>>(
+    base: &V,
+    args: &[V],
+    op: &str,
+    span: Span,
+    apply: impl FnOnce(V) -> Result<V, E>,
+) -> Result<V, E> {
     let parent = ACTIVE.with_borrow(|slot| {
         slot.as_ref().map(|t| {
             (
@@ -1073,7 +1105,7 @@ pub(super) fn differentiate<M: Operations>(
             )
         })
     });
-    let bad = |message: &'static str| -> Result<V, M::Error> {
+    let bad = |message: &'static str| -> Result<V, E> {
         // An unsupported higher order operation cannot silently become a
         // constant via unwrap_or in the surrounding differentiated callback.
         if parent.is_some() {
@@ -1152,7 +1184,7 @@ pub(super) fn differentiate<M: Operations>(
             error: None,
             curves: parent.map(|_| Vec::new()),
         })));
-        let out = vm.apply(&args[0], vec![point], span)?;
+        let out = apply(point)?;
         (out, ACTIVE.take().unwrap())
     };
     let y = output.float().unwrap();
@@ -1240,7 +1272,7 @@ impl Leaf {
         match v {
             V::Data(t) => Leaf {
                 len: t.values.len(),
-                values: t.values.clone(),
+                values: t.values.to_vec(),
                 nodes: t
                     .nodes
                     .clone()
@@ -1319,4 +1351,39 @@ fn rebuild(v: &V, span: Span, replace: &mut dyn FnMut(&Leaf) -> Fallible<V>) -> 
         }
         _ => replace(&Leaf::of(v)),
     }
+}
+
+// The derivative of a broadcast addition is independent of the primal
+// operands. Reconstruct the same two unit edges from the fused output.
+#[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+pub(super) fn bias_nodes(
+    product: Option<&[usize]>,
+    bias: &Data,
+    values: &[f64],
+) -> Option<Vec<usize>> {
+    check_tensor(values);
+    let edge = |index| {
+        if index == CONSTANT {
+            NONE
+        } else {
+            Edge { index, partial: 1. }
+        }
+    };
+    let ids: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| {
+            let a = product.map_or(CONSTANT, |ids| ids[i]);
+            let b = bias
+                .nodes
+                .as_ref()
+                .map_or(CONSTANT, |ids| ids[i % ids.len()]);
+            if a == CONSTANT && b == CONSTANT {
+                CONSTANT
+            } else {
+                node(&record(value, [edge(a), edge(b)], |_, _, _| [0.; 2]))
+            }
+        })
+        .collect();
+    ids.iter().any(|&i| i != CONSTANT).then_some(ids)
 }

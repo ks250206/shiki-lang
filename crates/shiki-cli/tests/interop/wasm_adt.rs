@@ -56,6 +56,14 @@ pub fn comments(x: Array[String]) -> Array[String] { x }
 pub fn chars(x: Array[Char]) -> Array[Char] { x }
 pub fn mark(x: Char) -> Char { x }
 pub fn handle(x: Result[Int, String]) -> Result[Int, String] { x }
+pub fn success(x: Result[String, Unit]) -> Result[String, Unit] { x }
+pub fn failure(x: Result[Unit, String]) -> Result[Unit, String] { x }
+pub fn joined(x: Result[F32, I32]) -> Result[F32, I32] { x }
+pub fn sixteen(a: String, b: String, c: String, d: String, e: String, f: String, g: String, h: String) -> String { a + h }
+pub fn negative(x: I128) -> Bool { x < 0i128 }
+pub fn certain() -> (I128, U128, U64, I8, F16) { (I128.MIN, U128.MAX, U64.MAX, -1i8, 2.0f16) }
+pub fn under(x: U128, y: U128) -> Bool { x < y }
+pub fn larger(x: U64, y: U64) -> Bool { x > y }
 "#;
 
 fn generate(dir: &Path, target: &str) {
@@ -80,7 +88,7 @@ fn wit_describes_nested_records_and_variant_payloads() {
     ] {
         assert!(wit.contains(fragment), "{fragment} missing from {wit}");
     }
-    wit_bindgen_core::wit_parser::Resolve::default()
+    wit_parser::Resolve::default()
         .push_str("pack.wit", &wit)
         .unwrap();
 }
@@ -102,7 +110,7 @@ fn unsupported_wit_names_fail_before_codegen() {
 }
 
 #[test]
-#[ignore = "requires wasm32-unknown-unknown and wasmtime Python component bindings"]
+#[ignore = "requires wasmtime Python component bindings"]
 fn wasmtime_exchanges_records_and_variants_and_checks_invariants() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
@@ -141,6 +149,16 @@ assert call("reflect", Variant("missing")) == Variant("missing")
 assert call("choose", None) == Variant("err", "missing")
 assert call("choose", "tea") == Variant("ok", "tea")
 assert call("many", row, row, other)[0].label == "other"
+assert call("sixteen", *list("abcdefgh")) == "ah"
+assert call("success", "value") == "value"
+assert call("success", None) is None
+assert call("failure", "error") == "error"
+assert call("failure", None) is None
+assert call("negative", (0, 1 << 63))
+assert not call("negative", (2**64 - 1, 0))
+assert call("under", (2**64 - 1, 0), (0, 1))
+assert call("under", (0, 0), (0, 1 << 63))
+assert call("larger", 1 << 63, (1 << 63) - 1)
 
 def trap(name, *args):
     global store, instance
@@ -166,7 +184,7 @@ trap("reflect", Variant("found", row))
 }
 
 #[test]
-#[ignore = "requires wasm32-unknown-unknown and Node.js 24"]
+#[ignore = "requires Node.js 24"]
 fn browser_roundtrips_nested_values_and_recovers_from_boundary_traps() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
@@ -208,6 +226,23 @@ assert.deepEqual(api.gauges(gauges), gauges);
 for (const tag of ["Yes", "No"]) assert.deepEqual(api.switch({ tag }), { tag });
 for (const tag of ["ok", "err"]) assert.deepEqual(api.unit({ tag }), { tag });
 assert.deepEqual(api.one({ value: 17n }), { value: 17n });
+assert.equal(api.sixteen(..."abcdefgh"), "ah");
+const raw = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(url))).exports;
+assert.equal(raw.sixteen.length, 16);
+assert.equal(raw.many.length, 1);
+assert.throws(() => raw.many(33), WebAssembly.RuntimeError);
+assert.throws(() => raw.many(-8), WebAssembly.RuntimeError);
+for (const v of [{ tag: "ok", value: -1.25 }, { tag: "err", value: -12 }])
+  assert.deepEqual(api.joined(v), v);
+for (const v of [{ tag: "ok", value: "🫖" }, { tag: "err" }])
+  assert.deepEqual(api.success(v), v);
+for (const v of [{ tag: "ok" }, { tag: "err", value: "🫖" }])
+  assert.deepEqual(api.failure(v), v);
+const max = 2n ** 64n - 1n;
+assert.deepEqual(api.certain(), [[0n, 1n << 63n], [max, max], max, -1, 2]);
+assert.equal(api.negative([max, max]), true);
+assert.equal(api.under([max, 0n], [0n, 1n]), true);
+assert.equal(api.larger(max, 1n), true);
 const chars = ["🫖", "a", "字"];
 assert.deepEqual(api.chars(chars), chars);
 assert.equal(api.mark("🫖"), "🫖");
@@ -240,5 +275,69 @@ assert.throws(() => api.gauges([{ tag: "Exact", value: 2n ** 63n }]), TypeError)
 assert.throws(() => api.gauge({ tag: "Signal", value: 1 }), TypeError);
 assert.deepEqual(api.rows([]), []);
 "#).unwrap();
+    run(dir, "node", &["probe.mjs"]);
+}
+
+#[test]
+fn wit_escapes_keywords_and_reserves_explicit_labels_before_wildcards() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("entry.shiki"),"pub fn foo__bar(_x: Int, _: Int, arg0: Int) -> Int { _x + arg0 }\npub fn foo_(a_: Int) -> Int { a_ }").unwrap();
+    success(cli(dir, &["entry.shiki", "--target", "wit"]));
+    let wit = fs::read_to_string(dir.join("entry.wit")).unwrap();
+    assert!(
+        wit.contains("foo-bar: func(x: s64, arg1: s64, arg0: s64)"),
+        "{wit}"
+    );
+    assert!(wit.contains("foo: func(a: s64)"), "{wit}");
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn canonical_memory_reuses_input_and_result_pages() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("arena.shiki"),
+        r#"
+pub fn echo(x: String) -> String { x }
+pub fn strings(x: Array[String]) -> Array[String] { x }
+pub fn scalar(x: Char) -> Char { x }
+pub fn unit() {}
+"#,
+    )
+    .unwrap();
+    success(cli(dir, &["arena.shiki", "--target", "browser"]));
+    fs::write(dir.join("arena-test.mjs"), include_str!("arena.mjs")).unwrap();
+    run(dir, "node", &["arena-test.mjs"]);
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn canonical_discriminant_grows_after_256_cases() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let cases = (0..257)
+        .map(|i| format!("Case{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        dir.join("tags.shiki"),
+        format!("pub enum Tag {{ {cases} }}\npub fn echo(xs: Array[Tag]) -> Array[Tag] {{ xs }}\n"),
+    )
+    .unwrap();
+    success(cli(dir, &["tags.shiki", "--target", "browser"]));
+    fs::write(
+        dir.join("probe.mjs"),
+        r#"
+import { instantiate, url } from "./tags.mjs";
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+const api = instantiate(readFileSync(url));
+const values = [0, 255, 256, 1].map(i => ({ tag: "Case" + i }));
+assert.deepEqual(api.echo(values), values);
+"#,
+    )
+    .unwrap();
     run(dir, "node", &["probe.mjs"]);
 }

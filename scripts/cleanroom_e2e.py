@@ -157,6 +157,56 @@ def verify_calendar_dispatch(work, cli, run):
     require(domains == {"calendar"}, f"unexpected std.time provider dispatch: {sorted(domains)}")
 
 
+def gpu_result(result, expected, disabled=False):
+    if result.returncode == 0:
+        require(not disabled, "GPU ran despite disabled adapter")
+        require(result.stdout.replace(b"\r\n", b"\n") == expected, f"GPU output: {result.stdout!r}")
+        return True
+    require(result.returncode == 1 and not result.stdout,
+            f"GPU execution failed: {result.returncode} {result.stdout!r} {result.stderr!r}")
+    diagnostic = json.loads(result.stderr)
+    message = diagnostic.get("message", "")
+    require(diagnostic.get("code") == "SHK-B002" and message.startswith("no compatible WebGPU adapter:")
+            and (not disabled or message.endswith(": disabled")), f"unexpected GPU error: {diagnostic}")
+    return False
+
+
+def verify_gpu(work, cli, env):
+    # Use the packaged gradient example to cover matmul, elementwise,
+    # reductions and both reverse products in the same device session.
+    source = work / "model.shiki"
+    shutil.copyfile(cli.parent / "examples/tensor_grad.shiki", source)
+    binary = work / ("gpu model.exe" if WINDOWS else "gpu model")
+
+    def call(*args, disabled=False):
+        settings = dict(env, SHIKI_DISABLE_GPU_ADAPTER="1") if disabled else env
+        return subprocess.run(args, cwd=work, env=settings, capture_output=True, timeout=180)
+
+    cpu = call(cli, "run", source, "--target", "interpreter")
+    expected = cpu.stdout.replace(b"\r\n", b"\n")
+    require(cpu.returncode == 0 and expected.startswith(b"112.75\n"), f"GPU reference: {cpu}")
+    built = call(cli, "build", source, "--target", "gpu", "-o", binary, disabled=True)
+    require(built.returncode == 0 and binary.is_file(), f"offline GPU build: {built}")
+    with binary.open("rb") as f:
+        magic = f.read(4)
+    require(magic in (b"\x7fELF", b"\xcf\xfa\xed\xfe") or magic.startswith(b"MZ"),
+            f"not a native GPU executable: {magic}")
+    available = gpu_result(call(cli, "run", source, "--target", "gpu", "--format", "json"), expected)
+    source.unlink()
+    gpu_result(call(binary, "--format=json", disabled=True), expected, disabled=True)
+    actual = gpu_result(call(binary, "--format=json"), expected)
+    require(actual == available, "CLI and standalone adapter availability differ")
+    if actual:
+        science = call(cli, "science", "--target", "gpu", "--format", "json")
+        require(science.returncode == 0, f"GPU science: {science}")
+        report = json.loads(science.stdout)
+        require(report["passed"] and report["backend"] == "gpu", f"GPU science: {report}")
+        print(f"GPU native {magic.hex()} on {report['device']}: CPU match, forced SHK-B002", flush=True)
+    else:
+        require(os.environ.get("SHIKI_REQUIRE_GPU") != "1", "GPU adapter required")
+        print("GPU native: adapter unavailable, verified SHK-B002", flush=True)
+
+
 def exercise(work, cli, version):
     env = environment(work)
 
@@ -177,7 +227,13 @@ def exercise(work, cli, version):
             "wrong embedded compiler")
     inventory = json.loads((cli.parent / "dependencies.json").read_bytes())
     notices = (cli.parent / "THIRD-PARTY.txt").read_text(encoding="utf-8")
-    require("ruzstd" in {dep["name"] for dep in inventory}, "missing compression dependency")
+    for name in ("providers", "gpu"):
+        archive = f"shiki_{name}.lib" if WINDOWS else f"libshiki_{name}.a"
+        path = cli.parent / "lib" / "shiki" / manifest["target"] / archive
+        with path.open("rb") as f:
+            require(f.read(8) == b"!<arch>\n", f"invalid archive: {path}")
+    require({"ruzstd", "wgpu", "wgpu-hal", "naga"} <= {dep["name"] for dep in inventory},
+            "missing compression or GPU dependency")
     for dep in inventory:
         label = f"=== {dep['name']} {dep['version']} ("
         require(label in notices, f"missing notice for {label}")
@@ -229,8 +285,15 @@ def exercise(work, cli, version):
     indirect.write_text("import helper\nfn main() effects { Console } { println(helper.matches()) }\n",
                         encoding="utf-8")
     expect("true\n", cli, "run", indirect, "--target", "wasm")
+    expect("true\n", cli, "run", indirect, "--target", "wasip2")
+    library = work / "library.shiki"
+    library.write_text("pub fn twice(x: U64) -> U64 { x + x }\n", encoding="utf-8")
+    component = work / "library.component.wasm"
+    run(cli, "build", library, "--target", "component", "-o", component)
+    require(component.read_bytes().startswith(b"\0asm\x0d\0\x01\0"), "expected typed component")
     verify_calendar_dispatch(work, cli, run)
-    outputs = {"native": "app.exe" if WINDOWS else "app", "wasm": "app.wasm",
+    verify_gpu(work, cli, env)
+    outputs = {"native": "app.exe" if WINDOWS else "app", "wasm": "app.wasm", "wasip2": "app.p2.wasm",
                "wasm-gc": "app_gc.wasm", "js": "app.mjs"}
     for name, expected in [("main", "42\n"), ("providers", PROVIDERS), ("typed", TYPED)]:
         path = work / (name + ".shiki")
@@ -242,8 +305,9 @@ def exercise(work, cli, version):
             run(cli, "build", path, "--target", target, "-o", out)
             if target == "native":
                 expect(expected, out)
-            elif target == "wasm":
-                expect(expected, node, "-e", WASI, out)
+            elif target in ("wasm", "wasip2"):
+                if target == "wasm":
+                    expect(expected, node, "-e", WASI, out)
                 expect(expected, wasmtime, "run", "-C", "cache=n", "-W",
                        "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608", out)
             elif target == "js":

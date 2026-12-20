@@ -305,6 +305,10 @@ fn run() -> Int {
             "struct P { n: Int }\nfn read(p: Option[P]) -> Option[Int] { Some(p?.n) }\nfn run() -> Int { match read(Some(P { n: 4 })) { Some(n) => n, None => 0 } }",
             "",
         ),
+        (
+            "fn run() -> F64 { let t = Tensor[F32, 2]([1.0, 2.0]); (t * t).sum() }",
+            "",
+        ),
         (FLOAT, ""),
         (SQRT, ""),
         (ALPHA, ""),
@@ -329,16 +333,15 @@ fn run() -> Int {
         }
     }
     // Rust strict lowering rejects these trait, operator and ghost cases.
-    // Require both verifiers and pin either the VM result or the exact
-    // intrinsic unsupported by the phase-0 VM.
+    // Require both verifiers and pin the result of executing each extension.
     let extensions = [
         (
             r#"fn run() -> Int { let mut n = 0; for (i, c) in "aλ雪🌍".char_byte_indices() { if c.is_xid_start() { n += i } }; n }"#,
-            "intrinsic char.from(",
+            "Ok(Int(4))",
         ),
         (
             r#"fn run() -> Int { let mut n = 0; for ch in "aλ雪🌍".chars() { n += 1 }; n }"#,
-            "intrinsic char.from(",
+            "Ok(Int(4))",
         ),
         (
             "trait Base { fn base(self: Self) -> Int }\ntrait Sub: Base { fn inc(self: Self) -> Int { self.base() + 1 } }\nimpl Base for Int { fn base(self: Self) -> Int { self } }\nimpl Sub for Int {}\nfn run() -> Int { 2.inc() }",
@@ -346,15 +349,12 @@ fn run() -> Int {
         ),
         (
             "@derive(Eq)\nstruct V { x: Int }\nfn run() -> Bool { V { x: 2 } == V { x: 2 } }",
-            "intrinsic value.eq(",
+            "Ok(Bool(true))",
         ),
-        (
-            "fn run() -> Int { let a = 2; (a << 1) | 1 }",
-            "intrinsic int.shl(",
-        ),
+        ("fn run() -> Int { let a = 2; (a << 1) | 1 }", "Ok(Int(5))"),
         (
             "@derive(Display)\nstruct V { x: Int }\nfn run() -> String { V { x: 2 }.to_string() }",
-            "intrinsic value.text(",
+            "Ok(\"V { x: 2 }\")",
         ),
         (
             r#"struct V { x: Int }
@@ -403,21 +403,12 @@ fn run() -> Int requires valid(0) { 1 }
         rejection.starts_with("! SHK-B001 ") && rejection.lines().count() == 1,
         "{rejection}"
     );
-    let mut additional = 0;
     for ((source, want), text) in extensions.into_iter().zip(&dumps[cases.len()..]) {
         let ast = shiki_syntax::parse(source).unwrap();
         let checked = shiki_interpreter::check(&ast).unwrap();
         assert!(ir::lower_checked_to_core(&checked).is_err());
         let program = read::read(text);
-        if want.starts_with("intrinsic ") {
-            assert!(text.contains(want));
-            let verified = ir::verify(&program).unwrap();
-            let feature = "intrinsic";
-            assert_eq!(ir::compile(&verified).err().unwrap().feature, feature);
-        } else {
-            assert_eq!(run(&program, "run").1, want);
-            additional += 1;
-        }
+        assert_eq!(run(&program, "run").1, want, "{source}");
     }
     let mut executed = 0;
     let mut bad = vec![];
@@ -442,16 +433,11 @@ fn run() -> Int requires valid(0) { 1 }
         } else {
             "@::run"
         };
-        // Phase 0 cannot compile aggregate dyn fields or value.eq on strings.
-        let unsupported = match source {
-            FLOAT | SQRT | DYN_FIELDS | DYN_ARRAY => Some("type"),
-            ALPHA | UPPER | STRING_MATCH | GUARDED_MATCH => Some("intrinsic"),
-            _ => None,
-        };
-        if let Some(feature) = unsupported {
+        // A dyn value in an aggregate still needs a second register.
+        if matches!(source, DYN_FIELDS | DYN_ARRAY) {
             for p in [&rust, &shiki] {
                 let verified = ir::verify(p).unwrap();
-                assert_eq!(ir::compile(&verified).err().unwrap().feature, feature);
+                assert_eq!(ir::compile(&verified).err().unwrap().feature, "type");
             }
             continue;
         }
@@ -460,9 +446,9 @@ fn run() -> Int requires valid(0) { 1 }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     eprintln!(
-        "{} exact dumps, {executed} paired CoreVm executions, {additional} additional VM expectations, {} other verified extensions",
+        "{} exact dumps, {executed} paired CoreVm executions, {} additional VM expectations",
         cases.len(),
-        extensions.len() - additional
+        extensions.len()
     );
 }
 

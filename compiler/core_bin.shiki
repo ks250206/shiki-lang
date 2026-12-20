@@ -55,6 +55,7 @@ fn ty(t: ir.Ty) -> String {
     ir.Ty.Slice(a) => byte(11) + ty(a),
     ir.Ty.StrView => byte(12),
     ir.Ty.Function(a, b, c) => byte(13) + many(a) + ty(b) + row(c),
+    ir.Ty.Tensor(d, axes) => byte(15) + text(d) + ints(axes),
     ir.Ty.Environment(a) => byte(14) + num(a),
   }
 }

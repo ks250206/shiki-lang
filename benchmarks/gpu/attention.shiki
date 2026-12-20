@@ -1,0 +1,17 @@
+import std.bench as bench
+
+@bench
+fn multi_head() {
+  let x = Tensor[F32, 64, 64].filled(0.125)
+  let q = x.data()
+  let a = match Ai.multi_head(q, q, q, 64, 64, 4, true) {
+    Ok(values) => values,
+    Err(_) => {
+      assert false;
+      q
+    },
+  }
+  let w = Tensor[F32, 64, 64].filled(0.015625)
+  let y = (Tensor[F32, 64, 64](a).matmul(w) + x).relu()
+  let _ = bench.black_box(y.data())
+}

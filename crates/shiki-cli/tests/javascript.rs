@@ -111,15 +111,18 @@ fn built_module_runs_with_the_interpreter_depth_limits() {
     );
     // The worker writes to the descriptors itself: a failed write is the
     // SHK-R006 of `shiki run`, not an exception of Node's stream.
+    #[cfg(target_os = "linux")]
+    let unwritable = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    // macOS has no /dev/full. A read-only handle also fails the worker's write.
+    #[cfg(not(target_os = "linux"))]
+    let unwritable = fs::File::open(dir.join("depth.shiki")).unwrap();
     let full = Command::new("node")
         .current_dir(dir)
         .arg("depth.mjs")
-        .stdout(
-            fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/full")
-                .unwrap(),
-        )
+        .stdout(unwritable)
         .output()
         .unwrap();
     assert_eq!(full.status.code(), Some(1));

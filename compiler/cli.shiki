@@ -3,7 +3,9 @@ module cli
 import package as packages
 import prove
 import core_js
+import core_opt
 import wasmgc
+import component
 import sourcemap
 import testing
 import bench
@@ -48,11 +50,11 @@ fn requires_host(tree: ast.Program) -> Bool {
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  await gather(entry, docs, Map.new(), false, false)
+  await gather(entry, docs, Map.new(), false, false, true)
 }
 
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, keep_paths: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  let cache = await incremental.request(["enabled"]) == "yes"
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], providers: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+  let cache = caching && await incremental.request(["enabled"]) == "yes"
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
@@ -80,7 +82,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       let source = if bundled { await Fs.read_text((if providers { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
-      let qualified = if !bundled && dir != owner && key.contains(".") { key + "\0" + base.replace("/", ".") } else { key }
+      let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
       trace_files = trace_files.push((path, source))
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
@@ -353,11 +355,31 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut has_policy = false
   let mut locked = false
   let mut argv: Array[String] = []
+  let mut webgpu = false
+  let mut pipeline = ""
   let mut extended = false
   let mut k = 1
   while k < raw.len() {
     let flag = raw[k]
     k += 1
+    if flag == "--webgpu" {
+      if webgpu || !["run", "build"].contains(action) {
+        return Err("error: unexpected --webgpu")
+      }
+      webgpu = true
+      continue
+    }
+    if flag == "--pipeline" {
+      if pipeline != "" {
+        return Err("error: duplicate --pipeline")
+      }
+      pipeline = raw.get(k).ok_or("error: missing pipeline")?
+      k += 1
+      if !["auto", "core"].contains(pipeline) {
+        return Err("error: invalid GPU pipeline")
+      }
+      continue
+    }
     if action == "test" && (flag == "--timeout-ms" || flag.starts_with("--timeout-ms=")) {
       extended = true
       if flag == "--timeout-ms" { k += 1 }
@@ -385,11 +407,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if has_policy && policy == "" {
     return Err("error: missing policy")
   }
+  if action == "science" {
+    if has_policy || locked {
+      return Err("error: invalid science options")
+    }
+    return await service("\0gpu-science", [pipeline].concat(args.iter().skip(1).collect()))
+  }
   if action == "fmt" {
     return await format_files(args)
   }
   if action == "test" || action == "bench" {
     let mut path = ""
+    let mut targets = "native"
     let mut iterations = 0
     let mut warmup = 3
     let mut baseline: Map[String, F64] = Map.new()
@@ -403,7 +432,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         let value = args.get(index).ok_or("error: missing value for " + arg)?
         index += 1
         if arg == "--target" {
-          if value != "native" {
+          targets = value
+          if !["native", "cpu", "gpu", "cpu,gpu", "gpu,cpu"].contains(value) {
             // Multi-engine benchmark reports use the companion CLI.
             let driver = await Fs.read_text("\0bench-driver")?
             let result = await Process.spawn(driver, raw, "", [], "")?
@@ -447,12 +477,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let source = await testing.directory(root, primary)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
-      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false)?
+      await gather(entry, Map.new().insert(entry, source), graph.roots, false, false, true)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, false, false)?
+      await gather(graph.entry, Map.new(), graph.roots, false, false, true)?
     }
-    if await extended_host(package) {
+    if targets == "native" && (await extended_host(package)) {
       return Ok(())
     }
     if action == "test" {
@@ -477,6 +507,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(diagnostic(d, package.files, path, json))
       },
     }
+    if targets != "native" {
+      return await testing.core_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, targets)
+    }
     await prepare_host(package.sources, normalized)?
     if extended {
       return await extended_test()
@@ -496,7 +529,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut sample: Array[String] = []
   let mut backend = if action == "build" && !args.contains("--emit") && !args.contains("--save-temps") && !args.contains("--compiler-host") { "wasm" } else { "native" }
   let mut json = false
-  let mut timeout = 5000
+  let mut timeout = if action == "prove" { 5000 } else { 0 }
   let mut pattern = ""
   let mut entry = ""
   let mut out = ""
@@ -511,7 +544,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   while i < args.len() {
     let arg = args[i]
     i += 1
-    if (arg == "--target" && action != "build" && action != "run") || (["-o", "--emit", "--save-temps", "--sourcemap", "--profile", "--compiler-host"].contains(arg) && action != "build") || (["--filter", "--timeout-ms"].contains(arg) && action != "prove") {
+    if (arg == "--target" && action != "build" && action != "run") || (["-o", "--emit", "--save-temps", "--sourcemap", "--profile", "--compiler-host"].contains(arg) && action != "build") || (arg == "--filter" && action != "prove") || (arg == "--timeout-ms" && action != "prove" && action != "run") {
       return Err("error: unexpected argument " + arg)
     }
     if ["--cc", "--target-env", "--staging-prefix"].contains(arg) && action != "build" && action != "run" {
@@ -534,7 +567,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
           json = value == "json"
         },
-        "--timeout-ms" => { timeout = value.to_int().unwrap_or(-1) },
+        "--timeout-ms" => {
+          if action == "run" && timeout != 0 {
+            return Err("error: duplicate --timeout-ms")
+          }
+          timeout = value.to_int().unwrap_or(-1)
+          if action == "run" && timeout <= 0 {
+            return Err("error: expected a positive timeout")
+          }
+        },
         "--filter" => { pattern = value },
         "--profile" => { profile = value },
         "--compiler-host" => { host = value },
@@ -571,20 +612,29 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if backend == "jit" && action == "build" {
     return Err("error: --target jit runs in-process; use shiki run or shiki test --target jit, or build --target native\nrun `shiki --help` for usage")
   }
-  if !["native", "jit", "js", "wasm-gc", "wasm"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
+  let wasi = bench.is_wasi(backend)
+  let library = action == "build" && ["wit", "browser", "component"].contains(backend)
+  if action == "run" && timeout != 0 && backend != "wasip2" {
+    return Err("error: --timeout-ms for run requires --target wasip2")
+  }
+  if !library && !wasi && !["native", "jit", "js", "wasm-gc", "gpu"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
     return Err("error: invalid target, timeout or output options")
   }
-  if !["native", "js", "wasm"].contains(backend) && !argv.is_empty() {
+  if !wasi && !["native", "js"].contains(backend) && !argv.is_empty() {
     return Err("error: target does not accept arguments")
   }
   if has_policy {
-    if backend == "jit" || backend == "wasm-gc" || action == "build" && backend != "wasm" {
+    if backend == "gpu" || backend == "jit" || backend == "wasm-gc" || action == "build" && !wasi {
       return Err("error: unsupported --policy")
     }
   }
+  if webgpu && (!["js", "wasm-gc"].contains(backend) || has_policy || !argv.is_empty()) {
+    return Err("SHK-B001 --webgpu requires --target js or wasm-gc without --policy or program arguments")
+  }
+  let device = backend == "gpu" || webgpu
   let project = entry != "-" && !entry.ends_with(".shiki")
   let graph = await packages.open(entry, locked)?
-  if project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
+  if !library && project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
     return Err("expected src/main.shiki")
   }
   entry = graph.entry
@@ -592,15 +642,49 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let root = parent(entry)
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
-    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false)?
-  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || backend == "wasm") && action != "check" && !bootstrap, action == "run")? }
-  if !bootstrap && (await extended_host(pkg)) {
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, false, false, true)?
+  } else { await gather(entry, Map.new(), graph.roots, (backend == "native" || wasi) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+  if library {
+    let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
+    if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
+    if out == entry || out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
+      return Err("SHK-B002 refusing source or ambiguous output path")
+    }
+    // Hashing the entire compiler for an import cache lookup costs more
+    // than parsing a small library. Reuse the syntax from gather directly.
+    let checked = component.checked(pkg.sources, pkg.parsed).map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?
+    let description = component.describe(checked).map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?
+    let mut hex = ""
+    if backend != "wit" {
+      let layout = (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?
+      let mut result = component.generate(checked, layout.stdout)
+      if let Err(d) = result {
+        if needs_prelude(d) {
+          // Try the collection primitives first. Other methods can still
+          // require the full prelude, including its formatting extension.
+          let iter = d.message.starts_with("unsupported Core Iterator[") || d.message == "unsupported Core method iter"
+          let small = ("<prelude>", await Fs.read_text(if iter { "\0iterator-prelude" } else { "\0library-prelude" })?)
+          if let Ok(c) = component.checked(pkg.sources.push(small), pkg.parsed) {
+            result = component.generate(c, layout.stdout)
+          }
+          if result.is_err() {
+            let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
+            let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { diagnostic(e, pkg.files, entry, json) })?
+            result = component.generate(c, layout.stdout)
+          }
+        }
+      }
+      hex = wasmgc.hex(result.map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?)
+    }
+    return (await service("\0component", [backend, out, description, hex, json.to_string()])).map_err(fn(e: String) { "SHK-B001 " + e })
+  }
+  if !device && !bootstrap && (await extended_host(pkg)) {
     return Ok(())
   }
   let trace_files = if trace { pkg.trace_files } else { [] }
-  let disabled = if ["wasm", "wasm-gc", "js"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
+  let disabled = if wasi || ["wasm-gc", "js", "gpu"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
-  let key = if pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
+  let key = if !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
     await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else { "" }])
   } else { "" }
   let saved = await incremental.read("graph " + action, key)
@@ -612,7 +696,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
       Ok((checked, normalized)) => {
-        translated = await prepare_host(pkg.sources, normalized)?
+        if !device { translated = await prepare_host(pkg.sources, normalized)? }
         if backend == "jit" && action == "run" {
           if let Some(main) = async_sm.async_main(checked) {
             if let Ok(program) = async_sm.specialize(checked, main) {
@@ -623,7 +707,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Some(checked)
       },
       Err(d) => {
-        if await handoff(d, pkg) {
+        if !device && (await handoff(d, pkg)) {
           return Ok(())
         }
         return Err(diagnostic(d, pkg.files, entry, json))
@@ -631,7 +715,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
   } else { None }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
-  if !sample.is_empty() && backend == "wasm" {
+  if !sample.is_empty() && wasi {
     let warmup = sample[1].to_int().ok_or("invalid warmup")?
     let iterations = sample[2].to_int().ok_or("invalid iterations")?
     let bytes = match testing.wasi_bench(pkg.sources, pkg.files, sample[0], warmup, iterations, disabled) {
@@ -653,7 +737,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if action == "build" && out == "" && emit == "exe" && !bootstrap {
     let stem = if project { await Fs.read_text("\0target:" + graph.roots.get("src:").unwrap())? } else if entry.ends_with(".shiki") { entry.substring(0, entry.len() - 6).unwrap() } else { "main" }
-    out = stem + if backend == "js" { ".js" } else if backend == "native" { await Fs.read_text("\0exe-ext")? } else { ".wasm" }
+    out = stem + if backend == "js" { ".js" } else if backend == "gpu" || backend == "native" { await Fs.read_text("\0exe-ext")? } else { ".wasm" }
   }
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
     return Err("SHK-B002 refusing source or ambiguous output path")
@@ -670,7 +754,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) => return Err(diagnostic(d, initial.files, entry, json)),
     }
   } else { checked }
-  if backend == "js" || backend == "wasm-gc" || backend == "wasm" {
+  if !webgpu && (backend == "js" || backend == "wasm-gc" || wasi) {
     let mut data = ""
     let mut map = ""
     if cached != "" {
@@ -707,12 +791,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = code
       map = mapping
     } else {
-      let generated = wasmgc.generate_checked(checked.unwrap(), backend == "wasm", if backend == "wasm" { initial.files } else { [] }, trace_files, disabled)
+      let generated = wasmgc.generate_checked(checked.unwrap(), wasi, if wasi { initial.files } else { [] }, trace_files, disabled)
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_prelude(d) => {
           let prelude = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
-          let retry = wasmgc.generate_mode(pkg.sources.push(prelude), backend == "wasm", if backend == "wasm" { pkg.files.push(prelude) } else { [] }, trace_files, disabled)
+          let retry = wasmgc.generate_mode(pkg.sources.push(prelude), wasi, if wasi { pkg.files.push(prelude) } else { [] }, trace_files, disabled)
           match retry {
             Ok(value) => value,
             Err(e) => {
@@ -733,10 +817,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = wasmgc.hex(bytes)
     }
     if key != "" && cached == "" && !data.contains("\0") {
-      let marker = if backend == "wasm" && translated { "host\0" } else { "" }
+      let marker = if wasi && translated { "host\0" } else { "" }
       await incremental.write(key, marker + data + "\0" + map)
     }
-    return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if backend == "wasm-gc" && action == "run" { core_json.source_list(pkg.files) } else { "" }].concat(argv))
+    return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if backend == "wasm-gc" && action == "run" { core_json.source_list(pkg.files) } else if timeout > 0 { timeout.to_string() } else { "" }].concat(argv))
   }
   if prefix == "" { prefix = parent(out) + ".shiki" }
   let mut request = cached
@@ -751,13 +835,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Err(d) if d.code == "SHK-E002" => return Err(problem(resolve.Problem { code: "SHK-B001", ..d })),
         Err(d) => return Err(problem(d)),
       }
-    } else { match if backend == "native" { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
+    } else { match if backend == "native" || device { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
       Ok(p) => Ok(p),
       Err(d) if needs_prelude(d) => {
         let prelude = await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE
         files = pkg.files.push(("<prelude>", prelude))
         let sources = pkg.sources.push(("<prelude>", prelude))
-        if backend == "native" { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) }
+        if backend == "native" || device { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) }
       },
       Err(d) => Err(d),
     }
@@ -767,13 +851,30 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) if bootstrap => return Err(problem(d)),
       Err(d) => {
         // ADR 0310: only before execution, never retry a user process.
-        if await handoff(d, pkg) {
+        if !device && (await handoff(d, pkg)) {
           return Ok(())
         }
         return Err(diagnostic(d, pkg.files, entry, json))
       },
     }
+    if webgpu {
+      let report = fn(d: resolve.Problem) { diagnostic(d, files, entry, json) }
+      let p = core_opt.optimize(program, disabled).map_err(report)?
+      let (bytes, host) = if backend == "js" {
+        ([], core_js.web_program(p).map_err(report)?)
+      } else {
+        wasmgc.web_program(p).map_err(report)?
+      }
+      return await service("\0webgpu", [backend, out, wasmgc.hex(bytes), host, json.to_string(), pipeline])
+    }
+    let program = if backend == "gpu" { core_opt.gpu(program, disabled).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })? } else { program }
     request = if emit == "core" { "" } else if emit == "core-json" { core_json.request(program, files, bootstrap) } else { core_bin.request(program, files, bootstrap) }
+    if backend == "gpu" {
+      if action == "build" {
+        return await link.gpu(request, out, cc, target, prefix, json, pipeline)
+      }
+      return await service("\0gpu", [request, action, out, json.to_string(), pipeline])
+    }
     if backend == "jit" {
       return await service("\0jit", [request, json.to_string()])
     }

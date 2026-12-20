@@ -270,6 +270,7 @@ pub fn reactor() -> io::Result<Vec<u8>> {
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/wasm32-wasip1/release/shiki_providers.wasm"
     ))
+    .map_err(|e| io::Error::other(format!("cannot read shiki_providers.wasm: {e}")))
 }
 pub fn native() -> io::Result<Vec<u8>> {
     #[cfg(shiki_providers)]

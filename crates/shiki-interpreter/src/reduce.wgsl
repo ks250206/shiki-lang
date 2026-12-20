@@ -26,5 +26,3 @@ fn kernel(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
     let row = group.x + group.y * 65535u;
     let start = row * width;
     if (start >= arrayLength(&a)) { return; }
-    // BODY
-}

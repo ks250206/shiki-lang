@@ -212,7 +212,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
             let check = match target {
                 "native" => policy::native_policy(path, target),
-                "wasm" => wasi_policy::arguments(path).map(drop),
+                "wasm" | "wasip2" => wasi_policy::snapshot(path, target == "wasip2").map(drop),
                 _ => shiki_interpreter::Policy::load(path)
                     .map(|_| ())
                     .map_err(|e| {
@@ -237,6 +237,17 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             result
         }
         "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
+        "Process.spawn" if arg(0)? == "\0component-layout" => {
+            let mut result = status(true);
+            result[1] = component::layout(arg(2)?)?;
+            result
+        }
+        "Process.spawn" if arg(0)? == "\0component" => {
+            let mut result = status(true);
+            result[1] =
+                component::publish_library(arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)? == "true")?;
+            result
+        }
         "Process.spawn" if arg(0)? == "\0artifact" => artifact(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0cache" => {
             vec![
@@ -249,6 +260,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let code = crate::emit_binary(Path::new(arg(2)?), arg(3)?.as_bytes());
             vec![code.to_string(), String::new(), String::new()]
         }
+        "Process.spawn" if arg(0)? == "\0webgpu" => webgpu::artifact(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0core-bench" => gpu::bench_service(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0gpu" => gpu_service(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0gpu-science" => science_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0jit" => execute_jit(arg(2)?, arg(3)? == "true")?,
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
@@ -293,6 +308,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0parallel-prelude" => {
             vec![shiki_interpreter::ir::prelude::PARALLEL.into()]
+        }
+        "Fs.read_text" if arg(0)? == "\0iterator-prelude" => {
+            vec![component::collection_prelude(false)]
+        }
+        "Fs.read_text" if arg(0)? == "\0library-prelude" => {
+            vec![component::collection_prelude(true)]
         }
         "Fs.read_text" if arg(0)? == "\0prelude" => vec![PRELUDE.into()],
         "Fs.read_text" => vec![fs::read_to_string(arg(0)?)?],
@@ -382,7 +403,8 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     } else {
                         flag.strip_prefix("--target=")
                     };
-                    targets.is_some_and(|list| list.split(',').any(|t| t == "wasm"))
+                    targets
+                        .is_some_and(|list| list.split(',').any(|t| matches!(t, "wasm" | "wasip2")))
                 })
             {
                 command.env("SHIKI_STAGE2_BIN", std::env::current_exe()?);
@@ -715,10 +737,14 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     ))
 }
 
+#[path = "interop/wasm.rs"]
+pub mod component;
 #[path = "backend/policy.rs"]
 mod policy;
 #[path = "backend/wasi_policy.rs"]
 pub mod wasi_policy;
+#[path = "backend/wasip2.rs"]
+mod wasip2;
 
 fn diagnostic(
     code: &str,
@@ -792,6 +818,18 @@ fn fold_float_text(program: &mut crate::ir::Program<crate::ir::core::Function>) 
     }
 }
 
+#[path = "gpu_core.rs"]
+mod gpu;
+#[cfg(feature = "gpu")]
+#[path = "gpu_link.rs"]
+mod gpu_link;
+#[path = "webgpu.rs"]
+mod webgpu;
+pub use gpu::sample_core;
+#[cfg(feature = "gpu")]
+pub use gpu::{gpu_core, gpu_science};
+use gpu::{gpu_service, science_service};
+
 fn execute_jit(request: &str, json: bool) -> io::Result<Vec<String>> {
     let mut input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
     if !shiki_rt::check_abi(input.abi)
@@ -842,9 +880,29 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.persist(path)?;
     Ok(())
 }
+pub const WASIP2: &str = "wasm32-wasip2";
+
+pub fn build_record(backend: &str, target: &str, sha256: String) -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1, "abiVersion": shiki_interpreter::ABI_VERSION,
+        "compilerVersion": env!("CARGO_PKG_VERSION"), "backend": backend,
+        "target": target, "features": [], "sha256": sha256
+    })
+}
+
+// Stage 0 benchmarks launch a published component in a separate process.
+pub fn configure_wasi_network(
+    command: &mut std::process::Command,
+    hex: &str,
+    grants: &wasi_policy::Network,
+) -> io::Result<()> {
+    wasip2::Services::inspect(&decode_hex(hex)?)?.configure(command, grants);
+    Ok(())
+}
+
 pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
     use std::process::Command;
-    let [target, out, data, map, policy, json, sources, argv @ ..] = flags else {
+    let [target, out, data, map, policy, json, options, argv @ ..] = flags else {
         return Err(io::Error::other("invalid artifact request"));
     };
     let dir = tempfile::tempdir()?;
@@ -879,16 +937,23 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             }
             command.arg("--").args(argv);
         }
-        "wasm-gc" | "wasm" => {
-            let bytes = data
-                .as_bytes()
-                .chunks(2)
-                .map(|b| match b {
-                    [a, b] => Ok(((digit(*a)? << 4) | digit(*b)?) as u8),
-                    _ => Err(io::Error::other("odd wasm hex length")),
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let bytes = if *target == "wasm" {
+        "wasm-gc" | "wasm" | "wasip2" => {
+            let bytes = decode_hex(data)?;
+            let ((args, env), network) =
+                wasi_policy::snapshot(policy, *target == "wasip2").map_err(io::Error::other)?;
+            let services = wasip2::Services::inspect(&bytes)?;
+            if *target == "wasm" && services.required() {
+                // Preview 1 shares the direct emitter. Let its existing host
+                // checker report the unsupported operation at the call site.
+                if invoke("Fs.read_text", &["\0host-backend"]).is_ok() {
+                    return Ok(status(true));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SHK-B001 WASI network operations require --target wasip2",
+                ));
+            }
+            let bytes = if matches!(*target, "wasm" | "wasip2") {
                 // A rejected direct module must never reach Wasmtime or be
                 // published. Request host lowering before any guest executes.
                 if !crate::provider_link::imports_providers(&bytes)?
@@ -899,11 +964,16 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
-                crate::provider_link::link(bytes, crate::provider_link::reactor)?
+                let linked = crate::provider_link::link(bytes, crate::provider_link::reactor)?;
+                if *target == "wasip2" {
+                    wasip2::encode(&linked, run, &services, &network)?
+                } else {
+                    linked
+                }
             } else {
                 bytes
             };
-            if *target == "wasm" {
+            if matches!(*target, "wasm" | "wasip2") {
                 command = Command::new("wasmtime");
                 command.env_remove("SHIKI_STAGE2_HANDOFF");
                 command.args([
@@ -914,13 +984,20 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
                 ]);
                 command.args(wasi_debug_args());
+                if *target == "wasip2" && run {
+                    command.args(["-S", "cli-exit-with-code=y"]);
+                    if !options.is_empty() {
+                        let ms = options.parse::<u32>().map_err(io::Error::other)?;
+                        command.arg("-W").arg(format!("timeout={ms}ms"));
+                    }
+                }
                 if json {
                     command.arg("--env=SHIKI_DIAGNOSTIC_FORMAT=json");
                 }
-                if !policy.is_empty() {
-                    let (args, env) = wasi_policy::arguments(policy).map_err(io::Error::other)?;
-                    command.args(args).envs(env);
+                if *target == "wasip2" {
+                    services.configure(&mut command, &network);
                 }
+                command.args(args).envs(env);
                 command
                     .arg(&output)
                     .args(argv)
@@ -947,7 +1024,15 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
                     .arg(root.join("trap.json"))
                     .arg(std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_default());
             }
-            publish(&output, &bytes)?;
+            publish(&output, &bytes)
+                .map_err(|e| io::Error::other(format!("cannot write {}: {e}", output.display())))?;
+            if !run && json && *target == "wasip2" {
+                use sha2::{Digest, Sha256};
+                let record = build_record(target, WASIP2, format!("{:x}", Sha256::digest(&bytes)));
+                let mut result = status(true);
+                result[1] = format!("{record}\n");
+                return Ok(result);
+            }
         }
         _ => return Err(io::Error::other("unknown target")),
     }
@@ -962,10 +1047,10 @@ pub fn artifact(flags: &[&str]) -> io::Result<Vec<String>> {
             .first()
             .ok_or_else(|| io::Error::other("invalid WasmGC trap report"))?;
         result[0] = "1".into();
-        let files: Vec<(String, String)> = if sources.is_empty() {
+        let files: Vec<(String, String)> = if options.is_empty() {
             vec![]
         } else {
-            serde_json::from_str(sources)?
+            serde_json::from_str(options)?
         };
         let (path, text) = files.get(*file).cloned().unwrap_or_default();
         if json {
@@ -988,7 +1073,16 @@ fn digit(b: u8) -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("invalid wasm hex"))
 }
 fn live(command: &mut std::process::Command) -> io::Result<Vec<String>> {
-    let code = command.status()?.code().unwrap_or(1);
+    let code = command
+        .status()
+        .map_err(|e| {
+            io::Error::other(format!(
+                "cannot run {}: {e}",
+                command.get_program().to_string_lossy()
+            ))
+        })?
+        .code()
+        .unwrap_or(1);
     Ok(vec![code.to_string(), String::new(), String::new()])
 }
 
@@ -1055,4 +1149,14 @@ pub(crate) fn js_runtime() -> String {
         "backend/javascript/fmath.mjs"
     )));
     s
+}
+
+fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
+    data.as_bytes()
+        .chunks(2)
+        .map(|b| match b {
+            [a, b] => Ok(((digit(*a)? << 4) | digit(*b)?) as u8),
+            _ => Err(io::Error::other("odd wasm hex length")),
+        })
+        .collect::<io::Result<Vec<_>>>()
 }

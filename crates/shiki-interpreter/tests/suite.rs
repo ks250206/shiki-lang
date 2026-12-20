@@ -14,8 +14,6 @@ mod ai_services;
 mod array_growth;
 #[path = "audio.rs"]
 mod audio;
-#[path = "autodiff.rs"]
-mod autodiff;
 #[path = "basics.rs"]
 mod basics;
 #[path = "bigfloat.rs"]

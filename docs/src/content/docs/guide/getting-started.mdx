@@ -5,7 +5,7 @@ description: Shiki のインストール、shiki new によるプロジェクト
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
-配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。WIT・コンポーネント・ブラウザ用ライブラリもオフラインで生成できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
 
 このページでは、Shiki プロジェクトの立ち上げから日々の開発・テスト・静的検証・マルチターゲットビルド・配布までの **ツールチェーン全体** を 1 ページで網羅します。
 
@@ -37,7 +37,6 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
    | :--- | :--- | :--- |
    | C コンパイラとリンカ | ネイティブ実行ファイル | GCC または Clang と OS の SDK |
    | Wasmtime 51 以降 | WASI の実行 | [Wasmtime](https://wasmtime.dev/) |
-   | `wasm32-unknown-unknown` | `--target browser` / `--target component` | `rustup target add wasm32-unknown-unknown` |
    | `node` (v24.2+) | `--target js` の実行・WASM 検証 | [nodejs.org](https://nodejs.org/) |
    | `z3` / `cvc5` | `shiki prove`・`shiki check --profile strict`（契約の静的証明） | `apt install z3` / `brew install z3` |
 
@@ -211,7 +210,6 @@ Shiki は同一ソースコードを **6 つの実行・配布形態** と **他
   </TabItem>
   <TabItem label="ブラウザ / Wasm Component">
     ```sh
-    rustup target add wasm32-unknown-unknown
     shiki build src/lib.shiki --target browser -o dist/web.mjs
     shiki build src/lib.shiki --target component -o dist/api.component.wasm
     shiki build src/lib.shiki --target wit -o dist/api.wit

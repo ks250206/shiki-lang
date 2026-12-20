@@ -230,8 +230,8 @@ CORE_UNSUPPORTED_PROBE = (
     '}\r\n'
 )
 
-# A Phase 1b-shaped program (if, checked +, direct call) used by the fallback self-test; the F64
-# comparison keeps it outside the Core subset, so the interpreter still reports it unsupported.
+# A Phase 1b-shaped program (if, checked +, direct call) used by the fallback self-test; format
+# keeps it outside the Core interpreter now that it also supports F64 comparisons.
 FALLBACK_SELF_TEST_CASE = CoreCase(
     name="self-test-if-add-call",
     text=(
@@ -239,7 +239,7 @@ FALLBACK_SELF_TEST_CASE = CoreCase(
         '  x + 1\r\n'
         '}\r\n'
         'fn main() effects { Console } {\r\n'
-        '  println(if add_one(1) == 2 && 0.5 < 1.0 { add_one(40) } else { 0 })\r\n'
+        '  println(format("{}", if add_one(1) == 2 && 0.5 < 1.0 { add_one(40) } else { 0 }))\r\n'
         '}\r\n'
     ),
     stdout=b"41\n",
@@ -1077,7 +1077,7 @@ def migrate(cli, previous, work, expected):
     return {"previous": version, "lockSha256": digest(lock), "artifacts": artifacts}
 
 
-def direct_backends(cli, work):
+def direct_backends(cli, work, selected=None):
     """ADR 0312. No trace or --pipeline flags, which select the Stage 0 driver."""
     source = work / "direct.shiki"
     program, expected = oracle()
@@ -1095,13 +1095,23 @@ def direct_backends(cli, work):
     results = {}
     for case in cases:
         source.write_bytes(case.text.encode())
-        for target in case.targets:
-            if target == "wasm":
-                module = work / (case.name + ".wasm")
+        # Both WASI formats must run as standalone artifacts. Preserve the
+        # historical --pipeline route ledger, which includes legacy runners.
+        targets = [*case.targets, "wasip2"] if "wasm" in case.targets else case.targets
+        if selected:
+            targets = [t for t in targets if t == selected]
+        for target in targets:
+            if target in ("wasm", "wasip2"):
+                module = work / f"{case.name}.{target}.wasm"
                 run(cli, "build", source.name, "--target", target, "-o", module.name, cwd=work)
                 binary = module.read_bytes()
-                require(binary.startswith(b"\0asm") and b"wasi_snapshot_preview1" in binary
-                        and b"shiki_abi_version" not in binary, f"{case.name}: expected direct Preview 1")
+                if target == "wasip2":
+                    require(binary.startswith(b"\0asm\x0d\0\x01\0")
+                            and b"wasi:cli/run@0.2." in binary,
+                            f"{case.name}: expected WASI 0.2 command component")
+                else:
+                    require(binary.startswith(b"\0asm") and b"wasi_snapshot_preview1" in binary
+                            and b"shiki_abi_version" not in binary, f"{case.name}: expected direct Preview 1")
                 out = run("wasmtime", "run", "-W", "gc=y,function-references=y,exceptions=y",
                           "--env=SHIKI_DIAGNOSTIC_FORMAT=json", module.name, status=case.status, cwd=work)
             else:
@@ -1116,7 +1126,7 @@ def direct_backends(cli, work):
                     "file": source.name, "startByte": start, "endByte": end}, diagnostic)
             else:
                 require(not out.stderr, out.stderr)
-        results[case.name] = case.targets
+        results[case.name] = targets
     return results
 
 
@@ -1124,6 +1134,8 @@ def main():
     os.environ.update(RUSTC="/nonexistent/rustc", CARGO="/nonexistent/cargo")
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, default=ROOT / "target/release/shiki")
+    parser.add_argument("--target", choices=[*ALL_TARGETS, "wasip2"],
+                        help="Limit direct conformance to one target.")
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--development", type=Path)
     parser.add_argument("--backends-only", action="store_true",
@@ -1131,11 +1143,13 @@ def main():
     parser.add_argument("--failure-artifacts", type=Path, default=DEFAULT_FAILURE_ARTIFACTS,
                         help="Where a failing Core case leaves its minimal .shiki input (ADR 0262).")
     args = parser.parse_args()
+    if args.target and (args.backends_only or args.previous or args.development):
+        parser.error("--target applies to direct conformance only")
     cli = args.cli.resolve()
     artifacts = args.failure_artifacts.resolve()
     if not args.backends_only and args.previous is None and args.development is None:
         with tempfile.TemporaryDirectory() as tmp:
-            results = direct_backends(cli, Path(tmp))
+            results = direct_backends(cli, Path(tmp), args.target)
         print(json.dumps({"schemaVersion": 1, "status": "passed", "direct": results}, indent=2))
         return
     if args.backends_only:

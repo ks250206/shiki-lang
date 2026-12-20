@@ -109,9 +109,13 @@ import std.bench
 shiki bench main.shiki --filter lookup --target interpreter,jit --format json > base.json
 shiki bench main.shiki --target interpreter,jit --baseline base.json
 shiki bench main.shiki --target native --warmup 5 --iterations 100
+shiki bench benchmarks/gpu/mlp.shiki --target gpu
+shiki bench benchmarks/gpu/chain.shiki --target cpu,gpu --format json
 ```
 
-Stage 1/2 は既定で native を同一プロセス内で反復します。他のターゲットや比較には Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。
+v0.8.0 の `cpu` は CPU 上の Core VM を指定します。GPU 対応の Stage 2 CLI では `gpu` と `cpu,gpu` をオフラインで測定できます。結果を `bench.black_box` に渡すだけでも、各反復の終了時に GPU の完了を待ちます。`SHIKI_OPT_DISABLE=tensor_fusion` で融合を無効化できます。比較には全対象が扱えるコードを使ってください。GPU アダプタがなければ `SHK-B002` を返します。
+
+Stage 1/2 は既定で native を同一プロセス内で反復します。単体の Stage では native、cpu、gpu、cpu と gpu の比較以外に Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。
 
 ## 使用中のコンパイラを確認する
 

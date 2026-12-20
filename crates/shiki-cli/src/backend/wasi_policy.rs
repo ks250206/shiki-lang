@@ -2,6 +2,7 @@
 use serde::Deserialize;
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -11,10 +12,16 @@ struct Grants {
     files: Option<Files>,
     read_root: Option<PathBuf>,
     create_root: Option<PathBuf>,
+    #[serde(alias = "write_root")]
     modify_root: Option<PathBuf>,
+    #[serde(alias = "env")]
     environment: Vec<String>,
     clock: bool,
     random: bool,
+    network: Vec<SocketAddr>,
+    dns: Vec<String>,
+    udp: Vec<Datagrams>,
+    http: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,11 +30,151 @@ struct Files {
     allow: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Datagrams {
+    bind: SocketAddr,
+    peers: Vec<SocketAddr>,
+}
+
+#[derive(Default)]
+pub struct Network {
+    // Only validated, non-secret destination names and numeric addresses.
+    pub records: Vec<u8>,
+    pub sockets: bool,
+    pub dns: bool,
+    // Proxies have no CLI environment. Only these two grants and the
+    // destination records are carried into the component.
+    pub proxy_random: bool,
+    pub proxy_clock: bool,
+}
+
+impl Network {
+    fn add(&mut self, kind: u32, owner: u32, name: &str, address: Option<SocketAddr>, id: u32) {
+        // See network.wat. Fixed prefix followed by padded UTF-8. Numeric
+        // addresses are stored in host-independent Canonical ABI order.
+        let size = (48 + name.len()).next_multiple_of(8);
+        let mut entry = vec![0; size];
+        for (i, n) in [kind, owner, name.len() as u32, size as u32]
+            .into_iter()
+            .enumerate()
+        {
+            entry[4 * i..4 * i + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        if let Some(addr) = address {
+            entry[16] = u8::from(addr.is_ipv6());
+            entry[20..22].copy_from_slice(&addr.port().to_le_bytes());
+            match addr {
+                SocketAddr::V4(v4) => entry[24..28].copy_from_slice(&v4.ip().octets()),
+                SocketAddr::V6(v6) => {
+                    for (i, part) in v6.ip().segments().iter().enumerate() {
+                        entry[24 + 2 * i..26 + 2 * i].copy_from_slice(&part.to_le_bytes());
+                    }
+                    entry[40..44].copy_from_slice(&v6.scope_id().to_le_bytes());
+                }
+            }
+        }
+        entry[44..48].copy_from_slice(&id.to_le_bytes());
+        entry[48..48 + name.len()].copy_from_slice(name.as_bytes());
+        self.records.extend(entry);
+    }
+}
+
+fn hostname(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn destinations(g: &Grants) -> Result<Network, String> {
+    let mut net = Network {
+        sockets: !g.network.is_empty() || !g.udp.is_empty(),
+        dns: !g.dns.is_empty(),
+        proxy_random: g.random,
+        proxy_clock: g.clock,
+        ..Default::default()
+    };
+    for addr in &g.network {
+        if addr.port() == 0 {
+            return Err("invalid policy: network requires a nonzero port".into());
+        }
+        net.add(1, 0, &addr.to_string(), Some(*addr), 0);
+    }
+    for name in &g.dns {
+        if !hostname(name) {
+            return Err("invalid policy: invalid DNS name".into());
+        }
+        net.add(2, 0, name, None, 0);
+    }
+    for (index, rule) in g.udp.iter().enumerate() {
+        let id = index as u32 + 1;
+        if rule.bind.ip().is_multicast()
+            || rule.bind.ip() == std::net::Ipv4Addr::BROADCAST
+            || rule.peers.is_empty()
+            || g.udp[..index].iter().any(|r| r.bind == rule.bind)
+        {
+            return Err(
+                "invalid policy: expected a unique UDP bind address and at least one peer".into(),
+            );
+        }
+        net.add(3, 0, &rule.bind.to_string(), Some(rule.bind), id);
+        for (i, addr) in rule.peers.iter().enumerate() {
+            if addr.port() == 0
+                || addr.ip().is_unspecified()
+                || addr.ip().is_multicast()
+                || addr.ip() == std::net::Ipv4Addr::BROADCAST
+                || rule.peers[..i].contains(addr)
+            {
+                return Err(
+                    "invalid policy: expected unique unicast UDP peers with nonzero ports".into(),
+                );
+            }
+            net.add(4, id, &addr.to_string(), Some(*addr), 0);
+        }
+    }
+    for authority in &g.http {
+        if !authority.rsplit_once(':').is_some_and(|(name, port)| {
+            hostname(name)
+                && port
+                    .parse::<u16>()
+                    .is_ok_and(|p| p != 0 && p.to_string() == port)
+        }) {
+            return Err("invalid policy: expected an HTTP host:port".into());
+        }
+        net.add(5, 0, authority, None, 0);
+    }
+    Ok(net)
+}
+
 type Arguments = (Vec<String>, Vec<(String, String)>);
 pub fn arguments(path: &str) -> Result<Arguments, String> {
+    snapshot(path, true).map(|(args, _)| args)
+}
+
+pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), String> {
+    if path.is_empty() {
+        return Ok((
+            Default::default(),
+            Network {
+                proxy_random: true,
+                proxy_clock: true,
+                ..Default::default()
+            },
+        ));
+    }
     let bytes = fs::read(path).map_err(|e| format!("cannot read policy: {e}"))?;
     let grants: Grants =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid policy: {e}"))?;
+    let network = destinations(&grants)?;
+    if !component && !network.records.is_empty() {
+        return Err("invalid policy: network requires --target wasip2".into());
+    }
     let base = Path::new(path).parent().unwrap_or(Path::new("."));
     let mut roots = [grants.read_root, grants.create_root, grants.modify_root];
     let names = ["read", "create", "modify"];
@@ -91,5 +238,5 @@ pub fn arguments(path: &str) -> Result<Arguments, String> {
     if grants.random {
         args.push("--env=SHIKI_WASI_RANDOM=1".into());
     }
-    Ok((args, env))
+    Ok(((args, env), network))
 }

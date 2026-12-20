@@ -93,6 +93,7 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
 
 const HOST: &str = env!("SHIKI_TARGET");
 const WASI: &str = "wasm32-wasip1";
+use shiki_compiler::compiler_host::{WASIP2, build_record};
 
 fn metadata(path: &Path, backend: &str) -> Fallible<serde_json::Value> {
     let mut file = fs::File::open(path).map_err(io)?;
@@ -101,11 +102,16 @@ fn metadata(path: &Path, backend: &str) -> Fallible<serde_json::Value> {
     }
     let mut hash = Sha256::new();
     std::io::copy(&mut file, &mut hash).map_err(io)?;
-    Ok(
-        json!({"schemaVersion":1,"abiVersion":ABI_VERSION,"compilerVersion":env!("CARGO_PKG_VERSION"),
-        "backend":backend,"target":if backend=="wasm"{WASI}else{HOST},"features":[],
-        "sha256":format!("{:x}",hash.finalize())}),
-    )
+    let target = match backend {
+        "wasm" => WASI,
+        "wasip2" => WASIP2,
+        _ => HOST,
+    };
+    Ok(build_record(
+        backend,
+        target,
+        format!("{:x}", hash.finalize()),
+    ))
 }
 
 // The v0.9 development compiler introduced schema 1 with ABI 3.
@@ -153,7 +159,7 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
     let record = match args {
         [] => {
             json!({"schemaVersion":1,"abiVersion":ABI_VERSION,"compilerVersion":env!("CARGO_PKG_VERSION"),
-            "primaryPipeline":crate::frontend::primary(),"targets":{"native":HOST,"wasm":WASI},"wasmExports":["_start","shiki_abi_version"]})
+            "primaryPipeline":crate::frontend::primary(),"targets":{"native":HOST,"wasm":WASI,"wasip2":WASIP2},"wasip2Exports":["wasi:cli/run@0.2.0","wasi:http/incoming-handler@0.2.0"],"wasmExports":["_start","shiki_abi_version"]})
         }
         [artifact, "--metadata", path] | [artifact, "--metadata", path, "--compatible"] => {
             use std::io::Read;
@@ -165,8 +171,8 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
             let expected: serde_json::Value =
                 serde_json::from_reader(file.take(65537)).map_err(|e| err(e.to_string()))?;
             let backend = match expected["backend"].as_str() {
-                Some(b @ ("native" | "wasm")) => b,
-                _ => return Err(err("expected native or wasm metadata")),
+                Some(b @ ("native" | "wasm" | "wasip2")) => b,
+                _ => return Err(err("expected native, wasm or wasip2 metadata")),
             };
             let mut actual = metadata(Path::new(artifact), backend)?;
             if args.len() == 4
@@ -259,6 +265,7 @@ pub use policy::native_policy;
 pub fn compile(
     checked: &Checked<'_>,
     sources: &[(String, String)],
+    modules: &[String],
     wasi_entry: Option<&str>,
     run: bool,
     target: &str,
@@ -266,101 +273,81 @@ pub fn compile(
     input: &Path,
     json: bool,
     policy: Option<&str>,
+    timeout: Option<u32>,
     args: &[String],
 ) -> Fallible<u8> {
-    if matches!(target, "native" | "wasm") && crate::pipeline::use_runner() {
+    if matches!(target, "native" | "wasm" | "wasip2") && crate::pipeline::use_runner() {
         return Err(Diagnostic::new(
             "SHK-B001",
             Span::default(),
-            "runner requested",
+            if target == "wasip2" {
+                "wasip2 requires the direct Core pipeline"
+            } else {
+                "runner requested"
+            },
         ));
     }
     // Source checkouts can run the same direct emitter under Stage 0.
     // Packaged compilers always use the embedded Stage 2 entrypoint.
     let parallel_prelude =
         sources.len() == 2 && sources[1].1 == shiki_interpreter::ir::prelude::PARALLEL;
-    if target == "wasm" && (sources.len() == 1 || parallel_prelude) {
-        if crate::pipeline::native_core()
+    if target == "wasip2" || target == "wasm" && (sources.len() == 1 || parallel_prelude) {
+        if target == "wasm"
+            && crate::pipeline::native_core()
             && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
         {
             return Err(Diagnostic::new("SHK-B001", u.span, u.feature));
         }
-        use std::{io::Write, process::Stdio};
-        let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
-        if cfg!(shiki_embedded_stage2) || driver.is_file() {
-            let mut command = Command::new(std::env::current_exe().map_err(io)?);
-            #[cfg(shiki_embedded_stage2)]
-            command.env_remove("SHIKI_FRONTEND").arg("emit-wasi");
-            #[cfg(not(shiki_embedded_stage2))]
-            command.arg("run").arg(driver).args([
-                "--target",
-                "interpreter",
-                "--stdin",
-                "--",
-                "emit-wasi",
-            ]);
-            command.arg(&sources[0].0);
-            #[cfg(not(shiki_embedded_stage2))]
-            if parallel_prelude {
-                command.args(["--parallel-prelude", &sources[1].1]);
-            }
-            #[cfg(shiki_embedded_stage2)]
-            command.arg("--prelude");
-            let mut child = command
-                .env_remove("SHIKI_STAGE2_BIN")
-                .env_remove("SHIKI_PIPELINE")
-                .env_remove("SHIKI_PIPELINE_TRACE")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(io)?;
-            let sent = child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(wasi_entry.unwrap_or(&sources[0].1).as_bytes());
-            let result = child.wait_with_output().map_err(io)?;
-            if !result.status.success() {
-                return Err(Diagnostic::new(
-                    "SHK-B001",
-                    Span::default(),
-                    String::from_utf8_lossy(&result.stderr).trim().to_owned(),
-                ));
-            }
-            sent.map_err(io)?;
-            let hex =
-                std::str::from_utf8(&result.stdout).map_err(|_| err("invalid WASI output"))?;
+        if let Some(mut command) = source_emitter("emit-wasi")? {
+            let snapshot;
+            let input_text = if target == "wasip2" {
+                command.arg("--package");
+                snapshot = wasi_snapshot(sources, modules, true)?;
+                &snapshot
+            } else {
+                command.arg(&sources[0].0);
+                #[cfg(not(shiki_embedded_stage2))]
+                if parallel_prelude {
+                    command.args(["--parallel-prelude", &sources[1].1]);
+                }
+                #[cfg(shiki_embedded_stage2)]
+                command.arg("--prelude");
+                wasi_entry.unwrap_or(&sources[0].1)
+            };
+            let hex = emit_snapshot(command, input_text)?;
             let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
             if !run {
                 output_parent(&dest)?;
             }
             let path = dest.to_str().ok_or_else(|| err("invalid WASI path"))?;
+            let timeout = timeout.map(|ms| ms.to_string()).unwrap_or_default();
             let mut flags = vec![
-                "wasm",
+                target,
                 if run { "" } else { path },
-                hex,
+                &hex,
                 "",
                 policy.unwrap_or(""),
                 if json { "true" } else { "false" },
-                "",
+                &timeout,
             ];
             flags.extend(args.iter().map(String::as_str));
             let status = shiki_compiler::compiler_host::artifact(&flags).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::InvalidData {
                     Diagnostic::new("SHK-B001", Span::default(), e.to_string())
                 } else {
-                    output_error(&dest, e)
+                    io(e)
                 }
             })?;
             if !run {
-                if json {
-                    println!("{}", metadata(&dest, "wasm")?);
+                if json && target == "wasip2" {
+                    print!("{}", status[1]);
+                } else if json {
+                    println!("{}", metadata(&dest, target)?);
                 } else {
                     println!("{path}");
                 }
             }
-            crate::pipeline::enter_direct(if run { "run" } else { "build" }, "wasm");
+            crate::pipeline::enter_direct(if run { "run" } else { "build" }, target);
             return status[0].parse().map_err(|_| err("invalid WASI exit code"));
         }
     }
@@ -473,89 +460,162 @@ fn runtime_error_decodes_effect_and_cancellation_codes_278() {
 
 // The source-tree CLI can interpret the same WASI emitter as Stage 2.
 // Pass resolved source snapshots on stdin, without granting filesystem access.
-pub fn wasi_benchmark(
-    sources: &[(String, String)],
-    name: &str,
-    warmup: usize,
-    fixed: usize,
-) -> Fallible<(usize, Vec<u64>)> {
-    use std::{io::Write, process::Stdio};
-    let mut fields = Vec::new();
-    for (i, (path, text)) in sources.iter().enumerate() {
-        let module = if i == 0 {
-            "@".to_owned()
-        } else {
-            shiki_syntax::parse_syntax(text)?
-                .module
-                .ok_or_else(|| err("missing module name"))?
-        };
-        if text.contains('\0') {
-            return Err(err("invalid benchmark source"));
+pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
+    let mut command = Command::new(std::env::current_exe().map_err(io)?);
+    #[cfg(not(shiki_embedded_stage2))]
+    {
+        let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
+        if !driver.is_file() {
+            return Ok(None);
         }
-        fields.extend([module, path.clone(), text.clone()]);
+        command
+            .arg("run")
+            .arg(driver)
+            .args(["--target", "interpreter", "--stdin", "--"]);
     }
-    let mut child = Command::new(std::env::current_exe().map_err(io)?)
-        .arg("run")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../compiler/main.shiki"
-        ))
-        .args([
-            "--target",
-            "interpreter",
-            "--stdin",
-            "--",
-            "emit-wasi",
-            "--bench",
-            name,
-        ])
-        .arg(warmup.to_string())
-        .arg(fixed.to_string())
+    command
+        .arg(stage)
+        .env_remove("SHIKI_FRONTEND")
+        .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_PIPELINE")
+        .env_remove("SHIKI_PIPELINE_TRACE");
+    Ok(Some(command))
+}
+
+pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
+    use std::{io::Write, process::Stdio};
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(io)?;
-    let sent = child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(fields.join("\0").as_bytes());
+    let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let result = child.wait_with_output().map_err(io)?;
     if !result.status.success() {
-        return Err(err(String::from_utf8_lossy(&result.stderr)));
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+        ));
     }
     sent.map_err(io)?;
-    let hex = std::str::from_utf8(&result.stdout).map_err(|_| err("invalid WASI output"))?;
+    String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))
+}
+
+fn wasi_snapshot(
+    sources: &[(String, String)],
+    keys: &[String],
+    providers: bool,
+) -> Fallible<String> {
+    use shiki_compiler::compiler_host::provider_source;
+    let mut fields = Vec::new();
+    let mut modules = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    // Skip synthetic modules appended by the host after package resolution.
+    // The direct emitter installs its own prelude below.
+    for (key, (path, text)) in keys.iter().zip(sources) {
+        let (module, local) = key.split_once('\0').unwrap_or((key, ""));
+        let module = module.to_owned();
+        if text.contains('\0') {
+            return Err(err("invalid WASI source"));
+        }
+        if providers && provider_source(&module).is_some() {
+            pending.push(module);
+            continue;
+        }
+        modules.insert(module.clone());
+        fields.extend([module, local.to_owned(), path.clone(), text.clone()]);
+    }
+    // Provider facades can add imports (notably std.wire) that were absent
+    // from the original library. Send each dependency exactly once.
+    while let Some(module) = pending.pop() {
+        if !modules.insert(module.clone()) {
+            continue;
+        }
+        let text = provider_source(&module).ok_or_else(|| err("missing WASI provider module"))?;
+        pending.extend(
+            shiki_syntax::parse_imports(text)?
+                .into_iter()
+                .map(|i| i.path),
+        );
+        fields.extend([
+            module.clone(),
+            String::new(),
+            format!("{module}.shiki"),
+            text.to_owned(),
+        ]);
+    }
+    if providers {
+        fields.extend([
+            "<prelude>".into(),
+            String::new(),
+            "<prelude>".into(),
+            shiki_compiler::compiler_host::PRELUDE.into(),
+        ]);
+    }
+    Ok(fields.join("\0"))
+}
+
+pub fn wasi_benchmark(
+    modules: &[String],
+    sources: &[(String, String)],
+    target: &str,
+    policy: Option<&str>,
+    name: &str,
+    warmup: usize,
+    fixed: usize,
+) -> Fallible<(usize, Vec<u64>)> {
+    let snapshot = wasi_snapshot(sources, modules, target == "wasip2")?;
+    let mut command =
+        source_emitter("emit-wasi")?.ok_or_else(|| err("WASI emitter unavailable"))?;
+    command
+        .args(["--bench", name])
+        .arg(warmup.to_string())
+        .arg(fixed.to_string());
+    let hex = emit_snapshot(command, &snapshot)?;
     let dir = tempfile::tempdir().map_err(io)?;
     let guest = dir.path().join("bench.wasm");
     shiki_compiler::compiler_host::artifact(&[
-        "wasm",
+        target,
         guest.to_str().ok_or_else(|| err("invalid WASI path"))?,
-        hex,
+        &hex,
         "",
-        "",
+        policy.unwrap_or(""),
         "false",
         "",
     ])
     .map_err(io)?;
-    let output = Command::new("wasmtime")
-        .args([
-            "run",
-            "-C",
-            "cache=n",
-            "-W",
-            "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
-        ])
-        .args(shiki_compiler::compiler_host::wasi_debug_args())
-        .arg(guest)
-        .output()
-        .map_err(io)?;
+    let mut runner = Command::new("wasmtime");
+    runner.args([
+        "run",
+        "-C",
+        "cache=n",
+        "-W",
+        "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+    ]);
+    runner.args(shiki_compiler::compiler_host::wasi_debug_args());
+    let ((args, env), grants) = shiki_compiler::compiler_host::wasi_policy::snapshot(
+        policy.unwrap_or(""),
+        target == "wasip2",
+    )
+    .map_err(err)?;
+    if target == "wasip2" {
+        shiki_compiler::compiler_host::configure_wasi_network(&mut runner, &hex, &grants)
+            .map_err(io)?;
+    }
+    runner.args(args).envs(env);
+    let output = runner.arg(guest).output().map_err(io)?;
     if !output.status.success() {
         return Err(err(String::from_utf8_lossy(&output.stderr)));
     }
-    let (n, samples): (usize, Vec<u64>) =
-        serde_json::from_slice(&output.stdout).map_err(|e| err(e.to_string()))?;
+    let (n, samples): (usize, Vec<u64>) = serde_json::from_str(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or(""),
+    )
+    .map_err(|e| err(e.to_string()))?;
     if n == 0 || samples.len() != 10 {
         return Err(err("invalid WASI benchmark samples"));
     }

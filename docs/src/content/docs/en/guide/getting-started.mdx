@@ -5,7 +5,7 @@ description: Install Shiki, scaffold apps and libraries with shiki new, configur
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
-Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. You can also build WIT, Component Model and browser libraries offline. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
 
 This guide walks through installing Shiki, creating a project, managing dependencies and module visibility, using the full developer toolchain, and compiling to every supported target.
 
@@ -35,7 +35,6 @@ This guide walks through installing Shiki, creating a project, managing dependen
    | :--- | :--- | :--- |
    | C compiler and linker | Native executables | GCC or Clang and the platform SDK |
    | Wasmtime 51+ | Run WASI programs | [Wasmtime](https://wasmtime.dev/) |
-   | `wasm32-unknown-unknown` | `--target browser`, `--target component` | `rustup target add wasm32-unknown-unknown` |
    | `node` (v24.2+) | `--target js` execution & Wasm validation | [nodejs.org](https://nodejs.org/) |
    | `z3` / `cvc5` | `shiki prove`, `shiki check --profile strict` | `apt install z3` / `brew install z3` |
 
@@ -199,7 +198,6 @@ See the [Target & Environment Support Matrix](../../reference/targets/) for per-
   </TabItem>
   <TabItem label="Browser / Component">
     ```sh
-    rustup target add wasm32-unknown-unknown
     shiki build src/lib.shiki --target browser -o dist/web.mjs
     shiki build src/lib.shiki --target component -o dist/api.component.wasm
     shiki build src/lib.shiki --target wit -o dist/api.wit

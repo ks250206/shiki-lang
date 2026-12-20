@@ -51,11 +51,14 @@ use super::{
     Access, FieldRef, Kind, Make, Op, Poll, Slot, StepExit, Tables, UNIT, Value, execute_ops_from,
     get, put,
 };
+use crate::ir::intrinsic::Intrinsic;
+use crate::ir::scientific;
 use crate::ir::{
     AdtId, FnId, IrTy, Literal, Program, Shape, Unsupported, ValueId, Verified,
     core::{self as c, Callee, Compare, Edge, Exit},
 };
 use crate::value::{RecordLayout, Tag};
+mod primitives;
 use shiki_syntax::{Diagnostic, Fallible, Literal as Lit, Span};
 use std::sync::Arc;
 
@@ -72,6 +75,15 @@ pub(crate) struct CoreVm {
 
 /// What an [`Op::Host`] does.
 enum Host {
+    FloatCompare(Compare, usize, usize, usize),
+    Primitive {
+        op: Intrinsic,
+        args: Vec<Slot>,
+        dst: Slot,
+        ty: IrTy,
+        codec: Option<Box<crate::codec::Shape>>,
+        span: Span,
+    },
     /// `print`/`println`/`eprintln` of the value in register `reg`.
     Write {
         stderr: bool,
@@ -90,8 +102,9 @@ enum Host {
 
 /// The runtime trap codes a Core `trap` exit may raise.
 /// `SHK-R011` is a failed async main result (ADR 0114, 0289).
-const TRAP_CODES: [&str; 7] = [
-    "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R011",
+const TRAP_CODES: [&str; 9] = [
+    "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007", "SHK-R011",
+    "SHK-R012",
 ];
 
 /// Where `Console` text goes: `(to_stderr, text)`.
@@ -283,7 +296,7 @@ fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Ki
             register(p, r, span)?;
             Ok(Some(Kind::Int))
         }
-        IrTy::String | IrTy::StrView => Ok(None),
+        IrTy::F64 | IrTy::Tensor(..) | IrTy::String | IrTy::StrView => Ok(None),
         IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span).map(|_| None),
         IrTy::Adt(id, args) if id.0 < p.adts.len() => {
             for a in args {
@@ -299,7 +312,16 @@ fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Ki
 /// Bool, the sequences themselves and ADT values.
 fn element(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupported> {
     match ty {
-        IrTy::Int | IrTy::Bool | IrTy::Char | IrTy::String | IrTy::StrView => Ok(()),
+        IrTy::F64
+        | IrTy::Tensor(..)
+        | IrTy::Int
+        | IrTy::Bool
+        | IrTy::Char
+        | IrTy::String
+        | IrTy::StrView => Ok(()),
+        // WgIter stores its next/back closures. The word is an index in
+        // this run's environment arena and never crosses a host boundary.
+        IrTy::Function(..) => register(p, ty, span).map(|_| ()),
         IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span),
         IrTy::Adt(..) => register(p, ty, span).map(|_| ()),
         _ => Err(unsupported(span, "type")),
@@ -307,7 +329,7 @@ fn element(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupp
 }
 
 /// Types an ADT field or payload may have: element types and Unit. Words
-/// that are not the evaluator's values (functions, environments and trait
+/// that are not the evaluator's values (environments and trait
 /// objects) cannot be stored in one.
 fn stored(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupported> {
     match ty {
@@ -323,7 +345,13 @@ fn stored(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsuppo
 fn is_value_reg(ty: &IrTy) -> bool {
     matches!(
         ty,
-        IrTy::Adt(..) | IrTy::String | IrTy::Array(_) | IrTy::Slice(_) | IrTy::StrView
+        IrTy::F64
+            | IrTy::Tensor(..)
+            | IrTy::Adt(..)
+            | IrTy::String
+            | IrTy::Array(_)
+            | IrTy::Slice(_)
+            | IrTy::StrView
     )
 }
 
@@ -354,7 +382,6 @@ fn bits(l: Literal) -> u64 {
         Literal::Unit => 0,
         Literal::Int(i) => i as u64,
         Literal::Bool(b) => u64::from(b),
-        // Their types are rejected before any literal is placed.
         Literal::F64(b) => b,
         Literal::Char(c) => u64::from(c),
     }
@@ -368,6 +395,18 @@ fn word_value(ty: &IrTy, w: u64) -> Value {
         IrTy::Bool => Value::Lit(Lit::Bool(w != 0)),
         _ => UNIT,
     }
+}
+
+// Callbacks run synchronously. Keep the caller's captured slots and
+// resource budget, including on nested differentiation.
+struct Arena {
+    envs: Vec<(usize, Vec<Field>)>,
+    remaining_fields: usize,
+    depth: usize,
+}
+enum Inputs<'a> {
+    Literals(&'a [Literal]),
+    Callback(u64, Value),
 }
 
 impl CoreVm {
@@ -408,6 +447,27 @@ impl CoreVm {
         poll: Poll,
         out: Output<'_>,
     ) -> Fallible<Value> {
+        self.execute(
+            entry,
+            Inputs::Literals(args),
+            poll,
+            out,
+            &mut Arena {
+                envs: vec![],
+                remaining_fields: 1 << 20,
+                depth: 0,
+            },
+        )
+    }
+
+    fn execute(
+        &self,
+        entry: FnId,
+        inputs: Inputs<'_>,
+        poll: Poll,
+        out: Output<'_>,
+        arena: &mut Arena,
+    ) -> Fallible<Value> {
         struct Saved {
             // Only Handle installs a binding. Perform masks exactly one binding
             // until its handler returns or unwinds, including through cleanups.
@@ -438,8 +498,15 @@ impl CoreVm {
                 format!("Core call to unknown function f{}", entry.0),
             ));
         };
-        let literal_ty = |t: &IrTy| matches!(t, IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::Char);
-        if args.len() != f.params.len() || !f.params.iter().all(|(_, t)| literal_ty(t)) {
+        let literal_ty = |t: &IrTy| {
+            matches!(
+                t,
+                IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::Char | IrTy::F64
+            )
+        };
+        if let Inputs::Literals(args) = inputs
+            && (args.len() != f.params.len() || !f.params.iter().all(|(_, t)| literal_ty(t)))
+        {
             return Err(Diagnostic::new(
                 "SHK-T001",
                 Span::default(),
@@ -455,15 +522,28 @@ impl CoreVm {
         }
         let mut words = f.init.clone();
         let mut vals = f.vinit.clone();
-        for ((reg, _), a) in f.params.iter().zip(args) {
-            words[*reg] = bits(*a);
+        match inputs {
+            Inputs::Literals(args) => {
+                for ((reg, _), a) in f.params.iter().zip(args) {
+                    if let Literal::F64(x) = a {
+                        vals[*reg] = Value::Lit(Lit::Float(f64::from_bits(*x)));
+                    } else {
+                        words[*reg] = bits(*a);
+                    }
+                }
+            }
+            Inputs::Callback(key, point) => {
+                let [(env, _), (arg, _)] = f.params.as_slice() else {
+                    return Err(Diagnostic::new("SHK-T001", f.span, "invalid Core callback"));
+                };
+                words[*env] = key;
+                vals[*arg] = point;
+            }
         }
         // A verified environment identifies its code uniquely. Its arena
         // index is also the closure word, valid until the outer call ends.
         // Handles below base encode the code ID with a shared empty environment.
         let base = self.functions.len();
-        let mut remaining_fields = 1 << 20;
-        let mut envs: Vec<(usize, Vec<Field>)> = Vec::new();
         let mut stack: Vec<Saved> = Vec::new();
         let mut pool: Vec<(Vec<u64>, Vec<Value>)> = Vec::new();
         let (mut cur, mut pc, mut entered) = (entry.0, 0usize, Span::default());
@@ -513,6 +593,73 @@ impl CoreVm {
             let fault = match step {
                 Err(d) => Some(trace(d, None, cur, entered, &stack)),
                 Ok(StepExit::Host(action)) => match &f.hosts[action as usize] {
+                    Host::FloatCompare(op, d, x, y) => {
+                        let a = vals[*x].float().unwrap();
+                        let b = vals[*y].float().unwrap();
+                        words[*d] = u64::from(match op {
+                            Compare::Eq => a == b,
+                            Compare::Ne => a != b,
+                            Compare::Lt => a < b,
+                            Compare::Le => a <= b,
+                            Compare::Gt => a > b,
+                            Compare::Ge => a >= b,
+                        });
+                        continue;
+                    }
+                    Host::Primitive {
+                        op,
+                        args,
+                        dst,
+                        ty,
+                        codec,
+                        span,
+                    } => {
+                        let values: Vec<_> = args
+                            .iter()
+                            .map(|&s| get(&words, &mut [], &mut vals, s, false))
+                            .collect();
+                        let result = primitives::run(
+                            *op,
+                            &values,
+                            ty,
+                            codec.as_deref(),
+                            *span,
+                            |key, point| {
+                                let id = if key < base {
+                                    key
+                                } else {
+                                    arena.envs[key - base].0
+                                };
+                                let depth = arena.depth;
+                                if depth + stack.len() + 1 >= crate::CALL_DEPTH_LIMIT {
+                                    return Err(Diagnostic::new(
+                                        "SHK-R005",
+                                        *span,
+                                        "call depth limit exceeded",
+                                    ));
+                                }
+                                arena.depth += stack.len() + 1;
+                                let result = crate::grow_stack(|| {
+                                    self.execute(
+                                        FnId(id),
+                                        Inputs::Callback(key as u64, point),
+                                        poll,
+                                        out,
+                                        arena,
+                                    )
+                                });
+                                arena.depth = depth;
+                                result
+                            },
+                        );
+                        match result {
+                            Ok(value) => {
+                                put(&mut words, &mut [], &mut vals, *dst, value);
+                                continue;
+                            }
+                            Err(d) => Some(trace(d, None, cur, entered, &stack)),
+                        }
+                    }
                     Host::Write {
                         stderr,
                         newline,
@@ -587,7 +734,8 @@ impl CoreVm {
                                 pc = resume;
                                 continue 'run;
                             }
-                            if envs.len() >= 65536 || site.args.len() > remaining_fields {
+                            if arena.envs.len() >= 65536 || site.args.len() > arena.remaining_fields
+                            {
                                 let d = Diagnostic::new(
                                     "SHK-R005",
                                     span,
@@ -595,7 +743,7 @@ impl CoreVm {
                                 );
                                 break 'call Some(trace(d, None, cur, entered, &stack));
                             }
-                            remaining_fields -= site.args.len();
+                            arena.remaining_fields -= site.args.len();
                             let fields = site
                                 .args
                                 .iter()
@@ -607,15 +755,15 @@ impl CoreVm {
                                     }
                                 })
                                 .collect();
-                            words[site.ret] = (base + envs.len()) as u64;
+                            words[site.ret] = (base + arena.envs.len()) as u64;
                             #[cfg(test)]
                             ENV_ALLOCATIONS.with(|n| n.set(n.get() + 1));
-                            envs.push((id, fields));
+                            arena.envs.push((id, fields));
                             pc = resume;
                             continue 'run;
                         }
                         Action::Capture(src, index) => {
-                            match &envs[words[src] as usize - base].1[index] {
+                            match &arena.envs[words[src] as usize - base].1[index] {
                                 Field::Word(w) => words[site.ret] = *w,
                                 Field::Val(v) => vals[site.ret] = v.clone(),
                             }
@@ -657,7 +805,11 @@ impl CoreVm {
                                 _ => unreachable!(),
                             };
                             let key = handle as usize;
-                            let id = if key < base { key } else { envs[key - base].0 };
+                            let id = if key < base {
+                                key
+                            } else {
+                                arena.envs[key - base].0
+                            };
                             match self.functions[id].item_target {
                                 Some(target) => (target, None),
                                 None => (id, Some(handle)),
@@ -674,7 +826,7 @@ impl CoreVm {
                     }
                     // As `Vm::invoke_body`: entering a frame while
                     // CALL_DEPTH_LIMIT frames are active traps at the callee.
-                    if stack.len() + tail.get().0 + 1 >= crate::CALL_DEPTH_LIMIT {
+                    if arena.depth + stack.len() + tail.get().0 + 1 >= crate::CALL_DEPTH_LIMIT {
                         // Vm::apply checks depth at the call before pushing a closure.
                         if env.is_some() || callee.direct_lambda {
                             let d = Diagnostic::new("SHK-R005", span, "call depth limit exceeded");
@@ -859,7 +1011,34 @@ fn compile_fn(
                     out.code
                         .push(Op::CoreXid(d, args[0].0, op.xid_bit() == Some(1)));
                 }
-                c::Op::Intrinsic(..) => return Err(unsupported(at, "intrinsic")),
+                c::Op::Intrinsic(op, args) => {
+                    if !primitives::supported(*op) {
+                        return Err(unsupported(at, "intrinsic"));
+                    }
+                    let codec = match op {
+                        Intrinsic::JsonEncode => scientific::codec_shape(&p.adts, ty(args[0])),
+                        Intrinsic::JsonDecode => scientific::result(&p.adts, rty)
+                            .and_then(|r| scientific::codec_shape(&p.adts, r)),
+                        _ => None,
+                    }
+                    .map(Box::new);
+                    let host = out.host(Host::Primitive {
+                        op: *op,
+                        args: args.iter().map(|v| slot(ty(*v), *v)).collect(),
+                        dst: slot(rty, i.result.id),
+                        ty: rty.clone(),
+                        codec,
+                        span: at,
+                    });
+                    out.code.push(Op::Host(host));
+                }
+                c::Op::Literal(Literal::F64(bits)) => {
+                    vinit[d] = Value::Lit(Lit::Float(f64::from_bits(*bits)))
+                }
+                c::Op::Compare(cmp, x, y) if ty(*x) == &IrTy::F64 => {
+                    let host = out.host(Host::FloatCompare(*cmp, d, x.0, y.0));
+                    out.code.push(Op::Host(host));
+                }
                 c::Op::Literal(l) => init[d] = bits(*l),
                 c::Op::Text(t) => vinit[d] = Value::Lit(Lit::String(t.as_str().into())),
                 c::Op::CheckedAdd(x, y) => out.code.push(Op::AddI64(d, x.0, y.0, at)),

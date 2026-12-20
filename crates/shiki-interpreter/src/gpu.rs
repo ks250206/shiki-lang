@@ -5,10 +5,65 @@ use shiki_syntax::Dtype;
 use std::{cell::RefCell, sync::mpsc};
 use wgpu::util::DeviceExt;
 
-struct Context {
+use crate::wgsl::Shader;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
+use wgpu::BufferUsages as Usage;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Telemetry {
+    pub host_to_device_uploads: usize,
+    pub device_to_host_readbacks: usize,
+    pub kernel_dispatches: usize,
+    pub pipeline_compilations: usize,
+    pub live_device_buffers: usize,
+}
+
+#[derive(Default)]
+struct Counters {
+    uploads: AtomicUsize,
+    reads: AtomicUsize,
+    dispatches: AtomicUsize,
+    compilations: AtomicUsize,
+    live: AtomicUsize,
+}
+
+struct Session {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    stats: Counters,
 }
+
+type Pipeline = (wgpu::ComputePipeline, wgpu::BindGroupLayout);
+type Key = (&'static str, Vec<(&'static str, u32)>);
+
+struct Context {
+    session: Arc<Session>,
+    modules: RefCell<HashMap<&'static str, wgpu::ShaderModule>>,
+    pipelines: RefCell<HashMap<Key, Pipeline>>,
+}
+
+pub fn telemetry() -> Telemetry {
+    DEVICE.with_borrow(|d| {
+        let Some(ctx) = d else {
+            return Telemetry::default();
+        };
+        let stats = &ctx.session.stats;
+        Telemetry {
+            host_to_device_uploads: stats.uploads.load(Relaxed),
+            device_to_host_readbacks: stats.reads.load(Relaxed),
+            kernel_dispatches: stats.dispatches.load(Relaxed),
+            pipeline_compilations: stats.compilations.load(Relaxed),
+            live_device_buffers: stats.live.load(Relaxed),
+        }
+    })
+}
+
 thread_local! {static DEVICE:RefCell<Option<Context>>=const{ RefCell::new(None) };}
 
 pub fn active() -> bool {
@@ -19,14 +74,43 @@ pub(crate) fn supports(dtype: Dtype) -> bool {
     dtype == Dtype::F32
         || dtype == Dtype::F64
             && DEVICE.with_borrow(|d| {
-                d.as_ref()
-                    .is_some_and(|c| c.device.features().contains(wgpu::Features::SHADER_F64))
+                d.as_ref().is_some_and(|c| {
+                    c.session
+                        .device
+                        .features()
+                        .contains(wgpu::Features::SHADER_F64)
+                })
             })
+}
+
+/// Reject narrow storage even for a program that only constructs or
+/// inspects a tensor. F64 availability is decided at kernel dispatch.
+pub fn check_core(program: &crate::ir::Verified<'_>) -> shiki_syntax::Fallible<()> {
+    for f in &program.program().functions {
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            if let crate::ir::IrTy::Tensor(d, _) = &i.result.ty
+                && matches!(d.as_str(), "F16" | "BF16")
+            {
+                return Err(shiki_syntax::Diagnostic::new(
+                    "SHK-B001",
+                    i.result.span,
+                    "GPU tensor operations require F32 or F64 (F64 requires SHADER_F64)",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
     if active() {
         return Err("nested GPU session".into());
+    }
+    if ["SHIKI_DISABLE_GPU_ADAPTER", "SHIKI_GPU_DISABLE_ADAPTER"]
+        .iter()
+        .any(|name| std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1")))
+    {
+        return Err("no compatible WebGPU adapter: disabled".into());
     }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -46,309 +130,153 @@ pub fn with_device<T>(work: impl FnOnce(&str) -> T) -> Result<T, String> {
         },
         ..Default::default()
     }))
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("no compatible WebGPU adapter: {e}"))?;
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             DEVICE.set(None);
         }
     }
-    DEVICE.set(Some(Context { device, queue }));
+
+    DEVICE.set(Some(Context {
+        session: Arc::new(Session {
+            device,
+            queue,
+            stats: Default::default(),
+        }),
+        modules: Default::default(),
+        pipelines: Default::default(),
+    }));
     let _reset = Reset;
-    Ok(work(&format!(
-        "{} ({:?}, {:?})",
-        info.name, info.backend, info.device_type
-    )))
-}
-
-pub(crate) fn compute(
-    dtype: Dtype,
-    op: Kernel,
-    a: &[f64],
-    b: &[f64],
-    width: usize,
-) -> Result<Vec<f64>, String> {
-    DEVICE.with_borrow(|dev| {
-        dev.as_ref().ok_or("no active GPU device")?.dispatch(
-            dtype,
-            Program::Tensor(op, width),
-            a,
-            b,
-        )
-    })
-}
-pub(crate) fn matmul(
-    dtype: Dtype,
-    a: &[f64],
-    b: &[f64],
-    dims: [usize; 3],
-) -> Result<Vec<f64>, String> {
-    DEVICE.with_borrow(|dev| {
-        dev.as_ref()
-            .ok_or("no active GPU device")?
-            .dispatch(dtype, Program::Product(dims), a, b)
-    })
-}
-
-/// Input dimensions, packed words and IDs are checked by standard::inference.
-pub(crate) fn inference(weights: &[u8], params: &[u8], vocab: usize) -> Result<Vec<f64>, String> {
-    DEVICE.with_borrow(|dev| {
-        dev.as_ref().ok_or("no active GPU device")?.run_kernel(
-            include_str!("inference.wgsl"),
-            weights,
-            params,
-            vocab,
-            1,
-            Dtype::F32,
-        )
-    })
-}
-
-#[derive(Clone, Copy)]
-enum Program {
-    Product([usize; 3]),
-    Tensor(Kernel, usize),
-}
-
-fn row_kernel(op: Kernel) -> String {
-    use Kernel::*;
-    if op == Max {
-        return "let peak = maximum(lane,start); if (lane==0u) { out[row] = peak; }".into();
+    let name = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&name)));
+    if std::env::var_os("SHIKI_GPU_STATS").is_some() {
+        eprintln!("{name} {:?}", telemetry());
     }
-    let (update, result) = match op {
-        Sum => ("a[i]", "if (lane==0u) { out[row]=total; }"),
-        Mean => ("a[i]", "if (lane==0u) { out[row]=total/Scalar(width); }"),
-        SoftmaxGrad => (
-            "a[i]*b[i]",
-            "for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=a[i]*(b[i]-total); }",
-        ),
-        Softmax => (
-            "tensor_exp(a[i]-peak)",
-            "for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=tensor_exp(a[i]-peak)/total; }",
-        ),
-        MaxWeight => (
-            "select(Scalar(0.0),Scalar(1.0),a[i]==peak)",
-            "for (var j=lane; j<width; j+=64u) { let i=start+j; out[i]=select(Scalar(0.0),Scalar(1.0)/total,a[i]==peak); }",
-        ),
-        _ => unreachable!(),
-    };
-    let prefix = if matches!(op, Softmax | MaxWeight) {
-        "let peak = maximum(lane,start);"
-    } else {
-        ""
-    };
-    format!(
-        r#"
-    {prefix}
-    var value: Scalar = 0.0;
-    for (var j=lane; j<width; j+=64u) {{
-        let i=start+j;
-        value += {update};
-    }}
-    let total = combine(lane,value,false);
-    {result}"#
-    )
-}
-
-impl Context {
-    fn dispatch(
-        &self,
-        dtype: Dtype,
-        program: Program,
-        a: &[f64],
-        b: &[f64],
-    ) -> Result<Vec<f64>, String> {
-        use Kernel::*;
-        let scalar = match dtype {
-            Dtype::F32 => "f32",
-            Dtype::F64 if self.device.features().contains(wgpu::Features::SHADER_F64) => "f64",
-            _ => return Err("GPU supports F32 or F64 with SHADER_F64 only".into()),
-        };
-        let mut src = format!(
-            r#"
-alias Scalar = {scalar};
-@group(0) @binding(0) var<storage,read> a: array<Scalar>;
-@group(0) @binding(1) var<storage,read> b: array<Scalar>;
-@group(0) @binding(2) var<storage,read_write> out: array<Scalar>;
-"#
-        );
-        if matches!(
-            program,
-            Program::Tensor(Exp | Tanh | TanhSlope | Softmax, _)
-        ) {
-            src.push_str(if dtype == Dtype::F64 {
-                include_str!("exp64.wgsl")
-            } else {
-                r#"
-fn tensor_exp(x:f32) -> f32 { return exp(x); }
-fn tensor_tanh(x:f32) -> f32 {
-    if (abs(x) < 0.25) { return tanh(x); }
-    let t = exp(-2.0 * abs(x));
-    let y = (1.0-t)/(1.0+t);
-    return select(y,-y,x<0.0);
-}
-"#
-            });
+    match result {
+        Ok(value) => {
+            synchronize()?;
+            Ok(value)
         }
-        let (len, groups) = match program {
-            Program::Tensor(op, width) if op.rows() => {
-                let rows = a.len() / width;
-                let len = if op.reduction() { rows } else { a.len() };
-                src.push_str(&format!("const width = {width}u;\n"));
-                src.push_str(&include_str!("reduce.wgsl").replace("// BODY", &row_kernel(op)));
-                (len, rows as u32)
-            }
-            _ => {
-                let (len, body) = match program {
-                    Program::Product([m, k, n])
-                        if m.checked_mul(k) == Some(a.len())
-                            && k.checked_mul(n) == Some(b.len()) =>
-                    {
-                        (
-                            m.checked_mul(n).ok_or("invalid matrix size")?,
-                            format!(
-                                r#"
-    let row = i / {n}u;
-    let col = i % {n}u;
-    var sum: Scalar = 0.0;
-    for (var t = 0u; t < {k}u; t++) {{
-        sum += a[row * {k}u + t] * b[t * {n}u + col];
-    }}
-    out[i] = sum;"#
-                            ),
-                        )
-                    }
-                    Program::Product(_) => return Err("invalid GPU matrix dimensions".into()),
-                    Program::Tensor(op, width) => {
-                        let expr = match op {
-                            Add => "a[i]+b[i]",
-                            Sub => "a[i]-b[i]",
-                            Mul if b.len() != a.len() => &format!("a[i]*b[i/{width}u]"),
-                            Mul => "a[i]*b[i]",
-                            Div => "a[i]/b[i]",
-                            Relu => "max(a[i],Scalar(0.0))",
-                            Tanh => "tensor_tanh(a[i])",
-                            Sqrt => "sqrt(a[i])",
-                            Exp => "tensor_exp(a[i])",
-                            ReluSlope => "select(Scalar(0.0),Scalar(1.0),a[i]>0.0)",
-                            SqrtSlope => "0.5/a[i]",
-                            TanhSlope => "4.0*t/((1.0+t)*(1.0+t))",
-                            _ => unreachable!("handled reduction"),
-                        };
-                        let prefix = if op == TanhSlope {
-                            "let t=tensor_exp(-2.0*abs(a[i]));"
-                        } else {
-                            ""
-                        };
-                        (a.len(), format!("{prefix} out[i]={expr};"))
-                    }
-                };
-                src.push_str(&format!(
-                    r#"
-@compute @workgroup_size(64)
-fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
-    let i = index.x;
-    if (i < arrayLength(&out)) {{ {body} }}
-}}
-"#
-                ));
-                (len, (len as u32).div_ceil(64))
-            }
-        };
-        if [a.len(), len]
-            .into_iter()
-            .any(|n| !(1..=1_048_576).contains(&n))
-            || b.len() > 1_048_576
-        {
-            return Err("invalid GPU buffer length".into());
-        }
-        let encode = |v: &[f64]| -> Vec<u8> {
-            match dtype {
-                Dtype::F16 | Dtype::BF16 => unreachable!("checked GPU precision"),
-                Dtype::F32 => v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect(),
-                Dtype::F64 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-            }
-        };
-        self.run_kernel(&src, &encode(a), &encode(b), len, groups, dtype)
+        Err(e) => match e.downcast::<ReadError>() {
+            Ok(err) => Err(err.0),
+            Err(other) => std::panic::resume_unwind(other),
+        },
     }
+}
 
-    fn run_kernel(
-        &self,
-        src: &str,
-        a: &[u8],
-        b: &[u8],
-        len: usize,
-        groups: u32,
-        dtype: Dtype,
-    ) -> Result<Vec<f64>, String> {
-        let device = &self.device;
-        let size = (len * if dtype == Dtype::F32 { 4 } else { 8 }) as u64;
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shiki tensor"),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: None,
-            module: &shader,
-            entry_point: Some("kernel"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        if let Some(err) = pollster::block_on(scope.pop()) {
-            return Err(err.to_string());
-        }
-        use wgpu::BufferUsages as Usage;
-        let input = |bytes: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytes,
-                usage: Usage::STORAGE,
-            })
+pub fn synchronize() -> Result<(), String> {
+    with_context(|ctx| ctx.session.wait())
+}
+fn with_context<T>(f: impl FnOnce(&Context) -> Result<T, String>) -> Result<T, String> {
+    DEVICE.with_borrow(|d| f(d.as_ref().ok_or("no active GPU device")?))
+}
+
+struct ReadError(String);
+struct Buffer {
+    owner: Arc<Session>,
+    raw: wgpu::Buffer,
+    dtype: Dtype,
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.raw.destroy();
+        self.owner.stats.live.fetch_sub(1, Relaxed);
+    }
+}
+
+// Immutable tensors have one authoritative copy and at most one mirror.
+// Retain the creating queue so a returned value can outlive the active VM.
+struct Storage {
+    len: usize,
+    host: OnceLock<Result<Vec<f64>, String>>,
+    buffer: OnceLock<Arc<Buffer>>,
+}
+#[derive(Clone)]
+pub struct Values(Arc<Storage>);
+impl From<Vec<f64>> for Values {
+    fn from(data: Vec<f64>) -> Self {
+        Self(Arc::new(Storage {
+            len: data.len(),
+            host: Ok(data).into(),
+            buffer: OnceLock::new(),
+        }))
+    }
+}
+impl Values {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len
+    }
+    fn device(&self, ctx: &Context, dtype: Dtype) -> Arc<Buffer> {
+        let upload = || {
+            let bytes = match dtype {
+                Dtype::F32 => self
+                    .iter()
+                    .flat_map(|x| (*x as f32).to_le_bytes())
+                    .collect::<Vec<_>>(),
+                Dtype::F64 => self.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                _ => unreachable!("checked GPU precision"),
+            };
+            ctx.upload(&bytes, dtype)
         };
-        let left = input(a);
-        let right = (!b.is_empty()).then(|| input(b));
-        let buffer = |usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let out = buffer(Usage::STORAGE | Usage::COPY_SRC);
-        let read = buffer(Usage::MAP_READ | Usage::COPY_DST);
-        let mut entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: left.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: out.as_entire_binding(),
-            },
-        ];
-        if let Some(input) = &right {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: input.as_entire_binding(),
-            });
+        let buf = self.0.buffer.get_or_init(upload);
+        if Arc::ptr_eq(&buf.owner, &ctx.session) && dtype == buf.dtype {
+            buf.clone()
+        } else {
+            upload()
         }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    }
+    fn read(&self) -> Result<&[f64], String> {
+        self.0
+            .host
+            .get_or_init(|| self.0.buffer.get().expect("resident tensor").read())
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+}
+impl std::ops::Deref for Values {
+    type Target = [f64];
+    fn deref(&self) -> &Self::Target {
+        // Infallible host APIs (notably Display and Eq) cannot return a
+        // device error. Unwind to the owning GPU invocation, never fabricate data.
+        self.read()
+            .unwrap_or_else(|e| std::panic::resume_unwind(Box::new(ReadError(e))))
+    }
+}
+impl std::fmt::Debug for Values {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self[..].fmt(f)
+    }
+}
+impl PartialEq for Values {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl Session {
+    fn wait(&self) -> Result<(), String> {
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+impl Buffer {
+    fn read(&self) -> Result<Vec<f64>, String> {
+        let device = &self.owner.device;
+        let size = self.raw.size();
+        let dtype = self.dtype;
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
+            size,
+            usage: Usage::COPY_DST | Usage::MAP_READ,
+            mapped_at_creation: false,
         });
+        self.owner.stats.reads.fetch_add(1, Relaxed);
         let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(groups.min(65535), groups.div_ceil(65535), 1);
-        }
-        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
-        self.queue.submit([encoder.finish()]);
+        encoder.copy_buffer_to_buffer(&self.raw, 0, &read, 0, size);
+        self.owner.queue.submit([encoder.finish()]);
         let slice = read.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -379,25 +307,330 @@ fn kernel(@builtin(global_invocation_id) index:vec3<u32>) {{
             }
         };
         read.unmap();
+        read.destroy();
         Ok(values)
     }
 }
 
-// Dispatch one workgroup for each (query row, head) pair.
+impl Context {
+    fn keep(&self, raw: wgpu::Buffer, dtype: Dtype) -> Arc<Buffer> {
+        self.session.stats.live.fetch_add(1, Relaxed);
+        Arc::new(Buffer {
+            owner: self.session.clone(),
+            raw,
+            dtype,
+        })
+    }
+    fn upload(&self, bytes: &[u8], dtype: Dtype) -> Arc<Buffer> {
+        self.session.stats.uploads.fetch_add(1, Relaxed);
+        self.keep(
+            self.session
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytes,
+                    usage: Usage::STORAGE,
+                }),
+            dtype,
+        )
+    }
+    fn pipeline(
+        &self,
+        src: &'static str,
+        constants: &[(&'static str, u32)],
+    ) -> Result<Pipeline, String> {
+        let key = (src, constants.to_vec());
+        if let Some(pair) = self.pipelines.borrow().get(&key) {
+            return Ok(pair.clone());
+        }
+        let device = &self.session.device;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .modules
+            .borrow_mut()
+            .entry(src)
+            .or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("shiki tensor"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                })
+            })
+            .clone();
+        let overrides = constants
+            .iter()
+            .map(|&(name, n)| (name, f64::from(n)))
+            .collect::<Vec<_>>();
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("kernel"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &overrides,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(err.to_string());
+        }
+        self.session.stats.compilations.fetch_add(1, Relaxed);
+        let layout = pipeline.get_bind_group_layout(0);
+        let pair = (pipeline, layout);
+        self.pipelines.borrow_mut().insert(key, pair.clone());
+        Ok(pair)
+    }
+    fn dispatch(
+        &self,
+        src: &'static str,
+        constants: &[(&'static str, u32)],
+        inputs: &[Arc<Buffer>],
+        len: usize,
+        groups: u32,
+        dtype: Dtype,
+    ) -> Result<Values, String> {
+        let device = &self.session.device;
+        let limit = device.limits().max_storage_buffer_binding_size;
+        let word = if dtype == Dtype::F32 { 4 } else { 8 };
+        if !(1..=1_048_576).contains(&len)
+            || groups == 0
+            || groups.div_ceil(65535) > device.limits().max_compute_workgroups_per_dimension
+            || (len * word) as u64 > limit
+            || inputs
+                .iter()
+                .any(|b| b.raw.size() > limit || b.raw.size() == 0)
+        {
+            return Err("invalid GPU buffer or dispatch size".into());
+        }
+        let (pipeline, layout) = self.pipeline(src, constants)?;
+        let out = self.keep(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (len * word) as u64,
+                usage: Usage::STORAGE | Usage::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            dtype,
+        );
+        let entries = inputs
+            .iter()
+            .zip([0, 1, 3])
+            .map(|(buf, binding)| wgpu::BindGroupEntry {
+                binding,
+                resource: buf.raw.as_entire_binding(),
+            })
+            .chain([wgpu::BindGroupEntry {
+                binding: 2,
+                resource: out.raw.as_entire_binding(),
+            }])
+            .collect::<Vec<_>>();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &entries,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(groups.min(65535), groups.div_ceil(65535), 1);
+        }
+        self.session.queue.submit([encoder.finish()]);
+        self.session.stats.dispatches.fetch_add(1, Relaxed);
+        Ok(Values(Arc::new(Storage {
+            len,
+            host: OnceLock::new(),
+            buffer: out.into(),
+        })))
+    }
+}
+
+pub(crate) fn run(
+    dtype: Dtype,
+    shader: Shader,
+    args: &[&Values],
+    dims: &[usize],
+) -> Result<Values, String> {
+    if !supports(dtype) {
+        return Err("GPU supports F32 or F64 with SHADER_F64 only".into());
+    }
+    if args.iter().any(|v| !(1..=1_048_576).contains(&v.len())) {
+        return Err("invalid GPU buffer length".into());
+    }
+    let mut constants = Vec::new();
+    let mut len = args[0].len();
+    let mut groups = None;
+    match *dims {
+        [m, k, n] => {
+            if m.checked_mul(k) != Some(len)
+                || k.checked_mul(n) != Some(args[1].len())
+                || args.get(2).is_some_and(|c| c.len() != n)
+            {
+                return Err("invalid GPU matrix dimensions".into());
+            }
+            len = m.checked_mul(n).ok_or("invalid matrix size")?;
+            constants.extend([("k", k as u32), ("n", n as u32)]);
+        }
+        [width] => {
+            if width == 0 || !len.is_multiple_of(width) {
+                return Err("invalid GPU row width".into());
+            }
+            constants.push(("width", width as u32));
+            if shader != Shader::RowMul {
+                groups = Some(len / width)
+            }
+            if matches!(shader, Shader::Sum | Shader::Mean | Shader::Max) {
+                len /= width
+            }
+        }
+        [] => {}
+        _ => return Err("invalid GPU dimensions".into()),
+    }
+    with_context(|ctx| {
+        let inputs = args
+            .iter()
+            .map(|v| v.device(ctx, dtype))
+            .collect::<Vec<_>>();
+        ctx.dispatch(
+            shader.source(dtype),
+            &constants,
+            &inputs,
+            len,
+            groups.unwrap_or_else(|| len.div_ceil(64)) as u32,
+            dtype,
+        )
+    })
+}
+
+pub(crate) fn kernel(
+    dtype: Dtype,
+    op: Kernel,
+    a: &Values,
+    b: Option<&Values>,
+    width: usize,
+) -> Result<Values, String> {
+    let broadcast = op == Kernel::Mul && b.is_some_and(|v| v.len() != a.len());
+    use Kernel::*;
+    let shader = match op {
+        Add => Shader::Add,
+        Sub => Shader::Sub,
+        Mul if broadcast => Shader::RowMul,
+        Mul => Shader::Mul,
+        Div => Shader::Div,
+        Relu => Shader::Relu,
+        Tanh => Shader::Tanh,
+        Exp => Shader::Exp,
+        Log => Shader::Log,
+        Sqrt => Shader::Sqrt,
+        Sum => Shader::Sum,
+        Mean => Shader::Mean,
+        Max => Shader::Max,
+        Softmax => Shader::Softmax,
+        ReluSlope => Shader::ReluSlope,
+        TanhSlope => Shader::TanhSlope,
+        SqrtSlope => Shader::SqrtSlope,
+        MaxWeight => Shader::MaxWeight,
+        SoftmaxGrad => Shader::SoftmaxGrad,
+    };
+    let dims = if op.rows() || broadcast {
+        std::slice::from_ref(&width)
+    } else {
+        &[]
+    };
+    match b {
+        Some(b) => run(dtype, shader, &[a, b], dims),
+        None => run(dtype, shader, &[a], dims),
+    }
+}
+
+// Host-vector entry points are used for tape arithmetic and packed inference.
+pub(crate) fn compute(
+    dtype: Dtype,
+    op: Kernel,
+    a: &[f64],
+    b: &[f64],
+    width: usize,
+) -> Result<Vec<f64>, String> {
+    let rhs = (!b.is_empty()).then(|| Values::from(b.to_vec()));
+    Ok(kernel(dtype, op, &a.to_vec().into(), rhs.as_ref(), width)?
+        .read()?
+        .to_vec())
+}
+pub(crate) fn matmul(
+    dtype: Dtype,
+    a: &[f64],
+    b: &[f64],
+    dims: [usize; 3],
+) -> Result<Vec<f64>, String> {
+    Ok(run(
+        dtype,
+        Shader::Matmul,
+        &[&a.to_vec().into(), &b.to_vec().into()],
+        &dims,
+    )?
+    .read()?
+    .to_vec())
+}
+fn packed(
+    src: &'static str,
+    a: &[u8],
+    b: &[u8],
+    n: usize,
+    groups: u32,
+) -> Result<Vec<f64>, String> {
+    with_context(|ctx| {
+        if [a, b].iter().any(|bytes| {
+            bytes.is_empty()
+                || !bytes.len().is_multiple_of(4)
+                || bytes.len()
+                    > ctx.session.device.limits().max_storage_buffer_binding_size as usize
+        }) {
+            return Err("invalid GPU buffer or dispatch size".into());
+        }
+        let inputs = [a, b].map(|bytes| ctx.upload(bytes, Dtype::F32));
+        Ok(ctx
+            .dispatch(src, &[], &inputs, n, groups, Dtype::F32)?
+            .read()?
+            .to_vec())
+    })
+}
+pub(crate) fn inference(weights: &[u8], params: &[u8], vocab: usize) -> Result<Vec<f64>, String> {
+    packed(crate::wgsl::INFERENCE, weights, params, vocab, 1)
+}
 pub(crate) fn attention(
     input: &[u8],
     params: &[u8],
     n: usize,
     groups: u32,
 ) -> Result<Vec<f64>, String> {
-    DEVICE.with_borrow(|dev| {
-        dev.as_ref().ok_or("no active GPU device")?.run_kernel(
-            include_str!("multi_head.wgsl"),
-            input,
-            params,
-            n,
-            groups,
-            Dtype::F32,
-        )
-    })
+    packed(crate::wgsl::ATTENTION, input, params, n, groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a WebGPU adapter"]
+    fn host_inspection_after_return_shares_one_readback() {
+        let (result, session) = with_device(|_| {
+            let a = Values::from(vec![1.25, -2.5]);
+            let result = run(Dtype::F32, Shader::Add, &[&a, &a], &[]).unwrap();
+            assert_eq!(telemetry().device_to_host_readbacks, 0);
+            let session = result.0.buffer.get().unwrap().owner.clone();
+            (result, session)
+        })
+        .unwrap();
+        let alias = result.clone();
+        assert_eq!(session.stats.live.load(Relaxed), 1);
+        assert_eq!(session.stats.reads.load(Relaxed), 0);
+        assert_eq!(format!("{alias:?}"), "[2.5, -5.0]");
+        assert_eq!(alias, result);
+        drop(result);
+        assert_eq!(alias[1].to_bits(), (-5.0f64).to_bits());
+        assert_eq!(session.stats.reads.load(Relaxed), 1);
+        drop(alias);
+        assert_eq!(session.stats.live.load(Relaxed), 0);
+    }
 }

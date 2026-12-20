@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.7.0",
+  "version": "0.8.0",
   "backend": "interpreter",
   "features": [
     ["Frontend", "supported", "Lossless UTF-8 CST, Unicode names, byte spans and diagnostic recovery"],
@@ -28,7 +28,7 @@
     ["Packages", "supported", "Local and directory packages, explicit Ed25519-verified imports from HTTPS, SemVer, offline locks and SBOM"],
     ["Profiling", "supported", "Interpreter timing, calls, successful Rust heap allocations and bytes requested by phase and function"],
     ["User-defined generic data types", "supported", "Parameterized structs, enums, uniform generic impls, tuples, projections and pattern bindings"],
-    ["Backends", "supported", "MIR, native host and WASI with generators, defer and portable single-threaded tasks, ABI 3 and SHA-256 records"],
+    ["Backends", "supported", "Native host, WASI Preview 1 modules and WASI 0.2 command components (--target wasip2), ABI 3 and SHA-256 records"],
     ["Data exchange", "supported", "Unified @serde attributes across JSON, TOML, YAML and CSV (renames, defaults, skip, flatten, custom codecs, enum tagging, Quantity units), CSV dialects and file streaming (`std.csv`), and JSON wire overrides"],
     ["Science", "supported", "SI and derived units, scale and temperature conversion, physical constants, complex numbers and shape-checked CPU tensors"],
     ["Automatic differentiation", "supported", "Reverse gradients, nested second derivatives and Hessian-vector products for pure scalar losses"],
@@ -49,7 +49,7 @@
     ["Kernels", "supported", "CPU or WebGPU matmul, elementwise math, activations, reductions, softmax and gradients in F32 and device-dependent F64"],
     ["JavaScript", "supported", "ES modules, checked BigInt arithmetic, generators, SI quantities, tensors, policy-scoped Node.js I/O and source maps"],
     ["TypeScript", "supported", "v1.20 npm packages, declarations, synchronous callbacks and Promise exports"],
-    ["Wasm interop", "supported", "WIT records and variants, pure components, browser libraries with nested arrays, Option and Result"],
+    ["Wasm interop", "supported", "Direct Shiki Canonical ABI for WIT components and browser libraries, including records, variants, tuples and nested collections, without rustc or Cargo"],
     ["Type extensions", "supported", "v1.22 Transparent aliases, associated types and const Nat dimensions"],
     ["Synchronization", "supported", "Send-constrained typed channels and select, value mutexes, semaphores and Int, Bool or F64 atomics"],
     ["Web servers", "supported", "HTTP/1.1 and HTTP/2 with TLS, client grants, async handlers, forms, escaped HTML, signed cookies, static files and WebSockets"],

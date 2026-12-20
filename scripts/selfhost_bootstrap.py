@@ -235,7 +235,14 @@ def compiler_sources():
     }
 
 
-def bootstrap(work, release, report, keep_stage1):
+def keep_stage2_inputs(artifacts, destination):
+    """Export only build.rs inputs from the capture that passed parity."""
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ("program.o", "runtime.c", "compiler_host.c"):
+        shutil.copy2(artifacts / name, destination / name)
+
+
+def bootstrap(work, release, report, keep_stage1, keep_stage2=None):
     report["sources"] = compiler_sources()
     stages = report["stages"]
     flags = ["--release"] if release else []
@@ -318,6 +325,8 @@ def bootstrap(work, release, report, keep_stage1):
     if keep_stage1:
         keep_stage1.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binaries[1], keep_stage1)
+    if keep_stage2:
+        keep_stage2_inputs(roots[0] / "artifacts", keep_stage2)
 
 
 def main():
@@ -325,6 +334,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--keep-stage1", type=Path, help="copy verified compiler for differential tests"
+    )
+    parser.add_argument(
+        "--keep-stage2", type=Path, help="copy verified SHIKI_STAGE2_DIR inputs"
     )
     parser.add_argument("--release", action="store_true")
     parser.add_argument(
@@ -340,6 +352,8 @@ def main():
     args.failure_artifacts = args.failure_artifacts.absolute()
     if args.keep_stage1:
         args.keep_stage1 = args.keep_stage1.resolve()
+    if args.keep_stage2:
+        args.keep_stage2 = args.keep_stage2.resolve()
     os.chdir(ROOT)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     report = {
@@ -354,7 +368,7 @@ def main():
     }
     with tempfile.TemporaryDirectory(dir=args.report.parent) as tmp:
         try:
-            bootstrap(Path(tmp), args.release, report, args.keep_stage1)
+            bootstrap(Path(tmp), args.release, report, args.keep_stage1, args.keep_stage2)
         except (
             OSError,
             ValueError,

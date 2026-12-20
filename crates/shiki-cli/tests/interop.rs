@@ -7,7 +7,16 @@ use std::{
 use tempfile::tempdir;
 
 fn cli(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_shiki"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    if args
+        .windows(2)
+        .any(|pair| pair[0] == "--target" && matches!(pair[1], "wit" | "component" | "browser"))
+    {
+        command
+            .env("RUSTC", "/nonexistent/rustc")
+            .env("CARGO", "/nonexistent/cargo");
+    }
+    command
         .current_dir(dir)
         .arg("build")
         .args(args)
@@ -62,7 +71,7 @@ fn wit_uses_checked_public_signatures_from_entry_module_only() {
         "{wit}"
     );
     assert!(!wit.contains("hidden") && !wit.contains("helper"));
-    wit_bindgen_core::wit_parser::Resolve::default()
+    wit_parser::Resolve::default()
         .push_str("entry.wit", &wit)
         .unwrap();
 }
@@ -133,7 +142,7 @@ fn incompatible_exports_fail_closed_before_replacing_files() {
 }
 
 #[test]
-#[ignore = "requires wasm32-unknown-unknown and wasmtime Python component bindings"]
+#[ignore = "requires wasmtime Python component bindings"]
 fn wasmtime_loads_and_calls_component() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
@@ -158,7 +167,7 @@ fn wasmtime_loads_and_calls_component() {
 }
 
 #[test]
-#[ignore = "requires wasm32-unknown-unknown and Node.js 24"]
+#[ignore = "requires Node.js 24"]
 fn browser_library_is_freestanding_and_recovers_from_traps() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
@@ -283,3 +292,6 @@ mod wasm_adt;
 
 #[path = "interop/boundary.rs"]
 mod boundary;
+
+#[path = "interop/component_numeric.rs"]
+mod component_numeric;

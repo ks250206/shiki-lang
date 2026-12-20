@@ -7,9 +7,11 @@ import Candidate from '../../../Candidate.astro'
 
 配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。 CLI、プロバイダー、WASI 実行系の依存一覧とライセンスは `dependencies.json` と `THIRD-PARTY.txt` にあります。
 
-ADR 0317 で SemVer 0.x に移行しました。Phase 6〜8 のマイルストーンは `0.5.0 → 0.6.0 → 0.7.0` です。現在は Phase 8 です。
+ADR 0317 で SemVer 0.x に移行しました。Phase 6〜10 のマイルストーンは `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0` です。0.8.0 には Phase 9 と Phase 10 を含みます。
 
-`0.7.0` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。
+GPU 用の単体実行ファイルをビルドするには、CLI と `lib/shiki/` を一緒に配置します。ZIP にはネイティブ用と GPU 用のプロバイダがあり、CLI には WASI 実行系とプロバイダが埋め込まれています。WASI 0.2、型付きコンポーネントと WebGPU の詳細は[ターゲット別の対応状況](../../reference/targets/)を参照してください。
+
+`0.8.0` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。
 
 ## CLI を入手する
 
@@ -44,7 +46,7 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 0.7.0` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 0.8.0` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)

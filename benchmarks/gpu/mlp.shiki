@@ -1,0 +1,22 @@
+import std.bench as bench
+
+fn loss(x: Tensor[F32, 64, 64]) -> F64 {
+  let w = Tensor[F32, 64, 64].filled(0.015625)
+  let b = Tensor[F32, 64].filled(0.125)
+  let h = x.matmul(w).add_bias(b).relu()
+  let y = h.matmul(w).add_bias(b).relu()
+  (y * y).mean()
+}
+
+@bench
+fn mlp_grad() {
+  let x = Tensor[F32, 64, 64].ones()
+  match x.value_and_grad(loss) {
+    Ok(pair) => {
+      let _ = bench.black_box(pair)
+    },
+    Err(_) => {
+      assert false
+    },
+  }
+}

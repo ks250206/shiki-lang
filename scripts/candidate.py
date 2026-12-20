@@ -158,7 +158,7 @@ def stage_wasi(directory, release, packages):
 
 def build(target, provider_ids=(), packages=None):
     """Cargo metadata alone unifies features from the workspace's dev dependencies."""
-    artifacts = cargo_artifacts("shiki-cli")
+    artifacts = cargo_artifacts("shiki-cli", "--features", "gpu")
     built = {a["package_id"] for a in artifacts}
     built.update(provider_ids)
     executables = [Path(a["executable"]) for a in artifacts if a.get("executable")]
@@ -190,7 +190,9 @@ Software.
 
 def target_dependencies(target):
     """Preview CLI notices without cross-compiling. Releases use build artifacts."""
-    tree = run("cargo", "tree", "--locked", "-p", "shiki-cli", "--target", target,
+    tree = run("cargo", "tree", "--locked", "-p", "shiki-cli", "--features", "gpu", "--target", target,
+               "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
+    tree += run("cargo", "tree", "--locked", "-p", "shiki-gpu", "--target", target,
                "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
     tree += run("cargo", "tree", "--locked", "-p", "shiki-cli", "--target", "wasm32-wasip1",
                 "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
@@ -202,6 +204,16 @@ def target_dependencies(target):
     packages = {(p["name"], "v" + p["version"]): p for p in metadata["packages"]}
     keys = {tuple(line.split()[:2]) for line in tree.splitlines()}
     return [packages[key] for key in sorted(keys) if packages[key]["source"]]
+
+
+# These crates omit the license file from the published tarball. Match
+# the locked version, repository and SPDX identifier before using a copy.
+EXTRA_NOTICES = {
+    ("hexf-parse", "0.2.1", "https://github.com/lifthrasiir/hexf", "CC0-1.0"): "CC0-1.0.txt",
+    **{(name, version, "https://github.com/madsmtm/objc2", "MIT"): "objc2-MIT.txt"
+       for name, version in (("block2", "0.6.2"), ("objc2", "0.6.5"),
+                             ("objc2-encode", "4.1.0"), ("objc2-foundation", "0.3.2"))},
+}
 
 
 def notices(dependencies):
@@ -221,6 +233,9 @@ def notices(dependencies):
         texts.append(f"\n=== {name} {version} ({dep['license']}) ===\n")
         paths = sorted(p for p in directory.iterdir()
                        if p.is_file() and p.name.upper().startswith(("LICENSE", "NOTICE", "COPYING")))
+        extra = EXTRA_NOTICES.get((name, version, dep["repository"], dep["license"]))
+        if not paths and extra:
+            paths.append(ROOT / "specification/licenses" / extra)
         if not paths:
             # Some crates declare Apache-2.0 in Cargo.toml but omit the text from the crate.
             choices = [c.strip() for c in dep["license"].replace("/", " OR ").split(" OR ")]
@@ -472,7 +487,12 @@ def main():
     wasi_dir = args.wasi_dir or os.environ.get("SHIKI_PREBUILT_WASI_DIR")
     packages = cargo_packages() if wasi_dir else None
     provider_ids = stage_wasi(Path(wasi_dir), release, packages) if wasi_dir else build_wasi()
-    provider_ids.update(a["package_id"] for a in cargo_artifacts("shiki-providers"))
+    for name in ("providers", "gpu"):
+        provider_ids.update(a["package_id"] for a in cargo_artifacts("shiki-" + name))
+        archive = f"shiki_{name}.lib" if host.endswith("-msvc") else f"libshiki_{name}.a"
+        data = (target_dir / "release" / archive).read_bytes()
+        require(data.startswith(b"!<arch>\n"), f"invalid native provider archive: {archive}")
+        files[f"lib/shiki/{host}/{archive}"] = data
     os.environ["SHIKI_PROVIDERS_DIR"] = str(target_dir)
     with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:
         os.environ["SHIKI_STAGE2_DIR"] = str(prepare_stage2(Path(tmp)))

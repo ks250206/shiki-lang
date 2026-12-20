@@ -1,0 +1,8 @@
+import std.bench as bench
+
+@bench
+fn matmul_chain() {
+  let x = Tensor[F32, 256, 256].filled(0.00390625)
+  let y = x.matmul(x).matmul(x).matmul(x).matmul(x)
+  let _ = bench.black_box(y.data())
+}

@@ -113,6 +113,16 @@ fn span_ok(p: ir.Program, s: ir.Span) -> Bool {
 // occur.
 fn ty_violations(p: ir.Program, t: ir.Ty, scope: Option[Int]) -> Array[ViolationKind] {
   match t {
+    ir.Ty.Tensor(d, axes) => {
+      let mut size = 1
+      for axis in axes {
+        if axis < 1 || axis > 1048576 / size {
+          return [ViolationKind.ShapeMismatch("valid tensor dtype and shape", t)]
+        }
+        size *= axis
+      }
+      if axes.is_empty() || axes.len() > 8 || !["F16", "BF16", "F32", "F64"].contains(d) { [ViolationKind.ShapeMismatch("valid tensor dtype and shape", t)] } else { [] }
+    },
     ir.Ty.Param(n) => {
       match scope {
         None => [ViolationKind.OpenType],
@@ -911,10 +921,189 @@ fn opaque(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty]) -> (Bool, Array[ir.Ty]) {
   }
 }
 
+fn tuple_type(p: ir.Program, id: Int, args: Array[ir.Ty]) -> Bool {
+  if !ir.below(id, p.adts.len()) || p.adts[id].item.name != "@tuple" {
+    return false
+  }
+  if let ir.Shape.Record(fields) = p.adts[id].shape {
+    if fields.len() != args.len() {
+      return false
+    }
+    for i in 0..<fields.len() {
+      if fields[i].ty != ir.Ty.Param(i) || fields[i].item.name != i.to_string() {
+        return false
+      }
+    }
+    return true
+  }
+  false
+}
+
+// Only the closed, flat wire types used by std.ai and std.nn can cross
+// this boundary. Check tuple declarations before inspecting their fields.
+fn standard_type(p: ir.Program, t: ir.Ty) -> String {
+  match t {
+    ir.Ty.Adt(id, args) if tuple_type(p, id, args) => "(" + args.iter().map(fn(a: ir.Ty) { standard_type(p, a) }).collect().join(", ") + ")",
+    ir.Ty.Array(a) => "Array[" + standard_type(p, a) + "]",
+    ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.String | ir.Ty.Unit => dump.ty(t),
+    _ => "?",
+  }
+}
+
+fn differentiable(p: ir.Program, t: ir.Ty, seen: Array[Int]) -> Bool {
+  match t {
+    ir.Ty.Tensor(_, _) | ir.Ty.F64 => true,
+    ir.Ty.Array(a) => a == ir.Ty.F64,
+    ir.Ty.Adt(id, args) if ir.below(id, p.adts.len()) && !seen.contains(id) => {
+      if let ir.Shape.Record(fields) = p.adts[id].shape {
+        if args.len() != p.adts[id].params.len() {
+          return false
+        }
+        for f in fields {
+          if !differentiable(p, subst(f.ty, args), seen.push(id)) {
+            return false
+          }
+        }
+        return true
+      }
+      false
+    },
+    _ => false,
+  }
+}
+
+fn elements(axes: Array[Int]) -> Int {
+  let mut size = 1
+  for axis in axes {
+    if axis < 1 || axis > 1048576 / size {
+      return 0
+    }
+    size *= axis
+  }
+  size
+}
+
+fn success(p: ir.Program, t: ir.Ty) -> Option[ir.Ty] {
+  if let ir.Ty.Adt(id, args) = t {
+    if args.len() == 2 && args[1] == ir.Ty.String && ir.below(id, p.adts.len()) && p.adts[id].item.name == "Result" {
+      if let ir.Shape.Enum(vs) = p.adts[id].shape {
+        if vs.len() == 2 && vs[0].item.name == "Ok" && vs[1].item.name == "Err" && field_types(vs[0].fields) == [ir.Ty.Param(0)] && field_types(vs[1].fields) == [ir.Ty.Param(1)] {
+          return Some(args[0])
+        }
+      }
+    }
+  }
+  None
+}
+
+fn scientific(p: ir.Program, name: String, args: Array[ir.Ty], t: ir.Ty) -> Bool {
+  let result = success(p, t)
+  if name.starts_with("ad.") {
+    if let ir.Ty.Function(ps, r, row) = args[1] {
+      if !differentiable(p, args[0], []) || ps != [args[0]] || r != ir.Ty.F64 || row.tail.is_some() || !row.operations.is_empty() {
+        return false
+      }
+      if name == "ad.value_and_grad" {
+        if let Some(ir.Ty.Adt(id, fields)) = result {
+          return tuple_type(p, id, fields) && fields == [ir.Ty.F64, args[0]]
+        }
+        return false
+      }
+      return result == Some(args[0]) && (name != "ad.hvp" || args[0] == args[2]) && (name != "ad.second_derivative" || args[0] == ir.Ty.F64)
+    }
+    return false
+  }
+  if !name.starts_with("tensor.") {
+    if name == "Json.encode" {
+      return result == Some(ir.Ty.String)
+    }
+    if name == "Json.decode" {
+      return args[0] == ir.Ty.String && result.is_some()
+    }
+    let payload = match result { Some(s) => s, None => return false }
+    let inputs = args.iter().map(fn(a: ir.Ty) { standard_type(p, a) }).collect().join(", ")
+    let signature = "fn(" + inputs + ") -> Result[" + standard_type(p, payload) + ", String]"
+    return ir.scientific_signatures().contains((name, signature))
+  }
+  if let ir.Ty.Tensor(_, _) = t {
+    if name == "tensor.zeros" || name == "tensor.ones" {
+      return true
+    }
+    if name == "tensor.filled" {
+      return args[0] == ir.Ty.F64
+    }
+    if name == "tensor.from_array" {
+      return args[0] == ir.Ty.Array(ir.Ty.F64)
+    }
+    if ["tensor.add", "tensor.sub", "tensor.mul", "tensor.div"].contains(name) {
+      return args.contains(t) && (args[0] == t || name == "tensor.add" || name == "tensor.mul") && args.iter().all(fn(a: ir.Ty) { a == t || a == ir.Ty.F64 })
+    }
+  }
+  if args.is_empty() {
+    return false
+  }
+  let (d, x) = match args[0] { ir.Ty.Tensor(d, x) => (d, x), _ => return false }
+  match name {
+    "tensor.data" => t == ir.Ty.Array(ir.Ty.F64),
+    "tensor.shape" => t == ir.Ty.Array(ir.Ty.Int),
+    "tensor.item" => t == ir.Ty.F64 && elements(x) == 1,
+    "tensor.sum" | "tensor.mean" | "tensor.max" => t == ir.Ty.F64,
+    "tensor.row_sum" | "tensor.row_mean" | "tensor.row_max" => x.len() == 2 && t == ir.Ty.Tensor(d, [x[0]]),
+    "tensor.transpose" => x.len() == 2 && t == ir.Ty.Tensor(d, [x[1], x[0]]),
+    "tensor.matmul_bias" | "tensor.matmul_bias_relu" | "tensor.matmul_bias_tanh" => scientific(p, "tensor.matmul", [args[0], args[1]], t) && scientific(p, "tensor.add_bias", [t, args[2]], t),
+    "tensor.add_relu" | "tensor.add_tanh" | "tensor.mul_add" | "tensor.mul_add_relu" => args.iter().all(fn(a: ir.Ty) { a == t }),
+    "tensor.add_bias" => x.len() == 2 && t == args[0] && args[1] == ir.Ty.Tensor(d, [x[1]]),
+    "tensor.matmul" => match args[1] {
+      ir.Ty.Tensor(e, y) => d == e && x.len() == 2 && y.len() == 2 && x[1] == y[0] && t == ir.Ty.Tensor(d, [x[0], y[1]]),
+      _ => false,
+    },
+    "tensor.reshape" => match t { ir.Ty.Tensor(e, y) => d == e && elements(x) == elements(y), _ => false },
+    "tensor.map" => match args[1] {
+      ir.Ty.Function(ps, r, row) => t == args[0] && ps == [ir.Ty.F64] && r == ir.Ty.F64 && row.tail.is_none() && row.operations.is_empty(),
+      _ => false,
+    },
+    "tensor.solve" | "tensor.least_squares" => {
+      let (e, y) = match args[1] { ir.Ty.Tensor(e, y) => (e, y), _ => return false }
+      if d != e || x.len() != 2 || y.is_empty() || y.len() > 2 || x[0] != y[0] || x[0] < x[1] || (name == "tensor.solve" && x[0] != x[1]) {
+        return false
+      }
+      let mut shape = y
+      shape[0] = x[1]
+      result == Some(ir.Ty.Tensor(e, shape))
+    },
+    _ => t == args[0],
+  }
+}
+
 // Fixed operand types, or one shared type `T` without functions for the
 // structural intrinsics (ADR 0288).
 fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[Int], t: ir.Ty, result: Int) -> Array[Report] {
   let r = Some(result)
+  if let Some((width, op)) = ir.component_integer(name) {
+    let mut carrier = ir.Ty.Int
+    if width.ends_with("128") {
+      match t {
+        ir.Ty.Adt(i, _) if ir.below(i, c.program.adts.len()) && c.program.adts[i].item.name == "@tuple" => {
+          carrier = ir.Ty.Adt(i, [ir.Ty.Int, ir.Ty.Int])
+        },
+        _ => return uses(c, b, position, args).concat(shape(r, "two-word integer", t)),
+      }
+    }
+    let params = if op == "neg" || op == "~" { [carrier] } else { [carrier, carrier] }
+    return args_against(c, b, position, args, params, r).concat(same(r, carrier, t))
+  }
+  if let Some(n) = ir.scientific(name) {
+    let mut out = uses(c, b, position, args).concat(arity(r, n, args.len()))
+    if !out.is_empty() {
+      return out
+    }
+    let mut ts: Array[ir.Ty] = []
+    for arg in args { ts = ts.push(peek(c, arg).unwrap()) }
+    if !scientific(c.program, name, ts, t) {
+      out = out.concat(shape(r, "scientific intrinsic signature", t))
+    }
+    return out
+  }
   let (kinds, out_kind, _) = match ir.intrinsic(name) {
     Some(k) => k,
     None => return uses(c, b, position, args),
@@ -2370,4 +2559,18 @@ pub fn describe(text: String) -> Array[String] {
   assert report_lines(ir.read(bad).unwrap()) == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)"]
   let good = header + "fn f0 m0 \"f\" @0:0..6 -> Unit !{e0}\n" + body
   assert report_lines(ir.read(good).unwrap()) == ["ok"]
+}
+
+@test
+fn scientific_shape_contracts() {
+  let p = ir.Program { source_file_count: 0, modules: [], traits: [], operations: [], adts: [], functions: [] }
+  let x = ir.Ty.Tensor("F32", [2, 3])
+  let y = ir.Ty.Tensor("F32", [3, 2])
+  assert scientific(p, "tensor.matmul", [x, y], ir.Ty.Tensor("F32", [2, 2]))
+  assert !scientific(p, "tensor.matmul", [x, x], x)
+  assert !scientific(p, "tensor.item", [x], ir.Ty.F64)
+  assert !scientific(p, "tensor.map", [x, ir.Ty.F64], x)
+  assert !scientific(p, "tensor.reshape", [x], ir.Ty.Tensor("F32", [4]))
+  assert scientific(p, "tensor.reshape", [x], y)
+  assert scientific(p, "tensor.row_max", [x], ir.Ty.Tensor("F32", [2]))
 }

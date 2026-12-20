@@ -65,7 +65,7 @@ pub fn translate(source: &mut String) -> Fallible<()> {
                 .iter()
                 .any(|i| i.names.iter().any(|n| n.text == "Soa"))
         });
-    if !imported_soa && !source.contains('[') {
+    if !imported_soa && !source.contains('[') && !source.contains("post") {
         return Ok(());
     }
     let Ok(tokens) = lex(source) else {
@@ -127,6 +127,25 @@ pub fn translate(source: &mut String) -> Fallible<()> {
             continue;
         }
         let member = word(dot + 1);
+        // The frozen checker already knows the exact signature and effect
+        // of Http.request. Expand the POST convenience call at its first comma.
+        if owner == "Http"
+            && member == "post"
+            && !receiver
+            && word(dot + 2) == "("
+            && list_len(dot + 2) == 4
+            && let Some(comma) = separators[dot + 2].1
+            && !tokens.windows(2).any(|p| {
+                matches!(p[0].text(source), "struct" | "enum" | "type")
+                    && p[1].text(source) == "Http"
+            })
+        {
+            let method = tokens[dot + 1].span;
+            let pos = tokens[comma].span.end;
+            edits.push((method.start, method.end, "request".to_owned()));
+            edits.push((pos, pos, "\"POST\",".to_owned()));
+            continue;
+        }
         let Some(kind) = annotation(owner, member) else {
             continue;
         };

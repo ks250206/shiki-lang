@@ -50,6 +50,28 @@ Ok("{\"error\":\"missing\"}")
 
 ステータスコードには数値の代わりに `http.StatusCode` enum（`http.StatusOk`、`http.StatusCreated`、`http.StatusNoContent`、`http.StatusNotFound`、`http.StatusInternalServerError` など全 61 種の標準コードと `http.StatusCustom(Int)`）も使えます。`http.StatusOk.text("hello")?`、`http.StatusNotFound.empty()`、`http.StatusSeeOther.redirect("/notes")?` のように応答を組み立てたり、`reply.status_code()?` を `match` で分岐したりできます。
 
+## WASI 0.2 でハンドラーを公開する
+
+Wasmtime 51 で待ち受ける場合、公開関数 `handle` を定義し、`main` は書きません。ホストが接続を受け付けるので、ゲストで `Http.listen` を呼ぶ必要はありません。配布版の CLI だけでビルドできます。
+
+```shiki title="handler.shiki"
+import std.http
+
+pub fn handle(req: http.Request) -> http.Response {
+  if req.method == "POST" && req.path == "/echo" {
+    return http.Response { status: 201, headers: [("x-mode", "echo")], body: req.body }
+  }
+  http.empty(404)
+}
+```
+
+```sh
+shiki build handler.shiki --target wasip2 -o handler.wasm
+wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm
+```
+
+別の端末で `curl -i --data-binary '雪' http://127.0.0.1:8080/echo` を実行すると、ステータス 201、ヘッダー `x-mode: echo`、本文 `雪` が返ります。`req.path` はクエリを含むので、この例では `/echo?x=1` は 404 になります。外部サービスへの転送には [HTTP・ネットワークの権限](../../reference/http/) を設定します。
+
 ## 同じ関数でサーバーを動かす
 
 標準インタプリタで `std.web` を使います。通信する関数には `effects { Async, Network }` とポリシーによる許可が必要です。リポジトリのルートで[サーバー](https://github.com/ks250206/shiki-lang/blob/main/examples/web/server.shiki)を起動します。

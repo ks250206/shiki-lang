@@ -6,6 +6,8 @@ use std::{
 
 fn cli(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("RUSTC", "/nonexistent/rustc")
+        .env("CARGO", "/nonexistent/cargo")
         .current_dir(dir)
         .args(args)
         .output()
@@ -53,7 +55,6 @@ fn wit_bindings_generates_the_example_without_overwriting() {
 }
 
 #[test]
-#[ignore = "requires wasm32-unknown-unknown"]
 fn shiki_component_round_trips_through_generated_bindings() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -86,7 +87,7 @@ async fn main() effects { Async, Unsafe, Console } {
     .unwrap();
     assert_eq!(
         success(dir, &["run", "main.shiki", "--policy", "policy.json"]),
-        "Ok(north🌙)\n"
+        "Ok(\"north🌙\")\n"
     );
 }
 

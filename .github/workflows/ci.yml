@@ -92,11 +92,16 @@ jobs:
           python-version: '3.13'
       - run: |
           ulimit -s 65536 || true
-          python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1
+          python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-stage1
           path: target/selfhost-bootstrap/stage1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-stage2
+          path: target/selfhost-bootstrap/stage2
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
@@ -159,6 +164,18 @@ jobs:
           SHIKI_REQUIRE_WASI=1 cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} -E 'binary(/^(selfhost_|portable_simd$|parallel_array$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2
+          path: target/selfhost-bootstrap/stage2
+      - name: Exercise WASI 0.2 commands, HTTP, sockets and typed components with embedded Stage 2
+        env:
+          SHIKI_REQUIRE_WASI: '1'
+          SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
+          SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_http_sockets --test interop
 
   rust:
     needs: scope
@@ -333,7 +350,6 @@ jobs:
           key: interop-pip-${{ runner.os }}-numpy2.3.5-wasmtime51.0.0-pyarrow26.0.1-h5py3.15.1
       - name: Prepare binding consumers
         run: |
-          rustup target add wasm32-unknown-unknown
           python3 -m venv "$RUNNER_TEMP/consumers"
           "$RUNNER_TEMP/consumers/bin/python" -m pip install --only-binary=:all: numpy==2.3.5 wasmtime==51.0.0 pyarrow==26.0.1 h5py==3.15.1
           echo "$RUNNER_TEMP/consumers/bin" >> "$GITHUB_PATH"
@@ -472,10 +488,11 @@ jobs:
           # A baseline build may have left its own shiki in target/release.
           unzip -jo target/candidate/shiki-*.zip '*/shiki' -d target/release
           chmod +x target/release/shiki
+      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
       - name: Test the ZIP in an empty network namespace
         run: |
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
-            env PATH="$PATH" /usr/bin/python3 scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target x86_64-unknown-linux-gnu
+            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 /usr/bin/python3 scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target x86_64-unknown-linux-gnu
       - name: Verify array workloads, timings and allocation budgets
         run: python scripts/bench_arrays.py --check --iterations 3 > array-performance.json
       - name: Check the LangArena port against its small inputs
@@ -486,6 +503,8 @@ jobs:
           name: shiki-array-performance
           path: array-performance.json
           if-no-files-found: warn
+      - name: Run direct WASI Preview 1 and WASI 0.2 conformance with the packaged CLI
+        run: python scripts/conformance.py --cli target/release/shiki
       - name: Detect silent fallback from the Core pipeline (ADR 0262)
         run: python3 -B scripts/test_conformance_fallback.py --cli target/release/shiki
       - name: Add wasm32-wasip1 target for pinned baseline migration checks
@@ -632,7 +651,7 @@ jobs:
           cargo test --locked -p shiki-interpreter --features http3,webrtc --lib host:: -- --include-ignored --test-threads=1
 
   gpu:
-    needs: scope
+    needs: [scope, selfhost-bootstrap]
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     env:
@@ -645,7 +664,29 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-      - run: SHIKI_REQUIRE_GPU_F64=1 cargo test --locked --features gpu --test science --test gpu_inference --test cnn -- --include-ignored --test-threads=1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2
+          path: target/selfhost-bootstrap/stage2
+      - run: cargo build --locked -p shiki-gpu
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - name: Read a returned tensor after its GPU session ends
+        run: cargo test --locked --features gpu -p shiki-interpreter --lib host_inspection_after_return -- --ignored --test-threads=1
+      - name: Lavapipe residency, fusion, training, offline benchmarks and WebGPU
+        run: cargo test --locked --features gpu --test science --test gpu_core_stage2 --test webgpu_conformance --test gpu_inference --test cnn --test autodiff --test neural -- --include-ignored --test-threads=1
+        env:
+          SHIKI_REQUIRE_GPU_F64: '1'
+          SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
+      - name: Compare CPU Core and GPU on Lavapipe
+        env:
+          SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
+        run: |
+          cargo build --locked -p shiki-cli --features gpu --bin shiki
+          export RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo
+          target/debug/shiki bench benchmarks/gpu/attention.shiki --target cpu,gpu --warmup 1 --iterations 1 --format json > comparison.json
+          jq -e '.target == "cpu,gpu" and [.benchmarks[].target] == ["cpu","gpu"] and all(.benchmarks[]; .samples == 10 and .medianNs > 0)' comparison.json
       - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 
   core:

@@ -202,7 +202,7 @@ use shiki_compiler::incremental::takes_value;
 pub fn normalize(args: &mut Vec<String>) {
     if !matches!(
         args.first().map(String::as_str),
-        Some("run" | "build" | "check" | "test" | "bench" | "prove")
+        Some("run" | "build" | "check" | "test" | "bench" | "prove" | "science")
     ) {
         return;
     }
@@ -272,12 +272,92 @@ pub fn debug_options(args: &mut Vec<String>) {
 }
 
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
+    let flags = args.split(|s| s == "--").next()?;
+    let webgpu = flags.iter().any(|s| s == "--webgpu");
     if primary() != "stage2" {
+        if webgpu && matches!(args.first()?.as_str(), "run" | "build") {
+            return Some(crate::report(
+                "webgpu",
+                "",
+                shiki_syntax::Diagnostic::new(
+                    "SHK-B002",
+                    shiki_syntax::Span::default(),
+                    "--webgpu requires a Stage 2 compiler. For CPU execution omit --webgpu or use --target interpreter.",
+                ),
+                flags.windows(2).any(|a| a == ["--format", "json"]),
+            ));
+        }
         return None;
     }
     #[cfg(shiki_embedded_stage2)]
-    if args.first().is_some_and(|s| s == "emit-wasi") {
+    if args.first().is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "emit-wasi" | "emit-wit" | "emit-component" | "emit-library-source"
+        )
+    }) {
         return embedded(args.to_vec()).map(ExitCode::from);
+    }
+    // GPU has its own verified Core service. Trace collection must not
+    // turn a Stage 2 request into a Stage 0 preflight.
+    if matches!(args.first()?.as_str(), "run" | "build" | "science")
+        && (webgpu || flags.windows(2).any(|a| a == ["--target", "gpu"]))
+    {
+        let pipeline = flags
+            .windows(2)
+            .find(|a| a[0] == "--pipeline")
+            .map(|a| a[1].as_str());
+        // Resolve the environment here too. The host handles legacy run and
+        // records the refusal of legacy build/science before either frontend.
+        let selected = match crate::pipeline::select(pipeline) {
+            Ok(crate::pipeline::Requested::Legacy) if webgpu => {
+                return Some(crate::report(
+                    "webgpu",
+                    "",
+                    shiki_syntax::Diagnostic::new(
+                        "SHK-B001",
+                        shiki_syntax::Span::default(),
+                        "--webgpu requires the core pipeline",
+                    ),
+                    flags.windows(2).any(|a| a == ["--format", "json"]),
+                ));
+            }
+            Ok(crate::pipeline::Requested::Legacy) => return None,
+            Err((opt, value)) => {
+                return Some(crate::invalid_value(
+                    opt,
+                    Some(&value),
+                    crate::pipeline::Requested::VALUES,
+                ));
+            }
+            Ok(selected) => selected,
+        };
+        let mut direct = args.to_vec();
+        if pipeline.is_none() && selected == crate::pipeline::Requested::Core {
+            direct.splice(1..1, ["--pipeline".into(), "core".into()]);
+        }
+        if args[0] != "science" {
+            let mut iter = flags.iter().skip(1);
+            let mut entry = false;
+            while let Some(arg) = iter.next() {
+                if takes_value(arg) {
+                    iter.next();
+                } else if !arg.starts_with('-') {
+                    entry = true;
+                }
+            }
+            if !entry {
+                direct.insert(
+                    1,
+                    if Path::new("shiki.toml").exists() {
+                        ".".into()
+                    } else {
+                        "main.shiki".into()
+                    },
+                );
+            }
+        }
+        return Some(invoke(direct).unwrap_or(ExitCode::FAILURE));
     }
     let host = ["SHIKI_PIPELINE_TRACE", "SHIKI_TEST_FORCE_LEGACY_FALLBACK"]
         .iter()
@@ -333,13 +413,20 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             _ => return None,
         }
     }
+    if cmd == "bench" && matches!(target, Some("cpu" | "gpu" | "cpu,gpu" | "gpu,cpu")) && !policy {
+        return Some((args.to_vec(), false));
+    }
     if cmd == "build" && target.is_none() {
         target = Some("wasm");
     }
-    host |= policy && !(target == Some("wasm") || cmd == "run" && target == Some("native"));
+    host |= policy
+        && !(matches!(target, Some("wasm" | "wasip2")) || cmd == "run" && target == Some("native"));
     // The distributed run command defaults to the interpreter.
     host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
-        || target.is_some_and(|t| !matches!(t, "native" | "js" | "jit" | "wasm-gc" | "wasm"))
+        || !(cmd == "build" && matches!(target, Some("wit" | "component" | "browser")))
+            && target.is_some_and(|t| {
+                !matches!(t, "native" | "js" | "jit" | "wasm-gc" | "wasm" | "wasip2")
+            })
         || (cmd == "bench" && target.is_some_and(|t| t != "native"));
     let path = entry.unwrap_or_else(|| {
         if Path::new("shiki.toml").exists() {
@@ -486,13 +573,21 @@ mod tests {
     }
 
     #[test]
+    fn library_builds_reach_stage2() {
+        for target in ["wit", "component", "browser"] {
+            let (args, preflight) = route(&format!("build --target={target} lib.shiki")).unwrap();
+            assert!(!preflight);
+            assert_eq!(args, ["build", "--target", target, "lib.shiki"]);
+        }
+    }
+
+    #[test]
     fn bindings_preflight_the_entry_then_use_the_host() {
         for flags in [
             "--target js --bindings typescript",
             "--bindings=python",
             "--bindings rust",
             "--bindings csharp",
-            "--target=wit",
         ] {
             let (args, preflight) = route(&format!("build {flags} -o out lib.shiki")).unwrap();
             assert!(preflight);

@@ -19,6 +19,12 @@ const AD_SINGULAR = "undefined or non-finite local derivative";
 const AD_UNSUPPORTED = "unsupported operation on a differentiated F64; use stop_gradient() to detach";
 // The tape being recorded, or null. Tracked values exist only meanwhile.
 let adTape = null;
+// Set only inside an isolated ADR 0340 worker. The tape and reachability
+// rules remain common to CPU and device execution.
+let adDevice = null;
+function adCompute(dtype, op, a, b, width) {
+  return adDevice ? adDevice.compute(dtype, op, a, b, width) : tensorKernel(op, a, b, width);
+}
 
 class AdTracked {
   constructor(x, node) { this.x = x; this.node = node; }
@@ -412,7 +418,10 @@ function adTranspose(a, m, n) {
   for (let i = 0; i < m; i++) for (let j = 0; j < n; j++) out[j * m + i] = a[i * n + j];
   return out;
 }
-function adMatmul(a, b, [m, k, n]) { return matrixProduct(adFloats(a), adFloats(b), m, k, n); }
+function adMatmul(a, b, [m, k, n], dtype) {
+  if (adDevice) return adDevice.matmul(dtype, a, b, [m, k, n]);
+  return matrixProduct(adFloats(a), adFloats(b), m, k, n);
+}
 // One array kind keeps the product loops monomorphic.
 function adFloats(xs) { return xs instanceof Float64Array ? xs : new Float64Array(xs); }
 
@@ -420,7 +429,7 @@ class AdLayer {
   constructor(op, a, b, output, width) {
     this.op = op; this.a = a; this.b = b; this.output = output; this.width = width;
   }
-  run(op, x, y) { return tensorKernel(op, x, y, this.width); }
+  run(op, x, y) { return adCompute(this.a.dtype, op, x, y, this.width); }
   reduction() { return this.op === "Sum" || this.op === "Mean" || this.op === "Max"; }
 
   // One diagonal per operand. Reductions combine rows after their
@@ -438,6 +447,7 @@ class AdLayer {
       case "Relu": return this.run("ReluSlope", a, []);
       case "Tanh": return this.run("TanhSlope", a, []);
       case "Exp": return this.output.slice();
+      case "Log": return this.run("Div", fill(1), a);
       case "Sqrt": return this.run("SqrtSlope", this.output, []);
       case "Max": return this.run("MaxWeight", a, []);
       default: throw new Error("non-diagonal layer");
@@ -472,6 +482,7 @@ class AdLayer {
         return this.run("Div", neg(num), this.b.data);
       }
       case "Exp": return dy.slice();
+      case "Log": return neg(this.run("Mul", slope, dy));
       case "Sqrt": return this.run("Mul", slope, neg(this.run("Div", dy, this.output)));
       case "Tanh": return this.run("Mul", this.run("Mul", this.output, dy), adFilled(dy.length, -2));
       default: return null;
@@ -533,8 +544,8 @@ class AdProduct {
 
   tangent(d) {
     // D(AB) = (DA)B + A(DB), without materializing a Jacobian.
-    const left = adMatmul(d.tensor(this.left), this.right.data, this.dims);
-    const right = adMatmul(this.left.data, d.tensor(this.right), this.dims);
+    const left = adMatmul(d.tensor(this.left), this.right.data, this.dims, this.left.dtype);
+    const right = adMatmul(this.left.data, d.tensor(this.right), this.dims, this.left.dtype);
     return left.map((x, i) => x + right[i]);
   }
 
@@ -569,26 +580,30 @@ class AdProduct {
     // product with a transposed operand, without the transpose.
     if (this.left.nodes) {
       const ids = this.left.nodes, right = adFloats(b);
+      const dx = adDevice?.matmul(this.left.dtype, g, adTranspose(right, k, n), [m, n, k]);
       for (let row = 0; row < m; row++) {
         if (!incoming.reached(start + row * n, n)) continue;
         const base = row * n;
         for (let col = 0; col < k; col++) {
           let sum = 0;
           const at = col * n;
-          for (let j = 0; j < n; j++) sum += g[base + j] * right[at + j];
+          if (dx) sum = dx[row * k + col];
+          else for (let j = 0; j < n; j++) sum += g[base + j] * right[at + j];
           adAccumulate(parents, ids[row * k + col], sum);
         }
       }
     }
     if (this.right.nodes) {
       const ids = this.right.nodes, left = adFloats(a);
+      const dx = adDevice?.matmul(this.left.dtype, adTranspose(left, m, k), g, [k, m, n]);
       for (let col = 0; col < n; col++) {
         let used = false;
         for (let i = col; i < m * n; i += n) if (incoming.set[start + i]) used = true;
         if (!used) continue;
         for (let row = 0; row < k; row++) {
           let sum = 0;
-          for (let i = 0; i < m; i++) sum += left[i * k + row] * g[i * n + col];
+          if (dx) sum = dx[row * n + col];
+          else for (let i = 0; i < m; i++) sum += left[i * k + row] * g[i * n + col];
           adAccumulate(parents, ids[row * n + col], sum);
         }
       }
@@ -669,7 +684,7 @@ function adLayer(op, a, b, values, width) {
 // science.rs `kernel` on a tensor that may be tracked.
 function adKernel(t, op, rhs, rows) {
   const width = rows ? t.shape.at(-1) : t.data.length;
-  const values = tensorKernel(op, t.data, rhs ? rhs.data : [], width);
+  const values = adCompute(t.dtype, op, t.data, rhs ? rhs.data : [], width);
   const nodes = adLayer(op, t, rhs, values, width);
   const reduction = op === "Sum" || op === "Mean" || op === "Max";
   if (reduction && !rows) return nodes ? new AdTracked(values[0], nodes[0]) : values[0];

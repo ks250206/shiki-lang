@@ -1,0 +1,14 @@
+[package]
+name = "shiki-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+shiki-interpreter = { workspace = true, features = ["gpu"] }
+shiki-syntax.workspace = true
+serde_json = "1"

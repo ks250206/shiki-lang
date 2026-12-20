@@ -1033,6 +1033,48 @@ fn repository_corpus() {
 
 const KNOWN_GAPS: &[&str] = &[];
 
+// ADR 0338 expands the constructor set and adds tensor negation. Pin both
+// sides of these differences explicitly because the seed is frozen.
+#[test]
+fn tensor_extensions_since_stage0() {
+    let cases = [
+        (
+            "fn f() { let x = Tensor[F64, 2].bogus([1.0, 2.0]) }",
+            "! SHK-P001 0:37:38 expected from_csv\n",
+            "! SHK-P001 0:37:38 expected tensor constructor\n",
+        ),
+        (
+            "fn f() { let x = Tensor[F64, 2].from_milli(1.0) }",
+            "! SHK-P001 0:42:43 expected from_csv\n",
+            "! SHK-P001 0:42:43 expected tensor constructor\n",
+        ),
+        (
+            "fn f(a: Tensor[F64, 1]) { let b = -a }",
+            "! SHK-T001 0:34:36 operator '-' is not defined for Tensor[F64, 1]\n",
+            concat!(
+                "def 0:3:4 0:3:4\n",
+                "def 0:5:6 0:5:6\n",
+                "def 0:30:31 0:30:31\n",
+                "def 0:35:36 0:5:6\n",
+                "type 0:3:4 fn(Tensor[F64, 1]) -> Unit\n",
+                "type 0:5:6 Tensor[F64, 1]\n",
+                "type 0:24:38 Unit\n",
+                "type 0:30:31 Tensor[F64, 1]\n",
+                "type 0:34:36 Tensor[F64, 1]\n",
+                "type 0:35:36 Tensor[F64, 1]\n",
+            ),
+        ),
+    ];
+    let packages = cases.map(|(source, _, _)| vec![("@".into(), source.into())]);
+    let output = run(&packages);
+    let mut parts = output.as_str();
+    for (package, (source, seed, current)) in packages.iter().zip(cases) {
+        assert_eq!(reference(package), seed, "{source}");
+        assert_eq!(frame(&mut parts), current, "{source}");
+    }
+    assert!(parts.is_empty());
+}
+
 #[test]
 fn scientific_types() {
     let mut cases = vec![
@@ -1044,7 +1086,6 @@ fn scientific_types() {
         "fn f[const N: Nat](m: Matrix[F64, N, 3]) -> Matrix[F64, N, 2] { m }",
         "fn f() { let x = Quantity[F64, Meter].bogus(1.0) }",
         "fn f() { let x = Quantity[F64, Meter].x(1.0) }",
-        "fn f() { let x = Tensor[F64, 2].bogus([1.0, 2.0]) }",
         r#"struct S { @serde(unit = "μm") x: Quantity[F64, Meter] }"#,
         r#"struct S { @serde(unit = "s⁻¹") x: Quantity[F64, Hertz] }"#,
         r#"struct S { @serde(unit = "m⁻²") x: Quantity[F64, Meter ^ -2] }"#,
@@ -1071,7 +1112,6 @@ fn loops(s: S, o: Option[Int], t: Quantity[F64, Second]) -> F64 {
         "fn f(a: Tensor[F64, Int]) {}",
         "fn f(a: Vector[F64, 0]) {}",
         "fn f(a: Quantity[F64, Foo]) {}",
-        "fn f(a: Tensor[F64, 1]) { let b = -a }",
         "fn f(a: Quantity[F64, Meter]) { let b = a.to(Second) }",
         "fn f(a: Complex[Int]) {}",
         "fn f() -> F64 { Quantity[F64, Micro[Meter]](2.0).to(Nano[Meter]) }",
@@ -1240,7 +1280,6 @@ fn main() effects { Console } {
         "fn f(a: Quantity[F64, Watt]) { let x = a.format_unit(Meter) }",
         "fn f(a: Quantity[F64, Watt]) { let x = a.format_unit((Joule / Second), 3) }",
         "fn f(a: Quantity[F64, Watt]) { let x = a.to((Joule / Second)) }",
-        "fn f() { let x = Tensor[F64, 2].from_milli(1.0) }",
         "fn f() { let x = Quantity[F64, Meter].from_csv(1.0) }",
         "fn f() { let x = Quantity[F64, Celsius].from_milli(1.0) }",
         "fn f(a: Complex) {}",

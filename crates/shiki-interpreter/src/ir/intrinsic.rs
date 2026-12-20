@@ -3,7 +3,7 @@
 //! An intrinsic is one closed operation with a fixed name, a fixed number
 //! of operands and either a fixed signature or one of the few generic
 //! forms over any closed value type (`value.eq`, `value.cmp`,
-//! `value.text`) or any type (`value.nests`). It never calls back into the program. Everything built
+//! `value.text`) or any type (`value.nests`). Tensor map and AD apply verified closures synchronously. Everything built
 //! from these, such as `Map`, `Set`, iterators and most string methods, is
 //! ordinary Core lowered from the WasmGC prelude (`std.wasmgc_prelude`).
 use super::IrTy;
@@ -64,6 +64,7 @@ enum Kind {
     String,
     Bytes,
     Any,
+    Dynamic,
 }
 
 intrinsics! {
@@ -178,6 +179,91 @@ intrinsics! {
     CryptoBytes = "crypto.bytes"() -> Bytes, alloc;
     CryptoError = "crypto.error"() -> String, alloc;
     ProviderCall = "provider.call"(Bytes) -> Bytes, alloc;
+    // ADR 0338. Dependent signatures are checked by scientific::valid.
+    TensorFromArray = "tensor.from_array"(Dynamic) -> Dynamic, record;
+    TensorZeros = "tensor.zeros"() -> Dynamic, record;
+    TensorOnes = "tensor.ones"() -> Dynamic, record;
+    TensorFilled = "tensor.filled"(Dynamic) -> Dynamic, record;
+    TensorReshape = "tensor.reshape"(Dynamic) -> Dynamic, record;
+    TensorItem = "tensor.item"(Dynamic) -> Dynamic, record;
+    TensorData = "tensor.data"(Dynamic) -> Dynamic, record;
+    TensorShape = "tensor.shape"(Dynamic) -> Dynamic, record;
+    TensorSum = "tensor.sum"(Dynamic) -> Dynamic, record;
+    TensorMax = "tensor.max"(Dynamic) -> Dynamic, record;
+    TensorMean = "tensor.mean"(Dynamic) -> Dynamic, record;
+    TensorRowSum = "tensor.row_sum"(Dynamic) -> Dynamic, record;
+    TensorRowMean = "tensor.row_mean"(Dynamic) -> Dynamic, record;
+    TensorRowMax = "tensor.row_max"(Dynamic) -> Dynamic, record;
+    TensorSoftmax = "tensor.softmax"(Dynamic) -> Dynamic, record;
+    TensorMatmul = "tensor.matmul"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorMatmulBias = "tensor.matmul_bias"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    TensorMatmulBiasRelu = "tensor.matmul_bias_relu"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    TensorMatmulBiasTanh = "tensor.matmul_bias_tanh"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    TensorAddRelu = "tensor.add_relu"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorAddTanh = "tensor.add_tanh"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorMulAdd = "tensor.mul_add"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    TensorMulAddRelu = "tensor.mul_add_relu"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    TensorAddBias = "tensor.add_bias"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorTranspose = "tensor.transpose"(Dynamic) -> Dynamic, record;
+    TensorRelu = "tensor.relu"(Dynamic) -> Dynamic, record;
+    TensorTanh = "tensor.tanh"(Dynamic) -> Dynamic, record;
+    TensorExp = "tensor.exp"(Dynamic) -> Dynamic, record;
+    TensorLog = "tensor.log"(Dynamic) -> Dynamic, record;
+    TensorSqrt = "tensor.sqrt"(Dynamic) -> Dynamic, record;
+    TensorStopGradient = "tensor.stop_gradient"(Dynamic) -> Dynamic, record;
+    TensorMap = "tensor.map"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorAdd = "tensor.add"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorSub = "tensor.sub"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorMul = "tensor.mul"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorDiv = "tensor.div"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorNeg = "tensor.neg"(Dynamic) -> Dynamic, record;
+    TensorLeastSquares = "tensor.least_squares"(Dynamic, Dynamic) -> Dynamic, record;
+    TensorSolve = "tensor.solve"(Dynamic, Dynamic) -> Dynamic, record;
+    AdGrad = "ad.grad"(Dynamic, Dynamic) -> Dynamic, record;
+    AdValueAndGrad = "ad.value_and_grad"(Dynamic, Dynamic) -> Dynamic, record;
+    AdHvp = "ad.hvp"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    AdSecondDerivative = "ad.second_derivative"(Dynamic, Dynamic) -> Dynamic, record;
+    JsonEncode = "Json.encode"(Dynamic) -> Dynamic, record;
+    JsonDecode = "Json.decode"(Dynamic) -> Dynamic, record;
+    CnnBatch = "Cnn.batch"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnInitialize = "Cnn.initialize"(Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnValidate = "Cnn.validate"(Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnForward = "Cnn.forward"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnBackward = "Cnn.backward"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnBackwardMse = "Cnn.backward_mse"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnTrain = "Cnn.train"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnTrainRegression = "Cnn.train_regression"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnCrossEntropy = "Cnn.cross_entropy"(Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    CnnOnnx = "Cnn.onnx"(Dynamic, Dynamic) -> Dynamic, record;
+    AiQuantizeI8 = "Ai.quantize_i8"(Dynamic) -> Dynamic, record;
+    AiMultiHead = "Ai.multi_head"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    AiLogits = "Ai.logits"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    AiLogitsI8 = "Ai.logits_i8"(Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    SafetensorsSaveCnn = "Safetensors.save_cnn"(Dynamic, Dynamic) -> Dynamic, record;
+    SafetensorsLoadCnn = "Safetensors.load_cnn"(Dynamic) -> Dynamic, record;
+    SafetensorsLoad = "Safetensors.load"(Dynamic, Dynamic) -> Dynamic, record;
+    RandomUniform = "Random.uniform"(Dynamic, Dynamic) -> Dynamic, record;
+    RandomIntegers = "Random.integers"(Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomNormal = "Random.normal"(Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomBernoulli = "Random.bernoulli"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomSampleIndices = "Random.sample_indices"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomNextU64 = "Random.next_u64"(Dynamic) -> Dynamic, record;
+    RandomNextF64 = "Random.next_f64"(Dynamic) -> Dynamic, record;
+    RandomNextInt = "Random.next_int"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomNextRange = "Random.next_range"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomNextNormal = "Random.next_normal"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomNextBernoulli = "Random.next_bernoulli"(Dynamic, Dynamic) -> Dynamic, record;
+    RandomNextExponential = "Random.next_exponential"(Dynamic, Dynamic) -> Dynamic, record;
+    RandomNextPoisson = "Random.next_poisson"(Dynamic, Dynamic) -> Dynamic, record;
+    RandomNextWeighted = "Random.next_weighted"(Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillUniform = "Random.fill_uniform"(Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillIntegers = "Random.fill_integers"(Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillNormal = "Random.fill_normal"(Dynamic, Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillBernoulli = "Random.fill_bernoulli"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillExponential = "Random.fill_exponential"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillPoisson = "Random.fill_poisson"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillWeighted = "Random.fill_weighted"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    RandomFillSampleIndices = "Random.fill_sample_indices"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
 }
 
 impl Intrinsic {
@@ -185,6 +271,9 @@ impl Intrinsic {
         Self::ALL.iter().copied().find(|i| i.name() == name)
     }
 
+    pub fn scientific(self) -> bool {
+        self.kinds().1 == Kind::Dynamic
+    }
     pub fn arity(self) -> usize {
         self.kinds().0.len()
     }
@@ -201,7 +290,7 @@ impl Intrinsic {
             Kind::Char => IrTy::Char,
             Kind::String => IrTy::String,
             Kind::Bytes => IrTy::Array(Box::new(IrTy::Int)),
-            Kind::Any => any.clone(),
+            Kind::Any | Kind::Dynamic => any.clone(),
         };
         (ps.iter().map(|k| ty(*k)).collect(), ty(r))
     }
