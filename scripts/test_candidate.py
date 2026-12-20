@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import json
 import os
 import tempfile
@@ -8,7 +9,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 
-from candidate import EXE, build, main, notices, pack, prepare_stage2, smoke, stage_wasi, target_dependencies, unpack
+from candidate import (EXE, build, main, notices, pack, prepare_stage2, reuse_stage2, smoke,
+                       stage_wasi, target_dependencies, unpack)
 
 
 class CandidateTest(unittest.TestCase):
@@ -147,6 +149,122 @@ class CandidateTest(unittest.TestCase):
         self.assertFalse((self.work / EXE).exists())
 
 
+class Stage2Test(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bundle = self.root / "bundle"
+        self.bundle.mkdir()
+        self.target = self.root / "cargo"
+        self.host = "x86_64-unknown-linux-gnu"
+        self.native = {"program.o": b"object", "runtime.c": b"runtime", "compiler_host.c": b"host"}
+        self.core = self.bundle / "core.json"
+        self.core.write_bytes(b'{"profile":"compiler-bootstrap","host_abi":1}')
+        (self.bundle / "target").write_bytes(b"linux")
+        for name, data in self.native.items():
+            (self.bundle / name).write_bytes(data)
+        self.enterContext(patch.dict(os.environ, GITHUB_SHA="revision"))
+
+    @patch("candidate.run")
+    @patch("candidate.prepare_stage2")
+    def test_export_copies_only_core_and_native_inputs(self, prepare, run):
+        prepare.return_value = self.bundle
+        (self.bundle / "core.txt").write_bytes(b"dump")
+        run.side_effect = ["revision", "host: " + self.host]
+        output = self.root / "dist/stage2"
+        with patch("sys.argv", ["candidate.py", "--export-stage2-dir", str(output)]):
+            main()
+        prepare.assert_called_once()
+        self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()},
+                         {**self.native, "core.json": self.core.read_bytes(), "target": b"linux",
+                          "host": self.host.encode()})
+
+    @patch("sys.stderr")
+    def test_reuse_flags_require_target(self, stderr):
+        for flags in (["--stage2-dir", "in"], ["--wasi-dir", "in"], ["--target", "host"],
+                      ["--export-wasi-dir", "out"]):
+            with self.subTest(flags=flags), patch("sys.argv", ["candidate.py", "--export-stage2-dir", "out",
+                                                               *flags]), self.assertRaises(SystemExit):
+                main()
+
+    @patch("candidate.emit_stage2")
+    def test_reuse_matching_target_without_building(self, emit):
+        for platform, host, label in (("linux", self.host, "linux"), ("darwin", "aarch64-apple-darwin", "macos"),
+                                      ("win32", "x86_64-pc-windows-msvc", "msvc"),
+                                      ("win32", "x86_64-pc-windows-gnu", "mingw")):
+            with self.subTest(host=host), patch("sys.platform", platform):
+                (self.bundle / "target").write_bytes(label.encode())
+                (self.bundle / "host").write_bytes(host.encode())
+                output = reuse_stage2(self.bundle, self.root / label, self.target, host)
+                self.assertEqual(output, self.root / label / "stage2/artifacts")
+                self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, self.native)
+        emit.assert_not_called()
+
+    @patch("candidate.ctypes.CDLL")
+    @patch("candidate.subprocess.run")
+    def test_foreign_target_emits_from_json_with_deterministic_marker(self, cargo, load):
+        if os.name == "nt":
+            self.enterContext(patch("_ctypes.FreeLibrary"))
+
+        def emit(path, length):
+            output = Path("".join(chr(path[i]) for i in range(length)))
+            self.assertEqual((output / "core.json").read_bytes(), self.core.read_bytes())
+            self.assertEqual((output / "deterministic").read_bytes(), b"")
+            for name, data in self.native.items():
+                self.assertFalse((output / name).exists())
+                (output / name).write_bytes(b"native-" + data)
+            return 0
+
+        fn = load.return_value.shiki_emit_v1
+        fn.side_effect = emit
+        for platform, host, library in (("darwin", "aarch64-apple-darwin", "libshiki_compiler.dylib"),
+                                        ("win32", "x86_64-pc-windows-msvc", "shiki_compiler.dll"),
+                                        ("linux", "aarch64-unknown-linux-gnu", "libshiki_compiler.so")):
+            with self.subTest(host=host), patch("sys.platform", platform):
+                (self.bundle / "host").write_bytes(self.host.encode())
+                output = reuse_stage2(self.bundle, self.root / "式 🧪" / platform, self.target, host)
+                self.assertEqual(cargo.call_args.args[0],
+                                 ["cargo", "build", "--release", "--locked", "-p", "shiki-cli", "--lib"])
+                load.assert_called_with(str(self.target / "release" / library))
+                self.assertEqual(fn.argtypes, [ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t])
+                self.assertEqual(fn.restype, ctypes.c_int64)
+                for name, data in self.native.items():
+                    self.assertEqual((output / name).read_bytes(), b"native-" + data)
+
+    @patch("candidate.emit_stage2")
+    def test_rejects_invalid_core_before_reuse_or_emission(self, emit):
+        self.core.unlink()
+        for data in (None, b"", b"{", b"[]", b"{}", b'{"profile":"user","host_abi":1}',
+                     b'{"profile":"compiler-bootstrap","host_abi":true}',
+                     b'{"profile":"compiler-bootstrap","host_abi":2}',
+                     b'{"profile":"compiler-bootstrap","host_abi":1,"x":NaN}'):
+            if data is not None:
+                self.core.write_bytes(data)
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "core.json"):
+                reuse_stage2(self.bundle, self.root, self.target, self.host)
+        emit.assert_not_called()
+
+    @patch("sys.platform", "linux")
+    @patch("candidate.ctypes.CDLL")
+    @patch("candidate.subprocess.run")
+    def test_incomplete_bundle_reemits_and_checks_status_and_outputs(self, cargo, load):
+        if os.name == "nt":
+            self.enterContext(patch("_ctypes.FreeLibrary"))
+        (self.bundle / "program.o").write_bytes(b"")
+        def fail(path, length):
+            (self.root / "stage2/artifacts/error.txt").write_bytes(b"Core verification failed")
+            return 2
+        fn = load.return_value.shiki_emit_v1
+        fn.side_effect = fail
+        with self.assertRaisesRegex(ValueError, "shiki_emit_v1.*2.*Core verification failed"):
+            reuse_stage2(self.bundle, self.root, self.target, self.host)
+        fn.side_effect = None
+        fn.return_value = 0
+        with self.assertRaisesRegex(ValueError, "program.o"):
+            reuse_stage2(self.bundle, self.root / "retry", self.target, self.host)
+
+
 class WasiTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -160,7 +278,8 @@ class WasiTest(unittest.TestCase):
         self.cache = self.root / "registry/guest"
         self.package = dict(self.record, license="MIT", repository=None,
                             manifest_path=str(self.cache / "Cargo.toml"))
-        self.enterContext(patch.dict(os.environ, GITHUB_SHA="revision", SHIKI_PREBUILT_WASI_DIR=""))
+        self.enterContext(patch.dict(os.environ, GITHUB_SHA="revision", SHIKI_PREBUILT_WASI_DIR="",
+                                     SHIKI_PREBUILT_STAGE2_DIR=""))
 
     def write_bundle(self):
         self.bundle.mkdir()
@@ -211,7 +330,7 @@ class WasiTest(unittest.TestCase):
 
         self.enterContext(patch("candidate.ROOT", self.root))
         self.enterContext(patch("candidate.SAMPLES", ()))
-        self.enterContext(patch("candidate.prepare_stage2", return_value=self.root / "stage2"))
+        self.prepare = self.enterContext(patch("candidate.prepare_stage2", return_value=self.root / "stage2"))
         self.enterContext(patch("candidate.smoke"))
         self.enterContext(patch("builtins.print"))
 
@@ -236,13 +355,19 @@ class WasiTest(unittest.TestCase):
 
         run.side_effect = command
         argv = ["candidate.py", "--target", "host", "--output", str(self.root)]
-        for flags, default in [(["--wasi-dir", str(self.bundle)], "ignored"), ([], str(self.bundle))]:
-            with self.subTest(flags=flags), patch("sys.argv", argv + flags), \
-                    patch.dict(os.environ, SHIKI_PREBUILT_WASI_DIR=default):
+        stage2 = self.root / "stage2"
+        flags = ["--wasi-dir", str(self.bundle), "--stage2-dir", str(stage2)]
+        for options, wasi_default, stage2_default in [(flags, "ignored", "ignored"), ([], str(self.bundle), str(stage2))]:
+            with self.subTest(flags=options), patch("sys.argv", argv + options), \
+                    patch.dict(os.environ, SHIKI_PREBUILT_WASI_DIR=wasi_default,
+                               SHIKI_PREBUILT_STAGE2_DIR=stage2_default), \
+                    patch("candidate.reuse_stage2", return_value=stage2) as reuse:
                 artifacts.reset_mock()
                 artifacts.side_effect = [[{"package_id": workspace}], [{"package_id": "windows-guest"}],
                                          [{"package_id": workspace, "executable": str(self.root / EXE)}]]
                 main()
+                self.prepare.assert_not_called()
+                self.assertEqual(reuse.call_args.args[0], stage2)
                 self.assertEqual(artifacts.call_args_list, [
                     call("shiki-providers"), call("shiki-gpu"), call("shiki-cli", "--features", "gpu")])
                 self.assertEqual(os.environ["SHIKI_PROVIDERS_DIR"], str(self.target))
@@ -271,6 +396,7 @@ class WasiTest(unittest.TestCase):
                                  [{"package_id": "cli", "executable": str(self.root / EXE)}]]
         with patch("sys.argv", ["candidate.py", "--target", "host", "--output", str(self.root)]):
             main()
+        self.prepare.assert_called_once()
         self.assertEqual([c.args for c in artifacts.call_args_list if "--target" in c.args], [
             ("shiki-providers", "--target", "wasm32-wasip1"),
             ("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1"),

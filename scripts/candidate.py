@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import hashlib
 import json
 import os
@@ -69,6 +70,7 @@ BASELINE = "specification/edition-2026.json"
 WASI_MODULES = ("shiki_providers.wasm", "shiki.wasm")
 WASI_PACKAGES = "wasi-packages.json"
 PACKAGE_FIELDS = ("name", "version", "source")
+STAGE2_NATIVE = ("program.o", "runtime.c", "compiler_host.c")
 
 
 def require(ok, message):
@@ -458,20 +460,113 @@ def prepare_stage2(work):
     return work / "stage2/artifacts"
 
 
+def rust_host():
+    return next(s.removeprefix("host: ") for s in run("rustc", "-vV").splitlines()
+                if s.startswith("host: "))
+
+
+def nonempty(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
+def export_stage2(directory):
+    with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:
+        artifacts = prepare_stage2(Path(tmp))
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ("core.json", "target", *STAGE2_NATIVE):
+            require(nonempty(artifacts / name), f"missing or empty Stage 2 artifact: {name}")
+            shutil.copyfile(artifacts / name, directory / name)
+        # The bridge's target label alone does not distinguish CPU architectures.
+        (directory / "host").write_text(rust_host(), encoding="utf-8")
+
+
+def emit_stage2(artifacts, target_dir):
+    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "shiki-cli", "--lib"],
+                   cwd=ROOT, check=True)
+    library = {"darwin": "libshiki_compiler.dylib", "win32": "shiki_compiler.dll"}.get(
+        sys.platform, "libshiki_compiler.so")
+    # Match the binary bridge's --save-temps invocation, using its captured JSON as input.
+    (artifacts / "deterministic").touch()
+    scalars = [ord(c) for c in str(artifacts)]
+    path = (ctypes.c_int64 * len(scalars))(*scalars)
+    lib = ctypes.CDLL(str(target_dir / "release" / library))
+    try:
+        emit = lib.shiki_emit_v1
+        emit.argtypes = [ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t]
+        emit.restype = ctypes.c_int64
+        status = emit(path, len(path))
+    finally:
+        if os.name == "nt":
+            # The subsequent GPU build must be able to replace this DLL.
+            import _ctypes
+            _ctypes.FreeLibrary(lib._handle)
+    if status:
+        error = artifacts / "error.txt"
+        detail = error.read_text(encoding="utf-8", errors="replace") if error.is_file() else "no diagnostic"
+        raise ValueError(f"shiki_emit_v1 failed ({status}): {detail}")
+
+
+def validate_stage2_core(core):
+    def invalid_number(value):
+        raise ValueError(f"invalid number: {value}")
+
+    require(nonempty(core), f"missing or empty Stage 2 artifact: {core}")
+    try:
+        request = json.loads(core.read_bytes(), parse_constant=invalid_number)
+    except ValueError as exc:
+        raise ValueError(f"invalid Stage 2 core.json: {exc}") from exc
+    require(isinstance(request, dict) and request.get("profile") == "compiler-bootstrap"
+            and type(request.get("host_abi")) is int and request["host_abi"] == 1,
+            "expected compiler-bootstrap core.json with host_abi 1")
+
+
+def reuse_stage2(directory, work, target_dir, host):
+    core = directory / "core.json"
+    validate_stage2_core(core)
+    if host.endswith("-msvc"):
+        expected = "msvc"
+    elif host.endswith("-windows-gnu"):
+        expected = "mingw"
+    else:
+        expected = "macos" if sys.platform == "darwin" else sys.platform
+    target = directory / "target"
+    producer = directory / "host"
+    artifacts = work / "stage2/artifacts"
+    artifacts.mkdir(parents=True)
+    if (target.is_file() and target.read_text(encoding="utf-8").strip() == expected
+            and (not producer.exists() or producer.read_text(encoding="utf-8").strip() == host)
+            and all(nonempty(directory / name) for name in STAGE2_NATIVE)):
+        for name in STAGE2_NATIVE:
+            shutil.copyfile(directory / name, artifacts / name)
+    else:
+        shutil.copyfile(core, artifacts / "core.json")
+        emit_stage2(artifacts, target_dir)
+    for name in STAGE2_NATIVE:
+        require(nonempty(artifacts / name), f"missing or empty Stage 2 artifact: {name}")
+    return artifacts
+
+
 def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--target")
     mode.add_argument("--export-wasi-dir", type=Path, help="build only the portable WASI artifacts")
+    mode.add_argument("--export-stage2-dir", type=Path, help="capture Stage 2 Core and native artifacts")
     parser.add_argument("--wasi-dir", type=Path, help="reuse WASI artifacts (default: SHIKI_PREBUILT_WASI_DIR)")
+    parser.add_argument("--stage2-dir", type=Path, help="reuse Stage 2 Core (default: SHIKI_PREBUILT_STAGE2_DIR)")
     parser.add_argument("--output", type=Path, default=ROOT / "target/candidate")
     args = parser.parse_args()
-    if args.export_wasi_dir and args.wasi_dir:
+    if not args.target and args.wasi_dir:
         parser.error("--wasi-dir requires --target")
+    if not args.target and args.stage2_dir:
+        parser.error("--stage2-dir requires --target")
     revision = run("git", "rev-parse", "HEAD").strip()
     require(os.environ.get("GITHUB_SHA", revision) == revision, "unexpected checkout")
     os.environ.pop("SHIKI_STAGE2_DIR", None)
     os.environ.pop("SHIKI_PROVIDERS_DIR", None)
+    if args.export_stage2_dir:
+        export_stage2(args.export_stage2_dir)
+        return
     target_dir = Path(json.loads(run("cargo", "metadata", "--locked", "--no-deps",
                                      "--format-version", "1"))["target_directory"])
     release = target_dir / "wasm32-wasip1/release"
@@ -480,8 +575,7 @@ def main():
         return
 
     version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
-    host = next(s.removeprefix("host: ") for s in run("rustc", "-vV").splitlines()
-                if s.startswith("host: "))
+    host = rust_host()
     require(host == args.target, f"expected {args.target}, got {host}")
     files = {p: (ROOT / p).read_bytes() for p in (*SAMPLES, BASELINE, "LICENSE")}
     wasi_dir = args.wasi_dir or os.environ.get("SHIKI_PREBUILT_WASI_DIR")
@@ -494,8 +588,11 @@ def main():
         require(data.startswith(b"!<arch>\n"), f"invalid native provider archive: {archive}")
         files[f"lib/shiki/{host}/{archive}"] = data
     os.environ["SHIKI_PROVIDERS_DIR"] = str(target_dir)
+    stage2_dir = args.stage2_dir or os.environ.get("SHIKI_PREBUILT_STAGE2_DIR")
     with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:
-        os.environ["SHIKI_STAGE2_DIR"] = str(prepare_stage2(Path(tmp)))
+        artifacts = (reuse_stage2(Path(stage2_dir), Path(tmp), target_dir, host)
+                     if stage2_dir else prepare_stage2(Path(tmp)))
+        os.environ["SHIKI_STAGE2_DIR"] = str(artifacts)
         try:
             cli, dependencies = build(host, provider_ids, packages)
         finally:
