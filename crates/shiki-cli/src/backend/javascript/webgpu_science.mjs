@@ -150,7 +150,8 @@ function webIntrinsic(ctx, name, args, span, spec) {
     case "str.upper": return a.toUpperCase();
     case "str.lower": return a.toLowerCase();
     default:
-      if (group === "f64" || group === "char") return method(ctx, a, op, args.slice(1), 0, span);
+      if (group === "char") return charMethod(a, op, args.slice(1), span);
+      if (group === "f64") return method(ctx, a, op, args.slice(1), 0, span);
       fail(span, "SHK-B001", "unsupported WebGPU intrinsic " + name);
   }
 }

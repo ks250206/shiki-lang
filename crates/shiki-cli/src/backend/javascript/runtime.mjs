@@ -490,7 +490,9 @@ function numericOp(ctx, name, args, span) {
     case "f64.neg": return negate(a, 0, span);
     case "f64.add": case "f64.sub": case "f64.mul": case "f64.div": case "f64.rem":
       return binary(a, {add:"+", sub:"-", mul:"*", div:"/", rem:"%"}[op], b, 0, span);
-    default: return method(ctx, a, op, args.slice(1), 0, span);
+    default:
+      if (name.startsWith("char.")) return charMethod(a, op, args.slice(1), span);
+      return method(ctx, a, op, args.slice(1), 0, span);
   }
 }
 const numericLanes = Symbol("numeric lanes");
@@ -936,8 +938,11 @@ function denseBytes(op, [a, b, c], span) {
       return BigInt(Math.sign(compare(a, b)));
     }
     case "value.text": return display(a);
-    case "value.nests": return (a?.depth ?? 0) < 100000;
-    case "trap.text": return fail(span, a.slice(0, 8), a.slice(9));
+    case "value.nests": return (a?.[depth] ?? 0) < VALUE_LIMIT;
+    case "trap.text": {
+      const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
+      return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
+    }
     case "str.bytes": return new TextDecoder().decode(new TextEncoder().encode(a).slice(Number(b), Number(c)));
     case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
     case "str.from_bytes": return new TextDecoder().decode(Uint8Array.from(a, Number));
