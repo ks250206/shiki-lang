@@ -213,7 +213,7 @@ pub fn cross_validate(x: Array[F64], y: Array[F64], k: Int, seed: Int, rate: F64
     return Err("invalid cross-validation inputs")
   }
   let order = shuffle(x.len(), seed)?
-  let mut predictions = (0..<y.len()).map(fn(i: Int) { 0.0 }).collect()
+  let mut predictions = Array.filled(y.len(), 0.0)
   for i in 0..<k {
     let part = partition(order, x.len() * i / k, x.len() * (i + 1) / k)
     let model = logistic(select(x, part.train)?, select(y, part.train)?, rate, steps)?
@@ -298,7 +298,7 @@ fn minimize(loss: fn(Array[F64]) -> F64, count: Int, rate: F64, steps: Int, tole
   if !rate.is_finite() || rate <= 0.0 || steps < 1 || steps > 10000 || count > 65536 || !tolerance.is_finite() || tolerance < 0.0 {
     return Err("invalid optimization parameters")
   }
-  let mut p = (0..<count).map(fn(i: Int) { 0.0 }).collect()
+  let mut p = Array.filled(count, 0.0)
   for step in 0..<steps {
     let g = p.grad(loss)?
     if tolerance > 0.0 && g.iter().all(fn(x: F64) { x.abs() <= tolerance }) { break }
@@ -645,7 +645,7 @@ pub fn cross_validate_softmax(rows: Array[Array[F64]], labels: Array[Int], class
     return Err("invalid cross-validation inputs")
   }
   let order = shuffle(n, seed)?
-  let mut counts = (0..<classes).map(fn(i: Int) { 0 }).collect()
+  let mut counts = Array.filled(classes, 0)
   for c in labels {
     if c < 0 || c >= classes {
       return Err("label outside class range")
@@ -694,7 +694,8 @@ pub struct Coefficients {
 
 fn block(weights: Array[F64], width: Int, k: Int) -> Coefficients {
   let start = k * (width + 1)
-  let slopes = (0..<width).map(fn(j: Int) { weights[start + j] }).collect()
+  let mut slopes: Array[F64] = []
+  for j in 0..<width { slopes = slopes.push(weights[start + j]) }
   Coefficients { weights: slopes, intercept: weights[start + width] }
 }
 
@@ -960,7 +961,9 @@ pub fn fit_scaler(rows: Array[Array[F64]], mode: Scaling) -> Result[FeatureScale
   }
   let width = rows[0].len()
   for row in rows {
-    if row.len() != width { return Err("ragged feature matrix") }
+    if row.len() != width {
+      return Err("ragged feature matrix")
+    }
   }
   let mut columns: Array[Scaler] = []
   let mut offset = 0.0
@@ -970,7 +973,9 @@ pub fn fit_scaler(rows: Array[Array[F64]], mode: Scaling) -> Result[FeatureScale
     let mut high = low
     for row in rows {
       let value = row[j]
-      if !value.is_finite() { return Err("non-finite feature") }
+      if !value.is_finite() {
+        return Err("non-finite feature")
+      }
       low = low.min(value)
       high = high.max(value)
       col = col.push(value)
@@ -985,12 +990,16 @@ pub fn fit_scaler(rows: Array[Array[F64]], mode: Scaling) -> Result[FeatureScale
         (quartile(ordered, 2), quartile(ordered, 3) - quartile(ordered, 1))
       },
       MinMax(a, b) => {
-        if !(b > a && (b - a).is_finite()) { return Err("invalid target interval") }
+        if !(b > a && (b - a).is_finite()) {
+          return Err("invalid target interval")
+        }
         offset = a
         (low, (high - low) / (b - a))
       },
     }
-    if !s.is_finite() { return Err("scale overflow") }
+    if !s.is_finite() {
+      return Err("scale overflow")
+    }
     columns = columns.push(Scaler { mean: c, scale: if s == 0.0 { 1.0 } else { s } })
   }
   Ok(FeatureScaler { columns: columns, offset: offset })

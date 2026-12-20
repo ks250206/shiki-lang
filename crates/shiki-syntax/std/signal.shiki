@@ -678,7 +678,9 @@ pub fn otsu_threshold(data: Array[F64], bins: Int) -> Result[F64, String] {
   if lo == hi {
     return Ok(lo)
   }
-  if !(hi - lo).is_finite() { return Err("intensity range overflow") }
+  if !(hi - lo).is_finite() {
+    return Err("intensity range overflow")
+  }
   let mut hist = Array.filled(bins, 0.0)
   let mut sum = 0.0
   let steps = (bins - 1).to_f64()
@@ -739,7 +741,9 @@ pub fn savgol_filter_xy(x: Array[F64], y: Array[F64], options: SavgolXyOptions) 
   for i in 0..<x.len() {
     let start = (i - window / 2).max(0).min(x.len() - window)
     let scale = (x[start + window - 1] - x[i]).max(x[i] - x[start])
-    if !scale.is_finite() { return Err("window span overflow") }
+    if !scale.is_finite() {
+      return Err("window span overflow")
+    }
     // Center the orthogonal polynomial basis at this observation. The
     // derivative at zero needs no extrapolation, even in one-sided windows.
     let mut t: Array[F64] = []
@@ -774,7 +778,7 @@ pub fn connected_components2d(mask: Array[Bool], rows: Int, cols: Int, connectiv
   if !dimensions(mask.len(), rows, cols) {
     return Err("invalid mask dimensions")
   }
-  let mut labels = (0..<mask.len()).map(fn(i: Int) { 0 }).collect()
+  let mut labels = Array.filled(mask.len(), 0)
   let mut areas: Array[Int] = []
   for start in 0..<mask.len() {
     if !mask[start] || labels[start] != 0 { continue }

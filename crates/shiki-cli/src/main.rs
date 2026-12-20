@@ -2702,19 +2702,55 @@ fn execute(
     };
     #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
-        let numeric = has_numeric_imports()
-            || sources.iter().any(|(p, _)| p == "<complex>")
+        let packed_lanes = sources.iter().any(|(p, _)| p == "<complex>")
             || checked.typed_spans().any(|(_, t)| {
-                matches!(t, shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))) || matches!(t, shiki_interpreter::Ty::Array(e) if matches!(e.as_ref(), shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)))
+                matches!(
+                    t,
+                    shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)
+                        | shiki_interpreter::Ty::Numeric(
+                            shiki_syntax::Numeric::Tensor(..) | shiki_syntax::Numeric::Complex(_)
+                        )
+                ) || matches!(
+                    t,
+                    shiki_interpreter::Ty::Array(e)
+                        if matches!(
+                            e.as_ref(),
+                            shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)
+                                | shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Complex(_))
+                        )
+                )
             });
-        let bytes = if numeric
+        let numeric = has_numeric_imports() || packed_lanes;
+        let bytes = if packed_lanes
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy
         {
-            let bytes = backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules)
-                .map_err(located)?;
-            pipeline::enter_direct(cmd, "wasm-gc");
-            bytes
+            match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
+                Ok(bytes) => {
+                    pipeline::enter_direct(cmd, "wasm-gc");
+                    bytes
+                }
+                Err(e) => pipeline::wasmgc(cmd, &checked, false).map_err(|_| located(e))?,
+            }
+        } else if numeric
+            && bindings.is_none()
+            && pipeline::requested() != pipeline::Requested::Legacy
+        {
+            match pipeline::try_wasmgc(cmd, &checked, false) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
+                        Ok(bytes) => {
+                            pipeline::enter_direct(cmd, "wasm-gc");
+                            bytes
+                        }
+                        Err(e) => {
+                            pipeline::record_wasmgc_unsupported(cmd);
+                            return Err(located(e));
+                        }
+                    }
+                }
+            }
         } else {
             pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?
         };

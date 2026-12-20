@@ -276,5 +276,9 @@ pub fn parse_numeric_columns(text: String, min_cols: Int) -> Result[Array[Array[
   }
   let size = width
   let selected = rows.iter().filter(fn(row: Array[F64]) { row.len() == size }).collect()
-  Ok((0..<size).map(fn(i: Int) { selected.iter().map(fn(r: Array[F64]) { r[i] }).collect() }).collect())
+  let mut cols: Array[Array[F64]] = []
+  for i in 0..<size {
+    cols = cols.push(selected.iter().map(fn(r: Array[F64]) { r[i] }).collect())
+  }
+  Ok(cols)
 }

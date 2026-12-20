@@ -271,7 +271,7 @@ pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Ar
   for i in 0..<inputs.len() {
     let item = inputs[i]
     if item.sigma == 0.0 {
-      draws = draws.push((0..<samples).map(fn(k: Int) { item.value }).collect())
+      draws = draws.push(Array.filled(samples, item.value))
     } else {
       let stream_seed = seed ^ ((i + 1) * 2654435761)
       draws = draws.push(random.normal(stream_seed, samples, item.value, item.sigma)?)
@@ -283,7 +283,8 @@ pub fn monte_carlo(seed: Int, samples: Int, f: fn(Array[F64]) -> F64, inputs: Ar
   let mut mean = 0.0
   let mut m2 = 0.0
   for k in 0..<samples {
-    let point = (0..<inputs.len()).map(fn(i: Int) { columns[i][k] }).collect()
+    let mut point: Array[F64] = []
+    for i in 0..<inputs.len() { point = point.push(columns[i][k]) }
     let y = f(point)
     let delta = y - mean
     mean += delta / (k + 1).to_f64()
@@ -302,7 +303,9 @@ pub fn propagate_correlated(f: fn(Array[F64]) -> F64, x: Array[F64], covariance:
   let data = covariance.to_flat()
   let mut scale = 0.0
   for v in data {
-    if !v.is_finite() { return Err("non-finite covariance") }
+    if !v.is_finite() {
+      return Err("non-finite covariance")
+    }
     scale = scale.max(v.abs())
   }
   if scale > 0.0 {
@@ -313,7 +316,9 @@ pub fn propagate_correlated(f: fn(Array[F64]) -> F64, x: Array[F64], covariance:
     }
     let eigen = linalg.jacobi_eigen(normalized, 100 * n * n, 1.0e-14)?
     for value in eigen.values {
-      if value < -1.0e-12 { return Err("indefinite covariance") }
+      if value < -1.0e-12 {
+        return Err("indefinite covariance")
+      }
     }
   }
   let (y, grad) = x.value_and_grad(f)?
@@ -340,7 +345,9 @@ pub fn bootstrap_statistic(data: Array[F64], f: fn(Array[F64]) -> F64, options: 
     return Err("expected a nonempty sample and 2..1048576 resamples")
   }
   for v in data {
-    if !v.is_finite() { return Err("non-finite sample") }
+    if !v.is_finite() {
+      return Err("non-finite sample")
+    }
   }
   let mut rng = random.rng(options.seed)
   let mut out: Array[F64] = []
@@ -375,8 +382,12 @@ pub fn sobol_sensitivity(f: fn(Array[F64]) -> F64, lower: Array[F64], upper: Arr
   for i in 0..<samples {
     let (u, next) = rng.fill_uniform(2 * d)?
     rng = next
-    let a = (0..<d).map(fn(j: Int) { lower[j] + u[j] * (upper[j] - lower[j]) }).collect()
-    let b = (0..<d).map(fn(j: Int) { lower[j] + u[j + d] * (upper[j] - lower[j]) }).collect()
+    let mut a: Array[F64] = []
+    let mut b: Array[F64] = []
+    for j in 0..<d {
+      a = a.push(lower[j] + u[j] * (upper[j] - lower[j]))
+      b = b.push(lower[j] + u[j + d] * (upper[j] - lower[j]))
+    }
     let ya = f(a)
     let yb = f(b)
     if !ya.is_finite() || !yb.is_finite() {

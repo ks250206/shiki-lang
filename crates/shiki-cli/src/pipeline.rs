@@ -479,6 +479,22 @@ pub fn wasmgc(
     checked: &shiki_interpreter::Checked<'_>,
     bindings: bool,
 ) -> Result<Vec<u8>, Diagnostic> {
+    try_wasmgc(command, checked, bindings).inspect_err(|_| {
+        record(command, "wasm-gc", "unsupported", Some(CORE_UNSUPPORTED));
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn record_wasmgc_unsupported(command: &str) {
+    record(command, "wasm-gc", "unsupported", Some(CORE_UNSUPPORTED));
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn try_wasmgc(
+    command: &str,
+    checked: &shiki_interpreter::Checked<'_>,
+    bindings: bool,
+) -> Result<Vec<u8>, Diagnostic> {
     use shiki_interpreter::{ir, wasmgc};
     let prepare = || {
         if requested() == Requested::Legacy
@@ -523,16 +539,13 @@ pub fn wasmgc(
             record(command, "wasm-gc", "core", None);
             Ok(bytes)
         }
-        Err(u) => {
-            record(command, "wasm-gc", "unsupported", Some(CORE_UNSUPPORTED));
-            Err(Diagnostic::new(
-                "SHK-B001",
-                u.span,
-                format!(
-                    "wasm-gc does not support {} ({CORE_UNSUPPORTED})",
-                    u.feature
-                ),
-            ))
-        }
+        Err(u) => Err(Diagnostic::new(
+            "SHK-B001",
+            u.span,
+            format!(
+                "wasm-gc does not support {} ({CORE_UNSUPPORTED})",
+                u.feature
+            ),
+        )),
     }
 }

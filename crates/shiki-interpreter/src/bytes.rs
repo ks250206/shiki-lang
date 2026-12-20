@@ -53,6 +53,9 @@ pub fn used(source: &str) -> bool {
         })
         .map(|t| t.text(source))
         .collect();
+    if terms.starts_with(&["module", "std", ".", "bytes"]) {
+        return false;
+    }
     terms.iter().enumerate().any(|(i, &word)| {
         word == "ByteBuf"
             || word == "Bytes"

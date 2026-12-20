@@ -344,8 +344,12 @@ pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
 /// Counterclockwise hull indices. Keep the first input index at each location.
 pub fn convex_hull_2d(points: Array[Vec2]) -> Array[Int] {
   let n = points.len()
-  if n == 0 { return [] }
-  let sorted_all = (0..<n).map(fn(i: Int) { i }).collect().sort_by_key(fn(i: Int) { points[i].y + 0.0 }).sort_by_key(fn(i: Int) { points[i].x + 0.0 })
+  if n == 0 {
+    return []
+  }
+  let mut all_ids: Array[Int] = []
+  for i in 0..<n { all_ids = all_ids.push(i) }
+  let sorted_all = all_ids.sort_by_key(fn(i: Int) { points[i].y + 0.0 }).sort_by_key(fn(i: Int) { points[i].x + 0.0 })
   let mut sorted: Array[Int] = [sorted_all[0]]
   for i in 1..<sorted_all.len() {
     let prev = points[sorted[sorted.len() - 1]]
