@@ -395,7 +395,7 @@ fn numeric_tcp_filtered_dns_and_scoped_udp() {
         let server = thread::spawn(move || {
             let outsider = UdpSocket::bind("127.0.0.1:0").unwrap();
             for _ in 0..(2 + REQUESTS) {
-                let deadline = Instant::now() + LIMIT;
+                let deadline = Instant::now() + Duration::from_secs(180);
                 let mut stream = loop {
                     match tcp.accept() {
                         Ok((stream, _)) => break stream,

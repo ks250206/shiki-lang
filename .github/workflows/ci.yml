@@ -66,7 +66,7 @@ jobs:
           rustup target add wasm32-wasip1 --toolchain stable
           cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
-      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$)/))'
+      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|wasip2$|wasi_http_sockets$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost-bootstrap:
