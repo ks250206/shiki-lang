@@ -145,6 +145,7 @@ jobs:
       - name: Prepare standalone WASI artifacts for development CLI tests
         run: |
           rustup target add wasm32-wasip1 --toolchain stable
+          cargo +stable build --locked --release -p shiki-cli --lib
           cargo +stable build --locked --release -p shiki-providers
           cargo +stable build --locked --release -p shiki-providers --target wasm32-wasip1
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=-zstack-size=33554432 -C strip=symbols" cargo +stable build --locked --release -p shiki-cli --bin shiki --target wasm32-wasip1
@@ -242,7 +243,8 @@ jobs:
           ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
 
   backends:
-    needs: candidate-linux
+    needs: [scope, package-linux]
+    if: needs.scope.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -278,7 +280,8 @@ jobs:
           cargo +stable nextest run --locked --release -p shiki-cli --test backends --partition hash:${{ matrix.shard }}
 
   portable:
-    needs: candidate-linux
+    needs: [scope, package-linux]
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -368,12 +371,10 @@ jobs:
           path: audit.json
           if-no-files-found: error
 
-  candidate-linux:
+  package-linux:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -386,6 +387,26 @@ jobs:
       - run: rustup component add rust-docs
       - run: python -B scripts/test_candidate.py
       - run: python -B scripts/test_cleanroom_e2e.py
+      - name: Add wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
+      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
+          if-no-files-found: error
+
+  candidate-linux:
+    needs: [scope, package-linux]
+    if: needs.scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - id: baselines-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -408,8 +429,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - name: Add wasm32-wasip1 target
-        run: rustup target add wasm32-wasip1
       - name: Build pinned v0.9 and v1.0 development compilers
         if: steps.baselines-cache.outputs.cache-hit != 'true'
         run: |
@@ -421,7 +440,15 @@ jobs:
         run: |
           curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ
           echo "$PWD/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
-      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
+      - name: Use the packaged CLI for benchmarks and conformance
+        run: |
+          # A baseline build may have left its own shiki in target/release.
+          unzip -jo target/candidate/shiki-*.zip '*/shiki' -d target/release
+          chmod +x target/release/shiki
       - name: Test the ZIP in an empty network namespace
         run: |
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
@@ -454,11 +481,6 @@ jobs:
         with:
           name: shiki-conformance
           path: conformance.json
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shiki-cli-x86_64-unknown-linux-gnu
-          path: target/candidate
           if-no-files-found: error
 
   candidate:
@@ -638,12 +660,13 @@ jobs:
           if-no-files-found: error
 
   guide:
-    needs: [scope, editor, candidate-linux, audit]
+    needs: [scope, editor, package-linux, candidate-linux, audit]
     if: >-
       github.event_name == 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
-      && (needs.candidate-linux.result == 'success' || needs.scope.outputs.docs_only == 'true')
+      && (needs.scope.outputs.docs_only == 'true'
+          || (needs.package-linux.result == 'success' && needs.candidate-linux.result == 'success'))
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
@@ -696,11 +719,12 @@ jobs:
         if: needs.scope.outputs.docs_only == 'true'
 
   pages:
-    needs: [scope, editor, candidate-linux, candidate, audit]
+    needs: [scope, editor, package-linux, candidate-linux, candidate, audit]
     if: >-
       github.event_name != 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
+      && needs.scope.outputs.docs_only != 'true' && needs.package-linux.result == 'success'
       && needs.candidate-linux.result == 'success' && needs.candidate.result == 'success'
     env:
       SHIKI_BASE: /shiki-lang/
@@ -749,8 +773,10 @@ jobs:
           path: docs/dist
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [rust, selfhost-bootstrap, selfhost, candidate-linux, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      && needs.scope.outputs.docs_only != 'true'
+    needs: [scope, rust, selfhost-bootstrap, selfhost, package-linux, candidate-linux, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
     runs-on: ubuntu-latest
     permissions:
       pages: write

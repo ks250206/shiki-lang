@@ -1,6 +1,8 @@
 //! ADR 0309. Build once with the bootstrap profile and exercise the resulting
 //! native Stage 2, including its dynamically linked compiler host.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost_link/capture.rs"]
+mod capture;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use serde_json::{Value, json};
@@ -323,13 +325,6 @@ fn unified_cli() {
     let s1 = dir.join("stage1.exe");
     stage1::build(&s1);
     let rust = Path::new(RUST);
-    let host = rust.parent().unwrap().join(if cfg!(target_os = "macos") {
-        "libshiki_compiler.dylib"
-    } else if cfg!(windows) {
-        "shiki_compiler.dll.lib"
-    } else {
-        "libshiki_compiler.so"
-    });
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let stage = dir.join("stage2/app.exe");
     success(
@@ -340,7 +335,7 @@ fn unified_cli() {
             .arg("compiler/main.shiki")
             .arg(stage.parent().unwrap())
             .arg("--compiler-host")
-            .arg(host)
+            .arg(capture::compiler_host())
             .output()
             .unwrap(),
     );

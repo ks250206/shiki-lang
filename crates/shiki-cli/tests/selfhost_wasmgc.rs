@@ -1,5 +1,7 @@
 //! ADR 0311. Exercise packaged frontend dispatch and the standalone guest.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost_link/capture.rs"]
+mod capture;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{fs, path::Path, process::Command};
@@ -15,13 +17,6 @@ fn direct_preview1() {
     let seed = dir.join("seed.exe");
     stage1::build(&seed);
     let cli = Path::new(env!("CARGO_BIN_EXE_shiki"));
-    let lib = cli.parent().unwrap().join(if cfg!(target_os = "macos") {
-        "libshiki_compiler.dylib"
-    } else if cfg!(windows) {
-        "shiki_compiler.dll.lib"
-    } else {
-        "libshiki_compiler.so"
-    });
     let stage = dir.join("stage/app.exe");
     assert!(
         Command::new(if cfg!(windows) { "python" } else { "python3" })
@@ -31,7 +26,7 @@ fn direct_preview1() {
             .arg("compiler/main.shiki")
             .arg(stage.parent().unwrap())
             .arg("--compiler-host")
-            .arg(lib)
+            .arg(capture::compiler_host())
             .status()
             .unwrap()
             .success()

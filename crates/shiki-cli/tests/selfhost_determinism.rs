@@ -14,9 +14,9 @@ use std::{
     time::Duration,
 };
 
-#[path = "selfhost_link/library.rs"]
-mod library;
-use library::library;
+#[path = "selfhost_link/capture.rs"]
+mod capture;
+use capture::{compiler_host, library};
 
 fn ok(cmd: &mut Command) -> Vec<u8> {
     let output = cmd.output().unwrap();
@@ -141,11 +141,7 @@ fn main() {}"#,
             .arg("--name")
             .arg(app);
         if compiler {
-            let mut host = library().to_owned();
-            if cfg!(target_env = "msvc") {
-                host.set_extension("dll.lib");
-            }
-            capture.arg("--compiler-host").arg(host);
+            capture.arg("--compiler-host").arg(compiler_host());
         }
         ok(&mut capture);
         let output = root.join(name);
