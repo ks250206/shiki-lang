@@ -339,7 +339,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       "hostTensor(ctx," + quote(name) + ",[" + list(xs) + "]," + s + spec + ")"
     },
     // Never emit worker-only helpers into the synchronous ESM runtime.
-    ir.Op.Intrinsic(name, xs) if !e.webgpu && (name.starts_with("f64.") || name.starts_with("char.") || ["str.bytes", "str.byte", "str.upper", "str.lower", "int.to_f64", "value.eq", "value.cmp", "value.text", "value.nests", "trap.text"].contains(name)) => "numericOp(ctx," + quote(name) + ",[" + list(xs) + "]," + s + ")",
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && (name.starts_with("f64.") || name.starts_with("char.") || ["str.bytes", "str.byte", "str.from_bytes", "str.upper", "str.lower", "int.to_f64", "int.unsigned_text", "value.eq", "value.cmp", "value.text", "value.nests", "trap.text"].contains(name)) => "numericOp(ctx," + quote(name) + ",[" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic(_, _) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
     ir.Op.Literal(ir.Literal.F64(bits)) if !e.webgpu => "floatFromBits(" + bits.to_string() + "n)",
     ir.Op.Intrinsic(name, xs) => {

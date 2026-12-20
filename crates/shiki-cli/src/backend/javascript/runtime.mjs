@@ -472,19 +472,30 @@ function numericOp(ctx, name, args, span) {
     case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
     case "str.bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
       .decode(new TextEncoder().encode(a).subarray(Number(b), Number(args[2])));
+    case "str.from_bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(Uint8Array.from(a, Number));
     case "str.upper": return a.toUpperCase();
     case "str.lower": return a.toLowerCase();
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
     case "char.is_whitespace": return /\p{White_Space}/u.test(a);
     case "int.to_f64": return Number(a);
+    case "int.unsigned_text": return BigInt.asUintN(64, a).toString();
     case "f64.parses": return method(ctx, a, "to_f64", [], 0, span).tag === "Some";
     // string_to_f64 has already checked the decimal syntax and range.
     case "f64.parse": return Number(a);
     case "f64.from_bits": return floatFromBits(a);
     case "f64.bits": return BigInt.asIntN(64, floatBits(a));
     case "f64.text": return numberText(a);
+    case "f64.fixed": return Number.isFinite(a) ? fixed(a, b) : numberText(a);
+    case "f64.exp_fixed": return Number.isFinite(a) ? scientificText(a, Number(b), "e") : numberText(a);
+    case "f64.exp_text":
+      return Number.isFinite(a)
+        ? (Object.is(a, -0) ? "-0e0" : a.toExponential().replace("e+", "e"))
+        : numberText(a);
     case "f64.to_f32": return Math.fround(a);
+    case "f64.to_f16": return rounded("F16", a);
+    case "f64.to_bf16": return rounded("BF16", a);
     // The Core prelude checks the range and wraps the truncated Int in Some.
     case "f64.to_int": return BigInt(Math.trunc(a));
     case "f64.neg": return negate(a, 0, span);

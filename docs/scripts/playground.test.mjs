@@ -233,7 +233,7 @@ test('standard library search, public declarations and deep links', async t => {
     assert.equal(await page.locator('#modules details').count(), modules.length)
     const api = JSON.parse(readFileSync('../specification/edition-2026.json'))
     const methods = page.locator('#methods [data-api]')
-    assert.equal(await methods.count(), Object.keys(api.methods).length + 25)
+    assert.equal(await methods.count(), Object.keys(api.methods).length)
     assert.equal(await page.locator('[data-api="Complex[F64].sqrt"]').count(), 1)
     assert.equal(await page.locator('[data-api="std.plot.export.encode"]').count(), 1)
     assert.equal(await page.locator('[data-api^="std.plot.export.bitmap."]').count(), 0)

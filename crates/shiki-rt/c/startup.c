@@ -90,7 +90,7 @@ static const char *diagnostic_code(U trap_code) {
 // overwrite callers[], and a bounds message lives only for the duration of trap.
 typedef struct {
     U count, frames[LIMIT];
-    const char *code;
+    char code[16];
     const Location *loc;
     char *message;
     size_t len;
@@ -105,7 +105,17 @@ static U fail(U count, U id, const Location *loc, const char *code, const char *
     for (U i = 1; i < count && i < LIMIT; ++i)
         pending.frames[i] = callers[count - i - 1];
     pending.loc = loc;
-    pending.code = code;
+    if (!strcmp(code, "SHK-R003") && len >= 9 && !memcmp(msg, "SHK-R", 5) &&
+        msg[5] >= '0' && msg[5] <= '9' &&
+        msg[6] >= '0' && msg[6] <= '9' &&
+        msg[7] >= '0' && msg[7] <= '9' && msg[8] == ' ') {
+        memcpy(pending.code, msg, 8);
+        pending.code[8] = '\0';
+        msg += 9;
+        len -= 9;
+    } else {
+        snprintf(pending.code, sizeof pending.code, "%s", code);
+    }
     pending.message = malloc(len ? len : 1);
     if (pending.message) {
         memcpy(pending.message, msg, len);
