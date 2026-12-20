@@ -106,7 +106,20 @@ pub fn finish_stage2() -> bool {
 
 pub fn provider_source(key: &str) -> Option<&'static str> {
     Some(match key {
-        "std.bytes" => include_str!("providers/bytes.shiki"),
+        "std.octets" => shiki_interpreter::bytes::prelude(),
+        "std.bytes" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let (_, dense) = shiki_syntax::standard_module("std.bytes")
+                    .unwrap()
+                    .split_once("// ADR 0342. Dense byte algorithms.")
+                    .unwrap();
+                let (algorithms, _) = dense
+                    .split_once("// ADR 0342. Shared byte prelude.")
+                    .unwrap();
+                format!("{}{algorithms}", include_str!("providers/bytes.shiki"))
+            })
+        }
         "std.compress" => include_str!("providers/compress.shiki"),
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),

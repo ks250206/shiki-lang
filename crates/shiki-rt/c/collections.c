@@ -166,6 +166,117 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return scalar(ctx, s, out, op, x, y);
   }
   switch (op) {
+  // ADR 0342. A view owns a reference to the allocation, and ptr may
+  // start inside it. No operation resizes a shared allocation.
+  case 109: case 110: case 119: {
+    size_t len = op == 119 ? a.u.len : (size_t)x;
+    if (len > INT32_MAX) goto oom;
+    h = allocate(f, len, 1);
+    if (!h) goto oom;
+    unsigned char *bytes = (unsigned char *)h->fields;
+    if (op == 109) memset(bytes, (unsigned char)y, len);
+    if (op == 110) h->text_len = 0;
+    if (op == 119)
+      for (size_t i = 0; i < len; i++)
+        bytes[i] = (unsigned char)((const Slot *)a.ptr)[i].word;
+    *out = zero;
+    out->kind = OCTETS;
+    out->owner = h;
+    out->ptr = bytes;
+    out->u.len = h->text_len;
+    return 0;
+  }
+  case 111: z = (int64_t)a.u.len; break;
+  case 112:
+    if ((uint64_t)y >= a.u.len) goto bounds;
+    z = ((const unsigned char *)a.ptr)[y];
+    break;
+  case 113:
+    if (y < 0 || c.word < y || (uint64_t)c.word > a.u.len) goto bounds;
+    *out = retain(f, a);
+    out->ptr = (const unsigned char *)a.ptr + y;
+    out->u.len = (size_t)(c.word - y);
+    return 0;
+  case 114: case 115: {
+    if ((uint64_t)y > a.u.len) goto bounds;
+    size_t used = (size_t)y, add = op == 114 ? 1 : c.u.len;
+    if (add > INT32_MAX || used > INT32_MAX - add) goto oom;
+    size_t total = used + add;
+    h = a.owner;
+    // Reserve only the unpublished suffix. A branch from a previously
+    // extended prefix detaches, even when it has the same capacity.
+    int reuse = h && a.ptr == h->fields && total <= h->capacity;
+    if (reuse) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+      reuse = (size_t)_InterlockedCompareExchange64((volatile __int64 *)&h->text_len, total, used) == used;
+#elif defined(SHIKI_PARALLEL)
+      size_t expected = used;
+      reuse = __atomic_compare_exchange_n(&h->text_len, &expected, total, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#else
+      reuse = h->text_len == used;
+      if (reuse) h->text_len = total;
+#endif
+    }
+    if (reuse) {
+      *out = retain(f, a);
+    } else {
+      size_t cap = used < 8 ? 16 : used * 2;
+      if (cap < total) cap = total;
+      h = allocate(f, cap, 1);
+      if (!h) goto oom;
+      h->text_len = total;
+      if (used) memcpy(h->fields, a.ptr, used);
+      *out = zero;
+      out->kind = OCTETS;
+      out->owner = h;
+      out->ptr = h->fields;
+    }
+    unsigned char *dst = (unsigned char *)h->fields + used;
+    if (op == 114) *dst = (unsigned char)c.word;
+    else if (add) memmove(dst, c.ptr, add);
+    out->u.len = total;
+    return 0;
+  }
+  case 116: case 117:
+    *out = retain(f, a);
+    out->kind = op == 116 ? OCTETS : TEXT;
+    return 0;
+  case 118:
+    h = allocate(f, a.u.len, sizeof(Slot));
+    if (!h) goto oom;
+    h->len = a.u.len;
+    h->depth = 1;
+    for (size_t i = 0; i < h->len; i++) {
+      h->fields[i].kind = INTEGER;
+      h->fields[i].word = ((const unsigned char *)a.ptr)[i];
+    }
+    *out = zero;
+    out->kind = ARRAY;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = h->len;
+    return 0;
+#ifdef SHIKI_PROVIDERS
+  case 120: {
+    extern void shiki_provider_v1_free(ProviderBuffer *);
+    ProviderBuffer reply = {0};
+    U status = shiki_provider_v1_packet(a.ptr, a.u.len, &reply);
+    h = reply.len < SIZE_MAX ? allocate(f, reply.len + 1, 1) : NULL;
+    if (h) {
+      unsigned char *dst = (unsigned char *)h->fields;
+      dst[0] = (unsigned char)status;
+      if (reply.len) memcpy(dst + 1, reply.data, reply.len);
+    }
+    shiki_provider_v1_free(&reply);
+    if (!h) goto oom;
+    *out = zero;
+    out->kind = OCTETS;
+    out->owner = h;
+    out->ptr = h->fields;
+    out->u.len = h->text_len;
+    return 0;
+  }
+#endif
   case 108: exit(x >= 0 && x <= 255 ? (int)x : 1);
 #ifdef SHIKI_PROVIDERS
   case 107: {

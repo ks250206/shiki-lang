@@ -40,6 +40,7 @@ enum {
   NICHE_OPT,
   NICHE_OK,
   NICHE_ERR,
+  OCTETS,
   CHARACTER = 35, FLOAT64 = 79
 };
 struct Header {

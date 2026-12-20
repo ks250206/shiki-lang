@@ -63,6 +63,7 @@ enum Kind {
     Char,
     String,
     Bytes,
+    Octets,
     Any,
     Dynamic,
 }
@@ -264,6 +265,18 @@ intrinsics! {
     RandomFillPoisson = "Random.fill_poisson"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
     RandomFillWeighted = "Random.fill_weighted"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
     RandomFillSampleIndices = "Random.fill_sample_indices"(Dynamic, Dynamic, Dynamic) -> Dynamic, record;
+    DenseFilled = "dense.filled"(Int,Int) -> Octets, alloc;
+    DenseNew = "dense.new"(Int) -> Octets, alloc;
+    DenseLen = "dense.len"(Octets) -> Int, alloc;
+    DenseAt = "dense.at"(Octets,Int) -> Int, alloc;
+    DenseSlice = "dense.slice"(Octets,Int,Int) -> Octets, alloc;
+    DensePush = "dense.push"(Octets,Int,Int) -> Octets, alloc;
+    DenseExtend = "dense.extend"(Octets,Int,Octets) -> Octets, alloc;
+    DenseUtf8 = "dense.utf8"(String) -> Octets, alloc;
+    DenseText = "dense.text"(Octets) -> String, alloc;
+    DenseArray = "dense.array"(Octets) -> Bytes, alloc;
+    DensePack = "dense.pack"(Bytes) -> Octets, alloc;
+    DenseExchange = "dense.exchange"(Octets) -> Octets, alloc;
 }
 
 impl Intrinsic {
@@ -289,6 +302,7 @@ impl Intrinsic {
             Kind::F64 => IrTy::F64,
             Kind::Char => IrTy::Char,
             Kind::String => IrTy::String,
+            Kind::Octets => IrTy::Octets,
             Kind::Bytes => IrTy::Array(Box::new(IrTy::Int)),
             Kind::Any | Kind::Dynamic => any.clone(),
         };
@@ -336,6 +350,43 @@ pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
         }
     }
     go(adts, t, &mut vec![])
+}
+
+impl Intrinsic {
+    /// Operations implemented by the packed byte and shared prelude
+    /// helpers in the synchronous ECMAScript runtime.
+    pub fn js_byte_helper(self) -> bool {
+        use Intrinsic::*;
+        matches!(
+            self,
+            DenseNew
+                | DenseFilled
+                | DenseLen
+                | DenseAt
+                | DenseSlice
+                | DensePush
+                | DenseExtend
+                | DenseUtf8
+                | DenseText
+                | DenseArray
+                | DensePack
+                | ValueText
+                | ValueEq
+                | ValueCmp
+                | ValueNests
+                | TrapText
+                | StrBytes
+                | StrByte
+                | StrFromBytes
+                | CharCode
+                | CharFrom
+                | IntBitAnd
+                | IntBitOr
+                | IntBitXor
+                | IntShl
+                | IntShr
+        )
+    }
 }
 
 impl Intrinsic {

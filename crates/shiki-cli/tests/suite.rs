@@ -11,6 +11,8 @@ mod cli_tools;
 mod cli_usage;
 #[path = "compatibility.rs"]
 mod compatibility;
+#[path = "dense.rs"]
+mod dense;
 #[path = "development.rs"]
 mod development;
 #[path = "eis.rs"]

@@ -2332,7 +2332,13 @@ fn load_snapshot(
     }
     let mut translation_error = None;
     // `--target wasm-gc` links its prelude as a hidden module (ADR 0288).
+    use shiki_interpreter::bytes as octets;
+    let dense = inputs.iter().any(|(_, s)| octets::used(s));
+    let prelude = prelude || dense;
     let mut extra = project.extra.clone();
+    if dense && !modules.contains_key(&(0, octets::MODULE.to_owned())) {
+        extra.push(octets::MODULE.into());
+    }
     if prelude {
         extra.push(prelude::MODULE.into());
     }
@@ -2418,6 +2424,9 @@ fn load_snapshot(
     }
     let additional = report.map(|r| &mut r.additional);
     let mut program = translation_error.map_or(result, Err)?;
+    if dense {
+        octets::install(&mut program, sources);
+    }
     sync.install(&mut program, sources)?;
     parallel::prepare(&mut program, sources, prelude)?;
     // SIMD normalization type-checks the entire program, so nested task

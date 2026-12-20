@@ -1,15 +1,84 @@
 module std.image
 import std.nn
 
+import std.bytes
+
+// Little-endian Gray16 and IEEE binary32. Channels are interleaved in
+// row-major order. Rgba8 uses straight alpha. Zero DPI means unspecified.
+pub enum PixelFormat { Gray8, Gray16, Rgb8, Rgba8, F32 }
+
 pub struct Image {
+  pub width: Int,
+  pub height: Int,
+  pub pixels: Array[Int],
+  pub format: PixelFormat,
+  pub data: bytes.Bytes,
+  pub dpi_x: F64,
+  pub dpi_y: F64,
+}
+
+// Stage 0 links Edition 2026 three-field literals through this adapter.
+// Keep literal field evaluation order and the original deferred validation
+// of malformed RGB data. New code can use rgb or from_bytes for validation.
+pub struct RgbFields {
   pub width: Int,
   pub height: Int,
   pub pixels: Array[Int],
 }
 
+pub fn from_rgb_fields(fields: RgbFields) -> Image {
+  let data = bytes.from_array(fields.pixels).unwrap_or(bytes.from_array([]).unwrap())
+  Image {
+    width: fields.width, height: fields.height, pixels: fields.pixels,
+    format: Rgb8, data, dpi_x: 0.0, dpi_y: 0.0,
+  }
+}
+
+pub fn bytes_per_pixel(format: PixelFormat) -> Int {
+  match format {
+    Gray8 => 1,
+    Gray16 => 2,
+    Rgb8 => 3,
+    Rgba8 => 4,
+    F32 => 4,
+  }
+}
+
+pub fn from_bytes(width: Int, height: Int, format: PixelFormat, data: bytes.Bytes) -> Result[Image, String] {
+  let stride = bytes_per_pixel(format)
+  if width <= 0 || height <= 0 || width > 2147483647 / stride / height || width * height * stride != data.len() {
+    return Err("image dimensions do not match byte length")
+  }
+  Ok(Image { width, height, format, data, pixels: data.to_array(), dpi_x: 0.0, dpi_y: 0.0 })
+}
+
+impl Image {
+  pub fn with_dpi(self: Self, x: F64, y: F64) -> Result[Self, String] {
+    if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
+      return Err("expected positive finite DPI")
+    }
+    Ok(Image { dpi_x: x, dpi_y: y, ..self })
+  }
+
+  pub fn size_mm(self: Self) -> Option[(F64, F64)] {
+    if self.dpi_x <= 0.0 || self.dpi_y <= 0.0 {
+      return None
+    }
+    Some((25.4 * self.width.to_f64() / self.dpi_x, 25.4 * self.height.to_f64() / self.dpi_y))
+  }
+}
+
+fn scaled(source: Image, result: Image) -> Result[Image, String] {
+  Ok(Image { dpi_x: source.dpi_x, dpi_y: source.dpi_y, ..result })
+}
+
+pub fn decode_bytes(data: bytes.Bytes) -> Result[Image, String] { decode(data.to_array()) }
+pub fn png_bytes(im: Image) -> Result[bytes.Bytes, String] { bytes.from_array(png(im)?) }
+pub fn jpeg_bytes(im: Image) -> Result[bytes.Bytes, String] { bytes.from_array(jpeg(im)?) }
+
 fn unpack(raw: Result[(Int, Int, Array[Int]), String]) -> Result[Image, String] {
   let (w, h, data) = raw?
-  Ok(Image { width: w, height: h, pixels: data })
+  from_bytes(w, h, Rgb8, bytes.from_array(data)?)
 }
 
 pub fn rgb(width: Int, height: Int, pixels: Array[Int]) -> Result[Image, String] {
@@ -29,19 +98,19 @@ pub fn jpeg(im: Image) -> Result[Array[Int], String] {
 }
 
 pub fn crop(im: Image, x: Int, y: Int, width: Int, height: Int) -> Result[Image, String] {
-  unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))
+  scaled(im, unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))?)
 }
 
 pub fn resize(im: Image, width: Int, height: Int) -> Result[Image, String] {
-  unpack(Raster.resize(im.width, im.height, im.pixels, width, height))
+  scaled(im, unpack(Raster.resize(im.width, im.height, im.pixels, width, height))?)
 }
 
 pub fn gray(im: Image) -> Result[Image, String] {
-  unpack(Raster.gray(im.width, im.height, im.pixels))
+  scaled(im, unpack(Raster.gray(im.width, im.height, im.pixels))?)
 }
 
 pub fn convolve(im: Image, kernel: Array[F64]) -> Result[Image, String] {
-  unpack(Raster.convolve(im.width, im.height, im.pixels, kernel))
+  scaled(im, unpack(Raster.convolve(im.width, im.height, im.pixels, kernel))?)
 }
 
 pub fn normalized(im: Image, height: Int, width: Int) -> Result[Array[F64], String] {
@@ -89,7 +158,7 @@ pub fn flip_horizontal(im: Image) -> Result[Image, String] {
       pixels = pixels.push(src[base + 2])
     }
   }
-  Ok(Image { width: w, height: h, pixels: pixels })
+  scaled(im, rgb(w, h, pixels)?)
 }
 
 pub fn flip_vertical(im: Image) -> Result[Image, String] {
@@ -103,7 +172,7 @@ pub fn flip_vertical(im: Image) -> Result[Image, String] {
     let base = (h - 1 - y) * row
     for j in 0..<row { pixels = pixels.push(src[base + j]) }
   }
-  Ok(Image { width: w, height: h, pixels: pixels })
+  scaled(im, rgb(w, h, pixels)?)
 }
 
 pub fn rotate90(im: Image) -> Result[Image, String] {
@@ -120,7 +189,8 @@ pub fn rotate90(im: Image) -> Result[Image, String] {
       pixels = pixels.push(src[base + 2])
     }
   }
-  Ok(Image { width: h, height: w, pixels: pixels })
+  let result = rgb(h, w, pixels)?
+  Ok(Image { dpi_x: im.dpi_y, dpi_y: im.dpi_x, ..result })
 }
 
 pub struct NHWC {

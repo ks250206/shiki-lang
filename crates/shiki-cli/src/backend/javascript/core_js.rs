@@ -29,7 +29,7 @@ pub(super) fn generate(
         });
     }
     let mut program = ir::lower_checked_to_core(checked)?;
-    check_portable_subset(&program)?;
+    check_js_subset(&program)?;
     let verified = if optimize {
         let mut config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
             span: Span::default(),
@@ -350,6 +350,9 @@ impl Emitter<'_> {
         let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
         Ok(match &i.op {
             Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
+            Op::Intrinsic(op, args) if op.js_byte_helper() => {
+                format!("denseBytes({},[{}],{s})", quote(op.name()), list(args))
+            }
             Op::Intrinsic(op, args) if op.xid_bit().is_some() => format!(
                 "xid({}.codePointAt(0),{})",
                 v(args[0]),

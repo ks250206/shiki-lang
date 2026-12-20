@@ -1452,7 +1452,7 @@ fn value_bytes(val: &Value, budget: &mut usize) -> bool {
             }
             match b {
                 crate::array::Buffer::Values(xs) => xs.iter().all(|v| value_bytes(v, budget)),
-                crate::array::Buffer::Packed(_) => true,
+                crate::array::Buffer::Dense(_) | crate::array::Buffer::Packed(_) => true,
                 crate::array::Buffer::Nullable(n) => {
                     (0..n.len()).all(|i| value_bytes(&n.item(i), budget))
                 }
@@ -3060,6 +3060,12 @@ impl Vm<'_> {
         {
             let function = sig.function;
             let mut args = args;
+            if n.text == "std::bytes::checked_array" && self.fuel.is_none() {
+                return Ok(crate::bytes::checked_array(&args[0], span)?);
+            }
+            if let Some(op) = crate::bytes::intrinsic(&n.text) {
+                return Ok(crate::bytes::run(op.name(), &args, span)?);
+            }
             // A portable SIMD kernel (ADR 0328) on flat lanes.
             if n.text.starts_with(crate::simd::KERNEL_PREFIX)
                 && self.fuel.is_none()

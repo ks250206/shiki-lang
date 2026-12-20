@@ -195,6 +195,14 @@ static int show(Sink *file, Slot root) {
       case BOOLEAN:
         put_string(v.word ? "true" : "false", file);
         break;
+      case OCTETS:
+        put_byte('[', file);
+        for (size_t i = 0; i < v.u.len; i++) {
+          if (i) put_string(", ", file);
+          put_int(file, ((const unsigned char *)v.ptr)[i]);
+        }
+        put_byte(']', file);
+        break;
       case CHARACTER:
       case TEXT:
         print_text(file, v, top != 0);

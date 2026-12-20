@@ -102,11 +102,11 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             }
             return array_slice(&out);
         }
-        "Bytes.hex" => hex::encode(bytes(&a[0])?),
+        "Bytes.hex" => hex::encode(super::common::byte_view(&a[0])?),
         "Bytes.from_hex" => {
             return array(hex::decode(input(2 * BYTE_LIMIT)?).map_err(|_| "invalid hex")?);
         }
-        "Bytes.base64" => BASE64_STANDARD.encode(bytes(&a[0])?),
+        "Bytes.base64" => BASE64_STANDARD.encode(super::common::byte_view(&a[0])?),
         "Bytes.from_base64" => {
             let encoded = input(BYTE_LIMIT.div_ceil(3) * 4)?;
             return array(
@@ -115,7 +115,7 @@ fn run(name: &str, a: &[V]) -> Data<V> {
                     .map_err(|_| "invalid base64")?,
             );
         }
-        "Bytes.base64url" => BASE64_URL_SAFE_NO_PAD.encode(bytes(&a[0])?),
+        "Bytes.base64url" => BASE64_URL_SAFE_NO_PAD.encode(super::common::byte_view(&a[0])?),
         "Bytes.from_base64url" => {
             let encoded = input(BYTE_LIMIT.div_ceil(3) * 4)?;
             return array(

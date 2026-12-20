@@ -274,6 +274,7 @@ fn ty_violations(
         | IrTy::F64
         | IrTy::Char
         | IrTy::String
+        | IrTy::Octets
         | IrTy::StrView => {}
         IrTy::Tensor(..) => {
             if super::scientific::spec(ty).is_none() {

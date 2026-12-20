@@ -1,0 +1,8 @@
+struct Bytes { n: Int }
+impl Bytes { pub fn empty() -> Bytes { Bytes { n: 52 } } }
+enum ByteBuf { X, Y }
+fn main() effects { Console } {
+  let b: Bytes = Bytes.empty()
+  let c: ByteBuf = ByteBuf.X
+  println(b.n)
+}

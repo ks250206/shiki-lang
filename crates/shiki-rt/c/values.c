@@ -9,7 +9,7 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
     int wrapped = a.kind == INLINE || is_niche(a.kind) || a.kind == NICHE_OPT;
     if (a.kind == NICHE_OPT || b.kind == NICHE_OPT) {
       cmp = (a.owner != NULL) - (b.owner != NULL);
-    } else if (a.kind == TEXT) {
+    } else if (a.kind == TEXT || a.kind == OCTETS) {
       size_t n = a.u.len < b.u.len ? a.u.len : b.u.len;
       cmp = n ? memcmp(a.ptr, b.ptr, n) : 0;
       if (!cmp) cmp = (a.u.len > b.u.len) - (a.u.len < b.u.len);

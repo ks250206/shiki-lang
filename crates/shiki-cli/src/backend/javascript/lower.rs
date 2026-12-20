@@ -3698,6 +3698,8 @@ impl Lower<'_> {
                 };
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
+                } else if let Some(op) = shiki_interpreter::bytes::intrinsic(name) {
+                    format!("denseBytes({},[{a}],{pos})", quote(op.name()))
                 } else if let Some(id) = self.reference(name, n.span) {
                     let callee = self.functions.get(name).map(|&i| &self.declarations[i]);
                     let target = if coop { format!("{id}$a") } else { id };

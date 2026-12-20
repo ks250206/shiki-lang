@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let b = Bytes.filled(27000000, 255).unwrap()
+  let v = b.slice(26999996, 27000000).unwrap()
+  println(b.len())
+  println(v)
+}

@@ -736,6 +736,7 @@ fn runtime_source(modules: &Modules) -> String {
     out.push_str("pub fn is_xid_start(c:char)->bool{xid(c,1)}\npub fn is_xid_continue(c:char)->bool{xid(c,2)}\n");
     for (name, body) in [
         ("value", include_str!("value.rs")),
+        ("bytes", include_str!("byte_storage.rs")),
         ("array", include_str!("array.rs")),
         ("bulk", include_str!("bulk.rs")),
         ("cursor", include_str!("cursor.rs")),
@@ -1998,6 +1999,9 @@ impl Lower<'_> {
     fn prepare_native_sigs(&mut self) {
         let checked = self.checked;
         for (i, f) in checked.program.functions.iter().enumerate() {
+            if crate::bytes::intrinsic(&f.name.text).is_some() {
+                continue;
+            }
             if let Some(sig) = self.native_sig_for(f) {
                 self.native_sigs.insert(format!("f{i}"), sig);
             }
@@ -3873,6 +3877,10 @@ impl Lower<'_> {
     }
 
     fn function(&mut self, out: &mut String, id: &str, f: &Function) {
+        if let Some(op) = crate::bytes::intrinsic(&f.name.text) {
+            writeln!(out,"pub(crate) fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{crate::bytes::run({:?},&args,{:?})}}",op.name(),f.name.span).unwrap();
+            return;
+        }
         self.current_always_answered = self
             .always_answered
             .get(&(std::ptr::from_ref(f) as usize))

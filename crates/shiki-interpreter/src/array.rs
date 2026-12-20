@@ -231,7 +231,7 @@ impl Nullable {
             Err(()) => return Err(item),
         };
         let fits = match (&xs.inner, &payload) {
-            (Buffer::Nullable(_), _) => false,
+            (Buffer::Nullable(_) | Buffer::Dense(_), _) => false,
             (_, None) => true,
             (Buffer::Packed(p), Some(x)) => Kind::scalar(x).is_some_and(|(k, _)| k == p.kind),
             (Buffer::Values(_), Some(_)) => true,
@@ -255,7 +255,7 @@ impl Nullable {
                     Arc::make_mut(p).push_word(word);
                 }
                 Buffer::Values(vs) => Arc::make_mut(vs).push(x),
-                Buffer::Nullable(_) => unreachable!("checked inner"),
+                Buffer::Dense(_) | Buffer::Nullable(_) => unreachable!("checked inner"),
             }
         } else {
             n.inner.replace(index, x);
@@ -275,6 +275,7 @@ impl Nullable {
 
 #[derive(Clone)]
 pub enum Buffer {
+    Dense(Arc<crate::bytes::Dense>),
     Packed(Arc<Packed>),
     // A Vec, not a slice, so a uniquely owned array can grow in place.
     Values(Arc<Vec<Value>>),
@@ -322,7 +323,7 @@ impl Buffer {
     /// Only packed words and boxed values can hold the placeholders for
     /// missing slots. Let the Shiki body box a second layer of options.
     pub fn nullable(inner: Buffer, valid: Option<Vec<u64>>) -> Option<Self> {
-        if matches!(inner, Self::Nullable(_)) {
+        if matches!(inner, Self::Dense(_) | Self::Nullable(_)) {
             return None;
         }
         if inner.is_empty() {
@@ -336,6 +337,7 @@ impl Buffer {
     }
     pub fn len(&self) -> usize {
         match self {
+            Self::Dense(x) => x.bytes().len(),
             Self::Packed(x) => x.data.len(),
             Self::Values(x) => x.len(),
             Self::Nullable(x) => x.len(),
@@ -346,6 +348,7 @@ impl Buffer {
     }
     pub fn item(&self, index: usize) -> Value {
         match self {
+            Self::Dense(x) => Kind::Int.value(x.bytes()[index] as u64),
             Self::Packed(x) => x.kind.value(x.data[index]),
             Self::Values(x) => x[index].clone(),
             Self::Nullable(x) => x.item(index),
@@ -354,14 +357,21 @@ impl Buffer {
     /// Every item as a value, without caching a view.
     pub fn values_vec(&self) -> Vec<Value> {
         match self {
+            Self::Dense(x) => x.values(),
             Self::Packed(x) => x.data.iter().map(|&w| x.kind.value(w)).collect(),
             Self::Values(x) => x.to_vec(),
             Self::Nullable(x) => x.values(),
         }
     }
-    /// Store a nullable buffer as values, so that an operation without a
-    /// path of its own sees the representation it expects.
+    // Mutating the compatibility Array[Int] permits all signed words.
+    fn widen_bytes(&mut self) {
+        if let Self::Dense(x) = self {
+            *self = Self::packed(Kind::Int, x.bytes().iter().map(|&b| u64::from(b)).collect());
+        }
+    }
+    /// Materialize compatibility storage before an operation that mutates it.
     pub fn unpack_nullable(&mut self) {
+        self.widen_bytes();
         if let Self::Nullable(x) = self {
             let values = match Arc::try_unwrap(std::mem::replace(
                 x,
@@ -385,6 +395,7 @@ impl Buffer {
         self.replace(index, item);
     }
     pub fn replace(&mut self, index: usize, item: Value) -> Value {
+        self.widen_bytes();
         if let Self::Packed(xs) = self {
             let old = xs.kind.value(xs.data[index]);
             if let Some((kind, word)) = Kind::scalar(&item)
@@ -427,7 +438,9 @@ impl Buffer {
     }
 
     pub fn push_with_capacity(&mut self, item: Value, cap: usize) {
+        self.widen_bytes();
         match self {
+            Self::Dense(_) => unreachable!("widened"),
             Self::Packed(xs) => {
                 if let Some((kind, word)) = Kind::scalar(&item)
                     && kind == xs.kind
@@ -485,6 +498,7 @@ impl Buffer {
                 let values: &mut Vec<Value> = Arc::make_mut(xs);
                 f(values);
             }
+            Self::Dense(_) => unreachable!("unpacked"),
             Self::Nullable(_) => unreachable!("unpacked"),
         }
     }
@@ -541,6 +555,7 @@ impl Buffer {
                 packed.data.truncate(len);
             }
             Self::Values(xs) => Arc::make_mut(xs).truncate(len),
+            Self::Dense(x) => *x = Arc::new(x.slice(0, len.min(x.bytes().len()))),
             Self::Nullable(_) if len == 0 => *self = Self::Values(Arc::new(Vec::new())),
             Self::Nullable(xs) if len >= xs.len() => {}
             Self::Nullable(xs) => {
@@ -604,6 +619,7 @@ impl Buffer {
                     dst.reserve(ys.data.len());
                     dst.extend(ys.data.iter().map(|&w| ys.kind.value(w)));
                 }
+                Self::Dense(ys) => dst.extend(ys.values()),
                 Self::Nullable(ys) => {
                     dst.reserve(ys.len());
                     dst.extend((0..ys.len()).map(|i| ys.item(i)));
@@ -669,9 +685,11 @@ impl PartialEq for Buffer {
                 .all(|(&w, val)| p.kind.value(w) == *val),
             (Self::Values(a), Self::Values(b)) => a == b,
             // Element by element, as values compare (a NaN equals nothing).
-            (Self::Nullable(_), _) | (_, Self::Nullable(_)) => {
-                (0..self.len()).all(|i| self.item(i) == other.item(i))
-            }
+            (Self::Dense(a), Self::Dense(b)) => a.bytes() == b.bytes(),
+            (Self::Dense(_), _)
+            | (_, Self::Dense(_))
+            | (Self::Nullable(_), _)
+            | (_, Self::Nullable(_)) => (0..self.len()).all(|i| self.item(i) == other.item(i)),
         }
     }
 }
@@ -684,6 +702,7 @@ impl Deref for Buffer {
             Self::Packed(xs) => xs
                 .view
                 .get_or_init(|| xs.data.iter().map(|&w| xs.kind.value(w)).collect()),
+            Self::Dense(x) => x.view.get_or_init(|| x.values().into()),
             Self::Nullable(xs) => xs.view.get_or_init(|| xs.values().into()),
         }
     }

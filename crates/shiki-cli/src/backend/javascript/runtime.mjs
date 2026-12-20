@@ -805,6 +805,60 @@ function assignPlace(value, path, item, span) {
   return array(copy, span);
 }
 function updateRecord(base, fields, span) { return record(base.name, { ...base.fields, ...fields }, span); }
+// ADR 0342. A builder owns the suffix after the last published prefix.
+// A saved prefix can be extended independently of its descendants.
+function denseBytes(op, [a, b, c], span) {
+  switch (op) {
+    case "value.eq": return equal(a, b);
+    case "value.cmp": {
+      if (a?.fields?.raw instanceof Uint8Array) {
+        const x = a.fields.raw, y = b.fields.raw;
+        for (let i = 0; i < Math.min(x.length, y.length); i++)
+          if (x[i] !== y[i]) return x[i] < y[i] ? -1n : 1n;
+        return BigInt(Math.sign(x.length - y.length));
+      }
+      return BigInt(Math.sign(compare(a, b)));
+    }
+    case "value.text": return display(a);
+    case "value.nests": return (a?.depth ?? 0) < 100000;
+    case "trap.text": return fail(span, a.slice(0, 8), a.slice(9));
+    case "str.bytes": return new TextDecoder().decode(new TextEncoder().encode(a).slice(Number(b), Number(c)));
+    case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
+    case "str.from_bytes": return new TextDecoder().decode(Uint8Array.from(a, Number));
+    case "char.code": return BigInt(a.codePointAt(0));
+    case "char.from": return String.fromCodePoint(Number(a));
+    case "int.bit_and": return a & b;
+    case "int.bit_or": return a | b;
+    case "int.bit_xor": return a ^ b;
+    case "int.shl": return BigInt.asIntN(64, a << b);
+    case "int.shr": return a >> b;
+    case "dense.filled": return new Uint8Array(Number(a)).fill(Number(b));
+    case "dense.new": return { data: new Uint8Array(Number(a)), end: 0 };
+    case "dense.len": return BigInt(a.length);
+    case "dense.at": return BigInt((a.data ?? a)[Number(b)]);
+    case "dense.slice": return (a.data ?? a).subarray(Number(b), Number(c));
+    case "dense.push":
+    case "dense.extend": {
+      const n = Number(b), push = op === "dense.push";
+      const end = n + (push ? 1 : c.length);
+      if (n !== a.end || end > a.data.length) {
+        const data = new Uint8Array(Math.max(16, n * 2, end));
+        data.set(a.data.subarray(0, n));
+        a = { data, end: n };
+      }
+      if (push) a.data[n] = Number(c);
+      else a.data.set(c, n);
+      a.end = end;
+      return a;
+    }
+    case "dense.utf8": return new TextEncoder().encode(a);
+    case "dense.text": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
+    case "dense.array": return array(Array.from(a, BigInt), span);
+    case "dense.pack": return Uint8Array.from(a, Number);
+    default: throw new Error("unsupported byte operation " + op);
+  }
+}
+
 function compare(a, b, ctx = hookRoot, span = "0:0:0") {
   // Standard Ord (ADR 0104): a source `cmp` orders nominal values.
   if (nominal(a)) return Number(callHook(ctx, a, "@cmp", [b], span));
@@ -864,6 +918,7 @@ function sortedCopy(ctx, v, span) {
   return copy.sort((x, y) => compare(sortable(x), sortable(y), ctx, span));
 }
 function equal(a, b) {
+  if (a instanceof Uint8Array) return a.length === b.length && a.every((x, i) => x === b[i]);
   if (typeof a !== "object") return a === b;
   if (a.complex) return Boolean(b.complex) && a.unit === b.unit && a.re === b.re && a.im === b.im;
   if (a.unit !== undefined) return a.unit === b.unit && a.value === b.value;
@@ -1296,6 +1351,7 @@ function showItems(out, items, each) {
   }
 }
 function showValue(out, value, shape) {
+  if (value instanceof Uint8Array) { out.push("[", value.join(", "), "]"); return; }
   if (value?.[dynValue]) value = value.value;
   if (value === undefined) return out.push("()");
   if (typeof value === "function") return out.push("<function>");

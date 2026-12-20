@@ -200,7 +200,8 @@ fn check_with(
             if matches!(t.kind, Exit::TailJump(_)) {
                 return Err(reject(t.span, "native tail jump"));
             }
-            if matches!(&t.kind, Exit::Trap{code,..} if code!=EXPLICIT_TRAP && code!="SHK-R004") {
+            if matches!(&t.kind, Exit::Trap{code,..} if code!=EXPLICIT_TRAP && code!="SHK-R004" && !(code=="SHK-R012" && b.instructions.last().is_some_and(|i|matches!(i.op,Op::Intrinsic(crate::ir::intrinsic::Intrinsic::TrapText,_)))))
+            {
                 return Err(reject(t.span, "native exit"));
             }
             if matches!(t.kind, Exit::Trap { .. }) && !narrow(t.span) {

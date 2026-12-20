@@ -296,7 +296,7 @@ impl<'a> Col<'a> {
         let repr = match buffer {
             Buffer::Nullable(n) => Repr::Nullable(n),
             Buffer::Values(vs) => Repr::Values(vs),
-            Buffer::Packed(_) => return None,
+            Buffer::Dense(_) | Buffer::Packed(_) => return None,
         };
         Some(Self {
             repr,

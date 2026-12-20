@@ -175,6 +175,43 @@ fn declared(p: Program) -> (Map[String, Visibility], Map[String, Visibility]) {
   (kinds, values)
 }
 
+// Only identifier tokens select the hidden module. The compiler itself
+// contains these names in signatures and string literals.
+pub fn uses_octets(source: String) -> Bool {
+  if !source.contains("Bytes") && !source.contains("ByteBuf") {
+    return false
+  }
+  let input = lexer.lex(source)
+  for t in input.tokens {
+    if t.kind == lexer.Kind.Ident && signatures.octet_types().contains(lexer.text(input.source, t)) {
+      return true
+    }
+  }
+  false
+}
+
+fn with_octets(program: Program) -> Program {
+  let (types, _) = declared(program)
+  let zero = Span { start: 0, end: 0 }
+  let mut names: Array[Name] = []
+  for text in signatures.octet_types() {
+    if types.contains_key(text) || program.imports.iter().any(fn(i: ast.Import) { i.alias.text == text || i.names.iter().any(fn(n: Name) { n.text == text }) }) { continue }
+    names = names.push(Name { text, span: zero })
+  }
+  // When both names are shadowed the alias stays inaccessible, but the
+  // virtual source still occupies its file id in the CLI source list.
+  let imp = ast.Import { path: "std.octets", alias: Name { text: "#octets", span: zero }, names, visibility: Visibility.Private }
+  Program { imports: program.imports.push(imp), ..program }
+}
+
+fn rgb_fields(node: ast.Expr, fields: Name, keys: Array[String]) -> ast.Expr {
+  ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], fields, keys)), ..node }
+}
+
+fn rgb_adapter(adapter: Name, child: Int) -> ast.Expr {
+  ast.Expr { kind: Syntax.Expr(ExprKind.Call(adapter)), children: [child], span: adapter.span }
+}
+
 fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
   if file >= 16384 || source.byte_len() >= 16777216 {
     return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
@@ -190,7 +227,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     Ok(e) => e,
     Err(d) => return Err(located(file, d)),
   }
-  let program = evaluated.program
+  let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(evaluated.program) } else { evaluated.program }
   let mut l = l
   let ancestors = l.active
   match expected {
@@ -248,13 +285,34 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       l = Loader { active: l.active.remove(imp.path), ..l }
     }
     aliases = aliases.insert(imp.alias.text, imp.path)
-    for n in imp.names { selected = selected.insert(n.text, imp.path) }
+    for n in imp.names {
+      // The portable std.bytes aliases name the same records and statics.
+      let home = if imp.path == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { imp.path }
+      selected = selected.insert(n.text, home)
+    }
   }
   // ADR 0119. Imported associated functions can look like methods or
   // built-in calls (e.g. a selected Watch.new). Only a method has a
   // receiver child. Keep the written owner for origin() to qualify.
   let mut arena = program.arena
   for (index, node) in program.arena.iter().enumerate() {
+    // Edition 2026 Image literals omit the new metadata. The adapter
+    // takes a record so field expressions run in their original order.
+    if let Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, args, ty, keys)) = node.kind && args.is_empty() && keys.len() == 3 && keys.contains("width") && keys.contains("height") && keys.contains("pixels") {
+      let image = match ty.text.split_once("::") {
+        Some((alias, raw)) => raw == "Image" && aliases.get(alias) == Some("std.image"),
+        None => ty.text == "Image" && selected.get(ty.text) == Some("std.image"),
+      }
+      if image {
+        aliases = aliases.insert("#image", "std.image")
+        let fields = Name { text: "#image::RgbFields", ..ty }
+        let adapter = Name { text: "#image::from_rgb_fields", ..ty }
+        let child = arena.len()
+        arena = arena.push(rgb_fields(node, fields, keys))
+        arena[index] = rgb_adapter(adapter, child)
+        continue
+      }
+    }
     let (owner, method, site, first) = match node.kind {
       Syntax.Expr(ExprKind.Method(n)) => match arena[node.children[0]].kind {
         Syntax.Expr(ExprKind.Var(v)) => (v.text, n.text, Span { start: v.span.start, end: n.span.end }, 1),

@@ -174,7 +174,7 @@ impl TypeTable {
             // `array.new_default` and initialize elements with `array.copy` /
             // `array.set`. Logical immutability is guaranteed by Core IR
             // codegen, which never mutates an array after construction.
-            String => CompositeInnerType::Array(ArrayType(FieldType {
+            String | Octets => CompositeInnerType::Array(ArrayType(FieldType {
                 element_type: StorageType::I8,
                 mutable: true,
             })),

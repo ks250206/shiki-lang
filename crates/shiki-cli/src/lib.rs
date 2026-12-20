@@ -244,7 +244,11 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
         .any(|i| {
             matches!(
                 i.op,
-                ir::core::Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _)
+                ir::core::Op::Intrinsic(
+                    ir::intrinsic::Intrinsic::ProviderCall
+                        | ir::intrinsic::Intrinsic::DenseExchange,
+                    _
+                )
             )
         });
     let mut dispatch = String::new();

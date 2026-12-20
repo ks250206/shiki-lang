@@ -1,12 +1,14 @@
 module std.tiff
 
 import std.numpy as np
+import std.bytes
+import std.image as raster
 
 // Classic TIFF (ADR 0100). Reading: little- (II) and big-endian (MM) files,
 // IFD chains (multi-page stacks from microscopes and detectors), strips or
 // tiles, chunky or planar samples, no compression, Deflate, PackBits and LZW,
 // the horizontal predictor, 8/16/32/64-bit unsigned and signed integers and
-// 16/32/64-bit IEEE floats, grayscale, RGB and RGBA. Writing: one strip per
+// 16/32/64-bit IEEE floats, grayscale, RGB and RGBA. Writing: one or more strips per
 // page with no compression, Deflate or PackBits. Samples are F64 in
 // row-major order with interleaved channels: (y * width + x) * samples + s.
 
@@ -88,6 +90,17 @@ pub fn image(width: Int, height: Int, samples: Int, bits: Int, format: SampleFor
 }
 
 pub fn encode(pages: Array[Page], compression: Compression, order: ByteOrder) -> Result[Array[Int], String] {
+  encode_pages(pages, compression, order, 0)
+}
+
+pub fn encode_strips(pages: Array[Page], compression: Compression, order: ByteOrder, rows_per_strip: Int) -> Result[bytes.Bytes, String] {
+  if rows_per_strip < 1 {
+    return Err("expected positive RowsPerStrip")
+  }
+  bytes.from_array(encode_pages(pages, compression, order, rows_per_strip)?)
+}
+
+fn settings(compression: Compression, order: ByteOrder) -> (String, Bool) {
   let method = match compression {
     Uncompressed => "none",
     Deflate => "deflate",
@@ -97,10 +110,126 @@ pub fn encode(pages: Array[Page], compression: Compression, order: ByteOrder) ->
     LittleEndian => false,
     BigEndian => true,
   }
+  (method, big)
+}
+
+fn encode_pages(pages: Array[Page], compression: Compression, order: ByteOrder, rows: Int) -> Result[Array[Int], String] {
+  let (method, big) = settings(compression, order)
   let raw = pages.iter().map(fn(p: Page) {
-    (p.width, p.height, p.samples, p.bits, format_name(p.format), p.description().unwrap_or(""), p.data)
+    let (x, y) = p.dpi().unwrap_or((0.0, 0.0))
+    let count = if rows == 0 { p.height } else { rows }
+    (p.width, p.height, p.samples, p.bits, format_name(p.format), p.description().unwrap_or(""), p.data, count, x, y)
   }).collect()
-  SciFormat.tiff_encode(raw, method, big)
+  SciFormat.tiff_encode_strips(raw, method, big)
+}
+
+pub fn encode_bytes(pages: Array[Page], compression: Compression, order: ByteOrder) -> Result[bytes.Bytes, String] {
+  bytes.from_array(encode(pages, compression, order)?)
+}
+
+pub fn decode_bytes(data: bytes.Bytes) -> Result[Array[Page], String] { decode(data.to_array()) }
+
+fn number(page: Page, id: Int, fallback: F64) -> F64 {
+  match page.tag(id) {
+    Some(t) => t.numbers.first().unwrap_or(fallback),
+    None => fallback,
+  }
+}
+
+impl Page {
+  // TIFF defaults to inches when ResolutionUnit is absent.
+  pub fn dpi(self: Self) -> Option[(F64, F64)] {
+    let unit = number(self, 296, 2.0)
+    let x = number(self, 282, 0.0)
+    let y = number(self, 283, 0.0)
+    if x <= 0.0 || y <= 0.0 {
+      return None
+    }
+    if unit == 3.0 {
+      return Some((x * 2.54, y * 2.54))
+    }
+    if unit == 2.0 { Some((x, y)) } else { None }
+  }
+}
+
+fn raster_layout(format: raster.PixelFormat) -> (Int, Int, SampleFormat, String) {
+  match format {
+    raster.Gray8 => (1, 8, Unsigned, "|u1"),
+    raster.Gray16 => (1, 16, Unsigned, "<u2"),
+    raster.Rgb8 => (3, 8, Unsigned, "|u1"),
+    raster.Rgba8 => (4, 8, Unsigned, "|u1"),
+    raster.F32 => (1, 32, Float, "<f4"),
+  }
+}
+
+pub fn from_image(im: raster.Image) -> Result[Page, String] {
+  let (samples, bits, format, dtype) = raster_layout(im.format)
+  let data = SciFormat.unpack(im.data.to_array(), dtype)?
+  let page = image(im.width, im.height, samples, bits, format, data)?
+  if im.dpi_x == 0.0 && im.dpi_y == 0.0 {
+    return Ok(page)
+  }
+  let tags = [
+    Tag { id: 282, kind: 5, numbers: [im.dpi_x], text: "" },
+    Tag { id: 283, kind: 5, numbers: [im.dpi_y], text: "" },
+    Tag { id: 296, kind: 3, numbers: [2.0], text: "" },
+  ]
+  Ok(Page { tags, ..page })
+}
+
+fn image_format(page: Page) -> Result[raster.PixelFormat, String] {
+  let n = page.samples
+  let b = page.bits
+  let format = if page.format == Float && n == 1 && b == 32 {
+    raster.F32
+  } else if page.format != Unsigned {
+    return Err("unsupported TIFF sample format")
+  }
+  else if n == 1 && b == 8 { raster.Gray8 }
+  else if n == 1 && b == 16 { raster.Gray16 }
+  else if n == 3 && b == 8 { raster.Rgb8 }
+  else if n == 4 && b == 8 { raster.Rgba8 }
+  else {
+    return Err("unsupported TIFF pixel layout")
+  }
+  if page.photometric != (if n == 1 { 1 } else { 2 }) {
+    return Err("unsupported TIFF photometric interpretation")
+  }
+  if n == 4 && number(page, 338, 2.0) != 2.0 {
+    return Err("expected unassociated TIFF alpha")
+  }
+  Ok(format)
+}
+
+fn make_image(page: Page, format: raster.PixelFormat, data: bytes.Bytes) -> Result[raster.Image, String] {
+  let im = raster.from_bytes(page.width, page.height, format, data)?
+  match page.dpi() {
+    Some(dpi) => im.with_dpi(dpi.0, dpi.1),
+    None => Ok(im),
+  }
+}
+
+pub fn to_image(page: Page) -> Result[raster.Image, String] {
+  let format = image_format(page)?
+  let data = bytes.from_array(SciFormat.pack(page.data, raster_layout(format).3)?)?
+  make_image(page, format, data)
+}
+
+pub fn encode_image(im: raster.Image, compression: Compression, order: ByteOrder, rows_per_strip: Int) -> Result[bytes.Bytes, String] {
+  let (samples, bits, format, _) = raster_layout(im.format)
+  let (method, big) = settings(compression, order)
+  let page = (im.width, im.height, samples, bits, format_name(format), "", im.data.to_array(), rows_per_strip, im.dpi_x, im.dpi_y)
+  bytes.from_array(SciFormat.tiff_encode_raw([page], method, big)?)
+}
+
+pub fn decode_image(data: bytes.Bytes) -> Result[raster.Image, String] {
+  let p = SciFormat.tiff_decode_raw(data.to_array(), 1)?[0]
+  let tags = p.8.iter().map(fn(t: (Int, Int, Array[F64], String)) { Tag { id: t.0, kind: t.1, numbers: t.2, text: t.3 } }).collect()
+  let header = Page {
+    width: p.0, height: p.1, samples: p.2, bits: p.3, format: format_of(p.4),
+    photometric: p.5, compression: p.6, planar: p.7, tags, data: [],
+  }
+  make_image(header, image_format(header)?, bytes.from_array(p.9)?)
 }
 
 pub async fn read(path: String) -> Result[Array[Page], String] effects { Async, FileSystem } {

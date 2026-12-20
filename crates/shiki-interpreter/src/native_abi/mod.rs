@@ -343,7 +343,7 @@ impl Repr {
             IrTy::Unit => Self::Unit,
             IrTy::Bool => Self::Number(Scalar::U8),
             IrTy::Int => Self::Number(Scalar::I64),
-            IrTy::String => Self::String,
+            IrTy::Octets | IrTy::String => Self::String,
             IrTy::Array(_) => Self::Array,
             IrTy::Slice(_) => Self::Slice,
             IrTy::F64 => Self::Number(Scalar::F64),

@@ -1543,6 +1543,15 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let (st, t) = apply(st, n, signature, args, false)?
     return Ok((St { conversions: st.conversions.push((n, data, decode)), ..st }, t))
   }
+  // The parser also accepts the legacy Bytes.* builtin namespace.
+  // Bind a declared associated function before trying those leaves.
+  if n.text.starts_with("Bytes.") && resolve.type_name(st.g, st.m, "Bytes").is_some() {
+    let member = n.text.split_once(".").unwrap().1
+    let name = "Bytes@" + member
+    if st.g.functions.contains_key(resolve.value_name(st.g, st.m, name)) {
+      return call(st, e, Name { text: name, ..n }, children, hint)
+    }
+  }
   // A declared Soa owns its associated functions and their generic arity.
   let builtin_soa = n.text.starts_with("Soa.") && resolve.type_name(st.g, st.m, "Soa") == None
   let count = ast.constructor_arity(n.text)
@@ -3264,6 +3273,10 @@ fn index(st: St, base: Int, at: Int) -> Out {
       let (st, i) = expect(st, at, Ty.TyInt)?
       Ok((st, if i == Ty.TyNever { Ty.TyNever } else { tensor.row(v) }))
     },
+    Ty.TyNamed("std.octets.Bytes", _) => {
+      let (st, i) = expect(st, at, Ty.TyInt)?
+      Ok((st, if i == Ty.TyNever { Ty.TyNever } else { Ty.TyInt }))
+    },
     Ty.TyNamed("Soa", rows) if rows.len() == 1 => {
       let (st, i) = expect(st, at, Ty.TyInt)?
       Ok((st, if i == Ty.TyNever { Ty.TyNever } else { rows[0] }))
@@ -4230,6 +4243,7 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
   let (st, source) = expr(st, c[1])?
   let element = match source {
     v if tensor.sized(v) => tensor.row(v),
+    Ty.TyNamed("std.octets.Bytes", _) => Ty.TyInt,
     Ty.TyNamed("Soa", rows) => rows[0],
     Ty.TyArray(t) => t,
     Ty.TyIter(t) => t,

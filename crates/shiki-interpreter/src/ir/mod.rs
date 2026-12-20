@@ -142,6 +142,7 @@ pub enum IrTy {
     Function(Vec<IrTy>, Box<IrTy>, Effects),
     Environment(FnId),
     Tensor(String, Vec<usize>),
+    Octets,
 }
 
 /// Concrete capabilities in stable order plus the optional rank-one tail.
