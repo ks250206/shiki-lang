@@ -465,6 +465,8 @@ jobs:
           if-no-files-found: warn
       - name: Detect silent fallback from the Core pipeline (ADR 0262)
         run: python3 -B scripts/test_conformance_fallback.py --cli target/release/shiki
+      - name: Add wasm32-wasip1 target for pinned baseline migration checks
+        run: rustup target add wasm32-wasip1
       - name: Compare independent results and migrate both development builds
         run: >
           python scripts/conformance.py --cli target/release/shiki
