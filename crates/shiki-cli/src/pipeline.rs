@@ -420,8 +420,31 @@ pub fn jit_unsupported(command: &str) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn enter_object() {
-    record("build", "native", "core", None);
+pub fn enter_direct(command: &str, target: &str) {
+    record(command, target, "core", None);
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn use_runner() -> bool {
+    requested() == Requested::Legacy || requested() == Requested::Core && forced_legacy()
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn enter_runner(command: &str, target: &str, d: &Diagnostic) -> Result<(), Diagnostic> {
+    if requested() == Requested::Core && !forced_legacy() {
+        record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            d.span,
+            format!(
+                "--pipeline core does not support this program on {target}: {}",
+                d.message
+            ),
+        ));
+    }
+    let _ = FALLBACK.set(CORE_UNSUPPORTED);
+    enter_legacy(command, target);
+    Ok(())
 }
 
 /// WasmGC has no fallback. Record the route before output or execution.

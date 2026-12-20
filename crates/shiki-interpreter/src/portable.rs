@@ -659,6 +659,12 @@ pub fn clock(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                 })
                 .await
             }
+            #[cfg(target_os = "wasi")]
+            "Clock.now_millis" | "Clock.monotonic_nanos"
+                if std::env::var("SHIKI_WASI_CLOCK").as_deref() != Ok("1") =>
+            {
+                outcome(Err(format!("permission denied: {name}").as_str()), span)
+            }
             "Clock.now_millis" => {
                 let Ok(elapsed) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
                     return outcome(Err("clock before UNIX epoch"), span);

@@ -40,6 +40,20 @@ fn run(name: &str, a: &[V]) -> Data<V> {
     let comp_cap = (input.len() / 2 + 32).min(BYTE_LIMIT);
     let decomp_hint = input.len().saturating_mul(2);
     let out = match name {
+        "Compress.zstd_compress" => ruzstd::encoding::compress_to_vec(
+            input.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ),
+        "Compress.zstd_decompress" => {
+            let limit = check_limit(a[1].integer())?;
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(input.as_slice())
+                .map_err(|_| "invalid compressed data".to_string())?;
+            let data = bounded_read(&mut decoder, decomp_hint, limit)?;
+            if !decoder.into_inner().is_empty() {
+                return Err("trailing compressed data".into());
+            }
+            data
+        }
         "Compress.gzip_compress" => {
             let mut enc = GzEncoder::new(Vec::with_capacity(comp_cap), Compression::default());
             enc.write_all(&input)

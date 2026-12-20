@@ -9,7 +9,9 @@ pub fn quote(text: String) -> String {
   let mut chunks: Array[String] = []
   let mut start = 0
   let mut i = 0
-  for c in text.chars() {
+  // char_byte_indices lowers to a streaming UTF-8 cursor. String ranges
+  // take scalar indices, so keep a separate counter for non-ASCII runs.
+  for (byte, c) in text.char_byte_indices() {
     let n = c.to_int()
     if n < 32 || c == '"' || c == '\\' {
       let escaped = match n {
@@ -20,10 +22,17 @@ pub fn quote(text: String) -> String {
           "\\u00" + hex[n / 16..<n / 16 + 1] + hex[n % 16..<n % 16 + 1]
         },
       }
-      chunks = chunks.push(text[start..<i]).push(escaped)
+      if start < i { chunks = chunks.push(text[start..<i]) }
+      chunks = chunks.push(escaped)
       start = i + 1
+      if byte + 1 == text.byte_len() {
+        return "\"" + chunks.join("") + "\""
+      }
     }
     i += 1
+  }
+  if chunks.is_empty() {
+    return "\"" + text + "\""
   }
   "\"" + chunks.push(text[start..<i]).join("") + "\""
 }
@@ -140,6 +149,7 @@ fn intrinsic(name: String) -> String {
     "crypto.exec" => "CryptoExec",
     "crypto.bytes" => "CryptoBytes",
     "crypto.error" => "CryptoError",
+    "provider.call" => "ProviderCall",
     _ => name,
   }
 }
@@ -288,4 +298,11 @@ fn write_program(x: ir.Program) -> String {
 pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool) -> String {
   let policy = if bootstrap { "\"profile\":\"compiler-bootstrap\",\"host_abi\":1," } else { "\"profile\":\"user\",\"host_abi\":null," }
   "{" + policy + "\"optimization\":\"default-v1\",\"abi\":" + ("3") + "," + "\"sources\":" + (source_list(sources)) + "," + "\"core\":" + (write_program(p)) + "}"
+}
+
+@test
+fn quotes_utf8_runs_around_escapes() {
+  assert quote("式🙂") == "\"式🙂\""
+  assert quote("\n式\"🙂\\") == "\"\\n式\\\"🙂\\\\\""
+  assert quote("式\t\r🙂") == "\"式\\t\\r🙂\""
 }

@@ -530,6 +530,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsLowercase, _) => 58,
             Op::Intrinsic(ir::intrinsic::Intrinsic::IntUnsignedText, _) => 59,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Bits, _) => 60,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _) => 107,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64FromBits, _) => 61,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF32, _) => 62,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF16, _) => 63,
@@ -541,6 +542,31 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Div, _) => 69,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Rem, _) => 70,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Neg, _) => 71,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Abs, _) => 82,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sqrt, _) => 83,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Floor, _) => 84,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Ceil, _) => 85,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Round, _) => 86,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Trunc, _) => 87,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Min, _) => 88,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Max, _) => 89,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Powi, _) => 90,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Atan2, _) => 91,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Hypot, _) => 92,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sin, _) => 93,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Cos, _) => 94,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Tan, _) => 95,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Asin, _) => 96,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Acos, _) => 97,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Atan, _) => 98,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Exp, _) => 99,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Ln, _) => 100,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Log10, _) => 101,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Log2, _) => 102,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sinh, _) => 103,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Cosh, _) => 104,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Tanh, _) => 105,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Cbrt, _) => 106,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Pow, _) => 72,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsFinite, _) => 73,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Parse, _) => 74,
@@ -704,6 +730,12 @@ impl<M: Module> Slots<'_, '_, M> {
                 imm = i64::from(step.args.first() == Some(&Action::Move(*source)));
                 if matches!(i.op, Op::Push(..)) { 18 } else { 17 }
             }
+            Op::Perform(k, _)
+                if p.operations[k.0].item.name == "Cli.exit"
+                    && self.body.m.get_name("shiki_host_v1_perform").is_none() =>
+            {
+                108
+            }
             Op::Perform(k, _) => {
                 let name = &p.operations[k.0].item.name;
                 if let Some(index) = crate::native_codegen::COMPILER_HOST
@@ -728,7 +760,11 @@ impl<M: Module> Slots<'_, '_, M> {
                     .unwrap() as i64;
                 19
             }
-            Op::Concat(..) => 20,
+            Op::Concat(left, _) => {
+                // A duplicate operand moves on its last occurrence.
+                imm = i64::from(step.args.contains(&Action::Move(*left)));
+                20
+            }
             Op::Own(..) => 21,
             Op::CheckedAdd(..) => 22,
             Op::CheckedSub(..) => 23,

@@ -118,7 +118,6 @@ fn rejects_bad_inputs_and_propagates_traps() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24"]
 fn compiled_targets_run_selected_code() {
     let d = fixture();
     let targets = "native,wasm,wasm-gc,js";
@@ -151,7 +150,6 @@ fn legacy_js_sinks_user_argument() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24"]
 fn imported_benchmark_runs_on_all_targets() {
     let d = tempfile::tempdir().unwrap();
     fs::write(

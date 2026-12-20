@@ -12,18 +12,6 @@ pub struct Slot {
 fn immediate(kind: String, words: String) -> Slot { Slot { kind, words, heap: false } }
 fn owned(kind: String, words: String) -> Slot { Slot { kind, words, heap: true } }
 
-pub fn excluded(t: ir.Ty) -> Bool {
-  match t {
-    ir.Ty.F64 => true,
-    ir.Ty.Array(a) => excluded(a),
-    ir.Ty.Slice(a) => excluded(a),
-    ir.Ty.Adt(_, ts) => ts.iter().any(excluded),
-    ir.Ty.Dyn(_, ts) => ts.iter().any(excluded),
-    ir.Ty.Function(ts, r, _) => excluded(r) || ts.iter().any(excluded),
-    _ => false,
-  }
-}
-
 fn tags(a: ir.Adt) -> Bool {
   match a.shape {
     ir.Shape.Record(_) => false,
@@ -57,10 +45,7 @@ fn payload(p: ir.Program, t: ir.Ty) -> String {
   }
 }
 
-pub fn slot(p: ir.Program, t: ir.Ty, bootstrap: Bool) -> Result[Slot, String] {
-  if !bootstrap && excluded(t) {
-    return Err("SHK-B001 F64")
-  }
+pub fn slot(p: ir.Program, t: ir.Ty) -> Result[Slot, String] {
   match t {
     ir.Ty.Unit => Ok(immediate("Unit", "")),
     ir.Ty.Bool => Ok(immediate("Number", "i8")),

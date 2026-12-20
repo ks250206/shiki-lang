@@ -6,10 +6,7 @@ use std::{
 use tempfile::tempdir;
 
 fn cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .args(args)
-        .output()
-        .unwrap()
+    shiki_command().args(args).output().unwrap()
 }
 
 #[test]
@@ -58,31 +55,31 @@ fn standard_library_limits_point_at_the_callers_code() {
             "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
             "{d}"
         );
-        assert_eq!(d["span"]["file"], main.to_str().unwrap(), "{d}");
+        assert_eq!(
+            d["span"]["file"],
+            main.canonicalize().unwrap().to_str().unwrap(),
+            "{d}"
+        );
         assert_eq!(d["line"], 4, "{d}");
     }
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn differential_execution_0() {
     differential_execution_shard(0, 4);
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn differential_execution_1() {
     differential_execution_shard(1, 4);
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn differential_execution_2() {
     differential_execution_shard(2, 4);
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn differential_execution_3() {
     differential_execution_shard(3, 4);
 }
@@ -90,6 +87,8 @@ fn differential_execution_3() {
 fn differential_execution_shard(shard: usize, shards: usize) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempdir().unwrap();
+    let clock = dir.path().join("clock.json");
+    fs::write(&clock, r#"{"clock":true}"#).unwrap();
     let fixture = dir.path().join("trap.shiki");
     fs::write(
         &fixture,
@@ -144,9 +143,6 @@ fn differential_execution_shard(shard: usize, shards: usize) {
     // Mutex, Semaphore and Atomic on the same scheduler (ADR 0186).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/locks.shiki"));
     cases.sort();
-    // Put a known Cargo-free full-runtime program first so warm-up populates
-    // `runtime-v1` for both targets before parallel workers fan out, and so
-    // the MIR dispatch check below is deterministic.
     let warmup = root.join("examples/generator.shiki");
     if let Some(pos) = cases.iter().position(|p| p == &warmup) {
         cases.swap(0, pos);
@@ -154,7 +150,14 @@ fn differential_execution_shard(shard: usize, shards: usize) {
     cases.push(fixture.clone());
     let check_case = |path: &Path| {
         let file = path.to_str().unwrap();
-        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let run = |target| {
+            let mut args = vec!["run", file, "--target", target, "--format", "json"];
+            // This fixture deliberately mixes a handled and a real clock.
+            if target == "wasm" && path.ends_with("task-handlers.shiki") {
+                args.extend(["--policy", clock.to_str().unwrap()]);
+            }
+            cli(&args)
+        };
         let reference = run("interpreter");
         assert_eq!(reference.status.success(), *path != fixture);
         for target in ["native", "wasm"] {
@@ -201,7 +204,7 @@ fn differential_execution_shard(shard: usize, shards: usize) {
         }
     });
     if shard == 0 {
-        for target in ["wasm", "native", "mir"] {
+        for target in ["wasm", "native"] {
             let output = dir.path().join(target);
             let r = cli(&[
                 "build",
@@ -216,7 +219,7 @@ fn differential_execution_shard(shard: usize, shards: usize) {
             match target {
                 "wasm" => assert!(data.starts_with(b"\0asm")),
                 "native" => assert!(Command::new(output).output().unwrap().status.success()),
-                _ => assert!(String::from_utf8(data).unwrap().contains("fn dispatch(")),
+                _ => unreachable!(),
             }
         }
     }
@@ -224,7 +227,6 @@ fn differential_execution_shard(shard: usize, shards: usize) {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "uses /dev/full, rustc and Node.js in CI"]
 fn write_failure_keeps_imported_call_span() {
     let dir = tempdir().unwrap();
     let main = dir.path().join("main.shiki");
@@ -237,7 +239,7 @@ fn write_failure_keeps_imported_call_span() {
     let source = "pub fn emit() effects { Console } { println(42) }";
     fs::write(&lib, source).unwrap();
     for target in ["interpreter", "native", "wasm"] {
-        let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let result = shiki_command()
             .arg("run")
             .arg(&main)
             .args(["--target", target, "--format", "json"])
@@ -260,11 +262,10 @@ fn write_failure_keeps_imported_call_span() {
 // Built executables, WASI modules and JavaScript programs report runtime
 // errors at the same `path:line:column` as `shiki run` (ADR 0128).
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn built_artifacts_report_runtime_errors_with_source_positions() {
     let dir = tempdir().unwrap();
     let run_in = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_shiki"))
+        shiki_command()
             .current_dir(dir.path())
             .args(args)
             .output()
@@ -351,21 +352,16 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             "{}",
             String::from_utf8_lossy(&built.stderr)
         );
-        // A host gives the module the stack its call depth limit needs
-        // (ADR 0153): here a worker with 8 MiB, enough for 10,000 calls.
-        let wasi = "const {Worker}=require('node:worker_threads');\
-            new Worker(`const {WASI}=require('node:wasi');const fs=require('node:fs');\
-            const {workerData}=require('node:worker_threads');\
-            const w=new WASI({version:'preview1',args:['x'],env:{},returnOnExit:true});\
-            const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(workerData)),\
-            {wasi_snapshot_preview1:w.wasiImport});process.exitCode=w.start(i);`,\
-            {eval:true,workerData:process.argv[1],resourceLimits:{stackSizeMb:8}})\
-            .on('exit',c=>{process.exitCode=c;});";
         check(
             "wasm",
-            Command::new("node")
+            Command::new("wasmtime")
                 .current_dir(dir.path())
-                .args(["--no-warnings", "-e", wasi, &module])
+                .args([
+                    "run",
+                    "-W",
+                    "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608",
+                    &module,
+                ])
                 .output()
                 .unwrap(),
         );
@@ -388,7 +384,6 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
 }
 
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn standalone_modules_match_without_host_access() {
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/portable.shiki");
     for target in ["interpreter", "native", "wasm"] {
@@ -406,415 +401,10 @@ fn standalone_modules_match_without_host_access() {
     }
 }
 
-#[test]
-#[ignore = "requires Cargo"]
-fn missing_dependencies_give_an_offline_diagnostic() {
-    let empty = tempdir().unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .env("CARGO_HOME", empty.path())
-        .args([
-            "run",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/formats.shiki"),
-            "--target",
-            "native",
-            "--format",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    let d: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
-    assert_eq!(d["code"], "SHK-B002");
-    assert!(
-        d["message"]
-            .as_str()
-            .unwrap()
-            .contains("shiki runtime fetch")
-    );
-}
-
-#[cfg(unix)]
-#[test]
-#[ignore = "requires rustc and a POSIX shell (run in CI)"]
-fn native_rebuild_checks_the_import_compiler_flags_and_actual_binary() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let exe = root.join("out");
-    let cache = root.join("cache");
-    let lib = root.join("data.shiki");
-    let wrapper = root.join("rustc");
-    let log = root.join("calls");
-    fs::write(
-        root.join("main.shiki"),
-        "import data\nfn main() effects { Console } { println(data.answer()) }",
-    )
-    .unwrap();
-    fs::write(&lib, "pub fn answer() -> Int { 41 }").unwrap();
-    // Count real compilations, not version probes or filesystem timestamps.
-    fs::write(
-        &wrapper,
-        r#"#!/bin/sh
-export PATH="$ORIGINAL_PATH"
-if test "$1" = "-vV"; then
-    echo "$COMPILER_TAG"
-else
-    echo compile >> calls
-fi
-exec rustc "$@"
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-    let build = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
-        cmd.current_dir(root)
-            .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
-            .env("PATH", root)
-            .env("SHIKI_BUILD_CACHE", &cache)
-            .args([
-                "build",
-                "main.shiki",
-                "--target",
-                "native",
-                "-o",
-                "out",
-                "--format",
-                "json",
-            ]);
-        cmd
-    };
-    let success = |mut cmd: Command| {
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
-    };
-    let count = || fs::read_to_string(&log).unwrap().lines().count();
-    let first = success(build());
-    assert_eq!(success(build()), first);
-    assert_eq!(count(), 1);
-    fs::write(&lib, "pub fn answer() -> Int { 42 }").unwrap();
-    let next = success(build());
-    assert_ne!(first["sha256"], next["sha256"]);
-    assert_eq!(count(), 2);
-    assert_eq!(Command::new(&exe).output().unwrap().stdout, b"42\n");
-
-    fs::write(&exe, "changed").unwrap();
-    success(build());
-    assert_eq!(count(), 3);
-    let mut changed = build();
-    changed.env("COMPILER_TAG", "next");
-    success(changed);
-    let mut changed = build();
-    changed.env("RUSTFLAGS", "-Copt-level=1");
-    success(changed);
-    assert_eq!(count(), 5);
-    let mut bypass = build();
-    bypass.env("SHIKI_BUILD_CACHE", "off");
-    success(bypass);
-    assert_eq!(count(), 6);
-    fs::write(&lib, "pub fn answer() -> Int { true }").unwrap();
-    assert!(!build().output().unwrap().status.success());
-    assert_eq!(count(), 6);
-    fs::write(&lib, "pub fn answer() -> Int { 42 }").unwrap();
-    fs::rename(&exe, root.join("saved")).unwrap();
-    symlink("saved", &exe).unwrap();
-    assert!(!build().output().unwrap().status.success());
-}
-
-#[test]
-#[ignore = "requires rustc (run in CI)"]
-fn concurrent_native_builds_publish_complete_records_and_executables() {
-    let dir = tempdir().unwrap();
-    let cache = dir.path().join("index");
-    let source = dir.path().join("input.shiki");
-    fs::write(&source, "fn main() effects { Console } { println(17) }").unwrap();
-    let build = |i: usize| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
-        cmd.env("SHIKI_BUILD_CACHE", &cache)
-            .arg("build")
-            .arg(&source)
-            .args(["--target", "native", "-o"])
-            .arg(dir.path().join(format!("out{i}.exe")));
-        cmd
-    };
-    std::thread::scope(|s| {
-        for i in 0..3 {
-            let mut cmd = build(i);
-            s.spawn(move || assert!(cmd.output().unwrap().status.success()));
-        }
-    });
-    let mut files = fs::read_dir(cache.join("native-v1")).unwrap();
-    let record = files.next().unwrap().unwrap().path();
-    assert!(files.next().is_none());
-    assert_eq!(fs::read(&record).unwrap().len(), 96);
-    fs::write(&record, b"truncated").unwrap();
-    assert!(build(0).output().unwrap().status.success());
-    assert_eq!(fs::read(&record).unwrap().len(), 96);
-    for i in 0..3 {
-        let out = Command::new(dir.path().join(format!("out{i}.exe")))
-            .output()
-            .unwrap();
-        assert_eq!(out.stdout, b"17\n");
-    }
-}
-
-#[test]
-fn native_lowering_requires_a_closed_checked_program() {
-    let source = |input: &str| {
-        let program = shiki_syntax::parse(input).unwrap();
-        let checked = shiki_interpreter::check(&program).unwrap();
-        checked.lower_native().unwrap()
-    };
-    let (small, optimize) = source(include_str!("../../../examples/hello.shiki"));
-    assert!(!optimize);
-    assert!(small.contains("shiki_abi_version"));
-    assert!(!small.contains("mod autodiff"));
-    assert!(!small.contains("mod science"));
-    let (arrays, optimize) = source(
-        "fn main() { let mut a = [1,2]; for i in 0..<a.len() { a[i] += 1 }; assert a[0] == 2 }",
-    );
-    assert!(optimize && arrays.contains("Rc::make_mut"));
-    for workload in [
-        include_str!("../../../benchmarks/arrays/poisson.shiki"),
-        include_str!("../../../benchmarks/arrays/diffusion.shiki"),
-        include_str!("../../../benchmarks/arrays/matmul.shiki"),
-        include_str!("../../../benchmarks/arrays/dijkstra.shiki"),
-        include_str!("../../../benchmarks/arrays/md.shiki"),
-    ] {
-        let (lowered, optimize) = source(workload);
-        assert!(optimize && !lowered.contains("mod science"));
-    }
-    // Tuples, their destructuring, rounding and precision formats stay direct.
-    let (tuples, optimize) = source(
-        r#"fn pair(n: Int) -> (Array[F64], F64) { ((0..<n).map(fn(i: Int) { i.to_f64() }).collect(), 0.5) }
-        fn main() effects { Console } {
-          let (xs, h) = pair(3)
-          println(format("{:.2f} {}", xs[2].round() + h, xs.len()))
-        }"#,
-    );
-    assert!(optimize && !tuples.contains("mod science"));
-    // `shiki build --explain` names the first construct that leaves the subset.
-    let explain = |input: &str| {
-        let program = shiki_syntax::parse(input).unwrap();
-        let checked = shiki_interpreter::check(&program).unwrap();
-        checked
-            .explain_native()
-            .unwrap()
-            .map(|(span, why)| (input[span.start..span.end].to_owned(), why))
-    };
-    assert_eq!(
-        explain(include_str!("../../../benchmarks/arrays/md.shiki")),
-        None
-    );
-    assert_eq!(
-        explain("fn main() effects { Console } {\n  for x in [1, 2] { println(x) }\n}"),
-        None
-    );
-    assert_eq!(
-        explain("fn main() effects { Console } {\n  for x in \"ab\".chars() { println(x) }\n}"),
-        Some((
-            "for x in \"ab\".chars() { println(x) }".into(),
-            "a for loop that is not over a range".into()
-        ))
-    );
-    // Array.take/skip are part of the direct subset (issue #121).
-    assert_eq!(explain(TAKE_SKIP_DIRECT), None);
-    // Immutable-capture closures, function-typed parameters, named functions
-    // passed as values and bulk array operations stay direct (issue #137).
-    assert_eq!(
-        explain(include_str!(
-            "../../../tests/conformance/closure-kernels.shiki"
-        )),
-        None
-    );
-    assert_eq!(
-        explain(include_str!("../../../benchmarks/stencil/cavity.shiki")),
-        None
-    );
-    // Elementwise operators on F64 arrays use the bulk kernels (ADR 0107).
-    assert_eq!(
-        explain(include_str!(
-            "../../../benchmarks/stencil/cavity_elementwise.shiki"
-        )),
-        None
-    );
-    assert_eq!(explain(ELEMENTWISE_DIRECT), None);
-    // A Soa of a flat scalar struct lowers to one Vec per field, and both
-    // halves of the particle benchmark stay direct (ADR 0109).
-    for program in [
-        include_str!("../../../tests/conformance/soa-direct.shiki"),
-        include_str!("../../../benchmarks/soa/particles_aos.shiki"),
-        include_str!("../../../benchmarks/soa/particles_soa.shiki"),
-        include_str!("../../../benchmarks/soa/particles_soa_loop.shiki"),
-        SOA_TRAPS,
-    ] {
-        assert_eq!(explain(program), None, "{program}");
-    }
-    // Structs with array fields and `Quantity[F64, U]` values stay direct
-    // (ADR 0156); the differential test compares what they print.
-    assert_eq!(
-        explain(include_str!(
-            "../../../tests/conformance/direct-structs-quantities.shiki"
-        )),
-        None
-    );
-    // `Array.filled` and shifts stay direct (ADR 0231).
-    assert_eq!(
-        explain(include_str!(
-            "../../../tests/conformance/direct-filled-shifts.shiki"
-        )),
-        None
-    );
-    // In-place updates of struct fields stay direct (ADR 0228).
-    assert_eq!(
-        explain(include_str!(
-            "../../../tests/conformance/direct-field-updates.shiki"
-        )),
-        None
-    );
-    // Impl methods, iterator chains, options, results, matches, maps and
-    // sets stay direct (ADR 0217), as do three of the lead benchmarks.
-    for program in [
-        include_str!("../../../tests/conformance/direct-methods-collections.shiki"),
-        DIRECT_STRUCT_METHODS,
-        DIRECT_ITERATORS,
-        DIRECT_MAPS,
-    ] {
-        assert_eq!(explain(program), None, "{program}");
-    }
-    assert_eq!(
-        explain(
-            "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
-        ),
-        Some(("adder".into(), "the return type fn(F64) -> F64".into()))
-    );
-    // Arrays, tuples, structs, options and maps print on the direct path
-    // (ADR 0217); a Soa does not.
-    assert_eq!(
-        explain("fn main() effects { Console } { println([1, 2]) }"),
-        None
-    );
-    assert_eq!(
-        explain(
-            "struct P { x: Int }\nfn main() effects { Console } { let s: Soa[P] = Soa.new()\nprintln(s) }"
-        ),
-        Some(("println(s)".into(), "the call to 'println'".into()))
-    );
-    // Closures named like builtins stay direct and call the closure; the
-    // differential test below checks what they print.
-    for program in [SHADOWED_PRINT, SHADOWED_PRINT_PARAM] {
-        assert_eq!(explain(program), None, "{program}");
-    }
-    // A function type with function-typed parameters needs a higher-ranked
-    // Rust closure type: it uses the full runtime instead (issue #137).
-    assert_eq!(
-        explain(HIGHER_ORDER),
-        Some((
-            "f".into(),
-            "a parameter of type fn(fn(Int) -> Int) -> Int".into()
-        ))
-    );
-    assert_eq!(
-        explain(
-            "fn main() effects { Console } {\n  let h = fn(g: fn(Int) -> Int) { g(5) }\n  println(h(fn(x: Int) { x * 2 }))\n}"
-        )
-        .map(|(_, why)| why),
-        Some("a value of type fn(fn(Int) -> Int) -> Int".into())
-    );
-    // Generators, async functions and defer leave the subset only where
-    // they are reachable from main (ADR 0090).
-    assert_eq!(explain(UNREACHABLE_RUNTIME_ONLY), None);
-    assert_eq!(
-        explain(&UNREACHABLE_RUNTIME_ONLY.replace("println(1)", "println(1)\n  let _ = tidy()")),
-        Some(("defer { println(\"x\") }".into(), "defer".into()))
-    );
-    assert_eq!(
-        explain(&UNREACHABLE_RUNTIME_ONLY.replace("println(1)", "for x in pair(1) { println(x) }")),
-        Some(("pair".into(), "generators and async functions".into()))
-    );
-    // Nested arrays and enums are direct values (ADR 0217, ADR 0250); an
-    // enum whose values could nest without bound is not.
-    assert_eq!(
-        explain(
-            "fn first(xs: Array[Array[Int]]) -> Int { xs[0][0] } fn main() { let _ = first([[1]]) }"
-        ),
-        None
-    );
-    assert_eq!(
-        explain("enum E { A, B }\nfn first(e: E) -> Int { 0 } fn main() { let _ = first(E.A) }"),
-        None
-    );
-    assert_eq!(
-        explain(
-            "enum L { Nil, Cons(Int, Array[L]) }\nfn first(l: L) -> Int { 0 } fn main() { let _ = first(L.Nil) }"
-        ),
-        Some(("l".into(), "a parameter of type L".into()))
-    );
-    let (direct, _) =
-        source("enum E { A, B(String) }\nfn main() effects { Console } { println(E.B(\"x\")) }");
-    assert!(!direct.contains("mod science") && direct.contains("enum Enum0"));
-    for program in [
-        "fn positive(n:Int) -> Int requires n>0\n { n } fn main() { let _ = positive(0) }",
-        "fn main() { let mut a = [[1], [2]]; a[1][0] = 3; assert a[1][0] == 3 }",
-        "fn main() { let mut x = 3; while x > 0 invariant x >= 0\n { x -= 1 } }",
-        "enum T[A] { L, N(A) }\nfn main() effects { Console } { let t: T[Int] = T.N(1)\nprintln(t) }",
-    ] {
-        let (fallback, optimize) = source(program);
-        assert!(fallback.contains("mod science") && !optimize, "{program}");
-    }
-}
-
-const DIRECT_STRUCT_METHODS: &str = r#"struct P { x: F64, y: F64, vx: F64, vy: F64 }
-impl P {
-  fn step(self: Self, dt: F64) -> P { P { x: self.x + self.vx * dt, y: self.y + self.vy * dt, ..self } }
-  fn energy(self: Self) -> F64 { 0.5 * (self.vx * self.vx + self.vy * self.vy) }
-}
-fn main() effects { Console } {
-  let mut ps: Array[P] = []
-  for i in 0..<100 { ps = ps.push(P { x: i.to_f64(), y: 0.0, vx: 1.0, vy: (i % 7).to_f64() }) }
-  for t in 0..<30 {
-    for i in 0..<ps.len() { ps[i] = ps[i].step(0.01) }
-  }
-  let mut e = 0.0
-  for p in ps { e += p.energy() }
-  println((ps[10].x, e))
-}"#;
-
-const DIRECT_ITERATORS: &str = r#"fn main() effects { Console } {
-  let xs = (0..<1000).collect()
-  let a = xs.iter().map(fn(x) { x * 3 }).filter(fn(x) { x % 2 == 0 }).fold(0, fn(acc, x) { (acc + x) % 1000003 })
-  let b = xs.iter().map(fn(x) { x + 1 }).filter(fn(x) { x % 5 == 0 }).count()
-  let sorted = xs.iter().map(fn(x) { (x * 7919) % 100003 }).collect().sorted()
-  println((a, b, sorted[500]))
-}"#;
-
-const DIRECT_MAPS: &str = r#"fn main() effects { Console } {
-  let mut m: Map[Int, Int] = Map.new()
-  for i in 0..<2000 {
-    m = m.insert(i * 31 % 1009, i)
-  }
-  let mut hits = 0
-  for i in 0..<2000 {
-    match m.get(i) {
-      Some(v) => { hits += v % 3 },
-      None => {}
-    }
-  }
-  let mut s: Set[String] = Set.new()
-  for i in 0..<500 { s = s.insert(format("k{}", i % 200)) }
-  println((m.len(), hits, s.len()))
-}"#;
-
 /// Traps inside impl methods, iterator callbacks, options, results and
 /// map lookups on the direct path have the interpreter's codes, messages
 /// and positions on native and WASM (ADR 0217).
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn direct_path_traps_agree_on_native_and_wasm() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("traps.shiki");
@@ -836,9 +426,6 @@ fn direct_path_traps_agree_on_native_and_wasm() {
         "let m: Map[String, Int] = Map.new()\n  println(m.get(\"k\").unwrap())",
     ] {
         let source = format!("{head}fn main() effects {{ Console }} {{\n  {body}\n}}\n");
-        let program = shiki_syntax::parse(&source).unwrap();
-        let checked = shiki_interpreter::check(&program).unwrap();
-        assert_eq!(checked.explain_native().unwrap(), None, "{source}");
         fs::write(file, &source).unwrap();
         let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
         let reference = run("interpreter");
@@ -861,7 +448,6 @@ fn direct_path_traps_agree_on_native_and_wasm() {
 /// enums, overflows in callbacks and `Err` from `main` have the
 /// interpreter's codes, messages and positions on native and WASM.
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn enums_and_results_agree_on_native_and_wasm() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("results.shiki");
@@ -895,9 +481,6 @@ fn enums_and_results_agree_on_native_and_wasm() {
         "{head}fn main() -> Option[U] effects {{ Console }} {{\n  let u = parse(\"x\").ok()?\n  Some(u)\n}}\n"
     ));
     for source in sources {
-        let program = shiki_syntax::parse(&source).unwrap();
-        let checked = shiki_interpreter::check(&program).unwrap();
-        assert_eq!(checked.explain_native().unwrap(), None, "{source}");
         fs::write(file, &source).unwrap();
         let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
         let reference = run("interpreter");
@@ -914,57 +497,7 @@ fn enums_and_results_agree_on_native_and_wasm() {
     }
 }
 
-/// `shiki build --target native --explain` no longer notes the full runtime
-/// for a function that returns `Result[CustomStruct, String]` (#257), as
-/// text and as JSON, and the executable prints what the interpreter does.
 #[test]
-#[ignore = "requires rustc (run in CI)"]
-fn explain_keeps_struct_results_on_the_direct_path() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("entries.shiki");
-    let exe = dir.path().join("entries");
-    let (path, exe) = (file.to_str().unwrap(), exe.to_str().unwrap());
-    fs::write(
-        &file,
-        "struct Entry { key: String, amount: Int }\nenum Kind { Credit, Debit(Int) }\n\nfn parse(line: String) -> Result[Entry, String] {\n  let parts = line.split(\"=\")\n  if parts.len() != 2 {\n    return Err(format(\"expected key=amount, found {}\", line))\n  }\n  let amount = parts[1].trim().to_int().ok_or(\"amount is not a number\")?\n  Ok(Entry { key: parts[0].trim(), amount: amount })\n}\n\nfn kind(e: Entry) -> Kind {\n  if e.amount >= 0 { Kind.Credit } else { Kind.Debit(0 - e.amount) }\n}\n\nfn main() effects { Console } {\n  for line in [\"a = 1\", \"b = -2\", \"c\", \"d = x\"] {\n    match parse(line) {\n      Ok(e) => println((e, kind(e))),\n      Err(message) => println(message),\n    }\n  }\n}\n",
-    )
-    .unwrap();
-    let out = cli(&["build", path, "--target", "native", "--explain", "-o", exe]);
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap(),
-        "note[SHK-B004]: native code uses the direct path\n"
-    );
-    let reference = cli(&["run", path]);
-    let native = Command::new(exe).output().unwrap();
-    assert_eq!(native.stdout, reference.stdout);
-    assert_eq!(
-        String::from_utf8(native.stdout).unwrap(),
-        "(Entry { amount: 1, key: \"a\" }, Credit)\n(Entry { amount: -2, key: \"b\" }, Debit(2))\nexpected key=amount, found c\namount is not a number\n"
-    );
-    let out = cli(&[
-        "build",
-        path,
-        "--target",
-        "native",
-        "--explain",
-        "--format",
-        "json",
-        "-o",
-        exe,
-    ]);
-    assert!(out.status.success(), "{out:?}");
-    let note: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(note["code"], "SHK-B004");
-    assert_eq!(note["message"], "native code uses the direct path");
-    assert!(note.get("span").is_none(), "{note}");
-}
-
-// A write or read of a place of a local on the full runtime checks each
-// index as it is evaluated, before the right-hand side, and reports the
-// same error as the interpreter (ADR 0233).
-#[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn full_runtime_place_traps_agree_with_the_interpreter() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("places.shiki");
@@ -1063,14 +596,13 @@ async fn main() effects { Async, Clock, Console } {
 /// A task group writes the output of its first unfinished task while the
 /// group runs, and the whole output keeps the argument order (ADR 0166).
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn task_groups_stream_output_in_argument_order() {
     use std::io::{BufRead, BufReader, Read};
     let dir = tempdir().unwrap();
     let file = dir.path().join("stream.shiki");
     fs::write(&file, STREAMED_JOIN).unwrap();
     for target in ["interpreter", "js", "native", "wasm"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let mut child = shiki_command()
             .args(["run", file.to_str().unwrap(), "--target", target])
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -1138,25 +670,6 @@ const REACHED_OUTPUT: &str = "$12\n3\n16\n[2, 4, 6]\n101\n0\n1\n2\n";
 
 #[test]
 fn only_reachable_functions_are_lowered() {
-    let program = shiki_syntax::parse(REACHED).unwrap();
-    let checked = shiki_interpreter::check(&program).unwrap();
-    let (native, _) = checked.lower_native().unwrap();
-    let (wasm, _) = checked.lower_wasm_located("").unwrap();
-    for code in [&native, &wasm] {
-        assert!(!code.contains("UNREACHED_MARKER"));
-        assert!(!code.contains("\"never_called"));
-        for name in [
-            "sum_cents",
-            "label",
-            "fallback_retries",
-            "square",
-            "double",
-            "closure_only",
-            "upto",
-        ] {
-            assert!(code.contains(&format!("\"{name}\"")), "{name}");
-        }
-    }
     let dir = tempdir().unwrap();
     let file = dir.path().join("reach.shiki");
     fs::write(&file, REACHED).unwrap();
@@ -1187,7 +700,6 @@ fn only_reachable_functions_are_lowered() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn reachable_functions_run_on_every_target() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("reach.shiki");
@@ -1206,7 +718,6 @@ fn reachable_functions_run_on_every_target() {
 /// Array.take/skip agree on the interpreter, both native paths (the direct
 /// subset and the full runtime), WASM and JavaScript, including the trap.
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn array_take_and_skip_agree_on_every_target() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("take.shiki");
@@ -1301,7 +812,6 @@ const ELEMENTWISE_FULL: &str = r#"fn main() effects { Console } {
 /// Elementwise operators and vector and matrix methods (ADR 0107) agree on
 /// the interpreter, native, WASM and JavaScript, including their traps.
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn elementwise_operators_agree_on_every_target() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("elementwise.shiki");
@@ -1375,7 +885,6 @@ fn main() effects { Console } {
 /// with the same message on the interpreter, native (direct path and full
 /// runtime), WASM and JavaScript (ADR 0109).
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn soa_traps_agree_on_every_target() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("soa.shiki");
@@ -1469,7 +978,6 @@ fn main() effects { Console } {
 /// The sorting helpers (ADR 0091) agree on the interpreter, native, WASM
 /// and JavaScript, including a negative k and a trap inside a key callback.
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn sorting_helpers_agree_on_every_target() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("sorting.shiki");
@@ -1500,10 +1008,8 @@ fn sorting_helpers_agree_on_every_target() {
     }
 }
 
-/// `source` with a call of a generic function at the end of `main`, which
-/// keeps the program on the full runtime (the direct path has no generic
-/// functions).
-fn on_full_runtime(source: &str) -> String {
+/// Exercise the same collection updates across a generic call.
+fn with_generic_call(source: &str) -> String {
     let end = source.trim_end().rfind('}').unwrap();
     format!(
         "{}  println(full_runtime_id(0))\n}}\nfn full_runtime_id[T](x: T) -> T {{ x }}\n",
@@ -1517,201 +1023,6 @@ const COLLECTIONS: [&str; 4] = [
     include_str!("../../../benchmarks/collections/set_update.shiki"),
     include_str!("../../../benchmarks/collections/map_nested.shiki"),
 ];
-
-/// Issue #115: native code updates `m = m.insert/remove(..)` and
-/// `s = s.insert/remove(..)` in the variable's own storage instead of
-/// calling the copying method on a clone.
-#[test]
-fn native_map_and_set_self_updates_lower_in_place() {
-    let lower = |input: &str| {
-        let program = shiki_syntax::parse(input).unwrap();
-        shiki_interpreter::check(&program)
-            .unwrap()
-            .lower_native()
-            .unwrap()
-            .0
-    };
-    for (source, calls) in COLLECTIONS.iter().zip([
-        &[".map_insert_in_place(k,v,"][..],
-        &[".map_insert_in_place(k,v,", ".map_remove_in_place(arg,"],
-        &[
-            ".set_mutate_in_place(\"insert\",arg)",
-            ".set_mutate_in_place(\"remove\",arg)",
-        ],
-        &[".map_insert_in_place(k,v,", ".map_remove_in_place(arg,"],
-    ]) {
-        let code = lower(&on_full_runtime(source));
-        for call in calls {
-            assert!(code.contains(call), "{call} in {source}");
-        }
-    }
-    // The direct path updates the map or set (`m` is `v6d`, `s` is `v73`)
-    // through its own reference (ADR 0217).
-    for (source, calls) in COLLECTIONS.iter().zip([
-        &["Rc::make_mut(&mut v6d).insert(x0,x1)"][..],
-        &[
-            "Rc::make_mut(&mut v6d).insert(x0,x1)",
-            "Rc::make_mut(&mut v6d).remove(&x0)",
-        ],
-        &[
-            "Rc::make_mut(&mut v73).insert(x0)",
-            "Rc::make_mut(&mut v73).remove(&x0)",
-        ],
-        &[
-            "Rc::make_mut(&mut v6d).insert(x0,x1)",
-            "Rc::make_mut(&mut v6d).remove(&x0)",
-        ],
-    ]) {
-        let code = lower(source);
-        assert!(!code.contains("mod science"), "{source}");
-        for call in calls {
-            assert!(code.contains(call), "{call} in {source}");
-        }
-    }
-}
-
-/// ADR 0127: native code inserts into a local array and appends to a local
-/// string in place instead of rebuilding the whole value.
-#[test]
-fn native_insert_and_string_append_lower_in_place() {
-    let program = shiki_syntax::parse(
-        r#"fn main() effects { Console } {
-          let mut xs: Array[Int] = []
-          let mut s = ""
-          for i in 0..<3 {
-            xs = xs.insert(xs.len(), i)
-            s += "x"
-          }
-          println(xs)
-          println(s)
-        }"#,
-    )
-    .unwrap();
-    let (code, _) = shiki_interpreter::check(&program)
-        .unwrap()
-        .lower_native()
-        .unwrap();
-    assert!(code.contains(".insert_in_place(&k,v,"), "{code}");
-    assert!(code.contains(".string_append_in_place(arg)"), "{code}");
-}
-
-/// `Int.rem_euclid` and `div_euclid` keep a program on the direct path
-/// (#195), with the interpreter's zero-divisor and overflow traps.
-#[test]
-fn native_euclidean_division_uses_the_direct_path() {
-    let program = shiki_syntax::parse(
-        "fn main() effects { Console } {\n  let mut n = 0\n  for r in 0..<9 { n += (r - 7).rem_euclid(4) + r.div_euclid(-2) }\n  println(n)\n}",
-    )
-    .unwrap();
-    let (code, _) = shiki_interpreter::check(&program)
-        .unwrap()
-        .lower_native()
-        .unwrap();
-    assert!(!code.contains("mod science"));
-    assert!(code.contains(".checked_rem_euclid(y)"));
-    assert!(code.contains(".checked_div_euclid(y)"));
-    assert!(code.contains("\"SHK-R002\",\"division by zero\""));
-}
-
-/// ADR 0228: on the direct path, `p.f = p.f.push(x)` evaluates the
-/// argument, then updates the field where it is stored instead of reading
-/// it into a temporary, which would share it and copy it on every update.
-#[test]
-fn native_direct_path_updates_struct_fields_in_place() {
-    let program = shiki_syntax::parse(
-        "struct Bag { items: Array[Int], seen: Set[Int], n: Int }\n\
-         fn main() effects { Console } {\n  let mut b = Bag { items: [], seen: Set.new(), n: 0 }\n  \
-         for i in 0..<9 { b.items = b.items.push(i)\n b.seen = b.seen.insert(i)\n b.n += 1 }\n  \
-         println((b.items.len(), b.seen.len(), b.n))\n}",
-    )
-    .unwrap();
-    let (code, _) = shiki_interpreter::check(&program)
-        .unwrap()
-        .lower_native()
-        .unwrap();
-    // The fields are in name order: `items`, `n`, `seen`.
-    assert!(code.contains(".0).push(x0);"), "{code}");
-    assert!(code.contains(".2).insert(x0);"), "{code}");
-    assert!(!code.contains(".0.clone());"), "{code}");
-}
-
-/// ADR 0228: the full runtime reads a field of a local that lives on
-/// without cloning the record, and moves the field at its last use.
-/// (`p` is `v70`.)
-#[test]
-fn native_lowering_moves_fields_that_are_not_read_again() {
-    let program = shiki_syntax::parse(&on_full_runtime(
-        r#"struct Holder { xs: Array[Int], n: Int }
-        fn bump(mut xs: Array[Int], i: Int) -> Array[Int] { xs[i] = xs[i] + 1
-          xs }
-        fn main() effects { Console } {
-          let mut p = Holder { xs: [0, 0], n: 1 }
-          p.xs = bump(p.xs, 1)
-          let n = p.n
-          println((p.n, n))
-          println(p)
-        }"#,
-    ))
-    .unwrap();
-    let (full, _) = shiki_interpreter::check(&program)
-        .unwrap()
-        .lower_native()
-        .unwrap();
-    assert!(
-        full.contains("take_field_in(&mut v70,&REC0.names,1,\"xs\")"),
-        "{full}"
-    );
-    // The field is borrowed at its slot in the literal's names (ADR 0233).
-    assert!(
-        full.contains("{let r=&v70;int_of(field_in(r,&REC0.names,0,\"n\"))}"),
-        "{full}"
-    );
-    assert!(!full.contains("field(v70.clone()"), "{full}");
-}
-
-/// ADR 0233: struct literals and variants share their names, places of a
-/// local are read through borrows and scalar places written in place, and
-/// a `mut` pattern binding of an `Int` is a Rust integer.
-#[test]
-fn native_lowering_shares_record_layouts_and_writes_scalar_places() {
-    let program = shiki_syntax::parse(&on_full_runtime(
-        r#"struct P { x: F64, n: Int }
-        struct W { ps: Array[P] }
-        enum Shape { Dot, Circle(F64) }
-        fn area(s: Shape) -> F64 { match s { Dot => 0.0, Circle(r) => r * r } }
-        fn main() effects { Console } {
-          let mut w = W { ps: [P { n: 1, x: 2.0 }] }
-          w.ps[0].x += 1.5
-          w.ps[0].n = 3
-          println(w.ps[0].x.sqrt())
-          let P { x: _, n: mut n } = w.ps[0]
-          n += 1
-          println(n)
-          println(area(Circle(w.ps[0].x)))
-        }"#,
-    ))
-    .unwrap();
-    let (full, _) = shiki_interpreter::check(&program)
-        .unwrap()
-        .lower_native()
-        .unwrap();
-    // One layout per struct and one static per tag, shared by every use.
-    assert!(full.contains("static REC1:"), "{full}");
-    assert!(!full.contains("static REC2:"), "{full}");
-    assert!(full.contains("static TAG1:"), "{full}");
-    assert!(!full.contains("static TAG2:"), "{full}");
-    assert!(full.contains("V::record_from(&REC"), "{full}");
-    assert!(full.contains("variant_is(&"), "{full}");
-    assert!(full.contains("V::tagged_array(TAG"), "{full}");
-    // Scalar places: indices checked in order, then a write in place.
-    assert!(full.contains("r.array_bounds(i0,"), "{full}");
-    assert!(full.contains("field_in_mut(r,&REC"), "{full}");
-    assert!(full.contains("item_ref_mut(r,i0,"), "{full}");
-    assert!(!full.contains("v77.assign_place"), "{full}");
-    // A borrowed read and a native method of the `F64` it reads.
-    assert!(full.contains("f64::sqrt({let r=&"), "{full}");
-    assert!(full.contains("Rebind::<i64>::rebind(&"), "{full}");
-}
 
 /// The program of ADR 0247: a type parameter that only plain data can
 /// stand for moves at its last use, and the native code builds variants in
@@ -1816,34 +1127,6 @@ fn main() effects { Console, State } {
 "#;
 
 #[test]
-fn native_lowering_moves_plain_type_parameters_and_builds_variants_once() {
-    let program = shiki_syntax::parse(PLAIN_PARAMETERS).unwrap();
-    let (full, _) = shiki_interpreter::check(&program)
-        .unwrap()
-        .lower_native()
-        .unwrap();
-    // `b` of `steps` moves into the call through its bound; `h` of
-    // `hooks` does not, as a `Fun` holds a function.
-    assert!(
-        full.contains("method(std::mem::replace(&mut v62,UNIT),\"step\""),
-        "{full}"
-    );
-    assert!(full.contains("method(v68.clone(),\"hook\""), "{full}");
-    // A variant with a payload and a tuple take one allocation.
-    assert!(full.contains("V::tagged_array(TAG"), "{full}");
-    assert!(!full.contains("V::tagged(TAG0.clone(),vec![V"), "{full}");
-    // The arms of `walk` reassign `cur`, which the match borrows.
-    assert!(full.contains("let item:&V=&v637572;"), "{full}");
-    // Char tests and `is_empty` run in place, scalar fields are written
-    // without a drop and a moved field is given up at its slot.
-    assert!(full.contains(".is_ascii_digit()"), "{full}");
-    assert!(full.contains("array_len(&v737461636b)==0"), "{full}");
-    assert!(full.contains("int_set(field_in_mut(r,&REC"), "{full}");
-    assert!(full.contains("take_field_in(&mut v6e657874,&REC"), "{full}");
-}
-
-#[test]
-#[ignore = "requires rustc (run in CI)"]
 fn native_plain_type_parameters_and_borrowed_matches_match_interpreter() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("plain_parameters.shiki");
@@ -1867,185 +1150,7 @@ fn native_plain_type_parameters_and_borrowed_matches_match_interpreter() {
     assert_eq!(native.stdout, interp.stdout);
 }
 
-/// ADR 0105: native code moves a local at its last use, so a uniquely
-/// owned value is updated in place; shared and resource-holding values are
-/// still cloned. (`xs` is `v7873`, `ys` is `v7973` and `fs` is `v6673`.)
 #[test]
-fn native_lowering_moves_last_uses_of_plain_data() {
-    let lower = |input: &str| {
-        let program = shiki_syntax::parse(input).unwrap();
-        shiki_interpreter::check(&program)
-            .unwrap()
-            .lower_native()
-            .unwrap()
-    };
-    let (full, _) = lower(&on_full_runtime(
-        r#"struct Bag { items: Array[Int] }
-        fn grown(xs: Array[Int]) -> Array[Int] { xs.push(1) }
-        fn main() effects { Console } {
-          let xs = [1]
-          let ys = xs.push(2)
-          println(xs)
-          let mut b = Bag { items: grown(ys) }
-          b.items = b.items.push(3)
-          println(b)
-        }"#,
-    ));
-    assert!(full.contains("std::mem::replace(&mut v7873,UNIT)"));
-    // A built-in method of an array is called directly (ADR 0231).
-    assert!(full.contains("builtin1(v7873.clone(),\"push\""));
-    assert!(full.contains("std::mem::replace(&mut v7973,UNIT)"));
-    assert!(full.contains(".modify_place(&steps,"));
-    let (direct, _) = lower(
-        r#"fn grown(xs: Array[Int]) -> Array[Int] { xs.push(xs.len()) }
-        fn main() effects { Console } {
-          let xs = [1]
-          let ys = grown(xs)
-          println(ys.len())
-        }"#,
-    );
-    assert!(!direct.contains("mod science"));
-    assert!(direct.contains("mut v7873:"));
-    assert!(
-        direct.contains("let mut out=std::mem::take(&mut v7873);Rc::make_mut(&mut out).push(x)")
-    );
-    let (closures, _) = lower(
-        r#"fn main() effects { Console } {
-          let f = fn() { 1 }
-          let fs = [f]
-          let gs = fs.push(f)
-          println(gs.len())
-        }"#,
-    );
-    assert!(!closures.contains("&mut v6673"));
-}
-
-/// `shiki build --target wasm --explain` names the WASM path the same way as
-/// the native one (ADR 0155).
-#[test]
-#[ignore = "requires rustc and wasm32-wasip1 (run in CI)"]
-fn explain_describes_the_wasm_path() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("w.shiki");
-    let out_file = dir.path().join("w.wasm");
-    let (path, out_path) = (file.to_str().unwrap(), out_file.to_str().unwrap());
-    let build = |source: &str| {
-        fs::write(&file, source).unwrap();
-        let out = cli(&[
-            "build",
-            path,
-            "--target",
-            "wasm",
-            "--explain",
-            "-o",
-            out_path,
-        ]);
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stderr).unwrap()
-    };
-    assert_eq!(
-        build("fn main() effects { Console } { println(1) }\n"),
-        "note[SHK-B004]: WASM uses the direct path\n"
-    );
-    let full = build(
-        "fn f(x: Int) -> Int requires x > 0 { x }\nfn main() effects { Console } { println(f(1)) }\n",
-    );
-    assert!(
-        full.starts_with(&format!(
-            "{path}:1:4: note[SHK-B004]: WASM uses the full runtime because of contracts"
-        )),
-        "{full}"
-    );
-}
-
-/// `shiki build --explain` reports each update that copies, with the reason,
-/// as text and as JSON Lines, after the unchanged SHK-B004 note.
-#[test]
-#[ignore = "requires rustc (run in CI)"]
-fn explain_reports_copies_with_reasons() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("copies.shiki");
-    let exe = dir.path().join("copies.exe");
-    fs::write(
-        &file,
-        "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println((xs, ys))\n}\n",
-    )
-    .unwrap();
-    let (file, exe) = (file.to_str().unwrap(), exe.to_str().unwrap());
-    let out = cli(&["build", file, "--target", "native", "--explain", "-o", exe]);
-    assert!(out.status.success(), "{out:?}");
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    let lines: Vec<&str> = stderr.lines().collect();
-    assert!(lines[0].contains("note[SHK-B004]"), "{stderr}");
-    assert_eq!(
-        lines[1],
-        format!(
-            "{file}:3:12: note[SHK-B005]: xs.push(..) copies 'xs' instead of updating it in place: 'xs' is used again at line 4"
-        )
-    );
-    let out = cli(&[
-        "build",
-        file,
-        "--target",
-        "native",
-        "--explain",
-        "--format",
-        "json",
-        "-o",
-        exe,
-    ]);
-    assert!(out.status.success(), "{out:?}");
-    let notes: Vec<serde_json::Value> = String::from_utf8(out.stderr)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(notes[0]["code"], "SHK-B004");
-    let copy = &notes[1];
-    assert_eq!(copy["code"], "SHK-B005");
-    assert_eq!(copy["severity"], "note");
-    assert_eq!(copy["span"]["startByte"], 58);
-    assert_eq!(copy["copy"]["variable"], "xs");
-    assert_eq!(copy["copy"]["update"], "xs.push(..)");
-    assert_eq!(copy["copy"]["reason"], "used-later");
-    assert_eq!(copy["copy"]["related"]["line"], 4);
-    assert_eq!(notes.len(), 2);
-}
-
-/// A reason in another file than the update's names that file (ADR 0232).
-#[test]
-#[ignore = "requires rustc (run in CI)"]
-fn explain_names_the_file_of_a_reason_in_another_file() {
-    let dir = tempdir().unwrap();
-    fs::create_dir(dir.path().join("lib")).unwrap();
-    fs::write(
-        dir.path().join("lib/fill.shiki"),
-        "module lib.fill\n\npub fn fill(xs: Array[Int]) -> Array[Int] {\n  let mut ys = xs\n  ys[0] = 1\n  ys\n}\n",
-    )
-    .unwrap();
-    let main = dir.path().join("main.shiki");
-    fs::write(
-        &main,
-        "module main\nimport lib.fill as f\n\nfn main() effects { Console } {\n  let xs = [0, 0]\n  let ys = f.fill(xs)\n  println((xs, ys))\n}\n",
-    )
-    .unwrap();
-    let exe = dir.path().join("main.exe");
-    let (main, exe) = (main.to_str().unwrap(), exe.to_str().unwrap());
-    let out = cli(&["build", main, "--target", "native", "--explain", "-o", exe]);
-    assert!(out.status.success(), "{out:?}");
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    let note = stderr.lines().find(|l| l.contains("SHK-B005")).unwrap();
-    assert!(note.contains("fill.shiki:5:3: note[SHK-B005]"), "{stderr}");
-    assert!(
-        note.ends_with(&format!(
-            "the call at {main}:6 passes 'xs', and 'xs' is used again at {main}:7"
-        )),
-        "{stderr}"
-    );
-}
-
-#[test]
-#[ignore = "requires rustc (run in CI)"]
 fn native_map_and_set_self_updates_match_the_interpreter() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("collections.shiki");
@@ -2073,7 +1178,7 @@ fn native_map_and_set_self_updates_match_the_interpreter() {
     let full: Vec<String> = COLLECTIONS
         .iter()
         .chain([&snapshots])
-        .map(|s| on_full_runtime(s))
+        .map(|s| with_generic_call(s))
         .collect();
     for source in COLLECTIONS
         .iter()
@@ -2092,7 +1197,6 @@ fn native_map_and_set_self_updates_match_the_interpreter() {
 }
 
 #[test]
-#[ignore = "requires rustc (run in CI)"]
 fn native_scalars_preserve_checks_spans_order_and_array_copies() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("direct.shiki");
@@ -2345,7 +1449,6 @@ fn system_operations_fail_closed_on_compiled_targets() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn suspended_control_flow_matches_the_interpreter() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("main.shiki");
@@ -2492,7 +1595,6 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn async_callbacks_resolve_the_parameter_before_a_shadowed_global() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("callback.shiki");
@@ -2558,7 +1660,6 @@ async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn option_result_and_power_preserve_traps_and_cleanup_across_targets() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("fallible.shiki");
@@ -2613,7 +1714,6 @@ fn option_result_and_power_preserve_traps_and_cleanup_across_targets() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn synchronous_main_result_sets_the_exit_status_on_every_target() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("main.shiki");
@@ -2666,7 +1766,6 @@ fn synchronous_main_result_sets_the_exit_status_on_every_target() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn enum_collections_agree_on_every_target() {
     let dir = tempdir().unwrap();
     let big_variants: Vec<String> = (0..70).map(|i| format!("B{i:02}")).collect();
@@ -2732,7 +1831,6 @@ fn main() effects { Console } {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn struct_defaults_and_spread_match_across_all_four_targets() {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/struct-defaults.shiki");
@@ -2756,7 +1854,6 @@ fn struct_defaults_and_spread_match_across_all_four_targets() {
 }
 
 #[test]
-#[ignore = "requires rustc and wasm32-wasip1 (run in CI)"]
 fn unified_serde_attributes_match_across_interpreter_native_and_wasm() {
     let dir = tempdir().unwrap();
     let helper = dir.path().join("codecs_mod.shiki");
@@ -2885,7 +1982,6 @@ fn main() effects { Console } {
 /// and reports an exhausted linear-memory stack as a located SHK-R005
 /// without a backend error (ADR 0153).
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
     let dir = tempdir().unwrap();
     let big = dir.path().join("big.shiki");
@@ -2920,7 +2016,7 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
     let deep = dir.path().join("heavy.shiki");
     fs::write(&deep, heavy).unwrap();
     for cache in [None, Some("off")] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        let mut command = shiki_command();
         if let Some(cache) = cache {
             command.env("SHIKI_BUILD_CACHE", cache);
         }
@@ -2942,7 +2038,6 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
 /// direct path and the full runtime, and a value depth limit of 10,000
 /// (ADR 0153). `shiki run --target wasm` gives the module a large stack.
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn wasm_call_and_value_depth_match_the_interpreter() {
     let dir = tempdir().unwrap();
     let programs = [
@@ -2988,16 +2083,8 @@ fn wasm_call_and_value_depth_match_the_interpreter() {
     }
 }
 
-/// A function with many locals takes hundreds of KiB of stack per call in
-/// the native full runtime at opt-level 0, which the single-crate build
-/// still uses, so 9,000 calls overflowed its 1 GiB stack before the call
-/// depth limit. It stops with a located SHK-R005 instead, and deep values
-/// compared, hashed, shown and dropped at the bottom of a deep recursion
-/// still match the interpreter (#234, ADR 0159). The optimized program
-/// part linked with the runtime library takes a few KiB per call and
-/// finishes (ADR 0231).
+/// Both cache settings now use the same native object emitter.
 #[test]
-#[ignore = "requires rustc (run in CI)"]
 fn native_stack_exhaustion_stops_with_a_located_diagnostic() {
     let dir = tempdir().unwrap();
     let mut heavy = String::from("fn heavy(n: Int, k: Int) -> Int {\n  if n == 0 { return k }\n");
@@ -3015,25 +2102,15 @@ fn native_stack_exhaustion_stops_with_a_located_diagnostic() {
     let path = dir.path().join("heavy.shiki");
     fs::write(&path, &heavy).unwrap();
     let native = |cache: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_shiki"))
+        shiki_command()
             .env("SHIKI_BUILD_CACHE", cache)
             .args(["run", path.to_str().unwrap(), "--target", "native"])
             .output()
             .unwrap()
     };
-    // The unoptimized single-crate build runs out of stack below the depth
-    // limit and stops at the last call.
     let out = native(Path::new("off"));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(out.stdout.is_empty());
-    assert!(
-        stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),
-        "{stderr}"
-    );
-    // A program part linked with the runtime library is optimized and
-    // uses far less stack per call, so it finishes like the interpreter
-    // (ADR 0231).
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"27002\n");
     let reference = cli(&["run", path.to_str().unwrap(), "--target", "interpreter"]);
     assert_eq!(String::from_utf8_lossy(&reference.stdout), "27002\n");
     let linked = native(&dir.path().join("cache"));
@@ -3084,7 +2161,6 @@ fn main() effects { Console } {
 /// (ADR 0188). The values differ between runs; the fixture prints their
 /// shape.
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn native_and_wasm_random_grants_match_the_interpreter() {
     let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/random.shiki");
     let dir = tempdir().unwrap();
@@ -3121,14 +2197,11 @@ fn native_and_wasm_random_grants_match_the_interpreter() {
         String::from_utf8_lossy(&granted.stdout)
             .ends_with("36\nSome('4')\nSome(true)\n4\ntrue\ntrue\n")
     );
-    // A WASI program takes no file grants, and a grant must be a boolean.
-    let wasm = run("wasm", Some(r#"{"random": true, "read_root": "."}"#));
+    // A malformed file grant must be refused before execution.
+    let wasm = run("wasm", Some(r#"{"random": true, "read_root": false}"#));
     let stderr = String::from_utf8_lossy(&wasm.stderr);
     assert!(stderr.contains("SHK-I005"), "{stderr}");
-    assert!(
-        stderr.contains("WASM programs take only random, not read_root"),
-        "{stderr}"
-    );
+    assert!(!wasm.status.success() && wasm.stdout.is_empty(), "{wasm:?}");
     let native = run("native", Some(r#"{"random": 1}"#));
     let stderr = String::from_utf8_lossy(&native.stderr);
     assert!(
@@ -3141,7 +2214,6 @@ fn native_and_wasm_random_grants_match_the_interpreter() {
 /// variables, write standard error and exit with a status like the
 /// interpreter (ADR 0209).
 #[test]
-#[ignore = "requires cached runtime dependencies and rustc"]
 fn native_cli_and_environment_match_the_interpreter() {
     let dir = tempdir().unwrap();
     let program = dir.path().join("cli.shiki");
@@ -3175,7 +2247,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Environment } 
     )
     .unwrap();
     let run = |target: &str, policy: Option<&Path>, args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        let mut command = shiki_command();
         command
             .args(["run", program.to_str().unwrap(), "--target", target])
             .env("SHIKI_CLI_TEST", "value");
@@ -3210,7 +2282,6 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Environment } 
 /// Native programs reach files through the interpreter's file host:
 /// the same policy keys, sandbox checks and error texts (ADR 0183).
 #[test]
-#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn native_file_access_matches_the_interpreter() {
     let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/files.shiki");
     // File streams with the Io operations.
@@ -3231,7 +2302,7 @@ fn native_file_access_matches_the_interpreter() {
         fs::create_dir(dir.path().join("root")).unwrap();
         let file = dir.path().join("policy.json");
         fs::write(&file, policy).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let out = shiki_command()
             .current_dir(dir.path())
             .args(["run", program, "--target", target, "--policy"])
             .arg(&file)
@@ -3302,539 +2373,6 @@ fn native_file_access_matches_the_interpreter() {
     );
 }
 
-/// Full-runtime programs for the runtime library tests (ADR 0220): an enum
-/// built and walked by recursion (`format` keeps it on the full-runtime path
-/// now that Verified Core IR compiles recursive ADTs standalone, ADR 0270),
-/// and string methods.
-const LINKED_ADT: &str = "enum Expr { Num(Int), Add(Expr, Expr), Neg(Expr) }
-fn build(d: Int) -> Expr {
-  if d == 0 { Expr.Num(1) } else if d % 3 == 0 { Expr.Neg(build(d - 1)) } else { Expr.Add(build(d - 1), Expr.Num(d)) }
-}
-fn eval(e: Expr) -> Int {
-  match e { Expr.Num(n) => n, Expr.Add(a, b) => eval(a) + eval(b), Expr.Neg(a) => 0 - eval(a) }
-}
-fn main() effects { Console } {
-  println(format(\"{}\", eval(build(40))))
-}
-";
-const LINKED_STRINGS: &str = "fn main() effects { Console } {
-  let words = \"alpha,beta,gamma\".split(\",\")
-  println((words.len(), words.join(\"-\").to_upper(), \"x\".repeat(3)))
-}
-";
-/// Unbounded recursion, and a deep value walked at the bottom of a deep
-/// recursion (ADR 0117, 0159).
-const LINKED_DEPTH: &str = "enum L { Nil, Cons(Int, L) }
-fn build(n: Int) -> L { if n == 0 { L.Nil } else { L.Cons(n, build(n - 1)) } }
-fn len(l: L) -> Int { match l { L.Nil => 0, L.Cons(_, rest) => 1 + len(rest) } }
-fn down(m: Map[Int, Int], n: Int) -> Int { 1 + down(m, n + 1) }
-fn main() effects { Console } {
-  let l = build(9990)
-  println(len(l))
-  println(l == l)
-  println(format(\"{}\", l).len())
-  println(down(Map.new(), 0))
-}
-";
-
-/// The library entry of a cache directory, `runtime-v1/<key>`.
-/// The failure records of the runtime libraries in `cache`: a library that
-/// did not build (`.failed`) and a program that did not link (`.unlinked`).
-fn library_failures(cache: &Path) -> String {
-    let Ok(entries) = fs::read_dir(cache.join("runtime-v1")) else {
-        return "no runtime-v1 directory".into();
-    };
-    let mut out = String::new();
-    for path in entries.map(|e| e.unwrap().path()) {
-        if path
-            .extension()
-            .is_some_and(|e| e == "failed" || e == "unlinked")
-        {
-            let text = fs::read_to_string(&path).unwrap_or_default();
-            out.push_str(&format!("== {}\n{text}\n", path.display()));
-        }
-    }
-    out
-}
-
-fn library_entries(cache: &Path) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = fs::read_dir(cache.join("runtime-v1")) else {
-        return Vec::new();
-    };
-    entries
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir())
-        .collect()
-}
-
-fn with_cache(cache: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .env("SHIKI_BUILD_CACHE", cache)
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-/// A full-runtime program links the optimized runtime library: it is built
-/// once into the build cache and reused, used only while its hash matches
-/// and its directories are private, and never needed. Every build prints
-/// the same output as the single-crate build (ADR 0220). Builds are
-/// reproducible, so equal bytes tell which way a program was built.
-#[cfg(unix)]
-#[test]
-#[ignore = "requires rustc and builds the runtime library (run in CI)"]
-fn native_programs_link_the_cached_runtime_library() {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempdir().unwrap();
-    let cache = dir.path().join("cache");
-    let write = |name: &str, source: &str| {
-        let path = dir.path().join(name);
-        fs::write(&path, source).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let adt = write("adt.shiki", LINKED_ADT);
-    let strings = write("strings.shiki", LINKED_STRINGS);
-    let build = |cache: &Path, source: &str, out: &str| {
-        let out = dir.path().join(out);
-        let result = with_cache(
-            cache,
-            &[
-                "build",
-                source,
-                "--target",
-                "native",
-                "-o",
-                out.to_str().unwrap(),
-            ],
-        );
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let run = Command::new(&out).output().unwrap();
-        assert!(run.status.success(), "{run:?}");
-        (fs::read(&out).unwrap(), run.stdout)
-    };
-    let (single, expected) = build(Path::new("off"), &adt, "single");
-    let reference = cli(&["run", &adt, "--target", "interpreter"]);
-    assert_eq!(expected, reference.stdout);
-
-    // The first build builds the library, the next ones reuse it.
-    let (linked, output) = build(&cache, &adt, "linked");
-    assert_eq!(output, expected);
-    assert!(
-        linked != single,
-        "the program did not link the library:\n{}",
-        library_failures(&cache)
-    );
-    let [entry] = library_entries(&cache).try_into().unwrap();
-    let root = cache.join("runtime-v1");
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!((mode(&root), mode(&entry)), (0o700, 0o700));
-    let library = entry.join("libshiki_runtime.rlib");
-    let original = fs::read(&library).unwrap();
-    let digest = format!("{:x}\n", Sha256::digest(&original));
-    assert_eq!(fs::read_to_string(entry.join("sha256")).unwrap(), digest);
-    let built = fs::metadata(&library).unwrap().modified().unwrap();
-    let (_, output) = build(&cache, &strings, "strings");
-    let reference = cli(&["run", &strings, "--target", "interpreter"]);
-    assert_eq!(output, reference.stdout);
-    assert_eq!(build(&cache, &adt, "again").0, linked);
-    assert_eq!(fs::metadata(&library).unwrap().modified().unwrap(), built);
-    assert_eq!(library_entries(&cache).len(), 1);
-
-    // A library whose bytes do not match the recorded hash is never linked.
-    // A recent failed build stops the rebuild, which leaves the single-crate
-    // build; without it the library is rebuilt.
-    let mut bytes = original.clone();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0x55;
-    fs::write(&library, &bytes).unwrap();
-    let key = entry.file_name().unwrap().to_str().unwrap().to_owned();
-    let failed = root.join(format!("{key}.failed"));
-    fs::write(&failed, "").unwrap();
-    assert_eq!(
-        build(&cache, &adt, "tampered"),
-        (single.clone(), expected.clone())
-    );
-    fs::remove_file(&failed).unwrap();
-    assert_eq!(
-        build(&cache, &adt, "rebuilt"),
-        (linked.clone(), expected.clone())
-    );
-    assert_eq!(fs::read(&library).unwrap(), original);
-    assert_eq!(fs::read_to_string(entry.join("sha256")).unwrap(), digest);
-
-    // A cache directory that others can write is never used. A library
-    // directory that others can write is replaced.
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
-    assert_eq!(
-        build(&cache, &adt, "shared"),
-        (single.clone(), expected.clone())
-    );
-    assert_eq!(mode(&root), 0o777);
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(&entry, fs::Permissions::from_mode(0o777)).unwrap();
-    assert_eq!(
-        build(&cache, &adt, "replaced"),
-        (linked.clone(), expected.clone())
-    );
-    assert_eq!(mode(&entry), 0o700);
-
-    // Depth limits and stack guards trap the same way with the library.
-    let depth = write("depth.shiki", LINKED_DEPTH);
-    let run = |cache: &Path| with_cache(cache, &["run", &depth, "--target", "native"]);
-    let linked = run(&cache);
-    let single = run(Path::new("off"));
-    assert_eq!(linked.status.code(), Some(1));
-    assert_eq!(linked.stdout, single.stdout);
-    assert_eq!(linked.stderr, single.stderr);
-    let stderr = String::from_utf8_lossy(&linked.stderr);
-    assert!(
-        stderr.contains("depth.shiki:4:4: error[SHK-R005]: call depth limit exceeded"),
-        "{stderr}"
-    );
-    let reference = cli(&["run", &depth, "--target", "interpreter"]);
-    assert_eq!(linked.stdout, reference.stdout);
-    assert_eq!(linked.stderr, reference.stderr);
-}
-
-/// A full-runtime program with Cargo features links the runtime library of
-/// those features, which Cargo builds once with their dependencies. The
-/// cache keeps the dependencies with their hashes, and an unchanged program
-/// skips its build like one without features. A dependency whose bytes
-/// changed is never linked (ADR 0230).
-#[cfg(unix)]
-#[test]
-#[ignore = "requires cached runtime dependencies and rustc"]
-fn native_programs_with_cargo_features_link_their_runtime_library() {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let cache = root.join("cache");
-    let tools = root.join("tools");
-    let calls = root.join("calls");
-    fs::create_dir(&tools).unwrap();
-    // Count the compilations, not the version probes.
-    for tool in ["rustc", "cargo"] {
-        let wrapper = tools.join(tool);
-        fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nexport PATH=\"$ORIGINAL_PATH\"\ncase \"$1\" in\n  -vV|-V) ;;\n  *) echo {tool} >> \"$CALLS\" ;;\nesac\nexec {tool} \"$@\"\n"
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let source = root.join("env.shiki");
-    let program = |n: i64| {
-        fs::write(
-            &source,
-            format!(
-                "async fn main() effects {{ Async, Console, Environment }} {{\n  println(await Env.get(\"SHIKI_LIBRARY_TEST\"))\n  let mut total = 0\n  for i in 0..<{n} {{ total += i }}\n  println(total)\n}}\n"
-            ),
-        )
-        .unwrap();
-    };
-    let build = |cache: &Path, out: &str| {
-        let out = root.join(out);
-        let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
-            .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
-            .env("PATH", &tools)
-            .env("CALLS", &calls)
-            .env("SHIKI_BUILD_CACHE", cache)
-            .arg("build")
-            .arg(&source)
-            .args(["--target", "native", "-o"])
-            .arg(&out)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let run = Command::new(&out).output().unwrap();
-        assert!(run.status.success(), "{run:?}");
-        (fs::read(&out).unwrap(), run.stdout)
-    };
-    let count = || {
-        fs::read_to_string(&calls)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    program(10);
-    let (single, expected) = build(Path::new("off"), "single");
-    let reference = cli(&["run", source.to_str().unwrap(), "--target", "interpreter"]);
-    assert_eq!(expected, reference.stdout);
-    assert_eq!(count(), ["cargo"]);
-
-    // Cargo builds the library, and the program's own part links it.
-    let (linked, output) = build(&cache, "linked");
-    assert_eq!(output, expected);
-    assert!(
-        linked != single,
-        "the program did not link the library (compilations {:?}):\n{}",
-        count(),
-        library_failures(&cache)
-    );
-    assert_eq!(count(), ["cargo", "cargo", "rustc"]);
-    let [entry] = library_entries(&cache).try_into().unwrap();
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    let deps = entry.join("deps");
-    assert_eq!((mode(&entry), mode(&deps)), (0o700, 0o700));
-    let list = fs::read_to_string(entry.join("deps.sha256")).unwrap();
-    for line in list.lines() {
-        let (hash, name) = line.split_once(' ').unwrap();
-        let bytes = fs::read(deps.join(name)).unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
-    }
-    let dependency = list
-        .lines()
-        .find_map(|l| {
-            l.split_once(' ')
-                .filter(|(_, n)| n.starts_with("libserde_json"))
-        })
-        .map(|(_, name)| deps.join(name))
-        .unwrap();
-
-    // An unchanged program skips its build; a changed one links again.
-    assert_eq!(build(&cache, "linked").0, linked);
-    assert_eq!(count().len(), 3);
-    program(20);
-    let (changed, output) = build(&cache, "changed");
-    let reference = cli(&["run", source.to_str().unwrap(), "--target", "interpreter"]);
-    assert_eq!(output, reference.stdout);
-    assert_ne!(changed, linked);
-    assert_eq!(count().len(), 4);
-
-    // A dependency that does not match its hash is never linked: after a
-    // recent failed build the program builds as one crate, and otherwise
-    // the library is rebuilt.
-    let mut bytes = fs::read(&dependency).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0x55;
-    fs::write(&dependency, &bytes).unwrap();
-    let key = entry.file_name().unwrap().to_str().unwrap().to_owned();
-    let failed = cache.join("runtime-v1").join(format!("{key}.failed"));
-    fs::write(&failed, "").unwrap();
-    program(30);
-    let reference = cli(&["run", source.to_str().unwrap(), "--target", "interpreter"]);
-    let (tampered, output) = build(&cache, "tampered");
-    assert_eq!(output, reference.stdout);
-    assert_eq!(count()[4..], ["cargo"]);
-    fs::remove_file(&failed).unwrap();
-    let (rebuilt, output) = build(&cache, "rebuilt");
-    assert_eq!(output, reference.stdout);
-    assert_ne!(rebuilt, tampered);
-    assert_eq!(count()[5..], ["cargo", "rustc"]);
-    let list = fs::read_to_string(entry.join("deps.sha256")).unwrap();
-    for line in list.lines() {
-        let (hash, name) = line.split_once(' ').unwrap();
-        let bytes = fs::read(deps.join(name)).unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
-    }
-}
-
-/// Parallel WASM builds on an empty cache all succeed with the same output:
-/// one builds the library while the others build a single crate. The
-/// library then keeps the depth limits of the module (ADR 0153, 0220).
-#[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
-fn parallel_wasm_builds_share_one_runtime_library() {
-    let dir = tempdir().unwrap();
-    let cache = dir.path().join("cache");
-    let adt = dir.path().join("adt.shiki");
-    fs::write(&adt, LINKED_ADT).unwrap();
-    let adt = adt.to_str().unwrap();
-    let reference = cli(&["run", adt, "--target", "interpreter"]);
-    let outputs: Vec<Output> = std::thread::scope(|s| {
-        let runs: Vec<_> = (0..4)
-            .map(|_| s.spawn(|| with_cache(&cache, &["run", adt, "--target", "wasm"])))
-            .collect();
-        runs.into_iter().map(|r| r.join().unwrap()).collect()
-    });
-    for out in &outputs {
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(out.stdout, reference.stdout);
-    }
-    let [entry] = library_entries(&cache).try_into().unwrap();
-    let library = entry.join("libshiki_runtime.rlib");
-    let built = fs::metadata(&library).unwrap().modified().unwrap();
-    let build = |cache: &Path, out: &str| {
-        let out = dir.path().join(out);
-        let result = with_cache(
-            cache,
-            &[
-                "build",
-                adt,
-                "--target",
-                "wasm",
-                "-o",
-                out.to_str().unwrap(),
-            ],
-        );
-        assert!(result.status.success(), "{result:?}");
-        fs::read(out).unwrap()
-    };
-    assert_ne!(
-        build(&cache, "linked.wasm"),
-        build(Path::new("off"), "single.wasm")
-    );
-    assert_eq!(fs::metadata(&library).unwrap().modified().unwrap(), built);
-
-    let depth = dir.path().join("depth.shiki");
-    fs::write(&depth, LINKED_DEPTH).unwrap();
-    let run =
-        |cache: &Path| with_cache(cache, &["run", depth.to_str().unwrap(), "--target", "wasm"]);
-    let linked = run(&cache);
-    let single = run(Path::new("off"));
-    assert_eq!(linked.status.code(), Some(1));
-    assert_eq!(linked.stdout, single.stdout);
-    assert_eq!(linked.stderr, single.stderr);
-    assert!(
-        String::from_utf8_lossy(&linked.stderr)
-            .contains("error[SHK-R005]: call depth limit exceeded"),
-        "{linked:?}"
-    );
-
-    // Showing a deep value at the bottom of a deep recursion runs out of
-    // the module's linear-memory stack in a single crate. The optimized
-    // library takes less stack, so the module prints what the interpreter
-    // prints.
-    let shown = dir.path().join("shown.shiki");
-    fs::write(
-        &shown,
-        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L {\n  let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l\n}\nfn rec(n: Int, l: L) -> Int { if n == 0 { l.to_string().len() } else { rec(n - 1, l) } }\nfn main() effects { Console } {\n  println(rec(9990, build(9990)))\n}\n",
-    )
-    .unwrap();
-    let run =
-        |cache: &Path| with_cache(cache, &["run", shown.to_str().unwrap(), "--target", "wasm"]);
-    let linked = run(&cache);
-    assert!(linked.status.success(), "{linked:?}");
-    assert_eq!(
-        linked.stdout,
-        cli(&["run", shown.to_str().unwrap(), "--target", "interpreter"]).stdout
-    );
-    let single = run(Path::new("off"));
-    assert_eq!(single.status.code(), Some(1), "{single:?}");
-    assert!(
-        String::from_utf8_lossy(&single.stderr)
-            .contains("shown.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
-        "{single:?}"
-    );
-}
-
-/// Builds that link no runtime library compile the runtime's Cargo
-/// dependencies into the shared `cargo-v1` target directory. The programs
-/// here would link the library of their Cargo features (ADR 0230), so a
-/// `runtime-v1` that other users can write keeps them from using one.
-#[cfg(unix)]
-#[test]
-#[ignore = "requires rustc and fetched runtime dependencies (run in CI)"]
-fn cargo_cache_reuses_dependencies_and_respects_privacy_and_off() {
-    use std::os::unix::fs::PermissionsExt;
-    let without_library = |cache: &Path| {
-        let library = cache.join("runtime-v1");
-        fs::create_dir_all(&library).unwrap();
-        fs::set_permissions(&library, fs::Permissions::from_mode(0o777)).unwrap();
-    };
-    let dir = tempdir().unwrap();
-    let cache = dir.path().join("cache");
-    without_library(&cache);
-    let prog_a = dir.path().join("a.shiki");
-    let prog_b = dir.path().join("b.shiki");
-    fs::write(
-        &prog_a,
-        "import std.bytes\nfn main() effects { Console } { println(bytes.hex([1, 2, 255])) }\n",
-    )
-    .unwrap();
-    fs::write(
-        &prog_b,
-        "import std.bytes\nfn main() effects { Console } { println(bytes.hex([16, 32])) }\n",
-    )
-    .unwrap();
-    let run_cached =
-        |c: &Path, p: &Path| with_cache(c, &["run", p.to_str().unwrap(), "--target", "native"]);
-    let a_ref = cli(&["run", prog_a.to_str().unwrap(), "--target", "interpreter"]);
-    let b_ref = cli(&["run", prog_b.to_str().unwrap(), "--target", "interpreter"]);
-    let (a_out, b_out) = std::thread::scope(|s| {
-        let h = s.spawn(|| run_cached(&cache, &prog_a));
-        let b = run_cached(&cache, &prog_b);
-        (h.join().unwrap(), b)
-    });
-    assert!(a_out.status.success(), "{a_out:?}");
-    assert!(b_out.status.success(), "{b_out:?}");
-    assert_eq!(a_out.stdout, a_ref.stdout);
-    assert_eq!(b_out.stdout, b_ref.stdout);
-
-    let cargo_root = cache.join("cargo-v1");
-    let entries: Vec<_> = fs::read_dir(&cargo_root)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir())
-        .collect();
-    assert_eq!(
-        entries.len(),
-        1,
-        "expected one shared cargo-v1 entry: {entries:?}"
-    );
-    #[cfg(unix)]
-    {
-        assert_eq!(
-            fs::metadata(&cargo_root).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-    }
-
-    // Sequential reuse on the same cache never serves a stale previous binary.
-    let a_again = run_cached(&cache, &prog_a);
-    assert!(a_again.status.success(), "{a_again:?}");
-    assert_eq!(a_again.stdout, a_ref.stdout);
-    let b_again = run_cached(&cache, &prog_b);
-    assert!(b_again.status.success(), "{b_again:?}");
-    assert_eq!(b_again.stdout, b_ref.stdout);
-
-    // SHIKI_BUILD_CACHE=off bypasses cargo-v1 cleanly.
-    let off = run_cached(Path::new("off"), &prog_a);
-    assert!(off.status.success(), "{off:?}");
-    assert_eq!(off.stdout, a_ref.stdout);
-
-    // An untrusted (0777) cargo-v1 root is never written to, while a relaxed
-    // entry under a private cargo-v1 root is repaired to 0700.
-    #[cfg(unix)]
-    {
-        let bad = dir.path().join("untrusted");
-        without_library(&bad);
-        let bad_root = bad.join("cargo-v1");
-        fs::create_dir_all(&bad_root).unwrap();
-        fs::set_permissions(&bad_root, fs::Permissions::from_mode(0o777)).unwrap();
-        let fallback = run_cached(&bad, &prog_a);
-        assert!(fallback.status.success(), "{fallback:?}");
-        assert_eq!(fallback.stdout, a_ref.stdout);
-        assert_eq!(fs::read_dir(&bad_root).unwrap().count(), 0);
-
-        fs::set_permissions(&entries[0], fs::Permissions::from_mode(0o777)).unwrap();
-        let repaired = run_cached(&cache, &prog_a);
-        assert!(repaired.status.success(), "{repaired:?}");
-        assert_eq!(repaired.stdout, a_ref.stdout);
-        assert_eq!(
-            fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-    }
-}
-
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
@@ -3848,7 +2386,6 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-#[ignore = "requires rustc (run in CI)"]
 fn native_copy_structs_parallel_tasks_and_sort_by_match_interpreter() {
     let dir = tempdir().unwrap();
 
@@ -4297,31 +2834,6 @@ async fn main() effects { Async, Console } {
 }
 
 #[test]
-fn wasm_outlining_splits_large_blocks_into_bounded_chunks_258() {
-    let mut code = String::from(
-        "fn helper(a: Array[Int], b: Array[Int]) -> Int { a.len() + b.len() }\nasync fn main() effects { Async, Console } {\n  let mut ok = 0\n",
-    );
-    let zeros = format!("[{}]", vec!["0"; 16].join(", "));
-    for i in 0..150 {
-        code.push_str(&format!(
-            "  let v{i} = helper({zeros}, {zeros}.concat({zeros}))\n"
-        ));
-        code.push_str(&format!("  ok += v{i}\n"));
-    }
-    code.push_str("  println(ok)\n}\n");
-    let prog = shiki_syntax::parse(&code).unwrap();
-    let checked = shiki_interpreter::check(&prog).unwrap();
-    let lowered = checked.lower_linked("&[]", true).unwrap();
-    let linked = lowered.linked.as_deref().expect("full runtime wasm path");
-    assert!(linked.contains("fn __outline<"), "missing __outline helper");
-    assert!(
-        linked.matches("__outline(||").count() >= 150,
-        "expected outlined chunks/lets in wasm lowering"
-    );
-}
-
-#[test]
-#[ignore = "requires wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn wasm_large_crypto_function_outlining_258() {
     let dir = tempdir().unwrap();
     let src = dir.path().join("crypto_640.shiki");
@@ -4408,56 +2920,8 @@ fn main() effects { Console } {
 
 const METHODS_OUTPUT: &str = "shape of 9\nrect 2x5\n[Version { major: 0, minor: 1 }, Version { major: 0, minor: 9 }, Version { major: 1, minor: 2 }]\nv1.2\ntrue\nv0.0\nv0.0\n10\n2024-02-29\n";
 
-/// The `(owner, method)` arms of the generated method dispatch.
-fn dispatched_methods(code: &str) -> Vec<String> {
-    let start = code.find("\nfn method(").expect("method dispatch");
-    let end = start + code[start..].find("\n}\n").unwrap();
-    code[start..end]
-        .split("=>")
-        .filter_map(|arm| {
-            let arm = arm.trim_start_matches([' ', '\n', ',']);
-            let arm = &arm[arm.rfind("(\"")?..];
-            let arm = &arm[..=arm.find(')')?];
-            arm.contains("\",\"").then(|| arm.to_owned())
-        })
-        .collect()
-}
-
 #[test]
-fn methods_nothing_calls_are_not_lowered() {
-    let program =
-        shiki_syntax::load(METHODS, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
-    let checked = shiki_interpreter::check(&program).unwrap();
-    for wasm in [false, true] {
-        let lowered = checked.lower_linked("&[]", wasm).unwrap();
-        let linked = lowered.linked.as_deref().expect("a full-runtime program");
-        for code in [linked, &lowered.code] {
-            assert!(!code.contains("UNUSED_METHOD_MARKER"), "wasm={wasm}");
-            let methods = dispatched_methods(code);
-            for kept in [
-                "(\"@::Version\",\"bump\")",
-                "(\"@::Version\",\"@cmp\")",
-                "(\"@::Version\",\"@to_string\")",
-                "(\"@::Countdown\",\"@next\")",
-                "(\"@::Sq\",\"describe\")",
-                "(\"@::Rect\",\"describe\")",
-                "(\"std::time::Date\",\"add_days\")",
-                "(\"std::time::Date\",\"to_string\")",
-            ] {
-                assert!(
-                    methods.iter().any(|m| m == kept),
-                    "wasm={wasm} {kept} {methods:?}"
-                );
-            }
-            for pruned in [
-                "(\"@::Version\",\"unused\")",
-                "(\"std::time::Date\",\"add_months\")",
-                "(\"std::time::Timestamp\",\"format_with\")",
-            ] {
-                assert!(!methods.iter().any(|m| m == pruned), "wasm={wasm} {pruned}");
-            }
-        }
-    }
+fn interop_libraries_keep_exported_methods() {
     // A library keeps every method: its caller is not in the program.
     let library = "struct P { x: Int }\nimpl P { fn unused(self: Self) -> String { \"UNUSED_METHOD_MARKER\" } }\npub fn make(x: Int) -> Int { P { x: x }.x }\n";
     let program = shiki_syntax::parse(library).unwrap();
@@ -4471,7 +2935,6 @@ fn methods_nothing_calls_are_not_lowered() {
 }
 
 #[test]
-#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn lowered_methods_run_on_every_target() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("methods.shiki");
@@ -4487,6 +2950,79 @@ fn lowered_methods_run_on_every_target() {
             String::from_utf8_lossy(&out.stdout),
             METHODS_OUTPUT,
             "{target}"
+        );
+    }
+}
+
+fn shiki_command() -> Command {
+    let mut command = Command::new(
+        std::env::var_os("SHIKI_TEST_CLI").unwrap_or_else(|| env!("CARGO_BIN_EXE_shiki").into()),
+    );
+    command
+        .env("RUSTC", "/nonexistent/rustc")
+        .env("CARGO", "/nonexistent/cargo");
+    command
+}
+
+#[test]
+fn decimal_core_parity_without_a_rust_toolchain() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("decimal.shiki");
+    fs::write(
+        &path,
+        r#"fn main() effects { Console } {
+  println((-0.0).to_string())
+  println((1.5 + 2.0).to_string())
+  println((9.0).sqrt().to_string())
+  println((-1.0).sqrt().to_string())
+  println((1.0 / 0.0).to_string())
+}"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "jit", "wasm", "wasm-gc", "js"] {
+        let out = shiki_command()
+            .arg("run")
+            .arg(&path)
+            .args(["--target", target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, b"-0\n3.5\n3\nNaN\ninf\n", "{target}");
+        assert!(out.stderr.is_empty(), "{target}: {out:?}");
+    }
+}
+
+#[test]
+fn wasi_runner_clock_is_opt_in() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("clock.shiki");
+    fs::write(
+        &src,
+        r#"async fn main() effects { Async, Console, Clock } {
+  println((await Clock.now_millis()).is_ok())
+  println((await Clock.monotonic_nanos()).is_ok())
+}"#,
+    )
+    .unwrap();
+    let policy = dir.path().join("clock.json");
+    fs::write(&policy, r#"{"clock":true}"#).unwrap();
+    for grant in [false, true] {
+        let mut cmd = shiki_command();
+        cmd.arg("run")
+            .arg(&src)
+            .args(["--target", "wasm", "--pipeline", "legacy"]);
+        if grant {
+            cmd.arg("--policy").arg(&policy);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            if grant {
+                "true\ntrue\n"
+            } else {
+                "false\nfalse\n"
+            }
         );
     }
 }

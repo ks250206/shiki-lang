@@ -5,7 +5,11 @@ description: OS に合う Shiki の開発版を選び、SHA-256 を照合して�
 
 import Candidate from '../../../Candidate.astro'
 
-`1.44.0-dev` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。通常のインタプリタで同梱の例を実行するだけなら Rust は不要です。
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。 CLI、プロバイダー、WASI 実行系の依存一覧とライセンスは `dependencies.json` と `THIRD-PARTY.txt` にあります。
+
+ADR 0317 で SemVer 0.x に移行しました。Phase 6〜8 のマイルストーンは `0.5.0 → 0.6.0 → 0.7.0` です。現在は Phase 7 で、次の Phase 8 に向けて開発を進めています。
+
+`0.6.0` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。
 
 ## CLI を入手する
 
@@ -40,7 +44,7 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 1.44.0-dev` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 0.6.0` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)
@@ -48,7 +52,7 @@ None
 None
 ```
 
-最後に `1 test(s) passed` が表示されます。`run` に `--target native` を追加する場合は [Rust とリンカ](../build/) も必要です。
+最後に `1 test(s) passed` が表示されます。`run` に `--target native` を追加する場合は [C コンパイラとリンカ](../build/) も必要です。
 
 [電力を計算する例](../start/) は `./shiki run examples/power.shiki`、[固定幅と丸め](../values/) は `./shiki run examples/precision.shiki`、[循環する参照](../../next/arrays/) は `./shiki run examples/cycles.shiki` で実行できます。
 

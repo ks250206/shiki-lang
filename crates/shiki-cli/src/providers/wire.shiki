@@ -1,0 +1,44 @@
+module std.wire
+
+// These three leaves are replaced by verified Core intrinsics.
+fn exchange(data: Array[Int]) -> Array[Int] { [] }
+fn byte(text: String, i: Int) -> Int { 0 }
+fn string(data: Array[Int]) -> String { "" }
+
+pub fn utf8(text: String) -> Array[Int] {
+  let mut data: Array[Int] = []
+  for i in 0..<text.byte_len() { data = data.push(byte(text, i)) }
+  data
+}
+
+fn append(data: Array[Int], field: Array[Int]) -> Result[Array[Int], String] {
+  let n = field.len()
+  let mut out = data.push(n % 256).push(n / 256 % 256).push(n / 65536 % 256).push(n / 16777216)
+  for x in field {
+    if x < 0 || x > 255 {
+      return Err("invalid byte")
+    }
+    out = out.push(x)
+  }
+  Ok(out)
+}
+
+pub fn call(domain: String, op: String, fields: Array[Array[Int]]) -> Result[Array[Int], String] {
+  let mut data = append(append([], utf8(domain))?, utf8(op))?
+  for field in fields { data = append(data, field)? }
+  let result = exchange(data)
+  if result.is_empty() || result[0] != 0 {
+    return Err(domain + "." + op + " failed")
+  }
+  let mut out: Array[Int] = []
+  for i in 1..<result.len() { out = out.push(result[i]) }
+  Ok(out)
+}
+
+pub fn text(domain: String, op: String, fields: Array[Array[Int]]) -> Result[String, String] {
+  // Only byte sequences with a textual ABI may enter Core strings.
+  if !(domain == "formats" || domain == "pattern" && op != "is_match" || domain == "calendar" || domain == "exact" || domain == "binary" && op == "decode" || domain == "raster" && op == "dimensions") {
+    return Err("expected textual provider response")
+  }
+  Ok(string(call(domain, op, fields)?))
+}

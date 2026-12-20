@@ -206,8 +206,7 @@ fn failures_agree_on_code_message_span_and_backtrace() {
 #[test]
 fn unsupported_programs_are_refused_before_anything_runs() {
     let dir = tempdir().unwrap();
-    // Floating point literals are outside Core.
-    let src = "fn noisy() -> Bool { true }\n@test fn first() { assert noisy() }\n@test fn second() { assert 1.5 == 1.5 }\n";
+    let src = "fn noisy() -> Bool { true }\n@test fn first() { assert noisy() }\n@test fn second() { let m = Map.new().insert(1, 1) }\n";
     fs::write(dir.path().join("cmp.shiki"), src).unwrap();
     for format in [&[][..], &["--format", "json"]] {
         let run = shiki(
@@ -225,9 +224,9 @@ fn unsupported_programs_are_refused_before_anything_runs() {
         );
         if !format.is_empty() {
             let d: Value = serde_json::from_str(run.stderr.trim()).unwrap();
-            let start = src.find("1.5").unwrap();
+            let start = src.find("Map.new()").unwrap();
             assert_eq!(d["span"]["startByte"], start);
-            assert_eq!(d["span"]["endByte"], start + "1.5".len());
+            assert_eq!(d["span"]["endByte"], start + "Map.new()".len());
         }
     }
     // The interpreter still runs both tests.
@@ -245,9 +244,8 @@ fn unsupported_programs_are_refused_before_anything_runs() {
             &[&["run", "text.shiki", "--target", "jit"][..], pipeline].concat(),
             &[],
         );
-        assert_eq!((run.status, run.stdout.as_str()), (1, ""));
-        assert!(run.stderr.contains("SHK-B001"), "{}", run.stderr);
-        assert_eq!(route(&run).2, "unsupported");
+        assert_eq!((run.status, run.stdout.as_str()), (0, "1.5\n"));
+        assert_eq!(route(&run).2, "core");
     }
     let run = shiki(
         dir.path(),

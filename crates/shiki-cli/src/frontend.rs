@@ -1,6 +1,24 @@
 //! ADR 0310. Select the compiler once, before any host command consumes argv.
 use std::{env, path::Path, process::ExitCode};
 
+// Bound direct WASI compilation by the size of a single function. Expanded
+// literals can create tens of thousands of live IR definitions before the
+// emitter has a chance to color locals. Count expressions, not file bytes,
+// so comments and packages with many small functions stay on the direct path.
+pub fn large_wasi_body(program: &shiki_syntax::Program) -> bool {
+    const LIMIT: usize = 50_000;
+    program.functions.iter().any(|f| {
+        if f.body.span.end.saturating_sub(f.body.span.start) < LIMIT {
+            return false;
+        }
+        let mut count = 0;
+        f.body.any(&mut |_| {
+            count += 1;
+            count > LIMIT
+        })
+    })
+}
+
 fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
     let mut args = args.take_while(|s| s != "--");
     args.any(|arg| arg == "--frontend") && args.next().as_deref() == Some("stage0")
@@ -36,7 +54,8 @@ fn embedded(args: Vec<String>) -> Option<u8> {
     // SAFETY: the linked compiler and its runtime come from the same capture.
     // The CLI invokes this non-reentrant startup exactly once per process.
     let status = unsafe { shiki_stage2_entry() };
-    if status == 0 && host_required() {
+    let handoff = finish_stage2();
+    if status == 0 && handoff {
         None
     } else {
         Some(status as u8)
@@ -130,6 +149,10 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     if primary() != "stage2" {
         return None;
     }
+    #[cfg(shiki_embedded_stage2)]
+    if args.first().is_some_and(|s| s == "emit-wasi") {
+        return embedded(args.to_vec()).map(ExitCode::from);
+    }
     let host = ["SHIKI_PIPELINE_TRACE", "SHIKI_TEST_FORCE_LEGACY_FALLBACK"]
         .iter()
         .any(|key| env::var_os(key).is_some());
@@ -150,6 +173,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     let mut target = None;
     let mut entry = None;
     let mut json = false;
+    let mut policy = false;
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
         let value = if takes_value(flag) {
@@ -160,6 +184,12 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             ""
         };
         match flag.as_str() {
+            "--policy" => policy = true,
+            "--wasi-bench" if cmd == "run" => {
+                iter.next()?;
+                iter.next()?;
+                iter.next()?;
+            }
             "--target" => target = Some(value),
             "--format" => json = value == "json",
             "--timeout-ms" if cmd == "test" => return None,
@@ -176,12 +206,13 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             _ => return None,
         }
     }
-    // The distributed run command defaults to the interpreter. WASI execution
-    // also uses the host's bundled engine, without requiring a Wasmtime CLI.
-    host |= matches!(
-        (cmd, target),
-        ("run", None | Some("wasm")) | ("test", Some(_))
-    ) || target.is_some_and(|t| !matches!(t, "native" | "js" | "jit" | "wasm-gc" | "wasm"))
+    if cmd == "build" && target.is_none() {
+        target = Some("wasm");
+    }
+    host |= policy && !(target == Some("wasm") || cmd == "run" && target == Some("native"));
+    // The distributed run command defaults to the interpreter.
+    host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
+        || target.is_some_and(|t| !matches!(t, "native" | "js" | "jit" | "wasm-gc" | "wasm"))
         || (cmd == "bench" && target.is_some_and(|t| t != "native"));
     let path = entry.unwrap_or_else(|| {
         if Path::new("shiki.toml").exists() {
@@ -195,6 +226,54 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         && !Path::new(path).join("shiki.toml").exists()
     {
         return None;
+    }
+    // Use the shared checked driver for ordinary source files. It invokes
+    // Cranelift and the embedded WASI emitter directly. Package builds,
+    // provider substitution and compiler-specific output still need the
+    // Stage 2 package driver. Never preflight a host-only command twice.
+    #[cfg(any(shiki_embedded_stage2, test))]
+    if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
+        if host {
+            return None;
+        }
+        if target == Some("wasm")
+            && !policy
+            && flags.len() == args.len() - 1
+            && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
+            && std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| shiki_syntax::parse_syntax(&s).ok())
+                .is_some_and(|p| large_wasi_body(&p))
+        {
+            return None;
+        }
+        if matches!(target, Some("native" | "js") | None)
+            && !flags.iter().any(|f| {
+                matches!(
+                    f.as_str(),
+                    "--emit"
+                        | "--profile"
+                        | "--target-env"
+                        | "--cc"
+                        | "--save-temps"
+                        | "--staging-prefix"
+                        | "--wasi-bench"
+                )
+            })
+            && Path::new(path).is_file()
+        {
+            let imports = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| shiki_syntax::parse_imports(&s).ok())
+                .unwrap_or_default();
+            if target == Some("js")
+                || !imports
+                    .iter()
+                    .any(|i| shiki_compiler::compiler_host::provider_source(&i.path).is_some())
+            {
+                return None;
+            }
+        }
     }
     if !host {
         let mut direct = args.to_vec();
@@ -221,6 +300,23 @@ mod tests {
         let mut args = line.split_whitespace().map(String::from).collect();
         normalize(&mut args);
         request(&args, false)
+    }
+
+    #[test]
+    fn build_defaults_to_wasi_with_policy() {
+        let line = "build guest.shiki --policy policy.json -o out.wasm";
+        let (args, preflight) = route(line).unwrap();
+        assert!(!preflight);
+        assert_eq!(args, line.split_whitespace().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn build_defaults_to_wasi_for_plain_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indirect.shiki");
+        std::fs::write(&path, "fn main() {}").unwrap();
+        let args = vec!["build".into(), path.to_string_lossy().into_owned()];
+        assert_eq!(request(&args, false), Some((args, false)));
     }
 
     #[test]

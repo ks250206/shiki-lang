@@ -12,7 +12,9 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **1.44.0-dev** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **0.6.0** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
 
 See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
 
@@ -140,7 +142,7 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 - `experimental` identifies trial implementations whose APIs and behavior may change.
 - `partial` identifies implemented subsets with outstanding acceptance criteria.
 - `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
-- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.44.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.44.0-dev.json) identify the exact binaries tested.
+- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.44.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.44.0-dev.json) identify the exact binaries tested. The review retains its original label, `1.44.0-dev`, from before ADR 0317 adopted SemVer 0.x.
 
 <!-- capabilities:start -->
 | Feature | Status | Scope | Evidence or remaining work |
@@ -238,18 +240,15 @@ Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.
 
 ## Compiled execution
 
-Use a stable Rust toolchain. For Wasm, install Node.js 24 and run `rustup target add wasm32-wasip1`. From the repository root, try
+Use the distributed Stage 2 CLI with a C99 compiler for native linking and Wasmtime for WASI execution.
 
 ~~~sh
 shiki run examples/hello.shiki --target wasm
 shiki build examples/hello.shiki --target native -o hello
 ./hello
-shiki build examples/hello.shiki --target mir -o hello.mir
 ~~~
 
-The CLI lowers checked functions to Rust and uses rustc MIR and LLVM for code generation. The default `run` target remains the interpreter. See [Building and running](https://ks250206.github.io/shiki-lang/guide/build/) and [ADR 0006](specification/0006-backends.md).
-
-For standalone TOML/YAML, calendar, localization and image operations, run `shiki runtime fetch` once to cache the pinned Cargo dependencies. Subsequent builds use Cargo in frozen mode. Try `shiki run examples/portable.shiki --target wasm`. Async functions, file access and clock reads still require the host interpreter.
+Native builds use Cranelift and the bundled C99 runtime. Stage 2 emits WASI Preview 1 directly. The default run target is the interpreter. See [Building and running](https://ks250206.github.io/shiki-lang/guide/build/).
 
 ## Proof kernel and finite models
 

@@ -218,7 +218,7 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], path: &Path) -> F
     }
     codecs.emit(&mut module, &defs, &class_name(path))?;
     module.push_str("}\n");
-    let binary = compile(&source, false)?;
+    let binary = direct::compile_library(api, &defs, true, &source)?;
     let name = binary_name(&binary, std::env::consts::DLL_EXTENSION);
     let module = module
         .replace("__LIBRARY__", &name)

@@ -120,9 +120,8 @@ fn dispatch_regressions(dir: &Path, stage: &Path) {
             .unwrap();
         assert!(
             !standalone.status.success()
-                && standalone.stdout.is_empty()
-                && String::from_utf8_lossy(&standalone.stderr)
-                    .contains("SHK-B001 unsupported Core main result"),
+                && standalone.stdout == b"once\n"
+                && String::from_utf8_lossy(&standalone.stderr).contains("SHK-R011"),
             "{standalone:?}"
         );
         for mut command in [run(), build()] {
@@ -259,18 +258,12 @@ fn dispatch_regressions(dir: &Path, stage: &Path) {
             .starts_with(".shiki")
             && e.path().is_dir())
     );
-    if Command::new("rustc")
-        .args(["--print", "target-libdir", "--target", "wasm32-wasip1"])
-        .output()
-        .is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir())
-    {
-        success(cli(&["build", "probe.shiki"]).output().unwrap());
-        assert!(
-            fs::read(dir.join("probe.wasm"))
-                .unwrap()
-                .starts_with(b"\0asm")
-        );
-    }
+    success(cli(&["build", "probe.shiki"]).output().unwrap());
+    assert!(
+        fs::read(dir.join("probe.wasm"))
+            .unwrap()
+            .starts_with(b"\0asm")
+    );
     #[cfg(unix)]
     streaming_native_child(dir, stage);
 }
@@ -371,15 +364,31 @@ fn unified_cli() {
         assert_eq!(a.stdout, b.stdout, "{args:?}: {a:?} {b:?}");
         assert_eq!(a.stderr, b.stderr, "{args:?}: {a:?} {b:?}");
     };
-    same(&["--version"], 0);
+    let expected = format!("shiki {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let (default_cli, standalone) = pair(&[flag], 0);
+        let primary = success(
+            Command::new(rust)
+                .env_remove("SHIKI_FRONTEND")
+                .env("SHIKI_STAGE2_BIN", &stage)
+                .arg(flag)
+                .output()
+                .unwrap(),
+        );
+        let seed = success(run(rust, &["--frontend", "stage0", flag]));
+        for output in [default_cli, primary, standalone, seed] {
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+    }
     pair(&["--help"], 0);
     same(&["build", "main.shiki", "--target", "jit"], 2);
     let main = dir.join("main.shiki");
     fs::write(&main, "fn main() effects { Console } { println(42) }\n").unwrap();
     fs::write(dir.join("net.json"), r#"{"network":["127.0.0.1:80"]}"#).unwrap();
     fs::write(dir.join("env.json"), r#"{"environment":["HOME"]}"#).unwrap();
-    for (target, path) in [("native", "net.json"), ("wasm", "env.json")] {
-        same(
+    for (target, path) in [("native", "net.json"), ("wasm", "net.json")] {
+        let (a, b) = pair(
             &[
                 "run",
                 "main.shiki",
@@ -391,6 +400,12 @@ fn unified_cli() {
             ],
             1,
         );
+        for output in [a, b] {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr).unwrap()["code"],
+                "SHK-I005"
+            );
+        }
     }
     for args in [
         &["test", "main.shiki", "--format"][..],
@@ -416,6 +431,11 @@ fn unified_cli() {
             "net.json",
         ],
         &["test", "main.shiki", "--policy", "net.json"],
+    ] {
+        pair(args, 2);
+    }
+    success(run(
+        &stage,
         &[
             "build",
             "main.shiki",
@@ -424,12 +444,10 @@ fn unified_cli() {
             "--policy",
             "env.json",
             "-o",
-            "bad.wasm",
+            "env.wasm",
         ],
-    ] {
-        pair(args, 2);
-    }
-    assert!(!dir.join("bad.wasm").exists());
+    ));
+    assert!(dir.join("env.wasm").is_file());
     for action in ["check", "build", "test", "run", "bench", "prove"] {
         for help in ["-h", "--help"] {
             assert!(!pair(&[action, help], 0).1.stdout.is_empty());
@@ -438,14 +456,10 @@ fn unified_cli() {
     same(&["check", "main.shiki"], 0);
     for target in ["native", "jit", "js", "wasm-gc", "wasm"] {
         if target == "wasm"
-            && (!Command::new("wasmtime")
+            && !Command::new("wasmtime")
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success())
-                || !Command::new("rustc")
-                    .args(["--print", "target-libdir", "--target", "wasm32-wasip1"])
-                    .output()
-                    .is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir()))
         {
             continue;
         }

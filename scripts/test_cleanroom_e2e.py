@@ -1,0 +1,89 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from candidate import pack
+from cleanroom_e2e import (EXE, ROOT, RUST, WINDOWS, environment, frame, rust_free,
+                           unpack, verify_lsp)
+
+
+class Cleanroom(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="shiki test ")
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+
+    def test_mixed_path(self):
+        host = self.work / "host tools"
+        host.mkdir()
+        for name in ("node", "clang", "cargo", "rustc", "rustup", "unrelated"):
+            path = host / (name + (".exe" if WINDOWS else ""))
+            path.touch(mode=0o755)
+        with patch.dict(os.environ, PATH=str(host), SHIKI_PROVIDERS_DIR="checkout",
+                        NODE_OPTIONS="--inspect", NO_PROXY="*", CARGO_HOME="cached"):
+            env = environment(self.work)
+        for name in ("node", "clang"):
+            self.assertTrue(shutil.which(name, path=env["PATH"]))
+        for name in (*RUST, "unrelated"):
+            self.assertIsNone(shutil.which(name, path=env["PATH"]))
+        for key in ("NODE_OPTIONS", "SHIKI_PROVIDERS_DIR"):
+            self.assertNotIn(key, env)
+        for key in ("RUSTC", "CARGO", "CARGO_HOME", "RUSTUP_HOME"):
+            self.assertTrue(env[key].startswith("/nonexistent/"))
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            self.assertEqual(env[key], "http://127.0.0.1:1")
+            self.assertEqual(env[key.lower()], env[key])
+        self.assertEqual(env["NO_PROXY"], "")
+        self.assertEqual(env["SHIKI_OFFLINE"], "1")
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        self.assertEqual(env["HOME"], str(self.work))
+
+    def test_windows_extensions(self):
+        for name in RUST:
+            for ext in ("", ".exe", ".cmd", ".bat", ".com"):
+                p = self.work / (name + ext)
+                p.touch()
+                self.assertFalse(rust_free(self.work))
+                p.unlink()
+
+    def test_archive(self):
+        version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
+        path = self.work / "candidate.zip"
+        files = {EXE: b"binary"}
+        manifest = dict(version=version, target="host",
+                        files={EXE: hashlib.sha256(files[EXE]).hexdigest()})
+        files["manifest.json"] = json.dumps(manifest).encode()
+        pack(path, files)
+        with self.assertRaisesRegex(ValueError, "target"):
+            unpack(path, self.work, "other")
+        cli, actual = unpack(path, self.work, None)
+        self.assertEqual(cli.read_bytes(), files[EXE])
+        self.assertEqual(actual, version)
+        pack(path, {**files, EXE: b"broken"})
+        with self.assertRaises(ValueError):
+            unpack(path, self.work, "host")
+        manifest["files"]["../escape"] = "bad"
+        pack(path, {**files, "../escape": b"", "manifest.json": json.dumps(manifest).encode()})
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            unpack(path, self.work, None)
+
+    def test_lsp(self):
+        caps = dict(hoverProvider=True, definitionProvider=True, completionProvider={},
+                    documentFormattingProvider=True)
+        shutdown = frame(dict(id=2, result=None))
+        initialize = frame(dict(id=1, result=dict(capabilities=caps)))
+        verify_lsp(initialize + shutdown)
+        with self.assertRaises(ValueError):
+            verify_lsp(initialize + shutdown[:-1])
+        caps["hoverProvider"] = False
+        with self.assertRaisesRegex(ValueError, "hover"):
+            verify_lsp(frame(dict(id=1, result=dict(capabilities=caps))) + shutdown)
+
+
+if __name__ == "__main__":
+    unittest.main()

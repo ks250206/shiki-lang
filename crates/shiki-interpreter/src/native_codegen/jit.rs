@@ -553,6 +553,7 @@ extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
         n if n == TrapCode::Explicit as u32 => EXPLICIT_TRAP,
         n if n == TrapCode::Bounds as u32 => "SHK-R007",
         n if n == TrapCode::ValueDepth as u32 => "SHK-R005",
+        n if n == TrapCode::Host as u32 => "SHK-R006",
         n if n == TrapCode::Contract as u32 => "SHK-R004",
         _ => "SHK-B002",
     };
@@ -570,7 +571,7 @@ extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn shiki_jit_write(ctx: &mut RtContext, bytes: *const u8, len: usize) {
+extern "C" fn shiki_jit_write(ctx: &mut RtContext, bytes: *const u8, len: usize) -> i32 {
     use std::io::Write;
     // SAFETY: synchronous host call from the value printer, which keeps
     // its bytes and context alive until this callback returns.
@@ -578,17 +579,30 @@ extern "C" fn shiki_jit_write(ctx: &mut RtContext, bytes: *const u8, len: usize)
     let rt = unsafe { runtime(ctx) };
     if let Some(out) = &mut rt.output {
         out.extend_from_slice(bytes);
+        0
     } else {
-        let _ = std::io::stdout().lock().write_all(bytes);
+        let mut stdout = std::io::stdout().lock();
+        i32::from(
+            stdout
+                .write_all(bytes)
+                .and_then(|()| stdout.flush())
+                .is_err(),
+        )
     }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn shiki_jit_write_err(bytes: *const u8, len: usize) {
+extern "C" fn shiki_jit_write_err(bytes: *const u8, len: usize) -> i32 {
     use std::io::Write;
     // SAFETY: as for `shiki_jit_write`.
     let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-    let _ = std::io::stderr().lock().write_all(bytes);
+    let mut stderr = std::io::stderr().lock();
+    i32::from(
+        stderr
+            .write_all(bytes)
+            .and_then(|()| stderr.flush())
+            .is_err(),
+    )
 }
 
 unsafe extern "C" {

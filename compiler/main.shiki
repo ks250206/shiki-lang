@@ -47,7 +47,7 @@ import check
 import lower
 import core_js
 import wasmgc
-import core_rust
+import testing
 
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process, Unsafe, Environment, FileSystem } {
   let args = await Cli.args()?
@@ -87,25 +87,44 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     return Ok(())
   }
-  if stage == "emit-rust" || stage == "emit-wasi" {
-    let mut files = [("@", args.get(1).unwrap_or("<stdin>"), await Cli.stdin()?)]
-    let mut j = 2
-    while j < args.len() {
-      if j + 1 >= args.len() {
-        return Err("expected module and path")
-      }
-      files = files.push((args[j], args[j + 1], await Fs.read_text(args[j + 1])?))
-      j += 2
-    }
-    print(core_rust.emit(files)?)
-    return Ok(())
-  }
-  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc"].contains(stage) {
+  if !["lex", "core", "parse", "recover", "comptime", "check", "fmt", "lower", "emit-js", "emit-wasmgc", "emit-wasi"].contains(stage) {
     await Cli.stderr("error: unknown command " + stage + "\n")?
     await Cli.exit(2)
     return Ok(())
   }
   let source = await Cli.stdin()?
+  if stage == "emit-wasi" && args.get(1) == Some("--bench") && args.len() == 5 {
+    // A source checkout passes the already resolved modules in file order.
+    let parts = source.split("\0")
+    if parts.len() % 3 != 0 {
+      return Err("invalid benchmark sources")
+    }
+    let mut sources: Array[(String, String)] = []
+    let mut files: Array[(String, String)] = []
+    for i in 0..<(parts.len() / 3) {
+      sources = sources.push((parts[3 * i], parts[3 * i + 2]))
+      files = files.push((parts[3 * i + 1], parts[3 * i + 2]))
+    }
+    let bytes = testing.wasi_bench(sources, files, args[2], args[3].to_int().ok_or("invalid warmup")?, args[4].to_int().ok_or("invalid iterations")?).map_err(fn(d) { d.message })?
+    print(wasmgc.hex(bytes))
+    return Ok(())
+  }
+  if stage == "emit-wasi" {
+    let sources = [("@", source)]
+    let files = [(args.get(1).unwrap_or("main.shiki"), source)]
+    match wasmgc.generate_wasi(sources, files) {
+      Err(d) if cli.needs_prelude(d) && args.get(2) == Some("--prelude") => {
+        let prelude = ("<prelude>", await Fs.read_text("\0prelude")?)
+        match wasmgc.generate_wasi(sources.push(prelude), files.push(prelude)) {
+          Ok(bytes) => print(wasmgc.hex(bytes)),
+          Err(e) => return Err(e.message),
+        }
+      },
+      Ok(bytes) => print(wasmgc.hex(bytes)),
+      Err(d) => return Err(d.message),
+    }
+    return Ok(())
+  }
   if stage == "lower" {
     print(lower.describe([("@", source)]))
     return Ok(())
@@ -163,7 +182,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
   } else if stage == "check" {
     check.describe(check.check_package([("@", source)]))
   } else {
-    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt, lower, emit-js, emit-wasmgc, emit-rust, emit-wasi or link)")
+    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime, check, fmt, lower, emit-js, emit-wasmgc, emit-wasi or link)")
   }
   for line in lines {
     println(line)

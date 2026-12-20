@@ -1,6 +1,7 @@
 #include <assert.h>
 // Shared C99 value primitives. CLIF owns control flow and selects the
 // live registers on each edge. No process-global JIT state.
+#include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,7 +45,8 @@ enum {
 struct Header {
   size_t strong;
   U tag, depth;
-  size_t len, capacity;
+  // len counts owned child slots only. Text has no children.
+  size_t len, capacity, text_len;
   const char *descriptor;
   Header *pending;
   Slot *fields;
@@ -52,7 +54,16 @@ struct Header {
 typedef struct {
   size_t alloc_count, free_count, retain_count, release_count;
 } Counts;
-typedef struct {
+// Each root invocation owns its chain, including JIT and embedded entries.
+// Keep Context ABI v3 unchanged. Frame and Slot have 8-byte alignment.
+typedef struct Chunk {
+  struct Chunk *next;
+  size_t used, capacity;
+  int64_t data[];
+} Chunk;
+typedef struct Frame {
+  struct Frame *parent;
+  Chunk *chunk;
   Counts *counts;
   size_t n;
   Slot slots[];
@@ -117,6 +128,7 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
     ++f->counts->alloc_count;
   h->strong = 1;
   h->capacity = n;
+  h->text_len = stride == 1 ? n : 0;
   return h;
 }
 static int is_niche(U kind) {

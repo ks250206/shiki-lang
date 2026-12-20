@@ -244,7 +244,7 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], python: bool) -> 
     module.push_str(include_str!("python_wire.py.in"));
     python_types(&mut module, &defs)?;
     python_ffi(&mut source, &mut module, api);
-    let binary = compile(&source, false)?;
+    let binary = direct::compile_library(api, &defs, false, &source)?;
     let name = binary_name(&binary, std::env::consts::DLL_EXTENSION);
     let module = module.replace("__LIBRARY__", &name);
     Ok((module.into_bytes(), Some((name, binary))))
