@@ -1337,6 +1337,9 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Random.bytes" => ("Random", "fn(Int) -> Array[Int]"),
     "Uuid.v4" => ("Random", "fn() -> String"),
     "Fs.read_text" | "Fs.create_temp_dir" => ("FileSystem", "fn(String) -> String"),
+    "Fs.csv" => ("FileSystem", "fn(String, Char, Char) -> CsvRecords"),
+    "Fs.next_record" => ("FileSystem", "fn(CsvRecords) -> Option[Array[Option[String]]]"),
+    "Fs.close_records" => ("FileSystem", "fn(CsvRecords) -> Unit"),
     "Fs.read_bytes" => ("FileSystem", "fn(String) -> Array[Int]"),
     "Fs.write_text" | "Fs.replace_text" => ("FileSystem", "fn(String, String) -> Unit"),
     "Fs.write_bytes" | "Fs.replace_bytes" => ("FileSystem", "fn(String, Array[Int]) -> Unit"),
@@ -1618,6 +1621,12 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
+  }
+  if n.text == "Csv.record_at" && st.g.records.contains_key("std.csv.Options") {
+    let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
+    let next = Ty.TyOption(types.tuple([cells, Ty.TyInt]))
+    let params = [Ty.TyString, Ty.TyInt, Ty.TyNamed("std.csv.Options", [])]
+    return apply(st, n, types.function(params, Ty.TyResult(next, Ty.TyString)), args, false)
   }
   if n.text == "Csv.columns" {
     let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))

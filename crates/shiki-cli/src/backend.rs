@@ -559,6 +559,8 @@ fn wasi_snapshot(
     // Match cli.gather's preorder. The portable image facade drops std.nn
     // and imports std.wire instead. Core file IDs must follow the reachable
     // imports of these sources, including the implicit std.octets import.
+    // std.plot.export and std.signal also pull in hash and time. Use their
+    // portable facades before checking the whole numeric package.
     let inputs: std::collections::HashMap<_, _> = keys
         .iter()
         .zip(sources)
@@ -576,7 +578,13 @@ fn wasi_snapshot(
         }
         let portable = matches!(
             module.as_str(),
-            "std.bytes" | "std.compress" | "std.image" | "std.wire" | "std.octets"
+            "std.bytes"
+                | "std.compress"
+                | "std.image"
+                | "std.wire"
+                | "std.octets"
+                | "std.hash"
+                | "std.time"
         );
         let facade = if providers || portable {
             provider_source(&module)

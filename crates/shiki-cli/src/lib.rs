@@ -1,5 +1,6 @@
 //! Trusted host compiler bridge (ADR 0292). Never linked into shiki-rt.
 #![cfg(not(target_family = "wasm"))]
+#![cfg_attr(feature = "gpu", recursion_limit = "256")]
 
 #[allow(dead_code)]
 mod lines;

@@ -1,5 +1,7 @@
 # ADR 0343 — Packed numeric arrays, shared tensor views and Complex methods
 
+Accepted for v0.9.0.
+
 [Issue #560](https://github.com/ks250206/shiki-lang/issues/560) covers phase 11.1 of #558.
 This decision extends [ADR 0329](0329-packed-nullable-arrays-and-columnar-std-data.md)
 and preserves the Edition 2026 signatures.
@@ -130,7 +132,7 @@ A lowering retry loads the complex definitions together with the prelude.
 
 The interpreter array tests inspect the representation, validity bits,
 snapshot behavior, FFT output and shared ownership of tensor data.
-`cargo test --release --locked -p shiki-cli --test science packed_numeric_targets`
+`cargo test --release --locked -p shiki-cli --test suite packed_numeric_targets`
 runs the fixtures in `tests/packed-numeric` on the interpreter, native,
 JIT, JS, WasmGC and WASI. The mixed tensor arithmetic fixture runs on the
 first four targets. The display fixture also checks the legacy pipelines.

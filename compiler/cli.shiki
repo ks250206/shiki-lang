@@ -81,9 +81,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
       }
-      // These portable modules share std.octets, including when a byte
-      // value is only inferred or reaches the entry through a dependency.
-      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire"].contains(key)
+      // Match the CLI's numeric snapshot, including the transitive
+      // dependencies of std.signal and std.plot.export.
+      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash"].contains(key)
       let source = if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }

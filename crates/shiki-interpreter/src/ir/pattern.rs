@@ -3,7 +3,7 @@
 //! The scrutinee is evaluated once, before the tree. Each node tests one
 //! occurrence (a value already in hand): an enum by `Exit::Switch`, whose
 //! case blocks receive the payload as parameters; a `Bool` by
-//! `Exit::Branch`; an `Int` literal by `Op::Compare` and a branch. A struct
+//! `Exit::Branch`; other scalar literals by `Op::Compare` and a branch. A struct
 //! or tuple is never tested, only taken apart by `Op::Field`. Rows keep
 //! source order, so the first row whose patterns are all wildcards is the
 //! arm that the evaluator would choose, except that its guard may still
@@ -244,7 +244,7 @@ impl<'a> Builder<'a> {
             K::Record(_) => self.split_record(tree, block, columns, rows, j),
             K::Variant(..) => self.split_enum(tree, columns, rows, j),
             K::Literal(Literal::Bool(_)) => self.split_bool(tree, columns, rows, j),
-            K::Literal(Literal::Int(n)) => self.split_int(tree, columns, rows, j, *n, head.span),
+            K::Literal(n) => self.split_literal(tree, columns, rows, j, *n, head.span),
             _ => unreachable!("normalized pattern"),
         }
     }
@@ -503,33 +503,33 @@ impl<'a> Builder<'a> {
         self.node(tree, no, columns, no_rows)
     }
 
-    /// Compare an Int with the first row's literal: rows with that literal
+    /// Compare a scalar with the first row's literal: rows with that literal
     /// (and wildcards) on equality, every other row otherwise.
-    fn split_int(
+    fn split_literal(
         &mut self,
         tree: &mut Tree<'a>,
         columns: Vec<Column>,
         rows: Vec<Row<'a>>,
         j: usize,
-        n: i64,
+        n: Literal,
         at: Span,
     ) -> Result<()> {
         let block = self.current.expect("open block");
-        let (value, _, _) = columns[j];
-        let literal = self
-            .out
-            .emit(block, at, IrTy::Int, Op::Literal(Literal::Int(n)));
+        let (value, ref ty, _) = columns[j];
+        let literal = self.out.emit(block, at, ty.clone(), Op::Literal(n));
         let equal = self.out.emit(
             block,
             at,
             IrTy::Bool,
             Op::Compare(Compare::Eq, value, literal),
         );
-        let is_n = |row: &Row<'a>| {
-            matches!(
-                row.patterns[j].map(|p| &p.kind),
-                Some(K::Literal(Literal::Int(m))) if *m == n
-            )
+        let is_n = |row: &Row<'a>| match row.patterns[j].map(|p| &p.kind) {
+            // Core compares the two signs of zero as equal.
+            Some(K::Literal(Literal::F64(m))) if f64::from_bits(*m) == 0.0 => {
+                matches!(n, Literal::F64(bits) if f64::from_bits(bits) == 0.0)
+            }
+            Some(K::Literal(m)) => *m == n,
+            _ => false,
         };
         let yes_rows: Vec<Row<'a>> = rows
             .iter()

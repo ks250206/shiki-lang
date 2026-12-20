@@ -1,5 +1,7 @@
 # ADR 0345 — Special functions, spectral transforms, quadrature and forward differentiation
 
+Accepted for v0.9.0.
+
 [Issue #562](https://github.com/ks250206/shiki-lang/issues/562) covers Phase 11.2
 of [#558](https://github.com/ks250206/shiki-lang/issues/558). The numerical
 reference is [shiki-ext/science at b959f79](https://github.com/ks250206/shiki-ext/tree/b959f79/science/src).
@@ -134,7 +136,7 @@ buffer for `F64.to_string()`, including error messages in adaptive quadrature.
 The Rust WasmGC emitter tests infinity by comparing the absolute value to
 positive infinity, as in the self-hosted emitter.
 
-Run `cargo test --release --locked -p shiki-cli --test science numerical_standard_modules`
+Run `cargo test --release --locked -p shiki-cli --test suite numerical_standard_modules`
 with the Stage 0 CLI or with `SHIKI_STAGE2_BIN` pointing to Stage 2.
 Each fixture in `tests/science` exposes the same assertions to `shiki test`
 and to the interpreter, native, JavaScript, WasmGC and WASI runners.

@@ -3,6 +3,7 @@ module shapes
 import ir
 import ast
 import types
+import units
 import types.{Ty}
 import resolve
 
@@ -16,6 +17,8 @@ fn key(t: Ty) -> String {
     Ty.TyOption(_) => "Option",
     Ty.TyResult(_, _) => "Result",
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
+    Ty.TyNamed("Complex", args) if args.len() == 1 && units.dim(args[0]) != "" => "@ComplexQuantity",
+    Ty.TyNamed("Quantity", _) if units.dim(t) != "" => "@quantity:" + if units.dim(t) == "One" { "" } else { units.dim(t) },
     Ty.TyNamed(n, args) => if n == types.TUPLE { n + args.len().to_string() } else { n },
     _ => "",
   }
@@ -112,6 +115,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     _ => (),
   }
   if let Some(id) = table.ids.get(key(t)) {
+    if units.dim(t) != "" { return Ok(ir.Ty.Adt(id, [])) }
     let mut args: Array[ir.Ty] = []
     for a in types.parts(t) { args = args.push(lower(table, a, generics, at)?) }
     return Ok(ir.Ty.Adt(id, args))
@@ -161,8 +165,10 @@ pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
-  if table.bootstrap && name == "UdpSocket" {
-    return Ok(ir.Adt { module_id: 0, item: generated("@host::UdpSocket"), params: [], shape: ir.Shape.Record([ir.Field { item: generated("handle"), ty: ir.Ty.Int }]) })
+  // std.csv.Reader carries this opaque handle even when only the pure
+  // column parsers are reachable. This does not enable file operations.
+  if name == "CsvRecords" || (table.bootstrap && name == "UdpSocket") {
+    return Ok(ir.Adt { module_id: 0, item: generated("@host::" + name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("handle"), ty: ir.Ty.Int }]) })
   }
   if table.bootstrap && (name == "FileMetadata" || name == "ProcessOutput") {
     let metadata = name == "FileMetadata"
@@ -174,7 +180,12 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
     }
     return Ok(ir.Adt { module_id: 0, item: generated("@host::" + name), params: [], shape: ir.Shape.Record(fs) })
   }
-  if name == "@Complex" {
+  // Retain the unit in the shape of imported scientific records. Complex
+  // quantities have record fields and cannot use packed F64 pair storage.
+  if name.starts_with("@quantity:") {
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F64 }]) })
+  }
+  if name == "@Complex" || name == "@ComplexQuantity" {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("0", 0), field("1", 0)]) })
   }
   if name == "Option" || name == "Result" {

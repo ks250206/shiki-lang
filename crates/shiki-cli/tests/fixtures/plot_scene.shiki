@@ -1,6 +1,7 @@
 import std.plot as p
 import std.plot.export as ex
 import std.plot.export.fonts
+import std.plot.export.svg as svg_reader
 import std.plot.export.truetype as tt
 import std.color
 import std.bytes
@@ -70,6 +71,17 @@ fn check_scene() -> Result[Unit, String] {
   assert !escaped.contains("<script>") && escaped.split("&apos;/&gt;&lt;script&gt;&amp;&quot;").len() == 5
   assert ex.parse_svg("<svg><script/></svg>").is_err()
   let source = "<svg width='25.4mm' height='25.4mm' viewBox='0 0 72 72'><rect width='72' height='72' fill='#123456'/></svg>"
+  // The importer charges expanded output across elements, including text,
+  // strokes, repeated closing points, sampled arcs and all 32 gradient rings.
+  let path = source.replace("</svg>", "<path stroke='black' d='M0 0 A1 1 0 1 0 2 0 Z'/><text>A</text></svg>")
+  assert svg_reader.parse_limited(path, 4, 33)?.marks.len() == 4
+  assert svg_reader.parse_limited(path, 3, 33) == Err("SVG mark limit exceeded")
+  assert svg_reader.parse_limited(path, 4, 32) == Err("SVG point limit exceeded")
+  let gradient = "<defs><radialGradient id='g'><stop offset='0' stop-color='white'/><stop offset='1' stop-color='black'/></radialGradient></defs>"
+  let rings = source.replace("</svg>", gradient + "<circle r='2' fill='url(#g)'/></svg>")
+  assert svg_reader.parse_limited(rings, 33, 805)?.marks.len() == 33
+  assert svg_reader.parse_limited(rings, 32, 805) == Err("SVG mark limit exceeded")
+  assert svg_reader.parse_limited(rings, 33, 804) == Err("SVG point limit exceeded")
   let units = ex.parse_svg(source.replace("</svg>", "<text x='2' y='12' font-size='10'>cm⁻¹ m⁻²</text></svg>"))?
   if let p.Label(label) = units.marks[1] {
     assert label.spans.len() == 4

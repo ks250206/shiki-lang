@@ -476,7 +476,11 @@ function numericOp(ctx, name, args, span) {
     case "str.lower": return a.toLowerCase();
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
+    case "char.is_whitespace": return /\p{White_Space}/u.test(a);
     case "int.to_f64": return Number(a);
+    case "f64.parses": return method(ctx, a, "to_f64", [], 0, span).tag === "Some";
+    // string_to_f64 has already checked the decimal syntax and range.
+    case "f64.parse": return Number(a);
     case "f64.from_bits": return floatFromBits(a);
     case "f64.bits": return BigInt.asIntN(64, floatBits(a));
     case "f64.text": return numberText(a);
@@ -989,6 +993,7 @@ function compare(a, b, ctx = hookRoot, span = "0:0:0") {
   if (a instanceof Descending) return compare(b.key, a.key, ctx, span);
   // Callers use only the sign of the result.
   if (typeof a === "string") return textOrder(a, b);
+  if (typeof a === "number") return floatOrder(a, b);
   return a < b ? -1 : a > b ? 1 : 0;
 }
 // Orders of compare(sortable(x), sortable(y)) for arrays of one scalar

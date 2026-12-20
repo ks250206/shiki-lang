@@ -107,7 +107,8 @@ fn oval(m: Matrix, rx: F64, ry: F64) -> Array[Point] {
   }
   pts.push(pts[0])
 }
-fn parse_path(m: Matrix, raw: String) -> Result[Array[Array[Point]], String] {
+fn parse_path(m: Matrix, raw: String, limit: Int) -> Result[Array[Array[Point]], String] {
+  let mut remaining = limit
   let mut s = raw.replace(",", " ")
   for c in ["M", "L", "H", "V", "h", "v", "Z", "z", "A"] { s = s.replace(c, " " + c + " ") }
   let words = s.split_whitespace()
@@ -124,6 +125,10 @@ fn parse_path(m: Matrix, raw: String) -> Result[Array[Array[Point]], String] {
     if words[i].to_f64().is_none() { cmd = words[i]
       i += 1
     }
+    // A half arc adds eleven samples plus its endpoint. Closing a path
+    // repeats the first point. Charge them before growing the contour.
+    remaining -= if cmd == "A" { 12 } else { 1 }
+    if remaining < 0 { return Err("SVG point limit exceeded") }
     if cmd == "Z" || cmd == "z" {
       if path.is_empty() {
         return Err("close without point")
@@ -188,11 +193,17 @@ fn shade(stops: Array[(F64, Rgba)], t: F64) -> Result[Rgba, String] {
   }
   Ok(stops[stops.len() - 1].1)
 }
-fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradient]) -> Result[Array[Mark], String] {
+fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradient], limit: Int) -> Result[(Array[Mark], Int), String] {
+  let mut remaining = limit
   let mut result: Array[Mark] = []
   let m = style.matrix
   let mut contours: Array[Array[Point]] = []
   let radial = style.fill.starts_with("url(")
+  let fill = !radial && style.fill != "none" && el.name != "line"
+  let stroke = style.stroke != "none" && style.width > 0.0
+  // Fill and stroke are separate marks. Even an unpainted path costs one
+  // traversal, so it cannot bypass the document's expansion limit.
+  let copies = if fill && stroke { 2 } else { 1 }
   if radial && el.name != "circle" && el.name != "ellipse" {
     return Err("radial fill requires an ellipse")
   }
@@ -205,7 +216,7 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
       if m.a != 1.0 || m.b != 0.0 || dx <= 0.0 || dy <= 0.0 || el.attr("preserveAspectRatio") != Some("none") {
         return Err("expected axis-aligned image with explicit dimensions")
       }
-      return Ok([plot.Bitmap(RasterTile { x: m.x + num(el, "x", 0.0)?, y: m.y + num(el, "y", 0.0)?, w: dx, h: dy, image: im })])
+      return Ok(([plot.Bitmap(RasterTile { x: m.x + num(el, "x", 0.0)?, y: m.y + num(el, "y", 0.0)?, w: dx, h: dy, image: im })], remaining))
     },
     "circle" | "ellipse" => {
       let center = m.shift(num(el, "cx", 0.0)?, num(el, "cy", 0.0)?)
@@ -215,7 +226,7 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
       if a <= 0.0 || b <= 0.0 {
         return Err("invalid ellipse")
       }
-      contours = [oval(center, a, b)]
+      if !radial || stroke { contours = [oval(center, a, b)] }
       if radial {
         for g in gradients {
           if style.fill != "url(#" + g.name + ")" { continue }
@@ -224,7 +235,10 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
             let t = 1.0 - i.to_f64() / 32.0
             let ink = shade(g.stops, t)?
             let at = center.shift(-0.34 * a * (1.0 - t), -0.42 * b * (1.0 - t))
-            result = result.push(plot.Draw(Shape { contours: [oval(at, a * t, b * t)], ink: ink, width: 0.0, dash: [] }))
+            let ring = oval(at, a * t, b * t)
+            remaining -= ring.len()
+            if remaining < 0 { return Err("SVG point limit exceeded") }
+            result = result.push(plot.Draw(Shape { contours: [ring], ink: ink, width: 0.0, dash: [] }))
           }
         }
         if result.is_empty() {
@@ -243,16 +257,18 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
       contours = [[m.apply(x, y), m.apply(x + dx, y), m.apply(x + dx, y + dy), m.apply(x, y + dy), m.apply(x, y)]]
     },
     "line" => { contours = [[m.apply(num(el, "x1", 0.0)?, num(el, "y1", 0.0)?), m.apply(num(el, "x2", 0.0)?, num(el, "y2", 0.0)?)]] },
-    "path" => { contours = parse_path(m, el.attr("d").ok_or("missing path")?)? },
+    "path" => { contours = parse_path(m, el.attr("d").ok_or("missing path")?, remaining / copies)? },
     _ => return Err("unsupported SVG element " + el.name),
   }
-  if !radial && style.fill != "none" && el.name != "line" {
+  for path in contours { remaining -= copies * path.len() }
+  if remaining < 0 { return Err("SVG point limit exceeded") }
+  if fill {
     result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.fill, style.alpha * style.fa)?, width: 0.0, dash: [] }))
   }
-  if style.stroke != "none" && style.width > 0.0 {
+  if stroke {
     result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.stroke, style.alpha * style.sa)?, width: style.width, dash: style.dash }))
   }
-  Ok(result)
+  Ok((result, remaining))
 }
 fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
   let mut spans: Array[Span] = []
@@ -297,6 +313,12 @@ fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
 
 /// Optional bounded physical-size SVG subset. No scripts, CSS or remote resources.
 pub fn parse(svg: String) -> Result[Scene, String] {
+  parse_limited(svg, 65536, 1048576)
+}
+
+// Smaller budgets let callers of this internal module test exact boundaries.
+pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Scene, String] {
+  let mut remaining = max_points
   if svg.byte_len() > 8388608 {
     return Err("SVG exceeds 8 MiB")
   }
@@ -351,6 +373,7 @@ pub fn parse(svg: String) -> Result[Scene, String] {
       }
       let block = xml.parse(parts.join(""))?
       if block.name == "text" {
+        if marks.len() >= max_marks { return Err("SVG mark limit exceeded") }
         marks = marks.push(text_mark(block, paint(block, parent.1)?)?)
       }
       continue
@@ -403,7 +426,10 @@ pub fn parse(svg: String) -> Result[Scene, String] {
       }
       stops = stops.push((t, color_value(el.attr("stop-color").unwrap_or(""), 1.0)?))
     } else {
-      for mark in shape(el, style, w, h, gradients)? { marks = marks.push(mark) }
+      let (batch, left) = shape(el, style, w, h, gradients, remaining)?
+      if marks.len() + batch.len() > max_marks { return Err("SVG mark limit exceeded") }
+      remaining = left
+      for mark in batch { marks = marks.push(mark) }
     }
   }
   if stack.len() != 1 || w == 0.0 || marks.is_empty() {

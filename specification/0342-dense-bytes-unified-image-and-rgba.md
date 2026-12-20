@@ -1,6 +1,6 @@
 # ADR 0342 Dense Bytes and ByteBuf, a common Image, and Rgba
 
-Accepted for v0.8.0, phase 11.1, issue #559.
+Accepted for v0.9.0, phase 11.1, issue #559.
 
 ## Context
 

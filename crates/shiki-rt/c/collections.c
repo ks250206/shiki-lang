@@ -808,7 +808,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     break;
   case 42:
   case 43: {
-    if (!value_compare(a, b, &z)) goto oom;
+    if (!value_compare(a, b, op == 43, &z)) goto oom;
     if (op == 43)
       break;
     *out = zero;

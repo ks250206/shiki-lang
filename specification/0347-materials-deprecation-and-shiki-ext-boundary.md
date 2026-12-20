@@ -39,7 +39,7 @@ remaining domain-only intrinsics, including `Eis.*`, and prepare removal
 with the five wrappers in the next major edition. Removing an Edition 2026
 entry point early would violate [ADR 0013](0013-compatibility.md). Keep
 the old runtime paths until callers and the edition boundary permit their
-removal. The compatibility baseline stays unchanged.
+removal. The compatibility baseline retains all existing signatures.
 
 ## Migration
 
@@ -160,4 +160,6 @@ The four-stage bootstrap passed 16 of 16 conformance cases at each stage.
 Stage 2 and Stage 3 matched byte for byte for textual Core, JSON Core, the
 program object, the runtime object and the compiler executable. The frozen
 Stage 0 inventory matched all 33 files. The 0.9.0 CLI reported
-`compatible: true` for all 1,004 methods in `specification/edition-2026.json`.
+`compatible: true` for the original 1,004 methods. The updated snapshot
+in `specification/edition-2026.json` adds 25 Complex methods for a total
+of 1,029, with no changes to existing signatures.

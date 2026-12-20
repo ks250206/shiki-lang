@@ -1,6 +1,6 @@
 // These operations see only values of the same verified, closed Core type.
 // Traverse aggregates iteratively, including the optimized Option/Result slots.
-static int value_compare(Slot a, Slot b, int64_t *answer) {
+static int value_compare(Slot a, Slot b, int ordering, int64_t *answer) {
   typedef struct { Slot a, b; size_t at, count; } Pair;
   size_t top = 0, cap = 0;
   Pair *stack = NULL;
@@ -13,7 +13,13 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
       double x, y;
       memcpy(&x, &a.word, sizeof x);
       memcpy(&y, &b.word, sizeof y);
-      cmp = x == y ? 0 : x < y ? -1 : 1;
+      // Sorting follows cmp_f64. Equality keeps IEEE NaN and zero semantics.
+      if (ordering && (isnan(x) || isnan(y)))
+        cmp = !!isnan(x) - !!isnan(y);
+      else if (ordering && x == 0 && y == 0)
+        cmp = !!signbit(y) - !!signbit(x);
+      else
+        cmp = x == y ? 0 : x < y ? -1 : 1;
     } else if (a.kind == TENSOR) {
       cmp = 0; // descriptor addresses are not part of the value
     } else if (a.kind == TEXT || a.kind == OCTETS) {

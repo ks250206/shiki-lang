@@ -168,6 +168,18 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 && !Path::new(path).exists()
                 && let Some(source) = shiki_interpreter::standard_module(path) =>
         {
+            if path.starts_with("std.plot.export.") {
+                return report(
+                    path,
+                    "",
+                    Diagnostic::new(
+                        "SHK-I001",
+                        Span::default(),
+                        format!("private module '{path}'"),
+                    ),
+                    opts.json,
+                );
+            }
             let mut project = Project::file(path);
             project.source = Some(source.to_owned());
             vec![project]
@@ -194,14 +206,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for project in &projects {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
-        let entry = if cmd == "doc" && !directory {
-            let path = project.entry.to_string_lossy();
-            shiki_interpreter::with_standard_module(&path, fs::read_to_string(&project.entry))
-                .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))
-        } else {
-            read_entry(project)
-        };
-        let result = entry.and_then(|original| {
+        let result = read_entry(project).and_then(|original| {
             let program = load_entry(project, &mut sources, false, original.clone(), None)?;
             let checked = shiki_interpreter::check(&program)?;
             let src = &sources[0].1;

@@ -1,5 +1,7 @@
 # ADR 0344 — Science Core in the standard library
 
+Accepted for v0.9.0.
+
 [Issue #561](https://github.com/ks250206/shiki-lang/issues/561) covers phase 11.2
 of [#558](https://github.com/ks250206/shiki-lang/issues/558). The reference is
 [Science Core at b959f79](https://github.com/ks250206/shiki-ext/tree/b959f7922c4f3786043ba252582ed330c4837576/science/src).

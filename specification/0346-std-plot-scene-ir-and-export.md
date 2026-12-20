@@ -1,5 +1,7 @@
 # ADR 0346 A shared drawing scene for journal figures and print export
 
+Accepted for v0.9.0.
+
 Phase 11.3, issue #563. Builds on the byte, image and color values in ADR 0342.
 
 ## Decision
@@ -32,7 +34,9 @@ a scene. `export.parse_svg` is a separate importer for a restricted external
 SVG dialect. It accepts physical mm sizes, a zero-origin point viewBox,
 basic shapes, paths, text, translation and rotation. It rejects unsupported
 effects, external image references and unsupported containers. It is not a
-general SVG round-trip reader.
+general SVG round-trip reader. The importer accepts at most 8 MiB of input,
+65,536 marks and 1,048,576 path points across the document. These limits
+include sampled arcs, gradient rings and separate fill and stroke marks.
 
 ## Coordinates and marks
 

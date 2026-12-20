@@ -1385,7 +1385,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
       // Fixed precision and Unicode case conversion require the WasmGC
       // host. Let the prebuilt WASI runner handle these operations.
-      if b.x.wasi && (name == "str.upper" || name == "f64.fixed") {
+      if b.x.wasi && (name == "str.upper" || name == "str.lower" || name == "f64.fixed") {
         return Err(unsupported(span, "intrinsic " + name))
       }
       // ADR 0288 host.print type 7 uses operation 2 + precision.
@@ -1395,6 +1395,14 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let printed = put(get(mode, xs[0]), [I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
         let (ready, take) = string_helper(printed, "take")
         return Ok(put(ready, [call(take)]))
+      }
+      if !b.x.wasi && (name == "f64.parse" || name == "f64.parses") {
+        // The WasmGC host parses the captured string (PARSE / PARSES).
+        let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
+        let (next, show) = printer(capture, ir.Ty.String, span)?
+        let op = if name == "f64.parse" { 32 } else { 33 }
+        let parsed = put(get(next, xs[0]), [i32c(0), call(show), i32c(op), double(0), double(0), call(3)])
+        return Ok(if op == 33 { put(parsed, [double(0), compare_op("ne", true)]) } else { parsed })
       }
       if b.x.wasi && (name == "f64.parse" || name == "f64.parses") {
         let mut id = b.x.named.get("decimal_parser").unwrap_or(-1)
@@ -1408,19 +1416,21 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         if name == "f64.parses" { b = put(b, [[0x99], double(9218868437227405312), [0x65]]) }
         return Ok(b)
       }
-      if name == "trap.text" || name == "value.text" || name == "str.upper" || name == "f64.text" {
+      if name == "trap.text" || name == "value.text" || name == "str.upper" || name == "str.lower" || name == "f64.text" {
         let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
         let (next, show) = printer(capture, local_ty(b, xs[0]), span)?
         let printed = put(get(next, xs[0]), [i32c(0), call(show)])
         if name == "trap.text" {
           return Ok(put(printed, [i32c(0), i32c(11), i64c(0), call(runtime_index(b.x, PRINT)), i32c(0)]))
         }
-        let converted = if name == "str.upper" { put(printed, [i32c(0), i32c(10), i64c(0), call(runtime_index(b.x, PRINT))]) } else { printed }
+        let converted = if name == "str.upper" || name == "str.lower" {
+          put(printed, [i32c(if name == "str.lower" { 1 } else { 0 }), i32c(10), i64c(0), call(runtime_index(b.x, PRINT))])
+        } else { printed }
         let (ready, take) = string_helper(converted, "take")
         return Ok(put(ready, [call(take), if b.x.wasi { assign_word(16, 128) } else { [] }]))
       }
-      if name == "char.is_xid_start" || name == "char.is_xid_continue" {
-        let op = if name == "char.is_xid_start" { 70 } else { 71 }
+      if name == "char.is_xid_start" || name == "char.is_xid_continue" || name == "char.is_whitespace" {
+        let op = if name == "char.is_whitespace" { 64 } else if name == "char.is_xid_start" { 70 } else { 71 }
         let zero = [0x44].concat(le64(0))
         let start = put(b, [i32c(op)])
         return Ok(put(get(start, xs[0]), [[0xb8], zero, call(3), zero, [0x62]]))
@@ -2117,6 +2127,16 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     let lt = if t == ir.Ty.Int { I64_LT_S } else { I32_LT_U }
     let gt = if t == ir.Ty.Int { I64_GT_S } else { I32_GT_U }
     o = flat([raw_get(0), raw_get(1), if eq { scalar_eq(t) } else { flat([lt, IF_I32, i32c(-1), ELSE, raw_get(0), raw_get(1), gt, END]) }])
+  } else if t == ir.Ty.F64 || t == ir.Ty.F32 {
+    // Match cmp_f64 in the evaluator and the Rust WasmGC emitter. Sort
+    // NaNs last as one group and distinguish -0 from +0 on numeric ties.
+    let nan_a = flat([raw_get(0), raw_get(0), compare_op("ne", true)])
+    let nan_b = flat([raw_get(1), raw_get(1), compare_op("ne", true)])
+    let sign = flat([I64_REINTERPRET, i64c(63), [0x88], I32_WRAP])
+    o = flat([nan_a, nan_b, I32_OR, IF_I32, nan_a, nan_b, I32_SUB, ELSE,
+      raw_get(0), raw_get(1), compare_op("lt", true), IF_I32, i32c(-1), ELSE,
+      raw_get(0), raw_get(1), compare_op("gt", true), IF_I32, i32c(1), ELSE,
+      raw_get(1), sign, raw_get(0), sign, I32_SUB, END, END, END])
   } else if t == ir.Ty.Octets || t == ir.Ty.String && (b.x.wasi || b.x.library) {
     let a = index_of(b.t, t)
     let j = raw_get(2)
@@ -3042,7 +3062,8 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
         if let ir.Op.Intrinsic("char.is_xid_start", _) = inst.op { math = true }
         if let ir.Op.Intrinsic("char.is_xid_continue", _) = inst.op { math = true }
         if let ir.Op.Intrinsic(name, _) = inst.op {
-          if name == "value.text" || name == "str.upper" || name == "f64.fixed" || name == "f64.text" { take = true }
+          if name == "char.is_whitespace" || (!wasi && (name == "f64.parse" || name == "f64.parses")) { math = true }
+          if name == "value.text" || name == "str.upper" || name == "str.lower" || name == "f64.fixed" || name == "f64.text" { take = true }
         }
         if let ir.Op.Intrinsic(n, _) = inst.op && (n == "provider.call" || n == "dense.exchange") {
           if wasi && !syscalls.contains("shiki_provider_v1_alloc") {
@@ -3056,7 +3077,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     return Err(unsupported(entry.item.span, "host text or math import"))
   }
   if wasi && math {
-    return Err(unsupported(entry.item.span, "Unicode XID"))
+    return Err(unsupported(entry.item.span, "Unicode character properties"))
   }
   let fn_base = if wasi { 14 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
   let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
