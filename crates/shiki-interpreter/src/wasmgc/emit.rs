@@ -262,6 +262,9 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         host,
         ..Default::default()
     };
+    if table.byte_views {
+        extra.byte_views = Some(sequence::ByteViews::emit(&table, &mut extra));
+    }
     let mut funcs = FunctionSection::new();
     let mut code = CodeSection::new();
     for f in &p.functions {
@@ -544,6 +547,7 @@ struct HostSlots {
 
 #[derive(Default)]
 struct Extra {
+    byte_views: Option<sequence::ByteViews>,
     captures: bool,
     bench_sinks: Vec<ValType>,
     types: TypeSection,

@@ -57,6 +57,7 @@ impl Window {
             return self.buffer.clone();
         }
         match &self.buffer {
+            Buffer::Dense(d) => Buffer::Dense(Arc::new(d.slice(self.lo, self.hi))),
             Buffer::Packed(p) => Buffer::packed(p.kind, p.data[self.lo..self.hi].to_vec()),
             Buffer::Values(v) => Buffer::Values(Arc::new(v[self.lo..self.hi].to_vec())),
             Buffer::Nullable(n) => {

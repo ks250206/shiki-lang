@@ -125,7 +125,7 @@ static size_t logical_len(Slot v) {
 }
 static Slot logical_field(Slot v, size_t i) {
   int width = tree_width(v);
-  if (!width) return ((const Slot *)v.ptr)[i];
+  if (!width) return array_item(v, i);
   Slot t = v.owner->fields[0];
   size_t rank = i / width;
   for (;;) {
@@ -194,6 +194,15 @@ static int show(Sink *file, Slot root) {
         break;
       case BOOLEAN:
         put_string(v.word ? "true" : "false", file);
+        break;
+      case BYTE_ARRAY:
+      case OCTETS:
+        put_byte('[', file);
+        for (size_t i = 0; i < v.u.len; i++) {
+          if (i) put_string(", ", file);
+          put_int(file, ((const unsigned char *)v.ptr)[i]);
+        }
+        put_byte(']', file);
         break;
       case CHARACTER:
       case TEXT:

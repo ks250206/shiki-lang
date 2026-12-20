@@ -64,6 +64,8 @@ pub struct Policy;
 mod hooks;
 pub use hooks::{is_hook, qualified as is_qualified};
 mod atomic;
+mod byte_storage;
+pub mod bytes;
 mod operations;
 mod ownership;
 mod parallel;

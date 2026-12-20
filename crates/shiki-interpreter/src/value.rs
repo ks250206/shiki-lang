@@ -1474,6 +1474,14 @@ impl Value {
             Self::Array(xs, _) => {
                 f.write_str("[")?;
                 match xs {
+                    crate::array::Buffer::Dense(d) => {
+                        for (i, b) in d.bytes().iter().enumerate() {
+                            if i > 0 {
+                                f.write_str(", ")?;
+                            }
+                            b.fmt(f)?;
+                        }
+                    }
                     crate::array::Buffer::Packed(p) => {
                         for (i, &w) in p.data.iter().enumerate() {
                             if i > 0 {

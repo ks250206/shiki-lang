@@ -296,7 +296,7 @@ fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Ki
             register(p, r, span)?;
             Ok(Some(Kind::Int))
         }
-        IrTy::F64 | IrTy::Tensor(..) | IrTy::String | IrTy::StrView => Ok(None),
+        IrTy::Octets | IrTy::F64 | IrTy::Tensor(..) | IrTy::String | IrTy::StrView => Ok(None),
         IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span).map(|_| None),
         IrTy::Adt(id, args) if id.0 < p.adts.len() => {
             for a in args {
@@ -318,6 +318,7 @@ fn element(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupp
         | IrTy::Bool
         | IrTy::Char
         | IrTy::String
+        | IrTy::Octets
         | IrTy::StrView => Ok(()),
         // WgIter stores its next/back closures. The word is an index in
         // this run's environment arena and never crosses a host boundary.
@@ -349,6 +350,7 @@ fn is_value_reg(ty: &IrTy) -> bool {
             | IrTy::Tensor(..)
             | IrTy::Adt(..)
             | IrTy::String
+            | IrTy::Octets
             | IrTy::Array(_)
             | IrTy::Slice(_)
             | IrTy::StrView

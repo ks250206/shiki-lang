@@ -134,6 +134,7 @@ pub enum Ty {
   Function(Array[Ty], Ty, Effects),
   Environment(Int),
   Tensor(String, Array[Int]),
+  Octets,
 }
 
 pub struct Field {
@@ -489,6 +490,18 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("crypto.bytes", [], "Bytes", true),
     ("crypto.error", [], "String", true),
     ("provider.call", ["Bytes"], "Bytes", true),
+    ("dense.filled", ["Int", "Int"], "Octets", true),
+    ("dense.new", ["Int"], "Octets", true),
+    ("dense.len", ["Octets"], "Int", true),
+    ("dense.at", ["Octets", "Int"], "Int", true),
+    ("dense.slice", ["Octets", "Int", "Int"], "Octets", true),
+    ("dense.push", ["Octets", "Int", "Int"], "Octets", true),
+    ("dense.extend", ["Octets", "Int", "Octets"], "Octets", true),
+    ("dense.utf8", ["String"], "Octets", true),
+    ("dense.text", ["Octets"], "String", true),
+    ("dense.array", ["Octets"], "Bytes", true),
+    ("dense.pack", ["Bytes"], "Octets", true),
+    ("dense.exchange", ["Octets"], "Octets", true),
   ]
 }
 
@@ -904,6 +917,8 @@ fn ty(ts: Array[Tok], i: Int) -> Result[(Ty, Int), String] {
     return Ok((Ty.Bool, next))
   } else if w == "String" {
     return Ok((Ty.String, next))
+  } else if w == "Octets" {
+    return Ok((Ty.Octets, next))
   } else if w == "F64" {
     return Ok((Ty.F64, next))
   } else if w == "Char" {

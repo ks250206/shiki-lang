@@ -80,7 +80,10 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
       }
-      let source = if bundled { await Fs.read_text((if providers { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      // These portable modules share std.octets, including when a byte
+      // value is only inferred or reaches the entry through a dependency.
+      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire"].contains(key)
+      let source = if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
@@ -104,6 +107,11 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         if host { host_syntax = true }
         if cache { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
         paths
+      }
+      // The resolver appends the hidden import after the written ones.
+      // Push it first on the DFS stack to keep source and module ids equal.
+      if key != "std.octets" && resolve.uses_octets(source) {
+        pending = pending.push(("std.octets", dir))
       }
       if entry != "-" {
         for name in imports.iter().rev() { pending = pending.push((name, dir)) }
@@ -492,9 +500,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
       }
     }
-    // Test harnesses compile directly from the checked package. Link the
-    // same hidden kernels as build/run before lowering these test bodies.
-    let package = if package.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
+    // Tests lower once, without the build/run prelude retry. Include the
+    // collection and Result methods used by byte APIs and parallel kernels.
+    let package = if package.sources.iter().any(fn(pair: (String, String)) { pair.0 == "std.octets" || testing.uses_parallel(pair.1) }) {
       let lib = ("<prelude>", await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
     } else { package }

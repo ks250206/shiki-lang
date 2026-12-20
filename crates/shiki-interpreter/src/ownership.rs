@@ -132,6 +132,7 @@ pub fn measure(
                 }
                 8
             }
+            Value::Array(crate::array::Buffer::Dense(d), _) => d.bytes().len(),
             Value::Array(crate::array::Buffer::Packed(xs), _) => xs.data.len().saturating_mul(9),
             // As the boxed `Some(x)` / `None` values would be charged: one
             // slot per item, one per payload and the payloads themselves.
@@ -147,7 +148,7 @@ pub fn measure(
                                 .map(|(_, value)| (value, depth + 2)),
                         ),
                         crate::array::Buffer::Packed(_) => bytes += present.saturating_mul(8),
-                        crate::array::Buffer::Nullable(_) => {
+                        crate::array::Buffer::Dense(_) | crate::array::Buffer::Nullable(_) => {
                             return Err("value cannot be transferred");
                         }
                     }

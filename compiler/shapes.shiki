@@ -79,6 +79,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyUnit => return Ok(ir.Ty.Unit),
     Ty.TyBool => return Ok(ir.Ty.Bool),
     Ty.TyString => return Ok(ir.Ty.String),
+    Ty.TyNamed("std.octets.Storage", _) => return Ok(ir.Ty.Octets),
     Ty.TyChar => return Ok(ir.Ty.Char),
     Ty.TyStrView => return Ok(ir.Ty.StrView),
     // Library carriers preserve order even after type erasure. U64

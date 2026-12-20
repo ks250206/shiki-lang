@@ -870,6 +870,8 @@ fn kind_ty(k: String, any: ir.Ty) -> ir.Ty {
     ir.Ty.Char
   } else if k == "String" {
     ir.Ty.String
+  } else if k == "Octets" {
+    ir.Ty.Octets
   } else if k == "Bytes" {
     ir.Ty.Array(ir.Ty.Int)
   } else {

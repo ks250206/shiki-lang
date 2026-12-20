@@ -40,6 +40,8 @@ enum {
   NICHE_OPT,
   NICHE_OK,
   NICHE_ERR,
+  OCTETS,
+  BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
   CHARACTER = 35, FLOAT64 = 79
 };
 struct Header {
@@ -77,7 +79,7 @@ typedef char check_hybrid_slots[
     offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
     offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
     offsetof(Slot, u) == 40 && UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
-    CHARACTER == 35 && FLOAT64 == 79 ? 1 : -1];
+    BYTE_ARRAY == 16 && CHARACTER == 35 && FLOAT64 == 79 ? 1 : -1];
 // A constant site record in the module. Operand ids precede literal bytes.
 typedef struct {
   int64_t imm;
@@ -164,7 +166,21 @@ static int is_niche(U kind) {
 }
 /* `Some(x)` of a null-pointer niche option: decided by the owner alone. */
 static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
+// The byte owner has no child slots, even when viewed as an array.
+static Slot array_item(Slot a, size_t i) {
+  if (a.kind == BYTE_ARRAY) {
+    Slot v = {0};
+    v.kind = INTEGER;
+    v.word = ((const unsigned char *)a.ptr)[i];
+    return v;
+  }
+  return ((const Slot *)a.ptr)[i];
+}
 static U depth(Slot v) {
+  if (v.kind == BYTE_ARRAY)
+    return 1;
+  if ((v.kind == NICHE_OPT || is_niche(v.kind)) && v.inner == BYTE_ARRAY)
+    return 2;
   if (v.kind == NICHE_OPT)
     return v.owner ? v.owner->depth + 1 : 1;
   if (is_niche(v.kind))

@@ -92,10 +92,11 @@ pub fn display_name(name: String) -> String {
   n.replace("::", ".")
 }
 
-// Whether `t` holds an F64, which the portable subset excludes.
+// Core JS can carry F64 constants (including image DPI fields). Numeric
+// intrinsics are checked separately. Tensors still require WebGPU.
 fn excluded(t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.F64 => true,
+    ir.Ty.Tensor(_, _) => true,
     ir.Ty.Char => false,
     ir.Ty.Array(e) => excluded(e),
     ir.Ty.Slice(e) => excluded(e),
@@ -118,19 +119,20 @@ pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
       ir.Shape.Enum(vs) => vs.iter().any(fn(x: ir.Variant) { any_field_excluded(x.fields) }),
     }
     if bad {
-      return Err(unsupported(a.item.span, "F64 or Char"))
+      return Err(unsupported(a.item.span, "tensor"))
     }
   }
   for f in p.functions {
     let s = f.signature
     if excluded(s.result) || s.params.iter().any(fn(x: ir.Param) { excluded(x.ty) }) || f.captures.iter().any(excluded) {
-      return Err(unsupported(s.item.span, "F64 or Char"))
+      return Err(unsupported(s.item.span, "tensor"))
     }
     for b in f.blocks {
       for i in b.instructions {
         let bad = match i.op {
           ir.Op.Handle(_, _, _) => true,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
+          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
           ir.Op.Intrinsic("char.is_xid_continue", _) => false,
           ir.Op.Intrinsic(_, _) => true,
@@ -324,11 +326,12 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let t = i.result.ty
   let text = match i.op {
     ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),1)",
     ir.Op.Intrinsic("char.is_xid_continue", xs) => "xid(" + v(xs[0]) + ".codePointAt(0),2)",
     // Never emit worker-only helpers into the synchronous ESM runtime.
     ir.Op.Intrinsic(_, _) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
-    ir.Op.Literal(ir.Literal.F64(_)) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Literal(ir.Literal.F64(bits)) if !e.webgpu => "floatFromBits(" + bits.to_string() + "n)",
     ir.Op.Intrinsic(name, xs) => {
       let spec = match t {
         ir.Ty.Tensor(dtype, axes) => ",[" + quote(dtype) + ",[" + axes.iter().map(ir.index_text).collect().join(",") + "]]",
@@ -887,6 +890,7 @@ pub fn preamble(p: ir.Program) -> Module {
 @test fn web_helpers_are_only_used_in_the_worker() {
   let sources = [("@", "fn main() effects { Console } { println(1.25) }")]
   let p = lower.native_user(sources, []).unwrap()
-  assert functions(p, false).is_err()
+  assert functions(p, false).unwrap().code.contains("floatFromBits(")
+  assert !functions(p, false).unwrap().code.contains("webFloat(")
   assert web_program(p).unwrap().contains("webFloat(")
 }

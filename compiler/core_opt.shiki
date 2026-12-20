@@ -240,6 +240,14 @@ fn fold(defs: Ops, op: Op) -> Option[Literal] {
       Some(Op.Text(s)) => Some(Literal.Int(s.len())),
       _ => None,
     },
+    Op.Intrinsic("dense.len", xs) => match defs.get(xs[0]) {
+      Some(Op.Intrinsic("dense.filled", args)) => Some(Literal.Int(integer(defs, args[0])?)),
+      Some(Op.Intrinsic("dense.utf8", args)) => match defs.get(args[0]) {
+        Some(Op.Text(s)) => Some(Literal.Int(s.byte_len())),
+        _ => None,
+      },
+      _ => None,
+    },
     Op.ByteLength(v) => match defs.get(v) { Some(Op.Text(s)) => Some(Literal.Int(s.byte_len())), _ => None, },
     Op.IsVariant(v, k) => match defs.get(v) { Some(Op.Variant(tag, _)) => Some(Literal.Bool(k == tag)), _ => None, },
     Op.Field(v, k) => {

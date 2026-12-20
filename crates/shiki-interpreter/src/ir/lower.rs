@@ -58,6 +58,19 @@ pub fn lower_checked_to_core_with(
     checked: &Checked<'_>,
     extensions: Extensions,
 ) -> Result<Program<core::Function>> {
+    // Hidden byte declarations share a module with Edition 2026 host
+    // codecs. Only queue those helpers if a user root actually calls them.
+    if crate::bytes::has_user_values(checked) {
+        let (hir, traits, deferred) = lower_hir(checked, true, extensions)?;
+        let roots = super::roots(&hir, &traits)
+            .into_iter()
+            .filter(|f| {
+                let name = &hir.functions[f.0].signature.item.name;
+                !name.starts_with("std::")
+            })
+            .collect::<Vec<_>>();
+        return super::mono::specialize(&hir, &traits, &roots, &deferred);
+    }
     let (hir, traits) = lower_to_hir_with_traits_and(checked, extensions)?;
     super::monomorphize(&hir, &traits, &super::roots(&hir, &traits))
 }
@@ -132,6 +145,7 @@ impl Adts<'_> {
             }
             // Sequences and views (ADR 0268).
             Ty::String => IrTy::String,
+            Ty::Named(n, _) if n == "std::bytes::Storage" => IrTy::Octets,
             Ty::StrView => IrTy::StrView,
             Ty::Array(t) => IrTy::Array(Box::new(self.ty(t, params, span)?)),
             Ty::Slice(t) => IrTy::Slice(Box::new(self.ty(t, params, span)?)),
@@ -476,6 +490,7 @@ impl Scope<'_, '_> {
                 "F64" => Ok(IrTy::F64),
                 "Char" => Ok(IrTy::Char),
                 "String" => Ok(IrTy::String),
+                "std::bytes::Storage" => Ok(IrTy::Octets),
                 "StrView" => Ok(IrTy::StrView),
                 other if self.type_params.iter().any(|p| p.name == other) => {
                     self.param(other, n.span)
@@ -1873,9 +1888,45 @@ impl<'a> Builder<'a, '_> {
             _ => false,
         };
         let node = match self.checked.rewrite(e) {
+            Some(r)
+                if matches!(&r.kind,A::Method(_,n,_) if n.text=="@into_iter")
+                    && matches!(t,Ty::Named(name,_) if name=="std::bytes::Bytes") =>
+            {
+                e
+            }
+            Some(_)
+                if match &e.kind {
+                    A::Index(base, _) | A::Binary(_, base, _) | A::For(_, base, _, _) => {
+                        matches!(self.checked.type_at(base.span),Some(Ty::Named(name,_)) if name=="std::bytes::Bytes")
+                    }
+                    _ => false,
+                } =>
+            {
+                e
+            }
             Some(r) if matches!(r.kind, A::Lit(_)) || constructor(r) => r,
             // `x.m()` through a bound becomes `x.m#Trait()` (ADR 0251).
             Some(r) if matches!(&r.kind, A::Method(_, n, _) if n.text.contains('#')) => r,
+            Some(r)
+                if let A::Method(base, n, _) = &r.kind
+                    && n.text == "@to_string"
+                    && matches!(self.checked.type_at(base.span),Some(Ty::Named(name,_)) if name=="std::bytes::Bytes") =>
+            {
+                let x = self.expr(base, scope)?;
+                let f = self
+                    .bytes_method(&x.ty, "render")
+                    .ok_or(unsupported(span, "Bytes display"))?;
+                return Ok(self.made(
+                    span,
+                    IrTy::String,
+                    H::Call {
+                        target: hir::Dispatch::Direct(f),
+                        types: vec![],
+                        args: vec![x],
+                        effects: Effects::default(),
+                    },
+                ));
+            }
             // Structural collection display uses the same ordered printer as
             // println. Lower the original receiver to preserve its rewrites.
             Some(r)
@@ -1915,6 +1966,18 @@ impl<'a> Builder<'a, '_> {
             A::Index(x, i) => {
                 let x = self.expr(x, scope)?;
                 let i = self.expr(i, scope)?;
+                if let Some(f) = self.bytes_method(&x.ty, "at") {
+                    return Ok(self.made(
+                        span,
+                        IrTy::Int,
+                        H::Call {
+                            target: hir::Dispatch::Direct(f),
+                            types: vec![],
+                            args: vec![x, i],
+                            effects: Effects::default(),
+                        },
+                    ));
+                }
                 if !matches!(x.ty, IrTy::Array(_) | IrTy::Slice(_)) || i.ty != IrTy::Int {
                     return Err(unsupported(span, "index"));
                 }
@@ -2220,7 +2283,8 @@ impl<'a> Builder<'a, '_> {
                 // The prelude reaches intrinsics through declarations named
                 // `intrinsic_<group>_<name>` (ADR 0288).
                 if let Some(&id) = self.ids.get(&d)
-                    && let Some(i) = self.prelude_intrinsic(id)
+                    && let Some(i) =
+                        crate::bytes::intrinsic(&n.text).or_else(|| self.prelude_intrinsic(id))
                 {
                     let mut operands = vec![];
                     for a in args {
@@ -2434,6 +2498,18 @@ impl<'a> Builder<'a, '_> {
         span: Span,
     ) -> Result<H> {
         let mut source = self.expr(items, scope)?;
+        if let Some(f) = self.bytes_method(&source.ty, "iter") {
+            source = self.made(
+                items.span,
+                self.headers[f.0].result.clone(),
+                H::Call {
+                    target: hir::Dispatch::Direct(f),
+                    types: vec![],
+                    args: vec![source],
+                    effects: Effects::default(),
+                },
+            );
+        }
         if self.builtin_kind(&source.ty) == Some("iter") {
             return self.for_pull(pattern, items, label, body, scope, span, source);
         }
@@ -3574,6 +3650,18 @@ impl<'a> Builder<'a, '_> {
             body,
         });
         Ok(fn_id)
+    }
+
+    fn bytes_method(&self, receiver: &IrTy, name: &str) -> Option<FnId> {
+        let IrTy::Adt(id, _) = receiver else {
+            return None;
+        };
+        if self.adts.borrow().adts[id.0].item.name != "std::bytes::Bytes" {
+            return None;
+        }
+        self.traits.inherent.iter().copied().find(|f| {
+            self.headers[f.0].params.first() == Some(receiver) && self.headers[f.0].name == name
+        })
     }
 
     /// The prefix of prelude methods of a builtin type.

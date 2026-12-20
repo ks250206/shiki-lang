@@ -10,6 +10,7 @@ use cranelift_frontend::Variable;
 const SLOTS: i64 = 32;
 const STRIDE: i64 = 48;
 const KIND: i32 = 8;
+const BYTE_ARRAY: i64 = 16;
 const OWNER: i32 = 24;
 const PTR: i32 = 32;
 const LEN: i32 = 40;
@@ -254,18 +255,42 @@ impl<M: Module> Slots<'_, '_, M> {
 
         // A slice points into the array. Never use owner->fields as its base.
         let data = self.load(source, PTR, I64);
-        let off = if bytes {
-            at
+        if bytes {
+            let b = &mut self.body.b;
+            let elem = b.ins().iadd(data, at);
+            return Ok(b.ins().uload8(I64, MemFlagsData::new(), elem, 0));
+        }
+        // Both Array[Int] and Slice[Int] may retain a packed byte buffer.
+        // Branch before loading: a speculative word read could cross the end.
+        let merge = if i.result.ty == ir::IrTy::Int {
+            let kind = self.load(source, KIND, I32);
+            let b = &mut self.body.b;
+            let packed = b.ins().icmp_imm_s(IntCC::Equal, kind, BYTE_ARRAY);
+            let byte = b.create_block();
+            let wide = b.create_block();
+            let join = b.create_block();
+            b.append_block_param(join, I64);
+            b.ins().brif(packed, byte, &[], wide, &[]);
+            b.switch_to_block(byte);
+            let addr = b.ins().iadd(data, at);
+            let value = b.ins().uload8(I64, MemFlagsData::new(), addr, 0);
+            b.ins().jump(join, &[value.into()]);
+            b.switch_to_block(wide);
+            Some(join)
         } else {
-            self.body.b.ins().imul_imm_s(at, STRIDE)
+            None
         };
-        let elem = self.body.b.ins().iadd(data, off);
         let b = &mut self.body.b;
-        Ok(if bytes {
-            b.ins().uload8(I64, MemFlagsData::new(), elem, 0)
+        let off = b.ins().imul_imm_s(at, STRIDE);
+        let elem = b.ins().iadd(data, off);
+        let value = b.ins().load(ty, MemFlagsData::new(), elem, 0);
+        if let Some(join) = merge {
+            b.ins().jump(join, &[value.into()]);
+            b.switch_to_block(join);
+            Ok(b.block_params(join)[0])
         } else {
-            b.ins().load(ty, MemFlagsData::new(), elem, 0)
-        })
+            Ok(value)
+        }
     }
 
     pub(super) fn inline(

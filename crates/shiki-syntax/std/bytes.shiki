@@ -389,3 +389,431 @@ pub fn from_u8(data: Array[U8]) -> Array[Int] {
   }
   out
 }
+
+// The array compatibility view shares the packed storage in the evaluator.
+pub fn from_array(xs: Array[Int]) -> Result[Bytes, String] { checked_array(xs) }
+
+pub fn base64_bytes(data: Bytes) -> Result[String, String] { base64(data.to_array()) }
+pub fn from_base64_bytes(text: String) -> Result[Bytes, String] { checked_array(from_base64(text)?) }
+
+pub fn base64url_bytes(data: Bytes) -> Result[String, String] { base64url(data.to_array()) }
+pub fn from_base64url_bytes(text: String) -> Result[Bytes, String] { checked_array(from_base64url(text)?) }
+
+// ADR 0342. Dense byte algorithms.
+fn nibble(x: Int) -> Result[Int, String] {
+  if x >= 48 && x <= 57 {
+    return Ok(x - 48)
+  }
+  if x >= 65 && x <= 70 {
+    return Ok(x - 55)
+  }
+  if x >= 97 && x <= 102 {
+    return Ok(x - 87)
+  }
+  Err("invalid hexadecimal digit")
+}
+
+pub fn hex_bytes(data: Bytes) -> Result[String, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  let digits = from_string("0123456789abcdef")
+  let mut out = buffer(data.len() * 2)
+  for i in 0..<data.len() {
+    let b = data.at(i)
+    out = out.push(digits.at(b / 16))?.push(digits.at(b % 16))?
+  }
+  out.to_bytes().to_utf8()
+}
+
+pub fn from_hex_bytes(text: String) -> Result[Bytes, String] {
+  let data = from_string(text)
+  if data.len() % 2 != 0 || data.len() > 33554432 {
+    return Err("invalid hex length")
+  }
+  let mut out = buffer(data.len() / 2)
+  for i in 0..<(data.len() / 2) {
+    let a = nibble(data.at(i * 2))?
+    let b = nibble(data.at(i * 2 + 1))?
+    out = out.push(16 * a + b)?
+  }
+  Ok(out.to_bytes())
+}
+
+pub fn slice_bytes(data: Bytes, start: Int, end: Int) -> Result[Bytes, String] { data.slice(start, end) }
+
+pub fn starts_with_bytes(data: Bytes, prefix: Bytes) -> Bool {
+  if prefix.len() > data.len() {
+    return false
+  }
+  for i in 0..<prefix.len() { if data.at(i) != prefix.at(i) {
+    return false
+  }
+  }
+  true
+}
+
+pub fn ends_with_bytes(data: Bytes, suffix: Bytes) -> Bool {
+  let offset = data.len() - suffix.len()
+  if offset < 0 {
+    return false
+  }
+  for i in 0..<suffix.len() { if data.at(offset + i) != suffix.at(i) {
+    return false
+  }
+  }
+  true
+}
+
+pub fn index_of_bytes(data: Bytes, needle: Bytes) -> Option[Int] {
+  let m = needle.len()
+  if m == 0 {
+    return Some(0)
+  }
+  if m > data.len() {
+    return None
+  }
+  // KMP failure table stores positions, never expanded byte values.
+  let mut lps: Array[Int] = [0]
+  let mut k = 0
+  for i in 1..<m {
+    while k > 0 && needle.at(i) != needle.at(k) { k = lps[k - 1] }
+    if needle.at(i) == needle.at(k) { k += 1 }
+    lps = lps.push(k)
+  }
+  let mut j = 0
+  for i in 0..<data.len() {
+    while j > 0 && data.at(i) != needle.at(j) { j = lps[j - 1] }
+    if data.at(i) == needle.at(j) {
+      j += 1
+      if j == m {
+        return Some(i - m + 1)
+      }
+    }
+  }
+  None
+}
+
+fn read_int(data: Bytes, width: Int, big: Bool) -> Result[Int, String] {
+  if data.len() != width {
+    return Err("incorrect integer width")
+  }
+  let mut n = 0
+  for i in 0..<width {
+    let j = if big { i } else { width - i - 1 }
+    n = (n << 8) | data.at(j)
+  }
+  Ok(n)
+}
+
+fn write_int(n: Int, width: Int, big: Bool) -> Bytes {
+  let mut out = buffer(width)
+  for i in 0..<width {
+    let j = if big { width - i - 1 } else { i }
+    out = out.push((n >> (8 * j)) & 255).unwrap()
+  }
+  out.to_bytes()
+}
+
+pub fn u16_to_le_bytes(value: Int) -> Result[Bytes, String] {
+  if value < 0 || value > 65535 {
+    return Err("u16 out of range")
+  }
+  Ok(write_int(value, 2, false))
+}
+pub fn u16_from_le_bytes(data: Bytes) -> Result[Int, String] {
+  read_int(data, 2, false)
+}
+
+pub fn u16_to_be_bytes(value: Int) -> Result[Bytes, String] {
+  if value < 0 || value > 65535 {
+    return Err("u16 out of range")
+  }
+  Ok(write_int(value, 2, true))
+}
+pub fn u16_from_be_bytes(data: Bytes) -> Result[Int, String] {
+  read_int(data, 2, true)
+}
+
+pub fn u32_to_le_bytes(value: Int) -> Result[Bytes, String] {
+  if value < 0 || value > 4294967295 {
+    return Err("u32 out of range")
+  }
+  Ok(write_int(value, 4, false))
+}
+pub fn u32_from_le_bytes(data: Bytes) -> Result[Int, String] {
+  read_int(data, 4, false)
+}
+
+pub fn u32_to_be_bytes(value: Int) -> Result[Bytes, String] {
+  if value < 0 || value > 4294967295 {
+    return Err("u32 out of range")
+  }
+  Ok(write_int(value, 4, true))
+}
+pub fn u32_from_be_bytes(data: Bytes) -> Result[Int, String] {
+  read_int(data, 4, true)
+}
+
+pub fn i32_to_le_bytes(value: Int) -> Result[Bytes, String] {
+  if value < -2147483648 || value > 2147483647 {
+    return Err("i32 out of range")
+  }
+  Ok(write_int(value, 4, false))
+}
+pub fn i32_from_le_bytes(data: Bytes) -> Result[Int, String] {
+  let n = read_int(data, 4, false)?
+  Ok(if n >= 2147483648 { n - 4294967296 } else { n })
+}
+
+pub fn i32_to_be_bytes(value: Int) -> Result[Bytes, String] {
+  if value < -2147483648 || value > 2147483647 {
+    return Err("i32 out of range")
+  }
+  Ok(write_int(value, 4, true))
+}
+pub fn i32_from_be_bytes(data: Bytes) -> Result[Int, String] {
+  let n = read_int(data, 4, true)?
+  Ok(if n >= 2147483648 { n - 4294967296 } else { n })
+}
+
+pub fn i64_to_le_bytes(value: Int) -> Bytes { write_int(value, 8, false) }
+pub fn i64_from_le_bytes(data: Bytes) -> Result[Int, String] {
+  read_int(data, 8, false)
+}
+
+pub fn i64_to_be_bytes(value: Int) -> Bytes { write_int(value, 8, true) }
+pub fn i64_from_be_bytes(data: Bytes) -> Result[Int, String] {
+  read_int(data, 8, true)
+}
+
+// ADR 0342. Shared byte prelude.
+
+// The two public records have ordinary method signatures. Only the opaque
+// storage and these private leaves need target-specific implementations.
+@derive(Eq)
+struct Storage { reserved: Int }
+
+fn dense_new(capacity: Int) -> Storage {
+  loop {}
+}
+fn dense_filled(n: Int, byte: Int) -> Storage {
+  loop {}
+}
+fn dense_len(raw: Storage) -> Int {
+  loop {}
+}
+fn dense_at(raw: Storage, index: Int) -> Int {
+  loop {}
+}
+fn dense_slice(raw: Storage, start: Int, end: Int) -> Storage {
+  loop {}
+}
+fn dense_push(raw: Storage, used: Int, byte: Int) -> Storage {
+  loop {}
+}
+fn dense_extend(raw: Storage, used: Int, data: Storage) -> Storage {
+  loop {}
+}
+fn dense_utf8(text: String) -> Storage {
+  loop {}
+}
+fn dense_text(raw: Storage) -> String {
+  loop {}
+}
+fn dense_array(raw: Storage) -> Array[Int] {
+  loop {}
+}
+fn dense_pack(xs: Array[Int]) -> Storage {
+  loop {}
+}
+
+@derive(Eq)
+pub struct Bytes { raw: Storage }
+pub struct ByteBuf { raw: Storage, used: Int }
+
+fn valid(byte: Int) -> Bool { byte >= 0 && byte <= 255 }
+fn buffer(cap: Int) -> ByteBuf { ByteBuf { raw: dense_new(cap), used: 0 } }
+fn from_string(s: String) -> Bytes { Bytes { raw: dense_utf8(s) } }
+fn checked_array(xs: Array[Int]) -> Result[Bytes, String] {
+  for x in xs { if !valid(x) {
+    return Err("byte outside 0..255")
+  }
+  }
+  Ok(Bytes { raw: dense_pack(xs) })
+}
+
+impl Bytes {
+  pub fn empty() -> Bytes { Bytes { raw: dense_filled(0, 0) } }
+  pub fn filled(len: Int, byte: Int) -> Result[Bytes, String] {
+    if len < 0 || len > 2147483647 {
+      return Err("invalid byte length")
+    }
+    if !valid(byte) {
+      return Err("byte outside 0..255")
+    }
+    Ok(Bytes { raw: dense_filled(len, byte) })
+  }
+  pub fn from_array(xs: Array[Int]) -> Result[Bytes, String] { checked_array(xs) }
+  pub fn from_text(s: String) -> Bytes { from_string(s) }
+  pub fn len(self: Self) -> Int { dense_len(self.raw) }
+  pub fn is_empty(self: Self) -> Bool { self.len() == 0 }
+  pub fn get(self: Self, index: Int) -> Option[Int] {
+    if index < 0 || index >= self.len() { None } else { Some(dense_at(self.raw, index)) }
+  }
+  pub fn at(self: Self, index: Int) -> Int {
+    if index < 0 || index >= self.len() {
+      return dense_array(self.raw)[index]
+    }
+    dense_at(self.raw, index)
+  }
+  pub fn slice(self: Self, start: Int, end: Int) -> Result[Bytes, String] {
+    if start < 0 || end < start || end > self.len() {
+      return Err("byte slice out of bounds")
+    }
+    Ok(Bytes { raw: dense_slice(self.raw, start, end) })
+  }
+  pub fn concat(self: Self, other: Bytes) -> Bytes {
+    buffer(self.len() + other.len()).extend(self).extend(other).to_bytes()
+  }
+  pub fn to_array(self: Self) -> Array[Int] { dense_array(self.raw) }
+  pub fn to_utf8(self: Self) -> Result[String, String] { decode(self) }
+  pub fn to_buf(self: Self) -> ByteBuf { buffer(self.len()).extend(self) }
+  pub fn iter(self: Self) -> Iterator[Int] {
+    (0..<self.len()).map(fn(i: Int) { dense_at(self.raw, i) })
+  }
+  pub fn compare(self: Self, other: Bytes) -> Int {
+    let mut i = 0
+    while i < self.len() && i < other.len() {
+      let x = dense_at(self.raw, i)
+      let y = dense_at(other.raw, i)
+      if x != y {
+        return if x < y { -1 } else { 1 }
+      }
+      i += 1
+    }
+    if self.len() == other.len() { 0 } else if self.len() < other.len() { -1 } else { 1 }
+  }
+}
+
+impl Ord for Bytes {
+  fn cmp(self: Self, other: Bytes) -> Int { self.compare(other) }
+}
+impl Index[Int] for Bytes {
+  type Output = Int
+  fn index(self: Self, position: Int) -> Int { self.at(position) }
+}
+impl IntoIterator for Bytes {
+  type Item = Int
+  fn into_iter(self: Self) -> Iterator[Int] { self.iter() }
+}
+impl Display for Bytes {
+  fn to_string(self: Self) -> String { self.render() }
+}
+impl Bytes {
+  pub fn render(self: Self) -> String {
+    let mut out = "Bytes["
+    for i in 0..<self.len() {
+      if i > 0 { out += ", " }
+      out += dense_at(self.raw, i).to_string()
+    }
+    out + "]"
+  }
+}
+
+impl ByteBuf {
+  pub fn new() -> ByteBuf { buffer(0) }
+  pub fn with_capacity(cap: Int) -> ByteBuf { buffer(if cap < 0 || cap > 2147483647 { 0 } else { cap }) }
+  pub fn from_bytes(b: Bytes) -> ByteBuf { b.to_buf() }
+  pub fn len(self: Self) -> Int { self.used }
+  pub fn is_empty(self: Self) -> Bool { self.used == 0 }
+  pub fn get(self: Self, index: Int) -> Option[Int] {
+    if index < 0 || index >= self.used { None } else { Some(dense_at(self.raw, index)) }
+  }
+  pub fn push(self: Self, byte: Int) -> Result[ByteBuf, String] {
+    if !valid(byte) {
+      return Err("byte outside 0..255")
+    }
+    Ok(ByteBuf { raw: dense_push(self.raw, self.used, byte), used: self.used + 1 })
+  }
+  pub fn extend(self: Self, other: Bytes) -> ByteBuf {
+    ByteBuf { raw: dense_extend(self.raw, self.used, other.raw), used: self.used + other.len() }
+  }
+  pub fn extend_utf8(self: Self, s: String) -> ByteBuf { self.extend(from_string(s)) }
+  pub fn extend_array(self: Self, xs: Array[Int]) -> Result[ByteBuf, String] { Ok(self.extend(checked_array(xs)?)) }
+  pub fn set(self: Self, index: Int, byte: Int) -> Result[ByteBuf, String] {
+    if index < 0 || index >= self.used {
+      return Err("byte index out of bounds")
+    }
+    if !valid(byte) {
+      return Err("byte outside 0..255")
+    }
+    let left = Bytes { raw: dense_slice(self.raw, 0, index) }
+    let right = Bytes { raw: dense_slice(self.raw, index + 1, self.used) }
+    Ok(buffer(self.used).extend(left).push(byte)?.extend(right))
+  }
+  pub fn clear(self: Self) -> ByteBuf { buffer(0) }
+  pub fn to_bytes(self: Self) -> Bytes { Bytes { raw: dense_slice(self.raw, 0, self.used) } }
+}
+
+fn is_cont(b: Int) -> Bool { b >= 128 && b <= 191 }
+
+// Edition 2026 Bytes.from_utf8(Array[Int]) has a 16 MiB input limit.
+fn decode_array(data: Array[Int]) -> Result[String, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  decode(checked_array(data)?)
+}
+
+fn decode(data: Bytes) -> Result[String, String] {
+  let n = data.len()
+  let mut i = 0
+  while i < n {
+    let b0 = dense_at(data.raw, i)
+    if b0 < 128 {
+      i += 1
+    } else if b0 >= 194 && b0 <= 223 {
+      if i + 1 >= n || !is_cont(dense_at(data.raw, i + 1)) {
+        return Err("invalid UTF-8")
+      }
+      i += 2
+    } else if b0 >= 224 && b0 <= 239 {
+      if i + 2 >= n {
+        return Err("invalid UTF-8")
+      }
+      let b1 = dense_at(data.raw, i + 1)
+      let b2 = dense_at(data.raw, i + 2)
+      if !is_cont(b1) || !is_cont(b2) {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 224 && b1 < 160 {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 237 && b1 >= 160 {
+        return Err("invalid UTF-8")
+      }
+      i += 3
+    } else if b0 >= 240 && b0 <= 244 {
+      if i + 3 >= n {
+        return Err("invalid UTF-8")
+      }
+      let b1 = dense_at(data.raw, i + 1)
+      let b2 = dense_at(data.raw, i + 2)
+      let b3 = dense_at(data.raw, i + 3)
+      if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 240 && b1 < 144 {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 244 && b1 >= 144 {
+        return Err("invalid UTF-8")
+      }
+      i += 4
+    } else {
+      return Err("invalid UTF-8")
+    }
+  }
+  Ok(dense_text(data.raw))
+}

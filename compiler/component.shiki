@@ -509,6 +509,7 @@ fn scalar_store(n: Node) -> Array[Int] {
 }
 
 struct Context {
+  read_int: Option[Int],
   table: wasmgc.Table, program: ir.Program, nodes: Array[Node],
   base: Int, alloc: Int, utf8: Int, f16: Int, bf16: Int,
   lift: Array[Int], lower: Array[Int],
@@ -616,6 +617,7 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
   let addr = raw_get(0)
   let value = raw_get(1)
   let mut locals = [(if lift { 4 } else { 3 }, Val.I32), (1, wasmgc.nullable(wasmgc.value_of(c.table, if lift { n.ty } else { items })))]
+  if lift && !collection { locals = [(4, Val.I32), (1, Val.Ref(true, index))] }
   let bytes = flat([count, i32c(stride), [0x6c]])
   let mut code: Array[Int] = []
   if lift {
@@ -650,7 +652,7 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
   } else {
     code = code.concat(flat([ptr, array, i]))
     if text { code = code.concat(array_get_u(index)).concat([0x3a, 0, 0]) } else {
-      code = code.concat(array_get(index))
+      code = code.concat(if items == ir.Ty.Array(ir.Ty.Int) && c.read_int.is_some() { call(c.read_int.unwrap()) } else { array_get(index) })
       if wasmgc.scalar(c.nodes[item].ty).is_none() { code = code.concat(NON_NULL) }
       code = code.concat(call(c.lower[item]))
     }
@@ -861,7 +863,7 @@ pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], reso
   let (d, utf8) = helper(b, [i], [i], [(2, i)], wasmgc.wasi_utf8())
   let (e, f16) = wasmgc.round_helper(d, "f64.to_f16")
   let (start, bf16) = wasmgc.round_helper(e, "f64.to_bf16")
-  let mut c = Context { table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [] }
+  let mut c = Context { read_int: obj.x.named.get("array.read_int"), table: obj.t, program, nodes: plan.nodes, base: obj.x.fn_base, alloc: allocator, utf8, f16, bf16, lift: [], lower: [] }
   let mut x = start
   for n in plan.nodes {
     let t = wasmgc.value_of(obj.t, n.ty)

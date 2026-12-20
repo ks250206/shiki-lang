@@ -36,13 +36,13 @@ fn pack(image: RgbImage) -> Data<V> {
     .map_err(|e| e.message)
 }
 
-fn decode(bytes: Vec<u8>) -> Data<RgbImage> {
-    let format = image::guess_format(&bytes).map_err(|_| "invalid image format")?;
+fn decode(bytes: &[u8]) -> Data<RgbImage> {
+    let format = image::guess_format(bytes).map_err(|_| "invalid image format")?;
     if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
         return Err("expected PNG or JPEG".into());
     }
     let reader = || {
-        let mut r = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+        let mut r = ImageReader::with_format(Cursor::new(bytes), format);
         let mut limits = Limits::default();
         limits.max_image_width = Some(4096);
         limits.max_image_height = Some(4096);
@@ -159,7 +159,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
 
 fn run(name: &str, args: &[V]) -> Data<V> {
     if name == "Raster.decode" {
-        return pack(decode(bytes(&args[0])?)?);
+        return pack(decode(&super::common::byte_view(&args[0])?)?);
     }
     let (w, h) = size(dimension(&args[0])?, dimension(&args[1])?)?;
     let mut image = RgbImage::from_raw(w, h, bytes(&args[2])?).ok_or("incomplete RGB data")?;

@@ -42,3 +42,22 @@ pub fn text(domain: String, op: String, fields: Array[Array[Int]]) -> Result[Str
   }
   Ok(string(call(domain, op, fields)?))
 }
+
+// Length-prefixed provider ABI, keeping payloads packed on both sides.
+fn exchange_bytes(data: Bytes) -> Bytes { data }
+
+fn append_bytes(data: ByteBuf, field: Bytes) -> Result[ByteBuf, String] {
+  let n = field.len()
+  Ok(data.push(n % 256)?.push(n / 256 % 256)?.push(n / 65536 % 256)?.push(n / 16777216)?.extend(field))
+}
+
+pub fn call_bytes(domain: String, op: String, fields: Array[Bytes]) -> Result[Bytes, String] {
+  let mut data = append_bytes(ByteBuf.new(), Bytes.from_utf8(domain))?
+  data = append_bytes(data, Bytes.from_utf8(op))?
+  for field in fields { data = append_bytes(data, field)? }
+  let result = exchange_bytes(data.to_bytes())
+  if result.is_empty() || result.at(0) != 0 {
+    return Err(domain + "." + op + " failed")
+  }
+  result.slice(1, result.len())
+}

@@ -94,6 +94,7 @@ fn leaves(adts: &[Adt], ty: &IrTy, names: &mut Vec<AdtId>) -> bool {
         | IrTy::F64
         | IrTy::Char
         | IrTy::String
+        | IrTy::Octets
         | IrTy::Param(_) => false,
         IrTy::Slice(_)
         | IrTy::StrView

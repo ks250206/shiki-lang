@@ -1012,3 +1012,7 @@ pub fn table() -> Array[String] {
     "U8.wrapping_sub => fn(U8) -> U8",
   ]
 }
+
+// ADR 0342. Associated functions and methods are checked against the
+// declarations of std.octets. Only these names are imported implicitly.
+pub fn octet_types() -> Array[String] { ["Bytes", "ByteBuf"] }

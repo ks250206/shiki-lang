@@ -9,7 +9,7 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
     int wrapped = a.kind == INLINE || is_niche(a.kind) || a.kind == NICHE_OPT;
     if (a.kind == NICHE_OPT || b.kind == NICHE_OPT) {
       cmp = (a.owner != NULL) - (b.owner != NULL);
-    } else if (a.kind == TEXT) {
+    } else if (a.kind == TEXT || a.kind == OCTETS) {
       size_t n = a.u.len < b.u.len ? a.u.len : b.u.len;
       cmp = n ? memcmp(a.ptr, b.ptr, n) : 0;
       if (!cmp) cmp = (a.u.len > b.u.len) - (a.u.len < b.u.len);
@@ -22,7 +22,7 @@ static int value_compare(Slot a, Slot b, int64_t *answer) {
       b = project(b, 0);
       continue;
     }
-    if (a.kind == ARRAY || a.kind == RECORD || a.kind == VARIANT) {
+    if (a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
       if (top == cap) {
         cap = cap ? 2 * cap : 8;
         Pair *next = realloc(stack, cap * sizeof(Pair));

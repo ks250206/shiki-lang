@@ -57,3 +57,43 @@ pub fn gzip_text(text: String) -> Result[Array[Int], String] {
 pub fn gunzip_text(data: Array[Int]) -> Result[String, String] {
   bytes.from_utf8(gzip_decompress(data)?)
 }
+
+pub fn gzip_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  bytes.from_array(gzip_compress(data.to_array())?)
+}
+
+pub fn gunzip_bytes_limit(data: bytes.Bytes, max_bytes: Int) -> Result[bytes.Bytes, String] {
+  bytes.from_array(gzip_decompress_limit(data.to_array(), max_bytes)?)
+}
+
+pub fn gunzip_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] { gunzip_bytes_limit(data, 65536) }
+
+pub fn zstd_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  bytes.from_array(zstd_compress(data.to_array())?)
+}
+
+pub fn unzstd_bytes_limit(data: bytes.Bytes, max_bytes: Int) -> Result[bytes.Bytes, String] {
+  bytes.from_array(zstd_decompress_limit(data.to_array(), max_bytes)?)
+}
+
+pub fn unzstd_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] { unzstd_bytes_limit(data, 65536) }
+
+pub fn zlib_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  bytes.from_array(zlib_compress(data.to_array())?)
+}
+
+pub fn unzlib_bytes_limit(data: bytes.Bytes, max_bytes: Int) -> Result[bytes.Bytes, String] {
+  bytes.from_array(zlib_decompress_limit(data.to_array(), max_bytes)?)
+}
+
+pub fn unzlib_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] { unzlib_bytes_limit(data, 65536) }
+
+pub fn deflate_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  bytes.from_array(deflate_compress(data.to_array())?)
+}
+
+pub fn inflate_bytes_limit(data: bytes.Bytes, max_bytes: Int) -> Result[bytes.Bytes, String] {
+  bytes.from_array(deflate_decompress_limit(data.to_array(), max_bytes)?)
+}
+
+pub fn inflate_bytes(data: bytes.Bytes) -> Result[bytes.Bytes, String] { inflate_bytes_limit(data, 65536) }
