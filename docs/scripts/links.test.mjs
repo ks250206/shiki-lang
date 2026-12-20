@@ -75,7 +75,7 @@ function checkBackendOracle(report) {
     assert.equal(row.unsupported, 1, target)
     assert.equal(row.coreSucceeded, coreRuns(target), target)
     // Ordinary oracle runs and builds can also select Core automatically.
-    const otherAutoCore = { interpreter: 10, native: 10, wasm: 11, js: 11 }
+    const otherAutoCore = { interpreter: 10, native: 10, wasm: 13, js: 11 }
     assert.equal(row.autoCore, coreRuns(target) + otherAutoCore[target], target)
     assert.equal(row.legacySucceeded, 1 + coreRuns(target), target)
   }
