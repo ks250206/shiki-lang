@@ -1185,7 +1185,7 @@ impl<'a> Body<'a> {
                 Literal::Char(c) => I32Const(c as i32),
             }]),
             Op::Not(x) => self.put([self.get(x), I32Eqz]),
-            Op::Compare(c, x, y) if self.locals[&x].1 == &IrTy::F64 => {
+            Op::Compare(c, x, y) if matches!(self.locals[&x].1, IrTy::F32 | IrTy::F64) => {
                 self.put([
                     self.get(x),
                     self.get(y),

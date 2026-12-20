@@ -263,6 +263,7 @@ pub use policy::native_policy;
 
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
+    specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
     checked: &Checked<'_>,
     sources: &[(String, String)],
     modules: &[String],
@@ -383,6 +384,7 @@ pub fn compile(
         output
     };
     object::emit(
+        specialized,
         checked,
         sources,
         || Ok(input.to_owned()),
@@ -525,6 +527,20 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     let hex = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
     shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
 }
+
+/// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.
+/// The child emits only Core, leaving execution to the requested backend.
+pub fn numeric_core(
+    sources: &[(String, String)],
+    keys: &[String],
+) -> Fallible<shiki_compiler::compiler_host::UserCore> {
+    let mut command =
+        source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
+    command.args(["--package", "--core"]);
+    let request = emit_snapshot(command, &numeric_snapshot(sources, keys)?)?;
+    shiki_compiler::compiler_host::user_core(&request).map_err(io)
+}
+
 fn numeric_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
     let mut snapshot = wasi_snapshot(sources, keys, false)?;
     snapshot.push_str("\0<prelude>\0\0<prelude>\0");
@@ -697,6 +713,7 @@ const benchCall = loaded.instance.exports.main;"#.into()
         }
         let exe = root.join("bench.exe");
         object::emit(
+            None,
             checked,
             sources,
             || Ok(root.join("case.shiki")),

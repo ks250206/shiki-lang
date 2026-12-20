@@ -115,7 +115,8 @@ impl Adts<'_> {
             Ty::Bool => IrTy::Bool,
             // ADR 0288: a quantity is its F64 magnitude in SI base units;
             // its unit is static.
-            Ty::F64 | Ty::Narrow(ast::Dtype::F32) => IrTy::F64,
+            Ty::F64 => IrTy::F64,
+            Ty::Narrow(ast::Dtype::F32) => IrTy::F32,
             Ty::Numeric(ast::Numeric::Complex(None)) => {
                 let key = "@Complex";
                 let id = if let Some(id) = self.by_name.get(key) {
@@ -507,6 +508,7 @@ impl Scope<'_, '_> {
                 "Int" => Ok(IrTy::Int),
                 "Bool" => Ok(IrTy::Bool),
                 "F64" => Ok(IrTy::F64),
+                "F32" => Ok(IrTy::F32),
                 "Char" => Ok(IrTy::Char),
                 "String" => Ok(IrTy::String),
                 "StrView" => Ok(IrTy::StrView),
@@ -1623,7 +1625,7 @@ impl<'a> Builder<'a, '_> {
                 Some(Ty::Narrow(ast::Dtype::F32))
             )
         {
-            return Ok(recv.kind);
+            return Ok(H::Intrinsic(N::F64ToF32, vec![recv]));
         }
         let scientific = if matches!(recv.ty, IrTy::Tensor(..)) {
             N::from_name(&format!("tensor.{}", name.text))
@@ -2001,9 +2003,11 @@ impl<'a> Builder<'a, '_> {
             A::Lit(L::Unit) => H::Literal(Literal::Unit),
             A::Lit(L::Int(i)) => H::Literal(Literal::Int(*i)),
             A::Lit(L::Bool(b)) => H::Literal(Literal::Bool(*b)),
-            A::Lit(L::Float(x) | L::Narrow(ast::Dtype::F32, x)) => {
-                H::Literal(Literal::F64(x.to_bits()))
-            }
+            A::Lit(L::Narrow(ast::Dtype::F32, x)) => H::Intrinsic(
+                N::F64ToF32,
+                vec![self.made(span, IrTy::F64, H::Literal(Literal::F64(x.to_bits())))],
+            ),
+            A::Lit(L::Float(x)) => H::Literal(Literal::F64(x.to_bits())),
             A::Lit(L::Char(c)) => H::Literal(Literal::Char(*c)),
             A::Lit(L::String(t)) => H::Text(t.as_str().to_owned()),
             A::Array(items) => {
@@ -2046,7 +2050,12 @@ impl<'a> Builder<'a, '_> {
                 None if let Some(L::Float(x) | L::Narrow(ast::Dtype::F32, x)) =
                     ast::float_limit(&n.text) =>
                 {
-                    H::Literal(Literal::F64(x.to_bits()))
+                    let value = H::Literal(Literal::F64(x.to_bits()));
+                    if ty == IrTy::F32 {
+                        H::Intrinsic(N::F64ToF32, vec![self.made(span, IrTy::F64, value)])
+                    } else {
+                        value
+                    }
                 }
                 None if n.text == "F64.PI" => {
                     H::Literal(Literal::F64(std::f64::consts::PI.to_bits()))
@@ -2087,7 +2096,7 @@ impl<'a> Builder<'a, '_> {
                     let h = self.as_quantity(&ty, span, h);
                     return Ok(self.made(span, checked_ty?, h));
                 }
-                if op == "-" && x.ty == IrTy::F64 {
+                if op == "-" && matches!(x.ty, IrTy::F32 | IrTy::F64) {
                     return Ok(self.made(span, checked_ty?, H::Intrinsic(N::F64Neg, vec![x])));
                 }
                 let (op, want) = if op == "-" {
@@ -2936,14 +2945,22 @@ impl<'a> Builder<'a, '_> {
                 let old = self.place(target, name.span, &tys, &index, n);
                 let kind = self.binary(&op[..op.len() - 1], old, rhs, name.span)?;
                 // The evaluator reports an overflow at the target's name.
-                let result = self.made(name.span, tys[n].clone(), kind);
+                let result = self.made(
+                    name.span,
+                    if tys[n] == IrTy::F32 {
+                        IrTy::F64
+                    } else {
+                        tys[n].clone()
+                    },
+                    kind,
+                );
                 if matches!(
                     self.checked.type_at(value.span),
                     Some(Ty::Narrow(ast::Dtype::F32))
                 ) {
                     self.made(
                         name.span,
-                        IrTy::F64,
+                        IrTy::F32,
                         H::Intrinsic(N::F64ToF32, vec![result]),
                     )
                 } else {
@@ -3962,7 +3979,7 @@ impl<'a> Builder<'a, '_> {
                 _ => {}
             }
         }
-        if a.ty == IrTy::F64 && b.ty == IrTy::F64 {
+        if matches!(a.ty, IrTy::F32 | IrTy::F64) && a.ty == b.ty {
             let i = match op {
                 "+" => Some(N::F64Add),
                 "-" => Some(N::F64Sub),
@@ -3975,7 +3992,7 @@ impl<'a> Builder<'a, '_> {
                 return Ok(H::Intrinsic(i, vec![a, b]));
             }
         }
-        let scalar = matches!(a.ty, IrTy::F64 | IrTy::Char);
+        let scalar = matches!(a.ty, IrTy::F32 | IrTy::F64 | IrTy::Char);
         if let Some(c) = core::Compare::of(op)
             && a.ty == b.ty
             && a.ty != IrTy::Int
@@ -4316,6 +4333,10 @@ fn assigns(e: &ast::Expr) -> bool {
 /// Builtin methods that are one intrinsic of the receiver and arguments.
 fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
     Some(match (receiver, name, arity) {
+        (IrTy::F32, "to_string", 0) => N::ValueText,
+        (IrTy::F32, "is_nan", 0) => N::F64IsNan,
+        (IrTy::F32, "is_finite", 0) => N::F64IsFinite,
+        (IrTy::F32 | IrTy::F64, "is_infinite", 0) => N::F64IsInfinite,
         (IrTy::F64, "to_string", 0) => N::F64Text,
         (IrTy::F64, "abs", 0) => N::F64Abs,
         (IrTy::F64, "sqrt", 0) => N::F64Sqrt,

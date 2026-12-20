@@ -433,7 +433,8 @@ pub(crate) fn check_subset<const NATIVE: bool>(
 ) -> Result<(), Unsupported> {
     fn excluded<const NATIVE: bool>(t: &IrTy, bootstrap: bool) -> bool {
         match t {
-            IrTy::Tensor(..) => true,
+            IrTy::Tensor(dtype, _) => !NATIVE || !matches!(dtype.as_str(), "F32" | "F64"),
+            IrTy::F32 => !NATIVE,
             IrTy::F64 => !NATIVE && !bootstrap,
             IrTy::Char => false,
             IrTy::Array(t) | IrTy::Slice(t) => excluded::<NATIVE>(t, bootstrap),
@@ -486,7 +487,7 @@ pub(crate) fn check_subset<const NATIVE: bool>(
                     });
                 }
                 if matches!(i.op, Op::Handle(..))
-                    || matches!(i.op,Op::Intrinsic(op,_) if op.scientific())
+                    || matches!(i.op,Op::Intrinsic(op,_) if op.scientific() && !(NATIVE && op.name().starts_with("tensor.")))
                     || (!NATIVE && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none()))
                 {
                     return Err(Unsupported {

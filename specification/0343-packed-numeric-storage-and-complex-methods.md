@@ -33,15 +33,21 @@ Native slots can refer to a pair by owner and offset. The native and JS
 runtimes choose four-byte real lanes when binary32 preserves the values.
 A later F64 write can widen the allocation without changing previous values.
 JS uses typed arrays and reads their lanes directly in the Fourier kernel.
-The self-hosted JS emitter reuses the private accumulator in array filling,
-tensor rounding and the Matrix methods that construct a result by appending.
+Both JS emitters reuse the private accumulator in array filling and the
+Matrix methods that construct a result by appending. The Core VM constructs
+a packed buffer directly for the prelude's real-valued array fill.
 Copying the entire prefix on each push would make those loops quadratic in
 the number of output elements. A general user push still preserves aliases.
 
-The Shiki compiler retains `F32` through storage selection. WasmGC and WASI
-emit mutable `f32` arrays, demote on store and promote on load. Scalar calls,
-the existing binary and JSON Core interchange formats, and the native ABI
-carry rounded values in F64 registers. Complex arrays use interleaved
+Both compilers retain the logical `F32` type in Core, including binary
+type tag 16 and the JSON type name. Scalar arithmetic still uses F64
+registers. The VM and the native runtime distinguish an F32 value from
+a widened F64 with identical bits. This distinction also applies to array
+elements and nested fields. The default printer uses the shortest decimal
+that round-trips at the logical precision, including in interpolation.
+WasmGC and WASI emit mutable `f32` arrays, demote on store and promote on
+load. The WasmGC host and WASI guest receive the precision from the
+generated type-specific printer. Complex arrays use interleaved
 `f64` lanes. The Wasm emitters convert logical offsets to lane offsets and
 materialize records only when a scalar is needed. FFT input and output use
 `array.copy` across the two array types. Butterflies operate on flat lanes.
@@ -58,11 +64,14 @@ require a transfer. The Edition 2026 F32 tensor API exposes rounded values
 in `Array[F64]`, so its view is a `Slice[F64]`. Converting to F32 may
 require a new allocation for rounding.
 
-For native and synchronous JS view conversions the self-hosted compiler
-keeps dimensions in the checked type and passes a flat array at run time.
-The hidden conversion helper checks the element count before constructing
-a tensor. It returns F64 input unchanged and rounds F32 input element by
-element. Device compilation retains the tensor representation.
+Importing a view conversion leaves Core Tensor types and operations intact.
+The seed uses the Shiki monomorphizer for packages that need const-generic
+Matrix and NDArray conversions. The VM, native code, JIT and synchronous JS
+extract row-major values with `tensor.data` and reconstruct checked tensors
+with `tensor.from_array`. The native tensor slot keeps a shape label beside
+its array owner. WasmGC and WASI use a flat array for the tensor views and
+generate a printer from the static dtype and dimensions. On every target
+the tensor printer retains the shape and uses debug formatting for elements.
 
 | Operation | Contract |
 | --- | --- |
@@ -111,16 +120,24 @@ even for an infinite magnitude. The principal square root scales by the
 largest component before combining magnitudes. The reciprocal normalizes
 its denominator. Approximate equality checks both components independently.
 
+Both Wasm emitters select the numeric operand for a single NaN in F64
+minimum and maximum, then use the Wasm instructions for numeric operands.
+This preserves signed zeros and an infinite magnitude with a NaN component.
+Prelude selection inspects nested types such as the result of a real FFT.
+A lowering retry loads the complex definitions together with the prelude.
+
 ## Regression tests
 
 The interpreter array tests inspect the representation, validity bits,
 snapshot behavior, FFT output and shared ownership of tensor data.
 `cargo test --release --locked -p shiki-cli --test science packed_numeric_targets`
 runs the fixtures in `tests/packed-numeric` on the interpreter, native,
-JS, WasmGC and WASI. The fixtures assert values before comparing printed
+JIT, JS, WasmGC and WASI. The mixed tensor arithmetic fixture runs on the
+first four targets. The display fixture also checks the legacy pipelines.
+The fixtures assert values before comparing printed
 output. They include a five-point FFT round trip, standalone F32 operations,
 branch cuts, extreme magnitudes, user-defined `Complex`, shape mismatches,
 a 300 × 300 transpose and matrix-vector products up to the 1,048,576-element
-boundary. To check the self-hosted code paths independently, run each
-fixture with the Stage 2 executable using `run FILE --target TARGET --no-cache`
-for `native`, `js`, `wasm-gc` and `wasm`.
+boundary. Set `SHIKI_PACKED_STAGE2` to the verified Stage 2 executable
+when running the test to compare both compilers against the same outputs
+with the compilation cache disabled.

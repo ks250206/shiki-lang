@@ -37,10 +37,16 @@ pub(super) fn generate(
     } else {
         ir::lower_checked_to_core(checked)?
     };
-    let narrow = checked.typed_spans().any(|(_, t)| {
-        matches!(t, shiki_interpreter::Ty::Array(e) if matches!(e.as_ref(), shiki_interpreter::Ty::Narrow(shiki_syntax::Dtype::F32)))
+    // Standalone min/max need the numeric runtime even without a Complex
+    // record. Match the same reachable Core operations as the Shiki emitter.
+    let numeric = program.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| b.instructions.iter().any(|i| {
+            matches!(i.result.ty, IrTy::F32 | IrTy::Tensor(..))
+                || matches!(&i.result.ty, IrTy::Array(e) if **e == IrTy::F32)
+                || matches!(i.op, Op::Intrinsic(op, _) if matches!(op.name(), "f64.min" | "f64.max"))
+        }))
     });
-    if !narrow && !program.adts.iter().any(|a| a.item.name == "@Complex") {
+    if !numeric && !program.adts.iter().any(|a| a.item.name == "@Complex") {
         check_portable_subset(&program)?;
     }
     let verified = if optimize {
@@ -73,6 +79,7 @@ pub(super) fn generate(
 fn debug_shape(t: &IrTy) -> String {
     match t {
         IrTy::Char => "'c'".into(),
+        IrTy::F32 => "'F32'".into(),
         IrTy::Array(x) | IrTy::Slice(x) => format!("{{i:{}}}", debug_shape(x)),
         IrTy::Param(id) => format!("p[{}]", id.0),
         IrTy::Adt(id, args) => format!(
@@ -116,7 +123,7 @@ fn debug_adt(id: usize, adt: &ir::Adt) -> String {
     )
 }
 
-fn emit(
+pub(super) fn emit(
     verified: &ir::Verified<'_>,
     ast: &Program,
     checked: &Checked<'_>,
@@ -135,10 +142,8 @@ fn emit(
             line,
         );
     }
-    if p.operations.iter().any(|op| op.item.name == "$dbg") {
-        for (id, adt) in p.adts.iter().enumerate() {
-            m.line(adt.item.span, debug_adt(id, adt));
-        }
+    for (id, adt) in p.adts.iter().enumerate() {
+        m.line(adt.item.span, debug_adt(id, adt));
     }
     for (id, f) in p.functions.iter().enumerate() {
         if f.declaration.is_some() {
@@ -172,8 +177,9 @@ fn emit(
             .functions
             .iter()
             .position(|g| {
-                g.signature.item.name == f.name.text
-                    && g.signature.module == ir::ModuleId(0)
+                (g.signature.item.name == f.name.text
+                    || g.signature.item.name == format!("@::{name}"))
+                    && g.signature.item.span.file == f.name.span.file
                     && g.declaration.is_none()
                     && g.instance.is_none()
                     && g.lifted.is_none()
@@ -386,7 +392,33 @@ impl Emitter<'_> {
                             | "trap.text"
                     ) =>
             {
-                format!("numericOp(ctx,{},[{}],{s})", quote(op.name()), list(args))
+                if op.name() == "value.text" {
+                    format!(
+                        "display({},{})",
+                        list(args),
+                        debug_shape(self.types[&args[0]])
+                    )
+                } else {
+                    format!("numericOp(ctx,{},[{}],{s})", quote(op.name()), list(args))
+                }
+            }
+            Op::Intrinsic(op, args) if op.name().starts_with("tensor.") => {
+                let spec = match t {
+                    IrTy::Tensor(dtype, axes) => {
+                        let dims = axes
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!(",[{},[{dims}]]", quote(dtype))
+                    }
+                    _ => String::new(),
+                };
+                format!(
+                    "hostTensor(ctx,{},[{}],{s}{spec})",
+                    quote(op.name()),
+                    list(args)
+                )
             }
             Op::Handle(..) | Op::Intrinsic(..) => {
                 return Err(Unsupported {
@@ -474,7 +506,13 @@ impl Emitter<'_> {
                         feature: "non-Console operation",
                     });
                 };
-                format!("echo(ctx,{},{},{s},{})", list(args), k != 0, k == 2)
+                format!(
+                    "echo(ctx,{},{},{s},{},{})",
+                    list(args),
+                    k != 0,
+                    k == 2,
+                    debug_shape(self.types[&args[0]])
+                )
             }
             Op::Record(fields) => {
                 let name = quote(&self.adt(t).item.name);
@@ -543,6 +581,21 @@ impl Emitter<'_> {
                 index,
                 value,
             } => format!("replace({},{},{},{s})", v(*source), v(*index), v(*value)),
+            // The private loops below own the accumulator on every iteration.
+            Op::Push(x, y)
+                if matches!(t, IrTy::Array(e) if matches!(**e,IrTy::F32 | IrTy::F64))
+                    && matches!(
+                        shiki_interpreter::display_name(&self.f.signature.item.name).as_str(),
+                        "<prelude>.array_filled"
+                            | "std.linalg.Matrix.add"
+                            | "std.linalg.Matrix.sub"
+                            | "std.linalg.Matrix.scale"
+                            | "std.linalg.Matrix.transpose"
+                            | "std.linalg.Matrix.mul_vec"
+                    ) =>
+            {
+                format!("ownedMethod(ctx,{},'push',[{}],{s})", v(*x), v(*y))
+            }
             Op::Push(x, y) => format!("array([...{},{}],{s})", v(*x), v(*y)),
             Op::Concat(x, y) => format!("{}+{}", v(*x), v(*y)),
             Op::Own(x) if matches!(t, IrTy::String) => v(*x),

@@ -1280,26 +1280,6 @@ fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[t
   Err(hir.reject(at, "prelude " + name))
 }
 
-// ADR 0343. This helper is linked only for native and synchronous JS
-// programs using tensor views. Its result shares F64 input by value.
-pub const HOST_TENSOR_PRELUDE: String = r"""
-  pub fn host_tensor_values(data: Array[F64], count: Int, narrow: Bool) -> WgOr[Array[F64]] {
-    if data.len() != count { return WgFail("SHK-R008 tensor element count mismatch") }
-    if !narrow { return WgOk(data) }
-    let mut out: Array[F64] = []
-    for x in data { out = out.push(x.to_f32().to_f64()) }
-    WgOk(out)
-  }
-"""
-
-fn host_tensor(cx: Context, s: State, at: ir.Span, source: Int, t: types.Ty) -> Out {
-  let args = types.parts(t)
-  let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(types.shape_size(t))))
-  let (s, narrow) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(types.show(args[0]) == "F32")))
-  let data = types.Ty.TyArray(types.Ty.TyF64)
-  prelude_apply(cx, s, at, "host_tensor_values", [data, types.Ty.TyInt, types.Ty.TyBool], [source, n, narrow], data)
-}
-
 // Extend the user prelude with sign-aware zero padding. Doubling the fill
 // keeps the number of concatenations logarithmic even on immutable targets.
 pub const FORMAT_PRELUDE: String = r"""
@@ -2277,7 +2257,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // to the runner there for full-width counts and overflow diagnostics.
     ExprKind.Binary(op) if cx.p.table.native_user && (op == "..<" || op == "..=") => return prelude_call(cx, s, id, c, if op == "..<" { "range_exclusive" } else { "range_inclusive" }, vs),
     ExprKind.Binary(op) => return binary_expr(cx, s, at, t, op, c, vs),
-    ExprKind.Construct(text, false) if cx.p.table.host_views && t == Ty.Array(Ty.F64) && text.starts_with("Tensor[") && tensor.constructor(text) == "from_array" => return host_tensor(cx, s, at, vs[0], inferred(cx, id)?),
+
     ExprKind.Construct(text, false) if text.starts_with("Tensor[") => Op.Intrinsic("tensor." + tensor.constructor(text), vs),
     ExprKind.Call(n) if n.text == "Complex" && inferred(cx, id)? == units.complex(types.Ty.TyF64) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Record([(0, vs[0]), (1, vs[1])]),
     ExprKind.Call(n) if n.text.starts_with("Complex.") && inferred(cx, id)? == units.complex(types.Ty.TyF64) => return prelude_call(cx, s, id, c, "complex_" + n.text.substring(8, n.text.len()).unwrap(), vs),
@@ -2379,32 +2359,6 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         return emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
       }
       return dispatch(cx, s, receiver, n.text, vs, t, at)
-    },
-    ExprKind.Method(n) if cx.p.table.host_views && tensor.is_tensor(inferred(cx, c[0])?) && mono.close(cx.p, inferred(cx, c[0])?, at)? == Ty.Array(Ty.F64) => {
-      let tensor_type = inferred(cx, c[0])?
-      if n.text == "with_data" {
-        return host_tensor(cx, s, at, vs[1], tensor_type)
-      }
-      if n.text == "data" {
-        return Ok((s, vs[0]))
-      }
-      if n.text == "as_slice" {
-        let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
-        let (s, length) = cfg.emit(s, at, Ty.Int, Op.Length(vs[0]))
-        return emit(cx, s, at, t, Op.View(vs[0], zero, length))
-      }
-      if n.text != "shape" {
-        return Err(hir.reject(at, "tensor method " + n.text))
-      }
-      let mut axes: Array[Int] = []
-      let mut state = s
-      for axis in types.parts(tensor_type).iter().skip(1) {
-        let size = types.show(axis).to_int().ok_or(hir.reject(at, "symbolic tensor shape"))?
-        let (next, value) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(size)))
-        state = next
-        axes = axes.push(value)
-      }
-      return emit(cx, state, at, t, Op.Array(axes))
     },
     ExprKind.Method(n) if n.text == "with_data" && is_tensor(t) => Op.Intrinsic("tensor.from_array", [vs[1]]),
     ExprKind.Method(n) if n.text == "as_slice" && tensor.is_tensor(inferred(cx, c[0])?) => {

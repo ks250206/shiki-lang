@@ -178,6 +178,21 @@ export function createHost(options = {}) {
     if (x === Infinity) return "inf";
     if (x === -Infinity) return "-inf";
   }
+  // The nearest decimal may miss the wider upper interval at a power
+  // of two. Try its neighbour at the same precision before adding a digit.
+  function shortestF32(x) {
+    const a = Math.abs(x);
+    for (let n = 0; n < 9; n++) {
+      const text = a.toExponential(n);
+      const y = Number(text);
+      if (Math.fround(y) === a) return Math.sign(x) * y;
+      const [m, e] = text.split("e");
+      const up = Number((Number(m.replace(".", "")) + 1) + "e" + (Number(e) - n));
+      if (Math.fround(up) === a) return Math.sign(x) * up;
+    }
+    return x;
+  }
+
   function display(x) {
     const s = special(x);
     if (s) return s;
@@ -293,7 +308,16 @@ export function createHost(options = {}) {
       }
       if (type === 7) {
         view.setBigInt64(0, value);
-        const x = view.getFloat64(0);
+        let x = view.getFloat64(0);
+        if ((op === -1 || op === -3) && x && Number.isFinite(x)) {
+          x = shortestF32(x);
+        }
+        if (op < 0) {
+          const debug = op !== -1;
+          output += debug && x && (Math.abs(x) < 1e-4 || Math.abs(x) >= 1e16)
+            ? exponent(x) : display(x) + (debug && Number.isInteger(x) ? ".0" : "");
+          return;
+        }
         output += op === 0 ? display(x) : op === 1 ? exponent(x) : op === 32 ? magnitude(x)
           : op >= 64 ? exponentFixed(x, op - 64) : fixed(x, op - 2);
       }

@@ -34,6 +34,7 @@ pub(super) fn registers(
                 Repr::Number(Scalar::U8) => (I64, 2),
                 Repr::Number(Scalar::U32) => (I64, 35),
                 Repr::Number(Scalar::F64) => (F64, 79),
+                Repr::Number(Scalar::F32) => (F64, 109),
                 _ => return None,
             };
             Some((
@@ -80,7 +81,9 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Some(&reg) = self.regs.get(&id) {
             let value = self.load(id, 0, reg.ty);
             self.body.b.def_var(reg.var, value);
-            self.synced.insert(id);
+            if reg.kind != 109 {
+                self.synced.insert(id);
+            }
         }
     }
 

@@ -390,6 +390,7 @@ fn tensor_layers_refuse_an_adapter_without_shader_f64() {
 /// cannot hide a wrong root, a rounded lane or a view that lost its owner.
 #[test]
 fn packed_numeric_targets() {
+    let stage2 = std::env::var_os("SHIKI_PACKED_STAGE2");
     for (name, output) in [
         ("complex", "13\n"),
         ("shadow", "42\n"),
@@ -397,27 +398,110 @@ fn packed_numeric_targets() {
             "arrays",
             "[Complex(2, 0), Complex(0, -1), Complex(2, -3), Complex(0, 0)]\n[1, 2, 3, 4]\n",
         ),
-        ("matrix", "[1, 2, 3, 4]\n"),
+        (
+            "matrix",
+            "Tensor[F64, 2, 2] [1.0, 2.0, 3.0, 4.0]\n[1, 2, 3, 4]\n",
+        ),
         ("large", "90000\n"),
         ("narrow", "[2.5, 6, -9]\n"),
+        ("minmax", "true\ntrue\n1\n1\n"),
+        ("raw_minmax", "1\n1\n1\n1\n"),
+        ("wrapped", "true\n"),
+        ("literals", "[0.1, 0.1]\n"),
+        (
+            "display",
+            "0.1\n0.33333334\n[0.1, 0.2, 0.3]\n0.1\nSome(0.1)\nOk(0.1)\n[Some(0.2)]\n0.3\n[0.1, 0.2]\n[0.333251953125]\n[0.0000001, -0]\n[0.000001, 2097152.3, 0.00024414063, 41538708]\n",
+        ),
+        (
+            "standalone",
+            "[1, 2, 3, 4]\nTensor[F64, 2, 2] [1.0, 2.0, 3.0, 4.0]\nTensor[F32, 2] [0.1, 2.0]\n",
+        ),
+        (
+            "operations",
+            "Tensor[F64, 2, 2] [1.0, 2.0, 3.0, 4.0]\n10\nTensor[F64, 2, 2] [1.0, 3.0, 2.0, 4.0]\nTensor[F64, 2, 2] [2.0, 4.0, 6.0, 8.0]\nTensor[F64, 2, 2] [7.0, 10.0, 15.0, 22.0]\nTensor[F64, 2, 2] [1.0, 2.0, 3.0, 4.0]\n",
+        ),
     ] {
-        let source = fs::read_to_string(format!(
+        let path = format!(
             "{}/../../tests/packed-numeric/{name}.shiki",
             env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        for target in ["interpreter", "native", "js", "wasm-gc", "wasm"] {
-            let out = sample(&source, target);
+        );
+        let seed = std::ffi::OsString::from(env!("CARGO_BIN_EXE_shiki"));
+        if name == "operations" {
+            // Source maps must use the same expanded prelude as the Core spans.
+            let dir = tempfile::tempdir().unwrap();
+            let module = dir.path().join("tensor.mjs");
+            let built = Command::new(&seed)
+                .env("SHIKI_FRONTEND", "stage0")
+                .args([
+                    "build",
+                    &path,
+                    "--pipeline",
+                    "core",
+                    "--target",
+                    "js",
+                    "--no-cache",
+                    "-o",
+                ])
+                .arg(&module)
+                .output()
+                .unwrap();
             assert!(
-                out.status.success(),
-                "{name} on {target}: {}",
-                String::from_utf8_lossy(&out.stderr)
+                built.status.success(),
+                "{}",
+                String::from_utf8_lossy(&built.stderr)
             );
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                output,
-                "{name} on {target}"
-            );
+            assert!(dir.path().join("tensor.mjs.map").is_file());
+        }
+        if name == "display" {
+            // JIT and WasmGC only expose the Core pipeline.
+            for target in ["interpreter", "native", "js", "wasm"] {
+                let out = Command::new(&seed)
+                    .env("SHIKI_FRONTEND", "stage0")
+                    .args([
+                        "run",
+                        &path,
+                        "--target",
+                        target,
+                        "--pipeline",
+                        "legacy",
+                        "--no-cache",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "legacy {target}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    output,
+                    "legacy {target}"
+                );
+            }
+        }
+        for compiler in std::iter::once(&seed).chain(stage2.iter()) {
+            for target in ["interpreter", "native", "jit", "js", "wasm-gc", "wasm"] {
+                if name == "operations" && target.starts_with("wasm") {
+                    continue;
+                }
+                let mut command = Command::new(compiler);
+                command.args(["run", &path, "--target", target, "--no-cache"]);
+                if compiler == &seed {
+                    command.env("SHIKI_FRONTEND", "stage0");
+                }
+                let out = command.output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{name} on {target} ({compiler:?}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    output,
+                    "{name} on {target} ({compiler:?})"
+                );
+            }
         }
     }
 }

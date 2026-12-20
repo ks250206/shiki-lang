@@ -40,7 +40,7 @@ enum {
   NICHE_OPT,
   NICHE_OK,
   NICHE_ERR,
-  CHARACTER = 35, FLOAT64 = 79
+  CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 109, TENSOR = 110
 };
 struct Header {
   size_t strong;
@@ -77,7 +77,7 @@ typedef char check_hybrid_slots[
     offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
     offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
     offsetof(Slot, u) == 40 && UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
-    CHARACTER == 35 && FLOAT64 == 79 ? 1 : -1];
+    CHARACTER == 35 && FLOAT64 == 79 && FLOAT32 == 109 ? 1 : -1];
 // A constant site record in the module. Operand ids precede literal bytes.
 typedef struct {
   int64_t imm;
@@ -174,11 +174,16 @@ static int pair_storage(Slot v) {
 // Core promotes binary32 scalars to binary64. Use four-byte storage
 // whenever the narrowing and widening round trip preserves every bit.
 // A later F64 update may widen the entire allocation exactly once.
-static const char narrow_lanes[] = "@f32";
+static const char narrow_lanes[] = "@compressed_f64";
+static const char f32_lanes[] = "@f32";
+static int is_real(Slot v) { return v.kind == FLOAT64 || v.kind == FLOAT32; }
+static int single_lanes(const Header *h) {
+  return h->descriptor == narrow_lanes || h->descriptor == f32_lanes;
+}
 static const char wide_lanes[] = "@f64";
 static int real_storage(Slot v) {
-  return v.kind == ARRAY && v.owner &&
-         (v.owner->descriptor == narrow_lanes || v.owner->descriptor == wide_lanes);
+  return (v.kind == ARRAY || v.kind == TENSOR) && v.owner &&
+         (single_lanes(v.owner) || v.owner->descriptor == wide_lanes);
 }
 static int fits_narrow(int64_t bits) {
   double x, y;
@@ -191,12 +196,12 @@ static int fits_narrow(int64_t bits) {
 static size_t lane_width(Slot v) {
   if (pair_storage(v)) return sizeof(ComplexPair);
   if (real_storage(v))
-    return v.owner->descriptor == narrow_lanes ? sizeof(float) : sizeof(double);
+    return single_lanes(v.owner) ? sizeof(float) : sizeof(double);
   return sizeof(Slot);
 }
 static Slot real_at(Slot v, size_t i) {
-  Slot part = {.kind = FLOAT64};
-  if (v.owner->descriptor == narrow_lanes) {
+  Slot part = {.kind = v.owner->descriptor == f32_lanes ? FLOAT32 : FLOAT64};
+  if (single_lanes(v.owner)) {
     double x = ((const float *)v.ptr)[i];
     memcpy(&part.word, &x, sizeof(x));
   } else {
@@ -205,7 +210,7 @@ static Slot real_at(Slot v, size_t i) {
   return part;
 }
 static void write_real(Header *h, size_t i, int64_t bits) {
-  if (h->descriptor == narrow_lanes) {
+  if (single_lanes(h)) {
     double x;
     memcpy(&x, &bits, sizeof(x));
     ((float *)h->fields)[i] = (float)x;

@@ -66,7 +66,7 @@ impl Emitter<'_> {
         match t {
             IrTy::Unit | IrTy::Never => "()".into(),
             IrTy::Char => "char".into(),
-            IrTy::Tensor(..) | IrTy::F64 => unreachable!("checked portable subset"),
+            IrTy::Tensor(..) | IrTy::F32 | IrTy::F64 => unreachable!("checked portable subset"),
             IrTy::Int => "i64".into(),
             IrTy::Bool => "bool".into(),
             IrTy::String => "Rc<str>".into(),

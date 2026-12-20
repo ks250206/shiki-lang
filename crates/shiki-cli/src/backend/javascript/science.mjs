@@ -13,11 +13,27 @@ function rounded(dtype, x) {
   return Math.sign(x) * (result >= 2 ** (limit + 1) ? Infinity : result);
 }
 
+// The nearest decimal may miss the wider upper interval at a power
+// of two. Try its neighbour at the same precision before adding a digit.
+function shortestF32(x) {
+  const a = Math.abs(x);
+  for (let n = 0; n < 9; n++) {
+    const text = a.toExponential(n);
+    const y = Number(text);
+    if (Math.fround(y) === a) return Math.sign(x) * y;
+    const [m, e] = text.split("e");
+    const up = Number((Number(m.replace(".", "")) + 1) + "e" + (Number(e) - n));
+    if (Math.fround(up) === a) return Math.sign(x) * up;
+  }
+  return x;
+}
+
 // Dtype::shortest: the shortest decimal that rounds back to x at the
 // width, using round-half-to-even (`scientificText`) to match Rust's
 // `Dtype::shortest` (#419).
 function dtypeShortest(dtype, x) {
   if (dtype === "F64" || !Number.isFinite(x) || x === 0) return x;
+  if (dtype === "F32") return shortestF32(x);
   for (let n = 0; n < 17; n++) {
     const y = Number(scientificText(x, n, "e"));
     if (rounded(dtype, y) === x) return y;
@@ -70,6 +86,23 @@ function construct([kind, dtype, shape], input, csv, span) {
   }
   if (values.length !== count) return bad("wrong row count");
   return variant("Ok", [tensor(dtype, shape, values)], span);
+}
+
+// Synchronous Core uses the same checked tensor kernels as the JS frontend.
+function hostTensor(ctx, name, [a, b], span, spec) {
+  const op = name.slice(7);
+  switch (op) {
+    case "from_array": return construct(["tensor", ...spec], a, false, span);
+    case "reshape": return construct(["tensor", ...spec], a.data, false, span);
+    case "ones": case "zeros": case "filled":
+      return tensor(...spec, Array(elementCount(spec[1])).fill(op === "filled" ? a : Number(op === "ones")));
+    case "item": return a.data[0];
+    case "neg": return tensor(...spec, a.data.map(x => -x));
+    case "add": case "sub": case "mul": case "div":
+      return scientificBinary(a, {add:"+", sub:"-", mul:"*", div:"/"}[op], b);
+    case "map": return tensorMap(ctx, a, b, span);
+    default: return scientificMethod(a, op, [b], span);
+  }
 }
 
 function displayTensor({dtype, shape, data}) {

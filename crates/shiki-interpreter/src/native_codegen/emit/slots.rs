@@ -496,6 +496,21 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut data = vec![];
         let mut imm = 0;
         let op = match &i.op {
+            // The verifier fixes the dimensions at this site. Keep this
+            // descriptor with the slot, independent of the shared data owner.
+            Op::Intrinsic(op, _) if op.name().starts_with("tensor.") => {
+                data.extend(&op.name().as_bytes()["tensor.".len()..]);
+                data.push(0);
+                if let IrTy::Tensor(dtype, axes) = &i.result.ty {
+                    let axes = axes
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    data.extend(format!("Tensor[{dtype}, {axes}]\0").as_bytes());
+                }
+                110
+            }
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidStart, _) => 80,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsXidContinue, _) => 81,
             Op::Intrinsic(ir::intrinsic::Intrinsic::CharIsAlphabetic, _) => 54,

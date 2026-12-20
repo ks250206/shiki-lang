@@ -13,14 +13,17 @@ use std::collections::HashSet;
 // only controls loading. Method rewrites below still require resolved types.
 pub fn needs_array_prelude(source: &str) -> bool {
     source.contains("fft(")
-        || ((source.contains("F32") || source.contains("to_f32") || source.contains("Complex"))
+        || ((source.contains("F32")
+            || source.contains("f32")
+            || source.contains("to_f32")
+            || source.contains("Complex"))
             && (source.contains(".filled(") || source.contains(".slice(")))
 }
 
 pub fn prepare(program: &mut Program, sources: &mut Vec<(String, String)>) -> Fallible<()> {
     let narrow = sources
         .iter()
-        .any(|(_, s)| s.contains("F32") || s.contains("to_f32"));
+        .any(|(_, s)| s.contains("F32") || s.contains("f32") || s.contains("to_f32"));
     if !narrow
         && !sources
             .iter()
