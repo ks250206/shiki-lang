@@ -2359,7 +2359,7 @@ fn load_snapshot(
             if module == "std.sync"
                 && shiki_syntax::standard_module(module) == Some(content.as_str())
             {
-                content.push_str(include_str!("../../shiki-syntax/std/sync_extensions.shiki"));
+                content.push_str(include_str!("sync_extensions.shiki.in"));
             }
             if let Err(mut d) = adapt_module(&path, &mut content) {
                 d.span.file = id;

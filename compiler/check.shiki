@@ -204,6 +204,16 @@ fn reports_the_first_problem() {
 }
 
 @test
+fn explicit_const_arguments_and_direct_dyn_dispatch() {
+  let frame = "struct Frame[const N: Nat] { v: Vector[Int, N] } impl[const N: Nat] Frame[N] { fn of(v: Vector[Int, N]) -> Frame[N] { Frame { v } } }"
+  assert check_package([("@", frame + " fn f(v: Vector[Int, 2]) -> Frame[2] { Frame[2].of(v) }")]).is_ok()
+  let box = "struct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Box[T] { Box { v } } }"
+  assert check_package([("@", box + " fn f(v: Simd[Int, 4]) -> Box[Simd[Int, 4]] { Box[Simd[Int, 4]].of(v) }")]).is_ok()
+  let generic = "trait Id { fn id[T](self: Self, x: T) -> T }"
+  assert check_package([("@", generic + " fn f(v: dyn Id) -> Int { v.id(42) }")]).is_ok()
+}
+
+@test
 fn checks_imports_and_visibility() {
   let geo = ("geo", "module geo\npub fn origin() -> Int { 0 }\nfn hidden() -> Int { 1 }\n")
   let ok = describe(check_package([("@", "import geo\nfn f() -> Int { geo.origin() }\n"), geo]))

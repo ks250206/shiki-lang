@@ -457,6 +457,13 @@ match fmt.format_source(s) {
                 "Type 8 12\nPrimary 25 27\nBlock 23 28\n\
                 Primary 14 28\nType 33 37\nPrimary 39 41\nBlock 37 42\nFunction 0 42\nProgram 0 42\nok\n"
             }
+            // ADR 0325 recognizes the modifier sequence and diagnoses the
+            // missing stream result at the opening brace in both parser and fmt.
+            "@bench async generator fn f() {}" => {
+                "Error 0 32\nProgram 0 32\n\
+                ! SHK-T001 30 31 async generator fn must declare an AsyncStream[T] result\n\
+                ! SHK-T001 30 31 async generator fn must declare an AsyncStream[T] result\n"
+            }
             _ => &want,
         };
         if got != want {

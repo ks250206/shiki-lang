@@ -23,8 +23,10 @@ both, or neither. Concrete implementation properties cannot restore a
 promise lost at an earlier coercion. Reversing an edge, crossing to an
 unrelated trait, changing a type argument or adding a marker gives SHK-T001.
 The existing object-safety check also examines supertraits and reports SHK-T007.
-It rejects a generic method and a built-in supertrait without an object
-table, such as `Eq`, `Ord`, `Hash`, `Default` or an operator trait.
+It rejects a generic method on a supertrait that a projection would have to
+forward. Direct calls to a trait's own generic methods retain ADR 0162 dispatch.
+Built-in supertraits without an object table, such as `Eq`, `Ord`, `Hash`,
+`Default` or an operator trait, are also rejected.
 `Send` and `Sync` remain markers.
 
 The rule applies at the same expression boundaries as concrete object

@@ -159,7 +159,12 @@ fn differential_execution_shard(shard: usize, shards: usize) {
             cli(&args)
         };
         let reference = run("interpreter");
-        assert_eq!(reference.status.success(), *path != fixture);
+        assert_eq!(
+            reference.status.success(),
+            *path != fixture,
+            "interpreter {file}: {}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
         for target in ["native", "wasm"] {
             let out = run(target);
             assert_eq!(
@@ -225,7 +230,7 @@ fn differential_execution_shard(shard: usize, shards: usize) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn write_failure_keeps_imported_call_span() {
     let dir = tempdir().unwrap();
@@ -239,16 +244,31 @@ fn write_failure_keeps_imported_call_span() {
     let source = "pub fn emit() effects { Console } { println(42) }";
     fs::write(&lib, source).unwrap();
     for target in ["interpreter", "native", "wasm"] {
+        #[cfg(target_os = "linux")]
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        // macOS has no /dev/full. Keep the peer open and unread so writes
+        // fail with WouldBlock rather than the CLI's normal broken-pipe exit.
+        #[cfg(target_os = "macos")]
+        let (_peer, full) = {
+            use std::{io::Write, os::unix::net::UnixStream};
+            let (peer, mut writer) = UnixStream::pair().unwrap();
+            writer.set_nonblocking(true).unwrap();
+            loop {
+                if let Err(e) = writer.write_all(&[0; 8192]) {
+                    assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+            (peer, std::os::fd::OwnedFd::from(writer))
+        };
         let result = shiki_command()
             .arg("run")
             .arg(&main)
             .args(["--target", target, "--format", "json"])
-            .stdout(
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open("/dev/full")
-                    .unwrap(),
-            )
+            .stdout(full)
             .output()
             .unwrap();
         assert!(!result.status.success(), "{target}");

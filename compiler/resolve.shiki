@@ -784,7 +784,9 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
       if member.params.is_empty() || member.params[0].name.text != "self" {
         return Some("'" + member.name.text + "' is an associated function without self")
       }
-      if !member.generics.is_empty() {
+      // Direct dyn calls erase method parameters (ADR 0162). A projected
+      // supertrait needs a forwarding method, which cannot be generic (ADR 0322).
+      if !seen.is_empty() && !member.generics.is_empty() {
         return Some("method '" + member.name.text + "' is generic")
       }
       for p in member.params[1..<member.params.len()] {

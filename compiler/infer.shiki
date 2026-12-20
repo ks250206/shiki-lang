@@ -372,10 +372,18 @@ fn placeholder(st: St, owner: String, t: TypeExpr) -> Result[Unit, Problem] {
 }
 
 fn written_lowered(st: St, owner: String, written: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
+  lower_arguments(st, owner, written, [])
+}
+
+fn lower_arguments(st: St, owner: String, written: Array[TypeExpr], params: Array[String]) -> Result[Array[Ty], Problem] {
   let mut out: Array[Ty] = []
-  for t in written {
-    placeholder(st, owner, t)?
-    out = out.push(resolve.lower(st.g, st.m, st.generics, t)?)
+  for (i, t) in written.iter().enumerate() {
+    if params.get(i).unwrap_or("").starts_with("$") {
+      out = out.push(resolve.axis(st.g, st.m, st.generics, t)?)
+    } else {
+      placeholder(st, owner, t)?
+      out = out.push(resolve.lower(st.g, st.m, st.generics, t)?)
+    }
   }
   Ok(out)
 }
@@ -386,14 +394,7 @@ fn explicit_call(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) -> Resul
   if !written.is_empty() && written.len() != count {
     return Err(type_argument_count(st, n.span, display(n.text), count, written.len()))
   }
-  let mut values: Array[Ty] = []
-  for i in 0..<written.len() {
-    if sig.function.signature.generics[i].constant {
-      values = values.push(resolve.axis(st.g, st.m, st.generics, written[i])?)
-    } else {
-      values = values.concat(written_lowered(st, display(n.text).replace("@", "."), [written[i]])?)
-    }
-  }
+  let values = lower_arguments(st, display(n.text).replace("@", "."), written, sig.generics)?
   let (st, t, args) = instance(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect())
   let mut pending = st.codec_bounds
   for b in bounds_of(sig.function.signature) {
@@ -421,7 +422,7 @@ fn split_type_arguments(st: St, children: Array[Int]) -> (Array[TypeExpr], Array
 
 // `written_type`: the type that a bracket of an expression spells
 // (`String`, `Box[Int]`, `(A, B)`), if it is one.
-fn written_type(st: St, id: Int) -> Option[TypeExpr] {
+fn written_type(st: St, id: Int, constant: Bool) -> Option[TypeExpr] {
   let e = st.arena[id]
   let typed = fn(n: Name) {
     let raw = match n.text.rsplit_once("::") {
@@ -431,13 +432,13 @@ fn written_type(st: St, id: Int) -> Option[TypeExpr] {
     raw.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() })
   }
   match kind_of(st, id) {
-    Some(ExprKind.Lit(lexer.Literal.Int(v))) if v >= 0 => Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text: v.to_string(), span: e.span }) }),
+    Some(ExprKind.Lit(lexer.Literal.Int(v))) if constant && v >= 0 => Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text: v.to_string(), span: e.span }) }),
     Some(ExprKind.Var(n)) => if typed(n) { Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, []) }) } else { None },
     Some(ExprKind.Index) => match kind_of(st, e.children[0]) {
       Some(ExprKind.Var(n)) => if typed(n) {
-        match written_types(st, e.children[1]) {
-          Some(args) => Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, args) }),
-          None => None,
+        match written_types(st, e.children[1], type_parameters(st, n.text)) {
+          Ok(args) => Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, args) }),
+          Err(_) => None,
         }
       } else {
         None
@@ -450,7 +451,7 @@ fn written_type(st: St, id: Int) -> Option[TypeExpr] {
       }
       let mut items: Array[TypeExpr] = []
       for c in e.children {
-        match written_type(st, c) {
+        match written_type(st, c, false) {
           Some(t) => { items = items.push(t) },
           None => return None,
         }
@@ -468,21 +469,31 @@ fn is_type_list(st: St, id: Int) -> Bool {
   }
 }
 
-fn written_types(st: St, id: Int) -> Option[Array[TypeExpr]] {
-  if !is_type_list(st, id) {
-    return match written_type(st, id) {
-      Some(t) => Some([t]),
-      None => None,
-    }
+// Match resolve.generic_names: only parameters marked with $ take a Nat.
+// A declared type shadows a built-in of the same name.
+fn type_parameters(st: St, owner: String) -> Array[String] {
+  if let Some(q) = resolve.type_name(st.g, st.m, owner) {
+    return st.g.parameters.get(q).unwrap_or([])
   }
+  match owner {
+    "Simd" | "Vector" => ["T", "$N"],
+    "Matrix" => ["T", "$M", "$N"],
+    "Tensor" => ["T"].concat(Array.filled(8, "$N")),
+    _ => [],
+  }
+}
+
+// Return the first invalid expression so the caller can diagnose its span.
+fn written_types(st: St, id: Int, params: Array[String]) -> Result[Array[TypeExpr], Int] {
+  let items = if is_type_list(st, id) { st.arena[id].children } else { [id] }
   let mut out: Array[TypeExpr] = []
-  for c in st.arena[id].children {
-    match written_type(st, c) {
+  for (i, c) in items.iter().enumerate() {
+    match written_type(st, c, params.get(i).unwrap_or("").starts_with("$")) {
       Some(t) => { out = out.push(t) },
-      None => return None,
+      None => return Err(c),
     }
   }
-  Some(out)
+  Ok(out)
 }
 
 // `explicit_method`: `b.map[String](f)` (ADR 0150), or `None` for any
@@ -499,9 +510,14 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
     _ => return Ok(None),
   }
   let index = f.children[1]
-  let written = match written_types(st, index) {
-    Some(w) => w,
-    None => return Ok(None),
+  let receiver = st.arena[f.children[0]].children[0]
+  let params = match kind_of(st, receiver) {
+    Some(ExprKind.Var(n)) if n.text == "Simd" && find_local(st, n.text) == None && resolve.type_name(st.g, st.m, n.text) == None => type_parameters(st, n.text),
+    _ => [],
+  }
+  let written = match written_types(st, index, params) {
+    Ok(w) => w,
+    Err(_) => return Ok(None),
   }
   for t in written {
     match t.kind {
@@ -515,7 +531,6 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
   if !is_type_list(st, index) && resolve.lower(st.g, st.m, st.generics, written[0]).is_err() {
     return Ok(None)
   }
-  let receiver = st.arena[f.children[0]].children[0]
   let (st, t) = method_with(st, e, name, receiver, c[1..<c.len()], hint, Some(written))?
   Ok(Some((st, t)))
 }
@@ -2168,7 +2183,7 @@ fn projection(st: St, t: Ty, interface: String, item: String) -> Result[Ty, Prob
 }
 
 fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Array[TypeExpr], args: Array[Int], hint: Option[Ty]) -> Out {
-  let values = written_lowered(st, display(owner.text), written)?
+  let values = lower_arguments(st, display(owner.text), written, st.g.parameters.get(q).unwrap_or([]))?
   let target = Ty.TyNamed(q, values)
   let key = q + "@" + n.text
   let mut found = st.g.functions.get(key)
@@ -2204,7 +2219,8 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
   let proto = sig.function.signature
   for b in bounds_of(proto) {
     for i in 0..<proto.generics.len() {
-      if proto.generics[i].name.text != b.param.text { continue }
+      // A const argument was already checked as a Nat by resolve.axis.
+      if proto.generics[i].constant || proto.generics[i].name.text != b.param.text { continue }
       let actual = values[i]
       let name = resolve.canonical(st.g, sig.home, resolve.head(b.bound))
       if !implemented(st, actual, name) {
@@ -2229,11 +2245,9 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
           }
           if count >= 0 && n.text.get(0).unwrap().is_lowercase() {
             let index = parts[1]
-            let written = match written_types(st, index) {
-              Some(ts) => ts,
-              None => {
-                let items = if is_type_list(st, index) { st.arena[index].children } else { [index] }
-                let bad = items.iter().find(fn(i: Int) { written_type(st, i) == None }).unwrap_or(index)
+            let written = match written_types(st, index, st.g.parameters.get(q).unwrap_or([])) {
+              Ok(ts) => ts,
+              Err(bad) => {
                 let message = match kind_of(st, bad) {
                   Some(ExprKind.Var(v)) if v.text == "_" => "`_` cannot stand for a type argument of " + display(owner.text) + "; write every type argument, or none to infer them all",
                   _ => display(owner.text) + " takes type arguments in brackets, and this is not a type; an index is a single expression",
@@ -2246,7 +2260,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
             }
             return associated_call(st, e, owner, q, n, written, args, hint)
           }
-          let written = written_types(st, parts[1]).unwrap_or([])
+          let written = written_types(st, parts[1], []).unwrap_or([])
           let (home, raw) = resolve.origin(st.g, st.m, owner.text)
           for tr in st.g.modules[home].program.traits {
             if tr.name.text != raw || written.len() != 1 || args.is_empty() { continue }
@@ -3147,7 +3161,7 @@ fn is_generic_value(st: St, e: Expr) -> Bool {
   }
   match kind_of(st, e.children[0]) {
     Some(ExprKind.Var(f)) => find_local(st, f.text) == None && match st.g.functions.get(resolve.value_name(st.g, st.m, f.text)) {
-      Some(sig) => !sig.function.signature.generics.is_empty() && written_types(st, e.children[1]) != None,
+      Some(sig) => !sig.function.signature.generics.is_empty() && written_types(st, e.children[1], sig.generics).is_ok(),
       None => false,
     },
     _ => false,
@@ -3169,9 +3183,9 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
     None => return Ok(None),
   }
   let count = sig.function.signature.generics.len()
-  let written = match written_types(st, at) {
-    Some(w) => w,
-    None => return Ok(None),
+  let written = match written_types(st, at, sig.generics) {
+    Ok(w) => w,
+    Err(_) => return Ok(None),
   }
   if count == 0 {
     return Ok(None)
@@ -3181,7 +3195,7 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
     return Err(type_argument_count(st, st.arena[at].span, owner, count, written.len()))
   }
   let (st, generic) = expr(st, base)?
-  let values = written_lowered(st, owner, written)?
+  let values = lower_arguments(st, owner, written, sig.generics)?
   let (st, instance) = instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect())
   let st = unify_at(st, instance, generic, st.arena[at].span)?
   Ok(Some((st, res(st, generic))))

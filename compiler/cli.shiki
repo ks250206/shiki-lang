@@ -162,6 +162,10 @@ pub async fn host_request() -> Result[Unit, String] effects { Async, FileSystem 
 
 async fn translate_host(sources: Array[(String, String)]) -> Result[Bool, String] effects { Async, FileSystem } {
   let (normalized, problems) = check.host_sources(sources)
+  await register_host(sources, normalized, problems)
+}
+
+async fn register_host(sources: Array[(String, String)], normalized: Array[(String, String)], problems: Array[resolve.Problem]) -> Result[Bool, String] effects { Async, FileSystem } {
   let changed = await prepare_host(sources, normalized)?
   if !problems.is_empty() {
     let mut lines: Array[String] = []
@@ -177,9 +181,8 @@ async fn translate_host(sources: Array[(String, String)]) -> Result[Bool, String
 // diagnostic against a projected object or interpolated string would use
 // byte offsets in generated code. Keep the original location instead.
 fn stage2_syntax(source: String) -> Bool {
-  // A generic supertrait may need specialization even to parse its header.
-  let l = lexer.lex(source)
-  if l.tokens.iter().any(fn(t: lexer.Token) { t.kind == lexer.Kind.Ident && lexer.text(l.source, t) == "dyn" }) {
+  // The seed accepts ordinary trait objects. Only specialization rewrites them here.
+  if parser.specialize_objects(source) != source {
     return true
   }
   let program = match parser.parse_syntax(source) { Ok(p) => p, Err(_) => return false }
@@ -255,12 +258,21 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
   // package before compiling it or considering a runner.
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002"
   if d.code == "SHK-I002" && (d.message.contains("imported macros") || d.message.contains("imported constants")) { host = true }
-  if !host || (d.code != "SHK-B001" && d.code != "SHK-I002" && d.at.file >= 0 && d.at.file < pkg.sources.len() && stage2_syntax(pkg.sources[d.at.file].1)) {
-    return false
+  if !host { return false }
+  let (normalized, problems) = check.host_sources(pkg.sources)
+  if d.code != "SHK-B001" && d.code != "SHK-I002" {
+    if d.message.contains("dyn ") { return false }
+    let file = d.at.file
+    if file >= 0 && file < pkg.sources.len() {
+      let source = pkg.sources[file].1
+      if !problems.is_empty() || normalized[file].1 != source || stage2_syntax(source) {
+        return false
+      }
+    }
   }
   // Host-only intrinsics can prevent checking a library body. Retain
   // bindings from the other functions before delegating to the seed.
-  if (await translate_host(pkg.sources)).is_err() {
+  if (await register_host(pkg.sources, normalized, problems)).is_err() {
     return false
   }
   (await Fs.read_text("\0host-backend")).is_ok()

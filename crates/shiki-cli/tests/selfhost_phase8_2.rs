@@ -42,7 +42,7 @@ fn verify(out: Output, target: &str) {
 fn virtual_deadline_during_stream_resume() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    const SOURCE: &str = include_str!("fixtures/phase8_2.shiki");
+    const SOURCE: &str = include_str!("fixtures/phase8_2.shiki.in");
     fs::write(root.join("main.shiki"), SOURCE).unwrap();
     #[cfg(not(shiki_embedded_stage2))]
     stage1::build(&root.join("stage1.exe"));

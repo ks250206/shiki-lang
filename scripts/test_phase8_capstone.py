@@ -36,7 +36,9 @@ HOST = {
   let z = Simd.from_array[F64, 4](xs).unwrap()
   let i = Simd.iota[F64, 4]()
   assert a == z && z == i
-  assert v.reduce_add() == 8""",
+  assert v.reduce_add() == 8
+  let copies = Array.filled[Simd[Int, 4]](2, v)
+  assert copies[1].reduce_add() == 8""",
 }
 COMBINED = (
     COMMON
