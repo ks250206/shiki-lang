@@ -325,20 +325,8 @@ fn unified_cli() {
     let s1 = dir.join("stage1.exe");
     stage1::build(&s1);
     let rust = Path::new(RUST);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let stage = dir.join("stage2/app.exe");
-    success(
-        Command::new(if cfg!(windows) { "python" } else { "python3" })
-            .current_dir(root)
-            .args(["scripts/selfhost_determinism.py", "capture"])
-            .arg(s1)
-            .arg("compiler/main.shiki")
-            .arg(stage.parent().unwrap())
-            .arg("--compiler-host")
-            .arg(capture::compiler_host())
-            .output()
-            .unwrap(),
-    );
+    capture::stage2_or_capture(&s1, &stage);
     dispatch_regressions(&dir, &stage);
     let run = |exe: &Path, args: &[&str]| {
         Command::new(exe)

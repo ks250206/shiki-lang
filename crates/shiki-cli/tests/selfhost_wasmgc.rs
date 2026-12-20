@@ -18,19 +18,7 @@ fn direct_preview1() {
     stage1::build(&seed);
     let cli = Path::new(env!("CARGO_BIN_EXE_shiki"));
     let stage = dir.join("stage/app.exe");
-    assert!(
-        Command::new(if cfg!(windows) { "python" } else { "python3" })
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args(["scripts/selfhost_determinism.py", "capture"])
-            .arg(seed)
-            .arg("compiler/main.shiki")
-            .arg(stage.parent().unwrap())
-            .arg("--compiler-host")
-            .arg(capture::compiler_host())
-            .status()
-            .unwrap()
-            .success()
-    );
+    capture::stage2_or_capture(&seed, &stage);
     let run = |action: &str, json: bool| {
         let mut c = Command::new(cli);
         c.current_dir(&dir)
