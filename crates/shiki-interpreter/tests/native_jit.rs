@@ -128,16 +128,40 @@ fn main_runs_and_traps_like_the_evaluator() {
 }
 
 #[test]
+fn scalar_recursion_in_a_slot_module() {
+    let src = r#"
+        fn recur(n: Int, x: F64, enabled: Bool, c: Char) -> F64 {
+            if n == 0 { if enabled && c == 'a' { x } else { 0.0 } }
+            else { recur(n - 1, x + 0.5, !enabled, c) }
+        }
+        fn divide(n: Int) -> Int { if n > 0 { divide(n - 1) } else { 1 / n } }
+        fn add(x: Int) -> Int { x + 1 }
+        @test fn ok() { let a = [1.0]; assert recur(3, a[0], false, 'a') == 2.5 }
+        @test fn bad() { let a = [3]; defer { let n = a.len() }; let v = divide(a[0]) }
+        @test fn overflow() { let a = [Int.MAX]; let v = add(a[0]) }
+    "#;
+    let results = tests(src);
+    assert!(results[0].1.is_ok());
+    assert_eq!(results[1].1.as_ref().unwrap_err().code, "SHK-R002");
+    assert_eq!(results[2].1.as_ref().unwrap_err().code, "SHK-R001");
+}
+
+#[test]
 fn call_depth_in_a_test() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             let src = "fn spin(x: Int) -> Int { spin(x + 1) }\n@test fn deep() { let r = spin(0) }";
-            let results = tests(src);
-            let d = results[0].1.as_ref().unwrap_err();
-            assert_eq!((d.code, d.span), ("SHK-R005", site(src, "spin")));
-            let bt = d.backtrace.as_ref().unwrap();
-            assert_eq!(bt.frames.len() + bt.omitted, CALL_DEPTH_LIMIT + 1);
+            for src in [
+                src,
+                &format!("{src}\nfn force_slots() -> Array[Int] {{ [1] }}"),
+            ] {
+                let results = tests(src);
+                let d = results[0].1.as_ref().unwrap_err();
+                assert_eq!((d.code, d.span), ("SHK-R005", site(src, "spin")));
+                let bt = d.backtrace.as_ref().unwrap();
+                assert_eq!(bt.frames.len() + bt.omitted, CALL_DEPTH_LIMIT + 1);
+            }
         })
         .unwrap()
         .join()
@@ -171,10 +195,13 @@ fn unsupported_programs_are_rejected_whole() {
 /// A cycle polls the runtime on its back edge, so a test deadline stops it.
 #[test]
 fn back_edges_poll_for_the_deadline() {
-    let ast = parse(
-        "fn spin(b: Bool) -> Int { if b { 1 } else { 2 } }\nfn entry() -> Int { spin(true) }",
-    )
-    .unwrap();
+    let src = "fn spin(b: Bool) -> Int { if b { 1 } else { 2 } }\nfn entry() -> Int { spin(true) }";
+    check_deadline(src);
+    check_deadline(&format!("{src}\nfn force_slots() -> Array[Int] {{ [1] }}"));
+}
+
+fn check_deadline(src: &str) {
+    let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let mut core = ir::lower_checked_to_core(&checked).unwrap();
     let spin = &mut core.functions[0];
@@ -195,14 +222,7 @@ fn back_edges_poll_for_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(
         (d.code, d.message.as_str(), d.span),
-        (
-            "SHK-R009",
-            "test timed out after 50 ms",
-            site(
-                "fn spin(b: Bool) -> Int { if b { 1 } else { 2 } }\nfn entry() -> Int { spin(true) }",
-                "entry"
-            )
-        )
+        ("SHK-R009", "test timed out after 50 ms", site(src, "entry"))
     );
 }
 
@@ -254,6 +274,25 @@ fn native_numeric_builtins_match_the_evaluator() {
             println(Array.filled(2, true))
             println(Array.filled(2, -42))
             println(Array.filled(0, 1))
+            let mut flags = Array.filled(12, true)
+            let saved = flags.view(9, 12)
+            flags[10] = false
+            assert saved[1]
+            assert flags.view(9, 12).to_array() == [true, false, true]
+            let mut ints = [Int.MIN, 0, Int.MAX]
+            let old = ints.view(1, 3)
+            ints = ints.push(-1)
+            ints[2] = 7
+            assert old.to_array().concat([0]) == [0, Int.MAX, 0]
+            assert ints.view(1, 4).to_array() == [0, 7, -1]
+            let mut reals = [0.5, 1.0]
+            let snapshot = reals.as_slice()
+            reals[1] = 0.1
+            reals[0] = 0.2
+            assert snapshot[1] == 1.0
+            assert reals[0] == 0.2 && reals[1] == 0.1
+            println(flags)
+            println(ints)
         }
         fn negative() { let a = Array.filled(-1, false) }
         fn too_long() { let a = Array.filled(16777217, 0) }

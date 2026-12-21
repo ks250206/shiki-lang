@@ -52,6 +52,7 @@ struct Header {
   const char *descriptor;
   Header *pending;
   Slot *fields;
+  size_t stride; // Physical width, also used by CLIF for array windows.
 };
 typedef struct {
   size_t alloc_count, free_count, retain_count, release_count;
@@ -73,8 +74,11 @@ typedef struct Frame {
 // ADR 0333. Native Slots CLIF accesses these fields directly on 64-bit
 // hosts. Reject incompatible C packing, pointer widths and kind changes.
 typedef char check_hybrid_slots[
-    SHIKI_RT_ABI_VERSION == 3 && SHIKI_SLOT_VERSION == 2 &&
+    SHIKI_RT_ABI_VERSION == 3 && SHIKI_SLOT_VERSION == 3 &&
     sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(double) == 8 &&
+    ARRAY == 4 && offsetof(Header, capacity) == 24 &&
+    offsetof(Header, strong) == 0 && offsetof(Header, fields) == 56 &&
+    offsetof(Header, stride) == 64 && offsetof(Slot, borrowed) == 12 &&
     offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
     offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
     offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
@@ -159,6 +163,7 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
     ++f->counts->alloc_count;
   h->strong = 1;
   h->capacity = n;
+  h->stride = stride;
   h->text_len = stride == 1 ? n : 0;
   return h;
 }
@@ -167,7 +172,10 @@ static int is_niche(U kind) {
 }
 /* `Some(x)` of a null-pointer niche option: decided by the owner alone. */
 static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
-// The byte owner has no child slots, even when viewed as an array.
+// Packed owners have no child slots. Keep ARRAY as the logical kind so
+// projections, comparisons and niche wrappers see exactly the same value.
+static const char int_lanes[] = "@i64";
+static const char bool_lanes[] = "@bool";
 static Slot array_item(Slot a, size_t i) {
   if (a.kind == BYTE_ARRAY) {
     Slot v = {0};
@@ -175,6 +183,10 @@ static Slot array_item(Slot a, size_t i) {
     v.word = ((const unsigned char *)a.ptr)[i];
     return v;
   }
+  if (a.kind == ARRAY && a.owner->descriptor == int_lanes)
+    return (Slot){.kind = INTEGER, .word = ((const int64_t *)a.ptr)[i]};
+  if (a.kind == ARRAY && a.owner->descriptor == bool_lanes)
+    return (Slot){.kind = BOOLEAN, .word = ((const uint8_t *)a.ptr)[i]};
   return ((const Slot *)a.ptr)[i];
 }
 // ADR 0343. Packed pairs own no child Slots. The address of this private
@@ -207,11 +219,17 @@ static int fits_narrow(int64_t bits) {
   return !memcmp(&x, &y, sizeof(x));
 }
 static size_t lane_width(Slot v) {
-  if (v.kind == BYTE_ARRAY || v.kind == OCTETS) return 1;
-  if (pair_storage(v)) return sizeof(ComplexPair);
-  if (real_storage(v))
-    return single_lanes(v.owner) ? sizeof(float) : sizeof(double);
-  return sizeof(Slot);
+  return v.owner->stride;
+}
+static const char *integer_lanes(U kind) {
+  return kind == INTEGER ? int_lanes : kind == BOOLEAN ? bool_lanes : NULL;
+}
+static size_t integer_width(U kind) {
+  return kind == INTEGER ? sizeof(int64_t) : sizeof(uint8_t);
+}
+static void write_integer(Header *h, size_t i, int64_t word) {
+  if (h->descriptor == int_lanes) ((int64_t *)h->fields)[i] = word;
+  else ((uint8_t *)h->fields)[i] = (uint8_t)word;
 }
 static Slot real_at(Slot v, size_t i) {
   Slot part = {.kind = v.owner->descriptor == f32_lanes ? FLOAT32 : FLOAT64};

@@ -23,6 +23,62 @@ static Slot text(Frame *f, const char *s) {
   return (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
 }
 
+static void dense_arrays(Context *ctx, Frame *f, U kind) {
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + 4 * sizeof(U));
+  assert(s);
+  s->dst = 3;
+  s->ids[1] = 1;
+  s->ids[2] = 2;
+  assert(!shiki_rt_value(ctx, f, s, ARRAY));
+  r[0] = take(&r[3]);
+  s->n = 2;
+  s->imm = 1;
+  ((unsigned char *)(s->ids + 2))[0] = 1;
+  size_t width = kind == INTEGER ? 8 : 1;
+  Header *owner = NULL;
+  for (int i = 0; i < 1024; ++i) {
+    r[1] = (Slot){.kind = kind, .word = kind == INTEGER ? INT64_MIN + i : i % 2};
+    assert(!shiki_rt_value(ctx, f, s, 128 | 18));
+    if (!i) {
+      release(f, &r[0]);
+      owner = r[3].owner;
+    }
+    assert(!r[0].owner && r[3].owner == owner && !owner->len);
+    assert(lane_width(r[3]) == width && depth(r[3]) == 1);
+    r[0] = take(&r[3]);
+  }
+  r[1] = (Slot){.kind = INTEGER, .word = 1023};
+  r[2] = (Slot){.kind = INTEGER, .word = 1024};
+  s->n = 3;
+  s->ids[2] = 2; // Restore the operand overwritten by the two-argument move mask.
+  assert(!shiki_rt_value(ctx, f, s, 16));
+  assert(r[3].ptr == (const char *)r[0].ptr + 1023 * width);
+  r[2] = take(&r[3]);
+  r[1].word = 0;
+  assert(!shiki_rt_value(ctx, f, s, 17)); // mixed, non-scalar payload
+  assert(lane_width(r[3]) == sizeof(Slot) && depth(r[3]) == 2);
+  assert(logical_field(r[3], 1).kind == kind);
+  release(f, &r[3]);
+  r[1] = take(&r[2]);
+  s->n = 1;
+  s->ids[0] = 1;
+  assert(!shiki_rt_value(ctx, f, s, 21));
+  int64_t cmp;
+  assert(lane_width(r[3]) == width && r[3].owner != owner);
+  assert(value_compare(r[1], r[3], 1, &cmp) && !cmp);
+  release(f, &r[3]);
+  release(f, &r[1]);
+  s->ids[0] = 0;
+  s->n = 2;
+  r[1] = (Slot){.kind = kind == INTEGER ? BOOLEAN : INTEGER, .word = 1};
+  assert(!shiki_rt_value(ctx, f, s, 18));
+  assert(lane_width(r[3]) == sizeof(Slot) && logical_field(r[3], 1024).kind == r[1].kind);
+  release(f, &r[3]);
+  release(f, &r[0]);
+  free(s);
+}
+
 int main(void) {
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
@@ -37,6 +93,8 @@ int main(void) {
   Counts counts = {0};
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  dense_arrays(&ctx, root, INTEGER);
+  dense_arrays(&ctx, root, BOOLEAN);
   Slot *r = root->slots;
   Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
   assert(s);

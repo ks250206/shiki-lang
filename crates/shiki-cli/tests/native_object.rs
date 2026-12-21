@@ -866,7 +866,7 @@ fn startup_rejects_incompatible_program_before_entry() {
     let expected = shiki_rt::SHIKI_RT_ABI_VERSION;
     assert_eq!(expected, 3);
     let slots = shiki_interpreter::native_codegen::SLOT_VERSION;
-    assert_eq!(slots, 2);
+    assert_eq!(slots, 3);
     for (program_abi, frames_abi, slot_version, expected) in [
         (99, expected, slots, expected),
         (expected, 99, slots, expected),

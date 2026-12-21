@@ -340,6 +340,37 @@ fn unsupported_before_declaration() {
 }
 
 #[test]
+fn recursive_scalar_calls_have_no_slot_frame_relocations() {
+    // F64 and subtraction select the hybrid emitter even without a main.
+    let ast = parse(
+        "fn recurse(x: F64, n: Int) -> F64 {
+           if n == 0 { x } else { recurse(x + 0.5, n - 1) }
+         }",
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let mut module = object_module();
+    native_codegen::generate(&mut module, &ir::verify(&core).unwrap()).unwrap();
+    let bytes = module.finish().emit().unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    for (_, r) in file.sections().flat_map(|s| s.relocations()) {
+        if let RelocationTarget::Symbol(id) = r.target() {
+            let name = file
+                .symbol_by_index(id)
+                .unwrap()
+                .name()
+                .unwrap()
+                .trim_start_matches('_');
+            assert!(
+                !matches!(name, "shiki_rt_frame" | "shiki_rt_finish" | "shiki_rt_edge"),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mixed_scalar_loop_has_no_value_word_or_edge_relocations() {
     // The aggregate stays live through every edge. Its length and the F64
     // recurrence are total, so even cold paths need no value-helper call.
