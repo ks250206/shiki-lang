@@ -1017,6 +1017,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0345](specification/0345-std-special-fft-integrate-autodiff.md) | 特殊関数・FFT・数値積分・前進モード自動微分 |
 | [ADR 0346](specification/0346-std-plot-scene-ir-and-export.md) | 論文図の Scene 中間表現と出力形式 |
 | [ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md) | 材料モジュールの段階廃止と shiki-ext への移行 |
+| [ADR 0348](specification/0348-liveness-and-ownership.md) | 通常呼び出し・末尾ループ・継続・中断の生存値と所有権 |
 
 ## 15. 保留事項
 
