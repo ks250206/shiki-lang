@@ -51,6 +51,7 @@ impl Checked<'_> {
         }
         let value = Vm {
             globals: &self.globals,
+            types: &self.types,
             cells: None,
             widgets: None,
             captures: &self.captures,
@@ -134,6 +135,7 @@ impl<'a> Vm<'a> {
         Box::pin(async move {
             // A method under its qualified runtime name (ADR 0160).
             let globals = self.globals;
+            let types = self.types;
             let expr = match globals.rewrites.get(&(std::ptr::from_ref(expr) as usize)) {
                 Some(replacement) if !globals.rewrites.is_empty() => replacement,
                 _ => expr,
@@ -154,6 +156,7 @@ impl<'a> Vm<'a> {
                 return Ok(Box::pin(async move {
                     Vm {
                         globals,
+                        types,
                         captures,
                         depth,
                         expr_depth: 0,
@@ -227,6 +230,7 @@ impl<'a> Vm<'a> {
                             let worker = worker.clone();
                             let mut vm = Vm {
                                 globals,
+                                types,
                                 captures,
                                 depth,
                                 expr_depth: 0,
@@ -324,6 +328,7 @@ impl<'a> Vm<'a> {
                         if handlers.iter().any(|(key, _)| *key == op) {
                             return Vm {
                                 globals,
+                                types,
                                 captures,
                                 depth,
                                 measures,
@@ -382,6 +387,7 @@ impl<'a> Vm<'a> {
                         let update = self.suspend(&args[1], env).await?;
                         let mut vm = Vm {
                             globals: self.globals,
+                            types: self.types,
                             captures: self.captures,
                             depth: self.depth,
                             expr_depth: 0,
@@ -424,6 +430,7 @@ impl<'a> Vm<'a> {
                         return Ok(Box::pin(async move {
                             Vm {
                                 globals,
+                                types,
                                 captures,
                                 depth,
                                 expr_depth: 0,
@@ -463,6 +470,7 @@ impl<'a> Vm<'a> {
                     Box::pin(async move {
                         Vm {
                             globals,
+                            types,
                             captures,
                             depth,
                             expr_depth: 0,

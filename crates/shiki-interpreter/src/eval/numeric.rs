@@ -45,6 +45,10 @@ enum Shape {
     Tuple(Vec<Type>),
     /// An array of values of a value type.
     List(Type),
+    Slice(Kind),
+    /// An empty map has no sample key or value. Use the checked type at
+    /// its capture site, and reject generic or erased element types.
+    StringMap(Type),
 }
 
 /// The shape of `None`'s payload.
@@ -92,6 +96,24 @@ struct CallSite {
     ret: Slot,
 }
 
+/// A checked packed range. Direct consumers of a range borrow the words
+/// instead of building a temporary Array and wrapping it in Some.
+#[derive(Clone, Copy)]
+struct PackedRange {
+    source: usize,
+    bounds: Option<(usize, usize)>,
+    span: Span,
+    dest: RangeDest,
+}
+
+#[derive(Clone, Copy)]
+enum RangeDest {
+    Array(usize),
+    Length(usize),
+    /// String register on success, return site for an Err on failure.
+    Utf8(usize, usize),
+}
+
 /// The names and places that operations on value registers refer to.
 #[derive(Clone, Default)]
 struct Tables {
@@ -100,6 +122,7 @@ struct Tables {
     makes: Vec<Make>,
     tags: Vec<String>,
     calls: Vec<CallSite>,
+    ranges: Vec<PackedRange>,
     /// Sequence instructions of verified Core IR (ADR 0268).
     seqs: Vec<core_ir::SeqInst>,
 }
@@ -189,6 +212,10 @@ enum Op {
     Return(usize),
     // Value registers (ADR 0236). A `bool` operand moves the value out of
     // a temporary register instead of copying it.
+    Range(usize),
+    View(u32, u32, u32, u32, Span),
+    MapGet(u32, u32, u32, Span),
+    MapInsert(u32, u32, Slot, bool, Span),
     CopyV(u32, u32),
     TakeV(u32, u32),
     ReleaseV(u32),
@@ -449,6 +476,15 @@ fn put(w: &mut [u64], a: &mut [Option<Arc<Packed>>], v: &mut [Value], d: Slot, v
 fn packed(value: Value, kind: Kind) -> Arc<Packed> {
     match value {
         Value::Array(Buffer::Packed(xs), _) => xs,
+        // An Array[Int] read from a typed field or map payload can also
+        // have compact byte storage. Widen it only on entry to a word register.
+        Value::Array(Buffer::Bytes(xs), _) if kind == Int => {
+            let mut packed = Packed::empty(Int);
+            packed
+                .data
+                .extend(xs.bytes().iter().copied().map(u64::from));
+            Arc::new(packed)
+        }
         Value::Array(Buffer::Values(vs), _) => {
             let mut packed = Packed::empty(kind);
             for v in vs.iter() {
@@ -592,8 +628,51 @@ fn steps<'t>(place: &[PStep], t: &'t Tables, w: &[u64]) -> [crate::value::Step<'
 fn array_len(value: &Value) -> usize {
     match value {
         Value::Array(xs, _) => xs.len(),
+        Value::Slice(xs, _) => xs.len(),
         _ => unreachable!("typed array"),
     }
+}
+
+#[inline(never)]
+fn packed_range(
+    range: &PackedRange,
+    w: &mut [u64],
+    a: &mut [Option<Arc<Packed>>],
+    v: &mut [Value],
+) -> Fallible<Option<usize>> {
+    let xs = a[range.source].as_ref().expect("packed array");
+    let words = match range.bounds {
+        None => &xs.data[..],
+        Some((lo, hi)) => {
+            let index = |r: usize| usize::try_from(w[r] as i64).ok();
+            index(lo)
+                .zip(index(hi))
+                .and_then(|(lo, hi)| xs.data.get(lo..hi))
+                .ok_or_else(|| {
+                    Diagnostic::new("SHK-R003", range.span, "slice range out of bounds")
+                })?
+        }
+    };
+    match range.dest {
+        RangeDest::Array(d) => {
+            let mut copy = Packed::empty(xs.kind);
+            copy.data.extend_from_slice(words);
+            a[d] = Some(Arc::new(copy));
+        }
+        RangeDest::Length(d) => w[d] = words.len() as u64,
+        RangeDest::Utf8(d, site) => match crate::standard::packed_utf8(words) {
+            Ok(text) => v[d] = text,
+            Err(message) => {
+                v[d] = Value::wrap(
+                    "Err",
+                    Value::Lit(Literal::String(message.into())),
+                    range.span,
+                )?;
+                return Ok(Some(site));
+            }
+        },
+    }
+    Ok(None)
 }
 
 /// The instructions on value registers, out of line so that the loop over
@@ -608,15 +687,32 @@ fn value_op(
 ) -> Fallible<()> {
     use Op::*;
     match *op {
+        View(d, s, lo, hi, span) => {
+            let source = Value::Array(
+                Buffer::Packed(Arc::clone(a[s as usize].as_ref().unwrap())),
+                1,
+            );
+            let bounds = [Int.value(w[lo as usize]), Int.value(w[hi as usize])];
+            v[d as usize] = crate::views::method(&source, "view", &bounds, span)?;
+        }
+        MapGet(d, s, key, span) => {
+            let Value::Map(map, _) = &v[s as usize] else {
+                unreachable!("typed map")
+            };
+            let key = crate::value::Key::from_value(&v[key as usize]);
+            v[d as usize] = crate::operations::optional(map.get(&key).cloned(), span)?;
+        }
+        MapInsert(d, key, item, take, span) => {
+            let key = v[key as usize].clone();
+            let item = get(w, a, v, item, take);
+            v[d as usize].map_insert_in_place(key, item, span)?;
+        }
         CopyV(d, s) => v[d as usize] = v[s as usize].clone(),
         TakeV(d, s) => v[d as usize] = std::mem::replace(&mut v[s as usize], UNIT),
         ReleaseV(d) => v[d as usize] = UNIT,
         LenV(d, s) => w[d as usize] = array_len(&v[s as usize]) as u64,
         LoadV(d, s, i, span) => {
-            let Value::Array(xs, _) = &v[s as usize] else {
-                unreachable!("typed array")
-            };
-            let item = xs.item(offset(w[i as usize] as i64, xs.len(), span)?);
+            let item = v[s as usize].at(w[i as usize] as i64, span)?;
             put(w, a, v, d, item);
         }
         CheckV(s, i, span) => {
@@ -881,11 +977,18 @@ fn execute_ops_from(
         let op = &code[*pc];
         *pc += 1;
         match *op {
-            CopyV(..) | TakeV(..) | ReleaseV(..) | LenV(..) | LoadV(..) | LoadField(..)
-            | CheckV(..) | StoreV(..) | PushV(..) | Field(..) | SetField(..) | CheckPlace(..)
-            | ReadPlace(..) | WritePlace(..) | PushPlace(..) | Make(..) | TagIs(..)
-            | Payload(..) | EqV(..) | StrAdd(..) | StrGetUnwrap(..) | CharToStr(..)
-            | StrLen(..) | CoreSeq(..) | CoreXid(..) => value_op(op, w, a, v, t)?,
+            Range(k) => {
+                if let Some(site) = packed_range(&t.ranges[k], w, a, v)? {
+                    return Ok(StepExit::Return(site));
+                }
+            }
+            View(..) | MapGet(..) | MapInsert(..) | CopyV(..) | TakeV(..) | ReleaseV(..)
+            | LenV(..) | LoadV(..) | LoadField(..) | CheckV(..) | StoreV(..) | PushV(..)
+            | Field(..) | SetField(..) | CheckPlace(..) | ReadPlace(..) | WritePlace(..)
+            | PushPlace(..) | Make(..) | TagIs(..) | Payload(..) | EqV(..) | StrAdd(..)
+            | StrGetUnwrap(..) | CharToStr(..) | StrLen(..) | CoreSeq(..) | CoreXid(..) => {
+                value_op(op, w, a, v, t)?
+            }
             StrNextChar(c_reg, off_reg, s_reg, exit) => {
                 let Value::Lit(Literal::String(ref text)) = v[s_reg as usize] else {
                     unreachable!("typed String")
@@ -1188,17 +1291,21 @@ enum Guard {
     Named(String),
 }
 
-/// A `return` in the loop nest. The evaluator evaluates its expression with
-/// the locals that are in registers at that point (ADR 0224).
+/// A `return` in the loop nest needs its locals for the evaluator
+/// (ADR 0224). A `?` already has the value to propagate in a register.
 #[derive(Clone)]
-struct ReturnSite {
-    span: Span,
-    locals: Vec<(String, Reg)>,
+enum ReturnSite {
+    Expression {
+        span: Span,
+        locals: Vec<(String, Reg)>,
+    },
+    Propagate(usize),
 }
 
 /// How a compiled loop nest ended.
 pub(super) enum Outcome {
     Done,
+    Propagate(Value),
     /// At the `return` with this span, with the locals in scope there.
     Return(Span, Vec<(String, Value)>),
 }
@@ -1246,6 +1353,7 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
         EmptyArray | Rows(_) => false,
         Val(id) => match (&shapes[id as usize], value) {
             (Shape::Str, Value::Lit(Literal::String(_))) => true,
+            (Shape::StringMap(_), Value::Map(..)) => true,
             (Shape::Record(name), Value::Record(tag, ..)) => tag.as_str() == name,
             (Shape::Enum(name), Value::Variant(tag, ..)) => {
                 globals.variant_owner(tag.as_str()) == Some(name.as_str())
@@ -1457,6 +1565,7 @@ struct Compiler<'e> {
     globals: &'e Globals<'e>,
     // Fixed-width literals (`let b: U8 = 200`) stay in the evaluator.
     literals: &'e crate::types::SpanMap<Width>,
+    types: Option<&'e crate::types::SpanMap<crate::Ty>>,
     /// The uses of array consts, and the arrays built for them so far.
     constant_arrays: &'e std::collections::HashSet<Span>,
     constants: &'e mut crate::types::SpanMap<Value>,
@@ -1713,9 +1822,13 @@ fn execute_template(
     let result = result.map(|exit| match exit {
         None => Outcome::Done,
         Some(site) => {
-            let site = &tmpl.returns[site];
-            let locals = site
-                .locals
+            let (span, locals) = match &tmpl.returns[site] {
+                ReturnSite::Propagate(r) => {
+                    return Outcome::Propagate(std::mem::replace(&mut vals[*r], UNIT));
+                }
+                ReturnSite::Expression { span, locals } => (*span, locals),
+            };
+            let locals = locals
                 .iter()
                 .map(|(name, reg)| {
                     let value = match reg.ty {
@@ -1732,7 +1845,7 @@ fn execute_template(
                     (name.clone(), value)
                 })
                 .collect();
-            Outcome::Return(site.span, locals)
+            Outcome::Return(span, locals)
         }
     });
     for (scope, name, field, reg, word) in columns {
@@ -1779,6 +1892,7 @@ pub(super) struct Options<'p> {
     /// Inline calls of named functions (ADR 0224).
     pub functions: bool,
     pub poll: Poll<'p>,
+    pub types: &'p crate::types::SpanMap<crate::Ty>,
 }
 
 pub(super) fn run(
@@ -1817,14 +1931,13 @@ pub(super) fn run(
     }
     #[cfg(test)]
     tests::COMPILES.with(|c| c.set(c.get() + 1));
-    let functions = options.functions;
-    let mut attempt = compile(expr, env, globals, constants, functions, vec![]);
+    let mut attempt = compile(expr, env, globals, constants, &options, vec![]);
     // A record read whole and also by its fields is captured whole.
     if let Err(failure) = &mut attempt
         && !failure.conflicts.is_empty()
     {
         let whole = std::mem::take(&mut failure.conflicts);
-        attempt = compile(expr, env, globals, constants, functions, whole);
+        attempt = compile(expr, env, globals, constants, &options, whole);
     }
     let tmpl = match attempt {
         Ok(tmpl) => tmpl,
@@ -1887,7 +2000,7 @@ fn compile(
     env: &Env,
     globals: &Globals,
     constants: &mut crate::types::SpanMap<Value>,
-    functions: bool,
+    options: &Options,
     whole: Vec<String>,
 ) -> Result<Template, Failure> {
     let mut compiler = Compiler {
@@ -1896,7 +2009,8 @@ fn compile(
         literals: &globals.literals,
         constant_arrays: &globals.constant_arrays,
         constants,
-        functions,
+        functions: options.functions,
+        types: Some(options.types),
         locals: vec![],
         captures: vec![],
         guards: vec![],
@@ -2317,7 +2431,18 @@ impl<'e> Compiler<'e> {
             self.conflicts.push(text.to_owned());
             return None;
         }
-        let Some(ty) = self.type_of(value) else {
+        let ty = if matches!(value, Value::Map(..)) {
+            let crate::Ty::Map(k, v) = self.types?.get(&name.span)? else {
+                return None;
+            };
+            if **k != crate::Ty::String {
+                return None;
+            }
+            let item = self.ty_type(v)?;
+            self.shape(Shape::StringMap(item))
+        } else if let Some(ty) = self.type_of(value) {
+            ty
+        } else {
             return self.type_reject();
         };
         let reg = match ty {
@@ -2797,8 +2922,10 @@ impl<'e> Compiler<'e> {
             return self.type_reject();
         }
         if let Val(id) = a.ty {
-            let Shape::List(t) = self.shapes[id as usize] else {
-                return self.type_reject();
+            let t = match self.shapes[id as usize] {
+                Shape::List(t) => t,
+                Shape::Slice(k) => Scalar(k),
+                _ => return self.type_reject(),
             };
             let d = self.fresh(t);
             let slot = self.slot(d)?;
@@ -2895,6 +3022,43 @@ impl<'e> Compiler<'e> {
                     self.done(r);
                 }
             },
+            Statement::Assign(n, path, op, rhs)
+                if op == "="
+                    && path.is_empty()
+                    && let ExprKind::Method(base, method, args) = &rhs.kind
+                    && method.text == "insert"
+                    && !self.rewritten(rhs)
+                    && let [key, item] = &args[..]
+                    && let ExprKind::Var(v) = &base.kind
+                    && v.text == n.text =>
+            {
+                let map = self.lookup(v)?;
+                self.writable(map)?;
+                let Val(id) = map.ty else { return None };
+                let Shape::StringMap(t) = self.shapes[id as usize] else {
+                    return None;
+                };
+                let mark = self.pending.len();
+                self.hold(map);
+                let key = self.expr(key)?;
+                self.hold(key);
+                let item = self.expr(item)?;
+                self.pending.truncate(mark);
+                if !matches!(key.ty, Val(k) if self.shapes[k as usize] == Shape::Str)
+                    || self.join(t, item.ty) != Some(t)
+                {
+                    return self.type_reject();
+                }
+                let slot = self.slot(item)?;
+                self.emit(Op::MapInsert(
+                    map.id as u32,
+                    key.id as u32,
+                    slot,
+                    self.temp(item),
+                    rhs.span,
+                ));
+                self.done(key);
+            }
             Statement::Assign(n, path, op, rhs)
                 if op == "="
                     && path.is_empty()
@@ -3678,7 +3842,7 @@ impl<'e> Compiler<'e> {
                     .map(|(name, reg)| (name.to_string(), *reg))
                     .collect();
                 self.emit(Op::Return(self.returns.len()));
-                self.returns.push(ReturnSite {
+                self.returns.push(ReturnSite::Expression {
                     span: e.span,
                     locals,
                 });
@@ -4044,6 +4208,116 @@ impl<'e> Compiler<'e> {
         }
         self.method(replacement, x, n, args)
     }
+    /// The parser lowers range indexing to slice(lo, hi).expect(message).
+    /// Only fuse the literal message emitted by the parser.
+    fn range_parts(&self, e: &'e Expr) -> Option<(&'e Expr, &'e Expr, &'e Expr)> {
+        use ExprKind::*;
+        if let Method(inner, expect, args) = &e.kind
+            && expect.text == "expect"
+            && let [msg] = &args[..]
+            && matches!(&msg.kind, Lit(Literal::String(s)) if s.as_str() == "slice range out of bounds")
+            && let Method(base, slice, bounds) = &inner.kind
+            && slice.text == "slice"
+            && let [lo, hi] = &bounds[..]
+            && !self.rewritten(e)
+            && !self.rewritten(inner)
+        {
+            Some((base, lo, hi))
+        } else {
+            None
+        }
+    }
+
+    fn packed_input(&mut self, e: &'e Expr) -> Option<(Reg, Option<(usize, usize)>)> {
+        let Some((base, lo, hi)) = self.range_parts(e) else {
+            return Some((self.expr(e)?, None));
+        };
+        let mark = self.pending.len();
+        let xs = self.expr(base)?;
+        self.hold(xs);
+        let lo = self.expr(lo)?;
+        let hi = self.expr(hi)?;
+        self.pending.truncate(mark);
+        if lo.ty != Scalar(Int) || hi.ty != Scalar(Int) {
+            return self.type_reject();
+        }
+        Some((xs, Some((lo.id, hi.id))))
+    }
+
+    fn range_op(&mut self, e: &'e Expr, length_only: bool) -> Option<Reg> {
+        let (xs, bounds) = self.packed_input(e)?;
+        let Array(_) = xs.ty else {
+            return self.type_reject();
+        };
+        let d = self.fresh(if length_only { Scalar(Int) } else { xs.ty });
+        let dest = if length_only {
+            RangeDest::Length(d.id)
+        } else {
+            RangeDest::Array(d.id)
+        };
+        self.emit_range(xs, bounds, e.span, dest);
+        Some(d)
+    }
+
+    fn emit_range(&mut self, xs: Reg, bounds: Option<(usize, usize)>, span: Span, dest: RangeDest) {
+        self.emit(Op::Range(self.tables.ranges.len()));
+        self.tables.ranges.push(PackedRange {
+            source: xs.id,
+            bounds,
+            span,
+            dest,
+        });
+        self.done(xs);
+    }
+
+    /// Only a ? whose error exits the surrounding interpreted function
+    /// can use a loop return site. Inlined callees return to their caller.
+    fn try_utf8(&mut self, call: &'e Expr) -> Option<Reg> {
+        use ExprKind::*;
+        let Call(name, args) = &call.kind else {
+            return None;
+        };
+        let [arg] = &args[..] else { return None };
+        if self.rewritten(call) || self.bound(&name.text) {
+            return None;
+        }
+        match name.text.as_str() {
+            "Bytes.from_utf8" => self.unbind(&name.text),
+            "std::bytes::from_utf8" => {
+                let Callee::Function(None, sig) = self.callee(name)? else {
+                    return None;
+                };
+                let f = sig.function;
+                let Block(stmts, Some(body)) = &f.body.kind else {
+                    return None;
+                };
+                let Call(builtin, args) = &body.kind else {
+                    return None;
+                };
+                if !stmts.is_empty()
+                    || f.params.len() != 1
+                    || builtin.text != "Bytes.from_utf8"
+                    || !matches!(&args[..], [Expr {kind: Var(v), ..}] if v.text == f.params[0].0.text)
+                    || self.rewritten(body)
+                {
+                    return None;
+                }
+                self.calls = self.calls.max(1);
+            }
+            _ => return None,
+        }
+        let (xs, bounds) = self.packed_input(arg)?;
+        if xs.ty != Type::Array(Int) {
+            return self.type_reject();
+        }
+        let ty = self.shape(Shape::Str);
+        let d = self.fresh(ty);
+        let site = self.returns.len();
+        self.returns.push(ReturnSite::Propagate(d.id));
+        self.emit_range(xs, bounds, arg.span, RangeDest::Utf8(d.id, site));
+        Some(d)
+    }
+
     fn expression(&mut self, e: &'e Expr) -> Option<Reg> {
         use ExprKind::*;
         match &e.kind {
@@ -4212,6 +4486,13 @@ impl<'e> Compiler<'e> {
                 self.arms(scrutinee, arms, Some(&mut result))?;
                 result
             }
+            Try(call) if self.inlines.is_empty() => self.try_utf8(call),
+            Method(x, n, args)
+                if n.text == "len" && args.is_empty() && self.range_parts(x).is_some() =>
+            {
+                self.range_op(x, true)
+            }
+            Method(..) if self.range_parts(e).is_some() => self.range_op(e, false),
             // `String.get(i).unwrap()` returns a Char directly (#268).
             Method(x, n, args)
                 if args.is_empty()
@@ -4342,7 +4623,24 @@ impl<'e> Compiler<'e> {
                     self.done(receiver);
                     return Some(len);
                 }
-                Shape::List(_)
+                Shape::StringMap(t) if n.text == "get" && args.len() == 1 => {
+                    let key = regs[1];
+                    if !matches!(key.ty, Val(k) if self.shapes[k as usize] == Shape::Str) {
+                        return self.type_reject();
+                    }
+                    let ty = self.shape(Shape::Option(t));
+                    let d = self.fresh(ty);
+                    self.emit(Op::MapGet(
+                        d.id as u32,
+                        receiver.id as u32,
+                        key.id as u32,
+                        e.span,
+                    ));
+                    self.done(receiver);
+                    self.done(key);
+                    return Some(d);
+                }
+                Shape::List(_) | Shape::Slice(_)
                     if args.is_empty() && matches!(n.text.as_str(), "len" | "is_empty") =>
                 {
                     let len = self.reg(Scalar(Int));
@@ -4365,6 +4663,24 @@ impl<'e> Compiler<'e> {
         match regs[..] {
             [x] => self.unary_method(e, x, n),
             [x, y] => self.binary_method(e, x, y, n),
+            [x, low, high]
+                if n.text == "view"
+                    && let Array(k) = x.ty
+                    && low.ty == Scalar(Int)
+                    && high.ty == Scalar(Int) =>
+            {
+                let ty = self.shape(Shape::Slice(k));
+                let d = self.fresh(ty);
+                self.emit(Op::View(
+                    d.id as u32,
+                    x.id as u32,
+                    low.id as u32,
+                    high.id as u32,
+                    e.span,
+                ));
+                self.done(x);
+                Some(d)
+            }
             [x, low, high]
                 if (x.ty, low.ty, high.ty) == (Scalar(Int), Scalar(Int), Scalar(Int))
                     && n.text == "@clamp" =>
@@ -4935,6 +5251,7 @@ fn compile_callable_inner(
         constant_arrays: &globals.constant_arrays,
         constants,
         functions: true,
+        types: None,
         locals: vec![],
         captures: vec![],
         guards: vec![],
@@ -5009,7 +5326,8 @@ fn compile_callable_inner(
         || compiler.frame.code.iter().any(|op| {
             matches!(
                 op,
-                Op::Store(..)
+                Op::Range(..)
+                    | Op::Store(..)
                     | Op::Push(..)
                     | Op::Alias(..)
                     | Op::TakeArr(..)
@@ -5021,7 +5339,8 @@ fn compile_callable_inner(
         || compiler.frame.code.iter().any(|op| {
             matches!(
                 op,
-                Op::CopyV(..)
+                Op::View(..)
+                    | Op::CopyV(..)
                     | Op::TakeV(..)
                     | Op::ReleaseV(..)
                     | Op::LoadV(Slot::Val(_), ..)
@@ -6472,6 +6791,134 @@ fn main() effects {{ Console }} {{
             let error = error.map(|d| (d.code, d.message.to_string(), d.span.start - site));
             (out, error, TEMPLATES.with(Cell::get))
         })
+    }
+
+    #[test]
+    fn packed_ranges_and_views_compile_like_the_evaluator() {
+        for (body, code) in [
+            ("xs[1..<1].len()", None),
+            ("xs[0..=1][1]", None),
+            ("xs.view(0, 2)[1]", None),
+            ("xs.view(2, 2).len()", None),
+            ("xs.view(0, 3).len()", Some("SHK-R007")),
+            ("xs.view(-1, 1)[0]", Some("SHK-R007")),
+            ("xs.view(0, 1)[1]", Some("SHK-R007")),
+            ("xs[2..<1].len()", Some("SHK-R003")),
+            ("xs[-1..<1][0]", Some("SHK-R003")),
+            ("xs[0..<3].len()", Some("SHK-R003")),
+        ] {
+            let [fast, slow] = compiled_and_evaluated("[7, 9]", "[1]", body);
+            assert_eq!(fast.2, 1, "{body}");
+            assert_eq!(fast.1.as_ref().map(|d| d.0), code, "{body}");
+            assert_eq!((fast.0, fast.1), (slow.0, slow.1), "{body}");
+        }
+    }
+
+    #[test]
+    fn packed_ranges_and_views_keep_snapshots() {
+        TEMPLATES.with(|c| c.set(0));
+        let result = compiles(
+            r#"
+fn main() effects { Console } {
+  let mut xs = [2, 3]
+  let mut sum = 0
+  for i in 0..<2 {
+    let window = xs.view(0, 2)
+    let mut copy = xs[0..<2]
+    copy[i] += 1
+    xs[i] += 10
+    sum += window[i] + copy[i]
+  }
+  println((sum, xs))
+}
+"#,
+        );
+        assert_eq!(result, ("(12, [12, 13])\n".into(), false, 1));
+        assert_eq!(TEMPLATES.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn packed_map_payloads_accept_dense_bytes() {
+        let source = r#"
+import std.bytes
+fn main() -> Result[Unit, String] {
+  let data = bytes.from_array([1, 2, 3])?.to_array()
+  let m = Map.new().insert("a", data)
+  let mut count = 0
+  for i in 0..<2 {
+    match m.get("a") {
+      Some(xs) => { count += xs[i] },
+      None => {},
+    }
+  }
+  assert count == 3
+  Ok(())
+}
+"#;
+        check_one_loop(source);
+    }
+
+    fn check_one_loop(source: &str) {
+        let program =
+            shiki_syntax::load(source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+        let checked = crate::check(&program).unwrap();
+        TEMPLATES.with(|c| c.set(0));
+        checked.run(&mut vec![]).unwrap();
+        assert_eq!(TEMPLATES.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn packed_utf8_and_map_updates_stay_in_the_scan_loop() {
+        let source = r#"
+import std.bytes
+
+struct Stats { sum: Int, count: Int }
+
+fn scan(buf: Array[Int], mut stats: Map[String, Stats]) -> Result[(Map[String, Stats], Array[Int]), String] {
+  let mut start = 0
+  let mut semi = -1
+  let mut i = 0
+  while i < buf.len() {
+    if buf[i] == 59 {
+      semi = i
+    } else if buf[i] == 10 && semi >= start {
+      let name = bytes.from_utf8(buf[start..<semi])?
+      let mut end = i
+      if buf[i - 1] == 13 { end -= 1 }
+      let temp = buf[end - 1] - 48
+      match stats.get(name) {
+        Some(s) => { stats = stats.insert(name, Stats { sum: s.sum + temp, count: s.count + 1 }) },
+        None => { stats = stats.insert(name, Stats { sum: temp, count: 1 }) },
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  Ok((stats, buf[start..<i]))
+}
+
+fn main() -> Result[Unit, String] {
+  let empty: Map[String, Stats] = Map.new()
+  // Split the three-byte 東 after its first byte. Supply the final LF at EOF.
+  let (a, tail) = scan([65,59,49,13,10,230], empty)?
+  let (b, rest) = scan(tail.extend([157,177,59,50,10,65,59,51]), a)?
+  let (c, _) = scan(rest.push(10), b)?
+  assert c.get("東").unwrap().sum == 2
+  assert c.get("A").unwrap().count == 2
+  assert c.get("A").unwrap().sum == 4
+  assert b.get("A").unwrap().sum == 1
+  assert empty.is_empty()
+  let (d, _) = scan([59,52,10], c)?
+  assert d.get("").unwrap().sum == 4
+  let long = "駅".repeat(15)
+  let (e, _) = scan(bytes.utf8(long + ";5\n")?, d)?
+  assert e.get(long).unwrap().sum == 5
+  assert scan([195,59,49,10], d).unwrap_err() == "invalid UTF-8"
+  assert scan([255,256,59,49,10], d).unwrap_err() == "byte outside 0..255"
+  Ok(())
+}
+"#;
+        check_one_loop(source);
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod tiff;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use binary::TextEncoding;
+pub(crate) use bytetext::packed_utf8;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use common::array_slice;
 use common::*;

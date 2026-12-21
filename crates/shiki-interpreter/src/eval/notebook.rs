@@ -667,6 +667,7 @@ impl Notebook {
                 });
                 let mut vm = Vm {
                     globals: &checked.globals,
+                    types: &checked.types,
                     captures: &checked.captures,
                     #[cfg(not(target_family = "wasm"))]
                     policy,
