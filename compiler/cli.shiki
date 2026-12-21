@@ -234,8 +234,8 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
       let at = resolve.Loc { file, start: token.start, end: token.end }
-      if pkg.host_syntax && word == "generator" && previous == "@" {
-        return Some(resolve.problem("SHK-B001", at, "@generator"))
+      if pkg.host_syntax && word == "generator" && (previous == "@" || previous == "" || previous == "pub") {
+        return Some(resolve.problem("SHK-B001", at, "generator"))
       }
       if token.kind == lexer.Kind.Ident && names.contains(word) {
         if previous == "struct" || previous == "enum" || previous == "type" {
@@ -258,6 +258,9 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
         return Some(resolve.problem("SHK-B001", at, word))
       }
     }
+  }
+  if pkg.host_syntax {
+    return Some(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "generator"))
   }
   None
 }
