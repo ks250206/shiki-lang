@@ -1,0 +1,23 @@
+fn left(v: Option[Int]) -> Option[Int] effects { Console } {
+  println("left")
+  v
+}
+fn nested(v: Option[Option[Int]]) -> Option[Option[Int]] effects { Console } {
+  println("nested")
+  v
+}
+fn rhs() -> Option[Int] effects { Console } {
+  println("rhs")
+  Some(7)
+}
+fn keep[T](a: Option[T], b: Option[T]) -> Option[T] { a ?? b }
+
+fn main() effects { Console } {
+  println(left(Some(3)) ?? rhs())
+  println(left(None) ?? rhs())
+  println(nested(Some(None)) ?? rhs())
+  println(nested(Some(Some(4))) ?? rhs())
+  println(nested(None) ?? rhs())
+  let inner: Option[Int] = None
+  println(keep(Some(inner), Some(Some(1))))
+}

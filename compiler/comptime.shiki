@@ -31,18 +31,20 @@ const MAX_USE_TEXT: Int = 67108864
 const MAX_CHAIN: Int = 64
 const SYNTAX_HEIGHT_LIMIT: Int = 12000
 const SYNTHETIC: Int = 2147483648
+const FOREIGN_SPAN: Int = 4294967296
 
 // A constant value (`shiki_syntax::Constant`). Each array element keeps
 // the span of the expression that produced it.
 pub enum Constant { Single(Literal), Many(Array[(Span, Constant)]) }
 
 // `shiki_syntax::MacroExpansion`, with the definition's name.
-pub struct Expansion { pub call: Span, pub reference: Span, pub name: String }
+pub struct Expansion { pub definition_file: Int, pub definition: Span, pub call: Span, pub reference: Span, pub name: String }
 
 // The post-comptime program. Macros are gone, every macro call is the
 // block of its expansion, and every use of a constant is its value.
 // `Const.value` is the arena root of the constant's value.
 pub struct Evaluated {
+  pub library: Library,
   pub program: Program,
   pub values: Array[(String, Constant)],
   // Blocks left for the post-check evaluator (#450), by start offset.
@@ -71,16 +73,30 @@ enum Node {
 struct Tree { span: Span, ty: Tag, node: Node }
 struct Local { name: String, ty: Tag, mutable: Bool }
 struct Validator { locals: Array[Local], size: Int, extended: Bool }
-struct Template { signature: Prototype, root: Int, size: Int }
+struct Template { signature: Prototype, visibility: ast.Visibility, root: Int, size: Int }
+
+// Template roots index the defining file's immutable tree arena. It contains
+// validated slots, including earlier helpers expanded in that file's scope.
+pub struct Library { file: Int, templates: Map[String, Template], trees: Array[Tree] }
+pub struct MacroImports { pub libraries: Map[String, Library], pub external: Set[String] }
+struct Definition { file: Int, template: Template, trees: Array[Tree] }
+
+pub fn macro_visibility(lib: Library, name: String) -> Option[ast.Visibility] {
+  lib.templates.get(name).map(fn(t: Template) { t.visibility })
+}
+
 struct Run { locals: Array[Data], steps: Int, work: Int }
 enum Mode { Closed, Initializer, Use }
 enum CType { ScalarType(String), ArrayType(String, Int) }
 
 struct St {
+  file: Int,
+  macro_imports: MacroImports,
   arena: Array[Expr],
   trees: Array[Tree],
   templates: Map[String, Template],
   generated: Int,
+  copies: Array[(Int, Int, Span)],
   expansions: Array[Expansion],
   consts: Array[ast.Const],
   index: Map[String, Int],
@@ -800,7 +816,7 @@ fn fold(st: St, id: Int, span: Span) -> Result[(St, Int), Diagnostic] {
 
 // ---------------------------------------------------------------- macros
 
-fn fresh(call: Span, slot: Int) -> String { format("$m0_{}_{}", call.start, slot) }
+fn fresh(file: Int, call: Span, slot: Int) -> String { format("$m{}_{}_{}", file, call.start, slot) }
 
 fn define(st: St, m: Function) -> Result[St, Diagnostic] {
   let s = m.signature
@@ -833,34 +849,53 @@ fn define(st: St, m: Function) -> Result[St, Diagnostic] {
   let (st, v, root) = check(st, v, m.body, 0)?
   expect(st.trees[root].ty, read(result, name.span, false)?, st.trees[root].span)?
   let mut st = st
-  st.templates = st.templates.insert(name.text, Template { signature: s, root, size: v.size })
+  st.templates = st.templates.insert(name.text, Template { signature: s, visibility: m.visibility, root, size: v.size })
   Ok(st)
 }
 
+// During folding a diagnostic (e.g. division by zero) can still originate
+// inside a foreign template. The low 32 bits hold an ordinary AST offset,
+// the high bits its source file. Preserve an already qualified inner span.
+// locate_copies removes these temporary coordinates before type inference.
+fn origin(caller: Int, owner: Int, s: Span) -> Span {
+  if caller == owner || s.start >= FOREIGN_SPAN {
+    return s
+  }
+  let base = owner << 32
+  Span { start: base | s.start, end: base | s.end }
+}
+
+pub fn diagnostic_location(file: Int, d: Diagnostic) -> (Int, Diagnostic) {
+  if d.start < FOREIGN_SPAN {
+    return (file, d)
+  }
+  (d.start >> 32, Diagnostic { start: d.start & 4294967295, end: d.end & 4294967295, ..d })
+}
+
 // `Tree::emit`: slots become hygienic `$m` bindings of this call.
-fn emit(st: St, id: Int, call: Span, base: Int) -> (St, Int) {
-  let t = st.trees[id]
+fn emit(st: St, def: Definition, id: Int, call: Span, base: Int) -> (St, Int) {
+  let t = def.trees[id]
   let mut st = st
   let (kind, children) = match t.node {
     Node.ValueNode(Data.IntData(n)) => (Syntax.Expr(ExprKind.Lit(Literal.Int(n))), []),
     Node.ValueNode(Data.BoolData(b)) => (Syntax.Expr(ExprKind.Lit(Literal.Bool(b))), []),
     Node.ValueNode(_) => (Syntax.Expr(ExprKind.Unit), []),
-    Node.SlotNode(slot, at) => (Syntax.Expr(ExprKind.Var(Name { text: fresh(call, slot), span: at })), []),
+    Node.SlotNode(slot, at) => (Syntax.Expr(ExprKind.Var(Name { text: fresh(st.file, call, slot), span: origin(st.file, def.file, at) })), []),
     Node.UnaryNode(op, a) => {
-      let (next, x) = emit(st, a, call, base)
+      let (next, x) = emit(st, def, a, call, base)
       st = next
       (Syntax.Expr(ExprKind.Unary(op)), [x])
     },
     Node.BinaryNode(op, a, b) => {
-      let (next, x) = emit(st, a, call, base)
-      let (next, y) = emit(next, b, call, base)
+      let (next, x) = emit(st, def, a, call, base)
+      let (next, y) = emit(next, def, b, call, base)
       st = next
       (Syntax.Expr(ExprKind.Binary(op)), [x, y])
     },
     Node.IfNode(c, y, n) => {
-      let (next, x) = emit(st, c, call, base)
-      let (next, yes) = emit(next, y, call, base)
-      let (next, no) = emit(next, n, call, base)
+      let (next, x) = emit(st, def, c, call, base)
+      let (next, yes) = emit(next, def, y, call, base)
+      let (next, no) = emit(next, def, n, call, base)
       st = next
       (Syntax.Expr(ExprKind.If), [x, yes, no])
     },
@@ -871,8 +906,9 @@ fn emit(st: St, id: Int, call: Span, base: Int) -> (St, Int) {
         match action {
           Action.LetAction(at, value) => {
             let slot = base + i
-            let (next, x) = emit(st, value, call, slot)
-            let (next, s) = push(next, at, Syntax.Stmt(Statement.Let(Name { text: fresh(call, slot), span: at }, false, false)), [x])
+            let (next, x) = emit(st, def, value, call, slot)
+            let at = origin(st.file, def.file, at)
+            let (next, s) = push(next, at, Syntax.Stmt(Statement.Let(Name { text: fresh(st.file, call, slot), span: at }, false, false)), [x])
             st = next
             items = items.push(s)
           },
@@ -880,13 +916,39 @@ fn emit(st: St, id: Int, call: Span, base: Int) -> (St, Int) {
         }
         i += 1
       }
-      let (next, x) = emit(st, tail, call, base + actions.len())
+      let (next, x) = emit(st, def, tail, call, base + actions.len())
       st = next
       (Syntax.Expr(ExprKind.Block), items.push(x))
     },
     _ => (Syntax.Expr(ExprKind.Unit), []),
   }
-  push(st, t.span, kind, children)
+  push(st, origin(st.file, def.file, t.span), kind, children)
+}
+
+fn resolve_macro(st: St, name: Name) -> Result[Definition, Diagnostic] {
+  let (alias, member) = match name.text.split_once("::") {
+    Some(parts) => parts,
+    None => match st.templates.get(name.text) {
+      Some(template) => return Ok(Definition { file: st.file, template, trees: st.trees }),
+      None => return Err(diag("SHK-N001", name.span, "expected a previously defined macro in this file")),
+    },
+  }
+  let lib = match st.macro_imports.libraries.get(alias) {
+    Some(l) => l,
+    None => return Err(diag("SHK-I002", name.span, "use the module loader to expand imported macros")),
+  }
+  let shown = alias.replace("%", "") + "." + member + "!"
+  let template = match lib.templates.get(member) {
+    Some(t) => t,
+    None => return Err(diag("SHK-N001", name.span, "unknown macro '" + shown + "'")),
+  }
+  if template.visibility == ast.Visibility.Private {
+    return Err(diag("SHK-N004", name.span, "macro '" + shown + "' is private"))
+  }
+  if template.visibility == ast.Visibility.Package && st.macro_imports.external.contains(alias) {
+    return Err(diag("SHK-N004", name.span, "macro '" + shown + "' is package-internal (pub(pkg))"))
+  }
+  Ok(Definition { file: lib.file, template, trees: lib.trees })
 }
 
 fn expand(st: St, id: Int) -> Result[St, Diagnostic] {
@@ -895,13 +957,8 @@ fn expand(st: St, id: Int) -> Result[St, Diagnostic] {
     Syntax.Expr(ExprKind.MacroCall(n)) => n,
     _ => return Ok(st),
   }
-  if name.text.contains("::") {
-    return Err(diag("SHK-I002", name.span, "use the module loader to expand imported macros"))
-  }
-  let template = match st.templates.get(name.text) {
-    Some(t) => t,
-    None => return Err(diag("SHK-N001", name.span, "expected a previously defined macro in this file")),
-  }
+  let def = resolve_macro(st, name)?
+  let template = def.template
   let mut args: Array[Int] = []
   for c in e.children {
     match st.arena[c].kind {
@@ -918,28 +975,58 @@ fn expand(st: St, id: Int) -> Result[St, Diagnostic] {
   if st.generated > MAX_GENERATED {
     return Err(limit(e.span))
   }
-  st.expansions = st.expansions.push(Expansion { call: e.span, reference: name.span, name: template.signature.name.text })
+  let first = st.arena.len()
+  st.expansions = st.expansions.push(Expansion { definition_file: def.file, definition: template.signature.name.span, call: e.span, reference: name.span, name: template.signature.name.text })
   let mut children: Array[Int] = []
   for slot in 0..<params.len() {
     let p = params[slot]
+    let at = origin(st.file, def.file, p.name.span)
     let mut parts: Array[Int] = []
     match p.annotation {
       Some(t) => {
-        let (next, a) = push(st, p.name.span, Syntax.Annotation(t), [])
+        let (next, a) = push(st, at, Syntax.Annotation(t), [])
         st = next
         parts = parts.push(a)
       },
       None => (),
     }
-    let binding = Name { text: fresh(e.span, slot), span: p.name.span }
-    let (next, s) = push(st, p.name.span, Syntax.Stmt(Statement.Let(binding, false, false)), parts.push(args[slot]))
+    let binding = Name { text: fresh(st.file, e.span, slot), span: at }
+    let (next, s) = push(st, at, Syntax.Stmt(Statement.Let(binding, false, false)), parts.push(args[slot]))
     st = next
     children = children.push(s)
   }
-  let (st, body) = emit(st, template.root, e.span, params.len())
+  let (st, body) = emit(st, def, template.root, e.span, params.len())
   let mut st = st
+  if !st.macro_imports.libraries.is_empty() {
+    st.copies = st.copies.push((first, st.arena.len(), e.span))
+  }
   st.arena[id] = Expr { span: e.span, kind: Syntax.Expr(ExprKind.Block), children: children.push(body) }
   Ok(st)
+}
+
+// Keep the original spans through template validation and folding. In the
+// caller's type/binding tables, foreign offsets could alias caller nodes or
+// another expansion. A local template can embed foreign helpers, so check
+// each node and retain local source positions for runtime traps (ADR 0316).
+fn locate_copies(st: St) -> St {
+  let mut st = st
+  for (first, end, call) in st.copies {
+    let start = st.next
+    for i in first..<end {
+      let e = st.arena[i]
+      if e.span.start < FOREIGN_SPAN { continue }
+      let span = Span { start: st.next, end: st.next }
+      st.next += 1
+      let kind = match e.kind {
+        Syntax.Expr(ExprKind.Var(n)) => Syntax.Expr(ExprKind.Var(Name { span, ..n })),
+        Syntax.Stmt(Statement.Let(n, local, mutable)) => Syntax.Stmt(Statement.Let(Name { span, ..n }, local, mutable)),
+        _ => e.kind,
+      }
+      st.arena[i] = Expr { span, kind, ..e }
+    }
+    if st.next > start { st.origins = st.origins.push((Span { start, end: st.next }, call)) }
+  }
+  st
 }
 
 // The braces of `comptime { ... }` start at its second token.
@@ -1722,10 +1809,13 @@ fn initial(program: Program) -> St {
     seen = true
   }
   St {
+    file: 0,
+    macro_imports: MacroImports { libraries: Map.new(), external: Set.new() },
     arena: program.arena,
     trees: [],
     templates: Map.new(),
     generated: 0,
+    copies: [],
     expansions: [],
     consts: program.consts,
     index: Map.new(),
@@ -1872,12 +1962,13 @@ pub fn evaluate(program: Program) -> Result[Evaluated, Diagnostic] {
 
 // The loader has resolved every alias. A missing member is not a constant,
 // while a private constant must still be diagnosed at its use site.
-pub fn evaluate_loaded(program: Program, imports: Map[String, Option[Constant]]) -> Result[Evaluated, Diagnostic] {
-  evaluate_program(program, St { aliases: Set.new(), imports, ..initial(program) })
+pub fn evaluate_loaded(program: Program, file: Int, libraries: MacroImports, imports: Map[String, Option[Constant]]) -> Result[Evaluated, Diagnostic] {
+  evaluate_program(program, St { file, macro_imports: libraries, aliases: Set.new(), imports, ..initial(program) })
 }
 
 fn evaluate_program(program: Program, st: St) -> Result[Evaluated, Diagnostic] {
   let st = expand_all(program, st)?
+  let library = Library { file: st.file, templates: st.templates, trees: if st.templates.is_empty() { [] } else { st.trees } }
   let st = record_uses(program, st)
   let has_consts = !st.consts.is_empty()
   let has_blocks = reachable(st.arena, roots(program), Set.new()).iter().any(fn(id: Int) { st.arena[id].kind == Syntax.Expr(ExprKind.Comptime) })
@@ -1906,8 +1997,10 @@ fn evaluate_program(program: Program, st: St) -> Result[Evaluated, Diagnostic] {
       None => (),
     }
   }
+  let st = locate_copies(st)
   let evaluated = Program { arena: st.arena, macros: [], consts, synthetic: program.synthetic.concat(st.origins), ..program }
   Ok(Evaluated {
+    library,
     program: compact(evaluated),
     values,
     deferred: st.deferred.sort_by_key(fn(s: Span) { s.start }),

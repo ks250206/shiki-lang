@@ -30,6 +30,16 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
 /// `shiki_rt_simd`: no packed result, run the portable kernel body.
 const SIMD_FALLBACK: u32 = 0xffff_fff0;
 
+/// Facts certified on the final verified Core of one function (Issue #607).
+/// Empty when `SHIKI_OPT_DISABLE` includes `bce`.
+#[derive(Default)]
+pub(in crate::native_codegen) struct Proofs {
+    /// `Index` results whose offset is below the length of the same sequence.
+    pub in_bounds: BTreeSet<ValueId>,
+    /// `CheckedAdd(i, 1)` loop increments that cannot overflow.
+    pub no_overflow: BTreeSet<ValueId>,
+}
+
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     frame: Value,
@@ -39,6 +49,9 @@ struct Slots<'a, 'b, M> {
     regs: BTreeMap<ValueId, scalar::Register>,
     synced: BTreeSet<ValueId>,
     complex: BTreeSet<ValueId>,
+    proofs: Proofs,
+    /// Emitted (bounds, overflow) checks actually omitted.
+    elided: (usize, usize),
 }
 impl<M: Module> Body<'_, '_, M> {
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
@@ -718,6 +731,13 @@ impl<M: Module> Slots<'_, '_, M> {
                     "std::wasmgc_prelude::WgOr" | "<prelude>::WgOr"
                 ) {
                     data.extend(b"@result");
+                } else if let [field] = cases[tag.0].1.as_slice()
+                    && let IrTy::Adt(payload, _) = field.ty
+                    && p.adts[payload.0].item.name
+                        == format!("{owner}@{}", shiki_syntax::variant_name(name))
+                {
+                    // ADR 0120. The generated record already has the variant name.
+                    data.extend(b"@record");
                 } else if name != shiki_syntax::TUPLE {
                     data.extend(shiki_syntax::variant_name(name).as_bytes());
                 }
@@ -907,6 +927,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     plan: &abi::Frame,
     loop_mode: LoopMode,
     option_repr: bool,
+    proofs: Proofs,
 ) -> Result<(), Error> {
     let f = &p.functions[n];
     let ptr = m.isa().pointer_type();
@@ -1092,6 +1113,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         counts,
         rc: plan.rc_elision,
         option_repr,
+        proofs,
+        elided: (0, 0),
     };
     s.body.b.switch_to_block(ready);
     if scalar {
@@ -1540,6 +1563,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .jump(exit, &[one.into(), none.into(), none.into()]);
         }
     }
+    out.elided_bounds_checks += s.elided.0;
+    out.elided_overflow_checks += s.elided.1;
     let mut body = s.body;
     body.b.switch_to_block(exit);
     if !scalar {

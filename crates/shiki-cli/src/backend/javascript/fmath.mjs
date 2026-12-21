@@ -331,7 +331,7 @@ function fmCos(x) {
 function fmTan(x) {
   const ix = fmHi(x) & 0x7fffffff;
   if (ix <= 0x3fe921fb) return ix < 0x3e400000 ? x : fmKTan(x, 0, 0);
-  if (ix >= 0x7ff00000) return x - x;
+  if (ix >= 0x7ff00000) return Number.isNaN(x) ? x + x : NaN;
   const [n, y0, y1] = fmRemPio2(x);
   return fmKTan(y0, y1, n & 1);
 }
@@ -349,7 +349,7 @@ function fmAsin(x) {
   const hx = fmHi(x), ix = hx & 0x7fffffff;
   if (ix >= 0x3ff00000) {
     if (((ix - 0x3ff00000) | fmLo(x)) === 0) return x * FM_PIO2_HI + fmWords(0x38700000, 0);
-    return 0 / (x - x);
+    return Number.isNaN(x) ? x + x : NaN;
   }
   if (ix < 0x3fe00000) {
     if (ix >= 0x00100000 && ix < 0x3e500000) return x;
@@ -373,7 +373,7 @@ function fmAcos(x) {
   const hx = fmHi(x), ix = hx & 0x7fffffff;
   if (ix >= 0x3ff00000) {
     if (((ix - 0x3ff00000) | fmLo(x)) === 0) return (hx >>> 31) ? 2 * FM_PIO2_HI + tiny : 0;
-    return 0 / (x - x);
+    return Number.isNaN(x) ? x + x : NaN;
   }
   if (ix < 0x3fe00000) {
     if (ix <= 0x3c600000) return FM_PIO2_HI + tiny;

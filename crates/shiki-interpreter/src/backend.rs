@@ -986,61 +986,6 @@ impl Checked<'_> {
         features
     }
 
-    /// The C runtime formats scalar comparisons and uses the platform
-    /// libm. Other comparison previews and portable math require the runner.
-    pub fn native_runner_requirement(&self) -> Option<crate::Unsupported> {
-        use crate::Ty;
-        let mut reason = None;
-        for f in &self.program.functions {
-            if f.body.any(&mut |expr| {
-                match &expr.kind {
-                    ExprKind::Method(base, method, _)
-                        if matches!(self.type_at(base.span), Some(Ty::F64))
-                            && matches!(
-                                method.text.as_str(),
-                                "tan"
-                                    | "asin"
-                                    | "acos"
-                                    | "atan"
-                                    | "sinh"
-                                    | "cosh"
-                                    | "tanh"
-                                    | "cbrt"
-                            ) =>
-                    {
-                        reason = Some(crate::Unsupported {
-                            span: expr.span,
-                            feature: "portable transcendental math",
-                        });
-                    }
-                    ExprKind::Block(stmts, _) => {
-                        for stmt in stmts {
-                            if let Statement::Assert(condition) = stmt
-                                && let ExprKind::Binary(op, lhs, _) = &condition.kind
-                                && matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
-                                && !matches!(
-                                    self.type_at(lhs.span),
-                                    Some(Ty::Int | Ty::Unit | Ty::Bool | Ty::F64)
-                                )
-                            {
-                                reason = Some(crate::Unsupported {
-                                    span: condition.span,
-                                    feature: "aggregate assertion preview",
-                                });
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                reason.is_some()
-            }) {
-                break;
-            }
-        }
-        reason
-    }
-
     /// Check reachable host operations before packaging. Share the handler
     /// analysis with bootstrap, without generating or compiling Rust source.
     pub fn check_bundle(&self, wasm: bool) -> Fallible<()> {

@@ -65,13 +65,6 @@ pub(super) fn emit(
     quiet: bool,
     bench: bool,
 ) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
-    if specialized.is_none()
-        && !bench
-        && !pipeline::native_core()
-        && let Some(reason) = checked.native_runner_requirement()
-    {
-        return Ok(Err(reason));
-    }
     let object = match specialized {
         Some(core) => {
             native_codegen::verified_object(core, |frames, sites| table(sources, frames, sites))

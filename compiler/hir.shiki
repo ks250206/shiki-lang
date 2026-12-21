@@ -56,10 +56,18 @@ fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
 }
 
 pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
-  configured(c, bootstrap, false)
+  configured_with(c, bootstrap, false, true)
 }
 
 pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Package, resolve.Problem] {
+  configured_with(c, bootstrap, library, true)
+}
+
+pub fn portable_wasm(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {
+  configured_with(c, bootstrap, false, bootstrap)
+}
+
+fn configured_with(c: infer.Checked, bootstrap: Bool, library: Bool, close_fields: Bool) -> Result[Package, resolve.Problem] {
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
@@ -68,12 +76,20 @@ pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Pa
   let order = if [PRELUDE, "<prelude>"].contains(c.g.modules.last().unwrap().path) { deps.push(c.g.modules.len() - 1) } else { deps }
   for home in order {
     let m = c.g.modules[home]
-    // Preserve Owner[T].member in source for the host. Only Core needs
-    // the resolved associated function as a direct call with annotations.
+    // Restore checked Owner[T].member(...) and f[2](...) calls. Only
+    // resolved generic items have annotations, never indexed closures.
     let mut arena = m.program.arena
     if !c.associated.is_empty() {
       for (id, e) in m.program.arena.iter().enumerate() {
-        let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Method(n)) => n, _ => continue }
+        let n = match e.kind {
+          ast.Syntax.Expr(ast.ExprKind.Method(n)) => n,
+          ast.Syntax.Expr(ast.ExprKind.Apply) => {
+            let base = arena[e.children[0]]
+            if base.kind != ast.Syntax.Expr(ast.ExprKind.Index) { continue }
+            match arena[base.children[0]].kind { ast.Syntax.Expr(ast.ExprKind.Var(n)) => n, _ => continue }
+          },
+          _ => continue,
+        }
         let written = match c.associated.get(resolve.packed(resolve.at(m.file, n.span))) { Some(ts) => ts, None => continue }
         let mut args: Array[Int] = []
         for t in written {
@@ -187,7 +203,7 @@ pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Pa
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
+  Ok(Package { trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table: shapes.collect(bootstrap, library, close_fields, c.g, order, ids, c.types)?, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

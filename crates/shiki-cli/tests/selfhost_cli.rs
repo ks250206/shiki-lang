@@ -1,6 +1,8 @@
 //! ADR 0309. Build once with the bootstrap profile and exercise the resulting
 //! native Stage 2, including its dynamically linked compiler host.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/assertions.rs"]
+mod assertions;
 #[path = "selfhost_link/capture.rs"]
 mod capture;
 #[path = "selfhost/native_host.rs"]
@@ -84,7 +86,6 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     let trace = dir.join("trace.jsonl");
     let src = dir.join("plain.shiki");
     let exe = dir.join("plain.exe");
-    fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
     let build_to = |extra: &[&str], pipeline: &str, traced: bool, output: &str| {
         let _ = fs::remove_file(&trace);
         let mut c = Command::new(RUST);
@@ -119,6 +120,102 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         assert_eq!(row["target"], "native");
         row
     };
+    // The checker must reject a macro re-export at the selected name.
+    fs::write(
+        dir.join("dep.shiki"),
+        "pub macro inc(x: Int) -> Int { x + 1 }",
+    )
+    .unwrap();
+    let entry = "pub import dep.{inc}\nfn main() {}";
+    fs::write(&src, entry).unwrap();
+    let failure = build(&["--pipeline", "core", "--format=json"], "", true);
+    assert!(!failure.status.success());
+    let d: Value = serde_json::from_slice(&failure.stderr).unwrap();
+    let expected =
+        shiki_syntax::load(entry, |_, _| fs::read_to_string(dir.join("dep.shiki"))).unwrap_err();
+    assert_eq!(d["code"], expected.code);
+    assert_eq!(d["message"], expected.message);
+    assert_eq!(d["span"]["file"], "plain.shiki");
+    assert_eq!(d["span"]["startByte"], expected.span.start);
+    assert_eq!(d["span"]["endByte"], expected.span.end);
+    assert!(!trace.exists());
+
+    fs::write(
+        &src,
+        include_str!("../../../tests/conformance/imported-macros.shiki"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        success(build(&["--pipeline", "core"], "", true));
+        event("core", "core");
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            include_bytes!("../../../tests/conformance/imported-macros.stdout")
+        );
+        fs::remove_file(&exe).unwrap();
+    }
+    // Local operators keep their definition spans even when the template
+    // also contains nodes from an imported macro.
+    for body in ["x / d", "num.min_int!(x, 5) / d"] {
+        let source = format!(
+            "import std.numeric as num\nmacro half(x: Int, d: Int) -> Int {{ {body} }}\n\
+             fn main() effects {{ Console }} {{ let z = 0; println(half!(1, z)) }}\n"
+        );
+        fs::write(&src, source).unwrap();
+        let trap = |cmd: &mut Command| -> Value {
+            let output = cmd
+                .current_dir(&dir)
+                .env_remove("SHIKI_BACKTRACE")
+                .arg("--format=json")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            serde_json::from_slice(&output.stderr).unwrap()
+        };
+        let expected = trap(Command::new(RUST).args([
+            "--frontend",
+            "stage0",
+            "run",
+            "plain.shiki",
+            "--target",
+            "interpreter",
+        ]));
+        assert_eq!(expected["code"], "SHK-R002");
+        assert_eq!(expected["line"], 2);
+        success(build(&["--pipeline", "core"], "", true));
+        event("core", "core");
+        let actual = trap(&mut Command::new(&exe));
+        for key in [
+            "code",
+            "message",
+            "span",
+            "line",
+            "column",
+            "endLine",
+            "endColumn",
+        ] {
+            assert_eq!(actual[key], expected[key], "{body}: {key}");
+        }
+    }
+
+    fs::write(
+        dir.join("packing.shiki"),
+        include_str!("../../../examples/imported-macro/packing.shiki"),
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        include_str!("../../../examples/imported-macro/main.shiki"),
+    )
+    .unwrap();
+    success(build(&["--pipeline", "core"], "", true));
+    event("core", "core");
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"40\n8\n7\n"
+    );
+
+    fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
     let baseline = success(build(&[], "", false));
     assert_eq!(baseline.stdout, b"plain.exe\n");
     let traced = success(build(&[], "", true));
@@ -172,6 +269,14 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
         b"42\n"
+    );
+
+    fs::write(&src, include_str!("selfhost/native_order.shiki")).unwrap();
+    success(build(&[], "core", true));
+    event("core", "core");
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"1\n1\n0\n0\n"
     );
 
     fs::write(&src, "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println(xs.len() + ys.len())\n}").unwrap();
@@ -385,26 +490,137 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         }
     }
 
-    // The host accepts this explicit pair of const arguments. Only now is
-    // Stage 2's SHK-T002 a backend limitation instead of a program error.
-    fs::write(
-        &src,
+    // Run the same source with the reference interpreter and both native routes.
+    let parity = |source: &str, expected: &str| {
+        fs::write(&src, source).unwrap();
+        let reference = success(
+            Command::new(RUST)
+                .current_dir(&dir)
+                .args(["--frontend", "stage0", "run", "plain.shiki"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(reference.stdout, expected.as_bytes(), "{source}");
+        for pipeline in ["auto", "core"] {
+            success(build(&["--pipeline", pipeline], "", true));
+            assert!(event(pipeline, "core")["reason"].is_null());
+            let actual = success(Command::new(&exe).output().unwrap());
+            assert_eq!(actual.stdout, reference.stdout, "{source}");
+            assert_eq!(actual.stderr, reference.stderr, "{source}");
+        }
+    };
+    parity(
+        "struct Label[const N: Nat] { id: Int }\nfn label[const N: Nat](id: Int) -> Label[N] { Label { id } }\nfn main() effects { Console } { println(label[2](2).id); println(label[3](3).id) }",
+        "2\n3\n",
+    );
+    parity(
+        include_str!("selfhost/nat.shiki"),
+        "[1, 2]\n[2, 1]\n[1, 2]\n",
+    );
+    parity(
         "fn foo[const M: Nat, const N: Nat]() {}\nfn main() { foo[1, 2]() }",
-    )
-    .unwrap();
-    let refused = build(&explain, "core", true);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let row = event("core", "unsupported");
-    assert_eq!(row["feature"], "expected a type, found Nat");
-    assert_eq!(row["line"], 2);
-    assert_eq!(row["column"], 17);
-    let refused = build_to(&["--emit", "obj"], "auto", true, "plain-object");
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert_eq!(event("auto", "unsupported")["span"], row["span"]);
-    assert_eq!(fs::read(&object).unwrap(), bytes);
-    success(build(&explain, "auto", true));
-    assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
-    success(Command::new(&exe).output().unwrap());
+        "",
+    );
+    success(build_to(&["--emit", "obj"], "auto", true, "nat.o"));
+    event("auto", "core");
+
+    parity(
+        include_str!("selfhost/coalesce.shiki"),
+        "left\nSome(3)\nleft\nrhs\nSome(7)\nnested\nNone\nnested\nSome(4)\nnested\nrhs\nSome(7)\nSome(None)\n",
+    );
+
+    parity(
+        include_str!("selfhost/patterns.shiki"),
+        "once\n1\n2\n田中\nonce\n2\n雪\nonce\n短\nonce\nother\n",
+    );
+    parity(include_str!("selfhost/guards.shiki"), "(3, 3)\n");
+    parity(
+        include_str!("selfhost/pattern_payload.shiki"),
+        "abc\n🌏\nnone\n",
+    );
+    parity(
+        r#"fn pick(e: Option[Int]) -> Int {
+  match e { Some(n) if { return n } => 1, _ => 2 }
+}
+fn size(s: String) -> Int {
+  match s { "" => 0, text if { return text.len() } => 1, _ => 2 }
+}
+fn main() effects { Console } { println((pick(Some(9)), size("abc"))) }"#,
+        "(9, 3)\n",
+    );
+    parity(
+        r#"fn pick(s: String) -> String {
+  match s { "前置" if false => "wrong", "前" .. rest => rest, _ => "other" }
+}
+fn main() effects { Console } { println(pick("前置")) }"#,
+        "置\n",
+    );
+    parity(
+        include_str!("../../../tests/conformance/scoped-variants.shiki"),
+        include_str!("../../../tests/conformance/scoped-variants.stdout"),
+    );
+
+    for (source, code) in [
+        (
+            "enum E { A(Int), B }\nfn main() effects { Console } { let e = E.B; println(match e { E.A(n) => n }) }",
+            "SHK-M001",
+        ),
+        (
+            "fn f(b: Bool) -> Int { match b {} }\nfn main() effects { Console } { println(f(true)) }",
+            "SHK-M001",
+        ),
+        (
+            r#"fn main() effects { Console } { println(match "foo" { "f" .. x => x }) }"#,
+            "SHK-M001",
+        ),
+        (
+            r#"fn main() effects { Console } { println(match "ab" { "a" => 1, s if s == "b" => 2 }) }"#,
+            "SHK-M001",
+        ),
+        (
+            r#"fn main() effects { Console } { println(Some(2) ?? Some("bad")) }"#,
+            "SHK-T001",
+        ),
+        (
+            "fn foo[const N: Nat]() {}\nfn main() { foo[4294967296]() }",
+            "SHK-T001",
+        ),
+        (
+            "fn foo[const M: Nat, const N: Nat]() {}\nfn main() { foo[1, Int]() }",
+            "SHK-T002",
+        ),
+        (
+            r#"struct P { n: Int }
+fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x" } => 0, _ => 1 }) }"#,
+            "SHK-T001",
+        ),
+    ] {
+        fs::write(&src, source).unwrap();
+        let reference = Command::new(RUST)
+            .current_dir(&dir)
+            .args([
+                "--frontend",
+                "stage0",
+                "run",
+                "plain.shiki",
+                "--format=json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(reference.status.code(), Some(1), "{reference:?}");
+        let expected: Value = serde_json::from_slice(&reference.stderr).unwrap();
+        assert_eq!(expected["code"], code, "{expected}");
+        for pipeline in ["auto", "core"] {
+            let out = build_to(&explain, pipeline, true, "invalid.exe");
+            assert_eq!(out.status.code(), Some(1), "{source}: {out:?}");
+            let actual: Value = serde_json::from_slice(&out.stderr).unwrap();
+            for key in ["code", "span", "line", "column", "endLine", "endColumn"] {
+                assert_eq!(actual[key], expected[key], "{source}: {actual}");
+            }
+            assert!(!trace.exists());
+            assert!(!dir.join("invalid.exe").exists());
+        }
+    }
 
     // Runner validation can fail after the host has accepted a handoff.
     fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Tcp.connect("127.0.0.1:1") }"#).unwrap();
@@ -967,6 +1183,7 @@ fn unified_cli() {
         check_native_routes(&dir, Some(&stage));
     }
     native_listing_profiles(&dir, &stage);
+    assertions::compare(&dir, &stage, false);
     dispatch_regressions(&dir, &stage);
     let run = |exe: &Path, args: &[&str]| {
         Command::new(exe)

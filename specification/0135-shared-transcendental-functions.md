@@ -39,3 +39,32 @@ fn main() effects { Console } {
 ## 試験
 
 `tests/conformance/transcendental-bits.shiki` で、対象の関数を大小・正負・非正規化に近い入力で呼んだ結果と累積和を、インタープリター（`cli.rs`）、ネイティブ・WASM（`backends.rs`）、JavaScript（`javascript.rs`）で照合する。
+
+## Native Core の照合（#585）
+
+Stage 2 の `native_clif.shiki` とホストの `native_codegen/emit/slots.rs` は次の番号を共有する。
+Linux・macOS・Windows のユーザープログラムはすべて `shiki-rt/c/numbers.c` の
+`rt_number` に静的リンクする。コンパイラ自身の字句解析用コールバックはこの経路に入らない。
+
+| F64 | tan | asin | acos | atan | sinh | cosh | tanh | cbrt |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 操作番号 | 95 | 96 | 97 | 98 | 103 | 104 | 105 | 106 |
+| C | fmTan | fmAsin | fmAcos | fmAtan | fmSinh | fmCosh | fmTanh | fmCbrt |
+
+`tan(±∞)` と `|x| > 1` の `asin(x)`・`acos(x)` は正準 NaN
+`0x7ff8000000000000` を返す。無効演算で NaN を生成すると x86-64 と
+AArch64 で符号が異なるため。入力が NaN の場合は従来の伝播を保つ。
+
+標準ビルドと `SHIKI_NATIVE_OPT_ENABLE=simd` の C コンパイルは共通で
+`-std=c99 -O3 -DNDEBUG -DSHIKI_EXPECTED_ABI=3` を使う。分割コンパイル時は
+`-g0 -fno-ident -c` も指定する。Linux は GCC または Clang、macOS は Apple Clang、
+Windows は clang.exe を使い、fast-math は指定しない。`numbers.c` と `simd.c` で
+Clang の `STDC FP_CONTRACT OFF`、GCC の `fp-contract=off` を指定する。
+SIMD スイッチは Cranelift のループ最適化に作用する。明示的な Simd の積和は
+ADR 0328 に従い 2 回丸める。
+
+`native_object` と `selfhost_native` が `tests/selfhost/math_bits.rs` の入力を共有する。
+`tests/selfhost/native_order.shiki` は #605・#613 用の左からの加算と積和の比較例で、
+ホストと Stage 2 でスカラーと内積を照合する。明示的な Simd はホストの prelude を
+使うため、同じ入力を `tests/selfhost/native_order_simd.shiki` でも試す。
+いずれも加算は 1、積和は 0 になる。

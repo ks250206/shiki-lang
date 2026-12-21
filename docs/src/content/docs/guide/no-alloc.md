@@ -123,6 +123,8 @@ fn main() effects { Console } {
 
 `for i in 0..<a.len()` の本体で同じ配列やスライスを `a[i]` と読む場合、範囲を証明できれば VM は重複する境界検査を省きます。比較には `SHIKI_OPT_DISABLE=iterator-fusion`（別名 `fusion`）と `SHIKI_OPT_DISABLE=bounds-check-elim`（別名 `bce`）を個別に使えます。両方を止めるには `SHIKI_OPT_DISABLE=fusion,bce` を指定します。[ADR 0282](https://github.com/ks250206/shiki-lang/blob/main/specification/0282-core-ir-iterator-fusion-and-bounds-check-elimination.md) に適用条件と計測手順があります。
 
+Native JIT と AOT（`shiki build --target native`）も、最終的に検証した Core で同じ証明を関数ごとに計算し直します。証明できた `a[i]` では範囲外の比較と診断用の分岐だけを省き、スライスの基点や要素の幅の扱いは変えません。ループの増分 `i + 1` は、同じ列の長さとの厳密な比較 `i < a.len()` を通った後にだけ実行される場合に限り、オーバーフロー検査を省きます。`0..=a.len()`、負の開始値、別の配列の長さ、文字列のバイト、`view` と要素の更新は従来どおり検査し、`SHK-R007` や `SHK-R001` と位置も変わりません。AOT ではビルド時に `SHIKI_OPT_DISABLE=bce` を指定すると、これらの検査を残したコードを生成します。
+
 ## 局所クロージャの環境を省く
 
 たとえば、関数内で `let scale = fn(x: Int) { x * factor + bias }` を定義し、ループ内で `scale(i)` としてだけ使うとします。Core VM と Native JIT/AOT は、呼び出し先を一意に決められ、捕捉値がすべて `Int`、`Bool`、`Unit` の場合、捕捉時の値を直接引数に渡せます。これにより環境の割り当てを省きます。

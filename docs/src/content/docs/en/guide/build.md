@@ -28,6 +28,12 @@ For native AOT, the system linker combines Cranelift objects with the C99 runtim
 
 [Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) defines how native code owns and closes resources such as file readers. Only the conformance tests use the host archive today. Pure computation and programs using only the v1 computational providers need no host archive.
 
+Stage 2 expands a `pub macro` in its defining module’s scope. Use `p.round_up!(37, 8)` after `import packing as p`, or `round_up!(37, 8)` after `import packing.{round_up}`. You cannot re-export a macro with `pub import`. Changing only a private helper macro in the defining module also invalidates cached builds of its callers.
+
+From the repository root, run `shiki build examples/imported-macro/main.shiki --target native --pipeline core -o round-up`. The resulting program prints `40`, `8` and `7` on separate lines.
+
+Native AOT links the `F64` methods `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh` and `cbrt` directly. They use the same operation order as the interpreter under [ADR 0135](https://github.com/ks250206/shiki-lang/blob/main/specification/0135-shared-transcendental-functions.md).
+
 ### Check which route a build took
 
 ```sh
@@ -36,6 +42,8 @@ SHIKI_PIPELINE_TRACE=routes.jsonl shiki build app.shiki --target native --pipeli
 ```
 
 For native executables and Preview 1 modules, `auto` tries direct output first. Only programs outside the direct emitter’s supported range can trigger the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md). Type errors still fail the build. `core` rejects fallback and `legacy` explicitly selects the runner. For native builds, `--explain` reports the route and `SHIKI_PIPELINE_TRACE` appends a JSON record to the named file.
+
+Native Core specializes functions with explicit `const N: Nat` arguments and keeps distinct tensor dimensions. For `a ?? b`, it evaluates `a` once and runs `b` only for `None`. If both operands have type `Option[Int]`, the result keeps that type. If `a` is `Some(None)` of type `Option[Option[Int]]` and `b` has type `Option[Int]`, the result is `None` and `b` does not run. String prefixes, structs and named enum variants can be matched with guards. A false guard continues at the next arm without evaluating the subject again.
 
 The Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=true)` rejects reachable host calls such as `Fs`, `Http` and `Sql` that the program does not handle itself. Direct Preview 1 output can use granted directories. [Preview 2 and WasmGC](../../reference/targets/) are AOT-only and have no runner fallback.
 
@@ -103,7 +111,9 @@ shiki build app.shiki --target native --pipeline core -o app
 shiki build app.shiki --target native --pipeline core -o app.o
 ```
 
-The JIT and development object generator support checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) Unsupported programs report SHK-B001. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
+The JIT and development object generator support checked Int arithmetic, comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) Unsupported programs report SHK-B001. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
+
+When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 
 Development executables link the C99 runtime from `shiki-rt`. Only the compiler uses Cranelift. Console output requires no Regex or crypto libraries. The linker wrapper and executable startup both check the ABI version. If you see `SHK-B002` reporting an ABI mismatch, rebuild older objects with the same compiler. Pass `--format=json` to the executable for a JSON startup diagnostic. ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))
 

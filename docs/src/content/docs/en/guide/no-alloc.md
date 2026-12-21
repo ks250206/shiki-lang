@@ -123,6 +123,8 @@ For example, Core can evaluate `a.iter().map(fn(x:Int){x}).collect().iter().filt
 
 When the body of `for i in 0..<a.len()` reads `a[i]` from the same array or slice, the VM can skip redundant bounds validation if it proves the range. Compare runs with `SHIKI_OPT_DISABLE=iterator-fusion` (alias `fusion`) or `SHIKI_OPT_DISABLE=bounds-check-elim` (alias `bce`). Use `SHIKI_OPT_DISABLE=fusion,bce` to disable both. [ADR 0282](https://github.com/ks250206/shiki-lang/blob/main/specification/0282-core-ir-iterator-fusion-and-bounds-check-elimination.md) gives the eligibility rules and measurement procedure.
 
+Native JIT and AOT (`shiki build --target native`) recompute the same proof for each function of the final verified Core. A proven `a[i]` omits only the out-of-range comparison and its diagnostic branch. Slice offsets and element widths are handled as before. The loop increment `i + 1` skips its overflow check only when it runs after a strict `i < a.len()` test against the same sequence. Inclusive ranges such as `0..=a.len()`, negative starts, the length of another array, string bytes, `view` and element updates stay checked, with the same `SHK-R007` or `SHK-R001` and location. For AOT, set `SHIKI_OPT_DISABLE=bce` at build time to generate code that keeps these checks.
+
 ## Eliminating local closure environments
 
 Suppose a function defines `let scale = fn(x: Int) { x * factor + bias }` and uses it only as `scale(i)` in a loop. When the target is unique and every capture is an `Int`, `Bool` or `Unit`, the Core VM and native JIT/AOT can pass the values from capture time directly as arguments. This removes the environment allocation.

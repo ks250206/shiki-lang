@@ -64,6 +64,10 @@ name = "jit"
 path = "tests/jit.rs"
 
 [[test]]
+name = "native_bce"
+path = "tests/native_bce.rs"
+
+[[test]]
 name = "selfhost_lexer"
 path = "tests/selfhost_lexer.rs"
 

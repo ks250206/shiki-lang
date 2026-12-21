@@ -1,0 +1,13 @@
+enum Message[T] { Text { rank: Int, text: T }, End }
+fn decode(e: Message[String]) -> String {
+  match e {
+    .Text { text: s @ ("a" .. "b" .. _), rank: 0 } if s == "abc" => s,
+    .Text { text: "" .. rest, .. } => rest,
+    .End => "none",
+  }
+}
+fn main() effects { Console } {
+  println(decode(.Text { text: "abc", rank: 0 }))
+  println(decode(.Text { rank: 1, text: "🌏" }))
+  println(decode(.End))
+}

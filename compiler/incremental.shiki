@@ -49,7 +49,13 @@ pub async fn graph(sources: Array[(String, String)], files: Array[(String, Strin
 
 // Only elide full source blocks of ordinary functions. Retain the whole
 // input for macros or comptime evaluation that could use another body.
-async fn interface(p: ast.Program, source: String) -> String effects { Async, Process } {
+async fn interface(m: resolve.Module, source: String) -> String effects { Async, Process } {
+  // Evaluation has removed the definitions from m.program. Hash the exact
+  // source of their owner, including offsets and private nested helpers.
+  if m.defines_macros {
+    return await request(["key", "macro-source", source])
+  }
+  let p = m.program
   // Leading and trailing comments cannot affect the declaration surface.
   let tokens = p.cst.input.tokens
   let mut first = 0
@@ -60,7 +66,7 @@ async fn interface(p: ast.Program, source: String) -> String effects { Async, Pr
   let start = if first < last { tokens[first].start } else { 0 }
   let end = if first < last { tokens[last - 1].end } else { source.byte_len() }
   let mut parts = ["interface", source, start.to_string(), end.to_string()]
-  if p.macros.is_empty() && !source.contains("comptime") {
+  if !source.contains("comptime") {
     for f in p.functions {
       if f.extern_c || !f.signature.generics.is_empty() || f.body < 0 { continue }
       let s = p.arena[f.body].span
@@ -219,7 +225,7 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
     if name.split("\0")[0] != m.path {
       return infer.check(g)
     }
-    let digest = await interface(m.program, source)
+    let digest = await interface(m, source)
     if digest == "" {
       return infer.check(g)
     }

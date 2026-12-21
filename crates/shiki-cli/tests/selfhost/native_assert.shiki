@@ -1,0 +1,10 @@
+enum State { Empty, Full(Array[Int]) }
+struct Boxed { name: String, item: State }
+fn mark(label: String, n: Int) -> Map[Int, Array[Boxed]] effects { Console } {
+  println(label)
+  Map.new().insert(2, [Boxed { name: "雪", item: State.Full([1, n]) }]).insert(1, [Boxed { name: "A", item: State.Empty }])
+}
+fn main() effects { Console } {
+  assert mark("first", 1) == mark("second", 1)
+  assert mark("left", 2) == mark("right", 3)
+}

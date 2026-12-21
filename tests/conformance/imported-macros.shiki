@@ -1,0 +1,16 @@
+// The selected name and the alias resolve to the same template.
+import std.numeric as num
+import std.numeric.{min_int}
+
+macro bounded(x: Int) -> Int {
+  num.min_int!(x, 10)
+}
+
+fn main() effects { Console } {
+  let left = 12
+  let right = 8
+  println(bounded!(left))
+  println(min_int!(num.min_int!(left, right), 9))
+  println(comptime { num.min_int!(8, -2) })
+  println(left + right)
+}

@@ -40,6 +40,12 @@ fn main() effects { Console } {
 
 [Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) は、ファイルリーダーなどの資源をネイティブコードが所有し、解放する手順を定めます。現在、ホスト用アーカイブを使うのは契約試験だけです。純粋な計算や計算系プロバイダー v1 のみを使うプログラムには、ホスト用アーカイブは不要です。
 
+Stage 2 は `pub macro` を定義元のスコープで展開します。`import packing as p` なら `p.round_up!(37, 8)`、`import packing.{round_up}` なら `round_up!(37, 8)` と呼び出せます。マクロを `pub import` で再公開することはできません。定義元の非公開ヘルパーマクロだけを変更した場合も、次のビルドで呼び出し側が更新されます。
+
+リポジトリのルートで `shiki build examples/imported-macro/main.shiki --target native --pipeline core -o round-up` を実行すると、生成したプログラムは `40`、`8`、`7` を順に出力します。
+
+ネイティブ AOT は `F64` の `tan`・`asin`・`acos`・`atan`・`sinh`・`cosh`・`tanh`・`cbrt` を直接リンクします。これらの関数は [ADR 0135](https://github.com/ks250206/shiki-lang/blob/main/specification/0135-shared-transcendental-functions.md) に従い、インタープリターと同じ演算順で計算します。
+
 ### ビルド経路を確認する
 
 ```sh
@@ -48,6 +54,8 @@ SHIKI_PIPELINE_TRACE=routes.jsonl shiki build square.shiki --target native --pip
 ```
 
 ネイティブ実行ファイルと Preview 1 モジュールでは、既定の `auto` は直接出力を試み、プログラムが直接出力の対応範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。型エラーがあればビルドは失敗します。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。ネイティブビルドでは `--explain` で経路を表示し、`SHIKI_PIPELINE_TRACE` で指定したファイルに JSON を 1 行ずつ追記できます。
+
+ネイティブの Core 経路では、明示した `const N: Nat` 引数ごとに関数を具体化し、異なるテンソルの次元を区別します。`a ?? b` は `a` を一度だけ評価し、`None` のときだけ `b` を評価します。両辺が `Option[Int]` なら結果も `Option[Int]` です。`a` が `Option[Option[Int]]` の `Some(None)` で、`b` が `Option[Int]` なら、`b` を評価せずに `None` を返します。文字列の接頭辞、構造体、名前付きフィールドを持つ列挙型のバリアントにはガード付きパターンが使えます。ガードが偽なら、対象の式を評価し直さずに次の腕へ進みます。
 
 Preview 1 の同梱実行系は `shiki.wasm` です。パッケージ化の前に `check_bundle(wasm=true)` が、プログラム内で処理されずホストに届く `Fs`・`Http`・`Sql` などの呼び出しを拒否します。Preview 1 の直接出力では許可されたディレクトリを使えます。[Preview 2 と WasmGC](../../reference/targets/) は AOT 専用で、実行系の同梱には切り替わりません。
 
@@ -102,7 +110,9 @@ shiki build app.shiki --target native --pipeline core -o app
 shiki build app.shiki --target native --pipeline core -o app.o
 ```
 
-JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` の出力は Cranelift だけが扱います。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
+JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` の出力は Cranelift だけが扱います。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
+
+ネイティブ AOT では、配列・構造体・列挙型・`Map` の比較を含む `assert` が失敗すると、比較式の位置に左右の値を表示します。各値は先頭 80 文字までで、続きがあるときは `...` が付きます。左右の式は左から順に 1 回ずつ評価し、失敗時だけ表示用の文字列を作ります。
 
 開発用の実行ファイルには `shiki-rt` の C99 ランタイムをリンクします。Cranelift はコンパイラだけが使用します。Console 出力には Regex や暗号のライブラリは不要です。リンク前と起動時に ABI の版を照合し、不一致なら `SHK-B002` で停止します。古いオブジェクトは同じコンパイラで再生成してください。起動時の診断も `--format=json` で取得できます。 ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))
 

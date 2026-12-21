@@ -345,3 +345,89 @@ fn cached_imports_preserve_generator_handoff() {
         assert!(log.contains(&format!("{pass} imports dep ")), "{log}");
     }
 }
+
+#[test]
+fn transitive_macro_body_edit_rebuilds_native_core() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lib = "module leaf\nmacro helper(x: Int) -> Int { x + 1 }\n\
+               pub macro inc(x: Int) -> Int { let y = helper!(x); y }\n\
+               pub fn local() -> Int { inc!(1) }\n";
+    fs::write(dir.join("leaf.shiki"), lib).unwrap();
+    fs::write(
+        dir.join("middle.shiki"),
+        "module middle\nimport leaf as a\n\
+        pub macro inc(x: Int) -> Int { a.inc!(x) + 10 }\n\
+        pub fn local() -> Int { a.local() }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("other.shiki"),
+        "module other\npub macro inc(x: Int) -> Int { x * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import middle as m
+import middle.{inc}
+import other as a
+macro helper(x: Int) -> Int { 0 }
+fn trace(x: Int) -> Int effects { Console } { println(x); x }
+fn main() effects { Console } {
+  let y = 3
+  println(m.local())
+  println(m.inc!(trace(y)))
+  println(inc!(a.inc!(y)))
+  println(comptime { m.inc!(2) })
+  println(y)
+}
+"#,
+    )
+    .unwrap();
+    let args = [
+        "build",
+        "main.shiki",
+        "--target",
+        "native",
+        "--pipeline",
+        "core",
+        "-o",
+        "app.exe",
+    ];
+    let exe = dir.join("app.exe");
+    let build = |expected: &[u8], hit: bool| {
+        let route = dir.join("route.jsonl");
+        let _ = fs::remove_file(&route);
+        let log = ok(cmd(dir, &args)
+            .env("SHIKI_PIPELINE_TRACE", &route)
+            .output()
+            .unwrap());
+        let row: serde_json::Value = serde_json::from_slice(&fs::read(route).unwrap()).unwrap();
+        assert_eq!(row["frontend"], "stage2");
+        assert_eq!(row["actualRoute"], "core");
+        assert!(
+            log.contains(if hit {
+                "hit graph build"
+            } else {
+                "miss graph build"
+            }),
+            "{log}"
+        );
+        if !hit {
+            for name in ["@", "middle", "leaf"] {
+                assert!(log.contains(&format!("miss module {name} ")), "{log}");
+            }
+        }
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected);
+        fs::remove_file(&exe).unwrap();
+    };
+    for warm in [false, true] {
+        build(b"2\n3\n14\n17\n13\n3\n", warm);
+    }
+    fs::write(dir.join("leaf.shiki"), lib.replace("x + 1", "x + 2")).unwrap();
+    for warm in [false, true] {
+        build(b"3\n3\n15\n18\n14\n3\n", warm);
+    }
+}

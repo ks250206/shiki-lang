@@ -464,12 +464,18 @@ static double fmCos(double x) {
   }
 }
 
+// Invalid arithmetic generates opposite NaN signs on x86 and AArch64.
+// Preserve propagated NaNs, but fix the bits of a new domain error (ADR 0135).
+static double fmDomainNan(double x) {
+  return isnan(x) ? x + x : fmWords(0x7ff80000, 0);
+}
+
 static double fmTan(double x) {
   const uint32_t ix = fmHi(x) & 0x7fffffff;
   if (ix <= 0x3fe921fb)
     return ix < 0x3e400000 ? x : fmKTan(x, 0, 0);
   if (ix >= 0x7ff00000)
-    return x - x;
+    return fmDomainNan(x);
   FmAngle angle = fmRemPio2(x);
   int n = angle.n;
   double y0 = angle.hi, y1 = angle.lo;
@@ -497,7 +503,7 @@ static double fmAsin(double x) {
   if (ix >= 0x3ff00000) {
     if (((ix - 0x3ff00000) | fmLo(x)) == 0)
       return x * FM_PIO2_HI + fmWords(0x38700000, 0);
-    return 0 / (x - x);
+    return fmDomainNan(x);
   }
   if (ix < 0x3fe00000) {
     if (ix >= 0x00100000 && ix < 0x3e500000)
@@ -524,7 +530,7 @@ static double fmAcos(double x) {
   if (ix >= 0x3ff00000) {
     if (((ix - 0x3ff00000) | fmLo(x)) == 0)
       return (hx >> 31) ? 2 * FM_PIO2_HI + tiny : 0;
-    return 0 / (x - x);
+    return fmDomainNan(x);
   }
   if (ix < 0x3fe00000) {
     if (ix <= 0x3c600000)
