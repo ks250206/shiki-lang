@@ -1127,7 +1127,13 @@ fn portable_unary_bits() {
         .join(",");
     let probe = format!(
         r#"#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
 typedef uint32_t U;
+// numbers.c takes the runtime's counters (#598). These unary ops never touch them.
+typedef struct Counts Counts;
+static void *rt_malloc(Counts *c, size_t n) {{ (void)c; return malloc(n); }}
+static void rt_copy(Counts *c, void *d, const void *s, size_t n) {{ (void)c; memcpy(d, s, n); }}
 #include "numbers.c"
 int main(void) {{
   const uint64_t inputs[] = {{{inputs}}};
@@ -1135,7 +1141,7 @@ int main(void) {{
   for (size_t i = 0; i < sizeof inputs / sizeof *inputs; ++i)
     for (uint64_t sign = 0; sign < 2; ++sign)
       for (size_t j = 0; j < sizeof ops / sizeof *ops; ++j)
-        printf("%" PRIu64 "\n", (uint64_t)user_number(ops[j], inputs[i] | (sign << 63), 0, 0, NULL, 0));
+        printf("%" PRIu64 "\n", (uint64_t)rt_number(NULL, ops[j], inputs[i] | (sign << 63), 0, 0, NULL, 0));
 }}
 "#
     );

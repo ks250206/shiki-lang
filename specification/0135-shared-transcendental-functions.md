@@ -44,7 +44,7 @@ fn main() effects { Console } {
 
 Stage 2 の `native_clif.shiki` とホストの `native_codegen/emit/slots.rs` は次の番号を共有する。
 Linux・macOS・Windows のユーザープログラムはすべて `shiki-rt/c/numbers.c` の
-`user_number` に静的リンクする。コンパイラ自身の字句解析用コールバックはこの経路に入らない。
+`rt_number` に静的リンクする。コンパイラ自身の字句解析用コールバックはこの経路に入らない。
 
 | F64 | tan | asin | acos | atan | sinh | cosh | tanh | cbrt |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
