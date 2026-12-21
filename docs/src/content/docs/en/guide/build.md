@@ -3,7 +3,7 @@ title: Build & Multi-Target Execution
 description: Compile and run Shiki programs on Interpreter, Native AOT, WASI Preview 1 WebAssembly, JavaScript/TypeScript, Browser, Component Model, and FFI targets.
 ---
 
-Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC. The CLI embeds the host archive, WASI reactor and WASI runner at release time. CI extracts the ZIP outside the checkout and checks the resulting binaries against fixed outputs.
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC. The CLI embeds the native v1 computational provider archive, WASI reactor and WASI runner at release time. CI extracts the ZIP outside the checkout and checks the resulting binaries against fixed outputs.
 
 Shiki compiles the same checked source code to multiple targets with identical overflow checks, contract checks, and structured error reporting (`file:line:column: error[CODE]: message`).
 
@@ -25,6 +25,8 @@ The release CLI uses the self-hosted Stage 2 compiler for native builds. For dev
 ```
 
 For native AOT, the system linker combines Cranelift objects with the C99 runtime `shiki-rt`. When a program needs extended standard library providers, the CLI links `libshiki_providers.a` on Unix or `shiki_providers.lib` on MSVC. For direct Preview 1 output it links the `shiki_providers.wasm` reactor into the module as needed. These [prebuilt providers](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md) ship with the CLI. Direct Preview 1 modules require Wasmtime 51+ with GC, function references and exceptions enabled.
+
+[Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) defines how native code owns and closes resources such as file readers. Only the conformance tests use the host archive today. Pure computation and programs using only the v1 computational providers need no host archive.
 
 ### Check which route a build took
 
