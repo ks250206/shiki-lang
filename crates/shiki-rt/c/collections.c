@@ -3,6 +3,38 @@ typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
 static U shiki_provider_v1_packet(const unsigned char *, size_t, ProviderBuffer *);
 #endif
 
+// Prepare a normal indirect call. Keep unrelated operations visible while
+// forwarding, even when the selected binding is below another handler.
+// Action 2 always runs before the caller takes its success or unwind edge.
+U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) {
+  Evidence **head = &f->chunk->effects;
+  Slot *callee = &f->slots[s->dst];
+  if (action == 2) {
+    if (e->masked) e->masked->busy = 0;
+    else {
+      assert(*head == e);
+      *head = e->next;
+    }
+    memset(callee, 0, sizeof(*callee));
+    return 0;
+  }
+  assert(!callee->owner);
+  if (action == 0) {
+    *e = (Evidence){*head, NULL, &f->slots[s->ids[1]], (U)s->imm, 0};
+    *head = e;
+    *callee = f->slots[s->ids[0]];
+  } else {
+    Evidence *h = *head;
+    while (h && (h->busy || h->operation != (U)s->imm)) h = h->next;
+    if (!h) return report(ctx, s, 11, (const char *)(s->ids + s->n));
+    h->busy = 1;
+    e->masked = h;
+    *callee = *h->handler;
+  }
+  callee->borrowed = 1;
+  return 0;
+}
+
 Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
                       Counts *counts, const Site *params) {
   size_t n = (size_t)params->imm;
@@ -27,6 +59,8 @@ Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
         chunk->next = fresh;
       next = fresh;
     }
+    // A reused segment must inherit the current dynamic scope anew.
+    next->effects = chunk ? chunk->effects : NULL;
     chunk = next;
   }
   Frame *f = (Frame *)((char *)chunk->data + chunk->used);
@@ -575,7 +609,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       if (k > d)
         d = k;
     }
-    if (op == RECORD && !strcmp(data, "@WgSet"))
+    if (op == RECORD && !strcmp(data, "$Cell"))
+      d = 0;
+    else if (op == RECORD && !strcmp(data, "@WgSet"))
       d = 1;
     else if (op != DYN && !tree && !(op == VARIANT && !strcmp(data, "@result")))
       ++d;
@@ -747,6 +783,25 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->owner = h;
     out->ptr = h->fields;
     out->u.len = n;
+    return 0;
+  }
+  // ADR 0148. A shared cell is opaque to the value printer. Only the
+  // pure update callback owns the payload between take and write-back.
+  case 124: case 125: case 126: {
+    assert(a.kind == RECORD && a.owner && a.owner->len == 1);
+    Slot *value = a.owner->fields;
+    if (op == 125) {
+      Slot next = retain(f, b);
+      release(f, value);
+      *value = next;
+      a.owner->tag = 0;
+      *out = zero;
+    } else {
+      if (a.owner->tag)
+        return report(ctx, s, 9, "the Cell lost its value when an earlier update callback failed");
+      *out = op == 126 ? take(value) : retain(f, *value);
+      a.owner->tag = op == 126;
+    }
     return 0;
   }
   case 19: {

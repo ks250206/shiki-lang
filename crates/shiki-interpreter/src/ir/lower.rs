@@ -2105,6 +2105,9 @@ impl<'a> Builder<'a, '_> {
                 Some(d) if self.ids.contains_key(&d) => {
                     self.lift(span, closure::Source::Item(self.ids[&d]))?
                 }
+                Some(_) if let Some(op) = self.operation_id(n.span) => {
+                    self.lift(span, closure::Source::Operation(op))?
+                }
                 None if self.ensures && n.text == "result" => H::ResultValue,
                 _ if self.checked.constructor_tag(n.span).is_some()
                     && !self.checked.is_variant_ctor_value(n.span) =>
@@ -4429,7 +4432,7 @@ fn assigns(e: &ast::Expr) -> bool {
 /// Builtin methods that are one intrinsic of the receiver and arguments.
 fn intrinsic_method(receiver: &IrTy, name: &str, arity: usize) -> Option<N> {
     Some(match (receiver, name, arity) {
-        (IrTy::F32, "to_string", 0) => N::ValueText,
+        (IrTy::Int | IrTy::F32, "to_string", 0) => N::ValueText,
         (IrTy::F32, "is_nan", 0) => N::F64IsNan,
         (IrTy::F32, "is_finite", 0) => N::F64IsFinite,
         (IrTy::F32 | IrTy::F64, "is_infinite", 0) => N::F64IsInfinite,

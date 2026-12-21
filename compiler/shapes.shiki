@@ -11,6 +11,7 @@ pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub
 
 fn key(t: Ty) -> String {
   match t {
+    Ty.TyCell(_) => "$Cell",
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
     Ty.TyIter(_) => "<prelude>.WgIter",
@@ -42,7 +43,11 @@ pub fn host_operations() -> Array[(String, String)] {
 
 pub fn imports(table: Table) -> Array[(String, String)] {
   if table.native_user {
-    return [("Console", "Cli.exit")]
+    let base = [("Console", "Cli.exit")]
+    if table.operations.contains_key("$cell.get") {
+      return base.concat([("State", "$cell.get"), ("State", "$cell.set"), ("State", "$cell.take")])
+    }
+    return base
   }
   let ops = host_operations()
   if table.wasi { ops.concat([("FileSystem", "Fs.create_dir"), ("Clock", "Clock.now_millis"), ("Environment", "Env.get"), ("Random", "Random.bytes"), ("Process", "Process.exit"), ("FileSystem", "Fs.remove"), ("Network", "Http.get"), ("Network", "Http.post"), ("Network", "Http.request"), ("Network", "Tcp.exchange"), ("Network", "Dns.resolve"), ("Network", "Udp.bind"), ("Network", "Udp.send_to"), ("Network", "Udp.recv_from"), ("Network", "Udp.close")]) } else { ops }
@@ -167,6 +172,9 @@ pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
+  if name == "$Cell" && table.bootstrap {
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]) })
+  }
   // std.csv.Reader carries this opaque handle even when only the pure
   // column parsers are reachable. This does not enable file operations.
   if name == "CsvRecords" || (table.bootstrap && name == "UdpSocket") {

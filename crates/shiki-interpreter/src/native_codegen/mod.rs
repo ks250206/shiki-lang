@@ -144,6 +144,19 @@ pub const COMPILER_HOST: &[&str] = &[
     "Clock.monotonic_nanos",
 ];
 
+// ADR 0148. The host-operation wire format has no polymorphic signature.
+// Validate the private slots before emitting a mutable access. Only data
+// payloads can be stored, so a cell can never own itself through a closure.
+fn cell_data(t: &IrTy) -> bool {
+    match t {
+        IrTy::Int | IrTy::String | IrTy::Bool | IrTy::Char | IrTy::Unit | IrTy::F64 | IrTy::F32 => {
+            true
+        }
+        IrTy::Array(item) => cell_data(item),
+        _ => false,
+    }
+}
+
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
@@ -156,12 +169,30 @@ fn check_with(
         if s.effects.tail.is_some()
             || s.effects.operations.iter().any(|op| {
                 let name = program.program().operations[op.0].item.name.as_str();
-                !(ir::CONSOLE.contains(&name)
+                !(program.program().operations[op.0].signature.is_some()
+                    || matches!(name, "$cell.get" | "$cell.set" | "$cell.take")
+                    || ir::CONSOLE.contains(&name)
                     || name == "Cli.exit"
                     || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
             return Err(reject(s.item.span, "native effect"));
+        }
+        let mut cells = BTreeMap::new();
+        if s.effects.operations.iter().any(|op| {
+            program.program().operations[op.0]
+                .item
+                .name
+                .starts_with("$cell.")
+        }) {
+            for b in &f.blocks {
+                cells.extend(
+                    b.params
+                        .iter()
+                        .chain(b.instructions.iter().map(|i| &i.result))
+                        .map(|d| (d.id, &d.ty)),
+                );
+            }
         }
         for b in &f.blocks {
             for d in b
@@ -175,12 +206,38 @@ fn check_with(
             }
             for i in &b.instructions {
                 match &i.op {
-                    Op::Call { .. } => count += 1,
+                    Op::Call { .. } | Op::Handle(..) => count += 1,
+                    Op::Perform(op, _)
+                        if program.program().operations[op.0].signature.is_some() =>
+                    {
+                        count += 1
+                    }
                     Op::Perform(op, _)
                         if bootstrap
                             && COMPILER_HOST.contains(
                                 &program.program().operations[op.0].item.name.as_str(),
                             ) => {}
+                    Op::Perform(op, args)
+                        if program.program().operations[op.0]
+                            .item
+                            .name
+                            .starts_with("$cell.") =>
+                    {
+                        let valid = args.first().and_then(|v| cells.get(v)).is_some_and(|t| {
+                            let IrTy::Adt(id, ts) = t else { return false };
+                            let adt = &program.program().adts[id.0];
+                            adt.item.name == "$Cell" && ts.len() == 1 && cell_data(&ts[0])
+                                && matches!(&adt.shape, ir::Shape::Record(fields) if fields.len() == 1 && fields[0].ty == IrTy::Param(ir::TypeParamId(0)))
+                                && match program.program().operations[op.0].item.name.as_str() {
+                                    "$cell.set" => args.len() == 2 && cells[&args[1]] == &ts[0] && i.result.ty == IrTy::Unit,
+                                    "$cell.get" | "$cell.take" => args.len() == 1 && i.result.ty == ts[0],
+                                    _ => false,
+                                }
+                        });
+                        if !valid {
+                            return Err(reject(i.result.span, "native Cell payload"));
+                        }
+                    }
                     Op::Perform(op, args)
                         if program.program().operations[op.0].item.name == "Cli.exit"
                             && args.len() == 1 => {}

@@ -165,6 +165,12 @@ static int show(Sink *file, Slot root) {
     }
     Cursor *c = &stack[top];
     Slot v = c->v;
+    if (v.kind == RECORD && !strcmp(v.owner->descriptor, "$Cell")) {
+      put_string("<Cell>", file);
+      if (!top) break;
+      --top;
+      continue;
+    }
     int width = tree_width(v);
     if (width) {
       if (!c->i) put_string(width == 2 ? "Map{" : "Set{", file);

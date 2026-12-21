@@ -14,6 +14,7 @@ pub(in crate::native_codegen) use scalar::scalar_calls;
 
 pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Error> {
     for name in [
+        "shiki_rt_effect",
         "shiki_rt_frame",
         "shiki_rt_finish",
         "shiki_rt_word",
@@ -580,7 +581,8 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::TrapText, _) => 45,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrBytes, _) => 46,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrFromBytes, _) => 47,
-            Op::Intrinsic(..) | Op::Handle(..) => {
+            Op::Handle(..) => unreachable!("indirect body call"),
+            Op::Intrinsic(..) => {
                 return Err(crate::native_codegen::Error::Unsupported(ir::Unsupported {
                     span: i.result.span,
                     feature: "native operation",
@@ -704,6 +706,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 imm = i64::from(step.args.first() == Some(&Action::Move(*source)));
                 if matches!(i.op, Op::Push(..)) { 18 } else { 17 }
             }
+            Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.get" => 124,
+            Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.set" => 125,
+            Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.take" => 126,
             Op::Perform(k, _)
                 if p.operations[k.0].item.name == "Cli.exit"
                     && self.body.m.get_name("shiki_host_v1_perform").is_none() =>
@@ -852,8 +857,29 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().return_(&[entered]);
         body.b.switch_to_block(ok);
     }
-    let size = plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1)
-        + f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0);
+    let values = plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1);
+    let staging = f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0);
+    // Calls never overlap within a single activation. Reserve one scratch
+    // closure before the edge staging area and one scoped evidence record.
+    let evidence = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| match i.op {
+            Op::Handle(..) => true,
+            Op::Perform(id, _) => p.operations[id.0].signature.is_some(),
+            _ => false,
+        })
+        .then(|| {
+            let slot = body.b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                32,
+                3,
+            ));
+            body.b.ins().stack_addr(ptr, slot, 0)
+        });
+    let scratch = ValueId(values);
+    let size = values + usize::from(evidence.is_some()) + staging;
     let params: Vec<_> = f.blocks[0].params.iter().map(|d| d.id).collect();
     // Verified entry borrows (ADR 0287). The frame elides the retain only
     // when the call site also passes that argument as a caller-pinned Borrow.
@@ -1009,7 +1035,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.define(d.id, value);
                 continue;
             }
-            if let Op::Call { target, args, .. } = &inst.op {
+            let effect = match inst.op {
+                Op::Handle(id, ..) => Some((id, false)),
+                Op::Perform(id, _) if p.operations[id.0].signature.is_some() => Some((id, true)),
+                _ => None,
+            };
+            if effect.is_some() || matches!(inst.op, Op::Call { .. }) {
                 if !wrapper {
                     let caller = s.body.number(out.frames.len());
                     out.frames.push(Frame {
@@ -1022,7 +1053,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         .ins()
                         .store(MemFlagsData::new(), caller, ctx, offset);
                 }
-                if let Callee::Direct(id) = target
+                if let Op::Call {
+                    target: Callee::Direct(id),
+                    args,
+                    ..
+                } = &inst.op
                     && s.body.rt.scalar_calls[id.0]
                 {
                     let value = s.scalar_call(out.functions[id.0], args, d.id, failure, wrapper);
@@ -1031,12 +1066,36 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
             }
             debug_assert!(!scalar, "frameless operation needs a slot");
-            let args = ir::seq::operands(&inst.op);
+            let mut args = ir::seq::operands(&inst.op);
             let update = s.dense_update(inst, step);
             if update.is_none() {
                 s.sync(&args);
             }
-            let code = if let Op::Call { target, .. } = &inst.op {
+            let mut scope = None;
+            let target = if let Some((id, perform)) = effect {
+                let record = evidence.unwrap();
+                let message = format!("unhandled operation {}", p.operations[id.0].item.name);
+                let site =
+                    s.body
+                        .site(d.span, scratch.0, id.0 as i64, &args, message.as_bytes())?;
+                let action = s.body.number(usize::from(perform));
+                let status = s
+                    .body
+                    .helper("shiki_rt_effect", &[ctx, local, site, record, action])
+                    .unwrap();
+                s.check(status, failure);
+                scope = Some((site, record));
+                if !perform {
+                    args.clear();
+                }
+                args.insert(0, scratch);
+                Some(&Callee::Closure(scratch))
+            } else if let Op::Call { target, .. } = &inst.op {
+                Some(target)
+            } else {
+                None
+            };
+            let code = if let Some(target) = target {
                 // Per-argument caller transfer: 0 retains, 1 moves the slot
                 // (only its last occurrence), 2 is a Borrow pinned by the
                 // caller for the whole call. The dispatch pin precedes the
@@ -1045,20 +1104,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .args
                     .iter()
                     .skip(usize::from(matches!(target, Callee::Dyn { .. })));
-                let moves: Vec<u8> = args
-                    .iter()
-                    .map(|v| {
-                        if plan.values[v].mode(false) != abi::PassMode::Own {
-                            return 0;
-                        }
-                        match actions.next() {
-                            Some(Action::Move(w)) if w == v => 1,
-                            Some(Action::Borrow(w)) if w == v => 2,
-                            Some(Action::Retain(w)) if w == v => 0,
-                            _ => unreachable!("verified call transfer"),
-                        }
-                    })
-                    .collect();
+                // Evidence calls pin the operands in the caller. The callee
+                // retains its own arguments, including the borrowed closure.
+                let moves: Vec<u8> = if scope.is_some() {
+                    vec![0; args.len()]
+                } else {
+                    args.iter()
+                        .map(|v| {
+                            if plan.values[v].mode(false) != abi::PassMode::Own {
+                                return 0;
+                            }
+                            match actions.next() {
+                                Some(Action::Move(w)) if w == v => 1,
+                                Some(Action::Borrow(w)) if w == v => 2,
+                                Some(Action::Retain(w)) if w == v => 0,
+                                _ => unreachable!("verified call transfer"),
+                            }
+                        })
+                        .collect()
+                };
                 let spec = s.body.site(
                     d.span,
                     d.id.0,
@@ -1119,7 +1183,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             callee = b.ins().select(hit, address, callee);
                         }
                         let ready = b.create_block();
-                        b.ins().brif(callee, ready, &[], failure, &[]);
+                        // A verified closure always has a table entry. Even
+                        // a failed lookup must first restore dynamic scope.
+                        if let Some((site, record)) = scope {
+                            let bad = b.create_block();
+                            b.ins().brif(callee, ready, &[], bad, &[]);
+                            b.switch_to_block(bad);
+                            let restore = s.body.number(2);
+                            s.body
+                                .helper("shiki_rt_effect", &[ctx, local, site, record, restore]);
+                            s.body.b.ins().jump(failure, &[]);
+                        } else {
+                            b.ins().brif(callee, ready, &[], failure, &[]);
+                        }
+                        let b = &mut s.body.b;
                         b.switch_to_block(ready);
                         if table.is_some() {
                             callee = b.ins().load(ptr, MemFlagsData::new(), callee, 0);
@@ -1128,6 +1205,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         b.inst_results(call)[0]
                     }
                 };
+                if let Some((site, record)) = scope {
+                    let restore = s.body.number(2);
+                    s.body
+                        .helper("shiki_rt_effect", &[ctx, local, site, record, restore]);
+                }
                 if !wrapper {
                     s.body
                         .b

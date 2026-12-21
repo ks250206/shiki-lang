@@ -183,7 +183,11 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
             "Console.print" | "Console.println" | "Console.eprintln" | "Cli.exit"
         );
         let allowed = native_codegen::COMPILER_HOST.contains(&name);
-        if !(console || name == "$dbg" || host.is_some() && allowed) {
+        // User operations have a checked signature and dispatch only to
+        // scoped closures. Never authorize a compiler import by name alone.
+        let user = op.signature.is_some() && !allowed && !console && !name.starts_with('$');
+        let cell = matches!(name, "$cell.get" | "$cell.set" | "$cell.take");
+        if !(user || cell || console || name == "$dbg" || host.is_some() && allowed) {
             location(op.item.span);
             return Err((3, format!("unsupported operation: {name}")));
         }

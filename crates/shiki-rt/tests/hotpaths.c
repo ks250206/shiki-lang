@@ -79,6 +79,42 @@ static void dense_arrays(Context *ctx, Frame *f, U kind) {
   free(s);
 }
 
+// Force a segment boundary and reuse it under different bindings.
+static void effects(Context *ctx, Frame *root) {
+  Site *site = calloc(1, sizeof(Site) + 2 * sizeof(U));
+  assert(site);
+  site->n = 2;
+  site->ids[1] = 1;
+  site->imm = 42;
+  site->dst = 2;
+  Site params = {.imm = 20000};
+  for (int pass = 0; pass < 2; pass++) {
+    Evidence outer, inner, mask, forward;
+    root->slots[1] = text(root, "outer");
+    assert(!shiki_rt_effect(ctx, root, site, &outer, 0));
+    Frame *f = shiki_rt_frame(ctx, root, NULL, root->counts, &params);
+    assert(f && f->chunk != root->chunk);
+    f->slots[1] = text(f, "inner");
+    assert(!shiki_rt_effect(ctx, f, site, &inner, 0));
+    site->dst = 3;
+    assert(!shiki_rt_effect(ctx, f, site, &mask, 1));
+    assert(f->slots[3].owner == f->slots[1].owner && f->slots[3].borrowed);
+    site->dst = 4;
+    assert(!shiki_rt_effect(ctx, f, site, &forward, 1));
+    assert(f->slots[4].owner == root->slots[1].owner);
+    assert(!shiki_rt_effect(ctx, f, site, &forward, 2));
+    site->dst = 3;
+    assert(!shiki_rt_effect(ctx, f, site, &mask, 2));
+    site->dst = 2;
+    assert(!shiki_rt_effect(ctx, f, site, &inner, 2));
+    shiki_rt_finish(f, root, NULL, NULL, UINT32_MAX, 0);
+    assert(!shiki_rt_effect(ctx, root, site, &outer, 2));
+    assert(!root->chunk->effects);
+    release(root, &root->slots[1]);
+  }
+  free(site);
+}
+
 int main(void) {
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
@@ -93,6 +129,7 @@ int main(void) {
   Counts counts = {0};
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  effects(&ctx, root);
   dense_arrays(&ctx, root, INTEGER);
   dense_arrays(&ctx, root, BOOLEAN);
   Slot *r = root->slots;

@@ -29,6 +29,7 @@ fn main() {
         for suffix in [
             "version",
             "check_abi",
+            "effect",
             "frame",
             "finish",
             "word",
