@@ -50,7 +50,21 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
     }
   }
   match cx.p.types.get(hir.key(at)) {
-    Some(t) => Ok(types.substitute(t, cx.names, cx.args)),
+    Some(t) => {
+      let ty = types.substitute(t, cx.names, cx.args)
+      // Named variants use the same source span for their constructor
+      // and hidden payload record, whose fields have a distinct layout.
+      if let Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, _, n, _)) = cx.arena[id].kind {
+        if n.text.contains("@") {
+          if let Some(q) = resolve.type_name(cx.p.g, cx.p.functions[cx.source].home, n.text) {
+            if cx.p.g.records.contains_key(q) {
+              return Ok(types.Ty.TyNamed(q, types.parts(ty)))
+            }
+          }
+        }
+      }
+      Ok(ty)
+    },
     None => Err(hir.reject(at, "missing type")),
   }
 }
@@ -1432,6 +1446,18 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if cx.p.table.native_user && n.text == "Csv.records" {
+    if let Some(i) = cx.p.by_name.get("std.csv.native_records") {
+      let f = cx.p.functions[i]
+      let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, at)?
+      return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+    }
+  }
+  if cx.p.table.native_user && n.text == "Cell.new" {
+    if let types.Ty.TyCell(_) = result {
+      return emit(cx, s, at, ty, Op.Perform(cx.p.table.operations.get("Cell.new").unwrap(), vs))
+    }
+  }
   if ir.scientific(n.text).is_some() {
     return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
   }
@@ -1547,6 +1573,12 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   }
   if cx.p.table.ids.contains_key("<prelude>.WgOr") && target.is_none() {
     if let Some((owner, member)) = n.text.split_once(".") {
+      if cx.p.table.native_user && owner == "BinaryHeap" && (member == "min_by_key" || member == "max_by_key") {
+        let worker = cx.arena[id].children.last().unwrap()
+        if let types.Ty.TyFn(_, types.Ty.TyInt, _) = inferred(cx, worker)? {
+          return prelude_call(cx, s, id, cx.arena[id].children, "binaryheap_" + member, vs)
+        }
+      }
       if ["Map", "Set", "Array", "Char", "String", "Int"].contains(owner) {
         return prelude_call(cx, s, id, cx.arena[id].children, owner.to_lower() + "_" + member, vs)
       }
@@ -1994,7 +2026,29 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
     captures = captures.push(ty)
   }
   let child = Context { result, posts: [], ..cx }
-  let (next, v) = if lambda { expr(child, s, body_id)? } else { emit(child, s, at, result, Op.Call(ir.Callee.Direct(info.target), args, row))? }
+  let (next, v) = if info.target == -2 {
+    let block = cx.arena[body_id]
+    if block.children.len() != 1 {
+      return Err(hir.reject(at, "Task.all expects one direct worker call"))
+    }
+    // The sequential prelude accepts a pure callback. Host operations,
+    // stateful tasks and nested combinators require a scheduler.
+    let task = cx.arena[block.children[0]]
+    let worker = match task.kind {
+      Syntax.Expr(ExprKind.Call(n)) => n,
+      _ => return Err(hir.reject(at, "Task.all worker")),
+    }
+    let decl = cx.p.defs.get(hir.key(hir.span(cx.file, worker.span)))
+    let source = match cx.p.by_decl.get(decl.unwrap_or(-1)) {
+      Some(source) => source,
+      None => return Err(hir.reject(at, "Task.all worker " + worker.text)),
+    }
+    let f = cx.p.functions[source]
+    if !f.asynchronous || !mono.row(cx.p, f, at)?.operations.is_empty() {
+      return Err(hir.reject(at, "effectful Task.all worker"))
+    }
+    awaited(child, s, body_id, block.children[0])?
+  } else if lambda { expr(child, s, body_id)? } else { emit(child, s, at, result, Op.Call(ir.Callee.Direct(info.target), args, row))? }
   let end = leave(child, next, extent, v)?
   let name = if lambda { "<closure>" } else { "<function item>" }
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name, span: at }, params, result, row }
@@ -2055,25 +2109,45 @@ fn aggregate_fields(cx: Context, k: ExprKind, t: Ty, at: ir.Span) -> Result[Arra
 }
 
 // The checker admits async invocations only in task position. In this
-// profile a task must be the direct child of await, never a combinator.
+// profile a task must be the direct child of await or an ordered
+// Task.all worker. Other combinators still require the scheduler.
 fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
   let at = site(cx, id)
   let call = cx.arena[child]
   let n = match call.kind {
     Syntax.Expr(ExprKind.Call(name)) => name,
+    Syntax.Expr(ExprKind.Method(_)) if cx.p.table.native_user => return expr(cx, initial, child),
     _ => return Err(hir.reject(at, "non-sequential await")),
+  }
+  if n.text.starts_with("Task.") && n.text != "Task.all" {
+    return Err(hir.reject(at, "async operation " + n.text))
   }
   let mut s = initial
   let mut args: Array[Int] = []
   let mut ts: Array[types.Ty] = []
   for arg in call.children {
-    let (next, v) = expr(cx, s, arg)?
+    let (next, v) = if n.text == "Task.all" && args.len() == 2 && cx.p.table.native_user {
+      match cx.arena[arg].kind {
+        Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) => lift(cx, s, arg, -2)?,
+        _ => expr(cx, s, arg)?,
+      }
+    } else { expr(cx, s, arg)? }
     s = next
     args = args.push(v)
     ts = ts.push(inferred(cx, arg)?)
   }
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
+  if cx.p.table.native_user && n.text == "Task.all" {
+    if let types.Ty.TyFn(_, _, row) = ts[2] {
+      for label in row.labels {
+        if label != "Async" {
+          return Err(hir.reject(at, "effectful Task.all worker"))
+        }
+      }
+    }
+    return prelude_apply(cx, s, at, "task_all", ts, args, result)
+  }
   let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
   for i in 0..<cx.p.roots {
     let f = cx.p.functions[i]
@@ -2193,6 +2267,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
               return library_number(cx, initial, at, w, x)
             }
           }
+        }
+        if n.text == "F64.PI" || n.text == "F64.E" {
+          return literal(initial, at, lexer.Literal.Float(if n.text == "F64.PI" { 3.141592653589793 } else { 2.718281828459045 }))
         }
         if let Some(limit) = comptime.float_limit(n.text) {
           return literal(initial, at, lexer.Literal.Float(limit))
@@ -2394,6 +2471,19 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let name = if xs == types.Ty.TyArray(types.Ty.TyF64) { "complex_real_fft" } else { "complex_f32_fft" }
       let (s, half) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(n.text == "rfft")))
       return prelude_apply(cx, s, at, name, [xs, types.Ty.TyBool], vs.push(half), inferred(cx, id)?)
+    },
+    ExprKind.Method(n) if cx.p.table.native_user && types.head(inferred(cx, c[0])?) == "Cell" => {
+      let item = match inferred(cx, c[0])? {
+        types.Ty.TyCell(x) => mono.close(cx.p, x, at)?,
+        _ => return dispatch(cx, s, inferred(cx, c[0])?, n.text, vs, t, at),
+      }
+      let ops = cx.p.table.operations
+      if n.text == "update" {
+        let (s, old) = emit(cx, s, at, item, Op.Perform(ops.get("Cell.take").unwrap(), [vs[0]]))?
+        let (s, value) = emit(cx, s, at, item, Op.Call(ir.Callee.Closure(vs[1]), [old], ir.pure()))?
+        return emit(cx, s, at, t, Op.Perform(ops.get("Cell.set").unwrap(), [vs[0], value]))
+      }
+      Op.Perform(ops.get("Cell." + n.text).unwrap(), vs)
     },
     ExprKind.Method(n) if inferred(cx, c[0])? == units.complex(types.Ty.TyF64) => match n.text {
       "real" => Op.Field(vs[0], 0),

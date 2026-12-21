@@ -847,7 +847,7 @@ pub fn array_insert[T](xs: Array[T], i: Int, x: T) -> WgOr[Array[T]] {
   if i < 0 || i > n {
     index_error(i, n + 1)
   } else {
-    WgOk(range_of(xs, 0, i).push(x).concat(range_of(xs, i, n)))
+    WgOk(array_concat(range_of(xs, 0, i).push(x), range_of(xs, i, n)))
   }
 }
 
@@ -880,6 +880,17 @@ pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool) -> Array[T] {
     if f(x) { out = out.push(x) }
   }
   out
+}
+
+// Ordered Task.all for sequential workers. A trap unwinds the partially
+// collected array and no subsequent worker starts.
+pub fn task_all[T, U](xs: Array[T], limit: Int, worker: fn(T) -> U) -> WgOr[Array[U]] {
+  if limit < 1 || limit > 32 {
+    return WgFail("SHK-R005 Task.all limit must be 1..32")
+  }
+  let mut out: Array[U] = []
+  for x in xs { out = out.push(worker(x)) }
+  WgOk(out)
 }
 
 pub fn array_filled[T](n: Int, x: T) -> WgOr[Array[T]] {
@@ -2224,4 +2235,111 @@ pub fn array_from_fn[T](n: Int, f: fn(Int) -> T) -> WgOr[Array[T]] {
     for i in 0..<n { out = out.push(f(i)) }
     WgOk(out)
   }
+}
+
+// Split arithmetic into limbs so intermediate operations remain in the
+// checked signed range, even when the result wraps modulo 2^64.
+pub fn int_wrapping_add(a: Int, b: Int) -> Int {
+  let low = (a & 4294967295) + (b & 4294967295)
+  let high = intrinsic_int_shr(a, 32) + intrinsic_int_shr(b, 32) + intrinsic_int_shr(low, 32)
+  intrinsic_int_shl(high, 32) | (low & 4294967295)
+}
+
+pub fn int_wrapping_neg(a: Int) -> Int { int_wrapping_add(a ^ -1, 1) }
+
+pub fn int_wrapping_sub(a: Int, b: Int) -> Int { int_wrapping_add(a, int_wrapping_neg(b)) }
+
+pub fn int_wrapping_mul(a: Int, b: Int) -> Int {
+  let x = a & 2147483647
+  let y = b & 2147483647
+  let u = intrinsic_int_shr(a, 31) & 2147483647
+  let v = intrinsic_int_shr(b, 31) & 2147483647
+  let high = u * v + (x & 3) * intrinsic_int_shr(b, 62) + (y & 3) * intrinsic_int_shr(a, 62)
+  let mid = intrinsic_int_shl(x * v + y * u, 31)
+  int_wrapping_add(int_wrapping_add(x * y, mid), intrinsic_int_shl(high, 62))
+}
+
+pub fn array_swap[T](xs: Array[T], i: Int, j: Int) -> Array[T] {
+  let mut out = xs
+  out[i] = xs[j]
+  out[j] = xs[i]
+  out
+}
+
+pub fn array_flatten[T](xs: Array[Array[T]]) -> Array[T] {
+  let mut out: Array[T] = []
+  for row in xs {
+    for item in row { out = out.push(item) }
+  }
+  out
+}
+
+pub fn iter_collect_string(it: WgIter[Char]) -> String {
+  let mut text = ""
+  for c in iter_collect(it) { text += char_to_string(c) }
+  text
+}
+
+pub fn array_binary_search_by_key[T, K](xs: Array[T], x: K, key: fn(T) -> K) -> Result[Int, Int] {
+  let mut lo = 0
+  let mut hi = xs.len()
+  let mut hit = false
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    let cmp = intrinsic_value_cmp(key(xs[mid]), x)
+    if cmp < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+      hit = cmp == 0
+    }
+  }
+  if hit { Ok(lo) } else { Err(lo) }
+}
+
+pub fn array_binary_search[T](xs: Array[T], x: T) -> Result[Int, Int] {
+  array_binary_search_by_key(xs, x, fn(v: T) { v })
+}
+
+// Keyed heaps evaluate the key once per push. Equal keys remain in FIFO
+// order, including when the original heap is subsequently reused.
+pub struct WgKeyHeap[T] {
+  min: Bool,
+  key: fn(T) -> Int,
+  items: Array[(Int, T)],
+}
+
+pub fn binaryheap_min_by_key[T](key: fn(T) -> Int) -> WgKeyHeap[T] {
+  WgKeyHeap { min: true, key, items: [] }
+}
+
+pub fn binaryheap_max_by_key[T](key: fn(T) -> Int) -> WgKeyHeap[T] {
+  WgKeyHeap { min: false, key, items: [] }
+}
+
+pub fn binaryheap_len[T](h: WgKeyHeap[T]) -> Int { h.items.len() }
+
+pub fn binaryheap_is_empty[T](h: WgKeyHeap[T]) -> Bool { h.items.len() == 0 }
+
+pub fn binaryheap_push[T](h: WgKeyHeap[T], x: T) -> WgOr[WgKeyHeap[T]] {
+  if !intrinsic_value_nests(x) { return nested(x, h) }
+  let key = h.key
+  let k = key(x)
+  let mut lo = 0
+  let mut hi = h.items.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    let m = h.items[mid].0
+    if (h.min && m <= k) || (!h.min && m >= k) { lo = mid + 1 } else { hi = mid }
+  }
+  WgOk(WgKeyHeap { min: h.min, key, items: insert_at(h.items, lo, (k, x)) })
+}
+
+pub fn binaryheap_pop[T](h: WgKeyHeap[T]) -> Option[(T, WgKeyHeap[T])] {
+  let n = h.items.len()
+  if n == 0 { None } else { Some((h.items[0].1, WgKeyHeap { min: h.min, key: h.key, items: range_of(h.items, 1, n) })) }
+}
+
+pub fn binaryheap_peek[T](h: WgKeyHeap[T]) -> Option[T] {
+  if h.items.len() == 0 { None } else { Some(h.items[0].1) }
 }

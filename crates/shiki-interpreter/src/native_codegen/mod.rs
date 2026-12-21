@@ -164,6 +164,11 @@ pub const USER_HOST: &[&str] = &[
     "Fs.exists",
     "Io.read",
     "Io.close",
+    "Cell.new",
+    "Cell.get",
+    "Cell.set",
+    "Cell.replace",
+    "Cell.take",
 ];
 
 fn uses_user_host(core: &ir::Program<ir::core::Function>) -> bool {
@@ -218,6 +223,50 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
     }
 }
 
+// State operations are polymorphic. Validate the payload against the
+// concrete handle before allowing C to return a slot of that type.
+fn cell_signature(
+    core: &ir::Program<ir::core::Function>,
+    f: &ir::core::Function,
+    name: &str,
+    args: &[ir::ValueId],
+    ty: &IrTy,
+) -> bool {
+    let operand = |i: usize| {
+        let id = args.get(i)?;
+        f.blocks
+            .iter()
+            .flat_map(|b| {
+                b.params
+                    .iter()
+                    .chain(b.instructions.iter().map(|i| &i.result))
+            })
+            .find(|d| d.id == *id)
+            .map(|d| &d.ty)
+    };
+    let handle = if name == "Cell.new" {
+        Some(ty)
+    } else {
+        operand(0)
+    };
+    let Some(IrTy::Adt(id, ts)) = handle else {
+        return false;
+    };
+    let [item] = ts.as_slice() else { return false };
+    let adt = &core.adts[id.0];
+    if adt.item.name != "@host::Cell" || !matches!(&adt.shape, ir::Shape::Record(fs) if fs.len()==1)
+    {
+        return false;
+    }
+    match name {
+        "Cell.new" => args.len() == 1 && operand(0) == Some(item),
+        "Cell.get" | "Cell.take" => args.len() == 1 && ty == item,
+        "Cell.set" => args.len() == 2 && operand(1) == Some(item) && *ty == IrTy::Unit,
+        "Cell.replace" => args.len() == 2 && operand(1) == Some(item) && ty == item,
+        _ => false,
+    }
+}
+
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
@@ -263,9 +312,12 @@ fn check_with(
                             ) =>
                     {
                         let name = &program.program().operations[op.0].item.name;
-                        if !user_host
-                            || !host_result(program.program(), name, args.len(), &i.result.ty)
-                        {
+                        let valid = if name.starts_with("Cell.") {
+                            cell_signature(program.program(), f, name, args, &i.result.ty)
+                        } else {
+                            host_result(program.program(), name, args.len(), &i.result.ty)
+                        };
+                        if !user_host || !valid {
                             return Err(reject(i.result.span, "native host operation"));
                         }
                     }

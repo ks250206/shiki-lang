@@ -14,6 +14,8 @@ fn key(t: Ty) -> String {
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
     Ty.TyIter(_) => "<prelude>.WgIter",
+    Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
+    Ty.TyCell(_) => "@host::Cell",
     Ty.TyOption(_) => "Option",
     Ty.TyResult(_, _) => "Result",
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
@@ -45,7 +47,9 @@ pub fn user_operations() -> Array[(String, String)] {
     ("Clock", "Clock.monotonic_nanos"), ("Clock", "Clock.now_millis"),
     ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.read_bytes"),
     ("FileSystem", "Fs.open_reader"), ("FileSystem", "Fs.exists"),
-    ("FileSystem", "Io.read"), ("FileSystem", "Io.close")]
+    ("FileSystem", "Io.read"), ("FileSystem", "Io.close"),
+    ("State", "Cell.new"), ("State", "Cell.get"), ("State", "Cell.take"),
+    ("State", "Cell.set"), ("State", "Cell.replace")]
 }
 
 pub fn imports(table: Table) -> Array[(String, String)] {
@@ -175,6 +179,9 @@ pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
+  if name == "@host::Cell" {
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]) })
+  }
   // std.csv.Reader carries this opaque handle even when only the pure
   // column parsers are reachable. This does not enable file operations.
   if name == "@host::FileReader" || name == "@host::CsvRecords" || (table.bootstrap && name == "UdpSocket") {
@@ -267,7 +274,7 @@ pub fn collect(bootstrap: Bool, library: Bool, g: resolve.Globals, order: Array[
   }
   // Exported types can be used only in a nested payload. The expression
   // table need not mention them (for example an identity on an enum).
-  if library {
+  if library || bootstrap {
     let mut seen: Set[String] = Set.new()
     while seen.len() < table.ids.len() {
       for name in table.ids {

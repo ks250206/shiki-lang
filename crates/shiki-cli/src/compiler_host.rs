@@ -128,6 +128,26 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.exact" => include_str!("providers/exact.shiki"),
         "std.hash" => include_str!("providers/hash.shiki"),
         "std.image" => include_str!("providers/image.shiki"),
+        "std.csv" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                format!(
+                    "{}{}",
+                    shiki_interpreter::standard_module("std.csv").unwrap(),
+                    include_str!("providers/csv.shiki")
+                )
+            })
+        }
+        "std.serde" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let base = shiki_interpreter::standard_module("std.serde")
+                    .unwrap()
+                    .replace("Json.parse_value(text)", "native_parse(text)")
+                    .replace("Json.encode(s)", "native_encode(s)");
+                format!("{base}{}", include_str!("providers/serde.shiki"))
+            })
+        }
         "std.regex" => include_str!("providers/regex.shiki"),
         "std.time" => include_str!("providers/time.shiki"),
         "std.wire" => include_str!("providers/wire.shiki"),

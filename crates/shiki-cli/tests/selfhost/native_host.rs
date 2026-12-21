@@ -57,6 +57,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
 
 pub fn check(dir: &Path, src: &Path, exe: &Path, build: impl Fn()) {
     user_records(dir, src, exe, &build);
+    state_and_workers(dir, src, exe, &build);
     let program = r#"async fn bench_ms(work: fn() -> Unit) -> Result[Unit, String] effects { Async, Clock } {
   let start = await Clock.monotonic_nanos()?
   work()
@@ -256,6 +257,105 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, FileSys
         };
         assert!(
             count("alloc_count=") != 0 && count("alloc_count=") == count("free_count="),
+            "{stderr}"
+        );
+    }
+}
+
+fn state_and_workers(dir: &Path, src: &Path, exe: &Path, build: &impl Fn()) {
+    let program = r#"import std.csv as csvlib
+struct Entry { name: String, count: Option[Int] }
+enum Chain { End, Link(Chain) }
+fn deep() effects { State } {
+  let c = Cell.new(Chain.End)
+  for i in 0..<100001 { c.set(Chain.Link(c.get())) }
+}
+trait Worker {
+  async fn run(self: Self, n: Int) -> Int effects { Async }
+}
+struct Offset { delta: Int }
+impl Worker for Offset {
+  async fn run(self: Self, n: Int) -> Int effects { Async } { self.delta + n }
+}
+async fn apply[T: Worker](w: T, n: Int) -> Int effects { Async } { await w.run(n) }
+async fn divide(x: Int, n: Int) -> Int effects { Async } { x / n }
+async fn checked(x: Int) -> Result[Int, String] effects { Async } {
+  if x == 0 { Err("zero") } else { Ok(6 / x) }
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, State } {
+  let c = Cell.new(["a"])
+  let alias = c
+  let saved = alias.get()
+  c.set(["b"])
+  alias.update(fn(xs: Array[String]) { xs.push("c") })
+  println(c.replace(["d"]))
+  println(alias.get())
+  println(saved)
+  println(c)
+  let input = await Cli.args()?
+  if !input.is_empty() {
+    if input[0] == "deep" { deep() }
+    if input[0] == "update" { c.update(fn(xs: Array[String]) { assert false; xs }) }
+    let n = input[0].to_int().unwrap()
+    defer { println("clean") }
+    println(await Task.all([3, 0, 1], n, fn(x: Int) { divide(6, x) }))
+    return Ok(())
+  }
+  let k = await apply(Offset { delta: 3 }, 9)
+  println(await Task.all([2, 3, 4], 2, fn(x: Int) { divide(k, x) }))
+  println(await Task.all([3, 0, 2], 2, fn(x: Int) { checked(x) }))
+  let data: Array[Entry] = Json.decode_lenient("[{\"name\":\"a\",\"extra\":1},{\"name\":\"b\",\"count\":2}]")?
+  println(Json.encode_declared(data)?)
+  println(Json.encode(data)?)
+  let strict: Result[Entry, String] = Json.decode("{\"name\":\"x\",\"extra\":true}")
+  println(strict.is_err())
+  println(Csv.records("\"a,b\",,\"\"\r\n\"c\"\"d\",e,f", csvlib.options())?)
+  Ok(())
+}"#;
+    fs::write(src, program).unwrap();
+    let mut interpreter = Command::new(RUST);
+    interpreter.current_dir(dir).arg("run").arg(src).args([
+        "--frontend",
+        "stage0",
+        "--target",
+        "interpreter",
+    ]);
+    let expected = success(interpreter.output().unwrap());
+    build();
+    let out = success(Command::new(exe).output().unwrap());
+    assert_eq!(out.stdout, expected.stdout);
+    for (limit, code) in [
+        ("deep", "SHK-R005"),
+        ("update", "SHK-R003"),
+        ("0", "SHK-R005"),
+        ("33", "SHK-R005"),
+        ("2", "SHK-R002"),
+    ] {
+        let trap = Command::new(exe)
+            .args(["--", limit])
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .output()
+            .unwrap();
+        assert!(!trap.status.success());
+        let stderr = String::from_utf8(trap.stderr).unwrap();
+        assert!(stderr.contains(code), "{stderr}");
+        if limit == "2" {
+            // The worker trap aborts the batch and unwinds the caller once.
+            assert_eq!(
+                trap.stdout,
+                b"[\"b\", \"c\"]\n[\"d\"]\n[\"a\"]\n<Cell>\nclean\n"
+            );
+        }
+        let count = |prefix| {
+            stderr
+                .split_whitespace()
+                .find_map(|x| x.strip_prefix(prefix))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert!(
+            count("alloc_count=") > 0 && count("alloc_count=") == count("free_count="),
             "{stderr}"
         );
     }

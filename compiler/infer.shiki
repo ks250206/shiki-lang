@@ -1625,6 +1625,11 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
   }
+  if n.text == "Csv.records" && st.g.records.contains_key("std.csv.Options") {
+    let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
+    let params = [Ty.TyString, Ty.TyNamed("std.csv.Options", [])]
+    return apply(st, n, types.function(params, Ty.TyResult(Ty.TyArray(cells), Ty.TyString)), args, false)
+  }
   if n.text == "Csv.record_at" && st.g.records.contains_key("std.csv.Options") {
     let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
     let next = Ty.TyOption(types.tuple([cells, Ty.TyInt]))
@@ -3520,7 +3525,10 @@ fn task(st: St, v: Int) -> Out {
             if block_node.children.is_empty() {
               return Err(fail(st, block_node.span, "SHK-E002", message))
             }
-            let (inner, out) = task(inner, block_node.children[block_node.children.len() - 1])?
+            let last = block_node.children[block_node.children.len() - 1]
+            let (inner, out) = task(inner, last)?
+            let inner = note(inner, loc(st, st.arena[last].span), out)
+            let inner = note(inner, loc(st, block_node.span), out)
             let next = St { locals: st.locals, closures: st.closures, ..inner }
             let next = match result { Some(r) => unify_at(next, resolve.lower(st.g, st.m, st.generics, r)?, out, block_node.span)?, None => next }
             let ty = Ty.TyFn([item], out, Row { callback: true, ..types.pure() })
@@ -3813,6 +3821,9 @@ fn contains_sync_handle(g: Globals, t: Ty) -> Bool {
   while i < pending.len() {
     let item = pending[i]
     i += 1
+    if let Ty.TyCell(_) = item {
+      return true
+    }
     pending = pending.concat(types.parts(item))
     if let Ty.TyNamed(q, _) = item {
       if seen.contains(q) { continue }
@@ -5172,6 +5183,11 @@ fn codec_params(st: St) -> Array[String] {
 }
 
 fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
+  if let Ty.TyCell(item) = t {
+    if !transferable(st, item, "Send", [], false) {
+      return Err(resolve.problem("SHK-T007", l, "a Cell holds data only; " + types.show(item) + " does not implement Send"))
+    }
+  }
   if let Ty.TyNamed(q, args) = t {
     if q == "Soa" && args.len() == 1 { resolve.soa_row(st.g, l, args[0])? }
   }

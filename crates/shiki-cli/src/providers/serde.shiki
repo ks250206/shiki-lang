@@ -1,0 +1,204 @@
+// Bounded RFC 8259 parser for std.serde.Value. Keep integer tokens
+// distinct from floating point tokens and reject duplicate fields.
+fn slice(a: Array[Char], start: Int, end: Int) -> String {
+  let mut s = ""
+  for i in start..<end { s += a[i].to_string() }
+  s
+}
+
+fn space(a: Array[Char], start: Int) -> Int {
+  let mut i = start
+  while i < a.len() && [' ', '\r', '\n', '\t'].contains(a[i]) { i += 1 }
+  i
+}
+
+fn hex(a: Array[Char], start: Int) -> Option[Int] {
+  let mut n = 0
+  for i in start..<start + 4 {
+    let c = a.get(i)?.to_int()
+    n = n * 16 + if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else {
+      return None
+    }
+  }
+  Some(n)
+}
+
+fn quoted(a: Array[Char], start: Int) -> Option[(String, Int)] {
+  if a.get(start)? != '"' {
+    return None
+  }
+  let mut i = start + 1
+  let mut s = ""
+  while i < a.len() {
+    let c = a[i]
+    i += 1
+    if c == '"' {
+      return Some((s, i))
+    }
+    if c.to_int() < 32 {
+      return None
+    }
+    if c != '\\' { s += c.to_string();
+      continue
+    }
+    let e = a.get(i)?
+    i += 1
+    if e == 'u' {
+      let mut n = hex(a, i)?
+      i += 4
+      if n >= 55296 && n < 56320 {
+        if a.get(i)? != '\\' || a.get(i + 1)? != 'u' {
+          return None
+        }
+        let low = hex(a, i + 2)?
+        if low < 56320 || low > 57343 {
+          return None
+        }
+        n = 65536 + (n - 55296) * 1024 + low - 56320
+        i += 6
+      }
+      s += Char.from_int(n)?.to_string()
+    } else {
+      s += match e {
+        '"' | '\\' | '/' => e.to_string(),
+        'b' => Char.from_int(8)?.to_string(),
+        'f' => Char.from_int(12)?.to_string(),
+        'n' => "\n", 'r' => "\r", 't' => "\t",
+        _ => return None,
+      }
+    }
+  }
+  None
+}
+
+fn digits(a: Array[Char], start: Int) -> Option[Int] {
+  let mut i = start
+  while i < a.len() && a[i] >= '0' && a[i] <= '9' { i += 1 }
+  if i == start { None } else { Some(i) }
+}
+
+fn read(a: Array[Char], start: Int, depth: Int, remaining: Int) -> Option[(Value, Int, Int)] {
+  if depth > 64 || remaining == 0 {
+    return None
+  }
+  let mut budget = remaining - 1
+  let first = space(a, start)
+  let c = a.get(first)?
+  if c == '"' {
+    let (s, end) = quoted(a, first)?
+    return Some((Value.Text(s), end, budget))
+  }
+  if c == '[' || c == '{' {
+    if depth == 64 {
+      return None
+    }
+    let mut fields: Array[(String, Value)] = []
+    let mut items: Array[Value] = []
+    let close = if c == '[' { ']' } else { '}' }
+    let mut i = space(a, first + 1)
+    if a.get(i)? != close {
+      loop {
+        let mut key = ""
+        if c == '{' {
+          let (k, end) = quoted(a, i)?
+          key = k
+          if fields.iter().any(fn(p: (String, Value)) { p.0 == k }) {
+            return None
+          }
+          i = space(a, end)
+          if a.get(i)? != ':' {
+            return None
+          }
+          i += 1
+        }
+        let (v, next, left) = read(a, i, depth + 1, budget)?
+        budget = left
+        if c == '{' { fields = fields.push((key, v)) } else { items = items.push(v) }
+        i = space(a, next)
+        if a.get(i)? == close { break }
+        if a[i] != ',' {
+          return None
+        }
+        i = space(a, i + 1)
+      }
+    }
+    return Some((if c == '{' { Value.Object(fields) } else { Value.List(items) }, i + 1, budget))
+  }
+  for word in ["true", "false", "null"] {
+    let end = first + word.len()
+    if end <= a.len() && slice(a, first, end) == word {
+      return Some((if word == "null" { Value.Null } else { Value.Bool(word == "true") }, end, budget))
+    }
+  }
+  let mut i = if c == '-' { first + 1 } else { first }
+  i = if a.get(i)? == '0' { i + 1 } else { digits(a, i)? }
+  if a.get(i) == Some('.') { i = digits(a, i + 1)? }
+  if a.get(i) == Some('E') || a.get(i) == Some('e') {
+    i += 1
+    if a.get(i)? == '+' || a[i] == '-' { i += 1 }
+    i = digits(a, i)?
+  }
+  let token = slice(a, first, i)
+  if let Some(n) = token.to_int() {
+    return Some((Value.Int(n), i, budget))
+  }
+  let x = token.to_f64()?
+  if !x.is_finite() {
+    return None
+  }
+  Some((Value.Float(x), i, budget))
+}
+
+fn native_parse(text: String) -> Result[Value, String] {
+  if text.byte_len() > 16777216 {
+    return Err("input exceeds 16 MiB")
+  }
+  let a: Array[Char] = text.chars().collect()
+  if let Some((v, end, _)) = read(a, 0, 0, 1048576) {
+    if space(a, end) == a.len() {
+      return Ok(v)
+    }
+  }
+  Err("invalid JSON")
+}
+
+pub fn native_quote(text: String) -> String {
+  let mut chunks: Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  // char_byte_indices lowers to a streaming UTF-8 cursor. String ranges
+  // take scalar indices, so keep a separate counter for non-ASCII runs.
+  for (byte, c) in text.char_byte_indices() {
+    let n = c.to_int()
+    if n < 32 || c == '"' || c == '\\' {
+      let escaped = match n {
+        8 => "\\b", 9 => "\\t", 10 => "\\n", 12 => "\\f", 13 => "\\r",
+        34 => "\\\"", 92 => "\\\\",
+        _ => {
+          let hex = "0123456789abcdef"
+          "\\u00" + hex[n / 16..<n / 16 + 1] + hex[n % 16..<n % 16 + 1]
+        },
+      }
+      if start < i { chunks = chunks.push(text[start..<i]) }
+      chunks = chunks.push(escaped)
+      start = i + 1
+      if byte + 1 == text.byte_len() {
+        return "\"" + chunks.join("") + "\""
+      }
+    }
+    i += 1
+  }
+  if chunks.is_empty() {
+    return "\"" + text + "\""
+  }
+  "\"" + chunks.push(text[start..<i]).join("") + "\""
+}
+
+fn native_encode(s: String) -> Result[String, String] { Ok(native_quote(s)) }
+
+pub fn native_float(x: F64) -> Result[String, String] {
+  if !x.is_finite() {
+    return Err("expected finite number or boolean")
+  }
+  Ok(float_json(x))
+}
