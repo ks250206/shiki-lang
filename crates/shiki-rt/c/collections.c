@@ -833,7 +833,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       }
     }
     return tensor_kernel(ctx, f, s, data, out, a, b);
-  case 108: exit(x >= 0 && x <= 255 ? (int)x : 1);
 #ifdef SHIKI_PROVIDERS
   case 107: {
     extern void shiki_provider_v1_free(ProviderBuffer *);

@@ -22,6 +22,7 @@ import link
 import lexer
 import lower
 import native_clif
+import native_formats
 import parser
 import resolve
 import types
@@ -333,7 +334,7 @@ async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } 
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  d.code == "SHK-B001" && (d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
+  d.code == "SHK-B001" && (d.message == "unsupported Core prelude task_all" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 
 fn position(text: String, offset: Int) -> (Int, Int) {
@@ -783,10 +784,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let replay = saved.starts_with("host\0")
   let cached = if replay { saved.split_once("\0").unwrap().1 } else { saved }
   let mut translated = false
+  let mut bound = pkg.sources
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
       Ok((checked, normalized)) => {
         if !device { translated = await prepare_host(pkg.sources, normalized)? }
+        bound = normalized
         if backend == "jit" && action == "run" {
           if let Some(main) = async_sm.async_main(checked) {
             if let Ok(program) = async_sm.specialize(checked, main) {
@@ -834,6 +837,23 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") || out == entry {
     return Err("SHK-B002 refusing source or ambiguous output path")
+  }
+  let mut pkg = pkg
+  let mut checked = checked
+  if native && checked.is_some() && bound.iter().any(fn(x: (String, String)) { x.1.contains("Json.") }) {
+    let mut sources = native_formats.specialize(checked.unwrap(), bound)
+    if sources != bound {
+      let mut files = pkg.files
+      if !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
+        let lib = ("std.serde", await Fs.read_text("\0provider:std.serde")?)
+        sources = sources.push(lib)
+        files = files.push(lib)
+      }
+      for i in 0..<sources.len() { files[i] = (files[i].0, sources[i].1) }
+      let c = check.check_package(sources).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })?
+      checked = Some(c)
+      pkg = Package { sources, files, parsed: Map.new(), ..pkg }
+    }
   }
   // Inspect type arguments too, e.g. a direct fft().is_ok() only
   // exposes Complex under Result[Array[...], String].

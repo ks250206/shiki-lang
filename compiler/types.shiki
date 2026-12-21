@@ -89,7 +89,7 @@ pub fn show(t: Ty) -> String {
     Ty.TyParam(n) => n.replace("$", ""),
     Ty.TyNamed(n, args) => {
       if args.is_empty() {
-        n
+        n.strip_prefix("@host::").unwrap_or(n)
       } else if n == TUPLE {
         "(" + show_list(args) + ")"
       } else {
@@ -535,6 +535,9 @@ pub fn named(name: String, args: Array[Ty]) -> Ty {
       "Char" => Ty.TyChar,
       "String" => Ty.TyString,
       "StrView" => Ty.TyStrView,
+      // Host signatures use the same internal identity as builtin annotations.
+      // An entry-module declaration can use the unqualified spelling.
+      "FileReader" | "CsvRecords" => Ty.TyNamed("@host::" + name, []),
       "F16" => Ty.TyNarrow(name),
       "BF16" => Ty.TyNarrow(name),
       "F32" => Ty.TyNarrow(name),

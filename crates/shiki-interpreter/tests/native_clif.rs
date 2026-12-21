@@ -408,3 +408,54 @@ fn mixed_scalar_loop_has_no_value_word_or_edge_relocations() {
         assert!(!refs.contains(&redundant), "{refs:?}");
     }
 }
+
+#[test]
+fn standalone_host_imports_are_separate_from_bootstrap() {
+    let ast = parse("fn main() -> Result[Int, String] effects { Console } { Ok(1) }").unwrap();
+    let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+    let op = ir::EffectOpId(0);
+    core.operations[0].item.name = "Clock.monotonic_nanos".into();
+    let block = &mut core.functions[0].blocks[0];
+    let site = block
+        .instructions
+        .iter_mut()
+        .find(|i| matches!(i.op, Op::Variant(..)))
+        .unwrap();
+    site.op = Op::Perform(op, vec![]);
+    let object = |program: &ir::Program<ir::core::Function>, bootstrap| {
+        native_codegen::bridge_object(
+            &ir::verify(program).unwrap(),
+            |_, _| Ok(vec![0; 16]),
+            None,
+            bootstrap,
+            false,
+        )
+    };
+    for (bootstrap, expected, forbidden) in [
+        (false, "shiki_rt_perform", "shiki_host_v1_perform"),
+        (true, "shiki_host_v1_perform", "shiki_rt_perform"),
+    ] {
+        let bytes = object(&core, bootstrap).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let imports = |name: &str| {
+            file.symbols().any(|sym| {
+                sym.is_undefined() && sym.name().is_ok_and(|s| s.trim_start_matches('_') == name)
+            })
+        };
+        assert!(imports(expected));
+        assert!(!imports(forbidden));
+    }
+    // An untyped import must not be allowed to write an Array into an Int.
+    for name in [
+        "Cli.args",
+        "Process.spawn",
+        "Fs.write_text",
+        "shiki_emit_v1",
+    ] {
+        core.operations[0].item.name = name.into();
+        assert!(matches!(
+            object(&core, false),
+            Err(native_codegen::Error::Unsupported(_))
+        ));
+    }
+}
