@@ -1002,7 +1002,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       return Ok(())
     }
     plan = if bootstrap && emit != "clif" { "" } else {
-      match native_clif.describe(program, bootstrap) {
+      match native_clif.describe(program, bootstrap, emit == "clif") {
         Ok(value) => value,
         Err(d) => {
           if native {
