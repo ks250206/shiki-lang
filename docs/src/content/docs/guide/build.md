@@ -40,6 +40,10 @@ fn main() effects { Console } {
 
 [Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) は、ファイルリーダーなどの資源をネイティブコードが所有し、解放する手順を定めます。現在、ホスト用アーカイブを使うのは契約試験だけです。純粋な計算や計算系プロバイダー v1 のみを使うプログラムには、ホスト用アーカイブは不要です。
 
+Stage 2 は `pub macro` を定義元のスコープで展開します。`import packing as p` なら `p.round_up!(37, 8)`、`import packing.{round_up}` なら `round_up!(37, 8)` と呼び出せます。マクロを `pub import` で再公開することはできません。定義元の非公開ヘルパーマクロだけを変更した場合も、次のビルドで呼び出し側が更新されます。
+
+リポジトリのルートで `shiki build examples/imported-macro/main.shiki --target native --pipeline core -o round-up` を実行すると、生成したプログラムは `40`、`8`、`7` を順に出力します。
+
 ### ビルド経路を確認する
 
 ```sh

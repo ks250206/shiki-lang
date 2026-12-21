@@ -25,6 +25,7 @@ struct Input {
   statics: Set[String],
   declared: Set[String],
   aliases: Set[String],
+  selected: Map[String, String],
   locals: Set[String],
   shared: Set[String],
   contextual_records: Set[String],
@@ -174,7 +175,7 @@ fn prepare(l: Lexed) -> Input {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  Input { concrete: true, source: l.source, ts, w, close, open, errors, payloads, positional, statics, declared, aliases, locals: Set.new(), shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
+  Input { concrete: true, source: l.source, ts, w, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", owner_args: [], breaks }
 }
 
 fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
@@ -1374,6 +1375,11 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     special = if i < b && p.w[i] == "(" { "Call " + p.w[a + 1] } else { "Implicit" }
   }
   if (i == a + 1 && p.ts[a].kind == Kind.Ident && !lexer.is_reserved(w) || special == "Implicit") && i < b {
+    if i + 3 < b && p.w[i] == "." && p.w[i + 2] == "!" && p.w[i + 3] == "(" && !p.aliases.contains(w) {
+      let member = p.w[i + 1]
+      let msg = "'" + w + "' is not an imported module; add `import " + w + "` to call " + w + "." + member + "!(...), or `import " + w + ".{" + member + "}` to call " + member + "!(...)"
+      return Parsed { nodes: [late(p, "SHK-N001", a, i, msg)], pos: b }
+    }
     let path = qualified(p, a, b)
     let after = index(p, path.span.end)
     // Keep receiver arguments as the same annotation children as method arguments.
@@ -3638,7 +3644,10 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
     "If" => ExprKind.If,
     "Array" => ExprKind.Array,
     "Tuple" => ExprKind.Tuple,
-    "MacroCall" => ExprKind.MacroCall(qualified(p, a, b)),
+    "MacroCall" => {
+      let n = qualified(p, a, b)
+      ExprKind.MacroCall(Name { text: p.selected.get(n.text).unwrap_or(n.text), ..n })
+    },
     "Record" => {
       let open = until(p, a, b, ["{"])
       let spread = until(p, open + 1, b - 1, [".."])
@@ -4665,7 +4674,7 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
   let initial = prepare(l)
   let tree = checked(inspect_input(l, initial))?
   let shared = shared_tags(initial, tree.nodes)
-  let p = Input { concrete: false, shared, ..initial }
+  let mut p = Input { concrete: false, shared, ..initial }
   let mut module_name: Option[String] = None
   let first = nl(p, 0)
   if p.w[first] == "module" {
@@ -4701,7 +4710,14 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
     let params = generics(p, a + 1)
     let after = if p.w[a + 1] == "[" { p.close[a + 1] + 1 } else { a + 1 }
     match n.kind {
-      "Import" => { imports = imports.push(import_item(p, a, b, visibility)) },
+      "Import" => {
+        let item = import_item(p, a, b, visibility)
+        // Selected macro calls use the hidden alias, retaining the written span.
+        for member in item.names {
+          p.selected = p.selected.insert(member.text, item.alias.text + "::" + member.text)
+        }
+        imports = imports.push(item)
+      },
       "TypeAlias" if after + 1 < b => {
         aliases = aliases.push(ast.TypeAlias { name: key, generics: params, target: ty(p, after + 1, b), visibility })
       },
@@ -4717,6 +4733,9 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
         arena = arena.push(Expr { span: s, kind: Syntax.Expr(ExprKind.Unit), children: [] })
       },
       "Function" | "Macro" | "Effect" => {
+        if n.kind == "Macro" && p.selected.contains_key(key.text) {
+          return Err(Diagnostic { code: "SHK-N002", start: key.span.start, end: key.span.end, message: "'" + key.text + "' is imported or declared twice" })
+        }
         let m = method(l, p, h, b, arena)?
         arena = m.arena
         if n.kind == "Effect" { operations = operations.push(m.signature) }

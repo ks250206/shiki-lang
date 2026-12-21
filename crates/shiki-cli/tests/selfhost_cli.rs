@@ -81,7 +81,6 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     let trace = dir.join("trace.jsonl");
     let src = dir.join("plain.shiki");
     let exe = dir.join("plain.exe");
-    fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
     let build_to = |extra: &[&str], pipeline: &str, traced: bool, output: &str| {
         let _ = fs::remove_file(&trace);
         let mut c = Command::new(RUST);
@@ -114,6 +113,41 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         assert_eq!(row["target"], "native");
         row
     };
+    // The checker must reject a macro re-export at the selected name.
+    fs::write(
+        dir.join("dep.shiki"),
+        "pub macro inc(x: Int) -> Int { x + 1 }",
+    )
+    .unwrap();
+    let entry = "pub import dep.{inc}\nfn main() {}";
+    fs::write(&src, entry).unwrap();
+    let failure = build(&["--pipeline", "core", "--format=json"], "", true);
+    assert!(!failure.status.success());
+    let d: Value = serde_json::from_slice(&failure.stderr).unwrap();
+    let expected =
+        shiki_syntax::load(entry, |_, _| fs::read_to_string(dir.join("dep.shiki"))).unwrap_err();
+    assert_eq!(d["code"], expected.code);
+    assert_eq!(d["message"], expected.message);
+    assert_eq!(d["span"]["file"], "plain.shiki");
+    assert_eq!(d["span"]["startByte"], expected.span.start);
+    assert_eq!(d["span"]["endByte"], expected.span.end);
+    assert!(!trace.exists());
+
+    fs::write(
+        &src,
+        include_str!("../../../tests/conformance/imported-macros.shiki"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        success(build(&["--pipeline", "core"], "", true));
+        event("core", "core");
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            include_bytes!("../../../tests/conformance/imported-macros.stdout")
+        );
+        fs::remove_file(&exe).unwrap();
+    }
+    fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
     let baseline = success(build(&[], "", false));
     assert_eq!(baseline.stdout, b"plain.exe\n");
     let traced = success(build(&[], "", true));

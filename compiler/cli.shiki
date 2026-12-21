@@ -288,7 +288,7 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   // the bootstrap checker cannot yet model. The host rechecks the whole
   // package before compiling it or considering a runner.
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002"
-  if d.code == "SHK-I002" && (d.message.contains("imported macros") || d.message.contains("imported constants")) { host = true }
+  if d.code == "SHK-I002" && d.message.contains("imported constants") { host = true }
   if !host {
     return false
   }

@@ -28,6 +28,10 @@ For native AOT, the system linker combines Cranelift objects with the C99 runtim
 
 [Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) defines how native code owns and closes resources such as file readers. Only the conformance tests use the host archive today. Pure computation and programs using only the v1 computational providers need no host archive.
 
+Stage 2 expands a `pub macro` in its defining module’s scope. Use `p.round_up!(37, 8)` after `import packing as p`, or `round_up!(37, 8)` after `import packing.{round_up}`. You cannot re-export a macro with `pub import`. Changing only a private helper macro in the defining module also invalidates cached builds of its callers.
+
+From the repository root, run `shiki build examples/imported-macro/main.shiki --target native --pipeline core -o round-up`. The resulting program prints `40`, `8` and `7` on separate lines.
+
 ### Check which route a build took
 
 ```sh

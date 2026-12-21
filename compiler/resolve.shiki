@@ -71,6 +71,7 @@ pub struct Module {
   // What precedes the names of its declarations: `path.`, or nothing.
   pub prefix: String,
   pub program: Program,
+  pub defines_macros: Bool,
   // Import aliases (`fmt`, and `%lexer` of `import lexer.{...}`) and the
   // names imported one by one, each with its module path.
   pub aliases: Map[String, String],
@@ -122,6 +123,8 @@ pub struct Globals {
 // ------------------------------------------------------------- loading
 
 struct Loader {
+  libraries: Map[String, comptime.Library],
+  external: Set[String],
   parsed: Map[String, Program],
   constants: Map[String, Map[String, comptime.Constant]],
   sources: Array[(String, String)],
@@ -259,6 +262,9 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
     }
     if !l.ids.contains_key(imp.path) {
+      if l.active.len() >= 64 {
+        return Err(problem("SHK-I003", site, "import depth limit exceeded"))
+      }
       // A dependency submodule has a package-local header and a qualified
       // import path. Keep both in the loader key, preserving source bytes.
       let mut local = imp.path
@@ -292,8 +298,12 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   // A module exports only its own constants and explicit public re-exports.
   let mut imports: Map[String, Option[comptime.Constant]] = Map.new()
   let mut exports: Map[String, comptime.Constant] = Map.new()
+  let mut libraries: Map[String, comptime.Library] = Map.new()
+  let mut external: Set[String] = Set.new()
   for imp in program.imports {
     let dep = module_at(l, l.ids.get(imp.path).unwrap())
+    libraries = libraries.insert(imp.alias.text, l.libraries.get(imp.path).unwrap())
+    if l.external.contains(imp.path) { external = external.insert(imp.alias.text) }
     let constants = l.constants.get(imp.path).unwrap()
     for (name, value) in constants.iter() {
       let visibility = dep.values.get(name)
@@ -308,10 +318,14 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       }
     }
   }
-  let evaluated = match comptime.evaluate_loaded(program, imports) {
+  let evaluated = match comptime.evaluate_loaded(program, file, comptime.MacroImports { libraries, external }, imports) {
     Ok(e) => e,
-    Err(d) => return Err(located(file, d)),
+    Err(d) => {
+      let (owner, issue) = comptime.diagnostic_location(file, d)
+      return Err(located(owner, issue))
+    },
   }
+  let defines_macros = !program.macros.is_empty()
   let program = evaluated.program
   // ADR 0119. Imported associated functions can look like methods or
   // built-in calls (e.g. a selected Watch.new). Only a method has a
@@ -369,7 +383,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let program = Program { arena, ..program }
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
-  let md = Module { file, path, prefix, program, aliases, selected, types: kinds, values }
+  let md = Module { file, path, prefix, program, defines_macros, aliases, selected, types: kinds, values }
   let mut modules = l.modules
   modules[file] = Some(md)
   let l = Loader { modules, ..l }
@@ -381,6 +395,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     l.modules[file] = Some(Module { values, ..md })
   }
   for (name, value) in evaluated.values { exports = exports.insert(name, value) }
+  l.libraries = l.libraries.insert(path, evaluated.library)
   l.constants = l.constants.insert(path, exports)
   link(l, file)?
   Ok(Loader { active: ancestors, ..l })
@@ -725,6 +740,17 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       }
       seen = seen.insert(n.text)
       let visible = [dep.types.get(n.text), dep.values.get(n.text)]
+      let vis = comptime.macro_visibility(l.libraries.get(imp.path).unwrap(), n.text)
+      if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
+        return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
+      }
+      if vis == Some(Visibility.Public) || vis == Some(Visibility.Package) && !l.external.contains(imp.path) { continue }
+      if vis == Some(Visibility.Package) {
+        return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is package-internal (pub(pkg))"))
+      }
+      if vis == Some(Visibility.Private) {
+        return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is private"))
+      }
       if visible[0] == None && visible[1] == None {
         return Err(problem("SHK-N001", site, "unknown name '" + imp.path + "." + n.text + "'"))
       }
@@ -750,7 +776,11 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
 
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
   let (_, entry) = sources[0]
-  let l = Loader { parsed, sources, constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
+  let mut external: Set[String] = Set.new()
+  for (key, _) in sources {
+    if key.contains("\0") { external = external.insert(key.split("\0")[0]) }
+  }
+  let l = Loader { parsed, sources, external, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
   let mut l = visit(l, entry, 0, "@", None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
@@ -759,6 +789,17 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
   let mut modules: Array[Module] = []
   for m in l.modules { modules = modules.push(m.unwrap()) }
   Ok(modules)
+}
+
+@test
+fn macro_visibility_follows_the_package_boundary() {
+  let source = "pub(pkg) macro inc(x: Int) -> Int { x + 1 }"
+  let entry = ("@", "import dep as d\nfn f() -> Int { d.inc!(1) }")
+  assert load([entry, ("dep", source)]).is_ok()
+  let foreign = ("dep\0lib", source)
+  let err = load([entry, foreign]).unwrap_err()
+  assert err.code == "SHK-N004" && err.message == "macro 'd.inc!' is package-internal (pub(pkg))"
+  assert load([("@", "import dep.{inc}\nfn main() {}"), foreign]).unwrap_err().code == "SHK-N004"
 }
 
 @test

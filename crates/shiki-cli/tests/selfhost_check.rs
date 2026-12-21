@@ -2679,3 +2679,74 @@ fn builtin_type_arguments() {
         );
     }
 }
+
+#[test]
+fn imported_macro_diagnostics() {
+    let call = "import m as a\nfn f() -> Int { a.inc!(1) }";
+    let public = "pub macro inc(x: Int) -> Int { x + 1 }";
+    let selected = "import m.{inc}\nfn f() -> Int { inc!(1) }";
+    let private = "macro inc(x: Int) -> Int { x }";
+    let cases = [
+        ("arity", call, "pub macro inc() -> Int { 0 }"),
+        (
+            "fold in definition",
+            "import m\nfn f() -> Int { comptime { m.inc!(0) } }",
+            "pub macro inc(x: Int) -> Int { 10 / x }",
+        ),
+        ("type", "import m\nfn f() -> Int { m.inc!(false) }", public),
+        ("private", call, private),
+        ("private selected", selected, private),
+        ("private unused", "import m.{inc}\nfn main() {}", private),
+        ("missing", call, "pub fn inc() {}"),
+        ("missing selected", selected, "pub fn inc() {}"),
+        ("missing alias", "fn main() { m.inc!(1) }", public),
+        (
+            "recursion",
+            call,
+            "pub macro inc(x: Int) -> Int { inc!(x) }",
+        ),
+        (
+            "import cycle",
+            call,
+            "import m\npub macro inc(x: Int) -> Int { x }",
+        ),
+        (
+            "free variable",
+            call,
+            "pub macro inc(x: Int) -> Int { outside }",
+        ),
+        ("re-export", "pub import m.{inc}\nfn main() {}", public),
+        (
+            "duplicate",
+            "import m.{inc}\nmacro inc() -> Int { 1 }",
+            public,
+        ),
+    ];
+    let mut names = vec![];
+    let mut packages = vec![];
+    for (name, entry, lib) in cases {
+        names.push(name.to_string());
+        let package = vec![("@".into(), entry.into()), ("m".into(), lib.into())];
+        assert!(reference(&package).starts_with("! "), "{name}");
+        packages.push(package);
+    }
+    // A folded failure in a nested template still points into the leaf,
+    // even after the middle module has validated and exported its wrapper.
+    names.push("transitive definition".into());
+    packages.push(vec![
+        (
+            "@".into(),
+            "import m\nfn f() -> Int { comptime { m.inc!(0) } }".into(),
+        ),
+        (
+            "m".into(),
+            "import leaf\npub macro inc(x: Int) -> Int { leaf.inner!(x) }".into(),
+        ),
+        (
+            "leaf".into(),
+            "pub macro inner(x: Int) -> Int { 10 / x }".into(),
+        ),
+    ]);
+    let failures = compare(&names, &packages);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
