@@ -41,7 +41,7 @@ static void run_range(Worker *w) {
         U dst, n, ids[2];
         unsigned char moves[2];
     } call = {0, {0}, 2, 2, {0, 1}, {0}};
-    w->status = w->kernel(&w->ctx, w->root, (const Site *)&call, NULL, &w->counts);
+    w->status = w->kernel(&w->ctx, w->root, (const Site *)&call, NULL, w->root->counts);
     in_worker = 0;
     w->trap = pending;
     pending = previous;
@@ -111,7 +111,7 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
     size_t blocks = (n + 255) / 256;
     size_t width = cpus > 64 ? 64 : cpus > 1 ? (size_t)cpus : 1;
     if (width > blocks) width = blocks;
-    Worker *workers = width > 1 ? calloc(width, sizeof(Worker)) : NULL;
+    Worker *workers = width > 1 ? rt_calloc(counts, width, sizeof(Worker)) : NULL;
     if (!workers) return kernel(ctx, parent, call, NULL, counts);
 
     // Prepare independent frame chains before starting any worker. Shared
@@ -123,14 +123,15 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
         size_t end = i + 1 == width ? n : ((i + 1) * blocks / width) * 256;
         w->kernel = kernel;
         w->ctx = *ctx;
-        w->ctx.user = &w->counts;
+        w->ctx.user = counts ? &w->counts : NULL;
         w->prefix = callers;
         Site params = {3, call->span, 0, 0};
-        w->root = shiki_rt_frame(ctx, NULL, NULL, &w->counts, &params);
+        w->root = shiki_rt_frame(ctx, NULL, NULL, w->ctx.user, &params);
         if (!w->root) { status = 1; break; }
         Header *h = allocate(w->root, end - start, sizeof(Slot));
         if (!h) { status = report(ctx, call, 7, "allocation failed"); break; }
         h->len = end - start;
+        if (counts) w->counts.copy_bytes += h->len * sizeof(Slot);
         h->depth = depth(xs);
         for (size_t j = start; j < end; ++j)
             h->fields[j - start] = retain(w->root, logical_field(xs, j));
@@ -139,7 +140,8 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
     }
     if (!status) {
         size_t joined = join_ranges(workers, width);
-        if (getenv("SHIKI_NATIVE_COUNTS"))
+        if (counts) counts->worker_count += width;
+        if (counts && getenv("SHIKI_NATIVE_COUNTS"))
             fprintf(stderr, "parallel_workers=%zu\n", joined);
         size_t len = 0;
         U d = 1;
@@ -162,6 +164,7 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
             if (!h) status = report(ctx, call, 7, "allocation failed");
             else {
                 h->depth = d;
+                if (counts) counts->copy_bytes += len * sizeof(Slot);
                 for (size_t i = 0; i < width; ++i) {
                     Slot part = workers[i].root->slots[2];
                     for (size_t j = 0; j < part.u.len; ++j)
@@ -175,12 +178,7 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
         Worker *w = workers + i;
         free(w->trap.message);
         if (w->root) shiki_rt_finish(w->root, NULL, NULL, NULL, UINT32_MAX, 0);
-        if (counts) {
-            counts->alloc_count += w->counts.alloc_count;
-            counts->free_count += w->counts.free_count;
-            counts->retain_count += w->counts.retain_count;
-            counts->release_count += w->counts.release_count;
-        }
+        if (counts) merge_counts(counts, &w->counts);
     }
     free(workers);
     const unsigned char *moves = (const unsigned char *)(call->ids + call->n);

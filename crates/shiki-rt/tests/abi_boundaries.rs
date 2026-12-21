@@ -116,6 +116,28 @@ fn reader_cancellation_chunk_limit_and_last_release() {
             "-o",
         ])
         .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    assert!(Command::new(exe).status().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn native_counts_and_worker_cleanup() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("counts");
+    let built = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/counts.c",
+            "-pthread",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
         .status()
         .unwrap();
     assert!(built.success());

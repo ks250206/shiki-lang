@@ -811,3 +811,18 @@ fn defer_reading_mid_overflow_precedence_and_slice_view_fusion() {
         assert_eq!(pushes(main.program()), want_pushes);
     }
 }
+
+#[test]
+fn native_counts_only_removed_indices() {
+    let literal = "fn main() effects { Console } { println([2,3][1]) }";
+    let loop_index =
+        "fn sum(a:Array[Int])->Int { let mut s=0; for i in 0..<a.len() { s=s+a[i] }; s }";
+    for (src, expected) in [(literal, 1), (loop_index, 0)] {
+        for disabled in ["", "bce"] {
+            let mut program = lowered(src);
+            let cfg = OptConfig::from_disable_list(disabled).unwrap();
+            let (_, removed) = opt::verify_native_counted(&mut program, &cfg).unwrap();
+            assert_eq!(removed, if disabled.is_empty() { expected } else { 0 });
+        }
+    }
+}

@@ -79,9 +79,9 @@ static double simd_canonical(double d) {
   return d;
 }
 // A SIMD argument is a logical window. Never treat packed bytes as Slots.
-static void simd_gather(Slot src, size_t base, size_t n, double *dst) {
+static void simd_gather(Counts *counts, Slot src, size_t base, size_t n, double *dst) {
   if (src.owner->descriptor == wide_lanes) {
-    memcpy(dst, (const int64_t *)src.ptr + base, n * sizeof(double));
+    rt_copy(counts, dst, (const int64_t *)src.ptr + base, n * sizeof(double));
   } else if (single_lanes(src.owner)) {
     const float *lanes = (const float *)src.ptr + base;
     for (size_t i = 0; i < n; ++i) dst[i] = lanes[i];
@@ -90,9 +90,9 @@ static void simd_gather(Slot src, size_t base, size_t n, double *dst) {
     for (size_t i = 0; i < n; ++i) dst[i] = simd_f(&lanes[i]);
   }
 }
-static void simd_integers(Slot src, size_t base, size_t n, int64_t *dst) {
+static void simd_integers(Counts *counts, Slot src, size_t base, size_t n, int64_t *dst) {
   if (src.owner->descriptor == int_lanes) {
-    memcpy(dst, (const int64_t *)src.ptr + base, n * sizeof(int64_t));
+    rt_copy(counts, dst, (const int64_t *)src.ptr + base, n * sizeof(int64_t));
   } else if (src.owner->descriptor == bool_lanes) {
     const uint8_t *lanes = (const uint8_t *)src.ptr + base;
     for (size_t i = 0; i < n; ++i) dst[i] = lanes[i];
@@ -180,11 +180,11 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
   int64_t m[SIMD_CHUNK];
   for (size_t base = 0; base < n; base += SIMD_CHUNK) {
     size_t k = n - base < SIMD_CHUNK ? n - base : SIMD_CHUNK, i;
-    simd_gather(a, base, k, x);
+    simd_gather(f->counts, a, base, k, x);
     if (b.owner)
-      simd_gather(b, base, k, y);
+      simd_gather(f->counts, b, base, k, y);
     if (c.owner)
-      simd_gather(c, base, k, z);
+      simd_gather(f->counts, c, base, k, z);
     switch (op) {
     case SIMD_ADD: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] + y[i]); break;
     case SIMD_SUB: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] - y[i]); break;
@@ -274,9 +274,9 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
   for (size_t base = 0; base < n; base += SIMD_CHUNK) {
     size_t k = n - base < SIMD_CHUNK ? n - base : SIMD_CHUNK, i;
     int bad = 0;
-    simd_integers(a, base, k, x);
-    if (b.owner) simd_integers(b, base, k, y);
-    if (c.owner) simd_integers(c, base, k, z);
+    simd_integers(f->counts, a, base, k, x);
+    if (b.owner) simd_integers(f->counts, b, base, k, y);
+    if (c.owner) simd_integers(f->counts, c, base, k, z);
     switch (op) {
     case SIMD_ADD: for (i = 0; i < k; ++i) bad |= simd_add_overflow(x[i], y[i], &p[i]); break;
     case SIMD_SUB: for (i = 0; i < k; ++i) bad |= simd_sub_overflow(x[i], y[i], &p[i]); break;
@@ -326,7 +326,7 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
       for (i = 0; i < k; ++i)
         ((uint8_t *)h->fields)[base + i] = (uint8_t)p[i];
     } else {
-      memcpy((int64_t *)h->fields + base, p, k * sizeof(*p));
+      rt_copy(f->counts, (int64_t *)h->fields + base, p, k * sizeof(*p));
     }
   }
   h->descriptor = result_kind == FLOAT64 ? wide_lanes : integer_lanes(result_kind);

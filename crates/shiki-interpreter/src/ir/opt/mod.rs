@@ -387,6 +387,16 @@ pub fn verify_native<'p>(
     program: &'p mut Program<core::Function>,
     config: &OptConfig,
 ) -> Result<Verified<'p>, Vec<Violation>> {
+    verify_native_counted(program, config).map(|(verified, _)| verified)
+}
+
+/// The native backend still checks general range facts. Report only
+/// index instructions actually removed by the bounds pass.
+pub fn verify_native_counted<'p>(
+    program: &'p mut Program<core::Function>,
+    config: &OptConfig,
+) -> Result<(Verified<'p>, usize), Vec<Violation>> {
+    let mut folded = 0;
     for pass in config.enabled_passes() {
         verify(program)?;
         match pass {
@@ -394,6 +404,7 @@ pub fn verify_native<'p>(
                 inline::run(program, true);
             }
             OptPass::TailRec => tco::run_bounded(program),
+            OptPass::BoundsCheckElim => folded += bounds::run(program),
             OptPass::ConstFold => {
                 for f in &mut program.functions {
                     const_fold::fold(f, true);
@@ -409,7 +420,7 @@ pub fn verify_native<'p>(
             }
         }
     }
-    verify(program)
+    verify(program).map(|verified| (verified, folded))
 }
 
 /// Only the GPU VM and its standalone image consume fused intrinsics.
@@ -429,7 +440,7 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
         OptPass::Inline => inline::run(program, false),
         OptPass::TailRec => tco::run(program),
         OptPass::IteratorFusion => fusion::run(program),
-        OptPass::BoundsCheckElim => bounds::run(program),
+        OptPass::BoundsCheckElim => bounds::run(program) != 0,
         OptPass::ConstFold => const_fold::fold_constants(program),
         OptPass::UnreachableBlocks => dce::eliminate_unreachable_blocks(program),
         OptPass::EscapeAnalysis => escape::localize(program),

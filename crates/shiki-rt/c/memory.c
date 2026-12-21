@@ -99,9 +99,68 @@ static Order *sorted_buckets(Table *t) {
   return t->order;
 #endif
 }
-typedef struct {
-  size_t alloc_count, free_count, retain_count, release_count;
-} Counts;
+// Private counters only. The JIT test compares every offset against this
+// list. Workers fold the same list exactly once, after releasing their root.
+#define SHIKI_COUNTS(X) \
+  X(alloc_count) X(free_count) X(retain_count) X(release_count) \
+  X(malloc_count) X(malloc_bytes) X(calloc_count) X(calloc_bytes) \
+  X(realloc_count) X(realloc_bytes) X(payload_bytes) X(zero_init_bytes) \
+  X(frame_count) X(chunk_count) X(chunk_reuse_count) X(frame_init_bytes) \
+  X(copy_bytes) X(cow_count) X(cow_bytes) X(opcode_count) X(worker_count) \
+  X(frameless_count) X(sync_count) X(reload_count) X(vector_checks_elided)
+#define COUNT_FIELD(name) size_t name;
+typedef struct { SHIKI_COUNTS(COUNT_FIELD) } Counts;
+#undef COUNT_FIELD
+
+#ifdef SHIKI_JIT
+size_t shiki_jit_counts_layout(const char *field) {
+  struct Aligned { char tag; Counts value; };
+  if (!strcmp(field, "size")) return sizeof(Counts);
+  if (!strcmp(field, "align")) return offsetof(struct Aligned, value);
+#define COUNT_OFFSET(name) if (!strcmp(field, #name)) return offsetof(Counts, name);
+  SHIKI_COUNTS(COUNT_OFFSET)
+#undef COUNT_OFFSET
+  return SIZE_MAX;
+}
+#endif
+
+static void merge_counts(Counts *dst, const Counts *src) {
+#define COUNT_ADD(name) dst->name += src->name;
+  SHIKI_COUNTS(COUNT_ADD)
+#undef COUNT_ADD
+}
+
+// Count requests even on failure. Only successful calloc requests imply
+// zero initialization. No allocator implementation's copy cost is assumed.
+static void *rt_malloc(Counts *c, size_t bytes) {
+  if (c) { ++c->malloc_count; c->malloc_bytes += bytes; }
+  return malloc(bytes);
+}
+static void *rt_calloc(Counts *c, size_t n, size_t stride) {
+  void *p = calloc(n, stride);
+  if (c) {
+    ++c->calloc_count;
+    c->calloc_bytes += n * stride;
+    if (p) c->zero_init_bytes += n * stride;
+  }
+  return p;
+}
+static void *rt_realloc(Counts *c, void *p, size_t bytes) {
+  if (c) { ++c->realloc_count; c->realloc_bytes += bytes; }
+  return realloc(p, bytes);
+}
+static void rt_copy(Counts *c, void *dst, const void *src, size_t bytes) {
+  if (c) c->copy_bytes += bytes;
+  memcpy(dst, src, bytes);
+}
+static void rt_move(Counts *c, void *dst, const void *src, size_t bytes) {
+  if (c) c->copy_bytes += bytes;
+  memmove(dst, src, bytes);
+}
+// CoW is a subset of copies. Includes element-wise materialization.
+static void cow(Counts *c, size_t bytes) {
+  if (c && bytes) { ++c->cow_count; c->cow_bytes += bytes; }
+}
 // Each root invocation owns its chain, including JIT and embedded entries.
 // Keep Context ABI v3 unchanged. Frame and Slot have 8-byte alignment.
 typedef struct Chunk {
@@ -208,16 +267,18 @@ static void release(Frame *f, Slot *v) {
   }
 }
 static Header *allocate(Frame *f, size_t n, size_t stride) {
-  Header *h = calloc(1, sizeof(*h));
+  Header *h = rt_calloc(f->counts, 1, sizeof(*h));
   if (!h)
     return NULL;
-  h->fields = calloc(n ? n : 1, stride);
+  h->fields = rt_calloc(f->counts, n ? n : 1, stride);
   if (!h->fields) {
     free(h);
     return NULL;
   }
-  if (f->counts)
+  if (f->counts) {
     ++f->counts->alloc_count;
+    f->counts->payload_bytes += n * stride;
+  }
   h->strong = 1;
   h->capacity = n;
   h->stride = stride;
@@ -228,9 +289,9 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
 // slot-relative pointer this stays valid across moves and niche wrapping.
 static Header *allocate_text(Frame *f, size_t n) {
   if (n > 24) return allocate(f, n, 1);
-  Header *h = calloc(1, sizeof(*h) + 24);
+  Header *h = rt_calloc(f->counts, 1, sizeof(*h) + 24);
   if (!h) return NULL;
-  if (f->counts) ++f->counts->alloc_count;
+  if (f->counts) { ++f->counts->alloc_count; f->counts->payload_bytes += 24; }
   h->strong = 1;
   h->fields = (Slot *)(h + 1);
   h->descriptor = short_text;

@@ -35,7 +35,7 @@ def windows_linker(linker, driver, env):
     return fallback if fallback.is_file() else None
 
 
-def capture(args):
+def capture(args, run_build=subprocess.run):
     root = args.directory
     root.mkdir()
     driver = Path(shutil.which(args.cc) or args.cc).absolute()
@@ -72,7 +72,7 @@ def capture(args):
         library = host.with_suffix("") if host.name.endswith(".dll.lib") else host
         shutil.copyfile(library, root / library.name)
     start = time.monotonic()
-    subprocess.run(
+    run_build(
         [
             compiler,
             "build",

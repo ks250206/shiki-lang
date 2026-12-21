@@ -394,6 +394,7 @@ fn record(command: &str, target: &str, route: &str, reason: Option<&str>) {
         "command": command,
         "target": target,
         "requestedPipeline": requested().name(),
+        "requestedRoute": requested().name(),
         "actualRoute": route,
         "route": route,
         "reason": reason,

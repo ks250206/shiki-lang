@@ -373,10 +373,9 @@ fn run_on(
             Engine::Jit(jit) => {
                 use shiki_interpreter::native_codegen::jit::Deadline;
                 let timeout = case.timeout_ms.or(run_options.timeout_ms);
-                jit.call_with_output(
+                jit.call_uncounted(
                     natives[_index].unwrap(),
                     timeout.map(Deadline::after),
-                    &mut Default::default(),
                     (!options.no_capture).then_some(&mut output),
                 )
                 .map(|_| None)

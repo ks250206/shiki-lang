@@ -17,6 +17,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      rust: ${{ steps.scope.outputs.rust }}
+      selfhost: ${{ steps.scope.outputs.selfhost }}
+      gpu_check: ${{ steps.scope.outputs.gpu_check }}
+      gpu: ${{ steps.scope.outputs.gpu }}
+      proof: ${{ steps.scope.outputs.proof }}
+      core: ${{ steps.scope.outputs.core }}
+      transports: ${{ steps.scope.outputs.transports }}
+      interop: ${{ steps.scope.outputs.interop }}
+      guide: ${{ steps.scope.outputs.guide }}
       plots: ${{ steps.plots.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -25,6 +34,7 @@ jobs:
       - run: python3 -B scripts/test_ci_scope.py
       - run: python3 -B scripts/test_pre_ci.py
       - run: python3 -B scripts/test_selfhost_bootstrap.py
+      - run: python3 -B scripts/test_stage2_native.py
       - run: python3 -B scripts/test_cleanroom_e2e.py
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py
@@ -42,7 +52,7 @@ jobs:
 
   release:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -72,8 +82,11 @@ jobs:
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost-bootstrap:
+    permissions:
+      contents: read
+      actions: read
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -95,6 +108,37 @@ jobs:
       - run: |
           ulimit -s 65536 || true
           python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2 --keep-stage2-standalone target/selfhost-bootstrap/standalone
+      - name: Get the last successful main baseline if available
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if previous=$(gh run list --workflow ci.yml --branch main --event push --status success \
+              --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
+              [[ -n "$previous" ]] &&
+              gh run download "$previous" --name shiki-native-baseline --dir "$RUNNER_TEMP/native-previous"; then
+            echo "Comparing with main run $previous"
+          else
+            echo "::notice::No previous main baseline available. Recording measurements only."
+          fi
+      - name: Verify Stage 2 native routes and outputs (measure on main)
+        env:
+          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+        run: |
+          ulimit -s 65536 || true
+          mode=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            mode=(--check)
+          elif [[ -f "$RUNNER_TEMP/native-previous/native-baseline.json" ]]; then
+            mode=(--compare "$RUNNER_TEMP/native-previous/native-baseline.json")
+          fi
+          python3 -B scripts/bench_stage2_native.py "${mode[@]}" --json target/native-baseline.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-native-baseline
+          path: target/native-baseline.json
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-stage1
@@ -124,7 +168,8 @@ jobs:
           if-no-files-found: ignore
 
   selfhost:
-    needs: [selfhost-bootstrap, wasi-artifacts]
+    needs: [scope, selfhost-bootstrap, wasi-artifacts]
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -192,7 +237,7 @@ jobs:
 
   rust:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -226,10 +271,15 @@ jobs:
       - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasmgc$|wasip2$|wasi_http_sockets$|interop$)/))'
       - run: cargo +stable test --workspace --locked --doc
       - run: cargo +stable test --locked -p shiki-rt --all-features
+      - name: Check Shiki formatting when proof job is skipped
+        if: needs.scope.outputs.proof != 'true'
+        run: |
+          cargo +stable build --locked -p shiki-cli --bin shiki
+          ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
 
   proof:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.proof == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -275,7 +325,7 @@ jobs:
 
   backends:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -316,7 +366,7 @@ jobs:
 
   portable:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -356,7 +406,7 @@ jobs:
 
   interop:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.interop == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -417,7 +467,7 @@ jobs:
 
   wasi-artifacts:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -438,7 +488,7 @@ jobs:
 
   stage2-artifacts:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -462,7 +512,7 @@ jobs:
 
   package-linux:
     needs: [scope, wasi-artifacts, stage2-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -493,7 +543,7 @@ jobs:
 
   candidate-linux:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -585,7 +635,7 @@ jobs:
 
   candidate:
     needs: [scope, wasi-artifacts, stage2-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -652,7 +702,7 @@ jobs:
 
   gpu-check:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.gpu_check == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -687,7 +737,7 @@ jobs:
 
   transports:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.transports == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -712,7 +762,7 @@ jobs:
 
   gpu:
     needs: [scope, selfhost-bootstrap]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.gpu == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -751,7 +801,7 @@ jobs:
 
   core:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.core == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -802,7 +852,8 @@ jobs:
       github.event_name == 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
-      && (needs.scope.outputs.docs_only == 'true'
+      && needs.scope.outputs.guide == 'true'
+      && (needs.scope.outputs.selfhost != 'true'
           || (needs.package-linux.result == 'success' && needs.candidate-linux.result == 'success'))
     env:
       SHIKI_BASE: /shiki-lang/
@@ -824,13 +875,13 @@ jobs:
           save-if: false
       - run: rustup target add wasm32-wasip1
       - name: Check guide examples
-        if: needs.scope.outputs.docs_only == 'true'
+        if: needs.scope.outputs.selfhost != 'true'
         working-directory: .
         run: |
           cargo test --locked -p shiki-interpreter --test guide
       - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.scope.outputs.docs_only != 'true'
+        if: needs.scope.outputs.selfhost == 'true'
         with:
           name: shiki-conformance
           path: docs/public
@@ -839,7 +890,7 @@ jobs:
           name: shiki-audit
           path: docs/public
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.scope.outputs.docs_only != 'true'
+        if: needs.scope.outputs.selfhost == 'true'
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
           path: docs/public/downloads
@@ -851,9 +902,9 @@ jobs:
           name: shiki-vscode
           path: docs/dist
       - run: node --test scripts/links.test.mjs
-        if: needs.scope.outputs.docs_only != 'true'
-      - run: node --test --test-name-pattern="Pages links" scripts/links.test.mjs
-        if: needs.scope.outputs.docs_only == 'true'
+        if: needs.scope.outputs.selfhost == 'true'
+      - run: node --test --test-name-pattern="^(Pages links|guide contains every feature|current CLI labels)" scripts/links.test.mjs
+        if: needs.scope.outputs.selfhost != 'true'
 
   pages:
     needs: [scope, editor, package-linux, candidate-linux, candidate, audit]

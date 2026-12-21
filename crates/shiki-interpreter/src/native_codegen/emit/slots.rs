@@ -6,6 +6,7 @@ use crate::ir::{
     Program, Shape,
     core::{Instruction, LiftedKind},
 };
+use crate::native_codegen::jit::Counts;
 use abi::Action;
 use cranelift_module::FuncOrDataId;
 
@@ -32,6 +33,7 @@ const SIMD_FALLBACK: u32 = 0xffff_fff0;
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     frame: Value,
+    counts: Value,
     rc: bool,
     option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
@@ -128,6 +130,25 @@ impl<M: Module> Body<'_, '_, M> {
     }
 }
 impl<M: Module> Slots<'_, '_, M> {
+    // No added CLIF instructions in a timing build. Even instrumented
+    // objects may be invoked with a null pointer (including by the JIT).
+    fn count(&mut self, offset: usize, amount: i64) {
+        if !self.body.rt.instrument {
+            return;
+        }
+        let b = &mut self.body.b;
+        let add = b.create_block();
+        let done = b.create_block();
+        b.ins().brif(self.counts, add, &[], done, &[]);
+        b.switch_to_block(add);
+        let flags = MemFlagsData::new();
+        let value = b.ins().load(I64, flags, self.counts, offset as i32);
+        let next = b.ins().iadd_imm_s(value, amount);
+        b.ins().store(flags, next, self.counts, offset as i32);
+        b.ins().jump(done, &[]);
+        b.switch_to_block(done);
+    }
+
     fn poll(&mut self, failure: Block) -> Result<(), Error> {
         let id = match self.body.rt.poll {
             Some(id) => id,
@@ -272,6 +293,7 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.b.ins().jump(failure, &[]);
 
         self.body.b.switch_to_block(vec_body);
+        self.count(std::mem::offset_of!(Counts, vector_checks_elided), 2);
         let idx_ptr = if ptr == I64 {
             cur_i
         } else {
@@ -495,6 +517,11 @@ impl<M: Module> Slots<'_, '_, M> {
         Ok(())
     }
     fn operation(&mut self, site: Value, op: usize) -> Value {
+        // Static traps also serve frameless functions. There is no
+        // Frame from which the runtime can load the counter pointer.
+        if op == 30 {
+            self.count(std::mem::offset_of!(Counts, opcode_count), 1);
+        }
         let code = self.body.number(op);
         self.body
             .helper("shiki_rt_value", &[self.body.ctx, self.frame, site, code])
@@ -895,7 +922,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let ctx = incoming[0];
     let null = b.ins().iconst(ptr, 0);
     let (parent, call, result, counts) = if scalar && !f.signature.params.is_empty() {
-        (null, null, incoming[1], null)
+        let counts = if rt.instrument {
+            *incoming.last().unwrap()
+        } else {
+            null
+        };
+        (null, null, incoming[1], counts)
     } else {
         (incoming[1], incoming[2], incoming[3], incoming[4])
     };
@@ -1057,10 +1089,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             .collect(),
         body,
         frame: local,
+        counts,
         rc: plan.rc_elision,
         option_repr,
     };
     s.body.b.switch_to_block(ready);
+    if scalar {
+        s.count(std::mem::offset_of!(Counts, frameless_count), 1);
+    }
     for (j, &id) in params.iter().enumerate() {
         if scalar {
             s.define(id, incoming[2 + j]);

@@ -40,13 +40,13 @@ static uint64_t key_hash(Slot v, size_t *budget) {
   }
   return mix_word(h);
 }
-static int hash_key(Slot key, uint64_t *hash) {
+static int hash_key(Counts *counts, Slot key, uint64_t *hash) {
   // Prepare all nested collection indices iteratively before the key
   // can participate in sorting. Comparing stored keys cannot recurse
   // into another sort, even for very deeply nested Map keys.
   if (key.owner && key.kind != TEXT && key.kind != OCTETS) {
     int64_t ignored;
-    if (!value_compare(key, key, 1, &ignored)) return 0;
+    if (!value_compare(counts, key, key, 1, &ignored)) return 0;
   }
   size_t budget = 64;
   *hash = key_hash(key, &budget);
@@ -81,12 +81,12 @@ static Hamt *hamt_leaf(Table *t, uint64_t hash) {
   }
   return node->hash == hash ? node : NULL;
 }
-static int leaf_index(Hamt *leaf, Slot key, size_t *at) {
+static int leaf_index(Counts *counts, Hamt *leaf, Slot key, size_t *at) {
   for (*at = 0; *at < leaf->h.len; *at += 2) {
     // Integer counters need only the same word comparison as value_compare.
     if (key.kind == INTEGER && leaf->slots[*at].word == key.word) break;
     int64_t cmp;
-    if (!value_compare(leaf->slots[*at], key, 1, &cmp)) return 0;
+    if (!value_compare(counts, leaf->slots[*at], key, 1, &cmp)) return 0;
     if (!cmp) break;
   }
   return 1;
@@ -110,16 +110,16 @@ static Rank *collect_ranks(Hamt *node, Rank *next) {
 
 // Stable bottom-up merge sort with explicit allocation failure propagation.
 // Concurrent readers publish only a fully constructed permutation.
-static int prepare_order(Slot root) {
+static int prepare_order(Counts *counts, Slot root) {
   if (!hashed(root) || !root.word) return 1;
   Table *t = (Table *)root.owner;
   if (sorted_buckets(t)) return 1;
   size_t n = t->count;
   if (n > (SIZE_MAX - sizeof(Order)) / sizeof(Rank)) return 0;
-  Order *order = malloc(sizeof(Order) + n * sizeof(Rank));
+  Order *order = rt_malloc(counts, sizeof(Order) + n * sizeof(Rank));
   if (!order) return 0;
   order->strong = 1;
-  Rank *ranks = order->ranks, *tmp = malloc(n * sizeof(Rank));
+  Rank *ranks = order->ranks, *tmp = rt_malloc(counts, n * sizeof(Rank));
   if (!tmp) { free(order); return 0; }
   collect_ranks((Hamt *)t->trie.owner, ranks);
   for (size_t step = 1; step < n; step *= 2) {
@@ -130,7 +130,7 @@ static int prepare_order(Slot root) {
       for (size_t j = start; j < end; ++j) {
         int64_t cmp = 0;
         if (l < mid && r < end &&
-            !value_compare(ranks[l].key.leaf->slots[ranks[l].offset],
+            !value_compare(counts, ranks[l].key.leaf->slots[ranks[l].offset],
                            ranks[r].key.leaf->slots[ranks[r].offset], 1, &cmp)) {
           free(tmp);
           free(order);
@@ -139,7 +139,7 @@ static int prepare_order(Slot root) {
         tmp[j] = r == end || (l < mid && cmp <= 0) ? ranks[l++] : ranks[r++];
       }
     }
-    memcpy(ranks, tmp, n * sizeof(Rank));
+    rt_copy(counts, ranks, tmp, n * sizeof(Rank));
   }
   free(tmp);
   for (size_t i = 0; i < n; ++i) ranks[i].key.hash = ranks[i].key.leaf->hash;
@@ -158,14 +158,14 @@ static int prepare_order(Slot root) {
 }
 
 static Table *new_table(Frame *f) {
-  Table *t = calloc(1, sizeof(Table));
+  Table *t = rt_calloc(f->counts, 1, sizeof(Table));
   if (!t) return NULL;
   t->h.descriptor = hash_tree;
   t->h.strong = 1;
   t->h.fields = &t->trie;
   t->h.len = 1;
   t->h.tag = 1;
-  if (f->counts) ++f->counts->alloc_count;
+  if (f->counts) { ++f->counts->alloc_count; f->counts->payload_bytes += sizeof(Table) - sizeof(Header); }
   return t;
 }
 static Slot table_root(Table *t) {
@@ -175,13 +175,13 @@ static Slot table_root(Table *t) {
 
 static Hamt *new_node(Frame *f, size_t capacity) {
   if (capacity > (SIZE_MAX - sizeof(Hamt)) / sizeof(Slot)) return NULL;
-  Hamt *node = malloc(sizeof(Hamt) + capacity * sizeof(Slot));
+  Hamt *node = rt_malloc(f->counts, sizeof(Hamt) + capacity * sizeof(Slot));
   if (!node) return NULL;
   node->h = (Header){.strong = 1, .capacity = capacity, .fields = node->slots,
                      .descriptor = hash_node};
   node->bitmap = 0;
   node->hash = 0;
-  if (f->counts) ++f->counts->alloc_count;
+  if (f->counts) { ++f->counts->alloc_count; f->counts->payload_bytes += capacity * sizeof(Slot); }
   return node;
 }
 
@@ -200,9 +200,11 @@ static Hamt *writable_node(Frame *f, Slot *link, size_t extra) {
   node->h.len = n;
   node->h.depth = old->h.depth;
   if (reuse) {
-    memcpy(node->slots, old->slots, n * sizeof(Slot));
+    rt_copy(f->counts, node->slots, old->slots, n * sizeof(Slot));
     old->h.len = 0;
   } else {
+    cow(f->counts, n * sizeof(Slot));
+    if (f->counts) f->counts->copy_bytes += n * sizeof(Slot);
     for (size_t i = 0; i < n; ++i) node->slots[i] = retain(f, old->slots[i]);
   }
   release(f, link);
@@ -285,7 +287,7 @@ static int hamt_edit(Frame *f, Slot *link, unsigned shift, HamtEdit *edit) {
   }
   if (!node->bitmap) {
     size_t at;
-    if (!leaf_index(node, edit->key, &at)) return 0;
+    if (!leaf_index(f->counts, node, edit->key, &at)) return 0;
     int found = at < node->h.len;
     if (remove && !found) return 1;
     if (remove && node->h.len == 2) {
@@ -301,7 +303,7 @@ static int hamt_edit(Frame *f, Slot *link, unsigned shift, HamtEdit *edit) {
       release(f, pair);
       release(f, pair + 1);
       node->h.len -= 2;
-      memmove(pair, pair + 2, (node->h.len - at) * sizeof(Slot));
+      rt_move(f->counts, pair, pair + 2, (node->h.len - at) * sizeof(Slot));
       edit->delta = -1;
     } else {
       Slot next = retain(f, edit->value);
@@ -327,7 +329,7 @@ static int hamt_edit(Frame *f, Slot *link, unsigned shift, HamtEdit *edit) {
   if (!found) {
     Hamt *leaf = new_leaf(f, hash, edit->key, edit->value);
     if (!leaf) return 0;
-    memmove(child + 1, child, (node->h.len - at) * sizeof(Slot));
+    rt_move(f->counts, child + 1, child, (node->h.len - at) * sizeof(Slot));
     *child = (Slot){.owner = &leaf->h};
     node->bitmap |= bit;
     ++node->h.len;
@@ -341,7 +343,7 @@ static int hamt_edit(Frame *f, Slot *link, unsigned shift, HamtEdit *edit) {
   if (!child->owner) {
     node->bitmap ^= bit;
     --node->h.len;
-    memmove(child, child + 1, (node->h.len - at) * sizeof(Slot));
+    rt_move(f->counts, child, child + 1, (node->h.len - at) * sizeof(Slot));
   }
   // A leaf can skip arbitrary chunks. An internal child still needs its
   // parent's chunk, even if there is only one remaining child.
@@ -380,7 +382,7 @@ static int index_tree(Frame *f, Table *t, Slot root) {
     }
     uint64_t hash;
     Slot key = project(node, 2);
-    if (!hash_key(key, &hash) ||
+    if (!hash_key(f->counts, key, &hash) ||
         !table_edit(f, t, hash, key, project(node, 3), 0)) return 0;
   }
   return 1;
@@ -389,7 +391,7 @@ static int index_tree(Frame *f, Table *t, Slot root) {
 static int edit_tree(Frame *f, Slot root, int consume, Slot key, Slot value,
                      int remove, Slot *out) {
   uint64_t hash;
-  if (!hash_key(key, &hash)) return 0;
+  if (!hash_key(f->counts, key, &hash)) return 0;
   if (remove && !tree_size(root)) { *out = retain(f, root); return 1; }
   if (!remove && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   Table *old = hashed(root) && !root.ptr ? (Table *)root.owner : NULL;
@@ -422,15 +424,15 @@ static int get_tree(Frame *f, Slot root, Slot key, int repr, Slot *out) {
     Table *t = (Table *)root.owner;
     uint64_t hash;
     size_t at;
-    if (!hash_key(key, &hash)) return 0;
+    if (!hash_key(f->counts, key, &hash)) return 0;
     Hamt *leaf = hamt_leaf(t, hash);
-    if (leaf && !leaf_index(leaf, key, &at)) return 0;
+    if (leaf && !leaf_index(f->counts, leaf, key, &at)) return 0;
     found = leaf && at < leaf->h.len;
     if (found) value = leaf->slots[at+1];
   } else {
     while (root.word) {
       int64_t cmp;
-      if (!value_compare(key, project(root, 2), 1, &cmp)) return 0;
+      if (!value_compare(f->counts, key, project(root, 2), 1, &cmp)) return 0;
       if (!cmp) { found = 1; value = project(root, 3); break; }
       root = project(root, cmp < 0 ? 4 : 5);
     }

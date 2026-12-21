@@ -12,6 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from native_measure import metadata, observed, summary
 from selfhost_determinism import capture, compare, digest, raise_stack_limit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -256,8 +257,19 @@ def bootstrap(
 ):
     report["sources"] = compiler_sources()
     stages = report["stages"]
+    host = metadata("release" if release else "debug")
+    measurements = report["measurements"] = []
+    peak = None
+
+    def run_build(args, check):
+        nonlocal peak
+        result, _, _, peak = observed(args, capture=False)
+        if check:
+            result.check_returncode()
+        return result
+
     flags = ["--release"] if release else []
-    start = time.monotonic()
+    start = time.monotonic_ns()
     cargo = ["cargo", "build", "--locked", "-p", "shiki-cli", *flags]
     subprocess.run([*cargo, "--bin", "shiki", "--example", "stage1"], check=True)
     # Match the library-only build selected by the Stage 0 builder.
@@ -287,12 +299,12 @@ def bootstrap(
     binaries = [seed, work / ("stage1" + suffix)]
     for i in range(4):
         if i == 1:
-            start = time.monotonic()
+            start = time.monotonic_ns()
             subprocess.run(
                 [base / "examples" / ("stage1" + suffix), binaries[1]], check=True
             )
         if i >= 2:
-            start = time.monotonic()
+            start = time.monotonic_ns()
             root = roots[i - 2]
             name = f"stage{i}" + suffix
             meta = capture(
@@ -303,18 +315,34 @@ def bootstrap(
                     compiler_host=lib,
                     entry=ENTRY,
                     name=name,
-                )
+                ),
+                run_build=run_build,
             )
             binaries.append(root / name)
             report["toolchain"] = meta["toolchain"]
-        stages[f"stage{i}"] = dict(
-            buildMs=round((time.monotonic() - start) * 1000), **info(binaries[i])
-        )
+        elapsed = time.monotonic_ns() - start
+        stages[f"stage{i}"] = dict(buildMs=round(elapsed / 1_000_000), **info(binaries[i]))
+        if i >= 2:
+            stage = stages[f"stage{i}"]
+            measurements.append(dict(
+                host, target="native", purpose=f"stage{i-1}_to_stage{i}",
+                frontend=f"stage{i-1}", requestedRoute="compiler-bootstrap",
+                actualRoute=meta["toolchain"]["profile"], cache="bootstrap",
+                input="compiler/main.shiki", inputSha256=digest(
+                    json.dumps(report["sources"], sort_keys=True).encode()),
+                outputSha256=stage["sha256"], binaryBytes=stage["bytes"],
+                outputVerified=None, status="unverified", warmup=0,
+                buildMs=stage["buildMs"], peakRssBytes=peak,
+                build=summary([elapsed]), buildConfig=meta["toolchain"]["optimization"],
+            ))
         if i == 0:
             stages["stage0"]["library"] = info(lib)
         print(f"Stage {i}", stages[f"stage{i}"], flush=True)
     report["parity"] = parity(*roots)
     diff = report["parity"]["firstDifference"]
+    for row in measurements:
+        row.update(outputVerified=diff is None,
+                   status="verified" if diff is None else "checksum_mismatch")
     require(diff is None, f"Stage 2/3 first difference: {diff}")
     reference = None
     for i, binary in enumerate(binaries):

@@ -58,7 +58,8 @@ def sample(cli, args, cwd, env, record):
     base = {
         k: v
         for k, v in os.environ.items()
-        if k not in {"SHIKI_PIPELINE_TRACE", "SHIKI_JIT_TIMINGS", "SHIKI_JIT_ITERATIONS"}
+        if k not in {"SHIKI_PIPELINE_TRACE", "SHIKI_JIT_TIMINGS", "SHIKI_JIT_ITERATIONS",
+                     "SHIKI_NATIVE_INSTRUMENT", "SHIKI_NATIVE_COUNTS", "SHIKI_NATIVE_TIMINGS"}
     }
     merged = {**base, **env}
     if record:

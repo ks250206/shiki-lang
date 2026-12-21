@@ -63,7 +63,7 @@ static U ad_error(Context *ctx, Frame *f, const Site *s, const char *message) {
   Header *h = allocate(f, n, 1);
   if (!h)
     return report(ctx, s, 7, "allocation failed");
-  memcpy(h->fields, message, n);
+  rt_copy(f->counts, h->fields, message, n);
   return ad_result(
       ctx, f, s, (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n},
       1);
@@ -94,7 +94,7 @@ static U ad_begin(Context *ctx, Frame *f, const Site *s) {
   }
   if (bad)
     return ad_error(ctx, f, s, bad) ? 1 : 2;
-  t = calloc(1, sizeof(*t));
+  t = rt_calloc(f->counts, 1, sizeof(*t));
   if (!t)
     goto oom;
   f->chunk->tape = t;
@@ -103,7 +103,7 @@ static U ad_begin(Context *ctx, Frame *f, const Site *s) {
   t->mode = (int)s->imm;
   t->array = array;
   t->capacity = n + 16;
-  t->nodes = calloc(t->capacity, sizeof(AdNode));
+  t->nodes = rt_calloc(f->counts, t->capacity, sizeof(AdNode));
   if (!t->nodes)
     goto oom;
   Header *h = array ? allocate(f, n, sizeof(Slot)) : NULL;
@@ -302,7 +302,7 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     return 0;
   }
   if (t->n + 1 == t->capacity) {
-    AdNode *next = realloc(t->nodes, 2 * t->capacity * sizeof(AdNode));
+    AdNode *next = rt_realloc(f->counts, t->nodes, 2 * t->capacity * sizeof(AdNode));
     if (!next)
       return report(ctx, s, 7, "allocation failed");
     t->capacity *= 2;
@@ -386,11 +386,12 @@ Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
     goto oom;
   size_t bytes = sizeof(Frame) + n * sizeof(Slot);
   Chunk *chunk = parent ? parent->chunk : NULL;
+  int fresh_chunk = 0;
   if (!chunk || bytes > chunk->capacity - chunk->used) {
     Chunk *next = chunk ? chunk->next : NULL;
     if (!next || next->capacity < bytes) {
       size_t cap = bytes < 256 * 1024 ? 256 * 1024 : bytes;
-      Chunk *fresh = malloc(sizeof(Chunk) + cap);
+      Chunk *fresh = rt_malloc(counts, sizeof(Chunk) + cap);
       if (!fresh)
         goto oom;
       // Only a popped successor may be replaced by a wider segment.
@@ -401,12 +402,19 @@ Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
       free(next);
       if (chunk)
         chunk->next = fresh;
+      fresh_chunk = 1;
       next = fresh;
     }
     next->tape = chunk ? chunk->tape : NULL;
     chunk = next;
   }
   Frame *f = (Frame *)((char *)chunk->data + chunk->used);
+  if (counts) {
+    ++counts->frame_count;
+    if (fresh_chunk) ++counts->chunk_count;
+    else ++counts->chunk_reuse_count;
+    counts->frame_init_bytes += n * sizeof(Slot);
+  }
   chunk->used += bytes;
   memset(f->slots, 0, n * sizeof(Slot));
   f->parent = parent;
@@ -436,7 +444,7 @@ oom:
   return NULL;
 }
 #if defined(SHIKI_MAIN_RESULT) || defined(SHIKI_MAIN_OPTION)
-static void check_main_result(Slot v);
+static void check_main_result(Counts *counts, Slot v);
 #endif
 void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
                      U id, U move_result) {
@@ -452,7 +460,7 @@ void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
     else if (out) {
       *out = v.word;
 #if defined(SHIKI_MAIN_RESULT) || defined(SHIKI_MAIN_OPTION)
-      check_main_result(v);
+      check_main_result(f->counts, v);
 #endif
     }
   }
@@ -609,7 +617,7 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     }
     int64_t bits;
     memcpy(&bits, &x, sizeof bits);
-    if (narrow) bits = SHIKI_BOOTSTRAP_NUMBERS(62, bits, 0, 0, NULL, 0);
+    if (narrow) bits = rt_number(f->counts, 62, bits, 0, 0, NULL, 0);
     write_real(h, i, bits);
   }
   *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
@@ -622,6 +630,7 @@ oom:
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   // Static traps have no operands or result and also serve frameless calls.
   if (op == 30) return report(ctx, s, (U)s->imm, (const char *)(s->ids + s->n));
+  if (f->counts) ++f->counts->opcode_count;
   Slot *r = f->slots, *out = &r[s->dst];
   // Value operations (op < 30) write to an unowned SSA destination slot;
   // explicit trap operations (op >= 30) pass dst = 0 without touching *out.
@@ -671,7 +680,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     *out = zero;
     out->kind = op == 60 || op == 77 ? INTEGER :
         op == 29 || op == 65 || op == 73 || op == 75 || op == 78 ? BOOLEAN : FLOAT64;
-    out->word = SHIKI_BOOTSTRAP_NUMBERS(op, x, y, s->imm, a.ptr, a.u.len);
+    out->word = rt_number(f->counts, op, x, y, s->imm, a.ptr, a.u.len);
 #ifndef SHIKI_COMPILER_NUMBERS
     if (f->chunk->tape) return ad_record(ctx, f, s, op, a, b, out);
 #endif
@@ -746,7 +755,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       h = allocate(f, cap, 1);
       if (!h) goto oom;
       h->text_len = total;
-      if (used) memcpy(h->fields, a.ptr, used);
+      if (f->counts && a.owner && !unique(a.owner)) cow(f->counts, used);
+      if (used) rt_copy(f->counts, h->fields, a.ptr, used);
       *out = zero;
       out->kind = OCTETS;
       out->owner = h;
@@ -754,7 +764,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     unsigned char *dst = (unsigned char *)h->fields + used;
     if (op == 114) *dst = (unsigned char)c.word;
-    else if (add) memmove(dst, c.ptr, add);
+    else if (add) rt_move(f->counts, dst, c.ptr, add);
     out->u.len = total;
     return 0;
   }
@@ -775,7 +785,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (h) {
       unsigned char *dst = (unsigned char *)h->fields;
       dst[0] = (unsigned char)status;
-      if (reply.len) memcpy(dst + 1, reply.data, reply.len);
+      if (reply.len) rt_copy(f->counts, dst + 1, reply.data, reply.len);
     }
     shiki_provider_v1_free(&reply);
     if (!h) goto oom;
@@ -807,7 +817,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
   case 125:
-    if (!prepare_order(a)) goto oom;
+    if (!prepare_order(f->counts, a)) goto oom;
     return 0;
   case TENSOR:
     // Packed tensor kernels cannot propagate scalar tape indices.
@@ -826,7 +836,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
 #ifdef SHIKI_PROVIDERS
   case 107: {
     extern void shiki_provider_v1_free(ProviderBuffer *);
-    unsigned char *input = malloc(a.u.len ? a.u.len : 1);
+    unsigned char *input = rt_malloc(f->counts, a.u.len ? a.u.len : 1);
     if (!input) goto oom;
     U status = 0;
     for (size_t i = 0; i < a.u.len; ++i) {
@@ -884,7 +894,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       if (!h) goto oom;
       h->descriptor = a.owner->descriptor;
       h->depth = a.owner->depth;
-      memcpy(h->fields, a.ptr, left * lane_width(a));
+      rt_copy(f->counts, h->fields, a.ptr, left * lane_width(a));
       out->kind = ARRAY;
     } else if (op == 21 && a.kind == ARRAY) {
       h = allocate(f, left, sizeof(Slot));
@@ -892,6 +902,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         goto oom;
       for (size_t i = 0; i < left; i++)
         h->fields[i] = retain(f, logical_field(a, i));
+      if (f->counts) f->counts->copy_bytes += left * sizeof(Slot);
       h->depth = depth(a);
       h->len = left;
       out->kind = ARRAY;
@@ -910,18 +921,19 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           if (cap < total)
             cap = total;
           int small = h->descriptor == short_text;
-          void *p = small ? malloc(cap) : realloc(h->fields, cap);
+          void *p = small ? rt_malloc(f->counts, cap) : rt_realloc(f->counts, h->fields, cap);
           if (!p)
             goto oom;
           if (small) {
-            memcpy(p, h->fields, left);
+            rt_copy(f->counts, p, h->fields, left);
             h->descriptor = NULL;
           }
           h->fields = p;
+          if (f->counts) f->counts->payload_bytes += cap - h->capacity;
           h->capacity = cap;
         }
         if (right)
-          memcpy((char *)h->fields + left,
+          rt_copy(f->counts, (char *)h->fields + left,
                  alias ? (char *)h->fields + off : b.ptr, right);
         h->text_len = total;
         memset(&r[s->ids[0]], 0, sizeof(Slot));
@@ -929,10 +941,11 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         h = allocate_text(f, total);
         if (!h)
           goto oom;
+        if (f->counts && op == 20 && a.owner && !unique(a.owner)) cow(f->counts, left);
         if (left)
-          memcpy(h->fields, op == TEXT ? data : a.ptr, left);
+          rt_copy(f->counts, h->fields, op == TEXT ? data : a.ptr, left);
         if (right)
-          memcpy((char *)h->fields + left, b.ptr, right);
+          rt_copy(f->counts, (char *)h->fields + left, b.ptr, right);
       }
       out->kind = TEXT;
     }
@@ -1101,9 +1114,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         if (n > h->capacity) {
           size_t cap = n + n / 2;
           if (cap < n || cap > SIZE_MAX / width) goto oom;
-          void *next = realloc(h->fields, cap * width);
+          void *next = rt_realloc(f->counts, h->fields, cap * width);
           if (!next) goto oom;
           h->fields = next;
+          if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * width;
           h->capacity = cap;
         }
         if (moves && moves[0]) (void)take(&r[s->ids[0]]);
@@ -1113,8 +1127,12 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         if (!h) goto oom;
         h->descriptor = desc;
         h->depth = pair ? 2 : 1;
+        size_t copied = a.u.len * width;
+        if (f->counts && a.u.len && !unique(a.owner)) cow(f->counts, copied);
+        if (f->counts && h->descriptor != a.owner->descriptor)
+          f->counts->copy_bytes += copied;
         if (h->descriptor == a.owner->descriptor) {
-          memcpy(h->fields, a.ptr, a.u.len * width);
+          rt_copy(f->counts, h->fields, a.ptr, a.u.len * width);
         } else if (integer) {
           for (size_t i = 0; i < a.u.len; ++i) write_integer(h, i, array_item(a, i).word);
         } else {
@@ -1135,10 +1153,11 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         size_t cap = n + n / 2;
         if (cap < n || cap > SIZE_MAX / sizeof(Slot))
           goto oom;
-        Slot *p = realloc(h->fields, cap * sizeof(Slot));
+        Slot *p = rt_realloc(f->counts, h->fields, cap * sizeof(Slot));
         if (!p)
           goto oom;
         h->fields = p;
+        if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * sizeof(Slot);
         h->capacity = cap;
       }
       if (!push)
@@ -1151,6 +1170,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       h = allocate(f, n, sizeof(Slot));
       if (!h)
         goto oom;
+      size_t copied = (n - 1) * sizeof(Slot);
+      if (f->counts) f->counts->copy_bytes += copied;
+      if (f->counts && copied && !unique(a.owner)) cow(f->counts, copied);
       // Shared arrays of records already contain Slots. Decode only when
       // materializing a mixed array from packed lanes.
       if (!text_options(a) && lane_width(a) == sizeof(Slot)) {
@@ -1190,7 +1212,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         return 0;
     }
     FILE *file = s->imm >= 2 ? stderr : stdout;
-    Sink sink = {.ctx = ctx, .stream = file};
+    Sink sink = {.counts = f->counts, .ctx = ctx, .stream = file};
     errno = 0;
     if (!show(&sink, a) || (s->imm == 3 && n == 2 && !show(&sink, b)))
       goto oom;
@@ -1303,7 +1325,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     break;
   case 42:
   case 43: {
-    if (!value_compare(a, b, op == 43, &z)) goto oom;
+    if (!value_compare(f->counts, a, b, op == 43, &z)) goto oom;
     if (op == 43)
       break;
     *out = zero;
@@ -1378,7 +1400,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (!len) return report(ctx, s, 9, "SHK-R008 invalid Core primitive argument");
     h = allocate_text(f, len);
     if (!h) goto oom;
-    memcpy(h->fields, text, len);
+    rt_copy(f->counts, h->fields, text, len);
     *out = zero;
     out->kind = TEXT;
     out->owner = h;
@@ -1389,10 +1411,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 48:
   case 49:
   case 50: {
-    Sink sink = {.ctx = ctx};
+    Sink sink = {.counts = f->counts, .ctx = ctx};
     int ok = op == 48 ? show(&sink, a) : change_case(&sink, a, op == 49);
     h = ok && !sink.failed ? allocate_text(f, sink.used) : NULL;
-    if (h && sink.used) memcpy(h->fields, sink.buffer, sink.used);
+    if (h && sink.used) rt_copy(f->counts, h->fields, sink.buffer, sink.used);
     free(sink.buffer);
     if (!h) goto oom;
     *out = zero;
