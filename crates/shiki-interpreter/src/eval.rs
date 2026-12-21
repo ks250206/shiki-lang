@@ -14,6 +14,8 @@ use std::{
 #[cfg(target_family = "wasm")]
 mod browser;
 mod generator;
+#[cfg(not(target_family = "wasm"))]
+mod html;
 mod numeric;
 mod parallel;
 pub(crate) use numeric::core_ir::CoreVm;
@@ -1601,6 +1603,15 @@ impl<'a> Vm<'a> {
                     || control.profile.is_some()
                 {
                     return None;
+                }
+                // Leave cancellable loops and depth-limit diagnostics to
+                // the Shiki body when the fast path cannot reproduce them.
+                if f.name.text == "std::html::render"
+                    && control.deadlines.is_empty()
+                    && control.groups.is_empty()
+                    && self.depth + 2 <= crate::CALL_DEPTH_LIMIT
+                {
+                    return Some(html::render(args, f.name.span));
                 }
                 let cancel = |s| {
                     if control.cancelled() {

@@ -1017,19 +1017,23 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network, Clock
     );
 }
 
-/// Send one raw HTTP/1.1 request once the server listens; returns the status.
-fn raw_status(addr: &str, path: &str, body: usize) -> u16 {
-    use std::io::{Read, Write};
+fn connect_when_ready(addr: &str) -> std::net::TcpStream {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut stream = loop {
+    loop {
         match std::net::TcpStream::connect(addr) {
-            Ok(s) => break s,
+            Ok(s) => return s,
             Err(_) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(20))
             }
             Err(e) => panic!("{e}"),
         }
-    };
+    }
+}
+
+/// Send one raw HTTP/1.1 request once the server listens; returns the status.
+fn raw_status(addr: &str, path: &str, body: usize) -> u16 {
+    use std::io::{Read, Write};
+    let mut stream = connect_when_ready(addr);
     let head = format!(
         "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {body}\r\nconnection: close\r\n\r\n"
     );
@@ -1186,4 +1190,70 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console
         run(&src, &policy),
         "[Err(\"join worker limit exceeded\"), Ok(())]\n"
     );
+}
+
+#[test]
+fn malformed_request_then_json_and_html_on_one_connection() {
+    use std::io::{Read, Write};
+    let addr = address();
+    let policy = serde_json::from_value(grants(&addr)).unwrap();
+    let src = r#"
+import std.http
+import std.web
+import std.html
+struct Message { message: String, id: Int }
+async fn handler(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  if req.path == "/json?q=1" {
+    return http.json(200, Json.encode(Message { message: "式\n\"\\", id: -7 })?)
+  }
+  http.html(200, html.render("<b>{}</b>", ["<&'\">式"])?)
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let server = await Http.listen("ADDR")?
+  println(await web.serve_async(server, handler, 2))
+  await Http.close(server)
+}"#
+    .replace("ADDR", &addr);
+    let client = std::thread::spawn(move || {
+        let mut stream = connect_when_ready(&addr);
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /bad HTTP/1.1\r\nHost: localhost\r\nX-Invalid: \xff\r\n\r\n\
+            GET /json?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n\
+            GET /html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut responses = String::new();
+        stream.read_to_string(&mut responses).unwrap();
+        responses
+    });
+    assert_eq!(run(&src, &policy), "Ok(())\n");
+    let raw = client.join().unwrap();
+    let replies: Vec<_> = raw.split("HTTP/1.1 ").skip(1).collect();
+    assert_eq!(replies.len(), 3, "{raw}");
+    assert!(replies[0].starts_with("400 "));
+    for (reply, kind, expected) in [
+        (
+            replies[1],
+            "application/json",
+            r#"{"id":-7,"message":"式\n\"\\"}"#,
+        ),
+        (
+            replies[2],
+            "text/html; charset=utf-8",
+            "<b>&lt;&amp;&#39;&quot;&gt;式</b>",
+        ),
+    ] {
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("200 "));
+        assert!(
+            headers
+                .lines()
+                .any(|h| h == format!("content-type: {kind}"))
+        );
+        assert_eq!(body, expected);
+    }
 }
