@@ -25,6 +25,14 @@ Cranelift が行う。公開 ABI 3、内部 Slots 2、Core の形式は変えな
   構造体と捕捉環境のスカラー要素、検査済みの添字によるスカラー要素と文字列の
   バイトを直接ロードする。スライスの基点は `ptr`。添字は符号なしで長さと比較し、
   範囲外のときだけ既存のヘルパーで位置と長さを含む診断を作る。
+- Issue #607 以降、最終的に検証した Core で関数ごとに計算し直した
+  [ADR 0282](0282-core-ir-iterator-fusion-and-bounds-check-elimination.md) の
+  証明を使う。証明済みの `Index` では長さのロード、比較、冷たい分岐と診断用の
+  Site だけを省き、`ptr` の基点、stride、狭い・広い要素、バイト列ビューの処理は
+  残す。`StrByte` には適用しない。ループの増分 `CheckedAdd(i, 1)` は、
+  `i < Length(seq)` の真の後続ブロックが定義位置を支配する場合だけ
+  `iadd` にする。この証明は加算の検査を仮定しない。`SHIKI_OPT_DISABLE=bce` で
+  両方を無効にする。省いた件数は Core の証明 ID 数とは別に `Generated` が数える。
 - `compiler/native_abi.shiki` と `compiler/native_clif.shiki` は
   `--emit clif` の先頭に、最適化前の記号的な計画として SSA 型、演算、
   同期が必要なオペランド、分岐、ブロック引数を表示する。最適化後の命令列は
