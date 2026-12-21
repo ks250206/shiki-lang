@@ -1,8 +1,8 @@
 """Conservative, fail-open path scoping for pull_request CI jobs.
 
-Non-pull_request runs (push to main, workflow_dispatch) and any unrecognized or
-shared/build-config paths always enable the full CI matrix so a PR cannot pass
-while a main merge fails.
+Non-pull_request runs (push to main, workflow_dispatch) and any unrecognized,
+shared, or build-config paths always enable the full CI matrix so a PR cannot
+pass while a main merge fails.
 """
 import os
 import subprocess
@@ -21,18 +21,35 @@ ALL_JOBS = (
 
 _ROOT_DOCS = {b"README.md", b"README.ja.md", b"SECURITY.md"}
 _SPEC_ROOT_DOCS = _ROOT_DOCS | {b"SPECIFICATION.md"}
-
-
-def _is_guide_markdown(path):
-    return path.startswith(b"docs/src/content/docs/") and path.endswith(
-        (b".md", b".mdx")
-    )
+# Docs pages rendered with Candidate/conformance/status artifacts or asserted by
+# the artifact-dependent tests in docs/scripts/links.test.mjs.
+_ARTIFACT_SENSITIVE_DOCS = {
+    b"docs/src/content/docs/guide/rc.mdx",
+    b"docs/src/content/docs/en/guide/rc.mdx",
+    b"docs/src/content/docs/reference/compatibility.mdx",
+    b"docs/src/content/docs/en/reference/compatibility.mdx",
+    b"docs/src/content/docs/reference/status.mdx",
+    b"docs/src/content/docs/en/reference/status.mdx",
+}
+_BUILD_CONFIG_BASENAMES = {b"Cargo.toml", b"Cargo.lock", b"build.rs"}
 
 
 def _is_safe_path(path):
     if not path or b"\n" in path or b"\r" in path or b"\0" in path:
         return False
     return b".." not in path.split(b"/")
+
+
+def _is_build_config(path):
+    return path.rsplit(b"/", 1)[-1] in _BUILD_CONFIG_BASENAMES
+
+
+def _is_guide_markdown(path):
+    return (
+        path.startswith(b"docs/src/content/docs/")
+        and path.endswith((b".md", b".mdx"))
+        and path not in _ARTIFACT_SENSITIVE_DOCS
+    )
 
 
 def docs_only(event, paths):
@@ -66,14 +83,11 @@ def classify(event, paths):
     flags["rust"] = True
 
     for path in paths:
-        if not _is_safe_path(path):
+        if not _is_safe_path(path) or _is_build_config(path):
             return _full()
 
         if path in _SPEC_ROOT_DOCS or _is_guide_markdown(path):
             flags["guide"] = True
-        elif path.startswith(b"docs/"):
-            flags["guide"] = True
-            flags["interop"] = True
         elif (
             path.startswith(b"specification/")
             and path.endswith(b".md")
@@ -91,17 +105,16 @@ def classify(event, paths):
         ):
             # Test-only fixtures & headers are exercised by rust + release; never linked into CLI.
             pass
-        elif path.startswith(b"benchmarks/gpu/"):
-            flags["gpu"] = True
-            flags["selfhost"] = True
-        elif path.startswith(b"benchmarks/langarena/"):
-            return _full()
-        elif path.startswith(b"benchmarks/"):
-            if not path.endswith(b".md"):
-                flags["selfhost"] = True
+        elif path.startswith(b"benchmarks/") and path.endswith(b".md"):
+            # Markdown benchmark reports only; executable benchmarks fail open.
+            pass
         elif path.startswith(b"compiler/"):
+            # Compiler changes affect Stage 2, macOS/Windows selfhost_link, gpu_core_stage2,
+            # interop dev CLI (wit/component/browser/wasip2), and guide oracle/signatures.
             flags["selfhost"] = True
+            flags["gpu_check"] = True
             flags["gpu"] = True
+            flags["interop"] = True
         elif path.startswith(b"crates/shiki-rt/"):
             flags["selfhost"] = True
             flags["gpu_check"] = True
@@ -118,14 +131,20 @@ def classify(event, paths):
             flags["interop"] = True
             flags["guide"] = True
         else:
-            # Fail open for crates/shiki-{syntax,interpreter,cli,jose}, tests/,
-            # examples/, Cargo.*, scripts/, .github/, specification/*.json, and
-            # any unknown or newly added path.
+            # Fail open for non-markdown docs/, artifact-sensitive docs pages,
+            # executable benchmarks/, crates/shiki-{syntax,interpreter,cli,jose},
+            # tests/, examples/, Cargo.*/build.rs, scripts/, .github/,
+            # specification/*.json, and any unknown or newly added path.
             return _full()
 
-    # Enforce DAG invariants: gpu depends on selfhost-bootstrap.
+    # Enforce DAG & main-parity invariants:
+    # - gpu depends on selfhost-bootstrap.
+    # - selfhost/runtime changes can affect conformance.json & docs/scripts/links.test.mjs
+    #   (checkBackendOracle & compiler/signatures.shiki) enforced by pages on main.
     if flags["gpu"]:
         flags["selfhost"] = True
+    if flags["selfhost"]:
+        flags["guide"] = True
     return flags
 
 

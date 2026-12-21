@@ -868,7 +868,7 @@ jobs:
           path: docs/dist
       - run: node --test scripts/links.test.mjs
         if: needs.scope.outputs.selfhost == 'true'
-      - run: node --test --test-name-pattern="Pages links" scripts/links.test.mjs
+      - run: node --test --test-name-pattern="^(Pages links|guide contains every feature|current CLI labels)" scripts/links.test.mjs
         if: needs.scope.outputs.selfhost != 'true'
 
   pages:

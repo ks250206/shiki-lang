@@ -23,6 +23,12 @@ class Scope(unittest.TestCase):
             b".github/workflows/ci.yml",
             b"docs/src/content/docs/run.js",
             b"docs/package-lock.json",
+            b"docs/src/content/docs/guide/rc.mdx",
+            b"docs/src/content/docs/en/guide/rc.mdx",
+            b"docs/src/content/docs/reference/compatibility.mdx",
+            b"docs/src/content/docs/en/reference/compatibility.mdx",
+            b"docs/src/content/docs/reference/status.mdx",
+            b"docs/src/content/docs/en/reference/status.mdx",
             b"formal/foo.lean",
             b"foo\nREADME.md",
         ]:
@@ -46,6 +52,15 @@ class Scope(unittest.TestCase):
         self.assertTrue(flags["docs_only"])
         self.assertEqual(_enabled(flags), {"guide"})
 
+    def test_lone_adr_and_specification_md(self):
+        adr = classify("pull_request", [b"specification/0349-host-provider-abi-v2.md"])
+        self.assertFalse(adr["docs_only"])
+        self.assertEqual(_enabled(adr), {"rust"})
+
+        spec_index = classify("pull_request", [b"SPECIFICATION.md"])
+        self.assertFalse(spec_index["docs_only"])
+        self.assertEqual(_enabled(spec_index), {"rust", "guide"})
+
     def test_providers_test_and_adr_and_docs_skips_selfhost(self):
         flags = classify(
             "pull_request",
@@ -59,22 +74,39 @@ class Scope(unittest.TestCase):
         self.assertFalse(flags["docs_only"])
         self.assertEqual(_enabled(flags), {"rust", "guide"})
 
-    def test_compiler_only_runs_selfhost_and_gpu_only(self):
+    def test_benchmark_markdown_only_runs_rust(self):
+        flags = classify("pull_request", [b"benchmarks/data/native-columnar.md"])
+        self.assertFalse(flags["docs_only"])
+        self.assertEqual(_enabled(flags), {"rust"})
+
+    def test_compiler_only_covers_all_compiler_consumers(self):
         flags = classify(
             "pull_request",
             [b"compiler/native_clif.shiki", b"compiler/cli.shiki"],
         )
         self.assertFalse(flags["docs_only"])
-        self.assertEqual(_enabled(flags), {"rust", "selfhost", "gpu"})
+        self.assertEqual(
+            _enabled(flags),
+            {"rust", "selfhost", "gpu_check", "gpu", "interop", "guide"},
+        )
 
-    def test_shiki_rt_runs_selfhost_cross_os_gpu_and_interop(self):
+    def test_shiki_rt_covers_all_runtime_consumers(self):
         flags = classify(
             "pull_request",
             [b"crates/shiki-rt/c/maps.c", b"crates/shiki-rt/tests/hotpaths.c"],
         )
         self.assertFalse(flags["docs_only"])
         self.assertEqual(
-            _enabled(flags), {"rust", "selfhost", "gpu_check", "gpu", "interop"}
+            _enabled(flags),
+            {"rust", "selfhost", "gpu_check", "gpu", "interop", "guide"},
+        )
+
+    def test_shiki_gpu_covers_selfhost_gpu_and_guide(self):
+        flags = classify("pull_request", [b"crates/shiki-gpu/src/lib.rs"])
+        self.assertFalse(flags["docs_only"])
+        self.assertEqual(
+            _enabled(flags),
+            {"rust", "selfhost", "gpu_check", "gpu", "guide"},
         )
 
     def test_formal_only_runs_core_proof_and_rust(self):
@@ -99,19 +131,31 @@ class Scope(unittest.TestCase):
         for path in [
             b"Cargo.toml",
             b"Cargo.lock",
+            b"crates/shiki-rt/Cargo.toml",
+            b"crates/shiki-rt/build.rs",
+            b"crates/shiki-gpu/Cargo.toml",
+            b"crates/shiki-providers/Cargo.toml",
             b".github/workflows/ci.yml",
             b"scripts/ci_scope.py",
             b"specification/stage0-seed.json",
             b"specification/edition-2026.json",
             b"specification/reviews/1.44.0-dev.json",
+            b"docs/src/Candidate.astro",
+            b"docs/scripts/links.test.mjs",
+            b"docs/package-lock.json",
+            b"docs/src/content/docs/guide/rc.mdx",
+            b"docs/src/content/docs/en/guide/rc.mdx",
+            b"docs/src/content/docs/reference/compatibility.mdx",
+            b"docs/src/content/docs/reference/status.mdx",
             b"crates/shiki-cli/src/main.rs",
             b"crates/shiki-interpreter/src/eval.rs",
             b"crates/shiki-syntax/std/serde.shiki",
             b"crates/shiki-jose/src/lib.rs",
-            b"crates/shiki-providers/Cargo.toml",
             b"tests/conformance/serde-parse-json.shiki",
             b"examples/verified.shiki",
             b"benchmarks/langarena/main.shiki",
+            b"benchmarks/simd/dot.shiki",
+            b"benchmarks/gpu/attention.shiki",
             b"unknown-dir/file.txt",
             b"compiler/../Cargo.toml",
             b"docs/src/content/docs/a.md\nCargo.toml",
