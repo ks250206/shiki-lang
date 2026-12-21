@@ -785,6 +785,7 @@ impl<M: Module> Slots<'_, '_, M> {
 pub(in crate::native_codegen) enum LoopMode {
     SlotBaseline,
     ScalarClif,
+    DotF64x2,
     SimdI64x2,
 }
 
@@ -968,7 +969,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
         (local, spec)
     };
-    let simd_candidates = if loop_mode != LoopMode::SlotBaseline {
+    let simd_candidates = if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
         simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
     } else {
         BTreeMap::new()
@@ -1033,6 +1034,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             continue;
         }
         let failure = s.body.b.create_block();
+        if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2)
+            && let Some(dot) = simd::dot(f, bi)
+        {
+            s.dot(dot, failure)?;
+            out.simd_loops += 1;
+        }
         if let Some(cand) = simd_candidates.get(&bi) {
             match loop_mode {
                 LoopMode::SimdI64x2 => {
@@ -1042,7 +1049,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 LoopMode::ScalarClif => {
                     s.emit_scalar_sum_prologue(cand, failure)?;
                 }
-                LoopMode::SlotBaseline => unreachable!(),
+                LoopMode::SlotBaseline | LoopMode::DotF64x2 => unreachable!(),
             }
         }
         let bp = &plan.blocks[bi];

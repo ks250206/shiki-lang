@@ -585,3 +585,84 @@ impl<M: Module> Slots<'_, '_, M> {
         Ok(Some(value))
     }
 }
+
+impl<M: Module> Slots<'_, '_, M> {
+    // Vectorize only the products. Reassociation or FMA here would change
+    // results. Re-enter the ordinary header for tails and all failed guards.
+    pub(super) fn dot(&mut self, d: simd::Dot, failure: Block) -> Result<(), Error> {
+        let poll = match self.body.rt.poll {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .poll
+                .insert(import(self.body.m, "shiki_rt_poll")?),
+        };
+        let i = self.read(d.index);
+        let acc = self.read(d.acc);
+        let limit = self.read(d.limit);
+        let lanes = d.arrays.map(|a| {
+            (
+                self.load(a, LEN, I64),
+                self.load(a, OWNER, I64),
+                self.load(a, PTR, I64),
+            )
+        });
+        let b = &mut self.body.b;
+        let check = b.create_block();
+        let pairs = b.create_block();
+        let cancel = b.create_block();
+        let work = b.create_block();
+        let resume = b.create_block();
+        let last = b.ins().iadd_imm_s(limit, -1);
+        let mut valid = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, i, 0);
+        let room = b.ins().icmp(IntCC::SignedLessThan, i, last);
+        valid = b.ins().band(valid, room);
+        for (len, _, _) in lanes {
+            let fits = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, limit, len);
+            valid = b.ins().band(valid, fits);
+        }
+        b.ins().brif(valid, check, &[], resume, &[]);
+        b.switch_to_block(check);
+        let flags = MemFlagsData::new();
+        let [x, y] = lanes.map(|(_, owner, _)| {
+            let width = b.ins().load(I64, flags, owner, LANE_WIDTH);
+            b.ins().icmp_imm_s(IntCC::Equal, width, 8)
+        });
+        let wide = b.ins().band(x, y);
+        b.ins()
+            .brif(wide, pairs, &[i.into(), acc.into()], resume, &[]);
+        let pos = b.append_block_param(pairs, I64);
+        let sum = b.append_block_param(pairs, F64);
+        b.switch_to_block(pairs);
+        let bits = b.ins().band_imm_u(pos, 1022);
+        b.ins().brif(bits, work, &[], cancel, &[]);
+        b.switch_to_block(cancel);
+        let status = self.body.status(poll, &[self.body.ctx]);
+        self.define(d.index, pos);
+        self.define(d.acc, sum);
+        let b = &mut self.body.b;
+        b.ins().brif(status, failure, &[], work, &[]);
+        b.switch_to_block(work);
+        let offset = b.ins().imul_imm_s(pos, 8);
+        let [a, bv] = lanes.map(|(_, _, ptr)| {
+            let addr = b.ins().iadd(ptr, offset);
+            b.ins().load(F64X2, flags, addr, 0)
+        });
+        let products = b.ins().fmul(a, bv);
+        let p = b.ins().extractlane(products, 0);
+        let q = b.ins().extractlane(products, 1);
+        let first = b.ins().fadd(sum, p);
+        let next_sum = b.ins().fadd(first, q);
+        let next = b.ins().iadd_imm_s(pos, 2);
+        let more = b.ins().icmp(IntCC::SignedLessThan, next, last);
+        self.define(d.index, next);
+        self.define(d.acc, next_sum);
+        self.body
+            .b
+            .ins()
+            .brif(more, pairs, &[next.into(), next_sum.into()], resume, &[]);
+        self.body.b.switch_to_block(resume);
+        Ok(())
+    }
+}

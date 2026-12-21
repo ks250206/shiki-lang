@@ -101,7 +101,7 @@ pub struct Generated {
     pub clif: String,
     /// Sum of emitted function bodies, excluding alignment and runtime code.
     pub code_bytes: usize,
-    /// Number of loops lowered via Cranelift `I64X2` SIMD vectorization.
+    /// Number of loops lowered via Cranelift `I64X2` or `F64X2` SIMD vectorization.
     pub simd_loops: usize,
     pub(crate) slots: bool,
 }
@@ -447,14 +447,19 @@ fn generate_internal<M: Module>(
         cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
             .map_err(|e| Error::Verification(e.to_string()))?;
         let fn_clif = ctx.func.display().to_string();
-        if loop_mode != emit::slots::LoopMode::SimdI64x2 && fn_clif.contains("i64x2") {
+        let vectorized = fn_clif.contains("i64x2") || fn_clif.contains("f64x2");
+        if !matches!(
+            loop_mode,
+            emit::slots::LoopMode::SimdI64x2 | emit::slots::LoopMode::DotF64x2
+        ) && vectorized
+        {
             return Err(Error::Verification(
-                "unexpected i64x2 vector instruction while simd pass is disabled".into(),
+                "unexpected vector instruction while simd pass is disabled".into(),
             ));
         }
-        if out.simd_loops > simd_before && !fn_clif.contains("i64x2") {
+        if out.simd_loops > simd_before && !vectorized {
             return Err(Error::Verification(
-                "missing i64x2 vector instruction in SIMD-lowered function".into(),
+                "missing vector instruction in SIMD-lowered function".into(),
             ));
         }
         out.clif.push_str(&fn_clif);
@@ -607,10 +612,12 @@ fn bridge_object_with_isa(
     // The verified Core bridge has a fixed policy independent of the producer.
     let config = NativeOptConfig::default();
     let rc_elision = ir::opt::OptConfig::default().rc_elision;
-    let mode = if config.simd {
-        emit::slots::LoopMode::SimdI64x2
-    } else {
+    // The dense dot product does not enable ADR 0285's opt-in checked
+    // integer reduction. Compiler bootstrap retains its original policy.
+    let mode = if bootstrap {
         emit::slots::LoopMode::SlotBaseline
+    } else {
+        emit::slots::LoopMode::DotF64x2
     };
     emit_verified_object(
         verified,

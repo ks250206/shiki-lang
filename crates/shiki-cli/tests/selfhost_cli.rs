@@ -263,8 +263,10 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert!(!dir.join("failed.exe").exists());
 
     // The Native ABI planner rejects this operation after lowering.
-    let source = "// 式\r\nfn main() effects { Console } {\r\n  println(0.5.tan())\r\n}\r\n";
-    let start = source.find("0.5.tan()").unwrap();
+    let source = "// 式\r\nfn main() effects { Console } {\r\n  println(0.5.second_derivative(fn(x: F64) { x * x }))\r\n}\r\n";
+    let start = source
+        .find("0.5.second_derivative(fn(x: F64) { x * x })")
+        .unwrap();
     fs::write(&src, source).unwrap();
     fs::write(&exe, "untouched").unwrap();
     for (pipeline, actual) in [("core", "unsupported"), ("auto", "legacy_fallback")] {
@@ -273,10 +275,10 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         assert_eq!(output.status.success(), !refused, "{output:?}");
         let row = event(pipeline, actual);
         assert_eq!(row["reason"], "core_unsupported");
-        assert_eq!(row["feature"], "portable transcendental math");
+        assert_eq!(row["feature"], "handler or intrinsic");
         assert_eq!(
             row["span"],
-            json!({"file":"plain.shiki", "startByte":start, "endByte":start+"0.5.tan()".len()})
+            json!({"file":"plain.shiki", "startByte":start, "endByte":start+"0.5.second_derivative(fn(x: F64) { x * x })".len()})
         );
         assert_eq!(row["line"], 3);
         assert_eq!(row["column"], 11);

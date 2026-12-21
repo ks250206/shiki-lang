@@ -9,6 +9,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/values.c"
 #include "../c/maps.c"
 #include "../c/collections.c"
+#include "../c/simd.c"
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;
@@ -184,6 +185,64 @@ static void text_views(Context *ctx, Frame *f) {
   free(s);
 }
 
+static void packed_simd(Context *ctx, Frame *f) {
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  s->dst = 3;
+  s->n = 2;
+  s->ids[1] = 1;
+  s->ids[2] = 2;
+  // One full chunk plus one tail element, starting inside an allocation.
+  for (U k = 0; k < 4; k++) {
+    const char *desc = k == 0 ? int_lanes : k == 1 ? bool_lanes :
+                       k == 2 ? narrow_lanes : wide_lanes;
+    size_t width = k == 1 ? 1 : k == 2 ? 4 : 8;
+    Header *h = allocate(f, 66, width);
+    assert(h);
+    h->descriptor = desc;
+    h->depth = 1;
+    for (size_t i = 0; i < 66; i++) {
+      if (k < 2) write_integer(h, i, k ? i % 2 : i);
+      else write_real(h, i, simd_bits(i == 1 ? -0.0 : i == 2 ? INFINITY :
+                                       i == 3 ? NAN : (double)i));
+    }
+    r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = (char *)h->fields + width, .u.len = 65};
+    r[1] = retain(f, r[0]);
+    U code = k == 0 ? SIMD_ADD * 4 + SIMD_INT :
+             k == 1 ? SIMD_AND * 4 : SIMD_ADD * 4 + SIMD_F64;
+    assert(!shiki_rt_simd(ctx, f, s, code));
+    assert(lane_width(r[3]) == (k == 1 ? 1 : 8));
+    for (size_t i = 0; i < 65; i++) {
+      Slot x = logical_field(r[3], i);
+      if (k < 2) assert(x.word == (int64_t)(k ? (i + 1) % 2 : 2 * (i + 1)));
+      else if (i == 0) assert(x.word == simd_bits(-0.0));
+      else if (i == 1) assert(simd_f(&x) == INFINITY);
+      else if (i == 2) assert(isnan(simd_f(&x)));
+      else assert(simd_f(&x) == 2.0 * (i + 1));
+    }
+    release(f, &r[3]);
+    r[1].u.len--;
+    assert(shiki_rt_simd(ctx, f, s, code) == SIMD_FALLBACK);
+    r[1].u.len++;
+    if (!k) {
+      write_integer(h, 65, INT64_MAX);
+      assert(shiki_rt_simd(ctx, f, s, code) == SIMD_FALLBACK);
+      assert(!r[3].owner);
+    }
+    release(f, &r[1]);
+    r[1] = (Slot){.kind = INTEGER, .word = 64};
+    r[2] = (Slot){.kind = INTEGER, .word = 1};
+    s->n = 3;
+    assert(!shiki_rt_simd(ctx, f, s, SIMD_LOAD * 4));
+    s->n = 2;
+    assert(logical_field(r[3], 0).word == logical_field(r[0], 64).word);
+    release(f, &r[3]);
+    release(f, &r[0]);
+  }
+  free(s);
+}
+
 int main(void) {
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
@@ -200,6 +259,7 @@ int main(void) {
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
   maps(root);
   text_views(&ctx, root);
+  packed_simd(&ctx, root);
   dense_arrays(&ctx, root, INTEGER);
   dense_arrays(&ctx, root, BOOLEAN);
   Slot *r = root->slots;
