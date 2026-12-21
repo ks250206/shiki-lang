@@ -1190,13 +1190,16 @@ fn unary_math_and_order_stay_on_core() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let order = include_str!("selfhost/native_order.shiki");
-    for src in [
+    let explicit = include_str!("selfhost/native_order_simd.shiki");
+    let programs = [
         "fn main() effects { Console } {
           let x = 0.75
           println([x.tan(), x.asin(), x.acos(), x.atan(), x.sinh(), x.cosh(), x.tanh(), x.cbrt()])
         }",
         order,
-    ] {
+        explicit,
+    ];
+    for src in programs {
         fs::write(dir.join("main.shiki"), src).unwrap();
         let run = |target: &str, simd: &str| {
             let mut cmd = Command::new(CLI);
@@ -1220,14 +1223,16 @@ fn unary_math_and_order_stay_on_core() {
         };
         let reference = run("interpreter", "");
         if src == order {
-            assert_eq!(reference, b"1\n1\n1\n0\n0\n0\n");
+            assert_eq!(reference, b"1\n1\n0\n0\n");
+        } else if src == explicit {
+            assert_eq!(reference, b"1\n0\n");
         }
         for simd in ["SHIKI_NATIVE_OPT_DISABLE", "SHIKI_NATIVE_OPT_ENABLE"] {
             assert_eq!(run("native", simd), reference);
         }
     }
     let trace = fs::read_to_string(dir.join("trace")).unwrap();
-    assert_eq!(trace.lines().count(), 4);
+    assert_eq!(trace.lines().count(), programs.len() * 2);
     assert!(
         trace
             .lines()

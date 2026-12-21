@@ -2,13 +2,22 @@ use std::{fs, path::Path, process::Command};
 
 use serde_json::Value;
 
+const SCALARS: &str = "fn main() {
+  let x = 1
+  assert x == 1
+  assert true != false
+  assert () == ()
+  let err = 1.0
+  assert err < 1.0e-6
+}";
+
 // The same programs go through both the host and the self-hosted compiler.
 // Each call prints a marker. The first comparison succeeds, the second
 // fails, so any repeated or reordered evaluation changes stdout.
 pub fn compare(dir: &Path, compiler: &Path, host: bool) {
     let exact = "雪".repeat(76);
     let over = "🙂".repeat(77);
-    for (src, markers) in [
+    let cases = [
         (
             include_str!("native_assert.shiki").to_owned(),
             "first\nsecond\nleft\nright\n",
@@ -22,8 +31,42 @@ pub fn compare(dir: &Path, compiler: &Path, host: bool) {
             "",
         ),
         (r#"fn main() { assert "雪" < "a" }"#.into(), ""),
-    ] {
-        fs::write(dir.join("assert.shiki"), &src).unwrap();
+        (
+            r#"fn main() effects { Console } {
+  let xs = ["keep"]
+  assert xs == ["keep"]
+  println(xs[0])
+  assert ["a\"b\n\u{7}"] == ["c\\d\t"]
+}"#
+            .into(),
+            "keep\n",
+        ),
+        (SCALARS.to_owned(), ""),
+    ];
+    for (src, markers) in &cases {
+        fs::write(dir.join("assert.shiki"), src).unwrap();
+        if !host && src == SCALARS {
+            // A successful retry with the full prelude would otherwise hide
+            // the regression. Inspect the self-hosted compiler's input list.
+            let out = Command::new(compiler)
+                .current_dir(dir)
+                .args([
+                    "build",
+                    "assert.shiki",
+                    "--target",
+                    "native",
+                    "--emit",
+                    "core-json",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let request: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                request["sources"],
+                serde_json::json!([["assert.shiki", src]])
+            );
+        }
         let mut cmd = Command::new(compiler);
         cmd.current_dir(dir).args([
             "build",
@@ -77,7 +120,7 @@ pub fn compare(dir: &Path, compiler: &Path, host: bool) {
     }
     if host {
         let trace = fs::read_to_string(dir.join("assert.trace")).unwrap();
-        assert_eq!(trace.lines().count(), 4);
+        assert_eq!(trace.lines().count(), cases.len());
         assert!(
             trace
                 .lines()

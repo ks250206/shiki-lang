@@ -65,4 +65,6 @@ ADR 0328 に従い 2 回丸める。
 
 `native_object` と `selfhost_native` が `tests/selfhost/math_bits.rs` の入力を共有する。
 `tests/selfhost/native_order.shiki` は #605・#613 用の左からの加算と積和の比較例で、
-スカラーと SIMD の順に加算はともに 1、積和はともに 0 になる。
+ホストと Stage 2 でスカラーと内積を照合する。明示的な Simd はホストの prelude を
+使うため、同じ入力を `tests/selfhost/native_order_simd.shiki` でも試す。
+いずれも加算は 1、積和は 0 になる。

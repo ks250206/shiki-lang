@@ -62,6 +62,17 @@ Core 検証器は各 ID に一つの定義と型を要求する。`shiki_rt_fram
 `unwind` と `resume` に従って後始末を実行する。最後に `shiki_rt_finish`
 が残った所有者を解放する。比較アサートは失敗時だけ両辺を同期する。
 
+## 比較アサートの診断（#585）
+
+Native Core では左辺が `Int`、`Unit`、`Bool`、`F64` の比較を
+`contract` の分岐に下ろす。失敗時は操作 31 が両辺を表示する。
+このためだけに完全な prelude を読み込むことはない。
+配列・構造体・列挙型・Map などの比較では両辺を左から一度ずつ評価し、
+失敗時だけ元の比較位置で各値を最大 80 文字に切り詰め、超過時は `...` を付ける。
+Stage 2 は非公開の prelude の `assertion_message` を使う。
+Rust ホストも Map のためにこの prelude を読み込んだ場合は同じ関数を使い、
+単独の Core では同等の処理を失敗側のブロックに生成する。
+
 ## 検証と測定方法
 
 Apple M4 Max、macOS 27.2.1、Apple Clang 21.0.0、Rust 1.100.0 の release

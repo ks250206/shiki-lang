@@ -1,6 +1,8 @@
 //! ADR 0309. Build once with the bootstrap profile and exercise the resulting
 //! native Stage 2, including its dynamically linked compiler host.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/assertions.rs"]
+mod assertions;
 #[path = "selfhost_link/capture.rs"]
 mod capture;
 #[path = "selfhost/stage1.rs"]
@@ -256,6 +258,14 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
         b"42\n"
+    );
+
+    fs::write(&src, include_str!("selfhost/native_order.shiki")).unwrap();
+    success(build(&[], "core", true));
+    event("core", "core");
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"1\n1\n0\n0\n"
     );
 
     fs::write(&src, "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println(xs.len() + ys.len())\n}").unwrap();
@@ -934,6 +944,7 @@ fn unified_cli() {
     if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
         check_native_routes(&dir, Some(&stage));
     }
+    assertions::compare(&dir, &stage, false);
     dispatch_regressions(&dir, &stage);
     let run = |exe: &Path, args: &[&str]| {
         Command::new(exe)

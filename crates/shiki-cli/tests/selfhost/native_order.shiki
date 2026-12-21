@@ -10,14 +10,10 @@ fn main() effects { Console } {
   let xs = [1.0e25, 1.0, -1.0e25, 1.0]
   let mut sum = 0.0
   for x in xs { sum += x }
-  let lanes: Simd[F64, 4] = Simd.load(xs, 0)
   println(sum)
-  println(lanes.reduce_add())
   println(dot(xs, [1.0, 1.0, 1.0, 1.0], 4))
   let a = 1.0000000074505806
   let b = 0.9999999925494194
   println(a * b - 1.0)
   println(dot([-1.0, a], [1.0, b], 2))
-  let av: Simd[F64, 2] = Simd.splat(a)
-  println(av.fma(Simd.splat(b), Simd.splat(-1.0))[0])
 }

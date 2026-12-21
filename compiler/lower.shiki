@@ -283,9 +283,7 @@ fn temporary(cx: Context, s: State, id: Int, v: Int) -> Out {
   Ok((State { current: dest, ..next }, next.blocks[dest].params[0].id))
 }
 
-// Portable assertions retain both comparison operands across the branch.
-// Only the failing arm formats them and records the computed trap text.
-fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
+fn lower_assert(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
   let at = site(cx, id)
   if hir.erased(cx.p, cx.file, id) {
     return Ok(unit_value(initial, at)?.0)
@@ -296,6 +294,19 @@ fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
     Syntax.Expr(ExprKind.Binary(o)) if ["==", "!=", "<", "<=", ">", ">="].contains(o) => o,
     _ => "",
   }
+  // Native Slots can report scalar comparisons directly (operation 31).
+  // Only aggregate comparisons need the hidden assertion_message helper.
+  if cx.p.table.native_user && (op == "" || [types.Ty.TyInt, types.Ty.TyUnit, types.Ty.TyBool, types.Ty.TyF64].contains(inferred(cx, c[0])?)) {
+    return contract(cx, initial, id, "assertion failed")
+  }
+  assertion(cx, initial, id, op)
+}
+
+// Portable assertions retain both comparison operands across the branch.
+// Only the failing arm formats them and records the computed trap text.
+fn assertion(cx: Context, initial: State, id: Int, op: String) -> Result[State, Problem] {
+  let at = site(cx, id)
+  let c = cx.arena[id].children
   let (s, cond, values) = if op == "" {
     let (next, v) = expr(cx, initial, id)?
     (next, v, [])
@@ -710,7 +721,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Ok(State { locals, ..s })
     },
     Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
-    Statement.Assert if cx.p.table.native_user || cx.p.g.modules.last().unwrap().path == hir.PRELUDE => assertion(cx, s, c[0]),
+    Statement.Assert if cx.p.table.native_user || cx.p.g.modules.last().unwrap().path == hir.PRELUDE => lower_assert(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, _) = expr(cx, s, c[0])?
