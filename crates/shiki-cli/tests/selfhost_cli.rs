@@ -190,11 +190,9 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         success(build(&[], "core", true));
         event("core", "core");
     });
-    // Nested option fields distinguish missing, null, and present values.
-    // Worker arguments may have effects before the task starts (ADR 0170).
-    for (source, unsupported_site) in [
-        (
-            r#"struct Patch { f: Option[Option[Int]] }
+    // Nested option fields distinguish missing, null, and present values directly in Stage 2 Core (#584).
+    for source in [
+        r#"struct Patch { f: Option[Option[Int]] }
 fn main() effects { Console } {
   for text in ["{}", "{\"f\":null}", "{\"f\":3}"] {
     let p: Patch = Json.decode(text).unwrap()
@@ -202,24 +200,44 @@ fn main() effects { Console } {
     println(Json.encode(p).unwrap())
   }
 }"#,
-            "Json.decode",
-        ),
-        (
-            r#"struct Patch { f: Option[Option[Int]] }
+        r#"struct Patch { f: Option[Option[Int]] }
 fn main() effects { Console } {
   println(Json.encode(Patch { f: None }).unwrap())
 }"#,
-            "Json.encode",
-        ),
-        (
+    ] {
+        fs::write(&src, source).unwrap();
+        let expected = success(
+            Command::new(RUST)
+                .current_dir(&dir)
+                .args([
+                    "run",
+                    "plain.shiki",
+                    "--frontend",
+                    "stage0",
+                    "--target",
+                    "interpreter",
+                ])
+                .output()
+                .unwrap(),
+        );
+        success(build(&[], "core", true));
+        event("core", "core");
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            expected.stdout
+        );
+    }
+
+    // Worker arguments may have effects before the task starts (ADR 0170).
+    {
+        let (source, unsupported_site) = (
             r#"fn tag(x: Int) -> Int effects { Console } { println(x); x }
 async fn work(x: Int) -> Int effects { Async } { x + 1 }
 async fn main() effects { Async, Console } {
   println(await Task.all([1, 2], 2, fn(x: Int) { work(tag(x)) }))
 }"#,
             "tag(x)",
-        ),
-    ] {
+        );
         fs::write(&src, source).unwrap();
         let expected = success(
             Command::new(RUST)

@@ -260,6 +260,26 @@ static int show(Sink *file, Slot root) {
       case VARIANT:
       case RECORD:
         c->name = v.owner->descriptor;
+        if (v.kind == RECORD && v.u.len == 1 &&
+            (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10))) {
+#ifdef SHIKI_BOOTSTRAP_TEXT
+          const char *qdim = c->name[0] == '@' ? c->name + 10 : c->name + 9;
+          Slot mag = v.owner->fields[0];
+          unsigned char text[384];
+          size_t n = decimal_text(mag.word, text, sizeof text, 0, 2);
+          write_bytes(file, text, n);
+          if (qdim[0]) {
+            put_byte(' ', file);
+            put_string(qdim, file);
+          }
+#endif
+          if (!top) {
+            free(stack);
+            return 1;
+          }
+          --top;
+          continue;
+        }
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
         if (v.kind == RECORD && !strcmp(v.owner->descriptor, "<Cell>")) break;

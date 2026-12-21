@@ -1,9 +1,8 @@
-// Csv.records returns every row, including the header when present.
-// Only unquoted empty fields denote missing values.
-fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[String]]], String] {
-  if text.byte_len() > 16777216 {
-    return Err("input exceeds 16 MiB")
-  }
+// Native CSV runtime helpers for Stage 2 AOT (matching codec.rs byte-for-byte).
+// Covers Csv.records, Csv.record_at, Csv.columns, and shared cell/row/option
+// primitives called by compile-time generated typed CSV codecs.
+
+pub fn csv_check_options(opts: Options) -> Result[Unit, String] {
   let d = opts.delimiter
   let q = opts.quote
   if (opts.decimal != '.' && opts.decimal != ',') || d == opts.decimal {
@@ -21,61 +20,450 @@ fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[Stri
   if q == d {
     return Err("CSV quote must differ from the delimiter")
   }
-  let a: Array[Char] = text.chars().collect()
-  let mut end = a.len()
-  while end > 0 && (a[end - 1] == '\r' || a[end - 1] == '\n') { end -= 1 }
-  let mut i = if !a.is_empty() && a[0].to_int() == 65279 { 1 } else { 0 }
-  let mut rows: Array[Array[Option[String]]] = []
-  let mut count = 0
-  while i < end {
-    let prefix = "CSV record " + (rows.len() + 1).to_string() + ": "
-    let mut row: Array[Option[String]] = []
-    loop {
-      if row.len() == 65536 {
-        return Err(prefix + "too many columns")
+  Ok(())
+}
+
+pub fn csv_options_with(delimiter: Char, decimal: Char) -> Result[Options, String] {
+  if delimiter == '"' || delimiter == '\r' || delimiter == '\n' || delimiter.to_int() == 0 || delimiter.to_int() == 65279 {
+    return Err("invalid CSV delimiter")
+  }
+  if decimal != '.' && decimal != ',' {
+    return Err("expected '.' or ',' decimal mark")
+  }
+  Ok(Options { delimiter, quote: '"', decimal, header: true, bom: false, ignore_unknown: false })
+}
+
+fn csv_more_records(b: octets.Bytes, start: Int) -> Bool {
+  let len = b.len()
+  if start >= len {
+    return false
+  }
+  let first = b.at(start)
+  if first == 13 || first == 10 {
+    let mut i = start
+    while i < len {
+      let c = b.at(i)
+      if c != 13 && c != 10 {
+        return true
       }
-      count += 1
-      if count > 1048576 {
-        return Err(prefix + "too many values")
-      }
-      let quoted = a.get(i) == Some(q)
-      let mut value = ""
-      if quoted {
-        i += 1
-        loop {
-          if i == a.len() {
-            return Err(prefix + "unexpected end of input")
+      i += 1
+    }
+    return false
+  }
+  true
+}
+
+fn csv_match_bytes(b: octets.Bytes, pos: Int, pat: octets.Bytes) -> Bool {
+  if pos + pat.len() > b.len() {
+    return false
+  }
+  for j in 0..<pat.len() {
+    if b.at(pos + j) != pat.at(j) {
+      return false
+    }
+  }
+  true
+}
+
+// Parse one RFC 4180 record starting at byte offset `start`.
+// Returns (cells, next_byte_offset, remaining_budget).
+fn csv_read_record(b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: Int, max_cols: Int, remaining: Int) -> Result[(Array[(String, Bool)], Int, Int), String] {
+  let len = b.len()
+  let dlen = delim.len()
+  let d0 = delim.at(0)
+  let mut i = start
+  let mut row: Array[(String, Bool)] = []
+  let mut rem = remaining
+  loop {
+    if row.len() == max_cols {
+      return Err("too many columns")
+    }
+    if rem <= 0 {
+      return Err("too many values")
+    }
+    rem -= 1
+    let quoted = i < len && b.at(i) == q_byte
+    let mut value = ""
+    if quoted {
+      i += 1
+      let body_start = i
+      let mut has_double = false
+      loop {
+        if i >= len {
+          return Err("unexpected end of input")
+        }
+        if b.at(i) == q_byte {
+          if i + 1 < len && b.at(i + 1) == q_byte {
+            has_double = true
+            i += 2
+            continue
           }
-          let c = a[i]
+          if !has_double {
+            value = b.slice(body_start, i).unwrap().to_utf8().unwrap()
+          } else {
+            let mut buf = octets.ByteBuf.with_capacity(i - body_start)
+            let mut j = body_start
+            let mut seg = body_start
+            while j < i {
+              if b.at(j) == q_byte {
+                buf = buf.extend(b.slice(seg, j + 1).unwrap())
+                j += 2
+                seg = j
+              } else {
+                j += 1
+              }
+            }
+            if seg < i { buf = buf.extend(b.slice(seg, i).unwrap()) }
+            value = buf.to_bytes().to_utf8().unwrap()
+          }
           i += 1
-          if c == q {
-            if a.get(i) != Some(q) { break }
-            i += 1
-          }
-          value += c.to_string()
+          break
+        }
+        i += 1
+      }
+    } else {
+      let seg_start = i
+      if dlen == 1 {
+        while i < len {
+          let c = b.at(i)
+          if c == d0 || c == q_byte || c == 13 || c == 10 { break }
+          i += 1
         }
       } else {
-        while i < a.len() && a[i] != d && a[i] != q && a[i] != '\r' && a[i] != '\n' {
-          value += a[i].to_string()
+        while i < len {
+          let c = b.at(i)
+          if c == q_byte || c == 13 || c == 10 || (c == d0 && csv_match_bytes(b, i, delim)) { break }
           i += 1
         }
       }
-      row = row.push(if quoted || !value.is_empty() { Some(value) } else { None })
-      if i == a.len() { break }
-      let c = a[i]
-      i += 1
-      if c == d { continue }
-      if c == '\r' {
-        if a.get(i) != Some('\n') {
-          return Err(prefix + "expected LF after CR")
-        }
-        i += 1
-      } else if c != '\n' {
-        return Err(prefix + "unexpected quote or data after closing quote")
+      if i > seg_start {
+        value = b.slice(seg_start, i).unwrap().to_utf8().unwrap()
       }
+    }
+    row = row.push((value, quoted))
+    if i >= len { break }
+    if csv_match_bytes(b, i, delim) {
+      i += dlen
+      continue
+    }
+    let c = b.at(i)
+    if c == 13 {
+      if i + 1 >= len || b.at(i + 1) != 10 {
+        return Err("expected LF after CR")
+      }
+      i += 2
       break
     }
-    rows = rows.push(row)
+    if c == 10 {
+      i += 1
+      break
+    }
+    return Err("unexpected quote or data after closing quote")
+  }
+  Ok((row, i, rem))
+}
+
+fn csv_cells_option(row: Array[(String, Bool)]) -> Array[Option[String]] {
+  let mut out: Array[Option[String]] = []
+  for (text, quoted) in row {
+    out = out.push(if quoted || !text.is_empty() { Some(text) } else { None })
+  }
+  out
+}
+
+fn csv_skip_bom(b: octets.Bytes) -> Int {
+  if b.len() >= 3 && b.at(0) == 239 && b.at(1) == 187 && b.at(2) == 191 { 3 } else { 0 }
+}
+
+pub fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[String]]], String] {
+  csv_check_options(opts)?
+  if text.byte_len() > 16777216 {
+    return Err("input exceeds 16 MiB")
+  }
+  let b = octets.Bytes.from_utf8(text)
+  let delim = octets.Bytes.from_utf8(opts.delimiter.to_string())
+  let q_byte = opts.quote.to_int()
+  let mut pos = csv_skip_bom(b)
+  let mut rows: Array[Array[Option[String]]] = []
+  let mut rem = 1048576
+  while csv_more_records(b, pos) {
+    let idx = rows.len() + 1
+    let (row, next, left) = csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV record " + idx.to_string() + ": " + e })?
+    rows = rows.push(csv_cells_option(row))
+    pos = next
+    rem = left
   }
   Ok(rows)
+}
+
+pub fn native_record_at(text: String, at: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
+  csv_check_options(opts)?
+  if at < 0 {
+    return Err("CSV position out of range")
+  }
+  let b = octets.Bytes.from_utf8(text)
+  let len = b.len()
+  let mut start = 0
+  let mut scalars = 0
+  while scalars < at && start < len {
+    let c = b.at(start)
+    start += if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    scalars += 1
+  }
+  if scalars != at {
+    return Err("CSV position out of range")
+  }
+  let mut pos = if start == 0 { csv_skip_bom(b) } else { start }
+  if !csv_more_records(b, pos) {
+    return Ok(None)
+  }
+  let delim = octets.Bytes.from_utf8(opts.delimiter.to_string())
+  let q_byte = opts.quote.to_int()
+  let (row, next, _) = csv_read_record(b, pos, delim, q_byte, 65536, 1000000000)?
+  let mut read_scalars = 0
+  let mut i = start
+  while i < next {
+    if b.at(i) < 128 || b.at(i) >= 192 { read_scalars += 1 }
+    i += 1
+  }
+  Ok(Some((csv_cells_option(row), at + read_scalars)))
+}
+
+pub fn native_columns(text: String, delimiter: Char) -> Result[Array[(String, Array[Option[String]])], String] {
+  if delimiter == '"' || delimiter == '\r' || delimiter == '\n' || delimiter.to_int() == 0 || delimiter.to_int() == 65279 {
+    return Err("invalid CSV delimiter")
+  }
+  if text.byte_len() > 16777216 {
+    return Err("input exceeds 16 MiB")
+  }
+  let b = octets.Bytes.from_utf8(text)
+  let delim = octets.Bytes.from_utf8(delimiter.to_string())
+  let mut pos = csv_skip_bom(b)
+  if pos >= b.len() {
+    return Err("missing CSV header")
+  }
+  let mut rem = b.len() + 1
+  let (hrow, after_h, left_h) = csv_read_record(b, pos, delim, 34, 64, rem).map_err(fn(e: String) { "CSV header: " + e })?
+  pos = after_h
+  rem = left_h
+  let mut names: Array[String] = []
+  let mut seen: Set[String] = Set.new()
+  for (name, _) in hrow {
+    if name.is_empty() || seen.contains(name) {
+      return Err("CSV headers must be nonempty and unique")
+    }
+    seen = seen.insert(name)
+    names = names.push(name)
+  }
+  let width = names.len()
+  let mut cols: Array[Array[Option[String]]] = []
+  for _ in 0..<width { cols = cols.push([]) }
+  let mut row_idx = 0
+  while csv_more_records(b, pos) {
+    let rec_num = row_idx + 2
+    let (cells, next, left) = csv_read_record(b, pos, delim, 34, width, rem).map_err(fn(e: String) { "CSV record " + rec_num.to_string() + ": " + e })?
+    if cells.len() != width {
+      return Err("CSV record " + rec_num.to_string() + ": expected " + width.to_string() + " columns, found " + cells.len().to_string())
+    }
+    for j in 0..<width {
+      let (text, quoted) = cells[j]
+      let opt = if quoted || !text.is_empty() { Some(text) } else { None }
+      cols[j] = cols[j].push(opt)
+    }
+    pos = next
+    rem = left
+    row_idx += 1
+  }
+  let mut out: Array[(String, Array[Option[String]])] = []
+  for j in 0..<width { out = out.push((names[j], cols[j])) }
+  Ok(out)
+}
+
+// --- Shared typed CSV decode/encode helpers ---
+
+pub fn csv_read_table(text: String, opts: Options) -> Result[(Option[Array[String]], Array[Array[(String, Bool)]]), String] {
+  if text.byte_len() > 16777216 {
+    return Err("input exceeds 16 MiB")
+  }
+  let b = octets.Bytes.from_utf8(text)
+  let delim = octets.Bytes.from_utf8(opts.delimiter.to_string())
+  let q_byte = opts.quote.to_int()
+  let mut pos = csv_skip_bom(b)
+  let mut rem = 1048576
+  let mut header: Option[Array[String]] = None
+  let mut index = 1
+  if opts.header {
+    if pos >= b.len() {
+      return Err("missing CSV header")
+    }
+    let (hcells, next, left) = csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV header: " + e })?
+    let mut names: Array[String] = []
+    for (s, _) in hcells { names = names.push(s) }
+    header = Some(names)
+    pos = next
+    rem = left
+    index = 2
+  }
+  let mut rows: Array[Array[(String, Bool)]] = []
+  while csv_more_records(b, pos) {
+    let (cells, next, left) = csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV record " + index.to_string() + ": " + e })?
+    rows = rows.push(cells)
+    pos = next
+    rem = left
+    index += 1
+  }
+  Ok((header, rows))
+}
+
+fn csv_debug_quote(s: String) -> String {
+  let mut out = "\""
+  for c in s.chars() {
+    let n = c.to_int()
+    if c == '"' { out += "\\\"" }
+    else if c == '\\' { out += "\\\\" }
+    else if c == '\n' { out += "\\n" }
+    else if c == '\r' { out += "\\r" }
+    else if c == '\t' { out += "\\t" }
+    else if n < 32 || n == 127 { out += "\\u{" + n.to_string_radix(16) + "}" }
+    else { out += c.to_string() }
+  }
+  out + "\""
+}
+
+pub fn csv_unknown(kind: String, key: String) -> String {
+  let cs: Array[Char] = key.chars().collect()
+  let mut preview = key
+  if cs.len() > 64 {
+    preview = ""
+    for i in 0..<64 { preview += cs[i].to_string() }
+  }
+  "unknown " + kind + " " + csv_debug_quote(preview)
+}
+
+// Returns (slots: Array[Int], absent: Array[Int], exact: Bool) where slots[i] = column index or -1.
+pub fn csv_build_plan(labels: Array[String], can_omit: Array[Bool], header: Option[Array[String]], ignore_unknown: Bool) -> Result[(Array[Int], Array[Int], Bool), String] {
+  let n = labels.len()
+  match header {
+    None => {
+      let mut slots: Array[Int] = []
+      for i in 0..<n { slots = slots.push(i) }
+      Ok((slots, [], !ignore_unknown))
+    },
+    Some(names) => {
+      if names.is_empty() {
+        return Err("missing CSV header")
+      }
+      let mut by_label: Map[String, Int] = Map.new()
+      for i in 0..<n { by_label = by_label.insert(labels[i], i) }
+      let mut seen: Set[String] = Set.new()
+      let mut used: Set[Int] = Set.new()
+      let mut slots: Array[Int] = []
+      for name in names {
+        if name.is_empty() || seen.contains(name) {
+          return Err("CSV headers must be nonempty and unique")
+        }
+        seen = seen.insert(name)
+        match by_label.get(name) {
+          Some(idx) => {
+            used = used.insert(idx)
+            slots = slots.push(idx)
+          },
+          None if ignore_unknown => { slots = slots.push(-1) },
+          None => return Err(csv_unknown("CSV header", name)),
+        }
+      }
+      let mut absent: Array[Int] = []
+      for idx in 0..<n {
+        if used.contains(idx) { continue }
+        if can_omit[idx] {
+          absent = absent.push(idx)
+        } else {
+          return Err("missing CSV column " + csv_debug_quote(labels[idx]))
+        }
+      }
+      Ok((slots, absent, true))
+    },
+  }
+}
+
+pub fn csv_parse_int(text: String) -> Result[Int, String] {
+  match text.to_int() {
+    Some(n) => Ok(n),
+    None => Err("expected signed 64-bit integer"),
+  }
+}
+
+pub fn csv_parse_f64(text: String, decimal: Char) -> Result[F64, String] {
+  let norm = if decimal == ',' {
+    if text.contains(".") {
+      return Err("expected decimal comma")
+    }
+    text.replace(",", ".")
+  } else {
+    text
+  }
+  match norm.to_f64() {
+    Some(x) if x.is_finite() => Ok(x),
+    _ => Err("expected finite F64"),
+  }
+}
+
+pub fn csv_parse_bool(text: String) -> Result[Bool, String] {
+  if text == "true" { Ok(true) } else if text == "false" { Ok(false) } else { Err("expected true or false") }
+}
+
+pub fn csv_parse_char(text: String) -> Result[Char, String] {
+  let cs: Array[Char] = text.chars().collect()
+  if cs.len() != 1 { Err("expected one character") } else { Ok(cs[0]) }
+}
+
+pub fn csv_quote_cell(s: String, delimiter: Char, quote: Char) -> Result[String, String] {
+  if s.byte_len() > 16777216 {
+    return Err("output exceeds 16 MiB")
+  }
+  let mut needs = s.is_empty() || s.starts_with("\u{feff}")
+  if !needs {
+    for c in s.chars() {
+      if c == delimiter || c == quote || c == '\r' || c == '\n' {
+        needs = true
+        break
+      }
+    }
+  }
+  if !needs {
+    return Ok(s)
+  }
+  let q = quote.to_string()
+  let out = q + s.replace(q, q + q) + q
+  if out.byte_len() > 16777216 {
+    return Err("output exceeds 16 MiB")
+  }
+  Ok(out)
+}
+
+pub fn csv_format_f64(x: F64, decimal: Char, delimiter: Char, quote: Char) -> Result[String, String] {
+  if !x.is_finite() {
+    return Err("expected finite number or boolean")
+  }
+  let a = if x < 0.0 { -x } else { x }
+  let raw = if a == 0.0 || (a >= 0.0001 && a < 1.0e16) {
+    let s = x.to_string()
+    if s.contains(".") || s.contains("e") || s.contains("E") { s } else { s + ".0" }
+  } else {
+    let text = a.to_string()
+    let mut first = 0
+    let mut end = text.len()
+    let mut exponent = end - 1
+    if a < 1.0 {
+      first = 2
+      while text.get(first) == Some('0') { first += 1 }
+      exponent = 1 - first
+    }
+    while text.get(end - 1) == Some('0') { end -= 1 }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let fraction = if end > first + 1 { "." + text[first + 1..<end] } else { "" }
+    sign + text[first..<first + 1] + fraction + "e" + exponent.to_string()
+  }
+  let formatted = if decimal == ',' { raw.replace(".", ",") } else { raw }
+  csv_quote_cell(formatted, delimiter, quote)
 }

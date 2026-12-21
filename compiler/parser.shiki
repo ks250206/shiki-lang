@@ -701,7 +701,7 @@ fn debug_quote(s: String) -> String {
 }
 
 // Translate wire symbols to source units, sharing the checked arithmetic.
-pub fn wire_dimension(raw: String) -> Result[String, String] {
+pub fn wire_unit_spec(raw: String) -> Result[(String, F64, F64), String] {
   // Preserve source positions through superscript expansion and SI aliases.
   let source = raw.trim()
   let mut offsets: Array[Int] = []
@@ -777,7 +777,13 @@ pub fn wire_dimension(raw: String) -> Result[String, String] {
       }
     }
   }
-  Ok(si.canonical_name(unit(p, 0, parsed.pos).dimension))
+  let u = unit(p, 0, parsed.pos)
+  Ok((si.canonical_name(u.dimension), u.scale, u.offset))
+}
+
+pub fn wire_dimension(raw: String) -> Result[String, String] {
+  let (dim, _, _) = wire_unit_spec(raw)?
+  Ok(dim)
 }
 
 // A unit expression of Quantity[F64, ...] (`Parser::unit`).

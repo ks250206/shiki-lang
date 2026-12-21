@@ -420,6 +420,6 @@ Ok("{\"n\":5}")
 
 ## 対応範囲
 
-変換部分は Playground、CLI のインタプリタ、ネイティブ、Wasm、JavaScript の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。文字列を読む `csv.open_text` と `csv.next_text` はすべてのターゲットで使えます。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
+変換部分は Playground、CLI のインタプリタ、ネイティブ（`--target native --pipeline core` のコンパイル時静的コーデック生成を含む）、Wasm、JavaScript の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。文字列を読む `csv.open_text` と `csv.next_text` はすべてのターゲットで使えます。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
 
 入出力は各 16 MiB までです。読み込む JSON の値と CSV のセルは、1 回の読み込みでそれぞれ 1,048,576 個までです。型引数は `T: Codec` の制約を通して変換します。関数、非 `String` キーの `Map`、`newtype` の直接変換、フィールド以外の二重の `Option` には対応していません（カスタム変換には `@serde(with = ...)` を使用できます）。不変条件のある型を作るときは基底型に読み込み、`try_from` を呼びます。

@@ -131,11 +131,12 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.csv" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {
-                format!(
-                    "{}{}",
-                    shiki_interpreter::standard_module("std.csv").unwrap(),
-                    include_str!("providers/csv.shiki")
-                )
+                let source = shiki_interpreter::standard_module("std.csv").unwrap();
+                let base = source.replace("Csv.record_at(", "native_record_at(");
+                assert_ne!(base, source, "missing std.csv record_at hook");
+                let headed =
+                    base.replacen("module std.csv\n", "module std.csv\nimport std.octets\n", 1);
+                format!("{headed}{}", include_str!("providers/csv.shiki"))
             })
         }
         "std.serde" => {
@@ -146,7 +147,25 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 assert_ne!(parsed, source, "missing std.serde parser hook");
                 let base = parsed.replace("Json.encode(s)", "native_encode(s)");
                 assert_ne!(base, parsed, "missing std.serde encoder hook");
-                format!("{base}{}", include_str!("providers/serde.shiki"))
+                let headed = base.replacen(
+                    "module std.serde\n",
+                    "module std.serde\nimport std.octets\nimport std.wire\n",
+                    1,
+                );
+                format!("{headed}{}", include_str!("providers/serde.shiki"))
+            })
+        }
+        "std.ui" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let source = shiki_interpreter::standard_module("std.ui").unwrap();
+                let base = source.replace("Bytes.base64(", "shikiUiBytes.base64(");
+                assert_ne!(base, source, "missing std.ui base64 hook");
+                base.replacen(
+                    "module std.ui\n",
+                    "module std.ui\nimport std.bytes as shikiUiBytes\n",
+                    1,
+                )
             })
         }
         "std.regex" => include_str!("providers/regex.shiki"),

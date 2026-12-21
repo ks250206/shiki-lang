@@ -664,3 +664,97 @@ fn columns(g: resolve.Globals, t: Ty, depth: Int) -> Int {
 pub fn csv_table(g: resolve.Globals, t: Ty) -> Bool {
   match t { Ty.TyArray(row) => columns(g, row, 0) > 0, _ => false }
 }
+
+// --- Shared compile-time metadata helpers for Stage 2 static codec generation ---
+
+pub struct CustomInfo {
+  pub wire: Ty,
+  pub enc_name: String,
+  pub dec_name: String,
+  pub enc_result: Bool,
+  pub dec_result: Bool,
+}
+
+pub fn attr_value(attrs: Array[Attribute], kind: String, key: String) -> Option[Name] {
+  value(attrs, kind, key)
+}
+
+pub fn attr_unquote(s: String) -> String { unquote(s) }
+
+pub fn attr_option(attrs: Array[Attribute], key: String) -> String { option(attrs, key) }
+
+pub fn attr_external(attrs: Array[Attribute], name: String, style: String, kind: String) -> String {
+  external(attrs, name, style, kind)
+}
+
+pub fn unit_spec(attrs: Array[Attribute]) -> Option[(String, F64, F64)] {
+  let n = value(attrs, "serde", "unit")?
+  match parser.wire_unit_spec(unquote(n.text)) {
+    Ok(spec) => Some(spec),
+    Err(_) => None,
+  }
+}
+
+// Extract checked custom serializer/deserializer names (as written in `r.home`)
+// together with the wire type and whether each function returns Result[_, String].
+pub fn custom_info(g: resolve.Globals, r: resolve.Record, i: Int) -> Option[CustomInfo] {
+  let attrs = r.source.fields[i].attributes
+  let prefix = value(attrs, "serde", "with")
+  let mut enc = value(attrs, "serde", "serialize")
+  let mut dec = value(attrs, "serde", "deserialize")
+  if let Some(n) = prefix {
+    let raw = unquote(n.text)
+    let mut base = raw + "_"
+    if resolve.alias_module(g, r.home, raw).is_some() {
+      base = raw + "."
+    }
+    enc = Some(Name { text: base + "encode", ..n })
+    dec = Some(Name { text: base + "decode", ..n })
+  }
+  let enc_n = enc?
+  let dec_n = dec?
+  let enc_raw = unquote(enc_n.text)
+  let dec_raw = unquote(dec_n.text)
+  let enc_res = resolve.value_name(g, r.home, enc_raw.replace(".", "::"))
+  let dec_res = resolve.value_name(g, r.home, dec_raw.replace(".", "::"))
+  let enc_sig = g.functions.get(enc_res)?
+  let dec_sig = g.functions.get(dec_res)?
+  let (wire, enc_result) = match enc_sig.result {
+    Ty.TyResult(t, Ty.TyString) => (t, true),
+    other => (other, false),
+  }
+  let dec_result = match dec_sig.result {
+    Ty.TyResult(_, Ty.TyString) => true,
+    _ => false,
+  }
+  Some(CustomInfo { wire, enc_name: enc_raw.replace("::", "."), dec_name: dec_raw.replace("::", "."), enc_result, dec_result })
+}
+
+// Collect static external keys of a record (including nested flattened structs)
+// and whether the record directly or transitively has a flattened Map[String, V].
+pub fn flat_keys(g: resolve.Globals, q: String, args: Array[Ty], kind: String) -> (Array[String], Bool) {
+  let mut out: Array[String] = []
+  let mut has_map = false
+  let r = match g.records.get(q) { Some(rec) => rec, None => return (out, false) }
+  let style = option(r.source.attributes, "rename_all")
+  for i in 0..<r.fields.len() {
+    let f = r.fields[i]
+    let attrs = r.source.fields[i].attributes
+    if derive.serde_flag(attrs, "skip") { continue }
+    let concrete = types.substitute(f.ty, r.generics, args)
+    if derive.serde_flag(attrs, "flatten") {
+      match concrete {
+        Ty.TyNamed(inner, xs) if g.records.contains_key(inner) => {
+          let (sub_keys, sub_map) = flat_keys(g, inner, xs, kind)
+          for k in sub_keys { out = out.push(k) }
+          if sub_map { has_map = true }
+        },
+        Ty.TyMap(_, _) => { has_map = true },
+        _ => (),
+      }
+    } else {
+      out = out.push(external(attrs, f.name, style, kind))
+    }
+  }
+  (out, has_map)
+}

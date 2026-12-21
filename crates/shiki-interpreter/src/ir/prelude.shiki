@@ -471,6 +471,38 @@ pub fn string_trim_start(s: String) -> String { slice(s, trimmed_start(s), s.byt
 
 pub fn string_trim_end(s: String) -> String { slice(s, 0, trimmed_end(s, 0)) }
 
+fn char_in_set(c: Char, set: String) -> Bool {
+  let n = set.byte_len()
+  let mut i = 0
+  while i < n {
+    if decode(set, i) == c { return true }
+    i = next_boundary(set, i)
+  }
+  false
+}
+
+pub fn string_trim_start_matches(s: String, set: String) -> String {
+  let n = s.byte_len()
+  let mut i = 0
+  while i < n && char_in_set(decode(s, i), set) { i = next_boundary(s, i) }
+  slice(s, i, n)
+}
+
+pub fn string_trim_end_matches(s: String, set: String) -> String {
+  let mut end = s.byte_len()
+  while end > 0 {
+    let mut i = end - 1
+    while continuation(intrinsic_str_byte(s, i)) { i -= 1 }
+    if !char_in_set(decode(s, i), set) { return slice(s, 0, end) }
+    end = i
+  }
+  ""
+}
+
+pub fn string_trim_matches(s: String, set: String) -> String {
+  string_trim_end_matches(string_trim_start_matches(s, set), set)
+}
+
 fn char_list(s: String) -> Array[Char] {
   let n = s.byte_len()
   let mut out: Array[Char] = []
