@@ -438,8 +438,11 @@ fn rejection(at: ir.Span, message: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, message.strip_prefix("SHK-B001 ").unwrap_or(message))
 }
 
-pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, resolve.Problem] {
-  let mut out = "; shiki ABI 3 slots 3 (before Core optimization and RC elision)\n"
+// Keep a single rejection order for native execution, objects and listings.
+// Only the listing needs storage classes and the pre-optimization ownership
+// plan. The bridge builds the executable plan from optimized Core.
+pub fn describe(p: ir.Program, bootstrap: Bool, display: Bool) -> Result[String, resolve.Problem] {
+  let mut out = if display { "; shiki ABI 3 slots 3 (before Core optimization and RC elision)\n" } else { "" }
   let mut main_found = false
   for (i, f) in p.functions.iter().enumerate() {
     let s = f.signature
@@ -457,12 +460,13 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, resolve.Proble
         return Err(rejection(s.item.span, "native effect " + p.operations[id].item.name))
       }
     }
-    out += "; f" + i.to_string() + " " + s.item.name
+    if display { out += "; f" + i.to_string() + " " + s.item.name }
     for param in s.params {
       let slot = abi.slot(p, param.ty).map_err(fn(m: String) { rejection(param.item.span, m) })?
-      out += " " + abi.mode(slot, param.is_local) + "(" + slot.words + ")"
+      if display { out += " " + abi.mode(slot, param.is_local) + "(" + slot.words + ")" }
     }
-    out += " -> " + abi.mode(abi.slot(p, s.result).map_err(fn(m: String) { rejection(s.item.span, m) })?, false) + "\n"
+    let result = abi.slot(p, s.result).map_err(fn(m: String) { rejection(s.item.span, m) })?
+    if display { out += " -> " + abi.mode(result, false) + "\n" }
     let mut kinds: Map[Int, String] = Map.new()
     let mut heap: Set[Int] = Set.new()
     for b in f.blocks {
@@ -471,9 +475,11 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, resolve.Proble
           return Err(rejection(d.span, "native span width"))
         }
         let slot = abi.slot(p, d.ty).map_err(fn(m: String) { rejection(d.span, m) })?
-        kinds = kinds.insert(d.id, abi.storage(slot))
-        if slot.heap { heap = heap.insert(d.id) }
-        out += "; slot v" + d.id.to_string() + " " + slot.kind + "(" + slot.words + ")\n"
+        if display {
+          kinds = kinds.insert(d.id, abi.storage(slot))
+          if slot.heap { heap = heap.insert(d.id) }
+          out += "; slot v" + d.id.to_string() + " " + slot.kind + "(" + slot.words + ")\n"
+        }
       }
       for inst in b.instructions {
         match inst.op {
@@ -493,8 +499,10 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, resolve.Proble
         _ => (),
       }
     }
-    let live = live_in(f.blocks, heap)
-    for index in 0..<f.blocks.len() { out += block(p, f, index, heap, live, kinds) }
+    if display {
+      let live = live_in(f.blocks, heap)
+      for index in 0..<f.blocks.len() { out += block(p, f, index, heap, live, kinds) }
+    }
   }
   if !main_found {
     return Err(rejection(ir.Span { file: 0, start: 0, end: 0 }, "missing main"))
@@ -504,4 +512,31 @@ pub fn describe(p: ir.Program, bootstrap: Bool) -> Result[String, resolve.Proble
 
 fn narrow(s: ir.Span) -> Bool {
   ir.below(s.file, 4294967296) && ir.below(s.start, 4294967296) && ir.below(s.end, 4294967296)
+}
+
+@test
+fn native_checks_without_a_listing() {
+  let header = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\neffect e0 \"Write\" @0:0..1\n"
+  let main = "fn f0 m0 \"main\" @0:2..6 -> Unit !{}\n"
+  let body = "  b0 @0:7..20\n    v0: Unit = const () [total] @0:8..10\n    return v0 @0:11..18\nend f0\n"
+  let p = ir.read(header + main + body).unwrap()
+  assert describe(p, false, false) == Ok("")
+  assert describe(p, false, true).unwrap() == "; shiki ABI 3 slots 3 (before Core optimization and RC elision)\n; f0 main -> Immediate\n; slot v0 Unit()\n; block0 inputs []\n; ssa.i64 v0 = iconst\n; v0 = const () failure\n; sync v0 return\n; edge -1 cleanup\n"
+
+  // The first rejection must survive even when a later check also fails.
+  let check = fn(source: String, start: Int, end: Int, reason: String) {
+    let program = ir.read(header + source).unwrap()
+    let expected = rejection(ir.Span { file: 0, start, end }, reason)
+    assert describe(program, false, false) == Err(expected)
+    assert describe(program, false, true) == Err(expected)
+  }
+  check(main.replace("main", "other") + body, 0, 0, "missing main")
+  check(main.replace("!{}", "!{e0}") + "  param 0 \"x\" @0:6..7: Int\n" + body, 2, 6, "main parameters")
+  check(main.replace("Unit !{}", "Never !{e0}") + body, 2, 6, "native effect Write")
+  check(main.replace("Unit", "Never") + body, 2, 6, "native representation")
+  let tail = body.replace("return v0", "tail_jump b0()")
+  check(main + tail, 11, 18, "native tail jump")
+  check(main + tail.replace("const () [total]", "handle e0(v0, v0) [effect]"), 8, 10, "handler or intrinsic")
+  check(main + tail.replace("const () [total]", "perform e0() [effect]"), 8, 10, "native perform")
+  check(main + tail.replace("8..10", "8..4294967296"), 8, 4294967296, "native span width")
 }
