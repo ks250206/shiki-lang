@@ -1095,3 +1095,143 @@ fn frame_allocation_failure_reports_shk_b002_and_unwinds() {
         }
     }
 }
+
+#[path = "selfhost/math_bits.rs"]
+mod math_bits;
+
+// The Windows and macOS native jobs also run this test without a bootstrap
+// compiler. Exercise the very same opcodes and inputs as selfhost_native.
+#[test]
+fn portable_unary_bits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("math.shiki"), math_bits::source()).unwrap();
+    let reference = Command::new(CLI)
+        .current_dir(dir)
+        .env("SHIKI_FRONTEND", "stage0")
+        .args([
+            "run",
+            "math.shiki",
+            "--target",
+            "interpreter",
+            "--pipeline",
+            "legacy",
+        ])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    let inputs = math_bits::MAGNITUDES
+        .iter()
+        .map(|n| format!("UINT64_C({n})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let probe = format!(
+        r#"#include <inttypes.h>
+typedef uint32_t U;
+#include "numbers.c"
+int main(void) {{
+  const uint64_t inputs[] = {{{inputs}}};
+  const U ops[] = {{95,96,97,98,103,104,105,106}};
+  for (size_t i = 0; i < sizeof inputs / sizeof *inputs; ++i)
+    for (uint64_t sign = 0; sign < 2; ++sign)
+      for (size_t j = 0; j < sizeof ops / sizeof *ops; ++j)
+        printf("%" PRIu64 "\n", (uint64_t)user_number(ops[j], inputs[i] | (sign << 63), 0, 0, NULL, 0));
+}}
+"#
+    );
+    fs::write(dir.join("probe.c"), probe).unwrap();
+    let mut cc = Command::new(if cfg!(windows) { "clang" } else { "cc" });
+    cc.current_dir(dir)
+        .args(["-std=c99", "-O3", "-DNDEBUG", "-I"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../shiki-rt/c"))
+        .args(["probe.c", "-o", "probe.exe"]);
+    if cfg!(unix) {
+        cc.arg("-lm");
+    }
+    success(cc.output().unwrap());
+    let out = Command::new(dir.join("probe.exe")).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let words = |data: Vec<u8>| {
+        String::from_utf8(data)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse::<u64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let actual = words(out.stdout);
+    assert_eq!(actual, words(reference.stdout));
+    assert_eq!(actual.len(), math_bits::MAGNITUDES.len() * 16);
+    // Lock the common bit stream as well as comparing the two local
+    // implementations: an architecture-dependent NaN can affect both.
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for word in &actual {
+        digest.update(word.to_be_bytes());
+    }
+    assert_eq!(
+        format!("{:x}", digest.finalize()),
+        "94bdfb8f6fa05f4775c61ff766e4522017456104cc6464cdc6b602e4760f500e"
+    );
+    for (&bits, pair) in math_bits::MAGNITUDES.iter().zip(actual.as_chunks::<16>().0) {
+        let x = f64::from_bits(bits);
+        for row in pair.as_chunks::<8>().0 {
+            if x > 1.0 {
+                assert_eq!(&row[1..3], &[0x7ff8_0000_0000_0000; 2]);
+            }
+            if x.is_infinite() {
+                assert_eq!(row[0], 0x7ff8_0000_0000_0000);
+            }
+        }
+    }
+}
+
+#[test]
+fn unary_math_and_order_stay_on_core() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let order = include_str!("selfhost/native_order.shiki");
+    for src in [
+        "fn main() effects { Console } {
+          let x = 0.75
+          println([x.tan(), x.asin(), x.acos(), x.atan(), x.sinh(), x.cosh(), x.tanh(), x.cbrt()])
+        }",
+        order,
+    ] {
+        fs::write(dir.join("main.shiki"), src).unwrap();
+        let run = |target: &str, simd: &str| {
+            let mut cmd = Command::new(CLI);
+            cmd.current_dir(dir).env("SHIKI_FRONTEND", "stage0").args([
+                "run",
+                "main.shiki",
+                "--target",
+                target,
+            ]);
+            if target == "native" {
+                cmd.env("SHIKI_PIPELINE_TRACE", dir.join("trace"))
+                    .env_remove("SHIKI_NATIVE_OPT_ENABLE")
+                    .env_remove("SHIKI_NATIVE_OPT_DISABLE")
+                    .env(simd, "simd");
+            } else {
+                cmd.args(["--pipeline", "legacy"]);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out.stdout
+        };
+        let reference = run("interpreter", "");
+        if src == order {
+            assert_eq!(reference, b"1\n1\n1\n0\n0\n0\n");
+        }
+        for simd in ["SHIKI_NATIVE_OPT_DISABLE", "SHIKI_NATIVE_OPT_ENABLE"] {
+            assert_eq!(run("native", simd), reference);
+        }
+    }
+    let trace = fs::read_to_string(dir.join("trace")).unwrap();
+    assert_eq!(trace.lines().count(), 4);
+    assert!(
+        trace
+            .lines()
+            .all(|line| serde_json::from_str::<Value>(line).unwrap()["actualRoute"] == "core"),
+        "{trace}"
+    );
+}

@@ -32,6 +32,8 @@ Stage 2 expands a `pub macro` in its defining module’s scope. Use `p.round_up!
 
 From the repository root, run `shiki build examples/imported-macro/main.shiki --target native --pipeline core -o round-up`. The resulting program prints `40`, `8` and `7` on separate lines.
 
+Native AOT links the `F64` methods `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh` and `cbrt` directly. They use the same operation order as the interpreter under [ADR 0135](https://github.com/ks250206/shiki-lang/blob/main/specification/0135-shared-transcendental-functions.md).
+
 ### Check which route a build took
 
 ```sh

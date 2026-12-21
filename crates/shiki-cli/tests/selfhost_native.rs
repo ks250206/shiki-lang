@@ -2,6 +2,8 @@
 #![cfg(not(target_family = "wasm"))]
 use object::{Object, ObjectSymbol};
 use shiki_interpreter::{ir, native_abi, native_codegen};
+#[path = "selfhost/math_bits.rs"]
+mod math_bits;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
@@ -110,6 +112,7 @@ fn numeric_builtins(dir: &Path, stage: &Path) {
     for src in [
         include_str!("../../../tests/conformance/transcendental-bits.shiki"),
         include_str!("selfhost/native_math.shiki"),
+        &math_bits::source(),
         include_str!("selfhost/native_ad.shiki"),
         // Map lookup and nullable columns must preserve the F64 tape index.
         include_str!("selfhost/native_ad_collections.shiki"),

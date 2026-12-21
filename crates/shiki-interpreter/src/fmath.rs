@@ -735,6 +735,12 @@ mod m_cos {
 }
 pub use m_cos::*;
 
+// Domain errors must not inherit the architecture's invalid-operation NaN
+// sign. A NaN operand still propagates its payload (ADR 0135).
+fn domain_nan(x: f64) -> f64 {
+    if x.is_nan() { x + x } else { f64::NAN }
+}
+
 mod m_tan {
     use super::*;
     pub fn tan(x: f64) -> f64 {
@@ -753,7 +759,7 @@ mod m_tan {
 
         /* tan(Inf or NaN) is NaN */
         if ix >= 0x7ff00000 {
-            return x - x;
+            return domain_nan(x);
         }
 
         /* argument reduction */
@@ -803,7 +809,7 @@ mod m_asin {
                 /* asin(1) = +-pi/2 with inexact */
                 return x * PIO2_HI + f64::from_bits(0x3870000000000000);
             } else {
-                return 0.0 / (x - x);
+                return domain_nan(x);
             }
         }
         /* |x| < 0.5 */
@@ -880,7 +886,7 @@ mod m_acos {
                 }
                 return 0.;
             }
-            return 0. / (x - x);
+            return domain_nan(x);
         }
         /* |x| < 0.5 */
         if ix < 0x3fe00000 {

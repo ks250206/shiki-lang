@@ -44,6 +44,8 @@ Stage 2 は `pub macro` を定義元のスコープで展開します。`import 
 
 リポジトリのルートで `shiki build examples/imported-macro/main.shiki --target native --pipeline core -o round-up` を実行すると、生成したプログラムは `40`、`8`、`7` を順に出力します。
 
+ネイティブ AOT は `F64` の `tan`・`asin`・`acos`・`atan`・`sinh`・`cosh`・`tanh`・`cbrt` を直接リンクします。これらの関数は [ADR 0135](https://github.com/ks250206/shiki-lang/blob/main/specification/0135-shared-transcendental-functions.md) に従い、インタープリターと同じ演算順で計算します。
+
 ### ビルド経路を確認する
 
 ```sh
