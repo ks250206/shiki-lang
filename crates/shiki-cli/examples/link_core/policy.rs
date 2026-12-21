@@ -144,6 +144,7 @@ pub fn command(
     let vars = linker_env();
     let grants = json!({
         "file_limit":64 * 1024 * 1024,
+        "timeout_ms": 60000,
         "files":{"root":root,"temp":".","allow":["read","create","modify"]},
         "environment":vars.keys().collect::<Vec<_>>(),
         "c_functions":{"shiki_emit_v1":{"library":std::path::absolute(library)?,"params":["Array[Int]"],"result":"Int"}},
