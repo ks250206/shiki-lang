@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from selfhost_bootstrap import parity
+from selfhost_bootstrap import keep_stage2_standalone, parity
 from selfhost_determinism import raise_stack_limit
 
 
@@ -71,3 +71,24 @@ class Bootstrap(unittest.TestCase):
                     (diff["stage"], diff["artifact"], diff["offset"]), (stage, name, 5)
                 )
                 self.assertEqual((diff["stage2Hex"], diff["stage3Hex"]), ("35", "58"))
+
+    def test_keep_stage2_standalone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "s2/stage2"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"stage2-bin")
+            dll = root / "shiki_compiler.dll"
+            import_lib = root / "shiki_compiler.dll.lib"
+            dll.write_bytes(b"bridge-dll")
+            import_lib.write_bytes(b"import-lib")
+            dest = root / "out"
+            keep_stage2_standalone(binary, import_lib, dest)
+            exe = "stage2.exe" if os.name == "nt" else "stage2"
+            self.assertEqual((dest / exe).read_bytes(), b"stage2-bin")
+            self.assertEqual((dest / "shiki_compiler.dll").read_bytes(), b"bridge-dll")
+            self.assertFalse((dest / "shiki_compiler.dll.lib").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

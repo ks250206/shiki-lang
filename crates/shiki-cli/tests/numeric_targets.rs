@@ -2,6 +2,18 @@
 use serde_json::Value;
 use std::process::Command;
 
+fn shiki_command() -> Command {
+    let mut command = Command::new(
+        std::env::var_os("SHIKI_TEST_CLI").unwrap_or_else(|| env!("CARGO_BIN_EXE_shiki").into()),
+    );
+    if std::env::var_os("SHIKI_TEST_CLI").is_some() {
+        command
+            .env("RUSTC", "/nonexistent/rustc")
+            .env("CARGO", "/nonexistent/cargo");
+    }
+    command
+}
+
 /// The same numerical assertions run under `shiki test` and in the emitted
 /// program. SHIKI_STAGE2_BIN selects a separate Stage 2 during bootstrap.
 #[test]
@@ -18,7 +30,7 @@ fn numerical_standard_modules() {
             env!("CARGO_MANIFEST_DIR")
         );
         let run = |args: &[&str]| {
-            let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            let output = shiki_command()
                 .current_dir(dir.path())
                 .args(args)
                 .output()
@@ -93,7 +105,8 @@ fn packed_numeric_targets() {
             "{}/../../tests/packed-numeric/{name}.shiki",
             env!("CARGO_MANIFEST_DIR")
         );
-        let seed = std::ffi::OsString::from(env!("CARGO_BIN_EXE_shiki"));
+        let seed = std::env::var_os("SHIKI_TEST_CLI")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_shiki").into());
         if name == "operations" {
             // Source maps must use the same expanded prelude as the Core spans.
             let dir = tempfile::tempdir().unwrap();
@@ -183,7 +196,7 @@ fn numeric_modules_with_unused_host_wrappers() {
         "/../../tests/packed-numeric/cross_modules.shiki"
     );
     for target in ["interpreter", "native", "jit", "js", "wasm-gc"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let out = shiki_command()
             .args(["run", path, "--target", target, "--no-cache"])
             .output()
             .unwrap();

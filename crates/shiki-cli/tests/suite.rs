@@ -39,8 +39,6 @@ mod local_views;
 mod native_fastpath;
 #[path = "notebook.rs"]
 mod notebook;
-#[path = "numeric_targets.rs"]
-mod numeric_targets;
 #[path = "phase0_combinators.rs"]
 mod phase0_combinators;
 #[path = "phase0_ergonomics.rs"]

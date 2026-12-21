@@ -242,7 +242,18 @@ def keep_stage2_inputs(artifacts, destination):
         shutil.copy2(artifacts / name, destination / name)
 
 
-def bootstrap(work, release, report, keep_stage1, keep_stage2=None):
+def keep_stage2_standalone(binary, library, destination):
+    """Export the verified standalone Stage 2 executable and its sibling bridge."""
+    destination.mkdir(parents=True, exist_ok=True)
+    exe = "stage2.exe" if sys.platform == "win32" else "stage2"
+    shutil.copy2(binary, destination / exe)
+    runtime = library.with_suffix("") if library.name.endswith(".dll.lib") else library
+    shutil.copy2(runtime, destination / runtime.name)
+
+
+def bootstrap(
+    work, release, report, keep_stage1, keep_stage2=None, keep_standalone=None
+):
     report["sources"] = compiler_sources()
     stages = report["stages"]
     flags = ["--release"] if release else []
@@ -327,6 +338,8 @@ def bootstrap(work, release, report, keep_stage1, keep_stage2=None):
         shutil.copy2(binaries[1], keep_stage1)
     if keep_stage2:
         keep_stage2_inputs(roots[0] / "artifacts", keep_stage2)
+    if keep_standalone:
+        keep_stage2_standalone(binaries[2], lib, keep_standalone)
 
 
 def main():
@@ -337,6 +350,11 @@ def main():
     )
     parser.add_argument(
         "--keep-stage2", type=Path, help="copy verified SHIKI_STAGE2_DIR inputs"
+    )
+    parser.add_argument(
+        "--keep-stage2-standalone",
+        type=Path,
+        help="copy verified standalone Stage 2 binary and bridge library",
     )
     parser.add_argument("--release", action="store_true")
     parser.add_argument(
@@ -354,6 +372,8 @@ def main():
         args.keep_stage1 = args.keep_stage1.resolve()
     if args.keep_stage2:
         args.keep_stage2 = args.keep_stage2.resolve()
+    if args.keep_stage2_standalone:
+        args.keep_stage2_standalone = args.keep_stage2_standalone.resolve()
     os.chdir(ROOT)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     report = {
@@ -368,7 +388,14 @@ def main():
     }
     with tempfile.TemporaryDirectory(dir=args.report.parent) as tmp:
         try:
-            bootstrap(Path(tmp), args.release, report, args.keep_stage1, args.keep_stage2)
+            bootstrap(
+                Path(tmp),
+                args.release,
+                report,
+                args.keep_stage1,
+                args.keep_stage2,
+                args.keep_stage2_standalone,
+            )
         except (
             OSError,
             ValueError,

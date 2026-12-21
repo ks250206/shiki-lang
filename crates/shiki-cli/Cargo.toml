@@ -140,6 +140,10 @@ name = "neural"
 path = "tests/neural.rs"
 
 [[test]]
+name = "numeric_targets"
+path = "tests/numeric_targets.rs"
+
+[[test]]
 name = "science"
 path = "tests/science.rs"
 
