@@ -164,3 +164,67 @@ fn tensor_kernels_preserve_values_and_diagnostics() {
     assert!(built.success());
     assert!(Command::new(exe).status().unwrap().success());
 }
+
+#[cfg(unix)]
+#[test]
+fn fixed_objects_single_allocation() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("fixed_objects");
+    let built = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/fixed_objects.c",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    assert!(Command::new(exe).status().unwrap().success());
+}
+
+/// Opt-in (`SHIKI_RT_SANITIZE=1`): every C harness under ASan and UBSan,
+/// including leak detection. Needs a compiler with sanitizer runtimes.
+#[cfg(unix)]
+#[test]
+fn c_harnesses_under_sanitizers() {
+    use std::process::Command;
+    if std::env::var_os("SHIKI_RT_SANITIZE").is_none_or(|v| v != "1") {
+        return;
+    }
+    for name in [
+        "counts",
+        "hotpaths",
+        "host_ops",
+        "tensor",
+        "tree_keys",
+        "fixed_objects",
+    ] {
+        let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("{name}-sanitized"));
+        let built = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-g",
+                "-O1",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-fno-omit-frame-pointer",
+                "-I",
+                env!("OUT_DIR"),
+            ])
+            .arg(format!("tests/{name}.c"))
+            .args(["-pthread", "-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{name}: {built:?}");
+        let run = Command::new(&exe)
+            .env("ASAN_OPTIONS", "detect_leaks=1")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{name}: {run:?}");
+    }
+}

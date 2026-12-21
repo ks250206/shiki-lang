@@ -527,6 +527,7 @@ native_counts!(
     sync_count,
     reload_count,
     vector_checks_elided,
+    inline_count,
 );
 
 /// Per-call state behind `RtContext::user`.

@@ -51,7 +51,9 @@ static void objects(void) {
   site->n = 2;
   site->dst = 2;
   assert(!shiki_rt_value(&ctx, f, site, VARIANT));
-  assert(c.alloc_count == 2 && c.calloc_count == 4 && c.calloc_bytes == 272);
+  // The variant header and its two Slots now share one zeroed request (#606).
+  assert(c.alloc_count == 2 && c.calloc_count == 3 && c.calloc_bytes == 272);
+  assert(c.inline_count == 1);
   assert(c.retain_count == 2 && !c.release_count && c.payload_bytes == 112);
   assert(c.opcode_count == 1 && c.zero_init_bytes == 272);
   // A failing child frame holds one more pin. Finish the failed frames
