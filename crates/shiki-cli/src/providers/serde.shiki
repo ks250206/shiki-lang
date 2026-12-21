@@ -1,9 +1,21 @@
-// Bounded RFC 8259 parser for std.serde.Value. Keep integer tokens
-// distinct from floating point tokens and reject duplicate fields.
+// Bounded RFC 8259 parser for std.serde.Value (matching standard/serde.rs).
+// Keep integer tokens distinct from floating point tokens, preserve exact
+// error messages and byte offsets, and reject duplicate fields in document order.
 fn slice(a: Array[Char], start: Int, end: Int) -> String {
   let mut s = ""
   for i in start..<end { s += a[i].to_string() }
   s
+}
+
+fn utf8_width(c: Char) -> Int {
+  let n = c.to_int()
+  if n < 128 { 1 } else if n < 2048 { 2 } else if n < 65536 { 3 } else { 4 }
+}
+
+fn byte_offset(a: Array[Char], idx: Int) -> Int {
+  let mut b = 0
+  for i in 0..<idx { b += utf8_width(a[i]) }
+  b
 }
 
 fn space(a: Array[Char], start: Int) -> Int {
@@ -12,138 +24,287 @@ fn space(a: Array[Char], start: Int) -> Int {
   i
 }
 
-fn hex(a: Array[Char], start: Int) -> Option[Int] {
-  let mut n = 0
-  for i in start..<start + 4 {
-    let c = a.get(i)?.to_int()
-    n = n * 16 + if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else {
-      return None
-    }
-  }
-  Some(n)
+fn is_digit(c: Char) -> Bool { c >= '0' && c <= '9' }
+
+fn digits(a: Array[Char], start: Int) -> Int {
+  let mut i = start
+  while i < a.len() && is_digit(a[i]) { i += 1 }
+  i
 }
 
-fn quoted(a: Array[Char], start: Int) -> Option[(String, Int)] {
-  if a.get(start)? != '"' {
-    return None
+fn hex_digit(c: Char) -> Option[Int] {
+  let n = c.to_int()
+  if n >= 48 && n <= 57 {
+    Some(n - 48)
+  } else if n >= 65 && n <= 70 {
+    Some(n - 55)
+  } else if n >= 97 && n <= 102 {
+    Some(n - 87)
+  } else {
+    None
   }
-  let mut i = start + 1
-  let mut s = ""
-  while i < a.len() {
+}
+
+fn json_byte_err(end_byte: Int, message: String) -> String {
+  "JSON byte " + end_byte.to_string() + ": " + message
+}
+
+fn read_hex4(a: Array[Char], pos: Int, limit: Int, cur_byte: Int) -> Result[(Int, Int, Int), String] {
+  let mut n = 0
+  let mut i = pos
+  let mut b = cur_byte
+  for _ in 0..<4 {
+    if i >= limit {
+      return Err(json_byte_err(b + 1, "invalid unicode escape"))
+    }
+    let c = a[i]
+    let next_b = b + utf8_width(c)
+    match hex_digit(c) {
+      Some(d) => {
+        n = n * 16 + d
+        i += 1
+        b = next_b
+      },
+      None => return Err(json_byte_err(next_b, "invalid unicode escape")),
+    }
+  }
+  Ok((n, i, b))
+}
+
+fn unescape(a: Array[Char], body_start: Int, body_end: Int, base_byte: Int) -> Result[String, String] {
+  let mut out = ""
+  let mut i = body_start
+  let mut b = base_byte
+  while i < body_end {
     let c = a[i]
     i += 1
-    if c == '"' {
-      return Some((s, i))
-    }
-    if c.to_int() < 32 {
-      return None
-    }
-    if c != '\\' { s += c.to_string();
-      continue
-    }
-    let e = a.get(i)?
-    i += 1
-    if e == 'u' {
-      let mut n = hex(a, i)?
-      i += 4
-      if n >= 55296 && n < 56320 {
-        if a.get(i)? != '\\' || a.get(i + 1)? != 'u' {
-          return None
-        }
-        let low = hex(a, i + 2)?
-        if low < 56320 || low > 57343 {
-          return None
-        }
-        n = 65536 + (n - 55296) * 1024 + low - 56320
-        i += 6
+    b += utf8_width(c)
+    if c == '\\' {
+      if i >= body_end {
+        return Err(json_byte_err(b + 1, "invalid string escape"))
       }
-      s += Char.from_int(n)?.to_string()
-    } else {
-      s += match e {
-        '"' | '\\' | '/' => e.to_string(),
-        'b' => Char.from_int(8)?.to_string(),
-        'f' => Char.from_int(12)?.to_string(),
-        'n' => "\n", 'r' => "\r", 't' => "\t",
-        _ => return None,
-      }
-    }
-  }
-  None
-}
-
-fn digits(a: Array[Char], start: Int) -> Option[Int] {
-  let mut i = start
-  while i < a.len() && a[i] >= '0' && a[i] <= '9' { i += 1 }
-  if i == start { None } else { Some(i) }
-}
-
-fn read(a: Array[Char], start: Int, depth: Int, remaining: Int) -> Option[(Value, Int, Int)] {
-  if depth > 64 || remaining == 0 {
-    return None
-  }
-  let mut budget = remaining - 1
-  let first = space(a, start)
-  let c = a.get(first)?
-  if c == '"' {
-    let (s, end) = quoted(a, first)?
-    return Some((Value.Text(s), end, budget))
-  }
-  if c == '[' || c == '{' {
-    let mut fields: Array[(String, Value)] = []
-    let mut items: Array[Value] = []
-    let close = if c == '[' { ']' } else { '}' }
-    let mut i = space(a, first + 1)
-    if a.get(i)? != close {
-      loop {
-        let mut key = ""
-        if c == '{' {
-          let (k, end) = quoted(a, i)?
-          key = k
-          if fields.iter().any(fn(p: (String, Value)) { p.0 == k }) {
-            return None
-          }
-          i = space(a, end)
-          if a.get(i)? != ':' {
-            return None
+      let e = a[i]
+      i += 1
+      b += utf8_width(e)
+      if e == 'u' {
+        let (raw_code, next_i, next_b) = read_hex4(a, i, body_end, b)?
+        let mut code = raw_code
+        i = next_i
+        b = next_b
+        if code >= 55296 && code <= 56319 {
+          if i >= body_end || a[i] != '\\' {
+            return Err(json_byte_err(b, "missing low surrogate"))
           }
           i += 1
+          b += 1
+          if i >= body_end || a[i] != 'u' {
+            return Err(json_byte_err(b, "missing low surrogate"))
+          }
+          i += 1
+          b += 1
+          let (low, low_i, low_b) = read_hex4(a, i, body_end, b)?
+          i = low_i
+          b = low_b
+          if low < 56320 || low > 57343 {
+            return Err(json_byte_err(b, "invalid low surrogate"))
+          }
+          code = 65536 + (code - 55296) * 1024 + (low - 56320)
         }
+        match Char.from_int(code) {
+          Some(ch) => { out += ch.to_string() },
+          None => return Err(json_byte_err(b, "invalid unicode scalar")),
+        }
+      } else {
+        out += match e {
+          '"' | '\\' | '/' => e.to_string(),
+          'b' => Char.from_int(8).unwrap().to_string(),
+          'f' => Char.from_int(12).unwrap().to_string(),
+          'n' => "\n",
+          'r' => "\r",
+          't' => "\t",
+          _ => return Err(json_byte_err(b, "invalid string escape")),
+        }
+      }
+    } else if c.to_int() < 32 {
+      return Err(json_byte_err(b, "unescaped control character"))
+    } else {
+      out += c.to_string()
+    }
+  }
+  Ok(out)
+}
+
+fn quoted(a: Array[Char], start: Int) -> Result[(String, Int), String] {
+  match a.get(start) {
+    Some('"') => (),
+    _ => return Err("expected opening quote"),
+  }
+  let mut i = start + 1
+  let mut plain = true
+  while i < a.len() {
+    let c = a[i]
+    if c == '"' {
+      let s = if plain {
+        slice(a, start + 1, i)
+      } else {
+        unescape(a, start + 1, i, byte_offset(a, start + 1))?
+      }
+      return Ok((s, i + 1))
+    }
+    if c == '\\' {
+      plain = false
+      i += 2
+      continue
+    }
+    if c.to_int() < 32 {
+      plain = false
+    }
+    i += 1
+  }
+  Err("unterminated JSON string")
+}
+
+fn literal(a: Array[Char], start: Int, word: String, value: Value, budget: Int) -> Result[(Value, Int, Int), String] {
+  let end = start + word.len()
+  if end <= a.len() && slice(a, start, end) == word {
+    Ok((value, end, budget))
+  } else {
+    Err("invalid literal")
+  }
+}
+
+fn number(a: Array[Char], start: Int, budget: Int) -> Result[(Value, Int, Int), String] {
+  let mut end = start
+  if a.get(end) == Some('-') {
+    end += 1
+    match a.get(end) {
+      Some(d) if is_digit(d) => (),
+      _ => return Err("invalid JSON number"),
+    }
+  }
+  if a.get(end) == Some('0') {
+    end += 1
+    match a.get(end) {
+      Some(d) if is_digit(d) => return Err("leading zero in JSON number"),
+      _ => (),
+    }
+  } else {
+    end = digits(a, end)
+  }
+  let mut is_float = false
+  if a.get(end) == Some('.') {
+    is_float = true
+    end += 1
+    match a.get(end) {
+      Some(d) if is_digit(d) => (),
+      _ => return Err("invalid fractional JSON number"),
+    }
+    end = digits(a, end)
+  }
+  if a.get(end) == Some('e') || a.get(end) == Some('E') {
+    is_float = true
+    end += 1
+    if a.get(end) == Some('+') || a.get(end) == Some('-') {
+      end += 1
+    }
+    match a.get(end) {
+      Some(d) if is_digit(d) => (),
+      _ => return Err("invalid exponent in JSON number"),
+    }
+    end = digits(a, end)
+  }
+  let token = slice(a, start, end)
+  if !is_float {
+    if let Some(n) = token.to_int() {
+      return Ok((Value.Int(n), end, budget))
+    }
+  }
+  match token.to_f64() {
+    Some(x) if x.is_finite() => Ok((Value.Float(x), end, budget)),
+    _ => Err("invalid JSON number"),
+  }
+}
+
+fn read(a: Array[Char], start: Int, depth: Int, remaining: Int) -> Result[(Value, Int, Int), String] {
+  if depth > 64 {
+    return Err("JSON nesting limit exceeded")
+  }
+  let first = space(a, start)
+  let c = match a.get(first) {
+    Some(ch) => ch,
+    None => return Err("unexpected end of JSON input"),
+  }
+  if remaining == 0 {
+    return Err("too many values")
+  }
+  let mut budget = remaining - 1
+  if c == 'n' {
+    return literal(a, first, "null", Value.Null, budget)
+  }
+  if c == 't' {
+    return literal(a, first, "true", Value.Bool(true), budget)
+  }
+  if c == 'f' {
+    return literal(a, first, "false", Value.Bool(false), budget)
+  }
+  if c == '"' {
+    let (s, end) = quoted(a, first)?
+    return Ok((Value.Text(s), end, budget))
+  }
+  if c == '[' {
+    let mut items: Array[Value] = []
+    let mut i = space(a, first + 1)
+    if a.get(i) != Some(']') {
+      loop {
         let (v, next, left) = read(a, i, depth + 1, budget)?
         budget = left
-        if c == '{' { fields = fields.push((key, v)) } else { items = items.push(v) }
+        items = items.push(v)
         i = space(a, next)
-        if a.get(i)? == close { break }
-        if a[i] != ',' {
-          return None
+        match a.get(i) {
+          None => return Err("unterminated JSON array"),
+          Some(']') => break,
+          Some(',') => { i += 1 },
+          Some(_) => return Err("expected ',' or ']' in JSON array"),
         }
-        i = space(a, i + 1)
       }
     }
-    return Some((if c == '{' { Value.Object(fields) } else { Value.List(items) }, i + 1, budget))
+    return Ok((Value.List(items), i + 1, budget))
   }
-  for word in ["true", "false", "null"] {
-    let end = first + word.len()
-    if end <= a.len() && slice(a, first, end) == word {
-      return Some((if word == "null" { Value.Null } else { Value.Bool(word == "true") }, end, budget))
+  if c == '{' {
+    let mut fields: Array[(String, Value)] = []
+    let mut i = space(a, first + 1)
+    if a.get(i) != Some('}') {
+      loop {
+        let (k, after_key) = quoted(a, space(a, i))?
+        i = space(a, after_key)
+        if a.get(i) != Some(':') {
+          return Err("expected ':' after object key")
+        }
+        let (v, next, left) = read(a, i + 1, depth + 1, budget)?
+        budget = left
+        fields = fields.push((k, v))
+        i = space(a, next)
+        match a.get(i) {
+          None => return Err("unterminated JSON object"),
+          Some('}') => break,
+          Some(',') => { i += 1 },
+          Some(_) => return Err("expected ',' or '}' in JSON object"),
+        }
+      }
+      let mut seen: Set[String] = Set.new()
+      for pair in fields {
+        if seen.contains(pair.0) {
+          return Err("duplicate JSON object key: " + pair.0)
+        }
+        seen = seen.insert(pair.0)
+      }
     }
+    return Ok((Value.Object(fields), i + 1, budget))
   }
-  let mut i = if c == '-' { first + 1 } else { first }
-  i = if a.get(i)? == '0' { i + 1 } else { digits(a, i)? }
-  if a.get(i) == Some('.') { i = digits(a, i + 1)? }
-  if a.get(i) == Some('E') || a.get(i) == Some('e') {
-    i += 1
-    if a.get(i)? == '+' || a[i] == '-' { i += 1 }
-    i = digits(a, i)?
+  if c == '-' || is_digit(c) {
+    return number(a, first, budget)
   }
-  let token = slice(a, first, i)
-  if let Some(n) = token.to_int() {
-    return Some((Value.Int(n), i, budget))
-  }
-  let x = token.to_f64()?
-  if !x.is_finite() {
-    return None
-  }
-  Some((Value.Float(x), i, budget))
+  Err("unexpected character in JSON input")
 }
 
 fn native_parse(text: String) -> Result[Value, String] {
@@ -151,12 +312,11 @@ fn native_parse(text: String) -> Result[Value, String] {
     return Err("JSON input exceeds 16 MiB")
   }
   let a: Array[Char] = text.chars().collect()
-  if let Some((v, end, _)) = read(a, 0, 0, 1048576) {
-    if space(a, end) == a.len() {
-      return Ok(v)
-    }
+  let (v, end, _) = read(a, 0, 0, 1048576)?
+  if space(a, end) != a.len() {
+    return Err("trailing characters after JSON value")
   }
-  Err("invalid JSON")
+  Ok(v)
 }
 
 pub fn native_quote(text: String) -> String {
