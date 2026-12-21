@@ -31,6 +31,15 @@ _ARTIFACT_SENSITIVE_DOCS = {
     b"docs/src/content/docs/reference/status.mdx",
     b"docs/src/content/docs/en/reference/status.mdx",
 }
+# Docs pages whose fenced examples are executed by selfhost_phase8_1.rs
+# (which runs in the selfhost job, not the lightweight guide runner).
+_SELFHOST_SENSITIVE_DOCS = {
+    b"docs/src/content/docs/guide/start.md",
+    b"docs/src/content/docs/en/guide/start.md",
+    b"docs/src/content/docs/guide/text.md",
+    b"docs/src/content/docs/en/guide/text.md",
+}
+_SENSITIVE_DOCS = _ARTIFACT_SENSITIVE_DOCS | _SELFHOST_SENSITIVE_DOCS
 _BUILD_CONFIG_BASENAMES = {b"Cargo.toml", b"Cargo.lock", b"build.rs"}
 
 
@@ -48,7 +57,7 @@ def _is_guide_markdown(path):
     return (
         path.startswith(b"docs/src/content/docs/")
         and path.endswith((b".md", b".mdx"))
-        and path not in _ARTIFACT_SENSITIVE_DOCS
+        and path not in _SENSITIVE_DOCS
     )
 
 
@@ -120,6 +129,7 @@ def classify(event, paths):
             flags["gpu_check"] = True
             flags["gpu"] = True
             flags["interop"] = True
+            flags["transports"] = True
         elif path.startswith(b"crates/shiki-gpu/"):
             flags["selfhost"] = True
             flags["gpu_check"] = True

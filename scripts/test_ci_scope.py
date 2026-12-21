@@ -29,6 +29,10 @@ class Scope(unittest.TestCase):
             b"docs/src/content/docs/en/reference/compatibility.mdx",
             b"docs/src/content/docs/reference/status.mdx",
             b"docs/src/content/docs/en/reference/status.mdx",
+            b"docs/src/content/docs/guide/start.md",
+            b"docs/src/content/docs/en/guide/start.md",
+            b"docs/src/content/docs/guide/text.md",
+            b"docs/src/content/docs/en/guide/text.md",
             b"formal/foo.lean",
             b"foo\nREADME.md",
         ]:
@@ -98,7 +102,15 @@ class Scope(unittest.TestCase):
         self.assertFalse(flags["docs_only"])
         self.assertEqual(
             _enabled(flags),
-            {"rust", "selfhost", "gpu_check", "gpu", "interop", "guide"},
+            {
+                "rust",
+                "selfhost",
+                "gpu_check",
+                "gpu",
+                "interop",
+                "transports",
+                "guide",
+            },
         )
 
     def test_shiki_gpu_covers_selfhost_gpu_and_guide(self):
@@ -147,6 +159,10 @@ class Scope(unittest.TestCase):
             b"docs/src/content/docs/en/guide/rc.mdx",
             b"docs/src/content/docs/reference/compatibility.mdx",
             b"docs/src/content/docs/reference/status.mdx",
+            b"docs/src/content/docs/guide/start.md",
+            b"docs/src/content/docs/en/guide/start.md",
+            b"docs/src/content/docs/guide/text.md",
+            b"docs/src/content/docs/en/guide/text.md",
             b"crates/shiki-cli/src/main.rs",
             b"crates/shiki-interpreter/src/eval.rs",
             b"crates/shiki-syntax/std/serde.shiki",
