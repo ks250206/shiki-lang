@@ -24,6 +24,7 @@ fn cli(dir: &Path, disable: &str) -> Command {
         .env_remove("SHIKI_NATIVE_OPT_DISABLE")
         .env_remove("SHIKI_NATIVE_OPT_ENABLE")
         .env_remove("SHIKI_NATIVE_COUNTS")
+        .env_remove("SHIKI_NATIVE_INSTRUMENT")
         .env_remove("CC");
     c
 }
@@ -76,6 +77,7 @@ fn agree(dir: &Path, src: &str) -> (Option<i32>, String, String) {
             .env("SHIKI_BACKTRACE", "full")
             .env("SHIKI_EXCERPT", "0")
             .env_remove("SHIKI_NATIVE_COUNTS")
+            .env_remove("SHIKI_NATIVE_INSTRUMENT")
             .output()
             .unwrap();
         assert_eq!(observed(&native), legacy, "native {disable}: {src}");

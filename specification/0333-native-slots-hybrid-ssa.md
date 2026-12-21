@@ -33,6 +33,10 @@ Cranelift が行う。公開 ABI 3、内部 Slots 2、Core の形式は変えな
   `i < Length(seq)` の真の後続ブロックが定義位置を支配する場合だけ
   `iadd` にする。この証明は加算の検査を仮定しない。`SHIKI_OPT_DISABLE=bce` で
   両方を無効にする。省いた件数は Core の証明 ID 数とは別に `Generated` が数える。
+  `Generated::elided_bounds_checks` と `Generated::elided_overflow_checks` は
+  コード生成時に省いた命令の静的な件数で、#598 の `SHIKI_NATIVE_INSTRUMENT=1` が
+  実行時に数える `Counts::vector_checks_elided`（一括ガードで省いた要素ごとの検査回数）
+  とは別の値である。
 - `compiler/native_abi.shiki` と `compiler/native_clif.shiki` は
   `--emit clif` の先頭に、最適化前の記号的な計画として SSA 型、演算、
   同期が必要なオペランド、分岐、ブロック引数を表示する。最適化後の命令列は
