@@ -7,24 +7,20 @@ on:
     branches: [main]
 
 permissions:
-  actions: read
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: github-pages
-  cancel-in-progress: false
 
 jobs:
-  deploy:
+  preflight:
     if: >-
       github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.event != 'pull_request'
+      && github.event.workflow_run.head_branch == 'main'
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      present: ${{ steps.artifact.outputs.present }}
     steps:
       - name: Check for Pages artifact
         id: artifact
@@ -39,8 +35,38 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No shiki-pages-dist artifact was published by this run; skipping Pages deployment."
           fi
+
+  deploy:
+    needs: preflight
+    if: needs.preflight.outputs.present == 'true'
+    permissions:
+      actions: read
+      contents: read
+      pages: write
+      id-token: write
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Verify run is current main
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main_sha" != "$RUN_HEAD_SHA" ]]; then
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping stale Pages deploy: run head_sha != current main ($RUN_HEAD_SHA != $main_sha)"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Download Pages artifact
-        if: steps.artifact.outputs.present == 'true'
+        if: steps.current.outputs.current == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: shiki-pages-dist
@@ -48,11 +74,11 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload Pages artifact
-        if: steps.artifact.outputs.present == 'true'
+        if: steps.current.outputs.current == 'true'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: pages-dist
       - name: Deploy to GitHub Pages
-        if: steps.artifact.outputs.present == 'true'
+        if: steps.current.outputs.current == 'true'
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         id: deployment
