@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: shiki-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: shiki-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -107,7 +107,7 @@ jobs:
           python-version: '3.13'
       - run: |
           ulimit -s 65536 || true
-          python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2 --keep-stage2-standalone target/selfhost-bootstrap/standalone
+          python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2 --keep-stage2-standalone target/selfhost-bootstrap/standalone --keep-stage2-artifacts dist/stage2
       - name: Get the last successful main baseline if available
         if: github.event_name != 'pull_request'
         env:
@@ -148,6 +148,11 @@ jobs:
         with:
           name: shiki-stage2
           path: target/selfhost-bootstrap/stage2
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-stage2-artifacts
+          path: dist/stage2
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -329,7 +334,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
+        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -437,7 +442,7 @@ jobs:
       - name: Exercise C#, JavaScript, TypeScript, WIT, components, DLPack and columnar files
         run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 --test csharp -- --ignored
       - name: Verify physical size, font embedding and raster resolution
-        if: needs.scope.outputs.plots == 'true' || github.event_name == 'workflow_dispatch'
+        if: needs.scope.outputs.plots == 'true' || github.event_name != 'pull_request'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends inkscape imagemagick poppler-utils fonts-liberation
@@ -486,32 +491,8 @@ jobs:
           path: dist/wasi/*
           if-no-files-found: error
 
-  stage2-artifacts:
-    needs: scope
-    if: needs.scope.outputs.selfhost == 'true'
-    runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
-      - run: |
-          ulimit -s 65536 || true
-          python3 scripts/candidate.py --export-stage2-dir dist/stage2
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shiki-stage2-artifacts
-          path: dist/stage2
-          if-no-files-found: error
-
   package-linux:
-    needs: [scope, wasi-artifacts, stage2-artifacts]
+    needs: [scope, wasi-artifacts, selfhost-bootstrap]
     if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -634,7 +615,7 @@ jobs:
           if-no-files-found: error
 
   candidate:
-    needs: [scope, wasi-artifacts, stage2-artifacts]
+    needs: [scope, wasi-artifacts, selfhost-bootstrap]
     if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
@@ -955,26 +936,10 @@ jobs:
           name: shiki-vscode
           path: docs/dist
       - run: node --test scripts/links.test.mjs
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.ref == 'refs/heads/main'
         with:
+          name: shiki-pages-dist
           path: docs/dist
-
-  deploy:
-    if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-      && needs.scope.outputs.docs_only != 'true'
-    needs: [scope, rust, selfhost-bootstrap, selfhost, wasi-artifacts, stage2-artifacts, package-linux, candidate-linux, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    concurrency:
-      group: github-pages
-      cancel-in-progress: false
-    steps:
-      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
-        id: deployment
+          retention-days: 1
+          if-no-files-found: error
