@@ -53,6 +53,8 @@ Playground の実行形式を「Notebook」に切り替えます。初期サン�
 
 ## 手元のファイルを Notebook として開く
 
+Playground では Web Worker 内の `shiki.wasm` がメモリ上の仮想ファイルを使ってセルを評価します。ローカル版では CLI が手元の PC で HTTP サーバーを起動し、ブラウザからの再計算要求を受けてネイティブの Rust インタプリタがセルを評価します。セルから手元のファイルを読み書きする場合は、起動時に `--policy policy.json` でアクセス範囲を指定し、対象のセルを承認します。
+
 `shiki notebook serve book.shiki` を実行し、表示された `http://127.0.0.1:…/?token=…` をブラウザーで開きます。セルの編集・追加・削除・並べ替えと保存ができ、保存先は元の `.shiki` ファイルのままです。ほかのエディタでファイルを変更すると、ページが自動で読み直します。保存の直前にもファイルを読み直し、まだ取り込んでいない変更があれば上書きせずに知らせます。VS Code では「Shiki: Open Notebook」で同じ画面を開けます。
 
 ```shiki title="book.shiki"

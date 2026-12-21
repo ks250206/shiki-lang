@@ -8,3 +8,9 @@ pagefind: false
 import Playground from '../../Playground.astro'
 
 <Playground />
+
+## コードはどこで動きますか？
+
+Playground とブラウザ版 Notebook は、Web Worker 内で `wasm32-wasip1` 向けの Shiki インタプリタ `shiki.wasm` を実行します。`@bjorn3/browser_wasi_shim` がメモリ上の仮想ファイルと入出力を提供します。プログラムの実行には `shiki_run_poll`、セルの再計算には `shiki_notebook_update` を使います。入力したコードを JavaScript に変換する処理はありません。
+
+手元のファイルをセルから読み書きするには [ローカル版 Notebook](../guide/notebook/) を使います。単体の JavaScript モジュールを生成するには [`shiki build --target js`](../guide/build/) を使います。

@@ -21,9 +21,37 @@ fn main() effects { Console } {
 
 ## ネイティブと WASI の単体配布
 
-配布版 CLI では、どちらも Cargo や rustc を使わずオフラインでビルドできます。Core のネイティブ出力は Cranelift で生成し、`shiki-rt` と必要なプロバイダーをリンクします。WASI Preview 1 は Stage 2 が直接生成します。実行には GC・関数参照・例外を有効にした Wasmtime 51 以降を使用します。
+配布版 CLI のネイティブビルドは、Shiki 自身で書かれた Stage 2 コンパイラから始まります。開発やデバッグには、ポリシーの範囲で全ホスト I/O を使える参照実装の Rust インタプリタ（`shiki run`）が便利です。`@test` 関数は `shiki test`、証明義務は `shiki prove` で確認します。
 
-自動微分や型付き JSON・TOML・YAML デコードなど、型検査を通過した Core 範囲外のプログラムには、既定でビルド済みの実行系を同梱できます。成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。ネイティブ版は `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
+```text
+.shiki
+├─ shiki run → Rust interpreter
+└─ shiki build (Stage 2)
+   ├─ Core IR
+   │  ├─ native  → Cranelift → object + shiki-rt → executable
+   │  ├─ wasm    → WASI Preview 1 module
+   │  ├─ wasip2  → WASI Preview 2 component
+   │  └─ wasm-gc → WasmGC module + ES host
+   ├─ js → transpile → standalone ES module (+ optional WebGPU)
+   └─ fallback (native / wasm) → runner + source
+```
+
+ネイティブ AOT では、システムのリンカーが Cranelift のオブジェクトと C99 ランタイム `shiki-rt` をリンクします。拡張標準ライブラリが必要な場合は Unix なら `libshiki_providers.a`、MSVC なら `shiki_providers.lib` もリンクします。Preview 1 の直接出力では必要に応じてリアクター `shiki_providers.wasm` をモジュールに組み込みます。これらの[ビルド済みプロバイダー](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md)は CLI に同梱されています。Preview 1 の直接出力を実行するには、GC・関数参照・例外を有効にした Wasmtime 51 以降を使います。
+
+### ビルド経路を確認する
+
+```sh
+shiki build square.shiki --target native --pipeline auto --explain
+SHIKI_PIPELINE_TRACE=routes.jsonl shiki build square.shiki --target native --pipeline core
+```
+
+ネイティブ実行ファイルと Preview 1 モジュールでは、既定の `auto` は直接出力を試み、プログラムが直接出力の対応範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。型エラーがあればビルドは失敗します。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。ネイティブビルドでは `--explain` で経路を表示し、`SHIKI_PIPELINE_TRACE` で指定したファイルに JSON を 1 行ずつ追記できます。
+
+Preview 1 の同梱実行系は `shiki.wasm` です。パッケージ化の前に `check_bundle(wasm=true)` が、プログラム内で処理されずホストに届く `Fs`・`Http`・`Sql` などの呼び出しを拒否します。Preview 1 の直接出力では許可されたディレクトリを使えます。[Preview 2 と WasmGC](../../reference/targets/) は AOT 専用で、実行系の同梱には切り替わりません。
+
+実行系を同梱した成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。ネイティブ版は `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
+
+[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) ではネイティブビルドの主経路を Stage 2 に移し、性能を改善します。[Phase 13](https://github.com/ks250206/shiki-lang/issues/582) の目標は、ネイティブ AOT からインタプリタへの依存をなくし、既定の自動フォールバックを段階的に廃止することです。
 
 ## GPU と WebGPU
 
