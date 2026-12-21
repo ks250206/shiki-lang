@@ -271,6 +271,33 @@ fn cell_payload<'a>(core: &'a ir::Program<ir::core::Function>, t: &'a IrTy) -> O
     .then_some(item)
 }
 
+// Whether a value of this type can reach a `$Cell` through its fields.
+// Structural operations must never descend into a cell, which may be empty
+// between a take and its write-back.
+fn holds_cell(core: &ir::Program<ir::core::Function>, t: &IrTy, seen: &mut Vec<ir::AdtId>) -> bool {
+    match t {
+        IrTy::Array(item) | IrTy::Slice(item) => holds_cell(core, item, seen),
+        IrTy::Adt(id, ts) => {
+            if core.adts[id.0].item.name == "$Cell" || ts.iter().any(|t| holds_cell(core, t, seen))
+            {
+                return true;
+            }
+            if seen.contains(id) {
+                return false;
+            }
+            seen.push(*id);
+            match &core.adts[id.0].shape {
+                ir::Shape::Record(fs) => fs.iter().any(|f| holds_cell(core, &f.ty, seen)),
+                ir::Shape::Enum(vs) => vs
+                    .iter()
+                    .flat_map(|v| &v.1)
+                    .any(|f| holds_cell(core, &f.ty, seen)),
+            }
+        }
+        _ => false,
+    }
+}
+
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
@@ -279,6 +306,11 @@ fn check_with(
     user_host: bool,
 ) -> Result<abi::Plan, Error> {
     let mut count = program.program().functions.len();
+    let has_cell = program
+        .program()
+        .adts
+        .iter()
+        .any(|a| a.item.name == "$Cell");
     for f in &program.program().functions {
         let s = &f.signature;
         if s.effects.tail.is_some()
@@ -293,13 +325,10 @@ fn check_with(
         {
             return Err(reject(s.item.span, "native effect"));
         }
+        // A pure function can still receive a cell, so collect the types
+        // whenever the program has one at all.
         let mut cells = BTreeMap::new();
-        if s.effects.operations.iter().any(|op| {
-            program.program().operations[op.0]
-                .item
-                .name
-                .starts_with("$cell.")
-        }) {
+        if has_cell {
             for b in &f.blocks {
                 cells.extend(
                     b.params
@@ -359,6 +388,24 @@ fn check_with(
                         if !valid {
                             return Err(reject(i.result.span, "native Cell payload"));
                         }
+                    }
+                    // ADR 0148. The payload is private. Only opcodes 256-258 may
+                    // read it, because they check for a cell emptied by a take.
+                    Op::Field(v, _) if matches!(cells.get(v), Some(IrTy::Adt(id, _)) if program.program().adts[id.0].item.name == "$Cell") =>
+                    {
+                        return Err(reject(i.result.span, "native Cell field"));
+                    }
+                    // Cells have no structural equality or order (SHK-T001).
+                    Op::Intrinsic(
+                        ir::intrinsic::Intrinsic::ValueEq | ir::intrinsic::Intrinsic::ValueCmp,
+                        args,
+                    ) if args.iter().any(|v| {
+                        cells
+                            .get(v)
+                            .is_some_and(|t| holds_cell(program.program(), t, &mut Vec::new()))
+                    }) =>
+                    {
+                        return Err(reject(i.result.span, "native Cell comparison"));
                     }
                     // `Cell.new` builds the record directly. Check its payload
                     // too, so no reachable cell ever holds a closure.

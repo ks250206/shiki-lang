@@ -496,6 +496,7 @@ static void cells(Context *ctx, Frame *f) {
   r[0] = (Slot){.kind = RECORD, .owner = nested, .ptr = nested->fields, .u.len = 1};
   assert(!shiki_rt_value(ctx, f, s, RECORD));
   assert(depth(r[1]) == 1 && r[1].owner->len == 1 && !r[1].owner->tag);
+  assert(!r[1].u.len); // No structural children, even while full.
   assert(nested->strong == 2);
   release(f, &r[0]);
   Slot alias = retain(f, r[1]);
@@ -503,6 +504,16 @@ static void cells(Context *ctx, Frame *f) {
   s->dst = 2;
   assert(!shiki_rt_value(ctx, f, s, 258));
   assert(r[2].owner == nested && nested->strong == 1 && alias.owner->tag);
+  // Comparing a full cell with the emptied one must not reach its payload.
+  r[0] = text(f, "x");
+  s->ids[0] = 0;
+  s->dst = 3;
+  assert(!shiki_rt_value(ctx, f, s, RECORD));
+  release(f, &r[0]);
+  int64_t cmp = 1;
+  assert(value_compare(NULL, r[3], r[1], 1, &cmp) && !cmp);
+  release(f, &r[3]);
+  s->ids[0] = 1;
   // A set refills the emptied cell and releases nothing it did not own.
   s->n = 2;
   s->ids[1] = 3;
@@ -520,8 +531,8 @@ static void cells(Context *ctx, Frame *f) {
   release(f, &r[1]);
   release(f, &alias);
   Counts after = *f->counts;
-  assert(after.alloc_count - before.alloc_count == 4);
-  assert(after.free_count - before.free_count == 4);
+  assert(after.alloc_count - before.alloc_count == 6);
+  assert(after.free_count - before.free_count == 6);
   free(s);
 }
 

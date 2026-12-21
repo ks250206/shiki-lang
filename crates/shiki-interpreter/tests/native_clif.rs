@@ -509,3 +509,52 @@ fn direct_scalars_stay_frameless_next_to_effect_dispatch() {
     assert!(function("twice").contains(&reference("shiki_fn_0")));
     assert!(function("twice").contains(&reference("shiki_rt_enter")));
 }
+
+// ADR 0148. Only opcodes 256-258 may read a cell, because a take can leave it
+// empty. Stage 2 names the record `$Cell`; give a lowered generic record that
+// name to check the native boundary, even in functions without cell effects.
+#[test]
+fn cell_payload_is_private_to_cell_opcodes() {
+    let ast = parse(
+        "struct Box[T] { value: T }
+         fn peek(b: Box[Int]) -> Int { b.value }
+         fn same(a: Box[Int], b: Box[Int]) -> Bool { a == b }
+         fn main() effects { Console } {
+           let b = Box { value: 1 }
+           println(peek(b))
+           println(same(b, b))
+         }",
+    )
+    .unwrap();
+    let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+    let feature = |core: &ir::Program<ir::core::Function>| match native_codegen::generate(
+        &mut object_module(),
+        &ir::verify(core).unwrap(),
+    ) {
+        Err(native_codegen::Error::Unsupported(u)) => u.feature,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => "",
+    };
+    assert_eq!(feature(&core), "");
+    let adt = core
+        .adts
+        .iter_mut()
+        .find(|a| a.item.name.ends_with("Box"))
+        .unwrap();
+    adt.item.name = "$Cell".into();
+    assert_eq!(feature(&core), "native Cell field");
+    // Without the field read, structural equality is the next boundary.
+    let peek = core
+        .functions
+        .iter()
+        .position(|f| f.signature.item.name.ends_with("peek"))
+        .unwrap();
+    for b in &mut core.functions[peek].blocks {
+        for i in &mut b.instructions {
+            if matches!(i.op, Op::Field(..)) {
+                i.op = Op::Literal(Literal::Int(0));
+            }
+        }
+    }
+    assert_eq!(feature(&core), "native Cell comparison");
+}

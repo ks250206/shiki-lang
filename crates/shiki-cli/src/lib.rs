@@ -195,7 +195,8 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
             && !console
             && !name.starts_with('$');
         // ADR 0148. Cells are private records, not host imports.
-        let cell = matches!(name, "$cell.get" | "$cell.set" | "$cell.take");
+        let cell =
+            op.signature.is_none() && matches!(name, "$cell.get" | "$cell.set" | "$cell.take");
         if !(user || cell || console || name == "$dbg" || allowed.contains(&name)) {
             location(op.item.span);
             return Err((3, format!("unsupported operation: {name}")));

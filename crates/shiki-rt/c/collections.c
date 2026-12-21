@@ -1083,7 +1083,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->word = s->imm;
     out->owner = h;
     out->ptr = h->fields;
-    out->u.len = n;
+    // ADR 0148. A cell is a handle without structural children: equality,
+    // ordering and traversal never descend into a payload that a take may
+    // have emptied. Its header still owns the field for opcodes 256-258.
+    out->u.len = op == RECORD && !strcmp(data, "$Cell") ? 0 : n;
     return 0;
   }
   case CLOSURE:
