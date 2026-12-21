@@ -197,20 +197,26 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     } else {
         ir::opt::OptConfig::from_env().map_err(|e| (3, e.to_string()))?
     };
-    let (verified, folded) =
-        ir::opt::verify_native_counted(&mut input.core, &config).map_err(|errors| {
-            let reason = errors.first().map_or_else(
-                || "invalid Core".into(),
-                |v| {
-                    location(v.span);
-                    format!(
-                        "{:?} at file {} bytes {}..{}",
-                        v.kind, v.span.file, v.span.start, v.span.end
-                    )
-                },
-            );
-            (2, reason)
-        })?;
+    // Only user objects reuse frames for self tail calls (#587). The
+    // compiler's own build keeps the bootstrap pipeline unchanged.
+    let verify = if host.is_some() {
+        ir::opt::verify_native_counted
+    } else {
+        ir::opt::verify_aot_counted
+    };
+    let (verified, folded) = verify(&mut input.core, &config).map_err(|errors| {
+        let reason = errors.first().map_or_else(
+            || "invalid Core".into(),
+            |v| {
+                location(v.span);
+                format!(
+                    "{:?} at file {} bytes {}..{}",
+                    v.kind, v.span.file, v.span.start, v.span.end
+                )
+            },
+        );
+        (2, reason)
+    })?;
     let mut clif = dir.join("emit-clif").is_file().then(String::new);
     let bytes = native_codegen::bridge_object(
         &verified,

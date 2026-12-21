@@ -423,6 +423,32 @@ pub fn verify_native_counted<'p>(
     verify(program).map(|verified| (verified, folded))
 }
 
+/// [`verify_native`] for a user AOT object (#587). Shallow countdowns have
+/// already become ordinary `jump` loops. Every remaining verified self tail
+/// call becomes `tail_jump`, which the native code generator lowers to a
+/// frame-reusing loop that still counts logical frames (ADR 0281). The VM,
+/// the JIT and the bootstrap compiler keep [`verify_native`].
+/// `SHIKI_OPT_DISABLE=tail-rec` keeps real calls.
+pub fn verify_aot<'p>(
+    program: &'p mut Program<core::Function>,
+    config: &OptConfig,
+) -> Result<Verified<'p>, Vec<Violation>> {
+    verify_aot_counted(program, config).map(|(verified, _)| verified)
+}
+
+/// [`verify_aot`] with the bounds-check count of [`verify_native_counted`]
+/// (#598). The tail rewrite removes no index instruction.
+pub fn verify_aot_counted<'p>(
+    program: &'p mut Program<core::Function>,
+    config: &OptConfig,
+) -> Result<(Verified<'p>, usize), Vec<Violation>> {
+    let (_, folded) = verify_native_counted(program, config)?;
+    if config.is_enabled(OptPass::TailRec) {
+        tco::run_self_tail(program);
+    }
+    verify(program).map(|verified| (verified, folded))
+}
+
 /// Only the GPU VM and its standalone image consume fused intrinsics.
 pub fn verify_gpu<'p>(
     program: &'p mut Program<core::Function>,

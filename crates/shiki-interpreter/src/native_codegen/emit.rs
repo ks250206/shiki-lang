@@ -11,6 +11,7 @@ use cranelift_module::DataDescription;
 use std::collections::BTreeSet;
 
 pub(super) struct RuntimeLayout {
+    depth_offset: i32,
     frame_offset: i32,
     trap: abi::Layout,
 }
@@ -18,8 +19,10 @@ pub(super) struct RuntimeLayout {
 impl RuntimeLayout {
     pub(super) fn new(width: PointerWidth) -> Self {
         use Scalar::{Ptr, U32};
+        let context = width.layout(&[U32, Ptr, U32]);
         Self {
-            frame_offset: width.layout(&[U32, Ptr, U32]).offsets[2] as i32,
+            depth_offset: context.offsets[0] as i32,
+            frame_offset: context.offsets[2] as i32,
             trap: width.layout(&[U32, U32, U32, U32, Ptr, Ptr, U32]),
         }
     }
@@ -30,6 +33,7 @@ fn host_runtime_layout() {
     use abi::{RtContext, Trap};
     use std::mem::{offset_of, size_of};
     let layout = RuntimeLayout::new(PointerWidth::host());
+    assert_eq!(layout.depth_offset as usize, offset_of!(RtContext, depth));
     assert_eq!(layout.frame_offset as usize, offset_of!(RtContext, frame));
     assert_eq!(layout.trap.size as usize, size_of::<Trap>());
     assert_eq!(layout.trap.offsets[4] as usize, offset_of!(Trap, message));

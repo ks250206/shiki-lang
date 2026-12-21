@@ -959,6 +959,21 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().return_(&[entered]);
         body.b.switch_to_block(ok);
     }
+    // ADR 0281 contract 1 (#587). Each `tail_jump` enters one more logical
+    // frame in this physical frame. Remember the depth of the first entry
+    // so the common exit can leave every repeated frame, after a return or
+    // a trap alike, before leaving its own.
+    let tails = f
+        .blocks
+        .iter()
+        .any(|b| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_)));
+    if tails && wrapper {
+        return Err(reject(f.signature.item.span, "native tail jump"));
+    }
+    let entry_depth = tails.then(|| {
+        let at = body.rt.layout.depth_offset;
+        body.b.ins().load(I32, MemFlagsData::new(), ctx, at)
+    });
     let size = plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1)
         + f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0);
     let params: Vec<_> = f.blocks[0].params.iter().map(|d| d.id).collect();
@@ -1433,8 +1448,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             Exit::Resume | Exit::Unreachable => {
                 s.body.b.ins().jump(failure, &[]);
             }
-            Exit::TailJump(_) => unreachable!("native_codegen::check refuses tail edges"),
-            Exit::Jump(e) => {
+            Exit::Jump(e) | Exit::TailJump(e) => {
                 let dest = s.body.b.create_block();
                 edges.push((dest, e, None));
                 s.body.b.ins().jump(dest, &[]);
@@ -1486,7 +1500,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
         for ((start, e, selector), transfer) in edges.into_iter().zip(&bp.exits) {
             s.body.b.switch_to_block(start);
-            if e.target.0 <= bi {
+            if matches!(t.kind, Exit::TailJump(_)) {
+                // As a direct call at the original call span: record the
+                // call-site row, then poll, check the logical depth limit
+                // and push the caller row. All of this precedes the parallel
+                // copy, so a failure still sees (and releases) the old
+                // arguments exactly once.
+                let caller = s.body.number(out.frames.len());
+                out.frames.push(Frame {
+                    function: ir::FnId(n),
+                    name: out.frames[n].name.clone(),
+                    span: t.span,
+                });
+                s.body
+                    .b
+                    .ins()
+                    .store(MemFlagsData::new(), caller, ctx, offset);
+                let code = s.body.status(s.body.rt.enter, &[ctx, frame]);
+                s.check(code, failure);
+            } else if e.target.0 <= bi {
                 s.poll(failure)?;
             }
             // Keep the entire switch projection prefix in field order for
@@ -1533,6 +1565,28 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     }
     let mut body = s.body;
     body.b.switch_to_block(exit);
+    if let Some(depth) = entry_depth {
+        // Leave the frames entered by tail edges, innermost first. The JIT
+        // runtime pops its caller list on each leave, so do not store the
+        // depth directly.
+        let test = body.b.create_block();
+        let pop = body.b.create_block();
+        let done = body.b.create_block();
+        body.b.ins().jump(test, &[]);
+        body.b.switch_to_block(test);
+        let at = body.rt.layout.depth_offset;
+        let current = body.b.ins().load(I32, MemFlagsData::new(), ctx, at);
+        let extra = body
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, current, depth);
+        body.b.ins().brif(extra, pop, &[], done, &[]);
+        body.b.switch_to_block(pop);
+        let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
+        body.b.ins().call(leave, &[ctx, frame]);
+        body.b.ins().jump(test, &[]);
+        body.b.switch_to_block(done);
+    }
     if !scalar {
         body.helper(
             "shiki_rt_finish",

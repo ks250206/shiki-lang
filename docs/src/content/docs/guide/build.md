@@ -173,6 +173,12 @@ Cranelift JIT とオブジェクト出力では、検証済み Core IR から Na
 
 [ADR 0273](https://github.com/ks250206/shiki-lang/blob/main/specification/0273-shared-cranelift-clif-generator.md) の共通生成器は、当初の Int・Bool・Unit に加えて複合値を扱う関数も Cranelift の中間表現（CLIF）に変換します。ホスト上で `cargo test -p shiki-interpreter --test native_clif` を実行すると、同じプログラムで JIT の実行結果とエラー位置、オブジェクトのシンボルと再配置を検査できます。`shiki run --target jit` と `shiki test --target jit` はこの生成器でプロセス内にコンパイルして実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)、[コマンドと診断](../../reference/cli/#cranelift-jit)）。`shiki build --target native --pipeline core` は同じ生成器からホスト向けのオブジェクトを出力し、キャッシュされた C99 開発ランタイムとリンクします（[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md)、[Cranelift で開発用の実行ファイルを作る](#cranelift-で開発用の実行ファイルを作る)）。Playground の wasm ビルドには Cranelift を含めません。
 
+### 自己末尾再帰のフレーム再利用
+
+Stage 2 による `shiki build --target native` の直接出力では、関数の最後で自分自身を呼び、その結果をそのまま返す再帰を、1つのネイティブフレームを再利用するループに変換します。例えば `fn sum(n: Int, acc: Int) -> Int { if n <= 0 { acc } else { sum(n - 1, acc + n) } }` が対象です。変換後も呼び出しの深さは論理的に数えます。上限（10,000）、`SHK-R005` の位置、トラップ時のバックトレース、キャンセルとタイムアウトの検査は通常の呼び出しと同じです。変わるのは物理スタックの消費だけで、反復回数によらず一定になります。
+
+対象は、ほかの呼び出し・効果の実行（`println` など）・`defer` を含まない関数です。条件を満たさない再帰、相互再帰、クロージャー経由の呼び出しは通常の呼び出しのままです。`SHIKI_OPT_DISABLE=tail-rec` で変換を止められます。規則の詳細は [ADR 0281](https://github.com/ks250206/shiki-lang/blob/main/specification/0281-core-ir-inlining-and-tail-recursion.md) にあります。
+
 ## WasmGC （実験的機能）
 
 ```sh

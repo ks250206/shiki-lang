@@ -81,6 +81,52 @@ ways:
    when lowering a pre-TCO Core CFG that has not yet implemented
    `Exit::TailJump` lowering.
 
+### Native AOT self tail loops (#587)
+
+`native_codegen` implements contract 1. The selection widens only for
+user AOT objects. `ir::opt::verify_aot` first runs `verify_native`, so a
+shallow countdown whose body cannot trap still becomes an ordinary `jump`
+as before. It then rewrites each remaining self tail call. The VM, the
+JIT, `core_js` and the compiler's own bootstrap build keep `verify_native`.
+`SHIKI_OPT_DISABLE=tail-rec` keeps every call.
+
+A site qualifies when the function's only `Call` is a final direct self
+call in its block. The call result must have one use: either a return or a
+jump to an empty one-parameter return join. The function must have no
+`perform`, `handle`, unwind edge, existing tail edge, `local` parameter,
+lifted or direct-lambda body. A program with AD adapters is skipped. These
+are the verifier's `InvalidTailLoop` rules plus `handle`, checked before
+the rewrite. Preconditions stay in the loop body and run on every logical
+entry. A postcondition or any trailing work reads the result, which
+disqualifies the site. Traps, checked arithmetic, indexing and intrinsics
+remain allowed. Mutual recursion, calls through closures or trait objects,
+and tail calls in effectful functions keep real calls.
+
+The tail edge first stores a call-site row at the original call span in
+`ctx.frame`. It then calls `shiki_rt_enter` for the function, as the callee
+of a direct call would. That one call polls cancellation and timeouts,
+applies the same depth limit (`CALL_DEPTH_LIMIT` = 10,000) and pushes the
+caller row for backtraces. Only after it succeeds does the verified
+block-level edge plan of ADR 0348 copy the arguments. A swap moves both
+values. A duplicate argument retains once per destination. A dead owner is
+released once. Failure or cancellation therefore never observes a partial
+copy, and the failure path releases the unchanged frame. At the common
+exit, after a return or a trap, the function calls `shiki_rt_leave` until
+`ctx.depth` equals its value after the first entry, then leaves normally.
+It never stores the depth directly, because the JIT runtime pops its caller
+list on each leave. A trap in iteration *k* reports the same code, span,
+message and backtrace with *k* repeated frames as real recursion. The
+physical frame and slot allocation are shared by all iterations.
+
+Runtime ABI 3, Slot ABI 3 and the Provider ABI are unchanged. The layout
+only names the existing `depth` offset (0) next to `frame`. Direct internal
+calls (#610) must keep this order: call-site row, `enter`, then the
+parallel copy. They must also keep one `leave` per logical frame. A tail
+loop body has no other call, so it stays a leaf under any calling
+convention. The Stage 2 `--emit clif` plan prints `; tail enter` before
+the edge. Stage 2 Core itself never contains `tail_jump`, because the
+bridge applies the rewrite.
+
 ## Reproduction
 
 ```sh
@@ -88,7 +134,20 @@ cargo test -p shiki-interpreter --test ir_opt_inline_tco -- --nocapture
 cargo test -p shiki-interpreter --test ir_opt --test ir_cleanup --test ir_phase1c --test ir_vm --test guide
 cargo test -p shiki-cli --test selfhost_ir
 cargo test -p shiki-cli --test suite pipeline_fallback
+# #587: JIT differential, then Stage 2 AOT against the interpreter
+cargo test -p shiki-interpreter --test native_tail_jump -- --test-threads=1
+cargo test -p shiki-cli --test selfhost_tail_jump -- --test-threads=1
 ```
+
+For #587, the tests also compare each loop with Stage 0 native output and
+with `SHIKI_OPT_DISABLE=tail-rec`. Both keep real calls. The comparison
+covers stdout, stderr (JSON with full backtraces) and the exit status.
+Each case checks that `alloc_count` equals `free_count`. The cases cover a
+two-value swap, duplicate arguments, shared `String`, `Array`, struct and
+recursive enum values, overflow and index traps mid-recursion with
+`defer`, the depth boundary (`sum(9998)` passes, `sum(9999)` traps),
+unbounded recursion, a timeout observed only at the tail edge, and
+functions that must keep their calls.
 
 The differential tests compare console output, diagnostic code, message,
 span and backtrace with the legacy evaluator. A direct VM entry test also
@@ -109,3 +168,30 @@ counts UTF-8 bytes. No heap profiler was used.
 
 The sum kernel itself goes from one recursive call site to zero. The
 wrapper still calls it once. Its extra entry block costs 61 dump bytes.
+
+### Native AOT self tail loops (#587)
+
+Linux x86-64, debug-profile compiler, Cranelift object linked with the
+`-O3` runtime. `min stack` is the smallest `ulimit -s` that runs
+`println(sum(n, 0))`, found by bisection to 1 KiB. Repeated runs vary by
+up to 4 KiB with the process environment. The real-call columns use Stage 2
+output with `SHIKI_OPT_DISABLE=tail-rec` and the Stage 0 native build.
+
+| n | tail loop | Stage 2 real calls | Stage 0 real calls |
+| ---: | ---: | ---: | ---: |
+| 100 | 16–20 KiB | 20 KiB | 17–19 KiB |
+| 1,000 | 16–20 KiB | 92 KiB | 88–92 KiB |
+| 5,000 | 20 KiB | 403 KiB | 401–404 KiB |
+| 9,998 | 19–20 KiB | 792 KiB | 790–793 KiB |
+
+Real calls cost about 80 bytes of stack per logical frame. The loop stays
+at the process baseline, so `sum(9000)` runs within a 64 KiB stack. The
+CLIF of the loop has no call to the function itself. The back edge stores
+the call-site row, calls `shiki_rt_enter` and jumps to the loop header
+with the new arguments as block parameters.
+
+Timing uses 2,000 iterations of `sum(9000, i)` plus `swap(9001, "ab", "c")`,
+36,002,000 logical calls in total. Over five runs, the tail loop took
+0.21–0.22 s with 2.5–2.7 MiB peak RSS. Real calls took 1.24–1.31 s with
+9.0–9.1 MiB. The #598 benchmark rows are recorded once that harness lands.
+

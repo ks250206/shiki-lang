@@ -90,20 +90,7 @@ fn candidate(f: &Function, id: FnId) -> Option<usize> {
     {
         return None;
     }
-    // Even unreachable blocks must not refer to a removed definition.
-    let mut uses = 0;
-    for b in &f.blocks {
-        let mut count = |v| {
-            if v == last.result.id {
-                uses += 1
-            }
-        };
-        for i in &b.instructions {
-            visit_op_values(&i.op, &mut count)
-        }
-        visit_exit_values(exit(b), count);
-    }
-    (uses == 1).then_some(else_.target.0)
+    single_use(f, last.result.id).then_some(else_.target.0)
 }
 
 fn convert(f: &mut Function, site: usize, physical: bool) {
@@ -266,6 +253,96 @@ pub(super) fn run_bounded(p: &mut Program<Function>) {
             })
         {
             convert(f, site, true);
+        }
+    }
+}
+
+// Even unreachable blocks must not refer to a removed definition.
+fn single_use(f: &Function, result: ValueId) -> bool {
+    let mut uses = 0;
+    for b in &f.blocks {
+        let mut count = |v| {
+            if v == result {
+                uses += 1
+            }
+        };
+        for i in &b.instructions {
+            visit_op_values(&i.op, &mut count)
+        }
+        visit_exit_values(exit(b), count);
+    }
+    uses == 1
+}
+
+/// The block whose final direct self-call is the function's only call and
+/// is returned unchanged (#587). The verifier's tail-loop rule (one tail
+/// edge, no unwind handler, `Call` or `Perform`) is checked here before the
+/// rewrite instead of being discovered after it. A handler body may run
+/// callbacks, so it is excluded as well. Contracts stay ordinary blocks:
+/// preconditions are re-checked on every logical entry, and a postcondition
+/// reads the call result, which disqualifies the site.
+fn self_tail(f: &Function, id: FnId) -> Option<usize> {
+    if f.lifted.is_some()
+        || f.direct_lambda
+        || f.declaration.is_some()
+        || f.signature.params.iter().any(|p| p.local)
+        || f.blocks
+            .iter()
+            .any(|b| b.unwind.is_some() || matches!(exit(b), Exit::Resume | Exit::TailJump(_)))
+    {
+        return None;
+    }
+    let mut site = None;
+    for (index, b) in f.blocks.iter().enumerate() {
+        for (k, i) in b.instructions.iter().enumerate() {
+            match &i.op {
+                Op::Perform(..) | Op::Handle(..) => return None,
+                Op::Call {
+                    target: Callee::Direct(g),
+                    ..
+                } if *g == id && k + 1 == b.instructions.len() && site.is_none() => {
+                    site = Some(index)
+                }
+                Op::Call { .. } => return None,
+                _ => {}
+            }
+        }
+    }
+    let site = site?;
+    let body = &f.blocks[site];
+    let call = body.instructions.last()?.result.id;
+    (returns(f, body, call) && single_use(f, call)).then_some(site)
+}
+
+/// AOT-only rewrite of every verified self tail call to `Exit::TailJump`
+/// (#587, ADR 0281 downstream contract 1). The native code generator keeps
+/// the logical frame: each tail edge polls, checks the call-depth limit and
+/// records the call span exactly like a direct call, but reuses the physical
+/// frame. The VM and the bootstrap compiler never see this output.
+/// Programs that use AD adapters keep their calls: adapter tracking replays
+/// callbacks through dedicated frames.
+pub(super) fn run_self_tail(p: &mut Program<Function>) {
+    use crate::ir::intrinsic::Intrinsic;
+    let ad = p
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|i| {
+            matches!(
+                i.op,
+                Op::Intrinsic(
+                    Intrinsic::AdGrad | Intrinsic::AdValueAndGrad | Intrinsic::AdHvp,
+                    _
+                )
+            )
+        });
+    if ad {
+        return;
+    }
+    for (idx, f) in p.functions.iter_mut().enumerate() {
+        if let Some(site) = self_tail(f, FnId(idx)) {
+            convert(f, site, false);
         }
     }
 }

@@ -406,6 +406,8 @@ pub fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Ar
     ir.Exit.Branch(v, _, _) => { out += "; brif v" + v.to_string() + "\n" },
     ir.Exit.Switch(v, _, _) => { out += "; switch " + discriminant(kinds.get(v).unwrap()) + " v" + v.to_string() + "\n" },
     ir.Exit.Return(v) if abi.register(kinds.get(v).unwrap()) => { out += "; sync v" + v.to_string() + " return\n" },
+    // ADR 0281, #587: one logical frame per edge, then the parallel copy.
+    ir.Exit.TailJump(_) => { out += "; tail enter\n" },
     _ => (),
   }
   for e in edges(exit) {
@@ -493,8 +495,11 @@ pub fn describe(p: ir.Program, bootstrap: Bool, display: Bool) -> Result[String,
         }
       }
       match b.terminator.unwrap().kind {
+        // As native_codegen::check_with (#587): a forwarding wrapper has no
+        // logical frame to repeat, and the tail edge owns a frame-table row.
+        ir.Exit.TailJump(_) if f.kind != ir.FunctionKind.Plain => return Err(rejection(b.terminator.unwrap().span, "native tail jump")),
+        ir.Exit.TailJump(_) if !narrow(b.terminator.unwrap().span) => return Err(rejection(b.terminator.unwrap().span, "native span width")),
         ir.Exit.Trap(_, _) if !narrow(b.terminator.unwrap().span) => return Err(rejection(b.terminator.unwrap().span, "native span width")),
-        ir.Exit.TailJump(_) => return Err(rejection(b.terminator.unwrap().span, "native tail jump")),
         ir.Exit.Trap(code, _) if code != "SHK-R001" && code != "SHK-R003" && code != "SHK-R004" && code != "SHK-R012" => return Err(rejection(b.terminator.unwrap().span, "native exit")),
         _ => (),
       }
@@ -534,8 +539,16 @@ fn native_checks_without_a_listing() {
   check(main.replace("!{}", "!{e0}") + "  param 0 \"x\" @0:6..7: Int\n" + body, 2, 6, "main parameters")
   check(main.replace("Unit !{}", "Never !{e0}") + body, 2, 6, "native effect Write")
   check(main.replace("Unit", "Never") + body, 2, 6, "native representation")
+  // A plain self tail loop is lowered (#587). A lifted body cannot repeat
+  // a logical frame, and the tail edge needs a narrow frame-table span.
   let tail = body.replace("return v0", "tail_jump b0()")
-  check(main + tail, 11, 18, "native tail jump")
+  let looped = ir.read(header + main + tail).unwrap()
+  assert describe(looped, false, false) == Ok("")
+  assert describe(looped, false, true).unwrap().contains("; tail enter\n")
+  let lifted = fn(kind: String) { "fn f1 m0 \"loop\" @0:2..6 -> Unit !{}\n  lifted " + kind + "\n" + tail.replace("end f0", "end f1") }
+  check(main + body + lifted("lambda"), 11, 18, "native tail jump")
+  check(main + body + lifted("item"), 11, 18, "native tail jump")
+  check(main + body.replace("return v0 @0:11..18", "tail_jump b0() @0:11..4294967296"), 11, 4294967296, "native span width")
   check(main + tail.replace("const () [total]", "handle e0(v0, v0) [effect]"), 8, 10, "handler or intrinsic")
   check(main + tail.replace("const () [total]", "perform e0() [effect]"), 8, 10, "native perform")
   check(main + tail.replace("8..10", "8..4294967296"), 8, 4294967296, "native span width")

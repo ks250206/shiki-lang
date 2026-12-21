@@ -179,6 +179,10 @@ path = "tests/native_clif.rs"
 name = "native_jit"
 path = "tests/native_jit.rs"
 
+[[test]]
+name = "native_tail_jump"
+path = "tests/native_tail_jump.rs"
+
 [build-dependencies]
 shiki-rt = { workspace = true, features = ["io"] }
 cc = "1"

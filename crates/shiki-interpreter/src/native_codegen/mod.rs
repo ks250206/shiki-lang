@@ -201,10 +201,17 @@ fn check_with(
                 }
             }
             let t = b.terminator.as_ref().unwrap();
-            // Native code keeps one physical frame per logical call, so it
-            // never selects `tail-rec` (ADR 0281); refuse hand-built tail edges.
+            // A tail edge reuses the physical frame but enters one logical
+            // frame at its own call-site row (ADR 0281, #587). A forwarding
+            // wrapper has no logical frame of its own to repeat.
             if matches!(t.kind, Exit::TailJump(_)) {
-                return Err(reject(t.span, "native tail jump"));
+                if f.lifted.is_some() {
+                    return Err(reject(t.span, "native tail jump"));
+                }
+                if !narrow(t.span) {
+                    return Err(reject(t.span, "native span width"));
+                }
+                count += 1;
             }
             // A dynamic prelude failure has already reported its diagnostic
             // through trap.text. The synthetic exit cannot run on success.
