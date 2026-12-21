@@ -160,6 +160,11 @@ static int load_grants(const char *path) {
 }
 
 static int host_start(int argc, char **argv) {
+    if (argc <= 0) {
+        host_argc = 0;
+        host_argv = NULL;
+        return 1;
+    }
     int i = 1;
     if (i < argc && !strcmp(argv[i], "--format=json")) ++i;
     if (i < argc && !strcmp(argv[i], "--policy")) {

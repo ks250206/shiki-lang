@@ -88,7 +88,10 @@ pub mod io {
     }
     pub const fn c_runtime_source() -> &'static str {
         concat!(
-            "#if defined(SHIKI_USER_HOST) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n",
+            "#if defined(SHIKI_USER_HOST) && !defined(_WIN32)\n",
+            "#ifndef _POSIX_C_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#endif\n",
+            "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n#define _DARWIN_C_SOURCE 1\n#endif\n",
+            "#endif\n",
             values!(),
             include_str!("../c/startup.c"),
             include_str!("../c/host_policy.c"),

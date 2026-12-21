@@ -234,7 +234,7 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
         };
         (3, reason)
     })?;
-    let parallel = validation::validate(&bytes).map_err(|e| (4, e))?;
+    let imports = validation::validate(&bytes).map_err(|e| (4, e))?;
     if let Some(text) = clif {
         write(dir, "program.clif", text.as_bytes())?;
     }
@@ -343,10 +343,10 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     });
     let source = shiki_rt::c_runtime_source();
     let mut prefix = String::new();
-    if host.is_none() && native_codegen::uses_user_host(&input.core) {
+    if host.is_none() && imports.user_host {
         prefix.push_str("#define SHIKI_USER_HOST 1\n");
     }
-    if parallel {
+    if imports.parallel {
         prefix.push_str("#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;
     }

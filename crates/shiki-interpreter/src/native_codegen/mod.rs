@@ -166,7 +166,7 @@ pub const USER_HOST: &[&str] = &[
     "Io.close",
 ];
 
-pub fn uses_user_host(core: &ir::Program<ir::core::Function>) -> bool {
+fn uses_user_host(core: &ir::Program<ir::core::Function>) -> bool {
     core.functions
         .iter()
         .flat_map(|f| &f.blocks)

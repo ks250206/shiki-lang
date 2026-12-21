@@ -2608,7 +2608,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
         }
         return true
       }
-      return resolve.subscription_handle(q) || ["Semaphore", "TcpStream", "TcpChunks", "FileLines", "CsvRecords", "AiStream", "HttpClient", "HttpServer", "HttpExchange", "WebSocket", "WebSocketMessages", "FileReader", "FileWriter", "Stdin", "Stdout", "Stderr", "ByteBuffer", "UdpSocket"].contains(q)
+      return resolve.subscription_handle(q) || ["Semaphore", "TcpStream", "TcpChunks", "FileLines", "@host::CsvRecords", "AiStream", "HttpClient", "HttpServer", "HttpExchange", "WebSocket", "WebSocketMessages", "@host::FileReader", "FileWriter", "Stdin", "Stdout", "Stderr", "ByteBuffer", "UdpSocket"].contains(q)
     },
     _ => (),
   }

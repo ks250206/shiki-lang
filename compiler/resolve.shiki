@@ -1140,7 +1140,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
     return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
   }
   if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "FileReader", "CsvRecords", "UdpSocket", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
-    return Ok(Ty.TyNamed(text, []))
+    return Ok(types.named(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")
   let arity = if ["Option", "Array", "Iterator", "Set", "Deque", "BinaryHeap", "SortedSet", "EnumSet"].contains(text) {

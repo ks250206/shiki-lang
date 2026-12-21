@@ -15,6 +15,8 @@ U shiki_rt_trap(Context *ctx, const Trap *trap) {
 #include "../c/host_ops.c"
 
 int main(void) {
+    assert(host_start(0, NULL));
+    assert(host_argc == 0 && !host_argv);
     Counts counts = {0};
     Frame *frame = calloc(1, sizeof(Frame) + 3 * sizeof(Slot));
     assert(frame);

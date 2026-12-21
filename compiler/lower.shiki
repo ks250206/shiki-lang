@@ -2721,9 +2721,15 @@ pub fn native_user(sources: Array[(String, String)], trace_files: Array[(String,
 pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
   let p = hir.package(c, true)?
   let mut operations: Map[String, Int] = Map.new()
-  for (_, name) in shapes.user_operations() { operations = operations.insert(name, operations.len() + 3) }
+  // Keep IDs in the exact order emitted by instances, including the three
+  // console operations. A duplicate must never alias another import.
+  for (i, op) in shapes.user_operations().iter().enumerate() { operations = operations.insert(op.1, i + 3) }
   for home in p.order {
-    for op in p.g.modules[home].program.operations {
+    let m = p.g.modules[home]
+    for op in m.program.operations {
+      if operations.contains_key(op.name.text) {
+        return Err(hir.reject(hir.span(m.file, op.name.span), "duplicate operation " + op.name.text))
+      }
       operations = operations.insert(op.name.text, operations.len() + 3)
     }
   }

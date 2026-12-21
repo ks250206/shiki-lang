@@ -1,7 +1,62 @@
 // Exercise the standalone binary, including policy validation without a CLI.
-use super::{Command, Path, Value, fs, success};
+use super::{Command, Path, RUST, Value, fs, success};
+
+fn user_records(dir: &Path, src: &Path, exe: &Path, build: &impl Fn()) {
+    // A user record and the inferred handle from Fs.open_reader coexist.
+    // The closure captures the recursive parameter before its COW update.
+    let source = r#"struct FileReader { path: String, n: Int }
+struct CsvRecords { reader: FileReader }
+
+fn update(mut values: Array[Int], i: Int) -> Array[Int] {
+  if i == values.len() { return values }
+  let snapshot = fn() -> Int { values[i] }
+  values[i] += 10
+  assert snapshot() + 10 == values[i]
+  update(values, i + 1)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let r = CsvRecords { reader: FileReader { path: "sample", n: 2 } }
+  println(r.reader.path)
+  let values = [r.reader.n, 3, 4]
+  let updated = update(values, 0)
+  println(values)
+  println(updated)
+  let reader = await Fs.open_reader(r.reader.path)?
+  println(await Io.read(reader, r.reader.n)?)
+  await Io.close(reader)?
+  Ok(())
+}"#;
+    fs::write(src, source).unwrap();
+    fs::write(dir.join("sample"), "abc").unwrap();
+    fs::write(dir.join("reader.json"), r#"{"read_root":"."}"#).unwrap();
+    let run = |mut cmd: Command| {
+        success(
+            cmd.current_dir(dir)
+                .env_remove("SHIKI_NATIVE_COUNTS")
+                .args(["--policy", "reader.json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let mut interpreter = Command::new(RUST);
+    interpreter
+        .arg("run")
+        .arg(src)
+        .args(["--frontend", "stage0", "--target", "interpreter"]);
+    let expected = run(interpreter);
+    assert_eq!(
+        expected.stdout,
+        b"sample\n[2, 3, 4]\n[12, 13, 14]\nSome([97, 98])\n"
+    );
+    build();
+    let actual = run(Command::new(exe));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
 
 pub fn check(dir: &Path, src: &Path, exe: &Path, build: impl Fn()) {
+    user_records(dir, src, exe, &build);
     let program = r#"async fn bench_ms(work: fn() -> Unit) -> Result[Unit, String] effects { Async, Clock } {
   let start = await Clock.monotonic_nanos()?
   work()
@@ -23,6 +78,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, FileSys
   assert await Clock.now_millis()? > 0
   if args.is_empty() { return Ok(()) }
   let path = args[0]
+  if args.len() > 1 && args[1] == "exists" {
+    println(await Fs.exists(path)?)
+    return Ok(())
+  }
   let reader = await Fs.open_reader(path)?
   if args.len() == 1 { return Err("early") }
   if args[1] == "stream" {
@@ -139,9 +198,23 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, FileSys
                 .unwrap(),
         );
         assert_eq!(out.stderr, "�!\n".as_bytes());
+        // Existence of the link itself is visible. Reads and intermediate
+        // components never follow links, even when the target is in the root.
+        std::os::unix::fs::symlink("test", data.join("link")).unwrap();
+        std::os::unix::fs::symlink(".", data.join("inside")).unwrap();
         std::os::unix::fs::symlink("..", data.join("outside")).unwrap();
-        let out = run(&["--policy", "policies/yes", "--", "outside/yes", "arg"]);
-        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let probe = |path, action| run(&["--policy", "policies/yes", "--", path, action]);
+        assert_eq!(success(probe("link", "exists")).stdout, b"true\n");
+        for path in ["link", "inside/test", "outside/yes"] {
+            let out = probe(path, "stream");
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+        }
+        for path in ["inside/test", "outside/yes", "outside/"] {
+            let out = probe(path, "exists");
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+        }
     }
     for invalid in [
         r#"{"clock":false,"clock":true}"#,
