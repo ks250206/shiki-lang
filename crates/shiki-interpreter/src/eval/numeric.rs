@@ -215,7 +215,7 @@ enum Op {
     Range(usize),
     View(u32, u32, u32, u32, Span),
     MapGet(u32, u32, u32, Span),
-    MapInsert(u32, u32, Slot, bool, Span),
+    MapInsert(u32, u32, bool, Slot, bool, Span),
     CopyV(u32, u32),
     TakeV(u32, u32),
     ReleaseV(u32),
@@ -702,9 +702,9 @@ fn value_op(
             let key = crate::value::Key::from_value(&v[key as usize]);
             v[d as usize] = crate::operations::optional(map.get(&key).cloned(), span)?;
         }
-        MapInsert(d, key, item, take, span) => {
-            let key = v[key as usize].clone();
-            let item = get(w, a, v, item, take);
+        MapInsert(d, key, take_key, item, take_item, span) => {
+            let key = get(w, a, v, Slot::Val(key), take_key);
+            let item = get(w, a, v, item, take_item);
             v[d as usize].map_insert_in_place(key, item, span)?;
         }
         CopyV(d, s) => v[d as usize] = v[s as usize].clone(),
@@ -3027,6 +3027,7 @@ impl<'e> Compiler<'e> {
                     && path.is_empty()
                     && let ExprKind::Method(base, method, args) = &rhs.kind
                     && method.text == "insert"
+                    && args.iter().all(super::cannot_assign)
                     && !self.rewritten(rhs)
                     && let [key, item] = &args[..]
                     && let ExprKind::Var(v) = &base.kind
@@ -3053,11 +3054,11 @@ impl<'e> Compiler<'e> {
                 self.emit(Op::MapInsert(
                     map.id as u32,
                     key.id as u32,
+                    self.temp(key),
                     slot,
                     self.temp(item),
                     rhs.span,
                 ));
-                self.done(key);
             }
             Statement::Assign(n, path, op, rhs)
                 if op == "="
@@ -4210,7 +4211,7 @@ impl<'e> Compiler<'e> {
     }
     /// The parser lowers range indexing to slice(lo, hi).expect(message).
     /// Only fuse the literal message emitted by the parser.
-    fn range_parts(&self, e: &'e Expr) -> Option<(&'e Expr, &'e Expr, &'e Expr)> {
+    fn range_parts(&self, e: &'e Expr) -> Option<(&'e Expr, &'e [Expr])> {
         use ExprKind::*;
         if let Method(inner, expect, args) = &e.kind
             && expect.text == "expect"
@@ -4218,26 +4219,25 @@ impl<'e> Compiler<'e> {
             && matches!(&msg.kind, Lit(Literal::String(s)) if s.as_str() == "slice range out of bounds")
             && let Method(base, slice, bounds) = &inner.kind
             && slice.text == "slice"
-            && let [lo, hi] = &bounds[..]
+            && bounds.len() == 2
             && !self.rewritten(e)
             && !self.rewritten(inner)
         {
-            Some((base, lo, hi))
+            Some((base, bounds))
         } else {
             None
         }
     }
 
     fn packed_input(&mut self, e: &'e Expr) -> Option<(Reg, Option<(usize, usize)>)> {
-        let Some((base, lo, hi)) = self.range_parts(e) else {
+        let Some((base, bounds)) = self.range_parts(e) else {
             return Some((self.expr(e)?, None));
         };
-        let mark = self.pending.len();
-        let xs = self.expr(base)?;
-        self.hold(xs);
-        let lo = self.expr(lo)?;
-        let hi = self.expr(hi)?;
-        self.pending.truncate(mark);
+        // A bound can read the receiver before its last use moves it.
+        let regs = self.method_operands(base, bounds)?;
+        let &[xs, lo, hi] = regs.as_slice() else {
+            return None;
+        };
         if lo.ty != Scalar(Int) || hi.ty != Scalar(Int) {
             return self.type_reject();
         }
@@ -4409,12 +4409,20 @@ impl<'e> Compiler<'e> {
                 if let Some(r) = self.path_read(e) {
                     return r;
                 }
-                let mark = self.pending.len();
-                let a = self.expr(xs)?;
-                self.hold(a);
-                let i = self.expr(index)?;
+                // The move analysis reads a variable after its index when
+                // the index cannot rebind it, as in xs[xs.len() - 1].
+                let (a, i) = if crate::uniqueness::late_base(xs, index) {
+                    let i = self.expr(index)?;
+                    (self.expr(xs)?, i)
+                } else {
+                    let mark = self.pending.len();
+                    let a = self.expr(xs)?;
+                    self.hold(a);
+                    let i = self.expr(index)?;
+                    self.pending.truncate(mark);
+                    (a, i)
+                };
                 let d = self.load(a, i, index.span)?;
-                self.pending.truncate(mark);
                 self.done(a);
                 Some(d)
             }
@@ -4567,11 +4575,9 @@ impl<'e> Compiler<'e> {
             _ => None,
         }
     }
-    /// A method call: a source method of a value inlined with the
-    /// receiver as `self` (ADR 0236), or a built-in one of a scalar or
-    /// array. The receiver is evaluated first, except at its last use when
+    /// The receiver is evaluated first, except at its last use when
     /// the arguments come first, as in the evaluator (ADR 0105).
-    fn method(&mut self, e: &'e Expr, x: &'e Expr, n: &'e Name, args: &'e [Expr]) -> Option<Reg> {
+    fn method_operands(&mut self, x: &'e Expr, args: &'e [Expr]) -> Option<Vec<Reg>> {
         let late = matches!(&x.kind, ExprKind::Var(v) if self.moves(v))
             && crate::uniqueness::late_receiver(x, args);
         let mark = self.pending.len();
@@ -4590,6 +4596,13 @@ impl<'e> Compiler<'e> {
             regs.insert(0, self.expr(x)?);
         }
         self.pending.truncate(mark);
+        Some(regs)
+    }
+
+    /// A source method inlined with the receiver as `self` (ADR 0236),
+    /// or a built-in method.
+    fn method(&mut self, e: &'e Expr, x: &'e Expr, n: &'e Name, args: &'e [Expr]) -> Option<Reg> {
+        let regs = self.method_operands(x, args)?;
         let receiver = regs[0];
         if let Val(id) = receiver.ty {
             if n.text.starts_with('@') || crate::hooks::qualified(&n.text) {
@@ -5340,6 +5353,8 @@ fn compile_callable_inner(
             matches!(
                 op,
                 Op::View(..)
+                    | Op::MapGet(..)
+                    | Op::MapInsert(..)
                     | Op::CopyV(..)
                     | Op::TakeV(..)
                     | Op::ReleaseV(..)
@@ -6846,6 +6861,7 @@ fn main() -> Result[Unit, String] {
   let m = Map.new().insert("a", data)
   let mut count = 0
   for i in 0..<2 {
+    // evaluator
     match m.get("a") {
       Some(xs) => { count += xs[i] },
       None => {},
@@ -6855,16 +6871,87 @@ fn main() -> Result[Unit, String] {
   Ok(())
 }
 "#;
-        check_one_loop(source);
+        check_one_loop(source, "");
     }
 
-    fn check_one_loop(source: &str) {
-        let program =
-            shiki_syntax::load(source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
-        let checked = crate::check(&program).unwrap();
-        TEMPLATES.with(|c| c.set(0));
-        checked.run(&mut vec![]).unwrap();
-        assert_eq!(TEMPLATES.with(Cell::get), 1);
+    /// Force just the loop through the evaluator with an assertion, which
+    /// the numeric compiler rejects. Both runs must pass the source's own
+    /// assertions, and the template count verifies which path actually ran.
+    fn check_one_loop(source: &str, expected: &str) {
+        let interpreted = source.replace("// evaluator", "assert true");
+        for (src, templates) in [(source, 1), (interpreted.as_str(), 0)] {
+            let program =
+                shiki_syntax::load(src, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+            let checked = crate::check(&program).unwrap();
+            TEMPLATES.with(|c| c.set(0));
+            let mut out = vec![];
+            checked.run(&mut out).unwrap();
+            assert_eq!(TEMPLATES.with(Cell::get), templates, "{src}");
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn packed_last_use_reads_bounds_and_index_before_moving_the_base() {
+        // A Map in scope enables move analysis. Each loop-local receiver
+        // is at its last use and is also read by its own bound or index.
+        for (body, expected) in [
+            ("let w = xs\n    acc += w[1..<w.len()].len()", "6\n"),
+            (
+                "let w = xs\n    let r = w[1..<w.len()]\n    acc += r.len()",
+                "6\n",
+            ),
+            (
+                "let w = xs\n    acc += bytes.from_utf8(w[1..<w.len()])?.len()",
+                "6\n",
+            ),
+            (
+                "let field = xs[semi + 1..<end]\n    acc += field[field.len() - 1] - 48",
+                "2\n",
+            ),
+            ("let v = xs.view(0, 4)\n    acc += v[v.len() - 1]", "132\n"),
+        ] {
+            let source = format!(
+                r#"
+import std.bytes
+fn main() -> Result[Unit, String] effects {{ Console }} {{
+  let m = Map.new().insert("a", 1)
+  let xs = [65, 59, 49, 66]
+  let semi = 1
+  let end = 3
+  let mut acc = 0
+  for i in 0..<2 {{
+    // evaluator
+    {body}
+  }}
+  assert m.get("a") == Some(1)
+  println(acc)
+  Ok(())
+}}
+"#
+            );
+            check_one_loop(&source, expected);
+        }
+    }
+
+    #[test]
+    fn packed_map_insert_preserves_shared_keys() {
+        check_one_loop(
+            r#"
+fn main() {
+  let key = "long key".repeat(5)
+  let mut m: Map[String, String] = Map.new()
+  for i in 0..<2 {
+    // evaluator
+    m = m.insert(key, key)
+    m = m.insert(key + "!", key)
+  }
+  assert m.get(key) == Some(key)
+  assert m.get(key + "!") == Some(key)
+}
+"#,
+            "",
+        );
     }
 
     #[test]
@@ -6879,6 +6966,7 @@ fn scan(buf: Array[Int], mut stats: Map[String, Stats]) -> Result[(Map[String, S
   let mut semi = -1
   let mut i = 0
   while i < buf.len() {
+    // evaluator
     if buf[i] == 59 {
       semi = i
     } else if buf[i] == 10 && semi >= start {
@@ -6918,7 +7006,7 @@ fn main() -> Result[Unit, String] {
   Ok(())
 }
 "#;
-        check_one_loop(source);
+        check_one_loop(source, "");
     }
 
     #[test]
