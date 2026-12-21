@@ -685,6 +685,118 @@ fn terminator_operands(exit: &Exit) -> Vec<ValueId> {
     }
 }
 
+/// Exact Core shape of a counted for-loop accumulating a dot product.
+/// No calls, stores, cleanup edges or other observable work may be skipped.
+/// The two arrays and upper bound are loop-invariant by SSA dominance.
+pub(super) struct Dot {
+    pub index: ValueId,
+    pub acc: ValueId,
+    pub limit: ValueId,
+    pub arrays: [ValueId; 2],
+}
+
+pub(super) fn dot(f: &Function, header: usize) -> Option<Dot> {
+    use crate::ir::intrinsic::Intrinsic::{F64Add, F64Mul};
+    let h = &f.blocks[header];
+    let [i, acc] = h.params.as_slice() else {
+        return None;
+    };
+    let [cmp] = h.instructions.as_slice() else {
+        return None;
+    };
+    let Op::Compare(Compare::Lt, lhs, limit) = cmp.op else {
+        return None;
+    };
+    let Exit::Branch {
+        condition, then_, ..
+    } = &h.terminator.as_ref()?.kind
+    else {
+        return None;
+    };
+    if i.ty != IrTy::Int
+        || acc.ty != IrTy::F64
+        || lhs != i.id
+        || limit == i.id
+        || cmp.result.id != *condition
+        || !then_.args.is_empty()
+    {
+        return None;
+    }
+    let enter = &f.blocks[then_.target.0];
+    let Exit::Jump(start) = &enter.terminator.as_ref()?.kind else {
+        return None;
+    };
+    if !enter.instructions.is_empty() || start.args != [i.id] {
+        return None;
+    }
+    let body = &f.blocks[start.target.0];
+    let [idx] = body.params.as_slice() else {
+        return None;
+    };
+    let [a, b, mul, add, rest @ ..] = body.instructions.as_slice() else {
+        return None;
+    };
+    let (Op::Index(x, ix), Op::Index(y, iy), Op::Intrinsic(F64Mul, m), Op::Intrinsic(F64Add, s)) =
+        (&a.op, &b.op, &mul.op, &add.op)
+    else {
+        return None;
+    };
+    if *ix != idx.id
+        || *iy != idx.id
+        || m != &[a.result.id, b.result.id]
+        || s != &[acc.id, mul.result.id]
+        || !rest
+            .iter()
+            .all(|r| matches!(r.op, Op::Literal(Literal::Unit)))
+    {
+        return None;
+    }
+    let Exit::Jump(next) = &body.terminator.as_ref()?.kind else {
+        return None;
+    };
+    let latch = &f.blocks[next.target.0];
+    let [total] = latch.params.as_slice() else {
+        return None;
+    };
+    let [one, inc] = latch.instructions.as_slice() else {
+        return None;
+    };
+    let Exit::Jump(back) = &latch.terminator.as_ref()?.kind else {
+        return None;
+    };
+    if next.args != [add.result.id]
+        || !matches!(one.op, Op::Literal(Literal::Int(1)))
+        || !matches!(inc.op, Op::CheckedAdd(u, v) if u == i.id && v == one.result.id)
+        || back.target.0 != header
+        || back.args != [inc.result.id, total.id]
+        || [h, enter, body, latch].iter().any(|b| b.unwind.is_some())
+    {
+        return None;
+    }
+    // Index also exists on other sequence types. Only packed real arrays
+    // and slices expose a lane width in their backing header.
+    for src in [x, y] {
+        let def = f
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                b.params
+                    .iter()
+                    .chain(b.instructions.iter().map(|v| &v.result))
+            })
+            .find(|v| v.id == *src)?;
+        if !matches!(&def.ty, IrTy::Array(elem) | IrTy::Slice(elem) if **elem == IrTy::F64) {
+            return None;
+        }
+    }
+    Some(Dot {
+        index: i.id,
+        acc: acc.id,
+        limit,
+        arrays: [*x, *y],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

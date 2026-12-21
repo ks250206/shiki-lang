@@ -23,7 +23,11 @@ use std::collections::BTreeMap;
 fn optimize_native(
     core: &mut ir::Program<ir::core::Function>,
 ) -> Result<ir::Verified<'_>, Unsupported> {
-    ir::core::check_subset::<true>(core, false)?;
+    // Defer subset checks for AD until generate_internal has replaced the
+    // supported scientific intrinsics with ordinary verified calls.
+    if !ad::present(core) {
+        ir::core::check_subset::<true>(core, false)?;
+    }
     let config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
         span: Span::default(),
         feature: "invalid SHIKI_OPT_DISABLE",
@@ -34,6 +38,8 @@ fn optimize_native(
     })
 }
 
+mod ad;
+mod columnar;
 mod emit;
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -101,7 +107,7 @@ pub struct Generated {
     pub clif: String,
     /// Sum of emitted function bodies, excluding alignment and runtime code.
     pub code_bytes: usize,
-    /// Number of loops lowered via Cranelift `I64X2` SIMD vectorization.
+    /// Number of loops lowered via Cranelift `I64X2` or `F64X2` SIMD vectorization.
     pub simd_loops: usize,
     pub(crate) slots: bool,
 }
@@ -256,6 +262,7 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
 }
 
 struct Runtime {
+    adapters: ad::Adapters,
     scalar_calls: Vec<bool>,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
@@ -317,6 +324,26 @@ fn generate_internal<M: Module>(
     bootstrap: bool,
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Generated, Error> {
+    let mut adapters = ad::Adapters::new();
+    let lowered = ad::lower(program.program(), &mut adapters)?;
+    let mut config = config;
+    let verified;
+    let program = if let Some(ref core) = lowered {
+        if bootstrap {
+            return Err(reject(
+                Span::default(),
+                "AD requires the user numeric runtime",
+            ));
+        }
+        // Keep result payloads and tracked scalar projections in full slots.
+        config.option_repr = false;
+        verified = ir::verify(core)
+            .map_err(|errors| Error::Verification(format!("AD adapter: {errors:?}")))?;
+        ir::core::check_subset::<true>(core, bootstrap).map_err(Error::Unsupported)?;
+        &verified
+    } else {
+        program
+    };
     let plan = check_with(program, config, rc_elision, bootstrap)?;
     if bootstrap {
         let mut sig = m.make_signature();
@@ -335,6 +362,7 @@ fn generate_internal<M: Module>(
         PointerWidth::Bits32
     };
     let mut rt = Runtime {
+        adapters,
         scalar_calls: vec![],
         slot_pool: None,
         function_table: None,
@@ -380,7 +408,11 @@ fn generate_internal<M: Module>(
     });
     if out.slots {
         emit::slots::imports(m)?;
-        rt.scalar_calls = emit::slots::scalar_calls(funcs);
+        rt.scalar_calls = if rt.adapters.is_empty() {
+            emit::slots::scalar_calls(funcs)
+        } else {
+            vec![false; funcs.len()]
+        };
     }
 
     for (n, f) in funcs.iter().enumerate() {
@@ -440,6 +472,7 @@ fn generate_internal<M: Module>(
                 program.program(),
                 &plan.functions[n],
                 loop_mode,
+                config.option_repr,
             )?;
         } else {
             emit::translate(m, b, &mut rt, &mut out, n, f)?;
@@ -447,14 +480,19 @@ fn generate_internal<M: Module>(
         cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
             .map_err(|e| Error::Verification(e.to_string()))?;
         let fn_clif = ctx.func.display().to_string();
-        if loop_mode != emit::slots::LoopMode::SimdI64x2 && fn_clif.contains("i64x2") {
+        let vectorized = fn_clif.contains("i64x2") || fn_clif.contains("f64x2");
+        if !matches!(
+            loop_mode,
+            emit::slots::LoopMode::SimdI64x2 | emit::slots::LoopMode::DotF64x2
+        ) && vectorized
+        {
             return Err(Error::Verification(
-                "unexpected i64x2 vector instruction while simd pass is disabled".into(),
+                "unexpected vector instruction while simd pass is disabled".into(),
             ));
         }
-        if out.simd_loops > simd_before && !fn_clif.contains("i64x2") {
+        if out.simd_loops > simd_before && !vectorized {
             return Err(Error::Verification(
-                "missing i64x2 vector instruction in SIMD-lowered function".into(),
+                "missing vector instruction in SIMD-lowered function".into(),
             ));
         }
         out.clif.push_str(&fn_clif);
@@ -607,10 +645,12 @@ fn bridge_object_with_isa(
     // The verified Core bridge has a fixed policy independent of the producer.
     let config = NativeOptConfig::default();
     let rc_elision = ir::opt::OptConfig::default().rc_elision;
-    let mode = if config.simd {
-        emit::slots::LoopMode::SimdI64x2
-    } else {
+    // The dense dot product does not enable ADR 0285's opt-in checked
+    // integer reduction. Compiler bootstrap retains its original policy.
+    let mode = if bootstrap {
         emit::slots::LoopMode::SlotBaseline
+    } else {
+        emit::slots::LoopMode::DotF64x2
     };
     emit_verified_object(
         verified,
@@ -665,7 +705,15 @@ fn emit_verified_object(
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
     // Only native objects import the scheduler. In-process JITs execute
     // the same verified kernels with the ordinary direct call convention.
-    if !bootstrap && core.functions.iter().any(ir::core::Function::parallel_leaf) {
+    if !bootstrap
+        && !ad::present(core)
+        && core.functions.iter().any(|f| {
+            f.parallel_leaf()
+                || config.option_repr
+                    && columnar::kernel(core, f)
+                        .is_some_and(|op| matches!((op - 0x1000) / 8, 11..=17))
+        })
+    {
         import(&mut m, "shiki_rt_parallel")?;
     }
     let generated = generate_internal(&mut m, verified, config, rc_elision, bootstrap, loop_mode)?;

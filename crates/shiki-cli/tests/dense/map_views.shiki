@@ -1,0 +1,55 @@
+@derive(Eq, Hash)
+struct Key { n: Int, text: String }
+@derive(Eq, Hash)
+enum Part { End, Item(Int) }
+
+fn main() effects { Console } {
+  let mut m: Map[Int, String] = Map.new()
+  for i in 0..<1024 { m = m.insert(1023 - i, i.to_string()) }
+  let snap = m
+  for i in 0..<1024 { m = m.remove(i) }
+  println(m.is_empty())
+  for i in 0..<1024 { m = m.insert(i, (1023 - i).to_string()) }
+  println(snap == m)
+  println(m.get(42))
+  println(m.get(1024))
+  let small = m.filter(fn(k: Int, v: String) { k < 4 })
+  println(small)
+  println(small.to_string())
+  println(small.keys().collect())
+  println(small.values().collect())
+  println(small.entries().collect())
+  for (k, v) in small.entries() { println(k.to_string() + v) }
+  for k in small { println(k) }
+  println(small.min_key())
+  println(small.max())
+  println(small.map_values(fn(x: String) { x + "!" }).insert(1, "one").remove(2))
+  let mut pairs: Map[(Int, String), Map[Int, String]] = Map.new()
+  pairs = pairs.insert((1, "a"), small).insert((0, ""), small.remove(1))
+  println(pairs)
+  println(pairs.get((1, "a")).unwrap() == small)
+  let mut keys: Map[Key, Option[Int]] = Map.new()
+  let key = Key { n: 2, text: "abc" }
+  keys = keys.insert(key, Some(3))
+  println(keys.get(key))
+  let mut parts: Set[Part] = Set.new()
+  parts = parts.insert(Part.Item(7)).insert(Part.End).insert(Part.Item(3))
+  let old = parts
+  parts = parts.remove(Part.End)
+  println(old)
+  println(parts.to_array())
+  println(parts.contains(Part.Item(3)))
+  let s = Bytes.from_utf8("A式🙂B").slice(1, 8).unwrap().to_utf8().unwrap()
+  let mut counts: Map[String, Int] = Map.new()
+  for i in 0..<256 {
+    let k = s.substring(i % 2, i % 2 + 1).unwrap()
+    counts = counts.insert(k, counts.get(k).unwrap_or(0) + 1)
+  }
+  println(counts)
+  println(s.substring(0, 0))
+  println(s.substring(1, 2))
+  println(s.substring(2, 3))
+  println(s.substring(-1, 0))
+  println(s.substring(0, 1).unwrap() + "X")
+  println("a\0c".substring(1, 2).unwrap().byte_len())
+}

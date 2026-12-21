@@ -4,6 +4,9 @@ use std::fmt::Write;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Track the complete C runtime embedded by src/lib.rs, including the
+    // map, numeric, AD and columnar kernels used by the C test harnesses.
+    println!("cargo:rerun-if-changed=c");
     let mut table = String::from("static const CaseMapping case_map[] = {\n");
     for c in char::MIN..=char::MAX {
         let upper = c.to_uppercase().to_string();

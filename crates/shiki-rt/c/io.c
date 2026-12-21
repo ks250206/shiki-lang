@@ -116,7 +116,12 @@ static int tree_width(Slot v) {
   const char *name = v.owner->descriptor;
   return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
 }
+static int prepare_order(Slot t);
+static int prepare_collection(Slot v) {
+  return !tree_width(v) || prepare_order(v.owner->fields[0]);
+}
 static size_t tree_size(Slot t) {
+  if (hashed(t)) return t.u.len;
   return t.word ? (size_t)t.owner->fields[1].word : 0;
 }
 static size_t logical_len(Slot v) {
@@ -132,6 +137,7 @@ static Slot logical_field(Slot v, size_t i) {
   Slot t = v.owner->fields[0];
   size_t rank = i / width;
   for (;;) {
+    if (hashed(t)) return ordered_pair(t, tree_order(t)[rank])[i % width];
     Slot *fields = t.owner->fields;
     size_t left = tree_size(fields[4]);
     if (rank == left) return fields[2 + i % width];
@@ -167,6 +173,7 @@ static int show(Sink *file, Slot root) {
     Slot v = c->v;
     int width = tree_width(v);
     if (width) {
+      if (!c->i && !prepare_collection(v)) { free(stack); return 0; }
       if (!c->i) put_string(width == 2 ? "Map{" : "Set{", file);
       if (c->i < logical_len(v)) {
         if (c->i) put_string(c->i % width ? ": " : ", ", file);

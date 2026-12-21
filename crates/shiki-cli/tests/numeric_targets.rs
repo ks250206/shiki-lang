@@ -208,3 +208,85 @@ fn numeric_modules_with_unused_host_wrappers() {
         assert_eq!(out.stdout, b"ok\n", "{target}");
     }
 }
+
+// Run with the separate Stage 2 driver during bootstrap, or with the
+// packaged CLI. A runner handoff must never satisfy this regression test.
+#[test]
+fn native_columnar_matches_interpreter() {
+    let Some(stage) = std::env::var_os("SHIKI_PACKED_STAGE2")
+        .or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
+        .or_else(|| std::env::var_os("SHIKI_TEST_CLI"))
+        .or_else(|| cfg!(shiki_embedded_stage2).then(|| env!("CARGO_BIN_EXE_shiki").into()))
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-native.shiki");
+    let program = dir
+        .path()
+        .join(format!("frame{}", std::env::consts::EXE_SUFFIX));
+    let reference = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env_remove("SHIKI_STAGE2_BIN")
+        .env("SHIKI_FRONTEND", "stage0")
+        .arg("run")
+        .arg(&source)
+        .args(["--target", "interpreter", "--pipeline", "legacy"])
+        .output()
+        .unwrap();
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let build = Command::new(stage)
+        .arg("build")
+        .arg(&source)
+        .args([
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "--explain",
+            "-o",
+        ])
+        .arg(&program)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&build.stderr);
+    assert!(
+        build.status.success() && report.contains("stage2 core"),
+        "{report}"
+    );
+    for threads in ["1", "4"] {
+        let run = Command::new(&program)
+            .env("SHIKI_DATA_THREADS", threads)
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .env("SHIKI_DATA_TRACE", "1")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{trace}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&reference.stdout)
+        );
+        for op in 1..=18 {
+            assert!(trace.contains(&format!("columnar op={op} ")), "{trace}");
+        }
+        assert!(!trace.contains("status=-1"), "{trace}");
+        assert!(trace.contains("partitions=1 rows=6"), "{trace}");
+        if threads == "1" {
+            assert!(trace.contains("partitions=1 rows=270001"), "{trace}");
+        }
+        let counts = trace
+            .split_once("alloc_count=")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        let (allocated, freed) = counts.split_once(" free_count=").unwrap();
+        assert_eq!(allocated, freed);
+    }
+}

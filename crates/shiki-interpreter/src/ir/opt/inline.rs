@@ -7,7 +7,7 @@ fn leaf(f: &Function, physical: bool) -> Option<BasicBlock> {
     // Backends attach the optimization barrier to the identity function itself.
     if matches!(
         f.signature.item.name.as_str(),
-        "std::bench::black_box" | "std.bench::black_box"
+        "std::bench::black_box" | "std.bench::black_box" | "std.data::pack_nullable"
     ) {
         return None;
     }

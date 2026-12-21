@@ -1,0 +1,11 @@
+fn dot(a: Array[F64], b: Array[F64], n: Int) -> F64 {
+  let mut s = 0.0
+  for i in 0..<n { s += a[i]*b[i] }
+  s
+}
+fn main() effects { Console } {
+  println(dot([1.0e25,1.0,-1.0e25,1.0,0.1], [1.0,1.0,1.0,1.0,0.1],5))
+  println(dot([0.5,0.25,0.125], [2.0,3.0,4.0],3))
+  println(dot([],[],0))
+  println(dot([0.1,1.0/0.0], [0.1,0.0],2))
+}

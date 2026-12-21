@@ -1,0 +1,49 @@
+// Two-link fingertip objective and central finite differences.
+fn hand(p: Array[F64]) -> F64 {
+  let dx = p[0].cos() + (p[0]+p[1]).cos() - 1.5
+  let dy = p[0].sin() + (p[0]+p[1]).sin() - 0.3
+  dx*dx + dy*dy
+}
+fn main() effects { Console } {
+  // Tensor work outside the differentiated call graph remains eligible.
+  println(Tensor[F64, 2]([1.0, 2.0]).sum())
+  println(2.0.grad(fn(x: F64) { x.to_string().len().to_f64() + x }))
+  println(2.0.grad(fn(x: F64) { x.to_fixed(2).unwrap().len().to_f64() + x }))
+  println(2.0.grad(fn(x: F64) { 3.0.to_string().len().to_f64() + x }))
+  let p = [0.4, -0.25]
+  let g = p.grad(hand).unwrap()
+  println(p.value_and_grad(hand))
+  println(p.hvp(hand, [0.125, 0.25]))
+  let h = 0.000001
+  for i in 0..<2 {
+    let mut a = p
+    let mut b = p
+    a[i] += h
+    b[i] -= h
+    assert ((hand(a) - hand(b)) / (2.0*h) - g[i]).abs() < 1.0e-8
+  }
+  let dir = [0.125, 0.25]
+  let hv = p.hvp(hand, dir).unwrap()
+  let plus = [p[0] + h*dir[0], p[1] + h*dir[1]].grad(hand).unwrap()
+  let minus = [p[0] - h*dir[0], p[1] - h*dir[1]].grad(hand).unwrap()
+  for i in 0..<2 {
+    assert ((plus[i] - minus[i]) / (2.0*h) - hv[i]).abs() < 1.0e-8
+  }
+  println(2.0.grad(fn(x: F64) {
+    if x.is_finite() && !x.is_nan() && !x.is_infinite() { x*x } else { 0.0 }
+  }))
+  println(0.0.grad(fn(x: F64) { let dead = x.sqrt(); x+x }))
+  println(2.0.grad(fn(x: F64) { let f = fn(y: F64) { x*y }; f(x) }))
+  let a = 0.75
+  println(0.5.grad(fn(x: F64) { x.tanh() + a*x }))
+  println(0.5.hvp(fn(x: F64) { x.tan()*x.asin()*x.acos() + x.sinh()/x.cosh() + x.log2()*x.log10() + x.atan() }, 2.0))
+  println(0.0.grad(fn(x: F64) { x.sqrt() }))
+  println(1.0.grad(fn(x: F64) { x / 0.0 }))
+  println((0.0/0.0).grad(fn(x: F64) { x*x }))
+  println((1.0/0.0).grad(fn(x: F64) { x*x }))
+  println(p.hvp(hand,[0.0]))
+  println(p.hvp(hand,[0.0,1.0/0.0]))
+  let empty: Array[F64] = []
+  println(empty.value_and_grad(fn(xs: Array[F64]) { xs.len().to_f64() }))
+  println(p.grad(fn(xs: Array[F64]) { let mut ys = xs; ys[0] = xs[1]*xs[1]; ys[0]*xs[0] }))
+}

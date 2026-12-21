@@ -1,0 +1,9 @@
+fn main() effects { Console } {
+  for x in [0.0, -0.0, 5.0e-324, -5.0e-324, 1.0/0.0, -1.0/0.0, 0.0/0.0, 1.0e300] {
+    for v in [x.sin(), x.cos(), x.tan(), x.cbrt(), x.atan(), x.tanh(), x.asin(), x.acos(),
+              x.sinh(), x.cosh(), x.exp(), x.ln(), x.log2(), x.log10(), x.pow(0.5),
+              x.atan2(-0.0), x.hypot(0.5)] {
+      println(v.to_bits().to_string())
+    }
+  }
+}

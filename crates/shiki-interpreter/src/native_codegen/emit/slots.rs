@@ -33,6 +33,7 @@ struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     frame: Value,
     rc: bool,
+    option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
     synced: BTreeSet<ValueId>,
     complex: BTreeSet<ValueId>,
@@ -127,6 +128,19 @@ impl<M: Module> Body<'_, '_, M> {
     }
 }
 impl<M: Module> Slots<'_, '_, M> {
+    fn poll(&mut self, failure: Block) -> Result<(), Error> {
+        let id = match self.body.rt.poll {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .poll
+                .insert(import(self.body.m, "shiki_rt_poll")?),
+        };
+        let code = self.body.status(id, &[self.body.ctx]);
+        self.check(code, failure);
+        Ok(())
+    }
     fn word(&mut self, v: ValueId, method: u32) -> Value {
         let id = self.body.number(v.0);
         let k = self.body.number(method as usize);
@@ -537,6 +551,23 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF16, _) => 63,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToBF16, _) => 64,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsInfinite, _) => 65,
+            // AD modules preserve the tape index beside every F64 word.
+            Op::Literal(Literal::F64(bits)) => {
+                imm = *bits as i64;
+                79
+            }
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Bits, _) => 60,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64FromBits, _) => 61,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Add, _) => 66,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sub, _) => 67,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Mul, _) => 68,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Div, _) => 69,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Neg, _) => 71,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntToF64, _) => 76,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToInt, _) => 77,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsNan, _) => 78,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Abs, _) => 82,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sqrt, _) => 83,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Rem, _) => 70,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Floor, _) => 84,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Ceil, _) => 85,
@@ -669,7 +700,12 @@ impl<M: Module> Slots<'_, '_, M> {
                     // Null-pointer niche: no discriminant word is written.
                     data.clear();
                     33
-                } else if repr.is_unboxed_option_or_result() {
+                } else if repr.is_unboxed_option_or_result()
+                    // A float option fits in the private Slot payload. Keep
+                    // the normal ownership plan, including for boxed parents.
+                    || (self.option_repr && abi::is_builtin_option_adt(&p.adts[id.0])
+                        && matches!(&i.result.ty, IrTy::Adt(_, args) if args.as_slice() == [IrTy::F64]))
+                {
                     32
                 } else {
                     6
@@ -785,7 +821,43 @@ impl<M: Module> Slots<'_, '_, M> {
 pub(in crate::native_codegen) enum LoopMode {
     SlotBaseline,
     ScalarClif,
+    DotF64x2,
     SimdI64x2,
+}
+
+// Only the linked prelude has this private WgTree representation. The
+// ordinary call transfer mask also describes the helper's consumed inputs.
+fn is_tree(p: &Program<Function>, ty: &IrTy) -> bool {
+    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgTree" | "std::wasmgc_prelude::WgTree"))
+}
+
+fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
+    let sig = &callee.signature;
+    let (module, name) = sig.item.name.rsplit_once("::")?;
+    if !matches!(module, "<prelude>" | "std::wasmgc_prelude") {
+        return None;
+    }
+    let args = sig.params.as_slice();
+    if name == "char_offset" {
+        return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
+    }
+    let root = &args.first()?.ty;
+    if !is_tree(p, root) {
+        return None;
+    }
+    Some(match (name, args.len()) {
+        ("tree_put", 3) if *root == sig.result => 1,
+        ("tree_remove", 2) if *root == sig.result => 2,
+        ("size", 1) if sig.result == IrTy::Int => 3,
+        ("tree_get", 2) => match repr {
+            Repr::NicheOption => 33,
+            Repr::InlineOption(_) => 32,
+            Repr::BoxedAdt => 6,
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -798,6 +870,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     p: &Program<Function>,
     plan: &abi::Frame,
     loop_mode: LoopMode,
+    option_repr: bool,
 ) -> Result<(), Error> {
     let f = &p.functions[n];
     let ptr = m.isa().pointer_type();
@@ -824,7 +897,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         b.finalize(m.target_config());
         return Ok(());
     }
-    let wrapper = f.lifted == Some(LiftedKind::FunctionItem);
+    let adapter = rt.adapters.get(&n).copied();
+    let tracking = !rt.adapters.is_empty();
+    let wrapper = f.lifted == Some(LiftedKind::FunctionItem) || adapter.is_some();
     let previous = b.ins().load(I32, MemFlagsData::new(), ctx, offset);
     let frame = b.ins().iconst(I32, n as i64);
     let blocks: Vec<_> = f.blocks.iter().map(|_| b.create_block()).collect();
@@ -872,12 +947,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             && matches!(&xs.ty, ir::IrTy::Array(item) if **item == x.ty));
     // ADR 0328: a portable lane kernel first tries the packed runtime
     // lanes. Its verified body runs only when a lane would trap.
-    let kernel = if insert {
+    let kernel = if insert || tracking {
         None
     } else {
-        crate::simd::native_kernel(&f.signature.item.name, params.len())
+        option_repr
+            .then(|| crate::native_codegen::columnar::kernel(p, f))
+            .flatten()
+            .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
-    let extra = insert || kernel.is_some();
+    let extra = insert || kernel.is_some() || adapter.is_some();
     let ready = body.b.create_block();
     let (local, spec) = if scalar {
         body.b.ins().jump(ready, &[]);
@@ -933,12 +1011,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
         (local, spec)
     };
-    let simd_candidates = if loop_mode != LoopMode::SlotBaseline {
+    let simd_candidates = if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
         simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
     } else {
         BTreeMap::new()
     };
-    let regs = scalar::registers(&mut body.b, plan);
+    let trees: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter_map(|d| is_tree(p, &d.ty).then_some(d.id))
+        .collect();
+    let mut regs = scalar::registers(&mut body.b, plan);
+    if tracking {
+        regs.retain(|id, _| plan.values[id] != Repr::Number(Scalar::F64));
+    }
     let mut s = Slots {
         regs,
         synced: BTreeSet::new(),
@@ -958,6 +1049,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body,
         frame: local,
         rc: plan.rc_elision,
+        option_repr,
     };
     s.body.b.switch_to_block(ready);
     for (j, &id) in params.iter().enumerate() {
@@ -988,6 +1080,38 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             continue;
         }
         let failure = s.body.b.create_block();
+        if let Some(op) = adapter {
+            use ir::intrinsic::Intrinsic::*;
+            let mode = match op {
+                AdGrad => 1,
+                AdValueAndGrad => 2,
+                AdHvp => 3,
+                _ => unreachable!(),
+            };
+            let start = s.body.site(block.span, size, mode, &params, &[])?;
+            let status = s.operation(start, 126);
+            // Domain errors return Err and skip the callback.
+            let early = s.body.b.ins().icmp_imm_s(IntCC::Equal, status, 2);
+            let next = s.body.b.create_block();
+            let zero = s.body.number(0);
+            let dst = s.body.number(size);
+            s.body.b.ins().brif(
+                early,
+                exit,
+                &[zero.into(), dst.into(), one.into()],
+                next,
+                &[],
+            );
+            s.body.b.switch_to_block(next);
+            s.check(status, failure);
+        }
+        if !tracking
+            && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2)
+            && let Some(dot) = simd::dot(f, bi)
+        {
+            s.dot(dot, failure)?;
+            out.simd_loops += 1;
+        }
         if let Some(cand) = simd_candidates.get(&bi) {
             match loop_mode {
                 LoopMode::SimdI64x2 => {
@@ -997,7 +1121,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 LoopMode::ScalarClif => {
                     s.emit_scalar_sum_prologue(cand, failure)?;
                 }
-                LoopMode::SlotBaseline => unreachable!(),
+                LoopMode::SlotBaseline | LoopMode::DotF64x2 => unreachable!(),
             }
         }
         let bp = &plan.blocks[bi];
@@ -1059,21 +1183,27 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         }
                     })
                     .collect();
+                let kernel = match target {
+                    Callee::Direct(id) => prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]),
+                    _ => None,
+                };
                 let spec = s.body.site(
                     d.span,
                     d.id.0,
-                    if matches!(target, Callee::Dyn { .. }) {
+                    kernel.unwrap_or(if matches!(target, Callee::Dyn { .. }) {
                         2
                     } else {
                         0
-                    },
+                    }),
                     &args,
                     &moves,
                 )?;
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
+                    Callee::Direct(_) if kernel.is_some() => s.operation(spec, 124),
                     Callee::Direct(id)
-                        if p.functions[id.0].parallel_leaf()
+                        if !tracking
+                            && p.functions[id.0].parallel_leaf()
                             && s.body.m.get_name("shiki_rt_parallel").is_some() =>
                     {
                         let leaf = s
@@ -1250,6 +1380,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
                 s.body.b.ins().jump(failure, &[]);
             }
+            Exit::Unreachable if adapter.is_some() => {
+                let root = block.instructions[0].result.id;
+                let end = s.body.site(block.span, size, 0, &[root], &[])?;
+                s.poll(failure)?;
+                let status = s.operation(end, 127);
+                s.check(status, failure);
+                s.poll(failure)?;
+                let zero = s.body.number(0);
+                let dst = s.body.number(size);
+                s.body
+                    .b
+                    .ins()
+                    .jump(exit, &[zero.into(), dst.into(), one.into()]);
+            }
             Exit::Resume | Exit::Unreachable => {
                 s.body.b.ins().jump(failure, &[]);
             }
@@ -1275,6 +1419,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 cases,
                 default,
             } => {
+                if trees.contains(value) {
+                    // Match payloads are projected by shiki_rt_edge, which
+                    // cannot trap. Prepare the sorted index before branching.
+                    let site = s.body.site(t.span, 0, 0, &[*value], &[])?;
+                    let status = s.operation(site, 125);
+                    s.check(status, failure);
+                }
                 let tag = s.tag(*value, plan.values[value]);
                 for case in cases {
                     let yes = s.body.b.create_block();
@@ -1300,12 +1451,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         for ((start, e, selector), transfer) in edges.into_iter().zip(&bp.exits) {
             s.body.b.switch_to_block(start);
             if e.target.0 <= bi {
-                let id = match s.body.rt.poll {
-                    Some(id) => id,
-                    None => *s.body.rt.poll.insert(import(s.body.m, "shiki_rt_poll")?),
-                };
-                let code = s.body.status(id, &[ctx]);
-                s.check(code, failure);
+                s.poll(failure)?;
             }
             // Keep the entire switch projection prefix in field order for
             // project(v, i). Remaining scalar arguments use SSA parallel copies.

@@ -36,6 +36,7 @@ static int value_compare(Slot a, Slot b, int ordering, int64_t *answer) {
       continue;
     }
     if (a.kind == TENSOR || a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
+      if (!prepare_collection(a) || !prepare_collection(b)) { free(stack); return 0; }
       if (top == cap) {
         cap = cap ? 2 * cap : 8;
         Pair *next = realloc(stack, cap * sizeof(Pair));

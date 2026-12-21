@@ -21,7 +21,7 @@ pub fn series[T](name: String, values: Array[T]) -> Series[T] {
 }
 
 pub fn nullable[T](name: String, values: Array[Option[T]]) -> Series[T] {
-  Series { name: name, nullable: true, values: values }
+  Series { name: name, nullable: true, values: pack_nullable(values) }
 }
 
 pub enum Column {
@@ -1097,6 +1097,9 @@ pub fn agg(g: Groups, specs: Array[(String, Aggregate)]) -> Result[DataFrame, St
 // WASI programs that embed it, run the same steps over their packed
 // columns in one pass without making a value per cell; the results are the
 // same, including the order of rows and groups and every error.
+
+// Native Core packs numeric options once, before validation and repeated scans.
+fn pack_nullable[T](values: Array[Option[T]]) -> Array[Option[T]] { values }
 
 fn all_present[T](values: Array[T]) -> Array[Option[T]] {
   values.iter().map(fn(x: T) { Some(x) }).collect()

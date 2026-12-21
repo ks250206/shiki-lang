@@ -2,7 +2,7 @@
    CLIF calls shiki_rt_simd at the entry of each portable `#simd_*` Core
    kernel with F64, Int or Bool lanes. The lanes are copied into packed
    buffers of SIMD_CHUNK elements, computed by loops the C compiler maps to
-   128-bit vector instructions, and stored back as slots. Results equal the
+   128-bit vector instructions, and stored as packed lanes. Results equal the
    Core body bit for bit: the same IEEE 754 operations in the same order,
    with float reductions strictly left to right and no contraction of
    `a * b + c`. A lane that would trap (integer overflow, division by zero,
@@ -71,9 +71,35 @@ static int64_t simd_bits(double d) {
   memcpy(&w, &d, 8);
   return w;
 }
-static void simd_gather(const Slot *src, size_t n, double *dst) {
-  for (size_t i = 0; i < n; ++i)
-    dst[i] = simd_f(&src[i]);
+static double simd_canonical(double d) {
+  if (!isnan(d))
+    return d;
+  uint64_t w = UINT64_C(0x7ff8000000000000);
+  memcpy(&d, &w, 8);
+  return d;
+}
+// A SIMD argument is a logical window. Never treat packed bytes as Slots.
+static void simd_gather(Slot src, size_t base, size_t n, double *dst) {
+  if (src.owner->descriptor == wide_lanes) {
+    memcpy(dst, (const int64_t *)src.ptr + base, n * sizeof(double));
+  } else if (single_lanes(src.owner)) {
+    const float *lanes = (const float *)src.ptr + base;
+    for (size_t i = 0; i < n; ++i) dst[i] = lanes[i];
+  } else {
+    const Slot *lanes = (const Slot *)src.ptr + base;
+    for (size_t i = 0; i < n; ++i) dst[i] = simd_f(&lanes[i]);
+  }
+}
+static void simd_integers(Slot src, size_t base, size_t n, int64_t *dst) {
+  if (src.owner->descriptor == int_lanes) {
+    memcpy(dst, (const int64_t *)src.ptr + base, n * sizeof(int64_t));
+  } else if (src.owner->descriptor == bool_lanes) {
+    const uint8_t *lanes = (const uint8_t *)src.ptr + base;
+    for (size_t i = 0; i < n; ++i) dst[i] = lanes[i];
+  } else {
+    const Slot *lanes = (const Slot *)src.ptr + base;
+    for (size_t i = 0; i < n; ++i) dst[i] = lanes[i].word;
+  }
 }
 /* A new array of n zeroed slots. */
 static Header *simd_new(Frame *f, size_t n) {
@@ -98,27 +124,29 @@ static void simd_scalar(Frame *f, const Site *s, U kind, int64_t word) {
   f->slots[s->dst] = (Slot){.kind = kind, .word = word};
 }
 /* An array argument whose elements are all of `kind` (any kind for 0). */
-static int simd_arg(Slot v, U kind, const Slot **p, size_t *n) {
-  if (v.kind != ARRAY || v.u.len > SIMD_LIMIT || lane_width(v) != sizeof(Slot))
+static int simd_arg(Slot v, U kind, Slot *p, size_t *n) {
+  if (v.kind != ARRAY || !v.owner || v.u.len > SIMD_LIMIT)
     return 0;
-  *p = v.ptr;
+  *p = v;
   *n = v.u.len;
-  if (kind)
-    for (size_t i = 0; i < *n; ++i)
-      if ((*p)[i].kind != kind)
-        return 0;
+  if (!kind) return 1;
+  if (lane_width(v) != sizeof(Slot))
+    return kind == FLOAT64 ? real_storage(v) && v.owner->descriptor != f32_lanes
+                           : v.owner->descriptor == integer_lanes(kind);
+  for (size_t i = 0; i < *n; ++i)
+    if (((const Slot *)v.ptr)[i].kind != kind) return 0;
   return 1;
 }
 /* The array in `slot`, uniquely owned and not a view, for an update in
    place: the caller moved it, so no alias can observe the change. */
 static int simd_unique(Slot v) {
   return v.kind == ARRAY && !v.borrowed && v.owner && unique(v.owner) &&
-         v.ptr == v.owner->fields && v.owner->len == v.u.len;
+         v.ptr == v.owner->fields && lane_width(v) == sizeof(Slot) && v.owner->len == v.u.len;
 }
 
 static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
   Slot *r = f->slots;
-  const Slot *a, *b = NULL, *c = NULL;
+  Slot a, b = {0}, c = {0};
   size_t n, nb = 0, nc = 0;
   if (!s->n || !simd_arg(r[s->ids[0]], FLOAT64, &a, &n))
     return SIMD_FALLBACK;
@@ -129,40 +157,46 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
   if (op >= SIMD_RADD && op <= SIMD_RMAX) {
     if (!n)
       return SIMD_FALLBACK;
-    double acc = simd_f(&a[0]);
+    Slot first = logical_field(a, 0);
+    double acc = simd_f(&first);
     for (size_t i = 1; i < n; ++i) {
-      double x = simd_f(&a[i]);
+      Slot item = logical_field(a, i);
+      double x = simd_f(&item);
       acc = op == SIMD_RADD ? acc + x : op == SIMD_RMUL ? acc * x
-          : op == SIMD_RMIN ? fmin(acc, x) : fmax(acc, x);
+          : op == SIMD_RMIN ? (isnan(acc) || x < acc ? x : acc)
+          : (isnan(acc) || x > acc ? x : acc);
     }
+    if (n > 1 && (op == SIMD_RADD || op == SIMD_RMUL))
+      acc = simd_canonical(acc);
     simd_scalar(f, s, FLOAT64, simd_bits(acc));
     return 0;
   }
   int compare = op >= SIMD_EQ && op <= SIMD_GE;
-  Header *h = simd_new(f, n);
+  U result_kind = compare ? BOOLEAN : FLOAT64;
+  Header *h = allocate(f, n, result_kind == BOOLEAN ? 1 : 8);
   if (!h)
     return report(ctx, s, 7, "allocation failed");
   double x[SIMD_CHUNK], y[SIMD_CHUNK], z[SIMD_CHUNK], p[SIMD_CHUNK];
   int64_t m[SIMD_CHUNK];
   for (size_t base = 0; base < n; base += SIMD_CHUNK) {
     size_t k = n - base < SIMD_CHUNK ? n - base : SIMD_CHUNK, i;
-    simd_gather(a + base, k, x);
-    if (b)
-      simd_gather(b + base, k, y);
-    if (c)
-      simd_gather(c + base, k, z);
+    simd_gather(a, base, k, x);
+    if (b.owner)
+      simd_gather(b, base, k, y);
+    if (c.owner)
+      simd_gather(c, base, k, z);
     switch (op) {
-    case SIMD_ADD: for (i = 0; i < k; ++i) p[i] = x[i] + y[i]; break;
-    case SIMD_SUB: for (i = 0; i < k; ++i) p[i] = x[i] - y[i]; break;
-    case SIMD_MUL: for (i = 0; i < k; ++i) p[i] = x[i] * y[i]; break;
-    case SIMD_DIV: for (i = 0; i < k; ++i) p[i] = x[i] / y[i]; break;
+    case SIMD_ADD: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] + y[i]); break;
+    case SIMD_SUB: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] - y[i]); break;
+    case SIMD_MUL: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] * y[i]); break;
+    case SIMD_DIV: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] / y[i]); break;
     case SIMD_FMA:
       /* Two roundings, as the portable kernel: never a fused multiply-add. */
-      for (i = 0; i < k; ++i) p[i] = x[i] * y[i];
-      for (i = 0; i < k; ++i) p[i] = p[i] + z[i];
+      for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] * y[i]);
+      for (i = 0; i < k; ++i) p[i] = simd_canonical(p[i] + z[i]);
       break;
-    case SIMD_MIN: for (i = 0; i < k; ++i) p[i] = fmin(x[i], y[i]); break;
-    case SIMD_MAX: for (i = 0; i < k; ++i) p[i] = fmax(x[i], y[i]); break;
+    case SIMD_MIN: for (i = 0; i < k; ++i) p[i] = isnan(x[i]) || y[i] < x[i] ? y[i] : x[i]; break;
+    case SIMD_MAX: for (i = 0; i < k; ++i) p[i] = isnan(x[i]) || y[i] > x[i] ? y[i] : x[i]; break;
     case SIMD_NEG: for (i = 0; i < k; ++i) p[i] = -x[i]; break;
     case SIMD_ABS: for (i = 0; i < k; ++i) p[i] = fabs(x[i]); break;
     case SIMD_SQRT: for (i = 0; i < k; ++i) p[i] = sqrt(x[i]); break;
@@ -176,19 +210,23 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
       release(f, &(Slot){.owner = h});
       return SIMD_FALLBACK;
     }
-    for (i = 0; i < k; ++i) {
-      Slot *o = &h->fields[base + i];
-      o->kind = compare ? BOOLEAN : FLOAT64;
-      o->word = compare ? m[i] : simd_bits(p[i]);
+    if (result_kind == BOOLEAN) {
+      for (i = 0; i < k; ++i)
+        ((uint8_t *)h->fields)[base + i] = (uint8_t)m[i];
+    } else {
+      for (i = 0; i < k; ++i)
+        ((int64_t *)h->fields)[base + i] = simd_bits(p[i]);
     }
   }
-  simd_result(f, s, h);
+  h->descriptor = result_kind == FLOAT64 ? wide_lanes : integer_lanes(result_kind);
+  h->depth = 1;
+  f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
   return 0;
 }
 
 static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
   Slot *r = f->slots;
-  const Slot *a, *b = NULL, *c = NULL;
+  Slot a, b = {0}, c = {0};
   size_t n, nb = 0, nc = 0;
   if (!s->n || !simd_arg(r[s->ids[0]], kind, &a, &n))
     return SIMD_FALLBACK;
@@ -199,9 +237,9 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
   if (op >= SIMD_RADD && op <= SIMD_RMAX) {
     if (!n || kind != INTEGER)
       return SIMD_FALLBACK;
-    int64_t acc = a[0].word;
+    int64_t acc = logical_field(a, 0).word;
     for (size_t i = 1; i < n; ++i) {
-      int64_t x = a[i].word;
+      int64_t x = logical_field(a, i).word;
       if (op == SIMD_RADD) {
         if (simd_add_overflow(acc, x, &acc))
           return SIMD_FALLBACK;
@@ -220,26 +258,25 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
   if (op == SIMD_ANY || op == SIMD_ALL) {
     int any = 0, all = 1;
     for (size_t i = 0; i < n; ++i) {
-      any |= a[i].word != 0;
-      all &= a[i].word != 0;
+      any |= logical_field(a, i).word != 0;
+      all &= logical_field(a, i).word != 0;
     }
     simd_scalar(f, s, BOOLEAN, op == SIMD_ANY ? any : all);
     return 0;
   }
   int compare = op >= SIMD_EQ && op <= SIMD_GE;
   int logic = op >= SIMD_AND && op <= SIMD_NOT;
-  Header *h = simd_new(f, n);
+  U result_kind = compare || logic ? BOOLEAN : kind;
+  Header *h = allocate(f, n, result_kind == BOOLEAN ? 1 : 8);
   if (!h)
     return report(ctx, s, 7, "allocation failed");
   int64_t x[SIMD_CHUNK], y[SIMD_CHUNK], z[SIMD_CHUNK], p[SIMD_CHUNK];
   for (size_t base = 0; base < n; base += SIMD_CHUNK) {
     size_t k = n - base < SIMD_CHUNK ? n - base : SIMD_CHUNK, i;
     int bad = 0;
-    for (i = 0; i < k; ++i) {
-      x[i] = a[base + i].word;
-      y[i] = b ? b[base + i].word : 0;
-      z[i] = c ? c[base + i].word : 0;
-    }
+    simd_integers(a, base, k, x);
+    if (b.owner) simd_integers(b, base, k, y);
+    if (c.owner) simd_integers(c, base, k, z);
     switch (op) {
     case SIMD_ADD: for (i = 0; i < k; ++i) bad |= simd_add_overflow(x[i], y[i], &p[i]); break;
     case SIMD_SUB: for (i = 0; i < k; ++i) bad |= simd_sub_overflow(x[i], y[i], &p[i]); break;
@@ -285,20 +322,23 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
       release(f, &(Slot){.owner = h});
       return SIMD_FALLBACK;
     }
-    for (i = 0; i < k; ++i) {
-      Slot *o = &h->fields[base + i];
-      o->kind = compare || logic ? BOOLEAN : kind;
-      o->word = p[i];
+    if (result_kind == BOOLEAN) {
+      for (i = 0; i < k; ++i)
+        ((uint8_t *)h->fields)[base + i] = (uint8_t)p[i];
+    } else {
+      memcpy((int64_t *)h->fields + base, p, k * sizeof(*p));
     }
   }
-  simd_result(f, s, h);
+  h->descriptor = result_kind == FLOAT64 ? wide_lanes : integer_lanes(result_kind);
+  h->depth = 1;
+  f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
   return 0;
 }
 
 /* Lane moves of any element kind: splat, load, store, select, replace. */
 static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
   Slot *r = f->slots;
-  const Slot *a, *b, *m;
+  Slot a, b, m;
   size_t n, nb, nm;
   Header *h;
   switch (op) {
@@ -326,7 +366,7 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
     if (!h)
       return report(ctx, s, 7, "allocation failed");
     for (size_t i = 0; i < (size_t)count; ++i)
-      h->fields[i] = retain(f, a[(size_t)at + i]);
+      h->fields[i] = retain(f, logical_field(a, (size_t)at + i));
     break;
   }
   case SIMD_STORE:
@@ -337,10 +377,10 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
     if (s->n != 3 || !simd_arg(r[s->ids[target]], 0, &a, &n) ||
         r[s->ids[offset]].kind != INTEGER)
       return SIMD_FALLBACK;
-    const Slot *src;
+    Slot src;
     size_t count = 1;
     if (op == SIMD_REPLACE) {
-      src = &r[s->ids[2]];
+      src = r[s->ids[2]];
     } else {
       U from = op == SIMD_STORE ? 0 : 2;
       if (!simd_arg(r[s->ids[from]], 0, &src, &count))
@@ -356,7 +396,7 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
       h = moved.owner;
       U d = h->depth;
       for (size_t i = 0; i < count; ++i) {
-        Slot item = retain(f, src[i]);
+        Slot item = retain(f, (op == SIMD_REPLACE ? src : logical_field(src, i)));
         U k = depth(item) + 1;
         if (k > d)
           d = k;
@@ -372,7 +412,7 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
         return report(ctx, s, 7, "allocation failed");
       for (size_t i = 0; i < n; ++i) {
         size_t j = i - (size_t)at;
-        h->fields[i] = retain(f, i >= (size_t)at && j < count ? src[j] : a[i]);
+        h->fields[i] = retain(f, i >= (size_t)at && j < count ? (op == SIMD_REPLACE ? src : logical_field(src, j)) : logical_field(a, i));
       }
     }
     break;
@@ -386,7 +426,7 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
     if (!h)
       return report(ctx, s, 7, "allocation failed");
     for (size_t i = 0; i < n; ++i)
-      h->fields[i] = retain(f, m[i].word ? a[i] : b[i]);
+      h->fields[i] = retain(f, logical_field(m, i).word ? logical_field(a, i) : logical_field(b, i));
     break;
   }
   default:
@@ -396,7 +436,10 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
   return 0;
 }
 
+static U columnar(Context *, Frame *, const Site *, U);
 U shiki_rt_simd(Context *ctx, Frame *f, const Site *s, U code) {
+  if (code >= 0x1000 && code < 0x1100)
+    return columnar(ctx, f, s, code - 0x1000);
   U op = code / 4, lane = code % 4;
   if (op >= SIMD_SPLAT)
     return simd_move(ctx, f, s, op);

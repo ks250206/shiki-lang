@@ -1,4 +1,7 @@
 #include <assert.h>
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+#include <intrin.h>
+#endif
 // Shared C99 value primitives. CLIF owns control flow and selects the
 // live registers on each edge. No process-global JIT state.
 #include <errno.h>
@@ -53,7 +56,46 @@ struct Header {
   Header *pending;
   Slot *fields;
   size_t stride; // Physical width, also used by CLIF for array windows.
+  size_t ascii_prefix; // Verified bytes from the start of a text allocation.
 };
+
+static const char short_text[] = "@short_text";
+
+// The root owns one trie link. Nodes store their child links or key/value
+// pairs inline, so even deeply nested collections use iterative release.
+static const char hash_tree[] = "@hash_tree", hash_node[] = "@hash_node";
+typedef struct {
+  Header h;
+  uint64_t hash;   // common hash of a collision leaf
+  uint32_t bitmap; // zero for leaves, otherwise one bit per child
+  Slot slots[];
+} Hamt;
+typedef struct {
+  union { Hamt *leaf; uint64_t hash; } key;
+  size_t offset;
+} Rank;
+typedef struct {
+  size_t strong;
+  Rank ranks[];
+} Order;
+typedef struct {
+  Header h;
+  Slot trie;
+  size_t count;
+  Order *order;
+} Table;
+static int hashed(Slot t) {
+  return t.owner && t.owner->descriptor == hash_tree;
+}
+static Order *sorted_buckets(Table *t) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+  return _InterlockedCompareExchangePointer((void *volatile *)&t->order, NULL, NULL);
+#elif defined(SHIKI_PARALLEL)
+  return __atomic_load_n(&t->order, __ATOMIC_ACQUIRE);
+#else
+  return t->order;
+#endif
+}
 typedef struct {
   size_t alloc_count, free_count, retain_count, release_count;
 } Counts;
@@ -61,6 +103,7 @@ typedef struct {
 // Keep Context ABI v3 unchanged. Frame and Slot have 8-byte alignment.
 typedef struct Chunk {
   struct Chunk *next;
+  struct AdTape *tape;
   size_t used, capacity;
   int64_t data[];
 } Chunk;
@@ -97,7 +140,6 @@ typedef struct {
 // slots and pins shared headers. An in-place update still requires the
 // unique owner, including when a callback returns an input or a capture.
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-#include <intrin.h>
 #define inc_ref(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
 #define dec_ref(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
 #define unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
@@ -110,6 +152,14 @@ typedef struct {
 #define dec_ref(h) (--(h)->strong)
 #define unique(h) ((h)->strong == 1)
 #endif
+
+static void drop_order(Order *order) {
+  if (order && !dec_ref(order)) free(order);
+}
+static const Rank *tree_order(Slot root) {
+  return root.ptr ? root.ptr : sorted_buckets((Table *)root.owner)->ranks;
+}
+static Slot *ordered_pair(Slot root, Rank rank);
 
 static Slot take(Slot *src) {
   Slot v = *src;
@@ -143,7 +193,8 @@ static void release(Frame *f, Slot *v) {
         next = child;
       }
     }
-    free(h->fields);
+    if (h->descriptor == hash_tree) drop_order(((Table *)h)->order);
+    else if (h->descriptor != short_text && h->descriptor != hash_node) free(h->fields);
     free(h);
     if (f->counts)
       ++f->counts->free_count;
@@ -167,6 +218,21 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
   h->text_len = stride == 1 ? n : 0;
   return h;
 }
+// Keep small text bytes in the same allocation as the header. Unlike a
+// slot-relative pointer this stays valid across moves and niche wrapping.
+static Header *allocate_text(Frame *f, size_t n) {
+  if (n > 24) return allocate(f, n, 1);
+  Header *h = calloc(1, sizeof(*h) + 24);
+  if (!h) return NULL;
+  if (f->counts) ++f->counts->alloc_count;
+  h->strong = 1;
+  h->fields = (Slot *)(h + 1);
+  h->descriptor = short_text;
+  h->stride = 1;
+  h->capacity = 24;
+  h->text_len = n;
+  return h;
+}
 static int is_niche(U kind) {
   return kind == NICHE_OK || kind == NICHE_ERR;
 }
@@ -176,7 +242,51 @@ static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
 // projections, comparisons and niche wrappers see exactly the same value.
 static const char int_lanes[] = "@i64";
 static const char bool_lanes[] = "@bool";
+// ADR 0329. Numeric options own words followed by a validity bitmap. The
+// capacity is the original lane count, including for nonzero-offset views.
+// A required text column pins its original Array[String] as its only child.
+static const char opt_int[] = "@option_int", opt_bool[] = "@option_bool",
+                  opt_float[] = "@option_float", opt_text[] = "@option_text",
+                  selected_text[] = "@selected_text";
+static int nullable_words(Slot v) {
+  if (v.kind != ARRAY) return 0;
+  const char *d = v.owner->descriptor;
+  return d == opt_int || d == opt_float || d == opt_bool;
+}
+static int text_options(Slot v) {
+  return v.kind == ARRAY && v.owner->descriptor == opt_text;
+}
+static int text_selection(Slot v) {
+  return v.kind == ARRAY && v.owner->descriptor == selected_text;
+}
+static uint64_t *validity(Header *h) {
+  return (uint64_t *)h->fields + h->capacity;
+}
+static int valid_word(Slot v, size_t i) {
+  size_t j = ((const int64_t *)v.ptr - (const int64_t *)v.owner->fields) + i;
+  return (validity(v.owner)[j / 64] >> (j % 64)) & 1;
+}
+static Slot option_word(Slot v, size_t i) {
+  if (!valid_word(v, i)) return (Slot){.kind = TAG, .ptr = "None"};
+  const char *d = v.owner->descriptor;
+  return (Slot){.word = 1, .kind = INLINE, .ptr = "Some",
+                .inner = d == opt_int ? INTEGER : d == opt_float ? FLOAT64 : BOOLEAN,
+                .u.payload = ((const int64_t *)v.ptr)[i]};
+}
 static Slot array_item(Slot a, size_t i) {
+  if (nullable_words(a)) return option_word(a, i);
+  if (text_selection(a)) {
+    int64_t row = ((const int64_t *)a.ptr)[i];
+    if (row < 0) return (Slot){.kind = NICHE_OPT};
+    a = a.owner->fields[0];
+    i = (size_t)row;
+  }
+  if (text_options(a)) {
+    Slot item = ((const Slot *)a.ptr)[i];
+    item.kind = NICHE_OPT;
+    item.inner = TEXT;
+    return item;
+  }
   if (a.kind == BYTE_ARRAY) {
     Slot v = {0};
     v.kind = INTEGER;
@@ -295,6 +405,22 @@ static Slot project(Slot v, size_t i) {
     return out;
   }
   if (v.kind == VARIANT && pair_storage(v)) return pair_part(v, i);
+  // Ordered prelude consumers see a balanced WgNode over a range of
+  // sorted buckets. The switch has already prepared the immutable index.
+  if (hashed(v)) {
+    size_t n = v.u.len, mid = n / 2;
+    if (!i) {
+      int64_t height = 0;
+      for (; n; n >>= 1) ++height;
+      return (Slot){.kind = INTEGER, .word = height};
+    }
+    if (i == 1) return (Slot){.kind = INTEGER, .word = (int64_t)n};
+    const Rank *order = tree_order(v);
+    if (i < 4) return ordered_pair(v, order[mid])[i - 2];
+    size_t len = i == 4 ? mid : n - mid - 1;
+    return (Slot){.kind = VARIANT, .word = len != 0, .owner = v.owner,
+                  .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};
+  }
   return v.owner->fields[i];
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {

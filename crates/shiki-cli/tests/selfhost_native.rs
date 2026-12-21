@@ -95,6 +95,8 @@ fn numeric_builtins(dir: &Path, stage: &Path) {
         ok(Command::new(stage).current_dir(dir).args([
             "build",
             "numeric.shiki",
+            "--pipeline",
+            "core",
             "--target",
             "native",
             "-o",
@@ -105,6 +107,46 @@ fn numeric_builtins(dir: &Path, stage: &Path) {
             .output()
             .unwrap()
     };
+    for src in [
+        include_str!("../../../tests/conformance/transcendental-bits.shiki"),
+        include_str!("selfhost/native_math.shiki"),
+        include_str!("selfhost/native_ad.shiki"),
+        // Map lookup and nullable columns must preserve the F64 tape index.
+        include_str!("selfhost/native_ad_collections.shiki"),
+        include_str!("selfhost/native_dot.shiki"),
+    ] {
+        let native = build(src);
+        assert!(native.status.success(), "{native:?}");
+        let reference = ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env("SHIKI_FRONTEND", "stage0")
+            .args(["run", "numeric.shiki", "--target", "interpreter"]));
+        assert_eq!(
+            String::from_utf8(native.stdout).unwrap(),
+            String::from_utf8(reference.stdout).unwrap(),
+            "{src}"
+        );
+    }
+    let dot =
+        ok(Command::new(stage)
+            .current_dir(dir)
+            .args(["build", "numeric.shiki", "--emit", "clif"]));
+    assert!(String::from_utf8(dot.stdout).unwrap().contains("f64x2"));
+    for src in [
+        include_str!("selfhost/native_dot.shiki").replace("4.0],3", "4.0],4"),
+        "fn main() effects { Console } { println([1.0].grad(fn(p: Array[F64]) { p[1] })) }".into(),
+    ] {
+        let trapped = build(&src);
+        assert_eq!(trapped.status.code(), Some(1), "{trapped:?}");
+        let d: serde_json::Value = serde_json::from_slice(&trapped.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R007");
+    }
+    let carried = build(
+        "fn fill(mut xs: Array[Int]) -> Array[Int] { for i in 0..<3 { xs[i] = i + 1 }; xs }
+         fn main() effects { Console } { println(fill([0, 0, 0])) }",
+    );
+    assert!(carried.status.success(), "{carried:?}");
+    assert_eq!(carried.stdout, b"[1, 2, 3]\n");
     let out = build(
         r#"
 fn shift(x: Int, n: Int) -> Int { (x << n) >> n }
@@ -409,7 +451,9 @@ fn main() effects { Console } {
         b"1.5\n"
     );
     let original = fs::read(dir.join("stdin.exe")).unwrap();
-    let bad = stdin("fn main() effects { Console } { println((1.5).tan()) }");
+    let bad = stdin(
+        "fn main() effects { Console } { println(1.5.second_derivative(fn(x: F64) { x * x })) }",
+    );
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("SHK-B001"));
     assert_eq!(fs::read(dir.join("stdin.exe")).unwrap(), original);
 }
