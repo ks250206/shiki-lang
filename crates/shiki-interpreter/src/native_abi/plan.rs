@@ -216,7 +216,8 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
             {
                 (Kind::Read, args.clone())
             }
-            Op::Intrinsic(..) | Op::Handle(..) => {
+            Op::Handle(..) => (Kind::Read, seq::operands(&i.op)),
+            Op::Intrinsic(..) => {
                 return Err(Unsupported {
                     span: i.result.span,
                     feature: "native operation",

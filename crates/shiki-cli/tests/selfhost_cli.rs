@@ -174,6 +174,129 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         b"42\n"
     );
 
+    // Force Stage 2 + Native Core without the bundled runner. Check the
+    // process contract against the evaluator and check ownership separately.
+    for source in [
+        include_str!("../../../tests/conformance/user-effects.shiki"),
+        include_str!("../../../tests/conformance/native-effect-rows.shiki"),
+        r#"effect Read(key: String) -> Result[String, String]
+fn body() -> Result[String, String] effects { Console, Read } {
+  let items = ["one", "two"]
+  defer { println(items) }
+  errdefer { println("early") }
+  let x = Read(items[1])?
+  Ok(x + "!")
+}
+fn main() effects { Console } {
+  println(Read.handle(body, fn(s: String) { Err("bad " + s) }))
+  println(Read.handle(body, fn(s: String) { Ok(s) }))
+}
+"#,
+        r#"effect Read(key: String) -> String
+fn body() -> String effects { Console, Read } {
+  let items = ["one", "two"]
+  defer { println(items) }
+  errdefer { println("early") }
+  Read(items[1])
+}
+fn main() effects { Console } {
+  defer { println("last") }
+  println(Read.handle(body, fn(s: String) effects { Console } {
+    defer { println(s) }
+    assert false
+    s
+  }))
+}
+"#,
+        r#"effect Tag() -> String
+fn body() -> String effects { Tag, Console } {
+  defer { println(Tag()) }
+  Tag()
+}
+fn main() effects { Console } {
+  println(Tag.handle(body, fn() { "answer" }))
+}
+"#,
+        r#"effect Fetch() -> Array[String]
+fn body() -> Int effects { Fetch, Console } {
+  let items = Fetch()
+  defer { println(items) }
+  errdefer { println("aborted") }
+  assert items.len() == 0
+  items.len()
+}
+fn main() effects { Console } {
+  let prefix = ["owned"]
+  println(Fetch.handle(body, fn() { prefix.push("item") }))
+}
+"#,
+        r#"effect Ask() -> Int
+fn body() -> Int effects { Ask } { Ask() }
+fn again() -> Int { Ask.handle(body, again) }
+fn main() effects { Console } { println(again()) }
+"#,
+        r#"effect Tick(n: Int, label: String) -> Array[String]
+fn run() -> Array[String] effects { Tick } {
+  let a = Tick(1, "x")
+  let b = Tick(2, "y")
+  a.push(b[0])
+}
+fn main() effects { Console } {
+  let prefix = "log "
+  println(Tick.handle(run, fn(n: Int, label: String) { [prefix + label + n.to_string()] }))
+}
+"#,
+    ] {
+        fs::write(&src, source).unwrap();
+        let expected = Command::new(RUST)
+            .current_dir(&dir)
+            .args(["run", "plain.shiki", "--target", "interpreter"])
+            .output()
+            .unwrap();
+        success(build(&[], "core", true));
+        event("core", "core");
+        let actual = Command::new(&exe).output().unwrap();
+        assert_eq!(actual.status.code(), expected.status.code());
+        assert_eq!(actual.stdout, expected.stdout);
+        assert_eq!(actual.stderr, expected.stderr);
+        let counted = Command::new(&exe)
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .output()
+            .unwrap();
+        assert_eq!(counted.status.code(), expected.status.code());
+        let counts = String::from_utf8(counted.stderr).unwrap();
+        let (alloc, free) = counts
+            .lines()
+            .next()
+            .unwrap()
+            .split_once(" free_count=")
+            .unwrap();
+        assert_eq!(
+            alloc.strip_prefix("alloc_count=").unwrap(),
+            free,
+            "{counts}"
+        );
+    }
+    fs::write(
+        &src,
+        "effect Missing() -> Int\nfn main() effects { Missing } { let n = Missing() }",
+    )
+    .unwrap();
+    let rejected = build(&[], "core", false);
+    assert!(!rejected.status.success());
+    let expected = Command::new(RUST)
+        .current_dir(&dir)
+        .args(["run", "plain.shiki", "--target", "interpreter"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), expected.status.code());
+    assert_eq!(rejected.stdout, expected.stdout);
+    assert_eq!(rejected.stderr, expected.stderr);
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("SHK-E001"),
+        "{rejected:?}"
+    );
+
     fs::write(&src, "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println(xs.len() + ys.len())\n}").unwrap();
     let copied = success(build(&explain, "auto", true));
     event("auto", "core");
@@ -926,7 +1049,7 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
     assert_eq!(
         String::from_utf8(failed.stderr).unwrap().trim_end(),
         format!(
-            "SHK-B001 0:{start}:{} handler or intrinsic",
+            "SHK-B001 0:{start}:{} native intrinsic",
             start + SECOND_DERIVATIVE.len()
         )
     );

@@ -502,7 +502,7 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
                         feature: "bootstrap numeric intrinsic",
                     });
                 }
-                if matches!(i.op, Op::Handle(..))
+                if (!NATIVE && matches!(i.op, Op::Handle(..)))
                     || matches!(i.op,Op::Intrinsic(op,_) if op.scientific() && !(NATIVE && op.name().starts_with("tensor.")))
                     || (!NATIVE
                         && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none() && !(JS && op.js_byte_helper())))

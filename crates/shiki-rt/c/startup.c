@@ -79,6 +79,7 @@ static const char *diagnostic_code(U trap_code) {
     case 6: return "SHK-R009"; // Cancelled
     case 8: return "SHK-R006"; // Host
     case 9: return "SHK-R003"; // Explicit
+    case 11: return "SHK-E001"; // Unhandled user operation
     case 10: return "SHK-R004"; // Contract
     default: return "SHK-B002"; // Allocation (7), unknown
     }

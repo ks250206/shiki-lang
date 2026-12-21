@@ -347,42 +347,6 @@ static const char *host_reader(Frame *f, Header *h, int close_reader, int64_t co
     return error ? "file read failed" : NULL;
 }
 
-// The owning field is private. A handle has no structural children for
-// display or value depth. ADR 0148 disallows handles in the payload.
-static const char cell_type[] = "<Cell>";
-static U cell_perform(Context *ctx, Frame *f, const Site *s, const char *name, Slot a) {
-    Slot *dst = &f->slots[s->dst];
-    if (!strcmp(name, "Cell.new")) {
-        Header *h = allocate(f, 1, sizeof(Slot));
-        if (!h) return report(ctx, s, 7, "allocation failed");
-        h->descriptor = cell_type;
-        h->depth = 1;
-        h->len = 1;
-        h->fields[0] = retain(f, a);
-        *dst = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields};
-        return 0;
-    }
-    if (a.kind != RECORD || !a.owner || a.owner->descriptor != cell_type)
-        return report(ctx, s, 9, "invalid Cell handle");
-    Header *h = a.owner;
-    if (!h->len && strcmp(name, "Cell.set"))
-        return report(ctx, s, 9, "the Cell lost its value when an earlier update callback failed");
-    Slot *value = h->fields;
-    if (!strcmp(name, "Cell.get")) {
-        *dst = retain(f, *value);
-    } else if (!strcmp(name, "Cell.take")) {
-        *dst = take(value);
-        h->len = 0;
-    } else {
-        Slot next = retain(f, f->slots[s->ids[1]]);
-        if (!strcmp(name, "Cell.replace")) *dst = take(value);
-        else { release(f, value); *dst = (Slot){0}; }
-        *value = next;
-        h->len = 1;
-    }
-    return 0;
-}
-
 U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
     const char *name = (const char *)(s->ids+s->n);
     Slot a = s->n ? f->slots[s->ids[0]] : (Slot){0};
@@ -390,7 +354,6 @@ U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
     const char *error = NULL;
     char denied[96];
     if (shiki_rt_poll(ctx)) return 1;
-    if (!strncmp(name, "Cell.", 5)) return cell_perform(ctx, f, s, name, a);
     if ((!grants.clock_allowed && !strncmp(name, "Clock.", 6)) ||
         (!grants.read_allowed && !strncmp(name, "Fs.", 3))) {
         snprintf(denied, sizeof denied, "permission denied: %s", name);

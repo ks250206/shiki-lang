@@ -163,7 +163,16 @@ static void cow(Counts *c, size_t bytes) {
 }
 // Each root invocation owns its chain, including JIT and embedded entries.
 // Keep Context ABI v3 unchanged. Frame and Slot have 8-byte alignment.
+// ADR 0060. Each active handle or perform owns one CLIF stack record.
+// The closure stays pinned in the installing frame until the body returns.
+typedef struct Evidence {
+  struct Evidence *next, *masked;
+  const Slot *handler;
+  U operation, busy;
+} Evidence;
+typedef char check_evidence[sizeof(Evidence) == 32 ? 1 : -1];
 typedef struct Chunk {
+  Evidence *effects;
   struct Chunk *next;
   struct AdTape *tape;
   size_t used, capacity;

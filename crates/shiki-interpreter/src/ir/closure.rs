@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Source<'a> {
     Lambda(&'a ast::Closure),
     Item(FnId),
+    Operation(EffectOpId),
 }
 
 pub(super) trait Lookup {
@@ -107,6 +108,7 @@ impl Builder<'_, '_> {
         self.allocation.lifted.push(None);
         let kind = match source {
             Source::Lambda(_) => core::LiftedKind::Lambda,
+            Source::Operation(_) => core::LiftedKind::FunctionItem,
             Source::Item(target) => {
                 self.allocation.thunks.insert(target, id);
                 core::LiftedKind::FunctionItem
@@ -194,21 +196,25 @@ impl Builder<'_, '_> {
         }
         let body = match source {
             Source::Lambda(c) => coerce(child.expr(&c.body, ScopeId(0))?, &result),
-            Source::Item(f) => Expr::new(
-                span,
-                (*result).clone(),
-                H::Call {
-                    target: hir::Dispatch::Direct(f),
-                    types: vec![],
-                    effects: effects.clone(),
-                    args: params
-                        .iter()
-                        .zip(&formals)
-                        .skip(1)
-                        .map(|(&v, p)| Expr::new(span, p.ty.clone(), H::Read(v)))
-                        .collect(),
-                },
-            ),
+            Source::Item(_) | Source::Operation(_) => {
+                let args = params
+                    .iter()
+                    .zip(&formals)
+                    .skip(1)
+                    .map(|(&v, p)| Expr::new(span, p.ty.clone(), H::Read(v)))
+                    .collect();
+                let op = match source {
+                    Source::Operation(id) => H::Perform(id, args),
+                    Source::Item(f) => H::Call {
+                        target: hir::Dispatch::Direct(f),
+                        types: vec![],
+                        effects: effects.clone(),
+                        args,
+                    },
+                    Source::Lambda(_) => unreachable!(),
+                };
+                Expr::new(span, (*result).clone(), op)
+            }
         };
         let (sources, captures) = child.frame.captures.into_iter().unzip();
         child.allocation.lifted[slot] = Some(hir::Function {
@@ -218,7 +224,7 @@ impl Builder<'_, '_> {
                 item: Named {
                     name: match source {
                         Source::Lambda(_) => "<closure>",
-                        Source::Item(_) => "<function item>",
+                        Source::Item(_) | Source::Operation(_) => "<function item>",
                     }
                     .into(),
                     span,

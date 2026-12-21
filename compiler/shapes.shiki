@@ -11,11 +11,11 @@ pub struct Table { pub library: Bool, pub native_user: Bool, pub wasi: Bool, pub
 
 fn key(t: Ty) -> String {
   match t {
+    Ty.TyCell(_) => "$Cell",
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
     Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
-    Ty.TyCell(_) => "@host::Cell",
     Ty.TyOption(_) => "Option",
     Ty.TyResult(_, _) => "Result",
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
@@ -48,8 +48,7 @@ pub fn user_operations() -> Array[(String, String)] {
     ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.read_bytes"),
     ("FileSystem", "Fs.open_reader"), ("FileSystem", "Fs.exists"),
     ("FileSystem", "Io.read"), ("FileSystem", "Io.close"),
-    ("State", "Cell.new"), ("State", "Cell.get"), ("State", "Cell.take"),
-    ("State", "Cell.set"), ("State", "Cell.replace")]
+    ("State", "$cell.get"), ("State", "$cell.set"), ("State", "$cell.take")]
 }
 
 pub fn imports(table: Table) -> Array[(String, String)] {
@@ -179,7 +178,7 @@ pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
-  if name == "@host::Cell" {
+  if name == "$Cell" {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]) })
   }
   // std.csv.Reader carries this opaque handle even when only the pure

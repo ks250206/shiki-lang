@@ -526,6 +526,7 @@ pub enum TrapCode {
     Host = 8,
     Explicit = 9,
     Contract = 10,
+    Unhandled = 11,
 }
 pub use shiki_rt::memory::{Callbacks, HostCall, RtContext, RtSpan, Trap};
 pub const VERSION: u32 = crate::ABI_VERSION;
@@ -596,6 +597,11 @@ pub const SYMBOLS: &[Symbol] = &[
     Symbol {
         name: "shiki_rt_parallel",
         args: &[Ptr, Ptr, Ptr, Ptr, Ptr],
+        result: Some(U32),
+    },
+    Symbol {
+        name: "shiki_rt_effect",
+        args: &[Ptr, Ptr, Ptr, Ptr, U32],
         result: Some(U32),
     },
     Symbol {

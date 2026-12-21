@@ -327,3 +327,36 @@ fn native_numeric_builtins_match_the_evaluator() {
         assert_eq!(error.message, "invalid array length: expected 0..=16777216");
     }
 }
+
+#[test]
+fn scoped_effects_resume_forward_and_unwind() {
+    let results = tests(
+        r#"
+effect Ask(x: Int) -> Int
+effect Label() -> String
+fn body() -> Int effects { Ask } { Ask(3) + Ask(4) }
+fn inner(x: Int) -> Int effects { Ask, Label } { Ask(x) + Label().len() }
+fn nested() -> Int effects { Ask, Label } { Ask.handle(body, inner) }
+@test fn resume() {
+  let suffix = "ab"
+  let n = Label.handle(fn() effects { Label } {
+    Ask.handle(nested, fn(x: Int) { x * 2 })
+  }, fn() { suffix })
+  assert n == 18
+}
+@test fn handler_trap() {
+  let n = Ask.handle(body, fn(x: Int) { assert x != 4; x })
+}
+@test fn body_trap() {
+  let n = Ask.handle(fn() effects { Ask } {
+    let x = Ask(2)
+    assert x != 2
+    x
+  }, fn(x: Int) { x })
+}
+"#,
+    );
+    assert!(results[0].1.is_ok());
+    assert_eq!(results[1].1.as_ref().unwrap_err().code, "SHK-R003");
+    assert_eq!(results[2].1.as_ref().unwrap_err().code, "SHK-R003");
+}
