@@ -136,11 +136,8 @@ static Slot logical_field(Slot v, size_t i) {
   if (!width) return array_item(v, i);
   Slot t = v.owner->fields[0];
   size_t rank = i / width;
-  if (hashed(t)) {
-    size_t bucket = sorted_buckets((Table *)t.owner)[rank];
-    return t.owner->fields[2 * bucket + i % width];
-  }
   for (;;) {
+    if (hashed(t)) return ordered_pair(t, tree_order(t)[rank])[i % width];
     Slot *fields = t.owner->fields;
     size_t left = tree_size(fields[4]);
     if (rank == left) return fields[2 + i % width];

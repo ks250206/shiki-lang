@@ -91,6 +91,152 @@ static void change(Frame *f, Slot *tree, Slot k, Slot v, int remove) {
   *tree = result;
 }
 
+static void persistent_maps(Frame *f) {
+  enum { N = 20000 };
+  Counts before = *f->counts;
+  Slot root = {0}, v;
+  for (int i = 0; i < N; ++i) {
+    Slot snap = retain(f, root);
+    Header *h = allocate(f, 1, sizeof(Slot));
+    assert(h);
+    h->len = h->depth = 1;
+    h->fields[0] = number(-i);
+    Slot value = {.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};
+    change(f, &root, number(i), value, 0);
+    release(f, &value);
+    assert(tree_size(snap) == (size_t)i && tree_size(root) == (size_t)i + 1);
+    assert(get_tree(f, snap, number(i), 33, &v) == 1 && !v.owner);
+    if (i) {
+      assert(get_tree(f, snap, number(i-1), 33, &v) == 1 && v.owner);
+      assert(logical_field(project(v, 0), 0).word == 1-i);
+      release(f, &v);
+    }
+    release(f, &snap);
+  }
+  // Bound work instead of wall time. A full copy retains ~200M payloads.
+  assert(f->counts->retain_count - before.retain_count < 128 * N);
+  assert(f->counts->alloc_count - before.alloc_count < 8 * N);
+  for (int i = 0; i < N; ++i) {
+    assert(get_tree(f, root, number(i), 33, &v) == 1 && v.owner);
+    assert(logical_field(project(v, 0), 0).word == -i);
+    release(f, &v);
+  }
+  size_t allocs = f->counts->alloc_count;
+  for (int i = 0; i < N; ++i) change(f, &root, number(i), number(i), 0);
+  assert(!depth(root) && f->counts->alloc_count == allocs);
+  for (int i = 1; i < N; ++i) change(f, &root, number(i), number(0), 1);
+  Hamt *only = (Hamt *)((Table *)root.owner)->trie.owner;
+  assert(tree_size(root) == 1 && only && !only->bitmap);
+  assert(get_tree(f, root, number(0), 32, &v) == 1 && v.word);
+  change(f, &root, number(0), number(0), 1);
+  assert(!tree_size(root) && !((Table *)root.owner)->trie.owner);
+  release(f, &root);
+  size_t allocated = f->counts->alloc_count - before.alloc_count;
+  assert(allocated == f->counts->free_count - before.free_count);
+  assert(allocated + f->counts->retain_count - before.retain_count ==
+         f->counts->release_count - before.release_count);
+}
+
+static void map_collisions(Frame *f) {
+  // These arrays differ beyond the structural hash budget. They still
+  // compare distinctly, and key depth never contributes to map depth.
+  int64_t words[3][65] = {{0}};
+  Header owners[3] = {0};
+  Slot keys[3], root = {0}, v;
+  uint64_t hashes[3];
+  for (int i = 0; i < 3; ++i) {
+    words[i][64] = 2-i;
+    owners[i] = (Header){.strong = 1, .depth = SHIKI_VALUE_DEPTH, .descriptor = int_lanes};
+    keys[i] = (Slot){.kind = ARRAY, .owner = &owners[i], .ptr = words[i], .u.len = 65};
+    assert(hash_key(keys[i], &hashes[i]) && hashes[i] == hashes[0]);
+    change(f, &root, keys[i], number(i), 0);
+  }
+  assert(tree_size(root) == 3 && !depth(root) && prepare_order(root));
+  const Rank *order = tree_order(root);
+  Slot snap = retain(f, root);
+  change(f, &root, keys[1], number(99), 0);
+  assert(tree_order(root) == order && project(root, 3).word == 99);
+  assert(project(snap, 3).word == 1);
+  change(f, &root, keys[0], number(0), 1);
+  assert(!sorted_buckets((Table *)root.owner) && tree_size(root) == 2);
+  assert(get_tree(f, root, keys[0], 32, &v) == 1 && !v.word);
+  assert(get_tree(f, root, keys[1], 32, &v) == 1 && project(v, 0).word == 99);
+  assert(get_tree(f, snap, keys[0], 32, &v) == 1 && v.word);
+  assert(prepare_order(root) && project(project(root, 4), 3).word == 2);
+  change(f, &root, keys[0], number(77), 0);
+  assert(!sorted_buckets((Table *)root.owner) && prepare_order(root));
+  assert(project(project(root, 5), 3).word == 77);
+  release(f, &snap);
+  release(f, &root);
+  for (int i = 0; i < 3; ++i) assert(owners[i].strong == 1);
+}
+
+static void map_views(Frame *f) {
+  Slot root = {0}, v, copy;
+  Header a = {.depth = SHIKI_VALUE_DEPTH - 1, .strong = 1};
+  Header b = {.depth = 7, .strong = 1};
+  Slot deep = {.kind = ARRAY, .owner = &a}, shallow = {.kind = ARRAY, .owner = &b};
+  for (int i = 0; i < 7; ++i) change(f, &root, number(i), number(i), 0);
+  change(f, &root, number(1), deep, 0);
+  change(f, &root, number(4), deep, 0);
+  change(f, &root, number(6), shallow, 0);
+  assert(prepare_order(root));
+  assert(edit_tree(f, root, 0, number(1), number(11), 0, &copy) == 1);
+  assert(copy.owner != root.owner && tree_order(root) == tree_order(copy));
+  assert(depth(copy) == a.depth);
+  change(f, &copy, number(4), number(0), 1);
+  assert(depth(copy) == b.depth && depth(root) == a.depth);
+  change(f, &copy, number(6), number(0), 1);
+  assert(!depth(copy));
+  release(f, &copy);
+  Slot right = project(root, 5);
+  Header map = {.descriptor = "@WgMap", .fields = &right};
+  Slot m = {.kind = RECORD, .u.len = 1, .owner = &map};
+  assert(logical_field(m, 0).word == 4 && logical_field(m, 4).word == 6);
+  assert(edit_tree(f, right, 1, number(4), number(44), 0, &copy) == 1);
+  assert(tree_size(copy) == 3 && depth(copy) == b.depth);
+  assert(get_tree(f, copy, number(3), 32, &v) == 1 && !v.word);
+  assert(get_tree(f, copy, number(4), 32, &v) == 1 && project(v, 0).word == 44);
+  release(f, &copy);
+  Slot borrowed = root;
+  borrowed.borrowed = 1;
+  assert(edit_tree(f, borrowed, 1, number(7), number(7), 0, &copy) == 1);
+  assert(copy.owner != root.owner && tree_size(copy) == 8 && tree_size(root) == 7);
+  release(f, &copy);
+  release(f, &root);
+  assert(a.strong == 1 && b.strong == 1);
+}
+
+#if defined(SHIKI_PARALLEL) && !defined(_WIN32)
+#include <pthread.h>
+
+static void *map_worker(void *arg) {
+  Frame local = {0};
+  Slot root = *(Slot *)arg;
+  assert(prepare_order(root));
+  for (int i = 0; i < 1024; ++i) change(&local, &root, number(i), number(-i), 0);
+  assert(project(root, 3).word == -512);
+  for (int i = 0; i < 512; ++i) change(&local, &root, number(i), number(0), 1);
+  assert(prepare_order(root) && project(root, 3).word == -768);
+  release(&local, &root);
+  return NULL;
+}
+
+static void parallel_maps(void) {
+  Frame local = {0};
+  Slot root = {0}, pins[4];
+  pthread_t threads[4];
+  for (int i = 0; i < 1024; ++i) change(&local, &root, number(i), number(i), 0);
+  for (int i = 0; i < 4; ++i) {
+    pins[i] = retain(&local, root);
+    assert(!pthread_create(&threads[i], NULL, map_worker, &pins[i]));
+  }
+  for (int i = 0; i < 4; ++i) assert(!pthread_join(threads[i], NULL));
+  assert(project(root, 3).word == 512 && unique(root.owner));
+  release(&local, &root);
+}
+#endif
+
 static void maps(Frame *f) {
   Slot root = {0}, v;
   for (int i = 2047; i >= 0; --i) change(f, &root, number(i), number(-i), 0);
@@ -282,6 +428,12 @@ int main(void) {
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
   maps(root);
+  persistent_maps(root);
+  map_collisions(root);
+  map_views(root);
+#if defined(SHIKI_PARALLEL) && !defined(_WIN32)
+  parallel_maps();
+#endif
   text_views(&ctx, root);
   packed_simd(&ctx, root);
   columnar_views(root);

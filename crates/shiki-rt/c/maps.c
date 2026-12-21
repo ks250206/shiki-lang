@@ -54,6 +54,60 @@ static int hash_key(Slot key, uint64_t *hash) {
   return 1;
 }
 
+// Each branch consumes five low bits. A leaf holds all pairs with one
+// full hash. Thus even adversarial keys need at most 13 branch frames.
+static uint32_t hamt_bit(uint64_t hash, unsigned shift) {
+  return UINT32_C(1) << ((hash >> shift) & 31);
+}
+static unsigned hamt_index(uint32_t bitmap, uint64_t hash, unsigned shift) {
+  if (bitmap == UINT32_MAX) return (unsigned)(hash >> shift) & 31;
+  uint32_t x = bitmap & (hamt_bit(hash, shift) - 1);
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_popcount(x);
+#else
+  x -= (x >> 1) & UINT32_C(0x55555555);
+  x = (x & UINT32_C(0x33333333)) + ((x >> 2) & UINT32_C(0x33333333));
+  return (((x + (x >> 4)) & UINT32_C(0x0f0f0f0f)) * UINT32_C(0x01010101)) >> 24;
+#endif
+}
+static Hamt *hamt_leaf(Table *t, uint64_t hash) {
+  Hamt *node = (Hamt *)t->trie.owner;
+  if (!node) return NULL;
+  for (unsigned shift = 0; node->bitmap; shift += 5) {
+    uint32_t bit = hamt_bit(hash, shift);
+    if (!(node->bitmap & bit)) return NULL;
+    unsigned index = hamt_index(node->bitmap, hash, shift);
+    node = (Hamt *)node->slots[index].owner;
+  }
+  return node->hash == hash ? node : NULL;
+}
+static int leaf_index(Hamt *leaf, Slot key, size_t *at) {
+  for (*at = 0; *at < leaf->h.len; *at += 2) {
+    // Integer counters need only the same word comparison as value_compare.
+    if (key.kind == INTEGER && leaf->slots[*at].word == key.word) break;
+    int64_t cmp;
+    if (!value_compare(leaf->slots[*at], key, 1, &cmp)) return 0;
+    if (!cmp) break;
+  }
+  return 1;
+}
+
+// Ranks name a hash and an offset within its collision leaf, never a
+// physical address in a particular version. Replacements share the sort.
+static Slot *ordered_pair(Slot root, Rank rank) {
+  return hamt_leaf((Table *)root.owner, rank.key.hash)->slots + rank.offset;
+}
+static Rank *collect_ranks(Hamt *node, Rank *next) {
+  if (node->bitmap) {
+    for (size_t i = 0; i < node->h.len; ++i)
+      next = collect_ranks((Hamt *)node->slots[i].owner, next);
+  } else {
+    for (size_t i = 0; i < node->h.len; i += 2)
+      *next++ = (Rank){.key.leaf = node, .offset = i};
+  }
+  return next;
+}
+
 // Stable bottom-up merge sort with explicit allocation failure propagation.
 // Concurrent readers publish only a fully constructed permutation.
 static int prepare_order(Slot root) {
@@ -61,11 +115,13 @@ static int prepare_order(Slot root) {
   Table *t = (Table *)root.owner;
   if (sorted_buckets(t)) return 1;
   size_t n = t->count;
-  size_t *order = malloc(2 * n * sizeof(size_t));
+  if (n > (SIZE_MAX - sizeof(Order)) / sizeof(Rank)) return 0;
+  Order *order = malloc(sizeof(Order) + n * sizeof(Rank));
   if (!order) return 0;
-  size_t *tmp = order + n;
-  for (size_t i = 0, j = 0; i < t->h.capacity; ++i)
-    if (t->hashes[i]) order[j++] = i;
+  order->strong = 1;
+  Rank *ranks = order->ranks, *tmp = malloc(n * sizeof(Rank));
+  if (!tmp) { free(order); return 0; }
+  collect_ranks((Hamt *)t->trie.owner, ranks);
   for (size_t step = 1; step < n; step *= 2) {
     for (size_t start = 0; start < n; start += 2 * step) {
       size_t mid = start + step < n ? start + step : n;
@@ -74,20 +130,24 @@ static int prepare_order(Slot root) {
       for (size_t j = start; j < end; ++j) {
         int64_t cmp = 0;
         if (l < mid && r < end &&
-            !value_compare(t->h.fields[2 * order[l]], t->h.fields[2 * order[r]], 1, &cmp)) {
+            !value_compare(ranks[l].key.leaf->slots[ranks[l].offset],
+                           ranks[r].key.leaf->slots[ranks[r].offset], 1, &cmp)) {
+          free(tmp);
           free(order);
           return 0;
         }
-        tmp[j] = r == end || (l < mid && cmp <= 0) ? order[l++] : order[r++];
+        tmp[j] = r == end || (l < mid && cmp <= 0) ? ranks[l++] : ranks[r++];
       }
     }
-    memcpy(order, tmp, n * sizeof(size_t));
+    memcpy(ranks, tmp, n * sizeof(Rank));
   }
+  free(tmp);
+  for (size_t i = 0; i < n; ++i) ranks[i].key.hash = ranks[i].key.leaf->hash;
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
   if (_InterlockedCompareExchangePointer((void *volatile *)&t->order, order, NULL))
     free(order);
 #elif defined(SHIKI_PARALLEL)
-  size_t *expected = NULL;
+  Order *expected = NULL;
   if (!__atomic_compare_exchange_n(&t->order, &expected, order, 0,
                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
     free(order);
@@ -97,17 +157,13 @@ static int prepare_order(Slot root) {
   return 1;
 }
 
-static Table *new_table(Frame *f, size_t capacity) {
-  if (capacity > SIZE_MAX / (2 * sizeof(Slot)) ||
-      capacity > (SIZE_MAX - sizeof(Table)) / sizeof(uint64_t)) return NULL;
-  Table *t = calloc(1, sizeof(Table) + capacity * sizeof(uint64_t));
+static Table *new_table(Frame *f) {
+  Table *t = calloc(1, sizeof(Table));
   if (!t) return NULL;
-  t->h.fields = calloc(2 * capacity, sizeof(Slot));
-  if (!t->h.fields) { free(t); return NULL; }
   t->h.descriptor = hash_tree;
   t->h.strong = 1;
-  t->h.capacity = capacity;
-  t->h.len = 2 * capacity;
+  t->h.fields = &t->trie;
+  t->h.len = 1;
   t->h.tag = 1;
   if (f->counts) ++f->counts->alloc_count;
   return t;
@@ -117,137 +173,243 @@ static Slot table_root(Table *t) {
                 .owner = &t->h, .u.len = t->count};
 }
 
-static int lookup(Table *t, Slot key, uint64_t hash, size_t *at) {
-  size_t mask = t->h.capacity - 1;
-  size_t i = hash & mask;
-  while (t->hashes[i]) {
-    if (t->hashes[i] == hash) {
-      int64_t cmp;
-      if (!value_compare(t->h.fields[2*i], key, 1, &cmp)) return 0;
-      if (!cmp) break;
-    }
-    i = (i + 1) & mask;
+static Hamt *new_node(Frame *f, size_t capacity) {
+  if (capacity > (SIZE_MAX - sizeof(Hamt)) / sizeof(Slot)) return NULL;
+  Hamt *node = malloc(sizeof(Hamt) + capacity * sizeof(Slot));
+  if (!node) return NULL;
+  node->h = (Header){.strong = 1, .capacity = capacity, .fields = node->slots,
+                     .descriptor = hash_node};
+  node->bitmap = 0;
+  node->hash = 0;
+  if (f->counts) ++f->counts->alloc_count;
+  return node;
+}
+
+// The caller already owns the parent exclusively. Copying a branch pins
+// its children before descending, so no shared descendant can look unique.
+static Hamt *writable_node(Frame *f, Slot *link, size_t extra) {
+  Hamt *old = (Hamt *)link->owner;
+  size_t n = old->h.len, cap = old->h.capacity;
+  int reuse = unique(&old->h);
+  if (reuse && n + extra <= cap) return old;
+  if (n + extra > cap) cap *= 2;
+  Hamt *node = new_node(f, cap);
+  if (!node) return NULL;
+  node->bitmap = old->bitmap;
+  node->hash = old->hash;
+  node->h.len = n;
+  node->h.depth = old->h.depth;
+  if (reuse) {
+    memcpy(node->slots, old->slots, n * sizeof(Slot));
+    old->h.len = 0;
+  } else {
+    for (size_t i = 0; i < n; ++i) node->slots[i] = retain(f, old->slots[i]);
   }
-  *at = i;
+  release(f, link);
+  link->owner = &node->h;
+  return node;
+}
+
+static Hamt *new_leaf(Frame *f, uint64_t hash, Slot key, Slot value) {
+  Hamt *leaf = new_node(f, 2);
+  if (!leaf) return NULL;
+  leaf->hash = hash;
+  leaf->slots[0] = retain(f, key);
+  leaf->slots[1] = retain(f, value);
+  leaf->h.len = 2;
+  leaf->h.depth = depth(value);
+  return leaf;
+}
+
+// Split two different hashes at their first differing chunk. Ownership
+// of both leaves moves only after all required branches are allocated.
+static int split_leaf(Frame *f, Slot *link, Hamt *leaf, unsigned shift) {
+  Hamt *old = (Hamt *)link->owner;
+  uint32_t a = hamt_bit(old->hash, shift), b = hamt_bit(leaf->hash, shift);
+  Hamt *node = new_node(f, 2);
+  if (!node) return 0;
+  node->bitmap = a | b;
+  node->h.depth = old->h.depth > leaf->h.depth ? old->h.depth : leaf->h.depth;
+  if (a == b) {
+    if (!split_leaf(f, link, leaf, shift + 5)) {
+      Slot tmp = {.owner = &node->h};
+      release(f, &tmp);
+      return 0;
+    }
+    node->h.len = 1;
+  } else {
+    node->slots[b > a] = (Slot){.owner = &leaf->h};
+    node->h.len = 2;
+  }
+  node->slots[a > b] = *link;
+  link->owner = &node->h;
   return 1;
 }
 
-static void add_depth(Table *t, U d) {
-  if (d > t->h.depth) {
-    t->h.depth = d;
-    t->deepest = 1;
-  } else if (d == t->h.depth) ++t->deepest;
-}
-static void drop_depth(Table *t, U d) {
-  if (d != t->h.depth || --t->deepest) return;
-  t->h.depth = 0;
-  for (size_t i = 0; i < t->h.capacity; ++i)
-    if (t->hashes[i]) add_depth(t, depth(t->h.fields[2*i+1]));
-}
-static void add_bucket(Frame *f, Table *t, uint64_t hash, Slot key, Slot value) {
-  size_t mask = t->h.capacity - 1, i = hash & mask;
-  while (t->hashes[i]) i = (i + 1) & mask;
-  t->hashes[i] = hash;
-  t->h.fields[2*i] = retain(f, key);
-  t->h.fields[2*i+1] = retain(f, value);
-  ++t->count;
-  add_depth(t, depth(value));
+// Only values contribute to logical WgTree depth. A decrease of the
+// maximum scans just the current branch or full-hash collision group.
+static void update_depth(Hamt *node, U prev, U next) {
+  if (next >= node->h.depth) node->h.depth = next;
+  else if (prev == node->h.depth) {
+    U max = 0;
+    for (size_t i = !node->bitmap; i < node->h.len; i += node->bitmap ? 1 : 2) {
+      U d = depth(node->slots[i]);
+      if (d > max) max = d;
+    }
+    node->h.depth = max;
+  }
 }
 
-// Close the hole without tombstones. A bucket can move back iff the
-// hole lies on its probe path (including wraparound).
-static void erase_bucket(Frame *f, Table *t, size_t hole) {
-  size_t mask = t->h.capacity - 1;
-  Slot *slots = t->h.fields;
-  U d = depth(slots[2*hole+1]);
-  release(f, &slots[2*hole]);
-  release(f, &slots[2*hole+1]);
-  for (size_t i = (hole + 1) & mask; t->hashes[i]; i = (i + 1) & mask) {
-    size_t home = t->hashes[i] & mask;
-    if (((hole - home) & mask) < ((i - home) & mask)) {
-      t->hashes[hole] = t->hashes[i];
-      slots[2*hole] = take(&slots[2*i]);
-      slots[2*hole+1] = take(&slots[2*i+1]);
-      hole = i;
+typedef struct {
+  uint64_t hash;
+  Slot key, value;
+  int remove, delta;
+} HamtEdit;
+
+static int hamt_edit(Frame *f, Slot *link, unsigned shift, HamtEdit *edit) {
+  uint64_t hash = edit->hash;
+  int remove = edit->remove;
+  Hamt *node = (Hamt *)link->owner;
+  if (!node || (!node->bitmap && node->hash != hash)) {
+    if (remove) return 1;
+    Hamt *leaf = new_leaf(f, hash, edit->key, edit->value);
+    if (!leaf) return 0;
+    if (!node) link->owner = &leaf->h;
+    else if (!split_leaf(f, link, leaf, shift)) {
+      Slot tmp = {.owner = &leaf->h};
+      release(f, &tmp);
+      return 0;
     }
+    edit->delta = 1;
+    return 1;
   }
-  t->hashes[hole] = 0;
-  --t->count;
-  drop_depth(t, d);
+  if (!node->bitmap) {
+    size_t at;
+    if (!leaf_index(node, edit->key, &at)) return 0;
+    int found = at < node->h.len;
+    if (remove && !found) return 1;
+    if (remove && node->h.len == 2) {
+      release(f, link);
+      edit->delta = -1;
+      return 1;
+    }
+    node = writable_node(f, link, found ? 0 : 2);
+    if (!node) return 0;
+    Slot *pair = node->slots + at;
+    U prev = found ? depth(pair[1]) : 0;
+    if (remove) {
+      release(f, pair);
+      release(f, pair + 1);
+      node->h.len -= 2;
+      memmove(pair, pair + 2, (node->h.len - at) * sizeof(Slot));
+      edit->delta = -1;
+    } else {
+      Slot next = retain(f, edit->value);
+      if (found) release(f, pair + 1);
+      else {
+        pair[0] = retain(f, edit->key);
+        node->h.len += 2;
+        edit->delta = 1;
+      }
+      pair[1] = next;
+    }
+    update_depth(node, prev, remove ? 0 : depth(edit->value));
+    return 1;
+  }
+
+  uint32_t bit = hamt_bit(hash, shift);
+  size_t at = hamt_index(node->bitmap, hash, shift);
+  int found = (node->bitmap & bit) != 0;
+  if (remove && !found) return 1;
+  node = writable_node(f, link, !found);
+  if (!node) return 0;
+  Slot *child = &node->slots[at];
+  if (!found) {
+    Hamt *leaf = new_leaf(f, hash, edit->key, edit->value);
+    if (!leaf) return 0;
+    memmove(child + 1, child, (node->h.len - at) * sizeof(Slot));
+    *child = (Slot){.owner = &leaf->h};
+    node->bitmap |= bit;
+    ++node->h.len;
+    edit->delta = 1;
+    update_depth(node, 0, leaf->h.depth);
+    return 1;
+  }
+  U prev = child->owner->depth;
+  if (!hamt_edit(f, child, shift + 5, edit)) return 0;
+  U next = child->owner ? child->owner->depth : 0;
+  if (!child->owner) {
+    node->bitmap ^= bit;
+    --node->h.len;
+    memmove(child, child + 1, (node->h.len - at) * sizeof(Slot));
+  }
+  // A leaf can skip arbitrary chunks. An internal child still needs its
+  // parent's chunk, even if there is only one remaining child.
+  if (remove && node->h.len == 1 && !((Hamt *)node->slots[0].owner)->bitmap) {
+    Slot only = take(node->slots);
+    release(f, link);
+    *link = only;
+  } else if (prev != next) update_depth(node, prev, next);
+  return 1;
 }
 
-// tree_map_values builds ordinary WgNodes. They remain valid inputs for
-// display and comparison and are indexed on the next edit.
-static Table *copy_table(Frame *f, Slot root, size_t cap) {
-  Table *t = new_table(f, cap);
-  if (!t) return NULL;
-  if (hashed(root) && !root.ptr) {
-    Table *old = (Table *)root.owner;
-    for (size_t i = 0; i < old->h.capacity; ++i)
-      if (old->hashes[i])
-        add_bucket(f, t, old->hashes[i], old->h.fields[2*i], old->h.fields[2*i+1]);
-  } else {
-    for (size_t j = 0; j < tree_size(root); ++j) {
-      Slot node = root;
-      for (size_t rank = j;;) {
-        Slot left = project(node, 4);
-        size_t n = tree_size(left);
-        if (n == rank) break;
-        node = rank < n ? left : project(node, 5);
-        if (rank > n) rank -= n + 1;
-      }
-      uint64_t hash;
-      Slot key = project(node, 2);
-      if (!hash_key(key, &hash)) {
-        Slot tmp = table_root(t);
-        release(f, &tmp);
-        return NULL;
-      }
-      add_bucket(f, t, hash, key, project(node, 3));
-    }
+static int table_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
+                      int remove) {
+  HamtEdit edit = {hash, key, value, remove, 0};
+  if (!hamt_edit(f, &t->trie, 0, &edit)) return 0;
+  if (edit.delta) {
+    t->count += edit.delta;
+    drop_order(t->order);
+    t->order = NULL;
   }
-  return t;
+  t->h.depth = depth(t->trie);
+  return 1;
+}
+
+// tree_map_values builds ordinary WgNodes. Index these and sorted range
+// views on their first edit. Full trie roots only copy the edited path.
+static int index_tree(Frame *f, Table *t, Slot root) {
+  for (size_t j = 0; j < tree_size(root); ++j) {
+    Slot node = root;
+    for (size_t rank = j;;) {
+      Slot left = project(node, 4);
+      size_t n = tree_size(left);
+      if (n == rank) break;
+      node = rank < n ? left : project(node, 5);
+      if (rank > n) rank -= n + 1;
+    }
+    uint64_t hash;
+    Slot key = project(node, 2);
+    if (!hash_key(key, &hash) ||
+        !table_edit(f, t, hash, key, project(node, 3), 0)) return 0;
+  }
+  return 1;
 }
 
 static int edit_tree(Frame *f, Slot root, int consume, Slot key, Slot value,
                      int remove, Slot *out) {
-  Table *t = hashed(root) && !root.ptr ? (Table *)root.owner : NULL;
-  size_t n = tree_size(root), cap = t ? t->h.capacity : 8, at = 0;
   uint64_t hash;
-  if (!hash_key(key, &hash) || (t && !lookup(t, key, hash, &at))) return 0;
-  int found = t && t->hashes[at];
-  if (remove && (!n || (t && !found))) { *out = retain(f, root); return 1; }
+  if (!hash_key(key, &hash)) return 0;
+  if (remove && !tree_size(root)) { *out = retain(f, root); return 1; }
   if (!remove && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
-  if (remove && cap > 8 && n <= cap / 8) cap /= 2;
-  while (n + (!remove && !found) > cap - cap / 4) {
-    if (cap > SIZE_MAX / 2) return 0;
-    cap *= 2;
+  Table *old = hashed(root) && !root.ptr ? (Table *)root.owner : NULL;
+  int reuse = old && consume && !root.borrowed && unique(root.owner);
+  Table *t = reuse ? old : new_table(f);
+  if (!t) return 0;
+  if (!reuse && old) {
+    t->count = old->count;
+    t->trie = retain(f, old->trie);
+    t->order = sorted_buckets(old);
+    if (t->order) inc_ref(t->order);
   }
-  int reuse = t && cap == t->h.capacity && consume && !root.borrowed && unique(root.owner);
-  if (!reuse) {
-    t = copy_table(f, root, cap);
-    if (!t) return 0;
-    if (!lookup(t, key, hash, &at)) {
+  if ((!old && !index_tree(f, t, root)) ||
+      !table_edit(f, t, hash, key, value, remove)) {
+    if (!reuse) {
       Slot tmp = table_root(t);
       release(f, &tmp);
-      return 0;
     }
-    found = t->hashes[at] != 0;
+    return 0;
   }
-  if (remove || !found) {
-    free(t->order);
-    t->order = NULL;
-  }
-  if (remove) {
-    if (found) erase_bucket(f, t, at);
-  } else if (found) {
-    Slot *slot = &t->h.fields[2*at+1];
-    Slot prev = *slot;
-    *slot = retain(f, value);
-    add_depth(t, depth(value));
-    drop_depth(t, depth(prev));
-    release(f, &prev);
-  } else add_bucket(f, t, hash, key, value);
   // The caller releases the consumed register after committing the edit.
   *out = reuse ? retain(f, table_root(t)) : table_root(t);
   return 1;
@@ -260,9 +422,11 @@ static int get_tree(Frame *f, Slot root, Slot key, int repr, Slot *out) {
     Table *t = (Table *)root.owner;
     uint64_t hash;
     size_t at;
-    if (!hash_key(key, &hash) || !lookup(t, key, hash, &at)) return 0;
-    found = t->hashes[at] != 0;
-    if (found) value = t->h.fields[2*at+1];
+    if (!hash_key(key, &hash)) return 0;
+    Hamt *leaf = hamt_leaf(t, hash);
+    if (leaf && !leaf_index(leaf, key, &at)) return 0;
+    found = leaf && at < leaf->h.len;
+    if (found) value = leaf->slots[at+1];
   } else {
     while (root.word) {
       int64_t cmp;

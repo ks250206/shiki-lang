@@ -61,19 +61,33 @@ struct Header {
 
 static const char short_text[] = "@short_text";
 
-// Private WgTree storage. Header stays first so iterative release handles
-// all occupied key/value slots, including recursively nested maps.
-static const char hash_tree[] = "@hash_tree";
+// The root owns one trie link. Nodes store their child links or key/value
+// pairs inline, so even deeply nested collections use iterative release.
+static const char hash_tree[] = "@hash_tree", hash_node[] = "@hash_node";
 typedef struct {
   Header h;
-  size_t count, deepest;
-  size_t *order;
-  uint64_t hashes[]; // zero = unused, slots 2*i and 2*i+1 belong to bucket i
+  uint64_t hash;   // common hash of a collision leaf
+  uint32_t bitmap; // zero for leaves, otherwise one bit per child
+  Slot slots[];
+} Hamt;
+typedef struct {
+  union { Hamt *leaf; uint64_t hash; } key;
+  size_t offset;
+} Rank;
+typedef struct {
+  size_t strong;
+  Rank ranks[];
+} Order;
+typedef struct {
+  Header h;
+  Slot trie;
+  size_t count;
+  Order *order;
 } Table;
 static int hashed(Slot t) {
   return t.owner && t.owner->descriptor == hash_tree;
 }
-static size_t *sorted_buckets(Table *t) {
+static Order *sorted_buckets(Table *t) {
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
   return _InterlockedCompareExchangePointer((void *volatile *)&t->order, NULL, NULL);
 #elif defined(SHIKI_PARALLEL)
@@ -139,6 +153,14 @@ typedef struct {
 #define unique(h) ((h)->strong == 1)
 #endif
 
+static void drop_order(Order *order) {
+  if (order && !dec_ref(order)) free(order);
+}
+static const Rank *tree_order(Slot root) {
+  return root.ptr ? root.ptr : sorted_buckets((Table *)root.owner)->ranks;
+}
+static Slot *ordered_pair(Slot root, Rank rank);
+
 static Slot take(Slot *src) {
   Slot v = *src;
   memset(src, 0, sizeof(*src));
@@ -171,8 +193,8 @@ static void release(Frame *f, Slot *v) {
         next = child;
       }
     }
-    if (h->descriptor == hash_tree) free(((Table *)h)->order);
-    if (h->descriptor != short_text) free(h->fields);
+    if (h->descriptor == hash_tree) drop_order(((Table *)h)->order);
+    else if (h->descriptor != short_text && h->descriptor != hash_node) free(h->fields);
     free(h);
     if (f->counts)
       ++f->counts->free_count;
@@ -387,14 +409,14 @@ static Slot project(Slot v, size_t i) {
   // sorted buckets. The switch has already prepared the immutable index.
   if (hashed(v)) {
     size_t n = v.u.len, mid = n / 2;
-    const size_t *order = v.ptr ? v.ptr : sorted_buckets((Table *)v.owner);
     if (!i) {
       int64_t height = 0;
       for (; n; n >>= 1) ++height;
       return (Slot){.kind = INTEGER, .word = height};
     }
     if (i == 1) return (Slot){.kind = INTEGER, .word = (int64_t)n};
-    if (i < 4) return v.owner->fields[2 * order[mid] + i - 2];
+    const Rank *order = tree_order(v);
+    if (i < 4) return ordered_pair(v, order[mid])[i - 2];
     size_t len = i == 4 ? mid : n - mid - 1;
     return (Slot){.kind = VARIANT, .word = len != 0, .owner = v.owner,
                   .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};
