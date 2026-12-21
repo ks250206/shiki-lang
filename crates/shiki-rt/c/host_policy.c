@@ -114,15 +114,56 @@ static int policy_strings(char **p, HostPolicy *files) {
     return policy_take(p, ']');
 }
 
+static int policy_params(char **p) {
+    if (!policy_take(p, '[')) return 0;
+    if (policy_take(p, ']')) return 1;
+    do {
+        if (!policy_string(p)) return 0;
+    } while (policy_take(p, ','));
+    return policy_take(p, ']');
+}
+
+static int policy_grants(char **p) {
+    if (!policy_take(p, '{')) return 0;
+    if (policy_take(p, '}')) return 1;
+    do {
+        if (!policy_string(p) || !policy_take(p, ':')) return 0;
+        if (!policy_take(p, '{')) return 0;
+        unsigned fields = 0;
+        if (!policy_take(p, '}')) {
+            do {
+                char *field = policy_string(p);
+                if (!field || !policy_take(p, ':')) return 0;
+                unsigned bit = !strcmp(field, "library") ? 1u :
+                               !strcmp(field, "params") ? 2u :
+                               !strcmp(field, "result") ? 4u : 0u;
+                if (!bit || (fields & bit)) return 0;
+                fields |= bit;
+                if (bit == 2u) {
+                    if (!policy_params(p)) return 0;
+                } else if (!policy_string(p)) {
+                    return 0;
+                }
+            } while (policy_take(p, ','));
+            if (!policy_take(p, '}')) return 0;
+        }
+        if (fields != 7u) return 0;
+    } while (policy_take(p, ','));
+    return policy_take(p, '}');
+}
+
 static int policy_object(char **p, HostPolicy *policy, int files) {
     enum Field {
         FILES, READ_ROOT, CREATE_ROOT, MODIFY_ROOT, FILE_LIMIT, TIMEOUT_MS,
-        CLOCK_GRANT, RANDOM_GRANT, ENVIRONMENT, ROOT_PATH, ALLOW, TEMP_PATH, END_FIELDS
+        CLOCK_GRANT, RANDOM_GRANT, ENVIRONMENT, CF_FUNCTIONS, ROOT_PATH, ALLOW,
+        TEMP_PATH, END_FIELDS
     };
     static const char *const keys[END_FIELDS] = {
         "files", "read_root", "create_root", "modify_root", "file_limit",
-        "timeout_ms", "clock", "random", "environment", "root", "allow", "temp"
+        "timeout_ms", "clock", "random", "environment", "c_functions",
+        "root", "allow", "temp"
     };
+    typedef char seen_fits_unsigned[(END_FIELDS <= sizeof(unsigned) * 8) ? 1 : -1];
     unsigned seen = 0;
     if (!policy_take(p, '{')) return 0;
     if (policy_take(p, '}')) return !files;
@@ -137,6 +178,8 @@ static int policy_object(char **p, HostPolicy *policy, int files) {
         if ((seen & (1u << FILES)) && (seen & legacy)) return 0;
         if (k == FILES) {
             if (!policy_object(p, policy, 1)) return 0;
+        } else if (k == CF_FUNCTIONS) {
+            if (!policy_grants(p)) return 0;
         } else if (k == ENVIRONMENT || k == ALLOW) {
             if (!policy_strings(p, files ? policy : NULL)) return 0;
         } else if (k == CLOCK_GRANT || k == RANDOM_GRANT) {

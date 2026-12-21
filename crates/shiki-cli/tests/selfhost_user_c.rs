@@ -494,3 +494,64 @@ async fn main() effects { Async, Unsafe, Console } {
         b"Ok(42)\nOk(7)\nOk(1)\n"
     );
 }
+
+#[test]
+fn user_c_and_user_host_share_policy_prefix_parsing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(
+        dir,
+        r#"extern "C" fn identity(n: Int) -> Int effects { Unsafe }
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Clock, Console } {
+  let now = await Clock.monotonic_nanos()?
+  assert now >= 0
+  println(await identity(42))
+  Ok(())
+}"#,
+    );
+    let policy = POLICY.replace("\"c_functions\"", "\"clock\": true, \"c_functions\"");
+    fs::write(dir.join("clock.json"), &policy).unwrap();
+    let expected = ok(Command::new(SHIKI)
+        .current_dir(dir)
+        .env("SHIKI_FRONTEND", "stage0")
+        .args(["run", "main.shiki", "--policy", "clock.json"]));
+    assert_eq!(expected, b"Ok(42)\n");
+    ok(&mut build(dir, "core"));
+    assert_eq!(
+        balanced(app(dir).args(["--policy", "clock.json"])),
+        expected
+    );
+
+    // Positional guest arguments before --policy are not policy prefixes.
+    let denied = balanced(app(dir).args(["pos_arg", "--policy", "clock.json"]));
+    assert!(
+        denied.starts_with(b"Err(\"permission denied: C.identity\")"),
+        "{denied:?}"
+    );
+    let cases = [
+        (
+            &["--policy=clock.json"][..],
+            POLICY.replace("\"params\":[\"Int\"]", "\"params\":\"Int\""),
+        ),
+        (
+            &["--policy", "bad.json"][..],
+            POLICY.replace("\"result\":\"Int\"", "\"result\":\"Int\",\"extra\":true"),
+        ),
+        (
+            &["--policy", "clock.json", "--policy", "clock.json"][..],
+            POLICY.to_owned(),
+        ),
+    ];
+    for (args, invalid) in cases {
+        fs::write(dir.join("bad.json"), &invalid).unwrap();
+        fs::write(dir.join("clock.json"), &policy).unwrap();
+        let output = app(dir)
+            .args(["--format=json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(failed(output)["code"], "SHK-R006");
+    }
+}

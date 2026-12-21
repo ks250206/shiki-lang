@@ -281,14 +281,21 @@ int main(int argc, char **argv) {
     json = (format && !strcmp(format, "json")) || (argc > 1 && !strcmp(argv[1], "--format=json"));
 #ifdef SHIKI_USER_C
     // The guest argument suffix can never grant access to native code.
+    // Match host_start's prefix-only grammar: [--format=json] [--policy FILE] [--].
     extern U shiki_user_c_policy(const char *);
-    for (int i = 1; i < argc && strcmp(argv[i], "--"); ++i) {
-        if (!strcmp(argv[i], "--policy") &&
-            (++i >= argc || shiki_user_c_policy(argv[i]))) {
+    int i = 1;
+    if (i < argc && !strcmp(argv[i], "--format=json")) ++i;
+    if (i < argc && !strcmp(argv[i], "--policy")) {
+        if (++i >= argc || shiki_user_c_policy(argv[i++])) {
             fputs(json ? "{\"code\":\"SHK-R006\",\"message\":\"invalid C policy\"}\n"
                        : "error[SHK-R006]: invalid C policy\n", stderr);
             return 1;
         }
+    }
+    if (i < argc && (!strcmp(argv[i], "--policy") || !strncmp(argv[i], "--policy=", 9))) {
+        fputs(json ? "{\"code\":\"SHK-R006\",\"message\":\"invalid C policy\"}\n"
+                   : "error[SHK-R006]: invalid C policy\n", stderr);
+        return 1;
     }
 #endif
     U found = shiki_program_abi_version;

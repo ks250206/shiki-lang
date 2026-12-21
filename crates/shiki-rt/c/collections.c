@@ -1313,6 +1313,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 19: {
 #ifdef SHIKI_USER_C
     if (s->imm >= 4) return user_c_call(ctx, f, s);
+#else
+    if (s->imm >= 4) return report(ctx, s, 8, "invalid C operation");
 #endif
     if (s->imm == 3) {
       const char *disabled = getenv("SHIKI_NO_DBG");
