@@ -656,8 +656,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   Header *h;
   char msg[864];
 #ifndef SHIKI_COMPILER_NUMBERS
-  if (op == 124) return ad_begin(ctx, f, s);
-  if (op == 125) return ad_end(ctx, f, s);
+  // 124/125 dispatch prelude trees. Bit 7 is the move mask.
+  if (op == 126) return ad_begin(ctx, f, s);
+  if (op == 127) return ad_end(ctx, f, s);
   if ((op == 48 || op == 123) && a.kind == FLOAT64 && a.inner &&
       f->chunk->tape && !f->chunk->tape->error)
     f->chunk->tape->error = ad_unsupported;

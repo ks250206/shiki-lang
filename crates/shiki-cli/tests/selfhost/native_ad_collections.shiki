@@ -1,0 +1,13 @@
+import std.data as d
+
+fn objective(x: F64) -> F64 {
+  let m: Map[Int, F64] = Map.new()
+  let y = m.insert(7, x*x).get(7).unwrap()
+  let col = d.nullable("v", [Some(y), Some(x)])
+  let a = col.to_values().unwrap()
+  a[0] + a[1]
+}
+fn main() effects { Console } {
+  println(3.0.grad(objective))
+  println(3.0.hvp(objective, 2.0))
+}

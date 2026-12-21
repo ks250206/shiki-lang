@@ -111,6 +111,8 @@ fn numeric_builtins(dir: &Path, stage: &Path) {
         include_str!("../../../tests/conformance/transcendental-bits.shiki"),
         include_str!("selfhost/native_math.shiki"),
         include_str!("selfhost/native_ad.shiki"),
+        // Map lookup and nullable columns must preserve the F64 tape index.
+        include_str!("selfhost/native_ad_collections.shiki"),
         include_str!("selfhost/native_dot.shiki"),
     ] {
         let native = build(src);

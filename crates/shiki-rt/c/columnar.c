@@ -462,7 +462,7 @@ static int df_totals(Frame *f, Slot *out, U op, Slot a, Slot ids, size_t size, U
     } else {
       double x = op == DF_MEANS ? (double)v : df_double(v);
       double old = seen ? df_double(data[j]) : x;
-      if (agg == DF_SUM) x += df_double(data[j]);
+      if (agg == DF_SUM) x = df_double(data[j]) + x;
       else if (agg == DF_MEAN) {
         double n = (double)++counts[j];
         x = (x < 0.0) != (old < 0.0) ? old * (1.0 - 1.0 / n) + x / n

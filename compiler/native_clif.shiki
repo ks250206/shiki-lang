@@ -226,7 +226,7 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Intrinsic("str.from_bytes", _) => 47,
     ir.Op.Intrinsic("value.text", _) | ir.Op.Intrinsic("f64.text", _) => 48,
     ir.Op.Intrinsic("f64.fixed", _) => 123,
-    ir.Op.Intrinsic(name, _) if name.starts_with("ad.") => 124,
+    ir.Op.Intrinsic(name, _) if name.starts_with("ad.") => 126,
     ir.Op.Intrinsic("str.upper", _) => 49,
     ir.Op.Intrinsic("str.lower", _) => 50,
     ir.Op.Text(_) => 3,

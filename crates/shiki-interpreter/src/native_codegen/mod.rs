@@ -706,6 +706,7 @@ fn emit_verified_object(
     // Only native objects import the scheduler. In-process JITs execute
     // the same verified kernels with the ordinary direct call convention.
     if !bootstrap
+        && !ad::present(core)
         && core.functions.iter().any(|f| {
             f.parallel_leaf()
                 || config.option_repr

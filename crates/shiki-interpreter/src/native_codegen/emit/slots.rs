@@ -1089,7 +1089,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 _ => unreachable!(),
             };
             let start = s.body.site(block.span, size, mode, &params, &[])?;
-            let status = s.operation(start, 124);
+            let status = s.operation(start, 126);
             // Domain errors return Err and skip the callback.
             let early = s.body.b.ins().icmp_imm_s(IntCC::Equal, status, 2);
             let next = s.body.b.create_block();
@@ -1384,7 +1384,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let root = block.instructions[0].result.id;
                 let end = s.body.site(block.span, size, 0, &[root], &[])?;
                 s.poll(failure)?;
-                let status = s.operation(end, 125);
+                let status = s.operation(end, 127);
                 s.check(status, failure);
                 s.poll(failure)?;
                 let zero = s.body.number(0);
