@@ -31,7 +31,14 @@ const FIXTURES: &[(&str, &str)] = fixtures![
     "combinators",
     "generators",
     "liveness",
+    "nested",
+    "guards",
+    "relay",
+    "host",
 ];
+
+// Fixtures that read files run under this policy, in both runs.
+const POLICY: &[&str] = &["--policy", "reader.json"];
 
 fn build(stage: &Path, dir: &Path, name: &str, exe: &str, cc: Option<&Path>) {
     let mut cmd = Command::new(stage);
@@ -56,6 +63,7 @@ fn reference(dir: &Path, name: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shiki"))
         .current_dir(dir)
         .args(["run", &format!("{name}.shiki")])
+        .args(POLICY)
         .output()
         .unwrap()
 }
@@ -63,6 +71,7 @@ fn reference(dir: &Path, name: &str) -> Output {
 fn native(dir: &Path, exe: &str, counts: bool) -> Output {
     let mut cmd = Command::new(dir.join(exe));
     cmd.current_dir(dir)
+        .args(POLICY)
         .env_remove("SHIKI_NATIVE_COUNTS")
         .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=0")
         .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
@@ -153,10 +162,17 @@ fn coroutines_match_the_interpreter() {
     let stage = dir.join("stage1.exe");
     stage1::build(&stage);
     let san = sanitizer(dir);
-    for (name, source) in FIXTURES.iter().copied().chain([(
-        "buffered_failure",
-        include_str!("fixtures/native_async/buffered_failure.shiki"),
-    )]) {
+    fs::write(dir.join("reader.json"), r#"{"read_root":"."}"#).unwrap();
+    for (name, source) in FIXTURES.iter().copied().chain([
+        (
+            "buffered_failure",
+            include_str!("fixtures/native_async/buffered_failure.shiki"),
+        ),
+        (
+            "select_cleanup",
+            include_str!("fixtures/native_async/select_cleanup.shiki"),
+        ),
+    ]) {
         fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
         let exe = format!("{name}.exe");
         build(&stage, dir, name, &exe, None);
@@ -177,6 +193,21 @@ fn coroutines_match_the_interpreter() {
             assert_eq!(a, e, "{name}");
             assert_eq!(text(&actual.stderr), text(&expected.stderr), "{name}");
             assert_eq!(actual.status.code(), expected.status.code(), "{name}");
+        } else if name == "select_cleanup" {
+            // The losing child's cleanup runs once in both. Its trap stops
+            // the native program; the interpreter keeps the cancellation.
+            assert_eq!(text(&actual.stdout), "loser defer\nmain done\n", "{name}");
+            assert!(
+                text(&actual.stderr).contains("error[SHK-R003]: assertion failed"),
+                "{name}: {}",
+                text(&actual.stderr)
+            );
+            assert_eq!(actual.status.code(), Some(1), "{name}");
+            assert_eq!(
+                text(&expected.stdout),
+                "loser defer\n(0, 1)\nmain done\n",
+                "{name}"
+            );
         } else {
             same(name, &actual, &expected);
         }
@@ -196,21 +227,53 @@ fn coroutines_match_the_interpreter() {
 }
 
 /// Unsupported coroutine forms stop before code generation with SHK-B001
-/// and the reason (ADR 0351).
+/// and the reason (ADR 0351). A `Stream` generator stops in the checker.
 #[test]
 fn rejected_coroutines_report_their_site() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let stage = dir.join("stage1.exe");
     stage1::build(&stage);
-    for (source, expected) in [
+    const CHILD: &str = "async fn work(n: Int) -> Int effects { Async, Clock, Console } {\n  await Task.sleep(5)\n  n\n}\n\n";
+    let closure = format!(
+        "{CHILD}async fn via_closure(n: Int) -> Int effects {{ Async, Clock, Console }} {{\n  let say = fn(t: String) effects {{ Console }} {{ println(t) }}\n  await Task.sleep(1)\n  say(\"closure\")\n  n\n}}\n\nasync fn main() effects {{ Async, Clock, Console }} {{\n  println(await Task.join([work(1), via_closure(2)]))\n}}\n"
+    );
+    let call = format!(
+        "fn shout(t: String) effects {{ Console }} {{ println(t) }}\n\n{CHILD}async fn via_call(n: Int) -> Int effects {{ Async, Clock, Console }} {{\n  await Task.sleep(1)\n  shout(\"direct\")\n  n\n}}\n\nasync fn main() effects {{ Async, Clock, Console }} {{\n  println(await Task.join([work(1), via_call(2)]))\n}}\n"
+    );
+    for (source, code, expected) in [
         (
             "async fn work(n: Int) -> Int effects { Async, Clock } {\n  await Task.sleep(n)\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await Task.timeout(5, Task.join([work(1), work(2)])))\n}\n",
+            "SHK-B001",
             "nested task combinator in a Native coroutine",
         ),
         (
             "async fn work(n: Int) -> Int effects { Async, Clock } ensures result > 0 {\n  await Task.sleep(1)\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await work(1))\n}\n",
+            "SHK-B001",
             "ensures in a Native coroutine",
+        ),
+        // The interpreter runs this cleanup when an unfinished iterator is
+        // dropped; a native frame cannot.
+        (
+            "generator fn bad() -> Iterator[Int] {\n  defer { assert false }\n  yield 1\n}\n\nfn main() effects { Console } {\n  println(bad().first())\n}\n",
+            "SHK-B001",
+            "defer across yield in a Native generator",
+        ),
+        // Console output that would bypass a buffered child's relay.
+        (
+            closure.as_str(),
+            "SHK-B001",
+            "Console output of a closure in a task-group child",
+        ),
+        (
+            call.as_str(),
+            "SHK-B001",
+            "Console output of a synchronous call in a task-group child",
+        ),
+        (
+            "generator fn g() -> Stream[Int] {\n  yield 1\n}\n\nfn main() effects { Console } {\n  let s = g()\n  println(s.next())\n}\n",
+            "SHK-T001",
+            "generator fn must declare an Iterator[T] result",
         ),
     ] {
         fs::write(dir.join("main.shiki"), source).unwrap();
@@ -231,7 +294,7 @@ fn rejected_coroutines_report_their_site() {
         assert!(!o.status.success(), "{source}");
         let stderr = text(&o.stderr);
         assert!(
-            stderr.contains("SHK-B001") && stderr.contains(expected),
+            stderr.contains(code) && stderr.contains(expected),
             "{stderr}"
         );
     }

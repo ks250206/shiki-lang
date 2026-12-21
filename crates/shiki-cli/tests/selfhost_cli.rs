@@ -324,12 +324,28 @@ async fn main() effects { Async, Console } {
         "{nested:?}"
     );
 
-    // A supported clock read before a task combinator must not produce
-    // a partial Core build or run the prefix before fallback.
-    let input = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
+    // A clock read and a task combinator lower to a Core coroutine
+    // (ADR 0351).
+    let joined = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   let start = await Clock.monotonic_nanos()?
   println(await Task.join(work(1), work(2)))
+  Ok(())
+}"#;
+    fs::write(&src, joined).unwrap();
+    success(build(&[], "core", true));
+    event("core", "core");
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"[2, 3]\n"
+    );
+
+    // A supported clock read before an unsupported combinator must not
+    // produce a partial Core build or run the prefix before fallback.
+    let input = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let start = await Clock.monotonic_nanos()?
+  println(await Task.timeout(50, Task.join(work(1), work(2))))
   Ok(())
 }"#;
     fs::write(&src, input).unwrap();
@@ -339,25 +355,28 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         event("auto", "unsupported")["feature"]
             .as_str()
             .unwrap()
-            .contains("Task.join")
+            .contains("nested task combinator")
     );
     assert_eq!(fs::read(&object).unwrap(), bytes);
     let unsupported = build(&explain, "core", true);
     assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
     let row = event("core", "unsupported");
     assert!(
-        row["feature"].as_str().unwrap().contains("Task.join"),
+        row["feature"]
+            .as_str()
+            .unwrap()
+            .contains("nested task combinator"),
         "{row}"
     );
-    assert_eq!(row["span"]["startByte"], input.find("await Task").unwrap());
+    assert_eq!(row["span"]["startByte"], input.find("Task.join").unwrap());
     let fallback = success(build(&["--explain"], "auto", true));
     let text = String::from_utf8(fallback.stderr).unwrap();
-    assert!(text.contains("plain.shiki:4:11: note[SHK-B004]"), "{text}");
-    assert!(text.contains("Task.join") && text.contains("bundled runner"));
+    assert!(text.contains("plain.shiki:4:34: note[SHK-B004]"), "{text}");
+    assert!(text.contains("nested task combinator") && text.contains("bundled runner"));
     assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
-        b"[2, 3]\n"
+        b"Ok([2, 3])\n"
     );
 
     // The full checker must get the last word even when a runner is forbidden.

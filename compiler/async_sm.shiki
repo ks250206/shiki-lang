@@ -627,6 +627,14 @@ pub fn repair(f: ir.Function, frame: ir.Ty, resumes: Array[Int], payloads: Array
     }
   }
   let idom = dominators(succ)
+  // Unreachable blocks never supply a value.
+  let mut reachable: Array[Array[Int]] = []
+  for b in 0..<n {
+    let mut ps: Array[Int] = []
+    for q in preds[b] { if q == 0 || idom[q] >= 0 { ps = ps.push(q) } }
+    reachable = reachable.push(ps)
+  }
+  let preds = reachable
   let mut bad: Array[Int] = []
   // Blocks that use each value outside its dominance, by dense value id.
   let mut sites: Array[Array[Int]] = []

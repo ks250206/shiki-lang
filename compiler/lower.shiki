@@ -1277,6 +1277,9 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
   }
   let (next, index) = method(cx, s, receiver, name, "", at)?
   let row = mono.row(cx.p, cx.p.functions[next.jobs[index].source], at)?
+  if quiet_row(cx, row) {
+    return Err(coro_reject(at, "Console output of a synchronous call in a task-group child"))
+  }
   emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
 }
 
@@ -1571,6 +1574,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   }
   if let Ok(i) = lookup(cx, s, n) {
     if let Ty.Function(_, _, row) = s.locals[i].ty {
+      if quiet_row(cx, row) {
+        return Err(coro_reject(at, "Console output of a closure in a task-group child"))
+      }
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
   }
@@ -1620,13 +1626,15 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let names = ["print", "println", "eprintln"]
   for i in 0..<names.len() {
     if names[i] == n.text && target.is_none() {
-      if vs.len() == 1 && inferred(cx, cx.arena[id].children[0])? == types.Ty.TyNamed("std.octets.Bytes", []) {
-        let (s, text) = dispatch(cx, s, types.Ty.TyNamed("std.octets.Bytes", []), "render", vs, Ty.String, at)?
-        return emit(cx, s, at, ty, Op.Perform(i, [text]))
-      }
+      let arg = if vs.len() == 1 { inferred(cx, cx.arena[id].children[0])? } else { types.Ty.TyString }
+      let (s, vs, arg) = if vs.len() == 1 && arg == types.Ty.TyNamed("std.octets.Bytes", []) {
+        let (s, text) = dispatch(cx, s, arg, "render", vs, Ty.String, at)?
+        (s, [text], types.Ty.TyString)
+      } else { (s, vs, arg) }
+      // A quiet coroutine buffers stdout, including `println()`.
       if let Some(co) = cx.co {
-        if co.quiet && i < 2 && vs.len() == 1 {
-          return relay(cx, co, s, at, ty, i, vs, inferred(cx, cx.arena[id].children[0])?)
+        if co.quiet && i < 2 && vs.len() <= 1 {
+          return relay(cx, co, s, at, ty, i, vs, arg)
         }
       }
       return emit(cx, s, at, ty, Op.Perform(i, vs))
@@ -1749,20 +1757,26 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       args = args.push(d.id)
       ps = ps.push(ir.Definition { span: site(cx, id), ty: d.ty, id: s.next + ps.len() })
     }
+    // A coroutine body block also receives every binding: a guard may have
+    // written the output buffer or a local, or suspended (ADR 0351).
+    let ids = if s.coroutine { cfg.carried(s) } else { [] }
     if !tree.bodies.contains_key(first.arm) {
+      for i in ids { ps = ps.push(ir.Definition { span: site(cx, a.body), ty: s.locals[i].ty, id: s.next + ps.len() }) }
       tree = Tree { bodies: tree.bodies.insert(first.arm, s.blocks.len()), ..tree }
       s = cfg.block(s, site(cx, a.body), ps)
     }
-    let edge = ir.Edge { target: tree.bodies.get(first.arm).unwrap(), args }
+    let target = tree.bodies.get(first.arm).unwrap()
     if let Some(g) = a.guard {
       let (next, cond) = expr(cx, bind_columns(cx, s, bs), g)?
       let dest = next.blocks.len()
       let span = site(cx, g)
-      let end = cfg.finish(cfg.block(next, span, []), span, Exit.Branch(cond, edge, cfg.plain(dest)))
-      return decision(cx, State { current: dest, locals: initial.locals, ..end }, tree, pending[1..<pending.len()])
+      let end = cfg.finish(cfg.block(next, span, []), span, Exit.Branch(cond, cfg.edge(next, target, args, ids), cfg.plain(dest)))
+      // The fallback has only the guard as predecessor.
+      let after = if s.coroutine { next.locals[0..<initial.locals.len()] } else { initial.locals }
+      return decision(cx, State { current: dest, locals: after, ..end }, tree, pending[1..<pending.len()])
     }
     let span = ir.Span { end: site(cx, a.body).end, ..site(cx, a.pattern) }
-    return Ok((cfg.finish(s, span, Exit.Jump(edge)), tree))
+    return Ok((cfg.finish(s, span, Exit.Jump(cfg.edge(s, target, args, ids))), tree))
   }
   let (id, d) = first.tests[0]
   let at = site(cx, id)
@@ -1799,7 +1813,8 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
     let dest = s.blocks.len()
     s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(cond, cfg.plain(dest), cfg.plain(dest + 1)))
     let (end, updated) = decision(cx, State { current: dest, ..s }, tree, yes)?
-    return decision(cx, State { current: dest + 1, ..end }, updated, no)
+    // A guard below may have rebound locals on its own path only.
+    return decision(cx, State { current: dest + 1, locals: s.locals, ..end }, updated, no)
   }
   let (index, args) = match d.ty { Ty.Adt(i, ts) => (i, ts), _ => return Err(hir.reject(at, "pattern")) }
   match cx.p.table.items[index].shape {
@@ -1873,8 +1888,9 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
         s = cfg.block(s, at, ps)
       }
       s = cfg.finish(s, at, Exit.Switch(d.id, cases, fallback))
+      let locals = s.locals
       for (dest, rows) in targets {
-        let (next, updated) = decision(cx, State { current: dest, ..s }, tree, rows)?
+        let (next, updated) = decision(cx, State { current: dest, locals, ..s }, tree, rows)?
         s = next
         tree = updated
       }
@@ -1899,6 +1915,9 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
   let ids = cfg.carried(initial)
   let mut s = initial
   let mut fallback = -1
+  // The locals after the test and guard. Outside coroutines the guard's
+  // writes are not kept; in one they include the output buffer.
+  let mut after = initial.locals
   match pattern(cx, a.pattern) {
     ast.Pattern.Lit(lexer.Literal.Text(text)) => {
       let (next, literal) = cfg.emit(s, pat, Ty.String, Op.Text(text))
@@ -1912,6 +1931,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
       }
       let yes = next.blocks.len()
       fallback = yes + 1
+      if initial.coroutine { after = next.locals[0..<initial.locals.len()] }
       let blocks = cfg.block(cfg.block(next, body_at, []), other, [])
       s = State { current: yes, ..cfg.finish(blocks, at, Exit.Branch(cond, cfg.plain(yes), cfg.plain(fallback))) }
     },
@@ -1931,9 +1951,10 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
         fallback = no + 1
         let span = site(cx, g)
         let end = cfg.finish(cfg.block(next, span, []), span, Exit.Branch(cond, edge, cfg.plain(no)))
-        s = cfg.finish(cfg.block(State { current: no, locals: initial.locals, ..end }, other, []), at, Exit.Jump(cfg.plain(fallback)))
+        if initial.coroutine { after = next.locals[0..<initial.locals.len()] }
+        s = cfg.finish(cfg.block(State { current: no, locals: after, ..end }, other, []), at, Exit.Jump(cfg.plain(fallback)))
       } else { s = cfg.finish(s, at, Exit.Jump(edge)) }
-      s = State { current: yes, ..s }
+      s = State { current: yes, locals: after, ..s }
       if bind { s = bind_columns(cx, s, [(a.pattern, ps[0])]) }
     },
     _ => return Err(hir.reject(pat, "string pattern")),
@@ -1946,7 +1967,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
     s = cfg.finish(cfg.join(s, at, Some(result), ids), body_at, Exit.Jump(cfg.edge(s, dest, [v], ids)))
   }
   if fallback >= 0 {
-    let (end, value) = string_match(cx, State { current: fallback, locals: initial.locals, ..s }, col, result, arms, i + 1)?
+    let (end, value) = string_match(cx, State { current: fallback, locals: after, ..s }, col, result, arms, i + 1)?
     s = end
     if s.current >= 0 {
       if dest < 0 {
@@ -1983,8 +2004,14 @@ fn choose(cx: Context, initial: State, id: Int, source: Int, arms: Array[ast.Arm
   let mut dest = -1
   for i in 0..<arms.len() {
     if let Some(block) = tree.bodies.get(i) {
+      let params = s.blocks[block].params
       let mut locals = start.locals
-      for d in s.blocks[block].params { locals = locals.push(Binding { key: hir.key(d.span), value: d.id, mutable: false, ty: d.ty }) }
+      // Coroutine bodies rebind every binding from the trailing parameters.
+      let bound = if start.coroutine { params.len() - ids.len() } else { params.len() }
+      if start.coroutine {
+        for j in 0..<ids.len() { locals[ids[j]] = Binding { value: params[bound + j].id, ..locals[ids[j]] } }
+      }
+      for d in params[0..<bound] { locals = locals.push(Binding { key: hir.key(d.span), value: d.id, mutable: false, ty: d.ty }) }
       let (next, value) = expr(cx, State { current: block, locals, ..s }, arms[i].body)?
       s = State { locals: next.locals[0..<start.locals.len()], cleanups: start.cleanups, ..next }
       if s.current >= 0 {
@@ -2119,7 +2146,13 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
       return Err(hir.reject(at, "effectful Task.all worker"))
     }
     awaited_with(child, s, body_id, block.children[0], raw_result)?
-  } else if lambda { expr(child, s, body_id)? } else { emit(child, s, at, result, Op.Call(ir.Callee.Direct(info.target), args, row))? }
+  } else if lambda { expr(child, s, body_id)? } else if owns_frame(cx.plan, s.jobs[info.target]) {
+    // A function item of an instance that also runs as a task-group child
+    // (ADR 0351): its pure worker finishes in one poll.
+    let frame = frame_ty(cx.p, cx.plan, s.jobs, info.target)
+    let (s, start) = emit(child, s, at, frame, Op.Variant(async_sm.START, args))?
+    await_now(child, s, at, Task { callee: info.target, row, frame, start, ty: result, at }, result)?
+  } else { emit(child, s, at, result, Op.Call(ir.Callee.Direct(info.target), args, row))? }
   let end = leave(child, next, extent, v)?
   let name = if lambda { "<closure>" } else { "<function item>" }
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name, span: at }, params, result, row }
@@ -2188,15 +2221,17 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
 
 fn awaited_with(cx: Context, initial: State, id: Int, child: Int, expected: Option[types.Ty]) -> Out {
   let at = site(cx, id)
-  if let Some(co) = cx.co {
-    return await_coroutine(cx, co, initial, id, child)
-  }
-  let call = cx.arena[child]
-  if cx.p.table.native_user {
-    if let Syntax.Expr(ExprKind.Method(_)) = call.kind {
-      return await_method(cx, initial, id, child)
+  // Only frames suspend. Host operations, Task.all and ordinary async
+  // calls stay direct even inside a coroutine (ADR 0351).
+  if cx.p.table.native_user && resumes_frame(cx, initial, child, at) {
+    match cx.co {
+      Some(co) => return await_coroutine(cx, co, initial, id, child),
+      None => if let Syntax.Expr(ExprKind.Method(_)) = cx.arena[child].kind {
+        return await_method(cx, initial, id, child)
+      },
     }
   }
+  let call = cx.arena[child]
   let n = match call.kind {
     Syntax.Expr(ExprKind.Call(name)) => name,
     Syntax.Expr(ExprKind.Method(_)) if cx.p.table.native_user => return expr(cx, initial, child),
@@ -2657,7 +2692,6 @@ fn sleep_await(cx: Context, co: Coro, initial: State, at: ir.Span, ms: Int) -> O
 }
 
 fn timeout_await(cx: Context, co: Coro, initial: State, at: ir.Span, ms: Int, child: Int, result: Ty, outer: types.Ty) -> Out {
-  let k = initial.points.len()
   let ids0 = cfg.carried(initial)
   let dest = initial.blocks.len()
   let s = cfg.join(initial, at, Some(result), ids0)
@@ -2699,6 +2733,8 @@ fn timeout_await(cx: Context, co: Coro, initial: State, at: ir.Span, ms: Int, ch
   let (q, earlier) = open_arm(z, at, sooner)
   let z = close_arm(set_local(q, WAKE, w), at, earlier)
   let wake = get_local(z, WAKE)
+  // The child's arguments may have suspended: number this state after them.
+  let k = z.points.len()
   let z = suspend(cx, co, pop_locals(z, 1), at, k, wake)?
   let z = resume(co, z, at)
   let (z, stop) = is_cancel(co, z, at)
@@ -2753,7 +2789,6 @@ fn group_await(cx: Context, co: Coro, initial: State, at: ir.Span, kind: String,
   if children.len() < 2 || children.len() > 32 {
     return Err(hir.reject(at, "task group size"))
   }
-  let k = initial.points.len()
   let mut s = initial
   let mut ts: Array[Task] = []
   for j in 0..<children.len() {
@@ -2793,7 +2828,9 @@ fn group_await(cx: Context, co: Coro, initial: State, at: ir.Span, kind: String,
     let y = if kind != "Task.select" { y } else {
       let (y, won) = cfg.emit(y, at, Ty.Bool, Op.IsVariant(c, async_sm.DONE))
       let (z, winner) = open_arm(y, at, won)
-      let z = cancel_children(cx, co, z, at, tasks)?
+      // Leave the group before cancelling the losers: a trap in a loser's
+      // cleanup must not cancel the same frames again.
+      let z = cancel_children(cx, co, State { cleanups: initial.cleanups, ..z }, at, tasks)?
       let (z, v) = done_value(cx, z, at, t.frame, t.ty, get_local(z, task_key(i)))?
       let (z, n) = int_value(z, at, i)
       let (z, pair) = emit(cx, z, at, result, Op.Record([(0, n), (1, v)]))?
@@ -2836,6 +2873,8 @@ fn group_await(cx: Context, co: Coro, initial: State, at: ir.Span, kind: String,
     s = close_arm(cfg.finish(z, at, Exit.Jump(cfg.edge(z, dest, [value], ids0))), at, complete)
   }
   let wake = get_local(s, WAKE)
+  // The children's arguments may have suspended: number this state after them.
+  let k = s.points.len()
   s = suspend(cx, co, pop_locals(s, 1), at, k, wake)?
   // No child is being polled at a suspension, and select streams only its
   // first child: neither needs a saved field.
@@ -2884,7 +2923,7 @@ fn await_coroutine(cx: Context, co: Coro, initial: State, id: Int, child: Int) -
 
 // Console output of a coroutine that may run as a buffered task-group child.
 fn relay(cx: Context, co: Coro, s: State, at: ir.Span, ty: Ty, i: Int, vs: Array[Int], arg: types.Ty) -> Out {
-  let (s, raw) = if arg == types.Ty.TyString { (s, vs[0]) } else { emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", vs))? }
+  let (s, raw) = if vs.is_empty() { cfg.emit(s, at, Ty.String, Op.Text("")) } else if arg == types.Ty.TyString { (s, vs[0]) } else { emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", vs))? }
   let (s, text) = if i == 1 {
     let (s, nl) = cfg.emit(s, at, Ty.String, Op.Text("\n"))
     emit(cx, s, at, Ty.String, Op.Concat(raw, nl))?
@@ -2909,6 +2948,13 @@ fn mk_iter(cx: Context, g: Gen, s: State, at: ir.Span, frame: Int) -> Out {
 fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Result[State, Problem] {
   let at = site(cx, id)
   let g = match co.gen { Some(g) => g, None => return Err(coro_reject(at, "yield")) }
+  // A dropped iterator never resumes its frame, so a registered cleanup
+  // would be skipped silently (the interpreter runs it). Reject instead.
+  for (c, _) in initial.cleanups {
+    if c >= 0 {
+      return Err(hir.reject(site(cx, c), "defer across yield in a Native generator"))
+    }
+  }
   let (s, v) = expr(cx, initial, value)?
   if s.current < 0 {
     return Ok(s)
@@ -3134,10 +3180,51 @@ fn driver(cx: Context, jobs: Array[mono.Job], index: Int, signature: ir.Signatur
   Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
 }
 
+// A synchronous call with print or println in its row from a quiet frame:
+// that output would bypass the buffer.
+fn quiet_row(cx: Context, row: ir.Effects) -> Bool {
+  match cx.co {
+    Some(co) => co.quiet && (row.operations.contains(0) || row.operations.contains(1)),
+    None => false,
+  }
+}
+
 fn quiet_console(cx: Context, f: resolve.FnSig) -> Bool {
   match cx.co {
     Some(co) => co.quiet && !f.asynchronous && f.row.labels.contains("Console"),
     None => false,
+  }
+}
+
+// Whether `await child` polls a frame: a task combinator, or a user
+// function or method whose instance owns one. Dynamic async methods count,
+// so the coroutine path rejects them.
+fn resumes_frame(cx: Context, s: State, child: Int, at: ir.Span) -> Bool {
+  match cx.arena[child].kind {
+    Syntax.Expr(ExprKind.Call(n)) => {
+      if async_sm.TASKS.contains(n.text) {
+        return true
+      }
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      for i in 0..<cx.p.roots {
+        if target == Some(resolve.packed(cx.p.functions[i].decl)) {
+          return async_sm.is_coroutine(cx.plan, i)
+        }
+      }
+      false
+    },
+    Syntax.Expr(ExprKind.Method(n)) => {
+      let vs = async_sm.values(cx.arena, child)
+      let receiver = match inferred(cx, vs[0]) { Ok(t) => t, Err(_) => return false }
+      if let Ok(Ty.Dyn(_, _)) = mono.close(cx.p, receiver, at) {
+        return true
+      }
+      match method(cx, s, receiver, n.text, "", at) {
+        Ok((next, index)) => owns_frame(cx.plan, next.jobs[index]),
+        Err(_) => false,
+      }
+    },
+    _ => false,
   }
 }
 
@@ -3411,6 +3498,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Perform(n) if cx.p.table.operations.contains_key(n.text) => Op.Perform(cx.p.table.operations.get(n.text).unwrap(), vs),
     ExprKind.Call(n) => return invoke(cx, s, id, n, vs),
     ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
+      Ty.Function(_, _, row) if quiet_row(cx, row) => return Err(coro_reject(at, "Console output of a closure in a task-group child")),
       Ty.Function(_, _, row) => Op.Call(ir.Callee.Closure(vs[0]), vs[1..<vs.len()], row),
       _ => return Err(hir.reject(at, "application")),
     },

@@ -1,0 +1,28 @@
+// Buffered task-group children relay every console form, Bytes included,
+// in argument order (ADR 0351).
+async fn head(n: Int) -> Int effects { Async, Clock, Console } {
+  await Task.sleep(5)
+  println("head " + n.to_string())
+  n
+}
+
+fn bytes(xs: Array[Int]) -> Bytes {
+  match Bytes.from_array(xs) {
+    Ok(b) => b,
+    Err(_) => Bytes.empty(),
+  }
+}
+
+async fn tail(n: Int) -> Int effects { Async, Clock, Console } {
+  await Task.sleep(1)
+  println("")
+  print("no newline ")
+  println(bytes([98, 121]))
+  print(bytes([33]))
+  println(n)
+  n
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.join([head(1), tail(2)]))
+}
