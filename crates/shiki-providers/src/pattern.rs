@@ -251,6 +251,10 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
     let [pattern, rest @ ..] = args else {
         return None;
     };
+    if op == "escape" && rest.is_empty() && pattern.len() <= LIMIT {
+        let escaped = regex::escape(text(pattern)?);
+        return (escaped.len() <= LIMIT).then(|| escaped.into_bytes());
+    }
     if pattern.len() > 1024 || rest.iter().any(|a| a.len() > LIMIT) {
         return None;
     }
@@ -258,6 +262,14 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
     match (op, rest) {
         ("compile", []) => Some(pattern.to_vec()),
         ("capture_names", []) => serde_json::to_vec(&re.capture_names().collect::<Vec<_>>()).ok(),
+        ("capture", [subject, group]) => {
+            let index = text(group)?.parse::<usize>().ok()?;
+            if index >= re.captures_len() {
+                return None;
+            }
+            let matched = re.captures(text(subject)?).and_then(|caps| caps.get(index));
+            serde_json::to_vec(&matched.map(span)).ok()
+        }
         ("captures" | "captures_all" | "segments", [subject, extra @ ..]) => {
             captures(&re, text(subject)?, op, extra)
         }
@@ -317,4 +329,17 @@ fn braces_and_expansion() {
         b"[[0,1],null]"
     );
     assert!(run("captures", &[b"(a)", b"a", b"bad"]).is_none());
+}
+
+#[test]
+fn escape_and_numbered_capture() {
+    assert_eq!(run("escape", &[b"[a."]).unwrap(), br"\[a\.");
+    assert_eq!(run("escape", &[&[b'a'; 1025]]).unwrap().len(), 1025);
+    assert_eq!(
+        run("capture", &[b"(.)", "式".as_bytes(), b"1"]).unwrap(),
+        b"[0,3]"
+    );
+    assert_eq!(run("capture", &[b"(a)?b", b"b", b"1"]).unwrap(), b"null");
+    assert!(run("capture", &[b"(a)", b"", b"2"]).is_none());
+    assert!(run("capture", &[b"(a)", b"a", b"-1"]).is_none());
 }

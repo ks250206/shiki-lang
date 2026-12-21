@@ -1,0 +1,40 @@
+import std.regex
+
+fn main() effects { Console } {
+  let pattern = "(?P<word>式)([0-9]+)?"
+  let text = "é式12😀式!"
+  println(regex.escape("[a.").unwrap())
+  println(regex.is_match(pattern, text).unwrap())
+  println(regex.find(pattern, text).unwrap())
+  println(regex.find_all(pattern, text).unwrap())
+  let first = regex.find_span(pattern, text).unwrap().unwrap()
+  println((first.text, first.start, first.end, first.byte_start, first.byte_end))
+  for m in regex.find_all_spans(pattern, text).unwrap() {
+    println((m.text, m.start, m.end, m.byte_start, m.byte_end, m.len(), m.byte_len(), m.is_empty()))
+  }
+  println(regex.find_span("x", text).unwrap().is_none())
+  println(regex.find_span("^", text).unwrap().unwrap().is_empty())
+  println(regex.replace(pattern, text, "$1").unwrap())
+  println(regex.replace_all(pattern, text, "$1").unwrap())
+  println(regex.replace_expand(pattern, text, "$$:$word:$2").unwrap())
+  println(regex.replace_all_expand(pattern, text, "$2:$1").unwrap())
+  println(regex.capture(pattern, "式", 2).unwrap())
+  println(regex.capture_named(pattern, text, "word").unwrap())
+  println(regex.captures(pattern, text).unwrap())
+  println(regex.captures(pattern, "").unwrap())
+  println(regex.captures_all(pattern, text).unwrap())
+  println(regex.captures_all("(a*)(b)?", "x").unwrap())
+  let prefix = ">"
+  println(regex.replace_all_with(pattern, text, fn(row: Array[Option[String]]) {
+    prefix + row[2].unwrap_or("missing")
+  }).unwrap())
+  println(regex.replace_all_with("{{(.*?)}}", "x{{a}}{{b}}!", fn(row: Array[Option[String]]) {
+    row[1].unwrap()
+  }).unwrap())
+  println(regex.split(",", ",é,,式,").unwrap())
+  println(regex.split("", "é式").unwrap())
+  println(regex.capture(pattern, "", 3).is_err())
+  println(regex.capture_named(pattern, "", "missing").is_err())
+  println(regex.replace_all_expand(pattern, "", "$3").is_err())
+  println(regex.find_all("[", text).is_err())
+}
