@@ -76,7 +76,16 @@ pub(super) fn emit(
         Err(Error::Unsupported(u)) => return Ok(Err(u)),
         Err(e) => return Err(err(format!("native object: {e:?}"))),
     };
-    let parallel = validation::validate(&bytes).map_err(err)?;
+    let imports = validation::validate(&bytes).map_err(err)?;
+    // Only the Stage 2 bridge links the standalone user host. Refuse
+    // before publishing an object or announcing a direct execution.
+    if imports.user_host {
+        return Ok(Err(shiki_interpreter::Unsupported {
+            span: Span::default(),
+            feature: "native host operations require Stage 2",
+        }));
+    }
+    let parallel = imports.parallel;
     if quiet {
         pipeline::enter_direct("run", "native");
     }
@@ -134,6 +143,38 @@ pub(super) fn emit(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_linker_refuses_stage2_host_imports_before_staging() {
+        use shiki_interpreter::ir::{self, core::Op};
+        let source = "fn main() -> Result[Int, String] effects { Console } { Ok(1) }";
+        let ast = shiki_syntax::parse(source).unwrap();
+        let checked = shiki_interpreter::check(&ast).unwrap();
+        let mut core = ir::lower_checked_to_core(&checked).unwrap();
+        core.operations[0].item.name = "Clock.now_millis".into();
+        let result = core.functions[0].blocks[0]
+            .instructions
+            .iter_mut()
+            .find(|i| matches!(i.op, Op::Variant(..)))
+            .unwrap();
+        result.op = Op::Perform(ir::EffectOpId(0), vec![]);
+        let unsupported = emit(
+            Some(&ir::verify(&core).unwrap()),
+            &checked,
+            &[("main.shiki".into(), source.into())],
+            || panic!("unexpected staging"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            unsupported.feature,
+            "native host operations require Stage 2"
+        );
+    }
 
     #[test]
     fn dev_runtime_reports_frame_oom_as_b002() {

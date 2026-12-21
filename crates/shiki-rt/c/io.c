@@ -268,6 +268,7 @@ static int show(Sink *file, Slot root) {
         c->name = v.owner->descriptor;
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
+        if (v.kind == RECORD && !strcmp(v.owner->descriptor, "<Cell>")) break;
         if (v.kind == RECORD)
           put_string(v.u.len ? " { " : " {}", file);
         else if (v.u.len)

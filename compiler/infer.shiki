@@ -1340,6 +1340,9 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Fs.csv" => ("FileSystem", "fn(String, Char, Char) -> CsvRecords"),
     "Fs.next_record" => ("FileSystem", "fn(CsvRecords) -> Option[Array[Option[String]]]"),
     "Fs.close_records" => ("FileSystem", "fn(CsvRecords) -> Unit"),
+    "Fs.open_reader" => ("FileSystem", "fn(String) -> FileReader"),
+    "Io.read" => ("FileSystem", "fn(FileReader, Int) -> Option[Array[Int]]"),
+    "Io.close" => ("FileSystem", "fn(FileReader) -> Unit"),
     "Fs.read_bytes" => ("FileSystem", "fn(String) -> Array[Int]"),
     "Fs.write_text" | "Fs.replace_text" => ("FileSystem", "fn(String, String) -> Unit"),
     "Fs.write_bytes" | "Fs.replace_bytes" => ("FileSystem", "fn(String, Array[Int]) -> Unit"),
@@ -1621,6 +1624,11 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   }
   if n.text == "Json.parse_value" && st.g.enums.contains_key("std.serde.Value") {
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(Ty.TyNamed("std.serde.Value", []), Ty.TyString)), args, false)
+  }
+  if n.text == "Csv.records" && st.g.records.contains_key("std.csv.Options") {
+    let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
+    let params = [Ty.TyString, Ty.TyNamed("std.csv.Options", [])]
+    return apply(st, n, types.function(params, Ty.TyResult(Ty.TyArray(cells), Ty.TyString)), args, false)
   }
   if n.text == "Csv.record_at" && st.g.records.contains_key("std.csv.Options") {
     let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
@@ -2605,7 +2613,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
         }
         return true
       }
-      return resolve.subscription_handle(q) || ["Semaphore", "TcpStream", "TcpChunks", "FileLines", "CsvRecords", "AiStream", "HttpClient", "HttpServer", "HttpExchange", "WebSocket", "WebSocketMessages", "FileReader", "FileWriter", "Stdin", "Stdout", "Stderr", "ByteBuffer", "UdpSocket"].contains(q)
+      return resolve.subscription_handle(q) || ["Semaphore", "TcpStream", "TcpChunks", "FileLines", "@host::CsvRecords", "AiStream", "HttpClient", "HttpServer", "HttpExchange", "WebSocket", "WebSocketMessages", "@host::FileReader", "FileWriter", "Stdin", "Stdout", "Stderr", "ByteBuffer", "UdpSocket"].contains(q)
     },
     _ => (),
   }
@@ -3813,6 +3821,9 @@ fn contains_sync_handle(g: Globals, t: Ty) -> Bool {
   while i < pending.len() {
     let item = pending[i]
     i += 1
+    if let Ty.TyCell(_) = item {
+      return true
+    }
     pending = pending.concat(types.parts(item))
     if let Ty.TyNamed(q, _) = item {
       if seen.contains(q) { continue }
@@ -5172,6 +5183,11 @@ fn codec_params(st: St) -> Array[String] {
 }
 
 fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
+  if let Ty.TyCell(item) = t {
+    if !transferable(st, item, "Send", [], false) {
+      return Err(resolve.problem("SHK-T007", l, "a Cell holds data only; " + types.show(item) + " does not implement Send"))
+    }
+  }
   if let Ty.TyNamed(q, args) = t {
     if q == "Soa" && args.len() == 1 { resolve.soa_row(st.g, l, args[0])? }
   }

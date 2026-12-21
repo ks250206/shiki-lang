@@ -5,6 +5,8 @@
 mod assertions;
 #[path = "selfhost_link/capture.rs"]
 mod capture;
+#[path = "selfhost/native_host.rs"]
+mod native_host;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use serde_json::{Value, json};
@@ -289,7 +291,152 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert_eq!(notes[1]["code"], "SHK-B005");
     assert_eq!(notes[1]["copy"]["reason"], "used-later");
 
-    let input = "async fn main() effects { Async, Console } {\n  let args = await Cli.args()\n  println(42)\n}";
+    native_host::check(&dir, &src, &exe, || {
+        success(build(&[], "core", true));
+        event("core", "core");
+    });
+    // Nested option fields distinguish missing, null, and present values.
+    // Worker arguments may have effects before the task starts (ADR 0170).
+    for (source, unsupported_site) in [
+        (
+            r#"struct Patch { f: Option[Option[Int]] }
+fn main() effects { Console } {
+  for text in ["{}", "{\"f\":null}", "{\"f\":3}"] {
+    let p: Patch = Json.decode(text).unwrap()
+    println(p)
+    println(Json.encode(p).unwrap())
+  }
+}"#,
+            "Json.decode",
+        ),
+        (
+            r#"struct Patch { f: Option[Option[Int]] }
+fn main() effects { Console } {
+  println(Json.encode(Patch { f: None }).unwrap())
+}"#,
+            "Json.encode",
+        ),
+        (
+            r#"fn tag(x: Int) -> Int effects { Console } { println(x); x }
+async fn work(x: Int) -> Int effects { Async } { x + 1 }
+async fn main() effects { Async, Console } {
+  println(await Task.all([1, 2], 2, fn(x: Int) { work(tag(x)) }))
+}"#,
+            "tag(x)",
+        ),
+    ] {
+        fs::write(&src, source).unwrap();
+        let expected = success(
+            Command::new(RUST)
+                .current_dir(&dir)
+                .args([
+                    "run",
+                    "plain.shiki",
+                    "--frontend",
+                    "stage0",
+                    "--target",
+                    "interpreter",
+                ])
+                .output()
+                .unwrap(),
+        );
+        let unsupported = build(&[], "core", true);
+        assert!(!unsupported.status.success(), "{unsupported:?}");
+        let row = event("core", "unsupported");
+        assert_eq!(
+            row["span"]["startByte"],
+            source.find(unsupported_site).unwrap(),
+            "{row}"
+        );
+        success(build(&[], "auto", true));
+        assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            expected.stdout
+        );
+    }
+
+    // A checkout with the native provider archive can exercise the full
+    // workload too. The smaller parity suite above always runs.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let archive = if cfg!(target_env = "msvc") {
+        "shiki_providers.lib"
+    } else {
+        "libshiki_providers.a"
+    };
+    if root.join("target/release").join(archive).is_file() {
+        let bench = root.join("benchmarks/langarena").canonicalize().unwrap();
+        let runner = dir.join("langarena.exe");
+        let cases: Value =
+            serde_json::from_slice(&fs::read(bench.join("test.js")).unwrap()).unwrap();
+        assert_eq!(cases.as_array().unwrap().len(), 50);
+        for pipeline in ["core", "auto"] {
+            let _ = fs::remove_file(&trace);
+            let mut cmd = Command::new(RUST);
+            cmd.current_dir(&bench)
+                .env_remove("SHIKI_FRONTEND")
+                .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env("SHIKI_PIPELINE_TRACE", &trace)
+                .args([
+                    "build",
+                    "main.shiki",
+                    "--target=native",
+                    "--pipeline",
+                    pipeline,
+                    "-o",
+                ])
+                .arg(&runner);
+            if let Some(stage) = stage {
+                cmd.env("SHIKI_STAGE2_BIN", stage);
+            }
+            success(cmd.output().unwrap());
+            event(pipeline, "core");
+            let result = success(
+                Command::new(&runner)
+                    .current_dir(&bench)
+                    .args(["--policy", "policy.json", "--", "test.js"])
+                    .output()
+                    .unwrap(),
+            );
+            let text = String::from_utf8(result.stdout).unwrap();
+            let mut lines = text.lines();
+            assert!(lines.next().unwrap().starts_with("start: "));
+            for case in cases.as_array().unwrap() {
+                let name = case["name"].as_str().unwrap();
+                assert!(
+                    lines
+                        .next()
+                        .unwrap()
+                        .starts_with(&format!("{name}: OK in ")),
+                    "{text}"
+                );
+            }
+            assert!(lines.next().unwrap().ends_with(", 50, 50, 0"), "{text}");
+            assert!(lines.next().is_none());
+        }
+    }
+
+    fs::write(
+        &src,
+        "fn main() effects { State } { let c = Cell.new(Cell.new(0)) }",
+    )
+    .unwrap();
+    let nested = build(&[], "core", false);
+    assert!(!nested.status.success());
+    assert!(
+        String::from_utf8_lossy(&nested.stderr).contains("SHK-T007"),
+        "{nested:?}"
+    );
+
+    // A supported clock read before a task combinator must not produce
+    // a partial Core build or run the prefix before fallback.
+    let input = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let start = await Clock.monotonic_nanos()?
+  println(await Task.join(work(1), work(2)))
+  Ok(())
+}"#;
     fs::write(&src, input).unwrap();
     let failed_object = build_to(&["--emit=obj"], "auto", true, "plain-object");
     assert_eq!(failed_object.status.code(), Some(1), "{failed_object:?}");
@@ -297,25 +444,25 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         event("auto", "unsupported")["feature"]
             .as_str()
             .unwrap()
-            .contains("Cli.args")
+            .contains("Task.join")
     );
     assert_eq!(fs::read(&object).unwrap(), bytes);
     let unsupported = build(&explain, "core", true);
     assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
     let row = event("core", "unsupported");
     assert!(
-        row["feature"].as_str().unwrap().contains("Cli.args"),
+        row["feature"].as_str().unwrap().contains("Task.join"),
         "{row}"
     );
-    assert_eq!(row["span"]["startByte"], input.find("await").unwrap());
+    assert_eq!(row["span"]["startByte"], input.find("await Task").unwrap());
     let fallback = success(build(&["--explain"], "auto", true));
     let text = String::from_utf8(fallback.stderr).unwrap();
-    assert!(text.contains("plain.shiki:2:14: note[SHK-B004]"), "{text}");
-    assert!(text.contains("Cli.args") && text.contains("bundled runner"));
+    assert!(text.contains("plain.shiki:4:11: note[SHK-B004]"), "{text}");
+    assert!(text.contains("Task.join") && text.contains("bundled runner"));
     assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
-        b"42\n"
+        b"[2, 3]\n"
     );
 
     // The full checker must get the last word even when a runner is forbidden.
@@ -493,6 +640,8 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
     );
     let start = source.find(SECOND_DERIVATIVE).unwrap();
     fs::write(&src, source).unwrap();
+    // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
+    let _ = fs::remove_file(&exe);
     fs::write(&exe, "untouched").unwrap();
     for (pipeline, actual) in [("core", "unsupported"), ("auto", "legacy_fallback")] {
         let output = build(&explain, pipeline, true);
@@ -585,6 +734,8 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
         ),
     ] {
         fs::write(&src, source).unwrap();
+        // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
+        let _ = fs::remove_file(&exe);
         fs::write(&exe, "untouched").unwrap();
         let refused = build(&explain, "core", true);
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");

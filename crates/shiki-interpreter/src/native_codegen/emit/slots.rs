@@ -787,14 +787,23 @@ impl<M: Module> Slots<'_, '_, M> {
                 imm = i64::from(step.args.first() == Some(&Action::Move(*source)));
                 if matches!(i.op, Op::Push(..)) { 18 } else { 17 }
             }
-            Op::Perform(k, _)
-                if p.operations[k.0].item.name == "Cli.exit"
-                    && self.body.m.get_name("shiki_host_v1_perform").is_none() =>
-            {
-                108
-            }
             Op::Perform(k, _) => {
                 let name = &p.operations[k.0].item.name;
+                if self.body.m.get_name("shiki_rt_perform").is_some()
+                    && crate::native_codegen::USER_HOST.contains(&name.as_str())
+                {
+                    let site = self.body.site(
+                        i.result.span,
+                        i.result.id.0,
+                        i64::from(repr.is_unboxed_option_or_result()),
+                        &args,
+                        name.as_bytes(),
+                    )?;
+                    return Ok(self
+                        .body
+                        .helper("shiki_rt_perform", &[self.body.ctx, self.frame, site])
+                        .unwrap());
+                }
                 if let Some(index) = crate::native_codegen::COMPILER_HOST
                     .iter()
                     .position(|x| x == name)

@@ -1,8 +1,14 @@
 //! Inspect data, never call code from an unvalidated object.
 use ::object::{Object, ObjectSection, ObjectSymbol};
 
-/// Return whether the verified object imports the optional parallel scheduler.
-pub fn validate(bytes: &[u8]) -> Result<bool, String> {
+/// Optional runtime components imported by the verified object.
+#[derive(Debug, Default)]
+pub struct Imports {
+    pub parallel: bool,
+    pub user_host: bool,
+}
+
+pub fn validate(bytes: &[u8]) -> Result<Imports, String> {
     let file = ::object::File::parse(bytes).map_err(|e| format!("invalid native object: {e}"))?;
     let expected = shiki_rt::SHIKI_RT_ABI_VERSION;
     for (name, offset, expected) in [
@@ -47,7 +53,13 @@ pub fn validate(bytes: &[u8]) -> Result<bool, String> {
             ));
         }
     }
-    Ok(file.symbols().any(|sym| {
-        sym.is_undefined() && matches!(sym.name(), Ok("shiki_rt_parallel" | "_shiki_rt_parallel"))
-    }))
+    let mut imports = Imports::default();
+    for sym in file.symbols().filter(|sym| sym.is_undefined()) {
+        match sym.name() {
+            Ok("shiki_rt_parallel" | "_shiki_rt_parallel") => imports.parallel = true,
+            Ok("shiki_rt_perform" | "_shiki_rt_perform") => imports.user_host = true,
+            _ => {}
+        }
+    }
+    Ok(imports)
 }

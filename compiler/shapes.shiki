@@ -14,6 +14,8 @@ fn key(t: Ty) -> String {
     Ty.TyMap(_, _) => "<prelude>.WgMap",
     Ty.TySet(_) => "<prelude>.WgSet",
     Ty.TyIter(_) => "<prelude>.WgIter",
+    Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
+    Ty.TyCell(_) => "@host::Cell",
     Ty.TyOption(_) => "Option",
     Ty.TyResult(_, _) => "Result",
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
@@ -40,9 +42,19 @@ pub fn host_operations() -> Array[(String, String)] {
   [("Console", "Cli.args"), ("Console", "Cli.stdin"), ("Console", "Cli.stderr"), ("Console", "Cli.exit"), ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.write_text"), ("FileSystem", "Fs.exists"), ("FileSystem", "Fs.metadata"), ("FileSystem", "Fs.rename"), ("FileSystem", "Fs.create_temp_dir"), ("FileSystem", "Fs.remove_temp"), ("Environment", "Env.list"), ("Process", "Process.spawn"), ("Unsafe", "shiki_emit_v1"), ("Console", "Cli.read_frame"), ("FileSystem", "Fs.list"), ("Clock", "Clock.monotonic_nanos")]
 }
 
+pub fn user_operations() -> Array[(String, String)] {
+  [("Console", "Cli.exit"), ("Console", "Cli.args"), ("Console", "Cli.stderr"),
+    ("Clock", "Clock.monotonic_nanos"), ("Clock", "Clock.now_millis"),
+    ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.read_bytes"),
+    ("FileSystem", "Fs.open_reader"), ("FileSystem", "Fs.exists"),
+    ("FileSystem", "Io.read"), ("FileSystem", "Io.close"),
+    ("State", "Cell.new"), ("State", "Cell.get"), ("State", "Cell.take"),
+    ("State", "Cell.set"), ("State", "Cell.replace")]
+}
+
 pub fn imports(table: Table) -> Array[(String, String)] {
   if table.native_user {
-    return [("Console", "Cli.exit")]
+    return user_operations()
   }
   let ops = host_operations()
   if table.wasi { ops.concat([("FileSystem", "Fs.create_dir"), ("Clock", "Clock.now_millis"), ("Environment", "Env.get"), ("Random", "Random.bytes"), ("Process", "Process.exit"), ("FileSystem", "Fs.remove"), ("Network", "Http.get"), ("Network", "Http.post"), ("Network", "Http.request"), ("Network", "Tcp.exchange"), ("Network", "Dns.resolve"), ("Network", "Udp.bind"), ("Network", "Udp.send_to"), ("Network", "Udp.recv_from"), ("Network", "Udp.close")]) } else { ops }
@@ -170,10 +182,14 @@ pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
+  if name == "@host::Cell" {
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]) })
+  }
   // std.csv.Reader carries this opaque handle even when only the pure
   // column parsers are reachable. This does not enable file operations.
-  if name == "CsvRecords" || (table.bootstrap && name == "UdpSocket") {
-    return Ok(ir.Adt { module_id: 0, item: generated("@host::" + name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("handle"), ty: ir.Ty.Int }]) })
+  if name == "@host::FileReader" || name == "@host::CsvRecords" || (table.bootstrap && name == "UdpSocket") {
+    let host = if name == "UdpSocket" { "@host::UdpSocket" } else { name }
+    return Ok(ir.Adt { module_id: 0, item: generated(host), params: [], shape: ir.Shape.Record([ir.Field { item: generated("handle"), ty: ir.Ty.Int }]) })
   }
   if table.bootstrap && (name == "FileMetadata" || name == "ProcessOutput") {
     let metadata = name == "FileMetadata"

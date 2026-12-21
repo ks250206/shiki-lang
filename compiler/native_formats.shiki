@@ -1,0 +1,216 @@
+module native_formats
+
+// Specialize plain typed JSON calls before native monomorphization.
+// The generated functions are checked again as ordinary module-local
+// Shiki, so records, variants and array elements use normal Core layouts.
+import ast
+import infer
+import lexer
+import resolve
+import types
+import types.{Ty}
+
+struct Schema {
+  g: resolve.Globals,
+  md: resolve.Module,
+  dom: String,
+  decode: Bool,
+  strict: Bool,
+  declared: Bool,
+}
+
+fn spelling(s: Schema, t: Ty) -> Option[String] {
+  match t {
+    Ty.TyString | Ty.TyInt | Ty.TyF64 | Ty.TyBool => Some(types.show(t)),
+    Ty.TyOption(x) | Ty.TyArray(x) => Some(types.head(t) + "[" + spelling(s, x)? + "]"),
+    Ty.TyMap(Ty.TyString, x) => Some("Map[String, " + spelling(s, x)? + "]"),
+    Ty.TyNamed(q, args) if q == types.TUPLE => {
+      let mut parts: Array[String] = []
+      for a in args { parts = parts.push(spelling(s, a)?) }
+      Some("(" + parts.join(", ") + ")")
+    },
+    Ty.TyNamed(q, args) if args.is_empty() => {
+      let r = s.g.records.get(q)?
+      let name = r.source.name.text
+      if r.home == s.md.file {
+        return Some(name)
+      }
+      for (alias, path) in s.md.aliases.iter() {
+        if path == s.g.modules[r.home].path && alias.get(0).unwrap().is_lowercase() {
+          return Some(alias + "." + name)
+        }
+      }
+      None
+    },
+    _ => None,
+  }
+}
+
+fn codec(s: Schema, t: Ty, name: String, level: Int) -> Option[String] {
+  if level > 24 {
+    return None
+  }
+  let ty = spelling(s, t)?
+  let nested = name + "_"
+  let mut helpers = ""
+  let mut body = ""
+  let dom = s.dom
+  let input = if s.decode { dom + ".Value" } else { ty }
+  let output = if s.decode { ty } else { "String" }
+  match t {
+    Ty.TyString | Ty.TyBool | Ty.TyInt | Ty.TyF64 => {
+      if s.decode {
+        let method = if t == Ty.TyString { "string" } else { ty.to_lower() }
+        body = "v.as_" + method + "().ok_or(\"expected " + ty + "\")"
+      } else if t == Ty.TyString {
+        body = "Ok(" + dom + ".native_quote(v))"
+      } else if t == Ty.TyF64 {
+        body = dom + ".native_float(v)"
+      } else { body = "Ok(v.to_string())" }
+    },
+    // Missing and explicit null are distinct for nested options (ADR 0205).
+    Ty.TyOption(Ty.TyOption(_)) => return None,
+    Ty.TyOption(x) => {
+      helpers = codec(s, x, nested, level + 1)?
+      body = if s.decode {
+        "if v.is_null() { Ok(None) } else { Ok(Some(" + nested + "(v)?)) }"
+      } else {
+        "match v { None => Ok(\"null\"), Some(x) => " + nested + "(x) }"
+      }
+    },
+    Ty.TyArray(x) => {
+      helpers = codec(s, x, nested, level + 1)?
+      body = if s.decode {
+        "let mut out: " + ty + " = []\nfor x in v.as_array().ok_or(\"expected array\")? { out = out.push(" + nested + "(x)?) }\nOk(out)"
+      } else {
+        "let mut out: Array[String] = []\nfor x in v { out = out.push(" + nested + "(x)?) }\nOk(\"[\" + out.join(\",\") + \"]\")"
+      }
+    },
+    Ty.TyMap(Ty.TyString, x) if !s.decode => {
+      helpers = codec(s, x, nested, level + 1)?
+      body = "let mut out: Array[String] = []\nfor (k, x) in v.iter() { out = out.push(" + dom + ".native_quote(k) + \":\" + " + nested + "(x)?) }\nOk(\"{\" + out.join(\",\") + \"}\")"
+    },
+    Ty.TyNamed(q, args) if q == types.TUPLE && !s.decode => {
+      let mut fields: Array[String] = []
+      for (i, a) in args.iter().enumerate() {
+        let child = nested + i.to_string()
+        helpers += codec(s, a, child, level + 1)?
+        fields = fields.push(child + "(v." + i.to_string() + ")?")
+      }
+      body = "Ok(\"[\" + " + fields.join(" + \",\" + ") + " + \"]\")"
+    },
+    Ty.TyNamed(q, _) => {
+      let r = s.g.records.get(q)?
+      if !r.source.attributes.is_empty() {
+        return None
+      }
+      for f in r.source.fields { if !f.attributes.is_empty() || f.default_value.is_some() || r.home != s.md.file && f.visibility != ast.Visibility.Public {
+        return None
+      }
+      }
+      let fs = if s.declared || s.decode { r.fields } else { r.fields.sort_by_key(fn(f: resolve.FieldInfo) { f.name }) }
+      let mut fields: Array[String] = []
+      let mut keys: Array[String] = []
+      for (i, f) in fs.iter().enumerate() {
+        let child = nested + i.to_string()
+        helpers += codec(s, f.ty, child, level + 1)?
+        let key = "\"" + f.name + "\""
+        keys = keys.push(key)
+        if s.decode {
+          let get = "v.get(" + key + ")"
+          let value = if types.head(f.ty) == "Option" {
+            "match " + get + " { Some(x) => " + child + "(x)?, None => None }"
+          } else {
+            child + "(" + get + ".ok_or(\"missing field " + f.name + "\")?)?"
+          }
+          fields = fields.push(f.name + ": " + value)
+        } else {
+          fields = fields.push(dom + ".native_quote(" + key + ") + \":\" + " + child + "(v." + f.name + ")?")
+        }
+      }
+      if s.decode {
+        body = "let pairs = v.as_object().ok_or(\"expected object\")?\n"
+        if s.strict {
+          body += "let names: Array[String] = [" + keys.join(", ") + "]\nfor pair in pairs { if !names.contains(pair.0) { return Err(\"unknown field \" + pair.0) } }\n"
+        }
+        body += "Ok(" + ty + " { " + fields.join(", ") + " })"
+      } else {
+        body = "let fields: Array[String] = [" + fields.join(", ") + "]\nOk(\"{\" + fields.join(\",\") + \"}\")"
+      }
+    },
+    _ => return None,
+  }
+  Some(helpers + "\nfn " + name + "(v: " + input + ") -> Result[" + output + ", String] {\n" + body + "\n}\n")
+}
+
+pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> Array[(String, String)] {
+  let mut out = sources
+  let mut table: Map[Int, Ty] = Map.new()
+  for (l, t) in c.types { table = table.insert(resolve.packed(l), t) }
+  for md in c.g.modules {
+    if md.file >= sources.len() { continue }
+    let (key, text) = sources[md.file]
+    if md.path == "std.serde" || !text.contains("Json.") { continue }
+    let mut prefix = "shikiNativeJson"
+    while text.contains(prefix) { prefix += "_" }
+    let mut dom = prefix + "Dom"
+    for (alias, path) in md.aliases.iter() { if path == "std.serde" { dom = alias } }
+    let mut helpers = ""
+    let mut edits: Array[(Int, Int, String)] = []
+    for e in md.program.arena {
+      let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Call(n)) => n, _ => continue }
+      if !["Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared"].contains(n.text) || e.children.len() != 1 { continue }
+      let decode = n.text.starts_with("Json.decode")
+      let span = if decode { e.span } else { md.program.arena[e.children[0]].span }
+      let t = match table.get(resolve.packed(resolve.at(md.file, span))) {
+        Some(Ty.TyResult(a, _)) if decode => a,
+        Some(x) if !decode => x,
+        _ => continue,
+      }
+      let name = prefix + edits.len().to_string()
+      let s = Schema { md, dom, g: c.g, decode, strict: n.text == "Json.decode", declared: n.text == "Json.encode_declared" }
+      let helper = match codec(s, t, name + "_value", 0) { Some(h) => h, None => continue }
+      helpers += helper
+      let ty = spelling(s, t).unwrap()
+      if decode {
+        helpers += "\nfn " + name + "(text: String) -> Result[" + ty + ", String] { " + name + "_value(" + dom + ".parse_json(text)?) }\n"
+      } else {
+        helpers += "\nfn " + name + "(v: " + ty + ") -> Result[String, String] { let text = " + name + "_value(v)?\nif text.byte_len() > 16777216 { return Err(\"output exceeds 16 MiB\") }\nOk(text) }\n"
+      }
+      edits = edits.push((n.span.start, n.span.end, name))
+    }
+    if edits.is_empty() { continue }
+    let src = lexer.source_of(text)
+    let mut offsets: Map[Int, Int] = Map.new()
+    for (i, b) in src.offsets.iter().enumerate() { offsets = offsets.insert(b, i) }
+    let mut code = ""
+    let mut pos = 0
+    // Append the private import after the written imports to preserve
+    // dependency traversal order. A module header precedes all imports.
+    if dom == prefix + "Dom" {
+      let mut insert = 0
+      for node in md.program.cst.nodes {
+        if node.kind == "Import" { insert = insert.max(node.span_end) }
+      }
+      if insert == 0 && md.program.module_name.is_some() {
+        let mut header = false
+        for token in md.program.cst.input.tokens {
+          if header && (token.kind == lexer.Kind.Newline || lexer.text(src, token) == ";") {
+            insert = token.end
+            break
+          }
+          if lexer.text(src, token) == "module" { header = true }
+        }
+      }
+      pos = offsets.get(insert).unwrap()
+      code = lexer.slice(src.chars, 0, pos) + "\nimport std.serde as " + dom + "\n"
+    }
+    for (start, end, name) in edits.sort_by_key(fn(e: (Int, Int, String)) { e.0 }) {
+      code += lexer.slice(src.chars, pos, offsets.get(start).unwrap()) + name
+      pos = offsets.get(end).unwrap()
+    }
+    code += lexer.slice(src.chars, pos, src.chars.len())
+    out[md.file] = (key, code + helpers)
+  }
+  out
+}
