@@ -1,0 +1,21 @@
+// A buffered (non-head) child traps. Native writes its cleanup output while
+// it unwinds, before the cancellation output of its head sibling (ADR 0351).
+async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup " + n.to_string()) }
+  println("start " + n.to_string())
+  await Task.sleep(ms)
+  println("end " + n.to_string())
+  n
+}
+
+async fn boom() -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup boom") }
+  await Task.sleep(5)
+  let z = 0
+  10 / z
+}
+
+async fn main() effects { Async, Clock, Console } {
+  defer { println("main done") }
+  println(await Task.join([slow(9, 50), boom()]))
+}

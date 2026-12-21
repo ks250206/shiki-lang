@@ -13,7 +13,7 @@ import ast
 import incremental
 import infer
 import check
-import async_sm
+import async_legacy
 import core_json
 import core_bin
 import dump
@@ -220,7 +220,9 @@ fn stage2_syntax(source: String) -> Bool {
 // ADR 0326. The host owns the nominal subscription prelude and the
 // move analysis for affine channel payloads. Match identifier tokens so a
 // comment or string in the compiler itself cannot request a handoff.
-fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
+// Native Core lowers `generator fn` itself (ADR 0351).
+fn host_requirement(pkg: Package, native: Bool) -> Option[resolve.Problem] {
+  let generators = pkg.host_syntax && !native
   let mut used: Map[String, resolve.Loc] = Map.new()
   let mut declared: Set[String] = Set.new()
   let names = ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"]
@@ -228,14 +230,14 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
     if name == "std.sync" {
       return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
-    if !pkg.host_syntax && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
+    if !generators && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
     let input = lexer.lex(source)
     let mut previous = ""
     for token in input.tokens {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
       let at = resolve.Loc { file, start: token.start, end: token.end }
-      if pkg.host_syntax && word == "generator" && (previous == "@" || previous == "" || previous == "pub") {
+      if generators && word == "generator" && (previous == "@" || previous == "" || previous == "pub") {
         return Some(resolve.problem("SHK-B001", at, "generator"))
       }
       if token.kind == lexer.Kind.Ident && names.contains(word) {
@@ -260,7 +262,7 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
       }
     }
   }
-  if pkg.host_syntax {
+  if generators {
     return Some(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "generator"))
   }
   None
@@ -269,7 +271,7 @@ fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
 async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
-  if host_requirement(pkg).is_none() {
+  if host_requirement(pkg, false).is_none() {
     return false
   }
   if (await translate_host(pkg.sources)).is_err() {
@@ -764,7 +766,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
-    if let Some(d) = host_requirement(pkg) {
+    if let Some(d) = host_requirement(pkg, true) {
       let _ = await translate_host(pkg.sources)?
       return await rejected(d, pkg, pipeline, out, emit, json)
     }
@@ -791,8 +793,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if !device { translated = await prepare_host(pkg.sources, normalized)? }
         bound = normalized
         if backend == "jit" && action == "run" {
-          if let Some(main) = async_sm.async_main(checked) {
-            if let Ok(program) = async_sm.specialize(checked, main) {
+          if let Some(main) = async_legacy.async_main(checked) {
+            if let Ok(program) = async_legacy.specialize(checked, main) {
               return await service("\0jit", [core_bin.request(program, pkg.files, false), json.to_string()])
             }
           }

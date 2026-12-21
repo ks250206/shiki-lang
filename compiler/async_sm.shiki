@@ -1,902 +1,714 @@
 module async_sm
 
-// Specialize a finite structured task tree to a synchronous Core dispatch
-// loop (ADR 0289, ADR 0298), a port of
-// `crates/shiki-interpreter/src/ir/asynchronous.rs`. The checked front end
-// is a typed builder: only compiler names, closed types, escaped literals
-// and fixed operators enter the generated program, which goes through the
-// self-hosted parser, checker and Core lowering like any other source.
-// Every invocation owns disjoint slots. `pc` 0 is dormant, positive is
-// runnable, -1 is finished and `-next` is queued with a unique
-// continuation. `lower` then reports what the evaluator reports for main's
-// result (ADR 0114) and attributes every generated position to the async
-// entry.
+// Direct Core IR coroutines for Stage 2 Native AOT (ADR 0351, #588).
+//
+// `lower` splits every suspending `async fn` and every `generator fn` at
+// its await and yield points while it builds Core, so no Shiki source is
+// rendered, parsed or checked again. This module holds what does not need
+// the lowering context: which source functions are coroutines, the frame
+// layout shared by all of them, the removal of parameters that only carry
+// dead values around a suspension (after which ADR 0348 liveness is
+// recomputed on the verified result), and the saved-state report.
+//
+// A coroutine `f` becomes `f(frame, now, quiet) -> $poll[frame]`. The frame
+// is one enum per instance:
+//
+//   Done(result) | Gone | Start(params...) | S0(saved...) | S1(...) | ...
+//
+// `Start` is built by the caller without running anything. Each `Sk`
+// holds exactly the values initialized and live at suspension point k, so
+// dropping a frame releases each initialized owner once and never touches
+// an uninitialized one. `now` is the logical time in milliseconds, or
+// `CANCEL` to consume a frame without resuming it: the pending child is
+// cancelled first, then the registered `defer` and `errdefer` bodies run in
+// reverse order. Polling `Done` or `Gone` again traps (SHK-R012); cancelling
+// them is a no-op, so drop is idempotent. `quiet` is nonzero when Console
+// output must be returned in `$poll.out` instead of written: a task group
+// relays its children's output in argument order (ADR 0166).
+//
+// A generator `g(params) -> Iterator[T]` returns the prelude iterator
+// whose `next` closure captures the frame. Resuming a frame never mutates
+// it, so a retained iterator snapshot restarts from the same state.
 
 import ast
+import ast.{Syntax, ExprKind, Statement}
 import ir
-import infer
-import check
-import lower
+import hir
 import resolve
 import types
-import lexer
+import verify
+import core_opt
 
-pub struct Unsupported {
-  pub span: ir.Span,
-  pub feature: String,
+pub const DONE: Int = 0
+pub const GONE: Int = 1
+pub const START: Int = 2
+pub const FIRST: Int = 3
+pub const CANCEL: Int = -1
+pub const NEVER: Int = 9223372036854775807
+// Hidden bindings of the lowering state: the output relayed to the poller,
+// and the task-group values that live across one combinator.
+pub const OUT: Int = -3
+pub const GROUP: Int = -1000
+
+pub const TASKS: Array[String] = ["Task.sleep", "Task.join", "Task.zip", "Task.select", "Task.timeout"]
+
+// The coroutines of a package, as indices of `hir.Package.functions`.
+// `suspends` can return Pending; `quiet` may run as a task-group child
+// whose output is relayed; `frames` use the frame protocol.
+pub struct Plan {
+  pub suspends: Set[Int],
+  pub quiet: Set[Int],
+  pub frames: Set[Int],
+  pub generators: Set[Int],
 }
 
-struct Frame {
-  id: Int,
-  next: Int,
-  env: Map[String, String],
-  body: String,
-  cleanup: Array[(String, Bool, String)],
+pub fn empty() -> Plan {
+  Plan { suspends: Set.new(), quiet: Set.new(), frames: Set.new(), generators: Set.new() }
 }
 
-struct Wait {
-  id: Int,
-  next: Int,
+pub fn is_coroutine(plan: Plan, source: Int) -> Bool {
+  plan.frames.contains(source) || plan.generators.contains(source)
 }
 
-fn queued(w: Wait) -> String {
-  "pc" + w.id.to_string() + " == -" + w.next.to_string()
-}
-
-fn resume(w: Wait) -> String {
-  "pc" + w.id.to_string() + " = " + w.next.to_string() + "; progress = true; "
-}
-
-fn suspend(f: Frame, init: String) -> (Frame, Wait) {
-  let next = f.next + 1
-  let id = f.id.to_string()
-  let body = f.body + init + " pc" + id + " = -" + next.to_string() + "; }; if pc" + id + " == " + next.to_string() + " { "
-  (Frame { next, body, ..f }, Wait { id: f.id, next })
-}
-
-fn unwind(f: Frame, error: String) -> String {
-  let mut out = ""
-  let mut k = f.cleanup.len()
-  while k > 0 {
-    k -= 1
-    let (flag, err, body) = f.cleanup[k]
-    let condition = if err { error } else { "true" }
-    out += "if " + flag + " { " + flag + " = false; if " + condition + " { " + body + " } }; "
-  }
-  out
-}
-
-// The checked package the machine reads: the entry file's arena, the type
-// of every expression by span and the functions by name.
-struct Source {
-  arena: Array[ast.Expr],
-  file: Int,
-  types: Map[Int, types.Ty],
-  functions: Map[String, resolve.FnSig],
-}
-
-struct Machine {
-  slots: String,
-  slot_types: Array[String],
-  may_trap: Bool,
-  frames: Array[String],
-  cleanup: Array[String],
-  // One past the last frame of each subtree: IDs are preorder.
-  ends: Array[Int],
-  // Every String an Err can carry: the scheduler's, the literal arguments
-  // of Err and, once an Err takes a name, every literal.
-  texts: Array[String],
-  literals: Array[String],
-  named_error: Bool,
-  computed_text: Bool,
-  groups: String,
-  io: String,
-  blocked: String,
-  sends: Array[(String, Wait, String, String)],
-  receives: Array[(String, Wait, String)],
-  timers: String,
-  capacities: Map[String, Int],
-}
-
-fn type_at(src: Source, id: Int) -> Option[types.Ty] {
-  let s = src.arena[id].span
-  src.types.get(resolve.span_key(src.file, s.start, s.end))
-}
-
-fn kind(src: Source, id: Int) -> Option[ast.ExprKind] {
-  match src.arena[id].kind {
-    ast.Syntax.Expr(k) => Some(k),
-    _ => None,
-  }
-}
-
-// The subexpressions of a node, without its type annotations (explicit
-// type arguments such as `Channel.new[Int](2)` and `let` types).
-fn children(src: Source, id: Int) -> Array[Int] {
+// Preorder nodes below `root`, without entering closures: their awaits
+// belong to the closure.
+pub fn nodes(arena: Array[ast.Expr], root: Int) -> Array[Int] {
   let mut out: Array[Int] = []
-  for c in src.arena[id].children {
-    match src.arena[c].kind {
-      ast.Syntax.Annotation(_) => {},
-      _ => {
-        out = out.push(c)
-      },
-    }
-  }
-  out
-}
-
-pub fn initial(t: types.Ty) -> Option[String] {
-  match t {
-    types.Ty.TyUnit => Some("()"),
-    types.Ty.TyInt => Some("0"),
-    types.Ty.TyBool => Some("false"),
-    types.Ty.TyString => Some("\"\""),
-    types.Ty.TyResult(x, e) => {
-      if e != types.Ty.TyString {
-        return None
-      }
-      Some("Ok(" + initial(x)? + ")")
-    },
-    types.Ty.TyOption(x) => {
-      initial(x)?
-      Some("None")
-    },
-    types.Ty.TyArray(x) => {
-      initial(x)?
-      Some("[]")
-    },
-    types.Ty.TyNamed(n, ts) => {
-      if n != types.TUPLE || ts.len() != 2 {
-        return None
-      }
-      Some("(" + initial(ts[0])? + ", " + initial(ts[1])? + ")")
-    },
-    _ => None,
-  }
-}
-
-fn slot(m: Machine, t: types.Ty) -> Option[(Machine, String)] {
-  // Bound specialization and pairwise handoff tests, including repeated
-  // instantiations of the same source function.
-  if m.slot_types.len() >= 128 {
-    return None
-  }
-  let name = "slot" + m.slot_types.len().to_string()
-  let text = types.show(t)
-  let slots = m.slots + "let mut " + name + ": " + text + " = " + initial(t)? + ";\n"
-  Some((Machine { slot_types: m.slot_types.push(text), slots, ..m }, name))
-}
-
-fn frame(m: Machine, t: types.Ty) -> Option[(Machine, Frame)] {
-  let id = m.frames.len()
-  if id >= 32 {
-    return None
-  }
-  let start = if id == 0 { 1 } else { 0 }
-  let n = id.to_string()
-  let slots = m.slots + "let mut pc" + n + " = " + start.to_string() + "; let mut result" + n + ": " + types.show(t) + " = " + initial(t)? + ";\n"
-  let next = Machine { frames: m.frames.push(""), cleanup: m.cleanup.push(""), ends: m.ends.push(id + 1), slots, ..m }
-  Some((next, Frame { id, next: 1, env: Map.new(), body: "if pc" + n + " == 1 { ", cleanup: [] }))
-}
-
-fn is_result(t: types.Ty) -> Bool {
-  match t {
-    types.Ty.TyResult(_, _) => true,
-    _ => false,
-  }
-}
-
-fn finish(m: Machine, f: Frame, value: String, t: types.Ty) -> (Machine, Int) {
-  let id = f.id
-  let n = id.to_string()
-  let error = if is_result(t) { "match result" + n + " { Err(_) => true, Ok(_) => false }" } else { "false" }
-  let text = f.body + " result" + n + " = " + value + "; pc" + n + " = -1; " + unwind(f, error) + " progress = true; }\n"
-  (Machine { cleanup: ir.updated(m.cleanup, id, unwind(f, "true")), ends: ir.updated(m.ends, id, m.frames.len()), frames: ir.updated(m.frames, id, text), ..m }, id)
-}
-
-// Whether any node below `id` satisfies `test`.
-fn any(src: Source, id: Int, test: fn(ast.Expr) -> Bool) -> Bool {
-  let mut stack = [id]
-  while !stack.is_empty() {
-    let last = stack.len() - 1
-    let e = src.arena[stack[last]]
-    stack = stack[0..<last]
-    if test(e) {
-      return true
-    }
-    stack = stack.concat(e.children)
-  }
-  false
-}
-
-// Every node below `id`.
-fn nodes(src: Source, id: Int) -> Array[Int] {
-  let mut out: Array[Int] = []
-  let mut stack = [id]
+  let mut stack = [root]
   while !stack.is_empty() {
     let last = stack.len() - 1
     let n = stack[last]
     stack = stack[0..<last]
     out = out.push(n)
-    stack = stack.concat(src.arena[n].children)
+    if let Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) = arena[n].kind { continue }
+    let cs = arena[n].children
+    let mut k = cs.len()
+    while k > 0 {
+      k -= 1
+      stack = stack.push(cs[k])
+    }
   }
   out
 }
 
-fn is_trapping(e: ast.Expr) -> Bool {
-  match e.kind {
-    ast.Syntax.Expr(ast.ExprKind.Binary(_)) => true,
-    ast.Syntax.Expr(ast.ExprKind.Index) => true,
+// Value children, without type annotations such as `Channel.new[Int]`.
+pub fn values(arena: Array[ast.Expr], id: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for c in arena[id].children {
+    if let Syntax.Annotation(_) = arena[c].kind { continue }
+    out = out.push(c)
+  }
+  out
+}
+
+// The task arguments of a combinator call.
+pub fn tasks(arena: Array[ast.Expr], call: Int, name: String) -> Array[Int] {
+  let args = values(arena, call)
+  if name == "Task.sleep" {
+    return []
+  }
+  if name == "Task.timeout" {
+    return if args.len() == 2 { [args[1]] } else { [] }
+  }
+  if name == "Task.join" && args.len() == 1 {
+    if arena[args[0]].kind == Syntax.Expr(ExprKind.Array) {
+      return values(arena, args[0])
+    }
+  }
+  args
+}
+
+// The async functions a task expression can start. A method is matched by
+// name: dispatch on a type parameter resolves only per instance.
+fn callees(p: hir.Package, file: Int, arena: Array[ast.Expr], id: Int) -> Array[Int] {
+  match arena[id].kind {
+    Syntax.Expr(ExprKind.Call(n)) => {
+      let target = p.defs.get(hir.key(hir.span(file, n.span)))
+      match p.by_decl.get(target.unwrap_or(-1)) {
+        Some(i) => if p.functions[i].asynchronous { [i] } else { [] },
+        None => [],
+      }
+    },
+    Syntax.Expr(ExprKind.Method(n)) => {
+      let mut out: Array[Int] = []
+      for m in p.methods {
+        if m.member == n.text && p.functions[m.source].asynchronous && !out.contains(m.source) {
+          out = out.push(m.source)
+        }
+      }
+      out
+    },
+    _ => [],
+  }
+}
+
+pub fn is_generator(f: resolve.FnSig) -> Bool {
+  let mut marked = false
+  for a in f.function.attributes { if a.name.text == "generator" { marked = true } }
+  if !marked {
+    return false
+  }
+  match f.result {
+    types.Ty.TyIter(_) => !f.asynchronous,
     _ => false,
   }
 }
 
-fn function(start: Machine, src: Source, fun: ast.Function, args: Array[String]) -> Option[(Machine, Int)] {
-  let sig = fun.signature
-  if fun.measure.is_some() || !sig.asynchronous || !sig.generics.is_empty() || sig.params.iter().any(fn(p: ast.Param) { p.borrowed }) || !fun.preconditions.is_empty() || !fun.postconditions.is_empty() || args.len() != sig.params.len() {
-    return None
-  }
-  let mut m = start
-  // In this closed subset only checked arithmetic and indexing can raise
-  // a guest trap. Generated queue indices are in bounds.
-  if any(src, fun.body, is_trapping) {
-    m = Machine { may_trap: true, ..m }
-  }
-  for n in nodes(src, fun.body) {
-    match kind(src, n) {
-      Some(ast.ExprKind.Lit(lexer.Literal.Text(text))) => {
-        m = Machine { literals: m.literals.push(text), ..m }
-      },
-      Some(ast.ExprKind.Call(name)) => {
-        if name.text == "Err" {
-          let first = children(src, n).get(0)
-          let literal = match first {
-            Some(a) => match kind(src, a) {
-              Some(ast.ExprKind.Lit(lexer.Literal.Text(text))) => Some(text),
-              _ => None,
-            },
-            None => None,
+pub fn plan(p: hir.Package) -> Plan {
+  let mut awaits: Array[(Int, Array[Int])] = []
+  let mut children: Set[Int] = Set.new()
+  let mut suspends: Set[Int] = Set.new()
+  let mut generators: Set[Int] = Set.new()
+  for i in 0..<p.functions.len() {
+    let f = p.functions[i]
+    if is_generator(f) {
+      generators = generators.insert(i)
+    }
+    if !f.asynchronous { continue }
+    let file = f.decl.file
+    let arena = match p.arenas.get(file) {
+      Some(a) => a,
+      None => continue,
+    }
+    let mut targets: Array[Int] = []
+    for n in nodes(arena, f.function.body) {
+      if arena[n].kind != Syntax.Expr(ExprKind.Unary("await")) { continue }
+      let child = arena[n].children[0]
+      match arena[child].kind {
+        Syntax.Expr(ExprKind.Call(name)) if TASKS.contains(name.text) => {
+          suspends = suspends.insert(i)
+          for t in tasks(arena, child, name.text) {
+            for c in callees(p, file, arena, t) { children = children.insert(c) }
           }
-          m = match literal {
-            Some(text) => Machine { texts: m.texts.push(text), ..m },
-            None => Machine { named_error: true, ..m },
+        },
+        _ => {
+          for c in callees(p, file, arena, child) {
+            if !targets.contains(c) { targets = targets.push(c) }
           }
+        },
+      }
+    }
+    awaits = awaits.push((i, targets))
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (i, cs) in awaits {
+      if suspends.contains(i) { continue }
+      let mut hit = false
+      for c in cs {
+        if suspends.contains(c) { hit = true }
+      }
+      if hit {
+        suspends = suspends.insert(i)
+        changed = true
+      }
+    }
+  }
+  let mut quiet = children
+  changed = true
+  while changed {
+    changed = false
+    for (i, cs) in awaits {
+      if !quiet.contains(i) { continue }
+      for c in cs {
+        if !quiet.contains(c) {
+          quiet = quiet.insert(c)
+          changed = true
         }
-      },
-      Some(ast.ExprKind.Binary(_)) => {
-        if type_at(src, n) == Some(types.Ty.TyString) {
-          m = Machine { computed_text: true, ..m }
-        }
-      },
+      }
+    }
+  }
+  let mut frames = suspends
+  for i in quiet { frames = frames.insert(i) }
+  Plan { suspends, quiet, frames, generators }
+}
+
+// Binding names for the saved-state report, by binding key.
+pub fn names(p: hir.Package, f: resolve.FnSig) -> Map[Int, String] {
+  let file = f.decl.file
+  let mut out: Map[Int, String] = Map.new()
+  for a in f.function.signature.params {
+    out = out.insert(hir.key(hir.span(file, a.name.span)), a.name.text)
+  }
+  let arena = match p.arenas.get(file) {
+    Some(a) => a,
+    None => return out,
+  }
+  for n in nodes(arena, f.function.body) {
+    match arena[n].kind {
+      Syntax.Stmt(Statement.Let(name, _, _)) => { out = out.insert(hir.key(hir.span(file, name.span)), name.text) },
+      Syntax.Pat(ast.Pattern.Bind(name)) => { out = out.insert(hir.key(hir.span(file, name.span)), name.text) },
       _ => {},
     }
   }
-  let t = src.functions.get(sig.name.text)?.result
-  let (m1, f0) = frame(m, t)?
-  m = m1
-  let mut f = f0
-  for (i, p) in sig.params.iter().enumerate() {
-    f = Frame { env: f.env.insert(p.name.text, args[i]), ..f }
-  }
-  match kind(src, fun.body) {
-    Some(ast.ExprKind.Block) => {},
-    _ => return None,
-  }
-  let items = children(src, fun.body)
-  let mut tail: Option[Int] = None
-  for (k, s) in items.iter().enumerate() {
-    let stmt = match src.arena[s].kind {
-      ast.Syntax.Stmt(st) => st,
-      _ => {
-        if k + 1 == items.len() {
-          tail = Some(s)
-          continue
-        }
-        return None
-      },
-    }
-    let cs = children(src, s)
-    match stmt {
-      ast.Statement.Let(name, borrowed, mutable) => {
-        if borrowed || mutable || cs.is_empty() {
-          return None
-        }
-        let value = cs[cs.len() - 1]
-        let bound = match channel(m, src, value) {
-          Some((m2, q)) => {
-            m = m2
-            q
-          },
-          None => {
-            let (m2, f2, val) = expr(m, src, f, value)?
-            let (m3, slot_name) = slot(m2, type_at(src, value)?)?
-            m = m3
-            f = Frame { body: f2.body + slot_name + " = " + val + "; ", ..f2 }
-            slot_name
-          },
-        }
-        f = Frame { env: f.env.insert(name.text, bound), ..f }
-      },
-      ast.Statement.Discard => {
-        let e = cs[0]
-        let deferred = match kind(src, e) {
-          Some(ast.ExprKind.Unary(op)) => {
-            if op == "defer" || op == "errdefer" { Some(op) } else { None }
-          },
-          _ => None,
-        }
-        match deferred {
-          Some(op) => {
-            let (m2, flag) = slot(m, types.Ty.TyBool)?
-            m = m2
-            let block = children(src, e)[0]
-            match kind(src, block) {
-              Some(ast.ExprKind.Block) => {},
-              _ => return None,
-            }
-            let mut text = ""
-            for item in children(src, block) {
-              let inner = match src.arena[item].kind {
-                ast.Syntax.Stmt(ast.Statement.Discard) => children(src, item)[0],
-                ast.Syntax.Stmt(_) => return None,
-                _ => item,
-              }
-              text += pure(src, f.env, inner)? + "; "
-            }
-            f = Frame { body: f.body + flag + " = true; ", cleanup: f.cleanup.push((flag, op == "errdefer", text)), ..f }
-          },
-          None => {
-            let (m2, f2, val) = expr(m, src, f, e)?
-            m = m2
-            f = f2
-            // An awaited value already sits in its slot. A bare name is no
-            // effect and no trap (ADR 0122).
-            if !val.chars().all(fn(c: Char) { c.is_ascii_alphanumeric() }) {
-              f = Frame { body: f.body + val + "; ", ..f }
-            }
-          },
-        }
-      },
-      _ => return None,
-    }
-  }
-  let value = match tail {
-    Some(e) => {
-      let (m2, f2, val) = expr(m, src, f, e)?
-      m = m2
-      f = f2
-      val
-    },
-    None => "()",
-  }
-  Some(finish(m, f, value, t))
+  out
 }
 
-fn channel(m: Machine, src: Source, e: Int) -> Option[(Machine, String)] {
-  match kind(src, e) {
-    Some(ast.ExprKind.Try) => {},
-    _ => return None,
-  }
-  let a = children(src, e)[0]
-  match kind(src, a) {
-    Some(ast.ExprKind.Unary(op)) => {
-      if op != "await" {
-        return None
-      }
+// ---- dead parameters -------------------------------------------------------
+
+fn exit_edges(t: ir.Exit) -> Array[(ir.Edge, Bool)] {
+  match t {
+    ir.Exit.Jump(e) => [(e, false)],
+    ir.Exit.TailJump(e) => [(e, false)],
+    ir.Exit.Branch(_, a, b) => [(a, false), (b, false)],
+    ir.Exit.Switch(_, cases, default) => {
+      let mut out: Array[(ir.Edge, Bool)] = []
+      for c in cases { out = out.push((c.edge, true)) }
+      if let Some(d) = default { out = out.push((d, false)) }
+      out
     },
-    _ => return None,
+    _ => [],
   }
-  let call = children(src, a)[0]
-  match kind(src, call) {
-    Some(ast.ExprKind.Call(n)) => {
-      if n.text != "Channel.new" {
-        return None
-      }
-    },
-    _ => return None,
+}
+
+fn exit_uses(t: ir.Exit) -> Array[Int] {
+  match t {
+    ir.Exit.Return(v) => [v],
+    ir.Exit.Branch(c, _, _) => [c],
+    ir.Exit.Switch(v, _, _) => [v],
+    _ => [],
   }
-  let cap = match kind(src, children(src, call)[0]) {
-    Some(ast.ExprKind.Lit(lexer.Literal.Int(n))) => n,
-    _ => return None,
-  }
-  if cap < 1 || cap > 1024 {
+}
+
+fn pack(i: ir.Instruction, frame: ir.Ty) -> Option[(Int, Array[Int])] {
+  if i.result.ty != frame {
     return None
   }
-  let payload = match type_at(src, e)? {
-    types.Ty.TyNamed(n, ts) => {
-      if n != "Channel" || ts.len() != 1 {
-        return None
-      }
-      ts[0]
-    },
-    _ => return None,
+  match i.op {
+    ir.Op.Variant(tag, vs) if tag >= FIRST => Some((tag - FIRST, vs)),
+    _ => None,
   }
-  let q = "queue" + m.capacities.len().to_string()
-  let one = initial(payload)?
-  let mut values: Array[String] = []
-  for _ in 0..<cap {
-    values = values.push(one)
-  }
-  let slots = m.slots + "let mut " + q + ": Array[" + types.show(payload) + "] = [" + values.join(",") + "]; let mut " + q + "head = 0; let mut " + q + "len = 0; let mut " + q + "closed = false;\n"
-  Some((Machine { slots, capacities: m.capacities.insert(q, cap), ..m }, q))
 }
 
-fn is_wrapper(name: String) -> Bool {
-  name == "println" || name == "print" || name == "Ok" || name == "Some" || name == "Err"
+fn keep_args(e: ir.Edge, offset: Int, kept: Array[Bool]) -> ir.Edge {
+  let mut args: Array[Int] = []
+  for j in 0..<e.args.len() {
+    if kept[offset + j] { args = args.push(e.args[j]) }
+  }
+  ir.Edge { args, ..e }
 }
 
-fn expr(m: Machine, src: Source, f: Frame, e: Int) -> Option[(Machine, Frame, String)] {
-  match kind(src, e) {
-    Some(ast.ExprKind.Block) => {
-      // A reordered await binds operands in source order. Slots survive
-      // suspension, but the block's bindings must not escape its scope.
-      let items = children(src, e)
-      let tail = items.last()?
-      let mut machine = m
-      let mut frame = f
-      for id in items[0..<items.len() - 1] {
-        let name = match src.arena[id].kind {
-          ast.Syntax.Stmt(ast.Statement.Let(n, false, false)) => n,
-          _ => return None,
-        }
-        let value = children(src, id).last()?
-        let (next, state, text) = expr(machine, src, frame, value)?
-        let (allocated, dst) = slot(next, type_at(src, value)?)?
-        machine = allocated
-        frame = Frame { env: state.env.insert(name.text, dst), body: state.body + dst + " = " + text + "; ", ..state }
-      }
-      let (next, state, text) = expr(machine, src, frame, tail)?
-      return Some((next, Frame { env: f.env, ..state }, text))
-    },
-    Some(ast.ExprKind.Unary(op)) => {
-      if op == "await" {
-        let t = type_at(src, e)?
-        let (m2, dst) = slot(m, t)?
-        let (m3, f3) = task(m2, src, f, children(src, e)[0], t, dst)?
-        return Some((m3, f3, dst))
-      }
-    },
-    Some(ast.ExprKind.Call(n)) => {
-      let args = children(src, e)
-      if is_wrapper(n.text) && args.len() == 1 {
-        let (m2, f2, inner) = expr(m, src, f, args[0])?
-        return Some((m2, f2, n.text + "(" + inner + ")"))
-      }
-    },
-    Some(ast.ExprKind.Try) => {
-      let (m2, f2, source) = expr(m, src, f, children(src, e)[0])?
-      let (m3, dst) = slot(m2, type_at(src, e)?)?
-      let id = f2.id.to_string()
-      let body = f2.body + "match " + source + " { Ok(x) => { " + dst + " = x }, Err(e) => { result" + id + " = Err(e); pc" + id + " = -1; " + unwind(f2, "true") + " progress = true } }; }; if pc" + id + " == " + f2.next.to_string() + " { "
-      return Some((m3, Frame { body, ..f2 }, dst))
-    },
-    _ => {},
+// Remove block parameters whose values reach no real use. Arguments are
+// only forwarded, and a pack `Variant(FIRST + k, vs)` of `frame` forwards
+// `vs[j]` to parameter j of `resumes[k]`, which the dispatch switch binds
+// from the payload of state k. Parameters of `fixed` blocks and every other
+// switch payload stay. Returns the function and, per state, the kept
+// payload positions, in order.
+pub fn prune(f: ir.Function, frame: ir.Ty, resumes: Array[Int], payloads: Array[Int], fixed: Set[Int]) -> (ir.Function, Array[Array[Int]]) {
+  let blocks = f.blocks
+  let mut resume_of: Map[Int, Int] = Map.new()
+  for (k, b) in resumes.iter().enumerate() { resume_of = resume_of.insert(b, k) }
+  // Payload parameters of user switches and protected blocks stay.
+  let mut keep: Set[Int] = Set.new()
+  for b in fixed {
+    for d in blocks[b].params { keep = keep.insert(d.id) }
   }
-  Some((m, f, pure(src, f.env, e)?))
-}
-
-fn spawn(m: Machine, src: Source, env: Map[String, String], e: Int, t: types.Ty) -> Option[(Machine, Int)] {
-  let n = match kind(src, e) {
-    Some(ast.ExprKind.Call(n)) => n,
-    _ => return None,
-  }
-  let args = children(src, e)
-  if let Some(sig) = src.functions.get(n.text) {
-    let mut values: Array[String] = []
-    for a in args {
-      values = values.push(operand(src, env, a)?)
+  let mut forward: Array[(Int, Int)] = []
+  let mut useful: Set[Int] = Set.new()
+  for b in blocks {
+    for i in b.instructions {
+      match pack(i, frame) {
+        Some((k, vs)) => {
+          let target = blocks[resumes[k]]
+          for j in 0..<vs.len() { forward = forward.push((vs[j], target.params[j].id)) }
+        },
+        None => {
+          for v in verify.operands(i.op) { useful = useful.insert(v) }
+        },
+      }
     }
-    return function(m, src, sig.function, values)
+    if let Some(t) = b.terminator {
+      for v in exit_uses(t.kind) { useful = useful.insert(v) }
+      for (e, case) in exit_edges(t.kind) {
+        let target = blocks[e.target]
+        let offset = if case { target.params.len() - e.args.len() } else { 0 }
+        if case && !resume_of.contains_key(e.target) {
+          for j in 0..<offset { keep = keep.insert(target.params[j].id) }
+        }
+        for j in 0..<e.args.len() { forward = forward.push((e.args[j], target.params[offset + j].id)) }
+      }
+    }
   }
-  if !["Channel.send", "Channel.recv", "Channel.close", "Task.sleep", "Task.join", "Task.zip", "Task.select", "Task.timeout"].contains(n.text) {
-    return None
+  for v in keep { useful = useful.insert(v) }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (from, to) in forward {
+      if useful.contains(to) && !useful.contains(from) {
+        useful = useful.insert(from)
+        changed = true
+      }
+    }
   }
-  let (m1, child0) = frame(m, t)?
-  let child = Frame { env, ..child0 }
-  let (m2, dst) = slot(m1, t)?
-  let (m3, done) = task(m2, src, child, e, t, dst)?
-  Some(finish(m3, done, dst, t))
+  let mut kept_of: Array[Array[Bool]] = []
+  for b in blocks {
+    let mut keep: Array[Bool] = []
+    for d in b.params { keep = keep.push(useful.contains(d.id)) }
+    kept_of = kept_of.push(keep)
+  }
+  let mut out: Array[ir.Block] = []
+  for b in blocks {
+    let mut params: Array[ir.Definition] = []
+    for d in b.params {
+      if useful.contains(d.id) { params = params.push(d) }
+    }
+    let mut instructions: Array[ir.Instruction] = []
+    for i in b.instructions {
+      match pack(i, frame) {
+        Some((k, vs)) => {
+          let kept = kept_of[resumes[k]]
+          let mut args: Array[Int] = []
+          for j in 0..<vs.len() {
+            if kept[j] { args = args.push(vs[j]) }
+          }
+          instructions = instructions.push(ir.Instruction { op: ir.Op.Variant(FIRST + k, args), ..i })
+        },
+        None => { instructions = instructions.push(i) },
+      }
+    }
+    let terminator = match b.terminator {
+      Some(t) => {
+        let edge = fn(e: ir.Edge, case: Bool) {
+          let target = blocks[e.target]
+          let offset = if case { target.params.len() - e.args.len() } else { 0 }
+          keep_args(e, offset, kept_of[e.target])
+        }
+        let kind = match t.kind {
+          ir.Exit.Jump(e) => ir.Exit.Jump(edge(e, false)),
+          ir.Exit.TailJump(e) => ir.Exit.TailJump(edge(e, false)),
+          ir.Exit.Branch(c, a, x) => ir.Exit.Branch(c, edge(a, false), edge(x, false)),
+          ir.Exit.Switch(v, cases, default) => {
+            let mut cs: Array[ir.SwitchCase] = []
+            for c in cases { cs = cs.push(ir.SwitchCase { edge: edge(c.edge, true), ..c }) }
+            ir.Exit.Switch(v, cs, match default { Some(d) => Some(edge(d, false)), None => None })
+          },
+          other => other,
+        }
+        Some(ir.Terminator { kind, ..t })
+      },
+      None => None,
+    }
+    out = out.push(ir.Block { params, instructions, terminator, ..b })
+  }
+  let mut kept: Array[Array[Int]] = []
+  for k in 0..<resumes.len() {
+    let flags = kept_of[resumes[k]]
+    let mut positions: Array[Int] = []
+    for j in 0..<payloads[k] {
+      if flags[j] { positions = positions.push(j) }
+    }
+    kept = kept.push(positions)
+  }
+  (ir.Function { blocks: out, ..f }, kept)
 }
 
-// Subtrees occupy contiguous slot ranges. Post-order in argument order: a
-// child before its parent, an earlier sibling before a later one.
-fn order(m: Machine, id: Int) -> Array[Int] {
+// ---- temporaries across suspensions ----------------------------------------
+//
+// Lowering carries every binding through a resume edge, but an expression
+// temporary such as the left operand of `x + await f()` is only an SSA
+// value. On the virtual graph where each pack of state k flows into its
+// resume block the function is valid SSA; on the real graph the resume
+// block hangs off the dispatch switch instead. Rebuild SSA for each value
+// used outside its dominance region (Braun et al., on demand): a resume
+// block receives the value as a new payload field filled by every pack of
+// its state, and a merge block receives it as a parameter.
+
+fn successors(b: ir.Block) -> Array[Int] {
   let mut out: Array[Int] = []
-  let mut child = id + 1
-  while child < m.ends[id] {
-    out = out.concat(order(m, child))
-    child = m.ends[child]
+  if let Some(t) = b.terminator {
+    for (e, _) in exit_edges(t.kind) {
+      if !out.contains(e.target) { out = out.push(e.target) }
+    }
   }
-  out.push(id)
-}
-
-// Revoke ownership before running cleanup, from the innermost active child
-// back to its parent.
-fn cancel(m: Machine, start: Int, end: Int) -> String {
-  let mut ids: Array[Int] = []
-  let mut root = start
-  while root < end {
-    ids = ids.concat(order(m, root))
-    root = m.ends[root]
-  }
-  let mut out = ""
-  for i in ids {
-    let n = i.to_string()
-    out += "if pc" + n + " != 0 && pc" + n + " != -1 { pc" + n + " = -1; " + m.cleanup[i] + " }; "
+  if let Some(h) = b.unwind {
+    if !out.contains(h) { out = out.push(h) }
   }
   out
 }
 
-fn task(start: Machine, src: Source, f0: Frame, e: Int, t: types.Ty, dst: String) -> Option[(Machine, Frame)] {
-  let n = match kind(src, e) {
-    Some(ast.ExprKind.Call(n)) => n.text,
-    _ => return None,
+fn intersect(idom: Array[Int], number: Array[Int], x: Int, y: Int) -> Int {
+  let mut a = x
+  let mut b = y
+  while a != b {
+    while number[a] < number[b] { a = idom[a] }
+    while number[b] < number[a] { b = idom[b] }
   }
-  let args = children(src, e)
-  let mut m = start
-  let mut f = f0
-  if n == "Channel.send" || n == "Channel.recv" || n == "Channel.close" {
-    let q = pure(src, f.env, args[0])?
-    let cap = m.capacities.get(q)?.to_string()
-    let (f2, wait) = suspend(f, "")
-    f = f2
-    let ready = "claimed = true; " + resume(wait)
-    let body = if n == "Channel.send" {
-      let value = operand(src, f.env, args[1])?
-      "if " + q + "closed { " + dst + " = Err(\"channel closed\"); " + ready + " } else if " + q + "len < " + cap + " { " + q + "[(" + q + "head + " + q + "len) % " + cap + "] = " + value + "; " + q + "len += 1; " + dst + " = Ok(()); " + ready + " }"
-    } else if n == "Channel.recv" {
-      "if " + q + "len > 0 { " + dst + " = Ok(Some(" + q + "[" + q + "head])); " + q + "head = (" + q + "head + 1) % " + cap + "; " + q + "len -= 1; " + ready + " } else if " + q + "closed { " + dst + " = Ok(None); " + ready + " }"
+  a
+}
+
+// Immediate dominators by the Cooper-Harvey-Kennedy iteration; -1 marks an
+// unreachable block.
+pub fn dominators(succ: Array[Array[Int]]) -> Array[Int] {
+  let n = succ.len()
+  let mut seen: Array[Bool] = []
+  let mut number: Array[Int] = []
+  let mut idom: Array[Int] = []
+  let mut preds: Array[Array[Int]] = []
+  for _ in 0..<n {
+    seen = seen.push(false)
+    number = number.push(-1)
+    idom = idom.push(-1)
+    preds = preds.push([])
+  }
+  let mut post: Array[Int] = []
+  let mut stack: Array[(Int, Int)] = [(0, 0)]
+  seen[0] = true
+  while !stack.is_empty() {
+    let top = stack.len() - 1
+    let (b, i) = stack[top]
+    if i < succ[b].len() {
+      stack[top] = (b, i + 1)
+      let c = succ[b][i]
+      if !seen[c] {
+        seen[c] = true
+        stack = stack.push((c, 0))
+      }
     } else {
-      q + "closed = true; " + dst + " = Ok(()); " + ready
+      post = post.push(b)
+      stack = stack[0..<top]
     }
-    m = Machine { io: m.io + "if !claimed && " + queued(wait) + " { " + body + " }\n", blocked: m.blocked + "if " + queued(wait) + " { " + dst + " = Err(\"deadlock: every task is waiting on a channel or lock\"); " + resume(wait) + " }\n", ..m }
-    if n == "Channel.send" {
-      m = Machine { sends: m.sends.push((q, wait, dst, operand(src, f.env, args[1])?)), ..m }
-    } else if n == "Channel.recv" {
-      m = Machine { receives: m.receives.push((q, wait, dst)), ..m }
-    }
-    return Some((m, f))
   }
-  if n == "Task.join" || n == "Task.zip" || n == "Task.select" {
-    let args = if n == "Task.join" && args.len() == 1 && kind(src, args[0]) == Some(ast.ExprKind.Array) { children(src, args[0]) } else { args }
-    let mut ids: Array[Int] = []
-    let mut init = ""
-    for (index, a) in args.iter().enumerate() {
-      let item = match t {
-        types.Ty.TyArray(x) => x,
-        types.Ty.TyNamed(_, ts) => ts.get(if n == "Task.zip" { index } else { 1 })?,
-        _ => return None,
-      }
-      let (m2, id) = spawn(m, src, f.env, a, item)?
-      m = m2
-      init += "pc" + id.to_string() + " = 1; "
-      ids = ids.push(id)
-    }
-    let (f2, wait) = suspend(f, init)
-    f = f2
-    let ready = resume(wait)
-    if n != "Task.select" {
-      let mut done: Array[String] = []
-      let mut values: Array[String] = []
-      for i in ids {
-        done = done.push("pc" + i.to_string() + " == -1")
-        values = values.push("result" + i.to_string())
-      }
-      let result = if n == "Task.zip" { "(" + values.join(",") + ")" } else { "[" + values.join(",") + "]" }
-      m = Machine { groups: m.groups + "if " + queued(wait) + " && " + done.join(" && ") + " { " + dst + " = " + result + "; " + ready + " }\n", ..m }
-    } else {
-      let revoke = cancel(m, ids[0], m.frames.len())
-      for (index, i) in ids.iter().enumerate() {
-        m = Machine { groups: m.groups + "if " + queued(wait) + " && pc" + i.to_string() + " == -1 { " + dst + " = (" + index.to_string() + ", result" + i.to_string() + "); " + ready + " " + revoke + " }\n", ..m }
-      }
-    }
-    return Some((m, f))
+  for i in 0..<post.len() { number[post[i]] = i }
+  for b in 0..<n {
+    for c in succ[b] { preds[c] = preds[c].push(b) }
   }
-  if n == "Task.timeout" || n == "Task.sleep" {
-    let ms = match kind(src, args[0]) {
-      Some(ast.ExprKind.Lit(lexer.Literal.Int(x))) => x,
-      _ => return None,
-    }
-    if ms < 0 || ms > 600000 {
-      return None
-    }
-    let (m1, deadline) = slot(m, types.Ty.TyInt)?
-    m = m1
-    let mut init = deadline + " = now + " + ms.to_string() + "; "
-    let mut expired = "Ok(())"
-    let mut revoke = ""
-    let mut child: Option[Int] = None
-    if n == "Task.timeout" {
-      let x = match t {
-        types.Ty.TyResult(x, _) => x,
-        _ => return None,
+  idom[0] = 0
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut j = post.len()
+    while j > 0 {
+      j -= 1
+      let b = post[j]
+      if b == 0 { continue }
+      let mut best = -1
+      for q in preds[b] {
+        if idom[q] < 0 { continue }
+        best = if best < 0 { q } else { intersect(idom, number, q, best) }
       }
-      let (m2, i) = spawn(m, src, f.env, args[1], x)?
-      m = m2
-      if ms > 0 {
-        init += "pc" + i.to_string() + " = 1; "
+      if best != idom[b] {
+        idom[b] = best
+        changed = true
       }
-      revoke = cancel(m, i, m.frames.len())
-      expired = "Err(\"timeout\")"
-      child = Some(i)
     }
-    let (f2, wait) = suspend(f, init)
-    f = f2
-    let ready = resume(wait)
-    if let Some(i) = child {
-      m = Machine { groups: m.groups + "if " + queued(wait) + " && pc" + i.to_string() + " == -1 { " + dst + " = Ok(result" + i.to_string() + "); " + ready + " }\n", ..m }
-    }
-    m = Machine { groups: m.groups + "if " + queued(wait) + " && now >= " + deadline + " { " + revoke + " " + dst + " = " + expired + "; " + ready + " }\n", timers: m.timers + "if " + queued(wait) + " && " + deadline + " < wake { wake = " + deadline + "; }\n", ..m }
-    return Some((m, f))
   }
-  let (m2, id) = spawn(m, src, f.env, e, t)?
-  m = m2
-  let (f2, wait) = suspend(f, "pc" + id.to_string() + " = 1; ")
-  m = Machine { groups: m.groups + "if " + queued(wait) + " && pc" + id.to_string() + " == -1 { " + dst + " = result" + id.to_string() + "; " + resume(wait) + " }\n", ..m }
-  Some((m, f2))
+  idom
 }
 
-fn char_count(s: String) -> Int {
-  s.chars().count()
-}
-
-fn byte_count(s: String) -> Int {
-  let mut n = 0
-  for c in s.chars() {
-    let x = c.to_int()
-    n += if x < 0x80 { 1 } else if x < 0x800 { 2 } else if x < 0x10000 { 3 } else { 4 }
+fn dominates(idom: Array[Int], a: Int, b: Int) -> Bool {
+  if idom[b] < 0 {
+    return true
   }
-  n
-}
-
-// Byte order, as Rust sorts a `Vec<String>`.
-fn sorted_unique(xs: Array[String]) -> Array[String] {
-  let sorted = xs.sort_by_key(fn(s: String) { s })
-  let mut out: Array[String] = []
-  for s in sorted {
-    if out.is_empty() || out[out.len() - 1] != s {
-      out = out.push(s)
+  let mut x = b
+  while true {
+    if x == a {
+      return true
     }
+    if x == 0 {
+      return false
+    }
+    x = idom[x]
   }
+  false
+}
+
+fn exit_values(t: ir.Exit) -> Array[Int] {
+  let mut out = exit_uses(t)
+  for (e, _) in exit_edges(t) { out = out.concat(e.args) }
   out
 }
 
-// Messages main can fail with, indexed by exit code - 1 (ADR 0114). A Core
-// trap carries static text and Core cannot compare strings, so each
-// candidate must differ in (byte_len, len).
-fn exits(m: Machine, result: types.Ty) -> Option[Array[String]] {
-  match result {
-    types.Ty.TyResult(_, _) => {
-      if m.computed_text {
-        return None
-      }
-      let mut texts = m.texts
-      if m.named_error {
-        texts = texts.concat(m.literals)
-      }
-      let unique = sorted_unique(texts)
-      let mut sizes: Set[String] = Set.new()
-      for t in unique {
-        sizes = sizes.insert(byte_count(t).to_string() + ":" + char_count(t).to_string())
-      }
-      if sizes.len() == unique.len() { Some(unique) } else { None }
+fn add_arg(t: ir.Exit, target: Int, arg: Int) -> ir.Exit {
+  let fix = fn(e: ir.Edge) -> ir.Edge { if e.target == target { ir.Edge { args: e.args.push(arg), ..e } } else { e } }
+  match t {
+    ir.Exit.Jump(e) => ir.Exit.Jump(fix(e)),
+    ir.Exit.TailJump(e) => ir.Exit.TailJump(fix(e)),
+    ir.Exit.Branch(c, a, b) => ir.Exit.Branch(c, fix(a), fix(b)),
+    ir.Exit.Switch(v, cases, d) => {
+      let mut cs: Array[ir.SwitchCase] = []
+      for c in cases { cs = cs.push(ir.SwitchCase { edge: fix(c.edge), ..c }) }
+      ir.Exit.Switch(v, cs, match d { Some(e) => Some(fix(e)), None => None })
     },
-    types.Ty.TyOption(_) => Some(["main returned None"]),
-    _ => Some([]),
+    other => other,
   }
 }
 
-fn render(m: Machine, exit_texts: Array[String]) -> String {
-  // Keep the trap path out of the dispatch CFG. Each helper takes a
-  // snapshot of the frame slots at trap time.
-  let mut helpers = ""
-  let mut traps = ""
-  if m.may_trap {
-    let mut names: Array[String] = []
-    let mut params: Array[String] = []
-    let mut locals = ""
-    for (i, t) in m.slot_types.iter().enumerate() {
-      let name = "slot" + i.to_string()
-      names = names.push(name)
-      params = params.push("arg" + name + ": " + t)
-      locals += "let mut " + name + " = arg" + name + "; "
+struct Fix { blocks: Array[ir.Block], memo: Map[Int, Int], next: Int, payloads: Array[Int], error: String }
+
+struct Look { v: Int, home: Int, ty: ir.Ty, span: ir.Span, preds: Array[Array[Int]], handlers: Set[Int], resume_of: Map[Int, Int], packs: Array[Array[Int]], frame: ir.Ty }
+
+fn at_end(fx: Fix, l: Look, b: Int) -> (Fix, Int) {
+  if b == l.home { (fx, l.v) } else { at_start(fx, l, b) }
+}
+
+fn at_start(initial: Fix, l: Look, b: Int) -> (Fix, Int) {
+  if let Some(w) = initial.memo.get(b) {
+    return (initial, w)
+  }
+  let mut fx = initial
+  let id = fx.next
+  let d = ir.Definition { id, ty: l.ty, span: l.span }
+  if let Some(k) = l.resume_of.get(b) {
+    let mut blocks = fx.blocks
+    let ps = blocks[b].params
+    let at = fx.payloads[k]
+    blocks[b] = ir.Block { params: ps[0..<at].push(d).concat(ps[at..<ps.len()]), ..blocks[b] }
+    let mut payloads = fx.payloads
+    payloads[k] = at + 1
+    fx = Fix { blocks, payloads, memo: fx.memo.insert(b, id), next: id + 1, ..fx }
+    for x in l.packs[k] {
+      let (next, arg) = at_end(fx, l, x)
+      let mut bs = next.blocks
+      let mut is: Array[ir.Instruction] = []
+      for i in bs[x].instructions {
+        is = is.push(match pack(i, l.frame) {
+          Some((j, vs)) if j == k => ir.Instruction { op: ir.Op.Variant(FIRST + k, vs.push(arg)), ..i },
+          _ => i,
+        })
+      }
+      bs[x] = ir.Block { instructions: is, ..bs[x] }
+      fx = Fix { blocks: bs, ..next }
     }
-    let values = names.join(",")
-    // Registrations run last first: register the post-order of the whole
-    // tree backwards.
-    let all = order(m, 0)
-    let mut k = all.len()
-    while k > 0 {
-      k -= 1
-      let id = all[k]
-      let body = m.cleanup[id]
-      if !body.is_empty() {
-        helpers += "fn unwind" + id.to_string() + "(" + params.join(",") + ") effects { Console } { " + locals + " " + body + " }\n"
-        traps += "errdefer { unwind" + id.to_string() + "(" + values + ") }\n"
+    return (fx, id)
+  }
+  let ps = l.preds[b]
+  if b == 0 || l.handlers.contains(b) || ps.is_empty() {
+    return (Fix { error: "a temporary live across a suspension reaches a cleanup", ..fx }, l.v)
+  }
+  if ps.len() == 1 {
+    let (next, w) = at_end(fx, l, ps[0])
+    return (Fix { memo: next.memo.insert(b, w), ..next }, w)
+  }
+  let mut blocks = fx.blocks
+  blocks[b] = ir.Block { params: blocks[b].params.push(d), ..blocks[b] }
+  fx = Fix { blocks, memo: fx.memo.insert(b, id), next: id + 1, ..fx }
+  for q in ps {
+    let (next, arg) = at_end(fx, l, q)
+    let mut bs = next.blocks
+    let t = bs[q].terminator.unwrap()
+    bs[q] = ir.Block { terminator: Some(ir.Terminator { kind: add_arg(t.kind, b, arg), ..t }), ..bs[q] }
+    fx = Fix { blocks: bs, ..next }
+  }
+  (fx, id)
+}
+
+pub fn repair(f: ir.Function, frame: ir.Ty, resumes: Array[Int], payloads: Array[Int]) -> Result[(ir.Function, Array[Int]), String] {
+  let blocks = f.blocks
+  let n = blocks.len()
+  let mut succ: Array[Array[Int]] = []
+  let mut preds: Array[Array[Int]] = []
+  for _ in 0..<n { preds = preds.push([]) }
+  let mut handlers: Set[Int] = Set.new()
+  let mut home: Map[Int, Int] = Map.new()
+  let mut tys: Map[Int, ir.Ty] = Map.new()
+  let mut spans: Map[Int, ir.Span] = Map.new()
+  let mut next = 0
+  for b in 0..<n {
+    let block = blocks[b]
+    succ = succ.push(successors(block))
+    if let Some(h) = block.unwind { handlers = handlers.insert(h) }
+    if let Some(t) = block.terminator {
+      for (e, _) in exit_edges(t.kind) {
+        if !preds[e.target].contains(b) { preds[e.target] = preds[e.target].push(b) }
+      }
+    }
+    for d in block.params {
+      home = home.insert(d.id, b)
+      tys = tys.insert(d.id, d.ty)
+      spans = spans.insert(d.id, d.span)
+      if d.id >= next { next = d.id + 1 }
+    }
+    for i in block.instructions {
+      home = home.insert(i.result.id, b)
+      tys = tys.insert(i.result.id, i.result.ty)
+      spans = spans.insert(i.result.id, i.result.span)
+      if i.result.id >= next { next = i.result.id + 1 }
+    }
+  }
+  let idom = dominators(succ)
+  let mut bad: Array[Int] = []
+  // Blocks that use each value outside its dominance, by dense value id.
+  let mut sites: Array[Array[Int]] = []
+  for _ in 0..<next { sites = sites.push([]) }
+  for b in 0..<n {
+    if b != 0 && idom[b] < 0 { continue }
+    let mut used: Array[Int] = []
+    for i in blocks[b].instructions { used = used.concat(verify.operands(i.op)) }
+    if let Some(t) = blocks[b].terminator { used = used.concat(exit_values(t.kind)) }
+    for v in used {
+      let d = match home.get(v) { Some(d) => d, None => continue }
+      if d == b || dominates(idom, d, b) { continue }
+      if sites[v].is_empty() { bad = bad.push(v) }
+      if !sites[v].contains(b) { sites[v] = sites[v].push(b) }
+    }
+  }
+  if bad.is_empty() {
+    return Ok((f, payloads))
+  }
+  let mut resume_of: Map[Int, Int] = Map.new()
+  for k in 0..<resumes.len() { resume_of = resume_of.insert(resumes[k], k) }
+  let mut packs: Array[Array[Int]] = []
+  for _ in resumes { packs = packs.push([]) }
+  for b in 0..<n {
+    for i in blocks[b].instructions {
+      if let Some((k, _)) = pack(i, frame) {
+        if !packs[k].contains(b) { packs[k] = packs[k].push(b) }
       }
     }
   }
-  // Commit at most one transfer before returning to the runnable phase.
-  let mut direct = ""
-  for (q, send, ack, value) in m.sends {
-    for (source, recv, dst) in m.receives {
-      if q == source && send.id != recv.id {
-        direct += "if !claimed && " + queued(send) + " && " + queued(recv) + " && !" + q + "closed && " + q + "len == 0 { " + dst + " = Ok(Some(" + value + ")); " + ack + " = Ok(()); " + resume(send) + " " + resume(recv) + " claimed = true }\n"
+  let mut fx = Fix { blocks, memo: Map.new(), next, payloads, error: "" }
+  for v in bad {
+    let l = Look { v, home: home.get(v).unwrap(), ty: tys.get(v).unwrap(), span: spans.get(v).unwrap(), preds, handlers, resume_of, packs, frame }
+    fx = Fix { memo: Map.new(), ..fx }
+    for u in sites[v] {
+      let (next, w) = at_start(fx, l, u)
+      let ids: Map[Int, Int] = Map.new().insert(v, w)
+      let mut bs = next.blocks
+      let block = bs[u]
+      let mut is: Array[ir.Instruction] = []
+      for i in block.instructions { is = is.push(ir.Instruction { op: core_opt.operands(ids, i.op), ..i }) }
+      let terminator = match block.terminator {
+        Some(t) => Some(ir.Terminator { kind: core_opt.exit(ids, Map.new(), t.kind), ..t }),
+        None => None,
       }
+      bs[u] = ir.Block { instructions: is, terminator, ..block }
+      fx = Fix { blocks: bs, ..next }
+    }
+    if fx.error != "" {
+      return Err(fx.error)
     }
   }
-  // Exit code k > 0 fails main with exits[k - 1] through the precondition
-  // of shikiexit{k-1}, rewritten after lowering.
-  let code = if exit_texts.is_empty() {
-    "0"
-  } else if exit_texts.len() == 1 && exit_texts[0] == "main returned None" {
-    "match result0 { Some(_) => 0, None => 1 }"
-  } else {
-    let mut chain = ""
-    for (k, t) in exit_texts.iter().enumerate() {
-      chain += "if bytes == " + byte_count(t).to_string() + " && chars == " + char_count(t).to_string() + " { " + (k + 1).to_string() + " } else "
+  Ok((ir.Function { blocks: fx.blocks, ..f }, fx.payloads))
+}
+
+// Core numbers definitions densely; renumber after parameters were removed.
+pub fn renumber(f: ir.Function) -> ir.Function {
+  let mut ids: Map[Int, Int] = Map.new()
+  for b in f.blocks {
+    for d in b.params { ids = ids.insert(d.id, ids.len()) }
+    for i in b.instructions { ids = ids.insert(i.result.id, ids.len()) }
+  }
+  let mut out: Array[ir.Block] = []
+  for b in f.blocks {
+    let mut params: Array[ir.Definition] = []
+    for d in b.params { params = params.push(ir.Definition { id: ids.get(d.id).unwrap(), ..d }) }
+    let mut is: Array[ir.Instruction] = []
+    for i in b.instructions {
+      is = is.push(ir.Instruction { result: ir.Definition { id: ids.get(i.result.id).unwrap(), ..i.result }, op: core_opt.operands(ids, i.op) })
     }
-    "match result0 { Ok(_) => 0, Err(e) => { let bytes = e.byte_len(); let chars = e.len(); " + chain + "{ 0 } } }"
-  }
-  let mut report = ""
-  for k in 0..<exit_texts.len() {
-    helpers += "fn shikiexit" + k.to_string() + "(code: Int) requires code == 0 { }\n"
-    report += "if code == " + (k + 1).to_string() + " { shikiexit" + k.to_string() + "(code) }\n"
-  }
-  helpers + "fn machine() -> Int effects { Console } {\n        " + m.slots + " " + traps + " let mut now = 0;\n        while pc0 != -1 {\n        let mut progress = false;\n        " + m.frames.join("") + "\n        " + m.groups + "\n        if !progress {\n            let mut claimed = false;\n            " + direct + "\n            " + m.io + "\n            if !progress {\n                let mut wake = 999999999;\n                " + m.timers + "\n                if wake == 999999999 { " + m.blocked + " } else { now = wake }\n            }\n        }\n        }\n        " + code + "\n        }\n        fn main() effects { Console } {\n        let code = machine()\n        " + report + "\n        }"
-}
-
-// Operands passed to a new frame must already be values: duplicating an
-// expression could repeat an effect or move a trap past await.
-fn operand(src: Source, env: Map[String, String], e: Int) -> Option[String] {
-  match kind(src, e) {
-    Some(ast.ExprKind.Var(_)) => pure(src, env, e),
-    Some(ast.ExprKind.Lit(_)) => pure(src, env, e),
-    Some(ast.ExprKind.Unit) => pure(src, env, e),
-    _ => None,
-  }
-}
-
-// `format!("{:?}", s)`.
-fn debug_quote(s: String) -> String {
-  let mut out = "\""
-  for c in s.chars() {
-    let n = c.to_int()
-    if c == '"' {
-      out += "\\\""
-    } else if c == '\\' {
-      out += "\\\\"
-    } else if c == '\n' {
-      out += "\\n"
-    } else if c == '\r' {
-      out += "\\r"
-    } else if c == '\t' {
-      out += "\\t"
-    } else if n < 0x20 || n == 0x7f {
-      out += "\\u{" + n.to_string_radix(16) + "}"
-    } else {
-      out += c.to_string()
+    let terminator = match b.terminator {
+      Some(t) => Some(ir.Terminator { kind: core_opt.exit(ids, Map.new(), t.kind), ..t }),
+      None => None,
     }
+    out = out.push(ir.Block { params, instructions: is, terminator, ..b })
   }
-  out + "\""
+  ir.Function { blocks: out, ..f }
 }
 
-fn pure(src: Source, env: Map[String, String], e: Int) -> Option[String] {
-  let cs = children(src, e)
-  match kind(src, e)? {
-    ast.ExprKind.Var(n) => env.get(n.text),
-    ast.ExprKind.Unit => Some("()"),
-    ast.ExprKind.Lit(lexer.Literal.Int(i)) => Some(i.to_string()),
-    ast.ExprKind.Lit(lexer.Literal.Bool(b)) => Some(b.to_string()),
-    ast.ExprKind.Lit(lexer.Literal.Text(s)) => Some(debug_quote(s)),
-    ast.ExprKind.Index => Some(pure(src, env, cs[0])? + "[" + pure(src, env, cs[1])? + "]"),
-    ast.ExprKind.Binary(op) => {
-      if !["+", "-", "*", "==", "<"].contains(op) {
-        return None
-      }
-      Some("(" + pure(src, env, cs[0])? + " " + op + " " + pure(src, env, cs[1])? + ")")
-    },
-    ast.ExprKind.Call(n) => {
-      if !is_wrapper(n.text) || cs.len() != 1 {
-        return None
-      }
-      Some(n.text + "(" + pure(src, env, cs[0])? + ")")
-    },
-    _ => None,
-  }
-}
+// ---- saved-state report ----------------------------------------------------
 
-fn new_machine() -> Machine {
-  Machine { slots: "", slot_types: [], may_trap: false, frames: [], cleanup: [], ends: [], texts: ["channel closed", "timeout", "deadlock: every task is waiting on a channel or lock"], literals: [], named_error: false, computed_text: false, groups: "", io: "", blocked: "", sends: [], receives: [], timers: "", capacities: Map.new() }
-}
-
-// The async entry of a checked package: its signature, when `main` (or
-// `@::main`) is an `async fn`.
-pub fn async_main(c: infer.Checked) -> Option[resolve.FnSig] {
-  for name in ["main", "@::main"] {
-    if let Some(f) = c.g.functions.get(name) {
-      if f.asynchronous {
-        return Some(f)
-      }
-    }
-  }
-  None
-}
-
-// The synchronous program of an async entry, and the message of every
-// nonzero exit code, or None outside the subset.
-pub fn machine(c: infer.Checked, main: resolve.FnSig) -> Option[(String, Array[String])] {
-  let entry = c.g.modules[main.home]
-  let mut ts: Map[Int, types.Ty] = Map.new()
-  for (l, t) in c.types {
-    ts = ts.insert(resolve.packed(l), t)
-  }
-  let src = Source { arena: entry.program.arena, file: entry.file, types: ts, functions: c.g.functions }
-  let (m, _) = function(new_machine(), src, main.function, [])?
-  let texts = exits(m, main.result)?
-  Some((render(m, texts), texts))
-}
-
-fn retarget(b: ir.Block, span: ir.Span, message: Option[String]) -> ir.Block {
-  let mut params: Array[ir.Definition] = []
-  for d in b.params {
-    params = params.push(ir.Definition { span, ..d })
-  }
-  let mut instructions: Array[ir.Instruction] = []
-  for i in b.instructions {
-    instructions = instructions.push(ir.Instruction { result: ir.Definition { span, ..i.result }, ..i })
-  }
-  let terminator = match b.terminator {
-    Some(t) => {
-      let k = match (message, t.kind) {
-        (Some(text), ir.Exit.Trap(_, _)) => ir.Exit.Trap("SHK-R011", text),
-        _ => t.kind,
-      }
-      Some(ir.Terminator { span, kind: k })
-    },
-    None => None,
-  }
-  ir.Block { span, params, instructions, terminator, ..b }
-}
-
-fn reject(at: resolve.Loc) -> resolve.Problem {
-  resolve.problem("SHK-B001", at, "wasm-gc does not support async state machine subset (core_unsupported)")
-}
-
-// `asynchronous::lower`: the checked async entry's state machine, checked,
-// lowered and verified as Core, every position at the entry's name.
-pub fn specialize(c: infer.Checked, main: resolve.FnSig) -> Result[ir.Program, resolve.Problem] {
-  let (text, texts) = match machine(c, main) {
-    Some(x) => x,
-    None => return Err(reject(main.decl)),
-  }
-  let program = match lower.package([("@", text)]) {
-    Ok(x) => x,
-    Err(_) => return Err(reject(main.decl)),
-  }
-  let span = ir.Span { file: main.decl.file, start: main.decl.start, end: main.decl.end }
-  let mut functions: Array[ir.Function] = []
-  for f in program.functions {
-    let parts = f.signature.item.name.split("::")
-    let local = parts[parts.len() - 1]
-    let mut message: Option[String] = None
-    if local.starts_with("shikiexit") {
-      if let Ok(k) = ir.unsigned(local.substring(9, local.len()).unwrap_or("")) {
-        message = texts.get(k)
-      }
-    }
-    let mut blocks: Array[ir.Block] = []
-    for b in f.blocks {
-      blocks = blocks.push(retarget(b, span, message))
-    }
-    functions = functions.push(ir.Function { signature: ir.Signature { item: ir.Named { span, ..f.signature.item }, ..f.signature }, blocks, ..f })
-  }
-  Ok(ir.Program { functions, ..program })
-}
-
-@test fn initial_values_cover_the_closed_subset() {
-  assert initial(types.Ty.TyResult(types.Ty.TyUnit, types.Ty.TyString)) == Some("Ok(())")
-  assert initial(types.tuple([types.Ty.TyInt, types.Ty.TyOption(types.Ty.TyBool)])) == Some("(0, None)")
-  assert initial(types.Ty.TyF64) == None
-  assert debug_quote("a\"\n日") == "\"a\\\"\\n日\""
+@test fn frame_layout_is_fixed() {
+  assert DONE == 0 && GONE == 1 && START == 2 && FIRST == 3
+  assert CANCEL < 0 && NEVER > 0
 }

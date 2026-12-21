@@ -252,6 +252,10 @@ name = "selfhost_wasmgc"
 path = "tests/selfhost_wasmgc.rs"
 
 [[test]]
+name = "selfhost_async"
+path = "tests/selfhost_async.rs"
+
+[[test]]
 name = "selfhost_bench"
 path = "tests/selfhost_bench.rs"
 

@@ -12,7 +12,7 @@ ADR 0296 の `lower` が作る検証済み Core IR から、Rust 版と同じ ES
 
 - `compiler/sourcemap.shiki` は Source Map v3 を作る。行は LF・CRLF・単独の CR で区切り、列は UTF-16 単位で数える。BOM、日本語、サロゲートペアになる文字も同じ規則で扱う。
 - `compiler/core_js.shiki` は `core_js.rs` と `bindings.rs` のエクスポート部を移植する。
-- `compiler/async_sm.shiki` は `ir/asynchronous.rs` を移植する。
+- `compiler/async_legacy.shiki`（旧 `async_sm.shiki`）は `ir/asynchronous.rs` を移植する。Native の Core パイプラインは ADR 0351 の `async_sm.shiki` を使う。
 - `compiler/wasmgc.shiki` は `wasmgc/{types,emit,emit/sequence,emit/show}.rs` を移植する。
 
 ## JS と Source Map
@@ -23,9 +23,9 @@ ADR 0296 の `lower` が作る検証済み Core IR から、Rust 版と同じ ES
 
 ## 非同期の状態機械
 
-`async_sm.async_main` は `main` または `@::main` が `async fn` かを調べる。`async_sm.machine` は `infer.Checked` から直接状態機械の Shiki ソースを組み立てる。`Channel` と `Task` は Core 型を持たないため、`hir.package` を通さない。生成するテキストは Rust の `render` と文字単位で一致する。型引数 `Channel.new[Int](2)` と `let` の型注釈は子ノードから除き、Rust の AST と同じ引数列にする。
+`async_legacy.async_main` は `main` または `@::main` が `async fn` かを調べる。`async_legacy.machine` は `infer.Checked` から直接状態機械の Shiki ソースを組み立てる。`Channel` と `Task` は Core 型を持たないため、`hir.package` を通さない。生成するテキストは Rust の `render` と文字単位で一致する。型引数 `Channel.new[Int](2)` と `let` の型注釈は子ノードから除き、Rust の AST と同じ引数列にする。
 
-`async_sm.specialize` はこのソースを `lower.package` で変換し、Rust と同じく次の書き換えを行う。
+`async_legacy.specialize` はこのソースを `lower.package` で変換し、Rust と同じく次の書き換えを行う。
 
 - 関数名・ブロック・引数・命令・終端の位置を、入口関数の名前の位置に置き換える。
 - `shikiexit{k}` の事前条件トラップを、終了コードに対応する SHK-R011 とメッセージに置き換える。

@@ -330,3 +330,9 @@ shiki run examples/concurrency.shiki --target wasm-gc
 Core VM と WasmGC では、閉じたタスクの木に収まる期限の入れ子と、容量やチャネルの組がコンパイル時に決まる同期操作を使えます。論理時計は全員が待つと次の期限に進みます。動的なホスト効果の差し替えやストリームの再開には通常の CLI を使います。
 
 実時間が必要な場合は通常のインタープリター（auto）を使ってください。対応外の構文は明示的な Core と WasmGC では実行前に拒否します。詳細は [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md) を参照してください。
+
+## Native の Core パイプラインで実行する
+
+`shiki build FILE --target native --pipeline core` は、`async fn`、ジェネリックな `async trait` のメソッド、`generator fn` を Core IR の状態機械として直接コンパイルします。各 `await` と `yield` で関数を分け、再開後にも使う値と、`defer` や `errdefer` が参照する値だけをフレームに保存します。`Task.join`、`Task.zip`、`Task.select`、`Task.timeout`、`Task.sleep`、`?` による失敗の伝播、キャンセル時の後始末は通常のインタープリターと同じ順序で動きます。待機は逐次の駆動ループと論理時計で進め、全員が待ち続ける場合は `SHK-R012` で停止します。
+
+次の形はコンパイル時に `SHK-B001` で拒否します。待機を含む `defer` または `errdefer` の本体、`Task.join` などの引数に直接書いた別の組み合わせ（`let` で一度束縛してください）、`ensures` や `local` 引数を持つ非同期関数です。Channel やマルチスレッドのスケジューラーはまだ対象外です。await を含まない子は最初の呼び出しで最後まで進むため、`Task.timeout` で無限ループを打ち切ることはできません。保存する値と状態ごとのバイト数は [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) にまとめています。ほかに拒否する形もここに載せています。

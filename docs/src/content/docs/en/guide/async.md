@@ -83,3 +83,9 @@ The compiler expands straight-line async functions into at most 32 frames and 12
 Core VM and WasmGC support nested timeouts in a closed task tree and synchronization with statically known handles and capacities. Their logical clock advances to the next deadline when all tasks wait. Use the regular CLI for dynamic host handlers and resumable streams.
 
 Use the default interpreter (auto) for wall-clock waits. Explicit Core and WasmGC reject unsupported syntax before execution. See [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md).
+
+## Native through the Core pipeline
+
+`shiki build FILE --target native --pipeline core` compiles `async fn`, generic `async trait` methods and `generator fn` directly into Core IR state machines. The compiler splits each function at every `await` and `yield`. A frame keeps only the values used after the resume point and the values that `defer` or `errdefer` still needs. `Task.join`, `Task.zip`, `Task.select`, `Task.timeout`, `Task.sleep`, `?` failures and cancellation cleanup run in the same order as in the default interpreter. A sequential driver loop advances a logical clock. If every task keeps waiting, the program stops with `SHK-R012`.
+
+The compiler rejects these forms with `SHK-B001`: a `defer` or `errdefer` body that awaits, a combinator written directly as an argument of another combinator (bind it with `let` first), and async functions with `ensures` or `local` parameters. Channels and the multi-threaded scheduler are not supported yet. A child without an `await` runs to completion on its first poll, so `Task.timeout` cannot stop an infinite loop. [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) lists the saved values, the bytes per state and the other rejected forms.

@@ -1,0 +1,20 @@
+// Expression temporaries live across a suspension.
+async fn get(n: Int) -> Int effects { Async, Clock } {
+  await Task.sleep(n)
+  n
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let a = 5
+  let total = a + await get(2)
+  let both = await get(1) * 10 + await get(3)
+  println(total)
+  println(both)
+  let s = "x" + (await get(1)).to_string() + "y"
+  println(s)
+  let mut acc = 0
+  for i in 0..<3 {
+    acc += i * await get(i + 1)
+  }
+  println(acc)
+}

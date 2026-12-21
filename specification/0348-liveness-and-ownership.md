@@ -139,4 +139,4 @@ Rust の `lower_staged` と比較する。実生成では変換後の Core に�
 有限の対応例で成功・失敗の参照数をシミュレーターで照合する。TailJump は
 ブロック単位の計画、Handle は論理解析まで。保存・再開・破棄の試験は規約の
 モデルで、これらの Native 対応や生成物の経路を判定しない。
-`async_sm.shiki` は引き続き静的なタスク木と登録フラグを使い、保存数を最小化しない。
+JavaScript と WasmGC 向けの `async_legacy.shiki` は引き続き静的なタスク木と登録フラグを使い、保存数を最小化しない。Native の Core パイプラインでは `async_sm.shiki` がこの規約に沿って保存値を絞る（ADR 0351）。

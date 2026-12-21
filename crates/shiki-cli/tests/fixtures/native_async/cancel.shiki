@@ -1,0 +1,26 @@
+// Cancellation right before a resume: the deadline and the child's wake
+// time coincide, and the deadline is checked first.
+async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup " + n.to_string()) }
+  errdefer { println("errdefer " + n.to_string()) }
+  println("start " + n.to_string())
+  await Task.sleep(ms)
+  println("end " + n.to_string())
+  n
+}
+
+async fn nested(n: Int) -> Int effects { Async, Clock, Console } {
+  defer { println("nested cleanup " + n.to_string()) }
+  let r = await slow(n, 20)
+  r * 10
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.timeout(10, slow(1, 10)))
+  println(await Task.timeout(0, slow(2, 1)))
+  // The loser still sleeps when the winner finishes, so it is cancelled.
+  println(await Task.select(slow(3, 10), slow(4, 1000)))
+  println(await Task.select(nested(5), slow(6, 5)))
+  println(await Task.timeout(5, nested(7)))
+  println(await Task.zip(slow(8, 3), nested(9)))
+}
