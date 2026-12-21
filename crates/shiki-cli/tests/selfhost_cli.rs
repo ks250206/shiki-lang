@@ -310,6 +310,98 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert_eq!(text.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&text.stderr).contains("plain.shiki:3:11: error[SHK-B001]"));
     event("core", "unsupported");
+
+    // #571: Wasm Micro 4-kernel suite (Collatz, Tak, 1D heat, Sieve) must stay
+    // on Stage 2 Native Core under both `auto` and explicit `core`.
+    let wasm_micro = r#"module main
+
+fn collatz_sum(limit: Int) -> Int {
+  let mut total = 0
+  for start in 1..=limit {
+    let mut n = start
+    let mut steps = 0
+    while n > 1 {
+      if (n & 1) == 0 {
+        n = n >> 1
+      } else {
+        n = 3 * n + 1
+      }
+      steps += 1
+    }
+    total += steps
+  }
+  total
+}
+
+fn tak(x: Int, y: Int, z: Int) -> Int {
+  if y < x {
+    tak(tak(x - 1, y, z), tak(y - 1, z, x), tak(z - 1, x, y))
+  } else {
+    z
+  }
+}
+
+fn heat_1d(n: Int, steps: Int) -> F64 {
+  let mut a = Array.filled(n, 0.0)
+  let mut b = Array.filled(n, 0.0)
+  a[n / 2] = 1000.0
+  for _ in 0..<steps {
+    for i in 1..<(n - 1) {
+      b[i] = 0.25 * a[i - 1] + 0.5 * a[i] + 0.25 * a[i + 1]
+    }
+    for i in 1..<(n - 1) {
+      a[i] = 0.25 * b[i - 1] + 0.5 * b[i] + 0.25 * b[i + 1]
+    }
+  }
+  a[n / 2]
+}
+
+fn sieve_count(limit: Int) -> Int {
+  let mut is_prime = Array.filled(limit + 1, true)
+  is_prime[0] = false
+  is_prime[1] = false
+  let mut p = 2
+  while p * p <= limit {
+    if is_prime[p] {
+      let mut m = p * p
+      while m <= limit {
+        is_prime[m] = false
+        m += p
+      }
+    }
+    p += 1
+  }
+  let mut count = 0
+  for i in 2..=limit {
+    if is_prime[i] {
+      count += 1
+    }
+  }
+  count
+}
+
+fn main() effects { Console } {
+  let c = collatz_sum(1000)
+  let t = tak(12, 6, 0)
+  let h = heat_1d(64, 50)
+  let s = sieve_count(1000)
+  assert t == 1
+  assert s == 168
+  println("collatz=" + c.to_string())
+  println("tak=" + t.to_string())
+  println("heat=" + h.to_fixed(6).unwrap())
+  println("sieve=" + s.to_string())
+}
+"#;
+    fs::write(&src, wasm_micro).unwrap();
+    for (pipeline, extra) in [("auto", &[][..]), ("core", &["--pipeline", "core"][..])] {
+        success(build(extra, "", true));
+        assert!(event(pipeline, "core")["reason"].is_null());
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            b"collatz=59542\ntak=1\nheat=56.348479\nsieve=168\n"
+        );
+    }
 }
 
 fn dispatch_regressions(dir: &Path, stage: &Path) {
