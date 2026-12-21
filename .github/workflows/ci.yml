@@ -17,6 +17,15 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      rust: ${{ steps.scope.outputs.rust }}
+      selfhost: ${{ steps.scope.outputs.selfhost }}
+      gpu_check: ${{ steps.scope.outputs.gpu_check }}
+      gpu: ${{ steps.scope.outputs.gpu }}
+      proof: ${{ steps.scope.outputs.proof }}
+      core: ${{ steps.scope.outputs.core }}
+      transports: ${{ steps.scope.outputs.transports }}
+      interop: ${{ steps.scope.outputs.interop }}
+      guide: ${{ steps.scope.outputs.guide }}
       plots: ${{ steps.plots.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -42,7 +51,7 @@ jobs:
 
   release:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -73,7 +82,7 @@ jobs:
 
   selfhost-bootstrap:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -124,7 +133,8 @@ jobs:
           if-no-files-found: ignore
 
   selfhost:
-    needs: [selfhost-bootstrap, wasi-artifacts]
+    needs: [scope, selfhost-bootstrap, wasi-artifacts]
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -192,7 +202,7 @@ jobs:
 
   rust:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -226,10 +236,15 @@ jobs:
       - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasmgc$|wasip2$|wasi_http_sockets$|interop$)/))'
       - run: cargo +stable test --workspace --locked --doc
       - run: cargo +stable test --locked -p shiki-rt --all-features
+      - name: Check Shiki formatting when proof job is skipped
+        if: needs.scope.outputs.proof != 'true'
+        run: |
+          cargo +stable build --locked -p shiki-cli --bin shiki
+          ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
 
   proof:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.proof == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -275,7 +290,7 @@ jobs:
 
   backends:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -316,7 +331,7 @@ jobs:
 
   portable:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -356,7 +371,7 @@ jobs:
 
   interop:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.interop == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -417,7 +432,7 @@ jobs:
 
   wasi-artifacts:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -438,7 +453,7 @@ jobs:
 
   stage2-artifacts:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -462,7 +477,7 @@ jobs:
 
   package-linux:
     needs: [scope, wasi-artifacts, stage2-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -493,7 +508,7 @@ jobs:
 
   candidate-linux:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -585,7 +600,7 @@ jobs:
 
   candidate:
     needs: [scope, wasi-artifacts, stage2-artifacts]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.selfhost == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -652,7 +667,7 @@ jobs:
 
   gpu-check:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.gpu_check == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -687,7 +702,7 @@ jobs:
 
   transports:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.transports == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -712,7 +727,7 @@ jobs:
 
   gpu:
     needs: [scope, selfhost-bootstrap]
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.gpu == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -751,7 +766,7 @@ jobs:
 
   core:
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: needs.scope.outputs.core == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -802,7 +817,8 @@ jobs:
       github.event_name == 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
-      && (needs.scope.outputs.docs_only == 'true'
+      && needs.scope.outputs.guide == 'true'
+      && (needs.scope.outputs.selfhost != 'true'
           || (needs.package-linux.result == 'success' && needs.candidate-linux.result == 'success'))
     env:
       SHIKI_BASE: /shiki-lang/
@@ -824,13 +840,13 @@ jobs:
           save-if: false
       - run: rustup target add wasm32-wasip1
       - name: Check guide examples
-        if: needs.scope.outputs.docs_only == 'true'
+        if: needs.scope.outputs.selfhost != 'true'
         working-directory: .
         run: |
           cargo test --locked -p shiki-interpreter --test guide
       - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.scope.outputs.docs_only != 'true'
+        if: needs.scope.outputs.selfhost == 'true'
         with:
           name: shiki-conformance
           path: docs/public
@@ -839,7 +855,7 @@ jobs:
           name: shiki-audit
           path: docs/public
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.scope.outputs.docs_only != 'true'
+        if: needs.scope.outputs.selfhost == 'true'
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
           path: docs/public/downloads
@@ -851,9 +867,9 @@ jobs:
           name: shiki-vscode
           path: docs/dist
       - run: node --test scripts/links.test.mjs
-        if: needs.scope.outputs.docs_only != 'true'
+        if: needs.scope.outputs.selfhost == 'true'
       - run: node --test --test-name-pattern="Pages links" scripts/links.test.mjs
-        if: needs.scope.outputs.docs_only == 'true'
+        if: needs.scope.outputs.selfhost != 'true'
 
   pages:
     needs: [scope, editor, package-linux, candidate-linux, candidate, audit]
