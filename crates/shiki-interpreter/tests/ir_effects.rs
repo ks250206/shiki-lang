@@ -322,6 +322,16 @@ fn body() -> Int effects { Ask } { Ask() }",
     let d = exe.call(exe.function("body").unwrap(), &[]).unwrap_err();
     assert_eq!(d.code, "SHK-E001");
     assert_eq!(d.message, "unhandled operation Ask");
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let jit =
+            shiki_interpreter::native_codegen::jit::compile_verified(&verify(&p).unwrap()).unwrap();
+        let native = jit.call(jit.function("body").unwrap(), None).unwrap_err();
+        assert_eq!(
+            (native.code, native.span, native.message, native.backtrace),
+            (d.code, d.span, d.message, d.backtrace)
+        );
+    }
 }
 
 #[test]

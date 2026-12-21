@@ -109,11 +109,7 @@ pub fn check(c: Case) {
   assert bytes == c.bytes
   assert events(c, f, saved, heap) == c.events
 
-  // Compare the staged plan before RC elision. Handle has no native plan.
-  if c.plan.is_empty() {
-    assert f.blocks[c.point].instructions.iter().any(fn(i: ir.Instruction) { match i.op { ir.Op.Handle(_, _, _) => true, _ => false, } })
-    return
-  }
+  // Compare every staged plan before RC elision.
   let owners = plan.live_in(f.blocks, heap)
   let mut n = 0
   for i in 0..<f.blocks.len() {

@@ -360,3 +360,26 @@ fn nested() -> Int effects { Ask, Label } { Ask.handle(body, inner) }
     assert_eq!(results[1].1.as_ref().unwrap_err().code, "SHK-R003");
     assert_eq!(results[2].1.as_ref().unwrap_err().code, "SHK-R003");
 }
+
+#[test]
+fn cancellation_unwinds_handler_before_continuation() {
+    // The handler never returns on its own, so the program lives outside
+    // native_cases, which other suites run to completion.
+    let ast = parse(include_str!("native_cancel/handler_cancel.shiki")).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    let mut counts = jit::Counts::default();
+    let mut output = vec![];
+    let error = jit
+        .call_with_output(
+            jit.function("main").unwrap(),
+            Some(Deadline::after(20)),
+            &mut counts,
+            Some(&mut output),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "SHK-R009");
+    assert_eq!(output, b"argument\nhandler\nabandon\nbody\nouter\n");
+    assert!(counts.alloc_count > 0);
+    assert_eq!(counts.alloc_count, counts.free_count);
+}

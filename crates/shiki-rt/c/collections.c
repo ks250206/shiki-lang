@@ -391,6 +391,7 @@ U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) 
       assert(*head == e);
       *head = e->next;
     }
+    *e = (Evidence){0};
     memset(callee, 0, sizeof(*callee));
     return 0;
   }
@@ -501,8 +502,11 @@ void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
   for (size_t i = f->n; i; --i)
     if (f->slots[i - 1].owner) release(f, &f->slots[i - 1]);
   chunk->used -= bytes;
-  // A cached spill chunk must not retain the parent's tape after pop.
-  if (!chunk->used) chunk->tape = NULL;
+  // A cached spill chunk must not point into a popped dynamic scope.
+  if (!chunk->used) {
+    chunk->tape = NULL;
+    chunk->effects = NULL;
+  }
   if (!parent) {
     while (chunk) {
       Chunk *next = chunk->next;

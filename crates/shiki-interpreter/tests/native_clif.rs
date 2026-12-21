@@ -459,3 +459,53 @@ fn standalone_host_imports_are_separate_from_bootstrap() {
         ));
     }
 }
+
+#[test]
+fn direct_scalars_stay_frameless_next_to_effect_dispatch() {
+    let ast = parse(
+        "effect Ask() -> Int
+         fn inc(n: Int) -> Int { n + 1 }
+         fn twice(n: Int) -> Int { inc(inc(n)) }
+         fn body() -> Int effects { Ask } { twice(Ask()) }
+         fn run() -> Int { Ask.handle(body, fn() { 40 }) }",
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let mut module = object_module();
+    let code = native_codegen::generate(&mut module, &ir::verify(&core).unwrap()).unwrap();
+    let function = |name: &str| {
+        let n = core
+            .functions
+            .iter()
+            .position(|f| f.signature.item.name == name)
+            .unwrap();
+        let id = code.functions[n].as_u32();
+        code.clif
+            .split_once(&format!("function u0:{id}("))
+            .unwrap()
+            .1
+            .split_once('}')
+            .unwrap()
+            .0
+    };
+    let reference = |name| {
+        let Some(cranelift_module::FuncOrDataId::Func(id)) = module.get_name(name) else {
+            panic!()
+        };
+        format!("u0:{} ", id.as_u32())
+    };
+    for helper in ["shiki_rt_frame", "shiki_rt_finish", "shiki_rt_effect"] {
+        let symbol = reference(helper);
+        assert!(
+            function("body").contains(&symbol),
+            "{helper}: {}",
+            function("body")
+        );
+        for name in ["inc", "twice"] {
+            assert!(!function(name).contains(&symbol), "{name}: {helper}");
+        }
+    }
+    assert!(function("twice").contains(&reference("shiki_fn_0")));
+    assert!(function("twice").contains(&reference("shiki_rt_enter")));
+}

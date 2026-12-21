@@ -78,6 +78,26 @@ fn native_routes() {
     }
 }
 
+fn check_effect_counts(stderr: &[u8]) {
+    let report = std::str::from_utf8(stderr).unwrap();
+    let mut fields = report.split_whitespace();
+    let mut count = |prefix| {
+        fields
+            .next()
+            .unwrap()
+            .strip_prefix(prefix)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let alloc = count("alloc_count=");
+    let free = count("free_count=");
+    let retain = count("retain_count=");
+    let release = count("release_count=");
+    assert_eq!(alloc, free, "{report}");
+    assert_eq!(alloc + retain, release, "{report}");
+}
+
 fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     let dir = dir.join("native-routes");
     fs::create_dir(&dir).unwrap();
@@ -208,6 +228,19 @@ fn main() effects { Console } {
   }))
 }
 "#,
+        r#"effect Ask() -> Int
+fn body() -> Int effects { Ask } {
+  let xs = ["live", "after"]
+  let local view = xs.as_slice()
+  let value = Ask()
+  value + view[1].len()
+}
+fn main() effects { Console } {
+  let data = [37]
+  let local part = data.as_slice()
+  println(Ask.handle(body, fn() { part[0] }))
+}
+"#,
         r#"effect Tag() -> String
 fn body() -> String effects { Tag, Console } {
   defer { println(Tag()) }
@@ -264,19 +297,27 @@ fn main() effects { Console } {
             .output()
             .unwrap();
         assert_eq!(counted.status.code(), expected.status.code());
-        let counts = String::from_utf8(counted.stderr).unwrap();
-        let (alloc, free) = counts
-            .lines()
-            .next()
-            .unwrap()
-            .split_once(" free_count=")
-            .unwrap();
-        assert_eq!(
-            alloc.strip_prefix("alloc_count=").unwrap(),
-            free,
-            "{counts}"
-        );
+        check_effect_counts(&counted.stderr);
     }
+    fs::write(
+        &src,
+        include_str!("../../shiki-interpreter/tests/native_cancel/handler_cancel.shiki"),
+    )
+    .unwrap();
+    success(build(&[], "core", true));
+    event("core", "core");
+    let cancelled = Command::new(&exe)
+        .env("SHIKI_NATIVE_TIMEOUT_MS", "20")
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(cancelled.status.code(), Some(1));
+    assert_eq!(
+        cancelled.stdout,
+        b"argument\nhandler\nabandon\nbody\nouter\n"
+    );
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("SHK-R009"));
+    check_effect_counts(&cancelled.stderr);
     fs::write(
         &src,
         "effect Missing() -> Int\nfn main() effects { Missing } { let n = Missing() }",
@@ -556,7 +597,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         assert_eq!(output.status.success(), !refused, "{output:?}");
         let row = event(pipeline, actual);
         assert_eq!(row["reason"], "core_unsupported");
-        assert_eq!(row["feature"], "handler or intrinsic");
+        assert_eq!(row["feature"], "native intrinsic");
         assert_eq!(
             row["span"],
             json!({"file":"plain.shiki", "startByte":start, "endByte":start+SECOND_DERIVATIVE.len()})

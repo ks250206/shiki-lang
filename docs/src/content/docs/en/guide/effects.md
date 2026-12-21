@@ -64,6 +64,16 @@ fn main() effects { Console, State } {
 [2] step 2
 ```
 
+Save this example as `log.shiki` and run `shiki run log.shiki --target native --pipeline core`
+with Stage 2. Synchronous handlers use the innermost active binding at the point of
+the call, including calls through a function value. Performing the same operation
+inside its handler forwards it to the next outer binding. Callback rows such as
+`effects { | E }` must resolve at the call site. Native Core keeps shared `Cell`
+state in a private record. Its contents must be plain data: scalars, strings, and
+arrays, structs or enums built from them. A closure, trait object or nested `Cell`
+is rejected, so a cell can never hold itself. Task handlers and host substitutions
+are outside this synchronous path.
+
 See [Effects & Capabilities Reference](../../reference/effects/) for the complete list of built-in handlers and policy fields.
 
 ## Flattening Handlers & Scoped Callbacks with `use`

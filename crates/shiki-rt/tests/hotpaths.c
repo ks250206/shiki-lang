@@ -422,17 +422,37 @@ static void effects(Context *ctx, Frame *root) {
   site->imm = 42;
   site->dst = 2;
   Site params = {.imm = 20000};
+  // A generated indirect call uses a zero move mask for its scratch closure,
+  // even if the callee could otherwise borrow its environment.
+  Site *call = calloc(1, sizeof(Site) + 2 * sizeof(U));
+  Site *entry = calloc(1, sizeof(Site) + 2 * sizeof(U));
+  assert(call && entry);
+  entry->imm = entry->n = call->n = 1;
+  call->ids[0] = 3;
+  *(unsigned char *)(entry->ids + 1) = 1;
   for (int pass = 0; pass < 2; pass++) {
+    Counts before = *root->counts;
     Evidence outer, inner, mask, forward;
     root->slots[1] = text(root, "outer");
     assert(!shiki_rt_effect(ctx, root, site, &outer, 0));
     Frame *f = shiki_rt_frame(ctx, root, NULL, root->counts, &params);
     assert(f && f->chunk != root->chunk);
-    f->slots[1] = text(f, "inner");
+    // ADR 0348 handler: two fields share the same captured owner.
+    Header *env = allocate(f, 2, sizeof(Slot));
+    assert(env);
+    env->len = 2;
+    env->fields[0] = text(f, "inner");
+    env->fields[1] = retain(f, env->fields[0]);
+    f->slots[1] = (Slot){.kind = CLOSURE, .owner = env};
     assert(!shiki_rt_effect(ctx, f, site, &inner, 0));
     site->dst = 3;
     assert(!shiki_rt_effect(ctx, f, site, &mask, 1));
     assert(f->slots[3].owner == f->slots[1].owner && f->slots[3].borrowed);
+    assert(env->strong == 1 && env->fields[0].owner->strong == 2);
+    Frame *clause = shiki_rt_frame(ctx, f, call, root->counts, entry);
+    assert(clause && !clause->slots[0].borrowed && env->strong == 2);
+    shiki_rt_finish(clause, f, call, NULL, UINT32_MAX, 0);
+    assert(env->strong == 1);
     site->dst = 4;
     assert(!shiki_rt_effect(ctx, f, site, &forward, 1));
     assert(f->slots[4].owner == root->slots[1].owner);
@@ -442,10 +462,18 @@ static void effects(Context *ctx, Frame *root) {
     site->dst = 2;
     assert(!shiki_rt_effect(ctx, f, site, &inner, 2));
     shiki_rt_finish(f, root, NULL, NULL, UINT32_MAX, 0);
+    assert(!root->chunk->next->effects && !outer.busy);
     assert(!shiki_rt_effect(ctx, root, site, &outer, 2));
     assert(!root->chunk->effects);
     release(root, &root->slots[1]);
+    Counts after = *root->counts;
+    assert(after.alloc_count - before.alloc_count == 3);
+    assert(after.free_count - before.free_count == 3);
+    assert(after.retain_count - before.retain_count == 2);
+    assert(after.release_count - before.release_count == 5);
   }
+  free(call);
+  free(entry);
   free(site);
 }
 
