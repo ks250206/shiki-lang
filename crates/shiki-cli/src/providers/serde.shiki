@@ -418,25 +418,25 @@ pub fn j_finish(c: JsonCursor) -> Result[Unit, String] {
   }
 }
 
-pub fn j_finish_slice(c: JsonCursor, outer_pos: Int) -> Result[Unit, (Int, String)] {
+pub fn j_finish_slice(c: JsonCursor, outer_pos: Int) -> Result[Unit, (Int, Int, String)] {
   let c = j_space(c)
   if c.pos == c.end {
     Ok(())
   } else {
-    Err((outer_pos, "trailing data"))
+    Err((outer_pos, c.remaining, "trailing data"))
   }
 }
 
-pub fn j_count(c: JsonCursor) -> Result[JsonCursor, (Int, String)] {
+pub fn j_count(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
   if c.remaining <= 0 {
-    return Err((c.pos, "too many values"))
+    return Err((c.pos, 0, "too many values"))
   }
   Ok(JsonCursor { remaining: c.remaining - 1, ..c })
 }
 
-pub fn j_check_depth(c: JsonCursor, depth: Int) -> Result[Unit, (Int, String)] {
+pub fn j_check_depth(c: JsonCursor, depth: Int) -> Result[Unit, (Int, Int, String)] {
   if depth > 128 {
-    return Err((c.pos, "recursive values nest deeper than 128 levels"))
+    return Err((c.pos, c.remaining, "recursive values nest deeper than 128 levels"))
   }
   Ok(())
 }
@@ -460,12 +460,12 @@ pub fn j_eat(c: JsonCursor, byte: Int) -> Option[JsonCursor] {
   }
 }
 
-pub fn j_expect(c: JsonCursor, byte: Int, label: String) -> Result[JsonCursor, (Int, String)] {
+pub fn j_expect(c: JsonCursor, byte: Int, label: String) -> Result[JsonCursor, (Int, Int, String)] {
   let c = j_space(c)
   if c.pos < c.end && c.bytes.at(c.pos) == byte {
     Ok(JsonCursor { pos: c.pos + 1, ..c })
   } else {
-    Err((c.pos, "expected '" + label + "'"))
+    Err((c.pos, c.remaining, "expected '" + label + "'"))
   }
 }
 
@@ -499,9 +499,9 @@ fn hex_byte(b: Int) -> Option[Int] {
   }
 }
 
-fn j_utf8_step(bytes: octets.Bytes, pos: Int, end: Int) -> Result[(Int, Int), (Int, String)] {
+fn j_utf8_step(bytes: octets.Bytes, pos: Int, end: Int, rem: Int) -> Result[(Int, Int), (Int, Int, String)] {
   if pos >= end {
-    return Err((pos, "unexpected end of input"))
+    return Err((pos, rem, "unexpected end of input"))
   }
   let b0 = bytes.at(pos)
   if b0 < 128 {
@@ -516,15 +516,15 @@ fn j_utf8_step(bytes: octets.Bytes, pos: Int, end: Int) -> Result[(Int, Int), (I
   Ok(((b0 - 240) * 262144 + (bytes.at(pos + 1) - 128) * 4096 + (bytes.at(pos + 2) - 128) * 64 + (bytes.at(pos + 3) - 128), pos + 4))
 }
 
-fn j_read_hex4(bytes: octets.Bytes, pos: Int, end: Int) -> Result[(Int, Int), (Int, String)] {
+fn j_read_hex4(bytes: octets.Bytes, pos: Int, end: Int, rem: Int) -> Result[(Int, Int), (Int, Int, String)] {
   let mut p = pos
   let mut n = 0
   for _ in 0..<4 {
-    let (cp, next_p) = j_utf8_step(bytes, p, end)?
+    let (cp, next_p) = j_utf8_step(bytes, p, end, rem)?
     p = next_p
     match hex_byte(cp) {
       Some(d) => { n = n * 16 + d },
-      None => return Err((p, "invalid unicode escape")),
+      None => return Err((p, rem, "invalid unicode escape")),
     }
   }
   Ok((n, p))
@@ -543,9 +543,10 @@ fn j_push_char(buf: octets.ByteBuf, cp: Int) -> Result[octets.ByteBuf, String] {
   buf.push(240 + cp / 262144)?.push(128 + (cp / 4096) % 64)?.push(128 + (cp / 64) % 64)?.push(128 + cp % 64)
 }
 
-pub fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, String)] {
+pub fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
   let c = j_expect(c, 34, "\"")?
   let start = c.pos
+  let rem = c.remaining
   let mut i = start
   while i < c.end {
     let b = c.bytes.at(i)
@@ -570,13 +571,13 @@ pub fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, String)
           buf = buf.extend(c.bytes.slice(p, run_end).unwrap())
           p = run_end
         }
-        let (ch, next_p) = j_utf8_step(c.bytes, p, c.end)?
+        let (ch, next_p) = j_utf8_step(c.bytes, p, c.end, rem)?
         p = next_p
         if ch == 34 {
           return Ok((JsonCursor { pos: p, ..c }, buf.to_bytes().to_utf8().unwrap()))
         }
         if ch == 92 {
-          let (esc, esc_p) = j_utf8_step(c.bytes, p, c.end)?
+          let (esc, esc_p) = j_utf8_step(c.bytes, p, c.end, rem)?
           p = esc_p
           let out_cp = if esc == 34 || esc == 92 || esc == 47 {
             esc
@@ -591,63 +592,63 @@ pub fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, String)
           } else if esc == 116 {
             9
           } else if esc == 117 {
-            let (raw_code, hp) = j_read_hex4(c.bytes, p, c.end)?
+            let (raw_code, hp) = j_read_hex4(c.bytes, p, c.end, rem)?
             p = hp
             let mut code = raw_code
             if code >= 55296 && code <= 56319 {
               if p >= c.end || c.bytes.at(p) != 92 {
-                return Err((p, "missing low surrogate"))
+                return Err((p, rem, "missing low surrogate"))
               }
               p += 1
               if p >= c.end || c.bytes.at(p) != 117 {
-                return Err((p, "missing low surrogate"))
+                return Err((p, rem, "missing low surrogate"))
               }
               p += 1
-              let (low, lp) = j_read_hex4(c.bytes, p, c.end)?
+              let (low, lp) = j_read_hex4(c.bytes, p, c.end, rem)?
               p = lp
               if low < 56320 || low > 57343 {
-                return Err((p, "invalid low surrogate"))
+                return Err((p, rem, "invalid low surrogate"))
               }
               code = 65536 + (code - 55296) * 1024 + (low - 56320)
             }
             if Char.from_int(code) == None {
-              return Err((p, "invalid unicode scalar"))
+              return Err((p, rem, "invalid unicode scalar"))
             }
             code
           } else {
-            return Err((p, "invalid string escape"))
+            return Err((p, rem, "invalid string escape"))
           }
           buf = j_push_char(buf, out_cp).unwrap()
         } else if ch < 32 {
-          return Err((p, "unescaped control character"))
+          return Err((p, rem, "unescaped control character"))
         } else {
           buf = j_push_char(buf, ch).unwrap()
         }
       }
     }
     if b < 32 {
-      return Err((i + 1, "unescaped control character"))
+      return Err((i + 1, rem, "unescaped control character"))
     }
     i += 1
   }
-  Err((c.end, "unexpected end of input"))
+  Err((c.end, rem, "unexpected end of input"))
 }
 
-pub fn j_string(c: JsonCursor) -> Result[(JsonCursor, String), (Int, String)] {
+pub fn j_string(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   j_quoted_raw(c)
 }
 
-pub fn j_char(c: JsonCursor) -> Result[(JsonCursor, Char), (Int, String)] {
+pub fn j_char(c: JsonCursor) -> Result[(JsonCursor, Char), (Int, Int, String)] {
   let (c, s) = j_string(c)?
   let cs: Array[Char] = s.chars().collect()
   if cs.len() != 1 {
-    return Err((c.pos, "expected one character"))
+    return Err((c.pos, c.remaining, "expected one character"))
   }
   Ok((c, cs[0]))
 }
 
-pub fn j_bool(c: JsonCursor) -> Result[(JsonCursor, Bool), (Int, String)] {
+pub fn j_bool(c: JsonCursor) -> Result[(JsonCursor, Bool), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   if let Some(next) = j_eat_word(c, "true") {
     return Ok((next, true))
@@ -655,22 +656,22 @@ pub fn j_bool(c: JsonCursor) -> Result[(JsonCursor, Bool), (Int, String)] {
   if let Some(next) = j_eat_word(c, "false") {
     return Ok((next, false))
   }
-  Err((c.pos, "expected true or false"))
+  Err((c.pos, c.remaining, "expected true or false"))
 }
 
-fn j_digits(c: JsonCursor) -> Result[JsonCursor, (Int, String)] {
+fn j_digits(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
   let mut p = c.pos
   while p < c.end {
     let b = c.bytes.at(p)
     if b >= 48 && b <= 57 { p += 1 } else { break }
   }
   if p == c.pos {
-    return Err((c.pos, "expected decimal digits"))
+    return Err((c.pos, c.remaining, "expected decimal digits"))
   }
   Ok(JsonCursor { pos: p, ..c })
 }
 
-pub fn j_number_token(c: JsonCursor) -> Result[(JsonCursor, String), (Int, String)] {
+pub fn j_number_token(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String)] {
   let start = c.pos
   let mut cur = match j_eat(c, 45) { Some(n) => n, None => c }
   cur = match j_eat(cur, 48) { Some(n) => n, None => j_digits(cur)? }
@@ -688,25 +689,25 @@ pub fn j_number_token(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Strin
   Ok((cur, token))
 }
 
-pub fn j_int(c: JsonCursor) -> Result[(JsonCursor, Int), (Int, String)] {
+pub fn j_int(c: JsonCursor) -> Result[(JsonCursor, Int), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   let (c, token) = j_number_token(c)?
   match token.to_int() {
     Some(n) => Ok((c, n)),
-    None => Err((c.pos, "expected signed 64-bit integer")),
+    None => Err((c.pos, c.remaining, "expected signed 64-bit integer")),
   }
 }
 
-pub fn j_f64(c: JsonCursor) -> Result[(JsonCursor, F64), (Int, String)] {
+pub fn j_f64(c: JsonCursor) -> Result[(JsonCursor, F64), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   let (c, token) = j_number_token(c)?
   match token.to_f64() {
     Some(x) if x.is_finite() => Ok((c, x)),
-    _ => Err((c.pos, "expected finite F64")),
+    _ => Err((c.pos, c.remaining, "expected finite F64")),
   }
 }
 
-pub fn j_skip(c: JsonCursor) -> Result[JsonCursor, (Int, String)] {
+pub fn j_skip(c: JsonCursor) -> Result[JsonCursor, (Int, Int, String)] {
   let mut cur = c
   let mut closers: Array[Int] = []
   loop {
@@ -730,11 +731,11 @@ pub fn j_skip(c: JsonCursor) -> Result[JsonCursor, (Int, String)] {
     } else if let Some(n) = j_eat_word(cur, "null") {
       cur = n
     } else {
-      return Err((cur.pos, "expected JSON value"))
+      return Err((cur.pos, cur.remaining, "expected JSON value"))
     }
     if open != 0 {
       if closers.len() == 64 {
-        return Err((cur.pos, "ignored value nests too deeply"))
+        return Err((cur.pos, cur.remaining, "ignored value nests too deeply"))
       }
       cur = j_space(JsonCursor { pos: cur.pos + 1, ..cur })
       if let Some(after) = j_eat(cur, open) {
@@ -769,7 +770,7 @@ pub fn j_skip(c: JsonCursor) -> Result[JsonCursor, (Int, String)] {
   }
 }
 
-pub fn j_scan_object(c: JsonCursor) -> Result[(JsonCursor, Array[(String, Int, Int)]), (Int, String)] {
+pub fn j_scan_object(c: JsonCursor) -> Result[(JsonCursor, Array[(String, Int, Int)]), (Int, Int, String)] {
   let mut cur = j_space(j_expect(c, 123, "{")?)
   let mut entries: Array[(String, Int, Int)] = []
   let mut seen: Set[String] = Set.new()
@@ -779,7 +780,7 @@ pub fn j_scan_object(c: JsonCursor) -> Result[(JsonCursor, Array[(String, Int, I
   loop {
     let (after_k, key) = j_quoted_raw(cur)?
     if seen.contains(key) {
-      return Err((after_k.pos, "duplicate field " + key))
+      return Err((after_k.pos, after_k.remaining, "duplicate field " + key))
     }
     seen = seen.insert(key)
     cur = j_space(j_expect(after_k, 58, ":")?)
@@ -789,7 +790,7 @@ pub fn j_scan_object(c: JsonCursor) -> Result[(JsonCursor, Array[(String, Int, I
         entries = entries.push((key, start, after_v.pos))
         cur = j_space(after_v)
       },
-      Err(e) => return Err((e.0, key + ": " + e.1)),
+      Err(e) => return Err((e.0, e.1, key + ": " + e.2)),
     }
     if let Some(after) = j_eat(cur, 125) {
       return Ok((after, entries))
@@ -827,8 +828,8 @@ pub fn j_unknown(kind: String, key: String) -> String {
   "unknown " + kind + " " + rust_debug_quote(preview)
 }
 
-pub fn j_prefix(e: (Int, String), key: String) -> (Int, String) { (e.0, key + ": " + e.1) }
-pub fn j_err(e: (Int, String)) -> String { "JSON byte " + e.0.to_string() + ": " + e.1 }
+pub fn j_prefix(e: (Int, Int, String), key: String) -> (Int, Int, String) { (e.0, e.1, key + ": " + e.2) }
+pub fn j_err(e: (Int, Int, String)) -> String { "JSON byte " + e.0.to_string() + ": " + e.2 }
 
 pub fn j_render_entries(entries: Array[(String, String)], declared: Bool) -> Result[String, String] {
   let ordered = if declared { entries } else { entries.sort_by_key(fn(e: (String, String)) { e.0 }) }
@@ -1345,7 +1346,7 @@ pub fn native_parse_quantity(text: String, expected_dim: String, decimal: Char) 
   Ok(si)
 }
 
-pub fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F64), (Int, String)] {
+pub fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F64), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   let b = j_peek(c)
   if b == 123 {
@@ -1360,22 +1361,22 @@ pub fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F6
         cur = j_space(j_expect(after_k, 58, ":")?)
         if k == "value" {
           if val.is_some() {
-            return Err((cur.pos, "duplicate field value"))
+            return Err((cur.pos, cur.remaining, "duplicate field value"))
           }
           let (after_n, tok) = j_number_token(cur)?
           match tok.to_f64() {
             Some(n) if n.is_finite() => { val = Some(n); cur = after_n },
-            _ => return Err((after_n.pos, "expected finite F64")),
+            _ => return Err((after_n.pos, after_n.remaining, "expected finite F64")),
           }
         } else if k == "unit" {
           if unit_s.is_some() {
-            return Err((cur.pos, "duplicate field unit"))
+            return Err((cur.pos, cur.remaining, "duplicate field unit"))
           }
           let (after_u, u) = j_quoted_raw(cur)?
           unit_s = Some(u)
           cur = after_u
         } else {
-          return Err((after_k.pos, j_unknown("field", k)))
+          return Err((after_k.pos, after_k.remaining, j_unknown("field", k)))
         }
         cur = j_space(cur)
         if let Some(after) = j_eat(cur, 125) {
@@ -1385,18 +1386,18 @@ pub fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F6
         cur = j_expect(cur, 44, ",")?
       }
     }
-    let raw = match val { Some(x) => x, None => return Err((cur.pos, "missing field value")) }
-    let us = match unit_s { Some(s) => s, None => return Err((cur.pos, "missing field unit")) }
+    let raw = match val { Some(x) => x, None => return Err((cur.pos, cur.remaining, "missing field value")) }
+    let us = match unit_s { Some(s) => s, None => return Err((cur.pos, cur.remaining, "missing field unit")) }
     let (dim, sc, off) = match native_parse_unit(us) {
       Ok(p) => p,
-      Err(e) => return Err((cur.pos, e)),
+      Err(e) => return Err((cur.pos, cur.remaining, e)),
     }
     if dim != expected_dim {
-      return Err((cur.pos, "unit dimension mismatch: expected " + expected_dim + ", got " + dim))
+      return Err((cur.pos, cur.remaining, "unit dimension mismatch: expected " + expected_dim + ", got " + dim))
     }
     let si = raw * sc + off
     if !si.is_finite() {
-      return Err((cur.pos, "expected finite quantity value"))
+      return Err((cur.pos, cur.remaining, "expected finite quantity value"))
     }
     return Ok((cur, si))
   }
@@ -1404,10 +1405,10 @@ pub fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F6
     let (after, text) = j_quoted_raw(c)?
     match native_parse_quantity(text, expected_dim, '.') {
       Ok(si) => return Ok((after, si)),
-      Err(e) => return Err((after.pos, e)),
+      Err(e) => return Err((after.pos, after.remaining, e)),
     }
   }
-  Err((c.pos, "expected quantity object {\"value\", \"unit\"} or string"))
+  Err((c.pos, c.remaining, "expected quantity object {\"value\", \"unit\"} or string"))
 }
 
 // --- TOML & YAML provider bridge (libshiki_providers.a formats) ---
@@ -1434,7 +1435,7 @@ fn parse_bridge_value(c: JsonCursor, depth: Int) -> Result[(JsonCursor, Value), 
     return Ok((next, Value.Bool(false)))
   }
   if b == 34 {
-    let (next, s) = j_quoted_raw(c).map_err(fn(e: (Int, String)) { e.1 })?
+    let (next, s) = match j_quoted_raw(c) { Ok(p) => p, Err(e) => return Err(e.2) }
     return Ok((next, Value.Text(s)))
   }
   if b == 91 {
@@ -1450,7 +1451,7 @@ fn parse_bridge_value(c: JsonCursor, depth: Int) -> Result[(JsonCursor, Value), 
       if let Some(after) = j_eat(cur, 93) {
         return Ok((after, Value.List(items)))
       }
-      cur = j_expect(cur, 44, ",").map_err(fn(e: (Int, String)) { e.1 })?
+      cur = match j_expect(cur, 44, ",") { Ok(p) => p, Err(e) => return Err(e.2) }
     }
   }
   if b == 123 {
@@ -1460,19 +1461,19 @@ fn parse_bridge_value(c: JsonCursor, depth: Int) -> Result[(JsonCursor, Value), 
       return Ok((after, Value.Object(fields)))
     }
     loop {
-      let (after_k, k) = j_quoted_raw(cur).map_err(fn(e: (Int, String)) { e.1 })?
-      cur = j_expect(after_k, 58, ":").map_err(fn(e: (Int, String)) { e.1 })?
+      let (after_k, k) = match j_quoted_raw(cur) { Ok(p) => p, Err(e) => return Err(e.2) }
+      cur = match j_expect(after_k, 58, ":") { Ok(p) => p, Err(e) => return Err(e.2) }
       let (next, v) = parse_bridge_value(cur, depth + 1)?
       fields = fields.push((k, v))
       cur = j_space(next)
       if let Some(after) = j_eat(cur, 125) {
         return Ok((after, Value.Object(fields)))
       }
-      cur = j_expect(cur, 44, ",").map_err(fn(e: (Int, String)) { e.1 })?
+      cur = match j_expect(cur, 44, ",") { Ok(p) => p, Err(e) => return Err(e.2) }
     }
   }
   if b == 45 || (b >= 48 && b <= 57) {
-    let (next, tok) = j_number_token(c).map_err(fn(e: (Int, String)) { e.1 })?
+    let (next, tok) = match j_number_token(c) { Ok(p) => p, Err(e) => return Err(e.2) }
     if !tok.contains(".") && !tok.contains("e") && !tok.contains("E") {
       if let Some(n) = tok.to_int() {
         return Ok((next, Value.Int(n)))
@@ -1526,56 +1527,58 @@ pub fn native_decode_yaml(text: String, hint: String) -> Result[Value, String] {
 
 // --- Value-level typed decoding helpers for TOML and YAML ---
 
-pub fn v_count(rem: Int) -> Result[Int, String] {
-  if rem <= 0 { Err("too many values") } else { Ok(rem - 1) }
+pub fn v_count(rem: Int) -> Result[Int, (Int, String)] {
+  if rem <= 0 { Err((0, "too many values")) } else { Ok(rem - 1) }
 }
 
-pub fn v_check_depth(depth: Int) -> Result[Unit, String] {
-  if depth > 128 { Err("recursive values nest deeper than 128 levels") } else { Ok(()) }
+pub fn v_check_depth(rem: Int, depth: Int) -> Result[Unit, (Int, String)] {
+  if depth > 128 { Err((rem, "recursive values nest deeper than 128 levels")) } else { Ok(()) }
 }
 
-pub fn v_string(v: Value, toml: Bool) -> Result[String, String] {
+pub fn v_prefix(e: (Int, String), key: String) -> (Int, String) { (e.0, key + ": " + e.1) }
+
+pub fn v_string(v: Value, rem: Int, toml: Bool) -> Result[String, (Int, String)] {
   match v {
     Value.Text(s) => Ok(s),
-    Value.Bool(b) if !toml => Err("expected a string, found the boolean " + (if b { "true" } else { "false" }) + "; quote the value to keep it as text"),
-    Value.Int(n) if !toml => Err("expected a string, found the number " + n.to_string() + "; quote the value to keep it as text"),
-    Value.Float(x) if !toml => Err("expected a string, found the number " + native_float(x).unwrap_or(x.to_string()) + "; quote the value to keep it as text"),
-    Value.Null if !toml => Err("expected a string, found null; quote the value to keep it as text"),
-    _ => Err(if toml { "expected '\"'" } else { "expected a string" }),
+    Value.Bool(b) if !toml => Err((rem, "expected a string, found the boolean " + (if b { "true" } else { "false" }) + "; quote the value to keep it as text")),
+    Value.Int(n) if !toml => Err((rem, "expected a string, found the number " + n.to_string() + "; quote the value to keep it as text")),
+    Value.Float(x) if !toml => Err((rem, "expected a string, found the number " + native_float(x).unwrap_or(x.to_string()) + "; quote the value to keep it as text")),
+    Value.Null if !toml => Err((rem, "expected a string, found null; quote the value to keep it as text")),
+    _ => Err((rem, if toml { "expected '\"'" } else { "expected a string" })),
   }
 }
 
-pub fn v_char(v: Value) -> Result[Char, String] {
+pub fn v_char(v: Value, rem: Int) -> Result[Char, (Int, String)] {
   match v {
     Value.Text(s) => {
       let cs: Array[Char] = s.chars().collect()
-      if cs.len() != 1 { Err("expected one character") } else { Ok(cs[0]) }
+      if cs.len() != 1 { Err((rem, "expected one character")) } else { Ok(cs[0]) }
     },
-    _ => Err("expected '\"'"),
+    _ => Err((rem, "expected '\"'")),
   }
 }
 
-pub fn v_bool(v: Value) -> Result[Bool, String] {
-  match v { Value.Bool(b) => Ok(b), _ => Err("expected true or false") }
+pub fn v_bool(v: Value, rem: Int) -> Result[Bool, (Int, String)] {
+  match v { Value.Bool(b) => Ok(b), _ => Err((rem, "expected true or false")) }
 }
 
-pub fn v_int(v: Value, toml: Bool) -> Result[Int, String] {
+pub fn v_int(v: Value, rem: Int, toml: Bool) -> Result[Int, (Int, String)] {
   match v {
     Value.Int(n) => Ok(n),
-    Value.Float(_) => Err("expected signed 64-bit integer"),
-    _ => Err(if toml { "expected signed 64-bit integer" } else { "expected decimal digits" }),
+    Value.Float(_) => Err((rem, "expected signed 64-bit integer")),
+    _ => Err((rem, if toml { "expected signed 64-bit integer" } else { "expected decimal digits" })),
   }
 }
 
-pub fn v_f64(v: Value, toml: Bool) -> Result[F64, String] {
+pub fn v_f64(v: Value, rem: Int, toml: Bool) -> Result[F64, (Int, String)] {
   match v {
     Value.Float(x) if x.is_finite() => Ok(x),
     Value.Int(n) => Ok(n.to_f64()),
-    _ => Err(if toml { "expected finite F64" } else { "expected decimal digits" }),
+    _ => Err((rem, if toml { "expected finite F64" } else { "expected decimal digits" })),
   }
 }
 
-pub fn v_quantity(v: Value, expected_dim: String, toml: Bool) -> Result[F64, String] {
+pub fn v_quantity(v: Value, rem: Int, expected_dim: String, toml: Bool) -> Result[F64, (Int, String)] {
   match v {
     Value.Object(pairs) => {
       let mut val: Option[Value] = None
@@ -1586,31 +1589,31 @@ pub fn v_quantity(v: Value, expected_dim: String, toml: Bool) -> Result[F64, Str
         } else if pair.0 == "unit" {
           unit_v = Some(pair.1)
         } else {
-          return Err(j_unknown("field", pair.0))
+          return Err((rem, j_unknown("field", pair.0)))
         }
       }
       let raw = match val {
         Some(Value.Float(x)) if x.is_finite() => x,
         Some(Value.Int(n)) => n.to_f64(),
-        Some(_) => return Err("value: expected finite F64"),
-        None => return Err("missing field value"),
+        Some(_) => return Err((rem, "value: expected finite F64")),
+        None => return Err((rem, "missing field value")),
       }
       let unit_s = match unit_v {
         Some(Value.Text(s)) => s,
-        Some(_) => return Err("unit: expected string"),
-        None => return Err("missing field unit"),
+        Some(_) => return Err((rem, "unit: expected string")),
+        None => return Err((rem, "missing field unit")),
       }
-      let (dim, sc, off) = native_parse_unit(unit_s)?
+      let (dim, sc, off) = match native_parse_unit(unit_s) { Ok(p) => p, Err(e) => return Err((rem, e)) }
       if dim != expected_dim {
-        return Err("unit dimension mismatch: expected " + expected_dim + ", got " + dim)
+        return Err((rem, "unit dimension mismatch: expected " + expected_dim + ", got " + dim))
       }
       let si = raw * sc + off
       if !si.is_finite() {
-        return Err("expected finite quantity value")
+        return Err((rem, "expected finite quantity value"))
       }
       Ok(si)
     },
-    Value.Text(s) => native_parse_quantity(s, expected_dim, '.'),
-    _ => Err(if toml { "expected quantity table {\"value\", \"unit\"} or string" } else { "expected quantity object {\"value\", \"unit\"} or string" }),
+    Value.Text(s) => match native_parse_quantity(s, expected_dim, '.') { Ok(si) => Ok(si), Err(e) => Err((rem, e)) },
+    _ => Err((rem, if toml { "expected quantity table {\"value\", \"unit\"} or string" } else { "expected quantity object {\"value\", \"unit\"} or string" })),
   }
 }

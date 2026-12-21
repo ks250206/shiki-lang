@@ -157,16 +157,17 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
             None => {
               let mut children: Array[Int] = []
               for f in fields {
+                let fs = f.name.span
                 let helper = f.default_value != None
                 let text = if helper { key.text + "@default$" + f.name.text } else { "@default" }
                 let types = if helper { args } else { [f.ty] }
                 let mut ids: Array[Int] = []
                 for t in types {
                   ids = ids.push(arena.len())
-                  arena = arena.push(Expr { span: s, kind: Syntax.Annotation(t), children: [] })
+                  arena = arena.push(Expr { span: fs, kind: Syntax.Annotation(t), children: [] })
                 }
                 children = children.push(arena.len())
-                arena = arena.push(value(s, ExprKind.Call(named(text, s)), ids))
+                arena = arena.push(value(fs, ExprKind.Call(named(text, fs)), ids))
               }
               arena = arena.push(value(s, ExprKind.Record(if validated { ast.RecordKind.Validated } else { ast.RecordKind.Struct }, args, key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
             },

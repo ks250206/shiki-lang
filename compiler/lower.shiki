@@ -1641,7 +1641,16 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       types.Ty.TySet(_) if cx.p.table.ids.contains_key("<prelude>.WgOr") => return prelude_apply(cx, s, at, "set_new", [], [], result),
       _ => {
         if let types.Ty.TyNamed(q, _) = result {
-          if let Some(i) = cx.p.by_name.get(q + "@default") {
+          let mut found = cx.p.by_name.get(q + "@default")
+          if found == None {
+            for m in cx.p.methods {
+              if m.owner == q && m.member == "default" && (m.interface == "Default" || m.interface == "") {
+                found = Some(m.source)
+                break
+              }
+            }
+          }
+          if let Some(i) = found {
             let f = cx.p.functions[i]
             let (jobs, index) = mono.request(s.jobs, i, f, [], result, at)?
             return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), [], mono.row(cx.p, f, at)?))

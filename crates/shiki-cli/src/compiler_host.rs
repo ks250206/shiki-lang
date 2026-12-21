@@ -132,10 +132,41 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {
                 let source = shiki_interpreter::standard_module("std.csv").unwrap();
-                let base = source.replace("Csv.record_at(", "native_record_at(");
-                assert_ne!(base, source, "missing std.csv record_at hook");
+                let s1 = source.replacen(
+                    "pub struct TextReader {\n  text: String,\n  at: Int,\n  index: Int,\n",
+                    "pub struct TextReader {\n  bytes: octets.Bytes,\n  at: Int,\n  index: Int,\n",
+                    1,
+                );
+                assert_ne!(s1, source, "missing std.csv TextReader struct");
+                let s2 = s1.replacen(
+                    "let reader = TextReader { text: text, at: 0, index: 0, header: [], options: opts }",
+                    "let bytes = octets.Bytes.from_utf8(text)\n  let reader = TextReader { bytes: bytes, at: csv_skip_bom(bytes), index: 0, header: [], options: opts }",
+                    1,
+                );
+                assert_ne!(s2, s1, "missing std.csv open_text reader init");
+                let s3 = s2.replacen(
+                    "Ok(TextReader { text: rest.text, at: rest.at, index: rest.index, header: names, options: rest.options })",
+                    "Ok(TextReader { bytes: rest.bytes, at: rest.at, index: rest.index, header: names, options: rest.options })",
+                    1,
+                );
+                assert_ne!(s3, s2, "missing std.csv open_text header return");
+                let s4 = s3.replacen(
+                    "match Csv.record_at(reader.text, reader.at, reader.options) {",
+                    "match native_record_at_bytes(reader.bytes, reader.at, reader.options) {",
+                    1,
+                );
+                assert_ne!(s4, s3, "missing std.csv next_text record_at hook");
+                let s5 = s4.replacen(
+                    "let next = TextReader { text: reader.text, at: at, index: index, header: reader.header, options: reader.options }",
+                    "let next = TextReader { bytes: reader.bytes, at: at, index: index, header: reader.header, options: reader.options }",
+                    1,
+                );
+                assert_ne!(s5, s4, "missing std.csv next_text step");
+                let base = s5.replace("Csv.record_at(", "native_record_at(");
+                assert_ne!(base, s5, "missing std.csv record_at hook");
                 let headed =
                     base.replacen("module std.csv\n", "module std.csv\nimport std.octets\n", 1);
+                assert_ne!(headed, base, "missing std.csv module header");
                 format!("{headed}{}", include_str!("providers/csv.shiki"))
             })
         }
@@ -152,6 +183,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                     "module std.serde\nimport std.octets\nimport std.wire\n",
                     1,
                 );
+                assert_ne!(headed, base, "missing std.serde module header");
                 format!("{headed}{}", include_str!("providers/serde.shiki"))
             })
         }
@@ -161,11 +193,13 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 let source = shiki_interpreter::standard_module("std.ui").unwrap();
                 let base = source.replace("Bytes.base64(", "shikiUiBytes.base64(");
                 assert_ne!(base, source, "missing std.ui base64 hook");
-                base.replacen(
+                let headed = base.replacen(
                     "module std.ui\n",
                     "module std.ui\nimport std.bytes as shikiUiBytes\n",
                     1,
-                )
+                );
+                assert_ne!(headed, base, "missing std.ui module header");
+                headed
             })
         }
         "std.regex" => include_str!("providers/regex.shiki"),

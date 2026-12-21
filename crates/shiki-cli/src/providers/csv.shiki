@@ -196,6 +196,20 @@ pub fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[
   Ok(rows)
 }
 
+pub fn native_record_at_bytes(b: octets.Bytes, pos: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
+  csv_check_options(opts)?
+  if pos < 0 || pos > b.len() {
+    return Err("CSV position out of range")
+  }
+  if !csv_more_records(b, pos) {
+    return Ok(None)
+  }
+  let delim = octets.Bytes.from_utf8(opts.delimiter.to_string())
+  let q_byte = opts.quote.to_int()
+  let (row, next, _) = csv_read_record(b, pos, delim, q_byte, 65536, 1000000000)?
+  Ok(Some((csv_cells_option(row), next)))
+}
+
 pub fn native_record_at(text: String, at: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
   csv_check_options(opts)?
   if at < 0 {
@@ -213,20 +227,19 @@ pub fn native_record_at(text: String, at: Int, opts: Options) -> Result[Option[(
   if scalars != at {
     return Err("CSV position out of range")
   }
-  let mut pos = if start == 0 { csv_skip_bom(b) } else { start }
-  if !csv_more_records(b, pos) {
-    return Ok(None)
+  let pos = if start == 0 { csv_skip_bom(b) } else { start }
+  match native_record_at_bytes(b, pos, opts)? {
+    None => Ok(None),
+    Some((cells, next)) => {
+      let mut read_scalars = 0
+      let mut i = start
+      while i < next {
+        if b.at(i) < 128 || b.at(i) >= 192 { read_scalars += 1 }
+        i += 1
+      }
+      Ok(Some((cells, at + read_scalars)))
+    },
   }
-  let delim = octets.Bytes.from_utf8(opts.delimiter.to_string())
-  let q_byte = opts.quote.to_int()
-  let (row, next, _) = csv_read_record(b, pos, delim, q_byte, 65536, 1000000000)?
-  let mut read_scalars = 0
-  let mut i = start
-  while i < next {
-    if b.at(i) < 128 || b.at(i) >= 192 { read_scalars += 1 }
-    i += 1
-  }
-  Ok(Some((csv_cells_option(row), at + read_scalars)))
 }
 
 pub fn native_columns(text: String, delimiter: Char) -> Result[Array[(String, Array[Option[String]])], String] {

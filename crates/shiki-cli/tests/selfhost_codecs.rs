@@ -443,5 +443,248 @@ fn main() -> Result[Unit, String] effects { Console } {
   Ok(())
 }
 "##;
+    // 6. Adversarial review regression tests (B2, B3, B4, B5)
+    // B2: @serde(default) / @serde(skip) honors field defaults, user impl Default,
+    //     @derive(Default) enums, and rejects types without Default.
+    let b2_defaults_json = r#"@derive(Eq)
+struct Limits {
+  max: Int = 100,
+  label: String = "default-limit",
+}
+@derive(Eq)
+struct CustomDef {
+  tag: String,
+  n: Int,
+}
+impl Default for CustomDef {
+  fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
+}
+@derive(Default, Eq)
+enum Mode {
+  Fast,
+  Slow,
+}
+@derive(Eq)
+struct Cfg {
+  @serde(default) limits: Limits,
+  @serde(default) custom: CustomDef,
+  @serde(skip) skipped_limits: Limits,
+  @serde(skip) skipped_custom: CustomDef,
+  @serde(default) mode: Mode,
+  name: String,
+}
+fn main() effects { Console } {
+  let j: Cfg = Json.decode("{\"name\":\"svc\"}").unwrap()
+  println(j)
+  assert j.limits.max == 100 && j.limits.label == "default-limit"
+  assert j.custom.tag == "custom" && j.custom.n == 42
+  assert j.skipped_limits.max == 100 && j.skipped_custom.n == 42
+  assert j.mode == Mode.Fast
+}
+"#;
+    verify_source_parity(dir, stage, "b2_default_impls_json", b2_defaults_json);
+    if providers {
+        let b2_defaults_ty = r#"@derive(Eq)
+struct Limits {
+  max: Int = 100,
+  label: String = "default-limit",
+}
+@derive(Eq)
+struct CustomDef {
+  tag: String,
+  n: Int,
+}
+impl Default for CustomDef {
+  fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
+}
+@derive(Default, Eq)
+enum Mode {
+  Fast,
+  Slow,
+}
+@derive(Eq)
+struct Cfg {
+  @serde(default) limits: Limits,
+  @serde(default) custom: CustomDef,
+  @serde(skip) skipped_limits: Limits,
+  @serde(skip) skipped_custom: CustomDef,
+  @serde(default) mode: Mode,
+  name: String,
+}
+fn main() effects { Console } {
+  let j: Cfg = Json.decode("{\"name\":\"svc\"}").unwrap()
+  let t: Cfg = Toml.decode("name = \"svc\"\n").unwrap()
+  let y: Cfg = Yaml.decode("name: svc\n").unwrap()
+  println((t, y))
+  assert j == t && t == y
+}
+"#;
+        verify_source_parity(dir, stage, "b2_default_impls_ty", b2_defaults_ty);
+    }
+
+    // B2 negative: type without Default must be rejected at compile time.
+    {
+        let bad_src = dir.join("b2_no_default.shiki");
+        let bad_exe = dir.join("b2_no_default.exe");
+        fs::write(
+            &bad_src,
+            "struct NoDef { x: Int }\nstruct Bad { @serde(default) d: NoDef, name: String }\nfn main() effects { Console } { let r: Result[Bad, String] = Json.decode(\"{\\\"name\\\":\\\"a\\\"}\"); println(r) }\n",
+        )
+        .unwrap();
+        let compiler = stage.unwrap_or_else(|| Path::new(RUST));
+        let build = Command::new(compiler)
+            .args([
+                "build",
+                "--target",
+                "native",
+                "--pipeline",
+                "core",
+                "-o",
+                bad_exe.to_str().unwrap(),
+                bad_src.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !build.status.success(),
+            "expected Stage 2 compile rejection for @serde(default) on NoDef"
+        );
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            stderr.contains("does not implement Default"),
+            "unexpected diagnostic for B2 NoDef: {stderr}"
+        );
+    }
+
+    // B3: Cross-module custom-serde helper cache isolation (mod_a.Rec vs mod_b.Rec)
+    {
+        let b3_dir = dir.join("b3_cross_mod");
+        fs::create_dir_all(&b3_dir).unwrap();
+        fs::write(
+            b3_dir.join("mod_a.shiki"),
+            r#"module mod_a
+pub fn enc_a(v: Int) -> Int { v - 10 }
+pub fn dec_a(w: Int) -> Int { w + 10 }
+pub struct Rec {
+  @serde(serialize = "enc_a", deserialize = "dec_a")
+  pub v: Int,
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            b3_dir.join("mod_b.shiki"),
+            r#"module mod_b
+pub fn enc_b(v: Int) -> Int { v - 200 }
+pub fn dec_b(w: Int) -> Int { w + 200 }
+pub struct Rec {
+  @serde(serialize = "enc_b", deserialize = "dec_b")
+  pub v: Int,
+}
+"#,
+        )
+        .unwrap();
+        let b3_main = b3_dir.join("main.shiki");
+        let body = if providers {
+            r#"import mod_a
+import mod_b
+fn main() effects { Console } {
+  let ja: mod_a.Rec = Json.decode("{\"v\":5}").unwrap()
+  let jb: mod_b.Rec = Json.decode("{\"v\":5}").unwrap()
+  let ta: mod_a.Rec = Toml.decode("v = 5\n").unwrap()
+  let tb: mod_b.Rec = Toml.decode("v = 5\n").unwrap()
+  let ya: mod_a.Rec = Yaml.decode("v: 5\n").unwrap()
+  let yb: mod_b.Rec = Yaml.decode("v: 5\n").unwrap()
+  println((ja.v, jb.v, ta.v, tb.v, ya.v, yb.v))
+  assert ja.v == 15 && jb.v == 205
+  assert ta.v == 15 && tb.v == 205
+  assert ya.v == 15 && yb.v == 205
+}
+"#
+        } else {
+            r#"import mod_a
+import mod_b
+fn main() effects { Console } {
+  let ja: mod_a.Rec = Json.decode("{\"v\":5}").unwrap()
+  let jb: mod_b.Rec = Json.decode("{\"v\":5}").unwrap()
+  println((ja.v, jb.v))
+  assert ja.v == 15 && jb.v == 205
+}
+"#
+        };
+        fs::write(&b3_main, body).unwrap();
+        verify_file_parity(&b3_dir, stage, "b3_cross_mod_custom", &b3_main);
+    }
+
+    // B4: Untagged-enum decoding threads the value budget across failed attempts
+    //     so deeply nested backtracking fails fast instead of taking O(2^n).
+    let b4_untagged_dos = if providers {
+        r#"@serde(untagged)
+enum U {
+  A(Array[U]),
+  B(Array[U]),
+}
+fn main() effects { Console } {
+  let input = "[".repeat(80) + "1" + "]".repeat(80)
+  let j: Result[U, String] = Json.decode(input)
+  let y: Result[U, String] = Yaml.decode(input)
+  println((j, y))
+  assert j.is_err() && y.is_err()
+}
+"#
+    } else {
+        r#"@serde(untagged)
+enum U {
+  A(Array[U]),
+  B(Array[U]),
+}
+fn main() effects { Console } {
+  let input = "[".repeat(80) + "1" + "]".repeat(80)
+  let j: Result[U, String] = Json.decode(input)
+  println(j)
+  assert j.is_err()
+}
+"#
+    };
+    let t_b4 = std::time::Instant::now();
+    verify_source_parity(dir, stage, "b4_untagged_budget", b4_untagged_dos);
+    assert!(
+        t_b4.elapsed().as_secs() < 30,
+        "untagged-enum budget test took too long: {:?}",
+        t_b4.elapsed()
+    );
+
+    // B5: Linear O(n) scaling of csv.open_text / csv.next_text on 3,000 rows
+    let b5_csv_linear = r#"import std.csv as csv
+struct Item { id: Int, name: String }
+fn main() -> Result[Unit, String] effects { Console } {
+  let mut rows: Array[String] = ["id,name"]
+  for i in 0..<3000 {
+    rows = rows.push(i.to_string() + ",row_" + i.to_string())
+  }
+  let text = rows.join("\n") + "\n"
+  let mut rd = csv.open_text(text, csv.options())?
+  let mut count = 0
+  let mut sum = 0
+  let mut last = ""
+  loop {
+    match csv.next_text(rd)? {
+      Some((cells, next)) => {
+        let item: Item = Csv.decode_record(next.header, cells, next.options)?
+        count += 1
+        sum += item.id
+        last = item.name
+        rd = next
+      },
+      None => break,
+    }
+  }
+  println((count, sum, last))
+  assert count == 3000 && sum == 4498500 && last == "row_2999"
+  Ok(())
+}
+"#;
+    verify_source_parity(dir, stage, "b5_csv_linear_stream", b5_csv_linear);
+
     verify_source_parity(dir, stage, "stdlib_modules_probe", stdlib_probe);
 }
