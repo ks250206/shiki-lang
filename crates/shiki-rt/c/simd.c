@@ -427,7 +427,10 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
   return 0;
 }
 
+static U columnar(Context *, Frame *, const Site *, U);
 U shiki_rt_simd(Context *ctx, Frame *f, const Site *s, U code) {
+  if (code >= 0x1000 && code < 0x1100)
+    return columnar(ctx, f, s, code - 0x1000);
   U op = code / 4, lane = code % 4;
   if (op >= SIMD_SPLAT)
     return simd_move(ctx, f, s, op);

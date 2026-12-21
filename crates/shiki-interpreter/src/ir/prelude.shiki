@@ -882,6 +882,17 @@ pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool) -> Array[T] {
   out
 }
 
+// Column generators have the same length bound as Array.filled (ADR 0221).
+pub fn array_from_fn[T](n: Int, f: fn(Int) -> T) -> WgOr[Array[T]] {
+  if n < 0 || n > 16777216 {
+    WgFail("SHK-R007 invalid array length: expected 0..=16777216")
+  } else {
+    let mut out: Array[T] = []
+    for i in 0..<n { out = out.push(f(i)) }
+    WgOk(out)
+  }
+}
+
 pub fn array_filled[T](n: Int, x: T) -> WgOr[Array[T]] {
   if n < 0 || n > 16777216 {
     WgFail("SHK-R007 invalid array length: expected 0..=16777216")

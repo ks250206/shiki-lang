@@ -321,7 +321,7 @@ pub fn barrier(name: String) -> Bool {
 
 fn leaf(f: Function) -> Option[Int] {
   let name = f.signature.item.name
-  if !plain(f) || f.blocks.len() != 1 || f.signature.row != ir.pure() || barrier(name) {
+  if !plain(f) || f.blocks.len() != 1 || f.signature.row != ir.pure() || barrier(name) || name == "std.data::pack_nullable" {
     return None
   }
   let b = f.blocks[0]

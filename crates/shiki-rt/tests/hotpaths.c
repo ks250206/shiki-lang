@@ -10,6 +10,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/maps.c"
 #include "../c/collections.c"
 #include "../c/simd.c"
+#include "../c/columnar.c"
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;
@@ -243,6 +244,29 @@ static void packed_simd(Context *ctx, Frame *f) {
   free(s);
 }
 
+static void columnar_views(Frame *f) {
+  Slot a = {0}, groups = {0}, totals = {0};
+  assert(df_array(f, &a, 131, opt_int));
+  df_put(a, 63, -5);
+  df_put(a, 64, 17);
+  df_put(a, 129, -5);
+  Slot view = a;
+  view.ptr = df_data(a) + 63;
+  view.u.len = 67;
+  assert(project(logical_field(view, 0), 0).word == -5);
+  assert(project(logical_field(view, 1), 0).word == 17);
+  assert(!logical_field(view, 2).word);
+  assert(df_groups(f, &groups, view, DF_INT));
+  Slot keys = project(groups, 0), ids = project(groups, 1);
+  assert(keys.u.len == 2 && df_word(keys, 0) == -5 && df_word(keys, 1) == 17);
+  assert(df_index(ids, 2) == -1 && df_index(ids, 66) == 0);
+  assert(df_totals(f, &totals, DF_INTS, view, ids, 2, DF_SUM));
+  assert(df_word(project(totals, 0), 0) == -10);
+  release(f, &totals);
+  release(f, &groups);
+  release(f, &a);
+}
+
 int main(void) {
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
@@ -260,6 +284,7 @@ int main(void) {
   maps(root);
   text_views(&ctx, root);
   packed_simd(&ctx, root);
+  columnar_views(root);
   dense_arrays(&ctx, root, INTEGER);
   dense_arrays(&ctx, root, BOOLEAN);
   Slot *r = root->slots;

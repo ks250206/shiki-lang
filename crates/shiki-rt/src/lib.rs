@@ -72,7 +72,8 @@ pub mod io {
                 include_str!("../c/values.c"),
                 include_str!("../c/maps.c"),
                 include_str!("../c/collections.c"),
-                include_str!("../c/simd.c")
+                include_str!("../c/simd.c"),
+                include_str!("../c/columnar.c")
             )
         };
     }

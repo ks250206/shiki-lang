@@ -17,6 +17,7 @@ fn main() {
             "maps.c",
             "collections.c",
             "simd.c",
+            "columnar.c",
             "startup.c",
             "parallel.c",
         ] {

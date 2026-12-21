@@ -39,6 +39,7 @@ fn optimize_native(
 }
 
 mod ad;
+mod columnar;
 mod emit;
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -471,6 +472,7 @@ fn generate_internal<M: Module>(
                 program.program(),
                 &plan.functions[n],
                 loop_mode,
+                config.option_repr,
             )?;
         } else {
             emit::translate(m, b, &mut rt, &mut out, n, f)?;
@@ -703,7 +705,14 @@ fn emit_verified_object(
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
     // Only native objects import the scheduler. In-process JITs execute
     // the same verified kernels with the ordinary direct call convention.
-    if !bootstrap && core.functions.iter().any(ir::core::Function::parallel_leaf) {
+    if !bootstrap
+        && core.functions.iter().any(|f| {
+            f.parallel_leaf()
+                || config.option_repr
+                    && columnar::kernel(core, f)
+                        .is_some_and(|op| matches!((op - 0x1000) / 8, 11..=17))
+        })
+    {
         import(&mut m, "shiki_rt_parallel")?;
     }
     let generated = generate_internal(&mut m, verified, config, rc_elision, bootstrap, loop_mode)?;

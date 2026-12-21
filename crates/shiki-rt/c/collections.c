@@ -644,7 +644,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   if (op == 15) {
     Slot *array = &r[s->ids[0]];
     size_t at = (size_t)r[s->ids[1]].word;
-    if (at < array->u.len && array->kind == ARRAY && lane_width(*array) == sizeof(Slot)) {
+    if (at < array->u.len && array->kind == ARRAY && !text_options(*array) && lane_width(*array) == sizeof(Slot)) {
       *out = retain(f, ((const Slot *)array->ptr)[at]);
       return 0;
     }
@@ -875,7 +875,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     size_t left = op == TEXT ? (size_t)s->imm : a.u.len,
            right = op == 20 ? b.u.len : 0;
     *out = zero;
-    if (op == 21 && a.kind == BYTE_ARRAY) {
+    if (op == 21 && (a.kind == BYTE_ARRAY || nullable_words(a) || text_options(a) || text_selection(a))) {
       *out = retain(f, a);
       return 0;
     }
@@ -1129,7 +1129,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return 0;
     }
     int rescan = !push && d < depth(a) && depth(logical_field(a, at)) + 1 == depth(a);
-    if (a.kind == ARRAY && lane_width(a) == sizeof(Slot) && s->imm && !a.borrowed &&
+    if (a.kind == ARRAY && !text_options(a) && lane_width(a) == sizeof(Slot) && s->imm && !a.borrowed &&
         unique(h) && a.ptr == h->fields && a.u.len == h->len) {
       if (n > h->capacity) {
         size_t cap = n + n / 2;
@@ -1153,7 +1153,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         goto oom;
       // Shared arrays of records already contain Slots. Decode only when
       // materializing a mixed array from packed lanes.
-      if (lane_width(a) == sizeof(Slot)) {
+      if (!text_options(a) && lane_width(a) == sizeof(Slot)) {
         const Slot *src = a.ptr;
         for (size_t i = 0; i < a.u.len; i++)
           if (i != at) h->fields[i] = retain(f, src[i]);

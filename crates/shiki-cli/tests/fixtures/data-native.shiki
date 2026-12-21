@@ -1,0 +1,74 @@
+import std.data as d
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let k = d.nullable("k", [Some(3), None, Some(-1), Some(3), Some(7), Some(7)])
+  let v = d.nullable("v", [Some(4), Some(0), Some(-2), Some(1), None, None])
+  let x = d.nullable("x", [Some(1.0e308), None, Some(-0.0), Some(-1.0e308), None, None])
+  let t = d.series("t", ["a", "b", "c", "a", "b", "a"])
+  let df = d.frame([d.Ints(k), d.Ints(v), d.Floats(x), d.Strings(t)])?
+  let g = df.group_by("k")?
+  let a = g.agg([("v", d.Sum), ("v", d.Mean), ("v", d.Count), ("v", d.Min), ("v", d.Max), ("x", d.Mean), ("x", d.Count)])?
+  println(a.ints("k")?.values)
+  println(a.ints("v_sum")?.values)
+  println(a.floats("v_mean")?.values)
+  println(a.ints("v_count")?.values)
+  println(a.ints("v_min")?.values)
+  println(a.ints("v_max")?.values)
+  println(a.floats("x_mean")?.values)
+  println(a.ints("x_count")?.values)
+  println(g.count_rows("n")?.int_values("n")?)
+  let dim = d.frame([d.Ints(d.nullable("k", [Some(3), Some(-1), None, Some(3)])), d.Strings(d.series("w", ["a", "b", "c", "d"]))])?
+  println(df.inner_join(dim, "k")?.strings("w")?.values)
+  println(df.left_join(dim, "k")?.strings("w")?.values)
+  println(df.filter([true, false, true, true, false, false])?.ints("v")?.values)
+  println(df.head(0)?.group_by("k")?.sum("v")?.rows)
+  println(df.sort_by("v", true)?.strings("t")?.values)
+  println(df.filter([true]).map(fn(z: d.DataFrame) { z.rows }))
+  println(df.group_by("x").map(fn(z: d.Groups) { z.size }))
+  println(df.inner_join(df, "k").map(fn(z: d.DataFrame) { z.rows }))
+  let other = d.frame([d.Strings(d.series("k", ["3"]))])?
+  println(df.left_join(other, "k").map(fn(z: d.DataFrame) { z.rows }))
+  println(d.frame([d.Ints(k), d.Ints(k)]).map(fn(z: d.DataFrame) { z.rows }))
+  println(d.frame([d.Ints(k), d.Strings(d.series("z", ["x"]))]).map(fn(z: d.DataFrame) { z.rows }))
+  let overflow = d.frame([d.Ints(d.series("k", [1, 1, 1])), d.Ints(d.series("v", [9223372036854775807, 1, -1]))])?
+  println(overflow.group_by("k")?.sum("v").map(fn(z: d.DataFrame) { z.rows }))
+  let many = d.frame([d.Ints(d.series("k", Array.filled(1100, 1)))])?
+  println(many.left_join(many, "k").map(fn(z: d.DataFrame) { z.rows }))
+  let mut xs = x.values
+  xs[0] = None
+  println(xs.push(Some(2.5)))
+  println(x.values[0])
+  let mut ts = t.values
+  ts[0] = None
+  println(ts)
+  println(t.to_values()?)
+  let big = d.frame([d.Ints(d.nullable("k", Array.from_fn(270001, fn(i: Int) { if i % 67 == 0 { None } else { Some(i % 1001 - 20) } }))), d.Ints(d.series("v", Array.from_fn(270001, fn(i: Int) { i })))])?
+  let bg = big.group_by("k")?
+  println(bg.count_rows("n")?.int_values("n")?)
+  println(bg.sum("v")?.ints("v")?.values)
+  println(big.left_join(dim, "k")?.strings("w")?.null_count())
+  let names = d.nullable("name", Array.from_fn(12289, fn(i: Int) {
+    if i % 5 == 0 { None } else if i % 3 == 0 { Some("式") } else { Some("a") }
+  }))
+  let flags = d.nullable("flag", Array.from_fn(12289, fn(i: Int) {
+    if i % 9 == 0 { None } else { Some(i % 7 == 0) }
+  }))
+  let selected = d.frame([d.Strings(names), d.Bools(flags)])?.filter(Array.from_fn(12289, fn(i: Int) { i % 2 == 0 }))?
+  println(selected.group_by("name")?.count_rows("n")?.int_values("n")?)
+  println(selected.bools("flag")?.null_count())
+  println(selected.head(10)?.bools("flag")?.values)
+  let labels = d.frame([d.Strings(d.nullable("name", [Some("式"), Some("a"), None, Some("式")])), d.Ints(d.series("n", [1, 2, 3, 4]))])?
+  println(selected.head(12)?.left_join(labels, "name")?.ints("n")?.values)
+  println(selected.inner_join(labels, "name")?.rows)
+  let mut updated = selected.strings("name")?.values
+  updated[1] = Some("changed")
+  println(updated[1])
+  println(selected.strings("name")?.values[1])
+  println(d.frame([d.Floats(d.series("x", [0.0 / 0.0]))]).map(fn(z: d.DataFrame) { z.rows }))
+  println(d.frame([d.Ints(d.Series { name: "x", nullable: false, values: [Some(1), None] })]).map(fn(z: d.DataFrame) { z.rows }))
+  let texts = d.series("key", ["", "a", "\0a", "a\0", "1234567", "12345678", "123456789", "12345678", ""])
+  let words = d.frame([d.Strings(texts)])?
+  println(words.group_by("key")?.count_rows("n")?.int_values("n")?)
+  println(words.inner_join(words, "key")?.rows)
+  Ok(())
+}

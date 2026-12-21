@@ -33,6 +33,7 @@ struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     frame: Value,
     rc: bool,
+    option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
     synced: BTreeSet<ValueId>,
     complex: BTreeSet<ValueId>,
@@ -699,7 +700,12 @@ impl<M: Module> Slots<'_, '_, M> {
                     // Null-pointer niche: no discriminant word is written.
                     data.clear();
                     33
-                } else if repr.is_unboxed_option_or_result() {
+                } else if repr.is_unboxed_option_or_result()
+                    // A float option fits in the private Slot payload. Keep
+                    // the normal ownership plan, including for boxed parents.
+                    || (self.option_repr && abi::is_builtin_option_adt(&p.adts[id.0])
+                        && matches!(&i.result.ty, IrTy::Adt(_, args) if args.as_slice() == [IrTy::F64]))
+                {
                     32
                 } else {
                     6
@@ -864,6 +870,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     p: &Program<Function>,
     plan: &abi::Frame,
     loop_mode: LoopMode,
+    option_repr: bool,
 ) -> Result<(), Error> {
     let f = &p.functions[n];
     let ptr = m.isa().pointer_type();
@@ -943,7 +950,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let kernel = if insert || tracking {
         None
     } else {
-        crate::simd::native_kernel(&f.signature.item.name, params.len())
+        option_repr
+            .then(|| crate::native_codegen::columnar::kernel(p, f))
+            .flatten()
+            .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
     let extra = insert || kernel.is_some() || adapter.is_some();
     let ready = body.b.create_block();
@@ -1039,6 +1049,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body,
         frame: local,
         rc: plan.rc_elision,
+        option_repr,
     };
     s.body.b.switch_to_block(ready);
     for (j, &id) in params.iter().enumerate() {

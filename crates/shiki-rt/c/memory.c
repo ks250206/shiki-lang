@@ -220,7 +220,51 @@ static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
 // projections, comparisons and niche wrappers see exactly the same value.
 static const char int_lanes[] = "@i64";
 static const char bool_lanes[] = "@bool";
+// ADR 0329. Numeric options own words followed by a validity bitmap. The
+// capacity is the original lane count, including for nonzero-offset views.
+// A required text column pins its original Array[String] as its only child.
+static const char opt_int[] = "@option_int", opt_bool[] = "@option_bool",
+                  opt_float[] = "@option_float", opt_text[] = "@option_text",
+                  selected_text[] = "@selected_text";
+static int nullable_words(Slot v) {
+  if (v.kind != ARRAY) return 0;
+  const char *d = v.owner->descriptor;
+  return d == opt_int || d == opt_float || d == opt_bool;
+}
+static int text_options(Slot v) {
+  return v.kind == ARRAY && v.owner->descriptor == opt_text;
+}
+static int text_selection(Slot v) {
+  return v.kind == ARRAY && v.owner->descriptor == selected_text;
+}
+static uint64_t *validity(Header *h) {
+  return (uint64_t *)h->fields + h->capacity;
+}
+static int valid_word(Slot v, size_t i) {
+  size_t j = ((const int64_t *)v.ptr - (const int64_t *)v.owner->fields) + i;
+  return (validity(v.owner)[j / 64] >> (j % 64)) & 1;
+}
+static Slot option_word(Slot v, size_t i) {
+  if (!valid_word(v, i)) return (Slot){.kind = TAG, .ptr = "None"};
+  const char *d = v.owner->descriptor;
+  return (Slot){.word = 1, .kind = INLINE, .ptr = "Some",
+                .inner = d == opt_int ? INTEGER : d == opt_float ? FLOAT64 : BOOLEAN,
+                .u.payload = ((const int64_t *)v.ptr)[i]};
+}
 static Slot array_item(Slot a, size_t i) {
+  if (nullable_words(a)) return option_word(a, i);
+  if (text_selection(a)) {
+    int64_t row = ((const int64_t *)a.ptr)[i];
+    if (row < 0) return (Slot){.kind = NICHE_OPT};
+    a = a.owner->fields[0];
+    i = (size_t)row;
+  }
+  if (text_options(a)) {
+    Slot item = ((const Slot *)a.ptr)[i];
+    item.kind = NICHE_OPT;
+    item.inner = TEXT;
+    return item;
+  }
   if (a.kind == BYTE_ARRAY) {
     Slot v = {0};
     v.kind = INTEGER;
