@@ -23,9 +23,41 @@ fn input(v: &V) -> Data<&str> {
     }
 }
 
+/// Narrow packed Array[Int] words directly into the decoder input.
+/// Short strings stay on the stack and can use Text's inline storage.
+pub(crate) fn packed_utf8(words: &[u64]) -> Data<V> {
+    if words.len() > BYTE_LIMIT {
+        return Err("byte limit exceeded".into());
+    }
+    let narrow = |dst: &mut [u8]| -> Data<()> {
+        for (byte, &word) in dst.iter_mut().zip(words) {
+            *byte = u8::try_from(word).map_err(|_| "byte outside 0..255")?;
+        }
+        Ok(())
+    };
+    let mut short = [0u8; 32];
+    if let Some(bytes) = short.get_mut(..words.len()) {
+        narrow(bytes)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?;
+        Ok(V::Lit(shiki_syntax::Literal::String(text.into())))
+    } else {
+        let mut bytes = vec![0; words.len()];
+        narrow(&mut bytes)?;
+        Ok(string(
+            String::from_utf8(bytes).map_err(|_| "invalid UTF-8")?,
+        ))
+    }
+}
+
 fn run(name: &str, a: &[V]) -> Data<V> {
     match name {
         "Bytes.utf8" => array_slice(input(&a[0])?.as_bytes()),
+        "Bytes.from_utf8"
+            if let V::Array(crate::array::Buffer::Packed(p), _) = &a[0]
+                && p.kind == crate::array::Kind::Int =>
+        {
+            packed_utf8(&p.data)
+        }
         "Bytes.from_utf8" => Ok(string(
             String::from_utf8(bytes(&a[0])?).map_err(|_| "invalid UTF-8")?,
         )),

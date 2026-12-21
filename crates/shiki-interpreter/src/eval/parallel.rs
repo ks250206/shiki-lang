@@ -19,6 +19,7 @@ impl Vm<'_> {
     pub(super) fn array_job(&mut self, op: &str, args: &[Value], span: Span) -> Fallible<Value> {
         let job = ArrayJob { op, args, span };
         let f = args.last().unwrap();
+        let types = self.types;
         let (globals, captures, policy, depth) =
             (self.globals, self.captures, self.policy, self.depth);
         let (measures, control, call_stack) = (
@@ -34,6 +35,7 @@ impl Vm<'_> {
                 let mut out = std::io::sink();
                 let mut vm = Vm {
                     globals,
+                    types,
                     captures,
                     policy,
                     depth,

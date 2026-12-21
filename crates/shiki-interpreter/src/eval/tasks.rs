@@ -517,6 +517,7 @@ impl Vm<'_> {
         let stop = Arc::new(OnceLock::new());
         let mut control = self.control.clone();
         control.groups.push((stop.clone(), width));
+        let types = self.types;
         let (globals, captures, policy, depth) =
             (self.globals, self.captures, self.policy, self.depth);
         let measures = &self.measures;
@@ -538,6 +539,7 @@ impl Vm<'_> {
         let run = |i: usize, t, out: &mut dyn Write| {
             let mut vm = Vm {
                 globals,
+                types,
                 captures,
                 policy,
                 depth,

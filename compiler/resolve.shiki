@@ -123,6 +123,7 @@ pub struct Globals {
 
 struct Loader {
   parsed: Map[String, Program],
+  constants: Map[String, Map[String, comptime.Constant]],
   sources: Array[(String, String)],
   modules: Array[Option[Module]],
   active: Set[String],
@@ -223,11 +224,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       Err(d) => return Err(located(file, d)),
     },
   }
-  let evaluated = match comptime.evaluate(parsed) {
-    Ok(e) => e,
-    Err(d) => return Err(located(file, d)),
-  }
-  let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(evaluated.program) } else { evaluated.program }
+  let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(parsed) } else { parsed }
   let mut l = l
   let ancestors = l.active
   match expected {
@@ -291,6 +288,31 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       selected = selected.insert(n.text, home)
     }
   }
+  // Evaluate after visiting imports, retaining the original DFS file ids.
+  // A module exports only its own constants and explicit public re-exports.
+  let mut imports: Map[String, Option[comptime.Constant]] = Map.new()
+  let mut exports: Map[String, comptime.Constant] = Map.new()
+  for imp in program.imports {
+    let dep = module_at(l, l.ids.get(imp.path).unwrap())
+    let constants = l.constants.get(imp.path).unwrap()
+    for (name, value) in constants.iter() {
+      let visibility = dep.values.get(name)
+      let visible = if visibility == Some(Visibility.Private) { None } else { Some(value) }
+      if imp.names.is_empty() {
+        imports = imports.insert(imp.alias.text + "::" + name, visible)
+      } else if imp.names.iter().any(fn(n: Name) { n.text == name }) {
+        imports = imports.insert(name, visible)
+        if imp.visibility == Visibility.Public && visibility == Some(Visibility.Public) {
+          exports = exports.insert(name, value)
+        }
+      }
+    }
+  }
+  let evaluated = match comptime.evaluate_loaded(program, imports) {
+    Ok(e) => e,
+    Err(d) => return Err(located(file, d)),
+  }
+  let program = evaluated.program
   // ADR 0119. Imported associated functions can look like methods or
   // built-in calls (e.g. a selected Watch.new). Only a method has a
   // receiver child. Keep the written owner for origin() to qualify.
@@ -352,6 +374,14 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   modules[file] = Some(md)
   let l = Loader { modules, ..l }
   check_selected(l, file)?
+  let mut l = l
+  if !exports.is_empty() {
+    let mut values = md.values
+    for name in exports.keys() { values = values.insert(name, Visibility.Public) }
+    l.modules[file] = Some(Module { values, ..md })
+  }
+  for (name, value) in evaluated.values { exports = exports.insert(name, value) }
+  l.constants = l.constants.insert(path, exports)
   link(l, file)?
   Ok(Loader { active: ancestors, ..l })
 }
@@ -720,7 +750,7 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
 
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
   let (_, entry) = sources[0]
-  let l = Loader { parsed, sources, modules: [None], active: Set.new(), ids: Map.new() }
+  let l = Loader { parsed, sources, constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
   let mut l = visit(l, entry, 0, "@", None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
@@ -729,6 +759,31 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
   let mut modules: Array[Module] = []
   for m in l.modules { modules = modules.push(m.unwrap()) }
   Ok(modules)
+}
+
+@test
+fn folds_imported_constants_in_dependency_order() {
+  let base = ("base", "module base\npub const STEP: Int = HIDDEN + 1\nconst HIDDEN: Int = 2\npub const ITEMS: Array[Int] = [STEP, HIDDEN]")
+  let config = ("config", "module config\nimport base as b\npub import base.{STEP}\npub const SIZE: Int = comptime { b.ITEMS[0] } * STEP")
+  let entry = ("@", "import config as cfg\nimport config.{SIZE}\nconst ANSWER: Int = SIZE + cfg.STEP + LOCAL\nconst LOCAL: Int = 30\nfn f() -> Int { comptime { cfg.SIZE + SIZE } }")
+  let p = load([entry, config, base]).unwrap()[0].program
+  assert p.arena[p.consts[0].value].kind == Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(42)))
+  let body = p.arena[p.functions[0].body]
+  assert p.arena[body.children[0]].kind == Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(18)))
+  let direct = load([("@", "import base\nfn f() -> Int { base.STEP }"), base]).unwrap()[0].program
+  assert direct.arena[direct.arena[direct.functions[0].body].children[0]].kind == Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(3)))
+}
+
+@test
+fn preserves_constant_diagnostics_across_imports() {
+  let entry = ("@", "import base as b\nconst X: Int = b.VALUE")
+  let cycle = load([entry, ("base", "module base\npub const VALUE: Int = B\nconst B: Int = VALUE")]).unwrap_err()
+  assert cycle.code == "SHK-C004" && cycle.at.file == 1
+  assert load([entry, ("base", "module base\nimport base")]).unwrap_err().code == "SHK-I003"
+  assert load([entry, ("base", "module base\nconst VALUE: Int = 2")]).unwrap_err().code == "SHK-N004"
+  assert load([entry, ("base", "module base\npub const VALUE: Int = 1 / 0")]).unwrap_err().code == "SHK-C003"
+  assert load([entry, ("base", "module base\npub const VALUE: Bool = true")]).unwrap_err().code == "SHK-T001"
+  assert load([entry, ("base", "module base\npub fn VALUE() -> Int { 0 }")]).unwrap_err().code == "SHK-C001"
 }
 
 // ---------------------------------------------------------- qualifying

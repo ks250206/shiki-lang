@@ -7,23 +7,45 @@ thread_local! {
 }
 
 // Keep the last compilation per thread, without exposing Rust handles.
-fn compile(pattern: &str) -> Option<Regex> {
-    LAST.with(|cache| {
-        if let Some((_, re)) = cache.borrow().as_ref().filter(|(key, _)| key == pattern) {
-            return Some(re.clone());
-        }
-        let build = |p: &str| {
-            RegexBuilder::new(p)
-                .size_limit(1 << 20)
-                .dfa_size_limit(1 << 20)
-                .nest_limit(64)
-                .build()
-                .ok()
-        };
-        let re = build(pattern).or_else(|| build(&literal_braces(pattern)?))?;
-        *cache.borrow_mut() = Some((pattern.into(), re.clone()));
-        Some(re)
-    })
+fn compile_result(pattern: &str) -> Result<Regex, String> {
+    if let Some(re) = LAST.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(key, _)| key == pattern)
+            .map(|(_, re)| re.clone())
+    }) {
+        return Ok(re);
+    }
+    let build = |p: &str| {
+        RegexBuilder::new(p)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .nest_limit(64)
+            .build()
+            .map_err(|error| {
+                let reason = match &error {
+                    regex::Error::Syntax(text) => text
+                        .rsplit_once("\nerror: ")
+                        .map_or(text.as_str(), |(_, reason)| reason)
+                        .to_owned(),
+                    regex::Error::CompiledTooBig(limit) => {
+                        format!("compiled regex exceeds size limit of {limit} bytes")
+                    }
+                    other => other.to_string(),
+                };
+                format!("invalid or oversized regex: {reason}")
+            })
+    };
+    let re = match build(pattern) {
+        Ok(re) => re,
+        Err(error) => match literal_braces(pattern).map(|p| build(&p)) {
+            Some(Ok(re)) => re,
+            _ => return Err(error),
+        },
+    };
+    LAST.with(|cache| *cache.borrow_mut() = Some((pattern.into(), re.clone())));
+    Ok(re)
 }
 
 const LIMIT: usize = 16 << 20;
@@ -112,12 +134,64 @@ fn counted_repetition(rest: &[char]) -> bool {
 }
 
 const MATCHES: usize = 65_536;
-fn push(out: &mut String, s: &str) -> Option<()> {
+fn push(out: &mut String, s: &str) -> Result<(), String> {
     if out.len() + s.len() > LIMIT {
-        return None;
+        return Err("regex output limit exceeded".into());
     }
     out.push_str(s);
-    Some(())
+    Ok(())
+}
+
+/// Reject a replacement template that names a group the pattern lacks.
+fn check_template(re: &Regex, template: &str) -> Result<(), String> {
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
+        let (name, braced, next) = if bytes.get(i + 1) == Some(&b'{') {
+            match template[i + 2..].find('}') {
+                Some(end) => (&template[i + 2..i + 2 + end], true, i + 3 + end),
+                None => ("", true, i + 1),
+            }
+        } else {
+            let end = template[i + 1..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map_or(template.len(), |k| i + 1 + k);
+            (&template[i + 1..end], false, end)
+        };
+        i = next.max(i + 1);
+        if name.is_empty() {
+            continue;
+        }
+        let exists = match name.parse::<usize>() {
+            Ok(n) => n < re.captures_len(),
+            Err(_) => re.capture_names().flatten().any(|n| n == name),
+        };
+        if exists {
+            continue;
+        }
+        let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+        return Err(if !braced && digits > 0 && digits < name.len() {
+            format!(
+                "no group named {name} in the replacement; write ${{{}}}{} for group {} followed by text",
+                &name[..digits],
+                &name[digits..],
+                &name[..digits]
+            )
+        } else if braced {
+            format!("no group ${{{name}}} in the pattern")
+        } else {
+            format!("no group ${name} in the pattern")
+        });
+    }
+    Ok(())
 }
 
 // Validate references even when there are no matches. Check each append
@@ -127,7 +201,7 @@ fn expand(
     mut template: &str,
     caps: Option<&regex::Captures<'_>>,
     out: &mut String,
-) -> Option<()> {
+) -> Result<(), String> {
     while let Some((before, tail)) = template.split_once('$') {
         push(out, before)?;
         if let Some(rest) = tail.strip_prefix('$') {
@@ -156,7 +230,10 @@ fn expand(
         }
         let idx = match name.parse::<usize>() {
             Ok(i) if i < re.captures_len() => i,
-            _ => re.capture_names().position(|n| n == Some(name))?,
+            _ => re
+                .capture_names()
+                .position(|n| n == Some(name))
+                .ok_or_else(|| format!("no group ${name} in the pattern"))?,
         };
         if let Some(m) = caps.and_then(|c| c.get(idx)) {
             push(out, m.as_str())?;
@@ -165,17 +242,25 @@ fn expand(
     push(out, template)
 }
 
-fn replace(re: &Regex, s: &str, replacement: &str, all: bool, expand_groups: bool) -> Output {
+fn replace(
+    re: &Regex,
+    s: &str,
+    replacement: &str,
+    all: bool,
+    expand_groups: bool,
+) -> Result<Vec<u8>, String> {
     if expand_groups {
-        expand(re, replacement, None, &mut String::new())?;
+        check_template(re, replacement)?;
     }
     let mut out = String::new();
     let mut last = 0;
     for (i, caps) in re.captures_iter(s).enumerate() {
         if i >= MATCHES {
-            return None;
+            return Err("regex match limit exceeded".into());
         }
-        let m = caps.get(0)?;
+        let m = caps
+            .get(0)
+            .ok_or_else(|| "pattern.replace failed".to_string())?;
         push(&mut out, &s[last..m.start()])?;
         if expand_groups {
             expand(re, replacement, Some(&caps), &mut out)?;
@@ -188,17 +273,21 @@ fn replace(re: &Regex, s: &str, replacement: &str, all: bool, expand_groups: boo
         }
     }
     push(&mut out, &s[last..])?;
-    Some(out.into_bytes())
+    Ok(out.into_bytes())
 }
 
-fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Output {
+fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, String> {
     let index = match (op, extra) {
         (_, []) => None,
         ("captures" | "captures_all", [name]) => {
-            let name = text(name)?;
-            Some(re.capture_names().position(|n| n == Some(name))?)
+            let name = text(name).ok_or_else(|| "invalid UTF-8".to_string())?;
+            Some(
+                re.capture_names()
+                    .position(|n| n == Some(name))
+                    .ok_or_else(|| "unknown capture group name".to_string())?,
+            )
         }
-        _ => return None,
+        _ => return Err(format!("pattern.{op} failed")),
     };
     let mut out = match op {
         "captures" => vec![],
@@ -208,93 +297,138 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Output {
     let mut last = 0;
     for (i, caps) in re.captures_iter(s).enumerate() {
         if i >= MATCHES {
-            return None;
+            return Err("regex match limit exceeded".into());
         }
         if i > 0 {
             out.push(b',');
         }
         if op == "segments" {
-            let m = caps.get(0)?;
+            let m = caps.get(0).ok_or_else(|| format!("pattern.{op} failed"))?;
             out.push(b'[');
-            serde_json::to_writer(&mut out, &s[last..m.start()]).ok()?;
+            serde_json::to_writer(&mut out, &s[last..m.start()]).map_err(|e| e.to_string())?;
             out.push(b',');
             last = m.end();
         }
         if let Some(idx) = index {
-            serde_json::to_writer(&mut out, &caps.get(idx).map(span)).ok()?;
+            serde_json::to_writer(&mut out, &caps.get(idx).map(span)).map_err(|e| e.to_string())?;
         } else {
             let groups = caps.iter().map(|m| m.map(span)).collect::<Vec<_>>();
-            serde_json::to_writer(&mut out, &groups).ok()?;
+            serde_json::to_writer(&mut out, &groups).map_err(|e| e.to_string())?;
         }
         if out.len() > LIMIT {
-            return None;
+            return Err("regex output limit exceeded".into());
         }
         if op == "captures" {
-            return Some(out);
+            return Ok(out);
         }
         if op == "segments" {
             out.push(b']');
         }
     }
     if op == "captures" {
-        return Some(b"null".to_vec());
+        return Ok(b"null".to_vec());
     }
     if op == "segments" {
         out.extend_from_slice(b"],");
-        serde_json::to_writer(&mut out, &s[last..]).ok()?;
+        serde_json::to_writer(&mut out, &s[last..]).map_err(|e| e.to_string())?;
     }
     out.push(b']');
-    (out.len() <= LIMIT).then_some(out)
+    if out.len() > LIMIT {
+        return Err("regex output limit exceeded".into());
+    }
+    Ok(out)
 }
 
-pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+fn run_result(op: &str, args: &[&[u8]]) -> Result<Vec<u8>, String> {
     let [pattern, rest @ ..] = args else {
-        return None;
+        return Err(format!("pattern.{op} failed"));
     };
-    if pattern.len() > 1024 || rest.iter().any(|a| a.len() > LIMIT) {
-        return None;
-    }
-    let re = compile(text(pattern)?)?;
-    match (op, rest) {
-        ("compile", []) => Some(pattern.to_vec()),
-        ("capture_names", []) => serde_json::to_vec(&re.capture_names().collect::<Vec<_>>()).ok(),
-        ("captures" | "captures_all" | "segments", [subject, extra @ ..]) => {
-            captures(&re, text(subject)?, op, extra)
+    if op == "escape" && rest.is_empty() {
+        if pattern.len() > LIMIT {
+            return Err("regex input limit exceeded".into());
         }
+        let escaped = regex::escape(text(pattern).ok_or_else(|| "invalid UTF-8".to_string())?);
+        if escaped.len() > LIMIT {
+            return Err("regex output limit exceeded".into());
+        }
+        return Ok(escaped.into_bytes());
+    }
+    if pattern.len() > 1024 || rest.iter().any(|a| a.len() > LIMIT) {
+        return Err("regex input limit exceeded".into());
+    }
+    let re = compile_result(text(pattern).ok_or_else(|| "invalid UTF-8".to_string())?)?;
+    match (op, rest) {
+        ("compile", []) => Ok(pattern.to_vec()),
+        ("capture_names", []) => {
+            serde_json::to_vec(&re.capture_names().collect::<Vec<_>>()).map_err(|e| e.to_string())
+        }
+        ("capture", [subject, group]) => {
+            let index = text(group)
+                .and_then(|g| g.parse::<usize>().ok())
+                .filter(|&i| i < re.captures_len())
+                .ok_or_else(|| "invalid capture group number".to_string())?;
+            let matched = re
+                .captures(text(subject).ok_or_else(|| "invalid UTF-8".to_string())?)
+                .and_then(|caps| caps.get(index));
+            serde_json::to_vec(&matched.map(span)).map_err(|e| e.to_string())
+        }
+        ("captures" | "captures_all" | "segments", [subject, extra @ ..]) => captures(
+            &re,
+            text(subject).ok_or_else(|| "invalid UTF-8".to_string())?,
+            op,
+            extra,
+        ),
         (
             "replace" | "replace_all" | "replace_expand" | "replace_all_expand",
             [subject, replacement],
         ) => replace(
             &re,
-            text(subject)?,
-            text(replacement)?,
+            text(subject).ok_or_else(|| "invalid UTF-8".to_string())?,
+            text(replacement).ok_or_else(|| "invalid UTF-8".to_string())?,
             op.starts_with("replace_all"),
             op.ends_with("_expand"),
         ),
         (_, [subject]) => {
-            let s = text(subject)?;
+            let s = text(subject).ok_or_else(|| "invalid UTF-8".to_string())?;
             match op {
-                "is_match" => Some(vec![re.is_match(s) as u8]),
-                "find" => serde_json::to_vec(&re.find(s).map(span)).ok(),
+                "is_match" => Ok(vec![re.is_match(s) as u8]),
+                "find" => serde_json::to_vec(&re.find(s).map(span)).map_err(|e| e.to_string()),
                 "find_all" => {
                     let spans: Vec<_> = re.find_iter(s).take(MATCHES + 1).map(span).collect();
                     if spans.len() > MATCHES {
-                        return None;
+                        return Err("regex match limit exceeded".into());
                     }
-                    serde_json::to_vec(&spans).ok()
+                    serde_json::to_vec(&spans).map_err(|e| e.to_string())
                 }
                 "split" => {
                     let parts: Vec<_> = re.split(s).take(MATCHES + 1).collect();
                     if parts.len() > MATCHES {
-                        return None;
+                        return Err("regex match limit exceeded".into());
                     }
-                    serde_json::to_vec(&parts).ok()
+                    serde_json::to_vec(&parts).map_err(|e| e.to_string())
                 }
-                _ => None,
+                _ => Err(format!("pattern.{op} failed")),
             }
         }
-        _ => None,
+        _ => Err(format!("pattern.{op} failed")),
     }
+}
+
+pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
+    if op == "error" {
+        let [failed_op, orig @ ..] = args else {
+            return None;
+        };
+        let failed_op = text(failed_op)?;
+        if failed_op == "error" {
+            return None;
+        }
+        return Some(match run_result(failed_op, orig) {
+            Ok(_) => Vec::new(),
+            Err(message) => message.into_bytes(),
+        });
+    }
+    run_result(op, args).ok()
 }
 
 #[test]
@@ -317,4 +451,55 @@ fn braces_and_expansion() {
         b"[[0,1],null]"
     );
     assert!(run("captures", &[b"(a)", b"a", b"bad"]).is_none());
+}
+
+#[test]
+fn escape_and_numbered_capture() {
+    assert_eq!(run("escape", &[b"[a."]).unwrap(), br"\[a\.");
+    assert_eq!(run("escape", &[&[b'a'; 1025]]).unwrap().len(), 1025);
+    assert_eq!(
+        run("capture", &[b"(.)", "式".as_bytes(), b"1"]).unwrap(),
+        b"[0,3]"
+    );
+    assert_eq!(run("capture", &[b"(a)?b", b"b", b"1"]).unwrap(), b"null");
+    assert!(run("capture", &[b"(a)", b"", b"2"]).is_none());
+    assert!(run("capture", &[b"(a)", b"a", b"-1"]).is_none());
+}
+
+#[test]
+fn error_messages_match_interpreter() {
+    assert_eq!(
+        run("error", &[b"is_match", b"a{3,2}", b"x"]).unwrap(),
+        b"invalid or oversized regex: invalid repetition count range, the start must be <= the end"
+    );
+    assert_eq!(
+        run("error", &[b"is_match", &[b'a'; 1025], b"x"]).unwrap(),
+        b"regex input limit exceeded"
+    );
+    assert_eq!(
+        run("error", &[b"capture", b"(a)", b"a", b"2"]).unwrap(),
+        b"invalid capture group number"
+    );
+    assert_eq!(
+        run("error", &[b"captures", b"(?P<x>a)", b"a", b"z"]).unwrap(),
+        b"unknown capture group name"
+    );
+    assert_eq!(
+        run(
+            "error",
+            &[b"replace_all_expand", br"(?<name>\w)(\d)?", b"a1", b"$1x"]
+        )
+        .unwrap(),
+        b"no group named 1x in the replacement; write ${1}x for group 1 followed by text"
+    );
+    assert_eq!(
+        run(
+            "error",
+            &[b"replace_all_expand", br"(?<name>\w)(\d)?", b"a1", b"$99"]
+        )
+        .unwrap(),
+        b"no group $99 in the pattern"
+    );
+    assert_eq!(run("error", &[b"is_match", b"a", b"a"]).unwrap(), b"");
+    assert!(run("error", &[b"error", b"a"]).is_none());
 }

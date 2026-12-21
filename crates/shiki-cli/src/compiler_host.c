@@ -106,7 +106,7 @@ U shiki_host_v1_perform(Context *ctx, Frame *f, const Site *s, U op) {
     if (first.kind != ARRAY || first.u.len >= 4096) goto invalid;
     int64_t path[4096];
     for (size_t i = 0; i < first.u.len; ++i)
-      path[i] = ((const Slot *)first.ptr)[i].word;
+      path[i] = logical_field(first, i).word;
     int64_t status = shiki_emit_v1(path, first.u.len);
     host_result(call.result, host_number(INTEGER, status), 0);
     return 0;
@@ -155,10 +155,9 @@ U shiki_host_v1_insert(Context *ctx, Frame *f, const Site *s) {
     return report(ctx, s, 7, "compiler array limit");
   Header *h = allocate(f, n, sizeof(Slot));
   if (!h) return report(ctx, s, 7, "compiler array allocation failed");
-  const Slot *src = xs.ptr;
-  for (size_t i = 0; i < at; ++i) h->fields[i] = retain(f, src[i]);
+  for (size_t i = 0; i < at; ++i) h->fields[i] = retain(f, logical_field(xs, i));
   h->fields[at] = retain(f, item);
-  for (size_t i = at; i < xs.u.len; ++i) h->fields[i+1] = retain(f, src[i]);
+  for (size_t i = at; i < xs.u.len; ++i) h->fields[i+1] = retain(f, logical_field(xs, i));
   h->len = n;
   h->depth = d > depth(xs) ? d : depth(xs);
   f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};

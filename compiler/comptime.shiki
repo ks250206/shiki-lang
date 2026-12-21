@@ -90,6 +90,7 @@ struct St {
   text: Int,
   uses: Set[String],
   aliases: Set[String],
+  imports: Map[String, Option[Constant]],
   table: Map[String, Constant],
   mode: Mode,
   next: Int,
@@ -1151,6 +1152,11 @@ fn charge_text(st: St, len: Int, span: Span) -> Result[St, Diagnostic] {
 }
 
 fn imported(st: St, n: Name) -> Result[Option[Constant], Diagnostic] {
+  match st.imports.get(n.text) {
+    Some(Some(value)) => return Ok(Some(value)),
+    Some(None) => return Err(diag("SHK-N004", n.span, "const '" + n.text.replace("::", ".") + "' is private; declare it with pub const")),
+    None => (),
+  }
   if !n.text.contains("::") {
     return Ok(None)
   }
@@ -1169,16 +1175,11 @@ fn lookup(st: St, n: Name) -> Result[(St, Option[Constant]), Diagnostic] {
       if !st.uses.contains(key(n.span)) {
         return Ok((st, None))
       }
-      let found = st.table.get(n.text)
-      Ok((st, found))
+      Ok((st, Some(use_value(st, n)?)))
     },
     Mode.Initializer => {
       if !st.uses.contains(key(n.span)) {
         return Ok((st, None))
-      }
-      if n.text.contains("::") {
-        let found = imported(st, n)?
-        return Ok((st, found))
       }
       match st.index.get(n.text) {
         Some(i) => {
@@ -1298,18 +1299,15 @@ fn expr(st: St, id: Int, depth: Int) -> Result[(St, Constant), Diagnostic] {
         Some(x) => return Ok((st, Constant.Single(Literal.Float(x)))),
         None => (),
       }
-      if t.contains("::") {
-        return match imported(st, n)? {
-          Some(value) => charge(st, value, e.span),
-          None => Err(not_constant(n.span, "'" + t + "'")),
-        }
-      }
       match st.index.get(t) {
         Some(i) => {
           let (st, value) = constant(st, i, n.span)?
           charge(st, value, e.span)
         },
-        None => Err(not_constant(n.span, "'" + t + "'")),
+        None => match imported(st, n)? {
+          Some(value) => charge(st, value, e.span),
+          None => Err(not_constant(n.span, "'" + t + "'")),
+        },
       }
     },
     ExprKind.Block if e.children.len() == 1 && is_tail(st.arena[e.children[0]]) => expr(st, e.children[0], depth + 1),
@@ -1459,7 +1457,10 @@ fn scan(arena: Array[Expr], id: Int, bound: Set[String], names: Set[String], use
   let mut uses = uses
   match e.kind {
     Syntax.Expr(ExprKind.Var(n)) => {
-      if names.contains(n.text) && (n.text.contains("%") || !bound.contains(n.text)) { uses = uses.insert(key(n.span)) }
+      if names.contains(n.text) {
+        let base = match n.text.split_once("::") { Some((alias, _)) => alias, None => n.text }
+        if n.text.contains("%") || !bound.contains(base) { uses = uses.insert(key(n.span)) }
+      }
     },
     Syntax.Pat(Pattern.Variant(n)) if e.children.is_empty() => {
       if names.contains(n.text) { uses = uses.insert(key(n.span)) }
@@ -1577,7 +1578,10 @@ fn charge_use(st: St, value: Constant, span: Span) -> Result[St, Diagnostic] {
 fn use_value(st: St, n: Name) -> Result[Constant, Diagnostic] {
   match st.table.get(n.text) {
     Some(v) => Ok(v),
-    None => Err(diag("SHK-N001", n.span, "unknown const")),
+    None => match imported(st, n)? {
+      Some(v) => Ok(v),
+      None => Err(diag("SHK-N001", n.span, "unknown const")),
+    },
   }
 }
 
@@ -1731,6 +1735,7 @@ fn initial(program: Program) -> St {
     text: 0,
     uses: Set.new(),
     aliases,
+    imports: Map.new(),
     table: Map.new(),
     mode: Mode.Closed,
     next,
@@ -1762,6 +1767,7 @@ fn expand_all(program: Program, st: St) -> Result[St, Diagnostic] {
 fn record_uses(program: Program, st: St) -> St {
   let mut names: Set[String] = Set.new()
   for c in program.consts { names = names.insert(c.name.text) }
+  for name in st.imports.keys() { names = names.insert(name) }
   let mut st = st
   let mut uses: Set[String] = Set.new()
   for f in bodies(program) {
@@ -1861,7 +1867,16 @@ fn value_node(st: St, value: Constant, span: Span) -> (St, Int) {
 
 // `shiki_syntax::parse_file` after `parser.parse_syntax`.
 pub fn evaluate(program: Program) -> Result[Evaluated, Diagnostic] {
-  let st = initial(program)
+  evaluate_program(program, initial(program))
+}
+
+// The loader has resolved every alias. A missing member is not a constant,
+// while a private constant must still be diagnosed at its use site.
+pub fn evaluate_loaded(program: Program, imports: Map[String, Option[Constant]]) -> Result[Evaluated, Diagnostic] {
+  evaluate_program(program, St { aliases: Set.new(), imports, ..initial(program) })
+}
+
+fn evaluate_program(program: Program, st: St) -> Result[Evaluated, Diagnostic] {
   let st = expand_all(program, st)?
   let st = record_uses(program, st)
   let has_consts = !st.consts.is_empty()

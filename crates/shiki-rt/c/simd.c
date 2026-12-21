@@ -99,7 +99,7 @@ static void simd_scalar(Frame *f, const Site *s, U kind, int64_t word) {
 }
 /* An array argument whose elements are all of `kind` (any kind for 0). */
 static int simd_arg(Slot v, U kind, const Slot **p, size_t *n) {
-  if (v.kind != ARRAY || v.u.len > SIMD_LIMIT || real_storage(v) || pair_storage(v))
+  if (v.kind != ARRAY || v.u.len > SIMD_LIMIT || lane_width(v) != sizeof(Slot))
     return 0;
   *p = v.ptr;
   *n = v.u.len;

@@ -353,6 +353,14 @@ fn run() -> Int {
         ),
         ("fn run() -> Int { let a = 2; (a << 1) | 1 }", "Ok(Int(5))"),
         (
+            "fn shift(x: Int, n: Int) -> Int { (x << 0) >> 63 } fn run() -> Int { shift(-1, 0) }",
+            "Ok(Int(-1))",
+        ),
+        (
+            "fn shift(x: Int, n: Int) -> Int { (x << n) + (x >> 64) + (x << -1) } fn run() -> Int { 0 }",
+            "Ok(Int(0))",
+        ),
+        (
             "@derive(Display)\nstruct V { x: Int }\nfn run() -> String { V { x: 2 }.to_string() }",
             "Ok(\"V { x: 2 }\")",
         ),
@@ -407,6 +415,10 @@ fn run() -> Int requires valid(0) { 1 }
         let ast = shiki_syntax::parse(source).unwrap();
         let checked = shiki_interpreter::check(&ast).unwrap();
         assert!(ir::lower_checked_to_core(&checked).is_err());
+        if source.starts_with("fn shift(") {
+            let guards = if source.contains("<< n") { 3 } else { 0 };
+            assert_eq!(text.matches("trap \"SHK-R001\"").count(), guards, "{text}");
+        }
         let program = read::read(text);
         assert_eq!(run(&program, "run").1, want, "{source}");
     }

@@ -230,7 +230,7 @@ pub(super) fn seq(
                 }
                 Value::tagged_array(ok.clone(), [array], *span)?
             } else {
-                let msg = format!("SHK-R007 invalid Array.filled length {n}");
+                let msg = "SHK-R007 invalid array length: expected 0..=16777216";
                 Value::tagged_array(fail.clone(), [Value::Lit(Lit::String(msg.into()))], *span)?
             };
         }

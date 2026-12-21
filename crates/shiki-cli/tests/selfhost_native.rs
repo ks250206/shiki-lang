@@ -89,6 +89,70 @@ fn actions(list: &[native_abi::Action]) -> String {
         .collect()
 }
 
+fn numeric_builtins(dir: &Path, stage: &Path) {
+    let build = |src: &str| {
+        fs::write(dir.join("numeric.shiki"), src).unwrap();
+        ok(Command::new(stage).current_dir(dir).args([
+            "build",
+            "numeric.shiki",
+            "--target",
+            "native",
+            "-o",
+            "numeric.exe",
+        ]));
+        Command::new(dir.join("numeric.exe"))
+            .arg("--format=json")
+            .output()
+            .unwrap()
+    };
+    let out = build(
+        r#"
+fn shift(x: Int, n: Int) -> Int { (x << n) >> n }
+fn main() effects { Console } {
+  println(shift(-3, 1))
+  println(Int.MIN >> 0)
+  println(1 << 63)
+  println(Int.MIN >> 63)
+  println(Int.MIN << 1)
+  println(-9 >> 1)
+  let mut xs = Array.filled(3, 1.125)
+  let original = xs
+  xs[1] = 1.375
+  println(original[1].to_fixed(2).unwrap() + " " + xs[1].to_fixed(2).unwrap())
+  println(f"{xs[1]:.3f}")
+  println(Array.filled(2, true)[1])
+  println(Array.filled(2, -42)[0].to_string())
+  println(Array.filled(0, 7).len().to_string())
+  println(Int.MIN.to_string() + " " + Int.MAX.to_string())
+}
+"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "-3\n-9223372036854775808\n-9223372036854775808\n-1\n0\n-5\n1.12 1.38\n1.375\ntrue\n-42\n0\n-9223372036854775808 9223372036854775807\n"
+    );
+    let clif =
+        ok(Command::new(stage)
+            .current_dir(dir)
+            .args(["build", "numeric.shiki", "--emit", "clif"]));
+    let clif = String::from_utf8(clif.stdout).unwrap();
+    assert!(clif.contains(" = ishl") && clif.contains(" = sshr"));
+    assert!(!clif.contains("int_shl_checked") && !clif.contains("int_shr_checked"));
+
+    for (op, count) in [("<<", "-1"), (">>", "64"), ("<<", "64"), (">>", "Int.MIN")] {
+        let src = format!(
+            "fn shift(n: Int) -> Int {{ 1 {op} n }}\nfn main() {{ let x = shift({count}) }}"
+        );
+        let out = build(&src);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R001");
+        assert_eq!(d["message"], "integer overflow");
+        assert_eq!(d["span"]["startByte"], src.find("1 ").unwrap());
+    }
+}
+
 fn persistent_trees(dir: &Path, stage: &Path) {
     for (name, error) in [("tree_keys", ""), ("tree_map_values", "SHK-R005")] {
         let source =
@@ -129,6 +193,7 @@ fn bootstrap() {
     let dir = tmp.path();
     let stage = dir.join("stage1.exe");
     stage1::build(&stage);
+    numeric_builtins(dir, &stage);
     persistent_trees(dir, &stage);
     let fails = |args: &[&str], expected: &str| {
         let output = Command::new(&stage)

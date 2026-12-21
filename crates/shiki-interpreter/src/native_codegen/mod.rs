@@ -207,7 +207,7 @@ fn check_with(
                     matches!(i.op, Op::Intrinsic(ir::intrinsic::Intrinsic::TrapText, _))
                 });
             if !computed
-                && matches!(&t.kind, Exit::Trap{code,..} if code!=EXPLICIT_TRAP && code!="SHK-R004")
+                && matches!(&t.kind, Exit::Trap{code,..} if code!="SHK-R001" && code!=EXPLICIT_TRAP && code!="SHK-R004")
             {
                 return Err(reject(t.span, "native exit"));
             }
@@ -232,7 +232,7 @@ fn check_with(
 /// Private slot-helper convention shared by generated code and `shiki-rt`
 /// (site move/borrow masks, entry-borrow flags, `shiki_rt_finish` arity).
 /// The AOT frame table carries it next to the ABI version (ADR 0287).
-pub const SLOT_VERSION: u32 = 2;
+pub const SLOT_VERSION: u32 = 3;
 
 /// Diagnostic code for a failed assertion.
 pub const EXPLICIT_TRAP: &str = "SHK-R003";
@@ -256,6 +256,7 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
 }
 
 struct Runtime {
+    scalar_calls: Vec<bool>,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
     slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
@@ -334,6 +335,7 @@ fn generate_internal<M: Module>(
         PointerWidth::Bits32
     };
     let mut rt = Runtime {
+        scalar_calls: vec![],
         slot_pool: None,
         function_table: None,
         messages: BTreeMap::new(),
@@ -378,12 +380,21 @@ fn generate_internal<M: Module>(
     });
     if out.slots {
         emit::slots::imports(m)?;
+        rt.scalar_calls = emit::slots::scalar_calls(funcs);
     }
 
     for (n, f) in funcs.iter().enumerate() {
         let s = &f.signature;
         let mut sig = m.make_signature();
-        if out.slots {
+        if out.slots && rt.scalar_calls[n] && !s.params.is_empty() {
+            // Private direct calls pass (context, result pointer, scalars...).
+            // Zero-argument entries keep the external JIT/object signature.
+            sig.params.extend([AbiParam::new(ptr); 2]);
+            for param in &f.blocks[0].params {
+                sig.params
+                    .push(AbiParam::new(if param.ty == IrTy::F64 { F64 } else { I64 }));
+            }
+        } else if out.slots {
             sig.params.extend([AbiParam::new(ptr); 5]);
         } else {
             let args = f.blocks[0]

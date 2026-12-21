@@ -54,26 +54,6 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr, prefix: &str, bench: bool) -> Falli
     Ok(dir.join("runtime.o"))
 }
 
-pub fn build(
-    specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
-    checked: &Checked<'_>,
-    sources: &[(String, String)],
-    output_name: impl FnOnce() -> Fallible<PathBuf>,
-    output: Option<&str>,
-    json: bool,
-) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
-    emit(
-        specialized,
-        checked,
-        sources,
-        output_name,
-        output,
-        json,
-        false,
-        false,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
@@ -104,7 +84,9 @@ pub(super) fn emit(
         Err(e) => return Err(err(format!("native object: {e:?}"))),
     };
     let parallel = validation::validate(&bytes).map_err(err)?;
-    pipeline::enter_direct(if quiet { "run" } else { "build" }, "native");
+    if quiet {
+        pipeline::enter_direct("run", "native");
+    }
     let input = output_name()?;
     let path = output.map_or_else(
         || input.with_extension(std::env::consts::EXE_EXTENSION),
@@ -117,7 +99,7 @@ pub(super) fn emit(
     let dir = tempfile::tempdir_in(parent).map_err(io)?;
     let obj = dir.path().join("program.o");
     fs::write(&obj, bytes).map_err(io)?;
-    let artifact = if path.extension().is_some_and(|e| e == "o" || e == "obj") {
+    let artifact = if shiki_compiler::compiler_host::native::object_output(&path) {
         obj
     } else {
         let cc = std::env::var_os("CC")

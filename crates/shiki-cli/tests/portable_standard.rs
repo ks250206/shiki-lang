@@ -1483,6 +1483,11 @@ fn prebuilt_provider_calls_match_the_interpreter() {
 }
 
 #[test]
+fn regex_provider_matches_the_interpreter() {
+    check_provider_fixture(include_str!("fixtures/regex_provider.shiki"));
+}
+
+#[test]
 fn jwt_providers_match_the_interpreter() {
     check_provider_fixture(include_str!("fixtures/jwt.shiki"));
 }

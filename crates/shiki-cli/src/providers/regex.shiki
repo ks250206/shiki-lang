@@ -1,27 +1,232 @@
 module std.regex
 import std.wire
 
+// start/end count Unicode scalars. byte_start/byte_end index the UTF-8 input.
+pub struct Match {
+  pub text: String,
+  pub start: Int,
+  pub end: Int,
+  pub byte_start: Int,
+  pub byte_end: Int,
+}
+
+impl Match {
+  pub fn byte_len(self: Self) -> Int { self.byte_end - self.byte_start }
+  pub fn len(self: Self) -> Int { self.end - self.start }
+  pub fn is_empty(self: Self) -> Bool { self.start == self.end }
+}
+
+// ADR 0313 returns compact JSON byte ranges. Only offsets and null cross
+// this boundary, so no matched text or replacement needs JSON unescaping.
+fn offset(data: Bytes, pos: Int) -> (Int, Int) {
+  let mut i = pos
+  let mut n = 0
+  while i < data.len() && data.at(i) >= 48 && data.at(i) <= 57 {
+    n = n * 10 + data.at(i) - 48
+    i += 1
+  }
+  (n, i)
+}
+
+// Read [start,end] and return the cursor just past its closing bracket.
+fn span(data: Bytes, pos: Int) -> (Int, Int, Int) {
+  let (start, comma) = offset(data, pos + 1)
+  let (end, close) = offset(data, comma + 1)
+  (start, end, close + 1)
+}
+
+fn single(data: Bytes, input: Bytes) -> Result[Option[String], String] {
+  if data.at(0) == 110 {
+    return Ok(None)
+  } // null
+  let (start, end, _) = span(data, 0)
+  Ok(Some(input.slice(start, end)?.to_utf8()?))
+}
+
+fn call(op: String, pattern: String, rest: Array[Bytes]) -> Result[Bytes, String] {
+  let pat = Bytes.from_utf8(pattern)
+  let mut fields: Array[Bytes] = [pat]
+  for item in rest { fields = fields.push(item) }
+  match wire.call_bytes("pattern", op, fields) {
+    Ok(data) => Ok(data),
+    Err(fallback) => {
+      let mut err_fields: Array[Bytes] = [Bytes.from_utf8(op), pat]
+      for item in rest { err_fields = err_fields.push(item) }
+      match wire.call_bytes("pattern", "error", err_fields) {
+        Ok(bytes) if bytes.len() > 0 => Err(bytes.to_utf8().unwrap_or(fallback)),
+        _ => Err(fallback),
+      }
+    }
+  }
+}
+
+pub fn escape(literal: String) -> Result[String, String] {
+  let raw = Bytes.from_utf8(literal)
+  match wire.call_bytes("pattern", "escape", [raw]) {
+    Ok(data) => data.to_utf8(),
+    Err(fallback) => match wire.call_bytes("pattern", "error", [Bytes.from_utf8("escape"), raw]) {
+      Ok(bytes) if bytes.len() > 0 => Err(bytes.to_utf8().unwrap_or(fallback)),
+      _ => Err(fallback),
+    },
+  }
+}
+
 pub fn is_match(pattern: String, text: String) -> Result[Bool, String] {
-  let data = wire.call("pattern", "is_match", [wire.utf8(pattern), wire.utf8(text)])?
-  Ok(data[0] == 1)
+  let data = call("is_match", pattern, [Bytes.from_utf8(text)])?
+  Ok(data.at(0) == 1)
 }
 
 pub fn find(pattern: String, text: String) -> Result[Option[String], String] {
-  let span = wire.text("pattern", "find", [wire.utf8(pattern), wire.utf8(text)])?
-  if span == "null" {
+  let input = Bytes.from_utf8(text)
+  single(call("find", pattern, [input])?, input)
+}
+
+// Matches and split fields are complementary slices of the same input.
+// Keep empty fields, including those before the first or after the last match.
+fn slices(pattern: String, text: String, gaps: Bool) -> Result[Array[String], String] {
+  let input = Bytes.from_utf8(text)
+  let data = call("find_all", pattern, [input])?
+  let mut out: Array[String] = []
+  let mut last = 0
+  let mut i = 1
+  while i < data.len() - 1 {
+    let (start, end, next) = span(data, i)
+    let part = if gaps { input.slice(last, start)? } else { input.slice(start, end)? }
+    out = out.push(part.to_utf8()?)
+    last = end
+    i = next + 1
+  }
+  if gaps { out = out.push(input.slice(last, input.len())?.to_utf8()?) }
+  Ok(out)
+}
+
+pub fn find_all(pattern: String, text: String) -> Result[Array[String], String] {
+  slices(pattern, text, false)
+}
+
+pub fn split(pattern: String, text: String) -> Result[Array[String], String] {
+  slices(pattern, text, true)
+}
+
+// Advance from the preceding match so each input scalar is counted once.
+fn to_match(input: Bytes, byte_start: Int, byte_end: Int, last_byte: Int, last: Int) -> Result[Match, String] {
+  let start = last + input.slice(last_byte, byte_start)?.to_utf8()?.len()
+  let text = input.slice(byte_start, byte_end)?.to_utf8()?
+  Ok(Match { text, start, end: start + text.len(), byte_start, byte_end })
+}
+
+pub fn find_span(pattern: String, text: String) -> Result[Option[Match], String] {
+  let input = Bytes.from_utf8(text)
+  let data = call("find", pattern, [input])?
+  if data.at(0) == 110 {
     return Ok(None)
   }
-  let parts = span.substring(1, span.len() - 1).unwrap().split(",")
-  let start = parts[0].to_int().unwrap()
-  let end = parts[1].to_int().unwrap()
-  let data = wire.utf8(text)
-  Ok(Some(wire.text("binary", "decode", [wire.utf8("utf-8"), data[start..<end]])?))
+  let (start, end, _) = span(data, 0)
+  Ok(Some(to_match(input, start, end, 0, 0)?))
+}
+
+pub fn find_all_spans(pattern: String, text: String) -> Result[Array[Match], String] {
+  let input = Bytes.from_utf8(text)
+  let data = call("find_all", pattern, [input])?
+  let mut out: Array[Match] = []
+  let mut last_byte = 0
+  let mut last = 0
+  let mut i = 1
+  while i < data.len() - 1 {
+    let (start, end, next) = span(data, i)
+    let m = to_match(input, start, end, last_byte, last)?
+    out = out.push(m)
+    last_byte = end
+    last = m.end
+    i = next + 1
+  }
+  Ok(out)
+}
+
+fn substitute(op: String, pattern: String, text: String, replacement: String) -> Result[String, String] {
+  call(op, pattern, [Bytes.from_utf8(text), Bytes.from_utf8(replacement)])?.to_utf8()
 }
 
 pub fn replace(pattern: String, text: String, replacement: String) -> Result[String, String] {
-  wire.text("pattern", "replace", [wire.utf8(pattern), wire.utf8(text), wire.utf8(replacement)])
+  substitute("replace", pattern, text, replacement)
 }
 
 pub fn replace_all(pattern: String, text: String, replacement: String) -> Result[String, String] {
-  wire.text("pattern", "replace_all", [wire.utf8(pattern), wire.utf8(text), wire.utf8(replacement)])
+  substitute("replace_all", pattern, text, replacement)
+}
+
+pub fn replace_expand(pattern: String, text: String, template: String) -> Result[String, String] {
+  substitute("replace_expand", pattern, text, template)
+}
+
+pub fn replace_all_expand(pattern: String, text: String, template: String) -> Result[String, String] {
+  substitute("replace_all_expand", pattern, text, template)
+}
+
+pub fn capture(pattern: String, text: String, group: Int) -> Result[Option[String], String] {
+  let input = Bytes.from_utf8(text)
+  single(call("capture", pattern, [input, Bytes.from_utf8(group.to_string())])?, input)
+}
+
+pub fn capture_named(pattern: String, text: String, name: String) -> Result[Option[String], String] {
+  let input = Bytes.from_utf8(text)
+  single(call("captures", pattern, [input, Bytes.from_utf8(name)])?, input)
+}
+
+// Group zero always participates. Other entries are either [start,end]
+// or null, which differs from a group that matched an empty string.
+fn groups(data: Bytes, pos: Int, input: Bytes) -> Result[(Array[Option[String]], Int), String] {
+  let mut out: Array[Option[String]] = []
+  let mut i = pos + 1
+  while data.at(i) != 93 { // ]
+    if data.at(i) == 110 {
+      out = out.push(None)
+      i += 4
+    } else {
+      let (start, end, next) = span(data, i)
+      out = out.push(Some(input.slice(start, end)?.to_utf8()?))
+      i = next
+    }
+    if data.at(i) == 44 { i += 1 } // comma
+  }
+  Ok((out, i + 1))
+}
+
+pub fn captures(pattern: String, text: String) -> Result[Option[Array[Option[String]]], String] {
+  let input = Bytes.from_utf8(text)
+  let data = call("captures", pattern, [input])?
+  if data.at(0) == 110 {
+    return Ok(None)
+  }
+  let (row, _) = groups(data, 0, input)?
+  Ok(Some(row))
+}
+
+pub fn captures_all(pattern: String, text: String) -> Result[Array[Array[Option[String]]], String] {
+  let input = Bytes.from_utf8(text)
+  let data = call("captures_all", pattern, [input])?
+  let mut out: Array[Array[Option[String]]] = []
+  let mut i = 1
+  while i < data.len() - 1 {
+    let (row, next) = groups(data, i, input)?
+    out = out.push(row)
+    i = next + 1
+  }
+  Ok(out)
+}
+
+pub fn replace_all_with(pattern: String, text: String, f: fn(Array[Option[String]]) -> String) -> Result[String, String] {
+  let input = Bytes.from_utf8(text)
+  let data = call("captures_all", pattern, [input])?
+  let mut out: Array[String] = []
+  let mut last = 0
+  let mut i = 1
+  while i < data.len() - 1 {
+    let (start, end, _) = span(data, i + 1)
+    let (row, next) = groups(data, i, input)?
+    out = out.push(input.slice(last, start)?.to_utf8()?).push(f(row))
+    last = end
+    i = next + 1
+  }
+  Ok(out.push(input.slice(last, input.len())?.to_utf8()?).join(""))
 }

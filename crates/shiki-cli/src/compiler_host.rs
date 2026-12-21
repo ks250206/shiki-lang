@@ -3,6 +3,7 @@ use std::{fs, io, path::Path};
 
 #[path = "../../shiki-interpreter/src/frame.rs"]
 mod frame;
+pub mod native;
 
 /// A nonempty working directory selects a staged compiler invocation.
 /// Running the resulting user program retains the caller's environment.
@@ -82,6 +83,7 @@ pub fn write_preparation(marker: &Path) -> io::Result<()> {
 }
 
 pub fn read_preparation(marker: &Path) -> io::Result<()> {
+    native::read_handoff(marker)?;
     let diagnostics = marker.with_extension("diagnostics");
     if diagnostics.is_file() {
         HOST_DIAGNOSTICS.set(fs::read_to_string(diagnostics)?);
@@ -95,6 +97,7 @@ pub fn finish_preparation() -> String {
 }
 
 pub fn set_stage2_args(args: Vec<String>) {
+    native::take_rejection();
     HOST_REQUIRED.set(false);
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
 }
@@ -269,6 +272,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 String::new(),
             ]
         }
+        "Fs.read_text" if arg(0)? == "\0pipeline" => {
+            vec![std::env::var("SHIKI_PIPELINE").unwrap_or_default()]
+        }
+        "Process.spawn" if arg(0)? == "\0native" => native::finish(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0emit-bin" => {
             let code = crate::emit_binary(Path::new(arg(2)?), arg(3)?.as_bytes());
             vec![code.to_string(), String::new(), String::new()]

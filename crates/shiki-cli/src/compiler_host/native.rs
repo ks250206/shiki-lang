@@ -1,0 +1,295 @@
+//! Native build outcomes shared by the self-hosted driver and the host CLI.
+use super::{HOST_REQUIRED, STAGE2_ARGS, status};
+use crate::lines::line_column;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shiki_syntax::Span;
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Location {
+    file: String,
+    start_byte: usize,
+    end_byte: usize,
+}
+
+// A subset of the Stage 2 diagnostic. Keep paths, not module indices:
+// the runner can resolve a different set of modules (notably providers).
+#[derive(Serialize, Deserialize)]
+pub struct Rejection {
+    code: String,
+    message: String,
+    span: Location,
+    line: usize,
+    column: usize,
+}
+
+impl Rejection {
+    pub fn new(message: &str, file: &str, source: &str, start: usize, end: usize) -> Self {
+        let (line, column) = crate::lines::line_column(source, start);
+        Self {
+            code: "SHK-B001".into(),
+            message: message.into(),
+            span: Location {
+                file: file.into(),
+                start_byte: start,
+                end_byte: end,
+            },
+            line,
+            column,
+        }
+    }
+
+    fn locate(&self, event: &mut Value) {
+        event["feature"] = json!(self.message);
+        event["span"] = json!(self.span);
+        event["line"] = json!(self.line);
+        event["column"] = json!(self.column);
+    }
+}
+
+thread_local! {
+    static REJECTION: std::cell::RefCell<Option<Rejection>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn take_rejection() -> Option<Rejection> {
+    REJECTION.take()
+}
+
+pub(super) fn read_handoff(marker: &Path) -> io::Result<()> {
+    if marker.is_file() {
+        let data = fs::read(marker)?;
+        if !data.is_empty() {
+            REJECTION.set(Some(serde_json::from_slice(&data)?));
+        }
+    }
+    Ok(())
+}
+
+pub fn report(
+    frontend: &str,
+    requested: &str,
+    route: &str,
+    reason: Option<&str>,
+    rejection: Option<&Rejection>,
+    explain: bool,
+    json: bool,
+) {
+    let mut event = json!({
+        "schemaVersion":1, "command":"build", "target":"native",
+        "frontend":frontend, "requestedPipeline":requested, "actualRoute":route,
+        "route":route, "reason":reason,
+    });
+    if let Some(d) = rejection {
+        d.locate(&mut event);
+    }
+    if let Some(path) = std::env::var_os("SHIKI_PIPELINE_TRACE").filter(|p| !p.is_empty())
+        && let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(file, "{event}");
+    }
+    let refused = route == "unsupported";
+    if !refused && !explain {
+        return;
+    }
+    let (severity, code, description) = match route {
+        "core" => (
+            "note",
+            "SHK-B004",
+            "Cranelift object emission and C99 runtime",
+        ),
+        "unsupported" if requested == "core" => (
+            "error",
+            "SHK-B001",
+            "--pipeline core does not support this native build",
+        ),
+        "unsupported" => ("error", "SHK-B001", "unsupported native build"),
+        _ => ("note", "SHK-B004", "bundled runner (ADR 0314)"),
+    };
+    let mut message = format!("{frontend} {route}: {description}");
+    if let Some(d) = rejection {
+        message.push_str(&format!(": {}", d.message));
+    }
+    if json {
+        event["severity"] = json!(severity);
+        event["code"] = json!(code);
+        event["message"] = json!(message);
+        event["suggestedFixes"] = json!([]);
+        eprintln!("{event}");
+    } else {
+        if let Some(d) = rejection {
+            eprint!("{}:{}:{}: ", d.span.file, d.line, d.column);
+        }
+        eprintln!("{severity}[{code}]: {message}");
+    }
+}
+
+pub fn object_output(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj"))
+}
+
+// The self-hosted driver calls this after publication, or at a rejection
+// boundary before any output is written. A handoff is not a final route.
+pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
+    let [requested, format, explain, out, result @ ..] = args else {
+        return Err(io::Error::other("invalid native build result"));
+    };
+    // A prebuilt Stage 2 can load a newer bridge. Older drivers sent just
+    // the (possibly empty) diagnostic here, with no explicit emit mode.
+    let (object, problem, files) = match result {
+        [emit @ ("obj" | "exe"), problem, files @ ..] => (*emit == "obj", *problem, files),
+        [problem, files @ ..] if problem.is_empty() || problem.starts_with('{') => {
+            (false, *problem, files)
+        }
+        _ => return Err(io::Error::other("invalid native build result")),
+    };
+    let json = *format == "true";
+    let explain = *explain == "true";
+    let mut reply = status(true);
+    if !problem.is_empty() {
+        let rejection: Rejection = serde_json::from_str(problem)?;
+        // The bootstrap checker can miss valid host declarations. Even Core
+        // and object builds need a full check before classifying these errors.
+        let recheck = !matches!(rejection.code.as_str(), "SHK-B001" | "SHK-I002");
+        let object = object || object_output(Path::new(out));
+        if recheck || (*requested == "auto" && !object) {
+            if STAGE2_ARGS.with_borrow(Option::is_some) {
+                REJECTION.set(Some(rejection));
+                HOST_REQUIRED.set(true);
+                return Ok(reply);
+            }
+            if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF") {
+                fs::File::create_new(marker)?.write_all(problem.as_bytes())?;
+                return Ok(reply);
+            }
+        }
+        if recheck {
+            // Standalone compiler without a parent checker.
+            if json {
+                eprintln!("{problem}");
+            } else {
+                eprintln!(
+                    "{}:{}:{}: error[{}]: {}",
+                    rejection.span.file,
+                    rejection.line,
+                    rejection.column,
+                    rejection.code,
+                    rejection.message
+                );
+            }
+            return Ok(status(false));
+        }
+        report(
+            "stage2",
+            requested,
+            "unsupported",
+            Some("core_unsupported"),
+            Some(&rejection),
+            explain,
+            json,
+        );
+        return Ok(status(false));
+    }
+    report("stage2", requested, "core", None, None, explain, json);
+    if explain {
+        copy_notes(files, json);
+    }
+    if STAGE2_ARGS.with_borrow(Option::is_some)
+        || std::env::var_os("SHIKI_STAGE2_HANDOFF").is_some()
+    {
+        reply[1] = if json {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            io::copy(&mut fs::File::open(out)?, &mut hash)?;
+            format!(
+                "{}\n",
+                super::build_record(
+                    "native",
+                    env!("SHIKI_TARGET"),
+                    format!("{:x}", hash.finalize())
+                )
+            )
+        } else {
+            format!("{out}\n")
+        };
+    }
+    Ok(reply)
+}
+
+// ADR 0105's alias analysis lives in the host checker. It is advisory only:
+// use the Stage 2 snapshot after publication and never re-lower the program
+// or reject syntax that only Stage 2 understands.
+fn copy_notes(files: &[&str], json: bool) {
+    let (modules, _) = files.as_chunks::<3>();
+    let Some((entry, modules)) = modules.split_first() else {
+        return;
+    };
+    let mut sources = vec![(entry[1].to_owned(), entry[2].to_owned())];
+    let program = shiki_syntax::load_package(
+        entry[2],
+        |_, path| (0, path.to_owned()),
+        |_, path, id| {
+            let file = modules
+                .iter()
+                .find(|f| f[0] == path)
+                .filter(|_| id == sources.len())
+                .ok_or_else(|| io::Error::other("missing module in snapshot"))?;
+            sources.push((file[1].to_owned(), file[2].to_owned()));
+            Ok(file[2].to_owned())
+        },
+    );
+    if let Ok(program) = program
+        && let Ok(checked) = shiki_interpreter::check(&program)
+    {
+        explain_copies(&checked, &sources, json);
+    }
+}
+
+/// One SHK-B005 note per update that copies its operand instead of writing
+/// it in place, with the reason (ADR 0105). Bundled standard modules are
+/// not reported.
+pub fn explain_copies(
+    checked: &shiki_interpreter::Checked<'_>,
+    sources: &[(String, String)],
+    json: bool,
+) {
+    let code = "SHK-B005";
+    let own = |file: usize| file == 0 || Path::new(&sources[file].0).is_file();
+    for note in checked.copy_report(&own) {
+        let (path, source) = &sources[note.span.file];
+        let line = |s: Span| line_column(&sources[s.file].1, s.start).0;
+        // A position in another file than the update's names that file.
+        let place = |s: Span| {
+            if s.file == note.span.file {
+                format!("line {}", line(s))
+            } else {
+                format!("{}:{}", sources[s.file].0, line(s))
+            }
+        };
+        let message = format!(
+            "{} copies '{}' instead of updating it in place: {}",
+            note.update,
+            note.variable,
+            note.reason.describe_at(&note.variable, &place)
+        );
+        if json {
+            let related = note.reason.related();
+            eprintln!(
+                "{}",
+                json!({"schemaVersion":1,"code":code,"severity":"note","message":message,
+                    "span":{"file":path,"startByte":note.span.start,"endByte":note.span.end},"suggestedFixes":[],
+                    "copy":{"variable":note.variable,"update":note.update,"reason":note.reason.kind(),
+                        "related":{"file":&sources[related.file].0,"startByte":related.start,"endByte":related.end,"line":line(related)}}})
+            );
+        } else {
+            let (line, column) = line_column(source, note.span.start);
+            eprintln!("{path}:{line}:{column}: note[{code}]: {message}");
+        }
+    }
+}

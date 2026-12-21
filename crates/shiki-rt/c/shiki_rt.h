@@ -6,7 +6,7 @@
 #if defined(SHIKI_EXPECTED_ABI) && SHIKI_EXPECTED_ABI != SHIKI_RT_ABI_VERSION
 #error "Shiki runtime ABI mismatch"
 #endif
-#define SHIKI_SLOT_VERSION 2u
+#define SHIKI_SLOT_VERSION 3u
 #define DEPTH 10000
 #define SHIKI_VALUE_DEPTH 100000
 #define LIMIT 32

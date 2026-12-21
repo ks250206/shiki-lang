@@ -514,6 +514,7 @@ impl Checked<'_> {
         };
         let value = Vm {
             globals: &self.globals,
+            types: &self.types,
             #[cfg(not(target_family = "wasm"))]
             control,
             cells: None,
@@ -672,6 +673,7 @@ impl Checked<'_> {
             .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(ms)));
         let result = Vm {
             globals: &self.globals,
+            types: &self.types,
             #[cfg(not(target_family = "wasm"))]
             control: crate::host::Control {
                 deadlines: end.map(crate::host::Deadline::new).into_iter().collect(),
@@ -728,6 +730,7 @@ impl Checked<'_> {
         let mut sink = std::io::sink();
         Vm {
             globals: &self.globals,
+            types: &self.types,
             #[cfg(not(target_family = "wasm"))]
             control: crate::host::Control::default(),
             cells: None,
@@ -995,6 +998,7 @@ impl Checked<'_> {
                     #[cfg(not(target_family = "wasm"))]
                     control: crate::host::Control::default(),
                     globals: &self.globals,
+                    types: &self.types,
                     cells: None,
                     widgets: None,
                     captures: &self.captures,
@@ -1499,6 +1503,7 @@ struct Vm<'a> {
     #[cfg(not(target_family = "wasm"))]
     policy: &'a crate::Policy,
     globals: &'a Globals<'a>,
+    types: &'a crate::types::SpanMap<crate::Ty>,
     captures: &'a HashMap<Span, HashSet<String>>,
     out: &'a mut dyn Write,
     depth: usize,
@@ -3016,7 +3021,11 @@ impl Vm<'_> {
                 &mut self.constants,
                 &mut self.numeric_cache,
                 self.depth,
-                numeric::Options { functions, poll },
+                numeric::Options {
+                    functions,
+                    poll,
+                    types: self.types,
+                },
             )
         }
         #[cfg(target_family = "wasm")]
@@ -3028,6 +3037,7 @@ impl Vm<'_> {
             &mut self.numeric_cache,
             self.depth,
             numeric::Options {
+                types: self.types,
                 functions: self.cells.is_none() && self.widgets.is_none(),
                 poll: None,
             },
@@ -3282,6 +3292,7 @@ impl Vm<'_> {
         {
             return match result? {
                 numeric::Outcome::Done => Ok(UNIT),
+                numeric::Outcome::Propagate(value) => Err(Exit::Return(value)),
                 numeric::Outcome::Return(site, locals) => self.returned(expr, site, locals, env),
             };
         }
@@ -4175,6 +4186,7 @@ impl Session {
         let mut env = vec![ScopeFrame::from_map(self.scope.clone())];
         let mut vm = Vm {
             globals: &checked.globals,
+            types: &checked.types,
             #[cfg(not(target_family = "wasm"))]
             control: Default::default(),
             cells: None,

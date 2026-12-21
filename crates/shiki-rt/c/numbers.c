@@ -141,6 +141,23 @@ static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int sin
   if (debug && digits <= point) { out[n++] = '.'; out[n++] = '0'; }
   return n;
 }
+
+/* The public to_fixed prelude checks finiteness and 0..18. Interpolation
+   uses the Core primitive directly, with the evaluator's wider limit. */
+enum { FIXED_DIGITS = 1024, FIXED_CAP = 1 + 309 + 1 + FIXED_DIGITS + 1 };
+static inline size_t fixed_text(int64_t bits, int64_t digits, char *out) {
+  double x;
+  memcpy(&x, &bits, sizeof x);
+  if (digits < 0 || digits > FIXED_DIGITS) return 0;
+  if (!isfinite(x))
+    return decimal_text(bits, (unsigned char *)out, FIXED_CAP, 0, 0);
+  // Round the binary64 directly, including ties to even and signed zero.
+  int n = snprintf(out, FIXED_CAP, "%.*f", (int)digits, x);
+  if (n < 0 || n >= FIXED_CAP) return 0;
+  if (digits) out[n - digits - 1] = '.';
+  return (size_t)n;
+}
+
 #ifndef SHIKI_BOOTSTRAP_NUMBERS
 static size_t user_float_text(int64_t bits, unsigned char *out, size_t cap) {
   return decimal_text(bits, out, cap, 0, 0);

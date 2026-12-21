@@ -10,6 +10,7 @@ use abi::Action;
 use cranelift_module::FuncOrDataId;
 
 mod scalar;
+pub(in crate::native_codegen) use scalar::scalar_calls;
 
 pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Error> {
     for name in [
@@ -572,6 +573,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 ir::intrinsic::Intrinsic::ValueText | ir::intrinsic::Intrinsic::F64Text,
                 _,
             ) => 48,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Fixed, _) => 123,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrUpper, _) => 49,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrLower, _) => 50,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueNests, _) => 44,
@@ -686,7 +688,14 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             Op::Field(_, k) | Op::Capture(_, k) => {
                 imm = k.0 as i64;
-                11
+                // A dead tuple must not keep both arrays shared throughout
+                // the next recursive call (e.g. merge sort).
+                if self.rc && step.last_projection {
+                    data.extend([1, 0, 0, 0]);
+                    11 | 128
+                } else {
+                    11
+                }
             }
             Op::Length(_) => 13,
             Op::Index(..) => 15,
@@ -799,10 +808,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
-    let [ctx, parent, call, result, counts] = b.block_params(start) else {
-        unreachable!()
+    let scalar = rt.scalar_calls[n];
+    let incoming = b.block_params(start).to_vec();
+    let ctx = incoming[0];
+    let null = b.ins().iconst(ptr, 0);
+    let (parent, call, result, counts) = if scalar && !f.signature.params.is_empty() {
+        (null, null, incoming[1], null)
+    } else {
+        (incoming[1], incoming[2], incoming[3], incoming[4])
     };
-    let (ctx, parent, call, result, counts) = (*ctx, *parent, *call, *result, *counts);
     if f.declaration.is_some() {
         let one = b.ins().iconst(I32, 1);
         b.ins().return_(&[one]);
@@ -864,55 +878,61 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         crate::simd::native_kernel(&f.signature.item.name, params.len())
     };
     let extra = insert || kernel.is_some();
-    let spec = body.site(
-        f.signature.item.span,
-        if extra { size } else { 0 },
-        (size + usize::from(extra)) as i64,
-        &params,
-        &borrows,
-    )?;
-    let local = body
-        .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
-        .unwrap();
-    let oom = body.b.create_block();
-    // The frame already contains the caller's synchronized operands.
-    // Only the portable path needs to load them into SSA registers.
     let ready = body.b.create_block();
-    let entry = if kernel.is_some() {
-        body.b.create_block()
+    let (local, spec) = if scalar {
+        body.b.ins().jump(ready, &[]);
+        (null, null)
     } else {
-        ready
-    };
-    body.b.ins().brif(local, entry, &[], oom, &[]);
-    body.b.switch_to_block(oom);
-    if !wrapper {
-        let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
-        body.b.ins().call(leave, &[ctx, previous]);
-    }
-    body.b.ins().return_(&[one]);
-    if let Some(code) = kernel {
-        body.b.switch_to_block(entry);
-        let op = body.number(code as usize);
-        let status = body
-            .helper("shiki_rt_simd", &[ctx, local, spec, op])
+        let spec = body.site(
+            f.signature.item.span,
+            if extra { size } else { 0 },
+            (size + usize::from(extra)) as i64,
+            &params,
+            &borrows,
+        )?;
+        let local = body
+            .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
             .unwrap();
-        let fallback = body
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, status, SIMD_FALLBACK as i64);
-        let packed = body.b.create_block();
-        body.b.ins().brif(fallback, ready, &[], packed, &[]);
-        body.b.switch_to_block(packed);
-        let dst = body.number(size);
-        let zero = body.number(0);
-        body.b.ins().brif(
-            status,
-            exit,
-            &[status.into(), none.into(), zero.into()],
-            exit,
-            &[status.into(), dst.into(), one.into()],
-        );
-    }
+        let oom = body.b.create_block();
+        // The frame already contains the caller's synchronized operands.
+        // Only the portable path needs to load them into SSA registers.
+        let entry = if kernel.is_some() {
+            body.b.create_block()
+        } else {
+            ready
+        };
+        body.b.ins().brif(local, entry, &[], oom, &[]);
+        body.b.switch_to_block(oom);
+        if !wrapper {
+            let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
+            body.b.ins().call(leave, &[ctx, previous]);
+        }
+        body.b.ins().return_(&[one]);
+        if let Some(code) = kernel {
+            body.b.switch_to_block(entry);
+            let op = body.number(code as usize);
+            let status = body
+                .helper("shiki_rt_simd", &[ctx, local, spec, op])
+                .unwrap();
+            let fallback = body
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, status, SIMD_FALLBACK as i64);
+            let packed = body.b.create_block();
+            body.b.ins().brif(fallback, ready, &[], packed, &[]);
+            body.b.switch_to_block(packed);
+            let dst = body.number(size);
+            let zero = body.number(0);
+            body.b.ins().brif(
+                status,
+                exit,
+                &[status.into(), none.into(), zero.into()],
+                exit,
+                &[status.into(), dst.into(), one.into()],
+            );
+        }
+        (local, spec)
+    };
     let simd_candidates = if loop_mode != LoopMode::SlotBaseline {
         simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
     } else {
@@ -940,8 +960,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         rc: plan.rc_elision,
     };
     s.body.b.switch_to_block(ready);
-    for &id in &params {
-        s.reload(id);
+    for (j, &id) in params.iter().enumerate() {
+        if scalar {
+            s.define(id, incoming[2 + j]);
+        } else {
+            s.reload(id);
+        }
     }
     s.body.b.ins().jump(blocks[0], &[]);
     for (bi, block) in f.blocks.iter().enumerate() {
@@ -985,8 +1009,33 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.define(d.id, value);
                 continue;
             }
+            if let Op::Call { target, args, .. } = &inst.op {
+                if !wrapper {
+                    let caller = s.body.number(out.frames.len());
+                    out.frames.push(Frame {
+                        function: ir::FnId(n),
+                        name: out.frames[n].name.clone(),
+                        span: d.span,
+                    });
+                    s.body
+                        .b
+                        .ins()
+                        .store(MemFlagsData::new(), caller, ctx, offset);
+                }
+                if let Callee::Direct(id) = target
+                    && s.body.rt.scalar_calls[id.0]
+                {
+                    let value = s.scalar_call(out.functions[id.0], args, d.id, failure, wrapper);
+                    s.define(d.id, value);
+                    continue;
+                }
+            }
+            debug_assert!(!scalar, "frameless operation needs a slot");
             let args = ir::seq::operands(&inst.op);
-            s.sync(&args);
+            let update = s.dense_update(inst, step);
+            if update.is_none() {
+                s.sync(&args);
+            }
             let code = if let Op::Call { target, .. } = &inst.op {
                 // Per-argument caller transfer: 0 retains, 1 moves the slot
                 // (only its last occurrence), 2 is a Borrow pinned by the
@@ -1021,18 +1070,6 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     &args,
                     &moves,
                 )?;
-                if !wrapper {
-                    let caller = s.body.number(out.frames.len());
-                    out.frames.push(Frame {
-                        function: ir::FnId(n),
-                        name: out.frames[n].name.clone(),
-                        span: d.span,
-                    });
-                    s.body
-                        .b
-                        .ins()
-                        .store(MemFlagsData::new(), caller, ctx, offset);
-                }
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
                     Callee::Direct(id)
@@ -1064,7 +1101,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         let mut callee = b.ins().iconst(ptr, 0);
                         for (j, &id) in out.functions.iter().enumerate() {
                             let candidate = &p.functions[j];
-                            if candidate.declaration.is_some()
+                            if s.body.rt.scalar_calls[j]
+                                || candidate.declaration.is_some()
                                 || candidate.lifted.is_some()
                                     != matches!(target, Callee::Closure(_))
                                 || candidate.signature.params.len() != args.len()
@@ -1131,6 +1169,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 })
                 .collect();
             s.transfer(&[], &[], 0, &moved, &[])?;
+            if let Some(join) = update {
+                s.body.b.ins().jump(join, &[]);
+                s.body.b.switch_to_block(join);
+            }
         }
         let t = block.terminator.as_ref().unwrap();
         let dead = |target: ir::BlockId| {
@@ -1144,6 +1186,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         };
         let mut edges = vec![];
         match &t.kind {
+            Exit::Return(v) if scalar => {
+                let value = s.read(*v);
+                s.body.b.ins().store(MemFlagsData::new(), value, result, 0);
+                let zero = s.body.number(0);
+                s.body
+                    .b
+                    .ins()
+                    .jump(exit, &[zero.into(), none.into(), none.into()]);
+            }
             Exit::Return(v) => {
                 s.sync(&[*v]);
                 let zero = s.body.number(0);
@@ -1157,6 +1208,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .jump(exit, &[zero.into(), id.into(), take.into()]);
             }
             Exit::Trap { code, message } => {
+                s.body.b.set_cold_block(blocks[bi]);
                 // A comparison assertion displays the two already evaluated
                 // scalar operands. A plain assertion still uses its static message.
                 let comparison = f.blocks.iter().find_map(|pred| {
@@ -1186,7 +1238,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     let site = s.body.site(
                         t.span,
                         0,
-                        if code == EXPLICIT_TRAP { 9 } else { 10 },
+                        match code.as_str() {
+                            "SHK-R001" => abi::TrapCode::Overflow,
+                            EXPLICIT_TRAP => abi::TrapCode::Explicit,
+                            _ => abi::TrapCode::Contract,
+                        } as i64,
                         &[],
                         message.as_bytes(),
                     )?;
@@ -1295,10 +1351,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     }
     let mut body = s.body;
     body.b.switch_to_block(exit);
-    body.helper(
-        "shiki_rt_finish",
-        &[local, parent, call, result, ret, move_ret],
-    );
+    if !scalar {
+        body.helper(
+            "shiki_rt_finish",
+            &[local, parent, call, result, ret, move_ret],
+        );
+    }
     if !wrapper {
         let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
         body.b.ins().call(leave, &[ctx, previous]);

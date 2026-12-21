@@ -134,6 +134,26 @@ fn jit_counts(src: &str) -> jit::Counts {
     counts
 }
 
+#[test]
+fn last_projection_unpins_arrays_before_updates() {
+    let counts = jit_counts(
+        r#"
+        struct Buffers { data: Array[Int], temp: Array[Int] }
+        fn buffers() -> Buffers { Buffers { data: [1], temp: [2] } }
+        fn main() {
+            let pair = buffers()
+            let mut a = pair.data
+            let mut b = pair.temp
+            a[0] = b[0]
+            b[0] = 3
+            assert a[0] == 2 && b[0] == 3
+        }
+        "#,
+    );
+    // Two arrays and the containing record, with no CoW allocations.
+    assert_eq!(counts.alloc_count, 3);
+}
+
 /// `M::mix` marks `a` local, the trait does not: a `dyn` caller transfers an
 /// Own reference, so the implementation must not run on the caller's pin.
 #[test]

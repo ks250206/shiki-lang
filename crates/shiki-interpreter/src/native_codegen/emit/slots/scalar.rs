@@ -5,12 +5,15 @@ use crate::ir::{core::Compare, intrinsic::Intrinsic};
 use cranelift_codegen::ir::{condcodes::FloatCC, immediates::Ieee64};
 use cranelift_frontend::Variable;
 
-// ABI 3, private slot layout 2. Checked at C compile time in memory.c.
+// ABI 3, private slot layout 3. Checked at C compile time in memory.c.
 // Native-endian loads and stores, including the bit pattern of a double.
 const SLOTS: i64 = 32;
 const STRIDE: i64 = 48;
 const KIND: i32 = 8;
-const BYTE_ARRAY: i64 = 16;
+const BORROWED: i32 = 12;
+const CAPACITY: i32 = 24;
+const FIELDS: i32 = 56;
+const LANE_WIDTH: i32 = 64;
 const FLOAT32: i64 = 122;
 const OWNER: i32 = 24;
 const PTR: i32 = 32;
@@ -51,7 +54,119 @@ pub(super) fn registers(
         .collect()
 }
 
+// Compute the closed subset of functions which can run without a Slot
+// frame. Propagate exclusions to callers, retaining recursive SCCs. Dynamic
+// methods and closures must always accept the uniform indirect-call ABI.
+pub(in crate::native_codegen) fn scalar_calls(funcs: &[Function]) -> Vec<bool> {
+    use Intrinsic::*;
+    let scalar = |ty: &IrTy| {
+        matches!(
+            ty,
+            IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::Char
+        )
+    };
+    let mut callers = vec![vec![]; funcs.len()];
+    let mut exclude = Vec::new();
+    for (n, f) in funcs.iter().enumerate() {
+        let mut eligible = f.declaration.is_none()
+            && f.lifted.is_none()
+            && !f.parallel_leaf()
+            && scalar(&f.signature.result)
+            && f.signature.effects.operations.is_empty();
+        for block in &f.blocks {
+            eligible &= block.params.iter().all(|p| scalar(&p.ty))
+                && match &block.terminator.as_ref().unwrap().kind {
+                    Exit::Jump(_)
+                    | Exit::Branch { .. }
+                    | Exit::Return(_)
+                    | Exit::Resume
+                    | Exit::Unreachable => true,
+                    Exit::Trap { code, .. } => code == "SHK-R001",
+                    _ => false,
+                };
+            for i in &block.instructions {
+                let inline = match &i.op {
+                    Op::MakeDyn { methods, .. } => {
+                        exclude.extend(methods.iter().map(|id| id.0));
+                        false
+                    }
+                    Op::Call {
+                        target: Callee::Direct(id),
+                        ..
+                    } => {
+                        callers[id.0].push(n);
+                        true
+                    }
+                    Op::Literal(_)
+                    | Op::Not(_)
+                    | Op::Compare(..)
+                    | Op::CheckedAdd(..)
+                    | Op::CheckedSub(..)
+                    | Op::CheckedMul(..)
+                    | Op::CheckedDiv(..)
+                    | Op::CheckedRem(..)
+                    | Op::CheckedNeg(_)
+                    | Op::Intrinsic(
+                        CharCode | F64Bits | F64FromBits | F64Neg | F64Abs | F64Sqrt | IntToF64
+                        | F64ToInt | F64IsNan | IntShl | IntShr | IntBitAnd | IntBitOr | IntBitXor
+                        | F64Add | F64Sub | F64Mul | F64Div,
+                        _,
+                    ) => true,
+                    _ => false,
+                };
+                eligible &= inline && scalar(&i.result.ty);
+            }
+        }
+        if !eligible {
+            exclude.push(n);
+        }
+    }
+    let mut fast = vec![true; funcs.len()];
+    while let Some(id) = exclude.pop() {
+        if std::mem::take(&mut fast[id]) {
+            exclude.extend_from_slice(&callers[id]);
+        }
+    }
+    fast
+}
+
 impl<M: Module> Slots<'_, '_, M> {
+    pub(super) fn scalar_call(
+        &mut self,
+        id: FuncId,
+        args: &[ValueId],
+        dst: ValueId,
+        failure: Block,
+        wrapper: bool,
+    ) -> Value {
+        let ctx = self.body.ctx;
+        let b = &mut self.body.b;
+        let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let out = b.ins().stack_addr(I64, slot, 0);
+        let argv = if args.is_empty() {
+            let null = b.ins().iconst(I64, 0);
+            vec![ctx, null, null, out, null]
+        } else {
+            let mut argv = vec![ctx, out];
+            argv.extend(args.iter().map(|&v| self.read(v)));
+            argv
+        };
+        let status = self.body.status(id, &argv);
+        if !wrapper {
+            self.body.b.ins().store(
+                MemFlagsData::new(),
+                self.body.frame,
+                ctx,
+                self.body.rt.layout.frame_offset,
+            );
+        }
+        self.check(status, failure);
+        self.body
+            .b
+            .ins()
+            .stack_load(I64, self.regs[&dst].ty, slot, 0)
+    }
+
     pub(super) fn read(&mut self, id: ValueId) -> Value {
         self.body.b.use_var(self.regs[&id].var)
     }
@@ -264,37 +379,121 @@ impl<M: Module> Slots<'_, '_, M> {
             let elem = b.ins().iadd(data, at);
             return Ok(b.ins().uload8(I64, MemFlagsData::new(), elem, 0));
         }
-        // Both Array[Int] and Slice[Int] may retain a packed byte buffer.
-        // Branch before loading: a speculative word read could cross the end.
-        let merge = if i.result.ty == ir::IrTy::Int {
-            let kind = self.load(source, KIND, I32);
-            let b = &mut self.body.b;
-            let packed = b.ins().icmp_imm_s(IntCC::Equal, kind, BYTE_ARRAY);
-            let byte = b.create_block();
-            let wide = b.create_block();
-            let join = b.create_block();
-            b.append_block_param(join, I64);
-            b.ins().brif(packed, byte, &[], wide, &[]);
-            b.switch_to_block(byte);
-            let addr = b.ins().iadd(data, at);
-            let value = b.ins().uload8(I64, MemFlagsData::new(), addr, 0);
-            b.ins().jump(join, &[value.into()]);
-            b.switch_to_block(wide);
-            Some(join)
-        } else {
-            None
-        };
+        // The verified type determines how to interpret a narrow lane.
+        // A byte view of Int and a packed Bool both zero-extend. Real lanes
+        // may be losslessly compressed. Slot-backed arrays use the word at 0.
+        let owner = self.load(source, OWNER, I64);
         let b = &mut self.body.b;
-        let off = b.ins().imul_imm_s(at, STRIDE);
+        let flags = MemFlagsData::new();
+        let stride = b.ins().load(I64, flags, owner, LANE_WIDTH);
+        let off = b.ins().imul(at, stride);
         let elem = b.ins().iadd(data, off);
-        let value = b.ins().load(ty, MemFlagsData::new(), elem, 0);
-        if let Some(join) = merge {
-            b.ins().jump(join, &[value.into()]);
-            b.switch_to_block(join);
-            Ok(b.block_params(join)[0])
+        let narrow = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, stride, 8);
+        let small = b.create_block();
+        let wide = b.create_block();
+        let join = b.create_block();
+        b.append_block_param(join, ty);
+        b.ins().brif(narrow, small, &[], wide, &[]);
+        b.switch_to_block(small);
+        let value = if ty == F64 {
+            let lane = b.ins().load(F32, flags, elem, 0);
+            b.ins().fpromote(F64, lane)
         } else {
-            Ok(value)
+            b.ins().uload8(I64, flags, elem, 0)
+        };
+        b.ins().jump(join, &[value.into()]);
+        b.switch_to_block(wide);
+        let value = b.ins().load(ty, flags, elem, 0);
+        b.ins().jump(join, &[value.into()]);
+        b.switch_to_block(join);
+        Ok(b.block_params(join)[0])
+    }
+
+    // Commit only a verified move. Shared arrays, immutable byte views,
+    // growth, widening and diagnostics all use the ordinary runtime path.
+    pub(super) fn dense_update(&mut self, i: &Instruction, step: &abi::Step) -> Option<Block> {
+        let (source, index, item) = match i.op {
+            Op::Update {
+                source,
+                index,
+                value,
+            } => (source, Some(index), value),
+            Op::Push(source, value) => (source, None, value),
+            _ => return None,
+        };
+        if !self.rc || step.args.first() != Some(&Action::Move(source)) {
+            return None;
         }
+        let IrTy::Array(element) = &i.result.ty else {
+            return None;
+        };
+        let width = match **element {
+            IrTy::Int | IrTy::F64 => 8,
+            IrTy::Bool => 1,
+            _ => return None,
+        };
+        let src = self.address(source);
+        let dst = self.address(i.result.id);
+        let len = self.load(source, LEN, I64);
+        let at = index.map_or(len, |id| self.read(id));
+        let value = self.read(item);
+        let data = self.load(source, PTR, I64);
+        let owner = self.load(source, OWNER, I64);
+        let borrowed = self.load(source, BORROWED, I32);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let limit = if index.is_some() {
+            len
+        } else {
+            b.ins().load(I64, flags, owner, CAPACITY)
+        };
+        let fits = b.ins().icmp(IntCC::UnsignedLessThan, at, limit);
+        let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
+        let stride = b.ins().load(I64, flags, owner, LANE_WIDTH);
+        let dense = b.ins().icmp_imm_s(IntCC::Equal, stride, width);
+        let base = b.ins().load(I64, flags, owner, FIELDS);
+        let full = b.ins().icmp(IntCC::Equal, data, base);
+        // Header.strong is atomic in programs using parallel workers.
+        let strong = b.ins().atomic_load(I64, flags, owner);
+        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
+        let ok = b.ins().band(fits, owned);
+        let ok = b.ins().band(ok, dense);
+        let ok = b.ins().band(ok, full);
+        let ok = b.ins().band(ok, unique);
+        let fast = b.create_block();
+        let slow = b.create_block();
+        let join = b.create_block();
+        b.ins().brif(ok, fast, &[], slow, &[]);
+        b.switch_to_block(fast);
+        let off = b.ins().imul_imm_s(at, width);
+        let elem = b.ins().iadd(data, off);
+        if width == 1 {
+            b.ins().istore8(flags, value, elem, 0);
+        } else {
+            b.ins().store(flags, value, elem, 0);
+        }
+        // Move the reference. The consumed SSA slot no longer owns anything.
+        let zero = b.ins().iconst(I64, 0);
+        let array = b.ins().iconst(I32, 4);
+        let size = if index.is_some() {
+            len
+        } else {
+            b.ins().iadd_imm_s(len, 1)
+        };
+        b.ins().store(flags, zero, src, OWNER);
+        b.ins().store(flags, array, dst, KIND);
+        b.ins().store(flags, owner, dst, OWNER);
+        b.ins().store(flags, data, dst, PTR);
+        b.ins().store(flags, size, dst, LEN);
+        b.ins().jump(join, &[]);
+        b.switch_to_block(slow);
+        // These spills only dominate the slow path.
+        for id in index.into_iter().chain([item]) {
+            if !self.synced.contains(&id) {
+                self.store(id, self.regs[&id]);
+            }
+        }
+        Some(join)
     }
 
     pub(super) fn inline(
@@ -358,8 +557,6 @@ impl<M: Module> Slots<'_, '_, M> {
                 let (x, y) = (self.read(x), self.read(y));
                 self.compare(c, x, y)
             }
-            // Float buffers may use a four- or eight-byte physical stride.
-            Op::Index(..) if reg.ty == F64 => return Ok(None),
             Op::Index(x, index) => self.indexed(i, x, index, reg.ty, failure)?,
             Op::Intrinsic(Intrinsic::StrByte, ref args) => {
                 self.indexed(i, args[0], args[1], reg.ty, failure)?

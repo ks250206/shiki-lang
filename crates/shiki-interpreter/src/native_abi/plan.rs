@@ -48,6 +48,9 @@ pub struct Block {
 pub struct Step {
     pub result: ValueId,
     pub kind: Kind,
+    // The source borrow ends here, including uses on normal and unwind
+    // edges. A backend can release it after retaining the projected field.
+    pub last_projection: bool,
     pub(super) operands: Vec<ValueId>,
     pub args: Vec<Action>,
     pub failure: Vec<Action>,
@@ -210,6 +213,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "f64.to_int"
                         | "f64.is_nan"
                         | "f64.text"
+                        | "f64.fixed"
                 ) =>
             {
                 (Kind::Read, args.clone())
@@ -439,6 +443,8 @@ fn block(
             _ => before,
         };
         steps.push(Step {
+            last_projection: matches!(kind, Kind::Project { checked: false })
+                && params.first().is_some_and(|(v, _)| last[v] == i),
             result,
             operands: params.iter().map(|p| p.0).collect(),
             kind,

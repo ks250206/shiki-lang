@@ -63,6 +63,347 @@ fn session(exe: &Path) -> Vec<Value> {
     ids
 }
 
+// CI supplies either a standalone or an embedded compiler. When a local
+// run needs to bootstrap one, unified_cli exercises the same cases below.
+#[test]
+fn native_routes() {
+    let tmp = tempfile::tempdir().unwrap();
+    if cfg!(shiki_embedded_stage2) {
+        check_native_routes(tmp.path(), None);
+    } else if let Some(stage) = std::env::var_os("SHIKI_TEST_STAGE2") {
+        check_native_routes(tmp.path(), Some(Path::new(&stage)));
+    }
+}
+
+fn check_native_routes(dir: &Path, stage: Option<&Path>) {
+    let dir = dir.join("native-routes");
+    fs::create_dir(&dir).unwrap();
+    let trace = dir.join("trace.jsonl");
+    let src = dir.join("plain.shiki");
+    let exe = dir.join("plain.exe");
+    fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
+    let build_to = |extra: &[&str], pipeline: &str, traced: bool, output: &str| {
+        let _ = fs::remove_file(&trace);
+        let mut c = Command::new(RUST);
+        c.current_dir(&dir)
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env("SHIKI_PIPELINE", pipeline)
+            .env_remove("SHIKI_PIPELINE_TRACE")
+            .args(["build", "plain.shiki", "--target=native", "-o", output])
+            .args(extra);
+        if let Some(stage) = stage {
+            c.env("SHIKI_STAGE2_BIN", stage);
+        }
+        if traced {
+            c.env("SHIKI_PIPELINE_TRACE", &trace);
+        }
+        c.output().unwrap()
+    };
+    let build = |extra: &[&str], pipeline: &str, traced: bool| {
+        build_to(extra, pipeline, traced, "plain.exe")
+    };
+    let event = |requested: &str, actual: &str| {
+        let data = fs::read_to_string(&trace).unwrap();
+        let row: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(row["frontend"], "stage2", "{row}");
+        assert_eq!(row["requestedPipeline"], requested);
+        assert_eq!(row["actualRoute"], actual, "{row}");
+        assert_eq!(row["command"], "build");
+        assert_eq!(row["target"], "native");
+        row
+    };
+    let baseline = success(build(&[], "", false));
+    assert_eq!(baseline.stdout, b"plain.exe\n");
+    let traced = success(build(&[], "", true));
+    assert_eq!(traced.stdout, baseline.stdout);
+    assert_eq!(traced.stderr, baseline.stderr);
+    assert!(event("auto", "core")["reason"].is_null());
+    let direct = success(build(
+        &["--pipeline=core", "--explain", "--release"],
+        "legacy",
+        true,
+    ));
+    assert_eq!(direct.stdout, baseline.stdout);
+    assert!(event("core", "core")["reason"].is_null());
+    let text = String::from_utf8(direct.stderr).unwrap();
+    assert!(
+        text.contains("note[SHK-B004]") && text.contains("Cranelift"),
+        "{text}"
+    );
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"42\n"
+    );
+
+    let explain = ["--explain", "--format", "json"];
+    let object = dir.join("plain-object");
+    success(build_to(&["--emit", "obj"], "auto", true, "plain-object"));
+    event("auto", "core");
+    let bytes = fs::read(&object).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("shiki_program_frames"));
+    let legacy_object = build_to(&explain, "legacy", true, "plain.OBJ");
+    assert_eq!(legacy_object.status.code(), Some(1), "{legacy_object:?}");
+    let row = event("legacy", "unsupported");
+    assert_eq!(row["feature"], "--pipeline legacy cannot emit an object");
+    assert!(!dir.join("plain.OBJ").exists());
+
+    let legacy = success(build(&explain, "legacy", true));
+    assert!(event("legacy", "legacy")["reason"].is_null());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&legacy.stdout).unwrap()["backend"],
+        "native"
+    );
+    let note: Value = serde_json::from_slice(&legacy.stderr).unwrap();
+    assert_eq!(note["actualRoute"], "legacy");
+    assert!(note["message"].as_str().unwrap().contains("bundled runner"));
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"42\n"
+    );
+
+    fs::write(&src, "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println(xs.len() + ys.len())\n}").unwrap();
+    let copied = success(build(&explain, "auto", true));
+    event("auto", "core");
+    let notes = String::from_utf8(copied.stderr).unwrap();
+    let notes: Vec<Value> = notes
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(notes[0]["code"], "SHK-B004");
+    assert_eq!(notes[1]["code"], "SHK-B005");
+    assert_eq!(notes[1]["copy"]["reason"], "used-later");
+
+    let input = "async fn main() effects { Async, Console } {\n  let args = await Cli.args()\n  println(42)\n}";
+    fs::write(&src, input).unwrap();
+    let failed_object = build_to(&["--emit=obj"], "auto", true, "plain-object");
+    assert_eq!(failed_object.status.code(), Some(1), "{failed_object:?}");
+    assert!(
+        event("auto", "unsupported")["feature"]
+            .as_str()
+            .unwrap()
+            .contains("Cli.args")
+    );
+    assert_eq!(fs::read(&object).unwrap(), bytes);
+    let unsupported = build(&explain, "core", true);
+    assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
+    let row = event("core", "unsupported");
+    assert!(
+        row["feature"].as_str().unwrap().contains("Cli.args"),
+        "{row}"
+    );
+    assert_eq!(row["span"]["startByte"], input.find("await").unwrap());
+    let fallback = success(build(&["--explain"], "auto", true));
+    let text = String::from_utf8(fallback.stderr).unwrap();
+    assert!(text.contains("plain.shiki:2:14: note[SHK-B004]"), "{text}");
+    assert!(text.contains("Cli.args") && text.contains("bundled runner"));
+    assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"42\n"
+    );
+
+    // The full checker must get the last word even when a runner is forbidden.
+    for (source, code) in [
+        (r#"fn main() { let x: Int = "a" }"#, "SHK-T001"),
+        ("fn main() { let x = missing }", "SHK-N001"),
+    ] {
+        fs::write(&src, source).unwrap();
+        for (pipeline, dest, emit) in [
+            ("core", "invalid.exe", false),
+            ("auto", "invalid.o", false),
+            ("auto", "invalid", true),
+        ] {
+            let mut args = explain.to_vec();
+            if emit {
+                args.extend(["--emit", "obj"]);
+            }
+            let failure = build_to(&args, pipeline, true, dest);
+            assert_eq!(failure.status.code(), Some(1), "{failure:?}");
+            let d: Value = serde_json::from_slice(&failure.stderr).unwrap();
+            assert_eq!(d["code"], code, "{d}");
+            assert_eq!(d["span"]["file"], "plain.shiki");
+            assert!(!trace.exists(), "checker errors have no backend route");
+            assert!(!dir.join(dest).exists());
+        }
+    }
+
+    // The host accepts this explicit pair of const arguments. Only now is
+    // Stage 2's SHK-T002 a backend limitation instead of a program error.
+    fs::write(
+        &src,
+        "fn foo[const M: Nat, const N: Nat]() {}\nfn main() { foo[1, 2]() }",
+    )
+    .unwrap();
+    let refused = build(&explain, "core", true);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let row = event("core", "unsupported");
+    assert_eq!(row["feature"], "expected a type, found Nat");
+    assert_eq!(row["line"], 2);
+    assert_eq!(row["column"], 17);
+    let refused = build_to(&["--emit", "obj"], "auto", true, "plain-object");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(event("auto", "unsupported")["span"], row["span"]);
+    assert_eq!(fs::read(&object).unwrap(), bytes);
+    success(build(&explain, "auto", true));
+    assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+    success(Command::new(&exe).output().unwrap());
+
+    // Runner validation can fail after the host has accepted a handoff.
+    fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Tcp.connect("127.0.0.1:1") }"#).unwrap();
+    let denied = build_to(&explain, "auto", true, "failed.exe");
+    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+    let d: Value = serde_json::from_slice(&denied.stderr).unwrap();
+    assert_eq!(d["message"], "Tcp.connect requires the native interpreter");
+    assert_eq!(
+        event("auto", "legacy_fallback")["reason"],
+        "core_unsupported"
+    );
+    assert!(!dir.join("failed.exe").exists());
+
+    // The Native ABI planner rejects this operation after lowering.
+    let source = "// 式\r\nfn main() effects { Console } {\r\n  println(0.5.tan())\r\n}\r\n";
+    let start = source.find("0.5.tan()").unwrap();
+    fs::write(&src, source).unwrap();
+    fs::write(&exe, "untouched").unwrap();
+    for (pipeline, actual) in [("core", "unsupported"), ("auto", "legacy_fallback")] {
+        let output = build(&explain, pipeline, true);
+        let refused = pipeline == "core";
+        assert_eq!(output.status.success(), !refused, "{output:?}");
+        let row = event(pipeline, actual);
+        assert_eq!(row["reason"], "core_unsupported");
+        assert_eq!(row["feature"], "portable transcendental math");
+        assert_eq!(
+            row["span"],
+            json!({"file":"plain.shiki", "startByte":start, "endByte":start+"0.5.tan()".len()})
+        );
+        assert_eq!(row["line"], 3);
+        assert_eq!(row["column"], 11);
+        let d: Value = serde_json::from_slice(&output.stderr).unwrap();
+        for key in [
+            "actualRoute",
+            "frontend",
+            "reason",
+            "feature",
+            "span",
+            "line",
+            "column",
+        ] {
+            assert_eq!(d[key], row[key], "{key}");
+        }
+        assert!(!d["message"].as_str().unwrap().contains("Cranelift"));
+        if refused {
+            assert_eq!(d["code"], "SHK-B001");
+            assert!(output.stdout.is_empty());
+            assert_eq!(fs::read(&exe).unwrap(), b"untouched");
+        } else {
+            assert_eq!(d["code"], "SHK-B004");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap()["backend"],
+                "native"
+            );
+            success(Command::new(&exe).output().unwrap());
+        }
+    }
+    let text = build(&["--pipeline", "core"], "auto", true);
+    assert_eq!(text.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&text.stderr).contains("plain.shiki:3:11: error[SHK-B001]"));
+    event("core", "unsupported");
+
+    // #571: Wasm Micro 4-kernel suite (Collatz, Tak, 1D heat, Sieve) must stay
+    // on Stage 2 Native Core under both `auto` and explicit `core`.
+    let wasm_micro = r#"module main
+
+fn collatz_sum(limit: Int) -> Int {
+  let mut total = 0
+  for start in 1..=limit {
+    let mut n = start
+    let mut steps = 0
+    while n > 1 {
+      if (n & 1) == 0 {
+        n = n >> 1
+      } else {
+        n = 3 * n + 1
+      }
+      steps += 1
+    }
+    total += steps
+  }
+  total
+}
+
+fn tak(x: Int, y: Int, z: Int) -> Int {
+  if y < x {
+    tak(tak(x - 1, y, z), tak(y - 1, z, x), tak(z - 1, x, y))
+  } else {
+    z
+  }
+}
+
+fn heat_1d(n: Int, steps: Int) -> F64 {
+  let mut a = Array.filled(n, 0.0)
+  let mut b = Array.filled(n, 0.0)
+  a[n / 2] = 1000.0
+  for _ in 0..<steps {
+    for i in 1..<(n - 1) {
+      b[i] = 0.25 * a[i - 1] + 0.5 * a[i] + 0.25 * a[i + 1]
+    }
+    for i in 1..<(n - 1) {
+      a[i] = 0.25 * b[i - 1] + 0.5 * b[i] + 0.25 * b[i + 1]
+    }
+  }
+  a[n / 2]
+}
+
+fn sieve_count(limit: Int) -> Int {
+  let mut is_prime = Array.filled(limit + 1, true)
+  is_prime[0] = false
+  is_prime[1] = false
+  let mut p = 2
+  while p * p <= limit {
+    if is_prime[p] {
+      let mut m = p * p
+      while m <= limit {
+        is_prime[m] = false
+        m += p
+      }
+    }
+    p += 1
+  }
+  let mut count = 0
+  for i in 2..=limit {
+    if is_prime[i] {
+      count += 1
+    }
+  }
+  count
+}
+
+fn main() effects { Console } {
+  let c = collatz_sum(1000)
+  let t = tak(12, 6, 0)
+  let h = heat_1d(64, 50)
+  let s = sieve_count(1000)
+  assert t == 1
+  assert s == 168
+  println("collatz=" + c.to_string())
+  println("tak=" + t.to_string())
+  println("heat=" + h.to_fixed(6).unwrap())
+  println("sieve=" + s.to_string())
+}
+"#;
+    fs::write(&src, wasm_micro).unwrap();
+    for (pipeline, extra) in [("auto", &[][..]), ("core", &["--pipeline", "core"][..])] {
+        success(build(extra, "", true));
+        assert!(event(pipeline, "core")["reason"].is_null());
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            b"collatz=59542\ntak=1\nheat=56.348479\nsieve=168\n"
+        );
+    }
+}
+
 fn dispatch_regressions(dir: &Path, stage: &Path) {
     let cli = |args: &[&str]| {
         let mut c = Command::new(RUST);
@@ -327,6 +668,9 @@ fn unified_cli() {
     let rust = Path::new(RUST);
     let stage = dir.join("stage2/app.exe");
     capture::stage2_or_capture(&s1, &stage);
+    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
+        check_native_routes(&dir, Some(&stage));
+    }
     dispatch_regressions(&dir, &stage);
     let run = |exe: &Path, args: &[&str]| {
         Command::new(exe)

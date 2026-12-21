@@ -154,6 +154,11 @@ fn emit_binary(dir: &Path, data: &[u8]) -> i64 {
 }
 
 fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
+    // The self-hosted linker resolves this against its original package.
+    let location = |span: shiki_syntax::Span| {
+        let detail = format!("{} {} {}", span.file, span.start, span.end);
+        let _ = write(dir, "error.span", detail.as_bytes());
+    };
     if !shiki_rt::check_abi(input.abi) {
         return Err((
             4,
@@ -179,6 +184,7 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
         );
         let allowed = native_codegen::COMPILER_HOST.contains(&name);
         if !(console || name == "$dbg" || host.is_some() && allowed) {
+            location(op.item.span);
             return Err((3, format!("unsupported operation: {name}")));
         }
     }
@@ -195,6 +201,7 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
         let reason = errors.first().map_or_else(
             || "invalid Core".into(),
             |v| {
+                location(v.span);
                 format!(
                     "{:?} at file {} bytes {}..{}",
                     v.kind, v.span.file, v.span.start, v.span.end
@@ -213,7 +220,10 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     )
     .map_err(|e| {
         let reason = match e {
-            native_codegen::Error::Unsupported(u) => format!("unsupported feature: {}", u.feature),
+            native_codegen::Error::Unsupported(u) => {
+                location(u.span);
+                format!("unsupported feature: {}", u.feature)
+            }
             native_codegen::Error::Plan(message) => message.to_owned(),
             native_codegen::Error::Verification(message) => message,
             native_codegen::Error::Module(error) => error.to_string(),

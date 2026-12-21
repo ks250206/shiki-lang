@@ -219,40 +219,56 @@ fn stage2_syntax(source: String) -> Bool {
 // ADR 0326. The host owns the nominal subscription prelude and the
 // move analysis for affine channel payloads. Match identifier tokens so a
 // comment or string in the compiler itself cannot request a handoff.
-fn needs_host(pkg: Package) -> Bool {
-  if pkg.host_syntax {
-    return true
-  }
-  let mut used: Set[String] = Set.new()
+fn host_requirement(pkg: Package) -> Option[resolve.Problem] {
+  let mut used: Map[String, resolve.Loc] = Map.new()
   let mut declared: Set[String] = Set.new()
   let names = ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"]
-  for (name, source) in pkg.sources {
+  for (file, (name, source)) in pkg.sources.iter().enumerate() {
     if name == "std.sync" {
-      return true
+      return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
-    if !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
+    if !pkg.host_syntax && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
     let input = lexer.lex(source)
     let mut previous = ""
     for token in input.tokens {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
+      let at = resolve.Loc { file, start: token.start, end: token.end }
+      if pkg.host_syntax && word == "generator" && (previous == "@" || previous == "" || previous == "pub") {
+        return Some(resolve.problem("SHK-B001", at, "generator"))
+      }
       if token.kind == lexer.Kind.Ident && names.contains(word) {
         if previous == "struct" || previous == "enum" || previous == "type" {
           declared = declared.insert(word)
         }
-        used = used.insert(word)
+        if !used.contains_key(word) { used = used.insert(word, at) }
       }
       previous = word
     }
   }
   let broadcast = ["Broadcast", "BroadcastReceiver", "BroadcastRecv"]
-  (used.contains("Channel") && used.contains("affine")) || (used.contains("Simd") && !declared.contains("Simd")) || (used.contains("Watch") && !declared.contains("Watch")) || (broadcast.iter().any(fn(n: String) { used.contains(n) }) && !broadcast.iter().any(fn(n: String) { declared.contains(n) }))
+  for word in names {
+    if let Some(at) = used.get(word) {
+      let host = if broadcast.contains(word) {
+        !broadcast.iter().any(fn(n: String) { declared.contains(n) })
+      } else if word == "Channel" || word == "affine" {
+        used.contains_key("Channel") && used.contains_key("affine")
+      } else { !declared.contains(word) }
+      if host {
+        return Some(resolve.problem("SHK-B001", at, word))
+      }
+    }
+  }
+  if pkg.host_syntax {
+    return Some(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "generator"))
+  }
+  None
 }
 
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
 async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
-  if !needs_host(pkg) {
+  if host_requirement(pkg).is_none() {
     return false
   }
   if (await translate_host(pkg.sources)).is_err() {
@@ -264,6 +280,10 @@ async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
 // ADR 0310. The standalone compiler lacks this virtual host service. Ask
 // only at a compile-time boundary, before running a test or user program.
 async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
+  await prepare_handoff(d, pkg) && (await Fs.read_text("\0host-backend")).is_ok()
+}
+
+async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
   // The full checker resolves traits, host effects and generic decoders that
   // the bootstrap checker cannot yet model. The host rechecks the whole
   // package before compiling it or considering a runner.
@@ -290,7 +310,16 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
   if (await register_host(pkg.sources, normalized, problems)).is_err() {
     return false
   }
-  (await Fs.read_text("\0host-backend")).is_ok()
+  true
+}
+
+fn native_problem(message: String) -> resolve.Problem {
+  resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
+}
+
+async fn rejected(d: resolve.Problem, pkg: Package, pipeline: String, out: String, emit: String, json: Bool) -> Result[Unit, String] effects { Async, Console, Process } {
+  let detail = diagnostic(d, pkg.trace_files, pkg.trace_files[0].0, true)
+  await service("\0native", [pipeline, json.to_string(), "false", out, emit, detail])
 }
 
 fn numeric_type(t: types.Ty) -> Bool {
@@ -394,8 +423,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       pipeline = raw.get(k).ok_or("error: missing pipeline")?
       k += 1
-      if !["auto", "core"].contains(pipeline) {
-        return Err("error: invalid GPU pipeline")
+      if !["auto", "core", "legacy"].contains(pipeline) {
+        return Err("error: invalid pipeline")
       }
       continue
     }
@@ -425,6 +454,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if has_policy && policy == "" {
     return Err("error: missing policy")
+  }
+  if pipeline == "legacy" && (action != "build" || webgpu) {
+    return Err("error: invalid pipeline")
   }
   if action == "science" {
     if has_policy || locked {
@@ -556,6 +588,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut target = "host"
   let mut prefix = ""
   let mut save = ""
+  let mut explain = false
+  let mut release = false
   let mut emit = "exe"
   let mut profile = "user"
   let mut host = ""
@@ -575,6 +609,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       continue
     }
     if arg == "--sourcemap" { continue }
+    if arg == "--explain" && !explain {
+      explain = true
+      continue
+    }
+    if arg == "--release" && !release {
+      release = true
+      continue
+    }
     if ["--target", "--format", "--timeout-ms", "--filter", "-o", "--cc", "--target-env", "--staging-prefix", "--save-temps", "--emit", "--profile", "--compiler-host"].contains(arg) {
       let value = args.get(i).ok_or("error: missing value for " + arg)?
       i += 1
@@ -630,6 +672,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if (backend == "jit" || backend == "interpreter") && action == "build" {
     return Err("error: --target " + backend + " runs in-process; use shiki run or shiki test --target jit, or build --target native\nrun `shiki --help` for usage")
+  }
+  let native = action == "build" && backend == "native" && !bootstrap && (emit == "exe" || emit == "obj")
+  if native {
+    if pipeline == "" { pipeline = await Fs.read_text("\0pipeline")? }
+    if pipeline == "" { pipeline = "auto" }
+    if !["auto", "core", "legacy"].contains(pipeline) {
+      return Err("error: invalid SHIKI_PIPELINE")
+    }
+    let output = out.to_lower()
+    if output.ends_with(".o") || output.ends_with(".obj") { emit = "obj" }
+  } else if explain || release || pipeline == "legacy" {
+    return Err("error: expected build --target native")
   }
   let wasi = bench.is_wasi(backend)
   let library = action == "build" && ["wit", "browser", "component"].contains(backend)
@@ -697,7 +751,24 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     return (await service("\0component", [backend, out, description, hex, json.to_string()])).map_err(fn(e: String) { "SHK-B001 " + e })
   }
-  if !device && !bootstrap && (await extended_host(pkg)) {
+  if native && pipeline == "legacy" {
+    if emit == "obj" {
+      return await rejected(native_problem("--pipeline legacy cannot emit an object"), pkg, pipeline, out, emit, json)
+    }
+    let _ = await translate_host(pkg.sources)?
+    await Fs.read_text("\0host-backend")?
+    return Ok(())
+  }
+  if native && release && emit == "obj" {
+    return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
+  }
+  if native {
+    if let Some(d) = host_requirement(pkg) {
+      let _ = await translate_host(pkg.sources)?
+      return await rejected(d, pkg, pipeline, out, emit, json)
+    }
+  }
+  if !native && !device && !bootstrap && (await extended_host(pkg)) {
     return Ok(())
   }
   let trace_files = if trace { pkg.trace_files } else { [] }
@@ -726,7 +797,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Some(checked)
       },
       Err(d) => {
-        if !device && (await handoff(d, pkg)) {
+        if native && (await prepare_handoff(d, pkg)) {
+          return await rejected(d, pkg, pipeline, out, emit, json)
+        }
+        if !native && !device && (await handoff(d, pkg)) {
           return Ok(())
         }
         return Err(diagnostic(d, pkg.files, entry, json))
@@ -877,7 +951,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) if bootstrap => return Err(problem(d)),
       Err(d) => {
         // ADR 0310: only before execution, never retry a user process.
-        if !device && (await handoff(d, pkg)) {
+        if native && (await prepare_handoff(d, pkg)) {
+          return await rejected(d, pkg, pipeline, out, emit, json)
+        }
+        if !native && !device && (await handoff(d, pkg)) {
           return Ok(())
         }
         return Err(diagnostic(d, pkg.files, entry, json))
@@ -927,11 +1004,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     plan = if bootstrap && emit != "clif" { "" } else {
       match native_clif.describe(program, bootstrap) {
         Ok(value) => value,
-        Err(message) => {
-          if !bootstrap && message.starts_with("SHK-B001") && (await Fs.read_text("\0host-backend")).is_ok() {
+        Err(d) => {
+          if native {
+            return await rejected(d, pkg, pipeline, out, emit, json)
+          }
+          if !bootstrap && (await Fs.read_text("\0host-backend")).is_ok() {
             return Ok(())
           }
-          return Err(message)
+          return Err(problem(d))
         },
       }
     }
@@ -967,6 +1047,22 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if bootstrap {
     if save == "" { options = options.push("").push("") }
     options = options.push(host)
+  }
+  if native {
+    match await link.native(request, options) {
+      Ok(()) => {
+        if cached == "" { await incremental.write(key, request) }
+        let mut result = [pipeline, json.to_string(), explain.to_string(), out, emit, ""]
+        if explain {
+          for (i, (name, source)) in pkg.sources.iter().enumerate() {
+            result = result.push(name).push(pkg.trace_files[i].0).push(source)
+          }
+        }
+        return await service("\0native", result)
+      },
+      Err(d) if d.code == "SHK-B001" => return await rejected(d, pkg, pipeline, out, emit, json),
+      Err(d) => return Err(d.message),
+    }
   }
   let handed = await link.build_or_handoff(request, options, !bootstrap)?
   if !handed && cached == "" { await incremental.write(key, request) }
