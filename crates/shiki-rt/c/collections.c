@@ -392,6 +392,28 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
 #endif
+  case 124: {
+    // Direct prelude call. Only a moved, unborrowed root can be edited.
+    // As with shiki_rt_frame, the callee consumes every transferred slot.
+    const unsigned char *transfer = (const unsigned char *)data;
+    int ok = 1;
+    switch (s->imm) {
+    case 1: case 2:
+      ok = edit_tree(f, a, transfer[0] == 1, b, c, s->imm == 2, out);
+      break;
+    case 3: *out = (Slot){.kind = INTEGER, .word = (int64_t)tree_size(a)}; break;
+    case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
+    default: ok = get_tree(f, a, b, (int)s->imm, out); break;
+    }
+    for (size_t i = 0; i < n; ++i)
+      if (transfer[i] == 1) release(f, &r[s->ids[i]]);
+    if (!ok) goto oom;
+    if (ok < 0) goto deep;
+    return 0;
+  }
+  case 125:
+    if (!prepare_order(a)) goto oom;
+    return 0;
   case TENSOR: return tensor_kernel(ctx, f, s, data, out, a, b);
   case 108: exit(x >= 0 && x <= 255 ? (int)x : 1);
 #ifdef SHIKI_PROVIDERS
@@ -480,9 +502,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           size_t cap = h->capacity <= SIZE_MAX / 2 ? 2 * h->capacity : total;
           if (cap < total)
             cap = total;
-          void *p = realloc(h->fields, cap);
+          int small = h->descriptor == short_text;
+          void *p = small ? malloc(cap) : realloc(h->fields, cap);
           if (!p)
             goto oom;
+          if (small) {
+            memcpy(p, h->fields, left);
+            h->descriptor = NULL;
+          }
           h->fields = p;
           h->capacity = cap;
         }
@@ -492,7 +519,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         h->text_len = total;
         memset(&r[s->ids[0]], 0, sizeof(Slot));
       } else {
-        h = allocate(f, total, 1);
+        h = allocate_text(f, total);
         if (!h)
           goto oom;
         if (left)
@@ -898,18 +925,22 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (op == 46) {
       if (y < 0 || c.word < y || (uint64_t)c.word > len)
         goto bounds;
-      len = (size_t)(c.word - y);
+      *out = retain(f, a);
+      out->ptr = (const unsigned char *)a.ptr + y;
+      out->u.len = (size_t)(c.word - y);
+      return 0;
     }
-    h = allocate(f, len, 1);
+    if (a.kind == BYTE_ARRAY) {
+      *out = retain(f, a);
+      out->kind = TEXT;
+      return 0;
+    }
+    h = allocate_text(f, len);
     if (!h)
       goto oom;
     unsigned char *bytes = (unsigned char *)h->fields;
-    if (op == 46) {
-      memcpy(bytes, (const unsigned char *)a.ptr + y, len);
-    } else {
-      for (size_t i = 0; i < len; ++i)
-        bytes[i] = (unsigned char)array_item(a, i).word;
-    }
+    for (size_t i = 0; i < len; ++i)
+      bytes[i] = (unsigned char)array_item(a, i).word;
     *out = zero;
     out->kind = TEXT;
     out->owner = h;
@@ -938,7 +969,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     size_t len = op == 59 ? (size_t)snprintf(text, sizeof text, "%" PRIu64, (uint64_t)x)
                           : fixed_text(x, y, text);
     if (!len) return report(ctx, s, 9, "SHK-R008 invalid Core primitive argument");
-    h = allocate(f, len, 1);
+    h = allocate_text(f, len);
     if (!h) goto oom;
     memcpy(h->fields, text, len);
     *out = zero;
@@ -953,7 +984,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 50: {
     Sink sink = {.ctx = ctx};
     int ok = op == 48 ? show(&sink, a) : change_case(&sink, a, op == 49);
-    h = ok && !sink.failed ? allocate(f, sink.used, 1) : NULL;
+    h = ok && !sink.failed ? allocate_text(f, sink.used) : NULL;
     if (h && sink.used) memcpy(h->fields, sink.buffer, sink.used);
     free(sink.buffer);
     if (!h) goto oom;

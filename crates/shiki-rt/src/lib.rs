@@ -70,6 +70,7 @@ pub mod io {
                 "typedef struct { U code; const char *upper, *lower; } CaseMapping;\n",
                 include_str!(concat!(env!("OUT_DIR"), "/case.inc")),
                 include_str!("../c/values.c"),
+                include_str!("../c/maps.c"),
                 include_str!("../c/collections.c"),
                 include_str!("../c/simd.c")
             )

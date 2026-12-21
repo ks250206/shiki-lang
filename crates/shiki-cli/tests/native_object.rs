@@ -610,6 +610,62 @@ fn rc_elision_matches_legacy_on_both_backends() {
 }
 
 #[test]
+fn maps_and_text_views_match_the_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), include_str!("dense/map_views.shiki")).unwrap();
+    let reference = Command::new(CLI)
+        .current_dir(dir)
+        .args([
+            "run",
+            "式.shiki",
+            "--target",
+            "interpreter",
+            "--pipeline",
+            "legacy",
+        ])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    for (native, core) in [
+        ("none", "none"),
+        ("option-repr", "none"),
+        ("none", "rc-elision"),
+    ] {
+        success(
+            build(dir, "app.exe")
+                .env("SHIKI_NATIVE_OPT_DISABLE", native)
+                .env("SHIKI_OPT_DISABLE", core)
+                .output()
+                .unwrap(),
+        );
+        let mut jit = Command::new(CLI);
+        jit.args(["run", "式.shiki", "--target", "jit", "--pipeline", "core"]);
+        for mut cmd in [jit, Command::new(dir.join("app.exe"))] {
+            let actual = cmd
+                .current_dir(dir)
+                .env("SHIKI_NATIVE_OPT_DISABLE", native)
+                .env("SHIKI_OPT_DISABLE", core)
+                .env("SHIKI_NATIVE_COUNTS", "1")
+                .output()
+                .unwrap();
+            assert!(actual.status.success(), "{cmd:?} {actual:?}");
+            assert_eq!(actual.stdout, reference.stdout, "{cmd:?}");
+            let counts = String::from_utf8(actual.stderr).unwrap();
+            let pair = counts
+                .split_whitespace()
+                .filter_map(|f| {
+                    f.strip_prefix("alloc_count=")
+                        .or_else(|| f.strip_prefix("free_count="))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(pair.len(), 2, "{counts}");
+            assert_eq!(pair[0], pair[1], "{counts}");
+        }
+    }
+}
+
+#[test]
 fn native_opt_toggles_control_option_repr_and_simd_across_jit_and_object() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

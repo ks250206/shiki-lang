@@ -4,6 +4,10 @@
 #include "../c/math.c"
 #include "../c/numbers.c"
 #include "../c/io.c"
+typedef struct { U code; const char *upper, *lower; } CaseMapping;
+#include "case.inc"
+#include "../c/values.c"
+#include "../c/maps.c"
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;

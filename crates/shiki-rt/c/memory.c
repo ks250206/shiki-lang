@@ -1,4 +1,7 @@
 #include <assert.h>
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+#include <intrin.h>
+#endif
 // Shared C99 value primitives. CLIF owns control flow and selects the
 // live registers on each edge. No process-global JIT state.
 #include <errno.h>
@@ -53,7 +56,32 @@ struct Header {
   Header *pending;
   Slot *fields;
   size_t stride; // Physical width, also used by CLIF for array windows.
+  size_t ascii_prefix; // Verified bytes from the start of a text allocation.
 };
+
+static const char short_text[] = "@short_text";
+
+// Private WgTree storage. Header stays first so iterative release handles
+// all occupied key/value slots, including recursively nested maps.
+static const char hash_tree[] = "@hash_tree";
+typedef struct {
+  Header h;
+  size_t count, deepest;
+  size_t *order;
+  uint64_t hashes[]; // zero = unused, slots 2*i and 2*i+1 belong to bucket i
+} Table;
+static int hashed(Slot t) {
+  return t.owner && t.owner->descriptor == hash_tree;
+}
+static size_t *sorted_buckets(Table *t) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+  return _InterlockedCompareExchangePointer((void *volatile *)&t->order, NULL, NULL);
+#elif defined(SHIKI_PARALLEL)
+  return __atomic_load_n(&t->order, __ATOMIC_ACQUIRE);
+#else
+  return t->order;
+#endif
+}
 typedef struct {
   size_t alloc_count, free_count, retain_count, release_count;
 } Counts;
@@ -97,7 +125,6 @@ typedef struct {
 // slots and pins shared headers. An in-place update still requires the
 // unique owner, including when a callback returns an input or a capture.
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-#include <intrin.h>
 #define inc_ref(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
 #define dec_ref(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
 #define unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
@@ -143,7 +170,8 @@ static void release(Frame *f, Slot *v) {
         next = child;
       }
     }
-    free(h->fields);
+    if (h->descriptor == hash_tree) free(((Table *)h)->order);
+    if (h->descriptor != short_text) free(h->fields);
     free(h);
     if (f->counts)
       ++f->counts->free_count;
@@ -165,6 +193,21 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
   h->capacity = n;
   h->stride = stride;
   h->text_len = stride == 1 ? n : 0;
+  return h;
+}
+// Keep small text bytes in the same allocation as the header. Unlike a
+// slot-relative pointer this stays valid across moves and niche wrapping.
+static Header *allocate_text(Frame *f, size_t n) {
+  if (n > 24) return allocate(f, n, 1);
+  Header *h = calloc(1, sizeof(*h) + 24);
+  if (!h) return NULL;
+  if (f->counts) ++f->counts->alloc_count;
+  h->strong = 1;
+  h->fields = (Slot *)(h + 1);
+  h->descriptor = short_text;
+  h->stride = 1;
+  h->capacity = 24;
+  h->text_len = n;
   return h;
 }
 static int is_niche(U kind) {
@@ -295,6 +338,22 @@ static Slot project(Slot v, size_t i) {
     return out;
   }
   if (v.kind == VARIANT && pair_storage(v)) return pair_part(v, i);
+  // Ordered prelude consumers see a balanced WgNode over a range of
+  // sorted buckets. The switch has already prepared the immutable index.
+  if (hashed(v)) {
+    size_t n = v.u.len, mid = n / 2;
+    const size_t *order = v.ptr ? v.ptr : sorted_buckets((Table *)v.owner);
+    if (!i) {
+      int64_t height = 0;
+      for (; n; n >>= 1) ++height;
+      return (Slot){.kind = INTEGER, .word = height};
+    }
+    if (i == 1) return (Slot){.kind = INTEGER, .word = (int64_t)n};
+    if (i < 4) return v.owner->fields[2 * order[mid] + i - 2];
+    size_t len = i == 4 ? mid : n - mid - 1;
+    return (Slot){.kind = VARIANT, .word = len != 0, .owner = v.owner,
+                  .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};
+  }
   return v.owner->fields[i];
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {

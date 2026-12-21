@@ -330,6 +330,7 @@ fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> 
   let mut out = if inputs == "" { "" } else { "; sync" + inputs + "\n" }
   out += match inst.op {
     ir.Op.Call(ir.Callee.Direct(id), _, _) if ["<prelude>::array_par_map", "<prelude>::array_par_filter", "<prelude>::array_par_partials"].contains(p.functions[id].signature.item.name) => "; call shiki_rt_parallel %f" + id.to_string() + "(" + args + ")\n",
+    ir.Op.Call(ir.Callee.Direct(id), _, _) if ["<prelude>::tree_put", "<prelude>::tree_remove", "<prelude>::tree_get", "<prelude>::size", "<prelude>::char_offset"].contains(p.functions[id].signature.item.name) => "; %status" + n + " = call %shiki_rt_value(" + args + ", 124)\n",
     ir.Op.Call(ir.Callee.Direct(id), _, _) => "; call %f" + id.to_string() + "(" + args + ")\n",
     ir.Op.Call(ir.Callee.Closure(v), _, _) => "; call_indirect v" + v.to_string() + "(" + args + ")\n",
     ir.Op.Call(ir.Callee.Dyn(v, id), _, _) => "; call_indirect v" + v.to_string() + ".method" + id.to_string() + "(" + args + ")\n",

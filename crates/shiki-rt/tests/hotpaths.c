@@ -7,6 +7,7 @@
 typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "case.inc"
 #include "../c/values.c"
+#include "../c/maps.c"
 #include "../c/collections.c"
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
@@ -17,7 +18,7 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
 
 static Slot text(Frame *f, const char *s) {
   size_t n = strlen(s);
-  Header *h = allocate(f, n, 1);
+  Header *h = allocate_text(f, n);
   assert(h);
   memcpy(h->fields, s, n);
   return (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
@@ -79,6 +80,110 @@ static void dense_arrays(Context *ctx, Frame *f, U kind) {
   free(s);
 }
 
+static Slot number(int64_t n) { return (Slot){.kind = INTEGER, .word = n}; }
+
+static void change(Frame *f, Slot *tree, Slot k, Slot v, int remove) {
+  Slot result;
+  assert(edit_tree(f, *tree, 1, k, v, remove, &result) == 1);
+  release(f, tree);
+  *tree = result;
+}
+
+static void maps(Frame *f) {
+  Slot root = {0}, v;
+  for (int i = 2047; i >= 0; --i) change(f, &root, number(i), number(-i), 0);
+  assert(tree_size(root) == 2048 && !depth(root));
+  Header *owner = root.owner;
+  assert(prepare_order(root));
+  assert(project(root, 2).word == 1024);
+  assert(project(project(root, 4), 2).word == 512);
+  assert(project(project(root, 5), 2).word == 1536);
+  Slot snap = retain(f, root);
+  change(f, &root, number(5), number(33), 0);
+  assert(root.owner != owner && snap.owner == owner);
+  assert(get_tree(f, snap, number(5), 32, &v) && project(v, 0).word == -5);
+  owner = root.owner;
+  for (int i = 0; i < 2048; i += 2) change(f, &root, number(i), number(0), 1);
+  for (int i = 0; i < 2048; ++i) {
+    assert(get_tree(f, root, number(i), 32, &v));
+    assert(v.word == (i & 1));
+    change(f, &root, number(i), number(-i), 0);
+  }
+  assert(root.owner == owner && prepare_order(root));
+  Header a = {.descriptor = "@WgMap", .fields = &root};
+  Header b = {.descriptor = "@WgMap", .fields = &snap};
+  Slot m = {.kind = RECORD, .u.len = 1, .owner = &a};
+  Slot n = {.kind = RECORD, .u.len = 1, .owner = &b};
+  int64_t cmp;
+  assert(value_compare(m, n, 0, &cmp) && !cmp);
+  assert(value_compare(m, n, 1, &cmp) && !cmp);
+  uint64_t x, y;
+  assert(hash_key(m, &x) && hash_key(n, &y) && x == y);
+  for (int i = 0; i < 2048; ++i) {
+    assert(logical_field(m, 2*i).word == i);
+    assert(logical_field(m, 2*i+1).word == -i);
+  }
+  Header near = {.depth = SHIKI_VALUE_DEPTH, .strong = 1};
+  Slot deep = {.kind = ARRAY, .owner = &near};
+  assert(edit_tree(f, root, 1, number(3), deep, 0, &v) == -1);
+  --near.depth;
+  change(f, &root, number(3), deep, 0);
+  assert(depth(root) == SHIKI_VALUE_DEPTH - 1);
+  change(f, &root, number(3), number(0), 0);
+  assert(!depth(root) && near.strong == 1);
+  release(f, &root);
+  release(f, &snap);
+
+  int64_t packed[] = {5, 7};
+  Slot slots[] = {number(5), number(7)};
+  Header packed_owner = {.descriptor = int_lanes, .strong = 1};
+  Header plain_owner = {.strong = 1};
+  Slot p = {.kind = ARRAY, .owner = &packed_owner, .ptr = packed, .u.len = 2};
+  Slot q = {.kind = ARRAY, .owner = &plain_owner, .ptr = slots, .u.len = 2};
+  change(f, &root, p, number(99), 0);
+  assert(get_tree(f, root, q, 32, &v) && project(v, 0).word == 99);
+  release(f, &root);
+  assert(packed_owner.strong == 1);
+  Slot real = {.kind = FLOAT64, .word = INT64_C(0x7ff8000000000001)};
+  change(f, &root, real, number(1), 0);
+  real.word++;
+  change(f, &root, real, number(2), 0);
+  assert(tree_size(root) == 1 && get_tree(f, root, real, 32, &v) && project(v, 0).word == 2);
+  real.word = 0;
+  change(f, &root, real, number(3), 0);
+  real.word = INT64_MIN;
+  change(f, &root, real, number(4), 0);
+  assert(tree_size(root) == 3 && prepare_order(root));
+  assert(project(project(root, 4), 2).word == INT64_MIN);
+  release(f, &root);
+}
+
+static void text_views(Context *ctx, Frame *f) {
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  s->n = 3;
+  s->dst = 3;
+  s->ids[1] = 1;
+  s->ids[2] = 2;
+  Slot *r = f->slots;
+  r[0] = text(f, "abc式🙂end");
+  assert(char_offset(r[0], 3) == 3 && r[0].owner->ascii_prefix == 3);
+  assert(char_offset(r[0], 5) == 10 && char_offset(r[0], 9) == -1);
+  r[1] = number(3);
+  r[2] = number(10);
+  assert(!shiki_rt_value(ctx, f, s, 46));
+  assert(r[0].owner == r[3].owner && r[3].u.len == 7);
+  release(f, &r[0]);
+  assert(char_offset(r[3], 2) == 7 && !memcmp(r[3].ptr, "式🙂", 7));
+  r[0] = take(&r[3]);
+  r[1] = r[2] = number(7);
+  assert(!shiki_rt_value(ctx, f, s, 46));
+  assert(!r[3].u.len && char_offset(r[3], 0) == 0);
+  release(f, &r[3]);
+  release(f, &r[0]);
+  free(s);
+}
+
 int main(void) {
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
@@ -93,6 +198,8 @@ int main(void) {
   Counts counts = {0};
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  maps(root);
+  text_views(&ctx, root);
   dense_arrays(&ctx, root, INTEGER);
   dense_arrays(&ctx, root, BOOLEAN);
   Slot *r = root->slots;

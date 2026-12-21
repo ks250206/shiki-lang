@@ -788,6 +788,41 @@ pub(in crate::native_codegen) enum LoopMode {
     SimdI64x2,
 }
 
+// Only the linked prelude has this private WgTree representation. The
+// ordinary call transfer mask also describes the helper's consumed inputs.
+fn is_tree(p: &Program<Function>, ty: &IrTy) -> bool {
+    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgTree" | "std::wasmgc_prelude::WgTree"))
+}
+
+fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
+    let sig = &callee.signature;
+    let (module, name) = sig.item.name.rsplit_once("::")?;
+    if !matches!(module, "<prelude>" | "std::wasmgc_prelude") {
+        return None;
+    }
+    let args = sig.params.as_slice();
+    if name == "char_offset" {
+        return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
+    }
+    let root = &args.first()?.ty;
+    if !is_tree(p, root) {
+        return None;
+    }
+    Some(match (name, args.len()) {
+        ("tree_put", 3) if *root == sig.result => 1,
+        ("tree_remove", 2) if *root == sig.result => 2,
+        ("size", 1) if sig.result == IrTy::Int => 3,
+        ("tree_get", 2) => match repr {
+            Repr::NicheOption => 33,
+            Repr::InlineOption(_) => 32,
+            Repr::BoxedAdt => 6,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::native_codegen) fn translate<M: Module>(
     m: &mut M,
@@ -938,6 +973,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
+    let trees: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter_map(|d| is_tree(p, &d.ty).then_some(d.id))
+        .collect();
     let regs = scalar::registers(&mut body.b, plan);
     let mut s = Slots {
         regs,
@@ -1059,19 +1104,24 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         }
                     })
                     .collect();
+                let kernel = match target {
+                    Callee::Direct(id) => prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]),
+                    _ => None,
+                };
                 let spec = s.body.site(
                     d.span,
                     d.id.0,
-                    if matches!(target, Callee::Dyn { .. }) {
+                    kernel.unwrap_or(if matches!(target, Callee::Dyn { .. }) {
                         2
                     } else {
                         0
-                    },
+                    }),
                     &args,
                     &moves,
                 )?;
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
+                    Callee::Direct(_) if kernel.is_some() => s.operation(spec, 124),
                     Callee::Direct(id)
                         if p.functions[id.0].parallel_leaf()
                             && s.body.m.get_name("shiki_rt_parallel").is_some() =>
@@ -1275,6 +1325,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 cases,
                 default,
             } => {
+                if trees.contains(value) {
+                    // Match payloads are projected by shiki_rt_edge, which
+                    // cannot trap. Prepare the sorted index before branching.
+                    let site = s.body.site(t.span, 0, 0, &[*value], &[])?;
+                    let status = s.operation(site, 125);
+                    s.check(status, failure);
+                }
                 let tag = s.tag(*value, plan.values[value]);
                 for case in cases {
                     let yes = s.body.b.create_block();

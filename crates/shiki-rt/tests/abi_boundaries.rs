@@ -63,7 +63,14 @@ fn formatting_tree_keys_can_exceed_collection_depth() {
     use std::process::Command;
     let exe = std::env::temp_dir().join(format!("shiki-tree-keys-{}", std::process::id()));
     let built = Command::new("cc")
-        .args(["-std=c99", "tests/tree_keys.c", "-lm", "-o"])
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/tree_keys.c",
+            "-lm",
+            "-o",
+        ])
         .arg(&exe)
         .status()
         .unwrap();

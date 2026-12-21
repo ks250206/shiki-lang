@@ -14,6 +14,7 @@ fn main() {
             "numbers.c",
             "io.c",
             "values.c",
+            "maps.c",
             "collections.c",
             "simd.c",
             "startup.c",
