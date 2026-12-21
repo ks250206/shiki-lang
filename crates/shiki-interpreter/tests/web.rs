@@ -1257,3 +1257,43 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
         assert_eq!(body, expected);
     }
 }
+
+#[test]
+fn local_html_module_owns_render_even_with_the_standard_signature() {
+    for (declaration, call, expected) in [
+        (
+            r#"pub fn render(template: String, values: Array[String]) -> Result[String, String] {
+                Ok("shadowed:" + template)
+            }"#,
+            r#"html.render("{}", ["<"]).unwrap_or("error")"#,
+            "shadowed:{}\n",
+        ),
+        (
+            "pub fn render(n: Int) -> Int { n + 1 }",
+            "html.render(41)",
+            "42\n",
+        ),
+    ] {
+        let entry =
+            format!("import std.html\nfn main() effects {{ Console }} {{ println({call}) }}");
+        let local = format!("module std.html\n{declaration}");
+        let sources = [
+            ("main.shiki".into(), entry.clone()),
+            ("std/html.shiki".into(), local.clone()),
+        ];
+        let program = load(&entry, |path, id| {
+            assert_eq!((path, id), ("std.html", 1));
+            Ok(local.clone())
+        })
+        .unwrap();
+        let checked = check(&program).unwrap();
+        let mut out = Vec::new();
+        checked
+            .run_cli_with_sources(&mut out, &Policy::default(), &sources)
+            .unwrap();
+        assert_eq!(out, expected.as_bytes());
+        out.clear();
+        checked.run(&mut out).unwrap();
+        assert_eq!(out, expected.as_bytes());
+    }
+}

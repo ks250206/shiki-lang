@@ -104,6 +104,7 @@ fn http_tuple<const N: usize>(items: [Value; N]) -> Result<Value> {
 /// Request headers were validated by dispatch before enqueueing. Clients
 /// validate their response headers in response_value.
 fn fields(map: &HeaderMap, body: &[u8]) -> Result<[Value; 2]> {
+    debug_assert!(validate_headers(map).is_ok());
     // The transport bounded the body while streaming it, using the
     // invocation's receive_limit. The header budget remains independent.
     let headers = map
@@ -483,7 +484,7 @@ impl Exchange {
 
 struct Pending {
     method: hyper::Method,
-    uri: Uri,
+    target: hyper::http::uri::PathAndQuery,
     headers: HeaderMap,
     body: Bytes,
     reply: oneshot::Sender<Reply>,
@@ -651,14 +652,10 @@ impl Server {
                 self.reply_limit,
             )),
         );
-        let target = pending
-            .uri
-            .path_and_query()
-            .expect("validated request target");
         let request = http_tuple([
             exchange,
             Value::Lit(Literal::String(pending.method.as_str().into())),
-            Value::Lit(Literal::String(target.as_str().into())),
+            Value::Lit(Literal::String(pending.target.as_str().into())),
             headers,
             body,
         ])?;
@@ -736,7 +733,7 @@ async fn dispatch(request: Request<Incoming>, link: Link, limit: usize) -> Reply
     if parts.version != hyper::Version::HTTP_2 && parts.uri.authority().is_some() {
         return error(400);
     }
-    let Some(target) = parts.uri.path_and_query() else {
+    let Some(target) = parts.uri.into_parts().path_and_query else {
         return error(400);
     };
     if !target.as_str().starts_with('/')
@@ -751,7 +748,7 @@ async fn dispatch(request: Request<Incoming>, link: Link, limit: usize) -> Reply
     let (reply, wait) = oneshot::channel();
     let event = Pending {
         method: parts.method,
-        uri: parts.uri,
+        target,
         headers: parts.headers,
         body: bytes.to_bytes(),
         reply,

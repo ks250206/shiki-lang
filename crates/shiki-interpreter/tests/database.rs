@@ -401,6 +401,12 @@ fn repeated_statements_rebind_and_stay_with_the_open_transaction() {
     assert_eq!(transfer(&second), "Ok([Row { n: 19 }])\n");
     assert_eq!(read(a.path()), 10);
     assert_eq!(read(b.path()), 11);
+    // A missing row on reuse must roll back the first write too.
+    assert_eq!(
+        call(&first, "transfer", "[[1,1],[-1,99],[1]]"),
+        "Err(\"expected each statement to change exactly one row\")\n"
+    );
+    assert_eq!(read(a.path()), 10);
     // A failure on the second execution still rolls back the first.
     assert!(call(&first, "transfer", "[[1,1],[-99,2],[1]]").starts_with("Err("));
     assert_eq!(read(a.path()), 10);
