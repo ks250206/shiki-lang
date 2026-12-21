@@ -387,3 +387,34 @@ async fn main() effects { Async, Database, Console } {
         assert_eq!(check(&program).err().unwrap().code, "SHK-T011");
     }
 }
+
+#[test]
+fn repeated_statements_rebind_and_stay_with_the_open_transaction() {
+    let a = seed();
+    let b = seed();
+    let plan = json!({"transfer": [UPDATE, UPDATE, SELECT]});
+    let first = policy(a.path(), plan.clone());
+    let second = policy(b.path(), plan);
+    let transfer = |db: &Policy| call(db, "transfer", "[[-1,1],[1,2],[2]]");
+    assert_eq!(transfer(&first), "Ok([Row { n: 19 }])\n");
+    assert_eq!(transfer(&first), "Ok([Row { n: 20 }])\n");
+    assert_eq!(transfer(&second), "Ok([Row { n: 19 }])\n");
+    assert_eq!(read(a.path()), 10);
+    assert_eq!(read(b.path()), 11);
+    // A missing row on reuse must roll back the first write too.
+    assert_eq!(
+        call(&first, "transfer", "[[1,1],[-1,99],[1]]"),
+        "Err(\"expected each statement to change exactly one row\")\n"
+    );
+    assert_eq!(read(a.path()), 10);
+    // A failure on the second execution still rolls back the first.
+    assert!(call(&first, "transfer", "[[1,1],[-99,2],[1]]").starts_with("Err("));
+    assert_eq!(read(a.path()), 10);
+    open(a.path())
+        .execute_batch("ALTER TABLE counters RENAME COLUMN n TO other")
+        .unwrap();
+    assert!(transfer(&first).starts_with("Err("));
+    fs::remove_file(a.path().join("host.sqlite3")).unwrap();
+    assert!(transfer(&first).starts_with("Err("));
+    assert_eq!(transfer(&second), "Ok([Row { n: 20 }])\n");
+}

@@ -5,7 +5,7 @@ use hyper::{
     HeaderMap, Request, Response, Uri,
     header::{HOST, HeaderName, HeaderValue},
 };
-use shiki_syntax::{Span, TUPLE};
+use shiki_syntax::{Literal, Span, TUPLE};
 
 pub(super) fn tuple(items: Vec<Value>) -> Result<Value> {
     Ok(Value::variant(TUPLE, items, Span::default()).map_err(|e| e.message)?)
@@ -20,17 +20,21 @@ fn limited_payload(input: &Value, limit: usize) -> Result<Vec<u8>> {
     if buf.len() > limit {
         return Err(format!("HTTP body exceeds {limit} bytes").into());
     }
+    let mut bytes = Vec::with_capacity(buf.len());
     match buf {
-        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => p
-            .data
-            .iter()
-            .map(|&w| u8::try_from(w as i64).map_err(|_| "expected bytes in 0..255".into()))
-            .collect(),
-        _ => buf
-            .iter()
-            .map(|v| u8::try_from(v.integer()).map_err(|_| "expected bytes in 0..255".into()))
-            .collect(),
+        crate::array::Buffer::Bytes(data) => bytes.extend_from_slice(data.bytes()),
+        crate::array::Buffer::Packed(p) if p.kind == crate::array::Kind::Int => {
+            for &word in &p.data {
+                bytes.push(u8::try_from(word).map_err(|_| "expected bytes in 0..255")?);
+            }
+        }
+        _ => {
+            for v in buf.iter() {
+                bytes.push(u8::try_from(v.integer()).map_err(|_| "expected bytes in 0..255")?);
+            }
+        }
     }
+    Ok(bytes)
 }
 
 fn headers(input: &Value) -> Result<HeaderMap> {
@@ -38,7 +42,7 @@ fn headers(input: &Value) -> Result<HeaderMap> {
     if pairs.len() > 100 {
         return Err("too many HTTP headers".into());
     }
-    let mut output = HeaderMap::new();
+    let mut output = HeaderMap::with_capacity(pairs.len());
     let mut size = 0;
     for pair in pairs {
         let Value::Variant(_, fields, _) = pair else {
@@ -88,16 +92,27 @@ fn validate_headers(map: &HeaderMap) -> Result<()> {
     Ok(())
 }
 
+fn http_tuple<const N: usize>(items: [Value; N]) -> Result<Value> {
+    Ok(Value::tagged_array(
+        crate::value::Tag::from_static(TUPLE),
+        items,
+        Span::default(),
+    )
+    .map_err(|e| e.message)?)
+}
+
+/// Request headers were validated by dispatch before enqueueing. Clients
+/// validate their response headers in response_value.
 fn fields(map: &HeaderMap, body: &[u8]) -> Result<[Value; 2]> {
-    validate_headers(map)?;
+    debug_assert!(validate_headers(map).is_ok());
     // The transport bounded the body while streaming it, using the
     // invocation's receive_limit. The header budget remains independent.
     let headers = map
         .iter()
         .map(|(k, v)| {
-            tuple(vec![
-                string(k.as_str().to_owned()),
-                string(std::str::from_utf8(v.as_bytes())?.to_owned()),
+            http_tuple([
+                Value::Lit(Literal::String(k.as_str().into())),
+                Value::Lit(Literal::String(std::str::from_utf8(v.as_bytes())?.into())),
             ])
         })
         .collect::<Result<Vec<_>>>()?;
@@ -155,8 +170,9 @@ pub(super) fn response_value(response: Response<Vec<u8>>) -> Result<Value> {
     {
         return Err("invalid HTTP response status or body".into());
     }
+    validate_headers(response.headers())?;
     let [headers, body] = fields(response.headers(), response.body())?;
-    tuple(vec![int(status.into()), headers, body])
+    http_tuple([int(status.into()), headers, body])
 }
 
 // Clients and listeners need a reactor which outlives a single await. Only
@@ -284,6 +300,25 @@ impl Policy {
     }
 
     pub(super) fn web_call(&self, ctrl: &Control, op: &str, args: &[Value]) -> Result<Value> {
+        // A reply is a synchronous oneshot send. Under load the next
+        // request is usually queued too. Only enter the reactor to wait.
+        if matches!(op, "Http.respond" | "Http.accept") {
+            if ctrl.cancelled() {
+                return Err("timeout or cancellation".into());
+            }
+            if op == "Http.respond" {
+                handle::<Exchange>(&args[0]).respond(&args[1..])?;
+                return Ok(Value::Lit(Literal::Unit));
+            }
+            let server = handle::<Server>(&args[0]);
+            if let Ok(mut queue) = server.queue.try_lock()
+                && server.stop.get().is_none()
+                && let Ok(pending) = queue.try_recv()
+                && let Some(request) = server.accept_pending(pending)?
+            {
+                return Ok(request);
+            }
+        }
         static RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
         let runtime = RUNTIME
             .get_or_init(|| {
@@ -377,11 +412,6 @@ impl Policy {
                 Ok(Value::Handle("HttpServer", Arc::new(server)))
             }
             "Http.accept" => handle::<Server>(&args[0]).accept().await,
-            "Http.respond" => {
-                let exchange = handle::<Exchange>(&args[0]);
-                exchange.respond(&args[1..])?;
-                Ok(unit)
-            }
             "Http.close" => {
                 handle::<Server>(&args[0]).close().await;
                 Ok(unit)
@@ -453,8 +483,8 @@ impl Exchange {
 }
 
 struct Pending {
-    method: String,
-    path: String,
+    method: hyper::Method,
+    target: hyper::http::uri::PathAndQuery,
     headers: HeaderMap,
     body: Bytes,
     reply: oneshot::Sender<Reply>,
@@ -563,7 +593,6 @@ impl Server {
         let mut queue = self.queue.lock().await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut stopping = self.shutdown.subscribe();
-        let none = || Value::variant("None", vec![], Span::default()).map_err(|e| e.message);
         loop {
             // A hard close stops at once. A graceful shutdown keeps handing
             // out requests while any is still on its way; idle keep-alive
@@ -582,7 +611,7 @@ impl Server {
                             return Err("HTTP server closed".into());
                         }
                         if tokio::time::Instant::now() >= deadline {
-                            return Ok(none()?);
+                            return Ok(Value::none());
                         }
                         let soon =
                             deadline.min(tokio::time::Instant::now() + Duration::from_millis(3));
@@ -596,7 +625,7 @@ impl Server {
             } else {
                 tokio::select! {
                     received = tokio::time::timeout_at(deadline, queue.recv()) => match received {
-                        Err(_) => return Ok(none()?),
+                        Err(_) => return Ok(Value::none()),
                         Ok(None) => return Err("HTTP server closed".into()),
                         Ok(Some(item)) => item,
                     },
@@ -604,29 +633,35 @@ impl Server {
                     _ = stopping.changed() => continue,
                 }
             };
-            let busy = Busy::new(&self.outstanding);
-            if pending.reply.is_closed() {
-                continue;
+            if let Some(request) = self.accept_pending(pending)? {
+                return Ok(request);
             }
-            let [headers, body] = fields(&pending.headers, &pending.body)?;
-            let exchange = Value::Handle(
-                "HttpExchange",
-                Arc::new(Exchange(
-                    std::sync::Mutex::new(Some((pending.reply, busy))),
-                    self.reply_limit,
-                )),
-            );
-            let request = tuple(vec![
-                exchange,
-                string(pending.method),
-                string(pending.path),
-                headers,
-                body,
-            ])?;
-            return Ok(
-                Value::variant("Some", vec![request], Span::default()).map_err(|e| e.message)?
-            );
         }
+    }
+
+    fn accept_pending(&self, pending: Pending) -> Result<Option<Value>> {
+        let busy = Busy::new(&self.outstanding);
+        if pending.reply.is_closed() {
+            return Ok(None);
+        }
+        let [headers, body] = fields(&pending.headers, &pending.body)?;
+        let exchange = Value::Handle(
+            "HttpExchange",
+            Arc::new(Exchange(
+                std::sync::Mutex::new(Some((pending.reply, busy))),
+                self.reply_limit,
+            )),
+        );
+        let request = http_tuple([
+            exchange,
+            Value::Lit(Literal::String(pending.method.as_str().into())),
+            Value::Lit(Literal::String(pending.target.as_str().into())),
+            headers,
+            body,
+        ])?;
+        Ok(Some(
+            Value::wrap("Some", request, Span::default()).map_err(|e| e.message)?,
+        ))
     }
 
     /// Stop accepting connections and let open exchanges finish, without
@@ -698,7 +733,7 @@ async fn dispatch(request: Request<Incoming>, link: Link, limit: usize) -> Reply
     if parts.version != hyper::Version::HTTP_2 && parts.uri.authority().is_some() {
         return error(400);
     }
-    let Some(target) = parts.uri.path_and_query() else {
+    let Some(target) = parts.uri.into_parts().path_and_query else {
         return error(400);
     };
     if !target.as_str().starts_with('/')
@@ -712,8 +747,8 @@ async fn dispatch(request: Request<Incoming>, link: Link, limit: usize) -> Reply
     };
     let (reply, wait) = oneshot::channel();
     let event = Pending {
-        method: parts.method.to_string(),
-        path: target.to_string(),
+        method: parts.method,
+        target,
         headers: parts.headers,
         body: bytes.to_bytes(),
         reply,
@@ -766,6 +801,32 @@ async fn serve<T>(
         tokio::select! {
             _=&mut conn=>{},
             _=stop.changed()=>{conn.as_mut().graceful_shutdown();let _=conn.await;}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_budgets_precede_conversion_and_dense_bodies_stay_dense() {
+        let dense = crate::bytes::dense(vec![0, 255, 65]);
+        assert_eq!(limited_payload(&dense, 3).unwrap(), [0, 255, 65]);
+        let crate::array::Buffer::Bytes(bytes) = array_buffer(&dense) else {
+            panic!("expected dense bytes")
+        };
+        assert!(bytes.view.get().is_none());
+        for n in [-1, 256] {
+            let invalid = list(vec![int(n)]).unwrap();
+            assert_eq!(
+                limited_payload(&invalid, 0).unwrap_err().to_string(),
+                "HTTP body exceeds 0 bytes"
+            );
+            assert_eq!(
+                limited_payload(&invalid, 1).unwrap_err().to_string(),
+                "expected bytes in 0..255"
+            );
         }
     }
 }

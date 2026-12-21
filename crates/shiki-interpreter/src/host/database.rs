@@ -1,6 +1,6 @@
 //! One policy-owned SQLite file. Guests choose a complete approved plan and
 //! supply only typed positional values. No path or SQL comes from the guest.
-use super::{Control, Deadline, LIMIT, Result, Shape, Value, array, structured};
+use super::{Control, Deadline, LIMIT, Result, Shape, Value, array, array_buffer, structured};
 use rusqlite::types::Value as Sql;
 use rusqlite::{
     Connection, OpenFlags, PrepFlags, TransactionBehavior,
@@ -64,7 +64,7 @@ impl Database {
         if !(1..=32).contains(&plan.len())
             || plan.iter().map(String::len).sum::<usize>() > LIMIT
             || statements.len() != plan.len()
-            || !typed && statements.iter().any(|v| array(v).len() > 256)
+            || !typed && statements.iter().any(|v| array_buffer(v).len() > 256)
         {
             return Err("invalid transaction plan or parameter count".into());
         }
@@ -159,7 +159,8 @@ pub(super) fn open(path: &Path, read_only: bool, control: &Control) -> Result<Co
 
 pub(super) fn interruptible(db: &mut Connection, control: &Control) -> Result<()> {
     // SQLite does not call the VM progress hook while waiting for a lock.
-    let busy = control.clone();
+    let commit = Arc::new(control.clone());
+    let busy = commit.clone();
     db.busy_handler(Some(move |_| {
         if busy.cancelled() {
             return false;
@@ -167,7 +168,7 @@ pub(super) fn interruptible(db: &mut Connection, control: &Control) -> Result<()
         std::thread::sleep(Duration::from_millis(2));
         !busy.cancelled()
     }))?;
-    let progress = control.clone();
+    let progress = commit.clone();
     let mut remaining = 1000;
     db.progress_handler(
         1000,
@@ -176,7 +177,6 @@ pub(super) fn interruptible(db: &mut Connection, control: &Control) -> Result<()
             remaining <= 0 || progress.cancelled()
         }),
     )?;
-    let commit = control.clone();
     db.commit_hook(Some(move || commit.cancelled()))?;
     Ok(())
 }
@@ -206,13 +206,20 @@ fn execute(
     shape: &Shape,
     control: &Control,
 ) -> Result<Value> {
+    // ADR 0055 requires a fresh connection per call. Reuse the statement
+    // for consecutive identical writes within this transaction only.
+    // rusqlite's prepare_cached cannot retain SQLITE_PREPARE_NO_VTAB.
+    let mut previous = None;
     for (index, (sql, args)) in plan.iter().zip(params).enumerate() {
         if control.cancelled() {
             return Err("SQL transaction cancelled".into());
         }
-        let mut stmt = db
-            .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)
-            .map_err(|_| "invalid or disallowed transaction statement")?;
+        let mut stmt = match previous.take() {
+            Some((last, stmt)) if last == sql => stmt,
+            _ => db
+                .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)
+                .map_err(|_| "invalid or disallowed transaction statement")?,
+        };
         if stmt.is_explain() != 0
             || stmt.parameter_count() != args.len()
             || (1..=args.len()).any(|i| stmt.parameter_name(i).is_some_and(|s| !s.starts_with('?')))
@@ -233,11 +240,22 @@ fn execute(
         if stmt.execute(params_from_iter(args))? != 1 {
             return Err("expected each statement to change exactly one row".into());
         }
+        previous = Some((sql, stmt));
     }
     unreachable!("validated nonempty plan")
 }
 
 pub(super) fn parameters(input: &Value, typed: bool) -> Result<Vec<Sql>> {
+    if !typed
+        && let crate::array::Buffer::Packed(p) = array_buffer(input)
+        && p.kind == crate::array::Kind::Int
+    {
+        return Ok(p
+            .data
+            .iter()
+            .map(|&word| Sql::Integer(word as i64))
+            .collect());
+    }
     let values = match input {
         _ if !typed => array(input),
         Value::Lit(Literal::Unit) => &[],
@@ -276,4 +294,39 @@ pub(super) fn parameters(input: &Value, typed: bool) -> Result<Vec<Sql>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn consecutive_writes_prepare_once_and_release_the_statement() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (0)")
+            .unwrap();
+        // SQLite calls the authorizer at prepare time, not once per binding.
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let count = prepares.clone();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Update { .. }) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            authorize(ctx, false)
+        }))
+        .unwrap();
+        let update = "UPDATE t SET n = n + ?1";
+        let plan = [update.into(), update.into(), "SELECT n FROM t".into()];
+        let params = [vec![Sql::Integer(3)], vec![Sql::Integer(4)], vec![]];
+        let shape = Shape::Array(Box::new(Shape::Record(
+            "Row".into(),
+            BTreeMap::from([("n".into(), Shape::Int)]),
+            Box::default(),
+        )));
+        let rows = execute(&db, &plan, &params, &shape, &Control::default()).unwrap();
+        assert_eq!(rows.to_string(), "[Row { n: 7 }]");
+        assert_eq!(prepares.load(Ordering::Relaxed), 1);
+        db.close().unwrap();
+    }
 }

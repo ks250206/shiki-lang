@@ -1,10 +1,10 @@
 //! The checker closes the output type before any I/O. Keep the input JSON
 //! intact until the checked decoder sees it, including duplicate keys.
-use super::{Control, LIMIT, Result, Shape, Value, int, string};
+use super::{Control, LIMIT, Result, Shape, Value, int};
 use serde::Deserialize;
 use serde_json::{Value as Json, json, value::RawValue};
 use shiki_syntax::{Literal, Span};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,7 +262,9 @@ fn scalar(shape: &Shape, cell: rusqlite::types::ValueRef<'_>) -> Result<Value> {
         (Shape::Int, Cell::Integer(n)) => Ok(int(n)),
         (Shape::Bool, Cell::Integer(n @ (0 | 1))) => Ok(Value::Lit(Literal::Bool(n == 1))),
         (Shape::Float, Cell::Real(n)) if n.is_finite() => Ok(Value::Lit(Literal::Float(n))),
-        (Shape::Text, Cell::Text(bytes)) => Ok(string(std::str::from_utf8(bytes)?.to_owned())),
+        (Shape::Text, Cell::Text(bytes)) => Ok(Value::Lit(Literal::String(
+            std::str::from_utf8(bytes)?.into(),
+        ))),
         (Shape::Char, Cell::Text(bytes)) => {
             let mut chars = std::str::from_utf8(bytes)?.chars();
             let c = chars.next().ok_or("expected one character")?;
@@ -297,6 +299,10 @@ pub(super) fn rows(
     if indices.len() != fields.len() {
         return Err("missing SQL column".into());
     }
+    // indices is sorted by field name, independently of SQL column order.
+    // Share that layout across all records instead of rebuilding a tree per row.
+    let names: Arc<[String]> = fields.keys().cloned().collect();
+    let tag = crate::value::Tag::from(name.as_str());
     let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
     let mut values = Vec::new();
     let mut budget = LIMIT;
@@ -307,7 +313,7 @@ pub(super) fn rows(
         budget = budget
             .checked_sub(name.len())
             .ok_or("SQL result exceeds 64 KiB")?;
-        let mut data = BTreeMap::new();
+        let mut data = Vec::with_capacity(indices.len());
         for (&key, &(i, ty)) in &indices {
             let cell = row.get_ref(i)?;
             let bytes = match cell {
@@ -318,9 +324,11 @@ pub(super) fn rows(
                 .checked_sub(key.len() + bytes)
                 .ok_or("SQL result exceeds 64 KiB")?;
             let value = scalar(ty, cell).map_err(|e| format!("column {key}: {e}"))?;
-            data.insert(key.clone(), value);
+            data.push(value);
         }
-        values.push(Value::record(name, data, Span::default()).map_err(|e| e.message)?);
+        let depth = Value::depth(data.iter(), Span::default()).map_err(|e| e.message)?;
+        let fields = crate::value::Fields::from_parts(names.clone(), data);
+        values.push(Value::Record(tag.clone(), Arc::new(fields), depth));
     }
     Value::array(values, Span::default()).map_err(|e| e.message.into())
 }

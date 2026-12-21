@@ -14,6 +14,8 @@ use std::{
 #[cfg(target_family = "wasm")]
 mod browser;
 mod generator;
+#[cfg(not(target_family = "wasm"))]
+mod html;
 mod numeric;
 mod parallel;
 pub(crate) use numeric::core_ir::CoreVm;
@@ -411,7 +413,22 @@ impl Checked<'_> {
     /// unwinds pending defers and task scopes without exiting the embedding host.
     #[cfg(not(target_family = "wasm"))]
     pub fn run_cli(&self, out: &mut dyn Write, policy: &crate::Policy) -> Fallible<CliOutcome> {
-        let control = crate::host::Control::default();
+        self.run_cli_with_sources(out, policy, &[])
+    }
+
+    /// Run with the loader's source table in file-ID order. A caller without
+    /// the sources of this checked program should use run_cli instead.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn run_cli_with_sources(
+        &self,
+        out: &mut dyn Write,
+        policy: &crate::Policy,
+        sources: &[(String, String)],
+    ) -> Fallible<CliOutcome> {
+        let control = crate::host::Control {
+            html_render: html::bundled_render(&self.globals, sources),
+            ..Default::default()
+        };
         let status = control.cli_status.clone();
         match self.run_main(out, policy, control) {
             Ok(()) => Ok(CliOutcome::Exit(0)),
@@ -1601,6 +1618,12 @@ impl<'a> Vm<'a> {
                     || control.profile.is_some()
                 {
                     return None;
+                }
+                if control.html_render == Some(f.name.span)
+                    && f.name.text == html::RENDER
+                    && self.depth + 2 <= crate::CALL_DEPTH_LIMIT
+                {
+                    return html::render(args, f.body.span, control);
                 }
                 let cancel = |s| {
                     if control.cancelled() {

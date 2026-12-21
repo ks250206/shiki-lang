@@ -3240,7 +3240,7 @@ fn execute(
             }
             #[cfg(not(target_family = "wasm"))]
             match checked
-                .run_cli(&mut io::stdout().lock(), &policy)
+                .run_cli_with_sources(&mut io::stdout().lock(), &policy, sources)
                 .map_err(located)?
             {
                 shiki_interpreter::CliOutcome::Exit(code) => return Ok(ExitCode::from(code)),

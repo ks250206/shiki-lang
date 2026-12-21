@@ -843,8 +843,8 @@ impl Shape {
             _ => self.csv_run(vm, name, args, span),
         };
         match result {
-            Ok(value) => Ok(V::variant("Ok", vec![value], span)?),
-            Err(CodecErr::Data(e)) => Ok(V::variant("Err", vec![string(e)], span)?),
+            Ok(value) => Ok(V::wrap("Ok", value, span)?),
+            Err(CodecErr::Data(e)) => Ok(V::wrap("Err", string(e), span)?),
             Err(CodecErr::Trap(err)) => Err(err),
         }
     }

@@ -137,6 +137,8 @@ pub(super) struct Control {
     /// Spans that emitted `SHK-R011` (`true` = `Cli.exit`, `false` = `Cli.parse` usage).
     pub cli_status: Arc<std::sync::Mutex<std::collections::HashMap<Span, bool>>>,
     pub host_timeout: Option<Duration>,
+    /// The verified bundled std.html.render declaration, shared by task workers.
+    pub html_render: Option<Span>,
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
     /// Line-coverage probes of `shiki test --coverage-lcov` (ADR 0087).
