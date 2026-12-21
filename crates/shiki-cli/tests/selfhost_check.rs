@@ -2681,6 +2681,23 @@ fn builtin_type_arguments() {
 }
 
 #[test]
+fn import_depth_boundary() {
+    let chain = |depth| {
+        let mut modules = vec![("@".into(), "import m1".into())];
+        for i in 1..depth {
+            modules.push((format!("m{i}"), format!("import m{}", i + 1)));
+        }
+        modules.push((format!("m{depth}"), String::new()));
+        modules
+    };
+    let failures = compare(
+        &["at depth limit".into(), "over depth limit".into()],
+        &[chain(64), chain(65)],
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
 fn imported_macro_diagnostics() {
     let call = "import m as a\nfn f() -> Int { a.inc!(1) }";
     let public = "pub macro inc(x: Int) -> Int { x + 1 }";

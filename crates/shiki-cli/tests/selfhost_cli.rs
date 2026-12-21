@@ -147,6 +147,67 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         );
         fs::remove_file(&exe).unwrap();
     }
+    // Local operators keep their definition spans even when the template
+    // also contains nodes from an imported macro.
+    for body in ["x / d", "num.min_int!(x, 5) / d"] {
+        let source = format!(
+            "import std.numeric as num\nmacro half(x: Int, d: Int) -> Int {{ {body} }}\n\
+             fn main() effects {{ Console }} {{ let z = 0; println(half!(1, z)) }}\n"
+        );
+        fs::write(&src, source).unwrap();
+        let trap = |cmd: &mut Command| -> Value {
+            let output = cmd
+                .current_dir(&dir)
+                .env_remove("SHIKI_BACKTRACE")
+                .arg("--format=json")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            serde_json::from_slice(&output.stderr).unwrap()
+        };
+        let expected = trap(Command::new(RUST).args([
+            "--frontend",
+            "stage0",
+            "run",
+            "plain.shiki",
+            "--target",
+            "interpreter",
+        ]));
+        assert_eq!(expected["code"], "SHK-R002");
+        assert_eq!(expected["line"], 2);
+        success(build(&["--pipeline", "core"], "", true));
+        event("core", "core");
+        let actual = trap(&mut Command::new(&exe));
+        for key in [
+            "code",
+            "message",
+            "span",
+            "line",
+            "column",
+            "endLine",
+            "endColumn",
+        ] {
+            assert_eq!(actual[key], expected[key], "{body}: {key}");
+        }
+    }
+
+    fs::write(
+        dir.join("packing.shiki"),
+        include_str!("../../../examples/imported-macro/packing.shiki"),
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        include_str!("../../../examples/imported-macro/main.shiki"),
+    )
+    .unwrap();
+    success(build(&["--pipeline", "core"], "", true));
+    event("core", "core");
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"40\n8\n7\n"
+    );
+
     fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
     let baseline = success(build(&[], "", false));
     assert_eq!(baseline.stdout, b"plain.exe\n");

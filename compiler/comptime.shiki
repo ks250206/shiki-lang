@@ -31,6 +31,7 @@ const MAX_USE_TEXT: Int = 67108864
 const MAX_CHAIN: Int = 64
 const SYNTAX_HEIGHT_LIMIT: Int = 12000
 const SYNTHETIC: Int = 2147483648
+const FOREIGN_SPAN: Int = 4294967296
 
 // A constant value (`shiki_syntax::Constant`). Each array element keeps
 // the span of the expression that produced it.
@@ -857,7 +858,7 @@ fn define(st: St, m: Function) -> Result[St, Diagnostic] {
 // the high bits its source file. Preserve an already qualified inner span.
 // locate_copies removes these temporary coordinates before type inference.
 fn origin(caller: Int, owner: Int, s: Span) -> Span {
-  if caller == owner || s.start >= 4294967296 {
+  if caller == owner || s.start >= FOREIGN_SPAN {
     return s
   }
   let base = owner << 32
@@ -865,7 +866,7 @@ fn origin(caller: Int, owner: Int, s: Span) -> Span {
 }
 
 pub fn diagnostic_location(file: Int, d: Diagnostic) -> (Int, Diagnostic) {
-  if d.start < 4294967296 {
+  if d.start < FOREIGN_SPAN {
     return (file, d)
   }
   (d.start >> 32, Diagnostic { start: d.start & 4294967295, end: d.end & 4294967295, ..d })
@@ -1005,14 +1006,15 @@ fn expand(st: St, id: Int) -> Result[St, Diagnostic] {
 
 // Keep the original spans through template validation and folding. In the
 // caller's type/binding tables, foreign offsets could alias caller nodes or
-// another expansion. Give only the copied nodes fresh positions (ADR 0316).
-// The call block and argument children retain their written locations.
+// another expansion. A local template can embed foreign helpers, so check
+// each node and retain local source positions for runtime traps (ADR 0316).
 fn locate_copies(st: St) -> St {
   let mut st = st
   for (first, end, call) in st.copies {
     let start = st.next
     for i in first..<end {
       let e = st.arena[i]
+      if e.span.start < FOREIGN_SPAN { continue }
       let span = Span { start: st.next, end: st.next }
       st.next += 1
       let kind = match e.kind {
@@ -1022,7 +1024,7 @@ fn locate_copies(st: St) -> St {
       }
       st.arena[i] = Expr { span, kind, ..e }
     }
-    st.origins = st.origins.push((Span { start, end: st.next }, call))
+    if st.next > start { st.origins = st.origins.push((Span { start, end: st.next }, call)) }
   }
   st
 }
