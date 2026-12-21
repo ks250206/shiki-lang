@@ -388,6 +388,9 @@ fn run() -> Int requires valid(0) { 1 }
     let specialized = [
         include_str!("selfhost/nat.shiki"),
         include_str!("selfhost/coalesce.shiki"),
+        include_str!("selfhost/patterns.shiki"),
+        include_str!("selfhost/guards.shiki"),
+        "enum Void {}\nstruct Empty { value: Void }\nfn absurd(e: Empty) -> Int { match e {} }",
     ];
     for source in specialized
         .into_iter()
@@ -422,7 +425,7 @@ fn run() -> Int requires valid(0) { 1 }
         "{rejection}"
     );
     let (specialized, extra) = dumps[cases.len()..].split_at(specialized.len());
-    let [nat, coalesce] = specialized else {
+    let [nat, coalesce, patterns, guards, empty] = specialized else {
         unreachable!()
     };
     let verified = |text: &str| {
@@ -431,6 +434,17 @@ fn run() -> Int requires valid(0) { 1 }
         ir::verify(&p).unwrap();
         p
     };
+    verified(guards);
+    // An empty match still covers all values of an uninhabited product.
+    let program = verified(empty);
+    assert!(matches!(
+        program.functions[0].blocks[0]
+            .terminator
+            .as_ref()
+            .unwrap()
+            .kind,
+        ir::core::Exit::Unreachable
+    ));
     // Both explicit and inferred [1, 2] calls share one instance. The
     // forwarded [2, 1] argument must specialize the entire signature.
     let dims = verified(nat)
@@ -473,6 +487,33 @@ fn run() -> Int requires valid(0) { 1 }
         }
     }
     assert_eq!((preserved, unwrapped), (2, 3));
+    // Both the ordinary struct and named variant are matched in the
+    // opposite order from their declarations. Inspect the final projections.
+    let fields = verified(patterns)
+        .functions
+        .iter()
+        .find(|f| f.signature.item.name == "pick")
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| {
+            if let ir::core::Op::Field(_, index) = i.op {
+                Some((index.0, i.result.ty.clone()))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields,
+        [
+            (1, ir::IrTy::String),
+            (0, ir::IrTy::Int),
+            (1, ir::IrTy::String),
+            (0, ir::IrTy::Int)
+        ]
+    );
     for ((source, want), text) in extensions.into_iter().zip(extra) {
         let ast = shiki_syntax::parse(source).unwrap();
         let checked = shiki_interpreter::check(&ast).unwrap();

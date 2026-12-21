@@ -363,6 +363,99 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         "left\nSome(3)\nleft\nrhs\nSome(7)\nnested\nNone\nnested\nSome(4)\nnested\nrhs\nSome(7)\nSome(None)\n",
     );
 
+    parity(
+        include_str!("selfhost/patterns.shiki"),
+        "once\n1\n2\n田中\nonce\n2\n雪\nonce\n短\nonce\nother\n",
+    );
+    parity(include_str!("selfhost/guards.shiki"), "(3, 3)\n");
+    parity(
+        include_str!("selfhost/pattern_payload.shiki"),
+        "abc\n🌏\nnone\n",
+    );
+    parity(
+        r#"fn pick(e: Option[Int]) -> Int {
+  match e { Some(n) if { return n } => 1, _ => 2 }
+}
+fn size(s: String) -> Int {
+  match s { "" => 0, text if { return text.len() } => 1, _ => 2 }
+}
+fn main() effects { Console } { println((pick(Some(9)), size("abc"))) }"#,
+        "(9, 3)\n",
+    );
+    parity(
+        r#"fn pick(s: String) -> String {
+  match s { "前置" if false => "wrong", "前" .. rest => rest, _ => "other" }
+}
+fn main() effects { Console } { println(pick("前置")) }"#,
+        "置\n",
+    );
+    parity(
+        include_str!("../../../tests/conformance/scoped-variants.shiki"),
+        include_str!("../../../tests/conformance/scoped-variants.stdout"),
+    );
+
+    for (source, code) in [
+        (
+            "enum E { A(Int), B }\nfn main() effects { Console } { let e = E.B; println(match e { E.A(n) => n }) }",
+            "SHK-M001",
+        ),
+        (
+            "fn f(b: Bool) -> Int { match b {} }\nfn main() effects { Console } { println(f(true)) }",
+            "SHK-M001",
+        ),
+        (
+            r#"fn main() effects { Console } { println(match "foo" { "f" .. x => x }) }"#,
+            "SHK-M001",
+        ),
+        (
+            r#"fn main() effects { Console } { println(match "ab" { "a" => 1, s if s == "b" => 2 }) }"#,
+            "SHK-M001",
+        ),
+        (
+            r#"fn main() effects { Console } { println(Some(2) ?? Some("bad")) }"#,
+            "SHK-T001",
+        ),
+        (
+            "fn foo[const N: Nat]() {}\nfn main() { foo[4294967296]() }",
+            "SHK-T001",
+        ),
+        (
+            "fn foo[const M: Nat, const N: Nat]() {}\nfn main() { foo[1, Int]() }",
+            "SHK-T002",
+        ),
+        (
+            r#"struct P { n: Int }
+fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x" } => 0, _ => 1 }) }"#,
+            "SHK-T001",
+        ),
+    ] {
+        fs::write(&src, source).unwrap();
+        let reference = Command::new(RUST)
+            .current_dir(&dir)
+            .args([
+                "--frontend",
+                "stage0",
+                "run",
+                "plain.shiki",
+                "--format=json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(reference.status.code(), Some(1), "{reference:?}");
+        let expected: Value = serde_json::from_slice(&reference.stderr).unwrap();
+        assert_eq!(expected["code"], code, "{expected}");
+        for pipeline in ["auto", "core"] {
+            let out = build_to(&explain, pipeline, true, "invalid.exe");
+            assert_eq!(out.status.code(), Some(1), "{source}: {out:?}");
+            let actual: Value = serde_json::from_slice(&out.stderr).unwrap();
+            for key in ["code", "span", "line", "column", "endLine", "endColumn"] {
+                assert_eq!(actual[key], expected[key], "{source}: {actual}");
+            }
+            assert!(!trace.exists());
+            assert!(!dir.join("invalid.exe").exists());
+        }
+    }
+
     // Runner validation can fail after the host has accepted a handoff.
     fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Tcp.connect("127.0.0.1:1") }"#).unwrap();
     let denied = build_to(&explain, "auto", true, "failed.exe");

@@ -731,6 +731,13 @@ impl<M: Module> Slots<'_, '_, M> {
                     "std::wasmgc_prelude::WgOr" | "<prelude>::WgOr"
                 ) {
                     data.extend(b"@result");
+                } else if let [field] = cases[tag.0].1.as_slice()
+                    && let IrTy::Adt(payload, _) = field.ty
+                    && p.adts[payload.0].item.name
+                        == format!("{owner}@{}", shiki_syntax::variant_name(name))
+                {
+                    // ADR 0120. The generated record already has the variant name.
+                    data.extend(b"@record");
                 } else if name != shiki_syntax::TUPLE {
                     data.extend(shiki_syntax::variant_name(name).as_bytes());
                 }

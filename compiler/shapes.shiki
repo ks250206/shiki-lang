@@ -259,20 +259,19 @@ pub fn collect(bootstrap: Bool, library: Bool, g: resolve.Globals, order: Array[
   for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
     table = reserve(table, t)
   }
-  // Exported types can be used only in a nested payload. The expression
-  // table need not mention them (for example an identity on an enum).
-  if library {
-    let mut seen: Set[String] = Set.new()
-    while seen.len() < table.ids.len() {
-      for name in table.ids {
-        if seen.contains(name) { continue }
-        seen = seen.insert(name)
-        if let Some(r) = g.records.get(name) {
-          for f in r.fields { table = reserve(table, f.ty) }
-        } else if let Some(e) = g.enums.get(name) {
-          for tag in e.tags {
-            for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, t) }
-          }
+  // Exported types and synthetic named variant payloads need not have
+  // their own expression span. Close over field types before assigning
+  // shapes, preserving the existing order of all expression types.
+  let mut seen: Set[String] = Set.new()
+  while seen.len() < table.ids.len() {
+    for name in table.ids {
+      if seen.contains(name) { continue }
+      seen = seen.insert(name)
+      if let Some(r) = g.records.get(name) {
+        for f in r.fields { table = reserve(table, f.ty) }
+      } else if let Some(e) = g.enums.get(name) {
+        for tag in e.tags {
+          for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, t) }
         }
       }
     }
