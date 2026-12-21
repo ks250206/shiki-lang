@@ -627,6 +627,9 @@ oom:
   return report(ctx, s, 7, "allocation failed");
 }
 
+#ifdef SHIKI_USER_C
+static U user_c_call(Context *, Frame *, const Site *);
+#endif
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   // Static traps have no operands or result and also serve frameless calls.
   if (op == 30) return report(ctx, s, (U)s->imm, (const char *)(s->ids + s->n));
@@ -1207,6 +1210,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
   case 19: {
+#ifdef SHIKI_USER_C
+    if (s->imm >= 4) return user_c_call(ctx, f, s);
+#endif
     if (s->imm == 3) {
       const char *disabled = getenv("SHIKI_NO_DBG");
       if (disabled && !strcmp(disabled, "1"))

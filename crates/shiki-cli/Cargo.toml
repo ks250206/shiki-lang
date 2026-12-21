@@ -286,3 +286,7 @@ path = "tests/wasi_http_sockets.rs"
 [[test]]
 name = "webgpu_conformance"
 path = "tests/webgpu_conformance.rs"
+
+[[test]]
+name = "selfhost_user_c"
+path = "tests/selfhost_user_c.rs"

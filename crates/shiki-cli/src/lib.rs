@@ -48,6 +48,7 @@ mod imports;
 pub mod incremental;
 mod provider_link;
 pub mod runtime_cache;
+mod user_c;
 
 // ADR 0309. Compile the same graph and SMT engines into the trusted host.
 // Only the CLI binary uses their editing and certificate commands.
@@ -134,11 +135,11 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> Result<(), Failure> {
 fn emit(dir: &Path) -> Result<(), Failure> {
     let data = fs::read(dir.join("core.json")).map_err(|e| (5, format!("core.json: {e}")))?;
     let input = serde_json::from_slice(&data).map_err(|e| (1, e.to_string()))?;
-    emit_input(dir, input)
+    emit_input(dir, input, "")
 }
 
 // Called with a borrowed HostText slice, never a path to an IR file.
-fn emit_binary(dir: &Path, data: &[u8]) -> i64 {
+fn emit_binary(dir: &Path, data: &[u8], policy: &str) -> i64 {
     emit_status(dir, || {
         let input = core_bin::decode(data).map_err(|e| (1, e.to_string()))?;
         if dir.join("capture").is_file() {
@@ -149,11 +150,11 @@ fn emit_binary(dir: &Path, data: &[u8]) -> i64 {
             )?;
             write(dir, "core.txt", ir::dump_core(&input.core).as_bytes())?;
         }
-        emit_input(dir, input)
+        emit_input(dir, input, policy)
     })
 }
 
-fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
+fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure> {
     // The self-hosted linker resolves this against its original package.
     let location = |span: shiki_syntax::Span| {
         let detail = format!("{} {} {}", span.file, span.start, span.end);
@@ -183,7 +184,11 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
             "Console.print" | "Console.println" | "Console.eprintln" | "Cli.exit"
         );
         let allowed = native_codegen::COMPILER_HOST.contains(&name);
-        if !(console || name == "$dbg" || host.is_some() && allowed) {
+        if !(console
+            || name == "$dbg"
+            || host.is_none() && name.starts_with("$c.")
+            || host.is_some() && allowed)
+        {
             location(op.item.span);
             return Err((3, format!("unsupported operation: {name}")));
         }
@@ -269,7 +274,12 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
                 )
             )
         });
+    let adapter = user_c::stage(dir, &input.core, policy).map_err(|(span, message)| {
+        location(span);
+        (7, message)
+    })?;
     let mut dispatch = String::new();
+    let mut needs_archive = !adapter.is_empty();
     if providers {
         // std.wire dispatches multiple domains internally. Only count callers.
         let mut domains = std::collections::BTreeSet::new();
@@ -305,20 +315,22 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
 "#));
         }
         dispatch.push_str("    return 1;\n}\n");
-        if !domains.is_empty() {
-            let archive = provider_link::native().map_err(|e| (5, e.to_string()))?;
-            write(
-                dir,
-                if target == "msvc" {
-                    "providers.lib"
-                } else {
-                    "providers.a"
-                },
-                &archive,
-            )?;
-        } else {
+        needs_archive |= !domains.is_empty();
+        if !needs_archive {
             dispatch.push_str("void shiki_provider_v1_free(ProviderBuffer *out) { (void)out; }\n");
         }
+    }
+    if needs_archive {
+        let archive = provider_link::native().map_err(|e| (5, e.to_string()))?;
+        write(
+            dir,
+            if target == "msvc" {
+                "providers.lib"
+            } else {
+                "providers.a"
+            },
+            &archive,
+        )?;
     }
     let main_result = input.core.functions.iter().find_map(|f| {
         let sig = &f.signature;
@@ -357,13 +369,16 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     if providers {
         prefix.push_str("#define SHIKI_PROVIDERS 1\n");
     }
+    if !adapter.is_empty() {
+        prefix.push_str("#define SHIKI_USER_C 1\n");
+    }
     if let Some(kind) = main_result {
         prefix.push_str(&format!("#define SHIKI_MAIN_{kind} 1\n"));
     }
     write(
         dir,
         "runtime.c",
-        format!("{prefix}{source}{dispatch}").as_bytes(),
+        format!("{prefix}{source}{dispatch}{adapter}").as_bytes(),
     )
 }
 

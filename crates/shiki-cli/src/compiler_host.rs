@@ -277,7 +277,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0native" => native::finish(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0emit-bin" => {
-            let code = crate::emit_binary(Path::new(arg(2)?), arg(3)?.as_bytes());
+            let code = crate::emit_binary(
+                Path::new(arg(2)?),
+                arg(3)?.as_bytes(),
+                args.get(4).copied().unwrap_or(""),
+            );
             vec![code.to_string(), String::new(), String::new()]
         }
         "Process.spawn" if arg(0)? == "\0webgpu" => webgpu::artifact(&args[2..])?,

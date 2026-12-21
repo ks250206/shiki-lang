@@ -53,6 +53,12 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   for label in r.labels {
     if table.bootstrap || table.native_user {
       if label == "Async" { continue }
+      if label == "Unsafe" && table.native_user {
+        for (name, index) in table.operations.iter() {
+          if name.starts_with("$c.") { ops = ops.insert(index) }
+        }
+        continue
+      }
       let mut found = false
       for (i, op) in imports(table).iter().enumerate() {
         if op.0 == label {

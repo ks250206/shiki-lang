@@ -150,12 +150,58 @@ pub const COMPILER_HOST: &[&str] = &[
     "Clock.monotonic_nanos",
 ];
 
+/// Validate the full shape before using this operation to generate a C
+/// prototype. The IR verifier already checks each Perform against it.
+pub fn c_import<'a>(p: &ir::Program<ir::core::Function>, op: &'a ir::Operation) -> Option<&'a str> {
+    fn scalar(t: &IrTy) -> bool {
+        matches!(t, IrTy::Int | IrTy::F64 | IrTy::F32 | IrTy::Bool)
+    }
+    let name = op.item.name.strip_prefix("$c.")?.rsplit('.').next()?;
+    let (params, IrTy::Adt(id, types)) = op.signature.as_ref()? else {
+        return None;
+    };
+    let [ok, IrTy::String] = types.as_slice() else {
+        return None;
+    };
+    let adt = p.adts.get(id.0)?;
+    let ir::Shape::Enum(variants) = &adt.shape else {
+        return None;
+    };
+    if name.is_empty()
+        || name == "main"
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || params.len() > 2
+        || adt.item.name != "Result"
+        || variants.len() != 2
+        || variants.iter().enumerate().any(|(k, (v, fields))| {
+            v.name != ["Ok", "Err"][k]
+                || fields.len() != 1
+                || fields[0].ty != IrTy::Param(ir::TypeParamId(k))
+        })
+    {
+        return None;
+    }
+    (scalar(ok)
+        && params.iter().all(|t| match t {
+            IrTy::Array(element) => scalar(element),
+            _ => scalar(t),
+        }))
+    .then_some(name)
+}
+
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
     rc_elision: bool,
     bootstrap: bool,
 ) -> Result<abi::Plan, Error> {
+    for op in &program.program().operations {
+        if op.item.name.starts_with("$c.")
+            && (bootstrap || c_import(program.program(), op).is_none())
+        {
+            return Err(reject(op.item.span, "invalid C ABI"));
+        }
+    }
     let mut count = program.program().functions.len();
     for f in &program.program().functions {
         let s = &f.signature;
@@ -164,6 +210,7 @@ fn check_with(
                 let name = program.program().operations[op.0].item.name.as_str();
                 !(ir::CONSOLE.contains(&name)
                     || name == "Cli.exit"
+                    || name.starts_with("$c.")
                     || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
@@ -187,6 +234,11 @@ fn check_with(
                             && COMPILER_HOST.contains(
                                 &program.program().operations[op.0].item.name.as_str(),
                             ) => {}
+                    Op::Perform(op, _)
+                        if program.program().operations[op.0]
+                            .item
+                            .name
+                            .starts_with("$c.") => {}
                     Op::Perform(op, args)
                         if program.program().operations[op.0].item.name == "Cli.exit"
                             && args.len() == 1 => {}

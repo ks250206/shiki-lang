@@ -767,6 +767,12 @@ impl<M: Module> Slots<'_, '_, M> {
                 imm = i64::from(step.args.first() == Some(&Action::Move(*source)));
                 if matches!(i.op, Op::Push(..)) { 18 } else { 17 }
             }
+            Op::Perform(k, _) if p.operations[k.0].item.name.starts_with("$c.") => {
+                // Perform selectors 0..3 belong to the console and $dbg.
+                // The low bit selects the existing unboxed Result convention.
+                imm = 4 + 2 * k.0 as i64 + i64::from(repr.is_unboxed_option_or_result());
+                19
+            }
             Op::Perform(k, _)
                 if p.operations[k.0].item.name == "Cli.exit"
                     && self.body.m.get_name("shiki_host_v1_perform").is_none() =>

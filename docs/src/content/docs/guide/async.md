@@ -230,6 +230,21 @@ double total(const double *xs, size_t n, double bias) {
 - ホストは共有ライブラリと依存先、配置場所、実際の C シグネチャを管理します。Shiki は C 側の宣言を検証できません。ライブラリは全入力と並行実行を安全に扱い、呼び出し元に制御を返す必要があります。ネイティブコードは同じプロセスの権限で実行され、実行中の C 関数は期限を過ぎても強制停止できません。
 - 相対パスはポリシーファイルのあるディレクトリを基準に解決します。Rust 側で直接ポリシーをデシリアライズするときは絶対パスを指定します。
 
+### Native AOT で実行する
+
+上の例を Linux でコンパイルすると、次のコマンドで `Ok(3.75)` を確認できます。
+
+```sh
+shiki build total.shiki --target native --pipeline core -o total
+./total --policy policy.json
+```
+
+Linux・macOS・Windows MSVC では、実行時のポリシーで共有ライブラリを選びます。許可がない場合は `Err("permission denied: C.total")` を返します。`--` の後ろに置いたプログラム引数で権限を付与することはできません。
+
+Linux・macOS で静的リンクするには、`cc -fPIC -c total.c -o total.o` と `ar rcs total.a total.o` を実行し、ポリシー内のライブラリ名を `total.a` に変えます。`--policy policy.json` を**ビルド時と実行時の両方**に指定してください。ビルド時にシンボルが見つからない場合は宣言位置に `SHK-B002` が出ます。実行時には解決したパスの一致を確認し、アーカイブを開き直すことはありません。
+
+C 側で配列のコピーを書き換えたり解放したりしないでください。文字列、生ポインター、`void` 戻り値、可変長引数、境界を越える例外やパニックには対応していません。詳細は [ADR 0350](https://github.com/ks250206/shiki-lang/blob/main/specification/0350-user-extern-c-ffi.md) を参照してください。
+
 ## 外部操作の一覧
 
 すべて `Async` と次の表の effect が必要です。成功値を `Ok` で、拒否や外部エラーを `Err(String)` で返します。

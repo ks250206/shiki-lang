@@ -2078,7 +2078,13 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
   for i in 0..<cx.p.roots {
     let f = cx.p.functions[i]
     if target != Some(resolve.packed(f.decl)) { continue }
-    if f.function.extern_c { break }
+    if f.function.extern_c {
+      if cx.p.table.native_user {
+        let index = cx.p.table.operations.get("$c." + f.name).ok_or(hir.reject(at, "extern C"))?
+        return emit(cx, s, at, ty, Op.Perform(index, args))
+      }
+      break
+    }
     if !f.asynchronous {
       return Err(hir.reject(at, "synchronous await"))
     }
@@ -2649,6 +2655,17 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
   if p.table.bootstrap || p.table.native_user {
     for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
   }
+  if p.table.native_user {
+    for i in 0..<p.roots {
+      let f = p.functions[i]
+      if !f.function.extern_c { continue }
+      let at = hir.span(f.decl.file, f.function.signature.name.span)
+      let mut params: Array[Ty] = []
+      for t in f.params { params = params.push(mono.close(p, t, at)?) }
+      let item = ir.Named { name: "$c." + f.name, span: at }
+      operations = operations.push(ir.Operation { item, signature: Some((params, mono.close(p, f.result, at)?)) })
+    }
+  }
   for home in p.order {
     let m = p.g.modules[home]
     for op in m.program.operations {
@@ -2722,6 +2739,11 @@ pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) ->
   let p = hir.package(c, true)?
   let mut operations: Map[String, Int] = Map.new()
   operations = operations.insert("Cli.exit", 3)
+  // Keep the same order as instances, independent of map iteration.
+  for i in 0..<p.roots {
+    let f = p.functions[i]
+    if f.function.extern_c { operations = operations.insert("$c." + f.name, operations.len() + 3) }
+  }
   for home in p.order {
     for op in p.g.modules[home].program.operations {
       operations = operations.insert(op.name.text, operations.len() + 3)

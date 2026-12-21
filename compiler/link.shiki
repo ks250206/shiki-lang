@@ -17,6 +17,7 @@ fn failure(status: Int) -> String {
     3 => "SHK-B001 native object emission failed",
     4 => "SHK-B002 native ABI mismatch",
     5 => "SHK-B002 cannot stage native object",
+    7 => "SHK-B002 C link",
     _ => "SHK-B002 internal compiler failure",
   }
 }
@@ -24,25 +25,26 @@ fn failure(status: Int) -> String {
 // The GPU service stages a Cranelift entry and the matching prebuilt
 // provider. The trusted linker owns the temporary directory and publication.
 pub async fn gpu(source: String, out: String, cc: String, target: String, prefix: String, json: Bool, pipeline: String) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
-  await invoke(source, ["link", out, cc, target, prefix, "gpu", json.to_string(), pipeline], false)
+  await invoke(source, ["link", out, cc, target, prefix, "gpu", json.to_string(), pipeline], false, "")
 }
 
 // Preserve the bridge's source indices until the driver can resolve them
 // against the original package paths (not the reproducible object paths).
-pub async fn native(source: String, args: Array[String]) -> Result[Unit, resolve.Problem] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
-  match await invoke(source, args, true) {
+pub async fn native(source: String, args: Array[String], policy: String) -> Result[Unit, resolve.Problem] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
+  match await invoke(source, args, true, policy) {
     Ok(()) => Ok(()),
     Err(message) => {
       let (reason, position) = message.split_once("\0").unwrap_or((message, "0 0 0"))
       let parts = position.split(" ")
       let at = resolve.Loc { file: parts[0].to_int().unwrap_or(0), start: parts[1].to_int().unwrap_or(0), end: parts[2].to_int().unwrap_or(0) }
       let code = if reason.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
-      Err(resolve.problem(code, at, reason.strip_prefix("SHK-B001 ").unwrap_or(reason)))
+      let detail = if at.end > at.start { reason.strip_prefix(code + " ").unwrap_or(reason) } else { reason.strip_prefix("SHK-B001 ").unwrap_or(reason) }
+      Err(resolve.problem(code, at, detail))
     },
   }
 }
 
-async fn invoke(source: String, args: Array[String], located: Bool) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
+async fn invoke(source: String, args: Array[String], located: Bool, policy: String) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
   let out = args.get(1).ok_or("SHK-B002 missing output")?
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
     return Err("SHK-B002 refusing source or ambiguous output path")
@@ -75,7 +77,7 @@ async fn invoke(source: String, args: Array[String], located: Bool) -> Result[Un
     await shiki_emit_v1(scalars(dir))
   } else {
     if args.len() >= 9 && args[7] != "" { await Fs.write_text(dir + "/capture", "")? }
-    let output = await Process.spawn("\0emit-bin", [dir, source], "", [], "")?
+    let output = await Process.spawn("\0emit-bin", [dir, source, policy], "", [], "")?
     Ok(output.code)
   }
   match result {
@@ -92,6 +94,9 @@ async fn invoke(source: String, args: Array[String], located: Bool) -> Result[Un
       }
       return Err(failure(status) + reason)
     },
+  }
+  if mode == "obj" && (await Fs.exists(dir + "/user-c.flags")?) {
+    return Err("SHK-B001 extern C requires executable output")
   }
   if mode == "obj" {
     return await Fs.rename(dir + "/program.o", out)
@@ -137,6 +142,12 @@ async fn invoke(source: String, args: Array[String], located: Bool) -> Result[Un
     if args.get(3) == Some("msvc") { flags = flags.push("-Wl,/STACK:16777216") }
     if has_providers && platform == "msvc" { flags = flags.push("-fms-runtime-lib=dll") }
   }
+  // Only the trusted bridge stages these numbered archives. Keep objects
+  // first and preserve first-use order before providers and system libraries.
+  if cwd != "" && (await Fs.exists(dir + "/user-c.flags")?) {
+    let archives = await Fs.read_text(dir + "/user-c.flags")?
+    if archives != "" { flags = flags.concat(archives.split(" ")) }
+  }
   if mode == "gpu" {
     // The host supplies archive then native-static-libs for Metal, Vulkan
     // or DX12. Stage 0 uses the same list, without shell expansion.
@@ -179,7 +190,7 @@ pub async fn build(source: String, args: Array[String]) -> Result[Unit, String] 
 
 // True means the host will compile the program and no executable is available.
 pub async fn build_or_handoff(source: String, args: Array[String], allow_handoff: Bool) -> Result[Bool, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
-  match await invoke(source, args, false) {
+  match await invoke(source, args, false, "") {
     Ok(()) => Ok(false),
     Err(message) => {
       let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }

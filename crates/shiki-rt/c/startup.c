@@ -273,6 +273,18 @@ int main(int argc, char **argv) {
     _setmode(2, _O_BINARY);
 #endif
     json = (format && !strcmp(format, "json")) || (argc > 1 && !strcmp(argv[1], "--format=json"));
+#ifdef SHIKI_USER_C
+    // The guest argument suffix can never grant access to native code.
+    extern U shiki_user_c_policy(const char *);
+    for (int i = 1; i < argc && strcmp(argv[i], "--"); ++i) {
+        if (!strcmp(argv[i], "--policy") &&
+            (++i >= argc || shiki_user_c_policy(argv[i]))) {
+            fputs(json ? "{\"code\":\"SHK-R006\",\"message\":\"invalid C policy\"}\n"
+                       : "error[SHK-R006]: invalid C policy\n", stderr);
+            return 1;
+        }
+    }
+#endif
     U found = shiki_program_abi_version;
     if (shiki_rt_check_abi(found)) found = table.version;
     U expected = SHIKI_RT_ABI_VERSION;

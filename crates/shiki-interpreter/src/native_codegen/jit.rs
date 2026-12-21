@@ -170,6 +170,17 @@ fn compile_verified_internal(
     config: NativeOptConfig,
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Jit, Rejection> {
+    if let Some(op) = verified
+        .program()
+        .operations
+        .iter()
+        .find(|op| op.item.name.starts_with("$c."))
+    {
+        return Err(Rejection::Unsupported(Unsupported {
+            span: op.item.span,
+            feature: "extern C requires native AOT",
+        }));
+    }
     let lowered = Instant::now();
     let mut builder = JITBuilder::with_flags(
         &[(

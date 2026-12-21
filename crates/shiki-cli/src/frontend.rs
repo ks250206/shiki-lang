@@ -455,7 +455,8 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     let native_build = cmd == "build" && target == Some("native");
     host |= native_options && !native_build;
     host |= policy
-        && !(matches!(target, Some("wasm" | "wasip2")) || cmd == "run" && target == Some("native"));
+        && !(matches!(target, Some("wasm" | "wasip2"))
+            || matches!(cmd, "run" | "build") && target == Some("native"));
     // The distributed run command defaults to the interpreter.
     host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
         || !(cmd == "build" && matches!(target, Some("wit" | "component" | "browser")))
