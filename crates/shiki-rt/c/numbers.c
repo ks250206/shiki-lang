@@ -1146,6 +1146,10 @@ static double narrow_number(double a, int precision, int emax) {
   return copysign(rounded >= ldexp(1, emax+1) ? INFINITY : rounded, a);
 }
 
+static double canonical_nan(double v) {
+  return isnan(v) ? fmWords(0x7ff80000, 0) : v;
+}
+
 static int64_t user_number(U op, int64_t x, int64_t y, int64_t cmp,
                            const void *ptr, size_t len) {
   double a, b, v;
@@ -1155,15 +1159,15 @@ static int64_t user_number(U op, int64_t x, int64_t y, int64_t cmp,
   case 29: return cmp == 0 ? a == b : cmp == 1 ? a != b : cmp == 2 ? a < b :
                   cmp == 3 ? a <= b : cmp == 4 ? a > b : a >= b;
   case 60: case 61: return x;
-  case 62: v = narrow_number(a, 24, 127); break;
-  case 63: v = narrow_number(a, 11, 15); break;
-  case 64: v = narrow_number(a, 8, 127); break;
+  case 62: v = canonical_nan(narrow_number(a, 24, 127)); break;
+  case 63: v = canonical_nan(narrow_number(a, 11, 15)); break;
+  case 64: v = canonical_nan(narrow_number(a, 8, 127)); break;
   case 65: return !!isinf(a);
-  case 66: v = a + b; break;
-  case 67: v = a - b; break;
-  case 68: v = a * b; break;
-  case 69: v = a / b; break;
-  case 70: v = fmod(a,b); break;
+  case 66: v = canonical_nan(a + b); break;
+  case 67: v = canonical_nan(a - b); break;
+  case 68: v = canonical_nan(a * b); break;
+  case 69: v = canonical_nan(a / b); break;
+  case 70: v = canonical_nan(fmod(a,b)); break;
   case 71: v = -a; break;
   case 72: v = fmPow(a,b); break;
   case 73: return !!isfinite(a);

@@ -71,6 +71,13 @@ static int64_t simd_bits(double d) {
   memcpy(&w, &d, 8);
   return w;
 }
+static double simd_canonical(double d) {
+  if (!isnan(d))
+    return d;
+  uint64_t w = UINT64_C(0x7ff8000000000000);
+  memcpy(&d, &w, 8);
+  return d;
+}
 // A SIMD argument is a logical window. Never treat packed bytes as Slots.
 static void simd_gather(Slot src, size_t base, size_t n, double *dst) {
   if (src.owner->descriptor == wide_lanes) {
@@ -159,6 +166,8 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
           : op == SIMD_RMIN ? (isnan(acc) || x < acc ? x : acc)
           : (isnan(acc) || x > acc ? x : acc);
     }
+    if (n > 1 && (op == SIMD_RADD || op == SIMD_RMUL))
+      acc = simd_canonical(acc);
     simd_scalar(f, s, FLOAT64, simd_bits(acc));
     return 0;
   }
@@ -177,14 +186,14 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
     if (c.owner)
       simd_gather(c, base, k, z);
     switch (op) {
-    case SIMD_ADD: for (i = 0; i < k; ++i) p[i] = x[i] + y[i]; break;
-    case SIMD_SUB: for (i = 0; i < k; ++i) p[i] = x[i] - y[i]; break;
-    case SIMD_MUL: for (i = 0; i < k; ++i) p[i] = x[i] * y[i]; break;
-    case SIMD_DIV: for (i = 0; i < k; ++i) p[i] = x[i] / y[i]; break;
+    case SIMD_ADD: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] + y[i]); break;
+    case SIMD_SUB: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] - y[i]); break;
+    case SIMD_MUL: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] * y[i]); break;
+    case SIMD_DIV: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] / y[i]); break;
     case SIMD_FMA:
       /* Two roundings, as the portable kernel: never a fused multiply-add. */
-      for (i = 0; i < k; ++i) p[i] = x[i] * y[i];
-      for (i = 0; i < k; ++i) p[i] = p[i] + z[i];
+      for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] * y[i]);
+      for (i = 0; i < k; ++i) p[i] = simd_canonical(p[i] + z[i]);
       break;
     case SIMD_MIN: for (i = 0; i < k; ++i) p[i] = isnan(x[i]) || y[i] < x[i] ? y[i] : x[i]; break;
     case SIMD_MAX: for (i = 0; i < k; ++i) p[i] = isnan(x[i]) || y[i] > x[i] ? y[i] : x[i]; break;

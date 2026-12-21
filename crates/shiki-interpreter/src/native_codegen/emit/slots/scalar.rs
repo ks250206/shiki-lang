@@ -333,10 +333,16 @@ impl<M: Module> Slots<'_, '_, M> {
                     IntBitAnd => b.ins().band(x, y),
                     IntBitOr => b.ins().bor(x, y),
                     IntBitXor => b.ins().bxor(x, y),
-                    F64Add => b.ins().fadd(x, y),
-                    F64Sub => b.ins().fsub(x, y),
-                    F64Mul => b.ins().fmul(x, y),
-                    F64Div => b.ins().fdiv(x, y),
+                    F64Add | F64Sub | F64Mul | F64Div => {
+                        let r = match op {
+                            F64Add => b.ins().fadd(x, y),
+                            F64Sub => b.ins().fsub(x, y),
+                            F64Mul => b.ins().fmul(x, y),
+                            F64Div => b.ins().fdiv(x, y),
+                            _ => unreachable!(),
+                        };
+                        canonical_nan(b, r)
+                    }
                     _ => return None,
                 }
             }
@@ -663,13 +669,27 @@ impl<M: Module> Slots<'_, '_, M> {
         let next_sum = b.ins().fadd(first, q);
         let next = b.ins().iadd_imm_s(pos, 2);
         let more = b.ins().icmp(IntCC::SignedLessThan, next, last);
+        let done = b.create_block();
         self.define(d.index, next);
         self.define(d.acc, next_sum);
         self.body
             .b
             .ins()
-            .brif(more, pairs, &[next.into(), next_sum.into()], resume, &[]);
+            .brif(more, pairs, &[next.into(), next_sum.into()], done, &[]);
+        self.body.b.switch_to_block(done);
+        let clean = canonical_nan(&mut self.body.b, next_sum);
+        self.define(d.acc, clean);
+        self.body.b.ins().jump(resume, &[]);
         self.body.b.switch_to_block(resume);
         Ok(())
     }
+}
+
+/// Canonicalize arithmetic NaNs to positive quiet NaN (`0x7ff8_0000_0000_0000`),
+/// matching `autodiff::binary`, `eval::numeric`, and the Rust backend on x86_64
+/// where `0.0 / 0.0` produces negative quiet NaN (`0xfff8_0000_0000_0000`).
+fn canonical_nan(b: &mut FunctionBuilder<'_>, value: Value) -> Value {
+    let nan = b.ins().fcmp(FloatCC::Unordered, value, value);
+    let canon = b.ins().f64const(Ieee64::with_bits(0x7ff8_0000_0000_0000));
+    b.ins().select(nan, canon, value)
 }
