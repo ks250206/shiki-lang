@@ -143,6 +143,7 @@ pub fn command(
     }
     let vars = linker_env();
     let grants = json!({
+        "timeout_ms": 60000,
         "file_limit":64 * 1024 * 1024,
         "files":{"root":root,"temp":".","allow":["read","create","modify"]},
         "environment":vars.keys().collect::<Vec<_>>(),
