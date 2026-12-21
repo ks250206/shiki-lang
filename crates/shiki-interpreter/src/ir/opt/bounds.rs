@@ -65,20 +65,21 @@ pub(super) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
     preds
 }
 
-/// Follow the true edge and its unique binding jump. Every incoming counter is
-/// nonnegative or the checked successor of this very parameter. Overflow
-/// cannot yield a negative value: checked addition traps before transfer.
-pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
-    let mut facts = BTreeSet::new();
-    if !f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.instructions)
-        .any(|i| matches!(i.op, Op::Index(..)))
-    {
-        return facts;
-    }
-    let preds = predecessors(f);
+/// A canonical counted loop over one array or slice (ADR 0282).
+///
+/// `header` branches on `counter < Length(seq)` (strict, identical SSA
+/// sequence) to `body`, its unique successor through the true edge. Every
+/// incoming edge of `header`, exceptional predecessors included, passes a
+/// nonnegative literal or `CheckedAdd(counter, 1)` as the counter, with at
+/// least one literal. `increments` lists those additions.
+struct CountedLoop {
+    body: usize,
+    counter: ValueId,
+    seq: ValueId,
+    increments: Vec<ValueId>,
+}
+
+fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLoop> {
     let mut ops = BTreeMap::new();
     let mut sequences = BTreeSet::new();
     for b in &f.blocks {
@@ -95,6 +96,7 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
             }
         }
     }
+    let mut loops = Vec::new();
     for (h, b) in f.blocks.iter().enumerate().skip(1) {
         let Some(Exit::Branch {
             condition, then_, ..
@@ -117,6 +119,7 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
             continue;
         }
         let mut init = false;
+        let mut increments = Vec::new();
         let valid = preds[h].iter().all(|&from| {
             let block = &f.blocks[from];
             if block.unwind == Some(BlockId(h)) {
@@ -126,13 +129,20 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
                 if edge.target != BlockId(h) {
                     return true;
                 }
-                match edge.args.first().and_then(|v| ops.get(v)) {
-                    Some(Op::Literal(Literal::Int(n))) if *n >= 0 => {
+                match edge
+                    .args
+                    .first()
+                    .and_then(|v| ops.get(v).map(|op| (*v, op)))
+                {
+                    Some((_, Op::Literal(Literal::Int(n)))) if *n >= 0 => {
                         init = true;
                         true
                     }
-                    Some(Op::CheckedAdd(x, one)) => {
-                        x == i && matches!(ops.get(one), Some(Op::Literal(Literal::Int(1))))
+                    Some((v, Op::CheckedAdd(x, one)))
+                        if x == i && matches!(ops.get(one), Some(Op::Literal(Literal::Int(1)))) =>
+                    {
+                        increments.push(v);
+                        true
                     }
                     _ => false,
                 }
@@ -144,24 +154,110 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
             }
         });
         if valid && init {
-            let mut record = |block: &BasicBlock, counter: ValueId| {
-                for inst in &block.instructions {
-                    if matches!(inst.op, Op::Index(a, k) if a == *seq && k == counter) {
-                        facts.insert(inst.result.id);
-                    }
+            loops.push(CountedLoop {
+                body,
+                counter: *i,
+                seq: *seq,
+                increments,
+            });
+        }
+    }
+    loops
+}
+
+/// Follow the true edge and its unique binding jump. Every incoming counter is
+/// nonnegative or the checked successor of this very parameter. Overflow
+/// cannot yield a negative value: a checked addition either traps before
+/// transfer or, when [`proven_increments`] certifies it, cannot overflow.
+pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
+    let mut facts = BTreeSet::new();
+    if !f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::Index(..)))
+    {
+        return facts;
+    }
+    let preds = predecessors(f);
+    for l in counted_loops(f, &preds) {
+        let mut record = |block: &BasicBlock, counter: ValueId| {
+            for inst in &block.instructions {
+                if matches!(inst.op, Op::Index(a, k) if a == l.seq && k == counter) {
+                    facts.insert(inst.result.id);
                 }
-            };
-            let run = &f.blocks[body];
-            record(run, *i);
-            // cfg::define gives a named for-binding its own block parameter.
-            // Require a sole predecessor, including exceptional edges.
-            if let Some(Exit::Jump(edge)) = run.terminator.as_ref().map(|t| &t.kind)
-                && edge.target.0 != 0
-                && preds[edge.target.0] == [body]
-                && edge.args == [*i]
+            }
+        };
+        let run = &f.blocks[l.body];
+        record(run, l.counter);
+        // cfg::define gives a named for-binding its own block parameter.
+        // Require a sole predecessor, including exceptional edges.
+        if let Some(Exit::Jump(edge)) = run.terminator.as_ref().map(|t| &t.kind)
+            && edge.target.0 != 0
+            && preds[edge.target.0] == [l.body]
+            && edge.args == [l.counter]
+        {
+            let binding = &f.blocks[edge.target.0];
+            record(binding, binding.params[0].id);
+        }
+    }
+    facts
+}
+
+/// Loop increments `CheckedAdd(i, 1)` that cannot overflow (Issue #607).
+///
+/// The proof is independent of overflow checking. It never assumes that this
+/// or any other addition traps, and it never consults [`proven_in_bounds`].
+/// The increment must be a counter argument of the header's back edge in a
+/// [`counted_loops`] shape, and the true successor `body` of the guard
+/// `i < Length(seq)` must dominate the block defining it. Dominance uses
+/// every edge, unwind handlers included. Every path from entry to that block
+/// therefore passes through `body` after the latest evaluation of the guard
+/// for this SSA value of `i`, so `i < len <= Int.MAX` and `i + 1 <= Int.MAX`.
+/// Additions in the header, before the guard, on other edges or by other
+/// constants stay checked.
+pub fn proven_increments(f: &Function) -> BTreeSet<ValueId> {
+    let mut facts = BTreeSet::new();
+    let preds = predecessors(f);
+    let loops = counted_loops(f, &preds);
+    if loops.iter().all(|l| l.increments.is_empty()) {
+        return facts;
+    }
+    let n = f.blocks.len();
+    let succ: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            dce::block_successors(b)
+                .into_iter()
+                .map(|t| t.0)
+                .filter(|&t| t < n)
+                .collect()
+        })
+        .collect();
+    let idom = crate::ir::verify::dominators_of(&succ);
+    let dominates = |d: usize, mut b: usize| loop {
+        if b == d {
+            return true;
+        }
+        match idom[b] {
+            Some(parent) if parent != b => b = parent,
+            _ => return false,
+        }
+    };
+    let defined_in: BTreeMap<ValueId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(n, b)| b.instructions.iter().map(move |i| (i.result.id, n)))
+        .collect();
+    for l in loops {
+        for inc in l.increments {
+            if let Some(&site) = defined_in.get(&inc)
+                && idom[site].is_some()
+                && dominates(l.body, site)
             {
-                let binding = &f.blocks[edge.target.0];
-                record(binding, binding.params[0].id);
+                facts.insert(inc);
             }
         }
     }

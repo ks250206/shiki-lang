@@ -1,0 +1,24 @@
+struct Row { id: Int, text: String }
+enum Event { Item(Row), Named { id: Int, text: String }, End }
+fn guard(n: Int) -> Bool effects { Console } {
+  println(n)
+  n == 2
+}
+fn pick(e: Event) -> String effects { Console } {
+  match {
+    println("once")
+    e
+  } {
+    Event.Item(Row { text: "予約:田中", id }) if guard(id) => "wrong",
+    .Item(Row { text: "予約:" .. name, id }) if guard(id + 1) => name,
+    .Named { text: "予約:" .. name, id } if guard(id) => name,
+    Event.Named { id, text } => text,
+    _ => "other",
+  }
+}
+fn main() effects { Console } {
+  println(pick(Event.Item(Row { text: "予約:田中", id: 1 })))
+  println(pick(.Named { text: "予約:雪", id: 2 }))
+  println(pick(Event.Named { id: 3, text: "短" }))
+  println(pick(.End))
+}

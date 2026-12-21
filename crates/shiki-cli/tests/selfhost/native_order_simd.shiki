@@ -1,0 +1,10 @@
+// Same inputs as native_order.shiki. Explicit Simd needs the host prelude.
+fn main() effects { Console } {
+  let xs = [1.0e25, 1.0, -1.0e25, 1.0]
+  let lanes: Simd[F64, 4] = Simd.load(xs, 0)
+  println(lanes.reduce_add())
+  let a = 1.0000000074505806
+  let b = 0.9999999925494194
+  let av: Simd[F64, 2] = Simd.splat(a)
+  println(av.fma(Simd.splat(b), Simd.splat(-1.0))[0])
+}

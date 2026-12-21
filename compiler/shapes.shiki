@@ -98,6 +98,9 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
   match t {
     Ty.TyDyn(n) if table.traits.contains_key(n.split(" + ")[0]) => return Ok(ir.Ty.Dyn(table.traits.get(n.split(" + ")[0]).unwrap(), [])),
     Ty.TyInt => return Ok(ir.Ty.Int),
+    // Only checked Nat arguments have decimal type names. At this point
+    // jobs and concrete Tensor axes already retain their distinct values.
+    Ty.TyOther(n) if n.to_int().is_some() => return Ok(ir.Ty.Int),
     Ty.TyUnit => return Ok(ir.Ty.Unit),
     Ty.TyBool => return Ok(ir.Ty.Bool),
     Ty.TyString => return Ok(ir.Ty.String),
@@ -250,7 +253,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, library: Bool, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, library: Bool, close_fields: Bool, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
   for home in order {
     let m = g.modules[home]
@@ -278,9 +281,10 @@ pub fn collect(bootstrap: Bool, library: Bool, g: resolve.Globals, order: Array[
   for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
     table = reserve(table, t)
   }
-  // Exported types can be used only in a nested payload. The expression
-  // table need not mention them (for example an identity on an enum).
-  if library || bootstrap {
+  // Exported types and synthetic named variant payloads need not have
+  // their own expression span. Close over field types before assigning
+  // shapes, preserving the existing order of all expression types.
+  if library || bootstrap || close_fields {
     let mut seen: Set[String] = Set.new()
     while seen.len() < table.ids.len() {
       for name in table.ids {

@@ -133,7 +133,7 @@ fn compile_checked_internal(
         .map_err(Rejection::Unsupported)?;
     let verified = super::optimize_native(&mut core).map_err(Rejection::Unsupported)?;
     let lower = started.elapsed();
-    let mut jit = compile_verified_internal(&verified, config, loop_mode)?;
+    let mut jit = compile_verified_internal(&verified, config, loop_mode, None)?;
     jit.timings.lower = lower;
     Ok(jit)
 }
@@ -162,6 +162,27 @@ pub fn compile_verified_with_config(
         } else {
             emit::slots::LoopMode::SlotBaseline
         },
+        None,
+    )
+}
+
+/// [`compile_verified_with_config`] with the Core optimizer switches given
+/// explicitly instead of read from `SHIKI_OPT_DISABLE`. `opt` should be the
+/// configuration `verified` was optimized with.
+pub fn compile_verified_with_opt(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    opt: &ir::opt::OptConfig,
+) -> Result<Jit, Rejection> {
+    compile_verified_internal(
+        verified,
+        config,
+        if config.simd {
+            emit::slots::LoopMode::SimdI64x2
+        } else {
+            emit::slots::LoopMode::SlotBaseline
+        },
+        Some(super::Policy::of(opt)),
     )
 }
 
@@ -169,6 +190,7 @@ fn compile_verified_internal(
     verified: &ir::Verified<'_>,
     config: NativeOptConfig,
     loop_mode: emit::slots::LoopMode,
+    policy: Option<super::Policy>,
 ) -> Result<Jit, Rejection> {
     if let Some(op) = verified
         .program()
@@ -238,8 +260,11 @@ fn compile_verified_internal(
         builder.symbol(name, ptr);
     }
     let mut module = JITModule::new(builder);
-    let generated = super::ambient_rc()
-        .and_then(|rc| generate_internal(&mut module, verified, config, rc, false, loop_mode))
+    let generated = policy
+        .map_or_else(super::ambient, Ok)
+        .and_then(|policy| {
+            generate_internal(&mut module, verified, config, policy, false, loop_mode)
+        })
         .map_err(|e| match e {
             Error::Unsupported(u) => Rejection::Unsupported(u),
             Error::Plan(why) => Rejection::Unsupported(Unsupported {
@@ -313,6 +338,14 @@ impl Jit {
     /// Number of sequence loops lowered via `I64X2` SIMD vectorization.
     pub fn simd_loops(&self) -> usize {
         self.generated.simd_loops
+    }
+
+    /// Bounds and overflow branches omitted from emitted code (Issue #607).
+    pub fn elided_checks(&self) -> (usize, usize) {
+        (
+            self.generated.elided_bounds_checks,
+            self.generated.elided_overflow_checks,
+        )
     }
 
     /// Run the zero-argument function `f`. A trap carries the evaluator's

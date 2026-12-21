@@ -1,0 +1,19 @@
+// #605 / #613. Reassociation gives 0 instead of 1. Contracting the product
+// (1 + 2^-27) * (1 - 2^-27) with -1 gives -2^-54 instead of +0.
+fn dot(a: Array[F64], b: Array[F64], n: Int) -> F64 {
+  let mut total = 0.0
+  for i in 0..<n { total += a[i] * b[i] }
+  total
+}
+
+fn main() effects { Console } {
+  let xs = [1.0e25, 1.0, -1.0e25, 1.0]
+  let mut sum = 0.0
+  for x in xs { sum += x }
+  println(sum)
+  println(dot(xs, [1.0, 1.0, 1.0, 1.0], 4))
+  let a = 1.0000000074505806
+  let b = 0.9999999925494194
+  println(a * b - 1.0)
+  println(dot([-1.0, a], [1.0, b], 2))
+}

@@ -52,10 +52,16 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   match cx.p.types.get(hir.key(at)) {
     Some(t) => {
       let ty = types.substitute(t, cx.names, cx.args)
-      // Named variants use the same source span for their constructor
-      // and hidden payload record, whose fields have a distinct layout.
+      // Named variants use the same source span for their constructor and
+      // hidden payload record, whose fields have a distinct layout.
       if let Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, _, n, _)) = cx.arena[id].kind {
         if n.text.contains("@") {
+          if let types.Ty.TyNamed(owner, args) = ty {
+            let payload = owner + "@" + n.text.split("@").last().unwrap()
+            if cx.p.g.records.contains_key(payload) {
+              return Ok(types.Ty.TyNamed(payload, args))
+            }
+          }
           if let Some(q) = resolve.type_name(cx.p.g, cx.p.functions[cx.source].home, n.text) {
             if cx.p.g.records.contains_key(q) {
               return Ok(types.Ty.TyNamed(q, types.parts(ty)))
@@ -283,9 +289,7 @@ fn temporary(cx: Context, s: State, id: Int, v: Int) -> Out {
   Ok((State { current: dest, ..next }, next.blocks[dest].params[0].id))
 }
 
-// Portable assertions retain both comparison operands across the branch.
-// Only the failing arm formats them and records the computed trap text.
-fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
+fn lower_assert(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
   let at = site(cx, id)
   if hir.erased(cx.p, cx.file, id) {
     return Ok(unit_value(initial, at)?.0)
@@ -296,6 +300,19 @@ fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
     Syntax.Expr(ExprKind.Binary(o)) if ["==", "!=", "<", "<=", ">", ">="].contains(o) => o,
     _ => "",
   }
+  // Native Slots can report scalar comparisons directly (operation 31).
+  // Only aggregate comparisons need the hidden assertion_message helper.
+  if cx.p.table.native_user && (op == "" || [types.Ty.TyInt, types.Ty.TyUnit, types.Ty.TyBool, types.Ty.TyF64].contains(inferred(cx, c[0])?)) {
+    return contract(cx, initial, id, "assertion failed")
+  }
+  assertion(cx, initial, id, op)
+}
+
+// Portable assertions retain both comparison operands across the branch.
+// Only the failing arm formats them and records the computed trap text.
+fn assertion(cx: Context, initial: State, id: Int, op: String) -> Result[State, Problem] {
+  let at = site(cx, id)
+  let c = cx.arena[id].children
   let (s, cond, values) = if op == "" {
     let (next, v) = expr(cx, initial, id)?
     (next, v, [])
@@ -330,10 +347,10 @@ fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
   } else {
     let (start, symbol) = cfg.emit(failure, at, Ty.String, Op.Text(op))
     let args = [types.Ty.TyString, inferred(cx, c[0])?, inferred(cx, c[1])?]
-    let mut source = 0
-    while source < cx.p.roots && cx.p.functions[source].name != hir.PRELUDE + ".assertion_message" { source += 1 }
-    if source == cx.p.roots {
-      return Err(hir.reject(at, "assert"))
+    let prefix = if cx.p.table.native_user { "<prelude>" } else { hir.PRELUDE }
+    let source = cx.p.by_name.get(prefix + ".assertion_message").unwrap_or(-1)
+    if source < 0 {
+      return Err(hir.reject(at, "prelude assertion_message"))
     }
     let (jobs, index) = mono.request(start.jobs, source, cx.p.functions[source], args, types.Ty.TyString, at)?
     emit(cx, State { jobs, ..start }, at, Ty.String, Op.Call(ir.Callee.Direct(index), [symbol].concat(values), ir.pure()))?
@@ -710,7 +727,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Ok(State { locals, ..s })
     },
     Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
-    Statement.Assert if cx.p.g.modules.last().unwrap().path == hir.PRELUDE => assertion(cx, s, c[0]),
+    Statement.Assert if cx.p.table.native_user || cx.p.g.modules.last().unwrap().path == hir.PRELUDE => lower_assert(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, _) = expr(cx, s, c[0])?
@@ -762,6 +779,11 @@ fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic:
     // Switch supplies the Some payload as the first join parameter.
     let some = cfg.edge(s, dest, [], ids)
     Exit.Switch(cond, [ir.SwitchCase { variant: 0, edge: run }, ir.SwitchCase { variant: 1, edge: some }], None)
+  } else if logic == "??option" {
+    // A default edge has no implicit payload. Carry the whole Some to
+    // the join and evaluate the fallback only on the explicit None edge.
+    let some = cfg.edge(s, dest, [cond], ids)
+    Exit.Switch(cond, [ir.SwitchCase { variant: 0, edge: run }], Some(some))
   } else {
     let decided = cfg.edge(s, dest, [cond], ids)
     if logic == "&&" { Exit.Branch(cond, run, decided) } else { Exit.Branch(cond, decided, run) }
@@ -780,10 +802,15 @@ fn branch(cx: Context, s: State, id: Int, c: Array[Int], logic: String) -> Out {
   }
   if logic == "??" {
     let result = inferred(cx, id)?
-    if inferred(cx, c[0])? != types.Ty.TyOption(result) {
-      return Err(hir.reject(at, "option-preserving ??"))
+    // Option[Option[T]] ?? Option[T] unwraps exactly one layer. An
+    // Option result alone does not tell us which edge to generate.
+    let left = inferred(cx, c[0])?
+    let mode = match left {
+      types.Ty.TyOption(item) if item == result => logic,
+      types.Ty.TyOption(_) if left == result => "??option",
+      _ => return Err(hir.reject(at, "coalescing types")),
     }
-    return short_circuit(cx, s, at, cond, c[1], logic, mono.close(cx.p, result, at)?)
+    return short_circuit(cx, s, at, cond, c[1], mode, mono.close(cx.p, result, at)?)
   }
   if logic != "" {
     return short_circuit(cx, s, at, cond, c[1], logic, Ty.Bool)
@@ -1087,6 +1114,7 @@ fn repeat(cx: Context, s: State, at: ir.Span, c: Array[Int], label: String) -> O
 }
 
 fn variant(cx: Context, ty: Ty, name: String) -> Option[Int] {
+  let name = name.strip_prefix(".").unwrap_or(name)
   if let Ty.Adt(index, _) = ty {
     if let ir.Shape.Enum(vs) = cx.p.table.items[index].shape {
       let tag = match name.split_once(".") {
@@ -1542,7 +1570,10 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       let mut written: Array[types.Ty] = []
       for child in cx.arena[id].children {
         if let Syntax.Annotation(a) = cx.arena[child].kind {
-          let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+          // Keep Nat values in the job key, including dimensions forwarded
+          // through a generic caller. Only ordinary arguments denote types.
+          let home = cx.p.functions[cx.source].home
+          let t = if f.generics[written.len()].starts_with("$") { resolve.axis(cx.p.g, home, cx.names, a)? } else { resolve.lower(cx.p.g, home, cx.names, a)? }
           written = written.push(types.substitute(t, cx.names, cx.args))
         } else { args = args.push(inferred(cx, child)?) }
       }
@@ -1590,7 +1621,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
 // Pending tests pair a pattern with the already evaluated SSA column.
 // A leaf passes bindings to one shared body block per source arm.
 struct Row { arm: Int, tests: Array[(Int, ir.Definition)], bindings: Array[(Int, ir.Definition)] }
-struct Tree { arms: Array[ast.Arm], bodies: Map[Int, Int], nodes: Int, at: ir.Span }
+struct Tree { carried: Array[Int], arms: Array[ast.Arm], bodies: Map[Int, Int], nodes: Int, at: ir.Span }
 type Decision = Result[(State, Tree), Problem]
 
 fn pattern(cx: Context, id: Int) -> ast.Pattern {
@@ -1609,8 +1640,9 @@ fn split_row(row: Row, value: Int) -> (Row, Int) {
 // The checker retains the first alternative's declaration for each
 // binding. Normalize before sorting block parameters, including guards.
 fn canonical_binding(cx: Context, id: Int, name: String) -> Option[Int] {
-  if let ast.Pattern.Bind(n) = pattern(cx, id) {
-    return if n.text == name { Some(id) } else { None }
+  match pattern(cx, id) {
+    ast.Pattern.Bind(n) | ast.Pattern.At(n) if n.text == name => return Some(id),
+    _ => (),
   }
   for child in cx.arena[id].children {
     if let Some(found) = canonical_binding(cx, child, name) {
@@ -1623,10 +1655,41 @@ fn canonical_binding(cx: Context, id: Int, name: String) -> Option[Int] {
 fn bind_columns(cx: Context, s: State, bs: Array[(Int, ir.Definition)]) -> State {
   let mut locals = s.locals
   for (id, d) in bs {
-    let key = hir.key(site(cx, id))
+    let key = hir.key(binding_site(cx, id))
     locals = locals.push(Binding { key, value: d.id, ty: d.ty, mutable: false })
   }
   State { locals, ..s }
+}
+
+fn binding_site(cx: Context, id: Int) -> ir.Span {
+  match pattern(cx, id) {
+    ast.Pattern.At(n) | ast.Pattern.Bind(n) => hir.span(cx.file, n.span),
+    _ => site(cx, id),
+  }
+}
+
+fn require_match(s: State, at: ir.Span, cond: Int, no: Int) -> State {
+  let yes = s.blocks.len()
+  State { current: yes, ..cfg.finish(cfg.block(s, at, []), at, Exit.Branch(cond, cfg.plain(yes), cfg.plain(no))) }
+}
+
+// Views use character positions. Check the length before projecting and
+// materialize the tail only on the matching path.
+fn prefix_test(cx: Context, initial: State, at: ir.Span, d: ir.Definition, text: String, no: Int) -> Out {
+  let (s, len) = cfg.emit(initial, at, Ty.Int, Op.Length(d.id))
+  let (s, count) = literal(s, at, lexer.Literal.Int(text.len()))?
+  let (s, fits) = cfg.emit(s, at, Ty.Bool, Op.Compare("le", count, len))
+  let (s, zero) = literal(require_match(s, at, fits, no), at, lexer.Literal.Int(0))?
+  let (s, prefix) = emit(cx, s, at, Ty.StrView, Op.View(d.id, zero, count))?
+  let (s, part) = emit(cx, s, at, Ty.String, Op.Own(prefix))?
+  let (s, expected) = literal(s, at, lexer.Literal.Text(text))?
+  let (s, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", [part, expected]))?
+  let (s, suffix) = emit(cx, require_match(s, at, eq, no), at, Ty.StrView, Op.View(d.id, count, len))?
+  emit(cx, s, at, Ty.String, Op.Own(suffix))
+}
+
+fn nonexhaustive(at: ir.Span) -> Problem {
+  resolve.problem("SHK-M001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "non-exhaustive match; add a missing case or an unguarded wildcard")
 }
 
 fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decision {
@@ -1635,7 +1698,9 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
   }
   let mut tree = Tree { nodes: tree.nodes + 1, ..tree }
   if rows.is_empty() {
-    return Ok((cfg.finish(initial, tree.at, Exit.Unreachable), tree))
+    // An uncovered constructor or a final guard failure must reach the
+    // full coverage checker before a native executable can be emitted.
+    return Err(nonexhaustive(tree.at))
   }
   let mut s = initial
   let mut pending: Array[Row] = []
@@ -1646,6 +1711,14 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
     let mut split = false
     for j in 0..<row.tests.len() {
       let (id, d) = row.tests[j]
+      if let ast.Pattern.At(n) = pattern(cx, id) {
+        let mut tests = row.tests
+        tests[j] = (cx.arena[id].children[0], d)
+        let binding = canonical_binding(cx, tree.arms[row.arm].pattern, n.text).unwrap_or(id)
+        expanded[pos] = Row { tests, bindings: row.bindings.push((binding, d)), ..row }
+        split = true
+        break
+      }
       if pattern(cx, id) != ast.Pattern.Or { continue }
       let mut alternatives: Array[Row] = []
       for child in cx.arena[id].children {
@@ -1686,26 +1759,50 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
     let mut ps: Array[ir.Definition] = []
     for (id, d) in bs {
       args = args.push(d.id)
-      ps = ps.push(ir.Definition { span: site(cx, id), ty: d.ty, id: s.next + ps.len() })
+      ps = ps.push(ir.Definition { span: binding_site(cx, id), ty: d.ty, id: s.next + ps.len() })
     }
+    // A guard can update outer locals on either edge. Share each body
+    // with the same parameter order across alternatives and decision paths.
     if !tree.bodies.contains_key(first.arm) {
+      for i in tree.carried {
+        ps = ps.push(ir.Definition { span: tree.at, ty: s.locals[i].ty, id: s.next + ps.len() })
+      }
       tree = Tree { bodies: tree.bodies.insert(first.arm, s.blocks.len()), ..tree }
       s = cfg.block(s, site(cx, a.body), ps)
     }
-    let edge = ir.Edge { target: tree.bodies.get(first.arm).unwrap(), args }
+    let target = tree.bodies.get(first.arm).unwrap()
     if let Some(g) = a.guard {
       let (next, cond) = expr(cx, bind_columns(cx, s, bs), g)?
+      if next.current < 0 {
+        return Ok((next, tree))
+      }
       let dest = next.blocks.len()
       let span = site(cx, g)
+      let edge = cfg.edge(next, target, args, tree.carried)
       let end = cfg.finish(cfg.block(next, span, []), span, Exit.Branch(cond, edge, cfg.plain(dest)))
-      return decision(cx, State { current: dest, locals: initial.locals, ..end }, tree, pending[1..<pending.len()])
+      // A failed guard skips all remaining alternatives of this arm.
+      let rest = pending.iter().filter(fn(row: Row) { row.arm != first.arm }).collect()
+      return decision(cx, State { current: dest, locals: next.locals[0..<initial.locals.len()], ..end }, tree, rest)
     }
     let span = ir.Span { end: site(cx, a.body).end, ..site(cx, a.pattern) }
-    return Ok((cfg.finish(s, span, Exit.Jump(edge)), tree))
+    return Ok((cfg.finish(s, span, Exit.Jump(cfg.edge(s, target, args, tree.carried))), tree))
   }
   let (id, d) = first.tests[0]
   let at = site(cx, id)
   let head = pattern(cx, id)
+  if let ast.Pattern.StrPrefix(text) = head {
+    let tail = cx.arena[id].children[0]
+    let rest = pending[1..<pending.len()]
+    let no = s.blocks.len()
+    let (s, value) = if text == "" { (s, d.id) } else { prefix_test(cx, cfg.block(s, at, []), at, d, text, no)? }
+    let suffix = ir.Definition { id: value, ty: Ty.String, span: site(cx, tail) }
+    let tests = [(tail, suffix)].concat(first.tests[1..<first.tests.len()])
+    let (s, tree) = decision(cx, s, tree, [Row { tests, ..first }].concat(rest))?
+    if text == "" {
+      return Ok((s, tree))
+    }
+    return decision(cx, State { current: no, locals: initial.locals, ..s }, tree, rest)
+  }
   if let ast.Pattern.Lit(l) = head {
     let mut cond = d.id
     let width = if cx.p.table.library {
@@ -1733,12 +1830,16 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       }
       else if d.ty == Ty.Bool {
         if pattern(cx, test) == ast.Pattern.Lit(lexer.Literal.Bool(true)) { yes = yes.push(rest) } else { no = no.push(rest) }
-      } else if pattern(cx, test) == head { yes = yes.push(rest) } else { no = no.push(row) }
+      } else if pattern(cx, test) == head { yes = yes.push(rest) } else {
+        // The literal can also satisfy a later prefix after a failed guard.
+        if let ast.Pattern.StrPrefix(_) = pattern(cx, test) { yes = yes.push(row) }
+        no = no.push(row)
+      }
     }
     let dest = s.blocks.len()
     s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(cond, cfg.plain(dest), cfg.plain(dest + 1)))
     let (end, updated) = decision(cx, State { current: dest, ..s }, tree, yes)?
-    return decision(cx, State { current: dest + 1, ..end }, updated, no)
+    return decision(cx, State { current: dest + 1, locals: initial.locals, ..end }, updated, no)
   }
   let (index, args) = match d.ty { Ty.Adt(i, ts) => (i, ts), _ => return Err(hir.reject(at, "pattern")) }
   match cx.p.table.items[index].shape {
@@ -1788,11 +1889,17 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
           }
           let name = match pattern(cx, test) {
             ast.Pattern.Variant(n) => n.text,
+            ast.Pattern.Record(n, _, _) if n.text.starts_with(".") => n.text,
             ast.Pattern.Constant(n) => n.text,
             _ => return Err(hir.reject(at, "variant pattern")),
           }
           if variant(cx, d.ty, name) != Some(tag) { continue }
-          let children = cx.arena[test].children
+          // An implicit .Tag { ... } first matches the enum, then
+          // applies the very same record pattern to its sole payload.
+          let children = match pattern(cx, test) {
+            ast.Pattern.Record(_, _, _) => [test],
+            _ => cx.arena[test].children,
+          }
           let mut tests: Array[(Int, ir.Definition)] = []
           for i in 0..<children.len() {
             if !used {
@@ -1813,7 +1920,7 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       }
       s = cfg.finish(s, at, Exit.Switch(d.id, cases, fallback))
       for (dest, rows) in targets {
-        let (next, updated) = decision(cx, State { current: dest, ..s }, tree, rows)?
+        let (next, updated) = decision(cx, State { current: dest, locals: initial.locals, ..s }, tree, rows)?
         s = next
         tree = updated
       }
@@ -1828,7 +1935,7 @@ fn arm_span(cx: Context, a: ast.Arm) -> ir.Span {
 
 // String literals use sequential value equality. Nonliteral arms use the
 // usual match binding block, with a wildcard fallback for a failed guard.
-fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arms: Array[ast.Arm], i: Int) -> Out {
+fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arms: Array[ast.Arm], i: Int, subject: ir.Span) -> Out {
   let a = arms[i]
   let at = arm_span(cx, a)
   let pat = site(cx, a.pattern)
@@ -1847,7 +1954,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
         None => (next, eq),
       }
       if !more {
-        return Err(hir.reject(at, "nonexhaustive string match"))
+        return Err(nonexhaustive(subject))
       }
       let yes = next.blocks.len()
       fallback = yes + 1
@@ -1862,10 +1969,14 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
       s = cfg.block(s, body_at, ps)
       if let Some(g) = a.guard {
         if !more {
-          return Err(hir.reject(at, "nonexhaustive string match"))
+          return Err(nonexhaustive(subject))
         }
         let scope = if bind { bind_columns(cx, s, [(a.pattern, col)]) } else { s }
         let (next, cond) = expr(cx, scope, g)?
+        if next.current < 0 {
+          // The guard exited the function. Close the unused body block.
+          return Ok((cfg.finish(State { current: yes, locals: initial.locals, ..next }, body_at, Exit.Unreachable), -1))
+        }
         let no = next.blocks.len()
         fallback = no + 1
         let span = site(cx, g)
@@ -1885,7 +1996,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
     s = cfg.finish(cfg.join(s, at, Some(result), ids), body_at, Exit.Jump(cfg.edge(s, dest, [v], ids)))
   }
   if fallback >= 0 {
-    let (end, value) = string_match(cx, State { current: fallback, locals: initial.locals, ..s }, col, result, arms, i + 1)?
+    let (end, value) = string_match(cx, State { current: fallback, locals: initial.locals, ..s }, col, result, arms, i + 1, subject)?
     s = end
     if s.current >= 0 {
       if dest < 0 {
@@ -1901,30 +2012,68 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
   Ok((cfg.enter(s, dest, ids, 1), s.blocks[dest].params[0].id))
 }
 
+fn flat_strings(cx: Context, arms: Array[ast.Arm]) -> Bool {
+  let mut literal = false
+  for a in arms {
+    match pattern(cx, a.pattern) {
+      ast.Pattern.Lit(lexer.Literal.Text(_)) => { literal = true },
+      ast.Pattern.Wild | ast.Pattern.Bind(_) => (),
+      _ => return false,
+    }
+  }
+  literal
+}
+
+// An empty match is exhaustive only when the subject cannot exist.
+// Stop at recursive declarations, as the interpreter's coverage check does.
+fn uninhabited(cx: Context, ty: Ty, seen: Set[Int]) -> Bool {
+  if ty == Ty.Never {
+    return true
+  }
+  let (index, args) = match ty { Ty.Adt(i, ts) => (i, ts), _ => return false }
+  if seen.contains(index) {
+    return false
+  }
+  let blocked = fn(f: ir.Field) { uninhabited(cx, verify.subst(f.ty, args), seen.insert(index)) }
+  match cx.p.table.items[index].shape {
+    ir.Shape.Record(fields) => fields.iter().any(blocked),
+    ir.Shape.Enum(tags) => tags.iter().all(fn(tag: ir.Variant) { tag.fields.iter().any(blocked) }),
+  }
+}
+
 fn choose(cx: Context, initial: State, id: Int, source: Int, arms: Array[ast.Arm]) -> Out {
   let at = site(cx, id)
   let (start, v) = expr(cx, initial, source)?
   let ty = mono.close(cx.p, inferred(cx, source)?, at)?
+  if arms.is_empty() && uninhabited(cx, ty, Set.new()) {
+    return Ok((cfg.finish(start, at, Exit.Unreachable), -1))
+  }
   let col = ir.Definition { id: v, ty, span: site(cx, source) }
-  if ty == Ty.String && !arms.iter().any(fn(a: ast.Arm) { pattern(cx, a.pattern) == ast.Pattern.Or }) && arms.iter().any(fn(a: ast.Arm) { match pattern(cx, a.pattern) { ast.Pattern.Lit(lexer.Literal.Text(_)) => true, _ => false } }) {
+  let ids = cfg.carried(start)
+  let carried = if arms.iter().any(fn(a: ast.Arm) { a.guard.is_some() }) { ids } else { [] }
+  // Preserve the sequential literal path only for flat string matches.
+  // Prefixes and guards carrying mutable state need the decision tree.
+  if ty == Ty.String && carried.is_empty() && flat_strings(cx, arms) {
     let (s, value) = if start.locals.iter().any(fn(l: Binding) { l.value == v }) {
       let dest = start.blocks.len()
       let end = cfg.finish(cfg.join(start, col.span, Some(ty), []), col.span, Exit.Jump(cfg.edge(start, dest, [v], [])))
       (State { current: dest, ..end }, end.blocks[dest].params[0].id)
     } else { (start, v) }
-    return string_match(cx, s, ir.Definition { id: value, ..col }, mono.close(cx.p, inferred(cx, id)?, at)?, arms, 0)
+    return string_match(cx, s, ir.Definition { id: value, ..col }, mono.close(cx.p, inferred(cx, id)?, at)?, arms, 0, at)
   }
   let mut rows: Array[Row] = []
   for i in 0..<arms.len() { rows = rows.push(Row { arm: i, tests: [(arms[i].pattern, col)], bindings: [] }) }
-  let (end, tree) = decision(cx, start, Tree { arms, bodies: Map.new(), nodes: 0, at }, rows)?
-  let ids = cfg.carried(start)
+  let (end, tree) = decision(cx, start, Tree { carried, arms, bodies: Map.new(), nodes: 0, at }, rows)?
   let mut s = end
   let mut dest = -1
   for i in 0..<arms.len() {
     if let Some(block) = tree.bodies.get(i) {
+      let ps = s.blocks[block].params
+      let count = ps.len() - carried.len()
       let mut locals = start.locals
-      for d in s.blocks[block].params { locals = locals.push(Binding { key: hir.key(d.span), value: d.id, mutable: false, ty: d.ty }) }
-      let (next, value) = expr(cx, State { current: block, locals, ..s }, arms[i].body)?
+      for d in ps[0..<count] { locals = locals.push(Binding { key: hir.key(d.span), value: d.id, mutable: false, ty: d.ty }) }
+      let entry = cfg.enter(State { locals, ..s }, block, carried, count)
+      let (next, value) = expr(cx, entry, arms[i].body)?
       s = State { locals: next.locals[0..<start.locals.len()], cleanups: start.cleanups, ..next }
       if s.current >= 0 {
         if dest < 0 {
@@ -2367,7 +2516,18 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) { expected = cx.p.functions[i].params }
   }
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
-  let fields = if expected.is_empty() { aggregate_fields(cx, k, t, at)? } else { [] }
+  let (record, wrap) = match (k, t) {
+    (ExprKind.Record(ast.RecordKind.Struct, _, n, _), Ty.Adt(index, args)) if n.text.starts_with(".") => {
+      let tag = variant(cx, t, n.text).ok_or(hir.reject(at, "unknown variant"))?
+      let payload = match cx.p.table.items[index].shape {
+        ir.Shape.Enum(items) if items[tag].fields.len() == 1 => verify.subst(items[tag].fields[0].ty, args),
+        _ => return Err(hir.reject(at, "variant payload")),
+      }
+      (payload, Some(tag))
+    },
+    _ => (t, None),
+  }
+  let fields = if expected.is_empty() { aggregate_fields(cx, k, record, at)? } else { [] }
   let validating = match k {
     ExprKind.Record(ast.RecordKind.Struct, _, n, _) => cx.p.functions.iter().any(fn(f: resolve.FnSig) { f.function.signature.name.text == n.text + "@try_from" }),
     _ => false,
@@ -2457,7 +2617,11 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Record(ast.RecordKind.Struct, _, _, names) if names.len() == vs.len() => {
       let mut fields: Array[(Int, Int)] = []
-      for i in 0..<vs.len() { fields = fields.push((field_index(cx, t, names[i], at)?, vs[i])) }
+      for i in 0..<vs.len() { fields = fields.push((field_index(cx, record, names[i], at)?, vs[i])) }
+      if let Some(tag) = wrap {
+        let (s, value) = emit(cx, s, at, record, Op.Record(fields))?
+        return emit(cx, s, at, t, Op.Variant(tag, [value]))
+      }
       if let Ty.Adt(index, _) = t {
         let name = cx.p.table.items[index].item.name
         let constructor = fn(f: resolve.FnSig) { f.decl.file == cx.p.table.items[index].item.span.file && f.function.signature.name.text == name.split("::").last().unwrap() + "@try_from" }
@@ -2689,11 +2853,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
   }
   let mut args: Array[Ty] = []
   for a in job.args {
-    // Nat arguments have already specialized the concrete Tensor axes.
-    args = args.push(match a {
-      types.Ty.TyOther(x) if x.to_int().is_some() => Ty.Int,
-      _ => mono.close(cx.p, a, at)?,
-    })
+    args = args.push(mono.close(cx.p, a, at)?)
   }
   let instance = if args.is_empty() { None } else { Some(ir.Instance { source: job.source, types: args }) }
   Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs))

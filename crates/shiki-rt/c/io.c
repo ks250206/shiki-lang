@@ -172,6 +172,12 @@ static int show(Sink *file, Slot root) {
     }
     Cursor *c = &stack[top];
     Slot v = c->v;
+    // A named variant displays as its synthetic record (ADR 0120).
+    if (v.kind == VARIANT && v.u.len == 1 && v.owner->descriptor &&
+        !strcmp(v.owner->descriptor, "@record")) {
+      c->v = logical_field(v, 0);
+      continue;
+    }
     int width = tree_width(v);
     if (width) {
       if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }

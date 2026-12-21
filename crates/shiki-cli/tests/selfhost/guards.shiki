@@ -1,0 +1,16 @@
+fn main() effects { Console } {
+  let mut n = 0
+  let e = Some("hi")
+  let result = match e {
+    Some("hi" | "h" .. _) if {
+      n += 1
+      false
+    } => 0,
+    Some(s) if {
+      n += 2
+      s == "hi"
+    } => n,
+    _ => 9,
+  }
+  println((result, n))
+}

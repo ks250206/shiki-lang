@@ -48,3 +48,38 @@ Repeat the release test seven times and take the median of its seven reported me
 ## Decision
 
 Enable the narrow fusion rule. With BCE disabled, fusion reduced median compile-and-execute time by 39.7%, removed 555 dump bytes and saved 3072 allocation requests per run. Those requests include VM storage management. They are distinct from the one logical intermediate array. Keep the independently switchable bounds rule for its verified elimination of redundant checks and fixed-array projections. The sum has no fusion candidate, so the two pairs of sum rows are also repeat controls. BCE moved the median by +1.4% in one pair and −4.9% in the other. The ranges overlap and these results do not establish a repeatable sum speedup. Retain safe storage access and defer broader range analysis pending more evidence.
+
+## Native and JIT emission (Issue #607)
+
+Issue [#607](https://github.com/ks250206/shiki-lang/issues/607), Phase 13.1c, 2026-12-21. The Core serialization, Runtime ABI 3, Slot ABI 3 and Computational Provider ABI 1 are unchanged. `compiler/native_clif.shiki` keeps its symbolic plan and does not repeat the analysis.
+
+`native_codegen::generate_internal` recomputes both sets for each function of the final verified program it emits, after AD lowering and every pass, and never reuses IDs from earlier Core. With `bce` disabled both sets are empty. The bridge for the compiler bootstrap and `--save-temps` captures keeps the fixed default policy, as `shiki_emit_v1` verifies those with the default configuration.
+
+Stage 1. `proven_in_bounds` now shares one matcher, `counted_loops`, with the increment proof. For a certified `Index(seq, i)` whose operands are exactly that sequence and counter, the Slots emitter omits the length load, the unsigned comparison, the cold block and its diagnostic site. It keeps the `ptr` base, the stride load, the narrow and wide lanes and the element load. `StrByte`, `View`, `Update`, `Push` and non-scalar element reads keep their checks. The VM's IndexProven is unchanged.
+
+Stage 2. `proven_increments` certifies `CheckedAdd(i, 1)` only when it is a counter argument on a back edge of a counted loop, and the true successor of the guard dominates the block that defines it. Dominance is computed over every edge, unwind handlers included. Every path to that block passes the body after the latest guard for this SSA value of `i`, so `i < len <= Int.MAX` and `i + 1 <= Int.MAX`. The argument does not assume that any addition traps and does not consult the Index proof. Conversely, the Index proof stays sound: an increment either keeps its check or cannot overflow, so the counter never wraps negative. The shape check still covers every incoming edge, so a negative literal or a second back edge passing `i - 1` rejects the loop. An increment in the header before the guard, or in a latch also reached from the false edge, keeps `sadd_overflow` and `SHK-R001`. A proven increment is emitted as `iadd`.
+
+`Generated` counts emitted elisions separately from proof IDs. `jit::Jit::elided_checks` exposes them. `tests/native_bce.rs` in `shiki-interpreter` compares the opcode histogram of the hot CLIF body, excluding comments, value aliases, the preamble and cold blocks, between default and `bce`. Each omitted bounds check removes exactly one length Slot address (`iconst`, `iadd`), one `load`, one `icmp uge`, one `brif` and one cold block. Each increment replaces `sadd_overflow` and `brif` with `iadd`. The arrays and nonzero-base slices of lengths 0, 1 and 4 each remove two bounds checks and two increments. Small Core fixtures cover `Int.MAX`, inclusive bounds, negative starts, a step of two, a header increment, an unguarded latch, a decrementing back edge, an unwind edge into the header and a `StrByte` beside a proven `Index`. The `shiki-cli` test of the same name runs the legacy evaluator, `run --target jit` and a built executable in both modes and compares exit status, stdout and stderr, including `defer` output and the `SHK-R001` and `SHK-R007` spans. WasmGC and Core JS are outside these completion criteria.
+
+```sh
+cargo test -p shiki-interpreter --test native_bce -- --test-threads=1
+cargo test -p shiki-cli --test native_bce -- --test-threads=1
+```
+
+### Measurement
+
+Apple M4 Max, macOS 27.2.1, aarch64-apple-darwin, rustc 1.100.0, shared with other builds at a load average of 4–5. A debug `shiki` built the executables with `--pipeline core`. The generated code does not depend on the CLI profile. `sum(a)` adds the 1,000,000 elements of an array 300 times, and the slice variant sums `a.view(1, a.len())`. Times are the mean and standard deviation of `hyperfine -N --warmup 3 --runs 21`, which ran the four executables in table order. Each executable printed 899999100.
+
+| Input | `SHIKI_OPT_DISABLE` | Bounds removed | Increments removed | Object bytes | `shiki_fn_0` instructions | Wall time (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| array sum | `bce` | 0 | 0 | 6696 | 161 | 537.4 ± 1.7 |
+| array sum | none | 1 | 1 | 6432 | 133 | 538.1 ± 2.4 |
+| slice sum | `bce` | 0 | 0 | 7288 | 161 | 563.7 ± 18.6 |
+| slice sum | none | 1 | 1 | 7024 | 133 | 549.9 ± 1.9 |
+
+The executed path of one iteration falls from 30 to 23 arm64 instructions: `ldr`, `cmp` and `b.hs` for the bounds check, and `mov`, `adds`, `cset`, `tst` and `b.ne` for the increment, which becomes `add`. The wall times do not differ beyond noise. The loop still calls `shiki_rt_poll` on every back edge and dispatches on the lane stride, and the removed branches were always predicted. The `run --target jit` timings, which include lowering and compilation in the debug CLI, were 1.108 s and 1.129 s for the array and 1.134 s and 1.099 s for the slice, with `bce` disabled and enabled respectively.
+
+### Decision
+
+Enable both elisions with `bounds-check-elim`. They remove verified code and cold metadata without a measurable time change at this size. Range facts for other bounds, `while` loops whose counter is not the first header parameter, `Update`, and amortizing the back-edge poll remain outside this change.
+

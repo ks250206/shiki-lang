@@ -243,8 +243,10 @@ fn op(s: &str) -> Op {
     }
 }
 fn exit(s: &str) -> Exit {
-    if s == "resume" {
-        return Exit::Resume;
+    match s {
+        "resume" => return Exit::Resume,
+        "unreachable" => return Exit::Unreachable,
+        _ => {}
     }
     let (k, x) = s.split_once(' ').unwrap();
     match k {

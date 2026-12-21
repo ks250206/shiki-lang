@@ -68,6 +68,7 @@ NEGATIVE = {
     "SHK-I003": "import a\nfn main() {}",
 }
 EMIT = {"emit-js": ["case.shiki", "out.mjs", "0"], "emit-wasmgc": [], "emit-wasi": []}
+STAGE2_ARTIFACTS = ("core.json", "target", "program.o", "runtime.c", "compiler_host.c")
 
 
 def require(condition, detail):
@@ -243,6 +244,31 @@ def keep_stage2_inputs(artifacts, destination):
         shutil.copy2(artifacts / name, destination / name)
 
 
+def rust_host():
+    line = next(
+        (s for s in subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
+         if s.startswith("host: ")),
+        None,
+    )
+    require(line is not None, "rustc -vV did not report a host triple")
+    return line.removeprefix("host: ")
+
+
+def keep_stage2_artifacts(artifacts, destination, host=None):
+    """Export the complete Stage 2 bundle consumed by candidate.py packaging."""
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in STAGE2_ARTIFACTS:
+        source = artifacts / name
+        require(
+            source.is_file() and source.stat().st_size > 0,
+            f"missing or empty Stage 2 artifact: {name}",
+        )
+        shutil.copy2(source, destination / name)
+    host = rust_host() if host is None else host
+    require(host, "missing rustc host triple")
+    (destination / "host").write_text(host, encoding="utf-8")
+
+
 def keep_stage2_standalone(binary, library, destination):
     """Export the verified standalone Stage 2 executable and its sibling bridge."""
     destination.mkdir(parents=True, exist_ok=True)
@@ -253,7 +279,13 @@ def keep_stage2_standalone(binary, library, destination):
 
 
 def bootstrap(
-    work, release, report, keep_stage1, keep_stage2=None, keep_standalone=None
+    work,
+    release,
+    report,
+    keep_stage1,
+    keep_stage2=None,
+    keep_standalone=None,
+    keep_artifacts=None,
 ):
     report["sources"] = compiler_sources()
     stages = report["stages"]
@@ -366,6 +398,8 @@ def bootstrap(
         shutil.copy2(binaries[1], keep_stage1)
     if keep_stage2:
         keep_stage2_inputs(roots[0] / "artifacts", keep_stage2)
+    if keep_artifacts:
+        keep_stage2_artifacts(roots[0] / "artifacts", keep_artifacts)
     if keep_standalone:
         keep_stage2_standalone(binaries[2], lib, keep_standalone)
 
@@ -383,6 +417,11 @@ def main():
         "--keep-stage2-standalone",
         type=Path,
         help="copy verified standalone Stage 2 binary and bridge library",
+    )
+    parser.add_argument(
+        "--keep-stage2-artifacts",
+        type=Path,
+        help="export the complete verified Stage 2 bundle for packaging",
     )
     parser.add_argument("--release", action="store_true")
     parser.add_argument(
@@ -402,6 +441,8 @@ def main():
         args.keep_stage2 = args.keep_stage2.resolve()
     if args.keep_stage2_standalone:
         args.keep_stage2_standalone = args.keep_stage2_standalone.resolve()
+    if args.keep_stage2_artifacts:
+        args.keep_stage2_artifacts = args.keep_stage2_artifacts.resolve()
     os.chdir(ROOT)
     args.report.parent.mkdir(parents=True, exist_ok=True)
     report = {
@@ -423,6 +464,7 @@ def main():
                 args.keep_stage1,
                 args.keep_stage2,
                 args.keep_stage2_standalone,
+                args.keep_stage2_artifacts,
             )
         except (
             OSError,

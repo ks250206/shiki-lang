@@ -1667,7 +1667,7 @@ fn dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
 /// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm", over
 /// a graph whose node 0 is the entry and whose successors are in range.
 /// Entry is its own immediate dominator; unreachable nodes get None.
-fn dominators_of(succ: &[Vec<usize>]) -> Vec<Option<usize>> {
+pub(in crate::ir) fn dominators_of(succ: &[Vec<usize>]) -> Vec<Option<usize>> {
     let n = succ.len();
     if n == 0 {
         return Vec::new();

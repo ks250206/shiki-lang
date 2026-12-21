@@ -99,6 +99,25 @@ fn passing_and_failing_tests_match_the_evaluator() {
 }
 
 #[test]
+fn aggregate_comparisons_keep_both_operands_on_the_failure_edge() {
+    let cases = tests(
+        r#"
+        enum State { Empty, Full(Array[Int]) }
+        struct Row { name: String, state: State }
+        fn row(n: Int) -> Row { Row { name: "雪", state: State.Full([n]) } }
+        @test fn same() { assert [row(1)] == [row(1)] }
+        @test fn different() { assert [row(1)] == [row(2)] }
+        @test fn negated() { assert [row(1)] != [row(1)] }
+        @test fn ordered() { assert "雪" < "a" }
+    "#,
+    );
+    assert!(cases[0].1.is_ok());
+    for (_, result) in &cases[1..] {
+        assert_eq!(result.as_ref().unwrap_err().code, "SHK-R003");
+    }
+}
+
+#[test]
 fn main_runs_and_traps_like_the_evaluator() {
     let src = format!("{CHOOSE}fn main() {{ let r = choose(true, Int.MAX, 1) }}\r\n");
     let ast = parse(&src).unwrap();
