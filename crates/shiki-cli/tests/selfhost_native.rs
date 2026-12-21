@@ -2,6 +2,8 @@
 #![cfg(not(target_family = "wasm"))]
 use object::{Object, ObjectSymbol};
 use shiki_interpreter::{ir, native_abi, native_codegen};
+#[path = "selfhost/assertions.rs"]
+mod assertions;
 #[path = "selfhost/math_bits.rs"]
 mod math_bits;
 #[path = "selfhost/stage1.rs"]
@@ -239,6 +241,7 @@ fn bootstrap() {
     let stage = dir.join("stage1.exe");
     stage1::build(&stage);
     numeric_builtins(dir, &stage);
+    assertions::compare(dir, &stage, false);
     persistent_trees(dir, &stage);
     let fails = |args: &[&str], expected: &str| {
         let output = Command::new(&stage)

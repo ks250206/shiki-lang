@@ -62,7 +62,18 @@ pub fn lower_checked_to_core_with(
     // codecs. Only queue those helpers if a user root actually calls them.
     // Plot uses these types transitively through Image. Its publication
     // adapters and optional codecs must not become implicit program roots.
-    if crate::bytes::has_user_values(checked)
+    // The full collection prelude for native Map assertions also contains
+    // unrelated helpers (e.g. scientific formatting) outside Native Core.
+    let native_prelude = extensions.tests && {
+        let helper = prelude::function("assertion_message");
+        checked
+            .program
+            .functions
+            .iter()
+            .any(|f| f.name.text == helper)
+    };
+    if native_prelude
+        || crate::bytes::has_user_values(checked)
         || checked
             .program
             .structs
@@ -1870,6 +1881,21 @@ impl<'a> Builder<'a, '_> {
                     S::Let(pat, init),
                 )
             }
+            // Aggregate equality and ordering lower to value.eq / value.cmp.
+            // Keep the original operands in scope across the failure edge,
+            // before the comparison is rewritten to Bool or Int operations.
+            Assert(e)
+                if self.extensions.tests
+                    && let ast::ExprKind::Binary(op, lhs, _) = &e.kind
+                    && crate::value::is_comparison(op)
+                    && !matches!(
+                        self.checked.type_at(lhs.span),
+                        Some(Ty::Int | Ty::Unit | Ty::Bool | Ty::F64)
+                    )
+                    && self.checked.rewrite(e).is_none() =>
+            {
+                (e.span, S::Eval(self.assertion(e, scope)?))
+            }
             Assert(e) if self.extensions.tests && !self.checked.ghost_clause(e) => {
                 let condition = self.expr(e, scope)?;
                 if condition.ty != IrTy::Bool {
@@ -1881,6 +1907,59 @@ impl<'a> Builder<'a, '_> {
             Assert(e) => return Err(unsupported(e.span, "assert")),
         };
         Ok(hir::Statement { span, kind })
+    }
+
+    // Same character limit as prelude.preview. Bind the rendered text once
+    // on the cold edge and slice at a Unicode scalar boundary.
+    fn assertion_preview(&mut self, span: Span, parent: ScopeId, value: Expr) -> Expr {
+        use seq::SeqOp as Q;
+        let scope = self.child_scope(parent, span);
+        let id = self.frame.locals.bind(hir::Local {
+            item: synthetic("$preview"),
+            ty: IrTy::String,
+            scope,
+            local: false,
+            affine: false,
+            mutable: false,
+        });
+        let string = |kind| Expr::new(span, IrTy::String, kind);
+        let int = |n| Expr::new(span, IrTy::Int, H::Literal(Literal::Int(n)));
+        let read = || string(H::Read(id));
+        let cap = || int(crate::value::ASSERTION_PREVIEW as i64);
+        let bind = hir::Statement {
+            span,
+            kind: hir::StatementKind::Let(
+                hir::Pattern {
+                    span,
+                    ty: IrTy::String,
+                    kind: hir::PatternKind::Bind(id),
+                },
+                string(H::Intrinsic(N::ValueText, vec![value])),
+            ),
+        };
+        let len = Expr::new(span, IrTy::Int, H::Seq(Q::Length, vec![read()]));
+        let cut = Expr::new(
+            span,
+            IrTy::Bool,
+            H::Binary(
+                hir::BinaryOp::Compare(core::Compare::Gt),
+                Box::new(len),
+                Box::new(cap()),
+            ),
+        );
+        let head = Expr::new(
+            span,
+            IrTy::StrView,
+            H::Seq(Q::View, vec![read(), int(0), cap()]),
+        );
+        let head = string(H::Seq(Q::Own, vec![head]));
+        let short = string(H::Seq(Q::Concat, vec![head, string(H::Text("...".into()))]));
+        let preview = string(H::If {
+            condition: Box::new(cut),
+            then_: Box::new(short),
+            else_: Box::new(read()),
+        });
+        string(H::Block(scope, vec![bind], Box::new(preview)))
     }
 
     /// `assert test`: Unit, or a trap `SHK-R003` with the evaluator's text;
@@ -1897,11 +1976,6 @@ impl<'a> Builder<'a, '_> {
             && crate::value::is_comparison(op)
             && self.checked.rewrite(test).is_none()
         {
-            let message = self
-                .prelude
-                .get("assertion_message")
-                .copied()
-                .ok_or(unsupported(span, "assert"))?;
             let outer = self.child_scope(scope, span);
             let left = self.expr(l, scope)?;
             let right = self.expr(r, scope)?;
@@ -1934,9 +2008,23 @@ impl<'a> Builder<'a, '_> {
                 |this: &Self, k: usize| this.made(span, reads[k].1.clone(), H::Read(reads[k].0));
             let condition = self.binary(op, read(self, 0), read(self, 1), span)?;
             let condition = self.made(span, IrTy::Bool, condition);
-            let operands = vec![text(op), read(self, 0), read(self, 1)];
-            let message = self.prelude_typed(span, message, operands, &IrTy::String, outer)?;
-            let message = self.made(span, IrTy::String, message);
+            let message = if let Some(&message) = self.prelude.get("assertion_message") {
+                let operands = vec![text(op), read(self, 0), read(self, 1)];
+                let message = self.prelude_typed(span, message, operands, &IrTy::String, outer)?;
+                self.made(span, IrTy::String, message)
+            } else {
+                // Standalone native HIR need not link the collection prelude.
+                let prefix = text(&format!(
+                    "SHK-R003 assertion failed: left {op} right; left: "
+                ));
+                let left = self.assertion_preview(span, outer, read(self, 0));
+                let right = self.assertion_preview(span, outer, read(self, 1));
+                [left, text(", right: "), right]
+                    .into_iter()
+                    .fold(prefix, |a, b| {
+                        Expr::new(span, IrTy::String, H::Seq(seq::SeqOp::Concat, vec![a, b]))
+                    })
+            };
             let fail = Expr::new(span, IrTy::Never, H::Trap(Box::new(message)));
             let check = H::If {
                 condition: Box::new(condition),

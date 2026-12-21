@@ -330,10 +330,10 @@ fn assertion(cx: Context, initial: State, id: Int) -> Result[State, Problem] {
   } else {
     let (start, symbol) = cfg.emit(failure, at, Ty.String, Op.Text(op))
     let args = [types.Ty.TyString, inferred(cx, c[0])?, inferred(cx, c[1])?]
-    let mut source = 0
-    while source < cx.p.roots && cx.p.functions[source].name != hir.PRELUDE + ".assertion_message" { source += 1 }
-    if source == cx.p.roots {
-      return Err(hir.reject(at, "assert"))
+    let prefix = if cx.p.table.native_user { "<prelude>" } else { hir.PRELUDE }
+    let source = cx.p.by_name.get(prefix + ".assertion_message").unwrap_or(-1)
+    if source < 0 {
+      return Err(hir.reject(at, "prelude assertion_message"))
     }
     let (jobs, index) = mono.request(start.jobs, source, cx.p.functions[source], args, types.Ty.TyString, at)?
     emit(cx, State { jobs, ..start }, at, Ty.String, Op.Call(ir.Callee.Direct(index), [symbol].concat(values), ir.pure()))?
@@ -710,7 +710,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Ok(State { locals, ..s })
     },
     Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
-    Statement.Assert if cx.p.g.modules.last().unwrap().path == hir.PRELUDE => assertion(cx, s, c[0]),
+    Statement.Assert if cx.p.table.native_user || cx.p.g.modules.last().unwrap().path == hir.PRELUDE => assertion(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, _) = expr(cx, s, c[0])?

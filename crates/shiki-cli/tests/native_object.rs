@@ -1235,3 +1235,12 @@ fn unary_math_and_order_stay_on_core() {
         "{trace}"
     );
 }
+
+#[path = "selfhost/assertions.rs"]
+mod assertions;
+
+#[test]
+fn aggregate_assertions_stay_on_core() {
+    let tmp = tempfile::tempdir().unwrap();
+    assertions::compare(tmp.path(), Path::new(CLI), true);
+}

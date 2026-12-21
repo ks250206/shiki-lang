@@ -2194,6 +2194,7 @@ fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
 // modules. Watch compares disk bytes, and the LSP publishes original spans.
 #[derive(Default)]
 struct LoadReport {
+    native: bool,
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
@@ -2313,7 +2314,20 @@ fn load_snapshot(
     // `--target wasm-gc` links its prelude as a hidden module (ADR 0288).
     use shiki_interpreter::bytes as octets;
     let dense = inputs.iter().any(|(_, s)| octets::used(s));
-    let prelude = prelude || dense;
+    // Map is a hidden prelude type in Core. Its constructor and the
+    // assertion can be in different source files. Ignore comments and text.
+    let mentions = |word: &str| {
+        inputs.iter().any(|(_, s)| {
+            s.contains(word)
+                && shiki_syntax::lex_recovering(s)
+                    .0
+                    .iter()
+                    .any(|t| t.text(s) == word)
+        })
+    };
+    let prelude = prelude
+        || dense
+        || (report.as_ref().is_some_and(|r| r.native) && mentions("assert") && mentions("Map"));
     let mut extra = project.extra.clone();
     if dense && !modules.contains_key(&(0, octets::MODULE.to_owned())) {
         extra.push(octets::MODULE.into());
@@ -2462,6 +2476,8 @@ fn execute(
     let wasm_package =
         matches!(cmd, "build" | "run") && matches!(target, Some("wasm" | "wasm-gc") | None);
     let mut diagnostics = LoadReport {
+        native: matches!(target, Some("native" | "jit"))
+            && pipeline::requested() != pipeline::Requested::Legacy,
         library: library.then(Vec::new),
         ..Default::default()
     };
