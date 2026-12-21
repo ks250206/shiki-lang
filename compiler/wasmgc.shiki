@@ -1408,7 +1408,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let mut id = b.x.named.get("decimal_parser").unwrap_or(-1)
         if id < 0 {
           let (x, sig) = add_type(b.x, func_type([value_of(b.t, ir.Ty.String)], [Val.F64]))
-          let (next, index) = add_helper(x, sig, [(8, Val.I32), (1, Val.F64)], decimal_parser(index_of(b.t, ir.Ty.String)))
+          let (next, index) = add_helper(x, sig, [(8, Val.I32), (1, Val.F64), (1, Val.I64), (1, Val.I32)], decimal_parser(index_of(b.t, ir.Ty.String)))
           id = index
           b = Body { x: Extra { named: next.named.insert("decimal_parser", id), ..next }, ..b }
         }
@@ -3477,8 +3477,9 @@ fn wasi_print(offset: Int) -> Array[Int] {
   let hex = fn(shift: Int) -> Array[Int] {
     flat([c, i32c(shift), [0x76], i32c(15), I32_AND, ltee(4), i32c(87), i32c(48), raw_get(4), i32c(10), I32_GE_U, [0x1b], I32_ADD, call(8 + offset)])
   }
-  let control = flat([c, i32c(32), I32_LT_U, c, i32c(127), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\u{"), c, i32c(16), I32_GE_U, IF, hex(4), END, hex(0), literal_bytes(offset, "}")])
-  let byte = flat([word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, c, i32c(0), I32_EQ, IF, literal_bytes(offset, "\\0"), RETURN, END, control, RETURN, END, END, c, call(8 + offset)])
+  let json_ctrl = flat([c, i32c(8), I32_EQ, IF, literal_bytes(offset, "\\b"), RETURN, END, c, i32c(12), I32_EQ, IF, literal_bytes(offset, "\\f"), RETURN, END, c, i32c(32), I32_LT_U, IF, literal_bytes(offset, "\\u00"), hex(4), hex(0), RETURN, END])
+  let debug_ctrl = flat([c, i32c(0), I32_EQ, IF, literal_bytes(offset, "\\0"), RETURN, END, c, i32c(32), I32_LT_U, c, i32c(127), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\u{"), c, i32c(16), I32_GE_U, IF, hex(4), END, hex(0), literal_bytes(offset, "}"), RETURN, END])
+  let byte = flat([word(32), IF, c, i32c(34), I32_EQ, c, i32c(92), I32_EQ, I32_OR, IF, literal_bytes(offset, "\\"), END, c, i32c(10), I32_EQ, IF, literal_bytes(offset, "\\n"), RETURN, END, c, i32c(13), I32_EQ, IF, literal_bytes(offset, "\\r"), RETURN, END, c, i32c(9), I32_EQ, IF, literal_bytes(offset, "\\t"), RETURN, END, word(32), i32c(2), I32_EQ, IF, json_ctrl, ELSE, debug_ctrl, END, END, c, call(8 + offset)])
   let flush = flat([mode, IF, literal_bytes(offset, "\n"), END, i32c(1), mode, i32c(2), I32_EQ, I32_ADD, call(10 + offset)])
   let cases = [flat([v, call(9 + offset)]), flat([c, IF, literal_bytes(offset, "true"), ELSE, literal_bytes(offset, "false"), END]), literal_bytes(offset, "()"), byte, quoted.concat(assign_word(32, 0)), flush, flat([quoted, i32c(32), mode, STORE32]), flat([v, [0xbf], mode, call(12 + offset)]), utf.concat(quote), assign_word(16, 128)]
   for (k, body) in cases.iter().enumerate() {
@@ -4136,13 +4137,16 @@ fn decimal_parser(t: Int) -> Array[Int] {
   let dot = raw_get(5)
   let exp = raw_get(6)
   let n = raw_get(9)
+  let m = raw_get(10)
+  let wide = raw_get(11)
   let bad = flat([double(9221120237041090560), RETURN])
   let step = flat([j, i32c(1), I32_ADD, lset(1)])
   let done = flat([j, s, ARRAY_LEN, I32_GE_U])
   let read_byte = flat([s, j, array_get_u(t), lset(2)])
   let sign = flat([done, IF, bad, END, read_byte, c, i32c(45), I32_EQ, ltee(7), c, i32c(43), I32_EQ, I32_OR, IF, step, END])
   let digit = flat([c, i32c(48), I32_SUB, ltee(2), i32c(9), I32_GT_U, IF, bad, END])
-  let mantissa = flat([sign, raw_get(7), lset(8), BLOCK, LOOP, done, br_if(1), read_byte, c, i32c(32), I32_OR, i32c(101), I32_EQ, br_if(1), step, c, i32c(46), I32_EQ, IF, dot, IF, bad, END, i32c(1), lset(5), br(1), END, digit, i32c(1), lset(4), n, fp(10.0), [0xa2], c, [0xb7, 0xa0], lset(9), scale, dot, I32_SUB, lset(3), br(0), END, END, digits, I32_EQZ, IF, bad, END])
+  let accum = flat([wide, IF, n, fp(10.0), [0xa2], c, [0xb7, 0xa0], lset(9), ELSE, m, i64c(1844674407370955160), I64_GT_U, IF, m, [0xba], fp(10.0), [0xa2], c, [0xb7, 0xa0], lset(9), i32c(1), lset(11), ELSE, m, i64c(10), I64_MUL, c, I64_EXTEND_U, I64_ADD, lset(10), END, END])
+  let mantissa = flat([sign, raw_get(7), lset(8), BLOCK, LOOP, done, br_if(1), read_byte, c, i32c(32), I32_OR, i32c(101), I32_EQ, br_if(1), step, c, i32c(46), I32_EQ, IF, dot, IF, bad, END, i32c(1), lset(5), br(1), END, digit, i32c(1), lset(4), accum, scale, dot, I32_SUB, lset(3), br(0), END, END, digits, I32_EQZ, IF, bad, END, wide, I32_EQZ, IF, m, [0xba], lset(9), END])
   let exponent = flat([done, I32_EQZ, IF, step, sign, done, IF, bad, END, LOOP, read_byte, digit, exp, i32c(10000), I32_LT_U, IF, exp, i32c(10), [0x6c], c, I32_ADD, lset(6), END, step, done, I32_EQZ, br_if(0), END, scale, i32c(0), exp, I32_SUB, exp, raw_get(7), [0x1b], I32_ADD, lset(3), END])
   let apply_scale = flat([LOOP, scale, i32c(0), [0x4a], IF, n, fp(10.0), [0xa2], lset(9), scale, i32c(1), I32_SUB, lset(3), br(1), END, scale, i32c(0), [0x48], IF, n, fp(10.0), [0xa3], lset(9), scale, i32c(1), I32_ADD, lset(3), br(1), END, END, n, [0x9a], n, raw_get(8), [0x1b], END])
   flat([mantissa, exponent, apply_scale])
@@ -4154,7 +4158,7 @@ fn diagnostic_value(offset: Int, string: Int, msg: String, structured: Bool) -> 
   if msg == "computed" {
     let mut out = flat([i32c(12), i32c(9), i32c(0), gget(0), ARRAY_LEN, i32c(9), I32_GE_U, [0x1b], STORE32, BLOCK, LOOP, word(12), gget(0), ARRAY_LEN, I32_GE_U, br_if(1)])
     if structured {
-      out = out.concat(flat([assign_word(32, 1), i32c(0), i32c(3), gget(0), word(12), array_get_u(string), I64_EXTEND_U, call(6 + offset)]))
+      out = out.concat(flat([assign_word(32, 2), i32c(0), i32c(3), gget(0), word(12), array_get_u(string), I64_EXTEND_U, call(6 + offset)]))
     } else {
       out = out.concat(flat([gget(0), word(12), array_get_u(string), call(8 + offset)]))
     }
