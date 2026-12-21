@@ -358,6 +358,11 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     success(build_to(&["--emit", "obj"], "auto", true, "nat.o"));
     event("auto", "core");
 
+    parity(
+        include_str!("selfhost/coalesce.shiki"),
+        "left\nSome(3)\nleft\nrhs\nSome(7)\nnested\nNone\nnested\nSome(4)\nnested\nrhs\nSome(7)\nSome(None)\n",
+    );
+
     // Runner validation can fail after the host has accepted a handoff.
     fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Tcp.connect("127.0.0.1:1") }"#).unwrap();
     let denied = build_to(&explain, "auto", true, "failed.exe");

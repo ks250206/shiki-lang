@@ -385,7 +385,10 @@ fn run() -> Int requires valid(0) { 1 }
     for (source, dep) in cases {
         driver.push_str(&format!("  print(lower.describe([(\"@\", {source:?}), (\"math\", {dep:?})]))\n  println(\"--\")\n"));
     }
-    let specialized = [include_str!("selfhost/nat.shiki")];
+    let specialized = [
+        include_str!("selfhost/nat.shiki"),
+        include_str!("selfhost/coalesce.shiki"),
+    ];
     for source in specialized
         .into_iter()
         .chain(extensions.map(|(source, _)| source))
@@ -419,7 +422,9 @@ fn run() -> Int requires valid(0) { 1 }
         "{rejection}"
     );
     let (specialized, extra) = dumps[cases.len()..].split_at(specialized.len());
-    let [nat] = specialized else { unreachable!() };
+    let [nat, coalesce] = specialized else {
+        unreachable!()
+    };
     let verified = |text: &str| {
         assert!(!text.starts_with('!'), "{text}");
         let p = read::read(text);
@@ -441,6 +446,33 @@ fn run() -> Int requires valid(0) { 1 }
         })
         .collect::<Vec<_>>();
     assert_eq!(dims, [vec![1, 2], vec![2, 1]]);
+    let mut preserved = 0;
+    let mut unwrapped = 0;
+    for b in &verified(coalesce)
+        .functions
+        .iter()
+        .find(|f| f.signature.item.name == "main")
+        .unwrap()
+        .blocks
+    {
+        if let ir::core::Exit::Switch {
+            value,
+            cases,
+            default,
+        } = &b.terminator.as_ref().unwrap().kind
+        {
+            if let Some(edge) = default {
+                assert_eq!(cases.len(), 1);
+                assert_eq!(cases[0].variant.0, 0);
+                assert_eq!(edge.args, [*value]);
+                preserved += 1;
+            } else {
+                assert_eq!(cases.len(), 2);
+                unwrapped += 1;
+            }
+        }
+    }
+    assert_eq!((preserved, unwrapped), (2, 3));
     for ((source, want), text) in extensions.into_iter().zip(extra) {
         let ast = shiki_syntax::parse(source).unwrap();
         let checked = shiki_interpreter::check(&ast).unwrap();

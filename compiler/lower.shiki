@@ -748,6 +748,11 @@ fn short_circuit(cx: Context, s: State, at: ir.Span, cond: Int, rhs: Int, logic:
     // Switch supplies the Some payload as the first join parameter.
     let some = cfg.edge(s, dest, [], ids)
     Exit.Switch(cond, [ir.SwitchCase { variant: 0, edge: run }, ir.SwitchCase { variant: 1, edge: some }], None)
+  } else if logic == "??option" {
+    // A default edge has no implicit payload. Carry the whole Some to
+    // the join and evaluate the fallback only on the explicit None edge.
+    let some = cfg.edge(s, dest, [cond], ids)
+    Exit.Switch(cond, [ir.SwitchCase { variant: 0, edge: run }], Some(some))
   } else {
     let decided = cfg.edge(s, dest, [cond], ids)
     if logic == "&&" { Exit.Branch(cond, run, decided) } else { Exit.Branch(cond, decided, run) }
@@ -766,10 +771,15 @@ fn branch(cx: Context, s: State, id: Int, c: Array[Int], logic: String) -> Out {
   }
   if logic == "??" {
     let result = inferred(cx, id)?
-    if inferred(cx, c[0])? != types.Ty.TyOption(result) {
-      return Err(hir.reject(at, "option-preserving ??"))
+    // Option[Option[T]] ?? Option[T] unwraps exactly one layer. An
+    // Option result alone does not tell us which edge to generate.
+    let left = inferred(cx, c[0])?
+    let mode = match left {
+      types.Ty.TyOption(item) if item == result => logic,
+      types.Ty.TyOption(_) if left == result => "??option",
+      _ => return Err(hir.reject(at, "coalescing types")),
     }
-    return short_circuit(cx, s, at, cond, c[1], logic, mono.close(cx.p, result, at)?)
+    return short_circuit(cx, s, at, cond, c[1], mode, mono.close(cx.p, result, at)?)
   }
   if logic != "" {
     return short_circuit(cx, s, at, cond, c[1], logic, Ty.Bool)
