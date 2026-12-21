@@ -209,6 +209,10 @@ python3 -B scripts/test_stage2_native.py
 - `--compare 前回.json` は双方の直接実行で入力、出力、CPU、設定、予熱、RSS
   の計測方法が一致する場合だけ、中央値・ピーク RSS・実行ファイルサイズの差
   （今回 − 前回）を出す。不一致の項目は `incompatible` として記録する。
+  CI はローカルの Ryzen 環境と CPU が異なり、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`
+  を指定する。定期計測の比較元には、直前に成功した main の CI 成果物
+  `shiki-native-baseline` 内の `native-baseline.json` を使う。取得できない場合は
+  今回の計測結果のみを保存する。
 - `build` は CLI 起動からリンク終了まで。空の専用キャッシュから始める cold と、
   同じディレクトリで再ビルドする warm を分け、キャッシュの記録を残す。
   OS のページキャッシュは消去しない。`selfhost_bootstrap.py` の
@@ -218,8 +222,10 @@ python3 -B scripts/test_stage2_native.py
 - 単位は ns、バイト、回。`startup` は親の起動要求から子での main 呼び出し直前、
   `execution` は `shiki_program_main` のみ、`process` は終了待ちまで。
   時計の基準が合わない場合の起動時間は null。実行時間には明示的な出力と解放を含む。
-  Linux の時間測定は main 終了直後の `/proc/self/status` の VmHWM を使う。
-  `wait4` の値は子プロセス単位で、exec 前の親のメモリも含み得る。取得不能なら null。
+  実行時の `peakRssBytes` は timing のみで記録する。Linux では main 終了直後の
+  `/proc/self/status` の VmHWM を使い、取得不能なら null とする。
+  `wait4` は exec 前の親のメモリも含み得るため、Linux ではビルドの
+  `build.peakRssBytes` と自己ビルドの計測に限って使う。
   既存の `bench_arrays.py` の `nativeMedianNs` は引き続き起動込みの auto 経路。
 
 ### カウンタの意味
@@ -240,7 +246,8 @@ python3 -B scripts/test_stage2_native.py
   `retain_count/release_count` は所有オブジェクトの参照操作。子の解放も含む。
 - Slots のフレームなし呼び出し率は `frameless_count` を
   `frameless_count + frame_count - worker_count` で割る（ワーカーの仮の親を除く）。
-  Slots 自体を使わない場合は null。`opcode_count` は `shiki_rt_value` 呼び出し、
+  分母となる呼び出し回数が 0 の場合、`framelessRate` は null。
+  `opcode_count` は `shiki_rt_value` 呼び出し、
   `sync_count/reload_count` は実行したスカラーの書き戻し・再読込を数える。
   Stage 2 の `folded_checks` は境界検査除去パスで実際に消した Index 命令数。
   範囲の証明だけでは加算しない。`vector_checks_elided` は一括ガードを通って実行した

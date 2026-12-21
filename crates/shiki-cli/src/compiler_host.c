@@ -1,5 +1,9 @@
 // Compiled only for the explicit compiler-bootstrap profile. The private
 // frame layout is defined in the staged runtime of the same compiler.
+// Match c_runtime_source before the first system header.
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif

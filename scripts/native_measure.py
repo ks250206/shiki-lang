@@ -151,6 +151,9 @@ def build(cli, source, expected, folder, requested, cache, purpose, host):
                instrumented=purpose == "counts",
                warmup=0, samples=[], peakRssBytes=None, execution=summary([]),
                process=summary([]), startup=summary([]))
+    # The build's wait4 value belongs to the build only. For the executable
+    # we require an in-image measurement on Linux (wait4 can include Python).
+    row["rssSource"] = None
     row["cacheHits"] = sum(line.startswith("shiki cache hit ") for line in row["cacheEvents"])
     if row["actualRoute"] == "core":
         row["buildConfig"] = dict(craneliftOptLevel=env.get("SHIKI_CRANELIFT_OPT_LEVEL", "speed"),
@@ -166,7 +169,8 @@ def execute(row, exe, expected, *, warmup=False, timeout=None):
         env["SHIKI_NATIVE_COUNTS"] = "full"
     elif purpose == "timing":
         env["SHIKI_NATIVE_TIMINGS"] = "1"
-    result, start, wall, rss = observed([exe], env, timeout)
+    result, start, wall, wait_rss = observed([exe], env, timeout)
+    rss = None
     output = result.stdout.replace(b"\r\n", b"\n")
     row["outputSha256"] = digest(output)
     if result.returncode or output != expected:
@@ -197,9 +201,12 @@ def execute(row, exe, expected, *, warmup=False, timeout=None):
                 row["framelessRate"] = values["frameless_count"] / calls if calls else None
                 row["counts"] = values
             else:
-                if values.get("image_peak_bytes"):
+                if values.get("image_peak_bytes", 0) > 0:
                     rss = values["image_peak_bytes"]
                     row["rssSource"] = "VmHWM"
+                elif sys.platform != "linux" and wait_rss is not None:
+                    rss = wait_rss
+                    row["rssSource"] = "wait4"
                 elapsed = values["shiki_main_ns"]
                 startup = values["shiki_main_start_ns"] - start
                 if elapsed < 0 or elapsed > wall:

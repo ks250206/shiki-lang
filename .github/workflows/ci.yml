@@ -73,6 +73,9 @@ jobs:
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost-bootstrap:
+    permissions:
+      contents: read
+      actions: read
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
@@ -96,13 +99,30 @@ jobs:
       - run: |
           ulimit -s 65536 || true
           python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2 --keep-stage2-standalone target/selfhost-bootstrap/standalone
+      - name: Get the last successful main baseline if available
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if previous=$(gh run list --workflow ci.yml --branch main --event push --status success \
+              --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
+              [[ -n "$previous" ]] &&
+              gh run download "$previous" --name shiki-native-baseline --dir "$RUNNER_TEMP/native-previous"; then
+            echo "Comparing with main run $previous"
+          else
+            echo "::notice::No previous main baseline available. Recording measurements only."
+          fi
       - name: Verify Stage 2 native routes and outputs (measure on main)
         env:
           SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
         run: |
-          ulimit -s 65536
-          mode=(--compare benchmarks/native/baseline/linux-x86_64.json)
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then mode=(--check); fi
+          ulimit -s 65536 || true
+          mode=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            mode=(--check)
+          elif [[ -f "$RUNNER_TEMP/native-previous/native-baseline.json" ]]; then
+            mode=(--compare "$RUNNER_TEMP/native-previous/native-baseline.json")
+          fi
           python3 -B scripts/bench_stage2_native.py "${mode[@]}" --json target/native-baseline.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()

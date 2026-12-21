@@ -28,12 +28,12 @@ class Routes(unittest.TestCase):
         # contribute. All examples use the same input and expected checksum.
         return dict(route(self.trace, request, result), input="case.shiki", target="native",
                     purpose="timing", instrumented=False, expectedSha256=digest(self.output), samples=[],
-                    execution=summary([1] * 5), warmup=1, peakRssBytes=None)
+                    execution=summary([1] * 5), warmup=1, peakRssBytes=None, rssSource=None)
 
     def run_sample(self, row, output):
         result = subprocess.CompletedProcess([], 0, output,
-            b"shiki_main_start_ns=20 shiki_main_ns=30\n")
-        with patch("native_measure.observed", return_value=(result, 10, 60, 2048)):
+            b"shiki_main_start_ns=20 shiki_main_ns=30 image_peak_bytes=2048\n")
+        with patch("native_measure.observed", return_value=(result, 10, 60, 25665536)):
             return execute(row, self.exe, self.output)
 
     def test_excluded_routes_and_checksum(self):
@@ -56,6 +56,8 @@ class Routes(unittest.TestCase):
         for _ in range(5):
             self.assertTrue(self.run_sample(row, self.output))
         self.assertEqual(row["startup"]["medianNs"], 10)
+        self.assertEqual(row["peakRssBytes"], 2048)
+        self.assertEqual(row["rssSource"], "VmHWM")
         self.assertEqual(row["process"]["minNs"], 60)
         self.assertEqual(direct_aot([row])["case.shiki"], summary([30] * 5))
         for key, value in (("purpose", "counts"), ("purpose", "stage2_to_stage3"),
@@ -68,6 +70,24 @@ class Routes(unittest.TestCase):
         self.assertFalse(self.run_sample(row, b"changed"))
         self.assertEqual(direct_aot([row]), {})
 
+    @patch("native_measure.sys.platform", "linux")
+    def test_parent_rss_is_never_an_executable_measurement(self):
+        for purpose in ("reachability", "build", "array_process", "counts", "timing"):
+            with self.subTest(purpose=purpose):
+                row = dict(self.record("core", "core"), purpose=purpose)
+                stderr = (b"native_counts frame_count=0 worker_count=0 frameless_count=0 folded_checks=0\n"
+                          if purpose == "counts" else
+                          b"shiki_main_start_ns=20 shiki_main_ns=30 image_peak_bytes=0\n")
+                result = subprocess.CompletedProcess([], 0, self.output, stderr)
+                with patch("native_measure.observed", return_value=(result, 10, 60, 25665536)):
+                    self.assertTrue(execute(row, self.exe, self.output))
+                self.assertIsNone(row["peakRssBytes"])
+                self.assertIsNone(row["rssSource"])
+                for sample in row["samples"]:
+                    self.assertIsNone(sample["peakRssBytes"])
+                if purpose == "counts":
+                    self.assertIsNone(row["framelessRate"])
+
     def test_missing_measurement_is_not_zero(self):
         for purpose, stderr in [
             ("timing", b""),
@@ -75,7 +95,7 @@ class Routes(unittest.TestCase):
         ]:
             row = dict(self.record("core", "core"), purpose=purpose)
             result = subprocess.CompletedProcess([], 0, self.output, stderr)
-            with patch("native_measure.observed", return_value=(result, 10, 60, 2048)):
+            with patch("native_measure.observed", return_value=(result, 10, 60, 25665536)):
                 self.assertFalse(execute(row, self.exe, self.output))
             self.assertTrue(row["outputVerified"])
             self.assertEqual(row["status"], "unrecorded")
