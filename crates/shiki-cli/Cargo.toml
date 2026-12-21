@@ -191,6 +191,10 @@ path = "tests/core_js.rs"
 name = "native_object"
 path = "tests/native_object.rs"
 
+[[test]]
+name = "tensor_kernel"
+path = "tests/tensor_kernel.rs"
+
 [lib]
 name = "shiki_compiler"
 crate-type = ["cdylib", "rlib"]

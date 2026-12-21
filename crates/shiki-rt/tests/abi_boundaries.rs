@@ -143,3 +143,24 @@ fn native_counts_and_worker_cleanup() {
     assert!(built.success());
     assert!(Command::new(exe).status().unwrap().success());
 }
+
+#[cfg(unix)]
+#[test]
+fn tensor_kernels_preserve_values_and_diagnostics() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("tensor");
+    let built = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/tensor.c",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    assert!(Command::new(exe).status().unwrap().success());
+}

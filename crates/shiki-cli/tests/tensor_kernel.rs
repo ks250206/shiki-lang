@@ -1,0 +1,296 @@
+//! Phase 13.1a (#605): string dispatch stays outside the Tensor element loops.
+#![cfg(not(target_family = "wasm"))]
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+fn shiki() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_shiki"))
+}
+
+fn write_source(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, source).unwrap();
+    path
+}
+
+fn interpreter(source: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    write_source(dir.path(), "main.shiki", source);
+    shiki()
+        .current_dir(dir.path())
+        .args(["run", "main.shiki", "--target", "interpreter", "--no-cache"])
+        .output()
+        .unwrap()
+}
+
+struct Native {
+    _dir: tempfile::TempDir,
+    exe: PathBuf,
+}
+
+fn native_core(source: &str, name: &str) -> Native {
+    let dir = tempfile::tempdir().unwrap();
+    write_source(dir.path(), "main.shiki", source);
+    let exe = dir.path().join("app.exe");
+    let trace_path = dir.path().join("pipeline.jsonl");
+    let build = shiki()
+        .current_dir(dir.path())
+        .env("SHIKI_PIPELINE_TRACE", &trace_path)
+        .env("SHIKI_CACHE_DIR", dir.path().join("cache"))
+        .args([
+            "build",
+            "main.shiki",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "--no-cache",
+            "-o",
+            "app.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let trace: Value =
+        serde_json::from_str(fs::read_to_string(&trace_path).unwrap().trim()).unwrap();
+    assert_eq!(trace["requestedPipeline"], "core", "{name}: {trace}");
+    assert_eq!(trace["actualRoute"], "core", "{name}: {trace}");
+    assert_eq!(trace["route"], "core", "{name}: {trace}");
+    assert_eq!(trace["target"], "native", "{name}: {trace}");
+    Native { _dir: dir, exe }
+}
+
+fn run_binary(exe: &Path, args: &[&str]) -> Output {
+    Command::new(exe).args(args).output().unwrap()
+}
+
+const PARITY: &str = r#"
+fn main() effects { Console } {
+  let a = Tensor[F64, 2, 3]([1.0, -2.0, -0.0, 4.0, 0.25, 1.0000000002328306])
+  let b = Tensor[F64, 2, 3]([0.5, 4.0, 0.0, -0.0, 2.0, 1.0])
+  println((a + b).data())
+  println((a - b).data())
+  println((a * b).data())
+  println((a / b).data())
+  println(a.relu().data())
+  println(a.sqrt().data())
+  println(a.transpose().data())
+  println(a.transpose().shape())
+  println(a.transpose().matmul(Tensor[F64, 2, 3]([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])).data())
+  println(a.sum())
+  println(a.mean())
+  println(a.max())
+  let one = Tensor[F64, 1, 1]([-0.0])
+  println(one.data())
+  println(one.transpose().data())
+  println((one * -1.0).data())
+  println(one.matmul(Tensor[F64, 1, 1]([3.5])).data())
+
+  let f = Tensor[F32, 2, 3]([0.0 / 0.0, 1.0000000002328306, 16777217.0, -0.0, 3.4028234663852886e38, 0.1])
+  let g = Tensor[F32, 2, 3]([1.0, 3.0, 2.0, 1.0, 2.0, 4.0])
+  println((f + g).data())
+  println((f - g).data())
+  println((f * g).data())
+  println((f / g).data())
+  println(f.relu().data())
+  println(f.sqrt().data())
+  println(f.transpose().data())
+  println(f.transpose().shape())
+  println(f.transpose().matmul(Tensor[F32, 2, 3]([1.0, 0.5, -1.0, 2.0, 3.0, 0.25])).data())
+  println(f.sum())
+  println(f.mean())
+  println(f.max())
+
+  let t11 = Tensor[F64, 1, 1]([7.25])
+  println(t11.transpose().data())
+  let t31 = Tensor[F64, 3, 1]([1.0, 2.0, 3.0])
+  println(t31.transpose().data())
+  let t14 = Tensor[F64, 1, 4]([1.0, 2.0, 3.0, 4.0])
+  println(t14.transpose().data())
+  let mm = Tensor[F64, 2, 3]([1e16, 1.0, -1e16, 1.0, 2.0, 3.0]).matmul(Tensor[F64, 3, 2]([1.0, 0.0, 1.0, 1.0, 1.0, 2.0]))
+  println(mm.data())
+  println(mm.shape())
+}
+"#;
+
+#[test]
+fn native_core_and_interpreter_match_byte_for_byte() {
+    let reference = interpreter(PARITY);
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let native = native_core(PARITY, "parity");
+    let actual = run_binary(&native.exe, &[]);
+    assert!(
+        actual.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.stderr, reference.stderr);
+    let text = String::from_utf8(reference.stdout.clone()).unwrap();
+    assert!(
+        text.contains("[1.5, 2, 0, 4, 2.25, 2.0000000002328306]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[2, -0.5, NaN, -inf, 0.125, 1.0000000002328306]"),
+        "{text}"
+    );
+    assert!(text.contains("[3, 2]"), "{text}");
+    assert!(
+        text.contains(
+            "[NaN, 4, 16777218, 1, 340282346638528860000000000000000000000, 4.099999904632568]"
+        ),
+        "{text}"
+    );
+    // 1e16 + 1 loses the 1 in left-to-right accumulation.
+    assert!(text.contains("[0, -20000000000000000, 6, 8]"), "{text}");
+}
+
+const TRACE: &str = r#"
+fn main() effects { Console } {
+  let a = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  let b = Tensor[F64, 2, 2]([4.0, 3.0, 2.0, 1.0])
+  let c = a + b
+  let d = c.relu()
+  let e = d - a
+  let f = e * b
+  let g = f / a
+  let h = g.sqrt()
+  let s = h.sum()
+  let m = h.mean()
+  let mx = h.max()
+  let tr = a.transpose()
+  let mm = a.matmul(b)
+  let trd = tr.data()
+  let mmd = mm.data()
+  let sh = a.shape()
+  println([s, m, mx])
+  println(trd)
+  println(mmd)
+  println(sh)
+}
+"#;
+
+#[test]
+fn tensor_trace_counts_each_kernel_dispatch() {
+    let native = native_core(TRACE, "trace");
+    let output = Command::new(&native.exe)
+        .env("SHIKI_TENSOR_TRACE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut counts = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if let Some(op) = line.strip_prefix("tensor op=") {
+            *counts.entry(op.to_owned()).or_insert(0usize) += 1;
+        }
+    }
+    for op in [
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "relu",
+        "sqrt",
+        "sum",
+        "mean",
+        "max",
+        "transpose",
+        "matmul",
+        "shape",
+    ] {
+        assert_eq!(counts.get(op), Some(&1), "{op}: {counts:?}");
+    }
+    assert_eq!(counts.get("from_array"), Some(&2), "{counts:?}");
+    assert_eq!(counts.get("data"), Some(&2), "{counts:?}");
+    assert_eq!(counts.len(), 14, "{counts:?}");
+    assert_eq!(output.stdout, interpreter(TRACE).stdout);
+}
+
+const RUNTIME_MISMATCH: &str = r#"
+fn build(n: Int) -> Tensor[F64, 2] {
+  let mut xs: Array[F64] = []
+  for _ in 0..<n { xs = xs.push(1.0) }
+  Tensor[F64, 2](xs)
+}
+fn main() effects { Console } {
+  println(build(1))
+}
+"#;
+
+#[test]
+fn runtime_tensor_shape_diagnostic_matches_interpreter() {
+    let native = native_core(RUNTIME_MISMATCH, "mismatch");
+    let dir = native._dir.path();
+    let reference = shiki()
+        .current_dir(dir)
+        .args([
+            "run",
+            "main.shiki",
+            "--target",
+            "interpreter",
+            "--no-cache",
+            "--format=json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(reference.status.code(), Some(1));
+    let actual = run_binary(&native.exe, &["--format=json"]);
+    assert_eq!(actual.status.code(), Some(1));
+    assert_eq!(actual.stdout, reference.stdout);
+    assert_eq!(actual.stderr, reference.stderr);
+    let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "SHK-R008");
+    assert_eq!(diagnostic["message"], "tensor element count mismatch");
+    let span = diagnostic["span"].as_object().unwrap();
+    assert!(span["startByte"].as_u64().unwrap() < span["endByte"].as_u64().unwrap());
+    assert!(span["file"].as_str().unwrap().ends_with("main.shiki"));
+}
+
+#[test]
+fn static_tensor_shape_errors_match_interpreter() {
+    for bad in [
+        "fn main() effects { Console } {\n  let a = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])\n  let b = a.matmul(Tensor[F64, 3, 2]([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))\n  println(b)\n}\n",
+        "fn main() effects { Console } {\n  let a = Tensor[F64, 3]([1.0, 2.0, 3.0])\n  println(a.transpose())\n}\n",
+        "fn main() effects { Console } {\n  let a = Tensor[F64, 2]([1.0])\n}\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_source(dir.path(), "main.shiki", bad);
+        let run = |args: &[&str]| {
+            shiki()
+                .current_dir(dir.path())
+                .args(["run", "main.shiki", "--no-cache", "--format=json"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let reference = run(&["--target", "interpreter"]);
+        let native = run(&["--target", "native", "--pipeline", "core"]);
+        assert!(!reference.status.success(), "{bad}");
+        assert_eq!(native.status.code(), reference.status.code(), "{bad}");
+        assert_eq!(native.stdout, reference.stdout, "{bad}");
+        assert_eq!(native.stderr, reference.stderr, "{bad}");
+        let diagnostic: Value = serde_json::from_slice(&reference.stderr).unwrap();
+        assert!(
+            diagnostic["code"].as_str().unwrap().starts_with("SHK-T"),
+            "{bad}: {diagnostic}"
+        );
+    }
+}
