@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: shiki-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: shiki-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -442,7 +442,7 @@ jobs:
       - name: Exercise C#, JavaScript, TypeScript, WIT, components, DLPack and columnar files
         run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 --test csharp -- --ignored
       - name: Verify physical size, font embedding and raster resolution
-        if: needs.scope.outputs.plots == 'true' || github.event_name == 'workflow_dispatch'
+        if: needs.scope.outputs.plots == 'true' || github.event_name != 'pull_request'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends inkscape imagemagick poppler-utils fonts-liberation
@@ -936,26 +936,10 @@ jobs:
           name: shiki-vscode
           path: docs/dist
       - run: node --test scripts/links.test.mjs
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.ref == 'refs/heads/main'
         with:
+          name: shiki-pages-dist
           path: docs/dist
-
-  deploy:
-    if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-      && needs.scope.outputs.docs_only != 'true'
-    needs: [scope, rust, selfhost-bootstrap, selfhost, wasi-artifacts, package-linux, candidate-linux, proof, backends, portable, release, core, pages, gpu, gpu-check, interop, transports]
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    concurrency:
-      group: github-pages
-      cancel-in-progress: false
-    steps:
-      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
-        id: deployment
+          retention-days: 1
+          if-no-files-found: error
