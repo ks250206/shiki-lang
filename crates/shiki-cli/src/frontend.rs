@@ -391,7 +391,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         if result.is_none() {
             // Even an older compiler returning a bare handoff must not
             // silently retry Core lowering in the seed.
-            return crate::pipeline::native_handoff(flags);
+            crate::pipeline::native_handoff(flags);
         }
         return result;
     }

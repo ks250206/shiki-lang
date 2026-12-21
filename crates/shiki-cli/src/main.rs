@@ -599,6 +599,11 @@ fn command() -> ExitCode {
                 break;
             }
             #[cfg(not(target_family = "wasm"))]
+            "--emit" if pipeline::native_stage2_handoff() => {
+                // Stage 2 validated this mode. Keep object intent through rechecking.
+                args.next();
+            }
+            #[cfg(not(target_family = "wasm"))]
             "--stdin" if !input.stdin => input.stdin = true,
             #[cfg(not(target_family = "wasm"))]
             "--locked" if !opts.locked => opts.locked = true,
@@ -2988,7 +2993,7 @@ fn execute(
         }
         #[cfg(not(target_family = "wasm"))]
         if cmd == "build" && target == Some("native") {
-            if input.release && output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj")) {
+            if input.release && pipeline::native_object(output) {
                 let reason = shiki_compiler::compiler_host::native::Rejection::new(
                     "--release requires an executable",
                     &sources[0].0,
@@ -3080,7 +3085,7 @@ fn execute(
             if backend == "wasip2" && matches!(&result, Err(d) if d.code == "SHK-B001") {
                 pipeline::wasip2_unsupported(cmd);
             }
-            let object = output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj"));
+            let object = pipeline::native_object(output);
             if !matches!(backend, "native" | "wasm")
                 || !matches!(&result, Err(d) if d.code == "SHK-B001")
                 || (object && !native)
@@ -3111,7 +3116,12 @@ fn execute(
             }
             // Preserve target-specific host restrictions, including handled effects.
             if cmd == "build" {
-                checked.check_bundle(backend == "wasm")
+                checked.check_bundle(backend == "wasm").inspect_err(|_| {
+                    if native {
+                        // Record the attempted route without a publication note.
+                        pipeline::native_result(rejection.as_ref(), false, false, json);
+                    }
+                })
             } else {
                 checked.check_runner(backend == "wasm", false)
             }

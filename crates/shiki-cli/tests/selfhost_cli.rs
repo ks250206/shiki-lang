@@ -82,7 +82,7 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     let src = dir.join("plain.shiki");
     let exe = dir.join("plain.exe");
     fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
-    let build = |extra: &[&str], pipeline: &str, traced: bool| {
+    let build_to = |extra: &[&str], pipeline: &str, traced: bool, output: &str| {
         let _ = fs::remove_file(&trace);
         let mut c = Command::new(RUST);
         c.current_dir(&dir)
@@ -91,7 +91,7 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env("SHIKI_PIPELINE", pipeline)
             .env_remove("SHIKI_PIPELINE_TRACE")
-            .args(["build", "plain.shiki", "--target=native", "-o", "plain.exe"])
+            .args(["build", "plain.shiki", "--target=native", "-o", output])
             .args(extra);
         if let Some(stage) = stage {
             c.env("SHIKI_STAGE2_BIN", stage);
@@ -100,6 +100,9 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
             c.env("SHIKI_PIPELINE_TRACE", &trace);
         }
         c.output().unwrap()
+    };
+    let build = |extra: &[&str], pipeline: &str, traced: bool| {
+        build_to(extra, pipeline, traced, "plain.exe")
     };
     let event = |requested: &str, actual: &str| {
         let data = fs::read_to_string(&trace).unwrap();
@@ -135,6 +138,17 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     );
 
     let explain = ["--explain", "--format", "json"];
+    let object = dir.join("plain-object");
+    success(build_to(&["--emit", "obj"], "auto", true, "plain-object"));
+    event("auto", "core");
+    let bytes = fs::read(&object).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("shiki_program_frames"));
+    let legacy_object = build_to(&explain, "legacy", true, "plain.OBJ");
+    assert_eq!(legacy_object.status.code(), Some(1), "{legacy_object:?}");
+    let row = event("legacy", "unsupported");
+    assert_eq!(row["feature"], "--pipeline legacy cannot emit an object");
+    assert!(!dir.join("plain.OBJ").exists());
+
     let legacy = success(build(&explain, "legacy", true));
     assert!(event("legacy", "legacy")["reason"].is_null());
     assert_eq!(
@@ -163,6 +177,15 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
 
     let input = "async fn main() effects { Async, Console } {\n  let args = await Cli.args()\n  println(42)\n}";
     fs::write(&src, input).unwrap();
+    let failed_object = build_to(&["--emit=obj"], "auto", true, "plain-object");
+    assert_eq!(failed_object.status.code(), Some(1), "{failed_object:?}");
+    assert!(
+        event("auto", "unsupported")["feature"]
+            .as_str()
+            .unwrap()
+            .contains("Cli.args")
+    );
+    assert_eq!(fs::read(&object).unwrap(), bytes);
     let unsupported = build(&explain, "core", true);
     assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
     let row = event("core", "unsupported");
@@ -180,6 +203,64 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         success(Command::new(&exe).output().unwrap()).stdout,
         b"42\n"
     );
+
+    // The full checker must get the last word even when a runner is forbidden.
+    for (source, code) in [
+        (r#"fn main() { let x: Int = "a" }"#, "SHK-T001"),
+        ("fn main() { let x = missing }", "SHK-N001"),
+    ] {
+        fs::write(&src, source).unwrap();
+        for (pipeline, dest, emit) in [
+            ("core", "invalid.exe", false),
+            ("auto", "invalid.o", false),
+            ("auto", "invalid", true),
+        ] {
+            let mut args = explain.to_vec();
+            if emit {
+                args.extend(["--emit", "obj"]);
+            }
+            let failure = build_to(&args, pipeline, true, dest);
+            assert_eq!(failure.status.code(), Some(1), "{failure:?}");
+            let d: Value = serde_json::from_slice(&failure.stderr).unwrap();
+            assert_eq!(d["code"], code, "{d}");
+            assert_eq!(d["span"]["file"], "plain.shiki");
+            assert!(!trace.exists(), "checker errors have no backend route");
+            assert!(!dir.join(dest).exists());
+        }
+    }
+
+    // The host accepts this explicit pair of const arguments. Only now is
+    // Stage 2's SHK-T002 a backend limitation instead of a program error.
+    fs::write(
+        &src,
+        "fn foo[const M: Nat, const N: Nat]() {}\nfn main() { foo[1, 2]() }",
+    )
+    .unwrap();
+    let refused = build(&explain, "core", true);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let row = event("core", "unsupported");
+    assert_eq!(row["feature"], "expected a type, found Nat");
+    assert_eq!(row["line"], 2);
+    assert_eq!(row["column"], 17);
+    let refused = build_to(&["--emit", "obj"], "auto", true, "plain-object");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(event("auto", "unsupported")["span"], row["span"]);
+    assert_eq!(fs::read(&object).unwrap(), bytes);
+    success(build(&explain, "auto", true));
+    assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+    success(Command::new(&exe).output().unwrap());
+
+    // Runner validation can fail after the host has accepted a handoff.
+    fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Tcp.connect("127.0.0.1:1") }"#).unwrap();
+    let denied = build_to(&explain, "auto", true, "failed.exe");
+    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+    let d: Value = serde_json::from_slice(&denied.stderr).unwrap();
+    assert_eq!(d["message"], "Tcp.connect requires the native interpreter");
+    assert_eq!(
+        event("auto", "legacy_fallback")["reason"],
+        "core_unsupported"
+    );
+    assert!(!dir.join("failed.exe").exists());
 
     // The Native ABI planner rejects this operation after lowering.
     let source = "// 式\r\nfn main() effects { Console } {\r\n  println(0.5.tan())\r\n}\r\n";

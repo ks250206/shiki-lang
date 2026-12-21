@@ -22,6 +22,7 @@ struct Location {
 // the runner can resolve a different set of modules (notably providers).
 #[derive(Serialize, Deserialize)]
 pub struct Rejection {
+    code: String,
     message: String,
     span: Location,
     line: usize,
@@ -32,6 +33,7 @@ impl Rejection {
     pub fn new(message: &str, file: &str, source: &str, start: usize, end: usize) -> Self {
         let (line, column) = crate::lines::line_column(source, start);
         Self {
+            code: "SHK-B001".into(),
             message: message.into(),
             span: Location {
                 file: file.into(),
@@ -127,18 +129,36 @@ pub fn report(
     }
 }
 
+pub fn object_output(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj"))
+}
+
 // The self-hosted driver calls this after publication, or at a rejection
 // boundary before any output is written. A handoff is not a final route.
 pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
-    let [requested, format, explain, out, problem, files @ ..] = args else {
+    let [requested, format, explain, out, result @ ..] = args else {
         return Err(io::Error::other("invalid native build result"));
+    };
+    // A prebuilt Stage 2 can load a newer bridge. Older drivers sent just
+    // the (possibly empty) diagnostic here, with no explicit emit mode.
+    let (object, problem, files) = match result {
+        [emit @ ("obj" | "exe"), problem, files @ ..] => (*emit == "obj", *problem, files),
+        [problem, files @ ..] if problem.is_empty() || problem.starts_with('{') => {
+            (false, *problem, files)
+        }
+        _ => return Err(io::Error::other("invalid native build result")),
     };
     let json = *format == "true";
     let explain = *explain == "true";
     let mut reply = status(true);
     if !problem.is_empty() {
         let rejection: Rejection = serde_json::from_str(problem)?;
-        if *requested == "auto" && !out.ends_with(".o") && !out.ends_with(".obj") {
+        // The bootstrap checker can miss valid host declarations. Even Core
+        // and object builds need a full check before classifying these errors.
+        let recheck = !matches!(rejection.code.as_str(), "SHK-B001" | "SHK-I002");
+        let object = object || object_output(Path::new(out));
+        if recheck || (*requested == "auto" && !object) {
             if STAGE2_ARGS.with_borrow(Option::is_some) {
                 REJECTION.set(Some(rejection));
                 HOST_REQUIRED.set(true);
@@ -148,6 +168,22 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
                 fs::File::create_new(marker)?.write_all(problem.as_bytes())?;
                 return Ok(reply);
             }
+        }
+        if recheck {
+            // Standalone compiler without a parent checker.
+            if json {
+                eprintln!("{problem}");
+            } else {
+                eprintln!(
+                    "{}:{}:{}: error[{}]: {}",
+                    rejection.span.file,
+                    rejection.line,
+                    rejection.column,
+                    rejection.code,
+                    rejection.message
+                );
+            }
+            return Ok(status(false));
         }
         report(
             "stage2",

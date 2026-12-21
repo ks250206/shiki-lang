@@ -99,7 +99,7 @@ pub(super) fn emit(
     let dir = tempfile::tempdir_in(parent).map_err(io)?;
     let obj = dir.path().join("program.o");
     fs::write(&obj, bytes).map_err(io)?;
-    let artifact = if path.extension().is_some_and(|e| e == "o" || e == "obj") {
+    let artifact = if shiki_compiler::compiler_host::native::object_output(&path) {
         obj
     } else {
         let cc = std::env::var_os("CC")

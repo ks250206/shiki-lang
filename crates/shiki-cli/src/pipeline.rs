@@ -417,34 +417,40 @@ pub fn native_core() -> bool {
 use shiki_compiler::compiler_host::native::{self, Rejection};
 
 #[cfg(not(target_family = "wasm"))]
-static NATIVE_HANDOFF: OnceLock<Rejection> = OnceLock::new();
+struct NativeHandoff {
+    rejection: Option<Rejection>,
+    object: bool,
+}
 
 #[cfg(not(target_family = "wasm"))]
-pub fn native_handoff(flags: &[String]) -> Option<std::process::ExitCode> {
-    if requested() == Requested::Legacy {
-        return None;
-    }
-    let rejection = native::take_rejection().unwrap_or_else(|| {
-        let file = flags
-            .iter()
-            .find(|s| s.ends_with(".shiki"))
-            .map_or("", String::as_str);
-        Rejection::new("Stage 2 requested host compilation", file, "", 0, 0)
+static NATIVE_HANDOFF: OnceLock<NativeHandoff> = OnceLock::new();
+
+/// Defer refusal until the host checker confirms that the program is valid.
+/// Only a build handoff counts here, never a Stage 2 preflight check.
+#[cfg(not(target_family = "wasm"))]
+pub fn native_handoff(flags: &[String]) {
+    let rejection = (requested() != Requested::Legacy).then(|| {
+        native::take_rejection().unwrap_or_else(|| {
+            let file = flags
+                .iter()
+                .find(|s| s.ends_with(".shiki"))
+                .map_or("", String::as_str);
+            Rejection::new("Stage 2 requested host compilation", file, "", 0, 0)
+        })
     });
-    if native_core() {
-        native::report(
-            "stage2",
-            "core",
-            "unsupported",
-            Some(CORE_UNSUPPORTED),
-            Some(&rejection),
-            false,
-            flags.windows(2).any(|a| a == ["--format", "json"]),
-        );
-        return Some(std::process::ExitCode::FAILURE);
-    }
-    let _ = NATIVE_HANDOFF.set(rejection);
-    None
+    let object = flags.windows(2).any(|a| a == ["--emit", "obj"]);
+    let _ = NATIVE_HANDOFF.set(NativeHandoff { rejection, object });
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn native_stage2_handoff() -> bool {
+    NATIVE_HANDOFF.get().is_some()
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn native_object(output: Option<&str>) -> bool {
+    NATIVE_HANDOFF.get().is_some_and(|h| h.object)
+        || output.is_some_and(|p| native::object_output(std::path::Path::new(p)))
 }
 
 /// A misspelled optimizer switch is a user error on either frontend,
@@ -462,14 +468,17 @@ pub fn validate_native_options() -> Result<(), Diagnostic> {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn native_runner() -> bool {
-    NATIVE_HANDOFF.get().is_some() || use_runner()
+    native_stage2_handoff() || use_runner()
 }
 
 /// Only the final publisher knows whether the host produced an object
 /// or bundled the runner. Never count a Stage 2 handoff as a second build.
 #[cfg(not(target_family = "wasm"))]
 pub fn native_result(rejection: Option<&Rejection>, refused: bool, explain: bool, json: bool) {
-    let rejection = NATIVE_HANDOFF.get().or(rejection);
+    let rejection = NATIVE_HANDOFF
+        .get()
+        .and_then(|h| h.rejection.as_ref())
+        .or(rejection);
     let (route, reason) = if refused {
         ("unsupported", Some(CORE_UNSUPPORTED))
     } else if requested() == Requested::Legacy {
@@ -482,7 +491,11 @@ pub fn native_result(rejection: Option<&Rejection>, refused: bool, explain: bool
         ("core", None)
     };
     native::report(
-        crate::frontend::primary(),
+        if native_stage2_handoff() {
+            "stage2"
+        } else {
+            "stage0"
+        },
         requested().name(),
         route,
         reason,

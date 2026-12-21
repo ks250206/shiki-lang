@@ -314,9 +314,9 @@ fn native_problem(message: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
 }
 
-async fn rejected(d: resolve.Problem, pkg: Package, pipeline: String, out: String, json: Bool) -> Result[Unit, String] effects { Async, Console, Process } {
+async fn rejected(d: resolve.Problem, pkg: Package, pipeline: String, out: String, emit: String, json: Bool) -> Result[Unit, String] effects { Async, Console, Process } {
   let detail = diagnostic(d, pkg.trace_files, pkg.trace_files[0].0, true)
-  await service("\0native", [pipeline, json.to_string(), "false", out, detail])
+  await service("\0native", [pipeline, json.to_string(), "false", out, emit, detail])
 }
 
 fn numeric_type(t: types.Ty) -> Bool {
@@ -677,7 +677,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if !["auto", "core", "legacy"].contains(pipeline) {
       return Err("error: invalid SHIKI_PIPELINE")
     }
-    if emit == "exe" && (out.ends_with(".o") || out.ends_with(".obj")) { emit = "obj" }
+    let output = out.to_lower()
+    if output.ends_with(".o") || output.ends_with(".obj") { emit = "obj" }
   } else if explain || release || pipeline == "legacy" {
     return Err("error: expected build --target native")
   }
@@ -749,19 +750,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if native && pipeline == "legacy" {
     if emit == "obj" {
-      return Err("SHK-B001 --pipeline legacy cannot emit an object")
+      return await rejected(native_problem("--pipeline legacy cannot emit an object"), pkg, pipeline, out, emit, json)
     }
     let _ = await translate_host(pkg.sources)?
     await Fs.read_text("\0host-backend")?
     return Ok(())
   }
   if native && release && emit == "obj" {
-    return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, json)
+    return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
     if let Some(d) = host_requirement(pkg) {
       let _ = await translate_host(pkg.sources)?
-      return await rejected(d, pkg, pipeline, out, json)
+      return await rejected(d, pkg, pipeline, out, emit, json)
     }
   }
   if !native && !device && !bootstrap && (await extended_host(pkg)) {
@@ -794,7 +795,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
       Err(d) => {
         if native && (await prepare_handoff(d, pkg)) {
-          return await rejected(d, pkg, pipeline, out, json)
+          return await rejected(d, pkg, pipeline, out, emit, json)
         }
         if !native && !device && (await handoff(d, pkg)) {
           return Ok(())
@@ -948,7 +949,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) => {
         // ADR 0310: only before execution, never retry a user process.
         if native && (await prepare_handoff(d, pkg)) {
-          return await rejected(d, pkg, pipeline, out, json)
+          return await rejected(d, pkg, pipeline, out, emit, json)
         }
         if !native && !device && (await handoff(d, pkg)) {
           return Ok(())
@@ -1002,7 +1003,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Ok(value) => value,
         Err(d) => {
           if native {
-            return await rejected(d, pkg, pipeline, out, json)
+            return await rejected(d, pkg, pipeline, out, emit, json)
           }
           if !bootstrap && (await Fs.read_text("\0host-backend")).is_ok() {
             return Ok(())
@@ -1048,7 +1049,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     match await link.native(request, options) {
       Ok(()) => {
         if cached == "" { await incremental.write(key, request) }
-        let mut result = [pipeline, json.to_string(), explain.to_string(), out, ""]
+        let mut result = [pipeline, json.to_string(), explain.to_string(), out, emit, ""]
         if explain {
           for (i, (name, source)) in pkg.sources.iter().enumerate() {
             result = result.push(name).push(pkg.trace_files[i].0).push(source)
@@ -1056,7 +1057,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
         return await service("\0native", result)
       },
-      Err(d) if d.code == "SHK-B001" => return await rejected(d, pkg, pipeline, out, json),
+      Err(d) if d.code == "SHK-B001" => return await rejected(d, pkg, pipeline, out, emit, json),
       Err(d) => return Err(d.message),
     }
   }

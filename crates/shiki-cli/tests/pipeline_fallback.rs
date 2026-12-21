@@ -524,3 +524,45 @@ fn native_core_refuses_an_unqualified_stage2_handoff() {
     assert_eq!(explicit.trace[0]["frontend"], "stage0");
     assert!(dest.is_file());
 }
+
+#[cfg(unix)]
+#[test]
+fn native_preflight_does_not_select_stage2_for_the_host_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("main.shiki"), "fn main() {}").unwrap();
+    let compiler = root.join("compiler");
+    fs::write(&compiler, "#!/bin/sh\ntest \"$1\" = check\n").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    let out = root.join("app.exe");
+    let host = shiki(
+        root,
+        &[
+            "build",
+            "@",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "--explain",
+            "--format=json",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[
+            ("SHIKI_STAGE2_BIN", compiler.to_str().unwrap()),
+            ("SHIKI_FRONTEND", ""),
+            ("SHIKI_TEST_FORCE_LEGACY_FALLBACK", "1"),
+        ],
+    );
+    assert_eq!(host.status, 0, "{}", host.stderr);
+    assert_eq!(
+        route(&host),
+        ("core", "legacy_fallback", Some("forced_legacy_fallback"))
+    );
+    assert_eq!(host.trace[0]["frontend"], "stage0");
+    let note: Value = serde_json::from_str(&host.stderr).unwrap();
+    assert_eq!(note["frontend"], "stage0");
+    assert!(out.is_file());
+}
