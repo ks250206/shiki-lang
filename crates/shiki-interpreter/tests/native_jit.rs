@@ -236,3 +236,55 @@ fn slots_shift_primitives_mask_counts_and_sign_extend() {
         }
     }
 }
+
+#[test]
+fn native_numeric_builtins_match_the_evaluator() {
+    use ir::prelude;
+    let src = r#"
+        fn main() effects { Console } {
+            for x in [2.5, 3.5, -0.0, 0.1, F64.MAX, F64.NAN, F64.INFINITY, F64.NEG_INFINITY] {
+                for digits in [-1, 0, 3, 18, 19] { println(x.to_fixed(digits)) }
+            }
+            for n in [0, -42, Int.MIN, Int.MAX] { println(n.to_string()) }
+            let mut a = Array.filled(3, 0.5)
+            let b = a
+            a[0] = 1.5
+            println(a)
+            println(b)
+            println(Array.filled(2, true))
+            println(Array.filled(2, -42))
+            println(Array.filled(0, 1))
+        }
+        fn negative() { let a = Array.filled(-1, false) }
+        fn too_long() { let a = Array.filled(16777217, 0) }
+    "#;
+    let ast = shiki_syntax::load_package_with(
+        src,
+        &[prelude::MODULE.into()],
+        |_, name| (0, name.into()),
+        |_, _, _| Ok(prelude::SOURCE.into()),
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut expected = vec![];
+    checked.run(&mut expected).unwrap();
+    let core = ir::lower_reachable(&checked, &["main", "negative", "too_long"]).unwrap();
+    let jit = jit::compile_verified(&ir::verify(&core).unwrap()).unwrap();
+    let mut actual = vec![];
+    jit.call_with_output(
+        jit.function("main").unwrap(),
+        None,
+        &mut Default::default(),
+        Some(&mut actual),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(actual).unwrap(),
+        String::from_utf8(expected).unwrap()
+    );
+    for name in ["negative", "too_long"] {
+        let error = jit.call(jit.function(name).unwrap(), None).unwrap_err();
+        assert_eq!(error.code, "SHK-R007");
+        assert_eq!(error.message, "invalid array length: expected 0..=16777216");
+    }
+}

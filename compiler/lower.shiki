@@ -418,8 +418,20 @@ fn binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int)
     "&" => Op.Intrinsic("int.bit_and", [a, b]),
     "|" => Op.Intrinsic("int.bit_or", [a, b]),
     "^" => Op.Intrinsic("int.bit_xor", [a, b]),
-    "<<" => Op.Intrinsic("int.shl", [a, b]),
-    ">>" => Op.Intrinsic("int.shr", [a, b]),
+    "<<" | ">>" => {
+      // Core shifts mask the count. Source operators require 0..63, so
+      // reject any bits above the low six (including the sign bit).
+      let (s, mask) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(-64)))
+      let (s, high) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_and", [b, mask]))
+      let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+      let (s, valid) = cfg.emit(s, at, Ty.Bool, Op.Compare("eq", high, zero))
+      let ok = s.blocks.len()
+      let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(valid, cfg.plain(ok), cfg.plain(ok + 1)))
+      let failed = protect(cx, State { current: ok + 1, ..s }, at)?
+      let s = cfg.finish(failed, at, Exit.Trap("SHK-R001", "integer overflow"))
+      let name = if op == "<<" { "int.shl" } else { "int.shr" }
+      return emit(cx, State { current: ok, ..s }, at, t, Op.Intrinsic(name, [a, b]))
+    },
     _ => return Err(hir.reject(at, op)),
   }
   emit(cx, s, at, t, kind)

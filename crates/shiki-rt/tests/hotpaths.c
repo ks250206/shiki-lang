@@ -24,6 +24,15 @@ static Slot text(Frame *f, const char *s) {
 }
 
 int main(void) {
+  // Direct Core formatting can exceed the public to_fixed limit of 18.
+  char fixed[FIXED_CAP];
+  double largest = -0x1.fffffffffffffp1023;
+  int64_t bits;
+  memcpy(&bits, &largest, sizeof bits);
+  assert(fixed_text(bits, 1024, fixed) == 1335);
+  assert(fixed[0] == '-' && fixed[310] == '.' && fixed[1334] == '0');
+  assert(!fixed_text(bits, 1025, fixed) && !fixed_text(bits, -1, fixed));
+
   Context ctx = {0};
   Counts counts = {0};
   Site params = {.imm = 4};

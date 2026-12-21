@@ -871,11 +871,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->word = (properties[lo].mask >> (op >= 80 ? op - 75 : op - 54)) & 1;
     return 0;
   }
-  case 59: {
-    size_t len = (size_t)snprintf(msg, sizeof msg, "%" PRIu64, (uint64_t)x);
+  case 59: // int.unsigned_text
+  case 123: { // f64.fixed
+    char text[FIXED_CAP];
+    size_t len = op == 59 ? (size_t)snprintf(text, sizeof text, "%" PRIu64, (uint64_t)x)
+                          : fixed_text(x, y, text);
+    if (!len) return report(ctx, s, 9, "SHK-R008 invalid Core primitive argument");
     h = allocate(f, len, 1);
     if (!h) goto oom;
-    memcpy(h->fields, msg, len);
+    memcpy(h->fields, text, len);
     *out = zero;
     out->kind = TEXT;
     out->owner = h;

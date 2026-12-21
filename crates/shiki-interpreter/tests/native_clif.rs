@@ -329,7 +329,7 @@ fn unsupported_before_declaration() {
     let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
     let t = core.functions[1].blocks[0].terminator.as_mut().unwrap();
     t.kind = Exit::Trap {
-        code: "SHK-R001".into(),
+        code: "SHK-R002".into(),
         message: "explicit".into(),
     };
     let span = t.span;

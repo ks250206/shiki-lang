@@ -572,6 +572,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 ir::intrinsic::Intrinsic::ValueText | ir::intrinsic::Intrinsic::F64Text,
                 _,
             ) => 48,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Fixed, _) => 123,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrUpper, _) => 49,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrLower, _) => 50,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ValueNests, _) => 44,
@@ -1157,6 +1158,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .jump(exit, &[zero.into(), id.into(), take.into()]);
             }
             Exit::Trap { code, message } => {
+                s.body.b.set_cold_block(blocks[bi]);
                 // A comparison assertion displays the two already evaluated
                 // scalar operands. A plain assertion still uses its static message.
                 let comparison = f.blocks.iter().find_map(|pred| {
@@ -1186,7 +1188,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     let site = s.body.site(
                         t.span,
                         0,
-                        if code == EXPLICIT_TRAP { 9 } else { 10 },
+                        match code.as_str() {
+                            "SHK-R001" => abi::TrapCode::Overflow,
+                            EXPLICIT_TRAP => abi::TrapCode::Explicit,
+                            _ => abi::TrapCode::Contract,
+                        } as i64,
                         &[],
                         message.as_bytes(),
                     )?;
