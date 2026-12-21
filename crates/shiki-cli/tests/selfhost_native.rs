@@ -342,8 +342,13 @@ fn main() effects { Console } {
     let mut clif = String::new();
     native_codegen::verified_object_with_clif(&verified, |_, _| Ok(vec![0]), Some(&mut clif))
         .unwrap();
-    assert!(!clif.is_empty() && text.ends_with(&clif));
-    assert!(text.contains(" = call %shiki_rt_value("));
+    assert!(!clif.is_empty());
+    let symbolic = text.strip_suffix(&clif).expect("final optimized CLIF");
+    assert!(
+        symbolic.starts_with("; shiki ABI 3 slots 3 (before Core optimization and RC elision)\n")
+    );
+    assert!(symbolic.lines().all(|line| line.starts_with("; ")));
+    assert!(symbolic.contains(" = call %shiki_rt_value("));
     for op in [
         "; ssa.i64",
         " = sadd_overflow cold R001",
@@ -352,14 +357,14 @@ fn main() effects { Console } {
         "; reload.i64",
         "; brif v",
     ] {
-        assert!(text.contains(op), "missing hybrid plan operation {op}");
+        assert!(symbolic.contains(op), "missing hybrid plan operation {op}");
     }
     assert_eq!(
         text.as_bytes(),
         invoke(&["build", "main.shiki", "--emit", "clif"])
     );
     for (i, frame) in plan.functions.iter().enumerate() {
-        let section = text.split("; f").nth(i + 1).unwrap();
+        let section = symbolic.split("; f").nth(i + 1).unwrap();
         let mut blocks = section.split("; block").skip(1);
         for b in &frame.blocks {
             let listing = blocks.next().unwrap();

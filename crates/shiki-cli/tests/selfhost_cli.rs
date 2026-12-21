@@ -16,6 +16,7 @@ use std::{
 };
 
 const RUST: &str = env!("CARGO_BIN_EXE_shiki");
+const SECOND_DERIVATIVE: &str = "0.5.second_derivative(fn(x: F64) { x * x })";
 
 fn success(output: Output) -> Output {
     assert!(output.status.success(), "{output:?}");
@@ -91,6 +92,8 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
             .env_remove("SHIKI_STAGE2_BIN")
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env("SHIKI_CACHE_DIR", dir.join("cache"))
+            .env_remove("SHIKI_NO_CACHE")
             .env("SHIKI_PIPELINE", pipeline)
             .env_remove("SHIKI_PIPELINE_TRACE")
             .args(["build", "plain.shiki", "--target=native", "-o", output])
@@ -140,6 +143,12 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     );
 
     let explain = ["--explain", "--format", "json"];
+    let cold = success(build(&explain, "core", false));
+    let bytes = fs::read(&exe).unwrap();
+    let warm = success(build(&explain, "core", false));
+    assert_eq!(warm.stdout, cold.stdout);
+    assert_eq!(warm.stderr, cold.stderr);
+    assert_eq!(fs::read(&exe).unwrap(), bytes);
     let object = dir.join("plain-object");
     success(build_to(&["--emit", "obj"], "auto", true, "plain-object"));
     event("auto", "core");
@@ -409,11 +418,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
     );
     assert!(!dir.join("failed.exe").exists());
 
-    // The Native ABI planner rejects this operation after lowering.
-    let source = "// 式\r\nfn main() effects { Console } {\r\n  println(0.5.second_derivative(fn(x: F64) { x * x }))\r\n}\r\n";
-    let start = source
-        .find("0.5.second_derivative(fn(x: F64) { x * x })")
-        .unwrap();
+    // Both calls are unsupported. The first call must determine the diagnostic.
+    let source = format!(
+        "// 式\r\nfn main() effects {{ Console }} {{\r\n  println({SECOND_DERIVATIVE})\r\n  println(1.0.second_derivative(fn(x: F64) {{ x * x * x }}))\r\n}}\r\n"
+    );
+    let start = source.find(SECOND_DERIVATIVE).unwrap();
     fs::write(&src, source).unwrap();
     // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
     let _ = fs::remove_file(&exe);
@@ -427,7 +436,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         assert_eq!(row["feature"], "handler or intrinsic");
         assert_eq!(
             row["span"],
-            json!({"file":"plain.shiki", "startByte":start, "endByte":start+"0.5.second_derivative(fn(x: F64) { x * x })".len()})
+            json!({"file":"plain.shiki", "startByte":start, "endByte":start+SECOND_DERIVATIVE.len()})
         );
         assert_eq!(row["line"], 3);
         assert_eq!(row["column"], 11);
@@ -448,6 +457,15 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
             assert_eq!(d["code"], "SHK-B001");
             assert!(output.stdout.is_empty());
             assert_eq!(fs::read(&exe).unwrap(), b"untouched");
+            let object = build_to(
+                &["--emit", "obj", "--explain", "--format", "json"],
+                "core",
+                true,
+                "plain-object",
+            );
+            assert_eq!(object.status.code(), Some(1));
+            assert_eq!(object.stderr, output.stderr);
+            assert_eq!(event("core", "unsupported"), row);
         } else {
             assert_eq!(d["code"], "SHK-B004");
             assert_eq!(
@@ -510,8 +528,16 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         let row = event("core", "unsupported");
         assert!(row["feature"].as_str().unwrap().ends_with(feature), "{row}");
         assert_eq!(row["span"]["startByte"], source.find(at).unwrap());
+        // Rejections can reuse cached imports, but never populate the graph cache.
+        let retry = build(&explain, "core", true);
+        assert_eq!(retry.status.code(), Some(1));
+        assert_eq!(retry.stderr, refused.stderr);
+        assert_eq!(event("core", "unsupported"), row);
         assert_eq!(fs::read(&exe).unwrap(), b"untouched");
-        success(build(&explain, "auto", true));
+        let fallback = success(build(&explain, "auto", true));
+        assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+        let retry = success(build(&explain, "auto", true));
+        assert_eq!(retry.stderr, fallback.stderr);
         assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
         assert_eq!(
             success(Command::new(&exe).output().unwrap()).stdout,
@@ -867,6 +893,67 @@ fi
     assert_eq!(status.code(), Some(7));
 }
 
+// The standalone driver reports the original byte span for listings.
+// Bootstrap skips the symbolic checks for objects, but still checks listings.
+fn native_listing_profiles(dir: &Path, stage: &Path) {
+    let src = dir.join("plan.shiki");
+    let host = capture::compiler_host();
+    let build = |bootstrap: bool, emit: &str| {
+        let mut cmd = Command::new(stage);
+        cmd.current_dir(dir)
+            .env_remove("SHIKI_STAGE2_HANDOFF")
+            .env_remove("SHIKI_PIPELINE")
+            .args([
+                "build",
+                "plan.shiki",
+                "--no-cache",
+                "--emit",
+                emit,
+                "-o",
+                "plan.out",
+            ]);
+        if bootstrap {
+            cmd.args(["--profile", "compiler-bootstrap", "--compiler-host"])
+                .arg(&host);
+        }
+        cmd.output().unwrap()
+    };
+    let source = format!("fn main() effects {{ Console }} {{ println({SECOND_DERIVATIVE}) }}");
+    let start = source.find(SECOND_DERIVATIVE).unwrap();
+    fs::write(&src, source).unwrap();
+    let failed = build(false, "clif");
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(failed.stderr).unwrap().trim_end(),
+        format!(
+            "SHK-B001 0:{start}:{} handler or intrinsic",
+            start + SECOND_DERIVATIVE.len()
+        )
+    );
+    fs::write(&src, "fn main() effects { Console } { println(0.5.tan()) }").unwrap();
+    success(build(true, "obj"));
+    success(build(true, "clif"));
+    let listing = fs::read_to_string(dir.join("plan.out")).unwrap();
+    assert!(listing.contains("; f0 @::main -> Immediate\n"));
+    fs::write(&src, "fn main(x: Int) {}").unwrap();
+    for bootstrap in [false, true] {
+        let failed = build(bootstrap, "clif");
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8(failed.stderr).unwrap().trim_end(),
+            "SHK-B001 0:3:7 main parameters"
+        );
+    }
+    let failed = build(true, "obj");
+    assert_eq!(failed.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert_eq!(error["code"], "SHK-B001");
+    assert_eq!(
+        error["message"],
+        "SHK-B001 native object emission failed: unsupported feature: main parameters"
+    );
+}
+
 #[test]
 fn unified_cli() {
     let tmp = tempfile::tempdir().unwrap();
@@ -879,6 +966,7 @@ fn unified_cli() {
     if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
         check_native_routes(&dir, Some(&stage));
     }
+    native_listing_profiles(&dir, &stage);
     dispatch_regressions(&dir, &stage);
     let run = |exe: &Path, args: &[&str]| {
         Command::new(exe)
