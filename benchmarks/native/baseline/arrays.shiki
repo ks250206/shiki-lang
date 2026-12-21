@@ -1,0 +1,12 @@
+fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<1024 { xs = xs.push(i) }
+  let old = xs
+  let mut sum = 0
+  for i in 0..<20000 {
+    let j = i % xs.len()
+    xs[j] += i
+    sum += xs[j]
+  }
+  println(sum + old[100])
+}

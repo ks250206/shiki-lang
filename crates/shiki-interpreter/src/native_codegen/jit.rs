@@ -308,16 +308,31 @@ impl Jit {
     /// code, span, message and backtrace; past `deadline` the call stops at
     /// its next function entry or cycle edge and reports `SHK-R009`.
     pub fn call(&self, f: FnId, deadline: Option<Deadline>) -> Fallible<Literal> {
+        let Some(mode) = std::env::var_os("SHIKI_NATIVE_COUNTS") else {
+            return self.call_uncounted(f, deadline, None);
+        };
         let mut counts = Counts::default();
         let result = self.call_counted(f, deadline, &mut counts);
-        if std::env::var_os("SHIKI_NATIVE_COUNTS").is_some() {
-            eprintln!(
-                "alloc_count={} free_count={}\nretain_count={} release_count={}",
-                counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count
-            );
+        eprintln!(
+            "alloc_count={} free_count={}\nretain_count={} release_count={}",
+            counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count
+        );
+        if mode == "full" {
+            counts.print();
         }
         result
     }
+
+    /// Capture stdout without enabling instrumentation for tests or benchmarks.
+    pub fn call_uncounted(
+        &self,
+        f: FnId,
+        deadline: Option<Deadline>,
+        output: Option<&mut Vec<u8>>,
+    ) -> Fallible<Literal> {
+        self.invoke(f, deadline, std::ptr::null_mut(), output)
+    }
+
     pub fn call_counted(
         &self,
         f: FnId,
@@ -334,6 +349,16 @@ impl Jit {
         output: Option<&mut Vec<u8>>,
     ) -> Fallible<Literal> {
         *counts = Counts::default();
+        self.invoke(f, deadline, counts, output)
+    }
+
+    fn invoke(
+        &self,
+        f: FnId,
+        deadline: Option<Deadline>,
+        counts: *mut Counts,
+        output: Option<&mut Vec<u8>>,
+    ) -> Fallible<Literal> {
         if self.params.get(f.0) != Some(&0) {
             return Err(Diagnostic::new(
                 "SHK-T001",
@@ -444,14 +469,65 @@ impl Jit {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Counts {
-    pub alloc_count: usize,
-    pub free_count: usize,
-    pub retain_count: usize,
-    pub release_count: usize,
+// Keep this private ABI in lockstep with memory.c, including future additions.
+macro_rules! native_counts {
+    ($($field:ident),+ $(,)?) => {
+        #[repr(C)]
+        #[derive(Debug, Default, Clone, Copy)]
+        pub struct Counts {
+            $(pub $field: usize,)+
+        }
+
+        impl Counts {
+            fn print(&self) {
+                eprintln!(concat!("native_counts", $(" ", stringify!($field), "={}"),+), $(self.$field),+);
+            }
+        }
+
+        #[test]
+        fn counts_match_c_runtime() {
+            unsafe extern "C" {
+                fn shiki_jit_counts_layout(field: *const std::ffi::c_char) -> usize;
+            }
+            // SAFETY: constant NUL-terminated strings, no retained pointers.
+            unsafe {
+                assert_eq!(std::mem::size_of::<Counts>(), shiki_jit_counts_layout(c"size".as_ptr()));
+                assert_eq!(std::mem::align_of::<Counts>(), shiki_jit_counts_layout(c"align".as_ptr()));
+                $(assert_eq!(std::mem::offset_of!(Counts, $field),
+                    shiki_jit_counts_layout(concat!(stringify!($field), "\0").as_ptr().cast()),
+                    stringify!($field));)+
+            }
+        }
+    };
 }
+
+native_counts!(
+    alloc_count,
+    free_count,
+    retain_count,
+    release_count,
+    malloc_count,
+    malloc_bytes,
+    calloc_count,
+    calloc_bytes,
+    realloc_count,
+    realloc_bytes,
+    payload_bytes,
+    zero_init_bytes,
+    frame_count,
+    chunk_count,
+    chunk_reuse_count,
+    frame_init_bytes,
+    copy_bytes,
+    cow_count,
+    cow_bytes,
+    opcode_count,
+    worker_count,
+    frameless_count,
+    sync_count,
+    reload_count,
+    vector_checks_elided,
+);
 
 /// Per-call state behind `RtContext::user`.
 struct Runtime<'a> {

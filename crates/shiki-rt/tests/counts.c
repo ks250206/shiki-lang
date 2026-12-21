@@ -1,0 +1,141 @@
+// The real frame, Slot and parallel implementations with a minimal trap sink.
+#define SHIKI_PARALLEL
+#include "../c/shiki_rt.h"
+#include "../c/memory.c"
+#include "../c/utf8.c"
+#include "../c/math.c"
+#include "../c/numbers.c"
+#include "../c/io.c"
+typedef struct { U code; const char *upper, *lower; } CaseMapping;
+#include "case.inc"
+#include "../c/values.c"
+#include "../c/maps.c"
+#include "../c/collections.c"
+#include "../c/simd.c"
+#include "../c/columnar.c"
+
+typedef struct { char *message; } Pending;
+static __thread Pending pending;
+static __thread int failed, in_worker;
+static __thread U callers[DEPTH];
+U shiki_rt_trap(Context *ctx, const Trap *t) {
+  (void)ctx;
+  assert(t->code == 3);
+  return failed = 1;
+}
+// Two partitions even on a one-CPU test host.
+#define sysconf(key) 2
+#include "../c/parallel.c"
+#undef sysconf
+
+static Frame *root(Context *ctx, Counts *counts) {
+  Site params = {.imm = 3};
+  Frame *f = shiki_rt_frame(ctx, NULL, NULL, counts, &params);
+  assert(f && f->counts == counts);
+  return f;
+}
+
+static void objects(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c);
+  Header *child = allocate(f, 2, 8);
+  f->slots[0] = (Slot){.kind = ARRAY, .owner = child, .ptr = child->fields, .u.len = 2};
+  assert(c.frame_count == 1 && c.chunk_count == 1 && !c.chunk_reuse_count);
+  assert(c.frame_init_bytes == 144 && c.malloc_count == 1 && c.malloc_bytes == 262176);
+  assert(c.alloc_count == 1 && c.calloc_count == 2 && c.calloc_bytes == 96);
+  assert(c.zero_init_bytes == 96 && c.payload_bytes == 16);
+  // Two references to the same array in one variant. Its last release
+  // recursively drops the two pins. The original remains in slot zero.
+  Site *site = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  site->n = 2;
+  site->dst = 2;
+  assert(!shiki_rt_value(&ctx, f, site, VARIANT));
+  assert(c.alloc_count == 2 && c.calloc_count == 4 && c.calloc_bytes == 272);
+  assert(c.retain_count == 2 && !c.release_count && c.payload_bytes == 112);
+  assert(c.opcode_count == 1 && c.zero_init_bytes == 272);
+  // A failing child frame holds one more pin. Finish the failed frames
+  // with the same UINT32_MAX sentinel as compiled unwind edges.
+  Site params = {.imm = 2};
+  Frame *inner = shiki_rt_frame(&ctx, f, NULL, &c, &params);
+  inner->slots[0] = retain(inner, f->slots[2]);
+  inner->slots[1] = (Slot){.kind = INTEGER, .word = 99};
+  site->ids[1] = 1;
+  site->dst = 1;
+  assert(shiki_rt_value(&ctx, inner, site, 15) && failed);
+  shiki_rt_finish(inner, f, NULL, NULL, UINT32_MAX, 0);
+  assert(c.release_count == 1 && !c.free_count);
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  assert(c.free_count == 2 && c.release_count == 5 && c.retain_count == 3);
+  assert(c.opcode_count == 2 && c.chunk_reuse_count == 1 && c.frame_init_bytes == 240);
+  failed = 0;
+  free(site);
+}
+
+static void growth(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c);
+  Header *h = allocate(f, 1, 8);
+  h->descriptor = int_lanes;
+  f->slots[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};
+  f->slots[1] = (Slot){.kind = INTEGER, .word = 7};
+  Site *site = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  site->imm = 1;
+  site->n = 2;
+  site->dst = 2;
+  site->ids[1] = 1;
+  assert(!shiki_rt_value(&ctx, f, site, 18));
+  assert(c.realloc_count == 1 && c.realloc_bytes == 24 && c.payload_bytes == 24);
+  assert(!c.copy_bytes && !c.cow_count);
+  // The first push retained the original. A second push must detach.
+  site->ids[0] = 2;
+  site->dst = 1;
+  assert(!shiki_rt_value(&ctx, f, site, 18));
+  assert(c.copy_bytes == 16 && c.cow_bytes == 16 && c.cow_count == 1);
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  free(site);
+}
+
+static U identity(Context *ctx, Frame *f, const Site *call, int64_t *out, Counts *c) {
+  (void)out;
+  assert(f->counts == c && ctx->user == c);
+  Site one = {.imm = 1, .dst = 1};
+  assert(!shiki_rt_value(ctx, f, &one, INTEGER));
+  f->slots[call->dst] = retain(f, f->slots[0]);
+  return 0;
+}
+
+static void workers(Counts *counts) {
+  Context ctx = {0};
+  Frame *f = root(&ctx, counts);
+  Header *xs = allocate(f, 512, sizeof(Slot));
+  xs->len = 512;
+  f->slots[0] = (Slot){.kind = ARRAY, .owner = xs, .ptr = xs->fields, .u.len = 512};
+  Site *site = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  site->n = 2;
+  site->dst = 2;
+  site->ids[1] = 1;
+  assert(!shiki_rt_parallel(&ctx, f, site, identity, counts));
+  assert(f->slots[2].u.len == 512);
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  free(site);
+}
+
+int main(void) {
+  objects();
+  growth();
+  workers(NULL);
+  Counts c = {0};
+  workers(&c);
+  // Input, two partitions, joined result. One additional worker table
+  // calloc. Three independent frame chains, each with three slots.
+  assert(c.worker_count == 2 && c.opcode_count == 2);
+  assert(c.alloc_count == 4 && c.free_count == 4);
+  assert(c.retain_count == 2 && c.release_count == 6);
+  assert(c.frame_count == 3 && c.frame_init_bytes == 432);
+  assert(c.malloc_count == 3 && c.malloc_bytes == 3 * 262176);
+  assert(c.payload_bytes == 3 * 512 * 48 && c.copy_bytes == 2 * 512 * 48);
+  assert(c.calloc_count == 9 && c.calloc_bytes == 4 * 80 + c.payload_bytes + 2 * sizeof(Worker));
+  assert(c.zero_init_bytes == c.calloc_bytes);
+}

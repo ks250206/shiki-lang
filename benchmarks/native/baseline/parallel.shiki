@@ -1,0 +1,8 @@
+fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<1024 { xs = xs.push(i) }
+  let ys = xs.par_map(fn(x) { x * 2 + 1 })
+  let mut sum = 0
+  for i in 0..<ys.len() { sum += ys[i] }
+  println(sum)
+}

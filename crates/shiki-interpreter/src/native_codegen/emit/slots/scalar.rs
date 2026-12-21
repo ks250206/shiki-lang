@@ -145,10 +145,13 @@ impl<M: Module> Slots<'_, '_, M> {
         let out = b.ins().stack_addr(I64, slot, 0);
         let argv = if args.is_empty() {
             let null = b.ins().iconst(I64, 0);
-            vec![ctx, null, null, out, null]
+            vec![ctx, null, null, out, self.counts]
         } else {
             let mut argv = vec![ctx, out];
             argv.extend(args.iter().map(|&v| self.read(v)));
+            if self.body.rt.instrument {
+                argv.push(self.counts);
+            }
             argv
         };
         let status = self.body.status(id, &argv);
@@ -196,6 +199,7 @@ impl<M: Module> Slots<'_, '_, M> {
     // arrive in memory. No helper may move a verified scalar (Immediate).
     pub(super) fn reload(&mut self, id: ValueId) {
         if let Some(&reg) = self.regs.get(&id) {
+            self.count(std::mem::offset_of!(Counts, reload_count), 1);
             let value = self.load(id, 0, reg.ty);
             self.body.b.def_var(reg.var, value);
             if reg.kind != FLOAT32 {
@@ -218,6 +222,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     fn store(&mut self, id: ValueId, reg: Register) {
+        self.count(std::mem::offset_of!(Counts, sync_count), 1);
         let value = self.read(id);
         let addr = self.address(id);
         let kind = self.body.b.ins().iconst(I32, reg.kind);
@@ -657,6 +662,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let b = &mut self.body.b;
         b.ins().brif(status, failure, &[], work, &[]);
         b.switch_to_block(work);
+        // Two indexed operands for each of two guarded lanes.
+        self.count(std::mem::offset_of!(Counts, vector_checks_elided), 4);
+        let b = &mut self.body.b;
         let offset = b.ins().imul_imm_s(pos, 8);
         let [a, bv] = lanes.map(|(_, _, ptr)| {
             let addr = b.ins().iadd(ptr, offset);

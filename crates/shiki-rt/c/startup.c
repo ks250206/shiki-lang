@@ -5,14 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
-#if defined(SHIKI_PARALLEL) || defined(SHIKI_BENCH)
 // winnt.h typedefs BOOLEAN, also a slot tag.
 #define BOOLEAN WinBoolean
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #undef BOOLEAN
 #undef TEXT
-#endif
 #include <io.h>
 #include <fcntl.h>
 #define terminal() _isatty(2)
@@ -97,7 +95,7 @@ typedef struct {
 } Pending;
 static SHIKI_TLS Pending pending;
 
-static U fail(U count, U id, const Location *loc, const char *code, const char *msg, size_t len) {
+static U fail(Counts *counts, U count, U id, const Location *loc, const char *code, const char *msg, size_t len) {
     if (failed) return 1;
     failed = 1;
     pending.count = count;
@@ -116,28 +114,28 @@ static U fail(U count, U id, const Location *loc, const char *code, const char *
     } else {
         snprintf(pending.code, sizeof pending.code, "%s", code);
     }
-    pending.message = malloc(len ? len : 1);
+    pending.message = rt_malloc(counts, len ? len : 1);
     if (pending.message) {
-        memcpy(pending.message, msg, len);
+        rt_copy(counts, pending.message, msg, len);
         pending.len = len;
     }
     return 1;
 }
 
 #ifdef SHIKI_MAIN_RESULT
-static void check_main_result(Slot v) {
+static void check_main_result(Counts *counts, Slot v) {
     if (v.word != 1) return;
-    Sink sink = {0};
+    Sink sink = {.counts = counts};
     if (show(&sink, project(v, 0)) && !sink.failed)
-        fail(1, entry, &table.rows[entry], "SHK-R011", (const char *)sink.buffer, sink.used);
+        fail(counts, 1, entry, &table.rows[entry], "SHK-R011", (const char *)sink.buffer, sink.used);
     else
-        fail(1, entry, &table.rows[entry], "SHK-B002", "allocation failed", 17);
+        fail(counts, 1, entry, &table.rows[entry], "SHK-B002", "allocation failed", 17);
     free(sink.buffer);
 }
 #elif defined(SHIKI_MAIN_OPTION)
-static void check_main_result(Slot v) {
+static void check_main_result(Counts *counts, Slot v) {
     if (v.kind == NICHE_OPT ? !v.owner : !v.word)
-        fail(1, entry, &table.rows[entry], "SHK-R011", "main returned None", 18);
+        fail(counts, 1, entry, &table.rows[entry], "SHK-R011", "main returned None", 18);
 }
 #endif
 
@@ -189,10 +187,10 @@ U shiki_rt_enter(Context *ctx, U id) {
     if (!ctx->depth) entry = id;
     if (shiki_rt_poll(ctx)) return 1;
     if (ctx->depth == DEPTH && !strcmp(str(table.rows[id].name), "<closure>"))
-        return fail(DEPTH, ctx->frame, &table.rows[ctx->frame], "SHK-R005", "call depth limit exceeded", 25);
+        return fail(ctx->user, DEPTH, ctx->frame, &table.rows[ctx->frame], "SHK-R005", "call depth limit exceeded", 25);
     if (ctx->depth) callers[ctx->depth - 1] = ctx->frame;
     if (ctx->depth == DEPTH)
-        return fail(DEPTH + 1, id, &table.rows[id], "SHK-R005", "call depth limit exceeded", 25);
+        return fail(ctx->user, DEPTH + 1, id, &table.rows[id], "SHK-R005", "call depth limit exceeded", 25);
     ++ctx->depth;
     ctx->frame = id;
     return 0;
@@ -200,12 +198,12 @@ U shiki_rt_enter(Context *ctx, U id) {
 
 U shiki_rt_poll(Context *ctx) {
     if (ctx->cancel && *ctx->cancel)
-        return fail(1, entry, &table.rows[entry], "SHK-R009", "cancelled", 9);
+        return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", "cancelled", 9);
     if (timeout_ms && !(++ticks % 1024) &&
         (double)(clock() - started) * 1000 / CLOCKS_PER_SEC >= timeout_ms) {
         char message[80];
         snprintf(message, sizeof message, "test timed out after %u ms", timeout_ms);
-        return fail(1, entry, &table.rows[entry], "SHK-R009", message, strlen(message));
+        return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", message, strlen(message));
     }
     return 0;
 }
@@ -220,13 +218,12 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
         const Location *loc = &table.rows[i];
         if (loc->span.file == t->span.file && loc->span.start == t->span.start &&
             loc->span.end == t->span.end)
-            return fail(ctx->depth, t->frame, loc, diagnostic_code(t->code), t->message, t->len);
+            return fail(ctx->user, ctx->depth, t->frame, loc, diagnostic_code(t->code), t->message, t->len);
     }
     fputs("missing native trap location\n", stderr);
     return 1;
 }
 
-#ifdef SHIKI_BENCH
 #ifdef _WIN32
 static int64_t bench_now(void) {
     LARGE_INTEGER t, hz;
@@ -241,7 +238,24 @@ static int64_t bench_now(void) {
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 #endif
+
+// On Linux wait4 can include the parent's pre-exec address space. Read
+// the current executable's own high-water mark after stopping the timer.
+static size_t image_peak_bytes(void) {
+#ifdef __linux__
+    FILE *file = fopen("/proc/self/status", "r");
+    size_t kb = 0;
+    if (file) {
+        char line[256];
+        while (fgets(line, sizeof(line), file))
+            if (sscanf(line, "VmHWM: %zu kB", &kb) == 1) break;
+        fclose(file);
+    }
+    return kb * 1024;
+#else
+    return 0;
 #endif
+}
 
 #ifdef SHIKI_EMBEDDED_STAGE2
 int shiki_stage2_entry(void) {
@@ -283,8 +297,12 @@ int main(int argc, char **argv) {
         timeout_ms = (U)strtoul(deadline, NULL, 10);
         started = clock();
     }
-    Counts counts = {0};
-    ctx.user = &counts;
+    const char *mode = getenv("SHIKI_NATIVE_COUNTS");
+    Counts counts;
+    if (mode) {
+        memset(&counts, 0, sizeof(counts));
+        ctx.user = &counts;
+    }
 #ifdef SHIKI_BENCH
     if (argc != 4) return 1;
     int warmup = atoi(argv[2]), n = atoi(argv[3]);
@@ -315,10 +333,27 @@ int main(int argc, char **argv) {
         printf("\n");
     }
 #else
+    int measure = getenv("SHIKI_NATIVE_TIMINGS") != NULL;
+    int64_t begin = measure ? bench_now() : 0;
     U status = shiki_program_main(&ctx, &scratch);
+    if (measure) {
+        int64_t end = bench_now();
+        fprintf(stderr, "shiki_main_start_ns=%lld shiki_main_ns=%lld image_peak_bytes=%zu\n",
+                (long long)begin, (long long)(end - begin), image_peak_bytes());
+    }
 #endif
-    if (getenv("SHIKI_NATIVE_COUNTS"))
+    if (mode)
         fprintf(stderr, "alloc_count=%zu free_count=%zu\nretain_count=%zu release_count=%zu\n", counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);
+    if (mode && !strcmp(mode, "full")) {
+#define COUNT_PRINT(name) fprintf(stderr, #name "=%zu ", counts.name);
+        fputs("native_counts ", stderr);
+        SHIKI_COUNTS(COUNT_PRINT)
+#undef COUNT_PRINT
+#ifdef SHIKI_FOLDED_CHECKS
+        fprintf(stderr, "folded_checks=%zu", (size_t)SHIKI_FOLDED_CHECKS);
+#endif
+        fputc('\n', stderr);
+    }
     if (failed) emit_failure();
     return failed || status != 0;
 }

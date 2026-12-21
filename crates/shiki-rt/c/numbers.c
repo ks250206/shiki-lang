@@ -1,6 +1,7 @@
 #include <math.h>
 #ifdef SHIKI_BOOTSTRAP_NUMBERS
 #define SHIKI_COMPILER_NUMBERS
+#define rt_number(counts, ...) SHIKI_BOOTSTRAP_NUMBERS(__VA_ARGS__)
 #else
 #include <stdio.h>
 #include <stdlib.h>
@@ -1150,7 +1151,7 @@ static double canonical_nan(double v) {
   return isnan(v) ? fmWords(0x7ff80000, 0) : v;
 }
 
-static int64_t user_number(U op, int64_t x, int64_t y, int64_t cmp,
+static int64_t rt_number(Counts *counts, U op, int64_t x, int64_t y, int64_t cmp,
                            const void *ptr, size_t len) {
   double a, b, v;
   memcpy(&a, &x, 8);
@@ -1173,9 +1174,9 @@ static int64_t user_number(U op, int64_t x, int64_t y, int64_t cmp,
   case 73: return !!isfinite(a);
   case 74: case 75: {
     if (!len || !ptr || len == SIZE_MAX) return 0;
-    char *s = malloc(len+1), *end;
+    char *s = rt_malloc(counts, len+1), *end;
     if (!s) return 0;
-    memcpy(s, ptr, len);
+    rt_copy(counts, s, ptr, len);
     s[len] = 0;
     v = strtod(s, &end);
     int ok = end == s+len && !strchr(" \t\r\n\v\f", s[0]) && !strpbrk(s, "xX(");
@@ -1297,6 +1298,5 @@ static inline size_t fixed_text(int64_t bits, int64_t digits, char *out) {
 static size_t user_float_text(int64_t bits, unsigned char *out, size_t cap) {
   return decimal_text(bits, out, cap, 0, 0);
 }
-#define SHIKI_BOOTSTRAP_NUMBERS user_number
 #define SHIKI_BOOTSTRAP_TEXT user_float_text
 #endif

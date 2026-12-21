@@ -555,3 +555,47 @@ fn phase_1c_programs_as_tests() {
         agree(dir.path(), &["test", name, "--format", "json"]);
     }
 }
+
+#[test]
+fn full_counts_only_instrument_emitted_operations_on_request() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        "fn step(x: Int) -> Int { if x < 10 { x + 2 } else { x - 2 } }\n\
+         fn main() effects { Console } { let xs = [1, 2]; println(step(step(xs[0]))) }",
+    )
+    .unwrap();
+    for flag in ["0", "1"] {
+        let run = shiki(
+            dir.path(),
+            &["run", "main.shiki", "--target", "jit"],
+            &[
+                ("SHIKI_OPT_DISABLE", "inline"),
+                ("SHIKI_NATIVE_COUNTS", "full"),
+                ("SHIKI_NATIVE_INSTRUMENT", flag),
+            ],
+        );
+        assert_eq!(run.status, 0, "{}", run.stderr);
+        assert_eq!(run.stdout, "5\n");
+        let line = run
+            .stderr
+            .lines()
+            .find(|l| l.starts_with("native_counts "))
+            .unwrap();
+        let count = |key: &str| {
+            line.split_ascii_whitespace()
+                .find_map(|pair| pair.strip_prefix(key))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert_eq!(count("frame_count="), 1);
+        assert_eq!(count("alloc_count="), 1);
+        // Header + two words, plus the two-cursor console traversal.
+        assert_eq!(count("calloc_bytes="), 96 + 2 * 64);
+        let enabled = usize::from(flag == "1");
+        assert_eq!(count("frameless_count="), 2 * enabled);
+        assert_eq!(count("sync_count="), 3 * enabled);
+        assert_eq!(count("reload_count="), enabled);
+    }
+}

@@ -7,14 +7,14 @@ Run on a release build; --check is for the Linux CI runner.
 
 import argparse
 import json
-import os
 import platform
-import statistics
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+import native_measure
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "arrays"
 # Expected stdout, interpreter and Cranelift/shiki-rt native median limits in
@@ -74,18 +74,22 @@ def measure(cli, folder, iterations, check):
     for name, (expected, _, _) in CASES.items():
         if samples[name]["stdout"] != expected:
             raise ValueError(f"{name}: interpreter returned {samples[name]['stdout']!r}")
-        exe = folder / (name + (".exe" if os.name == "nt" else ""))
+        # Preserve the historical process samples (including startup and
+        # bundled runners). No auto observation enters the direct AOT series.
         source = ROOT / f"{name}.shiki"
-        command(cli, "build", source, "--target", "native", "-o", exe)
-        times = []
-        for _ in range(1 + max(3, iterations)):
-            start = time.perf_counter_ns()
-            stdout = command(exe, timeout=30 if check else 600)
-            times.append(time.perf_counter_ns() - start)
-            if stdout != expected:
-                raise ValueError(f"{name}: native returned {stdout!r}")
-        samples[name]["nativeSamplesNs"] = times[1:]
-        samples[name]["nativeMedianNs"] = statistics.median(times[1:])
+        row, exe = native_measure.build(
+            cli, source, expected.encode(), folder / name, "auto", "cold",
+            "array_process", native_measure.metadata(cli.parent.name)
+        )
+        samples[name]["nativeMeasurement"] = row
+        if not exe.is_file():
+            raise ValueError(f"{name}: {row['status']} {row['reason']}")
+        for i in range(1 + max(3, iterations)):
+            if not native_measure.execute(row, exe, expected.encode(), warmup=i == 0,
+                                          timeout=30 if check else 600):
+                raise ValueError(f"{name}: {row['status']} {row['reason']}")
+        samples[name]["nativeSamplesNs"] = row["process"]["samplesNs"]
+        samples[name]["nativeMedianNs"] = row["process"]["medianNs"]
     return samples
 
 

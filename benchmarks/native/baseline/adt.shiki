@@ -1,0 +1,14 @@
+enum Entry { Pair(String, Array[Int]), Empty }
+fn score(entry: Entry) -> Int {
+  match entry {
+    Entry.Pair(label, xs) => label.len() + xs[0],
+    Entry.Empty => 0,
+  }
+}
+fn main() effects { Console } {
+  let mut total = 0
+  for i in 0..<1000 {
+    total += score(Entry.Pair("row", [i]))
+  }
+  println(total)
+}

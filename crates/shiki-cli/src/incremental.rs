@@ -103,6 +103,7 @@ fn identity() -> Option<&'static Sha256> {
         for variable in [
             "SHIKI_PIPELINE",
             "SHIKI_OPT_DISABLE",
+            "SHIKI_NATIVE_INSTRUMENT",
             "SHIKI_NATIVE_OPT_ENABLE",
             "SHIKI_NATIVE_OPT_DISABLE",
             "SHIKI_CRANELIFT_OPT_LEVEL",

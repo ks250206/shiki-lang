@@ -202,10 +202,9 @@ fn compiled(
             .or_else(|| jit.function("@::main"))
             .ok_or_else(|| error("missing JIT entry"))?;
         let mut output = Vec::new();
-        let mut counts = Default::default();
         return sampler::sample(warmup, fixed, || {
             output.clear();
-            jit.call_with_output(main, None, &mut counts, Some(&mut output))
+            jit.call_uncounted(main, None, Some(&mut output))
                 .map(|_| ())
         });
     }

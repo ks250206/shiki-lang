@@ -174,3 +174,109 @@ for i in 0..<(n * n) { a = a.push((i % 13).to_f64()) }
   は計 38 件成功、既存の手動ベンチマーク 1 件は対象外。`shiki-rt` は 5 件成功。
   `cargo fmt --all -- --check` とワークスペース全ターゲットの
   `cargo clippy --release --workspace --all-targets --locked -- -D warnings` も通過した。
+
+## 追補 — Phase 13.0a の計測規約（#598）
+
+Runtime ABI 3 と Slot ABI 3 を維持する。非公開の `Counts` は 64 ビットの
+`size_t` 25 個。C の宣言・ワーカーの加算・詳細表示は同じフィールド一覧を使う。
+JIT はリンク先の C にサイズ、アラインメント、各フィールドのオフセットを問い合わせて
+テストする。個々のワーカーは自分のフレームを解放してから親に一度だけ加算する。
+並列化できず呼出元で処理した区間も同じ規則に従う。
+
+### 再現と判定
+
+```sh
+python3 scripts/selfhost_bootstrap.py --release --keep-stage2-standalone target/standalone
+export SHIKI_STAGE2_BIN="$PWD/target/standalone/stage2"
+python3 -B scripts/bench_stage2_native.py --check
+python3 -B scripts/bench_stage2_native.py --warmup 2 --iterations 5 --json target/native.json
+python3 -B scripts/test_stage2_native.py
+```
+
+- PR は小さい 4 入力の経路と出力を検査する。main と手動実行では計測も行い、
+  `shiki-native-baseline` を保存する。Slots は従来の整数版の結果を標準出力で照合し、
+  配列は共有解除、ADT は子を持つ列挙型、並列は 256 要素の 4 区間を使う。
+  `--suite arrays` と `--suite collections` は元の入力を使う。
+  #580 の追加ケースは `--manifest paths.json` にファイル相対パスから期待する
+  標準出力への JSON オブジェクトを指定する。例は `{"sum.shiki":"42\n"}`。
+- ビルドごとに新しい trace を読み、要求と対象の一致を確認する。記録が欠落・重複
+  した場合は `unrecorded`。実行前は `executionStatus=not_run`。
+  `autoReachability` と `directAot` は独立で、後者は新規の非計測コードに対する
+  `stage2`・`native`・明示的な `core`・最終経路 `core`・全回出力一致が必要。
+  予熱完了後に入力順を正逆交互にして最低 5 回測定する。途中で不一致や異常終了が
+  あればその入力を丸ごと除外する。未対応、SHK-B001 による拒否、同梱経路は
+  理由とともに保存する。JIT は別の `bench_jit.py` で測る。
+- `--compare 前回.json` は双方の直接実行で入力、出力、CPU、設定、予熱、RSS
+  の計測方法が一致する場合だけ、中央値・ピーク RSS・実行ファイルサイズの差
+  （今回 − 前回）を出す。不一致の項目は `incompatible` として記録する。
+  CI はローカルの Ryzen 環境と CPU が異なり、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`
+  を指定する。定期計測の比較元には、直前に成功した main の CI 成果物
+  `shiki-native-baseline` 内の `native-baseline.json` を使う。取得できない場合は
+  今回の計測結果のみを保存する。
+- `build` は CLI 起動からリンク終了まで。空の専用キャッシュから始める cold と、
+  同じディレクトリで再ビルドする warm を分け、キャッシュの記録を残す。
+  OS のページキャッシュは消去しない。`selfhost_bootstrap.py` の
+  `measurements` は `compiler-bootstrap` の各 1 回（予熱なし）。
+  従来の `buildMs` と同じ区間で、コンパイラの起動、成果物保存、ツール情報の取得を含む。
+  Stage 2 → 3 の値は通常ビルドの系列に含めない。出力検証は Stage 2 と 3 の固定点比較。
+- 単位は ns、バイト、回。`startup` は親の起動要求から子での main 呼び出し直前、
+  `execution` は `shiki_program_main` のみ、`process` は終了待ちまで。
+  時計の基準が合わない場合の起動時間は null。実行時間には明示的な出力と解放を含む。
+  実行時の `peakRssBytes` は timing のみで記録する。Linux では main 終了直後の
+  `/proc/self/status` の VmHWM を使い、取得不能なら null とする。
+  `wait4` は exec 前の親のメモリも含み得るため、Linux ではビルドの
+  `build.peakRssBytes` と自己ビルドの計測に限って使う。
+  既存の `bench_arrays.py` の `nativeMedianNs` は引き続き起動込みの auto 経路。
+
+### カウンタの意味
+
+- 通常は AOT、JIT、並列ワーカーに null を渡す。C にはポインタ判定が残る。
+  `SHIKI_NATIVE_INSTRUMENT=1` でビルドすると Slots に動的な加算を生成する。
+  この実行ファイルはカウンタを指定しなくても時間比較には使わない。
+  `SHIKI_NATIVE_COUNTS=1` の従来の 2 行を保ち、`full` の場合だけ詳細を追加する。
+- `alloc_count` は生成に成功した所有オブジェクト。`malloc/calloc/realloc` は
+  C ランタイムからの直接の要求回数と要求サイズ（失敗を含む）。
+  ライブラリ内部、OS、Rust ホスト、外部プロバイダの確保や常駐量は含めない。
+  `payload_bytes` は所有データの容量と拡張分、`zero_init_bytes` は成功した
+  calloc、`frame_init_bytes` はフレームの Slot ゼロ初期化。これらは重なるため足さない。
+  `chunk_reuse_count` は新しい Chunk を確保せずに置けたフレーム数。
+- `copy_bytes` は明示的なバッファ転送、配列・HAMT の複製と並列分割・結合で
+  書いたデータ量。共有解除に伴う `cow_bytes` はその内数。realloc 内部の移動、
+  数値のビット変換、通常の Slot 代入、ライブラリ内部の転送は数えない。
+  `retain_count/release_count` は所有オブジェクトの参照操作。子の解放も含む。
+- Slots のフレームなし呼び出し率は `frameless_count` を
+  `frameless_count + frame_count - worker_count` で割る（ワーカーの仮の親を除く）。
+  分母となる呼び出し回数が 0 の場合、`framelessRate` は null。
+  `opcode_count` は `shiki_rt_value` 呼び出し、
+  `sync_count/reload_count` は実行したスカラーの書き戻し・再読込を数える。
+  Stage 2 の `folded_checks` は境界検査除去パスで実際に消した Index 命令数。
+  範囲の証明だけでは加算しない。`vector_checks_elided` は一括ガードを通って実行した
+  ベクトル読み込みで省いた要素ごとの検査回数。静的な命令数とは別に扱う。
+
+M3 では同じ入力 SHA、期待出力、CPU、設定、測定区間で再測定し、JSON と
+bootstrap report を #620（#597）に渡す。この初期値を CI の時間制限には使わない。
+
+### 初期値（Linux x86-64、d23cbd7）
+
+[全 16 記録と生データ](../benchmarks/native/baseline/linux-x86_64.json)。
+AMD Ryzen 7 8745H、論理 CPU 12、Rust 1.100.0 release、GCC 15.2.0、Python 3.14.4。
+Stage 1 は修正前のヘッダーを埋め込んでいたため、この Stage 2 の生成時だけ
+`-D_POSIX_C_SOURCE=200809L` を C ドライバから指定した。計測対象のユーザー
+プログラムは現在の共有ライブラリと通常のフラグでビルドした。
+`auto` は 4/4 が直接経路に到達した。以下は強制 `core` のみで、
+全回の標準出力が一致した。起動と実行は 2 回の予熱後に正逆交互で 5 回、
+ビルドは各条件で 1 回、RSS は実行 5 回の最大値。
+
+| 入力 | 実行中央値 [最小–最大] µs | 起動中央値 µs | ビルド cold / warm ms | RSS KiB | 実行ファイル B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Slots | 79.0 [52.9–96.0] | 711.8 | 2323.7 / 66.0 | 2776 | 456072 |
+| 配列 | 564.2 [508.9–679.3] | 750.0 | 2324.7 / 65.9 | 2760 | 451944 |
+| ADT | 235.8 [216.3–343.7] | 723.8 | 2313.1 / 65.5 | 2772 | 451976 |
+| 並列 map | 436.5 [419.0–545.9] | 693.4 | 2535.9 / 72.9 | 3304 | 464952 |
+
+計測用に別ビルドした 1 回ずつの論理確保と解放は順に 3/3、3/3、
+3000/3000、16/16。配列の realloc 要求は 14 回で計 25208 B、
+明示的なコピーは共有解除 1 回の 8192 B。並列 map は 4 区間で
+98304 B を分割・結合した。この 4 入力とは別に `Cli.args` を使う
+非同期関数を測り、`auto` の同梱経路と `core` の拒否がいずれも
+直接実行の集計に入らないことを確認した。
