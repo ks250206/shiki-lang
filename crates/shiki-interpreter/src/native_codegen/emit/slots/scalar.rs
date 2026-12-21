@@ -371,7 +371,7 @@ impl<M: Module> Slots<'_, '_, M> {
             && matches!(i.op, Op::Index(a, k) if a == source && k == index)
             && self.proofs.in_bounds.contains(&i.result.id)
         {
-            self.elided += 1;
+            self.elided.0 += 1;
         } else {
             let len = self.load(source, LEN, I64);
             let bad = self
@@ -539,6 +539,12 @@ impl<M: Module> Slots<'_, '_, M> {
                 Literal::Char(c) => self.body.b.ins().iconst(I64, i64::from(u32::from(c))),
                 Literal::F64(bits) => self.body.b.ins().f64const(Ieee64::with_bits(bits)),
             },
+            // Issue #607: an independently proven loop increment i + 1.
+            Op::CheckedAdd(x, y) if self.proofs.no_overflow.contains(&d.id) => {
+                let (x, y) = (self.read(x), self.read(y));
+                self.elided.1 += 1;
+                self.body.b.ins().iadd(x, y)
+            }
             Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y) => {
                 let (x, y) = (self.read(x), self.read(y));
                 let b = &mut self.body.b;

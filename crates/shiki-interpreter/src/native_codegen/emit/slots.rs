@@ -36,6 +36,8 @@ const SIMD_FALLBACK: u32 = 0xffff_fff0;
 pub(in crate::native_codegen) struct Proofs {
     /// `Index` results whose offset is below the length of the same sequence.
     pub in_bounds: BTreeSet<ValueId>,
+    /// `CheckedAdd(i, 1)` loop increments that cannot overflow.
+    pub no_overflow: BTreeSet<ValueId>,
 }
 
 struct Slots<'a, 'b, M> {
@@ -48,8 +50,8 @@ struct Slots<'a, 'b, M> {
     synced: BTreeSet<ValueId>,
     complex: BTreeSet<ValueId>,
     proofs: Proofs,
-    /// Emitted bounds checks actually omitted.
-    elided: usize,
+    /// Emitted (bounds, overflow) checks actually omitted.
+    elided: (usize, usize),
 }
 impl<M: Module> Body<'_, '_, M> {
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
@@ -1096,7 +1098,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         rc: plan.rc_elision,
         option_repr,
         proofs,
-        elided: 0,
+        elided: (0, 0),
     };
     s.body.b.switch_to_block(ready);
     if scalar {
@@ -1545,7 +1547,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .jump(exit, &[one.into(), none.into(), none.into()]);
         }
     }
-    out.elided_bounds_checks += s.elided;
+    out.elided_bounds_checks += s.elided.0;
+    out.elided_overflow_checks += s.elided.1;
     let mut body = s.body;
     body.b.switch_to_block(exit);
     if !scalar {

@@ -113,6 +113,8 @@ pub struct Generated {
     /// were not emitted because the final Core proved them. These count
     /// emitted code, not the certified IDs of the Core analysis.
     pub elided_bounds_checks: usize,
+    /// Issue #607: loop increments emitted without an overflow branch.
+    pub elided_overflow_checks: usize,
     pub(crate) slots: bool,
 }
 
@@ -131,7 +133,8 @@ fn narrow(span: Span) -> bool {
 struct Policy {
     rc_elision: bool,
     /// Issue #607: omit checks certified on the final verified Core by
-    /// [`ir::opt::bounds::proven_in_bounds`]. Off with `bce`.
+    /// [`ir::opt::bounds::proven_in_bounds`] and
+    /// [`ir::opt::bounds::proven_increments`]. Off with `bce`.
     bce: bool,
 }
 
@@ -496,6 +499,7 @@ fn generate_internal<M: Module>(
             let proofs = if policy.bce {
                 emit::slots::Proofs {
                     in_bounds: ir::opt::bounds::proven_in_bounds(f),
+                    no_overflow: ir::opt::bounds::proven_increments(f),
                 }
             } else {
                 emit::slots::Proofs::default()

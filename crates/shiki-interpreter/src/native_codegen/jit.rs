@@ -329,9 +329,12 @@ impl Jit {
         self.generated.simd_loops
     }
 
-    /// Bounds checks omitted from emitted code (Issue #607).
-    pub fn elided_bounds_checks(&self) -> usize {
-        self.generated.elided_bounds_checks
+    /// Bounds and overflow branches omitted from emitted code (Issue #607).
+    pub fn elided_checks(&self) -> (usize, usize) {
+        (
+            self.generated.elided_bounds_checks,
+            self.generated.elided_overflow_checks,
+        )
     }
 
     /// Run the zero-argument function `f`. A trap carries the evaluator's
