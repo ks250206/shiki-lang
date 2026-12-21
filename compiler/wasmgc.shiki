@@ -3258,7 +3258,7 @@ fn assertion_prelude() -> String {
 
 fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.Problem] {
   if resolve.module_by_path(c.g, "<prelude>").is_some() {
-    return hir.package(c, async_mode)
+    return hir.portable_wasm(c, async_mode)
   }
   for m in c.g.modules {
     for node in m.program.arena {
@@ -3266,11 +3266,11 @@ fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.P
         let file = c.g.modules.len()
         let prelude = resolve.load([("@", assertion_prelude())])?[0]
         let lib = resolve.Module { file, path: hir.PRELUDE, prefix: hir.PRELUDE + ".", ..prelude }
-        return hir.package(infer.check(resolve.globals(c.g.modules.push(lib))?)?, async_mode)
+        return hir.portable_wasm(infer.check(resolve.globals(c.g.modules.push(lib))?)?, async_mode)
       }
     }
   }
-  hir.package(c, async_mode)
+  hir.portable_wasm(c, async_mode)
 }
 
 // Check, lower what `main` reaches (or the async state machine of an
