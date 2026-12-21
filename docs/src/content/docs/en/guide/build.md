@@ -9,9 +9,37 @@ Shiki compiles the same checked source code to multiple targets with identical o
 
 ## Standalone native and WASI programs
 
-The distributed CLI builds both targets offline without Cargo or rustc. For Core programs, Cranelift links native objects with `shiki-rt` and any required providers. Stage 2 emits WASI Preview 1 modules directly. Use Wasmtime 51 or later with GC, function references and exceptions enabled.
+The release CLI uses the self-hosted Stage 2 compiler for native builds. For development and debugging, `shiki run` defaults to the reference Rust interpreter with full host I/O subject to policy. Run `@test` functions with `shiki test` and check proof obligations with `shiki prove`.
 
-For checked programs outside Core, such as automatic differentiation or typed JSON, TOML and YAML decoding, the default pipeline can package a prebuilt runner. The executable or module contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
+```text
+.shiki
+├─ shiki run → Rust interpreter
+└─ shiki build (Stage 2)
+   ├─ Core IR
+   │  ├─ native  → Cranelift → object + shiki-rt → executable
+   │  ├─ wasm    → WASI Preview 1 module
+   │  ├─ wasip2  → WASI Preview 2 component
+   │  └─ wasm-gc → WasmGC module + ES host
+   ├─ js → transpile → standalone ES module (+ optional WebGPU)
+   └─ fallback (native / wasm) → runner + source
+```
+
+For native AOT, the system linker combines Cranelift objects with the C99 runtime `shiki-rt`. When a program needs extended standard library providers, the CLI links `libshiki_providers.a` on Unix or `shiki_providers.lib` on MSVC. For direct Preview 1 output it links the `shiki_providers.wasm` reactor into the module as needed. These [prebuilt providers](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md) ship with the CLI. Direct Preview 1 modules require Wasmtime 51+ with GC, function references and exceptions enabled.
+
+### Check which route a build took
+
+```sh
+shiki build app.shiki --target native --pipeline auto --explain
+SHIKI_PIPELINE_TRACE=routes.jsonl shiki build app.shiki --target native --pipeline core
+```
+
+For native executables and Preview 1 modules, `auto` tries direct output first. Only programs outside the direct emitter’s supported range can trigger the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md). Type errors still fail the build. `core` rejects fallback and `legacy` explicitly selects the runner. For native builds, `--explain` reports the route and `SHIKI_PIPELINE_TRACE` appends a JSON record to the named file.
+
+The Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=true)` rejects reachable host calls such as `Fs`, `Http` and `Sql` that the program does not handle itself. Direct Preview 1 output can use granted directories. [Preview 2 and WasmGC](../../reference/targets/) are AOT-only and have no runner fallback.
+
+When distributing a runner bundle, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
+
+[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) covers Stage 2 as the primary native build path and performance tuning. [Phase 13](https://github.com/ks250206/shiki-lang/issues/582) aims to make native AOT fully interpreter-free and phase out automatic fallback.
 
 ## Serve an HTTP handler with Wasmtime
 
@@ -136,7 +164,7 @@ Only what `main` reaches must be supported. When strings cross the host boundary
 
 The distributed `shiki` embeds Stage 2 in one executable. Check `primaryPipeline` with `shiki doctor --format=json` or `shiki abi`. A plain Cargo build starts with Stage 0. For recovery use `shiki --frontend stage0 check app.shiki` or set `SHIKI_FRONTEND=stage0`. Developers can select a trusted external Stage 2 with `SHIKI_STAGE2_BIN`.
 
-Stage 2 checks source before the Rust Host Bridge handles the default interpreter, explicit pipelines and tracing, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. Package editing, notebooks and environment commands run on the host. Standalone Stage 2 defaults to native execution.
+Stage 2 checks source before the Rust Host Bridge handles the default interpreter, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. Package editing, notebooks and environment commands run on the host. Standalone Stage 2 defaults to native execution.
 
 ### Updating the frozen bootstrap seed
 

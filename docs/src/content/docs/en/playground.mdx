@@ -8,3 +8,9 @@ pagefind: false
 import Playground from '../../../Playground.astro'
 
 <Playground lang="en" />
+
+## Where does my code run?
+
+Playground and the browser Notebook run the Shiki interpreter in a Web Worker. The worker loads `shiki.wasm` (built for `wasm32-wasip1`) and uses `@bjorn3/browser_wasi_shim` for in-memory files and streams. It calls `shiki_run_poll` to advance a program and `shiki_notebook_update` to recalculate cells. Your Shiki source stays in the browser and is never transpiled to JavaScript.
+
+For local file I/O, use `shiki notebook serve book.shiki --policy policy.json`. The browser connects to a local HTTP server. The native Rust interpreter evaluates cells on your machine, subject to cell approval and the policy. To generate a standalone JavaScript module, use [`shiki build --target js`](../guide/build/).
