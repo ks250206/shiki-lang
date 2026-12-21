@@ -41,25 +41,49 @@ fn single(data: Bytes, input: Bytes) -> Result[Option[String], String] {
   Ok(Some(input.slice(start, end)?.to_utf8()?))
 }
 
+fn call(op: String, pattern: String, rest: Array[Bytes]) -> Result[Bytes, String] {
+  let pat = Bytes.from_utf8(pattern)
+  let mut fields: Array[Bytes] = [pat]
+  for item in rest { fields = fields.push(item) }
+  match wire.call_bytes("pattern", op, fields) {
+    Ok(data) => Ok(data),
+    Err(fallback) => {
+      let mut err_fields: Array[Bytes] = [Bytes.from_utf8(op), pat]
+      for item in rest { err_fields = err_fields.push(item) }
+      match wire.call_bytes("pattern", "error", err_fields) {
+        Ok(bytes) if bytes.len() > 0 => Err(bytes.to_utf8().unwrap_or(fallback)),
+        _ => Err(fallback),
+      }
+    }
+  }
+}
+
 pub fn escape(literal: String) -> Result[String, String] {
-  wire.call_bytes("pattern", "escape", [Bytes.from_utf8(literal)])?.to_utf8()
+  let raw = Bytes.from_utf8(literal)
+  match wire.call_bytes("pattern", "escape", [raw]) {
+    Ok(data) => data.to_utf8(),
+    Err(fallback) => match wire.call_bytes("pattern", "error", [Bytes.from_utf8("escape"), raw]) {
+      Ok(bytes) if bytes.len() > 0 => Err(bytes.to_utf8().unwrap_or(fallback)),
+      _ => Err(fallback),
+    },
+  }
 }
 
 pub fn is_match(pattern: String, text: String) -> Result[Bool, String] {
-  let data = wire.call_bytes("pattern", "is_match", [Bytes.from_utf8(pattern), Bytes.from_utf8(text)])?
+  let data = call("is_match", pattern, [Bytes.from_utf8(text)])?
   Ok(data.at(0) == 1)
 }
 
 pub fn find(pattern: String, text: String) -> Result[Option[String], String] {
   let input = Bytes.from_utf8(text)
-  single(wire.call_bytes("pattern", "find", [Bytes.from_utf8(pattern), input])?, input)
+  single(call("find", pattern, [input])?, input)
 }
 
 // Matches and split fields are complementary slices of the same input.
 // Keep empty fields, including those before the first or after the last match.
 fn slices(pattern: String, text: String, gaps: Bool) -> Result[Array[String], String] {
   let input = Bytes.from_utf8(text)
-  let data = wire.call_bytes("pattern", "find_all", [Bytes.from_utf8(pattern), input])?
+  let data = call("find_all", pattern, [input])?
   let mut out: Array[String] = []
   let mut last = 0
   let mut i = 1
@@ -91,7 +115,7 @@ fn to_match(input: Bytes, byte_start: Int, byte_end: Int, last_byte: Int, last: 
 
 pub fn find_span(pattern: String, text: String) -> Result[Option[Match], String] {
   let input = Bytes.from_utf8(text)
-  let data = wire.call_bytes("pattern", "find", [Bytes.from_utf8(pattern), input])?
+  let data = call("find", pattern, [input])?
   if data.at(0) == 110 { return Ok(None) }
   let (start, end, _) = span(data, 0)
   Ok(Some(to_match(input, start, end, 0, 0)?))
@@ -99,7 +123,7 @@ pub fn find_span(pattern: String, text: String) -> Result[Option[Match], String]
 
 pub fn find_all_spans(pattern: String, text: String) -> Result[Array[Match], String] {
   let input = Bytes.from_utf8(text)
-  let data = wire.call_bytes("pattern", "find_all", [Bytes.from_utf8(pattern), input])?
+  let data = call("find_all", pattern, [input])?
   let mut out: Array[Match] = []
   let mut last_byte = 0
   let mut last = 0
@@ -116,7 +140,7 @@ pub fn find_all_spans(pattern: String, text: String) -> Result[Array[Match], Str
 }
 
 fn substitute(op: String, pattern: String, text: String, replacement: String) -> Result[String, String] {
-  wire.call_bytes("pattern", op, [Bytes.from_utf8(pattern), Bytes.from_utf8(text), Bytes.from_utf8(replacement)])?.to_utf8()
+  call(op, pattern, [Bytes.from_utf8(text), Bytes.from_utf8(replacement)])?.to_utf8()
 }
 
 pub fn replace(pattern: String, text: String, replacement: String) -> Result[String, String] {
@@ -137,12 +161,12 @@ pub fn replace_all_expand(pattern: String, text: String, template: String) -> Re
 
 pub fn capture(pattern: String, text: String, group: Int) -> Result[Option[String], String] {
   let input = Bytes.from_utf8(text)
-  single(wire.call_bytes("pattern", "capture", [Bytes.from_utf8(pattern), input, Bytes.from_utf8(group.to_string())])?, input)
+  single(call("capture", pattern, [input, Bytes.from_utf8(group.to_string())])?, input)
 }
 
 pub fn capture_named(pattern: String, text: String, name: String) -> Result[Option[String], String] {
   let input = Bytes.from_utf8(text)
-  single(wire.call_bytes("pattern", "captures", [Bytes.from_utf8(pattern), input, Bytes.from_utf8(name)])?, input)
+  single(call("captures", pattern, [input, Bytes.from_utf8(name)])?, input)
 }
 
 // Group zero always participates. Other entries are either [start,end]
@@ -166,7 +190,7 @@ fn groups(data: Bytes, pos: Int, input: Bytes) -> Result[(Array[Option[String]],
 
 pub fn captures(pattern: String, text: String) -> Result[Option[Array[Option[String]]], String] {
   let input = Bytes.from_utf8(text)
-  let data = wire.call_bytes("pattern", "captures", [Bytes.from_utf8(pattern), input])?
+  let data = call("captures", pattern, [input])?
   if data.at(0) == 110 { return Ok(None) }
   let (row, _) = groups(data, 0, input)?
   Ok(Some(row))
@@ -174,7 +198,7 @@ pub fn captures(pattern: String, text: String) -> Result[Option[Array[Option[Str
 
 pub fn captures_all(pattern: String, text: String) -> Result[Array[Array[Option[String]]], String] {
   let input = Bytes.from_utf8(text)
-  let data = wire.call_bytes("pattern", "captures_all", [Bytes.from_utf8(pattern), input])?
+  let data = call("captures_all", pattern, [input])?
   let mut out: Array[Array[Option[String]]] = []
   let mut i = 1
   while i < data.len() - 1 {
@@ -187,7 +211,7 @@ pub fn captures_all(pattern: String, text: String) -> Result[Array[Array[Option[
 
 pub fn replace_all_with(pattern: String, text: String, f: fn(Array[Option[String]]) -> String) -> Result[String, String] {
   let input = Bytes.from_utf8(text)
-  let data = wire.call_bytes("pattern", "captures_all", [Bytes.from_utf8(pattern), input])?
+  let data = call("captures_all", pattern, [input])?
   let mut out: Array[String] = []
   let mut last = 0
   let mut i = 1
