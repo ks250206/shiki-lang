@@ -109,6 +109,10 @@ pub struct Generated {
     pub code_bytes: usize,
     /// Number of loops lowered via Cranelift `I64X2` or `F64X2` SIMD vectorization.
     pub simd_loops: usize,
+    /// Issue #607: `Index` range comparisons and cold diagnostic edges that
+    /// were not emitted because the final Core proved them. These count
+    /// emitted code, not the certified IDs of the Core analysis.
+    pub elided_bounds_checks: usize,
     pub(crate) slots: bool,
 }
 
@@ -122,10 +126,28 @@ fn narrow(span: Span) -> bool {
         .all(|&n| u32::try_from(n).is_ok())
 }
 
-fn ambient_rc() -> Result<bool, Error> {
-    Ok(ir::opt::OptConfig::from_env()
-        .map_err(|_| reject(Span::default(), "invalid SHIKI_OPT_DISABLE"))?
-        .rc_elision)
+/// Core optimizer switches (`SHIKI_OPT_DISABLE`) that also govern emission.
+#[derive(Clone, Copy, Debug)]
+struct Policy {
+    rc_elision: bool,
+    /// Issue #607: omit checks certified on the final verified Core by
+    /// [`ir::opt::bounds::proven_in_bounds`]. Off with `bce`.
+    bce: bool,
+}
+
+impl Policy {
+    fn of(config: &ir::opt::OptConfig) -> Self {
+        Self {
+            rc_elision: config.rc_elision,
+            bce: config.is_enabled(ir::opt::OptPass::BoundsCheckElim),
+        }
+    }
+}
+
+fn ambient() -> Result<Policy, Error> {
+    ir::opt::OptConfig::from_env()
+        .map(|c| Policy::of(&c))
+        .map_err(|_| reject(Span::default(), "invalid SHIKI_OPT_DISABLE"))
 }
 
 /// Closed compiler-only import table. Only the explicit compiler bridge
@@ -307,7 +329,7 @@ pub fn generate_with_config<M: Module>(
         m,
         program,
         config,
-        ambient_rc()?,
+        ambient()?,
         false,
         if config.simd {
             emit::slots::LoopMode::SimdI64x2
@@ -321,7 +343,7 @@ fn generate_internal<M: Module>(
     m: &mut M,
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
-    rc_elision: bool,
+    policy: Policy,
     bootstrap: bool,
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Generated, Error> {
@@ -345,7 +367,7 @@ fn generate_internal<M: Module>(
     } else {
         program
     };
-    let plan = check_with(program, config, rc_elision, bootstrap)?;
+    let plan = check_with(program, config, policy.rc_elision, bootstrap)?;
     if bootstrap {
         let mut sig = m.make_signature();
         sig.params
@@ -469,6 +491,15 @@ fn generate_internal<M: Module>(
         let b = FunctionBuilder::new(&mut ctx.func, &mut fb);
         let simd_before = out.simd_loops;
         if out.slots {
+            // Recompute the facts on this final verified function (after AD
+            // lowering and every pass), never reusing IDs from earlier Core.
+            let proofs = if policy.bce {
+                emit::slots::Proofs {
+                    in_bounds: ir::opt::bounds::proven_in_bounds(f),
+                }
+            } else {
+                emit::slots::Proofs::default()
+            };
             emit::slots::translate(
                 m,
                 b,
@@ -479,6 +510,7 @@ fn generate_internal<M: Module>(
                 &plan.functions[n],
                 loop_mode,
                 config.option_repr,
+                proofs,
             )?;
         } else {
             emit::translate(m, b, &mut rt, &mut out, n, f)?;
@@ -535,7 +567,7 @@ pub fn object_with_config(
     object_internal(
         checked,
         config,
-        ambient_rc()?,
+        ambient()?,
         if config.simd {
             emit::slots::LoopMode::SimdI64x2
         } else {
@@ -559,7 +591,7 @@ pub fn object_with_scalar_clif_loop(
             option_repr,
             simd: false,
         },
-        ambient_rc()?,
+        ambient()?,
         emit::slots::LoopMode::ScalarClif,
         metadata,
     )
@@ -568,7 +600,7 @@ pub fn object_with_scalar_clif_loop(
 fn object_internal(
     checked: &crate::Checked<'_>,
     config: NativeOptConfig,
-    rc_elision: bool,
+    policy: Policy,
     loop_mode: emit::slots::LoopMode,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
@@ -579,7 +611,7 @@ fn object_internal(
         &verified,
         ObjectOptions {
             config,
-            rc_elision,
+            policy,
             loop_mode,
             bootstrap: false,
         },
@@ -619,6 +651,7 @@ pub fn bridge_object(
         metadata,
         clif,
         bootstrap,
+        capture,
         finish_object_isa(
             cranelift_native::builder().map_err(|e| Error::Verification(e.into()))?,
             bootstrap || capture,
@@ -638,7 +671,7 @@ pub fn msvc_bridge_object(
     let builder = isa::lookup_by_name(X64_MSVC).map_err(|e| Error::Verification(e.to_string()))?;
     let isa = finish_object_isa(builder, bootstrap).map_err(Error::Verification)?;
     assert!(isa.flags().is_pic());
-    bridge_object_with_isa(verified, metadata, None, bootstrap, isa)
+    bridge_object_with_isa(verified, metadata, None, bootstrap, false, isa)
 }
 
 fn bridge_object_with_isa(
@@ -646,11 +679,17 @@ fn bridge_object_with_isa(
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
     clif: Option<&mut String>,
     bootstrap: bool,
+    capture: bool,
     isa: OwnedTargetIsa,
 ) -> Result<Vec<u8>, Error> {
     // The verified Core bridge has a fixed policy independent of the producer.
     let config = NativeOptConfig::default();
-    let rc_elision = ir::opt::OptConfig::default().rc_elision;
+    let mut policy = Policy::of(&ir::opt::OptConfig::default());
+    // The producer verified this Core with SHIKI_OPT_DISABLE unless it built
+    // the compiler or a deterministic capture. Keep `bce` switchable there.
+    if !(bootstrap || capture) {
+        policy.bce = ambient()?.bce;
+    }
     // The dense dot product does not enable ADR 0285's opt-in checked
     // integer reduction. Compiler bootstrap retains its original policy.
     let mode = if bootstrap {
@@ -662,7 +701,7 @@ fn bridge_object_with_isa(
         verified,
         ObjectOptions {
             config,
-            rc_elision,
+            policy,
             loop_mode: mode,
             bootstrap,
         },
@@ -674,7 +713,7 @@ fn bridge_object_with_isa(
 
 struct ObjectOptions {
     config: NativeOptConfig,
-    rc_elision: bool,
+    policy: Policy,
     loop_mode: emit::slots::LoopMode,
     bootstrap: bool,
 }
@@ -688,7 +727,7 @@ fn emit_verified_object(
 ) -> Result<Vec<u8>, Error> {
     let ObjectOptions {
         config,
-        rc_elision,
+        policy,
         loop_mode,
         bootstrap,
     } = options;
@@ -722,7 +761,7 @@ fn emit_verified_object(
     {
         import(&mut m, "shiki_rt_parallel")?;
     }
-    let generated = generate_internal(&mut m, verified, config, rc_elision, bootstrap, loop_mode)?;
+    let generated = generate_internal(&mut m, verified, config, policy, bootstrap, loop_mode)?;
     if let Some(text) = clif {
         text.push_str(&generated.clif);
     }

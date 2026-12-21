@@ -65,20 +65,20 @@ pub(super) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
     preds
 }
 
-/// Follow the true edge and its unique binding jump. Every incoming counter is
-/// nonnegative or the checked successor of this very parameter. Overflow
-/// cannot yield a negative value: checked addition traps before transfer.
-pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
-    let mut facts = BTreeSet::new();
-    if !f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.instructions)
-        .any(|i| matches!(i.op, Op::Index(..)))
-    {
-        return facts;
-    }
-    let preds = predecessors(f);
+/// A canonical counted loop over one array or slice (ADR 0282).
+///
+/// `header` branches on `counter < Length(seq)` (strict, identical SSA
+/// sequence) to `body`, its unique successor through the true edge. Every
+/// incoming edge of `header`, exceptional predecessors included, passes a
+/// nonnegative literal or `CheckedAdd(counter, 1)` as the counter, with at
+/// least one literal.
+struct CountedLoop {
+    body: usize,
+    counter: ValueId,
+    seq: ValueId,
+}
+
+fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLoop> {
     let mut ops = BTreeMap::new();
     let mut sequences = BTreeSet::new();
     for b in &f.blocks {
@@ -95,6 +95,7 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
             }
         }
     }
+    let mut loops = Vec::new();
     for (h, b) in f.blocks.iter().enumerate().skip(1) {
         let Some(Exit::Branch {
             condition, then_, ..
@@ -144,25 +145,49 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
             }
         });
         if valid && init {
-            let mut record = |block: &BasicBlock, counter: ValueId| {
-                for inst in &block.instructions {
-                    if matches!(inst.op, Op::Index(a, k) if a == *seq && k == counter) {
-                        facts.insert(inst.result.id);
-                    }
+            loops.push(CountedLoop {
+                body,
+                counter: *i,
+                seq: *seq,
+            });
+        }
+    }
+    loops
+}
+
+/// Follow the true edge and its unique binding jump. Every incoming counter is
+/// nonnegative or the checked successor of this very parameter. Overflow
+/// cannot yield a negative value: checked addition traps before transfer.
+pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
+    let mut facts = BTreeSet::new();
+    if !f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::Index(..)))
+    {
+        return facts;
+    }
+    let preds = predecessors(f);
+    for l in counted_loops(f, &preds) {
+        let mut record = |block: &BasicBlock, counter: ValueId| {
+            for inst in &block.instructions {
+                if matches!(inst.op, Op::Index(a, k) if a == l.seq && k == counter) {
+                    facts.insert(inst.result.id);
                 }
-            };
-            let run = &f.blocks[body];
-            record(run, *i);
-            // cfg::define gives a named for-binding its own block parameter.
-            // Require a sole predecessor, including exceptional edges.
-            if let Some(Exit::Jump(edge)) = run.terminator.as_ref().map(|t| &t.kind)
-                && edge.target.0 != 0
-                && preds[edge.target.0] == [body]
-                && edge.args == [*i]
-            {
-                let binding = &f.blocks[edge.target.0];
-                record(binding, binding.params[0].id);
             }
+        };
+        let run = &f.blocks[l.body];
+        record(run, l.counter);
+        // cfg::define gives a named for-binding its own block parameter.
+        // Require a sole predecessor, including exceptional edges.
+        if let Some(Exit::Jump(edge)) = run.terminator.as_ref().map(|t| &t.kind)
+            && edge.target.0 != 0
+            && preds[edge.target.0] == [l.body]
+            && edge.args == [l.counter]
+        {
+            let binding = &f.blocks[edge.target.0];
+            record(binding, binding.params[0].id);
         }
     }
     facts

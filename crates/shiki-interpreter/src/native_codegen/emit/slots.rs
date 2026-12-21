@@ -30,6 +30,14 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
 /// `shiki_rt_simd`: no packed result, run the portable kernel body.
 const SIMD_FALLBACK: u32 = 0xffff_fff0;
 
+/// Facts certified on the final verified Core of one function (Issue #607).
+/// Empty when `SHIKI_OPT_DISABLE` includes `bce`.
+#[derive(Default)]
+pub(in crate::native_codegen) struct Proofs {
+    /// `Index` results whose offset is below the length of the same sequence.
+    pub in_bounds: BTreeSet<ValueId>,
+}
+
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     frame: Value,
@@ -39,6 +47,9 @@ struct Slots<'a, 'b, M> {
     regs: BTreeMap<ValueId, scalar::Register>,
     synced: BTreeSet<ValueId>,
     complex: BTreeSet<ValueId>,
+    proofs: Proofs,
+    /// Emitted bounds checks actually omitted.
+    elided: usize,
 }
 impl<M: Module> Body<'_, '_, M> {
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
@@ -898,6 +909,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     plan: &abi::Frame,
     loop_mode: LoopMode,
     option_repr: bool,
+    proofs: Proofs,
 ) -> Result<(), Error> {
     let f = &p.functions[n];
     let ptr = m.isa().pointer_type();
@@ -1083,6 +1095,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         counts,
         rc: plan.rc_elision,
         option_repr,
+        proofs,
+        elided: 0,
     };
     s.body.b.switch_to_block(ready);
     if scalar {
@@ -1531,6 +1545,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .jump(exit, &[one.into(), none.into(), none.into()]);
         }
     }
+    out.elided_bounds_checks += s.elided;
     let mut body = s.body;
     body.b.switch_to_block(exit);
     if !scalar {

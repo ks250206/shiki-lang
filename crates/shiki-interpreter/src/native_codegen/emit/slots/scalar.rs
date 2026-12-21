@@ -363,25 +363,35 @@ impl<M: Module> Slots<'_, '_, M> {
         failure: Block,
     ) -> Result<Value, Error> {
         let bytes = matches!(i.op, Op::Intrinsic(Intrinsic::StrByte, _));
-        let len = self.load(source, LEN, I64);
         let at = self.read(index);
-        let bad = self
-            .body
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, at, len);
-        let ok = self.cold(bad);
-        // Only the error path needs the index Slot for the formatted diagnostic.
-        // Do not mark it synchronized on the success path.
-        if !self.synced.contains(&index) {
-            self.store(index, self.regs[&index]);
+        // Issue #607: the final Core proved 0 <= index < len for this very
+        // Index of this sequence. Omit only the comparison and its cold
+        // diagnostic edge. Never apply the fact to a StrByte.
+        if !bytes
+            && matches!(i.op, Op::Index(a, k) if a == source && k == index)
+            && self.proofs.in_bounds.contains(&i.result.id)
+        {
+            self.elided += 1;
+        } else {
+            let len = self.load(source, LEN, I64);
+            let bad = self
+                .body
+                .b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, at, len);
+            let ok = self.cold(bad);
+            // Only the error path needs the index Slot for the formatted diagnostic.
+            // Do not mark it synchronized on the success path.
+            if !self.synced.contains(&index) {
+                self.store(index, self.regs[&index]);
+            }
+            let site = self
+                .body
+                .site(i.result.span, i.result.id.0, 0, &[source, index], &[])?;
+            self.operation(site, if bytes { 41 } else { 15 });
+            self.body.b.ins().jump(failure, &[]);
+            self.body.b.switch_to_block(ok);
         }
-        let site = self
-            .body
-            .site(i.result.span, i.result.id.0, 0, &[source, index], &[])?;
-        self.operation(site, if bytes { 41 } else { 15 });
-        self.body.b.ins().jump(failure, &[]);
-        self.body.b.switch_to_block(ok);
 
         // A slice points into the array. Never use owner->fields as its base.
         let data = self.load(source, PTR, I64);
