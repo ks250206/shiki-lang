@@ -194,4 +194,3 @@ Timing uses 2,000 iterations of `sum(9000, i)` plus `swap(9001, "ab", "c")`,
 36,002,000 logical calls in total. Over five runs, the tail loop took
 0.21–0.22 s with 2.5–2.7 MiB peak RSS. Real calls took 1.24–1.31 s with
 9.0–9.1 MiB. The #598 benchmark rows are recorded once that harness lands.
-
