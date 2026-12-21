@@ -89,6 +89,7 @@ typedef struct {
 // Keep Context ABI v3 unchanged. Frame and Slot have 8-byte alignment.
 typedef struct Chunk {
   struct Chunk *next;
+  struct AdTape *tape;
   size_t used, capacity;
   int64_t data[];
 } Chunk;

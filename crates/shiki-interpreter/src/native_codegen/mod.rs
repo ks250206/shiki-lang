@@ -23,7 +23,10 @@ use std::collections::BTreeMap;
 fn optimize_native(
     core: &mut ir::Program<ir::core::Function>,
 ) -> Result<ir::Verified<'_>, Unsupported> {
-    ir::core::check_subset::<true>(core, false)?;
+    // AD adapters are checked after lowering in generate_internal.
+    if !ad::present(core) {
+        ir::core::check_subset::<true>(core, false)?;
+    }
     let config = ir::opt::OptConfig::from_env().map_err(|_| Unsupported {
         span: Span::default(),
         feature: "invalid SHIKI_OPT_DISABLE",
@@ -34,6 +37,7 @@ fn optimize_native(
     })
 }
 
+mod ad;
 mod emit;
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -256,6 +260,7 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
 }
 
 struct Runtime {
+    adapters: ad::Adapters,
     scalar_calls: Vec<bool>,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
@@ -317,6 +322,25 @@ fn generate_internal<M: Module>(
     bootstrap: bool,
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Generated, Error> {
+    let mut adapters = ad::Adapters::new();
+    let lowered = ad::lower(program.program(), &mut adapters)?;
+    let mut config = config;
+    let verified;
+    let program = if let Some(ref core) = lowered {
+        if bootstrap {
+            return Err(reject(
+                Span::default(),
+                "AD requires the user numeric runtime",
+            ));
+        }
+        // Keep result payloads and tracked scalar projections in full slots.
+        config.option_repr = false;
+        verified = ir::verify(core)
+            .map_err(|errors| Error::Verification(format!("AD adapter: {errors:?}")))?;
+        &verified
+    } else {
+        program
+    };
     let plan = check_with(program, config, rc_elision, bootstrap)?;
     if bootstrap {
         let mut sig = m.make_signature();
@@ -335,6 +359,7 @@ fn generate_internal<M: Module>(
         PointerWidth::Bits32
     };
     let mut rt = Runtime {
+        adapters,
         scalar_calls: vec![],
         slot_pool: None,
         function_table: None,
@@ -380,7 +405,11 @@ fn generate_internal<M: Module>(
     });
     if out.slots {
         emit::slots::imports(m)?;
-        rt.scalar_calls = emit::slots::scalar_calls(funcs);
+        rt.scalar_calls = if rt.adapters.is_empty() {
+            emit::slots::scalar_calls(funcs)
+        } else {
+            vec![false; funcs.len()]
+        };
     }
 
     for (n, f) in funcs.iter().enumerate() {

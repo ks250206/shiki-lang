@@ -127,6 +127,19 @@ impl<M: Module> Body<'_, '_, M> {
     }
 }
 impl<M: Module> Slots<'_, '_, M> {
+    fn poll(&mut self, failure: Block) -> Result<(), Error> {
+        let id = match self.body.rt.poll {
+            Some(id) => id,
+            None => *self
+                .body
+                .rt
+                .poll
+                .insert(import(self.body.m, "shiki_rt_poll")?),
+        };
+        let code = self.body.status(id, &[self.body.ctx]);
+        self.check(code, failure);
+        Ok(())
+    }
     fn word(&mut self, v: ValueId, method: u32) -> Value {
         let id = self.body.number(v.0);
         let k = self.body.number(method as usize);
@@ -537,6 +550,23 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF16, _) => 63,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToBF16, _) => 64,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsInfinite, _) => 65,
+            // AD modules preserve the tape index beside every F64 word.
+            Op::Literal(Literal::F64(bits)) => {
+                imm = *bits as i64;
+                79
+            }
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Bits, _) => 60,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64FromBits, _) => 61,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Add, _) => 66,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sub, _) => 67,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Mul, _) => 68,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Div, _) => 69,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Neg, _) => 71,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::IntToF64, _) => 76,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToInt, _) => 77,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64IsNan, _) => 78,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Abs, _) => 82,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::F64Sqrt, _) => 83,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Rem, _) => 70,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Floor, _) => 84,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Ceil, _) => 85,
@@ -860,7 +890,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         b.finalize(m.target_config());
         return Ok(());
     }
-    let wrapper = f.lifted == Some(LiftedKind::FunctionItem);
+    let adapter = rt.adapters.get(&n).copied();
+    let tracking = !rt.adapters.is_empty();
+    let wrapper = f.lifted == Some(LiftedKind::FunctionItem) || adapter.is_some();
     let previous = b.ins().load(I32, MemFlagsData::new(), ctx, offset);
     let frame = b.ins().iconst(I32, n as i64);
     let blocks: Vec<_> = f.blocks.iter().map(|_| b.create_block()).collect();
@@ -908,12 +940,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             && matches!(&xs.ty, ir::IrTy::Array(item) if **item == x.ty));
     // ADR 0328: a portable lane kernel first tries the packed runtime
     // lanes. Its verified body runs only when a lane would trap.
-    let kernel = if insert {
+    let kernel = if insert || tracking {
         None
     } else {
         crate::simd::native_kernel(&f.signature.item.name, params.len())
     };
-    let extra = insert || kernel.is_some();
+    let extra = insert || kernel.is_some() || adapter.is_some();
     let ready = body.b.create_block();
     let (local, spec) = if scalar {
         body.b.ins().jump(ready, &[]);
@@ -984,7 +1016,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         })
         .filter_map(|d| is_tree(p, &d.ty).then_some(d.id))
         .collect();
-    let regs = scalar::registers(&mut body.b, plan);
+    let mut regs = scalar::registers(&mut body.b, plan);
+    if tracking {
+        regs.retain(|id, _| plan.values[id] != Repr::Number(Scalar::F64));
+    }
     let mut s = Slots {
         regs,
         synced: BTreeSet::new(),
@@ -1034,7 +1069,33 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             continue;
         }
         let failure = s.body.b.create_block();
-        if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2)
+        if let Some(op) = adapter {
+            use ir::intrinsic::Intrinsic::*;
+            let mode = match op {
+                AdGrad => 1,
+                AdValueAndGrad => 2,
+                AdHvp => 3,
+                _ => unreachable!(),
+            };
+            let start = s.body.site(block.span, size, mode, &params, &[])?;
+            let status = s.operation(start, 124);
+            // Domain errors return Err and skip the callback.
+            let early = s.body.b.ins().icmp_imm_s(IntCC::Equal, status, 2);
+            let next = s.body.b.create_block();
+            let zero = s.body.number(0);
+            let dst = s.body.number(size);
+            s.body.b.ins().brif(
+                early,
+                exit,
+                &[zero.into(), dst.into(), one.into()],
+                next,
+                &[],
+            );
+            s.body.b.switch_to_block(next);
+            s.check(status, failure);
+        }
+        if !tracking
+            && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2)
             && let Some(dot) = simd::dot(f, bi)
         {
             s.dot(dot, failure)?;
@@ -1130,7 +1191,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let code = match target {
                     Callee::Direct(_) if kernel.is_some() => s.operation(spec, 124),
                     Callee::Direct(id)
-                        if p.functions[id.0].parallel_leaf()
+                        if !tracking
+                            && p.functions[id.0].parallel_leaf()
                             && s.body.m.get_name("shiki_rt_parallel").is_some() =>
                     {
                         let leaf = s
@@ -1307,6 +1369,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
                 s.body.b.ins().jump(failure, &[]);
             }
+            Exit::Unreachable if adapter.is_some() => {
+                let root = block.instructions[0].result.id;
+                let end = s.body.site(block.span, size, 0, &[root], &[])?;
+                s.poll(failure)?;
+                let status = s.operation(end, 125);
+                s.check(status, failure);
+                s.poll(failure)?;
+                let zero = s.body.number(0);
+                let dst = s.body.number(size);
+                s.body
+                    .b
+                    .ins()
+                    .jump(exit, &[zero.into(), dst.into(), one.into()]);
+            }
             Exit::Resume | Exit::Unreachable => {
                 s.body.b.ins().jump(failure, &[]);
             }
@@ -1364,12 +1440,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         for ((start, e, selector), transfer) in edges.into_iter().zip(&bp.exits) {
             s.body.b.switch_to_block(start);
             if e.target.0 <= bi {
-                let id = match s.body.rt.poll {
-                    Some(id) => id,
-                    None => *s.body.rt.poll.insert(import(s.body.m, "shiki_rt_poll")?),
-                };
-                let code = s.body.status(id, &[ctx]);
-                s.check(code, failure);
+                s.poll(failure)?;
             }
             // Keep the entire switch projection prefix in field order for
             // project(v, i). Remaining scalar arguments use SSA parallel copies.

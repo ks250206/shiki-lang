@@ -421,7 +421,10 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Push(source, value) => (source, None, value),
             _ => return None,
         };
-        if !self.rc || step.args.first() != Some(&Action::Move(source)) {
+        if !self.regs.contains_key(&item)
+            || !self.rc
+            || step.args.first() != Some(&Action::Move(source))
+        {
             return None;
         }
         let IrTy::Array(element) = &i.result.ty else {
@@ -554,7 +557,11 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.b.ins().uextend(I64, bit)
             }
             Op::Compare(c, x, y) => {
-                let (x, y) = (self.read(x), self.read(y));
+                let (x, y) = if self.regs.contains_key(&x) {
+                    (self.read(x), self.read(y))
+                } else {
+                    (self.load(x, 0, F64), self.load(y, 0, F64))
+                };
                 self.compare(c, x, y)
             }
             Op::Index(x, index) => self.indexed(i, x, index, reg.ty, failure)?,
