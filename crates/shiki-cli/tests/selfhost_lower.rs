@@ -385,7 +385,11 @@ fn run() -> Int requires valid(0) { 1 }
     for (source, dep) in cases {
         driver.push_str(&format!("  print(lower.describe([(\"@\", {source:?}), (\"math\", {dep:?})]))\n  println(\"--\")\n"));
     }
-    for (source, _) in extensions {
+    let specialized = [include_str!("selfhost/nat.shiki")];
+    for source in specialized
+        .into_iter()
+        .chain(extensions.map(|(source, _)| source))
+    {
         driver.push_str(&format!(
             "  print(lower.describe([(\"@\", {source:?})]))\n  println(\"--\")\n"
         ));
@@ -405,13 +409,39 @@ fn run() -> Int requires valid(0) { 1 }
     );
     let text = String::from_utf8(output.stdout).unwrap();
     let dumps = text.split_terminator("--\n").collect::<Vec<_>>();
-    assert_eq!(dumps.len(), cases.len() + extensions.len() + 1);
+    assert_eq!(
+        dumps.len(),
+        cases.len() + specialized.len() + extensions.len() + 1
+    );
     let rejection = dumps.last().unwrap();
     assert!(
         rejection.starts_with("! SHK-B001 ") && rejection.lines().count() == 1,
         "{rejection}"
     );
-    for ((source, want), text) in extensions.into_iter().zip(&dumps[cases.len()..]) {
+    let (specialized, extra) = dumps[cases.len()..].split_at(specialized.len());
+    let [nat] = specialized else { unreachable!() };
+    let verified = |text: &str| {
+        assert!(!text.starts_with('!'), "{text}");
+        let p = read::read(text);
+        ir::verify(&p).unwrap();
+        p
+    };
+    // Both explicit and inferred [1, 2] calls share one instance. The
+    // forwarded [2, 1] argument must specialize the entire signature.
+    let dims = verified(nat)
+        .functions
+        .iter()
+        .filter(|f| f.signature.item.name == "same")
+        .map(|f| {
+            assert_eq!(f.signature.params[0].ty, f.signature.result);
+            let ir::IrTy::Tensor(_, dims) = &f.signature.result else {
+                panic!()
+            };
+            dims.clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(dims, [vec![1, 2], vec![2, 1]]);
+    for ((source, want), text) in extensions.into_iter().zip(extra) {
         let ast = shiki_syntax::parse(source).unwrap();
         let checked = shiki_interpreter::check(&ast).unwrap();
         assert!(ir::lower_checked_to_core(&checked).is_err());

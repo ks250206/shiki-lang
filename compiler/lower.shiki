@@ -1516,7 +1516,10 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       let mut written: Array[types.Ty] = []
       for child in cx.arena[id].children {
         if let Syntax.Annotation(a) = cx.arena[child].kind {
-          let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+          // Keep Nat values in the job key, including dimensions forwarded
+          // through a generic caller. Only ordinary arguments denote types.
+          let home = cx.p.functions[cx.source].home
+          let t = if f.generics[written.len()].starts_with("$") { resolve.axis(cx.p.g, home, cx.names, a)? } else { resolve.lower(cx.p.g, home, cx.names, a)? }
           written = written.push(types.substitute(t, cx.names, cx.args))
         } else { args = args.push(inferred(cx, child)?) }
       }
@@ -2579,11 +2582,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
   }
   let mut args: Array[Ty] = []
   for a in job.args {
-    // Nat arguments have already specialized the concrete Tensor axes.
-    args = args.push(match a {
-      types.Ty.TyOther(x) if x.to_int().is_some() => Ty.Int,
-      _ => mono.close(cx.p, a, at)?,
-    })
+    args = args.push(mono.close(cx.p, a, at)?)
   }
   let instance = if args.is_empty() { None } else { Some(ir.Instance { source: job.source, types: args }) }
   Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs))

@@ -80,6 +80,9 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
   match t {
     Ty.TyDyn(n) if table.traits.contains_key(n.split(" + ")[0]) => return Ok(ir.Ty.Dyn(table.traits.get(n.split(" + ")[0]).unwrap(), [])),
     Ty.TyInt => return Ok(ir.Ty.Int),
+    // Only checked Nat arguments have decimal type names. At this point
+    // jobs and concrete Tensor axes already retain their distinct values.
+    Ty.TyOther(n) if n.to_int().is_some() => return Ok(ir.Ty.Int),
     Ty.TyUnit => return Ok(ir.Ty.Unit),
     Ty.TyBool => return Ok(ir.Ty.Bool),
     Ty.TyString => return Ok(ir.Ty.String),

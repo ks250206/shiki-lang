@@ -1,0 +1,9 @@
+fn same[const M: Nat, const N: Nat](x: Tensor[F64, M, N]) -> Tensor[F64, M, N] { x }
+fn forward[const M: Nat, const N: Nat](x: Tensor[F64, M, N]) -> Tensor[F64, M, N] { same[M, N](x) }
+fn main() effects { Console } {
+  let a = Tensor[F64, 1, 2]([1.0, 2.0])
+  let b = Tensor[F64, 2, 1]([3.0, 4.0])
+  println(same[1, 2](a).shape())
+  println(forward[2, 1](b).shape())
+  println(same(a).data())
+}

@@ -433,7 +433,7 @@ fn written_type(st: St, id: Int, constant: Bool) -> Option[TypeExpr] {
     raw.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() })
   }
   match kind_of(st, id) {
-    Some(ExprKind.Lit(lexer.Literal.Int(v))) if constant && v >= 0 => Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text: v.to_string(), span: e.span }) }),
+    Some(ExprKind.Lit(lexer.Literal.Int(v))) if constant && v >= 0 && v <= 4294967295 => Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text: v.to_string(), span: e.span }) }),
     Some(ExprKind.Var(n)) => if typed(n) { Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, []) }) } else { None },
     Some(ExprKind.Index) => match kind_of(st, e.children[0]) {
       Some(ExprKind.Var(n)) => if typed(n) {
@@ -3287,7 +3287,10 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
   let values = lower_arguments(st, owner, written, sig.generics)?
   let (st, instance) = instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect())
   let st = unify_at(st, instance, generic, st.arena[at].span)?
-  Ok(Some((st, res(st, generic))))
+  // A single numeric bracket parses as indexing until resolution. Save
+  // the checked argument list for HIR without rewriting the source.
+  let associated = st.associated.insert(resolve.packed(loc(st, f.span)), written)
+  Ok(Some((St { associated, ..st }, res(st, generic))))
 }
 
 fn index(st: St, base: Int, at: Int) -> Out {

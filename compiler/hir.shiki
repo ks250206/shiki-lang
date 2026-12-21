@@ -68,12 +68,20 @@ pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Pa
   let order = if [PRELUDE, "<prelude>"].contains(c.g.modules.last().unwrap().path) { deps.push(c.g.modules.len() - 1) } else { deps }
   for home in order {
     let m = c.g.modules[home]
-    // Preserve Owner[T].member in source for the host. Only Core needs
-    // the resolved associated function as a direct call with annotations.
+    // Restore checked Owner[T].member(...) and f[2](...) calls. Only
+    // resolved generic items have annotations, never indexed closures.
     let mut arena = m.program.arena
     if !c.associated.is_empty() {
       for (id, e) in m.program.arena.iter().enumerate() {
-        let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Method(n)) => n, _ => continue }
+        let n = match e.kind {
+          ast.Syntax.Expr(ast.ExprKind.Method(n)) => n,
+          ast.Syntax.Expr(ast.ExprKind.Apply) => {
+            let base = arena[e.children[0]]
+            if base.kind != ast.Syntax.Expr(ast.ExprKind.Index) { continue }
+            match arena[base.children[0]].kind { ast.Syntax.Expr(ast.ExprKind.Var(n)) => n, _ => continue }
+          },
+          _ => continue,
+        }
         let written = match c.associated.get(resolve.packed(resolve.at(m.file, n.span))) { Some(ts) => ts, None => continue }
         let mut args: Array[Int] = []
         for t in written {

@@ -324,26 +324,39 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         }
     }
 
-    // The host accepts this explicit pair of const arguments. Only now is
-    // Stage 2's SHK-T002 a backend limitation instead of a program error.
-    fs::write(
-        &src,
+    // Run the same source with the reference interpreter and both native routes.
+    let parity = |source: &str, expected: &str| {
+        fs::write(&src, source).unwrap();
+        let reference = success(
+            Command::new(RUST)
+                .current_dir(&dir)
+                .args(["--frontend", "stage0", "run", "plain.shiki"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(reference.stdout, expected.as_bytes(), "{source}");
+        for pipeline in ["auto", "core"] {
+            success(build(&["--pipeline", pipeline], "", true));
+            assert!(event(pipeline, "core")["reason"].is_null());
+            let actual = success(Command::new(&exe).output().unwrap());
+            assert_eq!(actual.stdout, reference.stdout, "{source}");
+            assert_eq!(actual.stderr, reference.stderr, "{source}");
+        }
+    };
+    parity(
+        "struct Label[const N: Nat] { id: Int }\nfn label[const N: Nat](id: Int) -> Label[N] { Label { id } }\nfn main() effects { Console } { println(label[2](2).id); println(label[3](3).id) }",
+        "2\n3\n",
+    );
+    parity(
+        include_str!("selfhost/nat.shiki"),
+        "[1, 2]\n[2, 1]\n[1, 2]\n",
+    );
+    parity(
         "fn foo[const M: Nat, const N: Nat]() {}\nfn main() { foo[1, 2]() }",
-    )
-    .unwrap();
-    let refused = build(&explain, "core", true);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let row = event("core", "unsupported");
-    assert_eq!(row["feature"], "expected a type, found Nat");
-    assert_eq!(row["line"], 2);
-    assert_eq!(row["column"], 17);
-    let refused = build_to(&["--emit", "obj"], "auto", true, "plain-object");
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert_eq!(event("auto", "unsupported")["span"], row["span"]);
-    assert_eq!(fs::read(&object).unwrap(), bytes);
-    success(build(&explain, "auto", true));
-    assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
-    success(Command::new(&exe).output().unwrap());
+        "",
+    );
+    success(build_to(&["--emit", "obj"], "auto", true, "nat.o"));
+    event("auto", "core");
 
     // Runner validation can fail after the host has accepted a handoff.
     fs::write(&src, r#"async fn main() effects { Async, Network } { let s = await Tcp.connect("127.0.0.1:1") }"#).unwrap();
