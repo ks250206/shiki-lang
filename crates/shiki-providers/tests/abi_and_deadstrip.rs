@@ -1,3 +1,5 @@
+mod host_v2;
+
 use std::process::Command;
 
 fn checked(cmd: &mut Command) -> String {
@@ -99,6 +101,7 @@ int main(void) {
     let one = link(&dir.join("one.c"), "one", true);
     let symbols = checked(Command::new("nm").arg(one));
     assert!(symbols.contains("shiki_provider_v1_binary"));
+    assert!(!symbols.contains("shiki_host_v2_"));
     for domain in [
         "crypto", "calendar", "pattern", "formats", "compress", "raster", "exact",
     ] {
@@ -121,6 +124,7 @@ int main(void) {
 "#).unwrap();
     let symbols = checked(Command::new("nm").arg(link(&dir.join("packet.c"), "packet", true)));
     assert!(symbols.contains("shiki_provider_v1_packet_pattern"));
+    assert!(!symbols.contains("shiki_host_v2_"));
     for domain in [
         "crypto", "calendar", "formats", "compress", "binary", "raster", "exact",
     ] {
@@ -134,6 +138,9 @@ int main(void) {
         );
     }
     let baseline = link(&dir.join("pure.c"), "baseline", false);
+    let symbols = checked(Command::new("nm").arg(&baseline));
+    assert!(!symbols.contains("shiki_provider_v1_"));
+    assert!(!symbols.contains("shiki_host_v2_"));
     let pure = link(&dir.join("pure.c"), "pure", true);
     let symbols = checked(Command::new("nm").arg(&pure));
     assert!(!symbols.contains("shiki_provider_v1_"));

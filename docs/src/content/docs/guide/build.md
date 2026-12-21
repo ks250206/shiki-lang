@@ -3,7 +3,7 @@ title: ビルドと実行
 description: 同じ Shiki プログラムをインタプリタ、WebAssembly、ネイティブ、JavaScript で実行します。
 ---
 
-配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。 配布 CLI にはホスト用アーカイブ、WASI リアクターと実行系を埋め込みます。CI はリポジトリ外に ZIP を展開し、生成した実行ファイルの出力を期待値と照合します。
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。 配布 CLI には計算系プロバイダー v1 のネイティブ用アーカイブ、WASI リアクターと実行系を埋め込みます。CI はリポジトリ外に ZIP を展開し、生成した実行ファイルの出力を期待値と照合します。
 
 [CLI をインストール](../start/)したら、次のコードを `square.shiki` に保存します。
 
@@ -37,6 +37,8 @@ fn main() effects { Console } {
 ```
 
 ネイティブ AOT では、システムのリンカーが Cranelift のオブジェクトと C99 ランタイム `shiki-rt` をリンクします。拡張標準ライブラリが必要な場合は Unix なら `libshiki_providers.a`、MSVC なら `shiki_providers.lib` もリンクします。Preview 1 の直接出力では必要に応じてリアクター `shiki_providers.wasm` をモジュールに組み込みます。これらの[ビルド済みプロバイダー](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md)は CLI に同梱されています。Preview 1 の直接出力を実行するには、GC・関数参照・例外を有効にした Wasmtime 51 以降を使います。
+
+[Host Provider ABI v2](https://github.com/ks250206/shiki-lang/blob/main/specification/0349-host-provider-abi-v2.md) は、ファイルリーダーなどの資源をネイティブコードが所有し、解放する手順を定めます。現在、ホスト用アーカイブを使うのは契約試験だけです。純粋な計算や計算系プロバイダー v1 のみを使うプログラムには、ホスト用アーカイブは不要です。
 
 ### ビルド経路を確認する
 
