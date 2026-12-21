@@ -1,0 +1,81 @@
+// Csv.records returns every row, including the header when present.
+// Only unquoted empty fields denote missing values.
+fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[String]]], String] {
+  if text.byte_len() > 16777216 {
+    return Err("input exceeds 16 MiB")
+  }
+  let d = opts.delimiter
+  let q = opts.quote
+  if (opts.decimal != '.' && opts.decimal != ',') || d == opts.decimal {
+    return Err("invalid CSV delimiter or decimal separator")
+  }
+  if q == opts.decimal {
+    return Err("CSV quote must differ from the decimal separator")
+  }
+  if d == '\r' || d == '\n' || d.to_int() == 0 || d.to_int() == 65279 {
+    return Err("invalid CSV delimiter")
+  }
+  if q.to_int() < 33 || q.to_int() > 126 || q.is_alphanumeric() {
+    return Err("CSV quote must be ASCII punctuation")
+  }
+  if q == d {
+    return Err("CSV quote must differ from the delimiter")
+  }
+  let a: Array[Char] = text.chars().collect()
+  let mut end = a.len()
+  while end > 0 && (a[end - 1] == '\r' || a[end - 1] == '\n') { end -= 1 }
+  let mut i = if !a.is_empty() && a[0].to_int() == 65279 { 1 } else { 0 }
+  let mut rows: Array[Array[Option[String]]] = []
+  let mut count = 0
+  while i < end {
+    let prefix = "CSV record " + (rows.len() + 1).to_string() + ": "
+    let mut row: Array[Option[String]] = []
+    loop {
+      if row.len() == 65536 {
+        return Err(prefix + "too many columns")
+      }
+      count += 1
+      if count > 1048576 {
+        return Err(prefix + "too many values")
+      }
+      let quoted = a.get(i) == Some(q)
+      let mut value = ""
+      if quoted {
+        i += 1
+        loop {
+          if i == a.len() {
+            return Err(prefix + "unexpected end of input")
+          }
+          let c = a[i]
+          i += 1
+          if c == q {
+            if a.get(i) != Some(q) { break }
+            i += 1
+          }
+          value += c.to_string()
+        }
+      } else {
+        while i < a.len() && a[i] != d && a[i] != q && a[i] != '\r' && a[i] != '\n' {
+          value += a[i].to_string()
+          i += 1
+        }
+      }
+      row = row.push(if quoted || !value.is_empty() { Some(value) } else { None })
+      if i == a.len() { break }
+      let c = a[i]
+      i += 1
+      if c == d { continue }
+      if c == '\r' {
+        if a.get(i) != Some('\n') {
+          return Err(prefix + "expected LF after CR")
+        }
+        i += 1
+      } else if c != '\n' {
+        return Err(prefix + "unexpected quote or data after closing quote")
+      }
+      break
+    }
+    rows = rows.push(row)
+  }
+  Ok(rows)
+}

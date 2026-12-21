@@ -277,13 +277,13 @@ fn main() effects { Console } {
         0,
         false,
     );
-    // The decimal parser has eight i32 locals and one f64 local. All
-    // parse and validity checks above should share that one body.
+    // The decimal parser has eight i32 locals, one f64, one i64 mantissa, and
+    // one i32 overflow flag. All parse and validity checks above share that body.
     let module = fs::read(dir.join("guest.wasm")).unwrap();
     assert_eq!(
         module
-            .windows(5)
-            .filter(|w| *w == [2, 8, 0x7f, 1, 0x7c])
+            .windows(9)
+            .filter(|w| *w == [4, 8, 0x7f, 1, 0x7c, 1, 0x7e, 1, 0x7f])
             .count(),
         1
     );

@@ -257,6 +257,12 @@ static size_t image_peak_bytes(void) {
 #endif
 }
 
+#ifdef SHIKI_USER_HOST
+static int host_start(int argc, char **argv);
+static void host_finish(void);
+static int host_exit = -1;
+#endif
+
 #ifdef SHIKI_EMBEDDED_STAGE2
 int shiki_stage2_entry(void) {
     int argc = 0;
@@ -309,6 +315,9 @@ int main(int argc, char **argv) {
         timeout_ms = (U)strtoul(deadline, NULL, 10);
         started = clock();
     }
+#ifdef SHIKI_USER_HOST
+    if (!host_start(argc, argv)) return 2;
+#endif
     const char *mode = getenv("SHIKI_NATIVE_COUNTS");
     Counts counts;
     if (mode) {
@@ -366,6 +375,10 @@ int main(int argc, char **argv) {
 #endif
         fputc('\n', stderr);
     }
+#ifdef SHIKI_USER_HOST
+    host_finish();
+    if (!failed && host_exit >= 0) return host_exit;
+#endif
     if (failed) emit_failure();
     return failed || status != 0;
 }

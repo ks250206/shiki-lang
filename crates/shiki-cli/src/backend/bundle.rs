@@ -105,6 +105,9 @@ pub(crate) fn run_wasi(data: &[u8], json: bool) -> Fallible<u8> {
 }
 
 fn native(path: &Path, data: &[u8]) -> Fallible<()> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        let _ = fs::remove_file(path);
+    }
     fs::copy(std::env::current_exe().map_err(io)?, path).map_err(io)?;
     let mut permissions = fs::metadata(path).map_err(io)?.permissions();
     #[cfg(unix)]
