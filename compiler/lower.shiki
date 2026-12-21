@@ -2038,6 +2038,14 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
       Syntax.Expr(ExprKind.Call(n)) => n,
       _ => return Err(hir.reject(at, "Task.all worker")),
     }
+    // Argument evaluation is part of the pure callback too.
+    for arg in task.children {
+      match cx.arena[arg].kind {
+        Syntax.Expr(ExprKind.Lit(_)) | Syntax.Expr(ExprKind.Unit) => (),
+        Syntax.Expr(ExprKind.Var(n)) if lookup(child, s, n).is_ok() => (),
+        _ => return Err(hir.reject(site(cx, arg), "Task.all worker argument must be a local or literal")),
+      }
+    }
     let decl = cx.p.defs.get(hir.key(hir.span(cx.file, worker.span)))
     let source = match cx.p.by_decl.get(decl.unwrap_or(-1)) {
       Some(source) => source,

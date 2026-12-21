@@ -264,8 +264,17 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, FileSys
 
 fn state_and_workers(dir: &Path, src: &Path, exe: &Path, build: &impl Fn()) {
     let program = r#"import std.csv as csvlib
+import std.serde as dom
 struct Entry { name: String, count: Option[Int] }
 enum Chain { End, Link(Chain) }
+enum HandleChain { Leaf(Cell[Int]), Link(HandleChain) }
+fn deep_handle() effects { State, Console } {
+  let mut chain = HandleChain.Leaf(Cell.new(0))
+  for i in 0..<99998 { chain = HandleChain.Link(chain) }
+  println("at limit")
+  chain = HandleChain.Link(chain)
+  println("past limit")
+}
 fn deep() effects { State } {
   let c = Cell.new(Chain.End)
   for i in 0..<100001 { c.set(Chain.Link(c.get())) }
@@ -295,6 +304,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, State } {
   let input = await Cli.args()?
   if !input.is_empty() {
     if input[0] == "deep" { deep() }
+    if input[0] == "handle" { deep_handle(); return Ok(()) }
     if input[0] == "update" { c.update(fn(xs: Array[String]) { assert false; xs }) }
     let n = input[0].to_int().unwrap()
     defer { println("clean") }
@@ -309,6 +319,15 @@ async fn main() -> Result[Unit, String] effects { Async, Console, State } {
   println(Json.encode(data)?)
   let strict: Result[Entry, String] = Json.decode("{\"name\":\"x\",\"extra\":true}")
   println(strict.is_err())
+  let controls = "a" + Char.from_int(8).unwrap().to_string() + "b" + Char.from_int(12).unwrap().to_string()
+  println(Json.encode(controls)?)
+  println(Json.encode([0.00001, 0.0001, 1.0e16, -0.0, 0.0, 1.0, 3.5, -1.25e-7, 1.234e20, 1.0e15])?)
+  println(dom.stringify_json(dom.Value.Float(0.00001)))
+  let left = "[".repeat(64)
+  let right = "]".repeat(64)
+  for inner in ["[]", "{}", "[1]", "[[]]"] {
+    println(dom.parse_json(left + inner + right).is_ok())
+  }
   println(Csv.records("\"a,b\",,\"\"\r\n\"c\"\"d\",e,f", csvlib.options())?)
   Ok(())
 }"#;
@@ -326,6 +345,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, State } {
     assert_eq!(out.stdout, expected.stdout);
     for (limit, code) in [
         ("deep", "SHK-R005"),
+        ("handle", "SHK-R005"),
         ("update", "SHK-R003"),
         ("0", "SHK-R005"),
         ("33", "SHK-R005"),
@@ -339,6 +359,16 @@ async fn main() -> Result[Unit, String] effects { Async, Console, State } {
         assert!(!trap.status.success());
         let stderr = String::from_utf8(trap.stderr).unwrap();
         assert!(stderr.contains(code), "{stderr}");
+        if limit == "handle" {
+            let reference = interpreter.args(["--", limit]).output().unwrap();
+            assert!(!reference.status.success());
+            assert!(
+                String::from_utf8_lossy(&reference.stderr).contains(code),
+                "{reference:?}"
+            );
+            assert_eq!(reference.stdout, trap.stdout);
+            assert!(trap.stdout.ends_with(b"at limit\n"));
+        }
         if limit == "2" {
             // The worker trap aborts the batch and unwinds the caller once.
             assert_eq!(

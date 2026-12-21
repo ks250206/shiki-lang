@@ -60,6 +60,7 @@ int main(void) {
     strcpy((char *)(cell->ids + 1), "Cell.new");
     assert(host_bytes(frame, &frame->slots[0], TEXT, "value", 5));
     assert(!shiki_rt_perform(&ctx, frame, cell));
+    assert(depth(frame->slots[1]) == 1);
     Slot shared = retain(frame, frame->slots[1]);
     release(frame, &frame->slots[0]);
     frame->slots[0] = shared;

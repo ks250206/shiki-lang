@@ -356,6 +356,7 @@ static U cell_perform(Context *ctx, Frame *f, const Site *s, const char *name, S
         Header *h = allocate(f, 1, sizeof(Slot));
         if (!h) return report(ctx, s, 7, "allocation failed");
         h->descriptor = cell_type;
+        h->depth = 1;
         h->len = 1;
         h->fields[0] = retain(f, a);
         *dst = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields};

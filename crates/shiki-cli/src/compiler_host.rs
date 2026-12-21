@@ -141,10 +141,11 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.serde" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {
-                let base = shiki_interpreter::standard_module("std.serde")
-                    .unwrap()
-                    .replace("Json.parse_value(text)", "native_parse(text)")
-                    .replace("Json.encode(s)", "native_encode(s)");
+                let source = shiki_interpreter::standard_module("std.serde").unwrap();
+                let parsed = source.replace("Json.parse_value(text)", "native_parse(text)");
+                assert_ne!(parsed, source, "missing std.serde parser hook");
+                let base = parsed.replace("Json.encode(s)", "native_encode(s)");
+                assert_ne!(base, parsed, "missing std.serde encoder hook");
                 format!("{base}{}", include_str!("providers/serde.shiki"))
             })
         }

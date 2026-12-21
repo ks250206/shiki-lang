@@ -89,9 +89,6 @@ fn read(a: Array[Char], start: Int, depth: Int, remaining: Int) -> Option[(Value
     return Some((Value.Text(s), end, budget))
   }
   if c == '[' || c == '{' {
-    if depth == 64 {
-      return None
-    }
     let mut fields: Array[(String, Value)] = []
     let mut items: Array[Value] = []
     let close = if c == '[' { ']' } else { '}' }
@@ -151,7 +148,7 @@ fn read(a: Array[Char], start: Int, depth: Int, remaining: Int) -> Option[(Value
 
 fn native_parse(text: String) -> Result[Value, String] {
   if text.byte_len() > 16777216 {
-    return Err("input exceeds 16 MiB")
+    return Err("JSON input exceeds 16 MiB")
   }
   let a: Array[Char] = text.chars().collect()
   if let Some((v, end, _)) = read(a, 0, 0, 1048576) {
@@ -172,7 +169,7 @@ pub fn native_quote(text: String) -> String {
     let n = c.to_int()
     if n < 32 || c == '"' || c == '\\' {
       let escaped = match n {
-        8 => "\\b", 9 => "\\t", 10 => "\\n", 12 => "\\f", 13 => "\\r",
+        9 => "\\t", 10 => "\\n", 13 => "\\r",
         34 => "\\\"", 92 => "\\\\",
         _ => {
           let hex = "0123456789abcdef"
@@ -200,5 +197,23 @@ pub fn native_float(x: F64) -> Result[String, String] {
   if !x.is_finite() {
     return Err("expected finite number or boolean")
   }
-  Ok(float_json(x))
+  // Typed JSON uses Rust Debug notation. Keep the shortest digits
+  // from Display without rescaling the binary float and rounding twice.
+  let a = if x < 0.0 { -x } else { x }
+  if a == 0.0 || (a >= 0.0001 && a < 1.0e16) {
+    return Ok(float_json(x))
+  }
+  let text = a.to_string()
+  let mut first = 0
+  let mut end = text.len()
+  let mut exponent = end - 1
+  if a < 1.0 {
+    first = 2
+    while text.get(first) == Some('0') { first += 1 }
+    exponent = 1 - first
+  }
+  while text.get(end - 1) == Some('0') { end -= 1 }
+  let sign = if x < 0.0 { "-" } else { "" }
+  let fraction = if end > first + 1 { "." + text[first + 1..<end] } else { "" }
+  Ok(sign + text[first..<first + 1] + fraction + "e" + exponent.to_string())
 }

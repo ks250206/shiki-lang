@@ -68,6 +68,8 @@ fn codec(s: Schema, t: Ty, name: String, level: Int) -> Option[String] {
         body = dom + ".native_float(v)"
       } else { body = "Ok(v.to_string())" }
     },
+    // Missing and explicit null are distinct for nested options (ADR 0205).
+    Ty.TyOption(Ty.TyOption(_)) => return None,
     Ty.TyOption(x) => {
       helpers = codec(s, x, nested, level + 1)?
       body = if s.decode {
@@ -173,7 +175,7 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> Array[(
       if decode {
         helpers += "\nfn " + name + "(text: String) -> Result[" + ty + ", String] { " + name + "_value(" + dom + ".parse_json(text)?) }\n"
       } else {
-        helpers += "\nfn " + name + "(v: " + ty + ") -> Result[String, String] { let text = " + name + "_value(v)?\nif text.byte_len() > 16777216 { return Err(\"output too large\") }\nOk(text) }\n"
+        helpers += "\nfn " + name + "(v: " + ty + ") -> Result[String, String] { let text = " + name + "_value(v)?\nif text.byte_len() > 16777216 { return Err(\"output exceeds 16 MiB\") }\nOk(text) }\n"
       }
       edits = edits.push((n.span.start, n.span.end, name))
     }
