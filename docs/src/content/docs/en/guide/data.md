@@ -87,3 +87,14 @@ partials in pairs, carrying an odd last item to the next level. It calls
 `op(init, root)` once at the end and returns `init` for empty input.
 Subtraction and other non-associative operations can differ from a
 sequential left fold.
+
+Native executables split inputs of 512 or more elements across worker
+threads. For `Int`, `Bool`, `F64`, `F32`, `Complex` and arrays of any
+other element type, each worker reads its range of the original array in place
+instead of copying it. If a callback updates a captured copy of the input,
+that update copies the array, so the caller's array stays unchanged.
+Nullable and text columns that come from data frame operations are still
+copied per range. With `SHIKI_NATIVE_COUNTS=1`, each split call reports
+`parallel_workers=N` and `parallel_input=window input_allocs=0 input_bytes=0`
+(or `copy` with the copied allocations and bytes) on stderr
+([ADR 0327](https://github.com/ks250206/shiki-lang/blob/main/specification/0327-deterministic-data-parallel-array-operations.md)).

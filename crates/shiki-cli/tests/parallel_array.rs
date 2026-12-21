@@ -516,7 +516,114 @@ fn native_workers_join_before_propagating_the_first_trap() {
         assert_eq!(allocated, freed, "{error}");
         if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
             assert!(error.contains("parallel_workers=2"), "{error}");
+            // Issue #608. Both trapping ranges read windows of the Int lanes.
+            assert!(
+                error.contains("parallel_input=window input_allocs=0 input_bytes=0"),
+                "{error}"
+            );
         }
+    }
+}
+
+// Issue #608. Every dense representation reaches the native kernels as an
+// owned window of the caller's array, including Slot elements shared by
+// several positions. Updating a captured copy of the input copies it.
+const WINDOWS: &str = r#"fn sum(xs: Array[Int]) -> Int {
+  let mut t = 0
+  for x in xs { t += x }
+  t
+}
+
+fn main() effects { Console } {
+  let mut ints: Array[Int] = []
+  let mut flags: Array[Bool] = []
+  let mut reals: Array[F64] = []
+  let mut zs: Array[Complex[F64]] = []
+  let mut words: Array[String] = []
+  let mut rows: Array[Array[Int]] = []
+  let shared = [7, 8, 9]
+  for i in 0..<4097 {
+    ints = ints.push(i)
+    flags = flags.push(i % 3 == 0)
+    reals = reals.push(i.to_f64() * 0.5)
+    zs = zs.push(Complex(i.to_f64(), -1.0))
+    words = words.push(if i % 3 == 0 { "fizz" } else { "w" })
+    rows = rows.push(if i % 2 == 0 { shared } else { [i, i] })
+  }
+  for n in [511, 512, 4096, 4097] {
+    let mut xs: Array[Int] = []
+    for i in 0..<n { xs = xs.push(i) }
+    println(sum(xs.par_map(fn(x) { x * 3 + 1 })))
+  }
+  println(sum(flags.par_map(fn(b) { if b { 1 } else { 0 } })))
+  println(sum(reals.par_map(fn(r) { if r * 2.0 >= 1000.0 { 2 } else { 1 } })))
+  println(sum(zs.par_map(fn(z) { if z.real() > 100.0 && z.imag() < 0.0 { 3 } else { 1 } })))
+  println(sum(words.par_map(fn(w) { w.len() })))
+  println(sum(rows.par_map(fn(r) { r[0] + r.len() })))
+  // Identity and element-returning callbacks share the input elements.
+  let same = rows.par_map(fn(r) { r })
+  println(same[0] == shared && same[4096] == shared && same.len() == 4097)
+  let back = words.par_filter(fn(w) { w.len() > 0 })
+  println(back == words)
+  // A captured copy of the input is updated in every callback. Each update
+  // must copy, and the caller's array must stay intact.
+  let changed = ints.par_map(fn(i) {
+    let mut local = ints
+    local = local.set(i, -1)
+    local[i] + local[(i + 1) % 4097]
+  })
+  println(sum(changed))
+  println(sum(ints) == 4097 * 4096 / 2)
+  println(ints[0] == 0 && ints[4096] == 4096)
+}
+"#;
+
+#[test]
+fn native_kernels_read_owned_input_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("windows.shiki");
+    let app = dir.path().join("windows.exe");
+    std::fs::write(&entry, WINDOWS).unwrap();
+    success(
+        command(false)
+            .arg("build")
+            .arg(&entry)
+            .args(["--target", "native", "--pipeline", "core", "-o"])
+            .arg(&app)
+            .output()
+            .unwrap(),
+    );
+    let expected = "391426\n392960\n25163776\n25176065\n1366\n7194\n12089\n8195\n4218890\ntrue\ntrue\n8386559\ntrue\ntrue\n";
+    assert_eq!(
+        success(invoke(WINDOWS, &["run", "--target", "interpreter"])),
+        expected.as_bytes()
+    );
+    let out = Command::new(&app)
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    let (alloc, free) = error
+        .lines()
+        .find_map(|line| line.strip_prefix("alloc_count="))
+        .and_then(|line| line.split_once(" free_count="))
+        .unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(alloc, free, "{error}");
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+        // 511 elements stay serial. The other eleven calls split the input.
+        let inputs: Vec<_> = error
+            .lines()
+            .filter(|l| l.starts_with("parallel_input="))
+            .collect();
+        assert_eq!(inputs.len(), 11, "{error}");
+        assert!(
+            inputs
+                .iter()
+                .all(|l| *l == "parallel_input=window input_allocs=0 input_bytes=0"),
+            "{error}"
+        );
     }
 }
 

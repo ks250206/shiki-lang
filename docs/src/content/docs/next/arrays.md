@@ -475,3 +475,9 @@ fn even_squares(xs: Array[Int]) -> Int {
 `par_reduce` は先頭から256要素ずつ左畳み込みし、隣り合う部分結果を左から対にして結合します。
 余った末尾は次の段に引き継ぎ、最後に一度だけ `op(init, root)` を計算します。
 空配列では `init` を返します。減算などでは逐次の左畳み込みと結果が異なることがあります。
+
+ネイティブ実行ファイルでは、512要素以上の入力を複数のワーカースレッドで分担します。
+`Int`・`Bool`・`F64`・`F32`・`Complex` とその他の要素型の配列では、各ワーカーは自分の範囲を元の配列から直接読み、コピーしません。
+コールバック内で取り込んだ入力を更新すると、その時点で配列がコピーされるため、呼び出し側の配列は変わりません。
+データフレーム操作から得た欠損値を含む列とテキスト列は、従来どおり範囲ごとにコピーします。
+`SHIKI_NATIVE_COUNTS=1` を指定すると、分割した呼び出しごとに `parallel_workers=N` と `parallel_input=window input_allocs=0 input_bytes=0`（コピー時は `copy` と確保数・バイト数）を標準エラーに出力します（[ADR 0327](https://github.com/ks250206/shiki-lang/blob/main/specification/0327-deterministic-data-parallel-array-operations.md)）。
