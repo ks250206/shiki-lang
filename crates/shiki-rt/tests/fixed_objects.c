@@ -38,13 +38,19 @@ static Frame *root(Context *ctx, Counts *counts, int64_t slots) {
   return f;
 }
 
+// Constructors keep a pointer to the literal inside the Site as the owner's
+// descriptor. As with a module's constant records, every Site outlives the
+// owners built from it: only `finish` on the root frame frees them.
+static Site *sites[16];
+static size_t site_count;
 // Operand ids, then an optional move mask padded to four bytes, then data.
 static Site *site(U dst, U n, const U *ids, const unsigned char *moves,
                   const char *data, int64_t imm) {
   size_t mask = moves ? ((size_t)n + 3) & ~(size_t)3 : 0;
   size_t len = data ? strlen(data) + 1 : 1;
   Site *s = calloc(1, sizeof(Site) + n * sizeof(U) + mask + len);
-  assert(s);
+  assert(s && site_count < sizeof sites / sizeof *sites);
+  sites[site_count++] = s;
   s->dst = dst;
   s->n = n;
   s->imm = imm;
@@ -54,10 +60,12 @@ static Site *site(U dst, U n, const U *ids, const unsigned char *moves,
   if (data) memcpy(tail + mask, data, len);
   return s;
 }
-static U run(Context *ctx, Frame *f, Site *s, U op) {
-  U status = shiki_rt_value(ctx, f, s, op);
-  free(s);
-  return status;
+static U run(Context *ctx, Frame *f, const Site *s, U op) {
+  return shiki_rt_value(ctx, f, s, op);
+}
+static void finish(Frame *f) {
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  while (site_count) free(sites[--site_count]);
 }
 static void text(Context *ctx, Frame *f, U dst, const char *bytes) {
   assert(!run(ctx, f, site(dst, 0, NULL, NULL, bytes, (int64_t)strlen(bytes)), TEXT));
@@ -97,7 +105,7 @@ static void fixed_kinds(void) {
       assert(DELTA(c, calloc_bytes) == sizeof(Header) + n * sizeof(Slot));
       assert(DELTA(c, zero_init_bytes) == DELTA(c, calloc_bytes));
       assert(DELTA(c, payload_bytes) == n * sizeof(Slot));
-      shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+      finish(f);
       assert(c.free_count == c.alloc_count);
     }
   }
@@ -139,7 +147,7 @@ static void complex_pairs(void) {
   assert(!run(&ctx, f, site(5, 2, push, moved, NULL, 1), 18 | 128));
   assert(f->slots[5].owner == lanes && f->slots[5].u.len == 3);
   assert(DELTA(c, realloc_count) == 1 && !DELTA(c, calloc_count));
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
   assert(c.free_count == c.alloc_count);
 }
 
@@ -186,7 +194,7 @@ static void inline_payload_is_never_grown(void) {
   assert(!run(&ctx, f, site(5, 2, cat, first, NULL, 1), 20 | 128));
   assert(f->slots[5].owner == t && t->layout == PAYLOAD_SEPARATE && !t->descriptor);
   assert(DELTA(c, malloc_count) == 1 && !DELTA(c, realloc_count));
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
   assert(c.free_count == c.alloc_count);
 }
 
@@ -199,20 +207,22 @@ static void deep_chain(void) {
   U ids[] = {0};
   unsigned char moved[] = {1};
   f->slots[0] = (Slot){.kind = INTEGER, .word = 1};
+  // Every level shares one immutable Site, as in a compiled loop.
+  const Site *node = site(1, 1, ids, moved, "Node", 0);
   for (U d = 1; d <= SHIKI_VALUE_DEPTH; ++d) {
-    assert(!run(&ctx, f, site(1, 1, ids, moved, "Node", 0), VARIANT | 128));
+    assert(!run(&ctx, f, node, VARIANT | 128));
     f->slots[0] = take(&f->slots[1]);
     assert(f->slots[0].owner->depth == d);
   }
   // One more level is rejected before any request; the operand survives.
   SNAP(c);
-  assert(run(&ctx, f, site(1, 1, ids, moved, "Node", 0), VARIANT | 128));
+  assert(run(&ctx, f, node, VARIANT | 128));
   assert(f->slots[0].owner && !DELTA(c, calloc_count));
   assert(c.alloc_count == SHIKI_VALUE_DEPTH && c.inline_count == SHIKI_VALUE_DEPTH);
   assert(c.calloc_count == SHIKI_VALUE_DEPTH);
   release(f, &f->slots[0]);
   assert(c.free_count == SHIKI_VALUE_DEPTH);
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
 }
 
 // The same child twice in one owner, and in two separate arrays.
@@ -238,7 +248,7 @@ static void shared_children(void) {
   release(f, &f->slots[3]);
   release(f, &f->slots[4]);
   assert(c.free_count == 4 && f->slots[0].owner->strong == 1);
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
   assert(c.free_count == c.alloc_count && c.alloc_count == 5);
 }
 
@@ -261,7 +271,7 @@ static void nested(void) {
   assert(project(project(f->slots[2], 0), 0).kind == ENV);
   release(f, &f->slots[2]);
   assert(c.alloc_count == 3 && c.free_count == 3 && c.inline_count == 3);
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
 }
 
 // Partial construction: allocation failure leaves every operand owned,
@@ -292,7 +302,7 @@ static void failures(void) {
   h->len = 1;
   h->fields[1] = h->fields[2] = (Slot){.kind = RECORD, .owner = (Header *)(uintptr_t)1};
   f->slots[2] = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 3};
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
   assert(c.free_count == c.alloc_count && c.alloc_count == 2);
 }
 
@@ -314,7 +324,7 @@ static void trap_unwind(void) {
   assert(run(&ctx, inner, site(1, 2, index, NULL, NULL, 0), 15) && last_trap == 3);
   shiki_rt_finish(inner, f, NULL, NULL, UINT32_MAX, 0);
   assert(f->slots[1].owner->strong == 1 && !c.free_count);
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
   assert(c.free_count == 2 && c.alloc_count == 2);
 }
 
@@ -331,7 +341,7 @@ static void tables(void) {
   t->trie.owner = &node->h;
   f->slots[0] = table_root(t);
   assert(c.alloc_count == 2 && c.inline_count == 2);
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
   assert(c.free_count == 2);
 }
 
@@ -348,7 +358,7 @@ static void accounting(void) {
   assert(!run(&ctx, f, site(2, 2, ids, NULL, "", 0), ARRAY));
   assert(c.alloc_count == 3 && c.inline_count == 1);
   assert(c.calloc_count == 2 * c.alloc_count - c.inline_count);
-  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  finish(f);
   assert(c.free_count == 3);
 }
 

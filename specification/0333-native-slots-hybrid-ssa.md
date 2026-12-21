@@ -320,11 +320,13 @@ CLIF が読む `strong`・`capacity`・`fields`・`stride`（0/24/56/64）と Sl
 
 - 単一確保にする: 一般構築の RECORD・VARIANT・ENV・DYN、単体の `@Complex`
   （`PairObject`）、AD の `Ok`/`Err` と `(値, 勾配)`、Map 検索の箱入り Option、
-  ホスト操作の結果を包む `Ok`/`Err`/`Some` の箱。短文字列（24 バイト以下）は
-  同じ関数で確保し、伸長時に一度だけ別確保へ複製して `PAYLOAD_SEPARATE` になる。
+  ホスト操作の結果を包む `Ok`/`Err`/`Some` の箱。`allocate_text` で作る
+  短文字列（24 バイト以下のリテラル・連結・書式化など）は同じ関数で確保し、
+  伸長時に一度だけ別確保へ複製して `PAYLOAD_SEPARATE` になる。
   HAMT ノードは従来から一体で、`PAYLOAD_INLINE` を明示した。
 - 別確保のまま: すべての ARRAY（Slot・整数・実数・複素数の密配列、Tensor）、
-  25 バイト以上の TEXT と OCTETS、`Fs.open_reader` の `reader` と `Cell` の
+  25 バイト以上の TEXT、長さによらず OCTETS とホスト操作が作る TEXT
+  （`host_bytes`、`Fs.read_text`）および AD のエラー文、`Fs.open_reader` の `reader` と `Cell` の
   ホスト資源（ADR 0349）、列指向の `@option_text`/`@selected_text` 等の特殊な所有者。
   密配列内の ComplexPair は配列の内容であり、単体の対とは区別する。
 - 配列の在位置 `push`/`set` は、`layout == PAYLOAD_SEPARATE` を
@@ -334,8 +336,10 @@ CLIF が読む `strong`・`capacity`・`fields`・`stride`（0/24/56/64）と Sl
 
 ### 計数
 
-別確保の所有オブジェクトは 2 回、単一確保は 1 回の要求を使う。所有オブジェクト
-（フレームと作業用を除く）の要求数は `2 * alloc_count - inline_count`。
+別確保の所有オブジェクトは生成時に 2 回、単一確保は 1 回の要求を使う。
+`2 * alloc_count - inline_count` は、生成に成功した所有オブジェクトの初回の
+確保要求数を表す。失敗した要求、生成後の伸長（`realloc` と短文字列の移動先の
+`malloc`）、フレームや作業領域の要求は含まず、別に加わる。
 論理的な `alloc_count`、`free_count`、`payload_bytes` は変わらない。
 1 フィールド以上ではヘッダーと内容の和が従来の 2 回の要求の合計と同じため、
 `calloc_bytes` と `zero_init_bytes` も等しい。差はアロケータのブロック数と端数に
