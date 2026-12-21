@@ -426,7 +426,9 @@ fn binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int)
         let rhs = ops[ops.len() - 1]
         if rhs.result.id == b && rhs.result.span.start > at.start && rhs.result.span.end <= at.end {
           if let Op.Literal(Literal.Int(n)) = rhs.op {
-            if n >= 0 && n < 64 { return emit(cx, s, at, t, Op.Intrinsic(name, [a, b])) }
+            if n >= 0 && n < 64 {
+              return emit(cx, s, at, t, Op.Intrinsic(name, [a, b]))
+            }
           }
         }
       }

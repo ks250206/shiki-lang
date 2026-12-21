@@ -36,7 +36,9 @@ fn span(data: Bytes, pos: Int) -> (Int, Int, Int) {
 }
 
 fn single(data: Bytes, input: Bytes) -> Result[Option[String], String] {
-  if data.at(0) == 110 { return Ok(None) } // null
+  if data.at(0) == 110 {
+    return Ok(None)
+  } // null
   let (start, end, _) = span(data, 0)
   Ok(Some(input.slice(start, end)?.to_utf8()?))
 }
@@ -116,7 +118,9 @@ fn to_match(input: Bytes, byte_start: Int, byte_end: Int, last_byte: Int, last: 
 pub fn find_span(pattern: String, text: String) -> Result[Option[Match], String] {
   let input = Bytes.from_utf8(text)
   let data = call("find", pattern, [input])?
-  if data.at(0) == 110 { return Ok(None) }
+  if data.at(0) == 110 {
+    return Ok(None)
+  }
   let (start, end, _) = span(data, 0)
   Ok(Some(to_match(input, start, end, 0, 0)?))
 }
@@ -191,7 +195,9 @@ fn groups(data: Bytes, pos: Int, input: Bytes) -> Result[(Array[Option[String]],
 pub fn captures(pattern: String, text: String) -> Result[Option[Array[Option[String]]], String] {
   let input = Bytes.from_utf8(text)
   let data = call("captures", pattern, [input])?
-  if data.at(0) == 110 { return Ok(None) }
+  if data.at(0) == 110 {
+    return Ok(None)
+  }
   let (row, _) = groups(data, 0, input)?
   Ok(Some(row))
 }
