@@ -882,17 +882,6 @@ pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool) -> Array[T] {
   out
 }
 
-// Ordered Task.all for sequential workers. A trap unwinds the partially
-// collected array and no subsequent worker starts.
-pub fn task_all[T, U](xs: Array[T], limit: Int, worker: fn(T) -> U) -> WgOr[Array[U]] {
-  if limit < 1 || limit > 32 {
-    return WgFail("SHK-R005 Task.all limit must be 1..32")
-  }
-  let mut out: Array[U] = []
-  for x in xs { out = out.push(worker(x)) }
-  WgOk(out)
-}
-
 pub fn array_filled[T](n: Int, x: T) -> WgOr[Array[T]] {
   if n < 0 || n > 16777216 {
     WgFail("SHK-R007 invalid array length: expected 0..=16777216")
@@ -2342,4 +2331,15 @@ pub fn binaryheap_pop[T](h: WgKeyHeap[T]) -> Option[(T, WgKeyHeap[T])] {
 
 pub fn binaryheap_peek[T](h: WgKeyHeap[T]) -> Option[T] {
   if h.items.len() == 0 { None } else { Some(h.items[0].1) }
+}
+
+// Ordered Task.all for sequential workers. A trap unwinds the partially
+// collected array and no subsequent worker starts.
+pub fn task_all[T, U](xs: Array[T], limit: Int, worker: fn(T) -> U) -> WgOr[Array[U]] {
+  if limit < 1 || limit > 32 {
+    return WgFail("SHK-R005 Task.all limit must be 1..32")
+  }
+  let mut out: Array[U] = []
+  for x in xs { out = out.push(worker(x)) }
+  WgOk(out)
 }
