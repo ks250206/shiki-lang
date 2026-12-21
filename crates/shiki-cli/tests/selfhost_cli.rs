@@ -415,6 +415,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         .find("0.5.second_derivative(fn(x: F64) { x * x })")
         .unwrap();
     fs::write(&src, source).unwrap();
+    // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
+    let _ = fs::remove_file(&exe);
     fs::write(&exe, "untouched").unwrap();
     for (pipeline, actual) in [("core", "unsupported"), ("auto", "legacy_fallback")] {
         let output = build(&explain, pipeline, true);
@@ -498,6 +500,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         ),
     ] {
         fs::write(&src, source).unwrap();
+        // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
+        let _ = fs::remove_file(&exe);
         fs::write(&exe, "untouched").unwrap();
         let refused = build(&explain, "core", true);
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
