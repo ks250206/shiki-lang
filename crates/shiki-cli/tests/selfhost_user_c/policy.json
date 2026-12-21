@@ -1,6 +1,8 @@
 {
   "c_functions": {
     "negative": {"library":"fixture.so","params":[],"result":"Int"},
+    "trace": {"library":"fixture.so","params":[],"result":"Int"},
+    "depth": {"library":"fixture.so","params":["Int"],"result":"Int"},
     "identity": {"library":"fixture.so","params":["Int"],"result":"Int"},
     "invert": {"library":"fixture.so","params":["Bool"],"result":"Bool"},
     "total": {"library":"fixture.so","params":["Array[F64]","F64"],"result":"F64"},

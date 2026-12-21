@@ -124,17 +124,23 @@ shiki build total.shiki --target native --pipeline core -o total
 ./total --policy policy.json
 ```
 
-Shared libraries are selected at runtime on Linux, macOS and Windows
-MSVC. The host grants the local symbol, exact signature and library path
-relative to the policy. Without a grant, the call returns
+Shared libraries are selected at runtime. This has been verified on
+x86-64 Linux. The loader also targets macOS and Windows MSVC, with
+validation on those platforms pending. The host grants the local symbol,
+exact signature and library path relative to the policy. Without a grant,
+the call returns
 `Err("permission denied: C.total")`. Arguments after `--` cannot grant access.
 
 For a static build on Linux or macOS, run `cc -fPIC -c total.c -o total.o`
 and `ar rcs total.a total.o`. Change the library to `total.a` and pass
 `--policy policy.json` to **both** the build and the executable. The
 build checks the archive index and reports a missing symbol at the
-declaration. The executable checks the same resolved path without
-reopening the archive.
+declaration. The executable compares absolute paths using lexical
+normalization (`std::path::absolute`) without reopening the archive.
+Use the same path in both grants. A symlink alias or a spelling that
+leaves a different normalized path is denied, even for the same file.
+The `shiki_` prefix is reserved for internal use. Avoid it in both
+import names and archive exports.
 
 Use zero to two parameters and a scalar result. `Int` and `I64` map to
 `int64_t` (spell both `Int` in JSON), `Bool` to `uint8_t` (0 or 1), `F32`

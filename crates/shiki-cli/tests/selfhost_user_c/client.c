@@ -13,6 +13,7 @@ int main(void) {
     const int64_t xs[] = {-10000000001LL, 12, 10000000043LL};
     const uint8_t flags[] = {1, 0, 1};
     printf("Ok(%" PRId64 ")\n", negative());
+    printf("Ok(%" PRId64 ")\n", identity(INT64_MIN));
     printf("Ok(%" PRId64 ")\n", identity(INT64_MAX));
     printf("Ok(%" PRId64 ")\n", identity(-4294967297LL));
     printf("Ok(%s)\n", invert(0) ? "true" : "false");

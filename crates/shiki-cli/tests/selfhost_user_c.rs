@@ -165,6 +165,100 @@ fn static_and_dynamic_match_c_and_seed() {
 }
 
 #[test]
+fn static_symbols_are_isolated_from_runtime_locals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(
+        dir,
+        r#"extern "C" fn trace() -> Int effects { Unsafe }
+extern "C" fn depth(n: Int) -> Int effects { Unsafe }
+async fn main() effects { Async, Unsafe, Console } {
+  println(await trace())
+  println(await depth(-7))
+}"#,
+    );
+    ok(build(dir, "core").args(["--policy", "static.json", "--save-temps", "capture"]));
+    assert!(dir.join("capture/user_c_imports.c").is_file());
+    assert_eq!(
+        balanced(app(dir).args(["--policy", "static.json"])),
+        b"Ok(137)\nOk(-14)\n"
+    );
+
+    // Matching is lexical, even if the symlink refers to the same file.
+    std::os::unix::fs::symlink("fixture.a", dir.join("other.a")).unwrap();
+    fs::write(
+        dir.join("alias.json"),
+        POLICY.replace("fixture.so", "other.a"),
+    )
+    .unwrap();
+    assert!(
+        balanced(app(dir).args(["--policy", "alias.json"]))
+            .starts_with(b"Err(\"C library does not match the linked archive\")")
+    );
+}
+
+#[test]
+fn invalid_unused_declaration_is_located() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "extern \"C\" fn bad(s: String) -> Int effects { Unsafe }\nfn main() {}",
+    )
+    .unwrap();
+    let error = failed(build(dir, "core").output().unwrap());
+    assert_eq!(error["code"], "SHK-T011");
+    assert_eq!(error["span"]["startByte"], 14);
+    assert_eq!(error["span"]["endByte"], 17);
+    assert!(!dir.join("app").exists());
+}
+
+#[test]
+fn reserved_symbols_are_rejected_before_linking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(dir, &MISSING.replace("missing_symbol", "shiki_private"));
+    for policy in [None, Some("static.json")] {
+        let mut cmd = build(dir, "core");
+        if let Some(policy) = policy {
+            cmd.args(["--policy", policy]);
+        }
+        let error = failed(cmd.output().unwrap());
+        assert_eq!(error["code"], "SHK-B002");
+        assert_eq!(error["message"], "C link: reserved C symbol: shiki_private");
+        assert_eq!(error["span"]["startByte"], 14);
+        assert_eq!(error["span"]["endByte"], 27);
+        assert!(!dir.join("app").exists());
+    }
+    // A second export from the selected archive must not supply a
+    // definition for a runtime or trampoline symbol either.
+    fs::write(
+        dir.join("main.shiki"),
+        MISSING.replace("missing_symbol", "negative"),
+    )
+    .unwrap();
+    fs::write(dir.join("reserved.c"), "void shiki_private(void) {}").unwrap();
+    ok(Command::new("cc")
+        .current_dir(dir)
+        .args(["-c", "reserved.c"]));
+    ok(Command::new("ar")
+        .current_dir(dir)
+        .args(["rcs", "fixture.a", "reserved.o"]));
+    let error = failed(
+        build(dir, "core")
+            .args(["--policy", "static.json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(error["code"], "SHK-B002");
+    assert_eq!(
+        error["message"],
+        "C link: C archive exports a reserved shiki_ symbol"
+    );
+    assert!(!dir.join("app").exists());
+}
+
+#[test]
 fn declarations_and_calls_match_seed_diagnostics() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -216,15 +310,20 @@ fn static_link_errors_are_located_and_do_not_publish() {
     fixture(dir, MISSING);
     fs::write(dir.join("denied.json"), "{}").unwrap();
     fs::write(dir.join("wrong.json"), POLICY.replace("Int", "Bool")).unwrap();
-    fs::write(dir.join("invalid.json"), "{").unwrap();
-    let invalid = failed(
-        build(dir, "core")
-            .args(["--policy", "invalid.json"])
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(invalid["code"], "SHK-I005");
-    assert!(!dir.join("app").exists());
+    for invalid in [
+        "{",
+        r#"{"c_functions":{"missing_symbol":{"library":"fixture.a","params":[],"result":"Int","extra":true}}}"#,
+    ] {
+        fs::write(dir.join("invalid.json"), invalid).unwrap();
+        let error = failed(
+            build(dir, "core")
+                .args(["--policy", "invalid.json"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(error["code"], "SHK-I005");
+        assert!(!dir.join("app").exists());
+    }
     for (policy, reason) in [
         ("denied.json", "permission denied: C.missing_symbol"),
         ("wrong.json", "C signature does not match the host grant"),
@@ -330,7 +429,13 @@ fn pure_and_unused_imports_stage_no_ffi_dependencies() {
         .unwrap();
         let capture = dir.join(format!("capture{i}"));
         ok(build(dir, "core").arg("--save-temps").arg(&capture));
-        for name in ["providers.a", "user-c.flags", "user-c-0.a"] {
+        for name in [
+            "providers.a",
+            "user-c.flags",
+            "user-c-0.a",
+            "user_c_imports.c",
+            "user_c_imports.o",
+        ] {
             assert!(!capture.join(name).exists());
         }
         let symbols = ok(Command::new("nm").arg(dir.join("app")));
@@ -373,8 +478,12 @@ async fn main() effects { Async, Unsafe, Console } {
     .unwrap();
     ok(build(dir, "core").args(["--policy", "host/grant.json", "--save-temps", "capture"]));
     assert_eq!(
-        fs::read_to_string(dir.join("capture/user-c.flags")).unwrap(),
-        "user-c-0.a user-c-1.a"
+        fs::read_to_string(dir.join("capture/user-c.flags"))
+            .unwrap()
+            .split_whitespace()
+            .filter(|s| !s.starts_with('-'))
+            .collect::<Vec<_>>(),
+        ["user_c_imports.c", "user-c-0.a", "user-c-1.a"]
     );
     assert_eq!(
         fs::read(dir.join("capture/user-c-0.a")).unwrap(),

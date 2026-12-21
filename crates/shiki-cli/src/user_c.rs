@@ -14,6 +14,7 @@ use std::{
 type Failure = (Span, String);
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Grant {
     library: PathBuf,
     params: Vec<String>,
@@ -87,6 +88,10 @@ impl Archives {
             let bytes = fs::read(&path).map_err(|_| format!("cannot read archive for C.{name}"))?;
             let index =
                 exports(&bytes).ok_or("expected indexed static archive for build --policy")?;
+            let reserved = symbol("shiki_");
+            if index.iter().any(|s| s.starts_with(reserved.as_bytes())) {
+                return Err("C archive exports a reserved shiki_ symbol".into());
+            }
             if self
                 .indices
                 .values()
@@ -119,12 +124,60 @@ fn symbol(name: &str) -> String {
     }
 }
 
+fn static_trampoline(
+    imports: &mut String,
+    id: usize,
+    name: &str,
+    ret: &str,
+    abi: &[String],
+    prototype: &str,
+) -> String {
+    // The assembler must see the foreign name only in a separate
+    // translation unit. A runtime-local function or data symbol
+    // with the same spelling would bind before archive resolution.
+    let symbol = symbol(name);
+    let alias = format!("shiki_import_{}", id);
+    let trampoline = format!("shiki_user_c_trampoline_{}", id);
+    let names: Vec<_> = (0..abi.len()).map(|n| format!("a{n}")).collect();
+    let formals = if abi.is_empty() {
+        "void".into()
+    } else {
+        abi.iter()
+            .zip(&names)
+            .map(|(ty, arg)| format!("{ty} {arg}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    writeln!(
+        imports,
+        "extern {ret} {alias}({prototype}) __asm__(\"{symbol}\");"
+    )
+    .unwrap();
+    writeln!(
+        imports,
+        "{ret} {trampoline}({formals}) {{ return {alias}({}); }}",
+        names.join(", ")
+    )
+    .unwrap();
+    trampoline
+}
+
 pub(super) fn stage(
     dir: &Path,
     p: &ir::Program<ir::core::Function>,
     policy: &str,
 ) -> Result<String, Failure> {
+    // Reserve runtime and bridge names even in unused declarations. The
+    // compiler bootstrap uses its own operations, never user C imports.
+    for op in &p.operations {
+        if let Some(name) = native_codegen::c_import(p, op)
+            && name.starts_with("shiki_")
+        {
+            return Err((op.item.span, format!("reserved C symbol: {name}")));
+        }
+    }
     let mut calls = String::new();
+    let mut imports = String::from("#include <stddef.h>\n#include <stdint.h>\n");
     let mut seen = BTreeSet::new();
     let mut archives = Archives::default();
     for i in p
@@ -154,7 +207,8 @@ pub(super) fn stage(
             if let IrTy::Array(element) = t {
                 let (label, c, k) = scalar(element);
                 signature.push(format!("Array[{label}]"));
-                abi.push(format!("const {c} *, size_t"));
+                abi.push(format!("const {c} *"));
+                abi.push("size_t".into());
                 args.push(format!("copy[{j}], args[{j}].u.len"));
                 write!(oversized, " || args[{j}].u.len > 65536").unwrap();
                 writeln!(
@@ -172,10 +226,11 @@ pub(super) fn stage(
                 });
             }
         }
-        if abi.is_empty() {
-            abi.push("void".into());
-        }
-        let prototype = abi.join(", ");
+        let prototype = if abi.is_empty() {
+            "void".into()
+        } else {
+            abi.join(", ")
+        };
         let mut archive = String::new();
         writeln!(calls, "  case {}: {{", id.0).unwrap();
         let target = if policy.is_empty() {
@@ -184,15 +239,9 @@ pub(super) fn stage(
             archive = archives
                 .select(dir, Path::new(policy), name, &signature, result)
                 .map_err(|e| (span, e))?;
-            // Use a private alias even for C keywords and macro names.
-            let symbol = symbol(name);
-            let alias = format!("shiki_import_{}", id.0);
-            writeln!(
-                calls,
-                "    extern {ret} {alias}({prototype}) __asm__(\"{symbol}\");"
-            )
-            .unwrap();
-            alias
+            let trampoline = static_trampoline(&mut imports, id.0, name, ret, &abi, &prototype);
+            writeln!(calls, "    extern {ret} {trampoline}({prototype});").unwrap();
+            trampoline
         };
         let descriptor = [vec![name.to_owned(), result.to_owned()], signature]
             .concat()
@@ -215,7 +264,17 @@ pub(super) fn stage(
     if calls.is_empty() {
         return Ok(String::new());
     }
-    write(dir, "user-c.flags", archives.flags.join(" ").as_bytes())
-        .map_err(|(_, e)| (Span::default(), e))?;
+    let flags = if archives.flags.is_empty() {
+        String::new()
+    } else {
+        write(dir, "user_c_imports.c", imports.as_bytes())
+            .map_err(|(_, e)| (Span::default(), e))?;
+        // The C driver compiles this source independently during the link.
+        format!(
+            "-std=c99 -O3 -g0 -fno-ident user_c_imports.c {}",
+            archives.flags.join(" ")
+        )
+    };
+    write(dir, "user-c.flags", flags.as_bytes()).map_err(|(_, e)| (Span::default(), e))?;
     Ok(include_str!("user_c.c").replace("    /* GENERATED CALLS */", &calls))
 }

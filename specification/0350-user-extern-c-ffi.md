@@ -9,8 +9,13 @@ symbol table proves a C prototype. Native code has full process privileges.
 ## Source and ABI
 
 Use an ASCII function identifier other than `main`, zero to two ordinary
-parameters, an explicit scalar result and `effects { Unsafe }`. The caller
-declares `Async` and `Unsafe`. A direct `await` produces `Result[T, String]`.
+parameters, an explicit scalar result and `effects { Unsafe }`. Native AOT
+reserves the `shiki_` prefix for internal symbols, including generated
+trampolines. This restriction applies to every user import and every
+export of a selected static archive.
+
+The caller declares `Async` and `Unsafe`. A direct `await` produces
+`Result[T, String]`.
 The call itself is synchronous. The C implementation must return normally
 and support every admitted input. No suspension, callbacks, retained
 pointers, exceptions, panics or long jumps across the call are allowed.
@@ -40,13 +45,20 @@ trap and frame cleanup. The callee must neither mutate nor free an input.
 | Windows static link, standalone object export with calls, JIT, Wasm and GPU | Outside this decision. Static archive selection and bare object export with calls fail before publication. |
 | Pure programs and unused declarations | No user archives, loader or new system libraries. |
 
+The implementation has been verified on x86-64 Linux. The dynamic loader
+also targets Windows MSVC and macOS. Validation on both platforms,
+including static linking on macOS, is pending.
+
 Each `c_functions` entry is keyed by the **local** symbol name and has
 `library`, ordered `params` and scalar `result`. Resolve relative paths
 against the policy's parent directory. Authorize the precise signature
 before loading or calling. Only process options before `--` supply grants.
 A build grant allows static linking, including any linked initializers.
-It grants no runtime calls. The static executable contains the resolved
-archive path and checks it without reopening the archive. Moving a build
+It grants no runtime calls. The static executable compares the build and
+runtime archive paths after lexical normalization by `std::path::absolute`.
+It neither reopens the archive nor follows symlinks for this comparison.
+Different normalized paths fail closed even when they name the same file,
+for example through a symlink or a retained `..` component. Moving a build
 tree can therefore change a static binary. Dynamic binaries contain no
 policy path. The ordinary OS loader resolves transitive dependencies.
 
@@ -54,6 +66,9 @@ Use the first occurrence in verified Core function, block and instruction
 order. Copy each selected archive once to a numbered staging file, check
 its symbol index, and pass the staged names as separate arguments after
 the objects and before the distribution archive and system libraries.
+Static calls go through typed trampolines in a separate C translation
+unit. Only this unit refers to foreign symbols by their linker names,
+so runtime-local functions and data cannot capture those references.
 No whole-archive loading or shell expansion. Libraries with ambiguous or
 interposing symbols and cyclic archive dependencies are outside the
 contract. Use a matching trusted toolchain and archive set.
@@ -74,8 +89,8 @@ compiler bootstrap service.
   `SHK-E001` reports missing effects, `SHK-T002` a missing return type,
   and `SHK-T011` an invalid ABI at the declaration name. Ordinary
   argument mismatches use `SHK-T001` at the offending expression.
-* An invalid build policy is `SHK-I005`. Static permission denial,
-  mismatched signatures, unreadable archives and missing exports are
+* An invalid build policy is `SHK-I005`. Reserved symbols, static permission
+  denial, mismatched signatures, unreadable archives and missing exports are
   `SHK-B002` at the declaration name. The system linker reports other
   unresolved dependencies as `SHK-B002` before publication.
 * A malformed executable C policy stops startup with `SHK-R006` before

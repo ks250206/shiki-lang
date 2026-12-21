@@ -7,6 +7,7 @@ extern "C" fn selected(xs: Array[Int], flags: Array[Bool]) -> Int effects { Unsa
 
 async fn main() effects { Async, Unsafe, Console } {
   println(await negative())
+  println(await identity(Int.MIN))
   println(await identity(9223372036854775807))
   println(await identity(-4294967297))
   println(await invert(false))

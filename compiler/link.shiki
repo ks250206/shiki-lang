@@ -142,7 +142,7 @@ async fn invoke(source: String, args: Array[String], located: Bool, policy: Stri
     if args.get(3) == Some("msvc") { flags = flags.push("-Wl,/STACK:16777216") }
     if has_providers && platform == "msvc" { flags = flags.push("-fms-runtime-lib=dll") }
   }
-  // Only the trusted bridge stages these numbered archives. Keep objects
+  // The trusted bridge stages the C trampolines and numbered archives. Keep objects
   // first and preserve first-use order before providers and system libraries.
   if cwd != "" && (await Fs.exists(dir + "/user-c.flags")?) {
     let archives = await Fs.read_text(dir + "/user-c.flags")?

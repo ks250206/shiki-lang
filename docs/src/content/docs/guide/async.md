@@ -239,9 +239,11 @@ shiki build total.shiki --target native --pipeline core -o total
 ./total --policy policy.json
 ```
 
-Linux・macOS・Windows MSVC では、実行時のポリシーで共有ライブラリを選びます。許可がない場合は `Err("permission denied: C.total")` を返します。`--` の後ろに置いたプログラム引数で権限を付与することはできません。
+実行時のポリシーで共有ライブラリを選びます。x86-64 Linux で動作を確認しました。macOS・Windows MSVC への移植も想定した設計で、両環境での検証は別途行います。許可がない場合は `Err("permission denied: C.total")` を返します。`--` の後ろに置いたプログラム引数で権限を付与することはできません。
 
-Linux・macOS で静的リンクするには、`cc -fPIC -c total.c -o total.o` と `ar rcs total.a total.o` を実行し、ポリシー内のライブラリ名を `total.a` に変えます。`--policy policy.json` を**ビルド時と実行時の両方**に指定してください。ビルド時にシンボルが見つからない場合は宣言位置に `SHK-B002` が出ます。実行時には解決したパスの一致を確認し、アーカイブを開き直すことはありません。
+Linux・macOS で静的リンクするには、`cc -fPIC -c total.c -o total.o` と `ar rcs total.a total.o` を実行し、ポリシー内のライブラリ名を `total.a` に変えます。`--policy policy.json` を**ビルド時と実行時の両方**に指定してください。ビルド時にシンボルが見つからない場合は宣言位置に `SHK-B002` が出ます。
+
+実行時にはアーカイブを開き直さず、`std::path::absolute` で字句的に正規化した絶対パスを比較します。同じファイルを指すシンボリックリンクなどでも、正規化後のパスが異なると呼び出しを拒否します。内部用の接頭辞 `shiki_` は、インポート名にもアーカイブの公開シンボルにも使用できません。
 
 C 側で配列のコピーを書き換えたり解放したりしないでください。文字列、生ポインター、`void` 戻り値、可変長引数、境界を越える例外やパニックには対応していません。詳細は [ADR 0350](https://github.com/ks250206/shiki-lang/blob/main/specification/0350-user-extern-c-ffi.md) を参照してください。
 
