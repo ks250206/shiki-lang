@@ -23,7 +23,8 @@ use std::collections::BTreeMap;
 fn optimize_native(
     core: &mut ir::Program<ir::core::Function>,
 ) -> Result<ir::Verified<'_>, Unsupported> {
-    // AD adapters are checked after lowering in generate_internal.
+    // Defer subset checks for AD until generate_internal has replaced the
+    // supported scientific intrinsics with ordinary verified calls.
     if !ad::present(core) {
         ir::core::check_subset::<true>(core, false)?;
     }
@@ -337,6 +338,7 @@ fn generate_internal<M: Module>(
         config.option_repr = false;
         verified = ir::verify(core)
             .map_err(|errors| Error::Verification(format!("AD adapter: {errors:?}")))?;
+        ir::core::check_subset::<true>(core, bootstrap).map_err(Error::Unsupported)?;
         &verified
     } else {
         program

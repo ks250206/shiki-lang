@@ -5,6 +5,11 @@ fn hand(p: Array[F64]) -> F64 {
   dx*dx + dy*dy
 }
 fn main() effects { Console } {
+  // Tensor work outside the differentiated call graph remains eligible.
+  println(Tensor[F64, 2]([1.0, 2.0]).sum())
+  println(2.0.grad(fn(x: F64) { x.to_string().len().to_f64() + x }))
+  println(2.0.grad(fn(x: F64) { x.to_fixed(2).unwrap().len().to_f64() + x }))
+  println(2.0.grad(fn(x: F64) { 3.0.to_string().len().to_f64() + x }))
   let p = [0.4, -0.25]
   let g = p.grad(hand).unwrap()
   println(p.value_and_grad(hand))

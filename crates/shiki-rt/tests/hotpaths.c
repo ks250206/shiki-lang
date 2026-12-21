@@ -311,11 +311,17 @@ int main(void) {
 
   Frame *frames[2049] = {root};
   Chunk *cached = NULL;
+  // The first pass spills an active tape. The next reuses the chunks.
+  struct AdTape *tape = calloc(1, sizeof(*tape));
+  assert(tape);
+  tape->owner = root;
+  root->chunk->tape = tape;
   for (int pass = 0; pass < 2; pass++) {
     for (int i = 1; i <= 2048; i++) {
       params.imm = i == 1024 ? 20000 : 17;
       Frame *f = shiki_rt_frame(&ctx, frames[i - 1], NULL, &counts, &params);
       assert(f && !f->slots[0].word && !f->slots[f->n - 1].owner);
+      assert(f->chunk->tape == (pass ? NULL : tape));
       shiki_rt_set_int(f, 0, i);
       f->slots[f->n - 1] = text(f, "live");
       frames[i] = f;
@@ -325,6 +331,12 @@ int main(void) {
     for (int i = 2048; i; i--) {
       assert(frames[i]->slots[0].word == i);
       shiki_rt_finish(frames[i], frames[i - 1], NULL, NULL, UINT32_MAX, 0);
+    }
+    for (Chunk *c = cached; c; c = c->next) assert(!c->used && !c->tape);
+    if (!pass) {
+      assert(root->chunk->tape == tape);
+      ad_leave(root);
+      assert(!root->chunk->tape);
     }
   }
   shiki_rt_finish(root, NULL, NULL, NULL, UINT32_MAX, 0);

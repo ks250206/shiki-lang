@@ -313,6 +313,61 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert!(String::from_utf8_lossy(&text.stderr).contains("plain.shiki:3:11: error[SHK-B001]"));
     event("core", "unsupported");
 
+    // AD callback restrictions must trigger handoff before linking. The
+    // tensor case calls a function item through a captured function value.
+    for (source, at, feature, expected) in [
+        (
+            "fn main() effects { Console } {
+              println(2.0.grad(fn(x: F64) { x.grad(fn(y: F64) { y*y*y }).unwrap() }))
+            }",
+            "x.grad",
+            "nested differentiation",
+            "Ok(12)\n",
+        ),
+        (
+            "trait Eval { fn eval(self: Self, x: F64) -> F64 }
+             struct A { a: F64 }
+             impl Eval for A {
+               fn eval(self: A, x: F64) -> F64 { x.grad(fn(y: F64) { y*y*y }).unwrap() }
+             }
+             fn via(v: dyn Eval, x: F64) -> F64 { v.eval(x) }
+             fn main() effects { Console } {
+               println(2.0.grad(fn(x: F64) { via(A { a: 1.0 }, x) }))
+             }",
+            "x.grad",
+            "nested differentiation",
+            "Ok(12)\n",
+        ),
+        (
+            "fn loss(x: F64) -> F64 { let t = Tensor[F64, 2]([x, x]); (t * t).sum() }
+             fn objective(x: F64, f: fn(F64) -> F64) -> F64 { f(x) }
+             fn run(f: fn(F64) -> F64) -> Result[F64, String] {
+               2.0.grad(fn(x: F64) { objective(x, f) })
+             }
+             fn main() effects { Console } { println(run(loss)) }",
+            "Tensor[F64",
+            "tensor operation in AD callback",
+            "Ok(8)\n",
+        ),
+    ] {
+        fs::write(&src, source).unwrap();
+        fs::write(&exe, "untouched").unwrap();
+        let refused = build(&explain, "core", true);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        let d: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001");
+        let row = event("core", "unsupported");
+        assert!(row["feature"].as_str().unwrap().ends_with(feature), "{row}");
+        assert_eq!(row["span"]["startByte"], source.find(at).unwrap());
+        assert_eq!(fs::read(&exe).unwrap(), b"untouched");
+        success(build(&explain, "auto", true));
+        assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+        assert_eq!(
+            success(Command::new(&exe).output().unwrap()).stdout,
+            expected.as_bytes()
+        );
+    }
+
     // #571: Wasm Micro 4-kernel suite (Collatz, Tak, 1D heat, Sieve) must stay
     // on Stage 2 Native Core under both `auto` and explicit `core`.
     let wasm_micro = r#"module main

@@ -20,6 +20,8 @@ struct AdTape {
   const char *error;
 };
 static const char ad_nonfinite[] = "non-finite value or derivative";
+static const char ad_unsupported[] =
+    "unsupported operation on a differentiated F64; use stop_gradient() to detach";
 
 static void ad_leave(Frame *f) {
   struct AdTape *t = f->chunk->tape;
@@ -288,8 +290,7 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     break;
   }
   default:
-    t->error = "unsupported operation on a differentiated F64; use "
-               "stop_gradient() to detach";
+    t->error = ad_unsupported;
     return 0;
   }
   if (!isfinite(y)) {
@@ -458,6 +459,8 @@ void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
   for (size_t i = f->n; i; --i)
     if (f->slots[i - 1].owner) release(f, &f->slots[i - 1]);
   chunk->used -= bytes;
+  // A cached spill chunk must not retain the parent's tape after pop.
+  if (!chunk->used) chunk->tape = NULL;
   if (!parent) {
     while (chunk) {
       Chunk *next = chunk->next;
@@ -655,6 +658,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
 #ifndef SHIKI_COMPILER_NUMBERS
   if (op == 124) return ad_begin(ctx, f, s);
   if (op == 125) return ad_end(ctx, f, s);
+  if ((op == 48 || op == 123) && a.kind == FLOAT64 && a.inner &&
+      f->chunk->tape && !f->chunk->tape->error)
+    f->chunk->tape->error = ad_unsupported;
 #endif
   if (op == 79) {
     *out = (Slot){.kind = FLOAT64, .word = s->imm};
@@ -812,8 +818,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           for (size_t k = 0; k < v.u.len && !tracked; k++)
             tracked = logical_field(v, k).inner != 0;
         if (tracked)
-          f->chunk->tape->error = "unsupported operation on a differentiated F64; use "
-                                  "stop_gradient() to detach";
+          f->chunk->tape->error = ad_unsupported;
       }
     }
     return tensor_kernel(ctx, f, s, data, out, a, b);
