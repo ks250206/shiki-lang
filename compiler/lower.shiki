@@ -1996,7 +1996,9 @@ fn lift(cx: Context, s: State, id: Int, target: Int) -> Out {
 fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Result[(ir.Function, Array[mono.Job]), Problem] {
   let at = site(cx, info.id)
   let e = cx.arena[info.id]
-  let (inputs, result, row) = match mono.close(cx.p, inferred(cx, info.id)?, at)? {
+  let raw_fn = inferred(cx, info.id)?
+  let raw_result = match raw_fn { types.Ty.TyFn(_, r, _) => Some(r), _ => None }
+  let (inputs, result, row) = match mono.close(cx.p, raw_fn, at)? {
     Ty.Function(ps, r, eff) => (ps, r, eff),
     _ => return Err(hir.reject(at, "lambda")),
   }
@@ -2055,7 +2057,7 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
     if !f.asynchronous || !mono.row(cx.p, f, at)?.operations.is_empty() {
       return Err(hir.reject(at, "effectful Task.all worker"))
     }
-    awaited(child, s, body_id, block.children[0])?
+    awaited_with(child, s, body_id, block.children[0], raw_result)?
   } else if lambda { expr(child, s, body_id)? } else { emit(child, s, at, result, Op.Call(ir.Callee.Direct(info.target), args, row))? }
   let end = leave(child, next, extent, v)?
   let name = if lambda { "<closure>" } else { "<function item>" }
@@ -2120,6 +2122,10 @@ fn aggregate_fields(cx: Context, k: ExprKind, t: Ty, at: ir.Span) -> Result[Arra
 // profile a task must be the direct child of await or an ordered
 // Task.all worker. Other combinators still require the scheduler.
 fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
+  awaited_with(cx, initial, id, child, None)
+}
+
+fn awaited_with(cx: Context, initial: State, id: Int, child: Int, expected: Option[types.Ty]) -> Out {
   let at = site(cx, id)
   let call = cx.arena[child]
   let n = match call.kind {
@@ -2144,7 +2150,7 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
     args = args.push(v)
     ts = ts.push(inferred(cx, arg)?)
   }
-  let result = inferred(cx, id)?
+  let result = match expected { Some(t) => t, None => inferred(cx, id)? }
   let ty = mono.close(cx.p, result, at)?
   if cx.p.table.native_user && n.text == "Task.all" {
     if let types.Ty.TyFn(_, _, row) = ts[2] {

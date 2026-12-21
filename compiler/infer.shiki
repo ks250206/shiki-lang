@@ -3525,10 +3525,7 @@ fn task(st: St, v: Int) -> Out {
             if block_node.children.is_empty() {
               return Err(fail(st, block_node.span, "SHK-E002", message))
             }
-            let last = block_node.children[block_node.children.len() - 1]
-            let (inner, out) = task(inner, last)?
-            let inner = note(inner, loc(st, st.arena[last].span), out)
-            let inner = note(inner, loc(st, block_node.span), out)
+            let (inner, out) = task(inner, block_node.children[block_node.children.len() - 1])?
             let next = St { locals: st.locals, closures: st.closures, ..inner }
             let next = match result { Some(r) => unify_at(next, resolve.lower(st.g, st.m, st.generics, r)?, out, block_node.span)?, None => next }
             let ty = Ty.TyFn([item], out, Row { callback: true, ..types.pure() })
