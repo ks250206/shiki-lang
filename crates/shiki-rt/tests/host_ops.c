@@ -1,9 +1,20 @@
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #define SHIKI_USER_HOST
 #include <time.h>
 #include <unistd.h>
 #include "../c/shiki_rt.h"
 #include "../c/memory.c"
+#include "../c/utf8.c"
+#include "../c/math.c"
+#include "../c/numbers.c"
+#include "../c/io.c"
+typedef struct { U code; const char *upper, *lower; } CaseMapping;
+#include "case.inc"
+#include "../c/values.c"
+#include "../c/maps.c"
 
 static int host_exit = -1;
 U shiki_rt_poll(Context *ctx) { return ctx->cancel && *ctx->cancel; }
