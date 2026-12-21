@@ -359,10 +359,42 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
         return Some(invoke(direct).unwrap_or(ExitCode::FAILURE));
     }
-    let host = ["SHIKI_PIPELINE_TRACE", "SHIKI_TEST_FORCE_LEGACY_FALLBACK"]
-        .iter()
-        .any(|key| env::var_os(key).is_some());
+    let native = args[0] == "build" && flags.windows(2).any(|a| a == ["--target", "native"]);
+    let host = !native && env::var_os("SHIKI_PIPELINE_TRACE").is_some()
+        || env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
     let (request, preflight) = request(args, host)?;
+    if native && !preflight {
+        let flag = flags
+            .windows(2)
+            .find(|a| a[0] == "--pipeline")
+            .map(|a| a[1].as_str());
+        if let Err((opt, value)) = crate::pipeline::select(flag) {
+            return Some(crate::invalid_value(
+                opt,
+                Some(&value),
+                crate::pipeline::Requested::VALUES,
+            ));
+        }
+        if !flags
+            .iter()
+            .any(|s| s == "--save-temps" || s == "--profile")
+            && let Err(d) = crate::pipeline::validate_native_options()
+        {
+            return Some(crate::report(
+                "native",
+                "",
+                d,
+                flags.windows(2).any(|a| a == ["--format", "json"]),
+            ));
+        }
+        let result = invoke(request);
+        if result.is_none() {
+            // Even an older compiler returning a bare handoff must not
+            // silently retry Core lowering in the seed.
+            return crate::pipeline::native_handoff(flags);
+        }
+        return result;
+    }
     invoke(request).filter(|code| !preflight || *code != ExitCode::SUCCESS)
 }
 
@@ -380,6 +412,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     let mut entry = None;
     let mut json = false;
     let mut policy = false;
+    let mut native_options = false;
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
         let value = if takes_value(flag) {
@@ -404,9 +437,9 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             | "--cc" | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix"
             | "--iterations" | "--warmup" | "--baseline" => (),
             "--suite" | "--all" | "--watch" => return None,
+            "--pipeline" | "--release" | "--explain" => native_options = true,
             "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed"
-            | "--release" | "--explain" | "--proof-terms" | "--emit-lean"
-            | "--emit-certificate" => host = true,
+            | "--proof-terms" | "--emit-lean" | "--emit-certificate" => host = true,
             s if takes_value(s) => host = true,
             s if s.starts_with('-') => return None,
             s if entry.is_none() => entry = Some(s),
@@ -419,6 +452,8 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     if cmd == "build" && target.is_none() {
         target = Some("wasm");
     }
+    let native_build = cmd == "build" && target == Some("native");
+    host |= native_options && !native_build;
     host |= policy
         && !(matches!(target, Some("wasm" | "wasip2")) || cmd == "run" && target == Some("native"));
     // The distributed run command defaults to the interpreter.
@@ -441,11 +476,9 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     {
         return None;
     }
-    // Use the shared checked driver for ordinary source files. It invokes
-    // Cranelift and the embedded WASI emitter directly. Package builds,
-    // provider substitution and compiler-specific output still need the
-    // Stage 2 package driver. Host routes need the Stage 2 translations
-    // before the frozen parser can consume the entry and its imports.
+    // Native builds always use the Stage 2 package driver. Some run and
+    // JS requests still use the shared checked driver, with Stage 2
+    // translations before the frozen parser consumes the sources.
     #[cfg(any(shiki_embedded_stage2, test))]
     if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
         if !host
@@ -461,6 +494,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             return None;
         }
         if !host
+            && !native_build
             && matches!(target, Some("native" | "js") | None)
             && !flags.iter().any(|f| {
                 matches!(
@@ -528,6 +562,25 @@ mod tests {
         let mut args = line.split_whitespace().map(String::from).collect();
         normalize(&mut args);
         request(&args, false)
+    }
+
+    #[test]
+    fn ordinary_native_files_go_straight_to_the_stage2_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ordinary.shiki");
+        std::fs::write(&path, "fn main() {}").unwrap();
+        for extra in [
+            "",
+            "--explain --release",
+            "--pipeline auto",
+            "--pipeline=core",
+            "--pipeline legacy",
+        ] {
+            let line = format!("build --target=native {} {extra}", path.display());
+            let (args, preflight) = route(&line).unwrap();
+            assert!(!preflight, "{line}");
+            assert_eq!(args[0], "build");
+        }
     }
 
     #[test]

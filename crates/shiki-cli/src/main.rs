@@ -1727,18 +1727,18 @@ fn report_check_errors(
     status
 }
 
-/// Report the selected direct emitter and copy decisions.
+/// Report a completed WASM build and copy decisions.
 #[cfg(not(target_family = "wasm"))]
-fn explain_native(
+fn explain_wasm(
     checked: &shiki_interpreter::Checked<'_>,
     sources: &[(String, String)],
-    target: &str,
+    direct: bool,
     json: bool,
 ) {
-    let message = if target == "wasm" {
+    let message = if direct {
         "WasmGC and WASI Preview 1 direct emission"
     } else {
-        "Cranelift object emission and C99 runtime"
+        "WASI bundled runner (ADR 0314)"
     };
     if json {
         eprintln!(
@@ -1751,48 +1751,8 @@ fn explain_native(
     explain_copies(checked, sources, json);
 }
 
-/// One SHK-B005 note per update that copies its operand instead of writing
-/// it in place, with the reason (ADR 0105). Bundled standard modules are
-/// not reported.
-fn explain_copies(
-    checked: &shiki_interpreter::Checked<'_>,
-    sources: &[(String, String)],
-    json: bool,
-) {
-    let code = "SHK-B005";
-    let own = |file: usize| file == 0 || Path::new(&sources[file].0).is_file();
-    for note in checked.copy_report(&own) {
-        let (path, source) = &sources[note.span.file];
-        let line = |s: Span| line_column(&sources[s.file].1, s.start).0;
-        // A position in another file than the update's names that file.
-        let place = |s: Span| {
-            if s.file == note.span.file {
-                format!("line {}", line(s))
-            } else {
-                format!("{}:{}", sources[s.file].0, line(s))
-            }
-        };
-        let message = format!(
-            "{} copies '{}' instead of updating it in place: {}",
-            note.update,
-            note.variable,
-            note.reason.describe_at(&note.variable, &place)
-        );
-        if json {
-            let related = note.reason.related();
-            eprintln!(
-                "{}",
-                json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note","message":message,
-                    "span":{"file":path,"startByte":note.span.start,"endByte":note.span.end},"suggestedFixes":[],
-                    "copy":{"variable":note.variable,"update":note.update,"reason":note.reason.kind(),
-                        "related":{"file":&sources[related.file].0,"startByte":related.start,"endByte":related.end,"line":line(related)}}})
-            );
-        } else {
-            let (line, column) = line_column(source, note.span.start);
-            eprintln!("{path}:{line}:{column}: note[{code}]: {message}");
-        }
-    }
-}
+#[cfg(not(target_family = "wasm"))]
+use shiki_compiler::compiler_host::native::explain_copies;
 
 /// Invalid arguments. Without any argument print the whole usage; otherwise
 /// only the usage lines of the command, so the error stays readable.
@@ -2780,6 +2740,7 @@ fn execute(
         || (cmd == "build" && matches!(target, Some("native" | "js")) && bindings.is_none()))
         && policy_file.is_none()
         && pipeline::requested() != pipeline::Requested::Legacy
+        && !(cmd == "build" && target == Some("native") && pipeline::native_runner())
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
         && has_numeric_imports()
         && (target == Some("jit")
@@ -2814,56 +2775,6 @@ fn execute(
             _ if bindings.is_some() => "native",
             _ => "wasm",
         });
-        #[cfg(not(target_family = "wasm"))]
-        if cmd == "build" && routed == "native" && bindings.is_none() && pipeline::native_core() {
-            if input.release || explain || policy_file.is_some() {
-                return Err(pipeline::native_unsupported(
-                    Span::default(),
-                    "--release, --explain or policy",
-                ));
-            }
-            // A misspelled optimizer setting is the user's error, never a
-            // reason to fall back to Core Rust (ADR 0276, ADR 0285).
-            if let Some(why) = [
-                shiki_interpreter::ir::opt::OptConfig::from_env()
-                    .err()
-                    .map(|e| e.to_string()),
-                shiki_interpreter::native_abi::NativeOptConfig::from_env()
-                    .err()
-                    .map(|e| e.to_string()),
-            ]
-            .into_iter()
-            .flatten()
-            .next()
-            {
-                return Err(Diagnostic::new("SHK-B001", Span::default(), why));
-            }
-            // Cranelift first (ADR 0275, ADR 0277); a program it cannot
-            // compile goes on to the Core IR to Rust path below (ADR 0270),
-            // except an object-only output, which only Cranelift writes.
-            match backend::object::build(
-                specialized.as_ref(),
-                &checked,
-                core_sources,
-                output_name,
-                output,
-                json,
-            )
-            .map_err(located)?
-            {
-                Ok(()) => return Ok(ExitCode::SUCCESS),
-                Err(u)
-                    if output.is_some_and(|o| {
-                        Path::new(o)
-                            .extension()
-                            .is_some_and(|e| e == "o" || e == "obj")
-                    }) =>
-                {
-                    return Err(pipeline::native_unsupported(u.span, u.feature));
-                }
-                Err(_) => {}
-            }
-        }
         let legacy_bindings = bindings
             .is_some_and(|b| !(cmd == "build" && target == Some("js") && b == "typescript"));
         if let Err(d) = pipeline::gate(cmd, routed, legacy_bindings) {
@@ -3076,8 +2987,19 @@ fn execute(
             .map(|_| ExitCode::SUCCESS);
         }
         #[cfg(not(target_family = "wasm"))]
-        if explain {
-            explain_native(&checked, sources, target.unwrap_or("native"), json);
+        if cmd == "build" && target == Some("native") {
+            if input.release && output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj")) {
+                let reason = shiki_compiler::compiler_host::native::Rejection::new(
+                    "--release requires an executable",
+                    &sources[0].0,
+                    "",
+                    0,
+                    0,
+                );
+                pipeline::native_result(Some(&reason), true, explain, json);
+                return Ok(ExitCode::FAILURE);
+            }
+            pipeline::validate_native_options()?;
         }
         // The interpreter's checks of the policy, and only the grants a
         // native or WASI program takes (ADR 0183, ADR 0188).
@@ -3110,7 +3032,11 @@ fn execute(
                 .map_err(|d| standard_caller(&program, sources, located(d)))?;
             let data = bundle::encode(project, sources);
             return if cmd == "build" {
-                backend::publish_bundle(&data, "wasm", &named, output, json)
+                backend::publish_bundle(&data, "wasm", &named, output, json).inspect(|_| {
+                    if explain {
+                        explain_wasm(&checked, sources, false, json);
+                    }
+                })
             } else {
                 backend::run_wasi(&data, json)
             }
@@ -3142,18 +3068,47 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         {
             let backend = target.unwrap_or("wasm");
+            let native = cmd == "build" && backend == "native";
+            if native && result.is_ok() {
+                pipeline::native_result(None, false, explain, json);
+                if explain {
+                    explain_copies(&checked, sources, json);
+                }
+            } else if explain && result.is_ok() {
+                explain_wasm(&checked, sources, true, json);
+            }
             if backend == "wasip2" && matches!(&result, Err(d) if d.code == "SHK-B001") {
                 pipeline::wasip2_unsupported(cmd);
             }
+            let object = output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj"));
             if !matches!(backend, "native" | "wasm")
                 || !matches!(&result, Err(d) if d.code == "SHK-B001")
-                || output.is_some_and(|p| p.ends_with(".o") || p.ends_with(".obj"))
+                || (object && !native)
             {
                 return result
                     .map(ExitCode::from)
                     .map_err(|d| standard_caller(&program, sources, located(d)));
             }
-            pipeline::enter_runner(cmd, backend, &result.unwrap_err()).map_err(located)?;
+            let error = result.unwrap_err();
+            let mut rejection = None;
+            if native {
+                if !pipeline::native_runner() || object {
+                    let (path, text) = core_sources.get(error.span.file).unwrap_or(&sources[0]);
+                    rejection = Some(shiki_compiler::compiler_host::native::Rejection::new(
+                        &error.message,
+                        path,
+                        text,
+                        error.span.start,
+                        error.span.end,
+                    ));
+                }
+                if pipeline::native_core() || object {
+                    pipeline::native_result(rejection.as_ref(), true, explain, json);
+                    return Ok(ExitCode::FAILURE);
+                }
+            } else {
+                pipeline::enter_runner(cmd, backend, &error).map_err(located)?;
+            }
             // Preserve target-specific host restrictions, including handled effects.
             if cmd == "build" {
                 checked.check_bundle(backend == "wasm")
@@ -3169,6 +3124,16 @@ fn execute(
                     output,
                     json,
                 )
+                .inspect(|_| {
+                    if native {
+                        pipeline::native_result(rejection.as_ref(), false, explain, json);
+                        if explain {
+                            explain_copies(&checked, sources, json);
+                        }
+                    } else if explain {
+                        explain_wasm(&checked, sources, false, json);
+                    }
+                })
                 .map(ExitCode::from);
             }
         }

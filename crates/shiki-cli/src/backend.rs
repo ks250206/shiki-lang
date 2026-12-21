@@ -277,7 +277,9 @@ pub fn compile(
     timeout: Option<u32>,
     args: &[String],
 ) -> Fallible<u8> {
-    if matches!(target, "native" | "wasm" | "wasip2") && crate::pipeline::use_runner() {
+    if matches!(target, "native" | "wasm" | "wasip2") && crate::pipeline::use_runner()
+        || !run && target == "native" && crate::pipeline::native_runner()
+    {
         return Err(Diagnostic::new(
             "SHK-B001",
             Span::default(),
@@ -397,7 +399,11 @@ pub fn compile(
         Diagnostic::new(
             "SHK-B001",
             u.span,
-            format!("unsupported native operation: {}", u.feature),
+            if run {
+                format!("unsupported native operation: {}", u.feature)
+            } else {
+                u.feature.to_owned()
+            },
         )
     })?;
     if !run {

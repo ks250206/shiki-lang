@@ -407,21 +407,89 @@ fn record(command: &str, target: &str, route: &str, reason: Option<&str>) {
     }
 }
 
-// Explicit opt-in only. Handle this before the generic gate so bindings,
-// release and run cannot accidentally enter the development linker.
+/// An explicit Core request never permits a bundled runner.
 #[cfg(not(target_family = "wasm"))]
 pub fn native_core() -> bool {
     requested() == Requested::Core && !forced_legacy()
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn native_unsupported(span: Span, feature: &str) -> Diagnostic {
-    record("build", "native", "unsupported", Some(CORE_UNSUPPORTED));
-    Diagnostic::new(
-        "SHK-B001",
-        span,
-        format!("--pipeline core does not support {feature} on the native target"),
-    )
+use shiki_compiler::compiler_host::native::{self, Rejection};
+
+#[cfg(not(target_family = "wasm"))]
+static NATIVE_HANDOFF: OnceLock<Rejection> = OnceLock::new();
+
+#[cfg(not(target_family = "wasm"))]
+pub fn native_handoff(flags: &[String]) -> Option<std::process::ExitCode> {
+    if requested() == Requested::Legacy {
+        return None;
+    }
+    let rejection = native::take_rejection().unwrap_or_else(|| {
+        let file = flags
+            .iter()
+            .find(|s| s.ends_with(".shiki"))
+            .map_or("", String::as_str);
+        Rejection::new("Stage 2 requested host compilation", file, "", 0, 0)
+    });
+    if native_core() {
+        native::report(
+            "stage2",
+            "core",
+            "unsupported",
+            Some(CORE_UNSUPPORTED),
+            Some(&rejection),
+            false,
+            flags.windows(2).any(|a| a == ["--format", "json"]),
+        );
+        return Some(std::process::ExitCode::FAILURE);
+    }
+    let _ = NATIVE_HANDOFF.set(rejection);
+    None
+}
+
+/// A misspelled optimizer switch is a user error on either frontend,
+/// never a reason to enter the runner.
+#[cfg(not(target_family = "wasm"))]
+pub fn validate_native_options() -> Result<(), Diagnostic> {
+    if !native_runner() {
+        shiki_interpreter::ir::opt::OptConfig::from_env()
+            .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
+        shiki_interpreter::native_abi::NativeOptConfig::from_env()
+            .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn native_runner() -> bool {
+    NATIVE_HANDOFF.get().is_some() || use_runner()
+}
+
+/// Only the final publisher knows whether the host produced an object
+/// or bundled the runner. Never count a Stage 2 handoff as a second build.
+#[cfg(not(target_family = "wasm"))]
+pub fn native_result(rejection: Option<&Rejection>, refused: bool, explain: bool, json: bool) {
+    let rejection = NATIVE_HANDOFF.get().or(rejection);
+    let (route, reason) = if refused {
+        ("unsupported", Some(CORE_UNSUPPORTED))
+    } else if requested() == Requested::Legacy {
+        ("legacy", None)
+    } else if forced_legacy() && requested() == Requested::Core {
+        ("legacy_fallback", Some(FORCED_REASON))
+    } else if rejection.is_some() {
+        ("legacy_fallback", Some(CORE_UNSUPPORTED))
+    } else {
+        ("core", None)
+    };
+    native::report(
+        crate::frontend::primary(),
+        requested().name(),
+        route,
+        reason,
+        rejection,
+        explain,
+        json,
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]

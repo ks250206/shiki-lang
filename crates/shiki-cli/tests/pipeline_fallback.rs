@@ -430,3 +430,97 @@ fn shiki_opt_disable_controls_core_run_and_core_ir_dump() {
         );
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn native_stage0_explains_only_the_published_route() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let src = path.join("main.shiki");
+    let out = path.join("app.exe");
+    let build = |pipeline| {
+        shiki(
+            path,
+            &[
+                "build",
+                "@",
+                "--frontend",
+                "stage0",
+                "--target",
+                "native",
+                "--pipeline",
+                pipeline,
+                "--explain",
+                "--format=json",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            &[],
+        )
+    };
+    fs::write(&src, "fn main() {}").unwrap();
+    let direct = build("core");
+    assert_eq!(direct.status, 0, "{}", direct.stderr);
+    assert_eq!(route(&direct), ("core", "core", None));
+    assert_eq!(direct.trace[0]["frontend"], "stage0");
+    assert!(direct.stderr.contains("Cranelift"));
+    fs::write(
+        &src,
+        "async fn main() effects { Async, Console } { let args = await Cli.args() }",
+    )
+    .unwrap();
+    let fallback = build("auto");
+    assert_eq!(fallback.status, 0, "{}", fallback.stderr);
+    assert_eq!(
+        route(&fallback),
+        ("auto", "legacy_fallback", Some("core_unsupported"))
+    );
+    let note: Value = serde_json::from_str(&fallback.stderr).unwrap();
+    assert_eq!(note["code"], "SHK-B004");
+    assert_eq!(note["feature"], fallback.trace[0]["feature"]);
+    assert_eq!(note["span"], fallback.trace[0]["span"]);
+    assert_eq!(note["span"]["file"], src.to_str().unwrap());
+    assert!(fallback.stderr.contains("bundled runner"));
+    assert!(!fallback.stderr.contains("Cranelift"));
+}
+
+#[cfg(unix)]
+#[test]
+fn native_core_refuses_an_unqualified_stage2_handoff() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("main.shiki"), "fn main() {}").unwrap();
+    let compiler = root.join("compiler");
+    fs::write(
+        &compiler,
+        "#!/bin/sh\ntest \"$1\" = build || exit 42\n: >\"$SHIKI_STAGE2_HANDOFF\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    let dest = root.join("app.o");
+    let args = [
+        "build",
+        "@",
+        "--target",
+        "native",
+        "--pipeline",
+        "core",
+        "-o",
+        dest.to_str().unwrap(),
+    ];
+    let stage = ("SHIKI_STAGE2_BIN", compiler.to_str().unwrap());
+    let refused = shiki(root, &args, &[stage, ("SHIKI_FRONTEND", "")]);
+    assert_eq!(refused.status, 1, "{}", refused.stderr);
+    assert_eq!(
+        route(&refused),
+        ("core", "unsupported", Some("core_unsupported"))
+    );
+    assert_eq!(refused.trace[0]["frontend"], "stage2");
+    assert!(!dest.exists());
+    let explicit = shiki(root, &args, &[stage, ("SHIKI_FRONTEND", "stage0")]);
+    assert_eq!(explicit.status, 0, "{}", explicit.stderr);
+    assert_eq!(route(&explicit), ("core", "core", None));
+    assert_eq!(explicit.trace[0]["frontend"], "stage0");
+    assert!(dest.is_file());
+}

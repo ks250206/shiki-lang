@@ -2,6 +2,7 @@ module link
 
 import determinism
 import core_json
+import resolve
 
 extern "C" fn shiki_emit_v1(directory: Array[Int]) -> Int effects { Unsafe }
 
@@ -23,10 +24,25 @@ fn failure(status: Int) -> String {
 // The GPU service stages a Cranelift entry and the matching prebuilt
 // provider. The trusted linker owns the temporary directory and publication.
 pub async fn gpu(source: String, out: String, cc: String, target: String, prefix: String, json: Bool, pipeline: String) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
-  await invoke(source, ["link", out, cc, target, prefix, "gpu", json.to_string(), pipeline])
+  await invoke(source, ["link", out, cc, target, prefix, "gpu", json.to_string(), pipeline], false)
 }
 
-async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
+// Preserve the bridge's source indices until the driver can resolve them
+// against the original package paths (not the reproducible object paths).
+pub async fn native(source: String, args: Array[String]) -> Result[Unit, resolve.Problem] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
+  match await invoke(source, args, true) {
+    Ok(()) => Ok(()),
+    Err(message) => {
+      let (reason, position) = message.split_once("\0").unwrap_or((message, "0 0 0"))
+      let parts = position.split(" ")
+      let at = resolve.Loc { file: parts[0].to_int().unwrap_or(0), start: parts[1].to_int().unwrap_or(0), end: parts[2].to_int().unwrap_or(0) }
+      let code = if reason.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
+      Err(resolve.problem(code, at, reason.strip_prefix("SHK-B001 ").unwrap_or(reason)))
+    },
+  }
+}
+
+async fn invoke(source: String, args: Array[String], located: Bool) -> Result[Unit, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
   let out = args.get(1).ok_or("SHK-B002 missing output")?
   if out.to_lower().ends_with(".shiki") || out.ends_with(".") || out.ends_with(" ") {
     return Err("SHK-B002 refusing source or ambiguous output path")
@@ -68,6 +84,11 @@ async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] eff
       let reason = match await Fs.read_text(dir + "/error.txt") {
         Ok(detail) => ": " + detail,
         Err(_) => "",
+      }
+      if located {
+        if let Ok(span) = await Fs.read_text(dir + "/error.span") {
+          return Err(failure(status) + reason + "\0" + span)
+        }
       }
       return Err(failure(status) + reason)
     },
@@ -158,7 +179,7 @@ pub async fn build(source: String, args: Array[String]) -> Result[Unit, String] 
 
 // True means the host will compile the program and no executable is available.
 pub async fn build_or_handoff(source: String, args: Array[String], allow_handoff: Bool) -> Result[Bool, String] effects { Async, Unsafe, Process, Environment, FileSystem, Console } {
-  match await invoke(source, args) {
+  match await invoke(source, args, false) {
     Ok(()) => Ok(false),
     Err(message) => {
       let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
