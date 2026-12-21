@@ -58,7 +58,11 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
 fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
   let at = hir.span(cx.file, n.span)
   let key = cx.p.defs.get(hir.key(at)).unwrap_or(if n.text == "result" { -2 } else { -1 })
-  for i in 0..<s.locals.len() {
+  // A mut parameter expands to a pattern binding followed by a mutable
+  // shadow with the same source span. Only the innermost one is loop-carried.
+  let mut i = s.locals.len()
+  while i > 0 {
+    i -= 1
     if s.locals[i].key == key {
       return Ok(i)
     }

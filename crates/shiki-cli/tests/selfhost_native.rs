@@ -105,6 +105,12 @@ fn numeric_builtins(dir: &Path, stage: &Path) {
             .output()
             .unwrap()
     };
+    let carried = build(
+        "fn fill(mut xs: Array[Int]) -> Array[Int] { for i in 0..<3 { xs[i] = i + 1 }; xs }
+         fn main() effects { Console } { println(fill([0, 0, 0])) }",
+    );
+    assert!(carried.status.success(), "{carried:?}");
+    assert_eq!(carried.stdout, b"[1, 2, 3]\n");
     let out = build(
         r#"
 fn shift(x: Int, n: Int) -> Int { (x << n) >> n }
