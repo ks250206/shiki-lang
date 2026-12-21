@@ -26,7 +26,14 @@ jobs:
         id: artifact
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
+          if [[ "$RUN_HEAD_SHA" != "$main_sha" ]]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping stale Pages deploy: run head_sha != current main ($RUN_HEAD_SHA != $main_sha)"
+            exit 0
+          fi
           count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}/artifacts?per_page=100" \
             --jq '[.artifacts[] | select(.name == "shiki-pages-dist")] | length')
           if [[ "$count" != "0" ]]; then
