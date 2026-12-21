@@ -88,6 +88,7 @@ pub mod io {
     }
     pub const fn c_runtime_source() -> &'static str {
         concat!(
+            "#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n",
             values!(),
             include_str!("../c/startup.c"),
             include_str!("../c/parallel.c")

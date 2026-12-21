@@ -69,7 +69,7 @@ static void dense_arrays(Context *ctx, Frame *f, U kind) {
   assert(!shiki_rt_value(ctx, f, s, 21));
   int64_t cmp;
   assert(lane_width(r[3]) == width && r[3].owner != owner);
-  assert(value_compare(r[1], r[3], 1, &cmp) && !cmp);
+  assert(value_compare(NULL, r[1], r[3], 1, &cmp) && !cmp);
   release(f, &r[3]);
   release(f, &r[1]);
   s->ids[0] = 0;
@@ -148,10 +148,10 @@ static void map_collisions(Frame *f) {
     words[i][64] = 2-i;
     owners[i] = (Header){.strong = 1, .depth = SHIKI_VALUE_DEPTH, .descriptor = int_lanes};
     keys[i] = (Slot){.kind = ARRAY, .owner = &owners[i], .ptr = words[i], .u.len = 65};
-    assert(hash_key(keys[i], &hashes[i]) && hashes[i] == hashes[0]);
+    assert(hash_key(NULL, keys[i], &hashes[i]) && hashes[i] == hashes[0]);
     change(f, &root, keys[i], number(i), 0);
   }
-  assert(tree_size(root) == 3 && !depth(root) && prepare_order(root));
+  assert(tree_size(root) == 3 && !depth(root) && prepare_order(NULL, root));
   const Rank *order = tree_order(root);
   Slot snap = retain(f, root);
   change(f, &root, keys[1], number(99), 0);
@@ -162,9 +162,9 @@ static void map_collisions(Frame *f) {
   assert(get_tree(f, root, keys[0], 32, &v) == 1 && !v.word);
   assert(get_tree(f, root, keys[1], 32, &v) == 1 && project(v, 0).word == 99);
   assert(get_tree(f, snap, keys[0], 32, &v) == 1 && v.word);
-  assert(prepare_order(root) && project(project(root, 4), 3).word == 2);
+  assert(prepare_order(NULL, root) && project(project(root, 4), 3).word == 2);
   change(f, &root, keys[0], number(77), 0);
-  assert(!sorted_buckets((Table *)root.owner) && prepare_order(root));
+  assert(!sorted_buckets((Table *)root.owner) && prepare_order(NULL, root));
   assert(project(project(root, 5), 3).word == 77);
   release(f, &snap);
   release(f, &root);
@@ -180,7 +180,7 @@ static void map_views(Frame *f) {
   change(f, &root, number(1), deep, 0);
   change(f, &root, number(4), deep, 0);
   change(f, &root, number(6), shallow, 0);
-  assert(prepare_order(root));
+  assert(prepare_order(NULL, root));
   assert(edit_tree(f, root, 0, number(1), number(11), 0, &copy) == 1);
   assert(copy.owner != root.owner && tree_order(root) == tree_order(copy));
   assert(depth(copy) == a.depth);
@@ -213,11 +213,11 @@ static void map_views(Frame *f) {
 static void *map_worker(void *arg) {
   Frame local = {0};
   Slot root = *(Slot *)arg;
-  assert(prepare_order(root));
+  assert(prepare_order(NULL, root));
   for (int i = 0; i < 1024; ++i) change(&local, &root, number(i), number(-i), 0);
   assert(project(root, 3).word == -512);
   for (int i = 0; i < 512; ++i) change(&local, &root, number(i), number(0), 1);
-  assert(prepare_order(root) && project(root, 3).word == -768);
+  assert(prepare_order(NULL, root) && project(root, 3).word == -768);
   release(&local, &root);
   return NULL;
 }
@@ -242,7 +242,7 @@ static void maps(Frame *f) {
   for (int i = 2047; i >= 0; --i) change(f, &root, number(i), number(-i), 0);
   assert(tree_size(root) == 2048 && !depth(root));
   Header *owner = root.owner;
-  assert(prepare_order(root));
+  assert(prepare_order(NULL, root));
   assert(project(root, 2).word == 1024);
   assert(project(project(root, 4), 2).word == 512);
   assert(project(project(root, 5), 2).word == 1536);
@@ -257,16 +257,16 @@ static void maps(Frame *f) {
     assert(v.word == (i & 1));
     change(f, &root, number(i), number(-i), 0);
   }
-  assert(root.owner == owner && prepare_order(root));
+  assert(root.owner == owner && prepare_order(NULL, root));
   Header a = {.descriptor = "@WgMap", .fields = &root};
   Header b = {.descriptor = "@WgMap", .fields = &snap};
   Slot m = {.kind = RECORD, .u.len = 1, .owner = &a};
   Slot n = {.kind = RECORD, .u.len = 1, .owner = &b};
   int64_t cmp;
-  assert(value_compare(m, n, 0, &cmp) && !cmp);
-  assert(value_compare(m, n, 1, &cmp) && !cmp);
+  assert(value_compare(NULL, m, n, 0, &cmp) && !cmp);
+  assert(value_compare(NULL, m, n, 1, &cmp) && !cmp);
   uint64_t x, y;
-  assert(hash_key(m, &x) && hash_key(n, &y) && x == y);
+  assert(hash_key(NULL, m, &x) && hash_key(NULL, n, &y) && x == y);
   for (int i = 0; i < 2048; ++i) {
     assert(logical_field(m, 2*i).word == i);
     assert(logical_field(m, 2*i+1).word == -i);
@@ -301,7 +301,7 @@ static void maps(Frame *f) {
   change(f, &root, real, number(3), 0);
   real.word = INT64_MIN;
   change(f, &root, real, number(4), 0);
-  assert(tree_size(root) == 3 && prepare_order(root));
+  assert(tree_size(root) == 3 && prepare_order(NULL, root));
   assert(project(project(root, 4), 2).word == INT64_MIN);
   release(f, &root);
 }

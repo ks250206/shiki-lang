@@ -1,5 +1,6 @@
 typedef struct {
   Context *ctx;
+  Counts *counts;
   FILE *stream;
   unsigned char *buffer;
   size_t used, capacity;
@@ -16,11 +17,11 @@ static void write_bytes(Sink *sink, const void *p, size_t len) {
     size_t n = sink->used + len;
     if (n > sink->capacity) {
       sink->capacity = n < SIZE_MAX / 2 ? 2 * n : n;
-      unsigned char *bytes = realloc(sink->buffer, sink->capacity);
+      unsigned char *bytes = rt_realloc(sink->counts, sink->buffer, sink->capacity);
       if (!bytes) { sink->failed = 1; return; }
       sink->buffer = bytes;
     }
-    memcpy(sink->buffer + sink->used, p, len);
+    rt_copy(sink->counts, sink->buffer + sink->used, p, len);
     sink->used = n;
     return;
   }
@@ -116,9 +117,9 @@ static int tree_width(Slot v) {
   const char *name = v.owner->descriptor;
   return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
 }
-static int prepare_order(Slot t);
-static int prepare_collection(Slot v) {
-  return !tree_width(v) || prepare_order(v.owner->fields[0]);
+static int prepare_order(Counts *counts, Slot t);
+static int prepare_collection(Counts *counts, Slot v) {
+  return !tree_width(v) || prepare_order(counts, v.owner->fields[0]);
 }
 static size_t tree_size(Slot t) {
   if (hashed(t)) return t.u.len;
@@ -154,7 +155,7 @@ static int show(Sink *file, Slot root) {
     const char *name;
   } Cursor;
   size_t cap = (size_t)depth(root) + 2;
-  Cursor *stack = calloc(cap, sizeof(Cursor));
+  Cursor *stack = rt_calloc(file->counts, cap, sizeof(Cursor));
   if (!stack)
     return 0;
   size_t top = 0;
@@ -164,7 +165,7 @@ static int show(Sink *file, Slot root) {
     // before taking any pointer into the possibly relocated stack.
     if (top + 1 >= cap) {
       Cursor *next = cap <= SIZE_MAX / sizeof(Cursor) / 2
-                         ? realloc(stack, 2 * cap * sizeof(Cursor)) : NULL;
+                         ? rt_realloc(file->counts, stack, 2 * cap * sizeof(Cursor)) : NULL;
       if (!next) { free(stack); return 0; }
       stack = next;
       cap *= 2;
@@ -173,7 +174,7 @@ static int show(Sink *file, Slot root) {
     Slot v = c->v;
     int width = tree_width(v);
     if (width) {
-      if (!c->i && !prepare_collection(v)) { free(stack); return 0; }
+      if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }
       if (!c->i) put_string(width == 2 ? "Map{" : "Set{", file);
       if (c->i < logical_len(v)) {
         if (c->i) put_string(c->i % width ? ": " : ", ", file);

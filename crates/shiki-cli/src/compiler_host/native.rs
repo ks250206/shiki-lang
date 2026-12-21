@@ -82,9 +82,12 @@ pub fn report(
 ) {
     let mut event = json!({
         "schemaVersion":1, "command":"build", "target":"native",
-        "frontend":frontend, "requestedPipeline":requested, "actualRoute":route,
+        "frontend":frontend, "requestedPipeline":requested, "requestedRoute":requested, "actualRoute":route,
         "route":route, "reason":reason,
     });
+    if route == "unsupported" {
+        event["code"] = json!("SHK-B001");
+    }
     if let Some(d) = rejection {
         d.locate(&mut event);
     }

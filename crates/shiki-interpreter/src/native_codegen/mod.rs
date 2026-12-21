@@ -264,6 +264,7 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
 struct Runtime {
     adapters: ad::Adapters,
     scalar_calls: Vec<bool>,
+    instrument: bool,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
     slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
@@ -364,6 +365,7 @@ fn generate_internal<M: Module>(
     let mut rt = Runtime {
         adapters,
         scalar_calls: vec![],
+        instrument: !bootstrap && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1"),
         slot_pool: None,
         function_table: None,
         messages: BTreeMap::new(),
@@ -425,6 +427,10 @@ fn generate_internal<M: Module>(
             for param in &f.blocks[0].params {
                 sig.params
                     .push(AbiParam::new(if param.ty == IrTy::F64 { F64 } else { I64 }));
+            }
+            // Only private direct scalar calls lack a Counts argument.
+            if rt.instrument {
+                sig.params.push(AbiParam::new(ptr));
             }
         } else if out.slots {
             sig.params.extend([AbiParam::new(ptr); 5]);

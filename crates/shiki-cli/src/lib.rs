@@ -197,19 +197,20 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     } else {
         ir::opt::OptConfig::from_env().map_err(|e| (3, e.to_string()))?
     };
-    let verified = ir::opt::verify_native(&mut input.core, &config).map_err(|errors| {
-        let reason = errors.first().map_or_else(
-            || "invalid Core".into(),
-            |v| {
-                location(v.span);
-                format!(
-                    "{:?} at file {} bytes {}..{}",
-                    v.kind, v.span.file, v.span.start, v.span.end
-                )
-            },
-        );
-        (2, reason)
-    })?;
+    let (verified, folded) =
+        ir::opt::verify_native_counted(&mut input.core, &config).map_err(|errors| {
+            let reason = errors.first().map_or_else(
+                || "invalid Core".into(),
+                |v| {
+                    location(v.span);
+                    format!(
+                        "{:?} at file {} bytes {}..{}",
+                        v.kind, v.span.file, v.span.start, v.span.end
+                    )
+                },
+            );
+            (2, reason)
+        })?;
     let mut clif = dir.join("emit-clif").is_file().then(String::new);
     let bytes = native_codegen::bridge_object(
         &verified,
@@ -339,6 +340,10 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     });
     let source = shiki_rt::c_runtime_source();
     let mut prefix = String::new();
+    if host.is_none() && !capture && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1")
+    {
+        prefix.push_str(&format!("#define SHIKI_FOLDED_CHECKS {folded}\n"));
+    }
     if parallel {
         prefix.push_str("#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;

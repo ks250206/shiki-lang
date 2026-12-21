@@ -1,6 +1,6 @@
 // These operations see only values of the same verified, closed Core type.
 // Traverse aggregates iteratively, including the optimized Option/Result slots.
-static int value_compare(Slot a, Slot b, int ordering, int64_t *answer) {
+static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *answer) {
   typedef struct { Slot a, b; size_t at, count; } Pair;
   size_t top = 0, cap = 0;
   Pair *stack = NULL;
@@ -36,10 +36,10 @@ static int value_compare(Slot a, Slot b, int ordering, int64_t *answer) {
       continue;
     }
     if (a.kind == TENSOR || a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
-      if (!prepare_collection(a) || !prepare_collection(b)) { free(stack); return 0; }
+      if (!prepare_collection(counts, a) || !prepare_collection(counts, b)) { free(stack); return 0; }
       if (top == cap) {
         cap = cap ? 2 * cap : 8;
-        Pair *next = realloc(stack, cap * sizeof(Pair));
+        Pair *next = rt_realloc(counts, stack, cap * sizeof(Pair));
         if (!next) { free(stack); return 0; }
         stack = next;
       }

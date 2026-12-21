@@ -11,8 +11,8 @@ pub struct BoundsReport {
     pub eliminated_bounds_checks: usize,
 }
 
-pub(super) fn run(p: &mut Program<Function>) -> bool {
-    let mut changed = false;
+pub(super) fn run(p: &mut Program<Function>) -> usize {
+    let mut removed = 0;
     for f in &mut p.functions {
         let ops: BTreeMap<_, _> = f
             .blocks
@@ -50,9 +50,9 @@ pub(super) fn run(p: &mut Program<Function>) -> bool {
             }
         }
         compact_function(f);
-        changed = true;
+        removed += aliases.len();
     }
-    changed
+    removed
 }
 
 pub(super) fn predecessors(f: &Function) -> Vec<Vec<usize>> {

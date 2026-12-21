@@ -1,5 +1,8 @@
 // Compiled only for the explicit compiler-bootstrap profile. The private
 // frame layout is defined in the staged runtime of the same compiler.
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdint.h>
 #include <stddef.h>
 extern int64_t shiki_host_v1_number(uint32_t, int64_t, int64_t, int64_t, const void *, size_t);
@@ -17,7 +20,7 @@ extern int64_t shiki_emit_v1(const int64_t *, size_t);
 static int host_text(Frame *f, Slot *v, HostText text) {
   Header *h = allocate(f, text.len, 1);
   if (!h) return 0;
-  if (text.len) memcpy(h->fields, text.ptr, text.len);
+  if (text.len) rt_copy(f->counts, h->fields, text.ptr, text.len);
   v->kind = TEXT;
   v->owner = h;
   v->ptr = h->fields;
@@ -118,7 +121,7 @@ U shiki_host_v1_perform(Context *ctx, Frame *f, const Site *s, U op) {
     if (flags.kind != ARRAY || flags.u.len > SIZE_MAX - 2) goto invalid;
     n = 2 + flags.u.len;
   }
-  HostText *args = calloc(n ? n : 1, sizeof(HostText));
+  HostText *args = rt_calloc(f->counts, n ? n : 1, sizeof(HostText));
   if (!args) return report(ctx, s, 7, "compiler host allocation failed");
   char status[32];
   for (size_t i = 0; i < n; ++i) {
@@ -155,6 +158,7 @@ U shiki_host_v1_insert(Context *ctx, Frame *f, const Site *s) {
     return report(ctx, s, 7, "compiler array limit");
   Header *h = allocate(f, n, sizeof(Slot));
   if (!h) return report(ctx, s, 7, "compiler array allocation failed");
+  if (f->counts) f->counts->copy_bytes += xs.u.len * sizeof(Slot);
   for (size_t i = 0; i < at; ++i) h->fields[i] = retain(f, logical_field(xs, i));
   h->fields[at] = retain(f, item);
   for (size_t i = at; i < xs.u.len; ++i) h->fields[i+1] = retain(f, logical_field(xs, i));

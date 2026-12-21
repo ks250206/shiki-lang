@@ -53,7 +53,7 @@ static int df_error(Frame *f, Slot *out, const char *message) {
   size_t n = strlen(message);
   Header *h = allocate(f, n, 1);
   if (!h) return 0;
-  memcpy(h->fields, message, n);
+  rt_copy(f->counts, h->fields, message, n);
   *out = (Slot){.kind = NICHE_ERR, .word = 1, .inner = TEXT,
                 .owner = h, .ptr = h->fields, .u.len = n};
   return 1;
@@ -148,6 +148,7 @@ typedef struct {
   Slot source;
   U lane;
   size_t size, used, capacity;
+  Counts *counts;
   DfEntry direct[256], *entries;
 } DfMap;
 
@@ -196,7 +197,7 @@ static int df_equal_text(Slot a, size_t i, Slot b, size_t j) {
 static int df_grow(DfMap *m) {
   if (m->capacity > SIZE_MAX / 2 / sizeof(DfEntry)) return 0;
   size_t n = m->capacity ? 2 * m->capacity : 256;
-  DfEntry *next = calloc(n, sizeof(*next));
+  DfEntry *next = rt_calloc(m->counts, n, sizeof(*next));
   if (!next) return 0;
   for (size_t i = 0; i < m->capacity; ++i) {
     DfEntry e = m->entries[i];
@@ -315,13 +316,18 @@ static int df_groups(Frame *f, Slot *out, Slot a, U lane) {
   // Group insertion is heavier than probing or counting. Use smaller
   // partitions here, keeping the cheaper operations serial for longer.
   size_t n = a.u.len, width = df_width(n, DF_GRAIN / 4);
-  DfMap *maps = calloc(width, sizeof(*maps));
-  size_t *first = calloc(n ? n : 1, sizeof(size_t));
+  Counts local[DF_WORKERS];
+  DfMap *maps = rt_calloc(f->counts, width, sizeof(*maps));
+  size_t *first = rt_calloc(f->counts, n ? n : 1, sizeof(size_t));
   Slot keys = {0}, ids = {0};
   DfTask tasks[DF_WORKERS];
   int ok = 0;
   if (!maps || !first || !df_array(f, &ids, n, int_lanes)) goto done;
   for (size_t k = 0; k < width; ++k) {
+    if (f->counts) {
+      local[k] = (Counts){0};
+      maps[k].counts = &local[k];
+    }
     maps[k].source = a;
     maps[k].lane = lane;
     tasks[k] = (DfTask){.op = DF_GROUP, .a = a, .map = maps + k,
@@ -333,7 +339,7 @@ static int df_groups(Frame *f, Slot *out, Slot a, U lane) {
   for (size_t k = 1; k < width; ++k) {
     DfTask *t = tasks + k;
     size_t count = maps[k].size;
-    size_t *remap = calloc(count ? count : 1, sizeof(size_t));
+    size_t *remap = rt_calloc(f->counts, count ? count : 1, sizeof(size_t));
     if (!remap) goto done;
     for (size_t j = 0; j < count; ++j) {
       size_t row = t->first[j];
@@ -351,7 +357,10 @@ static int df_groups(Frame *f, Slot *out, Slot a, U lane) {
     df_copy(f, keys, i, a, (int64_t)first[i], lane);
   ok = df_tuple(f, out, &keys, &ids, -1);
 done:
-  if (maps) for (size_t k = 0; k < width; ++k) free(maps[k].entries);
+  if (maps) for (size_t k = 0; k < width; ++k) {
+    if (maps[k].counts) merge_counts(f->counts, maps[k].counts);
+    free(maps[k].entries);
+  }
   free(maps);
   free(first);
   release(f, &keys);
@@ -361,12 +370,12 @@ done:
 
 static int df_join(Frame *f, Slot *out, Slot a, Slot b, int outer, size_t cap, U lane) {
   size_t n = a.u.len, m = b.u.len, width = df_width(n, DF_GRAIN);
-  DfMap map = {.source = b, .lane = lane};
+  DfMap map = {.source = b, .lane = lane, .counts = f->counts};
   DfTask tasks[DF_WORKERS];
   Slot left = {0}, right = {0};
-  int64_t *heads = calloc(n ? n : 1, sizeof(int64_t));
-  int64_t *next = calloc(m ? m : 1, sizeof(int64_t));
-  size_t *counts = calloc(m ? m : 1, sizeof(size_t));
+  int64_t *heads = rt_calloc(f->counts, n ? n : 1, sizeof(int64_t));
+  int64_t *next = rt_calloc(f->counts, m ? m : 1, sizeof(int64_t));
+  size_t *counts = rt_calloc(f->counts, m ? m : 1, sizeof(size_t));
   int ok = 0, aligned = 1;
   size_t rows = 0;
   if (!heads || !next || !counts) goto done;
@@ -424,7 +433,7 @@ static int df_counts(Frame *f, Slot *out, U op, Slot a, Slot ids, size_t size) {
   size_t width = size <= n / 8 ? df_width(n, DF_GRAIN) : 1;
   DfTask tasks[DF_WORKERS] = {0};
   if (!df_array(f, out, size, int_lanes)) return 0;
-  int64_t *extra = width > 1 ? calloc((width - 1) * size + 1, sizeof(int64_t)) : NULL;
+  int64_t *extra = width > 1 ? rt_calloc(f->counts, (width - 1) * size + 1, sizeof(int64_t)) : NULL;
   if (!extra) width = 1;
   for (size_t k = 0; k < width; ++k)
     tasks[k] = (DfTask){.op = op, .a = a, .ids = ids, .size = size,
@@ -442,7 +451,7 @@ static int df_totals(Frame *f, Slot *out, U op, Slot a, Slot ids, size_t size, U
   int integers = op == DF_INTS;
   if (!df_array(f, out, size, integers ? opt_int : opt_float)) return 0;
   int64_t *data = df_data(*out);
-  size_t *counts = agg == DF_MEAN ? calloc(size ? size : 1, sizeof(size_t)) : NULL;
+  size_t *counts = agg == DF_MEAN ? rt_calloc(f->counts, size ? size : 1, sizeof(size_t)) : NULL;
   if (agg == DF_MEAN && !counts) return 0;
   for (size_t i = 0; i < ids.u.len; ++i) {
     int64_t j = df_index(ids, i);
