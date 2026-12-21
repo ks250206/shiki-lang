@@ -549,17 +549,74 @@ static double tensor_lane(Slot v, size_t i) {
   memcpy(&x, &bits, sizeof x);
   return x;
 }
+enum {
+  TENSOR_DATA, TENSOR_SHAPE, TENSOR_SUM, TENSOR_MEAN, TENSOR_MAX, TENSOR_ITEM,
+  TENSOR_FROM_ARRAY, TENSOR_RESHAPE, TENSOR_STOP_GRADIENT, TENSOR_ZEROS,
+  TENSOR_ONES, TENSOR_FILLED, TENSOR_TRANSPOSE, TENSOR_MATMUL, TENSOR_ADD,
+  TENSOR_SUB, TENSOR_MUL, TENSOR_DIV, TENSOR_NEG, TENSOR_RELU, TENSOR_SQRT,
+  TENSOR_OTHER
+};
+static int tensor_trace_enabled(void) {
+  static int enabled = -1;
+#if defined(__GNUC__) || defined(__clang__)
+  int value = __atomic_load_n(&enabled, __ATOMIC_ACQUIRE);
+  if (value < 0) {
+    value = getenv("SHIKI_TENSOR_TRACE") != NULL;
+    __atomic_store_n(&enabled, value, __ATOMIC_RELEASE);
+  }
+  return value;
+#else
+  if (enabled < 0) enabled = getenv("SHIKI_TENSOR_TRACE") != NULL;
+  return enabled;
+#endif
+}
+// The Site stores the operation name once. Resolve it before any element
+// loop so the inner loops contain no string comparisons.
+static U tensor_opcode(const char *op) {
+  switch (op[0]) {
+  case 'a': return !strcmp(op, "add") ? TENSOR_ADD : TENSOR_OTHER;
+  case 'd': return !strcmp(op, "data") ? TENSOR_DATA :
+                   !strcmp(op, "div") ? TENSOR_DIV : TENSOR_OTHER;
+  case 'f': return !strcmp(op, "filled") ? TENSOR_FILLED :
+                   !strcmp(op, "from_array") ? TENSOR_FROM_ARRAY : TENSOR_OTHER;
+  case 'i': return !strcmp(op, "item") ? TENSOR_ITEM : TENSOR_OTHER;
+  case 'm': return !strcmp(op, "max") ? TENSOR_MAX :
+                   !strcmp(op, "mean") ? TENSOR_MEAN :
+                   !strcmp(op, "matmul") ? TENSOR_MATMUL :
+                   !strcmp(op, "mul") ? TENSOR_MUL : TENSOR_OTHER;
+  case 'n': return !strcmp(op, "neg") ? TENSOR_NEG : TENSOR_OTHER;
+  case 'o': return !strcmp(op, "ones") ? TENSOR_ONES : TENSOR_OTHER;
+  case 'r': return !strcmp(op, "relu") ? TENSOR_RELU :
+                   !strcmp(op, "reshape") ? TENSOR_RESHAPE : TENSOR_OTHER;
+  case 's': return !strcmp(op, "sum") ? TENSOR_SUM :
+                   !strcmp(op, "sub") ? TENSOR_SUB :
+                   !strcmp(op, "sqrt") ? TENSOR_SQRT :
+                   !strcmp(op, "shape") ? TENSOR_SHAPE :
+                   !strcmp(op, "stop_gradient") ? TENSOR_STOP_GRADIENT : TENSOR_OTHER;
+  case 't': return !strcmp(op, "transpose") ? TENSOR_TRANSPOSE : TENSOR_OTHER;
+  case 'z': return !strcmp(op, "zeros") ? TENSOR_ZEROS : TENSOR_OTHER;
+  default: return TENSOR_OTHER;
+  }
+}
+static void tensor_put(Counts *counts, Header *h, size_t i, double x, int narrow) {
+  int64_t bits;
+  memcpy(&bits, &x, sizeof bits);
+  if (narrow) bits = rt_number(counts, 62, bits, 0, 0, NULL, 0);
+  write_real(h, i, bits);
+}
 static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
                        Slot *out, Slot a, Slot b) {
-  size_t axes[8] = {0}, dims[8] = {0};
-  size_t rank = a.kind == TENSOR ? tensor_axes((const char *)(intptr_t)a.word, axes) : 0;
-  if (!strcmp(op, "data")) {
+  U kind = tensor_opcode(op);
+  if (tensor_trace_enabled()) fprintf(stderr, "tensor op=%s\n", op);
+  if (kind == TENSOR_DATA) {
     *out = retain(f, a);
     out->kind = ARRAY;
     out->word = 0;
     return 0;
   }
-  if (!strcmp(op, "shape")) {
+  if (kind == TENSOR_SHAPE) {
+    size_t axes[8] = {0};
+    size_t rank = a.kind == TENSOR ? tensor_axes((const char *)(intptr_t)a.word, axes) : 0;
     Header *h = allocate(f, rank, sizeof(Slot));
     if (!h) goto oom;
     h->depth = 1;
@@ -569,56 +626,101 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = rank};
     return 0;
   }
-  if (!strcmp(op, "sum") || !strcmp(op, "mean") || !strcmp(op, "max") || !strcmp(op, "item")) {
-    int maximum = !strcmp(op, "max");
+  if (kind == TENSOR_SUM || kind == TENSOR_MEAN || kind == TENSOR_MAX ||
+      kind == TENSOR_ITEM) {
+    int maximum = kind == TENSOR_MAX;
     double x = maximum ? -INFINITY : -0.0;
     for (size_t i = 0; i < a.u.len; ++i) {
       double y = tensor_lane(a, i);
       x = maximum ? fmax(x, y) : x + y;
     }
-    if (!strcmp(op, "mean")) x /= (double)a.u.len;
+    if (kind == TENSOR_MEAN) x /= (double)a.u.len;
     *out = (Slot){.kind = FLOAT64};
     memcpy(&out->word, &x, sizeof x);
     return 0;
   }
   const char *name = op + strlen(op) + 1;
-  size_t count = 1, result_rank = tensor_axes(name, dims);
-  for (size_t i = 0; i < result_rank; ++i) count *= dims[i];
-  int narrow = name[8] == '3', input = !strcmp(op, "from_array");
-  if (input && a.u.len != count)
-    return report(ctx, s, 9, "SHK-R008 tensor element count mismatch");
-  if ((input && !narrow) || !strcmp(op, "reshape") || !strcmp(op, "stop_gradient")) {
+  int narrow = name[8] == '3';
+  if (kind == TENSOR_RESHAPE || kind == TENSOR_STOP_GRADIENT) {
     *out = retain(f, a);
     out->kind = TENSOR;
     out->word = (intptr_t)name;
     return 0;
   }
+  size_t dims[8] = {0};
+  size_t count = 1, result_rank = tensor_axes(name, dims);
+  for (size_t i = 0; i < result_rank; ++i) count *= dims[i];
+  if (kind == TENSOR_FROM_ARRAY) {
+    if (a.u.len != count)
+      return report(ctx, s, 9, "SHK-R008 tensor element count mismatch");
+    if (!narrow) {
+      *out = retain(f, a);
+      out->kind = TENSOR;
+      out->word = (intptr_t)name;
+      return 0;
+    }
+  }
+  size_t axes[8] = {0};
+  if (kind == TENSOR_TRANSPOSE || kind == TENSOR_MATMUL)
+    if (a.kind == TENSOR)
+      tensor_axes((const char *)(intptr_t)a.word, axes);
   Header *h = allocate(f, count, narrow ? sizeof(float) : sizeof(double));
   if (!h) goto oom;
   h->depth = 1;
   h->descriptor = narrow ? narrow_lanes : wide_lanes;
-  for (size_t i = 0; i < count; ++i) {
-    double x;
-    if (!strcmp(op, "zeros") || !strcmp(op, "ones")) x = !strcmp(op, "ones");
-    else if (!strcmp(op, "transpose")) x = tensor_lane(a, (i % axes[0]) * axes[1] + i / axes[0]);
-    else if (!strcmp(op, "matmul")) {
-      x = 0.0;
+  switch (kind) {
+  case TENSOR_ZEROS:
+    for (size_t i = 0; i < count; ++i) tensor_put(f->counts, h, i, 0.0, narrow);
+    break;
+  case TENSOR_ONES:
+    for (size_t i = 0; i < count; ++i) tensor_put(f->counts, h, i, 1.0, narrow);
+    break;
+  case TENSOR_TRANSPOSE:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, tensor_lane(a, (i % axes[0]) * axes[1] + i / axes[0]), narrow);
+    break;
+  case TENSOR_MATMUL:
+    for (size_t i = 0; i < count; ++i) {
+      double x = 0.0;
       for (size_t j = 0; j < axes[1]; ++j)
         x += tensor_lane(a, i / dims[1] * axes[1] + j) * tensor_lane(b, j * dims[1] + i % dims[1]);
-    } else {
-      x = tensor_lane(a, i);
-      if (!strcmp(op, "add")) x += tensor_lane(b, i);
-      else if (!strcmp(op, "sub")) x -= tensor_lane(b, i);
-      else if (!strcmp(op, "mul")) x *= tensor_lane(b, i);
-      else if (!strcmp(op, "div")) x /= tensor_lane(b, i);
-      else if (!strcmp(op, "neg")) x = -x;
-      else if (!strcmp(op, "relu")) x = x <= 0 ? 0 : x;
-      else if (!strcmp(op, "sqrt")) x = sqrt(x);
+      tensor_put(f->counts, h, i, x, narrow);
     }
-    int64_t bits;
-    memcpy(&bits, &x, sizeof bits);
-    if (narrow) bits = rt_number(f->counts, 62, bits, 0, 0, NULL, 0);
-    write_real(h, i, bits);
+    break;
+  case TENSOR_ADD:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, tensor_lane(a, i) + tensor_lane(b, i), narrow);
+    break;
+  case TENSOR_SUB:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, tensor_lane(a, i) - tensor_lane(b, i), narrow);
+    break;
+  case TENSOR_MUL:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, tensor_lane(a, i) * tensor_lane(b, i), narrow);
+    break;
+  case TENSOR_DIV:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, tensor_lane(a, i) / tensor_lane(b, i), narrow);
+    break;
+  case TENSOR_NEG:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, -tensor_lane(a, i), narrow);
+    break;
+  case TENSOR_RELU:
+    for (size_t i = 0; i < count; ++i) {
+      double x = tensor_lane(a, i);
+      tensor_put(f->counts, h, i, x <= 0 ? 0 : x, narrow);
+    }
+    break;
+  case TENSOR_SQRT:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, sqrt(tensor_lane(a, i)), narrow);
+    break;
+  default:
+    for (size_t i = 0; i < count; ++i)
+      tensor_put(f->counts, h, i, tensor_lane(a, i), narrow);
+    break;
   }
   *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
                 .ptr = h->fields, .u.len = count};
