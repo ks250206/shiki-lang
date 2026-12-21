@@ -217,6 +217,8 @@ printf 'fn main() effects { Console } { println(42) }\n' | ./stage1 build --stdi
 
 The module example prints 25. Choose `--emit core|core-json|clif|obj|exe` (default `exe`). CLIF includes the Shiki ABI plan followed by the host Cranelift listing. Executables and objects require `-o`. Use `--cc`, `--target-env host|msvc` and `--staging-prefix` to configure linking on the host. Keep staging on the output filesystem. This compiler runs with the caller’s privileges. Use trusted sources and linker commands. [ADR 0297](https://github.com/ks250206/shiki-lang/blob/main/specification/0297-self-hosted-native-codegen-and-cli.md)
 
+In Stage 2, the opening comments of `--emit clif` show the ownership plan before Core optimization and reference count elision. Read the following Cranelift instructions to see the generated code. [ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md) explains which values must survive a call, unwind or suspension and how to compare the Rust and Shiki plans.
+
 ### Compare Stage 1 builds
 
 `stage1 build ENTRY -o OUT --save-temps DIR` retains Core JSON including source text, the Core dump, object, C runtime and target in a new directory on the output filesystem. From the repository root, use two fresh directories for the captures.

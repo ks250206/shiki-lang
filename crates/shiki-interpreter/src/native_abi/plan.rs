@@ -92,7 +92,6 @@ struct Draft {
     inputs: Vec<ValueId>,
     steps: Vec<(ValueId, Kind, Vec<ValueId>)>,
     exits: Vec<(Destination, Vec<ValueId>)>,
-    defs: Set,
     unwind: Option<BlockId>,
     selector: Option<ValueId>,
     projected: Vec<usize>,
@@ -102,7 +101,6 @@ struct Draft {
 fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
     let mut steps = vec![];
     let inputs: Vec<_> = b.params.iter().map(|d| d.id).collect();
-    let mut defs: Set = inputs.iter().copied().collect();
     for i in &b.instructions {
         let (kind, args) = match &i.op {
             Op::Intrinsic(op, args)
@@ -275,7 +273,6 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
             | Op::Push(..)
             | Op::Update { .. } => (Kind::Allocate, seq::operands(&i.op)),
         };
-        defs.insert(i.result.id);
         steps.push((i.result.id, kind, args));
     }
     let edge = |e: &core::Edge| (Destination::Block(e.target), e.args.clone());
@@ -298,7 +295,6 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
         inputs,
         steps,
         exits,
-        defs,
         unwind: b.unwind,
         selector: match t.kind {
             Exit::Switch { value, .. } => Some(value),
@@ -311,44 +307,8 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
 
 // Turn dominating heap uses into additional parallel block arguments, including
 // through empty blocks and back edges. Scalars stay in Core SSA.
-fn thread_owners(blocks: &mut [Draft], heap: &Set) {
-    let mut live: Vec<Set> = blocks
-        .iter()
-        .map(|b| {
-            b.steps
-                .iter()
-                .flat_map(|s| &s.2)
-                .chain(b.selector.iter())
-                .chain(b.exits.iter().flat_map(|e| &e.1))
-                .filter(|v| heap.contains(v) && !b.defs.contains(v))
-                .copied()
-                .collect()
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for (i, b) in blocks.iter().enumerate().rev() {
-            if let Some(h) = b.unwind {
-                for v in live[h.0].clone() {
-                    if !b.defs.contains(&v) {
-                        changed |= live[i].insert(v);
-                    }
-                }
-            }
-            for (dest, _) in &b.exits {
-                if let Destination::Block(id) = dest {
-                    for v in live[id.0].clone() {
-                        if !b.defs.contains(&v) {
-                            changed |= live[i].insert(v);
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+fn thread_owners(f: &core::Function, blocks: &mut [Draft], heap: &Set) {
+    let live = seq::live_in(f, |v| heap.contains(&v));
     for (i, b) in blocks.iter_mut().enumerate() {
         b.selector = b.selector.filter(|v| heap.contains(v));
         b.inputs.retain(|v| heap.contains(v));
@@ -667,7 +627,7 @@ pub(crate) fn lower_profile(
                 });
             }
         }
-        thread_owners(&mut drafts, &heap);
+        thread_owners(f, &mut drafts, &heap);
         let entry: Vec<_> = f.blocks[0]
             .params
             .iter()
@@ -771,3 +731,6 @@ pub fn adapter_releases(boundary: &[PassMode], implementation: &[PassMode]) -> O
     }
     Some(releases)
 }
+
+#[cfg(test)]
+mod contract;

@@ -1,0 +1,137 @@
+module liveness_contract
+
+// ADR 0348. Inputs and expected observations are generated from verified
+// Rust Core by native_abi::plan::contract::shared_liveness_contract.
+import ir
+import dump
+import verify
+import native_abi as abi
+import native_clif as plan
+
+pub struct Case {
+  pub core: String,
+  pub point: Int,
+  pub unknown: Bool,
+  pub defers: Array[(Int, Bool)],
+  pub live: Array[Array[Int]],
+  pub saved: Array[Int],
+  pub bytes: Int,
+  pub plan: Array[String],
+  pub events: Array[String],
+}
+
+// A logical snapshot, not the physical Slot array. Only the representations
+// used in this corpus have a width here. Fail on new ones.
+fn width(slot: abi.Slot) -> Int {
+  match slot.words {
+    "i8" => 1,
+    "i64" | "ptr" => 8,
+    "ptr,ptr" => 16,
+    "ptr,ptr,ptr" => 24,
+    _ => {
+      assert false;
+      0
+    },
+  }
+}
+
+fn definitions(b: ir.Block) -> Array[ir.Definition] {
+  b.params.concat(b.instructions.iter().map(fn(i: ir.Instruction) { i.result }).collect())
+}
+
+fn take(owned: Array[Int], saved: Array[Int]) -> (Array[Int], String) {
+  plan.transfer(owned, saved, saved.iter().map(fn(_: Int) { false }).collect(), Set.new())
+}
+
+// Read all initialized owners at this cut. A borrowed entry argument
+// needs a retain before the caller pin expires. Revoke first, like
+// async_sm.cancel, so a stale second completion cannot clean up twice.
+fn events(c: Case, f: ir.Function, saved: Array[Int], heap: Set[Int]) -> Array[String] {
+  let mut owned: Array[Int] = []
+  for d in definitions(f.blocks[c.point - 1]) {
+    let borrowed = c.point == 1 && d.id < f.signature.params.len() && f.signature.params[d.id].is_local
+    if heap.contains(d.id) && !borrowed { owned = owned.push(d.id) }
+  }
+  let captured = saved.iter().filter(fn(v: Int) { heap.contains(v) }).collect()
+  let (rest, actions) = take(owned, captured)
+  let mut result = ["capture" + actions + " discard" + plan.cleanup(rest)]
+  for outcome in ["return", "trap", "drop", "cancel"] {
+    let mut frame = Some(captured)
+    let mut log = ""
+    for _ in 0..<2 {
+      if let Some(values) = frame {
+        frame = None
+        if outcome == "return" || outcome == "trap" {
+          let (left, moves) = take(values, captured)
+          assert left.is_empty()
+          log += "resume" + moves + " "
+        }
+        log += outcome
+        for (v, err) in c.defers.iter().rev() {
+          if !err || outcome != "return" {
+            assert values.contains(v)
+            log += (if err { " errdefer" } else { " defer" }) + "(v" + v.to_string() + ")"
+          }
+        }
+        log += plan.cleanup(values)
+      }
+    }
+    result = result.push(log)
+  }
+  result
+}
+
+pub fn check(c: Case) {
+  let p = ir.read(c.core).unwrap()
+  assert verify.verify(p).is_empty()
+  let f = p.functions[0]
+  let mut ids: Set[Int] = Set.new()
+  let mut heap: Set[Int] = Set.new()
+  let mut widths: Map[Int, Int] = Map.new()
+  let mut kinds: Map[Int, String] = Map.new()
+  for b in f.blocks {
+    for d in definitions(b) {
+      ids = ids.insert(d.id)
+      let slot = abi.slot(p, d.ty).unwrap()
+      widths = widths.insert(d.id, width(slot))
+      kinds = kinds.insert(d.id, abi.storage(slot))
+      if slot.heap { heap = heap.insert(d.id) }
+    }
+  }
+  let live = plan.live_in(f.blocks, ids)
+  assert live == c.live
+  let saved = if c.unknown {
+    definitions(f.blocks[c.point - 1]).iter().map(fn(d: ir.Definition) { d.id }).collect()
+  } else { live[c.point] }
+  assert saved == c.saved
+  let mut bytes = 0
+  for v in saved { bytes += widths.get(v).unwrap() }
+  assert bytes == c.bytes
+  assert events(c, f, saved, heap) == c.events
+
+  // Compare the staged plan before RC elision. Handle has no native plan.
+  if c.plan.is_empty() {
+    assert f.blocks[c.point].instructions.iter().any(fn(i: ir.Instruction) { match i.op { ir.Op.Handle(_, _, _) => true, _ => false, } })
+    return
+  }
+  let owners = plan.live_in(f.blocks, heap)
+  let mut n = 0
+  for i in 0..<f.blocks.len() {
+    let listing = plan.block(p, f, i, heap, owners, kinds)
+    let mut step = 0
+    for line in listing.split("\n") {
+      if line.starts_with("; block") || line.starts_with("; edge ") {
+        assert line == c.plan[n]
+        n += 1
+      } else if line.starts_with("; v") {
+        let inst = f.blocks[i].instructions[step]
+        let prefix = "; v" + inst.result.id.to_string() + " = " + dump.op(inst.op)
+        assert line == prefix + c.plan[n]
+        step += 1
+        n += 1
+      }
+    }
+    assert step == f.blocks[i].instructions.len()
+  }
+  assert n == c.plan.len()
+}

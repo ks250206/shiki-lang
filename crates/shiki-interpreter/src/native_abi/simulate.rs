@@ -215,7 +215,15 @@ impl Run {
                     }
                     Kind::Read => {
                         self.apply(f, &mut slots, &s.args)?;
-                        Some(vec![])
+                        // Borrowing the inputs does not imply a scalar result.
+                        // Intrinsics such as dense.filled produce a new owner.
+                        if frame.values[&s.result].mode(false) == PassMode::Immediate {
+                            Some(vec![])
+                        } else if self.choose() {
+                            None
+                        } else {
+                            Some(vec![(self.heap.alloc(vec![], &mut self.trace), true)])
+                        }
                     }
                     Kind::Checked | Kind::Allocate if self.choose() => None,
                     Kind::Allocate

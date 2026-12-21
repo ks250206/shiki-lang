@@ -11,7 +11,7 @@ import dump
 
 fn edges(exit: ir.Exit) -> Array[ir.Edge] {
   match exit {
-    ir.Exit.Jump(e) => [e],
+    ir.Exit.Jump(e) | ir.Exit.TailJump(e) => [e],
     ir.Exit.Branch(_, a, b) => [a, b],
     ir.Exit.Switch(_, cases, d) => {
       let es = cases.iter().map(fn(c: ir.SwitchCase) { c.edge }).collect()
@@ -25,7 +25,6 @@ fn edges(exit: ir.Exit) -> Array[ir.Edge] {
 fn arguments(op: ir.Op) -> Array[Int] {
   match op {
     ir.Op.Call(ir.Callee.Dyn(v, _), args, _) => [v, v].concat(args),
-    ir.Op.Compare(_, _, _) => [],
     _ => verify.operands(op),
   }
 }
@@ -34,11 +33,11 @@ fn definitions(b: ir.Block) -> Array[ir.Definition] {
   b.params.concat(b.instructions.iter().map(fn(i: ir.Instruction) { i.result }).collect())
 }
 
-// ADR 0316. Values are numbered within a function. Only heap values
-// participate, and word/bit order gives the ABI's ascending input order.
-fn live_in(blocks: Array[ir.Block], heap: Set[Int]) -> Array[Array[Int]] {
+// ADR 0316, 0348. Free IDs exclude explicit block parameters. The ABI
+// tracks heap values, suspension analysis also needs scalar operands.
+pub fn live_in(blocks: Array[ir.Block], tracked: Set[Int]) -> Array[Array[Int]] {
   // Dense positions also bound storage for sparse, unsigned Core ids.
-  let values = ir.ascending(heap)
+  let values = ir.ascending(tracked)
   let mut positions: Map[Int, Int] = Map.new()
   let mut empty: Array[Int] = []
   for (i, v) in values.iter().enumerate() {
@@ -59,9 +58,9 @@ fn live_in(blocks: Array[ir.Block], heap: Set[Int]) -> Array[Array[Int]] {
     }
     defs = defs.push(defined)
     let exit = b.terminator.unwrap().kind
-    let mut uses = match exit { ir.Exit.Switch(v, _, _) => [v], _ => [], }
+    let mut uses = match exit { ir.Exit.Switch(v, _, _) | ir.Exit.Branch(v, _, _) => [v], _ => [], }
     for edge in edges(exit) { uses = uses.concat(edge.args) }
-    for inst in b.instructions { uses = uses.concat(arguments(inst.op)) }
+    for inst in b.instructions { uses = uses.concat(verify.operands(inst.op)) }
     let mut needed = empty
     for v in uses {
       if let Some(pos) = positions.get(v) {
@@ -126,12 +125,12 @@ fn borrow(p: ir.Program, op: ir.Op, j: Int) -> Bool {
     ir.Op.Call(ir.Callee.Direct(id), _, _) => p.functions[id].signature.params[j].is_local,
     ir.Op.Call(ir.Callee.Closure(_), _, _) => j == 0,
     ir.Op.Call(ir.Callee.Dyn(_, id), _, _) => j == 0 || p.functions[id].signature.params[j - 1].is_local,
-    ir.Op.IsVariant(_, _) | ir.Op.Length(_) | ir.Op.ByteLength(_) | ir.Op.Perform(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Index(_, _) | ir.Op.View(_, _, _) => true,
+    ir.Op.Intrinsic(_, _) | ir.Op.IsVariant(_, _) | ir.Op.Length(_) | ir.Op.ByteLength(_) | ir.Op.Perform(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Index(_, _) | ir.Op.View(_, _, _) => true,
     _ => false,
   }
 }
 
-fn cleanup(owned: Array[Int]) -> String {
+pub fn cleanup(owned: Array[Int]) -> String {
   let mut out = ""
   for v in owned.iter().rev() { out += " Release(v" + v.to_string() + ")" }
   out
@@ -143,7 +142,7 @@ fn inputs(b: ir.Block, heap: Set[Int], live: Array[Int]) -> Array[Int] {
   ids.concat(live)
 }
 
-fn transfer(owners: Array[Int], args: Array[Int], borrows: Array[Bool], later: Set[Int]) -> (Array[Int], String) {
+pub fn transfer(owners: Array[Int], args: Array[Int], borrows: Array[Bool], later: Set[Int]) -> (Array[Int], String) {
   let mut owned = owners
   let mut out = ""
   for (i, v) in args.iter().enumerate() {
@@ -339,16 +338,17 @@ fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> 
   out
 }
 
-fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[Array[Int]], kinds: Map[Int, String]) -> String {
+pub fn block(p: ir.Program, f: ir.Function, index: Int, heap: Set[Int], live: Array[Array[Int]], kinds: Map[Int, String]) -> String {
   let b = f.blocks[index]
-  let mut owned = inputs(b, heap, live[index])
+  let incoming = inputs(b, heap, live[index])
+  let mut owned = incoming
   if index == 0 {
     owned = []
     for (i, d) in b.params.iter().enumerate() {
       if heap.contains(d.id) && !f.signature.params[i].is_local { owned = owned.push(d.id) }
     }
   }
-  let mut out = "; block" + index.to_string() + " inputs " + core_json.ints(owned) + "\n"
+  let mut out = "; block" + index.to_string() + " inputs " + core_json.ints(incoming) + "\n"
   for d in b.params {
     let kind = kinds.get(d.id).unwrap()
     if abi.register(kind) {
