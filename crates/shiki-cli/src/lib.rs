@@ -180,10 +180,14 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
         let name = op.item.name.as_str();
         let console = matches!(
             name,
-            "Console.print" | "Console.println" | "Console.eprintln" | "Cli.exit"
+            "Console.print" | "Console.println" | "Console.eprintln"
         );
-        let allowed = native_codegen::COMPILER_HOST.contains(&name);
-        if !(console || name == "$dbg" || host.is_some() && allowed) {
+        let allowed = if host.is_some() {
+            native_codegen::COMPILER_HOST
+        } else {
+            native_codegen::USER_HOST
+        };
+        if !(console || name == "$dbg" || allowed.contains(&name)) {
             location(op.item.span);
             return Err((3, format!("unsupported operation: {name}")));
         }
@@ -339,6 +343,9 @@ fn emit_input(dir: &Path, mut input: Input) -> Result<(), Failure> {
     });
     let source = shiki_rt::c_runtime_source();
     let mut prefix = String::new();
+    if host.is_none() && native_codegen::uses_user_host(&input.core) {
+        prefix.push_str("#define SHIKI_USER_HOST 1\n");
+    }
     if parallel {
         prefix.push_str("#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;

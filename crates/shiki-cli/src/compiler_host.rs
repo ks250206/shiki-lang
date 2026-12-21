@@ -227,7 +227,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
             let check = match target {
-                "native" => policy::native_policy(path, target),
+                "native" => policy::native_policy(path, "native-core"),
                 "wasm" | "wasip2" => wasi_policy::snapshot(path, target == "wasip2").map(drop),
                 _ => shiki_interpreter::Policy::load(path)
                     .map(|_| ())

@@ -57,6 +57,9 @@ struct Header {
   Slot *fields;
   size_t stride; // Physical width, also used by CLIF for array windows.
   size_t ascii_prefix; // Verified bytes from the start of a text allocation.
+#ifdef SHIKI_USER_HOST
+  FILE *reader; // Shared cursor, closed on the last release (including unwind).
+#endif
 };
 
 static const char short_text[] = "@short_text";
@@ -193,6 +196,9 @@ static void release(Frame *f, Slot *v) {
         next = child;
       }
     }
+#ifdef SHIKI_USER_HOST
+    if (h->reader) fclose(h->reader);
+#endif
     if (h->descriptor == hash_tree) drop_order(((Table *)h)->order);
     else if (h->descriptor != short_text && h->descriptor != hash_node) free(h->fields);
     free(h);

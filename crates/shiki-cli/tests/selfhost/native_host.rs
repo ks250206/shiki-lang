@@ -1,0 +1,189 @@
+// Exercise the standalone binary, including policy validation without a CLI.
+use super::{Command, Path, Value, fs, success};
+
+pub fn check(dir: &Path, src: &Path, exe: &Path, build: impl Fn()) {
+    let program = r#"async fn bench_ms(work: fn() -> Unit) -> Result[Unit, String] effects { Async, Clock } {
+  let start = await Clock.monotonic_nanos()?
+  work()
+  assert await Clock.monotonic_nanos()? >= start
+  Ok(())
+}
+async fn count_bytes(reader: FileReader, mut bytes: Int) -> Result[Int, String] effects { Async, FileSystem } {
+  while true {
+    match await Io.read(reader, 1048576)? {
+      None => break,
+      Some(chunk) => { bytes += chunk.len() },
+    }
+  }
+  Ok(bytes)
+}
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, FileSystem } {
+  let args = await Cli.args()?
+  await bench_ms(fn() { assert 6 * 7 == 42 })?
+  assert await Clock.now_millis()? > 0
+  if args.is_empty() { return Ok(()) }
+  let path = args[0]
+  let reader = await Fs.open_reader(path)?
+  if args.len() == 1 { return Err("early") }
+  if args[1] == "stream" {
+    println(await count_bytes(reader, 0)?)
+    await Io.close(reader)?
+    return Ok(())
+  }
+  if args[1] == "exit" {
+    defer { println("deferred") }
+    await Cli.exit(7)
+  }
+  if args[1] == "trap" { assert false }
+  assert await Fs.exists(path)?
+  assert !await Fs.exists("missing")?
+  println(await Fs.read_text(path)?)
+  println(await Fs.read_bytes(path)?)
+  println(await Io.read(reader, 0))
+  let alias = reader
+  println(await Io.read(reader, 2)?)
+  println(await Io.read(alias, 1048576)?)
+  println(await Io.read(reader, 2)?)
+  println(await Io.read(alias, 2)?)
+  await Io.close(reader)?
+  await Io.close(alias)?
+  println(await Io.read(reader, 1))
+  await Cli.stderr(args[1])?
+  Ok(())
+}"#;
+    fs::write(src, program).unwrap();
+    build();
+    let run = |args: &[&str]| {
+        Command::new(exe)
+            .current_dir(dir)
+            .args(args)
+            .env_remove("SHIKI_NATIVE_COUNTS")
+            .env_remove("SHIKI_DIAGNOSTIC_FORMAT")
+            .env("SHIKI_BACKTRACE", "never")
+            .output()
+            .unwrap()
+    };
+    let data = dir.join("policies/data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("test"), "abc").unwrap();
+    fs::write(data.join("bad"), [0xff]).unwrap();
+    fs::write(data.join("large"), vec![0xff; 65537]).unwrap();
+    fs::write(
+        dir.join("policies/yes"),
+        r#"{"files":{"root":"d\u0061ta","allow":["read"]},"file_limit":3}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("policies/no"),
+        r#"{"files":{"root":"data","allow":["create"]}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("policies/clock"), r#"{"clock":false}"#).unwrap();
+    fs::write(dir.join("policies/stream"), r#"{"read_root":"data"}"#).unwrap();
+    fs::write(
+        dir.join("policies/small"),
+        r#"{"read_root":"data","file_limit":2,"clock":true}"#,
+    )
+    .unwrap();
+    success(run(&[]));
+    for (policy, file, expected) in [
+        ("policies/small", "test", "3\n"),
+        ("policies/stream", "large", "65537\n"),
+    ] {
+        let out = success(run(&["--policy", policy, "--", file, "stream"]));
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
+    let out = success(run(&["--policy", "policies/yes", "--", "test", "--policy"]));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "abc\n[97, 98, 99]\nErr(\"expected a positive read size\")\nSome([97, 98])\nSome([99])\nNone\nNone\nErr(\"stream closed\")\n"
+    );
+    assert_eq!(out.stderr, b"--policy\n");
+    for (policy, path, msg) in [
+        ("", "test", "permission denied: Fs.open_reader"),
+        ("no", "test", "permission denied: Fs.open_reader"),
+        ("clock", "test", "permission denied: Clock.monotonic_nanos"),
+        ("yes", "../yes", "relative path"),
+        ("yes", "/etc/passwd", "relative path"),
+        ("yes", "missing", "file"),
+        ("yes", "bad", "UTF-8"),
+        ("small", "test", "exceeds"),
+    ] {
+        let file = format!("policies/{policy}");
+        let mut args = vec!["--format=json"];
+        if !policy.is_empty() {
+            args.extend(["--policy", &file]);
+        }
+        args.extend(["--", path, "arg"]);
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R011", "{d}");
+        assert!(d["message"].as_str().unwrap().contains(msg), "{d}");
+        assert_eq!(
+            d["span"]["startByte"],
+            program.find("main()").unwrap(),
+            "{d}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let out = success(
+            Command::new(exe)
+                .current_dir(dir)
+                .args(["--policy", "policies/yes", "--", "test"])
+                .arg(std::ffi::OsStr::from_bytes(b"\xf0\x9f!"))
+                .env_remove("SHIKI_NATIVE_COUNTS")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(out.stderr, "�!\n".as_bytes());
+        std::os::unix::fs::symlink("..", data.join("outside")).unwrap();
+        let out = run(&["--policy", "policies/yes", "--", "outside/yes", "arg"]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    }
+    for invalid in [
+        r#"{"clock":false,"clock":true}"#,
+        r#"{"files":{"root":"data","allow":["reader"]}}"#,
+        r#"{"file_limit":67108865}"#,
+        r#"{"read_root":"data","unknown":true}"#,
+        r#"{"clock":true}[]"#,
+    ] {
+        fs::write(dir.join("policies/invalid"), invalid).unwrap();
+        assert_eq!(
+            run(&["--policy", "policies/invalid"]).status.code(),
+            Some(2)
+        );
+    }
+    for (arg, code) in [("", 1), ("trap", 1), ("exit", 7)] {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(dir).env("SHIKI_NATIVE_COUNTS", "1").args([
+            "--policy",
+            "policies/yes",
+            "--",
+            "test",
+        ]);
+        if !arg.is_empty() {
+            cmd.arg(arg);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if arg == "exit" {
+            assert_eq!(out.stdout, b"deferred\n");
+        }
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let count = |prefix| {
+            stderr
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix(prefix))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert!(
+            count("alloc_count=") != 0 && count("alloc_count=") == count("free_count="),
+            "{stderr}"
+        );
+    }
+}

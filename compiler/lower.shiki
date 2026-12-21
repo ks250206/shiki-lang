@@ -2721,7 +2721,7 @@ pub fn native_user(sources: Array[(String, String)], trace_files: Array[(String,
 pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
   let p = hir.package(c, true)?
   let mut operations: Map[String, Int] = Map.new()
-  operations = operations.insert("Cli.exit", 3)
+  for (_, name) in shapes.user_operations() { operations = operations.insert(name, operations.len() + 3) }
   for home in p.order {
     for op in p.g.modules[home].program.operations {
       operations = operations.insert(op.name.text, operations.len() + 3)

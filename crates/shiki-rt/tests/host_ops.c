@@ -1,0 +1,57 @@
+#define _POSIX_C_SOURCE 200809L
+#define SHIKI_USER_HOST
+#include <time.h>
+#include <unistd.h>
+#include "../c/shiki_rt.h"
+#include "../c/memory.c"
+
+static int host_exit = -1;
+U shiki_rt_poll(Context *ctx) { return ctx->cancel && *ctx->cancel; }
+U shiki_rt_trap(Context *ctx, const Trap *trap) {
+    (void)ctx; (void)trap;
+    abort();
+}
+#include "../c/host_policy.c"
+#include "../c/host_ops.c"
+
+int main(void) {
+    Counts counts = {0};
+    Frame *frame = calloc(1, sizeof(Frame) + 3 * sizeof(Slot));
+    assert(frame);
+    frame->counts = &counts;
+    Header *cursor = allocate(frame, 1, sizeof(Slot));
+    assert(cursor);
+    cursor->descriptor = reader_type;
+    cursor->reader = tmpfile();
+    assert(cursor->reader);
+    int fd = fileno(cursor->reader);
+    assert(!fseek(cursor->reader, 65536, SEEK_SET));
+    assert(fputc(255, cursor->reader) == 255);
+    rewind(cursor->reader);
+    Slot *reader = &frame->slots[0];
+    *reader = (Slot){.kind = RECORD, .owner = cursor};
+    frame->slots[1] = (Slot){.kind = INTEGER, .word = 1048576};
+    Site *site = calloc(1, sizeof(Site) + 2 * sizeof(U) + sizeof("Io.read"));
+    assert(site);
+    site->n = site->dst = 2;
+    site->ids[1] = 1;
+    strcpy((char *)(site->ids + 2), "Io.read");
+
+    U cancel = 1;
+    Context ctx = {.cancel = &cancel};
+    assert(shiki_rt_perform(&ctx, frame, site));
+    assert(!ftell(cursor->reader) && !frame->slots[2].owner);
+    cancel = 0;
+    assert(!shiki_rt_perform(&ctx, frame, site));
+    Slot chunk = project(project(frame->slots[2], 0), 0);
+    assert(chunk.kind == BYTE_ARRAY && chunk.u.len == 65536);
+    release(frame, &frame->slots[2]);
+    Slot alias = retain(frame, *reader);
+    release(frame, reader);
+    assert(fcntl(fd, F_GETFD) >= 0);
+    release(frame, &alias);
+    assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    assert(counts.alloc_count == counts.free_count);
+    free(site);
+    free(frame);
+}

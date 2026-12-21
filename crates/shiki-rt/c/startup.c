@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
-#if defined(SHIKI_PARALLEL) || defined(SHIKI_BENCH)
+#if defined(SHIKI_PARALLEL) || defined(SHIKI_BENCH) || defined(SHIKI_USER_HOST)
 // winnt.h typedefs BOOLEAN, also a slot tag.
 #define BOOLEAN WinBoolean
 #define WIN32_LEAN_AND_MEAN
@@ -243,6 +243,12 @@ static int64_t bench_now(void) {
 #endif
 #endif
 
+#ifdef SHIKI_USER_HOST
+static int host_start(int argc, char **argv);
+static void host_finish(void);
+static int host_exit = -1;
+#endif
+
 #ifdef SHIKI_EMBEDDED_STAGE2
 int shiki_stage2_entry(void) {
     int argc = 0;
@@ -283,6 +289,9 @@ int main(int argc, char **argv) {
         timeout_ms = (U)strtoul(deadline, NULL, 10);
         started = clock();
     }
+#ifdef SHIKI_USER_HOST
+    if (!host_start(argc, argv)) return 2;
+#endif
     Counts counts = {0};
     ctx.user = &counts;
 #ifdef SHIKI_BENCH
@@ -319,6 +328,10 @@ int main(int argc, char **argv) {
 #endif
     if (getenv("SHIKI_NATIVE_COUNTS"))
         fprintf(stderr, "alloc_count=%zu free_count=%zu\nretain_count=%zu release_count=%zu\n", counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);
+#ifdef SHIKI_USER_HOST
+    host_finish();
+    if (!failed && host_exit >= 0) return host_exit;
+#endif
     if (failed) emit_failure();
     return failed || status != 0;
 }

@@ -3,6 +3,8 @@
 #![cfg(not(target_family = "wasm"))]
 #[path = "selfhost_link/capture.rs"]
 mod capture;
+#[path = "selfhost/native_host.rs"]
+mod native_host;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use serde_json::{Value, json};
@@ -175,7 +177,18 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
     assert_eq!(notes[1]["code"], "SHK-B005");
     assert_eq!(notes[1]["copy"]["reason"], "used-later");
 
-    let input = "async fn main() effects { Async, Console } {\n  let args = await Cli.args()\n  println(42)\n}";
+    native_host::check(&dir, &src, &exe, || {
+        success(build(&[], "core", true));
+        event("core", "core");
+    });
+    // A supported clock read before a task combinator must not produce
+    // a partial Core build or run the prefix before fallback.
+    let input = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let start = await Clock.monotonic_nanos()?
+  println(await Task.all([1, 2], 2, work))
+  Ok(())
+}"#;
     fs::write(&src, input).unwrap();
     let failed_object = build_to(&["--emit=obj"], "auto", true, "plain-object");
     assert_eq!(failed_object.status.code(), Some(1), "{failed_object:?}");
@@ -183,25 +196,25 @@ fn check_native_routes(dir: &Path, stage: Option<&Path>) {
         event("auto", "unsupported")["feature"]
             .as_str()
             .unwrap()
-            .contains("Cli.args")
+            .contains("Task.all")
     );
     assert_eq!(fs::read(&object).unwrap(), bytes);
     let unsupported = build(&explain, "core", true);
     assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
     let row = event("core", "unsupported");
     assert!(
-        row["feature"].as_str().unwrap().contains("Cli.args"),
+        row["feature"].as_str().unwrap().contains("Task.all"),
         "{row}"
     );
-    assert_eq!(row["span"]["startByte"], input.find("await").unwrap());
+    assert_eq!(row["span"]["startByte"], input.find("await Task").unwrap());
     let fallback = success(build(&["--explain"], "auto", true));
     let text = String::from_utf8(fallback.stderr).unwrap();
-    assert!(text.contains("plain.shiki:2:14: note[SHK-B004]"), "{text}");
-    assert!(text.contains("Cli.args") && text.contains("bundled runner"));
+    assert!(text.contains("plain.shiki:4:11: note[SHK-B004]"), "{text}");
+    assert!(text.contains("Task.all") && text.contains("bundled runner"));
     assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
-        b"42\n"
+        b"[2, 3]\n"
     );
 
     // The full checker must get the last word even when a runner is forbidden.

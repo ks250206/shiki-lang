@@ -150,11 +150,80 @@ pub const COMPILER_HOST: &[&str] = &[
     "Clock.monotonic_nanos",
 ];
 
+/// Standalone objects have their own host. Never resolve these names
+/// through the compiler's privileged import, even when they overlap.
+pub const USER_HOST: &[&str] = &[
+    "Clock.monotonic_nanos",
+    "Clock.now_millis",
+    "Cli.args",
+    "Cli.stderr",
+    "Cli.exit",
+    "Fs.read_text",
+    "Fs.read_bytes",
+    "Fs.open_reader",
+    "Fs.exists",
+    "Io.read",
+    "Io.close",
+];
+
+pub fn uses_user_host(core: &ir::Program<ir::core::Function>) -> bool {
+    core.functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .any(|i| match i.op {
+            Op::Perform(id, _) => USER_HOST.contains(&core.operations[id.0].item.name.as_str()),
+            _ => false,
+        })
+}
+
+// Host imports have no Core signature. Check the result layout before
+// letting a runtime helper materialize a slot of this type.
+fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty: &IrTy) -> bool {
+    if name == "Cli.exit" {
+        return n == 1 && *ty == IrTy::Unit;
+    }
+    let IrTy::Adt(id, args) = ty else {
+        return false;
+    };
+    let [ok, IrTy::String] = args.as_slice() else {
+        return false;
+    };
+    if !abi::is_builtin_result_adt(&core.adts[id.0]) {
+        return false;
+    }
+    let array = |t| IrTy::Array(Box::new(t));
+    match name {
+        "Clock.monotonic_nanos" | "Clock.now_millis" => n == 0 && *ok == IrTy::Int,
+        "Cli.args" => n == 0 && *ok == array(IrTy::String),
+        "Cli.stderr" | "Io.close" => n == 1 && *ok == IrTy::Unit,
+        "Fs.read_text" => n == 1 && *ok == IrTy::String,
+        "Fs.read_bytes" => n == 1 && *ok == array(IrTy::Int),
+        "Fs.exists" => n == 1 && *ok == IrTy::Bool,
+        "Fs.open_reader" => {
+            let IrTy::Adt(id, ts) = ok else { return false };
+            let adt = &core.adts[id.0];
+            n == 1
+                && ts.is_empty()
+                && adt.item.name == "@host::FileReader"
+                && matches!(&adt.shape, ir::Shape::Record(fs) if fs.len() == 1 && fs[0].ty == IrTy::Int)
+        }
+        "Io.read" => {
+            let IrTy::Adt(id, ts) = ok else { return false };
+            n == 2
+                && abi::is_builtin_option_adt(&core.adts[id.0])
+                && ts.as_slice() == [array(IrTy::Int)]
+        }
+        _ => false,
+    }
+}
+
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
     rc_elision: bool,
     bootstrap: bool,
+    user_host: bool,
 ) -> Result<abi::Plan, Error> {
     let mut count = program.program().functions.len();
     for f in &program.program().functions {
@@ -163,7 +232,7 @@ fn check_with(
             || s.effects.operations.iter().any(|op| {
                 let name = program.program().operations[op.0].item.name.as_str();
                 !(ir::CONSOLE.contains(&name)
-                    || name == "Cli.exit"
+                    || !bootstrap && USER_HOST.contains(&name)
                     || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
@@ -188,8 +257,18 @@ fn check_with(
                                 &program.program().operations[op.0].item.name.as_str(),
                             ) => {}
                     Op::Perform(op, args)
-                        if program.program().operations[op.0].item.name == "Cli.exit"
-                            && args.len() == 1 => {}
+                        if !bootstrap
+                            && USER_HOST.contains(
+                                &program.program().operations[op.0].item.name.as_str(),
+                            ) =>
+                    {
+                        let name = &program.program().operations[op.0].item.name;
+                        if !user_host
+                            || !host_result(program.program(), name, args.len(), &i.result.ty)
+                        {
+                            return Err(reject(i.result.span, "native host operation"));
+                        }
+                    }
                     Op::Perform(op, args)
                         if program.program().operations[op.0].item.name == "$dbg"
                             && matches!(args.len(), 1 | 2)
@@ -344,7 +423,13 @@ fn generate_internal<M: Module>(
     } else {
         program
     };
-    let plan = check_with(program, config, rc_elision, bootstrap)?;
+    let plan = check_with(
+        program,
+        config,
+        rc_elision,
+        bootstrap,
+        m.get_name("shiki_rt_perform").is_some(),
+    )?;
     if bootstrap {
         let mut sig = m.make_signature();
         sig.params
@@ -715,6 +800,13 @@ fn emit_verified_object(
         })
     {
         import(&mut m, "shiki_rt_parallel")?;
+    }
+    if !bootstrap && uses_user_host(core) {
+        let mut sig = m.make_signature();
+        sig.params
+            .extend([AbiParam::new(m.isa().pointer_type()); 3]);
+        sig.returns.push(AbiParam::new(I32));
+        m.declare_function("shiki_rt_perform", Linkage::Import, &sig)?;
     }
     let generated = generate_internal(&mut m, verified, config, rc_elision, bootstrap, loop_mode)?;
     if let Some(text) = clif {
