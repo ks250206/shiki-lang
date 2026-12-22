@@ -67,19 +67,19 @@
           ],
           "rejections": []
         },
-        "bytes": 7401,
+        "bytes": 7422,
         "sections": {
           "header": 8,
-          "type": 75,
+          "type": 81,
           "import": 153,
-          "function": 16,
+          "function": 17,
           "memory": 5,
           "tag": 5,
           "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 6113,
+          "code": 6127,
           "data": 866,
           "custom.shiki.sites": 124
         }
@@ -108,34 +108,34 @@
           ],
           "rejections": []
         },
-        "bytes": 13923,
+        "bytes": 12740,
         "sections": {
           "component.header": 8,
-          "component.type": 932,
-          "component.import": 203,
-          "component.alias": 465,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
           "component.framing": 12,
           "main.header": 8,
-          "main.type": 75,
+          "main.type": 81,
           "main.import": 153,
-          "main.function": 16,
+          "main.function": 17,
           "main.memory": 5,
           "main.tag": 5,
           "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 6113,
+          "main.code": 6127,
           "main.data": 866,
           "main.custom.shiki.sites": 124,
-          "adapter": 1441,
-          "glue": 439,
-          "component.core_instance": 613,
-          "component.canon": 81,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
           "component.component": 65,
           "component.instance": 24,
           "component.export": 26,
-          "component.custom.component-name": 2164,
+          "component.custom.component-name": 1892,
           "component.custom.producers": 49
         }
       }
@@ -201,19 +201,19 @@
           ],
           "rejections": []
         },
-        "bytes": 11424,
+        "bytes": 11445,
         "sections": {
           "header": 8,
-          "type": 78,
+          "type": 84,
           "import": 153,
-          "function": 17,
+          "function": 18,
           "memory": 5,
           "tag": 5,
           "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 7489,
+          "code": 7503,
           "data": 3082,
           "custom.shiki.sites": 551
         }
@@ -242,34 +242,34 @@
           ],
           "rejections": []
         },
-        "bytes": 17946,
+        "bytes": 16763,
         "sections": {
           "component.header": 8,
-          "component.type": 932,
-          "component.import": 203,
-          "component.alias": 465,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
           "component.framing": 12,
           "main.header": 8,
-          "main.type": 78,
+          "main.type": 84,
           "main.import": 153,
-          "main.function": 17,
+          "main.function": 18,
           "main.memory": 5,
           "main.tag": 5,
           "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 7489,
+          "main.code": 7503,
           "main.data": 3082,
           "main.custom.shiki.sites": 551,
-          "adapter": 1441,
-          "glue": 439,
-          "component.core_instance": 613,
-          "component.canon": 81,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
           "component.component": 65,
           "component.instance": 24,
           "component.export": 26,
-          "component.custom.component-name": 2164,
+          "component.custom.component-name": 1892,
           "component.custom.producers": 49
         }
       }
@@ -335,19 +335,19 @@
           ],
           "rejections": []
         },
-        "bytes": 29467,
+        "bytes": 29488,
         "sections": {
           "header": 8,
-          "type": 173,
+          "type": 179,
           "import": 153,
-          "function": 28,
+          "function": 29,
           "memory": 5,
           "tag": 5,
           "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 15048,
+          "code": 15062,
           "data": 10931,
           "custom.shiki.sites": 3080
         }
@@ -376,34 +376,34 @@
           ],
           "rejections": []
         },
-        "bytes": 35990,
+        "bytes": 34807,
         "sections": {
           "component.header": 8,
-          "component.type": 932,
-          "component.import": 203,
-          "component.alias": 465,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
           "component.framing": 13,
           "main.header": 8,
-          "main.type": 173,
+          "main.type": 179,
           "main.import": 153,
-          "main.function": 28,
+          "main.function": 29,
           "main.memory": 5,
           "main.tag": 5,
           "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 15048,
+          "main.code": 15062,
           "main.data": 10931,
           "main.custom.shiki.sites": 3080,
-          "adapter": 1441,
-          "glue": 439,
-          "component.core_instance": 613,
-          "component.canon": 81,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
           "component.component": 65,
           "component.instance": 24,
           "component.export": 26,
-          "component.custom.component-name": 2164,
+          "component.custom.component-name": 1892,
           "component.custom.producers": 49
         }
       }
@@ -469,19 +469,19 @@
           ],
           "rejections": []
         },
-        "bytes": 39656,
+        "bytes": 39677,
         "sections": {
           "header": 8,
-          "type": 280,
+          "type": 286,
           "import": 153,
-          "function": 30,
+          "function": 31,
           "memory": 5,
           "tag": 5,
           "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 18535,
+          "code": 18549,
           "data": 16233,
           "custom.shiki.sites": 4371
         }
@@ -510,34 +510,34 @@
           ],
           "rejections": []
         },
-        "bytes": 46179,
+        "bytes": 44996,
         "sections": {
           "component.header": 8,
-          "component.type": 932,
-          "component.import": 203,
-          "component.alias": 465,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
           "component.framing": 13,
           "main.header": 8,
-          "main.type": 280,
+          "main.type": 286,
           "main.import": 153,
-          "main.function": 30,
+          "main.function": 31,
           "main.memory": 5,
           "main.tag": 5,
           "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 18535,
+          "main.code": 18549,
           "main.data": 16233,
           "main.custom.shiki.sites": 4371,
-          "adapter": 1441,
-          "glue": 439,
-          "component.core_instance": 613,
-          "component.canon": 81,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
           "component.component": 65,
           "component.instance": 24,
           "component.export": 26,
-          "component.custom.component-name": 2164,
+          "component.custom.component-name": 1892,
           "component.custom.producers": 49
         }
       }
@@ -643,19 +643,19 @@
           ],
           "rejections": []
         },
-        "bytes": 11523,
+        "bytes": 11544,
         "sections": {
           "header": 8,
-          "type": 88,
+          "type": 94,
           "import": 153,
-          "function": 19,
+          "function": 20,
           "memory": 5,
           "tag": 5,
           "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 7349,
+          "code": 7363,
           "data": 3245,
           "custom.shiki.sites": 615
         }
@@ -684,34 +684,34 @@
           ],
           "rejections": []
         },
-        "bytes": 18045,
+        "bytes": 16862,
         "sections": {
           "component.header": 8,
-          "component.type": 932,
-          "component.import": 203,
-          "component.alias": 465,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
           "component.framing": 12,
           "main.header": 8,
-          "main.type": 88,
+          "main.type": 94,
           "main.import": 153,
-          "main.function": 19,
+          "main.function": 20,
           "main.memory": 5,
           "main.tag": 5,
           "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 7349,
+          "main.code": 7363,
           "main.data": 3245,
           "main.custom.shiki.sites": 615,
-          "adapter": 1441,
-          "glue": 439,
-          "component.core_instance": 613,
-          "component.canon": 81,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
           "component.component": 65,
           "component.instance": 24,
           "component.export": 26,
-          "component.custom.component-name": 2164,
+          "component.custom.component-name": 1892,
           "component.custom.producers": 49
         }
       }
@@ -789,19 +789,26 @@
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
               "span": {
-                "endByte": 271,
+                "endByte": 364,
                 "file": "async_tasks.shiki",
-                "startByte": 267
+                "startByte": 326
               },
-              "line": 9,
-              "column": 10
+              "line": 10,
+              "column": 17
             },
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
+              "span": {
+                "endByte": 364,
+                "file": "async_tasks.shiki",
+                "startByte": 326
+              },
+              "line": 10,
+              "column": 17
             }
           ]
         },
@@ -821,19 +828,26 @@
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
               "span": {
-                "endByte": 271,
+                "endByte": 364,
                 "file": "async_tasks.shiki",
-                "startByte": 267
+                "startByte": 326
               },
-              "line": 9,
-              "column": 10
+              "line": 10,
+              "column": 17
             },
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
+              "span": {
+                "endByte": 364,
+                "file": "async_tasks.shiki",
+                "startByte": 326
+              },
+              "line": 10,
+              "column": 17
             }
           ]
         },
@@ -855,19 +869,26 @@
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
               "span": {
-                "endByte": 271,
+                "endByte": 364,
                 "file": "async_tasks.shiki",
-                "startByte": 267
+                "startByte": 326
               },
-              "line": 9,
-              "column": 10
+              "line": 10,
+              "column": 17
             },
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
+              "span": {
+                "endByte": 364,
+                "file": "async_tasks.shiki",
+                "startByte": 326
+              },
+              "line": 10,
+              "column": 17
             }
           ]
         },
@@ -885,19 +906,26 @@
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
               "span": {
-                "endByte": 271,
+                "endByte": 364,
                 "file": "async_tasks.shiki",
-                "startByte": 267
+                "startByte": 326
               },
-              "line": 9,
-              "column": 10
+              "line": 10,
+              "column": 17
             },
             {
               "code": "SHK-B001",
               "phase": "generate",
-              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+              "feature": "unsupported WASI Task.join: the WASI scheduler only runs tasks, channels and Task.sleep",
+              "span": {
+                "endByte": 364,
+                "file": "async_tasks.shiki",
+                "startByte": 326
+              },
+              "line": 10,
+              "column": 17
             }
           ]
         },
@@ -990,8 +1018,8 @@
             },
             {
               "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm requires the direct Stage 2 backend"
+              "phase": "link",
+              "feature": "WASI network operations require --target wasip2"
             }
           ]
         },
@@ -1015,8 +1043,8 @@
             },
             {
               "code": "SHK-B001",
-              "phase": "generate",
-              "feature": "wasm requires the direct Stage 2 backend"
+              "phase": "link",
+              "feature": "WASI network operations require --target wasip2"
             },
             {
               "code": "SHK-N001",
@@ -1052,7 +1080,7 @@
           ],
           "rejections": []
         },
-        "bytes": 26136,
+        "bytes": 26122,
         "sections": {
           "component.header": 8,
           "component.type": 2973,
@@ -1060,16 +1088,16 @@
           "component.alias": 1377,
           "component.framing": 12,
           "main.header": 8,
-          "main.type": 321,
+          "main.type": 327,
           "main.import": 232,
-          "main.function": 37,
+          "main.function": 38,
           "main.memory": 5,
           "main.tag": 5,
           "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 8698,
+          "main.code": 8677,
           "main.data": 68,
           "main.custom.shiki.sites": 1396,
           "adapter": 3603,

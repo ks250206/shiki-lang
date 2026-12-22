@@ -93,7 +93,7 @@ impl Lab {
             let path = entry.unwrap().path();
             let file = path.file_name().unwrap().to_str().unwrap().to_owned();
             if file == name {
-                artifact = Some(fs::read(&path).unwrap());
+                artifact = Some(stable(fs::read(&path).unwrap()));
             } else if file.starts_with("out") {
                 companions.push((file, fs::read(&path).unwrap()));
             } else {
@@ -290,6 +290,29 @@ fn compare_modes(name: &str, target: &str) -> Option<(Build, Value)> {
     Some(auto)
 }
 
+/// The macOS linker records the path of each linked archive, which is in a
+/// temporary folder with a random name, and the code signature covers it.
+/// Two equal builds differ there, with or without a trace.
+fn stable(mut bytes: Vec<u8>) -> Vec<u8> {
+    const FOLDER: &[u8] = b"/.shiki";
+    const SIGNATURE: &[u8] = &[0xfa, 0xde, 0x0c, 0xc0];
+    if !cfg!(target_os = "macos") || !bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        return bytes;
+    }
+    let mut found = false;
+    for i in 0..bytes.len().saturating_sub(FOLDER.len() + 6) {
+        let name = i + FOLDER.len();
+        if bytes[i..].starts_with(FOLDER) && bytes[name + 6] == b'/' {
+            bytes[name..name + 6].fill(b'_');
+            found = true;
+        }
+    }
+    if found && let Some(end) = bytes.windows(4).rposition(|w| w == SIGNATURE) {
+        bytes.truncate(end);
+    }
+    bytes
+}
+
 const EXAMPLES: [&str; 4] = ["hello", "dataframe", "effects", "portable_async"];
 
 fn check_target(target: &str) {
@@ -378,7 +401,8 @@ fn stage2_link_steps_are_events() {
 /// Every refusal is listed, and nothing is reported as published.
 #[test]
 fn a_refused_bundle_is_the_last_event() {
-    let source = include_str!("../../../examples/crypto.shiki");
+    // A request handler needs a network, and the runner needs a `main`.
+    let source = include_str!("../../../benchmarks/wasm/http.shiki");
     let Some(lab) = Lab::new(source) else { return };
     let (build, row) = lab.build("wasm", &[]);
     assert_eq!((build.status, &build.artifact), (Some(1), &None));
@@ -584,8 +608,8 @@ fn a_rejected_module_is_never_published_and_is_recorded_once() {
             assert!(build.size() < BUNDLE);
         }
     }
-    // The host cannot re-emit an imported module for Preview 1. Only `auto`
-    // may then bundle the interpreter.
+    // For a program with imports, `core` generates the module again (ADR
+    // 0358). `auto` bundles the interpreter, which can run this program.
     fs::write(
         lab.dir.path().join("dep.shiki"),
         "module dep\npub fn text() -> String { \"dep\" }\n",
@@ -599,19 +623,21 @@ fn a_rejected_module_is_never_published_and_is_recorded_once() {
     for pipeline in ["auto", "core"] {
         poison(&lab, "wasm", pipeline);
         let (build, row) = lab.build("wasm", &["--pipeline", pipeline]);
-        let mut expected = vec!["validator_rejected", "handoff", "host_rejected"];
+        let mut expected = vec!["validator_rejected", "handoff"];
         if pipeline == "auto" {
-            expected.extend(["fallback", "output"]);
+            expected.extend(["host_rejected", "fallback"]);
         }
+        expected.push("output");
         assert_eq!(events(&row), expected, "{row}");
         assert_eq!(row["feature"], event(&row, "validator_rejected")["feature"]);
-        let route = if pipeline == "auto" {
-            "legacy_fallback"
+        let (route, artifact) = if pipeline == "auto" {
+            ("legacy_fallback", "bundled_runner")
         } else {
-            "unsupported"
+            ("core", "direct")
         };
         assert_eq!(row["actualRoute"], route);
-        assert_eq!(build.artifact.is_some(), pipeline == "auto");
+        assert_eq!(event(&row, "output")["artifact"], artifact);
+        assert_eq!(build.size() > BUNDLE, pipeline == "auto");
     }
 }
 

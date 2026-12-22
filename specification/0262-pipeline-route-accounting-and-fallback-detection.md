@@ -60,7 +60,7 @@ Epic #455 moves the Interpreter VM, Native, WASM and JavaScript backends onto a 
    | `large_function` | One function has more than 50,000 expressions, so `auto` bundles without trying direct generation. The position is the function's name. The embedded router applies this rule in place of Stage 2, and the host applies it again, but it is recorded once. |
    | `validator_rejected` | A generated Preview 1 module fails validation before it is linked or published. |
    | `handoff` | Stage 2 passes the program to the host compiler. This is not a fallback: the host may still generate direct output. |
-   | `host_rejected` | The host's own attempt fails. `phase` is `generate`, or `bundle` when the program was sent to the bundled runner and that cannot run it either. |
+   | `host_rejected` | The host's own attempt fails. `phase` is `generate`, `link` when the generated module needs something the target lacks, such as a network on Preview 1, or `bundle` when the program was sent to the bundled runner and that cannot run it either. |
    | `provider_linked` | The provider reactor is linked into the module. |
    | `adapter_attached` | The Preview 2 adapter turns the module into a component. `world` is `command` or `proxy`. |
    | `fallback` | A legacy implementation takes over. `to` is `bundled_runner`, `legacy_backend` or `evaluator`. `permittedBy` is `auto`, `test_hook` for decision 3, or `null` for a dispatch bug. An explicit `legacy` request is not a fallback. |

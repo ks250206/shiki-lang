@@ -719,7 +719,7 @@ class Rules(unittest.TestCase):
                 ("refused", both(feature=""), "without a code or a reason"),
                 ("refused", nth(0, code="B001"), "without a code or a reason"),
                 ("refused", nth(0, phase="unknown"), "phase is 'unknown'"),
-                ("refused", nth(2, phase="bundle"), "phase is 'bundle', expected generate"),
+                ("refused", nth(2, phase="bundle"), "phase is 'bundle', expected generate or link"),
                 ("refused", nth(2, feature="else"), "refusal is not one SHK-B001 diagnostic"),
                 ("refused", both(line=1), "position 1:4 is not that of its span, 2:4"),
                 ("refused", both(column=6), "position 2:6 is not that of its span"),

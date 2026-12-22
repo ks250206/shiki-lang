@@ -173,7 +173,7 @@ def rejection_problems(names, i, rejection, source_name):
             isinstance(rejection.get("feature"), str) and rejection["feature"].strip()):
         problems.append(f"{name} without a code or a reason")
     phases = dict(stage2_rejected=("requirement", "check", "generate", "link"),
-                  host_rejected=("bundle",) if "fallback" in names[:i] else ("generate",)).get(name, (None,))
+                  host_rejected=("bundle",) if "fallback" in names[:i] else ("generate", "link")).get(name, (None,))
     if rejection.get("phase") not in phases:
         problems.append(f"{name} phase is {rejection.get('phase')!r}, expected {' or '.join(map(str, phases))}")
     span, line, column = (rejection.get(k) for k in POSITION)
