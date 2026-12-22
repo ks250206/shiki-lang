@@ -2,7 +2,7 @@
 //! UDP payloads, including TLS, control frames, and retransmissions, before
 //! the HTTP parser can buffer them.
 use quinn::{
-    AsyncUdpSocket, Endpoint, Runtime, TokioRuntime, UdpPoller,
+    AsyncTimer, AsyncUdpSocket, Endpoint, Runtime, TokioRuntime, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
 use std::{
@@ -10,11 +10,24 @@ use std::{
     net::{SocketAddr, UdpSocket},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
+    time::Instant,
 };
+use tokio::task::AbortHandle;
+
+/// quinn names the destination of every datagram. macOS and the BSDs refuse
+/// that on a connected socket (EISCONN), and quinn only logs the error. There
+/// `Peer` alone ignores what others send; elsewhere the kernel does it too.
+const CONNECTS: bool = !cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+));
 
 #[derive(Debug)]
 struct Peer {
@@ -23,26 +36,67 @@ struct Peer {
     remaining: AtomicUsize,
 }
 
-pub(super) fn client(address: SocketAddr) -> io::Result<Endpoint> {
+/// The drivers of one endpoint. They end with it, also when the request was
+/// cancelled and the reactor goes on.
+#[derive(Debug, Default)]
+pub(super) struct Drivers(Mutex<Vec<AbortHandle>>);
+
+impl Runtime for Drivers {
+    fn new_timer(&self, at: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        TokioRuntime.new_timer(at)
+    }
+    fn spawn(&self, driver: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let handle = tokio::spawn(driver).abort_handle();
+        let mut drivers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        drivers.push(handle);
+    }
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        TokioRuntime.wrap_udp_socket(socket)
+    }
+}
+
+pub(super) struct Client {
+    pub endpoint: Endpoint,
+    drivers: Arc<Drivers>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let drivers = &self.drivers.0;
+        for driver in drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            driver.abort();
+        }
+    }
+}
+
+pub(super) fn client(address: SocketAddr) -> io::Result<Client> {
     let bind = if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind)?;
-    socket.connect(address)?;
+    if CONNECTS {
+        socket.connect(address)?;
+    }
     socket.set_nonblocking(true)?;
     let peer = Peer {
         address,
         socket: TokioRuntime.wrap_udp_socket(socket)?,
         remaining: AtomicUsize::new(2 * 1024 * 1024),
     };
-    Endpoint::new_with_abstract_socket(
+    let drivers = Arc::<Drivers>::default();
+    let endpoint = Endpoint::new_with_abstract_socket(
         Default::default(),
         None,
         Arc::new(peer),
-        Arc::new(TokioRuntime),
-    )
+        drivers.clone(),
+    )?;
+    Ok(Client { endpoint, drivers })
 }
 
 impl AsyncUdpSocket for Peer {
@@ -65,6 +119,12 @@ impl AsyncUdpSocket for Peer {
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let n = ready!(self.socket.poll_recv(cx, bufs, meta))?;
+        for m in &mut meta[..n] {
+            // quinn skips an empty datagram.
+            if (m.addr.ip(), m.addr.port()) != (self.address.ip(), self.address.port()) {
+                m.len = 0;
+            }
+        }
         let bytes = meta[..n].iter().map(|m| m.len).sum();
         self.remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -93,7 +153,6 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = server.local_addr().unwrap();
         let local = client.local_addr().unwrap();
-        client.connect(address).unwrap();
         client.set_nonblocking(true).unwrap();
         let peer = Peer {
             address,
@@ -111,8 +170,16 @@ mod tests {
             peer.try_send(&wrong_peer).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        for (n, accepted) in [(2, true), (1, true), (1, false)] {
-            server.send_to(&[0, 1][..n], local).unwrap();
+        // What another socket sends is neither read nor charged.
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for (from, n, charged, accepted) in [
+            (&other, 4, 0, true),
+            (&server, 2, 2, true),
+            (&server, 1, 1, true),
+            (&other, 1, 0, true),
+            (&server, 1, 1, false),
+        ] {
+            from.send_to(&[0; 4][..n], local).unwrap();
             let mut buffer = [0; 32];
             let mut meta = [RecvMeta::default()];
             let read = std::future::poll_fn(|cx| {
@@ -122,7 +189,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.is_ok(), accepted);
-            assert_eq!(meta[0].len, n);
+            assert_eq!(meta[0].len, charged);
         }
         assert_eq!(peer.remaining.load(Ordering::Relaxed), 0);
     }
