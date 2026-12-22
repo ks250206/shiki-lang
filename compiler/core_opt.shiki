@@ -886,6 +886,7 @@ pub fn disabled(spec: String) -> Result[Set[String], resolve.Problem] {
     let name = match token.trim().to_lower() {
       "none" => "",
       "rc-elision" => "",
+      "reuse" | "perceus-reuse" => "",
       "tensor_fusion" | "tensor-fusion" => "",
       "tco" => "tail-rec",
       "fusion" => "iterator-fusion",

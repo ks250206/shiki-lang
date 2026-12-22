@@ -1,0 +1,41 @@
+// #617: a rewriting pass whose arms keep, shrink and swap their node.
+enum Expr { Num(Int), Var(String), Add(Expr, Expr), Mul(Expr, Expr), Neg(Expr) }
+
+fn tree(depth: Int, seed: Int) -> Expr {
+  if depth == 0 {
+    if seed % 3 == 0 { Var("x") } else { Num(seed % 3) }
+  } else if seed % 7 == 0 {
+    Neg(tree(depth - 1, seed * 5 + 1))
+  } else if seed % 2 == 0 {
+    Add(tree(depth - 1, seed * 3 + 1), tree(depth - 1, seed * 5 + 2))
+  } else {
+    Mul(tree(depth - 1, seed * 3 + 2), tree(depth - 1, seed * 5 + 1))
+  }
+}
+
+fn rewrite(e: Expr) -> Expr {
+  match e {
+    Num(n) => Num(n % 5 + 1),
+    Var(s) => Var(s),
+    Add(a, b) => Add(rewrite(b), rewrite(a)),
+    Mul(a, b) => Mul(rewrite(b), rewrite(a)),
+    Neg(Neg(a)) => rewrite(a),
+    Neg(a) => Neg(rewrite(a)),
+  }
+}
+
+fn eval(e: Expr, x: Int) -> Int {
+  match e {
+    Num(n) => n,
+    Var(_) => x,
+    Add(a, b) => (eval(a, x) + eval(b, x)) % 1000003,
+    Mul(a, b) => eval(a, x) * eval(b, x) % 1000003,
+    Neg(a) => -eval(a, x),
+  }
+}
+
+fn main() effects { Console } {
+  let mut e = tree(12, 1)
+  for _ in 0..<50 { e = rewrite(e) }
+  println(eval(e, 11))
+}

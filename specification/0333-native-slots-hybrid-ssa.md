@@ -201,7 +201,7 @@ for i in 0..<(n * n) { a = a.push((i % 13).to_f64()) }
 ## 追補 — Phase 13.0a の計測規約（#598）
 
 Runtime ABI 3 と Slot ABI 3 を維持する。非公開の `Counts` は 64 ビットの
-`size_t` 26 個（#606 で末尾に `inline_count` を追加）。C の宣言・ワーカーの加算・詳細表示は同じフィールド一覧を使う。
+`size_t` 31 個（#606 で `inline_count`、#617 で末尾に `reuse_*` 5 個を追加）。C の宣言・ワーカーの加算・詳細表示は同じフィールド一覧を使う。
 JIT はリンク先の C にサイズ、アラインメント、各フィールドのオフセットを問い合わせて
 テストする。個々のワーカーは自分のフレームを解放してから親に一度だけ加算する。
 並列化できず呼出元で処理した区間も同じ規則に従う。
@@ -265,6 +265,9 @@ python3 -B scripts/test_stage2_native.py
   `chunk_reuse_count` は新しい Chunk を確保せずに置けたフレーム数。
   `inline_count` は `alloc_count` の内数で、ヘッダーと内容を 1 回の要求で
   確保した所有オブジェクト（下の追補）。
+  `reuse_*` は死んだ ADT の領域の再利用
+  （[ADR 0348](0348-liveness-and-ownership.md) の #617）。再利用した構築は
+  `alloc_count`、`calloc_*`、`inline_count` に加えない。
 - `copy_bytes` は明示的なバッファ転送、配列・HAMT の複製と並列分割・結合で
   書いたデータ量。共有解除に伴う `cow_bytes` はその内数。realloc 内部の移動、
   数値のビット変換、通常の Slot 代入、ライブラリ内部の転送は数えない。

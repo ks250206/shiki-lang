@@ -389,6 +389,7 @@ pub fn verify_plan(plan: &Plan) -> Check {
                 edge.drops(&e.cleanup)?;
             }
         }
+        reuse::verify_tokens(frame)?;
     }
     Ok(())
 }
@@ -402,6 +403,7 @@ pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) 
     if plan.functions.len() != funcs.len() {
         return Err("function count");
     }
+    reuse::verify_shapes(program, plan)?;
     for (frame, func) in plan.functions.iter().zip(funcs) {
         if frame.declaration {
             continue;

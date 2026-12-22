@@ -6,6 +6,10 @@ use shiki_interpreter::{ir, native_abi, native_codegen};
 mod assertions;
 #[path = "selfhost/math_bits.rs"]
 mod math_bits;
+#[path = "selfhost/reuse.rs"]
+mod reuse;
+#[path = "selfhost/sanitizer.rs"]
+mod sanitizer;
 #[path = "selfhost/sroa.rs"]
 mod sroa;
 #[path = "selfhost/stage1.rs"]
@@ -246,6 +250,7 @@ fn bootstrap() {
     numeric_builtins(dir, &stage);
     assertions::compare(dir, &stage, false);
     sroa::compare(dir, &stage);
+    reuse::compare(dir, &stage);
     persistent_trees(dir, &stage);
     let fails = |args: &[&str], expected: &str| {
         let output = Command::new(&stage)

@@ -505,7 +505,8 @@ fn main() effects { Console } {
         .unwrap()
         .1;
     assert!(
-        disabled.alloc_count >= 250,
+        // A wrapper built in the storage of a dead one (#617) is still boxed.
+        disabled.alloc_count + disabled.reuse_hit_count >= 250,
         "boxed baseline must allocate Option/Result wrappers, got {disabled:?}"
     );
     assert_eq!(

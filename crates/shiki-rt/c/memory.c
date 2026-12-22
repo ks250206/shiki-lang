@@ -45,6 +45,7 @@ enum {
   NICHE_ERR,
   OCTETS,
   BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
+  SPENT, // #617: the slot of a dead owner, holding only its empty storage
   CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 122, TENSOR = 121
 };
 // ADR 0333 (#606). Where an owner's payload lives. Every constructor
@@ -125,7 +126,8 @@ static Order *sorted_buckets(Table *t) {
   X(frame_count) X(chunk_count) X(chunk_reuse_count) X(frame_init_bytes) \
   X(copy_bytes) X(cow_count) X(cow_bytes) X(opcode_count) X(worker_count) \
   X(frameless_count) X(sync_count) X(reload_count) X(vector_checks_elided) \
-  X(inline_count)
+  X(inline_count) X(reuse_candidate_count) X(reuse_hit_count) \
+  X(reuse_shared_count) X(reuse_incompatible_count) X(reuse_abandoned_count)
 #define COUNT_FIELD(name) size_t name;
 typedef struct { SHIKI_COUNTS(COUNT_FIELD) } Counts;
 #undef COUNT_FIELD
@@ -272,8 +274,10 @@ static Slot retain(Frame *f, Slot v) {
 }
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
-  if (h && f->counts)
+  if (h && f->counts) {
     ++f->counts->release_count;
+    if (v->kind == SPENT) ++f->counts->reuse_abandoned_count;
+  }
   memset(v, 0, sizeof(*v));
   if (!h || dec_ref(h))
     return;
@@ -358,6 +362,65 @@ static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride) {
 typedef struct { Header h; Slot slots[]; } FixedObject;
 static Header *allocate_fixed(Frame *f, size_t n) {
   return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot));
+}
+// ADR 0348, #617. Encodings shared with native_codegen/emit/slots.rs: an edge
+// that keeps the storage of dying owners, and a value operation with a token.
+#define REUSE_EDGE 0x80000000u
+#define REUSE_VALUE 512u
+// Whether the last reference in `src` owns storage for exactly `n` Slots that
+// a new object may take over. The verified plan already excludes borrows and
+// special types. Check the physical block and the owner count here, on the
+// same terms as release. No other thread can gain a reference to a unique
+// owner, and the acquire load orders every earlier decrement before reuse.
+static int claim(Frame *f, const Slot *src, size_t n) {
+  const Header *h = src->borrowed ? NULL : src->owner;
+  Counts *c = f->counts;
+  if (c) ++c->reuse_candidate_count;
+  if (!h || (src->kind != RECORD && src->kind != VARIANT) ||
+      h->layout != PAYLOAD_INLINE || h->stride != sizeof(Slot) ||
+      h->capacity != n || h->len != n || h->text_len || h->pending ||
+      h->fields != ((const FixedObject *)h)->slots) {
+    if (c) ++c->reuse_incompatible_count;
+    return 0;
+  }
+  if (!unique(h)) {
+    if (c) ++c->reuse_shared_count;
+    return 0;
+  }
+  return 1;
+}
+// The caller has moved or released every child. What remains is an owner
+// without children, so release frees an abandoned one like any other.
+static void spend(Slot *src) {
+  Header *h = src->owner;
+  h->len = 0;
+  *src = (Slot){.kind = SPENT, .owner = h};
+}
+// The last use of `src` is over and its live fields hold their own
+// references. Drop the children in the order of release.
+static void detach(Frame *f, Slot *src, size_t n) {
+  if (!claim(f, src, n)) {
+    release(f, src);
+    return;
+  }
+  Slot *fields = src->owner->fields;
+  for (size_t i = 0; i < n; ++i) {
+    if (fields[i].owner) release(f, &fields[i]);
+    else memset(&fields[i], 0, sizeof(Slot));
+  }
+  spend(src);
+}
+// Consume a token after every fallible check of the constructor. An empty
+// token, from a shared or incompatible owner, allocates.
+static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
+  if (!token->owner) return allocate_fixed(f, n);
+  assert(token->kind == SPENT);
+  Header *h = take(token).owner;
+  assert(unique(h) && !h->len && h->capacity == n);
+  *h = (Header){.strong = 1, .layout = PAYLOAD_INLINE, .capacity = n,
+                .stride = sizeof(Slot), .fields = ((FixedObject *)h)->slots};
+  if (f->counts) ++f->counts->reuse_hit_count;
+  return h;
 }
 // Keep small text bytes in the same allocation as the header. Unlike a
 // slot-relative pointer this stays valid across moves and niche wrapping.

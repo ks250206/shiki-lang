@@ -957,7 +957,7 @@ fn pass_disable_list_parsing_and_unverified_rejection() {
     );
     assert_eq!(
         OptConfig::from_disable_list(
-            "inline, tail-rec, const-fold, dce, fusion, bce, escape, rc-elision"
+            "inline, tail-rec, const-fold, dce, fusion, bce, escape, rc-elision, reuse"
         )
         .unwrap(),
         OptConfig::none()
@@ -968,6 +968,11 @@ fn pass_disable_list_parsing_and_unverified_rejection() {
             .disable(OptPass::UnreachableBlocks)
             .disable(OptPass::DeadValueElim)
     );
+    for name in ["reuse", "perceus-reuse"] {
+        let config = OptConfig::from_disable_list(name).unwrap();
+        assert!(config.rc_elision && !config.reuse);
+        assert!(OptPass::ALL.iter().all(|p| config.is_enabled(*p)));
+    }
     let err = OptConfig::from_disable_list("const-fold,unknown-pass").unwrap_err();
     assert_eq!(err.token, "unknown-pass");
     assert!(err.to_string().contains("unknown-pass"));

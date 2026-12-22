@@ -192,6 +192,8 @@ fn direct_entry_borrow_survives_callee_trap() {
         exits: vec![],
         unwind: None,
         selector: None,
+        tokens: vec![],
+        abandon: vec![],
     });
     assert_eq!(abi::verify_plan(&plan), Err("unsound entry borrow"));
     let counts = jit_counts(include_str!("rc/borrow_trap.shiki"));

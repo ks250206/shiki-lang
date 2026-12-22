@@ -323,6 +323,42 @@ fn parallel_input_windows_under_sanitizers() {
     c_harness("tests/counts.c", "counts-tsan", &tsan, &tsan_env);
 }
 
+/// Issue #617. Tokens of dead owners, with plain and atomic counts.
+#[cfg(unix)]
+#[test]
+fn reuse_tokens_are_consumed_or_freed_once() {
+    c_harness("tests/reuse.c", "reuse", &[], &[]);
+    c_harness(
+        "tests/reuse.c",
+        "reuse-parallel",
+        &["-DSHIKI_PARALLEL"],
+        &[],
+    );
+}
+
+/// Only an owner whose other references are gone on every thread is reused.
+#[cfg(unix)]
+#[test]
+fn reuse_tokens_under_thread_sanitizers() {
+    if std::env::var_os("SHIKI_RT_SANITIZE").is_none_or(|v| v != "1") {
+        return;
+    }
+    let common = ["-g", "-O1", "-DSHIKI_PARALLEL"];
+    let asan = [
+        &common[..],
+        &["-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+    ]
+    .concat();
+    let tsan = [&common[..], &["-fsanitize=thread"]].concat();
+    c_harness("tests/reuse.c", "reuse-parallel-asan", &asan, &[]);
+    c_harness(
+        "tests/reuse.c",
+        "reuse-parallel-tsan",
+        &tsan,
+        &[("TSAN_OPTIONS", "halt_on_error=1")],
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn fixed_objects_single_allocation() {
@@ -360,6 +396,7 @@ fn c_harnesses_under_sanitizers() {
         "tensor",
         "tree_keys",
         "fixed_objects",
+        "reuse",
     ] {
         let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("harness-{name}-sanitized"));
         let built = Command::new("cc")

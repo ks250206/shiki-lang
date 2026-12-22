@@ -29,6 +29,13 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
     Ok(())
 }
 
+/// #617, as in memory.c. An edge whose dying owners become reuse tokens, and
+/// a value operation with a trailing token word before its descriptor.
+const REUSE_EDGE: usize = 1 << 31;
+const REUSE: usize = 512;
+/// Release the children of a unique owner and keep its storage in the slot.
+const DETACH: usize = 259;
+
 /// `shiki_rt_simd`: no packed result, run the portable kernel body.
 const SIMD_FALLBACK: u32 = 0xffff_fff0;
 
@@ -521,11 +528,20 @@ impl<M: Module> Slots<'_, '_, M> {
         payload: usize,
         dead: &[ValueId],
         moves: &[u8],
+        acquire: &[abi::Token],
     ) -> Result<(), Error> {
-        if src.is_empty() && dead.is_empty() {
+        if src.is_empty() && dead.is_empty() && acquire.is_empty() {
             return Ok(());
         }
-        let ids = [src, dst, dead].concat();
+        let mut ids = [src, dst, dead].concat();
+        let mut payload = payload;
+        // The bridge between the two layouts is the flag in the payload
+        // count: (slot, fields) pairs and their number end the id list.
+        if !acquire.is_empty() {
+            payload |= REUSE_EDGE;
+            ids.extend(acquire.iter().flat_map(|t| [t.slot, ValueId(t.fields)]));
+            ids.push(ValueId(acquire.len()));
+        }
         let site = self
             .body
             .site(Span::default(), payload, src.len() as i64, &ids, moves)?;
@@ -876,6 +892,27 @@ impl<M: Module> Slots<'_, '_, M> {
             flags.append(&mut data);
             data = flags;
             op | 128
+        } else {
+            op
+        };
+        // The token word follows the move flags. A field read hands over its
+        // source, a constructor takes the token of the named slot.
+        let word = if let Some(slot) = step.consume {
+            debug_assert!(matches!(op & 127, 5 | 6));
+            Some(slot.0)
+        } else {
+            step.acquire.map(|t| t.fields)
+        };
+        let op = if let Some(word) = word {
+            let word =
+                u32::try_from(word).map_err(|_| reject(i.result.span, "native slot width"))?;
+            let at = if op & 128 == 0 {
+                0
+            } else {
+                args.len().next_multiple_of(4)
+            };
+            data.splice(at..at, word.to_ne_bytes());
+            op | REUSE
         } else {
             op
         };
@@ -1270,6 +1307,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 // Scalar operations consume only immediates and borrowed projections.
                 debug_assert!(!step.args.iter().any(|a| matches!(a, Action::Move(_))));
                 s.define(d.id, value);
+                // An inline scalar read leaves its last-used source in place.
+                if let Some(t) = step.acquire {
+                    let site = s.body.site(d.span, 0, t.fields as i64, &[t.slot], &[])?;
+                    s.operation(site, DETACH);
+                }
                 continue;
             }
             let effect = match inst.op {
@@ -1493,7 +1535,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     }
                 })
                 .collect();
-            s.transfer(&[], &[], 0, &moved, &[])?;
+            s.transfer(&[], &[], 0, &moved, &[], &[])?;
             if let Some(join) = update {
                 s.body.b.ins().jump(join, &[]);
                 s.body.b.switch_to_block(join);
@@ -1502,12 +1544,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let t = block.terminator.as_ref().unwrap();
         let dead = |target: ir::BlockId| {
             let live = &plan.blocks[target.0].inputs;
+            let held = &plan.blocks[target.0].tokens;
             bp.inputs
                 .iter()
                 .copied()
                 .chain(block.instructions.iter().map(|i| i.result.id))
                 .filter(|v| plan.values[v].mode(false) == abi::PassMode::Own && !live.contains(v))
+                .filter(|v| held.iter().all(|t| t.slot != *v))
                 .collect::<Vec<_>>()
+        };
+        // A token slot that this block did not define or receive as an input
+        // is not among its dead owners.
+        let abandoned = |target: ir::BlockId, slots: &[ValueId]| {
+            let mut dead = dead(target);
+            let new: Vec<_> = slots
+                .iter()
+                .copied()
+                .filter(|v| !dead.contains(v))
+                .collect();
+            dead.extend(new);
+            dead
         };
         let mut edges = vec![];
         match &t.kind {
@@ -1682,7 +1738,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     moves.push(u8::from(transfer.args.contains(&Action::Move(v))));
                 }
             }
-            s.transfer(&src, &dst, payload, &dead(e.target), &moves)?;
+            s.transfer(
+                &src,
+                &dst,
+                payload,
+                &abandoned(e.target, &transfer.abandon),
+                &moves,
+                &transfer.acquire,
+            )?;
             for &id in &dst[..payload] {
                 s.reload(id);
             }
@@ -1714,7 +1777,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .and_then(|c| f.blocks[c.first_body].unwind)
         });
         if let Some(h) = unwind_handler {
-            s.transfer(&[], &[], 0, &dead(h), &[])?;
+            s.transfer(&[], &[], 0, &abandoned(h, &bp.abandon), &[], &[])?;
             s.body.b.ins().jump(blocks[h.0], &[]);
         } else {
             s.body

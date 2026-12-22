@@ -224,6 +224,10 @@ name = "native_rc_elision"
 path = "tests/native_rc_elision.rs"
 
 [[test]]
+name = "native_reuse"
+path = "tests/native_reuse.rs"
+
+[[test]]
 name = "native_opt_repr_simd"
 path = "tests/native_opt_repr_simd.rs"
 

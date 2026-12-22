@@ -1,4 +1,4 @@
-use super::{PassMode, Repr};
+use super::{PassMode, Repr, Token};
 use crate::ir::{
     core::{Callee, Exit, Op},
     *,
@@ -46,6 +46,11 @@ pub struct Block {
     pub exits: Vec<Transfer>,
     pub unwind: Option<BlockId>,
     pub selector: Option<ValueId>,
+    /// Reuse tokens held on entry, in slots of dead owners (#617).
+    pub tokens: Vec<Token>,
+    /// Slots that may hold a token when a step or the exit fails. The unwind
+    /// edge frees what is left in them.
+    pub abandon: Vec<ValueId>,
 }
 #[derive(Debug)]
 pub struct Step {
@@ -59,6 +64,10 @@ pub struct Step {
     pub failure: Vec<Action>,
     /// One per heap argument of a direct call, after RC elision.
     pub call_reasons: Vec<CallReason>,
+    /// The source owner becomes a reuse token instead of being released.
+    pub acquire: Option<Token>,
+    /// Build the result in this token's storage, if it holds any.
+    pub consume: Option<ValueId>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallReason {
@@ -70,7 +79,7 @@ pub enum CallReason {
     UnwindPinnedRead,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Call(FnId),
     /// First operand pins the environment. All explicit heap arguments are Own.
@@ -96,6 +105,10 @@ pub struct Transfer {
     pub(super) projected: usize,
     // The remaining operands are implicit, unchanged slots, never scratch.
     pub(super) explicit: usize,
+    /// Owners in `cleanup` whose storage passes to the target, in order.
+    pub acquire: Vec<Token>,
+    /// Tokens freed on this edge.
+    pub abandon: Vec<ValueId>,
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Destination {
@@ -420,6 +433,8 @@ fn block(
             _ => before,
         };
         steps.push(Step {
+            acquire: None,
+            consume: None,
             call_reasons: vec![],
             last_projection: matches!(kind, Kind::Project { checked: false })
                 && params.first().is_some_and(|(v, _)| last[v] == i),
@@ -452,6 +467,8 @@ fn block(
                 &staged,
             );
             Transfer {
+                acquire: vec![],
+                abandon: vec![],
                 projected: b.projected[i],
                 explicit: b.explicit[i],
                 target,
@@ -465,6 +482,8 @@ fn block(
         inputs: b.inputs,
         unwind: b.unwind,
         selector: b.selector,
+        tokens: vec![],
+        abandon: vec![],
         steps,
         exits,
     }

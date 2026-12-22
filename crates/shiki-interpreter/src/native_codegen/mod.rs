@@ -132,6 +132,8 @@ fn narrow(span: Span) -> bool {
 #[derive(Clone, Copy, Debug)]
 struct Policy {
     rc_elision: bool,
+    /// Issue #617: build an ADT in the storage of a dead unique one.
+    reuse: bool,
     /// Issue #607: omit checks certified on the final verified Core by
     /// [`ir::opt::bounds::proven_in_bounds`] and
     /// [`ir::opt::bounds::proven_increments`]. Off with `bce`.
@@ -142,6 +144,7 @@ impl Policy {
     fn of(config: &ir::opt::OptConfig) -> Self {
         Self {
             rc_elision: config.rc_elision,
+            reuse: config.reuse,
             bce: config.is_enabled(ir::opt::OptPass::BoundsCheckElim),
         }
     }
@@ -532,7 +535,7 @@ fn scoped_operation(op: &ir::Operation) -> bool {
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
-    rc_elision: bool,
+    policy: Policy,
     bootstrap: bool,
     user_host: bool,
 ) -> Result<abi::Plan, Error> {
@@ -714,8 +717,11 @@ fn check_with(
     let mut plan =
         abi::lower_profile(program, config.option_repr, bootstrap).map_err(Error::Unsupported)?;
     abi::verify_plan(&plan).map_err(Error::Plan)?;
-    if rc_elision {
+    if policy.rc_elision {
         abi::elide_rc(&mut plan);
+        if policy.reuse {
+            abi::plan_reuse(program, &mut plan);
+        }
     }
     abi::verify_repr_plan(program, &plan, config.option_repr).map_err(Error::Plan)?;
     Ok(plan)
@@ -834,7 +840,7 @@ fn generate_internal<M: Module>(
     let plan = check_with(
         program,
         config,
-        policy.rc_elision,
+        policy,
         bootstrap,
         m.get_name("shiki_rt_perform").is_some(),
     )?;
@@ -1157,9 +1163,12 @@ fn bridge_object_with_isa(
     let config = NativeOptConfig::default();
     let mut policy = Policy::of(&ir::opt::OptConfig::default());
     // The producer verified this Core with SHIKI_OPT_DISABLE unless it built
-    // the compiler or a deterministic capture. Keep `bce` switchable there.
+    // the compiler or a deterministic capture. Keep `bce` and `reuse`
+    // switchable there.
     if !(bootstrap || capture) {
-        policy.bce = ambient()?.bce;
+        let ambient = ambient()?;
+        policy.bce = ambient.bce;
+        policy.reuse = ambient.reuse;
     }
     // The dense dot product does not enable ADR 0285's opt-in checked
     // integer reduction. Compiler bootstrap retains its original policy.

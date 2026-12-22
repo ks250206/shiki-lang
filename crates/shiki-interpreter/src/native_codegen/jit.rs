@@ -575,6 +575,11 @@ native_counts!(
     reload_count,
     vector_checks_elided,
     inline_count,
+    reuse_candidate_count,
+    reuse_hit_count,
+    reuse_shared_count,
+    reuse_incompatible_count,
+    reuse_abandoned_count,
 );
 
 /// Per-call state behind `RtContext::user`.
