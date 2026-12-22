@@ -44,7 +44,7 @@ static Slot ad_real(double x) {
 // Consume the payload even when allocation fails.
 static U ad_result(Context *ctx, Frame *f, const Site *s, Slot payload,
                    int err) {
-  Header *h = allocate(f, 1, sizeof(Slot));
+  Header *h = allocate_fixed(f, 1);
   if (!h) {
     release(f, &payload);
     return report(ctx, s, 7, "allocation failed");
@@ -360,7 +360,7 @@ static U ad_end(Context *ctx, Frame *f, const Site *s) {
       grad = v;
   }
   if (t->mode == 2) {
-    Header *h = allocate(f, 2, sizeof(Slot));
+    Header *h = allocate_fixed(f, 2);
     if (!h) {
       release(f, &grad);
       goto oom;
@@ -1025,13 +1025,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           size_t cap = h->capacity <= SIZE_MAX / 2 ? 2 * h->capacity : total;
           if (cap < total)
             cap = total;
-          int small = h->descriptor == short_text;
+          // Inline short text moves its bytes to a separate block once.
+          int small = h->layout == PAYLOAD_INLINE;
           void *p = small ? rt_malloc(f->counts, cap) : rt_realloc(f->counts, h->fields, cap);
           if (!p)
             goto oom;
           if (small) {
             rt_copy(f->counts, p, h->fields, left);
             h->descriptor = NULL;
+            h->layout = PAYLOAD_SEPARATE;
           }
           h->fields = p;
           if (f->counts) f->counts->payload_bytes += cap - h->capacity;
@@ -1068,7 +1070,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // retain an element owner after copying its lanes into an array.
     if (!f->chunk->tape && op == VARIANT && n == 2 && !strcmp(data, "@Complex") &&
         a.kind == FLOAT64 && b.kind == FLOAT64) {
-      h = allocate(f, 1, sizeof(ComplexPair));
+      h = allocate_pair(f);
       if (!h) goto oom;
       h->depth = 1;
       h->descriptor = complex_lanes;
@@ -1133,16 +1135,16 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       ++d;
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;
-    h = allocate(f, n, sizeof(Slot));
+    // Only arrays can grow. Other fixed-arity owners use one block (#606).
+    h = op == ARRAY ? allocate(f, n, sizeof(Slot)) : allocate_fixed(f, n);
     if (!h)
       goto oom;
     h->depth = d;
-    h->len = n;
     h->descriptor = data;
     h->tag = (U)s->imm;
     for (size_t i = 0; i < n; i++)
-      h->fields[i] = moves && moves[i] ? take(&r[s->ids[i]])
-                                      : retain(f, r[s->ids[i]]);
+      h->fields[h->len++] = moves && moves[i] ? take(&r[s->ids[i]])
+                                             : retain(f, r[s->ids[i]]);
     *out = zero;
     out->kind = op;
     out->word = s->imm;
@@ -1215,7 +1217,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           item.kind == FLOAT32 ? f32_lanes : narrow ? narrow_lanes : wide_lanes;
       size_t width = integer ? integer_width(item.kind) : pair ? sizeof(ComplexPair) :
           narrow ? sizeof(float) : sizeof(double);
-      if (s->imm && !a.borrowed && h->descriptor == desc && unique(h) && a.ptr == h->fields) {
+      if (s->imm && !a.borrowed && h->descriptor == desc && h->layout == PAYLOAD_SEPARATE &&
+          unique(h) && a.ptr == h->fields) {
         if (n > h->capacity) {
           size_t cap = n + n / 2;
           if (cap < n || cap > SIZE_MAX / width) goto oom;
@@ -1252,8 +1255,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return 0;
     }
     int rescan = !push && d < depth(a) && depth(logical_field(a, at)) + 1 == depth(a);
+    // Only a separate payload may be reallocated in place.
     if (a.kind == ARRAY && !text_options(a) && lane_width(a) == sizeof(Slot) && s->imm && !a.borrowed &&
-        unique(h) && a.ptr == h->fields && a.u.len == h->len) {
+        h->layout == PAYLOAD_SEPARATE && unique(h) && a.ptr == h->fields && a.u.len == h->len) {
       if (n > h->capacity) {
         size_t cap = n + n / 2;
         if (cap < n || cap > SIZE_MAX / sizeof(Slot))

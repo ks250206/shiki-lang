@@ -242,8 +242,9 @@ static int host_argument(Frame *f, Slot *v, const char *arg) {
 
 // Transfer a payload into a boxed variant. Io.read has an outer boxed
 // Result because its Option payload can itself have a null owner.
+// An ordinary fixed variant; only the resources themselves stay separate.
 static int host_box(Frame *f, Slot *v, const char *name, U tag) {
-    Header *h = allocate(f, 1, sizeof(Slot));
+    Header *h = allocate_fixed(f, 1);
     if (!h) return 0;
     h->len = 1;
     h->depth = depth(*v) + 1;

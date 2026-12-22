@@ -84,6 +84,11 @@ int main(void) {
     assert(!ftell(cursor->reader) && !frame->slots[2].owner);
     cancel = 0;
     assert(!shiki_rt_perform(&ctx, frame, site));
+    // #606: the boxed Result is an ordinary inline variant. The niche
+    // Option's byte buffer and the reader resource stay separate.
+    assert(frame->slots[2].owner->layout == PAYLOAD_INLINE);
+    assert(project(frame->slots[2], 0).owner->layout == PAYLOAD_SEPARATE);
+    assert(cursor->layout == PAYLOAD_SEPARATE);
     Slot chunk = project(project(frame->slots[2], 0), 0);
     assert(chunk.kind == BYTE_ARRAY && chunk.u.len == 65536);
     release(frame, &frame->slots[2]);
@@ -100,6 +105,7 @@ int main(void) {
     assert(host_bytes(frame, &frame->slots[0], TEXT, "value", 5));
     assert(!shiki_rt_perform(&ctx, frame, cell));
     assert(depth(frame->slots[1]) == 1);
+    assert(frame->slots[1].owner->layout == PAYLOAD_SEPARATE);
     Slot shared = retain(frame, frame->slots[1]);
     release(frame, &frame->slots[0]);
     frame->slots[0] = shared;

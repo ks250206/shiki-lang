@@ -47,9 +47,19 @@ enum {
   BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
   CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 122, TENSOR = 121
 };
+// ADR 0333 (#606). Where an owner's payload lives. Every constructor
+// sets it explicitly and release dispatches on it alone; neither the kind
+// nor the descriptor implies a placement. Zero is the historical layout.
+enum {
+  PAYLOAD_SEPARATE = 0, // `fields` is its own heap block: freed, may be realloc'd
+  PAYLOAD_INLINE = 1,   // `fields` lies inside the header's block: never freed alone
+  PAYLOAD_TABLE = 2     // hash_tree Table: inline trie link plus a shared Order
+};
 struct Header {
   size_t strong;
-  U tag, depth;
+  U tag;
+  // One 32-bit word as before. Depth stays below SHIKI_VALUE_DEPTH + 2.
+  unsigned depth : 24, layout : 8;
   // len counts owned child slots only. Text has no children.
   size_t len, capacity, text_len;
   const char *descriptor;
@@ -107,7 +117,8 @@ static Order *sorted_buckets(Table *t) {
   X(realloc_count) X(realloc_bytes) X(payload_bytes) X(zero_init_bytes) \
   X(frame_count) X(chunk_count) X(chunk_reuse_count) X(frame_init_bytes) \
   X(copy_bytes) X(cow_count) X(cow_bytes) X(opcode_count) X(worker_count) \
-  X(frameless_count) X(sync_count) X(reload_count) X(vector_checks_elided)
+  X(frameless_count) X(sync_count) X(reload_count) X(vector_checks_elided) \
+  X(inline_count)
 #define COUNT_FIELD(name) size_t name;
 typedef struct { SHIKI_COUNTS(COUNT_FIELD) } Counts;
 #undef COUNT_FIELD
@@ -176,6 +187,17 @@ typedef struct Frame {
   size_t n;
   Slot slots[];
 } Frame;
+#ifdef SHIKI_USER_HOST
+#define HEADER_HOST_BYTES sizeof(FILE *)
+#else
+#define HEADER_HOST_BYTES 0
+#endif
+// The layout marker shares the old 32-bit depth word: the Header keeps its
+// 80 bytes and every offset (checked for CLIF below) on 64-bit hosts.
+typedef char check_payload_layout[
+    offsetof(Header, len) == 16 && offsetof(Header, ascii_prefix) == 72 &&
+    sizeof(Header) == 80 + HEADER_HOST_BYTES &&
+    SHIKI_VALUE_DEPTH + 2 < (1u << 24) ? 1 : -1];
 // ADR 0333. Native Slots CLIF accesses these fields directly on 64-bit
 // hosts. Reject incompatible C packing, pointer widths and kind changes.
 typedef char check_hybrid_slots[
@@ -255,11 +277,15 @@ static void release(Frame *f, Slot *v) {
         next = child;
       }
     }
+    // A host resource closes independently of where its payload lives.
 #ifdef SHIKI_USER_HOST
     if (h->reader) fclose(h->reader);
 #endif
-    if (h->descriptor == hash_tree) drop_order(((Table *)h)->order);
-    else if (h->descriptor != short_text && h->descriptor != hash_node) free(h->fields);
+    switch (h->layout) {
+    case PAYLOAD_SEPARATE: free(h->fields); break;
+    case PAYLOAD_TABLE: drop_order(((Table *)h)->order); break;
+    default: break; // PAYLOAD_INLINE: released with h itself
+    }
     free(h);
     if (f->counts)
       ++f->counts->free_count;
@@ -285,18 +311,40 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
   h->text_len = stride == 1 ? n : 0;
   return h;
 }
+// One zeroed block: the header, then `n` units of `stride` bytes at the
+// aligned offset `base`. Both the product and the sum are checked. The
+// caller publishes `len` only for children it has fully initialized.
+static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride) {
+  if (stride && n > SIZE_MAX / stride) return NULL;
+  size_t payload = n * stride;
+  if (payload > SIZE_MAX - base) return NULL;
+  Header *h = rt_calloc(f->counts, 1, base + payload);
+  if (!h) return NULL;
+  if (f->counts) {
+    ++f->counts->alloc_count;
+    ++f->counts->inline_count;
+    f->counts->payload_bytes += payload;
+  }
+  h->strong = 1;
+  h->layout = PAYLOAD_INLINE;
+  h->capacity = n;
+  h->stride = stride;
+  h->fields = (Slot *)((char *)h + base);
+  return h;
+}
+// Fixed-arity RECORD, VARIANT, ENV and DYN owners. Never grown in place.
+typedef struct { Header h; Slot slots[]; } FixedObject;
+static Header *allocate_fixed(Frame *f, size_t n) {
+  return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot));
+}
 // Keep small text bytes in the same allocation as the header. Unlike a
 // slot-relative pointer this stays valid across moves and niche wrapping.
+// Growth copies the bytes out and switches to PAYLOAD_SEPARATE.
 static Header *allocate_text(Frame *f, size_t n) {
   if (n > 24) return allocate(f, n, 1);
-  Header *h = rt_calloc(f->counts, 1, sizeof(*h) + 24);
+  Header *h = allocate_inline(f, sizeof(Header), 24, 1);
   if (!h) return NULL;
-  if (f->counts) { ++f->counts->alloc_count; f->counts->payload_bytes += 24; }
-  h->strong = 1;
-  h->fields = (Slot *)(h + 1);
   h->descriptor = short_text;
-  h->stride = 1;
-  h->capacity = 24;
   h->text_len = n;
   return h;
 }
@@ -372,6 +420,12 @@ static const char complex_lanes[] = "Complex";
 typedef struct { int64_t re, im; } ComplexPair;
 static int pair_storage(Slot v) {
   return v.owner && v.owner->descriptor == complex_lanes;
+}
+// A standalone pair shares its block with the header. Array-backed pairs
+// (several lanes, growable) keep the separate allocation of `allocate`.
+typedef struct { Header h; ComplexPair pair; } PairObject;
+static Header *allocate_pair(Frame *f) {
+  return allocate_inline(f, offsetof(PairObject, pair), 1, sizeof(ComplexPair));
 }
 // Core promotes binary32 scalars to binary64. Use four-byte storage
 // whenever the narrowing and widening round trip preserves every bit.
