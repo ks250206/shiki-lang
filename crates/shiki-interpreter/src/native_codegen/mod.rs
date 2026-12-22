@@ -362,6 +362,12 @@ fn holds_cell(core: &ir::Program<ir::core::Function>, t: &IrTy, seen: &mut Vec<i
     }
 }
 
+// C imports also carry a checked signature, but use the policy-checked
+// Perform selector instead of a scoped handler and continuation.
+fn scoped_operation(op: &ir::Operation) -> bool {
+    op.signature.is_some() && !op.item.name.starts_with("$c.")
+}
+
 fn check_with(
     program: &ir::Verified<'_>,
     config: NativeOptConfig,
@@ -387,7 +393,7 @@ fn check_with(
         if s.effects.tail.is_some()
             || s.effects.operations.iter().any(|op| {
                 let name = program.program().operations[op.0].item.name.as_str();
-                !(program.program().operations[op.0].signature.is_some()
+                !(scoped_operation(&program.program().operations[op.0])
                     || matches!(name, "$cell.get" | "$cell.set" | "$cell.take")
                     || ir::CONSOLE.contains(&name)
                     || name.starts_with("$c.")
@@ -423,9 +429,7 @@ fn check_with(
             for i in &b.instructions {
                 match &i.op {
                     Op::Call { .. } | Op::Handle(..) => count += 1,
-                    Op::Perform(op, _)
-                        if program.program().operations[op.0].signature.is_some() =>
-                    {
+                    Op::Perform(op, _) if scoped_operation(&program.program().operations[op.0]) => {
                         count += 1
                     }
                     Op::Perform(op, _)

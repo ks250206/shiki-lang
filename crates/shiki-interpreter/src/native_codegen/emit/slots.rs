@@ -1025,7 +1025,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .flat_map(|b| &b.instructions)
         .any(|i| match i.op {
             Op::Handle(..) => true,
-            Op::Perform(id, _) => p.operations[id.0].signature.is_some(),
+            Op::Perform(id, _) => scoped_operation(&p.operations[id.0]),
             _ => false,
         })
         .then(|| {
@@ -1250,7 +1250,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             let effect = match inst.op {
                 Op::Handle(id, ..) => Some((id, false)),
-                Op::Perform(id, _) if p.operations[id.0].signature.is_some() => Some((id, true)),
+                Op::Perform(id, _) if scoped_operation(&p.operations[id.0]) => Some((id, true)),
                 _ => None,
             };
             if effect.is_some() || matches!(inst.op, Op::Call { .. }) {
