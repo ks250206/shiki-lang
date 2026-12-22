@@ -446,6 +446,7 @@ pub fn compile(
         file.persist(dest)
             .map_err(|e| super::output_error(dest, e.error))?;
     }
+    crate::pipeline::published("direct", files[1].1.len());
     if json {
         println!(
             "{}",

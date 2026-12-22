@@ -25,6 +25,7 @@ pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fall
     let mut tmp = crate::output_file(parent, 0o666).map_err(|e| output_error(dest, e))?;
     tmp.write_all(bytes).map_err(|e| output_error(dest, e))?;
     tmp.persist(dest).map_err(|e| output_error(dest, e.error))?;
+    crate::pipeline::published("direct", bytes.len());
     if json_output {
         println!(
             "{}",

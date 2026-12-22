@@ -1,10 +1,10 @@
 //! Stage 2 emits worker code. Only this trusted packager supplies shaders.
 //! WebGPU is a property of the destination, independent of Cargo's gpu feature.
-use super::{check_output, digit, js_runtime, live, publish, status};
+use super::{By, check_output, digit, js_runtime, live, publish, route, stage2_route, status};
 use std::{io, path::Path, process::Command};
 
 pub(super) fn artifact(args: &[&str]) -> io::Result<Vec<String>> {
-    let [target, out, hex, code, json, pipeline] = args else {
+    let [target, out, hex, code, json, _] = args else {
         return Err(io::Error::other("invalid WebGPU request"));
     };
     let run = out.is_empty();
@@ -20,6 +20,7 @@ pub(super) fn artifact(args: &[&str]) -> io::Result<Vec<String>> {
         Path::new(out).to_owned()
     };
     check_output(&output)?;
+    let mut size = 0;
     let host = if gc {
         let bytes = hex
             .as_bytes()
@@ -29,9 +30,17 @@ pub(super) fn artifact(args: &[&str]) -> io::Result<Vec<String>> {
                 _ => Err(io::Error::other("odd wasm hex length")),
             })
             .collect::<io::Result<Vec<_>>>()?;
-        wasmparser::Validator::new()
-            .validate_all(&bytes)
-            .map_err(io::Error::other)?;
+        if let Err(e) = wasmparser::Validator::new().validate_all(&bytes) {
+            // No other compiler can take a WebGPU program over.
+            route::note(
+                "validator_rejected",
+                By::Stage2,
+                serde_json::json!({"code": "SHK-B001", "feature": e.to_string()}),
+            );
+            stage2_route(Some(target), "unsupported", Some("core_unsupported"));
+            return Err(io::Error::other(e));
+        }
+        size = bytes.len();
         let host = output.with_added_extension("mjs");
         check_output(&host)?;
         publish(&output, &bytes)?;
@@ -62,7 +71,13 @@ pub(super) fn artifact(args: &[&str]) -> io::Result<Vec<String>> {
         "\nexport { main };\n"
     });
     publish(&host, module.as_bytes())?;
-    super::gpu::trace(if run { "run" } else { "build" }, pipeline, target);
+    if !gc {
+        size = module.len();
+    }
+    if !run {
+        route::output(By::Stage2, "direct", size as u64);
+    }
+    stage2_route(Some(target), "core", None);
     if !run {
         return Ok(status(true));
     }

@@ -303,13 +303,10 @@ pub fn compile(
         || target == "wasip2"
         || target == "wasm" && (sources.len() == 1 || parallel_prelude)
     {
-        if target == "wasm"
-            && !numeric_package
-            && crate::pipeline::native_core()
-            && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
-        {
-            return Err(Diagnostic::new("SHK-B001", u.span, u.feature));
-        }
+        // Strict Core tries the same emitter as auto. Only its diagnostic is
+        // explained by the reference lowering, which keeps the span. The
+        // trace has the emitter's own reason under both.
+        let explain = target == "wasm" && !numeric_package && crate::pipeline::native_core();
         if let Some(mut command) = source_emitter("emit-wasi")? {
             let snapshot;
             let input_text = if numeric_package {
@@ -330,7 +327,16 @@ pub fn compile(
                 command.arg("--prelude");
                 wasi_entry.unwrap_or(&sources[0].1)
             };
-            let hex = emit_snapshot(command, input_text)?;
+            let hex = emit_snapshot(command, input_text).map_err(|e| {
+                if explain
+                    && e.code == "SHK-B001"
+                    && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
+                {
+                    crate::pipeline::reject(e.code, &e.message, e.span);
+                    return Diagnostic::new("SHK-B001", u.span, u.feature);
+                }
+                e
+            })?;
             let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
             if !run {
                 output_parent(&dest)?;
@@ -347,7 +353,10 @@ pub fn compile(
                 &timeout,
             ];
             flags.extend(args.iter().map(String::as_str));
-            let status = shiki_compiler::compiler_host::artifact(&flags).map_err(|e| {
+            let status = shiki_compiler::compiler_host::artifact(&flags, &|| {
+                crate::pipeline::enter_direct(if run { "run" } else { "build" }, target)
+            })
+            .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::InvalidData {
                     Diagnostic::new("SHK-B001", Span::default(), e.to_string())
                 } else {
@@ -363,7 +372,6 @@ pub fn compile(
                     println!("{path}");
                 }
             }
-            crate::pipeline::enter_direct(if run { "run" } else { "build" }, target);
             return status[0].parse().map_err(|_| err("invalid WASI exit code"));
         }
     }
@@ -654,7 +662,7 @@ pub fn wasi_benchmark(
     let hex = emit_snapshot(command, &snapshot)?;
     let dir = tempfile::tempdir().map_err(io)?;
     let guest = dir.path().join("bench.wasm");
-    shiki_compiler::compiler_host::artifact(&[
+    let flags = [
         target,
         guest.to_str().ok_or_else(|| err("invalid WASI path"))?,
         &hex,
@@ -662,8 +670,9 @@ pub fn wasi_benchmark(
         policy.unwrap_or(""),
         "false",
         "",
-    ])
-    .map_err(io)?;
+    ];
+    // A benchmark has no route.
+    shiki_compiler::compiler_host::artifact(&flags, &|| ()).map_err(io)?;
     let mut runner = Command::new("wasmtime");
     runner.args([
         "run",
