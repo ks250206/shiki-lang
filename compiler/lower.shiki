@@ -1670,6 +1670,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       _ => {
         if let types.Ty.TyNamed(q, _) = result {
           let mut found = None
+          // hir.shiki strips trailing `@`-prefixed witness params on both
+          // functions and impl methods, so `params.is_empty()` checks only
+          // non-witness parameters.
           for m in cx.p.methods {
             if m.owner == q && m.member == "default" && m.interface == "Default" && cx.p.functions[m.source].params.is_empty() {
               found = Some(m.source)
@@ -2358,6 +2361,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let (k, c) = match k {
     ExprKind.Method(n) if resolve.complex_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Call(ast.Name { text: "Complex." + n.text, ..n }), c[1..<c.len()]),
     ExprKind.Method(n) if resolve.parallel_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Method(ast.Name { text: "par_" + n.text, ..n }), c[1..<c.len()]),
+    ExprKind.Method(n) if n.text == "default" && c.len() == 1 && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) => (ExprKind.Call(ast.Name { text: "@default", ..n }), []),
     _ => (k, c),
   }
   match k {

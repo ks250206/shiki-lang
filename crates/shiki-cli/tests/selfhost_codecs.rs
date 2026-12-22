@@ -472,6 +472,27 @@ struct MixedDef {
   flag: Bool = true,
 }
 @derive(Eq)
+struct Page[T] {
+  items: Array[T] = [],
+  total: Int = 0,
+}
+@derive(Eq)
+struct Boxed[T] {
+  value: T,
+  tag: String,
+}
+impl[T: Default] Default for Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
+}
+@derive(Eq)
+struct Wrap[T] {
+  items: Array[T],
+  label: String,
+}
+impl[T] Default for Wrap[T] {
+  fn default() -> Self { Wrap { items: [], label: "wrap" } }
+}
+@derive(Eq)
 struct Cfg {
   @serde(default) limits: Limits,
   @serde(default) custom: CustomDef,
@@ -479,6 +500,9 @@ struct Cfg {
   @serde(skip) skipped_custom: CustomDef,
   @serde(default) mode: Mode,
   @serde(default) mixed: MixedDef,
+  @serde(default) page: Page[Int],
+  @serde(default) boxed: Boxed[Int],
+  @serde(default) wrap: Wrap[String],
   name: String,
 }
 fn main() effects { Console } {
@@ -489,6 +513,9 @@ fn main() effects { Console } {
   assert j.skipped_limits.max == 100 && j.skipped_custom.n == 42
   assert j.mode == Mode.Fast
   assert j.mixed.count == 7 && j.mixed.label == "" && j.mixed.inner.max == 100 && j.mixed.flag
+  assert j.page.items.len() == 0 && j.page.total == 0
+  assert j.boxed.value == 0 && j.boxed.tag == "boxed"
+  assert j.wrap.items.len() == 0 && j.wrap.label == "wrap"
 }
 "#;
     verify_source_parity(dir, stage, "b2_default_impls_json", b2_defaults_json);
@@ -512,12 +539,27 @@ enum Mode {
   Slow,
 }
 @derive(Eq)
+struct Page[T] {
+  items: Array[T] = [],
+  total: Int = 0,
+}
+@derive(Eq)
+struct Boxed[T] {
+  value: T,
+  tag: String,
+}
+impl[T: Default] Default for Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
+}
+@derive(Eq)
 struct Cfg {
   @serde(default) limits: Limits,
   @serde(default) custom: CustomDef,
   @serde(skip) skipped_limits: Limits,
   @serde(skip) skipped_custom: CustomDef,
   @serde(default) mode: Mode,
+  @serde(default) page: Page[Int],
+  @serde(default) boxed: Boxed[Int],
   name: String,
 }
 fn main() effects { Console } {

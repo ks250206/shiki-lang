@@ -139,8 +139,10 @@ pub fn configured(c: infer.Checked, bootstrap: Bool, library: Bool) -> Result[Pa
       for f in imp.methods {
         let member = f.signature.name.text
         let sig = c.g.methods.get(owner).unwrap().get(resolve.member_key(c.g, home, imp, member)).unwrap()
+        let mut count = sig.params.len()
+        while count > 0 && f.signature.params[count - 1].name.text.starts_with("@") { count -= 1 }
         methods = methods.push(Method { owner, interface, member, source: functions.len() })
-        functions = functions.push(sig)
+        functions = functions.push(resolve.FnSig { params: sig.params[0..<count], ..sig })
       }
     }
   }

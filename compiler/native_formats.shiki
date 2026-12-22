@@ -187,20 +187,36 @@ fn parse_default_text(g: resolve.Globals, md: resolve.Module, home: Int, t: Ty, 
   Some(fn_name + "()")
 }
 
+fn has_no_user_params(f: resolve.FnSig) -> Bool {
+  for p in f.function.signature.params {
+    if !p.name.text.starts_with("@") {
+      return false
+    }
+  }
+  true
+}
+
 fn has_default_impl(g: resolve.Globals, q: String) -> Bool {
   if let Some(f) = g.functions.get(q + "@default") {
-    if f.params.is_empty() {
+    if has_no_user_params(f) {
       return true
     }
   }
   if let Some(ms) = g.methods.get(q) {
     if let Some(f) = ms.get("Default@default") {
-      if f.params.is_empty() {
+      if has_no_user_params(f) {
         return true
       }
     }
   }
   false
+}
+
+fn field_wants_default(attrs: Array[ast.Attribute], kind: String) -> Bool {
+  if kind == "json" && codec.attr_value(attrs, "json", "default").is_some() {
+    return true
+  }
+  codec.attr_value(attrs, "serde", "default").is_some() || derive.serde_flag(attrs, "default") || derive.serde_flag(attrs, "skip")
 }
 
 fn type_default_expr(g: resolve.Globals, md: resolve.Module, t: Ty, depth: Int) -> Option[String] {
@@ -234,7 +250,7 @@ fn type_default_expr(g: resolve.Globals, md: resolve.Module, t: Ty, depth: Int) 
       if args.is_empty() {
         Some(head + ".default()")
       } else {
-        Some("{ let __d: " + spelling(g, md, t)? + " = " + head + ".default(); __d }")
+        Some(spelling(g, md, t)? + ".default()")
       }
     },
     _ => None,
@@ -830,6 +846,9 @@ fn ensure_json_decode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]
     let concrete = types.substitute(f.ty, r.generics, args)
     if derive.serde_flag(attrs, "flatten") { continue }
     let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json")
+    if def_code == None && field_wants_default(attrs, "json") {
+      return None
+    }
     if derive.serde_flag(attrs, "skip") {
       let expr = def_code?
       lines = lines.push("__cur = " + dom + ".j_count(__cur)?")
@@ -958,6 +977,9 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
     let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json")
+    if def_code == None && field_wants_default(attrs, "json") {
+      return None
+    }
     if derive.serde_flag(attrs, "skip") {
       let expr = def_code?
       lines = lines.push("__cur = " + dom + ".j_count(__cur)?")
@@ -1561,6 +1583,9 @@ fn ensure_val_decode_record(gen: Gen, mode: String, q: String, args: Array[Ty]) 
     let concrete = types.substitute(f.ty, r.generics, args)
     if derive.serde_flag(attrs, "flatten") { continue }
     let def_code = default_expr(gen.g, gen.md, r, i, concrete, "serde")
+    if def_code == None && field_wants_default(attrs, "serde") {
+      return None
+    }
     if derive.serde_flag(attrs, "skip") {
       let expr = def_code?
       lines = lines.push("__rem = " + dom + ".v_count(__rem)?")
@@ -2199,7 +2224,11 @@ fn ensure_csv_decode_row(gen: Gen, row_ty: Ty) -> Option[(Gen, String)] {
   // Populate absent columns with defaults or None
   for (ci, col) in cols.iter().enumerate() {
     let rec = gen.g.records.get(col.record_q)?
+    let attrs = rec.source.fields[col.field_idx].attributes
     let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv")
+    if def_code == None && field_wants_default(attrs, "csv") {
+      return None
+    }
     if is_option(col.ty) {
       let fb = def_code.unwrap_or("None")
       lines = lines.push("let __cv" + ci.to_string() + " = if __has" + ci.to_string() + " { __c" + ci.to_string() + " } else { " + fb + " }")
@@ -2234,7 +2263,12 @@ fn ensure_csv_decode_table(gen: Gen, row_ty: Ty, allow_absent_opt: Bool) -> Opti
   for col in cols {
     label_lits = label_lits.push(quote_lit(col.label))
     let rec = gen.g.records.get(col.record_q)?
-    let has_def = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv").is_some()
+    let attrs = rec.source.fields[col.field_idx].attributes
+    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv")
+    if def_code == None && field_wants_default(attrs, "csv") {
+      return None
+    }
+    let has_def = def_code.is_some()
     let can_omit = has_def || ((allow_absent_opt || col.skip_if_none) && is_option(col.ty))
     omit_lits = omit_lits.push(if can_omit { "true" } else { "false" })
   }
@@ -2274,7 +2308,12 @@ fn ensure_csv_decode_record(gen: Gen, row_ty: Ty) -> Option[(Gen, String)] {
   for col in cols {
     label_lits = label_lits.push(quote_lit(col.label))
     let rec = gen.g.records.get(col.record_q)?
-    let has_def = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv").is_some()
+    let attrs = rec.source.fields[col.field_idx].attributes
+    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv")
+    if def_code == None && field_wants_default(attrs, "csv") {
+      return None
+    }
+    let has_def = def_code.is_some()
     let can_omit = has_def || is_option(col.ty)
     omit_lits = omit_lits.push(if can_omit { "true" } else { "false" })
   }
