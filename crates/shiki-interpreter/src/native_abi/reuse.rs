@@ -179,6 +179,25 @@ fn successors(b: &BasicBlock) -> Vec<&Edge> {
     }
 }
 
+/// Every exit in plan order. Checks and emission pair the two by index.
+fn destinations(b: &BasicBlock) -> Vec<Destination> {
+    match b.terminator.as_ref().map(|t| &t.kind) {
+        Some(Exit::Return(_)) => vec![Destination::Return],
+        Some(Exit::Trap { .. } | Exit::Unreachable | Exit::Resume) => vec![Destination::Trap],
+        _ => successors(b)
+            .into_iter()
+            .map(|e| Destination::Block(e.target))
+            .collect(),
+    }
+}
+
+fn selector(b: &BasicBlock) -> Option<ValueId> {
+    match b.terminator.as_ref().map(|t| &t.kind) {
+        Some(Exit::Switch { value, .. }) => Some(*value),
+        _ => None,
+    }
+}
+
 /// The sizes of the owners in one Core function. The planner and the verifier
 /// share this, so a token never gets a size that only its type allows.
 struct Sizes<'a> {
@@ -551,13 +570,14 @@ pub(super) fn verify_shapes(program: &Verified<'_>, plan: &Plan) -> Check {
         }
         // `verify_tokens` followed the edges of the plan. Emission follows Core.
         let same = |block: &BasicBlock, b: &Block| {
-            let plan = b.exits.iter().filter_map(|e| match e.target {
-                Destination::Block(t) => Some(t),
-                _ => None,
-            });
+            let heap = |v: &ValueId| {
+                let repr = frame.values.get(v);
+                repr.is_some_and(|r| r.mode(false) == PassMode::Own)
+            };
             block.instructions.len() == b.steps.len()
                 && block.unwind == b.unwind
-                && successors(block).iter().map(|e| e.target).eq(plan)
+                && b.selector == selector(block).filter(heap)
+                && b.exits.iter().map(|e| e.target).eq(destinations(block))
         };
         if f.blocks.len() != frame.blocks.len()
             || !f.blocks.iter().zip(&frame.blocks).all(|(c, b)| same(c, b))
@@ -585,10 +605,7 @@ pub(super) fn verify_shapes(program: &Verified<'_>, plan: &Plan) -> Check {
                     held.insert(t.slot, t.fields);
                 }
             }
-            let selector = match block.terminator.as_ref().map(|t| &t.kind) {
-                Some(Exit::Switch { value, .. }) => Some(*value),
-                _ => None,
-            };
+            let selector = selector(block);
             for (core, e) in successors(block).into_iter().zip(&b.exits) {
                 let target = core.target.0;
                 // The runtime moves this many fields out of the selector.

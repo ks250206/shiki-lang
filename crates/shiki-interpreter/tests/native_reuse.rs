@@ -633,6 +633,29 @@ fn case_edge(blocks: &[abi::Block], case: usize) -> (usize, usize, usize) {
     (b, case, target.0)
 }
 
+/// Claim the selector on the edge of `case` as a token of `fields` fields,
+/// and carry it to the constructor of that arm.
+fn claim_case(blocks: &mut [abi::Block], case: usize, fields: usize) {
+    let (b, k, mut target) = case_edge(blocks, case);
+    let slot = blocks[b].selector.unwrap();
+    let token = abi::Token { slot, fields };
+    blocks[b].exits[k].acquire.push(token);
+    loop {
+        let arm = &mut blocks[target];
+        arm.tokens.push(token);
+        arm.abandon.push(slot);
+        let mut steps = arm.steps.iter_mut();
+        if let Some(s) = steps.find(|s| s.kind == abi::Kind::Allocate) {
+            s.consume = Some(slot);
+            break;
+        }
+        let abi::Destination::Block(next) = arm.exits[0].target else {
+            panic!("no constructor")
+        };
+        target = next.0;
+    }
+}
+
 /// `One` has room for one field. Claiming two, which is the size of the
 /// other variant, would let `Two(x, x)` write past the end of it.
 #[test]
@@ -645,30 +668,54 @@ fn main() {}";
     for (case, fields) in [(0, 2), (1, 1)] {
         forge(
             src,
-            |blocks| {
-                let (b, k, mut target) = case_edge(blocks, case);
-                let slot = blocks[b].selector.unwrap();
-                let token = abi::Token { slot, fields };
-                blocks[b].exits[k].acquire.push(token);
-                // Carry the token to the constructor of this arm.
-                loop {
-                    let arm = &mut blocks[target];
-                    arm.tokens.push(token);
-                    arm.abandon.push(slot);
-                    let mut steps = arm.steps.iter_mut();
-                    if let Some(s) = steps.find(|s| s.kind == abi::Kind::Allocate) {
-                        s.consume = Some(slot);
-                        break;
-                    }
-                    let abi::Destination::Block(next) = arm.exits[0].target else {
-                        panic!("no constructor")
-                    };
-                    target = next.0;
-                }
-            },
+            |blocks| claim_case(blocks, case, fields),
             "incompatible reuse",
         );
     }
+}
+
+/// Emission pairs exits by index. An extra exit in front pairs the edge of
+/// `One` with the case of `Two`, whose size would then be accepted.
+#[test]
+fn an_extra_trap_exit_cannot_shift_the_cases() {
+    forge(
+        "enum E { One(String), Two(String, String) }
+fn forged(e: E) -> E { match e { One(x) => Two(x, x), Two(x, y) => One(y) } }
+fn main() {}",
+        |blocks| {
+            claim_case(blocks, 0, 2);
+            // An edge without operands, made into a trap which frees `e`.
+            let mut other = plan("fn f(b: Bool) -> Int { if b { 1 } else { 2 } }\nfn main() {}");
+            let branch = |b: &&mut abi::Block| b.exits.len() == 2;
+            let mut trap = (other.functions[0].blocks.iter_mut())
+                .find(branch)
+                .unwrap()
+                .exits
+                .remove(0);
+            let (b, ..) = case_edge(blocks, 0);
+            trap.target = abi::Destination::Trap;
+            trap.cleanup = vec![abi::Action::Release(blocks[b].selector.unwrap())];
+            blocks[b].exits.insert(0, trap);
+        },
+        "reuse control flow",
+    );
+}
+
+/// The switch still reads its owner when the plan does not say so.
+#[test]
+fn a_switch_cannot_hide_its_selector() {
+    let src = "enum E { One(String), Two(String, String) }
+fn forged(e: E) -> E { match e { One(x) => One(x), Two(x, y) => Two(y, x) } }
+fn main() {}";
+    assert_eq!(sites(&plan(src)), (2, 2));
+    forge(
+        src,
+        |blocks| {
+            let (b, ..) = case_edge(blocks, 0);
+            blocks[b].selector = None;
+        },
+        "reuse control flow",
+    );
 }
 
 /// The payload of `x` would be read from storage which the same edge frees.

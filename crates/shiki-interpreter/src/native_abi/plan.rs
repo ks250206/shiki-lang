@@ -110,7 +110,7 @@ pub struct Transfer {
     /// Tokens freed on this edge.
     pub abandon: Vec<ValueId>,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
     Block(BlockId),
     Return,
