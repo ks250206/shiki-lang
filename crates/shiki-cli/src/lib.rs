@@ -188,7 +188,19 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         } else {
             native_codegen::USER_HOST
         };
-        if !(console
+        // User operations have a checked signature and dispatch only to
+        // scoped closures. Never authorize a host import by name alone.
+        let user = op.signature.is_some()
+            && !native_codegen::COMPILER_HOST.contains(&name)
+            && !native_codegen::USER_HOST.contains(&name)
+            && !console
+            && !name.starts_with('$');
+        // ADR 0148. Cells are private records, not host imports.
+        let cell =
+            op.signature.is_none() && matches!(name, "$cell.get" | "$cell.set" | "$cell.take");
+        if !(user
+            || cell
+            || console
             || name == "$dbg"
             || host.is_none() && name.starts_with("$c.")
             || allowed.contains(&name))

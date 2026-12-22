@@ -228,6 +228,8 @@ fn compile_verified_internal(
         fn shiki_rt_finish();
         #[link_name = "shiki_jit_rt_word"]
         fn shiki_rt_word();
+        #[link_name = "shiki_jit_rt_effect"]
+        fn shiki_rt_effect();
         #[link_name = "shiki_jit_rt_value"]
         fn shiki_rt_value();
         #[link_name = "shiki_jit_rt_edge"]
@@ -250,6 +252,7 @@ fn compile_verified_internal(
     for (name, ptr) in [
         ("shiki_rt_frame", shiki_rt_frame as *const u8),
         ("shiki_rt_finish", shiki_rt_finish as *const u8),
+        ("shiki_rt_effect", shiki_rt_effect as *const u8),
         ("shiki_rt_word", shiki_rt_word as *const u8),
         ("shiki_rt_value", shiki_rt_value as *const u8),
         ("shiki_rt_edge", shiki_rt_edge as *const u8),
@@ -684,6 +687,7 @@ extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
         n if n == TrapCode::Bounds as u32 => "SHK-R007",
         n if n == TrapCode::ValueDepth as u32 => "SHK-R005",
         n if n == TrapCode::Host as u32 => "SHK-R006",
+        n if n == TrapCode::Unhandled as u32 => "SHK-E001",
         n if n == TrapCode::Contract as u32 => "SHK-R004",
         _ => "SHK-B002",
     };

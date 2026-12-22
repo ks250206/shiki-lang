@@ -28,6 +28,11 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
 #include "../c/parallel.c"
 #undef sysconf
 
+// One 256 KiB segment plus its header, which carries the dynamic effect
+// scope (ADR 0060) next to the AD tape and the segment links.
+#define CHUNK_BYTES (262144 + sizeof(Chunk))
+typedef char check_chunk[sizeof(Chunk) == 40 ? 1 : -1];
+
 static Frame *root(Context *ctx, Counts *counts) {
   Site params = {.imm = 3};
   Frame *f = shiki_rt_frame(ctx, NULL, NULL, counts, &params);
@@ -42,7 +47,7 @@ static void objects(void) {
   Header *child = allocate(f, 2, 8);
   f->slots[0] = (Slot){.kind = ARRAY, .owner = child, .ptr = child->fields, .u.len = 2};
   assert(c.frame_count == 1 && c.chunk_count == 1 && !c.chunk_reuse_count);
-  assert(c.frame_init_bytes == 144 && c.malloc_count == 1 && c.malloc_bytes == 262176);
+  assert(c.frame_init_bytes == 144 && c.malloc_count == 1 && c.malloc_bytes == CHUNK_BYTES);
   assert(c.alloc_count == 1 && c.calloc_count == 2 && c.calloc_bytes == 96);
   assert(c.zero_init_bytes == 96 && c.payload_bytes == 16);
   // Two references to the same array in one variant. Its last release
@@ -146,7 +151,7 @@ int main(void) {
   assert(c.alloc_count == 2 && c.free_count == 2);
   assert(c.retain_count == 4 && c.release_count == 6);
   assert(c.frame_count == 3 && c.frame_init_bytes == 432);
-  assert(c.malloc_count == 3 && c.malloc_bytes == 3 * 262176);
+  assert(c.malloc_count == 3 && c.malloc_bytes == 3 * CHUNK_BYTES);
   assert(c.payload_bytes == 2 * 512 * 48 && c.copy_bytes == 512 * 48);
   assert(c.calloc_count == 5 && c.calloc_bytes == 2 * 80 + c.payload_bytes + 2 * sizeof(Worker));
   assert(c.zero_init_bytes == c.calloc_bytes);

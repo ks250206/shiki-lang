@@ -178,6 +178,12 @@ static int show(Sink *file, Slot root) {
       c->v = logical_field(v, 0);
       continue;
     }
+    if (v.kind == RECORD && v.owner->descriptor && !strcmp(v.owner->descriptor, "$Cell")) {
+      put_string("<Cell>", file);
+      if (!top) break;
+      --top;
+      continue;
+    }
     int width = tree_width(v);
     if (width) {
       if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }
@@ -268,7 +274,6 @@ static int show(Sink *file, Slot root) {
         c->name = v.owner->descriptor;
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
-        if (v.kind == RECORD && !strcmp(v.owner->descriptor, "<Cell>")) break;
         if (v.kind == RECORD)
           put_string(v.u.len ? " { " : " {}", file);
         else if (v.u.len)

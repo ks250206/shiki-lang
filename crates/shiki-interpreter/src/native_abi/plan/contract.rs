@@ -181,6 +181,34 @@ fn handler() -> Case {
     c
 }
 
+// A caller-pinned view is needed after resumption and during cleanup.
+// The operation borrows a different owner. Its result does not exist at cut.
+fn perform_unwind() -> Case {
+    use IrTy::*;
+    let mut f = function(&[StrView, String, String], Int);
+    f.signature.params[0].local = true;
+    let op = EffectOpId(0);
+    f.signature.effects.operations.insert(op);
+    cut(&mut f);
+    let fail = f.block(S, []);
+    f.set_unwind(CUT, Some(fail));
+    let result = f.emit(CUT, S, Int, Op::Perform(op, vec![ValueId(1)]));
+    let n = f.emit(CUT, S, Int, Op::Length(ValueId(0)));
+    let sum = f.emit(CUT, S, Int, Op::CheckedAdd(n, result));
+    f.finish(CUT, S, Exit::Return(sum));
+    for id in [2, 0] {
+        f.emit(fail, S, Int, Op::Length(ValueId(id)));
+    }
+    f.finish(fail, S, Exit::Resume);
+    let mut c = case("perform_unwind", f, &[0, 1, 2], 40);
+    c.p.operations.push(Operation {
+        item: named("Ask"),
+        signature: Some((vec![String], Int)),
+    });
+    c.defers = vec![(0, false), (2, true)];
+    c
+}
+
 fn cleanup_only() -> Case {
     use IrTy::*;
     let mut f = function(&[String, String, String], Int);
@@ -361,11 +389,6 @@ fn events(c: &Case, saved: &Set, heap: &Set) -> Vec<String> {
 }
 
 fn staged(c: &Case, verified: &Verified<'_>) -> Vec<String> {
-    if c.name == "handler" {
-        // A logical capture contract, still outside the native subset.
-        assert!(lower_staged(verified).is_err());
-        return vec![];
-    }
     let mut plan = lower_staged(verified).unwrap();
     verify_plan(&plan).unwrap();
     let mut rows = vec![];
@@ -455,6 +478,7 @@ fn shared_liveness_contract() {
         tail(true),
         views(),
         handler(),
+        perform_unwind(),
         cleanup_only(),
         suspension(true, false),
         suspension(false, false),

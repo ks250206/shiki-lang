@@ -1,0 +1,24 @@
+// The same generic function is instantiated with pure and effectful rows.
+// A forwarded operation value must consult the caller's innermost binding.
+effect Step(x: Int) -> Int
+
+fn map_eff[A, B, E](x: A, f: fn(A) -> B effects { | E }) -> B effects { | E } { f(x) }
+
+fn forward(f: fn(Int) -> Int effects { | e }) -> Int effects { | e } {
+  map_eff(2, f) + map_eff(3, f)
+}
+
+fn steps() -> Int effects { Step } { forward(Step) }
+
+fn main() effects { Console, State } {
+  println(forward(fn(x: Int) { x + 1 }))
+  let total = Cell.new(0)
+  let log: Cell[Array[String]] = Cell.new([])
+  let before = log.get()
+  let result = Step.handle(steps, fn(x: Int) effects { State } {
+    total.set(total.get() + x)
+    log.update(fn(xs: Array[String]) { xs.push(x.to_string()) })
+    total.get()
+  })
+  println((result, total.get(), before, log.get()))
+}

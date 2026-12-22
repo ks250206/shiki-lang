@@ -354,13 +354,16 @@ fn position(text: String, offset: Int) -> (Int, Int) {
 }
 
 fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
-  if !json {
+  if !json && d.code != "SHK-E001" {
     return problem(d)
   }
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
   let base = parent(entry)
   let path = if d.at.file == 0 { entry } else if name.starts_with("/") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
   let (line, col) = position(source, d.at.start)
+  if !json {
+    return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
+  }
   let (end, last) = position(source, d.at.end)
   "{\"code\":" + sourcemap.quote(d.code) + ",\"column\":" + col.to_string() + ",\"endColumn\":" + last.to_string() + ",\"endLine\":" + end.to_string() + ",\"line\":" + line.to_string() + ",\"message\":" + sourcemap.quote(d.message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + d.at.end.to_string() + ",\"file\":" + sourcemap.quote(path) + ",\"startByte\":" + d.at.start.to_string() + "},\"suggestedFixes\":[]}"
 }
