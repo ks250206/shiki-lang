@@ -557,6 +557,41 @@ fn faulty_peers_end_as_errors() {
     assert!(out.contains("Err(\"timeout or cancellation\")"), "{out}");
 }
 
+/// A cancelled wait ends before the cleanups of its task start operations of
+/// their own. `net_tasks.c` in `shiki-rt` fixes the exact order of events.
+#[test]
+fn cleanups_of_a_cancelled_wait_run_their_own_operations() {
+    let silent = serve(|mut s| {
+        let _ = s.read_to_end(&mut vec![]);
+    });
+    let chatty = serve(|mut s| while s.write_all(b"tick").is_ok() {});
+    let at = address();
+    let [quiet, ready, sender] = [(); 3].map(|()| {
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().to_string()
+    });
+    let case = Case::new(
+        fixture!("cleanups"),
+        &json!({
+            "clock": true, "sqlite": true, "network": [silent, chatty], "listen": [at],
+            "udp": [
+                {"bind": quiet, "peers": [sender]},
+                {"bind": ready, "peers": [sender]},
+                {"bind": sender, "peers": [ready]},
+            ],
+        }),
+    );
+    let out = case.compare(&[&silent, &chatty, &at, &quiet, &ready, &sender], || {});
+    for line in [
+        "close Ok(())\nrecv Err(\"stream closed\")\nErr(\"timeout\")\n",
+        "server Ok(())\nErr(\"timeout\")\nserver Ok(())\n",
+        "datagram Ok([104, 101, 108, 108, 111])\nquery Ok(42)\nclosed Ok(())\n",
+        "failures 0\n",
+    ] {
+        assert!(out.contains(line), "{out}");
+    }
+}
+
 // TechEmpower -------------------------------------------------------------
 
 const FORTUNES: &[&str] = &[

@@ -105,6 +105,9 @@ static void task_abandon(Task *t) {
     t->op = NULL;
     t->suspend = t->blocked = 0;
 }
+static void task_interrupted(void) {
+    if (current) task_abandon(current);
+}
 
 // Http.while_open: the child of `id` runs until the server `v` closes.
 #ifdef SHIKI_NET_UNTIL

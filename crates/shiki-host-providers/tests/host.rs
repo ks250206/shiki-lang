@@ -3,7 +3,7 @@
 #![cfg(all(feature = "http", feature = "sql"))]
 // `Op` is opaque to the caller, as it is to C.
 #![allow(improper_ctypes)]
-use shiki_host_providers::op::{Arg, Op, ReplyView, Text};
+use shiki_host_providers::op::{Arg, Cell, Op, ReplyView, Text};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -22,6 +22,12 @@ unsafe extern "C" {
     fn shiki_host_v2_net_policy(json: Text, base: Text, error: *mut Text) -> u32;
     fn shiki_host_v2_op_wait(op: *mut Op, task: u64, suspend: u32) -> u32;
     fn shiki_host_v2_op_reply(op: *mut Op, out: *mut ReplyView, error: *mut Text) -> u32;
+    fn shiki_host_v2_op_rows(op: *const Op, cells: *mut *const Cell, rows: *mut u64) -> u32;
+    fn shiki_host_v2_sql_policy(json: Text, base: Text, error: *mut Text) -> u32;
+    #[cfg(feature = "tls")]
+    fn shiki_host_v2_tls_policy(json: Text, base: Text, error: *mut Text) -> u32;
+    #[cfg(feature = "db")]
+    fn shiki_host_v2_db_policy(json: Text, base: Text, error: *mut Text) -> u32;
     fn shiki_host_v2_op_drop(op: *mut Op);
     fn shiki_host_v2_resource_release(handle: u64) -> u32;
     fn shiki_host_v2_resource_counters(resources: *mut u64, operations: *mut u64) -> u32;
@@ -38,9 +44,12 @@ begins!(
     shiki_host_v2_tcp_close,
     shiki_host_v2_http_listen,
     shiki_host_v2_http_get,
+    shiki_host_v2_http_request,
     shiki_host_v2_dns_resolve,
     shiki_host_v2_udp_bind,
-    shiki_host_v2_sql_query_int
+    shiki_host_v2_sql_query_int,
+    shiki_host_v2_sql_transaction,
+    shiki_host_v2_sql_transaction_params
 );
 
 const NONE: Text = Text {
@@ -275,5 +284,181 @@ fn invalid_calls_return_a_status() {
     // A reply before the end of an operation is no reply.
     let pending = start(shiki_host_v2_tcp_connect, &[text(b"127.0.0.1:x")]);
     assert!(finish(pending).is_err());
+    assert_eq!(live(), (0, 0));
+}
+
+fn null_cell() -> Cell {
+    Cell {
+        kind: Cell::NULL,
+        reserved: 0,
+        number: 0,
+        real: 0.0,
+        text: NONE,
+    }
+}
+
+#[test]
+fn missing_outputs_are_refused_and_lose_nothing() {
+    let (_turn, peer, address) = granted();
+    let op = start(shiki_host_v2_tcp_connect, &[text(address.as_bytes())]);
+    let mut view = std::mem::MaybeUninit::<ReplyView>::uninit();
+    let mut error = NONE;
+    unsafe {
+        assert_eq!(shiki_host_v2_op_wait(op.0, 0, 0), OK);
+        for (out, error) in [
+            (null_mut(), &raw mut error),
+            (view.as_mut_ptr(), null_mut()),
+            (null_mut(), null_mut()),
+        ] {
+            assert_eq!(shiki_host_v2_op_reply(op.0, out, error), ARGUMENT);
+        }
+        let (mut cells, mut rows) = (null(), 0);
+        assert_eq!(shiki_host_v2_op_rows(op.0, null_mut(), &mut rows), ARGUMENT);
+        assert_eq!(
+            shiki_host_v2_op_rows(op.0, &mut cells, null_mut()),
+            ARGUMENT
+        );
+        assert_eq!(shiki_host_v2_op_rows(op.0, &mut cells, &mut rows), INVALID);
+        // The refused replies left the handle in the operation.
+        assert_eq!(live(), (1, 1));
+        type Policy = unsafe extern "C" fn(Text, Text, *mut Text) -> u32;
+        let policies: &[Policy] = &[
+            shiki_host_v2_net_policy,
+            shiki_host_v2_sql_policy,
+            #[cfg(feature = "tls")]
+            shiki_host_v2_tls_policy,
+            #[cfg(feature = "db")]
+            shiki_host_v2_db_policy,
+        ];
+        for policy in policies {
+            // Even one that fails has nowhere to say why.
+            assert_eq!(policy(raw(b"{"), raw(b"."), null_mut()), ARGUMENT);
+            for bad in [Text { len: 1, ..NONE }, huge(&[0])] {
+                assert_eq!(policy(bad, raw(b"."), &mut error), ARGUMENT);
+                assert_eq!(policy(raw(b"{}"), bad, &mut error), ARGUMENT);
+            }
+        }
+    }
+    drop(op);
+    drop(peer.accept().unwrap());
+    assert_eq!(live(), (0, 0));
+}
+
+/// More bytes than a Rust slice may have.
+fn huge(bytes: &[u8]) -> Text {
+    Text {
+        len: isize::MAX as u64 + 1,
+        ..raw(bytes)
+    }
+}
+
+#[test]
+fn impossible_pointers_and_lengths_are_refused() {
+    let (_turn, _, address) = granted();
+    let one = arg();
+    let most = |size: usize| isize::MAX as u64 / size as u64;
+    let mut op = null_mut();
+    for (args, count) in [
+        (null(), 1),
+        (&raw const one, most(size_of::<Arg>()) + 1),
+        (&raw const one, u64::MAX),
+        (std::ptr::without_provenance(1), 1),
+    ] {
+        let status = unsafe { shiki_host_v2_tcp_connect(0, null(), args, count, &mut op) };
+        assert_eq!(status, ARGUMENT, "{count}");
+        assert!(op.is_null());
+    }
+    let long = Arg {
+        text: huge(b"x"),
+        ..arg()
+    };
+    assert_eq!(
+        call(shiki_host_v2_tcp_connect, &[long]),
+        Err("expected bytes in 0..255".into())
+    );
+    let refused = Err("invalid host argument".to_owned());
+    let (name, cell) = (raw(b"x"), null_cell());
+    for (items, count) in [
+        (null(), 2),
+        (&raw const name, most(size_of::<Text>()) + 1),
+        (&raw const name, u64::MAX),
+    ] {
+        let headers = Arg {
+            items,
+            count,
+            ..arg()
+        };
+        let args = [
+            text(address.as_bytes()),
+            text(b"GET"),
+            text(b"/"),
+            headers,
+            arg(),
+        ];
+        assert_eq!(call(shiki_host_v2_http_request, &args), refused, "{count}");
+    }
+    for (cells, count) in [
+        (null(), 1),
+        (&raw const cell, most(size_of::<Cell>()) + 1),
+        (&raw const cell, u64::MAX),
+    ] {
+        let values = Arg {
+            cells,
+            count,
+            ..arg()
+        };
+        let args = [text(b"name"), values, text(b"Row")];
+        let made = call(shiki_host_v2_sql_transaction, &args);
+        assert_eq!(made, refused, "{count}");
+    }
+    assert_eq!(live(), (0, 0));
+}
+
+#[test]
+fn a_parameter_list_without_its_end_is_refused() {
+    let (_turn, _, _) = granted();
+    let end = Cell {
+        kind: Cell::END,
+        ..null_cell()
+    };
+    let run = |begin: Begin, cells: &[Cell]| {
+        let values = Arg {
+            cells: cells.as_ptr(),
+            count: cells.len() as u64,
+            number: 1,
+            ..arg()
+        };
+        call(begin, &[text(b"name"), values, text(b"Row")])
+    };
+    for begin in [
+        shiki_host_v2_sql_transaction as Begin,
+        shiki_host_v2_sql_transaction_params,
+    ] {
+        for cells in [&[null_cell()][..], &[null_cell(), end, null_cell()]] {
+            assert_eq!(run(begin, cells), Err("invalid SQL parameter list".into()));
+        }
+        // A complete one goes on to the grants.
+        let denied = run(begin, &[null_cell(), end]).unwrap_err();
+        assert!(denied.starts_with("permission denied: "), "{denied}");
+    }
+}
+
+#[test]
+fn an_invalid_target_connects_to_nobody() {
+    let (_turn, peer, address) = granted();
+    for path in ["/a b", "/\u{7f}", "/<>\\^`"] {
+        let args = [text(address.as_bytes()), text(path.as_bytes())];
+        let op = start(shiki_host_v2_http_get, &args);
+        // It failed before anyone waited.
+        let mut view = std::mem::MaybeUninit::<ReplyView>::uninit();
+        let mut error = NONE;
+        let status = unsafe { shiki_host_v2_op_reply(op.0, view.as_mut_ptr(), &mut error) };
+        assert_eq!(status, FAILED, "{path:?}");
+        assert_eq!(finish(op), Err("invalid uri character".into()), "{path:?}");
+    }
+    peer.set_nonblocking(true).unwrap();
+    let nobody = peer.accept().map(drop).unwrap_err();
+    peer.set_nonblocking(false).unwrap();
+    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(live(), (0, 0));
 }

@@ -266,6 +266,33 @@ fn tasks_unwind_and_refuse_opaque_messages() {
     assert!(Command::new(exe).status().unwrap().success());
 }
 
+/// Issue #590: a cleanup must not continue the operation its task waited for.
+#[cfg(unix)]
+#[test]
+fn a_cleanup_starts_its_own_network_operations() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("net_tasks");
+    let built = cc()
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "-I",
+            "../shiki-host-providers/include",
+            "tests/net_tasks.c",
+            "-pthread",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let run = Command::new(exe).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout.split(|&b| b == b'\n').count(), 6, "{run:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn tensor_kernels_preserve_values_and_diagnostics() {

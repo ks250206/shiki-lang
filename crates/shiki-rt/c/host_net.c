@@ -453,10 +453,14 @@ static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, 
     if (t) {
         task = t->id;
         cancel = &t->cancel;
-        op = t->op;
-        t->op = NULL;
         suspend = t->suspend && !t->cancelling;
         t->suspend = 0;
+        // Only the await that suspended continues its operation. A call of a
+        // cleanup starts its own, whatever the task was waiting for.
+        if (suspend) {
+            op = t->op;
+            t->op = NULL;
+        }
     }
 #endif
     if (!op) {

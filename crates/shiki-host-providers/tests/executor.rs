@@ -811,3 +811,123 @@ fn ownership_chains_are_refused_before_the_queue_changes() {
     assert_eq!(hold(b, a, 8), (8, "cyclic resource ownership".into()));
     s.close(&[a, b]);
 }
+
+/// Operations that wait on the I/O runtime (ADR 0349).
+#[cfg(feature = "net")]
+mod waits {
+    use super::*;
+    use shiki_host_providers::op::{Arg, Op, Text};
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+        ptr::{null, null_mut},
+        sync::OnceLock,
+    };
+
+    #[allow(improper_ctypes)]
+    unsafe extern "C" {
+        fn shiki_host_v2_net_policy(json: Text, base: Text, error: *mut Text) -> u32;
+        fn shiki_host_v2_op_wait(op: *mut Op, task: u64, suspend: u32) -> u32;
+        fn shiki_host_v2_op_drop(op: *mut Op);
+        fn shiki_host_v2_tcp_exchange(
+            task: u64,
+            cancel: *const AtomicU32,
+            args: *const Arg,
+            count: u64,
+            out: *mut *mut Op,
+        ) -> u32;
+    }
+    const CLOSED: u32 = 4;
+    const BUSY: u32 = 5;
+
+    fn raw(s: &str) -> Text {
+        Text {
+            data: s.as_ptr(),
+            len: s.len() as u64,
+        }
+    }
+
+    /// The peer of every operation. It answers only when a test does.
+    fn peer() -> &'static TcpListener {
+        static PEER: OnceLock<TcpListener> = OnceLock::new();
+        PEER.get_or_init(|| {
+            let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = peer.local_addr().unwrap();
+            let json = format!(r#"{{"network":["{address}"],"timeout_ms":60000}}"#);
+            let mut error = raw("");
+            let status = unsafe { shiki_host_v2_net_policy(raw(&json), raw("."), &mut error) };
+            assert_eq!(status, 0);
+            peer
+        })
+    }
+
+    fn exchange(task: u64, cancel: *const AtomicU32) -> *mut Op {
+        let address = peer().local_addr().unwrap().to_string();
+        let args = [address.as_str(), "x"].map(|s| Arg {
+            handle: 0,
+            number: 0,
+            text: raw(s),
+            items: null(),
+            cells: null(),
+            count: 0,
+        });
+        let mut op = null_mut();
+        let status = unsafe { shiki_host_v2_tcp_exchange(task, cancel, args.as_ptr(), 2, &mut op) };
+        assert_eq!(status, 0);
+        op
+    }
+
+    fn accept() -> TcpStream {
+        peer().accept().unwrap().0
+    }
+
+    /// The scheduler interrupts a waiting thread under its own lock. The
+    /// first wait of the task left an event behind, whose waker takes it.
+    #[test]
+    fn cancelling_a_synchronous_wait_does_not_deadlock() {
+        for workers in [1, 4] {
+            let s = session(workers);
+            for suspended in [false, true] {
+                let task = child(move |task, mode, cancel, _| {
+                    assert!(mode >= 0, "the wait itself is interrupted");
+                    let op = exchange(task, cancel);
+                    unsafe {
+                        if suspended {
+                            assert_eq!(shiki_host_v2_op_wait(op, task, 1), BUSY);
+                            assert_eq!(counters().waiters, 1);
+                        }
+                        assert_eq!(shiki_host_v2_op_wait(op, task, 0), CLOSED);
+                        shiki_host_v2_op_drop(op);
+                    }
+                    let c = counters();
+                    assert_eq!((c.waiters, c.handles), (0, 0));
+                    STOPPED
+                });
+                let result = group(&s, TIMEOUT, 1, 50 * MS, 0, &[task]);
+                assert_eq!(result, (4, 0, "timeout".into()));
+                drop(accept());
+            }
+            s.close(&[]);
+        }
+    }
+
+    /// The root task cannot suspend, so its thread waits, without an event.
+    #[test]
+    fn a_task_that_cannot_suspend_waits_without_an_event() {
+        let s = session(1);
+        let op = exchange(s.root, null());
+        let peer = std::thread::spawn(|| {
+            let mut other = accept();
+            std::thread::sleep(Duration::from_millis(50));
+            let c = counters();
+            other.write_all(b"y").unwrap();
+            (c.waiters, c.handles)
+        });
+        unsafe {
+            assert_eq!(shiki_host_v2_op_wait(op, s.root, 1), 0);
+            shiki_host_v2_op_drop(op);
+        }
+        assert_eq!(peer.join().unwrap(), (0, 0));
+        s.close(&[]);
+    }
+}

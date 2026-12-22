@@ -3168,6 +3168,7 @@ dependencies = [
 name = "shiki-host-providers"
 version = "0.9.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "futures-util",
  "getrandom 0.4.4",

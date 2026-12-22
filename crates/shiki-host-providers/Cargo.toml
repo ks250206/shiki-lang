@@ -21,7 +21,7 @@ net = ["dep:tokio", "dep:serde", "dep:serde_json", "dep:ipnet", "dep:rustls-pki-
 # Http over plain TCP.
 http = ["net", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 # Tcp.connect_tls and the policy's certificates.
-tls = ["net", "dep:tokio-rustls", "dep:webpki-roots"]
+tls = ["net", "dep:tokio-rustls", "dep:webpki-roots", "dep:aws-lc-rs"]
 # Https and HTTP/2 by ALPN.
 https = ["http", "tls"]
 # WebSocket, and its TLS operations together with `tls`.
@@ -43,6 +43,9 @@ hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
+# Not used directly. rustls enables `prebuilt-nasm` as well; naming it here
+# keeps a build on Windows free of NASM whatever rustls does.
+aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"], optional = true }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
 rusqlite = { version = "0.44", features = ["bundled", "hooks", "limits"], optional = true }

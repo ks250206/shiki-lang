@@ -239,6 +239,10 @@ fn query(args: &Args<'_>, op: &str, typed: bool) -> Result<Work> {
 fn transaction(args: &Args<'_>, typed: bool) -> Result<Work> {
     let schema = Schema::parse(args.text(2)?)?;
     let cells = args.cells(1)?;
+    // Each list ends with a sentinel, which is cut off below.
+    if cells.last().is_some_and(|c| c.kind != Cell::END) {
+        return Err("invalid SQL parameter list".into());
+    }
     let params = |statements: usize| -> Result<Vec<Vec<Sql>>> {
         let parts = cells.split_inclusive(|c| c.kind == Cell::END);
         let parts = parts.map(|part| &part[..part.len() - 1]);

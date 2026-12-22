@@ -216,8 +216,13 @@ fn fields(reply: &mut Reply, headers: &HeaderMap) {
     }
 }
 
+/// The target of `get`, refused before anything connects.
+pub fn target(path: &str) -> Result<Uri> {
+    Ok(path.parse()?)
+}
+
 /// The text of a successful GET (`Http.get`, `Https.get`).
-pub async fn get(stream: Box<dyn Transport>, host: String, path: String) -> Result<Reply> {
+pub async fn get(stream: Box<dyn Transport>, host: String, path: Uri) -> Result<Reply> {
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     // Ends with the operation, which may be cancelled.
@@ -459,6 +464,10 @@ impl Server {
         let mut stopping = self.shutdown.subscribe();
         loop {
             let mut until = deadline;
+            // Listen before looking: with several accepting tasks, requests
+            // that arrive in between would leave one permit for all of them.
+            let mut arrival = std::pin::pin!(self.queue.ready.notified());
+            arrival.as_mut().enable();
             if let Some(reply) = self.queued()? {
                 return Ok(reply);
             }
@@ -478,7 +487,7 @@ impl Server {
                 return Ok(Reply::unit());
             }
             tokio::select! {
-                _ = timeout_at(until, self.queue.ready.notified()) => {}
+                _ = timeout_at(until, arrival) => {}
                 _ = stopping.changed(), if !ending => {}
             }
         }
@@ -625,7 +634,7 @@ entries! {
         if !path.starts_with('/') {
             return Err("expected absolute path".into());
         }
-        let path = path.to_owned();
+        let path = self::target(path)?;
         later(async move {
             let stream = TcpStream::connect(target).await?;
             get(Box::new(stream), target.to_string(), path).await
@@ -719,4 +728,71 @@ entries! {
         let server = args.resource::<Server>(0)?;
         Ok(Work::Ready(Reply::number(server.event as i64)))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server() -> Server {
+        Server {
+            queue: Arc::default(),
+            stopped: AtomicBool::new(false),
+            shutdown: watch::channel(false).0,
+            hard: Arc::default(),
+            listening: watch::channel(true).1,
+            inflight: Arc::default(),
+            outstanding: Arc::default(),
+            driver: AsyncMutex::new(None),
+            event: 0,
+        }
+    }
+
+    /// Requests that arrive after several tasks saw an empty queue and
+    /// before they sleep wake each of them. The lock of the shutdown channel,
+    /// which `accept` reads in between, holds the tasks there.
+    #[test]
+    fn every_arrival_wakes_a_task_that_accepts() {
+        const TASKS: usize = 4;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(TASKS + 1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let server = Arc::new(server());
+        let mut tasks = JoinSet::new();
+        let mut replies = vec![];
+        server.shutdown.send_if_modified(|_| {
+            for _ in 0..TASKS {
+                let server = server.clone();
+                let accept = async move { server.accept().await.unwrap().some };
+                tasks.spawn_on(accept, runtime.handle());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            for _ in 0..TASKS {
+                let (reply, wait) = oneshot::channel();
+                assert!(server.queue.push(Pending {
+                    method: Method::GET,
+                    target: "/".parse().unwrap(),
+                    headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                    reply,
+                }));
+                replies.push(wait);
+            }
+            false
+        });
+        let accepted = runtime.block_on(async {
+            let mut accepted = 0;
+            let all = async {
+                while let Some(some) = tasks.join_next().await {
+                    accepted += usize::from(some.unwrap());
+                }
+            };
+            // `accept` itself gives up after a second.
+            let _ = timeout(Duration::from_millis(500), all).await;
+            accepted
+        });
+        assert_eq!(accepted, TASKS);
+    }
 }

@@ -9,7 +9,7 @@
 use crate::{
     ARGUMENT, BUSY, CLOSED, FAILED, INVALID, OK,
     exec::{Body, with},
-    guard,
+    guard, lent,
     slab::Slab,
 };
 use std::{
@@ -104,11 +104,9 @@ impl<'a> Args<'a> {
     }
     pub fn items(&self, i: usize) -> Result<Vec<&'a [u8]>> {
         let arg = self.at(i)?;
-        if arg.count == 0 {
-            return Ok(vec![]);
-        }
         // SAFETY: as in `bytes`.
-        unsafe { std::slice::from_raw_parts(arg.items, arg.count as usize) }
+        unsafe { lent(arg.items, arg.count) }
+            .ok_or("invalid host argument")?
             .iter()
             .map(|t| unsafe { view(t) }.ok_or_else(|| "missing host argument".into()))
             .collect()
@@ -116,11 +114,8 @@ impl<'a> Args<'a> {
     /// SQL parameters. Their texts are read with `text_of`.
     pub fn cells(&self, i: usize) -> Result<&'a [Cell]> {
         let arg = self.at(i)?;
-        if arg.count == 0 {
-            return Ok(&[]);
-        }
         // SAFETY: as in `bytes`.
-        Ok(unsafe { std::slice::from_raw_parts(arg.cells, arg.count as usize) })
+        Ok(unsafe { lent(arg.cells, arg.count) }.ok_or("invalid host argument")?)
     }
     pub fn text_of(&self, cell: &'a Cell) -> Result<&'a [u8]> {
         // SAFETY: as in `bytes`.
@@ -135,11 +130,8 @@ impl<'a> Args<'a> {
 /// # Safety
 /// `text` is readable for the lifetime the caller chooses.
 unsafe fn view<'a>(text: &Text) -> Option<&'a [u8]> {
-    if text.data.is_null() {
-        return (text.len == 0).then_some(&[]);
-    }
     // SAFETY: by this function's contract.
-    Some(unsafe { std::slice::from_raw_parts(text.data, text.len as usize) })
+    unsafe { lent(text.data, text.len) }
 }
 
 // ---- resources -----------------------------------------------------------
@@ -272,7 +264,8 @@ impl Work {
 }
 
 /// Wakes whoever waits for one operation: a parked task through its event,
-/// a waiting thread directly.
+/// a waiting thread directly. An event takes the scheduler's lock, so this
+/// waker belongs to the I/O runtime only.
 #[derive(Default)]
 struct Signal {
     fired: AtomicBool,
@@ -280,15 +273,33 @@ struct Signal {
     thread: OnceLock<Thread>,
 }
 
+impl Signal {
+    fn unpark(&self) {
+        self.fired.store(true, SeqCst);
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
+/// Interrupts the thread that waits for an operation. The scheduler calls it
+/// while it holds its lock, so it never touches an event.
+#[cfg(feature = "net")]
+struct Interrupt(Arc<Signal>);
+
+#[cfg(feature = "net")]
+impl Wake for Interrupt {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
 impl Wake for Signal {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.fired.store(true, SeqCst);
-        if let Some(thread) = self.thread.get() {
-            thread.unpark();
-        }
+        self.unpark();
         let event = self.event.load(SeqCst);
         if event != 0 {
             with(|state| state.notify(event));
@@ -345,6 +356,44 @@ impl Op {
         }
     }
 
+    /// Register `task` for the end of this operation, unless it cannot
+    /// suspend. Only then is there an event.
+    #[cfg(feature = "net")]
+    fn park(&mut self, task: u64) -> bool {
+        with(|state| {
+            let event = match self.event {
+                0 => state.insert(Body::Event {
+                    signalled: false,
+                    scopes: vec![],
+                    io: true,
+                }),
+                event => event,
+            };
+            let parked = state.park(task, &[event]).is_ok();
+            if parked {
+                self.event = event;
+                self.signal.event.store(event, SeqCst);
+            } else if self.event == 0 {
+                state.release(event);
+            }
+            parked
+        })
+    }
+
+    /// Release the event. `task` then has nothing registered on it.
+    fn forget(&mut self, task: Option<u64>) {
+        let event = std::mem::take(&mut self.event);
+        if event != 0 {
+            self.signal.event.store(0, SeqCst);
+            with(|state| {
+                if let Some(task) = task {
+                    state.unpark(task);
+                }
+                state.release(event)
+            });
+        }
+    }
+
     #[cfg(feature = "net")]
     fn wait(&mut self, task: u64, suspend: bool) -> u32 {
         if self.work.is_none() {
@@ -360,28 +409,18 @@ impl Op {
         if self.poll(&waker) {
             return OK;
         }
-        if suspend {
-            if self.event == 0 {
-                self.event = with(|state| {
-                    state.insert(Body::Event {
-                        signalled: false,
-                        scopes: vec![],
-                        io: true,
-                    })
-                });
-                self.signal.event.store(self.event, SeqCst);
+        if suspend && self.park(task) {
+            // A wake before the registration found no waiter.
+            if self.signal.fired.load(SeqCst) {
+                with(|state| state.notify(self.event));
             }
-            if with(|state| state.park(task, &[self.event])).is_ok() {
-                // A wake before the registration found no waiter.
-                if self.signal.fired.load(SeqCst) {
-                    with(|state| state.notify(self.event));
-                }
-                return BUSY;
-            }
+            return BUSY;
         }
-        // A synchronous call, or the root task: this thread waits.
+        // A synchronous call, or the root task: this thread waits. The task
+        // no longer listens to an event that an earlier wait left behind.
+        self.forget(Some(task));
         let _ = self.signal.thread.set(std::thread::current());
-        let _waiting = Waiting::new(task, waker.clone());
+        let _waiting = Waiting::new(task, Waker::from(Arc::new(Interrupt(self.signal.clone()))));
         loop {
             while !self.signal.fired.swap(false, SeqCst) {
                 if with(|state| state.cancelled(task)) {
@@ -407,10 +446,7 @@ impl Drop for Op {
             let _entered = ENTER.get().map(|enter| enter());
             drop(work);
         }
-        if self.event != 0 {
-            self.signal.event.store(0, SeqCst);
-            with(|state| state.release(self.event));
-        }
+        self.forget(None);
         LIVE.fetch_sub(1, SeqCst);
     }
 }
@@ -448,14 +484,12 @@ pub unsafe fn start(
     begin: impl FnOnce(&Args<'_>) -> Result<Work>,
 ) -> u32 {
     guard(|| {
-        if out.is_null() || args.is_null() && count != 0 {
+        if out.is_null() {
             return ARGUMENT;
         }
-        let args = if count == 0 {
-            &[]
-        } else {
-            // SAFETY: by this function's contract.
-            unsafe { std::slice::from_raw_parts(args, count as usize) }
+        // SAFETY: by this function's contract.
+        let Some(args) = (unsafe { lent(args, count) }) else {
+            return ARGUMENT;
         };
         let op = Op::new(begin(&Args {
             task,
@@ -519,6 +553,10 @@ pub unsafe extern "C" fn shiki_host_v2_op_reply(
     error: *mut Text,
 ) -> u32 {
     guard(|| {
+        // Before the reply gives up its handle.
+        if out.is_null() || error.is_null() {
+            return ARGUMENT;
+        }
         // SAFETY: by this function's contract.
         let Some(op) = (unsafe { op.as_mut() }).filter(|op| op.work.is_none()) else {
             return INVALID;
@@ -578,6 +616,9 @@ pub unsafe extern "C" fn shiki_host_v2_op_rows(
     rows: *mut u64,
 ) -> u32 {
     guard(|| {
+        if cells.is_null() || rows.is_null() {
+            return ARGUMENT;
+        }
         // SAFETY: by this function's contract.
         let reply = unsafe { op.as_ref() }.and_then(|op| op.result.as_ref().ok());
         let Some(found) = reply.and_then(|r| r.rows.as_ref()) else {
@@ -645,6 +686,9 @@ pub unsafe fn document<T: serde::de::DeserializeOwned>(
     accept: impl FnOnce(T, &std::path::Path) -> Result<()>,
 ) -> u32 {
     guard(|| {
+        if error.is_null() {
+            return ARGUMENT;
+        }
         // SAFETY: by this function's contract.
         let texts = unsafe { (view(&json), view(&base)) };
         let (Some(json), Some(base)) = texts else {

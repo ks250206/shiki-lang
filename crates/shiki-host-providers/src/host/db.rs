@@ -20,7 +20,7 @@ use common::*;
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -192,6 +192,18 @@ struct Transaction {
     state: Mutex<State>,
 }
 
+impl Transaction {
+    /// One statement at a time. Waiting here for another task would hold the
+    /// thread and ignore a cancellation.
+    fn lock(&self) -> Result<MutexGuard<'_, State>> {
+        match self.state.try_lock() {
+            Ok(state) => Ok(state),
+            Err(TryLockError::Poisoned(state)) => Ok(state.into_inner()),
+            Err(TryLockError::WouldBlock) => Err("transaction busy".into()),
+        }
+    }
+}
+
 enum State {
     Live(Box<dyn Session>),
     Failed,
@@ -216,10 +228,7 @@ fn begin(args: &Args<'_>) -> Result<Work> {
 
 fn inside(args: &Args<'_>, op: &str) -> Result<Work> {
     let transaction = args.resource::<Transaction>(0)?;
-    let mut state = transaction
-        .state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut state = transaction.lock()?;
     let State::Live(session) = &mut *state else {
         return Err(closed(&state));
     };
@@ -239,10 +248,7 @@ fn inside(args: &Args<'_>, op: &str) -> Result<Work> {
 
 fn finish(args: &Args<'_>, commit: bool) -> Result<Work> {
     let transaction = args.resource::<Transaction>(0)?;
-    let mut state = transaction
-        .state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut state = transaction.lock()?;
     let State::Live(session) = &mut *state else {
         return Err(closed(&state));
     };
@@ -272,5 +278,25 @@ pub unsafe extern "C" fn shiki_host_v2_db_policy(json: Text, base: Text, error: 
             grants.try_for_each(|g| g.resolve(base))?;
             POLICY.set(policy).map_err(|_| "policy already set".into())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transaction_in_use_is_busy() {
+        let json = r#"{"driver":"sqlite","path":"unused.db","statements":{}}"#;
+        let grant: &'static Grant = Box::leak(Box::new(serde_json::from_str(json).unwrap()));
+        let transaction = Transaction {
+            driver: grant.driver(),
+            state: Mutex::new(State::Done),
+        };
+        let used = transaction.lock().unwrap();
+        let other = transaction.lock().map(drop).map_err(|e| e.to_string());
+        assert_eq!(other, Err("transaction busy".into()));
+        drop(used);
+        assert!(transaction.lock().is_ok());
     }
 }

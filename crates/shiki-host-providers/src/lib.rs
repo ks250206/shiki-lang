@@ -87,6 +87,24 @@ fn guard(call: impl FnOnce() -> u32) -> u32 {
     catch_unwind(AssertUnwindSafe(call)).unwrap_or(INVALID)
 }
 
+/// The entries a caller lends, or None for a pointer or a length that no
+/// Rust slice can have.
+///
+/// # Safety
+/// `data[0..count]` is readable for the lifetime the caller chooses, unless
+/// `data` is null.
+unsafe fn lent<'a, T>(data: *const T, count: u64) -> Option<&'a [T]> {
+    if count == 0 {
+        return Some(&[]);
+    }
+    let count = usize::try_from(count).ok()?;
+    if data.is_null() || !data.is_aligned() || count > isize::MAX as usize / size_of::<T>() {
+        return None;
+    }
+    // SAFETY: by this function's contract and the checks above.
+    Some(unsafe { std::slice::from_raw_parts(data, count) })
+}
+
 /// # Safety
 /// `out` is null or valid for one write.
 unsafe fn put<T>(out: *mut T, value: T) {
@@ -109,15 +127,11 @@ unsafe fn fail(error: *mut *const c_char, text: &'static CStr) -> u32 {
 unsafe fn offer(item: *const ItemArg) -> Option<Offer> {
     // SAFETY: by this function's contract.
     let item = unsafe { item.as_ref() }?;
-    let edges = if item.edge_count == 0 {
-        vec![]
-    } else {
-        // SAFETY: by this function's contract.
-        unsafe { std::slice::from_raw_parts(item.edges, item.edge_count as usize) }
-            .iter()
-            .map(|e| (e.handle, e.depth))
-            .collect()
-    };
+    // SAFETY: by this function's contract.
+    let edges = unsafe { lent(item.edges, item.edge_count) }?
+        .iter()
+        .map(|e| (e.handle, e.depth))
+        .collect();
     Some(Offer {
         data: item.data,
         cost: item.cost,
@@ -324,7 +338,9 @@ pub unsafe extern "C" fn shiki_host_v2_task_write(task: u64, data: *const u8, le
             return OK;
         }
         // SAFETY: by this function's contract.
-        let text = unsafe { std::slice::from_raw_parts(data, len as usize) };
+        let Some(text) = (unsafe { lent(data, len) }) else {
+            return ARGUMENT;
+        };
         if with(|state| state.write(task, text)) && drain() {
             OK
         } else {
@@ -435,7 +451,10 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
             return unsafe { fail(error, c"expected 1..32 channels") };
         }
         // SAFETY: by this function's contract.
-        let handles = unsafe { std::slice::from_raw_parts(handles, count as usize) }.to_vec();
+        let Some(handles) = (unsafe { lent(handles, count) }) else {
+            return ARGUMENT;
+        };
+        let handles = handles.to_vec();
         let start = start.rem_euclid(count as i64) as usize;
         let result = attempt(task, wait, |state| {
             for offset in 0..handles.len() {

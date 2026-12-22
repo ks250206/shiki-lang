@@ -7,7 +7,7 @@ use crate::{
 use futures_util::{SinkExt, StreamExt};
 use std::{
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, OnceLock},
 };
 use tokio::{
@@ -127,6 +127,11 @@ fn open(work: impl Future<Output = Result<Socket>> + Send + 'static) -> Result<W
     })
 }
 
+/// As for HTTP clients: a dual-stack listener sees ::ffff:127.0.0.1.
+fn local(peer: IpAddr) -> bool {
+    peer.to_canonical().is_loopback()
+}
+
 /// A listener for exactly one local peer.
 fn accept(
     args: &Args<'_>,
@@ -144,7 +149,7 @@ fn accept(
         let listener = TcpListener::bind(address).await?;
         let (socket, peer) = listener.accept().await?;
         drop(listener);
-        if !peer.ip().is_loopback() {
+        if !local(peer.ip()) {
             return Err(denied());
         }
         server(handshake(socket).await?, &path).await
@@ -316,5 +321,21 @@ mod secure {
                 })
             }))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_mapped_loopback_peer_is_local() {
+        for (peer, local) in [
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:192.0.2.1", false),
+            ("192.0.2.1", false),
+        ] {
+            assert_eq!(super::local(peer.parse().unwrap()), local, "{peer}");
+        }
     }
 }

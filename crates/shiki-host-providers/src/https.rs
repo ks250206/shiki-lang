@@ -1,7 +1,9 @@
 //! `Https`: the HTTP of `http.rs` over TLS, with HTTP/2 by ALPN.
 use crate::{
     host::{LIMIT, network::policy},
-    http::{Body, Boxed, Client, Link, Secure, Sender, answer, get, listen, outgoing, serve},
+    http::{
+        Body, Boxed, Client, Link, Secure, Sender, answer, get, listen, outgoing, serve, target,
+    },
     net::later,
     op::{Args, Error, Reply, Result, entries},
     tls::{Endpoint, acceptor},
@@ -96,7 +98,7 @@ entries! {
         if !path.starts_with('/') || path.len() > LIMIT {
             return Err("invalid HTTPS path".into());
         }
-        let path = path.to_owned();
+        let path = target(path)?;
         later(async move { get(Box::new(endpoint.connect().await?), authority, path).await })
     };
     shiki_host_v2_https_request => |args| {

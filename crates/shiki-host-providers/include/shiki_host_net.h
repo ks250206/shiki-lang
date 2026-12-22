@@ -13,7 +13,8 @@ extern "C" {
  * then belongs to the calling task: `op_wait` it, read `op_reply`, `op_drop`
  * it exactly once. Dropping a pending operation cancels it and frees its
  * buffers before the call returns. Policy checks happen in `begin`, before
- * any I/O. */
+ * any I/O. Every output is required: a null one returns ARGUMENT, as does an
+ * impossible `args`, and nothing starts or is lost. */
 typedef struct { const uint8_t *data; uint64_t len; } ShikiHostV2Text;
 
 /* A typed SQL value: a parameter, or one cell of a row. */

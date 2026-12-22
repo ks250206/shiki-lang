@@ -248,11 +248,21 @@ uint32_t begin(uint64_t task, const uint32_t *cancel,
   its registration and its buffers are gone when it returns. No late
   completion exists, so the ticket protocol above is not needed here.
   `Task.timeout`, a lost `select` and a cancelled parent all take this path.
+* The runtime drops the pending operation at the moment a cancellation takes
+  effect, before `defer` and `errdefer` run. A cleanup starts its own
+  operations: only the `await` that suspended continues the pending one.
+* The event of a parked operation exists only while its task can suspend. The
+  scheduler interrupts a waiting thread while it holds its lock, so that waker
+  only unparks the thread and never takes the lock again.
 * A reply stays in provider memory until `op_drop`. The adapter copies it once
   into Shiki values. A result handle becomes the caller's in `op_reply` only.
   Dropping an unread reply releases it.
 * Every entry point runs inside `catch_unwind`. A panic becomes a status code
   and the text of an `Err`, and never unwinds through C.
+* A missing output, or an argument array that is null, misaligned or longer
+  than `isize::MAX` bytes, returns ARGUMENT and starts nothing. The same
+  defect in the `items` or `cells` of an argument, or in a text, fails the
+  operation. `op_reply` checks its outputs before it gives up the handle.
 
 A program that links these operations ignores `SIGPIPE` from its start, as the
 interpreter does. hyper writes with `writev`, which cannot suppress the signal,
@@ -281,7 +291,9 @@ reach no other resource.
 
 The archive needs `-ldl -lpthread -lm` on Linux, libSystem on macOS and the
 libraries of ADR 0313 on Windows. SQLite, aws-lc and the trust roots are part of
-the archive. No feature needs an OpenSSL or SQLite of the system.
+the archive. No feature needs an OpenSSL or SQLite of the system. `tls` names
+aws-lc-rs only for its feature `prebuilt-nasm`, which rustls enables too, so
+that a build of this crate on Windows never depends on NASM.
 
 ### Policy and limits
 
@@ -395,11 +407,18 @@ generator.
   program with the interpreter under one policy, with one and four workers and
   under ASan and UBSan, and requires every counter to return to zero. It covers
   every operation, directly or through `std.web`, 21 denials without a grant,
-  faulty peers, a loopback PostgreSQL server, the four TechEmpower
+  faulty peers, cleanups of cancelled waits, a loopback PostgreSQL server, the
+  four TechEmpower
   endpoints with a silent client, a disconnect and a database error, and the
   symbols and sizes above.
 * [host.rs](../crates/shiki-host-providers/tests/host.rs) calls the C ABI
-  directly: grants, a dropped wait, stale handles and invalid calls.
+  directly: grants, a dropped wait, stale handles, missing outputs, impossible
+  pointers and lengths, and targets that are refused before a connection.
+* [executor.rs](../crates/shiki-host-providers/tests/executor.rs) cancels a
+  task whose thread waits for an operation, also after it had suspended.
+* [net_tasks.c](../crates/shiki-rt/tests/net_tasks.c) cancels a task at each
+  point around its wait, under a scripted provider, and requires its cleanups
+  to run their own operations.
 * The socket programs and the server with 8 lanes were run by hand under
   ThreadSanitizer with an instrumented Rust standard library, without TLS and
   `Db`. One report is suppressed (`RegistrationSet::allocate`): tokio hands a
