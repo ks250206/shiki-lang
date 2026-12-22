@@ -212,6 +212,10 @@ name = "wasmgc"
 path = "tests/wasmgc.rs"
 
 [[test]]
+name = "wasm_provider_contract"
+path = "tests/wasm_provider_contract.rs"
+
+[[test]]
 name = "selfhost_lower"
 path = "tests/selfhost_lower.rs"
 

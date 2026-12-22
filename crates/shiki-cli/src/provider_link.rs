@@ -362,6 +362,23 @@ fn random_bridge(index: u32) -> enc::Function {
 }
 
 #[test]
+fn link_without_provider_import_returns_guest_unchanged() {
+    let mut module = enc::Module::new();
+    let mut types = enc::TypeSection::new();
+    types.ty().function([], []);
+    let mut functions = enc::FunctionSection::new();
+    functions.function(0);
+    let mut code = enc::CodeSection::new();
+    let mut body = enc::Function::new([]);
+    body.instruction(&enc::Instruction::End);
+    code.function(&body);
+    module.section(&types).section(&functions).section(&code);
+    let guest = module.finish();
+    let linked = link(guest.clone(), || panic!("reactor must not be read")).unwrap();
+    assert_eq!(linked, guest);
+}
+
+#[test]
 fn provider_name_in_custom_section_is_not_an_import() {
     let mut module = enc::Module::new();
     module.section(&enc::CustomSection {

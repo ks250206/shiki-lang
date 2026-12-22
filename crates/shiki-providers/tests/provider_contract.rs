@@ -1,0 +1,429 @@
+//! ADR 0313 / ADR 0357: the compute provider boundary contract.
+//! Exercises empty inputs, maximum sizes, invalid inputs, provider-side
+//! errors, and release of every successful result through the C ABI.
+use shiki_providers::{
+    Buffer, Input, SHIKI_PROVIDER_ABI_VERSION, shiki_provider_v1_abi_version,
+    shiki_provider_v1_binary, shiki_provider_v1_calendar, shiki_provider_v1_compress,
+    shiki_provider_v1_crypto, shiki_provider_v1_exact, shiki_provider_v1_formats,
+    shiki_provider_v1_free, shiki_provider_v1_pattern, shiki_provider_v1_raster,
+    shiki_provider_v1_science,
+};
+use std::{ptr, slice};
+
+type Provider = unsafe extern "C" fn(*const Input, usize, *mut Buffer) -> u32;
+
+/// Call one provider with borrow arguments. Empty arguments are passed as
+/// `(NULL, 0)` to cover the documented zero-length representation. Copies and
+/// releases a successful result and verifies the release resets `out`.
+fn call_with(provider: Provider, args: &[&[u8]], null_empty: bool) -> (u32, Vec<u8>) {
+    let inputs: Vec<Input> = args
+        .iter()
+        .map(|arg| Input {
+            data: if arg.is_empty() && null_empty {
+                ptr::null()
+            } else {
+                arg.as_ptr()
+            },
+            len: arg.len(),
+        })
+        .collect();
+    let inputs_ptr = if inputs.is_empty() {
+        ptr::null()
+    } else {
+        inputs.as_ptr()
+    };
+    let mut out = Buffer {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    let status = unsafe { provider(inputs_ptr, inputs.len(), &mut out) };
+    if status != 0 {
+        assert!(out.data.is_null() && out.len == 0, "error left output");
+        return (status, Vec::new());
+    }
+    if out.len == 0 {
+        assert!(out.data.is_null(), "empty result must be (NULL, 0)");
+        unsafe { shiki_provider_v1_free(&mut out) };
+        assert!(out.data.is_null() && out.len == 0);
+        return (0, Vec::new());
+    }
+    assert!(!out.data.is_null(), "nonempty result needs data");
+    let bytes = unsafe { slice::from_raw_parts(out.data, out.len) }.to_vec();
+    unsafe { shiki_provider_v1_free(&mut out) };
+    assert!(out.data.is_null() && out.len == 0);
+    (0, bytes)
+}
+
+fn call(provider: Provider, args: &[&[u8]]) -> (u32, Vec<u8>) {
+    call_with(provider, args, true)
+}
+
+fn ok(provider: Provider, args: &[&[u8]]) -> Vec<u8> {
+    let (status, bytes) = call(provider, args);
+    assert_eq!(status, 0, "unexpected provider error for {args:?}");
+    bytes
+}
+
+fn err(provider: Provider, args: &[&[u8]]) {
+    let (status, bytes) = call(provider, args);
+    assert_eq!(status, 1, "expected provider error for {args:?}");
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn abi_and_empty_inputs() {
+    assert_eq!(shiki_provider_v1_abi_version(), SHIKI_PROVIDER_ABI_VERSION);
+    assert_eq!(SHIKI_PROVIDER_ABI_VERSION, 1);
+
+    // Zero-length output: a successful provider call returns (NULL, 0).
+    let (status, escaped) = call(shiki_provider_v1_pattern, &[b"escape", b""]);
+    assert_eq!(status, 0);
+    assert!(escaped.is_empty());
+    let (status, copied) = call(shiki_provider_v1_binary, &[b"decode", b"base64", b""]);
+    assert_eq!(status, 0);
+    assert!(copied.is_empty());
+    let (status, encoded) = call(shiki_provider_v1_binary, &[b"encode", b"base64", b""]);
+    assert_eq!(status, 0);
+    assert!(encoded.is_empty());
+
+    // Zero-length input fields through the non-dense array path.
+    let digest = ok(shiki_provider_v1_crypto, &[b"sha256", b""]);
+    assert_eq!(
+        digest,
+        [
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+            0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+            0x78, 0x52, 0xb8, 0x55,
+        ]
+    );
+    let tag = ok(shiki_provider_v1_crypto, &[b"hmac_sha256", b"\x01", b""]);
+    assert_eq!(tag.len(), 32);
+    let (status, plain) = call(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_seal", &[0u8; 32], &[0u8; 12], b"", b""],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(plain.len(), 16); // empty plaintext leaves only the GCM tag
+
+    let (status, compressed) = call(shiki_provider_v1_compress, &[b"gzip_compress", b""]);
+    assert_eq!(status, 0);
+    assert!(!compressed.is_empty());
+    let (status, unpacked) = call(
+        shiki_provider_v1_compress,
+        &[b"gzip_decompress", &compressed, b"1"],
+    );
+    assert_eq!(status, 0);
+    assert!(unpacked.is_empty());
+
+    assert!(!ok(shiki_provider_v1_exact, &[b"parse", b"bigint", b"0"]).is_empty());
+    assert_eq!(
+        ok(shiki_provider_v1_exact, &[b"add", b"bigint", b"0", b"0"]),
+        b"0"
+    );
+    assert_eq!(
+        ok(shiki_provider_v1_calendar, &[b"format", b"0"]),
+        b"1970-01-01T00:00:00Z"
+    );
+    assert!(!ok(shiki_provider_v1_formats, &[b"decode_yaml", b""]).is_empty());
+    assert!(
+        !ok(
+            shiki_provider_v1_science,
+            &[b"SciFormat.pack", b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"]
+        )
+        .is_empty()
+    );
+
+    // A non-null dangling pointer with length zero is also a valid empty field.
+    let mut args = [Input {
+        data: [].as_ptr(),
+        len: 0,
+    }];
+    let mut out = Buffer {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    let status = unsafe { shiki_provider_v1_pattern(args.as_mut_ptr(), 1, &mut out) };
+    // `escape` with zero fields is an arity error; only the descriptor form matters.
+    assert_eq!(status, 1);
+    assert!(out.data.is_null() && out.len == 0);
+}
+
+#[test]
+fn round_trips_and_boundaries() {
+    // binary: both operation directions and invalid bytes.
+    assert_eq!(
+        ok(shiki_provider_v1_binary, &[b"decode", b"base64", b"hello"]),
+        b"aGVsbG8="
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_binary,
+            &[b"encode", b"base64", b"aGVsbG8="]
+        ),
+        b"hello"
+    );
+    err(shiki_provider_v1_binary, &[b"encode", b"base64", b"???"]);
+    err(shiki_provider_v1_binary, &[b"decode", b"utf-8", &[0xff]]);
+    err(
+        shiki_provider_v1_binary,
+        &[b"encode", b"latin1-strict", "Ā".as_bytes()],
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_binary,
+            &[b"encode", b"windows-1252", "€".as_bytes()]
+        ),
+        [0x80]
+    );
+
+    // pattern: empty regex and empty subject, matching, invalid syntax, replacements.
+    assert_eq!(ok(shiki_provider_v1_pattern, &[b"is_match", b"", b""]), [1]);
+    assert_eq!(
+        ok(shiki_provider_v1_pattern, &[b"find", b"(a)", b"ba"]),
+        b"[1,2]"
+    );
+    err(shiki_provider_v1_pattern, &[b"is_match", b"[", b"x"]);
+    err(shiki_provider_v1_pattern, &[b"escape", b"\xff"]);
+    err(
+        shiki_provider_v1_pattern,
+        &[b"is_match", &[b'a'; 1025], b""],
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_pattern,
+            &[b"replace_all", b"a", b"banana", b"o"]
+        ),
+        b"bonono"
+    );
+
+    // crypto: empty key is validated, round-trips and tag failures.
+    err(shiki_provider_v1_crypto, &[b"hmac_sha256", b"", b""]);
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"hmac_sha256_verify", b"\x01", b"", &[0u8; 32]]
+        ),
+        [0]
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hmac_sha256_verify", b"\x01", b"", &[0u8; 31]],
+    );
+    let key = [7u8; 32];
+    let nonce = [3u8; 12];
+    let sealed = ok(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_seal", &key, &nonce, b"aad", b"message"],
+    );
+    let opened = ok(
+        shiki_provider_v1_crypto,
+        &[b"aes256gcm_open", &key, &nonce, b"aad", &sealed],
+    );
+    assert_eq!(opened, b"message");
+    err(
+        shiki_provider_v1_crypto,
+        &[
+            b"aes256gcm_open",
+            &key,
+            &nonce,
+            b"aad",
+            &sealed[..sealed.len() - 1],
+        ],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hkdf_sha256", b"\x01", b"", b"", b"0"],
+    );
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hkdf_sha256", b"\x01", b"", b"", b"8161"],
+    );
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"hkdf_sha256", b"\x01", b"", b"", b"1"]
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        ok(shiki_provider_v1_crypto, &[b"ed25519_public", &[7u8; 32]]).len(),
+        32
+    );
+    err(shiki_provider_v1_crypto, &[b"ed25519_public", &[7u8; 31]]);
+    let mut max_message = vec![0u8; 65_536];
+    assert_eq!(
+        ok(
+            shiki_provider_v1_crypto,
+            &[b"hmac_sha256", b"\x01", &max_message]
+        )
+        .len(),
+        32
+    );
+    max_message.push(0);
+    err(
+        shiki_provider_v1_crypto,
+        &[b"hmac_sha256", b"\x01", &max_message],
+    );
+
+    // exact: one-MiB argument boundary in both directions.
+    let mut max = vec![b'0'; 1 << 20];
+    assert_eq!(
+        ok(shiki_provider_v1_exact, &[b"parse", b"bigint", &max]),
+        b"0"
+    );
+    max.push(b'0');
+    err(shiki_provider_v1_exact, &[b"parse", b"bigint", &max]);
+    err(shiki_provider_v1_exact, &[b"div", b"bigint", b"1", b"0"]);
+    err(shiki_provider_v1_exact, &[b"parse", b"decimal", b"1."]);
+    assert_eq!(
+        ok(
+            shiki_provider_v1_exact,
+            &[b"to_decimal", b"rational", b"1/8", b"2", b"half_even"]
+        ),
+        b"0.12"
+    );
+
+    // formats: four-MiB generic input boundary, schema packet errors.
+    let mut json = vec![b'x'; (4 << 20) - 2];
+    json.insert(0, b'"');
+    json.push(b'"');
+    let parsed = ok(shiki_provider_v1_formats, &[b"parse", b"json", &json]);
+    assert_eq!(parsed.len(), json.len());
+    let mut too_big = json;
+    too_big.push(b'x');
+    err(shiki_provider_v1_formats, &[b"parse", b"json", &too_big]);
+    let (status, packet) = call(shiki_provider_v1_formats, &[b"decode_toml", b"a = nan\n"]);
+    assert_eq!(status, 0);
+    assert_eq!(packet[0], 1);
+    assert_eq!(&packet[1..], b"TOML: non-finite number");
+    let (status, packet) = call(shiki_provider_v1_formats, &[b"decode_toml", &[0xff]]);
+    assert_eq!(status, 0);
+    assert_eq!(packet[0], 1);
+    assert_eq!(&packet[1..], b"TOML: invalid UTF-8");
+
+    // compress: gzip round trip and output-limit boundary.
+    let gz = ok(shiki_provider_v1_compress, &[b"gzip_compress", b"a"]);
+    err(shiki_provider_v1_compress, &[b"gzip_decompress", &gz, b"0"]);
+    assert_eq!(
+        ok(shiki_provider_v1_compress, &[b"gzip_decompress", &gz, b"1"]),
+        b"a"
+    );
+    err(
+        shiki_provider_v1_compress,
+        &[b"gzip_decompress", &[1, 2, 3], b"1"],
+    );
+
+    // raster: one-pixel png round trip and dimension bounds.
+    let png = ok(shiki_provider_v1_raster, &[b"png", b"1", b"1", &[1, 2, 3]]);
+    assert_eq!(ok(shiki_provider_v1_raster, &[b"dimensions", &png]), b"1 1");
+    assert_eq!(
+        ok(shiki_provider_v1_raster, &[b"decode", &png]),
+        [1, 2, 3, 255]
+    );
+    let wide_pixels = vec![0u8; 16_384 * 3];
+    let wide = ok(
+        shiki_provider_v1_raster,
+        &[b"png", b"16384", b"1", &wide_pixels],
+    );
+    assert_eq!(
+        ok(shiki_provider_v1_raster, &[b"dimensions", &wide]),
+        b"16384 1"
+    );
+    err(shiki_provider_v1_raster, &[b"png", b"16385", b"1", &[]]);
+    err(shiki_provider_v1_raster, &[b"png", b"1", b"1", &[1, 2]]);
+    err(
+        shiki_provider_v1_raster,
+        &[b"jpeg", b"1", b"1", &[1, 2, 3], b"0"],
+    );
+    err(shiki_provider_v1_raster, &[b"dimensions", &[]]);
+
+    // calendar and science malformed/rejected inputs are status errors, not traps.
+    err(shiki_provider_v1_calendar, &[b"parse", b""]);
+    err(shiki_provider_v1_calendar, &[b"format", b"253402300800000"]);
+    err(shiki_provider_v1_calendar, &[b"zone", b"No/Such_Zone"]);
+    err(shiki_provider_v1_science, &[b"SciFormat.pack", b""]);
+    err(shiki_provider_v1_science, &[b"Unknown.op", b""]);
+}
+
+#[test]
+fn descriptor_validation() {
+    let mut out = Buffer {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    let input = Input {
+        data: b"sha256".as_ptr(),
+        len: 6,
+    };
+    // Null output descriptor and invalid counts.
+    assert_eq!(
+        unsafe { shiki_provider_v1_crypto(&input, 1, ptr::null_mut()) },
+        1
+    );
+    assert_eq!(
+        unsafe { shiki_provider_v1_crypto(ptr::null(), 1, &mut out) },
+        1
+    );
+    assert!(out.data.is_null() && out.len == 0);
+    assert_eq!(unsafe { shiki_provider_v1_crypto(&input, 0, &mut out) }, 1);
+    let nine = std::array::from_fn::<_, 9, _>(|_| Input {
+        data: input.data,
+        len: input.len,
+    });
+    assert_eq!(
+        unsafe { shiki_provider_v1_crypto(nine.as_ptr(), 9, &mut out) },
+        1
+    );
+    assert!(out.data.is_null() && out.len == 0);
+
+    // Nonempty len with a null data pointer is rejected before any read.
+    let null_nonempty = Input {
+        data: ptr::null(),
+        len: 1,
+    };
+    assert_eq!(
+        unsafe { shiki_provider_v1_crypto(&null_nonempty, 1, &mut out) },
+        1
+    );
+    let huge = Input {
+        data: ptr::null(),
+        len: usize::MAX,
+    };
+    assert_eq!(unsafe { shiki_provider_v1_crypto(&huge, 1, &mut out) }, 1);
+
+    // Invalid UTF-8 operation name, unknown operation, and wrong arity.
+    let invalid_utf8 = Input {
+        data: [0xff].as_ptr(),
+        len: 1,
+    };
+    assert_eq!(
+        unsafe { shiki_provider_v1_crypto(&invalid_utf8, 1, &mut out) },
+        1
+    );
+    let unknown = Input {
+        data: b"nope".as_ptr(),
+        len: 4,
+    };
+    assert_eq!(
+        unsafe { shiki_provider_v1_crypto(&unknown, 1, &mut out) },
+        1
+    );
+    assert_eq!(
+        unsafe { shiki_provider_v1_crypto(&input, 1, &mut out) },
+        1 // sha256 needs its message
+    );
+    assert!(out.data.is_null() && out.len == 0);
+}
+
+#[test]
+fn freed_and_empty_descriptors_are_safe() {
+    let mut empty = Buffer {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    unsafe { shiki_provider_v1_free(&mut empty) };
+    unsafe { shiki_provider_v1_free(&mut empty) };
+    assert!(empty.data.is_null() && empty.len == 0);
+    unsafe { shiki_provider_v1_free(ptr::null_mut()) };
+}

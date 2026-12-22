@@ -7,11 +7,29 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-fn mac<M: Mac + KeyInit>(key: &[u8], msg: &[u8], tag: Option<&[u8]>) -> Output {
+// The std.crypto contract (ADR 0182) bounds every input to 64 KiB and
+// requires a nonempty HMAC key. Keep the provider boundary identical so the
+// interpreter, wasm-gc and the WASI reactor reject the same inputs.
+const INPUT_LIMIT: usize = 65_536;
+const TAG_LEN: usize = 16;
+
+fn bytes_ok(data: &[u8], min: usize, max: usize) -> bool {
+    (min..=max).contains(&data.len())
+}
+
+fn mac<M: Mac + KeyInit>(key: &[u8], msg: &[u8], tag: Option<(&[u8], usize)>) -> Output {
+    if !bytes_ok(key, 1, INPUT_LIMIT) || !bytes_ok(msg, 0, INPUT_LIMIT) {
+        return None;
+    }
     let mut h = <M as Mac>::new_from_slice(key).ok()?;
     h.update(msg);
     Some(match tag {
-        Some(tag) => vec![h.verify_slice(tag).is_ok() as u8],
+        Some((tag, len)) => {
+            if tag.len() != len {
+                return None;
+            }
+            vec![h.verify_slice(tag).is_ok() as u8]
+        }
         None => h.finalize().into_bytes().to_vec(),
     })
 }
@@ -23,9 +41,15 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
         ("sha512", [m]) => Some(Sha512::digest(m).to_vec()),
         ("hmac_sha256", [k, m]) => mac::<Hmac<Sha256>>(k, m, None),
         ("hmac_sha512", [k, m]) => mac::<Hmac<Sha512>>(k, m, None),
-        ("hmac_sha256_verify", [k, m, t]) => mac::<Hmac<Sha256>>(k, m, Some(t)),
-        ("hmac_sha512_verify", [k, m, t]) => mac::<Hmac<Sha512>>(k, m, Some(t)),
+        ("hmac_sha256_verify", [k, m, t]) => mac::<Hmac<Sha256>>(k, m, Some((t, 32))),
+        ("hmac_sha512_verify", [k, m, t]) => mac::<Hmac<Sha512>>(k, m, Some((t, 64))),
         ("hkdf_sha256", [ikm, salt, info, len]) => {
+            if !bytes_ok(ikm, 1, INPUT_LIMIT)
+                || salt.len() > INPUT_LIMIT
+                || info.len() > INPUT_LIMIT
+            {
+                return None;
+            }
             let len = text(len)?.parse().ok()?;
             if !(1..=8160).contains(&len) {
                 return None;
@@ -46,6 +70,15 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
             Some(out)
         }
         ("aes256gcm_seal" | "aes256gcm_open", [key, nonce, aad, msg]) if nonce.len() == 12 => {
+            let max = if op == "aes256gcm_seal" {
+                INPUT_LIMIT - TAG_LEN
+            } else {
+                INPUT_LIMIT
+            };
+            let min = if op == "aes256gcm_seal" { 0 } else { TAG_LEN };
+            if key.len() != 32 || aad.len() > INPUT_LIMIT || !bytes_ok(msg, min, max) {
+                return None;
+            }
             let cipher = Aes256Gcm::new_from_slice(key).ok()?;
             let nonce = Nonce::from_slice(nonce);
             let payload = Payload { msg, aad };
@@ -66,13 +99,21 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
                 .to_bytes()
                 .to_vec(),
         ),
-        ("ed25519_sign", [seed, msg]) => Some(
-            SigningKey::from_bytes((*seed).try_into().ok()?)
-                .sign(msg)
-                .to_bytes()
-                .to_vec(),
-        ),
+        ("ed25519_sign", [seed, msg]) => {
+            if !bytes_ok(seed, 32, 32) || !bytes_ok(msg, 0, INPUT_LIMIT) {
+                return None;
+            }
+            Some(
+                SigningKey::from_bytes((*seed).try_into().ok()?)
+                    .sign(msg)
+                    .to_bytes()
+                    .to_vec(),
+            )
+        }
         ("ed25519_verify", [pk, msg, sig]) => {
+            if !bytes_ok(pk, 32, 32) || !bytes_ok(msg, 0, INPUT_LIMIT) || sig.len() != 64 {
+                return None;
+            }
             let signature = Signature::from_slice(sig).ok()?;
             let valid = VerifyingKey::from_bytes((*pk).try_into().ok()?).is_ok_and(|k| {
                 // Re-encode the point, since as_bytes retains the original input.
