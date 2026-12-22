@@ -1,9 +1,14 @@
 module std.wire
 
-// These three leaves are replaced by verified Core intrinsics.
+// These leaves are replaced by verified Core intrinsics.
 fn exchange(data: Array[Int]) -> Array[Int] { [] }
 fn byte(text: String, i: Int) -> Int { 0 }
 fn string(data: Array[Int]) -> String { "" }
+fn float(word: Int) -> F64 { 0.0 }
+fn bits(value: F64) -> Int { 0 }
+
+pub fn from_word(word: Int) -> F64 { float(word) }
+pub fn to_word(value: F64) -> Int { bits(value) }
 
 pub fn utf8(text: String) -> Array[Int] {
   let mut data: Array[Int] = []

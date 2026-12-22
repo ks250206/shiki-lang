@@ -187,10 +187,10 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`--policy`) | ⚠️ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`Env.get`) | ⚠️ (`Env.get`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ❌ (ADR 0209) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ## Verifying JWTs

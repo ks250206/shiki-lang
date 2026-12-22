@@ -309,7 +309,7 @@ Stage 1 は修正前のヘッダーを埋め込んでいたため、この Stage
 ## 追補 — Phase 13.1b 固定長 ADT の単一確保（#606）
 
 Runtime ABI 3、Slot ABI 3、Computational Provider ABI 1、Host Provider ABI 2
-を維持する。`Header` は 64 ビットで 80 バイト（`SHIKI_USER_HOST` では 88）のまま、
+を維持する。`Header` は 64 ビットで `SHIKI_USER_HOST` の有無にかかわらず 80 バイト。
 CLIF が読む `strong`・`capacity`・`fields`・`stride`（0/24/56/64）と Slot の
 全オフセットは変えない。
 
@@ -330,7 +330,8 @@ CLIF が読む `strong`・`capacity`・`fields`・`stride`（0/24/56/64）と Sl
 従来の `allocate` は 0 要素でも 1 要素分の内容を確保したが、単一確保の
 0 フィールド（捕捉のない ENV など）はヘッダーだけになる。
 子の解放は従来どおり `pending` 連鎖による反復処理で、C の再帰はない。
-ホスト資源の `reader` は `layout` と独立に閉じる。
+ホストハンドル（ADR 0349）の最後の参照を解放するときは、配置に応じてメモリを
+解放する前に `fields[0].word` を `host_drop` に渡す。
 
 ### 対象と除外
 
@@ -343,14 +344,14 @@ CLIF が読む `strong`・`capacity`・`fields`・`stride`（0/24/56/64）と Sl
 
 - 単一確保にする: 一般構築の RECORD・VARIANT・ENV・DYN、単体の `@Complex`
   （`PairObject`）、AD の `Ok`/`Err` と `(値, 勾配)`、Map 検索の箱入り Option、
-  ホスト操作の結果を包む `Ok`/`Err`/`Some` の箱。`allocate_text` で作る
+  ホスト操作の結果を包む `Ok`/`Err` の箱、固定長の結果レコードと環境変数の対。`allocate_text` で作る
   短文字列（24 バイト以下のリテラル・連結・書式化など）は同じ関数で確保し、
   伸長時に一度だけ別確保へ複製して `PAYLOAD_SEPARATE` になる。
   HAMT ノードは従来から一体で、`PAYLOAD_INLINE` を明示した。
 - 別確保のまま: すべての ARRAY（Slot・整数・実数・複素数の密配列、Tensor）、
   25 バイト以上の TEXT、長さによらず OCTETS とホスト操作が作る TEXT
-  （`host_bytes`、`Fs.read_text`）および AD のエラー文、`Fs.open_reader` の `reader` と `Cell` の
-  ホスト資源（ADR 0349）、列指向の `@option_text`/`@selected_text` 等の特殊な所有者。
+  （`host_bytes`、`Fs.read_text`）および AD のエラー文、ホストハンドル（ADR 0349）、
+  可変の `$Cell`（ADR 0148）、列指向の `@option_text`/`@selected_text` 等の特殊な所有者。
   密配列内の ComplexPair は配列の内容であり、単体の対とは区別する。
 - 配列の在位置 `push`/`set` は、`layout == PAYLOAD_SEPARATE` を
   `realloc` の条件に加えた。種類の取り違えがあっても複製経路に入る。
@@ -376,8 +377,8 @@ ENV・DYN、単体と配列内の ComplexPair、インライン内容を伸長�
 `SHIKI_VALUE_DEPTH` 段の連鎖の反復解放と 1 段超過の拒否、同じ子の二重参照と
 複数の配列による共有、空と入れ子、確保失敗時に被演算子を保つこと、
 積と和の溢れ、`len` を超える未初期化領域を読まないこと、呼出先のトラップによる
-巻き戻し、Map の配置を確認する。`host_ops.c` は `reader` と `Cell` が別確保、
-結果の箱が単一確保であることを確認する。
+巻き戻し、Map の配置、別確保の `$Cell` の所有権を確認する。`host_ops.c` は
+別確保のハンドルを包む結果の箱、メタデータと環境変数の対が単一確保であることを確認する。
 
 ```sh
 cargo test -p shiki-rt --all-features -- --test-threads=1

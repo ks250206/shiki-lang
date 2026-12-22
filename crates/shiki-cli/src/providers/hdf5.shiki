@@ -1,0 +1,26 @@
+// Appended to std.hdf5, which supplies the imports.
+// Signal[F64] as plain records, in the shape of its JSON document.
+struct WireSeries {
+  timestamps: Array[time.Timestamp],
+  values: Array[Option[F64]],
+  unit: String,
+  calibration: signal.Calibration,
+}
+
+struct Wire {
+  series: WireSeries,
+  period: time.Duration,
+}
+
+fn native_encode(x: signal.Signal[F64]) -> Result[String, String] {
+  let s = x.series
+  let series = WireSeries { timestamps: s.timestamps, values: s.values, unit: s.unit, calibration: s.calibration }
+  Json.encode(Wire { series: series, period: x.period })
+}
+
+fn native_decode(text: String) -> Result[signal.Signal[F64], String] {
+  let decoded: Result[Wire, String] = Json.decode(text)
+  let x = decoded?
+  let s = x.series
+  signal.regular(signal.TimeSeries { timestamps: s.timestamps, values: s.values, unit: s.unit, calibration: s.calibration }, x.period)
+}

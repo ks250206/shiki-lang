@@ -45,6 +45,7 @@ fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
             b"binary" => shiki_provider_v1_binary,
             b"raster" => shiki_provider_v1_raster,
             b"exact" => shiki_provider_v1_exact,
+            b"science" => shiki_provider_v1_science,
             _ => return None,
         })
     })
@@ -130,6 +131,11 @@ mod native {
         shiki_provider_v1_packet_exact,
         b"exact",
         shiki_provider_v1_exact
+    );
+    packet!(
+        shiki_provider_v1_packet_science,
+        b"science",
+        shiki_provider_v1_science
     );
 }
 /// # Safety

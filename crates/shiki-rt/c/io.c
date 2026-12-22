@@ -294,6 +294,7 @@ static int show(Sink *file, Slot root) {
         }
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
+        if (v.kind == RECORD && *v.owner->descriptor == '<') break; // a handle
         if (v.kind == RECORD)
           put_string(v.u.len ? " { " : " {}", file);
         else if (v.u.len)

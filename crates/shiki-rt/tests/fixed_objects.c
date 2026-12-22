@@ -111,6 +111,26 @@ static void fixed_kinds(void) {
   }
 }
 
+// A mutable Cell owns one private slot even when a take empties it.
+static void cell_payload(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 6);
+  text(&ctx, f, 0, "value");
+  U value[] = {0}, cell[] = {1}, update[] = {1, 2};
+  assert(!run(&ctx, f, site(1, 1, value, NULL, "$Cell", 0), RECORD));
+  Header *h = f->slots[1].owner;
+  assert(h->layout == PAYLOAD_SEPARATE && h->len == 1 && !f->slots[1].u.len);
+  release(f, &f->slots[0]);
+  assert(!run(&ctx, f, site(2, 1, cell, NULL, NULL, 0), 258));
+  assert(h->len == 1 && !h->fields[0].owner && f->slots[2].u.len == 5);
+  assert(!run(&ctx, f, site(3, 2, update, NULL, NULL, 0), 257));
+  assert(!run(&ctx, f, site(4, 1, cell, NULL, NULL, 0), 256));
+  assert(f->slots[4].owner == f->slots[2].owner && h->fields[0].owner == f->slots[4].owner);
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
 // A standalone pair is inline. A pair array keeps a growable payload.
 static void complex_pairs(void) {
   Context ctx = {0};
@@ -364,6 +384,7 @@ static void accounting(void) {
 
 int main(void) {
   fixed_kinds();
+  cell_payload();
   complex_pairs();
   inline_payload_is_never_grown();
   deep_chain();

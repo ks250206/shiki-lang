@@ -1,0 +1,49 @@
+// Generic stream functions take any handle. The caller picks the handle and
+// declares its effect. Copies of a handle share one cursor.
+struct Box[T] { item: T }
+
+async fn first[R: Reader](b: Box[R], n: Int) -> Result[Int, String] effects { Async } {
+  match await Io.read(b.item, n)? {
+    Some(x) => Ok(x.len()),
+    None => Ok(0),
+  }
+}
+
+async fn both[R: Reader, W: Writer](r: R, w: W) -> Result[Unit, String] effects { Async } {
+  match await Io.read_until(r, 10, 100)? {
+    Some(x) => await Io.write(w, x)?,
+    None => (),
+  }
+  await Io.flush(w)?
+  await Io.close(r)
+}
+
+fn id[T](x: T) -> T { x }
+
+async fn half(x: Int) -> Int effects { Async } { x / 2 }
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let r = await Fs.open_reader("in.txt")?
+  let same = r
+  let other = await Fs.open_reader("in.txt")?
+  println(await first(Box { item: r }, 2))
+  println(await Io.read(same, 1))
+  println(await Io.read(other, 1))
+  let b = await Io.buffer()?
+  println(await both(r, b))
+  println(await Io.contents(b))
+  println(await Io.write(id(b), id("text")))
+  println(await Io.write(b, id([33])))
+  println(await Io.contents(b))
+  println(await first(Box { item: b }, 1))
+  println(await both(b, b))
+  println(await Io.read(same, 1))
+  println(await Io.close(same))
+  println(await Io.read(other, 2))
+  let handles: Map[String, ByteBuffer] = Map.new().insert("k", b)
+  println([r, same].len() + handles.len())
+  println(handles)
+  // Workers stay pure next to functions that perform stream operations.
+  println(await Task.all([2, 4, 6], 2, fn(x: Int) { half(x) }))
+  Ok(())
+}

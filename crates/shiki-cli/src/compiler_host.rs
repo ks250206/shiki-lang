@@ -107,8 +107,102 @@ pub fn finish_stage2() -> bool {
     HOST_REQUIRED.replace(false)
 }
 
+/// The standard module with its host built-ins replaced by provider code.
+/// `edits` lists the replacements, each of which must apply.
+fn patched(key: &str, imports: &str, edits: &[(&str, &str)], helpers: &str) -> String {
+    let source = shiki_interpreter::standard_module(key).unwrap();
+    let (header, body) = source.split_once('\n').unwrap();
+    let mut body = body.to_owned();
+    for (from, to) in edits {
+        assert!(body.contains(from), "missing {from} in {key}");
+        body = body.replace(from, to);
+    }
+    format!("{header}\n{imports}{body}{helpers}")
+}
+
 pub fn provider_source(key: &str) -> Option<&'static str> {
+    macro_rules! patched {
+        ($($argument:expr),* $(,)?) => {{
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| patched(key, $($argument),*))
+        }};
+    }
+    const SCIENCE: &str = "import std.science\n";
     Some(match key {
+        "std.data" => patched!(
+            "import std.serde as dom\n",
+            &[
+                ("Json.encode(df.columns)", "native_columns(df.columns)"),
+                ("Json.decode(text)", "native_from_json(text)"),
+            ],
+            include_str!("providers/data.shiki"),
+        ),
+        "std.hdf5" => patched!(
+            "import std.time as time\n",
+            &[
+                (
+                    "let result: Result[signal.Signal[F64], String] = Json.decode(text)",
+                    "let result = native_decode(text)",
+                ),
+                (
+                    "Json.encode(signal.regular(x.series, x.period)?)",
+                    "native_encode(signal.regular(x.series, x.period)?)",
+                ),
+            ],
+            include_str!("providers/hdf5.shiki"),
+        ),
+        "std.netcdf" => patched!(SCIENCE, &[("SciFormat.", "science.")], ""),
+        "std.parquet" => patched!(SCIENCE, &[("SciFormat.", "science.")], ""),
+        "std.random" => patched!(
+            SCIENCE,
+            &[("  Random.", "  science."), ("(Random.", "(science.")],
+            ""
+        ),
+        "std.tiff" => patched!(SCIENCE, &[("SciFormat.", "science.")], ""),
+        "std.zarr" => patched!(
+            "import std.science\nimport std.compress as native_codecs\nimport std.path as native_path\n",
+            &[
+                ("file.parent()", "native_path.parent(file)"),
+                ("SciFormat.", "science."),
+                (
+                    "Compress.zlib_decompress(",
+                    "native_codecs.zlib_decompress_limit("
+                ),
+                (
+                    "Compress.gzip_decompress(",
+                    "native_codecs.gzip_decompress_limit("
+                ),
+                ("Compress.", "native_codecs."),
+            ],
+            "",
+        ),
+        "std.science" => include_str!("providers/science.shiki"),
+        "std.ident" => patched!(
+            "import std.science\nimport std.bytes as native_text\n",
+            &[
+                ("Digest.", "science.digest_"),
+                ("Bytes.from_latin1(", "native_text.from_latin1("),
+            ],
+            "",
+        ),
+        "std.nanoid" | "std.ulid" => {
+            static NANOID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            static ULID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let slot = if key == "std.ulid" { &ULID } else { &NANOID };
+            slot.get_or_init(|| patched(key, "import std.ident\n", &[("Ident.", "ident.")], ""))
+        }
+        "std.uuid" => patched!(
+            "import std.ident\nimport std.bytes as native_text\n",
+            &[
+                ("Ident.", "ident."),
+                ("Bytes.utf8(", "native_text.utf8("),
+                ("Uuid.parse(", "native_parse("),
+                ("Uuid.bytes(", "native_bytes("),
+                ("Uuid.from_bytes(", "native_from_bytes("),
+                ("Uuid.v7(", "native_v7("),
+            ],
+            include_str!("providers/uuid.shiki"),
+        ),
         "std.octets" => shiki_interpreter::bytes::prelude(),
         "std.bytes" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();

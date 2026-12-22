@@ -11,6 +11,8 @@ Use direct native C calls for stateful host operations. The
 boundary. Only the [test provider](../crates/shiki-providers/tests/host_v2/provider.rs)
 implements it here. Symbols containing `_test_` are fixture operations.
 The CLI gains no host services or distribution dependency in this phase.
+[Phase 13.1](#phase-131-native-host-operations) applies the same ownership
+rules inside the runtime.
 
 * Native Runtime ABI v3 and [Slot v3](0333-native-slots-hybrid-ssa.md)
   stay private to the existing compiler/runtime pair. Only the runtime
@@ -119,19 +121,108 @@ check their grants. They need no persistent handle.
   references to storage and parents until the last kernel or worker access
   ends. Teardown may return while another winner finishes its callback.
 
+## Phase 13.1 native host operations
+
+[#583](https://github.com/ks250206/shiki-lang/issues/583), 2026-12-22.
+Files, streams, processes, signals, environment and host facts need only
+C99 and POSIX, so `shiki-rt` implements them and gains no dependency. It
+applies the ownership rules above with its own table. The exported ABI, the
+Runtime and Slot ABI versions and `shiki_host_v2.h` stay unchanged. The
+packaged archive remains part of #590, for resources that need external
+libraries.
+
+* `Header` no longer holds a reader pointer. A FileReader, FileWriter,
+  FileLines, CsvRecords, ByteBuffer or standard stream value is a wrapper
+  around one u64: a 32-bit generation and a one-based index. Every operation
+  checks occupancy, generation and kind before it touches the resource.
+* One table serves all kinds. Copies of a value share the wrapper, cursor and
+  closed state. The last release closes the descriptor and retires the
+  generation. Close is idempotent, and later operations report
+  `stream closed`. A failed read or write also closes the stream.
+* Only the program thread performs host operations and no worker can capture
+  a handle, so the table has no lock. #589 must add one before it lifts that
+  rule.
+* A writer flushes on `Io.flush`, on close and on the last release. A failed
+  implicit flush is not reported, as in the interpreter. Standard descriptors
+  are never closed.
+* The run owns temporary entries and removes them after `defer` and `errdefer`
+  on success, `Err`, trap and `Cli.exit`. `Fs.remove_temp` ends that
+  ownership early.
+* The runtime serves the three pipes of a child together. On `timeout_ms`, the
+  output limit or an I/O error it kills the child, and it reaps the child on
+  every path. Processes started by the child are not tracked, as in the
+  interpreter. Descriptors other than the standard ones close on exec, and
+  the child gets all three even if the program was started without them.
+* `Signal.listen` and `Signal.next` install handlers for the granted signals
+  only. A handler records one pending signal of each kind. A second one of the
+  same kind restores the default action and is sent again, so repeated signals
+  always end the program.
+
+The type checker keeps handles opaque: equality, ordering, `to_string`,
+codecs and collection keys are type errors, and `Reader` and `Writer` bounds
+select the stream operations. A generic stream function needs only `Async`.
+The caller that supplies a concrete handle declares its effect.
+Core rows are exact here: lowering finds every function that reaches a stream
+operation and adds the operations to its row.
+
+### Policy
+
+`host_policy.c` parses the document once, before `main`. Each key is one row
+of a table naming its reader, so a new grant adds a row without changing the
+others. The native runtime accepts `files`, `read_root`, `create_root`,
+`modify_root`, `file_limit`, `clock`, `random`, `environment`, `system`,
+`signals`, `processes`, `spawns`, `timeout_ms`, `receive_limit` and
+`c_functions`, whose grants belong to [ADR 0350](0350-user-extern-c-ffi.md).
+Unknown or duplicate keys and invalid values exit with status 2. Unlike the
+interpreter, the parser also rejects `null` for an optional field and a JSON
+array as the document.
+
+Every operation checks its grant immediately before the OS call. The build
+never reads a policy and generated code never omits a check. Paths resolve
+component by component from the root descriptor without following symbolic
+links. Creation and replacement use exclusive creation and rename. A path
+that ends in `/.` names an entry of an existing directory, so creating,
+replacing, moving or removing it is an error. A process
+grant matches the complete argument list, and `spawns` also matches the
+environment, directory and use of standard input.
+
+### Linking
+
+Programs without `Process` or `Signal` compile the runtime without
+`SHIKI_HOST_PROCESS`, so their executables import no `fork`, `execve`,
+`waitpid` or `sigaction`. No host operation links a provider archive.
+Container formats, seeded random numbers and digests use the `science`
+domain of [Computational ABI v1](0313-prebuilt-stdlib-provider-archives.md).
+The [integration suite](../crates/shiki-cli/tests/selfhost/host_ops.rs)
+inspects the symbols of both kinds of executables and compares output,
+diagnostics, remaining files and resource counts with the interpreter.
+
+### Limits
+
+* On Windows only file reading, clocks, arguments and Console operations are
+  available. Other host operations report SHK-B001 instead of weaker checks.
+* `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Task.sleep`, effect handlers,
+  `Fs.lines` with an encoding and the open effect row of
+  `std.sys.with_temp_dir` remain SHK-B001. `Process.exit` is not part of the
+  language, use `Cli.exit`.
+* `cpu_count` counts usable CPUs and ignores cgroup quotas. An unknown color
+  has no spelling suggestion.
+* A `Task.all` worker must stay pure, so it cannot use any stream, including a
+  ByteBuffer.
+* `Cli.stderr` and `Io.stderr` also work with `--format=json`. The interpreter
+  rejects them there to keep its diagnostics separate.
+* TcpStream, network and database resources stay in #590.
+
 ## Migration and linking
 
 [PR #595](https://github.com/ks250206/shiki-lang/pull/595) supplies the
 reference FileReader behavior. Its private reader owner holds a `FILE *`,
-a shared closed flag and a last-reference cleanup path. In
-[#583](https://github.com/ks250206/shiki-lang/issues/583), move the file
-into the provider table at `Fs.open_reader` and keep one handle in the
-private runtime wrapper. Preserve root and size checks. `Io.read` borrows a
-runtime destination and returns the byte count. EOF can close the OS file
-early while repeated reads still yield None. Explicit close or read failure
-marks all aliases closed, so subsequent reads report `stream closed`.
-Replace the wrapper's final fclose with release, including unwind. Switch
-open, read, close and destruction together so only one layer owns the file.
+a shared closed flag and a last-reference cleanup path. The
+migration in #583 covers that reader and every other file, stream and
+process resource. One layer owns each descriptor: open, read, close and
+destruction moved to the table together. EOF closes the OS file early while
+repeated reads still yield None. Explicit close or read failure marks all
+aliases closed.
 
 [#589](https://github.com/ks250206/shiki-lang/issues/589) will bind tickets
 and cleanup to task suspension and destruction.

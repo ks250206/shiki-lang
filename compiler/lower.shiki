@@ -1622,6 +1622,8 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       "exchange" => "provider.call",
       "byte" => "str.byte",
       "string" => "str.from_bytes",
+      "float" => "f64.from_bits",
+      "bits" => "f64.bits",
       _ => "",
     }
     if intrinsic != "" {
@@ -4273,6 +4275,9 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
     }
     return Err(Problem { message, ..errors[0] })
   }
+  if p.table.native_user {
+    functions = stream_rows(functions)?
+  }
   // Keep existing operation numbers and omit the debug entry in programs
   // without traces, including the compiler itself.
   let trace = 3 + p.table.operations.len()
@@ -4344,6 +4349,79 @@ pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) ->
   }
   let table = shapes.Table { bootstrap: false, native_user: true, operations, ..p.table }
   reachable(hir.Package { table, trace_files, ..p }, "main")
+}
+
+fn streaming(f: ir.Function, users: Array[Bool], first: Int, last: Int) -> Bool {
+  for b in f.blocks {
+    for i in b.instructions {
+      match i.op {
+        Op.Perform(k, _) if first <= k && k <= last => return true,
+        Op.Call(ir.Callee.Direct(target), _, _) if users[target] => return true,
+        _ => (),
+      }
+    }
+  }
+  false
+}
+
+// The declared effects of a generic stream function are only Async. Record
+// the stream operations in the row of each function that reaches one, so a
+// callback that must be pure cannot perform them.
+fn stream_rows(functions: Array[ir.Function]) -> Result[Array[ir.Function], Problem] {
+  let mut first = 0
+  let mut last = -1
+  for (i, op) in shapes.user_operations().iter().enumerate() {
+    if op.0 == "Stream" {
+      if last < 0 { first = i + 3 }
+      last = i + 3
+    }
+  }
+  let mut users: Array[Bool] = []
+  for _ in functions { users = users.push(false) }
+  let mut changed = true
+  let mut any = false
+  while changed {
+    changed = false
+    for i in 0..<functions.len() {
+      if !users[i] && streaming(functions[i], users, first, last) {
+        if functions[i].kind == ir.FunctionKind.Lambda || functions[i].kind == ir.FunctionKind.FunctionItem {
+          return Err(hir.reject(functions[i].signature.item.span, "effectful Task.all worker"))
+        }
+        users[i] = true
+        changed = true
+        any = true
+      }
+    }
+  }
+  if !any {
+    return Ok(functions)
+  }
+  let mut extra: Set[Int] = Set.new()
+  for k in first..=last { extra = extra.insert(k) }
+  let mut out: Array[ir.Function] = []
+  for i in 0..<functions.len() {
+    let f = functions[i]
+    if !users[i] {
+      out = out.push(f)
+      continue
+    }
+    let mut blocks: Array[ir.Block] = []
+    for b in f.blocks {
+      let mut code: Array[ir.Instruction] = []
+      for x in b.instructions {
+        let op = match x.op {
+          Op.Call(ir.Callee.Direct(target), args, row) if users[target] => Op.Call(ir.Callee.Direct(target), args, ir.Effects { operations: row.operations.union(extra), ..row }),
+          other => other,
+        }
+        code = code.push(ir.Instruction { op, ..x })
+      }
+      blocks = blocks.push(ir.Block { instructions: code, ..b })
+    }
+    let row = f.signature.row
+    let signature = ir.Signature { row: ir.Effects { operations: row.operations.union(extra), ..row }, ..f.signature }
+    out = out.push(ir.Function { signature, blocks, ..f })
+  }
+  Ok(out)
 }
 
 fn uses_trace(functions: Array[ir.Function], trace: Int) -> Bool {

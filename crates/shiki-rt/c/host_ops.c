@@ -1,134 +1,8 @@
 #ifdef SHIKI_USER_HOST
 // Only user objects that perform a sequential host operation import this
 // helper. The bootstrap bridge and JIT do not share its state or symbols.
-static HostPolicy grants = {.limit = 4*MIB, .clock_allowed = 1};
 static int host_argc;
 static char **host_argv;
-static const char reader_type[] = "FileReader\0000\0handle\0";
-
-#ifndef _WIN32
-#include <fcntl.h>
-#include <sys/stat.h>
-static int read_root = -1;
-
-static int open_root(const char *path) {
-    read_root = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    return read_root >= 0;
-}
-static void host_finish(void) {
-    if (read_root >= 0) close(read_root);
-}
-
-// Walk from a pinned directory, never following a guest symlink. Check the
-// file kind on the descriptor as well as before opening a possible device.
-static const char *open_guest(char *path, int exists, FILE **file, int *found) {
-    int dir = read_root;
-    const char *error = NULL;
-    for (;;) {
-        char *slash = strchr(path, '/');
-        if (!slash) break;
-        *slash = 0;
-        int next = openat(dir, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (next < 0) goto failed_open;
-        if (dir != read_root) close(dir);
-        dir = next;
-        path = slash + 1;
-        while (*path == '/') ++path;
-        if (!*path) { path = "."; break; }
-    }
-    struct stat st;
-    if (fstatat(dir, path, &st, AT_SYMLINK_NOFOLLOW)) goto failed_open;
-    *found = 1;
-    if (!exists) {
-        if (!S_ISREG(st.st_mode)) { error = "expected a regular file"; goto done; }
-        int fd = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) goto failed_open;
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !(*file = fdopen(fd, "rb"))) {
-            close(fd);
-            error = "cannot open regular file";
-        }
-    }
-    goto done;
-failed_open:
-    if (!exists || errno != ENOENT)
-        error = errno == ENOENT ? "No such file or directory" : "cannot open file inside granted directory";
-done:
-    if (dir != read_root) close(dir);
-    return error;
-}
-#else
-// Verify the final handle, including any intermediate junction resolution,
-// against the canonical root before handing it to the CRT.
-static HANDLE read_root = INVALID_HANDLE_VALUE;
-static wchar_t root_name[32768];
-
-static int open_root(const char *path) {
-    wchar_t name[32768];
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, name, 32768)) return 0;
-    read_root = CreateFileW(name, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    BY_HANDLE_FILE_INFORMATION info;
-    if (read_root == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(read_root, &info)
-        || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
-    DWORD n = GetFinalPathNameByHandleW(read_root, root_name, 32768, 0);
-    if (!n || n >= 32767) return 0;
-    if (root_name[n-1] != L'\\') root_name[n++] = L'\\';
-    root_name[n] = 0;
-    return 1;
-}
-static void host_finish(void) {
-    if (read_root != INVALID_HANDLE_VALUE) CloseHandle(read_root);
-}
-static const char *open_guest(char *path, int exists, FILE **file, int *found) {
-    wchar_t name[32768], final[32768];
-    size_t prefix = wcslen(root_name);
-    memcpy(name, root_name, prefix*sizeof(wchar_t));
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, name+prefix, (int)(32768-prefix)))
-        return "invalid file name";
-    for (wchar_t *p = name+prefix; *p; ++p) if (*p == L'/') *p = L'\\';
-    HANDLE h = CreateFileW(name, exists ? FILE_READ_ATTRIBUTES : GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError();
-        if (exists && (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)) return NULL;
-        return "cannot open file";
-    }
-    DWORD n = GetFinalPathNameByHandleW(h, final, 32768, 0);
-    BY_HANDLE_FILE_INFORMATION info;
-    if (!n || n >= 32768 || wcsncmp(root_name, final, prefix) ||
-        !GetFileInformationByHandle(h, &info) || GetFileType(h) != FILE_TYPE_DISK ||
-        (!exists && (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))) {
-        CloseHandle(h);
-        return "expected a regular file inside granted directory";
-    }
-    *found = 1;
-    if (exists) { CloseHandle(h); return NULL; }
-    int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_RDONLY);
-    if (fd < 0) { CloseHandle(h); return "cannot open file"; }
-    *file = _fdopen(fd, "rb");
-    if (!*file) { _close(fd); return "cannot open file"; }
-    return NULL;
-}
-#endif
-
-static int policy_root(const char *policy, const char *root) {
-    const char *slash = strrchr(policy, '/');
-#ifdef _WIN32
-    const char *back = strrchr(policy, '\\');
-    if (back && (!slash || back > slash)) slash = back;
-    if (*root == '\\' || (*root && root[1] == ':')) return open_root(root);
-#endif
-    if (!slash || *root == '/') return open_root(root);
-    size_t n = (size_t)(slash-policy) + 1;
-    char *path = malloc(n + strlen(root) + 1);
-    if (!path) return 0;
-    memcpy(path, policy, n);
-    strcpy(path+n, root);
-    int ok = open_root(path);
-    free(path);
-    return ok;
-}
 
 static int load_grants(const char *path) {
     FILE *file = fopen(path, "rb");
@@ -142,11 +16,13 @@ static int load_grants(const char *path) {
         if (n < cap) {
             buf[n] = 0;
             char *p = buf;
+            grants.text = buf; // the parsed names point into the document
             ok = !memchr(buf, 0, n) && host_utf8((unsigned char *)buf, n) &&
-                 policy_object(&p, &grants, 0) && policy_take(&p, 0) &&
-                 (!grants.root || policy_root(path, grants.root));
-            grants.root = NULL;
-            break;
+                 policy_document(&p, &grants);
+            for (int root = 0; ok && root < ROOTS; ++root)
+                ok = !grants.root[root] || policy_root(path, root);
+            fclose(file);
+            return ok;
         }
         if (cap > SIZE_MAX/2-1) break;
         cap *= 2;
@@ -156,10 +32,18 @@ static int load_grants(const char *path) {
     }
     free(buf);
     fclose(file);
-    return ok;
+    return 0;
+}
+
+static void host_finish(void) {
+    resources_finish(getenv("SHIKI_NATIVE_COUNTS") != NULL);
+    files_finish();
+    policy_free(&grants);
 }
 
 static int host_start(int argc, char **argv) {
+    grants = (HostPolicy){.limit = 4*MIB, .clock_allowed = 1,
+                          .timeout_ms = 10000, .receive_limit = HOST_LIMIT};
     if (argc <= 0) {
         host_argc = 0;
         host_argv = NULL;
@@ -212,14 +96,6 @@ static const char *host_clock(int monotonic, Slot *out) {
     return NULL;
 }
 
-static int host_bytes(Frame *f, Slot *v, U kind, const void *src, size_t n) {
-    Header *h = allocate(f, n, 1);
-    if (!h) return 0;
-    if (n) memcpy(h->fields, src, n);
-    *v = (Slot){.kind = kind, .owner = h, .ptr = h->fields, .u.len = n};
-    return 1;
-}
-
 static int host_argument(Frame *f, Slot *v, const char *arg) {
     const unsigned char *p = (const unsigned char *)arg;
     size_t n = strlen(arg), used = 0;
@@ -255,141 +131,431 @@ static int host_box(Frame *f, Slot *v, const char *name, U tag) {
     return 1;
 }
 
-static const char *read_all(Context *ctx, Frame *f, FILE *file, int text, Slot *out) {
-    size_t limit = grants.limit;
-    if (!text && limit > 16*MIB) limit = 16*MIB;
-    size_t n = 0, cap = limit < 65536 ? limit+1 : 65536;
-    Header *h = allocate(f, cap, 1);
+typedef struct {
+    Context *ctx;
+    Frame *f;
+    const char *name;
+    Slot a[5], out;
+} HostCall;
+
+static const char *op_clock(HostCall *c) {
+    return host_clock(!strcmp(c->name, "Clock.monotonic_nanos"), &c->out);
+}
+
+static const char *op_args(HostCall *c) {
+    Header *h = allocate(c->f, (size_t)host_argc, sizeof(Slot));
     if (!h) return "allocation failed";
-    *out = (Slot){.kind = text ? TEXT : BYTE_ARRAY, .owner = h};
-    while (n <= limit) {
-        if (shiki_rt_poll(ctx)) return "cancelled";
-        if (n == cap) {
-            cap = cap*2 < limit+1 ? cap*2 : limit+1;
-            Slot *larger = realloc(h->fields, cap);
-            if (!larger) return "allocation failed";
-            h->fields = larger;
-            h->capacity = cap;
-        }
-        size_t want = cap-n < 65536 ? cap-n : 65536;
-        n += fread((unsigned char *)h->fields + n, 1, want, file);
-        if (ferror(file)) return "file read failed";
-        if (feof(file)) break;
-    }
-    if (n > limit) return text ? "text exceeds file limit" : "byte limit exceeded";
-    if (text && !host_utf8((unsigned char *)h->fields, n)) return "stream did not contain valid UTF-8";
-    h->text_len = n;
-    out->ptr = h->fields;
-    out->u.len = n;
+    h->depth = 1;
+    h->len = (size_t)host_argc;
+    c->out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = h->len};
+    for (int i = 0; i < host_argc; ++i)
+        if (!host_argument(c->f, &h->fields[i], host_argv[i])) return "allocation failed";
     return NULL;
 }
 
-static const char *host_file(Context *ctx, Frame *f, const char *name, Slot arg, Slot *v) {
-    if (memchr(arg.ptr, 0, arg.u.len)) return "expected a relative path inside the granted directory";
-    char *path = malloc(arg.u.len + 1);
-    if (!path) return "allocation failed";
-    memcpy(path, arg.ptr, arg.u.len);
-    path[arg.u.len] = 0;
-    int exists = !strcmp(name, "Fs.exists"), found = 0;
-    FILE *file = NULL;
-    const char *error = relative_path(path) ? open_guest(path, exists, &file, &found)
-        : "expected a relative path inside the granted directory";
-    free(path);
-    if (error) return error;
-    if (exists) {
-        *v = (Slot){.kind = BOOLEAN, .word = found};
-        return NULL;
-    }
-    if (!strcmp(name, "Fs.open_reader")) {
-        Header *h = allocate(f, 1, sizeof(Slot));
-        if (!h) { fclose(file); return "allocation failed"; }
-        h->descriptor = reader_type;
-        h->len = h->depth = 1;
-        h->reader = file;
-        h->fields[0].kind = INTEGER;
-        *v = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1};
-        return NULL;
-    }
-    error = read_all(ctx, f, file, !strcmp(name, "Fs.read_text"), v);
-    fclose(file);
-    return error;
+static const char *op_stderr(HostCall *c) {
+    Slot a = c->a[0];
+    errno = 0;
+    if (fwrite(a.ptr, 1, a.u.len, stderr) != a.u.len || fputc('\n', stderr) == EOF || fflush(stderr))
+        return host_os(errno, NULL);
+    return NULL;
 }
 
-static const char *host_reader(Frame *f, Header *h, int close_reader, int64_t count, Slot *v) {
-    // An absent FILE with a zero state denotes EOF. An explicit close or
-    // read failure switches all aliases to the closed state.
-    if (close_reader) {
-        if (h->reader) fclose(h->reader);
-        h->reader = NULL;
-        h->fields[0].word = 1;
+static const char *op_read_line(HostCall *c) { return host_read_line(c->f, &c->out); }
+
+static int same_name(Slot v, const char *s) {
+    return v.u.len == strlen(s) && (!v.u.len || !memcmp(v.ptr, s, v.u.len));
+}
+static int console_terminal(int fd) {
+#ifdef _WIN32
+    return _isatty(fd) != 0;
+#else
+    return isatty(fd);
+#endif
+}
+
+static const char *op_is_terminal(HostCall *c) {
+    int fd = same_name(c->a[0], "stdout") ? 1 : same_name(c->a[0], "stderr") ? 2 : 0;
+    if (!fd) return "expected stdout or stderr";
+    c->out = (Slot){.kind = BOOLEAN, .word = console_terminal(fd)};
+    return NULL;
+}
+
+static const char *op_color(HostCall *c) {
+    static const char *const names[] = {
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"
+    };
+    int color = 0;
+    while (color < 8 && !same_name(c->a[1], names[color])) ++color;
+    if (color == 8)
+        return "unknown terminal color; expected one of 'black', 'red', 'green', "
+               "'yellow', 'blue', 'magenta', 'cyan' or 'white'";
+    Slot text = c->a[0];
+    const char *plain = getenv("NO_COLOR");
+    int styled = console_terminal(1) && (!plain || !*plain);
+    Header *h = allocate(c->f, text.u.len + (styled ? 9 : 0), 1);
+    if (!h) return "allocation failed";
+    unsigned char *p = (unsigned char *)h->fields;
+    if (styled) { memcpy(p, "\x1b[30m", 5); p[3] = (unsigned char)('0' + color); p += 5; }
+    if (text.u.len) memcpy(p, text.ptr, text.u.len);
+    if (styled) memcpy(p + text.u.len, "\x1b[0m", 4);
+    c->out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = h->text_len};
+    return NULL;
+}
+
+static const char *op_progress(HostCall *c) {
+    int64_t done = c->a[0].word, total = c->a[1].word;
+    Slot label = c->a[2];
+    if (total <= 0 || done < 0 || done > total) return "expected 0 <= done <= total and total > 0";
+    if (!console_terminal(2)) return NULL;
+    // 100 * done / total without a product that could exceed 64 bits.
+    int percent = 0;
+    uint64_t rest = 0;
+    for (int i = 0; i < 100; ++i)
+        if ((rest += (uint64_t)done) >= (uint64_t)total) { rest -= (uint64_t)total; ++percent; }
+    errno = 0;
+    fputs("\r\x1b[2K", stderr);
+    fwrite(label.ptr, 1, label.u.len, stderr);
+    fprintf(stderr, " %" PRId64 "/%" PRId64 " (%3d%%)%s", done, total, percent, done == total ? "\n" : "");
+    return fflush(stderr) || ferror(stderr) ? host_os(errno, NULL) : NULL;
+}
+
+static const char *op_stream(HostCall *c) {
+    static const struct { const char *name; int kind; } opened[] = {
+        {"Io.stdin", STDIN_STREAM}, {"Io.stdout", STDOUT_STREAM},
+        {"Io.stderr", STDERR_STREAM}, {"Io.buffer", BYTE_BUFFER}
+    };
+    for (size_t i = 0; i < sizeof opened / sizeof *opened; ++i)
+        if (!strcmp(c->name, opened[i].name))
+            return host_open(c->f, opened[i].kind, -1, &c->out, NULL);
+    Resource *r;
+    if (host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) != HOST_OK) return "stream closed";
+    return host_stream(c->f, r, c->name, c->a[1], c->a[2], &c->out);
+}
+static const char *op_cursor(HostCall *c) {
+    Resource *r;
+    if (host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) != HOST_OK) return "file stream closed";
+    return host_cursor(c->f, r, c->name, &c->out);
+}
+
+static const char *op_read(HostCall *c) {
+    return host_file(c->ctx, c->f, c->name, READ_ROOT, c->a, &c->out);
+}
+
+#ifndef _WIN32
+#include <pwd.h>
+#include <sys/types.h>
+// Declared here because strict POSIX modes hide it. At most 256 bytes a call.
+int getentropy(void *, size_t);
+
+static const char *op_create(HostCall *c) {
+    return host_file(c->ctx, c->f, c->name, CREATE_ROOT, c->a, &c->out);
+}
+static const char *op_modify(HostCall *c) {
+    return host_file(c->ctx, c->f, c->name, MODIFY_ROOT, c->a, &c->out);
+}
+static const char *op_temporary(HostCall *c) {
+    return files_temporary(c->f, c->name, c->a[0], c->a[1], &c->out);
+}
+
+// Values never appear in a message.
+static const char *environment_value(const char *key, const char **value, size_t *n) {
+    *value = getenv(key);
+    *n = *value ? strlen(*value) : 0;
+    return *value && !host_utf8((const unsigned char *)*value, *n) ? "environment value is not UTF-8" : NULL;
+}
+static const char *op_env_get(HostCall *c) {
+    const HostName *grant = grants.environment;
+    while (grant && !same_name(c->a[0], grant->text)) grant = grant->next;
+    if (!grant) return host_error("permission denied: %s", c->name);
+    const char *value;
+    size_t n;
+    const char *error = environment_value(grant->text, &value, &n);
+    if (error) return error;
+    if (n > HOST_LIMIT) return "environment value exceeds 64 KiB";
+    return value ? host_some(c->f, &c->out, TEXT, value, n) : host_none(&c->out);
+}
+// Only the granted names, sorted and once each. The process environment is
+// never enumerated.
+static const char *op_env_list(HostCall *c) {
+    if (!grants.environment) return host_error("permission denied: %s", c->name);
+    size_t count = 0, left = HOST_LIMIT;
+    for (const HostName *n = grants.environment; n; n = n->next) ++count;
+    Header *h = allocate(c->f, count, sizeof(Slot));
+    if (!h) return "allocation failed";
+    h->depth = 1;
+    c->out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields};
+    for (const char *last = NULL;;) {
+        const char *key = NULL, *value;
+        for (const HostName *n = grants.environment; n; n = n->next)
+            if ((!last || strcmp(n->text, last) > 0) && (!key || strcmp(n->text, key) < 0)) key = n->text;
+        if (!key) return NULL;
+        last = key;
+        size_t k = strlen(key), n;
+        const char *error = environment_value(key, &value, &n);
+        if (error) return error;
+        if (!value) continue;
+        if (k + n > left) return "environment list exceeds 64 KiB";
+        left -= k + n;
+        Header *pair = allocate_fixed(c->f, 2);
+        if (!pair) return "allocation failed";
+        pair->len = 2;
+        pair->depth = 1;
+        pair->descriptor = ""; // a tuple displays no name
+        h->depth = 2;
+        h->fields[h->len] = (Slot){.kind = VARIANT, .owner = pair, .ptr = pair->fields, .u.len = 2};
+        c->out.u.len = ++h->len;
+        if (!host_bytes(c->f, &pair->fields[0], TEXT, key, k) ||
+            !host_bytes(c->f, &pair->fields[1], TEXT, value, n)) return "allocation failed";
+    }
+}
+
+static const char *entropy(unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n; i += 256)
+        if (getentropy(p+i, n-i < 256 ? n-i : 256)) return "OS entropy unavailable";
+    return NULL;
+}
+static const char *op_random(HostCall *c) {
+    int64_t n = c->a[0].word;
+    if (n < 0 || n > HOST_LIMIT) return "expected a random byte count of 0..65536";
+    Header *h = allocate(c->f, (size_t)n, 1);
+    if (!h) return "allocation failed";
+    c->out = (Slot){.kind = BYTE_ARRAY, .owner = h, .ptr = h->fields, .u.len = (size_t)n};
+    return entropy((unsigned char *)h->fields, (size_t)n);
+}
+static const char *op_uuid(HostCall *c) {
+    unsigned char b[16];
+    char text[37], *out = text;
+    const char *error = entropy(b, sizeof b);
+    if (error) return error;
+    b[6] = (unsigned char)((b[6] & 15) | 64); // version 4
+    b[8] = (unsigned char)((b[8] & 63) | 128); // RFC 9562 variant
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) *out++ = '-';
+        out += snprintf(out, 3, "%02x", b[i]);
+    }
+    return host_bytes(c->f, &c->out, TEXT, text, 36) ? NULL : "allocation failed";
+}
+
+// Host facts are informational. Fs rejects absolute paths, so none of these
+// widens file access.
+static const char *system_path(HostCall *c, const char *what, const char *path) {
+    size_t n = strlen(path);
+    if (*path != '/') return host_error("%s is not an absolute path", what);
+    if (!host_utf8((const unsigned char *)path, n)) return "path is not UTF-8";
+    if (n > HOST_LIMIT) return "path exceeds 64 KiB";
+    return host_bytes(c->f, &c->out, TEXT, path, n) ? NULL : "allocation failed";
+}
+static const char *system_platform(HostCall *c) {
+#if defined(__APPLE__)
+    const char *os = "macos";
+#elif defined(__linux__)
+    const char *os = "linux";
+#elif defined(__FreeBSD__)
+    const char *os = "freebsd";
+#else
+    const char *os = "unix";
+#endif
+#if defined(__x86_64__)
+    const char *arch = "x86_64";
+#elif defined(__aarch64__)
+    const char *arch = "aarch64";
+#elif defined(__riscv)
+    const char *arch = "riscv64";
+#else
+    const char *arch = "unknown";
+#endif
+    static const char type[] = "Platform\0001\0arch\0003\0cpu_count\0002\0family\0000\0os\0";
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus < 1) return "CPU count unavailable";
+    Slot fields[4] = {{0}, {0}, {0}, {.kind = INTEGER, .word = cpus}};
+    const char *text[] = {os, arch, "unix"};
+    for (int i = 0; i < 3; ++i) if (!host_bytes(c->f, &fields[i], TEXT, text[i], strlen(text[i]))) {
+        while (i) release(c->f, &fields[--i]);
+        return "allocation failed";
+    }
+    return host_record(c->f, type, fields, 4, &c->out);
+}
+static const char *op_system(HostCall *c) {
+    const char *fact = c->name+4;
+    U bit = 0;
+    while (host_facts[bit] && strcmp(fact, host_facts[bit])) ++bit;
+    if (!(grants.facts & (1u << bit))) return host_error("permission denied: %s", c->name);
+    if (!strcmp(fact, "platform")) return system_platform(c);
+    if (!strcmp(fact, "pid")) {
+        c->out = (Slot){.kind = INTEGER, .word = getpid()};
         return NULL;
     }
-    if (h->fields[0].word) return "stream closed";
-    v->kind = NICHE_OPT;
-    if (!h->reader) return NULL;
-    if (count <= 0) return "expected a positive read size";
-    size_t cap = grants.limit < 65536 ? grants.limit : 65536;
-    if ((uint64_t)count < cap) cap = (size_t)count;
-    Header *bytes = allocate(f, cap, 1);
-    if (!bytes) return "allocation failed";
-    size_t n = fread(bytes->fields, 1, cap, h->reader);
-    int error = ferror(h->reader);
-    if (error || feof(h->reader)) {
-        fclose(h->reader);
-        h->reader = NULL;
-        h->fields[0].word = error != 0;
+    if (!strcmp(fact, "hostname")) {
+        char name[257] = {0};
+        if (gethostname(name, 256)) return host_os(errno, NULL);
+        size_t n = strlen(name);
+        if (!host_utf8((unsigned char *)name, n)) return "hostname is not UTF-8";
+        if (!n || n > 255) return "hostname unavailable";
+        return host_bytes(c->f, &c->out, TEXT, name, n) ? NULL : "allocation failed";
     }
-    bytes->text_len = n;
-    v->owner = bytes;
-    v->inner = BYTE_ARRAY;
-    v->ptr = bytes->fields;
-    v->u.len = n;
-    if (!n) { release(f, v); v->kind = NICHE_OPT; }
-    return error ? "file read failed" : NULL;
+    if (!strcmp(fact, "cwd")) {
+        size_t cap = 4096;
+        char *path = malloc(cap);
+        while (path && !getcwd(path, cap)) {
+            int code = errno;
+            free(path);
+            if (code != ERANGE) return host_os(code, NULL);
+            path = malloc(cap *= 2);
+        }
+        if (!path) return "allocation failed";
+        const char *error = system_path(c, "working directory", path);
+        free(path);
+        return error;
+    }
+    if (!strcmp(fact, "temp_dir")) {
+        const char *path = getenv("TMPDIR");
+        return system_path(c, "temporary directory", path ? path : "/tmp");
+    }
+    const char *home = getenv("HOME");
+    if (!home) {
+        struct passwd *user = getpwuid(getuid());
+        home = user ? user->pw_dir : NULL;
+    }
+    if (!home || !*home) return host_none(&c->out);
+    const char *error = system_path(c, "home directory", home);
+    if (!error) { c->out.inner = TEXT; c->out.kind = NICHE_OPT; }
+    return error;
+}
+#if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
+static const char *op_process(HostCall *c) {
+    return host_process(c->ctx, c->f, c->name, c->a, &c->out);
+}
+static const char *op_signal(HostCall *c) { return host_signal(c->ctx, c->f, c->name, &c->out); }
+#endif
+#endif
+
+// The operations of a standalone program. `grant` is checked before the
+// arguments are read, `SELF` operations check a finer grant themselves.
+// Argument kinds: s String, i Int, c Char, a Array, d String or Array[Int],
+// h stream handle, l line cursor, r record cursor.
+enum { FREE, SELF, CLOCK, RANDOM, READ, CREATE, MODIFY };
+static const struct {
+    const char *name, *args;
+    int grant;
+    const char *(*call)(HostCall *);
+} host_table[] = {
+    {"Io.read", "hi", FREE, op_stream},
+    {"Io.read_line", "h", FREE, op_stream},
+    {"Io.write", "hd", FREE, op_stream},
+    {"Io.read_until", "hii", FREE, op_stream},
+    {"Io.contents", "h", FREE, op_stream},
+    {"Io.flush", "h", FREE, op_stream},
+    {"Io.close", "h", FREE, op_stream},
+    {"Io.stdin", "", FREE, op_stream},
+    {"Io.stdout", "", FREE, op_stream},
+    {"Io.stderr", "", FREE, op_stream},
+    {"Io.buffer", "", FREE, op_stream},
+    {"Clock.monotonic_nanos", "", CLOCK, op_clock},
+    {"Clock.now_millis", "", CLOCK, op_clock},
+    {"Cli.args", "", FREE, op_args},
+    {"Cli.stderr", "s", FREE, op_stderr},
+    {"Cli.read_line", "", FREE, op_read_line},
+    {"Cli.is_terminal", "s", FREE, op_is_terminal},
+    {"Cli.color", "ss", FREE, op_color},
+    {"Cli.progress", "iis", FREE, op_progress},
+    {"Fs.next", "l", FREE, op_cursor},
+    {"Fs.close", "l", FREE, op_cursor},
+    {"Fs.next_record", "r", FREE, op_cursor},
+    {"Fs.close_records", "r", FREE, op_cursor},
+    {"Fs.exists", "s", READ, op_read},
+    {"Fs.read_text", "s", READ, op_read},
+    {"Fs.read_bytes", "s", READ, op_read},
+    {"Fs.open_reader", "s", READ, op_read},
+    {"Fs.lines", "s", READ, op_read},
+    {"Fs.csv", "scc", READ, op_read},
+#ifndef _WIN32
+    {"Fs.list", "s", READ, op_read},
+    {"Fs.metadata", "s", READ, op_read},
+    {"Fs.create_dir", "s", CREATE, op_create},
+    {"Fs.write_text", "ss", CREATE, op_create},
+    {"Fs.write_bytes", "sa", CREATE, op_create},
+    {"Fs.create_writer", "s", CREATE, op_create},
+    {"Fs.remove", "s", MODIFY, op_modify},
+    {"Fs.rename", "ss", MODIFY, op_modify},
+    {"Fs.append_text", "ss", MODIFY, op_modify},
+    {"Fs.append_writer", "s", MODIFY, op_modify},
+    {"Fs.replace_text", "ss", SELF, op_modify},
+    {"Fs.replace_bytes", "sa", SELF, op_modify},
+    {"Fs.create_temp_dir", "s", SELF, op_temporary},
+    {"Fs.create_temp_file", "ss", SELF, op_temporary},
+    {"Fs.remove_temp", "s", SELF, op_temporary},
+    {"Env.get", "s", SELF, op_env_get},
+    {"Env.list", "", SELF, op_env_list},
+    {"Random.bytes", "i", RANDOM, op_random},
+    {"Uuid.v4", "", RANDOM, op_uuid},
+    {"Sys.platform", "", SELF, op_system},
+    {"Sys.hostname", "", SELF, op_system},
+    {"Sys.pid", "", SELF, op_system},
+    {"Sys.cwd", "", SELF, op_system},
+    {"Sys.home_dir", "", SELF, op_system},
+    {"Sys.temp_dir", "", SELF, op_system},
+#if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
+    {"Process.run", "sa", SELF, op_process},
+    {"Process.spawn", "sasas", SELF, op_process},
+    {"Signal.listen", "", SELF, op_signal},
+    {"Signal.next", "", SELF, op_signal},
+#endif
+#endif
+};
+
+static int host_allowed(int grant) {
+    switch (grant) {
+    case CLOCK: return grants.clock_allowed;
+    case RANDOM: return grants.random_allowed;
+    case READ: return host_granted(READ_ROOT);
+    case CREATE: return host_granted(CREATE_ROOT);
+    case MODIFY: return host_granted(MODIFY_ROOT);
+    default: return 1;
+    }
+}
+static int host_accepts(char kind, Slot v) {
+    int array = v.kind == ARRAY || v.kind == BYTE_ARRAY;
+    int handle = v.kind == RECORD && v.owner ? host_kind(v.owner) : -1;
+    switch (kind) {
+    case 's': return v.kind == TEXT;
+    case 'i': return v.kind == INTEGER;
+    case 'c': return v.kind == CHARACTER;
+    case 'a': return array;
+    case 'd': return array || v.kind == TEXT;
+    case 'h': return handle >= FILE_READER && handle <= STDERR_STREAM;
+    case 'l': return handle == FILE_LINES;
+    case 'r': return handle == CSV_RECORDS;
+    default: return 0;
+    }
 }
 
 U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
     const char *name = (const char *)(s->ids+s->n);
     Slot a = s->n ? f->slots[s->ids[0]] : (Slot){0};
-    Slot v = {0};
-    const char *error = NULL;
-    char denied[96];
     if (shiki_rt_poll(ctx)) return 1;
-    if ((!grants.clock_allowed && !strncmp(name, "Clock.", 6)) ||
-        (!grants.read_allowed && !strncmp(name, "Fs.", 3))) {
-        snprintf(denied, sizeof denied, "permission denied: %s", name);
-        error = denied;
-    } else if (!strncmp(name, "Clock.", 6)) {
-        error = host_clock(!strcmp(name, "Clock.monotonic_nanos"), &v);
-    } else if (!strcmp(name, "Cli.args")) {
-        Header *h = allocate(f, (size_t)host_argc, sizeof(Slot));
-        if (!h) goto oom;
-        h->depth = 1;
-        h->len = (size_t)host_argc;
-        v = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = h->len};
-        for (int i = 0; i < host_argc; ++i)
-            if (!host_argument(f, &h->fields[i], host_argv[i])) goto oom;
-    } else if (!strcmp(name, "Cli.stderr") && a.kind == TEXT) {
-        if (fwrite(a.ptr, 1, a.u.len, stderr) != a.u.len || fputc('\n', stderr) == EOF || fflush(stderr))
-            error = "stderr write failed";
-    } else if (!strcmp(name, "Cli.exit") && a.kind == INTEGER) {
+    if (!strcmp(name, "Cli.exit") && a.kind == INTEGER) {
         if ((uint64_t)a.word > 255) return report(ctx, s, 9, "SHK-R011 exit code must be 0..255");
         if (host_exit < 0) host_exit = (int)a.word;
-        return 1; // Take the normal unwind edge to release frames and readers.
-    } else if (!strncmp(name, "Fs.", 3) && a.kind == TEXT) {
-        error = host_file(ctx, f, name, a, &v);
-    } else if (!strncmp(name, "Io.", 3) && a.kind == RECORD && a.owner->descriptor == reader_type) {
-        Slot size = s->n == 2 ? f->slots[s->ids[1]] : (Slot){0};
-        if (s->n == 2 && size.kind != INTEGER)
-            return report(ctx, s, 9, "invalid native read size");
-        error = host_reader(f, a.owner, s->n == 1, size.word, &v);
-    } else {
-        return report(ctx, s, 9, "invalid native host call");
+        return 1; // Take the normal unwind edge to release frames and handles.
     }
+    size_t op = 0, count = sizeof host_table / sizeof *host_table;
+    while (op < count && strcmp(name, host_table[op].name)) ++op;
+    int valid = op < count && strlen(host_table[op].args) == s->n;
+    HostCall call = {.ctx = ctx, .f = f, .name = name};
+    for (U i = 0; valid && i < s->n; ++i) {
+        call.a[i] = f->slots[s->ids[i]];
+        valid = host_accepts(host_table[op].args[i], call.a[i]);
+    }
+    if (!valid) return report(ctx, s, 9, "invalid native host call");
+    const char *error = host_allowed(host_table[op].grant) ? host_table[op].call(&call)
+        : host_error("permission denied: %s", name);
+    Slot v = call.out;
     if (shiki_rt_poll(ctx)) { release(f, &v); return 1; }
     if (error) {
         release(f, &v);
-        if (!host_bytes(f, &v, TEXT, error, strlen(error))) goto oom;
+        if (!strcmp(error, "allocation failed") ||
+            !host_bytes(f, &v, TEXT, error, strlen(error))) goto oom;
     }
     if (s->imm) {
         v.inner = v.kind;

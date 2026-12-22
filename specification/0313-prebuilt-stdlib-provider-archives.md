@@ -18,7 +18,7 @@ cargo test --release --locked -p shiki-providers
 cargo tree --locked -p shiki-rt
 ```
 
-既定と `--all-features` は下記の全 8 分野を含む。各分野は同名の feature と独立した
+既定と `--all-features` は下記の全 9 分野を含む。各分野は同名の feature と独立した
 モジュールを持つ。成果物は release ディレクトリの `libshiki_providers.a`（MSVC は
 `shiki_providers.lib`）と Rust 用 rlib。WASI 版は `target/wasm32-wasip1/release/` に置く。
 Wasm オブジェクトのアーカイブは WASI Preview 1 の libc と最終リンクし、同じ線形メモリを使う。
@@ -72,6 +72,8 @@ Wasm オブジェクトのアーカイブは WASI Preview 1 の libc と最終�
 | formats | Stage 2 の静的型付きコーデック（#584）向けに `decode_toml(text)`、`encode_toml(json)`、`decode_yaml(text[,hint])`、`encode_yaml(json)` を提供する。返り値の先頭バイトは `0`（成功・UTF-8 ペイロード）または `1`（診断文字列）で、入力・出力上限（4 MiB）とエラー文言をインタプリタと一致させる。`decode_yaml` の省略可能な `hint` はコンパイル時に生成したスキーマ JSON で、`String` フィールドの引用符なしスカラーをそのまま文字列として保持する。ABI v1 の呼び出し規約とデッドストリップ条件は変わらない。 |
 | binary | `encode(label,text)` と `decode(label,bytes)` は encoding_rs のラベルを使用。UTF-8、Shift_JIS、EUC-JP、ISO-2022-JP、UTF-16LE/BE、Windows-1252 など。BOM の付加・除去や不正データの置換は行わない。 |
 | binary | `std.bytes` 用に `latin1-strict`（C1 制御文字を保持）、`base64`（パディングあり）、`base64url`（パディングなし）、`f32be`、`f32le`、`f64be`、`f64le` にも対応。`encode` は文字列をバイト列に、`decode` はバイト列を文字列に変換する。浮動小数点数は十進文字列と IEEE 754 バイト列を相互変換する。 |
+| science | 引数は 1 つのパケット。数値は little-endian の i64 または F64 のビット列、真偽値は 1 バイト、文字列・バイト列・配列は u64 の長さに続けて並べる。型は操作ごとに固定。結果の先頭は 0（Ok）または 1（Err と理由の文字列）。不正なパケットと未知の操作はエラー。 |
+| science | `SciFormat.*` は TIFF・Parquet・NetCDF の変換と、Zarr の数値列と dtype の変換。`Random.*` は種を受け取る再現可能な乱数と分布。`Digest.init/update/finish` は逐次ハッシュ（Issue #583）。インタプリタと同じソースファイルをコンパイルするため、結果とエラーの文言が一致する。 |
 
 ## リンク検証
 
@@ -85,6 +87,6 @@ Cargo を介さずにリンクする場合は、呼び出し側のオブジェ�
 | Windows MSVC | C ランタイムのコンパイル時に `-fms-runtime-lib=dll`、リンク時に `shiki_providers.lib -Wl,/OPT:REF -Wl,/NODEFAULTLIB:libcmt -lmsvcrt -llegacy_stdio_definitions -lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization -lbcrypt -ladvapi32` |
 
 Linux/macOS のテストでは C99 から全分野を呼び出し、binary だけの実行ファイルから他の
-7 分野が消えることを確認する。空の main では nm で v1 シンボルが 0 件、アーカイブの
+8 分野が消えることを確認する。空の main では nm で v1 シンボルが 0 件、アーカイブの
 有無によるサイズ差が 4096 バイト以内であることを確認する。rustup に wasm32-wasip1 が
 インストール済みなら同じテストスイートで WASI アーカイブもビルドする。

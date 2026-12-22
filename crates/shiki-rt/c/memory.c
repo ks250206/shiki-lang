@@ -67,10 +67,17 @@ struct Header {
   Slot *fields;
   size_t stride; // Physical width, also used by CLIF for array windows.
   size_t ascii_prefix; // Verified bytes from the start of a text allocation.
-#ifdef SHIKI_USER_HOST
-  FILE *reader; // Shared cursor, closed on the last release (including unwind).
-#endif
 };
+#ifdef SHIKI_USER_HOST
+// Private wrappers of host handles (ADR 0349). The only field is the opaque
+// handle word. Its owner count is the wrapper's, so the last release, also
+// while unwinding, gives the handle back exactly once.
+static const char handle_types[][16] = {
+  "<FileReader>", "<FileWriter>", "<ByteBuffer>", "<Stdin>",
+  "<Stdout>", "<Stderr>", "<FileLines>", "<CsvRecords>"
+};
+static void host_drop(uint64_t handle);
+#endif
 
 static const char short_text[] = "@short_text";
 
@@ -196,16 +203,11 @@ typedef struct Frame {
   size_t n;
   Slot slots[];
 } Frame;
-#ifdef SHIKI_USER_HOST
-#define HEADER_HOST_BYTES sizeof(FILE *)
-#else
-#define HEADER_HOST_BYTES 0
-#endif
 // The layout marker shares the old 32-bit depth word: the Header keeps its
 // 80 bytes and every offset (checked for CLIF below) on 64-bit hosts.
 typedef char check_payload_layout[
     offsetof(Header, len) == 16 && offsetof(Header, ascii_prefix) == 72 &&
-    sizeof(Header) == 80 + HEADER_HOST_BYTES &&
+    sizeof(Header) == 80 &&
     SHIKI_VALUE_DEPTH + 2 < (1u << 24) ? 1 : -1];
 // ADR 0333. Native Slots CLIF accesses these fields directly on 64-bit
 // hosts. Reject incompatible C packing, pointer widths and kind changes.
@@ -288,7 +290,8 @@ static void release(Frame *f, Slot *v) {
     }
     // A host resource closes independently of where its payload lives.
 #ifdef SHIKI_USER_HOST
-    if (h->reader) fclose(h->reader);
+    if ((uintptr_t)h->descriptor - (uintptr_t)handle_types < sizeof handle_types)
+      host_drop((uint64_t)h->fields[0].word);
 #endif
     switch (h->layout) {
     case PAYLOAD_SEPARATE: free(h->fields); break;

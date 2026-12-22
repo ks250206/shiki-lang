@@ -685,27 +685,28 @@ fn field_decl(st: St, record: String, field: String) -> Option[resolve.FieldInfo
   }
 }
 
+// The fields of the records that host operations return.
+fn host_fields(record: String) -> Array[String] {
+  match record {
+    "@host::FileMetadata" => ["kind", "modified_ms", "size"],
+    "@host::Platform" => ["arch", "cpu_count", "family", "os"],
+    "@host::ProcessOutput" => ["code", "stderr", "stdout"],
+    _ => [],
+  }
+}
+
 fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
   match owner {
     Ty.TyNamed(record, args) => {
       if record == "Soa" && args.len() == 1 {
         return Ok(Ty.TyArray(field_type(st, args[0], field)?))
       }
-      if record == "ProcessOutput" {
-        if field.text == "code" {
-          return Ok(Ty.TyInt)
-        }
-        if ["stdout", "stderr"].contains(field.text) {
-          return Ok(Ty.TyString)
-        }
+      if resolve.stream_handle(record) {
+        return Err(invalid(st, field.span, ".", owner))
       }
-      if record == "FileMetadata" {
-        if field.text == "kind" {
-          return Ok(Ty.TyString)
-        }
-        if ["size", "modified_ms"].contains(field.text) {
-          return Ok(Ty.TyInt)
-        }
+      let fields = host_fields(record)
+      if fields.contains(field.text) {
+        return Ok(if ["code", "cpu_count", "modified_ms", "size"].contains(field.text) { Ty.TyInt } else { Ty.TyString })
       }
       if record == types.TUPLE {
         return match field.text.to_int() {
@@ -716,8 +717,9 @@ fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
       match field_decl(st, record, field.text) {
         Some(f) => Ok(specialize(st, owner, f.ty)),
         None => {
-          let kind = if st.g.records.contains_key(record) { "struct" } else { "type" }
-          Err(fail(st, field.span, "SHK-N001", kind + " " + record + " has no field '" + field.text + "'" + field_hint(st, record, field.text)))
+          let kind = if st.g.records.contains_key(record) || !fields.is_empty() { "struct" } else { "type" }
+          let shown = if fields.is_empty() { record } else { types.show(owner) }
+          Err(fail(st, field.span, "SHK-N001", kind + " " + shown + " has no field '" + field.text + "'" + field_hint(st, record, field.text)))
         },
       }
     },
@@ -731,7 +733,7 @@ fn tuple_field(st: St, owner: Ty, field: Name, args: Array[Ty]) -> Problem {
 }
 
 fn field_hint(st: St, record: String, field: String) -> String {
-  let mut names: Array[String] = []
+  let mut names = host_fields(record)
   match st.g.records.get(record) {
     Some(r) => {
       for f in r.fields { names = names.push(f.name) }
@@ -1332,6 +1334,9 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Cli.read_frame" | "Cli.stdin" => ("Console", "fn() -> String"),
     "Cli.stderr" => ("Console", "fn(String) -> Unit"),
     "Cli.read_line" => ("Console", "fn() -> Option[String]"),
+    "Cli.is_terminal" => ("Console", "fn(String) -> Bool"),
+    "Cli.color" => ("Console", "fn(String, String) -> String"),
+    "Cli.progress" => ("Console", "fn(Int, Int, String) -> Unit"),
     "Clock.now_millis" | "Clock.monotonic_nanos" => ("Clock", "fn() -> Int"),
     "Task.sleep" => ("Clock", "fn(Int) -> Unit"),
     "Random.bytes" => ("Random", "fn(Int) -> Array[Int]"),
@@ -1341,8 +1346,19 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Fs.next_record" => ("FileSystem", "fn(CsvRecords) -> Option[Array[Option[String]]]"),
     "Fs.close_records" => ("FileSystem", "fn(CsvRecords) -> Unit"),
     "Fs.open_reader" => ("FileSystem", "fn(String) -> FileReader"),
-    "Io.read" => ("FileSystem", "fn(FileReader, Int) -> Option[Array[Int]]"),
-    "Io.close" => ("FileSystem", "fn(FileReader) -> Unit"),
+    "Fs.create_writer" | "Fs.append_writer" => ("FileSystem", "fn(String) -> FileWriter"),
+    "Fs.lines" => ("FileSystem", "fn(String) -> FileLines"),
+    "Fs.next" => ("FileSystem", "fn(FileLines) -> Option[String]"),
+    "Fs.close" => ("FileSystem", "fn(FileLines) -> Unit"),
+    "Io.stdin" => ("Console", "fn() -> Stdin"),
+    "Io.stdout" => ("Console", "fn() -> Stdout"),
+    "Io.stderr" => ("Console", "fn() -> Stderr"),
+    "Io.buffer" => ("Async", "fn() -> ByteBuffer"),
+    "Io.contents" => ("Async", "fn(ByteBuffer) -> Array[Int]"),
+    "Signal.listen" => ("Process", "fn() -> Unit"),
+    "Signal.next" => ("Process", "fn() -> String"),
+    "Sys.platform" => ("Environment", "fn() -> Platform"),
+    "Sys.home_dir" => ("Environment", "fn() -> Option[String]"),
     "Fs.read_bytes" => ("FileSystem", "fn(String) -> Array[Int]"),
     "Fs.write_text" | "Fs.replace_text" => ("FileSystem", "fn(String, String) -> Unit"),
     "Fs.write_bytes" | "Fs.replace_bytes" => ("FileSystem", "fn(String, Array[Int]) -> Unit"),
@@ -1353,7 +1369,8 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Sys.pid" => ("Environment", "fn() -> Int"),
     "Fs.exists" => ("FileSystem", "fn(String) -> Bool"),
     "Fs.metadata" => ("FileSystem", "fn(String) -> FileMetadata"),
-    "Fs.rename" => ("FileSystem", "fn(String, String) -> Unit"),
+    "Fs.rename" | "Fs.append_text" => ("FileSystem", "fn(String, String) -> Unit"),
+    "Fs.create_temp_file" => ("FileSystem", "fn(String, String) -> String"),
     "Env.list" => ("Environment", "fn() -> Array[(String, String)]"),
     "Cli.exit" => ("Console", "fn(Int) -> Unit"),
     "Process.spawn" => ("Process", "fn(String, Array[String], String, Array[(String, String)], String) -> ProcessOutput"),
@@ -1369,6 +1386,105 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
   }
   let (label, text) = spec
   Some((label, types.parse(text)))
+}
+
+// Reader and Writer are built-in traits of the host stream handles (ADR
+// 0082), unless a source trait of that name shadows them.
+fn stream_bound(st: St, name: String) -> Bool {
+  if name != "Reader" && name != "Writer" {
+    return false
+  }
+  for md in st.g.modules {
+    for tr in md.program.traits { if md.prefix + tr.name.text == name {
+      return false
+    }
+    }
+  }
+  true
+}
+
+// The effect that every operation on this handle needs, when it is a stream
+// of this kind: "Reader", "Writer" or "Stream" for either. "" is none.
+fn stream_effect(t: Ty, kind: String) -> Option[String] {
+  let (reader, writer, effect) = match trait_owner(t) {
+    "@host::FileReader" => (true, false, "FileSystem"),
+    "@host::FileWriter" => (false, true, "FileSystem"),
+    "TcpStream" => (true, true, "Network"),
+    "@host::Stdin" => (true, false, "Console"),
+    "@host::Stdout" | "@host::Stderr" => (false, true, "Console"),
+    "@host::ByteBuffer" => (true, true, ""),
+    _ => (false, false, ""),
+  }
+  if kind != "Writer" && reader || kind != "Reader" && writer { Some(effect) } else { None }
+}
+
+fn check_stream(st: St, n: Name, t: Ty, kind: String) -> Result[Unit, Problem] {
+  if let Ty.TyParam(_) = t {
+    let names = candidates(st, t)
+    for bound in ["Reader", "Writer"] {
+      if (kind == "Stream" || kind == bound) && names.contains(bound) && stream_bound(st, bound) {
+        return Ok(())
+      }
+    }
+  } else if let Some(effect) = stream_effect(t, kind) {
+    if effect == "" || !st.contract && st.allowed.labels.contains(effect) {
+      return Ok(())
+    }
+    return Err(fail(st, n.span, "SHK-E001", types.show(t) + " stream operations require the " + effect + " effect"))
+  }
+  Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement " + if kind == "Stream" { "Reader or Writer" } else { kind }))
+}
+
+// A generic stream function only needs Async. The caller that picks a
+// concrete handle also declares the effect of that handle.
+fn check_stream_call(st: St, n: Name, sig: FnSig, actuals: Array[Ty]) -> Result[Unit, Problem] {
+  for b in bounds_of(sig.function.signature) {
+    let kind = resolve.canonical(st.g, sig.home, resolve.head(b.bound))
+    if !stream_bound(st, kind) { continue }
+    for i in 0..<sig.generics.len() {
+      if sig.generics[i] != b.param.text { continue }
+      let t = res(st, actuals[i])
+      if !types.has_var(t) { check_stream(st, n, t, kind)? }
+    }
+  }
+  Ok(())
+}
+
+// Io operations on a stream, by the kind of handle and the number of
+// arguments. "" is not one of them.
+fn stream_operation(name: String) -> (String, Int) {
+  match name {
+    "Io.read" => ("Reader", 2),
+    "Io.read_until" => ("Reader", 3),
+    "Io.read_line" => ("Reader", 1),
+    "Io.write" => ("Writer", 2),
+    "Io.flush" => ("Writer", 1),
+    "Io.close" => ("Stream", 1),
+    _ => ("", 0),
+  }
+}
+
+fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
+  let (kind, count) = stream_operation(n.text)
+  arity(st, n, count, args.len())?
+  let (st, handle) = expr(st, args[0])?
+  let mut st = st
+  for arg in args[1..<count] {
+    let (next, t) = expr(st, arg)?
+    // Io.write takes UTF-8 text or bytes.
+    st = if n.text != "Io.write" { unify_at(next, Ty.TyInt, t, next.arena[arg].span)? } else if res(next, t) == Ty.TyString { next } else { unify_at(next, Ty.TyArray(Ty.TyInt), t, next.arena[arg].span)? }
+  }
+  let t = res(st, handle)
+  if types.has_var(t) {
+    st = unify_at(st, types.named(if kind == "Writer" { "FileWriter" } else { "FileReader" }, []), t, st.arena[args[0]].span)?
+  }
+  if t != Ty.TyNever { check_stream(st, n, res(st, t), kind)? }
+  let output = match n.text {
+    "Io.read" | "Io.read_until" => Ty.TyOption(Ty.TyArray(Ty.TyInt)),
+    "Io.read_line" => Ty.TyOption(Ty.TyString),
+    _ => Ty.TyUnit,
+  }
+  Ok((st, Ty.TyResult(output, Ty.TyString)))
 }
 
 fn op_type(st: St, op: ast.Prototype) -> Result[Ty, Problem] {
@@ -2225,6 +2341,17 @@ fn method_type_arguments(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) 
   Ok(out)
 }
 
+// Methods that compare elements need the same equality as `==`.
+fn compared(st: St, n: Name, t: Ty) -> St {
+  let item = match (t, n.text) {
+    (Ty.TyArray(x) | Ty.TySlice(x), "contains" | "index_of" | "starts_with" | "ends_with") => x,
+    (Ty.TyArray(x), "dedup" | "unique" | "is_permutation_of" | "last_index_of") => x,
+    (Ty.TyMap(_, x), "contains_value") => x,
+    _ => return st,
+  }
+  St { comparisons: st.comparisons.push((n.span, item)), ..st }
+}
+
 fn witness(st: St, t: Ty, end: Int) -> St {
   match t {
     Ty.TyParam(key) => match find_local(st, "@" + key) {
@@ -2632,7 +2759,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
         }
         return true
       }
-      return resolve.subscription_handle(q) || ["Semaphore", "TcpStream", "TcpChunks", "FileLines", "@host::CsvRecords", "AiStream", "HttpClient", "HttpServer", "HttpExchange", "WebSocket", "WebSocketMessages", "@host::FileReader", "FileWriter", "Stdin", "Stdout", "Stderr", "ByteBuffer", "UdpSocket"].contains(q)
+      return resolve.subscription_handle(q) || resolve.stream_handle(q) || ["Semaphore", "TcpStream", "TcpChunks", "AiStream", "HttpClient", "HttpServer", "HttpExchange", "WebSocket", "WebSocketMessages", "@host::FileMetadata", "@host::ProcessOutput", "@host::Platform", "UdpSocket"].contains(q)
     },
     _ => (),
   }
@@ -2677,6 +2804,9 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
   }
   if name == "Send" || name == "Sync" {
     return transferable(st, t, name, [], false)
+  }
+  if name == "Reader" || name == "Writer" {
+    return stream_effect(t, name).is_some()
   }
   if name == "Codec" {
     return codec.check(st.g, t, codec_params(st), true, [], fn(x: Ty) { implemented(st, x, "Default") }) == None
@@ -3182,7 +3312,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       _ => (),
     }
   }
-  if !inherent && n.text == "to_string" && args.is_empty() && t != Ty.TyNever && !types.has_var(t) {
+  if !inherent && n.text == "to_string" && args.is_empty() && t != Ty.TyNever && !types.has_var(t) && !resolve.stream_handle(trait_owner(t)) {
     return Ok((st, Ty.TyString))
   }
   match t {
@@ -3209,7 +3339,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
         },
         None => (),
       }
-      if scientific(t) || tensor.sized(t) {
+      if scientific(t) || tensor.sized(t) || resolve.stream_handle(record) {
         return Err(unknown_method(st, n, t))
       }
       let field = match field_type(st, t, n) {
@@ -3262,7 +3392,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
         (Ty.TyFn(_, result, _), Some(target)) if n.text == "insert" && literal_target(st, target) => try_unify(st, target, result).0,
         _ => adopted(st, signature, hint),
       }
-      apply(st, n, signature, args, true)
+      apply(compared(st, n, t), n, signature, args, true)
     },
     None => Err(match missing_method(st, n, t) {
       Some(p) => p,
@@ -3738,6 +3868,14 @@ fn task(st: St, v: Int) -> Out {
         require_label(st, if n.text == "Cli.exit" { "Console" } else { "Process" }, n.span)?
         return apply(st, n, types.function([Ty.TyInt], Ty.TyUnit), args, true)
       }
+      if stream_operation(n.text).1 != 0 {
+        return stream_task(st, n, args)
+      }
+      if n.text == "Fs.lines" && args.len() == 2 {
+        // The encoding names of a line stream.
+        require_label(st, "FileSystem", n.span)?
+        return apply(st, n, types.function([Ty.TyString, Ty.TyString], Ty.TyResult(types.named("FileLines", []), Ty.TyString)), args, true)
+      }
       match host_signature(n.text) {
         Some((label, Ty.TyFn(params, result, _))) => {
           if !st.masked.contains(n.text) && !(n.text.starts_with("Db.") && st.masked.contains("Db")) { require_label(st, label, n.span)? }
@@ -3754,7 +3892,9 @@ fn task(st: St, v: Int) -> Out {
         Some(sig) if sig.asynchronous => {
           let st = define(st, loc(st, n.span), sig.decl)
           let (st, t, actuals) = explicit_call(st, n, sig, written)?
-          return declared_call(st, e, n, sig, None, t, args, actuals)
+          let (st, result) = declared_call(st, e, n, sig, None, t, args, actuals)?
+          check_stream_call(st, n, sig, actuals)?
+          return Ok((st, result))
         },
         _ => (),
       }
@@ -3851,7 +3991,7 @@ fn contains_sync_handle(g: Globals, t: Ty) -> Bool {
         for f in record.fields { pending = pending.push(f.ty) }
       } else if let Some(en) = g.enums.get(q) {
         for tag in en.tags { pending = pending.concat(g.variants.get(q + "." + tag).unwrap().fields) }
-      } else if q == "Channel" || resolve.subscription_handle(q) {
+      } else if q == "Channel" || resolve.subscription_handle(q) || resolve.stream_handle(q) {
         return true
       }
     }

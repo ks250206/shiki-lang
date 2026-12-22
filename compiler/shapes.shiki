@@ -44,10 +44,34 @@ pub fn host_operations() -> Array[(String, String)] {
 
 pub fn user_operations() -> Array[(String, String)] {
   [("Console", "Cli.exit"), ("Console", "Cli.args"), ("Console", "Cli.stderr"),
+    ("Console", "Cli.read_line"), ("Console", "Cli.is_terminal"),
+    ("Console", "Cli.color"), ("Console", "Cli.progress"),
     ("Clock", "Clock.monotonic_nanos"), ("Clock", "Clock.now_millis"),
     ("FileSystem", "Fs.read_text"), ("FileSystem", "Fs.read_bytes"),
     ("FileSystem", "Fs.open_reader"), ("FileSystem", "Fs.exists"),
-    ("FileSystem", "Io.read"), ("FileSystem", "Io.close"),
+    ("FileSystem", "Fs.lines"), ("FileSystem", "Fs.next"), ("FileSystem", "Fs.close"),
+    ("FileSystem", "Fs.csv"), ("FileSystem", "Fs.next_record"), ("FileSystem", "Fs.close_records"),
+    ("FileSystem", "Fs.list"), ("FileSystem", "Fs.metadata"),
+    ("FileSystem", "Fs.create_dir"), ("FileSystem", "Fs.write_text"),
+    ("FileSystem", "Fs.write_bytes"), ("FileSystem", "Fs.create_writer"),
+    ("FileSystem", "Fs.remove"), ("FileSystem", "Fs.rename"),
+    ("FileSystem", "Fs.append_text"), ("FileSystem", "Fs.append_writer"),
+    ("FileSystem", "Fs.replace_text"), ("FileSystem", "Fs.replace_bytes"),
+    ("FileSystem", "Fs.create_temp_dir"), ("FileSystem", "Fs.create_temp_file"),
+    ("FileSystem", "Fs.remove_temp"),
+    ("Console", "Io.stdin"), ("Console", "Io.stdout"), ("Console", "Io.stderr"),
+    // The checker attributes a stream's own effect to the function that
+    // picks its concrete handle. No source row names these operations, and
+    // lower.stream_rows adds them to the functions that perform them.
+    ("Stream", "Io.buffer"), ("Stream", "Io.contents"), ("Stream", "Io.read"),
+    ("Stream", "Io.read_until"), ("Stream", "Io.read_line"), ("Stream", "Io.write"),
+    ("Stream", "Io.flush"), ("Stream", "Io.close"),
+    ("Environment", "Env.get"), ("Environment", "Env.list"),
+    ("Random", "Random.bytes"), ("Random", "Uuid.v4"),
+    ("Environment", "Sys.platform"), ("Environment", "Sys.hostname"), ("Environment", "Sys.pid"),
+    ("Environment", "Sys.cwd"), ("Environment", "Sys.home_dir"), ("Environment", "Sys.temp_dir"),
+    ("Process", "Process.run"), ("Process", "Process.spawn"),
+    ("Process", "Signal.listen"), ("Process", "Signal.next"),
     ("State", "$cell.get"), ("State", "$cell.set"), ("State", "$cell.take")]
 }
 
@@ -186,25 +210,29 @@ pub fn qualified(g: resolve.Globals, home: Int, name: String) -> String {
   if single_file(g, home) { name } else { g.modules[home].path + "::" + name }
 }
 
+// Records that a host operation returns, in physical field order. The
+// runtime builds them, so every name and type here is part of its contract.
+fn host_record(name: String) -> Array[(String, ir.Ty)] {
+  match name {
+    "@host::FileMetadata" => [("kind", ir.Ty.String), ("size", ir.Ty.Int), ("modified_ms", ir.Ty.Int)],
+    "@host::ProcessOutput" => [("code", ir.Ty.Int), ("stdout", ir.Ty.String), ("stderr", ir.Ty.String)],
+    "@host::Platform" => [("os", ir.Ty.String), ("arch", ir.Ty.String), ("family", ir.Ty.String), ("cpu_count", ir.Ty.Int)],
+    // Opaque handles. std.csv.Reader carries one even when only the pure
+    // column parsers are reachable. This does not enable file operations.
+    "@host::FileReader" | "@host::FileWriter" | "@host::FileLines" | "@host::CsvRecords" | "@host::ByteBuffer" | "@host::Stdin" | "@host::Stdout" | "@host::Stderr" | "@host::UdpSocket" => [("handle", ir.Ty.Int)],
+    _ => [],
+  }
+}
+
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
   if name == "$Cell" {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]) })
   }
-  // std.csv.Reader carries this opaque handle even when only the pure
-  // column parsers are reachable. This does not enable file operations.
-  if name == "@host::FileReader" || name == "@host::CsvRecords" || (table.bootstrap && name == "UdpSocket") {
-    let host = if name == "UdpSocket" { "@host::UdpSocket" } else { name }
-    return Ok(ir.Adt { module_id: 0, item: generated(host), params: [], shape: ir.Shape.Record([ir.Field { item: generated("handle"), ty: ir.Ty.Int }]) })
-  }
-  if table.bootstrap && (name == "FileMetadata" || name == "ProcessOutput") {
-    let metadata = name == "FileMetadata"
-    let names = if metadata { ["kind", "size", "modified_ms"] } else { ["code", "stdout", "stderr"] }
-    let mut fs: Array[ir.Field] = []
-    for i in 0..<3 {
-      let ty = if (i == 0) == metadata { ir.Ty.String } else { ir.Ty.Int }
-      fs = fs.push(ir.Field { item: generated(names[i]), ty })
-    }
-    return Ok(ir.Adt { module_id: 0, item: generated("@host::" + name), params: [], shape: ir.Shape.Record(fs) })
+  let host = if table.bootstrap && name == "UdpSocket" { "@host::UdpSocket" } else { name }
+  let mut fs: Array[ir.Field] = []
+  for (field, ty) in host_record(host) { fs = fs.push(ir.Field { item: generated(field), ty }) }
+  if !fs.is_empty() {
+    return Ok(ir.Adt { module_id: 0, item: generated(host), params: [], shape: ir.Shape.Record(fs) })
   }
   // Retain the unit in the shape of imported scientific records. Complex
   // quantities have record fields and cannot use packed F64 pair storage.

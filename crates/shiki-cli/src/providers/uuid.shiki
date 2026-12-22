@@ -1,0 +1,60 @@
+// RFC 9562 text and bytes without the interpreter's uuid crate.
+fn native_format(data: Array[Int]) -> String {
+  let digits = "0123456789abcdef".chars().collect()
+  let mut out = ""
+  for i in 0..<16 {
+    if i == 4 || i == 6 || i == 8 || i == 10 { out += "-" }
+    out += digits[data[i] / 16].to_string() + digits[data[i] % 16].to_string()
+  }
+  out
+}
+
+fn native_bytes(text: String) -> Result[Array[Int], String] {
+  if text.byte_len() != 36 {
+    return Err("expected UUID in 8-4-4-4-12 notation")
+  }
+  let mut nibbles: Array[Int] = []
+  for (i, c) in text.chars().enumerate() {
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != '-' {
+        return Err("invalid UUID")
+      }
+    } else {
+      nibbles = nibbles.push(c.to_digit(16).ok_or("invalid UUID")?)
+    }
+  }
+  if nibbles.len() != 32 {
+    return Err("invalid UUID")
+  }
+  let mut out: Array[Int] = []
+  for i in 0..<16 { out = out.push(nibbles[2 * i] * 16 + nibbles[2 * i + 1]) }
+  Ok(out)
+}
+
+fn native_parse(text: String) -> Result[String, String] { Ok(native_format(native_bytes(text)?)) }
+
+fn native_check(data: Array[Int], n: Int, message: String) -> Result[Array[Int], String] {
+  for x in data {
+    if x < 0 || x > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  if data.len() != n { Err(message) } else { Ok(data) }
+}
+
+fn native_from_bytes(data: Array[Int]) -> Result[String, String] {
+  Ok(native_format(native_check(data, 16, "expected 16 UUID bytes")?))
+}
+
+fn native_v7(millis: Int, random: Array[Int]) -> Result[String, String] {
+  if millis < 0 || millis >= 281474976710656 {
+    return Err("expected unsigned 48-bit Unix milliseconds")
+  }
+  let entropy = native_check(random, 10, "expected 10 UUIDv7 random bytes")?
+  let mut data: Array[Int] = []
+  for i in 0..<6 { data = data.push((millis >> (40 - 8 * i)) & 255) }
+  data = data.concat(entropy)
+  data[6] = (data[6] & 15) | 112
+  data[8] = (data[8] & 63) | 128
+  Ok(native_format(data))
+}

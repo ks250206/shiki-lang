@@ -3,7 +3,7 @@ title: ファイルと標準入力
 description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り、バッファ付きの書き込み、Reader / Writer と glob。
 ---
 
-[CLI の開発版](../rc/) に同梱されている例を使います。ここでの `Cli` と `Fs` は、手元の CLI で `shiki run` を使うときに利用できます。`Fs` の操作は、`Fs.open_reader`・`Fs.create_writer`・`Fs.append_writer` のストリームと `Io` の読み書きを含めて `--target native` でも使えます。権限は `shiki run --target native --policy FILE` か、ビルドした実行ファイルの `./program --policy FILE --` で渡し、ネイティブが読むのは `files`・`read_root`・`create_root`・`modify_root`・`file_limit`（と乱数の `random`、環境変数の `environment`）だけです。`Cli.args`・`Cli.stderr`・`Cli.exit` もネイティブで使えます（[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。パスの検査やエラーの文言はインタプリタと同じです（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。Playground と `--target wasm` ではファイルを扱えません。
+[CLI の開発版](../rc/) に同梱されている例を使います。ここでの `Cli` と `Fs` は、手元の CLI で `shiki run` を使うときに利用できます。`Fs` の操作は、`Fs.open_reader`・`Fs.create_writer`・`Fs.append_writer` のストリームと `Io` の読み書きを含めて `--target native` でも使えます。権限は `shiki run --target native --policy FILE` か、ビルドした実行ファイルの `./program --policy FILE --` で渡し、ネイティブが読むのは `files`・`read_root`・`create_root`・`modify_root`・`file_limit`（と乱数の `random`、環境変数の `environment`）です。Stage 2 のネイティブビルドは[ほかのホスト操作の許可](../build/)も読みます。`Cli.args`・`Cli.stderr`・`Cli.exit` もネイティブで使えます（[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。パスの検査やエラーの文言はインタプリタと同じです（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。Playground と `--target wasm` ではファイルを扱えません。
 
 ## パイプから数値を読む
 

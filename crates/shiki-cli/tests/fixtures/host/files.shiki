@@ -1,0 +1,105 @@
+// Every file operation with its result, including the failures (ADR 0349).
+import std.fs as fs
+import std.sys as sys
+
+fn length(text: Result[String, String]) -> Result[Int, String] {
+  text.map(fn(s: String) { s.len() })
+}
+
+fn size(meta: Result[FileMetadata, String]) -> Result[(String, Int), String] {
+  meta.map(fn(m: FileMetadata) { (m.kind, if m.modified_ms > 1600000000000 { m.size } else { -1 }) })
+}
+
+async fn temporary() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let dir = await sys.create_temp_dir("run-")?
+  let file = await Fs.create_temp_file("part-", ".txt")?
+  println(dir.starts_with("tmp/run-") && file.starts_with("tmp/part-") && file.ends_with(".txt"))
+  println(await Fs.replace_text(file, "draft"))
+  println(await Fs.read_text(file))
+  println(await Fs.write_text(dir + "/inner.txt", "inner"))
+  println(await sys.remove_temp(dir))
+  println(await Fs.exists(dir))
+  println((await sys.remove_temp("a.txt")).is_err())
+  println((await Fs.create_temp_dir("a/b")).is_err())
+  // `file` is removed when the program ends.
+  Ok(())
+}
+
+// "name/." is an entry of an existing directory, so it names neither a file
+// nor a directory to create, move or remove.
+async fn dots() effects { Async, FileSystem, Console } {
+  for path in ["a.txt/.", "none/.", "none//.", "none/./.", "deep/."] {
+    println(await Fs.replace_text(path, "x"))
+    println(await Fs.replace_bytes(path, [1]))
+    println(await Fs.write_text(path, "x"))
+    println(await Fs.create_dir(path))
+    // The reason depends on the platform.
+    println((await Fs.rename("copy.txt", path)).is_err())
+    println((await Fs.rename("deep", path)).is_err())
+    println((await Fs.rename(path, "moved")).is_err())
+    println((await Fs.remove(path)).is_err())
+  }
+  println(await Fs.read_text("a.txt"))
+  println(await Fs.create_dir("slash/"))
+  println(await Fs.list("."))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  println(await Fs.write_text("a.txt", "東京\n"))
+  println(await Fs.write_text("a.txt", "again"))
+  println(await Fs.append_text("a.txt", "x\n"))
+  println(await Fs.append_text("missing.txt", "x"))
+  println(await Fs.read_text("a.txt"))
+  println(await Fs.read_bytes("a.txt"))
+  println(await Fs.replace_text("a.txt", "short"))
+  println(await Fs.read_text("a.txt"))
+  println(await Fs.replace_text("created.txt", "by replace"))
+  println(await Fs.read_text("created.txt"))
+  println(await Fs.write_bytes("b.bin", [0, 255, 10]))
+  println(await Fs.read_bytes("b.bin"))
+  println(await Fs.read_text("b.bin"))
+  println(await Fs.replace_bytes("b.bin", []))
+  println(await Fs.read_bytes("b.bin"))
+  println(await Fs.write_bytes("c.bin", [1, 256]))
+  println(await Fs.exists("c.bin"))
+  println(await Fs.write_text("empty", ""))
+  println(await Fs.read_text("empty"))
+  println(length(await Fs.read_text("empty")))
+  println(await Fs.write_text("large", "0123456789".repeat(100)))
+  println(length(await Fs.read_text("large")))
+  println(await Fs.write_text("larger", "0123456789".repeat(410)))
+  println(await Fs.exists("larger"))
+  println(await Fs.create_dir("d"))
+  println(await Fs.create_dir("d"))
+  println(await Fs.create_dir("x/y"))
+  println(await fs.create_dir_all("deep/er/est"))
+  println(await Fs.write_text("d/z", "1"))
+  println(await Fs.write_text("d/y", "22"))
+  println(await Fs.list("d"))
+  println(await Fs.list("missing"))
+  println(await Fs.list("a.txt"))
+  println(await fs.walk("deep", 10))
+  println(await fs.glob("{d,deep}/**"))
+  println(size(await Fs.metadata("d/y")))
+  println(size(await Fs.metadata("d")).map(fn(m: (String, Int)) { m.0 }))
+  println(await Fs.metadata("missing"))
+  println(await Fs.rename("d/y", "d/x"))
+  println(await Fs.rename("missing", "d/w"))
+  println(await Fs.list("d"))
+  println(await Fs.remove("d"))
+  println(await Fs.remove("d/x"))
+  println(await Fs.remove("d/x"))
+  println(await Fs.remove("d/z"))
+  println(await Fs.remove("d"))
+  println(await Fs.exists("d"))
+  for path in ["", "/etc/hosts", "../a.txt", "d/../../a.txt"] {
+    println(await Fs.read_text(path))
+    println(await Fs.write_text(path, "x"))
+    println(await Fs.remove(path))
+  }
+  println(await fs.copy_text("a.txt", "copy.txt"))
+  println(await fs.read_all_lines("a.txt", 5))
+  await dots()
+  println(await temporary())
+  Ok(())
+}
