@@ -148,13 +148,12 @@ static double dense_max(double x, const double *y, size_t n) {
 #endif
   for (size_t i = 0; i < n; ++i) {
     double z = y[i];
-#if defined(__aarch64__) || defined(_M_ARM64)
-    /* Two NaNs meet only after a signaling one. Name the operand order. */
+    /* Two NaNs meet only after a signaling one. Name the operand order, since
+       GCC also swaps the operands of fmax when it optimizes. */
     if (isnan(x) && isnan(z)) {
       x = dense_first_nan(x, z);
       continue;
     }
-#endif
     x = fmax(x, z);
   }
   return x;

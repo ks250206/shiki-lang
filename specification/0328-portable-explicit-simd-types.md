@@ -151,7 +151,7 @@ the bits it had before. No BLAS, `-m` flag or CPU detection is needed.
 - **`max`.** Clang and GCC split an `fmax` loop into several maxima by
   themselves, which can return the other zero, or another result after a
   signaling NaN. The loop is therefore pinned to one chain.
-- **NaN.** C lets a compiler swap the operands of `+` and `*`, which changes the
+- **NaN.** C lets a compiler swap the operands of `+`, `*` and `fmax`, which changes the
   payload when both are NaN. The kernels select it explicitly, as the hardware
   does: x86-64 keeps the left NaN, arm64 prefers a signaling one. A matmul cell
   that is NaN is computed again in source order. `F32` storage and `Simd` still
