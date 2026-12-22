@@ -421,7 +421,7 @@ static const char *op_system(HostCall *c) {
     if (!error) { c->out.inner = TEXT; c->out.kind = NICHE_OPT; }
     return error;
 }
-#ifdef SHIKI_HOST_PROCESS
+#if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
 static const char *op_process(HostCall *c) {
     return host_process(c->ctx, c->f, c->name, c->a, &c->out);
 }
@@ -494,7 +494,7 @@ static const struct {
     {"Sys.cwd", "", SELF, op_system},
     {"Sys.home_dir", "", SELF, op_system},
     {"Sys.temp_dir", "", SELF, op_system},
-#ifdef SHIKI_HOST_PROCESS
+#if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
     {"Process.run", "sa", SELF, op_process},
     {"Process.spawn", "sasas", SELF, op_process},
     {"Signal.listen", "", SELF, op_signal},

@@ -25,6 +25,25 @@ async fn temporary() -> Result[Unit, String] effects { Async, FileSystem, Consol
   Ok(())
 }
 
+// "name/." is an entry of an existing directory, so it names neither a file
+// nor a directory to create, move or remove.
+async fn dots() effects { Async, FileSystem, Console } {
+  for path in ["a.txt/.", "none/.", "none//.", "none/./.", "deep/."] {
+    println(await Fs.replace_text(path, "x"))
+    println(await Fs.replace_bytes(path, [1]))
+    println(await Fs.write_text(path, "x"))
+    println(await Fs.create_dir(path))
+    // The reason depends on the platform.
+    println((await Fs.rename("copy.txt", path)).is_err())
+    println((await Fs.rename("deep", path)).is_err())
+    println((await Fs.rename(path, "moved")).is_err())
+    println((await Fs.remove(path)).is_err())
+  }
+  println(await Fs.read_text("a.txt"))
+  println(await Fs.create_dir("slash/"))
+  println(await Fs.list("."))
+}
+
 async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
   println(await Fs.write_text("a.txt", "東京\n"))
   println(await Fs.write_text("a.txt", "again"))
@@ -80,6 +99,7 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
   }
   println(await fs.copy_text("a.txt", "copy.txt"))
   println(await fs.read_all_lines("a.txt", 5))
+  await dots()
   println(await temporary())
   Ok(())
 }

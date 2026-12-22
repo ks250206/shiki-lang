@@ -1,5 +1,5 @@
 // The file formats of the standard library through Fs, and the process
-// adapters through a stand-in for the Python scripts.
+// adapters through a stand-in for the Python interpreter.
 import std.columnar as columnar
 import std.data as data
 import std.hdf5 as hdf5
@@ -11,11 +11,12 @@ import std.time as time
 import std.zarr as zarr
 
 async fn bridges(table: data.DataFrame) -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
-  let bridge = columnar.Bridge { python: "/bin/sh", script: "bridge.sh" }
+  let python = await Cli.args()?[0]
+  let bridge = columnar.Bridge { python, script: "bridge.py" }
   await columnar.write(bridge, table, "table.json", "table.arrow")?
   println(await columnar.read(bridge, "table.arrow")? == table)
   println(await columnar.read(bridge, "other"))
-  let h5 = hdf5.Bridge { python: "/bin/sh", script: "bridge.sh" }
+  let h5 = hdf5.Bridge { python, script: "bridge.py" }
   let c = signal.Calibration { gain: 0.5, offset: -1.0 }
   let start = time.parse("2026-01-01T09:00:00+09:00")?
   let x = signal.sampled(start, time.Duration { millis: 10 }, [Some(2.0), None, Some(10.0)], "V", c)?

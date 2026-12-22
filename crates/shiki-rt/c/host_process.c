@@ -1,4 +1,4 @@
-#if defined(SHIKI_USER_HOST) && defined(SHIKI_HOST_PROCESS)
+#if defined(SHIKI_USER_HOST) && defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
 // Child processes and signals. Only a program that performs one of these
 // operations defines SHIKI_HOST_PROCESS, so the others never link fork, exec
 // or a signal handler. POSIX only: the compiler rejects them on Windows.
@@ -53,18 +53,20 @@ static int64_t monotonic_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-// Both ends are above the standard descriptors, which the child replaces.
-static int open_pipe(int fds[2]) {
-    int raw[2], code = 0;
-    fds[0] = fds[1] = -1;
-    if (pipe(raw)) return errno;
-    for (int i = 0; i < 2; ++i) {
-        fds[i] = fcntl(raw[i], F_DUPFD_CLOEXEC, 3);
-        if (fds[i] < 0 && !code) code = errno;
-    }
-    close(raw[0]);
-    close(raw[1]);
+// Move a descriptor above the standard ones, which the child replaces. dup2
+// of a descriptor onto itself would leave it closed by exec.
+static int above_standard(int raw, int *fd) {
+    if (raw < 0) return errno;
+    *fd = fcntl(raw, F_DUPFD_CLOEXEC, 3);
+    int code = *fd < 0 ? errno : 0;
+    close(raw);
     return code;
+}
+static int open_pipe(int fds[2]) {
+    int raw[2];
+    if (pipe(raw)) return errno;
+    int code = above_standard(raw[0], &fds[0]), second = above_standard(raw[1], &fds[1]);
+    return code ? code : second;
 }
 static void close_end(int *fd) {
     if (*fd >= 0) close(*fd);
@@ -83,11 +85,8 @@ static const char *child_start(char **argv, char **envp, const char *cwd, int de
     int code = open_pipe(status);
     if (!code) code = open_pipe(out);
     if (!code && detailed && !(code = open_pipe(in))) code = open_pipe(err);
-    if (!code && !detailed) {
-        in[0] = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        err[1] = open("/dev/null", O_WRONLY | O_CLOEXEC);
-        if (in[0] < 0 || err[1] < 0) code = errno;
-    }
+    if (!code && !detailed && !(code = above_standard(open("/dev/null", O_RDONLY | O_CLOEXEC), &in[0])))
+        code = above_standard(open("/dev/null", O_WRONLY | O_CLOEXEC), &err[1]);
     if (!code && (c->pid = fork()) < 0) code = errno;
     if (!code && !c->pid) {
         struct sigaction act;
@@ -286,8 +285,10 @@ static void signal_record(int number) {
         if (!signal_pending[i]) { signal_pending[i] = 1; continue; }
         // One of this kind is still undelivered. Restore the default action
         // and send it again, so repeated signals always end a stuck program.
+        // Only async-signal-safe calls are allowed here.
         struct sigaction act;
-        memset(&act, 0, sizeof act);
+        sigemptyset(&act.sa_mask);
+        act.sa_flags = 0;
         act.sa_handler = SIG_DFL;
         sigaction(number, &act, NULL);
         raise(number);

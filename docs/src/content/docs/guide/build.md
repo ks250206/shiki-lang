@@ -202,13 +202,14 @@ Ok(())
 | ポリシーのキー | 許可する操作 |
 | --- | --- |
 | `files`、または `read_root`・`create_root`・`modify_root` | `Fs` と、`Fs` で開いたストリームの `Io`。一時ファイルには `files.temp` |
-| `file_limit` | 1 回で読み書きする量の上限。既定は 65536 バイト |
+| `file_limit` | 1 回で読み書きする量の上限。既定は 4 MiB |
 | `environment` | `Env.get`・`Env.list` に見せる変数名 |
 | `processes`、`spawns` | `Process.run`、`Process.spawn`。引数全体、環境変数、作業ディレクトリ、標準入力の有無まで一致する場合だけ起動 |
 | `timeout_ms` | 子プロセスを待つ時間 |
 | `system`、`signals` | `Sys.*` の項目と、`Signal.listen` で受け取るシグナル |
 | `random` | `Random.bytes`、`std.uuid`・`std.ulid`・`std.nanoid` の生成関数 |
 | `clock` | `false` で時刻の読み取りを拒否 |
+| `c_functions` | [`extern "C"` の関数](../async/)の呼び出し |
 
 相対パスはポリシーファイルのあるディレクトリが基準です。未知のキーや不正な値があると、プログラムを始めずに終了コード 2 で止まります。
 

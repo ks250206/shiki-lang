@@ -2801,6 +2801,11 @@ fn host_handles() {
             "",
             "let m: Map[String, FileReader] = Map.new().insert(\"r\", r)\n  println(m)",
         ),
+        // The type of a generic call is a variable until it is resolved.
+        with(
+            "fn id[T](x: T) -> T { x }",
+            "await Io.write(w, id(\"hello\"))?\n  await Io.write(id(w), id([1]))?\n  println(await Io.read(id(r), id(2))?)",
+        ),
         // A source declaration may use the name of a handle.
         "struct Platform { x: Int }\nstruct Stdin { p: Platform }\nfn f() -> Int { Stdin { p: Platform { x: 1 } }.p.x }".into(),
     ];
@@ -2826,6 +2831,8 @@ fn host_handles() {
         "println(await Io.read(r, \"x\")?)",
         "println(await Io.read(r)?)",
         "await Io.write(w, 1)?",
+        "await Io.write(w, Some(1).unwrap())?",
+        "await Io.write(w, [Some(true).unwrap()])?",
         "println(await Fs.next(r)?)",
         "println(await read(w)?)",
         "println(await Clock.now_millis()?)",

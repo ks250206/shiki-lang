@@ -18,6 +18,8 @@ async fn both[R: Reader, W: Writer](r: R, w: W) -> Result[Unit, String] effects 
   await Io.close(r)
 }
 
+fn id[T](x: T) -> T { x }
+
 async fn half(x: Int) -> Int effects { Async } { x / 2 }
 
 async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
@@ -29,6 +31,9 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
   println(await Io.read(other, 1))
   let b = await Io.buffer()?
   println(await both(r, b))
+  println(await Io.contents(b))
+  println(await Io.write(id(b), id("text")))
+  println(await Io.write(b, id([33])))
   println(await Io.contents(b))
   println(await first(Box { item: b }, 1))
   println(await both(b, b))

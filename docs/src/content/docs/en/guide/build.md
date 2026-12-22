@@ -201,13 +201,14 @@ The run writes `data/report.txt` and removes the temporary directory on exit.
 | Policy key | Allows |
 | --- | --- |
 | `files`, or `read_root`, `create_root` and `modify_root` | `Fs`, and `Io` on streams opened by `Fs`. Temporary entries also need `files.temp` |
-| `file_limit` | Maximum bytes for one read or write, 65536 by default |
+| `file_limit` | Maximum bytes for one read or write, 4 MiB by default |
 | `environment` | Variable names visible to `Env.get` and `Env.list` |
 | `processes`, `spawns` | `Process.run` and `Process.spawn`. The full argument list, environment, working directory and use of standard input must match |
 | `timeout_ms` | Time to wait for a child process |
 | `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
 | `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |
 | `clock` | `false` rejects clock reads |
+| `c_functions` | Calls to [`extern "C"` functions](../async/) |
 
 Relative paths start at the directory of the policy file. An unknown key or invalid value stops the program with status 2 before `main` starts.
 

@@ -2,6 +2,24 @@
 // File operations below the roots of the policy. On POSIX every component is
 // opened relative to its parent's descriptor and none of them may be a
 // symbolic link, so no rename can move a path out of its root.
+
+// Join the components of a relative path, dropping "." and repeated "/".
+static char *normal_path(const char *path) {
+    char *out = malloc(strlen(path)+1), *end = out;
+    if (!out) return NULL;
+    while (*path) {
+        size_t n = strcspn(path, "/");
+        if (n && !(n == 1 && *path == '.')) {
+            if (end != out) *end++ = '/';
+            memcpy(end, path, n);
+            end += n;
+        }
+        path += n + (path[n] == '/');
+    }
+    *end = 0;
+    return out;
+}
+
 #ifndef _WIN32
 #include <dirent.h>
 static int roots[ROOTS] = {-1, -1, -1};
@@ -16,6 +34,7 @@ typedef struct {
     int root, dir;
     char *leaf;      // "." for the root itself
     int directory;   // the path ends in "/" or "/."
+    int dot;         // its last component is "."
     const char *shown;
 } Place;
 
@@ -37,7 +56,13 @@ static const char *place_open(int root, char *path, const char *shown, Place *p)
         char *next = at+n;
         p->directory = *next == '/';
         if (*next) *next++ = 0;
-        if (!n || !strcmp(at, ".")) { p->directory = 1; at = next; continue; }
+        if (!n || !strcmp(at, ".")) {
+            p->directory = 1;
+            p->dot |= n != 0;
+            at = next;
+            continue;
+        }
+        p->dot = 0;
         if (strcmp(p->leaf, ".")) {
             int dir = openat(p->dir, p->leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (dir < 0) {
@@ -63,6 +88,17 @@ static const char *place_stat(const Place *p, struct stat *st) {
     return NULL;
 }
 
+// "name/." is an entry of an existing directory. It cannot be created, moved
+// or removed, unlike "name" and "name/". An existing one fails with `code`.
+static const char *place_named(const Place *p, int code) {
+    struct stat st;
+    if (!p->dot) return NULL;
+    const char *error = place_stat(p, &st);
+    if (error) return error;
+    errno = code;
+    return place_error(p);
+}
+
 // Check the kind before opening, because opening a device can act on it, and
 // again on the descriptor.
 static const char *place_regular(const Place *p, int flags, int *fd, struct stat *st) {
@@ -77,6 +113,8 @@ static const char *place_regular(const Place *p, int flags, int *fd, struct stat
     return error;
 }
 static const char *place_create(const Place *p, int *fd) {
+    const char *error = place_named(p, EEXIST);
+    if (error) return error;
     if (p->directory) { errno = EISDIR; return place_error(p); }
     *fd = openat(p->dir, p->leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
     return *fd < 0 ? place_error(p) : NULL;
@@ -192,10 +230,12 @@ static const char *files_replace(const Place *p, const char *name, const unsigne
     static U serial;
     struct stat st;
     int missing = 0, fd = -1;
-    if (fstatat(p->dir, p->leaf, &st, AT_SYMLINK_NOFOLLOW)) {
-        if (errno != ENOENT) return place_error(p);
+    const char *error = place_stat(p, &st);
+    if (error) {
+        if (errno != ENOENT) return error;
         // Creating needs both grants on the same root.
         if (!grants.unified || !host_granted(CREATE_ROOT)) return host_error("permission denied: %s", name);
+        if (p->directory) return error;
         missing = 1;
     } else if (!S_ISREG(st.st_mode)) return "expected a regular file";
     size_t cap = strlen(p->leaf) + 64;
@@ -229,6 +269,7 @@ static const char *files_rename(const Place *from, Slot target) {
     if (!error) {
         struct stat st;
         if (!strcmp(to.leaf, ".")) error = "cannot modify the granted root";
+        else if ((error = place_named(from, EBUSY)) || (error = place_named(&to, EBUSY))) {}
         else if (to.directory && !fstatat(from->dir, from->leaf, &st, AT_SYMLINK_NOFOLLOW)
                  && !S_ISDIR(st.st_mode)) { errno = ENOTDIR; error = place_error(from); }
         else if (renameat(from->dir, from->leaf, to.dir, to.leaf)) error = place_error(from);
@@ -253,7 +294,8 @@ static const char *files_call(Frame *f, const char *name, int root, char *path,
     if (!strcmp(name, "Fs.list")) error = files_list(f, &p, v);
     else if (!strcmp(name, "Fs.metadata")) error = files_metadata(f, &p, v);
     else if (!strcmp(name, "Fs.create_dir")) {
-        if (mkdirat(p.dir, p.leaf, 0777)) error = place_error(&p);
+        error = place_named(&p, EEXIST);
+        if (!error && mkdirat(p.dir, p.leaf, 0777)) error = place_error(&p);
     } else if (!strcmp(name, "Fs.create_writer")) {
         error = place_create(&p, &fd);
         if (!error) error = host_open(f, FILE_WRITER, fd, v, NULL);
@@ -272,6 +314,7 @@ static const char *files_call(Frame *f, const char *name, int root, char *path,
         if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) error = "expected a regular file or directory";
         else if (!strcmp(name, "Fs.rename")) error = files_rename(&p, arg);
         else if (!strcmp(name, "Fs.append_text")) error = files_append(&p, arg);
+        else if ((error = place_named(&p, EINVAL))) {}
         else if (unlinkat(p.dir, p.leaf, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0)) error = place_error(&p);
     }
     free(owned);
@@ -339,29 +382,12 @@ static const char *temp_remove(size_t i) {
     return error;
 }
 
-// Join the components of a relative path, dropping "." and repeated "/".
-static char *normal_path(const char *path) {
-    char *out = malloc(strlen(path)+1), *end = out;
-    if (!out) return NULL;
-    while (*path) {
-        size_t n = strcspn(path, "/");
-        if (n && !(n == 1 && *path == '.')) {
-            if (end != out) *end++ = '/';
-            memcpy(end, path, n);
-            end += n;
-        }
-        path += n + (path[n] == '/');
-    }
-    *end = 0;
-    return out;
-}
-
 static const char *temp_name(Slot part, const char *what, size_t limit) {
     const unsigned char *p = part.ptr;
     int valid = part.u.len <= limit;
     for (size_t i = 0; valid && i < part.u.len; ++i)
         valid = p[i] >= 32 && p[i] != 127 && !strchr("/\\:", p[i]) &&
-                !(p[i] == 0xc2 && p[i+1] < 160);
+                !(p[i] == 0xc2 && i+1 < part.u.len && p[i+1] < 160);
     return valid ? NULL : host_error(
         "temporary %s must be at most %zu bytes without '/', '\\', ':' or control characters", what, limit);
 }
@@ -497,9 +523,15 @@ static void files_finish(void) {
 static const char *open_guest(char *path, const char *shown, int exists, int *fd, int *found) {
     wchar_t name[32768], final[32768];
     size_t prefix = wcslen(root_name);
+    size_t len = strlen(path);
+    int directory = path[len-1] == '/' || (path[len-1] == '.' && (len == 1 || path[len-2] == '/'));
+    // The canonical root starts with "\\?\", which turns off "." and "//".
+    char *plain = normal_path(path);
+    if (!plain) return "allocation failed";
     memcpy(name, root_name, prefix*sizeof(wchar_t));
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, name+prefix, (int)(32768-prefix)))
-        return "invalid file name";
+    int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, plain, -1, name+prefix, (int)(32768-prefix));
+    free(plain);
+    if (!converted) return "invalid file name";
     for (wchar_t *p = name+prefix; *p; ++p) if (*p == L'/') *p = L'\\';
     HANDLE h = CreateFileW(name, exists ? FILE_READ_ATTRIBUTES : GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
@@ -512,11 +544,17 @@ static const char *open_guest(char *path, const char *shown, int exists, int *fd
     }
     DWORD n = GetFinalPathNameByHandleW(h, final, 32768, 0);
     BY_HANDLE_FILE_INFORMATION info;
-    if (!n || n >= 32768 || wcsncmp(root_name, final, prefix) ||
+    // The root itself has no final backslash, unless it is a whole drive.
+    size_t inside = n == prefix-1 ? n : prefix;
+    if (!n || n >= 32768 || wcsncmp(root_name, final, inside) ||
         !GetFileInformationByHandle(h, &info) || GetFileType(h) != FILE_TYPE_DISK ||
         (!exists && (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))) {
         CloseHandle(h);
         return "expected a regular file";
+    }
+    if (directory && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(h);
+        return host_error("not a directory: %s", shown);
     }
     *found = 1;
     if (exists) { CloseHandle(h); return NULL; }

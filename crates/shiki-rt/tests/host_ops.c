@@ -196,6 +196,54 @@ static void files(void) {
     set(0, TEXT, "b/a");
     err("Fs.exists", 1, "not a directory: b/a");
 
+    // "name/." is an entry of an existing directory. It never names a file,
+    // and nothing can create, move or remove it.
+    static const char *const ends[] = {"/.", "/./", "//.", "/./."};
+    for (size_t i = 0; i < sizeof ends / sizeof *ends; ++i) {
+        char path[16], shown[64];
+        int slash = ends[i][strlen(ends[i])-1] == '/';
+        set(1, TEXT, "x");
+        snprintf(path, sizeof path, "new%s", ends[i]);
+        set(0, TEXT, path);
+        snprintf(shown, sizeof shown, "file not found: %s", path);
+        err("Fs.create_dir", 1, shown);
+        err("Fs.write_text", 2, shown);
+        err("Fs.create_writer", 1, shown);
+        if (slash) snprintf(shown, sizeof shown, "is a directory: %s", path);
+        err("Fs.replace_text", 2, shown);
+        snprintf(path, sizeof path, "b%s", ends[i]);
+        set(0, TEXT, path);
+        snprintf(shown, sizeof shown, slash ? "is a directory: %s" : "not a directory: %s", path);
+        err("Fs.replace_text", 2, shown);
+        snprintf(shown, sizeof shown, "not a directory: %s", path);
+        err("Fs.create_dir", 1, shown);
+        set(1, TEXT, path);
+        set(0, TEXT, "dir");
+        err("Fs.rename", 2, "not a directory: dir");
+        snprintf(path, sizeof path, "new%s", ends[i]);
+        set(1, TEXT, path);
+        err("Fs.rename", 2, "file not found: dir");
+        set(0, TEXT, "b");
+        err("Fs.rename", 2, "file not found: b");
+        snprintf(path, sizeof path, "dir%s", ends[i]);
+        set(0, TEXT, path);
+        snprintf(shown, sizeof shown, "file already exists: %s", path);
+        err("Fs.create_dir", 1, shown);
+        set(1, TEXT, "moved");
+        assert(!perform("Fs.rename", 2) && frame->slots[OUT].word == 1);
+        assert(!perform("Fs.remove", 1) && frame->slots[OUT].word == 1);
+    }
+    set(0, TEXT, ".");
+    names = ok("Fs.list", 1);
+    assert(names.u.len == 2 && is_text(array_item(names, 0), "b") && is_text(array_item(names, 1), "dir"));
+    set(0, TEXT, "b");
+    bytes = ok("Fs.read_bytes", 1);
+    assert(bytes.u.len == 3 && !memcmp(bytes.ptr, gap, 3));
+    // A final "/" alone may name a new directory.
+    set(0, TEXT, "new/");
+    ok("Fs.create_dir", 1);
+    ok("Fs.remove", 1);
+
     // A writer flushes on its last release, and a rejected write keeps it open.
     set(0, TEXT, "log");
     ok("Fs.create_writer", 1);
@@ -219,6 +267,11 @@ static void files(void) {
     err("Io.read_line", 1, "stream closed");
 
     set(0, TEXT, "t");
+    set(1, TEXT, ".x");
+    // The last byte may start a C1 control character of a longer text.
+    frame->slots[1].u.len = 2;
+    ((unsigned char *)frame->slots[1].ptr)[1] = 0xc2;
+    assert(!temp_name(frame->slots[1], "suffix", 32));
     set(1, TEXT, ".x");
     assert(is_text(ok("Fs.create_temp_dir", 1), "tmp/area/t1"));
     assert(is_text(ok("Fs.create_temp_file", 2), "tmp/area/t2.x"));
@@ -285,6 +338,19 @@ static void processes(void) {
     text_array(1, NULL, 0);
     err("Process.run", 2, "No such file or directory (os error 2)");
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+    // The child gets its standard descriptors when the program has none.
+    set(0, TEXT, "/bin/sh");
+    static const char *const open3[] = {"-c", "cat; echo x >&2 && echo ok"};
+    text_array(1, open3, 2);
+    int saved[3];
+    for (int i = 0; i < 3; ++i) assert((saved[i] = fcntl(i, F_DUPFD_CLOEXEC, 10)) > 2);
+    for (int closed = 1; closed < 8; ++closed) {
+        for (int i = 0; i < 3; ++i) if (closed & (1 << i)) close(i);
+        U stopped = perform("Process.run", 2);
+        for (int i = 0; i < 3; ++i) dup2(saved[i], i);
+        assert(!stopped && !frame->slots[OUT].word && is_text(project(frame->slots[OUT], 0), "ok\n"));
+    }
+    for (int i = 0; i < 3; ++i) close(saved[i]);
     ok("Signal.listen", 0);
     raise(SIGHUP);
     raise(SIGTERM);
@@ -296,6 +362,7 @@ static const char policy[] =
     "\"file_limit\":32,\"random\":true,\"environment\":[\"SHIKI_B\",\"SHIKI_A\",\"SHIKI_B\"],"
     "\"system\":[\"platform\",\"pid\"],\"signals\":[\"hangup\",\"terminate\"],\"timeout_ms\":500,"
     "\"receive_limit\":1024,\"processes\":[[\"/bin/sh\",\"-c\",\"yes 0123456789\"],[\"/bin/sleep\",\"5\"],"
+    "[\"/bin/sh\",\"-c\",\"cat; echo x >&2 && echo ok\"],"
     "[\"/shiki/missing\"]],\"spawns\":[{\"argv\":[\"/bin/sh\",\"-c\",\"cat; echo $K >&2; exit 3\"],"
     "\"stdin\":true,\"env\":{\"K\":\"v\"}}]}";
 

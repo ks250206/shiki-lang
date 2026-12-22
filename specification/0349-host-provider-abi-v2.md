@@ -151,7 +151,8 @@ libraries.
 * The runtime serves the three pipes of a child together. On `timeout_ms`, the
   output limit or an I/O error it kills the child, and it reaps the child on
   every path. Processes started by the child are not tracked, as in the
-  interpreter. Descriptors other than the standard ones close on exec.
+  interpreter. Descriptors other than the standard ones close on exec, and
+  the child gets all three even if the program was started without them.
 * `Signal.listen` and `Signal.next` install handlers for the granted signals
   only. A handler records one pending signal of each kind. A second one of the
   same kind restores the default action and is sent again, so repeated signals
@@ -170,15 +171,18 @@ operation and adds the operations to its row.
 of a table naming its reader, so a new grant adds a row without changing the
 others. The native runtime accepts `files`, `read_root`, `create_root`,
 `modify_root`, `file_limit`, `clock`, `random`, `environment`, `system`,
-`signals`, `processes`, `spawns`, `timeout_ms` and `receive_limit`. Unknown
-or duplicate keys and invalid values exit with status 2. Unlike the
+`signals`, `processes`, `spawns`, `timeout_ms`, `receive_limit` and
+`c_functions`, whose grants belong to [ADR 0350](0350-user-extern-c-ffi.md).
+Unknown or duplicate keys and invalid values exit with status 2. Unlike the
 interpreter, the parser also rejects `null` for an optional field and a JSON
 array as the document.
 
 Every operation checks its grant immediately before the OS call. The build
 never reads a policy and generated code never omits a check. Paths resolve
 component by component from the root descriptor without following symbolic
-links. Creation and replacement use exclusive creation and rename. A process
+links. Creation and replacement use exclusive creation and rename. A path
+that ends in `/.` names an entry of an existing directory, so creating,
+replacing, moving or removing it is an error. A process
 grant matches the complete argument list, and `spawns` also matches the
 environment, directory and use of standard input.
 

@@ -5,6 +5,14 @@ use super::{Command, Path, RUST, Value, fs, success};
 use std::{io::Write, path::PathBuf, process::Output, process::Stdio};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/host");
+// The macOS shell has no -I option, so the script itself takes it.
+const PYTHON: &str = r#"#!/bin/sh
+case "$1 $2 $3" in
+"-I bridge.py read") exec /bin/cat "$4" ;;
+"-I bridge.py write") exec /bin/cp "$4" "$5" ;;
+esac
+exit 2
+"#;
 const INPUT: &[u8] = b"first\nsecond\nrest";
 
 struct Suite<'a> {
@@ -18,6 +26,11 @@ impl Suite<'_> {
     fn fixture(&self, name: &str) {
         fs::copy(Path::new(FIXTURES).join(name), self.src).unwrap();
         (self.build)();
+    }
+
+    /// The program that stands in for `python -I bridge.py read|write`.
+    fn python(&self) -> String {
+        self.work.join("python").to_str().unwrap().into()
     }
 
     fn policy(&self) -> Value {
@@ -36,13 +49,14 @@ impl Suite<'_> {
             argv(&["/bin/sh", "-c", "kill -9 $$"]),
             argv(&["/bin/sleep", "30"]),
         ];
+        let python = self.python();
         for args in [
             &["read", "table.arrow"][..],
             &["write", "table.json", "table.arrow"],
             &["read", "signal.h5"],
             &["write", "signal.json", "signal.h5"],
         ] {
-            spawns.push(argv(&[&["/bin/sh", "-I", "bridge.sh"], args].concat()));
+            spawns.push(argv(&[&[&python, "-I", "bridge.py"], args].concat()));
         }
         serde_json::json!({
             "files": {"root": ".", "allow": ["read", "create", "modify"], "temp": "tmp"},
@@ -73,13 +87,12 @@ impl Suite<'_> {
             ("other.txt", "other"),
             ("gone.txt", "gone"),
             ("empty.txt", ""),
-            (
-                "bridge.sh",
-                "if [ \"$1\" = read ]; then exec cat \"$2\"; else exec cp \"$2\" \"$3\"; fi\n",
-            ),
+            ("python", PYTHON),
         ] {
             fs::write(self.work.join(name), text).unwrap();
         }
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(self.python(), executable).unwrap();
         // The link leaves the granted directory.
         std::os::unix::fs::symlink("..", self.work.join("link")).unwrap();
     }
@@ -258,7 +271,7 @@ fn operations(suite: &Suite, policy: &str, providers: bool) {
     if providers {
         for name in ["formats", "values"] {
             suite.fixture(&format!("{name}.shiki"));
-            success(suite.compare(false, policy, &[]).0);
+            success(suite.compare(false, policy, &[&suite.python()]).0);
         }
         // Only the domains in use are linked from the archive.
         let names = symbols(suite.exe);

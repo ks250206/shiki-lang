@@ -1472,7 +1472,7 @@ fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
   for arg in args[1..<count] {
     let (next, t) = expr(st, arg)?
     // Io.write takes UTF-8 text or bytes.
-    st = if n.text != "Io.write" { unify_at(next, Ty.TyInt, t, next.arena[arg].span)? } else if t == Ty.TyString { next } else { unify_at(next, Ty.TyArray(Ty.TyInt), t, next.arena[arg].span)? }
+    st = if n.text != "Io.write" { unify_at(next, Ty.TyInt, t, next.arena[arg].span)? } else if res(next, t) == Ty.TyString { next } else { unify_at(next, Ty.TyArray(Ty.TyInt), t, next.arena[arg].span)? }
   }
   let t = res(st, handle)
   if types.has_var(t) {
