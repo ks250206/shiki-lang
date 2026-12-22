@@ -68,7 +68,8 @@ fn build_core(dir: &Path, stage: Option<&Path>, src: &Path, exe: &Path, trace: &
         .env("SHIKI_PIPELINE_TRACE", trace)
         .args(["build"])
         .arg(src)
-        .args(["--target=native", "--pipeline=core", "-o"])
+        // Explanations need source paths for every injected provider too.
+        .args(["--target=native", "--pipeline=core", "--explain", "-o"])
         .arg(exe);
     if let Some(s) = stage {
         cmd.env("SHIKI_STAGE2_BIN", s);

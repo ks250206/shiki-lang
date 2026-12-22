@@ -777,7 +777,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !native && !device && !bootstrap && (await extended_host(pkg)) {
     return Ok(())
   }
-  let trace_files = if trace { pkg.trace_files } else { [] }
+  let mut trace_files = if trace { pkg.trace_files } else { [] }
   let disabled = if wasi || ["wasm-gc", "js", "gpu"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
   let key = if !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
@@ -849,6 +849,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let mut cur_sources = bound
     let mut cur_checked = checked.unwrap()
     let mut cur_files = pkg.files
+    let mut cur_trace_files = pkg.trace_files
     let mut changed = false
     for _ in 0..<4 {
       let next_sources = native_formats.specialize(cur_checked, cur_sources)
@@ -878,6 +879,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       if sources == cur_sources { break }
       changed = true
+      // Keep original paths for user files. Injected providers use their
+      // module keys as paths, including for --explain with --no-dbg.
+      for i in cur_files.len()..<files.len() { cur_trace_files = cur_trace_files.push(files[i]) }
       for i in 0..<sources.len() { files[i] = (files[i].0, sources[i].1) }
       cur_checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })?
       cur_sources = sources
@@ -885,7 +889,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if changed {
       checked = Some(cur_checked)
-      pkg = Package { sources: cur_sources, files: cur_files, parsed: Map.new(), ..pkg }
+      pkg = Package { sources: cur_sources, files: cur_files, trace_files: cur_trace_files, parsed: Map.new(), ..pkg }
+      if trace { trace_files = pkg.trace_files }
     }
   }
   // Inspect type arguments too, e.g. a direct fft().is_ok() only
@@ -1108,7 +1113,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         let mut result = [pipeline, json.to_string(), explain.to_string(), out, emit, ""]
         if explain {
           for (i, (name, source)) in pkg.sources.iter().enumerate() {
-            result = result.push(name).push(pkg.trace_files[i].0).push(source)
+            let path = pkg.trace_files.get(i).unwrap_or((name, source)).0
+            result = result.push(name).push(path).push(source)
           }
         }
         return await service("\0native", result)
