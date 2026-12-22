@@ -48,6 +48,7 @@ enum {
   NICHE_ERR,
   OCTETS,
   BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
+  SPENT, // #617: the slot of a dead owner, holding only its empty storage
   CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 122, TENSOR = 121
 };
 // ADR 0333 (#606). Where an owner's payload lives. Every constructor
@@ -63,7 +64,8 @@ struct Header {
   U tag;
   // One 32-bit word as before. Depth stays below SHIKI_VALUE_DEPTH + 2.
   unsigned depth : 24, layout : 8;
-  // len counts owned child slots only. Text has no children.
+  // len counts owned child slots only. Text has no children. An owner of
+  // Slots uses text_len and ascii_prefix for update_array_depth.
   size_t len, capacity, text_len;
   const char *descriptor;
   Header *pending;
@@ -140,7 +142,8 @@ static Order *sorted_buckets(Table *t) {
   X(frame_count) X(chunk_count) X(chunk_reuse_count) X(frame_init_bytes) \
   X(copy_bytes) X(cow_count) X(cow_bytes) X(opcode_count) X(worker_count) \
   X(frameless_count) X(sync_count) X(reload_count) X(vector_checks_elided) \
-  X(inline_count)
+  X(inline_count) X(reuse_candidate_count) X(reuse_hit_count) \
+  X(reuse_shared_count) X(reuse_incompatible_count) X(reuse_abandoned_count)
 #define COUNT_FIELD(name) size_t name;
 typedef struct { SHIKI_COUNTS(COUNT_FIELD) } Counts;
 #undef COUNT_FIELD
@@ -235,7 +238,9 @@ typedef char check_hybrid_slots[
     offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
     offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
     offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
-    offsetof(Slot, u) == 40 && UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
+    offsetof(Slot, u) == 40 && offsetof(Slot, inner) == 16 &&
+    CLOSURE == 8 && TAG == 10 && INLINE == 11 && NICHE_OPT == 12 &&
+    UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
     OCTETS == 15 && BYTE_ARRAY == 16 && CHARACTER == 35 && FLOAT64 == 79 &&
     TENSOR == 121 && FLOAT32 == 122 ? 1 : -1];
 // A constant site record in the module. Operand ids precede literal bytes.
@@ -287,8 +292,10 @@ static Slot retain(Frame *f, Slot v) {
 }
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
-  if (h && f->counts)
+  if (h && f->counts) {
     ++f->counts->release_count;
+    if (v->kind == SPENT) ++f->counts->reuse_abandoned_count;
+  }
   memset(v, 0, sizeof(*v));
   if (!h || dec_ref(h))
     return;
@@ -376,6 +383,72 @@ static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride) {
 typedef struct { Header h; Slot slots[]; } FixedObject;
 static Header *allocate_fixed(Frame *f, size_t n) {
   return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot));
+}
+// ADR 0348, #617. Encodings shared with native_codegen/emit/slots.rs: an edge
+// that keeps the storage of dying owners, and a value operation with a token.
+#define REUSE_EDGE 0x80000000u
+#define REUSE_VALUE 512u
+// Whether the last reference in `src` owns storage for exactly `n` Slots that
+// a new object may take over. The verified plan already excludes borrows and
+// special types. Check the physical block and the owner count here, on the
+// same terms as release. No other thread can gain a reference to a unique
+// owner, and the acquire load orders every earlier decrement before reuse.
+static int claim(Frame *f, const Slot *src, size_t n) {
+  const Header *h = src->borrowed ? NULL : src->owner;
+  Counts *c = f->counts;
+  if (c) ++c->reuse_candidate_count;
+  if (!h || (src->kind != RECORD && src->kind != VARIANT) ||
+      h->layout != PAYLOAD_INLINE || h->stride != sizeof(Slot) ||
+      h->capacity != n || h->len != n || h->text_len || h->pending ||
+      h->fields != ((const FixedObject *)h)->slots) {
+    if (c) ++c->reuse_incompatible_count;
+    return 0;
+  }
+  if (!unique(h)) {
+    if (c) ++c->reuse_shared_count;
+    return 0;
+  }
+  return 1;
+}
+// The caller has moved or released every child. What remains is an owner
+// without children, so release frees an abandoned one like any other.
+static void spend(Slot *src) {
+  Header *h = src->owner;
+  h->len = 0;
+  *src = (Slot){.kind = SPENT, .owner = h};
+}
+// The last use of `src` is over and its live fields hold their own
+// references. Drop the children in the order of release.
+static void detach(Frame *f, Slot *src, size_t n) {
+  if (!claim(f, src, n)) {
+    release(f, src);
+    return;
+  }
+  Slot *fields = src->owner->fields;
+  for (size_t i = 0; i < n; ++i) {
+    if (fields[i].owner) release(f, &fields[i]);
+    else memset(&fields[i], 0, sizeof(Slot));
+  }
+  spend(src);
+}
+// Consume a token after every fallible check of the constructor. An empty
+// token, from a shared or incompatible owner, allocates. The plan verifier
+// excludes every other mismatch, but the caller writes `n` fields, so release
+// builds check it too: free a token of another layout, and leave anything
+// that is not a token to its own release.
+static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
+  Header *h = token->owner;
+  if (!h || token->kind != SPENT) return allocate_fixed(f, n);
+  if (!unique(h) || h->len || h->capacity != n || h->layout != PAYLOAD_INLINE ||
+      h->stride != sizeof(Slot) || h->fields != ((FixedObject *)h)->slots) {
+    release(f, token);
+    return allocate_fixed(f, n);
+  }
+  take(token);
+  *h = (Header){.strong = 1, .layout = PAYLOAD_INLINE, .capacity = n,
+                .stride = sizeof(Slot), .fields = ((FixedObject *)h)->slots};
+  if (f->counts) ++f->counts->reuse_hit_count;
+  return h;
 }
 // Keep small text bytes in the same allocation as the header. Unlike a
 // slot-relative pointer this stays valid across moves and niche wrapping.
@@ -556,6 +629,41 @@ static U depth(Slot v) {
   if (v.owner)
     return v.owner->depth;
   return v.kind == TAG || v.kind == INLINE;
+}
+// Exact depth of an array of Slots after an element that reached h->depth was
+// dropped or replaced. h->depth is still an upper bound, so reaching it ends
+// the search. The first text_len elements are known to be at most ascii_prefix
+// deep. That prefix ends about sqrt(len) elements before the end: repeated
+// pops visit only the rest, and start over after sqrt(len) pops at the
+// earliest. A new owner starts with the empty prefix.
+static void update_array_depth(Header *h) {
+  size_t n = h->len, step = 64, i = h->text_len;
+  U limit = h->depth, d = (U)h->ascii_prefix + 1;
+  while (step < n / step) step *= 2;
+  if (i > n) {
+    i = 0;
+    d = 1;
+  }
+  if (n - i > 2 * step)
+    for (; i < n - step && d < limit; ++i) {
+      U k = depth(h->fields[i]) + 1;
+      if (k > d) d = k;
+    }
+  h->text_len = i;
+  h->ascii_prefix = d - 1;
+  for (; i < n && d < limit; ++i) {
+    U k = depth(h->fields[i]) + 1;
+    if (k > d) d = k;
+  }
+  h->depth = d;
+}
+// Keep the known depth of the prefix before fields[at] is replaced in place by
+// a child of depth `next`. The caller then updates h->depth.
+static void replace_child_depth(Header *h, size_t at, U next) {
+  if (at >= h->text_len) return;
+  if (next >= h->ascii_prefix) h->ascii_prefix = next;
+  else if (depth(h->fields[at]) == h->ascii_prefix)
+    h->text_len = h->ascii_prefix = 0;
 }
 static Slot project(Slot v, size_t i) {
   Slot out = {0};

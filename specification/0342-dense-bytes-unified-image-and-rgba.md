@@ -53,7 +53,9 @@ import takes precedence. Qualified constructors such as `bytes.Bytes.empty()`
 still refer to the imported type. Both frontends distinguish the legacy
 `Bytes.from_utf8(Array[Int])` decoder from the `Bytes.from_utf8(String)`
 constructor by argument type. The self-hosted compiler loads the shared
-declarations as a private `std.octets` module. All targets use the same
+declarations as a private `std.octets` module. Only bundled modules may import
+it, because some of its functions build a `String` from bytes without
+validating them; elsewhere the import fails with SHK-I002. All targets use the same
 types in `std.bytes`, `std.compress`, `std.image` and `std.wire`, even if
 the source only uses inferred byte values. The compiler preserves
 depth-first source order even if a program shadows both names. Core represents
@@ -67,6 +69,12 @@ The `_bytes_limit` variants accept a caller-supplied limit. Existing
 codec, image and TIFF resource limits still apply. Native and WASI
 providers keep the existing length-prefixed packet ABI and response
 status byte.
+
+Provider calls that take or return `Array[Int]` convert each array once and
+build the packet from packed bytes. `bytes.from_utf8` does not call a
+provider: it decodes in Core, checks ASCII input in a single pass and
+returns the interpreter's `byte outside 0..255` and `invalid UTF-8` errors
+(#580).
 
 ## Images and physical scale
 

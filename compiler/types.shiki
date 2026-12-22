@@ -207,6 +207,17 @@ pub fn substitute(t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
   }
 }
 
+// Exact binary operators use the fallible methods with implicit traps.
+// Decimal division needs a scale and rounding mode, and only BigInt has rem.
+pub fn exact_operator(t: Ty, op: String) -> Bool {
+  match t {
+    Ty.TyNamed("std.exact.BigInt", _) => ["+", "-", "*", "/", "%", "<", "<=", ">", ">="].contains(op),
+    Ty.TyNamed("std.exact.Rational", _) => ["+", "-", "*", "/", "<", "<=", ">", ">="].contains(op),
+    Ty.TyNamed("std.exact.Decimal", _) => ["+", "-", "*", "<", "<=", ">", ">="].contains(op),
+    _ => false,
+  }
+}
+
 pub fn is_numeric(t: Ty) -> Bool {
   match t {
     Ty.TyInt => true,

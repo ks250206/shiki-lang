@@ -1,0 +1,12 @@
+skip line 6: broken
+skip line 11: =empty
+keys=5 replaced=1
+("timeout", Some(150))
+host=example.test
+mode=
+port=8080
+timeout=30s + 2m
+title=式😀 = 値
+bytes=71 chars=64
+Err("file already exists: out.conf")
+Err("file not found: missing.conf")

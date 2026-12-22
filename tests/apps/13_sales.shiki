@@ -1,0 +1,58 @@
+// 売上の集計: CSV の読み込み、DataFrame の結合、欠損値、グループ集計、CSV の書き出し
+//
+// 期待値の根拠: tests/apps/oracle.py の app_13。Python の csv と辞書で同じ集計をする。
+// 手計算: 東 = 3 + 5 + 2 = 10 個、西 = 4 + 1 = 5 個 (欠損 1 件は合計と平均から除く)、北 = 7 個。
+// 売上は 東 3*120 + 5*80 + 2*120 = 1000、西 4*80 + 1*200 = 520、北 7*200 = 1400。
+// 単価表にない商品 X の行は inner_join で消える。
+import std.data as data
+
+fn present(xs: Array[Option[Int]]) -> Array[Int] {
+  xs.iter().filter_map(fn(x: Option[Int]) { x }).collect()
+}
+
+fn revenue(df: data.DataFrame) -> Result[data.DataFrame, String] {
+  let qty = data.ints(df, "qty")?.values
+  let price = data.ints(df, "price")?.values
+  let mut out: Array[Option[Int]] = []
+  for (q, p) in qty.zip(price) {
+    out = out.push(match (q, p) {
+      (Some(a), Some(b)) => Some(a * b),
+      _ => None,
+    })
+  }
+  data.with_column(df, data.Ints(data.nullable("revenue", out)))
+}
+
+fn report() -> Result[Array[String], String] {
+  let sales = data.read_csv("region,item,qty\n東,A,3\n西,B,4\n東,B,5\n北,C,7\n西,A,\n西,C,1\n東,A,2\n北,X,9\n")?
+  let prices = data.read_csv("item,price\nA,120\nB,80\nC,200\n")?
+  let joined = revenue(data.inner_join(sales, prices, "item")?)?
+  let groups = data.group_by(joined, "region")?
+  let sums = data.sum(groups, "revenue")?
+  let ordered = data.sort_by(sums, "revenue", true)?
+  let regions = data.strings(ordered, "region")?.values
+  let totals = data.ints(ordered, "revenue")?.values
+  let mut lines: Array[String] = []
+  for (region, total) in regions.zip(totals) {
+    lines = lines.push(f"{region.unwrap_or("?")}={total.unwrap_or(-1)}")
+  }
+  let grand = present(totals).iter().fold(0, fn(a: Int, b: Int) { a + b })
+  lines = lines.push(f"total={grand}")
+  let means = data.floats(data.mean(groups, "qty")?, "qty")?.values
+  for m in means { lines = lines.push(m.map(fn(x: F64) { f"{x:.3}" }).unwrap_or("none")) }
+  lines = lines.push(f"measured={present(data.ints(joined, "qty")?.values).len()}")
+  Ok(lines.extend(data.to_csv(ordered)?.lines()))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  for line in report()? { println(line) }
+  match data.read_csv("a,b\n1\n") {
+    Ok(_) => println("accepted"),
+    Err(_) => println("rejected short row"),
+  }
+  match data.floats(data.read_csv("a\nx\n")?, "a") {
+    Ok(_) => println("accepted"),
+    Err(_) => println("rejected type"),
+  }
+  Ok(())
+}

@@ -3017,6 +3017,139 @@ fn decimal_core_parity_without_a_rust_toolchain() {
     }
 }
 
+/// Direct WASI modules format floats and exact numbers themselves (ADR 0086,
+/// ADR 0135). Cover both ends of the F64 range and nested BigInts on both
+/// sides of the Int range.
+const NUMBER_DISPLAY: &str = r#"import std.exact
+struct Reading { n: exact.BigInt, r: exact.Rational }
+fn main() effects { Console } {
+  println([0.3 - 0.1, 0.1 + 0.2, 1.0e22, 1.0e23, 9007199254740993.0])
+  let extremes = [1.7976931348623157e308, -1.0e308, 5.0e-324, 2.2250738585072014e-308]
+  println(extremes.iter().map(fn(x: F64) { x.to_string().replace("0", "").replace(".", "") }).collect())
+  println(format("{:?}", 0.1 + 0.2))
+  let big = exact.bigint("123456789012345678901234567890").unwrap()
+  println(big)
+  println([exact.bigint_from_int(Int.MIN), -big, exact.bigint("9223372036854775808").unwrap()])
+  println(Some(Reading { n: big, r: exact.ratio(1, -3).unwrap() }))
+  println(format("{:?} {:?}", exact.decimal("1.50"), exact.bigfloat("0.5", 53, exact.Floor)))
+  println(exact.interval(0.1, 0.3).unwrap().width())
+  let wide = exact.interval(-5.0e-324, 1.7976931348623157e308).unwrap()
+  println([wide.lower() == -5.0e-324, wide.upper() == 1.7976931348623157e308])
+  println(exact.interval(-0.0, -0.0))
+  println((exact.interval(0.0 / 0.0, 1.0), exact.interval(0.0, -1.0 / 0.0), exact.interval(2.0, 1.0)))
+}
+"#;
+
+const NUMBER_DISPLAY_OUTPUT: &str = r#"[0.19999999999999998, 0.30000000000000004, 10000000000000000000000, 100000000000000000000000, 9007199254740992]
+["17976931348623157", "-1", "5", "22257385857214"]
+0.30000000000000004
+123456789012345678901234567890
+[-9223372036854775808, -123456789012345678901234567890, 9223372036854775808]
+Some(Reading { n: 123456789012345678901234567890, r: -1/3 })
+Ok(1.50) Ok(0.5)
+Ok(0.19999999999999998)
+[true, true]
+Ok(Interval { high: 0, low: 0 })
+(Err("non-finite interval endpoint"), Err("non-finite interval endpoint"), Err("reversed interval"))
+"#;
+
+#[test]
+fn floats_and_exact_numbers_display_alike_on_every_target() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("numbers.shiki");
+    fs::write(&path, NUMBER_DISPLAY).unwrap();
+    let mut targets = vec!["interpreter", "native", "js", "wasm"];
+    // WASI 0.2 has no bundled fallback, so it needs the packaged compiler.
+    if std::env::var_os("SHIKI_TEST_CLI").is_some() {
+        targets.push("wasip2");
+    }
+    for target in targets {
+        let out = shiki_command()
+            .arg("run")
+            .arg(&path)
+            .args(["--target", target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, NUMBER_DISPLAY_OUTPUT, "{target}");
+    }
+}
+
+/// std.exact alone needs no provider in the module. Beside std.random it shares
+/// the float words of std.science. Preview 1 could hide a rejected module behind
+/// the bundled runner, whose size gives it away.
+#[test]
+fn exact_numbers_compile_directly_alone_and_beside_random() {
+    if std::env::var_os("SHIKI_TEST_CLI").is_none() {
+        eprintln!("skipping direct WASI modules: SHIKI_TEST_CLI is not set");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let run = |path: &Path, target: &str| {
+        let out = shiki_command()
+            .arg("run")
+            .arg(path)
+            .args(["--target", target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target} {path:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let direct = [
+        (
+            "int",
+            "import std.exact\nfn main() effects { Console } {\n  println(exact.bigint_from_int(42))\n  println([exact.bigint_from_int(Int.MIN)])\n}\n",
+            1 << 20,
+        ),
+        (
+            "mixed",
+            "import std.exact\nimport std.random\nfn main() effects { Console } {\n  println(random.rng(42).next_u64())\n  println(random.rng(42).next_f64())\n  println(exact.interval(0.1, 0.3))\n}\n",
+            12 << 20,
+        ),
+    ];
+    for (name, source, limit) in direct {
+        let path = dir.path().join(format!("{name}.shiki"));
+        fs::write(&path, source).unwrap();
+        let expected = run(&path, "interpreter");
+        for target in ["wasm", "wasip2"] {
+            assert_eq!(run(&path, target), expected, "{name} {target}");
+            let module = dir.path().join(format!("{name}.{target}.wasm"));
+            let built = shiki_command()
+                .arg("build")
+                .arg(&path)
+                .args(["--target", target, "-o"])
+                .arg(&module)
+                .output()
+                .unwrap();
+            assert!(built.status.success(), "{name} {target}: {built:?}");
+            let size = fs::metadata(&module).unwrap().len();
+            assert!(size < limit, "{name} {target}: {size} bytes");
+        }
+    }
+    // Whole arrays of floats, and picks beyond the 65,536 closure environments
+    // of a module. Preview 1 keeps these on the bundled runner for speed.
+    let path = dir.path().join("bulk.shiki");
+    fs::write(
+        &path,
+        r#"import std.exact
+import std.random
+fn main() effects { Console } {
+  println(random.uniform(7, 3))
+  let picked = random.weighted_choice(7, [1, 2, 3], [0.5, 0.0, 2.0], 35000).unwrap()
+  let sampled = random.sample(7, picked, 35000).unwrap()
+  println((picked[34999], sampled.len(), sampled[34999]))
+  println(exact.interval(0.1, 0.3))
+}
+"#,
+    )
+    .unwrap();
+    let expected = run(&path, "interpreter");
+    for target in ["wasm", "wasip2"] {
+        assert_eq!(run(&path, target), expected, "bulk {target}");
+    }
+}
+
 #[test]
 fn wasi_runner_clock_is_opt_in() {
     let dir = tempdir().unwrap();

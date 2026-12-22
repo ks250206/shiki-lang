@@ -163,7 +163,7 @@ shiki build main.shiki --target native --pipeline core -o main
 SHIKI_ASYNC_WORKERS=4 SHIKI_NATIVE_COUNTS=1 ./main
 ```
 
-At exit, the second command writes the peak number of concurrently running tasks (`async_workers`), the number of threads created (`async_threads`) and the counts of leftover tasks and waiters to standard error. While two or more children run at once, `par_map` and table aggregations inside them compute on one thread, so the two kinds of parallelism do not multiply.
+At exit, the second command writes the peak number of concurrently running tasks (`async_workers`), the number of threads created (`async_threads`) and the counts of leftover tasks and waiters to standard error. `par_map` and table aggregations inside a task start more threads only for CPUs that no other task or array operation uses, so the two kinds of parallelism do not multiply. They leave two fifths of the CPUs idle, so that tasks waiting for a timer or I/O can go on without delay. `SHIKI_DATA_THREADS=N` limits one array operation, and all the threads that such operations add, to N.
 
 A parent resumes after all of its children have finished or have completed their cancellation cleanup. The output of `print`, `println` and `Io.write` to `Io.stdout()` in children appears in argument order, whichever child finishes first. `Task.timeout` also stops an infinite loop that never awaits. When no task can make progress, every waiting operation immediately returns `Err("deadlock: every task is waiting on a channel or lock")`. Channel and lock waits have no 10-second limit. Use `Task.timeout` to bound them.
 

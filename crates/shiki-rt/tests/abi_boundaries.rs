@@ -282,6 +282,21 @@ fn dense_kernels_match_scalar_references_with_and_without_simd() {
     assert!(digests.iter().all(|(_, d)| d == expected), "{digests:?}");
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn value_operations_under_sanitizers() {
+    let flags = [
+        "-g",
+        "-O1",
+        "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    let env = [("ASAN_OPTIONS", "abort_on_error=1")];
+    c_harness("tests/hotpaths.c", "hotpaths-asan", &flags, &env);
+}
+
 // Issue #608. Parallel map input windows, copy fallback and teardown.
 #[cfg(unix)]
 fn c_harness(source: &str, name: &str, flags: &[&str], env: &[(&str, &str)]) -> String {
@@ -345,6 +360,54 @@ fn parallel_input_windows_under_sanitizers() {
     parallel_harness("parallel-tsan", &tsan, &tsan_env);
     c_harness("tests/counts.c", "counts-asan", &asan, &asan_env);
     c_harness("tests/counts.c", "counts-tsan", &tsan, &tsan_env);
+    // Issue #614. A request that cancels the ranges of a section.
+    let include = ["-I", "../shiki-host-providers/include"];
+    let (asan, tsan) = (
+        [&asan[..], &include].concat(),
+        [&tsan[..], &include].concat(),
+    );
+    c_harness("tests/tasks.c", "tasks-asan", &asan, &asan_env);
+    c_harness("tests/tasks.c", "tasks-tsan", &tsan, &tsan_env);
+}
+
+/// Issue #617. Tokens of dead owners, with plain and atomic counts.
+#[cfg(unix)]
+#[test]
+fn reuse_tokens_are_consumed_or_freed_once() {
+    c_harness("tests/reuse.c", "reuse", &[], &[]);
+    c_harness(
+        "tests/reuse.c",
+        "reuse-parallel",
+        &["-DSHIKI_PARALLEL"],
+        &[],
+    );
+    // As generated programs are built: no runtime assert is left.
+    c_harness("tests/reuse.c", "reuse-ndebug", &["-O3", "-DNDEBUG"], &[]);
+}
+
+/// Only an owner whose other references are gone on every thread is reused.
+#[cfg(unix)]
+#[test]
+fn reuse_tokens_under_thread_sanitizers() {
+    if std::env::var_os("SHIKI_RT_SANITIZE").is_none_or(|v| v != "1") {
+        return;
+    }
+    let common = ["-g", "-O1", "-DSHIKI_PARALLEL"];
+    let asan = [
+        &common[..],
+        &["-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+    ]
+    .concat();
+    let tsan = [&common[..], &["-fsanitize=thread"]].concat();
+    c_harness("tests/reuse.c", "reuse-parallel-asan", &asan, &[]);
+    let ndebug = [&asan[..], &["-DNDEBUG"]].concat();
+    c_harness("tests/reuse.c", "reuse-ndebug-asan", &ndebug, &[]);
+    c_harness(
+        "tests/reuse.c",
+        "reuse-parallel-tsan",
+        &tsan,
+        &[("TSAN_OPTIONS", "halt_on_error=1")],
+    );
 }
 
 #[cfg(unix)]
@@ -384,6 +447,9 @@ fn c_harnesses_under_sanitizers() {
         "tensor",
         "tree_keys",
         "fixed_objects",
+        "reuse",
+        "parallel",
+        "tasks",
     ] {
         let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("harness-{name}-sanitized"));
         let built = Command::new("cc")
@@ -396,6 +462,8 @@ fn c_harnesses_under_sanitizers() {
                 "-fno-omit-frame-pointer",
                 "-I",
                 env!("OUT_DIR"),
+                "-I",
+                "../shiki-host-providers/include",
             ])
             .arg(format!("tests/{name}.c"))
             .args(["-pthread", "-lm", "-o"])

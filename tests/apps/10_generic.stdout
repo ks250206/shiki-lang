@@ -1,0 +1,8 @@
+rect 7
+shape 12
+ccc
+bb
+a
+["2!", "3!", "4!"]
+Map{'a': ["apple", "avocado"], 'b': ["bean"], 'c': ["cherry", "corn"]}
+[25, 169, 289, 841, 1369]

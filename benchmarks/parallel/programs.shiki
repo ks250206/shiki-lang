@@ -1,0 +1,52 @@
+// Issue #614. scripts/bench_parallel.py appends one `main` per scenario.
+// Every scenario prints a checksum and its own timings in nanoseconds.
+fn heavy(x: Int) -> Int {
+  let mut v = x
+  for i in 0..<200 { v = (v * 1103515 + i) % 2147483647 }
+  v
+}
+
+fn total(xs: Array[Int]) -> Int {
+  let mut t = 0
+  for x in xs { t = (t + x) % 1000000007 }
+  t
+}
+
+fn grid(rows: Int, columns: Int) -> Int {
+  let ys = (0..<rows).collect().par_map(fn(r: Int) { total((0..<columns).collect().par_map(fn(c: Int) { heavy(r * columns + c) })) })
+  total(ys)
+}
+
+async fn now() -> Int effects { Async, Clock } { (await Clock.monotonic_nanos()).unwrap() }
+
+// CPU work: `rounds` sections over `n` elements.
+async fn compute(n: Int, rounds: Int) -> (Int, Int) effects { Async, Clock } {
+  let xs = (0..<n).collect()
+  let start = await now()
+  let mut sum = 0
+  for r in 0..<rounds { sum = (sum + total(xs.par_map(fn(x: Int) { heavy(x + r) }))) % 1000000007 }
+  (sum, await now() - start)
+}
+
+// One section of about 0.5 s of serial work.
+async fn section(xs: Array[Int]) -> Int effects { Async } {
+  total(xs.par_map(fn(x: Int) { heavy(heavy(heavy(x))) }))
+}
+
+// A request handler: wait 1 ms for its peer, then answer with a little work.
+// Returns how late each answer was.
+async fn serve(n: Int) -> Array[Int] effects { Async, Clock } {
+  let mut late: Array[Int] = []
+  for i in 0..<n {
+    let start = await now()
+    let _ = await Task.sleep(1)
+    let mut v = i
+    for k in 0..<50 { v = heavy(v) }
+    late = late.push(await now() - start - 1000000 + v % 1)
+  }
+  late
+}
+
+async fn traffic(n: Int) -> Array[Array[Int]] effects { Async, Clock } {
+  await Task.all((0..<8).collect(), 8, fn(i: Int) { serve(n) })
+}

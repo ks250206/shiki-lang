@@ -279,7 +279,16 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             include_str!("providers/uuid.shiki"),
         ),
-        "std.octets" => shiki_interpreter::bytes::prelude(),
+        "std.octets" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                format!(
+                    "{}\n{}",
+                    shiki_interpreter::bytes::prelude(),
+                    include_str!("providers/packet.shiki")
+                )
+            })
+        }
         "std.bytes" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             SOURCE.get_or_init(|| {

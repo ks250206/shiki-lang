@@ -1,0 +1,67 @@
+// 任意精度の計算: 階乗、フィボナッチ数、RSA、調和数
+//
+// 期待値の根拠: tests/apps/oracle.py の app_15。Python の int と fractions.Fraction で計算する。
+// 手計算: RSA は教科書の例 p = 61, q = 53, n = 3233, e = 17, d = 2753 (17 * 2753 = 46801 = 15 * 3120 + 1)
+// なので、65 の暗号文は 2790 で、復号すると 65 に戻る。H(4) = 1 + 1/2 + 1/3 + 1/4 = 25/12。
+import std.exact as exact
+
+fn factorial(n: Int) -> Result[exact.BigInt, String] {
+  let mut out = exact.bigint_from_int(1)
+  for i in 2..=n { out = out.mul(exact.bigint_from_int(i))? }
+  Ok(out)
+}
+
+fn fibonacci(n: Int) -> Result[exact.BigInt, String] {
+  let mut a = exact.bigint_from_int(0)
+  let mut b = exact.bigint_from_int(1)
+  for _ in 0..<n {
+    let next = a.add(b)?
+    a = b
+    b = next
+  }
+  Ok(a)
+}
+
+fn mod_pow(base: exact.BigInt, exponent: Int, modulus: exact.BigInt) -> Result[exact.BigInt, String] {
+  let mut result = exact.bigint_from_int(1)
+  let mut square = base.rem(modulus)?
+  let mut e = exponent
+  while e > 0 {
+    if e % 2 == 1 { result = result.mul(square)?.rem(modulus)? }
+    square = square.mul(square)?.rem(modulus)?
+    e /= 2
+  }
+  Ok(result)
+}
+
+fn digit_sum(n: exact.BigInt) -> Int {
+  let mut total = 0
+  for c in n.to_string().chars() { total += c.to_string().to_int().unwrap_or(0) }
+  total
+}
+
+fn harmonic(n: Int) -> Result[exact.Rational, String] {
+  let mut total = exact.rational_from_int(0)
+  for i in 1..=n { total = total.add(exact.ratio(1, i)?)? }
+  Ok(total)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let f = factorial(50)?
+  println(f.to_string())
+  println(digit_sum(f))
+  println(fibonacci(300)?.to_string())
+  let n = exact.bigint("3233")?
+  let secret = mod_pow(exact.bigint_from_int(65), 17, n)?
+  println((secret.to_string(), mod_pow(secret, 2753, n)?.to_string()))
+  let prime = exact.bigint("170141183460469231731687303715884105727")?
+  println(mod_pow(exact.bigint_from_int(3), 1000003, prime)?.to_string())
+  println(factorial(20)?.gcd(exact.bigint("1000000007000000000")?)?.to_string())
+  println((harmonic(4)?.to_string(), harmonic(20)?.to_string()))
+  println(harmonic(20)?.to_decimal(12, exact.HalfEven)?.to_string())
+  println((f.to_int(), exact.bigint("-9223372036854775808")?.to_int()))
+  println((exact.bigint("-7")?.div(exact.bigint("2")?)?.to_string(), exact.bigint("-7")?.rem(exact.bigint("2")?)?.to_string()))
+  println(exact.bigint("12x").is_err())
+  println(f.div(exact.bigint_from_int(0)).is_err())
+  Ok(())
+}

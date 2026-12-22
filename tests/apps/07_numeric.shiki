@@ -1,0 +1,63 @@
+// 数値計算: ガウス消去、最小二乗、統計、書式
+//
+// 期待値の根拠: tests/apps/oracle.py の app_07。
+// 連立方程式は Fraction で厳密に解く。(-4, -5, 2) を代入すると -10 + 2 = -8、-4 + 10 - 6 = 0、
+// 4 - 5 + 4 = 3 で右辺と一致する。2 つ目は 2 行が比例するため、解が無限にある。`None` は、解が 1 つに定まらないことを表す。
+// 当てはめるデータは 2 次式そのものなので、係数は 1.5、-2、0.25 に戻る。平均と標準偏差も有理数で求める。
+fn solve(a0: Array[Array[F64]], b0: Array[F64]) -> Option[Array[F64]] {
+  let n = b0.len()
+  let mut a = a0
+  let mut b = b0
+  for k in 0..<n {
+    let mut p = k
+    for i in (k + 1)..<n { if a[i][k].abs() > a[p][k].abs() { p = i } }
+    if a[p][k].abs() < 1e-12 {
+      return None
+    }
+    if p != k {
+      let row = a[k]
+      a[k] = a[p]
+      a[p] = row
+      let v = b[k]
+      b[k] = b[p]
+      b[p] = v
+    }
+    for i in (k + 1)..<n {
+      let f = a[i][k] / a[k][k]
+      for j in k..<n { a[i][j] -= f * a[k][j] }
+      b[i] -= f * b[k]
+    }
+  }
+  let mut x = Array.filled(n, 0.0)
+  for i in (0..<n).rev() {
+    let mut s = b[i]
+    for j in (i + 1)..<n { s -= a[i][j] * x[j] }
+    x[i] = s / a[i][i]
+  }
+  Some(x)
+}
+
+fn polyfit(xs: Array[F64], ys: Array[F64], deg: Int) -> Option[Array[F64]] {
+  let m = deg + 1
+  let mut a = Array.filled(m, Array.filled(m, 0.0))
+  let mut b = Array.filled(m, 0.0)
+  for (x, y) in xs.iter().zip(ys.iter()) {
+    for i in 0..<m {
+      for j in 0..<m { a[i][j] += x.powi(i + j) }
+      b[i] += y * x.powi(i)
+    }
+  }
+  solve(a, b)
+}
+
+fn main() effects { Console } {
+  println(solve([[0.0, 2.0, 1.0], [1.0, -2.0, -3.0], [-1.0, 1.0, 2.0]], [-8.0, 0.0, 3.0]))
+  println(solve([[1.0, 2.0], [2.0, 4.0]], [1.0, 2.0]))
+  let xs = Array.from_fn(50, fn(i: Int) { i.to_f64() / 10.0 })
+  let ys = xs.iter().map(fn(x: F64) { 1.5 - 2.0 * x + 0.25 * x * x }).collect()
+  for c in polyfit(xs, ys, 2).unwrap() { println(c.to_fixed(6).unwrap()) }
+  let mean = ys.iter().fold(0.0, fn(a: F64, b: F64) { a + b }) / ys.len().to_f64()
+  let var = ys.iter().fold(0.0, fn(a: F64, b: F64) { a + (b - mean) * (b - mean) }) / (ys.len() - 1).to_f64()
+  println(f"mean={mean:.4} sd={var.sqrt():.4}")
+  println((0.1 + 0.2, 1e21, 1e-7, 1.0 / 3.0, -0.0))
+}

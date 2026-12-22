@@ -118,6 +118,7 @@ pub fn compile_with_scalar_clif_loop(
         NativeOptConfig {
             option_repr,
             simd: false,
+            ..NativeOptConfig::default()
         },
         emit::slots::LoopMode::ScalarClif,
     )
@@ -232,6 +233,10 @@ fn compile_verified_internal(
         fn shiki_rt_effect();
         #[link_name = "shiki_jit_rt_value"]
         fn shiki_rt_value();
+        #[link_name = "shiki_jit_rt_project"]
+        fn shiki_rt_project();
+        #[link_name = "shiki_jit_rt_text_eq"]
+        fn shiki_rt_text_eq();
         #[link_name = "shiki_jit_rt_edge"]
         fn shiki_rt_edge();
         #[link_name = "shiki_jit_rt_seq"]
@@ -255,6 +260,8 @@ fn compile_verified_internal(
         ("shiki_rt_effect", shiki_rt_effect as *const u8),
         ("shiki_rt_word", shiki_rt_word as *const u8),
         ("shiki_rt_value", shiki_rt_value as *const u8),
+        ("shiki_rt_project", shiki_rt_project as *const u8),
+        ("shiki_rt_text_eq", shiki_rt_text_eq as *const u8),
         ("shiki_rt_edge", shiki_rt_edge as *const u8),
         ("shiki_rt_seq", shiki_rt_seq as *const u8),
         ("shiki_rt_set_int", shiki_rt_set_int as *const u8),
@@ -349,6 +356,16 @@ impl Jit {
             self.generated.elided_bounds_checks,
             self.generated.elided_overflow_checks,
         )
+    }
+
+    /// Static Slot layout of every function, in Core order (Issue #609).
+    pub fn slot_frames(&self) -> &[super::SlotStats] {
+        &self.generated.slot_frames
+    }
+
+    /// Scalar Slot stores omitted from emitted code (Issue #611).
+    pub fn elided_syncs(&self) -> usize {
+        self.generated.elided_syncs
     }
 
     /// Run the zero-argument function `f`. A trap carries the evaluator's
@@ -575,6 +592,11 @@ native_counts!(
     reload_count,
     vector_checks_elided,
     inline_count,
+    reuse_candidate_count,
+    reuse_hit_count,
+    reuse_shared_count,
+    reuse_incompatible_count,
+    reuse_abandoned_count,
 );
 
 /// Per-call state behind `RtContext::user`.

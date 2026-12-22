@@ -1,0 +1,341 @@
+//! Dedicated paths for frequent `shiki_rt_value` operations (Issue #611).
+//!
+//! `shiki_rt_value` decodes a Site, then finds the operation and the layout of
+//! its operands again at run time. The verified Core types already fix both for
+//! the operations below, so CLIF computes the address of the projected Slot and
+//! a small helper only copies it and keeps the reference counts and `Counts`.
+//! Results without an owner need no helper at all. Every case not proven here,
+//! including each failure, keeps the generic call.
+use super::*;
+use cranelift_codegen::ir::condcodes::FloatCC;
+
+/// `sizeof(Slot)`, the lane width of an array which stores Slots.
+const SLOT: i64 = scalar::STRIDE;
+// Slot kinds of `memory.c`.
+const CLOSURE: i64 = 8;
+const TAG: i64 = 10;
+const INLINE: i64 = 11;
+const NICHE_OPT: i64 = 12;
+
+/// The dedicated path of one instruction. [`Facts`] plans the Slots of a frame
+/// from the same decision that [`Slots::dedicated`] follows (#609).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    /// Move the environment of a closure.
+    Closure,
+    /// Copy a child Slot of a record or an environment.
+    Project,
+    /// Copy an element of an array which stores Slots.
+    Index,
+    /// Equality of two strings, and of two enums without payloads.
+    TextEq,
+    TagEq,
+    /// Three-way order of two scalars.
+    Order,
+    /// `char.from`.
+    Char,
+    /// A variant without an owner, maybe with one scalar payload.
+    Variant,
+}
+
+impl Route {
+    pub fn of(
+        p: &Program<Function>,
+        plan: &abi::Frame,
+        regs: &BTreeMap<ValueId, scalar::Register>,
+        complex: &BTreeSet<ValueId>,
+        i: &Instruction,
+        step: &abi::Step,
+    ) -> Option<Self> {
+        use ir::intrinsic::Intrinsic::{CharFrom, ValueCmp, ValueEq};
+        // Only the generic operations keep or take a reuse token (#617).
+        if step.acquire.is_some() || step.consume.is_some() {
+            return None;
+        }
+        let d = i.result.id;
+        // The environment changes its kind, never its payload.
+        if let Op::Closure(_, env) = i.op
+            && plan.rc_elision
+            && step.args.contains(&Action::Move(env))
+        {
+            return Some(Self::Closure);
+        }
+        // A consumed operand needs the ordinary commit after the operation.
+        if step.args.iter().any(|a| matches!(a, Action::Move(_))) {
+            return None;
+        }
+        let all = |args: &[ValueId], repr| args.iter().all(|v| plan.values[v] == repr);
+        Some(match &i.op {
+            // Boxed records and environments keep their children in
+            // `owner->fields`, and `ptr` equals that address, for an inline
+            // payload (#606) as well as for a separate one. Enums may be
+            // stored inline, and a complex pair has no child Slots.
+            Op::Field(x, _) | Op::Capture(x, _)
+                if matches!(plan.values[x], Repr::BoxedAdt | Repr::Environment)
+                    && !complex.contains(x)
+                    && !regs.contains_key(&d) =>
+            {
+                Self::Project
+            }
+            Op::Index(..) if !regs.contains_key(&d) && slots(p, &i.result.ty) => Self::Index,
+            Op::Intrinsic(ValueEq, args) if all(args, Repr::String) => Self::TextEq,
+            Op::Intrinsic(ValueEq, args) if all(args, Repr::EnumTag) => Self::TagEq,
+            Op::Intrinsic(ValueCmp, args) if args.iter().all(|v| regs.contains_key(v)) => {
+                Self::Order
+            }
+            Op::Intrinsic(CharFrom, _) if regs.contains_key(&d) => Self::Char,
+            Op::Variant(_, args) => {
+                let repr = plan.values[&d];
+                let built = match args.as_slice() {
+                    // A boxed enum allocates a header even without a payload.
+                    [] => repr == Repr::EnumTag || repr.is_unboxed_option_or_result(),
+                    [x] => {
+                        repr.is_unboxed_option_or_result()
+                            && repr != Repr::NicheOption
+                            && regs.contains_key(x)
+                    }
+                    _ => false,
+                };
+                return built.then_some(Self::Variant);
+            }
+            _ => return None,
+        })
+    }
+
+    /// Scalar operands whose Slots this path writes. Every other scalar stays
+    /// in its register, the result included.
+    pub fn spills(self, i: &Instruction) -> Vec<ValueId> {
+        match (self, &i.op) {
+            // For the generic operation behind the cold path.
+            (Self::Index, Op::Index(_, at)) => vec![*at],
+            (Self::Char, Op::Intrinsic(_, args)) => args.clone(),
+            _ => vec![],
+        }
+    }
+}
+
+/// The route of every instruction of `f`, per block.
+pub(super) fn routes(
+    p: &Program<Function>,
+    f: &Function,
+    plan: &abi::Frame,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    complex: &BTreeSet<ValueId>,
+) -> Vec<Vec<Option<Route>>> {
+    f.blocks
+        .iter()
+        .zip(&plan.blocks)
+        .map(|(block, bp)| {
+            let steps = block.instructions.iter().zip(&bp.steps);
+            steps
+                .map(|(i, step)| Route::of(p, plan, regs, complex, i, step))
+                .collect()
+        })
+        .collect()
+}
+
+impl<M: Module> Slots<'_, '_, M> {
+    /// Emit `i` without the generic dispatch when its types allow it. On
+    /// `false` nothing was emitted.
+    pub(super) fn dedicated(
+        &mut self,
+        p: &Program<Function>,
+        i: &Instruction,
+        step: &abi::Step,
+        plan: &abi::Frame,
+        failure: Block,
+    ) -> Result<bool, Error> {
+        let Some(route) = Route::of(p, plan, &self.regs, &self.complex, i, step) else {
+            return Ok(false);
+        };
+        let d = i.result.id;
+        match (route, &i.op) {
+            (Route::Closure, &Op::Closure(id, env)) => {
+                let (src, out) = (self.address(env), self.address(d));
+                let word = self.body.b.ins().iconst(I64, id.0 as i64);
+                let b = &mut self.body.b;
+                let flags = MemFlagsData::new();
+                let [owner, ptr, len] = [scalar::OWNER, scalar::PTR, scalar::LEN]
+                    .map(|offset| b.ins().load(I64, flags, src, offset));
+                let borrowed = b.ins().load(I32, flags, src, scalar::BORROWED);
+                let zero = b.ins().iconst(I64, 0);
+                b.ins().store(flags, zero, src, scalar::OWNER);
+                self.fill(out, CLOSURE, 0, word, [owner, ptr, len]);
+                let b = &mut self.body.b;
+                b.ins().store(flags, borrowed, out, scalar::BORROWED);
+            }
+            (Route::Project, &(Op::Field(x, k) | Op::Capture(x, k))) => {
+                let fields = self.load(x, scalar::PTR, I64);
+                let src = self.body.b.ins().iadd_imm_s(fields, SLOT * k.0 as i64);
+                // Same rule as operation 11: a dead aggregate must not keep
+                // the projected value shared.
+                let last = self.rc && step.last_projection;
+                self.project(d, src, last.then_some(x));
+            }
+            (Route::Index, &Op::Index(x, at)) => {
+                let index = self.read(at);
+                let b = &mut self.body.b;
+                let (wide, fast, join) = (b.create_block(), b.create_block(), b.create_block());
+                let slow = b.create_block();
+                b.set_cold_block(slow);
+                if self.proofs.in_bounds.contains(&d) {
+                    self.elided.0 += 1;
+                    self.body.b.ins().jump(wide, &[]);
+                } else {
+                    let len = self.load(x, scalar::LEN, I64);
+                    let b = &mut self.body.b;
+                    let fits = b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+                    b.ins().brif(fits, wide, &[], slow, &[]);
+                }
+                // On an AD tape, elements of a packed Array[F64] also live in
+                // Slots. The runtime decodes those lanes. Read the stride after
+                // the bounds check: an empty array may have no owner.
+                self.body.b.switch_to_block(wide);
+                let owner = self.load(x, scalar::OWNER, I64);
+                let b = &mut self.body.b;
+                let flags = MemFlagsData::new();
+                let stride = b.ins().load(I64, flags, owner, scalar::LANE_WIDTH);
+                let plain = b.ins().icmp_imm_s(IntCC::Equal, stride, SLOT);
+                b.ins().brif(plain, fast, &[], slow, &[]);
+                b.switch_to_block(slow);
+                self.spill(at);
+                let dst = self.map.slot(d);
+                let site = self.site(i.result.span, dst, 0, &[x, at], &[])?;
+                let status = self.operation(site, 15);
+                self.body.b.ins().brif(status, failure, &[], join, &[]);
+                self.body.b.switch_to_block(fast);
+                // A view starts inside the array. Never use owner->fields.
+                let data = self.load(x, scalar::PTR, I64);
+                let b = &mut self.body.b;
+                let offset = b.ins().imul_imm_s(index, SLOT);
+                let src = b.ins().iadd(data, offset);
+                self.project(d, src, None);
+                self.body.b.ins().jump(join, &[]);
+                self.body.b.switch_to_block(join);
+            }
+            (Route::TextEq, Op::Intrinsic(_, args)) => {
+                let (x, y) = (self.address(args[0]), self.address(args[1]));
+                let equal = self.body.helper("shiki_rt_text_eq", &[x, y]).unwrap();
+                self.define(d, equal);
+            }
+            (Route::TagEq, Op::Intrinsic(_, args)) => {
+                let [x, y] = [args[0], args[1]].map(|v| self.load(v, 0, I64));
+                let b = &mut self.body.b;
+                let equal = b.ins().icmp(IntCC::Equal, x, y);
+                let equal = b.ins().uextend(I64, equal);
+                self.define(d, equal);
+            }
+            (Route::Order, Op::Intrinsic(_, args)) => {
+                let [x, y] = [args[0], args[1]].map(|v| self.order_key(v));
+                let b = &mut self.body.b;
+                let more = b.ins().icmp(IntCC::SignedGreaterThan, x, y);
+                let less = b.ins().icmp(IntCC::SignedLessThan, x, y);
+                let (more, less) = (b.ins().uextend(I64, more), b.ins().uextend(I64, less));
+                let order = b.ins().isub(more, less);
+                self.define(d, order);
+            }
+            (Route::Char, Op::Intrinsic(_, args)) => {
+                let x = self.read(args[0]);
+                let b = &mut self.body.b;
+                let high = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, x, 0x10ffff);
+                let offset = b.ins().iadd_imm_s(x, -0xd800);
+                let surrogate = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, offset, 0x800);
+                let bad = b.ins().bor(high, surrogate);
+                let ok = self.cold(bad);
+                self.spill(args[0]);
+                // The operation fails before it writes. Its destination may
+                // have no Slot, so name the operand instead.
+                let dst = self.map.get(d).unwrap_or(self.map.slot(args[0]));
+                let site = self.site(i.result.span, dst, 0, args, &[])?;
+                self.operation(site, 37);
+                self.body.b.ins().jump(failure, &[]);
+                self.body.b.switch_to_block(ok);
+                self.define(d, x);
+            }
+            (Route::Variant, Op::Variant(tag, args)) => {
+                let IrTy::Adt(id, _) = i.result.ty else {
+                    unreachable!()
+                };
+                let out = self.address(d);
+                let zero = self.body.b.ins().iconst(I64, 0);
+                if plan.values[&d] == Repr::NicheOption {
+                    self.fill(out, NICHE_OPT, 0, zero, [zero; 3]);
+                    return Ok(true);
+                }
+                let mut name = variant_name(p, id, tag.0).to_vec();
+                name.push(0);
+                let name = self.body.data(name)?;
+                let word = self.body.b.ins().iconst(I64, tag.0 as i64);
+                let (kind, inner, bits) = match args.first() {
+                    None => (TAG, 0, zero),
+                    Some(&x) => {
+                        let mut bits = self.read(x);
+                        if self.body.b.func.dfg.value_type(bits) != I64 {
+                            let flags = MemFlagsData::new();
+                            bits = self.body.b.ins().bitcast(I64, flags, bits);
+                        }
+                        (INLINE, self.regs[&x].kind, bits)
+                    }
+                };
+                self.fill(out, kind, inner, word, [zero, name, bits]);
+            }
+            _ => unreachable!("route of another operation"),
+        }
+        Ok(true)
+    }
+
+    /// A word whose signed order is the order of `value_compare`. For F64 that
+    /// is `cmp_f64`: -0.0 is below 0.0, and all NaNs are equal and greatest.
+    fn order_key(&mut self, id: ValueId) -> Value {
+        let x = self.read(id);
+        let b = &mut self.body.b;
+        if b.func.dfg.value_type(x) == I64 {
+            return x;
+        }
+        let bits = b.ins().bitcast(I64, MemFlagsData::new(), x);
+        let sign = b.ins().sshr_imm_u(bits, 63);
+        let magnitude = b.ins().ushr_imm_u(sign, 1);
+        let key = b.ins().bxor(bits, magnitude);
+        let nan = b.ins().fcmp(FloatCC::Unordered, x, x);
+        let top = b.ins().iconst(I64, i64::MAX);
+        b.ins().select(nan, top, key)
+    }
+
+    /// Write all of an unowned destination Slot, as `*out = (Slot){...}` does.
+    /// An earlier occupant may have left any bits there (#609).
+    fn fill(&mut self, out: Value, kind: i64, inner: i64, word: Value, rest: [Value; 3]) {
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        // `kind` is followed by `borrowed`, and `inner` by padding.
+        for (value, offset) in [(kind, scalar::KIND), (inner, scalar::INNER)] {
+            let low = b.ins().iconst(I32, value);
+            let high = b.ins().iconst(I32, 0);
+            b.ins().store(flags, low, out, offset);
+            b.ins().store(flags, high, out, offset + 4);
+        }
+        b.ins().store(flags, word, out, 0);
+        for (value, offset) in rest
+            .into_iter()
+            .zip([scalar::OWNER, scalar::PTR, scalar::LEN])
+        {
+            b.ins().store(flags, value, out, offset);
+        }
+    }
+
+    fn project(&mut self, dst: ValueId, src: Value, last: Option<ValueId>) {
+        let out = self.address(dst);
+        let source = match last {
+            Some(x) => self.address(x),
+            None => self.body.b.ins().iconst(self.body.ptr, 0),
+        };
+        self.body
+            .helper("shiki_rt_project", &[self.frame, out, src, source]);
+    }
+}
+
+/// Whether arrays of `ty` normally store one Slot per element. Options and
+/// complex numbers have packed columns, so skip the check of their stride.
+fn slots(p: &Program<Function>, ty: &IrTy) -> bool {
+    !matches!(ty, IrTy::Adt(id, _)
+        if p.adts[id.0].item.name == "@Complex" || abi::is_builtin_option_adt(&p.adts[id.0]))
+}

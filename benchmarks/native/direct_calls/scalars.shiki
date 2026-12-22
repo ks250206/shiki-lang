@@ -1,0 +1,9 @@
+// Control for options.shiki: the recursion that was frameless before #610.
+fn fib(n: Int) -> Int {
+  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn main() effects { Console } {
+  println([1])
+  println(fib(30))
+}

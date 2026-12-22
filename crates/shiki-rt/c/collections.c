@@ -1,5 +1,4 @@
 #ifdef SHIKI_PROVIDERS
-typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
 static U shiki_provider_v1_packet(const unsigned char *, size_t, ProviderBuffer *);
 #endif
 
@@ -515,10 +514,50 @@ void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
     }
   }
 }
+// An edge on which the storage of dying owners becomes reuse tokens (#617).
+// ids = [sources..., destinations..., dead..., (slot, fields)..., pairs].
+// An owner that projects this edge's payload comes last. Its fields move out
+// of it. Nothing here can fail.
+static U reuse_edge(Frame *f, const Site *s, size_t payload) {
+  size_t n = (size_t)s->imm, pairs = s->ids[s->n - 1], end = s->n - 1 - 2 * pairs;
+  const U *token = s->ids + end;
+  const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
+  Slot *r = f->slots, *tmp = r + f->n - n;
+  int moved = payload && token[2 * (pairs - 1)] == s->ids[0];
+  for (size_t i = moved ? payload : 0; i < n; i++) {
+    Slot v = r[s->ids[i]];
+    tmp[i] = moves[i] ? v : retain(f, i < payload ? project(v, i) : v);
+  }
+  for (size_t i = payload; i < n; i++)
+    if (moves[i]) memset(&r[s->ids[i]], 0, sizeof(Slot));
+  for (size_t i = n * 2; i < end; i++)
+    if (r[s->ids[i]].owner) release(f, &r[s->ids[i]]);
+  for (size_t i = 0; i < pairs - (size_t)moved; i++)
+    detach(f, &r[token[2 * i]], token[2 * i + 1]);
+  if (moved) {
+    Slot *v = &r[s->ids[0]];
+    // The target trusts the size in the token, so it must match the payload.
+    int exact = token[2 * pairs - 1] == payload;
+    if (claim(f, v, exact ? payload : SIZE_MAX)) {
+      for (size_t i = 0; i < payload; i++) tmp[i] = take(&v->owner->fields[i]);
+      spend(v);
+    } else {
+      for (size_t i = 0; i < payload; i++) tmp[i] = retain(f, project(*v, i));
+      release(f, v);
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    Slot *dest = &r[s->ids[n + i]];
+    if (dest->owner) release(f, dest);
+    *dest = take(&tmp[i]);
+  }
+  return 0;
+}
 // Stage all parameters before dropping anything, including switch payloads.
 // ids = [sources..., destinations..., dead registers...].
 U shiki_rt_edge(Frame *f, const Site *s) {
   size_t n = (size_t)s->imm, payload = s->dst;
+  if (payload & REUSE_EDGE) return reuse_edge(f, s, payload & ~(size_t)REUSE_EDGE);
   Slot *tmp = f->slots + f->n - n;
   const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
   // A single move can stage its value locally, even on a self-edge.
@@ -548,6 +587,17 @@ U shiki_rt_edge(Frame *f, const Site *s) {
     memset(tmp + i, 0, sizeof(Slot));
   }
   return 0;
+}
+// Issue #611. Projections whose Slot address CLIF computed from a verified
+// type: same reads, retain and release as operations 11 and 15 below, without
+// a Site or a failure. src may point into the payload that drop releases.
+void shiki_rt_project(Frame *f, Slot *out, const Slot *src, Slot *drop) {
+  *out = retain(f, *src);
+  if (drop) release(f, drop);
+}
+// Operation 42 on two String slots.
+int64_t shiki_rt_text_eq(const Slot *a, const Slot *b) {
+  return a->u.len == b->u.len && (!a->u.len || !memcmp(a->ptr, b->ptr, a->u.len));
 }
 int64_t shiki_rt_word(Frame *f, U id, U method) {
   Slot v = f->slots[id];
@@ -781,16 +831,34 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   const char *data = (const char *)(s->ids + s->n);
   // Only consuming operations carry a mask. Commit moves after all checks.
   const unsigned char *moves = NULL;
+  const U *token = NULL;
+  int tagged = (op & REUSE_VALUE) != 0;
+  op &= ~REUSE_VALUE;
   if (op & 128) {
     op &= ~128u;
     moves = (const unsigned char *)data;
     data += ((size_t)s->n + 3) & ~(size_t)3;
   }
+  // The source's field count for a read, the token's slot for a constructor.
+  if (tagged) {
+    token = (const U *)data;
+    data += sizeof(U);
+  }
   // Field reads and indexing arrays of records need no other operands.
   if (op == 11) {
     Slot *source = &r[s->ids[0]];
+    if (token) {
+      // Move the field out before its siblings and the owner go away.
+      *out = retain(f, project(*source, s->imm));
+      detach(f, source, *token);
+      return 0;
+    }
     *out = retain(f, project(*source, s->imm));
     if (moves && moves[0]) release(f, source);
+    return 0;
+  }
+  if (op == 259) {
+    detach(f, &r[s->ids[0]], (size_t)s->imm);
     return 0;
   }
   if (op == 15) {
@@ -921,7 +989,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
 #ifdef SHIKI_PROVIDERS
   case 120: {
-    extern void shiki_provider_v1_free(ProviderBuffer *);
     ProviderBuffer reply = {0};
     U status = shiki_provider_v1_packet(a.ptr, a.u.len, &reply);
     h = reply.len < SIZE_MAX ? allocate(f, reply.len + 1, 1) : NULL;
@@ -978,7 +1045,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return tensor_kernel(ctx, f, s, data, out, a, b);
 #ifdef SHIKI_PROVIDERS
   case 107: {
-    extern void shiki_provider_v1_free(ProviderBuffer *);
     unsigned char *input = rt_malloc(f->counts, a.u.len ? a.u.len : 1);
     if (!input) goto oom;
     U status = 0;
@@ -1032,6 +1098,39 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       *out = retain(f, a);
       return 0;
     }
+    // The last reference to a range keeps its buffer: drop what lies outside
+    // and close the gap. A small range of a large buffer is copied instead, so
+    // the unused memory goes back and repeated pops stay linear. That copy, or
+    // the copy of a range whose buffer is shared, builds a new value: it counts
+    // as copy_bytes but not as copy-on-write (ADR 0333).
+    if (op == 21 && a.kind == ARRAY && moves && moves[0] && !a.borrowed && a.owner &&
+        a.owner->layout == PAYLOAD_SEPARATE && unique(a.owner) && left >= a.owner->capacity / 2) {
+      h = a.owner;
+      size_t width = lane_width(a),
+             lo = (size_t)((const char *)a.ptr - (const char *)h->fields) / width;
+      U dropped = 0;
+      if (width == sizeof(Slot)) {
+        for (size_t i = 0; i < h->len; i++) {
+          if (i == lo) i += left;
+          if (i >= h->len) break;
+          U k = depth(h->fields[i]) + 1;
+          if (k > dropped) dropped = k;
+          release(f, &h->fields[i]);
+        }
+        h->len = left;
+      }
+      if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
+      if (width == sizeof(Slot)) {
+        if (lo || h->text_len > left) h->text_len = h->ascii_prefix = 0;
+        if (dropped >= h->depth) update_array_depth(h);
+      }
+      (void)take(&r[s->ids[0]]);
+      out->kind = ARRAY;
+      out->owner = h;
+      out->ptr = h->fields;
+      out->u.len = left;
+      return 0;
+    }
     if (op == 21 && a.kind == ARRAY && lane_width(a) != sizeof(Slot)) {
       h = allocate(f, left, lane_width(a));
       if (!h) goto oom;
@@ -1043,10 +1142,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       h = allocate(f, left, sizeof(Slot));
       if (!h)
         goto oom;
-      for (size_t i = 0; i < left; i++)
+      // The elements left out may be the deepest ones.
+      U d = 1;
+      for (size_t i = 0; i < left; i++) {
         h->fields[i] = retain(f, logical_field(a, i));
+        U k = depth(h->fields[i]) + 1;
+        if (k > d) d = k;
+      }
       if (f->counts) f->counts->copy_bytes += left * sizeof(Slot);
-      h->depth = depth(a);
+      h->depth = d;
       h->len = left;
       out->kind = ARRAY;
     } else {
@@ -1177,7 +1281,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;
     // Keep mutable cells and growable arrays separate from fixed owners (#606).
-    h = (op == ARRAY || cell) ? allocate(f, n, sizeof(Slot)) : allocate_fixed(f, n);
+    h = (op == ARRAY || cell) ? allocate(f, n, sizeof(Slot))
+        : token ? reuse_fixed(f, &r[*token], n) : allocate_fixed(f, n);
     if (!h)
       goto oom;
     h->depth = d;
@@ -1313,8 +1418,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * sizeof(Slot);
         h->capacity = cap;
       }
-      if (!push)
+      if (!push) {
+        replace_child_depth(h, at, d - 1);
         release(f, &h->fields[at]);
+      }
       if (moves && moves[0])
         (void)take(&r[s->ids[0]]);
       else
@@ -1341,14 +1448,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     h->fields[at] = moves && moves[s->n - 1] ? take(&r[s->ids[s->n - 1]])
                                             : retain(f, item);
     h->len = n;
-    if (rescan) {
-      h->depth = 1;
-      for (size_t i = 0; i < n; i++) {
-        U child = depth(h->fields[i]) + 1;
-        if (child > h->depth)
-          h->depth = child;
-      }
-    }
+    if (rescan) update_array_depth(h);
     if (d > h->depth)
       h->depth = d;
     *out = zero;

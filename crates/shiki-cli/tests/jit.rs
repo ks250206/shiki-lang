@@ -595,7 +595,10 @@ fn full_counts_only_instrument_emitted_operations_on_request() {
         assert_eq!(count("calloc_bytes="), 96 + 2 * 64);
         let enabled = usize::from(flag == "1");
         assert_eq!(count("frameless_count="), 2 * enabled);
-        assert_eq!(count("sync_count="), 3 * enabled);
-        assert_eq!(count("reload_count="), enabled);
+        // Two array items, the printed value and the Unit result of main.
+        // The Unit result of println shares a Slot (#609), so it is a
+        // constant instead of a reload, and main stores it to return it.
+        assert_eq!(count("sync_count="), 4 * enabled);
+        assert_eq!(count("reload_count="), 0);
     }
 }

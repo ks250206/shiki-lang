@@ -1,0 +1,54 @@
+// ログの匿名化: 正規表現の置換、名前付きグループ、行ごとの集計
+//
+// 期待値の根拠: tests/apps/oracle.py の app_12。同じ規則を Python の re で実装する。
+// 手計算: 所要時間は 120 + 80 + 1500 + 7 = 1707 ミリ秒、最大は 1500。メールは 3 件で、
+// 「@」だけの語と、ドメインに点のない語は一致しない。電話番号は末尾 4 桁を残す。
+import std.regex as regex
+
+struct Total { count: Int, sum: Int, max: Int }
+
+fn mask(groups: Array[Option[String]]) -> String {
+  let digits = groups[1].unwrap_or("") + groups[2].unwrap_or("")
+  "*".repeat(digits.len()) + "-" + groups[3].unwrap_or("")
+}
+
+fn redact(line: String) -> Result[String, String] {
+  let mail = regex.replace_all_expand(r"(?P<user>[a-z0-9.]+)@([a-z0-9]+\.[a-z]+)", line, "<${user}@hidden>")?
+  let date = regex.replace_all_expand(r"(\d{4})-(\d{2})-(\d{2})", mail, "$3/$2/$1")?
+  regex.replace_all_with(r"(0\d{1,2})-(\d{4})-(\d{4})", date, mask)
+}
+
+fn durations(text: String) -> Result[Total, String] {
+  let mut total = Total { count: 0, sum: 0, max: 0 }
+  for groups in regex.captures_all(r"\b(\d+)ms\b", text)? {
+    let n = groups[1].and_then(fn(s: String) { s.to_int() }).ok_or("duration out of range")?
+    total = Total { count: total.count + 1, sum: total.sum + n, max: if n > total.max { n } else { total.max } }
+  }
+  Ok(total)
+}
+
+fn levels(text: String) -> Result[Array[(String, Int)], String] {
+  let mut counts: Map[String, Int] = Map.new()
+  for line in text.lines() {
+    if let Some(level) = regex.capture_named(r"\[(?P<level>[A-Z]+)\]", line, "level")? {
+      counts = counts.insert(level, counts.get(level).unwrap_or(0) + 1)
+    }
+  }
+  Ok(counts.entries().collect().sort_by_key(fn(row: (String, Int)) { row.0 }))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let text = [
+    "2026-01-31 [INFO] login ada.l@example.org in 120ms",
+    "2026-02-01 [WARN] 連絡先 090-1234-5678 / 03-1111-2222, 80ms",
+    "2026-02-28 [INFO] mail bob@test.jp -> eve@mail.com took 1500ms",
+    "[ERROR] user@ @host a@b 7ms; id=2026-1-1 12msec",
+  ].join("\n")
+  for line in text.lines() { println(redact(line)?) }
+  let total = durations(text)?
+  println(f"requests={total.count} sum={total.sum} max={total.max}")
+  println(levels(text)?)
+  println(regex.split(r"\s*[,;]\s*", "a , b;c;;d")?)
+  println(regex.is_match("(", "x").is_err())
+  Ok(())
+}

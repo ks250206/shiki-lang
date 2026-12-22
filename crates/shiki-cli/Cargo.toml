@@ -228,6 +228,10 @@ name = "selfhost_native"
 path = "tests/selfhost_native.rs"
 
 [[test]]
+name = "native_value_ops"
+path = "tests/native_value_ops.rs"
+
+[[test]]
 name = "selfhost_tail_jump"
 path = "tests/selfhost_tail_jump.rs"
 
@@ -282,6 +286,10 @@ path = "tests/selfhost_async.rs"
 [[test]]
 name = "selfhost_sync"
 path = "tests/selfhost_sync.rs"
+
+[[test]]
+name = "selfhost_slots"
+path = "tests/selfhost_slots.rs"
 
 [[test]]
 name = "selfhost_bench"

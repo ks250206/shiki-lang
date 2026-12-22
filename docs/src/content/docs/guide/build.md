@@ -61,7 +61,7 @@ Preview 1 の同梱実行系は `shiki.wasm` です。パッケージ化の前�
 
 実行系を同梱した成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。ネイティブ版は `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
 
-[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) ではネイティブビルドの主経路を Stage 2 に移し、性能を改善します。[Phase 13](https://github.com/ks250206/shiki-lang/issues/582) の目標は、ネイティブ AOT からインタプリタへの依存をなくし、既定の自動フォールバックを段階的に廃止することです。
+[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) ではネイティブビルドの主経路を Stage 2 に移し、性能を改善しました。[計測結果](https://github.com/ks250206/shiki-lang/blob/main/benchmarks/native/phase-12.ja.md)に、変更前・Go・CPython との比較と、まだ遅い処理をまとめています。[Phase 13](https://github.com/ks250206/shiki-lang/issues/582) の目標は、ネイティブ AOT からインタプリタへの依存をなくし、既定の自動フォールバックを段階的に廃止することです。
 
 ## GPU と WebGPU
 

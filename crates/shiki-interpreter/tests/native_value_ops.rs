@@ -1,0 +1,755 @@
+//! Issue #611: carried scalar Slot stores (`slot-sync`) and dedicated entry
+//! points for frequent `shiki_rt_value` operations (`value-ops`). Every case
+//! runs on the evaluator and on the JIT with both passes off, each alone, and
+//! both on: results, output, diagnostics and ownership counts agree. This is
+//! done for optimized and for unoptimized Core, because an optimization such
+//! as scalar replacement (Issue #615) may remove the operations under test.
+#![cfg(not(target_family = "wasm"))]
+
+use shiki_interpreter::{
+    check,
+    native_codegen::{
+        NativeOptConfig, NativeOptPass,
+        jit::{self, Counts, Jit},
+    },
+};
+use shiki_syntax::{Diagnostic, parse};
+
+const BOTH: NativeOptConfig = NativeOptConfig::all().disable(NativeOptPass::Simd);
+const SYNC: NativeOptConfig = BOTH.disable(NativeOptPass::ValueOps);
+const OPS: NativeOptConfig = BOTH.disable(NativeOptPass::SlotSync);
+const OFF: NativeOptConfig = SYNC.disable(NativeOptPass::SlotSync);
+
+fn compile(src: &str, config: NativeOptConfig) -> Jit {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    jit::compile_with_config(&checked, config).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// Compile Core as lowered, without any Core optimization.
+fn compile_raw(src: &str, config: NativeOptConfig) -> Jit {
+    use shiki_interpreter::ir;
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let verified = ir::verify(&core).unwrap();
+    jit::compile_verified_with_config(&verified, config).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+struct Seen {
+    error: Option<Diagnostic>,
+    output: String,
+    counts: Counts,
+}
+
+fn run(jit: &Jit) -> Seen {
+    let mut output = vec![];
+    let mut counts = Counts::default();
+    let main = jit.function("main").unwrap();
+    let error = jit
+        .call_with_output(main, None, &mut counts, Some(&mut output))
+        .err();
+    assert_eq!(counts.alloc_count, counts.free_count);
+    assert_eq!(
+        counts.alloc_count + counts.retain_count,
+        counts.release_count
+    );
+    Seen {
+        error,
+        output: String::from_utf8(output).unwrap(),
+        counts,
+    }
+}
+
+/// Compare every configuration with the evaluator and with the generic path.
+/// Returns the runs of optimized Core.
+fn agree(src: &str) -> [Seen; 4] {
+    let ast = parse(src).unwrap();
+    let mut output = vec![];
+    let legacy = check(&ast).unwrap().run(&mut output).err();
+    let output = String::from_utf8(output).unwrap();
+    let [optimized, _] = [compile, compile_raw].map(|compile| {
+        let seen = [OFF, SYNC, OPS, BOTH].map(|config| run(&compile(src, config)));
+        for (i, s) in seen.iter().enumerate() {
+            let key = |d: &Option<Diagnostic>| {
+                d.as_ref()
+                    .map(|d| (d.code, d.span, d.message.clone(), d.backtrace.clone()))
+            };
+            assert_eq!(key(&s.error), key(&legacy), "config {i}: {src}");
+            assert_eq!(s.output, output, "config {i}: {src}");
+            // An optimized path performs the same reference operations.
+            let refs = |c: &Counts| (c.alloc_count, c.retain_count, c.release_count, c.copy_bytes);
+            assert_eq!(refs(&s.counts), refs(&seen[0].counts), "config {i}: {src}");
+        }
+        seen
+    });
+    optimized
+}
+
+const SPAN: &str = "struct Span { file: Int, at: Int, name: String }\n\
+fn span(file: Int, at: Int, name: String) -> Span { Span { file, at, name } }\n";
+
+#[test]
+fn a_store_in_a_dominating_block_is_not_repeated() {
+    let src = format!(
+        "{SPAN}fn make(a: Int, b: Int, s: String) -> Int {{
+  let k = a * b
+  let first = Span {{ file: k, at: a, name: s }}
+  if a < b {{
+    let second = Span {{ file: k, at: b, name: s }}
+    second.file + second.at + first.at
+  }} else {{
+    let third = Span {{ file: a, at: k, name: s }}
+    third.at + first.file
+  }}
+}}
+fn main() effects {{ Console }} {{
+  println(make(3, 5, \"x\"))
+  println(make(5, 3, \"y\"))
+}}\n"
+    );
+    agree(&src);
+    // Core optimizations may scalarize the records, so count without them.
+    let count = |c| compile_raw(&src, c).elided_syncs();
+    assert_eq!((count(OFF), count(OPS)), (0, 0));
+    assert!(count(SYNC) >= 3, "{}", count(SYNC));
+}
+
+#[test]
+fn a_store_on_one_side_does_not_reach_the_merge() {
+    let seen = agree(&format!(
+        "{SPAN}fn pick(c: Bool, k: Int, s: String) -> Int {{
+  let x = k * 7
+  let mut n = 0
+  if c {{
+    let a = Span {{ file: x, at: k, name: s }}
+    n = a.file
+  }}
+  let b = Span {{ file: x, at: k, name: s }}
+  b.file * 100 + b.at + n
+}}
+fn main() effects {{ Console }} {{
+  for i in 0..<4 {{ println(pick(i % 2 == 0, i + 1, \"m\")) }}
+}}\n"
+    ));
+    assert_eq!(seen[0].output, "708\n1402\n2124\n2804\n");
+}
+
+#[test]
+fn a_handler_does_not_inherit_stores_made_after_the_trap() {
+    // The handler builds a record from `x`. The guarded block stores `x`
+    // only after the indexing that fails.
+    let src = format!(
+        "{SPAN}fn guarded(a: Array[Int], i: Int, s: String) -> Int effects {{ Console }} {{
+  let x = i * 11
+  defer {{ println(span(x, i, s)) }}
+  let v = a[i]
+  let r = Span {{ file: x, at: v, name: s }}
+  println(r)
+  r.file
+}}
+fn main() effects {{ Console }} {{
+  println(guarded([5, 6, 7], 2, \"ok\"))
+  println(guarded([5, 6, 7], 3, \"bad\"))
+}}\n"
+    );
+    let seen = agree(&src);
+    let d = seen[0].error.as_ref().unwrap();
+    assert_eq!(
+        (d.code, d.message.as_str()),
+        ("SHK-R007", "index 3 out of bounds for length 3")
+    );
+    assert!(seen[0].output.contains("33"), "{}", seen[0].output);
+}
+
+#[test]
+fn a_cold_diagnostic_store_is_not_carried() {
+    // The first failing index leaves its Slot written only on the failure
+    // edge. The second one must write it again for its own message.
+    for (first, second, message) in [
+        ("[1, 2, 3]", "[4]", "index 2 out of bounds for length 1"),
+        ("[1]", "[4, 5, 6]", "index 2 out of bounds for length 1"),
+    ] {
+        let seen = agree(&format!(
+            "fn both(a: Array[Int], b: Array[Int], k: Int) -> Int {{
+  let i = k * 2
+  let x = a[i]
+  if x > 0 {{ x + b[i] }} else {{ b[i + 1] }}
+}}
+fn main() {{ let r = both({first}, {second}, 1) }}\n"
+        ));
+        assert_eq!(seen[0].error.as_ref().unwrap().message, message);
+    }
+    let seen = agree(&format!(
+        "{SPAN}fn equal(k: Int, c: Bool, s: String) -> Int {{
+  let x = k * 3
+  let y = k + 4
+  let r = if c {{ span(x, 0, s).file }} else {{ 0 }}
+  assert x == y
+  r
+}}
+fn main() effects {{ Console }} {{ println(equal(2, false, \"a\")); println(equal(3, false, \"b\")) }}\n"
+    ));
+    assert_eq!(seen[0].output, "0\n");
+    let message = &seen[0].error.as_ref().unwrap().message;
+    assert!(message.contains("left: 9, right: 7"), "{message}");
+}
+
+#[test]
+fn loop_values_are_stored_again_after_redefinition() {
+    let src = format!(
+        "{SPAN}fn walk(n: Int, s: String) -> Int {{
+  let mut acc = 1
+  for i in 0..<n {{
+    let outer = span(i, acc, s)
+    for j in 0..<3 {{
+      let inner = Span {{ file: i, at: j + acc, name: s }}
+      acc = (acc + inner.file * inner.at + outer.at) % 9973
+    }}
+    acc += outer.file
+  }}
+  acc
+}}
+fn main() effects {{ Console }} {{ println(walk(7, \"w\")) }}\n"
+    );
+    agree(&src);
+    assert!(compile_raw(&src, SYNC).elided_syncs() > 0);
+}
+
+#[test]
+fn projections_keep_owners_and_views() {
+    let seen = agree(
+        "struct Leaf { name: String, n: Int }
+struct Node { left: Leaf, right: Leaf, tags: Array[String], pick: Option[String], z: Option[Int] }
+fn text(o: Option[String]) -> String { match o { Some(s) => s, None => \"none\" } }
+fn number(o: Option[Int]) -> Int { match o { Some(n) => n, None => 7 } }
+fn swap(n: Node) -> Node { Node { left: n.right, right: n.left, tags: n.tags, pick: n.pick, z: n.z } }
+fn pair(a: Array[String]) -> (Array[String], Array[String]) { (a.push(\"q\"), a) }
+fn main() effects { Console } {
+  let node = Node { left: Leaf { name: \"l\", n: 1 }, right: Leaf { name: \"r\", n: 2 },
+    tags: [\"a\", \"b\", \"c\"], pick: Some(\"p\"), z: Some(4) }
+  let s = swap(swap(swap(node)))
+  println(s)
+  println(s.left == node.right)
+  let view = s.tags.view(1, 3)
+  println(view[0] + view[1])
+  let (more, same) = pair(s.tags)
+  println(more[3] + same[2])
+  let nested = [[\"x\"], more, same]
+  println(nested[1][3] + nested[2][0])
+  let say = fn(k: Int) { node.left.name + s.tags[k] + nested[k][0] }
+  println(say(0) + say(2))
+  let options = [Some(\"some\"), None]
+  let numbers = [Some(3), None]
+  println(text(options[0]) + text(options[1]))
+  println(number(numbers[0]) + number(numbers[1]))
+}\n",
+    );
+    assert!(
+        seen[0].counts.opcode_count > seen[2].counts.opcode_count + 15,
+        "{} -> {}",
+        seen[0].counts.opcode_count,
+        seen[2].counts.opcode_count
+    );
+}
+
+#[test]
+fn a_failed_index_reports_the_index_and_unwinds() {
+    for k in ["3", "0 - 1", "9223372036854775807"] {
+        let seen = agree(
+            &format!(
+                "struct Item {{ name: String }}
+fn pick(items: Array[Item], k: Int, tag: String) -> String effects {{ Console }} {{
+  let own = tag + \"!\"
+  defer {{ println(own + k.to_string_radix(10)) }}
+  errdefer {{ println(own) }}
+  let first = items[0]
+  let at = k - items.len() + 3
+  let item = items[at]
+  first.name + item.name + own
+}}
+fn main() effects {{ Console }} {{
+  let items = [Item {{ name: \"a\" }}, Item {{ name: \"b\" }}, Item {{ name: \"c\" }}]
+  println(pick(items, 2, \"ok\"))
+  println(pick(items, {k}, \"bad\"))
+}}\n"
+            )
+            .replace(" + k.to_string_radix(10)", ""),
+        );
+        let d = seen[0].error.as_ref().unwrap();
+        assert_eq!(d.code, "SHK-R007", "{d:?}");
+        assert!(d.message.ends_with("out of bounds for length 3"), "{d:?}");
+    }
+    // An empty array has no element, so its owner is not read.
+    let seen = agree(
+        "fn at(a: Array[String], k: Int) -> String { a[k] }
+fn main() effects { Console } { println(at([\"x\"], 0)); println(at([], 0)) }\n",
+    );
+    assert_eq!(seen[0].output, "x\n");
+}
+
+#[test]
+fn the_same_operand_twice_moves_once() {
+    let seen = agree(
+        "struct Two { a: Array[String], b: Array[String] }
+struct Wrap { w: Array[Array[String]] }
+fn two(x: Array[String]) -> Two { Two { a: x, b: x } }
+fn list(x: Array[String]) -> Array[Array[String]] { [x, x] }
+fn twice(s: String) -> String { let t = s + \"-\"; t + t }
+fn equal(s: String) -> Bool { s == s }
+fn deeper(w: Wrap, k: Int) -> Array[String] { w.w[k] }
+fn main() effects { Console } {
+  let t = two([\"m\", \"n\"])
+  println(t.a.push(\"o\"))
+  println(t.b)
+  let l = list(t.a)
+  println(l[0].push(l[1][1]))
+  println(l)
+  println(twice(\"ab\"))
+  println(equal(twice(\"\")))
+  println(deeper(Wrap { w: l }, 1))
+}\n",
+    );
+    assert!(seen[0].output.contains("ab-ab-"), "{}", seen[0].output);
+}
+
+#[test]
+fn string_equality_matches_the_generic_comparison() {
+    let mut src = String::from(
+        "fn eq(a: String, b: String) -> Bool { a == b }\nfn main() effects { Console } {\n",
+    );
+    let words = [
+        "", "a", "b", "ab", "abc", "abd", "雪", "雪月", "aa\\0b", "aa\\0c",
+    ];
+    for a in words {
+        for b in words {
+            src += &format!(
+                "  println(eq(\"{a}\", \"{b}\"))\n  println(\"{a}\" + \"x\" != \"{b}\" + \"x\")\n"
+            );
+        }
+    }
+    src += "}\n";
+    let seen = agree(&src.replace("\\0", "\\n"));
+    assert_eq!(seen[0].output.matches("true").count(), 100);
+}
+
+#[test]
+fn a_projection_across_a_recursive_call_stays_valid() {
+    // Every level replaces the array of the caller while the caller still
+    // holds elements projected from it.
+    agree(
+        "struct Job { name: String, deps: Array[Int] }
+struct State { jobs: Array[Job], log: Array[String] }
+fn visit(state: State, k: Int) -> State {
+  let job = state.jobs[k]
+  let mut next = State { jobs: state.jobs.push(Job { name: job.name + \"'\", deps: [] }), log: state.log.push(job.name) }
+  for d in job.deps { next = visit(next, d) }
+  State { jobs: next.jobs, log: next.log.push(job.name) }
+}
+fn main() effects { Console } {
+  let jobs = [Job { name: \"a\", deps: [1, 2] }, Job { name: \"b\", deps: [2] }, Job { name: \"c\", deps: [] }]
+  let s = visit(State { jobs, log: [] }, 0)
+  println(s.log)
+  println(s.jobs.len())
+}\n",
+    );
+}
+
+/// Core lowering numbers a cleanup handler before the code it protects. An
+/// optimizer may order the blocks differently, so emit the handler last.
+#[test]
+fn a_handler_emitted_after_its_body_stores_again() {
+    use shiki_interpreter::ir::{self, BlockId, core::Exit};
+    let ast = parse(&format!(
+        "{SPAN}fn guarded(a: Array[Int], i: Int, s: String) -> Int effects {{ Console }} {{
+  let x = i * 11
+  defer {{ println(span(x, i, s)) }}
+  let v = a[i]
+  let r = Span {{ file: x, at: v, name: s }}
+  r.file
+}}
+fn main() effects {{ Console }} {{
+  println(guarded([5, 6, 7], 2, \"ok\"))
+  println(guarded([5, 6, 7], 3, \"bad\"))
+}}\n"
+    ))
+    .unwrap();
+    let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+    let f = core
+        .functions
+        .iter_mut()
+        .find(|f| f.signature.item.name == "guarded")
+        .unwrap();
+    let handler = f.blocks.iter().find_map(|b| b.unwind).unwrap().0;
+    let last = f.blocks.len() - 1;
+    assert!(0 < handler && handler < last);
+    f.blocks.swap(handler, last);
+    let rename = |b: &mut BlockId| {
+        if b.0 == handler {
+            b.0 = last;
+        } else if b.0 == last {
+            b.0 = handler;
+        }
+    };
+    for b in &mut f.blocks {
+        b.unwind.iter_mut().for_each(rename);
+        match &mut b.terminator.as_mut().unwrap().kind {
+            Exit::Jump(e) => rename(&mut e.target),
+            Exit::Return(_) | Exit::Resume => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let verified = ir::verify(&core).unwrap();
+    for config in [OFF, SYNC, BOTH] {
+        let seen = run(&jit::compile_verified_with_config(&verified, config).unwrap());
+        assert_eq!(seen.error.unwrap().code, "SHK-R007");
+        assert_eq!(
+            seen.output,
+            "Span { at: 2, file: 22, name: \"ok\" }\n22\nSpan { at: 3, file: 33, name: \"bad\" }\n"
+        );
+    }
+}
+
+#[test]
+fn packed_arrays_on_a_tape_keep_the_runtime_decoder() {
+    // An AD body keeps F64 values in Slots, although the constant arrays
+    // they come from are packed.
+    agree(
+        "fn main() effects { Console } {
+  let weights = [0.5, 1.5, 2.5]
+  println(2.0.grad(fn(x: F64) { x * weights[0] + x * x * weights[2] }))
+  println(2.0.grad(fn(x: F64) { let parts = [x, x * weights[1]]; parts[0] * parts[1] }))
+}\n",
+    );
+}
+
+#[test]
+fn values_without_an_owner_are_built_in_place() {
+    let src = "enum Color { Red, Green, Blue }
+struct Car { color: Color, age: Option[Int], sign: Option[String] }
+fn next(c: Color) -> Color { match c { Color.Red => Color.Green, Color.Green => Color.Blue, Color.Blue => Color.Red } }
+fn half(n: Int) -> Option[Int] { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn check(n: Int) -> Result[Int, Bool] { if n > 2 { Ok(n) } else { Err(n == 1) } }
+fn flag(n: Int) -> Option[Bool] { if n > 1 { Some(n == 2) } else { None } }
+fn sign(n: Int) -> Option[String] { if n == 1 { Some(\"one\") } else { None } }
+fn letter(n: Int) -> Option[Char] { if n < 3 { Some('雪') } else { None } }
+fn ratio(n: Int) -> Option[F64] { if n < 2 { Some(n.to_f64() / 4.0) } else { None } }
+fn main() effects { Console } {
+  let mut c = Color.Red
+  let mut cars: Array[Car] = []
+  for i in 0..<4 {
+    println(half(i))
+    println(check(i))
+    println(flag(i))
+    println(letter(i))
+    println(ratio(i))
+    println(c == Color.Blue)
+    let add = fn(k: Int) { k + i }
+    let name = fn(s: String) { match sign(i) { Some(t) => t + s, None => s } }
+    println(name(\"!\") + name(\"?\"))
+    println(add(add(1)))
+    cars = cars.push(Car { color: c, age: half(i), sign: sign(i) })
+    c = next(c)
+  }
+  println(cars)
+  println(cars[0].color == cars[3].color)
+}\n";
+    agree(src);
+    // Without a frame (#610), `half` and `flag` build their options in
+    // registers. Give them one to count the operations of this pass.
+    let calls = |config| {
+        use shiki_interpreter::ir::{self, opt::OptConfig};
+        let ast = parse(src).unwrap();
+        let checked = check(&ast).unwrap();
+        let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+        let opt = OptConfig::from_disable_list("composite-calls").unwrap();
+        let verified = ir::opt::verify_native(&mut core, &opt).unwrap();
+        let jit = jit::compile_verified_with_opt(&verified, config, &opt).unwrap();
+        run(&jit).counts.opcode_count
+    };
+    let (off, on) = (calls(OFF), calls(OPS));
+    assert!(off > on + 40, "{off} -> {on}");
+}
+
+/// The standard library checks the range first. Put the bare operation into
+/// Core to reach its own diagnostic.
+#[test]
+fn an_invalid_scalar_reports_like_the_runtime() {
+    use shiki_interpreter::ir::{self, ValueId, core::Op, intrinsic::Intrinsic};
+    let ast = parse(
+        "fn code(n: Int, s: String) -> Int effects { Console } {
+  let k = n - 1
+  defer { println(s + \"!\") }
+  let c = 'a'
+  println(c)
+  k
+}
+fn main() effects { Console } {
+  for n in [55296, 57345, 1114112, 4] { println(code(n, \"end\")) }
+}\n",
+    )
+    .unwrap();
+    for (replace, message) in [
+        ("-4", "invalid Unicode scalar"),
+        ("55297", "invalid Unicode scalar"),
+        ("57344", "invalid Unicode scalar"),
+        ("1114113", "invalid Unicode scalar"),
+    ] {
+        let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+        let last: i64 = replace.parse().unwrap();
+        let mut decremented = ValueId(0);
+        for i in core
+            .functions
+            .iter_mut()
+            .flat_map(|f| &mut f.blocks)
+            .flat_map(|b| &mut b.instructions)
+        {
+            match &mut i.op {
+                Op::CheckedSub(..) => decremented = i.result.id,
+                Op::Literal(ir::Literal::Char('a')) => {
+                    i.op = Op::Intrinsic(Intrinsic::CharFrom, vec![decremented]);
+                }
+                Op::Literal(ir::Literal::Int(n)) if *n == 4 => *n = last,
+                _ => {}
+            }
+        }
+        // A literal cannot fail, so it was lowered outside the handler.
+        let code = core
+            .functions
+            .iter_mut()
+            .find(|f| f.signature.item.name == "code")
+            .unwrap();
+        let at = |op: &Op| matches!(op, Op::Intrinsic(Intrinsic::CharFrom, _));
+        let b = &mut code.blocks[0].instructions;
+        let moved = b.remove(b.iter().position(|i| at(&i.op)).unwrap());
+        let body = code.blocks.iter_mut().find(|b| b.unwind.is_some());
+        body.unwrap().instructions.insert(0, moved);
+        let verified = ir::verify(&core).unwrap();
+        let [off, on] = [OFF, BOTH]
+            .map(|config| run(&jit::compile_verified_with_config(&verified, config).unwrap()));
+        assert_eq!(off.output, on.output);
+        assert_eq!(on.output.matches("end!").count(), 4);
+        assert!(on.output.starts_with("\u{d7ff}\nend!\n55295\n\u{e000}\n"));
+        let (off, on) = (off.error.unwrap(), on.error.unwrap());
+        assert_eq!((off.code, off.span), (on.code, on.span));
+        assert_eq!((on.message.as_str(), &off.message), (message, &on.message));
+        assert_eq!(on.backtrace, off.backtrace);
+    }
+}
+
+/// Scalars are ordered in registers, by the same total order as the runtime.
+#[test]
+fn scalar_ordering_matches_the_runtime() {
+    use shiki_interpreter::ir::{self, core::Op, intrinsic::Intrinsic};
+    // The source language cannot write these bits. Core literals carry them.
+    const BITS: [u64; 12] = [
+        0x7ff8_0000_0000_0000, // +qNaN
+        0xfff8_0000_0000_0000, // -qNaN
+        0x7ff0_0000_0000_0001, // +sNaN
+        0xfff0_0000_0000_0001, // -sNaN
+        0x7fff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000, // +inf
+        0xfff0_0000_0000_0000, // -inf
+        0x0000_0000_0000_0000,
+        0x8000_0000_0000_0000,
+        0x0000_0000_0000_0001,
+        0x8000_0000_0000_0001,
+    ];
+    let marks: Vec<_> = (0..BITS.len()).map(|i| format!("{}.0", 1000 + i)).collect();
+    let marks = format!("[{}]", marks.join(", "));
+    for (ty, values) in [
+        ("Int", "[0, 1, 0 - 1, Int.MAX, Int.MIN, 7]"),
+        ("Bool", "[true, false]"),
+        ("Char", "['a', 'b', '雪', '\\n']"),
+        (
+            "F64",
+            "[0.0, -0.0, 1.5, -1.5, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 5.0e-324, -5.0e-324, 1.0e308]",
+        ),
+        ("F64", marks.as_str()),
+    ] {
+        let ast = parse(&format!(
+            "fn order(a: {ty}, b: {ty}) -> Int {{ 77 }}
+fn main() effects {{ Console }} {{
+  let xs = {values}
+  for a in xs {{ for b in xs {{ println(order(a, b)) }} }}
+}}\n"
+        ))
+        .unwrap();
+        let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+        let f = core
+            .functions
+            .iter_mut()
+            .find(|f| f.signature.item.name == "order")
+            .unwrap();
+        let args: Vec<_> = f.blocks[0].params.iter().map(|p| p.id).collect();
+        for i in &mut f.blocks[0].instructions {
+            if matches!(i.op, Op::Literal(ir::Literal::Int(77))) {
+                i.op = Op::Intrinsic(Intrinsic::ValueCmp, args.clone());
+            }
+        }
+        let mut placed = 0;
+        for i in core
+            .functions
+            .iter_mut()
+            .flat_map(|f| &mut f.blocks)
+            .flat_map(|b| &mut b.instructions)
+        {
+            if let Op::Literal(ir::Literal::F64(bits)) = &mut i.op
+                && let x @ 1000.0..2000.0 = f64::from_bits(*bits)
+            {
+                *bits = BITS[x as usize - 1000];
+                placed += 1;
+            }
+        }
+        let verified = ir::verify(&core).unwrap();
+        let [off, on] = [OFF, BOTH]
+            .map(|config| run(&jit::compile_verified_with_config(&verified, config).unwrap()));
+        assert!(off.error.is_none() && off.output.contains("-1"));
+        assert_eq!(off.output, on.output, "{ty}");
+        if values == marks {
+            assert_eq!(placed, BITS.len());
+            // All NaNs are equal and greatest, and -0.0 is below 0.0.
+            let order = |a: f64, b: f64| match (a.is_nan(), b.is_nan()) {
+                (false, false) => a.total_cmp(&b),
+                (a, b) => a.cmp(&b),
+            };
+            let expected: String = BITS
+                .iter()
+                .flat_map(|&a| BITS.map(|b| order(f64::from_bits(a), f64::from_bits(b))))
+                .map(|o| format!("{}\n", o as i32))
+                .collect();
+            assert_eq!(on.output, expected);
+        }
+        assert!(on.counts.opcode_count < off.counts.opcode_count);
+    }
+}
+
+const BRIDGE: &str = "struct Row { key: String, next: Array[Int], n: Int }
+fn find(rows: Array[Row], key: String) -> Int {
+  let mut i = 0
+  while i < rows.len() {
+    let row = rows[i]
+    if row.key == key { return row.n * i }
+    i += 1
+  }
+  0 - 1
+}
+fn build(a: Int, b: Int, s: String) -> Row {
+  let k = a * b
+  let first = Row { key: s, next: [k], n: k }
+  if a < b { Row { key: s, next: first.next, n: k } } else { Row { key: s, next: [a], n: k } }
+}
+fn main() effects { Console } { println(find([build(1, 2, \"a\"), build(4, 3, \"b\")], \"b\")) }\n";
+
+/// Uses of a runtime entry point in machine code. A COFF object loads the
+/// address of an import from one `.refptr` stub: the code refers to the stub,
+/// and only the stub, which is data, refers to the import itself.
+fn calls(bytes: &[u8], name: &str) -> usize {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget, SectionKind};
+    let file = object::File::parse(bytes).unwrap();
+    file.sections()
+        .filter(|s| s.kind() == SectionKind::Text)
+        .flat_map(|s| s.relocations())
+        .filter(|(_, r)| match r.target() {
+            RelocationTarget::Symbol(id) => {
+                let symbol = file.symbol_by_index(id).unwrap();
+                let target = symbol.name().unwrap();
+                let target = target.strip_prefix(".refptr.").unwrap_or(target);
+                target.trim_start_matches('_') == name
+            }
+            _ => false,
+        })
+        .count()
+}
+
+/// The object of the shipped Stage 2 route: relocations per runtime entry
+/// point, and Slot kind stores in the final CLIF.
+fn bridge() -> (usize, usize, usize) {
+    let ast = parse(BRIDGE).unwrap();
+    let checked = check(&ast).unwrap();
+    let core = shiki_interpreter::ir::lower_checked_to_core_with(
+        &checked,
+        shiki_interpreter::ir::Extensions::NATIVE,
+    )
+    .unwrap();
+    let mut clif = String::new();
+    let bytes = shiki_interpreter::native_codegen::bridge_object(
+        &shiki_interpreter::ir::verify(&core).unwrap(),
+        |_, _| Ok(vec![0; 16]),
+        Some(&mut clif),
+        false,
+        false,
+    )
+    .unwrap();
+    let count = |bytes: &[u8]| {
+        let [value, project, text_eq] = ["shiki_rt_value", "shiki_rt_project", "shiki_rt_text_eq"]
+            .map(|name| calls(bytes, name));
+        (value, project + text_eq)
+    };
+    let (generic, dedicated) = count(&bytes);
+    // The COFF writer reaches imports through stubs. Check it on every
+    // x86-64 host, not only on Windows.
+    #[cfg(all(target_arch = "x86_64", not(target_vendor = "apple")))]
+    assert_eq!(
+        count(
+            &shiki_interpreter::native_codegen::msvc_bridge_object(
+                &shiki_interpreter::ir::verify(&core).unwrap(),
+                |_, _| Ok(vec![0; 16]),
+                false,
+            )
+            .unwrap()
+        ),
+        (generic, dedicated)
+    );
+    let stores = clif
+        .lines()
+        .filter(|l| l.contains("+8") && l.trim().starts_with("store"))
+        .count();
+    (generic, dedicated, stores)
+}
+
+#[test]
+fn the_stage2_bridge_object_uses_both_passes() {
+    const CHILD: &str = "SHIKI_TEST_BRIDGE";
+    if std::env::var_os(CHILD).is_some() {
+        println!("bridge={:?}", bridge());
+        return;
+    }
+    // The route reads its configuration from the environment. Use one
+    // process per configuration instead of changing the shared environment.
+    let with = |disable: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_stage2_bridge_object_uses_both_passes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SHIKI_NATIVE_OPT_DISABLE", disable)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let line = text
+            .split("bridge=(")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{text}"));
+        let n: Vec<usize> = line
+            .split(')')
+            .next()
+            .unwrap()
+            .split(", ")
+            .map(|n| n.parse().unwrap())
+            .collect();
+        (n[0], n[1], n[2])
+    };
+    let off = with("slot-sync,value-ops");
+    let sync = with("value-ops");
+    let ops = with("slot-sync");
+    let both = with("");
+    eprintln!("{off:?} {sync:?} {ops:?} {both:?}");
+    assert_eq!((off.1, sync.1), (0, 0));
+    assert!(sync.0 == off.0 && sync.2 < off.2, "{off:?} {sync:?}");
+    assert!(ops.0 < off.0 && ops.1 > 0, "{off:?} {ops:?}");
+    assert!(both.0 == ops.0 && both.2 < ops.2, "{ops:?} {both:?}");
+}

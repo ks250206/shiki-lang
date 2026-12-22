@@ -1,0 +1,114 @@
+// バイナリの符号化: CRC-32、Base64、可変長整数、壊れた入力の検出
+//
+// 期待値の根拠: tests/apps/oracle.py の app_19。zlib.crc32 と base64 を使う。
+// 手計算: CRC-32 の標準の検査値は "123456789" に対して cbf43926。300 = 0b10_0101100 なので
+// 可変長整数は [172, 2]。zigzag は -1 を 1、1 を 2 に写す。
+struct Decoder { bytes: Array[Int], at: Int }
+
+fn crc_table() -> Array[Int] {
+  Array.from_fn(256, fn(n: Int) {
+    let mut c = n
+    for _ in 0..<8 { c = if c & 1 == 1 { 0xedb88320 ^ (c >> 1) } else { c >> 1 } }
+    c
+  })
+}
+
+fn crc32(table: Array[Int], bytes: Array[Int]) -> Int {
+  let mut c = 0xffffffff
+  for b in bytes { c = table[(c ^ b) & 255] ^ (c >> 8) }
+  c ^ 0xffffffff
+}
+
+fn ascii(text: String) -> Array[Int] {
+  text.chars().map(fn(c: Char) { c.to_int() }).collect()
+}
+
+fn alphabet() -> Array[Char] {
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".chars().collect()
+}
+
+fn encode64(bytes: Array[Int]) -> String {
+  let letters = alphabet()
+  let mut out = ""
+  let mut i = 0
+  while i < bytes.len() {
+    let n = (bytes[i] << 16) | (bytes.get(i + 1).unwrap_or(0) << 8) | bytes.get(i + 2).unwrap_or(0)
+    let have = bytes.len() - i
+    out += letters[n >> 18].to_string() + letters[(n >> 12) & 63].to_string()
+    out += if have > 1 { letters[(n >> 6) & 63].to_string() } else { "=" }
+    out += if have > 2 { letters[n & 63].to_string() } else { "=" }
+    i += 3
+  }
+  out
+}
+
+fn decode64(text: String) -> Result[Array[Int], String] {
+  let letters = alphabet()
+  let mut out: Array[Int] = []
+  let mut bits = 0
+  let mut width = 0
+  for (i, c) in text.trim_end_matches("=").chars().enumerate() {
+    let v = letters.index_of(c).ok_or(f"bad character at {i}")?
+    bits = ((bits << 6) | v) & 0xffff
+    width += 6
+    if width >= 8 {
+      width -= 8
+      out = out.push((bits >> width) & 255)
+    }
+  }
+  Ok(out)
+}
+
+fn put_varint(out: Array[Int], value: Int) -> Array[Int] {
+  let mut next = out
+  let mut n = if value < 0 { -2 * (value + 1) + 1 } else { 2 * value }
+  while n >= 128 {
+    next = next.push(n & 127 | 128)
+    n = n >> 7
+  }
+  next.push(n)
+}
+
+fn read_varint(d: Decoder) -> Result[(Int, Decoder), String] {
+  let mut n = 0
+  let mut shift = 0
+  let mut at = d.at
+  loop {
+    let b = d.bytes.get(at).ok_or(f"truncated at {at}")?
+    if shift > 56 {
+      return Err(f"too long at {at}")
+    }
+    n = n | ((b & 127) << shift)
+    shift += 7
+    at += 1
+    if b < 128 { break }
+  }
+  let value = if n & 1 == 1 { -(n >> 1) - 1 } else { n >> 1 }
+  Ok((value, Decoder { at, ..d }))
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let table = crc_table()
+  println(f"{crc32(table, ascii("123456789")):x}")
+  let data = Array.from_fn(4096, fn(i: Int) { (i * i + 7 * i) % 251 })
+  println(f"{crc32(table, data):x}")
+  for text in ["", "f", "fo", "foo", "Shiki+/2026"] {
+    let encoded = encode64(ascii(text))
+    println((encoded, decode64(encoded)? == ascii(text)))
+  }
+  println(decode64("ab!d"))
+  let values = [0, -1, 1, 150, -300, 1000000007, -4611686018427387904]
+  let packed = values.iter().fold([], put_varint)
+  println((packed.len(), crc32(table, packed)))
+  println(put_varint([], 150))
+  let mut decoder = Decoder { bytes: packed, at: 0 }
+  let mut seen: Array[Int] = []
+  while decoder.at < packed.len() {
+    let (value, next) = read_varint(decoder)?
+    seen = seen.push(value)
+    decoder = next
+  }
+  println(seen)
+  println(read_varint(Decoder { bytes: [128, 128], at: 0 }).map(fn(r: (Int, Decoder)) { r.0 }))
+  Ok(())
+}

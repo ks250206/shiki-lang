@@ -14,6 +14,9 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
+// Generated programs build the runtime with NDEBUG. The checks below stay on.
+#undef NDEBUG
+#include <assert.h>
 
 static Trap last_trap;
 static char trap_message[256];
@@ -138,7 +141,8 @@ static void operations(Context *ctx, Counts *counts) {
   const char *binary[] = {"add", "sub", "mul", "div"};
   for (int k = 0; k < 4; ++k) {
     for (size_t i = 0; i < 6; ++i) {
-      double x = a_vals[i], y = b_vals[i];
+      // Volatile: a folded -0.0 / 0.0 has another NaN sign than the hardware.
+      volatile double x = a_vals[i], y = b_vals[i];
       double r = k == 0 ? x + y : k == 1 ? x - y : k == 2 ? x * y : x / y;
       expected[i] = bits(r);
     }

@@ -8,22 +8,34 @@ use cranelift_frontend::Variable;
 // ABI 3, private slot layout 3. Checked at C compile time in memory.c.
 // Native-endian loads and stores, including the bit pattern of a double.
 const SLOTS: i64 = 32;
-const STRIDE: i64 = 48;
-const KIND: i32 = 8;
-const BORROWED: i32 = 12;
+pub(super) const STRIDE: i64 = 48;
+pub(super) const KIND: i32 = 8;
+pub(super) const BORROWED: i32 = 12;
+pub(super) const INNER: i32 = 16;
 const CAPACITY: i32 = 24;
 const FIELDS: i32 = 56;
-const LANE_WIDTH: i32 = 64;
+pub(super) const LANE_WIDTH: i32 = 64;
+const UNIT: i64 = 0;
 const FLOAT32: i64 = 122;
-const OWNER: i32 = 24;
-const PTR: i32 = 32;
-const LEN: i32 = 40;
+pub(super) const OWNER: i32 = 24;
+pub(super) const PTR: i32 = 32;
+pub(super) const LEN: i32 = 40;
 
 #[derive(Clone, Copy)]
 pub(super) struct Register {
     var: Variable,
     ty: Type,
-    kind: i64,
+    pub(super) kind: i64,
+}
+
+impl Register {
+    /// Whether a runtime result or an edge projection leaves the Slot exactly
+    /// as [`Slots::store`] would. The kind of an F32 may differ. A helper may
+    /// also leave the Slot of its Unit result as it was, and only a Slot that
+    /// no other value uses is known to hold zero then (#609).
+    pub(super) fn reloads(self, shared: bool) -> bool {
+        self.kind != FLOAT32 && !(shared && self.kind == UNIT)
+    }
 }
 
 pub(super) fn registers(
@@ -34,7 +46,7 @@ pub(super) fn registers(
         .iter()
         .filter_map(|(&id, repr)| {
             let (ty, kind) = match repr {
-                Repr::Unit => (I64, 0),
+                Repr::Unit => (I64, UNIT),
                 Repr::Number(Scalar::I64) => (I64, 1),
                 Repr::Number(Scalar::U8) => (I64, 2),
                 Repr::Number(Scalar::U32) => (I64, 35),
@@ -54,122 +66,64 @@ pub(super) fn registers(
         .collect()
 }
 
-// Compute the closed subset of functions which can run without a Slot
-// frame. Propagate exclusions to callers, retaining recursive SCCs. Dynamic
-// methods and closures must always accept the uniform indirect-call ABI.
-pub(in crate::native_codegen) fn scalar_calls(funcs: &[Function]) -> Vec<bool> {
+fn inline_intrinsic(op: Intrinsic) -> bool {
     use Intrinsic::*;
-    let scalar = |ty: &IrTy| {
-        matches!(
-            ty,
-            IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::Char
-        )
-    };
-    let mut callers = vec![vec![]; funcs.len()];
-    let mut exclude = Vec::new();
-    for (n, f) in funcs.iter().enumerate() {
-        let mut eligible = f.declaration.is_none()
-            && f.lifted.is_none()
-            && !f.parallel_leaf()
-            && scalar(&f.signature.result)
-            && f.signature.effects.operations.is_empty();
-        for block in &f.blocks {
-            eligible &= block.params.iter().all(|p| scalar(&p.ty))
-                && match &block.terminator.as_ref().unwrap().kind {
-                    Exit::Jump(_)
-                    | Exit::Branch { .. }
-                    | Exit::Return(_)
-                    | Exit::Resume
-                    | Exit::Unreachable => true,
-                    Exit::Trap { code, .. } => code == "SHK-R001",
-                    _ => false,
-                };
-            for i in &block.instructions {
-                let inline = match &i.op {
-                    Op::MakeDyn { methods, .. } => {
-                        exclude.extend(methods.iter().map(|id| id.0));
-                        false
-                    }
-                    Op::Call {
-                        target: Callee::Direct(id),
-                        ..
-                    } => {
-                        callers[id.0].push(n);
-                        true
-                    }
-                    Op::Literal(_)
-                    | Op::Not(_)
-                    | Op::Compare(..)
-                    | Op::CheckedAdd(..)
-                    | Op::CheckedSub(..)
-                    | Op::CheckedMul(..)
-                    | Op::CheckedDiv(..)
-                    | Op::CheckedRem(..)
-                    | Op::CheckedNeg(_)
-                    | Op::Intrinsic(
-                        CharCode | F64Bits | F64FromBits | F64Neg | F64Abs | F64Sqrt | IntToF64
-                        | F64ToInt | F64IsNan | IntShl | IntShr | IntBitAnd | IntBitOr | IntBitXor
-                        | F64Add | F64Sub | F64Mul | F64Div,
-                        _,
-                    ) => true,
-                    _ => false,
-                };
-                eligible &= inline && scalar(&i.result.ty);
+    matches!(
+        op,
+        CharCode
+            | F64Bits
+            | F64FromBits
+            | F64Neg
+            | F64Abs
+            | F64Sqrt
+            | IntToF64
+            | F64ToInt
+            | F64IsNan
+            | IntShl
+            | IntShr
+            | IntBitAnd
+            | IntBitOr
+            | IntBitXor
+            | F64Add
+            | F64Sub
+            | F64Mul
+            | F64Div
+    )
+}
+
+/// Whether [`Slots::inline`] emits this instruction. Its operands then stay
+/// in registers, except for the index of a failed range check (#609).
+pub(super) fn inlined(
+    i: &Instruction,
+    plan: &abi::Frame,
+    regs: &BTreeMap<ValueId, Register>,
+) -> bool {
+    regs.contains_key(&i.result.id)
+        && match &i.op {
+            Op::Literal(_)
+            | Op::CheckedAdd(..)
+            | Op::CheckedSub(..)
+            | Op::CheckedMul(..)
+            | Op::CheckedDiv(..)
+            | Op::CheckedRem(..)
+            | Op::CheckedNeg(_)
+            | Op::Not(_)
+            | Op::Compare(..)
+            | Op::Index(..)
+            | Op::IsVariant(..)
+            | Op::ByteLength(_)
+            | Op::Field(..)
+            | Op::Capture(..)
+            | Op::Intrinsic(Intrinsic::StrByte, _) => true,
+            Op::Length(x) => matches!(plan.values[x], Repr::Array | Repr::Slice),
+            Op::Intrinsic(op, args) => {
+                inline_intrinsic(*op) && args.iter().all(|v| regs.contains_key(v))
             }
+            _ => false,
         }
-        if !eligible {
-            exclude.push(n);
-        }
-    }
-    let mut fast = vec![true; funcs.len()];
-    while let Some(id) = exclude.pop() {
-        if std::mem::take(&mut fast[id]) {
-            exclude.extend_from_slice(&callers[id]);
-        }
-    }
-    fast
 }
 
 impl<M: Module> Slots<'_, '_, M> {
-    pub(super) fn scalar_call(
-        &mut self,
-        id: FuncId,
-        args: &[ValueId],
-        dst: ValueId,
-        failure: Block,
-        wrapper: bool,
-    ) -> Value {
-        let ctx = self.body.ctx;
-        let b = &mut self.body.b;
-        let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-        let out = b.ins().stack_addr(I64, slot, 0);
-        let argv = if args.is_empty() {
-            let null = b.ins().iconst(I64, 0);
-            vec![ctx, null, null, out, self.counts]
-        } else {
-            let mut argv = vec![ctx, out];
-            argv.extend(args.iter().map(|&v| self.read(v)));
-            if self.body.rt.instrument {
-                argv.push(self.counts);
-            }
-            argv
-        };
-        let status = self.body.status(id, &argv);
-        if !wrapper {
-            self.body.b.ins().store(
-                MemFlagsData::new(),
-                self.body.frame,
-                ctx,
-                self.body.rt.layout.frame_offset,
-            );
-        }
-        self.check(status, failure);
-        self.body
-            .b
-            .ins()
-            .stack_load(I64, self.regs[&dst].ty, slot, 0)
-    }
-
     pub(super) fn read(&mut self, id: ValueId) -> Value {
         self.body.b.use_var(self.regs[&id].var)
     }
@@ -179,15 +133,31 @@ impl<M: Module> Slots<'_, '_, M> {
         self.synced.remove(&id);
     }
 
-    fn address(&mut self, id: ValueId) -> Value {
-        // Use pointer arithmetic for sparse Core IDs beyond an i32 offset.
+    /// The Slot of `id` now holds `id`. Whatever the Slot held before has to
+    /// be stored again before its next use, also when a dominating block
+    /// stored it (#609, #611).
+    fn occupy(&mut self, id: ValueId) {
+        assert!(
+            self.map.may_write(self.region, id),
+            "unplanned slot store of v{}",
+            id.0
+        );
+        if let Some(old) = self.occupant.insert(self.map.slot(id), id)
+            && old != id
+        {
+            self.synced.remove(&old);
+        }
+    }
+
+    pub(super) fn address(&mut self, id: ValueId) -> Value {
+        // Use pointer arithmetic for frames beyond an i32 offset.
         self.body
             .b
             .ins()
-            .iadd_imm_s(self.frame, SLOTS + STRIDE * id.0 as i64)
+            .iadd_imm_s(self.frame, SLOTS + STRIDE * i64::from(self.map.slot(id).0))
     }
 
-    fn load(&mut self, id: ValueId, offset: i32, ty: Type) -> Value {
+    pub(super) fn load(&mut self, id: ValueId, offset: i32, ty: Type) -> Value {
         let addr = self.address(id);
         self.body
             .b
@@ -199,30 +169,63 @@ impl<M: Module> Slots<'_, '_, M> {
     // arrive in memory. No helper may move a verified scalar (Immediate).
     pub(super) fn reload(&mut self, id: ValueId) {
         if let Some(&reg) = self.regs.get(&id) {
+            self.occupy(id);
+            let shared = self.map.is_compressed();
+            if shared && reg.kind == UNIT {
+                let unit = self.body.b.ins().iconst(I64, 0);
+                self.define(id, unit);
+                return;
+            }
             self.count(std::mem::offset_of!(Counts, reload_count), 1);
             let value = self.load(id, 0, reg.ty);
             self.body.b.def_var(reg.var, value);
-            if reg.kind != FLOAT32 {
+            if reg.reloads(shared) {
                 self.synced.insert(id);
             }
         }
     }
 
-    // Never assume a spill on one predecessor also happened on another.
-    // The frame starts zeroed. Scalar IDs never alias an owned Slot or
-    // edge scratch, so neither a release nor an owner write is required.
+    // Never assume a spill on one predecessor also happened on another. Only
+    // a store in a dominating block counts (see `flow`). The frame starts zeroed. A scalar never shares a Slot with an owner,
+    // an immediate aggregate or edge scratch, so neither a release nor an
+    // owner write is required.
     pub(super) fn sync(&mut self, ids: &[ValueId]) {
         for &id in ids {
-            if let Some(&reg) = self.regs.get(&id)
-                && self.synced.insert(id)
-            {
-                self.store(id, reg);
+            if self.regs.contains_key(&id) {
+                self.spill(id);
+                self.synced.insert(id);
             }
         }
     }
 
+    // Write a stale Slot on this path only. The caller decides whether the
+    // store also covers the following code: a cold diagnostic block or a
+    // copy fallback must not record it for the success path.
+    pub(super) fn spill(&mut self, id: ValueId) {
+        if !self.synced.contains(&id) && !self.carried(id) {
+            self.store(id, self.regs[&id]);
+        }
+    }
+
+    /// Whether the store of a dominating block is still in the Slot. That is
+    /// a fact about this whole block until another value takes the Slot, so
+    /// record it like an own store, even when a cold path asks first.
+    fn carried(&mut self, id: ValueId) -> bool {
+        let slot = self.map.slot(id);
+        if self.occupant.contains_key(&slot)
+            || !self.flow.as_mut().is_some_and(|f| f.holds(id, slot))
+        {
+            return false;
+        }
+        self.occupant.insert(slot, id);
+        self.synced.insert(id);
+        self.elided_syncs += 1;
+        true
+    }
+
     fn store(&mut self, id: ValueId, reg: Register) {
         self.count(std::mem::offset_of!(Counts, sync_count), 1);
+        self.occupy(id);
         let value = self.read(id);
         let addr = self.address(id);
         let kind = self.body.b.ins().iconst(I32, reg.kind);
@@ -234,6 +237,9 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn tag(&mut self, id: ValueId, repr: Repr) -> Value {
+        if let Some(tag) = self.pair_tag(id) {
+            return tag;
+        }
         if repr == Repr::NicheOption {
             let owner = self.load(id, OWNER, I64);
             let some = self.body.b.ins().icmp_imm_s(IntCC::NotEqual, owner, 0);
@@ -247,7 +253,7 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
-    fn cold(&mut self, bad: Value) -> Block {
+    pub(super) fn cold(&mut self, bad: Value) -> Block {
         let b = &mut self.body.b;
         let fail = b.create_block();
         b.set_cold_block(fail);
@@ -309,6 +315,9 @@ impl<M: Module> Slots<'_, '_, M> {
 
     fn intrinsic(&mut self, op: Intrinsic, args: &[ValueId]) -> Option<Value> {
         use Intrinsic::*;
+        if !inline_intrinsic(op) {
+            return None;
+        }
         let (&first, rest) = args.split_first()?;
         if !self.regs.contains_key(&first) {
             return None;
@@ -396,12 +405,11 @@ impl<M: Module> Slots<'_, '_, M> {
             let ok = self.cold(bad);
             // Only the error path needs the index Slot for the formatted diagnostic.
             // Do not mark it synchronized on the success path.
-            if !self.synced.contains(&index) {
-                self.store(index, self.regs[&index]);
-            }
-            let site = self
-                .body
-                .site(i.result.span, i.result.id.0, 0, &[source, index], &[])?;
+            self.spill(index);
+            // The failed check never writes a result. Its scalar destination
+            // may not even have a Slot, so name the index instead.
+            let dst = self.map.get(i.result.id).unwrap_or(self.map.slot(index));
+            let site = self.site(i.result.span, dst, 0, &[source, index], &[])?;
             self.operation(site, if bytes { 41 } else { 15 });
             self.body.b.ins().jump(failure, &[]);
             self.body.b.switch_to_block(ok);
@@ -529,6 +537,12 @@ impl<M: Module> Slots<'_, '_, M> {
             b.ins().iadd_imm_s(len, 1)
         };
         b.ins().store(flags, zero, src, OWNER);
+        if self.map.is_compressed() {
+            // A dead result without an owner leaves its word, inner kind and
+            // borrow mark behind. Every other writer replaces a whole Slot.
+            b.ins().store(flags, zero, dst, 0);
+            b.ins().store(flags, zero, dst, BORROWED);
+        }
         b.ins().store(flags, array, dst, KIND);
         b.ins().store(flags, owner, dst, OWNER);
         b.ins().store(flags, data, dst, PTR);
@@ -537,9 +551,7 @@ impl<M: Module> Slots<'_, '_, M> {
         b.switch_to_block(slow);
         // These spills only dominate the slow path.
         for id in index.into_iter().chain([item]) {
-            if !self.synced.contains(&id) {
-                self.store(id, self.regs[&id]);
-            }
+            self.spill(id);
         }
         Some(join)
     }

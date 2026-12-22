@@ -1,5 +1,6 @@
 module std.regex
 import std.wire
+import std.octets
 
 // start/end count Unicode scalars. byte_start/byte_end index the UTF-8 input.
 pub struct Match {
@@ -18,20 +19,10 @@ impl Match {
 
 // ADR 0313 returns compact JSON byte ranges. Only offsets and null cross
 // this boundary, so no matched text or replacement needs JSON unescaping.
-fn offset(data: Bytes, pos: Int) -> (Int, Int) {
-  let mut i = pos
-  let mut n = 0
-  while i < data.len() && data.at(i) >= 48 && data.at(i) <= 57 {
-    n = n * 10 + data.at(i) - 48
-    i += 1
-  }
-  (n, i)
-}
-
 // Read [start,end] and return the cursor just past its closing bracket.
 fn span(data: Bytes, pos: Int) -> (Int, Int, Int) {
-  let (start, comma) = offset(data, pos + 1)
-  let (end, close) = offset(data, comma + 1)
+  let (start, comma) = octets.packet_int(data, pos + 1)
+  let (end, close) = octets.packet_int(data, comma + 1)
   (start, end, close + 1)
 }
 
@@ -40,7 +31,7 @@ fn single(data: Bytes, input: Bytes) -> Result[Option[String], String] {
     return Ok(None)
   } // null
   let (start, end, _) = span(data, 0)
-  Ok(Some(input.slice(start, end)?.to_utf8()?))
+  Ok(Some(octets.span_text(input, start, end)))
 }
 
 fn call(op: String, pattern: String, rest: Array[Bytes]) -> Result[Bytes, String] {
@@ -63,7 +54,7 @@ fn call(op: String, pattern: String, rest: Array[Bytes]) -> Result[Bytes, String
 pub fn escape(literal: String) -> Result[String, String] {
   let raw = Bytes.from_utf8(literal)
   match wire.call_bytes("pattern", "escape", [raw]) {
-    Ok(data) => data.to_utf8(),
+    Ok(data) => Ok(octets.packet_text(data)),
     Err(fallback) => match wire.call_bytes("pattern", "error", [Bytes.from_utf8("escape"), raw]) {
       Ok(bytes) if bytes.len() > 0 => Err(bytes.to_utf8().unwrap_or(fallback)),
       _ => Err(fallback),
@@ -91,12 +82,11 @@ fn slices(pattern: String, text: String, gaps: Bool) -> Result[Array[String], St
   let mut i = 1
   while i < data.len() - 1 {
     let (start, end, next) = span(data, i)
-    let part = if gaps { input.slice(last, start)? } else { input.slice(start, end)? }
-    out = out.push(part.to_utf8()?)
+    out = out.push(if gaps { octets.span_text(input, last, start) } else { octets.span_text(input, start, end) })
     last = end
     i = next + 1
   }
-  if gaps { out = out.push(input.slice(last, input.len())?.to_utf8()?) }
+  if gaps { out = out.push(octets.span_text(input, last, input.len())) }
   Ok(out)
 }
 
@@ -110,8 +100,8 @@ pub fn split(pattern: String, text: String) -> Result[Array[String], String] {
 
 // Advance from the preceding match so each input scalar is counted once.
 fn to_match(input: Bytes, byte_start: Int, byte_end: Int, last_byte: Int, last: Int) -> Result[Match, String] {
-  let start = last + input.slice(last_byte, byte_start)?.to_utf8()?.len()
-  let text = input.slice(byte_start, byte_end)?.to_utf8()?
+  let start = last + octets.span_text(input, last_byte, byte_start).len()
+  let text = octets.span_text(input, byte_start, byte_end)
   Ok(Match { text, start, end: start + text.len(), byte_start, byte_end })
 }
 
@@ -144,7 +134,7 @@ pub fn find_all_spans(pattern: String, text: String) -> Result[Array[Match], Str
 }
 
 fn substitute(op: String, pattern: String, text: String, replacement: String) -> Result[String, String] {
-  call(op, pattern, [Bytes.from_utf8(text), Bytes.from_utf8(replacement)])?.to_utf8()
+  Ok(octets.packet_text(call(op, pattern, [Bytes.from_utf8(text), Bytes.from_utf8(replacement)])?))
 }
 
 pub fn replace(pattern: String, text: String, replacement: String) -> Result[String, String] {
@@ -184,7 +174,7 @@ fn groups(data: Bytes, pos: Int, input: Bytes) -> Result[(Array[Option[String]],
       i += 4
     } else {
       let (start, end, next) = span(data, i)
-      out = out.push(Some(input.slice(start, end)?.to_utf8()?))
+      out = out.push(Some(octets.span_text(input, start, end)))
       i = next
     }
     if data.at(i) == 44 { i += 1 } // comma
@@ -224,9 +214,9 @@ pub fn replace_all_with(pattern: String, text: String, f: fn(Array[Option[String
   while i < data.len() - 1 {
     let (start, end, _) = span(data, i + 1)
     let (row, next) = groups(data, i, input)?
-    out = out.push(input.slice(last, start)?.to_utf8()?).push(f(row))
+    out = out.push(octets.span_text(input, last, start)).push(f(row))
     last = end
     i = next + 1
   }
-  Ok(out.push(input.slice(last, input.len())?.to_utf8()?).join(""))
+  Ok(out.push(octets.span_text(input, last, input.len())).join(""))
 }

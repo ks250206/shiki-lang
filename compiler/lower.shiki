@@ -306,6 +306,9 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
     let name = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", _ => return Err(hir.reject(at, "tensor operator")) }
     return emit(cx, s, at, t, Op.Intrinsic("tensor." + name, vs))
   }
+  if types.exact_operator(receiver, op) {
+    return typed_binary(cx, s, at, t, op, vs[0], vs[1], receiver)
+  }
   if let types.Ty.TyNamed(_, _) = receiver {
     let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "" }
     if member != "" {
@@ -474,6 +477,16 @@ fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, 
 // structural comparison of the high-first wide tuple. Compound assignments
 // must apply the same checks and rounding as ordinary binary expressions.
 fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b: Int, source: types.Ty) -> Out {
+  if types.exact_operator(source, op) {
+    let member = match op { "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", _ => "compare" }
+    let result = if member == "compare" { types.Ty.TyInt } else { source }
+    let (s, value) = exact_call(cx, s, at, source, member, [a, b], result)?
+    if member != "compare" {
+      return Ok((s, value))
+    }
+    let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+    return binary(cx, s, at, t, op, value, zero)
+  }
   if (cx.p.table.library || source == types.Ty.TyNarrow("F32")) && t != Ty.Bool {
     match source {
       types.Ty.TyFixed(w) if w != "I64" => return emit(cx, s, at, t, Op.Intrinsic("component." + w + "." + op, [a, b])),
@@ -671,6 +684,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
   let mut base = old.value
   let mut ty = old.ty
   let mut parents: Array[(Ty, Int, Int)] = []
+  let mut kept: Array[Array[(Int, Int)]] = []
   for id in path {
     let node = cx.arena[id]
     match node.kind {
@@ -679,6 +693,17 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
         parents = parents.push((ty, base, field))
         let (index, args) = match ty { Ty.Adt(k, args) => (k, args), _ => return Err(hir.reject(at, "record place")) }
         let fs = match cx.p.table.items[index].shape { ir.Shape.Record(items) => items, _ => return Err(hir.reject(at, "record place")) }
+        // Read the written field last. The record can then die before the
+        // write, so an array it solely owns is updated in place.
+        let mut fields: Array[(Int, Int)] = []
+        for h in 0..<fs.len() {
+          if h != field {
+            let (next, x) = cfg.emit(state, at, verify.subst(fs[h].ty, args), Op.Field(base, h))
+            state = next
+            fields = fields.push((h, x))
+          }
+        }
+        kept = kept.push(fields)
         ty = verify.subst(fs[field].ty, args)
         let (next, v) = cfg.emit(state, site(cx, id), ty, Op.Field(base, field))
         state = next
@@ -687,6 +712,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
       Syntax.PlaceIndex => {
         let (next, j) = expr(cx, state, node.children[1])?
         parents = parents.push((ty, base, j))
+        kept = kept.push([])
         ty = match ty { Ty.Array(item) => item, _ => return Err(hir.reject(at, "array place")) }
         let (end, v) = emit(cx, next, site(cx, node.children[1]), ty, Op.Index(base, j))?
         state = end
@@ -702,20 +728,11 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
   let (next, result) = if op == "=" { (next, rhs) } else { typed_binary(cx, next, site(cx, root), ty, op[0..<op.len() - 1], base, rhs, inferred(cx, c[1])?)? }
   state = next
   let mut value = result
-  for (container, parent, j) in parents.iter().rev() {
+  for n in 0..<parents.len() {
+    let k = parents.len() - n - 1
+    let (container, parent, j) = parents[k]
     let write = match container {
-      Ty.Adt(k, args) => {
-        let fs = match cx.p.table.items[k].shape { ir.Shape.Record(items) => items, _ => return Err(hir.reject(at, "record place")) }
-        let mut fields: Array[(Int, Int)] = []
-        for h in 0..<fs.len() {
-          if h == j { fields = fields.push((h, value)) } else {
-            let (end, x) = cfg.emit(state, at, verify.subst(fs[h].ty, args), Op.Field(parent, h))
-            fields = fields.push((h, x))
-            state = end
-          }
-        }
-        Op.Record(fields)
-      },
+      Ty.Adt(_, _) => Op.Record(kept[k][0..<j].concat([(j, value)]).concat(kept[k][j..<kept[k].len()])),
       _ => Op.Update(parent, j, value),
     }
     let (end, x) = emit(cx, state, at, container, write)?
@@ -1293,6 +1310,12 @@ fn declarations(cx: Context, s: State, tr: Int, at: ir.Span) -> Out {
   Ok((State { jobs, ..s }, first))
 }
 
+fn exact_call(cx: Context, s: State, at: ir.Span, receiver: types.Ty, member: String, vs: Array[Int], result: types.Ty) -> Out {
+  let wrapped = types.Ty.TyResult(result, types.Ty.TyString)
+  let (s, value) = dispatch(cx, s, receiver, member, vs, mono.close(cx.p, wrapped, at)?, at)?
+  prelude_apply(cx, s, at, "exact_unwrap", [wrapped], [value], result)
+}
+
 fn dispatch(cx: Context, s: State, receiver: types.Ty, name: String, vs: Array[Int], t: Ty, at: ir.Span) -> Out { dispatch_in(cx, s, receiver, name, "", vs, t, at) }
 
 // `Left.tag(x)` on a trait object picks the slot Left declares (ADR 0160).
@@ -1443,6 +1466,19 @@ fn prelude_apply(cx: Context, s: State, at: ir.Span, name: String, args: Array[t
 // Extend the user prelude with sign-aware zero padding. Doubling the fill
 // keeps the number of concatenations logarithmic even on immutable targets.
 pub const FORMAT_PRELUDE: String = r"""
+  pub fn exact_unwrap[T](value: Result[T, String]) -> WgOr[T] {
+    match value {
+      Ok(x) => WgOk(x),
+      Err(e) => WgFail((if e == "division by zero" { "SHK-R002 " } else { "SHK-R001 " }) + e),
+    }
+  }
+
+  // The nested renderer quotes and escapes strings and characters.
+  pub fn format_debug[T](value: T) -> String {
+    let text = intrinsic_value_text([value])
+    intrinsic_str_bytes(text, 1, text.byte_len() - 1)
+  }
+
   pub fn format_zero(s: String, width: Int) -> String {
     let mut remaining = width - s.len()
     if remaining <= 0 { return s }
@@ -1526,7 +1562,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
         i += 1
       }
       let (digits, spec) = digits.split_once(":").unwrap_or((digits, ""))
-      if spec != "" && !lexer.valid_spec(spec) {
+      if spec != "" && spec != "?" && !lexer.valid_spec(spec) {
         return Err(hir.reject(at, "format specifier"))
       }
       let index = if digits == "" { next_arg } else { digits.to_int().unwrap_or(-1) + 1 }
@@ -1537,7 +1573,9 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
       i += 1
       let (a, literal) = cfg.emit(s, at, Ty.String, Op.Text(part))
       let (b, prefix) = emit(cx, a, at, Ty.String, Op.Concat(out, literal))?
-      let (d, arg) = if cx.p.table.library && spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyFixed("U64") {
+      let (d, arg) = if spec == "?" {
+        prelude_apply(cx, b, at, "format_debug", [inferred(cx, cx.arena[id].children[index])?], [vs[index]], types.Ty.TyString)?
+      } else if cx.p.table.library && spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyFixed("U64") {
         unsigned_text(cx, b, at, vs[index])?
       } else if spec == "" && inferred(cx, cx.arena[id].children[index])? == types.Ty.TyNamed("std.octets.Bytes", []) {
         dispatch(cx, b, types.Ty.TyNamed("std.octets.Bytes", []), "render", [vs[index]], Ty.String, at)?
@@ -3975,6 +4013,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Construct(text, false) if text.starts_with("Quantity[") => Op.Record([(0, vs[0])]),
     ExprKind.Call(n) if n.text == "Complex" && inferred(cx, id)? == units.complex(types.Ty.TyF64) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Record([(0, vs[0]), (1, vs[1])]),
     ExprKind.Call(n) if n.text.starts_with("Complex.") && inferred(cx, id)? == units.complex(types.Ty.TyF64) => return prelude_call(cx, s, id, c, "complex_" + n.text.substring(8, n.text.len()).unwrap(), vs),
+    ExprKind.Unary("-") if types.exact_operator(inferred(cx, id)?, "-") => {
+      let receiver = inferred(cx, id)?
+      return exact_call(cx, s, at, receiver, "neg", vs, receiver)
+    },
     ExprKind.Unary("-") if inferred(cx, id)? == units.complex(types.Ty.TyF64) => return prelude_call(cx, s, id, c, "complex_neg", vs),
     ExprKind.Unary("-") if is_tensor(t) => Op.Intrinsic("tensor.neg", vs),
     ExprKind.Unary("~") => {
