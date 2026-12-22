@@ -197,11 +197,6 @@ fn has_no_user_params(f: resolve.FnSig) -> Bool {
 }
 
 fn has_default_impl(g: resolve.Globals, q: String) -> Bool {
-  if let Some(f) = g.functions.get(q + "@default") {
-    if has_no_user_params(f) {
-      return true
-    }
-  }
   if let Some(ms) = g.methods.get(q) {
     if let Some(f) = ms.get("Default@default") {
       if has_no_user_params(f) {
@@ -219,7 +214,7 @@ fn field_wants_default(attrs: Array[ast.Attribute], kind: String) -> Bool {
   codec.attr_value(attrs, "serde", "default").is_some() || derive.serde_flag(attrs, "default") || derive.serde_flag(attrs, "skip")
 }
 
-fn type_default_expr(g: resolve.Globals, md: resolve.Module, t: Ty, depth: Int) -> Option[String] {
+fn type_default_expr(g: resolve.Globals, md: resolve.Module, t: Ty, depth: Int, def_fn: String) -> Option[String] {
   if depth > 32 {
     return None
   }
@@ -236,28 +231,22 @@ fn type_default_expr(g: resolve.Globals, md: resolve.Module, t: Ty, depth: Int) 
     Ty.TySet(_) => Some("{ let __e: " + spelling(g, md, t)? + " = Set.new(); __e }"),
     Ty.TyNamed(q, args) if q == types.TUPLE => {
       let mut ps: Array[String] = []
-      for a in args { ps = ps.push(type_default_expr(g, md, a, depth + 1)?) }
+      for a in args { ps = ps.push(type_default_expr(g, md, a, depth + 1, def_fn)?) }
       Some("(" + ps.join(", ") + ")")
     },
-    Ty.TyNamed(q, args) if has_default_impl(g, q) => {
-      let head = if g.records.contains_key(q) {
-        record_head(g, md, q)?
-      } else if g.enums.contains_key(q) {
-        enum_head(g, md, q)?
-      } else {
+    Ty.TyNamed(q, _) if has_default_impl(g, q) => {
+      if !g.records.contains_key(q) && !g.enums.contains_key(q) {
         return None
       }
-      if args.is_empty() {
-        Some(head + ".default()")
-      } else {
-        Some(spelling(g, md, t)? + ".default()")
-      }
+      // Dispatch through a `T: Default` generic helper so an inherent
+      // `fn default() -> Self` on the type can never shadow `Default.default()`.
+      Some(def_fn + "[" + spelling(g, md, t)? + "]()")
     },
     _ => None,
   }
 }
 
-fn default_expr(g: resolve.Globals, md: resolve.Module, r: resolve.Record, i: Int, concrete: Ty, kind: String) -> Option[String] {
+fn default_expr(g: resolve.Globals, md: resolve.Module, r: resolve.Record, i: Int, concrete: Ty, kind: String, def_fn: String) -> Option[String] {
   let attrs = r.source.fields[i].attributes
   if kind == "json" {
     if let Some(n) = codec.attr_value(attrs, "json", "default") {
@@ -274,7 +263,7 @@ fn default_expr(g: resolve.Globals, md: resolve.Module, r: resolve.Record, i: In
         return parse_default_text(g, md, r.home, concrete, n.text, true)
       }
     }
-    return type_default_expr(g, md, concrete, 0)
+    return type_default_expr(g, md, concrete, 0, def_fn)
   }
   None
 }
@@ -845,7 +834,7 @@ fn ensure_json_decode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
     if derive.serde_flag(attrs, "flatten") { continue }
-    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json")
+    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json", gen.prefix + "_default")
     if def_code == None && field_wants_default(attrs, "json") {
       return None
     }
@@ -976,7 +965,7 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
     let f = r.fields[i]
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
-    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json")
+    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "json", gen.prefix + "_default")
     if def_code == None && field_wants_default(attrs, "json") {
       return None
     }
@@ -1582,7 +1571,7 @@ fn ensure_val_decode_record(gen: Gen, mode: String, q: String, args: Array[Ty]) 
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
     if derive.serde_flag(attrs, "flatten") { continue }
-    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "serde")
+    let def_code = default_expr(gen.g, gen.md, r, i, concrete, "serde", gen.prefix + "_default")
     if def_code == None && field_wants_default(attrs, "serde") {
       return None
     }
@@ -2129,7 +2118,7 @@ fn csv_decode_scalar(gen: Gen, t: Ty, text_expr: String, quoted_expr: String, un
   }
 }
 
-fn build_csv_ctor(g: resolve.Globals, md: resolve.Module, q: String, args: Array[Ty], prefix: Array[String], col_idx: Map[String, Int]) -> Option[String] {
+fn build_csv_ctor(g: resolve.Globals, md: resolve.Module, q: String, args: Array[Ty], prefix: Array[String], col_idx: Map[String, Int], def_fn: String) -> Option[String] {
   let r = g.records.get(q)?
   let head = record_head(g, md, q)?
   let mut parts: Array[String] = []
@@ -2138,12 +2127,12 @@ fn build_csv_ctor(g: resolve.Globals, md: resolve.Module, q: String, args: Array
     let attrs = r.source.fields[i].attributes
     let concrete = types.substitute(f.ty, r.generics, args)
     if derive.serde_flag(attrs, "skip") {
-      let expr = default_expr(g, md, r, i, concrete, "csv")?
+      let expr = default_expr(g, md, r, i, concrete, "csv", def_fn)?
       parts = parts.push(f.name + ": " + expr)
     } else if derive.serde_flag(attrs, "flatten") {
       match concrete {
         Ty.TyNamed(iq, iargs) => {
-          let sub = build_csv_ctor(g, md, iq, iargs, prefix.push(f.name), col_idx)?
+          let sub = build_csv_ctor(g, md, iq, iargs, prefix.push(f.name), col_idx, def_fn)?
           parts = parts.push(f.name + ": " + sub)
         },
         _ => return None,
@@ -2225,7 +2214,7 @@ fn ensure_csv_decode_row(gen: Gen, row_ty: Ty) -> Option[(Gen, String)] {
   for (ci, col) in cols.iter().enumerate() {
     let rec = gen.g.records.get(col.record_q)?
     let attrs = rec.source.fields[col.field_idx].attributes
-    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv")
+    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv", gen.prefix + "_default")
     if def_code == None && field_wants_default(attrs, "csv") {
       return None
     }
@@ -2238,7 +2227,7 @@ fn ensure_csv_decode_row(gen: Gen, row_ty: Ty) -> Option[(Gen, String)] {
       lines = lines.push("let __cv" + ci.to_string() + " = __c" + ci.to_string() + ".unwrap()")
     }
   }
-  let ctor = build_csv_ctor(gen.g, gen.md, q, args, [], col_idx)?
+  let ctor = build_csv_ctor(gen.g, gen.md, q, args, [], col_idx, gen.prefix + "_default")?
   lines = lines.push("Ok(" + ctor + ")")
   let def = "\nfn " + name + "(__cells: Array[(String, Bool)], __slots: Array[Int], __exact: Bool, __opts: " + csv + ".Options) -> Result[" + rty + ", (Option[String], String)] {\n" + lines.join("\n") + "\n}\n"
   Some((push_def(gen, def), name))
@@ -2264,7 +2253,7 @@ fn ensure_csv_decode_table(gen: Gen, row_ty: Ty, allow_absent_opt: Bool) -> Opti
     label_lits = label_lits.push(quote_lit(col.label))
     let rec = gen.g.records.get(col.record_q)?
     let attrs = rec.source.fields[col.field_idx].attributes
-    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv")
+    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv", gen.prefix + "_default")
     if def_code == None && field_wants_default(attrs, "csv") {
       return None
     }
@@ -2309,7 +2298,7 @@ fn ensure_csv_decode_record(gen: Gen, row_ty: Ty) -> Option[(Gen, String)] {
     label_lits = label_lits.push(quote_lit(col.label))
     let rec = gen.g.records.get(col.record_q)?
     let attrs = rec.source.fields[col.field_idx].attributes
-    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv")
+    let def_code = default_expr(gen.g, gen.md, rec, col.field_idx, col.ty, "csv", gen.prefix + "_default")
     if def_code == None && field_wants_default(attrs, "csv") {
       return None
     }
@@ -2870,7 +2859,11 @@ fn specialize_module(
     last_end = e_idx
   }
   code += lexer.slice(src.chars, last_end, src.chars.len())
-  Some((key, code + gen.defs.join("")))
+  let defs_text = gen.defs.join("")
+  let def_helper = if defs_text.contains(prefix + "_default[") {
+    "\nfn " + prefix + "_default[T: Default]() -> T { T.default() }\n"
+  } else { "" }
+  Some((key, code + def_helper + defs_text))
 }
 
 pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> Array[(String, String)] {

@@ -459,6 +459,9 @@ struct CustomDef {
 impl Default for CustomDef {
   fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
 }
+impl CustomDef {
+  fn default() -> Self { CustomDef { tag: "inherent", n: -1 } }
+}
 @derive(Default, Eq)
 enum Mode {
   Fast,
@@ -483,6 +486,9 @@ struct Boxed[T] {
 }
 impl[T: Default] Default for Boxed[T] {
   fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
+}
+impl[T: Default] Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "inherent" } }
 }
 @derive(Eq)
 struct Wrap[T] {
@@ -533,6 +539,9 @@ struct CustomDef {
 impl Default for CustomDef {
   fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
 }
+impl CustomDef {
+  fn default() -> Self { CustomDef { tag: "inherent", n: -1 } }
+}
 @derive(Default, Eq)
 enum Mode {
   Fast,
@@ -550,6 +559,9 @@ struct Boxed[T] {
 }
 impl[T: Default] Default for Boxed[T] {
   fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
+}
+impl[T: Default] Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "inherent" } }
 }
 @derive(Eq)
 struct Cfg {
@@ -634,6 +646,36 @@ fn main() effects { Console } {
         assert!(
             inh_stderr.contains("does not implement Default"),
             "unexpected diagnostic for B2 InherentDef: {inh_stderr}"
+        );
+
+        let inh0_src = dir.join("b2_inherent_zero_default.shiki");
+        let inh0_exe = dir.join("b2_inherent_zero_default.exe");
+        fs::write(
+            &inh0_src,
+            "struct InherentZero { x: Int }\nimpl InherentZero { fn default() -> Self { InherentZero { x: 9 } } }\nstruct BadInherentZero { @serde(default) d: InherentZero, name: String }\nfn main() effects { Console } { let r: Result[BadInherentZero, String] = Json.decode(\"{\\\"name\\\":\\\"a\\\"}\"); println(r) }\n",
+        )
+        .unwrap();
+        let inh0_build = Command::new(compiler)
+            .args([
+                "build",
+                "--target",
+                "native",
+                "--pipeline",
+                "core",
+                "-o",
+                inh0_exe.to_str().unwrap(),
+                inh0_src.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !inh0_build.status.success(),
+            "expected Stage 2 compile rejection for @serde(default) on InherentZero"
+        );
+        let inh0_stderr = String::from_utf8_lossy(&inh0_build.stderr);
+        assert!(
+            inh0_stderr.contains("does not implement Default"),
+            "unexpected diagnostic for B2 InherentZero: {inh0_stderr}"
         );
     }
 

@@ -1679,11 +1679,6 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
               break
             }
           }
-          if found == None {
-            if let Some(i) = cx.p.by_name.get(q + "@default") {
-              if cx.p.functions[i].params.is_empty() { found = Some(i) }
-            }
-          }
           if let Some(i) = found {
             let f = cx.p.functions[i]
             let (jobs, index) = mono.request(s.jobs, i, f, [], result, at)?
