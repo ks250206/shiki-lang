@@ -1,0 +1,5 @@
+concurrent: fast then slow, overlapped, cleanup 2323
+cancel in flight: cancelled-before-returned, cleanup 123
+cancel after return: returned, value kept, cleanup 23
+cancel before start: cancelled-before-started, no cleanup
+live frames: 0

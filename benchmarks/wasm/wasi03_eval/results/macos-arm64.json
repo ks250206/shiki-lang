@@ -1,0 +1,315 @@
+{
+ "platform": "Darwin arm64",
+ "wasm_tools": [
+  {
+   "version": "wasm-tools 1.245.1 (76927bf4b 2026-02-12)",
+   "cm_async_validation": true,
+   "observed": {
+    "default_validation": false,
+    "main_text_parses": false
+   }
+  },
+  {
+   "version": "wasm-tools 1.264.0 (9929c14cf 2026-12-02)",
+   "cm_async_validation": true,
+   "observed": {
+    "default_validation": true,
+    "main_text_parses": true
+   }
+  }
+ ],
+ "engines": [
+  {
+   "version": "wasmtime 51.0.1 (af889753a 2026-12-04)",
+   "probes": {
+    "run": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "imports named @0.3.3": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "second subtask.cancel": {
+     "exit": 134,
+     "stdout": "",
+     "error": "1: wasm trap: `subtask.cancel` called after terminal status delivered",
+     "as_documented": true
+    },
+    "async subtask.cancel": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async `subtask.cancel` requires the component model more async builtins feature (at offset 0x15b)",
+     "as_documented": true
+    },
+    "synchronous stream.write": {
+     "exit": 1,
+     "stdout": "",
+     "error": "synchronous `stream.write` requires the component model more async builtins feature (at offset 0x841)",
+     "as_documented": true
+    },
+    "cancel while in a waitable set": {
+     "exit": 134,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\n",
+     "error": "1: wasm trap: waitable cannot be used synchronously while added to a waitable set",
+     "as_documented": true
+    },
+    "-S p3=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "2: function implementation is missing",
+     "as_documented": true
+    },
+    "-W component-model-async=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async component functions require the component model async feature (at offset 0xb)",
+     "as_documented": true
+    },
+    "-W gc=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "array indexed types not supported without the gc feature (at offset 0x177)",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.245.1": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.264.0": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    }
+   }
+  },
+  {
+   "version": "wasmtime 48.0.12 (41bebab12 2026-12-17)",
+   "probes": {
+    "run": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "imports named @0.3.3": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "second subtask.cancel": {
+     "exit": 134,
+     "stdout": "",
+     "error": "1: wasm trap: `subtask.cancel` called after terminal status delivered",
+     "as_documented": true
+    },
+    "async subtask.cancel": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async `subtask.cancel` requires the component model more async builtins feature (at offset 0x15b)",
+     "as_documented": true
+    },
+    "synchronous stream.write": {
+     "exit": 1,
+     "stdout": "",
+     "error": "synchronous `stream.write` requires the component model more async builtins feature (at offset 0x841)",
+     "as_documented": true
+    },
+    "cancel while in a waitable set": {
+     "exit": 134,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\n",
+     "error": "1: wasm trap: waitable cannot be used synchronously while added to a waitable set",
+     "as_documented": true
+    },
+    "-S p3=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "2: function implementation is missing",
+     "as_documented": true
+    },
+    "-W component-model-async=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async component functions require the component model async feature (at offset 0xb)",
+     "as_documented": true
+    },
+    "-W gc=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "array indexed types not supported without the gc feature (at offset 0x177)",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.245.1": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.264.0": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    }
+   }
+  },
+  {
+   "version": "wasmtime 51.0.0 (32656dc48 2026-11-20)",
+   "probes": {
+    "run": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "imports named @0.3.3": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "second subtask.cancel": {
+     "exit": 134,
+     "stdout": "",
+     "error": "1: wasm trap: `subtask.cancel` called after terminal status delivered",
+     "as_documented": true
+    },
+    "async subtask.cancel": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async `subtask.cancel` requires the component model more async builtins feature (at offset 0x15b)",
+     "as_documented": true
+    },
+    "synchronous stream.write": {
+     "exit": 1,
+     "stdout": "",
+     "error": "synchronous `stream.write` requires the component model more async builtins feature (at offset 0x841)",
+     "as_documented": true
+    },
+    "cancel while in a waitable set": {
+     "exit": 134,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\n",
+     "error": "1: wasm trap: waitable cannot be used synchronously while added to a waitable set",
+     "as_documented": true
+    },
+    "-S p3=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "2: function implementation is missing",
+     "as_documented": true
+    },
+    "-W component-model-async=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async component functions require the component model async feature (at offset 0xb)",
+     "as_documented": true
+    },
+    "-W gc=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "array indexed types not supported without the gc feature (at offset 0x177)",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.245.1": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.264.0": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    }
+   }
+  },
+  {
+   "version": "wasmtime 52.0.0 (78604e5c0 2026-12-21)",
+   "probes": {
+    "run": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "imports named @0.3.3": {
+     "exit": 0,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\ncancel after return: returned, value kept, cleanup 23\ncancel before start: cancelled-before-started, no cleanup\nlive frames: 0\n",
+     "error": "",
+     "as_documented": true
+    },
+    "second subtask.cancel": {
+     "exit": 134,
+     "stdout": "",
+     "error": "1: wasm trap: `subtask.cancel` called after terminal status delivered",
+     "as_documented": true
+    },
+    "async subtask.cancel": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async `subtask.cancel` requires the component model more async builtins feature (at offset 0x15b)",
+     "as_documented": true
+    },
+    "synchronous stream.write": {
+     "exit": 1,
+     "stdout": "",
+     "error": "synchronous `stream.write` requires the component model more async builtins feature (at offset 0x841)",
+     "as_documented": true
+    },
+    "cancel while in a waitable set": {
+     "exit": 134,
+     "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\n",
+     "error": "1: wasm trap: waitable cannot be used synchronously while added to a waitable set",
+     "as_documented": true
+    },
+    "-S p3=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "2: function implementation is missing",
+     "as_documented": true
+    },
+    "-W component-model-async=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "async component functions require the component model async feature (at offset 0xb)",
+     "as_documented": true
+    },
+    "-W gc=n": {
+     "exit": 1,
+     "stdout": "",
+     "error": "array indexed types not supported without the gc feature (at offset 0x177)",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.245.1": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    },
+    "encoded by wasm-tools 1.264.0": {
+     "exit": 0,
+     "stdout": "",
+     "error": "",
+     "as_documented": true
+    }
+   }
+  }
+ ],
+ "jco": {
+  "version": "1.44.0",
+  "node": "v26.13.0",
+  "exit": 1,
+  "stdout": "concurrent: fast then slow, overlapped, cleanup 2323\ncancel in flight: cancelled-before-returned, cleanup 123\n",
+  "error": "RuntimeError: wasm trap: wasm `unreachable` instruction executed",
+  "matches_wasmtime": false
+ }
+}
