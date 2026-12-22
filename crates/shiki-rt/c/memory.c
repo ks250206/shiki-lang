@@ -266,11 +266,13 @@ static void release(Frame *f, Slot *v) {
     h = next;
   }
 }
-static Header *allocate(Frame *f, size_t n, size_t stride) {
+static Header *allocate_fields(Frame *f, size_t n, size_t stride, int zero) {
+  if (n > SIZE_MAX / stride) return NULL;
   Header *h = rt_calloc(f->counts, 1, sizeof(*h));
   if (!h)
     return NULL;
-  h->fields = rt_calloc(f->counts, n ? n : 1, stride);
+  h->fields = zero ? rt_calloc(f->counts, n ? n : 1, stride)
+                   : rt_malloc(f->counts, (n ? n : 1) * stride);
   if (!h->fields) {
     free(h);
     return NULL;
@@ -284,6 +286,14 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
   h->stride = stride;
   h->text_len = stride == 1 ? n : 0;
   return h;
+}
+static Header *allocate(Frame *f, size_t n, size_t stride) {
+  return allocate_fields(f, n, stride, 1);
+}
+// Numeric lanes that the caller writes in full before publishing the array.
+// They own no child slots, so releasing an unfinished array is also safe.
+static Header *allocate_lanes(Frame *f, size_t n, size_t stride) {
+  return allocate_fields(f, n, stride, 0);
 }
 // Keep small text bytes in the same allocation as the header. Unlike a
 // slot-relative pointer this stays valid across moves and niche wrapping.

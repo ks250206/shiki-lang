@@ -543,12 +543,6 @@ static size_t tensor_axes(const char *name, size_t axes[8]) {
     axes[rank++] = (size_t)strtoull(++name, NULL, 10);
   return rank;
 }
-static double tensor_lane(Slot v, size_t i) {
-  int64_t bits = is_real(v) ? v.word : logical_field(v, i).word;
-  double x;
-  memcpy(&x, &bits, sizeof x);
-  return x;
-}
 enum {
   TENSOR_DATA, TENSOR_SHAPE, TENSOR_SUM, TENSOR_MEAN, TENSOR_MAX, TENSOR_ITEM,
   TENSOR_FROM_ARRAY, TENSOR_RESHAPE, TENSOR_STOP_GRADIENT, TENSOR_ZEROS,
@@ -598,11 +592,21 @@ static U tensor_opcode(const char *op) {
   default: return TENSOR_OTHER;
   }
 }
-static void tensor_put(Counts *counts, Header *h, size_t i, double x, int narrow) {
-  int64_t bits;
-  memcpy(&bits, &x, sizeof bits);
-  if (narrow) bits = rt_number(counts, 62, bits, 0, 0, NULL, 0);
-  write_real(h, i, bits);
+// Elementwise lanes of one chunk. x and y are contiguous (scalars were
+// broadcast), so each case is one loop over independent lanes. Results keep
+// the hardware NaN of the operation. Only F32 storage canonicalizes.
+static void tensor_lanes(U kind, DenseF64 *DENSE_RESTRICT out, const DenseF64 *x,
+                         const DenseF64 *y, size_t n) {
+  switch (kind) {
+  case TENSOR_ADD: dense_add(out, x, y, n); break;
+  case TENSOR_SUB: for (size_t i = 0; i < n; ++i) out[i] = x[i] - y[i]; break;
+  case TENSOR_MUL: dense_mul(out, x, y, n); break;
+  case TENSOR_DIV: for (size_t i = 0; i < n; ++i) out[i] = x[i] / y[i]; break;
+  case TENSOR_NEG: for (size_t i = 0; i < n; ++i) out[i] = -x[i]; break;
+  case TENSOR_RELU: for (size_t i = 0; i < n; ++i) out[i] = x[i] <= 0 ? 0 : x[i]; break;
+  case TENSOR_SQRT: dense_sqrt(out, x, n); break;
+  default: memcpy(out, x, n * sizeof *out); break;
+  }
 }
 static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
                        Slot *out, Slot a, Slot b) {
@@ -630,9 +634,14 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
       kind == TENSOR_ITEM) {
     int maximum = kind == TENSOR_MAX;
     double x = maximum ? -INFINITY : -0.0;
-    for (size_t i = 0; i < a.u.len; ++i) {
-      double y = tensor_lane(a, i);
-      x = maximum ? fmax(x, y) : x + y;
+    // One chain in index order: the rounding of a sum and the zero or NaN
+    // kept by fmax depend on it.
+    double lanes[DENSE_CHUNK];
+    for (size_t base = 0; base < a.u.len; base += DENSE_CHUNK) {
+      size_t n = a.u.len - base < DENSE_CHUNK ? a.u.len - base : DENSE_CHUNK;
+      const DenseF64 *y = dense_lanes(a, base, n, lanes);
+      if (maximum) x = dense_max(x, y, n);
+      else for (size_t i = 0; i < n; ++i) x = x + y[i];
     }
     if (kind == TENSOR_MEAN) x /= (double)a.u.len;
     *out = (Slot){.kind = FLOAT64};
@@ -664,63 +673,55 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
   if (kind == TENSOR_TRANSPOSE || kind == TENSOR_MATMUL)
     if (a.kind == TENSOR)
       tensor_axes((const char *)(intptr_t)a.word, axes);
-  Header *h = allocate(f, count, narrow ? sizeof(float) : sizeof(double));
+  size_t width = narrow ? sizeof(float) : sizeof(double);
+  Header *h = kind == TENSOR_ZEROS ? allocate(f, count, width) : allocate_lanes(f, count, width);
   if (!h) goto oom;
   h->depth = 1;
   h->descriptor = narrow ? narrow_lanes : wide_lanes;
   switch (kind) {
-  case TENSOR_ZEROS:
-    for (size_t i = 0; i < count; ++i) tensor_put(f->counts, h, i, 0.0, narrow);
+  case TENSOR_ZEROS: // calloc already wrote +0.0.
     break;
   case TENSOR_ONES:
-    for (size_t i = 0; i < count; ++i) tensor_put(f->counts, h, i, 1.0, narrow);
+    for (size_t i = 0; i < count; ++i) {
+      if (narrow) ((DenseF32 *)h->fields)[i] = 1.0f;
+      else ((DenseF64 *)h->fields)[i] = 1.0;
+    }
     break;
-  case TENSOR_TRANSPOSE:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, tensor_lane(a, (i % axes[0]) * axes[1] + i / axes[0]), narrow);
+  case TENSOR_TRANSPOSE: {
+    size_t rows = axes[0], cols = axes[1];
+    int single = real_storage(a) && single_lanes(a.owner);
+    if (dense_wide(a) && !narrow)
+      dense_transpose64((DenseF64 *)h->fields, a.ptr, rows, cols);
+    else if (single && narrow)
+      dense_transpose32((DenseF32 *)h->fields, a.ptr, rows, cols);
+    else if (single)
+      dense_transpose_widen((DenseF64 *)h->fields, a.ptr, rows, cols);
+    else
+      for (size_t i = 0; i < count; ++i) {
+        double x = dense_slot(a, (i % rows) * cols + i / rows);
+        if (narrow) ((DenseF32 *)h->fields)[i] = dense_single(x);
+        else ((DenseF64 *)h->fields)[i] = x;
+      }
     break;
+  }
   case TENSOR_MATMUL:
-    for (size_t i = 0; i < count; ++i) {
-      double x = 0.0;
-      for (size_t j = 0; j < axes[1]; ++j)
-        x += tensor_lane(a, i / dims[1] * axes[1] + j) * tensor_lane(b, j * dims[1] + i % dims[1]);
-      tensor_put(f->counts, h, i, x, narrow);
+    if (!dense_matmul(f->counts, h, narrow, a, b, axes[0], axes[1], dims[1])) {
+      release(f, &(Slot){.owner = h});
+      goto oom;
     }
     break;
-  case TENSOR_ADD:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, tensor_lane(a, i) + tensor_lane(b, i), narrow);
-    break;
-  case TENSOR_SUB:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, tensor_lane(a, i) - tensor_lane(b, i), narrow);
-    break;
-  case TENSOR_MUL:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, tensor_lane(a, i) * tensor_lane(b, i), narrow);
-    break;
-  case TENSOR_DIV:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, tensor_lane(a, i) / tensor_lane(b, i), narrow);
-    break;
-  case TENSOR_NEG:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, -tensor_lane(a, i), narrow);
-    break;
-  case TENSOR_RELU:
-    for (size_t i = 0; i < count; ++i) {
-      double x = tensor_lane(a, i);
-      tensor_put(f->counts, h, i, x <= 0 ? 0 : x, narrow);
+  default: {
+    int binary = kind >= TENSOR_ADD && kind <= TENSOR_DIV;
+    double xs[DENSE_CHUNK], ys[DENSE_CHUNK], zs[DENSE_CHUNK];
+    for (size_t base = 0; base < count; base += DENSE_CHUNK) {
+      size_t n = count - base < DENSE_CHUNK ? count - base : DENSE_CHUNK;
+      const DenseF64 *x = dense_lanes(a, base, n, xs);
+      const DenseF64 *y = binary ? dense_lanes(b, base, n, ys) : NULL;
+      tensor_lanes(kind, narrow ? zs : (DenseF64 *)h->fields + base, x, y, n);
+      if (narrow) dense_narrow((DenseF32 *)h->fields + base, zs, n);
     }
     break;
-  case TENSOR_SQRT:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, sqrt(tensor_lane(a, i)), narrow);
-    break;
-  default:
-    for (size_t i = 0; i < count; ++i)
-      tensor_put(f->counts, h, i, tensor_lane(a, i), narrow);
-    break;
+  }
   }
   *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
                 .ptr = h->fields, .u.len = count};

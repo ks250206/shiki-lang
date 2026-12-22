@@ -8,6 +8,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "case.inc"
 #include "../c/values.c"
 #include "../c/maps.c"
+#include "../c/dense.c"
 #include "../c/collections.c"
 #include "../c/simd.c"
 #include "../c/columnar.c"
@@ -332,6 +333,11 @@ static void text_views(Context *ctx, Frame *f) {
   free(s);
 }
 
+static double slot_f64(Slot v) {
+  double x;
+  memcpy(&x, &v.word, sizeof x);
+  return x;
+}
 static void packed_simd(Context *ctx, Frame *f) {
   Slot *r = f->slots;
   Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
@@ -364,9 +370,9 @@ static void packed_simd(Context *ctx, Frame *f) {
       Slot x = logical_field(r[3], i);
       if (k < 2) assert(x.word == (int64_t)(k ? (i + 1) % 2 : 2 * (i + 1)));
       else if (i == 0) assert(x.word == simd_bits(-0.0));
-      else if (i == 1) assert(simd_f(&x) == INFINITY);
-      else if (i == 2) assert(isnan(simd_f(&x)));
-      else assert(simd_f(&x) == 2.0 * (i + 1));
+      else if (i == 1) assert(slot_f64(x) == INFINITY);
+      else if (i == 2) assert(isnan(slot_f64(x)));
+      else assert(slot_f64(x) == 2.0 * (i + 1));
     }
     release(f, &r[3]);
     r[1].u.len--;

@@ -15,6 +15,7 @@ fn main() {
             "io.c",
             "values.c",
             "maps.c",
+            "dense.c",
             "collections.c",
             "simd.c",
             "columnar.c",

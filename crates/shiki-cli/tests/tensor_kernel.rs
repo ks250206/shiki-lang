@@ -159,6 +159,99 @@ fn native_core_and_interpreter_match_byte_for_byte() {
     assert!(text.contains("[0, -20000000000000000, 6, 8]"), "{text}");
 }
 
+/// Shapes around the register blocks (2x4 and 4x8), the 8x8 transpose tiles and
+/// the widened row blocks (32), with cancellation, signed zeros, NaN and values
+/// that only some storage layouts hold exactly.
+const BLOCKS: &str = r#"
+fn lanes(n: Int, scale: F64) -> Array[F64] {
+  let mut xs: Array[F64] = []
+  for i in 0..<n {
+    let k = i % 13
+    let v = if k == 3 { 1e16 } else if k == 4 { 0.1 } else if k == 5 { -1e16 } else if k == 7 { -0.0 } else { (i % 29).to_f64() / 7.0 - 2.0 }
+    xs = xs.push(v * scale)
+  }
+  xs
+}
+
+fn halves(n: Int) -> Array[F64] {
+  let mut xs: Array[F64] = []
+  for i in 0..<n { xs = xs.push((i % 23).to_f64() * 0.5 - 5.0) }
+  xs
+}
+
+fn main() effects { Console } {
+  let a = Tensor[F64, 9, 17](lanes(153, 1.0))
+  let b = Tensor[F64, 17, 33](lanes(561, 0.3))
+  println(a.matmul(b).data())
+  println(b.transpose().data())
+  println(b.transpose().matmul(a.transpose()).data())
+  // Exact halves are stored as 32-bit lanes and widened by the kernels.
+  let c = Tensor[F64, 33, 5](halves(165))
+  let d = Tensor[F64, 5, 7](halves(35))
+  println(c.matmul(d).data())
+  println(c.transpose().data())
+  let e = Tensor[F32, 33, 9](lanes(297, 0.7))
+  let f = Tensor[F32, 9, 15](lanes(135, 1.1))
+  println(e.matmul(f).data())
+  println(e.transpose().data())
+  // One NaN reaches exactly one row and one column.
+  let mut ns = lanes(81, 1.0)
+  ns[40] = 0.0 / 0.0
+  let n = Tensor[F64, 9, 9](ns)
+  let g = Tensor[F64, 9, 9](halves(81))
+  println(n.matmul(g).data())
+  println(g.matmul(n).data())
+  println(n.max())
+  println(n.sum())
+  // 257 lanes: one full chunk and one lane.
+  let x = Tensor[F64, 257](lanes(257, 1.0))
+  let y = Tensor[F64, 257](halves(257))
+  println((((x + y) * x - y) / x).relu().sqrt().data())
+  println((x * -0.5).data())
+  println([x.sum(), x.mean(), x.max(), y.sum()])
+}
+"#;
+
+#[test]
+fn blocked_kernels_match_interpreter_at_partial_blocks() {
+    let reference = interpreter(BLOCKS);
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let native = native_core(BLOCKS, "blocks");
+    let actual = run_binary(&native.exe, &[]);
+    assert!(
+        actual.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    // Compare bits, not text: native prints 2142857142857143.25 as ....2 and
+    // the interpreter as ....3. Both digits are shortest and read back the same.
+    let lanes = |out: &Output| -> Vec<Vec<u64>> {
+        let text = String::from_utf8(out.stdout.clone()).unwrap();
+        text.lines()
+            .map(|line| {
+                line.trim_matches(['[', ']'])
+                    .split(", ")
+                    .map(|x| x.parse::<f64>().unwrap().to_bits())
+                    .collect()
+            })
+            .collect()
+    };
+    let (expected, actual) = (lanes(&reference), lanes(&actual));
+    let lengths: Vec<_> = expected.iter().map(Vec::len).collect();
+    assert_eq!(
+        lengths,
+        [297, 561, 297, 231, 165, 495, 297, 81, 81, 1, 1, 257, 257, 4]
+    );
+    assert_eq!(actual.len(), expected.len());
+    for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(actual, expected, "line {i}");
+    }
+}
+
 const TRACE: &str = r#"
 fn main() effects { Console } {
   let a = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
