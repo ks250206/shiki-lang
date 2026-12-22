@@ -18,6 +18,9 @@ const DTYPES: [&str; 4] = ["F16", "BF16", "F32", "F64"];
 
 /// `show` prints each value as sign, 53-bit integer and binary exponent.
 /// It keeps the comparison independent of each target's decimal printer.
+/// Every NaN prints `nan`: Wasm lets an engine choose the sign and payload of
+/// a NaN that arithmetic produces, so those bits are no part of the contract.
+/// `nan_bits_survive_storage` checks the operations that only move a value.
 const BITS: &str = r#"
 fn bits(x: F64) -> String {
   if !(x == x) { return "nan" }
@@ -505,7 +508,8 @@ fn runtime_failures_keep_code_message_and_position() {
             "fn build(xs: Array[F64]) -> Tensor[F32, 2] {\n  Tensor[F32, 2](xs)\n}\nfn main() effects { Console } {\n  println(build([1.0, 2.0]))\n  println(build([1.0]))\n}",
             format!("main.shiki:2:3: {count}"),
         ),
-        // A tensor has no zero-sized axis, so an empty array never fits.
+        // A tensor has no zero-sized axis, so an empty array never fits. The
+        // checker sees the length of a literal, only the program that of `xs`.
         (
             "fn main() effects { Console } {\n  let xs: Array[F64] = []\n  println(Tensor[BF16, 1](xs))\n}",
             format!("main.shiki:3:11: {count}"),
@@ -534,6 +538,7 @@ fn static_errors_are_the_interpreters() {
         ("Tensor[I32, 2]([1, 2])", "SHK-P001"),
         ("Tensor[Bool, 1]([true])", "SHK-P001"),
         ("Tensor[F64, 0]([])", "SHK-"),
+        ("Tensor[F64, 1]([])", "SHK-T009"),
         ("Tensor[F64, 2]([1.0])", "SHK-T009"),
         (
             "Tensor[F64, 2]([1.0, 2.0]) + Tensor[F64, 3]([1.0, 2.0, 3.0])",
@@ -593,7 +598,10 @@ fn unsupported_operations_are_positioned() {
         "println(a.eigh())",
         "println(a.svd())",
         "println(a.to_csv())",
+        "println(Tensor[F64, 2, 2].from_csv(\"1,2\\n3,5\"))",
         "println(a.grad(fn(x: Tensor[F64, 2, 2]) { x.sum() }))",
+        "println(a.value_and_grad(fn(x: Tensor[F64, 2, 2]) { x.sum() }))",
+        "println(a.hvp(fn(x: Tensor[F64, 2, 2]) { x.sum() }, a))",
     ] {
         fs::write(dir.join("main.shiki"), source(body)).unwrap();
         each_target(|target| {
@@ -631,6 +639,176 @@ fn unsupported_operations_are_positioned() {
         assert!(
             err.contains("error[SHK-B001]: unsupported Core method inverse"),
             "{target}: {err}"
+        );
+    }
+}
+
+/// The file numbers of a trap are the program's: `std.bytes` brings in modules
+/// that the emitter counts before `lib`, but the interpreter does not.
+#[test]
+fn runtime_failures_name_the_imported_file() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "import std.bytes\nimport lib\nfn main() effects { Console } {\n  println(lib.build([1.0, 2.0]))\n  println(lib.build([1.0]))\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lib.shiki"),
+        "// padding\npub fn build(xs: Array[F64]) -> Tensor[F32, 2] {\n  Tensor[F32, 2](xs)\n}\n",
+    )
+    .unwrap();
+    for flags in [&[][..], &["--format=json"]] {
+        let expected = run(dir, "interpreter", None, flags);
+        assert_eq!(expected.status.code(), Some(1), "{expected:?}");
+        assert!(text(&expected.stderr).contains("lib.shiki"), "{expected:?}");
+        assert!(text(&expected.stderr).contains("SHK-R008"), "{expected:?}");
+        // Preview 1 needs Stage 2 for a second file.
+        for target in ["wasm-gc", "wasip2"] {
+            let out = run(dir, target, None, flags);
+            assert_eq!(text(&out.stderr), text(&expected.stderr), "{target}");
+            assert_eq!(text(&out.stdout), text(&expected.stdout), "{target}");
+            assert_eq!(out.status.code(), Some(1), "{target}");
+            assert_direct(dir, target);
+        }
+    }
+    // The call frames move with the site.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    let out = command
+        .current_dir(dir)
+        .env("SHIKI_BACKTRACE", "full")
+        .env_remove("SHIKI_STAGE2_BIN")
+        .args(["run", "main.shiki", "--no-cache", "--target", "wasm-gc"])
+        .args(["--pipeline", "core"])
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(err.contains("lib.shiki:3:3"), "{err}");
+    assert!(err.contains("main.shiki:5:"), "{err}");
+}
+
+/// Runs a wasm-gc module and prints the bits of each F64 it prints.
+const NAN_HOST: &str = r#"
+import { readFileSync } from "node:fs";
+const out = [];
+const host = {
+  frame: () => 0,
+  trap: () => { throw new Error("trap"); },
+  print: (mode, tag, bits) => { if (tag === 7) out.push(BigInt.asUintN(64, bits).toString(16)); },
+  math: () => { throw new Error("math"); },
+  take: () => { throw new Error("take"); },
+};
+const { instance } = await WebAssembly.instantiate(readFileSync(process.argv[2]), { "shiki:host": host });
+instance.exports.main();
+console.log(out.join(" "));
+"#;
+
+/// Rounding to F16 and BF16 returns a NaN unchanged, like `Dtype::round`. No
+/// source expression names a NaN's bits, so the test replaces a constant.
+#[test]
+fn nan_bits_survive_storage() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("host.mjs"), NAN_HOST).unwrap();
+    let marker = 1.234_567_890_123_456_7e123_f64;
+    for dtype in ["F16", "BF16", "F32", "F64"] {
+        fs::write(
+            dir.join("main.shiki"),
+            format!(
+                "fn show(xs: Array[F64]) effects {{ Console }} {{ for x in xs {{ println(x) }} }}\nfn main() effects {{ Console }} {{\n  let t = Tensor[{dtype}, 1, 1]([{marker:e}])\n  show(t.data())\n  show(t.transpose().data())\n  show(t.map(fn(x: F64) {{ x }}).data())\n  show(t.relu().data())\n}}\n"
+            ),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env_remove("SHIKI_STAGE2_BIN")
+            .args(["build", "main.shiki", "--no-cache", "--target", "wasm-gc"])
+            .args(["--pipeline", "core", "-o", "app.wasm"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let bytes = fs::read(dir.join("app.wasm")).unwrap();
+        for nan in [0xfff8_0000_0000_0001_u64, 0x7ff8_0000_0000_0001] {
+            let mut patched = bytes.clone();
+            let places: Vec<_> = (0..bytes.len() - 7)
+                .filter(|&i| bytes[i..i + 8] == marker.to_le_bytes())
+                .collect();
+            assert!(!places.is_empty());
+            for i in places {
+                patched[i..i + 8].copy_from_slice(&nan.to_le_bytes());
+            }
+            fs::write(dir.join("nan.wasm"), patched).unwrap();
+            let out = Command::new("node")
+                .current_dir(dir)
+                .args(["host.mjs", "nan.wasm"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{dtype}: {out:?}");
+            let found: Vec<u64> = text(&out.stdout)
+                .split_whitespace()
+                .map(|x| u64::from_str_radix(x, 16).unwrap())
+                .collect();
+            assert_eq!(found.len(), 4, "{dtype}");
+            for x in found {
+                // Wasm's own F32 conversion may choose any NaN.
+                assert!(f64::from_bits(x).is_nan(), "{dtype}: {x:x}");
+                assert!(dtype == "F32" || x == nan, "{dtype}: {x:x}");
+            }
+        }
+    }
+}
+
+/// A module that prints no float leaves out the exact decimal printer.
+#[test]
+fn integer_modules_omit_the_decimal_printer() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let size = |target: &str, source: &str, printed: &str| {
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let out = run(dir, target, None, &[]);
+        assert_eq!(text(&out.stdout), printed, "{target}: {out:?}");
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env_remove("SHIKI_STAGE2_BIN")
+            .args(["build", "main.shiki", "--no-cache", "--target", target])
+            .args(["--pipeline", "core", "-o", "app.wasm"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        fs::metadata(dir.join("app.wasm")).unwrap().len()
+    };
+    for target in ["wasm", "wasip2"] {
+        let int = size(
+            target,
+            "fn main() effects { Console } { println(40 + 2) }",
+            "42\n",
+        );
+        let float = size(
+            target,
+            "fn main() effects { Console } { println(0.1 + 0.2) }",
+            "0.30000000000000004\n",
+        );
+        assert!(int + 1000 < float, "{target}: {int} {float}");
+        // Only the wrapper of `main` prints a float here.
+        fs::write(
+            dir.join("main.shiki"),
+            "fn main() -> Result[Unit, F64] { Err(0.1 + 0.2) }",
+        )
+        .unwrap();
+        let out = run(dir, target, None, &[]);
+        assert!(
+            text(&out.stderr).contains("error[SHK-R011]: 0.30000000000000004"),
+            "{target}: {out:?}"
         );
     }
 }
@@ -692,6 +870,60 @@ fn stage2_operations_generate_directly() {
                 "{dtype} {target}"
             );
             assert_small(&dir, target, &stage);
+        });
+    }
+    // Shapes that only this front end checks: a reshape keeps the element
+    // count and a transpose needs two axes. The packaged compiler prints
+    // `CODE FILE:START:END MESSAGE`.
+    for (receiver, method, arguments, code, message) in [
+        (
+            "Tensor[F32, 2, 2].zeros()",
+            "reshape",
+            "[3]",
+            "SHK-T009",
+            "reshape requires literal axes with the same element count",
+        ),
+        (
+            "Tensor[F32, 2, 2].zeros()",
+            "reshape",
+            "[2, 2, 2]",
+            "SHK-T009",
+            "reshape requires literal axes with the same element count",
+        ),
+        (
+            "Tensor[F32, 2].zeros()",
+            "transpose",
+            "",
+            "SHK-T001",
+            "no method 'transpose' on Tensor[F32, 2]",
+        ),
+        (
+            "Tensor[F32, 1, 2, 2].zeros()",
+            "transpose",
+            "",
+            "SHK-T001",
+            "no method 'transpose' on Tensor[F32, 1, 2, 2]",
+        ),
+    ] {
+        let source = format!(
+            "fn main() effects {{ Console }} {{\n  println({receiver}.{method}({arguments}))\n}}\n"
+        );
+        let start = source.find(method).unwrap();
+        let end = start + method.len();
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        each_target(|target| {
+            let out = Command::new(&stage)
+                .current_dir(&dir)
+                .args(["run", "main.shiki", "--target", target])
+                .output()
+                .unwrap();
+            assert_ne!(out.status.code(), Some(0), "{target}: {out:?}");
+            assert_eq!(text(&out.stdout), "", "{target}");
+            assert_eq!(
+                text(&out.stderr),
+                format!("{code} 0:{start}:{end} {message}\n"),
+                "{target}"
+            );
         });
     }
     // The packaged compiler reports the same runtime failure by itself.

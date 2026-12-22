@@ -85,7 +85,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 ## Wasm の CPU Tensor
 
-`--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します（`map` の関数内で呼ぶ `x.exp()` などのスカラー関数を除く）。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
+`--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は、`map` の関数内で呼ぶ `x.exp()` などのスカラー関数と、NaN のビット列の 2 つです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
 
 行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）、CSV、自動微分は未対応で、該当箇所を示す `SHK-B001` になります。`--target wasm` は `--pipeline core` を付けないかぎり、これらを使うプログラムにインタプリタを同梱します。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
 

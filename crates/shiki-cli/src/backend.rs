@@ -547,14 +547,21 @@ fn emit_package(
     sources: &[(String, String)],
 ) -> Fallible<String> {
     emit_snapshot(command, snapshot).map_err(|mut d| {
-        let path = snapshot.split('\0').nth(4 * d.span.file + 2);
-        // A bundled facade has no source to show.
-        d.span = match sources.iter().position(|(p, _)| Some(p.as_str()) == path) {
+        d.span = match source_file(snapshot, sources, d.span.file) {
             Some(file) => Span { file, ..d.span },
             None => Span::default(),
         };
         d
     })
+}
+
+/// The index in `sources` of the snapshot's file `file`. A bundled facade
+/// has no source to show.
+fn source_file(snapshot: &str, sources: &[(String, String)], file: usize) -> Option<usize> {
+    let path = snapshot
+        .split('\0')
+        .nth(file.checked_mul(4)?.checked_add(2)?)?;
+    sources.iter().position(|(p, _)| p == path)
 }
 
 #[test]
@@ -580,8 +587,10 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
     command.args(["--package", "--gc"]);
-    let hex = emit_package(command, &numeric_snapshot(sources, keys)?, sources)?;
-    shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)
+    let snapshot = numeric_snapshot(sources, keys)?;
+    let hex = emit_package(command, &snapshot, sources)?;
+    let bytes = shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)?;
+    wasmgc::renumber_sites(&bytes, |file| source_file(&snapshot, sources, file))
 }
 
 /// Use the Shiki monomorphizer for const-generic Matrix and NDArray methods.

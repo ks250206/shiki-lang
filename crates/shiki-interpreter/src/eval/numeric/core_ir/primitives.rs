@@ -84,14 +84,20 @@ pub(super) fn run(
             unreachable!()
         }
     };
-    // An untracked scalar stays F64 and only the result rounds (ADR 0145).
-    // Otherwise expand a broadcast once and use the same tensor kernel and
-    // adjoint as for two arrays. Repeated tracked scalars share one tape node.
+    // A scalar beside a tensor stays F64 and only the result rounds (ADR
+    // 0145), whether or not either side is on the tape: differentiation must
+    // not change the primal value. A tensor on the right has a commutative
+    // operator. Other numeric types expand the broadcast once and use the
+    // kernel and adjoint of two arrays.
+    let tensor = |d: &science::Data| matches!(d.spec, shiki_syntax::Numeric::Tensor(..));
     let binary = |symbol| match (a, &args[1]) {
         (V::Data(d), V::Lit(L::Float(_))) | (V::Lit(L::Float(_)), V::Data(d))
-            if d.nodes.is_none() =>
+            if d.nodes.is_none() || tensor(d) =>
         {
             a.clone().binary(symbol, args[1].clone(), span)
+        }
+        (V::Data(d), k @ V::Tracked(..)) | (k @ V::Tracked(..), V::Data(d)) if tensor(d) => {
+            Ok(d.scale_tracked(symbol, k))
         }
         (V::Data(d), v) if v.float().is_some() => a.clone().binary(
             symbol,

@@ -101,6 +101,80 @@ pub fn portable_host() -> String {
     out
 }
 
+/// A trap site or call frame of the `shiki.sites` section: the function, its
+/// file, start and end, and for a site the code and message.
+type Site = (String, usize, usize, usize, String, String);
+
+/// Count the files of the trap sites as the caller does. A file without a
+/// source becomes generated code, which has no position to show.
+pub fn renumber_sites(bytes: &[u8], file: impl Fn(usize) -> Option<usize>) -> Fallible<Vec<u8>> {
+    let mut module = wasm_encoder::Module::new();
+    for part in wasmparser::Parser::new(0).parse_all(bytes) {
+        let part = part.map_err(|e| err(e.to_string()))?;
+        let Some((id, range)) = part.as_section() else {
+            continue;
+        };
+        if let wasmparser::Payload::CustomSection(custom) = &part
+            && custom.name() == "shiki.sites"
+        {
+            let mut sites: Vec<Site> =
+                serde_json::from_slice(custom.data()).map_err(|e| err(e.to_string()))?;
+            for site in &mut sites {
+                match file(site.1) {
+                    Some(id) => site.1 = id,
+                    None => (site.1, site.2, site.3) = (0, Span::SYNTHETIC, Span::SYNTHETIC),
+                }
+            }
+            module.section(&wasm_encoder::CustomSection {
+                name: "shiki.sites".into(),
+                data: serde_json::to_vec(&sites)
+                    .map_err(|e| err(e.to_string()))?
+                    .into(),
+            });
+        } else {
+            module.section(&wasm_encoder::RawSection {
+                id,
+                data: &bytes[range],
+            });
+        }
+    }
+    Ok(module.finish())
+}
+
+#[test]
+fn trap_sites_follow_the_callers_files() {
+    let code = [3, 1, 2, 3];
+    let mut module = wasm_encoder::Module::new();
+    module.section(&wasm_encoder::RawSection { id: 1, data: &[0] });
+    module.section(&wasm_encoder::CustomSection {
+        name: "shiki.sites".into(),
+        data: br#"[["main",0,1,2,"",""],["f",4,3,9,"SHK-R008","no"],["std.g",2,5,6,"",""]]"#.into(),
+    });
+    module.section(&wasm_encoder::CustomSection {
+        name: "other".into(),
+        data: (&code).into(),
+    });
+    let out = renumber_sites(&module.finish(), |file| match file {
+        0 => Some(0),
+        4 => Some(1),
+        _ => None,
+    })
+    .unwrap();
+    let mut found = Vec::new();
+    for part in wasmparser::Parser::new(0).parse_all(&out) {
+        if let wasmparser::Payload::CustomSection(c) = part.unwrap() {
+            found.push((c.name().to_owned(), c.data().to_vec()));
+        }
+    }
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[1], ("other".to_owned(), code.to_vec()));
+    let sites: Vec<Site> = serde_json::from_slice(&found[0].1).unwrap();
+    assert_eq!((sites[0].1, sites[0].2, sites[0].3), (0, 1, 2));
+    assert_eq!((sites[1].1, sites[1].2, sites[1].3), (1, 3, 9));
+    assert_eq!(sites[1].4, "SHK-R008");
+    assert!(sites[2].2 >= Span::SYNTHETIC);
+}
+
 pub fn run(bytes: &[u8]) -> Fallible<()> {
     let io = |e: std::io::Error| err(format!("wasm-gc host: {e}"));
     let dir = tempfile::tempdir().map_err(io)?;
@@ -125,7 +199,6 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
     if !report.try_exists().map_err(io)? {
         return Ok(());
     }
-    type Site = (String, usize, usize, usize, String, String);
     let sites: Vec<Site> =
         serde_json::from_slice(&fs::read(report).map_err(io)?).map_err(|e| err(e.to_string()))?;
     let invalid = || err("invalid WasmGC trap report");

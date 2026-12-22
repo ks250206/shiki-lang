@@ -415,3 +415,73 @@ fn static_tensor_shape_errors_match_interpreter() {
         );
     }
 }
+
+/// ADR 0145: a scalar beside a tensor stays F64 and only the result rounds.
+/// Recording the operation for a gradient must not change its value: rounding
+/// the scalar to F16 first would make `1.0 - 1.00048828125` zero.
+#[test]
+fn differentiation_keeps_the_value_of_tensor_scalar_operations() {
+    let evaluate = |source: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write_source(dir.path(), "main.shiki", source);
+        let trace_path = dir.path().join("pipeline.jsonl");
+        let out = shiki()
+            .current_dir(dir.path())
+            .env("SHIKI_PIPELINE_TRACE", &trace_path)
+            .args(["run", "main.shiki", "--target", "interpreter", "--no-cache"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // The legacy evaluator has its own scalar operations.
+        let trace: Value =
+            serde_json::from_str(fs::read_to_string(&trace_path).unwrap().trim()).unwrap();
+        assert_eq!(trace["actualRoute"], "core", "{trace}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let out = evaluate(
+        "fn f(x: Tensor[F16, 1]) -> F64 { (x - 1.00048828125).sum() }
+fn g(x: Tensor[F16, 1]) -> F64 { (x - x.sum() * 1.00048828125).sum() }
+fn main() effects { Console } {
+  let t = Tensor[F16, 1]([1.0])
+  println(f(t))
+  println(t.value_and_grad(f))
+  println(g(t))
+  println(t.value_and_grad(g))
+}",
+    );
+    assert_eq!(
+        out,
+        "-0.00048828125\nOk((-0.00048828125, Tensor[F16, 1] [1.0]))\n\
+         -0.00048828125\nOk((-0.00048828125, Tensor[F16, 1] [-0.0004883]))\n"
+    );
+    let mut functions = String::new();
+    let mut body = String::new();
+    let mut count = 0;
+    for dtype in ["F16", "BF16", "F32", "F64"] {
+        for scalar in ["0.1", "1.00048828125", "3.0e-3"] {
+            // A literal, and a scalar that is on the tape itself.
+            for k in [scalar.to_owned(), format!("(x.mean() * {scalar})")] {
+                for e in ["x + K", "x - K", "x * K", "x / K", "K + x", "K * x"] {
+                    let e = e.replace('K', &k);
+                    functions +=
+                        &format!("fn f{count}(x: Tensor[{dtype}, 3]) -> F64 {{ ({e}).sum() }}\n");
+                    body += &format!(
+                        "  println(f{count}(Tensor[{dtype}, 3]([1.1, 2.3, 0.7])))\n  println(Tensor[{dtype}, 3]([1.1, 2.3, 0.7]).value_and_grad(f{count}))\n"
+                    );
+                    count += 1;
+                }
+            }
+        }
+    }
+    let out = evaluate(&format!(
+        "{functions}fn main() effects {{ Console }} {{\n{body}}}\n"
+    ));
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 2 * count);
+    for (i, pair) in lines.chunks(2).enumerate() {
+        assert!(
+            pair[1].starts_with(&format!("Ok(({}, ", pair[0])),
+            "f{i}: {pair:?}"
+        );
+    }
+}

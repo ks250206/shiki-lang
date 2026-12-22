@@ -669,6 +669,8 @@ pub struct Extra {
   pub syscalls: Array[String],
   pub diagnostics: Array[(ir.Span, String, String)],
   pub captures: Bool,
+  // Some printer formats a float.
+  pub floats: Bool,
   // Type entries after the recursive group, and how many.
   pub types: Array[Int],
   pub type_count: Int,
@@ -1535,9 +1537,18 @@ fn tensor_helper(b: Body, name: String, params: Array[Val], result: Array[Val], 
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 
-// ADR 0135: the FreeBSD msun functions of fmath.rs, operation by operation, so
-// a tensor lane has the interpreter's bits. (The scalar `series` above is an
-// approximation.)
+// ADR 0135: the FreeBSD msun (fdlibm) functions of fmath.rs, operation by
+// operation, so a tensor lane has the interpreter's bits. (The scalar `series`
+// above is an approximation.) They keep the notice of their source:
+//
+// ====================================================
+// Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
 fn msun_reduce() -> Array[Int] {
   // Locals 1..3: high word of |x|, sign, k. Locals 4 and 5: hi and lo.
   let x = raw_get(0)
@@ -2195,10 +2206,11 @@ fn fixed_helper(b: Body, name: String, xs: Array[Int], ty: ir.Ty, width: String,
 // so exact power-of-two scaling and f64.nearest implement the same rule.
 fn round_body(name: String) -> Array[Int] {
   let v = raw_get(0)
-  let nan = flat([v, v, [0x62], IF, double(0x7ff8000000000000), [0x0f], END])
   if name == "f64.to_f32" {
-    return flat([nan, v, [0xb6, 0xbb], END])
+    return flat([v, v, [0x62], IF, double(0x7ff8000000000000), [0x0f], END, v, [0xb6, 0xbb], END])
   }
+  // Keep the sign and payload, as Dtype::round does.
+  let nan = flat([v, v, [0x62], IF, v, [0x0f], END])
   let bf = name == "f64.to_bf16"
   let drop = if bf { 45 } else { 42 }
   let limit = if bf { 127 } else { 15 }
@@ -2772,10 +2784,12 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
     },
     // ADR 0288: the host formats both, quoting a nested char.
     ir.Ty.F32 | ir.Ty.F64 => {
+      b = Body { x: Extra { floats: true, ..b.x }, ..b }
       o = flat([i32c(if t == ir.Ty.F32 { -1 } else { 0 }), i32c(7), raw_get(0), I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
     },
     ir.Ty.Tensor(dtype, axes) => {
       // Print the checked shape even though the GC carrier is an array.
+      b = Body { x: Extra { floats: true, ..b.x }, ..b }
       let mode = if dtype == "F64" { -2 } else { -3 }
       let mut lane = flat([raw_get(0), raw_get(2), array_get(base)])
       if dtype == "F16" || dtype == "BF16" {
@@ -3535,6 +3549,8 @@ pub struct Object {
   imports: Array[Int],
   funcs: Array[Int],
   count: Int,
+  // The bodies before the program's own functions.
+  runtime: Array[Int],
   code: Array[Int],
   sinks: Array[Val],
 }
@@ -3612,7 +3628,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     return Err(unsupported(entry.item.span, "Unicode character properties"))
   }
   let fn_base = if wasi { 15 + syscalls.len() } else { (if take { 4 } else { 3 }) + (if math { 1 } else { 0 }) }
-  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
+  let mut x = Extra { library, wasi, syscalls, diagnostics: [], captures: false, floats: false, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new() }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -3633,17 +3649,18 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   let mut imports = vector(fn_base, entries)
   let mut funcs: Array[Int] = []
   let mut nfuncs = 0
+  let mut runtime: Array[Int] = []
   let mut code: Array[Int] = []
   if library {
     imports = [0]
     funcs = flat([uleb(ty_frame), uleb(ty_trap), uleb(ty_print)])
-    code = flat([body_bytes([], frame_depth()), body_bytes([], [0, 11]), body_bytes([], [0, 11])])
+    runtime = flat([body_bytes([], frame_depth()), body_bytes([], [0, 11]), body_bytes([], [0, 11])])
     nfuncs = 3
   } else if wasi {
     let (next, im, fs, bodies) = wasi_runtime(x, ty_frame, ty_trap, ty_print, index_of(t, ir.Ty.String))
     imports = im
     funcs = fs
-    code = bodies
+    runtime = bodies
     nfuncs = fn_base - 4 - syscalls.len()
     x = next
   }
@@ -3669,7 +3686,7 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
     x = x6
     code = code.concat(body)
   }
-  Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, code, sinks })
+  Ok(Object { t, x, main, entry: entry.item.span, ty_exn, imports, funcs, count: nfuncs, runtime, code, sinks })
 }
 
 pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench: Array[Int], main_export: Int, library_exports: Array[Int]) -> Array[Int] {
@@ -3678,7 +3695,10 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
   let wasi = x.wasi
   let mut nfuncs = obj.count
   let mut funcs = obj.funcs
-  let mut code = obj.code
+  // The last runtime function has a body only if something prints a float.
+  // Its index stays reserved, since the functions after it are compiled first.
+  let decimal = if !wasi { [] } else if x.floats { body_bytes([(8, Val.I32), (4, Val.I64)], wasi_decimal(x.syscalls.len())) } else { body_bytes([], flat([UNREACHABLE, END])) }
+  let mut code = flat([obj.runtime, decimal, obj.code])
   let sinks = obj.sinks
   let ty_exn = obj.ty_exn
   let mut elements: Array[Int] = []
@@ -3930,6 +3950,8 @@ fn frame_depth() -> Array[Int] {
   flat([i32c(24), a0, i32c(0), [0x4e], [4, 0x7f], word(24), i32c(1), I32_ADD, ELSE, a0, i32c(-3), [0x4c], [4, 0x7f], i32c(-3), a0, I32_SUB, ELSE, word(24), a0, i32c(-1), I32_EQ, I32_SUB, END, END, STORE32, word(24), END])
 }
 
+// The functions that every program needs. `assemble` adds the last one,
+// `wasi_decimal`, whose type and index are already reserved here.
 fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: Int) -> (Extra, Array[Int], Array[Int], Array[Int]) {
   let offset = start.syscalls.len()
   let i = Val.I32
@@ -4008,7 +4030,7 @@ fn wasi_runtime(start: Extra, frame: Int, trap_ty: Int, print_ty: Int, string: I
   // before the guest reaches those pages, so memory.size alone is insufficient.
   let reserve = flat([a0, I32_EQZ, IF, RETURN, END, a0, i32c(1), I32_SUB, i32c(16), [0x76], ltee(0), word(120), I32_GT_U, IF, i32c(120), a0, STORE32, END, a0, [0x3f, 0], I32_GE_U, IF, a0, i32c(1), I32_ADD, [0x3f, 0], I32_SUB, [0x40, 0], i32c(-1), I32_EQ, fail, END, END])
   code = code.concat(body_bytes([], reserve))
-  (next, imports, funcs, code.concat(body_bytes([(8, i), (4, Val.I64)], wasi_decimal(offset))))
+  (next, imports, funcs, code)
 }
 
 fn wasi_print(offset: Int) -> Array[Int] {
