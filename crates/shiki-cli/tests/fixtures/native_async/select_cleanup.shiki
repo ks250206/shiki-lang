@@ -1,25 +1,27 @@
 // The select winner cancels a loser whose cleanup traps: the cleanup runs
 // exactly once and the cancellation wins over the trap (ADR 0352).
-// The winner waits until the loser has registered its cleanup.
-async fn fast(ready: Channel[Int]) -> Int effects { Async, Clock, Console } {
+// The winner waits until the loser has registered its cleanup. The loser
+// then waits on a channel that nobody sends to, so only cancellation ends it.
+async fn fast(ready: Channel[Int]) -> Int effects { Async, Console } {
   match await Channel.recv(ready) {
     Ok(Some(n)) => n,
     _ => 0,
   }
 }
 
-async fn bad_loser(ready: Channel[Int]) -> Int effects { Async, Clock, Console } {
+async fn bad_loser(ready: Channel[Int], hold: Channel[Int]) -> Int effects { Async, Console } {
   defer {
     println("loser defer")
     assert false
   }
   let sent = await Channel.send(ready, 1)
-  await Task.sleep(1000)
+  let held = await Channel.recv(hold)
   2
 }
 
-async fn main() effects { Async, Clock, Console } {
+async fn main() effects { Async, Console } {
   defer { println("main done") }
   let ready = (await Channel.new[Int](1)).unwrap()
-  println(await Task.select(fast(ready), bad_loser(ready)))
+  let hold = (await Channel.new[Int](1)).unwrap()
+  println(await Task.select(fast(ready), bad_loser(ready, hold)))
 }
