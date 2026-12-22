@@ -16,7 +16,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -25,9 +26,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 375,
         "sections": {
           "header": 8,
@@ -53,7 +54,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -62,9 +64,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 7401,
         "sections": {
           "header": 8,
@@ -92,7 +94,8 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -102,9 +105,9 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 13923,
         "sections": {
           "component.header": 8,
@@ -147,7 +150,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -156,9 +160,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 1403,
         "sections": {
           "header": 8,
@@ -184,7 +188,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -193,9 +198,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 11424,
         "sections": {
           "header": 8,
@@ -223,7 +228,8 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -233,9 +239,9 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 17946,
         "sections": {
           "component.header": 8,
@@ -278,7 +284,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -287,9 +294,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 8230,
         "sections": {
           "header": 8,
@@ -315,7 +322,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -324,9 +332,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 29467,
         "sections": {
           "header": 8,
@@ -354,7 +362,8 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -364,9 +373,9 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 35990,
         "sections": {
           "component.header": 8,
@@ -409,7 +418,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -418,9 +428,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 11618,
         "sections": {
           "header": 8,
@@ -446,7 +456,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -455,9 +466,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 39656,
         "sections": {
           "header": 8,
@@ -485,7 +496,8 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -495,9 +507,9 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 46179,
         "sections": {
           "component.header": 8,
@@ -542,6 +554,32 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 347,
+                "file": "async_direct.shiki",
+                "startByte": 343
+              },
+              "line": 12,
+              "column": 10
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 347,
+                "file": "async_direct.shiki",
+                "startByte": 343
+              },
+              "line": 12,
+              "column": 10
+            }
           ]
         },
         "auto": {
@@ -553,19 +591,33 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 347,
+                "file": "async_direct.shiki",
+                "startByte": 343
+              },
+              "line": 12,
+              "column": 10
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 347,
+                "file": "async_direct.shiki",
+                "startByte": 343
+              },
+              "line": 12,
+              "column": 10
+            }
           ]
-        },
-        "rejection": {
-          "code": "SHK-B001",
-          "phase": "generate",
-          "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-          "span": {
-            "endByte": 347,
-            "file": "async_direct.shiki",
-            "startByte": 343
-          },
-          "line": 12,
-          "column": 10
         },
         "issue": 638
       },
@@ -578,7 +630,8 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -587,9 +640,9 @@
           "artifact": "direct",
           "events": [
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 11523,
         "sections": {
           "header": 8,
@@ -617,7 +670,8 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -627,9 +681,9 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 18045,
         "sections": {
           "component.header": 8,
@@ -674,6 +728,20 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:output"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 271,
+                "file": "async_tasks.shiki",
+                "startByte": 267
+              },
+              "line": 9,
+              "column": 10
+            }
           ]
         },
         "auto": {
@@ -685,19 +753,21 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:output"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 271,
+                "file": "async_tasks.shiki",
+                "startByte": 267
+              },
+              "line": 9,
+              "column": 10
+            }
           ]
-        },
-        "rejection": {
-          "code": "SHK-B001",
-          "phase": "generate",
-          "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-          "span": {
-            "endByte": 271,
-            "file": "async_tasks.shiki",
-            "startByte": 267
-          },
-          "line": 9,
-          "column": 10
         },
         "issue": 638,
         "knownOutput": "5\n4\n[16, 25]\nErr(\"timeout\")\n",
@@ -714,6 +784,25 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 271,
+                "file": "async_tasks.shiki",
+                "startByte": 267
+              },
+              "line": 9,
+              "column": 10
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+            }
           ]
         },
         "auto": {
@@ -727,19 +816,26 @@
             "host:host_rejected",
             "host:fallback",
             "host:output"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 271,
+                "file": "async_tasks.shiki",
+                "startByte": 267
+              },
+              "line": 9,
+              "column": 10
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+            }
           ]
-        },
-        "rejection": {
-          "code": "SHK-B001",
-          "phase": "generate",
-          "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-          "span": {
-            "endByte": 271,
-            "file": "async_tasks.shiki",
-            "startByte": 267
-          },
-          "line": 9,
-          "column": 10
         },
         "issue": 638
       },
@@ -754,6 +850,25 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 271,
+                "file": "async_tasks.shiki",
+                "startByte": 267
+              },
+              "line": 9,
+              "column": 10
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+            }
           ]
         },
         "auto": {
@@ -765,19 +880,26 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
+              "span": {
+                "endByte": 271,
+                "file": "async_tasks.shiki",
+                "startByte": 267
+              },
+              "line": 9,
+              "column": 10
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "main.shiki:65:10: error[SHK-R011]: wasm-gc does not support async state machine subset (core_unsupported)"
+            }
           ]
-        },
-        "rejection": {
-          "code": "SHK-B001",
-          "phase": "generate",
-          "feature": "wasm-gc does not support async state machine subset (core_unsupported)",
-          "span": {
-            "endByte": 271,
-            "file": "async_tasks.shiki",
-            "startByte": 267
-          },
-          "line": 9,
-          "column": 10
         },
         "issue": 638
       }
@@ -794,6 +916,25 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "unsupported Core missing root",
+              "span": {
+                "endByte": 2147483648,
+                "file": "http.shiki",
+                "startByte": 2147483648
+              },
+              "line": 10,
+              "column": 1
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support missing root (core_unsupported)"
+            }
           ]
         },
         "auto": {
@@ -805,19 +946,26 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "unsupported Core missing root",
+              "span": {
+                "endByte": 2147483648,
+                "file": "http.shiki",
+                "startByte": 2147483648
+              },
+              "line": 10,
+              "column": 1
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm-gc does not support missing root (core_unsupported)"
+            }
           ]
-        },
-        "rejection": {
-          "code": "SHK-B001",
-          "phase": "generate",
-          "feature": "unsupported Core missing root",
-          "span": {
-            "endByte": 2147483648,
-            "file": "http.shiki",
-            "startByte": 2147483648
-          },
-          "line": 10,
-          "column": 1
         },
         "issue": null,
         "note": "The JavaScript host has no request handler, so a program without `main` has no root."
@@ -833,6 +981,18 @@
             "stage2:stage2_rejected",
             "stage2:handoff",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "link",
+              "feature": "WASI network operations require --target wasip2"
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm requires the direct Stage 2 backend"
+            }
           ]
         },
         "auto": {
@@ -846,12 +1006,24 @@
             "host:host_rejected",
             "host:fallback",
             "host:host_rejected"
+          ],
+          "rejections": [
+            {
+              "code": "SHK-B001",
+              "phase": "link",
+              "feature": "WASI network operations require --target wasip2"
+            },
+            {
+              "code": "SHK-B001",
+              "phase": "generate",
+              "feature": "wasm requires the direct Stage 2 backend"
+            },
+            {
+              "code": "SHK-N001",
+              "phase": "bundle",
+              "feature": "missing main function"
+            }
           ]
-        },
-        "rejection": {
-          "code": "SHK-B001",
-          "phase": "link",
-          "feature": "WASI network operations require --target wasip2"
         },
         "issue": null,
         "note": "Preview 1 has no network. The refusal is intended."
@@ -866,7 +1038,8 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
         "auto": {
           "route": "core",
@@ -876,9 +1049,9 @@
           "events": [
             "stage2:adapter_attached",
             "stage2:output"
-          ]
+          ],
+          "rejections": []
         },
-        "rejection": null,
         "bytes": 26136,
         "sections": {
           "component.header": 8,

@@ -155,19 +155,50 @@ def event_names(event):
     return [f"{e['by']}:{e['event']}" for e in event.get("events", [])]
 
 
-def position_problem(rejection, build):
-    """A rejection has a whole position in the program, or none."""
+def whole(value, low, high):
+    """An integer in a range. JSON's `true` is not one."""
+    return type(value) is int and low <= value <= high
+
+
+def producer(names, i):
+    """Which compiler reports event `i`: Stage 2 until it hands the program over."""
+    handoff = names.index("handoff") if "handoff" in names else len(names)
+    return "host" if i > handoff or names[i] == "large_function" else "stage2"
+
+
+def rejection_problems(names, i, rejection, source_name):
+    """What is wrong with the fields of rejection `i`, without its program."""
+    name, problems = names[i], []
+    if not re.fullmatch(r"SHK-[A-Z]\d{3}", str(rejection.get("code"))) or not (
+            isinstance(rejection.get("feature"), str) and rejection["feature"].strip()):
+        problems.append(f"{name} without a code or a reason")
+    phases = dict(stage2_rejected=("requirement", "check", "generate", "link"),
+                  host_rejected=("bundle",) if "fallback" in names[:i] else ("generate",)).get(name, (None,))
+    if rejection.get("phase") not in phases:
+        problems.append(f"{name} phase is {rejection.get('phase')!r}, expected {' or '.join(map(str, phases))}")
     span, line, column = (rejection.get(k) for k in POSITION)
     if span is line is column is None:
+        return problems
+    if not (isinstance(span, dict) and set(span) == {"file", "startByte", "endByte"} and span["file"] == source_name
+            and whole(span["startByte"], 0, 1 << 32) and whole(span["endByte"], span["startByte"], 1 << 32)):
+        problems.append(f"{name} span {span!r} is not in {source_name}")
+    elif not whole(line, 1, 1 << 32) or not whole(column, 1, 1 << 32):
+        problems.append(f"{name} position {line!r}:{column!r} is incomplete")
+    return problems
+
+
+def position_problem(rejection, source):
+    """A well-formed position has to be the one of its span in the program."""
+    if rejection.get("span") is None:
         return None
-    text = build["source"].encode()
-    start, end = (span.get(k) if isinstance(span, dict) else None for k in ("startByte", "endByte"))
-    if not (isinstance(start, int) and isinstance(end, int) and start <= end
-            and (0 <= start and end <= len(text) or start >= SYNTHETIC) and span.get("file") == build["input"]):
-        return f"span {span!r} is not in {build['input']}"
+    text = source.encode()
+    start, end = (rejection["span"][k] for k in ("startByte", "endByte"))
+    if end > len(text) and start < SYNTHETIC:
+        return f"span {rejection['span']!r} is not in {rejection['span']['file']}"
     before = text[:start].decode(errors="ignore")
+    found = rejection["line"], rejection["column"]
     want = before.count("\n") + 1, len(before.rpartition("\n")[2]) + 1
-    return None if (line, column) == want else f"position {line}:{column} is not that of its span, {want[0]}:{want[1]}"
+    return None if found == want else "position {}:{} is not that of its span, {}:{}".format(*found, *want)
 
 
 def route_problems(build, event):
@@ -191,8 +222,6 @@ def route_problems(build, event):
         problems.append("route record: duplicate event")
     if route == "legacy_fallback" and asked != "auto":
         problems.append(f"route record: --pipeline {asked} may not fall back")
-    handoff = names.index("handoff") if "handoff" in names else len(names)
-    fallback = names.index("fallback") if "fallback" in names else len(names)
     fields = dict(
         handoff={"from": "stage2", "to": "host"}, fallback=dict(to="bundled_runner", permittedBy="auto"),
         adapter_attached=dict(adapter="wasi_snapshot_preview1", world=build["world"]),
@@ -200,20 +229,15 @@ def route_problems(build, event):
                     bytes=build["out"].stat().st_size if build["out"].is_file() else None))
     for i, e in enumerate(events):
         name = e["event"]
-        expect(f"{name} by", e["by"], "host" if i > handoff or name == "large_function" else "stage2")
+        expect(f"{name} by", e["by"], producer(names, i))
         for key, value in fields.get(name, {}).items():
             expect(f"{name} {key}", e.get(key), value)
         if name not in REJECTIONS:
             continue
-        if not re.fullmatch(r"SHK-[A-Z]\d{3}", str(e.get("code"))) or not (
-                isinstance(e.get("feature"), str) and e["feature"].strip()):
-            problems.append(f"route record: {name} without a code or a reason")
-        if name == "host_rejected":
-            expect(f"{name} phase", e.get("phase"), "bundle" if i > fallback else "generate")
-        elif name == "stage2_rejected" and e.get("phase") not in ("requirement", "check", "generate", "link"):
-            problems.append(f"route record: {name} has phase {e.get('phase')!r}")
-        if wrong := position_problem(e, build):
-            problems.append(f"route record: {name} {wrong}")
+        wrong = rejection_problems(names, i, e, build["input"])
+        if not wrong and (moved := position_problem(e, build["source"])):
+            wrong = [f"{name} {moved}"]
+        problems += [f"route record: {p}" for p in wrong]
     first = next((e for e in events if e["event"] in REJECTIONS), {})
     for key in ("feature", *POSITION):
         expect(f"first {key}", event.get(key), first.get(key))
@@ -279,11 +303,14 @@ def pair_problems(core, auto, event, other):
 
 
 def outcome(build, event):
-    """What budgets.json pins for one pipeline."""
+    """What budgets.json pins for one pipeline. All rejections count: the host
+    may refuse a program for a new reason after Stage 2 gave its old one."""
     code = re.search(rb"error\[(SHK-\w+)\]", build["result"].stderr)
     last = (event.get("events") or [{}])[-1]
     return dict(route=event.get("actualRoute"), exit=build["result"].returncode,
-                code=code[1].decode() if code else None, artifact=last.get("artifact"), events=event_names(event))
+                code=code[1].decode() if code else None, artifact=last.get("artifact"), events=event_names(event),
+                rejections=[{k: e[k] for k in ("code", "phase", "feature", *POSITION) if e.get(k) is not None}
+                            for e in event.get("events", []) if e["event"] in REJECTIONS])
 
 
 def stage2_problems(event):
@@ -336,45 +363,52 @@ def direct_problems(build, event, wrong, ceiling):
 # --- Budgets ------------------------------------------------------------------------------------
 
 
-def whole(value, low, high):
-    """An integer in a range. JSON's `true` is not one."""
-    return type(value) is int and low <= value <= high
-
-
 def is_direct(entry):
     return entry.get("core", {}).get("events", [])[-1:] == [DIRECT]
 
 
-def outcome_problems(value, pipeline):
+def outcome_problems(value, pipeline, case, target):
     """One expected outcome. It must be possible, or no build could match it."""
-    if not isinstance(value, dict) or set(value) != {"route", "exit", "code", "artifact", "events"}:
-        return ["needs exactly route, exit, code, artifact and events"]
-    route, events = value["route"], value["events"]
+    if not isinstance(value, dict) or set(value) != {"route", "exit", "code", "artifact", "events", "rejections"}:
+        return ["needs exactly route, exit, code, artifact, events and rejections"]
+    route, events, rejections = (value[k] for k in ("route", "events", "rejections"))
     if not isinstance(events, list) or not all(isinstance(e, str) and e.count(":") == 1 for e in events):
         return ["events must be a list of `by:event`"]
-    names = "".join(e.partition(":")[2] + " " for e in events)
-    if not re.fullmatch(SEQUENCES.get(route, "(?!)") if isinstance(route, str) else "(?!)", names):
+    names = [e.partition(":")[2] for e in events]
+    if not re.fullmatch(SEQUENCES.get(route, "(?!)") if isinstance(route, str) else "(?!)",
+                        "".join(f"{n} " for n in names)):
         return [f"{events} cannot lead to route {route!r}"]
+    if events != (want := [f"{producer(names, i)}:{n}" for i, n in enumerate(names)]):
+        return [f"events are {events}, but their producers can only be {want}"]
+    if ("adapter_attached" in names) != (names[-1] == "output" and KINDS[target] == "component"):
+        return ["only a published wasip2 component has an adapter"]
     if route == "legacy_fallback" and pipeline == "core":
         return ["core may not fall back"]
-    if names.endswith("output "):
+    places = [i for i, n in enumerate(names) if n in REJECTIONS]
+    if not isinstance(rejections, list) or len(rejections) != len(places):
+        return [f"rejections must list the {len(places)} of its events"]
+    for i, r in zip(places, rejections):
+        if not isinstance(r, dict) or not set(r) <= {"code", "phase", "feature", *POSITION} or None in r.values():
+            return [f"{names[i]} is not a rejection: {r!r}"]
+        if wrong := rejection_problems(names, i, r, f"{case}.shiki"):
+            return wrong
+    if names[-1] == "output":
         want = (0, None, "direct" if route == "core" else "bundled_runner")
     else:
-        want = (1, value["code"] if route == "legacy_fallback" and re.fullmatch(
-            r"SHK-[A-Z]\d{3}", str(value["code"])) else "SHK-B001", None)
+        want = (1, rejections[-1]["code"] if route == "legacy_fallback" else "SHK-B001", None)
     found = (value["exit"], value["code"], value["artifact"])
     return [] if found == want and type(value["exit"]) is int else [
         f"exit, code and artifact are {found}, but {route} with these events means {want}"]
 
 
-def entry_problems(entry, target, ceiling):
+def entry_problems(entry, case, target, ceiling):
     if not isinstance(entry, dict):
         return ["is not an object"]
-    problems = [f"{p}: {x}" for p in PIPELINES for x in outcome_problems(entry.get(p), p)]
+    problems = [f"{p}: {x}" for p in PIPELINES for x in outcome_problems(entry.get(p), p, case, target)]
     if problems:
         return problems
     direct, hosted = is_direct(entry), entry["core"]["artifact"] is not None
-    keys = {"inputSha256", "core", "auto", "rejection"} | (
+    keys = {"inputSha256", "core", "auto"} | (
         {"bytes", "sections"} if direct else {"issue"} | ({"knownOutput"} if hosted else set()))
     if not keys <= set(entry) <= keys | {"issue", "note"}:
         return [f"has the keys {sorted(entry)}, expected {sorted(keys)}"]
@@ -386,8 +420,8 @@ def entry_problems(entry, target, ceiling):
         problems.append("note is empty")
     if direct:
         size, sections = entry["bytes"], entry["sections"]
-        if entry["auto"] != entry["core"] or entry["rejection"] is not None:
-            problems.append("direct output needs the same outcome for core and auto, and no rejection")
+        if entry["auto"] != entry["core"]:
+            problems.append("direct output needs the same outcome for core and auto")
         if not whole(size, 1, ceiling):
             problems.append(f"bytes is {size!r}, expected 1 to {ceiling}")
         if not isinstance(sections, dict) or not all(whole(v, 1, ceiling) for v in sections.values()):
@@ -397,10 +431,9 @@ def entry_problems(entry, target, ceiling):
         elif ("component.header" if KINDS[target] == "component" else "header") not in sections:
             problems.append(f"sections are not those of a {KINDS[target]}")
         return problems
-    reason = entry["rejection"]
-    if not isinstance(reason, dict) or not all(isinstance(reason.get(k), str) and reason[k]
-                                               for k in ("code", "feature")):
-        problems.append("a gap needs the first rejection with its code and feature")
+    refused = entry["core"]["rejections"]
+    if entry["auto"]["rejections"][:len(refused)] != refused:
+        problems.append("auto needs the rejections of core")
     if hosted and entry["knownOutput"] is not None and not (
             isinstance(entry["knownOutput"], str) and entry["knownOutput"]):
         problems.append("knownOutput must be the exact output, or null if it equals the interpreter's")
@@ -433,7 +466,7 @@ def budget_problems(budgets):
             problems.append(f"unknown case {name}")
         for target, entry in targets.items():
             problems += [f"{name} {target}: {p}" for p in (
-                entry_problems(entry, target, ceiling) if target in TARGETS else ["unknown target"])]
+                entry_problems(entry, name, target, ceiling) if target in TARGETS else ["unknown target"])]
     return problems
 
 
@@ -552,9 +585,9 @@ def finish(child):
 
 
 def arrivals(read, clock=time.monotonic_ns):
-    """Return (lines, the time at which each arrived, unfinished rest).
+    """Return (lines, ns between them, unfinished rest).
 
-    The times are None if one read returned more than one line, or a line and
+    There are no times, but None, if one read returned more than one line, or a line and
     the start of the next: the reader was late, and nobody can tell when the
     first of them was printed. Such a run is no measurement."""
     lines, times, rest, separate = [], [], b"", True
@@ -564,7 +597,7 @@ def arrivals(read, clock=time.monotonic_ns):
         separate = separate and len(whole) < 2 and not (whole and rest)
         lines += whole
         times += [now] * len(whole)
-    return lines, times if separate else None, rest
+    return lines, [b - a for a, b in zip(times, times[1:])] if separate else None, rest
 
 
 def stamped(args):
@@ -587,7 +620,7 @@ def stamped(args):
         noise = errors.read()
         if child.returncode or rest or noise:
             raise Failure(f"{args[0]} exited {child.returncode}: {tail(rest + noise)}")
-    return lines, times and [b - a for a, b in zip(times, times[1:])], rss
+    return lines, times, rss
 
 
 @contextlib.contextmanager
@@ -717,13 +750,10 @@ def inspect(cli, case, target, source, expected, budget, tolerance, ceiling, wor
     builds = {p: compile_case(cli, case, source, target, p, folder / p) for p in PIPELINES}
     core, auto = builds.values()
     (event, wrong), (other, other_wrong) = observe(core), observe(auto)
-    first = next((e for e in event.get("events", []) if e["event"] in REJECTIONS), None)
     record.update(requestedRoute="core", actualRoute=event.get("actualRoute"), frontend=event.get("frontend"),
                   stage2=event.get("stage2"), feature=event.get("feature"), events=event_names(event),
                   autoRoute=other.get("actualRoute"), trace=event, autoTrace=other,
-                  core=outcome(core, event), auto=outcome(auto, other),
-                  rejection=first and {k: first[k] for k in ("code", "phase", "feature", *POSITION)
-                                       if first.get(k) is not None})
+                  core=outcome(core, event), auto=outcome(auto, other))
     changes = record["changes"]
     if budget.get("inputSha256") != record["inputSha256"]:
         changes.append("the source differs from the budgeted one: run --update-budgets")
@@ -731,8 +761,6 @@ def inspect(cli, case, target, source, expected, budget, tolerance, ceiling, wor
         for key, actual in record[pipeline].items():
             if actual != (want := budget.get(pipeline, {}).get(key)):
                 changes.append(f"{pipeline} {key} is {actual!r}, the budget file expects {want!r}")
-    if record["rejection"] != budget.get("rejection"):
-        changes.append(f"rejection is {record['rejection']!r}, the budget file expects {budget.get('rejection')!r}")
     output = None
     if is_direct(budget) or is_direct(record):
         output = inspect_direct(record, builds, (event, wrong), (other, other_wrong),
@@ -1234,7 +1262,7 @@ def updated_budgets(budgets, records):
             raise Failure(f"{label} is no longer generated by Stage 2: edit budgets.json by hand to accept that")
         if r["unacceptable"]:
             raise Failure(f"{label}: {'; '.join(r['unacceptable'])}")
-        new = {k: r[k] for k in ("inputSha256", "core", "auto", "rejection")}
+        new = {k: r[k] for k in ("inputSha256", "core", "auto")}
         if is_direct(r):
             new.update(bytes=r["bytes"], sections=r["sections"])
         else:

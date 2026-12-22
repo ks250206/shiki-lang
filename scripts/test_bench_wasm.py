@@ -87,6 +87,8 @@ elif tool == "shiki":
     handed = [{**refusal, **first, "event": "stage2_rejected", "by": "stage2"},
               {"event": "handoff", "by": "stage2", "from": "stage2", "to": "host"}]
     refused = dict(refusal, event="host_rejected", by="host")
+    if mode == "host_reason": refused["feature"] = "unverified Core IR"
+    if mode == "host_code": refused["code"] = "SHK-R011"
     fallback = dict(event="fallback", by="host", to="bundled_runner", permittedBy="auto")
     events = [adapter, output] if target == "wasip2" else [output]
     if gap and target == "wasm-gc":
@@ -101,7 +103,8 @@ elif tool == "shiki":
             data, status, error = None, 1, "SHK-N001]: missing"
     elif gap:
         events, route, reason = [*handed, refused], "unsupported", "core_unsupported"
-        data, status, error = data if mode == "leftover" else None, 101 if mode == "crash" else 1, "SHK-B001]: " + feature
+        data, status = data if mode == "leftover" else None, 101 if mode == "crash" else 1
+        error = "SHK-B001]: " + refused["feature"]
     if mode == "fallback_then_core" and asked == "auto":
         events = [*handed, refused, fallback, *events]
     if mode == "fallback":
@@ -173,11 +176,14 @@ else:
 '''
 
 HANDED = ["stage2:stage2_rejected", "stage2:handoff"]
-REFUSED = dict(route="unsupported", exit=1, code="SHK-B001", artifact=None, events=[*HANDED, "host:host_rejected"])
+REASON = dict(code="SHK-B001", phase="generate", feature="fake subset")
+FIRST = dict(REASON, line=1, column=1, span=dict(file="numeric.shiki", startByte=0, endByte=2))
+REFUSED = dict(route="unsupported", exit=1, code="SHK-B001", artifact=None, events=[*HANDED, "host:host_rejected"],
+               rejections=[FIRST, REASON])
 
 
-def published(*events, route="core", artifact="direct"):
-    return dict(route=route, exit=0, code=None, artifact=artifact, events=list(events))
+def published(*events, route="core", artifact="direct", rejections=()):
+    return dict(route=route, exit=0, code=None, artifact=artifact, events=list(events), rejections=list(rejections))
 
 
 class Fakes(unittest.TestCase):
@@ -207,15 +213,13 @@ class Fakes(unittest.TestCase):
         for target in bench.TARGETS:
             data = module() if target != "wasip2" else component(module(), ADAPTER, SHIM)
             result = published(*["stage2:adapter_attached"] * (target == "wasip2"), "stage2:output")
-            direct[target] = dict(core=result, auto=result, rejection=None, bytes=len(data),
+            direct[target] = dict(core=result, auto=result, bytes=len(data),
                                   sections=wasm_sections.breakdown(data)[1])
         cls.budgets = budgets(direct)
-        why = dict(issue=1, rejection=dict(
-            code="SHK-B001", phase="generate", feature="fake subset", line=1, column=1,
-            span=dict(file="numeric.shiki", startByte=0, endByte=2)))
-        hosted = published(*HANDED, "host:output")
+        why = dict(issue=1)
+        hosted = published(*HANDED, "host:output", rejections=[FIRST])
         bundle = published(*REFUSED["events"], "host:fallback", "host:output",
-                           route="legacy_fallback", artifact="bundled_runner")
+                           route="legacy_fallback", artifact="bundled_runner", rejections=REFUSED["rejections"])
         cls.gaps = budgets({"wasm-gc": dict(why, core=hosted, auto=hosted, knownOutput="24\n"),
                             "wasm": dict(why, core=REFUSED, auto=bundle),
                             "wasip2": dict(why, core=REFUSED, auto=REFUSED)})
@@ -285,7 +289,17 @@ class Fakes(unittest.TestCase):
         self.fails("crash", "core exit is 101, the budget file expects 1", gap=True, targets=("wasm", "wasip2"))
         self.fails("leftover", r"core: build published \['out.wasm'\], its route record means none", gap=True,
                    targets=("wasip2",))
-        self.fails("other_reason", "rejection is .*another subset", gap=True)
+        self.fails("other_reason", "core rejections is .*another subset", gap=True)
+
+    def test_gap_conceals_no_new_host_rejection(self):
+        """Stage 2 gives its old reason, the host a new one. Both pipelines,
+        the records and the diagnostics agree: only the pinned list tells."""
+        for mode, message in (("host_reason", "unverified Core IR"), ("host_code", "SHK-R011")):
+            self.fails(mode, f"core rejections is .*{message}", gap=True, targets=("wasm", "wasip2"))
+            errors = self.run_bench(mode, gap=True)[1].splitlines()
+            self.assertEqual(len(errors), 4)
+            for line in errors:
+                self.assertRegex(line, "^FAIL numeric (wasm|wasip2): (core|auto) rejections is ")
 
     def test_gap_conceals_no_failed_fallback(self):
         self.fails("auto_fails", "auto: build exited 1, its route record means 0", gap=True, targets=("wasm",))
@@ -363,13 +377,10 @@ class Fakes(unittest.TestCase):
         (self.root / "coalesced").unlink()
         self.assertEqual(self.run_bench("coalesce_once", *flags, "--json", str(report)), (0, ""))
         rows = [r for r in json.loads(report.read_text(encoding="utf-8"))["records"] if r["target"] != "wasm-gc"]
-        # One run was repeated, and left nothing in the samples: every fake
-        # call takes about the three milliseconds that the program sleeps.
         self.assertGreaterEqual(sum(r["discardedRuns"] for r in rows), 1)
         for r in rows:
             for name, count in (("firstRun", 5), ("steady", 100)):
                 self.assertEqual(len(r["measurements"][name]["samplesNs"]), count)
-            self.assertGreater(r["measurements"]["steady"]["medianNs"], 2_000_000)
 
     def test_http_server(self):
         job = object.__new__(bench.Job)
@@ -448,13 +459,40 @@ class Rules(unittest.TestCase):
             reads, clock = iter([*chunks, b""]), iter(range(10, 1000, 10))
             return bench.arrivals(lambda: next(reads), lambda: next(clock))
 
-        self.assertEqual(arrive(b"start\n", b"42\n", b"42\n"), ([b"start", b"42", b"42"], [10, 20, 30], b""))
+        self.assertEqual(arrive(b"start\n", b"42\n", b"42\n"), ([b"start", b"42", b"42"], [10, 10], b""))
         # One line in two reads has arrived with its end.
-        self.assertEqual(arrive(b"start\n", b"4", b"2\n"), ([b"start", b"42"], [10, 30], b""))
+        self.assertEqual(arrive(b"start\n", b"4", b"2\n"), ([b"start", b"42"], [20], b""))
         for chunks in ([b"start\n42\n"], [b"start\n", b"42\n42\n", b"42\n"], [b"start\n4", b"2\n"],
                        [b"start\n", b"4", b"2\n42\n"]):
             with self.subTest(chunks):
                 self.assertIsNone(arrive(*chunks)[1])
+
+    def test_discarded_run_leaves_no_sample(self):
+        """With a given clock: exactly the times of the one good run remain."""
+        lines = [b"start\n", *[b"42\n"] * 4]
+        late, half_late = [b"".join(lines)], [b"start\n", b"42\n42\n", b"42\n", b"42\n"]
+
+        def calls(runs, clock=()):
+            job = object.__new__(bench.Job)
+            job.target, job.driver, job.expected = "wasm", "driver", b"42\n"
+            job.warmup, job.iterations, job.samples, job.rss = 1, 2, {}, {}
+            job.record = dict(discardedRuns=0)
+            runs, clock = iter(runs), iter(clock)
+
+            def stamped(_):
+                reads = iter([*next(runs), b""])
+                return *bench.arrivals(lambda: next(reads), lambda: next(clock))[:2], 1
+
+            with patch.object(bench, "stamped", stamped):
+                try:
+                    job.calls()
+                except bench.Failure as error:
+                    self.assertIn("arrived together", str(error))
+            return job.samples, job.record["discardedRuns"]
+
+        self.assertEqual(calls([late, half_late, lines], [0, 1, 2, 3, 4, 100, 107, 118, 131, 148]),
+                         (dict(firstRun=[7], steady=[13, 17]), 2))
+        self.assertEqual(calls([late] * bench.ATTEMPTS, range(bench.ATTEMPTS)), ({}, bench.ATTEMPTS))
 
     def test_coalesced_pipe(self):
         """A real pipe: nothing here may become 0 ns or a share of the whole time."""
@@ -535,9 +573,10 @@ class Rules(unittest.TestCase):
             ((*hello, "core", "exit"), 1), ((*hello, "core", "exit"), False), ((*hello, "core", "route"), "legacy"),
             ((*hello, "core", "events"), ["stage2:adapter_attached"]), ((*hello, "core", "events"), "stage2:output"),
             ((*hello, "auto", "artifact"), "bundled_runner"), ((*hello, "rejection"), {}),
+            ((*hello, "core", "rejections"), [{}]), ((*hello, "core", "rejections"), None),
             ((*tasks, "wasm", "core"), good["cases"]["async_tasks"]["wasm"]["auto"]),
             ((*tasks, "wasm", "auto", "exit"), 1), ((*tasks, "wasip2", "core", "code"), None),
-            ((*tasks, "wasip2", "rejection"), None), ((*tasks, "wasip2", "issue"), "638"),
+            ((*tasks, "wasip2", "core", "rejections"), []), ((*tasks, "wasip2", "issue"), "638"),
             ((*tasks, "wasm-gc", "knownOutput"), ""), ((*tasks, "wasm-gc", "knownOutput"), False),
         ]
         for path, value in changes:
@@ -548,6 +587,33 @@ class Rules(unittest.TestCase):
             at[path[-1]] = value
             with self.subTest(".".join(path), value=value):
                 self.assertTrue(bench.budget_problems(bad))
+        # The same change in both pipelines, so that only its own rule can object.
+        first, last = (0, "is not in async_direct.shiki"), (1, "host_rejected")
+        for (i, message), fields in (
+                (first, dict(span="343-347")), (first, dict(span=dict(file="async_direct.shiki", startByte=343))),
+                (first, dict(span=dict(file="other.shiki", startByte=343, endByte=347))),
+                (first, dict(span=dict(file="async_direct.shiki", startByte="343", endByte=347))),
+                (first, dict(span=dict(file="async_direct.shiki", startByte=347, endByte=343))),
+                ((0, "is incomplete"), dict(line="12")), ((0, "is incomplete"), dict(column=0)),
+                ((0, "is not a rejection"), dict(line=None)), ((0, "is not a rejection"), dict(typo=1)),
+                ((0, "phase is 'unknown'"), dict(phase="unknown")), ((0, "without a code"), dict(code="B001")),
+                (last, dict(feature=" ")), (last, dict(feature=["x"])), (last, dict(code=None)),
+                (last, dict(phase="bundle"))):
+            bad = copy.deepcopy(good)
+            for pipeline in bench.PIPELINES:
+                bad["cases"]["async_direct"]["wasm-gc"][pipeline]["rejections"][i].update(fields)
+            with self.subTest(rejection=i, fields=fields):
+                self.assertIn(message, "\n".join(bench.budget_problems(bad)))
+        for case, target, events in (
+                ("hello", "wasm", ["host:output"]), ("hello", "wasm", ["linker:output"]),
+                ("hello", "wasip2", ["host:adapter_attached", "stage2:output"]),
+                ("async_direct", "wasm-gc", ["host:stage2_rejected", "stage2:handoff", "host:host_rejected"]),
+                ("async_direct", "wasm-gc", ["stage2:stage2_rejected", "stage2:handoff", "stage2:host_rejected"])):
+            bad = copy.deepcopy(good)
+            for pipeline in bench.PIPELINES:
+                bad["cases"][case][target][pipeline]["events"] = events
+            with self.subTest(events=events):
+                self.assertIn("their producers can only be", "\n".join(bench.budget_problems(bad)))
         swapped = copy.deepcopy(good)
         swapped["cases"]["hello"]["wasip2"].update(
             {k: good["cases"]["hello"]["wasm"][k] for k in ("bytes", "sections")})
@@ -652,8 +718,8 @@ class Rules(unittest.TestCase):
                 ("refused", top(line=1), "first line is 1"),
                 ("refused", both(feature=""), "without a code or a reason"),
                 ("refused", nth(0, code="B001"), "without a code or a reason"),
-                ("refused", nth(0, phase="unknown"), "has phase 'unknown'"),
-                ("refused", nth(2, phase="bundle"), "phase is 'bundle', expected 'generate'"),
+                ("refused", nth(0, phase="unknown"), "phase is 'unknown'"),
+                ("refused", nth(2, phase="bundle"), "phase is 'bundle', expected generate"),
                 ("refused", nth(2, feature="else"), "refusal is not one SHK-B001 diagnostic"),
                 ("refused", both(line=1), "position 1:4 is not that of its span, 2:4"),
                 ("refused", both(column=6), "position 2:6 is not that of its span"),
@@ -766,10 +832,10 @@ class Live(unittest.TestCase):
         file.write_text(f"""#!{sys.executable}
 import json, os, subprocess, sys
 from pathlib import Path
-args = sys.argv[1:]
+CLI, args = {str(self.cli)!r}, sys.argv[1:]
 out, trace = Path("out.wasm"), Path(os.environ.get("SHIKI_PIPELINE_TRACE", "none"))
 def option(name): return args[args.index(name) + 1] if name in args else None
-def real(args): return subprocess.run([{str(self.cli)!r}, *args]).returncode
+def real(args): return subprocess.run([CLI, *args]).returncode
 def swap(name, value): return [value if i and args[i - 1] == name else a for i, a in enumerate(args)]
 def forge(*events):
     trace.write_text(json.dumps(dict(
@@ -828,6 +894,21 @@ if args[0] == "build":
             self.assertIn("core: build exited -6, its route record means 1", " ".join(rows[target]["problems"]))
         self.assertIn("auto: build exited 1, its route record means 0", " ".join(rows["wasm"]["problems"]))
         self.assertEqual(rows["wasm-gc"]["status"], "host_generated")
+
+    def test_real_refusal_with_a_new_host_reason_fails(self):
+        rows = self.check("async_direct", self.wrapper("""
+if args[0] == "build" and target == "wasm-gc":
+    done = subprocess.run([CLI, *args], capture_output=True, encoding="utf-8")
+    row = json.loads(trace.read_text(encoding="utf-8"))
+    old, new = row["events"][-1]["feature"], "unverified Core IR"
+    row["events"][-1]["feature"] = new
+    trace.write_text(json.dumps(row), encoding="utf-8")
+    sys.stderr.write(done.stderr.replace(old, new))
+    sys.exit(done.returncode)"""))
+        problems = rows["wasm-gc"]["problems"]
+        self.assertEqual([p.partition(" is ")[0] for p in problems], ["core rejections", "auto rejections"])
+        self.assertIn("unverified Core IR", problems[0])
+        self.assertEqual([rows[t]["status"] for t in ("wasm", "wasip2")], ["verified"] * 2)
 
     def test_real_known_output_is_exact(self):
         self.budgets["cases"]["async_tasks"]["wasm-gc"]["knownOutput"] = "5\n4\n"

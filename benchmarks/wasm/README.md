@@ -23,7 +23,7 @@ This suite records what Stage 2 generates for `wasm-gc`, `wasm` (WASI Preview 1)
 
 `http` on `wasip2` is a `wasi:http` proxy component. [#649](https://github.com/ks250206/shiki-lang/issues/649) will let other tasks, deadlines and cancellation progress while it waits. Preview 1 has no network, and the `wasm-gc` JavaScript host has no request handler.
 
-A gap is part of the expectation. `budgets.json` pins the exit code, diagnostic code, artifact and events of `core` and `auto`, and the first rejection with its position. If any of them changes, or the gap closes, the check fails until the file records the new state. The wrong output of `async_tasks` on `wasm-gc` is pinned byte for byte as `knownOutput`: any other output fails, including the right one. The bundled interpreter of `async_tasks` on `wasm` has to run and print the interpreter's output.
+A gap is part of the expectation. `budgets.json` pins the exit code, diagnostic code, artifact and events of `core` and `auto`, and every rejection of Stage 2 and the host with its code, phase, reason and position. If any of them changes, or the gap closes, the check fails until the file records the new state. The wrong output of `async_tasks` on `wasm-gc` is pinned byte for byte as `knownOutput`: any other output fails, including the right one. The bundled interpreter of `async_tasks` on `wasm` has to run and print the interpreter's output.
 
 ## Running
 
