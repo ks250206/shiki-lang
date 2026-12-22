@@ -241,6 +241,32 @@ fn rejected_coroutines_report_their_site() {
     let call = format!(
         "fn shout(t: String) effects {{ Console }} {{ println(t) }}\n\n{CHILD}async fn via_call(n: Int) -> Int effects {{ Async, Clock, Console }} {{\n  await Task.sleep(1)\n  shout(\"direct\")\n  n\n}}\n\nasync fn main() effects {{ Async, Clock, Console }} {{\n  println(await Task.join([work(1), via_call(2)]))\n}}\n"
     );
+    let quiet_child = |decl: &str, call: &str| {
+        format!(
+            r#"{decl}
+{CHILD}async fn child() -> Int effects {{ Async, Clock, Console }} {{
+  await Task.sleep(1)
+  {call}
+}}
+
+async fn main() effects {{ Async, Clock, Console }} {{
+  println(await Task.join([work(1), child()]))
+}}
+"#
+        )
+    };
+    let handler = quiet_child(
+        "effect Ask() -> Int",
+        r#"Ask.handle(fn() effects { Ask } { Ask() }, fn() effects { Console } { println("handler"); 2 })"#,
+    );
+    let body = quiet_child(
+        "effect Ask() -> Int",
+        r#"Ask.handle(fn() effects { Ask, Console } { println("body"); Ask() }, fn() { 2 })"#,
+    );
+    let open_row = quiet_child(
+        "fn apply[E](f: fn() -> Int effects { | E }) -> Int effects { | E } { f() }",
+        r#"apply(fn() effects { Console } { println("callback"); 2 })"#,
+    );
     for (source, code, expected) in [
         (
             "async fn work(n: Int) -> Int effects { Async, Clock } {\n  await Task.sleep(n)\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await Task.timeout(5, Task.join([work(1), work(2)])))\n}\n",
@@ -267,6 +293,21 @@ fn rejected_coroutines_report_their_site() {
         ),
         (
             call.as_str(),
+            "SHK-B001",
+            "Console output of a synchronous call in a task-group child",
+        ),
+        (
+            handler.as_str(),
+            "SHK-B001",
+            "Console output of a closure in a task-group child",
+        ),
+        (
+            body.as_str(),
+            "SHK-B001",
+            "Console output of a closure in a task-group child",
+        ),
+        (
+            open_row.as_str(),
             "SHK-B001",
             "Console output of a synchronous call in a task-group child",
         ),

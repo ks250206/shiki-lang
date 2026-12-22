@@ -42,7 +42,7 @@ The stage is the lowering function that checks the condition. The final row chec
 | 1119 → 1144 | `propagate` · `propagation` | E | Propagation operand | `1?` | #591 |
 | 1146 → 1171 | `method` · `instance limit` | L | Method specialization | Request a new method with MAX_INSTANCES jobs queued | #591 |
 | 1150 → 1175 | `method` · `method` | V | Unresolved method instance | A method with parameters beyond the receiver arguments, e.g. `box.map[String](f)` | #591 |
-| 1164 → 1189 | `declarations` · `instance limit` | L | Dynamic method slots | Reserve two slots with 4095 jobs queued | #591 |
+| 1164 → 1189 | `declarations` · `instance limit` | L | Dynamic method slots | Reserve two slots with MAX_INSTANCES - 1 jobs queued | #591 |
 | 1209 → 1234 | `dispatch_in` · `dynamic method` | I | Dynamic dispatch slot | Remove the declared slot for `v.read()` on a checked dyn receiver | #591 |
 | 1236 → 1261 | `coerce` · `trait` | I | Trait index | Remove the target trait of an existing dyn coercion | #591 |
 | 1248 → 1273 | `declaration` · `method effects` | V | Dynamic method effects | A trait method with `effects { Console }` in a dyn table | #586 |

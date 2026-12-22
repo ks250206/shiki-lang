@@ -1696,10 +1696,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       } else { args = args.push(inferred(cx, child)?) }
     }
     let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
-    if quiet_console(cx, f) {
+    let row = mono.row(cx.p, f, jobs[index].rows, at)?
+    if quiet_row(cx, row) {
       return Err(coro_reject(at, "Console output of a synchronous call in a task-group child"))
     }
-    return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, jobs[index].rows, at)?))
+    return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, row))
   }
   if target.is_none() && n.text == "@parse" && vs.len() == 1 && cx.p.table.ids.contains_key("<prelude>.WgOr") {
     if let types.Ty.TyResult(inner, _) = result {
@@ -3484,13 +3485,6 @@ fn quiet_row(cx: Context, row: ir.Effects) -> Bool {
   }
 }
 
-fn quiet_console(cx: Context, f: resolve.FnSig) -> Bool {
-  match cx.co {
-    Some(co) => co.quiet && !f.asynchronous && f.row.labels.contains("Console"),
-    None => false,
-  }
-}
-
 // Whether `await child` polls a frame: a task combinator, or a user
 // function or method whose instance owns one. Dynamic async methods count,
 // so the coroutine path rejects them.
@@ -3708,6 +3702,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Handle(_) if c.len() == 3 => {
       let n = match cx.arena[c[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "handler")) }
       let index = match cx.p.table.operations.get(n.text) { Some(i) => i, None => return Err(hir.reject(at, "operation")) }
+      // Both the body and the handler run synchronously outside the relay.
+      for child in [c[1], c[2]] {
+        if let Ty.Function(_, _, row) = mono.close(cx.p, inferred(cx, child)?, at)? {
+          if quiet_row(cx, row) {
+            return Err(coro_reject(at, "Console output of a closure in a task-group child"))
+          }
+        }
+      }
       let (s, a) = expr(cx, initial, c[1])?
       let (s, b) = expr(cx, s, c[2])?
       return emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Handle(index, a, b))
