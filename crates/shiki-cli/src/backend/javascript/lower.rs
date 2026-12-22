@@ -3464,7 +3464,7 @@ impl Lower<'_> {
             )),
             // Collection and numeric additions (ADR 0115).
             "remove_at" | "swap" | "fill" | "split_at" | "is_sorted" | "flatten"
-            | "is_disjoint" | "get_or" | "update" | "upsert" | "merge" | "map_values" | "scan"
+            | "is_disjoint" | "get_or" | "__key" | "__value" | "__entry" | "update" | "upsert" | "merge" | "map_values" | "scan"
             | "cycle" | "unzip" | "collect_string" | "for_each" | "min_by" | "max_by"
             | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "saturating_sub"
             | "saturating_mul" | "rem_euclid" | "div_euclid" | "checked_neg" | "checked_abs"

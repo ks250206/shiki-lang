@@ -1513,6 +1513,11 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Set(_), "is_subset" | "is_superset" | "is_disjoint") => (vec![ty.clone()], Bool),
         (Set(k), "to_array") => (vec![], Array(k.clone())),
         (Map(k, v), "get_or") => (vec![*k.clone(), *v.clone()], *v.clone()),
+        // Stage 2 writes `m[k] op= v` and `m.update_or(k, v, f)` with these
+        // for the host (ADR 0354), and rejects them in a program as written.
+        (Map(k, _), "__key") => (vec![*k.clone()], *k.clone()),
+        (Map(_, v), "__value") => (vec![*v.clone()], *v.clone()),
+        (Map(k, v), "__entry") => (vec![*k.clone()], *v.clone()),
         (Map(k, v), "update") => (
             vec![*k.clone(), Ty::pure_fn(vec![*v.clone()], v.clone())],
             ty.clone(),

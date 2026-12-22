@@ -19,6 +19,29 @@ pub fn large_wasi_body(program: &shiki_syntax::Program) -> bool {
     })
 }
 
+// Only Stage 2 knows element updates of a Map (ADR 0354). Whether a place
+// names a Map needs types, so ask it about any indexed place.
+fn updates_maps(text: &str, program: &shiki_syntax::Program) -> bool {
+    use shiki_syntax::{ExprKind, Place, Statement};
+    if text.contains("update_or") {
+        return true;
+    }
+    if !text.contains("Map") && !text.contains("map") {
+        return false;
+    }
+    let indexed = |e: &shiki_syntax::Expr| {
+        matches!(&e.kind, ExprKind::Block(statements, _) if statements.iter().any(|s| {
+            matches!(s, Statement::Assign(_, path, ..)
+                if path.iter().any(|p| matches!(p, Place::Index(_))))
+        }))
+    };
+    program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .any(|f| f.body.any(&mut |e| indexed(e)))
+}
+
 fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
     let mut args = args.take_while(|s| s != "--");
     args.any(|arg| arg == "--frontend") && args.next().as_deref() == Some("stage0")
@@ -115,7 +138,9 @@ pub fn prepare_host(
     use shiki_syntax::{Diagnostic, Span};
     let needed = primary() == "stage2"
         && files.iter().any(|(_, s)| {
-            s.contains("f\"") || s.contains("dyn") || shiki_syntax::parse_syntax(s).is_err()
+            s.contains("f\"")
+                || s.contains("dyn")
+                || shiki_syntax::parse_syntax(s).map_or(true, |p| updates_maps(s, &p))
         });
     if !needed {
         compiler_host::begin_preparation(Vec::new());
@@ -533,7 +558,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             && !text.contains("dyn")
             && !text.contains("f\"")
             && !text.contains("import")
-            && shiki_syntax::parse_syntax(&text).is_ok()
+            && shiki_syntax::parse_syntax(&text).is_ok_and(|p| !updates_maps(&text, &p))
         {
             return None;
         }
@@ -581,6 +606,25 @@ mod tests {
             let (args, preflight) = route(&line).unwrap();
             assert!(!preflight, "{line}");
             assert_eq!(args[0], "build");
+        }
+    }
+
+    #[test]
+    fn map_element_updates_need_stage2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.shiki");
+        for (body, needed) in [
+            ("let mut m: Map[Int, Int] = Map.new(); m[1] = 2", true),
+            (
+                "let m: Map[Int, Int] = Map.new(); m.update_or(1, 2, fn(x) { x })",
+                true,
+            ),
+            ("let m: Map[Int, Int] = Map.new(); m.insert(1, 2)", false),
+            ("let mut a = [1]; a[0] = 2", false),
+        ] {
+            std::fs::write(&path, format!("fn main() {{ {body}; () }}")).unwrap();
+            let request = route(&format!("run {}", path.display()));
+            assert_eq!(request.is_some(), needed, "{body}");
         }
     }
 

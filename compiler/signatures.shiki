@@ -671,6 +671,7 @@ pub fn table() -> Array[String] {
     "Map[K, V].range_inclusive => fn(K, K) -> Iterator[(K, V)]",
     "Map[K, V].remove => fn(K) -> Map[K, V]",
     "Map[K, V].update => fn(K, fn(V) -> V) -> Map[K, V]",
+    "Map[K, V].update_or => fn(K, V, fn(V) -> V) -> Map[K, V]",
     "Map[K, V].upsert => fn(K, V, fn(V) -> V) -> Map[K, V]",
     "Map[K, V].values => fn() -> Iterator[V]",
     "Option[Result[T, E]].transpose => fn() -> Result[Option[T], E]",

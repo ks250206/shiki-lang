@@ -9,6 +9,7 @@ import component
 import sourcemap
 import testing
 import bench
+import places
 import ast
 import incremental
 import infer
@@ -204,6 +205,12 @@ fn stage2_syntax(source: String) -> Bool {
         return true
       }
     }
+    // The seed has no `update_or` (ADR 0354).
+    if let ast.Syntax.Expr(ast.ExprKind.Method(n)) = e.kind {
+      if n.text == "update_or" {
+        return true
+      }
+    }
   }
   let mut functions = program.functions
   for item in program.impls { functions = functions.concat(item.methods) }
@@ -286,6 +293,9 @@ async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, File
   await prepare_handoff(d, pkg) && (await Fs.read_text("\0host-backend")).is_ok()
 }
 
+// The seed cannot tell a Map read from the element updates of ADR 0354.
+fn map_read(d: resolve.Problem) -> Bool { d.message.contains("`m[key] = value`") }
+
 async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
   // The full checker resolves traits, host effects and generic decoders that
   // the bootstrap checker cannot yet model. The host rechecks the whole
@@ -297,7 +307,7 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   }
   let (normalized, problems) = check.host_sources(pkg.sources)
   if d.code != "SHK-B001" && d.code != "SHK-I002" {
-    if d.message.contains("dyn ") {
+    if d.message.contains("dyn ") || map_read(d) {
       return false
     }
     let file = d.at.file
@@ -356,7 +366,7 @@ fn position(text: String, offset: Int) -> (Int, Int) {
 }
 
 fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
-  if !json && d.code != "SHK-E001" {
+  if !json && d.code != "SHK-E001" && !map_read(d) {
     return problem(d)
   }
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
@@ -567,7 +577,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if targets != "native" {
       return await testing.core_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, targets)
     }
-    await prepare_host(package.sources, normalized)?
+    await prepare_host(package.sources, places.normalize(normalized, checked))?
     if extended {
       return await extended_test()
     }
@@ -793,7 +803,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
       Ok((checked, normalized)) => {
-        if !device { translated = await prepare_host(pkg.sources, normalized)? }
+        if !device { translated = await prepare_host(pkg.sources, places.normalize(normalized, checked))? }
         bound = normalized
         if backend == "jit" && action == "run" {
           if let Some(main) = async_legacy.async_main(checked) {

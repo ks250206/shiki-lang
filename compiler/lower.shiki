@@ -34,6 +34,8 @@ struct Context {
   args: Array[types.Ty],
   co: Option[Coro],
   plan: async_sm.Plan,
+  // An expression whose value is already known (see `update_fields`).
+  given: Option[(Int, Int)],
 }
 
 type Out = Result[(State, Int), Problem]
@@ -624,6 +626,9 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
     Syntax.Expr(ExprKind.Var(n)) => lookup(cx, initial, n)?,
     _ => return Err(hir.reject(at, "place")),
   }
+  if reassigns(cx, initial, i, path.push(c[1])) {
+    return update_fields(cx, initial, at, c, op)
+  }
   let old = initial.locals[i]
   let mut ty = old.ty
   let mut s = initial
@@ -668,8 +673,62 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
   Ok(next)
 }
 
-// Evaluate every index once, then rebuild mixed record/array paths from
-// the innermost updated value outwards.
+// One step of a place: a field, an array index or a Map key.
+struct PlaceStep { span: ir.Span, container: Ty, item: Ty, key: Int, map: Option[(types.Ty, types.Ty)] }
+
+// Read what a step selects. A Map needs the entry, as an array needs the index.
+fn read_step(cx: Context, s: State, step: PlaceStep, base: Int) -> Out {
+  if let Some((k, v)) = step.map {
+    let (s, found) = prelude_apply(cx, s, step.span, "map_get", [types.Ty.TyMap(k, v), k], [base, step.key], types.Ty.TyOption(v))?
+    return prelude_apply(cx, s, step.span, "map_entry", [types.Ty.TyOption(v), k], [found, step.key], v)
+  }
+  match step.container {
+    Ty.Array(_) => emit(cx, s, step.span, step.item, Op.Index(base, step.key)),
+    _ => Ok(cfg.emit(s, step.span, step.item, Op.Field(base, step.key))),
+  }
+}
+
+// Read the container of every step, starting from the value of the variable.
+// The last step of an insertion reads nothing.
+fn read_steps(cx: Context, initial: State, i: Int, steps: Array[PlaceStep], inserts: Bool) -> Result[(State, Array[Int], Int), Problem] {
+  let mut s = initial
+  let mut base = initial.locals[i].value
+  let mut parents: Array[Int] = []
+  for (k, step) in steps.iter().enumerate() {
+    parents = parents.push(base)
+    if inserts && k + 1 == steps.len() { break }
+    let (next, v) = read_step(cx, s, step, base)?
+    s = next
+    base = v
+  }
+  Ok((s, parents, base))
+}
+
+// Whether evaluating `roots` can assign the variable `i`.
+fn reassigns(cx: Context, s: State, i: Int, roots: Array[Int]) -> Bool {
+  assigned(cx, State { coroutine: false, ..s }, roots).contains(i)
+}
+
+// Whether a step of this place selects a Map entry.
+fn keyed(cx: Context, place: Int) -> Bool {
+  let mut id = place
+  while cx.arena[id].kind == Syntax.PlaceIndex || is_field_place(cx.arena[id].kind) {
+    let owner = cx.arena[id].children[0]
+    if cx.arena[id].kind == Syntax.PlaceIndex {
+      if let Ok(types.Ty.TyMap(_, _)) = inferred(cx, owner) {
+        return true
+      }
+    }
+    id = owner
+  }
+  false
+}
+
+// Evaluate every index and key once, then rebuild mixed record, array and Map
+// paths from the innermost updated value outwards. Each index is checked when
+// it is evaluated, before the right side (ADR 0088). An index or a right side
+// that assigns the variable moves the update to its new value, whose indices
+// are checked again.
 fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: String) -> Result[State, Problem] {
   let mut root = c[0]
   let mut path: Array[Int] = []
@@ -687,48 +746,89 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
     _ => return Err(hir.reject(at, "place")),
   }
   let old = initial.locals[i]
+  // The receiver of `m[k] .= f()` is the entry read here. Reading it again
+  // would evaluate the key twice.
+  let receiver = if keyed(cx, c[0]) { ast.place_receiver(cx.arena, c[0], c[1]) } else { None }
   let mut state = initial
   let mut base = old.value
   let mut ty = old.ty
-  let mut parents: Array[(Ty, Int, Int)] = []
+  let mut steps: Array[PlaceStep] = []
+  let mut parents: Array[Int] = []
+  // `m[k] = v` also inserts, so its last step reads nothing.
+  let mut inserts = false
   for id in path {
     let node = cx.arena[id]
-    match node.kind {
+    let step = match node.kind {
       Syntax.PlaceField(n) => {
         let field = field_index(cx, ty, n.text, at)?
-        parents = parents.push((ty, base, field))
         let (index, args) = match ty { Ty.Adt(k, args) => (k, args), _ => return Err(hir.reject(at, "record place")) }
         let fs = match cx.p.table.items[index].shape { ir.Shape.Record(items) => items, _ => return Err(hir.reject(at, "record place")) }
-        ty = verify.subst(fs[field].ty, args)
-        let (next, v) = cfg.emit(state, site(cx, id), ty, Op.Field(base, field))
-        state = next
-        base = v
+        PlaceStep { span: site(cx, id), container: ty, item: verify.subst(fs[field].ty, args), key: field, map: None }
       },
       Syntax.PlaceIndex => {
-        let (next, j) = expr(cx, state, node.children[1])?
-        parents = parents.push((ty, base, j))
-        ty = match ty { Ty.Array(item) => item, _ => return Err(hir.reject(at, "array place")) }
-        let (end, v) = emit(cx, next, site(cx, node.children[1]), ty, Op.Index(base, j))?
-        state = end
-        base = v
+        let (next, key) = expr(cx, state, node.children[1])?
+        if next.current < 0 {
+          return Ok(next)
+        }
+        state = next
+        if reassigns(cx, state, i, [node.children[1]]) {
+          let (end, containers, item) = read_steps(cx, state, i, steps, false)?
+          state = end
+          parents = containers
+          base = item
+        }
+        let span = site(cx, node.children[1])
+        match (ty, inferred(cx, node.children[0])) {
+          (Ty.Array(item), _) => PlaceStep { span, container: ty, item, key, map: None },
+          (_, Ok(types.Ty.TyMap(k, v))) => {
+            inserts = op == "=" && receiver.is_none() && id == c[0]
+            PlaceStep { span, container: ty, item: mono.close(cx.p, v, at)?, key, map: Some((k, v)) }
+          },
+          _ => return Err(hir.reject(at, "array place")),
+        }
       },
       _ => return Err(hir.reject(at, "place")),
     }
+    steps = steps.push(step)
+    parents = parents.push(base)
+    ty = step.item
+    if !inserts {
+      let (end, v) = read_step(cx, state, step, base)?
+      state = end
+      base = v
+    }
   }
-  let (next, rhs) = expr(cx, state, c[1])?
+  let given = match receiver { Some(id) => Some((id, base)), None => cx.given }
+  let (next, rhs) = expr(Context { given, ..cx }, state, c[1])?
   if next.current < 0 {
     return Ok(next)
   }
   let (next, result) = if op == "=" { (next, rhs) } else { typed_binary(cx, next, site(cx, root), ty, op[0..<op.len() - 1], base, rhs, inferred(cx, c[1])?)? }
   state = next
+  if reassigns(cx, state, i, [c[1]]) {
+    let (end, containers, item) = read_steps(cx, state, i, steps, inserts)?
+    state = end
+    parents = containers
+    base = item
+  }
   let mut value = result
-  for (container, parent, j) in parents.iter().rev() {
-    let write = match container {
+  for k in 0..<steps.len() {
+    let n = steps.len() - k - 1
+    let step = steps[n]
+    let parent = parents[n]
+    if let Some((key, item)) = step.map {
+      let map = types.Ty.TyMap(key, item)
+      let (end, x) = prelude_apply(cx, state, at, "map_insert", [map, key, item], [parent, step.key, value], map)?
+      state = end
+      value = x
+      continue
+    }
+    let write = match step.container {
       Ty.Adt(k, args) => {
         let fs = match cx.p.table.items[k].shape { ir.Shape.Record(items) => items, _ => return Err(hir.reject(at, "record place")) }
         let mut fields: Array[(Int, Int)] = []
         for h in 0..<fs.len() {
-          if h == j { fields = fields.push((h, value)) } else {
+          if h == step.key { fields = fields.push((h, value)) } else {
             let (end, x) = cfg.emit(state, at, verify.subst(fs[h].ty, args), Op.Field(parent, h))
             fields = fields.push((h, x))
             state = end
@@ -736,9 +836,9 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
         }
         Op.Record(fields)
       },
-      _ => Op.Update(parent, j, value),
+      _ => Op.Update(parent, step.key, value),
     }
-    let (end, x) = emit(cx, state, at, container, write)?
+    let (end, x) = emit(cx, state, at, step.container, write)?
     state = end
     value = x
   }
@@ -780,6 +880,9 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
         return update_fields(cx, s, at, c, op)
       }
       if cx.arena[c[0]].kind == Syntax.PlaceIndex {
+        if keyed(cx, c[0]) {
+          return update_fields(cx, s, at, c, op)
+        }
         return update_array(cx, s, at, c, op)
       }
       let lhs = site(cx, c[0])
@@ -3593,6 +3696,11 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
 }
 
 fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
+  if let Some((given, value)) = cx.given {
+    if given == id {
+      return Ok((initial, value))
+    }
+  }
   let e = cx.arena[id]
   let c = e.children
   let at = site(cx, id)
@@ -4086,7 +4194,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: I
   }
   let result = mono.close(p, types.substitute(f.result, mono.parameters(f), job.args), at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
-  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names: mono.parameters(f), args: job.args, co: None, plan }
+  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names: mono.parameters(f), args: job.args, co: None, plan, given: None }
   let mut marker = 0
   let mut owner = index
   if let Some(info) = job.lifted {

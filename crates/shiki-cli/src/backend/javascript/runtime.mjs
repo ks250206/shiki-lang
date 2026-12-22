@@ -2287,6 +2287,12 @@ function mapMethod(ctx, v, op, [a, b, c], span) {
   const result = entries => aggregate(entries, entries.values(), span);
   switch (op) {
     case "get_or": { const key = keyOf(a); return v.has(key) ? v.get(key) : b; }
+    case "__key": case "__value": return a;
+    case "__entry": {
+      const key = keyOf(a);
+      if (!v.has(key)) fail(span, "SHK-R007", "key " + display(a) + " not found in Map");
+      return v.get(key);
+    }
     case "update": case "upsert": {
       const key = keyOf(a), f = op === "update" ? b : c;
       if (!v.has(key) && op === "update") return v;
@@ -2439,7 +2445,7 @@ function method(ctx, v, op, args, bits, span) {
     return arrayMethod(ctx, v, op, args, span, some, none);
   if (v instanceof Set && ["union", "intersection", "difference", "symmetric_difference", "is_subset", "is_superset", "is_disjoint", "to_array"].includes(op))
     return setMethod(v, op, a, span);
-  if (v instanceof Map && ["get_or", "update", "upsert", "merge", "filter", "map_values"].includes(op))
+  if (v instanceof Map && ["get_or", "__key", "__value", "__entry", "update", "upsert", "merge", "filter", "map_values"].includes(op))
     return mapMethod(ctx, v, op, args, span);
   if (typeof v === "bigint" && (INTEGER_METHODS.has(op) || (bits !== -64 && (op === "abs" || op === "pow"))))
     return integerMethod(v, op, a, bits, span, some, none);
