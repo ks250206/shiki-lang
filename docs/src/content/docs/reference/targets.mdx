@@ -83,6 +83,12 @@ try {
 
 WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad.shiki --target js --webgpu` でも実行できます。`js` を `wasm-gc` に変更しても同様です。`navigator.gpu` がない場合、アダプターを取得できない場合、または `shader-f64` 非対応で `F64` Tensor を使った場合は `SHK-B002` になります。精度の自動変更や再実行は行いません。CPU を使うには `shiki run examples/tensor_grad.shiki --target interpreter` を実行するか、CPU 版の対応範囲内で `--webgpu` を外して再ビルドします。Playground は CPU で動きます。このモードはプログラム実行用で、`--bindings typescript`、`--policy`、プログラム引数には対応しません。
 
+## Wasm の CPU Tensor
+
+`--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します（`map` の関数内で呼ぶ `x.exp()` などのスカラー関数を除く）。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
+
+行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）、CSV、自動微分は未対応で、該当箇所を示す `SHK-B001` になります。`--target wasm` は `--pipeline core` を付けないかぎり、これらを使うプログラムにインタプリタを同梱します。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
+
 ## 型付き Wasm ライブラリ
 
 入口モジュールの純粋・同期・非ジェネリックな `pub fn` が WIT の `world library` を定義します。配布版の Stage 2 は、両方のバイナリ形式に共通の、インポートのない Core Wasm と Canonical ABI の変換処理を生成します。ホストは出力前にコンポーネントを検証します。ブラウザのローダーとコンポーネントのホストは、戻り値領域を解放する前に文字列やリストをコピーします。実行には Wasm GC・関数参照・例外処理が必要です。

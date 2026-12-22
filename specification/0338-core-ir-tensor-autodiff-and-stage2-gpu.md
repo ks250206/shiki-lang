@@ -81,3 +81,85 @@ CI の `selfhost-bootstrap` は `--keep-stage2 DIR` を使い、Stage 2 と 3 �
 `compiler_host.c`、`runtime.c` を保存する。同じ OS・アーキテクチャの
 `gpu` ジョブはこれらを `SHIKI_STAGE2_DIR` で取り込み、ソフトウェア Vulkan
 で検査する。GPU 機能は埋め込み先の Rust ホストで有効にする。
+
+## 追補: Wasm の CPU Tensor（Issue #645）
+
+`compiler/wasmgc.shiki` は、`wasm-gc`、`wasm`（WASI Preview 1）、`wasip2` の
+CPU 用 `tensor.*` をすべて Core から直接生成する。3 ターゲットは同じ生成器を
+使い、実行ファイルにインタプリタを同梱しない。ループは単純なスカラーで、
+SIMD と実行順の最適化は #652、自動微分は #646 で扱う。
+
+### 値の表現と丸め
+
+テンソルは行優先の `Array[F64]` で表す。形状は型にあり、実行時の値は持たない。
+`F16`、`BF16`、`F32` の要素は、常にその精度で表せる値になっている。
+
+- 要素ごとの演算は `F64` で計算し、結果を格納するときに一度だけ対象の精度へ
+  丸める。スカラーの被演算子は先に丸めない（[ADR 0145](0145-tensor-scalar-operators.md)）。
+- `sum`、`mean`、`max` は添字順の一本の `F64` の計算で、戻り値も `F64` とする。
+  `F32` でも途中では丸めない。`row_*`、`softmax`、`matmul` は最後の格納時に
+  一度だけ丸める（[ADR 0032](0032-precision.md)）。
+- `sum` は `-0.0`、行列積の各要素は `+0.0` から始める。`max` は `-inf` から
+  始めて NaN を読み飛ばし、等しい値では後の要素を残す。要素がすべて NaN の
+  場合は `-inf` になる。`relu` は NaN を保ち、`-0.0` を `+0.0` にする。
+- `exp`、`log`、`tanh`、`softmax` は `fmath.rs`（[ADR 0135](0135-shared-transcendental-functions.md)）
+  と同じ順序で計算し、ビット単位で一致させる。スカラーの `F64.exp` などの
+  近似は変更しないため、`map` の関数内で呼んだ場合もその精度になる（#643）。
+- `solve` と `least_squares` は `linear.rs` と同じ列ピボット付き
+  ハウスホルダー QR 分解を行い、同じ `Err` を返す。
+
+### 対応表
+
+| 分類 | Core の演算 | `F16` | `BF16` | `F32` | `F64` |
+| --- | --- | --- | --- | --- | --- |
+| 構築 | `from_array`、`zeros`、`ones`、`filled` | ○ | ○ | ○ | ○ |
+| 参照と形状 | `data`、`shape`、`item`、`reshape`、`transpose`、`stop_gradient` | ○ | ○ | ○ | ○ |
+| 四則 | `add`、`sub`、`mul`、`div`（テンソル同士、`F64` スカラー）、`neg` | ○ | ○ | ○ | ○ |
+| 要素ごと | `relu`、`tanh`、`exp`、`log`、`sqrt`、`map` | ○ | ○ | ○ | ○ |
+| 集約 | `sum`、`mean`、`max`、`row_sum`、`row_mean`、`row_max`、`softmax` | ○ | ○ | ○ | ○ |
+| 線形代数 | `matmul`、`add_bias`、`solve`、`least_squares` | ○ | ○ | ○ | ○ |
+| 融合 | `matmul_bias(_relu\|_tanh)`、`add_relu`、`add_tanh`、`mul_add(_relu)` | ○ | ○ | ○ | ○ |
+| 比較と表示 | `==`、`!=`、`println`、レコードや配列の要素 | ○ | ○ | ○ | ○ |
+
+○ は 3 ターゲットすべてで直接生成することを示す。`with_data` は `from_array` に
+下降する。テンソルの最小値を求める演算は言語にない。融合した演算は GPU 用の
+最適化だけが作るが、生成器は構成要素に分けて受け付ける。
+
+| 対象 | 分類 | 診断と理由 |
+| --- | --- | --- |
+| `Int`、`Bool`、固定幅整数などの要素型 | 言語の仕様 | 構文解析で `SHK-P001`。テンソルの要素は浮動小数点 4 種に限る。検証を経ない Core が別の型を渡した場合、生成器は位置付きの `SHK-B001 tensor element type X` を返す |
+| 要素数 0 の軸 | 言語の仕様 | 軸は正整数に限るため、空のテンソルは作れない。空の配列を渡すと `SHK-R008` |
+| 形状の異なる演算 | 言語の仕様 | 静的に `SHK-T009`。長さが実行時に決まる配列は `SHK-R008`。いずれもインタプリタと同じ |
+| `determinant`、`inverse`、`lu`、`cholesky`、`eigh`、`svd` | 未実装 | Core に命令がないため、位置付きの `SHK-B001 unsupported Core method X`。Core を使う他のバックエンドにも共通する |
+| `to_csv`、`from_csv` | 未実装 | 同上。CSV の入出力は数値カーネルではない |
+| `grad`、`value_and_grad`、`hvp` | 未実装 | 位置付きの `SHK-B001 intrinsic ad.*`。#646 で扱う |
+| GPU、SIMD | 範囲外 | `--webgpu` は ADR 0340、SIMD は #652 |
+
+`--target wasm` は `--pipeline core` がない場合に限り、未実装の演算を使う
+プログラムへ従来どおりインタプリタを同梱する。`SHIKI_PIPELINE_TRACE` には
+`legacy_fallback` が残る。
+
+WASI の `F64` の十進表示は、16 桁以上の値などで最後の桁が異なっていた。
+テンソルが直接生成になると `--target wasm` の利用者にも差が見えるため、
+正確な整数演算で最短表現を求める処理に置き換えた
+（[ADR 0311](0311-direct-wasi-preview1-binary-emitter.md)）。
+テンソルとスカラーの表示は全ターゲットで一致する。
+
+### 診断の位置
+
+ソースから生成器を実行するとき、`emit-wasi` は失敗を
+`CODE FILE:START:END MESSAGE` の一行で標準エラーに出力する。
+ホストは位置を元のファイルに対応付け、Stage 2 と同じく利用者のソースを示す。
+
+### インタプリタ側の修正
+
+比較の過程で、基準となる実装にも規定との差が見つかった。
+
+- 既定の Core VM は、テンソルに掛ける `F64` スカラーを先に対象の精度へ丸めて
+  いた。ADR 0145 と他の実装に合わせ、結果だけを丸める。
+- Wasm の `F64.min` と `F64.max` は、`(-0.0).max(0.0)` でインタプリタと異なる
+  符号のゼロを返していた。等しい場合は呼び出し側の値を返す。
+- `wasm-gc` のホストは `SHK-R008` のトラップを不正な報告として扱っていた。
+
+`selfhost_wasm_tensor` は、表の全演算と全要素型をインタプリタとビット単位で比較し、
+経路の記録が `core` であることを確認する。

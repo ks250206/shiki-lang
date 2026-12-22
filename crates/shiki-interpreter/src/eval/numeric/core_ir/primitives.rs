@@ -84,9 +84,15 @@ pub(super) fn run(
             unreachable!()
         }
     };
-    // Expand a broadcast once and use the same tensor kernel and adjoint
-    // as for two arrays. Repeated tracked scalars share one tape node.
+    // An untracked scalar stays F64 and only the result rounds (ADR 0145).
+    // Otherwise expand a broadcast once and use the same tensor kernel and
+    // adjoint as for two arrays. Repeated tracked scalars share one tape node.
     let binary = |symbol| match (a, &args[1]) {
+        (V::Data(d), V::Lit(L::Float(_))) | (V::Lit(L::Float(_)), V::Data(d))
+            if d.nodes.is_none() =>
+        {
+            a.clone().binary(symbol, args[1].clone(), span)
+        }
         (V::Data(d), v) if v.float().is_some() => a.clone().binary(
             symbol,
             d.with_elements(vec![v.clone(); d.values.len()]),

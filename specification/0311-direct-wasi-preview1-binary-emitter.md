@@ -59,9 +59,12 @@ wasmtime run -W gc=y,function-references=y,exceptions=y --env=SHIKI_DIAGNOSTIC_F
 ```
 
 Omit the environment option for text. Runtime math uses Wasm instructions,
-range reduction and finite series. Decimal conversion and transcendental
-functions have finite precision. The implementation does not guarantee
-correct rounding or identical last digits across backends.
+range reduction and finite series. Scalar transcendental functions have
+finite precision. The implementation does not guarantee correct rounding or
+identical last digits across backends. Decimal output is exact since #645:
+it prints the shortest decimal that converts back, as the interpreter does.
+Values from 0.0001 up to 10^15 with at most 15 digits use F64 arithmetic,
+which is correctly rounded there. The rest use exact integers.
 
 ## Reproducibility
 

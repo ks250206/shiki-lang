@@ -132,7 +132,7 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
     let first = sites.first().ok_or_else(invalid)?;
     let code = [
         "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
-        "SHK-R011", "SHK-R012",
+        "SHK-R008", "SHK-R011", "SHK-R012",
     ]
     .into_iter()
     .find(|c| *c == first.4)
