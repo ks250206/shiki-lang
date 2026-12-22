@@ -1641,6 +1641,25 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let data = Ty.TyArray(Ty.TyNamed(types.TUPLE, [Ty.TyString, cells]))
     return apply(st, n, types.function([Ty.TyString, Ty.TyChar], Ty.TyResult(data, Ty.TyString)), args, false)
   }
+  if ["Csv.decode_options", "Csv.encode_options", "Csv.decode_record"].contains(n.text) && st.g.records.contains_key("std.csv.Options") {
+    if written.len() > 1 {
+      return Err(type_argument_count(st, n.span, n.text, 1, written.len()))
+    }
+    let options = Ty.TyNamed("std.csv.Options", [])
+    let cells = Ty.TyArray(Ty.TyOption(Ty.TyString))
+    let (st, data) = if written.is_empty() { fresh(st) } else {
+      let t = written_lowered(st, n.text, written)?[0]
+      (st, if n.text == "Csv.decode_record" { t } else { Ty.TyArray(t) })
+    }
+    let (ps, schema, res_ty, decode) = match n.text {
+      "Csv.decode_options" => ([Ty.TyString, options], data, data, true),
+      "Csv.encode_options" => ([data, options], data, Ty.TyString, false),
+      _ => ([Ty.TyArray(Ty.TyString), cells, options], Ty.TyArray(data), data, true),
+    }
+    let signature = types.function(ps, Ty.TyResult(res_ty, Ty.TyString))
+    let (st, t) = apply(st, n, signature, args, false)?
+    return Ok((St { conversions: st.conversions.push((n, schema, decode)), ..st }, t))
+  }
   if host_signature(n.text) != None || ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from", "Channel.close", "Channel.new", "Channel.recv", "Channel.select", "Channel.send", "Task.all", "Task.join", "Task.select", "Task.timeout", "Task.zip", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add", "Atomic.compare_exchange", "Mutex.new", "Mutex.with", "Semaphore.with"].contains(n.text) {
     let (raw, member) = n.text.split_once(".").unwrap()
     let owner = resolve.canonical(st.g, st.m, raw)

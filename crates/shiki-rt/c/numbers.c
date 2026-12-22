@@ -1269,7 +1269,8 @@ static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int sin
   int digits = 0;
   for (char *c = text; c < e; ++c)
     if (*c != '.') text[digits++] = *c;
-  if (debug && a && (point <= -4 || point > 16)) {
+  if (((debug == 1 && (point <= -4 || point > 16)) ||
+       (debug == 2 && (point <= -6 || point > 9))) && a) {
     out[n++] = text[0];
     if (digits > 1) out[n++] = '.';
     for (int i = 1; i < digits; ++i) out[n++] = text[i];
@@ -1280,7 +1281,7 @@ static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int sin
     if (i == point) out[n++] = '.';
     out[n++] = i >= 0 && i < digits ? text[i] : '0';
   }
-  if (debug && digits <= point) { out[n++] = '.'; out[n++] = '0'; }
+  if (debug == 1 && digits <= point) { out[n++] = '.'; out[n++] = '0'; }
   return n;
 }
 

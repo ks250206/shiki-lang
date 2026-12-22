@@ -62,6 +62,31 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
       }
     }
   }
+  // Derived Default puts every synthesized node on the derive span, so
+  // recover field default call types from the call AST rather than the
+  // span-keyed table (where the outer record overwrites the shared span).
+  if let Syntax.Expr(ExprKind.Call(n)) = cx.arena[id].kind {
+    if n.text == "@default" && cx.arena[id].children.len() == 1 {
+      if let Syntax.Annotation(a) = cx.arena[cx.arena[id].children[0]].kind {
+        let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+        return Ok(types.substitute(t, cx.names, cx.args))
+      }
+    }
+    if n.text.contains("@default$") {
+      let q = resolve.value_name(cx.p.g, cx.p.functions[cx.source].home, n.text)
+      if let Some(i) = cx.p.by_name.get(q) {
+        let f = cx.p.functions[i]
+        let mut written: Array[types.Ty] = []
+        for child in cx.arena[id].children {
+          if let Syntax.Annotation(a) = cx.arena[child].kind {
+            let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+            written = written.push(types.substitute(t, cx.names, cx.args))
+          }
+        }
+        return Ok(if written.is_empty() { types.substitute(f.result, cx.names, cx.args) } else { types.substitute(f.result, f.generics, written) })
+      }
+    }
+  }
   // Refinement constructors assign one synthetic span to the parameter,
   // checked record and Result arms. Use the signature for the outer nodes.
   if cx.p.table.library {
@@ -1551,11 +1576,20 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
-  if cx.p.table.native_user && n.text == "Csv.records" {
-    if let Some(i) = cx.p.by_name.get("std.csv.native_records") {
-      let f = cx.p.functions[i]
-      let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, at)?
-      return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+  if cx.p.table.native_user {
+    let hook = match n.text {
+      "Csv.records" => "std.csv.native_records",
+      "Csv.record_at" => "std.csv.native_record_at",
+      "Csv.columns" => "std.csv.native_columns",
+      "Json.parse_value" => "std.serde.native_parse",
+      _ => "",
+    }
+    if hook != "" {
+      if let Some(i) = cx.p.by_name.get(hook) {
+        let f = cx.p.functions[i]
+        let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, at)?
+        return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+      }
     }
   }
   if ir.scientific(n.text).is_some() {
@@ -1629,47 +1663,143 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
   }
-  let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-  if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+  let target = if n.text == "@default" { None } else { cx.p.defs.get(hir.key(hir.span(cx.file, n.span))) }
+  let direct = if n.text.contains("@default$") {
+    cx.p.by_name.get(resolve.value_name(cx.p.g, cx.p.functions[cx.source].home, n.text))
+  } else if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+    if target == Some(resolve.packed(cx.p.functions[i].decl)) { Some(i) } else { None }
+  } else { None }
+  if let Some(i) = direct {
     let f = cx.p.functions[i]
-    if target == Some(resolve.packed(f.decl)) {
-      if f.asynchronous || f.function.extern_c {
-        return Err(hir.reject(at, "call requires immediate await"))
+    if f.asynchronous || f.function.extern_c {
+      return Err(hir.reject(at, "call requires immediate await"))
+    }
+    // Render digits and padding as scalars without constructing a byte array.
+    if !cx.p.table.bootstrap && f.name == "<prelude>.char_to_string" {
+      return emit(cx, s, at, ty, Op.Intrinsic("value.text", vs))
+    }
+    if f.name.starts_with("<prelude>.intrinsic_") {
+      let raw = f.function.signature.name.text
+      if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
+        return emit(cx, s, at, ty, Op.Intrinsic(group + "." + member, vs))
       }
-      // Render digits and padding as scalars without constructing a byte array.
-      if !cx.p.table.bootstrap && f.name == "<prelude>.char_to_string" {
-        return emit(cx, s, at, ty, Op.Intrinsic("value.text", vs))
+    }
+    let mut args: Array[types.Ty] = []
+    let mut written: Array[types.Ty] = []
+    for child in cx.arena[id].children {
+      if let Syntax.Annotation(a) = cx.arena[child].kind {
+        // Keep Nat values in the job key, including dimensions forwarded
+        // through a generic caller. Only ordinary arguments denote types.
+        let home = cx.p.functions[cx.source].home
+        let t = if f.generics[written.len()].starts_with("$") { resolve.axis(cx.p.g, home, cx.names, a)? } else { resolve.lower(cx.p.g, home, cx.names, a)? }
+        written = written.push(types.substitute(t, cx.names, cx.args))
+      } else { args = args.push(inferred(cx, child)?) }
+    }
+    let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
+    if quiet_console(cx, f) {
+      return Err(coro_reject(at, "Console output of a synchronous call in a task-group child"))
+    }
+    return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, jobs[index].rows, at)?))
+  }
+  if target.is_none() && n.text == "@parse" && vs.len() == 1 && cx.p.table.ids.contains_key("<prelude>.WgOr") {
+    if let types.Ty.TyResult(inner, _) = result {
+      let s_val = vs[0]
+      let build_err = fn(st: State, label: String) -> Out {
+        let (st, p0) = cfg.emit(st, at, Ty.String, Op.Text("cannot parse '"))
+        let (st, p1) = cfg.emit(st, at, Ty.String, Op.Concat(p0, s_val))
+        let (st, p2) = cfg.emit(st, at, Ty.String, Op.Text("' as " + label))
+        let (st, msg) = cfg.emit(st, at, Ty.String, Op.Concat(p1, p2))
+        emit(cx, st, at, ty, Op.Variant(1, [msg]))
       }
-      if f.name.starts_with("<prelude>.intrinsic_") {
-        let raw = f.function.signature.name.text
-        if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
-          return emit(cx, s, at, ty, Op.Intrinsic(group + "." + member, vs))
+      if inner == types.Ty.TyString {
+        return emit(cx, s, at, ty, Op.Variant(0, [s_val]))
+      }
+      if inner == types.Ty.TyInt || inner == types.Ty.TyF64 {
+        let helper = if inner == types.Ty.TyInt { "string_to_int" } else { "string_to_f64" }
+        let label = if inner == types.Ty.TyInt { "Int" } else { "F64" }
+        let (s, opt) = prelude_apply(cx, s, at, helper, [types.Ty.TyString], [s_val], types.Ty.TyOption(inner))?
+        let inner_ir = mono.close(cx.p, inner, at)?
+        let none_b = s.blocks.len()
+        let some_b = none_b + 1
+        let join_b = none_b + 2
+        let s = cfg.join(cfg.join(cfg.join(s, at, None, []), at, Some(inner_ir), []), at, Some(ty), [])
+        let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(none_b) }, ir.SwitchCase { variant: 1, edge: cfg.plain(some_b) }]
+        let s = cfg.finish(s, at, Exit.Switch(opt, cases, None))
+        let (s, err_v) = build_err(State { current: none_b, ..s }, label)?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_b, args: [err_v] }))
+        let some_val = s.blocks[some_b].params[0].id
+        if inner == types.Ty.TyInt {
+          let (s, ok_v) = emit(cx, State { current: some_b, ..s }, at, ty, Op.Variant(0, [some_val]))?
+          let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_b, args: [ok_v] }))
+          return Ok((State { current: join_b, locals: s.locals, cleanups: s.cleanups, ..s }, s.blocks[join_b].params[0].id))
         }
+        let (s, fin) = emit(cx, State { current: some_b, ..s }, at, Ty.Bool, Op.Intrinsic("f64.is_finite", [some_val]))?
+        let fin_ok = s.blocks.len()
+        let fin_bad = fin_ok + 1
+        let s = cfg.join(cfg.join(s, at, None, []), at, None, [])
+        let s = cfg.finish(s, at, Exit.Branch(fin, cfg.plain(fin_ok), cfg.plain(fin_bad)))
+        let (s, ok_v) = emit(cx, State { current: fin_ok, ..s }, at, ty, Op.Variant(0, [some_val]))?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_b, args: [ok_v] }))
+        let (s, bad_v) = build_err(State { current: fin_bad, ..s }, label)?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_b, args: [bad_v] }))
+        return Ok((State { current: join_b, locals: s.locals, cleanups: s.cleanups, ..s }, s.blocks[join_b].params[0].id))
       }
-      let mut args: Array[types.Ty] = []
-      let mut written: Array[types.Ty] = []
-      for child in cx.arena[id].children {
-        if let Syntax.Annotation(a) = cx.arena[child].kind {
-          // Keep Nat values in the job key, including dimensions forwarded
-          // through a generic caller. Only ordinary arguments denote types.
-          let home = cx.p.functions[cx.source].home
-          let t = if f.generics[written.len()].starts_with("$") { resolve.axis(cx.p.g, home, cx.names, a)? } else { resolve.lower(cx.p.g, home, cx.names, a)? }
-          written = written.push(types.substitute(t, cx.names, cx.args))
-        } else { args = args.push(inferred(cx, child)?) }
+      if inner == types.Ty.TyBool {
+        let (s, t_lit) = cfg.emit(s, at, Ty.String, Op.Text("true"))
+        let (s, is_t) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", [s_val, t_lit]))?
+        let b_true = s.blocks.len()
+        let b_chkf = b_true + 1
+        let b_false = b_true + 2
+        let b_err = b_true + 3
+        let join_b = b_true + 4
+        let s = cfg.join(cfg.join(cfg.join(cfg.join(cfg.join(s, at, None, []), at, None, []), at, None, []), at, None, []), at, Some(ty), [])
+        let s = cfg.finish(s, at, Exit.Branch(is_t, cfg.plain(b_true), cfg.plain(b_chkf)))
+        let (s, tv) = cfg.emit(State { current: b_true, ..s }, at, Ty.Bool, Op.Literal(Literal.Bool(true)))
+        let (s, ok_t) = emit(cx, s, at, ty, Op.Variant(0, [tv]))?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_b, args: [ok_t] }))
+        let (s, f_lit) = cfg.emit(State { current: b_chkf, ..s }, at, Ty.String, Op.Text("false"))
+        let (s, is_f) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", [s_val, f_lit]))?
+        let s = cfg.finish(s, at, Exit.Branch(is_f, cfg.plain(b_false), cfg.plain(b_err)))
+        let (s, fv) = cfg.emit(State { current: b_false, ..s }, at, Ty.Bool, Op.Literal(Literal.Bool(false)))
+        let (s, ok_f) = emit(cx, s, at, ty, Op.Variant(0, [fv]))?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_b, args: [ok_f] }))
+        let (s, err_v) = build_err(State { current: b_err, ..s }, "Bool")?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_b, args: [err_v] }))
+        return Ok((State { current: join_b, locals: s.locals, cleanups: s.cleanups, ..s }, s.blocks[join_b].params[0].id))
       }
-      let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
-      if quiet_console(cx, f) {
-        return Err(coro_reject(at, "Console output of a synchronous call in a task-group child"))
-      }
-      return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, jobs[index].rows, at)?))
     }
   }
-  if target.is_none() && n.text.ends_with("@default") && vs.is_empty() {
-    match ty {
-      Ty.Int => return literal(s, at, lexer.Literal.Int(0)),
-      Ty.Bool => return literal(s, at, lexer.Literal.Bool(false)),
-      Ty.String => return literal(s, at, lexer.Literal.Text("")),
-      _ => (),
+  if target.is_none() && (n.text == "@default" || n.text.ends_with("@default")) && vs.is_empty() {
+    match result {
+      types.Ty.TyInt => return literal(s, at, lexer.Literal.Int(0)),
+      types.Ty.TyF64 => return literal(s, at, lexer.Literal.Float(0.0)),
+      types.Ty.TyBool => return literal(s, at, lexer.Literal.Bool(false)),
+      types.Ty.TyChar => return literal(s, at, lexer.Literal.Character('\0')),
+      types.Ty.TyString => return literal(s, at, lexer.Literal.Text("")),
+      types.Ty.TyUnit => return unit_value(s, at),
+      types.Ty.TyArray(_) => return emit(cx, s, at, ty, Op.Array([])),
+      types.Ty.TyOption(_) => return emit(cx, s, at, ty, Op.Variant(0, [])),
+      types.Ty.TyMap(_, _) if cx.p.table.ids.contains_key("<prelude>.WgOr") => return prelude_apply(cx, s, at, "map_new", [], [], result),
+      types.Ty.TySet(_) if cx.p.table.ids.contains_key("<prelude>.WgOr") => return prelude_apply(cx, s, at, "set_new", [], [], result),
+      _ => {
+        if let types.Ty.TyNamed(q, _) = result {
+          let mut found = None
+          // hir.shiki strips trailing `@`-prefixed witness params on both
+          // functions and impl methods, so `params.is_empty()` checks only
+          // non-witness parameters.
+          for m in cx.p.methods {
+            if m.owner == q && m.member == "default" && m.interface == "Default" && cx.p.functions[m.source].params.is_empty() {
+              found = Some(m.source)
+              break
+            }
+          }
+          if let Some(i) = found {
+            let f = cx.p.functions[i]
+            let (jobs, index) = mono.request(s.jobs, i, f, [], result, at)?
+            return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), [], mono.row(cx.p, f, jobs[index].rows, at)?))
+          }
+        }
+      },
     }
   }
   if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
@@ -3469,6 +3599,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let (k, c) = match k {
     ExprKind.Method(n) if resolve.complex_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Call(ast.Name { text: "Complex." + n.text, ..n }), c[1..<c.len()]),
     ExprKind.Method(n) if resolve.parallel_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Method(ast.Name { text: "par_" + n.text, ..n }), c[1..<c.len()]),
+    ExprKind.Method(n) if n.text == "default" && c.len() == 1 && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) => (ExprKind.Call(ast.Name { text: "@default", ..n }), []),
     _ => (k, c),
   }
   match k {
@@ -3615,8 +3746,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let mut vs: Array[Int] = []
   let mut expected: Array[types.Ty] = []
   if let ExprKind.Call(n) = k {
-    let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-    if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) { expected = cx.p.functions[i].params }
+    if n.text != "@default" && !n.text.contains("@default$") {
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) { expected = cx.p.functions[i].params }
+    }
   }
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
   let (record, wrap) = match (k, t) {
@@ -3669,6 +3802,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Binary(op) => return binary_expr(cx, s, at, t, op, c, vs),
 
     ExprKind.Construct(text, false) if text.starts_with("Tensor[") => Op.Intrinsic("tensor." + tensor.constructor(text), vs),
+    ExprKind.Construct(text, false) if text.starts_with("Quantity[") => Op.Record([(0, vs[0])]),
     ExprKind.Call(n) if n.text == "Complex" && inferred(cx, id)? == units.complex(types.Ty.TyF64) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Record([(0, vs[0]), (1, vs[1])]),
     ExprKind.Call(n) if n.text.starts_with("Complex.") && inferred(cx, id)? == units.complex(types.Ty.TyF64) => return prelude_call(cx, s, id, c, "complex_" + n.text.substring(8, n.text.len()).unwrap(), vs),
     ExprKind.Unary("-") if inferred(cx, id)? == units.complex(types.Ty.TyF64) => return prelude_call(cx, s, id, c, "complex_neg", vs),
@@ -3759,6 +3893,25 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let name = if xs == types.Ty.TyArray(types.Ty.TyF64) { "complex_real_fft" } else { "complex_f32_fft" }
       let (s, half) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(n.text == "rfft")))
       return prelude_apply(cx, s, at, name, [xs, types.Ty.TyBool], vs.push(half), inferred(cx, id)?)
+    },
+    ExprKind.Method(n) if units.dim(inferred(cx, c[0])?) != "" => match n.text {
+      "value" => Op.Field(vs[0], 0),
+      "to_string" => Op.Intrinsic("value.text", vs),
+      "is_finite" => {
+        let (s, mag) = emit(cx, s, at, Ty.F64, Op.Field(vs[0], 0))?
+        return emit(cx, s, at, Ty.Bool, Op.Intrinsic("f64.is_finite", [mag]))
+      },
+      "abs" => {
+        let (s, mag) = emit(cx, s, at, Ty.F64, Op.Field(vs[0], 0))?
+        let (s, a) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.abs", [mag]))?
+        return emit(cx, s, at, t, Op.Record([(0, a)]))
+      },
+      "sqrt" => {
+        let (s, mag) = emit(cx, s, at, Ty.F64, Op.Field(vs[0], 0))?
+        let (s, a) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.sqrt", [mag]))?
+        return emit(cx, s, at, t, Op.Record([(0, a)]))
+      },
+      _ => return Err(hir.reject(at, "quantity method " + n.text)),
     },
     ExprKind.Method(n) if inferred(cx, c[0])? == units.complex(types.Ty.TyF64) => match n.text {
       "real" => Op.Field(vs[0], 0),

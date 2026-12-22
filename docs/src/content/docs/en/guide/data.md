@@ -46,6 +46,11 @@ Use `Json.decode[Config](text)?` inside a function returning a compatible
 `[Config]` when the surrounding code supplies the type. TOML and YAML follow
 the same rule. For CSV, specify the row type. `Csv.decode[Row](text)` returns
 `Result[Array[Row], String]`, and `Csv.encode[Row](rows)` accepts an array.
+Under `--target native --pipeline core`, Stage 2 generates static typed
+serializers and deserializers for each concrete type at compile time, matching
+the interpreter's field attributes and diagnostics across supported types
+(`EnumSet`/`EnumMap` fields and minor wrapper-depth counting differences remain
+outside the Core subset).
 
 ## Checked Records (`newtype ... where` & `invariant`)
 

@@ -845,19 +845,47 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   let mut pkg = pkg
   let mut checked = checked
-  if native && checked.is_some() && bound.iter().any(fn(x: (String, String)) { x.1.contains("Json.") }) {
-    let mut sources = native_formats.specialize(checked.unwrap(), bound)
-    if sources != bound {
-      let mut files = pkg.files
-      if !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
+  if native && checked.is_some() && native_formats.needs_specialize(bound) {
+    let mut cur_sources = bound
+    let mut cur_checked = checked.unwrap()
+    let mut cur_files = pkg.files
+    let mut changed = false
+    for _ in 0..<4 {
+      let next_sources = native_formats.specialize(cur_checked, cur_sources)
+      let need_serde = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.serde" && (x.1.contains("import std.serde") || x.1.contains("Json.parse_value")) })
+      let need_csv = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.csv" && (x.1.contains("import std.csv") || x.1.contains("Csv.columns") || x.1.contains("Csv.records") || x.1.contains("Csv.record_at")) })
+      let mut sources = next_sources
+      let mut files = cur_files
+      if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
         let lib = ("std.serde", await Fs.read_text("\0provider:std.serde")?)
         sources = sources.push(lib)
         files = files.push(lib)
       }
+      if need_csv && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.csv" }) {
+        let lib = ("std.csv", await Fs.read_text("\0provider:std.csv")?)
+        sources = sources.push(lib)
+        files = files.push(lib)
+      }
+      if (need_serde || need_csv) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.octets" }) {
+        let lib = ("std.octets", await Fs.read_text("\0provider:std.octets")?)
+        sources = sources.push(lib)
+        files = files.push(lib)
+      }
+      if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.wire" }) {
+        let lib = ("std.wire", await Fs.read_text("\0provider:std.wire")?)
+        sources = sources.push(lib)
+        files = files.push(lib)
+      }
+      if sources == cur_sources { break }
+      changed = true
       for i in 0..<sources.len() { files[i] = (files[i].0, sources[i].1) }
-      let c = check.check_package(sources).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })?
-      checked = Some(c)
-      pkg = Package { sources, files, parsed: Map.new(), ..pkg }
+      cur_checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { diagnostic(d, files, entry, json) })?
+      cur_sources = sources
+      cur_files = files
+    }
+    if changed {
+      checked = Some(cur_checked)
+      pkg = Package { sources: cur_sources, files: cur_files, parsed: Map.new(), ..pkg }
     }
   }
   // Inspect type arguments too, e.g. a direct fft().is_ok() only
