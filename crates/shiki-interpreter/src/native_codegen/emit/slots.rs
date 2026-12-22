@@ -33,6 +33,8 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
 /// a value operation with a trailing token word before its descriptor.
 const REUSE_EDGE: usize = 1 << 31;
 const REUSE: usize = 512;
+/// Move the child out of its container (`TAKE_VALUE` in memory.c, #659).
+const TAKE: usize = 1024;
 /// Release the children of a unique owner and keep its storage in the slot.
 const DETACH: usize = 259;
 
@@ -878,7 +880,7 @@ impl<M: Module> Slots<'_, '_, M> {
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
         // Use physical field order (record fields can be reordered).
         let op = if self.rc
-            && matches!(op, 4..=9 | 17 | 18)
+            && matches!(op, 4..=9 | 17 | 18 | 21)
             && step.args.iter().any(|a| matches!(a, Action::Move(_)))
         {
             let mut flags: Vec<_> = args
@@ -916,6 +918,8 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             op
         };
+        debug_assert!(!step.take || matches!(op, 11 | 15 | 16));
+        let op = if step.take { op | TAKE } else { op };
         let site = self
             .body
             .site(i.result.span, i.result.id.0, imm, &args, &data)?;
@@ -938,6 +942,14 @@ fn is_tree(p: &Program<Function>, ty: &IrTy) -> bool {
         "<prelude>::WgTree" | "std::wasmgc_prelude::WgTree"))
 }
 
+/// Reads the tree through the record of a `Map`, see `get_tree` in maps.c.
+const THROUGH_MAP: i64 = 64;
+
+fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
+    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
+}
+
 fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
     let sig = &callee.signature;
     let (module, name) = sig.item.name.rsplit_once("::")?;
@@ -949,6 +961,19 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
     }
     let root = &args.first()?.ty;
+    let get = || match repr {
+        Repr::NicheOption => Some(33),
+        Repr::InlineOption(_) => Some(32),
+        Repr::BoxedAdt => Some(6),
+        _ => None,
+    };
+    if is_map(p, root) {
+        // A call would hand the record to a frame of its own, and only the
+        // caller's slot shows whether the entry can move out.
+        return ((name, args.len()) == ("map_get", 2))
+            .then(get)?
+            .map(|k| k + THROUGH_MAP);
+    }
     if !is_tree(p, root) {
         return None;
     }
@@ -956,12 +981,7 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         ("tree_put", 3) if *root == sig.result => 1,
         ("tree_remove", 2) if *root == sig.result => 2,
         ("size", 1) if sig.result == IrTy::Int => 3,
-        ("tree_get", 2) => match repr {
-            Repr::NicheOption => 33,
-            Repr::InlineOption(_) => 32,
-            Repr::BoxedAdt => 6,
-            _ => return None,
-        },
+        ("tree_get", 2) => get()?,
         _ => return None,
     })
 }
@@ -1419,7 +1439,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 )?;
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
-                    Callee::Direct(_) if kernel.is_some() => s.operation(spec, 124),
+                    Callee::Direct(_) if kernel.is_some() => {
+                        s.operation(spec, if step.take { 124 | TAKE } else { 124 })
+                    }
                     Callee::Direct(id)
                         if !tracking
                             && p.functions[id.0].parallel_leaf()

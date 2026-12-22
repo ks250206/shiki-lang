@@ -46,6 +46,7 @@ enum {
   OCTETS,
   BYTE_ARRAY, // Array[Int] retaining an immutable OCTETS view
   SPENT, // #617: the slot of a dead owner, holding only its empty storage
+  VACANT, // #659: a child moved out of its container, `word` is its depth
   CHARACTER = 35, FLOAT64 = 79, FLOAT32 = 122, TENSOR = 121
 };
 // ADR 0333 (#606). Where an owner's payload lives. Every constructor
@@ -61,7 +62,8 @@ struct Header {
   U tag;
   // One 32-bit word as before. Depth stays below SHIKI_VALUE_DEPTH + 2.
   unsigned depth : 24, layout : 8;
-  // len counts owned child slots only. Text has no children.
+  // len counts owned child slots only. Text has no children. An owner of
+  // Slots uses text_len and ascii_prefix for update_array_depth.
   size_t len, capacity, text_len;
   const char *descriptor;
   Header *pending;
@@ -607,7 +609,44 @@ static U depth(Slot v) {
     return v.owner->depth + 1;
   if (v.owner)
     return v.owner->depth;
+  // The container keeps its cached depth until the write fills the hole.
+  if (v.kind == VACANT) return (U)v.word;
   return v.kind == TAG || v.kind == INLINE;
+}
+// Exact depth of an array of Slots after an element that reached h->depth was
+// dropped or replaced. h->depth is still an upper bound, so reaching it ends
+// the search. The first text_len elements are known to be at most ascii_prefix
+// deep. That prefix ends about sqrt(len) elements before the end: repeated
+// pops visit only the rest, and start over after sqrt(len) pops at the
+// earliest. A new owner starts with the empty prefix.
+static void update_array_depth(Header *h) {
+  size_t n = h->len, step = 64, i = h->text_len;
+  U limit = h->depth, d = (U)h->ascii_prefix + 1;
+  while (step < n / step) step *= 2;
+  if (i > n) {
+    i = 0;
+    d = 1;
+  }
+  if (n - i > 2 * step)
+    for (; i < n - step && d < limit; ++i) {
+      U k = depth(h->fields[i]) + 1;
+      if (k > d) d = k;
+    }
+  h->text_len = i;
+  h->ascii_prefix = d - 1;
+  for (; i < n && d < limit; ++i) {
+    U k = depth(h->fields[i]) + 1;
+    if (k > d) d = k;
+  }
+  h->depth = d;
+}
+// Keep the known depth of the prefix before fields[at] is replaced in place by
+// a child of depth `next`. The caller then updates h->depth.
+static void replace_child_depth(Header *h, size_t at, U next) {
+  if (at >= h->text_len) return;
+  if (next >= h->ascii_prefix) h->ascii_prefix = next;
+  else if (depth(h->fields[at]) == h->ascii_prefix)
+    h->text_len = h->ascii_prefix = 0;
 }
 static Slot project(Slot v, size_t i) {
   Slot out = {0};
@@ -649,6 +688,40 @@ static Slot project(Slot v, size_t i) {
                   .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};
   }
   return v.owner->fields[i];
+}
+// #659. A read whose child the plan writes back, or never reads again. The
+// plan proves that no code can name the hole. Here the container must also be
+// the only reference to its owner, or another value could see the hole. Every
+// other case, and every layout without child Slots, retains the child.
+#define TAKE_VALUE 1024u
+static int sole(const Slot *v) {
+  return v->owner && !v->borrowed && unique(v->owner);
+}
+static Slot vacate(Slot *child) {
+  Slot v = *child;
+  *child = (Slot){.kind = VACANT, .word = (int64_t)depth(v)};
+  return v;
+}
+static int fixed_slots(const Slot *v) {
+  const Header *h = v->owner;
+  return (v->kind == RECORD || v->kind == VARIANT) && h &&
+         h->layout == PAYLOAD_INLINE && h->stride == sizeof(Slot) &&
+         h->fields == ((const FixedObject *)h)->slots;
+}
+static Slot take_field(Frame *f, Slot *src, size_t i) {
+  if (fixed_slots(src) && i < src->owner->len && src->owner->fields[i].owner &&
+      sole(src))
+    return vacate(&src->owner->fields[i]);
+  return retain(f, project(*src, i));
+}
+static Slot take_item(Frame *f, Slot *src, size_t i) {
+  Slot *child = (Slot *)src->ptr + i;
+  Header *h = src->owner;
+  // The write must be able to fill the hole in the same buffer.
+  if (child->owner && h->layout == PAYLOAD_SEPARATE && src->ptr == h->fields &&
+      src->u.len == h->len && sole(src))
+    return vacate(child);
+  return retain(f, *child);
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {
   Trap t = {code, s->span, msg, strlen(msg), ctx->frame};

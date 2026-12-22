@@ -730,6 +730,7 @@ fn check_with(
     abi::verify_plan(&plan).map_err(Error::Plan)?;
     if policy.rc_elision {
         abi::elide_rc(&mut plan);
+        abi::plan_moves(program, &mut plan);
         if policy.reuse {
             abi::plan_reuse(program, &mut plan);
         }

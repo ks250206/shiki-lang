@@ -824,11 +824,7 @@ pub fn array_pop[T](xs: Array[T]) -> Option[(T, Array[T])] {
   }
 }
 
-fn range_of[T](xs: Array[T], lo: Int, hi: Int) -> Array[T] {
-  let mut out: Array[T] = []
-  for i in lo..<hi { out = out.push(xs[i]) }
-  out
-}
+fn range_of[T](xs: Array[T], lo: Int, hi: Int) -> Array[T] { xs.view(lo, hi).to_array() }
 
 pub fn array_take[T](xs: Array[T], n: Int) -> WgOr[Array[T]] {
   if n < 0 { count_error("take") } else { WgOk(range_of(xs, 0, int_min(n, xs.len()))) }
@@ -2249,9 +2245,12 @@ pub fn int_wrapping_mul(a: Int, b: Int) -> Int {
 }
 
 pub fn array_swap[T](xs: Array[T], i: Int, j: Int) -> Array[T] {
+  // Read both elements first: `xs` is then dead and `out` can own its buffer.
+  let a = xs[i]
+  let b = xs[j]
   let mut out = xs
-  out[i] = xs[j]
-  out[j] = xs[i]
+  out[i] = b
+  out[j] = a
   out
 }
 

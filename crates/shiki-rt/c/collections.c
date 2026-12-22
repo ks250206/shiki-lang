@@ -822,8 +822,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   // Only consuming operations carry a mask. Commit moves after all checks.
   const unsigned char *moves = NULL;
   const U *token = NULL;
-  int tagged = (op & REUSE_VALUE) != 0;
-  op &= ~REUSE_VALUE;
+  int tagged = (op & REUSE_VALUE) != 0, taken = (op & TAKE_VALUE) != 0;
+  op &= ~(REUSE_VALUE | TAKE_VALUE);
   if (op & 128) {
     op &= ~128u;
     moves = (const unsigned char *)data;
@@ -843,6 +843,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       detach(f, source, *token);
       return 0;
     }
+    if (taken) {
+      *out = take_field(f, source, (size_t)s->imm);
+      return 0;
+    }
     *out = retain(f, project(*source, s->imm));
     if (moves && moves[0]) release(f, source);
     return 0;
@@ -855,7 +859,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     Slot *array = &r[s->ids[0]];
     size_t at = (size_t)r[s->ids[1]].word;
     if (at < array->u.len && array->kind == ARRAY && !text_options(*array) && lane_width(*array) == sizeof(Slot)) {
-      *out = retain(f, ((const Slot *)array->ptr)[at]);
+      *out = taken ? take_item(f, array, at) : retain(f, ((const Slot *)array->ptr)[at]);
       return 0;
     }
   }
@@ -1009,7 +1013,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       break;
     case 3: *out = (Slot){.kind = INTEGER, .word = (int64_t)tree_size(a)}; break;
     case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
-    default: ok = get_tree(f, a, b, (int)s->imm, out); break;
+    default: ok = get_tree(f, &r[s->ids[0]], taken, b, (int)s->imm, out); break;
     }
     for (size_t i = 0; i < n; ++i)
       if (transfer[i] == 1) release(f, &r[s->ids[i]]);
@@ -1090,6 +1094,39 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       *out = retain(f, a);
       return 0;
     }
+    // The last reference to a range keeps its buffer: drop what lies outside
+    // and close the gap. A small range of a large buffer is copied instead, so
+    // the unused memory goes back and repeated pops stay linear. That copy, or
+    // the copy of a range whose buffer is shared, builds a new value: it counts
+    // as copy_bytes but not as copy-on-write (ADR 0333).
+    if (op == 21 && a.kind == ARRAY && moves && moves[0] && !a.borrowed && a.owner &&
+        a.owner->layout == PAYLOAD_SEPARATE && unique(a.owner) && left >= a.owner->capacity / 2) {
+      h = a.owner;
+      size_t width = lane_width(a),
+             lo = (size_t)((const char *)a.ptr - (const char *)h->fields) / width;
+      U dropped = 0;
+      if (width == sizeof(Slot)) {
+        for (size_t i = 0; i < h->len; i++) {
+          if (i == lo) i += left;
+          if (i >= h->len) break;
+          U k = depth(h->fields[i]) + 1;
+          if (k > dropped) dropped = k;
+          release(f, &h->fields[i]);
+        }
+        h->len = left;
+      }
+      if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
+      if (width == sizeof(Slot)) {
+        if (lo || h->text_len > left) h->text_len = h->ascii_prefix = 0;
+        if (dropped >= h->depth) update_array_depth(h);
+      }
+      (void)take(&r[s->ids[0]]);
+      out->kind = ARRAY;
+      out->owner = h;
+      out->ptr = h->fields;
+      out->u.len = left;
+      return 0;
+    }
     if (op == 21 && a.kind == ARRAY && lane_width(a) != sizeof(Slot)) {
       h = allocate(f, left, lane_width(a));
       if (!h) goto oom;
@@ -1101,10 +1138,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       h = allocate(f, left, sizeof(Slot));
       if (!h)
         goto oom;
-      for (size_t i = 0; i < left; i++)
+      // The elements left out may be the deepest ones.
+      U d = 1;
+      for (size_t i = 0; i < left; i++) {
         h->fields[i] = retain(f, logical_field(a, i));
+        U k = depth(h->fields[i]) + 1;
+        if (k > d) d = k;
+      }
       if (f->counts) f->counts->copy_bytes += left * sizeof(Slot);
-      h->depth = depth(a);
+      h->depth = d;
       h->len = left;
       out->kind = ARRAY;
     } else {
@@ -1286,7 +1328,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return report(ctx, s, 3, msg);
     }
     size_t lo = offset(a, (size_t)y), hi = offset(a, (size_t)c.word);
-    *out = retain(f, a);
+    // The last use of the source moves its reference into the view.
+    *out = taken && !a.borrowed ? take(&r[s->ids[0]]) : retain(f, a);
     out->ptr = (const char *)a.ptr + lo * (a.kind == TEXT ? 1 : lane_width(a));
     out->u.len = hi - lo;
     return 0;
@@ -1372,8 +1415,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * sizeof(Slot);
         h->capacity = cap;
       }
-      if (!push)
+      if (!push) {
+        replace_child_depth(h, at, d - 1);
         release(f, &h->fields[at]);
+      }
       if (moves && moves[0])
         (void)take(&r[s->ids[0]]);
       else
@@ -1400,14 +1445,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     h->fields[at] = moves && moves[s->n - 1] ? take(&r[s->ids[s->n - 1]])
                                             : retain(f, item);
     h->len = n;
-    if (rescan) {
-      h->depth = 1;
-      for (size_t i = 0; i < n; i++) {
-        U child = depth(h->fields[i]) + 1;
-        if (child > h->depth)
-          h->depth = child;
-      }
-    }
+    if (rescan) update_array_depth(h);
     if (d > h->depth)
       h->depth = d;
     *out = zero;

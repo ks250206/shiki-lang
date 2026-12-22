@@ -7,6 +7,7 @@
 //! spans, and `Effectful` operations (ADR 0258).
 pub mod bounds;
 pub mod const_fold;
+pub(crate) mod cse;
 pub mod dce;
 mod escape;
 pub mod fusion;
@@ -429,6 +430,11 @@ pub fn verify_native_counted<'p>(
                 run_single_pass(pass, program);
             }
         }
+    }
+    // Serves the ownership passes of the native plan, so it shares their switch.
+    if config.rc_elision {
+        verify(program)?;
+        cse::run(program);
     }
     verify(program).map(|verified| (verified, folded))
 }

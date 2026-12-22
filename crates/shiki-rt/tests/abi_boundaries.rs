@@ -338,6 +338,20 @@ fn reuse_tokens_are_consumed_or_freed_once() {
     c_harness("tests/reuse.c", "reuse-ndebug", &["-O3", "-DNDEBUG"], &[]);
 }
 
+/// Issue #659. A child leaves only a container that nobody else can see.
+#[cfg(unix)]
+#[test]
+fn children_move_out_of_unique_containers() {
+    c_harness("tests/moves.c", "moves", &[], &[]);
+    c_harness(
+        "tests/moves.c",
+        "moves-parallel",
+        &["-DSHIKI_PARALLEL"],
+        &[],
+    );
+    c_harness("tests/moves.c", "moves-ndebug", &["-O3", "-DNDEBUG"], &[]);
+}
+
 /// Only an owner whose other references are gone on every thread is reused.
 #[cfg(unix)]
 #[test]
@@ -358,6 +372,13 @@ fn reuse_tokens_under_thread_sanitizers() {
     c_harness(
         "tests/reuse.c",
         "reuse-parallel-tsan",
+        &tsan,
+        &[("TSAN_OPTIONS", "halt_on_error=1")],
+    );
+    c_harness("tests/moves.c", "moves-parallel-asan", &asan, &[]);
+    c_harness(
+        "tests/moves.c",
+        "moves-parallel-tsan",
         &tsan,
         &[("TSAN_OPTIONS", "halt_on_error=1")],
     );
@@ -401,6 +422,7 @@ fn c_harnesses_under_sanitizers() {
         "tree_keys",
         "fixed_objects",
         "reuse",
+        "moves",
     ] {
         let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("harness-{name}-sanitized"));
         let built = Command::new("cc")

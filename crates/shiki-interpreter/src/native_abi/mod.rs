@@ -1,8 +1,10 @@
 //! Target layouts and reference obligations after Core verification (ADR 0272).
+mod moves;
 mod plan;
 mod reuse;
 mod simulate;
 mod verify;
+pub use moves::plan_moves;
 pub use plan::*;
 pub use reuse::{Token, plan_reuse};
 pub use simulate::*;

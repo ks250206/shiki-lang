@@ -59,6 +59,9 @@ pub struct Step {
     // The source borrow ends here, including uses on normal and unwind
     // edges. A backend can release it after retaining the projected field.
     pub last_projection: bool,
+    /// Move the child out of a uniquely owned source. No later step, exit or
+    /// handler reads the hole that this leaves (see [`super::plan_moves`]).
+    pub take: bool,
     pub(super) operands: Vec<ValueId>,
     pub args: Vec<Action>,
     pub failure: Vec<Action>,
@@ -433,6 +436,7 @@ fn block(
             _ => before,
         };
         steps.push(Step {
+            take: false,
             acquire: None,
             consume: None,
             call_reasons: vec![],

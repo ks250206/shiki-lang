@@ -324,8 +324,8 @@ fn main() {
 }"#;
     let [off, on] = run("records_and_tuples_reuse_after_the_last_field", src, None);
     assert_eq!((on.reuse_hit_count, on.reuse_candidate_count), (22, 22));
-    // The first push finds an empty array, which has nothing to copy.
-    assert_eq!((off.cow_count, on.cow_count), (19, 0), "{on:?} {off:?}");
+    // The array moves out of the state with or without reuse (#659).
+    assert_eq!((off.cow_count, on.cow_count), (0, 0), "{on:?} {off:?}");
 }
 
 /// A trap between destructuring and construction, with and without cleanup
