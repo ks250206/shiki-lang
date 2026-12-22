@@ -3,15 +3,19 @@
  "wasm_tools": [
   {
    "version": "wasm-tools 1.245.1 (76927bf4b 2026-02-12)",
-   "default_validation": false,
    "cm_async_validation": true,
-   "main_text_parses": false
+   "observed": {
+    "default_validation": false,
+    "main_text_parses": false
+   }
   },
   {
    "version": "wasm-tools 1.264.0 (9929c14cf 2026-12-02)",
-   "default_validation": true,
    "cm_async_validation": true,
-   "main_text_parses": true
+   "observed": {
+    "default_validation": true,
+    "main_text_parses": true
+   }
   }
  ],
  "engines": [

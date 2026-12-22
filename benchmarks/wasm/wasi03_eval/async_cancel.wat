@@ -50,7 +50,9 @@
         (field $set i32) (field $timer i32) (field $saved (ref $values))))
       (table $frames 0 (ref null $frame))
       (global $live (mut i32) (i32.const 0))
-      ;; Decimal digits in the order cleanup ran: 1 timer, 2 inner, 3 outer.
+      ;; Decimal digits in the order cleanup ran. 1 is the real cancellation of
+      ;; the timer. 2 and 3 are markers standing in for an inner and an outer
+      ;; `defer`, written after the handles are dropped and the frame is cleared.
       (global $log (mut i32) (i32.const 0))
       (func $note (param i32)
         (global.set $log (i32.add (i32.mul (global.get $log) (i32.const 10)) (local.get 0))))
@@ -79,10 +81,10 @@
       (func $finish (param $f (ref $frame))
         (call $subtask.drop (struct.get $frame $timer (local.get $f)))
         (call $set.drop (struct.get $frame $set (local.get $f)))
-        (call $note (i32.const 2))
-        (call $note (i32.const 3))
         (table.set $frames (call $context.get) (ref.null $frame))
-        (global.set $live (i32.sub (global.get $live) (i32.const 1))))
+        (global.set $live (i32.sub (global.get $live) (i32.const 1)))
+        (call $note (i32.const 2))
+        (call $note (i32.const 3)))
 
       (func (export "work-callback") (param $event i32) (param $handle i32) (param $code i32) (result i32)
         (local $f (ref $frame))

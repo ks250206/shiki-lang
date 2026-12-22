@@ -26,7 +26,8 @@ live frames: 0
 ```
 
 各行の条件は component の中で検査する。1 つでも外れると `unreachable` でトラップし、終了コードは 0 にならない。
-`cleanup` は後始末の順序で、1 は内側のタイマーの取り消し、2 と 3 は内側と外側の後始末を表す。
+`cleanup` は後始末の順序である。1 は内側のタイマーを実際に取り消したことを示す。2 と 3 は、ハンドルを破棄して
+フレームを外した後に付ける印で、内側と外側の `defer` の順序を模している。
 `concurrent` の `2323` は、2 つの task がそれぞれ 1 度だけ後始末をしたことを示す。
 
 ## 検査
@@ -35,8 +36,14 @@ live frames: 0
 python3 benchmarks/wasm/wasi03_eval/run.py
 ```
 
-数秒で終わる。`PASS` で終了コード 0、期待と違えば `FAIL` で 1 になる。使える Wasmtime が `PATH` になければ
-`SKIP` を表示して 0 で終わる。必ず実行したいときは `--require` を付ける。
+数秒で終わる。`PASS` で終了コード 0、期待と違えば `FAIL` で 1 になる。
+
+| 状況 | 結果 |
+| --- | --- |
+| `PATH` に Wasmtime がないか、48 より古い | `SKIP`、終了コード 0（`--require` を付けると 1） |
+| `PATH` の Wasmtime が `--version` に失敗する | `FAIL` |
+| 引数で指定したツールが 1 つでも見つからない、`--version` に失敗する、または Wasmtime が 48 より古い | `FAIL`。他のツールも実行しない |
+| `--wasm-tools` で作った component が `cm-async,gc` の検証に通らない、または何かを出力する | `FAIL` |
 
 ## ADR の結果の再現
 
@@ -54,7 +61,9 @@ python3 benchmarks/wasm/wasi03_eval/run.py \
 ```
 
 `wasm-tools` 1.245.1 は、このリポジトリが固定する `wit-component` 0.245.1 と同じ版である。
-jco の結果は記録するだけで、合否に含めない。1.44.0 は 3 つ目の場面で止まる。
+既定の検証の合否と、本体のテキストを読めるかどうかは版によって違うため、`observed` に記録するだけにする。
+jco の結果も記録するだけで、合否に含めない。1.44.0 は 3 つ目の場面の行を出す前にトラップする。
+Windows では、npm が作る `node_modules/.bin/jco.cmd` を `--jco` に指定する。Windows での実行は確かめていない。
 
 ## 限界
 
