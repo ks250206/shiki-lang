@@ -1,0 +1,2 @@
+// The smallest useful program. Its size is the fixed cost of a target.
+fn main() effects { Console } { println("Hello, Shiki!") }

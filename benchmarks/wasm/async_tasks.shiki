@@ -1,0 +1,12 @@
+// Suspension: joined tasks, cleanup and a deadline. Needs the state machines
+// of #638 on every Wasm target.
+async fn square(n: Int, delay: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(n) }
+  let _ = await Task.sleep(delay)
+  n * n
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.join(square(4, 20), square(5, 1)))
+  println(await Task.timeout(5, Task.sleep(100)))
+}
