@@ -691,6 +691,107 @@ fn runtime_failures_name_the_imported_file() {
     assert!(err.contains("main.shiki:5:"), "{err}");
 }
 
+/// The failing file and its caller are both counted after the modules that
+/// `std.bytes` brings in, and neither is the entry.
+#[test]
+fn backtraces_name_the_imported_callers() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (name, source) in [
+        (
+            "main.shiki",
+            "import std.bytes\nimport lib\nfn main() effects { Console } {\n  println(lib.outer([1.0]))\n}\n",
+        ),
+        (
+            "lib.shiki",
+            "// padding\n// more padding\nimport deep\npub fn outer(xs: Array[F64]) -> Tensor[F32, 2] {\n  let t = deep.build(xs)\n  t * 2.0\n}\n",
+        ),
+        (
+            "deep.shiki",
+            "pub fn build(xs: Array[F64]) -> Tensor[F32, 2] { Tensor[F32, 2](xs) }\n",
+        ),
+    ] {
+        fs::write(dir.join(name), source).unwrap();
+    }
+    let trap = |target: &str, flags: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        let out = command
+            .current_dir(dir)
+            .env("SHIKI_BACKTRACE", "full")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .args(["run", "main.shiki", "--no-cache", "--target", target])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{target}: {out:?}");
+        text(&out.stderr)
+    };
+    let json = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+    let expected = json(&trap("interpreter", &["--format=json"]));
+    let frames: Vec<_> = expected["backtrace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["file"].as_str().unwrap(), f["line"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        frames,
+        [("deep.shiki", 1), ("lib.shiki", 5), ("main.shiki", 4)]
+    );
+    let core = ["--pipeline", "core"];
+    let actual = json(&trap("wasm-gc", &[&core[..], &["--format=json"]].concat()));
+    assert_eq!(actual, expected);
+    assert_eq!(trap("wasm-gc", &core), trap("interpreter", &[]));
+}
+
+/// The prelude has no source to show. Its failure must not borrow the address
+/// of the array constant `TABLE`, which is generated code of the entry, but
+/// belongs to the call that entered the library.
+#[test]
+fn library_failures_belong_to_the_calling_code() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // The call depth limit is reached in `fold` or beside it, depending on
+    // the calls before `deep`.
+    let mut inside = 0;
+    for depth in 0..4 {
+        let pads: String = (0..depth)
+            .map(|i| match i {
+                0 => "fn pad0() -> Int { deep(0) + 1 }\n".to_owned(),
+                _ => format!("fn pad{i}() -> Int {{ pad{}() + 1 }}\n", i - 1),
+            })
+            .collect();
+        let call = match depth {
+            0 => "deep(0)".to_owned(),
+            _ => format!("pad{}()", depth - 1),
+        };
+        fs::write(
+            dir.join("main.shiki"),
+            format!(
+                "const TABLE: Array[Int] = [11, 22, 33]\nfn deep(n: Int) -> Int {{ [n].iter().fold(0, fn(a: Int, b: Int) {{ a + deep(b + 1) }}) }}\n{pads}fn main() effects {{ Console }} {{\n  println(Tensor[F32, 1]([1.0]))\n  println(TABLE[1])\n  println({call})\n}}\n"
+            ),
+        )
+        .unwrap();
+        let out = run(dir, "wasm-gc", None, &["--format=json"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(text(&out.stdout), "Tensor[F32, 1] [1.0]\n22\n");
+        assert_direct(dir, "wasm-gc");
+        let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R005", "{d}");
+        assert_eq!(d["line"], 2, "{d}");
+        assert_eq!(d["span"]["file"], "main.shiki", "{d}");
+        // `deep` itself fails at its name in column 4.
+        inside += usize::from(d["column"] == 26);
+    }
+    assert!(inside > 0);
+}
+
 /// Runs a wasm-gc module and prints the bits of each F64 it prints.
 const NAN_HOST: &str = r#"
 import { readFileSync } from "node:fs";
@@ -735,7 +836,14 @@ fn nan_bits_survive_storage() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let bytes = fs::read(dir.join("app.wasm")).unwrap();
-        for nan in [0xfff8_0000_0000_0001_u64, 0x7ff8_0000_0000_0001] {
+        for nan in [
+            0xfff8_0000_0000_0001_u64,
+            0x7ff8_0000_0000_0001,
+            // Signaling: arithmetic would set the quiet bit.
+            0x7ff0_0000_0000_0001,
+            0xfff0_0000_0000_0001,
+            0x7ff7_ffff_ffff_ffff,
+        ] {
             let mut patched = bytes.clone();
             let places: Vec<_> = (0..bytes.len() - 7)
                 .filter(|&i| bytes[i..i + 8] == marker.to_le_bytes())

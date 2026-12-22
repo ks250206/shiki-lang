@@ -383,6 +383,20 @@ impl Data {
         elements(self.spec.clone(), values.into_iter())
     }
 
+    /// An F64 scalar as the second operand of an operation on this tensor.
+    /// The lanes share its tape node and are not rounded to the dtype.
+    pub(crate) fn broadcast(&self, scalar: &V) -> Option<Data> {
+        if !matches!(self.spec, Numeric::Tensor(..)) || matches!(scalar, V::Data(_)) {
+            return None;
+        }
+        let (n, node) = (self.values.len(), ad::node(scalar));
+        Some(Data {
+            spec: self.spec.clone(),
+            values: storage(vec![scalar.float()?; n]),
+            nodes: (node != ad::CONSTANT).then(|| vec![node; n]),
+        })
+    }
+
     pub(crate) fn element(&self, i: usize) -> V {
         match &self.nodes {
             Some(nodes) if nodes[i] != ad::CONSTANT => V::Tracked(self.values[i], nodes[i]),

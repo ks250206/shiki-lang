@@ -102,11 +102,17 @@ pub fn portable_host() -> String {
 }
 
 /// A trap site or call frame of the `shiki.sites` section: the function, its
-/// file, start and end, and for a site the code and message.
-type Site = (String, usize, usize, usize, String, String);
+/// file, start and end, and for a site the code and message. A site without
+/// a file has no position. A synthetic span would not say so: it can be the
+/// address of generated code that belongs to some other source text.
+type Site = (String, Option<usize>, usize, usize, String, String);
 
-/// Count the files of the trap sites as the caller does. A file without a
-/// source becomes generated code, which has no position to show.
+fn position(site: &Site) -> Option<Span> {
+    let (_, file, start, end, ..) = *site;
+    file.map(|file| Span { file, start, end })
+}
+
+/// Count the files of the trap sites as the caller does.
 pub fn renumber_sites(bytes: &[u8], file: impl Fn(usize) -> Option<usize>) -> Fallible<Vec<u8>> {
     let mut module = wasm_encoder::Module::new();
     for part in wasmparser::Parser::new(0).parse_all(bytes) {
@@ -120,9 +126,9 @@ pub fn renumber_sites(bytes: &[u8], file: impl Fn(usize) -> Option<usize>) -> Fa
             let mut sites: Vec<Site> =
                 serde_json::from_slice(custom.data()).map_err(|e| err(e.to_string()))?;
             for site in &mut sites {
-                match file(site.1) {
-                    Some(id) => site.1 = id,
-                    None => (site.1, site.2, site.3) = (0, Span::SYNTHETIC, Span::SYNTHETIC),
+                site.1 = site.1.and_then(&file);
+                if site.1.is_none() {
+                    (site.2, site.3) = (0, 0);
                 }
             }
             module.section(&wasm_encoder::CustomSection {
@@ -169,10 +175,11 @@ fn trap_sites_follow_the_callers_files() {
     assert_eq!(found.len(), 2);
     assert_eq!(found[1], ("other".to_owned(), code.to_vec()));
     let sites: Vec<Site> = serde_json::from_slice(&found[0].1).unwrap();
-    assert_eq!((sites[0].1, sites[0].2, sites[0].3), (0, 1, 2));
-    assert_eq!((sites[1].1, sites[1].2, sites[1].3), (1, 3, 9));
+    let span = |file, start, end| Some(Span { file, start, end });
+    assert_eq!(position(&sites[0]), span(0, 1, 2));
+    assert_eq!(position(&sites[1]), span(1, 3, 9));
     assert_eq!(sites[1].4, "SHK-R008");
-    assert!(sites[2].2 >= Span::SYNTHETIC);
+    assert_eq!(position(&sites[2]), None);
 }
 
 pub fn run(bytes: &[u8]) -> Fallible<()> {
@@ -210,16 +217,19 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
     .into_iter()
     .find(|c| *c == first.4)
     .ok_or_else(invalid)?;
-    let span = |s: &Site| Span {
-        file: s.1,
-        start: s.2,
-        end: s.3,
-    };
-    let mut d = Diagnostic::new(code, span(first), &first.5);
+    // A failure inside library code without a source belongs to the call that
+    // entered it, as in the interpreter. The last address is no source text's.
+    let span = sites.iter().find_map(position).unwrap_or(Span {
+        file: 0,
+        start: usize::MAX,
+        end: usize::MAX,
+    });
+    let mut d = Diagnostic::new(code, span, &first.5);
     if code != "SHK-R011" {
         for site in &sites {
-            let loc = span(site);
-            if !loc.is_synthetic() {
+            if let Some(loc) = position(site)
+                && !loc.is_synthetic()
+            {
                 d.push_frame(&site.0, loc)
             }
         }
