@@ -5,7 +5,18 @@ import mono
 
 pub struct Binding { pub key: Int, pub ty: ir.Ty, pub mutable: Bool, pub value: Int }
 pub struct LoopFrame { pub at: ir.Span, pub result: Option[ir.Ty], pub depth: Int, pub label: String, pub header: Int, pub done: Int, pub carried: Array[Int] }
+// A suspension point of a coroutine: the block the dispatch switch enters
+// on resume, how many of its parameters are frame fields, and the names of
+// those fields for the saved-state report (ADR 0351).
+pub struct Point { pub block: Int, pub payload: Int, pub span: ir.Span, pub names: Array[String] }
+// The children of an active task group, cancelled when a fault unwinds it.
+pub struct Group { pub span: ir.Span, pub tasks: Array[(Int, ir.Effects, ir.Ty)] }
 pub struct State {
+  // Coroutine bodies carry every binding through joins, so a resume edge
+  // never reads a definition it does not dominate.
+  pub coroutine: Bool,
+  pub points: Array[Point],
+  pub groups: Array[Group],
   pub ret: Int,
   pub cleanups: Array[(Int, Bool)],
   pub handlers: Array[(Array[(Int, Bool)], Array[Int], Int)],
@@ -43,7 +54,7 @@ pub fn finish(s: State, at: ir.Span, kind: ir.Exit) -> State {
 
 pub fn carried(s: State) -> Array[Int] {
   let mut ids: Array[Int] = []
-  for i in 0..<s.locals.len() { if s.locals[i].mutable { ids = ids.push(i) } }
+  for i in 0..<s.locals.len() { if s.locals[i].mutable || s.coroutine { ids = ids.push(i) } }
   ids
 }
 

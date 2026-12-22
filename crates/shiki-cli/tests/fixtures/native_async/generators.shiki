@@ -1,0 +1,44 @@
+// Generators resume a frame per element; a dropped iterator releases the
+// frame mid-iteration and snapshots restart from their own state.
+generator fn squares(limit: Int) -> Iterator[Int] {
+  let mut n = 1
+  while n <= limit {
+    yield n * n
+    n += 1
+  }
+}
+
+generator fn words(prefix: String, items: Array[Int]) -> Iterator[String] {
+  for x in items {
+    if x % 2 == 0 {
+      yield prefix + x.to_string()
+    } else {
+      yield "odd"
+    }
+  }
+  yield "end"
+}
+
+generator fn forever() -> Iterator[Int] {
+  let mut n = 0
+  while true {
+    yield n
+    n += 1
+  }
+}
+
+fn main() effects { Console } {
+  println(squares(5).collect())
+  println(squares(0).collect())
+  println(words("w", [1, 2, 4]).collect())
+  let it = forever()
+  println(it.take(3).collect())
+  println(it.take(2).collect())
+  let mut total = 0
+  for v in forever() {
+    if v > 4 { break }
+    total += v
+  }
+  println(total)
+  println(squares(100).first())
+}

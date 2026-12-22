@@ -45,7 +45,7 @@ fn take(owned: Array[Int], saved: Array[Int]) -> (Array[Int], String) {
 
 // Read all initialized owners at this cut. A borrowed entry argument
 // needs a retain before the caller pin expires. Revoke first, like
-// async_sm.cancel, so a stale second completion cannot clean up twice.
+// async_legacy.cancel, so a stale second completion cannot clean up twice.
 fn events(c: Case, f: ir.Function, saved: Array[Int], heap: Set[Int]) -> Array[String] {
   let mut owned: Array[Int] = []
   for d in definitions(f.blocks[c.point - 1]) {

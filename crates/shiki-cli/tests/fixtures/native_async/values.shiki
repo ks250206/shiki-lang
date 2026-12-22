@@ -1,0 +1,35 @@
+// F64, struct, enum, Array, closure and generic values live across awaits.
+struct Point { x: F64, y: F64 }
+enum Shape { Circle(F64), Square(Int) }
+
+async fn tick(ms: Int) -> Int effects { Async, Clock } {
+  await Task.sleep(ms)
+  ms
+}
+
+async fn keep[T](value: T, ms: Int) -> T effects { Async, Clock } {
+  let copy = value
+  await Task.sleep(ms)
+  copy
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let f = 1.5
+  let p = Point { x: 2.0, y: 3.5 }
+  let s = Shape.Circle(0.5)
+  let xs = [1, 2, 3]
+  let k = 10
+  let add = fn(n: Int) { n + k }
+  let w = await tick(3)
+  let label = await keep("generic", 2)
+  let n = await keep(41, 1)
+  let q = await keep(Point { x: 1.0, y: 1.0 }, 1)
+  println(f + p.x + p.y + q.x)
+  match s {
+    Shape.Circle(r) => println(r),
+    Shape.Square(m) => println(m),
+  }
+  println(xs.len() + w)
+  println(add(n))
+  println(label)
+}

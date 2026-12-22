@@ -1,0 +1,114 @@
+module async_corpus
+
+// ADR 0351. Saved state of Native coroutines, regenerated from the
+// fixtures in crates/shiki-cli/tests/fixtures/native_async.
+import ir
+import lower
+import async_sm
+import native_abi as abi
+
+// The 1000-element array is used only before the suspension and is not
+// saved. The F64, enum, closure and Int are used after it, and the resource
+// only by the deferred cleanup.
+@test fn coroutine_liveness_boundary() {
+  let p = lower.native_user([("@", "// Saved state holds only values live after the resume: the large array is\n// used only before the suspension, while the F64, enum and closure are used\n// after it and the resource is needed only by the deferred cleanup.\nenum Mode { Fast, Slow(Int) }\n\nstruct Resource { name: String }\n\nfn release(r: Resource) effects { Console } {\n  println(\"release \" + r.name)\n}\n\nasync fn work(seed: Int) -> Int effects { Async, Clock, Console } {\n  let resource = Resource { name: \"r\" + seed.to_string() }\n  defer { release(resource) }\n  let mut big: Array[Int] = []\n  for i in 0..<1000 {\n    big = big.push(i * seed)\n  }\n  let sum = big.len() + big[999]\n  let scale = 2.5\n  let mode = Mode.Slow(seed)\n  let bump = fn(x: Int) { x + seed }\n  await Task.sleep(5)\n  let m = match mode {\n    Mode.Fast => 0,\n    Mode.Slow(k) => k,\n  }\n  println(scale * 2.0)\n  bump(sum + m)\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await work(3))\n}\n")], []).unwrap()
+  assert report(p) == "frame main state 0 @0:922..935 saved [$task: work$frame] bytes 8\nframe work state 0 @0:728..747 saved [resource: Resource, sum: Int, scale: F64, mode: Mode, bump: closure, $deadline: Int] bytes 56\n"
+}
+
+// Expression temporaries such as the left operand of `a + await get(2)`
+// become frame fields of the state that suspends under them.
+@test fn coroutine_temporaries() {
+  let p = lower.native_user([("@", "// Expression temporaries live across a suspension.\nasync fn get(n: Int) -> Int effects { Async, Clock } {\n  await Task.sleep(n)\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  let a = 5\n  let total = a + await get(2)\n  let both = await get(1) * 10 + await get(3)\n  println(total)\n  println(both)\n  let s = \"x\" + (await get(1)).to_string() + \"y\"\n  println(s)\n  let mut acc = 0\n  for i in 0..<3 {\n    acc += i * await get(i + 1)\n  }\n  println(acc)\n}\n")], []).unwrap()
+  assert report(p) == "frame main state 0 @0:218..230 saved [$task: get$frame, $temporary: Int] bytes 16\nframe main state 1 @0:244..256 saved [total: Int, $task: get$frame] bytes 16\nframe main state 2 @0:264..276 saved [total: Int, $task: get$frame, $temporary: Int] bytes 24\nframe main state 3 @0:326..340 saved [$task: get$frame, $temporary: String] bytes 16\nframe main state 4 @0:424..440 saved [$task: get$frame, $temporary: Int, $temporary: Int, $temporary: Int, $temporary: Int] bytes 40\nframe get state 0 @0:109..128 saved [n: Int, $deadline: Int] bytes 16\n"
+}
+
+@test fn coroutine_ensures_rejected() {
+  let d = lower.native_user([("@", "async fn work(n: Int) -> Int effects { Async, Clock } ensures result > 0 {\n  await Task.sleep(1)\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await work(1))\n}\n")], []).unwrap_err()
+  assert d.code == "SHK-B001" && d.message == "unsupported Core ensures in a Native coroutine"
+}
+
+@test fn coroutine_await_in_cleanup_rejected() {
+  let d = lower.native_user([("@", "async fn other() -> Int effects { Async, Clock } {\n  await Task.sleep(1)\n  1\n}\n\nasync fn work(n: Int) -> Int effects { Async, Clock, Console } {\n  defer {\n    let x = await other()\n    println(x.to_string())\n  }\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await work(1))\n}\n")], []).unwrap_err()
+  assert d.code == "SHK-B001" && d.message == "unsupported Core await in a cleanup in a Native coroutine"
+}
+
+@test fn coroutine_nested_combinator_rejected() {
+  let d = lower.native_user([("@", "async fn work(n: Int) -> Int effects { Async, Clock } {\n  await Task.sleep(n)\n  n\n}\n\nasync fn main() effects { Async, Clock, Console } {\n  println(await Task.timeout(5, Task.join([work(1), work(2)])))\n}\n")], []).unwrap_err()
+  assert d.code == "SHK-B001" && d.message == "unsupported Core nested task combinator in a Native coroutine"
+}
+
+// A logical 64-bit width of one saved value: the Slot words of its
+// representation (ADR 0348). Padding, the frame header and heap bodies
+// are not counted.
+fn width(p: ir.Program, t: ir.Ty) -> Int {
+  let words = match abi.slot(p, t) {
+    Ok(slot) => slot.words,
+    Err(_) => return 8,
+  }
+  let mut n = 0
+  for w in words.split(",") {
+    n += match w {
+      "" => 0,
+      "i8" => 1,
+      "i32" => 4,
+      _ => if w.starts_with("i8") { 1 + 8 } else { 8 },
+    }
+  }
+  n
+}
+
+// One line per suspension state of every frame:
+// `frame NAME state K @SPAN saved [name: Ty, ...] bytes N`.
+fn report(p: ir.Program) -> String {
+  let mut out = ""
+  for a in p.adts {
+    if !a.item.name.ends_with("$frame") { continue }
+    let variants = match a.shape {
+      ir.Shape.Enum(vs) => vs,
+      _ => continue,
+    }
+    for k in async_sm.FIRST..<variants.len() {
+      let v = variants[k]
+      let mut parts: Array[String] = []
+      let mut bytes = 0
+      for field in v.fields {
+        parts = parts.push(field.item.name + ": " + show(p, field.ty))
+        bytes += width(p, field.ty)
+      }
+      let at = v.item.span
+      out += "frame " + a.item.name.substring(0, a.item.name.len() - 6).unwrap_or(a.item.name) + " state " + (k - async_sm.FIRST).to_string() + " @" + at.file.to_string() + ":" + at.start.to_string() + ".." + at.end.to_string() + " saved [" + parts.join(", ") + "] bytes " + bytes.to_string() + "\n"
+    }
+  }
+  out
+}
+
+fn show(p: ir.Program, t: ir.Ty) -> String {
+  match t {
+    ir.Ty.Adt(i, args) if ir.below(i, p.adts.len()) => {
+      let name = p.adts[i].item.name
+      let mut shown: Array[String] = []
+      for x in args { shown = shown.push(show(p, x)) }
+      if args.is_empty() { name } else { name + "[" + shown.join(", ") + "]" }
+    },
+    ir.Ty.Array(x) => "Array[" + show(p, x) + "]",
+    ir.Ty.Function(_, _, _) => "closure",
+    _ => dump_ty(t),
+  }
+}
+
+fn dump_ty(t: ir.Ty) -> String {
+  match t {
+    ir.Ty.Unit => "Unit",
+    ir.Ty.Int => "Int",
+    ir.Ty.Bool => "Bool",
+    ir.Ty.String => "String",
+    ir.Ty.F64 => "F64",
+    ir.Ty.F32 => "F32",
+    ir.Ty.Char => "Char",
+    ir.Ty.StrView => "StrView",
+    ir.Ty.Slice(_) => "Slice",
+    ir.Ty.Dyn(_, _) => "dyn",
+    ir.Ty.Environment(_) => "env",
+    _ => "value",
+  }
+}

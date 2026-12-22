@@ -147,4 +147,4 @@ Rust の `lower_staged` と比較する。実生成では変換後の Core に�
 ブロック単位の計画まで。Handle は [ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)
 の同期実装について、共有環境の生成、借用、成功・失敗時の解放も両言語で照合する。
 保存・再開・破棄のイベント列は規約のモデルで、生成物の検証は別に行う。
-`async_sm.shiki` は引き続き静的なタスク木と登録フラグを使い、保存数を最小化しない。
+JavaScript と WasmGC 向けの `async_legacy.shiki` は引き続き静的なタスク木と登録フラグを使い、保存数を最小化しない。Native の Core パイプラインでは `async_sm.shiki` がこの規約に沿って保存値を絞る（ADR 0351）。

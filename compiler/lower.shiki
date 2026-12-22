@@ -20,6 +20,7 @@ import check
 import infer
 import verify
 import dump
+import async_sm
 
 struct Context {
   rows: Array[types.Row],
@@ -31,6 +32,8 @@ struct Context {
   file: Int,
   names: Array[String],
   args: Array[types.Ty],
+  co: Option[Coro],
+  plan: async_sm.Plan,
 }
 
 type Out = Result[(State, Int), Problem]
@@ -168,7 +171,13 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
     let i = s.cleanups.len() - 1
     let (id, err) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
-    if fault || !err {
+    if id < 0 {
+      // A task group: a fault cancels the siblings of the failed child.
+      if fault {
+        let g = s.groups[-1 - id]
+        if let Some(co) = cx.co { s = cancel_children(cx, co, s, g.span, g.tasks)? }
+      }
+    } else if fault || !err {
       let (next, _) = expr(cx, s, id)?
       s = next
     }
@@ -176,10 +185,20 @@ fn unwind(cx: Context, initial: State, depth: Int, fault: Bool) -> Result[State,
   Ok(s)
 }
 
+fn cleanup_site(cx: Context, s: State, id: Int) -> ir.Span {
+  if id < 0 { s.groups[-1 - id].span } else { site(cx, id) }
+}
+
+// A quiet coroutine returns its output to the poller; a fault cannot, so
+// its handlers write the pending output before unwinding further.
+fn flushes(cx: Context) -> Bool {
+  match cx.co { Some(co) => co.quiet && co.asynchronous && cx.p.functions[cx.source].row.labels.contains("Console"), None => false }
+}
+
 fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
   let mut s = initial
   let mut want: Option[Int] = None
-  if !s.cleanups.is_empty() {
+  if !s.cleanups.is_empty() || flushes(cx) {
     let mut snapshot: Array[Int] = []
     for i in cfg.carried(s) { snapshot = snapshot.push(s.locals[i].value) }
     for (active, values, handler) in s.handlers {
@@ -187,9 +206,14 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
     }
     if want.is_none() {
       let h = s.blocks.len()
-      let extent = site(cx, s.cleanups[s.cleanups.len() - 1].0)
+      let extent = if s.cleanups.is_empty() { at } else { cleanup_site(cx, s, s.cleanups[s.cleanups.len() - 1].0) }
       let start = cfg.block(State { current: h, ..s }, extent, [])
-      let done = cfg.finish(unwind(cx, start, 0, true)?, extent, Exit.Resume)
+      let mut unwound = unwind(cx, start, 0, true)?
+      if flushes(cx) && unwound.current >= 0 {
+        let (next, _) = cfg.emit(unwound, extent, Ty.Unit, Op.Perform(0, [get_local(unwound, async_sm.OUT)]))
+        unwound = next
+      }
+      let done = cfg.finish(unwound, extent, Exit.Resume)
       s = State { current: s.current, locals: s.locals, cleanups: s.cleanups, handlers: done.handlers.push((s.cleanups, snapshot, h)), ..done }
       want = Some(h)
     }
@@ -396,7 +420,7 @@ fn contract(cx: Context, initial: State, id: Int, message: String) -> Result[Sta
 
 fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
   let tag = variant(cx, ty, "Err")
-  if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool)) { c.1 }) {
+  if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool)) { c.1 && c.0 >= 0 }) {
     return unwind(cx, initial, depth, false)
   }
   let (start, flag) = cfg.emit(initial, at, Ty.Bool, Op.IsVariant(value, tag.unwrap()))
@@ -405,6 +429,9 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, value: Int,
     let i = s.cleanups.len() - 1
     let (id, err) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
+    if id < 0 {
+      continue
+    }
     if err {
       let extent = site(cx, id)
       let yes = s.blocks.len()
@@ -428,6 +455,9 @@ fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, 
     return Ok(initial)
   }
   let s = normal_exit(cx, initial, 0, at, value, cx.result)?
+  if let Some(co) = cx.co {
+    return coro_leave(cx, co, s, at, value)
+  }
   if cx.posts.is_empty() {
     return Ok(cfg.finish(s, at, Exit.Return(value)))
   }
@@ -747,7 +777,12 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       locals[i] = Binding { value, ..old }
       Ok(State { locals, ..s })
     },
+    Statement.Defer(_) if suspends_in(cx, id) => Err(coro_reject(at, "await in a cleanup")),
     Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err)), ..s }),
+    Statement.Yield => match cx.co {
+      Some(co) => yield_point(cx, co, s, id, c[0]),
+      None => Err(hir.reject(at, "statement")),
+    },
     Statement.Assert if cx.p.table.native_user || cx.p.g.modules.last().unwrap().path == hir.PRELUDE => lower_assert(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
@@ -756,6 +791,21 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
     },
     _ => Err(hir.reject(at, "statement")),
   }
+}
+
+// A cleanup runs while its frame unwinds or is cancelled: it cannot suspend.
+fn suspends_in(cx: Context, root: Int) -> Bool {
+  if let Some(_) = cx.co {} else {
+    return false
+  }
+  for n in async_sm.nodes(cx.arena, root) {
+    if let Syntax.Expr(ExprKind.Unary(op)) = cx.arena[n].kind {
+      if op == "await" {
+        return true
+      }
+    }
+  }
+  false
 }
 
 fn body(cx: Context, initial: State, at: ir.Span, c: Array[Int]) -> Out {
@@ -1080,6 +1130,9 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Strin
 // The mutable bindings a loop assigns in `roots`, carried around it
 // (closures cannot assign outer bindings).
 fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
+  if s.coroutine {
+    return cfg.carried(s)
+  }
   let mut keys: Map[Int, Bool] = Map.new()
   let mut todo = roots
   let mut k = 0
@@ -1273,6 +1326,9 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
   }
   let (next, index) = method(cx, s, receiver, name, "", at)?
   let row = mono.row(cx.p, cx.p.functions[next.jobs[index].source], next.jobs[index].rows, at)?
+  if quiet_row(cx, row) {
+    return Err(coro_reject(at, "Console output of a synchronous call in a task-group child"))
+  }
   emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
 }
 
@@ -1567,6 +1623,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   }
   if let Ok(i) = lookup(cx, s, n) {
     if let Ty.Function(_, _, row) = s.locals[i].ty {
+      if quiet_row(cx, row) {
+        return Err(coro_reject(at, "Console output of a closure in a task-group child"))
+      }
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
   }
@@ -1599,6 +1658,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         } else { args = args.push(inferred(cx, child)?) }
       }
       let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
+      if quiet_console(cx, f) {
+        return Err(coro_reject(at, "Console output of a synchronous call in a task-group child"))
+      }
       return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, jobs[index].rows, at)?))
     }
   }
@@ -1616,9 +1678,16 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let names = ["print", "println", "eprintln"]
   for i in 0..<names.len() {
     if names[i] == n.text && target.is_none() {
-      if vs.len() == 1 && inferred(cx, cx.arena[id].children[0])? == types.Ty.TyNamed("std.octets.Bytes", []) {
-        let (s, text) = dispatch(cx, s, types.Ty.TyNamed("std.octets.Bytes", []), "render", vs, Ty.String, at)?
-        return emit(cx, s, at, ty, Op.Perform(i, [text]))
+      let arg = if vs.len() == 1 { inferred(cx, cx.arena[id].children[0])? } else { types.Ty.TyString }
+      let (s, vs, arg) = if vs.len() == 1 && arg == types.Ty.TyNamed("std.octets.Bytes", []) {
+        let (s, text) = dispatch(cx, s, arg, "render", vs, Ty.String, at)?
+        (s, [text], types.Ty.TyString)
+      } else { (s, vs, arg) }
+      // A quiet coroutine buffers stdout, including `println()`.
+      if let Some(co) = cx.co {
+        if co.quiet && i < 2 && vs.len() <= 1 {
+          return relay(cx, co, s, at, ty, i, vs, arg)
+        }
       }
       return emit(cx, s, at, ty, Op.Perform(i, vs))
     }
@@ -1860,7 +1929,8 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
     let dest = s.blocks.len()
     s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(cond, cfg.plain(dest), cfg.plain(dest + 1)))
     let (end, updated) = decision(cx, State { current: dest, ..s }, tree, yes)?
-    return decision(cx, State { current: dest + 1, locals: initial.locals, ..end }, updated, no)
+    // A guard below may have rebound locals on its own path only.
+    return decision(cx, State { current: dest + 1, locals: s.locals, ..end }, updated, no)
   }
   let (index, args) = match d.ty { Ty.Adt(i, ts) => (i, ts), _ => return Err(hir.reject(at, "pattern")) }
   match cx.p.table.items[index].shape {
@@ -1940,8 +2010,9 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
         s = cfg.block(s, at, ps)
       }
       s = cfg.finish(s, at, Exit.Switch(d.id, cases, fallback))
+      let locals = s.locals
       for (dest, rows) in targets {
-        let (next, updated) = decision(cx, State { current: dest, locals: initial.locals, ..s }, tree, rows)?
+        let (next, updated) = decision(cx, State { current: dest, locals, ..s }, tree, rows)?
         s = next
         tree = updated
       }
@@ -2004,7 +2075,7 @@ fn string_match(cx: Context, initial: State, col: ir.Definition, result: Ty, arm
         let end = cfg.finish(cfg.block(next, span, []), span, Exit.Branch(cond, edge, cfg.plain(no)))
         s = cfg.finish(cfg.block(State { current: no, locals: initial.locals, ..end }, other, []), at, Exit.Jump(cfg.plain(fallback)))
       } else { s = cfg.finish(s, at, Exit.Jump(edge)) }
-      s = State { current: yes, ..s }
+      s = State { current: yes, locals: initial.locals, ..s }
       if bind { s = bind_columns(cx, s, [(a.pattern, ps[0])]) }
     },
     _ => return Err(hir.reject(pat, "string pattern")),
@@ -2071,7 +2142,7 @@ fn choose(cx: Context, initial: State, id: Int, source: Int, arms: Array[ast.Arm
   }
   let col = ir.Definition { id: v, ty, span: site(cx, source) }
   let ids = cfg.carried(start)
-  let carried = if arms.iter().any(fn(a: ast.Arm) { a.guard.is_some() }) { ids } else { [] }
+  let carried = if start.coroutine || arms.iter().any(fn(a: ast.Arm) { a.guard.is_some() }) { ids } else { [] }
   // Preserve the sequential literal path only for flat string matches.
   // Prefixes and guards carrying mutable state need the decision tree.
   if ty == Ty.String && carried.is_empty() && flat_strings(cx, arms) {
@@ -2145,7 +2216,7 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
     }
   } else {
     for i in 0..<s.jobs.len() {
-      if let Some(info) = s.jobs[i].lifted { if info.target == target { index = i;
+      if let Some(info) = s.jobs[i].lifted { if info.target == target && info.id >= 0 { index = i;
         break
       }
       }
@@ -2189,7 +2260,7 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
     locals = locals.push(Binding { key: hir.key(span), ty, mutable: false, value: i + 1 })
     args = args.push(i + 1)
   }
-  let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
+  let start = State { coroutine: false, points: [], groups: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let mut s = cfg.block(start, extent, defs)
   let mut captures: Array[Ty] = []
   for (key, ty, span) in info.captures {
@@ -2197,7 +2268,7 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
     s = State { locals: next.locals.push(Binding { key, ty, mutable: false, value }), ..next }
     captures = captures.push(ty)
   }
-  let child = Context { result, posts: [], ..cx }
+  let child = Context { result, posts: [], co: None, ..cx }
   let (next, v) = if info.target == mono.Target.Tasks {
     let block = cx.arena[body_id]
     if block.children.len() != 1 {
@@ -2231,6 +2302,12 @@ fn lifted(cx: Context, jobs: Array[mono.Job], index: Int, info: mono.Lift) -> Re
   } else {
     match info.target {
       mono.Target.Operation(op) => emit(child, s, at, result, Op.Perform(op, args))?,
+      mono.Target.Function(f) if owns_frame(cx.plan, s.jobs[f]) => {
+        // Task-group workers also used as function items finish in one poll.
+        let frame = frame_ty(cx.p, cx.plan, s.jobs, f)
+        let (s, start) = emit(child, s, at, frame, Op.Variant(async_sm.START, args))?
+        await_now(child, s, at, Task { callee: f, row, frame, start, ty: result, at }, result)?
+      },
       mono.Target.Function(f) => emit(child, s, at, result, Op.Call(ir.Callee.Direct(f), args, row))?,
       _ => expr(child, s, body_id)?,
     }
@@ -2303,6 +2380,16 @@ fn awaited(cx: Context, initial: State, id: Int, child: Int) -> Out {
 
 fn awaited_with(cx: Context, initial: State, id: Int, child: Int, expected: Option[types.Ty]) -> Out {
   let at = site(cx, id)
+  // Only frames suspend. Host operations, Task.all and ordinary async
+  // calls stay direct even inside a coroutine (ADR 0351).
+  if cx.p.table.native_user && resumes_frame(cx, initial, child, at) {
+    match cx.co {
+      Some(co) => return await_coroutine(cx, co, initial, id, child),
+      None => if let Syntax.Expr(ExprKind.Method(_)) = cx.arena[child].kind {
+        return await_method(cx, initial, id, child)
+      },
+    }
+  }
   let call = cx.arena[child]
   let n = match call.kind {
     Syntax.Expr(ExprKind.Call(name)) => name,
@@ -2353,6 +2440,11 @@ fn awaited_with(cx: Context, initial: State, id: Int, child: Int, expected: Opti
       return Err(hir.reject(at, "synchronous await"))
     }
     let (jobs, index) = mono.request(s.jobs, i, f, ts, result, at)?
+    if owns_frame(cx.plan, jobs[index]) {
+      let frame = frame_ty(cx.p, cx.plan, jobs, index)
+      let (s, start) = emit(cx, State { jobs, ..s }, at, frame, Op.Variant(async_sm.START, args))?
+      return await_now(cx, s, at, Task { callee: index, row: mono.row(cx.p, f, jobs[index].rows, at)?, frame, start, ty, at }, ty)
+    }
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), args, mono.row(cx.p, f, jobs[index].rows, at)?))
   }
   for (i, op) in shapes.imports(cx.p.table).iter().enumerate() {
@@ -2361,6 +2453,975 @@ fn awaited_with(cx: Context, initial: State, id: Int, child: Int, expected: Opti
     }
   }
   Err(hir.reject(at, "async operation " + n.text))
+}
+
+// ---- coroutines (ADR 0351) -------------------------------------------------
+//
+// A suspending `async fn` becomes `f(frame, now, quiet) -> $poll[frame]` and
+// a `generator fn` returns an iterator whose `next` closure resumes a frame
+// (see async_sm). Every binding is carried through joins while a coroutine
+// body is lowered (`State.coroutine`), so resume edges rebind all of them;
+// `async_sm.repair` then threads expression temporaries live across a
+// suspension through the frame, and `async_sm.prune` keeps only the values a
+// later use, cleanup or cancellation needs.
+
+// Lifted markers: main's poll function and a generator's next closure.
+const POLL: Int = -3
+const NEXT: Int = -2
+// Hidden binding keys besides `async_sm.OUT`.
+const CHILD: Int = -4
+const DEADLINE: Int = -5
+const WAKE: Int = -6
+const HEAD: Int = -7
+const POLLING: Int = -8
+
+struct Gen { item: Ty, iter: Ty, option: Ty, pair: Ty, next: Ty, back: Ty, job: Int }
+
+struct Coro {
+  frame: Ty,
+  poll: Ty,
+  quiet: Bool,
+  now: Int,
+  flag: Int,
+  blank: Int,
+  cancel: Int,
+  never: Int,
+  gen: Option[Gen],
+  // `gen` is None: an async frame rather than a generator.
+  asynchronous: Bool,
+  names: Map[Int, String],
+}
+
+fn owns_frame(plan: async_sm.Plan, j: mono.Job) -> Bool {
+  j.declaration.is_none() && j.lifted.is_none() && j.source >= 0 && async_sm.is_coroutine(plan, j.source)
+}
+
+fn frame_ty(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], owner: Int) -> Ty {
+  let mut rank = 0
+  for i in 0..<owner {
+    if owns_frame(plan, jobs[i]) { rank += 1 }
+  }
+  Ty.Adt(p.table.items.len() + 1 + rank, [])
+}
+
+fn poll_ty(p: hir.Package, frame: Ty) -> Ty { Ty.Adt(p.table.items.len(), [frame]) }
+
+fn poll_adt(p: hir.Package) -> ir.Adt {
+  let at = ir.synthetic()
+  let fields = [
+    ir.Field { item: ir.Named { name: "state", span: at }, ty: Ty.Param(0) },
+    ir.Field { item: ir.Named { name: "wake", span: at }, ty: Ty.Int },
+    ir.Field { item: ir.Named { name: "out", span: at }, ty: Ty.String },
+  ]
+  ir.Adt { module_id: 0, item: ir.Named { name: "$poll", span: at }, params: [ir.Named { name: "S", span: at }], shape: ir.Shape.Record(fields) }
+}
+
+// Native code raises SHK-R012 only with a recorded message.
+fn coro_trap(cx: Context, s: State, at: ir.Span, message: String) -> Result[State, Problem] {
+  let (s, text) = cfg.emit(s, at, Ty.String, Op.Text("SHK-R012 " + message))
+  let (s, _) = emit(cx, s, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
+  Ok(cfg.finish(s, at, Exit.Trap("SHK-R012", "computed")))
+}
+
+fn coro_reject(at: ir.Span, what: String) -> Problem { hir.reject(at, what + " in a Native coroutine") }
+
+fn find_local(s: State, key: Int) -> Int {
+  let mut i = s.locals.len()
+  while i > 0 {
+    i -= 1
+    if s.locals[i].key == key {
+      return i
+    }
+  }
+  -1
+}
+
+fn get_local(s: State, key: Int) -> Int { s.locals[find_local(s, key)].value }
+
+fn set_local(s: State, key: Int, value: Int) -> State {
+  let i = find_local(s, key)
+  let mut locals = s.locals
+  locals[i] = Binding { value, ..locals[i] }
+  State { locals, ..s }
+}
+
+fn hide(s: State, key: Int, ty: Ty, value: Int) -> State {
+  State { locals: s.locals.push(Binding { key, ty, mutable: true, value }), ..s }
+}
+
+// Runs `yes` or `no` on a fresh block each and joins the bindings again.
+// A two-way branch built in line: `open_arm` enters the then-arm,
+// `else_arm` closes it and enters the else-arm, and `join_arms` merges both.
+// Each arm starts with the locals and cleanups of the branch point. Plain
+// calls instead of arm closures keep the compiler's own instance count low.
+struct Arms { locals: Array[Binding], cleanups: Array[(Int, Bool)], ids: Array[Int], first: Int, dest: Int, live: Bool }
+
+fn open_arm(s: State, at: ir.Span, cond: Int) -> (State, Arms) {
+  let ids = cfg.carried(s)
+  let first = s.blocks.len()
+  let entry = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(cond, cfg.plain(first), cfg.plain(first + 1)))
+  (State { current: first, ..entry }, Arms { locals: s.locals, cleanups: s.cleanups, ids, first, dest: -1, live: false })
+}
+
+fn else_arm(a: State, at: ir.Span, arms: Arms) -> (State, Arms) {
+  let dest = a.blocks.len()
+  let joined = cfg.join(State { locals: arms.locals, ..a }, at, None, arms.ids)
+  let after = if a.current >= 0 { cfg.finish(State { current: a.current, locals: a.locals, ..joined }, at, Exit.Jump(cfg.edge(a, dest, [], arms.ids))) } else { joined }
+  (State { current: arms.first + 1, locals: arms.locals, cleanups: arms.cleanups, ..after }, Arms { dest, live: a.current >= 0, ..arms })
+}
+
+fn join_arms(b: State, at: ir.Span, arms: Arms) -> State {
+  let end = if b.current >= 0 { cfg.finish(b, at, Exit.Jump(cfg.edge(b, arms.dest, [], arms.ids))) } else { b }
+  if !arms.live && b.current < 0 {
+    return cfg.finish(State { current: arms.dest, ..end }, at, Exit.Unreachable)
+  }
+  cfg.enter(State { cleanups: arms.cleanups, ..end }, arms.dest, arms.ids, 0)
+}
+
+// Close a then-arm whose else-arm does nothing.
+fn close_arm(a: State, at: ir.Span, arms: Arms) -> State {
+  let (b, arms) = else_arm(a, at, arms)
+  join_arms(b, at, arms)
+}
+
+fn int_value(s: State, at: ir.Span, x: Int) -> (State, Int) { cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(x))) }
+
+// Saved bindings: every binding except the output relayed by this poll.
+fn saved(s: State) -> Array[Int] {
+  let mut ids: Array[Int] = []
+  for i in cfg.carried(s) {
+    if s.locals[i].key != async_sm.OUT { ids = ids.push(i) }
+  }
+  ids
+}
+
+fn poll_return(cx: Context, co: Coro, s: State, at: ir.Span, state: Int, wake: Int) -> Result[State, Problem] {
+  let out = get_local(s, async_sm.OUT)
+  let (s, r) = emit(cx, s, at, co.poll, Op.Record([(0, state), (1, wake), (2, out)]))?
+  Ok(cfg.finish(s, at, Exit.Return(r)))
+}
+
+fn gone(cx: Context, co: Coro, s: State, at: ir.Span) -> Result[State, Problem] {
+  let (s, v) = emit(cx, s, at, co.frame, Op.Variant(async_sm.GONE, []))?
+  poll_return(cx, co, s, at, v, co.never)
+}
+
+// Cancellation consumes the frame: run every registered cleanup, then Gone.
+fn cancelled(cx: Context, co: Coro, s: State, at: ir.Span) -> Result[State, Problem] {
+  let s = unwind(cx, s, 0, true)?
+  if s.current < 0 {
+    return Ok(s)
+  }
+  gone(cx, co, s, at)
+}
+
+fn is_cancel(co: Coro, s: State, at: ir.Span) -> (State, Int) { cfg.emit(s, at, Ty.Bool, Op.Compare("eq", co.now, co.cancel)) }
+
+// Pack the saved bindings as state `k` and return pending.
+fn suspend(cx: Context, co: Coro, s: State, at: ir.Span, k: Int, wake: Int) -> Result[State, Problem] {
+  let mut vs: Array[Int] = []
+  for i in saved(s) { vs = vs.push(s.locals[i].value) }
+  let (s, packed) = emit(cx, s, at, co.frame, Op.Variant(async_sm.FIRST + k, vs))?
+  poll_return(cx, co, s, at, packed, wake)
+}
+
+fn label(co: Coro, b: Binding) -> String {
+  match b.key {
+    -4 => "$task",
+    -5 => "$deadline",
+    -6 => "$wake",
+    -7 => "$head",
+    -8 => "$polling",
+    _ if b.key <= async_sm.GROUP => if (async_sm.GROUP - b.key) % 2 == 0 { "$task" + ((async_sm.GROUP - b.key) / 2).to_string() } else { "$buffer" + ((async_sm.GROUP - b.key) / 2).to_string() },
+    _ => co.names.get(b.key).unwrap_or("$" + b.key.to_string()),
+  }
+}
+
+// The resume block of state `k`: the saved bindings are its payload; an
+// async frame also receives the fresh output buffer as an edge argument.
+fn resume(co: Coro, s: State, at: ir.Span) -> State {
+  let ids = saved(s)
+  let mut ps: Array[ir.Definition] = []
+  let mut names: Array[String] = []
+  for i in ids {
+    ps = ps.push(ir.Definition { id: s.next + ps.len(), ty: s.locals[i].ty, span: at })
+    names = names.push(label(co, s.locals[i]))
+  }
+  let payload = ps.len()
+  if co.asynchronous { ps = ps.push(ir.Definition { id: s.next + ps.len(), ty: Ty.String, span: at }) }
+  let r = s.blocks.len()
+  let s = cfg.block(s, at, ps)
+  let mut locals = s.locals
+  for j in 0..<ids.len() { locals[ids[j]] = Binding { value: ps[j].id, ..locals[ids[j]] } }
+  if co.asynchronous {
+    let o = find_local(s, async_sm.OUT)
+    locals[o] = Binding { value: ps[payload].id, ..locals[o] }
+  }
+  let point = cfg.Point { block: r, payload, span: at, names }
+  State { current: r, locals, points: s.points.push(point), handlers: [], ..s }
+}
+
+fn pop_locals(s: State, n: Int) -> State { State { locals: s.locals[0..<s.locals.len() - n], ..s } }
+
+// Poll `child` once with `now` and `quiet`; append its output to `into`.
+fn poll_child(cx: Context, s: State, at: ir.Span, callee: Int, row: ir.Effects, child: Int, frame: Ty, now: Int, quiet: Int, into: Int) -> Result[(State, Int, Int), Problem] {
+  let (s, r) = emit(cx, s, at, poll_ty(cx.p, frame), Op.Call(ir.Callee.Direct(callee), [child, now, quiet], row))?
+  let (s, c) = cfg.emit(s, at, frame, Op.Field(r, 0))
+  let (s, w) = cfg.emit(s, at, Ty.Int, Op.Field(r, 1))
+  let (s, o) = cfg.emit(s, at, Ty.String, Op.Field(r, 2))
+  if into == async_sm.OUT {
+    // A frame polled with quiet 0 writes its output itself.
+    let co = match cx.co { Some(co) => co, None => return Err(coro_reject(at, "poll")) }
+    return Ok((if co.quiet { append_out(cx, s, at, o)? } else { s }, c, w))
+  }
+  let (s, joined) = emit(cx, s, at, Ty.String, Op.Concat(get_local(s, into), o))?
+  Ok((set_local(s, into, joined), c, w))
+}
+
+// Relay text: return it to the poller while this frame is quiet, else
+// write it now so it stays ordered with this frame's own output.
+fn append_out(cx: Context, s: State, at: ir.Span, text: Int) -> Result[State, Problem] {
+  let co = match cx.co { Some(co) => co, None => return Err(coro_reject(at, "output")) }
+  // Without Console no child can write, so every buffer stays empty.
+  if !cx.p.functions[cx.source].row.labels.contains("Console") {
+    return Ok(s)
+  }
+  if !co.quiet {
+    let (s, _) = emit(cx, s, at, Ty.Unit, Op.Perform(0, [text]))?
+    return Ok(s)
+  }
+  let (s, zero) = int_value(s, at, 0)
+  let (s, quiet) = cfg.emit(s, at, Ty.Bool, Op.Compare("ne", co.flag, zero))
+  let (x, arms) = open_arm(s, at, quiet)
+  let (x, joined) = emit(cx, x, at, Ty.String, Op.Concat(get_local(x, async_sm.OUT), text))?
+  let (x, arms) = else_arm(set_local(x, async_sm.OUT, joined), at, arms)
+  let (x, _) = emit(cx, x, at, Ty.Unit, Op.Perform(0, [text]))?
+  Ok(join_arms(x, at, arms))
+}
+
+// The payload of a frame known to be Done.
+fn done_value(cx: Context, s: State, at: ir.Span, frame: Ty, ty: Ty, v: Int) -> Out {
+  let ids = cfg.carried(s)
+  let dest = s.blocks.len()
+  let s = cfg.join(s, at, Some(ty), ids)
+  let bad = s.blocks.len()
+  let s = cfg.block(s, at, [])
+  let s = cfg.finish(s, at, Exit.Switch(v, [ir.SwitchCase { variant: async_sm.DONE, edge: cfg.edge(s, dest, [], ids) }], Some(cfg.plain(bad))))
+  let s = cfg.finish(State { current: bad, ..s }, at, Exit.Unreachable)
+  Ok((cfg.enter(s, dest, ids, 1), s.blocks[dest].params[0].id))
+}
+
+struct Task { callee: Int, row: ir.Effects, frame: Ty, start: Int, ty: Ty, at: ir.Span }
+
+// Evaluate the arguments of a task call once and build its Start frame.
+struct Call { index: Int, f: resolve.FnSig, vs: Array[Int], ty: Ty }
+
+// Evaluate the arguments of a task call once and request its instance.
+// `expected` is the task's result type when the await site determines it.
+fn task_call(cx: Context, initial: State, id: Int, expected: Option[types.Ty]) -> Result[(State, Call), Problem] {
+  let at = site(cx, id)
+  let node = cx.arena[id]
+  if let Syntax.Expr(ExprKind.Call(n)) = node.kind {
+    if async_sm.TASKS.contains(n.text) || n.text == "Task.all" {
+      return Err(coro_reject(at, "nested task combinator"))
+    }
+  }
+  let mut s = initial
+  let mut vs: Array[Int] = []
+  let mut ts: Array[types.Ty] = []
+  for arg in async_sm.values(cx.arena, id) {
+    let (next, v) = expr(cx, s, arg)?
+    if next.current < 0 {
+      return Err(coro_reject(at, "diverging task argument"))
+    }
+    s = next
+    vs = vs.push(v)
+    ts = ts.push(inferred(cx, arg)?)
+  }
+  // Task-position calls record the declared result, not the instance.
+  let recorded = match expected {
+    Some(t) => Some(t),
+    None => match cx.p.types.get(hir.key(at)) { Some(t) => Some(types.substitute(t, cx.names, cx.args)), None => None },
+  }
+  let (s, index, f) = match node.kind {
+    Syntax.Expr(ExprKind.Call(n)) => {
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      let mut found: Option[Int] = None
+      for i in 0..<cx.p.roots {
+        if target == Some(resolve.packed(cx.p.functions[i].decl)) { found = Some(i) }
+      }
+      let source = match found { Some(i) => i, None => return Err(coro_reject(at, "task " + n.text)) }
+      let f = cx.p.functions[source]
+      let result = recorded.unwrap_or(f.result)
+      let (jobs, index) = mono.request(s.jobs, source, f, ts, result, at)?
+      (State { jobs, ..s }, index, f)
+    },
+    Syntax.Expr(ExprKind.Method(n)) => {
+      let receiver = ts[0]
+      if let Ty.Dyn(_, _) = mono.close(cx.p, receiver, at)? {
+        return Err(coro_reject(at, "dynamic async method"))
+      }
+      let (next, index) = method(cx, s, receiver, n.text, "", at)?
+      (next, index, cx.p.functions[next.jobs[index].source])
+    },
+    _ => return Err(coro_reject(at, "task expression")),
+  }
+  if !f.asynchronous {
+    return Err(hir.reject(at, "synchronous await"))
+  }
+  let ty = mono.close(cx.p, types.substitute(f.result, mono.parameters(f), s.jobs[index].args), at)?
+  Ok((s, Call { index, f, vs, ty }))
+}
+
+// A task child of a combinator always has a frame.
+fn task(cx: Context, initial: State, id: Int, expected: Option[types.Ty]) -> Result[(State, Task), Problem] {
+  let at = site(cx, id)
+  let (s, c) = task_call(cx, initial, id, expected)?
+  if !owns_frame(cx.plan, s.jobs[c.index]) {
+    return Err(coro_reject(at, "task without a frame"))
+  }
+  let frame = frame_ty(cx.p, cx.plan, s.jobs, c.index)
+  let (s, start) = emit(cx, s, at, frame, Op.Variant(async_sm.START, c.vs))?
+  Ok((s, Task { callee: c.index, row: mono.row(cx.p, c.f, s.jobs[c.index].rows, at)?, frame, start, ty: c.ty, at }))
+}
+
+// The result type of task `i` of a combinator with result type `t`.
+fn member(kind: String, t: types.Ty, i: Int) -> Option[types.Ty] {
+  let parts = types.parts(t)
+  match kind {
+    "Task.timeout" | "Task.join" => parts.get(0),
+    "Task.select" => parts.get(1),
+    "Task.zip" => parts.get(i),
+    _ => None,
+  }
+}
+
+// `await f(x)` of a frame callee from a coroutine: poll until Done.
+fn await_frame(cx: Context, co: Coro, initial: State, at: ir.Span, t: Task, result: Ty) -> Out {
+  let k = initial.points.len()
+  let s = hide(initial, CHILD, t.frame, t.start)
+  let ids = cfg.carried(s)
+  let head = s.blocks.len()
+  let s = cfg.join(s, at, None, ids)
+  let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, head, [], ids)))
+  let s = cfg.enter(s, head, ids, 0)
+  let (s, c, w) = poll_child(cx, s, at, t.callee, t.row, get_local(s, CHILD), t.frame, co.now, co.flag, async_sm.OUT)?
+  let s = set_local(s, CHILD, c)
+  let done = s.blocks.len()
+  let s = cfg.join(s, at, Some(result), ids)
+  let pending = s.blocks.len()
+  let s = cfg.block(s, at, [])
+  let s = cfg.finish(s, at, Exit.Switch(c, [ir.SwitchCase { variant: async_sm.DONE, edge: cfg.edge(s, done, [], ids) }], Some(cfg.plain(pending))))
+  let after = s.locals
+  let s = suspend(cx, co, State { current: pending, ..s }, at, k, w)?
+  let s = resume(co, s, at)
+  let (s, stop) = is_cancel(co, s, at)
+  let (x, arms) = open_arm(s, at, stop)
+  let (x, _, _) = poll_child(cx, x, at, t.callee, t.row, get_local(x, CHILD), t.frame, co.cancel, co.flag, async_sm.OUT)?
+  let (x, arms) = else_arm(cancelled(cx, co, x, at)?, at, arms)
+  let s = join_arms(cfg.finish(x, at, Exit.Jump(cfg.edge(x, head, [], ids))), at, arms)
+  let s = State { locals: after, ..s }
+  let s = cfg.enter(s, done, ids, 1)
+  Ok((pop_locals(s, 1), s.blocks[done].params[0].id))
+}
+
+// A frame callee awaited outside a coroutine never suspends: poll once.
+fn await_now(cx: Context, s: State, at: ir.Span, t: Task, result: Ty) -> Out {
+  let (s, zero) = int_value(s, at, 0)
+  let (s, r) = emit(cx, s, at, poll_ty(cx.p, t.frame), Op.Call(ir.Callee.Direct(t.callee), [t.start, zero, zero], t.row))?
+  let (s, c) = cfg.emit(s, at, t.frame, Op.Field(r, 0))
+  let ids = cfg.carried(s)
+  let done = s.blocks.len()
+  let s = cfg.join(s, at, Some(result), ids)
+  let bad = s.blocks.len()
+  let s = cfg.block(s, at, [])
+  let s = cfg.finish(s, at, Exit.Switch(c, [ir.SwitchCase { variant: async_sm.DONE, edge: cfg.edge(s, done, [], ids) }], Some(cfg.plain(bad))))
+  let failed = protect(cx, State { current: bad, ..s }, at)?
+  let s = coro_trap(cx, failed, at, "task suspended in a synchronous caller")?
+  Ok((cfg.enter(s, done, ids, 1), s.blocks[done].params[0].id))
+}
+
+fn sleep_await(cx: Context, co: Coro, initial: State, at: ir.Span, ms: Int) -> Out {
+  let k = initial.points.len()
+  let (s, d) = emit(cx, initial, at, Ty.Int, Op.CheckedAdd(co.now, ms))?
+  let s = hide(s, DEADLINE, Ty.Int, d)
+  let s = suspend(cx, co, s, at, k, d)?
+  let s = resume(co, s, at)
+  let (s, stop) = is_cancel(co, s, at)
+  let (x, arms) = open_arm(s, at, stop)
+  let (x, arms) = else_arm(cancelled(cx, co, x, at)?, at, arms)
+  let (x, early) = cfg.emit(x, at, Ty.Bool, Op.Compare("lt", co.now, get_local(x, DEADLINE)))
+  let (y, inner) = open_arm(x, at, early)
+  let x = close_arm(suspend(cx, co, y, at, k, get_local(y, DEADLINE))?, at, inner)
+  unit_value(pop_locals(join_arms(x, at, arms), 1), at)
+}
+
+fn timeout_await(cx: Context, co: Coro, initial: State, at: ir.Span, ms: Int, child: Int, result: Ty, outer: types.Ty) -> Out {
+  let ids0 = cfg.carried(initial)
+  let dest = initial.blocks.len()
+  let s = cfg.join(initial, at, Some(result), ids0)
+  let (s, zero) = int_value(s, at, 0)
+  let (s, expired) = cfg.emit(s, at, Ty.Bool, Op.Compare("le", ms, zero))
+  // Expired: Err("timeout") without starting the child.
+  let (x, expiry) = open_arm(s, at, expired)
+  let (x, text) = cfg.emit(x, at, Ty.String, Op.Text("timeout"))
+  let (x, err) = emit(cx, x, at, result, Op.Variant(1, [text]))?
+  let (x, expiry) = else_arm(cfg.finish(x, at, Exit.Jump(cfg.edge(x, dest, [err], ids0))), at, expiry)
+  let (x, t) = task(cx, x, child, member("Task.timeout", outer, 0))?
+  let (x, d) = emit(cx, x, at, Ty.Int, Op.CheckedAdd(co.now, ms))?
+  let x = hide(hide(x, CHILD, t.frame, t.start), DEADLINE, Ty.Int, d)
+  let ids = cfg.carried(x)
+  let head = x.blocks.len()
+  let x = cfg.join(x, at, None, ids)
+  let x = cfg.finish(x, at, Exit.Jump(cfg.edge(x, head, [], ids)))
+  let x = cfg.enter(x, head, ids, 0)
+  // Late: cancel the child, then Err("timeout").
+  let (x, late) = cfg.emit(x, at, Ty.Bool, Op.Compare("ge", co.now, get_local(x, DEADLINE)))
+  let (y, deadline) = open_arm(x, at, late)
+  let (y, _, _) = poll_child(cx, y, at, t.callee, t.row, get_local(y, CHILD), t.frame, co.cancel, co.flag, async_sm.OUT)?
+  let y = pop_locals(y, 2)
+  let (y, text) = cfg.emit(y, at, Ty.String, Op.Text("timeout"))
+  let (y, err) = emit(cx, y, at, result, Op.Variant(1, [text]))?
+  let (y, deadline) = else_arm(cfg.finish(y, at, Exit.Jump(cfg.edge(y, dest, [err], ids0))), at, deadline)
+  let (y, c, w) = poll_child(cx, y, at, t.callee, t.row, get_local(y, CHILD), t.frame, co.now, co.flag, async_sm.OUT)?
+  let y = set_local(y, CHILD, c)
+  // Done: Ok(value).
+  let (y, finished) = cfg.emit(y, at, Ty.Bool, Op.IsVariant(c, async_sm.DONE))
+  let (z, done) = open_arm(y, at, finished)
+  let (z, v) = done_value(cx, z, at, t.frame, t.ty, c)?
+  let (z, ok) = emit(cx, z, at, result, Op.Variant(0, [v]))?
+  let z = pop_locals(z, 2)
+  let (z, done) = else_arm(cfg.finish(z, at, Exit.Jump(cfg.edge(z, dest, [ok], ids0))), at, done)
+  // Pending: wake at the child's wake or the deadline, whichever is sooner.
+  let (z, sooner) = cfg.emit(z, at, Ty.Bool, Op.Compare("lt", w, get_local(z, DEADLINE)))
+  let z = hide(z, WAKE, Ty.Int, get_local(z, DEADLINE))
+  let (q, earlier) = open_arm(z, at, sooner)
+  let z = close_arm(set_local(q, WAKE, w), at, earlier)
+  let wake = get_local(z, WAKE)
+  // The child's arguments may have suspended: number this state after them.
+  let k = z.points.len()
+  let z = suspend(cx, co, pop_locals(z, 1), at, k, wake)?
+  let z = resume(co, z, at)
+  let (z, stop) = is_cancel(co, z, at)
+  let (q, cancel) = open_arm(z, at, stop)
+  let (q, _, _) = poll_child(cx, q, at, t.callee, t.row, get_local(q, CHILD), t.frame, co.cancel, co.flag, async_sm.OUT)?
+  let (q, cancel) = else_arm(cancelled(cx, co, q, at)?, at, cancel)
+  let z = join_arms(cfg.finish(q, at, Exit.Jump(cfg.edge(q, head, [], ids))), at, cancel)
+  let y = join_arms(z, at, done)
+  let x = join_arms(y, at, deadline)
+  let s = join_arms(x, at, expiry)
+  Ok((cfg.enter(State { locals: initial.locals, ..s }, dest, ids0, 1), s.blocks[dest].params[0].id))
+}
+
+fn task_key(i: Int) -> Int { async_sm.GROUP - 2 * i }
+fn buffer_key(i: Int) -> Int { async_sm.GROUP - 2 * i - 1 }
+
+// The quiet flag of child i: nonzero unless the parent streams and i is the head.
+fn child_flag(co: Coro, s: State, at: ir.Span, i: Int) -> (State, Int) {
+  let (s, n) = int_value(s, at, i)
+  let (s, x) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_xor", [get_local(s, HEAD), n]))
+  cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_or", [co.flag, x]))
+}
+
+// Cancel every unfinished child in argument order, then relay all buffers.
+// The failed child, if any, is `$polling`; it already unwound itself.
+fn cancel_children(cx: Context, co: Coro, initial: State, at: ir.Span, ts: Array[(Int, ir.Effects, Ty)]) -> Result[State, Problem] {
+  let mut s = initial
+  for i in 0..<ts.len() {
+    let (callee, row, frame) = ts[i]
+    let (x, finished) = cfg.emit(s, at, Ty.Bool, Op.IsVariant(get_local(s, task_key(i)), async_sm.DONE))
+    let (x, running) = cfg.emit(x, at, Ty.Bool, Op.Not(finished))
+    let (y, live) = open_arm(x, at, running)
+    let (y, n) = int_value(y, at, i)
+    let (y, other) = cfg.emit(y, at, Ty.Bool, Op.Compare("ne", get_local(y, POLLING), n))
+    let (y, unpolled) = open_arm(y, at, other)
+    let (y, q) = child_flag(co, y, at, i)
+    let (y, c, _) = poll_child(cx, y, at, callee, row, get_local(y, task_key(i)), frame, co.cancel, q, buffer_key(i))?
+    let y = close_arm(set_local(y, task_key(i), c), at, unpolled)
+    s = close_arm(y, at, live)
+  }
+  for i in 0..<ts.len() {
+    s = append_out(cx, s, at, get_local(s, buffer_key(i)))?
+    s = set_local(s, buffer_key(i), co.blank)
+  }
+  Ok(s)
+}
+
+// `Task.join`, `Task.zip` and `Task.select`: children run in one frame. A
+// child's output streams while it is the head and is buffered otherwise, so
+// the relayed output equals running the children in argument order.
+fn group_await(cx: Context, co: Coro, initial: State, at: ir.Span, kind: String, children: Array[Int], result: Ty, outer: types.Ty) -> Out {
+  if children.len() < 2 || children.len() > 32 {
+    return Err(hir.reject(at, "task group size"))
+  }
+  let mut s = initial
+  let mut ts: Array[Task] = []
+  for j in 0..<children.len() {
+    let (next, t) = task(cx, s, children[j], member(kind, outer, j))?
+    s = next
+    ts = ts.push(t)
+  }
+  let ids0 = cfg.carried(s)
+  let base = s.locals.len()
+  for i in 0..<ts.len() { s = hide(hide(s, task_key(i), ts[i].frame, ts[i].start), buffer_key(i), Ty.String, co.blank) }
+  let (s1, zero) = int_value(s, at, 0)
+  s = hide(hide(s1, HEAD, Ty.Int, zero), POLLING, Ty.Int, co.cancel)
+  let mut tasks: Array[(Int, ir.Effects, Ty)] = []
+  for t in ts { tasks = tasks.push((t.callee, t.row, t.frame)) }
+  s = State { groups: s.groups.push(cfg.Group { span: at, tasks }), cleanups: s.cleanups.push((-1 - s.groups.len(), true)), ..s }
+  let dest = s.blocks.len()
+  let s2 = cfg.join(s, at, Some(result), ids0)
+  let ids = cfg.carried(s2)
+  let head = s2.blocks.len()
+  let s3 = cfg.join(s2, at, None, ids)
+  let s4 = cfg.finish(s3, at, Exit.Jump(cfg.edge(s3, head, [], ids)))
+  s = hide(cfg.enter(s4, head, ids, 0), WAKE, Ty.Int, co.never)
+  let count = ts.len()
+  for i in 0..<count {
+    let t = ts[i]
+    let (x, finished) = cfg.emit(s, at, Ty.Bool, Op.IsVariant(get_local(s, task_key(i)), async_sm.DONE))
+    let (x, running) = cfg.emit(x, at, Ty.Bool, Op.Not(finished))
+    let (y, live) = open_arm(x, at, running)
+    let (y, q) = child_flag(co, y, at, i)
+    let (y, n) = int_value(y, at, i)
+    let y = set_local(y, POLLING, n)
+    let (y, c, w) = poll_child(cx, y, at, t.callee, t.row, get_local(y, task_key(i)), t.frame, co.now, q, buffer_key(i))?
+    let y = set_local(set_local(y, task_key(i), c), POLLING, co.cancel)
+    let (y, sooner) = cfg.emit(y, at, Ty.Bool, Op.Compare("lt", w, get_local(y, WAKE)))
+    let (z, earlier) = open_arm(y, at, sooner)
+    let y = close_arm(set_local(z, WAKE, w), at, earlier)
+    let y = if kind != "Task.select" { y } else {
+      let (y, won) = cfg.emit(y, at, Ty.Bool, Op.IsVariant(c, async_sm.DONE))
+      let (z, winner) = open_arm(y, at, won)
+      // Leave the group before cancelling the losers: a trap in a loser's
+      // cleanup must not cancel the same frames again.
+      let z = cancel_children(cx, co, State { cleanups: initial.cleanups, ..z }, at, tasks)?
+      let (z, v) = done_value(cx, z, at, t.frame, t.ty, get_local(z, task_key(i)))?
+      let (z, n) = int_value(z, at, i)
+      let (z, pair) = emit(cx, z, at, result, Op.Record([(0, n), (1, v)]))?
+      let z = State { cleanups: initial.cleanups, ..pop_locals(z, z.locals.len() - base) }
+      close_arm(cfg.finish(z, at, Exit.Jump(cfg.edge(z, dest, [pair], ids0))), at, winner)
+    }
+    s = close_arm(y, at, live)
+  }
+  if kind != "Task.select" {
+    // Relay the head's buffer; a finished head passes the turn on.
+    for i in 0..<count {
+      let (x, n) = int_value(s, at, i)
+      let (x, turn) = cfg.emit(x, at, Ty.Bool, Op.Compare("eq", get_local(x, HEAD), n))
+      let (y, current) = open_arm(x, at, turn)
+      let y = append_out(cx, y, at, get_local(y, buffer_key(i)))?
+      let y = set_local(y, buffer_key(i), co.blank)
+      let (y, finished) = cfg.emit(y, at, Ty.Bool, Op.IsVariant(get_local(y, task_key(i)), async_sm.DONE))
+      let (z, passed) = open_arm(y, at, finished)
+      let (z, m) = int_value(z, at, i + 1)
+      let y = close_arm(set_local(z, HEAD, m), at, passed)
+      s = close_arm(y, at, current)
+    }
+    let (x, n) = int_value(s, at, count)
+    let (x, all) = cfg.emit(x, at, Ty.Bool, Op.Compare("eq", get_local(x, HEAD), n))
+    let (y, complete) = open_arm(x, at, all)
+    let mut z = y
+    let mut vs: Array[Int] = []
+    for i in 0..<count {
+      let (next, v) = done_value(cx, z, at, ts[i].frame, ts[i].ty, get_local(z, task_key(i)))?
+      z = next
+      vs = vs.push(v)
+    }
+    let op = if kind == "Task.join" { Op.Array(vs) } else {
+      let mut fields: Array[(Int, Int)] = []
+      for i in 0..<count { fields = fields.push((i, vs[i])) }
+      Op.Record(fields)
+    }
+    let (z, value) = emit(cx, z, at, result, op)?
+    let z = State { cleanups: initial.cleanups, ..pop_locals(z, z.locals.len() - base) }
+    s = close_arm(cfg.finish(z, at, Exit.Jump(cfg.edge(z, dest, [value], ids0))), at, complete)
+  }
+  let wake = get_local(s, WAKE)
+  // The children's arguments may have suspended: number this state after them.
+  let k = s.points.len()
+  s = suspend(cx, co, pop_locals(s, 1), at, k, wake)?
+  // No child is being polled at a suspension, and select streams only its
+  // first child: neither needs a saved field.
+  s = set_local(resume(co, s, at), POLLING, co.cancel)
+  if kind == "Task.select" {
+    let (x, zero) = int_value(s, at, 0)
+    s = set_local(x, HEAD, zero)
+  }
+  let (x, stop) = is_cancel(co, s, at)
+  let (y, cancel) = open_arm(x, at, stop)
+  let (y, cancel) = else_arm(cancelled(cx, co, y, at)?, at, cancel)
+  s = join_arms(cfg.finish(y, at, Exit.Jump(cfg.edge(y, head, [], ids))), at, cancel)
+  let s = cfg.enter(State { locals: initial.locals, cleanups: initial.cleanups, ..s }, dest, ids0, 1)
+  Ok((s, s.blocks[dest].params[0].id))
+}
+
+fn await_coroutine(cx: Context, co: Coro, initial: State, id: Int, child: Int) -> Out {
+  let at = site(cx, id)
+  if !co.asynchronous {
+    return Err(coro_reject(at, "await"))
+  }
+  let outer = inferred(cx, id)?
+  let ty = mono.close(cx.p, outer, at)?
+  if let Syntax.Expr(ExprKind.Call(n)) = cx.arena[child].kind {
+    if async_sm.TASKS.contains(n.text) {
+      let args = async_sm.values(cx.arena, child)
+      if n.text == "Task.sleep" {
+        let (s, ms) = expr(cx, initial, args[0])?
+        return sleep_await(cx, co, s, at, ms)
+      }
+      if n.text == "Task.timeout" {
+        let (s, ms) = expr(cx, initial, args[0])?
+        return timeout_await(cx, co, s, at, ms, args[1], ty, outer)
+      }
+      return group_await(cx, co, initial, at, n.text, async_sm.tasks(cx.arena, child, n.text), ty, outer)
+    }
+  }
+  let (s, c) = task_call(cx, initial, child, Some(outer))?
+  if !owns_frame(cx.plan, s.jobs[c.index]) {
+    return emit(cx, s, at, ty, Op.Call(ir.Callee.Direct(c.index), c.vs, mono.row(cx.p, c.f, s.jobs[c.index].rows, at)?))
+  }
+  let frame = frame_ty(cx.p, cx.plan, s.jobs, c.index)
+  let (s, start) = emit(cx, s, at, frame, Op.Variant(async_sm.START, c.vs))?
+  await_frame(cx, co, s, at, Task { callee: c.index, row: mono.row(cx.p, c.f, s.jobs[c.index].rows, at)?, frame, start, ty: c.ty, at }, ty)
+}
+
+// Console output of a coroutine that may run as a buffered task-group child.
+fn relay(cx: Context, co: Coro, s: State, at: ir.Span, ty: Ty, i: Int, vs: Array[Int], arg: types.Ty) -> Out {
+  let (s, raw) = if vs.is_empty() { cfg.emit(s, at, Ty.String, Op.Text("")) } else if arg == types.Ty.TyString { (s, vs[0]) } else { emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", vs))? }
+  let (s, text) = if i == 1 {
+    let (s, nl) = cfg.emit(s, at, Ty.String, Op.Text("\n"))
+    emit(cx, s, at, Ty.String, Op.Concat(raw, nl))?
+  } else { (s, raw) }
+  let (s, zero) = int_value(s, at, 0)
+  let (s, quiet) = cfg.emit(s, at, Ty.Bool, Op.Compare("ne", co.flag, zero))
+  let (x, arms) = open_arm(s, at, quiet)
+  let (x, joined) = emit(cx, x, at, Ty.String, Op.Concat(get_local(x, async_sm.OUT), text))?
+  let (x, arms) = else_arm(set_local(x, async_sm.OUT, joined), at, arms)
+  let (x, _) = emit(cx, x, at, ty, Op.Perform(i, vs))?
+  unit_value(join_arms(x, at, arms), at)
+}
+
+fn mk_iter(cx: Context, g: Gen, s: State, at: ir.Span, frame: Int) -> Out {
+  let (s, env) = emit(cx, s, at, Ty.Environment(g.job), Op.Environment(g.job, [frame]))?
+  let (s, next) = emit(cx, s, at, g.next, Op.Closure(g.job, env))?
+  let (s, bound) = int_value(s, at, -1)
+  let (s, back) = emit(cx, s, at, g.back, Op.Variant(0, []))?
+  emit(cx, s, at, g.iter, Op.Record([(0, next), (1, bound), (2, back)]))
+}
+
+fn yield_point(cx: Context, co: Coro, initial: State, id: Int, value: Int) -> Result[State, Problem] {
+  let at = site(cx, id)
+  let g = match co.gen { Some(g) => g, None => return Err(coro_reject(at, "yield")) }
+  // A dropped iterator never resumes its frame, so a registered cleanup
+  // would be skipped silently (the interpreter runs it). Reject instead.
+  for (c, _) in initial.cleanups {
+    if c >= 0 {
+      return Err(hir.reject(site(cx, c), "defer across yield in a Native generator"))
+    }
+  }
+  let (s, v) = expr(cx, initial, value)?
+  if s.current < 0 {
+    return Ok(s)
+  }
+  let k = s.points.len()
+  let mut vs: Array[Int] = []
+  for i in saved(s) { vs = vs.push(s.locals[i].value) }
+  let (s, packed) = emit(cx, s, at, co.frame, Op.Variant(async_sm.FIRST + k, vs))?
+  let (s, it) = mk_iter(cx, g, s, at, packed)?
+  let (s, pair) = emit(cx, s, at, g.pair, Op.Record([(0, v), (1, it)]))?
+  let (s, some) = emit(cx, s, at, g.option, Op.Variant(1, [pair]))?
+  let s = cfg.finish(s, at, Exit.Return(some))
+  Ok(resume(co, s, at))
+}
+
+fn coro_leave(cx: Context, co: Coro, s: State, at: ir.Span, value: Int) -> Result[State, Problem] {
+  match co.gen {
+    Some(g) => {
+      let (s, none) = emit(cx, s, at, g.option, Op.Variant(0, []))?
+      Ok(cfg.finish(s, at, Exit.Return(none)))
+    },
+    None => {
+      let (s, done) = emit(cx, s, at, co.frame, Op.Variant(async_sm.DONE, [value]))?
+      poll_return(cx, co, s, at, done, co.never)
+    },
+  }
+}
+
+fn generator_types(cx: Context, iter: Ty, at: ir.Span) -> Result[Gen, Problem] {
+  let (index, args) = match iter { Ty.Adt(i, a) => (i, a), _ => return Err(coro_reject(at, "generator result")) }
+  let fields = match cx.p.table.items[index].shape { ir.Shape.Record(fs) => fs, _ => return Err(coro_reject(at, "generator result")) }
+  let next = verify.subst(fields[0].ty, args)
+  let back = verify.subst(fields[2].ty, args)
+  let option = match next { Ty.Function(_, r, _) => r, _ => return Err(coro_reject(at, "generator result")) }
+  let pair = match option { Ty.Adt(_, xs) if xs.len() == 1 => xs[0], _ => return Err(coro_reject(at, "generator result")) }
+  Ok(Gen { item: args[0], iter, option, pair, next, back, job: -1 })
+}
+
+fn helper_job(jobs: Array[mono.Job], marker: Int, owner: Int, at: ir.Span) -> Result[(Array[mono.Job], Int), Problem] {
+  for i in 0..<jobs.len() {
+    if let Some(info) = jobs[i].lifted {
+      if info.id == marker && info.target == mono.Target.Function(owner) {
+        return Ok((jobs, i))
+      }
+    }
+  }
+  if jobs.len() >= 4096 {
+    return Err(hir.reject(at, "instance limit"))
+  }
+  let o = jobs[owner]
+  Ok((jobs.push(mono.Job { rows: o.rows, declaration: None, source: o.source, args: o.args, lifted: Some(mono.Lift { id: marker, target: mono.Target.Function(owner), captures: [] }) }), jobs.len()))
+}
+
+type Lowered = Result[(ir.Function, Array[mono.Job], Option[(Int, ir.Adt)]), Problem]
+
+// The generator call: check `requires`, then return the iterator of Start.
+fn generator_call(cx: Context, jobs: Array[mono.Job], index: Int, signature: ir.Signature, defs: Array[ir.Definition], instance: Option[ir.Instance]) -> Lowered {
+  let at = signature.item.span
+  let (jobs, next) = helper_job(jobs, NEXT, index, at)?
+  let g = Gen { job: next, ..generator_types(cx, cx.result, at)? }
+  let start = State { coroutine: false, points: [], groups: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals: [], loops: [] }
+  let src = cx.p.functions[cx.source].function
+  let mut s = cfg.block(start, site(cx, src.body), defs)
+  let mut locals: Array[Binding] = []
+  for d in defs { locals = locals.push(Binding { key: hir.key(signature.params[d.id].item.span), ty: d.ty, mutable: false, value: d.id }) }
+  s = State { locals, ..s }
+  for id in src.preconditions { if !hir.erased(cx.p, cx.file, id) { s = contract(cx, s, id, "precondition failed")? } }
+  let frame = frame_ty(cx.p, cx.plan, s.jobs, index)
+  let mut args: Array[Int] = []
+  for d in defs { args = args.push(d.id) }
+  let (s, packed) = emit(cx, s, at, frame, Op.Variant(async_sm.START, args))?
+  let (s, it) = mk_iter(cx, g, s, at, packed)?
+  let s = cfg.finish(s, at, Exit.Return(it))
+  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
+}
+
+fn param_defs(s: State, defs: Array[ir.Definition]) -> Array[ir.Definition] {
+  let mut ps: Array[ir.Definition] = []
+  for d in defs { ps = ps.push(ir.Definition { id: s.next + ps.len(), ty: d.ty, span: d.span }) }
+  ps
+}
+
+// The body of a coroutine behind its dispatch switch. Block 0 receives the
+// frame and switches on its state; Done and Gone accept only cancellation.
+fn coroutine(cx0: Context, jobs: Array[mono.Job], index: Int, owner: Int, signature: ir.Signature, defs: Array[ir.Definition], params: Array[Binding], instance: Option[ir.Instance], gen: Option[Gen], name: String) -> Lowered {
+  let p = cx0.p
+  let src = p.functions[cx0.source].function
+  let at = signature.item.span
+  let extent = site(cx0, src.body)
+  if !cx0.posts.is_empty() {
+    return Err(coro_reject(at, "ensures"))
+  }
+  for d in p.functions[cx0.source].function.signature.params {
+    if d.borrowed {
+      return Err(coro_reject(hir.span(cx0.file, d.name.span), "local parameter"))
+    }
+  }
+  let frame = frame_ty(p, cx0.plan, jobs, owner)
+  let asynchronous = match gen { Some(_) => false, None => true }
+  let entry = if asynchronous {
+    [ir.Definition { id: 0, ty: frame, span: at }, ir.Definition { id: 1, ty: Ty.Int, span: at }, ir.Definition { id: 2, ty: Ty.Int, span: at }]
+  } else { [ir.Definition { id: 0, ty: Ty.Environment(index), span: at }] }
+  let start = State { coroutine: true, points: [], groups: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals: [], loops: [] }
+  let s = cfg.block(start, extent, entry)
+  let (s, fr) = if asynchronous { (s, 0) } else { cfg.emit(s, at, frame, Op.Capture(0, 0)) }
+  let (s, blank) = cfg.emit(s, at, Ty.String, Op.Text(""))
+  let (s, cancel) = int_value(s, at, async_sm.CANCEL)
+  let (s, never) = int_value(s, at, async_sm.NEVER)
+  let co = Coro { frame, poll: poll_ty(p, frame), quiet: cx0.plan.quiet.contains(cx0.source), now: 1, flag: 2, blank, cancel, never, gen, asynchronous, names: async_sm.names(p, p.functions[cx0.source]) }
+  let result = if asynchronous { cx0.result } else { Ty.Unit }
+  let cx = Context { co: Some(co), result, ..cx0 }
+  let out = if asynchronous { [Binding { key: async_sm.OUT, ty: Ty.String, mutable: true, value: blank }] } else { [] }
+  let finished = s.blocks.len()
+  let s = cfg.block(s, at, [ir.Definition { id: s.next, ty: result, span: at }])
+  let dropped = s.blocks.len()
+  let s = cfg.block(s, at, [])
+  let begin = s.blocks.len()
+  let ps = param_defs(s, defs)
+  let mut s = cfg.block(s, extent, ps)
+  for b in [finished, dropped] {
+    s = State { current: b, locals: out, ..s }
+    if asynchronous {
+      let (x, stop) = is_cancel(co, s, at)
+      let (y, arms) = open_arm(x, at, stop)
+      let (y, arms) = else_arm(gone(cx, co, y, at)?, at, arms)
+      s = join_arms(coro_trap(cx, y, at, "resumed a finished task")?, at, arms)
+    } else { s = coro_trap(cx, s, at, "resumed a finished generator")? }
+  }
+  let mut locals: Array[Binding] = []
+  for j in 0..<params.len() { locals = locals.push(Binding { value: ps[j].id, ..params[j] }) }
+  s = State { current: begin, locals: locals.concat(out), ..s }
+  if asynchronous {
+    let (x, stop) = is_cancel(co, s, at)
+    let (y, arms) = open_arm(x, at, stop)
+    s = close_arm(gone(cx, co, y, at)?, at, arms)
+  }
+  for id in src.preconditions { if !hir.erased(p, cx.file, id) { s = contract(cx, s, id, "precondition failed")? } }
+  let (s, value) = expr(cx, s, src.body)?
+  let end = leave(cx, s, extent, value)?
+  let mut cases = [
+    ir.SwitchCase { variant: async_sm.DONE, edge: cfg.plain(finished) },
+    ir.SwitchCase { variant: async_sm.GONE, edge: cfg.plain(dropped) },
+    ir.SwitchCase { variant: async_sm.START, edge: cfg.plain(begin) },
+  ]
+  let mut resumes: Array[Int] = []
+  let mut payloads: Array[Int] = []
+  for k in 0..<end.points.len() {
+    let point = end.points[k]
+    cases = cases.push(ir.SwitchCase { variant: async_sm.FIRST + k, edge: ir.Edge { target: point.block, args: if asynchronous { [blank] } else { [] } } })
+    resumes = resumes.push(point.block)
+    payloads = payloads.push(point.payload)
+  }
+  let mut blocks = end.blocks
+  blocks[0] = ir.Block { terminator: Some(ir.Terminator { span: at, kind: Exit.Switch(fr, cases, None) }), ..blocks[0] }
+  let kind = if asynchronous { ir.FunctionKind.Plain } else { ir.FunctionKind.Lambda }
+  let captures = if asynchronous { [] } else { [frame] }
+  let draft = ir.Function { kind, instance, declaration: None, captures, signature, blocks }
+  let (repaired, counts) = match async_sm.repair(draft, frame, resumes, payloads) {
+    Ok(x) => x,
+    Err(message) => return Err(coro_reject(at, message)),
+  }
+  let (pruned, kept) = async_sm.prune(repaired, frame, resumes, counts, Set.new().insert(0))
+  let mut start_fields: Array[ir.Field] = []
+  for j in 0..<defs.len() {
+    start_fields = start_fields.push(ir.Field { item: ir.Named { name: co.names.get(params[j].key).unwrap_or("$arg" + j.to_string()), span: defs[j].span }, ty: defs[j].ty })
+  }
+  let mut variants = [
+    ir.Variant { item: ir.Named { name: "Done", span: at }, fields: [ir.Field { item: ir.Named { name: "value", span: at }, ty: result }] },
+    ir.Variant { item: ir.Named { name: "Gone", span: at }, fields: [] },
+    ir.Variant { item: ir.Named { name: "Start", span: extent }, fields: start_fields },
+  ]
+  for k in 0..<resumes.len() {
+    let point = end.points[k]
+    let b = pruned.blocks[resumes[k]]
+    let mut fields: Array[ir.Field] = []
+    for j in 0..<kept[k].len() {
+      let position = kept[k][j]
+      let text = if position < point.names.len() { point.names[position] } else { "$temporary" }
+      fields = fields.push(ir.Field { item: ir.Named { name: text, span: point.span }, ty: b.params[j].ty })
+    }
+    variants = variants.push(ir.Variant { item: ir.Named { name: "S" + k.to_string(), span: point.span }, fields })
+  }
+  let adt = ir.Adt { module_id: signature.module_id, item: ir.Named { name: name + "$frame", span: at }, params: [], shape: ir.Shape.Enum(variants) }
+  Ok((async_sm.renumber(pruned), end.jobs, Some((owner, adt))))
+}
+
+// A suspending `main` drives its frame on a logical clock: poll, and while
+// pending advance to the earliest wake time. Nothing to wake is a deadlock.
+fn driver(cx: Context, jobs: Array[mono.Job], index: Int, signature: ir.Signature, instance: Option[ir.Instance]) -> Lowered {
+  let at = signature.item.span
+  if !signature.params.is_empty() {
+    return Err(coro_reject(at, "main parameter"))
+  }
+  let (jobs, poller) = helper_job(jobs, POLL, index, at)?
+  let frame = frame_ty(cx.p, cx.plan, jobs, index)
+  let start = State { coroutine: false, points: [], groups: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals: [], loops: [] }
+  let s = cfg.block(start, at, [])
+  let (s, first) = cfg.emit(s, at, frame, Op.Variant(async_sm.START, []))
+  let (s, zero) = int_value(s, at, 0)
+  let (s, never) = int_value(s, at, async_sm.NEVER)
+  let top = s.blocks.len()
+  let state = s.next
+  let now = state + 1
+  let s = cfg.block(s, at, [ir.Definition { id: state, ty: frame, span: at }, ir.Definition { id: now, ty: Ty.Int, span: at }])
+  let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: top, args: [first, zero] }))
+  let s = State { current: top, ..s }
+  let (s, r) = emit(cx, s, at, poll_ty(cx.p, frame), Op.Call(ir.Callee.Direct(poller), [state, now, zero], signature.row))?
+  let (s, next) = cfg.emit(s, at, frame, Op.Field(r, 0))
+  let (s, wake) = cfg.emit(s, at, Ty.Int, Op.Field(r, 1))
+  let done = s.blocks.len()
+  let s = cfg.block(s, at, [ir.Definition { id: s.next, ty: cx.result, span: at }])
+  let pending = s.blocks.len()
+  let s = cfg.block(s, at, [])
+  let s = cfg.finish(s, at, Exit.Switch(next, [ir.SwitchCase { variant: async_sm.DONE, edge: cfg.plain(done) }], Some(cfg.plain(pending))))
+  let s = cfg.finish(State { current: done, ..s }, at, Exit.Return(s.blocks[done].params[0].id))
+  let (s, stuck) = cfg.emit(State { current: pending, ..s }, at, Ty.Bool, Op.Compare("eq", wake, never))
+  let dead = s.blocks.len()
+  let s = cfg.block(cfg.block(s, at, []), at, [])
+  let s = cfg.finish(s, at, Exit.Branch(stuck, cfg.plain(dead), cfg.plain(dead + 1)))
+  let s = coro_trap(cx, State { current: dead, ..s }, at, "every task is waiting")?
+  let (s, later) = cfg.emit(State { current: dead + 1, ..s }, at, Ty.Bool, Op.Compare("lt", now, wake))
+  let s = cfg.finish(s, at, Exit.Branch(later, ir.Edge { target: top, args: [next, wake] }, ir.Edge { target: top, args: [next, now] }))
+  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
+}
+
+// A synchronous call with print or println in its row from a quiet frame:
+// that output would bypass the buffer.
+fn quiet_row(cx: Context, row: ir.Effects) -> Bool {
+  match cx.co {
+    Some(co) => co.quiet && (row.operations.contains(0) || row.operations.contains(1)),
+    None => false,
+  }
+}
+
+fn quiet_console(cx: Context, f: resolve.FnSig) -> Bool {
+  match cx.co {
+    Some(co) => co.quiet && !f.asynchronous && f.row.labels.contains("Console"),
+    None => false,
+  }
+}
+
+// Whether `await child` polls a frame: a task combinator, or a user
+// function or method whose instance owns one. Dynamic async methods count,
+// so the coroutine path rejects them.
+fn resumes_frame(cx: Context, s: State, child: Int, at: ir.Span) -> Bool {
+  match cx.arena[child].kind {
+    Syntax.Expr(ExprKind.Call(n)) => {
+      if async_sm.TASKS.contains(n.text) {
+        return true
+      }
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      for i in 0..<cx.p.roots {
+        if target == Some(resolve.packed(cx.p.functions[i].decl)) {
+          return async_sm.is_coroutine(cx.plan, i)
+        }
+      }
+      false
+    },
+    Syntax.Expr(ExprKind.Method(n)) => {
+      let vs = async_sm.values(cx.arena, child)
+      let receiver = match inferred(cx, vs[0]) { Ok(t) => t, Err(_) => return false }
+      if let Ok(Ty.Dyn(_, _)) = mono.close(cx.p, receiver, at) {
+        return true
+      }
+      match method(cx, s, receiver, n.text, "", at) {
+        Ok((next, index)) => owns_frame(cx.plan, next.jobs[index]),
+        Err(_) => false,
+      }
+    },
+    _ => false,
+  }
+}
+
+// `await x.m()` outside a coroutine: a static method call.
+fn await_method(cx: Context, initial: State, id: Int, child: Int) -> Out {
+  let at = site(cx, id)
+  let n = match cx.arena[child].kind { Syntax.Expr(ExprKind.Method(n)) => n, _ => return Err(hir.reject(at, "await")) }
+  let mut s = initial
+  let mut vs: Array[Int] = []
+  let mut ts: Array[types.Ty] = []
+  for arg in async_sm.values(cx.arena, child) {
+    let (next, v) = expr(cx, s, arg)?
+    s = next
+    vs = vs.push(v)
+    ts = ts.push(inferred(cx, arg)?)
+  }
+  let ty = mono.close(cx.p, inferred(cx, id)?, at)?
+  if let Ty.Dyn(_, _) = mono.close(cx.p, ts[0], at)? {
+    return Err(hir.reject(at, "dynamic async method"))
+  }
+  let (s, index) = method(cx, s, ts[0], n.text, "", at)?
+  let f = cx.p.functions[s.jobs[index].source]
+  if !f.asynchronous {
+    return Err(hir.reject(at, "synchronous await"))
+  }
+  let row = mono.row(cx.p, f, s.jobs[index].rows, at)?
+  if owns_frame(cx.plan, s.jobs[index]) {
+    let frame = frame_ty(cx.p, cx.plan, s.jobs, index)
+    let (s, start) = emit(cx, s, at, frame, Op.Variant(async_sm.START, vs))?
+    return await_now(cx, s, at, Task { callee: index, row, frame, start, ty, at }, ty)
+  }
+  emit(cx, s, at, ty, Op.Call(ir.Callee.Direct(index), vs, row))
 }
 
 fn slice_value(cx: Context, s: State, at: ir.Span, t: Ty, vs: Array[Int]) -> Out {
@@ -2412,7 +3473,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   }
   match k {
     ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.native_user) => return awaited(cx, initial, id, c[0]),
+    ExprKind.Unary("yield") if initial.coroutine => {
+      let co = match cx.co { Some(co) => co, None => return Err(coro_reject(at, "yield")) }
+      let s = yield_point(cx, co, initial, id, c[0])?
+      return if s.current < 0 { Ok((s, -1)) } else { unit_value(s, at) }
+    },
     ExprKind.Block => return body(cx, initial, at, c),
+    ExprKind.Unary(op) if (op == "defer" || op == "errdefer") && suspends_in(cx, id) => return Err(coro_reject(at, "await in a cleanup")),
     ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push((c[0], op == "errdefer")), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
     ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.library => return library_number(cx, initial, at, w, x),
@@ -2616,6 +3683,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Perform(n) if cx.p.table.operations.contains_key(n.text) => Op.Perform(cx.p.table.operations.get(n.text).unwrap(), vs),
     ExprKind.Call(n) => return invoke(cx, s, id, n, vs),
     ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
+      Ty.Function(_, _, row) if quiet_row(cx, row) => return Err(coro_reject(at, "Console output of a closure in a task-group child")),
       Ty.Function(_, _, row) => Op.Call(ir.Callee.Closure(vs[0]), vs[1..<vs.len()], row),
       _ => return Err(hir.reject(at, "application")),
     },
@@ -2840,10 +3908,10 @@ fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool,
   Err(hir.reject(at, "loop exit"))
 }
 
-fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Function, Array[mono.Job]), Problem] {
+fn function(p: hir.Package, plan: async_sm.Plan, jobs: Array[mono.Job], index: Int) -> Lowered {
   let job = jobs[index]
   if let Some((tr, slot)) = job.declaration {
-    return Ok((declaration(p, tr, slot)?, jobs))
+    return Ok((declaration(p, tr, slot)?, jobs, None))
   }
   let f = p.functions[job.source]
   let file = f.decl.file
@@ -2854,9 +3922,16 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
   }
   let result = mono.close(p, types.substitute(f.result, mono.parameters(f), job.args), at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
-  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names: mono.parameters(f), args: job.args }
+  let cx = Context { rows: job.rows, source: job.source, posts, result, p, arena: p.arenas.get(file).unwrap(), file, names: mono.parameters(f), args: job.args, co: None, plan }
+  let mut marker = 0
+  let mut owner = index
   if let Some(info) = job.lifted {
-    return lifted(cx, jobs, index, info)
+    if info.id != POLL && info.id != NEXT {
+      let (lowered, next) = lifted(cx, jobs, index, info)?
+      return Ok((lowered, next, None))
+    }
+    marker = info.id
+    owner = match info.target { mono.Target.Function(i) => i, _ => return Err(hir.reject(at, "coroutine owner")) }
   }
   let mut params: Array[ir.Param] = []
   let mut defs: Array[ir.Definition] = []
@@ -2882,7 +3957,39 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
     } else { f.name }
   } else if shapes.single_file(p.g, file) { f.name } else { p.modules[module_id].name + "::" + src.signature.name.text }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, job.rows, at)? }
-  let start = State { ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
+  let mut tys: Array[Ty] = []
+  for a in job.args {
+    tys = tys.push(match a {
+      types.Ty.TyOther(x) if x.to_int().is_some() => Ty.Int,
+      _ => mono.close(cx.p, a, at)?,
+    })
+  }
+  let generic = if tys.is_empty() { None } else { Some(ir.Instance { source: job.source, types: tys }) }
+  if marker == NEXT {
+    let g = Gen { job: index, ..generator_types(cx, result, at)? }
+    let row = match g.next { Ty.Function(_, _, e) => e, _ => ir.pure() }
+    let env = [ir.Param { item: ir.Named { name: "$env", span: at }, ty: Ty.Environment(index), is_local: false }]
+    let sig = ir.Signature { item: ir.Named { name: "<generator>", span: at }, params: env, result: g.option, row, ..signature }
+    return coroutine(cx, jobs, index, owner, sig, defs, locals, generic, Some(g), name)
+  }
+  if marker == POLL || owns_frame(plan, job) && !plan.generators.contains(job.source) && !(p.table.native_user && marker == 0 && (f.name == "main" || f.name == "@::main")) {
+    let frame = frame_ty(p, plan, jobs, owner)
+    let state = [
+      ir.Param { item: ir.Named { name: "$frame", span: at }, ty: frame, is_local: false },
+      ir.Param { item: ir.Named { name: "$now", span: at }, ty: Ty.Int, is_local: false },
+      ir.Param { item: ir.Named { name: "$quiet", span: at }, ty: Ty.Int, is_local: false },
+    ]
+    let label = if marker == POLL { name + "$poll" } else { name }
+    let sig = ir.Signature { item: ir.Named { name: label, span: at }, params: state, result: poll_ty(p, frame), ..signature }
+    return coroutine(cx, jobs, index, owner, sig, defs, locals, generic, None, name)
+  }
+  if owns_frame(plan, job) {
+    if plan.generators.contains(job.source) {
+      return generator_call(cx, jobs, index, signature, defs, generic)
+    }
+    return driver(cx, jobs, index, signature, generic)
+  }
+  let start = State { coroutine: false, points: [], groups: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals, loops: [] }
   let extent = site(cx, src.body)
   let mut entry = cfg.block(start, extent, defs)
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
@@ -2896,12 +4003,7 @@ fn function(p: hir.Package, jobs: Array[mono.Job], index: Int) -> Result[(ir.Fun
     for id in posts { end = contract(cx, end, id, "postcondition failed")? }
     end = cfg.finish(end, b.span, Exit.Return(v))
   }
-  let mut args: Array[Ty] = []
-  for a in job.args {
-    args = args.push(mono.close(cx.p, a, at)?)
-  }
-  let instance = if args.is_empty() { None } else { Some(ir.Instance { source: job.source, types: args }) }
-  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs))
+  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: generic, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs, None))
 }
 
 pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
@@ -2989,11 +4091,19 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
   // after a failed body. Never verify or emit an incomplete program.
   let mut errors: Array[Problem] = []
   let mut index = 0
+  let plan = if p.table.native_user { async_sm.plan(p) } else { async_sm.empty() }
+  // The frame enum of each coroutine owner, by owner job.
+  let mut owners: Array[Int] = []
+  let mut frames: Array[ir.Adt] = []
   while index < jobs.len() {
-    match function(p, jobs, index) {
-      Ok((f, next)) => {
+    match function(p, plan, jobs, index) {
+      Ok((f, next, frame)) => {
         functions = functions.push(f)
         jobs = next
+        if let Some((owner, adt)) = frame {
+          owners = owners.push(owner)
+          frames = frames.push(adt)
+        }
       },
       Err(d) if p.table.bootstrap => { errors = errors.push(d) },
       Err(d) => return Err(d),
@@ -3019,13 +4129,26 @@ pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, P
     }
     operations = operations.push(ir.Operation { item: ir.Named { name: "$dbg", span: ir.synthetic() }, signature: None })
   }
-  let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, adts: p.table.items }
+  let mut adts = p.table.items
+  if !frames.is_empty() {
+    adts = adts.push(poll_adt(p))
+    for i in 0..<jobs.len() {
+      if !owns_frame(plan, jobs[i]) { continue }
+      let mut found = -1
+      for k in 0..<owners.len() { if owners[k] == i { found = k } }
+      if found < 0 {
+        return Err(hir.reject(ir.synthetic(), "coroutine frame"))
+      }
+      adts = adts.push(frames[found])
+    }
+  }
+  let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, adts }
   // Standard modules can introduce trailing record types used only by
   // unrequested functions. Drop that suffix only if all Core references
   // remain valid, without renumbering any retained type.
   let mut count = program.adts.len()
   while count > 0 && program.adts[count - 1].item.name.starts_with("std.") { count -= 1 }
-  if count < program.adts.len() {
+  if count < program.adts.len() && frames.is_empty() {
     let trimmed = ir.Program { adts: program.adts[0..<count], ..program }
     if verify.verify(trimmed).is_empty() {
       return Ok(trimmed)
