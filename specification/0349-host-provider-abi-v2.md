@@ -543,8 +543,9 @@ compiler reports SHK-B001 at the call, unless another code is named:
 
 HTTP/3 did not work on macOS before Tier 2, in the interpreter either. quinn
 names the destination of each datagram, and macOS and the BSDs refuse that on a
-connected UDP socket (`EISCONN`). There the socket is left unconnected and
-datagrams from any other sender are dropped before quinn reads them.
+connected UDP socket (`EISCONN`). Windows may refuse it too (`WSAEISCONN`). So
+the socket is connected on Linux only. On every platform, datagrams from any
+other sender are dropped before quinn reads them.
 
 ## Migration and linking
 

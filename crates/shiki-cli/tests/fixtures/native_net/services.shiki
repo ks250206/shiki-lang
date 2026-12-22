@@ -80,7 +80,17 @@ async fn services() -> Result[Unit, String] effects { Async, Console, LLM, Netwo
   println(hot)
   let role: Result[Int, String] = await Ai.chat("read", [("robot", "x")], "17", [], 0.0, 17, [])
   println(role)
-  for input in ["{\"station\":\"Osaka\",\"days\":2}", "{\"station\":\"Osaka\",\"days\":3}", "{\"station\":\"Osaka\"}"] {
+  for input in [
+    "{\"station\":\"Osaka\",\"days\":2}",
+    "{\"station\":\"Osaka\",\"days\":3}",
+    "{\"station\":\"Osaka\"}",
+    // An escaped key is the same key, and one given twice is an error.
+    "{\"\\u0073tation\":\"Osaka\",\"\\u0064ays\":1}",
+    "{\"\\u0073tation\":\"Tokyo\",\"days\":1}",
+    "{\"station\":\"Osaka\",\"\\u0064ays\":3}",
+    "{\"station\":\"Tokyo\",\"station\":\"Osaka\",\"days\":1}",
+    "{\"station\":\"Osaka\",\"\\u0073tation\":\"Tokyo\",\"days\":1}",
+  ] {
     let tool: Result[Forecast, String] = await Ai.tool("forecast", input)
     println(tool)
   }

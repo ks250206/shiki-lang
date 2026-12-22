@@ -172,11 +172,13 @@ fn payload(data: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// What the program supplies: the envelope and the dot-stuffed message.
-struct Envelope<'a> {
-    from: &'a str,
-    recipients: &'a [&'a str],
-    data: &'a [u8],
+/// A message that its grant allows: the envelope and the dot-stuffed text.
+pub(in crate::host) struct Mail<'a> {
+    grant: &'a Grant,
+    ehlo: &'a str,
+    from: String,
+    recipients: Vec<String>,
+    data: Vec<u8>,
     eight_bit: bool,
 }
 
@@ -415,12 +417,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
     async fn deliver(
         &mut self,
         caps: &Capabilities,
-        grant: &Grant,
         credentials: Option<&Credentials>,
-        mail: &Envelope<'_>,
+        mail: &Mail<'_>,
     ) -> Result<String> {
         if let Some(credentials) = credentials {
-            self.authenticate(caps, grant.auth, credentials).await?;
+            self.authenticate(caps, mail.grant.auth, credentials)
+                .await?;
         }
         if caps.size.is_some_and(|limit| mail.data.len() > limit) {
             return Err("SMTP message exceeds the server's SIZE limit".into());
@@ -435,13 +437,13 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
             command.push_str(" BODY=8BITMIME");
         }
         self.command(&command).await?.expect(&[250], "MAIL FROM")?;
-        for rcpt in mail.recipients {
+        for rcpt in &mail.recipients {
             self.command(&format!("RCPT TO:<{rcpt}>"))
                 .await?
                 .expect(&[250, 251], "RCPT TO")?;
         }
         self.command("DATA").await?.expect(&[354], "DATA")?;
-        self.write(mail.data).await?;
+        self.write(&mail.data).await?;
         let done = self.reply().await?;
         done.expect(&[250], "message")?;
         Ok(sanitize(&done.lines.last().cloned().unwrap_or_default()))
@@ -453,11 +455,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
         &mut self,
         stop: &impl Fn() -> I,
         caps: &Capabilities,
-        grant: &Grant,
         credentials: Option<&Credentials>,
-        mail: &Envelope<'_>,
+        mail: &Mail<'_>,
     ) -> Result<String> {
-        let reply = with_interrupt(stop, self.deliver(caps, grant, credentials, mail)).await?;
+        let reply = with_interrupt(stop, self.deliver(caps, credentials, mail)).await?;
         // The message is accepted. A slow, failing or timed-out QUIT must not
         // replace the 250 outcome and trigger duplicate retries.
         tokio::select! {
@@ -469,16 +470,15 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
     }
 }
 
-/// Sends one message with the grant of `address` and `name`, and answers the
-/// server's reply. `stop` bounds every step up to the accepted message.
-pub(in crate::host) async fn send<S: Future<Output = ()>>(
-    grants: &[Grant],
+/// Checks one message against the grant of `address` and `name`. Copies only
+/// what passes, and does no I/O.
+pub(in crate::host) fn authorize<'a>(
+    grants: &'a [Grant],
     network: &[SocketAddr],
-    stop: &impl Fn() -> S,
     [name, address, from]: [&str; 3],
     recipients: &[&str],
     message: &str,
-) -> Result<String> {
+) -> Result<Mail<'a>> {
     let denied = || -> Error { "permission denied: Smtp.send".into() };
     let addr = address
         .parse::<SocketAddr>()
@@ -502,44 +502,54 @@ pub(in crate::host) async fn send<S: Future<Output = ()>>(
     if grant.security == Security::None && !addr.ip().is_loopback() {
         return Err("unencrypted SMTP requires a loopback address".into());
     }
-    let ehlo = grant.ehlo()?;
-    let credentials = grant.credentials()?;
-    let secrets = credentials
-        .as_ref()
-        .map(Credentials::secrets)
-        .unwrap_or_default();
-    let mail = Envelope {
-        from,
-        recipients,
-        data: &data,
+    Ok(Mail {
+        grant,
+        ehlo: grant.ehlo()?,
+        from: from.to_owned(),
+        recipients: recipients.iter().map(|r| r.to_string()).collect(),
+        data,
         eight_bit,
-    };
-    let result = smtp_session(stop, grant, ehlo, credentials.as_ref(), &secrets, &mail).await;
-    // Replies were redacted on receipt. Redact both outcomes again before
-    // they reach the program (defense in depth), then bound the length
-    // on a character boundary.
-    let bound = |text: String| -> String {
-        let text = redact(text, &secrets);
-        if text.len() > LIMIT {
-            text.chars().take(256).collect()
-        } else {
-            text
+    })
+}
+
+impl Mail<'_> {
+    /// Sends the message and answers the server's reply. `stop` bounds every
+    /// step up to the accepted message.
+    pub(in crate::host) async fn send<S: Future<Output = ()>>(
+        &self,
+        stop: &impl Fn() -> S,
+    ) -> Result<String> {
+        let credentials = self.grant.credentials()?;
+        let secrets = credentials
+            .as_ref()
+            .map(Credentials::secrets)
+            .unwrap_or_default();
+        let result = smtp_session(stop, credentials.as_ref(), &secrets, self).await;
+        // Replies were redacted on receipt. Redact both outcomes again before
+        // they reach the program (defense in depth), then bound the length
+        // on a character boundary.
+        let bound = |text: String| -> String {
+            let text = redact(text, &secrets);
+            if text.len() > LIMIT {
+                text.chars().take(256).collect()
+            } else {
+                text
+            }
+        };
+        match result {
+            Ok(reply) => Ok(bound(reply)),
+            Err(e) => Err(bound(e.to_string()).into()),
         }
-    };
-    match result {
-        Ok(reply) => Ok(bound(reply)),
-        Err(e) => Err(bound(e.to_string()).into()),
     }
 }
 
 async fn smtp_session<S: Future<Output = ()>>(
     stop: &impl Fn() -> S,
-    grant: &Grant,
-    ehlo: &str,
     credentials: Option<&Credentials>,
     secrets: &[Zeroizing<String>],
-    mail: &Envelope<'_>,
+    mail: &Mail<'_>,
 ) -> Result<String> {
+    let Mail { grant, ehlo, .. } = *mail;
     let addr = grant.address;
     let tls = || -> Result<TlsConnector> {
         let endpoint = Endpoint {
@@ -564,9 +574,7 @@ async fn smtp_session<S: Future<Output = ()>>(
                 Ok((session, caps))
             })
             .await?;
-            session
-                .transact(stop, &caps, grant, credentials, mail)
-                .await
+            session.transact(stop, &caps, credentials, mail).await
         }
         Security::Starttls => {
             let (mut session, caps) = with_interrupt(stop, async {
@@ -592,9 +600,7 @@ async fn smtp_session<S: Future<Output = ()>>(
                 Ok((session, caps))
             })
             .await?;
-            session
-                .transact(stop, &caps, grant, credentials, mail)
-                .await
+            session.transact(stop, &caps, credentials, mail).await
         }
         Security::None => {
             let (mut session, caps) = with_interrupt(stop, async {
@@ -604,9 +610,7 @@ async fn smtp_session<S: Future<Output = ()>>(
                 Ok((session, caps))
             })
             .await?;
-            session
-                .transact(stop, &caps, grant, credentials, mail)
-                .await
+            session.transact(stop, &caps, credentials, mail).await
         }
     }
 }

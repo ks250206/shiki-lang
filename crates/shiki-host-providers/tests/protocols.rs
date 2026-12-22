@@ -99,6 +99,8 @@ fn world() -> (MutexGuard<'static, ()>, &'static World) {
         let json = format!(
             r#"{{"network":["{address}","{0}","{1}"],"webrtc":[["{0}","{1}"]],"timeout_ms":400,
                 "event_store":"events.db","serial_ports":["/dev/shiki-absent"],
+                "smtp":[{{"address":"{address}","name":"mail.test","security":"none",
+                    "senders":["a@b.c"]}}],
                 "ai":{service},"ai_embed":{service},"ai_rerank":{service},"ai_stream":{service},
                 "ai_tools":{{"address":"{address}","model":"m","tools":[{{"name":"forecast","arguments":[
                     {{"name":"days","type":"Int","allowed":[-1,2]}}]}}]}}}}"#,
@@ -145,6 +147,34 @@ fn receive(peer: &TcpListener) -> (TcpStream, String) {
     let mut sent = vec![0; size.lines().next().unwrap().parse().unwrap()];
     s.read_exact(&mut sent).unwrap();
     (s, String::from_utf8(sent).unwrap())
+}
+
+/// The error of an operation that finished when it began, or None if it has
+/// yet to be waited for.
+fn settled(op: &Pending) -> Option<String> {
+    let mut view = std::mem::MaybeUninit::<ReplyView>::uninit();
+    let mut error = NONE;
+    match unsafe { shiki_host_v2_op_reply(op.0, view.as_mut_ptr(), &mut error) } {
+        INVALID => None,
+        FAILED => {
+            let why = unsafe { std::slice::from_raw_parts(error.data, error.len as usize) };
+            Some(String::from_utf8(why.to_vec()).unwrap())
+        }
+        status => panic!("status {status}"),
+    }
+}
+
+fn refused(begin: Begin, args: &[Arg]) -> String {
+    settled(&start(begin, args)).expect("refused before any wait")
+}
+
+/// Nobody connected and nothing is left behind.
+fn untouched(peer: &TcpListener) {
+    peer.set_nonblocking(true).unwrap();
+    let nobody = peer.accept().map(drop).unwrap_err();
+    peer.set_nonblocking(false).unwrap();
+    assert_eq!(nobody.kind(), ErrorKind::WouldBlock);
+    assert_eq!(live(), (0, 0));
 }
 
 fn respond(peer: &TcpListener, kind: &str, body: &str) -> (TcpStream, String) {
@@ -299,14 +329,60 @@ fn what_no_policy_names_is_refused_before_any_io() {
         ),
     ];
     for (begin, args, name) in cases {
-        let denied = Err(format!("permission denied: {name}"));
-        assert_eq!(call(begin, &args), denied);
+        let denied = format!("permission denied: {name}");
+        assert_eq!(refused(begin, &args), denied);
     }
-    world.peer.set_nonblocking(true).unwrap();
-    let nobody = world.peer.accept().map(drop).unwrap_err();
-    world.peer.set_nonblocking(false).unwrap();
-    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
-    assert_eq!(live(), (0, 0));
+    untouched(&world.peer);
+}
+
+#[test]
+fn a_message_is_checked_before_it_is_copied_or_sent() {
+    let (_turn, world) = world();
+    let mail = |name: &[u8], from: &[u8], to: &[Text], message: &[u8]| {
+        let args = [
+            text(name),
+            text(world.address.as_bytes()),
+            text(from),
+            items(to),
+            text(message),
+        ];
+        refused(shiki_host_v2_smtp_send, &args)
+    };
+    let (name, from, to) = (b"mail.test", b"a@b.c", [raw(b"d@e.f")]);
+    let large = vec![b'x'; 10 * 1024 * 1024 + 1];
+    // The grant comes first, whatever the message is.
+    assert_eq!(
+        mail(b"mail.example", from, &to, &large),
+        "permission denied: Smtp.send"
+    );
+    assert_eq!(
+        mail(name, b"x@b.c", &to, &large),
+        "permission denied: SMTP sender"
+    );
+    assert_eq!(
+        mail(name, from, &[], b"hi"),
+        "expected 1..100 SMTP recipients"
+    );
+    assert_eq!(
+        mail(name, from, &[raw(b"d@e.f>\r\nDATA")], b"hi"),
+        "invalid SMTP envelope address"
+    );
+    assert_eq!(mail(name, from, &to, &large), "SMTP message exceeds 10 MiB");
+    assert_eq!(mail(name, from, &to, b""), "empty SMTP message");
+    // One that passes connects only once it is waited for.
+    let op = start(
+        shiki_host_v2_smtp_send,
+        &[
+            text(name),
+            text(world.address.as_bytes()),
+            text(from),
+            items(&to),
+            text(b"hi"),
+        ],
+    );
+    assert_eq!(settled(&op), None);
+    drop(op);
+    untouched(&world.peer);
 }
 
 #[test]
@@ -535,6 +611,11 @@ fn data_channels_carry_text_and_bytes() {
         &[Text { len: 1, ..NONE }],
     );
     assert_eq!(bad, Err("WebRTC expects bytes in 0..255".into()));
+    // Text is checked before the sockets are bound.
+    let [left, right] = pair();
+    let text = [raw(b"a"), raw(&[0xff])];
+    let bad = refused(shiki_host_v2_webrtc_loopback, &[left, right, items(&text)]);
+    assert!(bad.starts_with("invalid utf-8 sequence"), "{bad}");
     // An abandoned exchange releases both sockets.
     let [left, right] = pair();
     drop(start(
@@ -584,9 +665,53 @@ fn a_model_answers_json_numbers_and_tools() {
     };
     assert_eq!(tool(r#"{"days":-1}"#), [[r#"{"days":-1}"#, "1"]]);
     assert_eq!(tool(r#"{"days":3}"#), [[r#"{"days":3}"#, "0"]]);
-    // What does not decode is for the program to report.
-    assert_eq!(tool("{}"), [["{}", "1"]]);
+    // An escape is another spelling of the same key.
+    let escaped = r#"{"\u0064ays":-1}"#;
+    assert_eq!(tool(escaped), [[escaped, "1"]]);
+    for refused in [
+        r#"{"\u0064ays":3}"#,
+        // What does not decode is for the program to report, but never allowed.
+        "{}",
+        "no JSON",
+        "[-1]",
+        r#"{"days":"-1"}"#,
+        // Neither the first nor the last of two equal keys counts.
+        r#"{"days":-1,"days":3}"#,
+        r#"{"days":3,"days":-1}"#,
+        r#"{"days":-1,"\u0064ays":-1}"#,
+    ] {
+        assert_eq!(tool(refused), [[refused, "0"]]);
+    }
     assert_eq!(live(), (0, 0));
+}
+
+#[test]
+fn a_chat_history_has_a_text_for_every_role() {
+    let (_turn, world) = world();
+    let chat = |history: &[Text]| {
+        [
+            text(b""),
+            items(history),
+            text(b"q"),
+            items(&[]),
+            number(0),
+            number(17),
+            items(&[]),
+            text(br#"{"type":"integer"}"#),
+        ]
+    };
+    let history = [raw(b"user"), raw(b"a"), raw(b"assistant")];
+    let odd = refused(shiki_host_v2_ai_chat, &chat(&history));
+    assert_eq!(odd, "invalid host argument");
+    untouched(&world.peer);
+    let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"value\":7}"}}]}"#;
+    let reply = asked(
+        &world.peer,
+        shiki_host_v2_ai_chat,
+        &chat(&history[..2]),
+        body,
+    );
+    assert_eq!(reply.unwrap().body, b"7");
 }
 
 fn event(delta: &str, reason: &str) -> String {

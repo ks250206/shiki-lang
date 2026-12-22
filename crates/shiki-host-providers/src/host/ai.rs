@@ -17,10 +17,13 @@ use crate::{
 use events::{Parser, Streaming};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use service::*;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
+    fmt,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
@@ -114,16 +117,47 @@ fn literal(kind: &str, json: &str) -> Option<Literal> {
     })
 }
 
-/// Whether the arguments keep to the rules. One that does not decode is left
-/// for the program to report.
+/// The members of a JSON object. As in the codecs of the program, a key given
+/// twice is an error: the two sides never choose a different one.
+struct Members<'a>(BTreeMap<String, &'a RawValue>);
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = Members<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut members = BTreeMap::new();
+                // An escaped key has no text to borrow.
+                while let Some((key, value)) = map.next_entry::<String, _>()? {
+                    if members.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate field"));
+                    }
+                }
+                Ok(Members(members))
+            }
+        }
+        de.deserialize_map(Unique)
+    }
+}
+
+/// Whether the arguments provably keep to the rules. The program decodes them
+/// before it asks, so what does not decode is still reported as such.
 fn allowed(json: &str, fields: &BTreeMap<String, (&'static str, String, Vec<Literal>)>) -> bool {
-    let Ok(values) = serde_json::from_str::<BTreeMap<&str, &serde_json::value::RawValue>>(json)
-    else {
-        return true;
+    let Ok(Members(values)) = serde_json::from_str(json) else {
+        return false;
     };
     fields.values().all(|(kind, key, accepted)| {
-        let value = values.get(&**key).and_then(|v| literal(kind, v.get()));
-        value.is_none_or(|v| accepted.contains(&v))
+        let value = values.get(key).and_then(|v| literal(kind, v.get()));
+        value.is_some_and(|v| accepted.contains(&v))
     })
 }
 
@@ -169,7 +203,7 @@ fn generate(
     op: &'static str,
     prompt: Prompt<'_>,
     schema: usize,
-    read: fn(&serde_json::value::RawValue) -> Result<Reply>,
+    read: fn(&RawValue) -> Result<Reply>,
 ) -> Result<Work> {
     let ai = grants().ai.as_ref();
     let ai = ai
@@ -210,12 +244,16 @@ fn generate(
     })
 }
 
-fn value(json: &serde_json::value::RawValue) -> Result<Reply> {
+fn value(json: &RawValue) -> Result<Reply> {
     Ok(Reply::text(json.get()))
 }
 
 fn chat(args: &Args<'_>) -> Result<Work> {
     let history = args.texts(1)?;
+    let (history, rest) = history.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err("invalid host argument".into());
+    }
     let mut images = args.list(3)?.iter().map(|image| {
         // As the interpreter names an element that is not a byte.
         let bytes = args.part(image).ok_or("byte outside 0..255")?;
@@ -223,7 +261,7 @@ fn chat(args: &Args<'_>) -> Result<Work> {
     });
     let prompt = Prompt::Chat {
         system: args.text(0)?,
-        history: history.as_chunks::<2>().0.to_vec(),
+        history: history.to_vec(),
         prompt: args.text(2)?,
         images: &mut images,
         temperature: args.real(4)?,

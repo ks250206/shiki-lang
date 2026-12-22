@@ -12,20 +12,15 @@ static POLICY: OnceLock<Policy> = OnceLock::new();
 
 entries! {
     shiki_host_v2_smtp_send => |args| {
-        let own = |i| Ok::<_, super::Error>(args.text(i)?.to_owned());
-        let (name, address, from, message) = (own(0)?, own(1)?, own(2)?, own(4)?);
-        let recipients = args.texts(3)?.into_iter().map(str::to_owned);
-        let recipients = recipients.collect::<Vec<_>>();
+        let grants = &POLICY.get_or_init(Policy::default).smtp;
+        let envelope = [args.text(0)?, args.text(1)?, args.text(2)?];
+        let (recipients, message) = (args.texts(3)?, args.text(4)?);
+        let mail = smtp::authorize(grants, &policy().network, envelope, &recipients, message)?;
         // Every step has its own deadline: one that passes after the server
         // accepted the message must not report it as lost.
         Work::later(async move {
-            let grants = &POLICY.get_or_init(Policy::default).smtp;
             let stop = || tokio::time::sleep(policy().timeout());
-            let recipients = recipients.iter().map(String::as_str).collect::<Vec<_>>();
-            let envelope = [&*name, &*address, &*from];
-            let network = &policy().network;
-            let reply = smtp::send(grants, network, &stop, envelope, &recipients, &message);
-            Ok(Reply::text(&reply.await?))
+            Ok(Reply::text(&mail.send(&stop).await?))
         })
     };
 }

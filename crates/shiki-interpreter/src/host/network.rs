@@ -261,17 +261,15 @@ impl Policy {
     pub(super) async fn smtp_send(&self, ctrl: &Control, a: &[Value]) -> Result<Value> {
         let recipients: Vec<&str> = array(&a[3]).iter().map(text).collect();
         let envelope = [text(&a[0]), text(&a[1]), text(&a[2])];
-        let stop = || ctrl.interrupt();
-        smtp::send(
+        let mail = smtp::authorize(
             &self.smtp,
             &self.network,
-            &stop,
             envelope,
             &recipients,
             text(&a[4]),
-        )
-        .await
-        .map(string)
+        )?;
+        let stop = || ctrl.interrupt();
+        mail.send(&stop).await.map(string)
     }
 
     pub(super) fn http_peers(&self, address: SocketAddr) -> Option<Peers> {

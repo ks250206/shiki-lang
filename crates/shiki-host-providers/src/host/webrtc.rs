@@ -29,6 +29,9 @@ fn exchange(args: &Args<'_>, op: &str, binary: bool) -> Result<Work> {
         .map(|message| {
             channel::fits(message.len as usize, &mut total)?;
             let bytes = args.part(message).ok_or("WebRTC expects bytes in 0..255")?;
+            if !binary {
+                std::str::from_utf8(bytes)?;
+            }
             Ok(bytes.to_vec())
         })
         .collect::<Result<Vec<_>>>()?;

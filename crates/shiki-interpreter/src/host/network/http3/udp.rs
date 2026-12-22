@@ -19,15 +19,10 @@ use std::{
 use tokio::task::AbortHandle;
 
 /// quinn names the destination of every datagram. macOS and the BSDs refuse
-/// that on a connected socket (EISCONN), and quinn only logs the error. There
-/// `Peer` alone ignores what others send; elsewhere the kernel does it too.
-const CONNECTS: bool = !cfg!(any(
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-));
+/// that on a connected socket (EISCONN), Windows may too (WSAEISCONN), and
+/// quinn does not report the error. Only Linux is known to accept it. There
+/// the kernel ignores what others send as well; elsewhere `Peer` alone does.
+const CONNECTS: bool = cfg!(target_os = "linux");
 
 #[derive(Debug)]
 struct Peer {
