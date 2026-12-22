@@ -5,7 +5,7 @@ use std::{
 
 pub struct Guest {
     pub dir: tempfile::TempDir,
-    seed: bool,
+    pub seed: bool,
 }
 
 pub fn guests() -> impl Iterator<Item = Guest> {

@@ -10,6 +10,9 @@ world command {
     import stdin;
     import stdout;
     import stderr;
+    import terminal-output;
+    import terminal-stdout;
+    import terminal-stderr;
     import wasi:clocks/wall-clock@0.2.0;
     import wasi:clocks/monotonic-clock@0.2.0;
     import wasi:random/random@0.2.0;
@@ -69,6 +72,15 @@ interface stderr {
     use wasi:io/streams@0.2.0.{output-stream};
     get-stderr: func() -> output-stream;
 }
+interface terminal-output { resource terminal-output; }
+interface terminal-stdout {
+    use terminal-output.{terminal-output};
+    get-terminal-stdout: func() -> option<terminal-output>;
+}
+interface terminal-stderr {
+    use terminal-output.{terminal-output};
+    get-terminal-stderr: func() -> option<terminal-output>;
+}
 
 package wasi:io@0.2.0 {
     interface poll { resource pollable { block: func(); } }
@@ -90,7 +102,12 @@ package wasi:clocks@0.2.0 {
         record datetime { seconds: u64, nanoseconds: u32 }
         now: func() -> datetime;
     }
-    interface monotonic-clock { type duration = u64; now: func() -> u64; }
+    interface monotonic-clock {
+        use wasi:io/poll@0.2.0.{pollable};
+        type duration = u64;
+        now: func() -> u64;
+        subscribe-duration: func(when: duration) -> pollable;
+    }
 }
 
 package wasi:random@0.2.0 {
@@ -137,6 +154,8 @@ package wasi:filesystem@0.2.0 {
                           %flags: descriptor-flags) -> result<descriptor, error-code>;
             read: func(length: u64, offset: u64) -> result<tuple<list<u8>, bool>, error-code>;
             write: func(buffer: list<u8>, offset: u64) -> result<u64, error-code>;
+            sync: func() -> result<_, error-code>;
+            stat: func() -> result<descriptor-stat, error-code>;
             read-directory: func() -> result<directory-entry-stream, error-code>;
             stat-at: func(path-flags: path-flags, path: string) -> result<descriptor-stat, error-code>;
             create-directory-at: func(path: string) -> result<_, error-code>;

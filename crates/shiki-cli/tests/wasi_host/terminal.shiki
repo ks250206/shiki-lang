@@ -1,0 +1,41 @@
+async fn temps() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let d = await Fs.create_temp_dir("run-")?
+  let f = await Fs.create_temp_file("log-", ".txt")?
+  println(d.byte_len())
+  println(f.byte_len())
+  await Fs.write_text(d + "/x", "1")?
+  await Fs.create_dir(d + "/sub")?
+  await Fs.write_text(d + "/sub/y", "2")?
+  let g = await Fs.create_temp_dir("gone")?
+  await Fs.remove_temp(g)?
+  println(await Fs.remove_temp(g))
+  println(await Fs.create_temp_dir("a/b"))
+  println((await Fs.list("tmp")?).len())
+  let w = await Fs.create_writer("left.txt")?
+  await Io.write(w, "unflushed")?
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem, Environment, Random, Clock } {
+  await temps()?
+  println(await Env.get("NOPE"))
+  println(await Env.list())
+  println((await Uuid.v4()?).len())
+  let p = await Sys.platform()?
+  println(p.cpu_count > 0)
+  let t = await Clock.monotonic_nanos()?
+  await Task.sleep(30)?
+  println(await Clock.monotonic_nanos()? - t >= 29000000)
+  println(await Task.sleep(-1))
+  println(await Task.sleep(10001))
+  println(await Cli.is_terminal("stdout")?)
+  println(await Cli.is_terminal("x"))
+  println(await Cli.color("t", "red"))
+  println(await Cli.progress(1, 2, "p"))
+  println(await Cli.progress(3, 2, "p"))
+  println(await Cli.read_line())
+  defer { println("deferred") }
+  let e = await Io.stderr()?
+  await Io.write(e, "E")?
+  await Cli.exit(7)
+  Ok(())
+}

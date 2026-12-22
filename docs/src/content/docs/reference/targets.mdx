@@ -114,6 +114,14 @@ shiki bench main.shiki --target wasip2 --policy policy.json --iterations 10
 
 ファイル・ディレクトリの新規作成には `create_root`、名前の変更・削除には `modify_root`、`Random.bytes` には `"random": true` を指定します。ビルド時にはポリシーを検証し、ファイルのルート・環境変数の値・時計と乱数の権限は成果物に保存しません。実行・計測時にもポリシーを指定してください。単独で実行するホストでは、ディレクトリの事前オープンと権限用の環境変数を設定します。標準入出力と引数はポリシーなしで利用できます。配布用コマンドの終了状態は成功・失敗の 2 通りです。`shiki run` は Wasmtime の `cli-exit-with-code` 拡張で数値の終了コードを保ちます。[ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md) を参照してください。
 
+## WASI のファイル・ストリーム・端末
+
+`--target wasm` と `--target wasip2` は同じ実行時コードを使い、結果とエラーの文言はインタプリタと同じです。`Fs` の読み書き・一覧・一時ファイル・CSV、`Io` のストリーム、`Env`、`Clock`、`Task.sleep`、`Uuid.v4`、`Cli`、`Sys.platform` を使えます。`main` が `Err` やトラップ、`Cli.exit` で終わっても `defer` を実行し、書き込みを確定して一時ファイルを削除します。
+
+ポリシーでは `files` の `temp`、`file_limit`、`timeout_ms`、`"system": ["platform"]` も指定できます。`..`・絶対パス・バックスラッシュ・`:` を含むパスと、許可したディレクトリの外へ出るリンクは拒否します。
+
+プロセスの起動、シグナル、ホスト名・PID・作業ディレクトリ・ホームディレクトリの取得は WASI にないため、呼び出し位置を示す `SHK-B001` になります。これらの操作を囲む `Task.join` や `Task.timeout`、小文字への変換を使う `fs.glob` も使えません。操作ごとの対応と理由は [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) にまとめています。
+
 ## WASI 0.2 の HTTP ハンドラー
 
 HTTP には `wasi:http@0.2.0`、TCP・UDP・DNS には `wasi:sockets@0.2.0` を使います。
@@ -184,13 +192,13 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ⚠️ (`std.crypto`) | ⚠️ (`std.crypto`) | ⚠️ (`shiki:crypto`, 純粋 JS) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
-| `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`--policy`) | ⚠️ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
-| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ⚠️ (`Env.get`) | ⚠️ (`Env.get`) | ❌ | ❌ | ❌ | ❌ |
+| `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` のみ) | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Linux・macOS](../../guide/build/#ホスト操作とポリシー)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Linux・macOS](../../guide/build/#ホスト操作とポリシー)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Simd` と `Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。

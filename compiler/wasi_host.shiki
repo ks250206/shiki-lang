@@ -1,0 +1,1500 @@
+module wasi_host
+
+// ADR 0358. File, stream, environment and terminal operations on WASI are
+// ordinary Shiki code over Preview 1 calls. `wasmgc.wasi_package` adds SOURCE
+// as the last module of a program that uses one of them, and `lower.perform`
+// turns the operation into a direct call. Only the operations `main` reaches
+// are compiled. wasip2 runs the same code through adapter.wat, so both
+// targets share one permission check and one set of messages.
+//
+// The module cannot assume `<prelude>`: it uses arithmetic, `byte_len`,
+// indexing and `+` only. A body-less primitive below is a stub whose
+// call `lower.call` replaces with a `$wasi.*` operation. `Async` is the one
+// effect of every function here: a WASI row grants the primitives to it.
+
+pub const PATH: String = "std.wasi_host"
+
+// Operations of the public API implemented by SOURCE. Io operations also
+// depend on the type of the written value.
+pub const OPERATIONS: Array[String] = [
+  "Fs.read_text", "Fs.read_bytes", "Fs.write_text", "Fs.write_bytes", "Fs.append_text",
+  "Fs.replace_text", "Fs.replace_bytes", "Fs.exists", "Fs.metadata", "Fs.list", "Fs.create_dir",
+  "Fs.remove", "Fs.rename", "Fs.open_reader", "Fs.create_writer", "Fs.append_writer",
+  "Fs.lines", "Fs.next", "Fs.close", "Fs.csv", "Fs.next_record", "Fs.close_records",
+  "Fs.create_temp_dir", "Fs.create_temp_file", "Fs.remove_temp",
+  "Io.stdin", "Io.stdout", "Io.stderr", "Io.buffer", "Io.contents", "Io.read", "Io.read_until",
+  "Io.read_line", "Io.write", "Io.flush", "Io.close",
+  "Env.get", "Env.list", "Uuid.v4", "Sys.platform", "Task.sleep",
+  "Cli.stdin", "Cli.read_line", "Cli.is_terminal", "Cli.color", "Cli.progress"
+]
+
+// Why an operation of the language has no WASI implementation. The lowering
+// reports these at the call instead of failing when the program runs.
+pub fn unavailable(name: String) -> String {
+  match name {
+    "Process.run" | "Process.spawn" => "WASI cannot start a process",
+    "Signal.listen" | "Signal.next" => "WASI delivers no signals",
+    "Sys.hostname" => "WASI has no host name",
+    "Sys.pid" => "WASI has no process identifier",
+    "Sys.cwd" => "WASI has no working directory; paths are relative to a granted root",
+    "Sys.home_dir" => "WASI has no home directory",
+    "Sys.temp_dir" => "WASI has no system temporary directory; use Fs.create_temp_dir with files.temp",
+    "Cli.read_frame" => "framed standard input is a compiler service",
+    _ => "",
+  }
+}
+
+// The function of SOURCE for an operation: `Fs.read_text` is `fs_read_text`.
+pub fn entry(name: String) -> String {
+  match name.split_once(".") {
+    Some((owner, member)) => owner.to_lower() + "_" + member,
+    None => name,
+  }
+}
+
+// The primitives of SOURCE. `raw_*` names are Preview 1 calls.
+pub const PRIMITIVES: Array[String] = [
+  "raw_path_open", "raw_path_filestat_get", "raw_path_rename", "raw_path_create_directory",
+  "raw_path_remove_directory", "raw_path_unlink_file", "raw_fd_read", "raw_fd_write", "raw_fd_pread",
+  "raw_fd_pwrite", "raw_fd_close", "raw_fd_readdir", "raw_fd_filestat_get", "raw_fd_fdstat_get",
+  "raw_fd_sync", "raw_poll_oneoff", "raw_random_get", "raw_environ_sizes_get", "raw_environ_get",
+  "load8", "load32", "load64", "store32", "store64", "reserve", "put", "text", "octets",
+  "cell", "peek", "poke", "names", "insert", "columns", "column", "started", "load", "save"
+]
+
+pub const SOURCE: String = r"""module std.wasi_host
+
+pub fn raw_path_open(dir: Int, lookup: Int, path: Int, len: Int, flags: Int, rights: Int, inherit: Int, mode: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_path_filestat_get(dir: Int, lookup: Int, path: Int, len: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_path_rename(dir: Int, path: Int, len: Int, to: Int, name: Int, size: Int) -> Int effects { Async } { 0 }
+pub fn raw_path_create_directory(dir: Int, path: Int, len: Int) -> Int effects { Async } { 0 }
+pub fn raw_path_remove_directory(dir: Int, path: Int, len: Int) -> Int effects { Async } { 0 }
+pub fn raw_path_unlink_file(dir: Int, path: Int, len: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_read(fd: Int, vec: Int, count: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_write(fd: Int, vec: Int, count: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_pread(fd: Int, vec: Int, count: Int, offset: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_pwrite(fd: Int, vec: Int, count: Int, offset: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_close(fd: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_readdir(fd: Int, buffer: Int, len: Int, cookie: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_filestat_get(fd: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_fdstat_get(fd: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_fd_sync(fd: Int) -> Int effects { Async } { 0 }
+pub fn raw_poll_oneoff(subscriptions: Int, events: Int, count: Int, out: Int) -> Int effects { Async } { 0 }
+pub fn raw_random_get(out: Int, len: Int) -> Int effects { Async } { 0 }
+pub fn raw_environ_sizes_get(count: Int, size: Int) -> Int effects { Async } { 0 }
+pub fn raw_environ_get(table: Int, buffer: Int) -> Int effects { Async } { 0 }
+
+// Linear memory. Only the scratch area from SCRATCH is written, after
+// `reserve` has grown it to the given end address.
+pub fn load8(at: Int) -> Int effects { Async } { 0 }
+pub fn load32(at: Int) -> Int effects { Async } { 0 }
+pub fn load64(at: Int) -> Int effects { Async } { 0 }
+pub fn store32(at: Int, value: Int) -> Unit effects { Async } { () }
+pub fn store64(at: Int, value: Int) -> Unit effects { Async } { () }
+pub fn reserve(end: Int) -> Unit effects { Async } { () }
+pub fn put(at: Int, s: String) -> Unit effects { Async } { () }
+pub fn text(at: Int, len: Int) -> String effects { Async } { "" }
+pub fn octets(s: String) -> Array[Int] effects { Async } { [] }
+
+// Shared mutable objects. Arrays are values elsewhere, so each access to one
+// of these goes through an operation the optimizer cannot merge.
+pub fn cell(s: Stream) -> Array[Stream] effects { Async } { [s] }
+pub fn peek(c: Array[Stream]) -> Stream effects { Async } { c[0] }
+pub fn poke(c: Array[Stream], s: Stream) -> Unit effects { Async } { () }
+pub fn names(count: Int) -> Array[String] effects { Async } { [] }
+pub fn insert(xs: Array[String], count: Int, name: String) -> Unit effects { Async } { () }
+pub fn columns(count: Int) -> Array[Option[String]] effects { Async } { [] }
+pub fn column(xs: Array[Option[String]], i: Int, value: Option[String]) -> Unit effects { Async } { () }
+pub fn started() -> Bool effects { Async } { false }
+pub fn load() -> State effects { Async } { state() }
+pub fn save(s: State) -> Unit effects { Async } { () }
+
+// Intrinsics and record constructors.
+fn byte(s: String, i: Int) -> Int { 0 }
+fn part(s: String, start: Int, end: Int) -> String { "" }
+fn pack(xs: Array[Int]) -> String { "" }
+fn new_reader(c: Array[Stream]) -> FileReader { new_reader(c) }
+fn new_writer(c: Array[Stream]) -> FileWriter { new_writer(c) }
+fn new_lines(c: Array[Stream]) -> FileLines { new_lines(c) }
+fn new_records(c: Array[Stream]) -> CsvRecords { new_records(c) }
+fn new_buffer(c: Array[Stream]) -> ByteBuffer { new_buffer(c) }
+fn new_stdin(c: Array[Stream]) -> Stdin { new_stdin(c) }
+fn new_stdout(c: Array[Stream]) -> Stdout { new_stdout(c) }
+fn new_stderr(c: Array[Stream]) -> Stderr { new_stderr(c) }
+fn new_metadata(kind: String, size: Int, modified: Int) -> FileMetadata { new_metadata(kind, size, modified) }
+fn new_platform(os: String, arch: String, family: String, cpus: Int) -> Platform { new_platform(os, arch, family, cpus) }
+
+// The words below 12 are the transfer vector and counts of one call.
+const COUNT: Int = 8
+const OPENED: Int = 12
+const RANDOM: Int = 88
+const READ: Int = 96
+const CREATE: Int = 100
+const MODIFY: Int = 104
+const SCRATCH: Int = 128
+const NAME: Int = 192
+// Two calls fill one 64 KiB buffer. A module can be limited to one page.
+const CHUNK: Int = 32768
+const BUFFER: Int = 65536
+const BYTE_LIMIT: Int = 16777216
+const TEXT_LIMIT: Int = 4194304
+const CLOSED: String = "stream closed"
+
+// Stream kinds.
+const READER: Int = 1
+const WRITER: Int = 2
+const MEMORY: Int = 3
+const STDIN: Int = 4
+const STDOUT: Int = 5
+const STDERR: Int = 6
+const LINES: Int = 7
+const RECORDS: Int = 8
+
+// Stream states. The end of a file closes its descriptor and stays readable.
+const SHUT: Int = 0
+const OPEN: Int = 1
+const ENDED: Int = 2
+
+// A byte queue. Chunks are immutable strings, and appending merges chunks of
+// similar size, so many small writes stay linear up to a logarithm.
+struct Queue { chunks: Array[String], start: Int, size: Int }
+
+struct Stream { kind: Int, state: Int, fd: Int, offset: Int, queue: Queue, append: Bool, id: Int, failure: String, separator: String, quote: Int, index: Int }
+
+struct Settings { limit: Int, wait: Int, unified: Bool, temp: Option[String], platform: Bool, plain: Bool, keys: Array[String], values: Array[String] }
+
+// `raw` holds standard input not yet split into lines and `line` the rest of
+// a line that an Io read left. `input` keeps the outcome of Cli.stdin. `open`
+// lists the streams that own a descriptor.
+struct State { settings: Option[Settings], raw: Queue, line: Queue, input: Option[Result[String, String]], open: Array[Array[Stream]], temporary: Array[String], serial: Int, id: Int }
+
+fn empty() -> Queue { Queue { chunks: [], start: 0, size: 0 } }
+
+fn state() -> State { State { settings: None, raw: empty(), line: empty(), input: None, open: [], temporary: [], serial: 0, id: 0 } }
+
+fn current() -> State effects { Async } { if started() { load() } else { state() } }
+
+fn smaller(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+fn digits(n: Int) -> String {
+  let mut out = ""
+  let mut rest = n
+  while rest > 9 {
+    out = part("0123456789", rest % 10, rest % 10 + 1) + out
+    rest = rest / 10
+  }
+  part("0123456789", rest, rest + 1) + out
+}
+
+// Slicing an array needs the prelude. A queue holds few chunks.
+fn range(xs: Array[String], from: Int, to: Int) -> Array[String] {
+  let mut out: Array[String] = []
+  for i in from..<to { out = out.push(xs[i]) }
+  out
+}
+
+fn append(q: Queue, s: String) -> Queue {
+  if s.byte_len() == 0 { return q }
+  let mut last = s
+  let mut n = q.chunks.len()
+  // The first chunk may be partly consumed. Leave it alone.
+  while n > 1 && q.chunks[n - 1].byte_len() <= last.byte_len() {
+    last = q.chunks[n - 1] + last
+    n = n - 1
+  }
+  Queue { chunks: range(q.chunks, 0, n).push(last), size: q.size + s.byte_len(), ..q }
+}
+
+fn drop(q: Queue, count: Int) -> Queue {
+  let mut start = q.start + count
+  let mut i = 0
+  while i < q.chunks.len() && start >= q.chunks[i].byte_len() {
+    start = start - q.chunks[i].byte_len()
+    i = i + 1
+  }
+  if i == 0 { Queue { start, size: q.size - count, ..q } } else { Queue { chunks: range(q.chunks, i, q.chunks.len()), start, size: q.size - count } }
+}
+
+// The first `count` bytes. Chunks shrink geometrically towards the end, so
+// joining from the end copies each byte a few times at most.
+fn front(q: Queue, count: Int) -> String {
+  // Text that arrived in one read is not copied.
+  if q.start == 0 && q.chunks.len() > 0 && q.chunks[0].byte_len() == count { return q.chunks[0] }
+  let mut end = 0
+  let mut i = 0
+  while i < q.chunks.len() && end < q.start + count {
+    end = end + q.chunks[i].byte_len()
+    i = i + 1
+  }
+  let mut out = ""
+  while i > 0 {
+    i = i - 1
+    let c = q.chunks[i]
+    let base = end - c.byte_len()
+    let from = if q.start > base { q.start - base } else { 0 }
+    let to = smaller(c.byte_len(), q.start + count - base)
+    out = part(c, from, to) + out
+    end = base
+  }
+  out
+}
+
+fn failure(code: Int, path: String) -> String {
+  let what = if code == 44 { "file not found" } else if code == 2 || code == 63 || code == 76 { "permission denied" } else if code == 20 { "file already exists" } else if code == 31 { "is a directory" } else if code == 54 { "not a directory" } else if code == 55 { "directory not empty" } else { "" }
+  if path.byte_len() == 0 {
+    if what.byte_len() == 0 { "I/O error (WASI errno " + digits(code) + ")" } else { what }
+  } else if what.byte_len() == 0 {
+    path + ": I/O error (WASI errno " + digits(code) + ")"
+  } else { what + ": " + path }
+}
+
+fn has(s: String, at: Int, prefix: String) -> Bool {
+  if at + prefix.byte_len() > s.byte_len() { return false }
+  for i in 0..<prefix.byte_len() {
+    if byte(s, at + i) != byte(prefix, i) { return false }
+  }
+  true
+}
+
+fn valid(s: String) -> Bool {
+  let n = s.byte_len()
+  let mut i = 0
+  while i < n {
+    let a = byte(s, i)
+    i = i + 1
+    if a < 128 { continue }
+    let more = if a >= 194 && a < 224 { 1 } else if a >= 224 && a < 240 { 2 } else if a >= 240 && a < 245 { 3 } else { return false }
+    if i + more > n { return false }
+    let b = byte(s, i)
+    // Overlong forms, surrogates and scalars above U+10FFFF.
+    if a == 224 && b < 160 || a == 237 && b > 159 || a == 240 && b < 144 || a == 244 && b > 143 { return false }
+    for k in 0..<more {
+      let c = byte(s, i + k)
+      if c < 128 || c > 191 { return false }
+    }
+    i = i + more
+  }
+  true
+}
+
+// Names without a component of `/` and `..`, as the interpreter requires.
+// The runtime confines symbolic links to the granted directory.
+fn relative(path: String) -> Result[Unit, String] {
+  let n = path.byte_len()
+  let mut start = 0
+  let mut i = 0
+  let mut good = n > 0
+  while good && i <= n {
+    let b = if i < n { byte(path, i) } else { 47 }
+    if b == 47 {
+      if i == 0 || i - start == 2 && byte(path, start) == 46 && byte(path, start + 1) == 46 { good = false }
+      start = i + 1
+    } else if b == 92 || b == 58 || b == 0 { good = false }
+    i = i + 1
+  }
+  if good { Ok(()) } else { Err("expected a relative path inside the granted directory") }
+}
+
+// The components of a relative path without `.`, joined by `/`.
+fn normalized(path: String) -> String {
+  let n = path.byte_len()
+  let mut out = ""
+  let mut start = 0
+  for i in 0..=n {
+    if i == n || byte(path, i) == 47 {
+      let piece = part(path, start, i)
+      if piece.byte_len() > 0 && piece != "." { out = if out.byte_len() == 0 { piece } else { out + "/" + piece } }
+      start = i + 1
+    }
+  }
+  out
+}
+
+fn named(path: String) -> Result[Unit, String] {
+  if normalized(path).byte_len() == 0 { Err("cannot modify the granted root") } else { Ok(()) }
+}
+
+fn root(grant: Int, operation: String) -> Result[Int, String] effects { Async } {
+  let fd = load32(grant)
+  if fd == 0 { Err("permission denied: " + operation) } else { Ok(fd) }
+}
+
+fn place(path: String) -> Unit effects { Async } {
+  reserve(NAME + path.byte_len())
+  put(NAME, path)
+}
+
+// The file type and size are left in SCRATCH.
+fn inspect(dir: Int, path: String, follow: Int) -> Int effects { Async } {
+  place(path)
+  raw_path_filestat_get(dir, follow, NAME, path.byte_len(), SCRATCH)
+}
+
+fn kind() -> Int effects { Async } { load8(SCRATCH + 16) }
+
+fn regular(dir: Int, path: String) -> Result[Unit, String] effects { Async } {
+  let code = inspect(dir, path, 0)
+  if code != 0 { return Err(failure(code, path)) }
+  if kind() != 4 { return Err("expected a regular file") }
+  Ok(())
+}
+
+fn size_of(fd: Int) -> Result[Int, Int] effects { Async } {
+  reserve(NAME)
+  let code = raw_fd_filestat_get(fd, SCRATCH)
+  if code == 0 { Ok(load64(SCRATCH + 32)) } else { Err(code) }
+}
+
+fn opened(dir: Int, path: String, flags: Int, rights: Int, follow: Int) -> Result[Int, Int] effects { Async } {
+  place(path)
+  let code = raw_path_open(dir, follow, NAME, path.byte_len(), flags, rights, 0, 0, OPENED)
+  if code == 0 { Ok(load32(OPENED)) } else { Err(code) }
+}
+
+fn close(fd: Int) -> Unit effects { Async } {
+  let ignored = raw_fd_close(fd)
+}
+
+// fd_read, fd_seek and fd_filestat_get.
+const READING: Int = 2097158
+// fd_sync, fd_seek, fd_write and fd_filestat_get.
+const WRITING: Int = 2097236
+
+fn open_file(dir: Int, path: String) -> Result[Int, String] effects { Async } {
+  regular(dir, path)?
+  let fd = match opened(dir, path, 0, READING, 0) { Ok(fd) => fd, Err(code) => return Err(failure(code, path)) }
+  let code = raw_fd_filestat_get(fd, SCRATCH)
+  if code != 0 {
+    close(fd)
+    return Err(failure(code, path))
+  }
+  if kind() != 4 {
+    close(fd)
+    return Err("expected a regular file")
+  }
+  Ok(fd)
+}
+
+// One read at an offset. An empty string is the end of the file.
+fn pull(fd: Int, offset: Int, count: Int) -> Result[String, Int] effects { Async } {
+  let want = smaller(count, CHUNK)
+  reserve(SCRATCH + want)
+  store32(0, SCRATCH)
+  store32(4, want)
+  let code = if offset < 0 { raw_fd_read(fd, 0, 1, COUNT) } else { raw_fd_pread(fd, 0, 1, offset, COUNT) }
+  if code == 0 { Ok(text(SCRATCH, load32(COUNT))) } else { Err(code) }
+}
+
+// Up to `count` bytes from `offset`, fewer only at the end.
+fn fill(fd: Int, offset: Int, count: Int) -> Result[Queue, Int] effects { Async } {
+  let mut out = empty()
+  while out.size < count {
+    match pull(fd, offset + out.size, count - out.size) {
+      Ok(s) => {
+        if s.byte_len() == 0 { break }
+        out = append(out, s)
+      },
+      Err(code) => return Err(code),
+    }
+  }
+  Ok(out)
+}
+
+fn read_all(fd: Int, limit: Int) -> Result[String, Int] effects { Async } {
+  let q = fill(fd, 0, limit)?
+  Ok(front(q, q.size))
+}
+
+// Write everything, retrying short transfers. A negative offset is a console.
+fn push_out(fd: Int, offset: Int, s: String) -> Int effects { Async } {
+  let mut done = 0
+  while done < s.byte_len() {
+    let count = smaller(s.byte_len() - done, CHUNK)
+    reserve(SCRATCH + count)
+    put(SCRATCH, part(s, done, done + count))
+    store32(0, SCRATCH)
+    store32(4, count)
+    let code = if offset < 0 { raw_fd_write(fd, 0, 1, COUNT) } else { raw_fd_pwrite(fd, 0, 1, offset + done, COUNT) }
+    if code != 0 { return code }
+    let n = load32(COUNT)
+    // EIO: nothing was accepted and nothing was reported.
+    if n == 0 { return 29 }
+    done = done + n
+  }
+  0
+}
+
+fn text_size(size: Int, limit: Int) -> Result[Unit, String] {
+  if size <= limit { Ok(()) } else if limit == TEXT_LIMIT { Err("text exceeds 4 MiB") } else { Err("text exceeds " + digits(limit) + " bytes") }
+}
+
+fn check_bytes(xs: Array[Int]) -> Result[String, String] {
+  if xs.len() > BYTE_LIMIT { return Err("byte limit exceeded") }
+  for i in 0..<xs.len() {
+    if xs[i] < 0 || xs[i] > 255 { return Err("byte outside 0..255") }
+  }
+  Ok(pack(xs))
+}
+
+// Policy settings arrive as reserved environment variables (wasi_policy.rs).
+fn number(s: String, from: Int, fallback: Int) -> Int {
+  let mut n = 0
+  if from >= s.byte_len() || s.byte_len() - from > 12 { return fallback }
+  for i in from..<s.byte_len() {
+    let d = byte(s, i) - 48
+    if d < 0 || d > 9 { return fallback }
+    n = n * 10 + d
+  }
+  n
+}
+
+fn settings() -> Settings effects { Async } {
+  let st = current()
+  if let Some(found) = st.settings { return found }
+  let mut out = Settings { limit: TEXT_LIMIT, wait: 10000, unified: false, temp: None, platform: false, plain: false, keys: [], values: [] }
+  let mut lines: Array[String] = []
+  if raw_environ_sizes_get(0, 4) == 0 && load32(0) > 0 {
+    let count = load32(0)
+    let start = SCRATCH + 4 * count
+    reserve(start + load32(4))
+    if raw_environ_get(SCRATCH, start) == 0 {
+      for i in 0..<count {
+        let at = load32(SCRATCH + 4 * i)
+        let mut n = 0
+        while load8(at + n) != 0 { n = n + 1 }
+        lines = lines.push(text(at, n))
+      }
+    }
+  }
+  for line in lines {
+    if has(line, 0, "SHIKI_VALUE_") {
+      let mut i = 12
+      while i < line.byte_len() && byte(line, i) != 61 { i = i + 1 }
+      if i < line.byte_len() { out = Settings { keys: out.keys.push(part(line, 12, i)), values: out.values.push(part(line, i + 1, line.byte_len())), ..out } }
+    } else if has(line, 0, "SHIKI_WASI_FILE_LIMIT=") {
+      out = Settings { limit: number(line, 22, TEXT_LIMIT), ..out }
+    } else if has(line, 0, "SHIKI_WASI_TIMEOUT=") {
+      let wait = number(line, 19, 10000)
+      out = Settings { wait: if wait > 10000 { wait } else { 10000 }, ..out }
+    } else if line == "SHIKI_WASI_UNIFIED=1" {
+      out = Settings { unified: true, ..out }
+    } else if has(line, 0, "SHIKI_WASI_TEMP=") {
+      out = Settings { temp: Some(part(line, 16, line.byte_len())), ..out }
+    } else if line == "SHIKI_WASI_PLATFORM=1" {
+      out = Settings { platform: true, ..out }
+    } else if has(line, 0, "NO_COLOR=") && line.byte_len() > 9 {
+      out = Settings { plain: true, ..out }
+    }
+  }
+  save(State { settings: Some(out), ..st })
+  out
+}
+
+// Streams
+
+fn fresh(kind: Int, fd: Int, offset: Int, appending: Bool) -> Array[Stream] effects { Async } {
+  let st = current()
+  let c = cell(Stream { kind, state: OPEN, fd, offset, queue: empty(), append: appending, id: st.id, failure: "", separator: "", quote: 0, index: 0 })
+  save(State { id: st.id + 1, open: if fd > 2 { st.open.push(c) } else { st.open }, ..st })
+  c
+}
+
+// Release the descriptor of a stream and forget what it buffered.
+fn shut(c: Array[Stream], state: Int) -> Unit effects { Async } {
+  let s = peek(c)
+  poke(c, Stream { state, fd: 0, queue: empty(), ..s })
+  if s.fd > 2 {
+    close(s.fd)
+    let st = current()
+    let mut open: Array[Array[Stream]] = []
+    for other in st.open { if peek(other).id != s.id { open = open.push(other) } }
+    save(State { open, ..st })
+  }
+}
+
+// The size of the file, or None if the buffer and `extra` bytes do not fit.
+fn fits(s: Stream, extra: Int, limit: Int) -> Result[Option[Int], String] effects { Async } {
+  let disk = match size_of(s.fd) { Ok(n) => n, Err(code) => return Err(failure(code, "")) }
+  let end = (if s.append { disk } else { s.offset }) + s.queue.size + extra
+  Ok(if end <= limit && (s.append || disk <= limit) { Some(disk) } else { None })
+}
+
+fn exceeded(limit: Int) -> String { "file would exceed " + digits(limit) + " bytes" }
+
+// Write the buffer. A failure discards it and closes the writer.
+fn spill(c: Array[Stream]) -> Result[Unit, String] effects { Async } {
+  let s = peek(c)
+  if s.queue.size == 0 { return Ok(()) }
+  let limit = settings().limit
+  let disk = match fits(s, 0, limit) {
+    Ok(Some(disk)) => disk,
+    Ok(None) => {
+      shut(c, SHUT)
+      return Err(exceeded(limit))
+    },
+    Err(message) => {
+      shut(c, SHUT)
+      return Err(message)
+    },
+  }
+  let at = if s.append { disk } else { s.offset }
+  let code = push_out(s.fd, at, front(s.queue, s.queue.size))
+  if code != 0 {
+    shut(c, SHUT)
+    return Err(failure(code, ""))
+  }
+  poke(c, Stream { offset: s.offset + s.queue.size, queue: empty(), ..s })
+  Ok(())
+}
+
+// There is no finalizer for a writer the program dropped. Its text must be
+// visible to a later operation on the file, so every path operation first
+// writes the buffers out. The writer reports a failure on its next use.
+fn settle() -> Unit effects { Async } {
+  for c in current().open {
+    if peek(c).kind == WRITER {
+      match spill(c) {
+        Ok(_) => (),
+        Err(message) => { poke(c, Stream { failure: message, ..peek(c) }) },
+      }
+    }
+  }
+}
+
+// The end of the program, whether `main` returned, trapped or exited.
+pub fn finish() -> Unit effects { Async } {
+  if !started() { return () }
+  settle()
+  for c in current().open { shut(c, SHUT) }
+  let st = current()
+  if st.temporary.len() > 0 {
+    let modify = load32(MODIFY)
+    for i in 0..<st.temporary.len() {
+      let ignored = erase(modify, st.temporary[st.temporary.len() - 1 - i])
+    }
+  }
+}
+
+fn input_error(code: Int) -> String { if code == 25 { "stream did not contain valid UTF-8" } else { failure(code, "") } }
+
+// The next raw line of standard input with its LF, "" at the end.
+fn stdin_line() -> Result[String, String] effects { Async } {
+  let mut scanned = 0
+  loop {
+    let st = current()
+    let n = search(st.raw, 10, scanned)
+    if n < 0 {
+      scanned = st.raw.size
+      let more = match pull(0, -1, CHUNK) { Ok(s) => s, Err(code) => return Err(failure(code, "")) }
+      if more.byte_len() > 0 {
+        save(State { raw: append(st.raw, more), ..st })
+        continue
+      }
+    }
+    let count = if n < 0 { st.raw.size } else { n + 1 }
+    let line = front(st.raw, count)
+    save(State { raw: drop(st.raw, count), ..st })
+    if !valid(line) { return Err("stream did not contain valid UTF-8") }
+    return Ok(line)
+  }
+}
+
+// The position of a byte at or after `from`, or -1.
+fn search(q: Queue, wanted: Int, from: Int) -> Int {
+  let mut base = 0 - q.start
+  for c in q.chunks {
+    let n = c.byte_len()
+    if base + n > from {
+      let mut i = if from > base { from - base } else { 0 }
+      while i < n {
+        if byte(c, i) == wanted { return base + i }
+        i = i + 1
+      }
+    }
+    base = base + n
+  }
+  -1
+}
+
+// Make sure unread bytes are buffered unless the source has ended.
+fn refill(c: Array[Stream]) -> Result[Unit, String] effects { Async } {
+  let s = peek(c)
+  if s.queue.size > 0 || s.kind == MEMORY { return Ok(()) }
+  if s.kind == STDIN {
+    let st = current()
+    if st.line.size > 0 {
+      save(State { line: empty(), ..st })
+      poke(c, Stream { queue: st.line, ..s })
+      return Ok(())
+    }
+    poke(c, Stream { queue: append(empty(), stdin_line()?), ..s })
+    return Ok(())
+  }
+  match fill(s.fd, s.offset, BUFFER) {
+    Ok(q) => {
+      poke(c, Stream { queue: q, offset: s.offset + q.size, ..s })
+      Ok(())
+    },
+    Err(code) => Err(failure(code, "")),
+  }
+}
+
+fn take(c: Array[Stream], count: Int) -> String effects { Async } {
+  let s = peek(c)
+  let out = front(s.queue, count)
+  poke(c, Stream { queue: drop(s.queue, count), ..s })
+  out
+}
+
+// Bytes through a delimiter. `found` is false at the end of the stream, and
+// `full` when `limit` bytes held no delimiter.
+struct Scan { data: Queue, found: Bool, full: Bool }
+
+fn scan(c: Array[Stream], delimiter: Int, limit: Int) -> Result[Scan, String] effects { Async } {
+  let mut data = empty()
+  loop {
+    refill(c)?
+    let q = peek(c).queue
+    if q.size == 0 { return Ok(Scan { data, found: false, full: false }) }
+    let window = smaller(q.size, limit - data.size)
+    let at = search(q, delimiter, 0)
+    if at >= 0 && at < window { return Ok(Scan { data: append(data, take(c, at + 1)), found: true, full: false }) }
+    data = append(data, take(c, window))
+    if data.size == limit { return Ok(Scan { data, found: false, full: true }) }
+  }
+}
+
+// A line without its LF or CRLF terminator.
+fn stripped(s: String) -> String {
+  let n = s.byte_len()
+  if n > 0 && byte(s, n - 1) == 10 {
+    part(s, 0, if n > 1 && byte(s, n - 2) == 13 { n - 2 } else { n - 1 })
+  } else { s }
+}
+
+fn joined(q: Queue) -> String { front(q, q.size) }
+
+// Unread standard input is shared by every Stdin handle and Cli.read_line.
+fn put_back(c: Array[Stream]) -> Unit effects { Async } {
+  let s = peek(c)
+  if s.kind == STDIN && s.queue.size > 0 {
+    save(State { line: s.queue, ..current() })
+    poke(c, Stream { queue: empty(), ..s })
+  }
+}
+
+fn chunk_limit() -> Int effects { Async } { smaller(settings().limit, BYTE_LIMIT) }
+
+fn closed(c: Array[Stream]) -> Result[Stream, String] effects { Async } {
+  let s = peek(c)
+  if s.failure.byte_len() > 0 {
+    poke(c, Stream { failure: "", ..s })
+    return Err(s.failure)
+  }
+  if s.state == SHUT { Err(CLOSED) } else { Ok(s) }
+}
+
+// Account for the outcome of a read: an error closes the stream, and the end
+// of a file releases its descriptor.
+fn settled[T](c: Array[Stream], result: Result[Option[T], String]) -> Result[Option[T], String] effects { Async } {
+  put_back(c)
+  match result {
+    Ok(None) => { if peek(c).fd > 2 { shut(c, ENDED) } },
+    Ok(_) => (),
+    Err(_) => shut(c, SHUT),
+  }
+  result
+}
+
+pub fn io_read(c: Array[Stream], size: Int) -> Result[Option[Array[Int]], String] effects { Async } {
+  let s = closed(c)?
+  if s.state == ENDED { return Ok(None) }
+  if size < 1 { return Err("expected a positive read size") }
+  settled(c, read_some(c, smaller(size, chunk_limit())))
+}
+
+fn read_some(c: Array[Stream], size: Int) -> Result[Option[Array[Int]], String] effects { Async } {
+  refill(c)?
+  let n = smaller(peek(c).queue.size, size)
+  if n == 0 { Ok(None) } else { Ok(Some(octets(take(c, n)))) }
+}
+
+pub fn io_read_until(c: Array[Stream], delimiter: Int, limit: Int) -> Result[Option[Array[Int]], String] effects { Async } {
+  let s = closed(c)?
+  if s.state == ENDED { return Ok(None) }
+  if delimiter < 0 || delimiter > 255 { return Err("expected a delimiter byte of 0..255") }
+  let most = chunk_limit()
+  if limit < 1 || limit > most { return Err("expected a read size of 1.." + digits(most)) }
+  settled(c, read_to(c, delimiter, limit))
+}
+
+fn read_to(c: Array[Stream], delimiter: Int, limit: Int) -> Result[Option[Array[Int]], String] effects { Async } {
+  let found = scan(c, delimiter, limit)?
+  if found.full { return Err("delimiter not found within " + digits(limit) + " bytes") }
+  if found.data.size == 0 { Ok(None) } else { Ok(Some(octets(joined(found.data)))) }
+}
+
+pub fn io_read_line(c: Array[Stream]) -> Result[Option[String], String] effects { Async } {
+  let s = closed(c)?
+  if s.state == ENDED { return Ok(None) }
+  settled(c, read_text_line(c, settings().limit))
+}
+
+fn read_text_line(c: Array[Stream], limit: Int) -> Result[Option[String], String] effects { Async } {
+  // Two more bytes may belong to a CRLF terminator.
+  let found = scan(c, 10, limit + 2)?
+  if found.data.size == 0 { return Ok(None) }
+  let line = stripped(joined(found.data))
+  if found.full || line.byte_len() > limit { return Err("line exceeds " + digits(limit) + " bytes") }
+  if valid(line) { Ok(Some(line)) } else { Err("invalid UTF-8 line") }
+}
+
+fn console(s: Stream, data: String) -> Result[Unit, String] effects { Async } {
+  let code = push_out(if s.kind == STDOUT { 1 } else { 2 }, -1, data)
+  if code == 0 { Ok(()) } else { Err(failure(code, "")) }
+}
+
+pub fn io_write(c: Array[Stream], data: String) -> Result[Unit, String] effects { Async } {
+  let s = closed(c)?
+  if s.kind == STDOUT || s.kind == STDERR { return console(s, data) }
+  let limit = settings().limit
+  if s.kind == MEMORY {
+    if s.queue.size + data.byte_len() > limit { return Err("buffer would exceed " + digits(limit) + " bytes") }
+    poke(c, Stream { queue: append(s.queue, data), ..s })
+    return Ok(())
+  }
+  match fits(s, data.byte_len(), limit) {
+    Ok(Some(_)) => (),
+    Ok(None) => return Err(exceeded(limit)),
+    Err(message) => {
+      shut(c, SHUT)
+      return Err(message)
+    },
+  }
+  let q = append(s.queue, data)
+  poke(c, Stream { queue: q, ..s })
+  if q.size >= BUFFER { spill(c) } else { Ok(()) }
+}
+
+pub fn io_write_bytes(c: Array[Stream], data: Array[Int]) -> Result[Unit, String] effects { Async } {
+  // A file writer checks its argument before its state.
+  if peek(c).kind != WRITER { let s = closed(c)? }
+  io_write(c, check_bytes(data)?)
+}
+
+pub fn io_flush(c: Array[Stream]) -> Result[Unit, String] effects { Async } {
+  let s = closed(c)?
+  if s.kind == WRITER { spill(c) } else { Ok(()) }
+}
+
+pub fn io_close(c: Array[Stream]) -> Result[Unit, String] effects { Async } {
+  let s = peek(c)
+  if s.failure.byte_len() > 0 {
+    poke(c, Stream { failure: "", ..s })
+    return Err(s.failure)
+  }
+  if s.state == SHUT { return Ok(()) }
+  let result = if s.kind == WRITER { spill(c) } else { Ok(()) }
+  shut(c, SHUT)
+  result
+}
+
+pub fn io_stdin() -> Result[Stdin, String] effects { Async } { Ok(new_stdin(fresh(STDIN, 0, 0, false))) }
+pub fn io_stdout() -> Result[Stdout, String] effects { Async } { Ok(new_stdout(fresh(STDOUT, 1, 0, false))) }
+pub fn io_stderr() -> Result[Stderr, String] effects { Async } { Ok(new_stderr(fresh(STDERR, 2, 0, false))) }
+pub fn io_buffer() -> Result[ByteBuffer, String] effects { Async } { Ok(new_buffer(fresh(MEMORY, 0, 0, false))) }
+
+pub fn io_contents(c: Array[Stream]) -> Result[Array[Int], String] effects { Async } {
+  let q = closed(c)?.queue
+  if q.size > BYTE_LIMIT { return Err("byte limit exceeded") }
+  Ok(octets(joined(q)))
+}
+
+// Files
+
+pub fn fs_read_text(path: String) -> Result[String, String] effects { Async } {
+  let dir = root(READ, "Fs.read_text")?
+  relative(path)?
+  settle()
+  let fd = open_file(dir, path)?
+  let limit = settings().limit
+  let result = read_all(fd, limit + 1)
+  close(fd)
+  match result {
+    Ok(s) => {
+      if !valid(s) && s.byte_len() <= limit { return Err(path + ": stream did not contain valid UTF-8") }
+      text_size(s.byte_len(), limit)?
+      Ok(s)
+    },
+    Err(code) => Err(failure(code, path)),
+  }
+}
+
+pub fn fs_read_bytes(path: String) -> Result[Array[Int], String] effects { Async } {
+  let dir = root(READ, "Fs.read_bytes")?
+  relative(path)?
+  settle()
+  let fd = open_file(dir, path)?
+  let limit = chunk_limit()
+  let result = read_all(fd, limit + 1)
+  close(fd)
+  match result {
+    Ok(s) => if s.byte_len() > limit { Err("byte limit exceeded") } else { Ok(octets(s)) },
+    Err(code) => Err(failure(code, path)),
+  }
+}
+
+// O_CREAT | O_EXCL.
+fn create_file(dir: Int, path: String, data: String) -> Result[Unit, String] effects { Async } {
+  let fd = match opened(dir, path, 5, WRITING, 0) { Ok(fd) => fd, Err(code) => return Err(failure(code, path)) }
+  let code = push_out(fd, 0, data)
+  close(fd)
+  if code == 0 { Ok(()) } else { Err(failure(code, path)) }
+}
+
+pub fn fs_write_text(path: String, data: String) -> Result[Unit, String] effects { Async } {
+  let dir = root(CREATE, "Fs.write_text")?
+  relative(path)?
+  text_size(data.byte_len(), settings().limit)?
+  create_file(dir, path, data)
+}
+
+pub fn fs_write_bytes(path: String, data: Array[Int]) -> Result[Unit, String] effects { Async } {
+  let dir = root(CREATE, "Fs.write_bytes")?
+  relative(path)?
+  let bytes = check_bytes(data)?
+  if bytes.byte_len() > settings().limit { return Err("byte limit exceeded") }
+  create_file(dir, path, bytes)
+}
+
+// An entry that Fs.remove, Fs.rename and Fs.append_text may change.
+fn entry(dir: Int, path: String) -> Result[Int, String] effects { Async } {
+  named(path)?
+  let code = inspect(dir, path, 0)
+  if code != 0 { return Err(failure(code, path)) }
+  let found = kind()
+  if found == 3 || found == 4 { Ok(found) } else { Err("expected a regular file or directory") }
+}
+
+pub fn fs_append_text(path: String, data: String) -> Result[Unit, String] effects { Async } {
+  let dir = root(MODIFY, "Fs.append_text")?
+  relative(path)?
+  settle()
+  if entry(dir, path)? != 4 { return Err("expected a regular file") }
+  let fd = match opened(dir, path, 0, WRITING, 0) { Ok(fd) => fd, Err(code) => return Err(failure(code, path)) }
+  let result = append_to(fd, path, data, settings().limit)
+  close(fd)
+  result
+}
+
+fn append_to(fd: Int, path: String, data: String, limit: Int) -> Result[Unit, String] effects { Async } {
+  let size = match size_of(fd) { Ok(n) => n, Err(code) => return Err(failure(code, path)) }
+  if kind() != 4 { return Err("expected a regular file") }
+  text_size(size + data.byte_len(), limit)?
+  let code = push_out(fd, size, data)
+  if code == 0 { Ok(()) } else { Err(failure(code, path)) }
+}
+
+pub fn fs_replace_text(path: String, data: String) -> Result[Unit, String] effects { Async } {
+  relative(path)?
+  replace("Fs.replace_text", path, data, settings().limit)
+}
+
+pub fn fs_replace_bytes(path: String, data: Array[Int]) -> Result[Unit, String] effects { Async } {
+  relative(path)?
+  replace("Fs.replace_bytes", path, check_bytes(data)?, chunk_limit())
+}
+
+// Write a sibling file and rename it over the target, so a failure leaves
+// the original untouched. Preview 1 cannot copy permissions.
+fn replace(operation: String, path: String, data: String, limit: Int) -> Result[Unit, String] effects { Async } {
+  let dir = root(MODIFY, operation)?
+  let n = path.byte_len()
+  if byte(path, n - 1) == 47 { return Err("is a directory: " + path) }
+  let clean = normalized(path)
+  named(clean)?
+  if data.byte_len() > limit {
+    if operation == "Fs.replace_text" { text_size(data.byte_len(), limit)? }
+    return Err("byte limit exceeded")
+  }
+  settle()
+  let code = inspect(dir, path, 0)
+  if code == 44 {
+    if !settings().unified || load32(CREATE) == 0 { return Err("permission denied: " + operation) }
+  } else if code != 0 {
+    return Err(failure(code, path))
+  } else if kind() != 4 { return Err("expected a regular file") }
+  let mut slash = clean.byte_len()
+  while slash > 0 && byte(clean, slash - 1) != 47 { slash = slash - 1 }
+  // Another program may own a name. Never overwrite or remove its file.
+  for attempt in 0..<1024 {
+    let st = current()
+    save(State { serial: st.serial + 1, ..st })
+    let temporary = part(clean, 0, slash) + "." + part(clean, slash, clean.byte_len()) + "." + digits(st.serial) + ".shiki-tmp"
+    match opened(dir, temporary, 5, WRITING, 0) {
+      Ok(fd) => {
+        let mut code = push_out(fd, 0, data)
+        if code == 0 { code = raw_fd_sync(fd) }
+        close(fd)
+        if code == 0 { code = move_entry(dir, temporary, path) }
+        if code != 0 {
+          place(temporary)
+          let ignored = raw_path_unlink_file(dir, NAME, temporary.byte_len())
+          return Err(failure(code, path))
+        }
+        return Ok(())
+      },
+      Err(20) => (),
+      Err(code) => return Err(failure(code, path)),
+    }
+  }
+  Err(failure(20, path))
+}
+
+fn move_entry(dir: Int, path: String, to: String) -> Int effects { Async } {
+  let next = NAME + path.byte_len()
+  place(path + to)
+  raw_path_rename(dir, NAME, path.byte_len(), dir, next, to.byte_len())
+}
+
+pub fn fs_exists(path: String) -> Result[Bool, String] effects { Async } {
+  let dir = root(READ, "Fs.exists")?
+  relative(path)?
+  let code = inspect(dir, path, 0)
+  if code == 0 { Ok(true) } else if code == 44 { Ok(false) } else { Err(failure(code, path)) }
+}
+
+pub fn fs_metadata(path: String) -> Result[FileMetadata, String] effects { Async } {
+  let dir = root(READ, "Fs.metadata")?
+  relative(path)?
+  settle()
+  let code = inspect(dir, path, 0)
+  if code != 0 { return Err(failure(code, path)) }
+  let found = kind()
+  let label = if found == 4 { "file" } else if found == 3 { "directory" } else if found == 7 { "symlink" } else { "other" }
+  Ok(new_metadata(label, load64(SCRATCH + 32), load64(SCRATCH + 48) / 1000000))
+}
+
+// Entry names in directory order, in batches because each push copies its
+// array. `f` marks a name that is not a directory. `d` marks a directory or a
+// type the host did not report (0), so `erase` looks at the entry itself.
+fn entries(fd: Int, limit: Int) -> Result[Array[Array[String]], Int] effects { Async } {
+  let mut out: Array[Array[String]] = []
+  let mut batch: Array[String] = []
+  let mut cookie = 0
+  loop {
+    reserve(SCRATCH + CHUNK)
+    let code = raw_fd_readdir(fd, SCRATCH, CHUNK, cookie, COUNT)
+    if code != 0 { return Err(code) }
+    let used = load32(COUNT)
+    let mut at = 0
+    while at + 24 <= used {
+      let size = load32(SCRATCH + at + 16)
+      if at + 24 + size > used { break }
+      let name = text(SCRATCH + at + 24, size)
+      cookie = load64(SCRATCH + at)
+      if name != "." && name != ".." {
+        let found = load8(SCRATCH + at + 20)
+        batch = batch.push((if found == 3 || found == 0 { "d" } else { "f" }) + name)
+        if batch.len() == 256 {
+          out = out.push(batch)
+          batch = []
+        }
+      }
+      at = at + 24 + size
+    }
+    // A partial buffer is the last one. A full one resumes at its last entry.
+    if used < CHUNK || at == 0 || out.len() * 256 > limit { return Ok(out.push(batch)) }
+  }
+}
+
+fn directory(dir: Int, path: String, follow: Int, limit: Int) -> Result[Array[Array[String]], Int] effects { Async } {
+  // O_DIRECTORY. fd_readdir and fd_filestat_get.
+  let fd = opened(dir, path, 2, 2113536, follow)?
+  let result = entries(fd, limit)
+  close(fd)
+  result
+}
+
+pub fn fs_list(path: String) -> Result[Array[String], String] effects { Async } {
+  let dir = root(READ, "Fs.list")?
+  relative(path)?
+  match directory(dir, path, 1, 16384) {
+    Ok(found) => {
+      let count = (found.len() - 1) * 256 + found[found.len() - 1].len()
+      if count > 16384 { return Err("directory exceeds 16384 entries") }
+      let sorted = names(count)
+      let mut i = 0
+      for batch in found {
+        for entry in batch {
+          let name = part(entry, 1, entry.byte_len())
+          if !valid(name) { return Err("file name is not UTF-8") }
+          insert(sorted, i, name)
+          i = i + 1
+        }
+      }
+      Ok(sorted)
+    },
+    Err(25) => Err("file name is not UTF-8"),
+    Err(code) => Err(failure(code, path)),
+  }
+}
+
+pub fn fs_create_dir(path: String) -> Result[Unit, String] effects { Async } {
+  let dir = root(CREATE, "Fs.create_dir")?
+  relative(path)?
+  let code = make_directory(dir, path)
+  if code == 0 { Ok(()) } else { Err(failure(code, path)) }
+}
+
+fn make_directory(dir: Int, path: String) -> Int effects { Async } {
+  place(path)
+  raw_path_create_directory(dir, NAME, path.byte_len())
+}
+
+pub fn fs_remove(path: String) -> Result[Unit, String] effects { Async } {
+  let dir = root(MODIFY, "Fs.remove")?
+  relative(path)?
+  settle()
+  let folder = entry(dir, path)? == 3
+  let code = unlink(dir, path, folder)
+  if code == 0 { Ok(()) } else { Err(failure(code, path)) }
+}
+
+fn unlink(dir: Int, path: String, folder: Bool) -> Int effects { Async } {
+  place(path)
+  if folder { raw_path_remove_directory(dir, NAME, path.byte_len()) } else { raw_path_unlink_file(dir, NAME, path.byte_len()) }
+}
+
+pub fn fs_rename(path: String, to: String) -> Result[Unit, String] effects { Async } {
+  let dir = root(MODIFY, "Fs.rename")?
+  relative(path)?
+  settle()
+  let found = entry(dir, path)?
+  relative(to)?
+  named(to)?
+  let code = move_entry(dir, path, to)
+  if code == 0 { Ok(()) } else { Err(failure(code, path)) }
+}
+
+pub fn fs_open_reader(path: String) -> Result[FileReader, String] effects { Async } {
+  Ok(new_reader(source("Fs.open_reader", READER, path)?))
+}
+
+fn source(operation: String, kind: Int, path: String) -> Result[Array[Stream], String] effects { Async } {
+  let dir = root(READ, operation)?
+  relative(path)?
+  settle()
+  Ok(fresh(kind, open_file(dir, path)?, 0, false))
+}
+
+pub fn fs_create_writer(path: String) -> Result[FileWriter, String] effects { Async } {
+  let dir = root(CREATE, "Fs.create_writer")?
+  relative(path)?
+  match opened(dir, path, 5, WRITING, 0) {
+    Ok(fd) => Ok(new_writer(fresh(WRITER, fd, 0, false))),
+    Err(code) => Err(failure(code, path)),
+  }
+}
+
+pub fn fs_append_writer(path: String) -> Result[FileWriter, String] effects { Async } {
+  let dir = root(MODIFY, "Fs.append_writer")?
+  relative(path)?
+  named(path)?
+  settle()
+  regular(dir, path)?
+  let fd = match opened(dir, path, 0, WRITING, 0) { Ok(fd) => fd, Err(code) => return Err(failure(code, path)) }
+  match size_of(fd) {
+    Ok(_) => {
+      if kind() == 4 { return Ok(new_writer(fresh(WRITER, fd, 0, true))) }
+      close(fd)
+      Err("expected a regular file")
+    },
+    Err(code) => {
+      close(fd)
+      Err(failure(code, path))
+    },
+  }
+}
+
+pub fn fs_lines(path: String) -> Result[FileLines, String] effects { Async } {
+  Ok(new_lines(source("Fs.lines", LINES, path)?))
+}
+
+fn file_stream(c: Array[Stream]) -> Result[Stream, String] effects { Async } {
+  let s = peek(c)
+  if s.state == SHUT { Err("file stream closed") } else { Ok(s) }
+}
+
+pub fn fs_next(c: Array[Stream]) -> Result[Option[String], String] effects { Async } {
+  if file_stream(c)?.state == ENDED { return Ok(None) }
+  settled(c, next_line(c, settings().limit))
+}
+
+fn next_line(c: Array[Stream], limit: Int) -> Result[Option[String], String] effects { Async } {
+  let found = scan(c, 10, limit + 2)?
+  if found.data.size == 0 { return Ok(None) }
+  let line = stripped(joined(found.data))
+  text_size(line.byte_len(), limit)?
+  if valid(line) { Ok(Some(line)) } else { Err("invalid UTF-8") }
+}
+
+pub fn fs_close(c: Array[Stream]) -> Result[Unit, String] effects { Async } {
+  if peek(c).state != SHUT { shut(c, SHUT) }
+  Ok(())
+}
+
+pub fn fs_close_records(c: Array[Stream]) -> Result[Unit, String] effects { Async } { fs_close(c) }
+
+pub fn fs_csv(path: String, separator: String, quote: String) -> Result[CsvRecords, String] effects { Async } {
+  let c = source("Fs.csv", RECORDS, path)?
+  let q = byte(quote, 0)
+  let punctuation = quote.byte_len() == 1 && (q > 32 && q < 48 || q > 57 && q < 65 || q > 90 && q < 97 || q > 122 && q < 127)
+  let message = if separator == "\r" || separator == "\n" || separator == "\0" || separator == "\u{feff}" { "invalid CSV delimiter" } else if !punctuation { "CSV quote must be ASCII punctuation" } else if quote == separator { "CSV quote must differ from the delimiter" } else { "" }
+  if message.byte_len() > 0 {
+    shut(c, SHUT)
+    return Err(message)
+  }
+  poke(c, Stream { separator, quote: q, ..peek(c) })
+  Ok(new_records(c))
+}
+
+pub fn fs_next_record(c: Array[Stream]) -> Result[Option[Array[Option[String]]], String] effects { Async } {
+  if file_stream(c)?.state == ENDED { return Ok(None) }
+  settled(c, next_record(c, settings().limit))
+}
+
+// The end of a record is an LF outside quotes. A quote opens a quoted cell
+// only at the start of a field (RFC 4180).
+struct Position { mode: Int, matched: Int, ended: Bool }
+
+const FIELD: Int = 0
+const PLAIN: Int = 1
+const QUOTED: Int = 2
+const QUOTE: Int = 3
+
+fn advance(p: Position, b: Int, separator: String, quote: Int) -> Position {
+  if p.mode == QUOTED { return Position { mode: if b == quote { QUOTE } else { QUOTED }, ..p } }
+  if b == quote && p.mode != PLAIN { return Position { mode: QUOTED, matched: 0, ended: false } }
+  if b == 10 { return Position { ended: true, ..p } }
+  let matched = if p.mode == PLAIN { p.matched } else { 0 }
+  if b == byte(separator, matched) {
+    if matched + 1 == separator.byte_len() { return Position { mode: FIELD, matched: 0, ended: false } }
+    return Position { mode: PLAIN, matched: matched + 1, ended: false }
+  }
+  Position { mode: PLAIN, matched: if b == byte(separator, 0) && separator.byte_len() > 1 { 1 } else { 0 }, ended: false }
+}
+
+fn next_record(c: Array[Stream], limit: Int) -> Result[Option[Array[Option[String]]], String] effects { Async } {
+  let s = peek(c)
+  let number = "CSV record " + digits(s.index + 1)
+  let mut p = Position { mode: FIELD, matched: 0, ended: false }
+  let mut data = empty()
+  // A leading byte order mark is not part of the first field.
+  let mut skip = 0
+  if s.index == 0 {
+    refill(c)?
+    let q = peek(c).queue
+    if q.size >= 3 && front(q, 3) == "\u{feff}" { skip = 3 }
+  }
+  while !p.ended {
+    refill(c)?
+    let buffered = joined(peek(c).queue)
+    let n = buffered.byte_len()
+    if n == 0 { break }
+    let mut i = skip
+    while i < n && !p.ended {
+      p = advance(p, byte(buffered, i), s.separator, s.quote)
+      i = i + 1
+    }
+    if data.size + i > limit + (if s.index == 0 { 5 } else { 2 }) { return Err(number + " exceeds " + digits(limit) + " bytes") }
+    data = append(data, part(take(c, i), skip, i))
+    skip = 0
+  }
+  let line = joined(data)
+  if line.byte_len() == 0 { return Ok(None) }
+  poke(c, Stream { index: s.index + 1, ..peek(c) })
+  if stripped(line).byte_len() > limit { return Err(number + " exceeds " + digits(limit) + " bytes") }
+  if !valid(line) { return Err(number + ": invalid UTF-8") }
+  // Count the cells before filling an array of that size.
+  let count = match cells(line, s.separator, s.quote, columns(0), false) { Ok(n) => n, Err(message) => return Err(number + ": " + message) }
+  let out = columns(count)
+  let ignored = cells(line, s.separator, s.quote, out, true)
+  Ok(Some(out))
+}
+
+fn cells(line: String, separator: String, quote: Int, out: Array[Option[String]], store: Bool) -> Result[Int, String] effects { Async } {
+  let n = line.byte_len()
+  let mut i = 0
+  let mut count = 0
+  loop {
+    if count == 65536 { return Err("too many columns") }
+    let quoted = i < n && byte(line, i) == quote
+    let mut value = ""
+    if quoted {
+      i = i + 1
+      let mut start = i
+      loop {
+        while i < n && byte(line, i) != quote { i = i + 1 }
+        if i >= n { return Err("unexpected end of input") }
+        i = i + 1
+        if i < n && byte(line, i) == quote {
+          // A doubled quote is one quote. Keep the first and skip the second.
+          if store { value = value + part(line, start, i) }
+          i = i + 1
+          start = i
+        } else {
+          if store { value = value + part(line, start, i - 1) }
+          break
+        }
+      }
+    } else {
+      let start = i
+      while i < n && byte(line, i) != 13 && byte(line, i) != 10 && byte(line, i) != quote && !has(line, i, separator) { i = i + 1 }
+      if store { value = part(line, start, i) }
+    }
+    if store { column(out, count, if value.byte_len() == 0 && !quoted { None } else { Some(value) }) }
+    count = count + 1
+    if has(line, i, separator) {
+      i = i + separator.byte_len()
+      continue
+    }
+    if i < n && byte(line, i) == 13 {
+      i = i + 1
+      if i >= n || byte(line, i) != 10 { return Err("expected LF after CR") }
+      i = i + 1
+    } else if i < n && byte(line, i) == 10 { i = i + 1 } else if i < n { return Err("unexpected quote or data after closing quote") }
+    if i < n { return Err("unexpected data after record") }
+    return Ok(count)
+  }
+}
+
+// Temporary entries. Names are a serial number, so a program observes no
+// randomness, and `finish` removes what the program left.
+fn name_part(s: String, what: String, limit: Int) -> Result[Unit, String] {
+  let mut good = s.byte_len() <= limit
+  for i in 0..<s.byte_len() {
+    let b = byte(s, i)
+    if b < 32 || b == 127 || b == 47 || b == 92 || b == 58 { good = false }
+    // C1 control characters.
+    if b == 194 && byte(s, i + 1) < 160 { good = false }
+  }
+  if good { Ok(()) } else { Err("temporary " + what + " must be at most " + digits(limit) + " bytes without '/', '\\', ':' or control characters") }
+}
+
+fn create_temporary(operation: String, prefix: String, suffix: String, folder: Bool) -> Result[String, String] effects { Async } {
+  let area = match settings().temp { Some(area) => area, None => return Err("permission denied: " + operation) }
+  let modify = root(MODIFY, operation)?
+  let dir = root(CREATE, operation)?
+  name_part(prefix, "prefix", 64)?
+  name_part(suffix, "suffix", 32)?
+  if current().temporary.len() >= 4096 { return Err("too many temporary entries (4096)") }
+  if area.byte_len() > 0 {
+    for i in 1..=area.byte_len() {
+      if i == area.byte_len() || byte(area, i) == 47 {
+        let code = make_directory(dir, part(area, 0, i))
+        if code != 0 && code != 20 { return Err(failure(code, "")) }
+      }
+    }
+    let code = inspect(dir, area, 1)
+    if code != 0 { return Err(failure(code, "")) }
+    if kind() != 3 { return Err("files.temp is not a directory") }
+  }
+  for attempt in 0..<1024 {
+    let st = current()
+    save(State { serial: st.serial + 1, ..st })
+    let path = (if area.byte_len() == 0 { "" } else { area + "/" }) + prefix + digits(st.serial + 1) + suffix
+    let mut code = 0
+    if folder { code = make_directory(dir, path) } else {
+      match opened(dir, path, 5, WRITING, 0) { Ok(fd) => close(fd), Err(e) => { code = e } }
+    }
+    if code == 0 {
+      let st = current()
+      save(State { temporary: st.temporary.push(path), ..st })
+      return Ok(path)
+    }
+    if code != 20 { return Err(failure(code, "")) }
+  }
+  Err("no free temporary name after 1024 attempts")
+}
+
+pub fn fs_create_temp_dir(prefix: String) -> Result[String, String] effects { Async } { create_temporary("Fs.create_temp_dir", prefix, "", true) }
+
+pub fn fs_create_temp_file(prefix: String, suffix: String) -> Result[String, String] effects { Async } { create_temporary("Fs.create_temp_file", prefix, suffix, false) }
+
+pub fn fs_remove_temp(path: String) -> Result[Unit, String] effects { Async } {
+  if settings().temp == None { return Err("permission denied: Fs.remove_temp") }
+  let dir = root(MODIFY, "Fs.remove_temp")?
+  relative(path)?
+  let clean = normalized(path)
+  settle()
+  let st = current()
+  let mut kept: Array[String] = []
+  for entry in st.temporary { if normalized(entry) != clean { kept = kept.push(entry) } }
+  if kept.len() == st.temporary.len() { return Err("expected a path returned by Fs.create_temp_dir or Fs.create_temp_file") }
+  let code = erase(dir, clean)
+  if code != 0 { return Err(failure(code, "")) }
+  save(State { temporary: kept, ..current() })
+  Ok(())
+}
+
+// Remove a tree without following links. A missing entry counts as removed.
+fn erase(dir: Int, path: String) -> Int effects { Async } {
+  let code = inspect(dir, path, 0)
+  if code == 44 { return 0 }
+  if code != 0 { return code }
+  if kind() != 3 { return unlink(dir, path, false) }
+  match directory(dir, path, 0, 1073741824) {
+    Ok(found) => {
+      for batch in found {
+        for name in batch {
+          let child = path + "/" + part(name, 1, name.byte_len())
+          let code = if byte(name, 0) == 100 { erase(dir, child) } else { unlink(dir, child, false) }
+          if code != 0 { return code }
+        }
+      }
+    },
+    Err(code) => return code,
+  }
+  unlink(dir, path, true)
+}
+
+// Environment, clock and terminal
+
+pub fn env_get(name: String) -> Result[Option[String], String] effects { Async } {
+  let s = settings()
+  for i in 0..<s.keys.len() {
+    if s.keys[i] == name {
+      let value = s.values[i]
+      let state = byte(value, 0)
+      if state == 50 { return Err("environment value exceeds 64 KiB") }
+      if state == 51 { return Err("environment value is not UTF-8") }
+      return Ok(if state == 49 { Some(part(value, 1, value.byte_len())) } else { None })
+    }
+  }
+  Err("permission denied: Env.get")
+}
+
+pub fn env_list() -> Result[Array[(String, String)], String] effects { Async } {
+  let s = settings()
+  if s.keys.len() == 0 { return Err("permission denied: Env.list") }
+  let sorted = names(s.keys.len())
+  // No byte sorts before the separator, so this is the order of the names.
+  for i in 0..<s.keys.len() { insert(sorted, i, s.keys[i] + "\0" + s.values[i]) }
+  let mut out: Array[(String, String)] = []
+  let mut left = 65536
+  for line in sorted {
+    let mut i = 0
+    while byte(line, i) != 0 { i = i + 1 }
+    let state = byte(line, i + 1)
+    if state == 48 { continue }
+    if state == 51 { return Err("environment value is not UTF-8") }
+    left = left - (line.byte_len() - 2)
+    if left < 0 || state == 50 { return Err("environment list exceeds 64 KiB") }
+    out = out.push((part(line, 0, i), part(line, i + 2, line.byte_len())))
+  }
+  Ok(out)
+}
+
+pub fn uuid_v4() -> Result[String, String] effects { Async } {
+  if load32(RANDOM) == 0 { return Err("permission denied: Uuid.v4") }
+  reserve(SCRATCH + 16)
+  if raw_random_get(SCRATCH, 16) != 0 { return Err("OS entropy unavailable") }
+  let hex = "0123456789abcdef"
+  let mut out = ""
+  for i in 0..<16 {
+    let b = load8(SCRATCH + i)
+    let b = if i == 6 { 64 + b % 16 } else if i == 8 { 128 + b % 64 } else { b }
+    if i == 4 || i == 6 || i == 8 || i == 10 { out = out + "-" }
+    out = out + part(hex, b / 16, b / 16 + 1) + part(hex, b % 16, b % 16 + 1)
+  }
+  Ok(out)
+}
+
+pub fn sys_platform() -> Result[Platform, String] effects { Async } {
+  if !settings().platform { return Err("permission denied: Sys.platform") }
+  Ok(new_platform("wasi", "wasm32", "wasm", 1))
+}
+
+pub fn task_sleep(ms: Int) -> Result[Unit, String] effects { Async } {
+  if ms < 0 { return Err("negative duration") }
+  let limit = settings().wait
+  if ms > limit {
+    let most = if limit % 1000 == 0 { digits(limit / 1000) + " seconds" } else { digits(limit) + " ms" }
+    return Err("duration exceeds " + most + "; raise timeout_ms in the policy")
+  }
+  // One relative subscription to the monotonic clock.
+  reserve(SCRATCH + 80)
+  store64(SCRATCH, 0)
+  store64(SCRATCH + 8, 0)
+  store64(SCRATCH + 16, 1)
+  store64(SCRATCH + 24, ms * 1000000)
+  store64(SCRATCH + 32, 0)
+  store64(SCRATCH + 40, 0)
+  let code = raw_poll_oneoff(SCRATCH, SCRATCH + 48, 1, COUNT)
+  if code == 0 { Ok(()) } else { Err(failure(code, "")) }
+}
+
+pub fn cli_stdin() -> Result[String, String] effects { Async } {
+  let st = current()
+  if let Some(result) = st.input { return result }
+  let mut raw = st.raw
+  loop {
+    match pull(0, -1, CHUNK) {
+      Ok(s) => {
+        if s.byte_len() == 0 { break }
+        raw = append(raw, s)
+      },
+      Err(code) => {
+        save(State { raw, ..st })
+        return Err(failure(code, ""))
+      },
+    }
+  }
+  let out = if st.line.size == 0 { joined(raw) } else { joined(st.line) + joined(raw) }
+  let result = if valid(out) { Ok(out) } else { Err("stream did not contain valid UTF-8") }
+  // Cli.read_line and Io.stdin still read this text, as in the interpreter.
+  // It is the same string, not a copy.
+  save(State { raw: append(empty(), out), line: empty(), input: Some(result), ..st })
+  result
+}
+
+pub fn cli_read_line() -> Result[Option[String], String] effects { Async } {
+  let st = current()
+  let mut line = joined(st.line)
+  save(State { line: empty(), ..st })
+  if !valid(line) { return Err("invalid UTF-8 line") }
+  if line.byte_len() == 0 || byte(line, line.byte_len() - 1) != 10 { line = line + stdin_line()? }
+  Ok(if line.byte_len() == 0 { None } else { Some(stripped(line)) })
+}
+
+fn terminal(fd: Int) -> Bool effects { Async } {
+  reserve(NAME)
+  raw_fd_fdstat_get(fd, SCRATCH) == 0 && load8(SCRATCH) == 2
+}
+
+pub fn cli_is_terminal(name: String) -> Result[Bool, String] effects { Async } {
+  if name == "stdout" { Ok(terminal(1)) } else if name == "stderr" { Ok(terminal(2)) } else { Err("expected stdout or stderr") }
+}
+
+pub fn cli_color(s: String, name: String) -> Result[String, String] effects { Async } {
+  let known = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+  for i in 0..<8 {
+    if known[i] == name {
+      return Ok(if terminal(1) && !settings().plain { "\u{1b}[" + digits(30 + i) + "m" + s + "\u{1b}[0m" } else { s })
+    }
+  }
+  Err("unknown terminal color; expected one of 'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan' or 'white'")
+}
+
+pub fn cli_progress(done: Int, total: Int, label: String) -> Result[Unit, String] effects { Async } {
+  if total <= 0 || done < 0 || done > total { return Err("expected 0 <= done <= total and total > 0") }
+  if !terminal(2) { return Ok(()) }
+  // Scale both numbers down instead of overflowing in 100 * done.
+  let share = if total > 90000000000000000 { (done / 1000) * 100 / (total / 1000) } else { done * 100 / total }
+  let pad = if share < 10 { "  " } else if share < 100 { " " } else { "" }
+  let line = "\r\u{1b}[2K" + label + " " + digits(done) + "/" + digits(total) + " (" + pad + digits(share) + "%)" + if done == total { "\n" } else { "" }
+  let code = push_out(2, -1, line)
+  if code == 0 { Ok(()) } else { Err(failure(code, "")) }
+}
+"""

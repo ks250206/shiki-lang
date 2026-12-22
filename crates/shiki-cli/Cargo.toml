@@ -300,6 +300,10 @@ name = "wasip2"
 path = "tests/wasip2.rs"
 
 [[test]]
+name = "wasi_host"
+path = "tests/wasi_host.rs"
+
+[[test]]
 name = "wasi_http_sockets"
 path = "tests/wasi_http_sockets.rs"
 

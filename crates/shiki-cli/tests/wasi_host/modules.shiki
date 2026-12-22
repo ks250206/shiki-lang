@@ -1,0 +1,15 @@
+import std.fs
+import std.path
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await fs.create_dir_all("a/b/c")?
+  await fs.write_text("a/x.txt", "1\n2\n")?
+  await fs.copy_text("a/x.txt", "a/b/y.txt")?
+  await fs.copy_bytes("a/x.txt", "a/b/c/z.bin")?
+  println(await fs.is_dir("a/b")?)
+  println(await fs.is_file("a/b")?)
+  println(await fs.read_all_lines("a/x.txt", 10)?)
+  println(await fs.walk("a", 100)?)
+  println((await fs.read_text(path.join("a", "none"))).is_err())
+  Ok(())
+}

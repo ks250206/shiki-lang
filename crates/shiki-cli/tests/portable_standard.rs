@@ -1268,8 +1268,11 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
             &["run", "main.shiki", "--target", "wasm", "--format=json"],
             &["build", "main.shiki", "--target", "js", "--format=json"],
         ] {
-            // Native builds run file streams (ADR 0183).
-            if op == "Fs.create_writer" && args[3] == "native" {
+            // Native builds run file streams (ADR 0183), and WASI runs every
+            // stream but a socket (ADR 0358).
+            if op == "Fs.create_writer" && args[3] == "native"
+                || op != "Udp.bind" && args[3] == "wasm"
+            {
                 continue;
             }
             let output = shiki_command()

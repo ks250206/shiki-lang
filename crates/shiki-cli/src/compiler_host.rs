@@ -51,12 +51,15 @@ pub fn host_command(program: &str, cwd: &str) -> std::io::Result<std::process::C
 pub const PRELUDE: &str = shiki_interpreter::ir::prelude::SOURCE;
 
 /// Wasmtime starts with an empty guest environment. Forward only the
-/// explicit opt-out, including when running an already compiled artifact.
+/// explicit opt-outs, including when running an already compiled artifact.
+/// `Env.get` reads neither of them.
 pub fn wasi_debug_args() -> impl Iterator<Item = &'static str> {
-    (std::env::var("SHIKI_NO_DBG").as_deref() == Ok("1"))
-        .then_some(["--env", "SHIKI_NO_DBG=1"])
+    let debug = std::env::var("SHIKI_NO_DBG").as_deref() == Ok("1");
+    let plain = std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty());
+    [(debug, "SHIKI_NO_DBG=1"), (plain, "NO_COLOR=1")]
         .into_iter()
-        .flatten()
+        .filter(|(on, _)| *on)
+        .flat_map(|(_, value)| ["--env", value])
 }
 
 // Requests run serially on the CLI's large-stack worker.

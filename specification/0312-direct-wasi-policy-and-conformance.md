@@ -52,3 +52,10 @@ interpreter, WASI and JS. Native user objects reject F64 intrinsics, so
 the legacy native decimal comparison still requires Rust.
 The historical --backends-only route accounting suite deliberately selects
 the Stage 0 driver via --pipeline. It remains a separate compatibility test.
+
+## Addendum: host operations of #648
+
+[ADR 0358](0358-wasi-host-operations.md) replaces the file paragraph above.
+The operations now run in the shared runtime of `compiler/wasi_host.shiki`,
+report the cause of a file error, and take `files.temp`, `file_limit`,
+`timeout_ms` and `system` from the policy.

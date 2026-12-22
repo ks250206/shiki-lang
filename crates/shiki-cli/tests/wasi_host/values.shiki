@@ -1,0 +1,61 @@
+struct Log { out: FileWriter, count: Int }
+async fn add(self: Log, s: String) -> Result[Log, String] effects { Async, FileSystem } {
+    await Io.write(self.out, format("{}:{};", self.count, s))?
+    Ok(Log { count: self.count + 1, ..self })
+}
+enum Source { File(FileReader), Memory(ByteBuffer) }
+async fn next(s: Source) -> Result[Option[String], String] effects { Async, FileSystem } {
+  match s {
+    Source.File(r) => await Io.read_line(r),
+    Source.Memory(b) => await Io.read_line(b),
+  }
+}
+async fn guarded(fail: Bool) -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await Fs.write_text("g.txt", "g")?
+  defer { println("defer") }
+  errdefer { println("errdefer") }
+  if fail { return Err("asked") }
+  await Fs.remove("g.txt")?
+  Ok(())
+}
+async fn depth(n: Int) -> Result[Int, String] effects { Async, FileSystem } {
+  if n == 0 { return Ok(if await Fs.exists("v.txt")? { 1 } else { 0 }) }
+  let d = await depth(n - 1)?
+  Ok(d + 1)
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  await Fs.write_text("v.txt", "hello\n")?
+  let mut log = Log { out: await Fs.create_writer("log")?, count: 0 }
+  log = await add(log, "a")?
+  log = await add(log, "b")?
+  println(log)
+  await Io.close(log.out)?
+  println(await Fs.read_text("log")?)
+  let b = await Io.buffer()?
+  await Io.write(b, "m1\nm2")?
+  let sources = [Source.File(await Fs.open_reader("v.txt")?), Source.Memory(b)]
+  for s in sources { println(await next(s)?) }
+  println(await next(sources[1])?)
+  println(await guarded(false))
+  println(await guarded(true))
+  println(await depth(20)?)
+  println(await Fs.write_bytes("bin", [0, 128, 255]))
+  println(await Fs.read_bytes("bin")?)
+  println(await Fs.write_bytes("bin2", [0, 256]))
+  println(await Fs.exists("bin2")?)
+  println(await Fs.append_writer("missing"))
+  let w = await Fs.append_writer("bin")?
+  await Io.write(w, [1])?
+  await Io.close(w)?
+  println((await Fs.metadata("bin")?).size)
+  println(await Io.contents(b))
+  println(await Fs.replace_bytes("bin", []))
+  println((await Fs.read_text("bin")?).byte_len())
+  println(await Io.buffer())
+  println(await Fs.create_writer("o"))
+  println(await Fs.open_reader("o"))
+  println(await Fs.lines("o"))
+  println(await Fs.csv("o", ',', '"'))
+  println(await Io.stdout())
+  Ok(())
+}

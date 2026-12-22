@@ -1,4 +1,6 @@
-//! ADR 0312. Decode a single snapshot before constructing any Wasmtime arguments.
+//! ADRs 0312 and 0358. Decode a single snapshot before constructing any
+//! Wasmtime arguments. Settings reach the guest runtime of wasi_host.shiki as
+//! reserved SHIKI_WASI_* variables, which Env.get can never name.
 use serde::Deserialize;
 use std::{
     fs,
@@ -18,6 +20,9 @@ struct Grants {
     environment: Vec<String>,
     clock: bool,
     random: bool,
+    file_limit: Option<u32>,
+    timeout_ms: Option<u32>,
+    system: Vec<String>,
     network: Vec<SocketAddr>,
     dns: Vec<String>,
     udp: Vec<Datagrams>,
@@ -28,6 +33,34 @@ struct Grants {
 struct Files {
     root: PathBuf,
     allow: Vec<String>,
+    temp: Option<String>,
+}
+
+/// `files.temp` without `.` components, with the path rules of the guest.
+fn temporary(area: &str) -> Result<String, String> {
+    let parts: Vec<_> = area.split('/').collect();
+    if area.is_empty()
+        || area.starts_with('/')
+        || area.contains(['\\', ':', '\0'])
+        || parts.contains(&"..")
+    {
+        return Err("invalid policy: files.temp must be a relative path inside files.root".into());
+    }
+    Ok(parts
+        .into_iter()
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+/// The same bounds as the interpreter's policy.
+fn bounded(value: Option<u32>, most: u32) -> Result<Option<u32>, String> {
+    match value {
+        Some(n) if !(1..=most).contains(&n) => {
+            Err(format!("invalid policy: expected a limit in 1..={most}"))
+        }
+        _ => Ok(value),
+    }
 }
 
 #[derive(Deserialize)]
@@ -153,10 +186,6 @@ fn destinations(g: &Grants) -> Result<Network, String> {
 }
 
 type Arguments = (Vec<String>, Vec<(String, String)>);
-pub fn arguments(path: &str) -> Result<Arguments, String> {
-    snapshot(path, true).map(|(args, _)| args)
-}
-
 pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), String> {
     if path.is_empty() {
         return Ok((
@@ -178,7 +207,12 @@ pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), Str
     let base = Path::new(path).parent().unwrap_or(Path::new("."));
     let mut roots = [grants.read_root, grants.create_root, grants.modify_root];
     let names = ["read", "create", "modify"];
+    let mut settings = Vec::new();
     if let Some(files) = grants.files {
+        settings.push("SHIKI_WASI_UNIFIED=1".to_owned());
+        if let Some(area) = &files.temp {
+            settings.push(format!("SHIKI_WASI_TEMP={}", temporary(area)?));
+        }
         if roots.iter().any(Option::is_some) || files.allow.is_empty() {
             return Err("invalid policy: files requires permissions and cannot be combined with separate roots".into());
         }
@@ -194,7 +228,24 @@ pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), Str
             }
         }
     }
-    let mut args = Vec::new();
+    if let Some(n) = bounded(grants.file_limit, 64 << 20)? {
+        settings.push(format!("SHIKI_WASI_FILE_LIMIT={n}"));
+    }
+    if let Some(n) = bounded(grants.timeout_ms, 600_000)? {
+        settings.push(format!("SHIKI_WASI_TIMEOUT={n}"));
+    }
+    for (i, fact) in grants.system.iter().enumerate() {
+        if fact != "platform" {
+            return Err(format!(
+                "invalid policy: WASI has no system fact '{fact}'; expected 'platform'"
+            ));
+        }
+        if i > 0 {
+            return Err("invalid policy: duplicate system fact 'platform'".into());
+        }
+        settings.push("SHIKI_WASI_PLATFORM=1".into());
+    }
+    let mut args: Vec<_> = settings.iter().map(|s| format!("--env={s}")).collect();
     let mut env = Vec::new();
     let mut fd = 3;
     for (name, root) in names.into_iter().zip(roots) {
@@ -215,7 +266,8 @@ pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), Str
             fd += 1;
         }
     }
-    for key in grants.environment {
+    // A set, like Env.list: a repeated name is one grant.
+    for key in std::collections::BTreeSet::from_iter(grants.environment) {
         if key.is_empty() || key.contains(['=', '\0']) {
             return Err(format!("invalid policy: invalid environment name '{key}'"));
         }
@@ -224,12 +276,11 @@ pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), Str
                 env.push((format!("SHIKI_VALUE_{key}"), format!("1{value}")));
                 args.push(format!("--env=SHIKI_VALUE_{key}"))
             }
+            // The program learns why a granted value is unavailable, as in
+            // the interpreter, but never sees the value.
             Err(std::env::VarError::NotPresent) => args.push(format!("--env=SHIKI_VALUE_{key}=0")),
-            _ => {
-                return Err(format!(
-                    "invalid policy: invalid environment value for '{key}'"
-                ));
-            }
+            Ok(_) => args.push(format!("--env=SHIKI_VALUE_{key}=2")),
+            Err(_) => args.push(format!("--env=SHIKI_VALUE_{key}=3")),
         }
     }
     if grants.clock {

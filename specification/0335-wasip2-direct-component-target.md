@@ -98,3 +98,12 @@ both WASI artifacts and runs them under Wasmtime. The
 components with wasmparser, decode the command world and exercise large
 streams, exits, timeouts, provider linking, allowed and denied operations
 and timed batches with missing Cargo and rustc paths.
+
+## Addendum: host operations of #648
+
+[ADR 0358](0358-wasi-host-operations.md) extends the adapter. It holds no
+table of open files: a guest descriptor from 16 up is a component handle plus
+16, and the guest passes explicit offsets. Several files can be open at once,
+`fd_readdir` continues from its cookie, and `poll_oneoff`, `fd_sync`,
+`fd_fdstat_get` and `fd_filestat_get` are available. Each WASI error code maps
+to its Preview 1 errno, so the guest can name the cause of a failure.

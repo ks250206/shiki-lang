@@ -85,7 +85,7 @@ fn command_roundtrip_streams_and_status() {
                 out.stdout,
                 format!("[\"日本語\", \"--flag\"]\n{payload}").as_bytes()
             );
-            assert_eq!(out.stderr, b"done");
+            assert_eq!(out.stderr, b"done\n");
         }
         guest.source("async fn main() effects { Async, Console } { await Cli.exit(37) }");
         assert_eq!(guest.cli("run").output().unwrap().status.code(), Some(37));
@@ -175,7 +175,7 @@ fn policy_is_checked_for_every_execution() {
         );
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
-            "Some(\"a=b雪\")\nErr(\"permission denied: Env.get\")\nNone\ntrue\ntrue\n65536\nErr(\"file operation failed: Fs.write_text\")\ntrue\nfalse\n3\n雪\n[\"文\"]\nErr(\"file operation failed: Fs.read_text\")\n"
+            "Some(\"a=b雪\")\nErr(\"permission denied: Env.get\")\nNone\ntrue\ntrue\n65536\nErr(\"file already exists: sub/文\")\ntrue\nfalse\n3\n雪\n[\"文\"]\nErr(\"expected a relative path inside the granted directory\")\n"
         );
         assert!(!root.join("sub").exists());
 
@@ -329,7 +329,7 @@ fn separate_preopens_keep_their_operation_classes() {
         );
         assert_eq!(
             out.stdout,
-            "false\nSome(\"a=b雪\")\nErr(\"permission denied: Fs.read_text\")\n".as_bytes()
+            "false\nSome(\"a=b雪\")\nErr(\"expected a relative path inside the granted directory\")\n".as_bytes()
         );
         let dir = guest.dir.path();
         assert_eq!(

@@ -1,0 +1,44 @@
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let mut s = "0123456789abcdef"
+  for _ in 0..<14 { s = s + s }
+  println(s.byte_len())
+  await Fs.write_text("big", s)?
+  let back = await Fs.read_text("big")?
+  println(back == s)
+  let b = await Fs.read_bytes("big")?
+  println(b.len())
+  await Fs.append_text("big", "END")?
+  println((await Fs.metadata("big")?).size)
+  let r = await Fs.open_reader("big")?
+  let mut total = 0
+  let mut calls = 0
+  loop {
+    match await Io.read(r, 100000)? {
+      Some(xs) => { total += xs.len() }
+      None => { break }
+    }
+    calls += 1
+  }
+  println(format("{} {}", total, calls > 1))
+  await Io.close(r)?
+  println(await Io.read(r, 1))
+  let w = await Fs.create_writer("out")?
+  for i in 0..<3000 { await Io.write(w, format("line {} of the long file\n", i))? }
+  await Io.write(w, s)?
+  await Io.close(w)?
+  println((await Fs.metadata("out")?).size)
+  let l = await Fs.lines("out")?
+  let mut n = 0
+  loop { match await Fs.next(l)? {
+    Some(x) => { n += x.byte_len() }
+    None => { break }
+  } }
+  println(n)
+  for i in 0..<400 { await Fs.write_text(format("f-with-a-rather-long-name-to-fill-the-directory-buffer-{}", i), "")? }
+  println((await Fs.list(".")?).len())
+  println((await Fs.list(".")?)[5])
+  for i in 0..<300 { let r = await Fs.open_reader("out")?
+    await Io.read(r, 1)?
+    await Io.close(r)? }
+  Ok(())
+}

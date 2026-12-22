@@ -78,7 +78,7 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
-      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasip2$|wasi_http_sockets$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked --release -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasip2$|wasi_host$|wasi_http_sockets$|interop$)/))'
       - run: cargo +stable test --workspace --locked --release --doc
 
   selfhost-bootstrap:
@@ -238,7 +238,7 @@ jobs:
           SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
           SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
         run: |
-          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_http_sockets --test interop
+          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_host --test wasi_http_sockets --test interop
 
   rust:
     needs: [scope, wasi-artifacts]
@@ -273,7 +273,7 @@ jobs:
           path: target/wasm32-wasip1/release
       - name: Build native provider archives for development CLI tests
         run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-      - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasmgc$|wasip2$|wasi_http_sockets$|interop$)/))'
+      - run: cargo +stable nextest run --workspace --locked -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|interop$)/))'
       - run: cargo +stable test --workspace --locked --doc
       - run: cargo +stable test --locked -p shiki-rt --all-features
       - name: Check Shiki formatting when proof job is skipped
