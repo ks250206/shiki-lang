@@ -1,12 +1,61 @@
 #ifdef SHIKI_USER_HOST
 // Native Core policy. Parse the complete document before opening any root.
-// Strings are decoded in place and live until host_start has acquired the root.
+// Strings are decoded in place, so the document and the lists built from it
+// live until host_finish.
 #define MIB (1024u * 1024u)
+#define HOST_LIMIT 65536u
+enum { READ_ROOT, CREATE_ROOT, MODIFY_ROOT, ROOTS };
+
+// Policy lists are short and are compared as a whole. A name with a value is
+// one environment variable of a spawn grant.
+typedef struct HostName {
+    struct HostName *next;
+    const char *text, *value;
+} HostName;
+typedef struct HostCommand {
+    struct HostCommand *next;
+    HostName *argv, *env;
+    const char *cwd;
+    int input; // whether the program may send standard input
+} HostCommand;
+typedef union HostBlock {
+    union HostBlock *next;
+    double align;
+} HostBlock;
 typedef struct {
-    const char *root;
-    unsigned limit;
-    int clock_allowed, read_allowed;
+    const char *root[ROOTS], *temp;
+    int unified, clock_allowed, random_allowed;
+    U limit, timeout_ms, receive_limit;
+    U facts, signals; // one bit per name of host_facts and host_signals
+    HostName *environment;
+    HostCommand *processes, *spawns;
+    char *text;
+    HostBlock *blocks;
 } HostPolicy;
+
+static const char *const host_facts[] = {
+    "platform", "hostname", "pid", "cwd", "home_dir", "temp_dir", NULL
+};
+// Delivery order when several signals are pending.
+static const char *const host_signals[] = {"terminate", "interrupt", "hangup", NULL};
+
+static void *policy_alloc(HostPolicy *policy, size_t n) {
+    HostBlock *b = calloc(1, sizeof(HostBlock) + n);
+    if (!b) return NULL;
+    b->next = policy->blocks;
+    policy->blocks = b;
+    return b+1;
+}
+
+static void policy_free(HostPolicy *policy) {
+    while (policy->blocks) {
+        HostBlock *next = policy->blocks->next;
+        free(policy->blocks);
+        policy->blocks = next;
+    }
+    free(policy->text);
+    memset(policy, 0, sizeof *policy);
+}
 
 // Consume one scalar, or the invalid prefix to replace with U+FFFD in argv.
 // File contents and policies require strict UTF-8.
@@ -96,25 +145,215 @@ static char *policy_string(char **p) {
     return start;
 }
 
-static int policy_strings(char **p, HostPolicy *files) {
-    unsigned seen = 0;
+// Every field names its reader, so a new grant is one more table row. A
+// reader consumes one JSON value and rejects everything it does not know.
+typedef struct {
+    HostPolicy *policy;
+    HostCommand *command; // the spawn grant being read, if any
+} PolicyScope;
+typedef struct {
+    const char *key;
+    int (*read)(char **, PolicyScope *, U);
+    U arg;
+} PolicyField;
+
+static int policy_fields(char **p, PolicyScope *scope, const PolicyField *fields, U *seen) {
+    *seen = 0;
+    if (!policy_take(p, '{')) return 0;
+    if (policy_take(p, '}')) return 1;
+    do {
+        char *key = policy_string(p);
+        if (!key || !policy_take(p, ':')) return 0;
+        U k = 0;
+        while (fields[k].key && strcmp(key, fields[k].key)) ++k;
+        if (!fields[k].key || (*seen & (1u << k))) return 0;
+        *seen |= 1u << k;
+        if (!fields[k].read(p, scope, fields[k].arg)) return 0;
+    } while (policy_take(p, ','));
+    return policy_take(p, '}');
+}
+
+static int policy_bool(char **p, int *out) {
+    *p += strspn(*p, " \n\r\t");
+    *out = !strncmp(*p, "true", 4);
+    if (!*out && strncmp(*p, "false", 5)) return 0;
+    *p += *out ? 4 : 5;
+    return 1;
+}
+
+static int policy_grant(char **p, PolicyScope *scope, U random) {
+    return policy_bool(p, random ? &scope->policy->random_allowed : &scope->policy->clock_allowed);
+}
+
+static int policy_number(char **p, U max, U *out) {
+    *p += strspn(*p, " \n\r\t");
+    if (**p < '1' || **p > '9') return 0;
+    *out = 0;
+    do {
+        U d = (U)(*(*p)++ - '0');
+        if (d > max || *out > (max - d) / 10) return 0;
+        *out = *out * 10 + d;
+    } while (**p >= '0' && **p <= '9');
+    return 1;
+}
+
+static int policy_file_limit(char **p, PolicyScope *scope, U max) {
+    return policy_number(p, max, &scope->policy->limit);
+}
+static int policy_timeout(char **p, PolicyScope *scope, U max) {
+    return policy_number(p, max, &scope->policy->timeout_ms);
+}
+static int policy_receive_limit(char **p, PolicyScope *scope, U max) {
+    return policy_number(p, max, &scope->policy->receive_limit);
+}
+
+// A closed set of names, as one bit per position in `known`.
+static int policy_set(char **p, const char *const *known, U *out) {
+    *out = 0;
     if (!policy_take(p, '[')) return 0;
-    if (policy_take(p, ']')) return !files;
+    if (policy_take(p, ']')) return 1;
     do {
         char *s = policy_string(p);
-        if (!s || !*s) return 0;
-        if (files) {
-            unsigned flag = !strcmp(s, "read") ? 1 : !strcmp(s, "create") ? 2 :
-                            !strcmp(s, "modify") ? 4 : 0;
-            if (!flag || (seen & flag)) return 0;
-            seen |= flag;
-        } else if (strchr(s, '=')) return 0;
+        U i = 0;
+        if (!s) return 0;
+        while (known[i] && strcmp(s, known[i])) ++i;
+        if (!known[i] || (*out & (1u << i))) return 0;
+        *out |= 1u << i;
     } while (policy_take(p, ','));
-    if (files) files->read_allowed = seen & 1;
     return policy_take(p, ']');
 }
 
-static int policy_params(char **p) {
+static int policy_facts(char **p, PolicyScope *scope, U signals) {
+    return policy_set(p, signals ? host_signals : host_facts,
+                      signals ? &scope->policy->signals : &scope->policy->facts);
+}
+
+static int policy_names(char **p, HostPolicy *policy, HostName **out) {
+    if (!policy_take(p, '[')) return 0;
+    if (policy_take(p, ']')) return 1;
+    do {
+        HostName *n = policy_alloc(policy, sizeof *n);
+        if (!n || !(n->text = policy_string(p))) return 0;
+        *out = n;
+        out = &n->next;
+    } while (policy_take(p, ','));
+    return policy_take(p, ']');
+}
+
+static int policy_environment(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    if (!policy_names(p, scope->policy, &scope->policy->environment)) return 0;
+    for (HostName *n = scope->policy->environment; n; n = n->next)
+        if (!*n->text || strchr(n->text, '=')) return 0;
+    return 1;
+}
+
+static int policy_root_path(char **p, PolicyScope *scope, U root) {
+    return (scope->policy->root[root] = policy_string(p)) != NULL;
+}
+static int policy_unified_root(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    char *path = policy_string(p);
+    for (int i = 0; i < ROOTS; ++i) scope->policy->root[i] = path;
+    return path != NULL;
+}
+static int policy_temp(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    scope->policy->temp = policy_string(p);
+    return scope->policy->temp && relative_path(scope->policy->temp);
+}
+static int policy_allow(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    static const char *const known[] = {"read", "create", "modify", NULL};
+    U allowed;
+    if (!policy_set(p, known, &allowed) || !allowed) return 0;
+    scope->policy->unified = (int)allowed; // resolved after the last field
+    return 1;
+}
+
+static int policy_files(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    static const PolicyField fields[] = {
+        {"root", policy_unified_root, 0}, {"allow", policy_allow, 0},
+        {"temp", policy_temp, 0}, {NULL, NULL, 0}
+    };
+    U seen;
+    if (!policy_fields(p, scope, fields, &seen) || (seen & 3) != 3) return 0;
+    for (int i = 0; i < ROOTS; ++i)
+        if (!(scope->policy->unified & (1 << i))) scope->policy->root[i] = NULL;
+    return 1;
+}
+
+static HostCommand *policy_command(PolicyScope *scope, HostCommand ***end) {
+    HostCommand *c = policy_alloc(scope->policy, sizeof *c);
+    if (!c) return NULL;
+    c->cwd = "";
+    **end = c;
+    *end = &c->next;
+    return c;
+}
+
+static int policy_processes(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    HostCommand **end = &scope->policy->processes;
+    if (!policy_take(p, '[')) return 0;
+    if (policy_take(p, ']')) return 1;
+    do {
+        HostCommand *c = policy_command(scope, &end);
+        if (!c || !policy_names(p, scope->policy, &c->argv)) return 0;
+    } while (policy_take(p, ','));
+    return policy_take(p, ']');
+}
+
+static int policy_argv(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    return policy_names(p, scope->policy, &scope->command->argv);
+}
+static int policy_input(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    return policy_bool(p, &scope->command->input);
+}
+static int policy_cwd(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    return (scope->command->cwd = policy_string(p)) != NULL;
+}
+static int policy_env(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    if (!policy_take(p, '{')) return 0;
+    if (policy_take(p, '}')) return 1;
+    do {
+        HostName *n = policy_alloc(scope->policy, sizeof *n);
+        if (!n || !(n->text = policy_string(p)) || !policy_take(p, ':') ||
+            !(n->value = policy_string(p))) return 0;
+        for (HostName *e = scope->command->env; e; e = e->next)
+            if (!strcmp(e->text, n->text)) return 0;
+        n->next = scope->command->env;
+        scope->command->env = n;
+    } while (policy_take(p, ','));
+    return policy_take(p, '}');
+}
+
+static int policy_spawns(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    static const PolicyField fields[] = {
+        {"argv", policy_argv, 0}, {"stdin", policy_input, 0},
+        {"env", policy_env, 0}, {"cwd", policy_cwd, 0}, {NULL, NULL, 0}
+    };
+    HostCommand **end = &scope->policy->spawns;
+    if (!policy_take(p, '[')) return 0;
+    if (policy_take(p, ']')) return 1;
+    do {
+        U seen;
+        scope->command = policy_command(scope, &end);
+        if (!scope->command || !policy_fields(p, scope, fields, &seen) || !(seen & 1)) return 0;
+    } while (policy_take(p, ','));
+    return policy_take(p, ']');
+}
+
+// Check the shape of the C imports only. shiki_user_c_policy keeps the grants
+// and compares them with each call (#601).
+static int policy_params(char **p, PolicyScope *scope, U arg) {
+    (void)scope; (void)arg;
     if (!policy_take(p, '[')) return 0;
     if (policy_take(p, ']')) return 1;
     do {
@@ -122,89 +361,50 @@ static int policy_params(char **p) {
     } while (policy_take(p, ','));
     return policy_take(p, ']');
 }
-
-static int policy_grants(char **p) {
+static int policy_text(char **p, PolicyScope *scope, U arg) {
+    (void)scope; (void)arg;
+    return policy_string(p) != NULL;
+}
+static int policy_grants(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    static const PolicyField fields[] = {
+        {"library", policy_text, 0}, {"params", policy_params, 0},
+        {"result", policy_text, 0}, {NULL, NULL, 0}
+    };
     if (!policy_take(p, '{')) return 0;
     if (policy_take(p, '}')) return 1;
     do {
-        if (!policy_string(p) || !policy_take(p, ':')) return 0;
-        if (!policy_take(p, '{')) return 0;
-        unsigned fields = 0;
-        if (!policy_take(p, '}')) {
-            do {
-                char *field = policy_string(p);
-                if (!field || !policy_take(p, ':')) return 0;
-                unsigned bit = !strcmp(field, "library") ? 1u :
-                               !strcmp(field, "params") ? 2u :
-                               !strcmp(field, "result") ? 4u : 0u;
-                if (!bit || (fields & bit)) return 0;
-                fields |= bit;
-                if (bit == 2u) {
-                    if (!policy_params(p)) return 0;
-                } else if (!policy_string(p)) {
-                    return 0;
-                }
-            } while (policy_take(p, ','));
-            if (!policy_take(p, '}')) return 0;
-        }
-        if (fields != 7u) return 0;
+        U seen;
+        if (!policy_string(p) || !policy_take(p, ':') ||
+            !policy_fields(p, scope, fields, &seen) || seen != 7) return 0;
     } while (policy_take(p, ','));
     return policy_take(p, '}');
 }
 
-static int policy_object(char **p, HostPolicy *policy, int files) {
-    enum Field {
-        FILES, READ_ROOT, CREATE_ROOT, MODIFY_ROOT, FILE_LIMIT, TIMEOUT_MS,
-        CLOCK_GRANT, RANDOM_GRANT, ENVIRONMENT, CF_FUNCTIONS, ROOT_PATH, ALLOW,
-        TEMP_PATH, END_FIELDS
+static int policy_document(char **p, HostPolicy *policy) {
+    static const PolicyField fields[] = {
+        {"files", policy_files, 0},
+        {"read_root", policy_root_path, READ_ROOT},
+        {"create_root", policy_root_path, CREATE_ROOT},
+        {"modify_root", policy_root_path, MODIFY_ROOT},
+        {"file_limit", policy_file_limit, 64*MIB},
+        {"timeout_ms", policy_timeout, 600000},
+        {"receive_limit", policy_receive_limit, 524288},
+        {"clock", policy_grant, 0},
+        {"random", policy_grant, 1},
+        {"environment", policy_environment, 0},
+        {"system", policy_facts, 0},
+        {"signals", policy_facts, 1},
+        {"processes", policy_processes, 0},
+        {"spawns", policy_spawns, 0},
+        {"c_functions", policy_grants, 0},
+        {NULL, NULL, 0}
     };
-    static const char *const keys[END_FIELDS] = {
-        "files", "read_root", "create_root", "modify_root", "file_limit",
-        "timeout_ms", "clock", "random", "environment", "c_functions",
-        "root", "allow", "temp"
-    };
-    typedef char seen_fits_unsigned[(END_FIELDS <= sizeof(unsigned) * 8) ? 1 : -1];
-    unsigned seen = 0;
-    if (!policy_take(p, '{')) return 0;
-    if (policy_take(p, '}')) return !files;
-    do {
-        char *key = policy_string(p);
-        if (!key || !policy_take(p, ':')) return 0;
-        unsigned k = files ? ROOT_PATH : FILES, end = files ? END_FIELDS : ROOT_PATH;
-        while (k < end && strcmp(key, keys[k])) ++k;
-        if (k == end || (seen & (1u << k))) return 0;
-        seen |= 1u << k;
-        const unsigned legacy = (1u << READ_ROOT) | (1u << CREATE_ROOT) | (1u << MODIFY_ROOT);
-        if ((seen & (1u << FILES)) && (seen & legacy)) return 0;
-        if (k == FILES) {
-            if (!policy_object(p, policy, 1)) return 0;
-        } else if (k == CF_FUNCTIONS) {
-            if (!policy_grants(p)) return 0;
-        } else if (k == ENVIRONMENT || k == ALLOW) {
-            if (!policy_strings(p, files ? policy : NULL)) return 0;
-        } else if (k == CLOCK_GRANT || k == RANDOM_GRANT) {
-            *p += strspn(*p, " \n\r\t");
-            int value = !strncmp(*p, "true", 4);
-            if (!value && strncmp(*p, "false", 5)) return 0;
-            *p += value ? 4 : 5;
-            if (k == CLOCK_GRANT) policy->clock_allowed = value;
-        } else if (k == FILE_LIMIT || k == TIMEOUT_MS) {
-            *p += strspn(*p, " \n\r\t");
-            if (**p < '1' || **p > '9') return 0;
-            unsigned n = 0;
-            do {
-                n = n * 10 + (*(*p)++ - '0');
-                if (n > (k == FILE_LIMIT ? 64*MIB : 600000)) return 0;
-            } while (**p >= '0' && **p <= '9');
-            if (k == FILE_LIMIT) policy->limit = n;
-        } else {
-            char *path = policy_string(p);
-            if (!path || (k == TEMP_PATH && !relative_path(path))) return 0;
-            if (k == READ_ROOT || k == ROOT_PATH) policy->root = path;
-            if (k == READ_ROOT) policy->read_allowed = 1;
-        }
-    } while (policy_take(p, ','));
-    const unsigned required = (1u << ROOT_PATH) | (1u << ALLOW);
-    return policy_take(p, '}') && (!files || (seen & required) == required);
+    PolicyScope scope = {policy, NULL};
+    U seen;
+    // `files` names one root for every operation. It cannot be combined
+    // with the separate roots, in either order.
+    return policy_fields(p, &scope, fields, &seen) && policy_take(p, 0) &&
+           !((seen & 1) && (seen & 14));
 }
 #endif

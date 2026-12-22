@@ -9,7 +9,7 @@ publish.workspace = true
 crate-type = ["staticlib", "rlib", "cdylib"]
 
 [features]
-default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary", "c-ffi"]
+default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary", "c-ffi", "science"]
 c-ffi = ["dep:libloading", "dep:serde", "dep:serde_json"]
 crypto = ["dep:shiki-jose", "dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
 pattern = ["dep:regex", "dep:serde_json"]
@@ -19,8 +19,10 @@ raster = ["dep:image"]
 exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 formats = ["dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 binary = ["dep:encoding_rs", "dep:base64"]
+science = ["dep:shiki-syntax", "dep:flate2"]
 
 [dependencies]
+shiki-syntax = { workspace = true, optional = true }
 base64 = { version = "0.23", optional = true }
 shiki-jose = { path = "../shiki-jose", optional = true }
 ruzstd = { version = "0.9.1", optional = true }

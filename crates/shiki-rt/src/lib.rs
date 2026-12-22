@@ -95,6 +95,9 @@ pub mod io {
             values!(),
             include_str!("../c/startup.c"),
             include_str!("../c/host_policy.c"),
+            include_str!("../c/host_resources.c"),
+            include_str!("../c/host_files.c"),
+            include_str!("../c/host_process.c"),
             include_str!("../c/host_ops.c"),
             include_str!("../c/parallel.c")
         )

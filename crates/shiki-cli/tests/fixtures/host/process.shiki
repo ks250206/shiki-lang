@@ -1,0 +1,27 @@
+// Child processes. The policy fixes the program, the arguments, the
+// environment and the directory.
+import std.process as process
+
+async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
+  let work = await Cli.args()?[0]
+  println(await Process.run("/bin/echo", ["plain", ""]))
+  println(await Process.run("/bin/echo", ["other"]))
+  println(await Process.run("/bin/touch", ["touched"]))
+  println(await process.checked("/bin/sh", ["-c", "exit 3"]))
+  println(await process.checked("/bin/echo", ["plain", ""]))
+  let cat = process.command("/bin/cat").with_stdin("line\n".repeat(12000))
+  println(await process.run(cat)?.stdout.len())
+  println(await process.run(process.command("/bin/cat")))
+  let shell = process.command("/bin/sh").with_args(["-c", "pwd; echo $NAME $HOME; echo bad >&2; exit 4"])
+  let output = await process.run(shell.with_env("NAME", "試料").with_cwd(work))?
+  println(output.stdout.ends_with("/work\n試料\n"))
+  println(output.stderr)
+  println(output.code)
+  println(await process.run(shell))
+  println(await process.run(shell.with_env("NAME", "x").with_cwd(work)))
+  println(await process.run(shell.with_env("NAME", "試料").with_cwd(work).with_stdin("x")))
+  println(await Process.spawn("/bin/missing", [], "", [], ""))
+  println(await Process.spawn("/bin/sh", ["-c", "kill -9 $$"], "", [], ""))
+  println(await Process.spawn("/bin/sleep", ["30"], "", [], ""))
+  Ok(())
+}

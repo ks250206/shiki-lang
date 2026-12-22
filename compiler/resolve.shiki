@@ -1153,6 +1153,9 @@ fn lower_all(g: Globals, m: Int, generics: Array[String], args: Array[TypeExpr])
 
 pub fn subscription_handle(name: String) -> Bool { ["Watch", "Broadcast", "BroadcastReceiver"].contains(name) }
 
+// Opaque host streams. They have an identity but no value to compare or print.
+pub fn stream_handle(name: String) -> Bool { ["@host::FileReader", "@host::FileWriter", "@host::FileLines", "@host::CsvRecords", "@host::ByteBuffer", "@host::Stdin", "@host::Stdout", "@host::Stderr"].contains(name) }
+
 // A built-in type of a name that no module declares, after the prelude
 // and standard types of `Globals::lower_type`: each takes its exact count
 // of type arguments; an undeclared name is unknown.
@@ -1180,7 +1183,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if text == "Channel" && count == 0 {
     return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
   }
-  if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "FileReader", "CsvRecords", "UdpSocket", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata"].contains(text) {
+  if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "FileReader", "FileWriter", "FileLines", "CsvRecords", "ByteBuffer", "Stdin", "Stdout", "Stderr", "UdpSocket", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata", "Platform"].contains(text) {
     return Ok(types.named(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")

@@ -10,29 +10,29 @@ pub fn components(path: String) -> Array[String] {
 
 pub fn normalize(path: String) -> String {
   let absolute = is_absolute(path)
-  let mut stack: Deque[String] = Deque.new()
+  let mut stack: Array[String] = []
   for part in path.split("/") {
     if part.is_empty() || part == "." {
       ()
     } else if part == ".." {
-      match stack.back() {
+      match stack.last() {
         Some(top) if top != ".." => {
-          match stack.pop_back() {
+          match stack.pop() {
             Some((_, rest)) => { stack = rest },
             None => (),
           }
         }
         _ => {
           if !absolute {
-            stack = stack.push_back("..")
+            stack = stack.push("..")
           }
         }
       }
     } else {
-      stack = stack.push_back(part)
+      stack = stack.push(part)
     }
   }
-  let body = stack.iter().collect().join("/")
+  let body = stack.join("/")
   if absolute {
     "/" + body
   } else if body.is_empty() {
@@ -60,20 +60,20 @@ pub fn join_all(parts: Array[String]) -> String {
   for i in 0..<parts.len() {
     if is_absolute(parts[i]) { start = i }
   }
-  let mut segs: Deque[String] = Deque.new()
+  let mut segs: Array[String] = []
   let mut has_any = false
   let mut prev_ends_slash = false
   for i in start..<parts.len() {
     let p = parts[i]
     if p.is_empty() { continue }
     if has_any && !prev_ends_slash {
-      segs = segs.push_back("/")
+      segs = segs.push("/")
     }
-    segs = segs.push_back(p)
+    segs = segs.push(p)
     has_any = true
     prev_ends_slash = p.ends_with("/")
   }
-  segs.iter().collect().join("")
+  segs.join("")
 }
 
 fn trim_trailing_slashes(path: String) -> String {

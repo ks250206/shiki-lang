@@ -1442,12 +1442,14 @@ fn system_operations_fail_closed_on_compiled_targets() {
         };
         fs::write(&path, &src).unwrap();
         let op = call.split('(').next().unwrap();
-        // Native programs take file grants from `--policy` (ADR 0183).
-        let targets: &[&str] = if op.starts_with("Fs.") {
-            &["wasm"]
-        } else {
-            &["native", "wasm"]
-        };
+        // Native programs take file, system and signal grants from `--policy`
+        // (ADR 0183, ADR 0349).
+        let targets: &[&str] =
+            if op.starts_with("Fs.") || op.starts_with("Sys.") || op.starts_with("Signal.") {
+                &["wasm"]
+            } else {
+                &["native", "wasm"]
+            };
         for &target in targets {
             let out = cli(&[
                 "build",

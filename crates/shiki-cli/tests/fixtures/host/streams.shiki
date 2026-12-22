@@ -1,0 +1,110 @@
+// Readers and writers share a cursor through an alias and never through a
+// second open (ADR 0082 and 0349). Released handles report "stream closed".
+import std.io as io
+import std.csv as csvlib
+
+// User types keep their own names beside the built-in handles.
+struct FileWriter { name: String }
+struct Platform { os: Int }
+
+async fn failing() -> Result[Unit, String] effects { Async, FileSystem } {
+  let w = await Fs.create_writer("deferred.txt")?
+  errdefer {
+    let _ = await Io.write(w, "undo\n")
+    let _ = await Io.close(w)
+  }
+  await io.write_line(w, "kept")?
+  await Io.write(w, [256])
+}
+
+async fn implicit() -> Result[Unit, String] effects { Async, FileSystem } {
+  // Without a flush, releasing the last owner drops the buffered bytes.
+  let w = await Fs.create_writer("dropped.txt")?
+  await Io.write(w, "lost")
+}
+
+async fn rows(path: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let mut opts = csvlib.options()
+  let reader = await csvlib.open(path, opts)?
+  let mut n = 0
+  while true {
+    match await csvlib.next(reader)? {
+      Some(row) => { n += row.len() },
+      None => break,
+    }
+  }
+  await csvlib.close(reader)?
+  await csvlib.close(reader)?
+  Ok(n)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  println(FileWriter { name: "mine" }.name + Platform { os: 3 }.os.to_string())
+  await Fs.write_text("source.txt", "alpha\r\nbeta\n\ngamma")?
+  let r = await Fs.open_reader("source.txt")?
+  println(r)
+  let alias = r
+  let other = await Fs.open_reader("source.txt")?
+  println(await Io.read(r, 3))
+  println(await Io.read_until(alias, 10, 100))
+  println(await Io.read_until(r, 97, 1))
+  println(await Io.read_line(other))
+  println(await Io.read_line(r))
+  println(await Io.read_line(alias))
+  println(await Io.read_line(r))
+  println(await Io.read_line(r))
+  println(await Io.read(alias, 1))
+  println(await Io.read(r, 0))
+  println(await Io.read_until(r, 256, 1))
+  println(await Io.close(alias))
+  println(await Io.close(r))
+  println(await Io.read(r, 1))
+  println(await Io.read_line(other))
+  let w = await Fs.create_writer("out.txt")?
+  println(await Io.write(w, "one\n"))
+  println(await Fs.read_text("out.txt"))
+  println(await Io.flush(w))
+  println(await Fs.read_text("out.txt"))
+  println(await Io.write(w, [116, 119, 111, 10]))
+  println(await Io.close(w))
+  println(await Io.close(w))
+  println(await Io.write(w, "x"))
+  println(await Io.flush(w))
+  println(await Fs.create_writer("out.txt"))
+  println(await Fs.append_writer("missing"))
+  let more = await Fs.append_writer("out.txt")?
+  println(await io.write_lines(more, ["three", "four"]))
+  println(await Io.close(more))
+  println(await Fs.read_text("out.txt"))
+  let buf = await io.from_text("a\nb")?
+  println(await io.contents_text(buf))
+  println(await io.read_lines(buf, 10))
+  println(await io.contents(buf))
+  println(await Io.write(buf, "tail"))
+  println(await io.read_to_end(buf, 3))
+  println(await Io.close(buf))
+  println(await Io.write(buf, "x"))
+  println(await Io.contents(buf))
+  println(await failing())
+  println(await Fs.read_text("deferred.txt"))
+  println(await implicit())
+  println(await Fs.write_text("empty", ""))
+  let none = await Fs.open_reader("empty")?
+  println(await Io.read(none, 8))
+  println(await Io.read_line(none))
+  await Fs.write_text("t.csv", "x,y\n1,\"a,b\"\n2,\n")?
+  println(await rows("t.csv"))
+  let lines = await Fs.lines("source.txt")?
+  println(lines)
+  println(await Fs.next(lines))
+  println(await Fs.close(lines))
+  println(await Fs.next(lines))
+  let input = await Io.stdin()?
+  println(await Io.read_line(input))
+  println(await Cli.read_line())
+  println(await io.copy(input, await Io.stdout()?, 100))
+  println(await Io.read(input, 1))
+  let err = await Io.stderr()?
+  println(await io.write_line(err, "to stderr"))
+  await Io.flush(err)
+}

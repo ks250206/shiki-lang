@@ -1,0 +1,32 @@
+// Leave with open handles, a temporary entry and pending cleanup in every
+// way a program can end. The argument selects the way.
+async fn work(how: String) -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  let dir = await Fs.create_temp_dir("work-")?
+  let w = await Fs.create_writer(dir + "/log.txt")?
+  let reader = await Fs.open_reader("in.txt")?
+  let lines = await Fs.lines("in.txt")?
+  defer {
+    println(await Io.close(w))
+    println(await Fs.read_text(dir + "/log.txt"))
+  }
+  errdefer { println(await Io.write(w, " undone")) }
+  await Io.write(w, "started")?
+  let handles = [reader, reader]
+  println(await Io.read(handles[1], 2))
+  println(await Fs.next(lines))
+  if how == "error" {
+    return Err("failed on purpose")
+  }
+  if how == "host" { await Fs.write_text("in.txt", "again")? }
+  if how == "exit" { await Cli.exit(9) }
+  if how == "trap" {
+    assert handles.len() == 3
+  }
+  if how == "timeout" { println(await Process.spawn("/bin/sleep", ["30"], "", [], "")) }
+  println(await Io.read(reader, 100))
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Process, Console } {
+  await work(await Cli.args()?[0])
+}

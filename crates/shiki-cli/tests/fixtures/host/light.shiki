@@ -1,0 +1,8 @@
+// A small command-line tool. It must link neither the provider archive nor
+// the process operations.
+async fn main() -> Result[Unit, String] effects { Async, Console, Environment, FileSystem } {
+  println(await Cli.args()?)
+  println(await Env.get("SHIKI_HOST_TEST"))
+  println(await Fs.read_text("in.txt"))
+  Ok(())
+}

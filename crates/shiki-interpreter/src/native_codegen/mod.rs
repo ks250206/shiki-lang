@@ -222,12 +222,60 @@ pub const USER_HOST: &[&str] = &[
     "Cli.args",
     "Cli.stderr",
     "Cli.exit",
+    "Cli.read_line",
+    "Cli.is_terminal",
+    "Cli.color",
+    "Cli.progress",
     "Fs.read_text",
     "Fs.read_bytes",
     "Fs.open_reader",
     "Fs.exists",
+    "Fs.lines",
+    "Fs.next",
+    "Fs.close",
+    "Fs.csv",
+    "Fs.next_record",
+    "Fs.close_records",
+    "Fs.list",
+    "Fs.metadata",
+    "Fs.create_dir",
+    "Fs.write_text",
+    "Fs.write_bytes",
+    "Fs.create_writer",
+    "Fs.remove",
+    "Fs.rename",
+    "Fs.append_text",
+    "Fs.append_writer",
+    "Fs.replace_text",
+    "Fs.replace_bytes",
+    "Fs.create_temp_dir",
+    "Fs.create_temp_file",
+    "Fs.remove_temp",
+    "Io.stdin",
+    "Io.stdout",
+    "Io.stderr",
+    "Io.buffer",
+    "Io.contents",
     "Io.read",
+    "Io.read_until",
+    "Io.read_line",
+    "Io.write",
+    "Io.flush",
     "Io.close",
+    "Env.get",
+    "Env.list",
+    "Random.bytes",
+    "Uuid.v4",
+    "Sys.platform",
+    "Sys.hostname",
+    "Sys.pid",
+    "Sys.cwd",
+    "Sys.home_dir",
+    "Sys.temp_dir",
+    "Process.run",
+    "Process.spawn",
+    "Signal.listen",
+    "Signal.next",
     "Cell.new",
     "Cell.get",
     "Cell.set",
@@ -235,15 +283,50 @@ pub const USER_HOST: &[&str] = &[
     "Cell.take",
 ];
 
-fn uses_user_host(core: &ir::Program<ir::core::Function>) -> bool {
+/// Operations whose C runtime uses POSIX interfaces. A Windows program that
+/// performs one is an unsupported program, never one with weaker checks.
+fn posix_host(name: &str) -> bool {
+    let (owner, member) = name.split_once('.').unwrap_or_default();
+    match owner {
+        "Env" | "Random" | "Uuid" | "Sys" | "Process" | "Signal" => true,
+        "Fs" => !matches!(
+            member,
+            "read_text"
+                | "read_bytes"
+                | "open_reader"
+                | "exists"
+                | "lines"
+                | "next"
+                | "close"
+                | "csv"
+                | "next_record"
+                | "close_records"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether the runtime must include child processes and signal handlers. The
+/// other programs never link fork, exec or sigaction.
+pub fn uses_process(core: &ir::Program<ir::core::Function>) -> bool {
+    performs(core, |name| {
+        name.starts_with("Process.") || name.starts_with("Signal.")
+    })
+}
+
+fn performs(core: &ir::Program<ir::core::Function>, wanted: impl Fn(&str) -> bool) -> bool {
     core.functions
         .iter()
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.instructions)
         .any(|i| match i.op {
-            Op::Perform(id, _) => USER_HOST.contains(&core.operations[id.0].item.name.as_str()),
+            Op::Perform(id, _) => wanted(core.operations[id.0].item.name.as_str()),
             _ => false,
         })
+}
+
+fn uses_user_host(core: &ir::Program<ir::core::Function>) -> bool {
+    performs(core, |name| USER_HOST.contains(&name))
 }
 
 // Host imports have no Core signature. Check the result layout before
@@ -262,29 +345,107 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
         return false;
     }
     let array = |t| IrTy::Array(Box::new(t));
-    match name {
-        "Clock.monotonic_nanos" | "Clock.now_millis" => n == 0 && *ok == IrTy::Int,
-        "Cli.args" => n == 0 && *ok == array(IrTy::String),
-        "Cli.stderr" | "Io.close" => n == 1 && *ok == IrTy::Unit,
-        "Fs.read_text" => n == 1 && *ok == IrTy::String,
-        "Fs.read_bytes" => n == 1 && *ok == array(IrTy::Int),
-        "Fs.exists" => n == 1 && *ok == IrTy::Bool,
-        "Fs.open_reader" => {
-            let IrTy::Adt(id, ts) = ok else { return false };
-            let adt = &core.adts[id.0];
-            n == 1
-                && ts.is_empty()
-                && adt.item.name == "@host::FileReader"
-                && matches!(&adt.shape, ir::Shape::Record(fs) if fs.len() == 1 && fs[0].ty == IrTy::Int)
-        }
-        "Io.read" => {
-            let IrTy::Adt(id, ts) = ok else { return false };
-            n == 2
-                && abi::is_builtin_option_adt(&core.adts[id.0])
-                && ts.as_slice() == [array(IrTy::Int)]
+    let adt = |ty: &IrTy, name: &str, fields: &[(&str, IrTy)]| {
+        let IrTy::Adt(id, args) = ty else {
+            return false;
+        };
+        let adt = &core.adts[id.0];
+        args.is_empty()
+            && adt.item.name.strip_prefix("@host::") == Some(name)
+            && matches!(&adt.shape, ir::Shape::Record(fs) if fs.len() == fields.len()
+                && fs.iter().zip(fields).all(|(f, (n, t))| f.item.name == *n && f.ty == *t))
+    };
+    let handle = |name| adt(ok, name, &[("handle", IrTy::Int)]);
+    let option = |ty: &IrTy, item: &dyn Fn(&IrTy) -> bool| match ty {
+        IrTy::Adt(id, args) => {
+            abi::is_builtin_option_adt(&core.adts[id.0])
+                && matches!(args.as_slice(), [t] if item(t))
         }
         _ => false,
-    }
+    };
+    let text = |ty: &IrTy| *ty == IrTy::String;
+    let bytes = |ty: &IrTy| *ty == array(IrTy::Int);
+    // The operand count and the result that the runtime builds.
+    let (count, valid) = match name {
+        "Clock.monotonic_nanos" | "Clock.now_millis" | "Sys.pid" => (0, *ok == IrTy::Int),
+        "Cli.args" => (0, *ok == array(IrTy::String)),
+        "Fs.list" => (1, *ok == array(IrTy::String)),
+        "Cli.is_terminal" | "Fs.exists" => (1, *ok == IrTy::Bool),
+        "Uuid.v4" | "Sys.hostname" | "Sys.cwd" | "Sys.temp_dir" | "Signal.next" => (0, text(ok)),
+        "Fs.read_text" | "Fs.create_temp_dir" => (1, text(ok)),
+        "Cli.color" | "Fs.create_temp_file" | "Process.run" => (2, text(ok)),
+        "Cli.read_line" | "Sys.home_dir" => (0, option(ok, &text)),
+        "Env.get" | "Fs.next" | "Io.read_line" => (1, option(ok, &text)),
+        "Fs.read_bytes" | "Random.bytes" | "Io.contents" => (1, bytes(ok)),
+        "Io.read" => (2, option(ok, &bytes)),
+        "Io.read_until" => (3, option(ok, &bytes)),
+        "Fs.next_record" => (
+            1,
+            option(
+                ok,
+                &|row| matches!(row, IrTy::Array(cell) if option(cell, &text)),
+            ),
+        ),
+        "Env.list" => (
+            0,
+            matches!(ok, IrTy::Array(pair) if matches!(&**pair, IrTy::Adt(id, args)
+                if core.adts[id.0].item.name == shiki_syntax::TUPLE
+                    && args.as_slice() == [IrTy::String, IrTy::String])),
+        ),
+        "Signal.listen" => (0, *ok == IrTy::Unit),
+        "Cli.stderr" | "Io.close" | "Io.flush" | "Fs.close" | "Fs.close_records"
+        | "Fs.create_dir" | "Fs.remove" | "Fs.remove_temp" => (1, *ok == IrTy::Unit),
+        "Io.write" | "Fs.write_text" | "Fs.write_bytes" | "Fs.replace_text"
+        | "Fs.replace_bytes" | "Fs.append_text" | "Fs.rename" => (2, *ok == IrTy::Unit),
+        "Cli.progress" => (3, *ok == IrTy::Unit),
+        "Fs.open_reader" => (1, handle("FileReader")),
+        "Fs.create_writer" | "Fs.append_writer" => (1, handle("FileWriter")),
+        "Fs.lines" => (1, handle("FileLines")),
+        "Fs.csv" => (3, handle("CsvRecords")),
+        "Io.stdin" => (0, handle("Stdin")),
+        "Io.stdout" => (0, handle("Stdout")),
+        "Io.stderr" => (0, handle("Stderr")),
+        "Io.buffer" => (0, handle("ByteBuffer")),
+        "Fs.metadata" => (
+            1,
+            adt(
+                ok,
+                "FileMetadata",
+                &[
+                    ("kind", IrTy::String),
+                    ("size", IrTy::Int),
+                    ("modified_ms", IrTy::Int),
+                ],
+            ),
+        ),
+        "Process.spawn" => (
+            5,
+            adt(
+                ok,
+                "ProcessOutput",
+                &[
+                    ("code", IrTy::Int),
+                    ("stdout", IrTy::String),
+                    ("stderr", IrTy::String),
+                ],
+            ),
+        ),
+        "Sys.platform" => (
+            0,
+            adt(
+                ok,
+                "Platform",
+                &[
+                    ("os", IrTy::String),
+                    ("arch", IrTy::String),
+                    ("family", IrTy::String),
+                    ("cpu_count", IrTy::Int),
+                ],
+            ),
+        ),
+        _ => return false,
+    };
+    n == count && valid
 }
 
 // State operations are polymorphic. Validate the payload against the
@@ -394,7 +555,7 @@ fn check_with(
                         } else {
                             host_result(program.program(), name, args.len(), &i.result.ty)
                         };
-                        if !user_host || !valid {
+                        if !user_host || !valid || cfg!(windows) && posix_host(name) {
                             return Err(reject(i.result.span, "native host operation"));
                         }
                     }

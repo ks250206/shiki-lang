@@ -1,0 +1,11 @@
+// Granted signals are queued once Signal.listen has run. The child sends
+// them to this program.
+import std.sys as sys
+
+async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
+  println(await sys.listen_signals())
+  println(await Process.run("/bin/sh", ["-c", "kill -HUP $PPID; kill -TERM $PPID"]))
+  println(await sys.wait_for_shutdown())
+  println(sys.exit_status("terminate"))
+  Ok(())
+}
