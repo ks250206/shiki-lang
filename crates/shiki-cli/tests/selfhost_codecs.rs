@@ -464,6 +464,13 @@ enum Mode {
   Fast,
   Slow,
 }
+@derive(Default, Eq)
+struct MixedDef {
+  count: Int = 7,
+  label: String,
+  inner: Limits,
+  flag: Bool = true,
+}
 @derive(Eq)
 struct Cfg {
   @serde(default) limits: Limits,
@@ -471,6 +478,7 @@ struct Cfg {
   @serde(skip) skipped_limits: Limits,
   @serde(skip) skipped_custom: CustomDef,
   @serde(default) mode: Mode,
+  @serde(default) mixed: MixedDef,
   name: String,
 }
 fn main() effects { Console } {
@@ -480,6 +488,7 @@ fn main() effects { Console } {
   assert j.custom.tag == "custom" && j.custom.n == 42
   assert j.skipped_limits.max == 100 && j.skipped_custom.n == 42
   assert j.mode == Mode.Fast
+  assert j.mixed.count == 7 && j.mixed.label == "" && j.mixed.inner.max == 100 && j.mixed.flag
 }
 "#;
     verify_source_parity(dir, stage, "b2_default_impls_json", b2_defaults_json);
@@ -553,6 +562,36 @@ fn main() effects { Console } {
         assert!(
             stderr.contains("does not implement Default"),
             "unexpected diagnostic for B2 NoDef: {stderr}"
+        );
+
+        let inh_src = dir.join("b2_inherent_default.shiki");
+        let inh_exe = dir.join("b2_inherent_default.exe");
+        fs::write(
+            &inh_src,
+            "struct InherentDef { x: Int }\nimpl InherentDef { fn default(self: Self) -> Int { self.x } }\nstruct BadInherent { @serde(default) d: InherentDef, name: String }\nfn main() effects { Console } { let r: Result[BadInherent, String] = Json.decode(\"{\\\"name\\\":\\\"a\\\"}\"); println(r) }\n",
+        )
+        .unwrap();
+        let inh_build = Command::new(compiler)
+            .args([
+                "build",
+                "--target",
+                "native",
+                "--pipeline",
+                "core",
+                "-o",
+                inh_exe.to_str().unwrap(),
+                inh_src.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !inh_build.status.success(),
+            "expected Stage 2 compile rejection for @serde(default) on InherentDef"
+        );
+        let inh_stderr = String::from_utf8_lossy(&inh_build.stderr);
+        assert!(
+            inh_stderr.contains("does not implement Default"),
+            "unexpected diagnostic for B2 InherentDef: {inh_stderr}"
         );
     }
 

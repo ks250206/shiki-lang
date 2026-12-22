@@ -188,12 +188,16 @@ fn parse_default_text(g: resolve.Globals, md: resolve.Module, home: Int, t: Ty, 
 }
 
 fn has_default_impl(g: resolve.Globals, q: String) -> Bool {
-  if g.functions.contains_key(q + "@default") {
-    return true
+  if let Some(f) = g.functions.get(q + "@default") {
+    if f.params.is_empty() {
+      return true
+    }
   }
   if let Some(ms) = g.methods.get(q) {
-    if ms.contains_key("Default@default") || ms.contains_key("default") {
-      return true
+    if let Some(f) = ms.get("Default@default") {
+      if f.params.is_empty() {
+        return true
+      }
     }
   }
   false

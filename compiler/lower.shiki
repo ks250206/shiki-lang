@@ -38,6 +38,31 @@ fn site(cx: Context, id: Int) -> ir.Span { hir.span(cx.file, cx.arena[id].span) 
 
 fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   let at = site(cx, id)
+  // Derived Default puts every synthesized node on the derive span, so
+  // recover field default call types from the call AST rather than the
+  // span-keyed table (where the outer record overwrites the shared span).
+  if let Syntax.Expr(ExprKind.Call(n)) = cx.arena[id].kind {
+    if n.text == "@default" && cx.arena[id].children.len() == 1 {
+      if let Syntax.Annotation(a) = cx.arena[cx.arena[id].children[0]].kind {
+        let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+        return Ok(types.substitute(t, cx.names, cx.args))
+      }
+    }
+    if n.text.contains("@default$") {
+      let q = resolve.value_name(cx.p.g, cx.p.functions[cx.source].home, n.text)
+      if let Some(i) = cx.p.by_name.get(q) {
+        let f = cx.p.functions[i]
+        let mut written: Array[types.Ty] = []
+        for child in cx.arena[id].children {
+          if let Syntax.Annotation(a) = cx.arena[child].kind {
+            let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+            written = written.push(types.substitute(t, cx.names, cx.args))
+          }
+        }
+        return Ok(if written.is_empty() { types.substitute(f.result, cx.names, cx.args) } else { types.substitute(f.result, f.generics, written) })
+      }
+    }
+  }
   // Refinement constructors assign one synthetic span to the parameter,
   // checked record and Result arms. Use the signature for the outer nodes.
   if cx.p.table.library {
@@ -1530,34 +1555,37 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
   }
-  let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-  if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+  let target = if n.text == "@default" { None } else { cx.p.defs.get(hir.key(hir.span(cx.file, n.span))) }
+  let direct = if n.text.contains("@default$") {
+    cx.p.by_name.get(resolve.value_name(cx.p.g, cx.p.functions[cx.source].home, n.text))
+  } else if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+    if target == Some(resolve.packed(cx.p.functions[i].decl)) { Some(i) } else { None }
+  } else { None }
+  if let Some(i) = direct {
     let f = cx.p.functions[i]
-    if target == Some(resolve.packed(f.decl)) {
-      if f.asynchronous || f.function.extern_c {
-        return Err(hir.reject(at, "call requires immediate await"))
-      }
-      // Render digits and padding as scalars without constructing a byte array.
-      if !cx.p.table.bootstrap && f.name == "<prelude>.char_to_string" {
-        return emit(cx, s, at, ty, Op.Intrinsic("value.text", vs))
-      }
-      if f.name.starts_with("<prelude>.intrinsic_") {
-        let raw = f.function.signature.name.text
-        if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
-          return emit(cx, s, at, ty, Op.Intrinsic(group + "." + member, vs))
-        }
-      }
-      let mut args: Array[types.Ty] = []
-      let mut written: Array[types.Ty] = []
-      for child in cx.arena[id].children {
-        if let Syntax.Annotation(a) = cx.arena[child].kind {
-          let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
-          written = written.push(types.substitute(t, cx.names, cx.args))
-        } else { args = args.push(inferred(cx, child)?) }
-      }
-      let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_instance(s.jobs, i, written, at)? }
-      return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, at)?))
+    if f.asynchronous || f.function.extern_c {
+      return Err(hir.reject(at, "call requires immediate await"))
     }
+    // Render digits and padding as scalars without constructing a byte array.
+    if !cx.p.table.bootstrap && f.name == "<prelude>.char_to_string" {
+      return emit(cx, s, at, ty, Op.Intrinsic("value.text", vs))
+    }
+    if f.name.starts_with("<prelude>.intrinsic_") {
+      let raw = f.function.signature.name.text
+      if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
+        return emit(cx, s, at, ty, Op.Intrinsic(group + "." + member, vs))
+      }
+    }
+    let mut args: Array[types.Ty] = []
+    let mut written: Array[types.Ty] = []
+    for child in cx.arena[id].children {
+      if let Syntax.Annotation(a) = cx.arena[child].kind {
+        let t = resolve.lower(cx.p.g, cx.p.functions[cx.source].home, cx.names, a)?
+        written = written.push(types.substitute(t, cx.names, cx.args))
+      } else { args = args.push(inferred(cx, child)?) }
+    }
+    let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_instance(s.jobs, i, written, at)? }
+    return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, at)?))
   }
   if target.is_none() && n.text == "@parse" && vs.len() == 1 && cx.p.table.ids.contains_key("<prelude>.WgOr") {
     if let types.Ty.TyResult(inner, _) = result {
@@ -1641,13 +1669,16 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       types.Ty.TySet(_) if cx.p.table.ids.contains_key("<prelude>.WgOr") => return prelude_apply(cx, s, at, "set_new", [], [], result),
       _ => {
         if let types.Ty.TyNamed(q, _) = result {
-          let mut found = cx.p.by_name.get(q + "@default")
+          let mut found = None
+          for m in cx.p.methods {
+            if m.owner == q && m.member == "default" && m.interface == "Default" && cx.p.functions[m.source].params.is_empty() {
+              found = Some(m.source)
+              break
+            }
+          }
           if found == None {
-            for m in cx.p.methods {
-              if m.owner == q && m.member == "default" && (m.interface == "Default" || m.interface == "") {
-                found = Some(m.source)
-                break
-              }
+            if let Some(i) = cx.p.by_name.get(q + "@default") {
+              if cx.p.functions[i].params.is_empty() { found = Some(i) }
             }
           }
           if let Some(i) = found {
@@ -2458,8 +2489,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let mut vs: Array[Int] = []
   let mut expected: Array[types.Ty] = []
   if let ExprKind.Call(n) = k {
-    let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-    if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) { expected = cx.p.functions[i].params }
+    if n.text != "@default" && !n.text.contains("@default$") {
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) { expected = cx.p.functions[i].params }
+    }
   }
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
   let fields = if expected.is_empty() { aggregate_fields(cx, k, t, at)? } else { [] }
