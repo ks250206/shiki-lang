@@ -4,6 +4,7 @@
 #endif
 #define SHIKI_USER_HOST
 #define SHIKI_HOST_PROCESS
+#define SHIKI_TLS
 #include <time.h>
 #include <unistd.h>
 #include "../c/shiki_rt.h"

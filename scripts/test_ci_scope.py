@@ -139,6 +139,13 @@ class Scope(unittest.TestCase):
             {"rust", "selfhost", "gpu_check", "gpu", "interop", "guide"},
         )
 
+    def test_host_providers_run_native_consumers(self):
+        flags = classify("pull_request", [b"crates/shiki-host-providers/src/exec.rs"])
+        self.assertFalse(flags["docs_only"])
+        self.assertEqual(_enabled(flags), {"rust", "selfhost", "guide"})
+        flags = classify("pull_request", [b"crates/shiki-host-providers/tests/executor.rs"])
+        self.assertEqual(_enabled(flags), {"rust"})
+
     def test_fail_open_paths_enable_everything(self):
         for path in [
             b"Cargo.toml",
@@ -147,6 +154,7 @@ class Scope(unittest.TestCase):
             b"crates/shiki-rt/build.rs",
             b"crates/shiki-gpu/Cargo.toml",
             b"crates/shiki-providers/Cargo.toml",
+            b"crates/shiki-host-providers/Cargo.toml",
             b".github/workflows/ci.yml",
             b"scripts/ci_scope.py",
             b"specification/stage0-seed.json",

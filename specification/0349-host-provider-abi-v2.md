@@ -139,9 +139,11 @@ libraries.
   closed state. The last release closes the descriptor and retires the
   generation. Close is idempotent, and later operations report
   `stream closed`. A failed read or write also closes the stream.
-* Only the program thread performs host operations and no worker can capture
-  a handle, so the table has no lock. #589 must add one before it lifts that
-  rule.
+* Tasks perform host operations on several threads (#589). A program that uses
+  tasks guards the table, streams and temporary entries with one lock, which
+  it never holds while it waits for input, a process or a signal
+  ([ADR 0352](0352-native-task-executor.md)). Other programs and the parallel
+  collection kernels, which perform no host operation, need no lock.
 * A writer flushes on `Io.flush`, on close and on the last release. A failed
   implicit flush is not reported, as in the interpreter. Standard descriptors
   are never closed.
@@ -206,8 +208,8 @@ diagnostics, remaining files and resource counts with the interpreter.
   `Process.exit` is not part of the language, use `Cli.exit`.
 * `cpu_count` counts usable CPUs and ignores cgroup quotas. An unknown color
   has no spelling suggestion.
-* A `Task.all` worker must stay pure, so it cannot use any stream, including a
-  ByteBuffer.
+* A stream that two tasks use at the same time serves them one after the
+  other. The interpreter may report `stream busy` instead.
 * `Cli.stderr` and `Io.stderr` also work with `--format=json`. The interpreter
   rejects them there to keep its diagnostics separate.
 * TcpStream, network and database resources stay in #590.

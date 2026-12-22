@@ -1,0 +1,14 @@
+// Messages from a computational provider: both static archives are linked.
+import std.hash
+import std.retry
+async fn digest(c: Channel[String], s: String) -> Result[Unit, String] effects { Async } { await Channel.send(c, hash.sha256_text(s)?) }
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let c = await Channel.new[String](4)?
+  println(await Task.join(digest(c, "a"), digest(c, "b")))
+  let a = await Channel.recv(c)?
+  let b = await Channel.recv(c)?
+  println(a.is_some() && b.is_some())
+  println(retry.schedule(retry.default_backoff_options(42)))
+  println(retry.schedule(retry.backoff_options(12, 7, 5000, -9)?))
+  Ok(())
+}

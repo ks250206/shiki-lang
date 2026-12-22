@@ -154,6 +154,21 @@ See [ADR 0350](https://github.com/ks250206/shiki-lang/blob/main/specification/03
 
 ## Native through the Core pipeline
 
-`shiki build FILE --target native --pipeline core` compiles `async fn`, generic `async trait` methods and `generator fn` directly into Core IR state machines. The compiler splits each function at every `await` and `yield`. A frame keeps only the values used after the resume point and the values that `defer` or `errdefer` still needs. `Task.join`, `Task.zip`, `Task.select`, `Task.timeout`, `Task.sleep`, `?` failures and cancellation cleanup run in the same order as in the default interpreter. A sequential driver loop advances a logical clock. If every task keeps waiting, the program stops with `SHK-R012`. Host operations such as `Fs.read_text`, `Io.read`, `Clock.now_millis` and `Cli.args`, and `Task.all` with a pure worker, run directly inside a state machine without becoming a resume point.
+`shiki build FILE --target native --pipeline core` compiles `async fn`, async closures, `async trait` methods and `generator fn` directly into Core IR state machines. The compiler splits each function at every `await` and `yield`. A frame keeps only the values used after the resume point and the values that `defer` or `errdefer` still needs.
 
-The compiler rejects these forms with `SHK-B001`: a `defer` or `errdefer` body that awaits, a combinator written directly as an argument of another combinator (bind it with `let` first), async functions with `ensures` or `local` parameters, and a `defer` or `errdefer` that is still registered at a `yield` of a `generator fn` (the interpreter runs it when an unfinished iterator is dropped, a native frame does not). Inside a task-group child whose output is buffered, `print` and `println` are relayed in argument order, but a synchronous function, method or closure that writes to the console is rejected, because its output would skip the buffer. Channels and the multi-threaded scheduler are not supported yet. A child without an `await` runs to completion on its first poll, so `Task.timeout` cannot stop an infinite loop. If the cleanup of a cancelled task traps, the native program stops with that trap, while the interpreter keeps the cancellation and continues. [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) lists the saved values, the bytes per state and the other rejected forms.
+The children of `Task.join`, `zip`, `select`, `timeout` and `all` run concurrently on several threads, up to the number of CPUs. `Channel`, `Watch`, `Broadcast`, `Mutex`, `Semaphore`, `Atomic`, `std.sync` and `std.retry` use the same executor. Set `SHIKI_ASYNC_WORKERS` (1 to 64) to change the limit.
+
+```bash
+shiki build main.shiki --target native --pipeline core -o main
+SHIKI_ASYNC_WORKERS=4 SHIKI_NATIVE_COUNTS=1 ./main
+```
+
+At exit, the second command writes the peak number of concurrently running tasks (`async_workers`), the number of threads created (`async_threads`) and the counts of leftover tasks and waiters to standard error. While two or more children run at once, `par_map` and table aggregations inside them compute on one thread, so the two kinds of parallelism do not multiply.
+
+A parent resumes after all of its children have finished or have completed their cancellation cleanup. The output of `print`, `println` and `Io.write` to `Io.stdout()` in children appears in argument order, whichever child finishes first. `Task.timeout` also stops an infinite loop that never awaits. When no task can make progress, every waiting operation immediately returns `Err("deadlock: every task is waiting on a channel or lock")`. Channel and lock waits have no 10-second limit. Use `Task.timeout` to bound them.
+
+A program with no tasks or synchronization types does not link the executor archive.
+
+A message sent through a channel moves when its type is `affine`. Using the value after `Channel.send` is a compile-time error (`SHK-T013`).
+
+The compiler rejects these forms with `SHK-B001`: a `defer` or `errdefer` body that awaits, and a `defer` or `errdefer` that is still registered at a `yield` of a `generator fn` (the interpreter runs it when an unfinished iterator is dropped, a native frame does not). It also rejects async methods called through `dyn`, async functions with `local` parameters, and generators that return `Stream` or `AsyncStream`. [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) describes the frames, and [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) describes the executor and the ownership rules.

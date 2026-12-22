@@ -15,7 +15,9 @@ import types
 import units
 import tensor
 import types.{Ty, Row, Inf}
+import moves
 import resolve
+import signatures
 import suggest
 import resolve.{Loc, Problem, Globals, FnSig}
 
@@ -38,6 +40,16 @@ pub struct St {
   pub comparisons: Array[(Span, Ty)],
   pub conversions: Array[(Name, Ty, Bool)],
   pub codec_bounds: Array[(Name, Ty)],
+  // The affine types, and the type arguments a generic call may copy.
+  pub affine: moves.Rules,
+  pub copied: Array[(Span, Ty)],
+  // Calls of methods with the arguments of their type's own parameters, and
+  // those among all functions so far whose arguments are affine.
+  pub methods: Array[(Span, FnSig, Array[Ty])],
+  pub obligations: Array[moves.Obligation],
+  // What reaches another task, once it is inferred: "Send" for the values of
+  // channels and mutexes, "Task" for the arguments and results of a child.
+  pub messages: Array[(Span, Ty, String)],
   pub coercions: Map[Int, (Loc, Ty, Ty)],
   pub pattern_types: Map[Int, Ty],
   pub pending: Array[(Loc, Ty)],
@@ -52,6 +64,8 @@ pub struct St {
   pub bounds: Array[ast.WhereBound],
   pub parameters: Array[ast.TypeParam],
   pub masked: Array[String],
+  // The body of a `Task.all` worker closure, which is the task of one item.
+  pub worker: Bool,
   pub contract: Bool,
   pub asserting: Bool,
   pub erased_body: Bool,
@@ -268,16 +282,16 @@ fn lookup(st: St, n: Name) -> (St, Option[(Ty, Bool)]) {
   }
 }
 
-fn instantiate(st: St, sig: FnSig) -> (St, Ty) { instantiate_with(st, sig, []) }
+fn instantiate(st: St, sig: FnSig, at: Span) -> (St, Ty) { instantiate_with(st, sig, [], at) }
 
 // A signature with its type parameters bound to `explicit` (by position;
 // `None` takes a fresh variable), or all fresh when `explicit` is empty.
-fn instantiate_with(st: St, sig: FnSig, explicit: Array[Option[Ty]]) -> (St, Ty) {
-  let (st, t, _) = instance(st, sig, explicit)
+fn instantiate_with(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, Ty) {
+  let (st, t, _) = instance(st, sig, explicit, at)
   (st, t)
 }
 
-fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]]) -> (St, Ty, Array[Ty]) {
+fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, Ty, Array[Ty]) {
   if sig.generics.is_empty() {
     return (st, Ty.TyFn(sig.params, sig.result, sig.row), [])
   }
@@ -293,6 +307,14 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]]) -> (St, Ty, Array[T
         values = values.push(v)
       },
     }
+  }
+  if !st.affine.affine.is_empty() {
+    // The parameters of a method's own type belong to the receiver.
+    let own = sig.function.signature.generics
+    for i in sig.outer..<values.len() {
+      if !own.iter().any(fn(p: ast.TypeParam) { p.constant && p.name.text == sig.generics[i] }) { st.copied = st.copied.push((at, values[i])) }
+    }
+    if sig.outer > 0 { st.methods = st.methods.push((at, sig, values)) }
   }
   // Runtime descriptors are bound in the body but absent at source calls.
   let count = sig.function.signature.params.iter().filter(fn(p: ast.Param) { !p.name.text.starts_with("@") }).count()
@@ -378,7 +400,8 @@ fn written_lowered(st: St, owner: String, written: Array[TypeExpr]) -> Result[Ar
 
 fn lower_arguments(st: St, owner: String, written: Array[TypeExpr], params: Array[String]) -> Result[Array[Ty], Problem] {
   let mut out: Array[Ty] = []
-  for (i, t) in written.iter().enumerate() {
+  for i in 0..<written.len() {
+    let t = written[i]
     if params.get(i).unwrap_or("").starts_with("$") {
       out = out.push(resolve.axis(st.g, st.m, st.generics, t)?)
     } else {
@@ -396,7 +419,7 @@ fn explicit_call(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) -> Resul
     return Err(type_argument_count(st, n.span, display(n.text), count, written.len()))
   }
   let values = lower_arguments(st, display(n.text).replace("@", "."), written, sig.generics)?
-  let (st, t, args) = instance(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect())
+  let (st, t, args) = instance(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect(), n.span)
   let mut pending = st.codec_bounds
   for b in bounds_of(sig.function.signature) {
     if resolve.head(b.bound) != "Codec" { continue }
@@ -926,6 +949,7 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
     ExprKind.While(spec) => while_loop(st, c, spec, false),
     ExprKind.Loop(spec) => while_loop(st, c, spec, true),
     ExprKind.For(spec) => for_loop(st, c, spec, e.span),
+    ExprKind.Return if st.worker => Err(fail(st, e.span, "SHK-T005", WORKER_EXIT)),
     ExprKind.Return => {
       let mut st = st
       if c.is_empty() {
@@ -965,6 +989,7 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
   // `.Pending` (#447).
   if n.text.starts_with(".") {
     let (st, owner, fields) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), hint, n.span)?
+    constructs(st, owner, n.span)?
     if fields.is_empty() {
       return Ok((st, res(st, owner)))
     }
@@ -987,7 +1012,7 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
   match st.g.functions.get(q) {
     Some(sig) => {
       let st = define(st, loc(st, n.span), sig.decl)
-      let (st, t) = instantiate(st, sig)
+      let (st, t) = instantiate(st, sig, n.span)
       if erased(sig.function) {
         return Err(fail(st, n.span, "SHK-T005", "ghost function '" + n.text + "' can only be called, not used as a value"))
       }
@@ -1029,6 +1054,7 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
     Ok(found) => found,
     Err(p) => return Err(unknown_name(st, n)),
   }
+  constructs(st, owner, n.span)?
   if fields.is_empty() {
     return Ok((st, owner))
   }
@@ -1621,6 +1647,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   // `.Running(n)` (#447).
   if n.text.starts_with(".") {
     let (st, owner, params) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), hint, n.span)?
+    constructs(st, owner, n.span)?
     arity(st, n, params.len(), args.len())?
     let mut st = st
     let mut diverges = false
@@ -1776,7 +1803,8 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     let (st, t) = apply(st, n, signature, args, false)?
     return Ok((St { conversions: st.conversions.push((n, schema, decode)), ..st }, t))
   }
-  if host_signature(n.text) != None || ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from", "Channel.close", "Channel.new", "Channel.recv", "Channel.select", "Channel.send", "Task.all", "Task.join", "Task.select", "Task.timeout", "Task.zip", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add", "Atomic.compare_exchange", "Mutex.new", "Mutex.with", "Semaphore.with"].contains(n.text) {
+  let dot = n.text.find(".").unwrap_or(0)
+  if host_signature(n.text) != None || dot > 0 && signatures.subscription(n.text[0..<dot], n.text[dot + 1..<n.text.len()]) || ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from", "Channel.close", "Channel.new", "Channel.recv", "Channel.select", "Channel.send", "Task.all", "Task.join", "Task.select", "Task.timeout", "Task.zip", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add", "Atomic.compare_exchange", "Mutex.new", "Mutex.with", "Semaphore.with"].contains(n.text) {
     let (raw, member) = n.text.split_once(".").unwrap()
     let owner = resolve.canonical(st.g, st.m, raw)
     let hint_text = format("{0} is an async host operation: call it as `await {0}(...)` inside an async fn that declares the Async effect", n.text)
@@ -2026,9 +2054,21 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     Ok(found) => found,
     Err(_) => return Err(unknown_name(st, n)),
   }
+  constructs(st, owner, n.span)?
   let signature = types.function(fields, owner)
   let st = adopted(st, signature, hint)
   apply(st, n, signature, args, true)
+}
+
+fn constructs(st: St, owner: Ty, at: Span) -> Result[Unit, Problem] {
+  if let Ty.TyNamed(name, _) = owner {
+    if let Some(e) = st.g.enums.get(name) {
+      if e.source.affine && e.home != st.m {
+        return Err(fail(st, at, "SHK-N004", "only the defining module can construct an affine value"))
+      }
+    }
+  }
+  Ok(())
 }
 
 // A built-in signature with fresh variables for its parameters, and the
@@ -2527,7 +2567,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
           for name in resolve.interfaces(st.g, q) {
             match table.get(name + "@" + n.text) {
               Some(sig) => {
-                let (st, ty) = instantiate(define(st, loc(st, n.span), sig.decl), sig)
+                let (st, ty) = instantiate(define(st, loc(st, n.span), sig.decl), sig, n.span)
                 return apply(st, n, ty, args, true)
               },
               None => (),
@@ -2715,10 +2755,14 @@ fn collection_key(st: St, t: Ty) -> Bool {
 
 // Check type arguments at the use site and each recursive definition once
 // per path. Parameters inside a declaration are covered by its arguments.
+// The marker "Task" is "Send" for a value given to a task, which may also be
+// an async function.
 fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bool) -> Bool {
+  let bound = if marker == "Task" { "Send" } else { marker }
   match t {
-    Ty.TyParam(_) => return marker == "Reusable" || template || candidates(st, t).contains(marker),
-    Ty.TyDyn(name) => return marker == "Reusable" || name.split(" + ").contains(marker),
+    Ty.TyParam(_) => return marker == "Reusable" || template || candidates(st, t).contains(bound),
+    Ty.TyDyn(name) => return marker == "Reusable" || name.split(" + ").contains(bound),
+    Ty.TyFn(_, _, row) if marker == "Task" && row.callback => return true,
     Ty.TyVar(_) | Ty.TyDeque(_) | Ty.TyHeap(_) | Ty.TyIter(_) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyFn(_, _, _) | Ty.TyCell(_) | Ty.TyOther(_) => return false,
     Ty.TyNamed(q, args) => {
       // Numeric and tensor metadata are static. Sized collections and
@@ -2960,7 +3004,7 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
           }
           if !variants.is_empty() && !tr.generics.is_empty() {
             let candidate = variants[0].1
-            let (next, signature) = instantiate(st, candidate)
+            let (next, signature) = instantiate(st, candidate, n.span)
             match signature {
               Ty.TyFn(ps, result, row) if !ps.is_empty() => {
                 let next = unify_at(next, ps[0], t, n.span)?
@@ -3325,7 +3369,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
               Some(written) => method_type_arguments(st, n, sig, written)?,
               None => [],
             }
-            let (st, signature, actuals) = instance(st, sig, values)
+            let (st, signature, actuals) = instance(st, sig, values, n.span)
             let (params, result, row) = match signature {
               Ty.TyFn(ps, r, row) => (ps, r, row),
               _ => ([], Ty.TyUnit, types.pure()),
@@ -3442,7 +3486,7 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
   }
   let (st, generic) = expr(st, base)?
   let values = lower_arguments(st, owner, written, sig.generics)?
-  let (st, instance) = instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect())
+  let (st, instance) = instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect(), st.arena[at].span)
   let st = unify_at(st, instance, generic, st.arena[at].span)?
   // A single numeric bracket parses as indexing until resolution. Save
   // the checked argument list for HIR without rewriting the source.
@@ -3597,6 +3641,43 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   Ok((st, t))
 }
 
+// The calls that run the task in their first argument with other operations.
+const WRAPPERS: Array[String] = ["Db.handle", "Clock.handle", "Random.handle", "Fs.handle_read", "Fs.handle_read_bytes", "Http.handle", "Http.handle_request", "Console.handle", "Console.capture"]
+
+// A child of a task group runs on any thread, so the arguments and the result
+// of its call must be `Send`. `from` is the number of types noted before it.
+fn handed(st: St, child: Int, result: Ty, from: Int) -> St {
+  let mut messages = st.messages.push((st.arena[child].span, result, "Task"))
+  let mut job = child
+  let mut sent: Array[Int] = []
+  loop {
+    let (_, args) = split_type_arguments(st, st.arena[job].children)
+    match kind_of(st, job) {
+      Some(ExprKind.Call(n)) if args.len() == 2 && ["Task.timeout", "Semaphore.with", "Mutex.with"].contains(n.text) => { job = args[1] },
+      Some(ExprKind.Call(n)) if WRAPPERS.contains(n.text) && !args.is_empty() => { job = args[0] },
+      Some(ExprKind.Call(n)) => {
+        // The children of a nested group are checked on their own.
+        if !n.text.starts_with("Task.") { sent = args }
+        break
+      },
+      Some(ExprKind.Method(_)) => {
+        sent = args
+        break
+      },
+      _ => break,
+    }
+  }
+  for a in sent {
+    let span = st.arena[a].span
+    let site = loc(st, span)
+    for i in from..<st.pending.len() {
+      let (at, t) = st.pending[i]
+      if at == site { messages = messages.push((span, t, "Task")) }
+    }
+  }
+  St { messages, ..st }
+}
+
 // `await f(...)`: an async call, whose value is the call's result.
 fn task(st: St, v: Int) -> Out {
   let e = st.arena[v]
@@ -3654,7 +3735,7 @@ fn task(st: St, v: Int) -> Out {
             }
             let param = match annotations[0] { Some(t) => resolve.lower(st.g, st.m, st.generics, t)?, None => item }
             let st = unify_at(st, item, param, names[0].span)?
-            let mut inner = bind(St { closures: st.closures.push(st.locals.len()), ..st }, names[0], param, false)
+            let mut inner = bind(St { closures: st.closures.push(st.locals.len()), worker: true, ..st }, names[0], param, false)
             let mut block_node = st.arena[worker.children[worker.children.len() - 1]]
             let message = "Task.all expects a named async fn or a closure literal whose body is one async call, as in fn(x) { work(x) }"
             if block_node.children.is_empty() {
@@ -3663,7 +3744,7 @@ fn task(st: St, v: Int) -> Out {
             while !block_node.children.is_empty() {
               for id in block_node.children[0..<block_node.children.len() - 1] {
                 match st.arena[id].kind {
-                  Syntax.Stmt(stmt) => {
+                  Syntax.Stmt(stmt) if destructures(st, id, stmt) => {
                     let (next, _) = statement(inner, id, stmt)?
                     inner = next
                   },
@@ -3677,8 +3758,11 @@ fn task(st: St, v: Int) -> Out {
             if block_node.children.is_empty() {
               return Err(fail(st, block_node.span, "SHK-E002", message))
             }
-            let (inner, out) = task(inner, block_node.children[block_node.children.len() - 1])?
-            let next = St { locals: st.locals, closures: st.closures, ..inner }
+            let from = inner.pending.len()
+            let job = block_node.children[block_node.children.len() - 1]
+            let (inner, out) = task(inner, job)?
+            let inner = handed(inner, job, out, from)
+            let next = St { locals: st.locals, closures: st.closures, worker: st.worker, ..inner }
             let next = match result { Some(r) => unify_at(next, resolve.lower(st.g, st.m, st.generics, r)?, out, block_node.span)?, None => next }
             let ty = Ty.TyFn([item], out, Row { callback: true, ..types.pure() })
             return Ok((note(next, loc(st, worker.span), ty), Ty.TyArray(out)))
@@ -3692,7 +3776,8 @@ fn task(st: St, v: Int) -> Out {
           Ty.TyFn(ps, r, row) if ps.len() == 1 => {
             let st = unify_at(st, ps[0], item, st.arena[args[0]].span)?
             for label in row.labels { require_label(st, label, n.span)? }
-            return Ok((st, Ty.TyArray(res(st, r))))
+            let messages = st.messages.push((st.arena[args[0]].span, item, "Task")).push((st.arena[args[2]].span, r, "Task"))
+            return Ok((St { messages, ..st }, Ty.TyArray(res(st, r))))
           },
           _ => return Err(fail(st, st.arena[args[2]].span, "SHK-E002", "Task.all expects a unary async worker")),
         }
@@ -3705,8 +3790,9 @@ fn task(st: St, v: Int) -> Out {
         let mut st = st
         let mut items: Array[Ty] = []
         for a in args {
+          let from = st.pending.len()
           let (next, t) = task(st, a)?
-          st = next
+          st = handed(next, a, t, from)
           if !items.is_empty() && n.text != "Task.zip" { st = unify_at(st, items[0], t, st.arena[a].span)? }
           items = items.push(t)
         }
@@ -3731,19 +3817,33 @@ fn task(st: St, v: Int) -> Out {
       }
       // Standalone checks do not have the host prelude. Infer the three
       // handle constructors here so comparisons see their nominal types.
-      if ["Watch.new", "Broadcast.new", "Broadcast.subscribe"].contains(n.text) {
+      let dot = n.text.find(".").unwrap_or(0)
+      if dot > 0 && signatures.subscription(n.text[0..<dot], n.text[dot + 1..<n.text.len()]) {
         let (st, payload) = if written.is_empty() { fresh(st) } else if written.len() == 1 {
           (st, resolve.lower(st.g, st.m, st.generics, written[0])?)
         } else {
           return Err(fail(st, n.span, "SHK-T002", "expected one payload type"))
         }
-        let (input, owner) = match n.text {
-          "Watch.new" => (payload, "Watch"),
-          "Broadcast.new" => (Ty.TyInt, "Broadcast"),
-          _ => (Ty.TyNamed("Broadcast", [payload]), "BroadcastReceiver"),
+        let watch = Ty.TyNamed("Watch", [payload])
+        let broadcast = Ty.TyNamed("Broadcast", [payload])
+        let receiver = Ty.TyNamed("BroadcastReceiver", [payload])
+        let event = Ty.TyNamed(resolve.EVENTS + ".BroadcastRecv", [payload])
+        let (inputs, output) = match n.text {
+          "Watch.new" => ([payload], watch),
+          "Watch.get" => ([watch], payload),
+          "Watch.version" => ([watch], Ty.TyInt),
+          "Watch.send" => ([watch, payload], Ty.TyUnit),
+          "Watch.close" => ([watch], Ty.TyUnit),
+          "Watch.is_closed" => ([watch], Ty.TyBool),
+          "Watch.changed" => ([watch, Ty.TyInt], Ty.TyOption(types.tuple([Ty.TyInt, payload]))),
+          "Broadcast.new" => ([Ty.TyInt], broadcast),
+          "Broadcast.subscribe" => ([broadcast], receiver),
+          "Broadcast.send" => ([broadcast, payload], Ty.TyInt),
+          "Broadcast.close" => ([broadcast], Ty.TyUnit),
+          "Broadcast.recv" => ([receiver], event),
+          _ => ([receiver], Ty.TyOption(event)),
         }
-        let output = Ty.TyResult(Ty.TyNamed(owner, [payload]), Ty.TyString)
-        let (next, result) = apply(st, n, types.function([input], output), args, false)?
+        let (next, result) = apply(st, n, types.function(inputs, Ty.TyResult(output, Ty.TyString)), args, false)?
         let t = res(next, payload)
         for marker in ["Send", "Sync"] {
           if !types.has_var(t) && !transferable(next, t, marker, [], false) {
@@ -3781,9 +3881,8 @@ fn task(st: St, v: Int) -> Out {
           _ => return Err(fail(st, n.span, "SHK-E002", "expected a direct async call")),
         }
         let (next, result) = apply(st, n, types.function(ps, Ty.TyResult(output, Ty.TyString)), args, false)?
-        if ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from"].contains(n.text) && !transferable(next, res(next, payload), "Send", [], false) {
-          return Err(fail(next, n.span, "SHK-T007", "channel payload must implement Send"))
-        }
+        let shared = n.text.starts_with("Channel.") || n.text == "Mutex.new" && !args.is_empty()
+        let next = if shared { St { messages: next.messages.push((n.span, payload, "Send")), ..next } } else { next }
         return Ok((next, result))
       }
       let handlers = match n.text {
@@ -4540,7 +4639,12 @@ fn try_operator(st: St, v: Int, s: Span) -> Out {
   unwrap_try(st, t, s)
 }
 
+const WORKER_EXIT: String = "cannot return or propagate from a Task.all worker closure: its body is the task for one item; handle the error in the async fn it calls"
+
 fn unwrap_try(st: St, t: Ty, s: Span) -> Out {
+  if st.worker {
+    return Err(fail(st, s, "SHK-T005", WORKER_EXIT))
+  }
   match (t, st.result) {
     (Ty.TyOption(inner), Ty.TyOption(_)) => Ok((st, inner)),
     (Ty.TyResult(inner, err), Ty.TyResult(_, outer)) => {
@@ -4605,9 +4709,9 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
     }
     Row { labels: labels.sorted(), ..st.allowed }
   } else { resolve.row_of(row) }
-  let st = St { chain: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
+  let st = St { chain: false, worker: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
   let (st, _) = expect(st, body, expected)?
-  let st = St { chain: outer.chain, contract: outer.contract, allowed: outer.allowed, asynchronous: outer.asynchronous, result: outer_result, loops: outer_loops, locals: st.locals[0..<base], closures: outer_closures, item: outer_item, ..st }
+  let st = St { chain: outer.chain, worker: outer.worker, contract: outer.contract, allowed: outer.allowed, asynchronous: outer.asynchronous, result: outer_result, loops: outer_loops, locals: st.locals[0..<base], closures: outer_closures, item: outer_item, ..st }
   Ok((st, Ty.TyFn(params, res(st, expected), Row { callback: asynchronous, ..row })))
 }
 
@@ -4691,6 +4795,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   if !columns && n.text.starts_with(".") {
     let short = n.text.substring(1, n.text.len()).unwrap()
     let (st, owner, params) = implicit_variant(st, short, hint, n.span)?
+    constructs(st, owner, n.span)?
     if !payload_record(params) {
       return Err(fail(st, n.span, "SHK-T001", "variant '." + short + "' does not have named fields"))
     }
@@ -5331,6 +5436,21 @@ fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
   Ok((st, if diverges { Ty.TyNever } else { result }))
 }
 
+// What the parser writes for a pattern parameter: `let pattern = param$0`,
+// and `let mut x = x` for each `mut x` in it.
+fn destructures(st: St, id: Int, stmt: Statement) -> Bool {
+  let c = st.arena[id].children
+  let value = match kind_of(st, c[c.len() - 1]) {
+    Some(ExprKind.Var(n)) => n.text,
+    _ => return false,
+  }
+  match stmt {
+    Statement.Bind => value.starts_with("param$"),
+    Statement.Let(n, _, mutable) => mutable && n.text == value,
+    _ => false,
+  }
+}
+
 // ---------------------------------------------------------- functions
 
 fn codec_params(st: St) -> Array[String] {
@@ -5354,14 +5474,14 @@ fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
   Ok(())
 }
 
-fn finish(st: St) -> Result[St, Problem] {
-  match finish_checked(st) {
+fn finish(st: St, sig: FnSig) -> Result[St, Problem] {
+  match finish_checked(st, sig) {
     Err(p) if st.lenient => Ok(St { problems: st.problems.push(p), ..st }),
     result => result,
   }
 }
 
-fn finish_checked(st: St) -> Result[St, Problem] {
+fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   for heap in [true, false] {
     for (site, key, kind) in st.keys {
       if (kind == "Heap") != heap { continue }
@@ -5374,6 +5494,12 @@ fn finish_checked(st: St) -> Result[St, Problem] {
     let t = res(st, operand)
     if contains_sync_handle(st.g, t) {
       return Err(invalid(st, site, "equality", t))
+    }
+  }
+  for (site, payload, marker) in st.messages {
+    let t = res(st, payload)
+    if !types.has_var(t) && !transferable(st, t, marker, [], false) {
+      return Err(fail(st, site, "SHK-T007", types.show(t) + " does not implement Send"))
     }
   }
   let mut st = st
@@ -5390,6 +5516,8 @@ fn finish_checked(st: St) -> Result[St, Problem] {
       continue
     }
     if let Err(p) = validate_type(st, l, t) {
+      if first.is_none() || l.start < first.unwrap().at.start { first = Some(p) }
+    } else if let Err(p) = moves.storage(st.affine, l, t) {
       if first.is_none() || l.start < first.unwrap().at.start { first = Some(p) }
     }
     types_out = types_out.insert(resolve.packed(l), (l, t))
@@ -5416,14 +5544,52 @@ fn finish_checked(st: St) -> Result[St, Problem] {
     if n.text.starts_with("Csv.") { continue }
     for key in params_of(t) { st = witness(st, Ty.TyParam(key), n.span.end) }
   }
-  Ok(St { types: types_out, keys: [], comparisons: [], pending: [], ..st })
+  if !st.affine.affine.is_empty() {
+    moves.signature(st.affine, sig)?
+    for (at, t) in st.copied { moves.copyable(st.affine, loc(st, at), res(st, t), "generic function arguments must be copyable")? }
+    for (at, callee, values) in st.methods {
+      if let Some(o) = moves.obligation(st.affine, loc(st, at), callee, values.iter().map(fn(t: Ty) { res(st, t) }).collect()) { st.obligations = st.obligations.push(o) }
+    }
+    for (_, (at, source, target)) in st.coercions.iter() {
+      match target {
+        Ty.TyDyn(_) => moves.copyable(st.affine, at, source, "a trait object cannot hold an affine value")?,
+        _ => (),
+      }
+    }
+    moves.check(st.affine, st.g, sig, types_out, st.defs)?
+  }
+  Ok(St { types: types_out, keys: [], comparisons: [], pending: [], copied: [], methods: [], messages: [], ..st })
+}
+
+// Check each called method again with the parameters that have an affine
+// argument affine as well, and the methods it calls in turn. A method that
+// is already being checked adds nothing.
+fn obligations(st: St) -> Result[Unit, Problem] {
+  let mut queue = st.obligations
+  let mut seen: Set[String] = Set.new()
+  let mut i = 0
+  while i < queue.len() {
+    let o = queue[i]
+    i += 1
+    let key = resolve.packed(o.callee.decl).to_string() + " " + o.params.join(" ")
+    if seen.contains(key) { continue }
+    seen = seen.insert(key)
+    let mut params: Set[String] = Set.new()
+    for name in o.params { params = params.insert(name) }
+    let affine = moves.Rules { params, ..st.affine }
+    match function(St { lenient: false, problems: [], obligations: [], affine, ..st }, o.callee) {
+      Ok(done) => for inner in done.obligations { queue = queue.push(moves.Obligation { at: o.at, shown: o.shown, ..inner }) },
+      Err(_) => return Err(resolve.problem("SHK-T013", o.at, format("{} requires a copyable {}: {} is affine", display(o.callee.name).replace("::", "."), o.params.join(", "), o.shown))),
+    }
+  }
+  Ok(())
 }
 
 fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
   let f = sig.function
-  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], methods: [], messages: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -5445,7 +5611,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
     if name.text == "main" || name.text.byte_len() != name.text.len() || !valid || sig.params.len() > 2 || !sig.params.iter().all(fn(t: Ty) { match t { Ty.TyArray(a) => scalar(a), _ => scalar(t) } }) {
       return Err(fail(st, name.span, "SHK-T011", "extern C expects an ASCII name, up to two Int, Bool, F32, F64 or array parameters and a scalar return"))
     }
-    return finish(st)
+    return finish(st, sig)
   }
   if st.erased_body && !types.is_empty_row(sig.row) {
     return Err(fail(st, f.signature.name.span, "SHK-E001", if f.is_lemma { "lemmas must be pure" } else { "ghost functions must be pure" }))
@@ -5477,13 +5643,14 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
       _ => return Err(fail(st, f.signature.name.span, "SHK-T001", "generator fn must declare an Iterator[T] result")),
     }
     let (st, _) = expect(St { result: Ty.TyUnit, item: Some(item), ..st }, f.body, Ty.TyUnit)?
-    return finish(st)
+    return finish(st, sig)
   }
   let (st, _) = expect(st, f.body, sig.result)?
-  finish(st)
+  finish(st, sig)
 }
 
-pub struct Checked { pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+// `reread` are the files whose check also depends on the body of a method.
+pub struct Checked { pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -5500,7 +5667,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { lenient, problems: [], pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
+  let mut st = St { lenient, problems: [], pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new() }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -5604,9 +5771,15 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
       }
     }
   }
+  if let Err(p) = obligations(st) {
+    if !lenient {
+      return Err(p)
+    }
+    problems = problems.push(p)
+  }
   let mut defs: Array[(Loc, Loc)] = []
   for (_, d) in st.defs.iter() { defs = defs.push(d) }
   let mut out: Array[(Loc, Ty)] = []
   for (_, t) in st.types.iter() { out = out.push(t) }
-  Ok((Checked { pattern_types: st.pattern_types, associated: st.associated, calls: st.calls, coercions: st.coercions, g, defs, types: out }, problems.concat(st.problems)))
+  Ok((Checked { reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, calls: st.calls, coercions: st.coercions, g, defs, types: out }, problems.concat(st.problems)))
 }

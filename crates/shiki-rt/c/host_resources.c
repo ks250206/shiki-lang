@@ -2,13 +2,32 @@
 // OS resources of a standalone program. A value never holds a descriptor or a
 // pointer to one: its private wrapper keeps an opaque handle with the meaning
 // of Host Provider ABI v2 (ADR 0349), checked against this table on every use.
-// Only the program thread performs host operations and handles cannot enter a
-// worker, so the table needs no lock.
+// Parallel collection kernels perform no host operation. Tasks do, on several
+// threads (ADR 0352).
 #include <stdarg.h>
 #include <sys/stat.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+#ifdef SHIKI_TASKS
+// `host_lock` guards the resource table with its files, the temporary entries
+// and the C library calls that share a buffer. Releasing a value can drop a
+// handle, so a thread may take it again. It is never held while a program
+// waits: standard input has its own lock, and processes and signals wait
+// without one. The task provider calls back into `release`, so nothing calls
+// the provider with a lock held.
+static LOCK host_mutex = LOCK_INIT, input_mutex = LOCK_INIT;
+static SHIKI_TLS U host_depth;
+static void host_lock(void) { if (!host_depth++) lock(&host_mutex); }
+static void host_unlock(void) { if (!--host_depth) unlock(&host_mutex); }
+#define input_lock() lock(&input_mutex)
+#define input_unlock() unlock(&input_mutex)
+#else
+#define host_lock() ((void)0)
+#define host_unlock() ((void)0)
+#define input_lock() ((void)0)
+#define input_unlock() ((void)0)
 #endif
 static HostPolicy grants;
 #define HOST_CHUNK 65536u
@@ -32,14 +51,14 @@ typedef struct {
     size_t records;
 } Resource;
 static struct {
-    Resource *rows;
+    Resource **rows;   // each at an address of its own, which never changes
     U n, capacity, free;
     size_t opened, dropped;
 } resources;
 
-// The text of the last failure. The operation copies it into a String before
-// another one can start.
-static char *host_message;
+// The text of this thread's last failure. The operation copies it into a
+// String before it ends.
+static SHIKI_TLS char *host_message;
 static const char *host_error(const char *format, ...) {
     va_list args, again;
     va_start(args, format);
@@ -68,9 +87,11 @@ static const char *host_os(int code, const char *path) {
     // Guest paths never pass through a symbolic link.
     if (code == ELOOP) what = "permission denied";
 #endif
+    host_lock(); // strerror may share its buffer
     const char *error = !path ? host_error("%s (os error %d)", strerror(code), code)
         : what ? host_error("%s: %s", what, path)
         : host_error("%s: %s (os error %d)", path, strerror(code), code);
+    host_unlock();
     errno = code;
     return error;
 }
@@ -168,7 +189,7 @@ static int host_kind(const Header *h) {
 static U host_lookup(uint64_t handle, Resource **out) {
     U index = (U)handle;
     if (!index || index > resources.n) return HOST_INVALID;
-    Resource *r = &resources.rows[index-1];
+    Resource *r = resources.rows[index-1];
     if (!r->live || r->generation != (U)(handle >> 32)) return HOST_INVALID;
     *out = r;
     return HOST_OK;
@@ -176,24 +197,26 @@ static U host_lookup(uint64_t handle, Resource **out) {
 
 // Take ownership of `fd` even on failure.
 static const char *host_open(Frame *f, int kind, int fd, Slot *v, Resource **out) {
+    host_lock();
     U index = resources.free;
     if (!index) {
         if (resources.n == resources.capacity) {
             U cap = resources.capacity ? resources.capacity : 4;
-            Resource *rows = cap > UINT32_MAX/2 ? NULL
+            Resource **rows = cap > UINT32_MAX/2 ? NULL
                 : realloc(resources.rows, 2*(size_t)cap * sizeof *rows);
             if (!rows) goto failed;
             resources.rows = rows;
             resources.capacity = 2*cap;
         }
-        index = ++resources.n;
-        resources.rows[index-1] = (Resource){.generation = 1, .fd = -1};
-        resources.rows[index-1].next_free = 0;
-        resources.free = index;
+        Resource *row = malloc(sizeof *row);
+        if (!row) goto failed;
+        *row = (Resource){.generation = 1, .fd = -1};
+        resources.rows[resources.n] = row;
+        resources.free = index = ++resources.n;
     }
     Header *h = allocate(f, 1, sizeof(Slot));
     if (!h) goto failed;
-    Resource *r = &resources.rows[index-1];
+    Resource *r = resources.rows[index-1];
     resources.free = r->next_free;
     *r = (Resource){.generation = r->generation, .live = 1, .kind = kind, .fd = fd};
     ++resources.opened;
@@ -203,8 +226,10 @@ static const char *host_open(Frame *f, int kind, int fd, Slot *v, Resource **out
         .word = (int64_t)((uint64_t)r->generation << 32 | index)};
     *v = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields};
     if (out) *out = r;
+    host_unlock();
     return NULL;
 failed:
+    host_unlock();
     if (fd >= 0) host_close_fd(fd);
     return "allocation failed";
 }
@@ -225,15 +250,26 @@ static const char *writer_spill(Resource *r, size_t limit);
 // trap or exit unwinds. The row's next handle has another generation.
 static void host_drop(uint64_t handle) {
     Resource *r;
-    if (host_lookup(handle, &r) != HOST_OK) return;
-    if (r->kind == FILE_WRITER && r->state == STREAM_OPEN) writer_spill(r, grants.limit);
+    host_lock();
+    if (host_lookup(handle, &r) != HOST_OK) goto done;
+    if (r->kind == FILE_WRITER && r->state == STREAM_OPEN) {
+        // Nobody reads this failure, but an operation that releases a handle
+        // may still need its own.
+        char *message = host_message;
+        host_message = NULL;
+        writer_spill(r, grants.limit);
+        free(host_message);
+        host_message = message;
+    }
     stream_end(r, STREAM_CLOSED);
     r->live = 0;
     ++resources.dropped;
-    if (r->generation == UINT32_MAX) return; // retire the row
+    if (r->generation == UINT32_MAX) goto done; // retire the row
     ++r->generation;
     r->next_free = resources.free;
     resources.free = (U)handle;
+done:
+    host_unlock();
 }
 
 // Reserve `n` more bytes after `end`, reclaiming the consumed prefix.
@@ -473,6 +509,10 @@ static const char *writer_call(Resource *r, const char *name, Slot data) {
 }
 
 static const char *console_write(FILE *file, const char *name, Slot data) {
+    int relayed = 0;
+#ifdef SHIKI_TASKS
+    relayed = file == stdout && task_running();
+#endif
     if (!strcmp(name, "Io.write")) {
         const unsigned char *p;
         size_t n;
@@ -480,11 +520,15 @@ static const char *console_write(FILE *file, const char *name, Slot data) {
         const char *error = host_data(data, &p, &n, &owned);
         if (error) return error;
         errno = 0;
+#ifdef SHIKI_TASKS
+        if (relayed && task_relay(p, n)) error = host_os(errno ? errno : EIO, NULL);
+        if (relayed) { free(owned); return error; }
+#endif
         if (n && fwrite(p, 1, n, file) != n) error = host_os(errno, NULL);
         free(owned);
         if (error || file == stdout) return error;
     }
-    return fflush(file) ? host_os(errno, NULL) : NULL;
+    return !relayed && fflush(file) ? host_os(errno, NULL) : NULL;
 }
 
 static const char *host_stream(Frame *f, Resource *r, const char *name, Slot a, Slot b, Slot *v) {
@@ -703,7 +747,10 @@ static const char *host_cursor(Frame *f, Resource *r, const char *name, Slot *v)
 static void resources_finish(int counted) {
     if (counted && resources.opened)
         fprintf(stderr, "host_open_count=%zu host_drop_count=%zu\n", resources.opened, resources.dropped);
-    for (U i = 0; i < resources.n; ++i) stream_end(&resources.rows[i], STREAM_CLOSED);
+    for (U i = 0; i < resources.n; ++i) {
+        stream_end(resources.rows[i], STREAM_CLOSED);
+        free(resources.rows[i]);
+    }
     free(resources.rows);
     memset(&resources, 0, sizeof resources);
     free(console.data);

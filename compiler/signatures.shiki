@@ -1041,3 +1041,12 @@ pub fn table() -> Array[String] {
 // ADR 0342. Associated functions and methods are checked against the
 // declarations of std.octets. Only these names are imported implicitly.
 pub fn octet_types() -> Array[String] { ["Bytes", "ByteBuf"] }
+
+// ADR 0326. The associated operations of the three subscription handles.
+pub fn subscription(owner: String, member: String) -> Bool {
+  match owner {
+    "Watch" => ["new", "get", "version", "send", "close", "is_closed", "changed"].contains(member),
+    "Broadcast" => ["new", "subscribe", "send", "close", "recv", "try_recv"].contains(member),
+    _ => false,
+  }
+}

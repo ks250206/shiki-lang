@@ -198,6 +198,11 @@ fn balanced(output: &Output) {
         count(output, "host_drop_count"),
         "{output:?}"
     );
+    // Only a program with tasks has these (ADR 0352).
+    for kind in ["tasks", "waiters", "handles", "messages", "timers"] {
+        let left = count(output, &format!("live_{kind}"));
+        assert!(left.is_none_or(|n| n == 0), "{output:?}");
+    }
 }
 
 /// Split standard error into the program's own text and its diagnostic.
@@ -207,7 +212,7 @@ fn messages(stderr: &[u8]) -> (String, Option<Value>) {
     for line in String::from_utf8_lossy(stderr).lines() {
         if line.starts_with("{\"code\"") {
             error = Some(serde_json::from_str(line).unwrap());
-        } else if !line.contains("_count=") {
+        } else if !line.contains("_count=") && !line.contains("async_workers=") {
             text += line;
             text.push('\n');
         }

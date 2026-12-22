@@ -1365,15 +1365,21 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     Slot *value = a.owner->fields;
     if (op == 257) {
       Slot next = retain(f, b);
-      release(f, value);
+      cell_lock();
+      Slot old = *value;
       *value = next;
       a.owner->tag = 0;
+      cell_unlock();
+      release(f, &old);
       *out = zero;
     } else {
-      if (a.owner->tag)
+      cell_lock();
+      int empty = a.owner->tag != 0;
+      if (!empty) *out = op == 258 ? take(value) : retain(f, *value);
+      if (op == 258) a.owner->tag = 1;
+      cell_unlock();
+      if (empty)
         return report(ctx, s, 9, "the Cell lost its value when an earlier update callback failed");
-      *out = op == 258 ? take(value) : retain(f, *value);
-      a.owner->tag = op == 258;
     }
     return 0;
   }
@@ -1391,10 +1397,23 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     FILE *file = s->imm >= 2 ? stderr : stdout;
     Sink sink = {.counts = f->counts, .ctx = ctx, .stream = file};
     errno = 0;
-    if (!show(&sink, a) || (s->imm == 3 && n == 2 && !show(&sink, b)))
+#ifdef SHIKI_TASKS
+    int relayed = file == stdout && task_running();
+    if (relayed) sink.stream = NULL;
+#endif
+    if (!show(&sink, a) || (s->imm == 3 && n == 2 && !show(&sink, b))) {
+      free(sink.buffer);
       goto oom;
+    }
     if (s->imm)
       put_byte('\n', &sink);
+#ifdef SHIKI_TASKS
+    if (relayed) {
+      int bad = task_print(&sink);
+      free(sink.buffer);
+      return bad ? report(ctx, s, 8, "console write failed") : 0;
+    }
+#endif
 #ifndef SHIKI_JIT
     if (fflush(file) || ferror(file))
       sink.failed = 1;

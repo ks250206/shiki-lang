@@ -1,0 +1,118 @@
+// Programs the move analysis accepts (SHK-T013), run by both backends.
+affine struct Ticket { n: Int }
+affine struct Conn { id: Int, seq: Int, label: String }
+affine struct Wrapper { t: Ticket, n: Int }
+affine struct Box[T] { item: T }
+affine enum Slot[T] { Full(T), Vacant }
+affine enum Chain[T] { Link(T, Chain[T]), End }
+
+fn spend(t: Ticket) -> Int { t.n }
+fn issue() -> Ticket { Ticket { n: 1 } }
+fn bump(t: Ticket) -> Ticket { Ticket { n: t.n + 1, ..t } }
+fn next(c: Conn) -> Conn { Conn { seq: c.seq + 1, ..c } }
+fn choose(t: Ticket, b: Bool) -> Ticket { if b { t } else { t } }
+
+fn spend_once(t: Ticket, b: Bool) -> Int {
+  if b { return spend(t) }
+  spend(t)
+}
+
+fn take(s: Slot[Box[Ticket]]) -> Int {
+  match s {
+    Full(b) => spend(b.item),
+    Vacant => 0,
+  }
+}
+
+fn go(b: Bool) -> Int {
+  let mut t = issue()
+  let a = spend(t)
+  if b { t = issue() } else { return 0 }
+  a + spend(t)
+}
+
+fn again() -> Int {
+  let mut t = issue()
+  let a = spend(t)
+  loop {
+    t = issue()
+    break
+  }
+  a + spend(t)
+}
+
+fn skipped(open: Option[Ticket]) -> Int {
+  if let Some(t) = open { return spend(t) }
+  0
+}
+
+fn main() effects { Console } {
+  let t = choose(issue(), false)
+  let both = (t, issue())
+  let (a, b) = both
+  println(spend_once(a, false))
+  let value = Some(b)
+  match value {
+    Some(x) => println(spend(x)),
+    None => println(0),
+  }
+  let x = issue()
+  println(match true {
+    true => spend(x),
+    false => spend(x),
+  })
+  for i in 0..<2 {
+    let x = issue()
+    println(spend(x) + i)
+  }
+  let box = Box { item: issue() }
+  let slot = Full(box)
+  let selected = if true { slot } else { Vacant }
+  println(take(selected))
+  let chain = Link(issue(), End)
+  match chain {
+    Link(x, _) => println(spend(x)),
+    End => (),
+  }
+  let empty: Slot[Box[Ticket]] = Vacant
+  println(take(empty))
+  if let Some(a) = Some(issue()) { println(spend(a)) }
+  println(Some(issue()).map(spend).unwrap())
+  println(skipped(Some(issue())) + skipped(None))
+  let c = next(next(Conn { id: 3, seq: 0, label: "a" }))
+  println(c.id + c.seq)
+  println(c.label)
+  let w = Wrapper { t: issue(), n: 4 }
+  println(w.n)
+  println(spend(w.t))
+  let mut m = issue()
+  m.n = 2
+  println(m.n)
+  for _ in 0..<1000 { m = bump(m) }
+  println(m.n)
+  let mut u = issue()
+  println(spend(u))
+  u = issue()
+  let mut i = 0
+  while spend(u) < 5 {
+    u = Ticket { n: i, ..issue() }
+    i += 1
+  }
+  u = issue()
+  loop {
+    let n = spend(u)
+    u = Ticket { n: n * 2 }
+    if n > 8 { break }
+  }
+  println(spend(u))
+  let mut v = issue()
+  'outer: for _ in 0..<3 {
+    for b in 0..<3 {
+      let n = spend(v)
+      v = Ticket { n: n + b }
+      if b == 1 { continue 'outer }
+    }
+  }
+  println(spend(m) + spend(v))
+  println(go(true) + go(false) + again())
+}

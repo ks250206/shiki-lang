@@ -242,7 +242,10 @@ static const char *files_replace(const Place *p, const char *name, const unsigne
     char *temporary = malloc(cap);
     if (!temporary) return "allocation failed";
     for (int attempt = 0; fd < 0 && attempt <= 16; ++attempt) {
-        snprintf(temporary, cap, ".%s.%ld-%u.shiki-tmp", p->leaf, (long)getpid(), serial++);
+        host_lock();
+        U number = serial++;
+        host_unlock();
+        snprintf(temporary, cap, ".%s.%ld-%u.shiki-tmp", p->leaf, (long)getpid(), number);
         fd = openat(p->dir, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
         if (fd < 0 && errno != EEXIST) break;
     }

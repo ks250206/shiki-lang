@@ -515,43 +515,22 @@ fn main() effects { Console } {
     }
 
     // Worker arguments may have effects before the task starts (ADR 0170).
-    {
-        let (source, unsupported_site) = (
-            r#"fn tag(x: Int) -> Int effects { Console } { println(x); x }
+    // The parent applies them, so both lines precede the result.
+    fs::write(
+        &src,
+        r#"fn tag(x: Int) -> Int effects { Console } { println(x); x }
 async fn work(x: Int) -> Int effects { Async } { x + 1 }
 async fn main() effects { Async, Console } {
   println(await Task.all([1, 2], 2, fn(x: Int) { work(tag(x)) }))
 }"#,
-            "tag(x)",
-        );
-        fs::write(&src, source).unwrap();
-        let expected = success(
-            Command::new(RUST)
-                .current_dir(&dir)
-                .args([
-                    "run",
-                    "plain.shiki",
-                    "--frontend",
-                    "stage0",
-                    "--target",
-                    "interpreter",
-                ])
-                .output()
-                .unwrap(),
-        );
-        let unsupported = build(&[], "core", true);
-        assert!(!unsupported.status.success(), "{unsupported:?}");
-        let row = event("core", "unsupported");
-        assert_eq!(
-            row["span"]["startByte"],
-            source.find(unsupported_site).unwrap(),
-            "{row}"
-        );
-        success(build(&[], "auto", true));
-        assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
+    )
+    .unwrap();
+    for pipeline in ["core", "auto"] {
+        success(build(&[], pipeline, true));
+        event(pipeline, "core");
         assert_eq!(
             success(Command::new(&exe).output().unwrap()).stdout,
-            expected.stdout
+            b"1\n2\n[2, 3]\n"
         );
     }
 
@@ -636,12 +615,13 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         b"[2, 3]\n"
     );
 
-    // A supported clock read before an unsupported combinator must not
-    // produce a partial Core build or run the prefix before fallback.
+    // Supported awaits before an unsupported cleanup must not produce a
+    // partial Core build or run the prefix before fallback.
     let input = r#"async fn work(x: Int) -> Int effects { Async } { x + 1 }
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   let start = await Clock.monotonic_nanos()?
   println(await Task.timeout(50, Task.join(work(1), work(2))))
+  defer { println(await Task.sleep(1)) }
   Ok(())
 }"#;
     fs::write(&src, input).unwrap();
@@ -651,11 +631,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
         event("auto", "unsupported")["feature"]
             .as_str()
             .unwrap()
-            .contains("nested task combinator")
+            .contains("await in a cleanup")
     );
     assert_eq!(fs::read(&object).unwrap(), bytes);
-    // Buffers need no effect of their own. A batch worker still cannot use
-    // them, because the native scheduler runs only pure workers.
+    // Buffers need no effect of their own, so batch workers can use them too.
     let worker = r#"async fn size(x: Int) -> Result[Int, String] effects { Async } {
   let b = await Io.buffer()?
   await Io.write(b, "a".repeat(x))?
@@ -665,11 +644,12 @@ async fn main() effects { Async, Console } {
   println(await Task.all([1, 2], 2, fn(x: Int) { size(x) }))
 }"#;
     fs::write(&src, worker).unwrap();
-    assert_eq!(build(&[], "core", true).status.code(), Some(1));
-    let row = event("core", "unsupported");
-    let feature = row["feature"].as_str().unwrap();
-    assert!(feature.contains("effectful Task.all worker"), "{row}");
-    assert_eq!(row["span"]["startByte"], worker.find("fn(x: Int)").unwrap());
+    success(build(&[], "core", true));
+    event("core", "core");
+    assert_eq!(
+        success(Command::new(&exe).output().unwrap()).stdout,
+        b"[Ok(1), Ok(2)]\n"
+    );
     fs::write(&src, input).unwrap();
     let unsupported = build(&explain, "core", true);
     assert_eq!(unsupported.status.code(), Some(1), "{unsupported:?}");
@@ -678,18 +658,18 @@ async fn main() effects { Async, Console } {
         row["feature"]
             .as_str()
             .unwrap()
-            .contains("nested task combinator"),
+            .contains("await in a cleanup"),
         "{row}"
     );
-    assert_eq!(row["span"]["startByte"], input.find("Task.join").unwrap());
+    assert_eq!(row["span"]["startByte"], input.find("defer").unwrap());
     let fallback = success(build(&["--explain"], "auto", true));
     let text = String::from_utf8(fallback.stderr).unwrap();
-    assert!(text.contains("plain.shiki:4:34: note[SHK-B004]"), "{text}");
-    assert!(text.contains("nested task combinator") && text.contains("bundled runner"));
+    assert!(text.contains("plain.shiki:5:3: note[SHK-B004]"), "{text}");
+    assert!(text.contains("await in a cleanup") && text.contains("bundled runner"));
     assert_eq!(event("auto", "legacy_fallback")["span"], row["span"]);
     assert_eq!(
         success(Command::new(&exe).output().unwrap()).stdout,
-        b"Ok([2, 3])\n"
+        b"Ok([2, 3])\nOk(())\n"
     );
 
     // The full checker must get the last word even when a runner is forbidden.

@@ -110,7 +110,8 @@ def classify(event, paths):
             flags["core"] = True
             flags["proof"] = True
         elif path.startswith(
-            (b"crates/shiki-providers/tests/", b"crates/shiki-providers/include/")
+            (b"crates/shiki-providers/tests/", b"crates/shiki-providers/include/",
+             b"crates/shiki-host-providers/tests/", b"crates/shiki-host-providers/include/")
         ):
             # Test-only fixtures & headers are exercised by rust + release; never linked into CLI.
             pass
@@ -134,6 +135,10 @@ def classify(event, paths):
             flags["selfhost"] = True
             flags["gpu_check"] = True
             flags["gpu"] = True
+        elif path.startswith(b"crates/shiki-host-providers/src/"):
+            # Linked by Native task programs only.
+            flags["selfhost"] = True
+            flags["guide"] = True
         elif path.startswith(b"crates/shiki-providers/src/"):
             flags["selfhost"] = True
             flags["gpu_check"] = True

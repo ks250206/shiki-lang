@@ -194,8 +194,9 @@ def target_dependencies(target):
     """Preview CLI notices without cross-compiling. Releases use build artifacts."""
     tree = run("cargo", "tree", "--locked", "-p", "shiki-cli", "--features", "gpu", "--target", target,
                "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
-    tree += run("cargo", "tree", "--locked", "-p", "shiki-gpu", "--target", target,
-               "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
+    for crate in ("shiki-gpu", "shiki-host-providers"):
+        tree += run("cargo", "tree", "--locked", "-p", crate, "--target", target,
+                    "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
     tree += run("cargo", "tree", "--locked", "-p", "shiki-cli", "--target", "wasm32-wasip1",
                 "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
     for platform in (target, "wasm32-wasip1"):
@@ -583,8 +584,9 @@ def main():
     wasi_dir = args.wasi_dir or os.environ.get("SHIKI_PREBUILT_WASI_DIR")
     packages = cargo_packages() if wasi_dir else None
     provider_ids = stage_wasi(Path(wasi_dir), release, packages) if wasi_dir else build_wasi()
-    for name in ("providers", "gpu"):
-        provider_ids.update(a["package_id"] for a in cargo_artifacts("shiki-" + name))
+    for name in ("providers", "host_providers", "gpu"):
+        crate = "shiki-" + name.replace("_", "-")
+        provider_ids.update(a["package_id"] for a in cargo_artifacts(crate))
         archive = f"shiki_{name}.lib" if host.endswith("-msvc") else f"libshiki_{name}.a"
         data = (target_dir / "release" / archive).read_bytes()
         require(data.startswith(b"!<arch>\n"), f"invalid native provider archive: {archive}")

@@ -25,6 +25,7 @@ import native_clif
 import native_formats
 import parser
 import resolve
+import shapes
 import types
 
 fn parent(path: String) -> String {
@@ -84,8 +85,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
-      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash"].contains(key)
-      let source = if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+      let portable = providers || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync"].contains(key)
+      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if bundled { await Fs.read_text((if portable { "\0provider:" } else { "\0std:" }) + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let qualified = if !bundled && dir != owner { key + "\0" + base.replace("/", ".") } else { key }
       sources = sources.push((qualified, source))
@@ -112,6 +113,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       // The resolver appends the hidden import after the written ones.
       // Push it first on the DFS stack to keep source and module ids equal.
+      if key != resolve.EVENTS && resolve.uses_events(source) {
+        pending = pending.push((resolve.EVENTS, dir))
+      }
       if key != "std.octets" && resolve.uses_octets(source) {
         pending = pending.push(("std.octets", dir))
       }
@@ -217,26 +221,34 @@ fn stage2_syntax(source: String) -> Bool {
   false
 }
 
-// ADR 0326. The host owns the nominal subscription prelude and the
-// move analysis for affine channel payloads. Match identifier tokens so a
-// comment or string in the compiler itself cannot request a handoff.
-// Native Core lowers `generator fn` itself (ADR 0351).
+// ADR 0326. Outside Native Core, the host owns the nominal subscription
+// prelude and the move analysis for affine channel payloads. Match
+// identifier tokens so a comment or string in the compiler itself cannot
+// request a handoff. Native Core lowers `generator fn` (ADR 0351) and the
+// synchronization primitives (ADR 0352) itself: only `Simd` and the stream of
+// an async generator have no Core type.
 fn host_requirement(pkg: Package, native: Bool) -> Option[resolve.Problem] {
   let generators = pkg.host_syntax && !native
+  let streams = pkg.host_syntax && native
   let mut used: Map[String, resolve.Loc] = Map.new()
   let mut declared: Set[String] = Set.new()
-  let names = ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"]
+  let names = if native { ["Simd"] } else { ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"] }
   for (file, (name, source)) in pkg.sources.iter().enumerate() {
-    if name == "std.sync" {
+    if name == "std.sync" && !native {
       return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
-    if !generators && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
+    if !generators && !streams && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
     let input = lexer.lex(source)
     let mut previous = ""
+    let mut signature = false
     for token in input.tokens {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
       let at = resolve.Loc { file, start: token.start, end: token.end }
+      if word == "generator" { signature = streams } else if word == "{" { signature = false }
+      if signature && previous == "->" && (word == "Stream" || word == "AsyncStream") {
+        return Some(resolve.problem("SHK-B001", at, word))
+      }
       if generators && word == "generator" && (previous == "@" || previous == "" || previous == "pub") {
         return Some(resolve.problem("SHK-B001", at, "generator"))
       }
@@ -336,7 +348,7 @@ async fn full_prelude() -> Result[String, String] effects { Async, FileSystem } 
 }
 
 pub fn needs_prelude(d: resolve.Problem) -> Bool {
-  d.code == "SHK-B001" && (d.message == "unsupported Core prelude assertion_message" || d.message == "unsupported Core prelude task_all" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
+  d.code == "SHK-B001" && (d.message == "unsupported Core prelude assertion_message" || d.message.starts_with("unsupported Core BinaryHeap[") || d.message.starts_with("unsupported Core prelude complex_") || d.message.starts_with("unsupported Core Map[") || d.message.starts_with("unsupported Core Set[") || d.message.starts_with("unsupported Core Iterator[") || d.message.starts_with("unsupported Core method ") || d.message.starts_with("unsupported Core call Array."))
 }
 
 fn position(text: String, offset: Int) -> (Int, Int) {
@@ -1003,6 +1015,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
       Err(d) => Err(d),
     }
+    }
+    // The executor is linked only into a native executable (ADR 0352).
+    let lowered = match lowered {
+      Ok(p) if (backend == "jit" || device) && shapes.uses_tasks(p) => Err(native_problem("async tasks outside --target native")),
+      result => result,
     }
     let program = match lowered {
       Ok(p) => p,

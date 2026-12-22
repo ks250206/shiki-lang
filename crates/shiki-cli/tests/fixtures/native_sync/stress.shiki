@@ -1,0 +1,108 @@
+// Contention with an interleaving that the result does not show.
+async fn produce(out: Channel[Int], from: Int, n: Int) -> Result[Unit, String] effects { Async } {
+  for i in 0..<n { await Channel.send(out, from + i)? }
+  Ok(())
+}
+
+async fn consume(input: Channel[Int], n: Int) -> Result[Int, String] effects { Async } {
+  let mut sum = 0
+  for _ in 0..<n {
+    match await Channel.recv(input)? {
+      Some(v) => { sum += v },
+      None => return Err("closed early"),
+    }
+  }
+  Ok(sum)
+}
+
+async fn count(m: Mutex[Int], n: Int) -> Result[Unit, String] effects { Async } {
+  for _ in 0..<n { await Mutex.with(m, fn(v: Int) { (v + 1, ()) })? }
+  Ok(())
+}
+
+async fn enter(inside: Atomic[Int], peak: Atomic[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  let now = await Atomic.fetch_add(inside, 1)? + 1
+  loop {
+    let seen = await Atomic.load(peak)?
+    if now <= seen || (await Atomic.compare_exchange(peak, seen, now))? { break }
+  }
+  await Task.sleep(1)?
+  await Atomic.fetch_add(inside, -1)?
+  Ok(())
+}
+
+async fn limited(s: Semaphore, inside: Atomic[Int], peak: Atomic[Int]) -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  await Semaphore.with(s, enter(inside, peak))
+}
+
+async fn square(n: Int) -> Int effects { Async } { n * n }
+
+// Two levels of groups: every level joins its own children.
+async fn squares(n: Int) -> Int effects { Async } {
+  let parts = await Task.all((0..<16).collect(), 4, fn(i: Int) { square(n + i) })
+  parts.iter().fold(0, fn(a: Int, b: Int) { a + b })
+}
+
+async fn never(c: Channel[Int]) -> Result[Option[Int], String] effects { Async } { await Channel.recv(c) }
+
+async fn soon(ms: Int) -> Result[Option[Int], String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  Ok(Some(ms))
+}
+
+async fn follow(w: Watch[Int], last: Int) -> Result[Int, String] effects { Async } {
+  let mut seen = 0
+  let mut value = 0
+  while value < last {
+    match await Watch.changed(w, seen)? {
+      Some((next, version)) => {
+        assert next >= value
+        value = next
+        seen = version
+      },
+      None => break,
+    }
+  }
+  Ok(value)
+}
+
+async fn announce(w: Watch[Int], last: Int) -> Result[Int, String] effects { Async } {
+  for i in 1..=last { await Watch.send(w, i)? }
+  Ok(last)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let c = await Channel.new[Int](3)?
+  let (a, b, x, y) = await Task.zip(produce(c, 0, 1000), produce(c, 1000, 1000), consume(c, 700), consume(c, 1300))
+  a?
+  b?
+  println(x? + y?)
+  let m = await Mutex.new[Int](0)?
+  println(await Task.all([400, 400, 400, 400], 4, fn(n: Int) { count(m, n) }))
+  println(await Mutex.with(m, fn(v: Int) { (v, v) }))
+  let s = await Semaphore.new(2)?
+  let inside = await Atomic.new[Int](0)?
+  let peak = await Atomic.new[Int](0)?
+  let done = await Task.all((0..<12).collect(), 8, fn(_: Int) { limited(s, inside, peak) })
+  println(done.iter().all(fn(r: Result[Result[Unit, String], String]) { r == Ok(Ok(())) }))
+  println((await Atomic.load(inside))?)
+  println((await Atomic.load(peak))? <= 2)
+  println(await Task.join(squares(0), squares(1), squares(2), squares(3)))
+  // The losing receiver leaves no waiter behind.
+  let idle = await Channel.new[Int](1)?
+  for _ in 0..<20 { assert (await Task.select(never(idle), soon(0))).0 == 1 }
+  (await Channel.send(idle, 5))?
+  println(await never(idle))
+  // Either side may win a race; both leave a consistent state.
+  let mut late = 0
+  for i in 0..<30 {
+    match await Task.timeout(1, soon(i % 3)) {
+      Ok(_) => (),
+      Err(_) => { late += 1 },
+    }
+  }
+  println(late <= 30)
+  let w = await Watch.new(0)?
+  println(await Task.join(follow(w, 200), follow(w, 200), announce(w, 200)))
+  Ok(())
+}

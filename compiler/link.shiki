@@ -112,8 +112,14 @@ async fn invoke(source: String, args: Array[String], located: Bool, policy: Stri
     return await Fs.rename(dir + "/listing", out)
   }
   let platform = await Fs.read_text(dir + "/target")?
-  let archive = if platform == "msvc" { "providers.lib" } else { "providers.a" }
-  let has_providers = await Fs.exists(dir + "/" + archive)?
+  // Computational providers (ADR 0313), then tasks and synchronization
+  // (ADR 0352). A program links only the archives staged for it.
+  let mut archives: Array[String] = []
+  for name in ["providers", "host_providers"] {
+    let archive = name + if platform == "msvc" { ".lib" } else { ".a" }
+    if await Fs.exists(dir + "/" + archive)? { archives = archives.push(archive) }
+  }
+  let has_providers = !archives.is_empty()
   let mut flags = ["-std=c99", "-O3", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
   let mut cwd = ""
   let mut vars = await Env.list()?
@@ -145,16 +151,18 @@ async fn invoke(source: String, args: Array[String], located: Bool, policy: Stri
   // The trusted bridge stages the C trampolines and numbered archives. Keep objects
   // first and preserve first-use order before providers and system libraries.
   if cwd != "" && (await Fs.exists(dir + "/user-c.flags")?) {
-    let archives = await Fs.read_text(dir + "/user-c.flags")?
-    if archives != "" { flags = flags.concat(archives.split(" ")) }
+    let staged = await Fs.read_text(dir + "/user-c.flags")?
+    if staged != "" { flags = flags.concat(staged.split(" ")) }
   }
-  if mode == "gpu" {
-    // The host supplies archive then native-static-libs for Metal, Vulkan
-    // or DX12. Stage 0 uses the same list, without shell expansion.
-    let libs = await Fs.read_text(dir + "/gpu.flags")?
-    flags = flags.concat(libs.split(" "))
-  } else if has_providers {
-    flags = flags.push(if cwd == "" { dir + "/" + archive } else { archive })
+  // The host supplies archive then native-static-libs for Metal, Vulkan
+  // or DX12. Stage 0 uses the same list, without shell expansion.
+  let mut libs: Array[String] = []
+  if mode == "gpu" { libs = (await Fs.read_text(dir + "/gpu.flags")?).split(" ") }
+  for archive in archives {
+    if !libs.contains(archive) { flags = flags.push(if cwd == "" { dir + "/" + archive } else { archive }) }
+  }
+  flags = flags.concat(libs)
+  if mode != "gpu" && has_providers {
     if platform == "linux" { flags = flags.concat(["-Wl,--gc-sections", "-ldl", "-lpthread"]) }
     if platform == "macos" { flags = flags.push("-Wl,-dead_strip") }
     if platform == "msvc" { flags = flags.concat(["-Wl,/OPT:REF", "-Wl,/NODEFAULTLIB:libcmt", "-lmsvcrt", "-llegacy_stdio_definitions", "-lkernel32", "-lntdll", "-luserenv", "-lws2_32", "-ldbghelp", "-lsynchronization", "-lbcrypt", "-ladvapi32"]) }

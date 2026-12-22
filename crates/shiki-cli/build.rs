@@ -17,14 +17,18 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(shiki_providers)");
     if let Some(dir) = std::env::var_os("SHIKI_PROVIDERS_DIR") {
         let dir = std::path::absolute(dir).unwrap();
-        let archive = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            "shiki_providers.lib"
-        } else {
-            "libshiki_providers.a"
+        let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+        let archive = |name: &str| {
+            dir.join("release").join(if msvc {
+                format!("{name}.lib")
+            } else {
+                format!("lib{name}.a")
+            })
         };
         for (key, file) in [
             ("RUNNER", dir.join("wasm32-wasip1/release/shiki.wasm")),
-            ("NATIVE", dir.join("release").join(archive)),
+            ("NATIVE", archive("shiki_providers")),
+            ("HOST", archive("shiki_host_providers")),
             (
                 "WASI",
                 dir.join("wasm32-wasip1/release/shiki_providers.wasm"),

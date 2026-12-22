@@ -44,8 +44,9 @@ Shiki many benchmarks take tens of seconds on it (see [Status](#status)).
 - Json::ParseDom parses into `std.serde.Value`, Shiki's untyped JSON value.
   Json::ParseMapping and Json::Generate use the typed `Json` codec.
 - Matmul::T4, T8 and T16 split the rows into contiguous blocks and run them with
-  `Task.all`. Native builds run tasks on one thread, so they measure the task
-  overhead rather than parallel speed-up.
+  `Task.all`. Native Core builds run them on up to that many worker threads,
+  bounded by the CPU count (ADR 0352). With `SHIKI_NATIVE_COUNTS=1` the
+  executable reports the peak as `async_workers`.
 - Shiki has no mutable references, so pointers become array indices
   (Binarytrees::Arena, Maze, NeuralNet, CacheSimulation, GameOfLife) and
   methods return the updated value. `Map` iterates in key order; no checksum
@@ -144,8 +145,8 @@ Native code:
   `run.js`, a few are slower natively since ADR 0236 sped up the interpreter:
   Hash::SHA256 (0.086 s against 0.057 s per iteration, mostly entering and
   leaving a small function), Etc::Sieve and Json::ParseMapping (within 25%),
-  and Matmul::T4, T8 and T16, whose tasks run on one thread natively
-  (ADR 0181) and in parallel in the interpreter. Building `main.shiki` takes
+  and Matmul::T4, T8 and T16, whose tasks ran on one thread natively
+  (ADR 0181, before ADR 0352) and in parallel in the interpreter. Building `main.shiki` takes
   about 38 s the first time, 9 to 10 s after an edit and 0.1 s when nothing
   changed. `Array.filled`, `<<` and `>>` no longer leave the direct path.
 - Fixed: with `run.js`, Etc::TextRaytracer and Etc::NeuralNet took longer

@@ -297,6 +297,30 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             })
         }
         "std.regex" => include_str!("providers/regex.shiki"),
+        "std.retry" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let source = shiki_interpreter::standard_module("std.retry").unwrap();
+                let draw = "random.uniform(opts.seed ^ (attempt * 2654435761 + 1), 1)?[0]";
+                let unit = "native_unit(opts.seed ^ (attempt * 2654435761 + 1))";
+                let jitter = source.replace(draw, unit);
+                assert_ne!(jitter, source, "missing std.retry jitter hook");
+                let base = jitter.replace("import std.random\n", "");
+                assert_ne!(base, jitter, "missing std.retry import hook");
+                format!("{base}{}", include_str!("providers/retry.shiki"))
+            })
+        }
+        // The wrappers that need the extended prelude (ADR 0326).
+        "std.sync" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                format!(
+                    "{}{}",
+                    shiki_interpreter::standard_module("std.sync").unwrap(),
+                    include_str!("sync_extensions.shiki.in")
+                )
+            })
+        }
         "std.time" => include_str!("providers/time.shiki"),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,

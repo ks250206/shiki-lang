@@ -1,0 +1,45 @@
+// Methods of a generic affine type hand their value on without copying it,
+// which the interpreter still refuses (ADR 0352). A generator uses handles
+// only between two of its items.
+affine struct Ticket { n: Int }
+affine struct Box[T] { item: T, label: String }
+
+fn spend(t: Ticket) -> Int { t.n }
+
+impl[T] Box[T] {
+  fn take(self: Box[T]) -> T { self.item }
+  fn through(self: Box[T]) -> T { self.take() }
+  fn name(self: Box[T]) -> String { self.label }
+  fn dup(self: Box[T]) -> (T, T) {
+    let x = self.item
+    (x, x)
+  }
+}
+
+generator fn receipts(count: Int) -> Iterator[Int] {
+  {
+    let first = Ticket { n: 100 }
+    let read = first.n
+  }
+  let mut t = Ticket { n: 1 }
+  for i in 0..<count {
+    let n = spend(t)
+    yield n * 10
+    t = Ticket { n: i + 2 }
+  }
+  yield spend(t)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let c = await Channel.new[Box[Ticket]](2)?
+  (await Channel.send(c, Box { item: Ticket { n: 41 }, label: "a" }))?
+  (await Channel.send(c, Box { item: Ticket { n: 1 }, label: "b" }))?
+  if let Some(b) = await Channel.recv(c)? { println(spend(b.take())) }
+  if let Some(b) = await Channel.recv(c)? { println(spend(b.through())) }
+  println(Box { item: Ticket { n: 0 }, label: "c" }.name())
+  println(Box { item: 7, label: "d" }.dup())
+  let each = receipts(3)
+  println(each.collect())
+  println(each.collect())
+  Ok(())
+}

@@ -1,0 +1,50 @@
+// Groups inside groups, and parallel array work inside tasks.
+async fn work(n: Int) -> Int effects { Async, Clock } {
+  let _ = await Task.sleep(n % 3)
+  n
+}
+
+async fn pair(n: Int) -> Int effects { Async, Clock } {
+  let (a, b) = await Task.zip(work(n), work(n + 1))
+  a * 10 + b
+}
+
+async fn first(n: Int) -> (Int, Int) effects { Async, Clock } {
+  await Task.select(slow(n), work(0))
+}
+
+async fn slow(n: Int) -> Int effects { Async, Clock } {
+  defer { let _ = n }
+  let _ = await Task.sleep(8000)
+  n
+}
+
+async fn sum(n: Int) -> Int effects { Async } {
+  (0..<20000).collect().par_map(fn(i: Int) { (i * n) % 7 }).iter().fold(0, fn(a: Int, b: Int) { a + b })
+}
+
+async fn fails(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  let _ = await Task.sleep(1)
+  if n == 2 { Err("two") } else { Ok(n) }
+}
+
+async fn bounded(ms: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.timeout(ms, slow(ms))
+}
+
+async fn many() -> Array[Int] effects { Async, Clock } { await Task.join(work(1), work(2)) }
+
+async fn some() -> Array[Result[Int, String]] effects { Async, Clock } { await Task.all([1, 2, 3], 2, fails) }
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.join(pair(1), pair(2), pair(3)))
+  println(await Task.timeout(5000, Task.join(pair(4), pair(5))))
+  println(await Task.timeout(10, Task.join(slow(1), slow(2))))
+  println(await Task.join(first(1), first(2)))
+  println(await Task.all([1, 2, 3, 4, 5, 6], 3, pair))
+  println(await Task.all((1..=6).collect(), 6, sum))
+  println(await Task.select(bounded(1), bounded(9000)))
+  println(await Task.zip(bounded(9), many(), some()))
+  let add = async fn(n: Int) effects { Async, Clock } { await pair(n) + 1 }
+  println(await add(3))
+}

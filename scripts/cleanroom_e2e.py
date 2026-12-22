@@ -227,7 +227,7 @@ def exercise(work, cli, version):
             "wrong embedded compiler")
     inventory = json.loads((cli.parent / "dependencies.json").read_bytes())
     notices = (cli.parent / "THIRD-PARTY.txt").read_text(encoding="utf-8")
-    for name in ("providers", "gpu"):
+    for name in ("providers", "host_providers", "gpu"):
         archive = f"shiki_{name}.lib" if WINDOWS else f"libshiki_{name}.a"
         path = cli.parent / "lib" / "shiki" / manifest["target"] / archive
         with path.open("rb") as f:

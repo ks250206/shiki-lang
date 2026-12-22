@@ -184,15 +184,16 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
             "Console.print" | "Console.println" | "Console.eprintln"
         );
         let allowed = if host.is_some() {
-            native_codegen::COMPILER_HOST
+            native_codegen::COMPILER_HOST.contains(&name)
         } else {
-            native_codegen::USER_HOST
+            native_codegen::USER_HOST.contains(&name) || native_codegen::TASK_HOST.contains(&name)
         };
         // User operations have a checked signature and dispatch only to
         // scoped closures. Never authorize a host import by name alone.
         let user = op.signature.is_some()
             && !native_codegen::COMPILER_HOST.contains(&name)
             && !native_codegen::USER_HOST.contains(&name)
+            && !native_codegen::TASK_HOST.contains(&name)
             && !console
             && !name.starts_with('$');
         // ADR 0148. Cells are private records, not host imports.
@@ -203,7 +204,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
             || console
             || name == "$dbg"
             || host.is_none() && name.starts_with("$c.")
-            || allowed.contains(&name))
+            || allowed)
         {
             location(op.item.span);
             return Err((3, format!("unsupported operation: {name}")));
@@ -373,9 +374,18 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
             _ => None,
         }
     });
-    let source = shiki_rt::c_runtime_source();
+    let mut source = std::borrow::Cow::Borrowed(shiki_rt::c_runtime_source());
     let mut prefix = String::new();
-    if host.is_none() && imports.user_host {
+    if imports.tasks {
+        // ADR 0352. A task may run on any thread, so counters are atomic.
+        prefix.push_str("#define SHIKI_TASKS 1\n");
+        source = source
+            .replacen("#include <shiki_host_tasks.h>", TASKS_HEADER, 1)
+            .into();
+        stage_archive(dir, target, "host_providers", provider_link::host())?;
+    }
+    // Task.sleep follows the policy that the host module loads.
+    if host.is_none() && (imports.user_host || imports.tasks) {
         prefix.push_str("#define SHIKI_USER_HOST 1\n");
         if native_codegen::uses_process(&input.core) {
             prefix.push_str("#define SHIKI_HOST_PROCESS 1\n");
@@ -385,7 +395,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     {
         prefix.push_str(&format!("#define SHIKI_FOLDED_CHECKS {folded}\n"));
     }
-    if imports.parallel {
+    if imports.parallel || imports.tasks {
         prefix.push_str("#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;
     }
@@ -403,6 +413,19 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         "runtime.c",
         format!("{prefix}{source}{dispatch}{adapter}").as_bytes(),
     )
+}
+
+const TASKS_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_tasks.h");
+
+fn stage_archive(
+    dir: &Path,
+    target: &str,
+    name: &str,
+    bytes: std::io::Result<Vec<u8>>,
+) -> Result<(), Failure> {
+    let extension = if target == "msvc" { "lib" } else { "a" };
+    let bytes = bytes.map_err(|e| (5, format!("{name}: {e}")))?;
+    write(dir, &format!("{name}.{extension}"), &bytes)
 }
 
 unsafe fn decode(ptr: *const i64, n: usize) -> Option<String> {

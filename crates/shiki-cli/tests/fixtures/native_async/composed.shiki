@@ -1,0 +1,39 @@
+// Forms that ADR 0352 added: combinators as tasks, contracts, closures in a
+// variable, output of synchronous code in a child, and worker closures.
+async fn work(n: Int) -> Int effects { Async, Clock } ensures result > 0 {
+  await Task.sleep(n)
+  n
+}
+
+fn shout(t: String) effects { Console } { println(t) }
+
+async fn loud(n: Int) -> Int effects { Async, Clock, Console } {
+  let say = fn(t: String) effects { Console } { println(t) }
+  await Task.sleep(6 - n)
+  say("closure " + n.to_string())
+  shout("call " + n.to_string())
+  n
+}
+
+fn tag(n: Int) -> Int effects { Console } {
+  println("argument " + n.to_string())
+  n
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.timeout(2000, Task.join([work(1), work(2)])))
+  println(await Task.join([loud(1), loud(5)]))
+  let base = 10
+  let add = async fn(n: Int) -> Int effects { Async, Clock } {
+    await Task.sleep(1)
+    base + n
+  }
+  println(await add(1))
+  println(await Task.join(add(2), work(3), add(4)))
+  println(await Task.all([1, 2, 3], 2, add))
+  println(await Task.all([1, 2, 3, 4, 5], 2, fn(n) { loud(tag(n)) }))
+  println(await Task.all([(1, 2), (3, 4)], 1, fn((a, b)) { add(tag(a) * b) }))
+  let none: Array[Int] = []
+  println(await Task.all(none, 3, fn(n) { loud(tag(n)) }))
+  println(await Task.timeout(2000, Task.all([1, 2, 3], 3, fn(n) { add(n) })))
+}

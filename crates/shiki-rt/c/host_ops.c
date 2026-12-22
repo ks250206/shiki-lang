@@ -155,13 +155,21 @@ static const char *op_args(HostCall *c) {
 
 static const char *op_stderr(HostCall *c) {
     Slot a = c->a[0];
+    const char *error = NULL;
+    host_lock(); // one line
     errno = 0;
     if (fwrite(a.ptr, 1, a.u.len, stderr) != a.u.len || fputc('\n', stderr) == EOF || fflush(stderr))
-        return host_os(errno, NULL);
-    return NULL;
+        error = host_os(errno, NULL);
+    host_unlock();
+    return error;
 }
 
-static const char *op_read_line(HostCall *c) { return host_read_line(c->f, &c->out); }
+static const char *op_read_line(HostCall *c) {
+    input_lock();
+    const char *error = host_read_line(c->f, &c->out);
+    input_unlock();
+    return error;
+}
 
 static int same_name(Slot v, const char *s) {
     return v.u.len == strlen(s) && (!v.u.len || !memcmp(v.ptr, s, v.u.len));
@@ -213,11 +221,14 @@ static const char *op_progress(HostCall *c) {
     uint64_t rest = 0;
     for (int i = 0; i < 100; ++i)
         if ((rest += (uint64_t)done) >= (uint64_t)total) { rest -= (uint64_t)total; ++percent; }
+    host_lock();
     errno = 0;
     fputs("\r\x1b[2K", stderr);
     fwrite(label.ptr, 1, label.u.len, stderr);
     fprintf(stderr, " %" PRId64 "/%" PRId64 " (%3d%%)%s", done, total, percent, done == total ? "\n" : "");
-    return fflush(stderr) || ferror(stderr) ? host_os(errno, NULL) : NULL;
+    const char *error = fflush(stderr) || ferror(stderr) ? host_os(errno, NULL) : NULL;
+    host_unlock();
+    return error;
 }
 
 static const char *op_stream(HostCall *c) {
@@ -229,13 +240,33 @@ static const char *op_stream(HostCall *c) {
         if (!strcmp(c->name, opened[i].name))
             return host_open(c->f, opened[i].kind, -1, &c->out, NULL);
     Resource *r;
-    if (host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) != HOST_OK) return "stream closed";
-    return host_stream(c->f, r, c->name, c->a[1], c->a[2], &c->out);
+    const char *error = "stream closed";
+    int kind = -1, direct = 0;
+    host_lock();
+    if (host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) == HOST_OK) {
+        // The argument keeps the row alive after the lock is released.
+        kind = r->kind;
+        direct = (kind == STDOUT_STREAM || kind == STDERR_STREAM) &&
+                 r->state == STREAM_OPEN && strcmp(c->name, "Io.close");
+        if (kind != STDIN_STREAM && !direct)
+            error = host_stream(c->f, r, c->name, c->a[1], c->a[2], &c->out);
+    }
+    host_unlock();
+    if (kind == STDIN_STREAM) {
+        input_lock();
+        error = host_stream(c->f, r, c->name, c->a[1], c->a[2], &c->out);
+        input_unlock();
+    } else if (direct)
+        error = console_write(kind == STDOUT_STREAM ? stdout : stderr, c->name, c->a[1]);
+    return error;
 }
 static const char *op_cursor(HostCall *c) {
     Resource *r;
-    if (host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) != HOST_OK) return "file stream closed";
-    return host_cursor(c->f, r, c->name, &c->out);
+    host_lock();
+    const char *error = host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) == HOST_OK
+        ? host_cursor(c->f, r, c->name, &c->out) : "file stream closed";
+    host_unlock();
+    return error;
 }
 
 static const char *op_read(HostCall *c) {
@@ -255,7 +286,10 @@ static const char *op_modify(HostCall *c) {
     return host_file(c->ctx, c->f, c->name, MODIFY_ROOT, c->a, &c->out);
 }
 static const char *op_temporary(HostCall *c) {
-    return files_temporary(c->f, c->name, c->a[0], c->a[1], &c->out);
+    host_lock();
+    const char *error = files_temporary(c->f, c->name, c->a[0], c->a[1], &c->out);
+    host_unlock();
+    return error;
 }
 
 // Values never appear in a message.
@@ -413,13 +447,15 @@ static const char *op_system(HostCall *c) {
         return system_path(c, "temporary directory", path ? path : "/tmp");
     }
     const char *home = getenv("HOME");
+    host_lock(); // getpwuid returns its own buffer
     if (!home) {
         struct passwd *user = getpwuid(getuid());
         home = user ? user->pw_dir : NULL;
     }
-    if (!home || !*home) return host_none(&c->out);
-    const char *error = system_path(c, "home directory", home);
-    if (!error) { c->out.inner = TEXT; c->out.kind = NICHE_OPT; }
+    int known = home && *home;
+    const char *error = known ? system_path(c, "home directory", home) : host_none(&c->out);
+    host_unlock();
+    if (known && !error) { c->out.inner = TEXT; c->out.kind = NICHE_OPT; }
     return error;
 }
 #if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
@@ -536,7 +572,9 @@ U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
     if (shiki_rt_poll(ctx)) return 1;
     if (!strcmp(name, "Cli.exit") && a.kind == INTEGER) {
         if ((uint64_t)a.word > 255) return report(ctx, s, 9, "SHK-R011 exit code must be 0..255");
+        host_lock();
         if (host_exit < 0) host_exit = (int)a.word;
+        host_unlock();
         return 1; // Take the normal unwind edge to release frames and handles.
     }
     size_t op = 0, count = sizeof host_table / sizeof *host_table;
@@ -551,12 +589,14 @@ U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
     const char *error = host_allowed(host_table[op].grant) ? host_table[op].call(&call)
         : host_error("permission denied: %s", name);
     Slot v = call.out;
-    if (shiki_rt_poll(ctx)) { release(f, &v); return 1; }
-    if (error) {
-        release(f, &v);
-        if (!strcmp(error, "allocation failed") ||
-            !host_bytes(f, &v, TEXT, error, strlen(error))) goto oom;
-    }
+    int stopped = shiki_rt_poll(ctx) != 0, copied = 1;
+    if (stopped || error) release(f, &v);
+    if (error && !stopped)
+        copied = strcmp(error, "allocation failed") && host_bytes(f, &v, TEXT, error, strlen(error));
+    free(host_message);
+    host_message = NULL;
+    if (stopped) return 1;
+    if (!copied) goto oom;
     if (s->imm) {
         v.inner = v.kind;
         if (v.owner) v.kind = error ? NICHE_ERR : NICHE_OK;

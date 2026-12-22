@@ -1,0 +1,10 @@
+
+// The first draw of std.random.uniform(seed, 1): SplitMix64 (ADR 0059) in
+// wrapping Int arithmetic, with the logical shifts written as masks.
+fn native_unit(seed: Int) -> F64 {
+  let state = seed.wrapping_add(-7046029254386353131)
+  let a = (state ^ ((state >> 30) & 17179869183)).wrapping_mul(-4658895280553007687)
+  let b = (a ^ ((a >> 27) & 137438953471)).wrapping_mul(-7723592293110705685)
+  let bits = b ^ ((b >> 31) & 8589934591)
+  ((bits >> 11) & 9007199254740991).to_f64() / 9007199254740992.0
+}

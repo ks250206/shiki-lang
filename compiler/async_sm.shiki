@@ -10,21 +10,21 @@ module async_sm
 // dead values around a suspension (after which ADR 0348 liveness is
 // recomputed on the verified result), and the saved-state report.
 //
-// A coroutine `f` becomes `f(frame, now, quiet) -> $poll[frame]`. The frame
-// is one enum per instance:
+// A coroutine `f` becomes `f(frame, mode) -> frame`. The frame is one enum
+// per instance:
 //
 //   Done(result) | Gone | Start(params...) | S0(saved...) | S1(...) | ...
 //
 // `Start` is built by the caller without running anything. Each `Sk`
 // holds exactly the values initialized and live at suspension point k, so
 // dropping a frame releases each initialized owner once and never touches
-// an uninitialized one. `now` is the logical time in milliseconds, or
-// `CANCEL` to consume a frame without resuming it: the pending child is
-// cancelled first, then the registered `defer` and `errdefer` bodies run in
-// reverse order. Polling `Done` or `Gone` again traps (SHK-R012); cancelling
-// them is a no-op, so drop is idempotent. `quiet` is nonzero when Console
-// output must be returned in `$poll.out` instead of written: a task group
-// relays its children's output in argument order (ADR 0166).
+// an uninitialized one. The executor of the host provider polls a frame
+// when what it waits for is ready (ADR 0352). `mode` is `CANCEL` to consume
+// the frame without resuming it: the pending child is cancelled first, then
+// the registered `defer` and `errdefer` bodies run in reverse order. The
+// first poll of a task gets its index in the group instead, which selects
+// the item of a `Task.all` worker. Polling `Done` or `Gone` again traps
+// (SHK-R012); cancelling them is a no-op, so drop is idempotent.
 //
 // A generator `g(params) -> Iterator[T]` returns the prelude iterator
 // whose `next` closure captures the frame. Resuming a frame never mutates
@@ -44,26 +44,24 @@ pub const GONE: Int = 1
 pub const START: Int = 2
 pub const FIRST: Int = 3
 pub const CANCEL: Int = -1
-pub const NEVER: Int = 9223372036854775807
-// Hidden bindings of the lowering state: the output relayed to the poller,
-// and the task-group values that live across one combinator.
-pub const OUT: Int = -3
-pub const GROUP: Int = -1000
 
-pub const TASKS: Array[String] = ["Task.sleep", "Task.join", "Task.zip", "Task.select", "Task.timeout"]
+// The awaited operations that can suspend. Everything else an async
+// function awaits either completes at once or polls another coroutine.
+pub const SUSPENDING: Array[String] = [
+  "Task.sleep", "Task.all", "Task.join", "Task.zip", "Task.select", "Task.timeout",
+  "Channel.send", "Channel.recv", "Channel.select", "Channel.select_from",
+  "Watch.changed", "Broadcast.recv", "Mutex.with", "Semaphore.with"
+]
 
-// The coroutines of a package, as indices of `hir.Package.functions`.
-// `suspends` can return Pending; `quiet` may run as a task-group child
-// whose output is relayed; `frames` use the frame protocol.
+// The coroutines of a package, as indices of `hir.Package.functions`:
+// `frames` use the frame protocol because they can suspend.
 pub struct Plan {
-  pub suspends: Set[Int],
-  pub quiet: Set[Int],
   pub frames: Set[Int],
   pub generators: Set[Int],
 }
 
 pub fn empty() -> Plan {
-  Plan { suspends: Set.new(), quiet: Set.new(), frames: Set.new(), generators: Set.new() }
+  Plan { frames: Set.new(), generators: Set.new() }
 }
 
 pub fn is_coroutine(plan: Plan, source: Int) -> Bool {
@@ -99,23 +97,6 @@ pub fn values(arena: Array[ast.Expr], id: Int) -> Array[Int] {
     out = out.push(c)
   }
   out
-}
-
-// The task arguments of a combinator call.
-pub fn tasks(arena: Array[ast.Expr], call: Int, name: String) -> Array[Int] {
-  let args = values(arena, call)
-  if name == "Task.sleep" {
-    return []
-  }
-  if name == "Task.timeout" {
-    return if args.len() == 2 { [args[1]] } else { [] }
-  }
-  if name == "Task.join" && args.len() == 1 {
-    if arena[args[0]].kind == Syntax.Expr(ExprKind.Array) {
-      return values(arena, args[0])
-    }
-  }
-  args
 }
 
 // The async functions a task expression can start. A method is matched by
@@ -156,8 +137,7 @@ pub fn is_generator(f: resolve.FnSig) -> Bool {
 
 pub fn plan(p: hir.Package) -> Plan {
   let mut awaits: Array[(Int, Array[Int])] = []
-  let mut children: Set[Int] = Set.new()
-  let mut suspends: Set[Int] = Set.new()
+  let mut frames: Set[Int] = Set.new()
   let mut generators: Set[Int] = Set.new()
   for i in 0..<p.functions.len() {
     let f = p.functions[i]
@@ -175,12 +155,7 @@ pub fn plan(p: hir.Package) -> Plan {
       if arena[n].kind != Syntax.Expr(ExprKind.Unary("await")) { continue }
       let child = arena[n].children[0]
       match arena[child].kind {
-        Syntax.Expr(ExprKind.Call(name)) if TASKS.contains(name.text) => {
-          suspends = suspends.insert(i)
-          for t in tasks(arena, child, name.text) {
-            for c in callees(p, file, arena, t) { children = children.insert(c) }
-          }
-        },
+        Syntax.Expr(ExprKind.Call(name)) if SUSPENDING.contains(name.text) => { frames = frames.insert(i) },
         _ => {
           for c in callees(p, file, arena, child) {
             if !targets.contains(c) { targets = targets.push(c) }
@@ -194,34 +169,18 @@ pub fn plan(p: hir.Package) -> Plan {
   while changed {
     changed = false
     for (i, cs) in awaits {
-      if suspends.contains(i) { continue }
+      if frames.contains(i) { continue }
       let mut hit = false
       for c in cs {
-        if suspends.contains(c) { hit = true }
+        if frames.contains(c) { hit = true }
       }
       if hit {
-        suspends = suspends.insert(i)
+        frames = frames.insert(i)
         changed = true
       }
     }
   }
-  let mut quiet = children
-  changed = true
-  while changed {
-    changed = false
-    for (i, cs) in awaits {
-      if !quiet.contains(i) { continue }
-      for c in cs {
-        if !quiet.contains(c) {
-          quiet = quiet.insert(c)
-          changed = true
-        }
-      }
-    }
-  }
-  let mut frames = suspends
-  for i in quiet { frames = frames.insert(i) }
-  Plan { suspends, quiet, frames, generators }
+  Plan { frames, generators }
 }
 
 // Binding names for the saved-state report, by binding key.
@@ -718,5 +677,5 @@ pub fn renumber(f: ir.Function) -> ir.Function {
 
 @test fn frame_layout_is_fixed() {
   assert DONE == 0 && GONE == 1 && START == 2 && FIRST == 3
-  assert CANCEL < 0 && NEVER > 0
+  assert CANCEL < 0
 }

@@ -82,6 +82,8 @@ typedef struct {
 // come back through a pipe that a successful exec closes.
 static const char *child_start(char **argv, char **envp, const char *cwd, int detailed, Child *c) {
     int in[2] = {-1,-1}, out[2] = {-1,-1}, err[2] = {-1,-1}, status[2] = {-1,-1};
+    // No other child may be forked while a pipe is still inherited by it.
+    host_lock();
     int code = open_pipe(status);
     if (!code) code = open_pipe(out);
     if (!code && detailed && !(code = open_pipe(in))) code = open_pipe(err);
@@ -99,6 +101,7 @@ static const char *child_start(char **argv, char **envp, const char *cwd, int de
         (void)ignored;
         _exit(127);
     }
+    host_unlock();
     close_end(&status[1]);
     if (!code) {
         int failed = 0;
@@ -194,21 +197,32 @@ static const char *utf8_error(const Bytes *b) {
     return NULL;
 }
 
+// A child that stops reading must not end the program. The last of the
+// children that run at the same time restores the action.
+static void child_pipes(int change) {
+    static struct sigaction previous;
+    static int running;
+    struct sigaction ignore;
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    host_lock();
+    if (change > 0 && !running) sigaction(SIGPIPE, &ignore, &previous);
+    running += change;
+    if (!running) sigaction(SIGPIPE, &previous, NULL);
+    host_unlock();
+}
+
 static const char *process_execute(Context *ctx, Frame *f, char **argv, char **envp, const char *cwd,
                                    int detailed, Slot input, Slot *v) {
     static const char type[] = "ProcessOutput\0000\0code\0002\0stderr\0001\0stdout\0";
     Child child = {0};
     const char *error = child_start(argv, envp, cwd, detailed, &child);
     if (error) return error;
-    // A child that stops reading must not end the program.
-    struct sigaction ignore, previous;
-    memset(&ignore, 0, sizeof ignore);
-    ignore.sa_handler = SIG_IGN;
-    sigaction(SIGPIPE, &ignore, &previous);
+    child_pipes(1);
     Bytes out = {0}, err = {0};
     int status = 0;
     error = child_run(ctx, &child, input, &out, &err, &status);
-    sigaction(SIGPIPE, &previous, NULL);
+    child_pipes(-1);
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (error || (error = utf8_error(&out)) || (error = utf8_error(&err))) {}
     else if (!detailed && code) error = "nonzero exit status";
@@ -277,12 +291,14 @@ static const char *host_process(Context *ctx, Frame *f, const char *name, const 
 }
 
 // Signals received and not yet returned by Signal.next, in delivery order.
+// Any thread may run the handler, so both sides exchange the flags.
 static volatile sig_atomic_t signal_pending[3];
+#define signal_swap(i, v) __atomic_exchange_n(&signal_pending[i], v, __ATOMIC_SEQ_CST)
 static const int signal_numbers[3] = {SIGTERM, SIGINT, SIGHUP};
 static void signal_record(int number) {
     int saved = errno;
     for (int i = 0; i < 3; ++i) if (signal_numbers[i] == number) {
-        if (!signal_pending[i]) { signal_pending[i] = 1; continue; }
+        if (!signal_swap(i, 1)) continue;
         // One of this kind is still undelivered. Restore the default action
         // and send it again, so repeated signals always end a stuck program.
         // Only async-signal-safe calls are allowed here.
@@ -298,27 +314,25 @@ static void signal_record(int number) {
 static const char *host_signal(Context *ctx, Frame *f, const char *name, Slot *v) {
     static U installed;
     if (!grants.signals) return host_error("permission denied: %s", name);
-    for (int i = 0; i < 3; ++i) {
+    const char *error = NULL;
+    host_lock();
+    for (int i = 0; !error && i < 3; ++i) {
         if (!(grants.signals & ~installed & (1u << i))) continue;
         struct sigaction act;
         memset(&act, 0, sizeof act);
         act.sa_handler = signal_record;
         act.sa_flags = SA_RESTART;
-        if (sigaction(signal_numbers[i], &act, NULL)) return host_os(errno, NULL);
-        installed |= 1u << i;
+        if (sigaction(signal_numbers[i], &act, NULL)) error = host_os(errno, NULL);
+        else installed |= 1u << i;
     }
-    if (!strcmp(name, "Signal.listen")) return NULL;
+    host_unlock();
+    if (error || !strcmp(name, "Signal.listen")) return error;
     fflush(stdout); // the wait has no end of its own
-    sigset_t blocked, previous;
-    sigemptyset(&blocked);
-    for (int i = 0; i < 3; ++i) sigaddset(&blocked, signal_numbers[i]);
     for (;;) {
         if (shiki_rt_poll(ctx)) return "timeout or cancellation";
         const char *taken = NULL;
-        sigprocmask(SIG_BLOCK, &blocked, &previous);
         for (int i = 0; i < 3 && !taken; ++i)
-            if (signal_pending[i]) { signal_pending[i] = 0; taken = host_signals[i]; }
-        sigprocmask(SIG_SETMASK, &previous, NULL);
+            if (signal_swap(i, 0)) taken = host_signals[i];
         if (taken) return host_bytes(f, v, TEXT, taken, strlen(taken)) ? NULL : "allocation failed";
         struct timespec pause = {0, 4000000};
         nanosleep(&pause, NULL);

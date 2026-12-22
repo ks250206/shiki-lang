@@ -1,0 +1,346 @@
+// The task runtime of ADR 0352 against a scripted provider: when a
+// cancellation takes effect, which values a message may hold, and who owns a
+// handle. No executor runs, so every order of events is exact.
+#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+#define SHIKI_TASKS
+#define SHIKI_USER_HOST
+#define SHIKI_HOST_PROCESS
+#define SHIKI_PARALLEL
+#define SHIKI_EMBEDDED_STAGE2
+#include "../c/shiki_rt.h"
+#include "../c/memory.c"
+#include "../c/utf8.c"
+#include "../c/math.c"
+#include "../c/numbers.c"
+#include "../c/io.c"
+typedef struct { U code; const char *upper, *lower; } CaseMapping;
+#include "case.inc"
+#include "../c/values.c"
+#include "../c/maps.c"
+#include "../c/collections.c"
+#include "../c/simd.c"
+#include "../c/columnar.c"
+#include "../c/startup.c"
+#include "../c/host_policy.c"
+#include "../c/host_resources.c"
+#include "../c/host_files.c"
+#include "../c/host_process.c"
+#include "../c/host_ops.c"
+#include "../c/parallel.c"
+#include "../c/tasks.c"
+
+const U shiki_program_abi_version = SHIKI_RT_ABI_VERSION;
+const __typeof__(shiki_program_frames) shiki_program_frames = {
+    SHIKI_RT_ABI_VERSION, SHIKI_SLOT_VERSION, 2, 0, {{{0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0}, {{0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0}}
+};
+U shiki_program_main(Context *ctx, int64_t *out) { (void)ctx; (void)out; return 0; }
+
+static uint64_t now, released, offered, cost;
+uint32_t shiki_host_v2_check_abi(uint32_t v) { return v != SHIKI_HOST_V2_ABI_VERSION; }
+uint32_t shiki_host_v2_close(uint64_t h) { (void)h; return 0; }
+uint32_t shiki_host_v2_release(uint64_t h) { released = released * 100 + h; return 0; }
+uint32_t shiki_host_v2_executor_open(const ShikiHostV2Callbacks *c, uint32_t n, uint64_t *root) {
+    (void)c; (void)n; *root = 1; return 0;
+}
+uint32_t shiki_host_v2_executor_close(uint64_t r) { (void)r; return 0; }
+uint32_t shiki_host_v2_counters(ShikiHostV2Counters *c) { memset(c, 0, sizeof *c); return 0; }
+uint64_t shiki_host_v2_now(void) { return now; }
+uint32_t shiki_host_v2_channel_new(int64_t n, uint64_t *out, const char **e) {
+    (void)n; (void)e; *out = 41; return 0;
+}
+uint32_t shiki_host_v2_channel_send(uint64_t t, uint64_t h, const ShikiHostV2Item *item, uint32_t wait, const char **e) {
+    (void)t; (void)wait; (void)e;
+    assert(h == 41);
+    ++offered;
+    cost = item->cost;
+    return SHIKI_HOST_V2_BUSY; // The sender keeps the message.
+}
+uint32_t shiki_host_v2_atomic_new(int64_t bits, uint64_t *out) { (void)bits; *out = 42; return 0; }
+// The rest is linked, never called.
+#define UNUSED(name, ...) uint32_t name(__VA_ARGS__) { abort(); }
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+UNUSED(shiki_host_v2_task_spawn, uint64_t p, void *d, uint32_t *c)
+UNUSED(shiki_host_v2_task_group, uint64_t p, uint32_t k, uint64_t w, uint64_t n, uint64_t g)
+UNUSED(shiki_host_v2_task_block, uint64_t t)
+UNUSED(shiki_host_v2_task_outcome, uint64_t t, uint64_t *i, const char **e)
+UNUSED(shiki_host_v2_task_write, uint64_t t, const uint8_t *d, uint64_t n)
+UNUSED(shiki_host_v2_channel_recv, uint64_t t, const uint64_t *h, uint64_t n, int64_t s, uint32_t w, uint64_t *i, ShikiHostV2View *o, const char **e)
+UNUSED(shiki_host_v2_channel_state, uint64_t h, uint64_t *n, uint32_t *c)
+UNUSED(shiki_host_v2_topic_new, int64_t n, uint32_t w, const ShikiHostV2Item *i, uint64_t *o, const char **e)
+UNUSED(shiki_host_v2_topic_send, uint64_t h, const ShikiHostV2Item *i, int64_t *r, const char **e)
+UNUSED(shiki_host_v2_topic_subscribe, uint64_t h, uint64_t *o)
+UNUSED(shiki_host_v2_watch_read, uint64_t t, uint64_t h, int64_t s, uint32_t w, int64_t *v, ShikiHostV2View *o, const char **e)
+UNUSED(shiki_host_v2_receiver_recv, uint64_t t, uint64_t h, uint32_t w, int64_t *l, ShikiHostV2View *o, const char **e)
+void shiki_host_v2_item_drop(void *pin) { assert(!pin); }
+UNUSED(shiki_host_v2_gate_new, int64_t n, const ShikiHostV2Item *i, uint64_t *o, const char **e)
+UNUSED(shiki_host_v2_gate_read, uint64_t h, ShikiHostV2View *o)
+UNUSED(shiki_host_v2_gate_write, uint64_t h, const ShikiHostV2Item *i, const char **e)
+UNUSED(shiki_host_v2_atomic_load, uint64_t h, int64_t *b)
+UNUSED(shiki_host_v2_atomic_store, uint64_t h, int64_t b)
+UNUSED(shiki_host_v2_atomic_add, uint64_t h, int64_t d, int64_t *p, const char **e)
+UNUSED(shiki_host_v2_atomic_exchange, uint64_t h, int64_t c, int64_t n, uint32_t *o)
+
+typedef struct { int64_t imm; Span span; U dst, n, ids[2]; } Call;
+static U perform(Context *ctx, Frame *f, enum TaskOp op, U n) {
+    Call site = {op, {0, 0, 0}, 2, n, {0, 1}};
+    return shiki_rt_task(ctx, f, (const Site *)&site);
+}
+
+// A coroutine that awaits a coroutine that sleeps, each with a cleanup.
+static int cleanups, dropped, late;
+static U coroutine(Context *ctx, Frame *parent, const Site *call, int64_t *result, Counts *counts) {
+    U previous = ctx->frame, level = ctx->depth, status;
+    if (shiki_rt_enter(ctx, level)) { ++dropped; return 1; }
+    if (level == 0) {
+        status = coroutine(ctx, parent, call, result, counts);
+        if (status) ++cleanups;
+    } else {
+        // Resuming runs compiled edges before the operation is retried.
+        status = shiki_rt_poll(ctx);
+        dropped += status;
+        const Site params = {.imm = 3};
+        Frame *f = shiki_rt_frame(ctx, NULL, NULL, counts, &params);
+        assert(f);
+        f->slots[0] = (Slot){.kind = INTEGER, .word = 5};
+        if (!status) {
+            status = perform(ctx, f, TASK_SLEEP, 1);
+            if (!status && late) *task_cancel = 1, status = shiki_rt_poll(ctx);
+            if (status) ++cleanups;
+        }
+        if (!status)
+            parent->slots[3] = (Slot){.kind = INTEGER, .word = f->slots[2].word == BLOCKED_STATUS ? 3 : 0};
+        shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+    }
+    shiki_rt_leave(ctx, previous);
+    return status;
+}
+const Kernel shiki_program_functions[] = {coroutine};
+
+static Task task(void) {
+    cleanups = dropped = 0;
+    now = 1;
+    return (Task){.closure = {.kind = CLOSURE}, .state = {.kind = INTEGER, .word = 2}};
+}
+
+static void cancellation(void) {
+    uint64_t wake;
+    // Before the task started there is nothing to unwind.
+    Task t = task();
+    t.cancel = 1;
+    assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_CANCELLED);
+    assert(!cleanups && dropped == 1);
+    // Requested after the executor chose to resume and before the coroutine
+    // reached its await: both cleanups run.
+    t = task();
+    assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_PENDING && wake == 5000001);
+    t.cancel = 1;
+    assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_CANCELLED);
+    assert(cleanups == 2 && !dropped && !t.cancel);
+    // The same request takes effect when the await has just finished.
+    t = task();
+    assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_PENDING);
+    now = 6000000;
+    late = 1;
+    assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_CANCELLED);
+    assert(cleanups == 2 && !dropped);
+    late = 0;
+    // Without a request the coroutine finishes.
+    t = task();
+    assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_PENDING);
+    now = 6000000;
+    assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_VALUE);
+    assert(!cleanups && !dropped);
+    assert(!task_resuming && !task_cancel && !failed && !current);
+}
+
+static Slot record(Frame *f, const char *name, Slot field) {
+    Header *h = allocate(f, 1, sizeof(Slot));
+    assert(h);
+    h->descriptor = name;
+    h->len = h->depth = 1;
+    h->fields[0] = field;
+    return (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1};
+}
+
+static void refuse(Context *ctx, Frame *f, Slot message, const char *text) {
+    f->slots[1] = message;
+    offered = 0;
+    assert(!perform(ctx, f, CHANNEL_TRY_SEND, 2));
+    assert(f->slots[2].word == (text ? FAILED_STATUS : 0) && offered == !text);
+    if (text) {
+        assert(!perform(ctx, f, TASK_ERROR, 0));
+        assert(f->slots[2].u.len == strlen(text) && !memcmp(f->slots[2].ptr, text, strlen(text)));
+        release(f, &f->slots[2]);
+    }
+    release(f, &f->slots[1]);
+}
+
+static void messages(void) {
+    Counts c = {0};
+    Context ctx = {.user = &c};
+    const Site params = {.imm = 3};
+    Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &c, &params);
+    assert(f && sizeof(Header) == 80);
+    f->slots[0] = (Slot){.kind = INTEGER, .word = 1};
+    assert(!perform(&ctx, f, CHANNEL_NEW, 1));
+    assert(!perform(&ctx, f, TASK_HANDLE, 0));
+    f->slots[0] = take(&f->slots[2]);
+    assert(handle_of(f->slots[0]) == 41);
+    const char *text = "value cannot be transferred";
+    const Slot integer = {.kind = INTEGER, .word = 9};
+    // A closure keeps what it captures alive, here the channel itself.
+    Slot env = record(f, NULL, retain(f, f->slots[0]));
+    env.kind = ENV;
+    Slot closure = env;
+    closure.kind = CLOSURE;
+    refuse(&ctx, f, closure, text);
+    env = record(f, NULL, retain(f, f->slots[0]));
+    env.kind = CLOSURE;
+    refuse(&ctx, f, record(f, "Box\0f\0", env), text);
+    refuse(&ctx, f, record(f, "$Cell", integer), text);
+    refuse(&ctx, f, record(f, "Box\0c\0", record(f, "$Cell", integer)), text);
+    // Data, handles and host resources stay transferable.
+    refuse(&ctx, f, record(f, "Box\0n\0", integer), NULL);
+    assert(cost == 9);
+    Slot buffer;
+    assert(!host_open(f, BYTE_BUFFER, -1, &buffer, NULL));
+    refuse(&ctx, f, buffer, NULL);
+    assert(cost == 8 && resources.opened == 1 && resources.dropped == 1);
+    refuse(&ctx, f, record(f, "Box\0c\0", retain(f, f->slots[0])), NULL);
+    assert(!released);
+    release(f, &f->slots[0]);
+    assert(released == 41);
+    // The header of an atomic also records the type of its value.
+    f->slots[0] = (Slot){.kind = BOOLEAN, .word = 1};
+    assert(!perform(&ctx, f, ATOMIC_NEW, 1));
+    assert(!perform(&ctx, f, TASK_HANDLE, 0));
+    // A handle is a separate payload of no logical field, so its word is
+    // never read as a child value.
+    Header *atomic = f->slots[2].owner;
+    assert(atomic->layout == PAYLOAD_SEPARATE && !atomic->len && !f->slots[2].u.len);
+    assert(handle_of(f->slots[2]) == 42 && f->slots[2].owner->fields[0].kind == BOOLEAN);
+    release(f, &f->slots[2]);
+    assert(released == 4142);
+    shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+    assert(c.alloc_count == c.free_count);
+    task_finish(NULL);
+}
+
+static void sleep_limits(void) {
+    assert(!sleep_error(0) && !sleep_error(10000));
+    assert(!strcmp(sleep_error(-1), "negative duration"));
+    assert(!strcmp(sleep_error(10001), "duration exceeds 10 seconds; raise timeout_ms in the policy"));
+    char policy[] = "{\"timeout_ms\": 12500}", *p = policy;
+    assert(policy_document(&p, &grants) && grants.timeout_ms == 12500);
+    assert(!sleep_error(12500));
+    assert(!strcmp(sleep_error(12501), "duration exceeds 12500 ms; raise timeout_ms in the policy"));
+    grants.timeout_ms = 5; // Shortens other waits only.
+    assert(!sleep_error(10000) && sleep_error(10001));
+}
+
+// Several tasks use the host at the same time: buffers of their own, one
+// line cursor, one cell and failures that each name their own operation.
+enum { SHARERS = 4, LINES = 2000 };
+static Slot lines, cell;
+static int taken;
+static Slot host(Context *ctx, Frame *f, const char *name, U n) {
+    Site *site = calloc(1, sizeof(Site) + n * sizeof(U) + strlen(name) + 1);
+    assert(site);
+    site->n = n;
+    site->dst = 3;
+    for (U i = 0; i < n; ++i) site->ids[i] = i;
+    strcpy((char *)(site->ids + n), name);
+    release(f, &f->slots[3]);
+    assert(!shiki_rt_perform(ctx, f, site));
+    free(site);
+    return f->slots[3];
+}
+static void *share(void *arg) {
+    Counts c = {0};
+    Context ctx = {.user = &c};
+    const Site params = {.imm = 4};
+    Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &c, &params);
+    assert(f);
+    const struct { int64_t imm; Span span; U dst, n, ids[2]; } site = {0, {0, 0, 0}, 3, 2, {0, 1}};
+    for (int more = 1, i = 0; more; ++i) {
+        Slot made = host(&ctx, f, "Io.buffer", 0);
+        assert(!made.word);
+        f->slots[0] = retain(f, project(made, 0));
+        assert(host_bytes(f, &f->slots[1], TEXT, "abc", 3));
+        assert(!host(&ctx, f, "Io.write", 2).word);
+        Slot all = project(host(&ctx, f, "Io.contents", 1), 0);
+        assert(all.u.len == 3 && !memcmp(all.ptr, "abc", 3));
+        release(f, &f->slots[0]);
+        f->slots[0] = retain(f, f->slots[1]);
+        Slot denied = host(&ctx, f, i & 1 ? "Env.get" : "Fs.exists", 1);
+        const char *text = i & 1 ? "permission denied: Env.get" : "permission denied: Fs.exists";
+        assert(denied.word == 1 && project(denied, 0).u.len == strlen(text));
+        assert(!memcmp(project(denied, 0).ptr, text, strlen(text)) && !host_message);
+        release(f, &f->slots[0]);
+        f->slots[0] = retain(f, cell);
+        release(f, &f->slots[3]);
+        assert(!shiki_rt_value(&ctx, f, (const Site *)&site, 257));
+        release(f, &f->slots[1]);
+        assert(!shiki_rt_value(&ctx, f, (const Site *)&site, 256));
+        assert(f->slots[3].u.len == 3);
+        release(f, &f->slots[0]);
+        f->slots[0] = retain(f, lines);
+        Slot line = project(host(&ctx, f, "Fs.next", 1), 0);
+        more = line.owner != NULL;
+        if (more) __atomic_add_fetch(&taken, 1, __ATOMIC_RELAXED);
+        assert(!more || project(line, 0).u.len == 4);
+        release(f, &f->slots[0]);
+    }
+    shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+    *(Counts *)arg = c;
+    return NULL;
+}
+static void sharing(void) {
+    Counts total = {0}, part[SHARERS];
+    Context ctx = {.user = &total};
+    const Site params = {.imm = 1};
+    Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &total, &params);
+    FILE *file = tmpfile();
+    assert(f && file);
+    for (int i = 0; i < LINES; ++i) fputs("line\n", file);
+    fflush(file);
+    rewind(file);
+    int fd = dup(fileno(file));
+    fclose(file);
+    assert(!host_open(f, FILE_LINES, fd, &lines, NULL));
+    Slot text;
+    assert(host_bytes(f, &text, TEXT, "xyz", 3));
+    cell = record(f, "$Cell", text);
+    pthread_t threads[SHARERS];
+    for (int i = 0; i < SHARERS; ++i) assert(!pthread_create(&threads[i], NULL, share, &part[i]));
+    for (int i = 0; i < SHARERS; ++i) {
+        assert(!pthread_join(threads[i], NULL));
+        merge_counts(&total, &part[i]);
+    }
+    assert(taken == LINES);
+    release(f, &lines);
+    release(f, &cell);
+    shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+    assert(total.alloc_count == total.free_count && resources.opened == resources.dropped);
+    // Child processes that overlap restore the action once.
+    struct sigaction act;
+    child_pipes(1);
+    child_pipes(1);
+    child_pipes(-1);
+    assert(!sigaction(SIGPIPE, NULL, &act) && act.sa_handler == SIG_IGN);
+    child_pipes(-1);
+    assert(!sigaction(SIGPIPE, NULL, &act) && act.sa_handler == SIG_DFL);
+}
+
+int main(void) {
+    assert(host_start(0, NULL));
+    cancellation();
+    messages();
+    sharing();
+    sleep_limits();
+    host_finish();
+    return 0;
+}
