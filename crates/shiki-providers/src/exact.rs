@@ -492,11 +492,18 @@ fn outward(r: &Ratio, lower: bool) -> Option<f64> {
     bound.is_finite().then_some(bound)
 }
 
-fn interval(op: &str, args: &[&str]) -> Exact<String> {
+// "interval" carries decimal text. "interval-bits" carries each endpoint as its
+// IEEE 754 word in a signed Int, for guests whose decimal conversions round.
+fn interval(op: &str, bits: bool, args: &[&str]) -> Exact<String> {
     let bounds = |a: &str, b: &str| {
         let endpoint = |s: &str| {
-            s.parse::<f64>()
-                .ok()
+            let value = if bits {
+                let word = s.parse::<i64>().map_err(|_| "invalid integer")?;
+                Some(f64::from_bits(word as u64))
+            } else {
+                s.parse().ok()
+            };
+            value
                 .and_then(Ratio::from_float)
                 .ok_or("non-finite interval endpoint")
         };
@@ -530,11 +537,13 @@ fn interval(op: &str, args: &[&str]) -> Exact<String> {
         }
         _ => return Err("invalid interval operation"),
     };
-    Ok(format!(
-        "[{},{}]",
-        outward(&lo, true).ok_or("interval has no finite enclosure")?,
-        outward(&hi, false).ok_or("interval has no finite enclosure")?
-    ))
+    let lo = outward(&lo, true).ok_or("interval has no finite enclosure")?;
+    let hi = outward(&hi, false).ok_or("interval has no finite enclosure")?;
+    Ok(if bits {
+        format!("{},{}", lo.to_bits() as i64, hi.to_bits() as i64)
+    } else {
+        format!("[{lo},{hi}]")
+    })
 }
 
 fn quantize(value: &Ratio, n: u32, mode: &str) -> Exact<String> {
@@ -638,7 +647,7 @@ fn execute(op: &str, args: &[&[u8]]) -> Exact<Vec<u8>> {
         .collect::<Option<Vec<_>>>()
         .ok_or("invalid UTF-8")?;
     let out = match args[0] {
-        "interval" => interval(op, &args[1..])?,
+        kind @ ("interval" | "interval-bits") => interval(op, kind != "interval", &args[1..])?,
         kind => arithmetic(op, kind, args[1], &args[2..])?,
     };
     (out.len() <= LIMIT).then(|| out.into_bytes()).ok_or(OVER)
@@ -838,5 +847,70 @@ mod tests {
         check("sub", &["interval", "1", "2", "3", "5"], "[-4,-1]");
         assert!(run("div", &[b"interval", b"1", b"2", b"-1", b"1"]).is_none());
         assert!(run("new", &[b"interval", b"2", b"1"]).is_none());
+    }
+
+    #[test]
+    fn interval_bits() {
+        let run_bits = |op: &str, values: &[f64]| {
+            let words: Vec<_> = values
+                .iter()
+                .map(|x| (x.to_bits() as i64).to_string())
+                .collect();
+            let mut args = vec![op.as_bytes(), b"interval-bits".as_slice()];
+            args.extend(words.iter().map(|s| s.as_bytes()));
+            let reply = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+            run(op, &args[1..])
+                .map(|bytes| {
+                    let text = reply(bytes);
+                    let (lo, hi) = text.split_once(',').unwrap();
+                    [lo, hi].map(|s| s.parse::<i64>().unwrap() as u64)
+                })
+                .ok_or_else(|| reply(run("error", &args).unwrap()))
+        };
+        let bits = |lo: f64, hi: f64| Ok([lo.to_bits(), hi.to_bits()]);
+        let tiny = f64::from_bits(1);
+        for (lo, hi) in [
+            (-1e308, f64::MAX),
+            (f64::MIN, f64::MAX),
+            (tiny, 1e-310),
+            (-tiny, tiny),
+            (0.1, 0.3),
+        ] {
+            assert_eq!(run_bits("new", &[lo, hi]), bits(lo, hi));
+        }
+        // The exact zero has no sign, as in the interpreter.
+        assert_eq!(run_bits("new", &[-0.0, -0.0]), bits(0.0, 0.0));
+        // Results still round outward, down to the subnormal range.
+        assert_eq!(
+            run_bits("div", &[1.0, 1.0, 3.0, 3.0]),
+            bits(1.0 / 3.0, (1.0f64 / 3.0).next_up())
+        );
+        assert_eq!(run_bits("mul", &[tiny, tiny, 0.1, 0.1]), bits(0.0, tiny));
+
+        let error = |message: &str| Err(message.to_owned());
+        for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let want = error("non-finite interval endpoint");
+            assert_eq!(run_bits("new", &[bad, 1.0]), want);
+            assert_eq!(run_bits("new", &[1.0, bad]), want);
+        }
+        assert_eq!(run_bits("new", &[2.0, 1.0]), error("reversed interval"));
+        assert_eq!(
+            run_bits("add", &[f64::MAX, f64::MAX, f64::MAX, f64::MAX]),
+            error("interval has no finite enclosure")
+        );
+        for bad in ["", "1.5", "0x1", "9223372036854775808"] {
+            check(
+                "error",
+                &["new", "interval-bits", bad, "0"],
+                "invalid integer",
+            );
+        }
+        // The decimal ABI is unchanged.
+        check("new", &["interval", "-0.5", "1e3"], "[-0.5,1000]");
+        check(
+            "error",
+            &["new", "interval", "x", "1"],
+            "non-finite interval endpoint",
+        );
     }
 }
