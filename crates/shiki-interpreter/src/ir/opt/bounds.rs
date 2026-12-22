@@ -73,6 +73,7 @@ pub(crate) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
 /// nonnegative literal or `CheckedAdd(counter, 1)` as the counter, with at
 /// least one literal. `increments` lists those additions.
 pub(crate) struct CountedLoop {
+    #[cfg(not(target_family = "wasm"))]
     pub header: usize,
     pub body: usize,
     pub counter: ValueId,
@@ -156,6 +157,7 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
         });
         if valid && init {
             loops.push(CountedLoop {
+                #[cfg(not(target_family = "wasm"))]
                 header: h,
                 body,
                 counter: *i,

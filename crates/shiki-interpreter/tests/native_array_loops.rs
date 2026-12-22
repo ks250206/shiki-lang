@@ -2,7 +2,11 @@
 //! generic emitter. These loops deliberately don't match the SIMD sum.
 #![cfg(not(target_family = "wasm"))]
 
-use shiki_interpreter::{check, native_abi::NativeOptConfig, native_codegen::jit};
+use shiki_interpreter::{
+    check, ir,
+    native_abi::NativeOptConfig,
+    native_codegen::{self, jit},
+};
 use shiki_syntax::parse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,11 +62,60 @@ fn main() {
     assert!(!sum.contains("icmp uge"));
     assert_eq!(sum.matches("icmp ult").count(), 1);
     assert_eq!(sum.matches("sadd_overflow").count(), 2);
-    check_dispatch(sum);
+    check_dispatch(sum, "load.i64");
+}
+
+#[test]
+fn bridge_object_versions_user_loops_and_keeps_simd_dot() {
+    let ast = parse(
+        r#"
+fn sum(a: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s += a[i] }
+    s
+}
+fn flags(a: Array[Bool]) -> Bool {
+    let mut b = false
+    for i in 0..<a.len() { b = b != a[i] }
+    b
+}
+fn dot(a: Array[F64], b: Array[F64]) -> F64 {
+    let mut s = 0.0
+    for i in 0..<a.len() { s = s + a[i] * b[i] }
+    s
+}
+fn main() {
+    assert sum([1, 2, 3]) == 6
+    assert flags([true])
+    assert dot([1.0, 2.0], [3.0, 4.0]) == 11.0
+}
+"#,
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let (verified, _) =
+        ir::opt::verify_aot_counted(&mut core, &ir::opt::OptConfig::default()).unwrap();
+    let mut clif = String::new();
+    // Same profile as emit_input for user objects, without deterministic capture.
+    native_codegen::bridge_object(
+        &verified,
+        |_, _| Ok(vec![0; 16]),
+        Some(&mut clif),
+        false,
+        false,
+    )
+    .unwrap();
+    let mut funcs = clif.split("\n}");
+    check_dispatch(funcs.next().unwrap(), "load.i64");
+    check_dispatch(funcs.next().unwrap(), "uload8.i64");
+    let dot = funcs.next().unwrap();
+    assert_eq!(dot.matches("load.f64x2").count(), 2, "{dot}");
+    assert_eq!(dot.matches("extractlane").count(), 2, "{dot}");
 }
 
 // Follow CLIF branch targets rather than relying on layout or block IDs.
-fn check_dispatch(clif: &str) {
+fn check_dispatch(clif: &str, load: &str) {
     let mut blocks = BTreeMap::new();
     let mut current = "";
     for line in clif.lines().map(str::trim) {
@@ -114,7 +167,8 @@ fn check_dispatch(clif: &str) {
         .filter(|id| reachable(id).contains(fast))
         .map(|id| blocks[id].as_str())
         .collect::<String>();
-    assert_eq!(body.matches("load.i64").count(), 1, "{body}");
+    assert_eq!(body.matches("load").count(), 1, "{body}");
+    assert!(body.contains(load), "{body}");
     assert!(!body.contains("icmp ult"));
     assert!(body.contains("call "), "backedge poll: {body}");
 }
@@ -157,8 +211,8 @@ fn main() {
     );
     let mut funcs = clif.split("\n}");
     let real = funcs.next().unwrap();
-    assert_eq!(real.matches("fpromote").count(), 2, "{real}");
-    assert_eq!(real.matches("fadd").count(), 3);
+    assert_eq!(real.matches("fpromote").count(), 1, "{real}");
+    assert_eq!(real.matches("fadd").count(), 1);
     let flags = funcs.next().unwrap();
     assert_eq!(flags.matches("uload8").count(), 2, "{flags}");
     let slots = funcs.next().unwrap();
@@ -266,21 +320,24 @@ fn main() {
 }
 
 #[test]
-fn byte_view_is_not_a_boolean_lane() {
-    use shiki_interpreter::ir::{self, IrTy, Literal, core::Op, intrinsic::Intrinsic};
+fn outer_iterations_redispatch_dense_int_and_byte_views() {
+    use ir::{IrTy, Literal, core::Op, intrinsic::Intrinsic};
     // Substitute the native std.bytes intrinsics for the placeholder array
     // to exercise a BYTE_ARRAY with non-ASCII unsigned bytes.
     let ast = parse(
         r#"
-fn sum(a: Array[Int]) -> Int {
+fn alternate(bytes: Array[Int], dense: Array[Int]) -> Int {
     let mut s = 0
-    for i in 0..<a.len() { s += a[i] }
+    for j in 0..<4 {
+        let a = if j % 2 == 0 { dense } else { bytes }
+        for i in 0..<a.len() { s += a[i] }
+    }
     s
 }
 fn entry() -> Int {
     let text = "é"
     let a = [0]
-    sum(a)
+    alternate(a, [1000, 2000])
 }
 "#,
     )
@@ -309,10 +366,14 @@ fn entry() -> Int {
         .find(|i| matches!(i.op, Op::Array(_)))
         .unwrap();
     array.op = Op::Intrinsic(Intrinsic::DenseArray, vec![bytes]);
-    let j = jit::compile_verified(&ir::verify(&p).unwrap()).unwrap();
+    let verified = ir::opt::verify_native(&mut p, &ir::opt::OptConfig::default()).unwrap();
+    let j = jit::compile_verified_with_config(&verified, NativeOptConfig::default()).unwrap();
+    // One dispatch per entry into the inner loop, plus the generic Index.
+    let inner = j.clif().split("\n}").next().unwrap();
+    assert_eq!(inner.matches("+64").count(), 2, "{inner}");
     assert_eq!(
         j.call(j.function("entry").unwrap(), None).unwrap(),
-        Literal::Int(195 + 169)
+        Literal::Int(2 * (1000 + 2000 + 195 + 169))
     );
 }
 

@@ -1152,8 +1152,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
     }
     s.body.b.ins().jump(blocks[0], &[]);
-    let loops = if !tracking && loop_mode == LoopMode::SlotBaseline {
-        version::analyze(f, &mut s.body.b, &s.regs)
+    // The Stage 2 user bridge enables dot products. Reserve those headers
+    // before selecting scalar array loops in the same function.
+    let mut dots = BTreeMap::new();
+    if !tracking && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2) {
+        for bi in 0..f.blocks.len() {
+            if let Some(dot) = simd::dot(f, bi) {
+                dots.insert(bi, dot);
+            }
+        }
+    }
+    let loops = if !tracking && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2) {
+        version::analyze(f, &mut s.body.b, &s.regs, &dots)
     } else {
         BTreeMap::new()
     };
@@ -1168,7 +1178,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let block = &f.blocks[bi];
         s.synced.clear();
         s.body.b.switch_to_block(emitted);
-        s.lane = version.map(|(v, ptr): (&version::Version, Value)| (v.lane, ptr));
+        s.lane = version.map(|(v, ptr): (&version::Loop, Value)| (v.lane, ptr));
         if insert {
             let code = s
                 .body
@@ -1211,10 +1221,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.body.b.switch_to_block(next);
             s.check(status, failure);
         }
-        if !tracking
-            && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2)
-            && let Some(dot) = simd::dot(f, bi)
-        {
+        if let Some(dot) = dots.remove(&bi) {
             s.dot(dot, failure)?;
             out.simd_loops += 1;
         }
@@ -1612,9 +1619,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 {
                     let ptr = s.dispatch(l);
                     clones.push((bi, l.generic, None));
-                    for v in &l.versions {
-                        clones.extend(v.blocks.iter().map(|(&i, &dest)| (i, dest, Some((v, ptr)))));
-                    }
+                    clones.extend(l.blocks.iter().map(|(&i, &dest)| (i, dest, Some((l, ptr)))));
                 }
                 blocks[target]
             };

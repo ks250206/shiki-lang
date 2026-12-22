@@ -346,7 +346,7 @@ impl<M: Module> Slots<'_, '_, M> {
                             F64Div => b.ins().fdiv(x, y),
                             _ => unreachable!(),
                         };
-                        canonical_nan(b, r, self.lane.is_some())
+                        canonical_nan(b, r)
                     }
                     _ => return None,
                 }
@@ -361,12 +361,10 @@ impl<M: Module> Slots<'_, '_, M> {
         let owner = self.load(l.source, OWNER, I64);
         let b = &mut self.body.b;
         let width = b.ins().load(I64, MemFlagsData::new(), owner, LANE_WIDTH);
-        for v in &l.versions {
-            let hit = b.ins().icmp_imm_s(IntCC::Equal, width, v.lane.width());
-            let next = b.create_block();
-            b.ins().brif(hit, v.blocks[&l.first], &[], next, &[]);
-            b.switch_to_block(next);
-        }
+        let hit = b.ins().icmp_imm_s(IntCC::Equal, width, l.lane.width());
+        let fallback = b.create_block();
+        b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
+        b.switch_to_block(fallback);
         data
     }
 
@@ -417,11 +415,6 @@ impl<M: Module> Slots<'_, '_, M> {
             return Ok(match lane {
                 version::Lane::Int => b.ins().load(I64, flags, elem, 0),
                 version::Lane::Bool => b.ins().uload8(I64, flags, elem, 0),
-                version::Lane::CompressedF64 => {
-                    let x = b.ins().load(F32, flags, elem, 0);
-                    b.ins().fpromote(F64, x)
-                }
-                version::Lane::F64 => b.ins().load(F64, flags, elem, 0),
             });
         }
         // A slice points into the array. Never use owner->fields as its base.
@@ -732,7 +725,7 @@ impl<M: Module> Slots<'_, '_, M> {
             .ins()
             .brif(more, pairs, &[next.into(), next_sum.into()], done, &[]);
         self.body.b.switch_to_block(done);
-        let clean = canonical_nan(&mut self.body.b, next_sum, false);
+        let clean = canonical_nan(&mut self.body.b, next_sum);
         self.define(d.acc, clean);
         self.body.b.ins().jump(resume, &[]);
         self.body.b.switch_to_block(resume);
@@ -743,21 +736,8 @@ impl<M: Module> Slots<'_, '_, M> {
 /// Canonicalize arithmetic NaNs to positive quiet NaN (`0x7ff8_0000_0000_0000`),
 /// matching `autodiff::binary`, `eval::numeric`, and the Rust backend on x86_64
 /// where `0.0 / 0.0` produces negative quiet NaN (`0xfff8_0000_0000_0000`).
-fn canonical_nan(b: &mut FunctionBuilder<'_>, value: Value, specialized: bool) -> Value {
+fn canonical_nan(b: &mut FunctionBuilder<'_>, value: Value) -> Value {
     let nan = b.ins().fcmp(FloatCC::Unordered, value, value);
     let canon = b.ins().f64const(Ieee64::with_bits(0x7ff8_0000_0000_0000));
-    if !specialized {
-        return b.ins().select(nan, canon, value);
-    }
-    // Keep arithmetic ahead of the cloned backedge poll. With a select,
-    // Cranelift sinks the sum past the call and spills both operands.
-    let cold = b.create_block();
-    b.set_cold_block(cold);
-    let join = b.create_block();
-    let result = b.append_block_param(join, F64);
-    b.ins().brif(nan, cold, &[], join, &[value.into()]);
-    b.switch_to_block(cold);
-    b.ins().jump(join, &[canon.into()]);
-    b.switch_to_block(join);
-    result
+    b.ins().select(nan, canon, value)
 }

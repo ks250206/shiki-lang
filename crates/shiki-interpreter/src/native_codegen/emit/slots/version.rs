@@ -1,30 +1,22 @@
 //! Version small read-only counted loops at the first taken header edge.
 //! Keep Core IDs, edge transfers, poll placement and failure handling intact.
 use super::*;
-use crate::ir::{intrinsic::Intrinsic, opt::bounds};
+use crate::ir::opt::bounds;
 
 /// A lane is selected by the verified element type AND exact runtime stride.
 #[derive(Clone, Copy)]
 pub(super) enum Lane {
     Int,
     Bool,
-    CompressedF64,
-    F64,
 }
 
 impl Lane {
     pub(super) fn width(self) -> i64 {
         match self {
-            Self::Int | Self::F64 => 8,
+            Self::Int => 8,
             Self::Bool => 1,
-            Self::CompressedF64 => 4,
         }
     }
-}
-
-pub(super) struct Version {
-    pub blocks: BTreeMap<usize, Block>,
-    pub lane: Lane,
 }
 
 pub(super) struct Loop {
@@ -32,7 +24,8 @@ pub(super) struct Loop {
     pub first: usize,
     pub latch: usize,
     pub generic: Block,
-    pub versions: Vec<Version>,
+    pub blocks: BTreeMap<usize, Block>,
+    pub lane: Lane,
 }
 
 // Bound both the size of an individual clone and total growth per function.
@@ -45,6 +38,7 @@ pub(super) fn analyze(
     f: &Function,
     b: &mut FunctionBuilder<'_>,
     regs: &BTreeMap<ValueId, scalar::Register>,
+    dots: &BTreeMap<usize, simd::Dot>,
 ) -> BTreeMap<usize, Loop> {
     let mut found = BTreeMap::new();
     if !f
@@ -56,22 +50,13 @@ pub(super) fn analyze(
         return found;
     }
     let preds = bounds::predecessors(f);
-    let mut budget = MAX_COPIES;
     for l in bounds::counted_loops(f, &preds) {
-        let Some((chain, lanes)) = candidate(f, &l, &preds, regs) else {
-            continue;
-        };
-        if lanes.len() > budget {
+        if dots.contains_key(&l.header) {
             continue;
         }
-        budget -= lanes.len();
-        let versions = lanes
-            .iter()
-            .map(|&lane| Version {
-                blocks: chain.iter().map(|&i| (i, b.create_block())).collect(),
-                lane,
-            })
-            .collect();
+        let Some((chain, lane)) = candidate(f, &l, &preds, regs) else {
+            continue;
+        };
         found.insert(
             l.header,
             Loop {
@@ -79,10 +64,11 @@ pub(super) fn analyze(
                 first: l.body,
                 latch: *chain.last().unwrap(),
                 generic: b.create_block(),
-                versions,
+                blocks: chain.iter().map(|&i| (i, b.create_block())).collect(),
+                lane,
             },
         );
-        if budget == 0 {
+        if found.len() == MAX_COPIES {
             break;
         }
     }
@@ -94,7 +80,7 @@ fn candidate(
     l: &bounds::CountedLoop,
     preds: &[Vec<usize>],
     regs: &BTreeMap<ValueId, scalar::Register>,
-) -> Option<(Vec<usize>, &'static [Lane])> {
+) -> Option<(Vec<usize>, Lane)> {
     let h = &f.blocks[l.header];
     let Exit::Branch {
         condition, then_, ..
@@ -136,7 +122,7 @@ fn candidate(
         _ => None,
     };
     let mut ops = 0;
-    let mut lanes: Option<&[Lane]> = None;
+    let mut lane = None;
     for &bi in &chain {
         let block = &f.blocks[bi];
         ops += block.instructions.len();
@@ -159,12 +145,12 @@ fn candidate(
             match i.op {
                 Op::Literal(_) => {}
                 Op::Index(a, k)
-                    if a == l.seq && (k == l.counter || Some(k) == binding) && lanes.is_none() =>
+                    if a == l.seq && (k == l.counter || Some(k) == binding) && lane.is_none() =>
                 {
-                    lanes = Some(match i.result.ty {
-                        IrTy::Int => &[Lane::Int],
-                        IrTy::Bool => &[Lane::Bool],
-                        IrTy::F64 => &[Lane::F64, Lane::CompressedF64],
+                    lane = Some(match i.result.ty {
+                        IrTy::Int => Lane::Int,
+                        IrTy::Bool => Lane::Bool,
+                        // F64 needs two clones for no measured gain (ADR 0333).
                         _ => return None,
                     });
                 }
@@ -173,11 +159,10 @@ fn candidate(
                 | Op::CheckedMul(..)
                 | Op::Not(_)
                 | Op::Compare(..)
-                | Op::Intrinsic(Intrinsic::F64Add | Intrinsic::F64Sub | Intrinsic::F64Mul, _)
-                    if lanes.is_some() => {}
+                    if lane.is_some() => {}
                 _ => return None,
             }
         }
     }
-    Some((chain, lanes?))
+    Some((chain, lane?))
 }
