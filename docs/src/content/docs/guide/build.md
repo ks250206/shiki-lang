@@ -237,6 +237,8 @@ wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 
 構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0228](https://github.com/ks250206/shiki-lang/blob/main/specification/0228-field-moves.md)）。
 
+ネイティブの Core 経路では、フィールドが複数あっても、配列、タプル、`Option`、`Map` の中にあっても同じです。`s = St { xs: s.xs.push(i), ..s }`、`grid[r][c] = v`、`m[k] .= push(x)`、`a = a.swap(i, j)`、`a = a.take(n)` は、ほかの変数がその値を持っていなければ要素をコピーしません。`defer` や効果ハンドラーが更新前の値を読む場合は、読む値を守るためにコピーします（[ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md)）。JavaScript と WasmGC の出力では、配列の `push` は要素数に比例した時間がかかります。長い配列を 1 件ずつ伸ばす処理にはネイティブを使ってください。
+
 プログラムで定義した関数の呼び出しでは、変数の引数をほかの引数の後に読みます。`nn = connect(nn, nn.ins, k)` のように変数を渡した後の引数でそのフィールドを読んでも、`nn` はこの呼び出しで最後に使われるので移動し、`connect` の中の更新はコピーしません（[ADR 0240](https://github.com/ks250206/shiki-lang/blob/main/specification/0240-late-variable-arguments.md)）。引数を評価する順は変わりますが、変数の読み取りには効果がないので結果は同じです。
 
 配列や文字列の一部を読むだけなら、`substring` や `slice` で複写する代わりに、元の記憶域を共有するビュー `Slice[T]`・`StrView` を使えます。`local` を付けた引数や束縛は外へ出ないことを型検査器が確かめ、ネイティブと WASI では局所変数のビューのメソッドと添字を参照カウントを増減せずに実行します（[ゼロコピーのビューと local](../local-views/)）。ビューが生きている間に元の配列を更新すると、その記憶域は共有されているのでコピーになります。

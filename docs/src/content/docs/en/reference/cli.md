@@ -286,7 +286,7 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 | `SHK-H001` | Typed holes (`?name`) and candidate type synthesis |
 | `SHK-I001`–`I006` | File/module loading, `shiki.toml` manifest, runtime policy parsing, static SQL policy violations (`check --policy`) |
 | `SHK-K001`–`K003` | Dependent equality proof kernel (`shiki kernel`) and axiom/certificate checks |
-| `SHK-R001`–`R012` | Runtime traps: overflow, div-by-zero, assertions/contracts, call/value depth (`R005`), I/O, index bounds, task cancellation, `Err`/`None` from `main` (`R011`), `panic`/`todo`/`unreachable` (`R012`) |
+| `SHK-R001`–`R012` | Runtime traps: overflow, div-by-zero, assertions/contracts, call/value depth (`R005`), I/O, index bounds and missing Map keys in updates (`R007`), task cancellation, `Err`/`None` from `main` (`R011`), `panic`/`todo`/`unreachable` (`R012`) |
 | `SHK-B001`–`B005` | Backend unsupported ops, toolchain errors, compat diffs, `--explain` direct-path (`B004`) and copy-elision (`B005`) notes |
 | `SHK-W001`–`W009` | `shiki lint` warnings |
 

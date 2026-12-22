@@ -368,7 +368,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | `SHK-I005` | 実行ポリシーの形式・パス |
 | `SHK-I006` | `shiki check --policy FILE` で、`Db.*` の呼び出しがポリシーと合わない。データベース名・文の名前・パラメーターの個数・結果の列と行の構造体のフィールド |
 | `SHK-R006` | 標準出力・ファイル・ソケット・プロセスの入出力の失敗。メッセージ、パス、権限を確認 |
-| `SHK-R007` | 配列の添字や take の個数 |
+| `SHK-R007` | 配列の添字や take の個数、`m[k] += v` などで更新する `Map` のキー |
 | `SHK-R009` / `SHK-R010` | タスクの中止・ワーカーの起動失敗 |
 | `SHK-R011` | main（同期・非同期とも）が `Err(e)` または `None` を返した。メッセージは `e` を `println` と同じ形で表示したもの。入力や権限を確認 |
 | `SHK-R012` | `panic(msg)`・`todo()`・`unreachable()` を呼び出した。メッセージは `msg`、`not yet implemented`、`entered unreachable code` |

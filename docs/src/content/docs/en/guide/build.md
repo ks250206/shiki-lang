@@ -230,6 +230,20 @@ wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 
 Neither target installs dependencies during a user build. The direct backends support a subset of the standard library. Typed JSON, TOML and YAML codecs and some asynchronous operations still produce a compiler diagnostic.
 
+## Where updates copy
+
+Arrays, structs and Maps are values, so an update never changes another variable.
+On the native Core pipeline, an update of a value that nothing else holds does not copy its
+elements, even inside a struct with other fields, a tuple, an `Option`, another
+array or a `Map`: `s = St { xs: s.xs.push(i), ..s }`, `grid[r][c] = v`,
+`m[k] .= push(x)`, `a = a.swap(i, j)`, `a = a.take(n)`. It copies when another
+variable still holds the value, or when a `defer` or an effect handler can read the
+value from before the update. `shiki build --explain` lists copies as `SHK-B005`.
+JavaScript and WasmGC output copies the array on each `push`, so growing one long
+array takes quadratic time there. Update a `Cell` with
+`c.update(fn(xs) { xs.push(x) })`: `c.set(c.get().push(x))` copies. See
+[ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md).
+
 ## Native ABI under development
 
 The Cranelift JIT and object backends share a Native pass that assigns layouts and cleanup steps after Core IR verification. The caller keeps borrowed arguments alive. The callee takes responsibility for transferred arguments even on failure. Current build commands and execution paths are unchanged. Run `cargo test -p shiki-interpreter --test native_abi` from the repository root to check the sharing and early failure examples in [ADR 0272](https://github.com/ks250206/shiki-lang/blob/main/specification/0272-native-abi-and-ownership-conventions.md).

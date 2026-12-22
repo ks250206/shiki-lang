@@ -110,6 +110,47 @@ Shape { origin: Point { x: 0, y: 0 }, points: [Point { x: 1, y: 1 }, Point { x: 
 
 左辺の添字は左から順に評価し、そのたびに範囲を確かめます。次に複合代入なら古い値を読み、最後に右辺を評価して書き込みます。範囲外の添字は右辺を評価する前に `SHK-R007` で止まり、値は変わりません。
 
+### Map の要素を書き換える
+
+`Map` では添字の位置にキーを書きます。`m[k] = v` は、キーがあれば値を置き換え、なければ加えます。`m[k] += v` と `m[k] .= push(x)` は今ある値を更新します。
+
+```text title="map-updates.shiki"
+struct Shelf { name: String, stock: Map[String, Int] }
+
+fn count(words: Array[String]) -> Map[String, Int] {
+  let mut counts: Map[String, Int] = Map.new()
+  for w in words { counts = counts.update_or(w, 0, fn(n) { n + 1 }) }
+  counts
+}
+
+fn main() effects { Console } {
+  let mut s = Shelf { name: "A", stock: Map.new() }
+  s.stock["pen"] = 3
+  let before = s
+  s.stock["pen"] += 2
+  s.stock["ink"] = 1
+  println((before.stock, s.stock))
+
+  let mut lines: Map[String, Array[Int]] = Map.new()
+  for (i, w) in ["a", "b", "a"].iter().enumerate() {
+    if !lines.contains_key(w) { lines[w] = [] }
+    lines[w] .= push(i + 1)
+  }
+  println((lines, count(["a", "b", "a"])))
+}
+```
+
+```text
+(Map{"pen": 3}, Map{"ink": 1, "pen": 5})
+(Map{"a": [1, 3], "b": [2]}, Map{"a": 2, "b": 1})
+```
+
+- `+=` や `.=`、`m[k].x = v` のように今の値を使う代入は、キーがなければ `SHK-R007`（`key ... not found in Map`）で止まります。加えるのは最後の添字への `=` だけです。
+- 値を読むときは `m.get(k)` を使います。`m[k]` を読むと `SHK-T001` です。キーがないことを `Option` で扱うためです。
+- 最初の 1 回も同じ計算をしたいときは `update_or(k, 初期値, f)` を使います。`upsert(k, 初期値, f)` は、キーがないと `f` を呼ばずに初期値をそのまま入れます。`upsert(w, 0, fn(n) { n + 1 })` で数えると 1 回分足りません。
+
+キーと添字の評価順は配列と同じです。詳しくは [ADR 0354](https://github.com/ks250206/shiki-lang/blob/main/specification/0354-map-element-update-syntax.md) にあります。
+
 ## 一部のフィールドだけ変えた値を作る
 
 `Point { y: 0, ..p }` は、`y` だけを `0` にし、残りのフィールドを `p` からコピーした新しい値を作ります。`p` 自身は変わりません。`..` の後の値は作る構造体と同じ型でなければなりません。総称型では型引数も一致させます。

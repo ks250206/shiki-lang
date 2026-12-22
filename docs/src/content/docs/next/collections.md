@@ -96,7 +96,7 @@ true
 | 件数 | `len()` | `len()` |
 | イテレータ | `keys()`、`values()`、`entries()`、`iter()` | `iter()` |
 | 既定値付きの取得 | `get_or(key, default)` | ― |
-| 値を変える | `update(key, f)`、`upsert(key, default, f)`、`map_values(f)` | ― |
+| 値を変える | `m[key] = value`、`m[key] += value`、`update(key, f)`、`update_or(key, init, f)`、`upsert(key, default, f)`、`map_values(f)` | ― |
 | 絞り込む | `filter(f)`（`f(key, value)`） | ― |
 | 2つを合わせる | `merge(other)`（同じキーは `other` の値） | `union`、`intersection`、`difference`、`symmetric_difference` |
 | 包含関係 | ― | `is_subset(other)`、`is_superset(other)`、`is_disjoint(other)` |
@@ -142,7 +142,8 @@ Map{"ink": 0, "pen": 300}
 (Set{(0, 0), (0, 1)}, Some('#'))
 ```
 
-- `get_or(key, default)` はキーがなければ `default` を返します。`update(key, f)` はキーがあるときだけ値を `f(値)` に置き換え、なければ元の辞書をそのまま返します。`upsert(key, default, f)` はキーがなければ `default` を入れ、あれば `f(値)` に置き換えます。
+- `get_or(key, default)` はキーがなければ `default` を返します。`update(key, f)` はキーがあるときだけ値を `f(値)` に置き換え、なければ元の辞書をそのまま返します。`upsert(key, default, f)` はキーがなければ `default` を入れ、あれば `f(値)` に置き換えます。キーがないとき `f` は呼びません。初回も `f` を適用するには `update_or(key, init, f)` を使います。件数は `update_or(w, 0, fn(n) { n + 1 })`、組分けは `update_or(k, [], fn(xs) { xs.push(x) })` と書けます。
+- `let mut` の変数なら `m[key] = value` や `m[key] += 1` でも更新できます。[Map の要素を書き換える](../../guide/data/#map-の要素を書き換える)を参照してください。
 - `merge(other)` は両方のキーを持ち、同じキーでは `other` の値を残します。`filter(f)` と `map_values(f)` はキーの昇順にコールバックを呼びます。
 - 集合の演算は `EnumSet` と同じ名前です。`is_subset(b)` はすべての要素が `b` にあるか、`is_disjoint(b)` は共通の要素がないかを調べます。
 - イテレータから集合や辞書を作るには `to_sorted_set()` と `to_sorted_map()` を使います。`collect()` は常に配列を返します。
