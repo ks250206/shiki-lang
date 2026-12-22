@@ -7,6 +7,8 @@ import types
 import types.{Ty}
 import resolve
 
+pub const MAX_INSTANCES: Int = 8192
+
 pub enum Target { Lambda, Tasks, Function(Int), Operation(Int) }
 pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)] }
 pub struct Job { pub rows: Array[types.Row], pub declaration: Option[(Int, Int)], pub lifted: Option[Lift], pub source: Int, pub args: Array[Ty] }
@@ -97,7 +99,7 @@ fn enqueue(jobs: Array[Job], source: Int, values: Array[Ty], rows: Array[types.R
     return Ok((jobs, i))
   }
   }
-  if jobs.len() >= 4096 {
+  if jobs.len() >= MAX_INSTANCES {
     return Err(hir.reject(at, "instance limit"))
   }
   Ok((jobs.push(job), jobs.len()))

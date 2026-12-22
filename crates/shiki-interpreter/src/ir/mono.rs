@@ -144,7 +144,7 @@ struct Mono<'p> {
 /// it; the worklist order makes that call, and so the error, deterministic.
 pub const MAX_TYPE_DEPTH: usize = 32;
 pub const MAX_TYPE_SIZE: usize = 256;
-pub const MAX_INSTANCES: usize = 4096;
+pub const MAX_INSTANCES: usize = 8192;
 
 /// (depth, node count) of a type, both saturating past the ceilings.
 pub(crate) fn measure(t: &IrTy) -> (usize, usize) {

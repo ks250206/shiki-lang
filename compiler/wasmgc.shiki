@@ -17,6 +17,7 @@ import dump
 import verify
 import hir
 import lower
+import mono
 import check
 import infer
 import ast
@@ -397,7 +398,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   if let Some(x) = value(start, ty) {
     return Ok((start, x))
   }
-  if start.indices.len() >= 4096 {
+  if start.indices.len() >= mono.MAX_INSTANCES {
     return Err(unsupported(span, "WasmGC type expansion"))
   }
   let (reserved, i) = append(start, subtype(record([])))

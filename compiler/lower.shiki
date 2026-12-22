@@ -1283,7 +1283,7 @@ fn method(cx: Context, s: State, receiver: types.Ty, name: String, wanted: Strin
       return Ok((s, i))
     }
     }
-    if s.jobs.len() >= 4096 {
+    if s.jobs.len() >= mono.MAX_INSTANCES {
       return Err(hir.reject(at, "instance limit"))
     }
     return Ok((State { jobs: s.jobs.push(job), ..s }, s.jobs.len()))
@@ -1301,7 +1301,7 @@ fn declarations(cx: Context, s: State, tr: Int, at: ir.Span) -> Out {
   }
   let first = s.jobs.len()
   let count = cx.p.slots[tr].len()
-  if first + count > 4096 {
+  if first + count > mono.MAX_INSTANCES {
     return Err(hir.reject(at, "instance limit"))
   }
   let mut jobs = s.jobs
@@ -2354,7 +2354,7 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
   }
   let mut jobs = s.jobs
   if index == jobs.len() {
-    if index >= 4096 {
+    if index >= mono.MAX_INSTANCES {
       return Err(hir.reject(at, "instance limit"))
     }
     let info = mono.Lift { id, target, captures }
@@ -3296,7 +3296,7 @@ fn helper_job(jobs: Array[mono.Job], marker: Int, owner: Int, at: ir.Span) -> Re
       }
     }
   }
-  if jobs.len() >= 4096 {
+  if jobs.len() >= mono.MAX_INSTANCES {
     return Err(hir.reject(at, "instance limit"))
   }
   let o = jobs[owner]
@@ -4206,7 +4206,7 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
 
 pub fn instances(p: hir.Package, roots: Array[mono.Job]) -> Result[ir.Program, Problem] {
   let mut jobs = roots
-  if jobs.len() > 4096 {
+  if jobs.len() > mono.MAX_INSTANCES {
     return Err(hir.reject(ir.synthetic(), "instance limit"))
   }
   let mut functions: Array[ir.Function] = []
