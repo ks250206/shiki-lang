@@ -302,12 +302,13 @@ impl Run {
                     }
                     Kind::Read => {
                         self.apply(f, &mut slots, &s.args)?;
+                        // Every read can fail, as in `verify_plan`.
                         // Borrowing the inputs does not imply a scalar result.
                         // Intrinsics such as dense.filled produce a new owner.
-                        if frame.values[&s.result].mode(false) == PassMode::Immediate {
-                            Some(vec![])
-                        } else if self.choose() {
+                        if self.choose() {
                             None
+                        } else if frame.values[&s.result].mode(false) == PassMode::Immediate {
+                            Some(vec![])
                         } else {
                             Some(vec![(self.heap.alloc(vec![], &mut self.trace), true)])
                         }

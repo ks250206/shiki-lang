@@ -19,7 +19,7 @@
 use super::*;
 use crate::ir::{
     AdtId, EffectOpId, IrTy, Operation, Program, ValueId,
-    core::{BasicBlock, Exit, Function, Instruction, Op},
+    core::{BasicBlock, Edge, Exit, Function, Instruction, Op},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -167,22 +167,53 @@ struct Route {
     consumers: BTreeMap<usize, usize>,
 }
 
-struct Pass<'a> {
+/// Block edges in exit order. A return or a trap has none.
+fn successors(b: &BasicBlock) -> Vec<&Edge> {
+    match b.terminator.as_ref().map(|t| &t.kind) {
+        Some(Exit::Jump(e) | Exit::TailJump(e)) => vec![e],
+        Some(Exit::Branch { then_, else_, .. }) => vec![then_, else_],
+        Some(Exit::Switch { cases, default, .. }) => {
+            cases.iter().map(|c| &c.edge).chain(default).collect()
+        }
+        _ => vec![],
+    }
+}
+
+/// The sizes of the owners in one Core function. The planner and the verifier
+/// share this, so a token never gets a size that only its type allows.
+struct Sizes<'a> {
     shapes: &'a Shapes<'a>,
     f: &'a Function,
-    frame: &'a mut Frame,
     types: BTreeMap<ValueId, &'a IrTy>,
     /// One entry per incoming edge. `None` is an unwind edge.
     preds: Vec<Vec<Option<usize>>>,
 }
 
-impl Pass<'_> {
+impl<'a> Sizes<'a> {
+    fn new(shapes: &'a Shapes<'a>, f: &'a Function) -> Self {
+        let mut preds = vec![vec![]; f.blocks.len()];
+        for (i, b) in f.blocks.iter().enumerate() {
+            for e in successors(b) {
+                preds[e.target.0].push(Some(i));
+            }
+            if let Some(h) = b.unwind {
+                preds[h.0].push(None);
+            }
+        }
+        Self {
+            shapes,
+            f,
+            types: types(f),
+            preds,
+        }
+    }
+
     /// Field count of `v` in block `b`: fixed for a record, else decided by
     /// the switch edge which every path to `b` took.
-    fn known(&self, v: ValueId, mut b: usize) -> Option<usize> {
+    fn known(&self, frame: &Frame, v: ValueId, mut b: usize) -> Option<usize> {
         let id = self
             .shapes
-            .eligible(self.types.get(&v)?, self.frame.values.get(&v))?;
+            .eligible(self.types.get(&v)?, frame.values.get(&v))?;
         if let Some(n) = self.shapes.arity(id, None) {
             return Some(n);
         }
@@ -200,10 +231,18 @@ impl Pass<'_> {
         }
         None
     }
+}
 
+struct Pass<'a> {
+    sizes: Sizes<'a>,
+    frame: &'a mut Frame,
+}
+
+impl Pass<'_> {
     /// Follow the token from step `from` of `start`. It enters a block only
     /// if every incoming edge holds it, so it never enters a loop header.
     fn route(&self, token: Token, start: usize, from: usize, entry: bool) -> Option<Route> {
+        let shapes = self.sizes.shapes;
         let mut order = vec![];
         let mut through = BTreeSet::new();
         let mut consumers = BTreeMap::new();
@@ -214,15 +253,15 @@ impl Pass<'_> {
             if order.len() > REGION {
                 return None;
             }
-            let steps = self.f.blocks[b]
+            let steps = self.sizes.f.blocks[b]
                 .instructions
                 .iter()
                 .zip(&self.frame.blocks[b].steps);
             let end = steps.enumerate().skip(from).find_map(|(i, (inst, step))| {
-                if suspends(&self.shapes.program.operations, &inst.op) {
+                if suspends(&shapes.program.operations, &inst.op) {
                     Some(None)
                 } else if step.consume.is_none()
-                    && self.shapes.constructor(inst, self.frame) == Some(token.fields)
+                    && shapes.constructor(inst, self.frame) == Some(token.fields)
                 {
                     Some(Some(i))
                 } else {
@@ -240,7 +279,7 @@ impl Pass<'_> {
                         if let Destination::Block(s) = e.target {
                             let n = arrived.entry(s.0).or_default();
                             *n += 1;
-                            if *n == self.preds[s.0].len() && s.0 != start {
+                            if *n == self.sizes.preds[s.0].len() && s.0 != start {
                                 work.push((s.0, 0));
                             }
                         }
@@ -300,9 +339,10 @@ impl Pass<'_> {
         for i in 0..self.frame.blocks[b].steps.len() {
             let block = &self.frame.blocks[b];
             let step = &block.steps[i];
-            let (true, Op::Field(v, _)) =
-                (step.last_projection, &self.f.blocks[b].instructions[i].op)
-            else {
+            let (true, Op::Field(v, _)) = (
+                step.last_projection,
+                &self.sizes.f.blocks[b].instructions[i].op,
+            ) else {
                 continue;
             };
             let v = *v;
@@ -313,7 +353,7 @@ impl Pass<'_> {
             {
                 continue;
             }
-            let Some(fields) = self.known(v, b) else {
+            let Some(fields) = self.sizes.known(self.frame, v, b) else {
                 continue;
             };
             let token = Token { slot: v, fields };
@@ -331,7 +371,7 @@ impl Pass<'_> {
             let Destination::Block(target) = e.target else {
                 continue;
             };
-            if self.preds[target.0].len() != 1 {
+            if self.sizes.preds[target.0].len() != 1 {
                 continue;
             }
             let selector = block.selector;
@@ -355,7 +395,7 @@ impl Pass<'_> {
             // then the child which this switch destructures.
             dying.sort_by_key(|v| (Some(*v) == selector, *v));
             for v in dying {
-                let Some(fields) = self.known(v, target.0) else {
+                let Some(fields) = self.sizes.known(self.frame, v, target.0) else {
                     continue;
                 };
                 let token = Token { slot: v, fields };
@@ -380,22 +420,8 @@ pub fn plan_reuse(program: &Verified<'_>, plan: &mut Plan) {
         if !frame.rc_elision || frame.declaration || !f.blocks.iter().any(constructs) {
             continue;
         }
-        let mut preds = vec![vec![]; frame.blocks.len()];
-        for (i, b) in frame.blocks.iter().enumerate() {
-            for e in &b.exits {
-                if let Destination::Block(t) = e.target {
-                    preds[t.0].push(Some(i));
-                }
-            }
-            if let Some(h) = b.unwind {
-                preds[h.0].push(None);
-            }
-        }
         let mut pass = Pass {
-            shapes: &shapes,
-            f,
-            types: types(f),
-            preds,
+            sizes: Sizes::new(&shapes, f),
             frame,
         };
         for b in 0..f.blocks.len() {
@@ -462,14 +488,26 @@ pub(super) fn verify_tokens(frame: &Frame) -> Check {
         {
             return Err("read of a reuse token");
         }
-        // One failure edge per block, after any of its steps.
-        if b.abandon.len() != dead.len() || b.abandon.iter().any(|v| !dead.contains(v)) {
+        // One failure edge per block, after any of its steps. Equal lengths
+        // alone would accept `[a, a]` for `{a, b}`, which leaks `b`.
+        let unwound: BTreeSet<_> = b.abandon.iter().copied().collect();
+        if unwound.len() != b.abandon.len() || unwound != dead {
             return Err("reuse token on unwind");
         }
         for e in &b.exits {
             let mut out = held.clone();
             if e.operands.iter().any(|v| dead.contains(v)) {
                 return Err("read of a reuse token");
+            }
+            // An edge frees its abandoned tokens before it acquires others, so
+            // it can only abandon what the block held.
+            if e.acquire.iter().any(|t| e.abandon.contains(&t.slot)) {
+                return Err("reuse token acquired and abandoned");
+            }
+            for v in &e.abandon {
+                if out.remove(v).is_none() {
+                    return Err("duplicate reuse abandon");
+                }
             }
             for t in &e.acquire {
                 if dead.contains(&t.slot)
@@ -478,11 +516,6 @@ pub(super) fn verify_tokens(frame: &Frame) -> Check {
                     || out.insert(t.slot, t.fields).is_some()
                 {
                     return Err("reuse of a live owner");
-                }
-            }
-            for v in &e.abandon {
-                if out.remove(v).is_none() {
-                    return Err("duplicate reuse abandon");
                 }
             }
             let target = match e.target {
@@ -497,7 +530,7 @@ pub(super) fn verify_tokens(frame: &Frame) -> Check {
     Ok(())
 }
 
-/// Recheck the Core side: layouts, sizes and suspension points.
+/// Recheck the Core side: control flow, layouts, sizes and suspension points.
 pub(super) fn verify_shapes(program: &Verified<'_>, plan: &Plan) -> Check {
     let used = |f: &Frame| {
         f.blocks.iter().any(|b| {
@@ -516,17 +549,25 @@ pub(super) fn verify_shapes(program: &Verified<'_>, plan: &Plan) -> Check {
         if !used(frame) {
             continue;
         }
-        let types = types(f);
-        let donor = |t: &Token| {
-            let id = types
-                .get(&t.slot)
-                .and_then(|ty| shapes.eligible(ty, frame.values.get(&t.slot)));
-            id.is_some_and(|id| match &program.adts[id.0].shape {
-                Shape::Record(fields) => fields.len() == t.fields,
-                Shape::Enum(cases) => cases.iter().any(|(_, f)| f.len() == t.fields),
-            })
+        // `verify_tokens` followed the edges of the plan. Emission follows Core.
+        let same = |block: &BasicBlock, b: &Block| {
+            let plan = b.exits.iter().filter_map(|e| match e.target {
+                Destination::Block(t) => Some(t),
+                _ => None,
+            });
+            block.instructions.len() == b.steps.len()
+                && block.unwind == b.unwind
+                && successors(block).iter().map(|e| e.target).eq(plan)
         };
-        for (block, b) in f.blocks.iter().zip(&frame.blocks) {
+        if f.blocks.len() != frame.blocks.len()
+            || !f.blocks.iter().zip(&frame.blocks).all(|(c, b)| same(c, b))
+        {
+            return Err("reuse control flow");
+        }
+        let sizes = Sizes::new(&shapes, f);
+        // The exact size of the selected variant, never that of a sibling.
+        let donor = |t: &Token, b: usize| sizes.known(frame, t.slot, b) == Some(t.fields);
+        for (k, (block, b)) in f.blocks.iter().zip(&frame.blocks).enumerate() {
             let mut held: BTreeMap<_, _> = b.tokens.iter().map(|t| (t.slot, t.fields)).collect();
             for (i, s) in block.instructions.iter().zip(&b.steps) {
                 if !held.is_empty() && suspends(&program.operations, &i.op) {
@@ -538,14 +579,25 @@ pub(super) fn verify_shapes(program: &Verified<'_>, plan: &Plan) -> Check {
                     return Err("incompatible reuse");
                 }
                 if let Some(t) = &s.acquire {
-                    if !matches!(i.op, Op::Field(..)) || !donor(t) {
+                    if !matches!(i.op, Op::Field(v, _) if v == t.slot) || !donor(t, k) {
                         return Err("incompatible reuse");
                     }
                     held.insert(t.slot, t.fields);
                 }
             }
-            if !b.exits.iter().flat_map(|e| &e.acquire).all(donor) {
-                return Err("incompatible reuse");
+            let selector = match block.terminator.as_ref().map(|t| &t.kind) {
+                Some(Exit::Switch { value, .. }) => Some(*value),
+                _ => None,
+            };
+            for (core, e) in successors(block).into_iter().zip(&b.exits) {
+                let target = core.target.0;
+                // The runtime moves this many fields out of the selector.
+                let payload = f.blocks[target].params.len() - core.args.len();
+                for t in &e.acquire {
+                    if !donor(t, target) || Some(t.slot) == selector && t.fields != payload {
+                        return Err("incompatible reuse");
+                    }
+                }
             }
         }
     }

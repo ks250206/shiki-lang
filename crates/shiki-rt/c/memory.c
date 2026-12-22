@@ -411,12 +411,19 @@ static void detach(Frame *f, Slot *src, size_t n) {
   spend(src);
 }
 // Consume a token after every fallible check of the constructor. An empty
-// token, from a shared or incompatible owner, allocates.
+// token, from a shared or incompatible owner, allocates. The plan verifier
+// excludes every other mismatch, but the caller writes `n` fields, so release
+// builds check it too: free a token of another layout, and leave anything
+// that is not a token to its own release.
 static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
-  if (!token->owner) return allocate_fixed(f, n);
-  assert(token->kind == SPENT);
-  Header *h = take(token).owner;
-  assert(unique(h) && !h->len && h->capacity == n);
+  Header *h = token->owner;
+  if (!h || token->kind != SPENT) return allocate_fixed(f, n);
+  if (!unique(h) || h->len || h->capacity != n || h->layout != PAYLOAD_INLINE ||
+      h->stride != sizeof(Slot) || h->fields != ((FixedObject *)h)->slots) {
+    release(f, token);
+    return allocate_fixed(f, n);
+  }
+  take(token);
   *h = (Header){.strong = 1, .layout = PAYLOAD_INLINE, .capacity = n,
                 .stride = sizeof(Slot), .fields = ((FixedObject *)h)->slots};
   if (f->counts) ++f->counts->reuse_hit_count;

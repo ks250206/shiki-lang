@@ -537,7 +537,9 @@ static U reuse_edge(Frame *f, const Site *s, size_t payload) {
     detach(f, &r[token[2 * i]], token[2 * i + 1]);
   if (moved) {
     Slot *v = &r[s->ids[0]];
-    if (claim(f, v, payload)) {
+    // The target trusts the size in the token, so it must match the payload.
+    int exact = token[2 * pairs - 1] == payload;
+    if (claim(f, v, exact ? payload : SIZE_MAX)) {
       for (size_t i = 0; i < payload; i++) tmp[i] = take(&v->owner->fields[i]);
       spend(v);
     } else {

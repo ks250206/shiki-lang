@@ -334,6 +334,8 @@ fn reuse_tokens_are_consumed_or_freed_once() {
         &["-DSHIKI_PARALLEL"],
         &[],
     );
+    // As generated programs are built: no runtime assert is left.
+    c_harness("tests/reuse.c", "reuse-ndebug", &["-O3", "-DNDEBUG"], &[]);
 }
 
 /// Only an owner whose other references are gone on every thread is reused.
@@ -351,6 +353,8 @@ fn reuse_tokens_under_thread_sanitizers() {
     .concat();
     let tsan = [&common[..], &["-fsanitize=thread"]].concat();
     c_harness("tests/reuse.c", "reuse-parallel-asan", &asan, &[]);
+    let ndebug = [&asan[..], &["-DNDEBUG"]].concat();
+    c_harness("tests/reuse.c", "reuse-ndebug-asan", &ndebug, &[]);
     c_harness(
         "tests/reuse.c",
         "reuse-parallel-tsan",

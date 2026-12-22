@@ -5,7 +5,7 @@
 use shiki_interpreter::{
     check, ir,
     native_abi::{self as abi},
-    native_codegen::jit::Counts,
+    native_codegen::{self, jit::Counts},
 };
 use shiki_syntax::parse;
 use std::process::Command;
@@ -601,4 +601,161 @@ fn main() {}"#;
         },
         "incompatible reuse",
     );
+}
+
+/// Plans that only a broken planner could produce. Each one is consistent
+/// except for the forged part, so nothing else can reject it first.
+fn forge(src: &str, change: impl Fn(&mut Vec<abi::Block>), message: &str) {
+    let core = core(src);
+    let verified = ir::verify(&core).unwrap();
+    let mut plan = abi::lower(&verified).unwrap();
+    abi::plan_reuse(&verified, &mut plan);
+    abi::verify_repr_plan(&verified, &plan, true).unwrap();
+    let f = core
+        .functions
+        .iter()
+        .position(|f| f.signature.item.name.ends_with("forged"))
+        .unwrap();
+    change(&mut plan.functions[f].blocks);
+    assert_eq!(
+        abi::verify_repr_plan(&verified, &plan, true),
+        Err(message),
+        "{src}"
+    );
+}
+
+/// The switch edge into the block of variant `case`: (block, exit, target).
+fn case_edge(blocks: &[abi::Block], case: usize) -> (usize, usize, usize) {
+    let b = blocks.iter().position(|b| b.selector.is_some()).unwrap();
+    let abi::Destination::Block(target) = blocks[b].exits[case].target else {
+        panic!("switch target")
+    };
+    (b, case, target.0)
+}
+
+/// `One` has room for one field. Claiming two, which is the size of the
+/// other variant, would let `Two(x, x)` write past the end of it.
+#[test]
+fn a_token_has_the_size_of_the_selected_variant() {
+    let src = "enum E { One(String), Two(String, String) }
+fn forged(e: E) -> E { match e { One(x) => Two(x, x), Two(x, y) => One(y) } }
+fn main() {}";
+    // Each arm builds the size of the other variant: no reuse is planned.
+    assert_eq!(sites(&plan(src)), (0, 0));
+    for (case, fields) in [(0, 2), (1, 1)] {
+        forge(
+            src,
+            |blocks| {
+                let (b, k, mut target) = case_edge(blocks, case);
+                let slot = blocks[b].selector.unwrap();
+                let token = abi::Token { slot, fields };
+                blocks[b].exits[k].acquire.push(token);
+                // Carry the token to the constructor of this arm.
+                loop {
+                    let arm = &mut blocks[target];
+                    arm.tokens.push(token);
+                    arm.abandon.push(slot);
+                    let mut steps = arm.steps.iter_mut();
+                    if let Some(s) = steps.find(|s| s.kind == abi::Kind::Allocate) {
+                        s.consume = Some(slot);
+                        break;
+                    }
+                    let abi::Destination::Block(next) = arm.exits[0].target else {
+                        panic!("no constructor")
+                    };
+                    target = next.0;
+                }
+            },
+            "incompatible reuse",
+        );
+    }
+}
+
+/// The payload of `x` would be read from storage which the same edge frees.
+#[test]
+fn one_edge_cannot_acquire_and_abandon_a_token() {
+    forge(
+        "enum E { One(String), Two(String, String) }
+fn forged(e: E) -> String { match e { One(x) => x, Two(x, _) => x } }
+fn main() {}",
+        |blocks| {
+            let (b, k, _) = case_edge(blocks, 0);
+            let slot = blocks[b].selector.unwrap();
+            let edge = &mut blocks[b].exits[k];
+            edge.acquire.push(abi::Token { slot, fields: 1 });
+            edge.abandon.push(slot);
+        },
+        "reuse token acquired and abandoned",
+    );
+}
+
+/// `[a, a]` has the length of `{a, b}` and only valid members, but leaks `b`.
+#[test]
+fn the_unwind_list_is_an_exact_set() {
+    let src = "enum T { L, N(T, T) }
+fn forged(t: T) -> T { match t { N(N(a, b), c) => N(a, N(b, c)), x => x } }
+fn main() {}";
+    for third in [false, true] {
+        forge(
+            src,
+            |blocks| {
+                let b = blocks.iter_mut().find(|b| b.abandon.len() == 2).unwrap();
+                if third {
+                    b.abandon.push(b.abandon[0]);
+                } else {
+                    b.abandon[1] = b.abandon[0];
+                }
+            },
+            "reuse token on unwind",
+        );
+    }
+}
+
+/// The AOT bridge follows the switches of the producer. Without RC elision no
+/// owner is known to be dead, so `rc-elision` also stops reuse. The compiler
+/// itself has a fixed policy.
+#[test]
+fn the_bridge_disables_reuse_with_rc_elision() {
+    const KEY: &str = "SHIKI_REUSE_BRIDGE";
+    if let Ok(path) = std::env::var(KEY) {
+        let mut core = core(
+            "enum L { E, C(Int, L) }
+fn step(l: L) -> L { match l { C(x, t) => C(x + 1, step(t)), E => E } }
+fn main() {
+  let n = match step(step(C(1, C(2, E)))) { C(x, _) => x, E => 0 }
+  assert n == 3
+}",
+        );
+        // One Core for every variant: only emission may differ.
+        let config = ir::opt::OptConfig::all();
+        let (verified, _) = ir::opt::verify_aot_counted(&mut core, &config).unwrap();
+        for bootstrap in [false, true] {
+            let mut clif = String::new();
+            let data = |_: &[_], _: &[_]| Ok(vec![0; 16]);
+            native_codegen::bridge_object(&verified, data, Some(&mut clif), bootstrap, false)
+                .unwrap();
+            std::fs::write(format!("{path}-{bootstrap}"), clif).unwrap();
+        }
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("shiki-reuse-bridge-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let [none, reuse, rc, both] =
+        ["none", "reuse", "rc-elision", "rc-elision,reuse"].map(|disable| {
+            let path = dir.join(disable);
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "the_bridge_disables_reuse_with_rc_elision"])
+                .env(KEY, &path)
+                .env("SHIKI_OPT_DISABLE", disable)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{disable}: {out:?}");
+            ["false", "true"]
+                .map(|b| std::fs::read_to_string(format!("{}-{b}", path.display())).unwrap())
+        });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_ne!(none[0], reuse[0]);
+    assert_ne!(reuse[0], rc[0]);
+    assert!(rc[0] == both[0], "reuse ran without RC elision");
+    assert!([&reuse, &rc, &both].iter().all(|v| v[1] == none[1]));
 }

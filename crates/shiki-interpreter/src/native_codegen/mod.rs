@@ -148,6 +148,17 @@ impl Policy {
             bce: config.is_enabled(ir::opt::OptPass::BoundsCheckElim),
         }
     }
+
+    /// The compiler and a deterministic capture have a fixed policy. For any
+    /// other program the producer verified the Core with `SHIKI_OPT_DISABLE`,
+    /// so emission follows the same switches.
+    fn bridge(fixed: bool) -> Result<Self, Error> {
+        if fixed {
+            Ok(Self::of(&ir::opt::OptConfig::default()))
+        } else {
+            ambient()
+        }
+    }
 }
 
 fn ambient() -> Result<Policy, Error> {
@@ -1159,17 +1170,9 @@ fn bridge_object_with_isa(
     capture: bool,
     isa: OwnedTargetIsa,
 ) -> Result<Vec<u8>, Error> {
-    // The verified Core bridge has a fixed policy independent of the producer.
+    // The representation is fixed: it does not depend on the producer.
     let config = NativeOptConfig::default();
-    let mut policy = Policy::of(&ir::opt::OptConfig::default());
-    // The producer verified this Core with SHIKI_OPT_DISABLE unless it built
-    // the compiler or a deterministic capture. Keep `bce` and `reuse`
-    // switchable there.
-    if !(bootstrap || capture) {
-        let ambient = ambient()?;
-        policy.bce = ambient.bce;
-        policy.reuse = ambient.reuse;
-    }
+    let policy = Policy::bridge(bootstrap || capture)?;
     // The dense dot product does not enable ADR 0285's opt-in checked
     // integer reduction. Compiler bootstrap retains its original policy.
     let mode = if bootstrap {
