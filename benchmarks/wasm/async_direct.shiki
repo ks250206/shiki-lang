@@ -1,0 +1,12 @@
+// Async calls that never suspend. Direct code can run these before #638.
+async fn step(n: Int) -> Int effects { Async } { n * 3 % 1009 }
+
+async fn sum(count: Int) -> Int effects { Async } {
+  let mut total = 0
+  for i in 0..<count { total += await step(i) }
+  total
+}
+
+async fn work() -> Int effects { Async } { await sum(200000) }
+
+async fn main() effects { Async, Console } { println(await work()) }

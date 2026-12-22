@@ -1,0 +1,66 @@
+// Recursive enums, structs and pattern matching: build an expression tree,
+// simplify it into a new one and evaluate both.
+enum Expr {
+  Const(Int),
+  Var,
+  Add(Expr, Expr),
+  Mul(Expr, Expr),
+}
+
+struct Totals { nodes: Int, value: Int }
+
+fn build(depth: Int, seed: Int) -> Expr {
+  if depth == 0 {
+    return if seed % 3 == 0 { Expr.Var } else { Expr.Const(seed % 3 - 1) }
+  }
+  let left = build(depth - 1, seed * 2)
+  let right = build(depth - 1, seed * 2 + 1)
+  if seed % 2 == 0 { Expr.Add(left, right) } else { Expr.Mul(left, right) }
+}
+
+fn simplify(e: Expr) -> Expr {
+  match e {
+    Expr.Add(a, b) => match (simplify(a), simplify(b)) {
+      (Expr.Const(0), y) => y,
+      (x, Expr.Const(0)) => x,
+      (Expr.Const(m), Expr.Const(n)) => Expr.Const(m + n),
+      (x, y) => Expr.Add(x, y),
+    },
+    Expr.Mul(a, b) => match (simplify(a), simplify(b)) {
+      (Expr.Const(0), _) => Expr.Const(0),
+      (_, Expr.Const(0)) => Expr.Const(0),
+      (Expr.Const(1), y) => y,
+      (x, Expr.Const(1)) => x,
+      (x, y) => Expr.Mul(x, y),
+    },
+    leaf => leaf,
+  }
+}
+
+fn measure(e: Expr, x: Int) -> Totals {
+  match e {
+    Expr.Const(n) => Totals { nodes: 1, value: n },
+    Expr.Var => Totals { nodes: 1, value: x },
+    Expr.Add(a, b) => {
+      let l = measure(a, x)
+      let r = measure(b, x)
+      Totals { nodes: l.nodes + r.nodes + 1, value: (l.value + r.value) % 1009 }
+    },
+    Expr.Mul(a, b) => {
+      let l = measure(a, x)
+      let r = measure(b, x)
+      Totals { nodes: l.nodes + r.nodes + 1, value: l.value * r.value % 1009 }
+    },
+  }
+}
+
+fn work() -> Int {
+  let tree = build(12, 2)
+  let small = simplify(tree)
+  let a = measure(tree, 7)
+  let b = measure(small, 7)
+  assert a.value == b.value
+  a.nodes * 10000 + b.nodes + a.value
+}
+
+fn main() effects { Console } { println(work()) }

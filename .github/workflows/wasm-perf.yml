@@ -1,0 +1,70 @@
+name: Wasm timing
+# Times are recorded here and never decide a pull request. The size, route and
+# output checks run in ci.yml. See benchmarks/wasm/README.md.
+on:
+  schedule:
+    - cron: '17 18 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: wasm-perf
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Find the packaged CLI of the last successful main run
+        id: ci
+        run: |
+          gh run list --workflow ci.yml --branch main --event push --status success --limit 1 \
+            --json databaseId,headSha --jq '.[0] | "run=\(.databaseId)\nsha=\(.headSha)"' >> "$GITHUB_OUTPUT"
+      # The scripts, the budgets and the JavaScript host have to match that CLI.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.ci.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install Wasmtime
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/wasmtime-v51.0.0-x86_64-linux.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasmtime-v51.0.0-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Get the previous report if there is one
+        run: |
+          previous=$(gh run list --workflow wasm-perf.yml --branch main --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -z "$previous" ]] || ! gh run download "$previous" --name shiki-wasm-perf --dir "$RUNNER_TEMP/previous"; then
+            echo "::notice::No previous report. Recording measurements only."
+          fi
+      - name: Measure
+        run: |
+          gh run download "${{ steps.ci.outputs.run }}" --name shiki-cli-x86_64-unknown-linux-gnu --dir "$RUNNER_TEMP/package"
+          unzip -q "$RUNNER_TEMP"/package/*.zip -d "$RUNNER_TEMP/dist"
+          cli=$(find "$RUNNER_TEMP/dist" -type f -name shiki)
+          compare=()
+          if [[ -f "$RUNNER_TEMP/previous/wasm-perf.json" ]]; then
+            compare=(--compare "$RUNNER_TEMP/previous/wasm-perf.json")
+          fi
+          mkdir -p target/wasm-perf
+          python3 -B scripts/bench_wasm.py --cli "$cli" "${compare[@]}" \
+            --json target/wasm-perf/wasm-perf.json --markdown target/wasm-perf/wasm-perf.md
+          cat target/wasm-perf/wasm-perf.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-wasm-perf
+          path: target/wasm-perf
+          if-no-files-found: ignore
+          retention-days: 90

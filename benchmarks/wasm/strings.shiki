@@ -1,0 +1,14 @@
+// Build text, then scan, split and compare it. Includes multi-byte characters.
+fn work() -> Int {
+  let mut text = ""
+  for i in 0..<400 { text = text + "row-" + i.to_string() + ",雪;" }
+  let mut total = 0
+  for part in text.split(";") {
+    if part.contains("9") { total += part.len() }
+    if part.starts_with("row-1") { total += 1 }
+  }
+  for c in text.chars() { if c == '雪' { total += 3 } }
+  total + text.len()
+}
+
+fn main() effects { Console } { println(work()) }

@@ -1,0 +1,9 @@
+// A request handler. Preview 2 serves it as a wasi:http proxy component.
+import std.http
+
+pub fn handle(req: http.Request) -> http.Response {
+  if req.method == "GET" {
+    return http.text(200, "Hello, " + req.path).unwrap_or(http.empty(500))
+  }
+  http.Response { status: 201, headers: [("x-method", req.method)], body: req.body }
+}
