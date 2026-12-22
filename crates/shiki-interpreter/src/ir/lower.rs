@@ -3352,6 +3352,13 @@ impl<'a> Builder<'a, '_> {
         for a in args {
             operands.push(self.expr(a, scope)?);
         }
+        // The checker accepts a String or a Char as the fill.
+        if name.starts_with("pad_")
+            && let Some(fill) = operands.pop_if(|x| x.ty == IrTy::Char)
+        {
+            let text = H::Intrinsic(N::ValueText, vec![fill]);
+            operands.push(self.made(span, IrTy::String, text));
+        }
         self.prelude_call(span, id, operands, scope).map(Ok)
     }
 

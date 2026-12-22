@@ -1,0 +1,130 @@
+module driver
+
+// Issue #656. The checker reads a builtin method's type from
+// compiler/signatures.shiki, and lowering calls a function of
+// ir/prelude.shiki. Report every pair that disagrees. PRELUDE is appended by
+// selfhost_core_verify.rs.
+
+import infer
+import ir
+import lower
+import resolve
+import types
+import types.{Ty, Row}
+
+// Signatures which infer.shiki gives a method besides its table entry.
+fn extra() -> Array[(String, String, String)] {
+  [
+    ("collect", "Iterator[Option[T]]", "fn() -> Option[Array[T]]"),
+    ("collect", "Iterator[Result[T, E]]", "fn() -> Result[Array[T], E]"),
+    ("flat_map", "Iterator[T]", "fn(fn(T) -> Array[U]) -> Iterator[U]"),
+    ("flat_map", "Iterator[T]", "fn(fn(T) -> Iterator[U]) -> Iterator[U]"),
+  ]
+}
+
+// The builtin head that a struct of the prelude stands for.
+fn head(t: Ty) -> String {
+  match t {
+    Ty.TyNamed(name, _) => match name {
+      "<prelude>.WgIter" => "Iterator",
+      "<prelude>.WgKeyHeap" => "BinaryHeap",
+      _ if name.starts_with("<prelude>.Wg") => name[12..<name.len()],
+      _ => name,
+    },
+    _ => types.head(t),
+  }
+}
+
+fn same(p: Ty, s: Ty, bound: Map[String, Ty]) -> Option[Map[String, Ty]] {
+  if let Ty.TyParam(n) = p {
+    return match bound.get(n) {
+      Some(t) => if t == s { Some(bound) } else { None },
+      None => Some(bound.insert(n, s)),
+    }
+  }
+  if let (Ty.TyFn(ps, pr, pe), Ty.TyFn(ss, sr, se)) = (p, s) {
+    if ps.len() != ss.len() || pe.tail.is_some() != se.tail.is_some() || pe.labels.len() != se.labels.len() {
+      return None
+    }
+    let mut env = bound
+    for i in 0..<ps.len() { env = same(ps[i], ss[i], env)? }
+    return same(pr, sr, env)
+  }
+  let a = types.parts(p)
+  let b = types.parts(s)
+  if head(p) != head(s) || a.len() != b.len() || a.is_empty() && p != s && !types.show(p).starts_with("<prelude>.") {
+    return None
+  }
+  let mut env = bound
+  for i in 0..<a.len() { env = same(a[i], b[i], env)? }
+  Some(env)
+}
+
+fn prelude_type(f: resolve.FnSig) -> Ty {
+  // `WgOr[T]` traps in the caller.
+  let result = match f.result { Ty.TyNamed("<prelude>.WgOr", args) => args[0], t => t }
+  Ty.TyFn(f.params, result, f.row)
+}
+
+fn main() effects { Console } {
+  let source = PRELUDE
+  let modules = match resolve.load([("@", "fn main() {}\n"), ("<prelude>", source)]) {
+    Ok(ms) => ms,
+    Err(d) => {
+      println("! " + d.message)
+      return
+    },
+  }
+  let g = match resolve.globals(modules) {
+    Ok(g) => g,
+    Err(d) => {
+      println("! " + d.message)
+      return
+    },
+  }
+  let mut methods: Array[(String, Ty, Ty)] = []
+  for (name, entries) in g.builtins.entries() {
+    for b in entries { methods = methods.push((name, b.receiver, b.signature)) }
+  }
+  for (name, receiver, signature) in extra() { methods = methods.push((name, types.parse(receiver), types.parse(signature))) }
+  let mut checked = 0
+  for (name, receiver, signature) in methods {
+    let label = types.show(receiver) + "." + name
+    let (ps, result, row) = match infer.eager_signature(receiver, name, signature) {
+      Ty.TyFn(ps, r, row) => (ps, r, row),
+      _ => {
+        println("! " + label + " is not a function")
+        continue
+      },
+    }
+    let base = lower.prelude_method(receiver, name)
+    let args = [receiver].concat(ps)
+    let target = lower.overload(base, args, result)
+    match g.functions.get("<prelude>." + target) {
+      Some(f) => {
+        checked += 1
+        let wanted = Ty.TyFn(args, result, row)
+        if same(prelude_type(f), wanted, Map.new()).is_none() { println("mismatch " + label + ": " + types.show(wanted) + ", " + target + ": " + types.show(prelude_type(f))) }
+      },
+      None => if base != target { println("missing " + target) },
+    }
+    // A method of a scalar can also be an intrinsic of the same name. The
+    // narrowing conversions have an arm of their own in lower.shiki.
+    let intrinsic = types.show(receiver).to_lower() + "." + name
+    if let Some((params, _, _)) = ir.intrinsic(intrinsic) {
+      let direct = match result {
+        Ty.TyInt => lower.yields(intrinsic, ir.Ty.Int),
+        Ty.TyF64 => lower.yields(intrinsic, ir.Ty.F64),
+        Ty.TyBool => lower.yields(intrinsic, ir.Ty.Bool),
+        Ty.TyString => lower.yields(intrinsic, ir.Ty.String),
+        Ty.TyChar => lower.yields(intrinsic, ir.Ty.Char),
+        _ => lower.yields(intrinsic, ir.Ty.Unit),
+      }
+      if direct {
+        checked += 1
+        if params.len() != args.len() { println("mismatch " + label + ": intrinsic arity") }
+      } else if !["to_f32", "to_f16", "to_bf16"].contains(name) && !g.functions.contains_key("<prelude>." + base) { println("partial " + label + ": intrinsic " + intrinsic + " returns another type, and " + base + " is missing") }
+    }
+  }
+  println("checked " + checked.to_string())
+}

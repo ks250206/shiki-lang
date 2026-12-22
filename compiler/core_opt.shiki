@@ -738,9 +738,20 @@ pub fn disabled(spec: String) -> Result[Set[String], resolve.Problem] {
   Ok(skip)
 }
 
+// Only a compiler bug makes invalid Core. Report it at the source of the
+// rejected value, or of its function when the value was generated.
+pub fn broken(p: Program, v: verify.Violation) -> resolve.Problem {
+  let mut at = v.span
+  if let Some(i) = v.function {
+    if ir.is_synthetic(at) && i < p.functions.len() { at = p.functions[i].signature.item.span }
+  }
+  let loc = if ir.is_synthetic(at) { resolve.Loc { file: 0, start: 0, end: 0 } } else { resolve.Loc { file: at.file, start: at.start, end: at.end } }
+  resolve.problem("SHK-B001", loc, "internal compiler error: invalid Core was generated for this code; this is a bug in the compiler, not in the program")
+}
+
 fn certify(p: Program) -> Result[Unit, resolve.Problem] {
   let errors = verify.verify(p)
-  if errors.is_empty() { Ok(()) } else { Err(invalid("Core optimization: " + verify.violation_text(errors[0]))) }
+  if errors.is_empty() { Ok(()) } else { Err(broken(p, errors[0])) }
 }
 
 pub fn optimize(input: Program, spec: String) -> Result[Program, resolve.Problem] {

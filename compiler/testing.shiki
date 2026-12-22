@@ -16,6 +16,7 @@ import link
 import lower
 import parser
 import resolve
+import sourcemap
 import wire_json as serde
 import wire_json.{Value}
 
@@ -30,8 +31,6 @@ fn harness(program: ir.Program, file: Int, start: Int) -> ir.Program {
   }
   ir.Program { functions, ..program }
 }
-
-fn problem(d: resolve.Problem) -> String { d.code + " " + resolve.key(d.at) + " " + d.message }
 
 fn failure_json(name: String, status: Int, stderr: String) -> String {
   let diagnostic = serde.parse_json(stderr).unwrap_or(Value.Null)
@@ -103,8 +102,8 @@ pub fn wasi_bench(sources: Array[(String, String)], files: Array[(String, String
 
 // CPU and GPU run the same reachable Core harness. Only the GPU accepts
 // device-specific rewrites. Keep guest output out of the sample protocol.
-pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, targets: String) -> Result[Unit, String] effects { Async, Process, FileSystem, Console } {
-  let p = hir.package(checked, false).map_err(problem)?
+pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, targets: String, entry: String) -> Result[Unit, String] effects { Async, Process, FileSystem, Console } {
+  let p = hir.package(checked, false).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
   let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
   let cases = p.functions.iter().filter(fn(f: resolve.FnSig) { f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" }) }).collect()
   let mut rows: Array[String] = []
@@ -114,9 +113,9 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
       let id = f.function.signature.name
       let name = if cases.is_empty() || (primary != "" && f.home == 1) { id.text } else { f.name }
       if !name.contains(pattern.unwrap_or("")) { continue }
-      let body = lower.reachable(hir.Package { functions, ..p }, f.name).map_err(problem)?
+      let body = lower.reachable(hir.Package { functions, ..p }, f.name).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
       let program = harness(body, f.decl.file, id.span.start)
-      let program = if target == "gpu" { core_opt.gpu(program, disabled).map_err(problem)? } else { program }
+      let program = if target == "gpu" { core_opt.gpu(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })? } else { program }
       let request = core_bin.request(program, files, false)
       let output = await Process.spawn("\0core-bench", [request, target, warmup.to_string(), iterations.to_string(), json.to_string()], "", [], "")?
       if output.code != 0 {
@@ -132,14 +131,14 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
   Ok(())
 }
 
-pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, trace_files: Array[(String, String)]) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
   let p = match hir.package(checked, false) {
     Ok(value) => value,
     Err(d) => {
       if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }
-      return Err(problem(d))
+      return Err(sourcemap.diagnostic(d, files, entry, json))
     },
   }
   let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
@@ -149,7 +148,7 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
       if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }
-      return Err(problem(d))
+      return Err(sourcemap.diagnostic(d, files, entry, json))
     },
   }
   let dir = await Fs.create_temp_dir(".shiki")?

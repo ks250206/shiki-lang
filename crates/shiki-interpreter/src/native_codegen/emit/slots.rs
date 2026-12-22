@@ -712,8 +712,8 @@ impl<M: Module> Slots<'_, '_, M> {
                     .rsplit('@')
                     .next()
                     .unwrap();
-                if matches!(name, "WgMap" | "WgSet")
-                    && names.len() == 1
+                // `show` prints these by kind, not by their private fields.
+                if (matches!(name, "WgMap" | "WgSet") && names.len() == 1 || name == "WgIter")
                     && (adt.item.name.starts_with("std::wasmgc_prelude::")
                         || adt.item.name.starts_with("<prelude>::"))
                 {

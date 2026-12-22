@@ -439,7 +439,7 @@ fn opaque_values_are_no_messages() {
             "{library}async fn main() -> Result[Unit, String] effects {{ Async, State }} {{\n  {body}\n  Ok(())\n}}\n"
         );
         let out = check(dir, &source);
-        let message = out.contains("SHK-T007 ") && out.contains("does not implement Send");
+        let message = out.contains("error[SHK-T007]: ") && out.contains("does not implement Send");
         if message != refused || !refused && !out.is_empty() {
             wrong.push(format!("{body}: {out}"));
         }
@@ -462,7 +462,7 @@ fn opaque_values_are_no_messages() {
                 "async fn put[{bound}](c: Channel[T], x: T) -> Bool effects {{ Async }} {{ (await Channel.send(c, x)).is_ok() }}\nfn main() {{}}\n"
             ),
         );
-        if out.contains("SHK-T007 ") != refused {
+        if out.contains("error[SHK-T007]: ") != refused {
             wrong.push(format!("{bound}: {out}"));
         }
     }
@@ -512,16 +512,8 @@ async fn run(f: async fn(Int) -> Int effects { Async }) -> Int effects { Async }
         let reference = text(&finish(cmd).stderr);
         assert_eq!(reference.is_empty(), !refused, "{body}: {reference}");
         let same = if refused {
-            // The Stage 2 table names the byte, the interpreter the column.
-            let mut at = reference.split(": error").next().unwrap().rsplit(':');
-            let column: usize = at.next().unwrap().parse().unwrap();
-            let line: usize = at.next().unwrap().parse().unwrap();
-            let before: usize = source
-                .split_inclusive('\n')
-                .take(line - 1)
-                .map(str::len)
-                .sum();
-            out.contains(&format!("SHK-T007 0:{}:", before + column - 1))
+            let (place, _) = reference.split_once(": error").unwrap();
+            out.contains(&format!("{place}: error[SHK-T007]: "))
         } else {
             out.is_empty()
         };
@@ -744,7 +736,7 @@ fn moved_values_are_diagnosed() {
             dir,
             &format!("{LIB}fn main() effects {{ Console }} {{ let t = issue(); {body} }}"),
         );
-        if !(out.contains("SHK-T013 ") && out.contains(reason)) {
+        if !(out.contains("error[SHK-T013]: ") && out.contains(reason)) {
             wrong.push(format!("{body}: {out}"));
         }
     }
@@ -821,7 +813,7 @@ fn moved_values_are_diagnosed() {
         ),
     ] {
         let out = check(dir, &format!("{LIB}{item}\nfn main() {{}}"));
-        if !(out.contains("SHK-T013 ") && out.contains(reason)) {
+        if !(out.contains("error[SHK-T013]: ") && out.contains(reason)) {
             wrong.push(format!("{item}: {out}"));
         }
     }
@@ -843,7 +835,7 @@ fn moved_values_are_diagnosed() {
                 "import vault\nfn main() effects {{ Console }} {{\n  let s: vault.S[Int] = {value}\n  match s {{ vault.Wrap(n) => println(n), vault.Closed => () }}\n}}\n"
             ),
         );
-        assert_eq!(out.contains("SHK-N004 "), !ok, "{value}: {out}");
+        assert_eq!(out.contains("error[SHK-N004]: "), !ok, "{value}: {out}");
     }
 }
 
@@ -875,7 +867,11 @@ fn a_native_build_rejects_a_message_used_after_its_send() {
         );
         fs::write(dir.join("main.shiki"), &source).unwrap();
         let at = source.rfind(moved).unwrap();
-        let expected = format!("SHK-T013 0:{at}:{} ", at + 1);
+        let (line, column) = (
+            source[..at].matches('\n').count() + 1,
+            at - source[..at].rfind('\n').unwrap(),
+        );
+        let expected = format!("main.shiki:{line}:{column}: error[SHK-T013]: ");
         for pipeline in ["core", "auto"] {
             let o = finish(stage(
                 dir,

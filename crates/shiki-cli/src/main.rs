@@ -1593,7 +1593,7 @@ fn frame_location(
         .map_or((path, source), |(p, s)| (p.as_str(), s.as_str()));
     let fmod = bundled_module(fpath, fsource).map(|m| format!("<{m}>"));
     let display_path = fmod.unwrap_or_else(|| fpath.to_owned());
-    let (line, col) = line_column(fsource, span.start);
+    let (line, col) = host_source::location(fpath, fsource, span);
     (display_path, line, col)
 }
 
@@ -1662,6 +1662,18 @@ fn report_inner(
     mut d: Diagnostic,
     json: bool,
 ) -> ExitCode {
+    // Report the text and location the user wrote, not those of a module
+    // that a host pass rewrote for the seed (ADR 0321).
+    let generated = lines.text;
+    let written = host_source::written(path, generated, d.span);
+    let mapped;
+    let lines = if let Some((text, span)) = &written {
+        d.span = *span;
+        mapped = Lines::new(text);
+        &mapped
+    } else {
+        lines
+    };
     let source = lines.text;
     // A bundled standard module is named as such, not by a path under
     // src/ that does not exist (#250).
@@ -1676,7 +1688,7 @@ fn report_inner(
     }
     if json {
         let mut value = located_json_in(path, lines, &d);
-        attach_backtrace_json(&mut value, path, source, sources, &d);
+        attach_backtrace_json(&mut value, path, generated, sources, &d);
         eprintln!("{value}");
     } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
         // A manifest, lock, policy or directory: no source position. Nor
@@ -1691,7 +1703,7 @@ fn report_inner(
             d.message,
             excerpt_in(lines, d.span)
         );
-        print_backtrace_text(path, source, sources, &d);
+        print_backtrace_text(path, generated, sources, &d);
     }
     ExitCode::FAILURE
 }
@@ -2173,6 +2185,13 @@ fn open_project(
 // Resolve the exact Stage 2 snapshot before any byte-changing host pass.
 // Entry points and imported modules must go through the same sequence.
 fn adapt_module(path: &Path, source: &mut String) -> Fallible<()> {
+    let written = source.clone();
+    let result = adapt_text(path, source);
+    host_source::record(&path.display().to_string(), source, written);
+    result
+}
+
+fn adapt_text(path: &Path, source: &mut String) -> Fallible<()> {
     let trace = NO_DBG.get() != Some(&true);
     let original = (trace && source.contains("dbg")).then(|| source.clone());
     #[cfg(not(target_family = "wasm"))]
@@ -2350,8 +2369,8 @@ fn load_snapshot(
                 if let Some(r) = report.as_deref_mut() {
                     r.modules.push(module.into());
                 }
-                sources.push((format!("<{module}>"), prelude::SOURCE.into()));
-                return Ok(prelude::SOURCE.into());
+                sources.push((format!("<{module}>"), prelude::stage0().into()));
+                return Ok(prelude::stage0().into());
             }
             let path = project.module_file(package, module);
             let mut content = if let Some(&index) = modules.get(&(package, module.to_owned())) {
@@ -2560,6 +2579,10 @@ fn execute(
         return Ok(status);
     }
     if let Some(d) = diagnostics.bindings.into_iter().next() {
+        // Stage 2 located this error in the text before any host rewrite.
+        for (file, (_, text)) in sources.iter_mut().zip(diagnostics.original) {
+            file.1 = text;
+        }
         return Err(d);
     }
     let program = result?;

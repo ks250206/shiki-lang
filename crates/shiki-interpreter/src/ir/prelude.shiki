@@ -583,24 +583,28 @@ pub fn string_to_f64(s: String) -> Option[F64] {
   }
 }
 
-pub fn string_pad_start(s: String, width: Int, fill: Char) -> String {
-  let mut out = s
-  let mut k = s.len()
-  while k < width {
-    out = char_to_string(fill) + out
-    k += 1
+// The fill repeats from its start and stops at the width. A Char fill is
+// passed as its text.
+fn padding(s: String, width: Int, fill: String) -> WgOr[String] {
+  if width < 0 || width > 1048576 { return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB") }
+  let missing = width - s.len()
+  if missing <= 0 || fill.byte_len() == 0 { return WgOk("") }
+  let n = fill.len()
+  let rest = slice(fill, 0, char_offset(fill, missing % n))
+  if s.byte_len() + missing / n * fill.byte_len() + rest.byte_len() > 1048576 {
+    return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB")
   }
-  out
+  let mut out = ""
+  for _ in 0..<missing / n { out = out + fill }
+  WgOk(out + rest)
 }
 
-pub fn string_pad_end(s: String, width: Int, fill: Char) -> String {
-  let mut out = s
-  let mut k = s.len()
-  while k < width {
-    out = out + char_to_string(fill)
-    k += 1
-  }
-  out
+pub fn string_pad_start(s: String, width: Int, fill: String) -> WgOr[String] {
+  match padding(s, width, fill) { WgOk(pad) => WgOk(pad + s), WgFail(e) => WgFail(e) }
+}
+
+pub fn string_pad_end(s: String, width: Int, fill: String) -> WgOr[String] {
+  match padding(s, width, fill) { WgOk(pad) => WgOk(s + pad), WgFail(e) => WgFail(e) }
 }
 
 // ---- Option and Result -----------------------------------------------------
@@ -624,7 +628,7 @@ pub fn option_expect[T](o: Option[T], message: String) -> WgOr[T] {
 
 pub fn option_unwrap_or[T](o: Option[T], d: T) -> T { match o { Some(x) => x, None => d } }
 
-pub fn option_unwrap_or_else[T](o: Option[T], f: fn() -> T) -> T { match o { Some(x) => x, None => f() } }
+pub fn option_unwrap_or_else[T](o: Option[T], f: fn() -> T effects { | e }) -> T effects { | e } { match o { Some(x) => x, None => f() } }
 
 pub fn option_ok_or[T, E](o: Option[T], e: E) -> Result[T, E] { match o { Some(x) => Ok(x), None => Err(e) } }
 
@@ -632,21 +636,21 @@ pub fn option_ok_or_else[T, E](o: Option[T], f: fn() -> E) -> Result[T, E] {
   match o { Some(x) => Ok(x), None => Err(f()) }
 }
 
-pub fn option_map[T, U](o: Option[T], f: fn(T) -> U) -> Option[U] { match o { Some(x) => Some(f(x)), None => None } }
+pub fn option_map[T, U](o: Option[T], f: fn(T) -> U effects { | e }) -> Option[U] effects { | e } { match o { Some(x) => Some(f(x)), None => None } }
 
 pub fn option_map_or[T, U](o: Option[T], d: U, f: fn(T) -> U) -> U { match o { Some(x) => f(x), None => d } }
 
-pub fn option_and_then[T, U](o: Option[T], f: fn(T) -> Option[U]) -> Option[U] {
+pub fn option_and_then[T, U](o: Option[T], f: fn(T) -> Option[U] effects { | e }) -> Option[U] effects { | e } {
   match o { Some(x) => f(x), None => None }
 }
 
-pub fn option_filter[T](o: Option[T], f: fn(T) -> Bool) -> Option[T] {
+pub fn option_filter[T](o: Option[T], f: fn(T) -> Bool effects { | e }) -> Option[T] effects { | e } {
   match o { Some(x) => if f(x) { Some(x) } else { None }, None => None }
 }
 
 pub fn option_or[T](o: Option[T], other: Option[T]) -> Option[T] { match o { Some(x) => Some(x), None => other } }
 
-pub fn option_or_else[T](o: Option[T], f: fn() -> Option[T]) -> Option[T] {
+pub fn option_or_else[T](o: Option[T], f: fn() -> Option[T] effects { | e }) -> Option[T] effects { | e } {
   match o { Some(x) => Some(x), None => f() }
 }
 
@@ -685,21 +689,21 @@ pub fn result_unwrap_err[T, E](r: Result[T, E]) -> WgOr[E] {
 
 pub fn result_unwrap_or[T, E](r: Result[T, E], d: T) -> T { match r { Ok(x) => x, Err(_) => d } }
 
-pub fn result_unwrap_or_else[T, E](r: Result[T, E], f: fn(E) -> T) -> T { match r { Ok(x) => x, Err(e) => f(e) } }
+pub fn result_unwrap_or_else[T, E](r: Result[T, E], f: fn(E) -> T effects { | e }) -> T effects { | e } { match r { Ok(x) => x, Err(e) => f(e) } }
 
-pub fn result_map[T, E, U](r: Result[T, E], f: fn(T) -> U) -> Result[U, E] {
+pub fn result_map[T, E, U](r: Result[T, E], f: fn(T) -> U effects { | e }) -> Result[U, E] effects { | e } {
   match r { Ok(x) => Ok(f(x)), Err(e) => Err(e) }
 }
 
-pub fn result_map_err[T, E, U](r: Result[T, E], f: fn(E) -> U) -> Result[T, U] {
+pub fn result_map_err[T, E, U](r: Result[T, E], f: fn(E) -> U effects { | e }) -> Result[T, U] effects { | e } {
   match r { Ok(x) => Ok(x), Err(e) => Err(f(e)) }
 }
 
-pub fn result_and_then[T, E, U](r: Result[T, E], f: fn(T) -> Result[U, E]) -> Result[U, E] {
+pub fn result_and_then[T, E, U](r: Result[T, E], f: fn(T) -> Result[U, E] effects { | e }) -> Result[U, E] effects { | e } {
   match r { Ok(x) => f(x), Err(e) => Err(e) }
 }
 
-pub fn result_or_else[T, E, U](r: Result[T, E], f: fn(E) -> Result[T, U]) -> Result[T, U] {
+pub fn result_or_else[T, E, U](r: Result[T, E], f: fn(E) -> Result[T, U] effects { | e }) -> Result[T, U] effects { | e } {
   match r { Ok(x) => Ok(x), Err(e) => f(e) }
 }
 
@@ -712,7 +716,7 @@ pub fn result_is_err_and[T, E](r: Result[T, E], f: fn(E) -> Bool) -> Bool { matc
 // ---- Array -----------------------------------------------------------------
 
 // A stable merge sort under `cmp`, as the evaluator's `sort_by`.
-fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int) -> Array[T] {
+fn merge_sort[T](xs: Array[T], cmp: fn(T, T) -> Int effects { | e }) -> Array[T] effects { | e } {
   let n = xs.len()
   let mut src = xs
   let mut size = 1
@@ -802,9 +806,9 @@ pub fn array_sorted[T](xs: Array[T]) -> Array[T] {
   merge_sort(xs, fn(a: T, b: T) { intrinsic_value_cmp(a, b) })
 }
 
-pub fn array_sort_by[T](xs: Array[T], f: fn(T, T) -> Int) -> Array[T] { merge_sort(xs, f) }
+pub fn array_sort_by[T](xs: Array[T], f: fn(T, T) -> Int effects { | e }) -> Array[T] effects { | e } { merge_sort(xs, f) }
 
-pub fn array_sort_by_key[T, K](xs: Array[T], f: fn(T) -> K) -> Array[T] {
+pub fn array_sort_by_key[T, K](xs: Array[T], f: fn(T) -> K effects { | e }) -> Array[T] effects { | e } {
   let mut pairs: Array[(K, T)] = []
   for x in xs { pairs = pairs.push((f(x), x)) }
   let sorted = merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_cmp(a.0, b.0) })
@@ -874,7 +878,7 @@ pub fn array_unique[T](xs: Array[T]) -> Array[T] {
   out
 }
 
-pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool) -> Array[T] {
+pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool effects { | e }) -> Array[T] effects { | e } {
   let mut out: Array[T] = []
   for x in xs {
     if f(x) { out = out.push(x) }
@@ -1043,9 +1047,9 @@ pub fn map_contains_key[K, V](m: WgMap[K, V], k: K) -> Bool { option_is_some(map
 
 pub fn map_remove[K, V](m: WgMap[K, V], k: K) -> WgMap[K, V] { WgMap { root: tree_remove(m.root, k) } }
 
-pub fn map_update[K, V](m: WgMap[K, V], k: K, f: fn(V) -> V) -> WgOr[WgMap[K, V]] { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => WgOk(m) } }
+pub fn map_update[K, V](m: WgMap[K, V], k: K, f: fn(V) -> V effects { | e }) -> WgOr[WgMap[K, V]] effects { | e } { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => WgOk(m) } }
 
-pub fn map_upsert[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V) -> WgOr[WgMap[K, V]] { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, v) } }
+pub fn map_upsert[K, V](m: WgMap[K, V], k: K, v: V, f: fn(V) -> V effects { | e }) -> WgOr[WgMap[K, V]] effects { | e } { match map_get(m, k) { Some(x) => map_insert(m, k, f(x)), None => map_insert(m, k, v) } }
 
 pub fn map_merge[K, V](m: WgMap[K, V], other: WgMap[K, V]) -> WgMap[K, V] {
   let mut out = m
@@ -1074,7 +1078,7 @@ pub fn map_contains_value[K, V](m: WgMap[K, V], v: V) -> Bool {
   false
 }
 
-pub fn map_filter[K, V](m: WgMap[K, V], f: fn(K, V) -> Bool) -> WgMap[K, V] {
+pub fn map_filter[K, V](m: WgMap[K, V], f: fn(K, V) -> Bool effects { | e }) -> WgMap[K, V] effects { | e } {
   let mut out: WgMap[K, V] = map_new()
   for (k, v) in map_items(m) { if f(k, v) { out = map_put(out, k, v) } }
   out
@@ -1082,7 +1086,7 @@ pub fn map_filter[K, V](m: WgMap[K, V], f: fn(K, V) -> Bool) -> WgMap[K, V] {
 
 // Preserve shape and callback order without adding temporary tuple/array
 // levels to values that may already be at the collection depth limit.
-fn tree_map_values[K, V, U](t: WgTree[K, V], f: fn(V) -> U) -> WgTree[K, U] {
+fn tree_map_values[K, V, U](t: WgTree[K, V], f: fn(V) -> U effects { | e }) -> WgTree[K, U] effects { | e } {
   match t {
     WgEmpty => WgEmpty,
     WgNode(h, n, k, v, l, r) => {
@@ -1094,7 +1098,7 @@ fn tree_map_values[K, V, U](t: WgTree[K, V], f: fn(V) -> U) -> WgTree[K, U] {
   }
 }
 
-pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U) -> WgOr[WgMap[K, U]] {
+pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U effects { | e }) -> WgOr[WgMap[K, U]] effects { | e } {
   let root = tree_map_values(m.root, f)
   if intrinsic_value_nests(root) { WgOk(WgMap { root }) } else { WgFail("SHK-R005 value depth limit exceeded") }
 }
@@ -1378,7 +1382,7 @@ fn enumerate_from[T](it: WgIter[T], i: Int) -> WgIter[(Int, T)] {
 
 pub fn iter_enumerate[T](it: WgIter[T]) -> WgIter[(Int, T)] { enumerate_from(it, 0) }
 
-pub fn iter_any[T](it: WgIter[T], f: fn(T) -> Bool) -> Bool {
+pub fn iter_any[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Bool effects { | e } {
   let mut cur = it
   while true {
     match iter_pull(cur) {
@@ -1392,7 +1396,7 @@ pub fn iter_any[T](it: WgIter[T], f: fn(T) -> Bool) -> Bool {
   false
 }
 
-pub fn iter_all[T](it: WgIter[T], f: fn(T) -> Bool) -> Bool {
+pub fn iter_all[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Bool effects { | e } {
   let mut cur = it
   while true {
     match iter_pull(cur) {
@@ -1406,21 +1410,37 @@ pub fn iter_all[T](it: WgIter[T], f: fn(T) -> Bool) -> Bool {
   true
 }
 
-pub fn iter_find[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[T] {
-  match filter_next(it, f) {
-    Some((x, _)) => Some(x),
-    None => None,
+pub fn iter_find[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Option[T] effects { | e } {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        if f(x) { return Some(x) }
+        cur = rest
+      },
+      None => { return None },
+    }
   }
+  None
 }
 
-pub fn iter_find_map[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> Option[U] {
-  match filter_map_next(it, f) {
-    Some((y, _)) => Some(y),
-    None => None,
+pub fn iter_find_map[T, U](it: WgIter[T], f: fn(T) -> Option[U] effects { | e }) -> Option[U] effects { | e } {
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((x, rest)) => {
+        match f(x) {
+          Some(y) => { return Some(y) },
+          None => { cur = rest },
+        }
+      },
+      None => { return None },
+    }
   }
+  None
 }
 
-pub fn iter_position[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
+pub fn iter_position[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Option[Int] effects { | e } {
   let mut i = 0
   let mut cur = it
   while true {
@@ -1436,7 +1456,7 @@ pub fn iter_position[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[Int] {
   None
 }
 
-pub fn iter_fold[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U) -> U {
+pub fn iter_fold[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U effects { | e }) -> U effects { | e } {
   let mut acc = init
   let mut cur = it
   while true {
@@ -1451,14 +1471,14 @@ pub fn iter_fold[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U) -> U {
   acc
 }
 
-pub fn iter_reduce[T](it: WgIter[T], f: fn(T, T) -> T) -> Option[T] {
+pub fn iter_reduce[T](it: WgIter[T], f: fn(T, T) -> T effects { | e }) -> Option[T] effects { | e } {
   match iter_pull(it) {
     Some((x, rest)) => Some(iter_fold(rest, x, f)),
     None => None,
   }
 }
 
-pub fn iter_for_each[T](it: WgIter[T], f: fn(T) -> Unit) -> Unit {
+pub fn iter_for_each[T](it: WgIter[T], f: fn(T) -> Unit effects { | e }) -> Unit effects { | e } {
   let mut cur = it
   while true {
     match iter_pull(cur) {
@@ -1619,7 +1639,7 @@ pub fn iter_zip[T, U](it: WgIter[T], other: WgIter[U]) -> WgIter[(T, U)] {
   WgIter { next: fn() { zip_next(it, other, other.bound) }, bound: -1, back: None }
 }
 
-pub fn iter_min_by_key[T, K](it: WgIter[T], f: fn(T) -> K) -> Option[T] {
+pub fn iter_min_by_key[T, K](it: WgIter[T], f: fn(T) -> K effects { | e }) -> Option[T] effects { | e } {
   match iter_pull(it) {
     None => None,
     Some((first, rest)) => {
@@ -1644,7 +1664,7 @@ pub fn iter_min_by_key[T, K](it: WgIter[T], f: fn(T) -> K) -> Option[T] {
   }
 }
 
-pub fn iter_max_by_key[T, K](it: WgIter[T], f: fn(T) -> K) -> Option[T] {
+pub fn iter_max_by_key[T, K](it: WgIter[T], f: fn(T) -> K effects { | e }) -> Option[T] effects { | e } {
   match iter_pull(it) {
     None => None,
     Some((first, rest)) => {
@@ -1683,7 +1703,7 @@ pub fn iter_counts[T](it: WgIter[T]) -> WgMap[T, Int] {
   out
 }
 
-pub fn iter_partition[T](it: WgIter[T], f: fn(T) -> Bool) -> (Array[T], Array[T]) {
+pub fn iter_partition[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> (Array[T], Array[T]) effects { | e } {
   let mut yes: Array[T] = []
   let mut no: Array[T] = []
   let mut cur = it
@@ -2269,7 +2289,52 @@ pub fn iter_collect_string(it: WgIter[Char]) -> String {
   text
 }
 
-pub fn array_binary_search_by_key[T, K](xs: Array[T], x: K, key: fn(T) -> K) -> Result[Int, Int] {
+// The checker accepts an Array from the callback of flat_map, strings in
+// collect_string, and an Option or Result as the target of collect. Each
+// form is a function of its own here (lower.overload).
+pub fn iter_flat_map_array[T, U](it: WgIter[T], f: fn(T) -> Array[U]) -> WgIter[U] {
+  iter_flat_map(it, fn(x: T) { array_iter(f(x)) })
+}
+
+pub fn iter_collect_strings(it: WgIter[String]) -> String {
+  let mut text = ""
+  for s in iter_collect(it) { text += s }
+  text
+}
+
+pub fn iter_collect_option[T](it: WgIter[Option[T]]) -> Option[Array[T]] {
+  let mut out: Array[T] = []
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((Some(x), rest)) => {
+        out = out.push(x)
+        cur = rest
+      },
+      Some((None, _)) => { return None },
+      None => { return Some(out) },
+    }
+  }
+  Some(out)
+}
+
+pub fn iter_collect_result[T, E](it: WgIter[Result[T, E]]) -> Result[Array[T], E] {
+  let mut out: Array[T] = []
+  let mut cur = it
+  while true {
+    match iter_pull(cur) {
+      Some((Ok(x), rest)) => {
+        out = out.push(x)
+        cur = rest
+      },
+      Some((Err(e), _)) => { return Err(e) },
+      None => { return Ok(out) },
+    }
+  }
+  Ok(out)
+}
+
+pub fn array_binary_search_by_key[T, K](xs: Array[T], x: K, key: fn(T) -> K effects { | e }) -> Result[Int, Int] effects { | e } {
   let mut lo = 0
   let mut hi = xs.len()
   let mut hit = false

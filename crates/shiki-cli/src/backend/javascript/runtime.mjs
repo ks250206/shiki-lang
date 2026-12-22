@@ -1552,6 +1552,8 @@ function showValue(out, value, shape) {
     showItems(out, value.fields, (x, j) => showNested(out, x, fields?.[j]));
     return out.push(")");
   }
+  // An iterator of the Core prelude shows no state (#656).
+  if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return out.push("<iterator>");
   if (value.name) {
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
     if (exactKind(value)) return out.push(value.fields.canonical);

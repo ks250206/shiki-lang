@@ -1349,8 +1349,8 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
     assert_eq!(
         String::from_utf8(failed.stderr).unwrap().trim_end(),
         format!(
-            "SHK-B001 0:{start}:{} native intrinsic",
-            start + SECOND_DERIVATIVE.len()
+            "plan.shiki:1:{}: error[SHK-B001]: native intrinsic",
+            start + 1
         )
     );
     fs::write(&src, "fn main() effects { Console } { println(0.5.tan()) }").unwrap();
@@ -1364,7 +1364,7 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
         assert_eq!(failed.status.code(), Some(1));
         assert_eq!(
             String::from_utf8(failed.stderr).unwrap().trim_end(),
-            "SHK-B001 0:3:7 main parameters"
+            "plan.shiki:1:4: error[SHK-B001]: main parameters"
         );
     }
     let failed = build(true, "obj");

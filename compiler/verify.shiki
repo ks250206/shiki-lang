@@ -882,21 +882,23 @@ fn kind_ty(k: String, any: ir.Ty) -> ir.Ty {
 
 // `intrinsic::opaque`: whether `t` holds a function, environment, trait
 // object, open parameter or Never, which the structural intrinsics refuse.
-fn opaque(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty]) -> (Bool, Array[ir.Ty]) {
+// Whether a value holds a function, environment or trait object, which
+// `value.text` and the comparisons do not accept.
+pub fn opaque(adts: Array[ir.Adt], t: ir.Ty, seen: Array[ir.Ty]) -> (Bool, Array[ir.Ty]) {
   match t {
     ir.Ty.Function(_, _, _) => (true, seen),
     ir.Ty.Environment(_) => (true, seen),
     ir.Ty.Dyn(_, _) => (true, seen),
     ir.Ty.Param(_) => (true, seen),
     ir.Ty.Never => (true, seen),
-    ir.Ty.Array(e) => opaque(p, e, seen),
-    ir.Ty.Slice(e) => opaque(p, e, seen),
+    ir.Ty.Array(e) => opaque(adts, e, seen),
+    ir.Ty.Slice(e) => opaque(adts, e, seen),
     ir.Ty.Adt(id, args) => {
       if seen.contains(t) {
         return (false, seen)
       }
       let mut seen = seen.push(t)
-      let adt = match p.adts.get(id) {
+      let adt = match adts.get(id) {
         Some(a) => a,
         None => return (true, seen),
       }
@@ -912,7 +914,7 @@ fn opaque(p: ir.Program, t: ir.Ty, seen: Array[ir.Ty]) -> (Bool, Array[ir.Ty]) {
         },
       }
       for f in fields {
-        let (found, more) = opaque(p, subst(f.ty, args), seen)
+        let (found, more) = opaque(adts, subst(f.ty, args), seen)
         seen = more
         if found {
           return (true, seen)
@@ -1140,7 +1142,7 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
   let mut out: Array[Report] = []
   // `value.nests` takes any type.
   if generic && name != "value.nests" {
-    let (found, _) = opaque(c.program, any, [])
+    let (found, _) = opaque(c.program.adts, any, [])
     if found {
       out = out.concat(shape(args.get(0), "value without functions", any))
     }

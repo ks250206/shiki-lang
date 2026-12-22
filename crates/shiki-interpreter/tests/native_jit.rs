@@ -320,7 +320,7 @@ fn native_numeric_builtins_match_the_evaluator() {
         src,
         &[prelude::MODULE.into()],
         |_, name| (0, name.into()),
-        |_, _, _| Ok(prelude::SOURCE.into()),
+        |_, _, _| Ok(prelude::stage0().into()),
     )
     .unwrap();
     let checked = check(&ast).unwrap();

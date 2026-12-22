@@ -3022,7 +3022,7 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
   Ok(None)
 }
 
-fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
+pub fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
   let eager = match t {
     Ty.TyIter(_) => ["all", "any", "find", "position", "rfind", "rposition", "find_map", "fold", "try_fold", "try_for_each", "reduce", "for_each", "min_by_key", "max_by_key", "min_by", "max_by", "partition", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
     Ty.TyArray(_) => ["sort_by", "retain", "dedup_by_key", "unique_by_key", "sort_by_key", "binary_search_by_key", "partition", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),

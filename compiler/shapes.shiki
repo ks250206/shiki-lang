@@ -21,7 +21,8 @@ fn key(t: Ty) -> String {
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
     Ty.TyNamed("Complex", args) if args.len() == 1 && units.dim(args[0]) != "" => "@ComplexQuantity",
     Ty.TyNamed("Mutex", args) if !args.is_empty() => "@Mutex",
-    Ty.TyNamed("Quantity", _) if units.dim(t) != "" => "@quantity:" + if units.dim(t) == "One" { "" } else { units.dim(t) },
+    // Celsius and Fahrenheit values are stored, and shown, in Kelvin.
+    Ty.TyNamed("Quantity", _) if units.dim(t) != "" => "@quantity:" + if units.dim(t) == "One" { "" } else { units.canonical_name(units.dim(t)) },
     Ty.TyNamed(n, args) => if n == types.TUPLE { n + args.len().to_string() } else { n },
     _ => "",
   }
