@@ -3077,6 +3077,80 @@ fn floats_and_exact_numbers_display_alike_on_every_target() {
     }
 }
 
+/// std.exact alone needs no provider in the module. Beside std.random it shares
+/// the float words of std.science. Preview 1 could hide a rejected module behind
+/// the bundled runner, whose size gives it away.
+#[test]
+fn exact_numbers_compile_directly_alone_and_beside_random() {
+    if std::env::var_os("SHIKI_TEST_CLI").is_none() {
+        eprintln!("skipping direct WASI modules: SHIKI_TEST_CLI is not set");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let run = |path: &Path, target: &str| {
+        let out = shiki_command()
+            .arg("run")
+            .arg(path)
+            .args(["--target", target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target} {path:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let direct = [
+        (
+            "int",
+            "import std.exact\nfn main() effects { Console } {\n  println(exact.bigint_from_int(42))\n  println([exact.bigint_from_int(Int.MIN)])\n}\n",
+            1 << 20,
+        ),
+        (
+            "mixed",
+            "import std.exact\nimport std.random\nfn main() effects { Console } {\n  println(random.rng(42).next_u64())\n  println(random.rng(42).next_f64())\n  println(exact.interval(0.1, 0.3))\n}\n",
+            12 << 20,
+        ),
+    ];
+    for (name, source, limit) in direct {
+        let path = dir.path().join(format!("{name}.shiki"));
+        fs::write(&path, source).unwrap();
+        let expected = run(&path, "interpreter");
+        for target in ["wasm", "wasip2"] {
+            assert_eq!(run(&path, target), expected, "{name} {target}");
+            let module = dir.path().join(format!("{name}.{target}.wasm"));
+            let built = shiki_command()
+                .arg("build")
+                .arg(&path)
+                .args(["--target", target, "-o"])
+                .arg(&module)
+                .output()
+                .unwrap();
+            assert!(built.status.success(), "{name} {target}: {built:?}");
+            let size = fs::metadata(&module).unwrap().len();
+            assert!(size < limit, "{name} {target}: {size} bytes");
+        }
+    }
+    // Whole arrays of floats, and picks beyond the 65,536 closure environments
+    // of a module. Preview 1 keeps these on the bundled runner for speed.
+    let path = dir.path().join("bulk.shiki");
+    fs::write(
+        &path,
+        r#"import std.exact
+import std.random
+fn main() effects { Console } {
+  println(random.uniform(7, 3))
+  let picked = random.weighted_choice(7, [1, 2, 3], [0.5, 0.0, 2.0], 35000).unwrap()
+  let sampled = random.sample(7, picked, 35000).unwrap()
+  println((picked[34999], sampled.len(), sampled[34999]))
+  println(exact.interval(0.1, 0.3))
+}
+"#,
+    )
+    .unwrap();
+    let expected = run(&path, "interpreter");
+    for target in ["wasm", "wasip2"] {
+        assert_eq!(run(&path, target), expected, "bulk {target}");
+    }
+}
+
 #[test]
 fn wasi_runner_clock_is_opt_in() {
     let dir = tempdir().unwrap();

@@ -2040,11 +2040,14 @@ fn exact_number(name: String) -> Bool {
 
 // Print a BigInt of the std.exact facade. Int-sized values are ASCII. Larger
 // ones start with a sign byte of 0 or 1 and the provider renders their digits.
+// Only the provider creates those, so a module without its imports has no
+// second memory and prints ASCII alone.
 fn exact_digits(start: Body) -> (Body, Int) {
   if let Some(id) = start.x.named.get("exact.digits") {
     return (start, id)
   }
-  let (b, exchange) = provider_helper(start, "dense.exchange")
+  let large = start.x.syscalls.contains("shiki_provider_v1_exchange")
+  let (b, exchange) = if large { provider_helper(start, "dense.exchange") } else { (start, 0) }
   let t = index_of(b.t, ir.Ty.Octets)
   let st = value_of(b.t, ir.Ty.Octets)
   let (x, sig) = add_type(b.x, func_type([st], []))
@@ -2057,11 +2060,11 @@ fn exact_digits(start: Body) -> (Body, Int) {
   let mut fill: Array[Int] = []
   for (k, byte) in header.iter().enumerate() { fill = fill.concat(flat([packet, i32c(k), i32c(byte), array_set(t)])) }
   for k in 0..<4 { fill = fill.concat(flat([packet, i32c(header.len() + k), v, ARRAY_LEN, i32c(8 * k), [0x76], array_set(t)])) }
-  let code = flat([v, i32c(0), array_get_u(t), i32c(1), I32_GT_U, I32_EQZ, IF,
-    v, ARRAY_LEN, i32c(size), I32_ADD, array_new_default(t), lset(1), fill,
+  let render = if large { flat([v, ARRAY_LEN, i32c(size), I32_ADD, array_new_default(t), lset(1), fill,
     packet, i32c(size), v, i32c(0), v, ARRAY_LEN, array_copy(t),
     // The first byte of the reply is its status.
-    packet, AS_NON_NULL, call(exchange), ltee(0), i32c(0), array_get_u(t), IF, UNREACHABLE, END, i32c(1), lset(2), END,
+    packet, AS_NON_NULL, call(exchange), ltee(0), i32c(0), array_get_u(t), IF, UNREACHABLE, END, i32c(1), lset(2)]) } else { UNREACHABLE }
+  let code = flat([v, i32c(0), array_get_u(t), i32c(1), I32_GT_U, I32_EQZ, IF, render, END,
     BLOCK, LOOP, i, v, ARRAY_LEN, I32_GE_U, br_if(1), i32c(0), i32c(3), v, i, array_get_u(t), I64_EXTEND_U, call(runtime_index(x, PRINT)), i, i32c(1), I32_ADD, lset(2), br(0), END, END, END])
   let (next, id) = add_helper(x, sig, [(1, nullable(st)), (1, Val.I32)], code)
   (Body { x: Extra { named: next.named.insert("exact.digits", id), ..next }, ..b }, id)
@@ -3080,18 +3083,9 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
   if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
   let mut math = false
   let mut take = false
-  // std.science packs whole arrays of floats and reads them back lazily, which
-  // can exhaust this backend's closure budget. Leave those programs to the
-  // host. Inlined instructions keep the file of their facade.
-  let mut science = -1
-  for m in p.modules { if m.name == "std.science" { science = m.span.file } }
-  let mut packs = false
-  let mut words: Option[(ir.Span, String)] = None
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
-        if inst.result.span.file == science { packs = true }
-        if let ir.Op.Intrinsic(name, _) = inst.op && (name == "f64.bits" || name == "f64.from_bits") { words = Some((inst.result.span, name)) }
         if let ir.Op.Perform(id, _) = inst.op {
           let op = p.operations[id].item.name
           if proxy && (op.starts_with("Fs.") || ["Env.get", "Cli.args", "Cli.stdin", "Cli.exit", "Process.exit"].contains(op)) {
@@ -3126,11 +3120,6 @@ pub fn object(p: ir.Program, wasi: Bool, bench: Array[Int], library: Bool) -> Re
           }
         }
       }
-    }
-  }
-  if wasi && packs {
-    if let Some((span, name)) = words {
-      return Err(unsupported(span, "intrinsic " + name))
     }
   }
   if library && (math || take) {
@@ -3336,18 +3325,29 @@ fn portable(c: infer.Checked, async_mode: Bool) -> Result[hir.Package, resolve.P
 // Check, lower what `main` reaches (or the async state machine of an
 // `async fn main`) and emit the module.
 pub fn generate(sources: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, false, [], [], disabled)
+  generate_mode(sources, false, [], [], disabled, false)
 }
 
 pub fn generate_wasi(sources: Array[(String, String)], files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_mode(sources, true, files, trace_files, disabled)
+  generate_mode(sources, true, files, trace_files, disabled, false)
 }
 
-pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
-  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled)
+pub fn generate_mode(sources: Array[(String, String)], wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {
+  generate_checked(check.check_package(sources)?, wasi, files, trace_files, disabled, bundled)
 }
 
-pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String) -> Result[Array[Int], resolve.Problem] {
+// Whether the program can move whole arrays through std.science next to float
+// words. Appending takes tens of microseconds per element in this backend, so
+// the bundled runner is about ten times faster on long random streams.
+fn bulk_floats(p: ir.Program) -> Bool {
+  let calls = fn(names: Array[String]) -> Bool { p.functions.iter().any(fn(f: ir.Function) { names.contains(f.signature.item.name) }) }
+  calls(["std.wire::to_word", "std.wire::from_word"]) && calls(["std.science::floats", "std.science::ints", "std.science::Packet.floats"])
+}
+
+// `bundled` is set when the caller can run the program in the bundled runner
+// instead. It then keeps bulk float streams, which this backend compiles
+// correctly but slowly.
+pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String, String)], trace_files: Array[(String, String)], disabled: String, bundled: Bool) -> Result[Array[Int], resolve.Problem] {
   if wasi && !checked.g.functions.contains_key("main") && !checked.g.functions.contains_key("@::main") {
     if let Some(f) = checked.g.functions.get("handle") {
       let req = source_types.Ty.TyNamed("std.http.Request", [])
@@ -3376,6 +3376,9 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, files: Array[(String
       let pkg = portable(checked, false)?
       lower.reachable(hir.Package { trace_files, ..pkg }, "main")?
     },
+  }
+  if bundled && bulk_floats(p) {
+    return Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported WASI bulk float streams"))
   }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, []) {
     Ok(bs) => Ok(bs),

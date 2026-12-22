@@ -34,9 +34,16 @@ pub fn sample_indices(seed: Int, size: Int, count: Int) -> Result[Array[Int], St
   Random.sample_indices(seed, size, count)
 }
 
+// A closure per element would reach the environment limit of a Wasm module.
+fn pick[T](values: Array[T], indices: Array[Int]) -> Array[T] {
+  let mut out: Array[T] = []
+  for i in indices { out = out.push(values[i]) }
+  out
+}
+
 pub fn sample[T](seed: Int, values: Array[T], count: Int) -> Result[Array[T], String] {
   let indices = sample_indices(seed, values.len(), count)?
-  Ok(indices.iter().map(fn(i: Int) { values[i] }).collect())
+  Ok(pick(values, indices))
 }
 
 pub fn shuffle[T](seed: Int, values: Array[T]) -> Result[Array[T], String] {
@@ -55,7 +62,7 @@ pub fn weighted_choice[T](seed: Int, items: Array[T], weights: Array[F64], count
     return Err("expected items and weights of equal length")
   }
   let indices = weighted_indices(seed, weights, count)?
-  Ok(indices.iter().map(fn(i: Int) { items[i] }).collect())
+  Ok(pick(items, indices))
 }
 
 // Named half-open integer range [low, high) (low inclusive, high exclusive; requires low < high).
@@ -204,7 +211,7 @@ pub fn next_weighted_choice[T](r: Rng, items: Array[T], weights: Array[F64]) -> 
 
 pub fn next_sample[T](r: Rng, values: Array[T], count: Int) -> Result[(Array[T], Rng), String] {
   let (indices, next) = r.fill_sample_indices(values.len(), count)?
-  Ok((indices.iter().map(fn(i: Int) { values[i] }).collect(), next))
+  Ok((pick(values, indices), next))
 }
 
 pub fn next_shuffle[T](r: Rng, values: Array[T]) -> Result[(Array[T], Rng), String] {
