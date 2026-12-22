@@ -38,14 +38,12 @@
 #else
 #define DENSE_RESTRICT restrict
 #endif
-/* The rest of the runtime reads and writes F64 lanes as int64_t words. */
+/* F64 lanes are `double` and F32 lanes are `float` for the whole runtime. See
+   put_wide_word in memory.c. No kernel relies on a may_alias extension, so
+   every compiler sees the same accesses. */
 #if defined(__GNUC__) || defined(__clang__)
-typedef double __attribute__((may_alias)) DenseF64;
-typedef float __attribute__((may_alias)) DenseF32;
 #define DENSE_RARE __attribute__((noinline, cold))
 #else
-typedef double DenseF64;
-typedef float DenseF32;
 #define DENSE_RARE
 #endif
 
@@ -59,12 +57,12 @@ typedef float DenseF32;
 #endif
 typedef double DenseVec __attribute__((vector_size(DENSE_LANES * 8)));
 typedef int64_t DenseMask __attribute__((vector_size(DENSE_LANES * 8)));
-static inline DenseVec dense_load(const DenseF64 *p) {
+static inline DenseVec dense_load(const double *p) {
   DenseVec v;
   memcpy(&v, p, sizeof v);
   return v;
 }
-static inline void dense_store(DenseF64 *p, DenseVec v) { memcpy(p, &v, sizeof v); }
+static inline void dense_store(double *p, DenseVec v) { memcpy(p, &v, sizeof v); }
 static inline DenseVec dense_splat(double x) {
 #if DENSE_LANES == 4
   return (DenseVec){x, x, x, x};
@@ -86,9 +84,9 @@ static double dense_slot(Slot v, size_t i) {
 static int dense_wide(Slot v) {
   return real_storage(v) && v.owner->descriptor == wide_lanes;
 }
-static void dense_widen(DenseF64 *DENSE_RESTRICT out, Slot v, size_t base, size_t n) {
+static void dense_widen(double *DENSE_RESTRICT out, Slot v, size_t base, size_t n) {
   if (real_storage(v) && single_lanes(v.owner)) {
-    const DenseF32 *x = (const DenseF32 *)v.ptr + base;
+    const float *x = (const float *)v.ptr + base;
     for (size_t i = 0; i < n; ++i) out[i] = x[i];
   } else {
     for (size_t i = 0; i < n; ++i) out[i] = dense_slot(v, base + i);
@@ -96,8 +94,8 @@ static void dense_widen(DenseF64 *DENSE_RESTRICT out, Slot v, size_t base, size_
 }
 /* Lanes [base, base + n) as contiguous F64. A scalar broadcasts. The result
    is either the array itself or `scratch`, which holds n lanes. */
-static const DenseF64 *dense_lanes(Slot v, size_t base, size_t n, double *scratch) {
-  if (dense_wide(v)) return (const DenseF64 *)v.ptr + base;
+static const double *dense_lanes(Slot v, size_t base, size_t n, double *scratch) {
+  if (dense_wide(v)) return (const double *)v.ptr + base;
   dense_widen(scratch, v, base, n);
   return scratch;
 }
@@ -123,8 +121,8 @@ static DENSE_RARE double dense_first_nan(double x, double y) {
 }
 /* x + y or x * y for n independent lanes. */
 #define DENSE_COMMUTATIVE(name, OP)                                         \
-  static void name(DenseF64 *DENSE_RESTRICT out, const DenseF64 *x,         \
-                   const DenseF64 *y, size_t n) {                           \
+  static void name(double *DENSE_RESTRICT out, const double *x,             \
+                   const double *y, size_t n) {                             \
     int nan = 0;                                                            \
     for (size_t i = 0; i < n; ++i) {                                        \
       double z = x[i] OP y[i];                                              \
@@ -144,7 +142,7 @@ DENSE_COMMUTATIVE(dense_mul, *)
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline, optimize("no-tree-vectorize")))
 #endif
-static double dense_max(double x, const DenseF64 *y, size_t n) {
+static double dense_max(double x, const double *y, size_t n) {
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
@@ -165,7 +163,7 @@ static double dense_max(double x, const DenseF64 *y, size_t n) {
 /* sqrt sets errno in C, so GCC and Linux Clang keep one checked call per
    lane. The vector instruction is the same correctly rounded operation. NaN
    lanes still come from sqrt itself. */
-static void dense_sqrt(DenseF64 *DENSE_RESTRICT out, const DenseF64 *DENSE_RESTRICT x,
+static void dense_sqrt(double *DENSE_RESTRICT out, const double *DENSE_RESTRICT x,
                        size_t n) {
   size_t i = 0;
 #ifdef DENSE_LANES
@@ -190,7 +188,10 @@ static void dense_sqrt(DenseF64 *DENSE_RESTRICT out, const DenseF64 *DENSE_RESTR
 }
 
 /* binary64 to binary32 storage. The cast rounds to nearest even once, as
-   rt_number(62) does, and NaN becomes the canonical NaN. */
+   rt_number(62) does, and NaN becomes the canonical NaN. C99 6.3.1.5 leaves a
+   finite value beyond the float range undefined. The runtime relies on IEEE
+   754 conversion (Annex F), which gives an infinity, on every supported target.
+   tests/dense.c compares both forms at that boundary. */
 static float dense_single(double x) {
   float y = (float)x;
   if (isnan(x)) {
@@ -199,7 +200,7 @@ static float dense_single(double x) {
   }
   return y;
 }
-static void dense_narrow(DenseF32 *DENSE_RESTRICT out, const double *DENSE_RESTRICT x,
+static void dense_narrow(float *DENSE_RESTRICT out, const double *DENSE_RESTRICT x,
                          size_t n) {
   for (size_t i = 0; i < n; ++i) out[i] = dense_single(x[i]);
 }
@@ -225,9 +226,9 @@ static void dense_narrow(DenseF32 *DENSE_RESTRICT out, const double *DENSE_RESTR
       }                                                                  \
     }                                                                    \
   }
-DENSE_TRANSPOSE(dense_transpose64, DenseF64, DenseF64, x)
-DENSE_TRANSPOSE(dense_transpose_widen, DenseF64, DenseF32, x)
-DENSE_TRANSPOSE(dense_transpose32, DenseF32, DenseF32, dense_single(x))
+DENSE_TRANSPOSE(dense_transpose64, double, double, x)
+DENSE_TRANSPOSE(dense_transpose_widen, double, float, x)
+DENSE_TRANSPOSE(dense_transpose32, float, float, dense_single(x))
 #undef DENSE_TRANSPOSE
 
 /* ---- Matrix product ----------------------------------------------------- */
@@ -235,7 +236,7 @@ DENSE_TRANSPOSE(dense_transpose32, DenseF32, DenseF32, dense_single(x))
 /* One NaN cell in source order. A finite, infinite or zero sum is unique,
    but blocking and compilers may swap the operands of an accumulation whose
    two sides are NaN. The first NaN product or sum is the one that stays. */
-static DENSE_RARE double dense_nan_cell(const DenseF64 *a, const DenseF64 *b,
+static DENSE_RARE double dense_nan_cell(const double *a, const double *b,
                                         size_t step, size_t k) {
   double x = 0.0;
   for (size_t t = 0; t < k; ++t) {
@@ -262,8 +263,8 @@ static DENSE_RARE double dense_nan_cell(const DenseF64 *a, const DenseF64 *b,
 
 /* acc[r][c] = sum over t of a[r * k + t] * b[t * step + c], each cell its own
    left-to-right chain. */
-static void dense_block(double acc[DENSE_MR][DENSE_NR], const DenseF64 *a,
-                        const DenseF64 *b, size_t step, size_t k) {
+static void dense_block(double acc[DENSE_MR][DENSE_NR], const double *a,
+                        const double *b, size_t step, size_t k) {
 #ifdef DENSE_LANES
   enum { W = DENSE_NR / DENSE_LANES };
   DenseVec v[DENSE_MR][W];
@@ -292,7 +293,7 @@ static void dense_block(double acc[DENSE_MR][DENSE_NR], const DenseF64 *a,
 
 /* Columns [j, j + nr) of the rows in `a`. `b` addresses column j. */
 static void dense_panel(Header *h, int narrow, size_t row, size_t rows, size_t n,
-                        size_t j, size_t nr, const DenseF64 *a, const DenseF64 *b,
+                        size_t j, size_t nr, const double *a, const double *b,
                         size_t step, size_t k) {
   for (size_t i = 0; i < rows;) {
     double acc[DENSE_MR][DENSE_NR];
@@ -314,10 +315,10 @@ static void dense_panel(Header *h, int narrow, size_t row, size_t rows, size_t n
         double x = acc[r][c];
         size_t at = (row + i + r) * n + j + c;
         if (narrow) {
-          ((DenseF32 *)h->fields)[at] = dense_single(x);
+          ((float *)h->fields)[at] = dense_single(x);
         } else {
           if (isnan(x)) x = dense_nan_cell(a + (i + r) * k, b + c, step, k);
-          ((DenseF64 *)h->fields)[at] = x;
+          ((double *)h->fields)[at] = x;
         }
       }
     i += mr;
@@ -341,12 +342,12 @@ static int dense_matmul(Counts *counts, Header *h, int narrow, Slot a, Slot b,
   double *rows_f64 = scratch + (wide_b ? 0 : k * width);
   for (size_t i = 0; i < m; i += rows) {
     size_t count = m - i < rows ? m - i : rows;
-    const DenseF64 *left = dense_lanes(a, i * k, count * k, rows_f64);
+    const double *left = dense_lanes(a, i * k, count * k, rows_f64);
     for (size_t j = 0; j < n; j += DENSE_NR) {
       size_t nr = n - j < DENSE_NR ? n - j : DENSE_NR, step = n;
-      const DenseF64 *right = scratch;
+      const double *right = scratch;
       if (wide_b) {
-        right = (const DenseF64 *)b.ptr + j;
+        right = (const double *)b.ptr + j;
       } else {
         for (size_t t = 0; t < k; ++t) dense_widen(scratch + t * nr, b, t * n + j, nr);
         step = nr;

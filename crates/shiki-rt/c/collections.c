@@ -595,8 +595,8 @@ static U tensor_opcode(const char *op) {
 // Elementwise lanes of one chunk. x and y are contiguous (scalars were
 // broadcast), so each case is one loop over independent lanes. Results keep
 // the hardware NaN of the operation. Only F32 storage canonicalizes.
-static void tensor_lanes(U kind, DenseF64 *DENSE_RESTRICT out, const DenseF64 *x,
-                         const DenseF64 *y, size_t n) {
+static void tensor_lanes(U kind, double *DENSE_RESTRICT out, const double *x,
+                         const double *y, size_t n) {
   switch (kind) {
   case TENSOR_ADD: dense_add(out, x, y, n); break;
   case TENSOR_SUB: for (size_t i = 0; i < n; ++i) out[i] = x[i] - y[i]; break;
@@ -639,7 +639,7 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     double lanes[DENSE_CHUNK];
     for (size_t base = 0; base < a.u.len; base += DENSE_CHUNK) {
       size_t n = a.u.len - base < DENSE_CHUNK ? a.u.len - base : DENSE_CHUNK;
-      const DenseF64 *y = dense_lanes(a, base, n, lanes);
+      const double *y = dense_lanes(a, base, n, lanes);
       if (maximum) x = dense_max(x, y, n);
       else for (size_t i = 0; i < n; ++i) x = x + y[i];
     }
@@ -683,24 +683,24 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     break;
   case TENSOR_ONES:
     for (size_t i = 0; i < count; ++i) {
-      if (narrow) ((DenseF32 *)h->fields)[i] = 1.0f;
-      else ((DenseF64 *)h->fields)[i] = 1.0;
+      if (narrow) ((float *)h->fields)[i] = 1.0f;
+      else ((double *)h->fields)[i] = 1.0;
     }
     break;
   case TENSOR_TRANSPOSE: {
     size_t rows = axes[0], cols = axes[1];
     int single = real_storage(a) && single_lanes(a.owner);
     if (dense_wide(a) && !narrow)
-      dense_transpose64((DenseF64 *)h->fields, a.ptr, rows, cols);
+      dense_transpose64((double *)h->fields, a.ptr, rows, cols);
     else if (single && narrow)
-      dense_transpose32((DenseF32 *)h->fields, a.ptr, rows, cols);
+      dense_transpose32((float *)h->fields, a.ptr, rows, cols);
     else if (single)
-      dense_transpose_widen((DenseF64 *)h->fields, a.ptr, rows, cols);
+      dense_transpose_widen((double *)h->fields, a.ptr, rows, cols);
     else
       for (size_t i = 0; i < count; ++i) {
         double x = dense_slot(a, (i % rows) * cols + i / rows);
-        if (narrow) ((DenseF32 *)h->fields)[i] = dense_single(x);
-        else ((DenseF64 *)h->fields)[i] = x;
+        if (narrow) ((float *)h->fields)[i] = dense_single(x);
+        else ((double *)h->fields)[i] = x;
       }
     break;
   }
@@ -715,10 +715,10 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     double xs[DENSE_CHUNK], ys[DENSE_CHUNK], zs[DENSE_CHUNK];
     for (size_t base = 0; base < count; base += DENSE_CHUNK) {
       size_t n = count - base < DENSE_CHUNK ? count - base : DENSE_CHUNK;
-      const DenseF64 *x = dense_lanes(a, base, n, xs);
-      const DenseF64 *y = binary ? dense_lanes(b, base, n, ys) : NULL;
-      tensor_lanes(kind, narrow ? zs : (DenseF64 *)h->fields + base, x, y, n);
-      if (narrow) dense_narrow((DenseF32 *)h->fields + base, zs, n);
+      const double *x = dense_lanes(a, base, n, xs);
+      const double *y = binary ? dense_lanes(b, base, n, ys) : NULL;
+      tensor_lanes(kind, narrow ? zs : (double *)h->fields + base, x, y, n);
+      if (narrow) dense_narrow((float *)h->fields + base, zs, n);
     }
     break;
   }

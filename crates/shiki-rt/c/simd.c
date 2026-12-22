@@ -140,7 +140,7 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
     double lanes[SIMD_CHUNK], acc = *dense_lanes(a, 0, 1, lanes);
     for (size_t base = 0; base < n; base += SIMD_CHUNK) {
       size_t k = n - base < SIMD_CHUNK ? n - base : SIMD_CHUNK;
-      const DenseF64 *x = dense_lanes(a, base, k, lanes);
+      const double *x = dense_lanes(a, base, k, lanes);
       /* Lane 0 is the initial value. One chain, strictly left to right. */
       for (size_t i = !base; i < k; ++i)
         acc = op == SIMD_RADD ? acc + x[i] : op == SIMD_RMUL ? acc * x[i]
@@ -159,11 +159,11 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
   double xs[SIMD_CHUNK], ys[SIMD_CHUNK], zs[SIMD_CHUNK];
   for (size_t base = 0; base < n; base += SIMD_CHUNK) {
     size_t k = n - base < SIMD_CHUNK ? n - base : SIMD_CHUNK, i;
-    const DenseF64 *x = dense_lanes(a, base, k, xs);
-    const DenseF64 *y = b.owner ? dense_lanes(b, base, k, ys) : NULL;
-    const DenseF64 *z = c.owner ? dense_lanes(c, base, k, zs) : NULL;
+    const double *x = dense_lanes(a, base, k, xs);
+    const double *y = b.owner ? dense_lanes(b, base, k, ys) : NULL;
+    const double *z = c.owner ? dense_lanes(c, base, k, zs) : NULL;
     /* The result is a new allocation. Only one of p and m is in bounds. */
-    DenseF64 *DENSE_RESTRICT p = (DenseF64 *)h->fields + (compare ? 0 : base);
+    double *DENSE_RESTRICT p = (double *)h->fields + (compare ? 0 : base);
     uint8_t *DENSE_RESTRICT m = (uint8_t *)h->fields + (compare ? base : 0);
     switch (op) {
     case SIMD_ADD: for (i = 0; i < k; ++i) p[i] = simd_canonical(x[i] + y[i]); break;
@@ -333,8 +333,12 @@ static void simd_put(Counts *counts, Header *h, size_t at, Slot v, size_t base, 
   char *to = (char *)h->fields + at * h->stride;
   if (v.kind == ARRAY && v.owner->descriptor == d) {
     rt_copy(counts, to, (const char *)v.ptr + base * h->stride, n * h->stride);
-  } else if (d == wide_lanes) {
-    if (n) dense_widen((DenseF64 *)to, v, base, n);
+    return;
+  }
+  /* Copying lanes into another layout is a copy too. A scalar is not. */
+  if (counts && v.kind == ARRAY) counts->copy_bytes += n * h->stride;
+  if (d == wide_lanes) {
+    if (n) dense_widen((double *)to, v, base, n);
   } else {
     for (size_t i = 0; i < n; ++i)
       write_integer(h, at + i, v.kind == ARRAY ? ((const Slot *)v.ptr)[base + i].word : v.word);
@@ -368,6 +372,8 @@ static int simd_packed_store(Frame *f, const Site *s, Slot *dst, Slot src, size_
   }
   h = simd_packed(f, n, d == wide_lanes ? 8 : dst->owner->stride, d);
   if (!h) return -1;
+  /* The lanes kept from a shared destination are its copy on write. */
+  if (!unique(dst->owner)) cow(f->counts, (n - count) * h->stride);
   simd_put(f->counts, h, 0, *dst, 0, at);
   simd_put(f->counts, h, at, src, 0, count);
   simd_put(f->counts, h, at + count, *dst, at + count, n - at - count);
@@ -468,6 +474,9 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
       h = simd_new(f, n);
       if (!h)
         return report(ctx, s, 7, "allocation failed");
+      /* As for Array updates: kept Slots are a copy, stored ones are not. */
+      if (f->counts) f->counts->copy_bytes += (n - count) * sizeof(Slot);
+      if (!unique(a.owner)) cow(f->counts, (n - count) * sizeof(Slot));
       for (size_t i = 0; i < n; ++i) {
         size_t j = i - (size_t)at;
         h->fields[i] = retain(f, i >= (size_t)at && j < count ? (op == SIMD_REPLACE ? src : logical_field(src, j)) : logical_field(a, i));
@@ -492,8 +501,8 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
         size_t k = n - base < SIMD_CHUNK ? n - base : SIMD_CHUNK;
         const int64_t *c = simd_words(m, base, k, mask);
         if (d == wide_lanes) {
-          const DenseF64 *x = dense_lanes(a, base, k, fx), *y = dense_lanes(b, base, k, fy);
-          DenseF64 *DENSE_RESTRICT p = (DenseF64 *)h->fields + base;
+          const double *x = dense_lanes(a, base, k, fx), *y = dense_lanes(b, base, k, fy);
+          double *DENSE_RESTRICT p = (double *)h->fields + base;
           for (size_t i = 0; i < k; ++i) p[i] = c[i] ? x[i] : y[i];
         } else {
           const int64_t *x = simd_words(a, base, k, xs), *y = simd_words(b, base, k, ys);

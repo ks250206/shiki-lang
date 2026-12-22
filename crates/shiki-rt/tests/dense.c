@@ -88,12 +88,15 @@ static Slot array(Frame *f, const double *xs, size_t n, int layout) {
   h->depth = 1;
   h->descriptor = layout == NARROW ? narrow_lanes : layout == SLOTS ? NULL : wide_lanes;
   if (layout == SLOTS) h->len = n;
-  if (skip) ((int64_t *)h->fields)[0] = ((int64_t *)h->fields)[n + 1] = bits(-99.0);
+  if (skip) {
+    put_wide_word(h->fields, 0, bits(-99.0));
+    put_wide_word(h->fields, n + 1, bits(-99.0));
+  }
   for (size_t i = 0; i < n; ++i) {
     if (layout == SLOTS) h->fields[i] = (Slot){.kind = FLOAT64, .word = bits(xs[i])};
     else write_real(h, i + skip, bits(xs[i]));
   }
-  return (Slot){.kind = ARRAY, .owner = h, .ptr = (int64_t *)h->fields + skip, .u.len = n};
+  return (Slot){.kind = ARRAY, .owner = h, .ptr = (double *)h->fields + skip, .u.len = n};
 }
 static double lane(Slot v, size_t i) { return number((uint64_t)logical_field(v, i).word); }
 
@@ -167,13 +170,14 @@ static void elementwise(Context *ctx, Frame *f) {
           snprintf(type, sizeof type, "Tensor[%s, %zu]", narrow ? "F32" : "F64", n);
           for (int right = 0; right <= LAYOUTS; ++right)  // The last one broadcasts.
             for (size_t k = 0; k < COUNT(binary); ++k) {
+              double scalar = value(mode);
               for (size_t i = 0; i < n; ++i) xs[i] = value(mode), ys[i] = value(mode);
               f->slots[0] = array(f, xs, n, left);
               f->slots[1] = right < LAYOUTS ? array(f, ys, n, right)
-                                            : (Slot){.kind = FLOAT64, .word = bits(ys[0])};
+                                            : (Slot){.kind = FLOAT64, .word = bits(scalar)};
               Slot out = tensor(ctx, f, binary[k], type, 2);
               for (size_t i = 0; i < n; ++i) {
-                double y = right < LAYOUTS ? lane(f->slots[1], i) : ys[0];
+                double y = right < LAYOUTS ? lane(f->slots[1], i) : scalar;
                 expect(out, i, scalar_op(binary[k], lane(f->slots[0], i), y), narrow);
               }
               clear(f);
@@ -351,7 +355,7 @@ static void checked_integers(Context *ctx, Frame *f) {
         clear(f);
       }
       for (size_t c = 0; c < COUNT(bad); ++c)
-        for (size_t at = 0; at < n; at += n > 17 ? 13 : 1) {
+        for (size_t at = 0; at < n; ++at) {
           for (size_t i = 0; i < n; ++i) xs[i] = (int64_t)i, ys[i] = 1;
           xs[at] = bad[c].x, ys[at] = bad[c].y;
           f->slots[0] = integers(f, xs, n, INTEGER, slots);
@@ -430,6 +434,79 @@ static void vectors(Context *ctx, Frame *f) {
           }
 }
 
+// copy_bytes has every lane written from an array. cow_bytes is the part kept
+// from a destination that is still shared, as for Array updates (ADR 0333).
+static void store_counts(Context *ctx, Frame *f) {
+  enum { N = 9, AT = 3 };
+  static const struct {
+    int dst, src, shared;
+    size_t n;         // Lanes stored.
+    size_t width;     // Bytes per lane of the result.
+    int copied, cow;  // Destination lanes kept by copying, and by copy on write.
+    int in_place;
+  } cases[] = {
+      {WIDE, WIDE, 1, 4, 8, 5, 5, 0},      // Shared.
+      {NARROW, NARROW, 1, 4, 4, 5, 5, 0},
+      {SLOTS, SLOTS, 1, 4, sizeof(Slot), 5, 5, 0},
+      {WIDE, NARROW, 1, 4, 8, 5, 5, 0},
+      {WIDE, WIDE, 0, 4, 8, 0, 0, 1},      // Unique, in place.
+      {NARROW, NARROW, 0, 4, 4, 0, 0, 1},
+      {WIDE, NARROW, 0, 4, 8, 0, 0, 1},
+      {NARROW, WIDE, 0, 4, 8, 5, 0, 0},    // Unique, widened.
+      {NARROW, WIDE, 1, 4, 8, 5, 5, 0},    // Shared and widened.
+      {VIEW, WIDE, 0, 4, 8, 5, 0, 0},      // A unique view is copied, not shared.
+      {WIDE, WIDE, 1, 6, 8, 3, 3, 0},      // Only a prefix is kept.
+  };
+  double xs[N], ys[N];
+  for (int i = 0; i < N; ++i) xs[i] = i * 0.5, ys[i] = -i;  // Exact as F32.
+  for (size_t c = 0; c < COUNT(cases); ++c) {
+    f->slots[0] = array(f, ys, cases[c].n, cases[c].src);
+    f->slots[1] = array(f, xs, N, cases[c].dst);
+    f->slots[2] = (Slot){.kind = INTEGER, .word = AT};
+    Slot pin = cases[c].shared ? retain(f, f->slots[1]) : (Slot){0};
+    Header *owner = f->slots[1].owner;
+    Counts before = *f->counts;
+    CHECK(!simd(ctx, f, SIMD_STORE * 4, 3));
+    Counts *after = f->counts;
+    size_t kept = (size_t)cases[c].cow * cases[c].width;
+    CHECK((f->slots[3].owner == owner) == cases[c].in_place);
+    CHECK(lane_width(f->slots[3]) == cases[c].width);
+    CHECK(after->cow_count - before.cow_count == (kept != 0));
+    CHECK(after->cow_bytes - before.cow_bytes == kept);
+    // Stored lanes are a buffer copy, but plain assignments between Slots.
+    size_t stored = cases[c].dst == SLOTS ? 0 : cases[c].n;
+    CHECK(after->copy_bytes - before.copy_bytes ==
+          ((size_t)cases[c].copied + stored) * cases[c].width);
+    if (cases[c].shared) release(f, &pin);
+    clear(f);
+  }
+  // A replaced scalar is no copy. A store over every lane keeps none.
+  for (int shared = 0; shared < 2; ++shared) {
+    f->slots[0] = array(f, xs, N, WIDE);
+    f->slots[1] = (Slot){.kind = INTEGER, .word = AT};
+    f->slots[2] = (Slot){.kind = FLOAT64, .word = bits(7.0)};
+    Slot pin = shared ? retain(f, f->slots[0]) : (Slot){0};
+    Counts before = *f->counts;
+    CHECK(!simd(ctx, f, SIMD_REPLACE * 4, 3));
+    size_t kept = shared ? (N - 1) * 8 : 0;
+    CHECK(f->counts->cow_count - before.cow_count == (size_t)shared);
+    CHECK(f->counts->cow_bytes - before.cow_bytes == kept);
+    CHECK(f->counts->copy_bytes - before.copy_bytes == kept);
+    if (shared) release(f, &pin);
+    clear(f);
+  }
+  f->slots[0] = array(f, ys, N, WIDE);
+  f->slots[1] = array(f, xs, N, WIDE);
+  f->slots[2] = (Slot){.kind = INTEGER, .word = 0};
+  Slot pin = retain(f, f->slots[1]);
+  Counts before = *f->counts;
+  CHECK(!simd(ctx, f, SIMD_STORE * 4, 3));
+  CHECK(f->counts->cow_count == before.cow_count);
+  CHECK(f->counts->copy_bytes - before.copy_bytes == N * 8);
+  release(f, &pin);
+  clear(f);
+}
+
 // Lane moves keep the packed layout, never alias a shared array, and update a
 // unique one in place.
 static void moves(Context *ctx, Frame *f) {
@@ -499,6 +576,7 @@ static void moves(Context *ctx, Frame *f) {
     CHECK(logical_field(f->slots[3], 8).word == -1 && logical_field(f->slots[3], 7).word == 8);
     clear(f);
   }
+  store_counts(ctx, f);
   // An F64 with a tape index is not a plain lane.
   f->slots[0] = (Slot){.kind = FLOAT64, .word = bits(1.5), .inner = 7};
   f->slots[1] = (Slot){.kind = INTEGER, .word = 3};

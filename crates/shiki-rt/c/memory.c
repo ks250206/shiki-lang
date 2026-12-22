@@ -418,13 +418,27 @@ static void write_integer(Header *h, size_t i, int64_t word) {
   if (h->descriptor == int_lanes) ((int64_t *)h->fields)[i] = word;
   else ((uint8_t *)h->fields)[i] = (uint8_t)word;
 }
+// Every reader and writer of packed real lanes uses one effective type, float
+// or double. Slot words are int64_t, and memcpy from an int64_t object would
+// give allocated lanes that type (C99 6.5p6). The word therefore crosses in a
+// double object. Only bytes move, so signaling NaNs survive.
+static int64_t wide_word(const void *lanes, size_t i) {
+  int64_t word;
+  memcpy(&word, (const double *)lanes + i, sizeof word);
+  return word;
+}
+static void put_wide_word(void *lanes, size_t i, int64_t word) {
+  double x;
+  memcpy(&x, &word, sizeof x);
+  memcpy((double *)lanes + i, &x, sizeof x);
+}
 static Slot real_at(Slot v, size_t i) {
   Slot part = {.kind = v.owner->descriptor == f32_lanes ? FLOAT32 : FLOAT64};
   if (single_lanes(v.owner)) {
     double x = ((const float *)v.ptr)[i];
     memcpy(&part.word, &x, sizeof(x));
   } else {
-    part.word = ((const int64_t *)v.ptr)[i];
+    part.word = wide_word(v.ptr, i);
   }
   return part;
 }
@@ -434,7 +448,7 @@ static void write_real(Header *h, size_t i, int64_t bits) {
     memcpy(&x, &bits, sizeof(x));
     ((float *)h->fields)[i] = (float)x;
   } else {
-    ((int64_t *)h->fields)[i] = bits;
+    put_wide_word(h->fields, i, bits);
   }
 }
 static Slot pair_part(Slot v, size_t i) {

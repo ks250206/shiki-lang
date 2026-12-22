@@ -159,6 +159,17 @@ the bits it had before. No BLAS, `-m` flag or CPU detection is needed.
 - **Integers.** `Int` addition and subtraction collect the overflow sign over a
   chunk. If any lane overflows, the partial result is freed and the Shiki body
   runs from lane 0, so the first failing lane and its position are the same.
+- **Effective types.** `F64` lanes are `double` and `F32` lanes are `float` in
+  every C reader and writer, so strict aliasing holds without a compiler
+  extension. A Slot word is `int64_t` and crosses through a `double` object
+  (`wide_word`, `put_wide_word`), because `memcpy` straight from the word would
+  give allocated memory the type `int64_t` (C99 6.5p6).
+- **Counters.** A store counts the lanes it copies from arrays in `copy_bytes`,
+  also when it widens them. The destination lanes that it keeps while the array
+  is still shared are also `cow_bytes`, and add one to `cow_count`. A unique
+  array counts no copy on write, in place or widened.
+- **`F32` range.** Storing a finite `F64` beyond the `F32` range relies on IEEE 754
+  conversion (C99 Annex F), which gives an infinity.
 - **Autodiff.** With an active tape, the native Tensor kernels still decline
   the operation as before. The gradient and HVP code is not touched. The
   interpreter has its own blocked matmul in Rust and shares no code with C.
@@ -171,8 +182,10 @@ layouts including an offset view, non-square products and partial tiles,
 cancellation, `±0.0`, infinities, subnormals, quiet and signaling NaN, and an
 overflow at each lane position. `abi_boundaries.rs` builds it plain, with `-O3`
 and with ASan and UBSan, each with and without `SHIKI_RT_DISABLE_SIMD`, and
-requires the same digest from all of them. Results are only compared within one
-architecture, because the choice between two NaNs belongs to the CPU.
+requires the same digest from all of them. TypeSanitizer (LLVM 22) reports no
+access to a lane through another type, with or without the vector code. Results
+are only compared within one architecture, because the choice between two NaNs
+belongs to the CPU.
 
 ### Measurements
 
@@ -196,6 +209,9 @@ same output with both versions. No case copies a buffer (`copy_bytes` is 0).
 | Matmul 256³ and `max` | 97,008 | 1,068 | 91 | 31,472 MFLOPS |
 | Matmul 256³ and `max`, `F32` | 97,157 | 1,146 | 85 | 29,332 MFLOPS |
 | Hand-written array loop | 163.8 | 174.1 | 0.94 | same machine code |
+
+The 32³ product adds only about 1 ms to a process, so its row is not precise:
+other runs gave 3.5 to 6.1 µs. The kernel alone takes 2.5 µs, against 185 µs.
 
 `benchmarks/simd`, time inside `main`, median of 11 alternating runs:
 
