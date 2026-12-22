@@ -1,13 +1,15 @@
 //! ADR 0310. Select the compiler once, before any host command consumes argv.
+use crate::pipeline::Requested;
 use std::{env, path::Path, process::ExitCode};
 
 // Bound direct WASI compilation by the size of a single function. Expanded
 // literals can create tens of thousands of live IR definitions before the
 // emitter has a chance to color locals. Count expressions, not file bytes,
 // so comments and packages with many small functions stay on the direct path.
-pub fn large_wasi_body(program: &shiki_syntax::Program) -> bool {
+// The name of the first such function locates the shortcut in the route trace.
+pub fn large_wasi_body(program: &shiki_syntax::Program) -> Option<shiki_syntax::Span> {
     const LIMIT: usize = 50_000;
-    program.functions.iter().any(|f| {
+    let large = |f: &&shiki_syntax::Function| {
         if f.body.span.end.saturating_sub(f.body.span.start) < LIMIT {
             return false;
         }
@@ -16,7 +18,8 @@ pub fn large_wasi_body(program: &shiki_syntax::Program) -> bool {
             count += 1;
             count > LIMIT
         })
-    })
+    };
+    program.functions.iter().find(large).map(|f| f.name.span)
 }
 
 fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
@@ -360,21 +363,24 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         return Some(invoke(direct).unwrap_or(ExitCode::FAILURE));
     }
     let native = args[0] == "build" && flags.windows(2).any(|a| a == ["--target", "native"]);
-    let host = !native && env::var_os("SHIKI_PIPELINE_TRACE").is_some()
-        || env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
-    let (request, preflight) = request(args, host)?;
-    if native && !preflight {
+    // Only the pipeline decides whether the host compiles instead. Tracing
+    // must never do so, and neither does strict Core (ADR 0262).
+    let selected = if matches!(args[0].as_str(), "run" | "build") {
         let flag = flags
             .windows(2)
             .find(|a| a[0] == "--pipeline")
             .map(|a| a[1].as_str());
-        if let Err((opt, value)) = crate::pipeline::select(flag) {
-            return Some(crate::invalid_value(
-                opt,
-                Some(&value),
-                crate::pipeline::Requested::VALUES,
-            ));
-        }
+        crate::pipeline::select(flag)
+    } else {
+        Ok(Requested::Auto)
+    };
+    let host = env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
+    let pipeline = *selected.as_ref().unwrap_or(&Requested::Auto);
+    let (request, preflight) = request(args, host, pipeline)?;
+    if let Err((opt, value)) = selected {
+        return Some(crate::invalid_value(opt, Some(&value), Requested::VALUES));
+    }
+    if native && !preflight {
         if !flags
             .iter()
             .any(|s| s == "--save-temps" || s == "--profile")
@@ -395,11 +401,20 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
         return result;
     }
-    invoke(request).filter(|code| !preflight || *code != ExitCode::SUCCESS)
+    let result = invoke(request);
+    if preflight {
+        // The check is not an attempt to build. The host starts afresh.
+        crate::pipeline::route::discard();
+        return result.filter(|code| *code != ExitCode::SUCCESS);
+    }
+    if result.is_none() {
+        crate::pipeline::handoff();
+    }
+    result
 }
 
 // None leaves both execution and usage diagnostics to the host.
-fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
+fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<String>, bool)> {
     let cmd = args.first()?.as_str();
     if !matches!(cmd, "run" | "build" | "check" | "test" | "bench" | "prove") {
         return None;
@@ -413,6 +428,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     let mut json = false;
     let mut policy = false;
     let mut native_options = false;
+    let routed = matches!(cmd, "run" | "build");
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
         let value = if takes_value(flag) {
@@ -437,6 +453,9 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
             | "--cc" | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix"
             | "--iterations" | "--warmup" | "--baseline" => (),
             "--suite" | "--all" | "--watch" => return None,
+            // Stage 2 compiles for both auto and core. Commands without a
+            // pipeline still need the host's usage error.
+            "--pipeline" if routed => (),
             "--pipeline" | "--release" | "--explain" => native_options = true,
             "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed"
             | "--proof-terms" | "--emit-lean" | "--emit-certificate" => host = true,
@@ -453,7 +472,7 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
         target = Some("wasm");
     }
     let native_build = cmd == "build" && target == Some("native");
-    host |= native_options && !native_build;
+    host |= (native_options || pipeline == Requested::Legacy) && !native_build;
     host |= policy
         && !(matches!(target, Some("wasm" | "wasip2"))
             || matches!(cmd, "run" | "build") && target == Some("native"));
@@ -484,14 +503,16 @@ fn request(args: &[String], mut host: bool) -> Option<(Vec<String>, bool)> {
     if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
         if !host
             && target == Some("wasm")
+            && pipeline == Requested::Auto
             && !policy
             && flags.len() == args.len() - 1
             && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
-            && std::fs::read_to_string(path)
-                .ok()
-                .and_then(|s| shiki_syntax::parse_syntax(&s).ok())
-                .is_some_and(|p| large_wasi_body(&p))
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(program) = shiki_syntax::parse_syntax(&text)
+            && let Some(span) = large_wasi_body(&program)
         {
+            crate::pipeline::large_function(span, &[(path.to_owned(), text)]);
+            crate::pipeline::handoff();
             return None;
         }
         if !host
@@ -562,7 +583,7 @@ mod tests {
     fn route(line: &str) -> Option<(Vec<String>, bool)> {
         let mut args = line.split_whitespace().map(String::from).collect();
         normalize(&mut args);
-        request(&args, false)
+        request(&args, false, Requested::Auto)
     }
 
     #[test]
@@ -598,7 +619,7 @@ mod tests {
         let path = dir.path().join("indirect.shiki");
         std::fs::write(&path, "fn main() {}").unwrap();
         let args = vec!["build".into(), path.to_string_lossy().into_owned()];
-        assert_eq!(request(&args, false), Some((args, false)));
+        assert_eq!(request(&args, false, Requested::Auto), Some((args, false)));
     }
 
     #[test]
@@ -690,7 +711,8 @@ mod tests {
             assert!(
                 request(
                     &[cmd.into(), dir.path().to_string_lossy().into_owned()],
-                    false
+                    false,
+                    Requested::Auto,
                 )
                 .is_none()
             );

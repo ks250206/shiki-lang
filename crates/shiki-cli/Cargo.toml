@@ -72,6 +72,10 @@ name = "selfhost_lexer"
 path = "tests/selfhost_lexer.rs"
 
 [[test]]
+name = "selfhost_routes"
+path = "tests/selfhost_routes.rs"
+
+[[test]]
 name = "selfhost_ir"
 path = "tests/selfhost_ir.rs"
 

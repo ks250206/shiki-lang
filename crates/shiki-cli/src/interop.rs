@@ -285,8 +285,6 @@ pub fn component(
     output: Option<&str>,
     json: bool,
 ) -> Fallible<()> {
-    use crate::backend::{emit_snapshot, source_emitter};
-    use shiki_compiler::compiler_host::{PRELUDE, component};
     let ext = match target {
         "wit" => "wit",
         "browser" => "mjs",
@@ -296,7 +294,6 @@ pub fn component(
     if path == input {
         return Err(error("refusing to overwrite source"));
     }
-    crate::pipeline::enter_direct("build", target);
     // Preserve the loader's qualified names, including implicit modules,
     // and the original text before host-only source transformations.
     let mut fields = Vec::new();
@@ -308,11 +305,27 @@ pub fn component(
         fields.extend([name, local, source]);
     }
     let snapshot = fields.join("\0");
+    let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
+    let report = emit_component(&snapshot, target, path, json).inspect_err(|d| {
+        if d.code == "SHK-B001" {
+            crate::pipeline::unsupported("build", target, d);
+        }
+    })?;
+    crate::pipeline::enter_direct("build", target);
+    let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
+    crate::pipeline::published("direct", bytes.len() as usize);
+    print!("{report}");
+    Ok(())
+}
+
+fn emit_component(snapshot: &str, target: &str, path: &str, json: bool) -> Fallible<String> {
+    use crate::backend::{emit_snapshot, source_emitter};
+    use shiki_compiler::compiler_host::{PRELUDE, component};
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
         emit_snapshot(command, data)
     };
-    let description = emit("emit-wit", &snapshot)?;
+    let description = emit("emit-wit", snapshot)?;
     let invalid = |e: std::io::Error| unsupported(Span::default(), e.to_string());
     let hex = if target == "wit" {
         String::new()
@@ -323,16 +336,9 @@ pub fn component(
             &format!("{layout}\0{PRELUDE}\0{snapshot}"),
         )?
     };
-    print!(
-        "{}",
-        component::publish_library(
-            target,
-            path.to_str().ok_or_else(|| error("invalid library path"))?,
-            &description,
-            &hex,
-            json
-        )
-        .map_err(if target == "wit" { invalid } else { error })?
-    );
-    Ok(())
+    component::publish_library(target, path, &description, &hex, json).map_err(if target == "wit" {
+        invalid
+    } else {
+        error
+    })
 }

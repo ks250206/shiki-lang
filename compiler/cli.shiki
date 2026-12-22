@@ -268,22 +268,41 @@ fn host_requirement(pkg: Package, native: Bool) -> Option[resolve.Problem] {
   None
 }
 
+// ADR 0262. Tell the host why Stage 2 gives a program up. The host decides
+// whether to record it, so this cannot affect the build.
+async fn note(event: String, d: resolve.Problem, pkg: Package) -> Unit effects { Async, FileSystem } {
+  let detail = diagnostic(d, pkg.trace_files, pkg.trace_files[0].0, true)
+  let _ = await Fs.write_text("\0" + event, detail)
+}
+
+// A library has no host fallback, so a refusal is its final route.
+async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) -> String effects { Async, FileSystem } {
+  await note("unsupported:generate", d, pkg)
+  diagnostic(d, pkg.files, entry, json)
+}
+
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
 async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
-  if host_requirement(pkg, false).is_none() {
-    return false
+  let d = match host_requirement(pkg, false) {
+    Some(d) => d,
+    None => return false,
   }
   if (await translate_host(pkg.sources)).is_err() {
     return false
   }
+  await note("rejected:requirement", d, pkg)
   (await Fs.read_text("\0host-backend")).is_ok()
 }
 
 // ADR 0310. The standalone compiler lacks this virtual host service. Ask
 // only at a compile-time boundary, before running a test or user program.
-async fn handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
-  await prepare_handoff(d, pkg) && (await Fs.read_text("\0host-backend")).is_ok()
+async fn handoff(phase: String, d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
+  if !(await prepare_handoff(d, pkg)) {
+    return false
+  }
+  await note("rejected:" + phase, d, pkg)
+  (await Fs.read_text("\0host-backend")).is_ok()
 }
 
 async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
@@ -558,7 +577,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
       Ok(c) => c,
       Err(d) => {
-        if await handoff(d, package) {
+        if await handoff("check", d, package) {
           return Ok(())
         }
         return Err(diagnostic(d, package.files, path, json))
@@ -731,8 +750,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     // Hashing the entire compiler for an import cache lookup costs more
     // than parsing a small library. Reuse the syntax from gather directly.
-    let checked = component.checked(pkg.sources, pkg.parsed).map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?
-    let description = component.describe(checked).map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?
+    let checked = match component.checked(pkg.sources, pkg.parsed) { Ok(c) => c, Err(d) => return Err(await refused(d, pkg, entry, json)) }
+    let description = match component.describe(checked) { Ok(text) => text, Err(d) => return Err(await refused(d, pkg, entry, json)) }
     let mut hex = ""
     if backend != "wit" {
       let layout = (await Process.spawn("\0component-layout", [description], "", [], "")).map_err(fn(e: String) { "SHK-B001 " + e })?
@@ -753,7 +772,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         }
       }
-      hex = wasmgc.hex(result.map_err(fn(d: resolve.Problem) { diagnostic(d, pkg.files, entry, json) })?)
+      hex = match result { Ok(bytes) => wasmgc.hex(bytes), Err(d) => return Err(await refused(d, pkg, entry, json)) }
     }
     return (await service("\0component", [backend, out, description, hex, json.to_string()])).map_err(fn(e: String) { "SHK-B001 " + e })
   }
@@ -808,7 +827,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if native && (await prepare_handoff(d, pkg)) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
-        if !native && !device && (await handoff(d, pkg)) {
+        if !native && !device && (await handoff("check", d, pkg)) {
           return Ok(())
         }
         return Err(diagnostic(d, pkg.files, entry, json))
@@ -932,7 +951,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           match core_js.configured(pkg.sources.push(prelude), pkg.files.push(prelude), file, lines, trace_files, disabled) {
             Ok(value) => value,
             Err(e) => {
-              if await handoff(e, pkg) {
+              if await handoff("generate", e, pkg) {
                 return Ok(())
               }
               return Err(diagnostic(e, pkg.files, entry, json))
@@ -940,7 +959,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         },
         Err(d) => {
-          if await handoff(d, pkg) {
+          if await handoff("generate", d, pkg) {
             return Ok(())
           }
           return Err(diagnostic(d, pkg.files, entry, json))
@@ -958,7 +977,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           match retry {
             Ok(value) => value,
             Err(e) => {
-              if await handoff(e, pkg) {
+              if await handoff("generate", e, pkg) {
                 return Ok(())
               }
               return Err(diagnostic(e, pkg.files, entry, json))
@@ -966,7 +985,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         },
         Err(d) => {
-          if await handoff(d, pkg) {
+          if await handoff("generate", d, pkg) {
             return Ok(())
           }
           return Err(diagnostic(d, pkg.files, entry, json))
@@ -1012,7 +1031,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if native && (await prepare_handoff(d, pkg)) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
-        if !native && !device && (await handoff(d, pkg)) {
+        if !native && !device && (await handoff("generate", d, pkg)) {
           return Ok(())
         }
         return Err(diagnostic(d, pkg.files, entry, json))

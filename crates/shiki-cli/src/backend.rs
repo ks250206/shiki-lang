@@ -303,13 +303,10 @@ pub fn compile(
         || target == "wasip2"
         || target == "wasm" && (sources.len() == 1 || parallel_prelude)
     {
-        if target == "wasm"
-            && !numeric_package
-            && crate::pipeline::native_core()
-            && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
-        {
-            return Err(Diagnostic::new("SHK-B001", u.span, u.feature));
-        }
+        // Strict Core tries the same emitter as auto. Only its diagnostic is
+        // explained by the reference lowering, which keeps the span. The
+        // trace has the emitter's own reason under both.
+        let explain = target == "wasm" && !numeric_package && crate::pipeline::native_core();
         if let Some(mut command) = source_emitter("emit-wasi")? {
             let snapshot;
             let input_text = if numeric_package {
@@ -330,7 +327,16 @@ pub fn compile(
                 command.arg("--prelude");
                 wasi_entry.unwrap_or(&sources[0].1)
             };
-            let hex = emit_snapshot(command, input_text)?;
+            let hex = emit_snapshot(command, input_text).map_err(|e| {
+                if explain
+                    && e.code == "SHK-B001"
+                    && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
+                {
+                    crate::pipeline::reject(e.code, &e.message, e.span);
+                    return Diagnostic::new("SHK-B001", u.span, u.feature);
+                }
+                e
+            })?;
             let dest = output.map_or_else(|| input.with_extension("wasm"), PathBuf::from);
             if !run {
                 output_parent(&dest)?;

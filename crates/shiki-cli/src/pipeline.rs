@@ -17,6 +17,9 @@
 //! by mistake is reported as `legacy_fallback`, never as `core`. Records go
 //! only to the file named by `SHIKI_PIPELINE_TRACE`, one JSON line per
 //! process, so standard output and standard error stay exactly as they were.
+//! Besides its final route the line lists the events that led there, in
+//! order: see [`route`]. Neither the trace nor `--pipeline core` selects a
+//! different frontend.
 //!
 //! `shiki run --target jit` and `shiki test --target jit` (ADR 0274) are an
 //! explicit choice of the Core path compiled by Cranelift: [`jit`] compiles
@@ -26,11 +29,16 @@
 //! the time spent in the frontend, in lowering, in code generation and in
 //! execution, each measured separately.
 
-use serde_json::json;
+// The WASI guest has no compiler host library.
+#[cfg(target_family = "wasm")]
+#[allow(dead_code)]
+#[path = "compiler_host/route.rs"]
+pub mod route;
+use serde_json::{Value, json};
+#[cfg(not(target_family = "wasm"))]
+pub use shiki_compiler::compiler_host::route;
 use shiki_syntax::{Diagnostic, Span};
-use std::io::Write;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The pipeline asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,7 +84,6 @@ pub const FORCED_REASON: &str = "forced_legacy_fallback";
 pub const FORCE_LEGACY_ENV: &str = "SHIKI_TEST_FORCE_LEGACY_FALLBACK";
 
 static REQUESTED: OnceLock<Requested> = OnceLock::new();
-static RECORDED: AtomicBool = AtomicBool::new(false);
 /// The reason `auto` falls back on a wired target, set by [`prepare`].
 static FALLBACK: OnceLock<&'static str> = OnceLock::new();
 
@@ -201,11 +208,13 @@ pub fn prepare<T>(
             record(command, target, "core", None);
             Ok(Some(prepared))
         }
-        Err(_) if requested == Requested::Auto => {
+        Err(u) if requested == Requested::Auto => {
+            reject("SHK-B001", u.feature, u.span);
             let _ = FALLBACK.set(CORE_UNSUPPORTED);
             Ok(None)
         }
         Err(u) => {
+            reject("SHK-B001", u.feature, u.span);
             record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
             Err(Diagnostic::new(
                 "SHK-B001",
@@ -327,6 +336,7 @@ pub fn iterations() -> usize {
 /// a file that cannot be written is skipped.
 #[cfg(not(target_family = "wasm"))]
 pub fn timings(command: &str, t: &Timings) {
+    use std::io::Write;
     let Some(path) = std::env::var_os("SHIKI_JIT_TIMINGS").filter(|p| !p.is_empty()) else {
         return;
     };
@@ -361,6 +371,30 @@ pub fn timings(command: &str, t: &Timings) {
 
 /// At the entry of every legacy evaluator, code generator or lowerer.
 pub fn enter_legacy(command: &str, target: &str) {
+    let to = if matches!(target, "interpreter" | "jit" | "gpu") {
+        "evaluator"
+    } else {
+        "legacy_backend"
+    };
+    fall_back(command, target, to);
+}
+
+/// `auto` is the only pipeline that may move a program to a legacy
+/// implementation by itself. Say so in the event, and name the destination.
+fn fall_back(command: &str, target: &str, to: &str) {
+    let permitted = match requested() {
+        Requested::Legacy => None,
+        Requested::Auto => Some(json!("auto")),
+        Requested::Core if forced_legacy() => Some(json!("test_hook")),
+        Requested::Core => Some(Value::Null),
+    };
+    if let Some(permitted) = permitted {
+        route::note(
+            "fallback",
+            route::By::Host,
+            json!({"to": to, "permittedBy": permitted}),
+        );
+    }
     match requested() {
         Requested::Legacy => record(command, target, "legacy", None),
         Requested::Auto => {
@@ -379,33 +413,65 @@ pub fn enter_legacy(command: &str, target: &str) {
     }
 }
 
-/// Append one line to `SHIKI_PIPELINE_TRACE`, once per process. A trace that
-/// cannot be written is skipped rather than reported: the harness requires
-/// the line, so its absence fails there and not in the program's output.
+/// The host decides the route. The first decision of a process is final.
 fn record(command: &str, target: &str, route: &str, reason: Option<&str>) {
-    if RECORDED.swap(true, Ordering::SeqCst) {
-        return;
+    route::finish(None, command, target, requested().name(), route, reason);
+}
+
+/// The sources that host spans refer to. Only events read them.
+static SOURCES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+pub fn trace_sources(sources: &[(String, String)]) {
+    if route::enabled() {
+        let _ = SOURCES.set(sources.to_vec());
     }
-    let Some(path) = std::env::var_os("SHIKI_PIPELINE_TRACE").filter(|p| !p.is_empty()) else {
-        return;
-    };
-    let line = json!({
-        "schemaVersion": 1,
-        "command": command,
-        "target": target,
-        "requestedPipeline": requested().name(),
-        "requestedRoute": requested().name(),
-        "actualRoute": route,
-        "route": route,
-        "reason": reason,
-    });
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+}
+
+fn located(code: &str, feature: &str, span: Span, sources: &[(String, String)]) -> Value {
+    let mut fields = json!({"code": code, "feature": feature});
+    if span.end > span.start
+        && let Some((path, text)) = sources.get(span.file)
     {
-        let _ = writeln!(file, "{line}");
+        let (line, column) = crate::lines::line_column(text, span.start);
+        fields["span"] = json!({"file": path, "startByte": span.start, "endByte": span.end});
+        fields["line"] = json!(line);
+        fields["column"] = json!(column);
     }
+    fields
+}
+
+/// The host's own attempt failed. A step that already explained the failure
+/// as an event returns it as this diagnostic too: keep the first.
+pub fn reject(code: &str, feature: &str, span: Span) {
+    reject_in("generate", code, feature, span);
+}
+
+fn reject_in(phase: &str, code: &str, feature: &str, span: Span) {
+    if !route::host_rejected() {
+        let sources = SOURCES.get().map_or(&[][..], Vec::as_slice);
+        let mut fields = located(code, feature, span, sources);
+        fields["phase"] = json!(phase);
+        route::note("host_rejected", route::By::Host, fields);
+    }
+}
+
+/// The program was sent to the bundled runner, which cannot run it either.
+#[cfg(not(target_family = "wasm"))]
+pub fn bundle_refused(d: &Diagnostic) {
+    reject_in("bundle", d.code, &d.message, d.span);
+}
+
+/// The file a host build published.
+#[cfg(not(target_family = "wasm"))]
+pub fn published(artifact: &str, bytes: usize) {
+    route::output(route::By::Host, artifact, bytes as u64);
+}
+
+/// The host cannot build or run the program on a target without a fallback.
+#[cfg(not(target_family = "wasm"))]
+pub fn unsupported(command: &str, target: &str, d: &Diagnostic) {
+    reject(d.code, &d.message, d.span);
+    record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
 }
 
 /// An explicit Core request never permits a bundled runner.
@@ -522,13 +588,13 @@ pub fn enter_direct(command: &str, target: &str) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn wasip2_unsupported(command: &str) {
-    let reason = if use_runner() {
-        LEGACY_UNSUPPORTED
+pub fn wasip2_unsupported(command: &str, d: &Diagnostic) {
+    if use_runner() {
+        // Nothing was generated, so no program was rejected.
+        record(command, "wasip2", "unsupported", Some(LEGACY_UNSUPPORTED));
     } else {
-        CORE_UNSUPPORTED
-    };
-    record(command, "wasip2", "unsupported", Some(reason));
+        unsupported(command, "wasip2", d);
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -537,7 +603,53 @@ pub fn use_runner() -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub const LARGE_FUNCTION: &str = "function exceeds direct WASI expression budget";
+
+/// The bundling shortcut for a very large function. It replaces an attempt
+/// at direct generation, so it is the reason for the fallback itself. The
+/// router and the host both apply it to one program: record it once.
+#[cfg(not(target_family = "wasm"))]
+pub fn large_function(span: Span, sources: &[(String, String)]) {
+    if !route::seen("large_function") {
+        route::note(
+            "large_function",
+            route::By::Host,
+            located("SHK-B001", LARGE_FUNCTION, span, sources),
+        );
+    }
+}
+
+/// After [`large_function`]. Only `auto` and `legacy` take the shortcut.
+#[cfg(not(target_family = "wasm"))]
+pub fn enter_large(command: &str) {
+    let _ = FALLBACK.set(CORE_UNSUPPORTED);
+    fall_back(command, "wasm", "bundled_runner");
+}
+
+/// Stage 2 asked the host to take over the build or run it was given.
+#[cfg(not(target_family = "wasm"))]
+pub fn handoff() {
+    // Even an older compiler returning a bare request leaves a reason.
+    if route::rejection().is_none() {
+        route::note(
+            "stage2_rejected",
+            route::By::Stage2,
+            json!({"phase": "unknown", "code": "SHK-B001", "feature": "Stage 2 requested host compilation"}),
+        );
+    }
+    route::note(
+        "handoff",
+        route::By::Stage2,
+        json!({"from": "stage2", "to": "host"}),
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub fn enter_runner(command: &str, target: &str, d: &Diagnostic) -> Result<(), Diagnostic> {
+    // An explicit runner request rejected nothing.
+    if !use_runner() {
+        reject(d.code, &d.message, d.span);
+    }
     if requested() == Requested::Core && !forced_legacy() {
         record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
         return Err(Diagnostic::new(
@@ -550,7 +662,13 @@ pub fn enter_runner(command: &str, target: &str, d: &Diagnostic) -> Result<(), D
         ));
     }
     let _ = FALLBACK.set(CORE_UNSUPPORTED);
-    enter_legacy(command, target);
+    // A run needs no artifact: the evaluator takes over in this process.
+    let to = if command == "build" {
+        "bundled_runner"
+    } else {
+        "evaluator"
+    };
+    fall_back(command, target, to);
     Ok(())
 }
 
@@ -561,14 +679,7 @@ pub fn wasmgc(
     checked: &shiki_interpreter::Checked<'_>,
     bindings: bool,
 ) -> Result<Vec<u8>, Diagnostic> {
-    try_wasmgc(command, checked, bindings).inspect_err(|_| {
-        record(command, "wasm-gc", "unsupported", Some(CORE_UNSUPPORTED));
-    })
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub fn record_wasmgc_unsupported(command: &str) {
-    record(command, "wasm-gc", "unsupported", Some(CORE_UNSUPPORTED));
+    try_wasmgc(command, checked, bindings).inspect_err(|d| unsupported(command, "wasm-gc", d))
 }
 
 #[cfg(not(target_family = "wasm"))]

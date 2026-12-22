@@ -176,7 +176,11 @@ pub(crate) fn publish(
     } else {
         native(&path, data)?
     }
+    let bytes = fs::metadata(&path).map_err(io)?.len();
     fs::rename(path, &dest).map_err(|e| output_error(&dest, e))?;
+    if target == "wasm" {
+        crate::pipeline::published("bundled_runner", bytes as usize);
+    }
     if json {
         println!("{}", metadata(&dest, target)?)
     } else {

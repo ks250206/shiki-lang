@@ -238,7 +238,7 @@ jobs:
           SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
           SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
         run: |
-          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_http_sockets --test interop
+          cargo +stable nextest run --locked --release -p shiki-cli --partition hash:${{ matrix.shard }} --test wasip2 --test wasi_http_sockets --test interop --test selfhost_routes
 
   rust:
     needs: [scope, wasi-artifacts]
