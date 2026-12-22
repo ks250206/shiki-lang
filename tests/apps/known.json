@@ -1,0 +1,161 @@
+{
+  "gaps": {
+    "01_log": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method cmp"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method cmp"}, "issues": [657, 637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method cmp"}, "issues": [657, 637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method cmp"}, "issues": [657, 637]}
+    },
+    "03_inventory": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: Core JS operation"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-json"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support intrinsic Json.decode (core_unsupported)"}, "issues": [644]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported WASI intrinsic Json.decode"}, "issues": [644]}
+    },
+    "04_graph": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core prelude set_from"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call BinaryHeap.new"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core prelude set_from"}, "issues": [657, 637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core prelude set_from"}, "issues": [657, 637]}
+    },
+    "05_effects": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core prelude map_from"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core effect State"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core effect State"}, "issues": [640]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core effect State"}, "issues": [640]}
+    },
+    "06_async": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core effectful Task.all worker"}, "issues": [589]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: async function"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-async"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]}
+    },
+    "07_numeric": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]}
+    },
+    "08_markdown": {
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported WASI Unicode character properties"}, "issues": [643]}
+    },
+    "09_vm": {
+      "interpreter": {"fingerprint": {"phase": "run", "status": "runtime_mismatch", "diagnostic_code": "SHK-R001", "exit_code": 1, "allowed_diff": {"stderr": {"expected": "09_vm.shiki:30:42: error[SHK-R001]: integer overflow\n", "actual": "09_vm.shiki:30:47: error[SHK-R001]: integer overflow\n"}}}, "issues": [656]}
+    },
+    "10_generic": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core expression"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core expression"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core expression"}, "issues": [638]}
+    },
+    "11_files": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: async function"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-async"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported WASI Unicode character properties"}, "issues": [643]}
+    },
+    "11_files_strict": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: async function"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-async"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported WASI Unicode character properties"}, "issues": [643]}
+    },
+    "11_files_usage": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: async function"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-async"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported WASI Unicode character properties"}, "issues": [643]}
+    },
+    "12_redact": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown name 'Regex.escape'"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-providers"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown name 'Regex.escape'"}, "issues": [642]}
+    },
+    "13_sales": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core expression"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call Csv.columns"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call Csv.columns"}, "issues": [643]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call Csv.columns"}, "issues": [643]}
+    },
+    "14_billing": {
+      "interpreter": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?"}, "issues": [657]},
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?"}, "issues": [657]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?"}, "issues": [657]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown value 'std.time.add_days'; did you mean 'std.time.add'?"}, "issues": [657]}
+    },
+    "15_bigint": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown name 'BigInt@parse'"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-providers"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown name 'BigInt@parse'"}, "issues": [642]}
+    },
+    "16_optimize": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core constructor"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core constructor"}, "issues": [657, 637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core constructor"}, "issues": [657, 637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core constructor"}, "issues": [657, 637]}
+    },
+    "17_cleanup": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core verification ShapeMismatch(enum, Unit)"}, "issues": [656]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: async function"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-async"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]}
+    },
+    "18_queue": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core type Channel"}, "issues": [589]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: async function"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-async"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core type Channel"}, "issues": [647]}
+    },
+    "20_search": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]}
+    },
+    "examples/generator": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core expression"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core expression"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core expression"}, "issues": [638]}
+    },
+    "examples/iterators": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method try_fold"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method try_fold"}, "issues": [657, 637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method try_fold"}, "issues": [657, 637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core method try_fold"}, "issues": [657, 637]}
+    },
+    "examples/queues": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core Deque[Int]"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core Deque[Int]"}, "issues": [657, 637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core Deque[Int]"}, "issues": [657, 637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core Deque[Int]"}, "issues": [657, 637]}
+    },
+    "examples/dijkstra": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core ..<"}, "issues": [637]}
+    },
+    "examples/dyn_shapes": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: bootstrap numeric intrinsic"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-numeric-intrinsics"}
+    },
+    "examples/collections": {
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support intrinsic value.cmp (core_unsupported)"}, "issues": [643]}
+    },
+    "examples/exact": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown name 'BigInt@parse'"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-providers"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-N001", "exit_code": 1, "message": "unknown name 'BigInt@parse'"}, "issues": [642]}
+    },
+    "examples/text": {
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported WASI Unicode character properties"}, "issues": [643]}
+    },
+    "examples/effects": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call Console.capture"}, "issues": [657]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call Console.capture"}, "issues": [657, 637]},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call Console.capture"}, "issues": [657, 637]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core call Console.capture"}, "issues": [657, 637]}
+    },
+    "examples/typed-channels": {
+      "native": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core type Channel"}, "issues": [589]},
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: async function"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-async"},
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support async state machine subset (core_unsupported)"}, "issues": [638]},
+      "wasip2": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported Core type Channel"}, "issues": [647]}
+    },
+    "examples/dataframe": {
+      "wasm-gc": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "wasm-gc does not support intrinsic value.cmp (core_unsupported)"}, "issues": [643]}
+    },
+    "examples/battery": {
+      "js": {"fingerprint": {"phase": "build", "status": "rejected", "diagnostic_code": "SHK-B001", "exit_code": 1, "message": "unsupported on the js target: bootstrap numeric intrinsic"}, "triage": "new-issue-candidate", "epic_context": 654, "group": "js-numeric-intrinsics"}
+    }
+  }
+}

@@ -1,0 +1,64 @@
+// 小さなバイトコードVM: 大きな enum、ループ、トラップ
+//
+// 期待値の根拠: tests/apps/oracle.py の app_09。
+// 手計算: 1 から n の平方和 n(n + 1)(2n + 1) / 6 に n = 100000 を入れると 333338333350000。
+// 最後の命令列は 2^63 - 1 に 1 を足すため、Add の a + b で整数のあふれ (SHK-R001) が起き、終了コードは 1。
+enum Ins { Push(Int), Add, Sub, Mul, Dup, Swap, Jnz(Int), Jmp(Int), Load(Int), Store(Int), Print, Halt }
+
+fn run(code: Array[Ins], limit: Int) -> Result[Array[Int], String] {
+  let mut pc = 0
+  let mut stack: Array[Int] = []
+  let mut mem = Array.filled(8, 0)
+  let mut out: Array[Int] = []
+  let mut steps = 0
+  loop {
+    if steps >= limit {
+      return Err("step limit")
+    }
+    steps += 1
+    let ins = code.get(pc).ok_or(f"pc out of range: {pc}")?
+    pc += 1
+    match ins {
+      Push(n) => { stack .= push(n) },
+      Add | Sub | Mul => {
+        if stack.len() < 2 {
+          return Err(f"stack underflow at {pc - 1}")
+        }
+        let b = stack[stack.len() - 1]
+        let a = stack[stack.len() - 2]
+        stack = stack.take(stack.len() - 2)
+        stack .= push(match ins { Add => a + b, Sub => a - b, _ => a * b })
+      },
+      Dup => { stack .= push(stack[stack.len() - 1]) },
+      Swap => {
+        let n = stack.len()
+        let t = stack[n - 1]
+        stack[n - 1] = stack[n - 2]
+        stack[n - 2] = t
+      },
+      Jnz(to) => {
+        let v = stack[stack.len() - 1]
+        stack = stack.take(stack.len() - 1)
+        if v != 0 { pc = to }
+      },
+      Jmp(to) => { pc = to },
+      Load(k) => { stack .= push(mem[k]) },
+      Store(k) => {
+        mem[k] = stack[stack.len() - 1]
+        stack = stack.take(stack.len() - 1)
+      },
+      Print => { out .= push(stack[stack.len() - 1]) },
+      Halt => return Ok(out),
+    }
+  }
+}
+
+fn main() effects { Console } {
+  // mem0 = n, mem1 = acc : sum of squares
+  let prog = [Push(100000), Store(0), Load(1), Load(0), Dup, Mul, Add, Store(1), Load(0), Push(1), Sub, Dup, Store(0), Jnz(2), Load(1), Print, Halt]
+  println(run(prog, 10000000))
+  println(run([Add], 10))
+  println(run([Jmp(0)], 1000))
+  println(run([Jmp(9)], 1000))
+  println(run([Push(9223372036854775807), Push(1), Add, Halt], 10))
+}

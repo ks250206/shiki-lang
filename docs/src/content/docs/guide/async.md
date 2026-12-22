@@ -359,7 +359,7 @@ shiki build main.shiki --target native --pipeline core -o main
 SHIKI_ASYNC_WORKERS=4 SHIKI_NATIVE_COUNTS=1 ./main
 ```
 
-2 行目は終了時に、同時に動いたタスクの最大数 `async_workers`、作ったスレッドの数 `async_threads`、残ったタスクや待機者の数を標準エラーに書きます。2 つ以上の子が同時に動いている間、その中の `par_map` や表の集計は 1 スレッドで計算します。タスクの数だけスレッドが掛け合わされることを防ぐためです。
+2 行目は終了時に、同時に動いたタスクの最大数 `async_workers`、作ったスレッドの数 `async_threads`、残ったタスクや待機者の数を標準エラーに書きます。タスクの中の `par_map` や表の集計は、ほかのタスクや配列の計算が使っていない CPU の分だけスレッドを増やします。タスクの数だけスレッドが掛け合わされることはありません。CPU の 5 分の 2 は空けておき、タイマーや入出力を待つタスクがすぐに進めるようにします。`SHIKI_DATA_THREADS=N` は、1 つの配列の計算が使うスレッドと、配列の計算が追加するスレッドの合計を N までに抑えます。
 
 親は、すべての子が終わるか、取り消された子の後始末が済んでから進みます。子の `print`・`println` と `Io.stdout()` への `Io.write` は、どの子が先に終わっても引数の順に出力します。`Task.timeout` は、await を含まない無限ループも止めます。どのタスクも進めなくなると、待っている操作はすぐに `Err("deadlock: every task is waiting on a channel or lock")` を返します。チャネルやロックの待ちに 10 秒の上限はありません。区切るには `Task.timeout` を使います。
 

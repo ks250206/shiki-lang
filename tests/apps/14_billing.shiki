@@ -1,0 +1,55 @@
+// 請求日の計算: 月末の扱い、営業日への補正、うるう年、時差
+//
+// 期待値の根拠: tests/apps/oracle.py の app_14。Python の datetime と calendar で計算する。
+// 手計算: 1 月 31 日からの毎月の請求は、2024 年 (うるう年) の 2 月が 29 日、4 月が 30 日になる。
+// 土日は次の月曜日へ動かす。2024-03-31 は日曜日なので 04-01 になる。
+// 1900 と 2100 は 100 で割り切れるためうるう年ではなく、2000 はうるう年である。
+import std.time as time
+
+struct Invoice { due: time.Date, amount: Int }
+
+fn business_day(d: time.Date) -> Result[time.Date, String] {
+  match time.weekday(d)? {
+    6 => time.add_days(d, 2),
+    7 => time.add_days(d, 1),
+    _ => Ok(d),
+  }
+}
+
+fn schedule(start: time.Date, months: Int, total: Int) -> Result[Array[Invoice], String] {
+  let mut out: Array[Invoice] = []
+  let mut rest = total
+  for i in 0..<months {
+    let due = business_day(time.add_months(start, i)?)?
+    // 端数は最後の回に寄せる
+    let amount = if i == months - 1 { rest } else { total / months }
+    rest -= amount
+    out = out.push(Invoice { due, amount })
+  }
+  Ok(out)
+}
+
+fn late_fee(due: time.Date, paid: time.Date, amount: Int) -> Result[Int, String] {
+  let days = time.days_between(due, paid)?
+  Ok(if days <= 0 { 0 } else { amount * days * 146 / 365000 })
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let start = time.date("2024-01-31")?
+  let invoices = schedule(start, 7, 100000)?
+  let paid = time.date("2024-06-10")?
+  for invoice in invoices {
+    let fee = late_fee(invoice.due, paid, invoice.amount)?
+    println(f"{invoice.due.to_string()} w{time.weekday(invoice.due)?} {invoice.amount} fee={fee}")
+  }
+  println([1900, 2000, 2023, 2024, 2100].iter().filter(time.is_leap_year).collect())
+  println(time.days_between(time.date("2000-02-28")?, time.date("2100-03-01")?)?)
+  println(time.date("2023-02-29").is_err())
+  let t = time.parse("2024-12-31T20:30:00Z")?
+  println(time.format(t, "UTC")?)
+  println(time.to_date(t, "Asia/Tokyo")?.to_string())
+  let later = time.add(t, time.duration_add(time.hours(5)?, time.minutes(45)?)?)?
+  println(time.elapsed(t, later)?.to_millis())
+  println(time.to_date(later, "UTC")?.to_string())
+  Ok(())
+}

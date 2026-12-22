@@ -1,0 +1,4 @@
+Ok([333338333350000])
+Err("stack underflow at 0")
+Err("step limit")
+Err("pc out of range: 9")

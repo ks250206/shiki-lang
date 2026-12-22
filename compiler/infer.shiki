@@ -3627,7 +3627,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     Ty.TyFixed(w) => w.starts_with("I"),
     Ty.TyNever => true,
     Ty.TyVar(_) => op == "-",
-    Ty.TyNamed(_, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf),
+    Ty.TyNamed(_, _) => tensor.is_tensor(leaf) || units.dim(leaf) != "" || units.is_complex(leaf) || types.exact_operator(t, "-"),
     _ => false,
   }
   if !negatable && candidates(st, t).contains("Neg") {
@@ -4389,6 +4389,9 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     Ty.TyInt => true,
     Ty.TyFixed(_) => true,
     _ => false,
+  }
+  if types.exact_operator(t, op) {
+    return Ok((st, if diverges { Ty.TyNever } else if ["<", "<=", ">", ">="].contains(op) { Ty.TyBool } else { t }))
   }
   if operator_name(op) != "" && candidates(st, t).contains(operator_name(op)) {
     let result = match t { Ty.TyParam(_) => projection(st, t, interface, "Output")?, _ => t }
@@ -5361,7 +5364,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   let (st, actual) = expect(st, c[c.len() - 1], rhs)?
   if op != "=" {
     let compound = (op == "+=" || op == "-=") && units.dim(resolved) != "" || op == "+=" && resolved == Ty.TyString || types.is_numeric(resolved)
-    if !compound && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
+    if !compound && !types.exact_operator(resolved, op.replace("=", "")) && !candidates(st, resolved).contains(operator_name(op.replace("=", ""))) {
       return Err(invalid(st, target.span, op, current))
     }
   }

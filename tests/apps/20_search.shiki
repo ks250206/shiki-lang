@@ -1,0 +1,96 @@
+// 文書の検索と差分: 転置索引、TF-IDF に似た整数の点数、最長共通部分列による行の差分
+//
+// 期待値の根拠: tests/apps/oracle.py の app_20。Python の辞書と、再帰による LCS で計算する。
+// 手計算: 点数は (語の出現数) * 100 / (語を含む文書数) の和。"cat dog" では文書 0 が
+// 2*100/3 + 1*100/2 = 66 + 50 = 116、文書 2 が 1*100/3 + 3*100/2 = 33 + 150 = 183、文書 1 が 33。
+// 差分は b を消して x を足し、末尾に e を足すので、共通は a, c, d の 3 行。
+struct Index { postings: Map[String, Map[Int, Int]], size: Int }
+enum Edit { Keep(String), Delete(String), Add(String) }
+
+fn words(text: String) -> Array[String] {
+  let mut out: Array[String] = []
+  let mut word = ""
+  for c in text.to_lower().chars() {
+    if c.is_alphabetic() {
+      word += c.to_string()
+    } else if word != "" {
+      out = out.push(word)
+      word = ""
+    }
+  }
+  if word != "" { out.push(word) } else { out }
+}
+
+fn build(docs: Array[String]) -> Index {
+  let mut postings: Map[String, Map[Int, Int]] = Map.new()
+  for (id, doc) in docs.iter().enumerate() {
+    for word in words(doc) {
+      let row = postings.get(word).unwrap_or(Map.new())
+      postings = postings.insert(word, row.insert(id, row.get(id).unwrap_or(0) + 1))
+    }
+  }
+  Index { postings, size: docs.len() }
+}
+
+fn search(index: Index, query: String) -> Array[(Int, Int)] {
+  let mut scores = Array.filled(index.size, 0)
+  for word in words(query) {
+    if let Some(row) = index.postings.get(word) {
+      for (id, count) in row.entries() { scores[id] += count * 100 / row.len() }
+    }
+  }
+  let mut hits: Array[(Int, Int)] = []
+  for (id, score) in scores.iter().enumerate() { if score > 0 { hits = hits.push((-score, id)) } }
+  hits.sorted().iter().map(fn(hit: (Int, Int)) { (hit.1, -hit.0) }).collect()
+}
+
+fn diff(a: Array[String], b: Array[String]) -> Array[Edit] {
+  let mut lcs = Array.filled(a.len() + 1, Array.filled(b.len() + 1, 0))
+  for i in (0..<a.len()).rev() {
+    for j in (0..<b.len()).rev() {
+      lcs[i][j] = if a[i] == b[j] {
+        lcs[i + 1][j + 1] + 1
+      } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+        lcs[i + 1][j]
+      } else {
+        lcs[i][j + 1]
+      }
+    }
+  }
+  let mut out: Array[Edit] = []
+  let mut i = 0
+  let mut j = 0
+  while i < a.len() || j < b.len() {
+    if i < a.len() && j < b.len() && a[i] == b[j] {
+      out = out.push(Keep(a[i]))
+      i += 1
+      j += 1
+    } else if j == b.len() || i < a.len() && lcs[i + 1][j] >= lcs[i][j + 1] {
+      out = out.push(Delete(a[i]))
+      i += 1
+    } else {
+      out = out.push(Add(b[j]))
+      j += 1
+    }
+  }
+  out
+}
+
+fn main() effects { Console } {
+  let docs = ["The cat, the Dog & the CAT.", "A cat sat; été 四季", "Dog days: a dog-eared cat? No dog!", "nothing here"]
+  let index = build(docs)
+  println(index.postings.len())
+  for query in ["cat dog", "ÉTÉ 四季", "the the", "bird"] { println((query, search(index, query))) }
+  for edit in diff("a\nb\nc\nd".lines(), "a\nx\nc\nd\ne".lines()) {
+    println(match edit {
+      Keep(line) => "  " + line,
+      Delete(line) => "- " + line,
+      Add(line) => "+ " + line,
+    })
+  }
+  // 1 行ごとの差し替えを含む 120 行の差分
+  let old = Array.from_fn(120, fn(i: Int) { f"row {i % 17}" })
+  let new = Array.from_fn(120, fn(i: Int) { if i % 5 == 0 { f"new {i}" } else { f"row {i % 17}" } })
+  let kept = diff(old, new).iter().filter(fn(e: Edit) { match e { Keep(_) => true, _ => false } }).count()
+  println((kept, diff(old, new).len()))
+}

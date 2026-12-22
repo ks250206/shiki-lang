@@ -6,6 +6,8 @@
 //! `ir::verify` (run by `verify_native_counted` before and after every pass)
 //! accept the state machine.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/sanitizer.rs"]
+mod sanitizer;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
@@ -131,41 +133,13 @@ fn same(name: &str, actual: &Output, expected: &Output) {
     );
 }
 
-// Use ASan and UBSan when the host C compiler can link them.
-fn sanitizer(dir: &Path) -> Option<std::path::PathBuf> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let wrapper = dir.join("cc-san");
-    fs::write(
-        &wrapper,
-        "#!/bin/sh\nexec cc -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \"$@\"\n",
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    fs::write(dir.join("probe.c"), "int main(void) { return 0; }\n").unwrap();
-    let probe = Command::new(&wrapper)
-        .current_dir(dir)
-        .args(["probe.c", "-o", "probe.exe"])
-        .output()
-        .ok()?;
-    let runs = probe.status.success()
-        && Command::new(dir.join("probe.exe"))
-            .status()
-            .is_ok_and(|s| s.success());
-    runs.then_some(wrapper)
-}
-
 #[test]
 fn coroutines_match_the_interpreter() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let stage = dir.join("stage1.exe");
     stage1::build(&stage);
-    let san = sanitizer(dir);
+    let san = sanitizer::wrapper(dir);
     fs::write(dir.join("reader.json"), r#"{"read_root":"."}"#).unwrap();
     for (name, source) in FIXTURES {
         fs::write(dir.join(format!("{name}.shiki")), source).unwrap();

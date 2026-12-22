@@ -10,11 +10,24 @@ use crate::native_codegen::jit::Counts;
 use abi::Action;
 use cranelift_module::FuncOrDataId;
 
+mod direct;
+mod early;
+mod flow;
+mod map;
+mod project;
 mod scalar;
 mod version;
-pub(in crate::native_codegen) use scalar::scalar_calls;
+pub use direct::Exclusion;
+pub(in crate::native_codegen) use direct::{DirectCall, direct_calls};
+pub use map::SlotStats;
+pub(in crate::native_codegen) use map::report;
+use map::{Copies, Facts, SlotId, SlotMap};
+use project::Route;
 
-pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Error> {
+pub(in crate::native_codegen) fn imports(
+    m: &mut impl Module,
+    value_ops: bool,
+) -> Result<(), Error> {
     for name in [
         "shiki_rt_effect",
         "shiki_rt_frame",
@@ -25,6 +38,10 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
         "shiki_rt_simd",
     ] {
         import(m, name)?;
+    }
+    if value_ops {
+        import(m, "shiki_rt_project")?;
+        import(m, "shiki_rt_text_eq")?;
     }
     Ok(())
 }
@@ -59,6 +76,13 @@ fn loop_edges(f: &Function) -> BTreeSet<(usize, usize)> {
     edges
 }
 
+/// #617, as in memory.c. An edge whose dying owners become reuse tokens, and
+/// a value operation with a trailing token word before its descriptor.
+const REUSE_EDGE: usize = 1 << 31;
+const REUSE: usize = 512;
+/// Release the children of a unique owner and keep its storage in the slot.
+const DETACH: usize = 259;
+
 /// `shiki_rt_simd`: no packed result, run the portable kernel body.
 const SIMD_FALLBACK: u32 = 0xffff_fff0;
 
@@ -79,7 +103,25 @@ struct Slots<'a, 'b, M> {
     rc: bool,
     option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
+    /// Options kept in registers. Empty in a function with a Slot frame.
+    pairs: BTreeMap<ValueId, direct::Pair>,
+    /// Size of the area that all direct calls of this body share for their
+    /// results. `None` gives each call its own, as before #610.
+    shared_lanes: Option<usize>,
+    /// That area, from the first direct call on.
+    result_area: Option<cranelift_codegen::ir::StackSlot>,
+    /// The only translation from a value to its Slot (#609).
+    map: SlotMap,
+    /// Scalars of which the Slot holds the current value at this point.
     synced: BTreeSet<ValueId>,
+    /// The scalar each Slot was last written with in the current block. A
+    /// Slot without an entry is as the block found it.
+    occupant: BTreeMap<SlotId, ValueId>,
+    /// The region of [`SlotMap::written`] that is being emitted.
+    region: usize,
+    /// Stores of dominating blocks. None with the `slot-sync` pass disabled.
+    flow: Option<flow::Flow>,
+    elided_syncs: usize,
     complex: BTreeSet<ValueId>,
     proofs: Proofs,
     lane: Option<(version::Lane, Value)>,
@@ -96,7 +138,22 @@ impl<M: Module> Body<'_, '_, M> {
         self.b.inst_results(call).first().copied()
     }
     fn data(&mut self, bytes: Vec<u8>) -> Result<Value, Error> {
-        let (id, buf) = match &mut self.rt.slot_pool {
+        let offset = self.intern(&bytes)?;
+        Ok(self.constant(offset))
+    }
+    /// The two variant names a printed option refers to, eight bytes apart.
+    fn option_names(&mut self) -> Result<Value, Error> {
+        let offset = match self.rt.option_names {
+            Some(offset) => offset,
+            None => {
+                let offset = self.intern(b"None\0\0\0\0Some\0")?;
+                *self.rt.option_names.insert(offset)
+            }
+        };
+        Ok(self.constant(offset))
+    }
+    fn intern(&mut self, bytes: &[u8]) -> Result<i64, Error> {
+        let (_, buf) = match &mut self.rt.slot_pool {
             Some(pool) => pool,
             None => self
                 .rt
@@ -108,14 +165,18 @@ impl<M: Module> Body<'_, '_, M> {
         }
         let offset = i64::try_from(buf.len())
             .map_err(|_| reject(Span::default(), "native slot data size"))?;
-        buf.extend_from_slice(&bytes);
+        buf.extend_from_slice(bytes);
+        Ok(offset)
+    }
+    fn constant(&mut self, offset: i64) -> Value {
+        let (id, _) = self.rt.slot_pool.as_ref().unwrap();
         let g = self.m.declare_data_in_func(*id, self.b.func);
         let base = self.b.ins().symbol_value(self.ptr, g);
-        Ok(if offset == 0 {
+        if offset == 0 {
             base
         } else {
             self.b.ins().iadd_imm_s(base, offset)
-        })
+        }
     }
     // PIC func_addr also creates a COFF .refptr per indirect-call candidate.
     // Put those relocations in one table on MSVC. Mach-O requires the original
@@ -148,25 +209,24 @@ impl<M: Module> Body<'_, '_, M> {
         let g = self.m.declare_data_in_func(id, self.b.func);
         Ok(Some(self.b.ins().symbol_value(self.ptr, g)))
     }
+    /// `words` are physical Slots, except for the reuse pairs of an edge.
     fn site(
         &mut self,
         span: Span,
         dst: usize,
         imm: i64,
-        ids: &[ValueId],
+        words: &[u32],
         extra: &[u8],
     ) -> Result<Value, Error> {
         let mut bytes = imm.to_ne_bytes().to_vec();
-        for n in [span.file, span.start, span.end, dst, ids.len()]
-            .into_iter()
-            .chain(ids.iter().map(|id| id.0))
-        {
+        for n in [span.file, span.start, span.end, dst, words.len()] {
             bytes.extend(
                 u32::try_from(n)
                     .map_err(|_| reject(span, "native slot width"))?
                     .to_ne_bytes(),
             );
         }
+        bytes.extend(words.iter().flat_map(|w| w.to_ne_bytes()));
         bytes.extend(extra);
         bytes.push(0);
         self.data(bytes)
@@ -176,6 +236,35 @@ impl<M: Module> Body<'_, '_, M> {
     }
 }
 impl<M: Module> Slots<'_, '_, M> {
+    /// A Site whose result and operands are Slots of this frame.
+    fn site(
+        &mut self,
+        span: Span,
+        dst: SlotId,
+        imm: i64,
+        ids: &[ValueId],
+        extra: &[u8],
+    ) -> Result<Value, Error> {
+        self.raw_site(span, dst.0 as usize, imm, ids, extra)
+    }
+    /// `dst` is not a Slot of a Core value here: the payload count of an
+    /// edge, the extra result Slot of a kernel, or zero for a trap.
+    fn raw_site(
+        &mut self,
+        span: Span,
+        dst: usize,
+        imm: i64,
+        ids: &[ValueId],
+        extra: &[u8],
+    ) -> Result<Value, Error> {
+        let ids: Vec<_> = ids.iter().map(|&v| self.map.slot(v).0).collect();
+        self.body.site(span, dst, imm, &ids, extra)
+    }
+    fn slot_number(&mut self, v: ValueId) -> Value {
+        let slot = self.map.slot(v);
+        self.body.number(slot.0 as usize)
+    }
+
     // No added CLIF instructions in a timing build. Even instrumented
     // objects may be invoked with a null pointer (including by the JIT).
     fn count(&mut self, offset: usize, amount: i64) {
@@ -209,7 +298,7 @@ impl<M: Module> Slots<'_, '_, M> {
         Ok(())
     }
     fn word(&mut self, v: ValueId, method: u32) -> Value {
-        let id = self.body.number(v.0);
+        let id = self.slot_number(v);
         let k = self.body.number(method as usize);
         self.body
             .helper("shiki_rt_word", &[self.frame, id, k])
@@ -253,7 +342,7 @@ impl<M: Module> Slots<'_, '_, M> {
         ));
         let len_addr = self.body.b.ins().stack_addr(ptr, len_slot, 0);
         let stride_addr = self.body.b.ins().stack_addr(ptr, stride_slot, 0);
-        let seq_arg = self.body.number(cand.seq_id.0);
+        let seq_arg = self.slot_number(cand.seq_id);
         let seq_ref = self.body.m.declare_func_in_func(seq_fn, self.body.b.func);
         let seq_call = self
             .body
@@ -433,7 +522,7 @@ impl<M: Module> Slots<'_, '_, M> {
         ));
         let len_addr = self.body.b.ins().stack_addr(ptr, len_slot, 0);
         let stride_addr = self.body.b.ins().stack_addr(ptr, stride_slot, 0);
-        let seq_arg = self.body.number(cand.seq_id.0);
+        let seq_arg = self.slot_number(cand.seq_id);
         let seq_ref = self.body.m.declare_func_in_func(seq_fn, self.body.b.func);
         let seq_call = self
             .body
@@ -551,14 +640,33 @@ impl<M: Module> Slots<'_, '_, M> {
         payload: usize,
         dead: &[ValueId],
         moves: &[u8],
+        acquire: &[abi::Token],
     ) -> Result<(), Error> {
-        if src.is_empty() && dead.is_empty() {
+        if src.is_empty() && dead.is_empty() && acquire.is_empty() {
             return Ok(());
         }
-        let ids = [src, dst, dead].concat();
+        let mut words: Vec<_> = [src, dst, dead]
+            .concat()
+            .into_iter()
+            .map(|v| self.map.slot(v).0)
+            .collect();
+        let mut payload = payload;
+        // The bridge between the two layouts is the flag in the payload
+        // count: (slot, fields) pairs and their number end the word list.
+        // Only the first word of a pair names a Slot (#609).
+        if !acquire.is_empty() {
+            payload |= REUSE_EDGE;
+            let count = |n: usize| {
+                u32::try_from(n).map_err(|_| reject(Span::default(), "native slot width"))
+            };
+            for t in acquire {
+                words.extend([self.map.slot(t.slot).0, count(t.fields)?]);
+            }
+            words.push(count(acquire.len())?);
+        }
         let site = self
             .body
-            .site(Span::default(), payload, src.len() as i64, &ids, moves)?;
+            .site(Span::default(), payload, src.len() as i64, &words, moves)?;
         self.body.helper("shiki_rt_edge", &[self.frame, site]);
         Ok(())
     }
@@ -721,7 +829,16 @@ impl<M: Module> Slots<'_, '_, M> {
                 {
                     data.push(b'@');
                 }
-                if adt.item.name == "@Complex" {
+                if matches!(
+                    adt.item.name.as_str(),
+                    "std.exact::BigInt"
+                        | "std.exact::Rational"
+                        | "std.exact::Decimal"
+                        | "std.exact::BigFloat"
+                ) {
+                    // The runtime also renders exact numbers inside aggregates.
+                    data.extend(b"@exact");
+                } else if adt.item.name == "@Complex" {
                     data.extend(b"@Complex");
                 } else if adt.item.name != shiki_syntax::TUPLE {
                     data.extend(name.as_bytes());
@@ -749,32 +866,8 @@ impl<M: Module> Slots<'_, '_, M> {
                 let IrTy::Adt(id, _) = i.result.ty else {
                     unreachable!()
                 };
-                let ir::Shape::Enum(cases) = &p.adts[id.0].shape else {
-                    unreachable!()
-                };
                 imm = tag.0 as i64;
-                let name = &cases[tag.0].0.name;
-                let owner = &p.adts[id.0].item.name;
-                if matches!(
-                    owner.as_str(),
-                    "std::wasmgc_prelude::WgTree" | "<prelude>::WgTree"
-                ) {
-                    data.extend(b"@tree");
-                } else if matches!(
-                    owner.as_str(),
-                    "std::wasmgc_prelude::WgOr" | "<prelude>::WgOr"
-                ) {
-                    data.extend(b"@result");
-                } else if let [field] = cases[tag.0].1.as_slice()
-                    && let IrTy::Adt(payload, _) = field.ty
-                    && p.adts[payload.0].item.name
-                        == format!("{owner}@{}", shiki_syntax::variant_name(name))
-                {
-                    // ADR 0120. The generated record already has the variant name.
-                    data.extend(b"@record");
-                } else if name != shiki_syntax::TUPLE {
-                    data.extend(shiki_syntax::variant_name(name).as_bytes());
-                }
+                data.extend(variant_name(p, id, tag.0));
                 if repr == Repr::EnumTag {
                     10
                 } else if repr == Repr::NicheOption {
@@ -835,9 +928,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 if self.body.m.get_name("shiki_rt_perform").is_some()
                     && crate::native_codegen::USER_HOST.contains(&name.as_str())
                 {
-                    let site = self.body.site(
+                    let site = self.site(
                         i.result.span,
-                        i.result.id.0,
+                        self.map.slot(i.result.id),
                         i64::from(repr.is_unboxed_option_or_result()),
                         &args,
                         name.as_bytes(),
@@ -852,9 +945,8 @@ impl<M: Module> Slots<'_, '_, M> {
                         .iter()
                         .position(|x| x == name)
                 {
-                    let site =
-                        self.body
-                            .site(i.result.span, i.result.id.0, index as i64, &args, &[])?;
+                    let dst = self.map.slot(i.result.id);
+                    let site = self.site(i.result.span, dst, index as i64, &args, &[])?;
                     return Ok(self
                         .body
                         .helper("shiki_rt_task", &[self.body.ctx, self.frame, site])
@@ -864,9 +956,8 @@ impl<M: Module> Slots<'_, '_, M> {
                     .iter()
                     .position(|x| x == name)
                 {
-                    let site = self
-                        .body
-                        .site(i.result.span, i.result.id.0, 0, &args, &[])?;
+                    let dst = self.map.slot(i.result.id);
+                    let site = self.site(i.result.span, dst, 0, &args, &[])?;
                     let op = self.body.number(index);
                     return Ok(self
                         .body
@@ -905,7 +996,7 @@ impl<M: Module> Slots<'_, '_, M> {
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
         // Use physical field order (record fields can be reordered).
         let op = if self.rc
-            && matches!(op, 4..=9 | 17 | 18)
+            && matches!(op, 4..=9 | 17 | 18 | 21)
             && step.args.iter().any(|a| matches!(a, Action::Move(_)))
         {
             let mut flags: Vec<_> = args
@@ -922,10 +1013,63 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             op
         };
-        let site = self
-            .body
-            .site(i.result.span, i.result.id.0, imm, &args, &data)?;
+        // The token word follows the move flags. A field read hands over its
+        // source and names the field count. A constructor takes the token of
+        // the named physical Slot (#609).
+        let word = if let Some(v) = step.consume {
+            debug_assert!(matches!(op & 127, 5 | 6));
+            Some(self.map.slot(v).0)
+        } else {
+            step.acquire
+                .map(|t| u32::try_from(t.fields))
+                .transpose()
+                .map_err(|_| reject(i.result.span, "native slot width"))?
+        };
+        let op = if let Some(word) = word {
+            let at = if op & 128 == 0 {
+                0
+            } else {
+                args.len().next_multiple_of(4)
+            };
+            data.splice(at..at, word.to_ne_bytes());
+            op | REUSE
+        } else {
+            op
+        };
+        let dst = self.map.slot(i.result.id);
+        let site = self.site(i.result.span, dst, imm, &args, &data)?;
         Ok(self.operation(site, op))
+    }
+}
+
+/// The display name of a variant, or a marker for a representation which the
+/// runtime treats specially. Empty for a tuple. Without the terminating NUL.
+fn variant_name(p: &Program<Function>, id: ir::AdtId, tag: usize) -> &[u8] {
+    let ir::Shape::Enum(cases) = &p.adts[id.0].shape else {
+        unreachable!()
+    };
+    let name = &cases[tag].0.name;
+    let owner = &p.adts[id.0].item.name;
+    if matches!(
+        owner.as_str(),
+        "std::wasmgc_prelude::WgTree" | "<prelude>::WgTree"
+    ) {
+        b"@tree"
+    } else if matches!(
+        owner.as_str(),
+        "std::wasmgc_prelude::WgOr" | "<prelude>::WgOr"
+    ) {
+        b"@result"
+    } else if let [field] = cases[tag].1.as_slice()
+        && let IrTy::Adt(payload, _) = field.ty
+        && p.adts[payload.0].item.name == format!("{owner}@{}", shiki_syntax::variant_name(name))
+    {
+        // ADR 0120. The generated record already has the variant name.
+        b"@record"
+    } else if name != shiki_syntax::TUPLE {
+        shiki_syntax::variant_name(name).as_bytes()
+    } else {
+        b""
     }
 }
 
@@ -982,9 +1126,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     p: &Program<Function>,
     plan: &abi::Frame,
     loop_mode: LoopMode,
-    option_repr: bool,
+    config: NativeOptConfig,
     proofs: Proofs,
+    compress: bool,
 ) -> Result<(), Error> {
+    let option_repr = config.option_repr;
     let f = &p.functions[n];
     let ptr = m.isa().pointer_type();
     if ptr != I64 {
@@ -994,11 +1140,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
-    let scalar = rt.scalar_calls[n];
+    // The caller and this body read the same plan (#610).
+    let direct = rt.direct[n].clone();
+    let frameless = direct.is_some();
     let incoming = b.block_params(start).to_vec();
     let ctx = incoming[0];
     let null = b.ins().iconst(ptr, 0);
-    let (parent, call, result, counts) = if scalar && !f.signature.params.is_empty() {
+    let (parent, call, result, counts) = if direct.as_ref().is_some_and(|d| !d.uniform()) {
         let counts = if rt.instrument {
             *incoming.last().unwrap()
         } else {
@@ -1060,10 +1208,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let at = body.rt.layout.depth_offset;
         body.b.ins().load(I32, MemFlagsData::new(), ctx, at)
     });
-    let values = plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1);
-    let staging = f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0);
     // Calls never overlap within a single activation. Reserve one scratch
     // closure before the edge staging area and one scoped evidence record.
+    // The closure has a logical ID above every Core value.
     let evidence = f
         .blocks
         .iter()
@@ -1081,8 +1228,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             ));
             body.b.ins().stack_addr(ptr, slot, 0)
         });
-    let scratch = ValueId(values);
-    let size = values + usize::from(evidence.is_some()) + staging;
+    let scratch = ValueId(plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1));
+    let simd_candidates = if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
+        simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut regs = scalar::registers(&mut body.b, plan);
+    if tracking {
+        regs.retain(|id, _| plan.values[id] != Repr::Number(Scalar::F64));
+    }
     let params: Vec<_> = f.blocks[0].params.iter().map(|d| d.id).collect();
     // Verified entry borrows (ADR 0287). The frame elides the retain only
     // when the call site also passes that argument as a caller-pinned Borrow.
@@ -1110,8 +1265,84 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
     let extra = insert || kernel.is_some() || adapter.is_some();
+    // The failure path of a block enters its handler. A vectorized header
+    // also polls on behalf of the protected body it replaces.
+    let handlers: Vec<_> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, block)| {
+            block.unwind.or_else(|| {
+                simd_candidates
+                    .get(&bi)
+                    .and_then(|c| f.blocks[c.first_body].unwind)
+            })
+        })
+        .collect();
+    let comparisons = map::comparisons(f);
+    let complex: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter_map(|d| {
+            matches!(&d.ty, IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex")
+                .then_some(d.id)
+        })
+        .collect();
+    let routes = if config.value_ops && !frameless {
+        project::routes(p, f, plan, &regs, &complex)
+    } else {
+        vec![]
+    };
+    let early = if frameless {
+        vec![]
+    } else {
+        early::plan(f, plan)
+    };
+    let facts = Facts {
+        f,
+        plan,
+        early: &early,
+        regs: &regs,
+        direct: &body.rt.direct,
+        proofs: &proofs,
+        comparisons: &comparisons,
+        routes: &routes,
+        handlers: &handlers,
+        scratch: evidence.is_some().then_some(scratch),
+    };
+    // The differentiation adapters and the fused compiler insertion access
+    // their parameter Slots outside the Core instructions. They are tiny.
+    let mut identity = if !compress {
+        Some("disabled")
+    } else if adapter.is_some() {
+        Some("differentiation adapter")
+    } else if insert {
+        Some("fused insertion")
+    } else {
+        None
+    };
+    let map = match identity {
+        Some(_) => SlotMap::identity(&facts),
+        None => SlotMap::compressed(&facts).unwrap_or_else(|why| {
+            identity = Some(why);
+            SlotMap::identity(&facts)
+        }),
+    };
+    out.slot_frames.push(map.stats(
+        &facts,
+        &f.signature.item.name,
+        direct.as_ref(),
+        body.rt.exclusions[n].clone(),
+        identity,
+    ));
+    let size = map.size;
     let ready = body.b.create_block();
-    let (local, spec) = if scalar {
+    let (local, spec) = if frameless {
         body.b.ins().jump(ready, &[]);
         (null, null)
     } else {
@@ -1119,7 +1350,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             f.signature.item.span,
             if extra { size } else { 0 },
             (size + usize::from(extra)) as i64,
-            &params,
+            &params.iter().map(|&v| map.slot(v).0).collect::<Vec<_>>(),
             &borrows,
         )?;
         let local = body
@@ -1165,11 +1396,6 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
         (local, spec)
     };
-    let simd_candidates = if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
-        simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
-    } else {
-        BTreeMap::new()
-    };
     let trees: BTreeSet<_> = f
         .blocks
         .iter()
@@ -1180,26 +1406,28 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         })
         .filter_map(|d| is_tree(p, &d.ty).then_some(d.id))
         .collect();
-    let mut regs = scalar::registers(&mut body.b, plan);
-    if tracking {
-        regs.retain(|id, _| plan.values[id] != Repr::Number(Scalar::F64));
-    }
+    let pairs = if direct.as_ref().is_some_and(|d| d.composite) {
+        direct::pairs(&mut body.b, plan)
+    } else {
+        BTreeMap::new()
+    };
+    let shared_lanes = body
+        .rt
+        .share_results
+        .then(|| direct::result_lanes(f, &body.rt.direct));
+    let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
     let mut s = Slots {
         regs,
+        pairs,
+        shared_lanes,
+        result_area: None,
+        map,
+        flow,
+        occupant: BTreeMap::new(),
         synced: BTreeSet::new(),
-        complex: f
-            .blocks
-            .iter()
-            .flat_map(|b| {
-                b.params
-                    .iter()
-                    .chain(b.instructions.iter().map(|i| &i.result))
-            })
-            .filter_map(|d| {
-                matches!(&d.ty, IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex")
-                    .then_some(d.id)
-            })
-            .collect(),
+        region: map::frame_region(f),
+        elided_syncs: 0,
+        complex,
         body,
         frame: local,
         counts,
@@ -1210,13 +1438,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         elided: (0, 0),
     };
     s.body.b.switch_to_block(ready);
-    if scalar {
+    if let Some(call) = &direct {
         s.count(std::mem::offset_of!(Counts, frameless_count), 1);
-    }
-    for (j, &id) in params.iter().enumerate() {
-        if scalar {
-            s.define(id, incoming[2 + j]);
-        } else {
+        s.direct_entry(call, &params, &incoming[2..]);
+    } else {
+        for &id in &params {
             s.reload(id);
         }
     }
@@ -1236,6 +1462,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
+    let versioned: BTreeSet<_> = loops
+        .values()
+        .flat_map(|l| l.blocks.keys().copied())
+        .collect();
     // The original header is the non-empty entry guard. Backedges go
     // directly to a per-version header, including the generic fallback.
     // Every copy polls on the same Core edges.
@@ -1248,6 +1478,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     while let Some((bi, emitted, version)) = originals.next().or_else(|| clones.pop()) {
         let block = &f.blocks[bi];
         s.synced.clear();
+        s.occupant.clear();
+        s.region = bi;
+        if let Some(flow) = &mut s.flow {
+            let delivered = flow.enter(bi);
+            let shared = s.map.is_compressed();
+            for d in &block.params[..delivered] {
+                if s.regs.get(&d.id).is_some_and(|r| r.reloads(shared))
+                    && let Some(slot) = s.map.get(d.id)
+                {
+                    s.occupant.insert(slot, d.id);
+                    s.synced.insert(d.id);
+                }
+            }
+        }
         s.body.b.switch_to_block(emitted);
         s.lane = version.map(|(v, ptr): (&version::Loop, Value)| (v.lane, ptr));
         if insert {
@@ -1275,7 +1519,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 AdHvp => 3,
                 _ => unreachable!(),
             };
-            let start = s.body.site(block.span, size, mode, &params, &[])?;
+            let start = s.raw_site(block.span, size, mode, &params, &[])?;
             let status = s.operation(start, 126);
             // Domain errors return Err and skip the callback.
             let early = s.body.b.ins().icmp_imm_s(IntCC::Equal, status, 2);
@@ -1309,12 +1553,30 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         let bp = &plan.blocks[bi];
-        for (inst, step) in block.instructions.iter().zip(&bp.steps) {
+        for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
-            if let Some(value) = s.inline(inst, plan, failure)? {
+            if s.pair_variant(inst) {
+                continue;
+            }
+            let early = early.get(bi).map(|steps| &steps[at]);
+            // Arrays which a later write in this block must find unshared.
+            let unread = early.map_or(&[][..], |e| &e.arrays);
+            let value = if early.is_some_and(|e| e.record) {
+                None
+            } else {
+                s.inline(inst, plan, failure)?
+            };
+            debug_assert_eq!(value.is_some(), early::inlined(inst, plan, &s.regs, early));
+            if let Some(value) = value {
                 // Scalar operations consume only immediates and borrowed projections.
                 debug_assert!(!step.args.iter().any(|a| matches!(a, Action::Move(_))));
                 s.define(d.id, value);
+                // An inline scalar read leaves its last-used source in place.
+                if let Some(t) = step.acquire {
+                    let site = s.raw_site(d.span, 0, t.fields as i64, &[t.slot], &[])?;
+                    s.operation(site, DETACH);
+                }
+                s.transfer(&[], &[], 0, unread, &[], &[])?;
                 continue;
             }
             let effect = match inst.op {
@@ -1337,17 +1599,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
                 if let Op::Call {
                     target: Callee::Direct(id),
-                    args,
                     ..
                 } = &inst.op
-                    && s.body.rt.scalar_calls[id.0]
+                    && let Some(call) = s.body.rt.direct[id.0].clone()
                 {
-                    let value = s.scalar_call(out.functions[id.0], args, d.id, failure, wrapper);
-                    s.define(d.id, value);
+                    let callee = out.functions[id.0];
+                    s.direct_call(callee, &call, inst, step, failure, wrapper)?;
                     continue;
                 }
             }
-            debug_assert!(!scalar, "frameless operation needs a slot");
+            debug_assert!(!frameless, "frameless operation needs a slot");
+            if config.value_ops && s.dedicated(p, inst, step, plan, failure)? {
+                s.transfer(&[], &[], 0, unread, &[], &[])?;
+                continue;
+            }
             let mut args = ir::seq::operands(&inst.op);
             let update = s.dense_update(inst, step);
             if update.is_none() {
@@ -1357,9 +1622,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let target = if let Some((id, perform)) = effect {
                 let record = evidence.unwrap();
                 let message = format!("unhandled operation {}", p.operations[id.0].item.name);
-                let site =
-                    s.body
-                        .site(d.span, scratch.0, id.0 as i64, &args, message.as_bytes())?;
+                let closure = s.map.slot(scratch);
+                let site = s.site(d.span, closure, id.0 as i64, &args, message.as_bytes())?;
                 let action = s.body.number(usize::from(perform));
                 let status = s
                     .body
@@ -1409,13 +1673,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     Callee::Direct(id) => prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]),
                     _ => None,
                 };
-                let spec = s.body.site(
+                let spec = s.site(
                     d.span,
-                    d.id.0,
-                    kernel.unwrap_or(if matches!(target, Callee::Dyn { .. }) {
-                        2
-                    } else {
-                        0
+                    s.map.slot(d.id),
+                    kernel.unwrap_or(match target {
+                        Callee::Dyn { .. } => 2,
+                        // parallel.c splits a map or filter at any element,
+                        // the leaves of a reduction only every 256 (#614).
+                        Callee::Direct(id) if p.functions[id.0].parallel_elements() => 1,
+                        _ => 0,
                     }),
                     &args,
                     &moves,
@@ -1453,7 +1719,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         let mut callee = b.ins().iconst(ptr, 0);
                         for (j, &id) in out.functions.iter().enumerate() {
                             let candidate = &p.functions[j];
-                            if s.body.rt.scalar_calls[j]
+                            if s.body.rt.direct[j].is_some()
                                 || candidate.declaration.is_some()
                                 || candidate.lifted.is_some()
                                     != matches!(target, Callee::Closure(_))
@@ -1525,6 +1791,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             | Op::MakeDyn { .. }
                     ));
             if taken {
+                s.transfer(&[], &[], 0, unread, &[], &[])?;
                 continue;
             }
             let moved: Vec<_> = step
@@ -1538,27 +1805,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     }
                 })
                 .collect();
-            s.transfer(&[], &[], 0, &moved, &[])?;
+            s.transfer(&[], &[], 0, &moved, &[], &[])?;
             if let Some(join) = update {
                 s.body.b.ins().jump(join, &[]);
                 s.body.b.switch_to_block(join);
             }
+            s.transfer(&[], &[], 0, unread, &[], &[])?;
         }
         let t = block.terminator.as_ref().unwrap();
-        let dead = |target: ir::BlockId| {
-            let live = &plan.blocks[target.0].inputs;
-            bp.inputs
-                .iter()
-                .copied()
-                .chain(block.instructions.iter().map(|i| i.result.id))
-                .filter(|v| plan.values[v].mode(false) == abi::PassMode::Own && !live.contains(v))
-                .collect::<Vec<_>>()
-        };
+        // A versioned loop emits its blocks more than once, and only some
+        // copies need a store (#612). Do not rely on the stores of any copy.
+        if let Some(flow) = &mut s.flow
+            && !versioned.contains(&bi)
+        {
+            flow.leave(&s.synced);
+        }
         let mut edges = vec![];
         match &t.kind {
-            Exit::Return(v) if scalar => {
-                let value = s.read(*v);
-                s.body.b.ins().store(MemFlagsData::new(), value, result, 0);
+            Exit::Return(v) if frameless => {
+                s.direct_return(direct.as_ref().unwrap(), *v, result);
                 let zero = s.body.number(0);
                 s.body
                     .b
@@ -1568,7 +1833,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             Exit::Return(v) => {
                 s.sync(&[*v]);
                 let zero = s.body.number(0);
-                let id = s.body.number(v.0);
+                let id = s.slot_number(*v);
                 let take = s
                     .body
                     .number(usize::from(bp.exits[0].args.contains(&Action::Move(*v))));
@@ -1581,28 +1846,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.set_cold_block(blocks[bi]);
                 // A comparison assertion displays the two already evaluated
                 // scalar operands. A plain assertion still uses its static message.
-                let comparison = f.blocks.iter().find_map(|pred| {
-                    let Exit::Branch {
-                        condition, else_, ..
-                    } = &pred.terminator.as_ref()?.kind
-                    else {
-                        return None;
-                    };
-                    if else_.target.0 != bi || code != EXPLICIT_TRAP {
-                        return None;
-                    }
-                    pred.instructions.iter().find_map(|i| match i.op {
-                        Op::Compare(k, x, y)
-                            if i.result.id == *condition && i.result.span == t.span =>
-                        {
-                            Some((k, x, y))
-                        }
-                        _ => None,
-                    })
-                });
-                if let Some((k, x, y)) = comparison {
+                if let Some((k, x, y)) = comparisons[bi] {
                     s.sync(&[x, y]);
-                    let site = s.body.site(t.span, 0, k as i64, &[x, y], &[])?;
+                    let site = s.raw_site(t.span, 0, k as i64, &[x, y], &[])?;
                     s.operation(site, 31);
                 } else {
                     let site = s.body.site(
@@ -1622,7 +1868,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             Exit::Unreachable if adapter.is_some() => {
                 let root = block.instructions[0].result.id;
-                let end = s.body.site(block.span, size, 0, &[root], &[])?;
+                let end = s.raw_site(block.span, size, 0, &[root], &[])?;
                 s.poll(failure)?;
                 let status = s.operation(end, 127);
                 s.check(status, failure);
@@ -1661,7 +1907,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if trees.contains(value) {
                     // Match payloads are projected by shiki_rt_edge, which
                     // cannot trap. Prepare the sorted index before branching.
-                    let site = s.body.site(t.span, 0, 0, &[*value], &[])?;
+                    let site = s.raw_site(t.span, 0, 0, &[*value], &[])?;
                     let status = s.operation(site, 125);
                     s.check(status, failure);
                 }
@@ -1710,25 +1956,28 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             } else if polled.contains(&(bi, e.target.0)) {
                 s.poll(failure)?;
             }
-            // Keep the entire switch projection prefix in field order for
-            // project(v, i). Remaining scalar arguments use SSA parallel copies.
-            let params = &f.blocks[e.target.0].params;
-            let payload = params.len() - e.args.len();
-            let mut src = vec![selector.unwrap_or(ValueId(0)); payload];
-            let mut dst: Vec<_> = params[..payload].iter().map(|p| p.id).collect();
-            let mut moves = vec![0; payload];
-            let mut copies = Vec::new();
-            for (&v, param) in e.args.iter().zip(&params[payload..]) {
-                if s.regs.contains_key(&param.id) {
-                    copies.push((param.id, s.read(v)));
-                } else {
-                    src.push(v);
-                    dst.push(param.id);
-                    moves.push(u8::from(transfer.args.contains(&Action::Move(v))));
-                }
+            if frameless {
+                s.direct_edge(f, e, selector);
+                s.body.b.ins().jump(blocks[e.target.0], &[]);
+                continue;
             }
-            s.transfer(&src, &dst, payload, &dead(e.target), &moves)?;
-            for &id in &dst[..payload] {
+            let edge = Copies::new(f, e, selector, transfer, &s.regs);
+            let copies: Vec<_> = edge
+                .regs
+                .iter()
+                .map(|&(param, v)| (param, s.read(v)))
+                .collect();
+            let dead = s.map.dead(plan, f, bi, e.target, false);
+            s.transfer(
+                &edge.src,
+                &edge.dst,
+                edge.payload,
+                &dead,
+                &edge.moves,
+                &transfer.acquire,
+            )?;
+            s.region = map::edge_region(f, e.target.0);
+            for &id in &edge.dst[..edge.payload] {
                 s.reload(id);
             }
             for (id, value) in copies {
@@ -1753,13 +2002,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.body.b.ins().jump(dest, &[]);
         }
         s.body.b.switch_to_block(failure);
-        let unwind_handler = block.unwind.or_else(|| {
-            simd_candidates
-                .get(&bi)
-                .and_then(|c| f.blocks[c.first_body].unwind)
-        });
-        if let Some(h) = unwind_handler {
-            s.transfer(&[], &[], 0, &dead(h), &[])?;
+        if let Some(h) = handlers[bi] {
+            // A frameless function owns nothing, even if it inspects an option.
+            let dead = if frameless {
+                vec![]
+            } else {
+                s.map.dead(plan, f, bi, h, true)
+            };
+            s.transfer(&[], &[], 0, &dead, &[], &[])?;
             s.body.b.ins().jump(blocks[h.0], &[]);
         } else {
             s.body
@@ -1770,6 +2020,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     }
     out.elided_bounds_checks += s.elided.0;
     out.elided_overflow_checks += s.elided.1;
+    out.elided_syncs += s.elided_syncs;
     let mut body = s.body;
     body.b.switch_to_block(exit);
     if let Some(depth) = entry_depth {
@@ -1794,7 +2045,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().jump(test, &[]);
         body.b.switch_to_block(done);
     }
-    if !scalar {
+    if !frameless {
         body.helper(
             "shiki_rt_finish",
             &[local, parent, call, result, ret, move_ret],

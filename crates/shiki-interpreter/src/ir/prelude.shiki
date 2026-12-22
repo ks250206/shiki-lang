@@ -798,8 +798,43 @@ pub fn array_join(xs: Array[String], sep: String) -> String {
   out
 }
 
+// `merge_sort` with the comparison inline. A closure call per comparison costs
+// several times the comparison itself on native targets.
 pub fn array_sorted[T](xs: Array[T]) -> Array[T] {
-  merge_sort(xs, fn(a: T, b: T) { intrinsic_value_cmp(a, b) })
+  let n = xs.len()
+  let mut src = xs
+  let mut size = 1
+  while size < n {
+    let mut out: Array[T] = []
+    let mut lo = 0
+    while lo < n {
+      let mid = int_min(lo + size, n)
+      let hi = int_min(lo + 2 * size, n)
+      let mut i = lo
+      let mut j = mid
+      while i < mid && j < hi {
+        if intrinsic_value_cmp(src[j], src[i]) >= 0 {
+          out = out.push(src[i])
+          i += 1
+        } else {
+          out = out.push(src[j])
+          j += 1
+        }
+      }
+      while i < mid {
+        out = out.push(src[i])
+        i += 1
+      }
+      while j < hi {
+        out = out.push(src[j])
+        j += 1
+      }
+      lo = hi
+    }
+    src = out
+    size = size * 2
+  }
+  src
 }
 
 pub fn array_sort_by[T](xs: Array[T], f: fn(T, T) -> Int) -> Array[T] { merge_sort(xs, f) }
@@ -818,17 +853,11 @@ pub fn array_pop[T](xs: Array[T]) -> Option[(T, Array[T])] {
   if n == 0 {
     None
   } else {
-    let mut rest: Array[T] = []
-    for i in 0..<(n - 1) { rest = rest.push(xs[i]) }
-    Some((xs[n - 1], rest))
+    Some((xs[n - 1], xs.view(0, n - 1).to_array()))
   }
 }
 
-fn range_of[T](xs: Array[T], lo: Int, hi: Int) -> Array[T] {
-  let mut out: Array[T] = []
-  for i in lo..<hi { out = out.push(xs[i]) }
-  out
-}
+fn range_of[T](xs: Array[T], lo: Int, hi: Int) -> Array[T] { xs.view(lo, hi).to_array() }
 
 pub fn array_take[T](xs: Array[T], n: Int) -> WgOr[Array[T]] {
   if n < 0 { count_error("take") } else { WgOk(range_of(xs, 0, int_min(n, xs.len()))) }
@@ -946,11 +975,17 @@ fn balance[K, V](k: K, v: V, l: WgTree[K, V], r: WgTree[K, V]) -> WgTree[K, V] {
 fn tree_put[K, V](t: WgTree[K, V], k: K, v: V) -> WgTree[K, V] {
   match t {
     WgEmpty => node(k, v, t, t),
-    WgNode(_, _, x, y, l, r) => {
+    WgNode(h, n, x, y, l, r) => {
       let d = intrinsic_value_cmp(k, x)
-      if d < 0 { balance(x, y, tree_put(l, k, v), r) }
-      else if d > 0 { balance(x, y, l, tree_put(r, k, v)) }
-      else { node(x, v, l, r) }
+      if d == 0 { return WgNode(h, n, x, v, l, r) }
+      // Replacing the value of an existing key leaves the shape alone.
+      if d < 0 {
+        let next = tree_put(l, k, v)
+        if size(next) + size(r) + 1 == n { WgNode(h, n, x, y, next, r) } else { balance(x, y, next, r) }
+      } else {
+        let next = tree_put(r, k, v)
+        if size(l) + size(next) + 1 == n { WgNode(h, n, x, y, l, next) } else { balance(x, y, l, next) }
+      }
     },
   }
 }
@@ -2291,7 +2326,8 @@ pub fn array_binary_search[T](xs: Array[T], x: T) -> Result[Int, Int] {
 }
 
 // Keyed heaps evaluate the key once per push. Equal keys remain in FIFO
-// order, including when the original heap is subsequently reused.
+// order, including when the original heap is subsequently reused. The best
+// item is last, so a pop removes the end and a push shifts only better items.
 pub struct WgKeyHeap[T] {
   min: Bool,
   key: fn(T) -> Int,
@@ -2312,25 +2348,39 @@ pub fn binaryheap_is_empty[T](h: WgKeyHeap[T]) -> Bool { h.items.len() == 0 }
 
 pub fn binaryheap_push[T](h: WgKeyHeap[T], x: T) -> WgOr[WgKeyHeap[T]] {
   if !intrinsic_value_nests(x) { return nested(x, h) }
+  let min = h.min
   let key = h.key
+  let mut items = h.items
   let k = key(x)
+  let n = items.len()
   let mut lo = 0
-  let mut hi = h.items.len()
+  let mut hi = n
   while lo < hi {
     let mid = lo + (hi - lo) / 2
-    let m = h.items[mid].0
-    if (h.min && m <= k) || (!h.min && m >= k) { lo = mid + 1 } else { hi = mid }
+    let m = items[mid].0
+    if (min && m > k) || (!min && m < k) { lo = mid + 1 } else { hi = mid }
   }
-  WgOk(WgKeyHeap { min: h.min, key, items: insert_at(h.items, lo, (k, x)) })
+  items = items.push((k, x))
+  let mut i = n
+  while i > lo {
+    items[i] = items[i - 1]
+    i = i - 1
+  }
+  if lo < n { items[lo] = (k, x) }
+  WgOk(WgKeyHeap { min, key, items })
 }
 
 pub fn binaryheap_pop[T](h: WgKeyHeap[T]) -> Option[(T, WgKeyHeap[T])] {
-  let n = h.items.len()
-  if n == 0 { None } else { Some((h.items[0].1, WgKeyHeap { min: h.min, key: h.key, items: range_of(h.items, 1, n) })) }
+  let min = h.min
+  let key = h.key
+  let items = h.items
+  let n = items.len()
+  if n == 0 { None } else { Some((items[n - 1].1, WgKeyHeap { min, key, items: range_of(items, 0, n - 1) })) }
 }
 
 pub fn binaryheap_peek[T](h: WgKeyHeap[T]) -> Option[T] {
-  if h.items.len() == 0 { None } else { Some(h.items[0].1) }
+  let n = h.items.len()
+  if n == 0 { None } else { Some(h.items[n - 1].1) }
 }
 
 // Ordered Task.all for sequential workers. A trap unwinds the partially

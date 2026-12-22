@@ -2,7 +2,7 @@
 //! failure. No arithmetic or external runtime is executed.
 use super::*;
 use crate::ir::{FnId, ValueId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]
 pub struct Trace {
@@ -12,6 +12,10 @@ pub struct Trace {
     pub trapped: bool,
     pub dropped: Vec<(FnId, ValueId)>,
     pub executed: Vec<(FnId, ValueId)>,
+    /// Objects built in the storage of a dead owner (#617).
+    pub reused: usize,
+    /// Tokens whose storage no constructor took.
+    pub abandoned: usize,
 }
 type Check<T> = Result<T, &'static str>;
 type Object = usize;
@@ -62,6 +66,8 @@ impl Heap {
     }
 }
 type Slots = BTreeMap<ValueId, (Object, bool)>;
+/// Reuse tokens by slot. `None` is a token whose owner was not unique.
+type Tokens = BTreeMap<ValueId, Option<Object>>;
 #[derive(Default)]
 struct Run {
     heap: Heap,
@@ -118,6 +124,44 @@ impl Run {
         }
         Ok(out)
     }
+    /// The dead owner in `v` becomes an empty shell. A bit also covers an
+    /// incompatible layout, which must fall back like a shared owner.
+    fn acquire(&mut self, slots: &mut Slots, tokens: &mut Tokens, v: ValueId) -> Check<bool> {
+        let (id, owned) = slots.remove(&v).ok_or("missing reuse owner")?;
+        if !owned {
+            return Err("reuse of a borrow");
+        }
+        self.heap.read(id)?;
+        let unique = self.heap.0[id].0 == 1 && self.choose();
+        if unique {
+            for child in std::mem::take(&mut self.heap.0[id].1) {
+                self.heap.release(child, &mut self.trace)?;
+            }
+        } else {
+            self.heap.release(id, &mut self.trace)?;
+        }
+        if tokens.insert(v, unique.then_some(id)).is_some() {
+            return Err("duplicate reuse token");
+        }
+        Ok(unique)
+    }
+    fn abandon(&mut self, tokens: &mut Tokens, ids: &[ValueId], unwind: bool) -> Check<()> {
+        for v in ids {
+            match tokens.remove(v) {
+                Some(Some(id)) => {
+                    self.trace.abandoned += 1;
+                    self.heap.release(id, &mut self.trace)?;
+                }
+                // The failure list also names tokens of other steps.
+                None if !unwind => return Err("missing reuse token"),
+                _ => {}
+            }
+        }
+        if unwind && !tokens.is_empty() {
+            return Err("leaked reuse token");
+        }
+        Ok(())
+    }
     // Edges into a handler and switch payload projections retain an
     // independent owner before the interrupted block drops its references.
     fn retain_inputs(&mut self, slots: &Slots, ids: &[ValueId]) -> Check<Vec<(Object, bool)>> {
@@ -164,11 +208,14 @@ impl Run {
         }
         // A conditional slot holds either an owned reference or a pin for
         // the whole call. Frame cleanup clears a pin without decrementing it.
-        let cleanup = |actions: &[Action]| {
+        // An acquire already released its owner.
+        let cleanup = |actions: &[Action], spent: &BTreeSet<ValueId>| {
             actions
                 .iter()
                 .copied()
-                .filter(|a| !matches!(a, Action::Release(v) if pins.contains(v)))
+                .filter(
+                    |a| !matches!(a, Action::Release(v) if pins.contains(v) || spent.contains(v)),
+                )
                 .collect::<Vec<_>>()
         };
         let unwind = |run: &mut Self, slots: &Slots, inputs: &[ValueId]| {
@@ -184,6 +231,7 @@ impl Run {
                 .collect::<Check<Vec<_>>>()
         };
         let mut index = 0;
+        let mut tokens = Tokens::new();
         'blocks: loop {
             self.blocks += 1;
             if self.blocks > 256 {
@@ -200,8 +248,15 @@ impl Run {
                 return Err("block inputs");
             }
             let mut slots: Slots = b.inputs.iter().copied().zip(args).collect();
+            if !tokens
+                .keys()
+                .eq(b.tokens.iter().map(|t| &t.slot).collect::<BTreeSet<_>>())
+            {
+                return Err("block reuse tokens");
+            }
+            let mut spent = BTreeSet::new();
             if index == 0 && self.choose() {
-                self.finish(f, &mut slots, &cleanup(&frame.entry_failure))?;
+                self.finish(f, &mut slots, &cleanup(&frame.entry_failure, &spent))?;
                 return Ok(None);
             }
             for s in &b.steps {
@@ -247,12 +302,13 @@ impl Run {
                     }
                     Kind::Read => {
                         self.apply(f, &mut slots, &s.args)?;
+                        // Every read can fail, as in `verify_plan`.
                         // Borrowing the inputs does not imply a scalar result.
                         // Intrinsics such as dense.filled produce a new owner.
-                        if frame.values[&s.result].mode(false) == PassMode::Immediate {
-                            Some(vec![])
-                        } else if self.choose() {
+                        if self.choose() {
                             None
+                        } else if frame.values[&s.result].mode(false) == PassMode::Immediate {
+                            Some(vec![])
                         } else {
                             Some(vec![(self.heap.alloc(vec![], &mut self.trace), true)])
                         }
@@ -268,22 +324,34 @@ impl Run {
                         if fields.iter().any(|a| !a.1) {
                             return Err("escaping borrow");
                         }
-                        Some(vec![(
-                            self.heap
-                                .alloc(fields.into_iter().map(|a| a.0).collect(), &mut self.trace),
-                            true,
-                        )])
+                        let children = fields.into_iter().map(|a| a.0).collect();
+                        let token = match s.consume {
+                            Some(v) => tokens.remove(&v).ok_or("missing reuse token")?,
+                            None => None,
+                        };
+                        let id = if let Some(id) = token {
+                            if self.heap.0[id].0 != 1 || !self.heap.0[id].1.is_empty() {
+                                return Err("reuse of live storage");
+                            }
+                            self.trace.reused += 1;
+                            self.heap.0[id].1 = children;
+                            id
+                        } else {
+                            self.heap.alloc(children, &mut self.trace)
+                        };
+                        Some(vec![(id, true)])
                     }
                     _ => Some(vec![]),
                 };
                 let Some(result) = result else {
+                    self.abandon(&mut tokens, &b.abandon, true)?;
                     if let Some(h) = b.unwind {
                         index = h.0;
                         args = unwind(self, &slots, &frame.blocks[index].inputs)?;
-                        self.finish(f, &mut slots, &cleanup(&s.failure))?;
+                        self.finish(f, &mut slots, &cleanup(&s.failure, &spent))?;
                         continue 'blocks;
                     }
-                    self.finish(f, &mut slots, &cleanup(&s.failure))?;
+                    self.finish(f, &mut slots, &cleanup(&s.failure, &spent))?;
                     return Ok(None);
                 };
                 if result.len() != usize::from(frame.values[&s.result].mode(false) == PassMode::Own)
@@ -292,6 +360,10 @@ impl Run {
                 }
                 if let Some(&value) = result.first() {
                     slots.insert(s.result, value);
+                }
+                if let Some(t) = s.acquire {
+                    self.acquire(&mut slots, &mut tokens, t.slot)?;
+                    spent.insert(t.slot);
                 }
             }
             let mut choice = 0;
@@ -302,13 +374,28 @@ impl Run {
             if let (Destination::Trap, Some(h)) = (e.target, b.unwind) {
                 index = h.0;
                 args = unwind(self, &slots, &frame.blocks[index].inputs)?;
-                self.finish(f, &mut slots, &cleanup(&e.cleanup))?;
+                self.abandon(&mut tokens, &b.abandon, true)?;
+                self.finish(f, &mut slots, &cleanup(&e.cleanup, &spent))?;
                 continue;
             }
+            self.abandon(&mut tokens, &e.abandon, false)?;
             args = vec![];
-            if e.projected > 0 {
+            let steal = e.projected > 0 && e.acquire.iter().any(|t| Some(t.slot) == b.selector);
+            if e.projected > 0 && !steal {
                 let selector = b.selector.ok_or("missing switch owner")?;
                 args = self.retain_inputs(&slots, &vec![selector; e.projected])?;
+            }
+            for t in &e.acquire {
+                self.acquire(&mut slots, &mut tokens, t.slot)?;
+                spent.insert(t.slot);
+            }
+            if steal {
+                // The payload survives its owner, moved or retained. Its
+                // fields are unknown here: use one new witness for each.
+                for _ in 0..e.projected {
+                    self.heap.0.push((1, vec![]));
+                    args.push((self.heap.0.len() - 1, true));
+                }
             }
             for (i, &action) in e.args.iter().enumerate() {
                 if i >= e.explicit
@@ -320,7 +407,7 @@ impl Run {
                     args.extend(self.apply(f, &mut slots, &[action])?);
                 }
             }
-            self.finish(f, &mut slots, &cleanup(&e.cleanup))?;
+            self.finish(f, &mut slots, &cleanup(&e.cleanup, &spent))?;
             match e.target {
                 Destination::Block(id) => index = id.0,
                 Destination::Trap => return Ok(None),

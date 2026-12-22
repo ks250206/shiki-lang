@@ -27,14 +27,8 @@ use std::{
 
 const ALL_CONFIGS: [NativeOptConfig; 4] = [
     NativeOptConfig::none(),
-    NativeOptConfig {
-        option_repr: true,
-        simd: false,
-    },
-    NativeOptConfig {
-        option_repr: false,
-        simd: true,
-    },
+    NativeOptConfig::all().disable(NativeOptPass::Simd),
+    NativeOptConfig::all().disable(NativeOptPass::OptionRepr),
     NativeOptConfig::all(),
 ];
 
@@ -505,7 +499,8 @@ fn main() effects { Console } {
         .unwrap()
         .1;
     assert!(
-        disabled.alloc_count >= 250,
+        // A wrapper built in the storage of a dead one (#617) is still boxed.
+        disabled.alloc_count + disabled.reuse_hit_count >= 250,
         "boxed baseline must allocate Option/Result wrappers, got {disabled:?}"
     );
     assert_eq!(
@@ -846,6 +841,7 @@ fn main() effects { Console } {
         NativeOptConfig {
             option_repr: true,
             simd: true,
+            ..NativeOptConfig::default()
         },
     );
     assert_eq!(simd_off_loops, 0);
@@ -1008,6 +1004,7 @@ fn native_opt_config_parsing_and_isolated_env_subprocesses() {
         NativeOptConfig {
             option_repr: false,
             simd: true,
+            ..NativeOptConfig::default()
         }
     );
     assert_eq!(
@@ -1015,6 +1012,7 @@ fn native_opt_config_parsing_and_isolated_env_subprocesses() {
         NativeOptConfig {
             option_repr: true,
             simd: false,
+            ..NativeOptConfig::default()
         }
     );
     assert_eq!(
@@ -1206,6 +1204,7 @@ fn main() {
                 NativeOptConfig {
                     option_repr: false,
                     simd: false,
+                    ..NativeOptConfig::default()
                 },
             ),
             (
@@ -1213,6 +1212,7 @@ fn main() {
                 NativeOptConfig {
                     option_repr: true,
                     simd: false,
+                    ..NativeOptConfig::default()
                 },
             ),
         ] {
@@ -1274,6 +1274,7 @@ fn main() {{
                 NativeOptConfig {
                     option_repr: true,
                     simd: false,
+                    ..NativeOptConfig::default()
                 },
                 false,
             ),
@@ -1282,6 +1283,7 @@ fn main() {{
                 NativeOptConfig {
                     option_repr: false,
                     simd: false,
+                    ..NativeOptConfig::default()
                 },
                 true,
             ),
@@ -1290,6 +1292,7 @@ fn main() {{
                 NativeOptConfig {
                     option_repr: false,
                     simd: true,
+                    ..NativeOptConfig::default()
                 },
                 false,
             ),
@@ -1553,6 +1556,7 @@ fn main() effects { Console } {
         let config = NativeOptConfig {
             option_repr,
             simd: false,
+            ..NativeOptConfig::default()
         };
         jit::compile_with_config(&checked, config)
             .unwrap()

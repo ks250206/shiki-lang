@@ -1,0 +1,68 @@
+// Markdown の一部を HTML に変換: 文字単位の処理、Unicode
+//
+// 期待値の根拠: tests/apps/oracle.py の app_08。
+// Python の re と html.escape で同じ変換をする。
+// 手計算: "式😀é" は 3 文字で、UTF-8 では 3 + 4 + 2 = 9 バイト。ß の大文字は SS。
+fn escape(s: String) -> String {
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn inline(s: String) -> String {
+  let mut out = ""
+  let mut bold = false
+  let mut code = false
+  let cs = s.chars().collect()
+  let mut i = 0
+  while i < cs.len() {
+    if cs[i] == '`' {
+      out += if code { "</code>" } else { "<code>" }
+      code = !code
+      i += 1
+    } else if !code && cs[i] == '*' && cs.get(i + 1) == Some('*') {
+      out += if bold { "</b>" } else { "<b>" }
+      bold = !bold
+      i += 2
+    } else {
+      out += escape(cs[i].to_string())
+      i += 1
+    }
+  }
+  out
+}
+
+fn render(text: String) -> String {
+  let mut out: Array[String] = []
+  let mut in_list = false
+  let mut fence = false
+  for line in text.lines() {
+    if line.starts_with("```") {
+      out .= push(if fence { "</pre>" } else { "<pre>" })
+      fence = !fence
+      continue
+    }
+    if fence { out .= push(escape(line));
+      continue
+    }
+    let item = line.strip_prefix("- ")
+    if item.is_some() && !in_list { out .= push("<ul>");
+      in_list = true
+    }
+    if item.is_none() && in_list { out .= push("</ul>");
+      in_list = false
+    }
+    match (item, line.chars().take_while(fn(c: Char) { c == '#' }).count()) {
+      (Some(x), _) => { out .= push("<li>" + inline(x) + "</li>") },
+      (None, 0) if line.trim() == "" => (),
+      (None, 0) => { out .= push("<p>" + inline(line) + "</p>") },
+      (None, n) => { out .= push(f"<h{n}>" + inline(line.trim_start_matches("#").trim()) + f"</h{n}>") },
+    }
+  }
+  if in_list { out .= push("</ul>") }
+  out.join("\n")
+}
+
+fn main() effects { Console } {
+  let md = "# 式 **Shiki**\n\nHello `a < b && c` & 😀\n- one\n- **二**\n\n## End\n```\n<raw> **x**\n```"
+  println(render(md))
+  println(("式😀é".len(), "式😀é".byte_len(), "Straße".to_upper(), "ÀÉ".to_lower()))
+}

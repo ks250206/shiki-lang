@@ -1,0 +1,4 @@
+[12, 18, 24]
+Some(18)
+Some(54)
+Err("invalid reading: missing")

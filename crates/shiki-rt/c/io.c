@@ -1,3 +1,7 @@
+#ifdef SHIKI_PROVIDERS
+typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
+extern void shiki_provider_v1_free(ProviderBuffer *);
+#endif
 typedef struct {
   Context *ctx;
   Counts *counts;
@@ -159,6 +163,34 @@ static Slot logical_field(Slot v, size_t i) {
   }
 }
 
+// The facade stores decimal text, or a Bytes field for BigInt. Int-sized
+// BigInts are ASCII and need no linked provider just to print a value.
+static int show_exact(Sink *file, Slot field) {
+  if (field.kind == TEXT) {
+    print_text(file, field, 0);
+    return 1;
+  }
+  if (field.kind != RECORD || field.u.len != 1) return 0;
+  Slot raw = project(field, 0);
+  if (raw.kind != OCTETS || !raw.u.len) return 0;
+  if (*(const unsigned char *)raw.ptr > 1) {
+    write_bytes(file, raw.ptr, raw.u.len);
+    return 1;
+  }
+#ifdef SHIKI_EXACT
+  typedef struct { const void *data; size_t len; } Input;
+  extern U shiki_provider_v1_exact(const Input *, size_t, ProviderBuffer *);
+  Input args[] = {{"format", 6}, {"bigint-le", 9}, {raw.ptr, raw.u.len}};
+  ProviderBuffer out = {0};
+  if (shiki_provider_v1_exact(args, 3, &out)) return 0;
+  write_bytes(file, out.data, out.len);
+  shiki_provider_v1_free(&out);
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 // Iterative traversal also handles a value near the depth limit.
 static int show(Sink *file, Slot root) {
   typedef struct {
@@ -188,6 +220,13 @@ static int show(Sink *file, Slot root) {
     if (v.kind == VARIANT && v.u.len == 1 && v.owner->descriptor &&
         !strcmp(v.owner->descriptor, "@record")) {
       c->v = logical_field(v, 0);
+      continue;
+    }
+    if (v.kind == RECORD && v.u.len && v.owner->descriptor &&
+        !strcmp(v.owner->descriptor, "@exact")) {
+      if (!show_exact(file, project(v, 0))) { free(stack); return 0; }
+      if (!top) break;
+      --top;
       continue;
     }
     if (v.kind == RECORD && v.owner->descriptor && !strcmp(v.owner->descriptor, "$Cell")) {

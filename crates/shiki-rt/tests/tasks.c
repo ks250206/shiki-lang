@@ -118,7 +118,43 @@ static U coroutine(Context *ctx, Frame *parent, const Site *call, int64_t *resul
     shiki_rt_leave(ctx, previous);
     return status;
 }
-const Kernel shiki_program_functions[] = {coroutine};
+
+// Issue #614. A task that runs a data-parallel section. Its ranges either
+// never end on their own or return their input.
+static int endless, stopped_ranges;
+static U range(Context *ctx, Frame *parent, const Site *call, int64_t *result, Counts *counts) {
+    (void)result; (void)counts;
+    // Only the task itself may consume its request, and not before it is back
+    // at the operation it waited for.
+    assert(!task_cancel || task_resuming);
+    while (endless) {
+        if (shiki_rt_poll(ctx)) {
+            __atomic_add_fetch(&stopped_ranges, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+    }
+    parent->slots[call->dst] = retain(parent, parent->slots[call->ids[0]]);
+    return 0;
+}
+static U section(Context *ctx, Frame *parent, const Site *call, int64_t *result, Counts *counts) {
+    (void)call; (void)result;
+    const Site params = {.imm = 3};
+    const struct { int64_t imm; Span span; U dst, n, ids[2]; unsigned char moves[4]; }
+        site = {ELEMENTWISE, {0, 0, 0}, 2, 2, {0, 1}, {0}};
+    Frame *f = shiki_rt_frame(ctx, NULL, NULL, counts, &params);
+    assert(f && data_load(&data_polling) == 1);
+    Header *h = allocate(f, 1024, sizeof(int64_t));
+    assert(h);
+    h->descriptor = int_lanes;
+    f->slots[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1024};
+    U status = shiki_rt_parallel(ctx, f, (const Site *)&site, range, counts);
+    assert(status || (f->slots[2].u.len == 1024 && f->slots[2].owner->descriptor == int_lanes));
+    assert(!data_load(&data_leased) && task_cancel);
+    if (!status) parent->slots[3] = (Slot){.kind = INTEGER};
+    shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+    return status;
+}
+const Kernel shiki_program_functions[] = {coroutine, section};
 
 static Task task(void) {
     cleanups = dropped = 0;
@@ -155,6 +191,71 @@ static void cancellation(void) {
     assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_VALUE);
     assert(!cleanups && !dropped);
     assert(!task_resuming && !task_cancel && !failed && !current);
+}
+
+static void *cancel_soon(void *flag) {
+    nanosleep(&(struct timespec){0, 20000000}, NULL);
+    __atomic_store_n((U *)flag, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+// A request stops the ranges on every thread, is consumed once by the task
+// and leaves nothing for the next section on the same thread.
+static void sections(void) {
+    uint64_t wake;
+    data_grain = 1;
+    data_width();
+    data_cpus = data_limit = 4;
+    for (int round = 0; round < 6; ++round) {
+        Task t = {.closure = {.kind = CLOSURE, .word = 1}, .state = {.kind = INTEGER, .word = 2}};
+        endless = round % 2 == 0;
+        stopped_ranges = 0;
+        pthread_t canceller;
+        if (endless) assert(!pthread_create(&canceller, NULL, cancel_soon, &t.cancel));
+        uint32_t end = task_poll(&t, 7, 0, 1, &wake);
+        if (endless) assert(!pthread_join(canceller, NULL));
+        assert(end == (endless ? SHIKI_TASK_CANCELLED : SHIKI_TASK_VALUE));
+        assert(endless ? stopped_ranges > 1 : !stopped_ranges);
+        assert(!t.cancel && !t.trapped && !t.trap.message);
+        assert(!failed && !pending.message && !task_stopped && !task_cancel && !current);
+        assert(!data_polling && !data_leased);
+    }
+    data_grain = data_limit = 0;
+}
+
+// A resumed task may run a section on the way back to its operation. The
+// request stays pending there and must still reach the task afterwards.
+static void resumed_section(void) {
+    data_grain = 1;
+    data_width();
+    data_cpus = data_limit = 4;
+    endless = 0;
+    for (U early = 0; early < 2; ++early) {
+        U request = early;
+        Context ctx = {0};
+        Counts c = {0};
+        const Site params = {.imm = 4};
+        Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &c, &params);
+        assert(f);
+        data_polling = 1; // as in task_poll
+        task_cancel = &request;
+        task_resuming = 1;
+        for (size_t round = 1; round <= 2; ++round) {
+            assert(!section(&ctx, f, NULL, NULL, &c));
+            assert(c.worker_count == 2 * round); // The caller and a helper.
+            assert(task_cancel == &request && task_resuming && request == early);
+        }
+        task_resuming = 0;
+        request = 1;
+        assert(shiki_rt_poll(&ctx) && !request && task_stopped && failed);
+        free(pending.message);
+        pending = (Pending){0};
+        failed = task_stopped = 0;
+        task_cancel = NULL;
+        data_polling = 0;
+        shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+        assert(c.alloc_count == c.free_count && !data_leased);
+    }
+    data_grain = data_limit = 0;
 }
 
 static Slot record(Frame *f, const char *name, Slot field) {
@@ -339,6 +440,8 @@ static void sharing(void) {
 int main(void) {
     assert(host_start(0, NULL));
     cancellation();
+    sections();
+    resumed_section();
     messages();
     sharing();
     sleep_limits();

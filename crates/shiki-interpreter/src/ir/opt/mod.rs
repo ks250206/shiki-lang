@@ -94,7 +94,7 @@ impl fmt::Display for UnknownOptPass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, dce, all, or none)",
+            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, dce, all, or none)",
             self.token
         )
     }
@@ -130,6 +130,12 @@ impl FromStr for OptPass {
 pub struct OptConfig {
     /// Native ABI pass, outside the Core pass list.
     pub rc_elision: bool,
+    /// Native reuse of dead ADT storage (#617). Requires `rc_elision`.
+    pub reuse: bool,
+    /// Native Slot allocation, outside the Core pass list (#609).
+    pub slot_compression: bool,
+    /// Native calling convention, outside the Core pass list (#610).
+    pub composite_calls: bool,
     /// GPU-only lowering, outside the portable pass list.
     pub tensor_fusion: bool,
     inline: bool,
@@ -154,6 +160,9 @@ impl OptConfig {
     pub const fn all() -> Self {
         Self {
             rc_elision: true,
+            reuse: true,
+            slot_compression: true,
+            composite_calls: true,
             tensor_fusion: true,
             inline: true,
             tail_rec: true,
@@ -170,6 +179,9 @@ impl OptConfig {
     pub const fn none() -> Self {
         Self {
             rc_elision: false,
+            reuse: false,
+            slot_compression: false,
+            composite_calls: false,
             tensor_fusion: false,
             inline: false,
             tail_rec: false,
@@ -229,7 +241,8 @@ impl OptConfig {
     ///
     /// Supports individual pass names (`inline`, `tail-rec`, `iterator-fusion`,
     /// `bounds-check-elim`, `const-fold`, `unreachable-blocks`, `escape-analysis`,
-    /// `dead-value-elim`), native `rc-elision`, the `dce` group (`unreachable-blocks` +
+    /// `dead-value-elim`), native `rc-elision`, `reuse` (`perceus-reuse`),
+    /// `slot-compression` and `composite-calls`, the `dce` group (`unreachable-blocks` +
     /// `dead-value-elim`), `all` / `*`, and `none` / empty tokens.
     pub fn disable_token(&mut self, token: &str) -> Result<(), UnknownOptPass> {
         let trimmed = token.trim();
@@ -248,6 +261,18 @@ impl OptConfig {
             }
             "rc-elision" => {
                 self.rc_elision = false;
+                Ok(())
+            }
+            "reuse" | "perceus-reuse" => {
+                self.reuse = false;
+                Ok(())
+            }
+            "slot-compression" | "slot_compression" => {
+                self.slot_compression = false;
+                Ok(())
+            }
+            "composite-calls" | "composite_calls" => {
+                self.composite_calls = false;
                 Ok(())
             }
             "none" => Ok(()),

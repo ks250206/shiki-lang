@@ -1,8 +1,10 @@
 //! Target layouts and reference obligations after Core verification (ADR 0272).
 mod plan;
+mod reuse;
 mod simulate;
 mod verify;
 pub use plan::*;
+pub use reuse::{Token, plan_reuse};
 pub use simulate::*;
 pub use verify::{verify_plan, verify_repr_plan};
 
@@ -23,15 +25,22 @@ pub const NATIVE_OPT_ENABLE_ENV: &str = "SHIKI_NATIVE_OPT_ENABLE";
 pub enum NativeOptPass {
     OptionRepr,
     Simd,
+    /// Carry scalar Slot stores over dominated blocks (Issue #611).
+    SlotSync,
+    /// Dedicated entry points for frequent `shiki_rt_value` operations
+    /// (Issue #611). Disabled, every operation takes the generic dispatch.
+    ValueOps,
 }
 
 impl NativeOptPass {
-    pub const ALL: [Self; 2] = [Self::OptionRepr, Self::Simd];
+    pub const ALL: [Self; 4] = [Self::OptionRepr, Self::Simd, Self::SlotSync, Self::ValueOps];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::OptionRepr => "option-repr",
             Self::Simd => "simd",
+            Self::SlotSync => "slot-sync",
+            Self::ValueOps => "value-ops",
         }
     }
 }
@@ -52,7 +61,7 @@ impl fmt::Display for UnknownNativeOptPass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown Native optimization pass {:?} (expected option-repr, simd, all, or none)",
+            "unknown Native optimization pass {:?} (expected option-repr, simd, slot-sync, value-ops, all, or none)",
             self.token
         )
     }
@@ -68,6 +77,8 @@ impl FromStr for NativeOptPass {
         match trimmed.to_ascii_lowercase().as_str() {
             "option-repr" | "option_repr" | "optionrepr" => Ok(Self::OptionRepr),
             "simd" | "i64x2" => Ok(Self::Simd),
+            "slot-sync" => Ok(Self::SlotSync),
+            "value-ops" => Ok(Self::ValueOps),
             _ => Err(UnknownNativeOptPass {
                 token: trimmed.to_owned(),
             }),
@@ -80,6 +91,8 @@ impl FromStr for NativeOptPass {
 pub struct NativeOptConfig {
     pub option_repr: bool,
     pub simd: bool,
+    pub slot_sync: bool,
+    pub value_ops: bool,
 }
 
 impl Default for NativeOptConfig {
@@ -87,6 +100,8 @@ impl Default for NativeOptConfig {
         Self {
             option_repr: true,
             simd: false,
+            slot_sync: true,
+            value_ops: true,
         }
     }
 }
@@ -96,6 +111,8 @@ impl NativeOptConfig {
         Self {
             option_repr: true,
             simd: true,
+            slot_sync: true,
+            value_ops: true,
         }
     }
 
@@ -103,6 +120,8 @@ impl NativeOptConfig {
         Self {
             option_repr: false,
             simd: false,
+            slot_sync: false,
+            value_ops: false,
         }
     }
 
@@ -110,6 +129,8 @@ impl NativeOptConfig {
         match pass {
             NativeOptPass::OptionRepr => self.option_repr,
             NativeOptPass::Simd => self.simd,
+            NativeOptPass::SlotSync => self.slot_sync,
+            NativeOptPass::ValueOps => self.value_ops,
         }
     }
 
@@ -117,6 +138,8 @@ impl NativeOptConfig {
         match pass {
             NativeOptPass::OptionRepr => self.option_repr = enabled,
             NativeOptPass::Simd => self.simd = enabled,
+            NativeOptPass::SlotSync => self.slot_sync = enabled,
+            NativeOptPass::ValueOps => self.value_ops = enabled,
         }
         self
     }
@@ -623,6 +646,17 @@ pub const SYMBOLS: &[Symbol] = &[
         name: "shiki_rt_value",
         args: &[Ptr, Ptr, Ptr, U32],
         result: Some(U32),
+    },
+    // Issue #611: frequent `shiki_rt_value` operations without a Site.
+    Symbol {
+        name: "shiki_rt_project",
+        args: &[Ptr, Ptr, Ptr, Ptr],
+        result: None,
+    },
+    Symbol {
+        name: "shiki_rt_text_eq",
+        args: &[Ptr, Ptr],
+        result: Some(Scalar::I64),
     },
     Symbol {
         name: "shiki_rt_edge",

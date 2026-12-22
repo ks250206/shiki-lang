@@ -1,0 +1,64 @@
+// Issue #611: tokenizing, comparing, slicing and joining short strings.
+enum Token { Word(String), Number(Int), Symbol(Char) }
+
+fn tokens(src: String) -> Array[Token] {
+  let chars = src.chars().collect()
+  let mut out: Array[Token] = []
+  let mut i = 0
+  while i < chars.len() {
+    let c = chars[i]
+    if c.is_alphabetic() {
+      let mut word = ""
+      while i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '_') {
+        word += chars[i].to_string()
+        i += 1
+      }
+      out = out.push(Token.Word(word))
+    } else {
+      if c.is_numeric() {
+        let mut n = 0
+        while i < chars.len() && chars[i].is_numeric() {
+          n = n * 10 + chars[i].to_int() - '0'.to_int()
+          i += 1
+        }
+        out = out.push(Token.Number(n))
+      } else {
+        if !c.is_whitespace() { out = out.push(Token.Symbol(c)) }
+        i += 1
+      }
+    }
+  }
+  out
+}
+
+fn keyword(word: String) -> Int {
+  let names = ["let", "fn", "if", "else", "match", "return"]
+  for i in 0..<names.len() { if names[i] == word {
+    return i + 1
+  }
+  }
+  0
+}
+
+fn main() effects { Console } {
+  let line = "let total_sum = if count > 42 { price * 3 + tax } else { return 0 } match 雪 fn"
+  let mut score = 0
+  let mut seen: Map[String, Int] = Map.new()
+  for round in 0..<400 {
+    let mut joined = ""
+    for t in tokens(line) {
+      match t {
+        Token.Word(w) => {
+          score += keyword(w)
+          seen = seen.insert(w, seen.get(w).unwrap_or(0) + 1)
+          joined += w + ";"
+        },
+        Token.Number(n) => { score += n },
+        Token.Symbol(c) => { joined += c.to_string() },
+      }
+    }
+    score += joined.len() + round % 2
+  }
+  println(score)
+  for k in seen.keys() { println(k + "=" + seen.get(k).unwrap_or(0).to_string()) }
+}

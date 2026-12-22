@@ -1,0 +1,63 @@
+// グリッド最短経路 + LRU 風キャッシュ + ライフゲーム
+//
+// 期待値の根拠: tests/apps/oracle.py の app_04。
+// 最短経路はヒープを使わず、変化がなくなるまで全マスを緩和して求める。
+// 手計算: グライダーは 4 世代で (1, 1) だけ動く。40 世代では最初の 5 マスが (10, 10) だけ動く。
+
+struct Cell2 { r: Int, c: Int }
+
+fn grid(n: Int) -> Array[Array[Int]] {
+  Array.from_fn(n, fn(r: Int) { Array.from_fn(n, fn(c: Int) { 1 + (r * 7 + c * 13 + r * c) % 9 }) })
+}
+
+fn shortest(g: Array[Array[Int]]) -> Int {
+  let n = g.len()
+  let mut dist = Array.filled(n * n, 1000000000)
+  let mut heap: BinaryHeap[(Int, Int)] = BinaryHeap.new()
+  dist[0] = g[0][0]
+  heap = heap.push((0 - g[0][0], 0))
+  while let Some(((neg, at), rest)) = heap.pop() {
+    heap = rest
+    let d = 0 - neg
+    if d > dist[at] { continue }
+    let r = at / n
+    let c = at % n
+    for (dr, dc) in [(0, 1), (1, 0), (0, -1), (-1, 0)] {
+      let nr = r + dr
+      let nc = c + dc
+      if nr < 0 || nc < 0 || nr >= n || nc >= n { continue }
+      let nd = d + g[nr][nc]
+      if nd < dist[nr * n + nc] {
+        dist[nr * n + nc] = nd
+        heap = heap.push((0 - nd, nr * n + nc))
+      }
+    }
+  }
+  dist[n * n - 1]
+}
+
+fn life(live: Set[(Int, Int)]) -> Set[(Int, Int)] {
+  let mut count: Map[(Int, Int), Int] = Map.new()
+  for (r, c) in live.to_array() {
+    for dr in -1..=1 {
+      for dc in -1..=1 {
+        if dr != 0 || dc != 0 {
+          let k = (r + dr, c + dc)
+          count = count.insert(k, count.get(k).unwrap_or(0) + 1)
+        }
+      }
+    }
+  }
+  let mut out: Set[(Int, Int)] = Set.new()
+  for (k, n) in count.entries() {
+    if n == 3 || n == 2 && live.contains(k) { out = out.insert(k) }
+  }
+  out
+}
+
+fn main() effects { Console } {
+  println(shortest(grid(60)))
+  let mut glider = Set.from([(0, 1), (1, 2), (2, 0), (2, 1), (2, 2)])
+  for _ in 0..<40 { glider = life(glider) }
+  println(glider.to_array().sorted())
+}

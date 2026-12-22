@@ -1,0 +1,61 @@
+// Appended to the internal std.octets prelude. A field length fits in a
+// nonnegative i32, so all four bytes are valid without per-byte Results.
+fn packet_field(data: ByteBuf, field: Storage) -> ByteBuf {
+  let pos = data.used
+  let n = dense_len(field)
+  let raw = dense_push(data.raw, pos, n % 256)
+  let raw = dense_push(raw, pos + 1, n / 256 % 256)
+  let raw = dense_push(raw, pos + 2, n / 65536 % 256)
+  let raw = dense_push(raw, pos + 3, n / 16777216)
+  ByteBuf { raw: dense_extend(raw, pos + 4, field), used: pos + 4 + n }
+}
+
+pub fn packet(domain: String, op: String, fields: Array[Bytes]) -> Bytes {
+  // A single reservation avoids copying the first operand when adding the second.
+  let mut size = 8 + domain.byte_len() + op.byte_len()
+  for field in fields { size += 4 + dense_len(field.raw) }
+  let mut data = packet_field(ByteBuf.with_capacity(size), dense_utf8(domain))
+  data = packet_field(data, dense_utf8(op))
+  for field in fields { data = packet_field(data, field.raw) }
+  data.to_bytes()
+}
+
+// Text from a provider response with a textual ABI, which is valid UTF-8.
+pub fn packet_text(data: Bytes) -> String { dense_text(data.raw) }
+
+// The part of a valid text between two positions reported by a provider, which
+// lie on scalar boundaries.
+pub fn span_text(data: Bytes, start: Int, end: Int) -> String { dense_text(dense_slice(data.raw, start, end)) }
+
+// The decimal digits at `pos` and the position after them.
+pub fn packet_int(data: Bytes, pos: Int) -> (Int, Int) {
+  let raw = data.raw
+  let end = dense_len(raw)
+  let mut i = pos
+  let mut n = 0
+  while i < end {
+    let digit = dense_at(raw, i) - 48
+    if digit < 0 || digit > 9 { break }
+    n = n * 10 + digit
+    i += 1
+  }
+  (n, i)
+}
+
+// std.bytes.from_utf8. One pass is enough for ASCII, by far the most common input.
+pub fn array_text(data: Array[Int]) -> Result[String, String] {
+  if data.len() > 16777216 {
+    return Err("byte limit exceeded")
+  }
+  let mut ascii = true
+  for x in data {
+    if x < 0 || x > 127 {
+      if x < 0 || x > 255 {
+        return Err("byte outside 0..255")
+      }
+      ascii = false
+    }
+  }
+  let raw = dense_pack(data)
+  if ascii { Ok(dense_text(raw)) } else { decode(Bytes { raw: raw }) }
+}

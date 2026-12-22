@@ -1,0 +1,64 @@
+// ジェネリックなコンテナ、イテレーター、クロージャー、dyn
+//
+// 期待値の根拠: tests/apps/oracle.py の app_10。
+// 手計算: 2 * 3.5 = 7、3 * 2 * 2 = 12。スタックは入れた順の逆に出る。
+// 40 未満で 4 で割ると 1 余る素数は 5、13、17、29、37 で、平方は 25、169、289、841、1369。
+trait Shape { fn area(self: Self) -> F64;
+  fn name(self: Self) -> String { "shape" }
+}
+struct Rect { w: F64, h: F64 }
+struct Circle { r: F64 }
+impl Shape for Rect { fn area(self: Self) -> F64 { self.w * self.h } fn name(self: Self) -> String { "rect" } }
+impl Shape for Circle { fn area(self: Self) -> F64 { 3.0 * self.r * self.r } }
+
+struct Stack[T] { items: Array[T] }
+impl[T] Stack[T] {
+  fn new() -> Stack[T] { Stack { items: [] } }
+  fn push(self: Self, x: T) -> Stack[T] { Stack { items: self.items.push(x) } }
+  fn pop(self: Self) -> Option[(T, Stack[T])] {
+    let n = self.items.len()
+    if n == 0 { None } else { Some((self.items[n - 1], Stack { items: self.items.take(n - 1) })) }
+  }
+}
+
+fn compose[A, B, C](f: fn(A) -> B, g: fn(B) -> C) -> fn(A) -> C { fn(x: A) -> C { g(f(x)) } }
+
+fn group[K: Eq + Hash, V](xs: Array[V], key: fn(V) -> K) -> Map[K, Array[V]] {
+  let mut m: Map[K, Array[V]] = Map.new()
+  for x in xs {
+    let k = key(x);
+    m = m.insert(k, m.get(k).unwrap_or([]).push(x))
+  }
+  m
+}
+
+generator fn primes(limit: Int) -> Iterator[Int] {
+  let mut n = 2
+  while n < limit {
+    let mut prime = true
+    let mut d = 2
+    while d * d <= n { if n % d == 0 { prime = false;
+      break
+    };
+      d += 1
+    }
+    if prime {
+      yield n
+    }
+    n += 1
+  }
+}
+
+fn main() effects { Console } {
+  let shapes: Array[dyn Shape] = [Rect { w: 2.0, h: 3.5 }, Circle { r: 2.0 }]
+  for s in shapes { println(s.name() + " " + s.area().to_string()) }
+  let mut st: Stack[String] = Stack.new()
+  for w in "a bb ccc".split(" ") { st = st.push(w) }
+  while let Some((x, rest)) = st.pop() { println(x);
+    st = rest
+  }
+  let f = compose(fn(x: Int) { x + 1 }, fn(x: Int) { x.to_string() + "!" })
+  println([1, 2, 3].iter().map(f).collect())
+  println(group(["apple", "avocado", "bean", "cherry", "corn"], fn(s: String) { s.chars().first().unwrap() }))
+  println(primes(40).filter(fn(p: Int) { p % 4 == 1 }).map(fn(p: Int) { p * p }).collect())
+}

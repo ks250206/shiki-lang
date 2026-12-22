@@ -968,6 +968,327 @@ fn main() effects { Console } { let p = P { n: 1 }; println(match p { P { n: "x"
         );
     }
 
+    // A user string that happens to name a provider must not pull it in.
+    // Conversely, a facade call must survive inlining into main.
+    let exact = |program: &str| {
+        fs::write(&src, program).unwrap();
+        success(build(&["--pipeline", "core", "--release"], "", true));
+        assert!(event("core", "core")["reason"].is_null());
+        let output = success(Command::new(&exe).output().unwrap());
+        assert!(output.stderr.is_empty(), "{output:?}");
+        output.stdout
+    };
+    assert_eq!(
+        exact(
+            r#"import std.exact
+fn main() effects { Console } {
+  println("pattern")
+  println(exact.bigint_from_int(1).mul(exact.bigint_from_int(4)).unwrap())
+}"#
+        ),
+        b"pattern\n4\n"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = fs::read(&exe).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        use object::{Object, ObjectSymbol};
+        let symbols: Vec<_> = file.symbols().filter_map(|s| s.name().ok()).collect();
+        assert!(symbols.contains(&"shiki_provider_v1_packet_exact"));
+        assert!(!symbols.contains(&"shiki_provider_v1_packet_pattern"));
+    }
+    assert_eq!(
+        exact(include_str!("fixtures/pidigits.shiki")),
+        b"314159265358979323846264338327\n"
+    );
+    let actual = exact(include_str!(
+        "../../../tests/conformance/exact-numbers.shiki"
+    ));
+    let reference = success(
+        Command::new(RUST)
+            .current_dir(&dir)
+            .args([
+                "--frontend",
+                "stage0",
+                "run",
+                "plain.shiki",
+                "--target",
+                "interpreter",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        String::from_utf8(actual).unwrap(),
+        String::from_utf8(reference.stdout).unwrap()
+    );
+
+    // #580: writing through a record path must not copy the array it holds.
+    // Only the write after `old = o` shares its array with another owner.
+    fs::write(
+        &src,
+        r#"enum K { A, B }
+struct Inner { cells: Array[K], n: Int }
+struct Outer { inner: Inner, rows: Array[Int], w: Int }
+impl Inner {
+  fn put(self: Self, i: Int) -> Self { let mut c = self; c.cells[i] = K.B; c.n += 1; c }
+}
+fn main() effects { Console } {
+  let mut o = Outer { inner: Inner { cells: Array.filled(100, K.A), n: 0 }, rows: Array.filled(100, 1), w: 7 }
+  for i in 0..<100 {
+    o.inner.cells[i] = K.A
+    o.rows[i] += if i == 0 { o.w } else { o.rows[i - 1] }
+    o.inner = o.inner.put(i)
+  }
+  let old = o
+  o.rows[0] = 0 - 1
+  let mut set = 0
+  for k in o.inner.cells { match k { K.B => { set += 1 }, _ => {} } }
+  println((old.rows[0], old.rows[99], o.rows[0], o.inner.n, set))
+}"#,
+    )
+    .unwrap();
+    success(build(&["--pipeline", "core", "--release"], "", true));
+    event("core", "core");
+    let output = success(
+        Command::new(&exe)
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(output.stdout, b"(8, 107, -1, 100, 100)\n");
+    let counts = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        counts.split_whitespace().any(|x| x == "cow_count=1"),
+        "{counts}"
+    );
+
+    // #580: text decoding stays inside Core and reports the interpreter's
+    // errors. Replacing a value must not disturb the order, size or older maps.
+    fs::write(
+        &src,
+        r#"module main
+
+import std.bytes
+import std.regex
+
+fn main() effects { Console } {
+  let cases = [
+    [], [65, 127], [194, 162, 33], [227, 129, 130], [240, 159, 152, 128], [128], [227, 129], [237, 160, 128],
+    [224, 128, 128], [244, 144, 128, 128], [255], [255, 256], [65, -1],
+  ]
+  for c in cases { println(bytes.from_utf8(c)) }
+  println(bytes.utf8("aあ"))
+  println(bytes.base64([104, 105, 255]))
+  println(bytes.base64([256]))
+  println(bytes.from_base64("aGn/"))
+  // More matches than the 65,536 the provider once allowed.
+  let text = "aé".repeat(70000)
+  println(regex.find_all("é", text).unwrap().len())
+  println(regex.split("a", text).unwrap().len())
+  println(regex.captures_all("(a)(x)?", text).unwrap().last())
+  println(regex.find_all_spans("é", text).unwrap().last())
+  println(regex.replace_all_with("a", text, fn(g: Array[Option[String]]) { "b" }).unwrap().starts_with("bébé"))
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<100 { m = m.insert(i * 37 % 100, i) }
+  let old = m
+  for i in 0..<100 { m = m.insert(i, 0 - i) }
+  println((m.len(), m.entries().take(3).collect(), m.get(99), m.get(100), old.get(37), old == m))
+  m = m.remove(50).insert(50, 1).insert(100, 2)
+  println((m.len(), m.get(50), m.keys().last(), m.values().fold(0, fn(a: Int, b: Int) { a + b })))
+}"#,
+    )
+    .unwrap();
+    success(build(&["--pipeline", "core", "--release"], "", true));
+    event("core", "core");
+    let native = success(Command::new(&exe).output().unwrap()).stdout;
+    let interpreted = success(
+        Command::new(RUST)
+            .args(["--frontend", "stage0", "run"])
+            .arg(&src)
+            .args(["--target", "interpreter"])
+            .output()
+            .unwrap(),
+    );
+    let native = String::from_utf8(native).unwrap();
+    assert_eq!(native, String::from_utf8(interpreted.stdout).unwrap());
+    assert!(native.contains("Err(\"invalid UTF-8\")"), "{native}");
+    assert!(
+        native.contains("(100, [(0, 0), (1, -1), (2, -2)]"),
+        "{native}"
+    );
+
+    // #580: pops and ranges reuse a buffer that nothing else holds. Other
+    // owners keep their elements, and equal heap keys leave in insertion order.
+    fs::write(
+        &src,
+        r#"module main
+
+struct Job { key: Int, name: String }
+fn drain(first: BinaryHeap[Job]) -> String {
+  let mut h = first
+  let mut out = ""
+  while !h.is_empty() {
+    let top = h.peek().unwrap()
+    let (job, rest) = h.pop().unwrap()
+    assert job == top
+    h = rest
+    out = out + job.name + job.key.to_string() + " "
+  }
+  out + (if h.pop().is_none() && h.peek().is_none() { "end" } else { "more" })
+}
+fn fill(first: BinaryHeap[Job], n: Int) -> BinaryHeap[Job] {
+  let mut h = first
+  let mut x = 7
+  for i in 0..<n {
+    x = (x * 131 + 17) % 101
+    h = h.push(Job { key: x % 9, name: "j" + i.to_string() + ":" })
+  }
+  h
+}
+fn tail(xs: Array[String], n: Int) -> Array[String] { xs.view(n, xs.len()).to_array() }
+fn heaps() effects { Console } {
+  let low = fill(BinaryHeap.min_by_key(fn(j: Job) { j.key }), 60)
+  let high = fill(BinaryHeap.max_by_key(fn(j: Job) { j.key }), 60)
+  let more = low.push(Job { key: 4, name: "late:" })
+  let (_, less) = high.pop().unwrap()
+  println(drain(low))
+  println(drain(high))
+  println(drain(more))
+  println(drain(less))
+  println(drain(low))
+  println(low.len() + more.len() + less.len())
+}
+fn main() effects { Console } {
+  heaps()
+  let mut words: Array[String] = []
+  for i in 0..<40 { words = words.push("word number " + i.to_string()) }
+  let kept = words
+  while words.len() > 3 { words = tail(words, 1) }
+  words = words.push("x")
+  println(words)
+  println(kept.len())
+  let mut q = kept.iter().map(fn(w: String) { w.len() }).collect()
+  let mut s = 0
+  while !q.is_empty() { let (x, rest) = q.pop().unwrap()
+    q = rest
+    s = s + x
+    if s % 5 == 0 { q = q.skip(1) } }
+  println(s)
+  let mut f = [1.5, 2.5, 3.5, 4.5]
+  f = f.skip(1).push(9.25)
+  println(f)
+  let mut b = [true, false, true]
+  b = b.skip(1).take(1).push(true)
+  println(b)
+}"#,
+    )
+    .unwrap();
+    success(build(&["--pipeline", "core", "--release"], "", true));
+    event("core", "core");
+    let native = success(Command::new(&exe).output().unwrap()).stdout;
+    let interpreted = success(
+        Command::new(RUST)
+            .args(["--frontend", "stage0", "run"])
+            .arg(&src)
+            .args(["--target", "interpreter"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        String::from_utf8(native).unwrap(),
+        String::from_utf8(interpreted.stdout).unwrap()
+    );
+
+    // #580: a range is as deep as the elements it keeps. Only a kept chain
+    // may reach the depth limit.
+    let depth = |body: &str| {
+        let program = format!(
+            "enum Tree {{ Leaf, Node(Array[Tree]) }}
+fn main() {{
+  let mut xs: Array[Tree] = []
+  for i in 0..<60000 {{ {body} }}
+  assert xs.len() == 1
+}}"
+        );
+        fs::write(&src, program).unwrap();
+        success(build(&["--pipeline", "core", "--release"], "", true));
+        event("core", "core");
+        Command::new(&exe).output().unwrap()
+    };
+    for body in [
+        "xs = [Tree.Leaf, Tree.Node(xs)].take(1)",
+        "xs = [Tree.Node(xs), Tree.Leaf].skip(1)",
+        "let pair = [Tree.Leaf, Tree.Node(xs)]; xs = pair.take(1); assert pair.len() == 2",
+        "if xs.is_empty() { xs = [Tree.Leaf] }; xs = xs.push(Tree.Node(xs)).pop().unwrap().1",
+    ] {
+        success(depth(body));
+    }
+    for body in [
+        "xs = [Tree.Node(xs), Tree.Leaf].take(1)",
+        "let pair = [Tree.Node(xs), Tree.Leaf]; xs = pair.take(1); assert pair.len() == 2",
+    ] {
+        let failure = depth(body);
+        assert!(!failure.status.success(), "{body}");
+        let stderr = String::from_utf8(failure.stderr).unwrap();
+        assert!(stderr.contains("SHK-R005"), "{body}: {stderr}");
+    }
+
+    // #580: the unchecked text functions of std.octets are not importable.
+    // Public decoding rejects the same bytes.
+    for (import, call) in [
+        (
+            "import std.octets",
+            "octets.packet_text(Bytes.from_array([255]).unwrap())",
+        ),
+        (
+            "import std.octets",
+            "octets.span_text(Bytes.from_utf8(\"é\"), 0, 1)",
+        ),
+        (
+            "import std.octets as o",
+            "o.packet_text(Bytes.from_array([255]).unwrap())",
+        ),
+        (
+            "import std.octets.{span_text}",
+            "span_text(Bytes.from_utf8(\"é\"), 0, 1)",
+        ),
+        // Codecs inject std.octets for their own use (#584) only.
+        (
+            "import std.octets\nstruct Row { a: Int }",
+            "Json.encode(Row { a: 1 }) + octets.packet_text(Bytes.from_array([255]).unwrap())",
+        ),
+    ] {
+        fs::write(
+            &src,
+            format!("{import}\nfn main() effects {{ Console }} {{ println({call}) }}"),
+        )
+        .unwrap();
+        let _ = fs::remove_file(&exe);
+        for pipeline in ["core", "auto"] {
+            let failure = build(&["--pipeline", pipeline, "--format=json"], "", false);
+            assert!(!failure.status.success(), "{call}: {failure:?}");
+            let d: Value = serde_json::from_slice(&failure.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-I002", "{d}");
+            assert!(!exe.exists(), "{call}");
+        }
+    }
+    fs::write(
+        &src,
+        r#"fn main() effects { Console } {
+  println(Bytes.from_array([255]).unwrap().to_utf8())
+  println(Bytes.from_utf8("é").slice(0, 1).unwrap().to_utf8())
+  println(Bytes.from_utf8("é").slice(0, 2).unwrap().to_utf8())
+}"#,
+    )
+    .unwrap();
+    success(build(&["--pipeline", "core", "--release"], "", true));
+    event("core", "core");
+    assert_eq!(
+        String::from_utf8(success(Command::new(&exe).output().unwrap()).stdout).unwrap(),
+        "Err(\"invalid UTF-8\")\nErr(\"invalid UTF-8\")\nOk(\"é\")\n"
+    );
+
     // #571: Wasm Micro 4-kernel suite (Collatz, Tak, 1D heat, Sieve) must stay
     // on Stage 2 Native Core under both `auto` and explicit `core`.
     let wasm_micro = r#"module main

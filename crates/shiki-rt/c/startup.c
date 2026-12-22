@@ -38,7 +38,6 @@ extern U shiki_program_main(Context *, int64_t *);
 #else
 #define SHIKI_TLS __thread
 #endif
-static SHIKI_TLS int in_worker;
 #ifdef SHIKI_TASKS
 // The cancellation request of the task this thread runs, and whether the
 // task consumed it.
@@ -55,7 +54,6 @@ static void task_finish(Counts *);
 #define lock(l) AcquireSRWLockExclusive(l)
 #define unlock(l) ReleaseSRWLockExclusive(l)
 #else
-static int serial_task(void) { return in_worker; }
 #include <pthread.h>
 #define LOCK pthread_mutex_t
 #define LOCK_INIT PTHREAD_MUTEX_INITIALIZER
@@ -70,6 +68,15 @@ static int serial_task(void) { return in_worker; }
 #endif
 #else
 #define SHIKI_TLS
+#endif
+// Array workers read the request of the task that started them (#614). This
+// runs on every loop edge, so it must not write to the shared flag.
+#if defined(SHIKI_TASKS) && defined(_MSC_VER)
+#define requested(p) ReadNoFence((const volatile LONG *)(p))
+#elif defined(SHIKI_TASKS)
+#define requested(p) __atomic_load_n(p, __ATOMIC_RELAXED)
+#else
+#define requested(p) (*(const volatile U *)(p))
 #endif
 static SHIKI_TLS U callers[DEPTH], ticks;
 static U timeout_ms, entry;
@@ -227,7 +234,7 @@ U shiki_rt_enter(Context *ctx, U id) {
 }
 
 U shiki_rt_poll(Context *ctx) {
-    if (ctx->cancel && *ctx->cancel)
+    if (ctx->cancel && requested(ctx->cancel))
         return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", "cancelled", 9);
 #ifdef SHIKI_TASKS
     if (task_cancel && !task_resuming && !failed && consume(task_cancel)) {

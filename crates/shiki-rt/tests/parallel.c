@@ -1,7 +1,9 @@
 // ADR 0327, issue #608. Drive shiki_rt_parallel with hand-written kernels
 // that follow the compiled frame protocol. Checks owned input windows, the
 // logical copy fallback, CoW of a shared input, earliest-range traps and
-// balanced teardown after setup, spawn and worker failures.
+// balanced teardown after setup, spawn and worker failures. Issue #614:
+// the measured split, the thread budget, nested and concurrent sections,
+// dense results and reuse of the caller's thread after a failure.
 // Build: cc -std=c99 -I $OUT_DIR tests/parallel.c -lm -lpthread
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
@@ -17,7 +19,9 @@
 
 // Fault injection. The n-th allocation after arming returns NULL once.
 static long budget = -1;
+static size_t requests; // malloc and calloc calls of the runtime
 static int armed(void) {
+  __atomic_add_fetch(&requests, 1, __ATOMIC_RELAXED);
   if (__atomic_load_n(&budget, __ATOMIC_ACQUIRE) < 0) return 0;
   return __atomic_fetch_sub(&budget, 1, __ATOMIC_ACQ_REL) == 0;
 }
@@ -29,10 +33,23 @@ static void *test_calloc(size_t n, size_t s) { return armed() ? NULL : (calloc)(
 // Spawn failures, by worker index within one shiki_rt_parallel call.
 static unsigned long spawn_fail_mask;
 static unsigned spawn_index;
+static size_t spawned, joined, most_leased;
+static size_t data_leased;
 static int test_pthread_create(pthread_t *t, const pthread_attr_t *a,
                                void *(*fn)(void *), void *arg) {
-  if (spawn_index < 64 && (spawn_fail_mask >> spawn_index++) & 1) return EAGAIN;
-  return (pthread_create)(t, a, fn, arg);
+  unsigned index = __atomic_fetch_add(&spawn_index, 1, __ATOMIC_RELAXED);
+  if (index < 64 && (spawn_fail_mask >> index) & 1) return EAGAIN;
+  size_t leased = __atomic_load_n(&data_leased, __ATOMIC_RELAXED);
+  size_t most = __atomic_load_n(&most_leased, __ATOMIC_RELAXED);
+  while (leased > most && !__atomic_compare_exchange_n(&most_leased, &most, leased, 0,
+                                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+  int e = (pthread_create)(t, a, fn, arg);
+  if (!e) __atomic_add_fetch(&spawned, 1, __ATOMIC_RELAXED);
+  return e;
+}
+static int test_pthread_join(pthread_t t, void **out) {
+  __atomic_add_fetch(&joined, 1, __ATOMIC_RELAXED);
+  return (pthread_join)(t, out);
 }
 
 #include "../c/shiki_rt.h"
@@ -48,10 +65,14 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/dense.c"
 #include "../c/collections.c"
 #include "../c/simd.c"
+// Eight CPUs on every host, so 512 elements use two ranges and larger
+// inputs up to eight, also on a one-CPU runner.
+#define CPUS 8
+#define sysconf(key) CPUS
 #include "../c/columnar.c"
+#undef sysconf
 
 // The thread-local subset of startup.c used by parallel.c.
-static __thread int in_worker;
 static __thread U callers[DEPTH];
 static __thread int failed;
 typedef struct {
@@ -78,16 +99,16 @@ U shiki_rt_trap(Context *ctx, const Trap *t) {
   return 1;
 }
 
-// Eight CPUs on every host, so 512 elements use two ranges and larger
-// inputs up to eight, also on a one-CPU runner.
-#define CPUS 8
 #define pthread_create test_pthread_create
-#define sysconf(key) CPUS
+#define pthread_join test_pthread_join
 #include "../c/parallel.c"
-#undef sysconf
 #undef pthread_create
+#undef pthread_join
+// Generated programs build the runtime with NDEBUG. The checks below stay on.
+#undef NDEBUG
+#include <assert.h>
 
-enum { MAP, RETURN_INPUT, MUTATE, TRAP };
+enum { MAP, RETURN_INPUT, MUTATE, TRAP, SPIN, NEST, MIXED, SPARSE };
 
 // What the kernels observed. A window keeps the source owner.
 static Header *source;
@@ -99,7 +120,15 @@ static int ns_sleep(long ns) {
   return nanosleep(&t, NULL);
 }
 
+static void spin(int64_t ns) {
+  int64_t end = data_clock() + ns;
+  while (data_clock() < end) {}
+}
+static Slot nested;
+static int64_t nested_trap = -1;
+
 static void observe(Slot xs) {
+  if (xs.owner && xs.owner == nested.owner) return;
   if (xs.owner == source) {
     assert(xs.kind == source_kind && !xs.borrowed);
     const char *base = (const char *)source->fields;
@@ -154,6 +183,24 @@ static U kernel(Context *ctx, Frame *parent, const Site *call, int64_t *out, Cou
     return 0;
   }
   size_t n = r[0].u.len;
+  if (mode == MIXED) {
+    // A compiled map keeps F64 lanes narrow until a value needs more bits.
+    int64_t base = logical_field(r[0], 0).word;
+    int wide = base / 512 % 2;
+    Header *h = allocate(f, n, wide ? sizeof(double) : sizeof(float));
+    assert(h);
+    h->descriptor = wide ? wide_lanes : narrow_lanes;
+    h->depth = 1;
+    for (size_t i = 0; i < n; ++i) {
+      double x = (double)(base + (int64_t)i) + (wide ? 0.1 : 0.5);
+      int64_t bits;
+      memcpy(&bits, &x, 8);
+      write_real(h, i, bits);
+    }
+    r[2] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+    shiki_rt_finish(f, parent, call, NULL, 2, 1);
+    return 0;
+  }
   Header *h = allocate(f, n, sizeof(Slot));
   if (!h) {
     report(ctx, call, 7, "allocation failed");
@@ -170,6 +217,20 @@ static U kernel(Context *ctx, Frame *parent, const Site *call, int64_t *out, Cou
       shiki_rt_trap(ctx, &t);
       goto fail;
     }
+    if (mode == SPARSE && v.word % 1500) continue; // most ranges stay empty
+    if (mode == SPIN) spin(20000);
+    if (mode == NEST) {
+      // A section inside a section, on the caller or on a helper.
+      r[3] = retain(f, nested);
+      r[4] = (Slot){.kind = CLOSURE, .word = v.word == nested_trap ? TRAP : SPIN};
+      static const struct { int64_t imm; Span span; U dst, n, ids[2]; unsigned char m[4]; }
+          inner = {ELEMENTWISE, {0}, 5, 2, {3, 4}, {0}};
+      U status = shiki_rt_parallel(ctx, f, (const Site *)&inner, kernel, counts);
+      release(f, &r[3]);
+      if (status) goto fail;
+      v.word += (int64_t)r[5].u.len + logical_field(r[5], r[5].u.len - 1).word;
+      release(f, &r[5]);
+    }
     h->fields[h->len++] = retain(f, v);
   }
   r[2].u.len = h->len;
@@ -180,14 +241,13 @@ fail:
   return 1;
 }
 
-static size_t width_for(size_t n) {
-  long cpus = CPUS;
-  size_t blocks = (n + 255) / 256;
-  size_t width = cpus > 64 ? 64 : cpus > 1 ? (size_t)cpus : 1;
-  return n < 512 ? 1 : width > blocks ? blocks : width;
+// Ranges of a forced split: at most one per CPU, whole leaves, equal sizes.
+static size_t range_size(size_t n) {
+  size_t blocks = (n + 255) / 256, width = blocks < CPUS ? blocks : CPUS;
+  return (blocks + width - 1) / width * 256;
 }
-static size_t range_start(size_t i, size_t width, size_t n) {
-  return (i * ((n + 255) / 256) / width) * 256;
+static size_t width_for(size_t n) {
+  return n < 512 ? 1 : (n + range_size(n) - 1) / range_size(n);
 }
 
 static const struct {
@@ -206,16 +266,28 @@ static void reset_trap(void) {
   failed = 0;
 }
 
-// Run the call on a fresh parent frame. Slots 0 and 1 are the arguments.
-static U run(Frame *p, Slot xs, int64_t mode, int serial) {
+static const struct {
+  int64_t imm;
+  Span span;
+  U dst, n, ids[2];
+  unsigned char moves[4];
+} elements = {ELEMENTWISE, {0}, 2, 2, {0, 1}, {0}};
+
+static U run_site(Frame *p, Slot xs, int64_t mode, const void *site) {
   windows = copies = cows = 0;
   spawn_index = 0;
   p->slots[0] = retain(p, xs);
   p->slots[1] = (Slot){.kind = CLOSURE, .word = mode};
-  in_worker = serial;
-  U status = shiki_rt_parallel(&ctx, p, (const Site *)&call, kernel, &counts);
-  in_worker = 0;
+  U status = shiki_rt_parallel(&ctx, p, site, kernel, &counts);
   release(p, &p->slots[0]);
+  assert(spawned == joined && !data_leased);
+  return status;
+}
+// Run the call on a fresh parent frame. Slots 0 and 1 are the arguments.
+static U run(Frame *p, Slot xs, int64_t mode, int serial) {
+  data_limit = serial ? 1 : CPUS;
+  U status = run_site(p, xs, mode, &call);
+  data_limit = CPUS;
   return status;
 }
 
@@ -279,6 +351,9 @@ static void check(const char *name, Slot xs, size_t size, int window) {
     assert(logical_len(a) == n && logical_len(b) == n);
     for (size_t i = 0; i < n; ++i) assert(same(logical_field(a, i), logical_field(b, i)));
     assert(depth(a) == depth(b));
+    // Dense ranges of the input stay dense in the joined result.
+    if (mode == RETURN_INPUT && window && xs.kind == ARRAY && dense(h->descriptor))
+      assert(b.owner->descriptor == h->descriptor && b.owner->stride == h->stride);
     shiki_rt_finish(par, NULL, NULL, NULL, UINT32_MAX, 0);
     shiki_rt_finish(serial, NULL, NULL, NULL, UINT32_MAX, 0);
   }
@@ -413,6 +488,55 @@ static void representations(Frame *f) {
   }
 }
 
+// Results of the dense kernels (#613). They carry no layout of their own, so
+// each splits into windows and joins again with the same lanes.
+static Slot tensor_op(Frame *f, const char *op, const char *type, U n) {
+  size_t a = strlen(op) + 1, b = strlen(type) + 1;
+  Site *s = calloc(1, sizeof(Site) + n * sizeof(U) + a + b);
+  assert(s);
+  s->dst = 2;
+  s->n = n;
+  for (U i = 0; i < n; ++i) s->ids[i] = i;
+  memcpy((char *)(s->ids + n), op, a);
+  memcpy((char *)(s->ids + n) + a, type, b);
+  U status = shiki_rt_value(&ctx, f, s, TENSOR);
+  assert(!status);
+  free(s);
+  Slot v = take(&f->slots[2]);
+  v.kind = ARRAY; // what `data()` returns
+  v.word = 0;
+  return v;
+}
+
+static void kernels(void) {
+  static const char *types[] = {"Tensor[F64, 64, 64]", "Tensor[F32, 64, 64]"};
+  static const struct { const char *name; U n; } ops[] = {
+    {"add", 2}, {"div", 2}, {"relu", 1}, {"sqrt", 1}, {"transpose", 1}, {"matmul", 2},
+  };
+  Site frame = {.imm = 3};
+  Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
+  assert(f);
+  for (int narrow = 0; narrow < 2; ++narrow)
+    for (size_t k = 0; k < sizeof ops / sizeof *ops; ++k) {
+      for (U s = 0; s < 2; ++s) {
+        f->slots[s] = packed(f, 4096, wide_lanes, sizeof(double), 1);
+        for (size_t i = 0; i < 4096; ++i)
+          ((double *)f->slots[s].owner->fields)[i] = (double)(i % 97) * 0.25 + s + 1;
+        f->slots[s].kind = TENSOR;
+        f->slots[s].word = (int64_t)(intptr_t)types[narrow];
+      }
+      Slot out = tensor_op(f, ops[k].name, types[narrow], ops[k].n);
+      const char *d = out.owner->descriptor;
+      assert(out.u.len == 4096 && dense(d) && windowed(out));
+      assert(d == wide_lanes || d == narrow_lanes || d == f32_lanes);
+      check(ops[k].name, out, 4096 * out.owner->stride, 1);
+      release(f, &out);
+      release(f, &f->slots[0]);
+      release(f, &f->slots[1]);
+    }
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+}
+
 // Kernels that update their (shared) input must copy it. The source stays
 // intact and each range sees its own first element replaced.
 static void updates(Frame *f) {
@@ -436,7 +560,7 @@ static void updates(Frame *f) {
     size_t next = 0;
     for (size_t i = 0; i < n; ++i) {
       int64_t expect = logical_field(xs, i).word;
-      if (next < width && i == range_start(next, width, n)) {
+      if (next < width && i == next * range_size(n)) {
         expect = 99;
         ++next;
       }
@@ -512,6 +636,7 @@ static void failures(Frame *f) {
     source_kind = ARRAY;
     for (long k = 0; k < 40; ++k) {
       size_t allocs = counts.alloc_count, frees = counts.free_count;
+      size_t counted = counts.malloc_count + counts.calloc_count, made = requests;
       Frame *p = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
       __atomic_store_n(&budget, k, __ATOMIC_RELEASE);
       U status = run(p, xs, MAP, 0);
@@ -524,19 +649,232 @@ static void failures(Frame *f) {
       shiki_rt_finish(p, NULL, NULL, NULL, UINT32_MAX, 0);
       assert(unique(xs.owner));
       assert(counts.alloc_count - allocs == counts.free_count - frees);
+      // Also those of a helper that got no frame.
+      assert(counts.malloc_count + counts.calloc_count - counted == requests - made);
     }
     release(f, &xs);
   }
+}
+
+// The result of a call that moves its input may take the input's slot.
+static void moved(Frame *f) {
+  Site frame = {.imm = 3};
+  struct { int64_t imm; Span span; U dst, n, ids[2]; unsigned char moves[4]; }
+      site = {ELEMENTWISE, {0}, 0, 2, {0, 1}, {1, 0}};
+  size_t n = 4096, frees = counts.free_count;
+  Frame *p = shiki_rt_frame(&ctx, f, NULL, &counts, &frame);
+  p->slots[0] = ints(p, n, 0);
+  source = p->slots[0].owner;
+  source_kind = ARRAY;
+  p->slots[1] = (Slot){.kind = CLOSURE, .word = MAP};
+  size_t before = spawned;
+  assert(!shiki_rt_parallel(&ctx, p, (const Site *)&site, kernel, &counts));
+  assert(spawned > before && spawned == joined && counts.free_count > frees);
+  assert(p->slots[0].kind == ARRAY && p->slots[0].u.len == n);
+  for (size_t i = 0; i < n; ++i) assert(logical_field(p->slots[0], i).word == (int64_t)i);
+  assert(unique(p->slots[0].owner));
+  shiki_rt_finish(p, f, NULL, NULL, UINT32_MAX, 0);
+}
+
+// Only a decimal number in range replaces the default grain.
+static void grains(void) {
+  static const struct { const char *text; size_t ns; } cases[] = {
+    {NULL, GRAIN_NS}, {"", GRAIN_NS}, {"abc", GRAIN_NS}, {"-1", GRAIN_NS}, {"-0", GRAIN_NS},
+    {"+5", GRAIN_NS}, {" 5", GRAIN_NS}, {"5us", GRAIN_NS}, {"0x10", GRAIN_NS},
+    {"18446744073709551615", GRAIN_NS}, {"99999999999999999999999", GRAIN_NS},
+    {"0", 0}, {"1", 1}, {"10000", 10000}, {"2500000", 2500000},
+  };
+  char *outer = getenv("SHIKI_DATA_GRAIN_NS"), *saved = outer ? strdup(outer) : NULL;
+  size_t grain = data_grain;
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+    if (cases[i].text) assert(!setenv("SHIKI_DATA_GRAIN_NS", cases[i].text, 1));
+    else assert(!unsetenv("SHIKI_DATA_GRAIN_NS"));
+    data_grain = 0;
+    assert(grain_ns() == cases[i].ns && data_grain == cases[i].ns + 1);
+  }
+  if (saved) assert(!setenv("SHIKI_DATA_GRAIN_NS", saved, 1));
+  else assert(!unsetenv("SHIKI_DATA_GRAIN_NS"));
+  free(saved);
+  data_grain = grain;
+}
+
+// Dense results of several ranges: F64 lanes of both widths widen, empty
+// ranges of a filter do not matter.
+static void joins(Frame *f) {
+  Site frame = {.imm = 3};
+  size_t n = 4096;
+  Slot xs = ints(f, n, 0);
+  source = xs.owner;
+  source_kind = ARRAY;
+  Frame *p = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
+  assert(!run(p, xs, MIXED, 0));
+  Slot out = p->slots[2];
+  assert(out.u.len == n && out.owner->descriptor == wide_lanes && depth(out) == 1);
+  for (size_t i = 0; i < n; ++i) {
+    double x;
+    memcpy(&x, &(int64_t){logical_field(out, i).word}, 8);
+    double low = (double)i + 0.5, high = (double)i + 0.1;
+    assert(x == (i / range_size(n) * range_size(n) / 512 % 2 ? high : low));
+  }
+  release(p, &p->slots[2]);
+  assert(!run(p, xs, SPARSE, 0));
+  out = p->slots[2];
+  assert(out.u.len == 3);
+  for (int64_t i = 0; i < 3; ++i) assert(logical_field(out, (size_t)i).word == i * 1500);
+  shiki_rt_finish(p, NULL, NULL, NULL, UINT32_MAX, 0);
+  release(f, &xs);
+}
+
+// The measured split. Light callbacks stay on the caller for every length,
+// slow ones use helpers from two elements on.
+static void measured(Frame *f) {
+  Site frame = {.imm = 3};
+  data_grain = 0;
+  static const size_t light[] = {2, 16, 511, 512, 4097};
+  for (size_t k = 0; k < sizeof light / sizeof *light; ++k) {
+    Slot xs = ints(f, light[k], 0);
+    source = xs.owner;
+    int quiet = 0;
+    for (int round = 0; round < 20; ++round) {
+      size_t before = spawned;
+      Frame *p = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
+      assert(!run_site(p, xs, MAP, round % 2 ? (const void *)&call : &elements));
+      assert(p->slots[2].u.len == light[k]);
+      for (size_t i = 0; i < light[k]; ++i)
+        assert(logical_field(p->slots[2], i).word == (int64_t)i);
+      shiki_rt_finish(p, NULL, NULL, NULL, UINT32_MAX, 0);
+      quiet += spawned == before;
+    }
+    // A sanitizer or a preempted sample may make a callback look slow.
+    if (light[k] < 512) assert(quiet > 0);
+    release(f, &xs);
+  }
+  static const size_t slow[] = {8, 100, 600};
+  for (size_t k = 0; k < sizeof slow / sizeof *slow; ++k) {
+    Slot xs = ints(f, slow[k], 0);
+    source = xs.owner;
+    for (int fails = 0; fails < 3; ++fails) {
+      spawn_fail_mask = fails == 1 ? ~0UL : fails == 2 ? 4 : 0;
+      size_t before = spawned;
+      Frame *p = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
+      assert(!run_site(p, xs, SPIN, &elements));
+      assert(fails == 1 ? spawned == before : spawned > before);
+      assert(p->slots[2].u.len == slow[k]);
+      for (size_t i = 0; i < slow[k]; ++i)
+        assert(logical_field(p->slots[2], i).word == (int64_t)i);
+      shiki_rt_finish(p, NULL, NULL, NULL, UINT32_MAX, 0);
+    }
+    spawn_fail_mask = 0;
+    release(f, &xs);
+  }
+}
+
+// Sections inside the ranges of a section end for any number of threads,
+// also when no thread starts, and never exceed the budget. Failures alternate
+// with successes on the same calling thread, so nothing may be left over.
+static void nesting(Frame *f) {
+  Site frame = {.imm = 3};
+  static const unsigned long masks[] = {0, ~0UL, 0xaaaa};
+  nested = ints(f, 40, 100);
+  Slot xs = ints(f, 12, 0);
+  source = xs.owner;
+  for (size_t limit = 1; limit <= CPUS; limit *= 2) {
+    for (size_t m = 0; m < 3; ++m) {
+      for (int fail = 0; fail < 2; ++fail) {
+        // Element 7 traps at once in a nested section. No element before it
+        // fails, whichever thread runs them.
+        nested_trap = fail ? 7 : -1;
+        ((int64_t *)nested.owner->fields)[39] = fail ? -139 : 139;
+        data_limit = limit;
+        most_leased = 0;
+        spawn_fail_mask = masks[m];
+        Frame *p = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
+        U status = run_site(p, xs, NEST, &elements);
+        assert(status == (U)fail && failed == fail && most_leased < limit);
+        if (fail) {
+          assert(pending.frames[0] == 139 && !p->slots[2].owner);
+          reset_trap();
+        } else {
+          for (int64_t i = 0; i < 12; ++i)
+            assert(logical_field(p->slots[2], (size_t)i).word == i + 40 + 139);
+        }
+        shiki_rt_finish(p, NULL, NULL, NULL, UINT32_MAX, 0);
+      }
+    }
+  }
+  spawn_fail_mask = 0;
+  data_limit = CPUS;
+  release(f, &xs);
+  release(f, &nested);
+  assert(!nested.owner);
+}
+
+// Independent threads that all start sections share one budget.
+static void *client(void *arg) {
+  Slot *xs = arg;
+  Context own = {0};
+  Site frame = {.imm = 3};
+  for (int round = 0; round < 6; ++round) {
+    Counts local = {0};
+    Frame *p = shiki_rt_frame(&own, NULL, NULL, &local, &frame);
+    p->slots[0] = retain(p, *xs);
+    p->slots[1] = (Slot){.kind = CLOSURE, .word = round % 3 == 2 ? TRAP : SPIN};
+    U status = shiki_rt_parallel(&own, p, (const Site *)&elements, kernel, &local);
+    assert(status == (round % 3 == 2) && failed == (int)status);
+    if (status) {
+      assert(pending.frames[0] == 21);
+      reset_trap();
+    } else {
+      assert(p->slots[2].u.len == xs->u.len);
+    }
+    shiki_rt_finish(p, NULL, NULL, NULL, UINT32_MAX, 0);
+    assert(local.alloc_count == local.free_count);
+  }
+  return NULL;
+}
+static void contention(Frame *f) {
+  Slot xs = ints(f, 60, 0);
+  ((int64_t *)xs.owner->fields)[20] = -21;
+  ((int64_t *)xs.owner->fields)[50] = -50;
+  source = xs.owner;
+  // Next to computing tasks, sections use four of the eight CPUs. Two tasks
+  // leave room for two helpers, four for none.
+  for (size_t tasks = 2; tasks <= 4; tasks += 2) {
+    for (size_t limit = 2; limit <= CPUS; limit *= 2) {
+      pthread_t t[4];
+      data_limit = limit;
+      data_polling = tasks;
+      most_leased = 0;
+      for (int i = 0; i < 4; ++i) assert(!(pthread_create)(&t[i], NULL, client, &xs));
+      for (int i = 0; i < 4; ++i) assert(!(pthread_join)(t[i], NULL));
+      assert(most_leased < limit && most_leased <= 4 - tasks && !data_leased);
+      assert(spawned == joined && (tasks == 4 || most_leased));
+    }
+  }
+  data_polling = 0;
+  data_limit = CPUS;
+  assert(unique(xs.owner));
+  release(f, &xs);
 }
 
 int main(void) {
   Site frame = {.imm = 2};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
   assert(root);
+  data_grain = 1; // Split at once.
+  assert(data_width() <= CPUS);
+  data_limit = CPUS;
   representations(root);
+  kernels();
   updates(root);
   traps(root);
   failures(root);
+  moved(root);
+  grains();
+  joins(root);
+  measured(root);
+  nesting(root);
+  contention(root);
   shiki_rt_finish(root, NULL, NULL, NULL, UINT32_MAX, 0);
   printf("alloc_count=%zu free_count=%zu retain_count=%zu release_count=%zu\n",
          counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);

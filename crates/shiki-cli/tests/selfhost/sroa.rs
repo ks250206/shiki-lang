@@ -278,7 +278,7 @@ fn main() effects {{ Console }} {{
         }
         if combined {
             assert!(retains[0] < retains[1], "{retains:?}");
-            // The bridge always elides. A hundred pinned calls retain nothing.
+            // Both variants elide. A hundred pinned calls retain nothing.
             assert!(retains.iter().all(|&n| n < 100), "{retains:?}");
         }
         if combined || src == PROJECT || src == EFFECTS {

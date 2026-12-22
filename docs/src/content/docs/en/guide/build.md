@@ -49,7 +49,7 @@ The Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=tru
 
 When distributing a runner bundle, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. The native runner accepts `--policy FILE`, `--format=json` and program arguments after `--`. Use `--pipeline core` to reject fallback before execution. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
 
-[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) covers Stage 2 as the primary native build path and performance tuning. [Phase 13](https://github.com/ks250206/shiki-lang/issues/582) aims to make native AOT fully interpreter-free and phase out automatic fallback.
+[Phase 12](https://github.com/ks250206/shiki-lang/issues/567) made Stage 2 the primary native build path and tuned its performance. The [measurements](https://github.com/ks250206/shiki-lang/blob/main/benchmarks/native/phase-12.md) compare it with the previous path, Go and CPython, and list what is still slower. [Phase 13](https://github.com/ks250206/shiki-lang/issues/582) aims to make native AOT fully interpreter-free and phase out automatic fallback.
 
 ## Serve an HTTP handler with Wasmtime
 

@@ -1,15 +1,86 @@
 // ADR 0329. Called with the ordinary callee frame, before its first block.
 // Only the caller creates, retains or releases Shiki objects. Workers read
 // pinned inputs and write private tables or disjoint ranges of raw words.
-#if defined(SHIKI_PARALLEL) && !defined(_WIN32)
+#ifdef SHIKI_PARALLEL
+#ifndef _WIN32
 #include <pthread.h>
 #include <unistd.h>
 #endif
-// A task or a par_map worker that already shares the CPUs (ADR 0352).
-#if defined(SHIKI_TASKS) && !defined(_WIN32)
-static int serial_task(void);
+#ifdef _MSC_VER
+#define data_load(p) ((size_t)_InterlockedCompareExchange64((volatile __int64 *)(p), 0, 0))
+#define data_store(p, v) ((void)_InterlockedExchange64((volatile __int64 *)(p), (__int64)(v)))
+#define data_acquire data_load // Interlocked operations are full barriers.
+#define data_publish data_store
+#define data_add(p, v) ((size_t)_InterlockedExchangeAdd64((volatile __int64 *)(p), (__int64)(v)))
+#define data_swap(p, old, v) \
+  (_InterlockedCompareExchange64((volatile __int64 *)(p), (__int64)(v), (__int64)(old)) == (__int64)(old))
 #else
-#define serial_task() 0
+#define data_load(p) __atomic_load_n(p, __ATOMIC_RELAXED)
+#define data_acquire(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
+#define data_publish(p, v) __atomic_store_n(p, v, __ATOMIC_RELEASE)
+#define data_store(p, v) __atomic_store_n(p, v, __ATOMIC_RELAXED)
+#define data_add(p, v) __atomic_fetch_add(p, v, __ATOMIC_RELAXED)
+#define data_swap(p, old, v) \
+  __atomic_compare_exchange_n(p, &(size_t){old}, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)
+#endif
+// Issue #614. One budget for every helper thread of par_map and Columnar in
+// the process. A caller computes on its own thread and leases the others.
+// A lease never waits: without a free CPU the caller does the work itself,
+// so nested and concurrent sections always make progress.
+enum { DATA_THREADS = 64 };
+static size_t data_leased;   // helper threads now
+static size_t data_polling;  // tasks that now compute (ADR 0352)
+static size_t data_cpus;     // 0 until first read
+static size_t data_limit;    // SHIKI_DATA_THREADS, at most data_cpus. Set after
+                             // data_cpus: who sees a limit sees the CPUs too.
+static size_t data_online(void);
+
+static size_t data_width(void) {
+  size_t limit = data_acquire(&data_limit);
+  if (limit) return limit;
+  size_t cpus = data_online();
+  if (cpus < 1) cpus = 1;
+  if (cpus > DATA_THREADS) cpus = DATA_THREADS;
+  const char *text = getenv("SHIKI_DATA_THREADS");
+  unsigned long n = text ? strtoul(text, NULL, 10) : 0;
+  limit = n && n < cpus ? n : cpus;
+  data_store(&data_cpus, cpus);
+  data_publish(&data_limit, limit);
+  return limit;
+}
+
+// How many more helpers a section that already has `mine` may start while
+// `helpers` run: its share of the CPUs among the computing tasks, within
+// what is free. Without tasks a section may use every free CPU. Next to
+// tasks it leaves 2/5 of them idle: a task that wakes up for I/O would
+// otherwise wait for a CPU (p99 2.6 ms instead of 0.4 ms on 14 CPUs).
+static size_t data_share(size_t mine, size_t helpers) {
+  size_t limit = data_width(), cpus = data_load(&data_cpus);
+  size_t tasks = data_load(&data_polling);
+  if (tasks) cpus = cpus * 3 / 5;
+  else tasks = 1;
+  if (helpers + 1 >= limit || tasks + helpers >= cpus) return 0;
+  size_t share = cpus / tasks, more = share > mine + 1 ? share - mine - 1 : 0;
+  if (more > limit - 1 - helpers) more = limit - 1 - helpers;
+  if (more > cpus - tasks - helpers) more = cpus - tasks - helpers;
+  return more;
+}
+
+static int data_lease(size_t mine) {
+  for (;;) {
+    size_t helpers = data_load(&data_leased);
+    if (!data_share(mine, helpers)) return 0;
+    if (data_swap(&data_leased, helpers, helpers + 1)) return 1;
+  }
+}
+static void data_return(size_t n) { (void)data_add(&data_leased, (size_t)0 - n); }
+
+#ifndef _WIN32
+static size_t data_online(void) {
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n > 0 ? (size_t)n : 1;
+}
+#endif
 #endif
 
 enum { DF_INT = 1, DF_FLOAT, DF_BOOL, DF_TEXT };
@@ -274,14 +345,10 @@ static void *df_run(void *arg) {
 
 static size_t df_width(size_t n, size_t grain) {
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
-  if (n >= 2 * grain && !serial_task()) {
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    const char *limit = getenv("SHIKI_DATA_THREADS");
-    if (limit && *limit >= '1' && *limit <= '4' && !limit[1] && cpus > *limit - '0')
-      cpus = *limit - '0';
-    size_t width = n / grain;
+  if (n >= 2 * grain) {
+    size_t width = n / grain, cpus = data_share(0, data_load(&data_leased)) + 1;
     if (width > DF_WORKERS) width = DF_WORKERS;
-    if (cpus > 1) return width < (size_t)cpus ? width : (size_t)cpus;
+    return width < cpus ? width : cpus;
   }
 #else
   (void)n;
@@ -294,14 +361,16 @@ static int df_execute(DfTask *tasks, size_t width, size_t n) {
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
   pthread_t threads[DF_WORKERS];
   int started[DF_WORKERS] = {0};
+  size_t helpers = 0;
 #endif
   for (size_t k = 0; k < width; ++k) {
     tasks[k].start = k * n / width;
     tasks[k].end = (k + 1) * n / width;
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
-    if (k + 1 < width && !pthread_create(&threads[k], NULL, df_run, &tasks[k])) {
-      started[k] = 1;
-      continue;
+    if (k + 1 < width && data_lease(helpers)) {
+      started[k] = !pthread_create(&threads[k], NULL, df_run, &tasks[k]);
+      if (started[k]) { ++helpers; continue; }
+      data_return(1);
     }
 #endif
     df_run(&tasks[k]);
@@ -315,11 +384,14 @@ static int df_execute(DfTask *tasks, size_t width, size_t n) {
 #endif
     if (tasks[k].failed) ok = 0;
   }
+#if defined(SHIKI_PARALLEL) && !defined(_WIN32)
+  data_return(helpers);
+#endif
   return ok;
 }
 
 static int df_groups(Frame *f, Slot *out, Slot a, U lane) {
-  // Group insertion is heavier than probing or counting. Use smaller
+  // Hash insertion and probing are heavier than counting. Use smaller
   // partitions here, keeping the cheaper operations serial for longer.
   size_t n = a.u.len, width = df_width(n, DF_GRAIN / 4);
   Counts local[DF_WORKERS];
@@ -375,7 +447,8 @@ done:
 }
 
 static int df_join(Frame *f, Slot *out, Slot a, Slot b, int outer, size_t cap, U lane) {
-  size_t n = a.u.len, m = b.u.len, width = df_width(n, DF_GRAIN);
+  // Probing costs about as much per row as inserting into a group table.
+  size_t n = a.u.len, m = b.u.len, width = df_width(n, DF_GRAIN / 4);
   DfMap map = {.source = b, .lane = lane, .counts = f->counts};
   DfTask tasks[DF_WORKERS];
   Slot left = {0}, right = {0};

@@ -37,6 +37,8 @@ fn main() {
             "finish",
             "word",
             "value",
+            "project",
+            "text_eq",
             "edge",
             "seq",
             "set_int",

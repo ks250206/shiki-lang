@@ -833,7 +833,7 @@ fn main() effects { Console } { println(sum([1, 2, 3, 4])) }
         let plan = crate::native_codegen::check_with(
             &verified,
             NativeOptConfig::all(),
-            true,
+            crate::native_codegen::Policy::of(&ir::opt::OptConfig::all()),
             false,
             false,
         )

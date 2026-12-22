@@ -195,6 +195,10 @@ path = "tests/native_array_loops.rs"
 name = "native_pass_interactions"
 path = "tests/native_pass_interactions.rs"
 
+[[test]]
+name = "native_value_ops"
+path = "tests/native_value_ops.rs"
+
 [build-dependencies]
 shiki-rt = { workspace = true, features = ["io"] }
 cc = "1"
@@ -222,6 +226,26 @@ path = "tests/ir_opt_escape.rs"
 [[test]]
 name = "native_rc_elision"
 path = "tests/native_rc_elision.rs"
+
+[[test]]
+name = "native_reuse"
+path = "tests/native_reuse.rs"
+
+[[test]]
+name = "native_slots"
+path = "tests/native_slots.rs"
+
+[[test]]
+name = "native_reuse_slots"
+path = "tests/native_reuse_slots.rs"
+
+[[test]]
+name = "native_slot_reuse"
+path = "tests/native_slot_reuse.rs"
+
+[[test]]
+name = "native_direct_calls"
+path = "tests/native_direct_calls.rs"
 
 [[test]]
 name = "native_opt_repr_simd"

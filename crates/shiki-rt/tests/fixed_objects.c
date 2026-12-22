@@ -23,6 +23,9 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/maps.c"
 #include "../c/dense.c"
 #include "../c/collections.c"
+// Generated programs build the runtime with NDEBUG. The checks below stay on.
+#undef NDEBUG
+#include <assert.h>
 #undef calloc
 
 static U last_trap;

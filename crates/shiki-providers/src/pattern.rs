@@ -133,7 +133,19 @@ fn counted_repetition(rest: &[char]) -> bool {
     rest.get(i) == Some(&'}')
 }
 
-const MATCHES: usize = 65_536;
+/// Matches one call visits, as in the interpreter.
+const MATCHES: usize = if cfg!(target_family = "wasm") {
+    65_536
+} else {
+    1 << 20
+};
+/// Encoded match positions. The interpreter has no such limit, so leave room
+/// for its largest match count.
+const SPANS: usize = if cfg!(target_family = "wasm") {
+    LIMIT
+} else {
+    256 << 20
+};
 fn push(out: &mut String, s: &str) -> Result<(), String> {
     if out.len() + s.len() > LIMIT {
         return Err("regex output limit exceeded".into());
@@ -315,7 +327,7 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, S
             let groups = caps.iter().map(|m| m.map(span)).collect::<Vec<_>>();
             serde_json::to_writer(&mut out, &groups).map_err(|e| e.to_string())?;
         }
-        if out.len() > LIMIT {
+        if out.len() > SPANS {
             return Err("regex output limit exceeded".into());
         }
         if op == "captures" {
@@ -333,7 +345,7 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, S
         serde_json::to_writer(&mut out, &s[last..]).map_err(|e| e.to_string())?;
     }
     out.push(b']');
-    if out.len() > LIMIT {
+    if out.len() > SPANS {
         return Err("regex output limit exceeded".into());
     }
     Ok(out)
@@ -401,8 +413,8 @@ fn run_result(op: &str, args: &[&[u8]]) -> Result<Vec<u8>, String> {
                     serde_json::to_vec(&spans).map_err(|e| e.to_string())
                 }
                 "split" => {
-                    let parts: Vec<_> = re.split(s).take(MATCHES + 1).collect();
-                    if parts.len() > MATCHES {
+                    let parts: Vec<_> = re.split(s).take(MATCHES + 2).collect();
+                    if parts.len() > MATCHES + 1 {
                         return Err("regex match limit exceeded".into());
                     }
                     serde_json::to_vec(&parts).map_err(|e| e.to_string())
@@ -502,4 +514,22 @@ fn error_messages_match_interpreter() {
     );
     assert_eq!(run("error", &[b"is_match", b"a", b"a"]).unwrap(), b"");
     assert!(run("error", &[b"error", b"a"]).is_none());
+}
+
+#[test]
+fn match_limit_is_the_interpreters() {
+    let subject = "a".repeat(MATCHES);
+    for op in ["find_all", "captures_all", "segments", "split"] {
+        assert!(run_result(op, &[b"a", subject.as_bytes()]).is_ok(), "{op}");
+    }
+    let replaced = run_result("replace_all", &[b"a", subject.as_bytes(), b"b"]).unwrap();
+    assert_eq!(replaced, "b".repeat(MATCHES).as_bytes());
+    let subject = subject + "a";
+    for op in ["find_all", "captures_all", "segments", "split"] {
+        assert_eq!(
+            run_result(op, &[b"a", subject.as_bytes()]).unwrap_err(),
+            "regex match limit exceeded",
+            "{op}"
+        );
+    }
 }

@@ -1,0 +1,53 @@
+// 予約処理の取り消しと後始末: defer、errdefer、Task.timeout、Task.select
+//
+// 期待値の根拠: tests/apps/oracle.py の app_17。try / except / finally で同じ規則を書く。
+// 規則: defer と errdefer は 1 本のスタックを共有し、登録と逆の順に動く。errdefer は Err と取り消しの
+// ときだけ動く。時間切れと select に負けた処理も後始末を終えてから、呼び出し元が先へ進む。
+// 各待ち時間の差は 150 ミリ秒以上あり、完了の順は決まっている。
+struct Seat { name: String, price: Int }
+
+fn reserve(seat: Seat, budget: Int) -> Result[Int, String] effects { Console } {
+  println("open " + seat.name)
+  defer { println("close " + seat.name) }
+  errdefer { println("release " + seat.name) }
+  if seat.price > budget {
+    return Err("too expensive: " + seat.name)
+  }
+  println("keep " + seat.name)
+  Ok(budget - seat.price)
+}
+
+fn book(seats: Array[Seat], budget: Int) -> Result[Int, String] effects { Console } {
+  errdefer { println("rollback booking") }
+  let mut left = budget
+  for seat in seats {
+    defer { println(f"left {left}") }
+    left = reserve(seat, left)?
+  }
+  Ok(left)
+}
+
+async fn payment(name: String, delay: Int) -> Result[String, String] effects { Async, Clock, Console } {
+  defer { println("disconnect " + name) }
+  errdefer { println("void " + name) }
+  await Task.sleep(delay)?
+  println("paid " + name)
+  Ok(name)
+}
+
+async fn attempt(name: String, delay: Int, limit: Int) -> Result[String, String] effects { Async, Clock, Console } {
+  match await Task.timeout(limit, payment(name, delay)) {
+    Ok(result) => result,
+    Err(reason) => Err(name + ": " + reason),
+  }
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let seats = [Seat { name: "A1", price: 40 }, Seat { name: "B7", price: 35 }]
+  println(book(seats, 100))
+  println(book(seats, 60))
+  println(await attempt("fast", 1, 2000))
+  println(await attempt("slow", 5000, 50))
+  let (winner, result) = await Task.select(payment("card", 5000), payment("cash", 5))
+  println((winner, result))
+}

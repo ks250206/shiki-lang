@@ -19,6 +19,7 @@ ADR 0277 (#475) introduced the shared C99 slot runtime (`values.c`) and Cranelif
    - `NativeOptPass` enumerates `OptionRepr` (`option-repr`) and `Simd` (`simd`), configured via `NativeOptConfig { option_repr: bool, simd: bool }`.
    - `SHIKI_NATIVE_OPT_ENABLE` enables named passes (or `all` / `*`; `none` is a no-op) on top of `NativeOptConfig::default()`, and `SHIKI_NATIVE_OPT_DISABLE` disables named passes (`option-repr`, `simd`, `all` / `*`, `none`) with disable taking precedence when both are set. Unrecognized tokens are rejected deterministically before execution as `SHK-B001` (`invalid SHIKI_NATIVE_OPT_DISABLE`).
    - `generate_with_config`, `jit::compile_with_config`, `jit::compile_verified_with_config`, and `object_with_config` allow deterministic in-process testing across all `2^2 = 4` pass combinations without mutating process-global environment variables.
+   - Issue #611 later added the emission-only passes `slot-sync` and `value-ops` ([ADR 0333](0333-native-slots-hybrid-ssa.md)), both enabled by default and accepted by the same variables.
 
 2. **Native `Option` and `Result` unboxed and null-pointer niche representations (`option-repr` — ENABLED by default).**
    - When `option_repr` is enabled, `Repr::of_with` assigns specialized representations to built-in `Option[T]` and `Result[T, E]` while preserving `sizeof(Slot) == 40` bytes on 64-bit targets (reusing the existing 4-byte padding after `Slot::kind` for `U inner` and a C99 `union { size_t len; int64_t payload; } u` for full 64-bit immediate payloads even on 32-bit targets):

@@ -9,7 +9,7 @@ fn from_string(text: String) -> Bytes { octets.Bytes.from_utf8(text) }
 fn buffer(width: Int) -> ByteBuf { octets.ByteBuf.with_capacity(width) }
 
 pub fn utf8(text: String) -> Result[Array[Int], String] { Ok(wire.utf8(text)) }
-pub fn from_utf8(data: Array[Int]) -> Result[String, String] { wire.text("binary", "decode", [wire.utf8("utf-8"), data]) }
+pub fn from_utf8(data: Array[Int]) -> Result[String, String] { octets.array_text(data) }
 pub fn hex(data: Array[Int]) -> Result[String, String] {
   let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
   let mut s = ""
@@ -65,16 +65,7 @@ pub fn base64(data: Array[Int]) -> Result[String, String] {
   wire.text("binary", "decode", [wire.utf8("base64"), data])
 }
 
-pub fn from_base64(text: String) -> Result[Array[Int], String] {
-  if text.byte_len() > 22369624 {
-    return Err("byte limit exceeded")
-  }
-  let data = wire.call("binary", "encode", [wire.utf8("base64"), wire.utf8(text)])?
-  if data.len() > 16777216 {
-    return Err("byte limit exceeded")
-  }
-  Ok(data)
-}
+pub fn from_base64(text: String) -> Result[Array[Int], String] { Ok(from_base64_bytes(text)?.to_array()) }
 
 pub fn base64url(data: Array[Int]) -> Result[String, String] {
   if data.len() > 16777216 {
@@ -83,16 +74,7 @@ pub fn base64url(data: Array[Int]) -> Result[String, String] {
   wire.text("binary", "decode", [wire.utf8("base64url"), data])
 }
 
-pub fn from_base64url(text: String) -> Result[Array[Int], String] {
-  if text.byte_len() > 22369624 {
-    return Err("byte limit exceeded")
-  }
-  let data = wire.call("binary", "encode", [wire.utf8("base64url"), wire.utf8(text)])?
-  if data.len() > 16777216 {
-    return Err("byte limit exceeded")
-  }
-  Ok(data)
-}
+pub fn from_base64url(text: String) -> Result[Array[Int], String] { Ok(from_base64url_bytes(text)?.to_array()) }
 
 fn check_byte(b: Int) -> Result[Int, String] {
   if b < 0 || b > 255 { Err("byte outside 0..255") } else { Ok(b) }
@@ -438,7 +420,7 @@ pub fn base64_bytes(data: Bytes) -> Result[String, String] {
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }
-  wire.call_bytes("binary", "decode", [octets.Bytes.from_utf8("base64"), data])?.to_utf8()
+  Ok(octets.packet_text(wire.call_bytes("binary", "decode", [octets.Bytes.from_utf8("base64"), data])?))
 }
 pub fn from_base64_bytes(text: String) -> Result[Bytes, String] {
   if text.byte_len() > 22369624 {
@@ -455,7 +437,7 @@ pub fn base64url_bytes(data: Bytes) -> Result[String, String] {
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }
-  wire.call_bytes("binary", "decode", [octets.Bytes.from_utf8("base64url"), data])?.to_utf8()
+  Ok(octets.packet_text(wire.call_bytes("binary", "decode", [octets.Bytes.from_utf8("base64url"), data])?))
 }
 pub fn from_base64url_bytes(text: String) -> Result[Bytes, String] {
   if text.byte_len() > 22369624 {

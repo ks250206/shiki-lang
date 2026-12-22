@@ -1,0 +1,43 @@
+// 口座シミュレーション: ユーザー定義効果、Cell、ハンドラー差し替え
+//
+// 期待値の根拠: tests/apps/oracle.py の app_05。
+// 手計算: alice 100 - 30 = 70、bob 5 + 30 = 35。50 は不足して失敗し、35 は成功する。
+// 最後は bob 0、carol 35 で、合計 105 は最初の 100 + 5 と一致する。
+effect Balance(who: String) -> Int
+effect Put(who: String, amount: Int)
+effect Audit(text: String)
+
+fn transfer(src: String, to: String, amount: Int) -> Result[Unit, String] effects { Balance, Put, Audit } {
+  let have = Balance(src)
+  if have < amount {
+    Audit(f"denied {src}->{to} {amount}")
+    return Err("insufficient funds: " + src)
+  }
+  Put(src, have - amount)
+  Put(to, Balance(to) + amount)
+  Audit(f"moved {src}->{to} {amount}")
+  Ok(())
+}
+
+fn batch() -> Array[Result[Unit, String]] effects { Balance, Put, Audit } {
+  [transfer("alice", "bob", 30), transfer("bob", "carol", 50), transfer("bob", "carol", 35)]
+}
+
+fn main() effects { Console, State } {
+  let books = Cell.new(Map.from([("alice", 100), ("bob", 5)]))
+  let log: Cell[Array[String]] = Cell.new([])
+  let results = Audit.handle(
+    fn() effects { Audit, State } {
+      Put.handle(
+        fn() effects { Audit, Put, State } {
+          Balance.handle(batch, fn(who: String) effects { State } { books.get().get(who).unwrap_or(0) })
+        },
+        fn(who: String, amount: Int) effects { State } { books.set(books.get().insert(who, amount)) },
+      )
+    },
+    fn(text: String) effects { State } { log.set(log.get().push(text)) },
+  )
+  println(results)
+  println(books.get())
+  for line in log.get() { println(line) }
+}

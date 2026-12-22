@@ -1,0 +1,25 @@
+diff --git a/crates/shiki-interpreter/src/native_codegen/emit/slots/scalar.rs b/crates/shiki-interpreter/src/native_codegen/emit/slots/scalar.rs
+index 8232be6..4880578 100644
+--- a/crates/shiki-interpreter/src/native_codegen/emit/slots/scalar.rs
++++ b/crates/shiki-interpreter/src/native_codegen/emit/slots/scalar.rs
+@@ -607,8 +607,18 @@ impl<M: Module> Slots<'_, '_, M> {
+             Op::ByteLength(x) => self.load(x, LEN, I64),
+             Op::Field(x, k) | Op::Capture(x, k) => {
+                 let fields = self.load(x, PTR, I64);
+-                let stride = if self.complex.contains(&x) { 8 } else { STRIDE };
+-                let field = self.body.b.ins().iadd_imm_s(fields, stride * k.0 as i64);
++                let field = if self.complex.contains(&x) || k.0 == 0 {
++                    self.body.b.ins().iadd_imm_s(fields, 8 * k.0 as i64)
++                } else if std::env::var_os("SHIKI_EVAL_STATIC").is_some() {
++                    // Issue #618 scratch codegen: a statically packed record.
++                    self.body.b.ins().iadd_imm_s(fields, 8 * k.0 as i64)
++                } else {
++                    let owner = self.load(x, OWNER, I64);
++                    let b = &mut self.body.b;
++                    let stride = b.ins().load(I64, MemFlagsData::new(), owner, LANE_WIDTH);
++                    let offset = b.ins().imul_imm_s(stride, k.0 as i64);
++                    b.ins().iadd(fields, offset)
++                };
+                 self.body
+                     .b
+                     .ins()

@@ -1,4 +1,8 @@
 // The real frame, Slot and parallel implementations with a minimal trap sink.
+#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #define SHIKI_PARALLEL
 #include "../c/shiki_rt.h"
 #include "../c/memory.c"
@@ -13,21 +17,22 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/dense.c"
 #include "../c/collections.c"
 #include "../c/simd.c"
+#include <unistd.h>
+// Two partitions even on a one-CPU test host.
+#define sysconf(key) 2
 #include "../c/columnar.c"
+#undef sysconf
 
-typedef struct { char *message; } Pending;
+typedef struct { char code[16], *message; } Pending;
 static __thread Pending pending;
-static __thread int failed, in_worker;
+static __thread int failed;
 static __thread U callers[DEPTH];
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;
   assert(t->code == 3);
   return failed = 1;
 }
-// Two partitions even on a one-CPU test host.
-#define sysconf(key) 2
 #include "../c/parallel.c"
-#undef sysconf
 
 // One 256 KiB segment plus its header, which carries the dynamic effect
 // scope (ADR 0060) next to the AD tape and the segment links.
@@ -139,20 +144,23 @@ static void workers(Counts *counts, int fallback) {
 }
 
 int main(void) {
+  data_grain = 1; // Split at once: one range on the caller, one on a helper.
   objects();
   growth();
   workers(NULL, 0);
   workers(NULL, 1);
   Counts c = {0};
   workers(&c, 0);
-  // Input and joined result. Each partition pins the input once for its
-  // window and once more for the identity result. One worker table
-  // calloc. Three independent frame chains, each with three slots.
+  // Input and joined result. Each identity result pins the input, and so
+  // does the window of each thread that computed a partition: the caller may
+  // finish both before the helper starts. One worker table calloc. Three
+  // frames of three slots, two of them in the caller's chain.
   assert(c.worker_count == 2 && c.opcode_count == 2);
   assert(c.alloc_count == 2 && c.free_count == 2);
-  assert(c.retain_count == 4 && c.release_count == 6);
+  assert(c.retain_count == 3 || c.retain_count == 4);
+  assert(c.release_count == c.retain_count + 2);
   assert(c.frame_count == 3 && c.frame_init_bytes == 432);
-  assert(c.malloc_count == 3 && c.malloc_bytes == 3 * CHUNK_BYTES);
+  assert(c.malloc_count == 2 && c.malloc_bytes == 2 * CHUNK_BYTES);
   assert(c.payload_bytes == 2 * 512 * 48 && c.copy_bytes == 512 * 48);
   assert(c.calloc_count == 5 && c.calloc_bytes == 2 * 80 + c.payload_bytes + 2 * sizeof(Worker));
   assert(c.zero_init_bytes == c.calloc_bytes);

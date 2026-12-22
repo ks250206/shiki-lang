@@ -1,0 +1,75 @@
+// 長く動くジョブキュー: 容量のあるチャネル、2 つの作業者、再試行、集計
+//
+// 期待値の根拠: tests/apps/oracle.py の app_18。キューを使わず、各ジョブの値を直接足す。
+// 手計算: 0..<6000 のうち 10 の倍数の 600 件が 1 回目に失敗する。そのうち 70 の倍数の 86 件は
+// 再試行でも失敗する。成功は 6000 - 86 = 5914 件で、
+// 600 - 86 = 514 件が再試行で成功する。どちらの作業者が受け取るかは決まらないため、順序によらない件数、合計、最大値だけを表示する。
+struct Job { id: Int, attempt: Int }
+enum Outcome { Done(Int, Int), Dead(Int) }
+struct Stats { done: Int, retried: Int, dead: Int, sum: Int, largest: Int }
+
+fn work(job: Job) -> Result[Int, String] {
+  if job.id % 70 == 0 {
+    return Err("permanent")
+  }
+  if job.id % 10 == 0 && job.attempt == 0 {
+    return Err("transient")
+  }
+  Ok(job.id * job.id % 1009)
+}
+
+async fn produce(jobs: Channel[Job], count: Int) -> Result[Unit, String] effects { Async } {
+  for id in 0..<count { await Channel.send(jobs, Job { id, attempt: 0 })? }
+  await Channel.close(jobs)
+}
+
+async fn worker(jobs: Channel[Job], out: Channel[Outcome]) -> Result[Unit, String] effects { Async } {
+  while let Some(first) = await Channel.recv(jobs)? {
+    let mut job = first
+    let mut outcome = Dead(job.id)
+    while job.attempt < 2 {
+      match work(job) {
+        Ok(value) => {
+          outcome = Done(value, job.attempt)
+          break
+        },
+        Err(_) => { job = Job { attempt: job.attempt + 1, ..job } },
+      }
+    }
+    await Channel.send(out, outcome)?
+  }
+  Ok(())
+}
+
+async fn collect(out: Channel[Outcome], count: Int) -> Result[Stats, String] effects { Async } {
+  let mut stats = Stats { done: 0, retried: 0, dead: 0, sum: 0, largest: 0 }
+  for _ in 0..<count {
+    stats = match await Channel.recv(out)? {
+      Some(Done(value, attempt)) => Stats {
+        done: stats.done + 1,
+        retried: stats.retried + attempt,
+        sum: stats.sum + value,
+        largest: if value > stats.largest { value } else { stats.largest },
+        ..stats
+      },
+      Some(Dead(_)) => Stats { dead: stats.dead + 1, ..stats },
+      None => return Err("closed early"),
+    }
+  }
+  Ok(stats)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let count = 6000
+  let jobs = await Channel.new[Job](8)?
+  let out = await Channel.new[Outcome](4)?
+  let (sent, first, second, stats) = await Task.zip(produce(jobs, count), worker(jobs, out), worker(jobs, out), collect(out, count))
+  sent?
+  first?
+  second?
+  let s = stats?
+  println(f"done={s.done} retried={s.retried} dead={s.dead}")
+  println(f"sum={s.sum} largest={s.largest}")
+  println((await Channel.is_closed(jobs), await Channel.recv(jobs)))
+  Ok(())
+}

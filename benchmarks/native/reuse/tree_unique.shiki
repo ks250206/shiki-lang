@@ -1,0 +1,31 @@
+// #617: every update owns its whole input.
+enum Tree { Leaf, Node(Tree, Int, Tree) }
+
+fn build(lo: Int, hi: Int) -> Tree {
+  if lo >= hi {
+    Leaf
+  } else {
+    let mid = (lo + hi) / 2
+    Node(build(lo, mid), mid, build(mid + 1, hi))
+  }
+}
+
+fn bump(t: Tree, by: Int) -> Tree {
+  match t {
+    Leaf => Leaf,
+    Node(l, k, r) => Node(bump(l, by), k + by, bump(r, by)),
+  }
+}
+
+fn sum(t: Tree) -> Int {
+  match t {
+    Leaf => 0,
+    Node(l, k, r) => sum(l) + k + sum(r),
+  }
+}
+
+fn main() effects { Console } {
+  let mut t = build(0, 4096)
+  for _ in 0..<100 { t = bump(t, 1) }
+  println(sum(t))
+}

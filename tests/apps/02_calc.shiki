@@ -1,0 +1,118 @@
+// 数式電卓: 字句解析、再帰下降、再帰ADT、エラー
+//
+// 期待値の根拠: tests/apps/oracle.py の app_02。
+// Python の構文解析器で同じ式を読み、割り算だけ 0 方向への切り捨てに置き換える。
+// 手計算: -(4 - 10) * 7 % 5 = 6 * 7 % 5 = 2。-7 / 2 = -3 (0 方向)、-7 % 3 = -1 (被除数の符号)。
+// "7 $ 2" の $ は 0 から数えて 2 文字目。300 段の括弧は値を変えない。
+enum Tok { Num(Int), Op(Char), LParen, RParen }
+@derive(Eq, Display)
+enum Expr { Lit(Int), Neg(Expr), Bin(Char, Expr, Expr) }
+@derive(Eq, Display)
+enum CalcError { Lex(Int, Char), Parse(String), DivZero }
+
+fn lex(s: String) -> Result[Array[Tok], CalcError] {
+  let cs = s.chars().collect()
+  let mut out: Array[Tok] = []
+  let mut i = 0
+  while i < cs.len() {
+    let c = cs[i]
+    if c == ' ' { i += 1 }
+    else if c >= '0' && c <= '9' {
+      let mut n = 0
+      while i < cs.len() && cs[i] >= '0' && cs[i] <= '9' {
+        n = n * 10 + cs[i].to_string().to_int().unwrap()
+        i += 1
+      }
+      out .= push(Num(n))
+    }
+    else if c == '(' { out .= push(LParen);
+      i += 1
+    }
+    else if c == ')' { out .= push(RParen);
+      i += 1
+    }
+    else if ['+', '-', '*', '/', '%'].contains(c) { out .= push(Op(c));
+      i += 1
+    }
+    else {
+      return Err(Lex(i, c))
+    }
+  }
+  Ok(out)
+}
+
+fn factor(t: Array[Tok], i: Int) -> Result[(Expr, Int), CalcError] {
+  match t.get(i) {
+    Some(Num(n)) => Ok((Lit(n), i + 1)),
+    Some(Op('-')) => {
+      let (e, j) = factor(t, i + 1)?
+      Ok((Neg(e), j))
+    },
+    Some(LParen) => {
+      let (e, j) = sum(t, i + 1)?
+      match t.get(j) {
+        Some(RParen) => Ok((e, j + 1)),
+        _ => Err(Parse("expected )")),
+      }
+    },
+    Some(_) => Err(Parse("unexpected token")),
+    None => Err(Parse("unexpected end")),
+  }
+}
+
+fn term(t: Array[Tok], start: Int) -> Result[(Expr, Int), CalcError] {
+  let (mut lhs, mut i) = factor(t, start)?
+  while let Some(Op(c)) = t.get(i) {
+    if c != '*' && c != '/' && c != '%' { break }
+    let (rhs, j) = factor(t, i + 1)?
+    lhs = Bin(c, lhs, rhs)
+    i = j
+  }
+  Ok((lhs, i))
+}
+
+fn sum(t: Array[Tok], start: Int) -> Result[(Expr, Int), CalcError] {
+  let (mut lhs, mut i) = term(t, start)?
+  while let Some(Op(c)) = t.get(i) {
+    if c != '+' && c != '-' { break }
+    let (rhs, j) = term(t, i + 1)?
+    lhs = Bin(c, lhs, rhs)
+    i = j
+  }
+  Ok((lhs, i))
+}
+
+fn eval(e: Expr) -> Result[Int, CalcError] {
+  match e {
+    Lit(n) => Ok(n),
+    Neg(x) => Ok(-eval(x)?),
+    Bin(op, a, b) => {
+      let x = eval(a)?
+      let y = eval(b)?
+      match op {
+        '+' => Ok(x + y),
+        '-' => Ok(x - y),
+        '*' => Ok(x * y),
+        '/' => if y == 0 { Err(DivZero) } else { Ok(x / y) },
+        _ => if y == 0 { Err(DivZero) } else { Ok(x % y) },
+      }
+    },
+  }
+}
+
+fn calc(s: String) -> Result[Int, CalcError] {
+  let t = lex(s)?
+  let (e, i) = sum(t, 0)?
+  if i != t.len() {
+    return Err(Parse("trailing input"))
+  }
+  eval(e)
+}
+
+fn main() effects { Console } {
+  for s in ["1 + 2 * 3", "(1 + 2) * 3", "-(4 - 10) * 7 % 5", "2 * (3 + 4", "8 / (4 - 4)", "7 $ 2", "1 2", "", "-7 / 2", "-7 % 3"] {
+    println((s, calc(s)))
+  }
+  let deep = "(".repeat(300) + "1" + ")".repeat(300)
+  println(calc(deep))
+}
