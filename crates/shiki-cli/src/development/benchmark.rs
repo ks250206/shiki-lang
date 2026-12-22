@@ -226,6 +226,9 @@ fn wasi(
     command
         .arg("run")
         .arg(&project.entry)
+        // Bench has no pipeline or route. Its guest is not a user's run.
+        .env_remove("SHIKI_PIPELINE")
+        .env_remove("SHIKI_PIPELINE_TRACE")
         .args([
             "--target",
             target,
