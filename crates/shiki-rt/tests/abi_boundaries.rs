@@ -361,7 +361,7 @@ fn c_harnesses_under_sanitizers() {
         "tree_keys",
         "fixed_objects",
     ] {
-        let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("{name}-sanitized"));
+        let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("harness-{name}-sanitized"));
         let built = Command::new("cc")
             .args([
                 "-std=c99",
