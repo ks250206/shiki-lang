@@ -114,8 +114,9 @@ fn main() {
     assert_eq!(dot.matches("extractlane").count(), 2, "{dot}");
 }
 
-// Follow CLIF branch targets rather than relying on layout or block IDs.
-fn check_dispatch(clif: &str, load: &str) {
+type Blocks<'a> = BTreeMap<&'a str, String>;
+
+fn blocks(clif: &str) -> Blocks<'_> {
     let mut blocks = BTreeMap::new();
     let mut current = "";
     for line in clif.lines().map(str::trim) {
@@ -127,22 +128,73 @@ fn check_dispatch(clif: &str, load: &str) {
             text.push('\n');
         }
     }
-    let edges = |id: &str| {
-        blocks[id]
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| s.starts_with("block"))
-            .collect::<Vec<_>>()
-    };
-    let reachable = |start: &str| {
-        let mut work = edges(start);
-        let mut seen = BTreeSet::new();
-        while let Some(id) = work.pop() {
-            if seen.insert(id) {
-                work.extend(edges(id));
-            }
+    blocks
+}
+
+fn edges<'a>(blocks: &'a Blocks<'_>, id: &str) -> Vec<&'a str> {
+    blocks[id]
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.starts_with("block"))
+        .collect()
+}
+
+fn reachable<'a>(blocks: &'a Blocks<'_>, start: &str) -> BTreeSet<&'a str> {
+    let mut work = edges(blocks, start);
+    let mut seen = BTreeSet::new();
+    while let Some(id) = work.pop() {
+        if seen.insert(id) {
+            work.extend(edges(blocks, id));
         }
-        seen
-    };
+    }
+    seen
+}
+
+/// The latches of all copies ask for a cancellation (ADR 0352). These loops
+/// make no other call, so without the calling blocks no cycle may remain.
+#[test]
+fn every_copy_polls_on_its_back_edge() {
+    let clif = parity(&format!(
+        "{SUM}{}",
+        r#"
+fn rows(a: Array[Int], b: Array[Bool]) -> Int {
+    let mut s = 0
+    let mut j = 0
+    while j < 3 {
+        for i in 0..<a.len() { s += a[i] }
+        for i in 0..<b.len() { s = if b[i] { s + 1 } else { s } }
+        j += 1
+    }
+    s
+}
+fn main() {
+    assert sum([1, 2, 3].view(1, 3)) == 10
+    assert rows([1, 2, 3], [true, false]) == 21
+}
+"#
+    ));
+    for (text, polls) in clif.split("\n}").zip([2, 4]) {
+        let all = blocks(text);
+        let cyclic = |blocks: &Blocks<'_>| {
+            blocks
+                .iter()
+                .filter(|(id, _)| reachable(blocks, id).contains(**id))
+                .map(|(_, code)| code.matches("call ").count())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cyclic(&all).iter().sum::<usize>(), polls, "{text}");
+        let mut quiet = all.clone();
+        for code in quiet.values_mut().filter(|c| c.contains("call ")) {
+            code.clear();
+        }
+        assert!(cyclic(&quiet).is_empty(), "{text}");
+    }
+}
+
+// Follow CLIF branch targets rather than relying on layout or block IDs.
+fn check_dispatch(clif: &str, load: &str) {
+    let blocks = blocks(clif);
+    let edges = |id: &str| edges(&blocks, id);
+    let reachable = |start: &str| reachable(&blocks, start);
     let dispatch = *blocks
         .iter()
         .find(|(_, code)| code.contains("+64") && code.contains("icmp eq"))

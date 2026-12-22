@@ -1,0 +1,55 @@
+// The standard output of a child keeps the argument order of its group,
+// whichever function writes it: a handler, a callback with an open effect
+// row, or Io.write on Io.stdout(). Every child after the first ends earlier.
+effect Ask() -> Int
+
+fn apply[E](f: fn() -> Int effects { | E }) -> Int effects { | E } { f() }
+
+async fn send[W: Writer](out: W, line: String) -> Int effects { Async } {
+  let _ = await Io.write(out, line)
+  let _ = await Io.flush(out)
+  2
+}
+
+async fn slow(n: Int) -> Int effects { Async, Clock, Console } {
+  await Task.sleep(20)
+  println("slow")
+  n
+}
+
+async fn handler() -> Int effects { Async, Console } {
+  Ask.handle(fn() effects { Ask } { Ask() }, fn() effects { Console } {
+    println("handler")
+    2
+  })
+}
+
+async fn body() -> Int effects { Async, Console } {
+  Ask.handle(fn() effects { Ask, Console } {
+    println("body")
+    Ask()
+  }, fn() { 3 })
+}
+
+async fn callback() -> Int effects { Async, Console } {
+  apply(fn() effects { Console } {
+    println("callback")
+    4
+  })
+}
+
+async fn direct() -> Int effects { Async, Console } {
+  println("before")
+  let out = (await Io.stdout()).unwrap()
+  let _ = await Io.write(out, "direct\n")
+  let _ = await Io.write(out, [111, 107, 10])
+  println("after")
+  (await send(out, "generic\n")) + 3
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.join([slow(1), handler(), body(), callback(), direct()]))
+  let out = (await Io.stdout()).unwrap()
+  let _ = await Io.write(out, "main\n")
+  println("end")
+}

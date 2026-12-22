@@ -1,0 +1,29 @@
+// Two players pass a number back and forth until the time limit. Nearly
+// every call suspends in a coroutine of its own, so most requests to stop race
+// with a wakeup. Every `+` must have its `-`.
+async fn hop(input: Channel[Int], output: Channel[Int]) -> Result[Int, String] effects { Async, Console } {
+  println("+hop")
+  defer { println("-hop") }
+  let n = (await Channel.recv(input)?).unwrap_or(0)
+  (await Channel.send(output, n + 1))?
+  Ok(n)
+}
+
+async fn play(input: Channel[Int], output: Channel[Int]) -> Result[Int, String] effects { Async, Console } {
+  println("+play")
+  defer { println("-play") }
+  let mut last = 0
+  while last >= 0 { last = await hop(input, output)? }
+  Ok(last)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  for _ in 0..<200 {
+    let a = await Channel.new[Int](1)?
+    let b = await Channel.new[Int](1)?
+    (await Channel.send(a, 1))?
+    let done = await Task.timeout(1, Task.join(play(a, b), play(b, a)))
+    if done.is_ok() { println("+finished") }
+  }
+  Ok(())
+}

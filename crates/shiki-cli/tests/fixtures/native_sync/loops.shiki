@@ -1,0 +1,59 @@
+// Array loops, borrowed arguments and split aggregates (#612, #615, #616)
+// inside tasks. A specialized copy of a loop answers a cancellation like the
+// loop it came from, and a cleanup still reads the array that it borrowed.
+
+fn total(xs: Array[Int], k: Int) -> Int {
+  let mut s = 0
+  for i in 0..<xs.len() { s = (s + xs[i] * k) % 1000003 }
+  s
+}
+
+async fn borrowed(xs: Array[Int]) -> Int effects { Async, Console } {
+  defer { println("borrowed " + total(xs, 1).to_string()) }
+  let mut k = 0
+  while true {
+    let w = (xs, 2)
+    k = total(w.0, w.1)
+  }
+  k
+}
+
+// The loops start in the state that follows an await.
+async fn resumed(xs: Array[Int], flags: Array[Bool]) -> Int effects { Async, Clock, Console } {
+  defer { println("resumed " + xs[1].to_string()) }
+  let mut s = 0
+  let mut odd = false
+  while true {
+    let slept = await Task.sleep(1)
+    s = 0
+    for round in 0..<100000 {
+      for i in 0..<xs.len() { s = s + xs[i] }
+      for i in 0..<flags.len() { odd = odd != flags[i] }
+      if odd { s = 0 }
+    }
+  }
+  s
+}
+
+async fn share(xs: Array[Int], n: Int) -> Int effects { Async } {
+  let mut own = xs
+  own[n] = 0
+  let mut s = 0
+  for i in 0..<own.len() { s += own[i] }
+  total(xs, n) + s
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let mut xs: Array[Int] = []
+  let mut flags: Array[Bool] = []
+  for i in 0..<20000 {
+    xs = xs.push(i)
+    flags = flags.push(i % 3 == 0)
+  }
+  for n in 0..<4 {
+    println(await Task.timeout(25, borrowed(xs)))
+    println(await Task.timeout(25, resumed(xs, flags)))
+    println(await Task.all((0..<8).collect(), 4, fn(i: Int) { share(xs, i) }))
+  }
+  println(total(xs, 1))
+}

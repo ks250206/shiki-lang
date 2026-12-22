@@ -12,6 +12,9 @@
 #include <string.h>
 U shiki_rt_version(void) { return SHIKI_RT_ABI_VERSION; }
 U shiki_rt_check_abi(U expected) { return expected == SHIKI_RT_ABI_VERSION; }
+#ifdef SHIKI_TASKS
+#include <shiki_host_tasks.h>
+#endif
 typedef struct Header Header;
 typedef struct Slot Slot;
 struct Slot {
@@ -77,6 +80,18 @@ static const char handle_types[][16] = {
   "<Stdout>", "<Stderr>", "<FileLines>", "<CsvRecords>"
 };
 static void host_drop(uint64_t handle);
+#endif
+#ifdef SHIKI_TASKS
+// Private wrappers of task provider handles (ADR 0352). fields[0].word is the
+// handle, which is no child slot. The last release, also while unwinding,
+// gives it back.
+static const char task_types[][20] = {
+  "<Channel>", "<Watch>", "<Broadcast>", "<BroadcastReceiver>", "<Mutex>",
+  "<Semaphore>", "<Atomic>"
+};
+static int task_owned(const Header *h) {
+  return (uintptr_t)h->descriptor - (uintptr_t)task_types < sizeof task_types;
+}
 #endif
 
 static const char short_text[] = "@short_text";
@@ -292,6 +307,9 @@ static void release(Frame *f, Slot *v) {
 #ifdef SHIKI_USER_HOST
     if ((uintptr_t)h->descriptor - (uintptr_t)handle_types < sizeof handle_types)
       host_drop((uint64_t)h->fields[0].word);
+#endif
+#ifdef SHIKI_TASKS
+    if (task_owned(h)) shiki_host_v2_release((uint64_t)h->fields[0].word);
 #endif
     switch (h->layout) {
     case PAYLOAD_SEPARATE: free(h->fields); break;

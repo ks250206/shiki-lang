@@ -400,6 +400,8 @@ Err("deadlock: every task is waiting on a channel or lock")
 
 チャネル・`Mutex`・`Semaphore`・`Atomic` はネイティブ CLI の標準インタプリタで使えます。ネイティブと WASI の生成コード、Playground でも同じ結果と待ちの規則で使えます（[ADR 0186](https://github.com/ks250206/shiki-lang/blob/main/specification/0186-aot-locks-and-atomics.md)）。これらは JavaScript の出力でも使え、待ちの上限と `deadlock` の報告もインタプリタと同じです。JavaScript の `Task.sleep`、チャネル・`Mutex`・`Semaphore` の待ちも同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
 
+`shiki build --target native --pipeline core` で作った実行ファイルでは、タスクが複数のスレッドで動きます。チャネルやロックの待ちに 10 秒の上限はなく、デッドロックは猶予を置かずに報告します。待ちを区切るには `Task.timeout` を使います。同時に動くタスクの数は[環境変数で変えられます](../async/)。値の所有権と競合の規則は [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) にあります。
+
 ## ローカルで1件だけ HTTP に応答する
 
 次のサーバーはループバックで1件の HTTP/1.1 リクエストを受け付け、応答後に終了します。ハンドラーはメソッド、クエリを含むパス、本文を受け取る純粋な関数です。本文は UTF-8 の文字列で、既定では送受信とも64 KiBまでです。

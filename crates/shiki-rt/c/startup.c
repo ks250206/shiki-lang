@@ -39,6 +39,35 @@ extern U shiki_program_main(Context *, int64_t *);
 #define SHIKI_TLS __thread
 #endif
 static SHIKI_TLS int in_worker;
+#ifdef SHIKI_TASKS
+// The cancellation request of the task this thread runs, and whether the
+// task consumed it.
+static SHIKI_TLS U *task_cancel;
+static SHIKI_TLS int task_stopped;
+// Set while a resumed task walks back to the operation it waits for. Its
+// coroutines have not entered the scopes of that operation again, so a
+// request stays pending until shiki_rt_task performs it.
+static SHIKI_TLS int task_resuming;
+static void task_finish(Counts *);
+#ifdef _WIN32
+#define LOCK SRWLOCK
+#define LOCK_INIT SRWLOCK_INIT
+#define lock(l) AcquireSRWLockExclusive(l)
+#define unlock(l) ReleaseSRWLockExclusive(l)
+#else
+static int serial_task(void) { return in_worker; }
+#include <pthread.h>
+#define LOCK pthread_mutex_t
+#define LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+#define lock(l) pthread_mutex_lock(l)
+#define unlock(l) pthread_mutex_unlock(l)
+#endif
+#ifdef _MSC_VER
+#define consume(p) _InterlockedExchange((volatile long *)(p), 0)
+#else
+#define consume(p) (__atomic_load_n(p, __ATOMIC_RELAXED) && __atomic_exchange_n(p, 0, __ATOMIC_ACQUIRE))
+#endif
+#endif
 #else
 #define SHIKI_TLS
 #endif
@@ -200,6 +229,12 @@ U shiki_rt_enter(Context *ctx, U id) {
 U shiki_rt_poll(Context *ctx) {
     if (ctx->cancel && *ctx->cancel)
         return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", "cancelled", 9);
+#ifdef SHIKI_TASKS
+    if (task_cancel && !task_resuming && !failed && consume(task_cancel)) {
+        task_stopped = 1;
+        return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", "task cancelled", 14);
+    }
+#endif
     if (timeout_ms && !(++ticks % 1024) &&
         (double)(clock() - started) * 1000 / CLOCKS_PER_SEC >= timeout_ms) {
         char message[80];
@@ -370,6 +405,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "shiki_main_start_ns=%lld shiki_main_ns=%lld image_peak_bytes=%zu\n",
                 (long long)begin, (long long)(end - begin), image_peak_bytes());
     }
+#endif
+#ifdef SHIKI_TASKS
+    task_finish(mode ? &counts : NULL);
 #endif
     if (mode)
         fprintf(stderr, "alloc_count=%zu free_count=%zu\nretain_count=%zu release_count=%zu\n", counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);

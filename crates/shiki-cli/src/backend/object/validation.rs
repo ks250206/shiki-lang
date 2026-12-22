@@ -6,6 +6,7 @@ use ::object::{Object, ObjectSection, ObjectSymbol};
 pub struct Imports {
     pub parallel: bool,
     pub user_host: bool,
+    pub tasks: bool,
 }
 
 pub fn validate(bytes: &[u8]) -> Result<Imports, String> {
@@ -58,6 +59,7 @@ pub fn validate(bytes: &[u8]) -> Result<Imports, String> {
         match sym.name() {
             Ok("shiki_rt_parallel" | "_shiki_rt_parallel") => imports.parallel = true,
             Ok("shiki_rt_perform" | "_shiki_rt_perform") => imports.user_host = true,
+            Ok("shiki_rt_task" | "_shiki_rt_task") => imports.tasks = true,
             _ => {}
         }
     }

@@ -1503,7 +1503,7 @@ pub(crate) fn subst(ty: &IrTy, args: &[IrTy]) -> IrTy {
 
 /// Successor blocks in exit order, including out-of-range targets.
 /// The ordinary successors and then the cleanup handler, if any.
-pub(super) fn successors(block: &BasicBlock) -> Vec<BlockId> {
+pub(crate) fn successors(block: &BasicBlock) -> Vec<BlockId> {
     let mut out = ordinary(block);
     out.extend(block.unwind);
     out

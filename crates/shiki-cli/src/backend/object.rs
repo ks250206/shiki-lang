@@ -79,7 +79,7 @@ pub(super) fn emit(
     let imports = validation::validate(&bytes).map_err(err)?;
     // Only the Stage 2 bridge links the standalone user host. Refuse
     // before publishing an object or announcing a direct execution.
-    if imports.user_host {
+    if imports.user_host || imports.tasks {
         return Ok(Err(shiki_interpreter::Unsupported {
             span: Span::default(),
             feature: "native host operations require Stage 2",

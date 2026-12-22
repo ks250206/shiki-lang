@@ -29,6 +29,36 @@ pub(in crate::native_codegen) fn imports(m: &mut impl Module) -> Result<(), Erro
     Ok(())
 }
 
+/// Edges that close a cycle in a depth-first walk from the entry, which are
+/// the ones to poll. The order of the blocks says less: the resume states of a
+/// coroutine enter their loops from later blocks, before the cleanups of the
+/// loop are active again (ADR 0352). Its `Start` state is walked first.
+fn loop_edges(f: &Function) -> BTreeSet<(usize, usize)> {
+    let mut edges = BTreeSet::new();
+    // Not reached, on the path to the current block, or done.
+    let mut state = vec![0u8; f.blocks.len()];
+    let next = |b: usize| crate::ir::successors(&f.blocks[b]).into_iter();
+    let mut path = vec![(0, next(0))];
+    state[0] = 1;
+    while let Some((b, targets)) = path.last_mut() {
+        match targets.next().map(|t| t.0) {
+            None => {
+                state[*b] = 2;
+                path.pop();
+            }
+            Some(t) if state[t] == 0 => {
+                state[t] = 1;
+                path.push((t, next(t)));
+            }
+            Some(t) if state[t] == 1 => {
+                edges.insert((*b, t));
+            }
+            Some(_) => {}
+        }
+    }
+    edges
+}
+
 /// `shiki_rt_simd`: no packed result, run the portable kernel body.
 const SIMD_FALLBACK: u32 = 0xffff_fff0;
 
@@ -817,6 +847,19 @@ impl<M: Module> Slots<'_, '_, M> {
                         .helper("shiki_rt_perform", &[self.body.ctx, self.frame, site])
                         .unwrap());
                 }
+                if self.body.m.get_name("shiki_rt_task").is_some()
+                    && let Some(index) = crate::native_codegen::TASK_HOST
+                        .iter()
+                        .position(|x| x == name)
+                {
+                    let site =
+                        self.body
+                            .site(i.result.span, i.result.id.0, index as i64, &args, &[])?;
+                    return Ok(self
+                        .body
+                        .helper("shiki_rt_task", &[self.body.ctx, self.frame, site])
+                        .unwrap());
+                }
                 if let Some(index) = crate::native_codegen::COMPILER_HOST
                     .iter()
                     .position(|x| x == name)
@@ -1195,6 +1238,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     };
     // The original header is the non-empty entry guard. Backedges go
     // directly to a per-version header, including the generic fallback.
+    // Every copy polls on the same Core edges.
+    let polled = loop_edges(f);
     let mut clones = Vec::new();
     let mut originals = blocks
         .iter()
@@ -1662,7 +1707,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .store(MemFlagsData::new(), caller, ctx, offset);
                 let code = s.body.status(s.body.rt.enter, &[ctx, frame]);
                 s.check(code, failure);
-            } else if e.target.0 <= bi {
+            } else if polled.contains(&(bi, e.target.0)) {
                 s.poll(failure)?;
             }
             // Keep the entire switch projection prefix in field order for

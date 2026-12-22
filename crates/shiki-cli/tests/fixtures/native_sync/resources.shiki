@@ -1,0 +1,46 @@
+// Host operations that several tasks perform at the same time: files of
+// their own, temporary entries, and child processes, some of which end
+// without reading their input.
+async fn copy(n: Int) -> Result[Int, String] effects { Async, FileSystem } {
+  let path = "copy" + n.to_string() + ".txt"
+  let out = await Fs.create_writer(path)?
+  let mut total = 0
+  for i in 0..<200 {
+    await Io.write(out, n.to_string() + ":" + i.to_string() + "\n")?
+  }
+  (await Io.close(out))?
+  let input = await Fs.open_reader(path)?
+  while let Some(line) = await Io.read_line(input)? { total = total + line.len() }
+  (await Fs.remove(path))?
+  Ok(total)
+}
+
+async fn echo(n: Int) -> Result[Int, String] effects { Async, Process } {
+  let line = n.to_string().repeat(1000) + "\n"
+  let input = line.repeat(60)
+  let out = await Process.spawn("/bin/cat", [], input, [], "")?
+  Ok(if out.stdout == input { out.code } else { -1 })
+}
+
+// It ends without reading its input, so the write end of the pipe breaks.
+async fn deaf(n: Int) -> Result[Int, String] effects { Async, Process } {
+  let out = await Process.spawn("/bin/true", [], "x".repeat(60000), [], "")?
+  Ok(out.code + n)
+}
+
+async fn scratch(n: Int) -> Result[Bool, String] effects { Async, FileSystem } {
+  let mut path = ""
+  for i in 0..<20 {
+    path = await Fs.create_temp_file("t" + n.to_string(), ".tmp")?
+    if i % 2 == 0 { await Fs.remove_temp(path)? }
+  }
+  await Fs.exists(path)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem, Process } {
+  println(await Task.all([1, 2, 3, 4, 5, 6], 6, copy))
+  println(await Task.all([1, 2, 3, 4, 5, 6, 7, 8], 4, echo))
+  println(await Task.join([deaf(1), echo(9), deaf(3), echo(2)]))
+  println(await Task.all([1, 2, 3, 4], 4, scratch))
+  Ok(())
+}

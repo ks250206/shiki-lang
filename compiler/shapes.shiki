@@ -20,6 +20,7 @@ fn key(t: Ty) -> String {
     Ty.TyResult(_, _) => "Result",
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
     Ty.TyNamed("Complex", args) if args.len() == 1 && units.dim(args[0]) != "" => "@ComplexQuantity",
+    Ty.TyNamed("Mutex", args) if !args.is_empty() => "@Mutex",
     Ty.TyNamed("Quantity", _) if units.dim(t) != "" => "@quantity:" + if units.dim(t) == "One" { "" } else { units.dim(t) },
     Ty.TyNamed(n, args) => if n == types.TUPLE { n + args.len().to_string() } else { n },
     _ => "",
@@ -43,7 +44,7 @@ pub fn host_operations() -> Array[(String, String)] {
 }
 
 pub fn user_operations() -> Array[(String, String)] {
-  [("Console", "Cli.exit"), ("Console", "Cli.args"), ("Console", "Cli.stderr"),
+  let mut out = [("Console", "Cli.exit"), ("Console", "Cli.args"), ("Console", "Cli.stderr"),
     ("Console", "Cli.read_line"), ("Console", "Cli.is_terminal"),
     ("Console", "Cli.color"), ("Console", "Cli.progress"),
     ("Clock", "Clock.monotonic_nanos"), ("Clock", "Clock.now_millis"),
@@ -61,8 +62,8 @@ pub fn user_operations() -> Array[(String, String)] {
     ("FileSystem", "Fs.remove_temp"),
     ("Console", "Io.stdin"), ("Console", "Io.stdout"), ("Console", "Io.stderr"),
     // The checker attributes a stream's own effect to the function that
-    // picks its concrete handle. No source row names these operations, and
-    // lower.stream_rows adds them to the functions that perform them.
+    // picks its concrete handle, so no source row names these operations.
+    // Only an async function awaits them, and `row` grants them to it.
     ("Stream", "Io.buffer"), ("Stream", "Io.contents"), ("Stream", "Io.read"),
     ("Stream", "Io.read_until"), ("Stream", "Io.read_line"), ("Stream", "Io.write"),
     ("Stream", "Io.flush"), ("Stream", "Io.close"),
@@ -73,6 +74,37 @@ pub fn user_operations() -> Array[(String, String)] {
     ("Process", "Process.run"), ("Process", "Process.spawn"),
     ("Process", "Signal.listen"), ("Process", "Signal.next"),
     ("State", "$cell.get"), ("State", "$cell.set"), ("State", "$cell.take")]
+  for name in TASK_OPERATIONS { out = out.push(("Async", name)) }
+  out
+}
+
+// ADR 0352. What the task lowering performs, not what a program writes: the
+// runtime's operations in the order of native_codegen::TASK_HOST. A call
+// returns a status and compiled code builds the Result, Option or tuple.
+pub const TASK_OPERATIONS: Array[String] = [
+  "Task.spawn", "Task.each", "Task.wait", "Task.run", "Task.guard", "Task.take", "Task.results",
+  "Task.payload", "Task.handle", "Task.error", "Task.number", "Task.sleep", "Channel.new", "Channel.send",
+  "Channel.try_send", "Channel.recv", "Channel.try_recv", "Channel.select_from", "Channel.len",
+  "Channel.is_closed", "Channel.close", "Watch.new", "Watch.get", "Watch.version", "Watch.send",
+  "Watch.changed", "Watch.close", "Watch.is_closed", "Broadcast.new", "Broadcast.subscribe",
+  "Broadcast.send", "Broadcast.close", "Broadcast.recv", "Broadcast.try_recv", "Mutex.new", "Mutex.read",
+  "Mutex.write", "Semaphore.new", "Atomic.new", "Atomic.load", "Atomic.store", "Atomic.fetch_add",
+  "Atomic.compare_exchange"
+]
+
+pub fn uses_tasks(p: ir.Program) -> Bool {
+  for f in p.functions {
+    for b in f.blocks {
+      for i in b.instructions {
+        if let ir.Op.Perform(k, _) = i.op {
+          if TASK_OPERATIONS.contains(p.operations[k].item.name) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
 }
 
 pub fn imports(table: Table) -> Array[(String, String)] {
@@ -85,6 +117,9 @@ pub fn imports(table: Table) -> Array[(String, String)] {
 
 pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
   let mut ops: Set[Int] = Set.new()
+  if table.native_user && (r.callback || r.labels.contains("Async")) {
+    for (i, op) in user_operations().iter().enumerate() { if op.0 == "Async" || op.0 == "Stream" { ops = ops.insert(i + 3) } }
+  }
   for label in r.labels {
     if table.bootstrap || table.native_user {
       if label == "Async" { continue }
@@ -259,7 +294,8 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
     let module_id = modules.get(m.file).unwrap_or(0)
     for r in m.program.structs {
       if m.prefix + r.name.text != name { continue }
-      if r.affine {
+      // `moves` already checked every use; Core has no affine types.
+      if r.affine && !table.bootstrap {
         return Err(resolve.problem("SHK-B001", resolve.Loc { file: m.file, start: r.name.span.start, end: r.name.span.end }, "unsupported Core record"))
       }
       for a in r.generics { params = params.push(named(m.file, a.name)) }
@@ -276,6 +312,17 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
       }
       return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, e.name.text), ..named(m.file, e.name) }, params, shape: ir.Shape.Enum(vs) })
     }
+  }
+  if name == "@Mutex" && g.records.contains_key("Mutex") {
+    return declaration(table, g, modules, "Mutex")
+  }
+  // The handles of the host provider are opaque to Core.
+  let handle = if name == "@Mutex" { "Mutex" } else { name }
+  if table.bootstrap && ["Channel", "Watch", "Broadcast", "BroadcastReceiver", "Mutex", "Semaphore", "Atomic"].contains(handle) {
+    let plain = name == "Mutex" || name == "Semaphore"
+    let params = if plain { [] } else { [generated("T")] }
+    let fs = if plain { [] } else { [field("value", 0)] }
+    return Ok(ir.Adt { module_id: 0, item: generated("@host::" + handle), params, shape: ir.Shape.Record(fs) })
   }
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }

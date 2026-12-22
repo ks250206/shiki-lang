@@ -1,0 +1,52 @@
+// A task that is told to stop runs every active `defer` and `errdefer`,
+// wherever the request finds it: at the end of an iteration, at `continue`,
+// or between the wakeup of an await and the code after it.
+
+async fn at_continue(n: Int) -> Int effects { Async, Console } {
+  defer { println("continue " + n.to_string()) }
+  let mut k = 1
+  while k < 100 {
+    k = 8 - k
+    if k == 7 { continue }
+  }
+  k
+}
+
+async fn over_range(n: Int) -> Int effects { Async, Console } {
+  defer { println("range " + n.to_string()) }
+  let mut k = 0
+  while true {
+    for i in 0..<2000000000 { if i < k { k = 0 } }
+  }
+  k
+}
+
+async fn over_items(n: Int) -> Int effects { Async, Console } {
+  defer { println("items " + n.to_string()) }
+  let text = "abcdefgh".repeat(1000)
+  let mut k = 0
+  while true {
+    for c in text.chars() { if c == 'z' { k = 1 } }
+    for i in (0..<9).map(fn(x: Int) { x + 1 }) {
+      if i > 7 { continue }
+      if i < k { k = 0 }
+    }
+  }
+  k
+}
+
+async fn nested(n: Int) -> Int effects { Async, Console } {
+  defer { println("outer " + n.to_string()) }
+  errdefer { println("outer failed") }
+  await over_range(n)
+}
+
+// The limit leaves a busy machine enough time to start each child.
+async fn main() effects { Async, Clock, Console } {
+  for n in 0..<8 {
+    println(await Task.timeout(25, at_continue(n)))
+    println(await Task.timeout(25, over_range(n)))
+    println(await Task.timeout(25, over_items(n)))
+    println(await Task.timeout(25, nested(n)))
+  }
+}

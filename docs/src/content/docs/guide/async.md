@@ -350,6 +350,19 @@ Core VM と WasmGC では、閉じたタスクの木に収まる期限の入れ�
 
 ## Native の Core パイプラインで実行する
 
-`shiki build FILE --target native --pipeline core` は、`async fn`、ジェネリックな `async trait` のメソッド、`generator fn` を Core IR の状態機械として直接コンパイルします。各 `await` と `yield` で関数を分け、再開後にも使う値と、`defer` や `errdefer` が参照する値だけをフレームに保存します。`Task.join`、`Task.zip`、`Task.select`、`Task.timeout`、`Task.sleep`、`?` による失敗の伝播、キャンセル時の後始末は通常のインタープリターと同じ順序で動きます。待機は逐次の駆動ループと論理時計で進め、全員が待ち続ける場合は `SHK-R012` で停止します。`Fs.read_text`、`Io.read`、`Clock.now_millis`、`Cli.args` などのホスト操作と、純粋な関数を渡す `Task.all` は、状態機械の中でも再開点を作らずにその場で実行します。
+`shiki build FILE --target native --pipeline core` は、`async fn`、非同期クロージャー、`async trait` のメソッド、`generator fn` を Core IR の状態機械として直接コンパイルします。各 `await` と `yield` で関数を分け、再開後にも使う値と、`defer` や `errdefer` が参照する値だけをフレームに保存します。
 
-次の形はコンパイル時に `SHK-B001` で拒否します。待機を含む `defer` または `errdefer` の本体、`Task.join` などの引数に直接書いた別の組み合わせ（`let` で一度束縛してください）、`ensures` や `local` 引数を持つ非同期関数、`generator fn` の `yield` の時点で登録済みの `defer` または `errdefer` です。最後まで回さずに捨てた列の `defer` を、インタープリターは実行しますが、Native のフレームは実行しないためです。出力をバッファに貯める組み合わせの子では、`print` と `println` は引数の順に中継します。ただし、コンソールに書く同期関数、同期メソッド、クロージャの呼び出しは、その出力がバッファを通らないため拒否します。Channel やマルチスレッドのスケジューラーはまだ対象外です。await を含まない子は最初の呼び出しで最後まで進むため、`Task.timeout` で無限ループを打ち切ることはできません。キャンセルされたタスクの後始末がトラップすると、Native はそのトラップでプログラムを止めます。インタープリターはキャンセルを優先して処理を続けます。保存する値と状態ごとのバイト数は [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) にまとめています。ほかに拒否する形もここに載せています。
+`Task.join`、`zip`、`select`、`timeout`、`all` の子は、CPU の数を上限とする複数のスレッドで実際に並行して動きます。`Channel`、`Watch`、`Broadcast`、`Mutex`、`Semaphore`、`Atomic` と [std.sync](../concurrency/)、`std.retry` も同じ実行器で動きます。上限は環境変数 `SHIKI_ASYNC_WORKERS`（1〜64）で変えられます。
+
+```bash
+shiki build main.shiki --target native --pipeline core -o main
+SHIKI_ASYNC_WORKERS=4 SHIKI_NATIVE_COUNTS=1 ./main
+```
+
+2 行目は終了時に、同時に動いたタスクの最大数 `async_workers`、作ったスレッドの数 `async_threads`、残ったタスクや待機者の数を標準エラーに書きます。2 つ以上の子が同時に動いている間、その中の `par_map` や表の集計は 1 スレッドで計算します。タスクの数だけスレッドが掛け合わされることを防ぐためです。
+
+親は、すべての子が終わるか、取り消された子の後始末が済んでから進みます。子の `print`・`println` と `Io.stdout()` への `Io.write` は、どの子が先に終わっても引数の順に出力します。`Task.timeout` は、await を含まない無限ループも止めます。どのタスクも進めなくなると、待っている操作はすぐに `Err("deadlock: every task is waiting on a channel or lock")` を返します。チャネルやロックの待ちに 10 秒の上限はありません。区切るには `Task.timeout` を使います。
+
+タスクも同期の型も使わないプログラムには、実行器のアーカイブをリンクしません。
+
+次の形はコンパイル時に `SHK-B001` で拒否します。待機を含む `defer` または `errdefer` の本体と、`generator fn` の `yield` の時点で登録済みの `defer` または `errdefer` です。最後まで回さずに捨てた列の `defer` を、インタープリターは実行しますが、Native のフレームは実行しないためです。`dyn` 越しに呼ぶ async メソッド、`local` 引数を持つ非同期関数、`Stream`・`AsyncStream` を返すジェネレータも拒否します。フレームの形は [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md)、実行器と所有権の規則は [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) にまとめています。

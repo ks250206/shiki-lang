@@ -278,6 +278,55 @@ pub const USER_HOST: &[&str] = &[
     "Signal.next",
 ];
 
+/// Tasks and synchronization (ADR 0352), in the order of `enum TaskOp` in
+/// `crates/shiki-rt/c/tasks.c`. Only an object that performs one of them
+/// links the host provider archive.
+pub const TASK_HOST: &[&str] = &[
+    "Task.spawn",
+    "Task.each",
+    "Task.wait",
+    "Task.run",
+    "Task.guard",
+    "Task.take",
+    "Task.results",
+    "Task.payload",
+    "Task.handle",
+    "Task.error",
+    "Task.number",
+    "Task.sleep",
+    "Channel.new",
+    "Channel.send",
+    "Channel.try_send",
+    "Channel.recv",
+    "Channel.try_recv",
+    "Channel.select_from",
+    "Channel.len",
+    "Channel.is_closed",
+    "Channel.close",
+    "Watch.new",
+    "Watch.get",
+    "Watch.version",
+    "Watch.send",
+    "Watch.changed",
+    "Watch.close",
+    "Watch.is_closed",
+    "Broadcast.new",
+    "Broadcast.subscribe",
+    "Broadcast.send",
+    "Broadcast.close",
+    "Broadcast.recv",
+    "Broadcast.try_recv",
+    "Mutex.new",
+    "Mutex.read",
+    "Mutex.write",
+    "Semaphore.new",
+    "Atomic.new",
+    "Atomic.load",
+    "Atomic.store",
+    "Atomic.fetch_add",
+    "Atomic.compare_exchange",
+];
+
 /// Operations whose C runtime uses POSIX interfaces. A Windows program that
 /// performs one is an unsupported program, never one with weaker checks.
 fn posix_host(name: &str) -> bool {
@@ -318,10 +367,6 @@ fn performs(core: &ir::Program<ir::core::Function>, wanted: impl Fn(&str) -> boo
             Op::Perform(id, _) => wanted(core.operations[id.0].item.name.as_str()),
             _ => false,
         })
-}
-
-fn uses_user_host(core: &ir::Program<ir::core::Function>) -> bool {
-    performs(core, |name| USER_HOST.contains(&name))
 }
 
 // Host imports have no Core signature. Check the result layout before
@@ -523,6 +568,151 @@ fn holds_cell(core: &ir::Program<ir::core::Function>, t: &IrTy, seen: &mut Vec<i
     }
 }
 
+fn operand<'a>(f: &'a ir::core::Function, args: &[ir::ValueId], i: usize) -> Option<&'a IrTy> {
+    let id = args.get(i)?;
+    f.blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .find(|d| d.id == *id)
+        .map(|d| &d.ty)
+}
+
+/// The payload types of an opaque `@host::<kind>` handle.
+fn handle<'a>(
+    core: &ir::Program<ir::core::Function>,
+    ty: Option<&'a IrTy>,
+    kinds: &[&str],
+) -> Option<&'a [IrTy]> {
+    let IrTy::Adt(id, args) = ty? else {
+        return None;
+    };
+    let adt = &core.adts[id.0];
+    let kind = adt.item.name.strip_prefix("@host::")?;
+    (kinds.contains(&kind) && matches!(&adt.shape, ir::Shape::Record(fs) if fs.len() <= 1))
+        .then_some(args)
+}
+
+/// The result type of a child whose poll function is `ty`: a frame is one
+/// closed enum whose first variant holds the finished value.
+fn child_result<'a>(
+    core: &'a ir::Program<ir::core::Function>,
+    ty: Option<&IrTy>,
+) -> Option<(IrTy, &'a IrTy)> {
+    let IrTy::Function(params, result, _) = ty? else {
+        return None;
+    };
+    let [frame @ IrTy::Adt(id, args), IrTy::Int] = params.as_slice() else {
+        return None;
+    };
+    let ir::Shape::Enum(variants) = &core.adts[id.0].shape else {
+        return None;
+    };
+    let [(done, value), (gone, none), ..] = variants.as_slice() else {
+        return None;
+    };
+    (frame == &**result
+        && args.is_empty()
+        && done.name == "Done"
+        && gone.name == "Gone"
+        && value.len() == 1
+        && none.is_empty())
+    .then(|| (frame.clone(), &value[0].ty))
+}
+
+const SYNC: &[&str] = &[
+    "Channel",
+    "Watch",
+    "Broadcast",
+    "BroadcastReceiver",
+    "Mutex",
+    "Semaphore",
+    "Atomic",
+];
+
+// Every operation returns a status word except those that hand over what
+// the previous one received. Values enter and leave the provider only with
+// the payload type of the handle they pass through.
+fn task_signature(
+    core: &ir::Program<ir::core::Function>,
+    f: &ir::core::Function,
+    name: &str,
+    args: &[ir::ValueId],
+    ty: &IrTy,
+) -> bool {
+    let operand = |i: usize| operand(f, args, i);
+    let int = |i: usize| operand(i) == Some(&IrTy::Int);
+    let n = args.len();
+    match name {
+        "Task.spawn" => {
+            return *ty == IrTy::Unit
+                && n == 2
+                && child_result(core, operand(0)).is_some_and(|(f, _)| operand(1) == Some(&f));
+        }
+        "Task.each" => {
+            return *ty == IrTy::Unit
+                && n == 4
+                && int(2)
+                && int(3)
+                && child_result(core, operand(0)).is_some_and(|(f, _)| operand(1) == Some(&f));
+        }
+        "Task.take" => {
+            return n == 2
+                && int(1)
+                && child_result(core, operand(0)).is_some_and(|(_, t)| t == ty);
+        }
+        "Task.results" => {
+            return n == 1
+                && child_result(core, operand(0))
+                    .is_some_and(|(_, t)| *ty == IrTy::Array(Box::new(t.clone())));
+        }
+        "Task.payload" => {
+            let owner = match operand(0) {
+                Some(IrTy::Array(item)) => Some(&**item),
+                t => t,
+            };
+            return n == 1 && handle(core, owner, SYNC).is_some_and(|ts| ts == [ty.clone()]);
+        }
+        "Task.handle" => return n == 0 && handle(core, Some(ty), SYNC).is_some(),
+        "Task.error" => return n == 0 && *ty == IrTy::String,
+        _ => {}
+    }
+    if *ty != IrTy::Int {
+        return false;
+    }
+    let owner = name.split_once('.').map_or("", |(owner, _)| owner);
+    let value = handle(core, operand(0), &[owner]);
+    // A value that enters operand `i` has the payload type of the handle.
+    let enters = |i: usize| matches!((value, operand(i)), (Some([item]), Some(t)) if item == t);
+    let opened = value.is_some();
+    match name {
+        "Task.wait" | "Task.run" => n == 2 && int(0) && int(1),
+        "Task.guard" => n == 1 && handle(core, operand(0), &["Mutex", "Semaphore"]).is_some(),
+        "Task.number" => n == 0,
+        "Task.sleep" | "Channel.new" | "Broadcast.new" | "Semaphore.new" => n == 1 && int(0),
+        "Watch.new" => n == 1,
+        "Mutex.new" => n <= 1,
+        "Atomic.new" => n == 1 && matches!(operand(0), Some(IrTy::Int | IrTy::Bool | IrTy::F64)),
+        "Channel.send" | "Channel.try_send" | "Watch.send" | "Broadcast.send" | "Mutex.write"
+        | "Atomic.store" => n == 2 && enters(1),
+        "Atomic.fetch_add" => n == 2 && enters(1) && int(1),
+        "Atomic.compare_exchange" => n == 3 && enters(1) && enters(2),
+        "Watch.changed" => n == 2 && opened && int(1),
+        "Channel.select_from" => {
+            n == 2
+                && int(1)
+                && matches!(operand(0), Some(IrTy::Array(c)) if handle(core, Some(c), &[owner]).is_some())
+        }
+        "Broadcast.recv" | "Broadcast.try_recv" => {
+            n == 1 && handle(core, operand(0), &["BroadcastReceiver"]).is_some()
+        }
+        _ => n == 1 && opened,
+    }
+}
+
 // C imports also carry a checked signature, but use the policy-checked
 // Perform selector instead of a scoped handler and continuation.
 fn scoped_operation(op: &ir::Operation) -> bool {
@@ -558,7 +748,7 @@ fn check_with(
                     || matches!(name, "$cell.get" | "$cell.set" | "$cell.take")
                     || ir::CONSOLE.contains(&name)
                     || name.starts_with("$c.")
-                    || !bootstrap && USER_HOST.contains(&name)
+                    || !bootstrap && (USER_HOST.contains(&name) || TASK_HOST.contains(&name))
                     || bootstrap && COMPILER_HOST.contains(&name))
             })
         {
@@ -659,12 +849,18 @@ fn check_with(
                     }
                     Op::Perform(op, args)
                         if !bootstrap
-                            && USER_HOST.contains(
-                                &program.program().operations[op.0].item.name.as_str(),
-                            ) =>
+                            && [USER_HOST, TASK_HOST].iter().any(|host| {
+                                host.contains(
+                                    &program.program().operations[op.0].item.name.as_str(),
+                                )
+                            }) =>
                     {
                         let name = &program.program().operations[op.0].item.name;
-                        let valid = host_result(program.program(), name, args.len(), &i.result.ty);
+                        let valid = if TASK_HOST.contains(&name.as_str()) {
+                            task_signature(program.program(), f, name, args, &i.result.ty)
+                        } else {
+                            host_result(program.program(), name, args.len(), &i.result.ty)
+                        };
                         if !user_host || !valid || cfg!(windows) && posix_host(name) {
                             return Err(reject(i.result.span, "native host operation"));
                         }
@@ -836,7 +1032,9 @@ fn generate_internal<M: Module>(
         config,
         policy.rc_elision,
         bootstrap,
-        m.get_name("shiki_rt_perform").is_some(),
+        ["shiki_rt_perform", "shiki_rt_task"]
+            .iter()
+            .any(|name| m.get_name(name).is_some()),
     )?;
     if bootstrap {
         let mut sig = m.make_signature();
@@ -1182,6 +1380,38 @@ fn bridge_object_with_isa(
     )
 }
 
+// The runtime starts a task by calling a closure of its own. Closure slots
+// name their function by Core index, so publish the addresses once.
+fn export_functions(
+    m: &mut impl Module,
+    core: &ir::Program<ir::core::Function>,
+    functions: &[FuncId],
+) -> Result<(), Error> {
+    let size = functions
+        .len()
+        .checked_mul(8)
+        .filter(|&size| i32::try_from(size).is_ok())
+        .ok_or_else(|| reject(Span::default(), "native function table size"))?;
+    let id = m.declare_data("shiki_program_functions", Linkage::Export, false, false)?;
+    let mut data = cranelift_module::DataDescription::new();
+    data.define(vec![0; size].into_boxed_slice());
+    data.set_align(8);
+    for (i, &function) in functions.iter().enumerate() {
+        let Some(f) = core.functions.get(i).filter(|f| f.lifted.is_some()) else {
+            continue;
+        };
+        let s = &f.signature;
+        let params = s.params[1..].iter().map(|p| p.ty.clone()).collect();
+        let ty = IrTy::Function(params, Box::new(s.result.clone()), s.effects.clone());
+        if child_result(core, Some(&ty)).is_some() {
+            let r = m.declare_func_in_data(function, &mut data);
+            data.write_function_addr((i * 8) as u32, r);
+        }
+    }
+    m.define_data(id, &data)?;
+    Ok(())
+}
+
 struct ObjectOptions {
     config: NativeOptConfig,
     policy: Policy,
@@ -1232,12 +1462,17 @@ fn emit_verified_object(
     {
         import(&mut m, "shiki_rt_parallel")?;
     }
-    if !bootstrap && uses_user_host(core) {
-        let mut sig = m.make_signature();
-        sig.params
-            .extend([AbiParam::new(m.isa().pointer_type()); 3]);
-        sig.returns.push(AbiParam::new(I32));
-        m.declare_function("shiki_rt_perform", Linkage::Import, &sig)?;
+    for (host, name) in [
+        (USER_HOST, "shiki_rt_perform"),
+        (TASK_HOST, "shiki_rt_task"),
+    ] {
+        if !bootstrap && performs(core, |name| host.contains(&name)) {
+            let mut sig = m.make_signature();
+            sig.params
+                .extend([AbiParam::new(m.isa().pointer_type()); 3]);
+            sig.returns.push(AbiParam::new(I32));
+            m.declare_function(name, Linkage::Import, &sig)?;
+        }
     }
     let generated = generate_internal(&mut m, verified, config, policy, bootstrap, loop_mode)?;
     if let Some(text) = clif {
@@ -1256,6 +1491,9 @@ fn emit_verified_object(
             )
         })
         .collect::<Vec<_>>();
+    if m.get_name("shiki_rt_task").is_some() {
+        export_functions(&mut m, core, &generated.functions)?;
+    }
     // Inspectable without executing or disassembling the version function.
     let version = m.declare_data("shiki_program_abi_version", Linkage::Export, false, false)?;
     let mut word = DataDescription::new();

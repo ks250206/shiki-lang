@@ -40,6 +40,18 @@ static void write_bytes(Sink *sink, const void *p, size_t len) {
   if (len && fwrite(p, 1, len, sink->stream) != len)
     sink->failed = 1;
 }
+#ifdef SHIKI_TASKS
+// Standard output of a running task goes through its executor.
+static int task_running(void);
+static int task_relay(const void *, size_t);
+static int task_print(const Sink *);
+// Cells that several tasks can reach.
+static void cell_lock(void);
+static void cell_unlock(void);
+#else
+#define cell_lock() ((void)0)
+#define cell_unlock() ((void)0)
+#endif
 static void put_byte(int c, Sink *sink) {
   unsigned char b = (unsigned char)c;
   write_bytes(sink, &b, 1);

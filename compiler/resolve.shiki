@@ -85,6 +85,8 @@ pub struct FnSig {
   pub decl: Loc,
   pub home: Int,
   pub generics: Array[String],
+  // How many leading `generics` belong to the impl or the trait.
+  pub outer: Int,
   pub params: Array[Ty],
   pub result: Ty,
   pub row: Row,
@@ -208,6 +210,48 @@ fn with_octets(program: Program) -> Program {
   Program { imports: program.imports.push(imp), ..program }
 }
 
+// ADR 0352. `BroadcastRecv` belongs to the prelude of the reference
+// implementation. Here it is a hidden module like std.octets.
+pub const EVENTS: String = "std.sync_events"
+pub const EVENTS_SOURCE: String = "module std.sync_events\n\npub enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }\n"
+
+pub fn uses_events(source: String) -> Bool {
+  if !source.contains("Broadcast") {
+    return false
+  }
+  let input = lexer.lex(source)
+  let mut previous = ""
+  let mut found = false
+  for t in input.tokens {
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
+    let word = lexer.text(input.source, t)
+    if t.kind == lexer.Kind.Ident && ["Broadcast", "BroadcastReceiver", "BroadcastRecv"].contains(word) {
+      if ["struct", "enum", "type"].contains(previous) {
+        return false
+      }
+      found = true
+    }
+    previous = word
+  }
+  found
+}
+
+fn with_events(program: Program) -> Program {
+  let (kinds, values) = declared(program)
+  let zero = Span { start: 0, end: 0 }
+  let mut names: Array[Name] = []
+  for text in ["BroadcastRecv", "Item", "Lagged", "Closed"] {
+    let mut taken = kinds.contains_key(text) || values.contains_key(text)
+    for i in program.imports {
+      taken = taken || i.alias.text == text
+      for n in i.names { taken = taken || n.text == text }
+    }
+    if !taken { names = names.push(Name { text, span: zero }) }
+  }
+  let imp = ast.Import { path: EVENTS, alias: Name { text: "#events", span: zero }, names, visibility: Visibility.Private }
+  Program { imports: program.imports.push(imp), ..program }
+}
+
 fn rgb_fields(node: ast.Expr, fields: Name, keys: Array[String]) -> ast.Expr {
   ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], fields, keys)), ..node }
 }
@@ -228,6 +272,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     },
   }
   let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(parsed) } else { parsed }
+  let program = if path != EVENTS && uses_events(source) && source_of(l, EVENTS).is_some() { with_events(program) } else { program }
   let mut l = l
   let ancestors = l.active
   match expected {
@@ -331,7 +376,8 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   // built-in calls (e.g. a selected Watch.new). Only a method has a
   // receiver child. Keep the written owner for origin() to qualify.
   let mut arena = program.arena
-  for (index, node) in program.arena.iter().enumerate() {
+  for index in 0..<program.arena.len() {
+    let node = program.arena[index]
     // Edition 2026 Image literals omit the new metadata. The adapter
     // takes a record so field expressions run in their original order.
     if let Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, args, ty, keys)) = node.kind && args.is_empty() && keys.len() == 3 && keys.contains("width") && keys.contains("height") && keys.contains("pixels") {
@@ -1180,8 +1226,8 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
     let width = axis(g, m, generics, args[1])?
     return Ok(Ty.TyNamed(text, [lane, width]))
   }
-  if text == "Channel" && count == 0 {
-    return Ok(Ty.TyNamed("Channel", [Ty.TyString]))
+  if ["Channel", "Atomic"].contains(text) && count == 0 {
+    return Ok(Ty.TyNamed(text, [if text == "Atomic" { Ty.TyInt } else { Ty.TyString }]))
   }
   if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "FileReader", "FileWriter", "FileLines", "CsvRecords", "ByteBuffer", "Stdin", "Stdout", "Stderr", "UdpSocket", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata", "Platform"].contains(text) {
     return Ok(types.named(text, []))
@@ -1286,7 +1332,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
     Some(t) => lower(g, m, generics, t)?,
     None => Ty.TyUnit,
   }
-  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, params, result, row: row_of(s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
 }
 
 // The built-in method table, by method name, and the static functions.

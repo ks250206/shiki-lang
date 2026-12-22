@@ -3,6 +3,7 @@
 - **状態** 採択
 - **日付** 2026-12-22
 - **対象** [#588](https://github.com/ks250206/shiki-lang/issues/588)（Epic Phase 13.3）。生存値と所有権は [ADR 0348](0348-liveness-and-ownership.md)（#600）に従う。
+- **改訂** 逐次の駆動ループ、論理時計、出力の中継、「拒否と既知の差」の一部は [ADR 0352](0352-native-task-executor.md)（#589）が置き換えた。フレームの形と SSA の修復、generator は本 ADR のままである。
 
 ## 目的と境界
 

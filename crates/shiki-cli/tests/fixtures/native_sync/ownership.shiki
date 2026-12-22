@@ -1,0 +1,79 @@
+// Who owns a message on each path (ADR 0352): a sent value belongs to the
+// channel, a refused one is dropped with the call, and a value nobody
+// receives is dropped with the channel. Payloads hold strings and arrays,
+// so a lost or doubled release unbalances the counters.
+affine struct Parcel { id: Int, label: String, body: Array[String] }
+affine enum Mail { Letter(Parcel), Empty }
+
+fn parcel(id: Int) -> Parcel {
+  Parcel { id, label: "parcel " + id.to_string(), body: ["a" + id.to_string(), "b"] }
+}
+
+fn open(p: Parcel) -> String { p.label + ":" + p.body.join(",") }
+
+async fn deliver(c: Channel[Parcel], p: Parcel) -> Result[Unit, String] effects { Async } {
+  await Channel.send(c, p)
+}
+
+async fn take(c: Channel[Parcel]) -> Result[Option[Parcel], String] effects { Async } {
+  await Channel.recv(c)
+}
+
+async fn show(c: Channel[Parcel]) -> Result[String, String] effects { Async } {
+  match await Channel.recv(c)? {
+    Some(p) => Ok(open(p)),
+    None => Ok("closed"),
+  }
+}
+
+async fn close_later(c: Channel[Parcel], ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(ms)?
+  await Channel.close(c)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  // Success: the receiver owns the value.
+  let c = await Channel.new[Parcel](1)?
+  let p = parcel(1)
+  (await deliver(c, p))?
+  println(await show(c))
+  // Full: try_send refuses the value and drops it.
+  println(await Channel.try_send(c, parcel(2)))
+  println(await Channel.try_send(c, parcel(3)))
+  // Timeout: the value of the cancelled sender never arrives.
+  println(await Task.timeout(5, deliver(c, parcel(4))))
+  println(await show(c))
+  println(await Channel.len(c))
+  // A receiver that times out takes nothing.
+  println((await Task.timeout(5, show(c))))
+  // A blocked sender is refused when the channel closes, and the buffered
+  // value still arrives.
+  (await deliver(c, parcel(5)))?
+  println(await Task.zip(deliver(c, parcel(6)), close_later(c, 10)))
+  println(await show(c))
+  println(await show(c))
+  println(await deliver(c, parcel(7)))
+  println(await Channel.try_send(c, parcel(8)))
+  // Values left in a channel are dropped with it.
+  let abandoned = await Channel.new[Mail](3)?
+  (await Channel.send(abandoned, Letter(parcel(9))))?
+  (await Channel.send(abandoned, Empty))?
+  (await Channel.send(abandoned, Letter(parcel(10))))?
+  match await Channel.recv(abandoned)? {
+    Some(Letter(p)) => println(open(p)),
+    _ => println("none"),
+  }
+  // The loop assigns the moved parcel before the next iteration.
+  let ring = await Channel.new[Parcel](2)?
+  let mut current = parcel(100)
+  for i in 0..<3 {
+    (await Channel.send(ring, current))?
+    current = match await Channel.recv(ring)? {
+      Some(next) => Parcel { id: next.id + 1, ..next },
+      None => parcel(0),
+    }
+  }
+  println(current.id)
+  println(open(current))
+  Ok(())
+}

@@ -1,0 +1,26 @@
+import std.retry
+import std.sync
+
+async fn flaky(calls: Atomic[Int], n: Int) -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  let seen = await Atomic.fetch_add(calls, 1)?
+  if seen < 3 { Err("attempt " + n.to_string()) } else { Ok(seen) }
+}
+
+async fn pure(n: Int) -> Result[String, String] effects { Async } {
+  if n == 0 { Err("first") } else { Ok("n" + n.to_string()) }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let opts = retry.backoff_options(5, 1, 4, 7)?
+  let calls = await sync.atomic_int(0)?
+  println(await retry.run_async(opts, async fn(n: Int) effects { Async, Clock } { await flaky(calls, n) }))
+  println(await sync.atomic_load_int(calls))
+  println(await retry.run_async(opts, pure))
+  // Every attempt fails: the last message is the result.
+  println(await retry.run_async(retry.backoff_options(2, 1, 1, 3)?, async fn(n: Int) -> Result[Int, String] effects { Async } { Err("again " + n.to_string()) }))
+  // A deadline cuts the waits short.
+  let slow = retry.backoff_options(64, 1000, 1000, 1)?
+  println(await Task.timeout(20, retry.run_async(slow, async fn(n: Int) -> Result[Int, String] effects { Async } { Err("never") })))
+  Ok(())
+}

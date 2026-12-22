@@ -1,5 +1,5 @@
 // The select winner cancels a loser whose cleanup traps: the cleanup runs
-// exactly once and the trap ends the program (ADR 0351).
+// exactly once and the cancellation wins over the trap (ADR 0352).
 async fn fast() -> Int effects { Async, Clock, Console } {
   await Task.sleep(1)
   1

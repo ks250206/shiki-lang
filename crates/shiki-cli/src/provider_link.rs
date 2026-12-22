@@ -276,15 +276,27 @@ pub fn native() -> io::Result<Vec<u8>> {
     #[cfg(shiki_providers)]
     return Ok(include_bytes!(env!("SHIKI_PROVIDER_NATIVE")).to_vec());
     #[cfg(not(shiki_providers))]
-    std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release")
-            .join(if cfg!(target_env = "msvc") {
-                "shiki_providers.lib"
-            } else {
-                "libshiki_providers.a"
-            }),
-    )
+    development("shiki_providers")
+}
+/// Tasks and synchronization (ADR 0352).
+pub fn host() -> io::Result<Vec<u8>> {
+    #[cfg(shiki_providers)]
+    return Ok(include_bytes!(env!("SHIKI_PROVIDER_HOST")).to_vec());
+    #[cfg(not(shiki_providers))]
+    development("shiki_host_providers")
+}
+#[cfg(not(shiki_providers))]
+fn development(name: &str) -> io::Result<Vec<u8>> {
+    let file = if cfg!(target_env = "msvc") {
+        format!("{name}.lib")
+    } else {
+        format!("lib{name}.a")
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/release")
+        .join(file);
+    std::fs::read(&path)
+        .map_err(|e| io::Error::other(format!("cannot read {}: {e}", path.display())))
 }
 
 // Rust seeds its hash tables via random_get, whose Preview 1 ABI writes

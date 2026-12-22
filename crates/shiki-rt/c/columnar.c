@@ -5,6 +5,12 @@
 #include <pthread.h>
 #include <unistd.h>
 #endif
+// A task or a par_map worker that already shares the CPUs (ADR 0352).
+#if defined(SHIKI_TASKS) && !defined(_WIN32)
+static int serial_task(void);
+#else
+#define serial_task() 0
+#endif
 
 enum { DF_INT = 1, DF_FLOAT, DF_BOOL, DF_TEXT };
 enum { DF_ALL = 1, DF_ANY, DF_MISSING, DF_FINITE, DF_PRESENT, DF_TAKE,
@@ -268,7 +274,7 @@ static void *df_run(void *arg) {
 
 static size_t df_width(size_t n, size_t grain) {
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
-  if (n >= 2 * grain) {
+  if (n >= 2 * grain && !serial_task()) {
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     const char *limit = getenv("SHIKI_DATA_THREADS");
     if (limit && *limit >= '1' && *limit <= '4' && !limit[1] && cpus > *limit - '0')

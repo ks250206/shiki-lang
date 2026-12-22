@@ -6,6 +6,7 @@ import derive
 import layout
 import ast.{Tree, Node, Span, Name, TypeExpr, TypeKind, Effects, Visibility, Attribute, TypeParam, Param, Prototype, Function, Expr, ExprKind, Syntax, Statement, Pattern, Program}
 import lexer
+import signatures
 import lexer.{Kind, Token, Diagnostic, Lexed}
 
 // Significant cursor positions map directly to source bytes. A node ends
@@ -3527,7 +3528,7 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
     let scoped = owner + "@" + member
     let unqualified = !n.text.contains("::")
     let label = if p.shared.contains(member) && unqualified { scoped } else { member }
-    let subscription = ["Watch@new", "Broadcast@new", "Broadcast@subscribe"].contains(scoped) && !p.statics.contains(scoped)
+    let subscription = signatures.subscription(owner, member) && (!p.declared.contains(owner) || member == "new" || member == "subscribe") && !p.statics.contains(scoped)
     let builtin_owner = ["Map", "Set", "SortedMap", "SortedSet", "Deque", "EnumMap", "EnumSet", "Array", "Char", "Int", "F64", "Soa", "BinaryHeap", "Csv", "Json", "Toml", "Yaml", "Io", "Udp", "Task", "Serial", "Tcp", "Http", "WebSocket", "Rpc", "EventStore", "Sql", "Db", "Cli", "Process", "Fs", "Clock", "Calendar", "Raster", "C", "Wit", "Ai", "Channel", "Gc", "Mutex", "Semaphore", "Atomic", "Cell", "Dns", "Smtp", "Sys", "Signal", "Https", "Http2", "Http3", "Env", "Uuid", "Random", "Crypto", "Bytes", "Compress", "WebFormat", "Hash", "Digest", "Ident", "Regex", "Safetensors", "SciFormat", "Linear", "Cnn", "Eis", "BigInt", "BigFloat", "Decimal", "Rational", "Interval", "Plot", "WebRtc", "Console"].contains(owner)
     let builtin = unqualified && (subscription || (owner == "Simd" && !p.declared.contains(owner)) || builtin_owner)
     if p.const_names.contains(owner) || member == "zero" && (owner == "Int" || owner == "F64") {
@@ -4850,7 +4851,7 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
         let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants), false)?
         impls = generated.impls
         arena = generated.arena
-        enums = enums.push(ast.Enum { name: key, generics: params, variants, attributes: h.attrs, visibility })
+        enums = enums.push(ast.Enum { affine: h.next > 0 && p.w[h.next - 1] == "affine", name: key, generics: params, variants, attributes: h.attrs, visibility })
       },
       "Trait" | "Impl" => {
         let open = until(p, a, b, ["{"])

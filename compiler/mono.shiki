@@ -9,8 +9,11 @@ import resolve
 
 pub const MAX_INSTANCES: Int = 8192
 
-pub enum Target { Lambda, Tasks, Function(Int), Operation(Int) }
-pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)] }
+// `Task` is the task expression of a thunk (ADR 0352).
+pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int) }
+// `output` and `row` describe a thunk: the source type of its result and the
+// effects of the function that starts it.
+pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)], pub output: Ty, pub row: ir.Effects }
 pub struct Job { pub rows: Array[types.Row], pub declaration: Option[(Int, Int)], pub lifted: Option[Lift], pub source: Int, pub args: Array[Ty] }
 
 pub fn close(p: hir.Package, t: Ty, at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
@@ -109,8 +112,10 @@ pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span
   if f.asynchronous && !p.table.bootstrap && !p.table.native_user {
     return Err(hir.reject(at, "effects"))
   }
+  // An async function can await a synchronization primitive without
+  // declaring Async, and its caller must allow the same operations.
   if f.row.tail.is_none() {
-    return shapes.row(p.table, f.row, at)
+    return shapes.row(p.table, if f.asynchronous { types.Row { callback: true, ..f.row } } else { f.row }, at)
   }
   if rows.len() != f.params.len() {
     return Err(hir.reject(at, "open effect instance"))
@@ -127,5 +132,5 @@ pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span
       }
     }
   }
-  shapes.row(p.table, types.Row { labels, ..types.pure() }, at)
+  shapes.row(p.table, types.Row { labels, callback: f.asynchronous, ..types.pure() }, at)
 }

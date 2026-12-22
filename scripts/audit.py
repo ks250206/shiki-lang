@@ -38,7 +38,7 @@ def main():
     members = {p["name"] for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
     if missing := members - packages.keys():
         raise ValueError(f"Workspace crates missing from audited lockfile: {sorted(missing)}")
-    if not {"shiki-providers", "shiki-gpu"} <= members or packages["shiki-rt"].get("dependencies"):
+    if not {"shiki-providers", "shiki-host-providers", "shiki-gpu"} <= members or packages["shiki-rt"].get("dependencies"):
         raise ValueError("Missing providers or unexpected shiki-rt dependencies")
     for directory in ("docs", "editors/vscode"):
         audit = scan(ROOT / directory, "npm", "audit", "--package-lock-only",

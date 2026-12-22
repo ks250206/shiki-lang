@@ -1,0 +1,623 @@
+module moves
+
+import ast
+import ast.{ExprKind, Expr, Name, Pattern, Span, Statement, Syntax}
+import resolve
+import resolve.{Globals, Loc, Problem}
+import types
+import types.{Ty}
+
+// The move analysis of `affine` types (SHK-T013), after inference of one
+// function. Every read of an affine value moves it, except that
+// `value.field` reads a copyable field in place. A move on one path counts
+// after the paths join, an assignment makes the variable usable again, and
+// a loop must assign a variable that an iteration moved. This is what makes
+// a message sent on a `Channel` unusable by its sender.
+
+// The affine types of a program, and which of their parameters are stored
+// where the program can read them again, so they need a copyable argument.
+// `reused` holds `parameter(type, index)`. While a method is checked for a
+// call with affine type arguments, `params` are the parameters they stand for.
+pub struct Rules { pub affine: Set[String], pub reused: Set[String], pub params: Set[String] }
+
+// A call at `at` whose `callee` must not copy values of its `params`.
+pub struct Obligation { pub at: Loc, pub callee: resolve.FnSig, pub params: Array[String], pub shown: String }
+
+struct Loop { label: String, base: Int, entry: Set[Int], exits: Set[Int], breaks: Bool }
+struct Local { decl: Int, mutable: Bool, name: String }
+
+// What a function body reads. `types` and `defs` are keyed by packed span.
+struct Body { rules: Rules, g: Globals, file: Int, arena: Array[Expr], types: Map[Int, (Loc, Ty)], defs: Map[Int, (Loc, Loc)], generator: Bool }
+
+// A level numbers the bindings in program order: a binding is outside a
+// loop or closure when its level is below the first one inside.
+struct Flow {
+  moved: Set[Int],
+  // Bindings a deferred body consumes. An assignment does not free them.
+  pending: Set[Int],
+  live: Bool,
+  // The bindings by their level, and the level of each declaration.
+  locals: Array[Local],
+  levels: Map[Int, Int],
+  loops: Array[Loop],
+  closure: Int,
+  guarded: Int,
+  repeated: Int,
+  contract: Bool,
+  deferred: Bool,
+  // In a generator, the bindings whose scope has ended and the number of
+  // `yield`s passed.
+  closed: Set[Int],
+  yields: Int,
+}
+
+type Step = Result[Flow, Problem]
+
+pub fn none() -> Rules { Rules { affine: Set.new(), reused: Set.new(), params: Set.new() } }
+
+// What a call of the method `f` with these type arguments asks of its body.
+pub fn obligation(r: Rules, at: Loc, f: resolve.FnSig, values: Array[Ty]) -> Option[Obligation] {
+  let mut params: Array[String] = []
+  let mut shown = ""
+  for i in 0..<f.outer {
+    if is_affine(r, values[i]) {
+      params = params.push(f.generics[i])
+      if shown == "" { shown = types.show(values[i]) }
+    }
+  }
+  if params.is_empty() { None } else { Some(Obligation { at, callee: f, params, shown }) }
+}
+
+fn parameter(name: String, index: Int) -> String { name + " " + index.to_string() }
+
+pub fn is_affine(r: Rules, t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(n, args) => if n == types.TUPLE {
+      for a in args {
+        if is_affine(r, a) {
+          return true
+        }
+      }
+      false
+    } else {
+      r.affine.contains(n)
+    },
+    Ty.TyParam(n) => r.params.contains(n),
+    Ty.TyOption(a) => is_affine(r, a),
+    Ty.TyResult(a, b) => is_affine(r, a) || is_affine(r, b),
+    _ => false,
+  }
+}
+
+pub fn copyable(r: Rules, at: Loc, t: Ty, reason: String) -> Result[Unit, Problem] {
+  if is_affine(r, t) {
+    return Err(resolve.problem("SHK-T013", at, reason + ": " + types.show(t) + " is affine"))
+  }
+  Ok(())
+}
+
+// A collection, a Mutex and a copyable user type hand out their contents
+// more than once.
+pub fn storage(r: Rules, at: Loc, t: Ty) -> Result[Unit, Problem] {
+  if r.affine.is_empty() {
+    return Ok(())
+  }
+  let named = match t {
+    Ty.TyNamed(n, _) => n,
+    Ty.TyOption(_) | Ty.TyResult(_, _) | Ty.TyFn(_, _, _) => types.TUPLE,
+    _ => "",
+  }
+  let moving = named == types.TUPLE || named == "Channel"
+  let parts = types.parts(t)
+  for i in 0..<parts.len() {
+    if !moving && (!r.affine.contains(named) || r.reused.contains(parameter(named, i))) { copyable(r, at, parts[i], "type argument must be copyable")? }
+    storage(r, at, parts[i])?
+  }
+  Ok(())
+}
+
+// The parameters of `owner` that `t` stores for reuse, given those known.
+fn reuse(r: Rules, t: Ty, copied: Bool, found: Set[String]) -> Set[String] {
+  match t {
+    Ty.TyParam(n) => if copied { found.insert(n) } else { found },
+    Ty.TyNamed(n, args) => {
+      let mut found = found
+      for i in 0..<args.len() {
+        let inner = if n == types.TUPLE || n == "Channel" { copied } else if r.affine.contains(n) { r.reused.contains(parameter(n, i)) } else { true }
+        found = reuse(r, args[i], inner, found)
+      }
+      found
+    },
+    Ty.TyOption(a) => reuse(r, a, copied, found),
+    Ty.TyResult(a, b) => reuse(r, b, copied, reuse(r, a, copied, found)),
+    Ty.TyFn(_, _, _) => {
+      let mut found = found
+      for a in types.parts(t) { found = reuse(r, a, false, found) }
+      found
+    },
+    _ => {
+      let mut found = found
+      for a in types.parts(t) { found = reuse(r, a, true, found) }
+      found
+    },
+  }
+}
+
+// Check the declarations of the program and collect its affine types.
+pub fn rules(g: Globals) -> Result[Rules, Problem] {
+  let mut affine: Set[String] = Set.new()
+  for (name, r) in g.records.iter() {
+    if r.source.affine { affine = affine.insert(name) }
+  }
+  for (name, e) in g.enums.iter() {
+    if e.source.affine { affine = affine.insert(name) }
+  }
+  if affine.is_empty() {
+    return Ok(none())
+  }
+  let mut out = Rules { affine, reused: Set.new(), params: Set.new() }
+  // Restrictions propagate along forwarded parameters, also through
+  // mutually recursive types.
+  let mut changed = true
+  while changed {
+    changed = false
+    for name in affine {
+      let (generics, fields) = members(g, name)
+      let mut found: Set[String] = Set.new()
+      for (_, t) in fields { found = reuse(out, t, false, found) }
+      for i in 0..<generics.len() {
+        let slot = parameter(name, i)
+        if found.contains(generics[i]) && !out.reused.contains(slot) {
+          changed = true
+          out = Rules { reused: out.reused.insert(slot), ..out }
+        }
+      }
+    }
+  }
+  for (name, r) in g.records.iter() {
+    // The payload record of a variant reports for its enum.
+    let reason = if name.contains("@") { "use an affine enum to store this payload" } else { "use an affine struct to store this field" }
+    declaration(out, g, name, r.source.affine, reason)?
+  }
+  for (name, e) in g.enums.iter() { declaration(out, g, name, e.source.affine, "use an affine enum to store this payload")? }
+  Ok(out)
+}
+
+fn members(g: Globals, name: String) -> (Array[String], Array[(Loc, Ty)]) {
+  let mut fields: Array[(Loc, Ty)] = []
+  if let Some(r) = g.records.get(name) {
+    for f in r.fields { fields = fields.push((f.decl, f.ty)) }
+    return (r.generics, fields)
+  }
+  let e = g.enums.get(name).unwrap()
+  let file = g.modules[e.home].file
+  for v in e.source.variants {
+    for t in g.variants.get(name + "." + v.name.text).unwrap().fields { fields = fields.push((resolve.at(file, v.name.span), t)) }
+  }
+  (e.generics, fields)
+}
+
+fn declaration(r: Rules, g: Globals, name: String, affine: Bool, reason: String) -> Result[Unit, Problem] {
+  let (_, fields) = members(g, name)
+  for (at, t) in fields {
+    if !affine { copyable(r, at, t, reason)? }
+    storage(r, at, t)?
+  }
+  Ok(())
+}
+
+// Every function signature type, which a body need not mention.
+pub fn signature(r: Rules, f: resolve.FnSig) -> Result[Unit, Problem] {
+  if r.affine.is_empty() {
+    return Ok(())
+  }
+  for t in f.params { storage(r, f.decl, t)? }
+  storage(r, f.decl, f.result)
+}
+
+pub fn check(r: Rules, g: Globals, sig: resolve.FnSig, types_of: Map[Int, (Loc, Ty)], defs: Map[Int, (Loc, Loc)]) -> Result[Unit, Problem] {
+  if r.affine.is_empty() {
+    return Ok(())
+  }
+  let md = g.modules[sig.home]
+  let f = sig.function
+  let b = Body { rules: r, g, file: md.file, arena: md.program.arena, types: types_of, defs, generator: !sig.asynchronous && f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) }
+  let mut s = Flow { moved: Set.new(), pending: Set.new(), live: true, locals: [], levels: Map.new(), loops: [], closure: 0, guarded: 0, repeated: 0, contract: true, deferred: false, closed: Set.new(), yields: 0 }
+  for i in 0..<f.signature.params.len() {
+    if b.generator && is_affine(r, sig.params[i]) {
+      return Err(fail(b, f.signature.params[i].name.span, sig.params[i], "a generator cannot take a handle, because its iterator can run again"))
+    }
+  }
+  for p in f.signature.params { s = bind(b, s, p.name, p.mutable) }
+  for id in f.preconditions { s = expr(b, s, id)? }
+  if let Some(id) = f.measure { s = expr(b, s, id)? }
+  for id in f.postconditions { s = expr(b, s, id)? }
+  if f.extern_c {
+    return Ok(())
+  }
+  let done = expr(b, Flow { contract: false, ..s }, f.body)?
+  let _ = done
+  Ok(())
+}
+
+fn key(b: Body, s: Span) -> Int { resolve.packed(resolve.at(b.file, s)) }
+
+fn typed(b: Body, s: Span) -> Ty {
+  match b.types.get(key(b, s)) {
+    Some((_, t)) => t,
+    None => Ty.TyUnit,
+  }
+}
+
+fn fail(b: Body, s: Span, t: Ty, reason: String) -> Problem {
+  resolve.problem("SHK-T013", resolve.at(b.file, s), reason + ": " + types.show(t) + " is affine")
+}
+
+fn bind(b: Body, s: Flow, n: Name, mutable: Bool) -> Flow {
+  if n.text == "_" {
+    return s
+  }
+  let decl = key(b, n.span)
+  // A desugared let chain binds a name again at its declaration.
+  Flow { levels: s.levels.insert(decl, s.locals.len()), locals: s.locals.push(Local { decl, mutable, name: n.text }), moved: s.moved.remove(decl), closed: s.closed.remove(decl), ..s }
+}
+
+fn declared(b: Body, n: Name) -> Int {
+  match b.defs.get(key(b, n.span)) {
+    Some((_, at)) => resolve.packed(at),
+    None => -1,
+  }
+}
+
+// Read a variable: `peek` reads a part in place, otherwise it moves.
+fn read(b: Body, s: Flow, n: Name, t: Ty, peek: Bool) -> Step {
+  if !is_affine(b.rules, t) {
+    return Ok(s)
+  }
+  if s.contract && (n.text == "result" || s.levels.contains_key(declared(b, n))) {
+    return Err(fail(b, n.span, t, "contracts cannot consume handles"))
+  }
+  let decl = declared(b, n)
+  let level = match s.levels.get(decl) {
+    Some(l) => l,
+    None => return Ok(s),
+  }
+  if level < s.closure {
+    return Err(fail(b, n.span, t, "closures cannot capture handles"))
+  }
+  if peek {
+    return if s.moved.contains(decl) { Err(fail(b, n.span, t, "value already moved")) } else { Ok(s) }
+  }
+  if level < s.guarded {
+    return Err(fail(b, n.span, t, "a loop or guard cannot consume an outer handle"))
+  }
+  if level < s.repeated && !s.locals[level].mutable {
+    return Err(fail(b, n.span, t, "a loop cannot consume an outer handle; declare it with `let mut` and assign it again in each iteration"))
+  }
+  if s.moved.contains(decl) {
+    return Err(fail(b, n.span, t, "value already moved"))
+  }
+  Ok(Flow { moved: s.moved.insert(decl), pending: if s.deferred { s.pending.insert(decl) } else { s.pending }, ..s })
+}
+
+fn union(a: Set[Int], b: Set[Int]) -> Set[Int] {
+  let mut out = a
+  for d in b { out = out.insert(d) }
+  out
+}
+
+// The state after two paths: `other` left with these moves, or never.
+fn join(s: Flow, moved: Set[Int], live: Bool) -> Flow {
+  if !live {
+    return s
+  }
+  if !s.live {
+    return Flow { moved, live: true, ..s }
+  }
+  Flow { moved: union(s.moved, moved), ..s }
+}
+
+fn pattern(b: Body, s: Flow, id: Int) -> Step {
+  let mut s = s
+  let c = b.arena[id].children
+  match b.arena[id].kind {
+    Syntax.Pat(Pattern.Bind(n)) => { s = bind(b, s, n, false) },
+    Syntax.Pat(Pattern.At(n)) => {
+      s = bind(b, s, n, false)
+      let level = s.locals.len()
+      s = pattern(b, s, c[0])?
+      let t = typed(b, n.span)
+      if s.locals.len() > level && is_affine(b.rules, t) {
+        return Err(fail(b, n.span, t, "a value bound by `name @ pattern` that also binds its parts must be copyable"))
+      }
+      return Ok(s)
+    },
+    _ => (),
+  }
+  for i in c { s = pattern(b, s, i)? }
+  Ok(s)
+}
+
+fn variable(b: Body, id: Int) -> Option[Name] {
+  match b.arena[id].kind {
+    Syntax.Expr(ExprKind.Var(n)) => Some(n),
+    _ => None,
+  }
+}
+
+// `n.field` leaves the struct held by the local `n` in place when the
+// field is copyable. An affine field moves the whole struct.
+fn in_place(b: Body, id: Int, field: Name, whole: Ty) -> Option[Name] {
+  let n = variable(b, id)?
+  let record = match typed(b, n.span) {
+    Ty.TyNamed(q, _) => q,
+    _ => return None,
+  }
+  if !b.rules.affine.contains(record) || is_affine(b.rules, whole) {
+    return None
+  }
+  for f in b.g.records.get(record)?.fields {
+    if f.name == field.text {
+      return Some(n)
+    }
+  }
+  None
+}
+
+// The end of an iteration of a loop, or a `continue`.
+fn iteration(b: Body, s: Flow, target: Int, at: Span) -> Result[Unit, Problem] {
+  let l = s.loops[target]
+  for i in 0..<l.base {
+    let local = s.locals[i]
+    if s.moved.contains(local.decl) && !l.entry.contains(local.decl) && s.levels.get(local.decl) == Some(i) {
+      return Err(resolve.problem("SHK-T013", resolve.at(b.file, at), format("'{0}' is moved in an iteration of this loop but not assigned again before the next one; assign it a new value (`{0} = ...`) after the move, or leave the loop with break", local.name)))
+    }
+  }
+  Ok(())
+}
+
+fn repeat(b: Body, s: Flow, e: Expr, spec: ast.LoopSpec, bound: Option[Int]) -> Step {
+  let c = e.children
+  let outer = s
+  let entry = Loop { label: spec.label, base: s.locals.len(), entry: s.moved, exits: Set.new(), breaks: false }
+  let mut s = Flow { repeated: s.locals.len(), ..s }
+  let mut at = 1
+  match bound {
+    Some(p) => {
+      s = pattern(b, s, p)?
+      at = 2
+    },
+    None => { s = expr(b, s, c[0])? },
+  }
+  let tested = s.moved
+  let runs = s.live
+  s = Flow { contract: true, ..s }
+  for i in at..<c.len() - 1 { s = expr(b, s, c[i])? }
+  s = Flow { contract: outer.contract, loops: outer.loops.push(entry), ..s }
+  s = expr(b, s, c[c.len() - 1])?
+  if s.live { iteration(b, s, s.loops.len() - 1, e.span)? }
+  s = close(b, s, entry.base)
+  let done = s.loops[s.loops.len() - 1]
+  let forever = match e.kind {
+    Syntax.Expr(ExprKind.Loop(_)) => true,
+    _ => false,
+  }
+  // An unconditional loop ends only at a break.
+  Ok(Flow { loops: s.loops[0..<outer.loops.len()], repeated: outer.repeated, moved: if forever { done.exits } else { union(tested, done.exits) }, live: if forever { done.breaks } else { runs }, ..s })
+}
+
+fn exit(b: Body, s: Flow, e: Expr, label: String, breaking: Bool) -> Step {
+  let mut s = s
+  for c in e.children { s = expr(b, s, c)? }
+  let mut target = s.loops.len() - 1
+  if !label.is_empty() {
+    for i in 0..<s.loops.len() {
+      if s.loops[i].label == label { target = i }
+    }
+  }
+  if target < 0 || !s.live {
+    return Ok(Flow { live: false, ..s })
+  }
+  if !breaking { iteration(b, s, target, e.span)? } else {
+    let l = s.loops[target]
+    let mut loops = s.loops
+    loops[target] = Loop { exits: union(l.exits, s.moved), breaks: true, ..l }
+    s = Flow { loops, ..s }
+  }
+  Ok(Flow { live: false, ..s })
+}
+
+fn assign(b: Body, s: Flow, e: Expr, op: String) -> Step {
+  let mut s = s
+  let mut place = e.children[0]
+  loop {
+    match b.arena[place].kind {
+      Syntax.PlaceField(_) => { place = b.arena[place].children[0] },
+      Syntax.PlaceIndex => {
+        s = expr(b, s, b.arena[place].children[1])?
+        place = b.arena[place].children[0]
+      },
+      _ => break,
+    }
+  }
+  s = expr(b, s, e.children[1])?
+  let n = match variable(b, place) {
+    Some(n) => n,
+    None => return Ok(s),
+  }
+  if place == e.children[0] && op == "=" {
+    let decl = declared(b, n)
+    return Ok(if s.pending.contains(decl) { s } else { Flow { moved: s.moved.remove(decl), ..s } })
+  }
+  read(b, s, n, typed(b, n.span), true)
+}
+
+fn arms(b: Body, s: Flow, items: Array[ast.Arm]) -> Step {
+  let before = s.moved
+  let live = s.live
+  let mut s = s
+  let mut moved: Set[Int] = Set.new()
+  let mut reached = false
+  let level = s.locals.len()
+  for arm in items {
+    s = pattern(b, Flow { moved: before, live, ..s }, arm.pattern)?
+    if let Some(g) = arm.guard {
+      let outer = s.guarded
+      s = Flow { guarded: outer, ..expr(b, Flow { guarded: s.locals.len(), ..s }, g)? }
+    }
+    s = close(b, expr(b, s, arm.body)?, level)
+    if s.live {
+      moved = union(moved, s.moved)
+      reached = true
+    }
+  }
+  Ok(Flow { moved: if reached { moved } else { before }, live: reached || items.is_empty() && live, ..s })
+}
+
+// The bindings from `level` on are out of scope.
+fn close(b: Body, s: Flow, level: Int) -> Flow {
+  if !b.generator {
+    return s
+  }
+  let mut closed = s.closed
+  for i in level..<s.locals.len() { closed = closed.insert(s.locals[i].decl) }
+  Flow { closed, ..s }
+}
+
+// The iterator of a generator keeps what is live here, and iterating it
+// again would use a handle twice.
+fn suspend(b: Body, s: Flow, at: Span) -> Step {
+  for l in s.locals {
+    let t = match b.types.get(l.decl) { Some((_, t)) => t, None => continue }
+    if is_affine(b.rules, t) && !s.closed.contains(l.decl) && (!s.moved.contains(l.decl) || s.pending.contains(l.decl)) {
+      return Err(fail(b, at, t, format("'{}' cannot live across yield, because the iterator can run again", l.name)))
+    }
+  }
+  Ok(Flow { yields: s.yields + 1, ..s })
+}
+
+fn sequence(b: Body, s: Flow, ids: Array[Int]) -> Step {
+  let mut s = s
+  for i in ids { s = expr(b, s, i)? }
+  Ok(s)
+}
+
+// Operands wait for the later ones.
+fn all(b: Body, s: Flow, ids: Array[Int]) -> Step {
+  let mut s = s
+  let mut held = Ty.TyUnit
+  for i in ids {
+    let before = s.yields
+    s = expr(b, s, i)?
+    if !b.generator { continue }
+    if s.yields > before && held != Ty.TyUnit {
+      return Err(fail(b, b.arena[i].span, held, "an operand cannot wait for yield, because the iterator can run again"))
+    }
+    let t = typed(b, b.arena[i].span)
+    if is_affine(b.rules, t) { held = t }
+  }
+  Ok(s)
+}
+
+fn deferred(b: Body, s: Flow, id: Int) -> Step {
+  let done = expr(b, Flow { deferred: true, loops: [], ..s }, id)?
+  // Its assignments run only at the end of the block; its moves count
+  // from here.
+  let mut moved = s.moved
+  for d in done.pending {
+    if !s.pending.contains(d) { moved = moved.insert(d) }
+  }
+  Ok(Flow { moved, deferred: s.deferred, loops: s.loops, live: s.live, ..done })
+}
+
+fn expr(b: Body, s: Flow, id: Int) -> Step {
+  let e = b.arena[id]
+  let c = e.children
+  let k = match e.kind {
+    Syntax.Annotation(_) | Syntax.Pat(_) | Syntax.PlaceField(_) | Syntax.PlaceIndex => return Ok(s),
+    Syntax.Stmt(stmt) => return match stmt {
+      Statement.Let(n, _, mutable) => Ok(bind(b, expr(b, s, c[c.len() - 1])?, n, mutable)),
+      Statement.Bind => pattern(b, expr(b, s, c[c.len() - 1])?, c[0]),
+      Statement.Assign(op) => assign(b, s, e, op),
+      Statement.Defer(_) => deferred(b, s, c[0]),
+      Statement.Yield => suspend(b, all(b, s, c)?, e.span),
+      _ => all(b, s, c),
+    },
+    Syntax.Expr(k) => k,
+  }
+  match k {
+    ExprKind.Var(n) => read(b, s, n, typed(b, e.span), false),
+    ExprKind.Field(n) => match in_place(b, c[0], n, typed(b, e.span)) {
+      Some(whole) => read(b, s, whole, typed(b, whole.span), true),
+      None => expr(b, s, c[0]),
+    },
+    // The right operand may be skipped.
+    ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => {
+      let left = expr(b, s, c[0])?
+      let right = expr(b, left, c[1])?
+      Ok(join(right, left.moved, left.live))
+    },
+    ExprKind.Unary("defer") | ExprKind.Unary("errdefer") => deferred(b, s, c[0]),
+    ExprKind.Unary("yield") => suspend(b, expr(b, s, c[0])?, e.span),
+    ExprKind.Block => Ok(ended(b, close(b, sequence(b, s, c)?, s.locals.len()), e)),
+    ExprKind.If => {
+      let cond = expr(b, s, c[0])?
+      let yes = expr(b, cond, c[1])?
+      let no = Flow { moved: cond.moved, live: cond.live, ..yes }
+      let no = if c.len() > 2 { expr(b, no, c[2])? } else { no }
+      Ok(join(no, yes.moved, yes.live))
+    },
+    ExprKind.Match(items) => arms(b, expr(b, s, c[0])?, items),
+    ExprKind.Closure(names, _, _, _, _, _) => {
+      let mut inner = Flow { closure: s.locals.len(), loops: [], deferred: false, contract: false, ..s }
+      for n in names { inner = bind(b, inner, n, false) }
+      inner = expr(b, inner, c[c.len() - 1])?
+      Ok(close(b, Flow { locals: inner.locals, levels: inner.levels, ..s }, s.locals.len()))
+    },
+    ExprKind.Return => Ok(Flow { live: false, ..all(b, s, c)? }),
+    ExprKind.Break => exit(b, s, e, "", true),
+    ExprKind.Continue => exit(b, s, e, "", false),
+    ExprKind.LabeledExit(op, label) => exit(b, s, e, label, op == "break"),
+    ExprKind.For(spec) => repeat(b, expr(b, s, c[1])?, e, spec, Some(c[0])),
+    ExprKind.While(spec) => repeat(b, s, e, spec, None),
+    ExprKind.Loop(spec) => repeat(b, s, e, spec, None),
+    ExprKind.Method(n) => {
+      let first = expr(b, s, c[0])?
+      if n.text == "filter" {
+        match typed(b, b.arena[c[0]].span) {
+          Ty.TyOption(t) if is_affine(b.rules, t) => return Err(fail(b, n.span, t, "Option.filter requires a reusable payload")),
+          _ => (),
+        }
+      }
+      let done = all(b, first, c[1..<c.len()])?
+      if b.generator {
+        let _ = all(b, s, c)?
+      }
+      // `a?.f(x)` skips its arguments for None.
+      let done = match (b.arena[c[0]].kind, typed(b, e.span)) {
+        (Syntax.Expr(ExprKind.Try), Ty.TyOption(_)) => join(done, first.moved, first.live),
+        _ => done,
+      }
+      Ok(ended(b, done, e))
+    },
+    ExprKind.Call(n) => {
+      let done = all(b, s, c)?
+      if n.text == "Task.zip" {
+        let t = typed(b, e.span)
+        if is_affine(b.rules, t) {
+          return Err(fail(b, n.span, t, "Task.zip collects reusable results"))
+        }
+      }
+      Ok(ended(b, done, e))
+    },
+    _ => Ok(ended(b, all(b, s, c)?, e)),
+  }
+}
+
+// A call that returns Never does not reach the code after it.
+fn ended(b: Body, s: Flow, e: Expr) -> Flow {
+  if s.live && typed(b, e.span) == Ty.TyNever {
+    return Flow { live: false, ..s }
+  }
+  s
+}

@@ -1,0 +1,721 @@
+// ADR 0352. Only objects that start tasks or use a synchronization
+// primitive import shiki_rt_task, and only those link the host provider
+// archive. This file is the whole boundary between them: it turns Slots into
+// opaque pointers and provider results into Slots.
+//
+// An operation returns a status word. A blocked one returns -2: the task is
+// registered with the provider, so the coroutine suspends and performs the
+// same operation again when it resumes. -1 is an error whose text Task.error
+// returns. Compiled code builds every Option, Result and tuple itself.
+#ifdef SHIKI_TASKS
+extern const Kernel shiki_program_functions[];
+
+enum { FAILED_STATUS = -1, BLOCKED_STATUS = -2 };
+// `lower.BATCH`: a full batch of `Task.all`, whose results are kept.
+enum { BATCH_GROUP = 3 };
+// The order of native_codegen::TASK_HOST.
+enum TaskOp {
+    TASK_SPAWN, TASK_EACH, TASK_WAIT, TASK_RUN, TASK_GUARD, TASK_TAKE,
+    TASK_RESULTS, TASK_PAYLOAD, TASK_HANDLE, TASK_ERROR, TASK_NUMBER,
+    TASK_SLEEP,
+    CHANNEL_NEW, CHANNEL_SEND, CHANNEL_TRY_SEND, CHANNEL_RECV,
+    CHANNEL_TRY_RECV, CHANNEL_SELECT, CHANNEL_LEN, CHANNEL_IS_CLOSED,
+    CHANNEL_CLOSE,
+    WATCH_NEW, WATCH_GET, WATCH_VERSION, WATCH_SEND, WATCH_CHANGED,
+    WATCH_CLOSE, WATCH_IS_CLOSED,
+    BROADCAST_NEW, BROADCAST_SUBSCRIBE, BROADCAST_SEND, BROADCAST_CLOSE,
+    BROADCAST_RECV, BROADCAST_TRY_RECV,
+    MUTEX_NEW, MUTEX_READ, MUTEX_WRITE, SEMAPHORE_NEW,
+    ATOMIC_NEW, ATOMIC_LOAD, ATOMIC_STORE, ATOMIC_ADD, ATOMIC_EXCHANGE,
+    TASK_OPS
+};
+
+// Task state, private to the thread that runs the task. A parent reads its
+// children only after the provider reported their group as settled.
+typedef struct Task {
+    uint64_t id;
+    Slot closure, state; // the poll function and the coroutine frame
+    U cancel;            // set by the provider, consumed by shiki_rt_poll
+    int started;         // the frame holds a suspended coroutine
+    U depth, frame;      // call position of the spawning function
+    U *callers;
+    Counts counts;
+    Pending trap;
+    int trapped;
+    struct Task **children;
+    size_t count, capacity;
+    size_t base;         // the first child of the current batch
+    int waiting;         // a group of these children was started
+    int settled;         // it ended, so the next child starts another group
+    int64_t limit;
+    uint64_t wake, until;
+    Slot payload;
+    int64_t number;
+    const char *error;
+} Task;
+
+static Task root_task;
+static SHIKI_TLS Task *current;
+static int counting;
+// Reference counts of messages that the provider destroyed.
+static LOCK residual_lock = LOCK_INIT;
+static Counts residual;
+
+static void task_release(void *data) {
+    Counts counts = {0};
+    Frame frame = {.counts = counting ? &counts : NULL};
+    release(&frame, data);
+    free(data);
+    if (counting) {
+        lock(&residual_lock);
+        merge_counts(&residual, &counts);
+        unlock(&residual_lock);
+    }
+}
+
+static uint32_t task_output(const uint8_t *data, uint64_t len) {
+    errno = 0;
+    return fwrite(data, 1, len, stdout) != len || fflush(stdout) || ferror(stdout);
+}
+
+static int task_running(void) { return current && current != &root_task; }
+
+// Standard output of a task keeps the argument order of its group.
+static int task_relay(const void *data, size_t len) {
+    return shiki_host_v2_task_write(current->id, data, len) != 0;
+}
+static int task_print(const Sink *sink) {
+    return sink->failed || task_relay(sink->buffer, sink->used);
+}
+
+static LOCK cells = LOCK_INIT;
+static void cell_lock(void) { lock(&cells); }
+static void cell_unlock(void) { unlock(&cells); }
+
+static void task_clear(Frame *f, Task *t);
+static void task_free(Frame *f, Task *t) {
+    task_clear(f, t);
+    release(f, &t->closure);
+    release(f, &t->state);
+    release(f, &t->payload);
+    if (f->counts) merge_counts(f->counts, &t->counts);
+    free(t->trap.message);
+    free(t->callers);
+    free(t->children);
+    free(t);
+}
+
+static void task_clear(Frame *f, Task *t) {
+    for (size_t i = 0; i < t->count; ++i) task_free(f, t->children[i]);
+    t->count = t->base = 0;
+    t->waiting = t->settled = 0;
+}
+
+static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial, uint64_t *wake) {
+    // The poll function, the frame by move, and the mode.
+    static const struct {
+        int64_t imm;
+        Span span;
+        U dst, n, ids[3];
+        unsigned char moves[4];
+    } call = {0, {0, 0, 0}, 3, 3, {0, 1, 2}, {0, 1, 0, 0}};
+    static const Site params = {4, {0, 0, 0}, 0, 0};
+    Task *t = data, *outer = current;
+    Pending outer_trap = pending;
+    int outer_failed = failed, outer_worker = in_worker, outer_stopped = task_stopped;
+    int outer_resuming = task_resuming;
+    U *outer_cancel = task_cancel, *saved = NULL;
+    // Only a parent that could not get a thread runs a child on its own.
+    if (outer && t->depth) {
+        saved = malloc(t->depth * sizeof(U));
+        if (saved) memcpy(saved, callers, t->depth * sizeof(U));
+    }
+    t->id = id;
+    t->wake = SHIKI_TASK_NEVER;
+    current = t;
+    pending = (Pending){0};
+    failed = task_stopped = 0;
+    in_worker = serial != 0;
+    task_resuming = t->started && mode != SHIKI_TASK_CANCEL;
+    t->started = 1;
+    task_cancel = &t->cancel;
+    if (t->depth) memcpy(callers, t->callers, t->depth * sizeof(U));
+    Counts counts = {0};
+    Context ctx = {.depth = t->depth, .frame = t->frame, .user = counting ? &counts : NULL};
+    uint32_t end = SHIKI_TASK_CANCELLED;
+    Frame *f = shiki_rt_frame(&ctx, NULL, NULL, ctx.user, &params);
+    U status = 1;
+    if (f) {
+        if (mode == SHIKI_TASK_CANCEL && t->waiting) {
+            // The children of a cancelled group have settled.
+            uint64_t index;
+            const char *error;
+            shiki_host_v2_task_outcome(id, &index, &error);
+            task_clear(f, t);
+        }
+        f->slots[0] = retain(f, t->closure);
+        f->slots[1] = take(&t->state);
+        f->slots[2] = (Slot){.kind = INTEGER, .word = mode};
+        Kernel poll = shiki_program_functions[t->closure.word];
+        status = poll(&ctx, f, (const Site *)&call, NULL, ctx.user);
+        if (!status) {
+            t->state = take(&f->slots[3]);
+            if (mode != SHIKI_TASK_CANCEL)
+                end = t->state.word == 0 ? SHIKI_TASK_VALUE
+                    : t->state.word == 1 ? SHIKI_TASK_CANCELLED : SHIKI_TASK_PENDING;
+        }
+        if (end != SHIKI_TASK_PENDING) release(f, &t->payload);
+        shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+    }
+    if (status && mode != SHIKI_TASK_CANCEL && !task_stopped) {
+        end = SHIKI_TASK_FAILED;
+        t->trap = pending;
+        t->trapped = failed; // Cli.exit unwinds without a diagnostic.
+    } else {
+        // A failure in the cleanup of a cancelled task is not reported.
+        free(pending.message);
+    }
+    merge_counts(&t->counts, &counts);
+    *wake = t->wake;
+    current = outer;
+    pending = outer_trap;
+    failed = outer_failed;
+    in_worker = outer_worker;
+    task_cancel = outer_cancel;
+    task_stopped = outer_stopped;
+    task_resuming = outer_resuming;
+    if (saved) {
+        memcpy(callers, saved, t->depth * sizeof(U));
+        free(saved);
+    }
+    return end;
+}
+
+static int task_open(Context *ctx) {
+    static const ShikiHostV2Callbacks callbacks = {task_poll, task_output, task_release};
+    const char *text = getenv("SHIKI_ASYNC_WORKERS");
+    unsigned long workers = text ? strtoul(text, NULL, 10) : 0;
+    counting = ctx->user != NULL;
+#ifdef SHIKI_USER_HOST
+    Slot origin; // Fix the monotonic origin before several threads read it.
+    host_clock(1, &origin);
+#endif
+    if (workers > 64) workers = 64;
+    if (shiki_host_v2_check_abi(SHIKI_HOST_V2_ABI_VERSION) ||
+        shiki_host_v2_executor_open(&callbacks, (uint32_t)workers, &root_task.id))
+        return 0;
+    current = &root_task;
+    return 1;
+}
+
+// After main returned: join the threads, then account for everything.
+static void task_finish(Counts *counts) {
+    if (!root_task.id) return;
+    Frame frame = {.counts = counts};
+    task_clear(&frame, &root_task);
+    release(&frame, &root_task.payload);
+    free(root_task.children);
+    shiki_host_v2_executor_close(root_task.id);
+    root_task = (Task){0};
+    current = NULL;
+    if (!counts) return;
+    merge_counts(counts, &residual);
+    residual = (Counts){0};
+    ShikiHostV2Counters c;
+    if (!shiki_host_v2_counters(&c))
+        fprintf(stderr, "async_workers=%" PRIu64 " async_threads=%" PRIu64
+                " live_tasks=%" PRIu64 " live_waiters=%" PRIu64 " live_handles=%" PRIu64
+                " live_messages=%" PRIu64 " live_timers=%" PRIu64 "\n",
+                c.workers, c.threads, c.tasks, c.waiters, c.handles, c.items, c.timers);
+}
+
+static int task_add(Context *ctx, Frame *f, Task *t, Slot closure, Slot state) {
+    if (t->count == t->capacity) {
+        size_t n = t->capacity ? 2 * t->capacity : 4;
+        Task **more = realloc(t->children, n * sizeof(*more));
+        if (!more) return 0;
+        t->children = more;
+        t->capacity = n;
+    }
+    Task *c = calloc(1, sizeof(*c));
+    if (!c) return 0;
+    c->depth = ctx->depth;
+    c->frame = ctx->frame;
+    if (c->depth) {
+        c->callers = malloc(c->depth * sizeof(U));
+        if (!c->callers) { free(c); return 0; }
+        memcpy(c->callers, callers, c->depth * sizeof(U));
+    }
+    if (shiki_host_v2_task_spawn(t->id, c, &c->cancel)) {
+        free(c->callers);
+        free(c);
+        return 0;
+    }
+    c->closure = retain(f, closure);
+    c->state = retain(f, state);
+    t->children[t->count++] = c;
+    return 1;
+}
+
+// Values a message holds, charged like crates/shiki-interpreter's
+// ownership::measure, and the handles inside it with their depth. A closure
+// or a Cell could hide a reference cycle and is refused (ADR 0327).
+typedef struct {
+    ShikiHostV2Item item;
+    ShikiHostV2Edge *edges;
+    size_t capacity;
+    const char *error;
+} Message;
+
+static uint64_t handle_of(Slot v) {
+    return v.kind == RECORD && v.owner && task_owned(v.owner) ? (uint64_t)v.owner->fields[0].word : 0;
+}
+
+static int transferable(Slot v) {
+    // `Cell.new` is a compiled record of this name (ADR 0148).
+    if (v.kind == RECORD && v.owner && v.owner->descriptor && !strcmp(v.owner->descriptor, "$Cell")) return 0;
+    return v.kind != CLOSURE && v.kind != ENV;
+}
+
+static int message_measure(Counts *counts, Slot value, Message *m) {
+    typedef struct { Slot v; size_t depth; int key; } Entry;
+    size_t top = 1, cap = 16;
+    Entry *stack = malloc(cap * sizeof(*stack));
+    if (!stack) return 0;
+    uint64_t bytes = 0;
+    stack[0] = (Entry){value, 8, 0};
+    while (top && bytes <= 65536) {
+        Entry e = stack[--top];
+        Slot v = e.v;
+        while (v.kind == DYN) v = v.owner->fields[0];
+        size_t n = 0;
+        int wrapped = v.kind == INLINE || is_niche(v.kind) || niche_some(v);
+        if (e.key) {
+            bytes += v.kind == TEXT ? v.u.len : 8;
+            continue;
+        }
+        if (!transferable(v)) {
+            m->error = "value cannot be transferred";
+            break;
+        }
+        uint64_t handle = handle_of(v);
+        if (handle) {
+            bytes += 8;
+            if (m->item.edge_count == m->capacity) {
+                size_t more = m->capacity ? 2 * m->capacity : 4;
+                ShikiHostV2Edge *edges = realloc(m->edges, more * sizeof(*edges));
+                if (!edges) { free(stack); return 0; }
+                m->edges = edges;
+                m->capacity = more;
+            }
+            m->edges[m->item.edge_count++] = (ShikiHostV2Edge){handle, e.depth};
+            continue;
+        }
+#ifdef SHIKI_USER_HOST
+        if (v.kind == RECORD && v.owner && host_kind(v.owner) >= 0) {
+            bytes += 8;
+            continue;
+        }
+#endif
+        if (wrapped) n = 1;
+        else if (v.kind == TEXT || v.kind == BYTE_ARRAY || v.kind == OCTETS) bytes += v.u.len;
+        else if (v.kind == TENSOR) bytes += v.u.len * 8;
+        else if (v.kind == ARRAY || v.kind == RECORD || v.kind == VARIANT) {
+            if (!prepare_collection(counts, v)) { free(stack); return 0; }
+            n = logical_len(v);
+        } else if (v.kind != TAG && v.kind != NICHE_OPT) bytes += 8;
+        int width = tree_width(v);
+        bytes += width ? n / width : n;
+        if (n > 65536 || bytes > 65536) { bytes = 65537; break; }
+        if (n > cap - top) {
+            while (n > cap - top) cap *= 2;
+            Entry *more = realloc(stack, cap * sizeof(*more));
+            if (!more) { free(stack); return 0; }
+            stack = more;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            // The balanced tree of a collection is no part of its value.
+            Slot child = wrapped ? project(v, 0) : logical_field(v, i);
+            stack[top++] = (Entry){child, e.depth + 1, width && i % width == 0};
+        }
+    }
+    free(stack);
+    m->item.cost = bytes;
+    m->item.edges = m->edges;
+    return 1;
+}
+
+// Returns 0 when memory is exhausted. `m->error` refuses the value.
+static int message_make(Frame *f, Slot value, Message *m) {
+    *m = (Message){0};
+    if (!message_measure(f->counts, value, m)) { free(m->edges); return 0; }
+    Slot *box = malloc(sizeof(*box));
+    if (!box) { free(m->edges); return 0; }
+    *box = retain(f, value);
+    m->item.data = box;
+    return 1;
+}
+
+static void message_done(Frame *f, Message *m, int accepted) {
+    free(m->edges);
+    if (!accepted) {
+        release(f, m->item.data);
+        free(m->item.data);
+    }
+}
+
+static void task_view(Frame *f, Task *t, ShikiHostV2View view) {
+    release(f, &t->payload);
+    if (view.data) t->payload = retain(f, *(Slot *)view.data);
+    shiki_host_v2_item_drop(view.pin);
+}
+
+// The order of task_types.
+enum HandleType {
+    CHANNEL, WATCH, BROADCAST, BROADCAST_RECEIVER, MUTEX, SEMAPHORE, ATOMIC
+};
+
+// A handle is an opaque record. The last reference releases it, also while
+// a trap unwinds.
+static int task_handle(Frame *f, Task *t, uint64_t handle, enum HandleType type, U kind) {
+    release(f, &t->payload);
+    Header *h = allocate(f, 1, sizeof(Slot));
+    if (!h) { shiki_host_v2_release(handle); return 0; }
+    h->descriptor = task_types[type];
+    h->depth = 1;
+    h->fields[0] = (Slot){.word = (int64_t)handle, .kind = kind};
+    t->payload = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields};
+    return 1;
+}
+
+// Read the outcome of a settled group. Its children then hold only results.
+static U task_outcome(Context *ctx, Frame *f, Task *t) {
+    uint64_t index = 0;
+    const char *error = NULL;
+    uint32_t status = shiki_host_v2_task_outcome(t->id, &index, &error);
+    t->waiting = 0;
+    t->settled = 1;
+    if (status == SHIKI_HOST_V2_FAILED && index < t->count - t->base) {
+        Task *c = t->children[t->base + index];
+        int trapped = c->trapped;
+        if (trapped && !failed) {
+            pending = c->trap;
+            c->trap.message = NULL;
+            failed = 1;
+        }
+        task_clear(f, t);
+        return 1;
+    }
+    if (status == SHIKI_HOST_V2_CLOSED) {
+        task_clear(f, t);
+        t->error = t->limit < 0 ? "negative timeout" : error;
+        t->number = FAILED_STATUS;
+        return 0;
+    }
+    if (status) return report(ctx, NULL, 9, "invalid task group");
+    t->number = (int64_t)index;
+    return 0;
+}
+
+// `x` is the time limit in milliseconds, or how many children may run at the
+// same time, where 0 means all of them.
+static uint32_t task_group(Task *t, int64_t kind, int64_t x) {
+    uint64_t nanos = kind != SHIKI_GROUP_TIMEOUT || x < 0 ? 0
+        : x > INT64_MAX / 1000000 ? INT64_MAX : (uint64_t)x * 1000000;
+    t->limit = x;
+    uint64_t width = kind == SHIKI_GROUP_TIMEOUT || x < 1 ? UINT32_MAX : (uint64_t)x;
+    return shiki_host_v2_task_group(t->id, (uint32_t)kind, width, nanos, 0);
+}
+
+// ADR 0136: `timeout_ms` of the policy, but never below 10 seconds.
+static const char *sleep_error(int64_t millis) {
+    static SHIKI_TLS char text[80];
+    int64_t limit = 10000;
+#ifdef SHIKI_USER_HOST
+    if (grants.timeout_ms > limit) limit = grants.timeout_ms;
+#endif
+    if (millis < 0) return "negative duration";
+    if (millis <= limit) return NULL;
+    int whole = limit % 1000 == 0;
+    snprintf(text, sizeof text, "duration exceeds %" PRId64 " %s; raise timeout_ms in the policy",
+             whole ? limit / 1000 : limit, whole ? "seconds" : "ms");
+    return text;
+}
+
+U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
+    task_resuming = 0;
+    if (shiki_rt_poll(ctx)) return 1;
+    if (!current && !task_open(ctx)) return report(ctx, s, 7, "cannot start the task executor");
+    Task *t = current;
+    Slot a = s->n ? f->slots[s->ids[0]] : (Slot){0};
+    Slot b = s->n > 1 ? f->slots[s->ids[1]] : (Slot){0};
+    Slot c = s->n > 2 ? f->slots[s->ids[2]] : (Slot){0};
+    Slot *dst = &f->slots[s->dst];
+    uint64_t handle = handle_of(a);
+    int64_t result = 0, seen = 0;
+    uint64_t made = 0, index = 0;
+    uint32_t status = 0, flag = 0;
+    const char *error = NULL;
+    ShikiHostV2View view = {NULL, NULL};
+    Message m;
+    switch ((enum TaskOp)s->imm) {
+    case TASK_SPAWN:
+        if (t->settled) task_clear(f, t);
+        if (!task_add(ctx, f, t, a, b)) goto oom;
+        *dst = (Slot){0};
+        return 0;
+    case TASK_EACH: {
+        Slot limit = f->slots[s->ids[3]];
+        if (limit.word < 1 || limit.word > 32) goto width;
+        if (t->settled) task_clear(f, t);
+        for (int64_t i = 0; i < c.word; ++i)
+            if (!task_add(ctx, f, t, a, b)) goto oom;
+        *dst = (Slot){0};
+        return 0;
+    }
+    case TASK_WAIT:
+        if (a.word != BATCH_GROUP) goto group;
+        if (b.word < 1 || b.word > 32) goto width;
+        if (t->settled) task_clear(f, t);
+        if (!t->waiting) {
+            if (t->count - t->base < (uint64_t)b.word) break;
+            if (task_group(t, SHIKI_GROUP_ALL, 0)) goto invalid;
+            t->waiting = 1;
+            result = BLOCKED_STATUS;
+            break;
+        }
+        if (task_outcome(ctx, f, t)) return 1;
+        t->base = t->count;
+        t->settled = 0;
+        break;
+    group:
+    case TASK_GUARD:
+        if (!t->waiting) {
+            status = s->imm == TASK_GUARD
+                ? shiki_host_v2_task_group(t->id, SHIKI_GROUP_GUARD, 1, 0, handle)
+                : t->count > t->base ? task_group(t, a.word, b.word) : 0;
+            if (s->imm == TASK_GUARD) t->limit = 0;
+            if (status) goto invalid;
+            if (t->count > t->base) {
+                t->waiting = 1;
+                result = BLOCKED_STATUS;
+            }
+            break;
+        }
+        if (task_outcome(ctx, f, t)) return 1;
+        result = t->number;
+        break;
+    case TASK_RUN:
+        if (!t->count) break;
+        if (task_group(t, a.word, b.word)) goto invalid;
+        t->waiting = 1;
+        if (shiki_host_v2_task_block(t->id)) goto invalid;
+        if (task_outcome(ctx, f, t)) return 1;
+        result = t->number;
+        // The group was cancelled together with this task.
+        if (shiki_rt_poll(ctx)) return 1;
+        break;
+    case TASK_TAKE: {
+        if ((uint64_t)b.word >= t->count) goto invalid;
+        Task *child = t->children[b.word];
+        if (child->state.word || child->state.kind == UNIT) goto invalid;
+        *dst = retain(f, project(child->state, 0));
+        release(f, &child->state);
+        return 0;
+    }
+    case TASK_RESULTS: {
+        Header *h = allocate(f, t->count, sizeof(Slot));
+        if (!h) goto oom;
+        h->depth = 1;
+        for (size_t i = 0; i < t->count; ++i) {
+            Task *child = t->children[i];
+            h->fields[i] = retain(f, project(child->state, 0));
+            release(f, &child->state);
+            if (depth(h->fields[i]) >= h->depth) h->depth = depth(h->fields[i]) + 1;
+        }
+        h->len = t->count;
+        *dst = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = h->len};
+        task_clear(f, t);
+        return 0;
+    }
+    case TASK_PAYLOAD:
+    case TASK_HANDLE:
+        *dst = take(&t->payload);
+        return 0;
+    case TASK_ERROR:
+        if (!t->error) goto invalid;
+        {
+            size_t n = strlen(t->error);
+            Header *h = allocate(f, n, 1);
+            if (!h) goto oom;
+            memcpy(h->fields, t->error, n);
+            *dst = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
+        }
+        return 0;
+    case TASK_NUMBER:
+        *dst = (Slot){.kind = INTEGER, .word = t->number};
+        return 0;
+    case TASK_SLEEP: {
+        uint64_t now = shiki_host_v2_now();
+        if (!t->until) {
+            error = sleep_error(a.word);
+            if (error) break;
+            t->until = now + (uint64_t)a.word * 1000000;
+        }
+        if (now >= t->until) t->until = 0;
+        else {
+            t->wake = t->until;
+            result = BLOCKED_STATUS;
+        }
+        break;
+    }
+    case CHANNEL_NEW:
+        status = shiki_host_v2_channel_new(a.word, &made, &error);
+        if (!error && !status && !task_handle(f, t, made, CHANNEL, 0)) goto oom;
+        break;
+    case CHANNEL_SEND:
+    case CHANNEL_TRY_SEND:
+        if (!message_make(f, b, &m)) goto oom;
+        error = m.error;
+        if (!error) status = shiki_host_v2_channel_send(t->id, handle, &m.item, s->imm == CHANNEL_SEND, &error);
+        message_done(f, &m, !error && !status);
+        result = 1;
+        if (status == SHIKI_HOST_V2_BUSY) {
+            result = s->imm == CHANNEL_SEND ? BLOCKED_STATUS : 0;
+            status = 0;
+        }
+        break;
+    case CHANNEL_RECV:
+    case CHANNEL_TRY_RECV:
+        status = shiki_host_v2_channel_recv(t->id, &handle, 1, 0, s->imm == CHANNEL_RECV, NULL, &view, &error);
+        result = view.data != NULL;
+        if (status == SHIKI_HOST_V2_BUSY) {
+            result = s->imm == CHANNEL_RECV ? BLOCKED_STATUS : 0;
+            status = 0;
+        } else if (!status && !view.data && s->imm == CHANNEL_TRY_RECV) error = "channel closed";
+        break;
+    case CHANNEL_SELECT: {
+        uint64_t handles[32] = {0};
+        for (size_t i = 0; i < a.u.len && i < 32; ++i) {
+            handles[i] = handle_of(logical_field(a, i));
+        }
+        status = shiki_host_v2_channel_recv(t->id, handles, a.u.len, b.word, 1, &index, &view, &error);
+        result = view.data != NULL;
+        t->number = (int64_t)index;
+        if (status == SHIKI_HOST_V2_BUSY) { result = BLOCKED_STATUS; status = 0; }
+        break;
+    }
+    case CHANNEL_LEN:
+        status = shiki_host_v2_channel_state(handle, &index, NULL);
+        t->number = (int64_t)index;
+        break;
+    case CHANNEL_IS_CLOSED:
+    case WATCH_IS_CLOSED:
+        status = shiki_host_v2_channel_state(handle, NULL, &flag);
+        result = flag;
+        break;
+    case CHANNEL_CLOSE:
+    case WATCH_CLOSE:
+    case BROADCAST_CLOSE:
+        status = shiki_host_v2_close(handle);
+        break;
+    case WATCH_NEW:
+        if (!message_make(f, a, &m)) goto oom;
+        error = m.error;
+        if (!error) status = shiki_host_v2_topic_new(1, 1, &m.item, &made, &error);
+        message_done(f, &m, !error && !status);
+        if (!error && !status && !task_handle(f, t, made, WATCH, 0)) goto oom;
+        break;
+    case BROADCAST_NEW:
+        status = shiki_host_v2_topic_new(a.word, 0, NULL, &made, &error);
+        if (!error && !status && !task_handle(f, t, made, BROADCAST, 0)) goto oom;
+        break;
+    case BROADCAST_SUBSCRIBE:
+        status = shiki_host_v2_topic_subscribe(handle, &made);
+        if (!error && !status && !task_handle(f, t, made, BROADCAST_RECEIVER, 0)) goto oom;
+        break;
+    case WATCH_SEND:
+    case BROADCAST_SEND:
+        if (!message_make(f, b, &m)) goto oom;
+        error = m.error;
+        if (!error) status = shiki_host_v2_topic_send(handle, &m.item, &t->number, &error);
+        message_done(f, &m, !error && !status);
+        break;
+    case WATCH_GET:
+    case WATCH_VERSION:
+    case WATCH_CHANGED:
+        seen = s->imm == WATCH_CHANGED ? b.word : INT64_MIN;
+        status = shiki_host_v2_watch_read(t->id, handle, seen, s->imm == WATCH_CHANGED, &t->number, &view, &error);
+        result = view.data != NULL;
+        if (status == SHIKI_HOST_V2_BUSY) { result = BLOCKED_STATUS; status = 0; }
+        break;
+    case BROADCAST_RECV:
+    case BROADCAST_TRY_RECV:
+        status = shiki_host_v2_receiver_recv(t->id, handle, s->imm == BROADCAST_RECV, &t->number, &view, &error);
+        // Item, Lagged, Closed, or nothing yet.
+        result = view.data ? 0 : 1;
+        if (status == SHIKI_HOST_V2_CLOSED) { result = 2; status = 0; }
+        if (status == SHIKI_HOST_V2_BUSY) {
+            result = s->imm == BROADCAST_RECV ? BLOCKED_STATUS : 3;
+            status = 0;
+        }
+        break;
+    case MUTEX_NEW:
+        if (s->n) {
+            if (!message_make(f, a, &m)) goto oom;
+            error = m.error;
+            if (!error) status = shiki_host_v2_gate_new(1, &m.item, &made, &error);
+            message_done(f, &m, !error && !status);
+        } else status = shiki_host_v2_gate_new(1, NULL, &made, &error);
+        if (!error && !status && !task_handle(f, t, made, MUTEX, 0)) goto oom;
+        break;
+    case MUTEX_READ:
+        status = shiki_host_v2_gate_read(handle, &view);
+        break;
+    case MUTEX_WRITE:
+        if (!message_make(f, b, &m)) goto oom;
+        error = m.error;
+        if (!error) status = shiki_host_v2_gate_write(handle, &m.item, &error);
+        message_done(f, &m, !error && !status);
+        break;
+    case SEMAPHORE_NEW:
+        status = shiki_host_v2_gate_new(a.word, NULL, &made, &error);
+        if (!error && !status && !task_handle(f, t, made, SEMAPHORE, 0)) goto oom;
+        break;
+    case ATOMIC_NEW:
+        status = shiki_host_v2_atomic_new(a.word, &made);
+        if (!error && !status && !task_handle(f, t, made, ATOMIC, a.kind)) goto oom;
+        break;
+    case ATOMIC_LOAD:
+        status = shiki_host_v2_atomic_load(handle, &seen);
+        release(f, &t->payload);
+        if (!status) t->payload = (Slot){.kind = a.owner->fields[0].kind, .word = seen};
+        break;
+    case ATOMIC_STORE:
+        status = shiki_host_v2_atomic_store(handle, b.word);
+        break;
+    case ATOMIC_ADD:
+        status = shiki_host_v2_atomic_add(handle, b.word, &t->number, &error);
+        break;
+    case ATOMIC_EXCHANGE:
+        status = shiki_host_v2_atomic_exchange(handle, b.word, c.word, &flag);
+        result = flag;
+        break;
+    case TASK_OPS:
+        goto invalid;
+    }
+    if (view.data) task_view(f, t, view);
+    if (error) {
+        t->error = error;
+        result = FAILED_STATUS;
+    } else if (status) goto invalid;
+    *dst = (Slot){.kind = INTEGER, .word = result};
+    return 0;
+invalid:
+    return report(ctx, s, 9, "invalid native task operation");
+width:
+    return report(ctx, s, 9, "SHK-R005 Task.all limit must be 1..32");
+oom:
+    return report(ctx, s, 7, "allocation failed");
+}
+#endif

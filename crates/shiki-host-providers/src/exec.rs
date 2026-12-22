@@ -1,0 +1,1136 @@
+//! The task scheduler and the state behind every handle (ADR 0352).
+//!
+//! One mutex protects tasks, groups, timers and synchronization state, so
+//! "the first of completion, timeout and cancellation" is the order in which
+//! they take this lock. Program code, message destructors and output never
+//! run while it is held.
+use crate::graph::{Graph, LIMIT};
+use crate::slab::Slab;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::{CStr, c_void},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+pub const DEADLOCK: &CStr = c"deadlock: every task is waiting on a channel or lock";
+pub const TIMEOUT: &CStr = c"timeout";
+const STACK: usize = 16 << 20;
+/// Workers, timers and threads blocked in a synchronous await together.
+const THREADS: usize = 512;
+/// How long every worker may compute while other tasks are ready before one
+/// more thread starts: a loop that never awaits must not starve the rest.
+const PATIENCE: u64 = 100_000_000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Callbacks {
+    pub poll: unsafe extern "C" fn(*mut c_void, u64, i64, u32, *mut u64) -> u32,
+    pub write: unsafe extern "C" fn(*const u8, u64) -> u32,
+    pub release: unsafe extern "C" fn(*mut c_void),
+}
+
+/// A message or stored state owned by the provider.
+pub struct Payload {
+    pub data: *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+// SAFETY: the program hands over sole ownership and its destructor is
+// callable on any thread. The provider never reads through the pointer.
+unsafe impl Send for Payload {}
+unsafe impl Sync for Payload {}
+static ITEMS: AtomicUsize = AtomicUsize::new(0);
+
+impl Payload {
+    fn new(data: *mut c_void, release: unsafe extern "C" fn(*mut c_void)) -> Self {
+        ITEMS.fetch_add(1, Ordering::Relaxed);
+        Self { data, release }
+    }
+}
+impl Drop for Payload {
+    fn drop(&mut self) {
+        ITEMS.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: this is the last reference, and the constructor's contract.
+        unsafe { (self.release)(self.data) }
+    }
+}
+
+pub struct Item {
+    pub payload: Arc<Payload>,
+    cost: u64,
+    edges: Vec<(u64, u64)>,
+}
+
+/// What the caller still owns unless the provider accepts it.
+pub struct Offer {
+    pub data: *mut c_void,
+    pub cost: u64,
+    pub edges: Vec<(u64, u64)>,
+}
+
+pub enum Body {
+    Channel {
+        capacity: usize,
+        items: VecDeque<Item>,
+        bytes: u64,
+        closed: bool,
+    },
+    Topic {
+        watch: bool,
+        capacity: usize,
+        items: VecDeque<Item>,
+        bytes: u64,
+        tail: i64,
+        closed: bool,
+        subscribers: i64,
+    },
+    Receiver {
+        topic: u64,
+        cursor: i64,
+    },
+    Gate {
+        permits: usize,
+        waiting: VecDeque<u64>,
+        state: Option<Item>,
+    },
+    Atomic(i64),
+}
+
+pub struct Resource {
+    refs: u32,
+    waiters: Vec<u64>,
+    pub body: Body,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Status {
+    /// Spawned, not started.
+    Held,
+    Ready,
+    Running,
+    /// Suspended until a timer, a resource or its group.
+    Parked,
+    /// Its thread waits for its group inside a synchronous call.
+    Blocked,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    All,
+    Select,
+    Timeout,
+    Guard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Collecting,
+    Running,
+    Settled,
+}
+
+struct Group {
+    phase: Phase,
+    kind: Kind,
+    children: Vec<u64>,
+    done: Vec<bool>,
+    failed: Vec<bool>,
+    width: usize,
+    /// First child that has not started.
+    next: usize,
+    live: usize,
+    /// First unfinished child: its output streams, later output waits.
+    head: usize,
+    winner: usize,
+    /// No further child starts and the running ones were told to stop.
+    stopped: bool,
+    nanos: u64,
+    deadline: u64,
+    gate: u64,
+    permit: bool,
+    error: Option<&'static CStr>,
+}
+
+struct Task {
+    data: *mut c_void,
+    flag: *const AtomicU32,
+    parent: u64,
+    index: usize,
+    serial: bool,
+    status: Status,
+    started: bool,
+    cancelled: bool,
+    /// A resource changed while the task was still running.
+    woken: bool,
+    /// Resumed by the deadlock detector.
+    dead: bool,
+    waits: Vec<u64>,
+    timer: Option<(u64, u64)>,
+    group: Option<Group>,
+    out: Vec<u8>,
+    wake: Option<Arc<Condvar>>,
+}
+
+#[derive(Default)]
+pub struct State {
+    callbacks: Option<Callbacks>,
+    tasks: Slab<Task>,
+    pub resources: Slab<Resource>,
+    pub graph: Graph,
+    queue: VecDeque<u64>,
+    timers: BTreeMap<(u64, u64), u64>,
+    sequence: u64,
+    cap: usize,
+    /// Workers above `cap`, returned as soon as any poll ends.
+    lent: usize,
+    /// While ready tasks find no worker: when to look again, and `polls`
+    /// when this began.
+    relief: Option<(u64, u64)>,
+    polls: u64,
+    running: usize,
+    peak: usize,
+    idle: usize,
+    threads: usize,
+    started: usize,
+    closing: bool,
+    workers: Vec<JoinHandle<()>>,
+    stdout: Vec<u8>,
+    broken: bool,
+    garbage: Vec<Item>,
+}
+// SAFETY: raw task pointers belong to the program, which keeps them valid
+// until it reads the outcome of their group. They are only passed back.
+unsafe impl Send for State {}
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static OUTPUT: Mutex<()> = Mutex::new(());
+static IDLE: Condvar = Condvar::new();
+
+fn lock() -> MutexGuard<'static, State> {
+    STATE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Monotonic nanoseconds since the first use.
+pub fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Run one state change, then everything that must happen outside the lock.
+pub fn with<R>(change: impl FnOnce(&mut State) -> R) -> R {
+    let mut state = lock();
+    let result = change(&mut state);
+    state.settle();
+    after(state);
+    result
+}
+
+/// Perform an operation of `task` that parks it when it must wait. A task
+/// resumed by the deadlock detector either gets that error now or, when the
+/// operation can proceed after all, starts its next wait afresh.
+pub fn attempt<R>(task: u64, wait: u32, change: impl FnOnce(&mut State) -> R) -> R {
+    with(|state| {
+        let result = change(state);
+        if wait != 0
+            && let Some(task) = state.tasks.get_mut(task)
+        {
+            task.dead = false;
+        }
+        result
+    })
+}
+
+fn after(mut state: MutexGuard<'_, State>) {
+    let garbage = std::mem::take(&mut state.garbage);
+    let output = !state.stdout.is_empty();
+    drop(state);
+    drop(garbage);
+    if output {
+        drain();
+    }
+}
+
+/// Write queued output. The output lock is taken first, so text leaves in
+/// the order in which it was queued, and a caller returns only after its own
+/// text was written.
+pub fn drain() -> bool {
+    let _output = OUTPUT.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let mut state = lock();
+        let text = std::mem::take(&mut state.stdout);
+        let Some(callbacks) = state.callbacks.filter(|_| !text.is_empty()) else {
+            return !state.broken;
+        };
+        drop(state);
+        // SAFETY: the callback contract of executor_open.
+        if unsafe { (callbacks.write)(text.as_ptr(), text.len() as u64) } != 0 {
+            lock().broken = true;
+        }
+    }
+}
+
+impl State {
+    fn task(&mut self, id: u64) -> &mut Task {
+        self.tasks.get_mut(id).expect("live task")
+    }
+    fn group(&mut self, id: u64) -> &mut Group {
+        self.task(id).group.as_mut().expect("task group")
+    }
+
+    /// Whether messages can be accepted: their destructor is known.
+    pub fn is_open(&self) -> bool {
+        self.callbacks.is_some()
+    }
+
+    // ---- output ------------------------------------------------------------
+
+    /// Text of `id` in argument order: a task that leads every group above it
+    /// reaches standard output, any other text waits in the task.
+    pub fn write(&mut self, mut id: u64, text: &[u8]) -> bool {
+        while let Some(task) = self.tasks.get(id) {
+            if task.parent == 0 {
+                break;
+            }
+            let (parent, index) = (task.parent, task.index);
+            if self.group(parent).head != index {
+                self.task(id).out.extend_from_slice(text);
+                return !self.broken;
+            }
+            id = parent;
+        }
+        self.stdout.extend_from_slice(text);
+        !self.broken
+    }
+
+    fn advance(&mut self, parent: u64) {
+        loop {
+            let group = self.group(parent);
+            if group.head >= group.children.len() || !group.done[group.head] {
+                return;
+            }
+            group.head += 1;
+            if let Some(&child) = group.children.get(group.head) {
+                let text = std::mem::take(&mut self.task(child).out);
+                if !text.is_empty() {
+                    self.write(parent, &text);
+                }
+            }
+        }
+    }
+
+    // ---- waiting and waking ------------------------------------------------
+
+    fn arm(&mut self, id: u64, at: u64) {
+        self.sequence += 1;
+        let key = (at, self.sequence);
+        self.timers.insert(key, id);
+        self.task(id).timer = Some(key);
+        // Only an idle thread that sleeps too long needs to hear about it.
+        IDLE.notify_one();
+    }
+
+    fn disarm(&mut self, id: u64) {
+        if let Some(key) = self.task(id).timer.take() {
+            self.timers.remove(&key);
+        }
+    }
+
+    fn unregister(&mut self, id: u64) {
+        for handle in std::mem::take(&mut self.task(id).waits) {
+            if let Some(resource) = self.resources.get_mut(handle) {
+                resource.waiters.retain(|&w| w != id);
+            }
+        }
+    }
+
+    fn ready(&mut self, id: u64) {
+        self.unregister(id);
+        self.disarm(id);
+        self.task(id).status = Status::Ready;
+        self.queue.push_back(id);
+    }
+
+    /// Suspend `id` until one of `handles` changes.
+    pub fn park(&mut self, id: u64, handles: &[u64]) -> Result<(), &'static CStr> {
+        let Some(task) = self.tasks.get_mut(id).filter(|t| t.parent != 0) else {
+            return Err(DEADLOCK);
+        };
+        if std::mem::take(&mut task.dead) {
+            return Err(DEADLOCK);
+        }
+        for &handle in handles {
+            if !task.waits.contains(&handle) {
+                task.waits.push(handle);
+            }
+        }
+        for &handle in handles {
+            if let Some(resource) = self.resources.get_mut(handle)
+                && !resource.waiters.contains(&id)
+            {
+                resource.waiters.push(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every waiter tries again: a waiter never owns a delivery it might
+    /// lose to a cancellation.
+    pub fn notify(&mut self, handle: u64) {
+        let Some(resource) = self.resources.get_mut(handle) else {
+            return;
+        };
+        for id in std::mem::take(&mut resource.waiters) {
+            match self.task(id).status {
+                Status::Parked => self.ready(id),
+                Status::Running => {
+                    self.unregister(id);
+                    self.task(id).woken = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- task groups -------------------------------------------------------
+
+    pub fn spawn(&mut self, parent: u64, data: *mut c_void, flag: *const AtomicU32) -> bool {
+        let Some(owner) = self.tasks.get_mut(parent) else {
+            return false;
+        };
+        let group = owner.group.get_or_insert_with(|| Group {
+            phase: Phase::Collecting,
+            kind: Kind::All,
+            children: vec![],
+            done: vec![],
+            failed: vec![],
+            width: usize::MAX,
+            next: 0,
+            live: 0,
+            head: 0,
+            winner: 0,
+            stopped: false,
+            nanos: 0,
+            deadline: u64::MAX,
+            gate: 0,
+            permit: false,
+            error: None,
+        });
+        if group.phase != Phase::Collecting {
+            return false;
+        }
+        let index = group.children.len();
+        let child = self.tasks.insert(Task {
+            data,
+            flag,
+            parent,
+            index,
+            serial: false,
+            status: Status::Held,
+            started: false,
+            cancelled: false,
+            woken: false,
+            dead: false,
+            waits: vec![],
+            timer: None,
+            group: None,
+            out: vec![],
+            wake: None,
+        });
+        let group = self.group(parent);
+        group.children.push(child);
+        group.done.push(false);
+        group.failed.push(false);
+        true
+    }
+
+    pub fn configure(&mut self, id: u64, kind: Kind, width: usize, nanos: u64, gate: u64) -> bool {
+        let Some(group) = self
+            .tasks
+            .get_mut(id)
+            .and_then(|t| t.group.as_mut())
+            .filter(|g| g.phase == Phase::Collecting)
+        else {
+            return false;
+        };
+        let single = matches!(kind, Kind::Timeout | Kind::Guard);
+        if width == 0 || single && group.children.len() != 1 {
+            return false;
+        }
+        (group.kind, group.width, group.nanos, group.gate) = (kind, width, nanos, gate);
+        true
+    }
+
+    fn start(&mut self, id: u64) {
+        let now = now();
+        let group = self.group(id);
+        group.phase = Phase::Running;
+        if group.children.is_empty() {
+            return self.finish(id);
+        }
+        match group.kind {
+            Kind::Timeout => {
+                group.deadline = now.saturating_add(group.nanos);
+                let at = group.deadline;
+                if group.nanos == 0 {
+                    group.error = Some(TIMEOUT);
+                    return self.stop(id);
+                }
+                self.arm(id, at);
+            }
+            Kind::Guard => {
+                let gate = group.gate;
+                match self.resources.get_mut(gate).map(|r| &mut r.body) {
+                    Some(Body::Gate { permits, .. }) if *permits > 0 => {
+                        *permits -= 1;
+                        self.group(id).permit = true;
+                    }
+                    Some(Body::Gate { waiting, .. }) => return waiting.push_back(id),
+                    _ => {
+                        self.group(id).error = Some(c"invalid lock handle");
+                        return self.stop(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.launch(id);
+    }
+
+    /// Start the next `width` children. A later batch waits for the whole
+    /// previous one, as the interpreter's `Task.all` does.
+    fn launch(&mut self, id: u64) {
+        let serial = self.task(id).serial;
+        let group = self.group(id);
+        let end = group
+            .children
+            .len()
+            .min(group.next.saturating_add(group.width));
+        let batch = group.children[group.next..end].to_vec();
+        let serial = serial || batch.len() > 1;
+        group.live += batch.len();
+        group.next = end;
+        for child in batch {
+            self.task(child).serial = serial;
+            self.ready(child);
+        }
+    }
+
+    /// Stop a group: children that never started are dropped, running ones
+    /// are cancelled. The group settles once the last of them has unwound.
+    fn stop(&mut self, id: u64) {
+        let group = self.group(id);
+        if group.phase == Phase::Settled {
+            return;
+        }
+        group.stopped = true;
+        let (first, gate, permit) = (group.next, group.gate, group.permit);
+        let children = group.children.clone();
+        group.next = children.len();
+        for done in &mut group.done[first..] {
+            *done = true;
+        }
+        self.disarm(id);
+        if !permit
+            && gate != 0
+            && let Some(Body::Gate { waiting, .. }) =
+                self.resources.get_mut(gate).map(|r| &mut r.body)
+        {
+            waiting.retain(|&w| w != id);
+        }
+        for (i, &child) in children.iter().enumerate() {
+            if i >= first {
+                self.task(child).status = Status::Done;
+            } else {
+                self.cancel(child);
+            }
+        }
+        self.advance(id);
+        let group = self.group(id);
+        if group.live == 0 && group.phase != Phase::Settled {
+            self.finish(id);
+        }
+    }
+
+    fn cancel(&mut self, id: u64) {
+        let task = self.task(id);
+        if task.cancelled || task.status == Status::Done {
+            return;
+        }
+        task.cancelled = true;
+        let grouped = task
+            .group
+            .as_ref()
+            .is_some_and(|g| g.phase != Phase::Settled);
+        // SAFETY: the flag outlives the task by the spawn contract.
+        let interrupt = |t: &Task| unsafe { (*t.flag).store(1, Ordering::Release) };
+        match task.status {
+            Status::Running => interrupt(task),
+            Status::Blocked => {
+                interrupt(task);
+                self.stop(id);
+            }
+            Status::Parked if grouped => self.stop(id),
+            Status::Parked => self.ready(id),
+            Status::Held | Status::Ready | Status::Done => {}
+        }
+    }
+
+    /// The last child has finished: release the permit, then the parent.
+    fn finish(&mut self, id: u64) {
+        self.disarm(id);
+        let group = self.group(id);
+        group.phase = Phase::Settled;
+        let (gate, permit) = (group.gate, std::mem::take(&mut group.permit));
+        if permit {
+            self.unlock(gate);
+        }
+        let task = self.task(id);
+        match task.status {
+            Status::Parked => self.ready(id),
+            Status::Blocked => {
+                // Runnable from now on, so nobody mistakes this for a deadlock.
+                task.status = Status::Running;
+                let worker = task.parent != 0;
+                if let Some(wake) = &task.wake {
+                    wake.notify_all();
+                }
+                if worker {
+                    self.running += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn unlock(&mut self, gate: u64) {
+        let Some(Body::Gate {
+            permits, waiting, ..
+        }) = self.resources.get_mut(gate).map(|r| &mut r.body)
+        else {
+            return;
+        };
+        if let Some(next) = waiting.pop_front() {
+            self.group(next).permit = true;
+            self.launch(next);
+        } else {
+            *permits += 1;
+        }
+    }
+
+    fn complete(&mut self, id: u64, end: u32) {
+        let task = self.task(id);
+        task.status = Status::Done;
+        let (parent, index, asked) = (task.parent, task.index, task.cancelled);
+        // It ended between spawning children and reading their outcome:
+        // none of them is running.
+        if let Some(group) = task.group.take() {
+            for child in group.children {
+                self.tasks.remove(child);
+            }
+        }
+        let clock = now();
+        let group = self.group(parent);
+        group.live -= 1;
+        group.done[index] = true;
+        // A task that was told to stop may still have failed on its own.
+        let failed = end == FAILED || end != VALUE && !asked;
+        group.failed[index] = failed;
+        if !group.stopped {
+            if failed {
+                group.stopped = true;
+            } else if group.kind == Kind::Select {
+                group.winner = index;
+                group.stopped = true;
+            } else if group.kind == Kind::Timeout && clock >= group.deadline {
+                group.error = Some(TIMEOUT);
+            }
+        }
+        let (stopped, live) = (group.stopped, group.live);
+        let more = group.next < group.children.len();
+        self.advance(parent);
+        if stopped {
+            self.stop(parent);
+        } else if live == 0 {
+            if more {
+                self.launch(parent);
+            } else {
+                self.finish(parent);
+            }
+        }
+    }
+
+    /// Consume a settled group. `Ok(winner)`, `Err(Ok(child))` when a child
+    /// failed, or `Err(Err(text))`.
+    pub fn outcome(&mut self, id: u64) -> Option<Result<usize, Result<usize, &'static CStr>>> {
+        let task = self.tasks.get_mut(id)?;
+        task.group
+            .as_ref()
+            .is_some_and(|g| g.phase == Phase::Settled)
+            .then_some(())?;
+        let group = task.group.take()?;
+        for child in group.children {
+            self.tasks.remove(child);
+        }
+        Some(if let Some(i) = group.failed.iter().position(|&f| f) {
+            Err(Ok(i))
+        } else if let Some(text) = group.error {
+            Err(Err(text))
+        } else {
+            Ok(group.winner)
+        })
+    }
+
+    // ---- scheduling --------------------------------------------------------
+
+    /// Called at the end of every state change.
+    fn settle(&mut self) {
+        self.fire();
+        self.staff();
+    }
+
+    /// Fire due timers, then resolve a deadlock.
+    fn fire(&mut self) {
+        while let Some((&key, &id)) = self.timers.first_key_value() {
+            if key.0 > now() {
+                break;
+            }
+            self.timers.remove(&key);
+            self.task(id).timer = None;
+            let task = self.task(id);
+            match &mut task.group {
+                Some(group) if group.phase == Phase::Running => {
+                    group.error = Some(TIMEOUT);
+                    self.stop(id);
+                }
+                _ if task.status == Status::Parked => self.ready(id),
+                _ => {}
+            }
+        }
+        if self.queue.is_empty() && self.running == 0 && self.timers.is_empty() {
+            self.deadlock();
+        }
+        self.relieve();
+    }
+
+    fn full(&self) -> bool {
+        self.running >= self.cap + self.lent
+    }
+
+    fn relieve(&mut self) {
+        if self.queue.is_empty() || !self.full() {
+            self.relief = None;
+            return;
+        }
+        let now = now();
+        match self.relief {
+            Some((at, _)) if now < at => return,
+            Some((_, polls)) if polls == self.polls => {
+                self.lent += 1;
+                self.relief = None;
+                return;
+            }
+            _ => {}
+        }
+        self.relief = Some((now + PATIENCE, self.polls));
+        IDLE.notify_one();
+    }
+
+    /// Provide a thread for what can run now or when the next timer fires.
+    fn staff(&mut self) {
+        let runnable = !self.queue.is_empty() && !self.full();
+        if runnable && self.idle > 0 {
+            IDLE.notify_one();
+        } else if (runnable || !self.timers.is_empty() || self.relief.is_some())
+            && self.idle == 0
+            && self.threads < THREADS
+            && self.callbacks.is_some()
+        {
+            // Without a thread the blocked parent runs the tasks itself.
+            if let Ok(thread) = std::thread::Builder::new()
+                .name("shiki-task".into())
+                .stack_size(STACK)
+                .spawn(worker)
+            {
+                self.threads += 1;
+                self.started += 1;
+                // Until it takes the lock it counts as idle: one thread is
+                // started for one reason.
+                self.idle += 1;
+                self.workers.push(thread);
+            }
+        }
+    }
+
+    /// Nothing runs and no timer is armed, so no waiting task can continue.
+    fn deadlock(&mut self) {
+        let mut parked = vec![];
+        let mut gated = vec![];
+        for (id, task) in self.tasks.iter() {
+            if task.status == Status::Parked && !task.waits.is_empty() {
+                parked.push(id);
+            }
+            if let Some(group) = &task.group
+                && group.phase == Phase::Running
+                && group.gate != 0
+                && !group.permit
+            {
+                gated.push(id);
+            }
+        }
+        for id in parked {
+            self.task(id).dead = true;
+            self.ready(id);
+        }
+        for id in gated {
+            self.group(id).error = Some(DEADLOCK);
+            self.stop(id);
+        }
+    }
+
+    fn suspended(&mut self, id: u64, wake: u64) {
+        let task = self.task(id);
+        task.status = Status::Parked;
+        let woken = std::mem::take(&mut task.woken);
+        let (cancelled, group) = (task.cancelled, task.group.is_some());
+        let waiting = !task.waits.is_empty();
+        if group && cancelled {
+            self.stop(id);
+        } else if group {
+            self.start(id);
+        } else if cancelled || woken || (wake == u64::MAX && !waiting) {
+            self.ready(id);
+        } else if wake != u64::MAX {
+            self.arm(id, wake);
+        }
+    }
+
+    pub fn counters(&self) -> [u64; 7] {
+        let children = self.tasks.iter().filter(|(_, t)| t.parent != 0).count();
+        let waiters = self.resources.iter().map(|(_, r)| {
+            r.waiters.len()
+                + match &r.body {
+                    Body::Gate { waiting, .. } => waiting.len(),
+                    _ => 0,
+                }
+        });
+        [
+            children as u64,
+            waiters.sum::<usize>() as u64,
+            self.resources.len() as u64,
+            ITEMS.load(Ordering::Relaxed) as u64,
+            self.timers.len() as u64,
+            self.peak as u64,
+            self.started as u64,
+        ]
+    }
+
+    // ---- resources ---------------------------------------------------------
+
+    pub fn insert(&mut self, body: Body) -> u64 {
+        self.resources.insert(Resource {
+            refs: 1,
+            waiters: vec![],
+            body,
+        })
+    }
+
+    pub fn body(&mut self, handle: u64) -> Option<&mut Body> {
+        self.resources.get_mut(handle).map(|r| &mut r.body)
+    }
+
+    pub fn retain(&mut self, handle: u64) {
+        if let Some(resource) = self.resources.get_mut(handle) {
+            resource.refs += 1;
+        }
+    }
+
+    pub fn release(&mut self, handle: u64) -> bool {
+        let Some(resource) = self.resources.get_mut(handle) else {
+            return false;
+        };
+        resource.refs -= 1;
+        if resource.refs > 0 {
+            return true;
+        }
+        let body = self.resources.remove(handle).unwrap().body;
+        self.graph.release(handle);
+        match body {
+            Body::Channel { items, .. } | Body::Topic { items, .. } => self.garbage.extend(items),
+            Body::Gate { state, .. } => self.garbage.extend(state),
+            Body::Receiver { topic, .. } => {
+                if let Some(Body::Topic { subscribers, .. }) = self.body(topic) {
+                    *subscribers -= 1;
+                }
+                self.release(topic);
+            }
+            Body::Atomic(_) => {}
+        }
+        true
+    }
+
+    /// Take ownership of an offered message for `holder`, or leave it with
+    /// the caller.
+    pub fn accept(&mut self, holder: u64, offer: &Offer) -> Result<Item, &'static CStr> {
+        if offer.cost > LIMIT {
+            return Err(c"message exceeds 64 KiB");
+        }
+        let Some(Callbacks { release, .. }) = self.callbacks else {
+            return Err(c"the task executor is not open");
+        };
+        let mut edges = vec![];
+        for &(handle, depth) in &offer.edges {
+            match self.body(handle) {
+                Some(Body::Receiver { topic, .. }) => edges.push((*topic, depth)),
+                Some(Body::Gate { state: None, .. } | Body::Atomic(_)) | None => {}
+                Some(_) => edges.push((handle, depth)),
+            }
+        }
+        self.graph
+            .attach(holder, &edges)
+            .map_err(|text| match text {
+                "cyclic resource ownership" => c"cyclic resource ownership",
+                _ => c"resource ownership is too deep",
+            })?;
+        Ok(Item {
+            payload: Arc::new(Payload::new(offer.data, release)),
+            cost: offer.cost,
+            edges,
+        })
+    }
+
+    pub fn discard(&mut self, holder: u64, item: Item) {
+        self.graph.detach(holder, &item.edges);
+        self.garbage.push(item);
+    }
+
+    /// Destroy a message that already left its holder, after unlocking.
+    pub fn forget(&mut self, item: Item) {
+        self.garbage.push(item);
+    }
+
+    /// Add a message to a queue that has room for it.
+    pub fn push(&mut self, handle: u64, item: Item) {
+        if let Some(Body::Channel { items, bytes, .. } | Body::Topic { items, bytes, .. }) =
+            self.body(handle)
+        {
+            *bytes += item.cost;
+            items.push_back(item);
+        }
+    }
+
+    pub fn pop(&mut self, handle: u64) -> Option<Item> {
+        let Some(Body::Channel { items, bytes, .. } | Body::Topic { items, bytes, .. }) =
+            self.body(handle)
+        else {
+            return None;
+        };
+        let item = items.pop_front()?;
+        *bytes -= item.cost;
+        self.graph.detach(handle, &item.edges);
+        Some(item)
+    }
+}
+
+pub const PENDING: u32 = 0;
+pub const VALUE: u32 = 1;
+pub const FAILED: u32 = 2;
+pub const CANCELLED: u32 = 3;
+const CANCEL: i64 = -1;
+
+/// Poll one ready task on this thread. The guard is held again on return.
+fn run(mut state: MutexGuard<'static, State>, id: u64) {
+    let Some(callbacks) = state.callbacks else {
+        return;
+    };
+    let task = state.task(id);
+    task.status = Status::Running;
+    let mode = if task.cancelled {
+        // The request is delivered as a mode; its flag must not interrupt
+        // the cleanup it starts.
+        // SAFETY: the flag outlives the task by the spawn contract.
+        unsafe { (*task.flag).store(0, Ordering::Release) };
+        CANCEL
+    } else if task.started {
+        0
+    } else {
+        task.index as i64
+    };
+    task.started = true;
+    let (data, serial) = (task.data, u32::from(task.serial));
+    state.running += 1;
+    state.polls += 1;
+    state.peak = state.peak.max(state.running);
+    state.settle();
+    after(state);
+    let mut wake = u64::MAX;
+    // SAFETY: only this thread runs the task, and its data stays valid until
+    // the parent reads the outcome, which follows `complete` below.
+    let end = unsafe { (callbacks.poll)(data, id, mode, serial, &mut wake) };
+    let mut state = lock();
+    state.running -= 1;
+    state.lent = state.lent.saturating_sub(1);
+    state.task(id).dead = false;
+    if end == PENDING && mode != CANCEL {
+        state.suspended(id, wake);
+    } else {
+        state.unregister(id);
+        state.complete(id, if end == PENDING { CANCELLED } else { end });
+    }
+    state.settle();
+    after(state);
+}
+
+fn worker() {
+    let mut state = lock();
+    // The creator counted this thread as idle.
+    state.idle -= 1;
+    loop {
+        state.fire();
+        if !state.garbage.is_empty() || !state.stdout.is_empty() {
+            after(state);
+            state = lock();
+            continue;
+        }
+        if !state.full()
+            && let Some(id) = state.queue.pop_front()
+        {
+            run(state, id);
+            state = lock();
+            continue;
+        }
+        if state.closing {
+            state.threads -= 1;
+            return;
+        }
+        state.idle += 1;
+        let timer = state.timers.first_key_value().map(|(key, _)| key.0);
+        let next = timer.into_iter().chain(state.relief.map(|(at, _)| at));
+        state = match next.min() {
+            Some(at) => {
+                let wait = Duration::from_nanos(at.saturating_sub(now()));
+                IDLE.wait_timeout(state, wait)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => IDLE.wait(state).unwrap_or_else(PoisonError::into_inner),
+        };
+        state.idle -= 1;
+    }
+}
+
+/// Run the pending group of `id` from inside a synchronous call. The thread
+/// waits; another one takes its place, so waiting never uses up a worker.
+pub fn block(id: u64) -> bool {
+    let mut state = lock();
+    let Some(task) = state.tasks.get_mut(id).filter(|t| {
+        t.group
+            .as_ref()
+            .is_some_and(|g| g.phase == Phase::Collecting)
+    }) else {
+        return false;
+    };
+    let wake = task.wake.get_or_insert_with(Default::default).clone();
+    task.status = Status::Blocked;
+    let cancelled = task.cancelled;
+    if task.parent != 0 {
+        state.running -= 1;
+    }
+    if cancelled {
+        state.stop(id);
+    } else {
+        state.start(id);
+    }
+    state.settle();
+    after(state);
+    state = lock();
+    while state.group(id).phase != Phase::Settled {
+        if state.threads > 0 {
+            state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        // No thread could be started: take turns on this one.
+        state.settle();
+        if let Some(next) = state.queue.pop_front() {
+            run(state, next);
+        } else {
+            let pause = state
+                .timers
+                .first_key_value()
+                .map_or(10_000_000, |(key, _)| key.0.saturating_sub(now()));
+            let paused = wake
+                .wait_timeout(state, Duration::from_nanos(pause.min(10_000_000)))
+                .unwrap_or_else(PoisonError::into_inner);
+            after(paused.0);
+        }
+        state = lock();
+    }
+    after(state);
+    drain();
+    true
+}
+
+pub fn open(callbacks: Callbacks, workers: usize) -> Option<u64> {
+    now();
+    let mut state = lock();
+    if state.cap != 0 {
+        return None;
+    }
+    state.callbacks = Some(callbacks);
+    state.closing = false;
+    state.broken = false;
+    (state.peak, state.started) = (0, 0);
+    state.cap = match workers {
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        n => n,
+    }
+    .min(64);
+    let root = Task {
+        data: std::ptr::null_mut(),
+        flag: std::ptr::null(),
+        parent: 0,
+        index: 0,
+        serial: false,
+        status: Status::Running,
+        started: true,
+        cancelled: false,
+        woken: false,
+        dead: false,
+        waits: vec![],
+        timer: None,
+        group: None,
+        out: vec![],
+        wake: None,
+    };
+    Some(state.tasks.insert(root))
+}
+
+/// Join every thread. Handles stay valid: a value that outlives the root
+/// task may still hold one.
+pub fn close(root: u64) -> bool {
+    let mut state = lock();
+    let idle = state
+        .tasks
+        .get(root)
+        .is_some_and(|t| t.parent == 0 && t.group.is_none());
+    if !idle || state.running > 0 || state.tasks.len() != 1 {
+        return false;
+    }
+    state.tasks.remove(root);
+    state.closing = true;
+    (state.cap, state.lent, state.relief) = (0, 0, None);
+    let workers = std::mem::take(&mut state.workers);
+    after(state);
+    IDLE.notify_all();
+    for thread in workers {
+        let _ = thread.join();
+    }
+    true
+}

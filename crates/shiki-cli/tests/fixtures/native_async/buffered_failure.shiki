@@ -1,5 +1,5 @@
-// A buffered (non-head) child traps. Native writes its cleanup output while
-// it unwinds, before the cancellation output of its head sibling (ADR 0351).
+// A child behind the head traps. Its output still follows the cancellation
+// output of its head sibling (ADR 0352).
 async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
   defer { println("cleanup " + n.to_string()) }
   println("start " + n.to_string())

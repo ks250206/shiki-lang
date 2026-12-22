@@ -244,6 +244,30 @@ fn run_with_and_without_simd(test: &str) -> Vec<(String, String)> {
 
 #[cfg(unix)]
 #[test]
+fn tasks_unwind_and_refuse_opaque_messages() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("tasks");
+    let built = cc()
+        .args([
+            "-std=c99",
+            "-I",
+            env!("OUT_DIR"),
+            "-I",
+            "../shiki-host-providers/include",
+            "tests/tasks.c",
+            "-pthread",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    assert!(Command::new(exe).status().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
 fn tensor_kernels_preserve_values_and_diagnostics() {
     run_with_and_without_simd("tensor");
 }

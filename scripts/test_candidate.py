@@ -77,7 +77,8 @@ class CandidateTest(unittest.TestCase):
         cargo.side_effect = output
         self.assertEqual({p["name"] for p in target_dependencies("host")},
                          {f"{crate}-{target}" for crate in ("shiki-cli", "shiki-providers")
-                          for target in ("host", "wasm32-wasip1")} | {"shiki-gpu-host"})
+                          for target in ("host", "wasm32-wasip1")}
+                         | {"shiki-gpu-host", "shiki-host-providers-host"})
 
     @patch("selfhost_determinism.raise_stack_limit")
     @patch("selfhost_determinism.capture")
@@ -318,7 +319,7 @@ class WasiTest(unittest.TestCase):
 
     def prepare_checkout(self):
         (self.target / "release").mkdir(parents=True)
-        for name in ("gpu", "providers"):
+        for name in ("gpu", "host_providers", "providers"):
             (self.target / "release" / f"libshiki_{name}.a").write_bytes(b"!<arch>\n" + name.encode())
         (self.root / EXE).write_bytes(b"binary")
         (self.root / "LICENSE").write_bytes(b"license")
@@ -366,18 +367,19 @@ class WasiTest(unittest.TestCase):
                                SHIKI_PREBUILT_STAGE2_DIR=stage2_default), \
                     patch("candidate.reuse_stage2", return_value=stage2) as reuse:
                 artifacts.reset_mock()
-                artifacts.side_effect = [[{"package_id": workspace}], [{"package_id": "windows-guest"}],
+                artifacts.side_effect = [[{"package_id": workspace}], [], [{"package_id": "windows-guest"}],
                                          [{"package_id": workspace, "executable": str(self.root / EXE)}]]
                 main()
                 self.prepare.assert_not_called()
                 self.assertEqual(reuse.call_args.args[0], stage2)
                 self.assertEqual(artifacts.call_args_list, [
-                    call("shiki-providers"), call("shiki-gpu"), call("shiki-cli", "--features", "gpu")])
+                    call("shiki-providers"), call("shiki-host-providers"), call("shiki-gpu"),
+                    call("shiki-cli", "--features", "gpu")])
                 self.assertEqual(os.environ["SHIKI_PROVIDERS_DIR"], str(self.target))
                 for name, data in self.modules.items():
                     self.assertEqual((self.release / name).read_bytes(), data)
                 with zipfile.ZipFile(self.root / "shiki-1-host.zip") as archive:
-                    for name in ("gpu", "providers"):
+                    for name in ("gpu", "host_providers", "providers"):
                         data = archive.read(f"shiki-1-host/lib/shiki/host/libshiki_{name}.a")
                         self.assertEqual(data, b"!<arch>\n" + name.encode())
                     inventory = json.loads(archive.read("shiki-1-host/dependencies.json"))
@@ -395,7 +397,7 @@ class WasiTest(unittest.TestCase):
         packages = [dict(self.package, id="guest"), {"id": "cli", "source": None}]
         metadata = json.dumps({"target_directory": str(self.target), "packages": packages})
         run.side_effect = ["revision", metadata, "host: host", metadata, str(self.root), "rustc 1"]
-        artifacts.side_effect = [[], [], [], [{"package_id": "guest"}],
+        artifacts.side_effect = [[], [], [], [], [{"package_id": "guest"}],
                                  [{"package_id": "cli", "executable": str(self.root / EXE)}]]
         with patch("sys.argv", ["candidate.py", "--target", "host", "--output", str(self.root)]):
             main()

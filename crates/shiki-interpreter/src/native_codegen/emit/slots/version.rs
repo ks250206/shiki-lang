@@ -96,10 +96,11 @@ fn candidate(
     {
         return None;
     }
-    // The unique-predecessor chain includes exceptional edges. Strictly
-    // increasing block numbers exclude polls before the first Index. Only
-    // scalar parameters/results: the sequence definition must dominate the
-    // header from outside and can never be rebound on an edge.
+    // The unique-predecessor chain includes exceptional edges. No edge inside
+    // it can close a cycle, so nothing polls before the first Index, and the
+    // edge back to the header always does (`loop_edges`). Only scalar
+    // parameters/results: the sequence definition must dominate the header
+    // from outside and can never be rebound on an edge.
     let mut chain = vec![l.header];
     let mut next = l.body;
     while next != l.header {
