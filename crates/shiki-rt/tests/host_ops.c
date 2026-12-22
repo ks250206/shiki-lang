@@ -25,7 +25,35 @@ U shiki_rt_trap(Context *ctx, const Trap *trap) {
 #include "../c/host_policy.c"
 #include "../c/host_ops.c"
 
+static int host_policy_accepts(const char *json) {
+    char buf[1024];
+    size_t n = strlen(json);
+    assert(n < sizeof buf);
+    memcpy(buf, json, n + 1);
+    HostPolicy policy = {0};
+    char *p = buf;
+    return policy_object(&p, &policy, 0) && policy_take(&p, 0);
+}
+
 int main(void) {
+    assert(host_policy_accepts("{\"c_functions\":{}}"));
+    assert(host_policy_accepts(
+        "{\"clock\":true,\"c_functions\":{"
+        "\"identity\":{\"library\":\"fixture.so\",\"params\":[\"Int\"],\"result\":\"Int\"},"
+        "\"total\":{\"library\":\"fixture.so\",\"params\":[\"Array[F64]\",\"F64\"],\"result\":\"F64\"}}}"));
+    const char *invalid[] = {
+        "{\"c_functions\":[]}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[]}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"extra\":1}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"library\":\"b.so\",\"params\":[],\"result\":\"Int\"}}}",
+        "{\"c_functions\":{\"f\":{\"library\":1,\"params\":[],\"result\":\"Int\"}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":\"Int\",\"result\":\"Int\"}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[\"Int\",1],\"result\":\"Int\"}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":false}}}",
+        "{\"files\":{\"root\":\".\",\"allow\":[\"read\"],\"c_functions\":{}}}",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        assert(!host_policy_accepts(invalid[i]));
     assert(host_start(0, NULL));
     assert(host_argc == 0 && !host_argv);
     Counts counts = {0};

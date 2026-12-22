@@ -2262,6 +2262,12 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
   if !ident(p, key) {
     return Parsed { nodes: nodes.push(failure(p, key, "expected identifier")), pos: key }
   }
+  // C declarations use the seed's prototype grammar. In particular,
+  // report a variadic marker at its first token, before looking for ':'.
+  let foreign = prototype && h.next >= 2 && p.w[h.next - 2] == "extern"
+  if foreign && p.w[i] != "(" {
+    return invalid(p, i, "expected '('")
+  }
   if p.w[i] == "[" && p.w[h.next] != "macro" {
     let params = read_generics(p, i, "Function")
     if params.nodes.iter().any(fn(n: Node) { n.kind == "Failure" }) {
@@ -2288,6 +2294,12 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
     }
     let start = i
     if p.w[i] == "local" && p.w[i + 1] != ":" { i += 1 }
+    if foreign && !ident(p, i) {
+      return invalid(p, i, "expected identifier")
+    }
+    if foreign && p.w[i + 1] != ":" {
+      return invalid(p, i + 1, "expected ':'")
+    }
     let colon = until(p, i, stop, [":", ","])
     if colon == i {
       return Parsed { nodes: nodes.push(failure(p, i, "expected identifier")), pos: i }

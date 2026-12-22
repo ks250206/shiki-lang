@@ -106,18 +106,26 @@ static U identity(Context *ctx, Frame *f, const Site *call, int64_t *out, Counts
   return 0;
 }
 
-static void workers(Counts *counts) {
+// A plain Slot array reaches each partition as a window of the input
+// (issue #608). A numeric option column keeps the per-partition copy.
+static void workers(Counts *counts, int fallback) {
   Context ctx = {0};
   Frame *f = root(&ctx, counts);
-  Header *xs = allocate(f, 512, sizeof(Slot));
-  xs->len = 512;
-  f->slots[0] = (Slot){.kind = ARRAY, .owner = xs, .ptr = xs->fields, .u.len = 512};
+  size_t n = 512, words = n / 64;
+  Header *xs = fallback ? allocate(f, n + words, sizeof(int64_t)) : allocate(f, n, sizeof(Slot));
+  if (fallback) {
+    xs->descriptor = opt_int;
+    xs->capacity = n;
+  } else {
+    xs->len = n;
+  }
+  f->slots[0] = (Slot){.kind = ARRAY, .owner = xs, .ptr = xs->fields, .u.len = n};
   Site *site = calloc(1, sizeof(Site) + 3 * sizeof(U));
   site->n = 2;
   site->dst = 2;
   site->ids[1] = 1;
   assert(!shiki_rt_parallel(&ctx, f, site, identity, counts));
-  assert(f->slots[2].u.len == 512);
+  assert(f->slots[2].u.len == n && unique(xs));
   shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
   free(site);
 }
@@ -125,17 +133,29 @@ static void workers(Counts *counts) {
 int main(void) {
   objects();
   growth();
-  workers(NULL);
+  workers(NULL, 0);
+  workers(NULL, 1);
   Counts c = {0};
-  workers(&c);
-  // Input, two partitions, joined result. One additional worker table
+  workers(&c, 0);
+  // Input and joined result. Each partition pins the input once for its
+  // window and once more for the identity result. One worker table
   // calloc. Three independent frame chains, each with three slots.
   assert(c.worker_count == 2 && c.opcode_count == 2);
-  assert(c.alloc_count == 4 && c.free_count == 4);
-  assert(c.retain_count == 2 && c.release_count == 6);
+  assert(c.alloc_count == 2 && c.free_count == 2);
+  assert(c.retain_count == 4 && c.release_count == 6);
   assert(c.frame_count == 3 && c.frame_init_bytes == 432);
   assert(c.malloc_count == 3 && c.malloc_bytes == 3 * 262176);
-  assert(c.payload_bytes == 3 * 512 * 48 && c.copy_bytes == 2 * 512 * 48);
-  assert(c.calloc_count == 9 && c.calloc_bytes == 4 * 80 + c.payload_bytes + 2 * sizeof(Worker));
+  assert(c.payload_bytes == 2 * 512 * 48 && c.copy_bytes == 512 * 48);
+  assert(c.calloc_count == 5 && c.calloc_bytes == 2 * 80 + c.payload_bytes + 2 * sizeof(Worker));
   assert(c.zero_init_bytes == c.calloc_bytes);
+  // Input, two partition copies, joined result.
+  Counts d = {0};
+  workers(&d, 1);
+  assert(d.worker_count == 2 && d.opcode_count == 2);
+  assert(d.alloc_count == 4 && d.free_count == 4);
+  assert(d.retain_count == 2 && d.release_count == 6);
+  assert(d.frame_count == 3 && d.frame_init_bytes == 432);
+  assert(d.payload_bytes == 520 * 8 + 2 * 512 * 48 && d.copy_bytes == 2 * 512 * 48);
+  assert(d.calloc_count == 9 && d.calloc_bytes == 4 * 80 + d.payload_bytes + 2 * sizeof(Worker));
+  assert(d.zero_init_bytes == d.calloc_bytes);
 }

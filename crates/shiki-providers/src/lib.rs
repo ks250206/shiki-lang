@@ -1,6 +1,9 @@
 //! Stateless provider ABI. See ADR 0313 for operations and wire formats.
 use std::ptr;
 
+#[cfg(all(not(target_family = "wasm"), feature = "c-ffi"))]
+mod c_ffi;
+
 #[cfg(feature = "binary")]
 mod binary;
 #[cfg(feature = "calendar")]

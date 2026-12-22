@@ -220,6 +220,10 @@ name = "selfhost_native"
 path = "tests/selfhost_native.rs"
 
 [[test]]
+name = "selfhost_tail_jump"
+path = "tests/selfhost_tail_jump.rs"
+
+[[test]]
 name = "selfhost_determinism"
 path = "tests/selfhost_determinism.rs"
 
@@ -290,3 +294,7 @@ path = "tests/wasi_http_sockets.rs"
 [[test]]
 name = "webgpu_conformance"
 path = "tests/webgpu_conformance.rs"
+
+[[test]]
+name = "selfhost_user_c"
+path = "tests/selfhost_user_c.rs"

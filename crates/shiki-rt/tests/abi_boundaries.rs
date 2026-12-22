@@ -164,3 +164,68 @@ fn tensor_kernels_preserve_values_and_diagnostics() {
     assert!(built.success());
     assert!(Command::new(exe).status().unwrap().success());
 }
+
+// Issue #608. Parallel map input windows, copy fallback and teardown.
+#[cfg(unix)]
+fn c_harness(source: &str, name: &str, flags: &[&str], env: &[(&str, &str)]) -> String {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join(name);
+    let built = Command::new("cc")
+        .args(["-std=c99", "-I", env!("OUT_DIR")])
+        .args(flags)
+        .args([source, "-lm", "-pthread", "-o"])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let out = Command::new(&exe)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{source}: {stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+#[cfg(unix)]
+fn parallel_harness(name: &str, flags: &[&str], env: &[(&str, &str)]) {
+    let stdout = c_harness("tests/parallel.c", name, flags, env);
+    for line in [
+        "Int          n=512   width=2  window",
+        "Option[Int]  n=512   width=2  copy",
+    ] {
+        assert!(stdout.contains(line), "{stdout}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_input_windows_and_teardown() {
+    parallel_harness("parallel", &[], &[]);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer, UBSan and ThreadSanitizer"]
+fn parallel_input_windows_under_sanitizers() {
+    let common = ["-g", "-O1", "-fno-omit-frame-pointer"];
+    let asan = [
+        &common[..],
+        &[
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
+        ],
+    ]
+    .concat();
+    let tsan = [&common[..], &["-fsanitize=thread"]].concat();
+    let asan_env = [("ASAN_OPTIONS", "abort_on_error=1")];
+    let tsan_env = [("TSAN_OPTIONS", "halt_on_error=1")];
+    parallel_harness("parallel-asan", &asan, &asan_env);
+    parallel_harness("parallel-tsan", &tsan, &tsan_env);
+    c_harness("tests/counts.c", "counts-asan", &asan, &asan_env);
+    c_harness("tests/counts.c", "counts-tsan", &tsan, &tsan_env);
+}

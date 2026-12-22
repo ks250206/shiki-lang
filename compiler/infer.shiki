@@ -5280,6 +5280,12 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   }
   for i in 0..<params.len() { st = bind(st, params[i].name, sig.params[i], params[i].mutable) }
   if f.extern_c {
+    let name = f.signature.name
+    let scalar = fn(t: Ty) { [Ty.TyInt, Ty.TyBool, Ty.TyF64, Ty.TyNarrow("F32")].contains(t) }
+    let valid = match sig.result { Ty.TyResult(t, Ty.TyString) => scalar(t), _ => false }
+    if name.text == "main" || name.text.byte_len() != name.text.len() || !valid || sig.params.len() > 2 || !sig.params.iter().all(fn(t: Ty) { match t { Ty.TyArray(a) => scalar(a), _ => scalar(t) } }) {
+      return Err(fail(st, name.span, "SHK-T011", "extern C expects an ASCII name, up to two Int, Bool, F32, F64 or array parameters and a scalar return"))
+    }
     return finish(st)
   }
   if st.erased_body && !types.is_empty_row(sig.row) {

@@ -705,7 +705,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: 0
         run: cargo test --locked -p shiki-interpreter -p shiki-cli --test wasmgc
       - run: cargo check --locked --features gpu
-      - run: cargo test --locked -p shiki-interpreter --test native_clif --test native_jit
+      - run: cargo test --locked -p shiki-interpreter --test native_clif --test native_jit --test native_tail_jump
       # shiki run/test --target jit and C99 object dev link on each host ABI (ADR 0274, ADR 0275).
       - run: cargo test --locked -p shiki-cli --test jit --test native_object --test selfhost_link
       - *install-desktop-wasmtime

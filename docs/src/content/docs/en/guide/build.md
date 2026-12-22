@@ -154,6 +154,12 @@ The Cranelift JIT and object backends share a Native pass that assigns layouts a
 
 The shared generator in [ADR 0273](https://github.com/ks250206/shiki-lang/blob/main/specification/0273-shared-cranelift-clif-generator.md) originally translated functions over Int, Bool and Unit to Cranelift IR (CLIF). Run `cargo test -p shiki-interpreter --test native_clif` on the host to check JIT results and error locations alongside object symbols and relocations for the same programs. `shiki run --target jit` and `shiki test --target jit` compile with this generator in-process and run the result ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md), [CLI reference](../../reference/cli/#cranelift-jit)). `shiki build --target native --pipeline core` emits a host object with the same generator and links it against the cached C99 development runtime ([ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md), [Build a development executable with Cranelift](#build-a-development-executable-with-cranelift)). Playground wasm builds exclude Cranelift.
 
+### Frame reuse for self tail recursion
+
+Direct Stage 2 output of `shiki build --target native` turns a function that calls itself last and returns the result unchanged into a loop that reuses one native frame, such as `fn sum(n: Int, acc: Int) -> Int { if n <= 0 { acc } else { sum(n - 1, acc + n) } }`. Calls are still counted logically. The depth limit (10,000), the `SHK-R005` location, trap backtraces, and cancellation and timeout checks match ordinary calls. Only physical stack use changes: it stays constant regardless of the iteration count.
+
+The rewrite applies to functions without other calls, performed effects (such as `println`) or `defer`. Other recursion, mutual recursion and calls through closures keep ordinary calls. Set `SHIKI_OPT_DISABLE=tail-rec` to keep every call. [ADR 0281](https://github.com/ks250206/shiki-lang/blob/main/specification/0281-core-ir-inlining-and-tail-recursion.md) has the full rules.
+
 ## WasmGC (experimental)
 
 ```sh

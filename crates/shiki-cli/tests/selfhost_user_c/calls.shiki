@@ -1,0 +1,21 @@
+extern "C" fn negative() -> Int effects { Unsafe }
+extern "C" fn identity(n: I64) -> I64 effects { Unsafe }
+extern "C" fn invert(b: Bool) -> Bool effects { Unsafe }
+extern "C" fn total(xs: Array[F64], bias: F64) -> F64 effects { Unsafe }
+extern "C" fn scale(k: F32, xs: Array[F32]) -> F32 effects { Unsafe }
+extern "C" fn selected(xs: Array[Int], flags: Array[Bool]) -> Int effects { Unsafe }
+
+async fn main() effects { Async, Unsafe, Console } {
+  println(await negative())
+  println(await identity(Int.MIN))
+  println(await identity(9223372036854775807))
+  println(await identity(-4294967297))
+  println(await invert(false))
+  println(await invert(true))
+  println(await total([1.5, 2.0], 0.25))
+  println(await total([], -1.5))
+  println(await scale(2.0f32, [1.5f32, 2.25f32]))
+  let xs = [-10000000001, 12, 10000000043]
+  println(await selected(xs, [true, false, true]))
+  assert xs[1] == 12
+}

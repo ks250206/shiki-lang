@@ -94,3 +94,51 @@ never terminate the process on a callback failure. After all joins,
 the caller transfers the first failing range's diagnostic in input order
 and releases every other result and trap. Thus a later range that
 finishes first cannot hide an earlier failure.
+
+## Worker input windows (Phase 13.3a, issue #608)
+
+A native worker reads its range of the caller's array in place when the
+representation stores element `i` as the lane at `ptr + i × stride` and
+keeps no per-element state elsewhere. These are dense `Int`, `Bool`, `F64`
+(wide, compressed and `F32` lanes), packed `Complex`, plain Slot arrays
+(any element kind, including nested and shared values), existing views
+with a nonzero base and byte views. The worker root then holds a copy of
+the caller's Slot with one retained reference to the true owner, `ptr`
+advanced by `start × stride` and `len` set to the range length. Kind,
+owner, descriptor, inner tag and depth stay those of the source. The
+runtime never writes the parent Header (`len`, `fields`, `capacity`,
+`stride`, `descriptor` or `depth`), only its atomic reference count.
+
+Array elements are decoded by the address of a private runtime
+descriptor. A Slot array keeps its literal site's descriptor (or none),
+so any other descriptor with Slot stride is a plain Slot array. Numeric
+options and text selections read side tables relative to the owner base,
+and text options change the element kind. They, like records, maps,
+tensors and unknown lane descriptors, keep the previous logical copy:
+one Slot array per range, retaining each element.
+
+A window is never unique while its worker runs: the caller and the worker
+root each hold a reference (a borrowed caller slot is pinned by its own
+owner). Every in-place update path in a kernel requires a unique owner,
+so pushing to or setting an element of the input copies it first, also
+for the first range whose `ptr` equals the owner's `fields`. The caller's
+array is unchanged afterwards. Serial execution below 512 elements
+already passes the caller's Slot unchanged, so a kernel sees the same
+representation with or without workers.
+
+Both forms share one release rule. Each prepared root owns its input
+(window or copy) and callback slot. After a failed preparation, failed
+spawns that ran on the caller, worker traps or a failed result
+allocation, the caller releases every prepared root once, on its own
+thread, after all joins. The first failing range in input order still
+supplies the diagnostic. ABI v3, Slot v3, the kernel signature and the
+result concatenation are unchanged.
+
+With `SHIKI_NATIVE_COUNTS=1`, each split call also prints
+`parallel_input=window|copy input_allocs=N input_bytes=B` after
+`parallel_workers=N`. A window reports zero allocations and bytes.
+`crates/shiki-rt/tests/parallel.c` checks every representation, tails of
+511 to 65,536 elements, CoW of a shared input, earliest-range traps with
+some or all spawns failing and allocation failures during preparation or
+in workers. Its ignored companion test runs the harness under
+AddressSanitizer, UBSan and ThreadSanitizer.

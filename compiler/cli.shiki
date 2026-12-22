@@ -698,7 +698,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("error: target does not accept arguments")
   }
   if has_policy {
-    if backend == "gpu" || backend == "jit" || backend == "interpreter" || backend == "wasm-gc" || action == "build" && !wasi {
+    if backend == "gpu" || backend == "jit" || backend == "interpreter" || backend == "wasm-gc" || action == "build" && !wasi && !(native && emit == "exe" && pipeline != "legacy") {
       return Err("error: unsupported --policy")
     }
   }
@@ -1069,7 +1069,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     options = options.push(host)
   }
   if native {
-    match await link.native(request, options) {
+    match await link.native(request, options, policy) {
       Ok(()) => {
         if cached == "" { await incremental.write(key, request) }
         let mut result = [pipeline, json.to_string(), explain.to_string(), out, emit, ""]
@@ -1081,6 +1081,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return await service("\0native", result)
       },
       Err(d) if d.code == "SHK-B001" => return await rejected(d, pkg, pipeline, out, emit, json),
+      Err(d) if d.at.end > d.at.start => return Err(diagnostic(d, pkg.files, entry, json)),
       Err(d) => return Err(d.message),
     }
   }

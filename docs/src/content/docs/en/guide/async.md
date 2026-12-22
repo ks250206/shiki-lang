@@ -83,3 +83,71 @@ The compiler expands straight-line async functions into at most 32 frames and 12
 Core VM and WasmGC support nested timeouts in a closed task tree and synchronization with statically known handles and capacities. Their logical clock advances to the next deadline when all tasks wait. Use the regular CLI for dynamic host handlers and resumable streams.
 
 Use the default interpreter (auto) for wall-clock waits. Explicit Core and WasmGC reject unsupported syntax before execution. See [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md).
+
+## Calling a C library from a native executable
+
+Save this as `total.shiki`. The declaration gives the C result type. A
+direct `await` returns `Result[F64, String]` and blocks until C returns.
+
+```shiki
+extern "C" fn total(xs: Array[F64], bias: F64) -> F64 effects { Unsafe }
+
+async fn main() effects { Async, Unsafe, Console } {
+  println(await total([1.5, 2.0], 0.25))
+}
+```
+
+Save this as `total.c` and put `policy.json` beside it.
+
+```c
+#include <stddef.h>
+
+double total(const double *xs, size_t n, double bias) {
+    for (size_t i = 0; i < n; ++i) bias += xs[i];
+    return bias;
+}
+```
+
+```json
+{
+  "c_functions": {
+    "total": { "library": "total.so", "params": ["Array[F64]", "F64"], "result": "F64" }
+  }
+}
+```
+
+On Linux, run these commands to print `Ok(3.75)`.
+
+```sh
+cc -shared -fPIC total.c -o total.so
+shiki build total.shiki --target native --pipeline core -o total
+./total --policy policy.json
+```
+
+Shared libraries are selected at runtime. This has been verified on
+x86-64 Linux. The loader also targets macOS and Windows MSVC, with
+validation on those platforms pending. The host grants the local symbol,
+exact signature and library path relative to the policy. Without a grant,
+the call returns
+`Err("permission denied: C.total")`. Arguments after `--` cannot grant access.
+
+For a static build on Linux or macOS, run `cc -fPIC -c total.c -o total.o`
+and `ar rcs total.a total.o`. Change the library to `total.a` and pass
+`--policy policy.json` to **both** the build and the executable. The
+build checks the archive index and reports a missing symbol at the
+declaration. The executable compares absolute paths using lexical
+normalization (`std::path::absolute`) without reopening the archive.
+Use the same path in both grants. A symlink alias or a spelling that
+leaves a different normalized path is denied, even for the same file.
+The `shiki_` prefix is reserved for internal use. Avoid it in both
+import names and archive exports.
+
+Use zero to two parameters and a scalar result. `Int` and `I64` map to
+`int64_t` (spell both `Int` in JSON), `Bool` to `uint8_t` (0 or 1), `F32`
+to `float`, and `F64` to `double`. A one-dimensional array of these scalars
+passes a read-only copy and its `size_t` element count, up to 65,536.
+Never dereference an empty input or retain, free or mutate the pointer.
+Only grant trusted code with matching prototypes. C runs with process
+privileges. Variadic calls, exceptions across the boundary, strings,
+raw pointers and void returns are unsupported.
+See [ADR 0350](https://github.com/ks250206/shiki-lang/blob/main/specification/0350-user-extern-c-ffi.md).

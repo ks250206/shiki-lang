@@ -1,0 +1,14 @@
+{
+  "c_functions": {
+    "negative": {"library":"fixture.so","params":[],"result":"Int"},
+    "trace": {"library":"fixture.so","params":[],"result":"Int"},
+    "depth": {"library":"fixture.so","params":["Int"],"result":"Int"},
+    "identity": {"library":"fixture.so","params":["Int"],"result":"Int"},
+    "invert": {"library":"fixture.so","params":["Bool"],"result":"Bool"},
+    "total": {"library":"fixture.so","params":["Array[F64]","F64"],"result":"F64"},
+    "scale": {"library":"fixture.so","params":["F32","Array[F32]"],"result":"F32"},
+    "selected": {"library":"fixture.so","params":["Array[Int]","Array[Bool]"],"result":"Int"},
+    "bad_bool": {"library":"fixture.so","params":[],"result":"Bool"},
+    "missing_symbol": {"library":"fixture.so","params":[],"result":"Int"}
+  }
+}

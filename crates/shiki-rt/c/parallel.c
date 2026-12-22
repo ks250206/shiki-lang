@@ -48,6 +48,33 @@ static void run_range(Worker *w) {
     failed = 0;
 }
 
+// Issue #608. Element i of these representations is the lane at
+// ptr + i * stride, with no state outside the lanes. A range is then the
+// same Slot with one retained reference, an advanced ptr and a shorter
+// len: kind, owner, descriptor, inner tag and depth stay those of the
+// source, and the shared Header is never written. Its count is at least
+// two while a window is live (the worker root, plus the caller's slot or,
+// for a borrowed caller slot, the upstream owner pinning it), so any
+// update in a kernel copies. Array elements are decoded by the address of a private
+// descriptor only. A Slot array keeps its literal site's descriptor (or
+// none), so any other address is a plain Slot array. Numeric options and
+// text selections index side tables from the owner base and keep the
+// logical copy below, as do text options and all other kinds.
+static int windowed(Slot xs) {
+    const Header *h = xs.owner;
+    if (!h) return 0;
+    if (xs.kind == BYTE_ARRAY) return h->stride == 1;
+    if (xs.kind != ARRAY) return 0;
+    const char *d = h->descriptor;
+    if (d == int_lanes || d == wide_lanes) return h->stride == sizeof(int64_t);
+    if (d == bool_lanes) return h->stride == sizeof(uint8_t);
+    if (d == narrow_lanes || d == f32_lanes) return h->stride == sizeof(float);
+    if (d == complex_lanes) return h->stride == sizeof(ComplexPair);
+    return h->stride == sizeof(Slot) && d != opt_int && d != opt_bool && d != opt_float &&
+           d != opt_text && d != selected_text && d != short_text && d != hash_tree &&
+           d != hash_node;
+}
+
 #ifdef _WIN32
 static unsigned __stdcall array_thread(void *arg) {
     run_range(arg);
@@ -116,7 +143,11 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
 
     // Prepare independent frame chains before starting any worker. Shared
     // immutable descendants use atomic RC and the normal copy-on-write path.
+    // Each root owns its range: a window pin or a fresh logical copy. The
+    // teardown below releases both alike, whether or not its worker ran.
     U status = 0;
+    int window = windowed(xs);
+    size_t copied = 0, copies = 0;
     for (size_t i = 0; i < width; ++i) {
         Worker *w = workers + i;
         size_t start = (i * blocks / width) * 256;
@@ -128,21 +159,33 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
         Site params = {3, call->span, 0, 0};
         w->root = shiki_rt_frame(ctx, NULL, NULL, w->ctx.user, &params);
         if (!w->root) { status = 1; break; }
-        Header *h = allocate(w->root, end - start, sizeof(Slot));
-        if (!h) { status = report(ctx, call, 7, "allocation failed"); break; }
-        h->len = end - start;
-        if (counts) w->counts.copy_bytes += h->len * sizeof(Slot);
-        h->depth = depth(xs);
-        for (size_t j = start; j < end; ++j)
-            h->fields[j - start] = retain(w->root, logical_field(xs, j));
-        w->root->slots[0] = (Slot){.kind=ARRAY, .owner=h, .ptr=h->fields, .u.len=h->len};
+        if (window) {
+            Slot part = retain(w->root, xs);
+            part.ptr = (const char *)xs.ptr + start * lane_width(xs);
+            part.u.len = end - start;
+            w->root->slots[0] = part;
+        } else {
+            Header *h = allocate(w->root, end - start, sizeof(Slot));
+            if (!h) { status = report(ctx, call, 7, "allocation failed"); break; }
+            h->len = end - start;
+            if (counts) w->counts.copy_bytes += h->len * sizeof(Slot);
+            h->depth = depth(xs);
+            for (size_t j = start; j < end; ++j)
+                h->fields[j - start] = retain(w->root, logical_field(xs, j));
+            w->root->slots[0] = (Slot){.kind=ARRAY, .owner=h, .ptr=h->fields, .u.len=h->len};
+            copied += h->len * sizeof(Slot);
+            ++copies;
+        }
         w->root->slots[1] = retain(w->root, f);
     }
     if (!status) {
         size_t joined = join_ranges(workers, width);
         if (counts) counts->worker_count += width;
+        // Input preparation only; kernels and the result join add their own
+        // copy_bytes, so these totals are kept apart from the worker counts.
         if (counts && getenv("SHIKI_NATIVE_COUNTS"))
-            fprintf(stderr, "parallel_workers=%zu\n", joined);
+            fprintf(stderr, "parallel_workers=%zu\nparallel_input=%s input_allocs=%zu input_bytes=%zu\n",
+                    joined, window ? "window" : "copy", copies, copied);
         size_t len = 0;
         U d = 1;
         // Every thread has stopped. First failing range wins, irrespective
